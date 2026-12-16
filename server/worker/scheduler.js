@@ -99,6 +99,7 @@ import {
   peekClaudeAccounts
 } from '../routes/claude-usage.js';
 import { peekCodexAccounts } from '../routes/codex-usage.js';
+import { normalizeSessionDefaults } from '../session-defaults.js';
 import {
   onTimingSettingsChanged,
   timingLadder,
@@ -188,6 +189,7 @@ import {
   isRetryableRefusal
 } from './continuation-refusal.js';
 import * as default_delegation_monitor from './delegation-monitor.js';
+import { difficultyBead, recommendationEnv } from './difficulty.js';
 import { discardOperationActive } from './discard-phase.js';
 import { errorDetail } from './error-detail.js';
 import {
@@ -1020,6 +1022,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * NOTHING may dispatch: there is no base to cut from, admit against, or compare
  * a PR to.
  * @property {string} [model] - orchestration_model.
+ * @property {Record<string,any>} [difficulty_input]
+ * @property {Record<string,unknown>|null} [session_defaults]
  * @property {string} [effort] - orchestration_effort.
  * @property {string} [orchestration_speed] - Effective outer launch speed
  * (`default` or `fast`).
@@ -8239,10 +8243,20 @@ export function createScheduler(deps) {
     }
     try {
       const result = await deps.kvGet(workspace, 'workflow_session_defaults');
-      return result?.ok === true && result.value ? result.value : null;
+      return result?.ok === true ? result.value || {} : null;
     } catch {
       return null;
     }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {BeadSnapshot} bead
+   */
+  async function readAssignmentDefaults(workspace, bead) {
+    const defaults = await readSessionDefaultsLayer(workspace);
+    bead.session_defaults =
+      defaults === null ? null : normalizeSessionDefaults(defaults).values;
   }
 
   /**
@@ -24670,8 +24684,12 @@ export function createScheduler(deps) {
         refuseDispatch(workspace, bead_id, requested_model.reason);
         return;
       }
+      if (snap.difficulty_input && !options.retry_source?.difficulty) {
+        await readAssignmentDefaults(workspace, snap);
+      }
       const resolved_exec =
-        options.retry_source && requested_model.id !== undefined
+        options.retry_source &&
+        (requested_model.id !== undefined || options.retry_source.difficulty)
           ? recordedDispatchSettings(options.retry_source)
           : resolveDispatchSettings(workspace, snap, workspace_accounts);
       if (!resolved_exec.ok) {
@@ -25217,7 +25235,36 @@ export function createScheduler(deps) {
       }
       // The last await before launch: the head check below through the
       // pre-record must stay one synchronous stretch.
-      const exec_profile = await dispatchProfile(workspace, final_snap);
+      const exec_profile = exec.difficulty
+        ? resolveExecProfile(
+            { ...final_snap, ...exec.difficulty.values },
+            snap.session_defaults || {}
+          )
+        : await dispatchProfile(workspace, final_snap);
+      if (exec.difficulty && !options.retry_source) {
+        if (
+          final_snap.placement_issue?.metadata?.shared_spec &&
+          snap.difficulty_input?.revision
+        ) {
+          final_snap.difficulty_input = difficultyBead(
+            final_snap.placement_issue,
+            snap.difficulty_input.revision
+          ).difficulty_input;
+        }
+        const checked = resolveDispatchSettings(
+          workspace,
+          { ...final_snap, session_defaults: snap.session_defaults },
+          workspace_accounts
+        );
+        if (
+          !checked.ok ||
+          checked.exec.invalid_reason ||
+          !isDeepStrictEqual(checked.exec.difficulty, exec.difficulty)
+        ) {
+          await abortPreparedLaunch(null);
+          return;
+        }
+      }
       if (
         queue_dispatch &&
         (pending_account_rechecks.has(bead_id) ||
@@ -25301,6 +25348,7 @@ export function createScheduler(deps) {
           workflow_mode_source_prior: prior_source,
           receipt_baseline,
           exec_preset: resolved_exec.exec_preset ?? null,
+          ...(exec.difficulty ? { difficulty: exec.difficulty } : {}),
           exec_profile,
           exec_stamped_keys: stamped_keys.length > 0 ? stamped_keys : null,
           exec_values,
@@ -27344,7 +27392,14 @@ export function createScheduler(deps) {
         ...(settings.env || {}),
         WORKFLOW_REPO_ROOT: repo,
         WORKFLOW_BEAD_ID: bead_id,
-        BDUI_ATTEMPT_ID: attempt_id
+        BDUI_ATTEMPT_ID: attempt_id,
+        ...(!settings.disposition && input.launch_kind !== 'review'
+          ? recommendationEnv(
+              deps.store.snapshot(workspace).attempts[attempt_id]?.difficulty,
+              bead_id,
+              attempt_id
+            )
+          : {})
       };
     }
     if (receipt_dir !== null || monitor_dir !== null) {
@@ -32634,19 +32689,30 @@ export function createScheduler(deps) {
     }
     // A conversation return keeps the recorded execution too (UI-nuwy §3.4):
     // a parked attempt is no recovery wait, yet the same session goes on.
-    const base_resolved =
+    const frozen_assignment =
+      !!prior.difficulty &&
+      options.resume !== false &&
+      options.continuation !== 'fresh_current' &&
+      !options.exec_override &&
+      !options.disposition;
+    const reuse_execution =
+      frozen_assignment ||
       provider_auto_resume ||
       ladder_retry ||
       prior_attempt_choice ||
       recovery_wait ||
       options.conversation_return === true ||
-      options.hub_account_handoff === true
-        ? recordedDispatchSettings(prior)
-        : resolveDispatchSettings(
-            workspace,
-            bead_snapshot,
-            await readWorkspaceAccountsLayer(workspace)
-          );
+      options.hub_account_handoff === true;
+    if (!reuse_execution && bead_snapshot.difficulty_input) {
+      await readAssignmentDefaults(workspace, bead_snapshot);
+    }
+    const base_resolved = reuse_execution
+      ? recordedDispatchSettings(prior)
+      : resolveDispatchSettings(
+          workspace,
+          bead_snapshot,
+          await readWorkspaceAccountsLayer(workspace)
+        );
     if (!base_resolved.ok) {
       return { ok: false, reason: base_resolved.reason };
     }
@@ -32845,6 +32911,9 @@ export function createScheduler(deps) {
         effort: resolved.exec.orchestration_effort ?? null,
         speed: resolved.exec.orchestration_speed ?? 'default',
         exec_values: current_exec_values,
+        ...(resolved.exec.difficulty
+          ? { difficulty: resolved.exec.difficulty }
+          : {}),
         accounts: resolved.accounts
       })
     };
@@ -33097,11 +33166,14 @@ export function createScheduler(deps) {
         accounts: launch_accounts
       };
     }
-    const candidate_stamped_keys = use_prior
-      ? EXEC_SETTING_KEYS
-      : override_result.applied
+    const candidate_stamped_keys =
+      use_prior && prior.difficulty
         ? []
-        : resolved.exec.stamped_keys;
+        : use_prior
+          ? EXEC_SETTING_KEYS
+          : override_result.applied
+            ? []
+            : resolved.exec.stamped_keys;
     const restore_capture = await captureExecRestoreValues(
       bead_id,
       candidate_stamped_keys
@@ -33109,11 +33181,14 @@ export function createScheduler(deps) {
     if (!restore_capture.ok) {
       return { ok: false, reason: 'exec_restore_capture_failed' };
     }
-    const stamped_keys = use_prior
-      ? EXEC_SETTING_KEYS.filter(
-          (key) => restore_capture.values[key] !== exec_values[key]
-        )
-      : candidate_stamped_keys;
+    const stamped_keys =
+      use_prior && prior.difficulty
+        ? []
+        : use_prior
+          ? EXEC_SETTING_KEYS.filter(
+              (key) => restore_capture.values[key] !== exec_values[key]
+            )
+          : candidate_stamped_keys;
     /** @type {Record<string, string|null>} */
     const exec_restore_values = {};
     for (const key of stamped_keys) {
@@ -33198,12 +33273,22 @@ export function createScheduler(deps) {
       stamped_keys,
       decision_token,
       runner_mismatch,
+      difficulty:
+        use_prior && prior.difficulty
+          ? { ...prior.difficulty, reused: true }
+          : resolved.exec.difficulty,
       exec_preset: use_prior
         ? (prior.exec_preset ?? null)
         : current_exec_preset,
-      exec_profile: use_prior
-        ? (prior.exec_profile ?? null)
-        : await dispatchProfile(workspace, bead_snapshot),
+      exec_profile:
+        use_prior || (reuse_execution && prior.difficulty)
+          ? (prior.exec_profile ?? null)
+          : resolved.exec.difficulty
+            ? resolveExecProfile(
+                { ...bead_snapshot, ...resolved.exec.difficulty.values },
+                bead_snapshot.session_defaults || {}
+              )
+            : await dispatchProfile(workspace, bead_snapshot),
       preset_id: use_prior
         ? (prior.exec_default_preset_id ?? null)
         : resolved.preset_id,
@@ -33730,6 +33815,9 @@ export function createScheduler(deps) {
       workflow_mode_source_prior: prior_wf_source,
       receipt_baseline,
       exec_preset,
+      ...(continuation.difficulty
+        ? { difficulty: continuation.difficulty }
+        : {}),
       exec_profile,
       exec_stamped_keys: stamped_keys.length > 0 ? stamped_keys : null,
       exec_values,
@@ -36013,11 +36101,14 @@ export function createScheduler(deps) {
       exec_profile: prior.exec_profile ?? null,
       exec: {
         ...(prior.exec_values || {}),
+        ...(prior.difficulty
+          ? { difficulty: { ...prior.difficulty, reused: true } }
+          : {}),
         runner: prior.runner,
         orchestration_model: prior.model ?? null,
         orchestration_effort: prior.effort ?? null,
         orchestration_speed: prior.speed ?? 'default',
-        stamped_keys: EXEC_SETTING_KEYS,
+        stamped_keys: prior.difficulty ? [] : EXEC_SETTING_KEYS,
         invalid_reason: null
       },
       accounts: {

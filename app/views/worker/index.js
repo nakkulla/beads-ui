@@ -77,6 +77,11 @@ import {
 import { openDeferDialog } from './defer-dialog.js';
 import { confirmExclusion } from './deploy-exclusion.js';
 import {
+  difficultyButton,
+  difficultyFilters,
+  openDifficultyChip
+} from './difficulty.js';
+import {
   resolveLaunchText,
   runExternalWaitAction,
   sessionResumeToast,
@@ -625,6 +630,7 @@ export function createWorkerView(mount_element, options = {}) {
    * @type {CandidateFilter}
    */
   let candidate_filter = loadCandidateFilter();
+  const difficulty_filter = {};
   /** Whether the 라벨 필터 팝오버 is open (UI-p7s2 §6). */
   let label_filter_open = false;
   /**
@@ -1967,6 +1973,7 @@ export function createWorkerView(mount_element, options = {}) {
     // 읽는다 (§4.5) — 키가 없으면 "미상"이고, 그때 계획은 dep op를 만들지 않는다.
     last_workspaces = input.workspaces;
     current_lanes = buildLanes(input.workspaces, input.workspaces_state, {
+      difficulty_filter,
       done_since,
       candidate_filter,
       // 감춘 수는 조작별로 센다 (UI-ki09): 두 필터에 모두 걸린 후보는 어느
@@ -2589,6 +2596,9 @@ export function createWorkerView(mount_element, options = {}) {
   function candidateControlsTemplate(m) {
     const hidden = m.runnable_hidden;
     return html`<div class="worker-filter">
+      ${last_workspaces[0]?.difficulty_supported
+        ? difficultyFilters(difficulty_filter, doRender)
+        : ''}
       <label
         class="ui-field worker-filter__tgl"
         title="blocked 이슈 표시 (기본 숨김)"
@@ -3024,7 +3034,7 @@ export function createWorkerView(mount_element, options = {}) {
             collapsible: true,
             collapsed: collapse.isCollapsed('queue'),
             preview: stripPreview(waiting),
-            header_control: placement_preview.headerControls(),
+            header_control: queueTools(),
             body: html`${waitBodyTemplate(m)}${placement_preview.planTemplate()}`
           })}
           ${candidate_pane} ${done_pane}
@@ -3045,7 +3055,7 @@ export function createWorkerView(mount_element, options = {}) {
           count: waiting.length,
           collapsible: true,
           collapsed: collapse.isCollapsed('queue'),
-          header_control: placement_preview.headerControls(),
+          header_control: queueTools(),
           body: html`${waitBodyTemplate(m)}${placement_preview.planTemplate()}`
         })}
         ${paneTemplate({
@@ -3243,6 +3253,17 @@ export function createWorkerView(mount_element, options = {}) {
     };
   }
 
+  function queueTools() {
+    return html`${placement_preview.headerControls()}${last_workspaces[0]
+      ?.difficulty_supported
+      ? difficultyButton(
+          transport,
+          { root_dir: rootDir() },
+          difficulty_filter,
+          current_lanes.runnable
+        )
+      : ''}`;
+  }
   function doRender() {
     if (mount_element.hidden) {
       // 숨긴 탭은 목록 재조합도 DOM 렌더도 표시용 grace tick도 하지 않는다
@@ -3684,6 +3705,9 @@ export function createWorkerView(mount_element, options = {}) {
    */
   function onClick(ev) {
     const target = /** @type {HTMLElement} */ (ev.target);
+    if (openDifficultyChip(target, transport, current_lanes)) {
+      return;
+    }
     const spec_button = /** @type {HTMLButtonElement|null} */ (
       target.closest('.worker-spec-authoring')
     );

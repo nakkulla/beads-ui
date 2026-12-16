@@ -12,6 +12,7 @@ import {
   SESSION_DEFAULTS_KV_KEY,
   normalizeSessionDefaults
 } from '../session-defaults.js';
+import { resolveAssignment } from './difficulty.js';
 import {
   CHIP_BINDING_KEYS,
   GENERAL_PRESET_KV_KEYS,
@@ -310,15 +311,16 @@ export function createExecPresetCoordinator(options) {
   }
 
   /**
-   * Resolve launch settings from queue values and attach observational preset
-   * identity independently. The preset never supplies execution defaults here.
+   * Previews reuse one queue and preset snapshot. The assignment layer may
+   * override defaults, leaving explicit issue values authoritative.
    *
    * @param {string} workspace
    * @param {any} bead_snapshot
+   * @param {{queue:any,presets:any,session?:Record<string,any>}} [preview]
    * @returns {DispatchResolution}
    */
-  function resolveForDispatch(workspace, bead_snapshot) {
-    const queue = queueStore.snapshot(workspace);
+  function resolveForDispatch(workspace, bead_snapshot, preview) {
+    const queue = preview?.queue ?? queueStore.snapshot(workspace);
     const quick_fix = bead_snapshot?.route === 'quick_fix';
     const catalog = runtimeCatalog();
     // The queue keeps an unlisted Codex pinned model verbatim (UI-gpac §3.3);
@@ -372,24 +374,47 @@ export function createExecPresetCoordinator(options) {
     ) {
       delete settings.orchestration_speed;
     }
-    const raw_exec = resolveExecSettings({
-      bead: bead_snapshot,
-      defaults: settings
-    });
+    let raw_exec;
+    try {
+      raw_exec = bead_snapshot?.difficulty_input
+        ? resolveAssignment(
+            bead_snapshot,
+            settings,
+            queue,
+            preview?.presets ?? snapshot(),
+            preview?.session ?? bead_snapshot.session_defaults
+          )
+        : resolveExecSettings({ bead: bead_snapshot, defaults: settings });
+    } catch {
+      raw_exec = resolveExecSettings({
+        bead: bead_snapshot,
+        defaults: settings
+      });
+    }
     const exec = Object.freeze({
       ...raw_exec,
       stamped_keys: Object.freeze([...raw_exec.stamped_keys])
     });
     const profile = quick_fix ? 'quick_fix' : 'general';
+    const assignment = /** @type {any} */ (exec).difficulty;
+    const assigned_preset =
+      assignment?.mode === 'preset' &&
+      ['auto', 'mixed'].includes(assignment.source)
+        ? assignment.preset_id
+        : null;
     return Object.freeze({
       ok: true,
-      exec_preset: dispatchPreset(
-        /** @type {Record<string, any>} */ (/** @type {unknown} */ (queue))[
-          APPLIED_PRESET_FIELDS[profile]
-        ],
-        bead_snapshot,
-        profile
-      ),
+      exec_preset: preview
+        ? null
+        : dispatchPreset(
+            /** @type {Record<string, any>} */ (/** @type {unknown} */ (queue))[
+              APPLIED_PRESET_FIELDS[profile]
+            ],
+            assigned_preset
+              ? { ...bead_snapshot, applied_exec_preset: assigned_preset }
+              : bead_snapshot,
+            profile
+          ),
       // Retired fields remain null for older consumers.
       preset_id: null,
       preset_revision: null,

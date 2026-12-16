@@ -1,0 +1,770 @@
+import { html, render } from 'lit-html';
+
+/** @type {Record<string,string>} */
+export const GRADE_LABELS = {
+  simple: '단순',
+  moderate: '보통',
+  complex: '복잡',
+  expert: '고난도'
+};
+/** @type {Record<string,string>} */
+const RATINGS = {
+  design_ai: '설계 AI',
+  quick_fix_ai: '빠른 수정 AI',
+  jev: 'JEV',
+  manual: '수동'
+};
+/** @type {Record<string,string>} */
+const SOURCES = {
+  auto: '자동',
+  manual: '수동',
+  workspace: '저장소',
+  mixed: '혼합'
+};
+/** @type {Record<string,string>} */
+const STATUS = {
+  unrated: '미판정',
+  pending: '판정 보류',
+  stale: '지난 판정',
+  unconfirmed: '판본 미확정',
+  read_error: '조회 실패',
+  unsupported: '미지원',
+  denied: '권한 없음',
+  changed: '변경됨 · 다시 비교하세요',
+  applied: '반영됨',
+  unknown: '결과 미확인',
+  missing: '미전송',
+  stopped: '중단됨',
+  failed: '실패',
+  conflict: '충돌',
+  preset_unavailable: '프리셋 미연결 또는 사용 불가',
+  effort_unavailable: 'effort 미연결',
+  incompatible: '설정 충돌 · 자동 배정 생략'
+};
+/** @type {Record<string,string>} */
+const AXES = {
+  requirements: '요구사항',
+  diagnosis: '원인 진단',
+  impact: '변경 영향',
+  state: '상태 관리',
+  verification: '검증',
+  failure: '실패 영향'
+};
+/** @type {Record<string,string>} */
+const FLOORS = {
+  concurrency: '동시성',
+  data_integrity: '데이터 정합성',
+  intermittent_unknown: '원인 불명 간헐 장애',
+  irreversible_loss: '복구 어려운 손실'
+};
+
+/** @param {any} row */
+function identity(row) {
+  return row.root_dir + '\u0000' + row.id;
+}
+function requestId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) =>
+    value.toString(16).padStart(2, '0')
+  ).join('');
+}
+/** @param {any} rating */
+function gradeText(rating) {
+  return rating?.grade
+    ? GRADE_LABELS[rating.grade] + ' · ' + RATINGS[rating.rating_source]
+    : STATUS[rating?.status] || '';
+}
+/** @param {any} item
+ * @param {string} label
+ * @param {string} key */
+function chip(item, label, key) {
+  return label
+    ? html`<button
+        type="button"
+        class="ui-chip ctl-chip ctl-chip--label difficulty-chip"
+        data-difficulty=${key}
+        data-root-dir=${item.root_dir || ''}
+        data-rating-id=${item.id || item.bead_id}
+      >
+        ${label}
+      </button>`
+    : '';
+}
+/** @param {any} item */
+export function difficultyChip(item) {
+  return chip(item, gradeText(item.difficulty), 'rating');
+}
+/** @param {any} item */
+export function assignmentChip(item) {
+  const d = item.difficulty;
+  return d?.source
+    ? chip(
+        item,
+        (d.name || '실행 설정') + ' · ' + SOURCES[d.source],
+        'assignment'
+      )
+    : '';
+}
+
+/** @param {any} row
+ * @param {any} filter */
+export function matchesDifficulty(row, filter) {
+  const d = row.difficulty;
+  return (
+    (!filter.grade || filter.grade === (d?.grade || d?.status)) &&
+    (!filter.rating_source || filter.rating_source === d?.rating_source) &&
+    (!filter.source || filter.source === d?.source) &&
+    (!filter.mismatch || d?.mismatch === true)
+  );
+}
+
+/** @param {any[]} rows
+ * @param {string} mode
+ * @param {any} filter
+ * @param {Set<string>} selected */
+export function selectTargets(rows, mode, filter, selected) {
+  const unique = new Map(rows.map((row) => [identity(row), row]));
+  return [...unique.values()].filter((row) => {
+    if (row.fields === null || row.editable === false) {
+      return false;
+    }
+    if (mode === 'selected') {
+      return selected.has(identity(row));
+    }
+    if (row.difficulty?.rating_source === 'manual') {
+      return false;
+    }
+    return mode === 'filtered'
+      ? (!filter.visible || filter.visible.has(identity(row))) &&
+          matchesDifficulty(row, filter)
+      : row.difficulty?.status === 'unrated';
+  });
+}
+
+/** @param {any} filter
+ * @param {()=>void} refresh */
+export function difficultyFilters(filter, refresh) {
+  /** @param {string} key
+   * @param {string} label
+   * @param {Record<string,string>} values */
+  function select(key, label, values) {
+    return html`<select
+      class="ui-select"
+      aria-label=${label}
+      @change=${(/** @type {Event} */ e) => {
+        filter[key] = /** @type {HTMLSelectElement} */ (e.target).value;
+        refresh();
+      }}
+    >
+      <option value="" ?selected=${!filter[key]}>${label}</option>
+      ${Object.entries(values).map(
+        ([token, name]) =>
+          html`<option value=${token} ?selected=${token === filter[key]}>
+            ${name}
+          </option>`
+      )}
+    </select>`;
+  }
+  return html`<div class="difficulty-line">
+    ${select('grade', '난이도', {
+      ...GRADE_LABELS,
+      unrated: '미판정',
+      pending: '판정 보류',
+      stale: '지난 판정'
+    })}
+    ${select('rating_source', '판정 출처', RATINGS)}
+    ${select('source', '배정 출처', SOURCES)}
+    <label class="ui-field"
+      ><input
+        type="checkbox"
+        .checked=${!!filter.mismatch}
+        @change=${() => {
+          filter.mismatch = !filter.mismatch;
+          refresh();
+        }}
+      />추천과 다름</label
+    >
+  </div>`;
+}
+
+/** @param {any} item */
+function historyRow(item) {
+  if (!item) {
+    return '';
+  }
+  return html`<div class="difficulty-entry">
+    <strong
+      >${GRADE_LABELS[item.grade] || '판정 보류'} ·
+      ${RATINGS[item.source]}</strong
+    >
+    ${item.at} ${item.model || ''}
+    <div>
+      판본 ${item.revision}
+      ${item.rubric_version ? '· 기준 v' + item.rubric_version : ''}
+    </div>
+    ${item.scores
+      ? html`<div>
+          ${Object.keys(AXES)
+            .map((key) => AXES[key] + ' ' + (item.scores[key] ?? '?'))
+            .join(' · ')}
+          · 합계 ${item.total ?? '보류'}
+        </div>`
+      : ''}
+    ${item.floors?.length
+      ? html`<div>
+          하한 ·
+          ${item.floors
+            .map((/** @type {string} */ key) => FLOORS[key])
+            .join(', ')}
+        </div>`
+      : ''}
+    ${item.reason || ''}
+  </div>`;
+}
+
+/** @param {any} assignment
+ * @param {string} heading */
+function assignmentDetails(assignment, heading) {
+  if (!assignment?.values) {
+    return '';
+  }
+  const values = assignment.values;
+  const recommended = assignment.recommendation || {};
+  const keys = new Set([...Object.keys(recommended), ...Object.keys(values)]);
+  return html`<details class="difficulty-entry" open>
+    <summary>
+      ${heading} · ${assignment.name || '실행 설정'} ·
+      ${SOURCES[assignment.source]}
+      ${assignment.mismatch ? '· 추천과 다름' : ''}
+    </summary>
+    ${assignment.session_read_failed
+      ? html`<div class="ui-notice ui-notice--warn">
+          저장소의 구현·리뷰 설정을 읽지 못해 이 실행의 기본값을 확인할 수
+          없습니다.
+        </div>`
+      : ''}
+    ${assignment.reason
+      ? html`<div class="ui-notice">
+          ${STATUS[assignment.reason] || assignment.reason}
+        </div>`
+      : ''}
+    ${[...keys].map(
+      (key) =>
+        html`<div>
+          ${key} · 추천 ${recommended[key] || '—'} → ${values[key] || '—'}
+          (${SOURCES[assignment.sources?.[key]] || '미확인'})
+        </div>`
+    )}
+    ${assignment.observed_effort &&
+    assignment.observed_effort !== values.orchestration_effort
+      ? html`<div>관측한 effort · ${assignment.observed_effort}</div>`
+      : ''}
+  </details>`;
+}
+
+/** @param {any} transport
+ * @param {any} scope
+ * @param {any} [filters]
+ * @param {any} [recorded] */
+export function openDifficulty(transport, scope, filters = {}, recorded) {
+  if (!transport) {
+    return;
+  }
+  const dialog = document.createElement('dialog');
+  dialog.className = 'difficulty-dialog';
+  dialog.setAttribute(
+    'aria-label',
+    scope.id ? '난이도와 배정' : 'JEV 일괄 판정'
+  );
+  const filter = { ...filters };
+  /** @type {any[]} */
+  let groups = [];
+  /** @type {Set<string>} */
+  const excluded = new Set();
+  /** @type {Set<string>} */
+  const selected = new Set();
+  /** @type {Set<string>} */
+  const accepted = new Set();
+  /** @type {Map<string,any>} */
+  const results = new Map();
+  /** @type {any[]} */
+  let targets = [];
+  let mode = scope.id ? 'selected' : 'unrated';
+  let busy = false;
+  let stopped = false;
+  let notice = '';
+  let request_id = '';
+  const storage = 'bdui.difficulty.' + JSON.stringify(scope);
+  const allRows = () => groups.flatMap((group) => group.rows || []);
+  const included = () => allRows().filter((row) => !excluded.has(row.root_dir));
+  const chosen = () => selectTargets(included(), mode, filter, selected);
+  /** @param {any} row */
+  const target = (row) => ({
+    id: row.id,
+    root_dir: row.root_dir,
+    version: row.version,
+    replace_manual: !!row.manual,
+    request_id
+  });
+  /** @param {string} action
+   * @param {any} input */
+  async function send(action, input) {
+    try {
+      return await transport('difficulty-action', { ...input, action });
+    } catch {
+      return { status: 'unknown' };
+    }
+  }
+  async function load() {
+    busy = true;
+    draw();
+    try {
+      const data = await transport('difficulty-preview', scope);
+      groups = data.groups || [];
+      if (scope.id && allRows()[0] && !allRows()[0].manual) {
+        selected.add(identity(allRows()[0]));
+      }
+      if (!groups.length) {
+        notice = '지원하는 저장소를 확인할 수 없습니다.';
+      }
+    } catch {
+      notice = '목록을 조회하지 못했습니다.';
+    }
+    busy = false;
+    draw();
+  }
+  /** @param {string} action */
+  async function run(action) {
+    if (busy) {
+      return;
+    }
+    busy = true;
+    stopped = false;
+    if (action === 'submit') {
+      request_id = requestId();
+      targets = chosen().map(target);
+      try {
+        localStorage.setItem(storage, JSON.stringify({ request_id, targets }));
+      } catch {
+        notice = '요청을 보존할 수 없어 전송하지 않았습니다.';
+        busy = false;
+        targets = [];
+        draw();
+        return;
+      }
+    }
+    draw();
+    for (const input of targets) {
+      const key = identity(input);
+      if (action === 'apply' && !accepted.has(key)) {
+        continue;
+      }
+      if (stopped || !dialog.isConnected) {
+        break;
+      }
+      const result = await send(
+        action,
+        action === 'submit' ? { ...input, confirmed: true } : input
+      );
+      results.set(key, result);
+      if (result.status === 'rated' && !input.replace_manual) {
+        accepted.add(key);
+      } else {
+        accepted.delete(key);
+      }
+      if (
+        action === 'submit' &&
+        ([
+          'key_missing',
+          'http_401',
+          'http_403',
+          'http_429',
+          'http_529'
+        ].includes(result.reason) ||
+          result.status === 'stopped')
+      ) {
+        stopped = true;
+      }
+      draw();
+    }
+    busy = false;
+    draw();
+  }
+  /** @param {any} row
+   * @param {any} change */
+  async function manual(row, change) {
+    if (busy) {
+      return;
+    }
+    busy = true;
+    draw();
+    const intent = {
+      ...target(row),
+      request_id: requestId(),
+      ...change
+    };
+    let result = await send('manual', intent);
+    if (result.status === 'unknown') {
+      result = await send('lookup', intent);
+    }
+    notice = STATUS[result.status] || '저장 실패';
+    await load();
+  }
+  /** @param {any} row */
+  function details(row) {
+    if (!row) {
+      return '';
+    }
+    const history = Array.isArray(row.records?.history)
+      ? row.records.history
+      : [];
+    return html`<div class="difficulty-stack">
+      <strong>${row.id} · ${row.title} · ${gradeText(row.difficulty)}</strong>
+      ${historyRow(row.manual)}${row.difficulty?.status === 'stale'
+        ? '지난 판정'
+        : ''}${historyRow(row.records?.current)}
+      ${history.length
+        ? html`<details>
+            <summary>이전 판정 ${history.length}건</summary>
+            ${[...history].reverse().map(historyRow)}
+          </details>`
+        : ''}
+      ${assignmentDetails(recorded, '실행 기록')}${assignmentDetails(
+        row.difficulty,
+        '다음 실행'
+      )}
+      ${row.editable
+        ? html`<div class="difficulty-line">
+            <label
+              >등급 직접 지정
+              <select
+                class="ui-select"
+                ?disabled=${busy}
+                @change=${(/** @type {Event} */ e) =>
+                  manual(row, {
+                    grade: /** @type {HTMLSelectElement} */ (e.target).value
+                  })}
+              >
+                ${Object.entries({ '': '수동 해제', ...GRADE_LABELS }).map(
+                  ([key, name]) =>
+                    html`<option
+                      value=${key}
+                      ?selected=${(row.manual?.grade || '') === key}
+                    >
+                      ${name}
+                    </option>`
+                )}
+              </select></label
+            >
+            <label
+              >배정 방식
+              <select
+                class="ui-select"
+                ?disabled=${busy}
+                @change=${(/** @type {Event} */ e) =>
+                  manual(row, {
+                    mode: /** @type {HTMLSelectElement} */ (e.target).value
+                  })}
+              >
+                ${Object.entries({
+                  inherit: '저장소 따르기',
+                  fixed: '고정',
+                  effort: 'effort만 자동',
+                  preset: '프리셋 자동'
+                }).map(
+                  ([key, name]) =>
+                    html`<option value=${key} ?selected=${row.mode === key}>
+                      ${name}
+                    </option>`
+                )}
+              </select></label
+            >
+          </div>`
+        : ''}
+    </div>`;
+  }
+  /** @param {Set<string>} set
+   * @param {string} key */
+  function toggle(set, key) {
+    if (set.has(key)) {
+      set.delete(key);
+    } else {
+      set.add(key);
+    }
+    draw();
+  }
+  /** @param {any} row */
+  function choice(row) {
+    const key = identity(row);
+    return html`<div class="difficulty-entry">
+      <label
+        ><input
+          type="checkbox"
+          .checked=${selected.has(key)}
+          ?disabled=${!row.fields || !row.editable || busy}
+          @change=${() => {
+            mode = 'selected';
+            toggle(selected, key);
+          }}
+        />
+        ${row.id} · ${gradeText(row.difficulty)} ${row.title}</label
+      >
+      ${row.manual ? ' · 수동 교체는 직접 선택이 필요합니다.' : ''}
+      ${!row.fields || !row.editable
+        ? html`<div class="ui-notice">
+            전송 제외 ·
+            ${!row.revision
+              ? '판본 미확정'
+              : !row.editable
+                ? '종료된 이슈'
+                : !row.difficulty?.revision
+                  ? '판본 미확정'
+                  : '자료 확인 필요'}
+          </div>`
+        : ''}
+    </div>`;
+  }
+  /** @param {any} row */
+  function resultRow(row) {
+    const key = identity(row);
+    const data = results.get(key);
+    const issue = allRows().find((item) => identity(item) === key);
+    const rated = data?.status === 'rated';
+    return html`<div class="difficulty-entry">
+      <label
+        ><input
+          type="checkbox"
+          ?disabled=${busy || !rated}
+          .checked=${accepted.has(key)}
+          @change=${() => toggle(accepted, key)}
+        />
+        ${row.root_dir.split('/').pop()} · ${row.id} ·
+        ${gradeText(issue?.difficulty)} →
+        ${rated
+          ? GRADE_LABELS[data.record.grade]
+          : STATUS[data?.status] || (stopped ? '미전송' : '확인 중')}
+        ${rated && data.record.grade === issue?.difficulty?.grade
+          ? ' · 등급 변경 없음'
+          : ''}
+        ${row.replace_manual ? ' · 수동 등급 교체' : ''}
+      </label>
+      ${data?.reason || ''}${historyRow(data?.record)}
+      ${rated
+        ? html`${assignmentDetails(
+            issue?.difficulty,
+            '기존'
+          )}${assignmentDetails(data.proposed, '반영 후')}`
+        : ''}
+    </div>`;
+  }
+  function draw() {
+    const selected_rows = chosen();
+    const has_results = targets.length > 0;
+    const unresolved = targets.some(
+      (row) =>
+        (!stopped && !results.has(identity(row))) ||
+        results.get(identity(row))?.status === 'unknown'
+    );
+    render(
+      html`<section class="difficulty-stack">
+        <div class="difficulty-line">
+          <strong>${scope.id ? '난이도와 배정' : 'JEV 일괄 판정'}</strong>
+          <button type="button" class="op-btn" @click=${() => dialog.close()}>
+            닫기
+          </button>
+        </div>
+        ${scope.id ? details(allRows()[0]) : ''}
+        <span role="status" class="ui-notice"
+          >${busy ? '확인 중…' : notice}</span
+        >
+        <p class="ui-notice">
+          ${scope.all ? '숨긴 저장소를 포함한 연결 저장소 전체' : '현재 저장소'}
+          · 대기열 밖의 열림·진행 중 이슈도 포함합니다. 실행 중인 이슈에는 다음
+          실행부터 반영합니다.
+        </p>
+        ${has_results
+          ? html` <div class="difficulty-line">
+                ${busy
+                  ? html`<button
+                      class="op-btn op-btn--warn"
+                      @click=${() => {
+                        stopped = true;
+                        void send('stop', targets[0]);
+                      }}
+                    >
+                      미전송 중단
+                    </button>`
+                  : html` <button class="op-btn" @click=${() => run('lookup')}>
+                        결과 다시 조회
+                      </button>
+                      <button
+                        class="op-btn"
+                        ?disabled=${unresolved}
+                        @click=${() => {
+                          targets = [];
+                          results.clear();
+                          accepted.clear();
+                          selected.clear();
+                          localStorage.removeItem(storage);
+                          void load();
+                        }}
+                      >
+                        새 비교
+                      </button>
+                      <button
+                        class="op-btn op-btn--primary"
+                        ?disabled=${!accepted.size}
+                        @click=${() => run('apply')}
+                      >
+                        선택한 판정 반영 (${accepted.size})
+                      </button>`}
+              </div>
+              ${targets.map(resultRow)}`
+          : html` ${!scope.id
+                ? html`<div class="difficulty-line">
+                      ${Object.entries({
+                        unrated: '미판정만',
+                        selected: '선택한 이슈',
+                        filtered: '현재 필터 결과'
+                      }).map(
+                        ([key, label]) =>
+                          html`<button
+                            class="op-btn"
+                            aria-pressed=${mode === key}
+                            @click=${() => {
+                              mode = key;
+                              draw();
+                            }}
+                          >
+                            ${label}
+                          </button>`
+                      )}
+                    </div>
+                    ${mode === 'filtered'
+                      ? html`<span class="ui-notice"
+                          >현재 보이는 후보 중 전송 가능한
+                          ${selected_rows.length}건 · 수동 등급은 직접
+                          선택하세요.</span
+                        >`
+                      : ''}`
+                : ''}
+              ${groups.map((group) => {
+                const root = group.root_dir || '';
+                if (group.error) {
+                  return html`<div class="ui-notice ui-notice--warn">
+                    ${root} · ${STATUS[group.error]}
+                  </div>`;
+                }
+                const count = selected_rows.filter(
+                  (row) => row.root_dir === root
+                ).length;
+                return html`<div>
+                  <label
+                    ><input
+                      type="checkbox"
+                      .checked=${!excluded.has(root)}
+                      @change=${() => toggle(excluded, root)}
+                    />
+                    ${root.split('/').pop()} · 전체 ${group.rows.length}건 ·
+                    대상 ${count}건 · 제외 ${group.rows.length - count}건</label
+                  >
+                  ${!excluded.has(root)
+                    ? html`<details ?open=${!!scope.id || mode === 'selected'}>
+                        <summary>이슈 선택</summary>
+                        ${group.rows.map(choice)}
+                      </details>`
+                    : ''}
+                </div>`;
+              })}
+              <div class="ui-notice">
+                외부 전송 항목 · 작업 요약, 검증 조건, 위험 신호
+              </div>
+              ${selected_rows.map(
+                (row) =>
+                  html`<div class="difficulty-entry">
+                    ${row.id} · ${row.fields.summary}<br />${row.fields
+                      .verification}
+                    · ${row.fields.risks}
+                  </div>`
+              )}
+              <button
+                class="op-btn op-btn--primary"
+                ?disabled=${busy || !selected_rows.length}
+                @click=${() => run('submit')}
+              >
+                ${selected_rows.length}건 판정
+              </button>`}
+      </section>`,
+      dialog
+    );
+  }
+  document.body.append(dialog);
+  dialog.addEventListener(
+    'close',
+    () => {
+      stopped = true;
+      dialog.remove();
+    },
+    { once: true }
+  );
+  if (typeof dialog.showModal === 'function') {
+    dialog.showModal();
+  } else {
+    dialog.open = true;
+  }
+  void load().then(() => {
+    try {
+      const previous = JSON.parse(localStorage.getItem(storage) || 'null');
+      if (previous?.targets?.length) {
+        request_id = previous.request_id;
+        targets = previous.targets;
+        void run('lookup');
+      }
+    } catch {
+      /* Storage availability is required again before sending. */
+    }
+  });
+}
+
+/** @param {any} transport
+ * @param {any} scope
+ * @param {any} filter
+ * @param {any[]} candidates */
+export function difficultyButton(transport, scope, filter, candidates) {
+  return html`<button
+    type="button"
+    class="op-btn"
+    ?disabled=${!transport}
+    @click=${(/** @type {Event} */ event) => {
+      event.stopPropagation();
+      openDifficulty(transport, scope, {
+        ...filter,
+        visible: new Set(candidates.map(identity))
+      });
+    }}
+  >
+    JEV 일괄 판정
+  </button>`;
+}
+
+/** @param {HTMLElement} target
+ * @param {any} transport
+ * @param {any} lanes */
+export function openDifficultyChip(target, transport, lanes) {
+  const button = /** @type {HTMLElement|null} */ (
+    target.closest('[data-difficulty]')
+  );
+  if (!button) {
+    return false;
+  }
+  const { ratingId: id, rootDir: root_dir } = button.dataset;
+  const item = [...lanes.running, ...lanes.done, ...lanes.pr_wait].find(
+    (row) => row.id === id && row.root_dir === root_dir
+  );
+  openDifficulty(
+    transport,
+    { id, root_dir: root_dir || null },
+    {},
+    item?.difficulty
+  );
+  return true;
+}

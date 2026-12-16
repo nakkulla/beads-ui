@@ -185,6 +185,10 @@ UI-251y §2 표의 4번 줄을 두 줄로 나눈다. 두 줄 모두 fail-quiet�
 
 ### 4.3 클릭
 
+**정정(UI-qrte).** 난이도 칩은 점수·하한·근거와 이력, 직접 변경과 JEV 재판정을 연다.
+배정 칩은 역할별 추천과 적용 근거를 연다. 두 칩 모두 기존 복잡 칩의 프리셋 적용과
+복원에 관여하지 않는다.
+
 - Worker `onClick`·Monitor 버튼 분기 모두 `.worker-dep__open` 하나로 네 칩을 받는다.
   Worker는 `openBlocker(dep_id, root_dir)`, Monitor는 `openRow(id, root_dir)` — 두
   래퍼는 그대로 두고 호출 조건만 넓힌다.

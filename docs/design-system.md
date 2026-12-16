@@ -366,6 +366,13 @@ node scripts/ui-overflow-probe.mjs http://127.0.0.1:<port> '#/worker?issue=<id>'
 
 ## 새 기능의 위치와 복귀
 
+UI-qrte의 난이도는 공통 카드 정체성 줄, 배정 출처는 실행 정보 줄에 줄바꿈 가능한
+`.ui-chip`으로 표시한다. 누르면 이력과 설정을 확인하고 닫으면 원래 카드로
+돌아간다. 대기 제목 옆의 `.op-btn`은 전송 전 비교를 연다. 실행 탭의 자동 배정은
+저장소마다 변경한 값만 저장한다. 판본이 달라지면 다시 조회한다. 검증은
+[난이도 설계 U2~U5](superpowers/specs/2026-12-15-issue-difficulty-assignment-design.md#test-scope)를
+따른다.
+
 카드나 설정을 바꿀 때 [기능 장부](ui-baseline.md)에 새 위치와 보존 검사를
 연결한다. 이슈에는 아래 여덟 칸을 채운다. 검증 칸에는 장부 ID를 쓴다. 공통
 위치는 두 보드와 두 배치에서 같아야 한다. 레인 전용이면 표시 조건도 적는다.

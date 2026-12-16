@@ -161,7 +161,7 @@ const session_defaults_cache = new Map();
  * @param {string} root_dir
  * @returns {{ values: Record<string, string|boolean>, warnings: string[], state: 'ready'|'pending' }}
  */
-function cachedSessionDefaultsFor(root_dir) {
+export function cachedSessionDefaultsFor(root_dir) {
   const hit = session_defaults_cache.get(path.resolve(root_dir));
   // An EXPIRED entry is as good as a cold one (spec §9.4): shipping the value it
   // is about to replace would show execution settings the repo no longer has,
@@ -1155,6 +1155,7 @@ export function buildMonitorWorkspacesState(options = {}) {
       // the default, and the 계정 일괄 적용 절 reads its copy source here
       // (UI-8ncz §5).
       provider_limit_policy: queue.provider_limit_policy,
+      ...(queue.difficulty_supported ? { difficulty_supported: true } : {}),
       placement_strategy: queue.placement_strategy,
       runner_catalog,
       // A legacy queue with no key is in the state the default describes: one

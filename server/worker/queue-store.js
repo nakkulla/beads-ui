@@ -338,6 +338,7 @@
  * not re-discover an empty `node_modules` with an `npm ls` round trip. Null
  * when the attempt adopted an existing worktree and nothing was installed.
  * @property {ExecPresetRecord|null} [exec_preset] - Observed dispatch preset, independent of workflow receipts.
+ * @property {Record<string,any>} [difficulty] - Frozen recommendation and applied role values.
  * @property {Record<string, string|null>|null} exec_profile - Recorded selector inputs at dispatch.
  * @property {boolean} observation_checked - A terminal transcript fold already ran successfully.
  * @property {{ cursor: 'base_containment'|'repo_operations'|'post_merge_jobs'|'branch_cleanup'|'parent_close'|'no_change_close'|null, head_sha: string|null, reason: string|null, resolved_by?: string, cleanup_backup?: { path: string, manifest_sha256: string, file_count: number }, cleanup_detail?: { manager_reason: string|null, worktree_removed: boolean, branch_removed: boolean, backup?: { path: string, manifest_sha256: string, file_count: number } }, deploy_operation_id?: string, deploy_wait?: QuickfixDeployWait, deploy_skip_request_id?: string, deploy_submitting?: true, incident?: string, failed_step?: string }|null} quickfix_landing -
@@ -815,6 +816,7 @@
  * Bead-less session-owned human-needed rows, keyed by row id (UI-gske §3.1).
  * Closed rows stay; nothing deletes them.
  * @property {number} revision - CAS counter; bumped on every mutation.
+ * @property {Record<string,string>} [difficulty_policy]
  * @property {boolean} auto_advance - Whether the scheduler may start sessions.
  * Cold load resets this OFF while retaining the saved ON as restart intent.
  * @property {true} [auto_advance_restart_pending] - Durable pre-restart ON intent.
@@ -3345,6 +3347,7 @@ function normalizeExecPresetRecord(value) {
 // migration that stops part-way still finds its source on the next start. The
 // migration deletes them itself once its completion marker is written.
 const KNOWN_QUEUE_FIELDS = new Set([
+  'difficulty_policy',
   'followup_requests',
   'followup_invalid_through',
   'applied_exec_preset',
@@ -6057,6 +6060,7 @@ export function makeAttempt(fields) {
         ? fields.worktree_setup
         : null,
     exec_preset: normalizeExecPresetRecord(fields.exec_preset),
+    ...(isRecord(fields.difficulty) ? { difficulty: fields.difficulty } : {}),
     observation_checked: fields.observation_checked === true,
     exec_profile:
       fields.exec_profile &&
@@ -7653,6 +7657,11 @@ function normalizeQueue(raw) {
     q.auto_advance_restart_pending = true;
   }
   q.applied_exec_preset = normalizeAppliedExecPreset(raw.applied_exec_preset);
+  if (isRecord(raw.difficulty_policy)) {
+    q.difficulty_policy = /** @type {Record<string,string>} */ (
+      raw.difficulty_policy
+    );
+  }
   q.applied_quick_fix_preset = normalizeAppliedExecPreset(
     raw.applied_quick_fix_preset
   );
@@ -17635,6 +17644,18 @@ export function createQueueStore(options = {}) {
           version: SESSION_DEFAULTS_MIGRATION_VERSION,
           at: Date.now()
         };
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {number} revision
+     * @param {Record<string,string>} policy
+     */
+    setDifficultyPolicy(workspace, revision, policy) {
+      return applyMutation(workspace, revision, (next) => {
+        next.difficulty_policy = { ...policy };
         return true;
       });
     },

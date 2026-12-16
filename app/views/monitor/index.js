@@ -61,6 +61,11 @@ import {
 import { openDeferDialog } from '../worker/defer-dialog.js';
 import { confirmExclusion } from '../worker/deploy-exclusion.js';
 import {
+  difficultyButton,
+  difficultyFilters,
+  openDifficultyChip
+} from '../worker/difficulty.js';
+import {
   resolveLaunchText,
   runExternalWaitAction,
   sessionResumeToast,
@@ -570,6 +575,7 @@ export function createMonitorView(mount_element, options) {
   let running_sort = loadRunningSort();
   /** @type {CandidateFilter} */
   let candidate_filter = loadCandidateFilter();
+  const difficulty_filter = {};
   const stored_sort = loadCandidateSort();
   /** @type {import('../worker/candidate-sort.js').CandidateSortState} */
   let candidate_sort = stored_sort.sort;
@@ -2588,6 +2594,9 @@ export function createMonitorView(mount_element, options) {
    */
   function candidateFilterStrip() {
     return html`<div class="worker-filter">
+      ${difficultySupported()
+        ? difficultyFilters(difficulty_filter, doRender)
+        : ''}
       <label class="ui-field worker-filter__tgl" title="blocked 이슈 표시">
         <input
           type="checkbox"
@@ -2728,7 +2737,14 @@ export function createMonitorView(mount_element, options) {
       </select>`;
     }
     if (lane === 'queue') {
-      return placement_panel.headerControls();
+      return html`${placement_panel.headerControls()}${difficultySupported()
+        ? difficultyButton(
+            transport,
+            { all: true },
+            difficulty_filter,
+            lanes.runnable
+          )
+        : ''}`;
     }
     return '';
   }
@@ -2759,6 +2775,7 @@ export function createMonitorView(mount_element, options) {
       done_since: closedRangeSince(done_range, nowFn()),
       running_sort,
       candidate_filter,
+      difficulty_filter,
       candidate_chain: candidate_sort,
       group_by_repo,
       // 점검 Bead는 후보에서 빼기만 한다 — 점검 선반은 Worker 탭에만 그린다 (§9).
@@ -2919,6 +2936,9 @@ export function createMonitorView(mount_element, options) {
     };
   }
 
+  function difficultySupported() {
+    return adoptedWorkspaces()?.some((row) => row.difficulty_supported);
+  }
   function doRender() {
     if (mount_element.hidden) {
       // 숨긴 탭은 pipeline·viewport·지연 callback 어느 쪽으로 들어와도 DOM을
@@ -3925,6 +3945,9 @@ export function createMonitorView(mount_element, options) {
     const after_drag = lane_drag.consumeClickSuppression();
     const target = /** @type {HTMLElement|null} */ (ev.target);
     if (!target || typeof target.closest !== 'function') {
+      return;
+    }
+    if (openDifficultyChip(target, transport, lanes)) {
       return;
     }
     const spec_button = /** @type {HTMLButtonElement|null} */ (

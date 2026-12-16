@@ -1,0 +1,217 @@
+{
+  "schema_version": 1,
+  "issue_difficulty": {
+    "version": 1,
+    "tool": "workflow/scripts/issue-difficulty.py",
+    "rubric": {
+      "version": 1,
+      "minimum": {
+        "simple": 0,
+        "moderate": 3,
+        "complex": 6,
+        "expert": 9
+      },
+      "axes": {
+        "requirements": [
+          "Behavior and boundaries settled",
+          "Some judgment needed",
+          "Interpretation changes the outcome"
+        ],
+        "diagnosis": [
+          "Known cause or new behavior",
+          "Trace a path",
+          "Intermittent reproduction or hypothesis testing"
+        ],
+        "impact": [
+          "Isolated",
+          "Several modules",
+          "Several systems or an external contract"
+        ],
+        "state": [
+          "No transitions",
+          "Sequential transitions",
+          "Concurrency or recovery or data integrity"
+        ],
+        "verification": [
+          "Automated",
+          "Integration required",
+          "Human judgment required"
+        ],
+        "failure": [
+          "Easy rollback",
+          "Feature interruption",
+          "Data loss or permission or security risk"
+        ]
+      },
+      "floors": {
+        "concurrency": {
+          "grade": "complex",
+          "evidence": "Concurrent updates or coordination"
+        },
+        "data_integrity": {
+          "grade": "complex",
+          "evidence": "Data consistency at risk"
+        },
+        "intermittent_unknown": {
+          "grade": "complex",
+          "evidence": "Intermittent fault with unknown cause"
+        },
+        "irreversible_loss": {
+          "grade": "expert",
+          "evidence": "Data loss difficult to reverse"
+        }
+      }
+    },
+    "revision": {
+      "design_ai": "spec_review_sha",
+      "shared": "registered_revision_and_task",
+      "quick_fix_ai": "description_utf8_sha256_first_12_hex",
+      "jev": "confirmed_input_revision"
+    },
+    "statuses": [
+      "unrated",
+      "rated",
+      "pending",
+      "stale",
+      "unsupported",
+      "read_error",
+      "unconfirmed"
+    ],
+    "record_set": {
+      "required": [
+        "schema_version",
+        "current",
+        "history"
+      ],
+      "current": "issue_difficulty.record",
+      "history": "oldest_first_prior_records"
+    },
+    "record": {
+      "required": [
+        "id",
+        "source",
+        "at",
+        "revision",
+        "rubric_version",
+        "status",
+        "scores",
+        "floors",
+        "reason",
+        "total",
+        "grade"
+      ],
+      "optional": [
+        "model",
+        "task"
+      ],
+      "id": "uuid_hex",
+      "at": "iso8601_utc",
+      "source": [
+        "design_ai",
+        "quick_fix_ai",
+        "jev"
+      ],
+      "status": [
+        "rated",
+        "pending"
+      ],
+      "scores": "rubric_axes_integer_0_to_2_or_null",
+      "floors": "rubric_floor_keys",
+      "pending": {
+        "total": null,
+        "grade": null
+      }
+    },
+    "manual": {
+      "required": [
+        "schema_version",
+        "id",
+        "source",
+        "at",
+        "revision",
+        "grade"
+      ],
+      "source": "manual",
+      "grade": "issue_difficulty.rubric.minimum",
+      "clear": "unset_metadata"
+    },
+    "mode": {
+      "required": [
+        "schema_version",
+        "mode"
+      ],
+      "mode": [
+        "inherit",
+        "fixed",
+        "effort",
+        "preset"
+      ]
+    },
+    "request": {
+      "identity": [
+        "request_id",
+        "workspace",
+        "issue_id"
+      ],
+      "required": [
+        "schema_version",
+        "request_id",
+        "workspace",
+        "issue_id",
+        "revision",
+        "confirmed",
+        "transmission_allowed",
+        "fields"
+      ],
+      "fields": {
+        "summary": 1200,
+        "verification": 600,
+        "risks": 600
+      },
+      "statuses": [
+        "missing",
+        "unknown",
+        "failed",
+        "stopped",
+        "conflict",
+        "rated",
+        "pending"
+      ],
+      "stop": [
+        "key_missing",
+        "http_401",
+        "http_403",
+        "http_429",
+        "http_529"
+      ],
+      "max_sends_per_target": 1
+    },
+    "execution": {
+      "env": "BDUI_EXECUTION_RECOMMENDATION",
+      "attempt_env": "BDUI_ATTEMPT_ID",
+      "required": [
+        "schema_version",
+        "issue_id",
+        "attempt_id",
+        "route",
+        "settings"
+      ],
+      "settings": [
+        "impl_runtime",
+        "impl_model",
+        "impl_effort",
+        "impl_speed",
+        "impl_review_model",
+        "impl_review_effort",
+        "impl_review_speed"
+      ],
+      "precedence": [
+        "current_user",
+        "bead_metadata",
+        "execution_recommendation",
+        "workspace_kv",
+        "harness_default"
+      ]
+    }
+  }
+}
