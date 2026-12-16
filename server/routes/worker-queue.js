@@ -787,12 +787,24 @@ function externalWaitHandler(method) {
       method === 'get' ? req.query.root_dir : body.root_dir
     );
     const wait_id = req.params.id;
+    if (workspace === null) {
+      res.status(400).json({
+        ok: false,
+        error: 'bad_request',
+        message:
+          'root_dir could not be verified as a registered workspace root; send the absolute workspace root path, not a worktree path'
+      });
+      return;
+    }
     if (
-      workspace === null ||
-      (method !== 'register' &&
-        (typeof wait_id !== 'string' || !WAIT_ID_RE.test(wait_id)))
+      method !== 'register' &&
+      (typeof wait_id !== 'string' || !WAIT_ID_RE.test(wait_id))
     ) {
-      res.status(400).json({ ok: false, error: 'bad_request' });
+      res.status(400).json({
+        ok: false,
+        error: 'bad_request',
+        message: 'wait_id is not a valid external wait id'
+      });
       return;
     }
     try {

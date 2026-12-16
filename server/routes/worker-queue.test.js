@@ -213,7 +213,12 @@ test.each([
 
   expect(result).toMatchObject({
     status: 400,
-    body: { ok: false, error: 'bad_request' },
+    body: {
+      ok: false,
+      error: 'bad_request',
+      message:
+        'root_dir could not be verified as a registered workspace root; send the absolute workspace root path, not a worktree path'
+    },
     cache_control: 'no-store'
   });
 });
@@ -227,7 +232,14 @@ test.each(['', '/hold', '/check', '/stop', '/resume'])(
       suffix === ''
     );
 
-    expect(result.status).toBe(400);
+    expect(result).toMatchObject({
+      status: 400,
+      body: {
+        ok: false,
+        error: 'bad_request',
+        message: 'wait_id is not a valid external wait id'
+      }
+    });
   }
 );
 
