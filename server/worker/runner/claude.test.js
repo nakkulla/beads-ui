@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
 import { workRecoveryReadinessEnv } from '../work-recovery-policy.js';
 import {
+  WORKER_DISALLOWED_TOOLS,
   WORKER_SETTINGS_OVERRIDE,
   acquireClaudeLaunch,
   claudeSpec,
@@ -1403,6 +1404,80 @@ describe('runner/claude 능력 축소 플래그 부재 가드 (UI-ucq6 §변경 
     for (const flag of NARROWING_FLAGS) {
       expect(args).not.toContain(flag);
     }
+  });
+});
+
+describe('runner/claude unused tool definitions (UI-lc8p)', () => {
+  /**
+   * The value following `--disallowedTools` and the argument after it.
+   *
+   * @param {string[]} args
+   * @returns {{ value: string|undefined, next: string|undefined }}
+   */
+  function disallowedOf(args) {
+    const i = args.indexOf('--disallowedTools');
+    return i >= 0
+      ? { value: args[i + 1], next: args[i + 2] }
+      : { value: undefined, next: undefined };
+  }
+
+  // The flag is variadic (`<tools...>`): the argument after the one value must
+  // be another flag, or the CLI reads the task prompt as a tool name.
+  const EXPECTED = {
+    value: 'Workflow,ScheduleWakeup,ShareOnboardingGuide,ReportFindings',
+    next: '--append-system-prompt'
+  };
+
+  test('names exactly the four unused tools', () => {
+    expect(WORKER_DISALLOWED_TOOLS).toEqual([
+      'Workflow',
+      'ScheduleWakeup',
+      'ShareOnboardingGuide',
+      'ReportFindings'
+    ]);
+  });
+
+  test('drops the four tools from a new headless launch', () => {
+    const spec = claudeSpec();
+
+    const { args } = spec.buildArgv(BEAD, WS, { model: 'opus' });
+
+    expect(disallowedOf(args)).toEqual(EXPECTED);
+  });
+
+  test('drops the four tools from a resumed headless launch', () => {
+    const spec = claudeSpec();
+
+    const { args } = spec.buildArgv(BEAD, WS, {
+      model: 'opus',
+      resume_session_id: 'sid-xyz'
+    });
+
+    expect(disallowedOf(args)).toEqual(EXPECTED);
+  });
+
+  test('drops the four tools from a new hub launch', () => {
+    const spec = claudeSpec();
+
+    const { args } = spec.buildArgv(BEAD, WS, {
+      model: 'opus',
+      hub: true,
+      session_id: 'sid-new'
+    });
+
+    expect(disallowedOf(args)).toEqual(EXPECTED);
+  });
+
+  test('drops the four tools from a resumed hub launch', () => {
+    const spec = claudeSpec();
+
+    const { args } = spec.buildArgv(BEAD, WS, {
+      model: 'opus',
+      hub: true,
+      resume_session_id: 'sid-xyz'
+    });
+
+    expect(disallowedOf(args)).toEqual(EXPECTED);
   });
 });
 
