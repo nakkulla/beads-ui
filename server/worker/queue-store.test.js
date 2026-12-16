@@ -21816,3 +21816,250 @@ describe('strict queue snapshot (UI-xm29 §4.4 remove)', () => {
     );
   });
 });
+
+describe('worker/queue-store settle merged pr_wait (UI-sdcc)', () => {
+  const MERGED = 'c'.repeat(40);
+
+  /**
+   * @param {(raw: Record<string, any>) => void} [patch]
+   */
+  function seedStoppedMergedRows(patch) {
+    const store = createQueueStore();
+    for (const bead_id of ['UI-a', 'UI-b']) {
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: `att-${bead_id}`,
+          bead_id,
+          target_base: 'main',
+          base_oid: 'b'.repeat(40)
+        }
+      });
+      store.moveToPrWait(WS, {
+        bead_id,
+        attempt_id: `att-${bead_id}`,
+        patch: { status: 'done', finished_at: 1 }
+      });
+      store.enqueueCompletionIntent(WS, {
+        root_bead_id: bead_id,
+        source_attempt_id: `att-${bead_id}`,
+        target_base: 'main',
+        subject: {
+          role: 'root',
+          bead_id,
+          pr_url: 'https://github.com/o/r/pull/1',
+          head_sha: 'a'.repeat(40),
+          base_sha: 'b'.repeat(40),
+          merged_sha: null
+        }
+      });
+    }
+    const raw = JSON.parse(fs.readFileSync(queueFilePath(WS), 'utf8'));
+    for (const bead_id of ['UI-a', 'UI-b']) {
+      const row = raw.pr_wait.find(
+        (/** @type {{bead_id: string}} */ entry) => entry.bead_id === bead_id
+      );
+      row.merge_sha = MERGED;
+      raw.cleanup_failed[bead_id] = {
+        step: 'branch_cleanup',
+        reason: 'script_failed',
+        bd_restore: null,
+        at: 1,
+        detail: null
+      };
+      raw.fix_waits[bead_id] = {
+        bead_id,
+        rig: 'UI',
+        failure_identity: 'verify:boom',
+        entered_at: 1,
+        state: 'waiting'
+      };
+      raw.attempts[`retry-${bead_id}`] = {
+        attempt_id: `retry-${bead_id}`,
+        bead_id,
+        status: 'retry_wait',
+        started_at: 2,
+        finished_at: 3,
+        retry: {
+          cause: 'provider_capacity',
+          attempts: 1,
+          max: 3,
+          next_at: 5000,
+          origin_attempt_id: `att-${bead_id}`
+        }
+      };
+    }
+    raw.merge_queue = [
+      { bead_id: 'UI-a', resolution_rounds: 0, rebase_rounds: 0 },
+      { bead_id: 'UI-b', resolution_rounds: 0, rebase_rounds: 0 }
+    ];
+    raw.lineages = ['UI-a', 'UI-b'].map((bead_id) => ({
+      bead_id,
+      origin_attempt_id: `att-${bead_id}`,
+      cause: 'provider_capacity',
+      next_at: 5000,
+      attempts: 1
+    }));
+    patch?.(raw);
+    fs.writeFileSync(queueFilePath(WS), JSON.stringify(raw));
+    return createQueueStore();
+  }
+
+  test('moves the stopped merged row to done', () => {
+    const store = seedStoppedMergedRows();
+
+    const result = store.settleMergedPrWait(WS, {
+      bead_id: 'UI-a',
+      merge_sha: MERGED
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.queue.pr_wait.map((entry) => entry.bead_id)).toEqual([
+      'UI-b'
+    ]);
+    expect(result.queue.done.map((entry) => entry.bead_id)).toEqual(['UI-a']);
+  });
+
+  test('clears the settled bead records and keeps the other bead records', () => {
+    const store = seedStoppedMergedRows();
+
+    const result = store.settleMergedPrWait(WS, {
+      bead_id: 'UI-a',
+      merge_sha: MERGED
+    });
+
+    const q = result.queue;
+    expect(Object.keys(q.cleanup_failed)).toEqual(['UI-b']);
+    expect(Object.keys(q.fix_waits)).toEqual(['UI-b']);
+    expect(Object.keys(q.completion_intents)).toEqual(['UI-b']);
+    expect(q.merge_queue.map((entry) => entry.bead_id)).toEqual(['UI-b']);
+    expect(q.lineages.map((lineage) => lineage.bead_id)).toEqual(['UI-b']);
+    expect(q.attempts['retry-UI-a'].retry?.next_at).toBeNull();
+    expect(q.attempts['retry-UI-b'].retry?.next_at).toBe(5000);
+  });
+
+  test('keeps the settled bead off the retry ladder after a reload', () => {
+    const store = seedStoppedMergedRows();
+    store.settleMergedPrWait(WS, { bead_id: 'UI-a', merge_sha: MERGED });
+
+    const reloaded = createQueueStore().load(WS);
+
+    expect(reloaded.lineages.map((lineage) => lineage.bead_id)).toEqual([
+      'UI-b'
+    ]);
+    expect(reloaded.done.map((entry) => entry.bead_id)).toEqual(['UI-a']);
+  });
+
+  test.each([
+    ['not_in_pr_wait', 'UI-x', MERGED, undefined],
+    [
+      'merge_sha_missing',
+      'UI-a',
+      MERGED,
+      (/** @type {Record<string, any>} */ raw) => {
+        raw.pr_wait[0].merge_sha = null;
+      }
+    ],
+    ['merge_sha_changed', 'UI-a', 'd'.repeat(40), undefined],
+    [
+      'cleanup_not_stopped',
+      'UI-a',
+      MERGED,
+      (/** @type {Record<string, any>} */ raw) => {
+        delete raw.cleanup_failed['UI-a'];
+      }
+    ],
+    [
+      'attempt_running',
+      'UI-a',
+      MERGED,
+      (/** @type {Record<string, any>} */ raw) => {
+        raw.attempts['live-UI-a'] = {
+          attempt_id: 'live-UI-a',
+          bead_id: 'UI-a',
+          status: 'running',
+          started_at: 4
+        };
+      }
+    ],
+    [
+      'conversation_open',
+      'UI-a',
+      MERGED,
+      (/** @type {Record<string, any>} */ raw) => {
+        raw.interactive_sessions['UI-a:resolve'] = {
+          bead_id: 'UI-a',
+          kind: 'resolve',
+          provider: 'claude',
+          session_id: null,
+          tmux_session: 'bdui',
+          tmux_window: 'w',
+          pane_id: '%1',
+          launched_at: 1,
+          settled_at: null,
+          state: 'live'
+        };
+      }
+    ]
+  ])(
+    'refuses with %s and leaves the queue unchanged',
+    (code, bead_id, sha, patch) => {
+      const store = seedStoppedMergedRows(patch);
+      const before = store.snapshot(WS);
+
+      const result = store.settleMergedPrWait(WS, { bead_id, merge_sha: sha });
+
+      expect(result).toMatchObject({ ok: false, reason: code });
+      expect(store.snapshot(WS)).toEqual(before);
+    }
+  );
+
+  test('refuses with repo_operation_active while a queued deploy names the bead', () => {
+    const store = seedStoppedMergedRows();
+    store.ensureRepoOperation(WS, {
+      operation_id: 'deploy-UI-a',
+      repo_id: WS,
+      kind: 'deploy',
+      subjects: [{ bead_id: 'UI-a', merged_sha: MERGED }],
+      effective_base_sha: 'b'.repeat(40),
+      target_base: 'main',
+      script_mode: '100755',
+      script_blob_sha: 'e'.repeat(40)
+    });
+    const before = store.snapshot(WS);
+
+    const result = store.settleMergedPrWait(WS, {
+      bead_id: 'UI-a',
+      merge_sha: MERGED
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'repo_operation_active'
+    });
+    expect(store.snapshot(WS)).toEqual(before);
+  });
+
+  test('refuses with discard_in_progress while a discard runs for the bead', () => {
+    const store = seedStoppedMergedRows();
+    store.createDiscardOperation(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      operation: {
+        operation_id: 'discard-UI-a',
+        bead_id: 'UI-a',
+        attempt_id: null,
+        process_identity: null,
+        source_snapshot: { repo: '/repo' }
+      }
+    });
+    const before = store.snapshot(WS);
+
+    const result = store.settleMergedPrWait(WS, {
+      bead_id: 'UI-a',
+      merge_sha: MERGED
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'discard_in_progress' });
+    expect(store.snapshot(WS)).toEqual(before);
+  });
+});

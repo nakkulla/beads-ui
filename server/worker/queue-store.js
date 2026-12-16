@@ -8915,6 +8915,67 @@ function completionSourceForAnchor(
 }
 
 /**
+ * Why a person's [완료로 내리기] may not end this `pr_wait` row now, or null
+ * when it may (UI-sdcc). The action reads it before its GitHub checks and the
+ * store write reads it again on the clone it lands on.
+ *
+ * @param {Queue} q
+ * @param {string} bead_id
+ * @param {string} merge_sha - The merge commit the caller re-confirmed.
+ * @returns {string|null}
+ */
+export function settleMergedRefusal(q, bead_id, merge_sha) {
+  const row = q.pr_wait.find((entry) => entry.bead_id === bead_id);
+  if (!row || row.external) {
+    return 'not_in_pr_wait';
+  }
+  if (!isSha(row.merge_sha)) {
+    return 'merge_sha_missing';
+  }
+  if (!isSha(merge_sha) || row.merge_sha !== merge_sha.toLowerCase()) {
+    return 'merge_sha_changed';
+  }
+  if (!q.cleanup_failed[bead_id]) {
+    return 'cleanup_not_stopped';
+  }
+  if (
+    Object.values(q.attempts).some(
+      (attempt) =>
+        attempt.bead_id === bead_id &&
+        (!TERMINAL_ATTEMPT_STATUSES.has(String(attempt.status)) ||
+          hubWindowPending(attempt))
+    )
+  ) {
+    return 'attempt_running';
+  }
+  if (
+    Object.values(q.repo_operations).some(
+      (operation) =>
+        (operation.state === 'queued' || operation.state === 'running') &&
+        operation.subjects.some((subject) => subject.bead_id === bead_id)
+    )
+  ) {
+    return 'repo_operation_active';
+  }
+  if (
+    Object.values(q.discard_operations).some(
+      (operation) =>
+        operation.bead_id === bead_id && discardOperationActive(operation)
+    )
+  ) {
+    return 'discard_in_progress';
+  }
+  if (
+    Object.values(q.interactive_sessions).some(
+      (record) => record.bead_id === bead_id && record.settled_at === null
+    )
+  ) {
+    return 'conversation_open';
+  }
+  return null;
+}
+
+/**
  * The root's Done transition is also the saga's durable completion receipt.
  * Repair children are not keys in this map, so their own cleanup cannot close
  * the root by accident.
@@ -17150,6 +17211,58 @@ export function createQueueStore(options = {}) {
       });
       consumeTerminalReceipts(result, prepared.files, prepared.drain);
       return result;
+    },
+
+    /**
+     * End a merged `pr_wait` row whose cleanup stopped, on a person's
+     * confirmation (UI-sdcc). The caller has already re-confirmed the merge on
+     * GitHub and the remote base; this write re-checks every local refusal on
+     * the clone it lands on so nothing in progress is cut off in between.
+     *
+     * Only the Worker records end here: no verification, deployment, or shared
+     * spec result is written, and the worktree and branch stay untouched.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, merge_sha: string }} input
+     * @returns {QueueOpResult}
+     */
+    settleMergedPrWait(workspace, input) {
+      const { bead_id, merge_sha } = input;
+      /** @type {string|null} */
+      let reason = null;
+      const result = applyUnconditional(workspace, (next) => {
+        reason = settleMergedRefusal(next, bead_id, merge_sha);
+        const row = next.pr_wait.find((entry) => entry.bead_id === bead_id);
+        if (reason !== null || !row) {
+          return false;
+        }
+        removeFromLanes(next, bead_id);
+        removeVerifyRepairs(next, bead_id);
+        releaseLandedLineageLanes(next, new Set([bead_id]));
+        clearFailureResume(next, bead_id, true);
+        delete next.cleanup_failed[bead_id];
+        delete next.fix_waits[bead_id];
+        delete next.completion_intents[bead_id];
+        next.lineages = next.lineages.filter(
+          (lineage) => lineage.bead_id !== bead_id
+        );
+        for (const attempt of Object.values(next.attempts)) {
+          if (
+            attempt.bead_id === bead_id &&
+            attempt.status === 'retry_wait' &&
+            attempt.retry
+          ) {
+            attempt.retry.next_at = null;
+          }
+        }
+        const done_entry = normalizeEntry({ ...row, added_at: now() });
+        if (!done_entry) {
+          return false;
+        }
+        next.done.push(done_entry);
+        return true;
+      });
+      return reason === null ? result : { ...result, reason };
     },
 
     /**

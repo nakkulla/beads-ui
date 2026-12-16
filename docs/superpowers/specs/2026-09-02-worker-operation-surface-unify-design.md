@@ -149,6 +149,7 @@ UI-mdep: 외부 작업 슬롯 6의 `원래 창으로 이동`·`원래 세션 다
 | 보관 행 foot (Worker·Monitor) | `⏸ 보류로 전환` | `op-btn worker-mini__defer` | UI-0d9i — 「보관 N」 행에만, `보관 해제` 바로 뒤; 머지 관측·정리 행에는 서지 않는다. 클릭은 공유 확인 대화상자(`defer-dialog.js`)를 연다 |
 | 보류 카드 foot (Worker·Monitor) | `↺ 되살리기` | `op-btn worker-card__revive` | UI-0d9i — 「보류 N」 카드에만; 같은 `variant:'deferred'` 카드를 쓰는 「자동 점검」 선반에는 서지 않는다. 같은 대화상자의 되살리기 모드 |
 | 사람 답 대기 보류 카드 foot (Worker·Monitor) | `↺ 보류 풀기` | `op-btn worker-card__human-wait-revive` | UI-hkti — 사유는 슬롯 3, 다음 확인일·확인할 때는 슬롯 7 |
+| PR 대기 행 foot (Worker·Monitor) | `완료로 내리기` | `op-btn worker-mini__settle` | UI-sdcc — 정리가 멈춘(`cleanup_failed`) 머지된(`merge_sha`) durable 행에만; `[정리 재시도]`·건너뛰기 버튼 뒤, `취소` 앞. 확인 창 한 번(워크트리·브랜치는 남고 검증·배포 성공 기록은 남지 않는다) 뒤 `worker-pr-wait-settle`을 보낸다. 재료는 `prWaitRowsOf` 하나가 만든다 |
 
 같은 묶음의 이웃 — 실행 타일의 `⏸`·`▤ 세션`·`폐기`·`세션에서 해결`, 행·foot의
 `머지`·`취소`·`폐기` — 는 **높이만** 맞춘다: 묶음 컨테이너(`.rtile__hd-actions`,

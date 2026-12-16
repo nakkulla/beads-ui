@@ -2570,6 +2570,8 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {string} [discard_title] - Tooltip for a refused [폐기]; absent
  * keeps the merge-in-flight wording (UI-dxgz §1).
  * @property {import('./cleanup-retry.js').FailureSkipAction} [failure_skip]
+ * @property {import('./cleanup-retry.js').SettleAction} [settle_action] -
+ * `[완료로 내리기]` material of a merged row whose cleanup stopped (UI-sdcc).
  * @property {string} [merge_label] - Text of the [머지] button; absent renders
  * 머지. A conflicting gate dispatches a resolution session instead of merging,
  * so its button says so (UI-dxgz §2).
@@ -4790,6 +4792,20 @@ export function miniRow(item, options = {}) {
         ${item.failure_skip.label}
       </button>`
     : '';
+  // [완료로 내리기] (UI-sdcc) ends a merged row whose cleanup stopped. It is
+  // drawn quiet: the primary action of a stopped row stays [정리 재시도].
+  const settle_el = item.settle_action
+    ? html`<button
+        type="button"
+        class="op-btn worker-mini__settle"
+        data-bead-id=${item.id}
+        .settleAction=${item.settle_action}
+        ?disabled=${item.settle_action.pending}
+        title="남은 정리를 실행하지 않고 이 행을 완료로 옮깁니다. 워크트리와 브랜치는 남습니다."
+      >
+        완료로 내리기
+      </button>`
+    : '';
   // [취소] takes [머지]'s place while the row waits its turn (UI-5v7d §4). It
   // is drawn quiet like [폐기]: giving up a place in line is cheap and
   // reversible (re-click 머지), so it must not compete with the action button.
@@ -4976,6 +4992,7 @@ export function miniRow(item, options = {}) {
     external_foot_el ||
     merge_step_el ||
     item.failure_skip ||
+    item.settle_action ||
     item.merge_action ||
     item.cancel_action ||
     item.shelve_action ||
@@ -5093,7 +5110,7 @@ export function miniRow(item, options = {}) {
                     'external'
                   )}${external_foot_el}${session_before(
                     'merge'
-                  )}${merge_el}${skip_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}</span
+                  )}${merge_el}${skip_el}${settle_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}</span
                 >
                 ${discardReceiptTemplate(item)}
               </div>`

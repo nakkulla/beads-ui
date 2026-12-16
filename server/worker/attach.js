@@ -4924,6 +4924,22 @@ export async function discardWorkerPr(workspace_root, bead_id) {
 }
 
 /**
+ * End one merged `pr_wait` row whose cleanup stopped, on a person's
+ * confirmation (UI-sdcc). Missing attachment wiring fails closed.
+ *
+ * @param {string} workspace_root
+ * @param {string} bead_id
+ * @returns {Promise<{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }>}
+ */
+export async function settleWorkerPrWait(workspace_root, bead_id) {
+  const att = ATTACHMENTS.get(keyFor(workspace_root));
+  if (!att || typeof att.prActions?.settleMerged !== 'function') {
+    return { ok: false, reason: 'no_attachment' };
+  }
+  return att.prActions.settleMerged(bead_id);
+}
+
+/**
  * Retry one human-authorized post-merge cleanup through the canonical PR
  * actions owner. Missing attachment wiring fails closed.
  *

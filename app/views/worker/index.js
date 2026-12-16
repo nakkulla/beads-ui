@@ -71,6 +71,7 @@ import {
 import { createCardHistory } from './card-history.js';
 import {
   deploymentRetryOf,
+  settleMergedPrWait,
   showCleanupResult,
   skipFailedOperation
 } from './cleanup-retry.js';
@@ -805,6 +806,8 @@ export function createWorkerView(mount_element, options = {}) {
   const merge_pending = new Set();
   /** @type {Set<string>} Beads with one manual cleanup retry in flight. */
   const cleanup_pending = new Set();
+  /** @type {Set<string>} Beads with one `[완료로 내리기]` click in flight. */
+  const settle_pending = new Set();
   /**
    * Beads whose `[세션에서 이어가기]` click is in flight (UI-jw27 §4). The pane
    * marker on the server is the AUTHORITY for "one live resolution session per
@@ -2311,7 +2314,9 @@ export function createWorkerView(mount_element, options = {}) {
           ? merge_pending
           : kind === 'cleanup'
             ? cleanup_pending
-            : resolve_pending
+            : kind === 'settle'
+              ? settle_pending
+              : resolve_pending
         ).has(bead_id),
       dependencyChipsOf: chipsWithOverlaps
     });
@@ -4253,6 +4258,23 @@ export function createWorkerView(mount_element, options = {}) {
         key: id,
         merge_pending,
         cleanup_pending,
+        render: doRender,
+        send: async (type, payload) => {
+          const result = await transport(type, payload);
+          adopt(result);
+          return result;
+        }
+      });
+      return;
+    }
+    const settle_button = /** @type {HTMLElement|null} */ (
+      target?.closest?.('.worker-mini__settle')
+    );
+    if (settle_button && transport) {
+      const id = settle_button.dataset.beadId || '';
+      void settleMergedPrWait(settle_button, id, currentRevision(), {
+        key: id,
+        pending: settle_pending,
         render: doRender,
         send: async (type, payload) => {
           const result = await transport(type, payload);

@@ -55,6 +55,7 @@ import {
 import { createCardHistory } from '../worker/card-history.js';
 import {
   deploymentRetryOf,
+  settleMergedPrWait,
   showCleanupResult,
   skipFailedOperation
 } from '../worker/cleanup-retry.js';
@@ -728,6 +729,8 @@ export function createMonitorView(mount_element, options) {
   const merge_pending = new Set();
   /** 정리 실패 행의 [정리 재시도] 클릭이 응답을 기다리는 행. @type {Set<string>} */
   const cleanup_pending = new Set();
+  /** [완료로 내리기] 클릭이 응답을 기다리는 행 (UI-sdcc). @type {Set<string>} */
+  const settle_pending = new Set();
   /** @type {Set<string>} */
   const handoff_pending = new Set();
   /** REVISE 처분 클릭이 응답을 기다리는 bead (UI-hs11 §3.5). @type {Set<string>} */
@@ -2880,7 +2883,9 @@ export function createMonitorView(mount_element, options) {
             ? merge_pending
             : kind === 'cleanup'
               ? cleanup_pending
-              : resolve_pending
+              : kind === 'settle'
+                ? settle_pending
+                : resolve_pending
           ).has(pendingKey(row_root, bead_id)),
         dependencyChipsOf: chipsWithOverlaps
       })) {
@@ -3851,6 +3856,16 @@ export function createMonitorView(mount_element, options) {
         key: pendingKey(root_dir, bead_id),
         merge_pending,
         cleanup_pending,
+        render: doRender,
+        send: (type, payload) =>
+          sendCas(type, payload, root_dir, revision, false)
+      });
+      return;
+    }
+    if (cls.contains('worker-mini__settle')) {
+      void settleMergedPrWait(button, bead_id, revision, {
+        key: pendingKey(root_dir, bead_id),
+        pending: settle_pending,
         render: doRender,
         send: (type, payload) =>
           sendCas(type, payload, root_dir, revision, false)

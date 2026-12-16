@@ -473,6 +473,30 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     expect(labels).toEqual(['정리 재시도', '정리 재시도']);
   });
 
+  test('draws [완료로 내리기] on the merged stopped-cleanup row on both tabs', async () => {
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      pr_wait: rawQueue().pr_wait.map((/** @type {any} */ entry) =>
+        entry.bead_id === 'W-2'
+          ? { ...entry, merge_sha: 'c'.repeat(40) }
+          : entry
+      )
+    });
+
+    const labels = [worker, monitor].map((mount) =>
+      (
+        cardsByBead(mount).get('W-2')?.querySelector('.worker-mini__settle')
+          ?.textContent || ''
+      ).trim()
+    );
+
+    expect(labels).toEqual(['완료로 내리기', '완료로 내리기']);
+    expect(
+      partsOf(/** @type {HTMLElement} */ (cardsByBead(monitor).get('W-2')))
+    ).toEqual(
+      partsOf(/** @type {HTMLElement} */ (cardsByBead(worker).get('W-2')))
+    );
+  });
+
   test('draws [폐기] on the pinned session-registered external row on both tabs', async () => {
     const { worker, monitor } = await drawBothTabs();
 

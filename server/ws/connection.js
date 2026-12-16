@@ -167,6 +167,7 @@ import {
   handleWorkerPlacementPreview,
   handleWorkerPlacementRejudge,
   handleWorkerPrDiscard,
+  handleWorkerPrWaitSettle,
   handleWorkerProviderLimitPolicySet,
   handleWorkerProviderProbeNow,
   handleWorkerQueuePlace,
@@ -826,6 +827,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-cleanup-retry':
       await handleWorkerCleanupRetry(ws, req);
+      return;
+    case 'worker-pr-wait-settle':
+      await handleWorkerPrWaitSettle(ws, req);
       return;
     case 'worker-resolve-in-session':
       await handleWorkerResolveInSession(ws, req);

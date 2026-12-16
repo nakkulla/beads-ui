@@ -378,6 +378,12 @@ describe('server/protocol', () => {
     expect(res).toBe(true);
   });
 
+  test('isMessageType returns true for worker-pr-wait-settle', () => {
+    const res = isMessageType('worker-pr-wait-settle');
+
+    expect(res).toBe(true);
+  });
+
   test('rejects the retired parked retry message', () => {
     const retired_type = ['worker', 'parked', 'retry'].join('-');
 

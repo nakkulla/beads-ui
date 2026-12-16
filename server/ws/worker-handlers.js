@@ -113,6 +113,7 @@ import {
   retryWorkerCleanup,
   reviseApproveWorkerBead,
   reviseFixWorkerBead,
+  settleWorkerPrWait,
   startWorkerRepoOperationRun,
   stopWorkerReviewSessionProcess,
   tickWorkerQueue,
@@ -10348,6 +10349,79 @@ export async function handleWorkerReviseFix(ws, req) {
  */
 export async function handleWorkerReviseApprove(ws, req) {
   await handleReviseDisposition(ws, req, reviseApproveWorkerBead);
+}
+
+/**
+ * Handle `worker-pr-wait-settle`. Payload: `{ bead_id, expected_revision }`.
+ *
+ * [완료로 내리기] (UI-sdcc): a stale click is refused before any GitHub read;
+ * the PR actions owner re-confirms the merge and every local refusal. A
+ * settled row records one `user_action` naming the stop it ended.
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerPrWaitSettle(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (typeof p.bead_id !== 'string' || p.bead_id.trim().length === 0) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', 'payload requires { bead_id: string }')
+      )
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const current = /** @type {any} */ (queueStore().snapshot(key));
+  if (revisionOf(p) !== current.revision) {
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          bead_id: p.bead_id,
+          settled: false,
+          conflict: true,
+          reason: null,
+          queue: decorateQueue(key, current)
+        })
+      )
+    );
+    return;
+  }
+  /** @type {{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }} */
+  let result = { ok: false, reason: 'no_attachment' };
+  try {
+    result = await settleWorkerPrWait(key, p.bead_id);
+  } catch (err) {
+    log('worker pr-wait settle failed for %s/%s: %o', key, p.bead_id, err);
+    result = { ok: false, reason: 'error' };
+  }
+  if (result.ok) {
+    const stopped = result.stopped
+      ? ` — 멈췄던 정리: ${result.stopped.step} · ${result.stopped.reason}`
+      : '';
+    recordUserAction(
+      key,
+      p.bead_id,
+      'pr_wait_settle',
+      `[완료로 내리기] 클릭${stopped}`
+    );
+  }
+  const latest = /** @type {any} */ (queueStore().snapshot(key));
+  ws.send(
+    JSON.stringify(
+      makeOk(req, {
+        bead_id: p.bead_id,
+        settled: result.ok === true,
+        conflict: false,
+        reason: result.ok ? null : result.reason || null,
+        queue: decorateQueue(key, latest)
+      })
+    )
+  );
+  fanout(key, latest);
 }
 
 /**

@@ -120,6 +120,95 @@ export async function skipFailedOperation(button, bead_id, revision, options) {
   }
 }
 
+/**
+ * @typedef {{revision:number, pending:boolean}} SettleAction
+ */
+
+/** @type {Record<string,string>} */
+const SETTLE_REFUSALS = {
+  not_in_pr_wait: 'PR 대기 행이 이미 없습니다.',
+  merge_sha_missing: '머지 커밋 기록이 없습니다.',
+  merge_sha_changed: '머지 커밋 기록이 바뀌었습니다. 카드를 다시 확인하세요.',
+  cleanup_not_stopped: '정리가 멈춘 상태가 아닙니다.',
+  attempt_running: '이 Bead의 실행 중이거나 창을 기다리는 시도가 있습니다.',
+  repo_operation_active: '이 Bead의 저장소 작업이 대기 중이거나 실행 중입니다.',
+  discard_in_progress: '폐기가 진행 중입니다.',
+  conversation_open: '이 Bead의 대화·해결 창이 열려 있습니다.',
+  pr_unresolved: 'PR을 찾지 못했습니다.',
+  foreign_target_invalid: '다른 저장소 PR의 대상 저장소를 확인하지 못했습니다.',
+  pr_read_failed: 'GitHub에서 PR 상태를 읽지 못했습니다.',
+  pr_not_merged: 'PR이 머지되지 않았습니다.',
+  merge_commit_mismatch: 'GitHub의 머지 커밋이 기록과 다릅니다.',
+  base_unresolved: '대상 브랜치를 정하지 못했습니다.',
+  base_fetch_failed: '원격 대상 브랜치를 가져오지 못했습니다.',
+  not_in_base: '머지 커밋이 원격 대상 브랜치에 없습니다.',
+  base_check_failed: '대상 브랜치 포함 여부를 확인하지 못했습니다.',
+  bd_read_failed: 'Bead 상태를 읽지 못했습니다.',
+  bd_close_failed: 'Bead를 닫지 못했습니다.',
+  bd_restore_failed:
+    '거절 뒤 Bead 상태를 되돌리지 못했습니다. Bead를 확인하세요.',
+  action_in_flight: '이미 처리 중입니다.',
+  no_attachment: '이 저장소의 Worker가 붙어 있지 않습니다.'
+};
+
+/**
+ * Send one confirmed `[완료로 내리기]` (UI-sdcc) for a merged PR 대기 row whose
+ * cleanup stopped. Both tabs call this one function; only `send` differs.
+ *
+ * @param {HTMLElement} button
+ * @param {string} bead_id
+ * @param {number} revision
+ * @param {{key:string, pending:Set<string>, render:()=>void, send:(type:'worker-pr-wait-settle', payload:Record<string,any>)=>Promise<any>}} options
+ */
+export async function settleMergedPrWait(button, bead_id, revision, options) {
+  const { key, pending, render, send } = options;
+  if (pending.has(key)) {
+    return;
+  }
+  const action = /** @type {HTMLElement & {settleAction?:SettleAction}} */ (
+    button
+  ).settleAction;
+  if (!action || action.pending || action.revision !== revision) {
+    return;
+  }
+  if (
+    !globalThis.confirm(
+      `${bead_id}\n머지된 이 PR 대기 행을 완료로 내릴까요?\n남은 정리는 실행하지 않고, 검증·배포 성공 기록도 남기지 않습니다.\n워크트리와 브랜치는 그대로 남습니다.`
+    )
+  ) {
+    return;
+  }
+  pending.add(key);
+  render();
+  try {
+    const response = await send('worker-pr-wait-settle', {
+      bead_id,
+      expected_revision: revision
+    });
+    if (response?.settled) {
+      showToast('완료로 내렸습니다.', 'success');
+    } else if (response?.conflict) {
+      showToast(
+        '완료로 내리기 거절 · 대기열이 바뀌었습니다. 카드를 다시 확인하세요.',
+        'warning'
+      );
+    } else if (!response) {
+      showToast('완료로 내리기 결과를 확인할 수 없습니다.', 'warning');
+    } else {
+      const reason = response.reason;
+      showToast(
+        `완료로 내리기 거절 · ${SETTLE_REFUSALS[reason] || reason || '세부 기록을 확인하세요.'}`,
+        'error'
+      );
+    }
+  } catch {
+    showToast('완료로 내리기 결과를 확인할 수 없습니다.', 'warning');
+  } finally {
+    pending.delete(key);
+    render();
+  }
+}
+
 /** @type {Record<string,string>} */
 const REFUSALS = {
   skip_failure_stale:

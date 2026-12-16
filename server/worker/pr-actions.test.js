@@ -8113,6 +8113,31 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
     });
   });
 
+  test('settles a stopped merged row against its pinned target (UI-sdcc)', async () => {
+    const h = makeForeign();
+    h.store.setCleanupCursor(WS, {
+      bead_id: BEAD,
+      cursor: 'base_containment',
+      merge_sha: MERGE
+    });
+    h.store.recordCleanupFailure(WS, {
+      bead_id: BEAD,
+      step: 'base_containment',
+      reason: 'script_failed'
+    });
+    h.foreign.prDetail.mockImplementation(async () => ({
+      state: 'ok',
+      data: foreignPr({ state: 'MERGED', merged_sha: MERGE, merge_sha: MERGE })
+    }));
+
+    const result = await h.actions.settleMerged(BEAD);
+
+    expect(result).toMatchObject({ ok: true, reason: null });
+    expect(h.calls).toContain(
+      `git:${TARGET_PATH}:merge-base --is-ancestor ${MERGE} ${TIP}`
+    );
+  });
+
   test('never dispatches a resolver for a conflicting foreign PR', async () => {
     const h = makeForeign({
       pr: { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' }
@@ -10805,5 +10830,184 @@ describe('merge queue — GitHub unreachable while merging (UI-aui8)', () => {
     expect(mq.state().failures[BEAD]).toBeUndefined();
     expect(mergeOther).toHaveBeenCalledWith(OTHER);
     expect(env.gh.mergeSquash).not.toHaveBeenCalled();
+  });
+});
+
+describe('[완료로 내리기] — a stopped merged row ends on a person’s confirmation (UI-sdcc)', () => {
+  const MERGED = 'c'.repeat(40);
+
+  function seedStopped() {
+    seedStore({
+      cleanup_failed: {
+        [BEAD]: { step: 'branch_cleanup', reason: 'script_failed' }
+      }
+    });
+    const raw = JSON.parse(fs.readFileSync(queueFilePath(WS), 'utf8'));
+    raw.pr_wait[0].merge_sha = MERGED;
+    fs.writeFileSync(queueFilePath(WS), JSON.stringify(raw));
+    return createQueueStore();
+  }
+
+  /**
+   * The harness with the remote base tip the settle fetch reads back.
+   *
+   * @param {any} options
+   */
+  function makeSettle(options) {
+    return makeActions({
+      gitStdout: (/** @type {string[]} */ args) =>
+        args[0] === 'rev-parse' &&
+        args[1] === 'refs/remotes/origin/main^{commit}'
+          ? `${BASE_SHA}\n`
+          : undefined,
+      ...options
+    });
+  }
+
+  test('moves the merged contained row to done', async () => {
+    const h = makeSettle({
+      store: seedStopped(),
+      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
+    });
+
+    const result = await h.actions.settleMerged(BEAD);
+
+    expect(result).toMatchObject({ ok: true, reason: null });
+    expect(h.store.snapshot(WS).pr_wait).toEqual([]);
+    expect(
+      h.store.snapshot(WS).done.map((/** @type {any} */ e) => e.bead_id)
+    ).toEqual([BEAD]);
+  });
+
+  test('closes a bead that is still open', async () => {
+    const h = makeSettle({
+      store: seedStopped(),
+      bdStatus: { [BEAD]: 'resolved' },
+      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
+    });
+
+    await h.actions.settleMerged(BEAD);
+
+    expect(h.calls).toContain(`bd:setStatus:${BEAD}:closed`);
+  });
+
+  test('leaves the worktree and branch untouched', async () => {
+    const h = makeSettle({
+      store: seedStopped(),
+      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
+    });
+
+    await h.actions.settleMerged(BEAD);
+
+    expect(
+      h.calls.filter((call) => call.startsWith('wt:') || call === 'git:push')
+    ).toEqual([]);
+  });
+
+  test.each([
+    ['pr_not_merged', { details: [prOf({ state: 'OPEN' })] }],
+    [
+      'merge_commit_mismatch',
+      { details: [prOf({ state: 'MERGED', merged_sha: 'e'.repeat(40) })] }
+    ],
+    [
+      'not_in_base',
+      {
+        details: [prOf({ state: 'MERGED', merged_sha: MERGED })],
+        gitResult: (/** @type {string[]} */ args) =>
+          args[0] === 'merge-base' ? 1 : null
+      }
+    ]
+  ])(
+    'refuses with %s and leaves the queue unchanged',
+    async (code, options) => {
+      const store = seedStopped();
+      const before = store.snapshot(WS);
+      const h = makeSettle({ store, ...options });
+
+      const result = await h.actions.settleMerged(BEAD);
+
+      expect(result).toMatchObject({ ok: false, reason: code });
+      expect(h.store.snapshot(WS)).toEqual(before);
+      expect(h.calls).not.toContain(`bd:setStatus:${BEAD}:closed`);
+    }
+  );
+
+  test('refuses an unknown bead before reading GitHub', async () => {
+    const h = makeSettle({ store: seedStopped() });
+
+    const result = await h.actions.settleMerged('UI-none');
+
+    expect(result).toMatchObject({ ok: false, reason: 'not_in_pr_wait' });
+    expect(h.calls).not.toContain('gh:prDetail');
+  });
+
+  test('fetches the base through an explicit refspec', async () => {
+    const h = makeSettle({
+      store: seedStopped(),
+      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
+    });
+
+    await h.actions.settleMerged(BEAD);
+
+    expect(h.git_argv).toContainEqual([
+      'fetch',
+      '--no-tags',
+      'origin',
+      '+refs/heads/main:refs/remotes/origin/main'
+    ]);
+  });
+
+  test('refuses a conversation opened during the GitHub read before closing the bead', async () => {
+    const h = makeSettle({
+      store: seedStopped(),
+      bdStatus: { [BEAD]: 'resolved' }
+    });
+    h.gh.prDetail.mockImplementationOnce(async () => {
+      h.store.recordInteractiveSession(WS, {
+        bead_id: BEAD,
+        kind: 'resolve',
+        provider: 'claude',
+        pane_id: '%1',
+        tmux_session: 'interactive',
+        tmux_window: 'resolve',
+        launched_at: 10,
+        state: 'live'
+      });
+      return {
+        state: 'ok',
+        data: prOf({ state: 'MERGED', merged_sha: MERGED })
+      };
+    });
+
+    const result = await h.actions.settleMerged(BEAD);
+
+    expect(result).toMatchObject({ ok: false, reason: 'conversation_open' });
+    expect(h.calls).not.toContain(`bd:setStatus:${BEAD}:closed`);
+  });
+
+  test('puts the bead back when the queue refuses after the close', async () => {
+    const h = makeSettle({
+      store: seedStopped(),
+      bdStatus: { [BEAD]: 'resolved' },
+      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
+    });
+    h.bd.setStatus.mockImplementation(
+      async (/** @type {string} */ id, /** @type {string} */ s) => {
+        h.calls.push(`bd:setStatus:${id}:${s}`);
+        h.bd_status.set(id, s);
+      }
+    );
+    vi.spyOn(h.store, 'settleMergedPrWait').mockReturnValue({
+      ok: false,
+      reason: 'conversation_open'
+    });
+
+    const result = await h.actions.settleMerged(BEAD);
+
+    expect(result).toMatchObject({ ok: false, reason: 'conversation_open' });
+    expect(
+      h.calls.filter((call) => call.startsWith(`bd:setStatus:${BEAD}:`))
+    ).toEqual([`bd:setStatus:${BEAD}:closed`, `bd:setStatus:${BEAD}:resolved`]);
   });
 });

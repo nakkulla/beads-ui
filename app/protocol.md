@@ -1689,6 +1689,33 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 `failed`(실행 실패), `succeeded`(정리 완료), `unknown`(결과 미확인) 중 하나다.
 `reason`과 `cleanup_step`은 멈춘 이유와 단계를 나타낸다.
 
+#### 정리가 멈춘 머지된 PR 대기 행 완료로 내리기
+
+`worker-pr-wait-settle`은 카드의 `bead_id`와 `expected_revision`을 받는다.
+모니터는 해당 저장소의 `root_dir`도 보낸다. [완료로 내리기]는 `cleanup_failed`
+기록이 있고 행에 `merge_sha`가 있는 PR 대기 행에만 나온다.
+
+서버는 요청 시점에 다시 확인한다. GitHub PR이 MERGED이고 머지 커밋이 행의
+`merge_sha`와 같으며, 그 커밋이 원격 base 끝의 조상이어야 한다. 그 Bead의 실행
+중이거나 창을 기다리는 시도, queued·running 저장소 작업, 진행 중인 폐기, 열린
+대화·해결 창이 있으면 거절한다. 다른 저장소 대상 PR도 거절한다.
+
+받아들이면 행을 `done`으로 옮기고 그 Bead의 머지 큐 항목·재시도 사다리·
+`cleanup_failed`·`fix_waits`·completion intent를 지운다. `retry_wait` 시도의
+`retry.next_at`은 null이 된다. Bead가 닫히지 않았으면 닫고, 타임라인에
+`user_action` 한 줄을 남긴다. 검증·배포 성공 증거와 공유 스펙 결과는 만들지
+않는다. 워크트리와 브랜치는 그대로 남는다.
+
+응답의 `queue`가 최신 상태다. `conflict: true`면 적용되지 않았다. 그 외에는
+`settled`가 결과이고, 거절이면 `reason`이 이유 코드다: `not_in_pr_wait`,
+`merge_sha_missing`, `merge_sha_changed`, `cleanup_not_stopped`,
+`attempt_running`, `repo_operation_active`, `discard_in_progress`,
+`conversation_open`, `foreign_target`, `pr_unresolved`, `pr_read_failed`,
+`pr_not_merged`, `merge_commit_mismatch`, `base_unresolved`,
+`base_fetch_failed`, `not_in_base`, `base_check_failed`, `bd_read_failed`,
+`bd_close_failed`, `action_in_flight`, `no_attachment`, `error`. 충돌 시 새
+버전으로 자동 재전송하지 않는다.
+
 #### 대기 중인 검증·배포 취소
 
 `repo_operations`는 이 저장소에서 첫 실행을 기다리는 `queued`와 첫 실패 뒤

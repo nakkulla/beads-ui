@@ -2050,7 +2050,7 @@ const EMPTY_MERGE = {
 };
 
 /**
- * @typedef {'merge'|'cleanup'|'resolve'} PrWaitPendingKind
+ * @typedef {'merge'|'cleanup'|'resolve'|'settle'} PrWaitPendingKind
  */
 
 /**
@@ -2066,8 +2066,8 @@ const EMPTY_MERGE = {
  * are read (title, chips, plan bundle, filter state, interactive sessions).
  * @property {(kind: PrWaitPendingKind, root_dir: string, bead_id: string) => boolean} isPending -
  * The view-local in-flight sets keyed by `(root_dir, bead_id)`: a [머지]
- * click, a cleanup retry, or a `[세션에서 이어가기]` click still waiting for its
- * reply.
+ * click, a cleanup retry, a `[세션에서 이어가기]` click, or a `[완료로 내리기]`
+ * click still waiting for its reply.
  * @property {(item: LaneItem) => DependencyChips|null} dependencyChipsOf - The
  * tab's dependency/overlap chips for one lane item.
  */
@@ -2349,6 +2349,21 @@ export function prWaitRowsOf(input) {
               merge_step: null,
               pr_url: skip.pr_url,
               pr_number: Number(skip.pr_url.split('/').at(-1))
+            }
+          : {}),
+        // [완료로 내리기] 재료 (UI-sdcc): 정리가 멈춘 머지된 durable 행에만
+        // 싣는다. 서버가 머지·base 포함을 다시 확인하므로 여기서는 표시 조건만
+        // 본다 — 메모리에만 있는 외부 행은 서버가 내리지 않는다.
+        ...(cleanup_failed[e.bead_id] &&
+        typeof e.merge_sha === 'string' &&
+        e.merge_sha.length > 0 &&
+        e.external !== true
+          ? {
+              settle_action: {
+                revision: q.revision,
+                pending:
+                  !!queueing || input.isPending('settle', root_dir, e.bead_id)
+              }
             }
           : {}),
         ...(item?.deploy_card

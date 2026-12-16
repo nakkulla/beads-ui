@@ -51,7 +51,7 @@ function state(patch = {}) {
  * `nonempty` lane model, the repository's group from `groups_by_root`.
  *
  * @param {Record<string, any>} queue
- * @param {{ isPending?: (kind: 'merge'|'cleanup'|'resolve', root_dir: string, bead_id: string) => boolean }} [options]
+ * @param {{ isPending?: (kind: 'merge'|'cleanup'|'resolve'|'settle', root_dir: string, bead_id: string) => boolean }} [options]
  * @returns {any[]}
  */
 function rowsOf(queue, options = {}) {
@@ -253,6 +253,100 @@ describe('shared PR 대기 projection — 정리 멈춤 (UI-jw27 §3)', () => {
       '브랜치 정리 재시도 대기',
       false
     ]);
+  });
+});
+
+describe('shared PR 대기 projection — 완료로 내리기 (UI-sdcc)', () => {
+  const MERGE_SHA = 'c'.repeat(40);
+
+  /**
+   * @param {Record<string, unknown>} [entry]
+   * @param {Record<string, unknown>|null} [stopped]
+   */
+  function settleRow(entry = {}, stopped = { step: 'deploy', reason: 'x' }) {
+    return rowsOf(
+      workspace({
+        pr_wait: [
+          { bead_id: 'A-1', added_at: 1, merge_sha: MERGE_SHA, ...entry }
+        ],
+        ...(stopped ? { cleanup_failed: { 'A-1': stopped } } : {}),
+        pr_observations: { 'A-1': MERGED_GATE }
+      })
+    )[0];
+  }
+
+  test('offers [완료로 내리기] on a merged row whose cleanup stopped', () => {
+    const row = settleRow();
+
+    expect(row.settle_action).toEqual({ revision: 3, pending: false });
+  });
+
+  test('omits [완료로 내리기] when the row has no merge_sha', () => {
+    const row = settleRow({ merge_sha: undefined });
+
+    expect(row.settle_action).toBeUndefined();
+  });
+
+  test('omits [완료로 내리기] while cleanup has not stopped', () => {
+    const row = settleRow({}, null);
+
+    expect(row.settle_action).toBeUndefined();
+  });
+
+  test('omits [완료로 내리기] on an external row', () => {
+    const row = settleRow({ external: true });
+
+    expect(row.settle_action).toBeUndefined();
+  });
+
+  test('offers [완료로 내리기] on a merged row pinned to another repository', () => {
+    const row = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1, merge_sha: MERGE_SHA }],
+        cleanup_failed: { 'A-1': { step: 'base_containment', reason: 'x' } },
+        pr_observations: {
+          'A-1': {
+            ...MERGED_GATE,
+            foreign: {
+              slug: 'acme/research-repo-template',
+              repo_name: 'research-repo-template',
+              base: 'main',
+              path: '/targets/research-repo-template',
+              handoff: null,
+              base_sha: null,
+              verify_declared: false
+            }
+          }
+        }
+      })
+    )[0];
+
+    expect([row.foreign_pinned, row.settle_action]).toEqual([
+      true,
+      { revision: 3, pending: false }
+    ]);
+  });
+
+  test('locks [완료로 내리기] while its settle click waits', () => {
+    const row = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1, merge_sha: MERGE_SHA }],
+        cleanup_failed: { 'A-1': { step: 'deploy', reason: 'x' } },
+        pr_observations: { 'A-1': MERGED_GATE }
+      }),
+      { isPending: (kind) => kind === 'settle' }
+    )[0];
+
+    expect(row.settle_action.pending).toBe(true);
+  });
+
+  test('draws the [완료로 내리기] button in the row foot', () => {
+    const host = document.createElement('div');
+
+    render(miniRow(settleRow()), host);
+
+    const button = host.querySelector('button.worker-mini__settle');
+    expect(button?.textContent?.trim()).toBe('완료로 내리기');
   });
 });
 
