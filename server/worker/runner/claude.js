@@ -126,10 +126,11 @@ export const WORKER_SEALED_SKILLS = Object.freeze([
  * exported so the argv test compares the STRUCTURE rather than re-typing the
  * JSON, which is how the two would drift.
  *
- * @type {{ autoCompactWindow: number, skillOverrides: Record<string, string> }}
+ * @type {{ autoCompactWindow: number, autoMemoryEnabled: boolean, skillOverrides: Record<string, string> }}
  */
 export const WORKER_SETTINGS_OVERRIDE = Object.freeze({
   autoCompactWindow: 200000,
+  autoMemoryEnabled: false,
   skillOverrides: Object.freeze(
     Object.fromEntries(
       WORKER_SEALED_SKILLS.map((name) => [name, 'user-invocable-only'])
@@ -972,6 +973,7 @@ export function claudeSpec(options = {}) {
       // A plugin skill (`frontend-design:frontend-design`) is out of
       // `skillOverrides`' reach and stays an observation.
       args.push('--settings', JSON.stringify(workerSettingsOverride(s)));
+      args.push('--strict-mcp-config');
       // One comma-joined value, and never directly ahead of the positional
       // task: the flag is variadic (`<tools...>`) and would read the task
       // prompt as a tool name.
