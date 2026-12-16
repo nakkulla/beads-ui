@@ -21,7 +21,7 @@ scope:
 
 <!-- shared-spec-v1
 {"original":"repair","plan":{"path":"docs/superpowers/plans/2026-12-16-pr-repair-continuity.md","reason":"구형 중단 기록의 복구 순서와 중복 실행 방지, 배포 중 재시작과 되돌림을 단계별로 검증한다."},
-"tasks":[{"name":"repair","workspace":"beads-ui","repo":"git@github.com:nakkulla/beads-ui.git","base":"main","prefix":"UI","scope":["server/worker/","server/ws/","app/views/worker/","app/views/monitor/","app/protocol.md","docs/superpowers/specs/"],"needs":[],"done":"수리 목적을 보존하고 후속 커밋의 유효한 검증을 한 번만 소비해 Worker 머지를 잇는다. 두 탭의 상태와 조작이 일치한다.","verify":"R1~R6과 저장소 필수 검증, 배포 후 실제 상태 대조","adr":[1]}]}
+"tasks":[{"name":"repair","workspace":"beads-ui","repo":"git@github.com:nakkulla/beads-ui.git","base":"main","prefix":"UI","scope":["server/worker/","server/ws/","app/views/worker/","app/views/monitor/","app/protocol.md","docs/superpowers/specs/"],"needs":[],"done":"수리 목적을 보존하고 후속 커밋의 유효한 검증을 한 번만 소비해 Worker 머지를 잇는다. 두 탭의 상태와 조작이 일치한다.","verify":"R1~R6과 저장소 필수 검증, [deploy]의 배포 대상과 런타임 확인","adr":[1]}]}
 -->
 
 ## 검증된 전제
@@ -80,9 +80,11 @@ beads-ui가 실행 지시 조립, 큐 저장과 복원, PR 관측, 화면을 맡
 
 ## 착지 뒤 확인
 
-1. Worker가 변경을 배포하면 담당 세션이 배포 대상과 종료 코드, 런타임 경로·포트·HTTP 응답을 확인한다.
-2. 담당 세션이 #509의 현재 PR과 큐를 대조한다. 이미 끝났으면 다시 실행하지 않는다. 대기 중이면 자동 복구와 검증 입력별 실행 수, Worker 머지·배포·정리와 이슈 종료를 확인한다. 새 기준 커밋 때문에 검증 입력이 달라졌다면 이전 성공과 구분한다.
-3. 중단 뒤에는 마지막 확인된 원격 반영과 Worker 기록부터 잇는다. 중복이나 불명확한 실행이면 해당 요청의 새 실행을 멈추고 증거를 보존한다. 되돌릴 때도 기존 이력과 소비 횟수를 유지한다.
+1. Worker가 병합 커밋의 `[deploy]`를 실행한다. 배포 스크립트가 대상과 공유 런타임 응답을 확인한다. Worker는 종료 코드와 대상 일치를 배포 기록에 남긴다. 실패하거나 결과가 불명확하면 기존 배포 실패·재확인 절차를 따른다.
+2. 배포된 서버가 §3에 따라 대기 중인 PR을 자동 복구한다. 이미 끝난 일은 다시 실행하지 않는다. 중복이나 소유권이 불명확하면 서버가 해당 기동을 차단하고 이유를 남긴다. R3·R6에서 같은 흐름을 재현해 PR 인계 전에 검증한다.
+3. #509의 실제 완료 추적은 UI-qrte 복구를 요청받은 세션이 맡는다. UI-ww0z 인계 보고서의 남은 일에 UI-qrte와 확인 경로를 적는다. 이 세션은 PR·큐와 검증 입력별 실행 수, Worker 머지·배포·정리 및 이슈 종료를 대조해 UI-qrte 댓글과 사용자에게 결과를 남긴다. 새 기준 커밋에 대한 검증은 이전 성공과 구분한다. 누락·중복·미확정은 완료로 보고하지 않는다.
+
+중단 뒤에는 마지막 원격 반영과 Worker 기록부터 대조한다. 되돌릴 때도 기존 이력과 소비 횟수를 유지한다.
 
 ## 결정 (ADR 후보)
 
