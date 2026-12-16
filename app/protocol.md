@@ -2348,6 +2348,13 @@ so a code default that moves later still reaches every unchanged key. All values
 are integer seconds; the field `unit` (`seconds` or `minutes`) only drives
 display, and a `minutes` key must be a multiple of 60.
 
+`cpu_start_wait_seconds` limits automatic implementation starts deferred for CPU
+load (0–7200 seconds, default 1200, displayed in minutes, zero disables the
+wait). A waiting row's `cpu_wait` admission carries the first deferral in `at`
+(epoch milliseconds). Clients derive the deadline from that timestamp and the
+current setting when the projection omits `deadline_at`. The deadline releases
+only the CPU wait. The existing start-now action bypasses it.
+
 - `subscribe-timing-settings` `{ id? }` → `ok { id }`, then an immediate
   `timing-settings-snapshot`. `unsubscribe-timing-settings` `{ id? }` →
   `ok { id, unsubscribed }`. Closing the connection drops its subscription.

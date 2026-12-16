@@ -188,6 +188,7 @@ import {
   continuationRefusalClass,
   isRetryableRefusal
 } from './continuation-refusal.js';
+import { cpuStart } from './cpu-start.js';
 import * as default_delegation_monitor from './delegation-monitor.js';
 import { difficultyBead, recommendationEnv } from './difficulty.js';
 import { discardOperationActive } from './discard-phase.js';
@@ -2588,6 +2589,87 @@ export function createScheduler(deps) {
    * @type {Map<string, number>}
    */
   const grace_refused = new Map();
+  /** @type {Map<string,{at:number,deadline_at:number,workspace:string,timer:ReturnType<typeof setTimeout>}>} */
+  const cpu_waits = new Map();
+
+  /** @param {string} workspace */
+  function wakeCpuPass(workspace) {
+    tickPass(workspace).catch((err) => {
+      log('CPU wait recheck failed for %s: %o', workspace, err);
+    });
+  }
+
+  function wakeCpuWaiters() {
+    for (const workspace of new Set(
+      [...cpu_waits.values()].map((row) => row.workspace)
+    )) {
+      wakeCpuPass(workspace);
+    }
+  }
+
+  /** @param {string} workspace
+   * @param {string} bead_id */
+  function clearCpuWait(workspace, bead_id) {
+    const wait = cpu_waits.get(bead_id);
+    if (wait) {
+      clearTimeout(wait.timer);
+      cpu_waits.delete(bead_id);
+      if (!cpu_waits.size) {
+        cpuStart.waiters.delete(wakeCpuWaiters);
+      }
+    }
+    if (
+      deps.store.snapshot(workspace).admission?.[bead_id]?.reason ===
+        'cpu_wait' &&
+      deps.store.clearAdmission(workspace, bead_id).ok
+    ) {
+      notifyChanged(workspace);
+    }
+  }
+
+  /** @param {string} workspace
+   * @param {string} bead_id */
+  function deferForCpu(workspace, bead_id) {
+    const current = now();
+    const limit = timingSeconds('cpu_start_wait_seconds') * 1000;
+    const prior = cpu_waits.get(bead_id);
+    const at = prior?.at ?? current;
+    const deadline_at = at + limit;
+    if (current >= deadline_at) {
+      return false;
+    }
+    try {
+      if (!cpuStart.busy(current)) {
+        return false;
+      }
+    } catch (err) {
+      log('CPU sample unavailable: %o', err);
+      return false;
+    }
+    if (prior?.deadline_at !== deadline_at) {
+      if (prior) {
+        clearTimeout(prior.timer);
+      }
+      const timer = setTimeout(
+        () => wakeCpuPass(workspace),
+        deadline_at - current
+      );
+      timer.unref();
+      cpu_waits.set(bead_id, { at, deadline_at, timer, workspace });
+      cpuStart.waiters.add(wakeCpuWaiters);
+    }
+    if (
+      deps.store.recordAdmission(workspace, {
+        bead_id,
+        reason: 'cpu_wait',
+        at,
+        deadline_at
+      }).ok
+    ) {
+      notifyChanged(workspace);
+    }
+    return true;
+  }
   /** @type {number|null} */
   let dispatch_retry_at = null;
   /**
@@ -36267,6 +36349,11 @@ export function createScheduler(deps) {
   // a row whose grace the new value already ended and re-arms the wake-up for
   // the rest (the pass's drain re-arms it on the way out).
   onTimingSettingsChanged((snapshot, previous) => {
+    if (
+      snapshot.values.cpu_start_wait_seconds !== previous.cpu_start_wait_seconds
+    ) {
+      wakeCpuWaiters();
+    }
     if (snapshot.values.queue_grace_seconds === previous.queue_grace_seconds) {
       return;
     }
@@ -37278,6 +37365,29 @@ export function createScheduler(deps) {
     }
     const at = now();
     const explicit_only = q.auto_advance !== true;
+    // A clock survives only if this pass finds the same eligible row waiting
+    // again. Targeted scans leave other rows to their own pass.
+    const previous_cpu = new Set([
+      ...cpu_waits.keys(),
+      ...Object.keys(q.admission || {}).filter(
+        (id) => q.admission[id]?.reason === 'cpu_wait'
+      )
+    ]);
+    for (const id of previous_cpu) {
+      const entry = waitingEntryOf(q, id);
+      if (
+        !cpu_waits.has(id) ||
+        q.admission?.[id]?.reason !== 'cpu_wait' ||
+        !entry ||
+        explicit_only ||
+        isStartNowEntry(workspace, entry, at)
+      ) {
+        clearCpuWait(workspace, id);
+        previous_cpu.delete(id);
+      } else if (targets !== null && !targets.has(id)) {
+        previous_cpu.delete(id);
+      }
+    }
     const explicit_serial = new Set();
     for (const lane of q.serial_lanes || []) {
       for (
@@ -37535,6 +37645,13 @@ export function createScheduler(deps) {
         stopSerialLane();
         continue;
       }
+      // No refusal fence: sample recovery and the row deadline wake tickPass
+      // directly. Neither needs to reopen unrelated dispatch failures.
+      if (!entry.explicit_target && deferForCpu(workspace, entry.bead_id)) {
+        previous_cpu.delete(entry.bead_id);
+        stopSerialLane();
+        continue;
+      }
       // Admitted-but-stale: badge it and dispatch anyway. The scan's verdict is
       // display only — the dispatch re-check, pinned to the worktree base_oid,
       // is what the session prompt is built from (UI-dlim §3.2).
@@ -37547,6 +37664,10 @@ export function createScheduler(deps) {
       });
       stopSerialLane();
       free -= 1;
+    }
+
+    for (const id of previous_cpu) {
+      clearCpuWait(workspace, id);
     }
 
     // Claim synchronously, then dispatch (dispatch re-reads authoritatively).

@@ -22,6 +22,21 @@ function device() {
   };
 }
 
+test('직접 전환한 자동 정책의 사유를 직접 전환으로 표시한다', () => {
+  const mount = document.createElement('div');
+
+  render(
+    createResourceView(mount).header({
+      ...device(),
+      mode: 'auto',
+      reason: 'owner'
+    }),
+    mount
+  );
+
+  expect(mount.textContent).toContain('직접 전환');
+});
+
 test('leaves missing machine samples empty without zero-valued bars', () => {
   const mount = document.createElement('div');
 

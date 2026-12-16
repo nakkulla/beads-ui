@@ -6,12 +6,96 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { runShell } from '../bd.js';
 import { commandCpu, forAttempt, startCommandMeter } from './command-cpu.js';
+import { cpuStart } from './cpu-start.js';
 import { hubAttemptDirectory } from './hub-attempt.js';
 import { createResourceSampler } from './resource-sampler.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
 
+test.each([
+  [270000, 14.9, false],
+  [299000, 14.9, false],
+  [300000, 14.9, true],
+  [300000, 15, false]
+])(
+  '5분 평균 여유가 15퍼센트 미만일 때만 바쁨으로 판정한다 (%i ms, %f)',
+  (duration, idle, busy) => {
+    cpuStart.sample(0, null);
+    for (let t = 0; t < duration; t += 5000) {
+      cpuStart.sample(t, idle);
+    }
+
+    cpuStart.sample(duration, idle);
+
+    expect(cpuStart.busy(duration)).toBe(busy);
+  }
+);
+
+test('15초 간격에서 연속 표본을 끊는다', () => {
+  cpuStart.sample(0, null);
+  for (let t = 0; t <= 300000; t += 5000) {
+    cpuStart.sample(t, 1);
+  }
+  expect(cpuStart.busy(300000)).toBe(true);
+
+  cpuStart.sample(315000, 1);
+
+  expect(cpuStart.busy(315000)).toBe(false);
+});
+
+test('CPU 시작 대기 중에는 실행이 없어도 표본을 수집한다', async () => {
+  const env = fixture();
+  delete env.attempts.first;
+  const wake = vi.fn();
+  cpuStart.waiters.add(wake);
+  try {
+    const device = await env.tick([ps(101, 1, 1)]);
+
+    expect(device?.at_ms).toBe(START + 5000);
+  } finally {
+    cpuStart.waiters.delete(wake);
+  }
+});
+
 const START = Date.parse('Fri Dec 4 19:45:03 2026');
 const SHA = 'a'.repeat(40);
+
+test.each(['auto', 'fixed', 'observe'])(
+  '직접 전환한 %s 정책을 읽는다',
+  async (mode) => {
+    const env = fixture();
+    const policy = {
+      version: 1,
+      at_ms: START,
+      mode,
+      target: 10,
+      limits: { dotfiles: 4, 'beads-ui': 6, 'hermes-ops': 2 },
+      recommended: { dotfiles: 1, 'beads-ui': 0, 'hermes-ops': 1 },
+      reason: 'owner',
+      revision: {},
+      comparison_id: null,
+      streak: { cpu_delay: 0, critical_memory: 0, recovery: 0 },
+      last: {
+        instance_id: '305b840c-4674-4607-ab21-7f662aeaca05',
+        seq: 293,
+        at_ms: START - 2024
+      }
+    };
+    const file = path.join(env.dir, 'policy.json');
+    fs.writeFileSync(file, JSON.stringify(policy), { mode: 0o600 });
+
+    const initial = await env.tick([ps(101, 1, 1)]);
+    fs.writeFileSync(file, JSON.stringify({ ...policy, reason: 'sampling' }));
+    const updated = await env.tick([ps(101, 1, 1)]);
+
+    expect(initial).toMatchObject({
+      mode,
+      target: 10,
+      recommended: 0,
+      reason: 'owner'
+    });
+    expect(updated).toMatchObject({ mode, reason: 'sampling' });
+  }
+);
 /** @type {string[]} */
 const roots = [];
 afterEach(() => {

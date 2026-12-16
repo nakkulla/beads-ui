@@ -53,8 +53,8 @@ afterEach(() => {
 });
 
 describe('timing settings table', () => {
-  test('lists the seventeen keys with ladder rung counts', () => {
-    expect(Object.keys(TIMING_FIELDS)).toHaveLength(17);
+  test('lists the eighteen keys with ladder rung counts', () => {
+    expect(Object.keys(TIMING_FIELDS)).toHaveLength(18);
     expect(TIMING_FIELDS.env_retry_delays_seconds.rungs).toBe(3);
     expect(TIMING_FIELDS.completion_retry_delays_seconds.rungs).toBe(3);
     expect(TIMING_FIELDS.auto_resume_retry_delays_seconds.rungs).toBe(4);
@@ -87,6 +87,7 @@ describe('timing settings reads', () => {
     expect(snapshot.overrides).toEqual({});
     expect(snapshot.values).toMatchObject({
       queue_grace_seconds: 20,
+      cpu_start_wait_seconds: 1200,
       external_wait_slurm_interval_seconds: 120,
       external_wait_process_interval_seconds: 30,
       env_retry_delays_seconds: [120, 300, 900],
