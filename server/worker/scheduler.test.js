@@ -48,6 +48,7 @@ import {
 import { createBeadTimeline } from './bead-timeline.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
 import { createCompletionActionDriver } from './completion-intent.js';
+import { cpuStart } from './cpu-start.js';
 import { normalizeDelegationSessions } from './delegation-monitor.js';
 import { createDirectionInquiry } from './direction-inquiry.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
@@ -2583,6 +2584,14 @@ function finiteHubLauncher() {
   };
 }
 
+/** @param {number} [at] */
+function busyCpu(at = 1000) {
+  for (let t = at - 300000; t <= at; t += 5000) {
+    cpuStart.sample(t, 14.9);
+  }
+  onTestFinished(() => cpuStart.sample(at, null));
+}
+
 describe('scheduler verify repair reservations', () => {
   const BEAD = 'UI-repair';
   const PR_URL = 'https://github.com/o/r/pull/811';
@@ -2741,6 +2750,16 @@ describe('scheduler verify repair reservations', () => {
     );
     expect(repair.runner.settingsFor(BEAD).verify_repair).toBe(true);
     expect(conflict.runner.settingsFor(BEAD).verify_repair).not.toBe(true);
+  });
+
+  test('CPU가 바빠도 PR 검증 수리를 시작한다', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    busyCpu();
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.settingsFor(BEAD).verify_repair).toBe(true);
   });
 
   test('keeps the repair request across an account pause, restart and a late parent exit', async () => {
@@ -4894,6 +4913,17 @@ describe('scheduler work recovery waits', () => {
         expect(restarted.runner.spawnOrder).toEqual([]);
       }
     );
+
+    test('CPU가 바빠도 실패 재개를 시작한다', async () => {
+      const env = await start();
+      recordPendingFailure(env);
+      const restarted = recoveryEnv({ store: createQueueStore() });
+      busyCpu();
+
+      await restarted.scheduler.tick(WS);
+
+      expect(restarted.runner.spawnOrder).toEqual(['S1']);
+    });
 
     test('waits for a free worker slot before consuming the reservation', async () => {
       const env = await start();
@@ -45945,6 +45975,137 @@ describe('scheduler abandoned discard release', () => {
     const second = env.scheduler.unfenceDiscardAttempt(attempt_id);
 
     expect([first, second]).toEqual([true, false]);
+  });
+});
+
+describe('CPU 시작 대기', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    __resetTimingSettingsForTest();
+  });
+
+  test('두 워크스페이스에서 병렬 행과 직렬 머리의 자동 시작만 미룬다', async () => {
+    const env = setup({ config: { A: {}, B: {}, C: {}, D: {} } });
+    seedQueue(env.store, ['A']);
+    await env.scheduler.tick(WS);
+    seedLanes(env.store, { s1: ['B', 'C'] });
+    const second = WS + '-other';
+    const other = setup({ config: { D: {} } });
+    other.store.place(second, {
+      expected_revision: other.store.snapshot(second).revision,
+      bead_id: 'D'
+    });
+    other.store.setAutoAdvance(second, true);
+    busyCpu();
+
+    await env.scheduler.tick(WS);
+    await other.scheduler.tick(second);
+
+    expect(env.runner.spawnOrder).toEqual(['A']);
+    expect(env.scheduler.isRunning('A')).toBe(true);
+    expect(env.store.snapshot(WS).admission.B).toMatchObject({
+      reason: 'cpu_wait',
+      at: 1000,
+      deadline_at: 1201000
+    });
+    expect(env.store.snapshot(WS).admission.C).toBeUndefined();
+    expect(other.store.snapshot(second).admission.D?.reason).toBe('cpu_wait');
+    cpuStart.sample(1001, null);
+    await flush();
+  });
+
+  test.each(['표본 없음', '판정 예외'])(
+    '%s이면 남아 있던 대기를 지우고 시작한다',
+    async (kind) => {
+      const env = setup({ config: { A: {} } });
+      seedQueue(env.store, ['A']);
+      env.store.recordAdmission(WS, { bead_id: 'A', reason: 'cpu_wait' });
+      if (kind === '판정 예외') {
+        vi.spyOn(cpuStart, 'busy').mockImplementation(() => {
+          throw new Error('sample');
+        });
+      }
+
+      await env.scheduler.tick(WS);
+
+      expect(env.scheduler.isRunning('A')).toBe(true);
+      expect(env.store.snapshot(WS).admission.A).toBeUndefined();
+    }
+  );
+
+  test.each(['지금 시작', '설정 0', '측정 단절', '여유 회복'])(
+    '%s이면 CPU 대기를 풀고 시작한다',
+    async (kind) => {
+      let at = 1000;
+      const bead_id = kind === '지금 시작' ? 'CPU-manual' : 'CPU-auto';
+      const env = setup({ config: { [bead_id]: {} }, now: () => at });
+      seedQueue(env.store, [bead_id]);
+      busyCpu();
+      await env.scheduler.tick(WS);
+      expect(env.scheduler.isRunning(bead_id)).toBe(false);
+
+      if (kind === '지금 시작') {
+        requestStartNow(WS, bead_id, 1000);
+        await env.scheduler.tick(WS);
+      } else if (kind === '설정 0') {
+        __setTimingOverridesForTest({ cpu_start_wait_seconds: 0 });
+      } else {
+        at += 5000;
+        cpuStart.sample(at, kind === '여유 회복' ? 100 : null);
+      }
+
+      await vi.waitFor(() =>
+        expect(env.scheduler.isRunning(bead_id)).toBe(true)
+      );
+    }
+  );
+
+  test('상한 시각에 새 표본 없이 패스를 깨운다', async () => {
+    vi.useFakeTimers();
+    let at = 1000;
+    const env = setup({ config: { A: {} }, now: () => at });
+    seedQueue(env.store, ['A']);
+    busyCpu();
+    await env.scheduler.tick(WS);
+    expect(env.scheduler.isRunning('A')).toBe(false);
+
+    for (at = 6000; at < 1201000; at += 5000) {
+      cpuStart.sample(at, 1);
+      await vi.advanceTimersByTimeAsync(5000);
+    }
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(env.scheduler.isRunning('A')).toBe(true);
+  });
+
+  test('빈 자리가 사라지면 대기를 지우고 다시 미룰 때 새로 센다', async () => {
+    let at = 1000;
+    const env = setup({
+      config: { A: {}, 'CPU-occupant': {} },
+      slots: 1,
+      now: () => at
+    });
+    seedQueue(env.store, ['A']);
+    busyCpu();
+    await env.scheduler.tick(WS);
+    expect(env.store.snapshot(WS).admission.A?.reason).toBe('cpu_wait');
+    seedQueue(env.store, ['CPU-occupant']);
+    requestStartNow(WS, 'CPU-occupant', at);
+    await env.scheduler.tick(WS);
+    await env.scheduler.tick(WS);
+    expect(env.store.snapshot(WS).admission.A).toBeUndefined();
+
+    at += 5000;
+    env.store.setSlots(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      slots: 2
+    });
+    await env.scheduler.tick(WS);
+
+    expect(env.store.snapshot(WS).admission.A?.at).toBe(at);
+    cpuStart.sample(at, null);
+    await flush();
   });
 });
 

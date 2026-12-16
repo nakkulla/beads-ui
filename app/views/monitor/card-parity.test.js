@@ -31,6 +31,25 @@ import {
   writeHubRecord
 } from './card-parity-fixture.js';
 
+test('Worker와 모니터가 같은 시작 대기 줄과 지금 시작 버튼을 그린다', async () => {
+  const admission = {
+    'Q-1': { reason: 'cpu_wait', at: NOW - 720000, deadline_at: NOW + 480000 }
+  };
+
+  const { worker, monitor } = await drawBothTabs(undefined, { admission });
+
+  for (const tab of [worker, monitor]) {
+    const card = cardsByBead(tab).get('Q-1');
+    expect(card?.textContent).toContain(
+      'CPU 여유 부족으로 시작 대기 12분 · CPU 대기 해제까지 최대 8분'
+    );
+    expect(
+      card?.querySelector('[data-action="queue-start-now"]')?.textContent
+    ).toContain('지금 시작');
+    expect(card?.textContent).not.toContain('cpu_wait');
+  }
+});
+
 /** @param {boolean} [restore] */
 async function drawDeploymentQueue(restore = false) {
   const { deploymentFixture } =

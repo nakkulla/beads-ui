@@ -271,9 +271,7 @@ function policyOf(row) {
     typeof row.revision !== 'object' ||
     Array.isArray(row.revision) ||
     !(
-      (row.comparison_id === null &&
-        row.mode === 'observe' &&
-        Object.keys(row.revision).length === 0) ||
+      (row.comparison_id === null && Object.keys(row.revision).length === 0) ||
       (typeof row.comparison_id === 'string' &&
         /^[0-9a-f]{64}$/.test(row.comparison_id) &&
         WORKSPACES.every((repo) => /^[0-9a-f]{40}$/.test(row.revision[repo])))
@@ -291,6 +289,7 @@ function policyOf(row) {
   }
   const reason = [
     'initial',
+    'owner',
     'sampling',
     'pressure_unavailable',
     'cpu_delay',

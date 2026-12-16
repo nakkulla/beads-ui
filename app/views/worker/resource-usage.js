@@ -18,6 +18,7 @@ const REASONS = new Map([
   ['pressure_unavailable', '측정 중단 · 목표 유지'],
   ['initial', '초기 설정'],
   ['sampling', '표본 수집 중'],
+  ['owner', '직접 전환'],
   ['criteria', '비교 기준 통과'],
   ['insufficient', '비교 근거 부족'],
   ['rollback', '관측으로 복귀'],
@@ -215,6 +216,29 @@ function memory(value) {
     : (value / GB).toFixed(1) + 'GB';
 }
 
+/**
+ * @param {number} at
+ * @param {number} deadline_at
+ * @param {number} now
+ */
+function cpuWaitText(at, deadline_at, now) {
+  const elapsed = Math.floor(Math.max(0, now - at) / 60000);
+  const left = Math.ceil(Math.max(0, deadline_at - now) / 60000);
+  return `CPU 여유 부족으로 시작 대기 ${elapsed}분 · CPU 대기 해제까지 최대 ${left}분`;
+}
+
+/** @param {{at:number,deadline_at:number}|undefined} wait */
+export function cpuWaitProgress(wait) {
+  return wait
+    ? html`<div
+        class="worker-mini__reason-line"
+        data-cpu-since=${wait.at}
+        data-cpu-deadline=${wait.deadline_at}
+        .textContent=${cpuWaitText(wait.at, wait.deadline_at, Date.now())}
+      ></div>`
+    : '';
+}
+
 /** @param {number} at_ms */
 function timestamp(at_ms) {
   return html`<span class="resource-stamp" data-resource-at=${at_ms}></span>`;
@@ -226,6 +250,16 @@ function timestamp(at_ms) {
  * @param {boolean} [offline]
  */
 export function refreshResourceTime(mount, now, offline = false) {
+  for (const clock of Array.from(mount.querySelectorAll('[data-cpu-since]'))) {
+    const text = cpuWaitText(
+      Number(clock.getAttribute('data-cpu-since')),
+      Number(clock.getAttribute('data-cpu-deadline')),
+      now
+    );
+    if (clock.textContent !== text) {
+      clock.textContent = text;
+    }
+  }
   for (const stamp of Array.from(
     mount.querySelectorAll('[data-resource-at]')
   )) {

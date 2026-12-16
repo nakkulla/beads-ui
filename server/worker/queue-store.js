@@ -590,6 +590,7 @@
  */
 /**
  * @typedef {Object} AdmissionRecord
+ * @property {number} [deadline_at]
  * @property {string} reason
  * @property {number} at
  * @property {true} [stale]
@@ -7883,6 +7884,14 @@ function normalizeQueue(raw) {
           reason: value.reason,
           at: typeof value.at === 'number' ? value.at : 0
         };
+        if (
+          value.reason === 'cpu_wait' &&
+          typeof value.deadline_at === 'number' &&
+          Number.isSafeInteger(value.deadline_at) &&
+          value.deadline_at > q.admission[bead_id].at
+        ) {
+          q.admission[bead_id].deadline_at = value.deadline_at;
+        }
         // Absent on every record written before UI-dlim → reads as a refusal,
         // which is what those records were.
         if (value.stale === true) {
@@ -17767,11 +17776,20 @@ export function createQueueStore(options = {}) {
      * same-record no-op guard, so a stale flag flipping is a real change.
      *
      * @param {string} workspace
-     * @param {{ bead_id: string, reason: string, stale?: boolean, stale_work?: unknown, blockers?: unknown, gate?: unknown, window?: unknown }} input
+     * @param {{ bead_id: string, reason: string, at?:number,deadline_at?:number, stale?: boolean, stale_work?: unknown, blockers?: unknown, gate?: unknown, window?: unknown }} input
      * @returns {QueueOpResult}
      */
     recordAdmission(workspace, input) {
       const { bead_id, reason } = input;
+      const cpu_wait =
+        reason === 'cpu_wait' &&
+        typeof input.at === 'number' &&
+        typeof input.deadline_at === 'number' &&
+        Number.isSafeInteger(input.at) &&
+        Number.isSafeInteger(input.deadline_at) &&
+        input.deadline_at > input.at
+          ? { at: input.at, deadline_at: input.deadline_at }
+          : null;
       const stale = input.stale === true;
       const stale_work = normalizeStaleWork(input.stale_work);
       const blockers = normalizeAdmissionBlockers(input.blockers);
@@ -17793,6 +17811,8 @@ export function createQueueStore(options = {}) {
         if (
           prior &&
           prior.reason === reason &&
+          prior.deadline_at === cpu_wait?.deadline_at &&
+          (!cpu_wait || prior.at === cpu_wait.at) &&
           (prior.stale === true) === stale &&
           JSON.stringify(prior.stale_work ?? null) ===
             JSON.stringify(stale_work) &&
@@ -17804,7 +17824,7 @@ export function createQueueStore(options = {}) {
         }
         next.admission[bead_id] = {
           reason,
-          at: now(),
+          ...(cpu_wait || { at: now() }),
           ...(stale ? { stale: true } : {}),
           ...(stale_work === null ? {} : { stale_work }),
           ...(blockers === null ? {} : { blockers }),

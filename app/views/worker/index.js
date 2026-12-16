@@ -1974,6 +1974,7 @@ export function createWorkerView(mount_element, options = {}) {
     // 읽는다 (§4.5) — 키가 없으면 "미상"이고, 그때 계획은 dep op를 만들지 않는다.
     last_workspaces = input.workspaces;
     current_lanes = buildLanes(input.workspaces, input.workspaces_state, {
+      timingSettingsStore,
       difficulty_filter,
       done_since,
       candidate_filter,

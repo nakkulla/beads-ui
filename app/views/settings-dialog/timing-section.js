@@ -36,8 +36,11 @@ export const TIMING_GROUPS = [
   {
     id: 'queue-grace',
     title: '대기 진입',
-    note: '대기에 들어온 항목을 자동으로 실행하기 전에 기다리는 시간입니다. 0이면 바로 실행합니다.',
-    rows: [{ key: 'queue_grace_seconds', label: '대기 진입 유예' }]
+    note: '진입 유예가 끝난 뒤에도 CPU 여유가 부족하면 자동 시작을 잠시 미룹니다. 각 값을 0으로 두면 해당 대기를 건너뜁니다.',
+    rows: [
+      { key: 'queue_grace_seconds', label: '대기 진입 유예' },
+      { key: 'cpu_start_wait_seconds', label: 'CPU가 바쁠 때 시작 대기 상한' }
+    ]
   },
   {
     id: 'external-wait',

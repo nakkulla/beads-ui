@@ -19,6 +19,7 @@ import path from 'node:path';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { commandCpu } from './command-cpu.js';
+import { cpuStart } from './cpu-start.js';
 import { hubAttemptDirectory } from './hub-attempt.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
 import {
@@ -571,6 +572,7 @@ export function createResourceSampler(options) {
   const now = options.now || Date.now;
   const home = options.home || os.homedir();
   const instance_id = randomUUID();
+  cpuStart.sample(now(), null);
   const delay = monitorEventLoopDelay({ resolution: 10 });
   /** @type {PressurePoint[]} */
   const window = [];
@@ -725,6 +727,7 @@ export function createResourceSampler(options) {
       }
       const sources = options.sources();
       const active =
+        cpuStart.waiters.size > 0 ||
         runs.length > 0 ||
         [...sources.values()].some(
           (source) =>
@@ -748,6 +751,7 @@ export function createResourceSampler(options) {
             )
         );
       if (!active) {
+        cpuStart.sample(start, null);
         commandCpu.drain();
         delay.disable();
         delay.reset();
@@ -810,6 +814,7 @@ export function createResourceSampler(options) {
             )
           : null;
       times = current;
+      cpuStart.sample(at_ms, idle_pct);
       const loop_delay_ms = delay.count ? delay.percentile(95) / 1e6 : null;
       delay.reset();
       const elapsed = previous ? at_ms - previous.at_ms : 0;
@@ -937,6 +942,7 @@ export function createResourceSampler(options) {
       }
       options.publish?.();
     } catch {
+      cpuStart.sample(start, null);
       // Keep the last timestamp for stale indication, never interpolate a gap.
       window.length = 0;
       previous = times = null;
@@ -954,6 +960,7 @@ export function createResourceSampler(options) {
     timer.unref();
     return () => {
       clearInterval(timer);
+      cpuStart.sample(now(), null);
       delay.disable();
     };
   }

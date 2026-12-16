@@ -451,7 +451,7 @@ export const MONITOR_PIPELINE_KEY = 'tab:monitor:pipeline';
  * @property {any} [execPresetStore]
  * @property {{ get: () => any, subscribe?: (fn: () => void) => () => void }} [modelVisibilityStore] - Server-global
  * model visibility the provider-resume selector filters its models by.
- * @property {{ subscribe?: (fn: () => void) => () => void }} [timingSettingsStore] - Server-global
+ * @property {{ get?:()=>import('../../data/timing-settings-store.js').TimingSettingsState|null, subscribe?: (fn: () => void) => () => void }} [timingSettingsStore] - Server-global
  * timing settings; a change redraws the queue grace countdown.
  * @property {{ get: () => import('../../data/automation-schedule-store.js').AutomationScheduleState|null, subscribe?: (fn: () => void) => () => void }} [automationScheduleStore] -
  * Server-global one-shot automation schedule the deck's ⏰ button and chip
@@ -2778,7 +2778,8 @@ export function createMonitorView(mount_element, options) {
       }
     );
     /** @type {Record<string, any>} */
-    const options = {
+    const projection = {
+      timingSettingsStore: options.timingSettingsStore,
       done_since: closedRangeSince(done_range, nowFn()),
       running_sort,
       candidate_filter,
@@ -2788,7 +2789,7 @@ export function createMonitorView(mount_element, options) {
       // 점검 Bead는 후보에서 빼기만 한다 — 점검 선반은 Worker 탭에만 그린다 (§9).
       hygiene_shelf: true
     };
-    return buildLanes(workspaces, workspaces_state, options);
+    return buildLanes(workspaces, workspaces_state, projection);
   }
 
   /**

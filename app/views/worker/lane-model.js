@@ -2419,7 +2419,7 @@ function admissionBadge(admission, bead_id, now) {
   // 않는다 (UI-q1tg §3.3). 표시는 남은 초를 세는 `⏳` 칩이 소유하고 그 판정은 이
   // 레코드가 아니라 `added_at`이므로, 만료된 레코드가 남아도 행에 `0초`가 서지
   // 않는다.
-  if (reason === 'grace_period') {
+  if (reason === 'grace_period' || reason === 'cpu_wait') {
     return '';
   }
   // 직렬 레인 선두가 아니라는 거절도 뱃지를 만들지 않는다 (직렬 레인 순서 고정
@@ -3383,7 +3383,7 @@ function chipPinsOf(entry) {
  *
  * @param {Array<Record<string, any>>|null|undefined} workspaces
  * @param {Array<Record<string, any>>|null|undefined} [workspaces_state]
- * @param {{ done_since?: number, running_sort?: 'started'|'repo', candidate_filter?: CandidateFilter, difficulty_filter?:Record<string,any>, candidate_sort?: 'repo_spec'|'repo_updated'|'updated_flat'|'as_given', candidate_chain?: import('./candidate-sort.js').CandidateSortState, group_by_repo?: boolean, groups?: 'nonempty'|'all', hygiene_shelf?: boolean }} [options]
+ * @param {{ timingSettingsStore?:{get?:()=>import("../../data/timing-settings-store.js").TimingSettingsState|null}, done_since?: number, running_sort?: 'started'|'repo', candidate_filter?: CandidateFilter, difficulty_filter?:Record<string,any>, candidate_sort?: 'repo_spec'|'repo_updated'|'updated_flat'|'as_given', candidate_chain?: import('./candidate-sort.js').CandidateSortState, group_by_repo?: boolean, groups?: 'nonempty'|'all', hygiene_shelf?: boolean }} [options]
  * @returns {LaneModel}
  */
 export function buildLanes(workspaces, workspaces_state, options) {
@@ -5288,6 +5288,18 @@ export function buildLanes(workspaces, workspaces_state, options) {
         continue;
       }
       serial_head_seen.add(lane_key);
+    }
+    const record = gate_input.admission[item.id];
+    if (record?.reason === 'cpu_wait' && Number.isSafeInteger(record.at)) {
+      const seconds =
+        options?.timingSettingsStore?.get?.()?.values.cpu_start_wait_seconds;
+      const limit = typeof seconds === 'number' ? seconds : 1200;
+      const deadline_at = Number.isSafeInteger(record.deadline_at)
+        ? record.deadline_at
+        : record.at + limit * 1000;
+      if (deadline_at > now) {
+        item.cpu_wait = { at: record.at, deadline_at };
+      }
     }
     const state = objectOf(state_by_root.get(item.root_dir));
     const overlay = overlay_by_key.get(`${item.root_dir}\u0000${item.id}`);
