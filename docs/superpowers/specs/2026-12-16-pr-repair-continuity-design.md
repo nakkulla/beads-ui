@@ -5,6 +5,8 @@ scope:
   - app/views/worker/
   - app/views/monitor/
   - app/protocol.md
+  - docs/ui-baseline.md
+  - docs/adr/
   - docs/superpowers/specs/
 ---
 
@@ -21,7 +23,7 @@ scope:
 
 <!-- shared-spec-v1
 {"original":"repair","plan":{"path":"docs/superpowers/plans/2026-12-16-pr-repair-continuity.md","reason":"구형 중단 기록의 복구 순서와 중복 실행 방지, 배포 중 재시작과 되돌림을 단계별로 검증한다."},
-"tasks":[{"name":"repair","workspace":"beads-ui","repo":"git@github.com:nakkulla/beads-ui.git","base":"main","prefix":"UI","scope":["server/worker/","server/ws/","app/views/worker/","app/views/monitor/","app/protocol.md","docs/superpowers/specs/"],"needs":[],"done":"수리 목적을 보존하고 후속 커밋의 유효한 검증을 한 번만 소비해 Worker 머지를 잇는다. 두 탭의 상태와 조작이 일치한다.","verify":"R1~R6과 저장소 필수 검증, [deploy]의 배포 대상과 런타임 확인","adr":[1]}]}
+"tasks":[{"name":"repair","workspace":"beads-ui","repo":"git@github.com:nakkulla/beads-ui.git","base":"main","prefix":"UI","scope":["server/worker/","server/ws/","app/views/worker/","app/views/monitor/","app/protocol.md","docs/ui-baseline.md","docs/adr/","docs/superpowers/specs/"],"needs":[],"done":"수리 목적을 보존하고 후속 커밋의 유효한 검증을 한 번만 소비해 Worker 머지를 잇는다. 두 탭의 상태와 조작이 일치한다.","verify":"R1~R6과 저장소 필수 검증, [deploy]의 배포 대상과 런타임 확인","adr":[1]}]}
 -->
 
 ## 검증된 전제
