@@ -8215,24 +8215,24 @@ describe('queueRowOps (UI-6g3t §4)', () => {
     return mount.querySelector('.worker-mini__rowops');
   }
 
-  test('renders only ✕ without nudgeable', () => {
+  test('renders only 지금 시작 and ✕ without nudgeable', () => {
     const ops = renderOps({});
 
     const glyphs = Array.from(
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(glyphs).toEqual(['✕']);
+    expect(glyphs).toEqual(['지금 시작', '✕']);
   });
 
-  test('renders ↑ ↓ ✕ in that order when nudgeable', () => {
+  test('renders 지금 시작 ↑ ↓ ✕ in that order when nudgeable', () => {
     const ops = renderOps({}, { nudgeable: true });
 
     const glyphs = Array.from(
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(glyphs).toEqual(['↑', '↓', '✕']);
+    expect(glyphs).toEqual(['지금 시작', '↑', '↓', '✕']);
   });
 
   test('keeps ✕ last so its place does not move with the width', () => {
@@ -8262,10 +8262,12 @@ describe('queueRowOps (UI-6g3t §4)', () => {
 
     const named = Array.from(
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
-    ).every(
-      (button) =>
-        button.title !== '' && button.getAttribute('aria-label') !== null
-    );
+    )
+      .filter((button) => button.classList.contains('op-btn--icon'))
+      .every(
+        (button) =>
+          button.title !== '' && button.getAttribute('aria-label') !== null
+      );
 
     expect(named).toBe(true);
   });
@@ -8384,26 +8386,46 @@ describe('대기 진입 유예 (UI-q1tg §3.3)', () => {
     expect(glyphs).toEqual(['지금 시작', '✕']);
   });
 
-  test('draws neither chip nor button once the grace has run out', () => {
+  test('keeps only the start-now button once the grace has run out (UI-jq61)', () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
 
     const row = renderWaitingRow({ added_at: NOW - 20_000 });
 
     expect([
       row.querySelector('.worker-dep--grace'),
-      row.querySelector('.worker-mini__start-now')
-    ]).toEqual([null, null]);
+      row.querySelector('.worker-mini__start-now')?.textContent?.trim()
+    ]).toEqual([null, '지금 시작']);
   });
 
-  test('draws neither chip nor button on a row with no added_at', () => {
+  test('keeps only the start-now button on a row with no added_at (UI-jq61)', () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
 
     const row = renderWaitingRow({});
 
     expect([
       row.querySelector('.worker-dep--grace'),
-      row.querySelector('.worker-mini__start-now')
-    ]).toEqual([null, null]);
+      row.querySelector('.worker-mini__start-now')?.textContent?.trim()
+    ]).toEqual([null, '지금 시작']);
+  });
+
+  test('titles the past-grace start-now button without mentioning grace (UI-jq61)', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(NOW);
+
+    const row = renderWaitingRow({ added_at: NOW - 20_000 });
+
+    expect(
+      row.querySelector('.worker-mini__start-now')?.getAttribute('title')
+    ).toBe('자동 시작을 기다리지 않고 이 항목을 지금 실행합니다');
+  });
+
+  test('keeps the grace title on a start-now button still in grace (UI-jq61)', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(NOW);
+
+    const row = renderWaitingRow({ added_at: NOW - 5_000 });
+
+    expect(
+      row.querySelector('.worker-mini__start-now')?.getAttribute('title')
+    ).toBe('대기 진입 유예를 이 항목에 대해서만 걷고 지금 실행합니다');
   });
 
   test('sends the bead id with the start-now click target', () => {
@@ -8427,6 +8449,14 @@ describe('대기 진입 유예 (UI-q1tg §3.3)', () => {
       row.querySelector('.worker-dep--grace'),
       row.querySelector('.worker-mini__start-now')
     ]).toEqual([null, null]);
+  });
+
+  test('draws no start-now button on an ungated manual_only row past its grace (UI-jq61)', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(NOW);
+
+    const row = renderWaitingRow({ added_at: NOW - 20_000, manual_only: true });
+
+    expect(row.querySelector('.worker-mini__start-now')).toBeNull();
   });
 
   test('keeps the start-now button on a gated manual_only row (UI-3pu9 §4.2)', () => {
@@ -8658,14 +8688,14 @@ describe('waiting row gate chip and operations (UI-01wh §3.2·§3.3)', () => {
     expect(mount.querySelector('.chip-popover__exit')).toBeNull();
   });
 
-  test('draws neither gate operation on an ungated row past its grace', () => {
+  test('draws start-now but no resume on an ungated row past its grace', () => {
     const ops = renderOps({ added_at: 1 });
 
     const labels = Array.from(
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['✕']);
+    expect(labels).toEqual(['지금 시작', '✕']);
   });
 
   test('makes the gate popup content from the gate lines', () => {
@@ -8710,6 +8740,33 @@ describe('직렬 레인 선두 조건의 [지금 시작] (직렬 레인 순서 �
   test('keeps the button on the serial lane head', () => {
     render(
       startNowButtonTemplate(row({ queue_index: 0, added_at: NOW }), NOW),
+      mount
+    );
+
+    expect(mount.querySelector('.worker-mini__start-now')).not.toBeNull();
+  });
+
+  test('withholds the button from a non-head serial row past its grace', () => {
+    const template = startNowButtonTemplate(row({ added_at: 1 }), NOW);
+
+    expect(template).toBe('');
+  });
+
+  test('keeps the button on the serial lane head past its grace (UI-jq61)', () => {
+    render(
+      startNowButtonTemplate(row({ queue_index: 0, added_at: 1 }), NOW),
+      mount
+    );
+
+    expect(mount.querySelector('.worker-mini__start-now')).not.toBeNull();
+  });
+
+  test('keeps the button on a parallel queue row past its grace (UI-jq61)', () => {
+    render(
+      startNowButtonTemplate(
+        row({ lane: 'queue', queue_index: 3, added_at: 1 }),
+        NOW
+      ),
       mount
     );
 

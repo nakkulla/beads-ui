@@ -2916,11 +2916,12 @@ export function graceChipTemplate(item, now = Date.now()) {
  * `▶ 진행`과 같은 명시적 실행 경로의 행 단위 진입점이며, `added_at`을 과거로
  * 내리지 않는다.
  *
- * 진입 유예, CPU 시작 대기, 공급자 보류 중인 행에 표시한다.
+ * 자동 진행이 켜진 저장소의 대기 행에는 유예·보류·CPU 대기 여부와 무관하게
+ * 항상 표시한다 (UI-jq61) — 자동 배차가 집지 않는 행을 사람이 깨우는 출구다.
  *
- * 자동 진행이 꺼진 저장소의 행(`manual_only === true`)에서는 유예 조건이
- * 성립하지 않는다 (UI-3pu9 §4.2). 게이트 조건은 그대로라 공급자 보류에
- * 막힌 행은 자동 진행이 꺼져 있어도 버튼을 유지한다.
+ * 자동 진행이 꺼진 저장소의 행(`manual_only === true`)은 조용하게 둔다
+ * (UI-3pu9 §4.2): 공급자 보류나 CPU 시작 대기에 막힌 행에만 버튼을 유지하고,
+ * 나머지 행의 출구는 `▶ 진행`이다.
  *
  * 직렬 레인은 순서대로 쌓이므로 (직렬 레인 순서 고정 스펙 §6.2·§8.3) 선두가
  * 아닌 직렬 행에는 어느 생성 경로에서도 버튼이 서지 않는다 — 눌러도 후보 수집이
@@ -2941,11 +2942,10 @@ export function startNowButtonTemplate(item, now = Date.now()) {
     return '';
   }
   const gated = !!item.gate;
-  const in_grace =
-    item.manual_only !== true && graceRemainingMs(item.added_at, now) > 0;
-  if (!in_grace && !gated && !item.cpu_wait) {
+  if (item.manual_only === true && !gated && !item.cpu_wait) {
     return '';
   }
+  const in_grace = graceRemainingMs(item.added_at, now) > 0;
   return html`<button
     type="button"
     class="op-btn worker-mini__start-now"
@@ -2955,7 +2955,9 @@ export function startNowButtonTemplate(item, now = Date.now()) {
       ? '공급자 보류를 이 행에 대해서만 무시하고 지금 실행합니다'
       : item.cpu_wait
         ? '이 행의 CPU 대기를 건너뛰고 시작을 요청합니다'
-        : '대기 진입 유예를 이 항목에 대해서만 걷고 지금 실행합니다'}
+        : in_grace
+          ? '대기 진입 유예를 이 항목에 대해서만 걷고 지금 실행합니다'
+          : '자동 시작을 기다리지 않고 이 항목을 지금 실행합니다'}
   >
     지금 시작
   </button>`;

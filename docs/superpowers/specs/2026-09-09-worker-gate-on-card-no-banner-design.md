@@ -231,6 +231,12 @@ gate?: {
   게이트로 그려질 때 title은 `큐 정지·공급자 보류를 이 행에 대해서만 무시하고 지금
   실행합니다`. WS op·핸들러·`not_waiting` 거부는 그대로다. `env` 행에도 그린다 —
   재시도를 기다리지 않고 이 행을 밀겠다는 결정은 사용자의 것이다.
+  **정정(UI-jq61):** 자동 진행이 켜진 저장소의 대기 행에는 유예·보류·CPU 대기
+  여부와 무관하게 항상 선다 — 자동 배차가 집지 않는 행을 사람이 깨우는 출구다.
+  자동 진행이 꺼진 저장소(`manual_only`)의 행은 공급자 보류·CPU 시작 대기일 때만
+  선다(UI-3pu9; 그 저장소의 출구는 `▶ 진행`). 직렬 줄은 선두 행에만 선다(ADR
+  UI-cmx3, 비선두는 서버가 `serial_lane_not_head`로 거절). 유예·보류·CPU 대기가
+  아닌 행의 title은 `자동 시작을 기다리지 않고 이 항목을 지금 실행합니다`다.
 - **`↻ 지금 재시도`** — `retry_wait` 타일의 foot(`heldFootTemplate`, kind
   `retry_wait`)에 `op-btn rtile__hold-retry`로 선다. 재료는 §3.1의 `hold_since`이며
   없으면 그리지 않는다. 재시도가 실행 중인 lineage는 `retry_wait` 타일이 아니라
