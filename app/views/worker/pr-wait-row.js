@@ -1201,7 +1201,7 @@ const PR_STAGE_LABELS = {
  * is the client's own click-to-reply window instead: the request is in flight
  * and the server has not answered, so nothing is merging yet and the row must
  * not claim a step of a sequence it has not entered.
- * @param {'running'|'paused'|null} [conflict_session] - State of this bead's own
+ * @param {'running'|'paused'|'unknown'|null} [conflict_session] - State of this bead's own
  * conflict-resolution attempt, when one exists (UI-dxgz §1).
  * @param {boolean} [external] - Whether this row is an EXTERNAL PR — one a
  * normal session delivered, with no worker attempt behind it (UI-7agi §5).
@@ -1284,6 +1284,29 @@ function prWaitRow(
     completion?.hold?.reason
   );
   const obs = observations[bead_id] || null;
+  const status =
+    obs?.resolution_status ??
+    (conflict_session === 'unknown'
+      ? {
+          state: 'unknown',
+          reason: '충돌 해소 상태 확인 대기',
+          live: false,
+          allowed: false
+        }
+      : null);
+  const retry_wait = status?.state === 'retry_wait';
+  const retry_allowed = retry_wait && status.allowed === true && !queue_active;
+  const status_text =
+    status &&
+    [
+      status.reason,
+      typeof status.next_at === 'number'
+        ? formatTimestampLocal(status.next_at)
+        : null,
+      status.history > 0 ? `이전 중단 ${status.history}회` : null
+    ]
+      .filter(Boolean)
+      .join(' · ');
   const gate = obs && obs.gate ? obs.gate : null;
   const pr = obs && obs.pr ? obs.pr : null;
   // `foreign`은 서버가 origin과 대조해 판정한 사실이다 — `repo_slug`를 보고 다시
@@ -1366,13 +1389,14 @@ function prWaitRow(
       auto_resolution_phase ||
       (authority.source === 'automatic' && !auto_merge_on));
   const conflict_badge =
-    conflict_session === 'paused'
+    status_text ||
+    (conflict_session === 'paused'
       ? '충돌 해결 일시정지'
       : resolution
         ? resolution.badge
         : conflict_session === 'running'
           ? '충돌 자동 해결 중'
-          : queue_waiting;
+          : queue_waiting);
   const conflicting = !!gate && gate.base_badge === '충돌';
   const enabled = !!gate && gate.enabled === true;
   // A merge in flight owns the row: both buttons go quiet until it settles, so
@@ -1624,7 +1648,9 @@ function prWaitRow(
     observation_error: obs?.error,
     observation_failure_class: obs?.failure_class,
     conflict_badge,
-    conflict_live: resolution?.live === true || conflict_session === 'running',
+    conflict_live: status
+      ? status.live === true
+      : resolution?.live === true || conflict_session === 'running',
     auto_resolution,
     recovery,
     cleanup_failed,
@@ -1728,6 +1754,7 @@ function prWaitRow(
         : !!deployment_retry ||
           !queued ||
           continuation_required ||
+          retry_wait ||
           needs_reclick ||
           review_after_merge,
     cancel_action: queued && !continuation_required,
@@ -1807,10 +1834,10 @@ function prWaitRow(
       // The click is still in flight. It used to be the fake merge step that
       // held the button; the lock has to survive that step going away.
       !queueing &&
-      !conflict_session &&
+      (status ? retry_allowed : !conflict_session) &&
       !discard_blocks_merge &&
       !base_exception &&
-      !(recovery && recovery.lock_actions) &&
+      (retry_allowed || !(recovery && recovery.lock_actions)) &&
       !external_conflict_unresolvable &&
       // 리뷰 세션이 도는 동안은 잠근다 (UI-d7fy §5.2 per-Bead in-flight 가드):
       // 두 번째 클릭은 서버에서도 no-op이므로, 버튼이 살아 있으면 아무 일도
@@ -1920,6 +1947,14 @@ function prWaitRow(
                                                     '머지됨 — 머지 후 정리 진행 중'
                                                   : `머지 불가: ${(gate && gate.reason) || '관측 대기'}`
   };
+  if (
+    status_text &&
+    !queueing &&
+    !discard_blocks_merge &&
+    !external_conflict_unresolvable
+  ) {
+    row.merge_title = status_text;
+  }
   return pinned_foreign
     ? foreignPrRow(row, pinned_foreign, foreign_handoff)
     : row;
@@ -2015,7 +2050,7 @@ const EMPTY_MERGE = {
 };
 
 /**
- * @typedef {'merge'|'cleanup'|'resolve'} PrWaitPendingKind
+ * @typedef {'merge'|'cleanup'|'resolve'|'settle'} PrWaitPendingKind
  */
 
 /**
@@ -2031,8 +2066,8 @@ const EMPTY_MERGE = {
  * are read (title, chips, plan bundle, filter state, interactive sessions).
  * @property {(kind: PrWaitPendingKind, root_dir: string, bead_id: string) => boolean} isPending -
  * The view-local in-flight sets keyed by `(root_dir, bead_id)`: a [머지]
- * click, a cleanup retry, or a `[세션에서 이어가기]` click still waiting for its
- * reply.
+ * click, a cleanup retry, a `[세션에서 이어가기]` click, or a `[완료로 내리기]`
+ * click still waiting for its reply.
  * @property {(item: LaneItem) => DependencyChips|null} dependencyChipsOf - The
  * tab's dependency/overlap chips for one lane item.
  */
@@ -2102,7 +2137,7 @@ export function prWaitRowsOf(input) {
   };
   // 실행 중(leaf paused 포함) 충돌 해소 세션 (UI-dxgz §1): 살아 있는 세션만
   // 숨쉬는 배지를 얻고, 두 상태 모두 [머지]/[폐기]를 잠근다.
-  /** @type {Map<string, 'running'|'paused'>} */
+  /** @type {Map<string, 'running'|'paused'|'unknown'>} */
   const conflict_sessions = new Map();
   for (const tile of m.running) {
     if (
@@ -2112,10 +2147,13 @@ export function prWaitRowsOf(input) {
     ) {
       continue;
     }
-    if (tile.run_state !== 'paused') {
+    if (tile.run_state === 'running') {
       conflict_sessions.set(tile.id, 'running');
     } else if (!conflict_sessions.has(tile.id)) {
-      conflict_sessions.set(tile.id, 'paused');
+      conflict_sessions.set(
+        tile.id,
+        tile.run_state === 'paused' ? 'paused' : 'unknown'
+      );
     }
   }
   const auto_merge_skips = objectOf(q.auto_merge_skips);
@@ -2311,6 +2349,21 @@ export function prWaitRowsOf(input) {
               merge_step: null,
               pr_url: skip.pr_url,
               pr_number: Number(skip.pr_url.split('/').at(-1))
+            }
+          : {}),
+        // [완료로 내리기] 재료 (UI-sdcc): 정리가 멈춘 머지된 durable 행에만
+        // 싣는다. 서버가 머지·base 포함을 다시 확인하므로 여기서는 표시 조건만
+        // 본다 — 메모리에만 있는 외부 행은 서버가 내리지 않는다.
+        ...(cleanup_failed[e.bead_id] &&
+        typeof e.merge_sha === 'string' &&
+        e.merge_sha.length > 0 &&
+        e.external !== true
+          ? {
+              settle_action: {
+                revision: q.revision,
+                pending:
+                  !!queueing || input.isPending('settle', root_dir, e.bead_id)
+              }
             }
           : {}),
         ...(item?.deploy_card

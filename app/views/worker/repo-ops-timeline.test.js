@@ -1,7 +1,9 @@
 import { render } from 'lit-html';
 import { describe, expect, test, vi } from 'vitest';
 import { buildLanes } from './lane-model.js';
+import { confirmDeployButton } from './lanes.js';
 import {
+  confirmDeploymentHold,
   createRepoOpsDrawer,
   jobFileName,
   operationLabel,
@@ -1663,5 +1665,55 @@ describe('session-inquiry drawer row (UI-gske §3.4)', () => {
         .querySelector('li[data-inquiry-id="si-0123456789ab"]')
         ?.classList.contains('wait-reason--highlight')
     ).toBe(true);
+  });
+});
+
+describe('취소로 멈춘 배포 보류의 확인 (UI-v474)', () => {
+  /**
+   * @param {string} hold_reason
+   */
+  function holdButton(hold_reason) {
+    const mount = document.createElement('div');
+    render(
+      confirmDeployButton({
+        operation_id: 'op-1',
+        repo_id: '/repo',
+        attempt_id: 'try-1',
+        target_sha: 'c'.repeat(40),
+        hold_reason
+      }),
+      mount
+    );
+    return /** @type {HTMLButtonElement} */ (mount.querySelector('button'));
+  }
+
+  test('tells the person a cancelled hold is recorded as cancelled', async () => {
+    const button = holdButton('cancelled:aligned');
+    const confirmCheck = vi.fn(() => false);
+
+    await confirmDeploymentHold(button, vi.fn(), confirmCheck);
+
+    expect(confirmCheck).toHaveBeenCalledWith(
+      expect.stringContaining('취소로 기록하고 보류를 해제합니다')
+    );
+  });
+
+  test('keeps the failure wording for any other unconfirmed deploy', async () => {
+    const button = holdButton('supervisor_lost');
+    const confirmCheck = vi.fn(() => false);
+
+    await confirmDeploymentHold(button, vi.fn(), confirmCheck);
+
+    expect(confirmCheck).toHaveBeenCalledWith(
+      expect.stringContaining('실패로 기록하고 보류를 해제합니다')
+    );
+  });
+
+  test('titles the cancelled hold button with the cancel record', () => {
+    const button = holdButton('cancelled:alignment_unconfirmed');
+
+    const title = button.getAttribute('title');
+
+    expect(title).toContain('취소로 기록');
   });
 });

@@ -183,6 +183,67 @@ test('observes a completed human turn after its tool and inherited background ta
   expect(observed?.answer).toBeNull();
 });
 
+test.each([
+  '[Request interrupted by user for tool use]',
+  '[Request interrupted by user]'
+])('resumes a human turn typed after the first turn ends with %s', (marker) => {
+  append({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: task.id,
+    status: 'completed'
+  });
+  append({
+    type: 'assistant',
+    message: {
+      stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', name: 'Bash', id: 'bash-two' }]
+    }
+  });
+  append({
+    type: 'user',
+    toolUseResult: 'User rejected tool use',
+    message: {
+      content: [
+        {
+          type: 'tool_result',
+          tool_use_id: 'bash-two',
+          is_error: true,
+          content: 'The user does not want to proceed with this tool use.'
+        }
+      ]
+    }
+  });
+  append({
+    type: 'user',
+    message: { content: [{ type: 'text', text: marker }] }
+  });
+  append({
+    type: 'user',
+    origin: { kind: 'human' },
+    message: { content: '최신 요청을 반영해 주세요' }
+  });
+  append({
+    type: 'assistant',
+    message: {
+      stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', name: 'Bash', id: 'bash-three' }]
+    }
+  });
+  append({
+    type: 'user',
+    message: {
+      content: [{ type: 'tool_result', tool_use_id: 'bash-three' }]
+    }
+  });
+
+  answer('성공 · push 0123abc');
+
+  const observed = turn();
+  expect(observed?.resumed?.answer?.text).toBe('성공 · push 0123abc');
+  expect(observed?.resumed?.idle_key).toEqual(expect.any(String));
+});
+
 test('keeps a resumed turn active while a new human input is queued', () => {
   append({
     type: 'system',

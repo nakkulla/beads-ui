@@ -1578,7 +1578,10 @@ export function createRepoOperationCoordinator(deps) {
     // `not_applicable_when: deploy_exit_75`): a rerun seconds later cannot
     // change the outside condition. The skip is recorded through the ladder's
     // existing skip evidence, `retry.outcome: 'not_applicable'`.
-    const condition_wait = failure.code === 'condition_wait';
+    // A run a person asked to cancel ends as that cancel: an exit 75 opens no
+    // condition wait to announce, diagnose, or recheck (UI-v474).
+    const condition_wait =
+      failure.code === 'condition_wait' && !current.cancel_request;
     const log_digest = evidence.digest;
     const failure_record = {
       code: failure.code,
@@ -1609,6 +1612,7 @@ export function createRepoOperationCoordinator(deps) {
     });
     if (
       !condition_wait &&
+      !current.cancel_request &&
       current.state === 'running' &&
       current.retry === null &&
       access.script_retry &&
@@ -1626,11 +1630,13 @@ export function createRepoOperationCoordinator(deps) {
     }
     const blocked_reason =
       current.state === 'running' && current.retry === null
-        ? !policySupported()
-          ? 'schema_unsupported'
-          : condition_wait
-            ? 'deploy_exit_75'
-            : null
+        ? current.cancel_request
+          ? 'user_cancel'
+          : !policySupported()
+            ? 'schema_unsupported'
+            : condition_wait
+              ? 'deploy_exit_75'
+              : null
         : null;
     // A record that is ALREADY terminal is a no-op for the store, so the
     // conversation mark below is bound to the same fact: this pass is what
@@ -2118,6 +2124,30 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * A durable cancel request outlives a Worker restart or a signal sent
+   * before the script started; repeat it while the same supervisor runs.
+   * The supervisor ignores a repeat.
+   *
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {ReturnType<typeof runner.readLaunchMarker>} launch
+   */
+  function redeliverCancel(operation, launch) {
+    const request = operation.cancel_request;
+    const identity = operation.process_identity;
+    if (
+      operation.state === 'running' &&
+      request &&
+      identity &&
+      request.pid === identity.pid &&
+      request.started_at === identity.started_at &&
+      launch?.cancel === true &&
+      launch.pid === identity.pid
+    ) {
+      runner.cancel(identity);
+    }
+  }
+
+  /**
    * @param {string} workspace
    * @param {string} operation_id
    * @param {import('./queue-store.js').RepoOperation} operation
@@ -2175,6 +2205,7 @@ export function createRepoOperationCoordinator(deps) {
     if (!marker) {
       const probe = identity ? runner.processController.probe(identity) : null;
       if (probe?.state === 'owned') {
+        redeliverCancel(operation, launch);
         if (operation.state === 'queued' && launch?.log_path) {
           deps.store.startRepoOperation(workspace, {
             operation_id,
@@ -2249,6 +2280,7 @@ export function createRepoOperationCoordinator(deps) {
       marker?.exit_code === 0 &&
       !marker.signal &&
       !marker.timed_out &&
+      !(marker.cancelled && operation.cancel_request) &&
       automatic_deploy
     ) {
       if (
@@ -2481,6 +2513,62 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * The supervisor confirmed a requested cancel ended the script. A verify
+   * becomes `cancelled`; a deploy may already have changed the service, so
+   * it waits in the existing deployment check as a `cancelled:` hold. A group
+   * whose end is unconfirmed stays in the cleanup hold. No path retries.
+   *
+   * @param {string} workspace
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {string} operation_id
+   * @param {{ exit_code: number|null, signal: string|null, started_at: number, finished_at: number, cleanup_unconfirmed?: boolean }} marker
+   */
+  async function settleUserCancel(workspace, operation, operation_id, marker) {
+    if (
+      marker.cleanup_unconfirmed &&
+      !scriptGone(
+        runner.readLaunchMarker(workspace, operation_id, operation.attempt_id)
+      )
+    ) {
+      holdExecution(
+        operation_id,
+        operation,
+        'cleanup_unconfirmed',
+        'group_exit_unconfirmed',
+        marker
+      );
+      return;
+    }
+    if (operation.kind === 'deploy') {
+      await holdDeployment(operation_id, operation, 'cancelled', marker);
+      return;
+    }
+    const applied = deps.store.settleRepoOperationCancelled(workspace, {
+      operation_id,
+      attempt_id: operation.attempt_id,
+      exit_code: marker.exit_code,
+      signal: marker.signal,
+      log_digest: operation.log_path
+        ? fileSha256(operation.log_path, marker.started_at)
+        : null,
+      finished_at: marker.finished_at
+    });
+    if (!applied.ok) {
+      return;
+    }
+    try {
+      transition.reclaim(workspace, operation_id);
+      await verify_checkout.cleanup({
+        repo: deps.repo,
+        path: operation.deploy_worktree,
+        cancelled: true
+      });
+    } catch (error) {
+      log('cancelled verify cleanup failed for %s: %o', operation_id, error);
+    }
+  }
+
+  /**
    * Terminal settlement from a runner marker, including the master §6.3 step 7
    * post-run readback: a deploy succeeds only when the owned worktree is still
    * at the bound target and clean.
@@ -2488,9 +2576,13 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {any} operation
    * @param {string} operation_id
-   * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean }} marker
+   * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean, cancelled?: boolean, cleanup_unconfirmed?: boolean }} marker
    */
   async function settleFromMarker(workspace, operation, operation_id, marker) {
+    if (marker.cancelled && operation.cancel_request) {
+      await settleUserCancel(workspace, operation, operation_id, marker);
+      return;
+    }
     const progress_deploy =
       operation.kind === 'deploy' && operation.timeout_mode === 'progress';
     if (
@@ -5475,6 +5567,115 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Stop one running verify or deploy at a person's confirmed request. The
+   * request names the repository, operation, attempt and the invocation's
+   * start (`started_at`) and supervisor `pid`; a retry reuses the attempt id
+   * and may start in the same second, so the pair keeps an old screen from
+   * stopping a newer run. Only the durable request and the
+   * signal happen here — settlement waits for the supervisor's marker, so the
+   * record says `cancelled` only after the script group is gone.
+   *
+   * @param {{ operation_id: string, attempt_id: string, repo_id: string, started_at?: number, pid?: number, confirmed?: boolean }} input
+   * @returns {Promise<{ ok: true, operation_id: string, already_requested?: true } | { ok: false, code: string }>}
+   */
+  async function cancelRunning(input) {
+    const release = await deps.locks.repoOperationLock(deps.repo);
+    try {
+      if (input.confirmed !== true) {
+        return { ok: false, code: 'repo_operation_cancel_unconfirmed' };
+      }
+      const operation = observe(input.operation_id);
+      if (
+        !operation ||
+        input.repo_id !== deps.repo ||
+        operation.repo_id !== input.repo_id ||
+        (operation.kind !== 'verify' && operation.kind !== 'deploy')
+      ) {
+        return { ok: false, code: 'repo_operation_missing' };
+      }
+      if (
+        operation.attempt_id !== input.attempt_id ||
+        operation.superseded_by
+      ) {
+        return { ok: false, code: 'repo_operation_cancel_stale' };
+      }
+      if (operation.state !== 'running') {
+        return {
+          ok: false,
+          code:
+            operation.state === 'queued' || operation.state === 'retry_pending'
+              ? 'repo_operation_not_running'
+              : 'repo_operation_finished'
+        };
+      }
+      if (operation.execution_hold) {
+        return { ok: false, code: 'repo_operation_held' };
+      }
+      const identity = operation.process_identity;
+      if (
+        !identity ||
+        (input.started_at !== undefined &&
+          identity.started_at !== input.started_at) ||
+        (input.pid !== undefined && identity.pid !== input.pid)
+      ) {
+        return { ok: false, code: 'repo_operation_cancel_stale' };
+      }
+      const request = operation.cancel_request;
+      if (request) {
+        if (
+          request.pid !== identity.pid ||
+          request.started_at !== identity.started_at
+        ) {
+          return { ok: false, code: 'repo_operation_cancel_stale' };
+        }
+        runner.cancel(identity);
+        return {
+          ok: true,
+          operation_id: input.operation_id,
+          already_requested: true
+        };
+      }
+      // The script already exited and only settlement is pending: the
+      // completion wins and is recorded as it ended.
+      if (
+        runner.readMarker(
+          deps.workspace,
+          input.operation_id,
+          operation.attempt_id
+        )
+      ) {
+        return { ok: false, code: 'repo_operation_finishing' };
+      }
+      const launch = runner.readLaunchMarker(
+        deps.workspace,
+        input.operation_id,
+        operation.attempt_id
+      );
+      if (!launch?.cancel || launch.pid !== identity.pid) {
+        return { ok: false, code: 'repo_operation_cancel_unsupported' };
+      }
+      if (runner.processController.probe(identity).state !== 'owned') {
+        return { ok: false, code: 'repo_operation_finishing' };
+      }
+      const recorded = deps.store.requestRepoOperationCancel(deps.workspace, {
+        operation_id: input.operation_id,
+        attempt_id: operation.attempt_id,
+        repo_id: operation.repo_id,
+        pid: identity.pid,
+        started_at: identity.started_at
+      });
+      if (!recorded.ok) {
+        return { ok: false, code: 'repo_operation_cancel_stale' };
+      }
+      // A lost signal is repeated by reconciliation from the durable request.
+      runner.cancel(identity);
+      return { ok: true, operation_id: input.operation_id };
+    } finally {
+      release();
+    }
+  }
+
+  /**
    * The record a result read stands for: the end of the retry chain the given
    * id starts (UI-btsr §3.3), so a wait handed a failure a person's retry
    * already replaced reads the run in flight. Identity for every record
@@ -6433,6 +6634,16 @@ export function createRepoOperationCoordinator(deps) {
         const state = operation.process_identity
           ? runner.processController.probe(operation.process_identity)
           : { state: 'gone' };
+        if (state.state === 'owned') {
+          redeliverCancel(
+            operation,
+            runner.readLaunchMarker(
+              workspace,
+              operation_id,
+              operation.attempt_id
+            )
+          );
+        }
         if (state.state === 'gone' || state.state === 'recycled') {
           if (operation.retry?.consumed_key) {
             await settleConsumedRetry(workspace, {
@@ -6736,6 +6947,11 @@ export function createRepoOperationCoordinator(deps) {
    */
   async function diagnoseHeldDeploy(workspace, operation_id, operation) {
     const launcher = failure_conversation;
+    // A person stopped this deploy and the row already asks them to check
+    // it; no diagnosis conversation or notification follows a cancel.
+    if (operation.hold_reason?.startsWith('cancelled:')) {
+      return;
+    }
     if (
       !launcher?.autoLaunchEnabled?.() ||
       !(deps.failureSelfRepairEnabled || failureSelfRepairEnabled)() ||
@@ -6810,7 +7026,9 @@ export function createRepoOperationCoordinator(deps) {
         operation.attempt_id !== attempt_id ||
         operation.target_sha !== target_sha ||
         operation.superseded_by ||
-        (operation.timeout_mode !== 'progress' && !operation.manual_request) ||
+        (operation.timeout_mode !== 'progress' &&
+          !operation.manual_request &&
+          !operation.hold_reason?.startsWith('cancelled:')) ||
         operation.execution_hold !== 'deployment_unconfirmed' ||
         !operation.hold_reason
       ) {
@@ -6839,6 +7057,28 @@ export function createRepoOperationCoordinator(deps) {
           return { ok: false, code: 'cleanup_unconfirmed' };
         }
         const reason = operation.hold_reason;
+        if (reason.startsWith('cancelled:')) {
+          // The person checked the service after their own cancel: the
+          // record ends as that cancel, never as a failure to retry.
+          const cancelled = deps.store.settleRepoOperationCancelled(
+            deps.workspace,
+            {
+              operation_id,
+              attempt_id,
+              exit_code: operation.exit_code,
+              signal: operation.signal,
+              hold_reason: reason,
+              log_digest:
+                operation.log_path && marker
+                  ? fileSha256(operation.log_path, marker.started_at)
+                  : operation.log_digest,
+              finished_at: marker?.finished_at
+            }
+          );
+          return cancelled.ok
+            ? { ok: true, operation_id }
+            : { ok: false, code: 'deployment_confirmation_stale' };
+        }
         const prior =
           operation.state === 'retry_pending'
             ? operation.retry?.first_failure
@@ -6951,6 +7191,7 @@ export function createRepoOperationCoordinator(deps) {
     ensureVerify,
     canCancel,
     cancel,
+    cancelRunning,
     observe,
     verifyReceipt,
     waitForTerminal,

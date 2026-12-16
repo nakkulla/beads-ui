@@ -113,6 +113,7 @@ import {
   retryWorkerCleanup,
   reviseApproveWorkerBead,
   reviseFixWorkerBead,
+  settleWorkerPrWait,
   startWorkerRepoOperationRun,
   stopWorkerReviewSessionProcess,
   tickWorkerQueue,
@@ -186,6 +187,7 @@ import {
   isFailureSkip,
   mergeSkip
 } from '../worker/pr-failure-skip.js';
+import { resolutionStatus } from '../worker/pr-resolution.js';
 import { currentPrVerification } from '../worker/pr-verification-display.js';
 import {
   outageBackoffMs,
@@ -300,6 +302,7 @@ import {
   runBdInWorkspace,
   runBdJsonProjectedInWorkspace
 } from './context.js';
+import { difficultyProjection } from './difficulty-handlers.js';
 import { overlayExternalPrWait } from './external-pr-overlay.js';
 import {
   laneBeadIds,
@@ -4164,9 +4167,28 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
       ...(raw.timeout_mode
         ? { timeout_mode: raw.timeout_mode, timeout_ms: raw.timeout_ms }
         : {}),
-      ...((raw.kind === 'deploy' && raw.state === 'running') ||
+      ...(raw.state === 'running' ||
       raw.execution_hold === 'deployment_unconfirmed'
         ? { attempt_id: raw.attempt_id }
+        : {}),
+      // The running invocation's identity and any pending cancel request
+      // (UI-v474): the 취소 click echoes `run_started_at` and `run_pid` so the
+      // server can refuse a request aimed at another invocation, even one that
+      // started in the same second.
+      ...(raw.state === 'running' &&
+      Number.isFinite(raw.process_identity?.started_at)
+        ? {
+            run_started_at: raw.process_identity.started_at,
+            ...(Number.isInteger(raw.process_identity?.pid)
+              ? { run_pid: raw.process_identity.pid }
+              : {})
+          }
+        : {}),
+      ...(Number.isFinite(raw.cancel_request?.at)
+        ? { cancel_requested_at: raw.cancel_request.at }
+        : {}),
+      ...(typeof raw.cancellation_reason === 'string'
+        ? { cancellation_reason: raw.cancellation_reason }
         : {}),
       ...(raw.execution_hold === 'deployment_unconfirmed' &&
       Number.isFinite(raw.early_diagnosis_at)
@@ -4790,6 +4812,18 @@ export function decorateQueue(
   const completion_status = completionStatusFor(workspace_key, overlaid);
   /** @type {Record<string, any>} */
   const public_queue = { ...overlaid };
+  try {
+    Object.assign(
+      public_queue,
+      difficultyProjection(
+        workspace_key,
+        overlaid,
+        peekWorkspaceSnapshot(workspace_key)?.all || []
+      )
+    );
+  } catch (err) {
+    log('difficulty projection unavailable for %s: %o', workspace_key, err);
+  }
   delete public_queue.followup_requests;
   delete public_queue.followup_invalid_through;
   const followup_status = followupPlacementStatus(workspace_key, overlaid);
@@ -5145,6 +5179,18 @@ export function decorateQueue(
   const pr_wait = queue.pr_wait.map((/** @type {any} */ entry) => {
     const id = entry.bead_id;
     const observed = /** @type {any} */ (pr_observations[id]);
+    try {
+      const status = resolutionStatus(
+        workspace_key,
+        /** @type {any} */ (raw_queue),
+        id
+      );
+      if (status && observed) {
+        observed.resolution_status = status;
+      }
+    } catch (error) {
+      log('PR resolution projection unavailable for %s: %o', id, error);
+    }
     if (
       !repo_id ||
       !ledger.repo_operations ||
@@ -6891,6 +6937,7 @@ function replyMutation(ws, req, workspace_key, result, notify = true) {
     JSON.stringify(
       makeOk(req, {
         applied: result.ok,
+        ...result.batch,
         conflict: result.conflict,
         queue: decorateQueue(workspace_key, /** @type {any} */ (result.queue))
       })
@@ -7845,6 +7892,77 @@ export async function handleWorkerRepoOperationConfirmDeployment(ws, req) {
       makeOk(req, {
         ok: result.ok,
         reason: result.code,
+        queue: decorateQueue(key, queue)
+      })
+    )
+  );
+  fanout(key, queue);
+}
+
+/**
+ * Handle `worker-repo-operation-cancel-running` (UI-v474). Payload:
+ * `{ repo_id, operation_id, attempt_id, started_at, pid, confirmed: true }`.
+ *
+ * The 취소 click on a running verify or deploy row, after the person confirmed
+ * the target and its impact. The coordinator rechecks repo, operation,
+ * invocation and ownership and signals only that run; the row stays `running`
+ * until the run's end is confirmed, so `ok` means "requested", not "cancelled".
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerRepoOperationCancelRunning(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (
+    p.confirmed !== true ||
+    ![p.repo_id, p.operation_id, p.attempt_id].every(
+      (value) => typeof value === 'string' && value.length > 0
+    ) ||
+    !Number.isFinite(p.started_at) ||
+    !Number.isInteger(p.pid)
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'bad_request',
+          'payload requires { repo_id, operation_id, attempt_id, started_at, pid, confirmed: true }'
+        )
+      )
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  /** @type {{ ok: boolean, code?: string, already_requested?: boolean }} */
+  let result;
+  const coordinator = workerRepoOperationCoordinator(key);
+  if (!coordinator) {
+    result = { ok: false, code: 'no_attachment' };
+  } else {
+    try {
+      result = await coordinator.cancelRunning({
+        repo_id: p.repo_id,
+        operation_id: p.operation_id,
+        attempt_id: p.attempt_id,
+        started_at: p.started_at,
+        pid: p.pid,
+        confirmed: true
+      });
+    } catch (err) {
+      log('running repo operation cancel failed for %s: %o', key, err);
+      result = { ok: false, code: 'repo_operation_cancel_failed' };
+    }
+  }
+  const queue = queueStore().snapshot(key);
+  ws.send(
+    JSON.stringify(
+      makeOk(req, {
+        ok: result.ok,
+        reason: result.code,
+        ...(result.already_requested ? { already_requested: true } : {}),
         queue: decorateQueue(key, queue)
       })
     )
@@ -10324,6 +10442,79 @@ export async function handleWorkerReviseApprove(ws, req) {
 }
 
 /**
+ * Handle `worker-pr-wait-settle`. Payload: `{ bead_id, expected_revision }`.
+ *
+ * [완료로 내리기] (UI-sdcc): a stale click is refused before any GitHub read;
+ * the PR actions owner re-confirms the merge and every local refusal. A
+ * settled row records one `user_action` naming the stop it ended.
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerPrWaitSettle(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (typeof p.bead_id !== 'string' || p.bead_id.trim().length === 0) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', 'payload requires { bead_id: string }')
+      )
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const current = /** @type {any} */ (queueStore().snapshot(key));
+  if (revisionOf(p) !== current.revision) {
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          bead_id: p.bead_id,
+          settled: false,
+          conflict: true,
+          reason: null,
+          queue: decorateQueue(key, current)
+        })
+      )
+    );
+    return;
+  }
+  /** @type {{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }} */
+  let result = { ok: false, reason: 'no_attachment' };
+  try {
+    result = await settleWorkerPrWait(key, p.bead_id);
+  } catch (err) {
+    log('worker pr-wait settle failed for %s/%s: %o', key, p.bead_id, err);
+    result = { ok: false, reason: 'error' };
+  }
+  if (result.ok) {
+    const stopped = result.stopped
+      ? ` — 멈췄던 정리: ${result.stopped.step} · ${result.stopped.reason}`
+      : '';
+    recordUserAction(
+      key,
+      p.bead_id,
+      'pr_wait_settle',
+      `[완료로 내리기] 클릭${stopped}`
+    );
+  }
+  const latest = /** @type {any} */ (queueStore().snapshot(key));
+  ws.send(
+    JSON.stringify(
+      makeOk(req, {
+        bead_id: p.bead_id,
+        settled: result.ok === true,
+        conflict: false,
+        reason: result.ok ? null : result.reason || null,
+        queue: decorateQueue(key, latest)
+      })
+    )
+  );
+  fanout(key, latest);
+}
+
+/**
  * Handle `worker-cleanup-retry`. Payload: `{ bead_id, expected_revision, deploy_retry? }`.
  * The queue revision is checked before attachment lookup so a stale click has
  * no action-side effects. The attachment remains a thin route to the canonical
@@ -11772,17 +11963,27 @@ async function runChipSessionToggle(ws, req, id, workspace_key) {
 }
 
 /**
- * Handle `worker-queue-remove`. Payload: `{ bead_id, expected_revision }`.
+ * Handle `worker-queue-remove` for a single placement or confirmed waiting IDs.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
 export function handleWorkerQueueRemove(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
-  if (typeof p.bead_id !== 'string') {
+  const batch = p.bead_ids !== undefined;
+  if (
+    batch
+      ? p.bead_id !== undefined ||
+        !Array.isArray(p.bead_ids) ||
+        !p.bead_ids.length ||
+        p.bead_ids.some(
+          (/** @type {unknown} */ id) => typeof id !== 'string' || !id.trim()
+        )
+      : typeof p.bead_id !== 'string'
+  ) {
     ws.send(
       JSON.stringify(
-        makeError(req, 'bad_request', 'payload requires { bead_id: string }')
+        makeError(req, 'bad_request', 'provide bead_id or nonempty bead_ids')
       )
     );
     return;
@@ -11793,7 +11994,7 @@ export function handleWorkerQueueRemove(ws, req) {
   }
   const result = removeBeadFromQueue(key, {
     expected_revision: revisionOf(p),
-    bead_id: p.bead_id
+    ...(batch ? { bead_ids: p.bead_ids } : { bead_id: p.bead_id })
   });
   replyMutation(ws, req, key, result, false);
 }

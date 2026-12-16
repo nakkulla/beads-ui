@@ -17,6 +17,52 @@ body {
   min-height: var(--h-viewport);
 }
 
+.difficulty-dialog {
+  box-sizing: border-box;
+  width: min(96%, 64ch);
+  max-height: calc(var(--h-viewport) - var(--sp-12) * 2);
+  overflow: auto;
+  color: var(--text-primary);
+  background: var(--bg-panel);
+  border: var(--sp-1) solid var(--border-chip);
+  border-radius: var(--r-8);
+  font-size: var(--fs-small);
+  padding: var(--sp-12);
+}
+.difficulty-stack,
+.difficulty-line {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  gap: var(--sp-8);
+  overflow-wrap: anywhere;
+}
+.difficulty-stack {
+  flex-direction: column;
+  flex-wrap: nowrap;
+}
+.difficulty-line {
+  align-items: center;
+}
+.difficulty-options,
+.difficulty-line label,
+.difficulty-line select {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.difficulty-entry {
+  border-top: var(--sp-1) solid var(--border-chip);
+  padding-block: var(--sp-8);
+}
+.ui-chip.difficulty-chip {
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* Ensure the HTML hidden attribute wins over any display rules we set on routes */
 [hidden] {
   display: none !important;
@@ -5593,6 +5639,11 @@ summary.repo-ops-log-viewer__attempt-head {
 
 .worker-pane--drag-over {
   border-color: var(--accent-success);
+}
+
+.worker-pane__hd:has(.queue-clear, .queue-clear-all),
+.mon2-sec__hd:has(.queue-clear) {
+  flex-wrap: wrap;
 }
 
 .worker-pane__hd {

@@ -96,7 +96,8 @@ import {
 import {
   AUTO_REVERIFY_CANCELLED,
   deployCoversRow,
-  reverifyAuthority
+  reverifyAuthority,
+  settleMergedRefusal
 } from './queue-store.js';
 import {
   checkReceipts,
@@ -844,22 +845,40 @@ export function createPrActions(deps) {
    * @param {string} dispatch_head
    */
   async function observeConflict(bead_id, pr_url, dispatch_head) {
-    const { pr } = await readVerifyRepairPr(bead_id, pr_url, true);
+    return (await readRepairTarget(bead_id, pr_url, dispatch_head)).pr;
+  }
+
+  /**
+   * @param {string} bead_id
+   * @param {string} pr_url
+   * @param {string} dispatch_head
+   */
+  async function readRepairTarget(bead_id, pr_url, dispatch_head) {
+    const { pr, reason } = await readVerifyRepairPr(bead_id, pr_url, true);
+    if (!pr || pr.state === 'CLOSED') {
+      return { pr, reason };
+    }
     if (
-      !pr ||
       pr.is_cross_repository !== false ||
-      pr.state !== 'OPEN' ||
       !pr.base_ref ||
       !normalizeSha(pr.head_sha)
     ) {
-      return null;
+      return {
+        pr: null,
+        reason: pr.is_cross_repository
+          ? 'pr_repo_foreign_or_changed'
+          : 'pr_observation_unavailable'
+      };
     }
     const base_sha = await observedOriginBase(deps.gitRun, repo, pr.base_ref);
     if (!base_sha) {
-      return null;
+      return { pr: null, reason: 'pr_observation_unavailable' };
     }
-    const ancestry = await probeAncestry(dispatch_head, pr.head_sha);
-    return { ...pr, base_sha, ancestry };
+    const ancestry =
+      dispatch_head === pr.head_sha
+        ? 'equal'
+        : await probeAncestry(dispatch_head, pr.head_sha);
+    return { pr: { ...pr, base_sha, ancestry }, reason: null };
   }
 
   /**
@@ -6486,8 +6505,218 @@ export function createPrActions(deps) {
     };
   }
 
+  /**
+   * End a merged `pr_wait` row whose cleanup stopped ([완료로 내리기],
+   * UI-sdcc), after re-confirming the merge on GitHub and the remote base. Only
+   * the Worker records end — no verification, deployment, or shared spec
+   * result is written, and the worktree and branch are left as they are.
+   *
+   * @param {string} bead_id
+   * @returns {Promise<{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }>}
+   */
+  async function settleMerged(bead_id) {
+    if (in_flight.has(bead_id)) {
+      return { ok: false, reason: 'action_in_flight' };
+    }
+    in_flight.add(bead_id);
+    try {
+      return await settleMergedLocked(bead_id);
+    } finally {
+      in_flight.delete(bead_id);
+    }
+  }
+
+  /**
+   * The refusal reason when `merge_sha` is not on the remote base tip fetched
+   * now, else null. The explicit refspec makes the tracking ref name exactly
+   * the fetched tip, whatever the remote's configured refspec maps.
+   *
+   * @param {import('./queue-store.js').Queue} q
+   * @param {string} bead_id
+   * @param {string} merge_sha
+   * @param {import('./foreign-target.js').ForeignPrTarget|null} foreign
+   * @returns {Promise<string|null>}
+   */
+  async function settleBaseRefusal(q, bead_id, merge_sha, foreign) {
+    let cwd = repo;
+    let remote = 'origin';
+    let base_name = '';
+    if (foreign) {
+      const bound = await bindForeignTarget(foreign, deps.gitRun);
+      if (!bound.ok) {
+        return 'foreign_target_invalid';
+      }
+      cwd = bound.target.path;
+      remote = bound.target.remote;
+      base_name = bound.target.base;
+    } else {
+      const base = await expectedBaseFor(q, bead_id);
+      if (!base.ok) {
+        return 'base_unresolved';
+      }
+      base_name = base.base;
+    }
+    const tracking = `refs/remotes/${remote}/${base_name}`;
+    return deps.worktree.withTopologyLock(cwd, async () => {
+      const fetched = await deps.gitRun(
+        ['fetch', '--no-tags', remote, `+refs/heads/${base_name}:${tracking}`],
+        { cwd }
+      );
+      if (fetched.code !== 0) {
+        return 'base_fetch_failed';
+      }
+      const tip = await deps.gitRun(['rev-parse', `${tracking}^{commit}`], {
+        cwd
+      });
+      const tip_sha = tip.stdout.trim();
+      if (tip.code !== 0 || !/^[0-9a-f]{40}$/i.test(tip_sha)) {
+        return 'base_fetch_failed';
+      }
+      const covers = await deps.gitRun(
+        ['merge-base', '--is-ancestor', merge_sha, tip_sha],
+        { cwd }
+      );
+      if (covers.code === 1) {
+        return 'not_in_base';
+      }
+      return covers.code === 0 ? null : 'base_check_failed';
+    });
+  }
+
+  /**
+   * Put a bead back to `status` with a confirming readback.
+   *
+   * @param {string} id
+   * @param {string} status
+   * @returns {Promise<boolean>}
+   */
+  async function restoreStatus(id, status) {
+    try {
+      await deps.bd.setStatus(id, status);
+      return (await deps.bd.readStatus(id)) === status;
+    } catch (err) {
+      log('bd restore failed for %s: %o', id, err);
+      return false;
+    }
+  }
+
+  /**
+   * @param {string} bead_id
+   * @returns {Promise<{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }>}
+   */
+  async function settleMergedLocked(bead_id) {
+    const q = deps.store.snapshot(workspace);
+    const row = q.pr_wait.find(
+      (/** @type {import('./queue-store.js').QueueEntry} */ entry) =>
+        entry.bead_id === bead_id
+    );
+    const merge_sha = typeof row?.merge_sha === 'string' ? row.merge_sha : '';
+    const early = settleMergedRefusal(q, bead_id, merge_sha);
+    if (early !== null) {
+      return { ok: false, reason: early };
+    }
+    const failure = q.cleanup_failed[bead_id];
+    const ref = resolvePrRef(q, bead_id, null);
+    if (!ref) {
+      return { ok: false, reason: 'pr_unresolved' };
+    }
+    // A PR pinned to another repository is re-read and contained in that
+    // repository, the same target its post-merge cleanup closes through.
+    const pinned = await foreignTargetFor(bead_id, ref.url || null);
+    if (pinned.state === 'invalid') {
+      return { ok: false, reason: 'foreign_target_invalid' };
+    }
+    const foreign = pinned.state === 'ok' ? pinned.target : null;
+    const number = prNumberFor(foreign, ref);
+    if (!number.ok) {
+      return { ok: false, reason: 'pr_unresolved' };
+    }
+    const observed = await observeNow(bead_id, number.number, foreign);
+    if (!('pr' in observed) || 'error' in observed) {
+      return { ok: false, reason: 'pr_read_failed' };
+    }
+    if (observed.pr.state !== 'MERGED') {
+      return { ok: false, reason: 'pr_not_merged' };
+    }
+    if (authoritativeMergeSha(observed.pr) !== merge_sha) {
+      return { ok: false, reason: 'merge_commit_mismatch' };
+    }
+    const contained = await settleBaseRefusal(q, bead_id, merge_sha, foreign);
+    if (contained !== null) {
+      return { ok: false, reason: contained };
+    }
+    let issue;
+    try {
+      issue = await deps.bd.readIssue?.(bead_id);
+    } catch (error) {
+      log('settle bead read failed for %s: %o', bead_id, error);
+      return { ok: false, reason: 'bd_read_failed' };
+    }
+    // The GitHub and git reads above yield; a conversation, attempt, or repo
+    // operation that started meanwhile refuses before the bead is touched.
+    const late = settleMergedRefusal(
+      deps.store.snapshot(workspace),
+      bead_id,
+      merge_sha
+    );
+    if (late !== null) {
+      return { ok: false, reason: late };
+    }
+    const prior_status =
+      typeof issue?.status === 'string' ? issue.status : null;
+    const closed_here = prior_status !== 'closed';
+    if (closed_here) {
+      const closed = await closeBead(bead_id);
+      if (!closed.ok) {
+        return { ok: false, reason: 'bd_close_failed' };
+      }
+    }
+    const hold_ctx = {
+      workspace,
+      store: deps.store,
+      timeline: deps.timeline,
+      now: deps.now || Date.now,
+      log
+    };
+    const github_hold = queuedGithubHold(hold_ctx, bead_id);
+    const settled = deps.store.settleMergedPrWait(workspace, {
+      bead_id,
+      merge_sha
+    });
+    if (!settled.ok) {
+      const reason = settled.reason || 'settle_refused';
+      // A refusal leaves the row in place, so the bead goes back to what it
+      // was rather than reading as finished beside an unfinished row.
+      if (closed_here) {
+        const restored =
+          prior_status !== null && (await restoreStatus(bead_id, prior_status));
+        if (!restored) {
+          log('settle bead restore failed for %s after %s', bead_id, reason);
+          return { ok: false, reason: 'bd_restore_failed' };
+        }
+      }
+      return { ok: false, reason };
+    }
+    endGithubHold(hold_ctx, bead_id, github_hold);
+    if (external && typeof external.drop === 'function') {
+      try {
+        external.drop(workspace, bead_id);
+      } catch (err) {
+        log('external row drop failed for %s: %o', bead_id, err);
+      }
+    }
+    notifyChanged(workspace);
+    requestQueueTick();
+    return {
+      ok: true,
+      reason: null,
+      stopped: failure ? { step: failure.step, reason: failure.reason } : null
+    };
+  }
+
   return {
     merge,
+    settleMerged,
     probeMergeability,
     observeReviewReceipt,
     updateBase,
@@ -6509,6 +6738,7 @@ export function createPrActions(deps) {
     legacySessionSeed,
     sameRepositoryPr,
     observeConflict,
+    readRepairTarget,
     readVerifyRepairPr,
     enqueueAutoReverify,
     startCompletionBaseVerify,

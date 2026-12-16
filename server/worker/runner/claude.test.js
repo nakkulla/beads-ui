@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
 import { workRecoveryReadinessEnv } from '../work-recovery-policy.js';
 import {
+  WORKER_DISALLOWED_TOOLS,
   WORKER_SETTINGS_OVERRIDE,
   acquireClaudeLaunch,
   claudeSpec,
@@ -1366,19 +1367,16 @@ describe('runner/claude PR base wiring (worker-base-scope-alignment §3/§4)', (
   });
 });
 
-describe('runner/claude 능력 축소 플래그 부재 가드 (UI-ucq6 §변경 4)', () => {
-  // 회귀 가드: worker 세션이 전역 지시와 `workflow` 스킬을 그대로 로드한다는
-  // 판단은 "launch argv에 축소 플래그가 없다"는 관측 하나에 기댄다. 축소 플래그가
-  // 도입되면 여기서 빨간불이 나고, 그것이 보고서 의무를 preamble로 옮길지 판단할
-  // 신호가 된다.
-  const NARROWING_FLAGS = [
+describe('runner/claude worker capability flags (UI-ucq6, UI-xrs2)', () => {
+  // Keep global instructions and the workflow skill available for reporting.
+  const EXCLUDED_FLAGS = [
     '--setting-sources',
     '--tools',
-    '--strict-mcp-config',
+    '--mcp-config',
     '--allowedTools'
   ];
 
-  test('carries no capability-narrowing flag on an ordinary dispatch', () => {
+  test('excludes MCP servers on an ordinary dispatch', () => {
     const spec = claudeSpec();
 
     const { args } = spec.buildArgv({ id: 'UI-1' }, '/wt/UI-1', {
@@ -1386,12 +1384,13 @@ describe('runner/claude 능력 축소 플래그 부재 가드 (UI-ucq6 §변경 
       target_base: 'main'
     });
 
-    for (const flag of NARROWING_FLAGS) {
+    expect(args).toContain('--strict-mcp-config');
+    for (const flag of EXCLUDED_FLAGS) {
       expect(args).not.toContain(flag);
     }
   });
 
-  test('carries no capability-narrowing flag on a resumed dispatch', () => {
+  test('excludes MCP servers on a resumed dispatch', () => {
     const spec = claudeSpec();
 
     const { args } = spec.buildArgv({ id: 'UI-1' }, '/wt/UI-1', {
@@ -1400,9 +1399,84 @@ describe('runner/claude 능력 축소 플래그 부재 가드 (UI-ucq6 §변경 
       effort: 'high'
     });
 
-    for (const flag of NARROWING_FLAGS) {
+    expect(args).toContain('--strict-mcp-config');
+    for (const flag of EXCLUDED_FLAGS) {
       expect(args).not.toContain(flag);
     }
+  });
+});
+
+describe('runner/claude unused tool definitions (UI-lc8p)', () => {
+  /**
+   * The value following `--disallowedTools` and the argument after it.
+   *
+   * @param {string[]} args
+   * @returns {{ value: string|undefined, next: string|undefined }}
+   */
+  function disallowedOf(args) {
+    const i = args.indexOf('--disallowedTools');
+    return i >= 0
+      ? { value: args[i + 1], next: args[i + 2] }
+      : { value: undefined, next: undefined };
+  }
+
+  // The flag is variadic (`<tools...>`): the argument after the one value must
+  // be another flag, or the CLI reads the task prompt as a tool name.
+  const EXPECTED = {
+    value: 'Workflow,ScheduleWakeup,ShareOnboardingGuide,ReportFindings',
+    next: '--append-system-prompt'
+  };
+
+  test('names exactly the four unused tools', () => {
+    expect(WORKER_DISALLOWED_TOOLS).toEqual([
+      'Workflow',
+      'ScheduleWakeup',
+      'ShareOnboardingGuide',
+      'ReportFindings'
+    ]);
+  });
+
+  test('drops the four tools from a new headless launch', () => {
+    const spec = claudeSpec();
+
+    const { args } = spec.buildArgv(BEAD, WS, { model: 'opus' });
+
+    expect(disallowedOf(args)).toEqual(EXPECTED);
+  });
+
+  test('drops the four tools from a resumed headless launch', () => {
+    const spec = claudeSpec();
+
+    const { args } = spec.buildArgv(BEAD, WS, {
+      model: 'opus',
+      resume_session_id: 'sid-xyz'
+    });
+
+    expect(disallowedOf(args)).toEqual(EXPECTED);
+  });
+
+  test('drops the four tools from a new hub launch', () => {
+    const spec = claudeSpec();
+
+    const { args } = spec.buildArgv(BEAD, WS, {
+      model: 'opus',
+      hub: true,
+      session_id: 'sid-new'
+    });
+
+    expect(disallowedOf(args)).toEqual(EXPECTED);
+  });
+
+  test('drops the four tools from a resumed hub launch', () => {
+    const spec = claudeSpec();
+
+    const { args } = spec.buildArgv(BEAD, WS, {
+      model: 'opus',
+      hub: true,
+      resume_session_id: 'sid-xyz'
+    });
+
+    expect(disallowedOf(args)).toEqual(EXPECTED);
   });
 });
 
@@ -1919,7 +1993,8 @@ describe('runner/claude worker skill seal and read guard (spec D4)', () => {
     expect(built.args[mode_idx + 1]).toBe('--settings');
     expect(JSON.parse(built.args[mode_idx + 2])).toEqual({
       ...WORKER_SETTINGS_OVERRIDE,
-      autoCompactWindow: 200000
+      autoCompactWindow: 200000,
+      autoMemoryEnabled: false
     });
   });
 

@@ -10990,6 +10990,33 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       expect(on_retry_recorded).toHaveBeenCalledTimes(1);
     });
 
+    test('records no recheck successor for an exit 75 after a cancel request', async () => {
+      const harness = waitHarness();
+      const run = await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+      const tip_id = String(run.operation_id);
+      const running = harness.store.snapshot(root).repo_operations[tip_id];
+      const identity = /** @type {{ pid: number, started_at: number }} */ (
+        running.process_identity
+      );
+      harness.store.requestRepoOperationCancel(root, {
+        operation_id: tip_id,
+        attempt_id: running.attempt_id,
+        repo_id: running.repo_id,
+        pid: identity.pid,
+        started_at: identity.started_at
+      });
+      harness.marker.current = { exit_code: 75, signal: null };
+      await harness.coordinator.reconcile(root);
+      harness.marker.current = null;
+      harness.clock.now += POLICY.interval_ms;
+
+      const adopted = await harness.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+
+      expect(adopted).toMatchObject({ operation_id: tip_id, adopted: true });
+      expect(successorsOf(harness, tip_id)).toHaveLength(0);
+      expect(harness.notify.conditionWaitEntered).not.toHaveBeenCalled();
+    });
+
     test('adopts the tip before the recheck time', async () => {
       const harness = waitHarness();
       const tip_id = await settleRun(harness, 75);
@@ -11381,5 +11408,346 @@ describe('base-only verify candidate (UI-ty6k §3 결정 2)', () => {
 
     expect(result).toEqual({ ok: false, code: 'verify_candidate_mismatch' });
     expect(verifyCheckout.materialize).not.toHaveBeenCalled();
+  });
+});
+
+describe('running repo operation cancel', () => {
+  const IDENTITY = { pid: 4242, pgid: 4242, started_at: 77 };
+
+  /**
+   * One running operation whose supervisor advertises cancel. `state` is the
+   * runner's view of the files and the supervisor, edited between passes.
+   *
+   * @param {{ kind?: 'verify'|'deploy' }} [options]
+   */
+  function cancelHarness(options = {}) {
+    const kind = options.kind ?? 'verify';
+    const log_path = path.join(root, 'operation.log');
+    fs.writeFileSync(log_path, 'running\n');
+    const state = {
+      /** @type {Record<string, unknown>|null} */
+      marker: null,
+      launch: {
+        pid: IDENTITY.pid,
+        pgid: IDENTITY.pgid,
+        started_at: 1000,
+        log_path,
+        target_sha: TARGET,
+        script_identity:
+          /** @type {{ pid: number, pgid: number, started_at: number }|null} */ (
+            null
+          ),
+        cancel: true
+      },
+      probe: 'owned'
+    };
+    const runner = {
+      start: vi.fn(() => ({ ok: false, code: 'unexpected_start' })),
+      readMarker: () => state.marker,
+      readLaunchMarker: () => state.launch,
+      cancel: vi.fn(() => ({ ok: true, state: 'owned' })),
+      processController: { probe: () => ({ state: state.probe }) }
+    };
+    const verifyCheckout = {
+      cleanup: vi.fn(async () => {}),
+      verify: async () => ({ ok: true })
+    };
+    const options_for_store = {
+      runner,
+      gitRun: gitForTargetPolicy({
+        config: kind === 'verify' ? VERIFY_CONFIG : CONFIG
+      }),
+      verifyCheckout,
+      deployLock: async () => ({ ok: true, release: async () => {} })
+    };
+    const harness = coordinatorFor(options_for_store);
+    harness.store.ensureRepoOperation(root, {
+      operation_id: 'op-1',
+      repo_id: root,
+      kind,
+      subjects: [{ bead_id: 'UI-source', merged_sha: TARGET }],
+      effective_base_sha: TARGET,
+      target_base: 'main',
+      target_sha: TARGET,
+      script_path: `repo-ops/script/${kind}`,
+      script_mode: '100755',
+      script_blob_sha: 'd'.repeat(40),
+      ...(kind === 'verify'
+        ? { verify_head_sha: TARGET, deploy_worktree: root }
+        : {})
+    });
+    const attempt_id =
+      harness.store.snapshot(root).repo_operations['op-1'].attempt_id;
+    harness.store.startRepoOperation(root, {
+      operation_id: 'op-1',
+      attempt_id,
+      process_identity: IDENTITY,
+      log_path
+    });
+    /** @param {Record<string, unknown>} [patch] */
+    const request = (patch = {}) =>
+      harness.coordinator.cancelRunning({
+        operation_id: 'op-1',
+        attempt_id,
+        repo_id: root,
+        started_at: IDENTITY.started_at,
+        pid: IDENTITY.pid,
+        confirmed: true,
+        ...patch
+      });
+    const operation = () =>
+      harness.store.snapshot(root).repo_operations['op-1'];
+    return {
+      ...harness,
+      runner,
+      state,
+      verifyCheckout,
+      attempt_id,
+      request,
+      operation,
+      options_for_store
+    };
+  }
+
+  /** @param {Record<string, unknown>} [patch] */
+  function exitMarker(patch = {}) {
+    return {
+      exit_code: null,
+      raw_exit_code: null,
+      signal: 'SIGTERM',
+      timed_out: false,
+      cleanup_unconfirmed: false,
+      cancelled: true,
+      target_sha: TARGET,
+      started_at: 1000,
+      finished_at: 1001,
+      ...patch
+    };
+  }
+
+  test('signals the owned supervisor and records the request on the running record', async () => {
+    const h = cancelHarness();
+
+    const result = await h.request();
+
+    expect(result).toEqual({ ok: true, operation_id: 'op-1' });
+    expect(h.runner.cancel).toHaveBeenCalledExactlyOnceWith(IDENTITY);
+    expect(h.operation()).toMatchObject({
+      state: 'running',
+      cancel_request: { pid: IDENTITY.pid, started_at: IDENTITY.started_at }
+    });
+  });
+
+  test('refuses a request without explicit confirmation', async () => {
+    const h = cancelHarness();
+
+    const result = await h.request({ confirmed: false });
+
+    expect(result).toEqual({
+      ok: false,
+      code: 'repo_operation_cancel_unconfirmed'
+    });
+    expect(h.runner.cancel).not.toHaveBeenCalled();
+  });
+
+  test('refuses a request from a screen that saw an earlier invocation', async () => {
+    const h = cancelHarness();
+
+    const result = await h.request({ started_at: IDENTITY.started_at - 1 });
+
+    expect(result).toEqual({ ok: false, code: 'repo_operation_cancel_stale' });
+    expect(h.operation().cancel_request).toBeUndefined();
+  });
+
+  test('refuses a request aimed at another process started in the same second', async () => {
+    const h = cancelHarness();
+
+    const result = await h.request({ pid: IDENTITY.pid + 1 });
+
+    expect(result).toEqual({ ok: false, code: 'repo_operation_cancel_stale' });
+    expect(h.runner.cancel).not.toHaveBeenCalled();
+  });
+
+  test('refuses a supervisor that does not advertise cancel', async () => {
+    const h = cancelHarness();
+    h.state.launch = { ...h.state.launch, cancel: false };
+
+    const result = await h.request();
+
+    expect(result).toEqual({
+      ok: false,
+      code: 'repo_operation_cancel_unsupported'
+    });
+    expect(h.runner.cancel).not.toHaveBeenCalled();
+  });
+
+  test('refuses cancel once the script already exited', async () => {
+    const h = cancelHarness();
+    h.state.marker = exitMarker({
+      exit_code: 0,
+      signal: null,
+      cancelled: false
+    });
+
+    const result = await h.request();
+
+    expect(result).toEqual({ ok: false, code: 'repo_operation_finishing' });
+    expect(h.operation().cancel_request).toBeUndefined();
+  });
+
+  test('answers a duplicate request without replacing the first one', async () => {
+    const h = cancelHarness();
+    await h.request();
+    const first = h.operation().cancel_request;
+
+    const again = await h.request();
+
+    expect(again).toEqual({
+      ok: true,
+      operation_id: 'op-1',
+      already_requested: true
+    });
+    expect(h.operation().cancel_request).toEqual(first);
+  });
+
+  test('records a cancelled verify only after the supervisor marker confirms the end', async () => {
+    const h = cancelHarness();
+    await h.request();
+    await h.coordinator.reconcile(root);
+    const before = h.operation().state;
+
+    h.state.marker = exitMarker();
+    h.state.probe = 'gone';
+    await h.coordinator.reconcile(root);
+
+    expect(before).toBe('running');
+    expect(h.operation()).toMatchObject({
+      state: 'cancelled',
+      cancellation_reason: 'user_request',
+      process_identity: null
+    });
+    expect(h.verifyCheckout.cleanup).toHaveBeenCalledOnce();
+  });
+
+  test('keeps the cleanup hold when the cancelled group end is unconfirmed', async () => {
+    const h = cancelHarness();
+    await h.request();
+    h.state.marker = exitMarker({ cleanup_unconfirmed: true });
+
+    await h.coordinator.reconcile(root);
+
+    expect(h.operation()).toMatchObject({
+      state: 'running',
+      execution_hold: 'cleanup_unconfirmed'
+    });
+  });
+
+  test('records the cancelled verify once a later pass sees the held group gone', async () => {
+    const h = cancelHarness();
+    h.state.launch = {
+      ...h.state.launch,
+      script_identity: { pid: 5151, pgid: 4242, started_at: 78 }
+    };
+    await h.request();
+    h.state.marker = exitMarker({ cleanup_unconfirmed: true });
+    await h.coordinator.reconcile(root);
+    const held = h.operation().execution_hold;
+
+    h.state.probe = 'gone';
+    await h.coordinator.reconcile(root);
+
+    expect(held).toBe('cleanup_unconfirmed');
+    expect(h.operation()).toMatchObject({
+      state: 'cancelled',
+      cancellation_reason: 'user_request'
+    });
+    expect(h.operation().execution_hold).toBeUndefined();
+  });
+
+  test('settles a natural failure after a cancel request without an automatic retry', async () => {
+    const h = cancelHarness();
+    await h.request();
+    h.state.marker = exitMarker({
+      exit_code: 2,
+      raw_exit_code: 2,
+      signal: null,
+      cancelled: false
+    });
+    h.state.probe = 'gone';
+
+    for (let pass = 0; pass < 3; pass += 1) {
+      await h.coordinator.reconcile(root);
+    }
+
+    expect(h.runner.start).not.toHaveBeenCalled();
+    expect(h.operation()).toMatchObject({
+      state: 'failed',
+      retry: { outcome: 'not_applicable', blocked_reason: 'user_cancel' }
+    });
+  });
+
+  test('keeps a success that finished before the cancel signal landed', async () => {
+    const h = cancelHarness();
+    await h.request();
+    h.state.marker = exitMarker({
+      exit_code: 0,
+      raw_exit_code: 0,
+      signal: null,
+      cancelled: false
+    });
+    h.state.probe = 'gone';
+
+    await h.coordinator.reconcile(root);
+
+    expect(h.operation().state).toBe('succeeded');
+  });
+
+  test('holds a cancelled deploy for the deployment check instead of settling it', async () => {
+    const h = cancelHarness({ kind: 'deploy' });
+    await h.request();
+    h.state.marker = exitMarker();
+    h.state.probe = 'gone';
+
+    await h.coordinator.reconcile(root);
+
+    expect(h.operation()).toMatchObject({
+      state: 'running',
+      execution_hold: 'deployment_unconfirmed',
+      hold_reason: 'cancelled:aligned'
+    });
+  });
+
+  test('records a checked cancelled deploy as cancelled', async () => {
+    const h = cancelHarness({ kind: 'deploy' });
+    await h.request();
+    h.state.marker = exitMarker();
+    h.state.probe = 'gone';
+    await h.coordinator.reconcile(root);
+
+    const checked = await h.coordinator.confirmDeployment({
+      operation_id: 'op-1',
+      attempt_id: h.attempt_id,
+      repo_id: root,
+      target_sha: TARGET,
+      confirmed: true
+    });
+
+    expect(checked).toEqual({ ok: true, operation_id: 'op-1' });
+    expect(h.operation()).toMatchObject({
+      state: 'cancelled',
+      cancellation_reason: 'user_request'
+    });
+  });
+
+  test('repeats the cancel signal after a restart while the supervisor runs', async () => {
+    const h = cancelHarness();
+    await h.request();
+    h.runner.cancel.mockClear();
+    const restarted = coordinatorFor(h.options_for_store);
+
+    await restarted.coordinator.reconcile(root);
+
+    expect(h.runner.cancel).toHaveBeenCalledWith(IDENTITY);
+    expect(h.operation().state).toBe('running');
   });
 });

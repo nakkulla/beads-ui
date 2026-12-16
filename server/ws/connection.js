@@ -46,6 +46,7 @@ import {
   handleConversationSettingsGet,
   handleConversationSettingsSet
 } from './conversation-settings-handlers.js';
+import { handleDifficulty } from './difficulty-handlers.js';
 import {
   detachDisplayPolicy,
   handleDisplayPolicySet,
@@ -166,6 +167,7 @@ import {
   handleWorkerPlacementPreview,
   handleWorkerPlacementRejudge,
   handleWorkerPrDiscard,
+  handleWorkerPrWaitSettle,
   handleWorkerProviderLimitPolicySet,
   handleWorkerProviderProbeNow,
   handleWorkerQueuePlace,
@@ -180,6 +182,7 @@ import {
   handleWorkerQueueSetSlots,
   handleWorkerQueueStartNow,
   handleWorkerQueueToggle,
+  handleWorkerRepoOperationCancelRunning,
   handleWorkerRepoOperationConfirmDeployment,
   handleWorkerRepoOperationDismiss,
   handleWorkerRepoOperationRun,
@@ -711,6 +714,10 @@ export async function handleMessage(ws, data) {
     case 'impl-preset-delete':
       handleImplPresetDelete(ws, req);
       return;
+    case 'difficulty-preview':
+    case 'difficulty-action':
+      await handleDifficulty(ws, req);
+      return;
     case 'impl-preset-bind':
       handleImplPresetBind(ws, req);
       return;
@@ -771,6 +778,9 @@ export async function handleMessage(ws, data) {
     case 'worker-repo-operation-confirm-deployment':
       await handleWorkerRepoOperationConfirmDeployment(ws, req);
       return;
+    case 'worker-repo-operation-cancel-running':
+      await handleWorkerRepoOperationCancelRunning(ws, req);
+      return;
     case 'worker-repo-operation-dismiss':
       await handleWorkerRepoOperationDismiss(ws, req);
       return;
@@ -821,6 +831,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-cleanup-retry':
       await handleWorkerCleanupRetry(ws, req);
+      return;
+    case 'worker-pr-wait-settle':
+      await handleWorkerPrWaitSettle(ws, req);
       return;
     case 'worker-resolve-in-session':
       await handleWorkerResolveInSession(ws, req);

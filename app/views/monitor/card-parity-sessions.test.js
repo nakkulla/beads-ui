@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { installation } from '../../../server/worker/difficulty.js';
 import {
   HOUR,
   NOW,
@@ -525,6 +526,7 @@ describe('session-lane card parity between the Worker and Monitor tabs (UI-lbm5 
   });
 
   test('draws the slot-1 attribute chips on the waiting, running, PR-wait and done cards of both tabs (UI-refs §4.1)', async () => {
+    const unrated = installation ? ['미판정'] : [];
     const { worker, monitor } = await drawSessionLane();
 
     const attrs = [worker, monitor].map((mount) =>
@@ -540,8 +542,8 @@ describe('session-lane card parity between the Worker and Monitor tabs (UI-lbm5 
     );
 
     expect(attrs[0]).toEqual([
-      ['worker-ineligible'],
-      ['worker-ineligible'],
+      ['worker-ineligible', ...unrated],
+      ['worker-ineligible', ...unrated],
       ['worker-ineligible', '복잡', 'frontend'],
       ['세션 실행']
     ]);

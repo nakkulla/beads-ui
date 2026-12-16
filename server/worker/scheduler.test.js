@@ -50,7 +50,9 @@ import {
 import { createBeadTimeline } from './bead-timeline.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
 import { createCompletionActionDriver } from './completion-intent.js';
+import { cpuStart } from './cpu-start.js';
 import { normalizeDelegationSessions } from './delegation-monitor.js';
+import { difficultyBead } from './difficulty.js';
 import { createDirectionInquiry } from './direction-inquiry.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { EXEC_SETTING_KEYS } from './exec-enums.js';
@@ -1477,6 +1479,85 @@ describe('scheduler execution profile recording', () => {
     expect(profile).toBeNull();
   });
 
+  test('공유 스펙 Bead가 난이도 지원 설치에서 출발한다', async () => {
+    // The live snapshot cannot name a shared-spec bead's difficulty revision;
+    // admission fills it in from the shared spec.
+    const store = makeQueueStore();
+    const env = setup({
+      store,
+      execPresetCoordinator: createExecPresetCoordinator({
+        queueStore: store,
+        presetStore: createExecPresetStore()
+      }),
+      config: {
+        S1: {
+          difficulty_input: {
+            status: 'unconfirmed',
+            revision: null,
+            mode: 'inherit'
+          },
+          placement_issue: {
+            id: 'S1',
+            metadata: { shared_spec: { task: 'host' } }
+          }
+        }
+      },
+      admission: {
+        validate: async (/** @type {any} */ snap) => {
+          snap.difficulty_input = difficultyBead(
+            snap.placement_issue,
+            'rev-1'
+          ).difficulty_input;
+          return { ok: true };
+        }
+      }
+    });
+    seedQueue(env.store, ['S1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnedBead('S1')).toBeDefined();
+  });
+
+  test('records exec_settings_changed when the difficulty changes before launch', async () => {
+    const store = makeQueueStore();
+    /** @type {Record<string, any>} */
+    const config = {
+      D1: {
+        difficulty_input: {
+          status: 'rated',
+          revision: 'rev-1',
+          mode: 'inherit',
+          grade: 'complex'
+        },
+        onSnapshot: (/** @type {number} */ nth) => {
+          if (nth === 3) {
+            config.D1.difficulty_input = {
+              status: 'unrated',
+              revision: 'rev-2',
+              mode: 'inherit'
+            };
+          }
+        }
+      }
+    };
+    const env = setup({
+      store,
+      execPresetCoordinator: createExecPresetCoordinator({
+        queueStore: store,
+        presetStore: createExecPresetStore()
+      }),
+      config
+    });
+    seedQueue(env.store, ['D1']);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.store.snapshot(WS).admission.D1?.reason).toBe(
+      'exec_settings_changed'
+    );
+  });
+
   test('records Bead pins when the session defaults key is absent', async () => {
     const env = setup({
       config: { A1: { impl_model: 'opus' } },
@@ -2156,6 +2237,10 @@ function makeFakeBd(config) {
       return {
         ready: c.notReadyAt === nth ? false : ready,
         blocked: c.blocked ?? false,
+        ...(c.difficulty_input
+          ? { difficulty_input: { ...c.difficulty_input } }
+          : {}),
+        ...(c.placement_issue ? { placement_issue: c.placement_issue } : {}),
         repo: c.repo ?? '/repo',
         target_base: c.target_base ?? 'main',
         model: c.model === null ? undefined : (c.model ?? 'opus'),
@@ -2587,6 +2672,14 @@ function finiteHubLauncher() {
   };
 }
 
+/** @param {number} [at] */
+function busyCpu(at = 1000) {
+  for (let t = at - 300000; t <= at; t += 5000) {
+    cpuStart.sample(t, 14.9);
+  }
+  onTestFinished(() => cpuStart.sample(at, null));
+}
+
 describe('scheduler verify repair reservations', () => {
   const BEAD = 'UI-repair';
   const PR_URL = 'https://github.com/o/r/pull/811';
@@ -2606,7 +2699,11 @@ describe('scheduler verify repair reservations', () => {
       state: 'OPEN',
       head_sha: HEAD,
       head_ref: BEAD,
-      base_ref: 'main'
+      base_ref: 'main',
+      base_sha: BASE,
+      mergeable: 'MERGEABLE',
+      merge_state_status: 'CLEAN',
+      ancestry: 'ancestor'
     };
     const readPr = vi.fn(
       /** @returns {Promise<{ pr: typeof pr|null, reason: string|null }>} */
@@ -2714,6 +2811,228 @@ describe('scheduler verify repair reservations', () => {
       }
     });
   }
+
+  test('delivers the same resolution steps for further conflicts and incompatible changes to both runners', async () => {
+    const h = repairHarness();
+    const repair = h.newScheduler(h.store);
+    const conflict = h.newScheduler(makeQueueStore());
+    conflict.store.appendAttempt(WS, {
+      expected_revision: conflict.store.snapshot(WS).revision,
+      attempt: h.store.snapshot(WS).attempts.source
+    });
+
+    await repair.scheduler.tick(WS);
+    await conflict.scheduler.resolveConflict(WS, BEAD);
+
+    const lines = String(repair.runner.spawnedBead(BEAD).prompt).split('\n');
+    const merge = lines.findIndex((line) =>
+      line.includes('`git merge origin/main`')
+    );
+    expect(merge).toBeGreaterThan(0);
+    // The shared instructions run from the ownership check through the
+    // stop conditions. Compare the delivered blocks without pinning the prose.
+    const steps = lines.slice(merge - 1, merge + 4);
+    expect(steps).toHaveLength(5);
+    expect(conflict.runner.spawnedBead(BEAD).prompt).toContain(
+      steps.join('\n')
+    );
+    expect(repair.runner.settingsFor(BEAD).verify_repair).toBe(true);
+    expect(conflict.runner.settingsFor(BEAD).verify_repair).not.toBe(true);
+  });
+
+  test('CPU가 바빠도 PR 검증 수리를 시작한다', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    busyCpu();
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.settingsFor(BEAD).verify_repair).toBe(true);
+  });
+
+  test('keeps the repair request across an account pause, restart and a late parent exit', async () => {
+    const h = repairHarness();
+    const first = h.newScheduler(h.store);
+    await first.scheduler.tick(WS);
+    const task = first.runner.spawnedBead(BEAD).prompt;
+    first.store.updateAttempt(WS, {
+      attempt_id: ATTEMPT,
+      patch: {
+        status: 'paused',
+        finished_at: 1200,
+        cause: 'account_preempt:5h',
+        session_id: 'sid-live'
+      }
+    });
+    const env = h.newScheduler(h.openStore());
+    await env.scheduler.tick(WS);
+
+    const resumed = await env.scheduler.resume(WS, ATTEMPT, {
+      provider_auto_resume: true,
+      auto_resume_kind: 'account_switch'
+    });
+
+    expect(resumed, resumed.reason).toMatchObject({ ok: true });
+    expect(h.hold).not.toHaveBeenCalled();
+    expect(env.runner.spawnedBead(BEAD).prompt).toBe(task);
+    expect(env.runner.settingsFor(BEAD)).toMatchObject({ verify_repair: true });
+    const child = String(resumed.attempt_id);
+    const saved = h.openStore().snapshot(WS);
+    expect(saved.attempts[child]).toMatchObject({
+      verify_repair: true,
+      resumed_from: ATTEMPT,
+      pr_url: PR_URL
+    });
+    expect(saved.verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: {
+        attempt_id: child,
+        origin_attempt_id: ATTEMPT,
+        head_sha: HEAD
+      }
+    });
+    expect(
+      env.store.finishVerifyRepair(WS, {
+        pr_url: PR_URL,
+        attempt_id: ATTEMPT,
+        head_sha: 'd'.repeat(40),
+        base_ref: 'main'
+      }).ok
+    ).toBe(false);
+    h.pr.head_sha = 'c'.repeat(40);
+    env.runner.finish(BEAD, { success: false, reason: 'no_result', exit: 0 });
+    await vi.waitFor(() =>
+      expect(env.store.snapshot(WS).attempts[child].status).toBe('done')
+    );
+    expect(env.store.snapshot(WS).merge_queue).toHaveLength(1);
+    expect(env.store.snapshot(WS).lineages).toEqual([]);
+  });
+
+  test.each(['non_ancestor', 'probe_error'])(
+    'keeps a repair out of the merge queue on %s',
+    async (ancestry) => {
+      const h = repairHarness();
+      const env = h.newScheduler(h.store);
+      await env.scheduler.tick(WS);
+      h.pr.head_sha = 'd'.repeat(40);
+      h.pr.ancestry = ancestry;
+
+      env.runner.finish(BEAD, {});
+      await vi.waitFor(() =>
+        expect(h.readPr.mock.calls.length).toBeGreaterThan(1)
+      );
+
+      expect(env.store.snapshot(WS).merge_queue).toEqual([]);
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+    }
+  );
+
+  test('holds a blocked repair even when a descendant reaches the remote', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+    h.pr.head_sha = 'c'.repeat(40);
+
+    env.runner.finish(BEAD, { success: false, blocked: true, exit: 1 });
+    await vi.waitFor(() => expect(h.hold).toHaveBeenCalled());
+
+    expect(h.hold).toHaveBeenCalledExactlyOnceWith(
+      PR_URL,
+      expect.objectContaining({ count: 1 }),
+      'loud_fail_blocker'
+    );
+    expect(h.openStore().snapshot(WS).merge_queue).toEqual([]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('returns an unchanged repair to the merge gate with a matching Worker success', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+    h.store.ensureRepoOperation(WS, {
+      operation_id: 'passed',
+      attempt_id: 'passed-1',
+      kind: 'verify',
+      repo_id: '/repo',
+      target_base: 'main',
+      effective_base_sha: BASE,
+      subjects: [{ bead_id: BEAD, merged_sha: HEAD }],
+      verify_stage: 'pre_merge',
+      verify_head_sha: HEAD,
+      target_sha: HEAD,
+      target_tree: 'e'.repeat(40),
+      script_path: 'repo-ops/script/verify',
+      script_mode: '100755',
+      script_blob_sha: 'f'.repeat(40)
+    });
+    h.store.settleRepoOperation(WS, {
+      operation_id: 'passed',
+      attempt_id: 'passed-1',
+      exit_code: 0,
+      signal: null
+    });
+
+    env.runner.finish(BEAD, { success: true, exit: 0 });
+    await vi.waitFor(() =>
+      expect(h.store.snapshot(WS).merge_queue).toHaveLength(1)
+    );
+
+    const after = h.openStore().snapshot(WS);
+    expect(after.verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: null
+    });
+    expect(after.merge_queue[0].authority?.requested_head_sha).toBe(HEAD);
+    expect(Object.keys(after.repo_operations)).toEqual(['passed']);
+    expect(after.repo_operations.passed.state).toBe('succeeded');
+    expect(h.hold).not.toHaveBeenCalled();
+  });
+
+  test('returns a newly conflicting repair descendant to the queue without another repair launch', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+    Object.assign(h.pr, {
+      head_sha: 'd'.repeat(40),
+      base_sha: 'e'.repeat(40),
+      mergeable: 'UNKNOWN',
+      merge_state_status: 'DIRTY'
+    });
+
+    env.runner.finish(BEAD, { success: true });
+    await vi.waitFor(() =>
+      expect(h.store.snapshot(WS).merge_queue).toHaveLength(1)
+    );
+    await env.scheduler.tick(WS);
+
+    const after = h.openStore().snapshot(WS);
+    expect(after.completion_intents[BEAD].subject).toMatchObject({
+      head_sha: h.pr.head_sha,
+      base_sha: h.pr.base_sha
+    });
+    expect(after.verify_repairs[PR_URL]).toMatchObject({
+      count: 1,
+      reservation: null,
+      last_request: { head_sha: HEAD }
+    });
+    expect(after.merge_queue).toMatchObject([
+      { bead_id: BEAD, authority: { requested_head_sha: h.pr.head_sha } }
+    ]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+    expect(h.hold).not.toHaveBeenCalled();
+  });
+
+  test('reports unchanged diagnostics separately from a Worker verify receipt', async () => {
+    const h = repairHarness();
+    const env = h.newScheduler(h.store);
+    await env.scheduler.tick(WS);
+
+    env.runner.finish(BEAD, { success: true, exit: 0 });
+    await vi.waitFor(() => expect(h.hold).toHaveBeenCalled());
+
+    expect(h.hold.mock.calls[0][2]).toContain('검증');
+    expect(env.store.snapshot(WS).merge_queue).toEqual([]);
+  });
 
   test('consumes one hub repair reservation and observes its moved head after release', async () => {
     vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
@@ -4682,6 +5001,17 @@ describe('scheduler work recovery waits', () => {
         expect(restarted.runner.spawnOrder).toEqual([]);
       }
     );
+
+    test('CPU가 바빠도 실패 재개를 시작한다', async () => {
+      const env = await start();
+      recordPendingFailure(env);
+      const restarted = recoveryEnv({ store: createQueueStore() });
+      busyCpu();
+
+      await restarted.scheduler.tick(WS);
+
+      expect(restarted.runner.spawnOrder).toEqual(['S1']);
+    });
 
     test('waits for a free worker slot before consuming the reservation', async () => {
       const env = await start();
@@ -26165,6 +26495,76 @@ describe('scheduler resume (spec §1)', () => {
     expect(env.runner.settingsFor('B1').speed).toBe('default');
   });
 
+  test('captures current defaults and the automatic review model on a fresh continuation', async () => {
+    const store = makeQueueStore();
+    const coordinator = createExecPresetCoordinator({
+      queueStore: store,
+      presetStore: createExecPresetStore()
+    });
+    const created = coordinator.create({
+      expected_revision: 0,
+      name: 'review',
+      settings: { impl_review_model: 'codex' }
+    });
+    store.setDifficultyPolicy(WS, store.snapshot(WS).revision, {
+      mode: 'preset',
+      general_complex_preset: created.presets[0].id
+    });
+    const env = setup({
+      store,
+      execPresetCoordinator: coordinator,
+      slots: 1,
+      config: {
+        B1: {
+          model: 'sol',
+          effort: 'xhigh',
+          difficulty_input: {
+            mode: 'inherit',
+            status: 'rated',
+            grade: 'complex'
+          }
+        }
+      },
+      kvGet: async (
+        /** @type {string} */ _workspace,
+        /** @type {string} */ key
+      ) => ({
+        ok: true,
+        value:
+          key === 'workflow_session_defaults'
+            ? {
+                schema: 1,
+                impl_runtime: 'claude',
+                impl_model: 'opus',
+                impl_review_model: 'astra',
+                impl_review_effort: 'high'
+              }
+            : null
+      })
+    });
+    seedAttempt(store, 'fresh-assignment', resumablePrior());
+    const mismatch = await env.scheduler.resume(WS, 'fresh-assignment');
+
+    const result = await env.scheduler.resume(WS, 'fresh-assignment', {
+      continuation: 'fresh_current',
+      decision_token: mismatch.continuation_mismatch.decision_token
+    });
+    const attempt = store.snapshot(WS).attempts[String(result.attempt_id)];
+
+    expect(result.ok).toBe(true);
+    const expected = {
+      impl_runtime: 'claude',
+      impl_model: 'opus',
+      impl_review_model: 'codex',
+      impl_review_effort: 'high'
+    };
+    expect(attempt).toMatchObject({
+      continuation_mode: 'fresh',
+      difficulty: { values: expected },
+      exec_profile: expected
+    });
+  });
+
   test('requires an explicit cross-runner decision before any state change', async () => {
     const config = { B1: { model: 'sol', effort: 'xhigh' } };
     const env = setup({ config, slots: 1 });
@@ -28552,6 +28952,134 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
       }
     }
   );
+
+  test('retries a nested conflict subject once through concurrent root merge requests', async () => {
+    const { getWorkerRuntime, __resetWorkerRuntimeForTest } =
+      await import('./runtime.js');
+    const {
+      __registerWorkerAttachmentForTest,
+      __resetWorkerAttachmentsForTest
+    } = await import('./attach.js');
+    const { setConnWorkspace } = await import('../ws/context.js');
+    const {
+      handleWorkerMergeQueueAdd,
+      __setWorkspaceAccountsReaderForTest,
+      __resetWorkerQueueForTest
+    } = await import('../ws/worker-handlers.js');
+    __resetWorkerRuntimeForTest();
+    __setWorkspaceAccountsReaderForTest(async () => ({
+      ok: true,
+      value: null
+    }));
+    onTestFinished(() => {
+      __resetWorkerAttachmentsForTest();
+      __resetWorkerQueueForTest();
+      __resetWorkerRuntimeForTest();
+    });
+    const runtime = getWorkerRuntime();
+    const store = runtime.queueStore;
+    const root = 'UI-root';
+    const driver = createCompletionActionDriver({
+      workspace: WS,
+      repo: '/repo',
+      store,
+      prActions: {
+        completionGate: vi.fn(),
+        observeConflict: async () => ({
+          state: 'OPEN',
+          url: EXT_ROW.pr_url,
+          head_ref: 'X1',
+          base_ref: 'main',
+          head_sha: RESOLUTION_DISPATCH_HEAD,
+          base_sha: 'f'.repeat(40),
+          ancestry: 'equal',
+          mergeable: 'CONFLICTING'
+        })
+      }
+    });
+    const env = extEnv({ store, recoverConflict: driver.recoverConflict });
+    __registerWorkerAttachmentForTest(
+      WS,
+      /** @type {any} */ ({
+        runtime,
+        scheduler: env.scheduler,
+        prActions: driver
+      })
+    );
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [
+        {
+          bead_id: root,
+          external: true,
+          head_sha: RESOLUTION_DISPATCH_HEAD,
+          target_base: 'main'
+        }
+      ]
+    });
+    const original = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main',
+      {
+        queue_bead_id: root,
+        wait_ms: 100,
+        manual_authority: true,
+        dispatch_head_sha: RESOLUTION_DISPATCH_HEAD,
+        base_ref: 'main',
+        head_ref: 'X1'
+      }
+    );
+    env.runner.finish('X1', { success: false, reason: 'nonzero_exit' });
+    await flush();
+    await flush();
+    const before = store.snapshot(WS);
+    /** @param {number} expected_revision */
+    async function click(expected_revision) {
+      const socket = /** @type {any} */ ({ send: vi.fn() });
+      setConnWorkspace(socket, { root_dir: WS, db_path: '' });
+      await handleWorkerMergeQueueAdd(socket, {
+        id: 'merge-root',
+        type: 'worker-merge-queue-add',
+        payload: { bead_id: root, expected_revision }
+      });
+      return JSON.parse(socket.send.mock.calls[0][0]).payload;
+    }
+
+    const results = await Promise.all([
+      click(before.revision),
+      click(before.revision)
+    ]);
+    const stale = await click(before.revision);
+    const busy = await click(store.snapshot(WS).revision);
+
+    expect(results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ applied: true, conflict: false, queued: 0 }),
+        expect.objectContaining({ applied: false, conflict: true, queued: 0 })
+      ])
+    );
+    expect(stale).toMatchObject({ applied: false, conflict: true, queued: 0 });
+    expect(busy).toMatchObject({
+      applied: false,
+      conflict: false,
+      queued: 0,
+      reason: 'resolution_owner_busy'
+    });
+    expect(env.runner.spawnOrder).toEqual(['X1', 'X1']);
+    const after = store.snapshot(WS);
+    expect(after.merge_queue).toEqual(before.merge_queue);
+    expect(after.lineages).toMatchObject([
+      { bead_id: 'X1', attempts: 1, next_at: null }
+    ]);
+    expect(Object.values(after.attempts).at(-1)).toMatchObject({
+      status: 'running',
+      bead_id: 'X1',
+      resumed_from: original.attempt_id,
+      conflict_queue_bead_id: root,
+      retry: { origin_attempt_id: original.attempt_id, attempts: 1, max: 3 }
+    });
+  });
 
   test('retains conflict ownership and the rung through concurrent retry clicks', async () => {
     const env = extEnv();
@@ -45590,6 +46118,137 @@ describe('scheduler abandoned discard release', () => {
   });
 });
 
+describe('CPU 시작 대기', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    __resetTimingSettingsForTest();
+  });
+
+  test('두 워크스페이스에서 병렬 행과 직렬 머리의 자동 시작만 미룬다', async () => {
+    const env = setup({ config: { A: {}, B: {}, C: {}, D: {} } });
+    seedQueue(env.store, ['A']);
+    await env.scheduler.tick(WS);
+    seedLanes(env.store, { s1: ['B', 'C'] });
+    const second = WS + '-other';
+    const other = setup({ config: { D: {} } });
+    other.store.place(second, {
+      expected_revision: other.store.snapshot(second).revision,
+      bead_id: 'D'
+    });
+    other.store.setAutoAdvance(second, true);
+    busyCpu();
+
+    await env.scheduler.tick(WS);
+    await other.scheduler.tick(second);
+
+    expect(env.runner.spawnOrder).toEqual(['A']);
+    expect(env.scheduler.isRunning('A')).toBe(true);
+    expect(env.store.snapshot(WS).admission.B).toMatchObject({
+      reason: 'cpu_wait',
+      at: 1000,
+      deadline_at: 1201000
+    });
+    expect(env.store.snapshot(WS).admission.C).toBeUndefined();
+    expect(other.store.snapshot(second).admission.D?.reason).toBe('cpu_wait');
+    cpuStart.sample(1001, null);
+    await flush();
+  });
+
+  test.each(['표본 없음', '판정 예외'])(
+    '%s이면 남아 있던 대기를 지우고 시작한다',
+    async (kind) => {
+      const env = setup({ config: { A: {} } });
+      seedQueue(env.store, ['A']);
+      env.store.recordAdmission(WS, { bead_id: 'A', reason: 'cpu_wait' });
+      if (kind === '판정 예외') {
+        vi.spyOn(cpuStart, 'busy').mockImplementation(() => {
+          throw new Error('sample');
+        });
+      }
+
+      await env.scheduler.tick(WS);
+
+      expect(env.scheduler.isRunning('A')).toBe(true);
+      expect(env.store.snapshot(WS).admission.A).toBeUndefined();
+    }
+  );
+
+  test.each(['지금 시작', '설정 0', '측정 단절', '여유 회복'])(
+    '%s이면 CPU 대기를 풀고 시작한다',
+    async (kind) => {
+      let at = 1000;
+      const bead_id = kind === '지금 시작' ? 'CPU-manual' : 'CPU-auto';
+      const env = setup({ config: { [bead_id]: {} }, now: () => at });
+      seedQueue(env.store, [bead_id]);
+      busyCpu();
+      await env.scheduler.tick(WS);
+      expect(env.scheduler.isRunning(bead_id)).toBe(false);
+
+      if (kind === '지금 시작') {
+        requestStartNow(WS, bead_id, 1000);
+        await env.scheduler.tick(WS);
+      } else if (kind === '설정 0') {
+        __setTimingOverridesForTest({ cpu_start_wait_seconds: 0 });
+      } else {
+        at += 5000;
+        cpuStart.sample(at, kind === '여유 회복' ? 100 : null);
+      }
+
+      await vi.waitFor(() =>
+        expect(env.scheduler.isRunning(bead_id)).toBe(true)
+      );
+    }
+  );
+
+  test('상한 시각에 새 표본 없이 패스를 깨운다', async () => {
+    vi.useFakeTimers();
+    let at = 1000;
+    const env = setup({ config: { A: {} }, now: () => at });
+    seedQueue(env.store, ['A']);
+    busyCpu();
+    await env.scheduler.tick(WS);
+    expect(env.scheduler.isRunning('A')).toBe(false);
+
+    for (at = 6000; at < 1201000; at += 5000) {
+      cpuStart.sample(at, 1);
+      await vi.advanceTimersByTimeAsync(5000);
+    }
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(env.scheduler.isRunning('A')).toBe(true);
+  });
+
+  test('빈 자리가 사라지면 대기를 지우고 다시 미룰 때 새로 센다', async () => {
+    let at = 1000;
+    const env = setup({
+      config: { A: {}, 'CPU-occupant': {} },
+      slots: 1,
+      now: () => at
+    });
+    seedQueue(env.store, ['A']);
+    busyCpu();
+    await env.scheduler.tick(WS);
+    expect(env.store.snapshot(WS).admission.A?.reason).toBe('cpu_wait');
+    seedQueue(env.store, ['CPU-occupant']);
+    requestStartNow(WS, 'CPU-occupant', at);
+    await env.scheduler.tick(WS);
+    await env.scheduler.tick(WS);
+    expect(env.store.snapshot(WS).admission.A).toBeUndefined();
+
+    at += 5000;
+    env.store.setSlots(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      slots: 2
+    });
+    await env.scheduler.tick(WS);
+
+    expect(env.store.snapshot(WS).admission.A?.at).toBe(at);
+    cpuStart.sample(at, null);
+    await flush();
+  });
+});
+
 describe('대기 진입 유예 (§3.3)', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -55754,6 +56413,238 @@ describe('session lane (UI-lbm5)', () => {
         expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
       }
     );
+
+    /**
+     * A Claude quick_fix window whose first turn a person interrupted and then
+     * carried to an answer in the same window.
+     *
+     * @param {boolean} delivered - Whether a base push is observable.
+     * @param {boolean} [answered] - Whether the resumed turn wrote its final answer.
+     */
+    async function interruptedQuickfixWindow(delivered, answered = true) {
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const file = path.join(tmp_state, 'interrupted-quickfix.jsonl');
+      const session_id = 'claude-thread';
+      let event_at = 1300;
+      const quickfixLanding = {
+        observeDelivery: vi.fn(async () => (delivered ? 'a'.repeat(40) : null)),
+        settle: vi.fn(async (/** @type {any} */ input) => {
+          env.store.moveToDone(WS, {
+            ...input,
+            patch: { status: 'done', finished_at: 3000 }
+          });
+          return { ok: true };
+        })
+      };
+      const env = await automaticWindow({
+        config: { S1: { model: 'opus' } },
+        extra: {
+          readLastAssistantMessage,
+          resolveSessionFile: () => ({
+            locality: 'local',
+            file,
+            last_event_at: event_at
+          }),
+          quickfixLanding
+        }
+      });
+      env.pane.session_id = session_id;
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { session_id, quickfix_lane: true }
+      });
+      const task_prompt = env.launchInput().runner_settings.task_prompt;
+      writeHubRecord(env.dir, 'turn.json', {
+        attempt_id: env.attempt_id,
+        session_id,
+        task_prompt,
+        offset: 0,
+        launched_at: 1000
+      });
+      /** @param {Record<string, any>} record */
+      function append(record) {
+        fs.appendFileSync(
+          file,
+          JSON.stringify({
+            timestamp: new Date(event_at++).toISOString(),
+            sessionId: session_id,
+            ...record
+          }) + '\n'
+        );
+      }
+      append({ type: 'user', message: { content: task_prompt } });
+      append({
+        type: 'assistant',
+        message: {
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', name: 'Bash', id: 'watch' }]
+        }
+      });
+      append({
+        type: 'user',
+        toolUseResult: 'User rejected tool use',
+        message: {
+          content: [
+            { type: 'tool_result', tool_use_id: 'watch', is_error: true }
+          ]
+        }
+      });
+      append({
+        type: 'user',
+        message: {
+          content: [
+            { type: 'text', text: '[Request interrupted by user for tool use]' }
+          ]
+        }
+      });
+      append({
+        type: 'user',
+        origin: { kind: 'human' },
+        message: { content: '최신 요청을 반영해 주세요' }
+      });
+      append({
+        type: 'assistant',
+        message: {
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', name: 'Bash', id: 'land' }]
+        }
+      });
+      append({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'land' }] }
+      });
+      if (answered) {
+        append({
+          type: 'assistant',
+          message: { content: '성공 · push aaaaaaa', stop_reason: 'end_turn' }
+        });
+      }
+      await env.bd.setStatus('S1', 'resolved');
+      return { ...env, quickfixLanding };
+    }
+
+    test('settles an interrupted quick_fix window a person carried to a base push through one stop request', async () => {
+      const env = await interruptedQuickfixWindow(true);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const requested = readHubRecord(env.dir, 'stop.json', env.attempt_id);
+
+      closedWithoutResult(env.attempt_id);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(requested).toMatchObject({
+        recovered_pr: true,
+        evidence: { kind: 'push', identity: 'a'.repeat(40) }
+      });
+      expect(env.laneAttempt('S1').status).toBe('done');
+      expect(env.quickfixLanding.settle).toHaveBeenCalledTimes(1);
+    });
+
+    test('keeps an interrupted quick_fix window a person resumed open without a base push', async () => {
+      const env = await interruptedQuickfixWindow(false);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(env.laneAttempt('S1').status).toBe('running');
+    });
+
+    test('keeps a resumed quick_fix window open after its base push until the final answer', async () => {
+      const env = await interruptedQuickfixWindow(true, false);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+      expect(env.laneAttempt('S1').status).toBe('running');
+    });
+
+    /** @param {string} attempt_id */
+    function closedWithoutResult(attempt_id) {
+      const dir = hubAttemptDirectory(WS, attempt_id);
+      writeHubRecord(dir, 'exit.json', {
+        ...readHubRecord(dir, 'owner.json', attempt_id),
+        code: 0,
+        verdict: {
+          success: false,
+          reason: 'no_result',
+          summary: null,
+          terminal_result: null,
+          exit: 0,
+          blocked: false,
+          blocked_detail: null,
+          events: [],
+          raw: []
+        }
+      });
+    }
+
+    test('settles a Claude quick_fix window closed without a stop request by its base push', async () => {
+      const env = await interruptedQuickfixWindow(true);
+      closedWithoutResult(env.attempt_id);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1').status).toBe('done');
+      expect(env.quickfixLanding.settle).toHaveBeenCalledTimes(1);
+    });
+
+    test('settles a resumed quick_fix window a person closed without an exit record by its base push', async () => {
+      const env = await interruptedQuickfixWindow(true);
+      const inspect = vi
+        .spyOn(processController, 'inspectProcess')
+        .mockReturnValue({ ok: true, alive: false });
+      const group = vi
+        .spyOn(processController, 'processGroupAlive')
+        .mockReturnValue(false);
+      onTestFinished(() => {
+        inspect.mockRestore();
+        group.mockRestore();
+      });
+      env.panes.rows = [];
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        readHubRecord(env.dir, 'gone.json', env.attempt_id)
+      ).not.toBeNull();
+      expect(env.laneAttempt('S1').status).toBe('done');
+      expect(env.quickfixLanding.settle).toHaveBeenCalledTimes(1);
+    });
+
+    test('rechecks a closed Claude quick_fix window after its delivery lookup fails', async () => {
+      const env = await interruptedQuickfixWindow(true);
+      closedWithoutResult(env.attempt_id);
+      env.quickfixLanding.observeDelivery.mockRejectedValueOnce(
+        new Error('lookup failed')
+      );
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const pending = env.laneAttempt('S1');
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(pending.status).toBe('running');
+      expect(env.laneAttempt('S1').status).toBe('done');
+      expect(env.quickfixLanding.settle).toHaveBeenCalledTimes(1);
+    });
+
+    test('fails a Claude quick_fix window closed without a stop request or base push as session_exited', async () => {
+      const env = await interruptedQuickfixWindow(false);
+      closedWithoutResult(env.attempt_id);
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1')).toMatchObject({
+        cause: 'session_failed:session_exited'
+      });
+      expect(env.quickfixLanding.settle).not.toHaveBeenCalled();
+    });
 
     test('keeps a same-session window open when the branch changes during observation', async () => {
       const env = await humanPrWindow(undefined, 'empty');

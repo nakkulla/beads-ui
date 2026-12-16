@@ -71,11 +71,17 @@ import {
 import { createCardHistory } from './card-history.js';
 import {
   deploymentRetryOf,
+  settleMergedPrWait,
   showCleanupResult,
   skipFailedOperation
 } from './cleanup-retry.js';
 import { openDeferDialog } from './defer-dialog.js';
 import { confirmExclusion } from './deploy-exclusion.js';
+import {
+  difficultyButton,
+  difficultyFilters,
+  openDifficultyChip
+} from './difficulty.js';
 import {
   resolveLaunchText,
   runExternalWaitAction,
@@ -147,6 +153,7 @@ import {
   showProviderResumeDialog
 } from './provider-resume-dialog.js';
 import { deriveWorkerBlockers } from './queue-blockers.js';
+import { queueClearButton } from './queue-clear.js';
 import { deriveWorkerOverlaps } from './queue-overlaps.js';
 import { createRepoOpsLogViewer } from './repo-ops-log-viewer.js';
 import { createRepoOpsScriptViewer } from './repo-ops-script-viewer.js';
@@ -625,6 +632,7 @@ export function createWorkerView(mount_element, options = {}) {
    * @type {CandidateFilter}
    */
   let candidate_filter = loadCandidateFilter();
+  const difficulty_filter = {};
   /** Whether the 라벨 필터 팝오버 is open (UI-p7s2 §6). */
   let label_filter_open = false;
   /**
@@ -798,6 +806,8 @@ export function createWorkerView(mount_element, options = {}) {
   const merge_pending = new Set();
   /** @type {Set<string>} Beads with one manual cleanup retry in flight. */
   const cleanup_pending = new Set();
+  /** @type {Set<string>} Beads with one `[완료로 내리기]` click in flight. */
+  const settle_pending = new Set();
   /**
    * Beads whose `[세션에서 이어가기]` click is in flight (UI-jw27 §4). The pane
    * marker on the server is the AUTHORITY for "one live resolution session per
@@ -1218,7 +1228,7 @@ export function createWorkerView(mount_element, options = {}) {
   }
 
   /**
-   * Send one merge-queue mutation under the shared CAS discipline: retry ONCE
+   * Send one queue mutation under the shared CAS discipline: retry ONCE
    * against the fresh revision on a conflict, adopting the authoritative queue
    * from each reply so the row's place in line renders without waiting for the
    * fanout push.
@@ -1228,7 +1238,7 @@ export function createWorkerView(mount_element, options = {}) {
    * @param {boolean} [retry_conflict]
    * @returns {Promise<any>}
    */
-  async function sendMergeQueue(type, payload, retry_conflict = true) {
+  async function sendQueueCas(type, payload, retry_conflict = true) {
     if (!transport) {
       return null;
     }
@@ -1274,7 +1284,7 @@ export function createWorkerView(mount_element, options = {}) {
     /** @type {any} */
     let res;
     try {
-      res = await sendMergeQueue('worker-merge-queue-add', { bead_id });
+      res = await sendQueueCas('worker-merge-queue-add', { bead_id });
     } catch {
       // A transport rejection (ws dropped mid-restart) previously escaped as an
       // unhandled rejection: the click died with NO feedback and no server-side
@@ -1523,7 +1533,7 @@ export function createWorkerView(mount_element, options = {}) {
     const result = await resolveContinuationMismatch(
       { continuation_mismatch: mismatch },
       (continuation, decision_token) =>
-        sendMergeQueue(
+        sendQueueCas(
           'worker-merge-queue-add',
           {
             bead_id,
@@ -1562,7 +1572,7 @@ export function createWorkerView(mount_element, options = {}) {
     if (!transport) {
       return;
     }
-    const res = await sendMergeQueue('worker-merge-auto-toggle', { on });
+    const res = await sendQueueCas('worker-merge-auto-toggle', { on });
     if (!res || res.conflict) {
       return;
     }
@@ -1585,7 +1595,7 @@ export function createWorkerView(mount_element, options = {}) {
     if (!transport || !bead_id) {
       return;
     }
-    const res = await sendMergeQueue('worker-merge-queue-remove', { bead_id });
+    const res = await sendQueueCas('worker-merge-queue-remove', { bead_id });
     if (res && !res.conflict && !res.applied && res.reason === 'merge_active') {
       showToast('머지 진행 중 — 취소할 수 없습니다', 'error', 2400);
     }
@@ -1605,7 +1615,7 @@ export function createWorkerView(mount_element, options = {}) {
     /** @type {any} */
     let res;
     try {
-      res = await sendMergeQueue('worker-merge-shelve', { bead_id, on });
+      res = await sendQueueCas('worker-merge-shelve', { bead_id, on });
     } catch {
       showToast(
         '보관 클릭이 서버에 전달되지 않았습니다(연결 문제) — 연결 복구 후 다시 눌러주세요',
@@ -1653,7 +1663,7 @@ export function createWorkerView(mount_element, options = {}) {
     // ONE request, not one per row: between per-row requests the active item can
     // finish and promote the next waiter to active, whose own removal the server
     // then refuses — leaving an item queued after a click that said "stop".
-    await sendMergeQueue('worker-merge-queue-remove', { all: true });
+    await sendQueueCas('worker-merge-queue-remove', { all: true });
   }
 
   /**
@@ -1967,6 +1977,8 @@ export function createWorkerView(mount_element, options = {}) {
     // 읽는다 (§4.5) — 키가 없으면 "미상"이고, 그때 계획은 dep op를 만들지 않는다.
     last_workspaces = input.workspaces;
     current_lanes = buildLanes(input.workspaces, input.workspaces_state, {
+      timingSettingsStore,
+      difficulty_filter,
       done_since,
       candidate_filter,
       // 감춘 수는 조작별로 센다 (UI-ki09): 두 필터에 모두 걸린 후보는 어느
@@ -2302,7 +2314,9 @@ export function createWorkerView(mount_element, options = {}) {
           ? merge_pending
           : kind === 'cleanup'
             ? cleanup_pending
-            : resolve_pending
+            : kind === 'settle'
+              ? settle_pending
+              : resolve_pending
         ).has(bead_id),
       dependencyChipsOf: chipsWithOverlaps
     });
@@ -2589,6 +2603,9 @@ export function createWorkerView(mount_element, options = {}) {
   function candidateControlsTemplate(m) {
     const hidden = m.runnable_hidden;
     return html`<div class="worker-filter">
+      ${last_workspaces[0]?.difficulty_supported
+        ? difficultyFilters(difficulty_filter, doRender)
+        : ''}
       <label
         class="ui-field worker-filter__tgl"
         title="blocked 이슈 표시 (기본 숨김)"
@@ -3024,7 +3041,7 @@ export function createWorkerView(mount_element, options = {}) {
             collapsible: true,
             collapsed: collapse.isCollapsed('queue'),
             preview: stripPreview(waiting),
-            header_control: placement_preview.headerControls(),
+            header_control: queueTools(),
             body: html`${waitBodyTemplate(m)}${placement_preview.planTemplate()}`
           })}
           ${candidate_pane} ${done_pane}
@@ -3045,7 +3062,7 @@ export function createWorkerView(mount_element, options = {}) {
           count: waiting.length,
           collapsible: true,
           collapsed: collapse.isCollapsed('queue'),
-          header_control: placement_preview.headerControls(),
+          header_control: queueTools(),
           body: html`${waitBodyTemplate(m)}${placement_preview.planTemplate()}`
         })}
         ${paneTemplate({
@@ -3243,6 +3260,20 @@ export function createWorkerView(mount_element, options = {}) {
     };
   }
 
+  function queueTools() {
+    return html`${queueClearButton(
+      current_lanes.queue_groups,
+      (type, payload) => sendQueueCas(type, payload)
+    )}${placement_preview.headerControls()}${last_workspaces[0]
+      ?.difficulty_supported
+      ? difficultyButton(
+          transport,
+          { root_dir: rootDir() },
+          difficulty_filter,
+          current_lanes.runnable
+        )
+      : ''}`;
+  }
   function doRender() {
     if (mount_element.hidden) {
       // 숨긴 탭은 목록 재조합도 DOM 렌더도 표시용 grace tick도 하지 않는다
@@ -3684,6 +3715,9 @@ export function createWorkerView(mount_element, options = {}) {
    */
   function onClick(ev) {
     const target = /** @type {HTMLElement} */ (ev.target);
+    if (openDifficultyChip(target, transport, current_lanes)) {
+      return;
+    }
     const spec_button = /** @type {HTMLButtonElement|null} */ (
       target.closest('.worker-spec-authoring')
     );
@@ -4224,6 +4258,23 @@ export function createWorkerView(mount_element, options = {}) {
         key: id,
         merge_pending,
         cleanup_pending,
+        render: doRender,
+        send: async (type, payload) => {
+          const result = await transport(type, payload);
+          adopt(result);
+          return result;
+        }
+      });
+      return;
+    }
+    const settle_button = /** @type {HTMLElement|null} */ (
+      target?.closest?.('.worker-mini__settle')
+    );
+    if (settle_button && transport) {
+      const id = settle_button.dataset.beadId || '';
+      void settleMergedPrWait(settle_button, id, currentRevision(), {
+        key: id,
+        pending: settle_pending,
         render: doRender,
         send: async (type, payload) => {
           const result = await transport(type, payload);

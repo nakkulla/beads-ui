@@ -1290,7 +1290,7 @@ describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
       Array.from(host.querySelectorAll('[data-execution-subtab]'), (el) =>
         el.getAttribute('data-execution-subtab')
       )
-    ).toEqual(['worker', 'quick_fix', 'session_review']);
+    ).toEqual(['worker', 'quick_fix', 'session_review', 'difficulty']);
   });
 
   test('applies session review rows without writing a preset or queue value', async () => {

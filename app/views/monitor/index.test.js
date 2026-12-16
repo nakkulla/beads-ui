@@ -3052,7 +3052,7 @@ describe('views/monitor [대기로 ↴] lane menu (UI-e6hw §6)', () => {
 describe('views/monitor drag and drop (UI-e6hw §5)', () => {
   /**
    * @param {{ queue?: any[], serial_lane_count?: number, serial_lanes?: any[], attempts?: any }} [patch]
-   * @param {{ transport?: (type: string, payload?: any) => Promise<any> }} [input]
+   * @param {{ transport?: (type: string, payload?: any) => Promise<any>, confirm?: (message:string)=>boolean }} [input]
    */
   function dragSetup(patch = {}, input = {}) {
     return setup({
@@ -3082,6 +3082,74 @@ describe('views/monitor drag and drop (UI-e6hw §5)', () => {
       ]
     });
   }
+
+  test('clears confirmed queues across repositories despite a failed request', async () => {
+    const confirm = vi.fn(() => true);
+    const transport = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({
+        applied: true,
+        removed: ['B-1', 'B-2'],
+        remaining: 0
+      });
+    const { mount, view, sent } = dragSetup(
+      {
+        attempts: {
+          t: {
+            attempt_id: 't',
+            bead_id: 'A-1',
+            status: 'running',
+            started_at: 1
+          }
+        }
+      },
+      { confirm, transport }
+    );
+    view.load();
+
+    const all = el(mount, '.queue-clear-all');
+    expect(all.textContent?.trim()).toBe('전체 비우기 3');
+    expect(el(mount, '.mon2-sec__hd .queue-clear').textContent?.trim()).toBe(
+      '대기 비우기 1'
+    );
+    all.click();
+    await flushMicrotasks();
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(sent).toEqual([
+      {
+        type: 'worker-queue-remove',
+        payload: { bead_ids: ['A-2'], root_dir: WS_A, expected_revision: 1 }
+      },
+      {
+        type: 'worker-queue-remove',
+        payload: {
+          bead_ids: ['B-1', 'B-2'],
+          root_dir: WS_B,
+          expected_revision: 5
+        }
+      }
+    ]);
+    expect(document.querySelector('.toast')?.textContent).toMatch(
+      /repo-a.*실패.*repo-b.*2건/s
+    );
+  });
+
+  test('sends nothing when clearing a repository is cancelled', () => {
+    const { mount, view, sent } = dragSetup(
+      { queue: [] },
+      { confirm: () => false }
+    );
+    view.load();
+
+    el(mount, '.mon2-sec__hd .queue-clear').click();
+
+    expect(mount.querySelectorAll('.mon2-sec__hd .queue-clear')).toHaveLength(
+      1
+    );
+    expect(sent).toEqual([]);
+  });
 
   test('marks the root while a drag is in flight so empty lanes can open', () => {
     const { mount, view } = dragSetup();

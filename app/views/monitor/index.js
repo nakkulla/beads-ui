@@ -55,11 +55,17 @@ import {
 import { createCardHistory } from '../worker/card-history.js';
 import {
   deploymentRetryOf,
+  settleMergedPrWait,
   showCleanupResult,
   skipFailedOperation
 } from '../worker/cleanup-retry.js';
 import { openDeferDialog } from '../worker/defer-dialog.js';
 import { confirmExclusion } from '../worker/deploy-exclusion.js';
+import {
+  difficultyButton,
+  difficultyFilters,
+  openDifficultyChip
+} from '../worker/difficulty.js';
 import {
   resolveLaunchText,
   runExternalWaitAction,
@@ -132,6 +138,7 @@ import {
   providerResumeOverride,
   showProviderResumeDialog
 } from '../worker/provider-resume-dialog.js';
+import { queueClearButton } from '../worker/queue-clear.js';
 import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
 import { createAutoResolveControl } from '../worker/repo-ops-settings.js';
 import {
@@ -445,7 +452,7 @@ export const MONITOR_PIPELINE_KEY = 'tab:monitor:pipeline';
  * @property {any} [execPresetStore]
  * @property {{ get: () => any, subscribe?: (fn: () => void) => () => void }} [modelVisibilityStore] - Server-global
  * model visibility the provider-resume selector filters its models by.
- * @property {{ subscribe?: (fn: () => void) => () => void }} [timingSettingsStore] - Server-global
+ * @property {{ get?:()=>import('../../data/timing-settings-store.js').TimingSettingsState|null, subscribe?: (fn: () => void) => () => void }} [timingSettingsStore] - Server-global
  * timing settings; a change redraws the queue grace countdown.
  * @property {{ get: () => import('../../data/automation-schedule-store.js').AutomationScheduleState|null, subscribe?: (fn: () => void) => () => void }} [automationScheduleStore] -
  * Server-global one-shot automation schedule the deck's ⏰ button and chip
@@ -570,6 +577,7 @@ export function createMonitorView(mount_element, options) {
   let running_sort = loadRunningSort();
   /** @type {CandidateFilter} */
   let candidate_filter = loadCandidateFilter();
+  const difficulty_filter = {};
   const stored_sort = loadCandidateSort();
   /** @type {import('../worker/candidate-sort.js').CandidateSortState} */
   let candidate_sort = stored_sort.sort;
@@ -721,6 +729,8 @@ export function createMonitorView(mount_element, options) {
   const merge_pending = new Set();
   /** 정리 실패 행의 [정리 재시도] 클릭이 응답을 기다리는 행. @type {Set<string>} */
   const cleanup_pending = new Set();
+  /** [완료로 내리기] 클릭이 응답을 기다리는 행 (UI-sdcc). @type {Set<string>} */
+  const settle_pending = new Set();
   /** @type {Set<string>} */
   const handoff_pending = new Set();
   /** REVISE 처분 클릭이 응답을 기다리는 bead (UI-hs11 §3.5). @type {Set<string>} */
@@ -2290,6 +2300,7 @@ export function createMonitorView(mount_element, options) {
         </button>
         <span class="mon2-sec__name" title=${root_dir}>${group.name}</span>
         <span class="mon2-sec__count">${waiting}</span>
+        ${queueClearButton([group], sendCas, confirmFn)}
         ${collapsed && is_empty
           ? html`<span class="mon2-sec__empty">비어 있음</span>`
           : ''}
@@ -2588,6 +2599,9 @@ export function createMonitorView(mount_element, options) {
    */
   function candidateFilterStrip() {
     return html`<div class="worker-filter">
+      ${difficultySupported()
+        ? difficultyFilters(difficulty_filter, doRender)
+        : ''}
       <label class="ui-field worker-filter__tgl" title="blocked 이슈 표시">
         <input
           type="checkbox"
@@ -2728,7 +2742,19 @@ export function createMonitorView(mount_element, options) {
       </select>`;
     }
     if (lane === 'queue') {
-      return placement_panel.headerControls();
+      return html`${queueClearButton(
+        waitGroups(),
+        sendCas,
+        confirmFn,
+        true
+      )}${placement_panel.headerControls()}${difficultySupported()
+        ? difficultyButton(
+            transport,
+            { all: true },
+            difficulty_filter,
+            lanes.runnable
+          )
+        : ''}`;
     }
     return '';
   }
@@ -2755,16 +2781,18 @@ export function createMonitorView(mount_element, options) {
       }
     );
     /** @type {Record<string, any>} */
-    const options = {
+    const projection = {
+      timingSettingsStore: options.timingSettingsStore,
       done_since: closedRangeSince(done_range, nowFn()),
       running_sort,
       candidate_filter,
+      difficulty_filter,
       candidate_chain: candidate_sort,
       group_by_repo,
       // 점검 Bead는 후보에서 빼기만 한다 — 점검 선반은 Worker 탭에만 그린다 (§9).
       hygiene_shelf: true
     };
-    return buildLanes(workspaces, workspaces_state, options);
+    return buildLanes(workspaces, workspaces_state, projection);
   }
 
   /**
@@ -2855,7 +2883,9 @@ export function createMonitorView(mount_element, options) {
             ? merge_pending
             : kind === 'cleanup'
               ? cleanup_pending
-              : resolve_pending
+              : kind === 'settle'
+                ? settle_pending
+                : resolve_pending
           ).has(pendingKey(row_root, bead_id)),
         dependencyChipsOf: chipsWithOverlaps
       })) {
@@ -2919,6 +2949,9 @@ export function createMonitorView(mount_element, options) {
     };
   }
 
+  function difficultySupported() {
+    return adoptedWorkspaces()?.some((row) => row.difficulty_supported);
+  }
   function doRender() {
     if (mount_element.hidden) {
       // 숨긴 탭은 pipeline·viewport·지연 callback 어느 쪽으로 들어와도 DOM을
@@ -3829,6 +3862,16 @@ export function createMonitorView(mount_element, options) {
       });
       return;
     }
+    if (cls.contains('worker-mini__settle')) {
+      void settleMergedPrWait(button, bead_id, revision, {
+        key: pendingKey(root_dir, bead_id),
+        pending: settle_pending,
+        render: doRender,
+        send: (type, payload) =>
+          sendCas(type, payload, root_dir, revision, false)
+      });
+      return;
+    }
     if (cls.contains('worker-mini__merge')) {
       // Worker 탭과 같은 분기 (UI-f2sy §4): 정리가 멈춘 행의 같은 버튼은
       // 그 행의 [정리 재시도]다 — 머지 큐에 넣는 클릭이 아니다.
@@ -3925,6 +3968,9 @@ export function createMonitorView(mount_element, options) {
     const after_drag = lane_drag.consumeClickSuppression();
     const target = /** @type {HTMLElement|null} */ (ev.target);
     if (!target || typeof target.closest !== 'function') {
+      return;
+    }
+    if (openDifficultyChip(target, transport, lanes)) {
       return;
     }
     const spec_button = /** @type {HTMLButtonElement|null} */ (

@@ -40,6 +40,7 @@ const WAIT_REASONS = new Set([
   'provider_gate',
   'prerequisite_unmet',
   'grace_period',
+  'cpu_wait',
   'serial_lane_not_head',
   'serial_lane_occupied',
   'bead_running',

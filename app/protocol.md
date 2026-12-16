@@ -27,6 +27,23 @@ client, governed by network isolation). See the README's "Access model" section.
 
 `ping` → `{ ok, payload: { ts } }` is available as a liveness check.
 
+## Issue difficulty
+
+The optional queue fields `difficulty_supported` and `difficulty_assignments`
+cover the installed version 1 contract. An attempt stores its frozen
+`difficulty`. An absent attempt field carries no evidence about past settings.
+
+- `difficulty-preview` reads one `root_dir` (connection by default), or all
+  registered roots including hidden ones with `all: true`. Optional `id` selects
+  one issue. `policy: true` requests only policy settings and choices. Each
+  group returns either its rows or a read error. No provider call is made.
+- `difficulty-action` accepts `policy` with a version and changed keys, or
+  `manual`, `submit`, `lookup`, `stop`, `apply` with the original `request_id`,
+  `root_dir`, `id` and `version`. Only `submit` with explicit confirmation can
+  contact JEV. Manual replacements require explicit selection twice. An unknown
+  outcome permits lookup only. The server reconstructs all fields and proposals
+  and rechecks permissions before each effect.
+
 ## Manual session review selection
 
 For a bead click, `worker-spec-authoring-session` and
@@ -1267,7 +1284,9 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `{ repo_id, operation_id, attempt_id, target_sha, confirmed: true }` for a
   deployment the operator has checked. The server verifies that the held attempt
   ended and takes the shared deploy lock without waiting. Only
-  `deployment_unconfirmed` can move to `failed`. The operation retains its
+  `deployment_unconfirmed` can move to `failed`; a hold whose `hold_reason`
+  starts with `cancelled:` (a person cancelled the running deploy) moves to
+  `cancelled` instead, and the prompt says so. The operation retains its
   evidence and retry history. No deployment is launched by the confirmation. A
   refusal returns `{ ok: false, reason, queue }`.
 - `worker-repo-operation-verify-run` accepts
@@ -1338,7 +1357,15 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   stands in no lane array, still carries its blockers. Also `lane_states` — per
   serial lane `{ occupied_by, order, corrections, cycle }` derived fresh on
   every snapshot from durable occupancy and blocks edges.
-- `worker-queue-remove` payload: `{ bead_id, expected_revision }`
+- `worker-queue-remove` payload: `{ bead_id, expected_revision }` or
+  `{ bead_ids, expected_revision }` (WebSocket only). Send exactly one form. The
+  batch takes a nonempty list of nonblank strings. It removes only confirmed
+  parallel and serial waiting entries in one revision. Active attempts, pending
+  retries, held attempts, PR waits and ongoing discards stay in place. A
+  non-conflict batch reply adds `removed` and `skipped` (unique ID arrays) and
+  `remaining` (parallel plus serial entry count). All skipped means
+  `applied: false` without a write. On conflict retry once with the fresh
+  revision and the same IDs. Invalid lists return `bad_request`.
 - `worker-attempt-pause` payload: `{ attempt_id, require_durable? }` — pauses
   (⏸) a running attempt while preserving its resumable state. Reply
   `{ attempt_id, paused, phase, reason }` exposes the durable control phase
@@ -1421,6 +1448,15 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   attempt exists, so a concurrent conversation launch is refused
   `inquiry_in_flight`. Only the conversation handoff's own settlement resume
   passes through.
+- `pr_observations[bead_id].resolution_status` is optional. It carries
+  `{ state, live, history, next_at, allowed, reason }` for a PR repair or
+  conflict resolver. `state` is `running`, `paused`, `waiting`, `retry_wait` or
+  `unknown`. Only `live` marks a running process. `history` counts previous
+  pauses with confirmed handoffs. `next_at` is epoch milliseconds or null when
+  the server reports a release condition in `reason`. Only a `retry_wait` with
+  `allowed: true` offers to resume the existing request. The repair reservation
+  and its original failure log remain on the server. A missing status grants no
+  retry authority.
 - `worker-merge-queue-add` payload:
   `{ bead_id, expected_revision, continuation?, decision_token?, skip_failure? }`
   — the `[머지]` click (UI-5v7d §3). It QUEUES rather than merges: the durable
@@ -1430,10 +1466,15 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   against the observed head SHA, BEHIND update-branch, DIRTY resolution dispatch
   — so the snapshot badges remain ADVISORY. Reply:
   `{ bead_id, applied, conflict, queued, queue, reason? }`; queuing a bead that
-  is already queued is a no-op (`applied:false`). The optional `reason` explains
-  a refusal the client surfaces as a toast: `lane_occupied` (the row still sits
-  in an execution lane), `pr_identity_unreadable`, `no_attachment`, `shelved`
-  (the row is shelved, see `worker-merge-shelve`). A durable cross-runner
+  is already queued is a no-op (`applied:false`) except for an allowed conflict
+  retry. In that case the same click rechecks the current owner, queue revision
+  and PR, then advances the existing retry or returns the repaired PR to
+  verification. It retains the current seat, authority and budget (`queued: 0`).
+  A live owner or an uncertain handoff refuses the request with
+  `resolution_owner_busy`. The optional `reason` explains a refusal the client
+  surfaces as a toast: `lane_occupied` (the row still sits in an execution
+  lane), `pr_identity_unreadable`, `no_attachment`, `shelved` (the row is
+  shelved, see `worker-merge-shelve`). A durable cross-runner
   `continuation_action` reuses this message to bind `prior_session` or
   `fresh_current` to the server-issued token before the driver resumes.
 - `worker-merge-queue-add-all` payload: `{ expected_revision }` — the lane
@@ -1650,6 +1691,33 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 `failed`(실행 실패), `succeeded`(정리 완료), `unknown`(결과 미확인) 중 하나다.
 `reason`과 `cleanup_step`은 멈춘 이유와 단계를 나타낸다.
 
+#### 정리가 멈춘 머지된 PR 대기 행 완료로 내리기
+
+`worker-pr-wait-settle`은 카드의 `bead_id`와 `expected_revision`을 받는다.
+모니터는 해당 저장소의 `root_dir`도 보낸다. [완료로 내리기]는 `cleanup_failed`
+기록이 있고 행에 `merge_sha`가 있는 PR 대기 행에만 나온다.
+
+서버는 요청 시점에 다시 확인한다. GitHub PR이 MERGED이고 머지 커밋이 행의
+`merge_sha`와 같으며, 그 커밋이 원격 base 끝의 조상이어야 한다. 그 Bead의 실행
+중이거나 창을 기다리는 시도, queued·running 저장소 작업, 진행 중인 폐기, 열린
+대화·해결 창이 있으면 거절한다. 다른 저장소 대상 PR도 거절한다.
+
+받아들이면 행을 `done`으로 옮기고 그 Bead의 머지 큐 항목·재시도 사다리·
+`cleanup_failed`·`fix_waits`·completion intent를 지운다. `retry_wait` 시도의
+`retry.next_at`은 null이 된다. Bead가 닫히지 않았으면 닫고, 타임라인에
+`user_action` 한 줄을 남긴다. 검증·배포 성공 증거와 공유 스펙 결과는 만들지
+않는다. 워크트리와 브랜치는 그대로 남는다.
+
+응답의 `queue`가 최신 상태다. `conflict: true`면 적용되지 않았다. 그 외에는
+`settled`가 결과이고, 거절이면 `reason`이 이유 코드다: `not_in_pr_wait`,
+`merge_sha_missing`, `merge_sha_changed`, `cleanup_not_stopped`,
+`attempt_running`, `repo_operation_active`, `discard_in_progress`,
+`conversation_open`, `foreign_target`, `pr_unresolved`, `pr_read_failed`,
+`pr_not_merged`, `merge_commit_mismatch`, `base_unresolved`,
+`base_fetch_failed`, `not_in_base`, `base_check_failed`, `bd_read_failed`,
+`bd_close_failed`, `action_in_flight`, `no_attachment`, `error`. 충돌 시 새
+버전으로 자동 재전송하지 않는다.
+
 #### 대기 중인 검증·배포 취소
 
 `repo_operations`는 이 저장소에서 첫 실행을 기다리는 `queued`와 첫 실패 뒤
@@ -1703,6 +1771,56 @@ Content-Type: application/json
   않는다.
 - 미등록 경로, 공백이 든 ID, 0 이상의 안전한 정수가 아닌 버전 등은 HTTP 400
   `{"ok":false,"error":"bad_request"}`를 돌려준다.
+
+#### 실행 중인 검증·배포 취소
+
+Worker 화면과 모니터 저장소 설정 창의 검증·배포 행은 실행 중인 자동·수동 작업에
+`취소`를 단다. 행 카드가 `attempt_id`, 실행 시작 시각 `run_started_at`, 감독
+프로세스 번호 `run_pid`를 함께 실어야 버튼이 그려진다. 사람이 대상과 영향을 한
+번 확인하면 아래 WebSocket 요청을 보낸다. 배포 확인문은 이미 반영된 변경이 남을
+수 있다고 알린다.
+
+```json
+{
+  "type": "worker-repo-operation-cancel-running",
+  "payload": {
+    "repo_id": "/repos/demo",
+    "operation_id": "8b2c4e0d9a1f5b7c3d6e2a90",
+    "attempt_id": "8b2c4e0d9a1f5b7c3d6e2a90:1",
+    "started_at": 1797441063921,
+    "pid": 4242,
+    "confirmed": true
+  }
+}
+```
+
+- 서버는 저장소·작업·attempt·실행 시작 시각·프로세스 번호와 프로세스 소유를 다시
+  확인한 뒤 그 실행의 감독 프로세스 하나에만 취소 신호를 보낸다. 다른 프로세스와
+  외부 실행은 건드리지 않는다. 요청은 `cancel_request`로 저장되고, 행 카드는
+  `cancel_requested_at`을 실어 `취소 중 · 종료 확인 대기`로 보인다.
+- 응답 `{ ok: true }`는 요청 접수일 뿐이다. 스크립트 프로세스 그룹이 끝난 것이
+  확인된 뒤에만 기록이 바뀐다. 검증은
+  `cancelled`(`cancellation_reason: "user_request"`)가 된다. 배포는 반영 여부가
+  불명확하므로 `deployment_unconfirmed` 보류(`hold_reason` `cancelled:aligned`
+  또는 `cancelled:alignment_unconfirmed`)로 남고, 기존
+  `worker-repo-operation-confirm-deployment` 확인 뒤 `cancelled`로 기록된다. 이
+  보류는 자동 진단·알림을 열지 않는다. 종료를 확인하지 못하면
+  `cleanup_unconfirmed` 보류로 남고 기록·로그·재시도 한도를 보존한다.
+- 같은 실행에 대한 반복 요청은 신호만 다시 보내고 `already_requested: true`를
+  돌려준다. 신호보다 먼저 스크립트가 끝났으면 그 결과(성공 포함)대로 기록한다.
+  취소 요청 뒤 실패로 끝난 실행은 자동 재시도하지
+  않는다(`retry.blocked_reason: "user_cancel"`). 서버 재시작 뒤에도 저장된
+  요청으로 신호를 다시 보낸다. 취소는 머지·정리·종료 승인이 아니며 새 실행은
+  사람의 별도 요청으로만 시작한다.
+- 거절은 `{ ok: false, reason, queue }`다. `reason`은
+  `repo_operation_cancel_unconfirmed`, `repo_operation_missing`,
+  `repo_operation_cancel_stale`(다른 attempt·시작 시각·프로세스 번호·요청),
+  `repo_operation_not_running`(대기 중 — 위 대기 취소를 쓴다),
+  `repo_operation_finished`, `repo_operation_finishing`(종료 처리 중),
+  `repo_operation_held`, `repo_operation_cancel_unsupported`(취소 신호를 모르는
+  이전 감독 프로세스), `repo_operation_cancel_failed`(서버 내부 오류),
+  `no_attachment` 중 하나다. 확인 플래그나 실행 식별이 빠진 요청은 `bad_request`
+  오류다.
 
 ### 카드의 단일 배포 취소와 생략
 
@@ -2316,6 +2434,13 @@ State lives in `$XDG_STATE_HOME/bdui/timing-settings.json` as
 so a code default that moves later still reaches every unchanged key. All values
 are integer seconds; the field `unit` (`seconds` or `minutes`) only drives
 display, and a `minutes` key must be a multiple of 60.
+
+`cpu_start_wait_seconds` limits automatic implementation starts deferred for CPU
+load (0–7200 seconds, default 1200, displayed in minutes, zero disables the
+wait). A waiting row's `cpu_wait` admission carries the first deferral in `at`
+(epoch milliseconds). Clients derive the deadline from that timestamp and the
+current setting when the projection omits `deadline_at`. The deadline releases
+only the CPU wait. The existing start-now action bypasses it.
 
 - `subscribe-timing-settings` `{ id? }` → `ok { id }`, then an immediate
   `timing-settings-snapshot`. `unsubscribe-timing-settings` `{ id? }` →

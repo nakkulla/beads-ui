@@ -125,6 +125,19 @@ beforeEach(() => {
 });
 
 describe('timing section render (UI-ny0h §3.5)', () => {
+  test('displays the CPU start limit in minutes', () => {
+    const field = { default: 1200, min: 0, max: 7200, unit: 'minutes' };
+    const initial = {
+      ...snapshotOf(),
+      fields: { cpu_start_wait_seconds: field },
+      values: { cpu_start_wait_seconds: 1200 }
+    };
+
+    const { host } = mountSection(async () => ({}), initial);
+
+    expect(host.textContent).toContain('CPU가 바쁠 때 시작 대기 상한');
+    expect(inputOf(host, 'cpu_start_wait_seconds').value).toBe('20');
+  });
   test('draws the provider wait resume ladder in minutes', () => {
     const { host } = mountSection(async () => ({}));
 

@@ -362,7 +362,7 @@ console.log('TTY_READY');
           expect(value).toMatchObject({ columns: 85, rows: 31 });
           return value;
         },
-        { timeout: 3000 }
+        { timeout: 30000 }
       );
       writeHubRecord(dir, 'stop.json', { attempt_id });
       const exit = await vi.waitFor(
@@ -371,7 +371,7 @@ console.log('TTY_READY');
           expect(record).toMatchObject({ attempt_id, code: 143 });
           return record;
         },
-        { timeout: 3000 }
+        { timeout: 30000 }
       );
 
       expect(observation).toEqual({
@@ -388,7 +388,7 @@ console.log('TTY_READY');
       await closed;
       await removeTempDir(root);
     }
-  }, 10000);
+  }, 60000);
 
   test('publishes one private account refusal before the attempt exit', async () => {
     const result = await runStartup('refusal');

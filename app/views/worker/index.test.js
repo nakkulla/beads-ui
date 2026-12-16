@@ -18197,6 +18197,39 @@ describe('해제·후속 칩과 대기 행 ✕ (UI-d13v §5·§6)', () => {
     ).toBe('→ RD-2');
   });
 
+  test('retries clearing only the confirmed queue once after conflict', async () => {
+    const transport = vi.fn().mockResolvedValue({
+      conflict: true,
+      queue: queueOf({ revision: 5, queue: [{ bead_id: 'new' }] })
+    });
+    const mount = mountDecorated(
+      {},
+      { revision: 4, queue: [{ bead_id: 'QQ-1', added_at: 1 }] },
+      transport
+    );
+    const button = /** @type {HTMLElement} */ (
+      mount.querySelector('.queue-clear')
+    );
+    expect(button.textContent?.trim()).toBe('대기 비우기 1');
+    const dialog = vi.spyOn(globalThis, 'confirm').mockReturnValue(true);
+
+    try {
+      button.click();
+      await flush();
+    } finally {
+      dialog.mockRestore();
+    }
+
+    expect(
+      transport.mock.calls.filter(([type]) => type === 'worker-queue-remove')
+    ).toEqual(
+      [4, 5].map((expected_revision) => [
+        'worker-queue-remove',
+        { bead_ids: ['QQ-1'], expected_revision }
+      ])
+    );
+  });
+
   test('renders the remove button on a waiting row', () => {
     const mount = mountDecorated(
       {},

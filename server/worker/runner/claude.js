@@ -126,16 +126,33 @@ export const WORKER_SEALED_SKILLS = Object.freeze([
  * exported so the argv test compares the STRUCTURE rather than re-typing the
  * JSON, which is how the two would drift.
  *
- * @type {{ autoCompactWindow: number, skillOverrides: Record<string, string> }}
+ * @type {{ autoCompactWindow: number, autoMemoryEnabled: boolean, skillOverrides: Record<string, string> }}
  */
 export const WORKER_SETTINGS_OVERRIDE = Object.freeze({
   autoCompactWindow: 200000,
+  autoMemoryEnabled: false,
   skillOverrides: Object.freeze(
     Object.fromEntries(
       WORKER_SEALED_SKILLS.map((name) => [name, 'user-invocable-only'])
     )
   )
 });
+
+/**
+ * Tool definitions a Worker attempt never calls, dropped from every request
+ * (UI-lc8p). `Workflow` needs an explicit user request, unattended waits stay
+ * in the foreground, and nothing in the Worker lane uses the other two.
+ * MEASURED 2026-12-16, claude 2.1.339 headless: `--disallowedTools` removes the
+ * definitions from the request itself (14 tools / 33,953 chars without it).
+ *
+ * @type {ReadonlyArray<string>}
+ */
+export const WORKER_DISALLOWED_TOOLS = Object.freeze([
+  'Workflow',
+  'ScheduleWakeup',
+  'ShareOnboardingGuide',
+  'ReportFindings'
+]);
 
 /**
  * @param {{ guard_hook_path?: string, stop_hook_command?: string }} settings
@@ -956,6 +973,11 @@ export function claudeSpec(options = {}) {
       // A plugin skill (`frontend-design:frontend-design`) is out of
       // `skillOverrides`' reach and stays an observation.
       args.push('--settings', JSON.stringify(workerSettingsOverride(s)));
+      args.push('--strict-mcp-config');
+      // One comma-joined value, and never directly ahead of the positional
+      // task: the flag is variadic (`<tools...>`) and would read the task
+      // prompt as a tool name.
+      args.push('--disallowedTools', WORKER_DISALLOWED_TOOLS.join(','));
       // The two channels (UI-rxp3 §2): the session-constant contract goes to
       // `--append-system-prompt`, and only the task stays positional. The
       // resume branch above takes the same path deliberately — a `--resume`
@@ -982,6 +1004,7 @@ export function claudeSpec(options = {}) {
         review: s.mode === 'review',
         fast_track: !!s.fast_track,
         pr_submit: !s.disposition && !s.quickfix_lane,
+        verify_repair: s.verify_repair === true,
         disposition: !!s.disposition,
         quickfix_lane: !!s.quickfix_lane,
         // The base the session must open its PR against

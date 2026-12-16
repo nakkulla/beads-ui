@@ -13,8 +13,8 @@
  *
  * 전체 배치안의 적용 단위는 레포다. 레인·충돌 판정·큐 revision이 레포마다 따로라 레포를 섞은
  * 단일 배치는 만들지 않는다. 누른 순간의 대상 레포·체크·`shown`을 고정하고, 레포마다
- * 그 차례의 최신 큐에서 `sendPlacementBatch`를 부른다 — 그 사이 자리가 바뀐 레포는
- * `moved`로 멈춘다.
+ * 그 차례의 최신 큐에서 `sendPlacementBatch`를 부른다 — 그 사이 자리가 바뀐 후보는
+ * 다시 계산한 자리로 넣고 결과 줄에 알린다(UI-teg1).
  *
  * @import { PlacementStatus } from '../../../server/placement/wire.js'
  * @import { PlacementPlan, PlannedPlacement } from '../../utils/placement/compute.js'
@@ -48,6 +48,7 @@ import {
   placementOrderOf,
   placementPlanLines,
   placementRecompute,
+  placementRelocatedNotice,
   placementStateWord,
   placementStopReason,
   placementTitleOf,
@@ -79,7 +80,7 @@ import {
  */
 
 /**
- * @typedef {{ placed: number, stopped: null|{ id: string, why: string } }} RepoApplyResult
+ * @typedef {{ placed: number, relocated: string, stopped: null|{ id: string, why: string } }} RepoApplyResult
  */
 
 /**
@@ -378,6 +379,7 @@ export function createMonitorPlacementPanel(options) {
               });
         result = {
           placed: outcome.placed.length,
+          relocated: placementRelocatedNotice(outcome),
           stopped: outcome.stopped
             ? {
                 id: outcome.stopped.id,
@@ -388,6 +390,7 @@ export function createMonitorPlacementPanel(options) {
       } catch (error) {
         result = {
           placed: 0,
+          relocated: '',
           stopped: {
             id: shown[0].id,
             why:
@@ -468,12 +471,17 @@ export function createMonitorPlacementPanel(options) {
         snapshot: () => options.queueOf(root_dir)
       });
       requestRender();
-      const { stopped } = await outcome;
+      const result = await outcome;
+      const { stopped } = result;
       if (single === selected) {
         if (stopped) {
           selected.notice = placementStopReason(stopped);
         } else {
           single = null;
+          const relocated = placementRelocatedNotice(result);
+          if (relocated) {
+            options.showToast(relocated, 'success');
+          }
         }
       }
     } finally {
@@ -515,7 +523,9 @@ export function createMonitorPlacementPanel(options) {
           ? `✕ ${result.placed}건 넣음 — ${result.stopped.id}에서 멈춤: ${result.stopped.why}`
           : mode === 'replan'
             ? `✓ ${result.placed}건 재배치`
-            : `✓ ${result.placed}건 넣음`}
+            : `✓ ${result.placed}건 넣음`}${result.relocated
+          ? ` · ${result.relocated}`
+          : ''}
       </span>
       ${isPlacementStrategy(options.queueOf(repo.root_dir).placement_strategy)
         ? html`<span

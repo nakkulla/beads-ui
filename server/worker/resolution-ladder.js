@@ -466,6 +466,7 @@ function isConditionWaitRecord(operation, policy) {
  * head's — the first `condition_wait` reached by following `retry_of` back —
  * `finished_at` plus the contract deadline. Null for any other record, a
  * superseded one, a Bead-less manual run (classification only, no recheck),
+ * a run a person asked to cancel (UI-v474: `cancel_request` never relaunches),
  * or while the pinned contract grants no condition wait.
  *
  * @param {Record<string, any>} operations
@@ -480,7 +481,8 @@ export function conditionWaitSchedule(operations, tip_id, policy) {
     !isConditionWaitRecord(tip, policy) ||
     tip.source === 'manual' ||
     tip.dismissed ||
-    tip.superseded_by
+    tip.superseded_by ||
+    tip.cancel_request
   ) {
     return null;
   }

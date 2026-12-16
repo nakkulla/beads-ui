@@ -152,6 +152,16 @@ describe('deploy condition wait schedule (dotfiles-rnyd9)', () => {
     expect(schedule?.head_id).toBe('tip');
   });
 
+  test('schedules no recheck for a wait a person asked to cancel', () => {
+    const operations = {
+      tip: waitRecord({ cancel_request: { pid: 4242, started_at: 77 } })
+    };
+
+    const schedule = conditionWaitSchedule(operations, 'tip', POLICY);
+
+    expect(schedule).toBeNull();
+  });
+
   test('answers the same schedule from records reread after a restart', () => {
     const operations = {
       head: waitRecord({ superseded_by: 'tip' }),

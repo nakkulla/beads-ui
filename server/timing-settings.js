@@ -51,6 +51,7 @@ const LIST_POLL_KEY = 'list_poll_interval_seconds';
  */
 export const TIMING_FIELDS = Object.freeze({
   queue_grace_seconds: { default: 20, min: 0, max: 600, unit: 'seconds' },
+  cpu_start_wait_seconds: { default: 1200, min: 0, max: 7200, unit: 'minutes' },
   external_wait_slurm_interval_seconds: {
     default: OBSERVATION.slurm_interval_seconds,
     min: 30,

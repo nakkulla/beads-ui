@@ -262,6 +262,117 @@ afterEach(() => {
   }
 });
 
+describe('worker-queue-remove batch', () => {
+  const row = {
+    action: 'worker-queue-remove',
+    run: handlers.handleWorkerQueueRemove
+  };
+  test.each([{ bead_ids: [] }, { bead_ids: ['A', 1] }])(
+    'rejects invalid $bead_ids',
+    async ({ bead_ids }) => {
+      const { replies } = await dispatch(row, {
+        bead_ids,
+        expected_revision: 0
+      });
+
+      expect(replies[0].error.code).toBe('bad_request');
+    }
+  );
+
+  test('clears a prerequisite wait before work starts but keeps preserved work', async () => {
+    const store = getWorkerRuntime().queueStore;
+    const revision = () => store.snapshot(WS_CONN).revision;
+    const bead_ids = ['blocked', 'started'];
+    for (const bead_id of bead_ids) {
+      store.place(WS_CONN, { bead_id, expected_revision: revision() });
+      store.appendAttempt(WS_CONN, {
+        expected_revision: revision(),
+        attempt: {
+          attempt_id: bead_id,
+          bead_id,
+          status: 'waiting',
+          cause: 'prerequisite_unmet',
+          base_oid: 'a'.repeat(40),
+          head_oid: (bead_id === 'blocked' ? 'a' : 'b').repeat(40)
+        }
+      });
+    }
+
+    const { replies } = await dispatch(row, {
+      bead_ids,
+      expected_revision: revision()
+    });
+
+    expect(replies[0].payload).toMatchObject({
+      removed: ['blocked'],
+      skipped: ['started'],
+      remaining: 1
+    });
+  });
+
+  test('clears only confirmed waiting entries in one revision', async () => {
+    const store = getWorkerRuntime().queueStore;
+    const revision = () => store.snapshot(WS_CONN).revision;
+    const bead_ids = ['A', 'B', 'C', 'run', 'retry', 'pr', 'discard'];
+    for (const bead_id of bead_ids) {
+      store.place(WS_CONN, {
+        bead_id,
+        lane: bead_id === 'C' ? 's1' : 'parallel',
+        expected_revision: revision()
+      });
+    }
+    const old = revision();
+    store.place(WS_CONN, { bead_id: 'new', expected_revision: old });
+    for (const bead_id of ['run', 'retry', 'pr']) {
+      store.appendAttempt(WS_CONN, {
+        expected_revision: revision(),
+        attempt: {
+          attempt_id: bead_id,
+          bead_id,
+          status: bead_id === 'retry' ? 'retry_wait' : 'running'
+        }
+      });
+    }
+    store.moveToPrWait(WS_CONN, {
+      bead_id: 'pr',
+      attempt_id: 'pr',
+      patch: { status: 'done', done_kind: 'pr_stop' }
+    });
+    store.createDiscardOperation(WS_CONN, {
+      expected_revision: revision(),
+      operation: {
+        operation_id: 'op',
+        bead_id: 'discard',
+        attempt_id: null,
+        process_identity: null,
+        source_snapshot: { repo: WS_CONN }
+      }
+    });
+    const before = revision();
+
+    const stale = await dispatch(row, { bead_ids, expected_revision: old });
+    const fresh = await dispatch(row, { bead_ids, expected_revision: before });
+
+    expect(stale.replies[0].payload).toMatchObject({ conflict: true });
+    expect(fresh.replies[0].payload).toMatchObject({
+      applied: true,
+      removed: ['A', 'B', 'C'],
+      skipped: ['run', 'retry', 'pr', 'discard'],
+      remaining: 4,
+      queue: { revision: before + 1 }
+    });
+    expect(store.snapshot(WS_CONN).queue.map((e) => e.bead_id)).toEqual([
+      'run',
+      'retry',
+      'discard',
+      'new'
+    ]);
+    expect(store.snapshot(WS_CONN).pr_wait.map((e) => e.bead_id)).toEqual([
+      'pr'
+    ]);
+  });
+});
+
 describe.each(MUTATIONS)('$action workspace targeting (UI-qrfo §5)', (row) => {
   test('acts on the workspace named by root_dir', async () => {
     const { keys } = await dispatch(row, {

@@ -1059,26 +1059,33 @@ describe('monitor placement apply (UI-hf8v §3.4)', () => {
     ]);
   });
 
-  test('goes on to the next repository after one stops on a moved place', async () => {
+  test('places a repository at the seat recomputed after a conflict and goes on to the next', async () => {
+    let a_calls = 0;
     const { mount, send } = setup(
       [repo('A', 'repo-a', WS_A), repo('B', 'repo-b', WS_B, { revision: 9 })],
       async (type, payload) =>
-        payload.root_dir === WS_A
+        payload.root_dir === WS_A && (a_calls += 1) > 1
           ? {
-              conflict: true,
-              queue: repoQueue('A', {
-                revision: 6,
-                queue: [
-                  { bead_id: 'A-P', added_at: 1 },
-                  { bead_id: 'A-X', added_at: 2 }
-                ]
-              })
-            }
-          : {
               applied: true,
               conflict: false,
-              queue: repoQueue('B', { revision: 10, placement_status: {} })
+              queue: repoQueue('A', { revision: 7, placement_status: {} })
             }
+          : payload.root_dir === WS_A
+            ? {
+                conflict: true,
+                queue: repoQueue('A', {
+                  revision: 6,
+                  queue: [
+                    { bead_id: 'A-P', added_at: 1 },
+                    { bead_id: 'A-X', added_at: 2 }
+                  ]
+                })
+              }
+            : {
+                applied: true,
+                conflict: false,
+                queue: repoQueue('B', { revision: 10, placement_status: {} })
+              }
     );
     click(mount, '.mon-plan__open');
 
@@ -1089,7 +1096,7 @@ describe('monitor placement apply (UI-hf8v §3.4)', () => {
       ).not.toBeNull();
     });
 
-    expect(send.mock.calls[1]).toEqual([
+    expect(send.mock.calls[2]).toEqual([
       'worker-queue-place',
       {
         bead_id: 'B-1',
@@ -1104,11 +1111,10 @@ describe('monitor placement apply (UI-hf8v §3.4)', () => {
       [WS_A, WS_B].map((root) =>
         text(card(mount, root).querySelector('.mon-plan__result'))
       )
-    ).toEqual(['✕ 0건 넣음 — A-1에서 멈춤: 자리가 바뀌었습니다', '✓ 1건 넣음']);
-    expect(card(mount, WS_A).querySelector('.mon-plan__review')).not.toBeNull();
+    ).toEqual(['✓ 1건 넣음 · 자리 바뀌어 넣음: A-1 → 병렬', '✓ 1건 넣음']);
   });
 
-  test('stops a repository whose place changed while an earlier one was sent', async () => {
+  test('places a repository whose place changed while an earlier one was sent at its new seat', async () => {
     /** @type {any[]} */
     const workspaces = [repo('A', 'repo-a', WS_A), repo('B', 'repo-b', WS_B)];
     const { mount, send } = setup(workspaces, async (type, payload) => {
@@ -1136,9 +1142,12 @@ describe('monitor placement apply (UI-hf8v §3.4)', () => {
       ).not.toBeNull();
     });
 
-    expect(send.mock.calls.map((call) => call[1].root_dir)).toEqual([WS_A]);
+    expect(send.mock.calls.map((call) => call[1].root_dir)).toEqual([
+      WS_A,
+      WS_B
+    ]);
     expect(text(card(mount, WS_B).querySelector('.mon-plan__result'))).toBe(
-      '✕ 0건 넣음 — B-1에서 멈춤: 자리가 바뀌었습니다'
+      '✓ 1건 넣음 · 자리 바뀌어 넣음: B-1 → 병렬'
     );
   });
 

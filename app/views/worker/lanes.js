@@ -45,6 +45,7 @@ import { chipPopoverTemplate } from '../chip-popover.js';
 import { stepperTemplate } from '../stepper.js';
 import { timeSpan } from '../time-text.js';
 import { exclusionButton, exclusionProgress } from './deploy-exclusion.js';
+import { assignmentChip, difficultyChip } from './difficulty.js';
 import {
   autoResumeRefusalBadge,
   autoResumeText,
@@ -68,7 +69,11 @@ import {
 import { mergeCardStepTemplate } from './merge-steps.js';
 import { placementTitle } from './placement.js';
 import { planDefaultLane } from './plan-place.js';
-import { resourceProgress, resourceUsage } from './resource-usage.js';
+import {
+  cpuWaitProgress,
+  resourceProgress,
+  resourceUsage
+} from './resource-usage.js';
 import { reasonText, repositoryLabel, sharedPopover } from './shared-spec.js';
 import { resolveConnection, waitResolutionLine } from './tile-resolve.js';
 import {
@@ -1530,11 +1535,18 @@ export function attributeChipsTemplate(item, ctx = null) {
     item.workflow,
     chipOpen(item, 'qfr')
   );
-  if (lane_el === '' && complex_el === '' && area_el === '' && qfr_el === '') {
+  const difficulty_el = difficultyChip(item);
+  if (
+    !difficulty_el &&
+    lane_el === '' &&
+    complex_el === '' &&
+    area_el === '' &&
+    qfr_el === ''
+  ) {
     return '';
   }
   return html`<span class="worker-attrs"
-    >${lane_el}${complex_el}${area_el}${qfr_el}</span
+    >${lane_el}${complex_el}${area_el}${qfr_el}${difficulty_el}</span
   >`;
 }
 
@@ -2298,6 +2310,10 @@ export function sessionLaneChipTemplate(item) {
 
 /** @param {Record<string,any>} operation */
 export function confirmDeployButton(operation) {
+  const hold_reason =
+    typeof operation.hold_reason === 'string' ? operation.hold_reason : '';
+  // A deploy a person cancelled is recorded as cancelled, not failed (UI-v474).
+  const record = hold_reason.startsWith('cancelled:') ? '취소로' : '실패로';
   return html`<button
     type="button"
     class="op-btn op-btn--warn worker-ev__btn worker-repo-op__confirm-deployment"
@@ -2305,7 +2321,8 @@ export function confirmDeployButton(operation) {
     data-repo-id=${operation.repo_id}
     data-attempt-id=${operation.attempt_id}
     data-target-sha=${operation.target_sha}
-    title="배포 기록과 서비스 상태를 확인한 뒤 실패로 기록하고 보류를 해제합니다"
+    data-hold-reason=${hold_reason}
+    title="배포 기록과 서비스 상태를 확인한 뒤 ${record} 기록하고 보류를 해제합니다"
   >
     배포 확인 후 보류 해제
   </button>`;
@@ -2448,6 +2465,8 @@ export function interactiveSessionClosingTemplate(views) {
 
 /**
  * @typedef {Object} MiniItem
+ * @property {{at:number,deadline_at:number}} [cpu_wait]
+ * @property {Record<string,any>} [difficulty]
  * @property {import('../../../types/worker-resources.js').CardResource} [resource]
  * @property {import('./human-wait.js').HumanWaitDisplay} [human_wait]
  * @property {string} [spec_authoring_state]
@@ -2556,6 +2575,8 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {string} [discard_title] - Tooltip for a refused [폐기]; absent
  * keeps the merge-in-flight wording (UI-dxgz §1).
  * @property {import('./cleanup-retry.js').FailureSkipAction} [failure_skip]
+ * @property {import('./cleanup-retry.js').SettleAction} [settle_action] -
+ * `[완료로 내리기]` material of a merged row whose cleanup stopped (UI-sdcc).
  * @property {string} [merge_label] - Text of the [머지] button; absent renders
  * 머지. A conflicting gate dispatches a resolution session instead of merging,
  * so its button says so (UI-dxgz §2).
@@ -2726,10 +2747,11 @@ function doneThreeLineRow(item, chip_ctx = null) {
   // 없으므로 ID 바로 뒤다.
   const attrs_el = attributeChipsTemplate(item, chip_ctx);
   const attr_open = attributePopoverOpen(item);
-  const exec_el = html`${sessionLaneChipTemplate(item)}${execChipsTemplate(
-    item.exec_chips
-  )}`;
+  const exec_el = html`${assignmentChip(item)}${sessionLaneChipTemplate(
+    item
+  )}${execChipsTemplate(item.exec_chips)}`;
   const has_exec_el =
+    item.difficulty?.source ||
     item.exec === 'session' ||
     !!(item.exec_chips?.orchestration || item.exec_chips?.worker);
   // plan 묶음 칩은 슬롯 5a 좌표다 (UI-ruwu §2): route 앞, 팝업은 그 줄 아래.
@@ -2894,9 +2916,7 @@ export function graceChipTemplate(item, now = Date.now()) {
  * `▶ 진행`과 같은 명시적 실행 경로의 행 단위 진입점이며, `added_at`을 과거로
  * 내리지 않는다.
  *
- * 서는 조건은 둘이다 (UI-01wh §3.3): 유예 중이거나, 게이트에 막혀 있거나.
- * 게이트로 설 때는 이 행 하나가 공급자 보류를 무시하고 지금 도는
- * 결정이므로 title이 그것을 말한다. 둘 다 아니면 그리지 않는다 (fail-quiet).
+ * 진입 유예, CPU 시작 대기, 공급자 보류 중인 행에 표시한다.
  *
  * 자동 진행이 꺼진 저장소의 행(`manual_only === true`)에서는 유예 조건이
  * 성립하지 않는다 (UI-3pu9 §4.2). 게이트 조건은 그대로라 공급자 보류에
@@ -2907,7 +2927,7 @@ export function graceChipTemplate(item, now = Date.now()) {
  * `serial_lane_not_head`로 거절할 자리다. 순번을 모르면 지우지 않는다
  * (fail-closed). 유예 칩·게이트 칩 자체는 그대로 그린다.
  *
- * @param {{ id: string, added_at?: number, lane?: string, queue_index?: number, manual_only?: boolean, gate?: import('./lane-model.js').LaneGate }} item
+ * @param {{ id: string, cpu_wait?:{at:number,deadline_at:number}, added_at?: number, lane?: string, queue_index?: number, manual_only?: boolean, gate?: import('./lane-model.js').LaneGate }} item
  * @param {number} [now]
  * @returns {import('lit-html').TemplateResult|''}
  */
@@ -2923,7 +2943,7 @@ export function startNowButtonTemplate(item, now = Date.now()) {
   const gated = !!item.gate;
   const in_grace =
     item.manual_only !== true && graceRemainingMs(item.added_at, now) > 0;
-  if (!in_grace && !gated) {
+  if (!in_grace && !gated && !item.cpu_wait) {
     return '';
   }
   return html`<button
@@ -2933,7 +2953,9 @@ export function startNowButtonTemplate(item, now = Date.now()) {
     data-bead-id=${item.id}
     title=${gated
       ? '공급자 보류를 이 행에 대해서만 무시하고 지금 실행합니다'
-      : '대기 진입 유예를 이 항목에 대해서만 걷고 지금 실행합니다'}
+      : item.cpu_wait
+        ? '이 행의 CPU 대기를 건너뛰고 시작을 요청합니다'
+        : '대기 진입 유예를 이 항목에 대해서만 걷고 지금 실행합니다'}
   >
     지금 시작
   </button>`;
@@ -4775,6 +4797,20 @@ export function miniRow(item, options = {}) {
         ${item.failure_skip.label}
       </button>`
     : '';
+  // [완료로 내리기] (UI-sdcc) ends a merged row whose cleanup stopped. It is
+  // drawn quiet: the primary action of a stopped row stays [정리 재시도].
+  const settle_el = item.settle_action
+    ? html`<button
+        type="button"
+        class="op-btn worker-mini__settle"
+        data-bead-id=${item.id}
+        .settleAction=${item.settle_action}
+        ?disabled=${item.settle_action.pending}
+        title="남은 정리를 실행하지 않고 이 행을 완료로 옮깁니다. 워크트리와 브랜치는 남습니다."
+      >
+        완료로 내리기
+      </button>`
+    : '';
   // [취소] takes [머지]'s place while the row waits its turn (UI-5v7d §4). It
   // is drawn quiet like [폐기]: giving up a place in line is cheap and
   // reversible (re-click 머지), so it must not compete with the action button.
@@ -4880,11 +4916,12 @@ export function miniRow(item, options = {}) {
     item.exec_chips &&
     (item.exec_chips.orchestration || item.exec_chips.worker)
   );
-  const exec_chips_el = has_exec_chips
-    ? execChipsTemplate(item.exec_chips, {
-        pin: item.exec_chips_pinned === true
-      })
-    : '';
+  const exec_chips_el =
+    has_exec_chips || item.difficulty?.source
+      ? html`${assignmentChip(item)}${execChipsTemplate(item.exec_chips, {
+          pin: item.exec_chips_pinned === true
+        })}`
+      : '';
   // The `세션` exec chip leads slot 5b on waiting, PR-wait and done rows
   // alike (UI-lbm5 §4.6). Slot 5a coordinates and 5b execution facts each fail
   // quiet (UI-us7l); `복잡`·`frontend`·`backend` left 5b for slot 1 (UI-refs).
@@ -4920,7 +4957,7 @@ export function miniRow(item, options = {}) {
       : '';
   const run_el =
     session_chip_el ||
-    has_exec_chips ||
+    exec_chips_el ||
     receipt_badge_el ||
     usage_el ||
     log_path_el
@@ -4960,6 +4997,7 @@ export function miniRow(item, options = {}) {
     external_foot_el ||
     merge_step_el ||
     item.failure_skip ||
+    item.settle_action ||
     item.merge_action ||
     item.cancel_action ||
     item.shelve_action ||
@@ -5045,7 +5083,9 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${resourceProgress(item.resource)}${exclusionProgress(
+          ${cpuWaitProgress(item.cpu_wait)}${resourceProgress(
+            item.resource
+          )}${exclusionProgress(
             item.deploy_card,
             merging?.deploy_detail,
             item.deploy_actions
@@ -5075,7 +5115,7 @@ export function miniRow(item, options = {}) {
                     'external'
                   )}${external_foot_el}${session_before(
                     'merge'
-                  )}${merge_el}${skip_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}</span
+                  )}${merge_el}${skip_el}${settle_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}</span
                 >
                 ${discardReceiptTemplate(item)}
               </div>`
@@ -6032,9 +6072,9 @@ export function candidateCard(item, place_menu = null, options = {}) {
             : ''}
         </div>`
       : ''}
-    ${has_exec_chips
+    ${has_exec_chips || item.difficulty?.source
       ? html`<div class="worker-chips worker-chips--run">
-          ${execChipsTemplate(item.exec_chips)}
+          ${assignmentChip(item)}${execChipsTemplate(item.exec_chips)}
         </div>`
       : ''}
     ${resourceUsage(item.resource, item.id)}${is_deferred

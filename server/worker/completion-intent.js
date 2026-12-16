@@ -45,6 +45,11 @@ import {
   writeGithubHold
 } from './merge-queue.js';
 import {
+  hasCurrentVerification,
+  originalRepair,
+  resolverHistory
+} from './pr-resolution.js';
+import {
   AUTO_REVERIFY_CANCELLED,
   COMPLETION_AUTO_RESOLUTION_PHASE,
   COMPLETION_RETRY_MAX,
@@ -2084,15 +2089,17 @@ export function createCompletionActionDriver(deps) {
         a.bead_id === id && a.conflict_resolution && a.status === 'retry_wait'
     );
     const [attempt] = pending;
+    const trace = attempt && resolverHistory(queue, attempt);
     if (
       pending.length !== 1 ||
+      !trace ||
       !conflictRetryValid(queue, attempt) ||
       !attempt.retry ||
       attempts.some(
         (a) =>
           (a.bead_id === root || a.bead_id === id) &&
           (a.status === 'running' ||
-            a.status === 'paused' ||
+            (a.status === 'paused' && !trace.seen.has(a.attempt_id)) ||
             hubWindowPending(a))
       ) ||
       attempt.repo !== (deps.repo || workspace) ||
@@ -2114,14 +2121,25 @@ export function createCompletionActionDriver(deps) {
       queue,
       entry || { resolution: { attempt_id: origin, subject_bead_id: id } }
     );
-    const head = wait?.dispatch_head_sha || intent?.subject.head_sha;
     const url = intent?.subject.pr_url || attempt.pr_url;
     const head_ref = wait?.head_ref || branchForBead(id);
+    const request =
+      url && trace.first.verify_repair
+        ? originalRepair(queue, trace.first, url, head_ref)
+        : null;
+    const bound_head = wait?.dispatch_head_sha || intent?.subject.head_sha;
+    const head = request?.head_sha || bound_head;
+    const subject_head = intent?.subject.head_sha;
     const op = intent?.active_op;
     const failure = op?.failure_key;
     const terminal = intent?.terminal_reason;
     if (
       lineage.state !== 'retry' ||
+      (trace.first.verify_repair &&
+        (!request ||
+          !intent ||
+          (!trace.first.pr_url && head_ref !== branchForBead(id)))) ||
+      queue.attempt_failure_resumes?.[id]?.reservation ||
       lineage.leaf.attempt_id !== attempt.attempt_id ||
       !url ||
       queue.verify_repairs[url]?.reservation ||
@@ -2132,15 +2150,17 @@ export function createCompletionActionDriver(deps) {
         attempt.conflict_queue_bead_id !== root) ||
       (wait && wait.base_ref !== attempt.target_base) ||
       (intent &&
-        (intent.subject.head_sha !== head ||
-          (intent.hold && intent.hold.head_sha !== head))) ||
+        ((subject_head !== head && subject_head !== bound_head) ||
+          (intent.hold &&
+            intent.hold.head_sha !== head &&
+            intent.hold.head_sha !== subject_head))) ||
       (op &&
         (op.kind !== 'merge_subject' ||
           op.status !== 'prepared' ||
           op.attempt_id !== null ||
           failure?.stage !== 'merge_subject' ||
           failure.reason !== 'merge_ready' ||
-          failure.subject_sha !== head ||
+          failure.subject_sha !== subject_head ||
           failure.base_sha !== intent.subject.base_sha ||
           op.op_id !== operationIdentity(root, 'merge_subject', failure))) ||
       (legacy &&
@@ -2159,10 +2179,12 @@ export function createCompletionActionDriver(deps) {
     }
     try {
       const pr = await deps.prActions.observeConflict?.(id, url, head);
+      const merged =
+        pr?.state === 'MERGED' && /^[0-9a-f]{40}$/i.test(pr.merge_sha);
       if (
         !pr ||
         !pr.url ||
-        pr.state !== 'OPEN' ||
+        (pr.state !== 'OPEN' && !merged) ||
         !pr.head_ref ||
         !pr.base_ref ||
         !/^[0-9a-f]{40}$/i.test(pr.head_sha) ||
@@ -2175,6 +2197,7 @@ export function createCompletionActionDriver(deps) {
       }
       if (
         pr.url !== url ||
+        (request && bound_head !== head && bound_head !== pr.head_sha) ||
         pr.head_ref !== head_ref ||
         pr.base_ref !== attempt.target_base
       ) {
@@ -2188,12 +2211,17 @@ export function createCompletionActionDriver(deps) {
       }
       const dirty =
         pr.mergeable === 'CONFLICTING' || pr.merge_state_status === 'DIRTY';
-      if (!dirty && pr.mergeable !== 'MERGEABLE') {
+      if (!merged && !dirty && pr.mergeable !== 'MERGEABLE') {
         return 'wait';
       }
       // A base-only change or a partial conflict fix belongs to the same
       // bounded retry. A dropped row has no such authority.
-      if (same_head || dirty) {
+      if (
+        !merged &&
+        (dirty ||
+          (same_head &&
+            (!request || !hasCurrentVerification(queue, request, id, pr))))
+      ) {
         return legacy ? 'wait' : 'retry';
       }
       const subject = {
@@ -2212,6 +2240,7 @@ export function createCompletionActionDriver(deps) {
         expected_revision: queue.revision,
         root,
         attempt_id: attempt.attempt_id,
+        ...(request && { request }),
         subject,
         manual_op:
           manual && intent
@@ -3734,6 +3763,7 @@ export function createCompletionActionDriver(deps) {
       if (refusal === null) {
         const reserved = deps.store.reserveVerifyRepair(deps.workspace, {
           pr_url,
+          repo: deps.repo ?? deps.workspace,
           bead_id: root_bead_id,
           attempt_id: `${root_bead_id}-verify-${randomUUID()}`,
           head_sha: plain.head_sha,
@@ -3779,7 +3809,12 @@ export function createCompletionActionDriver(deps) {
     if (current?.reservation?.attempt_id !== reservation.attempt_id) {
       return;
     }
-    const reason = refusal === null ? '수정 없음' : `띄우지 못함: ${refusal}`;
+    const reason =
+      refusal === null
+        ? '수정 없음 · 정식 검증 대기'
+        : reservation.launched
+          ? refusal
+          : `띄우지 못함: ${refusal}`;
     writeHold(
       repair.bead_id,
       {

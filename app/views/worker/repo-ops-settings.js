@@ -74,7 +74,28 @@ const WAIT_REASONS = {
   group_exit_unconfirmed: '프로세스 종료 미확인'
 };
 
+/**
+ * What each refusal of a running 취소 means, in the vocabulary the server
+ * sends (UI-v474). An unknown reason travels through raw.
+ *
+ * @type {Record<string, string>}
+ */
+const CANCEL_REFUSALS = {
+  repo_operation_cancel_unconfirmed: '취소 확인이 없음',
+  repo_operation_missing: '작업 기록 없음',
+  repo_operation_cancel_stale: '다른 실행으로 바뀜 · 최신 상태를 확인해 주세요',
+  repo_operation_not_running: '아직 실행 전',
+  repo_operation_finished: '이미 끝남',
+  repo_operation_finishing: '이미 끝나는 중 · 결과대로 기록됩니다',
+  repo_operation_held: '결과 확인 보류 중',
+  repo_operation_cancel_unsupported:
+    '이 실행은 취소를 지원하지 않음 (이전 버전에서 시작됨)',
+  repo_operation_cancel_failed: '서버 오류',
+  no_attachment: 'Worker가 연결되지 않음'
+};
+
 /** @typedef {{repo_id:string,request_id:string,placement?:'front'|'normal'}} ManualClick */
+/** @typedef {{repo_id:string,operation_id:string,attempt_id:string,started_at:number,pid:number}} CancelTarget */
 /** @type {Record<string,string>} */
 const RUN_STATES = {
   queued: '접수 · 대기 중',
@@ -712,6 +733,224 @@ export function createRepoOpsSettings(options) {
       });
   }
 
+  /** @type {CancelTarget|null} */
+  let cancel_draft = null;
+  /** @type {Set<string>} */
+  const cancelling = new Set();
+
+  /**
+   * The invocation a running row's 취소 aims at; `null` when the card does not
+   * name it, so the button is not drawn for a request the server cannot check.
+   *
+   * @param {ReturnType<typeof laneRows>[number]} row
+   * @returns {CancelTarget|null}
+   */
+  function cancelTarget(row) {
+    const op = row.op;
+    if (
+      !row.running ||
+      !op ||
+      op.execution_hold ||
+      typeof op.attempt_id !== 'string' ||
+      !op.attempt_id ||
+      !Number.isFinite(op.run_started_at) ||
+      !Number.isInteger(op.run_pid)
+    ) {
+      return null;
+    }
+    return {
+      repo_id: row.repo_id,
+      operation_id: op.operation_id,
+      attempt_id: op.attempt_id,
+      started_at: op.run_started_at,
+      pid: op.run_pid
+    };
+  }
+
+  /**
+   * @param {CancelTarget|null} left
+   * @param {CancelTarget|null} right
+   */
+  function sameTarget(left, right) {
+    return (
+      !!left &&
+      !!right &&
+      left.repo_id === right.repo_id &&
+      left.operation_id === right.operation_id &&
+      left.attempt_id === right.attempt_id &&
+      left.started_at === right.started_at &&
+      left.pid === right.pid
+    );
+  }
+
+  /**
+   * Send one confirmed 취소. `ok` only means the stop was requested: the row
+   * keeps running until the server confirms the run ended.
+   *
+   * @param {CancelTarget} target
+   */
+  async function cancelRunning(target) {
+    const { repo_id, operation_id } = target;
+    if (
+      !transport ||
+      repo_id !== currentRepoId() ||
+      cancelling.has(operation_id)
+    ) {
+      return;
+    }
+    cancelling.add(operation_id);
+    doRender();
+    /** @type {any} */
+    let res = null;
+    let lost = false;
+    try {
+      res = await transport('worker-repo-operation-cancel-running', {
+        ...target,
+        confirmed: true
+      });
+    } catch (error) {
+      lost = lostReply(error);
+      res = lost
+        ? null
+        : { ok: false, reason: /** @type {any} */ (error)?.code || '' };
+    } finally {
+      cancelling.delete(operation_id);
+    }
+    if (repo_id !== currentRepoId()) {
+      doRender();
+      return;
+    }
+    if (res?.queue && res.queue.revision >= currentRevision()) {
+      adopt(res);
+    }
+    if (res?.ok === true) {
+      showToast(
+        res.already_requested
+          ? '이미 취소를 요청했습니다 · 종료 확인을 기다립니다'
+          : '취소를 요청했습니다 · 종료가 확인되면 취소로 기록합니다',
+        'success'
+      );
+    } else if (res?.ok === false) {
+      const reason = typeof res.reason === 'string' ? res.reason : '';
+      showToast(
+        '취소하지 못했습니다 — ' +
+          (Object.hasOwn(CANCEL_REFUSALS, reason)
+            ? CANCEL_REFUSALS[reason]
+            : reason || '응답 없음'),
+        'error'
+      );
+    } else {
+      showToast(
+        '취소 요청 결과를 확인하지 못했습니다 · 작업 상태를 확인해 주세요',
+        'error'
+      );
+    }
+    doRender();
+  }
+
+  /**
+   * The 취소 control of a running row: the button, its one confirmation that
+   * names the target and impact, or the progress once requested.
+   *
+   * @param {ReturnType<typeof laneRows>[number]} row
+   * @param {string} subject
+   * @param {string|undefined} target_sha
+   */
+  function cancelControl(row, subject, target_sha) {
+    const target = cancelTarget(row);
+    if (!target || !transport) {
+      return { button: '', confirm: '' };
+    }
+    if (row.op.cancel_requested_at) {
+      return {
+        button: html`<span data-seam="repo-ops-cancel-running-progress"
+          >취소 중 · 종료 확인 대기</span
+        >`,
+        confirm: ''
+      };
+    }
+    if (cancelling.has(target.operation_id)) {
+      return {
+        button: html`<button
+          type="button"
+          class="op-btn op-btn--danger"
+          data-seam="repo-ops-cancel-running"
+          disabled
+        >
+          취소 요청 중
+        </button>`,
+        confirm: ''
+      };
+    }
+    const label = row.op.kind === 'deploy' ? '배포' : '검증';
+    if (sameTarget(cancel_draft, target)) {
+      const impact = [
+        label,
+        subject,
+        target_sha ? target_sha.slice(0, 8) : '',
+        '실행을 멈춥니다. 종료가 확인된 뒤 취소로 기록하고 자동 재시도하지 않습니다.',
+        row.op.kind === 'deploy'
+          ? '이미 반영된 변경은 남을 수 있어 종료 후 배포 결과 확인이 필요합니다.'
+          : ''
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return {
+        button: '',
+        confirm: html`<div
+          class="worker-repo-ops__vd-line ui-notice--warn"
+          role="group"
+          aria-label="실행 취소 확인"
+          data-seam="repo-ops-cancel-running-confirmation"
+        >
+          <span>${impact}</span>
+          <button
+            type="button"
+            class="op-btn op-btn--danger"
+            data-seam="repo-ops-cancel-running-confirm"
+            @click=${() => {
+              if (!sameTarget(cancel_draft, target)) {
+                return;
+              }
+              cancel_draft = null;
+              void cancelRunning(target);
+            }}
+          >
+            ${label} 취소
+          </button>
+          <button
+            type="button"
+            class="op-btn"
+            data-seam="repo-ops-cancel-running-withdraw"
+            @click=${() => {
+              cancel_draft = null;
+              doRender();
+            }}
+          >
+            되돌리기
+          </button>
+        </div>`
+      };
+    }
+    return {
+      button: html`<button
+        type="button"
+        class="op-btn op-btn--danger"
+        data-seam="repo-ops-cancel-running"
+        title="실행 중인 ${label} 작업을 멈춥니다"
+        @click=${() => {
+          if (target.repo_id === currentRepoId()) {
+            cancel_draft = target;
+            doRender();
+          }
+        }}
+      >
+        취소
+      </button>`,
+      confirm: ''
+    };
+  }
+
   /** @param {ReturnType<typeof laneRows>[number]} row */
   function operationRow(row) {
     const { op, request, state, position, reason, held } = row;
@@ -732,12 +971,15 @@ export function createRepoOpsSettings(options) {
         : RUN_STATES[state] || '결과 미확인';
     const detail =
       op?.execution_hold === 'deployment_unconfirmed'
-        ? deployHoldLabel(op)
+        ? op.hold_reason?.startsWith('cancelled:')
+          ? '취소로 멈춤 · 배포 결과 확인 필요'
+          : deployHoldLabel(op)
         : pressure
           ? pressureText(pressure)
           : reason
             ? WAIT_REASONS[reason] || RUN_REFUSALS[reason] || reason
             : '';
+    const cancel = cancelControl(row, subject, target);
     return html`<div
       data-operation-id=${row.operation_id}
       class=${held || state === 'failed' ? 'ui-notice--warn' : ''}
@@ -768,8 +1010,9 @@ export function createRepoOpsSettings(options) {
               ? '대상 확정 전'
               : '대상 미확정'}</code
         >
-        ${manual ? resolveButton(op) : ''}
+        ${manual ? resolveButton(op) : ''} ${cancel.button}
       </div>
+      ${cancel.confirm}
       ${detail
         ? html`<div class="worker-repo-ops__reason">${detail}</div>`
         : ''}

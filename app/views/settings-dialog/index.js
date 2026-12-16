@@ -394,6 +394,12 @@ export function createSettingsDialog(mount_element, options) {
   function globalRunnerCatalog() {
     return globalRunnerQueue()?.runner_catalog ?? null;
   }
+  function difficultySupported() {
+    return (
+      options.queueStore?.get()?.difficulty_supported === true ||
+      monitorRows().some((row) => row.difficulty_supported === true)
+    );
+  }
 
   /**
    * The `실행`·`계정` pane for the single target. The connected workspace binds
@@ -413,6 +419,8 @@ export function createSettingsDialog(mount_element, options) {
     }
     execution_pane = createExecutionPane(pane_host, {
       executionSubtab: execution_subtab,
+      difficultySupported,
+      openPresets: () => selectTab('presets'),
       onExecutionSubtabChange: (tab) => {
         execution_subtab = tab;
       },
@@ -500,6 +508,8 @@ export function createSettingsDialog(mount_element, options) {
     if (!bulk_pane) {
       bulk_pane = createBulkPane(bulk_host, {
         executionSubtab: execution_subtab,
+        difficultySupported,
+        openPresets: () => selectTab('presets'),
         onExecutionSubtabChange: (tab) => {
           execution_subtab = tab;
         },

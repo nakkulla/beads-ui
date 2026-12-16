@@ -65,6 +65,7 @@ import {
   createBulkWorkerForm
 } from './bulk-worker-form.js';
 import { createCodexCreditControls } from './codex-credit-controls.js';
+import { createPolicyEditor } from './difficulty.js';
 import {
   SESSION_REVIEW_NOTICE,
   executionSubtabs
@@ -153,6 +154,8 @@ const ACCOUNT_FIELDS = [
  * @typedef {Object} BulkPaneOptions
  * @property {(type: any, payload?: unknown) => Promise<any>} transport
  * @property {import('./execution-subtabs.js').ExecutionSubtab} [executionSubtab]
+ * @property {()=>void} [openPresets]
+ * @property {()=>boolean} [difficultySupported]
  * @property {(tab: import('./execution-subtabs.js').ExecutionSubtab) => void} [onExecutionSubtabChange]
  * @property {() => Array<Record<string, any>>} rows - The monitor pipeline
  * store's `workspaces_state`.
@@ -205,6 +208,11 @@ export function createBulkPane(host, options) {
   let section = 'execution';
   /** @type {import('./execution-subtabs.js').ExecutionSubtab} */
   let execution_subtab = options.executionSubtab || 'worker';
+  const policy_editor = createPolicyEditor(
+    options.transport,
+    doRender,
+    options.openPresets
+  );
   let destroyed = false;
 
   /** Mutation response queues per repo (newer than the aggregate rows). */
@@ -1813,41 +1821,47 @@ export function createBulkPane(host, options) {
    * @returns {TemplateResult}
    */
   function executionTemplate() {
-    return html`${executionSubtabs(execution_subtab, (tab) => {
-      execution_subtab = tab;
-      options.onExecutionSubtabChange?.(tab);
-      doRender();
-    })}
-    ${execution_subtab === 'worker'
-      ? html`<section class="settings-dialog__block" data-bulk-block="worker">
-          <div class="settings-dialog__block-title">워커</div>
-          ${profileTemplate('worker')}
-        </section> `
-      : execution_subtab === 'quick_fix'
-        ? html`<section
-            class="settings-dialog__block"
-            data-bulk-block="quick_fix"
-          >
-            <div class="settings-dialog__block-title">quick fix</div>
-            ${profileTemplate('quick_fix')}
-          </section>`
-        : html`<section
-            class="settings-dialog__block"
-            data-bulk-block="session_review"
-          >
-            <p class="settings-dialog__hint">${SESSION_REVIEW_NOTICE}</p>
-            ${session_review_form.template(running !== null)}
-            <div class="settings-dialog__bulk-hd settings-dialog__bulk-foot">
-              <span class="settings-dialog__bulk-count" data-bulk-count
-                >${`변경한 항목 ${Object.keys(session_review_form.kvValues()).length}개 · 저장소 ${selectedRows().length}곳`}</span
-              >
-              ${applyButtonTemplate(
-                'session_review',
-                presetPlan('session_review')
-              )}
-            </div>
-            ${resultsTemplate('session_review')}
-          </section>`}`;
+    return html`${executionSubtabs(
+      execution_subtab,
+      (tab) => {
+        execution_subtab = tab;
+        options.onExecutionSubtabChange?.(tab);
+        doRender();
+      },
+      options.difficultySupported?.()
+    )}
+    ${execution_subtab === 'difficulty'
+      ? policy_editor.template(selectedRows().map((row) => row.root_dir))
+      : execution_subtab === 'worker'
+        ? html`<section class="settings-dialog__block" data-bulk-block="worker">
+            <div class="settings-dialog__block-title">워커</div>
+            ${profileTemplate('worker')}
+          </section> `
+        : execution_subtab === 'quick_fix'
+          ? html`<section
+              class="settings-dialog__block"
+              data-bulk-block="quick_fix"
+            >
+              <div class="settings-dialog__block-title">quick fix</div>
+              ${profileTemplate('quick_fix')}
+            </section>`
+          : html`<section
+              class="settings-dialog__block"
+              data-bulk-block="session_review"
+            >
+              <p class="settings-dialog__hint">${SESSION_REVIEW_NOTICE}</p>
+              ${session_review_form.template(running !== null)}
+              <div class="settings-dialog__bulk-hd settings-dialog__bulk-foot">
+                <span class="settings-dialog__bulk-count" data-bulk-count
+                  >${`변경한 항목 ${Object.keys(session_review_form.kvValues()).length}개 · 저장소 ${selectedRows().length}곳`}</span
+                >
+                ${applyButtonTemplate(
+                  'session_review',
+                  presetPlan('session_review')
+                )}
+              </div>
+              ${resultsTemplate('session_review')}
+            </section>`}`;
   }
 
   /** @returns {TemplateResult} */
@@ -1885,6 +1899,7 @@ export function createBulkPane(host, options) {
   return {
     hasDraft: () =>
       !!(
+        policy_editor.hasDraft() ||
         running ||
         Object.values(preset_name_draft).some(Boolean) ||
         (edited.size && !results.account) ||

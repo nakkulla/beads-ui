@@ -83,6 +83,7 @@ import {
   createCompletionIntentCoordinator
 } from './completion-intent.js';
 import { exclusionHistory } from './deploy-exclusion.js';
+import { difficultyBead } from './difficulty.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
@@ -111,6 +112,7 @@ import {
 } from './notify.js';
 import { createPrActions } from './pr-actions.js';
 import { createPrPoller, resolvePrRef } from './pr-poller.js';
+import { resolutionStatus } from './pr-resolution.js';
 import { createProcessController } from './process-controller.js';
 import { checkProtectedPaths } from './protected-paths.js';
 import { createProviderHealth } from './provider-health.js';
@@ -772,6 +774,7 @@ export function createLiveBd(config) {
       return {
         bead_id,
         ready,
+        difficulty_input: difficultyBead(issue).difficulty_input,
         ...(include_issue || sharedMarked(md)
           ? { placement_issue: issue }
           : {}),
@@ -1204,6 +1207,10 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             tip,
             root
           } = checked;
+          snap.difficulty_input = difficultyBead(
+            snap.placement_issue,
+            revision
+          ).difficulty_input;
           shared = {
             group,
             index,
@@ -1768,8 +1775,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       completionActionDriver?.recoverConflict?.(root) ??
       Promise.resolve('wait'),
     verifyRepair: {
-      readPr: (bead_id, pr_url) =>
-        prActions?.readVerifyRepairPr(bead_id, pr_url) ??
+      readPr: (bead_id, pr_url, head) =>
+        prActions?.readRepairTarget(bead_id, pr_url, head) ??
         Promise.resolve({ pr: null, reason: 'pr_observation_unavailable' }),
       hold: (pr_url, repair, reason) =>
         completionActionDriver?.holdVerifyRepair(pr_url, repair, reason)
@@ -4612,6 +4619,27 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   if (input.expected_revision !== at_click.revision) {
     return { ok: false, conflict: true, queue: at_click };
   }
+  const status = resolutionStatus(key, at_click, input.bead_id);
+  if (status) {
+    if (!status.allowed || input.skip_failure) {
+      return {
+        ok: false,
+        conflict: false,
+        reason: 'resolution_owner_busy',
+        queue: at_click
+      };
+    }
+    const result = await att.scheduler.retryNow(
+      key,
+      input.bead_id,
+      input.expected_revision
+    );
+    return {
+      ...result,
+      conflict: result.reason === 'continuation_source_stale',
+      queue: store.snapshot(key)
+    };
+  }
   /** @type {any} */
   let probe = null;
   try {
@@ -4905,6 +4933,22 @@ export async function discardWorkerPr(workspace_root, bead_id) {
     return { ok: false, reason: 'no_attachment' };
   }
   return att.prActions.discard(bead_id);
+}
+
+/**
+ * End one merged `pr_wait` row whose cleanup stopped, on a person's
+ * confirmation (UI-sdcc). Missing attachment wiring fails closed.
+ *
+ * @param {string} workspace_root
+ * @param {string} bead_id
+ * @returns {Promise<{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }>}
+ */
+export async function settleWorkerPrWait(workspace_root, bead_id) {
+  const att = ATTACHMENTS.get(keyFor(workspace_root));
+  if (!att || typeof att.prActions?.settleMerged !== 'function') {
+    return { ok: false, reason: 'no_attachment' };
+  }
+  return att.prActions.settleMerged(bead_id);
 }
 
 /**

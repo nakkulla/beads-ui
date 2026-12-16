@@ -142,15 +142,44 @@ describe('sendPlacement', () => {
     ]);
   });
 
-  test('sends nothing more when the place changed after a conflict', async () => {
+  test('resends to the recomputed place when the place changed after a conflict', async () => {
     const moved_queue = {
       revision: 9,
-      places: { 'C-1': placed('C-1', { before: 'S-9' }) }
+      places: { 'C-1': placed('C-1', { lane: 's2', index: 3, before: 'S-9' }) }
     };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({
+        applied: false,
+        conflict: true,
+        queue: moved_queue
+      })
+      .mockResolvedValueOnce({ applied: true, conflict: false, queue: {} });
+
+    const result = await sendPlacement({
+      transport,
+      root_dir: '',
+      placement: placed('C-1'),
+      revision: 4,
+      recompute: planFromQueue,
+      adopt: () => {}
+    });
+
+    expect(result).toMatchObject({
+      status: 'applied',
+      placement: { lane: 's2', before: 'S-9' }
+    });
+    expect(transport.mock.calls[1]).toEqual([
+      'worker-queue-place',
+      { bead_id: 'C-1', lane: 's2', index: 3, expected_revision: 9 }
+    ]);
+  });
+
+  test('stops as moved when the candidate has no place after a conflict', async () => {
     const transport = vi.fn().mockResolvedValue({
       applied: false,
       conflict: true,
-      queue: moved_queue
+      queue: { revision: 9, places: {} }
     });
 
     const result = await sendPlacement({
@@ -163,10 +192,7 @@ describe('sendPlacement', () => {
     });
 
     expect(transport).toHaveBeenCalledTimes(1);
-    expect(result).toMatchObject({
-      status: 'moved',
-      placement: { before: 'S-9' }
-    });
+    expect(result).toMatchObject({ status: 'moved', placement: null });
   });
 
   test('stops as contended after five retries leave the place unchanged', async () => {
@@ -306,13 +332,15 @@ describe('sendPlacementBatch', () => {
     ]);
   });
 
-  test('stops before a row whose recomputed place differs from the table', async () => {
+  test('sends a row to its recomputed place and reports it as relocated', async () => {
     const first = placed('C-1', { before: null, index: 0 });
     const second = placed('C-2', { before: 'C-1', index: 1, bundle: 1 });
     const start = { revision: 3, places: { 'C-1': first, 'C-2': second } };
     const after_first = {
       revision: 4,
-      places: { 'C-2': placed('C-2', { before: 'X-1', bundle: 1 }) }
+      places: {
+        'C-2': placed('C-2', { lane: 's2', index: 4, before: 'X-1', bundle: 1 })
+      }
     };
     const transport = vi.fn().mockResolvedValue({
       applied: true,
@@ -330,9 +358,100 @@ describe('sendPlacementBatch', () => {
       snapshot: () => ({})
     });
 
-    expect(transport).toHaveBeenCalledTimes(1);
-    expect(result.placed).toEqual(['C-1']);
-    expect(result.stopped).toMatchObject({ id: 'C-2', cause: 'moved' });
+    expect(result).toEqual({
+      placed: ['C-1', 'C-2'],
+      relocated: [{ id: 'C-2', lane: 's2' }],
+      stopped: null
+    });
+    expect(transport.mock.calls[1][1]).toMatchObject({
+      bead_id: 'C-2',
+      lane: 's2',
+      index: 4,
+      expected_revision: 4
+    });
+  });
+
+  test('sends a saved-strategy preview with the latest queue revision and resends after a conflict', async () => {
+    const shown_row = placed('C-1', { lane: 's1', index: 0, before: null });
+    const latest = {
+      revision: 12,
+      placement_strategy: 'aggressive',
+      places: { 'C-1': shown_row }
+    };
+    const raced = {
+      revision: 13,
+      placement_strategy: 'aggressive',
+      places: { 'C-1': placed('C-1', { lane: 's2', index: 0, before: null }) }
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({ applied: false, conflict: true, queue: raced })
+      .mockResolvedValueOnce({ applied: true, conflict: false, queue: raced });
+    /** @type {any} */
+    const preview_plan = {
+      ...planFromQueue({ ...latest, revision: 10 }),
+      placement_strategy: 'aggressive',
+      saved_strategy: 'aggressive'
+    };
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '/repo',
+      shown: [shown_row],
+      queue: latest,
+      preview_plan,
+      recompute: planFromQueue,
+      validate_preview: true,
+      adopt: () => {},
+      snapshot: () => raced
+    });
+
+    expect(result).toEqual({
+      placed: ['C-1'],
+      relocated: [{ id: 'C-1', lane: 's2' }],
+      stopped: null
+    });
+    expect(
+      transport.mock.calls.map((call) => [
+        call[1].lane,
+        call[1].expected_revision,
+        call[1].append_preview.placement_strategy
+      ])
+    ).toEqual([
+      ['s1', 12, 'aggressive'],
+      ['s2', 13, 'aggressive']
+    ]);
+  });
+
+  test('stops before sending when another screen changed the saved strategy', async () => {
+    const shown_row = placed('C-1', { lane: 's1', index: 0, before: null });
+    const latest = {
+      revision: 12,
+      placement_strategy: 'conservative',
+      places: { 'C-1': shown_row }
+    };
+    const transport = vi.fn();
+    /** @type {any} */
+    const preview_plan = {
+      ...planFromQueue(latest),
+      placement_strategy: 'aggressive',
+      saved_strategy: 'aggressive'
+    };
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '/repo',
+      shown: [shown_row],
+      queue: latest,
+      preview_plan,
+      recompute: planFromQueue,
+      validate_preview: true,
+      adopt: () => {},
+      snapshot: () => latest
+    });
+
+    expect(transport).not.toHaveBeenCalled();
+    expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'moved' });
   });
 
   test('stops on a refusal and keeps the count of what went in', async () => {
@@ -358,9 +477,217 @@ describe('sendPlacementBatch', () => {
     expect(result.placed).toEqual([]);
     expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'refused' });
   });
+
+  test('sends the head of the recomputed apply order when the order changed', async () => {
+    const first = placed('C-1', { before: null, index: 0 });
+    const second = placed('C-2', { before: 'C-1', index: 1, bundle: 1 });
+    const third = placed('C-3', { before: 'C-2', index: 2, bundle: 2 });
+    const start = {
+      revision: 3,
+      places: { 'C-1': first, 'C-2': second, 'C-3': third }
+    };
+    const reordered = {
+      revision: 4,
+      places: {
+        'C-3': placed('C-3', { before: 'C-1', index: 1 }),
+        'C-2': placed('C-2', { before: 'C-3', index: 2, bundle: 1 })
+      }
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValue({ applied: true, conflict: false, queue: reordered });
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '',
+      shown: [first, second, third],
+      queue: start,
+      recompute: planFromQueue,
+      adopt: () => {},
+      snapshot: () => reordered
+    });
+
+    expect(transport.mock.calls.map((call) => call[1].bead_id)).toEqual([
+      'C-1',
+      'C-3',
+      'C-2'
+    ]);
+    expect(result.placed).toEqual(['C-1', 'C-3', 'C-2']);
+  });
+
+  test('sends only the candidates the recomputed plan chose as the preview', async () => {
+    const first = placed('C-1', { before: null, index: 0 });
+    const second = placed('C-2', { before: 'C-1', index: 1, bundle: 1 });
+    const start = { revision: 3, places: { 'C-1': first } };
+    const transport = vi.fn().mockResolvedValue({
+      applied: true,
+      conflict: false,
+      queue: { revision: 4, places: {} }
+    });
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '',
+      shown: [first, second],
+      queue: start,
+      recompute: (queue, chosen) => ({
+        ...planFromQueue(queue),
+        selected: chosen.filter((id) => id !== 'C-2'),
+        display_order: ['C-1', 'C-2']
+      }),
+      validate_preview: true,
+      adopt: () => {},
+      snapshot: () => ({})
+    });
+
+    expect(transport.mock.calls[0][1].append_preview.chosen).toEqual(['C-1']);
+    expect(result).toMatchObject({
+      placed: ['C-1'],
+      stopped: { id: 'C-2', cause: 'moved' }
+    });
+  });
+
+  test('stops an automatic single apply whose recomputed place needs a partner move', async () => {
+    const shown_row = placed('C-1', { before: null, index: 0 });
+    const with_move = placed('C-1', {
+      bundle_steps: [
+        { ...shown_row.bundle_steps[0], kind: 'move', id: 'P-1' },
+        shown_row.bundle_steps[0]
+      ]
+    });
+    const transport = vi.fn().mockResolvedValue({
+      applied: false,
+      conflict: true,
+      queue: { revision: 4, places: { 'C-1': with_move } }
+    });
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '',
+      shown: [shown_row],
+      queue: { revision: 3, places: { 'C-1': shown_row } },
+      recompute: planFromQueue,
+      policy: 'automatic',
+      adopt: () => {},
+      snapshot: () => ({})
+    });
+
+    expect(transport).toHaveBeenCalledOnce();
+    expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'moved' });
+  });
+
+  test('sends an automatic apply whose shown place already moves a partner', async () => {
+    const lone = placed('C-1', { before: null, index: 0 });
+    const with_move = placed('C-1', {
+      bundle_steps: [
+        { ...lone.bundle_steps[0], kind: 'move', id: 'P-1' },
+        lone.bundle_steps[0]
+      ]
+    });
+    const transport = vi
+      .fn()
+      .mockResolvedValue({ applied: true, conflict: false, queue: {} });
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '',
+      shown: [with_move],
+      queue: { revision: 3, places: { 'C-1': with_move } },
+      recompute: planFromQueue,
+      policy: 'automatic',
+      adopt: () => {},
+      snapshot: () => ({})
+    });
+
+    expect(transport.mock.calls.map((call) => call[0])).toEqual([
+      'worker-queue-place-bundle'
+    ]);
+    expect(result.stopped).toBeNull();
+  });
+
+  test('reports only the bundle member whose own place changed', async () => {
+    const a_row = placed('A', { before: 'S-1', index: 1 });
+    const b_row = placed('B', { before: 'X-1', index: 4, bundle: 1 });
+    const joint_steps = [
+      { ...a_row.bundle_steps[0] },
+      { ...a_row.bundle_steps[0], id: 'B', before: 'A', index: 2 }
+    ];
+    const joint = {
+      A: placed('A', { before: 'S-1', bundle_steps: joint_steps }),
+      B: placed('B', { before: 'A', bundle_steps: joint_steps })
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValue({ applied: true, conflict: false, queue: {} });
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '',
+      shown: [a_row, b_row],
+      queue: { revision: 3, places: joint },
+      recompute: planFromQueue,
+      adopt: () => {},
+      snapshot: () => ({})
+    });
+
+    expect(result).toEqual({
+      placed: ['A', 'B'],
+      relocated: [{ id: 'B', lane: 's1' }],
+      stopped: null
+    });
+  });
 });
 
 describe('serial lane growth (UI-lsr4 §3.3)', () => {
+  test('stops as contended when lane growth and the place together reach six conflicts', async () => {
+    const shown = placed('C-1', { lane: 's3', before: null, index: 0 });
+    const raced = {
+      revision: 5,
+      configured_lane_count: 2,
+      lane_count: 3,
+      places: { 'C-1': shown }
+    };
+    const grown = {
+      revision: 8,
+      configured_lane_count: 3,
+      lane_count: 3,
+      places: { 'C-1': shown }
+    };
+    const transport = vi.fn(async (type) => {
+      const grows = transport.mock.calls.filter(
+        (call) => call[0] === 'worker-queue-set-serial-lane-count'
+      ).length;
+      if (type === 'worker-queue-set-serial-lane-count') {
+        return grows <= 3
+          ? { applied: false, conflict: true, queue: raced }
+          : { applied: true, conflict: false, queue: grown };
+      }
+      return { applied: false, conflict: true, queue: grown };
+    });
+
+    const result = await sendPlacement({
+      transport,
+      root_dir: '',
+      placement: shown,
+      revision: 3,
+      configured_lane_count: 2,
+      lane_count: 3,
+      recompute: planFromQueue,
+      adopt: () => {}
+    });
+
+    expect(result.status).toBe('contended');
+    expect(transport.mock.calls.map((call) => call[0])).toEqual([
+      'worker-queue-set-serial-lane-count',
+      'worker-queue-set-serial-lane-count',
+      'worker-queue-set-serial-lane-count',
+      'worker-queue-set-serial-lane-count',
+      'worker-queue-place',
+      'worker-queue-place',
+      'worker-queue-place'
+    ]);
+  });
+
   test('grows the serial lane count before the first place', async () => {
     const first = placed('C-1', { lane: 's3', before: null, index: 0 });
     const start = {
@@ -439,13 +766,13 @@ describe('serial lane growth (UI-lsr4 §3.3)', () => {
     ).toBe('직렬 레인을 늘리지 못했습니다');
   });
 
-  test('stops a single apply when the place moved after growing', async () => {
+  test('places at the place recomputed after growing', async () => {
     const shown = placed('C-1', { lane: 's3', before: null, index: 0 });
     const grown = {
       revision: 4,
       configured_lane_count: 3,
       lane_count: 3,
-      places: { 'C-1': placed('C-1', { lane: 's3', before: 'X-9' }) }
+      places: { 'C-1': placed('C-1', { lane: 's3', index: 2, before: 'X-9' }) }
     };
     const transport = vi
       .fn()
@@ -462,11 +789,11 @@ describe('serial lane growth (UI-lsr4 §3.3)', () => {
       adopt: () => {}
     });
 
-    expect(transport).toHaveBeenCalledTimes(1);
-    expect(result).toMatchObject({
-      status: 'moved',
-      placement: { before: 'X-9' }
-    });
+    expect(result.status).toBe('applied');
+    expect(transport.mock.calls[1]).toEqual([
+      'worker-queue-place',
+      { bead_id: 'C-1', lane: 's3', index: 2, expected_revision: 4 }
+    ]);
   });
 
   test('grows on the fifth retry when every conflict still needs the same place and count', async () => {
@@ -562,7 +889,7 @@ describe('serial lane growth (UI-lsr4 §3.3)', () => {
     ).toBe(true);
   });
 
-  test('stops as moved when a growth conflict changes the needed count', async () => {
+  test('grows to the recomputed count when a growth conflict changes the needed count', async () => {
     const shown = placed('C-1', { lane: 's3', before: null, index: 0 });
     const raced = {
       revision: 5,
@@ -570,9 +897,17 @@ describe('serial lane growth (UI-lsr4 §3.3)', () => {
       lane_count: 4,
       places: { 'C-1': shown }
     };
+    const grown = {
+      revision: 7,
+      configured_lane_count: 4,
+      lane_count: 4,
+      places: { 'C-1': shown }
+    };
     const transport = vi
       .fn()
-      .mockResolvedValue({ applied: false, conflict: true, queue: raced });
+      .mockResolvedValueOnce({ applied: false, conflict: true, queue: raced })
+      .mockResolvedValueOnce({ applied: true, conflict: false, queue: grown })
+      .mockResolvedValueOnce({ applied: true, conflict: false, queue: {} });
 
     const result = await sendPlacement({
       transport,
@@ -585,8 +920,18 @@ describe('serial lane growth (UI-lsr4 §3.3)', () => {
       adopt: () => {}
     });
 
-    expect(transport).toHaveBeenCalledTimes(1);
-    expect(result.status).toBe('moved');
+    expect(result.status).toBe('applied');
+    expect(
+      transport.mock.calls.map((call) => [
+        call[0],
+        call[1].count,
+        call[1].expected_revision
+      ])
+    ).toEqual([
+      ['worker-queue-set-serial-lane-count', 3, 3],
+      ['worker-queue-set-serial-lane-count', 4, 5],
+      ['worker-queue-place', undefined, 7]
+    ]);
   });
 });
 
@@ -1067,7 +1412,7 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
     });
   });
 
-  test('stops as moved without sending when the partner started before its bundle', async () => {
+  test('sends the recomputed bundle when the partner started before its bundle', async () => {
     const relations = Object.fromEntries([conflict('C-1', 'P-1')]);
     const recompute = recomputeWith(relations, ['C-1']);
     const start = startQueue(['C-1'], {
@@ -1078,20 +1423,49 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       revision: 2,
       attempts: Object.fromEntries([running('P-1')])
     };
-    const transport = vi.fn();
+    const shown = recompute(start, ['C-1']).order;
+    const transport = vi.fn(async (type, payload) =>
+      type === 'worker-queue-set-serial-lane-count'
+        ? {
+            applied: true,
+            conflict: false,
+            queue: {
+              ...started,
+              revision: 3,
+              serial_lane_count: payload.count,
+              serial_lanes: [
+                ...started.serial_lanes,
+                ...Array.from(
+                  { length: payload.count - started.serial_lanes.length },
+                  (_, at) => ({
+                    id: `s${started.serial_lanes.length + at + 1}`,
+                    entries: []
+                  })
+                )
+              ]
+            }
+          }
+        : { applied: true, conflict: false, queue: started }
+    );
 
     const result = await sendPlacementBatch({
       transport,
       root_dir: '',
-      shown: recompute(start, ['C-1']).order,
+      shown,
       queue: started,
       recompute,
       adopt: () => {},
       snapshot: () => started
     });
 
-    expect(transport).not.toHaveBeenCalled();
-    expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'moved' });
+    expect(result).toEqual({
+      placed: ['C-1'],
+      relocated: [
+        { id: 'C-1', lane: recompute(started, ['C-1']).by_id['C-1'].lane }
+      ],
+      stopped: null
+    });
+    expect(transport.mock.calls[0][1]).toMatchObject({ expected_revision: 2 });
   });
 
   test('stops on a refused bundle with the store reason and the bundles already in', async () => {
@@ -1413,7 +1787,7 @@ describe('[전체 적용] with preferences (UI-unf5 §3.8)', () => {
     });
   });
 
-  test('stops as moved when a reply snapshot carries a new preference that changes the plan', async () => {
+  test('lands the rest at recomputed places when a reply snapshot carries a new preference', async () => {
     const display_order = ['C-1', 'C-2', 'C-3'];
     const relations = Object.fromEntries([
       jev('C-1', 'C-2', 'independent'),
@@ -1449,9 +1823,9 @@ describe('[전체 적용] with preferences (UI-unf5 §3.8)', () => {
     });
 
     expect(shown.map((item) => item.id)).toEqual(['C-1', 'C-2', 'C-3']);
-    expect(result.placed).toEqual(['C-1']);
-    expect(result.stopped).toMatchObject({ id: 'C-2', cause: 'moved' });
-    expect(transport).toHaveBeenCalledOnce();
+    expect(result.placed).toEqual(['C-1', 'C-3', 'C-2']);
+    expect(result.stopped).toBeNull();
+    expect(result.relocated?.length).toBeGreaterThan(0);
   });
 });
 
