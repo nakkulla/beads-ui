@@ -11,6 +11,7 @@ scope:
   - server/worker/stale-work.js
   - server/worker/human-wait.js
   - server/worker/external-wait/session-resume.js
+  - AGENTS.md
   - app/views/worker/tile-resolve.js
   - app/views/worker/running-grid.js
   - app/views/worker/lane-model.js
@@ -68,9 +69,9 @@ Bead: `UI-qihr` · 2026-12-17
 - **표시**: 직접 세션 타일 슬롯 6 foot에 `[마무리]` 바로 뒤에 둔다. 조건은 `[마무리]`와 같고(claude·로컬), 아래 조건 2·3을 화면 재료로도 확인한다. 생존은 그리기 때 판정하지 않는다.
   - 결정 — 생존 판정은 클릭 때 한다 (대안: 서버가 주기적으로 생존을 투영해 닫힌 타일에만 버튼; 이유: 모든 직접 세션 타일을 계속 조회하는 비용이 들고, 넘김 직전 재판정은 어차피 필요하다).
 - **서버 op** `session-worker-handoff { root_dir, bead_id }`. 처음 쓰기 전에 아래를 모두 확인한다. 하나라도 실패하면 아무것도 쓰지 않고 이유를 돌려준다.
-  1. 진행 중인 인계 기록(§3.2)이 있으면 그 기록을 이어간다(아래 조건은 기록 시점에 이미 통과했다). 없으면 Bead가 `in_progress`인 직접 세션 타일이어야 한다(`[마무리]` 1단계와 같은 판정).
-  2. 이 Bead에 종단이 아닌 Worker attempt, 사람이 인수한 실패 attempt, 대기열 자리가 없다. 있으면 `prior_attempt_present`로 거절한다.
-  3. 최신 Bead 라벨에 `worker-ineligible`이 없다. spec_backed는 `impl_entry`를 다시 읽어 있어야 한다(`impl_entry_missing`). 대기열에 넣으면 Worker 입장은 `impl_entry`를 따로 요구하지 않으므로, 사람의 구현 승인을 이 op가 확인한다.
+  1. 끝나지 않은 인계 기록(§3.2)이 있으면 그 기록을 이어간다. 없으면 Bead가 `in_progress`인 직접 세션 타일이어야 한다(`[마무리]` 1단계와 같은 판정). 기록을 이어갈 때도 2~7을 클릭마다 다시 확인하고, 끝난 단계만 건너뛴다.
+  2. 이 Bead에 종단이 아닌 Worker attempt, 사람이 인수한 실패 attempt, 이 인계 기록에 연결되지 않은 대기열 자리가 없다. 있으면 `prior_attempt_present`로 거절한다.
+  3. 최신 Bead 라벨에 `worker-ineligible`이 없다. 이 클릭은 사람이 Bead를 대기열에 넣는 것과 같은 배치 권한이다. 승인 키를 새로 쓰지 않으며, spec_backed·quick_fix 모두 입장은 기존 Worker 입장 규칙이 판정한다.
   4. 같은 Bead에 진행 중인 사람 보류 요청이 없다. 같은 Bead 잠금 키(`beadDeferLockKey`)를 잡고 판정하며, 잡은 채로 처음 쓰기까지 간다.
   5. 세션이 이 저장소의 사람 세션이다(`[마무리]` 3단계 재사용).
   6. 세션이 닫혔다. 등록부 판정이 `dead`이고 `session-hub state`도 살아 있는 창이 없다고 답해야 한다. `alive`·`unverified`·조회 오류면 `session_open` 또는 `session_unverified`로 거절한다.
@@ -85,11 +86,12 @@ Bead: `UI-qihr` · 2026-12-17
 1. **기록 생성**: 큐 저장소에 `session_handoffs[<bead_id>] = { provider, session_id, route, worktree_plan, steps: [], created_at }`를 쓴다. 이후 단계는 이 기록을 읽고, 끝난 단계는 건너뛴다.
 2. **영수증**(quick_fix, 유효한 `quick_fix_review`가 없을 때): `judgeQuickFixHandoff`가 누락 없이 통과하면 `worker@<digest>`를 쓰고 다시 읽는다. 누락이 있으면 `handoff_unreviewed:<누락>`으로 멈추고 기록은 남긴다.
 3. **작업 폴더 넘기기**(§3.3). 결과 식별을 기록에 적는다.
-4. **Bead를 `open`으로**: `session_ref`는 남긴다(표시 전용이고 fork 출처다). 기존 입장 검사(`admitBead`)가 받는 상태로 만든 뒤 배치한다.
+4. **Bead를 `open`으로**: `session_ref`는 남긴다(표시 전용이고 fork 출처다). 세션의 점유를 먼저 풀고 배치한다(손으로 넘길 때의 순서와 같다).
 5. **배치**: 배치 API가 대기 항목과 인계 기록의 연결(`handoff: <bead_id>`)을 같은 저장 연산에서 쓴다. 자리 이동·재배치는 연결을 보존한다. 자리는 배치 추천을 따르고, 추천이 없으면 병렬 끝이다.
 
 - 단계가 실패하면 앞 단계를 되돌리지 않는다. 기록은 남고, 카드는 기록에서 그려져 `[워커로 이어가기]`가 다시 선다(Bead가 이미 `open`이어도 기록이 끝나지 않았으면 그린다). 다시 누르면 남은 단계부터 이어간다. 서버 재시작 뒤에도 같다.
-- 기록은 그 대기 항목으로 시작한 첫 attempt가 사전기록될 때 그 attempt에 옮겨 적고 지운다. 사람이 ✕로 대기 항목을 빼면 연결과 기록도 함께 지운다.
+- 기록은 그 대기 항목으로 시작한 첫 attempt가 사전기록될 때 그 attempt에 옮겨 적고 지운다.
+- 기록은 다음 때 버린다(작업 폴더·Bead는 건드리지 않는다): 사람이 ✕나 대기열 비우기로 연결된 대기 항목을 뺄 때, 클릭 때 세션이 다시 살아 있음을 볼 때(`session_open`으로 거절하며 버린다), 투영 때 Bead가 닫혔거나 다른 세션·Worker attempt가 이 기록 밖에서 Bead를 잡았을 때.
 
 ### 3.3 작업 폴더 넘기기 (직접 세션)
 
@@ -141,7 +143,7 @@ Worker 작업 폴더는 `.worktrees/<id>`·브랜치 `<id>`다. route가 원본 
 | --- | --- | --- |
 | 닫힌 claude 직접 세션의 클릭이 기록→영수증→폴더→`open`→배치(연결 포함) 순서로 쓴다 | `server/ws/worker-handlers.session-handoff.test.js` | op가 없다 |
 | `alive`·`unverified`·hub 오류면 아무것도 쓰지 않는다 | 같은 파일 | op가 없다 |
-| 인수한 실패 attempt·대기 자리·`worker-ineligible`·spec_backed `impl_entry` 부재·진행 중 사람 보류면 쓰기 전에 거절한다 | 같은 파일 | op가 없다 |
+| 인수한 실패 attempt·연결 없는 대기 자리·`worker-ineligible`·진행 중 사람 보류면 쓰기 전에 거절한다 | 같은 파일 | op가 없다 |
 | 같은 세션의 `[마무리]`와 넘김이 동시에 돌지 않는다 | 같은 파일 | 공유 `in_flight`가 없다 |
 | `open` 직후 배치 실패·서버 재시작 뒤 재클릭이 남은 단계만 실행한다 | 같은 파일 | 인계 기록이 없다 |
 | 작업이 있는 `.qf` 폴더가 `.worktrees/<id>`로 옮겨지고 미커밋 변경이 남는다 | `server/worker/worktree.integration.test.js` 새 케이스 | 옮기는 함수가 없다 |
@@ -155,10 +157,13 @@ Worker 작업 폴더는 `.worktrees/<id>`·브랜치 `<id>`다. route가 원본 
 | 허용되지 않은 attempt의 지정과 최신 `worker-ineligible`은 거절된다 | 같은 테스트 | 지정 검사가 없다 |
 | 지정 계보의 실패 자동 재개·재시도 디스패치가 headless를 유지하고 횟수를 잇는다. 계보 밖 새 디스패치는 Bead 설정을 따른다 | 같은 테스트 | `exec_origin`이 없다 |
 | 직접 세션 타일에 `[마무리]` 뒤 버튼이 서고 모니터도 같다 | `running-grid.test.js`, `app/views/monitor/card-parity.test.js` | 버튼이 없다 |
+| 기록을 이어가는 재클릭도 생존을 다시 확인해, 세션이 살아 있으면 쓰지 않고 기록을 버린다 | `server/ws/worker-handlers.session-handoff.test.js` | 인계 기록이 없다 |
+| ✕·대기열 비우기·Bead 닫힘·다른 점유가 기록을 버리고 폴더·Bead는 건드리지 않는다 | `server/worker/queue-store` 테스트 | 인계 기록이 없다 |
+| 새 ADR이 UI-c45p-2의 결정과 나머지 승계 조항을 잇고, `AGENTS.md`의 승계 조항 인용 두 곳이 새 ADR을 가리킨다 | `check-adr-candidates.py`, `adr-index.py` | 새 ADR이 없다 |
 | ✕ 철회·폐기한 세션 레인 창 처분은 그대로다 | 기존 scheduler 테스트(보존 확인) | — |
 
 ## 6. 결정 (ADR 후보)
 
-- 전제: ADR UI-c45p-2 — 승계 조항 중 직접 세션 조작과 `session_exited` 재개 경로만 아래 후보로 바꾸고, 자동 재개 금지와 나머지 승계 조항은 유지한다.
+- 전제: ADR UI-c45p-2 — 승계 조항 중 직접 세션 조작과 `session_exited` 재개 경로만 아래 후보로 바꾸고, 그 ADR의 직접 반영 배포 대기 결정과 자동 재개 금지·나머지 승계 조항은 새 ADR이 그대로 잇는다. `AGENTS.md`가 "ADR UI-c45p-2의 승계 조항"으로 가리키는 두 곳은 새 ADR로 바꾼다.
 - 1. 닫힌 세션(직접 세션과 `session_exited` 세션 레인 창)을 Worker에 넘기는 일은 사람의 클릭으로만 일어나고, 그 클릭이 넘김 승인이다. 서버는 클릭 때 생존을 다시 확인해 닫혔을 때만 넘긴다. 이로써 직접 세션 타일은 `[마무리]`와 `[워커로 이어가기]` 두 조작을 갖고 서버는 넘김에 필요한 Bead 쓰기를 하며, `session_exited`는 `↻ 이어하기`와 headless 이어가기 두 클릭 경로를 갖는다. 되돌리려면 서버 op와 인계 기록, 디스패치의 채택, 두 탭의 카드 판정을 함께 바꿔야 한다. 자동 인계를 택하지 않은 이유는 닫힌 터미널이 "나중에 다시 열 것"과 구별되지 않아 두 세션이 같은 Bead에 쓸 수 있기 때문이다. 자동 인계는 손이 덜 가지만 이 위험을 진다. 사람의 승인 경계와 여러 모듈의 쓰기 순서에 걸친 결정이라 한 곳의 주석으로 남기기 어렵다. `summary`: "닫힌 세션은 사람의 클릭으로만 Worker에 넘기고 클릭 때 생존을 재확인하며, 직접 세션 타일은 마무리와 워커 이어가기를, session_exited는 두 클릭 재개 경로를 갖는다" → ADR, supersede UI-c45p-2
 - 2. 세션 작업 폴더를 Worker 자리(`.worktrees/<id>`)로 옮기는 방식(§3.3). 기본 제외(구현 선택·운영 세부)에 해당하고 §3.3의 소유 규칙과 코드가 정본이다. → ADR 아님
