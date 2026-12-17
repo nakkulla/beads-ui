@@ -2136,6 +2136,63 @@ describe('ws worker cleanup retry', () => {
     });
   });
 
+  test.each(['skip_failure', 'deploy_retry'])(
+    'rejects a guarded cleanup after the operation pinned by %s advances',
+    async (field) => {
+      const store = getWorkerRuntime().queueStore;
+      const sock = fakeSocket();
+      const retryCleanup = vi.fn(async () => ({ ok: true }));
+      registerCleanupRetry(retryCleanup);
+      const bead_id = 'UI-1';
+      const operation_id = 'deploy-pinned';
+      const merge_sha = 'b'.repeat(40);
+      const target_sha = 'a'.repeat(40);
+      const target_base = 'main';
+      const initial = store.ensureRepoOperation('', {
+        operation_id,
+        repo_id: process.cwd(),
+        kind: 'deploy',
+        subjects: [{ bead_id, merged_sha: merge_sha }],
+        target_base,
+        effective_base_sha: target_sha,
+        script_mode: '100755',
+        script_blob_sha: 'c'.repeat(40)
+      }).queue;
+      const pin = { operation_id, target_sha, target_base, merge_sha };
+      const request = {
+        bead_id,
+        expected_revision: initial.revision,
+        queue_actions: 1,
+        [field]:
+          field === 'deploy_retry'
+            ? { ...pin, step: 'repo_operations' }
+            : {
+                ...pin,
+                stage: 'deploy',
+                bead_id,
+                pr_url: 'https://github.com/o/r/pull/7',
+                base_sha: target_sha,
+                head_sha: 'd'.repeat(40)
+              }
+      };
+      store.startRepoOperation('', {
+        operation_id,
+        attempt_id: initial.repo_operations[operation_id].attempt_id,
+        process_identity: { pid: 1, pgid: 1, started_at: 1 },
+        log_path: path.join(tmp_state, 'deploy.log'),
+        target_sha
+      });
+
+      await send(sock, 'late', 'worker-cleanup-retry', request);
+
+      expect(replyFor(sock, 'late').payload).toMatchObject({
+        conflict: true,
+        reason: 'selection_changed'
+      });
+      expect(retryCleanup).not.toHaveBeenCalled();
+    }
+  );
+
   test('binds a deploy click to the displayed failure and reports a renewed wait', async () => {
     const retryCleanup = vi.fn(async () => ({
       ok: false,

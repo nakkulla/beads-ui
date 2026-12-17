@@ -108,7 +108,9 @@ function actionFacts(queue) {
   for (const [id, op] of Object.entries(queue.repo_operations)) {
     add('operation:' + id, [
       op.kind,
+      op.attempt_id,
       op.state,
+      op.target_base,
       op.target_sha,
       op.retry,
       op.subjects
@@ -300,9 +302,17 @@ export function actionKeys(queue, type, payload) {
   if (!id || (payload.attempt_id && id !== attempt?.bead_id)) {
     return [];
   }
+  const operation_id =
+    type === 'worker-cleanup-retry'
+      ? (payload.skip_failure?.operation_id ??
+        payload.deploy_retry?.operation_id ??
+        payload.operation_id)
+      : payload.operation_id;
   return [
     ...targetKeys(id),
-    ...(payload.operation_id ? ['operation:' + payload.operation_id] : [])
+    ...(typeof operation_id === 'string' && operation_id
+      ? ['operation:' + operation_id]
+      : [])
   ];
 }
 
