@@ -17,6 +17,7 @@ import {
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
+import { sharedFixture } from '../../test/shared-group.js';
 import { createDepartureStore } from '../active-login-return-store.js';
 import * as bdModule from '../bd.js';
 import { createCodexActiveReturn } from '../codex-active-return.js';
@@ -118,6 +119,7 @@ import {
   requestStartNow,
   resolveExecProfile,
   staleFailureTier,
+  staleHandbackReceipt,
   withQuickFixSelfReview
 } from './scheduler.js';
 import * as sessionLane from './session-lane.js';
@@ -58429,26 +58431,73 @@ describe('session lane (UI-lbm5)', () => {
       return env;
     }
 
-    test('settles a hub conversation-return child that republished its stale spec', async () => {
-      try {
-        const env = await handbackWindow(true);
+    test.each(['spec_review', 'plan_approval'])(
+      'reads the shared %s handback from the registered owner only',
+      async (key) => {
+        const f = sharedFixture(key === 'plan_approval');
+        const owner = f.rows[f.ids[0]];
+        const member = f.rows[f.ids[1]];
+        owner.status = 'closed';
+        const read = () =>
+          staleHandbackReceipt(
+            f.client,
+            member,
+            key + '_stale:revise',
+            f.options
+          );
 
-        writeHubRecord(env.dir, 'exit.json', {
-          ...readHubRecord(env.dir, 'owner.json', env.attempt_id),
-          code: null
-        });
-        await env.scheduler.reconcileInteractiveSessions(WS);
-        await env.scheduler.reconcileInteractiveSessions(WS);
-        expect(env.store.snapshot(WS).attempts[env.attempt_id]).toMatchObject({
-          status: 'superseded',
-          cause_detail: {
-            conversation_handback: { parent_attempt_id: '1' }
-          }
-        });
-      } finally {
-        vi.unstubAllEnvs();
+        await expect(read()).resolves.toBe(owner.metadata[key]);
+        member.metadata[key] = owner.metadata[key];
+        await expect(read()).rejects.toThrow('shared_spec_invalid');
       }
-    });
+    );
+
+    test.each([false, true])(
+      'releases the hub that republished its stale spec before redispatching once (restart: %s)',
+      async (restart) => {
+        try {
+          const env = await handbackWindow(true);
+
+          const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+          writeHubRecord(env.dir, 'exit.json', {
+            ...owner,
+            code: null
+          });
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(
+            readHubRecord(env.dir, 'release.json', env.attempt_id)
+          ).toBeTruthy();
+          expect(env.store.snapshot(WS).admission.S1).toBeUndefined();
+          expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+
+          writeHubRecord(env.dir, 'released.json', owner);
+          env.panes.rows = [];
+          const active = restart
+            ? laneEnv({
+                config: { S1: { model: 'sol' } },
+                first_hub_pane: 20,
+                extra: { store: createQueueStore(), verify: env.verify }
+              })
+            : env;
+          active.clock.at = env.clock.at + 1;
+          await active.scheduler.reconcileInteractiveSessions(WS);
+          await active.scheduler.reconcileInteractiveSessions(WS);
+          await active.scheduler.onIssuesChanged(WS);
+          expect(
+            active.store.snapshot(WS).attempts[env.attempt_id]
+          ).toMatchObject({
+            status: 'superseded',
+            hub_phase: 'closed',
+            cause_detail: {
+              conversation_handback: { parent_attempt_id: '1' }
+            }
+          });
+          expect(active.launcher.launch).toHaveBeenCalledTimes(restart ? 1 : 2);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
 
     test('keeps a conversation-return child open without a stale-parked parent', async () => {
       try {

@@ -415,6 +415,7 @@ import {
 } from './session-ref.js';
 import { isSessionStalledRecovery } from './session-stall.js';
 import { sharedMarked } from './shared-design.js';
+import { readSharedGroup } from './shared-spec.js';
 import {
   createSpecAuthoring,
   readSpecAuthoringIssue,
@@ -845,6 +846,30 @@ const TERMINAL_ATTEMPT_STATUSES = new Set([
   // re-dispatch it once the blocker closes — which is the whole return path.
   'waiting'
 ]);
+
+/**
+ * @param {string} workspace
+ * @param {any} issue
+ * @param {string} initial_wait
+ * @param {import('./shared-spec.js').SharedInputs} [options]
+ */
+export async function staleHandbackReceipt(
+  workspace,
+  issue,
+  initial_wait,
+  options
+) {
+  const key =
+    initial_wait === 'plan_approval_stale:revise'
+      ? 'plan_approval'
+      : 'spec_review';
+  if (!sharedMarked(issue.metadata)) {
+    return issue.metadata?.[key];
+  }
+  const group = await readSharedGroup(issue, options);
+  const member = await group.check(workspace, issue, true);
+  return member.ready ? group.original.metadata[key] : null;
+}
 
 const PRIOR_WINDOW_ACTIVE = 'prior_window_active';
 
@@ -18237,7 +18262,14 @@ export function createScheduler(deps) {
     if (automatic && attempt.status === 'running' && !exit && !requested) {
       await observeAutomaticResult(workspace, attempt, row);
     }
-    if (hub_stop && attempt.status === 'running' && exit) {
+    // A handback immediately resumes the parked parent. Release this window
+    // first so that dispatch cannot wait on its own pending cleanup.
+    const handback =
+      automatic &&
+      requested?.evidence?.kind === 'handback' &&
+      matchesHubBootstrap(requested, owner) &&
+      staleParkParentOf(workspace, attempt_id);
+    if ((hub_stop || handback) && attempt.status === 'running' && exit) {
       if (!matchesHubBootstrap(exit, owner)) {
         return;
       }
@@ -18688,23 +18720,26 @@ export function createScheduler(deps) {
       // with the park cleared and no delivery (UI-nuwy §3.4 step 2). It is
       // read last so an observed delivery always wins.
       const initial_wait = attempt.hub_initial_wait?.awaiting_user ?? '';
-      const handback_receipt =
-        issue.metadata?.[
-          initial_wait === 'plan_approval_stale:revise'
-            ? 'plan_approval'
-            : 'spec_review'
-        ];
-      const handback =
-        !recorded_only &&
-        !attempt.quickfix_lane &&
-        issue.status === 'open' &&
-        STALE_PARK_REASONS.has(initial_wait) &&
-        !String(issue.metadata?.awaiting_user ?? '').trim() &&
-        typeof handback_receipt === 'string' &&
-        handback_receipt.trim() &&
-        staleParkParentOf(workspace, attempt_id)
-          ? { kind: 'handback', identity: handback_receipt.trim() }
+      async function handback() {
+        if (
+          recorded_only ||
+          attempt.quickfix_lane ||
+          issue.status !== 'open' ||
+          !STALE_PARK_REASONS.has(initial_wait) ||
+          String(issue.metadata?.awaiting_user ?? '').trim() ||
+          !staleParkParentOf(workspace, attempt_id)
+        ) {
+          return null;
+        }
+        const receipt = await staleHandbackReceipt(
+          workspace,
+          issue,
+          initial_wait
+        );
+        return typeof receipt === 'string' && receipt.trim()
+          ? { kind: 'handback', identity: receipt.trim() }
           : null;
+      }
       const context = {
         // Older running attempts have no pre-launch snapshot. Their checkout's
         // dated push can still bind publication, just as for a pin added later.
@@ -18751,7 +18786,7 @@ export function createScheduler(deps) {
       const has_pushes = !!pushes?.ok && pushes.entries.length > 0;
       const resumed_publication = can_recover && !has_pushes;
       if (!pins.foreign && !has_pushes && !resumed_publication) {
-        return handback;
+        return await handback();
       }
       if (strict && !deps.verify.observePushedPr) {
         throw new Error('hub_pr_lookup_unavailable');
@@ -18774,7 +18809,7 @@ export function createScheduler(deps) {
             target: pins.foreign,
             resumed_publication
           }
-        : handback;
+        : await handback();
     } catch (err) {
       if (strict || recorded_only) {
         throw err;
