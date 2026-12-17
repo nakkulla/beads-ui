@@ -21,9 +21,20 @@ import {
   workerTransport
 } from './card-parity-fixture.js';
 
-test.each(['exited', 'readback'])(
+test.each([
+  [
+    'exited',
+    '배포 결과 확인 중',
+    'Worker가 서비스에 반영됐는지 자동으로 확인하고 있습니다.'
+  ],
+  [
+    'readback',
+    '배포 결과 확인 필요',
+    '배포 실행은 끝났지만 서비스에 반영됐는지 확인되지 않았습니다.'
+  ]
+])(
   'distinguishes a direct deployment exit from service success (%s)',
-  async (state) => {
+  async (state, label, detail) => {
     const { worker, monitor, bead_id } = await drawDirectDeploy(
       'running',
       NOW - HOUR,
@@ -32,10 +43,8 @@ test.each(['exited', 'readback'])(
 
     for (const view of [worker, monitor]) {
       const card = cardsByBead(view).get(bead_id);
-      expect(card?.textContent).toContain('배포 결과 확인 필요');
-      expect(card?.textContent).toContain(
-        '배포 실행은 끝났지만 서비스에 반영됐는지 확인되지 않았습니다.'
-      );
+      expect(card?.textContent).toContain(label);
+      expect(card?.textContent).toContain(detail);
       expect(
         card?.querySelector('[role=progressbar],.rtile__elapsed')
       ).toBeNull();

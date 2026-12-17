@@ -417,8 +417,10 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
         );
         expect(
           card?.querySelector('.worker-mini__badge')?.textContent
-        ).toContain('배포 결과 확인 필요');
-        expect(card?.textContent).toContain('배포 실행은 끝났지만');
+        ).toContain('배포 결과 확인 중');
+        expect(card?.textContent).toContain(
+          'Worker가 서비스에 반영됐는지 자동으로 확인하고 있습니다.'
+        );
         expect(card?.querySelector('.act-dot,.merge-live__stage')).toBeNull();
       }
     }

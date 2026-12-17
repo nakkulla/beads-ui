@@ -3,8 +3,7 @@ import { AsyncDirective, directive } from 'lit-html/async-directive.js';
 import { sanitizeOutput } from '../../../server/worker/output-sanitize.js';
 import { reportedFailureSummary } from '../../utils/failure-sentences.js';
 import {
-  DEPLOY_EXIT_DETAIL,
-  DEPLOY_EXIT_LABEL,
+  DEPLOY_CHECKING,
   deployResultLabel
 } from '../../utils/quickfix-resume-kind.js';
 import { createMergeLogPoller } from './merge-log-poller.js';
@@ -152,12 +151,11 @@ function waitingForTurn(progress) {
 
 /** @param {LiveProgress} progress */
 function exitNotice(progress) {
+  const { label, detail } = DEPLOY_CHECKING;
   return html`${!('deploy_badge' in progress) || !progress.deploy_badge
-      ? html`<span>${DEPLOY_EXIT_LABEL}</span>`
+      ? html`<span>${label}</span>`
       : nothing}
-    <div class="worker-mini__reason-line" role="status">
-      ${DEPLOY_EXIT_DETAIL}
-    </div>`;
+    <div class="worker-mini__reason-line" role="status">${detail}</div>`;
 }
 
 /**
@@ -391,7 +389,7 @@ class MergeLiveProgress extends AsyncDirective {
       ended.has(this.invocation) || state.summary?.status === 'ended';
     if (badge) {
       return finished
-        ? html`<span class="worker-mini__badge">${DEPLOY_EXIT_LABEL}</span>`
+        ? html`<span class="worker-mini__badge">${DEPLOY_CHECKING.label}</span>`
         : badge;
     }
     return mergeLiveProgressContent(

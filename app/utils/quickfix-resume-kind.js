@@ -57,24 +57,47 @@ export function deploymentExited(operation) {
   );
 }
 
-export const DEPLOY_EXIT_LABEL = '배포 결과 확인 필요';
-export const DEPLOY_EXIT_DETAIL =
-  '배포 실행은 끝났지만 서비스에 반영됐는지 확인되지 않았습니다.';
+export const DEPLOY_CHECKING = {
+  label: '배포 결과 확인 중',
+  detail: 'Worker가 서비스에 반영됐는지 자동으로 확인하고 있습니다.'
+};
 
 /** @param {Record<string,any>} deployment */
-export function deployHoldLabel(deployment) {
+function explicitHoldLabel(deployment) {
   if (deployment.execution_hold === 'cleanup_unconfirmed') {
     return '배포 중단 · 프로세스 종료 확인 대기';
   }
   if (deployment.execution_hold !== 'deployment_unconfirmed') {
-    return deploymentExited(deployment) ? DEPLOY_EXIT_LABEL : null;
+    return null;
   }
   if (deployment.hold_reason?.startsWith('timeout:')) {
     return '배포 시간 초과 · 서비스 확인 필요';
   }
   return deployment.hold_reason?.startsWith('interrupted:')
     ? '배포 중단 · 서비스 확인 필요'
-    : DEPLOY_EXIT_LABEL;
+    : '배포 결과 확인 필요';
+}
+
+/**
+ * @param {Record<string,any>} deployment
+ * @returns {{label: string, detail?: string}|null}
+ */
+export function deployHoldNotice(deployment) {
+  const label = explicitHoldLabel(deployment);
+  if (!label) {
+    return deploymentExited(deployment) ? DEPLOY_CHECKING : null;
+  }
+  return deploymentExited(deployment)
+    ? {
+        label,
+        detail: '배포 실행은 끝났지만 서비스에 반영됐는지 확인되지 않았습니다.'
+      }
+    : { label };
+}
+
+/** @param {Record<string,any>} deployment */
+export function deployHoldLabel(deployment) {
+  return deployHoldNotice(deployment)?.label ?? null;
 }
 
 /**
@@ -88,15 +111,9 @@ export function quickfixDeployProgress(attempt, { card = false } = {}) {
   const wait = attempt?.quickfix_landing?.deploy_wait;
   const deployment = card ? attempt?.quickfix_deploy : null;
   const current = deployment ?? wait;
-  const held = deployment && deployHoldLabel(deployment);
+  const held = deployment && deployHoldNotice(deployment);
   if (held) {
-    return {
-      label: held,
-      started_at: null,
-      ...(deployment && deploymentExited(deployment)
-        ? { detail: DEPLOY_EXIT_DETAIL }
-        : {})
-    };
+    return { ...held, started_at: null };
   }
   if (current?.state === 'running') {
     if (card && !deployment) {
@@ -126,7 +143,9 @@ export function deployResultLabel(state) {
   if (state === 'failed') {
     return '배포 실패 · 로그 확인 필요';
   }
-  return state === 'succeeded' ? '배포 성공 · 정리 대기' : '배포 결과 확인 중';
+  return state === 'succeeded'
+    ? '배포 성공 · 정리 대기'
+    : DEPLOY_CHECKING.label;
 }
 
 /**

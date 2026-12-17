@@ -371,8 +371,10 @@ test('stops PR deployment progress on exit while keeping cleanup locked', () => 
     repo_operations: [operation]
   });
 
-  expect(host.textContent).toContain('배포 결과 확인 필요');
-  expect(host.textContent).toContain('배포 실행은 끝났지만');
+  expect(host.textContent).toContain('배포 결과 확인 중');
+  expect(host.textContent).toContain(
+    'Worker가 서비스에 반영됐는지 자동으로 확인하고 있습니다.'
+  );
   expect(
     host.querySelector('.act-dot,[role=progressbar],.worker-mini--merging')
   ).toBeNull();
