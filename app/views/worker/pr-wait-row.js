@@ -65,6 +65,7 @@ import { resolveRowKey, tileResolveFields } from './tile-resolve.js';
 /**
  * @import { LaneItem, LaneMergeQueue, LaneModel, LaneQueueGroup } from './lane-model.js'
  * @import { DependencyChips } from './lanes.js'
+ * @typedef {{ cause: string, links: string[], next: string, deadline: string }} FollowupReason
  */
 
 /**
@@ -422,7 +423,7 @@ const REVIEW_AFTER_MERGE_GATE_REASONS = new Set([
  * metadata watch and the retry ladder.
  *
  * @param {import('../../data/worker-queue-store.js').CompletionStatus|null|undefined} completion
- * @returns {{ label: string, details: string[], live: boolean }|null}
+ * @returns {{ label: string, details: string[], live: boolean, followup?: FollowupReason }|null}
  */
 export function autoResolutionBadge(completion) {
   const raw =
@@ -515,27 +516,39 @@ export function autoResolutionBadge(completion) {
       const links =
         wait && Array.isArray(wait.links)
           ? wait.links.filter(
-              (link) => typeof link === 'string' && link.length > 0
+              (link) => typeof link === 'string' && link.trim().length > 0
             )
           : [];
-      if (!wait || links.length === 0) {
+      if (
+        !wait ||
+        links.length === 0 ||
+        !['waiting', 'base_verifying'].includes(wait.stage)
+      ) {
         return null;
       }
-      const deadline =
-        typeof wait.deadline_at === 'number'
+      const checking = wait.stage === 'base_verifying';
+      const time =
+        typeof wait.deadline_at === 'number' &&
+        Number.isFinite(new Date(wait.deadline_at).getTime())
           ? formatTimestampLocal(wait.deadline_at)
           : '';
+      const deadline = time ? `최대 대기 시각 ${time}` : '';
+      const cause = checking
+        ? 'PR 검증에 실패해 이 PR을 제외하고 대상 브랜치만 검증하도록 요청했습니다.'
+        : '이 PR 없이도 대상 브랜치 검증에 실패했습니다.';
+      const next = checking
+        ? '검증 결과에 따라 후속 수정을 기다릴지 결정합니다.'
+        : '후속 이슈가 모두 닫히고 대상 브랜치가 바뀌면 이 PR을 자동으로 재검증합니다. 대상 브랜치가 그대로이거나 기한이 지나면 보류합니다.';
       return {
-        label: '후속 수정 반영 대기',
+        label: checking ? '대상 브랜치 검증 대기' : '후속 수정 반영 대기',
         details: [
-          origin,
+          cause,
           `후속 ${links.join(', ')}`,
-          wait.stage === 'base_verifying'
-            ? '대상 브랜치만 확인하도록 요청했습니다'
-            : '이 PR 없이 base만으로도 검증이 실패했습니다',
-          deadline ? `대기 상한 ${deadline}` : '',
-          '후속이 끝나면 base를 다시 확인해 자동으로 재검증합니다'
+          next,
+          deadline,
+          origin
         ].filter(Boolean),
+        followup: { cause, links, next, deadline },
         live: false
       };
     }
@@ -727,7 +740,7 @@ export function receiptBadgeCodes(summary) {
  * facts remain in its tooltip instead of stacking another badge (UI-vkk8 §3).
  *
  * @param {Record<string, any>} input
- * @returns {{ label: string, title: string, detail: string, live: boolean, alert: boolean, track: boolean }|null}
+ * @returns {{ label: string, title: string, detail: string, live: boolean, alert: boolean, track: boolean, followup?: FollowupReason }|null}
  */
 export function prStatusBadge(input) {
   const merged = input.merged || input.gate?.tier === 'merged';
@@ -744,14 +757,15 @@ export function prStatusBadge(input) {
       : '';
   /**
    * @param {string} label
-   * @param {{ title?: string, detail?: string, live?: boolean, alert?: boolean, track?: boolean }} [options]
+   * @param {{ title?: string, detail?: string, live?: boolean, alert?: boolean, track?: boolean, followup?: FollowupReason }} [options]
    */
   const badge = (label, options = {}) => {
     const details = [options.title || '', failure_title].filter(Boolean);
     return {
       label,
       title: details.join('\n'),
-      detail: options.detail ?? (options.title || ''),
+      detail: options.followup ? '' : (options.detail ?? (options.title || '')),
+      ...(options.followup ? { followup: options.followup } : {}),
       live: options.live === true,
       alert: options.alert === true,
       track: options.track === true
@@ -829,7 +843,13 @@ export function prStatusBadge(input) {
     });
   }
   if (input.base_verify_step && !input.base_verify_hold) {
-    return badge(input.base_verify_step.label, { live: true });
+    return badge(input.base_verify_step.label, {
+      live: true,
+      followup: input.auto_resolution?.followup,
+      title: input.auto_resolution?.followup
+        ? input.auto_resolution.details.join('\n')
+        : ''
+    });
   }
   // 자동 해소 중인 행 (UI-hk74 §9)은 아래의 `영수증 확인 필요`·`머지 실패 —
   // ... [머지] 클릭으로 수동 진행 가능`보다 먼저 이긴다: 그 문구들이 말하는
@@ -840,6 +860,7 @@ export function prStatusBadge(input) {
   if (input.auto_resolution) {
     return badge(input.auto_resolution.label, {
       title: input.auto_resolution.details.join('\n'),
+      followup: input.auto_resolution.followup,
       live: input.auto_resolution.live === true,
       alert: ['검증 실패', '조치 필요'].includes(input.auto_resolution.label)
     });
@@ -1731,6 +1752,7 @@ function prWaitRow(
     id: bead_id,
     title: external ? html`${title}<span class="muted"> · 세션</span>` : title,
     deployment_retry,
+    followup: status_badge?.followup,
     reason: [
       deployment_retry?.disabled_reason ||
         (cleanup_stopped || merge_track ? '' : status_badge?.detail || ''),
@@ -2094,6 +2116,34 @@ const EMPTY_MERGE = {
  */
 
 /**
+ * @param {FollowupReason} reason
+ * @param {string} source_id
+ * @param {string} root_dir
+ * @param {Map<string, LaneItem>} item_by_id
+ */
+function followupReason(reason, source_id, root_dir, item_by_id) {
+  const { cause, links, next, deadline } = reason;
+  const chips = links.map((id) => {
+    const target = item_by_id.get(id);
+    const known = !!target && !!root_dir && id !== source_id;
+    const automatic =
+      known &&
+      target.worker_created_from === source_id &&
+      target.worker_created_from_root_dir === root_dir;
+    return {
+      id,
+      root_dir,
+      openable: known,
+      label: `${automatic ? '워커 자동 생성' : '후속'} ${id}`,
+      title: known
+        ? `후속 이슈 ${id} 상세 열기`
+        : '이 저장소에서 후속 이슈를 확인할 수 없습니다'
+    };
+  });
+  return { cause, chips, next, deadline };
+}
+
+/**
  * Project one repository's PR 대기 rows (UI-f2sy §4). 열은 스냅샷 `pr_wait`
  * 전체다: 충돌 해소 세션이 도는 bead는 실행 중 타일과 PR 대기 행에 동시에 서고,
  * 그 두 카드가 같은 사실의 다른 면을 말한다 (UI-dxgz §1).
@@ -2122,7 +2172,7 @@ export function prWaitRowsOf(input) {
     ...m.pr_wait,
     ...m.running,
     ...m.queue,
-    ...m.runnable,
+    ...m.runnable_all,
     ...m.done
   ]) {
     if (item.root_dir === root_dir && !item_by_id.has(item.id)) {
@@ -2348,6 +2398,16 @@ export function prWaitRowsOf(input) {
       };
       return {
         ...row,
+        ...(row.followup
+          ? {
+              followup_reason: followupReason(
+                row.followup,
+                e.bead_id,
+                root_dir,
+                item_by_id
+              )
+            }
+          : {}),
         ...(skip && !row.pair_held
           ? {
               failure_skip: {
