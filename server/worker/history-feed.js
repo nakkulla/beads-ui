@@ -27,7 +27,7 @@ const MAX_RECOVERED = 100;
 /**
  * @typedef {ReturnType<typeof createBeadTimeline>} Timeline
  * @typedef {ReturnType<typeof import('./notify.js').createNotifier>} Notifier
- * @typedef {{related_bead_id?:string, pr_url?:string|null, operation_id?:string, report_ref?:string}} References
+ * @typedef {{related_bead_id?:string, pr_url?:string|null, operation_id?:string, report_ref?:string, notice_key?:string}} References
  * @typedef {{source_event_id:string, bead_id?:string|null, operation?:string|null, attempt_id?:string|null, parent_attempt_id?:string|null, at?:number, kind:string, state?:string, reason?:string|null, refs?:References, request_origin?:RequestOrigin|null, final_notice?:boolean}} Fact
  * @typedef {ReturnType<typeof project>} Event
  */
@@ -45,6 +45,8 @@ const LABELS = {
   deploy_wait: '배포 대기',
   awaiting_user: '응답 대기',
   needs_human: '확인 필요',
+  notice_request: '개입 요청',
+  notice_owner: '알림 소유 확정',
   wait_notified: '대기 알림',
   interactive_session: '대화 상태 변경',
   landing_step: '직접 반영 단계',
@@ -103,11 +105,18 @@ function project(input, workspace, seq, at) {
     kind === 'settled' ||
     ((kind === 'cancelled' || kind === 'discarded') &&
       input.final_notice === true);
-  const action = kind === 'needs_human' || kind === 'awaiting_user';
+  const action =
+    kind === 'needs_human' ||
+    kind === 'awaiting_user' ||
+    kind === 'notice_request';
   const pr = refs?.pr_url;
   const related = token(refs?.related_bead_id);
   const operation_id = token(refs?.operation_id);
   const report_ref = token(refs?.report_ref);
+  const notice_key =
+    kind === 'notice_request' || kind === 'notice_owner'
+      ? token(refs?.notice_key)
+      : null;
   const reason =
     typeof input.reason === 'string' &&
     /^[a-z][a-z0-9_:-]{0,79}$/.test(input.reason)
@@ -146,6 +155,7 @@ function project(input, workspace, seq, at) {
       ...(related ? { related_bead_id: related } : {}),
       ...(operation_id ? { operation_id } : {}),
       ...(report_ref ? { report_ref } : {}),
+      ...(notice_key ? { notice_key } : {}),
       ...(typeof pr === 'string' &&
       /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(pr)
         ? { pr_url: pr }
@@ -778,5 +788,18 @@ export function createHistoryFeed(options) {
     };
   }
 
-  return { timeline, withNotifier, append: journal.append, reconcile, read };
+  function lastSeq() {
+    journal.refresh();
+    return journal.maxSeq();
+  }
+
+  return {
+    timeline,
+    withNotifier,
+    append: journal.append,
+    record,
+    lastSeq,
+    reconcile,
+    read
+  };
 }

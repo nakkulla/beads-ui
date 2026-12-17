@@ -37,6 +37,7 @@ import { repoOpsLogHandler } from './routes/repo-ops-log.js';
 import { repoOpsScriptHandler } from './routes/repo-ops-script.js';
 import { registerHistoryFeedRoutes } from './routes/worker-history-feed.js';
 import { registerHumanWaitRoutes } from './routes/worker-human-wait.js';
+import { registerNoticeOwnerRoutes } from './routes/worker-notice-owner.js';
 import {
   externalWaitCheckHandler,
   externalWaitGetHandler,
@@ -262,6 +263,7 @@ export function createApp(config) {
   );
   registerHumanWaitRoutes(app);
   registerHistoryFeedRoutes(app);
+  registerNoticeOwnerRoutes(app);
   app.post('/api/worker/external-wait', externalWaitRegisterHandler);
   app.post('/api/worker/external-wait/:id/hold', externalWaitHoldHandler);
   app.get('/api/worker/external-wait/:id', externalWaitGetHandler);

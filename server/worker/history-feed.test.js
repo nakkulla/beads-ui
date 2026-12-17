@@ -32,6 +32,48 @@ beforeEach(() => {
   };
 });
 
+test.each([
+  {
+    kind: 'notice_request',
+    state: 'pending',
+    human_action: 'review',
+    remaining: 'response'
+  },
+  { kind: 'notice_owner', state: 'worker', human_action: null, remaining: null }
+])(
+  'projects only safe notice fields for $kind across reloads',
+  ({ kind, state, human_action, remaining }) => {
+    const notice_key = 'notice:UI-1:0123456789abcdef';
+    const fact = {
+      kind,
+      state,
+      source_event_id: `${kind}:${notice_key}`,
+      bead_id: ORIGINAL,
+      reason: 'needs_human',
+      refs: { notice_key, title: 'private title' },
+      input: { title: 'private title', tmux_session: 'private session' },
+      title: 'private title'
+    };
+
+    createHistoryFeed(options).append(fact);
+    const { events } = createHistoryFeed(options).read();
+
+    expect(events).toMatchObject([
+      {
+        kind,
+        state,
+        reason: 'needs_human',
+        human_action,
+        remaining,
+        refs: { notice_key }
+      }
+    ]);
+    expect(fs.readFileSync(historyFeedPath(ROOT), 'utf8')).not.toMatch(
+      /private|title|input/
+    );
+  }
+);
+
 function fixture() {
   let at = 100;
   const now = () => ++at;

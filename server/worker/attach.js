@@ -102,6 +102,7 @@ import {
 } from './merge-candidates.js';
 import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';
+import { createNoticeOwner } from './notice-owner.js';
 import {
   FOLLOWUP_LOOKUP_TIMEOUT_MS,
   createNotifier,
@@ -1363,7 +1364,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             })
         }).listByMetadataField(key, value)
     });
-  const notify = historyFeed.withNotifier(notifier);
+  const noticeOwner = createNoticeOwner({
+    workspace_root,
+    notifier: historyFeed.withNotifier(notifier),
+    feed: historyFeed
+  });
+  const notify = noticeOwner.notifier;
 
   // The `foreign_handoff` announcer (UI-k467 §3.7): the Bead timeline holds the
   // once-record, so a restart or re-observation of the same wall stays silent.
@@ -3033,6 +3039,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     providerHealth,
     stopProviderHoldFanout,
     historyFeed,
+    noticeOwner,
     timeline,
     repo,
     resolveBase,
@@ -3046,6 +3053,11 @@ export function createWorkerAttachment(workspace_root, options = {}) {
 /** @param {string} workspace_root */
 export function getHistoryFeed(workspace_root) {
   return ATTACHMENTS.get(keyFor(workspace_root))?.historyFeed;
+}
+
+/** @param {string} workspace_root */
+export function getNoticeOwner(workspace_root) {
+  return ATTACHMENTS.get(keyFor(workspace_root))?.noticeOwner;
 }
 
 /**
@@ -5095,6 +5107,7 @@ export function __setUnattachedAdmissionCheckForTest(reader) {
  */
 export function __resetWorkerAttachmentsForTest() {
   for (const att of ATTACHMENTS.values()) {
+    att.noticeOwner?.stop();
     att.stopExternalWaitHooks?.();
     att.waitJudge?.stop();
     att.discardCoordinator?.stop?.();
