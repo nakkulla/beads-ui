@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, onTestFinished, test } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   buildAttemptFacts,
@@ -17,6 +17,7 @@ import {
   workflowReferencePath,
   workflowScriptDir
 } from './attempt-facts.js';
+import { resultRecordEnv } from './result-record.js';
 import { resolveCatalog } from './runner-catalog.js';
 import { applyPreamble } from './runner/preamble.js';
 
@@ -1146,6 +1147,33 @@ test('resolves the Antigravity publisher in its installed workflow skill', () =>
     )
   );
 });
+
+test.each([true, false, 'true', null])(
+  'pins only boolean prerequisite support from v1 (%j)',
+  async (flag) => {
+    const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'publisher-'));
+    onTestFinished(() => removeTempDir(home_dir));
+    const publisher = resultPublisherPath('codex', home_dir);
+    fs.mkdirSync(path.dirname(publisher), { recursive: true });
+    fs.writeFileSync(
+      publisher,
+      `print('${JSON.stringify({ result_record_versions: [1], prerequisite_handoff: flag })}')`
+    );
+
+    const format = await conversationResultFormat({
+      runner: 'codex',
+      row: 'UI-one',
+      home_dir,
+      getConfig: () => ({})
+    });
+
+    expect(resultRecordEnv(format)).toEqual({
+      WORKFLOW_RESULT_RECORD_VERSION: '1',
+      WORKFLOW_RESULT_ROW: 'UI-one',
+      ...(flag === true ? { WORKFLOW_PREREQUISITE_HANDOFF: '1' } : {})
+    });
+  }
+);
 
 test('negotiates version 1 from an Antigravity-only installation', async ({
   onTestFinished

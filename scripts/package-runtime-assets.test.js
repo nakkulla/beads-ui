@@ -258,12 +258,12 @@ test.each([
   [
     'common-settings',
     'docs/contracts/common-settings.json',
-    '15039fac23ebb511f7c516b7d4e3f0c6ccfa1f0e'
+    'a1c5b27e78222d30da41e1074b36bad768b3f4e0'
   ],
   [
     'common-settings-result-cases',
     'tests/fixtures/common-settings/result-cases.json',
-    '6d249172b214ab9d3f4697acd8b358d1bc031119'
+    'a7b5cb7ba1b97df9c4f417353f40a8a6f72ebce4'
   ],
   [
     'common-settings-turn-cases',
@@ -288,7 +288,7 @@ test.each([
     expect(provenance).toEqual({
       source_repo: 'dotfiles',
       source_path,
-      source_commit: '4787dc823ca9af699105c8875c8e1a2d9d849bb7',
+      source_commit: '3c9c41bc61ad37c60a07ce5c476a59e640766452',
       source_blob_sha,
       sha256: createHash('sha256').update(content).digest('hex'),
       bytes: content.length

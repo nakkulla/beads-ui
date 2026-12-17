@@ -213,7 +213,7 @@ function lineTimestamp(line, event) {
 }
 
 /**
- * @typedef {{session: string, row: string, confirmed: Record<string, import('./result-record.js').ConfirmedRecord>}} ResultContext
+ * @typedef {{session: string, row: string, prerequisite_handoff?:boolean, confirmed: Record<string, import('./result-record.js').ConfirmedRecord>}} ResultContext
  */
 
 /**
@@ -284,7 +284,12 @@ function readRecordedAnswer(provider, lines, context) {
         row: context.row,
         event_id
       },
-      { session: context.session, turn, row: context.row },
+      {
+        session: context.session,
+        turn,
+        row: context.row,
+        prerequisite_handoff: context.prerequisite_handoff
+      },
       'v1',
       context.confirmed,
       digest

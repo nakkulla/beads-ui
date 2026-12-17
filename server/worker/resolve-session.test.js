@@ -3173,7 +3173,7 @@ test.each([false, true])(
     fs.mkdirSync(scripts, { recursive: true });
     fs.writeFileSync(
       path.join(scripts, 'workflow-result.py'),
-      `print('{"result_record_versions":[1]}')`
+      `print('{"result_record_versions":[1],"prerequisite_handoff":true}')`
     );
     const recordInteractiveSession = vi.fn();
     const { resolver, tmux } = makeLauncher({
@@ -3198,6 +3198,9 @@ test.each([false, true])(
       await resolver.resolve({ workspace: REPO, bead_id: BEAD, failure });
     }
 
+    expect(tmux.calls.find((call) => call[0] === 'open')).not.toContain(
+      'WORKFLOW_PREREQUISITE_HANDOFF=1'
+    );
     expect(tmux.calls.find((call) => call[0] === 'open')).toEqual(
       expect.arrayContaining([
         'WORKFLOW_RESULT_RECORD_VERSION=1',

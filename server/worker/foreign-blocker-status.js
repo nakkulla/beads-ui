@@ -406,7 +406,7 @@ export function foreignBlockerClosedAtFor(bead_id, owner_root, requester_root) {
  * unparsable); `close_reason` is the rig's recorded reason or null. Both are
  * readback for a resume prompt only — the status judgment reads `status`.
  *
- * @typedef {{ ok: true, status: string, closed_at: number|null, close_reason: string|null, owner_root: string }
+ * @typedef {{ ok: true, status: string, closed_at: number|null, close_reason: string|null, owner_root: string, dependencies?:unknown }
  *   | { ok: false, reason: 'no_rig'|'bd_failed'|'unparsable' }} ForeignBlockerQuery
  */
 
@@ -434,7 +434,8 @@ export function foreignBlockerClosedAtFor(bead_id, owner_root, requester_root) {
  * @param {{
  *   listRoots?: () => string[],
  *   issuePrefixFor?: (root_dir: string) => string|null,
- *   runJson?: typeof runBdJsonProjected
+ *   runJson?: typeof runBdJsonProjected,
+ *   include_dependencies?:boolean
  * }} [options] - Test seams; each defaults to the live source.
  * @returns {Promise<ForeignBlockerQuery>}
  */
@@ -520,6 +521,9 @@ export async function queryForeignBlockerStatus(
     ok: true,
     status,
     owner_root,
+    ...(options.include_dependencies
+      ? { dependencies: /** @type {any} */ (shown.data).dependencies }
+      : {}),
     closed_at:
       typeof closed_at === 'number' && closed_at > 0 ? closed_at : null,
     close_reason:

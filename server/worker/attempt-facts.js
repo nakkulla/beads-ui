@@ -22,7 +22,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { catalogModelId } from '../../app/utils/execution-defaults.js';
 import { runShell } from '../bd.js';
-import { negotiatedResultFormat } from './result-record.js';
+import {
+  PREREQUISITE_CAPABILITY,
+  negotiatedResultFormat
+} from './result-record.js';
 
 /**
  * @typedef {(args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>} FactsGitRunner
@@ -161,7 +164,7 @@ export function resultPublisherPath(runner, home_dir = os.homedir()) {
 }
 
 /**
- * @param {{runner: ConversationRuntime, row: string, getConfig: () => {worker_result_record?: boolean}, home_dir?: string}} input
+ * @param {{runner: ConversationRuntime, row: string, getConfig: () => {worker_result_record?: boolean}, home_dir?: string, implementation?:boolean}} input
  * @returns {Promise<import('./result-record.js').ResultFormat>}
  */
 export async function conversationResultFormat(input) {
@@ -178,7 +181,8 @@ export async function conversationResultFormat(input) {
       timeout_ms: 1500
     });
     if (result.code === 0) {
-      const versions = JSON.parse(result.stdout)?.result_record_versions;
+      const capabilities = JSON.parse(result.stdout);
+      const versions = capabilities?.result_record_versions;
       if (
         Array.isArray(versions) &&
         versions.every(Number.isInteger) &&
@@ -188,7 +192,14 @@ export async function conversationResultFormat(input) {
           row: input.row
         }) === 'v1'
       ) {
-        return { ...legacy, result_record_version: 1 };
+        return {
+          ...legacy,
+          result_record_version: 1,
+          ...(input.implementation !== false &&
+          capabilities[PREREQUISITE_CAPABILITY] === true
+            ? { prerequisite_handoff: true }
+            : {})
+        };
       }
     }
   } catch {

@@ -45,6 +45,7 @@ import {
 } from './attempt-facts.js';
 import { workflowReferencePath } from './attempt-facts.js';
 import { isNoProgressStop } from './authoring-evidence.js';
+import { isImplementationSource } from './implementation-attempt.js';
 import {
   DEFAULT_START_TOLERANCE_MS,
   observeProcessIdentity
@@ -779,6 +780,7 @@ export function createDirectionInquiry(deps) {
         };
       }
       const result_format = await conversationResultFormat({
+        implementation: isImplementationSource(attempt),
         runner: target.runner,
         row: bead_id,
         getConfig: deps.getConfig,

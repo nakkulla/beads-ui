@@ -135,6 +135,7 @@
  * @property {string|null} target_base - Merge target base at dispatch.
  * @property {number|null} finished_at - Epoch ms the attempt terminated.
  * @property {string|null} cause - Failure cause shown by the decision tile.
+ * @property {PrerequisiteRequest[]} [prerequisite_requests]
  * @property {'provider_outage'|'account_switch'|'provider_wait'|null} auto_resume_kind - Marks
  * how an attempt was continued after a provider hold: `provider_outage` is the
  * automatic reset resume the no-progress cap counts, `account_switch` is a
@@ -717,7 +718,12 @@
  * `started_at` is written durably right before the exit is called, so a
  * restart never runs it a second time.
  *
+ * @typedef {{attempt_id:string,launched_at:number,identity:string,binding:string,line:string,prerequisite:import('./result-record.js').Prerequisite,use?:{attempt_id:string,reserved_at:number}}} PrerequisiteRequest
+ * @typedef {{state:'pending'|'confirmed'|'blocked',reason:string|null,writes?:number}} Registration
  * @typedef {Object} ConversationHandoff
+ * @property {import('./result-record.js').Prerequisite} [prerequisite]
+ * @property {Record<string, Registration>} [registrations]
+ * @property {string} [prerequisite_error]
  * @property {string} line
  * @property {'result_line'|'button'|'auto_proceed'} source - `auto_proceed`
  * is a `자동 진행` line the server accepted (UI-19sj §3.5): its exit reruns
@@ -742,6 +748,7 @@
  * conversation reopened; null for the other two kinds.
  * @property {number|null} processed_message_at
  * @property {number|null} [result_record_version]
+ * @property {boolean} [prerequisite_handoff]
  * @property {string} [result_record_row]
  * @property {string} [processed_result_identity]
  * @property {Record<string, import('./result-record.js').ConfirmedRecord>} [confirmed_results]
@@ -4871,7 +4878,27 @@ function normalizeConversation(raw) {
           message_at: finiteOrNull(handoff_raw.message_at),
           reserved_at: /** @type {number} */ (handoff_raw.reserved_at),
           target,
-          started_at: finiteOrNull(handoff_raw.started_at)
+          started_at: finiteOrNull(handoff_raw.started_at),
+          // Never downgrade a malformed reservation to an ordinary handoff.
+          // The scheduler checks the original confirmation before every effect.
+          ...(Object.hasOwn(handoff_raw, 'prerequisite')
+            ? {
+                prerequisite:
+                  /** @type {import('./result-record.js').Prerequisite} */ (
+                    handoff_raw.prerequisite
+                  )
+              }
+            : {}),
+          ...(isRecord(handoff_raw.registrations)
+            ? {
+                registrations: /** @type {Record<string,Registration>} */ (
+                  handoff_raw.registrations
+                )
+              }
+            : {}),
+          ...(typeof handoff_raw.prerequisite_error === 'string'
+            ? { prerequisite_error: handoff_raw.prerequisite_error }
+            : {})
         }
       : null;
   const opened_failure = normalizeOpenedFailure(raw.opened_failure);
@@ -4886,7 +4913,11 @@ function normalizeConversation(raw) {
     ...(typeof raw.result_record_row === 'string' && raw.result_record_row
       ? {
           result_record_row: raw.result_record_row,
-          result_record_version: raw.result_record_version === 1 ? 1 : null
+          result_record_version: raw.result_record_version === 1 ? 1 : null,
+          ...(raw.result_record_version === 1 &&
+          raw.prerequisite_handoff === true
+            ? { prerequisite_handoff: true }
+            : {})
         }
       : {}),
     ...(typeof raw.processed_result_identity === 'string'
@@ -5995,6 +6026,9 @@ export function makeAttempt(fields) {
         : null,
     ...(auto_resume_refusal ? { auto_resume_refusal } : {}),
     ...(withdrawn ? { withdrawn } : {}),
+    ...(fields.prerequisite_requests !== undefined
+      ? { prerequisite_requests: fields.prerequisite_requests }
+      : {}),
     cause_detail: isRecord(fields.cause_detail)
       ? /** @type {Attempt['cause_detail']} */ (fields.cause_detail)
       : null,
@@ -14834,7 +14868,7 @@ export function createQueueStore(options = {}) {
      * Persist an attempt record (spec §5.2). CAS-guarded. Keyed by attempt_id.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, attempt: Partial<Attempt> & { attempt_id: string, bead_id: string }, failure_resume_source?: string, queued_repair?: VerifyRepairReservation }} input
+     * @param {{ expected_revision: number, attempt: Partial<Attempt> & { attempt_id: string, bead_id: string }, failure_resume_source?: string, queued_repair?: VerifyRepairReservation, reserve_prerequisites_at?: number }} input
      * @returns {QueueOpResult}
      */
     appendAttempt(workspace, input) {
@@ -14956,11 +14990,40 @@ export function createQueueStore(options = {}) {
         const placement = next.serial_lanes
           .flatMap((lane) => lane.entries)
           .find((row) => row.bead_id === attempt.bead_id)?.shared_placement_id;
-        next.attempts[attempt.attempt_id] = makeAttempt(
+        const child = makeAttempt(
           placement && isImplementationAttempt(attempt)
             ? { ...attempt, shared_placement_id: placement }
             : attempt
         );
+        const reserved_at = input.reserve_prerequisites_at;
+        if (reserved_at !== undefined && child.prerequisite_requests) {
+          // Keep a copy on the originating wait so a rolled-back launch
+          // cannot make an uncertain use available again.
+          const requests = child.prerequisite_requests.slice();
+          for (const [index, request] of requests.entries()) {
+            if (request.use || request.prerequisite.decision_ref === null) {
+              continue;
+            }
+            const origin = next.attempts[request.attempt_id];
+            const original = origin?.prerequisite_requests?.find(
+              (item) => item.identity === request.identity
+            );
+            if (
+              !original ||
+              origin.bead_id !== child.bead_id ||
+              original.use ||
+              original.prerequisite.decision_ref !==
+                request.prerequisite.decision_ref
+            ) {
+              return false;
+            }
+            const use = { attempt_id: child.attempt_id, reserved_at };
+            original.use = use;
+            requests[index] = { ...request, use };
+          }
+          child.prerequisite_requests = requests;
+        }
+        next.attempts[attempt.attempt_id] = child;
         return true;
       });
     },
