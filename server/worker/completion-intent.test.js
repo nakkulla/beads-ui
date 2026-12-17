@@ -6136,19 +6136,18 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
       })
     );
     const gitRun = vi.fn(
-      async (
-        /** @type {string[]} */ args,
-        /** @type {{timeout_ms?:number}} */ _options
-      ) => ({
-        code: 0,
-        stderr: '',
-        stdout:
-          args[0] === 'show'
-            ? '[verify]\nscript = "repo-ops/script/verify"'
-            : args[0] === 'ls-tree'
-              ? `100755 blob ${'d'.repeat(40)}\t${args.at(-1)}`
-              : ''
-      })
+      /** @type {(args:string[], options:{timeout_ms?:number})=>Promise<{code:number,stderr:string,stdout:string}>} */ (
+        async (args) => ({
+          code: 0,
+          stderr: '',
+          stdout:
+            args[0] === 'show'
+              ? '[verify]\nscript = "repo-ops/script/verify"'
+              : args[0] === 'ls-tree'
+                ? `100755 blob ${'d'.repeat(40)}\t${args.at(-1)}`
+                : ''
+        })
+      )
     );
     const driver = actionDriver(store, {
       prActions: {
