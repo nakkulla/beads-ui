@@ -64,7 +64,7 @@ export function deploymentRetryOf(button) {
  * @param {HTMLElement} button
  * @param {string} bead_id
  * @param {number} revision
- * @param {{key:string, merge_pending:Set<string>,cleanup_pending:Set<string>, render:()=>void,send:(type:'worker-merge-queue-add'|'worker-cleanup-retry',payload:Record<string,any>)=>Promise<any>}} options
+ * @param {{key:string, merge_pending:Set<string>,cleanup_pending:Set<string>, render:()=>void,send:(type:'worker-cleanup-retry',payload:Record<string,any>)=>Promise<any>}} options
  */
 export async function skipFailedOperation(button, bead_id, revision, options) {
   const { key, merge_pending, cleanup_pending, render, send } = options;
@@ -88,30 +88,21 @@ export async function skipFailedOperation(button, bead_id, revision, options) {
   if (
     action.confirm &&
     !globalThis.confirm(
-      `PR #${pr} · ${bead_id}\n이 PR의 실패한 ${step}만 건너뛰고 ${pin.stage === 'pre_merge' ? '머지' : '정리'}할까요?\n저장소 설정은 그대로 유지됩니다.`
+      `PR #${pr} · ${bead_id}\n이 PR의 실패하거나 취소된 ${step}만 건너뛰고 정리할까요?\n저장소 설정은 그대로 유지됩니다.`
     )
   ) {
     return null;
   }
-  const pre = pin.stage === 'pre_merge';
-  const pending = pre ? merge_pending : cleanup_pending;
+  const pending = cleanup_pending;
   pending.add(key);
   render();
   try {
-    const response = await send(
-      pre ? 'worker-merge-queue-add' : 'worker-cleanup-retry',
-      { bead_id, skip_failure: pin, expected_revision: revision }
-    );
-    if (!pre) {
-      showCleanupResult(response, false, action.label);
-    } else if (!response?.applied) {
-      showToast(
-        response
-          ? '검증 없이 머지할 수 없습니다. 카드의 현재 상태를 확인하세요.'
-          : '머지 요청 결과를 확인할 수 없습니다.',
-        'warning'
-      );
-    }
+    const response = await send('worker-cleanup-retry', {
+      bead_id,
+      skip_failure: pin,
+      expected_revision: revision
+    });
+    showCleanupResult(response, false, action.label);
   } catch {
     showToast(`${action.label} 결과를 확인할 수 없습니다.`, 'warning');
   } finally {

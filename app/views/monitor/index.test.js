@@ -235,6 +235,7 @@ function workspace(patch = {}) {
   const merged = {
     root_dir: WS_A,
     name: 'repo-a',
+    merge_direct: true,
     revision: 1,
     queue: [],
     serial_lanes: [],
@@ -1840,7 +1841,13 @@ describe('views/monitor card click (UI-nprg)', () => {
           pr_wait: [{ bead_id: 'A-1' }],
           pr_observations: {
             'A-1': {
-              pr: { number: 5, url: 'http://x' },
+              pr: {
+                number: 5,
+                url: 'http://x',
+                state: 'OPEN',
+                base_ref: 'main',
+                head_sha: 'a'.repeat(40)
+              },
               gate: { tier: 'ready', enabled: true, gate_badge: 'ok' }
             }
           }
@@ -1853,7 +1860,7 @@ describe('views/monitor card click (UI-nprg)', () => {
     click(mount, '.worker-mini__merge');
 
     expect(gotoIssue).not.toHaveBeenCalled();
-    expect(sent[0].type).toBe('worker-merge-queue-add');
+    expect(sent[0].type).toBe('worker-merge-direct');
   });
 });
 
@@ -6364,7 +6371,13 @@ describe('views/monitor PR 대기 보관 (UI-sd12 §3.4)', () => {
     const out = {};
     for (const bead_id of bead_ids) {
       out[bead_id] = {
-        pr: { number: 5, url: 'http://x' },
+        pr: {
+          number: 5,
+          url: 'http://x',
+          state: 'OPEN',
+          base_ref: 'main',
+          head_sha: 'a'.repeat(40)
+        },
         gate: { tier: 'ready', enabled: true, gate_badge: 'ok' }
       };
     }
@@ -7222,7 +7235,13 @@ describe('views/monitor withdrawn discard recovery', () => {
 
 describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
   const GREEN = {
-    pr: { number: 7, url: 'https://github.com/o/r/pull/7' },
+    pr: {
+      number: 7,
+      url: 'https://github.com/o/r/pull/7',
+      state: 'OPEN',
+      base_ref: 'main',
+      head_sha: 'a'.repeat(40)
+    },
     gate: {
       enabled: true,
       tier: 'eligible',
@@ -7362,7 +7381,7 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
     ).toBeNull();
   });
 
-  test('labels a review-hold row button 리뷰 후 머지', () => {
+  test('labels a review-hold row button 머지', () => {
     const { mount, view } = setup({
       workspaces: [
         workspace({
@@ -7377,10 +7396,10 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
 
     expect(
       el(mount, '#monitor-pr_wait .worker-mini__merge')?.textContent?.trim()
-    ).toBe('리뷰 후 머지');
+    ).toBe('머지');
   });
 
-  test('labels a queued row without an authority 다시 머지', () => {
+  test('labels a queued row without an authority 머지', () => {
     const { mount, view } = setup({
       workspaces: [
         workspace({
@@ -7396,7 +7415,7 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
 
     expect(
       el(mount, '#monitor-pr_wait .worker-mini__merge')?.textContent?.trim()
-    ).toBe('다시 머지');
+    ).toBe('머지');
   });
 
   test('labels a stopped cleanup [정리 재시도] beside [세션에서 이어가기]', () => {
@@ -7477,7 +7496,7 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
       workspaces: [queue],
       workspaces_state: [state()],
       transport: async (type) =>
-        type === 'worker-merge-queue-add'
+        type === 'worker-merge-direct'
           ? {
               applied: true,
               queue: {
@@ -7639,7 +7658,7 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
 
     test('toasts the connection-wait notice for a refused [머지] click', async () => {
       const mount = mountClickable(async (type) =>
-        type === 'worker-merge-queue-add'
+        type === 'worker-merge-direct'
           ? {
               applied: false,
               conflict: false,
@@ -7661,7 +7680,7 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
 
     test('toasts the class phrase and reason of a permanently refused [머지] click', async () => {
       const mount = mountClickable(async (type) =>
-        type === 'worker-merge-queue-add'
+        type === 'worker-merge-direct'
           ? {
               applied: false,
               conflict: false,
@@ -7682,7 +7701,7 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
 
     test('raises no refusal toast for a queued [머지] click', async () => {
       const mount = mountClickable(async (type) =>
-        type === 'worker-merge-queue-add'
+        type === 'worker-merge-direct'
           ? { applied: true, conflict: false, queued: 1 }
           : null
       );

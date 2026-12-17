@@ -503,17 +503,28 @@ describe('runBulkApply preset path', () => {
     });
   });
 
-  test('marks a first response without applied as failed', async () => {
-    const send = vi.fn().mockResolvedValue({
-      applied: false,
-      queue_applied: false,
-      queue_conflict: true
-    });
-    const targets = [target('/repo/a', 'a', 1)];
+  test('skips the conflicting profile without overwriting it and continues the batch', async () => {
+    const send = vi.fn(async (_type, payload) =>
+      payload.root_dir === '/repo/0' && payload.expected_queue_revision === 1
+        ? {
+            applied: false,
+            queue_applied: false,
+            queue_conflict: true,
+            queue: { revision: 2 }
+          }
+        : { applied: true, queue_applied: true }
+    );
+    const targets = Array.from({ length: BULK_PARALLEL + 1 }, (_, i) =>
+      target(`/repo/${i}`, String(i), 1)
+    );
 
     const results = await runBulkApply({ targets, send, adopt: vi.fn() });
 
-    expect(results[0].state).toBe('failed');
+    expect(results.map((result) => result.state)).toEqual([
+      'failed',
+      ...Array(BULK_PARALLEL).fill('applied')
+    ]);
+    expect(send).toHaveBeenCalledTimes(targets.length);
   });
 
   test('marks only targets not yet started as skipped on a preset conflict', async () => {

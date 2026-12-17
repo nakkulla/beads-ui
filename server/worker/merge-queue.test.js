@@ -7406,3 +7406,61 @@ describe('worker/merge-queue — GitHub hold notification (UI-aui8 §3.6, §3.8)
     );
   });
 });
+
+test('promotes an existing slot once and skips the ordinary probe for a pinned click', async () => {
+  const store = seed(['UI-1']);
+  const pin = {
+    bead_id: 'UI-1',
+    pr_url: 'https://github.com/o/r/pull/304',
+    pr_number: 304,
+    head_sha: 'a'.repeat(40),
+    target_base: 'main'
+  };
+  const request = () =>
+    store.enqueueDirectMerge(WS, {
+      ...pin,
+      expected_revision: store.snapshot(WS).revision
+    });
+  const first = request();
+  const probeMergeability = vi.fn();
+  const merge = vi.fn(async () => ({
+    ok: true,
+    action: 'merged',
+    reason: null
+  }));
+
+  const duplicate = request();
+  const restored = createQueueStore();
+  await driver(restored, { merge, probeMergeability }).kick();
+
+  expect(duplicate.queue.merge_queue).toEqual(first.queue.merge_queue);
+  expect(merge).toHaveBeenCalledTimes(1);
+  expect(probeMergeability).not.toHaveBeenCalled();
+});
+
+test('revokes a direct click when cancelled before its turn', () => {
+  const store = seed(['UI-1']);
+  const pin = {
+    bead_id: 'UI-1',
+    pr_url: 'https://github.com/o/r/pull/304',
+    pr_number: 304,
+    head_sha: 'a'.repeat(40),
+    target_base: 'main'
+  };
+  const queued = store.enqueueDirectMerge(WS, {
+    ...pin,
+    expected_revision: store.snapshot(WS).revision
+  });
+  const authority = queued.queue.merge_queue[0].authority;
+  if (!authority) {
+    throw new Error('missing authority');
+  }
+
+  store.cancelMerge(WS, {
+    bead_id: 'UI-1',
+    expected_revision: queued.queue.revision
+  });
+  const spent = store.recordDirectMerge(WS, authority, 'calling');
+
+  expect(spent.ok).toBe(false);
+});

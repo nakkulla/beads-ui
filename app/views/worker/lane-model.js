@@ -475,6 +475,7 @@ const DONE_KIND_LABELS = {
  * @property {string} tmux_session
  * @property {string} tmux_window
  * @property {'starting'|'live'|'exiting'} state
+ * @property {string|null} [settled_by]
  * @property {number|null} settled_at
  * @property {number} launched_at
  * @property {string|null} discord_url
@@ -3568,6 +3569,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
         tmux_window: record.tmux_window,
         state: record.state,
         settled_at: record.settled_at,
+        settled_by: record.settled_by,
         launched_at: record.launched_at,
         discord_url: record.discord_url ?? null,
         discord_state: record.discord_state,

@@ -23482,6 +23482,10 @@ export function createScheduler(deps) {
         record,
         deps.store.snapshot(workspace).interactive_sessions[key]
       );
+      // A merged PR releases the resolver's ownership but leaves the conversation open.
+      if (record.settled_by === 'merged') {
+        continue;
+      }
       if (record.state === 'exiting') {
         if (
           record.exit_requested_at !== null &&
@@ -35101,7 +35105,7 @@ export function createScheduler(deps) {
             pr_url,
             repair,
             attempt.exit === 0
-              ? '변경 없음 · 진단 결과와 별도로 Worker 검증 대기 · [검증 후 머지]로 재검증'
+              ? '변경 없음 · 진단 결과와 별도로 Worker 검증 대기 · [머지]는 검증 생략'
               : null
           );
           continue;

@@ -1,5 +1,5 @@
 /**
- * @typedef {{stage:'deploy'|'post_merge'|'pre_merge', bead_id:string, pr_url:string, operation_id:string, target_base:string, target_sha:string, merge_sha:string|null, base_sha:string, head_sha:string}} FailureSkip
+ * @typedef {{stage:'deploy'|'post_merge', bead_id:string, pr_url:string, operation_id:string, target_base:string, target_sha:string, merge_sha:string|null, base_sha:string, head_sha:string}} FailureSkip
  * @import { Queue, RepoOperation } from './queue-store.js'
  */
 
@@ -15,24 +15,26 @@ function sha(value) {
 export function isFailureSkip(pin) {
   return (
     !!pin &&
-    ['pre_merge', 'post_merge', 'deploy'].includes(pin.stage) &&
+    ['post_merge', 'deploy'].includes(pin.stage) &&
     [pin.bead_id, pin.pr_url, pin.operation_id, pin.target_base].every(
       (value) => typeof value === 'string' && value.length > 0
     ) &&
     [pin.base_sha, pin.head_sha, pin.target_sha].every(sha) &&
-    (pin.stage === 'pre_merge' ? pin.merge_sha === null : sha(pin.merge_sha))
+    sha(pin.merge_sha)
   );
 }
 
 /**
  * @param {RepoOperation} op
  */
-function stopped(op) {
+export function stopped(op) {
   return (
-    op.state === 'failed' &&
-    op.failure &&
-    !op.failure.interrupted &&
-    op.retry?.outcome !== 'pending' &&
+    ((op.state === 'failed' && !!op.failure) ||
+      (op.state === 'cancelled' &&
+        op.cancellation_reason === 'user_request' &&
+        !op.hold_reason)) &&
+    !op.failure?.interrupted &&
+    (op.state === 'cancelled' || op.retry?.outcome !== 'pending') &&
     !op.execution_hold &&
     !op.recovery?.outcome_uncertain &&
     !op.deploy_evidence_invalid &&
@@ -40,8 +42,8 @@ function stopped(op) {
     !op.superseded_by &&
     op.source !== 'manual' &&
     Number.isFinite(op.finished_at) &&
-    !/timeout|timed_out|unknown|unconfirmed|interrupted|condition_wait/.test(
-      op.failure.code
+    !/timeout|timed_out|unknown|unconfirmed|interrupted|condition_wait|unobserved/.test(
+      op.failure?.code || ''
     )
   );
 }
@@ -61,6 +63,9 @@ export function cleanupSkip(queue, bead_id, repo) {
     !row?.pr_url ||
     row.cleanup_cursor !== 'repo_operations' ||
     stop?.step !== 'repo_operations' ||
+    /timeout|timed_out|unknown|unconfirmed|interrupted|condition_wait|unobserved/.test(
+      stop.reason
+    ) ||
     !row.merge_sha ||
     !row.cleanup_target_sha ||
     !row.cleanup_head_sha ||
@@ -135,74 +140,6 @@ export function cleanupSkip(queue, bead_id, repo) {
     merge_sha: row.merge_sha,
     base_sha: op.effective_base_sha,
     head_sha: row.cleanup_head_sha
-  };
-  return isFailureSkip(pin) ? pin : null;
-}
-
-/**
- * Each PR sharing a candidate tree has its own verified head and URL.
- *
- * @param {Queue} queue
- * @param {string} bead_id
- * @param {string} repo
- * @param {any} pr
- * @param {string} base_sha
- * @returns {FailureSkip|null}
- */
-export function mergeSkip(queue, bead_id, repo, pr, base_sha) {
-  if (
-    pr?.state !== 'OPEN' ||
-    queue.cleanup_failed?.[bead_id] ||
-    queue.pr_wait.some(
-      (row) =>
-        row.bead_id === bead_id &&
-        (row.merge_sha || (row.pr_url && row.pr_url !== pr.url))
-    )
-  ) {
-    return null;
-  }
-  const matches = Object.entries(queue.repo_operations).filter(([, op]) => {
-    const binding = op.pr_verifications?.[bead_id];
-    return (
-      op.repo_id === repo &&
-      op.kind === 'verify' &&
-      op.verify_stage === 'pre_merge' &&
-      op.target !== 'base_only' &&
-      op.target_base === pr.base_ref &&
-      op.effective_base_sha === base_sha &&
-      binding &&
-      binding.pr_url === pr.url &&
-      binding.pr_number === pr.number &&
-      binding.head_sha === pr.head_sha &&
-      op.verify_head_shas?.includes(pr.head_sha) &&
-      op.subjects?.some(
-        (s) => s.bead_id === bead_id && s.merged_sha === pr.head_sha
-      ) &&
-      !op.superseded_by
-    );
-  });
-  const tips = matches.filter(
-    ([id]) =>
-      !Object.values(queue.repo_operations).some((op) => op.retry_of === id)
-  );
-  if (tips.length !== 1) {
-    return null;
-  }
-  const [operation_id, op] = tips[0];
-  const prior = op.pr_skips?.[bead_id];
-  if (!stopped(op) || (prior && !prior.merge_rejected)) {
-    return null;
-  }
-  const pin = {
-    stage: 'pre_merge',
-    bead_id,
-    operation_id,
-    pr_url: pr.url,
-    head_sha: pr.head_sha,
-    base_sha,
-    target_base: pr.base_ref,
-    target_sha: pr.head_sha,
-    merge_sha: null
   };
   return isFailureSkip(pin) ? pin : null;
 }

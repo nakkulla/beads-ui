@@ -800,6 +800,17 @@ describe('worker/gh — write operations (worker-phase2 §6)', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
+  test.each([
+    ['Head branch is out of date. Update the branch first.', 'base_behind'],
+    ['Merge conflict', 'conflict']
+  ])('recognizes a GitHub rejection for %s', async (stderr, reason) => {
+    const run = makeRun({ code: 1, stderr });
+
+    const result = await makeGh(run).mergeSquash('/repo', 304, 'a'.repeat(40));
+
+    expect(result).toMatchObject({ state: 'error', reason });
+  });
+
   test('reports a refused merge as an error, never as a merge', async () => {
     const run = makeRun({ code: 1, stderr: 'not mergeable' });
 

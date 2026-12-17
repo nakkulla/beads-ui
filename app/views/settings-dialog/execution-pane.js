@@ -1449,6 +1449,7 @@ export function createExecutionPane(mount_element, binding) {
         root_dir !== null &&
         res &&
         res.queue_applied === false &&
+        res.queue_conflict !== true &&
         !session_revision
       ) {
         const fresh =

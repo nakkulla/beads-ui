@@ -7,7 +7,11 @@ import {
 import { sharedFixture } from '../../test/shared-group.js';
 import { createQueueStore } from './queue-store.js';
 import { matchesSharedRequest } from './shared-design.js';
-import { finishSharedSpec, sharedLandingEvidence } from './shared-finish.js';
+import {
+  completedSharedEvidence,
+  finishSharedSpec,
+  sharedLandingEvidence
+} from './shared-finish.js';
 import { sharedPlacement } from './shared-placement.js';
 
 function landingFixture() {
@@ -616,3 +620,90 @@ test('excludes a held issue and does not adopt an unrelated placement after time
   });
   expect(writes).toEqual([f.owner]);
 }, 20000);
+
+test('accepts the completed session landing without rewriting its evidence', async () => {
+  const f = sharedFixture();
+  const row = f.rows[f.ids[0]];
+  row.status = 'closed';
+  const landing = f.members.provider.base_sha;
+  row.metadata.shared_result = {
+    revision: f.revision,
+    landing,
+    verified: true,
+    deployed: true,
+    verify: 'session:tsc+lint+build+test@4133db33',
+    deploy: 'session:run-repo-ops-deploy@' + landing
+  };
+  const writes = /** @type {string[]} */ ([]);
+
+  await finishSharedSpec(
+    f.owner,
+    row,
+    { landing, verify: 'repo-op:dbf0974c', deploy: 'repo-op:292c29fd' },
+    {
+      ...f.options,
+      write: async (_root, _id, key) => {
+        writes.push(key);
+      }
+    }
+  );
+
+  expect(writes).not.toContain('shared_result');
+}, 30000);
+
+test('adopts the completed session landing when Worker evidence is missing', () => {
+  const landing = 'a'.repeat(40);
+  const metadata = {
+    shared_result: {
+      revision: 'b'.repeat(40),
+      landing,
+      verified: true,
+      deployed: true,
+      verify: 'repo-op:08901f61',
+      deploy: 'session:run-repo-ops-deploy@' + landing
+    }
+  };
+
+  const evidence = completedSharedEvidence(metadata, landing);
+
+  expect(evidence).toEqual({
+    landing,
+    verify: 'repo-op:08901f61',
+    deploy: 'session:run-repo-ops-deploy@' + landing
+  });
+});
+
+test('refuses a completed record for another landing', () => {
+  const metadata = {
+    shared_result: {
+      revision: 'b'.repeat(40),
+      landing: 'c'.repeat(40),
+      verified: true,
+      deployed: true,
+      verify: 'repo-op:08901f61',
+      deploy: 'repo-op:292c29fd'
+    }
+  };
+
+  const evidence = completedSharedEvidence(metadata, 'a'.repeat(40));
+
+  expect(evidence).toBeNull();
+});
+
+test('refuses an unfinished record for the same landing', () => {
+  const landing = 'a'.repeat(40);
+  const metadata = {
+    shared_result: {
+      revision: 'b'.repeat(40),
+      landing,
+      verified: true,
+      deployed: false,
+      verify: 'repo-op:08901f61',
+      deploy: 'repo-op:292c29fd'
+    }
+  };
+
+  const evidence = completedSharedEvidence(metadata, landing);
+
+  expect(evidence).toBeNull();
+});
