@@ -620,6 +620,7 @@ describe('interactive session persistence', () => {
       result_record_version: 1,
       result_record_row: 'B1',
       prerequisite_handoff: true,
+      prerequisite_check: true,
       message_excerpt: '범위 밖입니다',
       result: { kind: 'handoff', line: '인계 · 범위 확장 승인', at: 41 },
       handoff: {
@@ -627,8 +628,11 @@ describe('interactive session persistence', () => {
         source: 'result_line',
         message_at: 40,
         reserved_at: 41,
+        prerequisite_check: true,
         prerequisite: {
-          items: [{ id: 'UI-two', condition: '완료' }],
+          items: [
+            { id: 'UI-two', condition: '완료', check: { kind: 'closed' } }
+          ],
           source: 'session',
           progress: '조사',
           remaining: '검증',

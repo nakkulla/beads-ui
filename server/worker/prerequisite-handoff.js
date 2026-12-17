@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { RETRY_MAX } from './failure-class.js';
 import {
@@ -5,7 +6,7 @@ import {
   queryForeignBlockerStatus
 } from './foreign-blocker-status.js';
 import { NO_CHANGE_CLOSE_REASON_RE } from './quickfix-landing.js';
-import { validPrerequisite } from './result-record.js';
+import { canonicalJson, validPrerequisite } from './result-record.js';
 import { queueFilePath } from './state-paths.js';
 
 /**
@@ -35,6 +36,9 @@ export function hasDeferReason(value) {
 /** @typedef {import('./scheduler.js').SchedulerDeps} SchedulerDeps */
 /** @typedef {import('./queue-store.js').Registration} Registration */
 /** @typedef {import('./queue-store.js').PrerequisiteRequest} PrerequisiteRequest */
+/** @typedef {import('./queue-store.js').PrerequisiteEvidence} PrerequisiteEvidence */
+/** @typedef {import('./result-record.js').PrerequisiteCheck} PrerequisiteCheck */
+/** @typedef {import('./result-record.js').PrerequisiteItem} PrerequisiteItem */
 
 /**
  * Accept the single-issue and batch shapes of bd dep list. A malformed
@@ -85,7 +89,7 @@ async function targetFacts(
     const found = await queryForeignBlockerStatus(id, workspace, {
       include_dependencies: true
     });
-    if (!found.ok) {
+    if (!found.ok || !found.owner_root || found.owner_root === workspace) {
       throw new Error('선행 저장소 미확인');
     }
     return found;
@@ -237,20 +241,65 @@ export async function registerPrerequisite(
   return false;
 }
 
+/** @param {unknown} value */
+function digest(value) {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
 /**
- * The Worker verifies merge ancestry. For other conditions the session
- * checks the original wording before entering the dependent step.
+ * The first persisted copy was made before the conversation could disappear.
+ * A new reader must not infer its format from the item keys.
  *
- * @param {SchedulerDeps} deps
- * @param {string} workspace
- * @param {string} id
- * @param {string} cwd
- * @param {string} condition
+ * @param {PrerequisiteRequest[]} requests
+ * @param {string} root
  */
-async function conditionEvidence(deps, workspace, id, cwd, condition) {
-  const git = deps.gitRun;
+export function validPrerequisiteRequests(requests, root) {
+  if (!Array.isArray(requests)) {
+    return false;
+  }
+  /** @type {Set<string>} */
+  const seen = new Set();
+  return requests.every((request) => {
+    if (!request || !request.identity || seen.has(request.identity)) {
+      return false;
+    }
+    seen.add(request.identity);
+    const { binding, prerequisite, prerequisite_check, prerequisite_digest } =
+      request;
+    if (!validPrerequisite(prerequisite, root, prerequisite_check === true)) {
+      return false;
+    }
+    try {
+      const [session, turn, row] = JSON.parse(binding);
+      return (
+        typeof session === 'string' &&
+        !!session &&
+        typeof turn === 'string' &&
+        !!turn &&
+        row === root &&
+        (prerequisite_check === true
+          ? prerequisite_digest === digest([binding, prerequisite])
+          : prerequisite_check === undefined &&
+            prerequisite_digest === undefined)
+      );
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Only old requests use the text grammar.
+ *
+ * @param {PrerequisiteItem} item
+ * @returns {PrerequisiteCheck|null}
+ */
+function checkFor({ condition, check }) {
+  if (check) {
+    return check;
+  }
   if (!/병합|merge/iu.test(condition)) {
-    return 'closed';
+    return { kind: 'verify' };
   }
   const merge =
     /^(?:merge|병합) ([0-9a-f]{40}) (?:into )?([A-Za-z0-9][A-Za-z0-9._/-]*)$/iu.exec(
@@ -258,26 +307,64 @@ async function conditionEvidence(deps, workspace, id, cwd, condition) {
     );
   const branch_only = /^([A-Za-z0-9][A-Za-z0-9._/-]*) 병합$/u.exec(condition);
   const branch = merge?.[2] ?? branch_only?.[1];
-  if (
-    !git ||
-    !branch ||
-    !cwd ||
-    branch.includes('..') ||
-    branch.includes('//')
-  ) {
+  if (!branch || branch.includes('..') || branch.includes('//')) {
     return null;
   }
-  let sha = merge?.[1];
-  if (!sha) {
-    const queue =
-      cwd === workspace
-        ? deps.store.snapshot(workspace)
-        : JSON.parse(readFileSync(queueFilePath(cwd), 'utf8'));
-    sha = queue.done?.find(
-      (/** @type {any} */ row) => row.bead_id === id
-    )?.merge_sha;
+  return { kind: 'merge', branch, sha: merge?.[1] ?? 'merge_sha' };
+}
+
+const COMMIT = /^[0-9A-Fa-f]{40}$/;
+
+/** @param {unknown} done
+ * @param {string} id
+ */
+function completionCommit(done, id) {
+  if (!Array.isArray(done)) {
+    return null;
   }
-  if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/iu.test(sha)) {
+  /** @type {Set<string>} */
+  const commits = new Set();
+  for (const row of done) {
+    if (row?.bead_id !== id) {
+      continue;
+    }
+    const others = row.other_merge_shas ?? [];
+    if (!Array.isArray(others)) {
+      return null;
+    }
+    for (const sha of [row.merge_sha, ...others]) {
+      if (typeof sha !== 'string' || !COMMIT.test(sha)) {
+        return null;
+      }
+      commits.add(sha.toLowerCase());
+    }
+  }
+  return commits.size === 1 ? [...commits][0] : null;
+}
+
+/**
+ * @param {SchedulerDeps} deps
+ * @param {string} workspace
+ * @param {string} id
+ * @param {string} cwd
+ * @param {Extract<PrerequisiteCheck,{kind:'merge'}>} check
+ */
+async function mergeEvidence(deps, workspace, id, cwd, check) {
+  const git = deps.gitRun;
+  if (!git || !cwd) {
+    return null;
+  }
+  const { branch, sha } = check;
+  const commit =
+    sha === 'merge_sha'
+      ? completionCommit(
+          cwd === workspace
+            ? deps.store.snapshot(workspace).done
+            : JSON.parse(readFileSync(queueFilePath(cwd), 'utf8')).done,
+          id
+        )
+      : sha.toLowerCase();
+  if (!commit) {
     return null;
   }
   const tip = await git(
@@ -285,13 +372,50 @@ async function conditionEvidence(deps, workspace, id, cwd, condition) {
     { cwd }
   );
   const oid = tip.stdout.trim();
-  if (tip.code !== 0 || !/^[0-9a-f]{40}$/iu.test(oid)) {
+  if (tip.code !== 0 || !COMMIT.test(oid)) {
     return null;
   }
-  const contained = await git(['merge-base', '--is-ancestor', sha, oid], {
+  const contained = await git(['merge-base', '--is-ancestor', commit, oid], {
     cwd
   });
-  return contained.code === 0 ? `${sha} → ${branch} @ ${oid}` : null;
+  return contained.code === 0 ? { commit, branch, tip: oid } : null;
+}
+
+/**
+ * A one-use reservation can change after verification. It is deliberately
+ * separate from the evidence binding.
+ *
+ * @param {PrerequisiteRequest} request
+ * @param {PrerequisiteEvidence[]} items
+ */
+function evidenceDigest(request, items) {
+  return digest([
+    request.attempt_id,
+    request.identity,
+    request.binding,
+    request.prerequisite,
+    items
+  ]);
+}
+
+/** @param {PrerequisiteRequest[]} requests */
+export function needsPrerequisiteEvidence(requests) {
+  return requests.some((request) => {
+    const { evidence } = request;
+    if (!evidence) {
+      return (
+        request.prerequisite_check === true ||
+        request.prerequisite.items.some(
+          (item) => checkFor(item)?.kind !== 'verify'
+        )
+      );
+    }
+    return (
+      !Array.isArray(evidence.items) ||
+      evidence.items.length !== request.prerequisite.items.length ||
+      evidence.digest !== evidenceDigest(request, evidence.items)
+    );
+  });
 }
 
 /**
@@ -330,9 +454,14 @@ export function prerequisiteBlock(requests, attempts) {
       );
     }
     for (const item of prerequisite.items) {
-      if (!/병합|merge/iu.test(item.condition)) {
+      const check = checkFor(item);
+      if (check?.kind === 'verify') {
         lines.push(
-          `${item.id} · ${item.condition} · 세션이 의존 단계 전에 이 조건을 직접 확인한다`
+          `${item.id} · ${item.condition} · 세션이 의존 단계 전에 이 조건을 직접 확인한다. 확인할 수 없으면 해당 단계를 멈추고 이유를 남긴다.`
+        );
+      } else if (check?.kind === 'merge') {
+        lines.push(
+          `${item.id} · ${item.condition} · 의존 단계 전에 원래 요구와 위 병합 증거를 대조한다. 배포 등 추가 조건은 따로 확인한다. 확인할 수 없으면 해당 단계를 멈추고 이유를 남긴다.`
         );
       }
     }
@@ -346,7 +475,7 @@ export function prerequisiteBlock(requests, attempts) {
  * @param {string} root
  * @param {PrerequisiteRequest[]} requests
  * @param {{id:string}[]} blockers
- * @returns {Promise<{ok:true,block:string}|{ok:false,reason:string}>}
+ * @returns {Promise<{ok:true,block:string,requests:PrerequisiteRequest[]}|{ok:false,reason:string}>}
  */
 export async function verifyPrerequisites(
   deps,
@@ -370,30 +499,26 @@ export async function verifyPrerequisites(
     const edges = relations(original.dependencies, root);
     const listed = await deps.bd.listDeps?.(root);
     const confirmed = relations(listed, root);
-    const items = requests.flatMap((request) => {
-      if (!validPrerequisite(request.prerequisite, root)) {
-        throw new Error('invalid_record');
-      }
-      return request.prerequisite.items;
-    });
+    if (!validPrerequisiteRequests(requests, root)) {
+      return { ok: false, reason: '선행 인계 기록 미확인' };
+    }
     const required = new Set(blockers.map((blocker) => blocker.id));
-    for (const [id, type] of edges) {
+    for (const [id, type] of [...edges, ...confirmed]) {
       if (type === 'blocks') {
         required.add(id);
       }
     }
-    for (const id of required) {
-      if (!items.some((item) => item.id === id)) {
-        items.push({ id, condition: 'closed' });
+    for (const request of requests) {
+      for (const item of request.prerequisite.items) {
+        required.add(item.id);
       }
     }
-    if (!items.length) {
+    if (!required.size) {
       return { ok: false, reason: '선행 기록 미확인' };
     }
-    const lines = [
-      prerequisiteBlock(requests, deps.store.snapshot(workspace).attempts)
-    ];
-    for (const { id, condition } of items) {
+    /** @type {Map<string,Pick<PrerequisiteEvidence,'owner_root'|'close_reason'|'closed_at'>>} */
+    const closures = new Map();
+    for (const id of required) {
       target = id;
       if (edges.get(id) !== 'blocks' || confirmed.get(id) !== 'blocks') {
         return { ok: false, reason: `${id} · blocks 관계 미확인` };
@@ -414,27 +539,59 @@ export async function verifyPrerequisites(
       ) {
         return { ok: false, reason: `${id} · 완료 사유 미확인` };
       }
-      const evidence = await conditionEvidence(
-        deps,
-        workspace,
-        id,
-        facts.owner_root,
-        condition
-      );
-      if (!evidence) {
-        return { ok: false, reason: `${id} · 완료 조건 미확인` };
+      closures.set(id, {
+        owner_root: facts.owner_root,
+        close_reason: reason,
+        closed_at: facts.closed_at ?? null
+      });
+    }
+    /** @type {PrerequisiteRequest[]} */
+    const verified = [];
+    for (const request of requests) {
+      /** @type {PrerequisiteEvidence[]} */
+      const items = [];
+      for (const item of request.prerequisite.items) {
+        target = item.id;
+        const closure = closures.get(target);
+        const check = checkFor(item);
+        if (!closure || !check) {
+          return { ok: false, reason: `${target} · 완료 조건 미확인` };
+        }
+        /** @type {PrerequisiteEvidence} */
+        const evidence = { ...item, ...closure };
+        if (check.kind === 'merge') {
+          const merge = await mergeEvidence(
+            deps,
+            workspace,
+            target,
+            closure.owner_root,
+            check
+          );
+          if (!merge) {
+            return {
+              ok: false,
+              reason: `${target} · ${check.branch} 커밋 포함 미확인`
+            };
+          }
+          evidence.merge = merge;
+        }
+        items.push(evidence);
+        required.delete(target);
       }
+      verified.push({
+        ...request,
+        evidence: { items, digest: evidenceDigest(request, items) }
+      });
+    }
+    const lines = [
+      prerequisiteBlock(verified, deps.store.snapshot(workspace).attempts)
+    ];
+    for (const id of required) {
       lines.push(
-        JSON.stringify({
-          id,
-          condition,
-          evidence,
-          close_reason: reason,
-          closed_at: facts.closed_at
-        })
+        JSON.stringify({ id, evidence: 'closed', ...closures.get(id) })
       );
     }
-    return { ok: true, block: lines.join('\n') };
+    return { ok: true, block: lines.join('\n'), requests: verified };
   } catch {
     return { ok: false, reason: `${target} · 선행 증거 조회 실패` };
   }
