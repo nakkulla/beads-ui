@@ -1478,44 +1478,54 @@ describe('createExecutionPane bound to another repo', () => {
     ]);
   });
 
-  test('retries a preset apply whose queue half lost the CAS', async () => {
-    let seen = 0;
-    const { root, pane, calls } = mount({
-      root_dir: REPO_B,
-      presets: {
-        revision: 4,
-        presets: [{ id: 'p1', name: 'p', settings: { impl_runtime: 'codex' } }]
-      },
-      transport: async (/** @type {string} */ type) => {
-        if (type !== 'apply-impl-preset-global') {
-          return { values: {}, warnings: [] };
+  test.each([
+    { queue_conflict: true, revisions: [3] },
+    { queue_conflict: undefined, revisions: [3, 21] }
+  ])(
+    'retries a legacy preset save only without an explicit conflict ($queue_conflict)',
+    async ({ queue_conflict, revisions }) => {
+      let seen = 0;
+      const { root, pane, calls } = mount({
+        root_dir: REPO_B,
+        presets: {
+          revision: 4,
+          presets: [
+            { id: 'p1', name: 'p', settings: { impl_runtime: 'codex' } }
+          ]
+        },
+        transport: async (/** @type {string} */ type) => {
+          if (type !== 'apply-impl-preset-global') {
+            return { values: {}, warnings: [] };
+          }
+          seen += 1;
+          return seen === 1
+            ? {
+                applied: true,
+                values: {},
+                warnings: [],
+                queue_applied: false,
+                queue_conflict,
+                queue: { revision: 21 }
+              }
+            : { applied: true, values: {}, warnings: [], queue_applied: true };
         }
-        seen += 1;
-        return seen === 1
-          ? {
-              applied: true,
-              values: {},
-              warnings: [],
-              queue_applied: false,
-              queue: { revision: 21 }
-            }
-          : { applied: true, values: {}, warnings: [], queue_applied: true };
-      }
-    });
-    await pane.load();
+      });
+      await pane.load();
 
-    const select = /** @type {HTMLSelectElement} */ (
-      el(root, '[aria-label="실행 프리셋"]')
-    );
-    select.value = 'p1';
-    select.dispatchEvent(new Event('change', { bubbles: true }));
-    el(root, '[data-preset-apply-global]').click();
-    await settle();
+      const select = /** @type {HTMLSelectElement} */ (
+        el(root, '[aria-label="실행 프리셋"]')
+      );
+      select.value = 'p1';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      el(root, '[data-preset-apply-global]').click();
+      await settle();
 
-    const payloads = payloadsOf(calls, 'apply-impl-preset-global');
-    expect(payloads).toHaveLength(2);
-    expect(payloads[1].expected_queue_revision).toBe(21);
-  });
+      const payloads = payloadsOf(calls, 'apply-impl-preset-global');
+      expect(
+        payloads.map((payload) => payload.expected_queue_revision)
+      ).toEqual(revisions);
+    }
+  );
 });
 
 describe('createExecutionPane limit policy section', () => {

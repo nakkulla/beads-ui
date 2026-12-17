@@ -9513,6 +9513,10 @@ export function createQueueStore(options = {}) {
 
   /** @type {Map<string, Queue>} */
   const cache = new Map();
+  // Profile writes include clearing an already-null identity before a kv write.
+  // Comparing just the values would miss that reservation.
+  /** @type {Map<string, Record<string, number>>} */
+  const profile_revisions = new Map();
   /** @type {WeakMap<Queue, { holds_key: string, queue: Queue }>} */
   const exports = new WeakMap();
   /** @type {Map<string, Map<number, string>>} */
@@ -9656,6 +9660,11 @@ export function createQueueStore(options = {}) {
     // Stay OFF until this workspace finishes recovery.
     q.auto_advance = false;
     cache.set(key, deepFreeze(q));
+    // A cold load cannot vouch for any earlier revision.
+    profile_revisions.set(key, {
+      applied_exec_preset: q.revision,
+      applied_quick_fix_preset: q.revision
+    });
     rememberPlacementFingerprint(workspace, q);
     return q;
   }
@@ -10474,6 +10483,21 @@ export function createQueueStore(options = {}) {
   }
 
   /**
+   * @param {string} workspace
+   * @param {QueueOpResult} result
+   * @param {Iterable<string>} fields
+   */
+  function recordProfileWrite(workspace, result, fields) {
+    const revisions = profile_revisions.get(keyFor(workspace));
+    if (result.ok && revisions) {
+      for (const field of fields) {
+        revisions[field] = result.queue.revision;
+      }
+    }
+    return result;
+  }
+
+  /**
    * Apply a scheduler-owned mutation WITHOUT a revision CAS. Client drags use
    * the CAS-guarded ops above; the scheduler is the single in-process writer for
    * attempt lifecycle + lane transitions, so its mutations always apply against
@@ -10889,6 +10913,25 @@ export function createQueueStore(options = {}) {
     },
     canReserveResolvePlacement,
     placementRevisionMatches,
+    /**
+     * Advance a preset apply past unrelated queue activity only. Other queue
+     * callers still require their original revision.
+     *
+     * @param {string} workspace
+     * @param {number} expected_revision
+     * @param {string} applies_to
+     */
+    presetApplyRevision(workspace, expected_revision, applies_to) {
+      const current = ensureLoaded(workspace).revision;
+      const revisions = profile_revisions.get(keyFor(workspace));
+      const last = revisions?.[APPLIED_PRESET_FIELDS[applies_to]];
+      return last !== undefined &&
+        Number.isInteger(expected_revision) &&
+        last <= expected_revision &&
+        expected_revision <= current
+        ? current
+        : expected_revision;
+    },
     humanWaitBlocked,
 
     /**
@@ -17921,7 +17964,9 @@ export function createQueueStore(options = {}) {
      */
     setOrchestrationDefaults(workspace, input) {
       const { expected_revision, values } = input;
-      return applyMutation(workspace, expected_revision, (next) => {
+      /** @type {Set<string>} */
+      const fields = new Set();
+      const result = applyMutation(workspace, expected_revision, (next) => {
         if (!isRecord(values)) {
           return false;
         }
@@ -17961,6 +18006,11 @@ export function createQueueStore(options = {}) {
         }
         for (const [key, value] of Object.entries(normalized)) {
           stored[key] = value;
+          fields.add(
+            QUICK_FIX_ORCHESTRATION_KEYS.includes(key)
+              ? APPLIED_PRESET_FIELDS.quick_fix
+              : APPLIED_PRESET_FIELDS.general
+          );
         }
         if (
           !validateExecSpeeds({
@@ -17987,6 +18037,7 @@ export function createQueueStore(options = {}) {
         }
         for (const field of Object.values(APPLIED_PRESET_FIELDS)) {
           if (Object.hasOwn(input, field)) {
+            fields.add(field);
             stored[field] = normalizeAppliedExecPreset(
               /** @type {Record<string, unknown>} */ (input)[field]
             );
@@ -17994,6 +18045,7 @@ export function createQueueStore(options = {}) {
         }
         return true;
       });
+      return recordProfileWrite(workspace, result, fields);
     },
 
     /**
@@ -18007,15 +18059,20 @@ export function createQueueStore(options = {}) {
      */
     clearAppliedExecPreset(workspace, input) {
       const fields = appliedPresetFieldsFor(input?.applies_to);
-      return applyMutation(workspace, input.expected_revision, (next) => {
-        const target = /** @type {Record<string, unknown>} */ (
-          /** @type {unknown} */ (next)
-        );
-        for (const field of fields) {
-          target[field] = null;
+      const result = applyMutation(
+        workspace,
+        input.expected_revision,
+        (next) => {
+          const target = /** @type {Record<string, unknown>} */ (
+            /** @type {unknown} */ (next)
+          );
+          for (const field of fields) {
+            target[field] = null;
+          }
+          return true;
         }
-        return true;
-      });
+      );
+      return recordProfileWrite(workspace, result, fields);
     },
 
     /**
@@ -21726,6 +21783,7 @@ export function createQueueStore(options = {}) {
      */
     __clearCacheForTest() {
       cache.clear();
+      profile_revisions.clear();
       load_failures.clear();
       repair_lane_retirements.clear();
       retired_kind_attempts.clear();
