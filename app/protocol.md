@@ -1264,11 +1264,10 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
 - `completion_status[bead_id].hold.reason` preserves verification failures:
   `verify_cmd_spawn_error` and `verify_cmd_timeout` display 검증 명령 실패 —
   환경 확인; ordinary verification failures display 검증 실패 — 수정 push 대기.
-  A failed pre-merge verify keeps `[머지]` enabled as `검증 후 머지` (UI-6i6ws):
-  the click's manual authority, bound to the observed head, re-runs a verify
-  that failed before the click arrived (`authority.clicked_at`, else
-  `granted_at`) once as a `retry_of` successor; any other read adopts the chain
-  tip. A pinned foreign PR row is excluded.
+  A failed or cancelled pre-merge verify keeps the single `[머지]`, which sends
+  `worker-merge-direct` and merges without re-running it (UI-ttvg). After that
+  merge the first post-merge verify starts one `retry_of` successor to a failed
+  or cancelled pre-merge record for the same identity instead of adopting it.
 - A held deployment can retain its running state after the child exits. The
   direct landing card reads `quickfix_deploy.execution_hold` and `hold_reason`
   before displaying a timer. Only a matching live early inquiry sets

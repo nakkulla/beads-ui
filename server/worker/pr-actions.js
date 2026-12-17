@@ -3341,6 +3341,19 @@ export function createPrActions(deps) {
           null,
         pr_url
       });
+      // The merge call pinned the head, so a MERGED observation of the same
+      // PR and base settles an unconfirmed direct merge whichever path saw it.
+      if (
+        q.direct_merges?.[bead_id]?.state === 'calling' &&
+        typeof pr_url === 'string'
+      ) {
+        deps.store.settleObservedDirectMerge(workspace, {
+          bead_id,
+          pr_url,
+          target_base,
+          merge_sha
+        });
+      }
       markStep(bead_id, 'base_containment');
       const synced = await syncBase(target_base);
       if (!synced.ok) {
@@ -3469,9 +3482,16 @@ export function createPrActions(deps) {
           !skip_verify &&
           typeof verify_policy.verify_script_path === 'string'
         ) {
+          const pinned_direct =
+            deps.store.snapshot(workspace).direct_merges?.[bead_id];
           const verified_head_sha =
             refs.verified_head_sha ||
             row?.cleanup_head_sha ||
+            (pinned_direct?.state === 'merged' &&
+            pinned_direct.merge_sha === merge_sha &&
+            pinned_direct.pr_url === pr_url
+              ? pinned_direct.head_sha
+              : null) ||
             (
               await repo_operations.findCleanupVerifyOperation?.({
                 target_base,
@@ -3526,7 +3546,8 @@ export function createPrActions(deps) {
                       )
                   )?.[0]
                 : null);
-            const direct = q.direct_merges?.[bead_id];
+            const direct =
+              deps.store.snapshot(workspace).direct_merges?.[bead_id];
             const direct_merge =
               direct?.state === 'merged' &&
               direct.merge_sha === merge_sha &&

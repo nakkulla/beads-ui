@@ -8222,6 +8222,30 @@ describe('worker/queue-store — 외부 머지 durable 승격 (UI-exua §3.2)', 
     });
   });
 
+  test('releases the open resolve conversation when a session PR merge links', () => {
+    const store = createQueueStore();
+    store.recordInteractiveSession(WS, {
+      bead_id: 'X1',
+      kind: 'resolve',
+      provider: 'claude',
+      pane_id: '%1',
+      tmux_session: 'interactive',
+      tmux_window: 'resolve-X1',
+      launched_at: 10,
+      state: 'live'
+    });
+
+    store.promoteMergedExternal(WS, {
+      bead_id: 'X1',
+      merge_sha: 'a'.repeat(40),
+      pr_url: 'https://github.com/o/r/pull/9'
+    });
+
+    expect(store.snapshot(WS).interactive_sessions['X1:resolve']).toMatchObject(
+      { settled_by: 'merged' }
+    );
+  });
+
   test('keeps external origin across normalization on cold load', () => {
     const store = createQueueStore();
     store.promoteMergedExternal(WS, {

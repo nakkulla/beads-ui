@@ -9296,6 +9296,44 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     expect(next.gh.mergeSquash).not.toHaveBeenCalled();
   });
 
+  test('starts the post-merge successor when the poller observes an uncertain direct merge first', async () => {
+    const { options, restored, world, runs, operation_id, pr } =
+      await queuedFailedCandidate();
+    const first = makeActions(options);
+    first.gh.mergeSquash.mockResolvedValueOnce(
+      /** @type {any} */ ({
+        state: 'error',
+        reason: 'gh_failed',
+        failure_class: 'network'
+      })
+    );
+    await first.actions.merge(BEAD);
+    world.marker.current = { exit_code: 0, signal: null };
+    const merged = prOf({ ...pr, state: 'MERGED', merged_sha: MERGED });
+    const observer = makeActions({
+      ...options,
+      bdMetadata: { route: 'spec_backed' },
+      details: [merged]
+    });
+
+    await observer.actions.cleanupObservedMerge(BEAD, MERGED, {
+      pr_url: pr.url,
+      head_ref: pr.head_ref
+    });
+
+    expect(restored.snapshot(WS).direct_merges?.[BEAD]).toMatchObject({
+      state: 'merged',
+      merge_sha: MERGED
+    });
+    expect(world.start).toHaveBeenCalledTimes(runs + 1);
+    expect(Object.values(restored.snapshot(WS).repo_operations)).toContainEqual(
+      expect.objectContaining({
+        retry_of: operation_id,
+        verify_stage: 'post_merge'
+      })
+    );
+  });
+
   test.each(['base_behind', 'conflict'])(
     'records GitHub rejection %s against the selected commit',
     async (reason) => {

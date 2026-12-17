@@ -3925,6 +3925,22 @@ export function isDirectMergePin(pin) {
   );
 }
 
+/**
+ * A merge confirmed for the Bead ends the resolve conversation's ownership;
+ * its window stays open (settled_by `merged`).
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ * @param {number} at
+ */
+function releaseMergedResolve(next, bead_id, at) {
+  const session = next.interactive_sessions[bead_id + ':resolve'];
+  if (session?.settled_at === null && session.kind === 'resolve') {
+    session.settled_at = at;
+    session.settled_by = 'merged';
+  }
+}
+
 /** Queue-owned runtime capability projected by health and Worker snapshots. */
 export const MANUAL_MERGE_CONTINUATION = Object.freeze({
   schema_version: 2
@@ -17560,11 +17576,7 @@ export function createQueueStore(options = {}) {
         }
         if (isSha(input.merge_sha)) {
           entry.merge_sha = input.merge_sha.toLowerCase();
-          const session = next.interactive_sessions[input.bead_id + ':resolve'];
-          if (session?.settled_at === null && session.kind === 'resolve') {
-            session.settled_at = now();
-            session.settled_by = 'merged';
-          }
+          releaseMergedResolve(next, input.bead_id, now());
         }
         if (typeof input.head_ref === 'string') {
           entry.head_ref = input.head_ref;
@@ -17646,10 +17658,12 @@ export function createQueueStore(options = {}) {
           }
           existing.merge_sha = input.merge_sha.toLowerCase();
           existing.head_ref = input.head_ref || null;
+          releaseMergedResolve(next, input.bead_id, now());
           return true;
         }
         const entry = makeQueueEntry(input.bead_id, now());
         entry.merge_sha = input.merge_sha.toLowerCase();
+        releaseMergedResolve(next, input.bead_id, now());
         entry.head_ref = input.head_ref || null;
         entry.pr_url = input.pr_url || null;
         entry.external = true;
@@ -18006,6 +18020,31 @@ export function createQueueStore(options = {}) {
             intent.active_op = null;
           }
         }
+        return true;
+      });
+    },
+
+    /**
+     * An observed MERGED PR settles the `calling` record for the same pinned
+     * PR and base, whichever path saw the merge first; the call pinned the head.
+     *
+     * @param {string} workspace
+     * @param {{bead_id:string,pr_url:string,target_base:string,merge_sha:string}} observed
+     */
+    settleObservedDirectMerge(workspace, observed) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.direct_merges?.[observed.bead_id];
+        if (
+          !record ||
+          record.state !== 'calling' ||
+          !isSha(observed.merge_sha) ||
+          record.pr_url !== observed.pr_url ||
+          record.target_base !== observed.target_base
+        ) {
+          return false;
+        }
+        record.state = 'merged';
+        record.merge_sha = observed.merge_sha.toLowerCase();
         return true;
       });
     },
