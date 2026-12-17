@@ -32,6 +32,62 @@ import {
   writeHubRecord
 } from './card-parity-fixture.js';
 
+test('shows verification follow-ups on both tabs', async () => {
+  const registry = await import('../../../server/registry-watcher.js');
+  const workspaces = vi
+    .spyOn(registry, 'getAvailableWorkspaces')
+    .mockReturnValue([
+      {
+        path: WS,
+        database: path.join(WS, '.beads'),
+        pid: 1,
+        version: 'dynamic'
+      }
+    ]);
+  teardown.push(() => workspaces.mockRestore());
+  fixture.extra_rows = [
+    row('W-9', { metadata: { route: 'quick_fix', worker_created_from: 'W-7' } })
+  ];
+
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    merge_shelved: {},
+    queue: [...rawQueue().queue, { bead_id: 'W-9', added_at: NOW }],
+    completion_intents: {
+      'W-7': {
+        phase: 'waiting_followup',
+        subject: { role: 'root', bead_id: 'W-7' },
+        auto_resolution: {
+          class: 'base_red_followup',
+          origin_reason: 'script_failed'
+        },
+        followup_wait: {
+          stage: 'waiting',
+          links: ['W-9', 'Q-1', 'missing-9'],
+          deadline_at: NOW + HOUR
+        }
+      }
+    }
+  });
+
+  for (const tab of [worker, monitor]) {
+    const card = cardsByBead(tab).get('W-7');
+    const chips =
+      card?.querySelectorAll('.worker-mini__reason-line .worker-dep') || [];
+    expect(
+      Array.from(chips, (chip) => [
+        chip.textContent?.trim(),
+        chip.tagName,
+        chip.getAttribute('data-dep-id'),
+        chip.getAttribute('data-root-dir')
+      ])
+    ).toEqual([
+      ['워커 자동 생성 W-9', 'BUTTON', 'W-9', WS],
+      ['후속 Q-1', 'BUTTON', 'Q-1', WS],
+      ['후속 missing-9', 'SPAN', null, null]
+    ]);
+  }
+});
+
 test('Worker와 모니터가 같은 시작 대기 줄과 지금 시작 버튼을 그린다', async () => {
   const admission = {
     'Q-1': { reason: 'cpu_wait', at: NOW - 720000, deadline_at: NOW + 480000 }

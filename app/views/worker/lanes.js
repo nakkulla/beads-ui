@@ -2499,6 +2499,7 @@ export function interactiveSessionClosingTemplate(views) {
 
 /**
  * @typedef {Object} MiniItem
+ * @property {{cause:string, chips:DependencyChip[], next:string, deadline:string}} [followup_reason]
  * @property {import('./launch-feedback.js').LaunchNotice} [launch]
  * @property {{at:number,deadline_at:number}} [cpu_wait]
  * @property {Record<string,any>} [difficulty]
@@ -5142,7 +5143,32 @@ export function miniRow(item, options = {}) {
               item.launch
             )}${actions_el}
           </div>
-          ${reason_el
+          ${item.followup_reason
+            ? html`<div class="worker-mini__reason-line">
+                <div>${item.followup_reason.cause}</div>
+                <div
+                  class="worker-deps"
+                  @click=${(/** @type {MouseEvent} */ event) => {
+                    if (
+                      !(
+                        event.target instanceof Element &&
+                        event.target.closest('.worker-dep__open')
+                      )
+                    ) {
+                      event.stopPropagation();
+                    }
+                  }}
+                >
+                  ${item.followup_reason.chips.map((chip) =>
+                    openableChipTemplate(chip, 'dependents')
+                  )}
+                </div>
+                <div>${item.followup_reason.next}</div>
+                ${item.followup_reason.deadline
+                  ? html`<div>${item.followup_reason.deadline}</div>`
+                  : ''}
+              </div>`
+            : ''}${reason_el
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}${item.merge_track ? mergeTrackTemplate(item.merge_track) : ''}
           <div class="worker-mini__body">${title_el}</div>
