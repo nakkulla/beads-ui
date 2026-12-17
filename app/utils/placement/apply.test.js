@@ -232,7 +232,12 @@ describe('sendPlacement', () => {
       adopt: () => {}
     });
 
-    expect(result).toEqual({ status: 'refused', reason: 'spec_unpublished' });
+    expect(result).toMatchObject({
+      status: 'refused',
+      reason: 'spec_unpublished',
+      placement: { id: 'C-1' },
+      queue: {}
+    });
   });
 
   test('adopts the queue every reply carries', async () => {
@@ -258,6 +263,25 @@ describe('sendPlacement', () => {
 });
 
 describe('sendPlacementBatch', () => {
+  test('stops on a missing reply because the placement may have gone in', async () => {
+    const shown = [placed('A'), placed('B')];
+    const queue = { revision: 3, places: { A: shown[0], B: shown[1] } };
+    const transport = vi.fn().mockResolvedValue(undefined);
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '',
+      shown,
+      queue,
+      recompute: planFromQueue,
+      adopt: () => {},
+      snapshot: () => queue
+    });
+
+    expect(result.stopped).toMatchObject({ id: 'A', cause: 'error' });
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
   test('continues the batch after two conflicts leave the shown place unchanged', async () => {
     const first = placed('C-1', { before: null, index: 0 });
     const second = placed('C-2', { before: 'C-1', index: 1, bundle: 1 });
@@ -454,28 +478,92 @@ describe('sendPlacementBatch', () => {
     expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'moved' });
   });
 
-  test('stops on a refusal and keeps the count of what went in', async () => {
+  test('uses the refusal revision and original saved strategy until a bundle goes in', async () => {
     const first = placed('C-1', { before: null, index: 0 });
-    const start = { revision: 3, places: { 'C-1': first } };
-    const transport = vi.fn().mockResolvedValue({
-      applied: false,
-      conflict: false,
-      admission_reason: 'awaiting_user',
-      queue: {}
-    });
+    const second = placed('C-2', { bundle: 1 });
+    const start = {
+      revision: 3,
+      placement_strategy: 'conservative',
+      places: { 'C-1': first, 'C-2': second }
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({
+        applied: false,
+        conflict: false,
+        admission_reason: 'awaiting_user',
+        queue: { ...start, revision: 4 }
+      })
+      .mockResolvedValueOnce({ applied: true });
 
     const result = await sendPlacementBatch({
       transport,
       root_dir: '',
-      shown: [first],
+      shown: [first, second],
+      preview_plan: {
+        ...planFromQueue(start),
+        placement_strategy: 'aggressive',
+        saved_strategy: 'conservative'
+      },
       queue: start,
       recompute: planFromQueue,
       adopt: () => {},
-      snapshot: () => ({})
+      snapshot: () => start
     });
 
-    expect(result.placed).toEqual([]);
-    expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'refused' });
+    expect(result).toEqual({
+      placed: ['C-2'],
+      skipped: [{ id: 'C-1', reason: 'awaiting_user' }],
+      stopped: null
+    });
+    expect(transport.mock.calls[1][1]).toMatchObject({
+      bead_id: 'C-2',
+      expected_revision: 4,
+      append_preview: { chosen: ['C-2'], placement_strategy: 'aggressive' }
+    });
+  });
+
+  test('skips the actual retry head and stops on a lost reply without retrying the refusal', async () => {
+    const first = placed('C-1');
+    const second = placed('C-2');
+    const third = placed('C-3');
+    const raced = {
+      revision: 4,
+      places: { 'C-2': second, 'C-1': first, 'C-3': third }
+    };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({ conflict: true, queue: raced })
+      .mockResolvedValueOnce({
+        applied: false,
+        reason: 'blocked',
+        queue: raced
+      })
+      .mockRejectedValueOnce(new Error('lost reply'));
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '',
+      shown: [first, second, third],
+      queue: {
+        revision: 3,
+        places: { 'C-1': first, 'C-2': second, 'C-3': third }
+      },
+      recompute: planFromQueue,
+      adopt: () => {},
+      snapshot: () => raced
+    });
+
+    expect(transport.mock.calls.map((call) => call[1].bead_id)).toEqual([
+      'C-1',
+      'C-2',
+      'C-1'
+    ]);
+    expect(result).toMatchObject({
+      placed: [],
+      skipped: [{ id: 'C-2', reason: 'blocked' }],
+      stopped: { id: 'C-1', cause: 'error' }
+    });
   });
 
   test('sends the head of the recomputed apply order when the order changed', async () => {
@@ -1361,7 +1449,7 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       snapshot: () => start
     });
 
-    expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'refused' });
+    expect(result.skipped).toEqual([{ id: 'C-1', reason: 'ineligible' }]);
   });
 
   test('appends warned candidates once and preserves the two conflicting partners', async () => {
@@ -1471,8 +1559,8 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
     expect(transport.mock.calls[0][1]).toMatchObject({ expected_revision: 2 });
   });
 
-  test('stops on a refused bundle with the store reason and the bundles already in', async () => {
-    const display_order = ['C-1', 'C-2', 'C-3'];
+  test('skips every member of a refused bundle and places the next bundle', async () => {
+    const display_order = ['C-1', 'C-2', 'C-3', 'C-4'];
     const relations = Object.fromEntries([conflict('C-2', 'C-3')]);
     const recompute = recomputeWith(relations, display_order);
     const start = startQueue(display_order, {
@@ -1504,11 +1592,12 @@ describe('bundle sends (UI-blx2 §3.7)', () => {
       snapshot: () => latest
     });
 
-    expect(result.placed).toEqual(['C-1']);
-    expect(result.stopped).toMatchObject({ id: 'C-2', cause: 'refused' });
-    expect(
-      placementSendNotice(/** @type {any} */ (result.stopped).result)
-    ).toBe('큐 적재 거부: member_occupant');
+    expect(result.placed).toEqual(['C-1', 'C-4']);
+    expect(result.skipped).toEqual([
+      { id: 'C-2', reason: 'member_occupant' },
+      { id: 'C-3', reason: 'member_occupant' }
+    ]);
+    expect(result.stopped).toBeNull();
   });
 
   test('stops with the unsupported-server notice when the server answers unknown_type', async () => {

@@ -749,6 +749,18 @@ export function placementStopReason(stopped) {
 }
 
 /**
+ * @param {PlacementBatchResult} result
+ */
+export function placementSkippedNotice(result) {
+  return (result.skipped || [])
+    .map(
+      ({ id, reason }) =>
+        `${id} 못 넣음: ${reason || '큐 요청이 적용되지 않았습니다'}`
+    )
+    .join(' · ');
+}
+
+/**
  * The relocated clause of an apply result (UI-teg1): the candidates that went
  * in at a place other than the one shown, with their lane; empty when every
  * candidate went in as shown. The Worker tab and the monitor use the same
@@ -1855,7 +1867,10 @@ export function createPlacementPreview(options) {
     }
     strategy.reset(root_dir);
     const stopped = result.stopped;
-    if (stopped === null) {
+    const skipped = placementSkippedNotice(result);
+    if (skipped) {
+      box_notice = { id, text: skipped };
+    } else if (stopped === null) {
       open_id = null;
       const relocated = placementRelocatedNotice(result);
       if (relocated) {
@@ -1917,7 +1932,10 @@ export function createPlacementPreview(options) {
     strategy.reset(root_dir);
     const relocated = placementRelocatedNotice(result);
     const relocated_tail = relocated ? ` · ${relocated}` : '';
-    if (result.stopped === null) {
+    const skipped = placementSkippedNotice(result);
+    if (result.stopped === null && skipped) {
+      plan_notice = `${result.placed.length}건 넣음 · ${skipped}${relocated_tail}`;
+    } else if (result.stopped === null) {
       full_open = false;
       checks.clear();
       options.showToast(
@@ -1929,7 +1947,7 @@ export function createPlacementPreview(options) {
     } else if (plan.mode === 'replan') {
       plan_notice = `${placementStopReason(result.stopped)} · 최신 배치안을 확인하고 다시 적용하세요`;
     } else {
-      plan_notice = `${result.placed.length}건 넣음 — ${result.stopped.id}에서 멈춤: ${placementStopReason(result.stopped)}${relocated_tail}`;
+      plan_notice = `${result.placed.length}건 넣음 — ${result.stopped.id}에서 멈춤: ${placementStopReason(result.stopped)}${skipped ? ` · ${skipped}` : ''}${relocated_tail}`;
     }
     requestRender();
   }

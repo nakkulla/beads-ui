@@ -46,6 +46,7 @@ import {
   placementPlanLines,
   placementRecompute,
   placementRelocatedNotice,
+  placementSkippedNotice,
   placementStateWord,
   placementStopReason,
   placementTitleOf,
@@ -77,7 +78,7 @@ import {
  */
 
 /**
- * @typedef {{ placed: number, relocated: string, stopped: null|{ id: string, why: string } }} RepoApplyResult
+ * @typedef {{ placed: number, relocated: string, skipped: string, stopped: null|{ id: string, why: string } }} RepoApplyResult
  */
 
 /**
@@ -346,6 +347,8 @@ export function createMonitorPlacementPanel(options) {
     const started = generation;
     let placed_total = 0;
     let stopped_total = 0;
+    /** @type {string[]} */
+    const skipped = [];
     for (let at = 0; at < targets.length; at += 1) {
       const { repo, order, shown, plan } = targets[at];
       const root_dir = repo.root_dir;
@@ -372,6 +375,7 @@ export function createMonitorPlacementPanel(options) {
               });
         result = {
           placed: outcome.placed.length,
+          skipped: placementSkippedNotice(outcome),
           relocated: placementRelocatedNotice(outcome),
           stopped: outcome.stopped
             ? {
@@ -383,6 +387,7 @@ export function createMonitorPlacementPanel(options) {
       } catch (error) {
         result = {
           placed: 0,
+          skipped: '',
           relocated: '',
           stopped: {
             id: shown[0].id,
@@ -396,12 +401,15 @@ export function createMonitorPlacementPanel(options) {
       if (generation === started) {
         strategy.reset(root_dir);
         results.set(root_dir, result);
-        if (result.stopped === null) {
+        if (result.stopped === null && !result.skipped) {
           checks.delete(root_dir);
         }
       }
       if (result.stopped !== null) {
         stopped_total += 1;
+      }
+      if (result.skipped) {
+        skipped.push(result.skipped);
       }
       placed_total += result.placed;
     }
@@ -409,8 +417,8 @@ export function createMonitorPlacementPanel(options) {
     options.showToast(
       `${placed_total}건 넣음 · ${targets.length}개 레포${
         stopped_total > 0 ? ` · 멈춤 ${stopped_total}개 레포` : ''
-      }`,
-      stopped_total > 0 ? 'warning' : 'success'
+      }${skipped.length ? ` · ${skipped.join(' · ')}` : ''}`,
+      stopped_total > 0 || skipped.length ? 'warning' : 'success'
     );
     requestRender();
   }
@@ -459,6 +467,8 @@ export function createMonitorPlacementPanel(options) {
       if (single === selected) {
         if (stopped) {
           selected.notice = placementStopReason(stopped);
+        } else if (result.skipped) {
+          selected.notice = placementSkippedNotice(result);
         } else {
           single = null;
           const relocated = placementRelocatedNotice(result);
@@ -493,12 +503,13 @@ export function createMonitorPlacementPanel(options) {
    * @returns {import('lit-html').TemplateResult}
    */
   function resultHeadTemplate(repo, result) {
+    const incomplete = result.stopped !== null || !!result.skipped;
     return html`<div
       class="mon-plan__head mon-plan__head--done"
       data-root-dir=${repo.root_dir}
     >
       <span
-        class="mon-plan__result${result.stopped
+        class="mon-plan__result${incomplete
           ? ' mon-plan__result--stopped'
           : ''}"
       >
@@ -506,9 +517,9 @@ export function createMonitorPlacementPanel(options) {
           ? `✕ ${result.placed}건 넣음 — ${result.stopped.id}에서 멈춤: ${result.stopped.why}`
           : mode === 'replan'
             ? `✓ ${result.placed}건 재배치`
-            : `✓ ${result.placed}건 넣음`}${result.relocated
-          ? ` · ${result.relocated}`
-          : ''}
+            : `${incomplete ? '✕' : '✓'} ${result.placed}건 넣음`}${result.skipped
+          ? ` · ${result.skipped}`
+          : ''}${result.relocated ? ` · ${result.relocated}` : ''}
       </span>
       ${isPlacementStrategy(options.queueOf(repo.root_dir).placement_strategy)
         ? html`<span
@@ -519,7 +530,7 @@ export function createMonitorPlacementPanel(options) {
               : '적극적'}</span
           >`
         : ''}
-      ${result.stopped
+      ${incomplete
         ? html`<button
             type="button"
             class="op-btn mon-plan__review"

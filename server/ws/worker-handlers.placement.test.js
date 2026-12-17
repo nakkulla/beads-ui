@@ -14,6 +14,7 @@ import {
   createPlacementService
 } from '../placement/service.js';
 import * as workerAttach from '../worker/attach.js';
+import { placeBundleInQueue } from '../worker/queue-place-bundle.js';
 import { createQueueStore } from '../worker/queue-store.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import {
@@ -592,6 +593,77 @@ function conflictQueue(mode) {
   });
   return store;
 }
+
+function sharedQueue() {
+  const store = conflictQueue('append');
+  vi.mocked(workerAttach.checkWorkerQueueAdmission).mockResolvedValueOnce({
+    ok: true,
+    issue: issueRow('A'),
+    shared: {
+      group: 'group',
+      index: 1,
+      revision: 'current',
+      work: 'A',
+      base_sha: 'a'.repeat(40),
+      scope: [],
+      ready: true
+    }
+  });
+  return store;
+}
+
+test.each([
+  { partner: 'ordinary', ids: ['A', 'B'], binds: [], preview: true },
+  { partner: 'waiting', ids: ['A', 'S'], binds: [], preview: false },
+  { partner: 'bound', ids: ['A'], binds: ['R'], preview: false }
+])(
+  'places a shared issue with a $partner partner over WS',
+  async ({ ids, binds, preview }) => {
+    const store = sharedQueue();
+    const socket = /** @type {any} */ ({ send: vi.fn() });
+    setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+
+    await handleWorkerQueuePlaceBundle(socket, {
+      id: 'shared-append',
+      type: 'worker-queue-place-bundle',
+      payload: {
+        expected_revision: store.snapshot(WS).revision,
+        lane: 's2',
+        binds,
+        steps: ids.map((bead_id, index) => ({ bead_id, index })),
+        ...(preview
+          ? { append_preview: { chosen: ids, display_order: ids } }
+          : {})
+      }
+    });
+
+    expect(JSON.parse(socket.send.mock.calls[0][0]).payload).toMatchObject({
+      applied: true
+    });
+    expect(
+      store.snapshot(WS).serial_lanes[1].entries.map((entry) => entry.bead_id)
+    ).toEqual(ids);
+  }
+);
+
+test('rejects a mixed bundle carrying the REST shared request', async () => {
+  const store = sharedQueue();
+  const before = store.snapshot(WS);
+
+  const outcome = await placeBundleInQueue(WS, {
+    lane: 's2',
+    binds: [],
+    steps: ['A', 'B'].map((bead_id, index) => ({ bead_id, index })),
+    expected_revision: before.revision,
+    shared_request: { version: 1, revision: 'current' }
+  });
+
+  expect(outcome).toMatchObject({
+    applied: false,
+    reason: 'shared_spec_version'
+  });
+  expect(store.snapshot(WS).revision).toBe(before.revision);
+});
 
 test('marks only the single bead selected in the UI', async () => {
   const store = conflictQueue('append');

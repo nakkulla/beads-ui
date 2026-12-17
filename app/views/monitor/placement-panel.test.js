@@ -1221,7 +1221,7 @@ describe('monitor placement apply (UI-hf8v §3.4)', () => {
     ).toEqual([{ count: 2, root_dir: WS_A, expected_revision: 5 }]);
   });
 
-  test('ends with one toast naming the placed count and the stopped repositories', async () => {
+  test('names skipped candidates in the repository result and the combined toast', async () => {
     const { mount } = setup(
       [repo('A', 'repo-a', WS_A), repo('B', 'repo-b', WS_B)],
       async (type, payload) =>
@@ -1240,7 +1240,10 @@ describe('monitor placement apply (UI-hf8v §3.4)', () => {
       expect(toastText()).toContain('넣음');
     });
 
-    expect(toastText()).toBe('1건 넣음 · 2개 레포 · 멈춤 1개 레포');
+    expect(text(head(mount, WS_A).querySelector('.mon-plan__result'))).toBe(
+      '✕ 0건 넣음 · A-1 못 넣음: blocked'
+    );
+    expect(toastText()).toBe('1건 넣음 · 2개 레포 · A-1 못 넣음: blocked');
   });
 
   test('shows the apply progress and turns the controls off while sending', async () => {

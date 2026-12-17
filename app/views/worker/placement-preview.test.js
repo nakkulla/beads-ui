@@ -1057,6 +1057,21 @@ describe('[적용]', () => {
     );
   });
 
+  test('keeps a refused recommendation open with the candidate and reason', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValue({ applied: false, admission_reason: 'blocked' });
+    const { mount } = mountView(transport);
+    click(recommendButton(mount, 'RD-1'));
+
+    click(mount.querySelector('.worker-recommend__apply'));
+    await flush();
+
+    expect(
+      mount.querySelector('.worker-recommend__notice')?.textContent?.trim()
+    ).toBe('RD-1 못 넣음: blocked');
+  });
+
   test('distinguishes exhausted conflicts from a changed place', async () => {
     const transport = vi.fn().mockResolvedValue({
       applied: false,
@@ -1210,6 +1225,29 @@ describe('전체 배치안', () => {
         append_preview: { chosen: ['RD-3'] }
       }
     ]);
+  });
+
+  test('reports a skipped candidate alongside the count placed after it', async () => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({
+        applied: false,
+        admission_reason: 'blocked',
+        queue: queueOf()
+      })
+      .mockResolvedValueOnce({
+        applied: true,
+        queue: queueOf({ revision: 6 })
+      });
+    const { mount } = mountView(transport);
+    click(mount.querySelector('.worker-plan__open'));
+
+    click(mount.querySelector('.worker-plan__apply'));
+    await flush();
+
+    expect(
+      mount.querySelector('.worker-plan__notice')?.textContent?.trim()
+    ).toContain('1건 넣음 · RD-1 못 넣음: blocked');
   });
 
   test('reports the placed count and contention when the next row exhausts retries', async () => {

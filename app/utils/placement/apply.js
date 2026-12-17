@@ -44,7 +44,7 @@ const MAX_CONFLICT_RETRIES = 5;
  *   (`unknown_type`, UI-blx2 §3.9); nothing was placed.
  * - `error`: the transport threw.
  *
- * @typedef {{ status: 'applied', queue: any, placement?: PlannedPlacement }|{ status: 'moved', placement: PlannedPlacement|null, queue: any }|{ status: 'contended', queue: any }|{ status: 'refused', reason: string|null }|{ status: 'grow_refused' }|{ status: 'unsupported' }|{ status: 'error', message: string }} PlacementSendResult
+ * @typedef {{ status: 'applied', queue: any, placement: PlannedPlacement }|{ status: 'moved', placement: PlannedPlacement|null, queue: any }|{ status: 'contended', queue: any }|{ status: 'refused', reason: string|null, placement: PlannedPlacement, queue: any }|{ status: 'grow_refused' }|{ status: 'unsupported' }|{ status: 'error', message: string }} PlacementSendResult
  */
 
 /**
@@ -277,9 +277,21 @@ export async function sendPlacement(input) {
       return { status: 'applied', queue: response.queue, placement };
     }
     if (!applied && (!response || response.conflict !== true)) {
-      return grow
-        ? { status: 'grow_refused' }
-        : { status: 'refused', reason: refusalReason(response) };
+      if (grow) {
+        return { status: 'grow_refused' };
+      }
+      if (response?.applied !== false) {
+        return {
+          status: 'error',
+          message: '큐 적용 결과를 확인하지 못했습니다'
+        };
+      }
+      return {
+        status: 'refused',
+        reason: refusalReason(response),
+        placement,
+        queue: response.queue
+      };
     }
     const next_queue = response.queue || null;
     const next_plan = next_queue ? recompute(next_queue) : null;
@@ -319,7 +331,8 @@ export async function sendPlacement(input) {
  * at a place other than the one shown, with the lane they went to (UI-teg1).
  *
  * @typedef {{ id: string, lane: PlannedPlacement['lane'] }} RelocatedPlacement
- * @typedef {{ placed: string[], relocated?: RelocatedPlacement[], stopped: null|{ id: string, cause: 'moved'|'contended'|'refused'|'grow_refused'|'unsupported'|'error', result: PlacementSendResult } }} PlacementBatchResult
+ * @typedef {{ id: string, reason: string|null }} SkippedPlacement
+ * @typedef {{ placed: string[], skipped?: SkippedPlacement[], relocated?: RelocatedPlacement[], stopped: null|{ id: string, cause: 'moved'|'contended'|'grow_refused'|'unsupported'|'error', result: PlacementSendResult } }} PlacementBatchResult
  */
 
 /**
@@ -346,8 +359,8 @@ export function isSinglePlacement(rows, id) {
  * configured serial lanes first grows them to the recomputed plan's
  * `lane_count`. A blocked plan, a candidate without a place, a single
  * recommendation that would move another issue, a saved strategy another
- * screen changed, a refusal, the conflict retry limit or an error stops the
- * batch; bundles already in stay.
+ * screen changed, refused lane growth, the conflict retry limit or an error
+ * stops the batch. A refused placement skips only that bundle's candidates.
  *
  * @param {Object} input
  * @param {PlacementTransport} input.transport
@@ -368,6 +381,8 @@ export async function sendPlacementBatch(input) {
   const { transport, root_dir, shown, recompute, adopt } = input;
   /** @type {string[]} */
   const placed = [];
+  /** @type {SkippedPlacement[]} */
+  const skipped = [];
   /** @type {RelocatedPlacement[]} */
   const relocated = [];
   let queue = input.queue;
@@ -397,6 +412,7 @@ export async function sendPlacementBatch(input) {
    */
   const outcome = (stopped) => ({
     placed,
+    ...(skipped.length > 0 ? { skipped } : {}),
     ...(relocated.length > 0 ? { relocated } : {}),
     stopped
   });
@@ -475,13 +491,14 @@ export async function sendPlacementBatch(input) {
       ...(append_preview ? { append_preview } : {}),
       adopt
     });
-    if (result.status !== 'applied') {
+    if (result.status !== 'applied' && result.status !== 'refused') {
       if (strategy && result.status === 'error') {
         await readPlacement(transport, root_dir, adopt);
       }
       return outcome({ id: now.id, cause: result.status, result });
     }
-    const sent = result.placement || now;
+    // A conflict can change both the head and the membership before a refusal.
+    const sent = result.placement;
     /** @type {Map<string, string|null>} */
     const steps = new Map(
       sent.bundle_steps
@@ -491,6 +508,14 @@ export async function sendPlacementBatch(input) {
     const members = chosen.filter(
       (item) => item === sent.id || steps.has(item)
     );
+    remaining = remaining.filter((item) => !members.includes(item));
+    queue = result.queue || input.snapshot();
+    if (result.status === 'refused') {
+      for (const id of members) {
+        skipped.push({ id, reason: result.reason });
+      }
+      continue;
+    }
     for (const member of members) {
       const was = shown_by_id.get(member);
       const before = steps.has(member) ? steps.get(member) : sent.before;
@@ -499,8 +524,6 @@ export async function sendPlacementBatch(input) {
       }
     }
     placed.push(...members);
-    remaining = remaining.filter((item) => !members.includes(item));
-    queue = result.queue || input.snapshot();
   }
   return outcome(null);
 }
