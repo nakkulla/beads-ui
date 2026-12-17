@@ -2825,6 +2825,10 @@ export function createRepoOperationCoordinator(deps) {
       );
       if (
         !active ||
+        // Only gateNow carries this row's grant. The background PR poller
+        // cannot spend a return before the queue has selected its base.
+        (active.claim.operation_id === null &&
+          candidate.retry_requested_at !== active.authority.granted_at) ||
         candidate.foreign ||
         candidate.pr_url !== active.authority.reverify.pr_url ||
         candidate.pr_number !== active.claim.pr_number ||
@@ -2986,13 +2990,14 @@ export function createRepoOperationCoordinator(deps) {
     // materialize는 await다 — 그 사이 사용자가 opt-out을 켰다면 작업을 사전기록
     // 하기 전에 멈춘다. opt-out은 "새 작업을 만들지 않는다"는 뜻이므로 판정은
     // 진입 시점이 아니라 생성 직전 값이 소유한다. 이미 만든 checkout은 되돌린다.
+    const queue = deps.store.snapshot(deps.workspace);
     const stopped =
-      candidate.followup_authority_id &&
-      activeFollowupRecheck(
-        deps.store.snapshot(deps.workspace),
-        candidate.bead_id,
-        now()
-      )?.authority.id !== candidate.followup_authority_id;
+      candidate.final_sha === undefined &&
+      ((candidate.followup_authority_id &&
+        activeFollowupRecheck(queue, candidate.bead_id, now())?.authority.id !==
+          candidate.followup_authority_id) ||
+        queue.completion_intents[candidate.bead_id]?.followup_wait?.recheck
+          ?.authority_id !== candidate.followup_authority_id);
     if (
       stopped ||
       (manual_id

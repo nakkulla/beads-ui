@@ -41,6 +41,8 @@ import {
   classifyOperationRecovery,
   repairHandoffDescription
 } from './operation-recovery.js';
+import { createPrActions } from './pr-actions.js';
+import { createPrObservationStore } from './pr-observations.js';
 import { createPrPoller } from './pr-poller.js';
 import { resolverHistory } from './pr-resolution.js';
 import { emitQueueChanged, onQueueChanged } from './queue-events.js';
@@ -6119,7 +6121,7 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
       base: 'main',
       base_oid: RED_BASE
     }));
-    const clock = { now: 100 };
+    const clock = { now: 100, generation: 1 };
     const observeConflict = vi.fn(
       async (
         /** @type {string} */ _id,
@@ -6162,6 +6164,7 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
         findIssue,
         readIssue: async (/** @type {string} */ id) => issues[id],
         scanBeads: async () => ({
+          generation: clock.generation,
           statuses: Object.fromEntries(
             Object.entries(issues).map(([id, row]) => [id, row.status])
           )
@@ -6444,6 +6447,171 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     expect(rootIntent(h).phase).toBe('waiting_followup');
   });
 
+  test('verifies and merges both returned PRs in order as the first merge advances the base', async () => {
+    const h = await sameFailureWaits((snapshot) => {
+      for (const row of snapshot.pr_wait) {
+        row.pr_url = snapshot.completion_intents[row.bead_id].subject.pr_url;
+        row.head_ref = row.bead_id;
+      }
+    });
+    await h.driver.onIssuesChanged();
+    const store = restartedStore(h);
+    const next = '4'.repeat(40);
+    let tip = MOVED_BASE;
+    const resolveBase = async () => ({ ok: true, base: 'main', base_oid: tip });
+    const gh = {
+      prDetail: async (
+        /** @type {string} */ _repo,
+        /** @type {number} */ number
+      ) => ({
+        state: 'ok',
+        data: {
+          state: 'OPEN',
+          number,
+          url: `https://github.com/o/r/pull/${number}`,
+          head_sha: number === 2 ? NEW_HEAD : RED_HEAD,
+          head_ref: number === 2 ? 'UI-first' : 'UI-root',
+          base_ref: 'main',
+          is_cross_repository: false,
+          mergeable: 'MERGEABLE',
+          merge_state_status: 'CLEAN',
+          merged_sha: null
+        }
+      })
+    };
+    const read = h.gitRun.getMockImplementation();
+    h.gitRun.mockImplementation(async (args, opts) =>
+      args[0] === 'ls-tree' && args[1] === next
+        ? {
+            code: 0,
+            stdout: `100755 blob ${'5'.repeat(40)}\t${args.at(-1)}`,
+            stderr: ''
+          }
+        : /** @type {NonNullable<typeof read>} */ (read)(args, opts)
+    );
+    /** @type {string[][]} */
+    const runs = [];
+    const operations = createRepoOperationCoordinator({
+      workspace: DRIVER_WS,
+      repo: DRIVER_WS,
+      store,
+      locks: createLockManager(),
+      now: () => 102,
+      fs: /** @type {never} */ ({
+        realpathSync: (/** @type {string} */ value) => value
+      }),
+      gh,
+      gitRun: /** @type {never} */ (h.gitRun),
+      resolveBase: /** @type {never} */ (resolveBase),
+      readDeployIssue: async (id) => h.issues[id],
+      runner: /** @type {never} */ ({
+        start: (/** @type {any} */ input) => {
+          const op =
+            store.snapshot(DRIVER_WS).repo_operations[input.operation_id];
+          runs.push([input.bead_id, op.effective_base_sha, op.script_blob_sha]);
+          return {
+            ok: true,
+            process_identity: { pid: 1, pgid: 1, started_at: 103 },
+            log_path: '/logs/recheck.log'
+          };
+        },
+        readMarker: () => ({ exit_code: 0, signal: null }),
+        readLaunchMarker: () => null,
+        processController: { probe: () => ({ state: 'owned' }) }
+      }),
+      verifyCheckout: {
+        materialize: async () => ({
+          ok: true,
+          path: DRIVER_WS,
+          tree_sha: '2'.repeat(40)
+        }),
+        verify: async () => ({ ok: true }),
+        cleanup: async () => {}
+      },
+      transition: /** @type {never} */ ({
+        reclaim: () => {},
+        materialize: async () => ({ ok: true, path: '/logs/verify' })
+      })
+    });
+    const prActions = createPrActions(
+      /** @type {never} */ ({
+        workspace: DRIVER_WS,
+        repo: DRIVER_WS,
+        store,
+        gh,
+        resolveBase,
+        gitRun: h.gitRun,
+        observations: createPrObservationStore(),
+        repoOperations: operations,
+        bd: { readIssue: async () => ({ metadata: { route: 'quick_fix' } }) }
+      })
+    );
+    const driver = actionDriver(store, {
+      prActions,
+      resolveBase,
+      gitRun: h.gitRun,
+      now: () => 102
+    });
+    const coordinator = createCompletionIntentCoordinator({
+      workspace: DRIVER_WS,
+      store,
+      observe: driver.observe,
+      onAction: driver.onAction,
+      now: () => 102
+    });
+    const merge = vi.fn(async (/** @type {string} */ bead_id) => {
+      const intent = store.snapshot(DRIVER_WS).completion_intents[bead_id];
+      if (
+        !store.recordCompletionMergeHead(DRIVER_WS, {
+          root_bead_id: bead_id,
+          head_sha: intent.subject.head_sha || ''
+        }).ok
+      ) {
+        throw new Error('merge was not authorized');
+      }
+      store.moveToDone(DRIVER_WS, { bead_id });
+      tip = next;
+      return {
+        ok: true,
+        action: /** @type {const} */ ('merged'),
+        reason: null
+      };
+    });
+    const queue = createMergeQueue({
+      workspace: DRIVER_WS,
+      store,
+      merge,
+      observePr: async () => ({ state: 'MERGED' }),
+      onCompletionResult: driver.onMergeResult
+    });
+
+    await coordinator.reconcile();
+    await queue.kick();
+    await coordinator.reconcile();
+    await queue.kick();
+
+    expect(runs).toEqual([
+      ['UI-first', MOVED_BASE, NEW_HEAD],
+      ['UI-root', next, '5'.repeat(40)]
+    ]);
+    expect(merge.mock.calls.map(([id]) => id)).toEqual(['UI-first', 'UI-root']);
+    expect(store.snapshot(DRIVER_WS).merge_queue).toEqual([]);
+  });
+
+  test('uses a newer issue scan to recover a review receipt written after closure', async () => {
+    const h = await sameFailureWaits((_queue, issues) => {
+      delete issues['UI-fixed'].metadata.exec_receipt;
+    });
+    await h.driver.onIssuesChanged();
+    h.issues['UI-fixed'].metadata.exec_receipt =
+      `main:quick_fix_default@${FIX_SHA}`;
+    h.clock.generation += 1;
+
+    await h.driver.onIssuesChanged();
+
+    expect(rootIntent(h).phase).toBe('gating');
+  });
+
   test.each(['unchanged', 'started', 'human hold', 'new request', 'blocker'])(
     'checks the duplicate before starting a restored verification for %s',
     async (change) => {
@@ -6507,6 +6675,7 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
       await operations.ensureVerify({
         repo: DRIVER_WS,
         origin: 'origin',
+        retry_requested_at: h.clock.now,
         target_base: 'main',
         base_sha: MOVED_BASE,
         head_sha: RED_HEAD,
@@ -7250,6 +7419,11 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
         /** @type {Parameters<typeof recheckGate>[1]} */ (result)
       );
       const restored = waitHarness({ store: restartedStore(h) });
+      restored.resolveBase.mockResolvedValue({
+        ok: true,
+        base: 'main',
+        base_oid: MOVED_BASE
+      });
       restored.completionGate.mockResolvedValue(gate);
 
       await driveOnce(restored.store, restored.driver);
@@ -9069,6 +9243,7 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
           const ensured = await restarted.operations.ensureVerify({
             repo,
             origin: 'origin',
+            retry_requested_at: h.clock.now,
             target_base: 'main',
             base_sha: MOVED_BASE,
             head_sha: RED_HEAD,

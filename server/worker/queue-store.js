@@ -11969,6 +11969,50 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * A predecessor merged while this return waited its turn. Only an
+     * unclaimed return can move its subject and verify declaration together.
+     *
+     * @param {string} workspace
+     * @param {{bead_id:string,expect:CompletionIntent,base_sha:string,script_path:string,script_blob_sha:string}} input
+     */
+    advanceFollowupBase(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const { bead_id, base_sha, script_path, script_blob_sha } = input;
+        const intent = next.completion_intents[bead_id];
+        const active = activeFollowupRecheck(next, bead_id, now());
+        const authority = next.merge_queue.find(
+          (row) => row.bead_id === bead_id
+        )?.authority;
+        if (
+          !active ||
+          !authority?.reverify ||
+          !isDeepStrictEqual(intent, input.expect) ||
+          intent.phase !== 'gating' ||
+          intent.active_op ||
+          active.claim.operation_id !== null ||
+          followupBlocked(workspace, bead_id, active.claim.duplicate) ||
+          !isSha(base_sha) ||
+          base_sha === intent.followup_wait?.base_sha ||
+          !script_path ||
+          !isSha(script_blob_sha) ||
+          Object.values(next.repo_operations).some(
+            (op) => op.followup_authority_id === authority.id
+          )
+        ) {
+          return false;
+        }
+        intent.subject.base_sha = base_sha;
+        authority.reverify_base_sha = base_sha;
+        authority.reverify = {
+          ...authority.reverify,
+          script_path,
+          script_blob_sha
+        };
+        return true;
+      });
+    },
+
+    /**
      * @param {string} workspace
      * @param {string} bead_id
      * @param {string} authority_id

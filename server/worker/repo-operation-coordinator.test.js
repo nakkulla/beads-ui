@@ -4625,7 +4625,25 @@ describe('repo-operation-coordinator workspace opt-out (UI-lsti §2)', () => {
       script_blob_sha: '5'.repeat(40)
     });
     expect(returned.ok).toBe(true);
+    return at;
   }
+
+  test('leaves a returned candidate unclaimed when the poller asks before its merge turn', async () => {
+    const materialize = vi.fn(async () => ({ ok: false }));
+    const { store, coordinator } = coordinatorFor({
+      gitRun: gitForVerify({ verify: true }),
+      verifyCheckout: { materialize }
+    });
+    resumeFollowup(store);
+
+    await coordinator.ensureVerify(verifyCandidate({ pr_url }));
+
+    expect(materialize).not.toHaveBeenCalled();
+    expect(
+      store.snapshot(root).completion_intents['UI-1'].followup_wait?.recheck
+        ?.operation_id
+    ).toBeNull();
+  });
 
   test.each(['opt-out', 'authority', 'input', 'launch reservation'])(
     'stops a returned wait before launch after a change of %s',
@@ -4673,11 +4691,12 @@ describe('repo-operation-coordinator workspace opt-out (UI-lsti §2)', () => {
           }
         }
       });
-      resumeFollowup(store);
+      const retry_requested_at = resumeFollowup(store);
 
       await coordinator.ensureVerify(
         verifyCandidate({
           pr_url,
+          retry_requested_at,
           head_sha: change === 'input' ? ADVANCED_HEAD : HEAD
         })
       );
@@ -4720,8 +4739,8 @@ describe('repo-operation-coordinator workspace opt-out (UI-lsti §2)', () => {
       }
     };
     const first = coordinatorFor(dependencies);
-    resumeFollowup(first.store);
-    const candidate = verifyCandidate({ pr_url });
+    const retry_requested_at = resumeFollowup(first.store);
+    const candidate = verifyCandidate({ pr_url, retry_requested_at });
 
     const launched = await first.coordinator.ensureVerify(candidate);
     const resumed = coordinatorFor(dependencies);

@@ -24,6 +24,7 @@ import {
 import { runShell } from '../bd.js';
 import { timingLadder } from '../timing-settings.js';
 import { parseExecReceipt, parsePrNumber } from '../workflow-enrich.js';
+import { peekWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
 import { ADMISSION_RECEIPT_RE } from './admission.js';
 import { isMetadataWaitVerdict } from './completion-wait-reason.js';
 import { EXTERNAL_WAIT_KEY } from './external-wait/contract.js';
@@ -2039,7 +2040,7 @@ function interruptedConflict(intent) {
  *   store: any,
  *   ownerRefusal?: (bead_id:string)=>Promise<string|null>,
  *   prActions: { isInFlight?: (bead_id: string) => boolean, observeConflict?: (bead_id:string,url:string,head:string)=>Promise<any>, completionGate: (bead_id: string, role?: 'root') => Promise<any>, resumeCompletionCleanup?: (root_bead_id: string) => Promise<any>, startCompletionBaseVerify?: (root_bead_id: string, input: { target_base: string, base_sha: string }) => Promise<any>, awaitCompletionBaseVerify?: (operation_id: string, input: { base_sha: string, timeout_ms?: number|null }) => Promise<any> },
- *   bd?: { comment?: (bead_id: string, text: string) => Promise<unknown>, findIssue?: (bead_id: string) => Promise<Record<string, any>|null>, readIssue?:(bead_id:string)=>Promise<Record<string,any>>, listDeps?:(bead_id:string)=>Promise<Record<string,any>[]>, scanBeads?:()=>Promise<{statuses:Record<string,string>}> },
+ *   bd?: { comment?: (bead_id: string, text: string) => Promise<unknown>, findIssue?: (bead_id: string) => Promise<Record<string, any>|null>, readIssue?:(bead_id:string)=>Promise<Record<string,any>>, listDeps?:(bead_id:string)=>Promise<Record<string,any>[]>, scanBeads?:()=>Promise<{statuses:Record<string,string>,generation?:number}> },
  *   gitRun?:(args:string[],options:{cwd:string,timeout_ms:number})=>Promise<{code:number,stdout:string,stderr:string}>,
  *   timeline?: { append: (input: any) => unknown },
  *   notifyChanged?: (workspace: string) => void,
@@ -2152,7 +2153,7 @@ export function createCompletionActionDriver(deps) {
    * Last set of repair states inspected per root. A changed status in the
    * shared snapshot also catches a missed issue notification.
    *
-   * @type {Map<string,string>}
+   * @type {Map<string,{marker:string,generation?:number,missing_at?:string}>}
    */
   const followup_pass_checked = new Map();
   /** @type {Map<string,string>} */
@@ -3414,6 +3415,13 @@ export function createCompletionActionDriver(deps) {
       return { state: 'undecidable', reason: 'followup_recheck_stopped' };
     }
     try {
+      if (recheck?.operation_id === null) {
+        const refreshed = await followupAtTurn(root_bead_id, intent);
+        if (!refreshed) {
+          return { state: 'undecidable', reason: 'followup_base_unconfirmed' };
+        }
+        intent = refreshed;
+      }
       gated = await deps.prActions.completionGate(subject_bead_id, 'root');
     } catch (err) {
       log('completion gate failed for %s: %o', root_bead_id, err);
@@ -4615,6 +4623,48 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
+   * The accepted tip already contains the repair. Advancing only to a
+   * descendant preserves that proof even after a preceding PR has merged.
+   *
+   * @param {string} bead_id
+   * @param {any} intent
+   */
+  async function followupAtTurn(bead_id, intent) {
+    const pinned = await deps.resolveBase?.({ force: true });
+    if (
+      !pinned?.ok ||
+      pinned.base !== intent.target_base ||
+      !/^[a-f0-9]{40}$/i.test(pinned.base_oid)
+    ) {
+      return null;
+    }
+    const base_sha = pinned.base_oid.toLowerCase();
+    const prior = intent.subject.base_sha;
+    if (base_sha === prior) {
+      return intent;
+    }
+    if (
+      !/^[a-f0-9]{40}$/.test(prior) ||
+      (await gitRun(['merge-base', '--is-ancestor', prior, base_sha])).code !==
+        0
+    ) {
+      return null;
+    }
+    const policy = await resolveRepoOps({ repo, sha: base_sha, gitRun });
+    if (!policy.verify || policy.base !== pinned.base) {
+      return null;
+    }
+    const changed = deps.store.advanceFollowupBase(deps.workspace, {
+      bead_id,
+      expect: intent,
+      base_sha,
+      script_path: policy.verify.script,
+      script_blob_sha: policy.verify.blob_sha
+    });
+    return changed.ok ? changed.queue.completion_intents[bead_id] : null;
+  }
+
+  /**
    * @param {FollowupScan} scan
    * @param {string} id
    */
@@ -4679,7 +4729,7 @@ export function createCompletionActionDriver(deps) {
           descendant
         ]);
         if (code === 1) {
-          return null;
+          return descendant === current ? false : null;
         }
         if (code !== 0) {
           throw new Error('ancestry_unavailable');
@@ -4801,6 +4851,26 @@ export function createCompletionActionDriver(deps) {
           deps.bd?.scanBeads?.().catch(() => null)
         )
       : null;
+    // Generations count scans, including those with no edits. Prefer the
+    // matching snapshot's per-issue stamp and receipts when available.
+    const snapshot =
+      group.length > 1 ? peekWorkspaceSnapshot(deps.workspace) : null;
+    /** @param {string} id */
+    function repairStamp(id) {
+      if (statuses?.statuses[id] !== 'closed') {
+        return null;
+      }
+      const row =
+        snapshot?.generation === statuses.generation
+          ? snapshot?.id_index.get(id)
+          : null;
+      const md = /** @type {Record<string,unknown>|undefined} */ (
+        row?.metadata
+      );
+      return row
+        ? [row.updated_at, md?.impl_review, md?.exec_receipt]
+        : statuses.generation;
+    }
     const marker = JSON.stringify([
       wait.at,
       group.length > 1 && repoOpsDisplayFor(deps.workspace).base_sha,
@@ -4816,17 +4886,34 @@ export function createCompletionActionDriver(deps) {
         row.operation_id,
         row.id,
         statuses?.statuses[row.id],
+        repairStamp(row.id),
         queue.done.some((/** @type {any} */ item) => item.bead_id === row.id)
       ])
     ]);
+    const previous = followup_pass_checked.get(root_bead_id);
+    const readBase = () =>
+      scanOnce(scan, 'base', async () => deps.resolveBase?.({ force: true }));
     if (
       (source === 'pass' || (statuses && group.length > 1)) &&
-      followup_pass_checked.get(root_bead_id) === marker &&
+      previous?.marker === marker &&
       (group.length < 2 || statuses)
     ) {
-      return;
+      if (
+        !previous.missing_at ||
+        source !== 'event' ||
+        previous.generation === statuses?.generation
+      ) {
+        return;
+      }
+      const tip = await readBase();
+      if (tip?.ok && tip.base_oid === previous.missing_at) {
+        previous.generation = statuses?.generation;
+        return;
+      }
     }
-    followup_pass_checked.set(root_bead_id, marker);
+    /** @type {{marker:string,generation?:number,missing_at?:string}} */
+    const checked = { marker, generation: statuses?.generation };
+    followup_pass_checked.set(root_bead_id, checked);
     /** @type {string[]} */
     const open = [];
     for (const id of wait.links) {
@@ -4878,9 +4965,7 @@ export function createCompletionActionDriver(deps) {
         return;
       }
     }
-    const pinned = await scanOnce(scan, 'base', async () =>
-      deps.resolveBase?.({ force: true })
-    );
+    const pinned = await readBase();
     if (
       pinned?.ok !== true ||
       pinned.base !== intent.target_base ||
@@ -4894,6 +4979,7 @@ export function createCompletionActionDriver(deps) {
     const base_oid = pinned.base_oid.toLowerCase();
     if (base_oid === wait.base_sha.toLowerCase()) {
       if (duplicate) {
+        checked.missing_at = base_oid;
         skip('수정 미반영');
         return;
       }
@@ -4927,6 +5013,9 @@ export function createCompletionActionDriver(deps) {
         }
         try {
           const sha = await landedRepair(scan, other, wait.base_sha, base_oid);
+          if (sha === false) {
+            checked.missing_at = base_oid;
+          }
           if (sha) {
             proof = `${other.id} (${other.creator}) @ ${sha.slice(0, 12)}`;
             break;
@@ -5249,13 +5338,17 @@ export function createCompletionActionDriver(deps) {
    * @param {FollowupScan} [scan]
    */
   async function onAction(root_bead_id, action, intent, scan) {
-    if (
-      intent?.followup_wait?.recheck &&
-      deps.store.snapshot(deps.workspace).completion_intents[root_bead_id]
-        ?.followup_wait?.recheck?.authority_id !==
+    if (intent?.followup_wait?.recheck) {
+      const current = deps.store.snapshot(deps.workspace).completion_intents[
+        root_bead_id
+      ];
+      if (
+        current?.followup_wait?.recheck?.authority_id !==
         intent.followup_wait.recheck.authority_id
-    ) {
-      return;
+      ) {
+        return;
+      }
+      intent = current;
     }
     if (
       deps.store
