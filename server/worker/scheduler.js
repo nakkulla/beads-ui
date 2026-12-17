@@ -30461,7 +30461,7 @@ export function createScheduler(deps) {
           prior.status === 'waiting' &&
           (prior.cause === 'base_moved' ||
             ((prior.cause === 'external_job' ||
-              prior.cause === 'prerequisite_unmet') &&
+              isPrerequisiteWaitAttempt(prior)) &&
               continuation.preclaimed === true))
         ) &&
         !(ladder_prior_attempt && prior.status === 'retry_wait'))

@@ -6324,6 +6324,57 @@ describe('same-session conversation return (UI-nuwy)', () => {
       expect(env.runner.spawnOrder).toEqual([id, id]);
     });
 
+    test('등록 중 선행이 모두 닫히면 고유 변경이 남은 작업을 같은 세션에서 재개한다', async () => {
+      const env = await prepare();
+      const head_sha = 'a'.repeat(40);
+      const worktree = env.worktree.pathFor('/repo', id);
+      Object.assign(env.worktree, {
+        observeOwnedByBead: async () => ({
+          ok: true,
+          present: true,
+          path: worktree,
+          branch: id,
+          head_sha,
+          reason: null
+        })
+      });
+      env.worktree.removeIfDiscardable.mockResolvedValue({
+        ok: false,
+        state: 'unique',
+        owned: true,
+        removed: false,
+        cause: 'dirty_unique',
+        identity: {
+          worktree_realpath: worktree,
+          branch: id,
+          head_sha,
+          base_oid: env.attempt().base_oid,
+          status_digest: 'c'.repeat(64)
+        },
+        summary: { unstaged_count: 1 }
+      });
+      env.add.mockImplementationOnce(async () => {
+        env.root.dependencies.push({ id: target, dependency_type: 'blocks' });
+        env.bd.statuses[target] = 'closed';
+      });
+      await env.reconcile();
+      const waiting = env.attempt();
+      env.panes.rows = [];
+      env.setTime(2000);
+
+      await env.reconcile();
+
+      expect(waiting).toMatchObject({
+        status: 'waiting',
+        cause: null,
+        cause_detail: { prerequisite_ready: true }
+      });
+      expect(env.runner.spawnOrder).toEqual([id, id]);
+      expect(env.runner.settingsFor(id).resume_session_id).toBe(
+        'session-original'
+      );
+    });
+
     test('자동 진행을 끄면 선행이 닫혀도 자리를 유지한다', async () => {
       const env = await prepare();
       await env.reconcile();
