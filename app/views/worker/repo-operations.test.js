@@ -783,6 +783,150 @@ function repoOps(over = {}) {
   };
 }
 
+describe('저장소 검증·배포 대기 제거', () => {
+  /** @param {Record<string, any>} [over] */
+  function waiting(over = {}) {
+    return operationCard({
+      kind: 'verify',
+      state: 'retry_pending',
+      wait: { position: null, reason: 'shelved' },
+      prs: [{ bead_id: 'UI-a', pr_number: 837 }],
+      cancel_bead_ids: ['UI-a', 'UI-b'],
+      ...over
+    });
+  }
+
+  /** @param {Record<string, any>} [over] */
+  function mountWaits(over = {}) {
+    const ask = vi.fn(() => true);
+    const send = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, applied: true, revision: 4 })
+    });
+    vi.stubGlobal('confirm', ask);
+    vi.stubGlobal('fetch', send);
+    const { mount } = mountWorker(
+      {
+        workspace_info: {
+          repo_ops: repoOps({ verify: { script: 'verify', timeout_ms: 8000 } })
+        },
+        repo_operations: [waiting()],
+        ...over
+      },
+      vi.fn(),
+      { getWorkspacePath: () => '/ws' }
+    );
+    const control = (/** @type {string} */ selector) =>
+      /** @type {HTMLButtonElement} */ (
+        openSettings(mount).querySelector(selector)
+      );
+    return { ask, send, control };
+  }
+
+  test('removes a single manual deployment by receipt before execution', async () => {
+    const { control, send } = mountWaits({
+      repo_operations: [],
+      manual_deploy_requests: [
+        {
+          operation_id: 'receipt',
+          repo_id: '/repo',
+          order: 11,
+          execution_id: null,
+          state: 'queued',
+          cancel_bead_ids: [],
+          wait: { position: 2, reason: 'previous_deploy' }
+        }
+      ]
+    });
+
+    control(
+      '[data-operation-id="receipt"] [data-seam="repo-ops-remove"]'
+    )?.click();
+
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0][1].body)).toEqual({
+      root_dir: '/ws',
+      operation_id: 'receipt',
+      expected_revision: 3
+    });
+    expect(control('[data-seam="repo-ops-remove-held"]')).toBeNull();
+  });
+
+  test('leaves a shared verification in place when confirmation is withdrawn', () => {
+    const { control, ask, send } = mountWaits();
+    ask.mockReturnValue(false);
+
+    control('[data-seam="repo-ops-remove"]')?.click();
+
+    expect(ask).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test('stops a bulk removal on a lost reply without submitting twice', async () => {
+    const { control, send } = mountWaits({
+      repo_operations: [waiting(), waiting({ operation_id: 'two' })]
+    });
+    send.mockRejectedValueOnce(new Error('lost'));
+    const button = control('[data-seam="repo-ops-remove-held"]');
+
+    button?.click();
+    button?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(send).toHaveBeenCalledOnce();
+    expect(document.body.textContent).toContain('결과 미확인');
+  });
+
+  test('removes only confirmed held verifications in order and stops on conflict', async () => {
+    const { ask, send, control } = mountWaits({
+      repo_operations: [
+        waiting(),
+        waiting({ operation_id: 'second' }),
+        waiting({ operation_id: 'third' }),
+        waiting({ operation_id: 'unsafe', cancel_bead_ids: undefined }),
+        waiting({ operation_id: 'deploy', kind: 'deploy' }),
+        waiting({
+          operation_id: 'queued',
+          wait: { position: 1, reason: 'ready' }
+        })
+      ]
+    });
+    send
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ ok: true, applied: true, revision: 4 })
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ ok: true, applied: false, conflict: true })
+      });
+
+    const all = control('[data-seam="repo-ops-remove-held"]');
+    expect(all?.textContent).toContain('(3)');
+    all.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(ask).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/#837.*UI-b/)
+    );
+    expect(
+      send.mock.calls.map(([url, init]) => [url, JSON.parse(init.body)])
+    ).toEqual([
+      [
+        '/api/worker/repo-operations/cancel',
+        { root_dir: '/ws', operation_id: 'op-1', expected_revision: 3 }
+      ],
+      [
+        '/api/worker/repo-operations/cancel',
+        { root_dir: '/ws', operation_id: 'second', expected_revision: 4 }
+      ]
+    ]);
+    expect(
+      control('[data-operation-id="unsafe"] [data-seam="repo-ops-remove"]')
+    ).toBeNull();
+  });
+});
+
 describe('저장소 작업 선언 설정 (UI-q0uy §4.5)', () => {
   test('lists current deployments by server position with one row per linked request and separate holds', () => {
     const { mount, view } = mountWorker({

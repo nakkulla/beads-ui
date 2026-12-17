@@ -66,6 +66,8 @@ const WAIT_REASONS = {
   launch_pending: '실행 시작 여부 확인 중',
   execution_unconfirmed: '접수한 요청의 실행 기록 미확인',
   shelved: '연결된 PR 모두 보관 중',
+  user_request: '사용자가 대기에서 제거함',
+  newer_verify: '같은 PR 커밋이 새 기준에서 검증을 통과해 재시도를 종료함',
   cleanup_unconfirmed: '앞선 작업 종료 미확인',
   deployment_unconfirmed: '앞선 배포 결과 미확인',
   launch_identity_missing: '실행 기록 없음',
@@ -659,10 +661,11 @@ export function createRepoOpsSettings(options) {
     );
   }
 
-  /** @param {any} op */
-  function operationSubjects(op) {
+  /** @param {any} op
+   * @param {string[]} [affected] */
+  function operationSubjects(op, affected = []) {
     /** @type {Map<string,string>} */
-    const subjects = new Map();
+    const subjects = new Map(affected.map((id) => [id, id]));
     for (const { bead_id } of op.subjects || []) {
       subjects.set(bead_id, bead_id);
     }
@@ -717,6 +720,7 @@ export function createRepoOpsSettings(options) {
         const reason = wait?.reason || op?.hold_reason || request?.reason;
         const terminal = ['failed', 'succeeded', 'cancelled'].includes(state);
         const running = state === 'running';
+        const cancel_ids = op ? op.cancel_bead_ids : request?.cancel_bead_ids;
         return {
           op,
           request,
@@ -726,11 +730,143 @@ export function createRepoOpsSettings(options) {
           terminal,
           running,
           held: !terminal && !running && position === null,
+          removable:
+            ['queued', 'retry_pending'].includes(state) &&
+            Array.isArray(cancel_ids),
+          affected: cancel_ids,
           requested_at: request?.requested_at ?? op?.requested_at ?? null,
           operation_id: request?.operation_id ?? op.operation_id,
           repo_id
         };
       });
+  }
+
+  /** @typedef {ReturnType<typeof laneRows>[number]} WaitRow */
+  let removing = false;
+
+  /** @param {WaitRow} row */
+  function removalSubject(row) {
+    const sha = row.op?.target_sha?.slice(0, 8);
+    const id = row.op?.operation_id ?? row.operation_id;
+    const name = row.request?.order ? '#' + row.request.order : id.slice(0, 8);
+    const affected = row.op ? operationSubjects(row.op, row.affected) : '';
+    return [name, affected, sha].filter(Boolean).join(' · ');
+  }
+
+  /**
+   * Chain only the revisions acknowledged for this selection. A refresh
+   * cannot add a new target or authorize a second try after a lost reply.
+   *
+   * @param {WaitRow[]} rows
+   * @param {string} root
+   * @param {number} revision
+   * @param {boolean} bulk
+   */
+  async function removeWaiting(rows, root, revision, bulk) {
+    if (
+      removing ||
+      root !== options.getWorkspacePath?.() ||
+      currentRevision() !== revision
+    ) {
+      return;
+    }
+    const kind = rows[0].op?.kind === 'verify' ? '검증' : '배포';
+    const label = bulk ? '보류 검증' : kind;
+    if (
+      !globalThis.confirm(
+        [
+          `${root} · ${label} ${rows.length}건을 대기에서 제거할까요?`,
+          ...rows.map(removalSubject),
+          '자동 실행과 재시도가 중단되며 연결된 작업이 멈출 수 있습니다. PR과 이슈, 기록은 유지됩니다.'
+        ].join('\n')
+      )
+    ) {
+      return;
+    }
+    removing = true;
+    doRender();
+    let removed = 0;
+    let reason = '';
+    try {
+      for (const row of rows) {
+        if (
+          root !== options.getWorkspacePath?.() ||
+          row.repo_id !== currentRepoId()
+        ) {
+          reason = '저장소 변경';
+          break;
+        }
+        const response = await fetch('/api/worker/repo-operations/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(10000),
+          body: JSON.stringify({
+            root_dir: root,
+            operation_id: row.op?.operation_id ?? row.operation_id,
+            expected_revision: revision
+          })
+        });
+        const result = await response.json();
+        if (
+          !response.ok ||
+          result.ok !== true ||
+          result.applied !== true ||
+          !Number.isSafeInteger(result.revision) ||
+          result.revision <= revision
+        ) {
+          reason = result.conflict
+            ? '목록 변경'
+            : result.applied === false
+              ? '제거 거절'
+              : '결과 미확인';
+          break;
+        }
+        revision = result.revision;
+        removed++;
+      }
+    } catch {
+      reason = '결과 미확인';
+    } finally {
+      removing = false;
+      doRender();
+    }
+    showToast(
+      reason
+        ? `${label} ${removed}건 제거 후 중단 · ${reason} · 나머지 ${rows.length - removed}건은 최신 목록에서 확인해 주세요`
+        : `${label} ${removed}건을 대기에서 제거했습니다`,
+      reason ? 'warning' : 'success',
+      5000
+    );
+  }
+
+  /** @param {WaitRow[]} rows
+   * @param {boolean} [bulk] */
+  function removeButton(rows, bulk = false) {
+    const root = options.getWorkspacePath?.();
+    const revision = currentRevision();
+    if (
+      !transport ||
+      !root ||
+      !rows.length ||
+      location.pathname.startsWith('/next/')
+    ) {
+      return '';
+    }
+    const label = bulk ? `보류 항목 모두 제거 (${rows.length})` : '✕ 제거';
+    const title = bulk
+      ? '취소 가능한 보류 검증만 대기에서 제거합니다'
+      : removalSubject(rows[0]) + ' 대기에서 제거';
+    return html`<button
+      type="button"
+      class="op-btn op-btn--danger"
+      data-seam=${bulk ? 'repo-ops-remove-held' : 'repo-ops-remove'}
+      title=${title}
+      aria-label=${bulk ? label : title}
+      ?disabled=${removing}
+      @click=${() => void removeWaiting(rows, root, revision, bulk)}
+    >
+      ${label}
+    </button>`;
   }
 
   /** @type {CancelTarget|null} */
@@ -953,7 +1089,9 @@ export function createRepoOpsSettings(options) {
 
   /** @param {ReturnType<typeof laneRows>[number]} row */
   function operationRow(row) {
-    const { op, request, state, position, reason, held } = row;
+    const { op, request, state, position, held } = row;
+    const reason =
+      op?.cancellation_reason === 'newer_verify' ? 'newer_verify' : row.reason;
     const pressure =
       reason === 'resource_wait' && ['queued', 'retry_pending'].includes(state)
         ? (op?.wait ?? request?.wait)
@@ -1011,6 +1149,7 @@ export function createRepoOpsSettings(options) {
               : '대상 미확정'}</code
         >
         ${manual ? resolveButton(op) : ''} ${cancel.button}
+        ${row.removable ? removeButton([row]) : ''}
       </div>
       ${cancel.confirm}
       ${detail
@@ -1049,6 +1188,14 @@ export function createRepoOpsSettings(options) {
     >
       <div class="worker-repo-ops__vd-line">
         <strong>${label}</strong> ${counts}
+        ${kind === 'verify'
+          ? removeButton(
+              held.filter(
+                (row) => row.removable && row.op?.wait?.position === null
+              ),
+              true
+            )
+          : ''}
       </div>
       ${kind === 'deploy' ? deployNotice(repo_id) : ''}
       ${rows.length === history.length

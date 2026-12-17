@@ -1109,7 +1109,7 @@
  */
 /**
  * @import {ResourceWait} from '../../types/worker-resources.js'
- * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', order:number, requested_at:number, execution_id:string|null, failure?:string,resource_wait?:ResourceWait,pressure_wait_ms?:number,pressure_reason?:string}} ManualDeployRequest
+ * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', order:number, requested_at:number, execution_id:string|null, cancelled_at?:number, failure?:string,resource_wait?:ResourceWait,pressure_wait_ms?:number,pressure_reason?:string}} ManualDeployRequest
  */
 /**
  * @typedef {Object} RepoOperation
@@ -1152,7 +1152,7 @@
  * @property {string} script_mode
  * @property {string} script_blob_sha
  * @property {'queued'|'running'|'succeeded'|'failed'|'retry_pending'|'cancelled'} state
- * @property {'user_request'|'deploy_skipped'} [cancellation_reason]
+ * @property {'user_request'|'deploy_skipped'|'newer_verify'} [cancellation_reason]
  * @property {{at: number, pid: number, started_at: number}} [cancel_request] - A person asked to stop this running invocation (pid, started_at bind it). It forbids the automatic script retry and survives settlement as evidence.
  * @property {true} [deploy_evidence_invalid] - Normalization lost evidence needed by deploy cards.
  * @property {import('./deploy-exclusion.js').DeployReceipt} [deploy_exclusion]
@@ -7162,6 +7162,7 @@ function normalizeRepoOperation(value) {
     state: /** @type {RepoOperation['state']} */ (state),
     ...(state === 'cancelled' &&
     (value.cancellation_reason === 'user_request' ||
+      value.cancellation_reason === 'newer_verify' ||
       value.cancellation_reason === 'deploy_skipped')
       ? {
           cancellation_reason:
@@ -8604,6 +8605,9 @@ function normalizeQueue(raw) {
           order: Number(row.order),
           requested_at: row.requested_at,
           execution_id: row.execution_id,
+          ...(typeof row.cancelled_at === 'number'
+            ? { cancelled_at: row.cancelled_at }
+            : {}),
           ...deployPressureFields(row),
           ...(row.failure ? { failure: row.failure } : {})
         });
@@ -13478,6 +13482,7 @@ export function createQueueStore(options = {}) {
             !request ||
             request.repo_id !== input.repo_id ||
             request.execution_id ||
+            request.cancelled_at !== undefined ||
             request.failure ||
             input.kind !== 'deploy' ||
             input.source !== 'manual' ||
@@ -13866,11 +13871,29 @@ export function createQueueStore(options = {}) {
      * handshake. Check it on the exact queue revision being committed.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, repo_id: string, expected_revision: number, canCancel: (operation: RepoOperation, next:Queue) => boolean, exclusion?:import('./deploy-exclusion.js').DeployRequest & {action:import('./deploy-exclusion.js').DeployAction} }} input
+     * @param {{ operation_id: string, repo_id: string, expected_revision: number, canCancel: (operation: RepoOperation, next:Queue) => boolean, reason?:'newer_verify', exclusion?:import('./deploy-exclusion.js').DeployRequest & {action:import('./deploy-exclusion.js').DeployAction} }} input
      */
     cancelRepoOperation(workspace, input) {
       return applyMutation(workspace, input.expected_revision, (next) => {
         const operation = next.repo_operations[input.operation_id];
+        if (!operation && !input.exclusion && !input.reason) {
+          const request = next.manual_deploy_requests.find(
+            (row) =>
+              row.operation_id === input.operation_id &&
+              row.repo_id === input.repo_id
+          );
+          if (
+            !request ||
+            request.execution_id !== null ||
+            request.failure ||
+            request.cancelled_at !== undefined
+          ) {
+            return false;
+          }
+          request.cancelled_at = now();
+          delete request.resource_wait;
+          return true;
+        }
         if (
           !operation ||
           operation.repo_id !== input.repo_id ||
@@ -13882,7 +13905,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         operation.state = 'cancelled';
-        operation.cancellation_reason = 'user_request';
+        operation.cancellation_reason = input.reason ?? 'user_request';
         operation.finished_at = now();
         const exclusion = input.exclusion;
         if (exclusion) {
@@ -13951,6 +13974,7 @@ export function createQueueStore(options = {}) {
             (request) =>
               request.operation_id === id &&
               !request.execution_id &&
+              request.cancelled_at === undefined &&
               !request.failure
           );
         if (!row || row.pressure_wait_ms !== undefined) {
@@ -14663,7 +14687,12 @@ export function createQueueStore(options = {}) {
         const row = next.manual_deploy_requests.find(
           (entry) => entry.operation_id === operation_id
         );
-        if (!row || row.execution_id || row.failure) {
+        if (
+          !row ||
+          row.execution_id ||
+          row.failure ||
+          row.cancelled_at !== undefined
+        ) {
           return false;
         }
         row.failure = failure;

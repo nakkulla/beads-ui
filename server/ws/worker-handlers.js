@@ -309,7 +309,10 @@ import {
 } from './lane-membership.js';
 import { pushQueueFrames, pushResources } from './push-patch.js';
 import { triggerMutationRefreshOnce } from './refresh.js';
-import { trimQueueProjection } from './snapshot-retention.js';
+import {
+  REPO_OPERATIONS_RECENT,
+  trimQueueProjection
+} from './snapshot-retention.js';
 import {
   SESSION_FINISH_SENT,
   createSessionFinish,
@@ -4024,19 +4027,33 @@ export function deploymentProjection(queue, repo, retained, sessions = {}) {
  * @param {Record<string,any>} retained
  * @param {Record<string,any>} sessions
  * @param {Map<string,{position:number|null, reason:string}>} [waits]
+ * @param {{operation_id:string,bead_ids:string[]}[]} [targets]
  */
 export function repoOperationSnapshot(
   overlaid,
   repo_id,
   retained,
   sessions,
-  waits = new Map()
+  waits = new Map(),
+  targets = []
 ) {
+  const cancellable = new Map(targets.map((t) => [t.operation_id, t.bead_ids]));
   const selected = { ...retained };
   const journal = /** @type {import('../worker/queue-store.js').Queue} */ (
     overlaid
   );
+  // Retention uses request time. A just-cancelled retry can be days older.
+  /** @type {string[]} */
+  const cancelled = [];
   for (const [id, op] of Object.entries(journal.repo_operations || {})) {
+    if (
+      repo_id &&
+      op?.repo_id === repo_id &&
+      op.state === 'cancelled' &&
+      !op.superseded_by
+    ) {
+      cancelled.push(id);
+    }
     if (
       repo_id &&
       op?.repo_id === repo_id &&
@@ -4048,12 +4065,22 @@ export function repoOperationSnapshot(
       selected[id] = op;
     }
   }
+  const records = journal.repo_operations;
+  cancelled.sort(
+    (a, b) => (records[b].finished_at ?? 0) - (records[a].finished_at ?? 0)
+  );
+  for (const id of cancelled.slice(0, REPO_OPERATIONS_RECENT)) {
+    selected[id] = records[id];
+  }
   const result = deploymentProjection(overlaid, repo_id, selected, sessions);
   for (const card of result.repo_operations) {
     if (!repo_id || card.repo_id !== repo_id) {
       continue;
     }
     const op = journal.repo_operations[card.operation_id];
+    if (cancellable.has(card.operation_id)) {
+      card.cancel_bead_ids = cancellable.get(card.operation_id);
+    }
     const wait = waits.get(card.operation_id);
     if (wait) {
       card.wait = wait;
@@ -4097,13 +4124,20 @@ export function repoOperationSnapshot(
         ...(!row.execution_id && waits.has(row.operation_id)
           ? { wait: waits.get(row.operation_id) }
           : {}),
-        state: row.failure
-          ? 'failed'
-          : linked?.execution_hold
-            ? 'unknown'
-            : (linked?.state ?? (row.execution_id ? 'unknown' : 'queued')),
+        ...(cancellable.has(row.operation_id)
+          ? { cancel_bead_ids: cancellable.get(row.operation_id) }
+          : {}),
+        state:
+          row.cancelled_at !== undefined
+            ? 'cancelled'
+            : row.failure
+              ? 'failed'
+              : linked?.execution_hold
+                ? 'unknown'
+                : (linked?.state ?? (row.execution_id ? 'unknown' : 'queued')),
         target_sha: linked?.target_sha ?? null,
         reason:
+          (row.cancelled_at !== undefined ? 'user_request' : null) ??
           row.failure ??
           (row.execution_id && !linked ? 'execution_unconfirmed' : null) ??
           linked?.hold_reason ??
@@ -5127,6 +5161,11 @@ export function decorateQueue(
     verify: /** @type {any} */ (overlaid).repo_ops_opt_out?.verify === true,
     deploy: /** @type {any} */ (overlaid).repo_ops_opt_out?.deploy === true
   };
+  const operation_queue = {
+    ...journal,
+    manual_deploy_requests: journal.manual_deploy_requests ?? [],
+    merge_shelved: journal.merge_shelved ?? {}
+  };
   Object.assign(
     public_queue,
     repoOperationSnapshot(
@@ -5134,11 +5173,8 @@ export function decorateQueue(
       repo_id,
       public_queue.repo_operations,
       public_queue.interactive_sessions,
-      coordinator?.operationWaits?.({
-        ...journal,
-        manual_deploy_requests: journal.manual_deploy_requests ?? [],
-        merge_shelved: journal.merge_shelved ?? {}
-      })
+      coordinator?.operationWaits?.(operation_queue),
+      coordinator?.cancellationTargets?.(operation_queue)
     )
   );
   public_queue.repo_operation_policy = projectRepoOperationPolicy();

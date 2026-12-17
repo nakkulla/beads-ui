@@ -616,7 +616,11 @@ export function createRepoOperationCoordinator(deps) {
   /** @param {import('./queue-store.js').Queue} queue */
   function pendingRequests(queue) {
     return queue.manual_deploy_requests.filter(
-      (row) => row.repo_id === deps.repo && !row.execution_id && !row.failure
+      (row) =>
+        row.repo_id === deps.repo &&
+        !row.execution_id &&
+        !row.failure &&
+        row.cancelled_at === undefined
     );
   }
 
@@ -5684,36 +5688,154 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Shared verification can gain PR bindings after its initial subjects freeze.
+   * A retry also serves waiters that still name its predecessor.
+   *
+   * @param {import('./queue-store.js').Queue} queue
+   */
+  function cancellationTargets(queue) {
+    const targets = Object.entries(queue.repo_operations).flatMap(
+      ([operation_id, operation]) => {
+        if (!canCancel(operation_id, operation)) {
+          return [];
+        }
+        const chain = new Set([operation]);
+        for (const record of chain) {
+          const prior =
+            record.retry_of && queue.repo_operations[record.retry_of];
+          if (
+            prior &&
+            prior.repo_id === operation.repo_id &&
+            prior.kind === operation.kind
+          ) {
+            chain.add(prior);
+          }
+        }
+        const bead_ids = new Set(
+          [...chain].flatMap((record) => [
+            ...record.subjects.map((subject) => subject.bead_id),
+            ...Object.keys(record.pr_verifications ?? {})
+          ])
+        );
+        if (operation.source === 'manual') {
+          bead_ids.delete('manual');
+        }
+        return [
+          {
+            operation_id,
+            kind: operation.kind,
+            state: operation.state,
+            bead_ids: [...bead_ids]
+          }
+        ];
+      }
+    );
+    for (const row of pendingRequests(queue)) {
+      targets.push({
+        operation_id: row.operation_id,
+        kind: 'deploy',
+        state: 'queued',
+        bead_ids: []
+      });
+    }
+    return targets;
+  }
+
+  /**
+   * A successful verification on another base retires the old retry only.
+   * It never supplies a success receipt for the original candidate.
+   *
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {import('./queue-store.js').RepoOperation} op
+   */
+  function retryReplaced(queue, op) {
+    const bindings = Object.entries(op.pr_verifications ?? {});
+    if (
+      op.kind !== 'verify' ||
+      op.source !== 'automatic' ||
+      op.target === 'base_only' ||
+      op.verify_stage === 'post_merge' ||
+      !op.verify_head_sha ||
+      op.target_sha !== op.verify_head_sha ||
+      !bindings.length ||
+      !op.subjects.every((s) =>
+        bindings.some(
+          ([id, b]) => id === s.bead_id && b.head_sha === s.merged_sha
+        )
+      ) ||
+      !op.verify_head_shas.every((head) =>
+        bindings.some(([, b]) => b.head_sha === head)
+      )
+    ) {
+      return false;
+    }
+    const successes = Object.values(queue.repo_operations).filter(
+      (next) =>
+        next.kind === 'verify' &&
+        next.source === 'automatic' &&
+        next.state === 'succeeded' &&
+        !next.execution_hold &&
+        !next.superseded_by &&
+        next.target !== 'base_only' &&
+        next.verify_stage !== 'post_merge' &&
+        next.verify_head_sha &&
+        next.target_sha === next.verify_head_sha &&
+        next.repo_id === op.repo_id &&
+        next.target_base === op.target_base &&
+        next.effective_base_sha !== op.effective_base_sha &&
+        next.requested_at > op.requested_at
+    );
+    return bindings.every(([id, prior]) =>
+      successes.some((next) => {
+        const current = next.pr_verifications?.[id];
+        return (
+          current &&
+          current.pr_number === prior.pr_number &&
+          current.pr_url === prior.pr_url &&
+          current.head_sha === prior.head_sha &&
+          current.at > prior.at
+        );
+      })
+    );
+  }
+
+  /**
+   * @param {string} operation_id
+   * @param {number} expected_revision
+   * @param {'newer_verify'} [reason]
+   */
+  async function cancelLocked(operation_id, expected_revision, reason) {
+    const result = deps.store.cancelRepoOperation(deps.workspace, {
+      operation_id,
+      expected_revision,
+      reason,
+      repo_id: deps.repo,
+      canCancel: (operation) => canCancel(operation_id, operation)
+    });
+    const operation = result.queue.repo_operations[operation_id];
+    if (result.ok && operation?.kind === 'verify') {
+      try {
+        transition.reclaim(deps.workspace, operation_id);
+        await verify_checkout.cleanup({
+          repo: deps.repo,
+          path: operation.deploy_worktree,
+          cancelled: true
+        });
+      } catch (error) {
+        log('cancelled verify cleanup failed for %s: %o', operation_id, error);
+      }
+    }
+    return result;
+  }
+
+  /**
    * @param {string} operation_id
    * @param {number} expected_revision
    */
   async function cancel(operation_id, expected_revision) {
     const release = await deps.locks.repoOperationLock(deps.repo);
     try {
-      const result = deps.store.cancelRepoOperation(deps.workspace, {
-        operation_id,
-        expected_revision,
-        repo_id: deps.repo,
-        canCancel: (operation) => canCancel(operation_id, operation)
-      });
-      const operation = result.queue.repo_operations[operation_id];
-      if (result.ok && operation.kind === 'verify') {
-        try {
-          transition.reclaim(deps.workspace, operation_id);
-          await verify_checkout.cleanup({
-            repo: deps.repo,
-            path: operation.deploy_worktree,
-            cancelled: true
-          });
-        } catch (error) {
-          log(
-            'cancelled verify cleanup failed for %s: %o',
-            operation_id,
-            error
-          );
-        }
-      }
-      return result;
+      return await cancelLocked(operation_id, expected_revision);
     } finally {
       release();
     }
@@ -6700,6 +6822,17 @@ export function createRepoOperationCoordinator(deps) {
           continue;
         }
         const current_queue = deps.store.snapshot(workspace);
+        if (
+          retryReplaced(current_queue, operation) &&
+          canCancel(operation_id, operation)
+        ) {
+          await cancelLocked(
+            operation_id,
+            current_queue.revision,
+            'newer_verify'
+          );
+          continue;
+        }
         const access = resolutionAccess({
           policy_supported: policySupported(),
           subject: operation
@@ -7353,6 +7486,7 @@ export function createRepoOperationCoordinator(deps) {
     runManualDeploy,
     ensureVerify,
     canCancel,
+    cancellationTargets,
     cancel,
     cancelRunning,
     observe,

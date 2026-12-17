@@ -16975,6 +16975,7 @@ export function createScheduler(deps) {
                 (row) =>
                   row.repo_id === current.repo_operations[manual_id]?.repo_id &&
                   !row.execution_id &&
+                  row.cancelled_at === undefined &&
                   !row.failure
               )) ||
             Object.values(current.attempts).some(

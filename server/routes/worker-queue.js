@@ -320,55 +320,6 @@ function checkAuthoringPlacement(
 }
 
 /**
- * Shared verification can gain PR bindings after its initial subjects freeze.
- * A retry also serves waiters that still name its predecessor.
- *
- * @param {string} workspace
- * @param {Queue} queue
- */
-function projectRepoOperations(workspace, queue) {
-  const coordinator = workerRepoOperationCoordinator(workspace);
-  if (!coordinator) {
-    return [];
-  }
-  return Object.entries(queue.repo_operations).flatMap(
-    ([operation_id, operation]) => {
-      if (!coordinator.canCancel(operation_id, operation)) {
-        return [];
-      }
-      const chain = new Set([operation]);
-      for (const record of chain) {
-        const prior = record.retry_of && queue.repo_operations[record.retry_of];
-        if (
-          prior &&
-          prior.repo_id === operation.repo_id &&
-          prior.kind === operation.kind
-        ) {
-          chain.add(prior);
-        }
-      }
-      const bead_ids = new Set(
-        [...chain].flatMap((record) => [
-          ...record.subjects.map((subject) => subject.bead_id),
-          ...Object.keys(record.pr_verifications ?? {})
-        ])
-      );
-      if (operation.source === 'manual') {
-        bead_ids.delete('manual');
-      }
-      return [
-        {
-          operation_id,
-          kind: operation.kind,
-          state: operation.state,
-          bead_ids: [...bead_ids]
-        }
-      ];
-    }
-  );
-}
-
-/**
  * GET /api/worker/queue?root_dir=<abs>
  *
  * Projects the queue snapshot a session needs to choose a lane: the waiting
@@ -386,8 +337,8 @@ export function workerQueueGetHandler(req, res) {
     return;
   }
   const queue = getWorkerRuntime().queueStore.snapshot(workspace_key);
-  const cards =
-    workerRepoOperationCoordinator(workspace_key)?.deployCards(queue);
+  const coordinator = workerRepoOperationCoordinator(workspace_key);
+  const cards = coordinator?.deployCards(queue);
   res.set('Cache-Control', 'no-store');
   res.status(200).json({
     ok: true,
@@ -399,7 +350,7 @@ export function workerQueueGetHandler(req, res) {
     pr_wait: projectPrWait(queue),
     attempts: projectAttempts(queue),
     ...(cards && Object.keys(cards).length ? { deploy_cards: cards } : {}),
-    repo_operations: projectRepoOperations(workspace_key, queue)
+    repo_operations: coordinator?.cancellationTargets(queue) ?? []
   });
 }
 

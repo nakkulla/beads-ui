@@ -1116,6 +1116,35 @@ test('projects only local waiting operations and affected Beads from the same re
   ]);
 });
 
+test('offers a pending manual receipt once and removes it from cancellation targets', async () => {
+  const store = attachOperations();
+  const { queue } = store.admitManualDeploy(workspace, {
+    repo_id: workspace,
+    operation_id: 'manual-first',
+    request_id: 'first',
+    placement: 'normal'
+  });
+  const query = new URLSearchParams({ root_dir: workspace }).toString();
+
+  const before = await getQueue(query);
+  await cancelOperation({
+    root_dir: workspace,
+    operation_id: 'manual-first',
+    expected_revision: queue.revision
+  });
+  const after = await getQueue(query);
+
+  expect(before.body.repo_operations).toEqual([
+    {
+      operation_id: 'manual-first',
+      kind: 'deploy',
+      state: 'queued',
+      bead_ids: []
+    }
+  ]);
+  expect(after.body.repo_operations).toEqual([]);
+});
+
 test('includes Beads following a shared deployment retry from its predecessor', async () => {
   const store = attachOperations();
   const prior = queueOperation('original', 'deploy').repo_operations.original;

@@ -50,7 +50,8 @@ import {
   handleWorkerDiscard,
   handleWorkerQueueSetOrchestrationDefaults,
   handleWorkerResolveInSession,
-  onWorkerSnapshotRefresh
+  onWorkerSnapshotRefresh,
+  repoOperationSnapshot
 } from './worker-handlers.js';
 
 vi.mock('../bd.js', async (importOriginal) => {
@@ -259,6 +260,59 @@ function mockSessionRows(rows) {
     'sessionActivePeek'
   ).mockReturnValue(/** @type {any} */ (rows));
 }
+
+test('keeps a newly retired old verification and its log in recent history', () => {
+  const queue = {
+    repo_operations: {
+      old: {
+        schema: 1,
+        repo_id: '/r',
+        kind: 'verify',
+        state: 'cancelled',
+        requested_at: 1,
+        finished_at: 101,
+        cancellation_reason: 'newer_verify',
+        log_path: '/logs/old'
+      }
+    }
+  };
+
+  const snapshot = repoOperationSnapshot(queue, '/r', {}, {});
+
+  expect(snapshot.repo_operations).toMatchObject([
+    {
+      operation_id: 'old',
+      state: 'cancelled',
+      cancellation_reason: 'newer_verify',
+      log_path: '/logs/old'
+    }
+  ]);
+});
+
+test('projects cancellation targets and a withdrawn manual receipt without exposing an active wait', () => {
+  const queue = {
+    repo_operations: {
+      first: { schema: 1, repo_id: '/r', kind: 'verify', state: 'queued' }
+    },
+    manual_deploy_requests: [
+      {
+        operation_id: 'click',
+        repo_id: '/r',
+        execution_id: null,
+        cancelled_at: 123
+      }
+    ]
+  };
+
+  const snapshot = repoOperationSnapshot(queue, '/r', {}, {}, new Map(), [
+    { operation_id: 'first', bead_ids: ['UI-a', 'UI-b'] }
+  ]);
+
+  expect(snapshot.repo_operations[0].cancel_bead_ids).toEqual(['UI-a', 'UI-b']);
+  expect(snapshot.manual_deploy_requests[0]).toMatchObject({
+    state: 'cancelled'
+  });
+});
 
 test('retains a transferred usage supplement across queue projections and comparison reads', async () => {
   const root = fs.mkdtempSync(

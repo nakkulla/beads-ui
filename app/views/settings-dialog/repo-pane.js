@@ -333,7 +333,7 @@ export function createRepoPane(host, options) {
   }
 
   const repo_ops_settings = createRepoOpsSettings({
-    getWorkspacePath: () => root_dir,
+    getWorkspacePath: () => (destroyed ? '' : root_dir),
     queueStore: {
       get: () => entryQueue() || {},
       set: (queue) => {

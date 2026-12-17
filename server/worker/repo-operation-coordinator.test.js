@@ -5569,6 +5569,33 @@ describe('manual deploy run', () => {
     return result.queue.repo_operations[operation_id].attempt_id;
   }
 
+  test('cancels an unbound manual deploy and starts only the next receipt after restart', async () => {
+    const { coordinator, store, restart, starts } = manualQueue({
+      readPressure: async () => ({ state: 'inactive' })
+    });
+    const request = { request_id: 'withdraw' };
+    const first = await coordinator.requestManualDeploy(request);
+    await coordinator.requestManualDeploy({ request_id: 'keep' });
+    const revision = store.snapshot(root).revision;
+
+    const result = await coordinator.cancel(
+      String(first.operation_id),
+      revision
+    );
+    const restored = restart();
+    await restored.coordinator.requestManualDeploy(request);
+    await restored.coordinator.reconcile(root);
+
+    expect(result.ok).toBe(true);
+    expect(
+      restored.store.snapshot(root).manual_deploy_requests[0]
+    ).toMatchObject({
+      execution_id: null,
+      cancelled_at: expect.any(Number)
+    });
+    expect(starts.map((row) => row.deploy_request_id)).toEqual(['keep']);
+  });
+
   test('defers a ready deployment without taking the lock and resumes once after restart', async () => {
     let now = 10000;
     const deployLock = vi.fn(async () => ({
@@ -10642,6 +10669,68 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     marker.current = null;
     return [String(first.operation_id), String(second.operation_id)];
   }
+
+  test('retires nine older base retries only for fully covered PRs after restart', async () => {
+    const harness = retryHarness();
+    const ids = await pendingVerifications(harness);
+    const file = path.join(root, 'queue.json');
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const ops = saved.repo_operations;
+    const first = ops[ids[0]];
+    const second = ops[ids[1]];
+    saved.merge_shelved = { 'UI-1': { at: 1 }, 'UI-2': { at: 1 } };
+    for (let i = 0; i < 9; i++) {
+      ops['old-' + i] = {
+        ...(i < 5 ? first : second),
+        effective_base_sha: i.toString(16).padStart(40, 'a')
+      };
+    }
+    for (const id of ids) {
+      const row = ops[id];
+      const at = row.requested_at + 100;
+      Object.assign(row, {
+        state: 'succeeded',
+        retry: null,
+        exit_code: 0,
+        requested_at: at,
+        finished_at: at + 1,
+        pr_verifications: Object.fromEntries(
+          Object.entries(row.pr_verifications).map(([key, value]) => [
+            key,
+            { .../** @type {object} */ (value), at }
+          ])
+        )
+      });
+    }
+    const old = ops['old-0'];
+    ops.other = { ...old, target_base: 'release' };
+    ops.same = { ...old, effective_base_sha: first.effective_base_sha };
+    ops.shared = {
+      ...old,
+      pr_verifications: {
+        ...old.pr_verifications,
+        'UI-2': { ...second.pr_verifications['UI-2'], head_sha: FINAL }
+      }
+    };
+    fs.writeFileSync(file, JSON.stringify(saved));
+    const restored = retryHarness();
+
+    await restored.coordinator.reconcile(root);
+    const records = retryHarness().store.snapshot(root).repo_operations;
+
+    expect(
+      Object.values(records).filter((row) => row.state === 'cancelled')
+    ).toHaveLength(9);
+    expect(records['old-0']).toMatchObject({
+      cancellation_reason: 'newer_verify',
+      log_path: old.log_path,
+      retry: { consumed_key: null }
+    });
+    expect(
+      [records.other, records.same, records.shared].map((row) => row.state)
+    ).toEqual(['retry_pending', 'retry_pending', 'retry_pending']);
+    expect(restored.start).not.toHaveBeenCalled();
+  });
 
   test('retries only the unshelved verification after restart', async () => {
     const harness = retryHarness();
