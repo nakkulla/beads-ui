@@ -1254,6 +1254,61 @@ describe('decorateQueue bead_plan_groups (UI-ruwu §1)', () => {
 });
 
 describe('decorateQueue bead_dependents (UI-8x90 §6.2)', () => {
+  test('projects confirmed completion relationships from visible snapshots', () => {
+    registerWorkspace({
+      path: WS_PEER,
+      database: path.join(WS_PEER, '.beads/db')
+    });
+    const local = snapshotOf([
+      { id: 'UI-session', status: 'closed' },
+      { id: 'UI-old', status: 'closed' },
+      { id: 'UI-open' },
+      { id: 'UI-hidden', status: 'closed', waits_on: ['UI-worker'] }
+    ]);
+    local.id_index.get('UI-old').closed_at = 100;
+    local.id_index.get('UI-session').closed_at = 200;
+    local.blocks_out.set('UI-session', ['UI-open', 'UI-old', 'missing']);
+    const peer = snapshotOf([{ id: 'B-9', waits_on: ['UI-worker'] }]);
+    peer.edges_in.set('UI-worker', [
+      { issue_id: 'B-9', type: 'discovered-from' },
+      { issue_id: 'B-9', type: 'discovered-from' }
+    ]);
+    seedSnapshots({ [WS]: local, [WS_PEER]: peer });
+
+    const out = decorateQueue(WS, {
+      ...laneQueue(),
+      done: [{ bead_id: 'UI-worker', added_at: Date.now() }]
+    });
+
+    expect(out.done_relations).toEqual({
+      'UI-session': [
+        { id: 'UI-open', root_dir: WS, predecessor: true },
+        { id: 'UI-old', root_dir: WS, released_at: 100 }
+      ],
+      'UI-worker': [
+        { id: 'B-9', root_dir: WS_PEER, dependent: true, discovered: true }
+      ]
+    });
+  });
+
+  test('omits a completion link when two snapshots claim the same target', () => {
+    registerWorkspace({
+      path: WS_PEER,
+      database: path.join(WS_PEER, '.beads/db')
+    });
+    seedSnapshots({
+      [WS]: snapshotOf([{ id: 'UI-9', waits_on: ['UI-8'] }]),
+      [WS_PEER]: snapshotOf([{ id: 'UI-9' }])
+    });
+
+    const out = decorateQueue(WS, {
+      ...laneQueue(),
+      done: [{ bead_id: 'UI-8', added_at: Date.now() }]
+    });
+
+    expect(out.done_relations).toBeUndefined();
+  });
+
   test('answers for the same beads bead_scope targets', () => {
     seedSnapshots({
       [WS]: snapshotOf([

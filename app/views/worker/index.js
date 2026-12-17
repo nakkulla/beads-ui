@@ -2036,6 +2036,9 @@ export function createWorkerView(mount_element, options = {}) {
    */
   function chipsWithOverlaps(row) {
     const existing = row.dependency_chips || null;
+    if (row.lane === 'done') {
+      return existing;
+    }
     // 후보 행의 해제·후속 칩은 투영이 실은 그대로 지킨다 (UI-d13v §5.3); 선행
     // 칩은 워커 어휘로 다시 만들므로 투영의 것을 쓰지 않는다.
     const kept = {

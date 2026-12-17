@@ -803,6 +803,13 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   key is absent when this workspace has no snapshot yet or the lookup context
   would not assemble — that is 모름, and an older server omits it too.
 
+- `done_relations: Record<bead_id, DoneRelation[]>` (UI-c9bj) is a sparse,
+  display-only projection for Worker and session completions on both channels.
+  Each target has `id`, a unique visible `root_dir`, and applicable flags
+  `predecessor`, `dependent` and `discovered` for open issues, or `released_at`
+  (epoch ms) for a closed predecessor. The client applies the existing seven-day
+  window. Missing snapshots and ambiguous targets contribute no links.
+
 - `bead_plan_groups: Record<bead_id, PlanGroup>` (UI-ruwu §1) is the plan 묶음
   (`PlanGroup` is the `plan_group` shape above) of the beads in exactly the
   `bead_dependents` target set, projected from this workspace's last snapshot —

@@ -108,6 +108,7 @@ import { prWaitProgress } from './pr-wait-progress.js';
 // 같은 라벨·같은 툴팁 문장 틀을 낸다.
 import {
   dependentsChip,
+  doneRelationshipChips,
   predecessorChip,
   releasedChip,
   resolvedBlockerChip
@@ -5057,6 +5058,17 @@ export function buildLanes(workspaces, workspaces_state, options) {
       });
     }
 
+    const done_relations = objectOf(workspace.done_relations);
+    /** @param {string} bead_id */
+    const doneBase = (bead_id) => ({
+      ...base(bead_id),
+      done_layout: /** @type {const} */ ('three_line'),
+      dependency_chips: doneRelationshipChips(
+        bead_id,
+        done_relations[bead_id],
+        now
+      )
+    });
     for (const entry of done_lane) {
       const bead_id = entry && entry.bead_id;
       if (typeof bead_id !== 'string' || claimed.has(bead_id)) {
@@ -5077,7 +5089,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
           : null;
       const done_exec_chips = attemptExecChips(terminal);
       done.push({
-        ...base(bead_id),
+        ...doneBase(bead_id),
         lane: 'done',
         done: true,
         // 완료 행의 route 칩 재료 (UI-q1tg §3.4). Worker 채널은 완료 bead에도
@@ -5086,8 +5098,6 @@ export function buildLanes(workspaces, workspaces_state, options) {
         workflow: /** @type {any} */ (bead_workflow[bead_id] || null),
         ...(done_exec_chips ? { exec_chips: done_exec_chips } : {}),
         ...(terminal?.exec === 'session' ? { exec: 'session' } : {}),
-        // 완료 3줄 행 (§8): 레포 배지가 붙으면 2줄 변형에서 제목이 먼저 잘린다.
-        done_layout: 'three_line',
         usage: Object.hasOwn(attempt_summary, bead_id)
           ? attempt_summary[bead_id].usage
           : sumAttemptUsage(attempts, bead_id, runner_catalog),
@@ -5125,8 +5135,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
       }
       claimed.add(bead_id);
       done.push({
-        ...base(bead_id),
-        done_layout: 'three_line',
+        ...doneBase(bead_id),
         ...(isWorkflowRoute(row.route)
           ? { workflow: { route: row.route, chips: { route: row.route } } }
           : {}),

@@ -2837,6 +2837,7 @@ function doneThreeLineRow(item, chip_ctx = null) {
     <div class="worker-mini__row2">
       <span class="worker-mini__title">${item.title}</span>
     </div>
+    ${dependencyChipsTemplate(item.dependency_chips)}
     <div class="worker-mini__row3">
       ${plan_el || route_el || from_el
         ? html`<div class="worker-chips worker-chips--coords">
@@ -5111,6 +5112,7 @@ export function miniRow(item, options = {}) {
             ${repo_el}${id_el}${pri_el}${attrs_el}${pr_el}${foreign_repo_el}${interactive_badges}${interactive_closing}${interactive_discord}${actions_el}
           </div>
           <div class="worker-mini__row2">${title_el}</div>
+          ${deps_el}
           <div class="worker-mini__row3">
             ${coords_el}${session_chip_el || exec_chips_el || usage_el
               ? html`<div class="worker-chips worker-chips--run">

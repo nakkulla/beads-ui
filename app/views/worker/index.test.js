@@ -16409,6 +16409,27 @@ describe('worker 탭 blocked 칩 열기 (UI-u6zf §5)', () => {
     expect(gotoIssue.mock.calls).toEqual([['W-8']]);
   });
 
+  test('opens a derived issue from a completion in its own repository', async () => {
+    expandDoneLane();
+    const gotoIssue = vi.fn();
+    const switchWorkspace = vi.fn(async () => {});
+    const mount = mountWithHandlers(
+      queueOf({
+        done: [{ bead_id: 'W-1', added_at: Date.now() }],
+        done_relations: {
+          'W-1': [{ id: 'UI-x', discovered: true, root_dir: OTHER_WS }]
+        }
+      }),
+      { gotoIssue, switchWorkspace }
+    );
+
+    chipOf(mount, 'W-1')?.click();
+    await flush();
+
+    expect(switchWorkspace.mock.calls).toEqual([[OTHER_WS]]);
+    expect(gotoIssue.mock.calls).toEqual([['UI-x']]);
+  });
+
   test('switches to the confirmed source repo before opening a Worker source', async () => {
     const gotoIssue = vi.fn();
     const switchWorkspace = vi.fn(async () => {});

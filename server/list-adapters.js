@@ -613,6 +613,7 @@ function projectBlockedIssues(snapshot, root_dir) {
  * @typedef {{ id: string, closed_at: number, foreign: boolean, root_dir?: string }} ReleasedBlocker
  * @typedef {{ released_by: ReleasedBlocker[], last_released_at: number }} ReleaseInfo
  * @typedef {{ count: number, ids: string[], root_dirs?: Record<string, string> }} DependentsInfo
+ * @typedef {{ id: string, root_dir: string, predecessor?: true, released_at?: number, dependent?: true, discovered?: true }} DoneRelation
  * @typedef {{ root_dir: string, snapshot: WorkspaceSnapshot }} PeerSnapshot
  * @typedef {{ snapshot: WorkspaceSnapshot, root_dir: string, self_prefix: string | null, owner_by_prefix: Map<string, string>, peer_snapshots: PeerSnapshot[], peer_snapshots_complete: boolean }} DecorationContext
  */
@@ -868,6 +869,77 @@ export function collectOpenDependents(snapshot, issue_id, out) {
       out.add(waiter_id);
     }
   }
+}
+
+/**
+ * Both done lanes use the same visible snapshots. Keep this projection separate
+ * from admission and candidate counts, and never fetch historical blockers.
+ *
+ * @param {DecorationContext} context
+ * @param {Set<string>} worker_done
+ */
+export function doneRelations(context, worker_done) {
+  const sources = [context, ...context.peer_snapshots];
+  const targets = new Set(worker_done);
+  for (const issue of context.snapshot.all) {
+    if (
+      issue.status === 'closed' &&
+      issue.issue_type !== 'gate' &&
+      issue.closed_at !== null
+    ) {
+      targets.add(issue.id);
+    }
+  }
+  /** @type {Record<string, DoneRelation[]>} */
+  const out = {};
+  for (const bead_id of targets) {
+    const blockers = new Set(context.snapshot.blocks_out.get(bead_id));
+    /** @type {Set<string>} */
+    const dependents = new Set();
+    /** @type {Set<string>} */
+    const discovered = new Set();
+    for (const { snapshot } of sources) {
+      collectOpenDependents(snapshot, bead_id, dependents);
+      for (const edge of snapshot.edges_in.get(bead_id) || []) {
+        if (edge.type === 'discovered-from') {
+          discovered.add(edge.issue_id);
+        }
+      }
+    }
+    for (const id of new Set([...blockers, ...dependents, ...discovered])) {
+      const owners = sources.filter(({ snapshot }) =>
+        snapshot.id_index.has(id)
+      );
+      if (id === bead_id || owners.length !== 1) {
+        continue;
+      }
+      const { snapshot, root_dir } = owners[0];
+      const issue = snapshot.id_index.get(id);
+      if (!issue || !issue.status) {
+        continue;
+      }
+      /** @type {DoneRelation} */
+      const relation = { id, root_dir };
+      if (issue.status === 'closed') {
+        if (!blockers.has(id) || typeof issue.closed_at !== 'number') {
+          continue;
+        }
+        relation.released_at = issue.closed_at;
+      } else {
+        if (blockers.has(id)) {
+          relation.predecessor = true;
+        }
+        if (dependents.has(id)) {
+          relation.dependent = true;
+        }
+        if (discovered.has(id)) {
+          relation.discovered = true;
+        }
+      }
+      (out[bead_id] ??= []).push(relation);
+    }
+  }
+  return out;
 }
 
 /**

@@ -1075,6 +1075,49 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     }
   );
 
+  test('shows completion relationships on both tabs', async () => {
+    fixture.extra_rows = [
+      row('D-2', {
+        dependencies: [
+          { issue_id: 'D-2', depends_on_id: 'D-1', type: 'blocks' },
+          { issue_id: 'D-2', depends_on_id: 'X-1', type: 'discovered-from' }
+        ]
+      }),
+      row('D-3', {
+        status: 'closed',
+        closed_at: new Date(NOW - HOUR).toISOString(),
+        dependencies: [
+          { issue_id: 'D-3', depends_on_id: 'D-2', type: 'blocks' },
+          { issue_id: 'D-3', depends_on_id: 'D-1', type: 'blocks' }
+        ]
+      })
+    ];
+
+    const { worker, monitor } = await drawBothTabs();
+
+    for (const tab of [worker, monitor]) {
+      const cards = cardsByBead(tab);
+      for (const [id, labels] of Object.entries({
+        'D-1': ['→ D-2'],
+        'X-1': ['파생 D-2'],
+        'D-3': ['⛓ D-2', '🔓 D-1']
+      })) {
+        const card = cards.get(id);
+        const chips =
+          card?.querySelectorAll('.worker-deps .worker-dep__open') || [];
+        expect(Array.from(chips, (chip) => chip.textContent?.trim())).toEqual(
+          labels
+        );
+        expect(
+          card?.querySelector('.worker-mini__row2 + .worker-deps')
+        ).toBeTruthy();
+        expect(
+          card?.querySelector('.worker-deps + .worker-mini__row3')
+        ).toBeTruthy();
+      }
+    }
+  });
+
   test('shows an issue closed outside the Worker in both done lanes', async () => {
     const { worker, monitor } = await drawBothTabs();
 

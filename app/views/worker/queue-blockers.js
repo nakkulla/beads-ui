@@ -270,6 +270,87 @@ export function dependentsChip(owner_id, info) {
 }
 
 /**
+ * Completion chips describe the recorded edges without implying that a
+ * finished task is still waiting. Multiple roles share one target and link.
+ *
+ * @param {string} owner_id
+ * @param {import('../../../server/list-adapters.js').DoneRelation[]|undefined} relations
+ * @param {number} now
+ * @returns {import('./lanes.js').DependencyChips|undefined}
+ */
+export function doneRelationshipChips(owner_id, relations, now) {
+  if (!Array.isArray(relations)) {
+    return undefined;
+  }
+  /** @type {DependencyChip[]} */
+  const predecessors = [];
+  /** @type {DependentsChip[]} */
+  const dependents = [];
+  /** @type {ReleasedChip[]} */
+  const released = [];
+  for (const relation of [...relations].sort(
+    (a, b) => (b.released_at ?? 0) - (a.released_at ?? 0)
+  )) {
+    const { id, root_dir, released_at, predecessor, dependent, discovered } =
+      relation;
+    if (!id || !root_dir) {
+      continue;
+    }
+    if (released_at !== undefined) {
+      const chip = releasedChip(
+        owner_id,
+        {
+          id,
+          root_dir,
+          closed_at: released_at,
+          workspace_name: workspaceNameFromRoot(root_dir)
+        },
+        now
+      );
+      if (chip) {
+        released.push({ ...chip, root_dir, openable: true });
+      }
+      continue;
+    }
+    const marks = [
+      predecessor && '⛓',
+      dependent && '→',
+      discovered && '파생'
+    ].filter(Boolean);
+    if (!marks.length) {
+      continue;
+    }
+    const label = blockerLabel(marks.join(' '), id);
+    const meaning = [
+      predecessor && '열린 선행 이슈',
+      dependent && '이 작업에 의존했던 후속 이슈',
+      discovered && '이 작업에서 발견한 이슈'
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const foreign = isForeignBlocker(owner_id, id);
+    const group = predecessor ? predecessors : dependents;
+    group.push({
+      id,
+      label,
+      root_dir,
+      openable: true,
+      title: blockerTitle(
+        label,
+        meaning,
+        foreign,
+        workspaceNameFromRoot(root_dir)
+      ),
+      ...(foreign ? { foreign: true } : {})
+    });
+  }
+  if (!predecessors.length && !dependents.length && !released.length) {
+    return undefined;
+  }
+  return { predecessors, dependents, released };
+}
+
+/**
  * Derive the 워커 탭 blocked 칩 (UI-anna §5.1).
  *
  * 입력 하나(`blockers_by_bead`)는 호출부가 세 원천 — 큐 장식

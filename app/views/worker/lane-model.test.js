@@ -6703,6 +6703,43 @@ describe('lane model candidate release chips (UI-d13v §5.3)', () => {
     ).toEqual(['→ A-2', '→ A-3']);
   });
 
+  test('keeps distinct relationships once per target on both completion rows', () => {
+    const now = Date.now();
+    const relations = [
+      { id: 'A-3', predecessor: true, root_dir: WS_A },
+      { id: 'B-1', dependent: true, discovered: true, root_dir: WS_B },
+      { id: 'B-2', discovered: true, root_dir: WS_B },
+      { id: 'A-4', released_at: now, root_dir: WS_A },
+      { id: 'A-5', released_at: now - 8 * 86400000, root_dir: WS_A }
+    ];
+
+    const lanes = buildLanes(
+      [
+        workspace({
+          done: [{ bead_id: 'A-1', added_at: now }],
+          session_done: [
+            { id: 'A-2', done_at: now },
+            { id: 'A-6', done_at: now - 1 }
+          ],
+          done_relations: { 'A-1': relations, 'A-2': relations }
+        })
+      ],
+      [state()]
+    );
+
+    for (const item of lanes.done.slice(0, 2)) {
+      expect(item.dependency_chips).toMatchObject({
+        predecessors: [{ label: '⛓ A-3', root_dir: WS_A, openable: true }],
+        dependents: [
+          { label: '→ 파생 B-1', root_dir: WS_B, openable: true },
+          { label: '파생 B-2', root_dir: WS_B, openable: true }
+        ],
+        released: [{ label: '🔓 A-4', root_dir: WS_A, openable: true }]
+      });
+    }
+    expect(lanes.done[2].dependency_chips).toBeUndefined();
+  });
+
   test('draws the dependents chips on all four lanes (UI-8x90 §4.4)', () => {
     const lanes = buildLanes(
       [
