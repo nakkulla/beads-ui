@@ -1,3 +1,4 @@
+import { activeVerifyRepairHold } from '../../app/protocol.js';
 import {
   isImplementationAttempt,
   isUserPausedAttempt
@@ -30,6 +31,7 @@ import {
   sessionInquiryRowKey
 } from './session-inquiry/contract.js';
 import { isSessionStalledRecovery } from './session-stall.js';
+import { workRecoveryReady } from './work-recovery-policy.js';
 
 /** All display/notification thresholds live here (UI-n99w §5.2). */
 export const WAIT_THRESHOLDS = Object.freeze({
@@ -54,6 +56,7 @@ export const WAIT_THRESHOLDS = Object.freeze({
  * @property {number} [completed_at]
  * @property {number} [since]
  * @property {number} [next_check_at]
+ * @property {{attempt_id: string, resume: {number: number, total: number}|null}} [provider_wait]
  * @property {number} [resets_at]
  * @property {'normal'|'overdue'|'action_required'} verdict
  * @property {VerdictReason} [verdict_reason]
@@ -656,9 +659,15 @@ export function judgeWaitReasons(input) {
       (/** @type {any} */ entry) => entry.bead_id
     )
   );
+  /** @type {Map<string, string>} */
+  const active_repairs = new Map();
   for (const attempt of Object.values(queue.attempts || {})) {
     if (isImplementationAttempt(attempt) && attempt.status === 'running') {
       excluded.add(attempt.bead_id);
+      const hold = activeVerifyRepairHold(queue, attempt);
+      if (hold) {
+        active_repairs.set(hold.operation_id, attempt.bead_id);
+      }
     }
   }
   const pending_ids = [
@@ -953,9 +962,27 @@ export function judgeWaitReasons(input) {
           ? RECOVERY_WAIT_SENTENCES[token]
           : token
       );
-      const schedule = providerWaitResumeCandidate(queue, attempt)
-        ? providerWaitResumeSchedule(attempt)
-        : null;
+      const schedule =
+        queue.auto_advance === true &&
+        workRecoveryReady() &&
+        attempt.auto_resume_refused !== 'retry_model_request_unconfirmed' &&
+        providerWaitResumeCandidate(queue, attempt)
+          ? providerWaitResumeSchedule(attempt)
+          : null;
+      if (token === 'provider') {
+        result.provider_wait = {
+          attempt_id: attempt.attempt_id,
+          resume: schedule
+            ? { number: schedule.step + 1, total: schedule.total }
+            : null
+        };
+        if (
+          !attempt.cause_detail.summary ||
+          result.headline === '대기 · recovery:provider'
+        ) {
+          result.headline = '모델 서비스 또는 사용량 한도 회복을 기다립니다';
+        }
+      }
       if (schedule !== null) {
         result.release = providerWaitResumeSentence(
           schedule.step,
@@ -1138,6 +1165,8 @@ export function judgeWaitReasons(input) {
       const bead_id = subject.bead_id;
       if (
         !bead_id ||
+        (operation.kind === 'verify' &&
+          active_repairs.get(operation_id) === bead_id) ||
         facts[bead_id]?.status === 'closed' ||
         (queue.done || []).some(
           (/** @type {any} */ row) => row.bead_id === bead_id

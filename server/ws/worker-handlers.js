@@ -4773,6 +4773,102 @@ function landingDeployFailuresOf(raw_queue) {
 }
 
 /**
+ * Match the planner's impl_retry notes to both observed child launches.
+ * A reservation alone is not evidence that the next account ran.
+ *
+ * @param {string} root
+ * @param {Record<string, any>} attempt
+ */
+function childSwitchSummary(root, attempt) {
+  const sessions = attempt.delegation_sessions;
+  if (!Array.isArray(sessions)) {
+    return '';
+  }
+  const calls = new Set(
+    sessions
+      .filter(
+        (s) =>
+          s?.provider === 'codex' &&
+          s.role === 'implementation' &&
+          typeof s.launch_id === 'string' &&
+          s.launch_id
+      )
+      .map((s) => s.launch_id)
+  );
+  if (calls.size < 2) {
+    return '';
+  }
+  const notes = peekWorkspaceSnapshot(root)?.id_index.get(
+    attempt.bead_id
+  )?.notes;
+  if (typeof notes !== 'string') {
+    return '';
+  }
+  /** @type {Map<string, number[]>} */
+  const pending = new Map();
+  let summary = '';
+  for (const line of notes.split('\n')) {
+    const match = /^impl_retry_(reservation|result) (.+)$/.exec(line);
+    if (!match) {
+      continue;
+    }
+    /** @type {Record<string, any>} */
+    let record;
+    try {
+      record = JSON.parse(match[2]);
+    } catch {
+      continue;
+    }
+    if (
+      record?.class !== 'codex_account_switch' ||
+      record.attempt !== attempt.attempt_id ||
+      !calls.has(record.failed_call) ||
+      !record.unit ||
+      !record.origin_dispatch
+    ) {
+      continue;
+    }
+    const key = JSON.stringify([
+      record.origin_dispatch,
+      record.unit,
+      record.failed_call
+    ]);
+    if (match[1] === 'reservation') {
+      const account = record.account;
+      if (
+        record.error_code === 'usage_limit' &&
+        Array.isArray(account?.tried) &&
+        account.tried.length
+      ) {
+        const chain = [...account.tried, account.number];
+        if (
+          chain.every((n) => Number.isSafeInteger(n) && n > 0) &&
+          new Set(chain).size === chain.length
+        ) {
+          pending.set(key, chain);
+        }
+      }
+      continue;
+    }
+    const chain = pending.get(key);
+    if (
+      chain &&
+      calls.has(record.retry_call) &&
+      typeof record.outcome === 'string' &&
+      record.outcome.length > 0 &&
+      record.retry_call !== record.failed_call
+    ) {
+      summary = 'Codex 계정 전환 · ' + chain.map((n) => `${n}번`).join(' → ');
+      if (record.outcome === 'terminal_no_result_usage_limit') {
+        summary += ' · 사용량 한도 도달 · 전환 후 실행 결과 미확인';
+      }
+      pending.delete(key);
+    }
+  }
+  return summary;
+}
+
+/**
  * Decorate a queue snapshot with computed, non-persisted workspace info:
  *   - the pinned repository-operation declaration used by the merge gate,
  *   - `slots` (the live concurrency cap from the attachment), so the tab can
@@ -5353,9 +5449,37 @@ export function decorateQueue(
     external_waits: wait_state.external_waits.filter(
       (row) => row.root_dir === workspace_key
     ),
-    wait_reasons: wait_state.wait_reasons.filter(
-      (reason) => reason.subject.root_dir === workspace_key
-    ),
+    wait_reasons: wait_state.wait_reasons
+      .filter((reason) => reason.subject.root_dir === workspace_key)
+      .map((reason) => {
+        if (!reason.provider_wait) {
+          return reason;
+        }
+        const attempt = ledger.attempts[reason.provider_wait.attempt_id];
+        if (attempt?.bead_id !== reason.subject.bead_id) {
+          return reason;
+        }
+        const summary = childSwitchSummary(workspace_key, attempt);
+        const headline = [summary, reason.headline].filter(Boolean).join(' · ');
+        // The scheduler waits for the review scan only while its source log exists.
+        if (
+          reason.provider_wait.resume &&
+          attempt.runner === 'codex' &&
+          !attempt.provider_agy_review_checked &&
+          typeof attempt.log_path === 'string' &&
+          nodeFs.existsSync(attempt.log_path)
+        ) {
+          const pending = {
+            ...reason,
+            headline,
+            provider_wait: { ...reason.provider_wait, resume: null },
+            release: '실행 기록을 확인한 뒤 자동 재개 여부를 정합니다'
+          };
+          delete pending.next_check_at;
+          return pending;
+        }
+        return summary ? { ...reason, headline } : reason;
+      }),
     // Owning workspace of live or persisted waiting cross-rig blockers, so an
     // open or released chip can open the blocker in the rig that holds it. Its
     // own key keeps the same partiality contract as `bead_titles`/`bead_times`:

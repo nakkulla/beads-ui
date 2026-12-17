@@ -6293,6 +6293,34 @@ describe('슬롯 4 두 줄 (UI-8x90 §4.1)', () => {
     ).toEqual(['⛓ UI-p1', '⛓ UI-p2', '→ UI-s1', '→ UI-s2']);
   });
 
+  test('deduplicates only equivalent chips within one relationship and repository', () => {
+    const first = {
+      id: 'UI-1',
+      label: '⛓ UI-1',
+      root_dir: '/one',
+      openable: true
+    };
+
+    const row = renderChips({
+      predecessors: [first, { ...first }, { ...first, root_dir: '/two' }],
+      overlaps: [
+        {
+          id: first.id,
+          root_dir: '/one',
+          title: '겹침',
+          location_label: '대기',
+          prefixes: ['app']
+        }
+      ]
+    });
+
+    expect(
+      Array.from(row.querySelectorAll('.worker-dep__open'), (chip) =>
+        chip.getAttribute('data-root-dir')
+      )
+    ).toEqual(['/one', '/two', '/one']);
+  });
+
   test('keeps the 해제 칩 in the closed_at order the projection gave', () => {
     const row = renderChips({
       released: [

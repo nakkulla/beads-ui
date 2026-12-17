@@ -158,12 +158,27 @@ export function waitScopeOf(kind) {
 /**
  * Map server kinds and provider gate contexts onto the five legend rows.
  *
- * @param {{ kind?: string, headline?: string }|null|undefined} reason
+ * @param {{ kind?: string, headline?: string, provider_wait?: import('../../protocol.js').WaitReason['provider_wait'] }|null|undefined} reason
  * @param {WaitKindContext} [context]
  * @returns {WaitKindRow|null}
  */
 export function waitKindRow(reason, context = {}) {
   const kind = reason?.kind;
+  if (kind === 'recovery' && reason?.provider_wait) {
+    const scheduled = reason.provider_wait.resume;
+    return {
+      id: 'provider_hold',
+      kind,
+      scope: 'bead',
+      glyph: scheduled ? '↻' : '⏳',
+      label: scheduled ? '자동 재개 대기' : '공급자 대기',
+      when: '모델 서비스 또는 사용량 한도 회복 대기',
+      release: '서비스가 회복되면 같은 세션을 이어갈 수 있습니다',
+      action: '[세션에서 이어가기] · [워커로 이어가기]',
+      elapsed_word: '대기',
+      next_word: scheduled ? '재개 예정' : ''
+    };
+  }
   const id =
     kind === 'prerequisite_foreign'
       ? 'prerequisite'
@@ -191,6 +206,9 @@ export function waitBadgeText(row, verdict, clocks = {}) {
   const label = clocks.label || row.label;
   const base = [row.glyph, label].filter(Boolean).join(' ');
   if (verdict === 'action_required') {
+    if (row.id === 'awaiting_user' && label === row.label) {
+      return '⛔ 조치 필요';
+    }
     return `⛔ ${label} · 조치 필요`;
   }
   if (verdict === 'overdue') {

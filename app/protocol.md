@@ -928,6 +928,15 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   prerequisite/base-moved waits and matching environment failures are excluded.
   This pass requires both recovery contracts ready and launches the same inquiry
   for a newly reclassified stalled recovery.
+- A provider recovery wait carries `provider_wait.resume` on its display reason.
+  It is null without a schedule, or `{number, total}` counting scheduled session
+  continuations. Account switches are separate. For a child switch, the queue
+  decoration matches the planner's append-only reservation and result notes
+  (workflow `implementation-transient-retry.md`) to the same attempt, unit,
+  dispatch and two Codex launches. Only account numbers and a recognized outcome
+  contribute to the headline. A live verification repair owns only its
+  reservation's failed operation and subject. Its failure is context until that
+  repair stops, and unrelated waits remain visible.
 - An unheld `session_recovery_wait` with reason `provider` resumes the recorded
   session automatically. The latest implementation attempt must be `waiting`,
   outside every provider hold's members and targets, and free of the retroactive

@@ -1847,7 +1847,7 @@ describe('views/worker', () => {
     expect(tiles[2].querySelector('.rtile__elapsed')).toBeNull();
     expect(
       tiles[2].querySelector('.wait-verdict summary')?.textContent?.trim()
-    ).toBe('⛔ 확인 필요 · 조치 필요');
+    ).toBe('⛔ 조치 필요');
     expect(tiles[2].querySelector('.op-btn.rtile__resolve')).not.toBeNull();
     expect(
       tiles[2].querySelector('.rtile__foot .rtile__discard')

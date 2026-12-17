@@ -3864,7 +3864,7 @@ summary.repo-ops-log-viewer__attempt-head {
   flex: 1 1 calc(12ch + var(--h-control) * 5);
   flex-wrap: wrap;
   align-items: center;
-  gap: inherit;
+  gap: var(--sp-4);
   min-width: 0;
 }
 
@@ -4307,7 +4307,7 @@ summary.repo-ops-log-viewer__attempt-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-6);
+  gap: var(--sp-4);
   min-width: 0;
 }
 
@@ -4353,7 +4353,7 @@ summary.repo-ops-log-viewer__attempt-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-6);
+  gap: var(--sp-4);
   min-width: 0;
   font-size: var(--fs-caption);
   color: var(--text-muted);
@@ -4385,7 +4385,7 @@ summary.repo-ops-log-viewer__attempt-head {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: inherit;
+  gap: var(--sp-4);
   min-width: 0;
   max-width: 100%;
 }
@@ -4425,6 +4425,13 @@ summary.repo-ops-log-viewer__attempt-head {
   :is(.wait-reason__lines, .wait-reason__times) {
   color: var(--text-muted);
   font-size: var(--fs-small);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.wait-verdict > summary[data-verdict='normal'] {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 칩(`.ctl-chip`·`.worker-dep`)은 `.ui-chip`이 크기를 정하고 (UI-kqta §3.3),
@@ -6417,6 +6424,7 @@ summary.repo-ops-log-viewer__attempt-head {
    후보 카드 머리줄과 같은 기준 상자다. */
 .worker-mini__head {
   position: relative;
+  gap: var(--sp-4);
   min-height: calc(var(--h-control) + var(--sp-4));
 }
 
@@ -7014,7 +7022,7 @@ summary.repo-ops-log-viewer__attempt-head {
   display: flex;
   min-height: calc(var(--h-control) + var(--sp-4));
   align-items: center;
-  gap: var(--sp-2);
+  gap: var(--sp-4);
   min-width: 0;
 }
 
@@ -7929,14 +7937,14 @@ summary.repo-ops-log-viewer__attempt-head {
   position: relative;
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--sp-4);
 }
 
 /* 슬롯 4는 두 줄이다 (UI-8x90 §4.1): 상단은 행동을 바꾸는 사실, 하단은 정보.
    하단이 저채도인 것이 그 우선순위를 말한다 — 새 색 토큰은 두지 않는다. */
 .worker-deps--secondary {
-  margin-top: var(--sp-4);
-  opacity: 0.75;
+  opacity: 0.85;
 }
 
 /* 칩은 22글자에서 잘리지 않는다 (UI-pw2g §3.2): 담는 `.worker-deps`가 이미

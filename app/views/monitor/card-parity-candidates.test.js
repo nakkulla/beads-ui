@@ -199,7 +199,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
     expect(badges[1]?.outerHTML).toBe(badges[0]?.outerHTML);
   });
 
-  test('renders a verify repair with the same running tile and quiet PR row as a conflict session', async () => {
+  test('distinguishes verification repair while preserving conflict controls and the quiet PR row', async () => {
     const raw_queue = rawQueue();
     const pr_wait = [
       ...raw_queue.pr_wait,
@@ -227,10 +227,16 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
       ].map((mount) =>
         Array.from(mount.querySelectorAll(/** @type {string} */ (selector)))
       );
-      for (const matches of cards) {
+      const expected = partsOf(/** @type {HTMLElement} */ (cards[0][0]));
+      for (const [index, matches] of cards.entries()) {
         expect(matches).toHaveLength(1);
+        const is_repair = index >= 2 && selector.startsWith('.rtile');
         expect(partsOf(/** @type {HTMLElement} */ (matches[0]))).toEqual(
-          partsOf(/** @type {HTMLElement} */ (cards[0][0]))
+          is_repair
+            ? expected
+                .map((part) => part.replace(/ 충돌 해소$/, ' 검증 복구 중'))
+                .sort()
+            : expected
         );
       }
     }

@@ -91,7 +91,12 @@ function chip(item, label, key) {
 }
 /** @param {any} item */
 export function difficultyChip(item) {
-  return chip(item, gradeText(item.difficulty), 'rating');
+  const grade = gradeText(item.difficulty);
+  return chip(
+    item,
+    grade && item.difficulty.grade ? `난이도 ${grade}` : grade,
+    'rating'
+  );
 }
 /** @param {any} item */
 export function assignmentChip(item) {

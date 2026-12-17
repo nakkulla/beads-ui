@@ -86,6 +86,48 @@ describe('operation recovery wait reasons', () => {
     }
   );
 
+  test('suppresses only the failed verification under active repair', () => {
+    const failed = operation({
+      kind: 'verify',
+      failure: { code: 'script_failed', summary: 'guard, install' },
+      recovery: { disposition: 'reconcile' }
+    });
+    const repair = {
+      attempt_id: 'repair',
+      bead_id: 'UI-consumer',
+      status: 'running',
+      verify_repair: true,
+      pr_url: 'pr'
+    };
+    const input = queue({
+      attempts: { repair },
+      verify_repairs: {
+        pr: {
+          bead_id: repair.bead_id,
+          reservation: {
+            attempt_id: repair.attempt_id,
+            hold: { operation_id: 'op' }
+          }
+        }
+      },
+      repo_operations: {
+        op: failed,
+        other: { ...failed, failure: { summary: 'independent failure' } }
+      }
+    });
+
+    const active = run({ queue: input });
+    repair.status = 'failed';
+    const ended = run({ queue: input });
+
+    expect(active.wait_reasons.map((reason) => reason.headline)).toEqual([
+      'independent failure'
+    ]);
+    expect(ended.wait_reasons.map((reason) => reason.headline)).toContain(
+      'guard, install'
+    );
+  });
+
   test('requires a decision for operation verification', () => {
     const result = run({
       queue: queue({
@@ -648,6 +690,17 @@ describe('recovery wait judgment', () => {
       ]);
     }
   );
+
+  test('omits automatic resume timing when automatic advancement is off', () => {
+    const attempt = providerWait();
+
+    const [result] = run({
+      queue: queue({ auto_advance: false, attempts: { a: attempt } })
+    }).wait_reasons;
+
+    expect(result.next_check_at).toBeUndefined();
+    expect(result.release).not.toContain('자동');
+  });
 
   test('shows the second provider wait rung on its card', () => {
     const attempt = providerWait({

@@ -10,9 +10,11 @@ import {
   __setWorkerAccountCatalogForTest,
   cardsByBead,
   drawBothTabs,
+  fixture,
   getWorkerRuntime,
   monitorTransport,
   rawQueue,
+  row,
   teardown,
   tmp_root,
   workerRepoId,
@@ -66,6 +68,226 @@ test.each(['claude', 'codex', 'agy'])(
     );
   }
 );
+
+test('withholds the resume promise until Codex review evidence has been checked', async () => {
+  const { attempts } = rawQueue();
+  const wait = {
+    ...attempts['att-b1'],
+    runner: 'codex',
+    log_path: path.resolve('package.json'),
+    provider_agy_review_checked: false,
+    retry: null,
+    finished_at: NOW,
+    cause: 'session_recovery_wait',
+    cause_detail: { recovery: { reason: 'provider' } }
+  };
+
+  const { worker, monitor } = await drawBothTabs(
+    undefined,
+    {
+      auto_advance: true,
+      attempts: { ...attempts, 'att-b1': wait }
+    },
+    undefined,
+    ['B-1']
+  );
+
+  for (const view of [worker, monitor]) {
+    const card = cardsByBead(view).get('B-1');
+    expect(card?.querySelector('.wait-verdict summary')?.textContent).toContain(
+      '공급자 대기'
+    );
+    expect(card?.textContent).not.toMatch(
+      /자동으로 이어|자동 재개 대기|재개 예정/
+    );
+  }
+});
+
+test('distinguishes scheduled provider recovery from a human decision on both tabs', async () => {
+  const { attempts } = rawQueue();
+  const wait = {
+    ...attempts['att-b1'],
+    retry: null,
+    finished_at: NOW,
+    cause: 'session_recovery_wait',
+    cause_detail: {
+      summary: '대기 · recovery:provider',
+      recovery: { reason: 'provider', disposition: 'wait' }
+    }
+  };
+
+  const { worker, monitor } = await drawBothTabs(
+    undefined,
+    {
+      auto_advance: true,
+      attempts: { ...attempts, 'att-b1': wait }
+    },
+    undefined,
+    ['B-1']
+  );
+
+  for (const view of [worker, monitor]) {
+    const card = cardsByBead(view).get('B-1');
+    expect(card?.querySelector('.wait-verdict summary')?.textContent).toContain(
+      '자동 재개 대기'
+    );
+    expect(card?.querySelector('.wait-reason__times')?.textContent).toMatch(
+      /재개 예정 .*\d\d:\d\d.*1\/2/
+    );
+    expect(card?.textContent).not.toMatch(/확인 필요|recovery:provider/);
+  }
+});
+
+test.each(['terminal_no_result_usage_limit', 'completed'])(
+  'preserves the current blocker alongside child switch history (%s)',
+  async (outcome) => {
+    const origin = {
+      attempt: 'wait',
+      class: 'codex_account_switch',
+      unit: 'unit-01',
+      origin_dispatch: 'first',
+      failed_call: 'first'
+    };
+    const notes = [
+      'impl_retry_reservation invalid',
+      'impl_retry_reservation ' +
+        JSON.stringify({
+          ...origin,
+          error_code: 'usage_limit',
+          account: { number: 1, tried: [3] }
+        }),
+      'impl_retry_result ' +
+        JSON.stringify({
+          ...origin,
+          retry_call: 'second',
+          outcome
+        }),
+      'impl_retry_result ' +
+        JSON.stringify({
+          ...origin,
+          attempt: 'old',
+          retry_call: 'third',
+          outcome: 'private'
+        })
+    ].join('\n');
+    fixture.extra_rows = [row('Q-99', { notes, status: 'in_progress' })];
+    const wait = {
+      ...rawQueue().attempts['att-b1'],
+      attempt_id: 'wait',
+      bead_id: 'Q-99',
+      retry: null,
+      cause: 'session_recovery_wait',
+      cause_detail: {
+        summary: '모델 연결 복구 대기',
+        recovery: { reason: 'provider' }
+      },
+      delegation_sessions: ['first', 'second'].map((launch_id) => ({
+        launch_id,
+        provider: 'codex',
+        role: 'implementation',
+        status: 'failed'
+      }))
+    };
+
+    const { worker, monitor } = await drawBothTabs(
+      undefined,
+      {
+        attempts: { wait }
+      },
+      undefined,
+      ['Q-99']
+    );
+
+    for (const view of [worker, monitor]) {
+      const card = cardsByBead(view).get('Q-99');
+      expect(card?.textContent).toContain('Codex 계정 전환 · 3번 → 1번');
+      expect(card?.textContent).toContain('모델 연결 복구 대기');
+      if (outcome === 'terminal_no_result_usage_limit') {
+        expect(card?.textContent).toContain('전환 후 실행 결과 미확인');
+      } else {
+        expect(card?.textContent).not.toContain('실행 결과 미확인');
+      }
+      expect(card?.textContent).not.toMatch(
+        /private|자동 재개 대기|사용 가능한 계정 없음/
+      );
+    }
+  }
+);
+
+test('shows the confirmed Worker account switch by number without exposing account keys', async () => {
+  const from = 'old-private';
+  const to = 'new-private';
+  __setWorkerAccountCatalogForTest({
+    listClaude: async () => ({ ok: true, accounts: [] }),
+    listCodex: async () => ({
+      ok: true,
+      accounts: [from, to].map((key, index) => ({
+        key,
+        number: index + 1,
+        status: 'ok'
+      }))
+    })
+  });
+  teardown.push(__resetWorkerQueueForTest);
+  await __refreshWorkerAccountCatalogForTest();
+  const { attempts } = rawQueue();
+
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    attempts: {
+      ...attempts,
+      'att-r1': {
+        ...attempts['att-r1'],
+        runner: 'codex',
+        auto_resume_kind: 'account_switch',
+        account_switched_from: from,
+        codex_account: to
+      }
+    }
+  });
+
+  for (const view of [worker, monitor]) {
+    const card = cardsByBead(view).get('R-1');
+    expect(card?.textContent).toContain('Codex 계정 전환 · 1번 → 2번');
+    expect(card?.textContent).not.toContain('private');
+  }
+});
+
+test('identifies an automatic provider continuation separately from a switch in both tabs', async () => {
+  const { attempts } = rawQueue();
+  const resumed = { ...attempts['att-r1'], auto_resume_kind: 'provider_wait' };
+
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    attempts: { ...attempts, 'att-r1': resumed }
+  });
+
+  for (const view of [worker, monitor]) {
+    const card = cardsByBead(view).get('R-1');
+    expect(card?.textContent).toContain('공급자 대기 후 자동 재개');
+    expect(card?.textContent).not.toContain('계정 전환');
+  }
+});
+
+test('shows active verification repair with its original failure in both tabs', async () => {
+  const { attempts } = rawQueue();
+  const repair = { ...attempts['att-s1'], verify_repair: true, pr_url: 'pr' };
+  const hold = { operation_id: 'op', summary: 'pytest failed: guard, install' };
+
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    attempts: { ...attempts, 'att-s1': repair },
+    verify_repairs: {
+      pr: { bead_id: 'S-1', reservation: { attempt_id: 'att-s1', hold } }
+    }
+  });
+
+  for (const view of [worker, monitor]) {
+    const card = cardsByBead(view).get('S-1');
+    expect(card?.querySelector('.rtile__hd-main')?.textContent).toContain(
+      '검증 복구 중'
+    );
+    expect(card?.textContent).not.toContain('충돌 해소');
+    expect(card?.textContent).toContain(hold.summary);
+  }
+});
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
   test('draws the same six-step merge track on a queued PR in both tabs', async () => {

@@ -131,6 +131,7 @@
  * @property {number} [completed_at]
  * @property {number} [since]
  * @property {number} [next_check_at]
+ * @property {{attempt_id: string, resume: {number: number, total: number}|null}} [provider_wait] - Scheduled session continuations, independent of account switches.
  * @property {number} [resets_at]
  * @property {'normal'|'overdue'|'action_required'} verdict
  * @property {VerdictReason} [verdict_reason]
@@ -142,6 +143,30 @@
  * @property {Array<{ op: string, label: string, title?: string, placement?: 'card'|'detail', confirm?: string, payload: Record<string, any> }>} actions
  * @property {{ on_complete: 'discord'|'none', on_overdue: 'discord'|'none' }} notify_plan
  */
+
+/**
+ * A repair owns just the failed verification named by its current reservation.
+ *
+ * @param {Record<string, any>} queue
+ * @param {Record<string, any>} attempt
+ * @returns {{operation_id: string, summary?: string}|null}
+ */
+export function activeVerifyRepairHold(queue, attempt) {
+  if (
+    attempt.status !== 'running' ||
+    !attempt.verify_repair ||
+    !attempt.pr_url
+  ) {
+    return null;
+  }
+  const repair = queue.verify_repairs?.[attempt.pr_url];
+  const reservation = repair?.reservation;
+  return repair?.bead_id === attempt.bead_id &&
+    reservation?.attempt_id === attempt.attempt_id &&
+    reservation?.hold?.operation_id
+    ? reservation.hold
+    : null;
+}
 
 /** Slurm states of a running job (UI-q15q §3.4). */
 export const SLURM_RUNNING_STATES = Object.freeze(['RUNNING', 'COMPLETING']);

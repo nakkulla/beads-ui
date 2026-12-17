@@ -3263,6 +3263,28 @@ describe.each([
   );
 });
 
+test('groups the lane and route before recovery controls', () => {
+  const mount = document.createElement('div');
+  const tile = tileInput({
+    waiting: true,
+    resolve_action: true,
+    lane_origin: { kind: 'parallel' },
+    workflow: {
+      route: 'spec_backed',
+      stages: { spec: {}, impl: {}, pr: {}, merge: {} }
+    }
+  });
+
+  render(runningTile(tile, 5000), mount);
+
+  const coords = mount.querySelectorAll('.worker-chips--coords');
+  expect(coords).toHaveLength(1);
+  expect(
+    coords[0].querySelector('.ctl-chip--lane + .ctl-chip--route')
+  ).not.toBeNull();
+  expect(mount.querySelector('.rtile__foot ~ .worker-chips')).toBeNull();
+});
+
 describe('worker 공급자 보류 타일', () => {
   beforeEach(() => {
     document.body.innerHTML = '<div id="m"></div>';
@@ -3356,6 +3378,7 @@ describe('worker 공급자 보류 타일', () => {
             kind: 'usage_limit',
             detail: 'usage_limit',
             auto_switch: 'none',
+            resets_at: 20_000,
             open: true
           }
         }),
@@ -3369,6 +3392,9 @@ describe('worker 공급자 보류 타일', () => {
     );
 
     expect(popover.textContent).toContain('허용 계정 중 사용 가능한 계정 없음');
+    expect(mount.querySelector('.rtile__held-summary')?.textContent).toContain(
+      '허용 계정 중 사용 가능한 계정 없음'
+    );
   });
 
   test('names a disabled automatic account switch in the popover', () => {
