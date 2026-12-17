@@ -243,12 +243,16 @@ test('reserves each launched question for the bridge from creation', async () =>
   const { notify, service, sends, feed } = fixture();
 
   await notify.needsHuman({ ...INPUT, conversation: { session: 'launched' } });
+  await notify.needsHuman({
+    ...INPUT,
+    conversation: { session: 'already_running' }
+  });
   await notify.awaitingUser({ ...INPUT, session: 'already_running' });
   await notify.awaitingUser({ ...INPUT, session: 'launched' });
   await vi.advanceTimersByTimeAsync(10000);
 
   const keys = Object.keys(saved().records);
-  expect(keys).toHaveLength(3);
+  expect(keys).toHaveLength(4);
   for (const key of keys) {
     expect(service.get(key)).toMatchObject({
       owner: 'bridge',
@@ -258,7 +262,7 @@ test('reserves each launched question for the bridge from creation', async () =>
   }
   expect(sends.needsHuman).not.toHaveBeenCalled();
   expect(sends.awaitingUser).not.toHaveBeenCalled();
-  expect(feed.read().events).toHaveLength(6);
+  expect(feed.read().events).toHaveLength(8);
 });
 
 test('rolls back only new calls and keeps the previous timer', async () => {

@@ -550,6 +550,53 @@ test('promotes a seat once without changing attempts, retry budget or placement'
   expect(after.queue.map((entry) => entry.bead_id)).toEqual([bead_id]);
 });
 
+/** @param {string} bead_id */
+function seedDoneWithOrigin(bead_id) {
+  const file = queueFilePath(WS);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const origin = { source: 'ui_placement', at: 10 };
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      done: [{ bead_id, added_at: 10, request_origin: origin }],
+      request_origins: { [bead_id]: origin }
+    })
+  );
+}
+
+test('forgets the completed run evidence when an automatic placement reopens it', async () => {
+  seedDoneWithOrigin('A');
+  expect(snapshot().request_origins).toEqual({
+    A: { source: 'ui_placement', at: 10 }
+  });
+
+  const result = await placeBeadInQueue(WS, {
+    bead_id: 'A',
+    expected_revision: snapshot().revision
+  });
+  __resetWorkerRuntimeForTest();
+
+  expect(result.applied).toBe(true);
+  expect(snapshot().request_origins).toEqual({});
+});
+
+test('records the new direct evidence when a completed issue is placed again', async () => {
+  seedDoneWithOrigin('A');
+  vi.spyOn(Date, 'now').mockReturnValue(500);
+
+  const result = await placeBeadInQueue(WS, {
+    bead_id: 'A',
+    expected_revision: snapshot().revision,
+    request_origin: { source: 'entry_choice' }
+  });
+  __resetWorkerRuntimeForTest();
+
+  expect(result.applied).toBe(true);
+  expect(snapshot().request_origins).toEqual({
+    A: { source: 'entry_choice', at: 500 }
+  });
+});
+
 test('drops malformed or orphaned origins and strips unrelated fields on restore', () => {
   const file = queueFilePath(WS);
   fs.mkdirSync(path.dirname(file), { recursive: true });

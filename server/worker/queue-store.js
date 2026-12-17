@@ -8549,6 +8549,11 @@ function removeFromLanes(q, bead_id, preserve_authoring = false) {
     lane.entries = lane.entries.filter((e) => e.bead_id !== bead_id);
   }
   q.pr_wait = q.pr_wait.filter((e) => e.bead_id !== bead_id);
+  // Leaving `done` ends that run, so its direct-request evidence must not be
+  // inherited by the next placement; a done row keeps its own snapshot.
+  if (q.done.some((e) => e.bead_id === bead_id)) {
+    delete q.request_origins[bead_id];
+  }
   q.done = q.done.filter((e) => e.bead_id !== bead_id);
   q.merge_queue = q.merge_queue.filter((e) => e.bead_id !== bead_id);
   // The auto-merge exclusion describes a `pr_wait` member (UI-yk55 §3.2.1): a
@@ -17386,7 +17391,8 @@ export function createQueueStore(options = {}) {
         if (!done_entry) {
           return false;
         }
-        done_entry.request_origin = next.request_origins[bead_id] ?? null;
+        done_entry.request_origin =
+          next.request_origins[bead_id] ?? done_entry.request_origin ?? null;
         next.done.push(done_entry);
         completeIntentForDone(next, bead_id);
         return true;

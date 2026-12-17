@@ -36,7 +36,8 @@ function hasWindow(call) {
   }
   return (
     call.method === 'needs_human' &&
-    call.input.conversation?.session === 'launched'
+    (call.input.conversation?.session === 'launched' ||
+      call.input.conversation?.session === 'already_running')
   );
 }
 
