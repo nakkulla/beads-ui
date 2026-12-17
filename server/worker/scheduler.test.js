@@ -16279,11 +16279,13 @@ describe('scheduler provider hold and recovery', () => {
         }
       });
 
-      await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, {
+      const leaf_limit = {
         ...LEAF_LIMIT,
         account,
         target: { runner, model: runner === 'claude' ? 'opus' : 'astra' }
-      });
+      };
+
+      await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, leaf_limit);
 
       expect(notify.providerHoldEntered).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -20694,10 +20696,10 @@ function retryAccountDeps() {
   return deps;
 }
 
-/** @param {ReturnType<typeof createQueueStore>} store */
-function holdRetryAccount(store) {
-  store.setProviderLimitPolicy(WS, {
-    expected_revision: store.snapshot(WS).revision,
+/** @param {ReturnType<typeof makeQueueStore>} queue_store */
+function holdRetryAccount(queue_store) {
+  queue_store.setProviderLimitPolicy(WS, {
+    expected_revision: queue_store.snapshot(WS).revision,
     runner: 'claude',
     patch: {
       mode: 'switch',
@@ -20705,7 +20707,7 @@ function holdRetryAccount(store) {
       preempt_pct: null
     }
   });
-  store.providerHolds.enter({
+  queue_store.providerHolds.enter({
     runner: 'claude',
     origin: WS,
     target: {
@@ -30130,8 +30132,8 @@ describe('scheduler review-session dispatch (UI-d7fy §5)', () => {
     });
     store.setMergeHold(WS, { bead_id, at: 2, hold: { reason, head_sha } });
     const authority = store.snapshot(WS).merge_queue[0].authority;
-    if (!authority) {
-      throw new Error('missing merge authority');
+    if (authority?.source !== 'manual') {
+      throw new Error('missing manual merge authority');
     }
     const attempt_id = 'review-original';
     store.claimAutoReviewDispatch(WS, {
