@@ -8,6 +8,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 // The one shared cause vocabulary (UI-8w4t §4): a dependency-free leaf both
 // this comment and the client card read, so one failure never gets two
 // sentences. `attach.js` already imports `app/utils` the same way.
@@ -20,8 +21,13 @@ import {
   GITHUB_UNREACHABLE,
   VERIFY_CANDIDATE_MOVED
 } from '../../app/utils/github-wait.js';
+import { runShell } from '../bd.js';
 import { timingLadder } from '../timing-settings.js';
+import { parseExecReceipt, parsePrNumber } from '../workflow-enrich.js';
+import { peekWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
+import { ADMISSION_RECEIPT_RE } from './admission.js';
 import { isMetadataWaitVerdict } from './completion-wait-reason.js';
+import { EXTERNAL_WAIT_KEY } from './external-wait/contract.js';
 import { scriptSummary } from './failure-class.js';
 import { commentHeading, logRow, summaryRow } from './failure-comment.js';
 import {
@@ -32,6 +38,7 @@ import {
   foreignHandoffReason
 } from './foreign-handoff.js';
 import { FOREIGN_HANDOFF_CLASS } from './foreign-target.js';
+import { GH_CALL_TIMEOUT_MS } from './gh.js';
 import { hubWindowPending } from './hub-attempt.js';
 import { VERIFY_REPAIR_CAP } from './merge-queue.js';
 import {
@@ -44,6 +51,7 @@ import {
   resolutionWaitSettingMs,
   writeGithubHold
 } from './merge-queue.js';
+import { classifyOperationRecovery } from './operation-recovery.js';
 import {
   hasCurrentVerification,
   originalRepair,
@@ -53,14 +61,20 @@ import {
   AUTO_REVERIFY_CANCELLED,
   COMPLETION_AUTO_RESOLUTION_PHASE,
   COMPLETION_RETRY_MAX,
+  activeFollowupRecheck,
   completionHoldReturnState,
   completionReviewWaitReason,
   conflictConversationOwns,
   conflictRetryValid,
-  reverifyAuthority
+  followupRecheckPassed,
+  reverifyAuthority,
+  untouchedFollowup
 } from './queue-store.js';
+import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { RECEIPT_HOLD_RESOLUTION } from './receipt-check.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
+import { repoOpsDisplayFor } from './repo-ops-display.js';
+import { resolveRepoOps } from './repo-ops-resolver.js';
 import {
   cleanupConditionWait,
   cleanupFailureRetryClass,
@@ -69,6 +83,7 @@ import {
   conditionWaitState,
   isCleanupResolutionFailure
 } from './resolution-ladder.js';
+import { workRecoveryClassification } from './work-recovery-policy.js';
 import { branchForBead } from './worktree.js';
 
 const OUTPUT_TAIL_MAX = 4_000;
@@ -560,6 +575,260 @@ function retriedScriptFailureIn(operation, repo_id) {
 }
 
 /**
+ * Omit the candidate SHA only for grouping failures, never for verifying the
+ * original handoff key or identifying a run.
+ *
+ * @param {any} op
+ * @param {string} repo
+ */
+function confirmedFailureKey(op, repo) {
+  if (
+    !retriedScriptFailureIn(op, repo) ||
+    op.source !== 'automatic' ||
+    op.verify_stage !== 'pre_merge' ||
+    op.retry_of ||
+    op.execution_hold ||
+    op.cancel_request ||
+    op.dismissed ||
+    op.recovery?.outcome_uncertain ||
+    op.failure.interrupted ||
+    op.failure.evidence_confirmed !== true ||
+    !/^[a-f0-9]{64}$/.test(op.failure.fingerprint) ||
+    !op.retry.consumed_key ||
+    op.retry.first_failure?.code !== 'script_failed' ||
+    op.retry.first_failure.evidence_confirmed !== true ||
+    op.retry.first_failure.interrupted ||
+    op.retry.first_failure.fingerprint !== op.failure.fingerprint ||
+    op.retry.first_fingerprint !== op.failure.fingerprint ||
+    !Number.isFinite(op.started_at) ||
+    !Number.isFinite(op.finished_at) ||
+    !Number.isInteger(op.exit_code) ||
+    op.exit_code === 0 ||
+    op.signal ||
+    !op.target_base ||
+    !op.script_path ||
+    op.script_object_type !== 'blob' ||
+    op.script_mode !== '100755' ||
+    !/^[0-9a-f]{40}$/.test(op.script_blob_sha) ||
+    !/^[0-9a-f]{40}$/.test(op.effective_base_sha) ||
+    !/^[0-9a-f]{40}$/.test(op.target_tree) ||
+    op.verify_head_sha !== op.target_sha
+  ) {
+    return null;
+  }
+  return JSON.stringify([
+    repo,
+    op.target_base,
+    op.effective_base_sha,
+    op.script_path,
+    op.script_blob_sha,
+    op.script_mode,
+    op.failure.code,
+    op.failure.fingerprint
+  ]);
+}
+
+/**
+ * @typedef {{operation_id:string, creator:string, id:string, key:string, receipt:string, pr_url:string, head_sha:string}} RepairOrigin
+ * @typedef {Map<string,Promise<any>>} FollowupScan
+ */
+
+/**
+ * @param {string} operation_id
+ * @param {any} op
+ * @param {string} repo
+ */
+function registeredRepair(operation_id, op, repo) {
+  const handoff = op?.recovery?.handoff;
+  if (
+    handoff?.state !== 'bead_recorded' ||
+    op.target ||
+    handoff.error ||
+    !handoff.placement ||
+    !handoff.placement.receipt.startsWith('worker@') ||
+    op.recovery.code_defect !== true ||
+    op.recovery.disposition !== 'repair' ||
+    op.recovery.policy_supported === false ||
+    op.recovery.prover !== 'deterministic_owned_script_failure'
+  ) {
+    return null;
+  }
+  const creator = op.subjects[0]?.bead_id;
+  const binding = op.pr_verifications?.[creator];
+  const group = confirmedFailureKey(op, repo);
+  if (
+    !group ||
+    !creator ||
+    !binding ||
+    binding.head_sha !== op.target_sha ||
+    binding.pr_number !== parsePrNumber(binding.pr_url) ||
+    op.subjects[0].merged_sha !== binding.head_sha ||
+    !followupLinkIds(creator, [handoff.handoff_bead_id]).length ||
+    classifyOperationRecovery({
+      operation: op,
+      policy_supported: true,
+      classify: workRecoveryClassification
+    })?.handoff_key !== handoff.key
+  ) {
+    return null;
+  }
+  return {
+    group,
+    origin: {
+      operation_id,
+      creator,
+      id: handoff.handoff_bead_id,
+      key: handoff.key,
+      receipt: handoff.placement.receipt,
+      pr_url: binding.pr_url,
+      head_sha: binding.head_sha
+    }
+  };
+}
+
+/**
+ * @param {any} queue
+ * @param {string} repo
+ */
+function repairOrigins(queue, repo) {
+  /** @type {Map<string,RepairOrigin[]>} */
+  const groups = new Map();
+  for (const [operation_id, op] of Object.entries(queue.repo_operations)) {
+    const repair = registeredRepair(operation_id, op, repo);
+    if (!repair) {
+      continue;
+    }
+    const { group, origin } = repair;
+    const rows = groups.get(group) || [];
+    rows.push(origin);
+    groups.set(group, rows);
+  }
+  return groups;
+}
+
+/**
+ * @param {RepairOrigin} origin
+ * @param {any} issue
+ * @param {any} edges
+ */
+function matchesOrigin(origin, issue, edges) {
+  const md = issue?.metadata;
+  return (
+    issue?.id === origin.id &&
+    md?.route === 'quick_fix' &&
+    md.repair_of === origin.operation_id &&
+    md.repair_key === origin.key &&
+    md.worker_created_from === origin.creator &&
+    !Object.hasOwn(md, 'awaiting_user') &&
+    !Object.hasOwn(md, EXTERNAL_WAIT_KEY) &&
+    !md.foreign_repo &&
+    !md.foreign_base &&
+    !md.foreign_path &&
+    edges?.length === 1 &&
+    ((edges[0].id === origin.creator &&
+      edges[0].dependency_type === 'discovered-from') ||
+      (edges[0].issue_id === origin.id &&
+        edges[0].depends_on_id === origin.creator &&
+        edges[0].type === 'discovered-from'))
+  );
+}
+
+/**
+ * @param {any} issue
+ */
+function untouchedIssue(issue) {
+  return (
+    issue?.status === 'open' &&
+    issue.started_at == null &&
+    (issue.comment_count ?? 0) === 0 &&
+    !issue.comments?.length &&
+    !issue.assignee &&
+    !issue.labels?.length &&
+    !issue.acceptance_criteria &&
+    !issue.design &&
+    !issue.notes &&
+    !issue.defer_until &&
+    !issue.metadata?.session_ref &&
+    !issue.metadata?.impl_review &&
+    !issue.metadata?.exec_receipt &&
+    !issue.metadata?.pr_url
+  );
+}
+
+/**
+ * An uncached bd show at each effect boundary includes the dependency rows.
+ *
+ * @param {((id:string)=>Promise<Record<string,any>>)|undefined} readIssue
+ * @param {import('./queue-store.js').Queue} queue
+ * @param {string} root_id
+ * @param {string} duplicate
+ * @param {string} operation_id
+ * @param {string} repo
+ */
+export async function duplicateStillUntouched(
+  readIssue,
+  queue,
+  root_id,
+  duplicate,
+  operation_id,
+  repo
+) {
+  const origin = registeredRepair(
+    operation_id,
+    queue.repo_operations[operation_id],
+    repo
+  )?.origin;
+  const intent = queue.completion_intents[root_id];
+  if (
+    !readIssue ||
+    !origin ||
+    origin.id !== duplicate ||
+    origin.creator !== root_id ||
+    origin.pr_url !== intent?.subject.pr_url ||
+    origin.head_sha !== intent.subject.head_sha ||
+    !untouchedFollowup(queue, duplicate)
+  ) {
+    return false;
+  }
+  const [root, issue] = await Promise.all([
+    readIssue(root_id),
+    readIssue(duplicate)
+  ]);
+  const judgment = judgeQuickFixHandoff(issue);
+  return (
+    root?.id === root_id &&
+    !!root.metadata &&
+    !root.metadata[BASE_RED_FOLLOWUP_KEY] &&
+    !Object.hasOwn(root.metadata, 'awaiting_user') &&
+    !Object.hasOwn(root.metadata, EXTERNAL_WAIT_KEY) &&
+    ['resolved', 'open', 'in_progress'].includes(root.status) &&
+    untouchedIssue(issue) &&
+    issue.issue_type === 'bug' &&
+    issue.metadata?.quick_fix_review === origin.receipt &&
+    judgment?.state === 'reviewed' &&
+    !judgment.missing.length &&
+    matchesOrigin(origin, issue, issue.dependencies)
+  );
+}
+
+/**
+ * @template T
+ * @param {FollowupScan} scan
+ * @param {string} key
+ * @param {()=>Promise<T>} read
+ * @returns {Promise<T>}
+ */
+function scanOnce(scan, key, read) {
+  const cached = scan.get(key);
+  if (cached) {
+    return cached;
+  }
+  const result = read();
+  scan.set(key, result);
+  return result;
+}
+
+/**
  * The current head is held on this workspace's retried `script_failed`
  * verify while automatic merge is enabled.
  *
@@ -913,7 +1182,7 @@ export function decideCompletionAction(input) {
  *   store: { snapshot: (workspace: string) => any },
  *   subscribeQueueChanged?: (fn: (workspace: string) => void) => (() => void),
  *   observe?: (root_bead_id: string, intent: any, queue: any) => Promise<CompletionFact>|CompletionFact,
- *   onAction?: (root_bead_id: string, action: CompletionAction, intent: any) => Promise<void|'cleanup_busy'>|void,
+ *   onAction?: (root_bead_id: string, action: CompletionAction, intent: any, scan?:FollowupScan) => Promise<void|'cleanup_busy'>|void,
  *   adoptLegacy?: (root_bead_id: string, intent: any, queue: any) => Promise<boolean>|boolean,
  *   recoverConflict?: (root: string) => Promise<string>,
  *   onAttemptSettled?: (input: any) => Promise<void>|void,
@@ -962,6 +1231,8 @@ export function createCompletionIntentCoordinator(deps) {
    * @returns {Promise<boolean>} Whether any wait was handed to its owner.
    */
   async function reconcileFollowupWaits(queue, intents) {
+    /** @type {FollowupScan} */
+    const scan = new Map();
     const queued = new Set(
       Array.isArray(queue.merge_queue)
         ? queue.merge_queue.map((/** @type {any} */ entry) => entry?.bead_id)
@@ -997,7 +1268,7 @@ export function createCompletionIntentCoordinator(deps) {
         now: now()
       });
       if (action) {
-        await onAction(root_bead_id, action, intent);
+        await onAction(root_bead_id, action, intent, scan);
         handed = true;
       }
     }
@@ -1769,7 +2040,8 @@ function interruptedConflict(intent) {
  *   store: any,
  *   ownerRefusal?: (bead_id:string)=>Promise<string|null>,
  *   prActions: { isInFlight?: (bead_id: string) => boolean, observeConflict?: (bead_id:string,url:string,head:string)=>Promise<any>, completionGate: (bead_id: string, role?: 'root') => Promise<any>, resumeCompletionCleanup?: (root_bead_id: string) => Promise<any>, startCompletionBaseVerify?: (root_bead_id: string, input: { target_base: string, base_sha: string }) => Promise<any>, awaitCompletionBaseVerify?: (operation_id: string, input: { base_sha: string, timeout_ms?: number|null }) => Promise<any> },
- *   bd?: { comment?: (bead_id: string, text: string) => Promise<unknown>, findIssue?: (bead_id: string) => Promise<Record<string, any>|null> },
+ *   bd?: { comment?: (bead_id: string, text: string) => Promise<unknown>, findIssue?: (bead_id: string) => Promise<Record<string, any>|null>, readIssue?:(bead_id:string)=>Promise<Record<string,any>>, listDeps?:(bead_id:string)=>Promise<Record<string,any>[]>, scanBeads?:()=>Promise<{statuses:Record<string,string>,generation?:number}> },
+ *   gitRun?:(args:string[],options:{cwd:string,timeout_ms:number})=>Promise<{code:number,stdout:string,stderr:string}>,
  *   timeline?: { append: (input: any) => unknown },
  *   notifyChanged?: (workspace: string) => void,
  *   kickMerge?: () => Promise<unknown>|unknown,
@@ -1878,14 +2150,14 @@ export function createCompletionActionDriver(deps) {
    */
   const followup_rechecks = new Set();
   /**
-   * Roots whose linked follow-ups a COORDINATOR PASS already read since this
-   * process started — the restart case, like {@link metadata_pass_checked}.
-   * Without it every queue-event wake would spend one `bd` read per link on a
-   * wait only a bd change can end.
+   * Last set of repair states inspected per root. A changed status in the
+   * shared snapshot also catches a missed issue notification.
    *
-   * @type {Set<string>}
+   * @type {Map<string,{marker:string,generation?:number,missing_at?:string}>}
    */
-  const followup_pass_checked = new Set();
+  const followup_pass_checked = new Map();
+  /** @type {Map<string,string>} */
+  const followup_skip = new Map();
   /**
    * Held roots whose linked follow-ups a COORDINATOR PASS already read since
    * this process started (UI-nqbx §4.1) — the restart case, like
@@ -3131,17 +3403,55 @@ export function createCompletionActionDriver(deps) {
       return fact;
     }
     let gated;
+    const recheck = intent.followup_wait?.recheck;
+    if (
+      recheck &&
+      !activeFollowupRecheck(
+        deps.store.snapshot(deps.workspace),
+        root_bead_id,
+        now()
+      )
+    ) {
+      return { state: 'undecidable', reason: 'followup_recheck_stopped' };
+    }
     try {
+      if (recheck?.operation_id === null) {
+        const refreshed = await followupAtTurn(root_bead_id, intent);
+        if (!refreshed) {
+          return { state: 'undecidable', reason: 'followup_base_unconfirmed' };
+        }
+        intent = refreshed;
+      }
       gated = await deps.prActions.completionGate(subject_bead_id, 'root');
     } catch (err) {
       log('completion gate failed for %s: %o', root_bead_id, err);
       gated = { ok: false, reason: 'completion_gate_spawn_failed' };
     }
     let fact = factFromGate(gated, intent);
+    if (recheck && fact.state === 'green') {
+      const verify = gated.evidence?.verify;
+      const queue = deps.store.snapshot(deps.workspace);
+      if (
+        gated.target_base !== intent.target_base ||
+        gated.base_sha !== intent.subject.base_sha ||
+        !isDeepStrictEqual(gated.subject, intent.subject) ||
+        verify?.ok !== true ||
+        verify.head_sha !== intent.subject.head_sha ||
+        !followupRecheckPassed(queue, root_bead_id, verify.operation_id, now())
+      ) {
+        fact = {
+          state: 'verify_hold',
+          reason: 'verify_not_run',
+          failure_key: { reason: 'verify_not_run' },
+          gated: { subject: intent.subject, base_sha: intent.subject.base_sha }
+        };
+      }
+    }
     if (
       gated.ok === true &&
       !(
         fact.state === 'verify_hold' &&
+        !recheck &&
         reverifyAuthority(deps.store.snapshot(deps.workspace), root_bead_id)
       ) &&
       (intent.subject.head_sha !== gated.subject.head_sha ||
@@ -3580,7 +3890,10 @@ export function createCompletionActionDriver(deps) {
    */
   function cancelReverify(root_bead_id, reason) {
     const queue = deps.store.snapshot(deps.workspace);
-    const hold = queue.completion_intents[root_bead_id]?.hold;
+    const intent = queue.completion_intents[root_bead_id];
+    const hold = intent?.followup_wait?.recheck
+      ? holdFromWait(queue, intent, null)
+      : intent?.hold;
     if (hold && reverifyAuthority(queue, root_bead_id)) {
       writeHold(root_bead_id, { ...hold, reason, reverify_cancelled: true });
     }
@@ -3916,7 +4229,7 @@ export function createCompletionActionDriver(deps) {
    *
    * @param {string} root_bead_id
    * @param {any} operation
-   * @returns {Promise<string[]>}
+   * @returns {Promise<{links:string[],declared:boolean}>}
    */
   async function liveFollowupLinks(root_bead_id, operation) {
     /** @type {Record<string, any>|null} */
@@ -3940,7 +4253,12 @@ export function createCompletionActionDriver(deps) {
         live.push(bead_id);
       }
     }
-    return live;
+    return {
+      links: live,
+      declared:
+        !root_issue ||
+        holdLinkIds(root_bead_id, declared).some((id) => live.includes(id))
+    };
   }
 
   /**
@@ -4097,6 +4415,10 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     const plain = holdFromFact(intent, fact);
+    if (intent.followup_wait?.recheck) {
+      writeHold(root_bead_id, plain);
+      return;
+    }
     const operation =
       typeof fact.op_id === 'string'
         ? queue.repo_operations?.[fact.op_id]
@@ -4117,7 +4439,10 @@ export function createCompletionActionDriver(deps) {
       await repairOrHold(root_bead_id, plain, fact.gated.head_ref ?? null);
       return;
     }
-    const links = await liveFollowupLinks(root_bead_id, operation);
+    const { links, declared } = await liveFollowupLinks(
+      root_bead_id,
+      operation
+    );
     if (links.length === 0) {
       await repairOrHold(root_bead_id, plain, fact.gated.head_ref ?? null);
       return;
@@ -4128,6 +4453,7 @@ export function createCompletionActionDriver(deps) {
         head_sha,
         base_sha,
         links,
+        ...(declared ? { declared: true } : {}),
         base_op_id: null,
         at: now(),
         deadline_at: null,
@@ -4287,19 +4613,138 @@ export function createCompletionActionDriver(deps) {
     writeHold(root_bead_id, holdFromWait(queue, intent, tail));
   }
 
+  const repo = deps.repo ?? deps.workspace;
+  /** @param {string[]} args */
+  function gitRun(args) {
+    const options = { cwd: repo, timeout_ms: GH_CALL_TIMEOUT_MS };
+    return deps.gitRun
+      ? deps.gitRun(args, options)
+      : runShell('git', args, options);
+  }
+
   /**
-   * Re-read one red-base wait (UI-ty6k §4.2): the 48-hour limit first, then a
-   * `base_verifying` stage's result, then the linked follow-ups. Once none is
-   * live, the base is fetched: unchanged is the hold, moved is one re-verify
-   * on the new base. A link read that fails counts as settled; a base that
-   * cannot be read leaves the wait for the next coordinator pass.
+   * The accepted tip already contains the repair. Advancing only to a
+   * descendant preserves that proof even after a preceding PR has merged.
    *
-   * @param {string} root_bead_id
-   * @param {'pass'|'event'} source - `pass` reads the links once per root per
-   * process (the restart case) unless the base read failed; `event` is the bd
-   * change trigger.
+   * @param {string} bead_id
+   * @param {any} intent
    */
-  async function checkFollowupWait(root_bead_id, source) {
+  async function followupAtTurn(bead_id, intent) {
+    const pinned = await deps.resolveBase?.({ force: true });
+    if (
+      !pinned?.ok ||
+      pinned.base !== intent.target_base ||
+      !/^[a-f0-9]{40}$/i.test(pinned.base_oid)
+    ) {
+      return null;
+    }
+    const base_sha = pinned.base_oid.toLowerCase();
+    const prior = intent.subject.base_sha;
+    if (base_sha === prior) {
+      return intent;
+    }
+    if (
+      !/^[a-f0-9]{40}$/.test(prior) ||
+      (await gitRun(['merge-base', '--is-ancestor', prior, base_sha])).code !==
+        0
+    ) {
+      return null;
+    }
+    const policy = await resolveRepoOps({ repo, sha: base_sha, gitRun });
+    if (!policy.verify || policy.base !== pinned.base) {
+      return null;
+    }
+    const changed = deps.store.advanceFollowupBase(deps.workspace, {
+      bead_id,
+      expect: intent,
+      base_sha,
+      script_path: policy.verify.script,
+      script_blob_sha: policy.verify.blob_sha
+    });
+    return changed.ok ? changed.queue.completion_intents[bead_id] : null;
+  }
+
+  /**
+   * @param {FollowupScan} scan
+   * @param {string} id
+   */
+  function readLink(scan, id) {
+    return scanOnce(scan, 'issue:' + id, async () => deps.bd?.findIssue?.(id));
+  }
+
+  /**
+   * @param {FollowupScan} scan
+   * @param {RepairOrigin} origin
+   * @param {string} before
+   * @param {string} current
+   */
+  async function landedRepair(scan, origin, before, current) {
+    const issue = await readLink(scan, origin.id);
+    if (
+      !issue ||
+      issue.status !== 'closed' ||
+      !matchesOrigin(
+        origin,
+        issue,
+        await scanOnce(scan, 'deps:' + origin.id, async () =>
+          deps.bd?.listDeps?.(origin.id)
+        )
+      )
+    ) {
+      return null;
+    }
+    const md = issue.metadata;
+    const receipt = parseExecReceipt(md.exec_receipt);
+    if (
+      !receipt ||
+      !ADMISSION_RECEIPT_RE.test(md.impl_review) ||
+      md.impl_review.startsWith('skipped@') ||
+      md.impl_review.split('@')[1].toLowerCase() !== receipt.sha ||
+      receipt.sha === before ||
+      (issue.close_reason &&
+        /cancel|discard|no.change|wontfix|폐기|취소|수정 없/i.test(
+          issue.close_reason
+        ))
+    ) {
+      return null;
+    }
+    const queue = deps.store.snapshot(deps.workspace);
+    if (
+      Object.values(queue.discard_operations).some(
+        (/** @type {any} */ op) => op.bead_id === origin.id
+      )
+    ) {
+      return null;
+    }
+    const sha = receipt.sha;
+    return scanOnce(scan, `landed:${before}:${sha}:${current}`, async () => {
+      for (const [ancestor, descendant] of [
+        [before, sha],
+        [sha, current]
+      ]) {
+        const { code } = await gitRun([
+          'merge-base',
+          '--is-ancestor',
+          ancestor,
+          descendant
+        ]);
+        if (code === 1) {
+          return descendant === current ? false : null;
+        }
+        if (code !== 0) {
+          throw new Error('ancestry_unavailable');
+        }
+      }
+      return sha;
+    });
+  }
+
+  /**
+   * @param {string} root_bead_id
+   * @param {'pass'|'event'} source
+   * @param {FollowupScan} [scan]
+   */
+  async function checkFollowupWait(root_bead_id, source, scan = new Map()) {
     const queue = deps.store.snapshot(deps.workspace);
     const intent = queue.completion_intents?.[root_bead_id];
     const wait = intent?.followup_wait;
@@ -4330,51 +4775,222 @@ export function createCompletionActionDriver(deps) {
       );
       return;
     }
-    // Before the once-per-process pass gate: a queue placement draws no bd
-    // event, so a follow-up placed in a serial lane after the wait began is
-    // seen only by a later pass.
-    moveFollowupsOutOfSerialLanes(root_bead_id);
     if (wait.stage === 'base_verifying') {
+      moveFollowupsOutOfSerialLanes(root_bead_id);
       await resumeBaseVerify(root_bead_id, queue, intent);
       return;
     }
-    if (source === 'pass') {
-      if (followup_pass_checked.has(root_bead_id)) {
+    /**
+     * @param {string} reason
+     * @param {boolean} [retry]
+     */
+    function skip(reason, retry = false) {
+      if (retry) {
+        followup_pass_checked.delete(root_bead_id);
+      }
+      const seq = `wait-skip:${wait.at}:${reason}`;
+      if (followup_skip.get(root_bead_id) === seq) {
         return;
       }
-      followup_pass_checked.add(root_bead_id);
+      followup_skip.set(root_bead_id, seq);
+      recordTimeline(
+        root_bead_id,
+        'merge_step',
+        seq,
+        `후속 대기 유지 · ${reason}`
+      );
     }
-    for (const bead_id of wait.links) {
-      if (await followupLive(bead_id)) {
+    if (
+      !queue.auto_merge ||
+      queue.repo_ops_opt_out.verify ||
+      queue.merge_shelved[root_bead_id] ||
+      intent.active_op ||
+      intent.subject.merged_sha ||
+      wait.stage !== 'waiting' ||
+      wait.outcome !== null ||
+      queue.merge_queue.some(
+        (/** @type {any} */ row) => row.bead_id === root_bead_id
+      )
+    ) {
+      skip(
+        !queue.auto_merge
+          ? '자동 머지 중지'
+          : queue.repo_ops_opt_out.verify
+            ? '자동 검증 제외'
+            : '대기 상태 변경',
+        true
+      );
+      return;
+    }
+    const failed_id = intent.auto_resolution.op.operation_id;
+    const failed = queue.repo_operations[failed_id];
+    const base = queue.repo_operations[wait.base_op_id];
+    const key = confirmedFailureKey(failed, repo);
+    const group =
+      key &&
+      !wait.declared &&
+      !wait.from_hold &&
+      base?.target === 'base_only' &&
+      base.target_sha === wait.base_sha &&
+      key === confirmedFailureKey(base, repo) &&
+      failed.target_base === intent.target_base &&
+      failed.effective_base_sha === wait.base_sha
+        ? ((
+            await scanOnce(scan, 'origins', async () =>
+              repairOrigins(queue, repo)
+            )
+          ).get(key) ?? [])
+        : [];
+    // A direct wait still owns the serial-lane deadlock rule (UI-5gf9).
+    // Matching an untouched duplicate must not itself move that issue.
+    if (group.length < 2) {
+      moveFollowupsOutOfSerialLanes(root_bead_id);
+    }
+    const statuses = deps.bd?.scanBeads
+      ? await scanOnce(scan, 'statuses', async () =>
+          deps.bd?.scanBeads?.().catch(() => null)
+        )
+      : null;
+    // Generations count scans, including those with no edits. Prefer the
+    // matching snapshot's per-issue stamp and receipts when available.
+    const snapshot =
+      group.length > 1 ? peekWorkspaceSnapshot(deps.workspace) : null;
+    /** @param {string} id */
+    function repairStamp(id) {
+      if (statuses?.statuses[id] !== 'closed') {
+        return null;
+      }
+      const row =
+        snapshot?.generation === statuses.generation
+          ? snapshot?.id_index.get(id)
+          : null;
+      const md = /** @type {Record<string,unknown>|undefined} */ (
+        row?.metadata
+      );
+      return row
+        ? [row.updated_at, md?.impl_review, md?.exec_receipt]
+        : statuses.generation;
+    }
+    const marker = JSON.stringify([
+      wait.at,
+      group.length > 1 && repoOpsDisplayFor(deps.workspace).base_sha,
+      statuses?.statuses[root_bead_id],
+      wait.links.map((/** @type {string} */ id) => [
+        id,
+        statuses?.statuses[id],
+        group.length > 1 &&
+          deps.store.followupBlocked(deps.workspace, root_bead_id, id),
+        group.length > 1 && untouchedFollowup(queue, id)
+      ]),
+      group.map((row) => [
+        row.operation_id,
+        row.id,
+        statuses?.statuses[row.id],
+        repairStamp(row.id),
+        queue.done.some((/** @type {any} */ item) => item.bead_id === row.id)
+      ])
+    ]);
+    const previous = followup_pass_checked.get(root_bead_id);
+    const readBase = () =>
+      scanOnce(scan, 'base', async () => deps.resolveBase?.({ force: true }));
+    if (
+      (source === 'pass' || (statuses && group.length > 1)) &&
+      previous?.marker === marker &&
+      (group.length < 2 || statuses)
+    ) {
+      if (
+        !previous.missing_at ||
+        source !== 'event' ||
+        previous.generation === statuses?.generation
+      ) {
+        return;
+      }
+      const tip = await readBase();
+      if (tip?.ok && tip.base_oid === previous.missing_at) {
+        previous.generation = statuses?.generation;
         return;
       }
     }
-    if (typeof deps.resolveBase !== 'function') {
-      return;
+    /** @type {{marker:string,generation?:number,missing_at?:string}} */
+    const checked = { marker, generation: statuses?.generation };
+    followup_pass_checked.set(root_bead_id, checked);
+    /** @type {string[]} */
+    const open = [];
+    for (const id of wait.links) {
+      const issue = await readLink(scan, id);
+      if (!issue || issue.id !== id || !issue.status) {
+        skip('후속 조회 실패', true);
+        return;
+      }
+      if (issue.status !== 'closed') {
+        open.push(id);
+      }
     }
-    // Settled links draw no further bd event, so a base this check could not
-    // read must leave the root to the next coordinator pass.
-    /** @type {any} */
-    let pinned = null;
-    try {
-      pinned = await deps.resolveBase({ force: true });
-    } catch (err) {
-      log('follow-up base fetch failed for %s: %o', root_bead_id, err);
-      followup_pass_checked.delete(root_bead_id);
-      return;
+    const duplicate = open[0];
+    if (duplicate) {
+      if (wait.declared || wait.from_hold) {
+        skip('수동 후속 연결');
+        return;
+      }
+      const origin = group.find(
+        (row) =>
+          row.operation_id === failed_id &&
+          row.creator === root_bead_id &&
+          row.id === duplicate &&
+          row.pr_url === intent.subject.pr_url &&
+          row.head_sha === wait.head_sha
+      );
+      if (
+        open.length !== 1 ||
+        !origin ||
+        group.length < 2 ||
+        !untouchedFollowup(queue, duplicate)
+      ) {
+        skip('동일 원인의 미착수 자동 후속 미확인');
+        return;
+      }
+      const issue = await readLink(scan, duplicate);
+      if (
+        !untouchedIssue(issue) ||
+        deps.store.followupBlocked(deps.workspace, root_bead_id, duplicate)
+      ) {
+        skip('수동 연결 또는 별도 작업');
+        return;
+      }
+      if (
+        statuses &&
+        group.every((row) => statuses.statuses[row.id] === 'open')
+      ) {
+        skip('수정 완료 대기');
+        return;
+      }
     }
+    const pinned = await readBase();
     if (
       pinned?.ok !== true ||
       pinned.base !== intent.target_base ||
       typeof pinned.base_oid !== 'string' ||
       !/^[0-9a-f]{40}$/i.test(pinned.base_oid)
     ) {
-      followup_pass_checked.delete(root_bead_id);
+      skip('기준 조회 실패', true);
       return;
     }
     const ids = wait.links.join(',');
     const base_oid = pinned.base_oid.toLowerCase();
     if (base_oid === wait.base_sha.toLowerCase()) {
+      if (duplicate) {
+        checked.missing_at = base_oid;
+        skip('수정 미반영');
+        return;
+      }
+      if (
+        !isDeepStrictEqual(
+          deps.store.snapshot(deps.workspace).completion_intents[root_bead_id],
+          intent
+        )
+      ) {
+        return;
+      }
       endWaitInHold(
         root_bead_id,
         wait.from_hold === true
@@ -4383,14 +4999,102 @@ export function createCompletionActionDriver(deps) {
       );
       return;
     }
+    let proof = '직접 연결';
+    if (duplicate) {
+      proof = '';
+      let unreadable = false;
+      for (const other of group) {
+        if (
+          other.id === duplicate ||
+          other.creator === root_bead_id ||
+          other.pr_url === intent.subject.pr_url
+        ) {
+          continue;
+        }
+        try {
+          const sha = await landedRepair(scan, other, wait.base_sha, base_oid);
+          if (sha === false) {
+            checked.missing_at = base_oid;
+          }
+          if (sha) {
+            proof = `${other.id} (${other.creator}) @ ${sha.slice(0, 12)}`;
+            break;
+          }
+        } catch {
+          // An unreadable repair cannot invalidate another independent proof.
+          unreadable = true;
+        }
+      }
+      if (!proof) {
+        skip('검토된 수정 반영 미확인', unreadable);
+        return;
+      }
+    }
+    const policy = await scanOnce(scan, 'verify', () =>
+      resolveRepoOps({ repo, sha: base_oid, gitRun })
+    );
+    if (!policy.verify || policy.base !== intent.target_base) {
+      skip('검증 선언 미확인', true);
+      return;
+    }
+    const pr_url = intent.subject.pr_url;
+    const pr = await deps.prActions.observeConflict?.(
+      root_bead_id,
+      pr_url,
+      wait.head_sha
+    );
+    if (
+      pr?.state !== 'OPEN' ||
+      pr.url !== pr_url ||
+      pr.number !== parsePrNumber(pr_url) ||
+      pr.head_sha !== wait.head_sha ||
+      pr.base_ref !== intent.target_base ||
+      pr.base_sha !== base_oid ||
+      pr.is_cross_repository !== false ||
+      deps.prActions.isInFlight?.(root_bead_id) ||
+      (await deps.ownerRefusal?.(root_bead_id))
+    ) {
+      skip('PR 또는 작업 권한 불일치', true);
+      return;
+    }
+    if (
+      duplicate &&
+      !(await duplicateStillUntouched(
+        deps.bd?.readIssue,
+        deps.store.snapshot(deps.workspace),
+        root_bead_id,
+        duplicate,
+        failed_id,
+        repo
+      ))
+    ) {
+      skip('수동 연결 또는 별도 작업');
+      return;
+    }
     const finished = deps.store.finishCompletionFollowupWait(deps.workspace, {
       root_bead_id,
       head_sha: wait.head_sha,
-      base_sha: base_oid
+      base_sha: base_oid,
+      expect: intent,
+      repo_id: repo,
+      checked_at: now(),
+      pr_number: pr.number,
+      script_path: policy.verify.script,
+      script_blob_sha: policy.verify.blob_sha,
+      duplicate
     });
     if (finished.ok) {
       followup_pass_checked.delete(root_bead_id);
+      followup_skip.delete(root_bead_id);
+      recordTimeline(
+        root_bead_id,
+        'merge_step',
+        `wait-return:${wait.at}`,
+        `후속 ${ids} · ${proof} · ${base_oid.slice(0, 12)}에서 재검증`
+      );
       notify();
+    } else {
+      skip('대기 상태 변경', true);
     }
   }
 
@@ -4567,8 +5271,9 @@ export function createCompletionActionDriver(deps) {
    *
    * @param {string} root_bead_id
    * @param {'pass'|'event'} source
+   * @param {FollowupScan} [scan]
    */
-  async function checkRoot(root_bead_id, source) {
+  async function checkRoot(root_bead_id, source, scan) {
     const phase = deps.store.snapshot(deps.workspace).completion_intents?.[
       root_bead_id
     ]?.phase;
@@ -4576,7 +5281,17 @@ export function createCompletionActionDriver(deps) {
       await observeHoldLinks(root_bead_id, source);
       return;
     }
-    await checkFollowupWait(root_bead_id, source);
+    try {
+      await checkFollowupWait(root_bead_id, source, scan);
+    } catch {
+      followup_pass_checked.delete(root_bead_id);
+      recordTimeline(
+        root_bead_id,
+        'merge_step',
+        'wait-skip:unavailable',
+        '후속 대기 유지 · 조회 실패'
+      );
+    }
   }
 
   /**
@@ -4602,23 +5317,39 @@ export function createCompletionActionDriver(deps) {
   /**
    * @param {string} root_bead_id
    * @param {'pass'|'event'} source
+   * @param {FollowupScan} [scan]
    */
-  async function runFollowupCheck(root_bead_id, source) {
+  async function runFollowupCheck(root_bead_id, source, scan) {
     if (followup_checks.has(root_bead_id)) {
       if (source === 'event') {
         followup_rechecks.add(root_bead_id);
       }
       return;
     }
-    await guardFollowup(root_bead_id, () => checkRoot(root_bead_id, source));
+    await guardFollowup(root_bead_id, () =>
+      checkRoot(root_bead_id, source, scan)
+    );
   }
 
   /**
    * @param {string} root_bead_id
    * @param {CompletionAction} action
    * @param {any} intent
+   * @param {FollowupScan} [scan]
    */
-  async function onAction(root_bead_id, action, intent) {
+  async function onAction(root_bead_id, action, intent, scan) {
+    if (intent?.followup_wait?.recheck) {
+      const current = deps.store.snapshot(deps.workspace).completion_intents[
+        root_bead_id
+      ];
+      if (
+        current?.followup_wait?.recheck?.authority_id !==
+        intent.followup_wait.recheck.authority_id
+      ) {
+        return;
+      }
+      intent = current;
+    }
     if (
       deps.store
         .snapshot(deps.workspace)
@@ -4658,7 +5389,7 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (action.kind === 'observe_hold_links') {
-      await runFollowupCheck(root_bead_id, 'pass');
+      await runFollowupCheck(root_bead_id, 'pass', scan);
       return;
     }
     if (action.kind === 'launch_hold_return') {
@@ -4677,7 +5408,7 @@ export function createCompletionActionDriver(deps) {
       ) {
         notify();
       }
-      await runFollowupCheck(root_bead_id, 'pass');
+      await runFollowupCheck(root_bead_id, 'pass', scan);
       return;
     }
     if (action.kind === 'reconcile_op') {
@@ -4716,6 +5447,10 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (action.kind === 'gate') {
+      // A stale receipt from the old base cannot replace the new pin.
+      if (intent.followup_wait?.recheck && fact.state === 'stale') {
+        return;
+      }
       const parked = deps.store.snapshot(deps.workspace).completion_intents?.[
         root_bead_id
       ]?.auto_resolution;
@@ -4799,6 +5534,27 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (action.kind === 'merge_subject') {
+      if (intent.followup_wait?.recheck) {
+        const queue = deps.store.snapshot(deps.workspace);
+        if (
+          fact.state !== 'green' ||
+          !followupRecheckPassed(
+            queue,
+            root_bead_id,
+            fact.gated?.evidence?.verify?.operation_id,
+            now()
+          )
+        ) {
+          cancelReverify(root_bead_id, 'verify_not_run');
+          return;
+        }
+        recordTimeline(
+          root_bead_id,
+          'merge_step',
+          `wait-verified:${intent.followup_wait.at}`,
+          '후속 대기 종료 · 새 기준과 PR 검증 통과'
+        );
+      }
       const subject = fact.gated?.subject || intent.subject;
       if (
         intent.subject.head_sha !== subject.head_sha ||
@@ -5208,6 +5964,8 @@ export function createCompletionActionDriver(deps) {
    * for the next event (§10).
    */
   async function onIssuesChanged() {
+    /** @type {FollowupScan} */
+    const scan = new Map();
     /** @type {Record<string, any>} */
     let intents;
     try {
@@ -5216,14 +5974,23 @@ export function createCompletionActionDriver(deps) {
       log('issue-change metadata scan failed for %s: %o', deps.workspace, err);
       return;
     }
-    for (const [root_bead_id, intent] of Object.entries(intents)) {
+    const entries = Object.entries(intents);
+    await Promise.all(
+      entries
+        .filter(
+          ([, intent]) =>
+            intent?.phase === 'waiting_followup' &&
+            intent.auto_resolution?.class === 'base_red_followup'
+        )
+        .map(([id]) => runFollowupCheck(id, 'event', scan))
+    );
+    for (const [root_bead_id, intent] of entries) {
       // A red-base wait's exit is a linked follow-up settling, which is a bd
       // change too (UI-ty6k §3 결정 3).
       if (
         intent?.phase === 'waiting_followup' &&
         intent.auto_resolution?.class === 'base_red_followup'
       ) {
-        await runFollowupCheck(root_bead_id, 'event');
         continue;
       }
       // A held root's link appearing or settling is a bd change too

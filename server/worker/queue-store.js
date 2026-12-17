@@ -1132,6 +1132,7 @@
  * @property {'verify'|'deploy'|'job'} kind
  * @property {{ bead_id: string, merged_sha: string }[]} subjects
  * @property {Record<string, import('./pr-verification-display.js').PrVerificationDisplay>} [pr_verifications]
+ * @property {string} [followup_authority_id] - Still required for a launch recovered after restart.
  * @property {string} effective_base_sha
  * @property {string} target_base
  * @property {string|null} target_sha
@@ -1496,6 +1497,8 @@
  * @property {number|null} deadline_at - Null until the base-only verify failed.
  * @property {'base_verifying'|'waiting'} stage
  * @property {'base_moved'|null} outcome
+ * @property {true} [declared] - A manual link was present when this wait began.
+ * @property {{repo_id:string,pr_number:number,authority_id:string,operation_id:string|null,duplicate?:string}} [recheck]
  * @property {ReverifyPair} [reverify_pair] - The auto-reverify item that
  * entered `base_verifying` before its merge-queue slot was released.
  * @property {true} [from_hold] - Entered from a verify-failure hold through a
@@ -1510,6 +1513,7 @@
  * @property {string|null} pr_url
  * @property {string} head_sha
  * @property {string[]} [links]
+ * @property {number} [returned_wait_at] - The original wait's timestamp, independent of job ids.
  */
 /**
  * A pending hold-return conversation request (UI-nqbx §4.3): the wait entered
@@ -1742,6 +1746,137 @@ export function reverifyAuthority(queue, bead_id) {
   return authority?.source === AUTO_REVERIFY && authority.reverify
     ? { ...authority, reverify: authority.reverify }
     : null;
+}
+
+/**
+ * A queued duplicate is eligible only until the first attempt or handoff.
+ *
+ * @param {Queue} queue
+ * @param {string} id
+ */
+export function untouchedFollowup(queue, id) {
+  return (
+    queue.queue.some((row) => row.bead_id === id) &&
+    !queue.admission[id] &&
+    !queue.completion_intents[id] &&
+    !queue.lineages.some((row) => row.bead_id === id) &&
+    !queue.followup_requests[id] &&
+    !queue.merge_shelved[id] &&
+    !queue.pr_wait.some((row) => row.bead_id === id) &&
+    !queue.done.some((row) => row.bead_id === id) &&
+    !queue.merge_queue.some((row) => row.bead_id === id) &&
+    !Object.values(queue.attempts).some((attempt) => attempt.bead_id === id) &&
+    !Object.values(queue.interactive_sessions).some(
+      (session) => session.bead_id === id
+    ) &&
+    !Object.values(queue.discard_operations).some((item) => item.bead_id === id)
+  );
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} id
+ */
+function permitsWaitReturn(queue, id) {
+  const intent = queue.completion_intents[id];
+  return (
+    queue.auto_merge &&
+    !queue.repo_ops_opt_out.verify &&
+    !isMergeShelved(queue, id) &&
+    !hasActiveDiscardOperation(queue, id) &&
+    !queue.auto_merge_skips[id] &&
+    !queue.pr_wait.some(
+      (row) => row.bead_id === id && (row.merge_sha || row.cleanup_cursor)
+    ) &&
+    !Object.values(queue.attempts).some(
+      (row) =>
+        row.bead_id === id && !TERMINAL_ATTEMPT_STATUSES.has(String(row.status))
+    ) &&
+    !queue.cleanup_failed[id] &&
+    !queue.verify_repairs[intent.subject.pr_url || '']?.reservation &&
+    intent.subject.merged_sha === null &&
+    enqueueMember(queue, id, intent.session_pr === true)
+  );
+}
+
+/**
+ * The follow-up return uses the merge gate's pinned reverify authority, but
+ * never spends the separate same-commit flaky-failure allowance.
+ *
+ * @param {Queue} queue
+ * @param {string} id
+ * @param {number} at
+ */
+export function activeFollowupRecheck(queue, id, at) {
+  const intent = queue.completion_intents[id];
+  const wait = intent?.followup_wait;
+  const claim = wait?.recheck;
+  const authority = reverifyAuthority(queue, id);
+  if (
+    !claim ||
+    !authority ||
+    authority.id !== claim.authority_id ||
+    wait.outcome !== 'base_moved' ||
+    wait.stage !== 'waiting' ||
+    wait.deadline_at === null ||
+    at >= wait.deadline_at ||
+    (intent.phase !== 'gating' && intent.phase !== 'merging') ||
+    !permitsWaitReturn(queue, id) ||
+    (claim.duplicate && !untouchedFollowup(queue, claim.duplicate)) ||
+    authority.target_base !== intent.target_base ||
+    authority.reverify_base_sha !== intent.subject.base_sha ||
+    authority.reverify_base_sha === wait.base_sha ||
+    authority.requested_head_sha !== wait.head_sha ||
+    !sameReverifyPair(intent.subject, authority.reverify)
+  ) {
+    return null;
+  }
+  return { claim, authority };
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} id
+ * @param {string|null|undefined} operation_id
+ * @param {number} at
+ */
+export function followupRecheckPassed(queue, id, operation_id, at) {
+  const active = activeFollowupRecheck(queue, id, at);
+  if (!active || !operation_id || active.claim.operation_id !== operation_id) {
+    return false;
+  }
+  const { claim, authority } = active;
+  const op = queue.repo_operations[operation_id];
+  const binding = op?.pr_verifications?.[id];
+  return (
+    !!binding &&
+    binding.pr_url === authority.reverify.pr_url &&
+    binding.pr_number === claim.pr_number &&
+    binding.head_sha === authority.requested_head_sha &&
+    op.repo_id === claim.repo_id &&
+    op.source === 'automatic' &&
+    op.kind === 'verify' &&
+    op.verify_stage === 'pre_merge' &&
+    !op.target &&
+    op.target_base === authority.target_base &&
+    op.effective_base_sha === authority.reverify_base_sha &&
+    op.verify_head_shas.includes(binding.head_sha) &&
+    isSha(op.target_tree) &&
+    op.script_path === authority.reverify.script_path &&
+    op.script_blob_sha === authority.reverify.script_blob_sha &&
+    op.script_object_type === 'blob' &&
+    op.script_mode === '100755' &&
+    op.requested_at >= authority.granted_at &&
+    op.started_at !== null &&
+    op.finished_at !== null &&
+    op.state === 'succeeded' &&
+    op.exit_code === 0 &&
+    !op.failure &&
+    !op.signal &&
+    !op.cancel_request &&
+    !op.execution_hold &&
+    !op.superseded_by
+  );
 }
 
 /**
@@ -2397,7 +2532,10 @@ function normalizeCompletionIntent(root_bead_id, value) {
       (!auto_resolution ||
         COMPLETION_AUTO_RESOLUTION_PHASE[auto_resolution.class] !== phase)) ||
     // A wait with nothing to observe would never end on its own.
-    (phase === 'waiting_followup' && !followup_wait)
+    (phase === 'waiting_followup' && !followup_wait) ||
+    (isRecord(value.followup_wait) &&
+      value.followup_wait.recheck !== undefined &&
+      !followup_wait?.recheck)
   ) {
     return invalidCompletionIntent(root_bead_id, value);
   }
@@ -2466,6 +2604,29 @@ function normalizeCompletionFollowupWait(value) {
     return null;
   }
   const links = normalizeCompletionWaitLinks(value.links);
+  const claim = value.recheck;
+  const recheck =
+    isRecord(claim) &&
+    typeof claim.authority_id === 'string' &&
+    claim.authority_id &&
+    typeof claim.repo_id === 'string' &&
+    claim.repo_id &&
+    typeof claim.pr_number === 'number' &&
+    Number.isSafeInteger(claim.pr_number) &&
+    claim.pr_number > 0 &&
+    (claim.duplicate === undefined ||
+      (typeof claim.duplicate === 'string' &&
+        links.includes(claim.duplicate))) &&
+    (claim.operation_id === null ||
+      (typeof claim.operation_id === 'string' && claim.operation_id))
+      ? {
+          repo_id: claim.repo_id,
+          pr_number: claim.pr_number,
+          authority_id: claim.authority_id,
+          operation_id: claim.operation_id,
+          ...(claim.duplicate ? { duplicate: claim.duplicate } : {})
+        }
+      : null;
   const reverify_pair =
     value.stage === 'base_verifying'
       ? normalizeReverifyPair(value.reverify_pair)
@@ -2486,6 +2647,8 @@ function normalizeCompletionFollowupWait(value) {
         : null,
     stage: value.stage,
     outcome: value.outcome === 'base_moved' ? 'base_moved' : null,
+    ...(value.declared === true ? { declared: true } : {}),
+    ...(recheck ? { recheck } : {}),
     ...(reverify_pair?.head_sha === value.head_sha ? { reverify_pair } : {}),
     ...(value.from_hold === true
       ? { from_hold: /** @type {true} */ (true) }
@@ -2529,6 +2692,10 @@ function normalizeCompletionFollowupWaits(value) {
       pairs.push({
         pr_url: typeof item.pr_url === 'string' ? item.pr_url : null,
         head_sha: item.head_sha,
+        ...(typeof item.returned_wait_at === 'number' &&
+        Number.isFinite(item.returned_wait_at)
+          ? { returned_wait_at: item.returned_wait_at }
+          : {}),
         ...(links.length > 0 ? { links } : {})
       });
     }
@@ -6916,6 +7083,9 @@ function normalizeRepoOperation(value) {
       : {}),
     ...(restart ? { restart_evidence: restart } : {}),
     ...(Object.keys(pr_verifications).length > 0 ? { pr_verifications } : {}),
+    ...(typeof value.followup_authority_id === 'string'
+      ? { followup_authority_id: value.followup_authority_id }
+      : {}),
     ...(value.kind === 'verify' &&
     (value.verify_stage === 'pre_merge' || value.verify_stage === 'post_merge')
       ? {
@@ -9549,6 +9719,23 @@ export function createQueueStore(options = {}) {
   }
   const now = options.now || (() => Date.now());
   const humanWaitBlocked = options.humanWaitBlocked || (() => false);
+  /**
+   * Launch leases and human waits can change without a queue revision.
+   *
+   * @param {string} workspace
+   * @param {string} root
+   * @param {string} [duplicate]
+   */
+  function followupBlocked(workspace, root, duplicate) {
+    const ids = duplicate ? [root, duplicate] : [root];
+    return (
+      ids.some((id) => humanWaitBlocked(workspace, id)) ||
+      [...laneLaunches(workspace).values()].some(
+        (launch) =>
+          ids.includes(launch.bead_id) || ids.includes(launch.lineage_id)
+      )
+    );
+  }
   const randomUUID = options.randomUUID || (() => nodeCrypto.randomUUID());
   const filePathFor = options.filePathFor || queueFilePath;
   const fs = options.fs || nodeFs;
@@ -11052,6 +11239,7 @@ export function createQueueStore(options = {}) {
     },
     humanWaitBlocked,
     laneLaunches,
+    followupBlocked,
 
     /**
      * @param {string} workspace
@@ -11815,6 +12003,50 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * A predecessor merged while this return waited its turn. Only an
+     * unclaimed return can move its subject and verify declaration together.
+     *
+     * @param {string} workspace
+     * @param {{bead_id:string,expect:CompletionIntent,base_sha:string,script_path:string,script_blob_sha:string}} input
+     */
+    advanceFollowupBase(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const { bead_id, base_sha, script_path, script_blob_sha } = input;
+        const intent = next.completion_intents[bead_id];
+        const active = activeFollowupRecheck(next, bead_id, now());
+        const authority = next.merge_queue.find(
+          (row) => row.bead_id === bead_id
+        )?.authority;
+        if (
+          !active ||
+          !authority?.reverify ||
+          !isDeepStrictEqual(intent, input.expect) ||
+          intent.phase !== 'gating' ||
+          intent.active_op ||
+          active.claim.operation_id !== null ||
+          followupBlocked(workspace, bead_id, active.claim.duplicate) ||
+          !isSha(base_sha) ||
+          base_sha === intent.followup_wait?.base_sha ||
+          !script_path ||
+          !isSha(script_blob_sha) ||
+          Object.values(next.repo_operations).some(
+            (op) => op.followup_authority_id === authority.id
+          )
+        ) {
+          return false;
+        }
+        intent.subject.base_sha = base_sha;
+        authority.reverify_base_sha = base_sha;
+        authority.reverify = {
+          ...authority.reverify,
+          script_path,
+          script_blob_sha
+        };
+        return true;
+      });
+    },
+
+    /**
      * @param {string} workspace
      * @param {string} bead_id
      * @param {string} authority_id
@@ -11849,6 +12081,7 @@ export function createQueueStore(options = {}) {
         if (
           !basis ||
           !intent ||
+          intent.followup_wait?.recheck ||
           intent.reverify_results?.some((item) => sameReverifyPair(item, basis))
         ) {
           return false;
@@ -13258,6 +13491,42 @@ export function createQueueStore(options = {}) {
           next.manual_deploy_seq = input.manual_run_id;
         }
         const display = input.pr_verification;
+        const claim =
+          display &&
+          next.completion_intents[display.bead_id]?.followup_wait?.recheck;
+        if (display && claim) {
+          const active = activeFollowupRecheck(next, display.bead_id, now());
+          if (
+            !active ||
+            followupBlocked(workspace, display.bead_id, claim.duplicate) ||
+            input.kind !== 'verify' ||
+            input.target ||
+            input.verify_stage !== 'pre_merge' ||
+            input.repo_id !== claim.repo_id ||
+            input.source === 'manual' ||
+            display.binding.pr_number !== claim.pr_number ||
+            !sameReverifyPair(display.binding, active.authority.reverify) ||
+            input.effective_base_sha !== active.authority.reverify_base_sha ||
+            input.target_base !== active.authority.target_base ||
+            input.script_path !== active.authority.reverify.script_path ||
+            input.script_blob_sha !==
+              active.authority.reverify.script_blob_sha ||
+            (claim.operation_id !== null &&
+              (claim.operation_id !== input.operation_id || !existing)) ||
+            (existing &&
+              (existing.requested_at < active.authority.granted_at ||
+                (existing.followup_authority_id !== claim.authority_id &&
+                  (existing.followup_authority_id ||
+                    existing.state !== 'succeeded' ||
+                    existing.pr_verifications?.[display.bead_id]?.pr_url !==
+                      display.binding.pr_url ||
+                    existing.pr_verifications[display.bead_id].head_sha !==
+                      display.binding.head_sha))))
+          ) {
+            return false;
+          }
+          claim.operation_id = input.operation_id;
+        }
         if (existing) {
           if (
             existing.repo_id !== input.repo_id ||
@@ -13358,6 +13627,7 @@ export function createQueueStore(options = {}) {
           ...(display
             ? { pr_verifications: { [display.bead_id]: display.binding } }
             : {}),
+          ...(claim ? { followup_authority_id: claim.authority_id } : {}),
           effective_base_sha: input.effective_base_sha.toLowerCase(),
           target_base: input.target_base,
           // A target pinned at PRERECORD time (UI-s582 §3.5). A deploy names the
@@ -19373,6 +19643,9 @@ export function createQueueStore(options = {}) {
             continue;
           }
           const intent = next.completion_intents[bead_id];
+          if (intent?.followup_wait?.recheck) {
+            delete intent.followup_wait;
+          }
           if (
             intent?.phase === 'paused' &&
             next.direct_merges?.[bead_id]?.head_sha === head_sha
@@ -20231,6 +20504,19 @@ export function createQueueStore(options = {}) {
         if (
           !intent ||
           intent.phase === 'completed' ||
+          (intent.followup_wait?.recheck &&
+            (input.head_sha !== intent.subject.head_sha ||
+              followupBlocked(
+                workspace,
+                input.root_bead_id,
+                intent.followup_wait.recheck.duplicate
+              ) ||
+              !followupRecheckPassed(
+                next,
+                input.root_bead_id,
+                intent.followup_wait.recheck.operation_id,
+                now()
+              ))) ||
           !/^[0-9a-f]{40,64}$/i.test(input.head_sha)
         ) {
           return false;
@@ -20550,6 +20836,7 @@ export function createQueueStore(options = {}) {
           (wait?.stage === 'base_verifying' ? wait.reverify_pair : undefined);
         if (
           basis &&
+          !wait?.recheck &&
           sameReverifyPair(
             { pr_url: intent.subject.pr_url, head_sha: normalized.head_sha },
             basis
@@ -20986,7 +21273,7 @@ export function createQueueStore(options = {}) {
      * nothing would ever drive again.
      *
      * @param {string} workspace
-     * @param {{ root_bead_id: string, head_sha: string, base_sha: string }} input
+     * @param {{ root_bead_id:string,head_sha:string,base_sha:string,expect:CompletionIntent,checked_at:number,repo_id:string,pr_number:number,script_path:string,script_blob_sha:string,duplicate?:string }} input
      * @returns {QueueOpResult}
      */
     finishCompletionFollowupWait(workspace, input) {
@@ -20994,9 +21281,53 @@ export function createQueueStore(options = {}) {
       return applyUnconditional(workspace, (next) => {
         const intent = next.completion_intents[root_bead_id];
         const wait = intent?.followup_wait;
+        const pr_url = intent?.subject.pr_url;
+        const original = intent?.auto_resolution?.op.operation_id;
+        const pair = intent?.followup_waits?.find(
+          (item) => item.pr_url === pr_url && item.head_sha === head_sha
+        );
         if (
           !intent ||
           !wait ||
+          !pair ||
+          !pr_url ||
+          !original ||
+          !wait.base_op_id ||
+          !wait.links.length ||
+          !isDeepStrictEqual(input.expect, intent) ||
+          !permitsWaitReturn(next, root_bead_id) ||
+          followupBlocked(workspace, root_bead_id, input.duplicate) ||
+          intent.auto_resolution?.class !== 'base_red_followup' ||
+          intent.subject.head_sha !== head_sha ||
+          intent.subject.base_sha !== wait.base_sha ||
+          wait.stage !== 'waiting' ||
+          wait.outcome !== null ||
+          wait.deadline_at === null ||
+          !Number.isFinite(input.checked_at) ||
+          input.checked_at < wait.at ||
+          input.checked_at >= wait.deadline_at ||
+          !input.repo_id ||
+          !input.script_path ||
+          !isSha(input.script_blob_sha) ||
+          !Number.isSafeInteger(input.pr_number) ||
+          input.pr_number < 1 ||
+          !pr_url.endsWith('/pull/' + input.pr_number) ||
+          (input.duplicate &&
+            (!wait.links.includes(input.duplicate) ||
+              !untouchedFollowup(next, input.duplicate))) ||
+          next.merge_queue.some(
+            (entry) =>
+              entry.bead_id === root_bead_id ||
+              next.completion_intents[entry.bead_id]?.subject.pr_url === pr_url
+          ) ||
+          Object.values(next.completion_intents).some((other) =>
+            other.followup_waits?.some(
+              (spent) =>
+                spent.pr_url === pr_url &&
+                spent.head_sha === head_sha &&
+                spent.returned_wait_at === wait.at
+            )
+          ) ||
           intent.phase !== 'waiting_followup' ||
           intent.active_op !== null ||
           wait.head_sha !== head_sha ||
@@ -21012,16 +21343,46 @@ export function createQueueStore(options = {}) {
           return false;
         }
         intent.subject = { ...intent.subject, base_sha };
-        intent.followup_wait = { ...wait, outcome: 'base_moved' };
-        if (!next.merge_queue.some((entry) => entry.bead_id === root_bead_id)) {
-          insertRunnableMergeEntry(next, {
-            bead_id: root_bead_id,
-            resolution_rounds: 0,
-            rebase_rounds: 0,
-            resolution: null
-          });
-        }
-        return true;
+        const authority_id = randomUUID();
+        pair.returned_wait_at = wait.at;
+        intent.followup_wait = {
+          ...wait,
+          outcome: 'base_moved',
+          recheck: {
+            repo_id: input.repo_id,
+            pr_number: input.pr_number,
+            authority_id,
+            ...(input.duplicate ? { duplicate: input.duplicate } : {}),
+            operation_id: null
+          }
+        };
+        return insertRunnableMergeEntry(next, {
+          bead_id: root_bead_id,
+          resolution_rounds: 0,
+          rebase_rounds: 0,
+          resolution: null,
+          authority: {
+            id: authority_id,
+            source: AUTO_REVERIFY,
+            // A direct hold can recover a poller's real run of this exact
+            // moved candidate from the time the hold began (UI-lxxf).
+            granted_at:
+              !input.duplicate && wait.from_hold && intent.hold
+                ? intent.hold.at
+                : input.checked_at,
+            requested_head_sha: head_sha,
+            target_base: intent.target_base,
+            reverify_base_sha: base_sha,
+            reverify: {
+              pr_url,
+              head_sha,
+              operation_id: original,
+              script_path: input.script_path,
+              script_blob_sha: input.script_blob_sha,
+              comparisons: [wait.base_op_id]
+            }
+          }
+        });
       });
     },
 
