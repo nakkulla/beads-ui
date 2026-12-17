@@ -1,4 +1,12 @@
-import { afterEach, assert, expect, onTestFinished, test, vi } from 'vitest';
+import {
+  afterEach,
+  assert,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
 import { createMaintenanceView } from './index.js';
 
 const row = {
@@ -105,6 +113,246 @@ test('blocks only approval when evidence is missing', async () => {
   expect(control('승인')?.disabled).toBe(true);
   expect(control('거절')?.disabled).toBe(false);
 });
+describe('amend_controls', () => {
+  const { item, revision } = row;
+  const missing = {
+    ...row,
+    amendment_eligible: true,
+    body: '대상: a.js\n검증: 미정',
+    missing_fields: ['검증'],
+    approve_block_reason: '재료 부족'
+  };
+  const supported = {
+    ...report,
+    amendment_version: 1,
+    pending_approvals: [missing]
+  };
+  const opened = {
+    ok: true,
+    status: 'opened',
+    item,
+    revision,
+    session_ref: 'tab-5'
+  };
+  const updated = {
+    ...row,
+    previous_revision: revision,
+    previous_body: missing.body,
+    revision: 'abcdef123456',
+    body: '대상: a.js\n검증: npm test'
+  };
+  const next = {
+    state: 'ok',
+    report: { ...supported, pending_approvals: [updated] }
+  };
+  const evidence = {
+    item,
+    revision,
+    target: [['a.js', 'lines']],
+    repo: 'example',
+    base: 'abcdef0'.padEnd(40, '1'),
+    result: 'within_budget',
+    digest: 'a'.repeat(64)
+  };
+  const stale = {
+    ...supported,
+    pending_approvals: [{ ...missing, stale_evidence: evidence }]
+  };
+
+  test('shows the missing fields and original while allowing decline', async () => {
+    const { root, control } = await setup(supported);
+
+    expect(root.textContent).toContain('승인 재료 부족: 검증');
+    expect(root.querySelector('details')?.textContent).toContain(missing.body);
+    expect(control('보완 세션 열기')?.disabled).toBe(false);
+    expect(control('승인')?.disabled).toBe(true);
+    expect(control('거절')?.disabled).toBe(false);
+  });
+
+  test.each([
+    { ...stale, amendment_version: undefined },
+    { ...stale, amendment_version: 2 },
+    ...[
+      { lock_reason: '원문 확인 실패' },
+      { revision: undefined },
+      { amendment_eligible: false }
+    ].map((change) => ({
+      ...stale,
+      pending_approvals: [{ ...missing, ...change }]
+    }))
+  ])('hides unavailable amendment controls %#', async (data) => {
+    const { control } = await setup(data);
+
+    expect(control('보완 세션 열기')).toBeUndefined();
+    expect(control('대상 사라짐 정리')).toBeUndefined();
+  });
+
+  test.each([
+    [opened, '세션 열림 · tab-5 · 판본 ' + revision],
+    [
+      { ...opened, status: 'existing' },
+      '기존 세션 연결 · tab-5 · 판본 ' + revision
+    ],
+    [
+      { conflict: true, reason: '다른 항목 보완 중' },
+      '충돌: 다른 항목 보완 중'
+    ],
+    [{ unknown: true }, '결과 확인 못 함 · 다시 시도']
+  ])('opens only the selected item and reports %j', async (result, label) => {
+    const { root, control, fetcher } = await setup(supported);
+    fetcher.mockResolvedValueOnce(Response.json(result));
+
+    control('보완 세션 열기')?.click();
+
+    await vi.waitFor(() => expect(root.textContent).toContain(label));
+    expect(fetcher.mock.calls[1][0]).toBe('/api/maintenance/open');
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({
+      kind: 'amendment',
+      item,
+      revision
+    });
+  });
+
+  test('holds schedule writes but accepts decline while opening an amendment', async () => {
+    const { root, control, fetcher } = await setup(supported, schedule);
+    const opening = delayedResponse();
+    fetcher
+      .mockReturnValueOnce(opening.promise)
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, status: 'declined', item, revision })
+      );
+    enterInterval(root, '10');
+    expect(control('설정 저장')?.disabled).toBe(false);
+
+    control('보완 세션 열기')?.click();
+    expect(control('설정 저장')?.disabled).toBe(true);
+    control('거절')?.click();
+    control('확정')?.click();
+    opening.resolve(Response.json(opened));
+
+    await vi.waitFor(() => expect(root.textContent).toContain('거절됨'));
+    expect(control('보완 세션 열기')).toBeUndefined();
+    expect(root.textContent).not.toContain('tab-5');
+    expect(control('설정 저장')?.disabled).toBe(false);
+  });
+
+  test('drops session results and confirmations when the revision changes', async () => {
+    const { root, control, fetcher, view } = await setup(supported);
+    fetcher
+      .mockResolvedValueOnce(Response.json(opened))
+      .mockResolvedValueOnce(Response.json(next));
+    control('보완 세션 열기')?.click();
+    await vi.waitFor(() => expect(root.textContent).toContain('tab-5'));
+    control('거절')?.click();
+
+    control('새로고침')?.click();
+
+    await vi.waitFor(() =>
+      expect(root.textContent).toContain(updated.revision)
+    );
+    expect(root.textContent).not.toContain('tab-5');
+    expect(view.hasDraft()).toBe(false);
+    expect(control('확정')).toBeUndefined();
+  });
+
+  test('marks only changed lines with both revisions', async () => {
+    const { root } = await setup(next.report);
+
+    expect(root.textContent).toContain(
+      '보완됨 · 판본 ' + revision + ' → ' + updated.revision
+    );
+    expect(root.querySelector('ins')?.textContent).toBe('검증: npm test');
+    expect(root.querySelector('del')?.textContent).toBe('검증: 미정');
+  });
+
+  test('confirms the displayed target and digest separately', async () => {
+    const { root, control, fetcher, view } = await setup(stale);
+    fetcher.mockResolvedValueOnce(
+      Response.json({ ok: true, item, revision, status: 'stale' })
+    );
+    for (const detail of [
+      '예산 초과 해소',
+      'a.js',
+      'lines',
+      'example',
+      'abcdef0'
+    ]) {
+      expect(root.textContent).toContain(detail);
+    }
+
+    control('대상 사라짐 정리')?.click();
+    expect(view.hasDraft()).toBe(true);
+    expect(root.textContent).toContain('대상 사라짐으로 정리 (고침 생성 없음)');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    control('확정')?.click();
+
+    await vi.waitFor(() =>
+      expect(root.textContent).toContain('대상 사라짐 정리됨')
+    );
+    expect(fetcher.mock.calls[1][0]).toBe('/api/maintenance/decide');
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({
+      item,
+      revision,
+      decision: 'stale',
+      evidence: evidence.digest
+    });
+    expect(control('대상 사라짐 정리')).toBeUndefined();
+  });
+
+  test('discards stale confirmation when evidence changes at the same revision', async () => {
+    const { control, fetcher, view, root } = await setup(stale);
+    const changed = {
+      ...evidence,
+      digest: 'b'.repeat(64),
+      result: 'target_absent'
+    };
+    fetcher.mockResolvedValueOnce(
+      Response.json({
+        state: 'ok',
+        report: {
+          ...supported,
+          pending_approvals: [{ ...missing, stale_evidence: changed }]
+        }
+      })
+    );
+    control('대상 사라짐 정리')?.click();
+    expect(view.hasDraft()).toBe(true);
+
+    control('새로고침')?.click();
+
+    await vi.waitFor(() => expect(root.textContent).toContain('대상 없음'));
+    expect(view.hasDraft()).toBe(false);
+    expect(control('확정')).toBeUndefined();
+    expect(control('대상 사라짐 정리')).toBeTruthy();
+  });
+
+  test('allows approval after a delayed decline of the previous revision', async () => {
+    const { root, control, fetcher } = await setup(supported);
+    const delayed = delayedResponse();
+    fetcher
+      .mockReturnValueOnce(delayed.promise)
+      .mockImplementation(async () => Response.json(next));
+    control('거절')?.click();
+    control('확정')?.click();
+    control('새로고침')?.click();
+    await vi.waitFor(() => expect(root.textContent).not.toContain('갱신 중'));
+
+    delayed.resolve(
+      Response.json({ ok: true, status: 'declined', item, revision })
+    );
+    await vi.waitFor(() => expect(control('승인')?.disabled).toBe(false));
+    control('승인')?.click();
+    control('확정')?.click();
+
+    expect(root.textContent).not.toContain('거절됨');
+    expect(
+      fetcher.mock.calls
+        .filter(([url]) => url.endsWith('/decide'))
+        .map(([, init]) => JSON.parse(init.body).revision)
+    ).toEqual([revision, updated.revision]);
+  });
+});
+
 test('explains both budget cleanup outcomes before confirmation', async () => {
   const { root, control } = await setup({
     ...report,
