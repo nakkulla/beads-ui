@@ -73,8 +73,8 @@ Claude와 Codex에서 자동 전환을 켰으면 사용량 한도에 걸린 실�
 - 직접 세션과 워커의 배치·시작·재개·구현 훅·검토·제출·병합·완료·전체 인수에서 판본 변경만으로 거부하거나 사람 대기에 넣는 분기를 없앤다. 기존 `shared_spec_changed` 거부와 과거 비교 기록 누락도 같은 절차로 흡수한다. 별도의 무관 판정서 발급이나 수동 재등록을 진행 조건으로 두지 않는다.
 - 등록된 원본 저장소와 기준 브랜치에서 최신 발행 스펙과 연결된 계획을 읽는다. 작업의 원본·대상과 권한을 확인한다. 워커가 임시로 넣고 지우는 실행 모드는 문서 변경 근거에서 제외한다. 실제 승인 권한 검사는 유지한다. 읽는 도중 상태가 달라지면 일관된 최신 값으로 다시 판정한다.
 - 변경이 있으면 같은 작업을 기존 stale 자체 리뷰로 넘긴다. 훅은 검토를 시작할 수 있게 하고, 실제 판단과 기록은 기존 검토 세션이 맡는다. 변경된 본문·계획·작업과 선행 결과를 현재 유효한 설계 결정(ADR) 및 겹치는 승인 스펙과 비교한다. 충돌이 없으면 최신 원본을 기준으로 필요한 수정·자체 리뷰·영향받은 검사만 수행한다. 변경이 무관하면 유효한 기존 결과를 재사용한다. 원본 소유 쪽에서 현재 판본과 작업별 검토 근거를 갱신하고, 중단했던 단계로 자동 복귀한다.
-- 사용자에게 방향을 묻는 경우는 기존 자체 리뷰와 같이 유효한 ADR 또는 같은 대상을 다르게 정한 승인 설계와 실제 충돌할 때다. 선행이 바뀌면 해당 선행을 기다렸다가 계속한다. 원본을 읽을 수 없으면 조회를 복구하고, 원본 위조·작업 삭제·대상 저장소 교체·권한 부족은 설계 변경으로 간주해 우회하지 않는다. 관련 없는 작업은 진행한다.
-- 기존 PR에는 완료 의도와 검증 결과를 보존한다. 병합 직전에 원본을 다시 확인해 새 판본이면 같은 검토 절차로 돌아가며 다른 PR은 진행한다. 최신판에 필요한 검토·검증이 끝나면 원래 권한으로 이어간다. 이미 요청한 병합·배포의 결과부터 확인한다. 취소 기록, 같은 커밋의 구현 리뷰 한도, 검증·병합 권한을 바꾸지 않는다. 스펙 자체 리뷰와 구현 리뷰는 구분한다.
+- 사용자에게 방향을 묻는 경우는 기존 자체 리뷰와 같이 유효한 ADR 또는 같은 대상을 다르게 정한 승인 설계와 실제 충돌할 때다. 선행이 바뀌면 해당 선행을 기다렸다가 계속한다. 원본을 읽을 수 없으면 조회를 복구하고, 원본 위조·작업 삭제·대상 저장소 교체·권한 부족이 확인되면 해당 동작만 멈추고 구체적인 이유를 남긴다. 관련 없는 작업은 진행한다.
+- 기존 PR에는 완료 의도와 검증 결과를 보존한다. 원본 대조가 필요한 경로에서는 병합 직전에 새 판본을 발견하면 기존대로 다음 PR에 차례를 넘긴다. 이때 워커가 같은 자체 리뷰를 자동으로 시작하고 결과가 도착하면 대기열을 깨운다. UI-ttvg의 카드 [머지]가 허용하는 생략을 재검토로 막지 않는다. 두 작업은 서로의 새 기능을 전제하지 않으며 어느 순서로 반영하더라도 자동·일괄 요청의 병합 자격과 직접 누른 머지의 권한을 구분한다. 최신판에 필요한 검토·검증이 끝나면 원래 권한으로 이어간다. 이미 요청한 병합·배포의 결과부터 확인한다. 취소 기록, 같은 커밋의 구현 리뷰 한도, 검증·병합 권한을 바꾸지 않는다. 스펙 자체 리뷰와 구현 리뷰는 구분한다.
 
 ## 3. 두 조건이 겹칠 때
 
@@ -84,8 +84,8 @@ Claude와 Codex에서 자동 전환을 켰으면 사용량 한도에 걸린 실�
 
 - D1 — dotfiles에서 `.venv/bin/python -m pytest -q tests/impl_retry_plan_test.py tests/claude_runner_usage_limit_test.py`. Claude·Codex 각각 구현 중 부분 수정 보존, 연속 소진, 재시작, 중복 전환, 상위와 다른 제공자, 리뷰만 재개를 확인한다. 현재 Claude는 가용 후보를 직접 골라 이어가지 못한다. 전환 꺼짐·결제 권한·오류 오인 방지는 보존 검사다.
 - D2 — dotfiles에서 `.venv/bin/python -m pytest -q tests/shared_spec_test.py tests/stale_rereview_inputs_test.py tests/contracts/test_workflow_contract.py tests/contracts/test_minimal_checker.py`. 현재 별도 비교 기록 없이 바뀐 공유 원본은 거부된다. 일반 스펙과 같은 자체 리뷰, 변경 중 재발행, 선행·계획 변경, 실제 방향 충돌을 검사한다. 원본·권한 확인은 보존 검사다. 계약 검사기와 렌더링·생성물 검사 후 최종 후보에서 `scripts/run-tests.sh --tier required`를 실행한다.
-- U1 — `npm test -- server/worker/scheduler.test.js server/worker/runner/provider-outage.test.js server/routes/codex-switch-candidate.test.js server/routes/claude-switch-candidate.test.js`. 현재 UI-cfsz 유형의 일반 재시도가 원 계정에서 막히고 Claude 후보 조회가 없다. 같은 제공자·교차 제공자, 시작·실행·종료·재개, 후보 소진과 회복, 지정 계정, 실제 실행 계정과 한 번만 재개됨을 확인한다. 전환 꺼짐·사람 입력·완료 보존을 검사한다.
-- U2 — `npm test -- server/worker/shared-spec.test.js server/worker/shared-spec-placement.test.js server/worker/shared-spec-merge.test.js server/worker/continuation-refusal.test.js`. 현재 UI-lbg7 유형과 실제 판본 변경이 재개를 거부한다. 복원 전후, 배치, 검토와 병합 직전 변경, 완료와 인수, 구형 거부 복구를 검사한다. 취소·권한과 독립 PR 진행은 보존 검사다.
+- U1 — `npm test -- server/worker/scheduler.test.js server/worker/runner/provider-outage.test.js server/routes/codex-switch-candidate.test.js server/routes/claude-switch-candidate.test.js`. Claude 후보 조회 시험 파일은 이번에 추가하며 변경 전에는 조회 기능이 없어 실패한다. 현재 UI-cfsz 유형의 일반 재시도가 원 계정에서 막히고 Claude 후보 조회가 없다. 같은 제공자·교차 제공자, 시작·실행·종료·재개, 후보 소진과 회복, 지정 계정, 실제 실행 계정과 한 번만 재개됨을 확인한다. 전환 꺼짐·사람 입력·완료 보존을 검사한다.
+- U2 — `npm test -- server/worker/shared-spec.test.js server/worker/shared-spec-placement.test.js server/worker/shared-spec-merge.test.js server/worker/continuation-refusal.test.js`. 현재 UI-lbg7 유형과 실제 판본 변경이 재개를 거부한다. 복원 전후, 배치, 검토와 병합 직전 변경, 완료와 인수, 구형 거부 복구를 검사한다. 취소·권한과 독립 PR 진행은 보존 검사다. 자동·일괄 병합의 차례 양보와 UI-ttvg 적용 시 직접 누른 머지의 생략도 보존한다.
 - C1 — `npm test -- server/worker/scheduler.test.js`에서 격리한 두 저장소와 설치된 절차에 맞춘 실행기 대역으로 한도 → 전환 → 실행 모드 복원 → 최신판 자체 리뷰 → 재개를 두 제공자 모두 재현한다. 검토 중 한도와 재시작이 겹쳐도 같은 작업이 한 번만 진행되고 추가 사용자 확인은 실제 충돌에서만 발생해야 한다. 현재 자동 재개가 영구 거부된다. 실제 계정 한도를 소모하거나 운영 이슈를 조작하지 않는다.
 - beads-ui는 변경 파일 형식 검사 후 `npm run tsc`, `npm run lint`, `npm test -- --reporter=dot`를 통과한다.
 
@@ -97,11 +97,12 @@ Claude와 Codex에서 자동 전환을 켰으면 사용량 한도에 걸린 실�
 
 ## 결정 (ADR 후보)
 
+- 전제: ADR UI-q8h7 — 병합 직전 원본 대조와 차례 양보는 그대로 두고 그 사이에 자체 리뷰를 실행한다. UI-ttvg가 이 조항을 승계하면 해당 조항을 따른다.
 - 전제: ADR UI-qjiq — 공통 계약 값은 dotfiles가 정의하고 beads-ui가 소비한다.
 - 전제: ADR UI-cgtk-2 — 진행 중인 창은 보존하고 실행과 하위 실행의 한도 근거를 구분한다.
 - 전제: ADR UI-kfu5 — 기존 질문 창과 사람 입력은 보호한다.
 - 전제: ADR dotfiles/dotfiles-sbup — 계정만 바꾸며 다른 모델을 자동 선택하지 않는다.
 - 전제: ADR dotfiles/dotfiles-npxxp — 등록된 Git 원본을 읽고 각 작업 저장소가 검증·반영을 책임진다.
-- 한도에서 Claude와 Codex의 계정 선택은 beads-ui가 맡고 직접 세션과 하위 실행은 그 선택을 해당 호출에 적용한다. 전역 로그인 변경을 기다리면 다른 실행에 영향을 주고 복구 시점도 달라진다. 이 권한 구분은 단일 실행기에서 추론할 수 없고 되돌리려면 선택 서버·양쪽 실행기·재시도 기록을 함께 바꿔야 한다. 기존 자동 구현 모델과 강도 선택 책임은 그대로다. `summary`: "Claude·Codex 사용량 한도에서 beads-ui가 허용 계정을 고르고 실행기는 같은 작업의 중단된 호출만 이어간다" → ADR, supersede dotfiles-2phhc-9
-- 공유 원본 변경은 일반 스펙의 자체 리뷰로 처리하고 작업별 결과를 갱신한다. 별도 무관 판정서를 요구하면 검토를 시작하기도 전에 작업이 막힌다. 원본 확인과 검토 권한이 여러 저장소에 나뉘어 한 훅으로 설명할 수 없고 되돌리려면 소유 등록기·직접 세션·워커·인수를 함께 바꿔야 한다. `summary`: "공유 스펙이 바뀌면 최신 원본으로 기존 자체 리뷰를 수행하고 해당 작업을 자동으로 이어간다" → ADR, supersede dotfiles-36fqv
-- 워커는 병합 직전 원본 대조에서 새 판본을 발견하면 기존 자동 자체 리뷰로 넘기고 완료 의도를 이어간다. 근거가 생길 때까지 외부 갱신만 기다리는 안은 검토할 세션이 없으면 진행되지 않는다. 병합 권한과 설계 갱신의 경계는 한 검사기에서 설명할 수 없고 되돌리려면 재개·검토·병합 대기열을 함께 바꿔야 한다. UI-q8h7의 나머지 병합 조건과 승계 조항은 유지한다. `summary`: "워커는 공유 원본 변경을 자체 리뷰로 넘기고 최신판 검증 후 기존 완료 의도를 이어간다" → ADR, supersede UI-q8h7
+- 한도에서 Claude와 Codex의 계정 선택은 beads-ui가 맡고 직접 세션과 하위 실행은 그 선택을 해당 호출에 적용한다. 전역 로그인 변경을 기다리면 다른 실행에 영향을 주고 복구 시점도 달라진다. 이 권한 구분은 단일 실행기에서 추론할 수 없고 되돌리려면 선택 서버·양쪽 실행기·재시도 기록을 함께 바꿔야 한다. 계정 전환 절차는 `src/shared/skills/flow/workflow/references/implementation-transient-retry.md`가 맡는다. 자동 구현 모델·강도 후보는 기존대로 beads-ui가 결정하고 `src/shared/skills/flow/workflow/scripts/auto-pool.py`가 응답을 읽는다. 해당 실행에만 계정 선택을 적용하는 규칙도 승계한다. `summary`: "Claude·Codex 사용량 한도에서 beads-ui가 허용 계정을 고르고 실행기는 같은 작업의 중단된 호출만 이어간다" → ADR, supersede dotfiles-2phhc-9
+- 공유 원본 변경은 일반 스펙의 자체 리뷰로 처리하고 작업별 결과를 갱신한다. 별도 무관 판정서를 요구하면 검토를 시작하기도 전에 작업이 막힌다. 원본 확인과 검토 권한이 여러 저장소에 나뉘어 한 훅으로 설명할 수 없고 되돌리려면 소유 등록기·직접 세션·워커·인수를 함께 바꿔야 한다. 기록 형식은 `docs/contracts/workflow-state.yaml`, 등록과 갱신은 `src/shared/skills/flow/workflow/references/shared-spec.md`가 맡는다. 각 소비자가 쓰는 선행 결과별로 판단하고 다른 작업에 승인 근거를 전용하지 않는 원칙은 승계한다. `summary`: "공유 스펙이 바뀌면 최신 원본으로 기존 자체 리뷰를 수행하고 해당 작업을 자동으로 이어간다" → ADR, supersede dotfiles-36fqv
+- 워커는 병합 직전 원본 대조에서 새 판본을 발견하면 기존 자동 자체 리뷰로 넘기고 완료 의도를 이어간다. 근거가 생길 때까지 외부 갱신만 기다리는 안은 검토할 세션이 없으면 진행되지 않는다. 병합 권한과 설계 갱신의 경계는 한 검사기에서 설명할 수 없고 되돌리려면 재개·검토·병합 대기열을 함께 바꿔야 한다. `server/worker/merge-gate.js`의 대조와 `server/worker/merge-queue.js`의 양보·재판정은 유지한다. `server/worker/scheduler.js`가 자체 리뷰를 재개하고 `server/worker/completion-intent.js`가 결과를 원래 완료 요청에 연결한다. 이 결정은 자체 리뷰를 시작할 책임만 정한다. 병합 허용 조건과 수동 생략 규칙은 그 결정을 소유한 ADR에 둔다. `summary`: "워커는 공유 원본 변경을 자체 리뷰로 넘기고 최신판 검증 후 기존 완료 의도를 이어간다" → ADR
