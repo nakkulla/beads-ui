@@ -115,7 +115,7 @@ function gitWithAncestry(pairs, options = {}) {
 }
 
 /**
- * @param {{ readPressure?:()=>Promise<any>, gitRun?: (args: string[], options: object) => Promise<{ code: number, stdout: string, stderr: string }>, runner?: object, transition?: object, verifyCheckout?: object, locks?: ReturnType<typeof createLockManager>, repairHandoff?: import('./repo-operation-coordinator.js').RepairHandoffAdapter, policySupported?: () => boolean, notify?: any, failureConversation?: any, timeline?: any, deployWorktree?: object, deployLock?: (input: any) => Promise<any>, resolveBase?: (options?: { force?: boolean }) => Promise<any>, now?: () => number, storeNow?: () => number, sleep?: (ms: number) => Promise<void> }} [overrides]
+ * @param {{ gh?: Parameters<typeof createRepoOperationCoordinator>[0]['gh'], readPressure?:()=>Promise<any>, gitRun?: (args: string[], options: object) => Promise<{ code: number, stdout: string, stderr: string }>, runner?: object, transition?: object, verifyCheckout?: object, locks?: ReturnType<typeof createLockManager>, repairHandoff?: import('./repo-operation-coordinator.js').RepairHandoffAdapter, policySupported?: () => boolean, notify?: any, failureConversation?: any, timeline?: any, deployWorktree?: object, deployLock?: (input: any) => Promise<any>, resolveBase?: (options?: { force?: boolean }) => Promise<any>, now?: () => number, storeNow?: () => number, sleep?: (ms: number) => Promise<void> }} [overrides]
  */
 function coordinatorFor(overrides = {}) {
   const store = createQueueStore({
@@ -138,6 +138,7 @@ function coordinatorFor(overrides = {}) {
     repo: root,
     store,
     locks: overrides.locks ?? createLockManager(),
+    gh: overrides.gh,
     gitRun: overrides.gitRun ?? gitForTargetPolicy(),
     runner: /** @type {never} */ (runner),
     transition: /** @type {never} */ (
@@ -4540,6 +4541,219 @@ describe('repo-operation-coordinator workspace opt-out (UI-lsti §2)', () => {
       opted_out: true
     });
   }
+
+  const pr_url = 'https://github.com/o/r/pull/7';
+
+  /** @param {ReturnType<typeof coordinatorFor>['store']} store */
+  function resumeFollowup(store) {
+    const root_bead_id = 'UI-1';
+    const old_base = '9'.repeat(40);
+    const at = Date.now();
+    store.appendAttempt(root, {
+      expected_revision: 0,
+      attempt: {
+        bead_id: root_bead_id,
+        attempt_id: 'att',
+        target_base: 'main',
+        base_oid: old_base
+      }
+    });
+    store.moveToPrWait(root, {
+      bead_id: root_bead_id,
+      attempt_id: 'att',
+      patch: { status: 'done', finished_at: 1 }
+    });
+    store.toggleAutoMerge(root, {
+      expected_revision: store.snapshot(root).revision,
+      on: true
+    });
+    store.enqueueCompletionIntent(root, {
+      root_bead_id,
+      source_attempt_id: 'att',
+      target_base: 'main',
+      subject: {
+        role: 'root',
+        bead_id: root_bead_id,
+        pr_url,
+        head_sha: HEAD,
+        base_sha: old_base,
+        merged_sha: null
+      }
+    });
+    store.beginCompletionFollowupWait(root, {
+      root_bead_id,
+      wait: {
+        head_sha: HEAD,
+        base_sha: old_base,
+        links: ['UI-fix'],
+        base_op_id: 'base',
+        at,
+        deadline_at: at + 60000,
+        stage: 'waiting',
+        outcome: null
+      },
+      resolution: {
+        class: 'base_red_followup',
+        origin_reason: 'script_failed',
+        origin_stage: 'verify',
+        return_phase: 'gating',
+        attempts: 0,
+        next_at: null,
+        last_error: null,
+        op: {
+          completion_op_id: null,
+          failure_key: null,
+          continuation: null,
+          continuation_mismatch: null,
+          operation_id: 'old',
+          head_sha: HEAD,
+          base_sha: old_base,
+          merged_sha: null,
+          cleanup_cursor: null
+        }
+      }
+    });
+    const returned = store.finishCompletionFollowupWait(root, {
+      root_bead_id,
+      head_sha: HEAD,
+      base_sha: BASE,
+      expect: store.snapshot(root).completion_intents[root_bead_id],
+      repo_id: root,
+      pr_number: 7,
+      checked_at: at,
+      script_path: 'repo-ops/script/verify',
+      script_blob_sha: '5'.repeat(40)
+    });
+    expect(returned.ok).toBe(true);
+    return at;
+  }
+
+  test('leaves a returned candidate unclaimed when the poller asks before its merge turn', async () => {
+    const materialize = vi.fn(async () => ({ ok: false }));
+    const { store, coordinator } = coordinatorFor({
+      gitRun: gitForVerify({ verify: true }),
+      verifyCheckout: { materialize }
+    });
+    resumeFollowup(store);
+
+    await coordinator.ensureVerify(verifyCandidate({ pr_url }));
+
+    expect(materialize).not.toHaveBeenCalled();
+    expect(
+      store.snapshot(root).completion_intents['UI-1'].followup_wait?.recheck
+        ?.operation_id
+    ).toBeNull();
+  });
+
+  test.each(['opt-out', 'authority', 'input', 'launch reservation'])(
+    'stops a returned wait before launch after a change of %s',
+    async (change) => {
+      const start = vi.fn(async () => ({ ok: false, code: 'unexpected' }));
+      const { store, coordinator } = coordinatorFor({
+        gitRun: gitForVerify({ verify: true }),
+        resolveBase: async () => ({ ok: true, base: 'main', base_oid: BASE }),
+        gh: {
+          prDetail: async () => ({
+            state: 'ok',
+            data: {
+              state: 'OPEN',
+              url: pr_url,
+              number: 7,
+              head_sha: HEAD,
+              base_ref: 'main',
+              is_cross_repository: false
+            }
+          })
+        },
+        runner: { start },
+        verifyCheckout: {
+          materialize: async () => ({ ok: true, path: root, tree_sha: TREE }),
+          cleanup: vi.fn()
+        },
+        transition: {
+          reclaim: vi.fn(),
+          materialize: async () => {
+            if (change === 'opt-out') {
+              optOut('verify', store);
+            } else if (change === 'launch reservation') {
+              store.laneLaunches(root).set('launch', {
+                bead_id: 'UI-1',
+                lineage_id: 'UI-1',
+                serial_lane_id: null
+              });
+            } else if (change === 'authority') {
+              store.toggleAutoMerge(root, {
+                expected_revision: store.snapshot(root).revision,
+                on: false
+              });
+            }
+            return { ok: true, path: path.join(root, 'script') };
+          }
+        }
+      });
+      const retry_requested_at = resumeFollowup(store);
+
+      await coordinator.ensureVerify(
+        verifyCandidate({
+          pr_url,
+          retry_requested_at,
+          head_sha: change === 'input' ? ADVANCED_HEAD : HEAD
+        })
+      );
+
+      expect(start).not.toHaveBeenCalled();
+    }
+  );
+
+  test('adopts an unacknowledged running recheck across restart and retains its launch limit', async () => {
+    const start = vi.fn(() => ({
+      ok: true,
+      process_identity: { pid: 1, pgid: 1, started_at: Date.now() },
+      log_path: path.join(root, 'recheck.log')
+    }));
+    const dependencies = {
+      gitRun: gitForVerify({ verify: true }),
+      resolveBase: async () => ({ ok: true, base: 'main', base_oid: BASE }),
+      gh: {
+        prDetail: async () => ({
+          state: 'ok',
+          data: {
+            url: pr_url,
+            number: 7,
+            head_sha: HEAD,
+            base_ref: 'main',
+            state: 'OPEN',
+            is_cross_repository: false
+          }
+        })
+      },
+      runner: {
+        start,
+        readLaunchMarker: () => null,
+        readMarker: () => null,
+        processController: { probe: () => ({ state: 'owned' }) }
+      },
+      verifyCheckout: {
+        materialize: async () => ({ ok: true, path: root, tree_sha: TREE }),
+        cleanup: vi.fn()
+      }
+    };
+    const first = coordinatorFor(dependencies);
+    const retry_requested_at = resumeFollowup(first.store);
+    const candidate = verifyCandidate({ pr_url, retry_requested_at });
+
+    const launched = await first.coordinator.ensureVerify(candidate);
+    const resumed = coordinatorFor(dependencies);
+    const replay = await resumed.coordinator.ensureVerify(candidate);
+
+    expect(launched.ok).toBe(true);
+    expect(replay).toMatchObject({
+      ok: true,
+      operation_id: launched.operation_id,
+      adopted: true
+    });
+    expect(start).toHaveBeenCalledTimes(1);
+  });
 
   test('reports an opted-out verify lane as declared but with no script', async () => {
     const { store, coordinator } = coordinatorFor({
