@@ -54,7 +54,10 @@ import {
   listAccountsFresh as listClaudeAccountsFresh,
   resolveCswapPath
 } from '../routes/claude-usage.js';
-import { listAccounts as listCodexAccounts } from '../routes/codex-usage.js';
+import {
+  listAccounts as listCodexAccounts,
+  listAccountsFresh as listCodexAccountsFresh
+} from '../routes/codex-usage.js';
 import { resolveSpecId } from '../spec-id.js';
 import { watchDb } from '../watcher.js';
 import { parsePrNumber } from '../workflow-enrich.js';
@@ -1001,6 +1004,7 @@ export function defaultProbePid(pid) {
  *   makeRunner?: (name: string) => any,
  *   accountCatalog?: ReturnType<typeof createAccountCatalog>,
  *   codexCredit?: import('./codex-switch-candidate.js').CreditLedger,
+ *   recoverCodexLimit?: import('../codex-active-limit.js').RecoverLimit,
  *   spawn_impl?: (command: string, args: string[], options: any) => any,
  *   kill_impl?: (pid: number, signal?: NodeJS.Signals|number) => void,
  *   probePid?: (pid: number|null) => { alive: boolean, started_at: number|null },
@@ -1535,7 +1539,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     createAccountCatalog({
       listClaude: listClaudeAccounts,
       listClaudeFresh: listClaudeAccountsFresh,
-      listCodex: listCodexAccounts
+      listCodex: listCodexAccounts,
+      listCodexFresh: listCodexAccountsFresh
     });
 
   // The disposition actions need the scheduler and the scheduler needs their
@@ -1567,6 +1572,11 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     options.sessionMonitors ||
     createSessionMonitors({
       store: runtime.queueStore,
+      onCodexLimit: (workspace, attempt_id) => {
+        void scheduler
+          .observeCodexRejection(workspace, attempt_id)
+          .catch(() => log('Codex rejection observation unavailable'));
+      },
       sessionLog: runtime.sessionLog,
       usage: runtime.usageStore,
       workerSessionObservations: runtime.workerSessionObservations,
@@ -1638,6 +1648,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     // The server-global credit settings the Codex switch's credit pass reads
     // (UI-9y1k §4.2).
     codexCredit: options.codexCredit || codexCreditStore(),
+    recoverCodexLimit: options.recoverCodexLimit,
     providerHealth: {
       /**
        * Forward a durable hold transition after the controller is bound.
@@ -3844,7 +3855,7 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
  * poller also honors durable auto-merge/merge-queue/deployment demand; omitting
  * the provider stays silent only when none of those internal consumers exist.
  *
- * @param {{ workspaces: string[], getSubscriberCount?: (workspace: string) => number, runtime_identity?: any }} input
+ * @param {{ workspaces: string[], getSubscriberCount?: (workspace: string) => number, runtime_identity?: any,recoverCodexLimit?: import('../codex-active-limit.js').RecoverLimit }} input
  * @returns {ReturnType<typeof createWorkerAttachment>[]}
  */
 export function initWorkerRuntime(input) {
@@ -3862,6 +3873,7 @@ export function initWorkerRuntime(input) {
     let created = false;
     if (!att) {
       att = createWorkerAttachment(key, {
+        recoverCodexLimit: input.recoverCodexLimit,
         runtime_identity: input.runtime_identity,
         getSubscriberCount:
           typeof countFor === 'function' ? () => countFor(key) : undefined
