@@ -5641,8 +5641,8 @@ summary.repo-ops-log-viewer__attempt-head {
   border-color: var(--accent-success);
 }
 
-.worker-pane__hd:has(.queue-clear, .queue-clear-all),
-.mon2-sec__hd:has(.queue-clear) {
+.worker-pane__hd:has(.queue-clear, .queue-clear-all, .queue-relocate),
+.mon2-sec__hd:has(.queue-clear, .queue-relocate) {
   flex-wrap: wrap;
 }
 
@@ -9586,6 +9586,17 @@ button.detail-session__leg:focus-visible {
 
 .op-dialog::backdrop {
   background: var(--scrim-op-dialog);
+}
+
+.queue-relocation {
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+
+.relocate-choice {
+  display: block;
+  padding-block: var(--sp-6);
+  cursor: pointer;
 }
 
 .op-dialog h2 {

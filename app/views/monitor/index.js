@@ -139,6 +139,7 @@ import {
   showProviderResumeDialog
 } from '../worker/provider-resume-dialog.js';
 import { queueClearButton } from '../worker/queue-clear.js';
+import { relocationButton } from '../worker/relocation.js';
 import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
 import { createAutoResolveControl } from '../worker/repo-ops-settings.js';
 import {
@@ -2301,6 +2302,11 @@ export function createMonitorView(mount_element, options) {
         <span class="mon2-sec__name" title=${root_dir}>${group.name}</span>
         <span class="mon2-sec__count">${waiting}</span>
         ${queueClearButton([group], sendCas, confirmFn)}
+        ${relocationButton(
+          root_dir,
+          lanes.runnable.filter((item) => item.root_dir === root_dir),
+          queueOf(root_dir)
+        )}
         ${collapsed && is_empty
           ? html`<span class="mon2-sec__empty">비어 있음</span>`
           : ''}
