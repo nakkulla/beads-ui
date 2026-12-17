@@ -188,6 +188,25 @@ afterEach(() => {
 });
 
 describe('ws worker-queue channel', () => {
+  test('async feedback includes the latest preparation in an initial subscription and fresh queue reads', async () => {
+    const sock = fakeSocket();
+    const state = {
+      'UI-1': { feedback_id: 'req', operation: 'start', stage: 'install' }
+    };
+    __registerWorkerAttachmentForTest(
+      process.cwd(),
+      /** @type {any} */ ({ scheduler: { launchFeedback: () => state } })
+    );
+
+    await send(sock, 'sub', 'subscribe-worker-queue', { id: 'q' });
+    const current = decorateQueue(
+      process.cwd(),
+      getWorkerRuntime().queueStore.snapshot(process.cwd())
+    );
+
+    expect(queueSnapshots(sock)[0]?.launch_feedback).toEqual(state);
+    expect(current.launch_feedback).toEqual(state);
+  });
   test('projects one bounded root completion status', () => {
     const root_bead_id = 'UI-root';
     const snapshot = /** @type {any} */ (

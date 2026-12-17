@@ -273,7 +273,9 @@ export function createSettingsTransport(options) {
           };
         }
       }
-      throw new Error('저장 결과 미확인 · 최신값을 확인하세요');
+      throw Object.assign(new Error('저장 결과 미확인 · 최신값을 확인하세요'), {
+        code: 'unconfirmed'
+      });
     } finally {
       in_flight.delete(key);
     }

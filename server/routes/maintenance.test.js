@@ -119,6 +119,18 @@ test.each(['calibration', 'budget-cleanup'])(
 test('rejects unknown session kinds', async () => {
   expect((await setup().request('/open', { kind: 'other' })).code).toBe(400);
 });
+test('feedback lifetime reports a failed session command without sending raw stderr', async () => {
+  const { request, run } = setup();
+  run.mockResolvedValueOnce({
+    code: 1,
+    stdout: '',
+    stderr: 'private@example.com'
+  });
+
+  const response = await request('/open', { kind: 'calibration' });
+
+  expect(response).toEqual({ code: 502, data: { ok: false, unknown: true } });
+});
 test.each([
   '/open',
   '/decide',

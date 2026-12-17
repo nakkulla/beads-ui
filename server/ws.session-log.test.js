@@ -105,6 +105,27 @@ afterEach(() => {
 });
 
 describe('ws session-log (transcript) channel', () => {
+  test('async feedback distinguishes an unreadable log from a missing file with no attempt', async () => {
+    const sock = fakeSocket();
+    const file = sessionLogPath(process.cwd(), 'fault');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.symlinkSync(file, file);
+
+    await send(sock, 'fault', 'subscribe-session-log', {
+      id: 'fault',
+      attempt_id: 'fault'
+    });
+    await send(sock, 'missing', 'subscribe-session-log', {
+      id: 'missing',
+      attempt_id: 'missing'
+    });
+    const [fault, missing] = pushesOfType(sock, 'session-log-snapshot');
+
+    expect(fault.payload.read_error).toBe('unreadable');
+    expect(JSON.stringify(fault.payload)).not.toContain(file);
+    expect(missing.payload.expired).toBeUndefined();
+  });
+
   test('subscribe emits a snapshot of the persisted raw stream', async () => {
     const ws_key = process.cwd();
     writeRunnerLine(ws_key, 'att-done', {

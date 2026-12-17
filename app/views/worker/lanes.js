@@ -61,6 +61,7 @@ import {
   humanWaitReviveButton
 } from './human-wait.js';
 import { queueGraceMs, routeChipValue } from './lane-model.js';
+import { launchLabel, launchProgress } from './launch-feedback.js';
 import { logPathTemplate } from './log-path.js';
 import {
   deploymentBadge,
@@ -2483,6 +2484,7 @@ export function interactiveSessionClosingTemplate(views) {
 
 /**
  * @typedef {Object} MiniItem
+ * @property {import('./launch-feedback.js').LaunchNotice} [launch]
  * @property {{at:number,deadline_at:number}} [cpu_wait]
  * @property {Record<string,any>} [difficulty]
  * @property {import('../../../types/worker-resources.js').CardResource} [resource]
@@ -2949,7 +2951,7 @@ export function graceChipTemplate(item, now = Date.now()) {
  * `serial_lane_not_head`로 거절할 자리다. 순번을 모르면 지우지 않는다
  * (fail-closed). 유예 칩·게이트 칩 자체는 그대로 그린다.
  *
- * @param {{ id: string, cpu_wait?:{at:number,deadline_at:number}, added_at?: number, lane?: string, queue_index?: number, manual_only?: boolean, gate?: import('./lane-model.js').LaneGate }} item
+ * @param {{ id: string, launch?:import('./launch-feedback.js').LaunchNotice, cpu_wait?:{at:number,deadline_at:number}, added_at?: number, lane?: string, queue_index?: number, manual_only?: boolean, gate?: import('./lane-model.js').LaneGate }} item
  * @param {number} [now]
  * @returns {import('lit-html').TemplateResult|''}
  */
@@ -2970,6 +2972,7 @@ export function startNowButtonTemplate(item, now = Date.now()) {
   return html`<button
     type="button"
     class="op-btn worker-mini__start-now"
+    aria-busy=${ifDefined(item.launch?.busy ? 'true' : undefined)}
     data-action="queue-start-now"
     data-bead-id=${item.id}
     title=${gated
@@ -5120,12 +5123,15 @@ export function miniRow(item, options = {}) {
       : html`<div class="worker-mini__head">
             ${grip}${seq_el}${repo_el}${id_el}${pri_el}${withdrawn_el}${pr_el}${foreign_repo_el}${badge_els}${specAuthoringBadgeTemplate(
               item
-            )}${interactive_badges}${wait_badge}${attrs_el}${interactive_closing}${interactive_discord}${actions_el}
+            )}${interactive_badges}${wait_badge}${attrs_el}${interactive_closing}${interactive_discord}${launchLabel(
+              item.launch
+            )}${actions_el}
           </div>
           ${reason_el
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}${item.merge_track ? mergeTrackTemplate(item.merge_track) : ''}
           <div class="worker-mini__body">${title_el}</div>
+          ${launchProgress(item.launch)}
           ${cpuWaitProgress(item.cpu_wait)}${resourceProgress(
             item.resource
           )}${exclusionProgress(

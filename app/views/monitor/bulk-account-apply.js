@@ -13,7 +13,8 @@
 import {
   formatBulkResult,
   messageOf,
-  runBulkTargets
+  runBulkTargets,
+  unconfirmedResult
 } from './bulk-preset-apply.js';
 
 export { formatBulkResult, messageOf };
@@ -424,6 +425,9 @@ async function applyAccounts(target, send) {
     }
     return null;
   } catch (err) {
+    if (unconfirmedResult(err)) {
+      throw err;
+    }
     return messageOf(err);
   }
 }
@@ -447,9 +451,19 @@ async function applyOne(target, send, adopt, isCancelled) {
   let unsent = 0;
   /** @type {string[]} */
   const failed_parts = [];
+  let uncertain = false;
   if (Object.keys(target.values).length > 0) {
     sent += 1;
-    const failure = await applyAccounts(target, send);
+    let failure;
+    try {
+      failure = await applyAccounts(target, send);
+    } catch {
+      return {
+        ...base,
+        state: 'unconfirmed',
+        detail: '계정 설정 저장 결과 미확인'
+      };
+    }
     if (failure !== null) {
       // 계정이 안 옮겨졌는데 허용 목록만 옮기지 않는다 — 정책 요청 0회.
       return { ...base, state: 'failed', detail: failure };
@@ -484,7 +498,8 @@ async function applyOne(target, send, adopt, isCancelled) {
       } else {
         failed_parts.push(`${runner} 한도 정책`);
       }
-    } catch {
+    } catch (err) {
+      uncertain ||= unconfirmedResult(err);
       failed_parts.push(`${runner} 한도 정책`);
     }
   }
@@ -492,6 +507,13 @@ async function applyOne(target, send, adopt, isCancelled) {
     return { ...base, state: 'applied', detail: '' };
   }
   const detail = `${failed_parts.join('·')} 미적용`;
+  if (uncertain) {
+    return {
+      ...base,
+      state: 'unconfirmed',
+      detail: `${succeeded}건 적용 · ${failed_parts.join('·')} 확인 필요`
+    };
+  }
   return succeeded === 0
     ? { ...base, state: 'failed', detail }
     : { ...base, state: 'partial', detail };

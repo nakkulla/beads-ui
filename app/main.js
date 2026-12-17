@@ -2,6 +2,7 @@
  * @import { MessageType } from './protocol.js'
  */
 import { html, render } from 'lit-html';
+import { createActionFeedback } from './data/action-feedback.js';
 import {
   AUTO_POOL_SCHEMA,
   createAutoPoolStore,
@@ -12,7 +13,12 @@ import {
   isAutomationScheduleSnapshot
 } from './data/automation-schedule-store.js';
 import { createBeadDetailStore } from './data/bead-detail-store.js';
-import { bindRecoveryStatus, isReadRequest } from './data/channel-recovery.js';
+import {
+  bindRecoveryStatus,
+  createReadNotice,
+  isReadRequest,
+  timedRead
+} from './data/channel-recovery.js';
 import { closedRangeSince, normalizeDoneRange } from './data/closed-range.js';
 import {
   createCodexCreditStore,
@@ -66,6 +72,7 @@ import { createUsageMeter } from './views/usage-meter.js';
 import { createWorkerView } from './views/worker.js';
 import { bindTakeoverRatioSource } from './views/worker/external-wait-takeover-dialog.js';
 import { bindQueueGraceSource } from './views/worker/lane-model.js';
+import { createLaunchRequests } from './views/worker/launch-feedback.js';
 import { createWorkspacePicker } from './views/workspace-picker.js';
 import { createWsClient } from './ws.js';
 
@@ -386,6 +393,15 @@ export function bootstrap(root_element, preview) {
     }
 
     const client = preview?.client ?? createWsClient();
+    const connection_notice = document.createElement('span');
+    connection_notice.className = 'ui-notice';
+    connection_notice.hidden = true;
+    connection_notice.setAttribute('role', 'status');
+    header_loading?.after(connection_notice);
+    if (client.getState?.() === 'connecting') {
+      connection_notice.hidden = false;
+      connection_notice.textContent = '서버 연결 중…';
+    }
 
     let restoring = false;
     let owner_generation = 0;
@@ -412,6 +428,48 @@ export function bootstrap(root_element, preview) {
     client.on('bead-detail-changed', bead_detail_store.invalidate);
     const worker_queue_store = createWorkerQueueStore();
     const monitor_pipeline_store = createMonitorPipelineStore();
+    /** @type {Set<string>} */
+    let pipeline_roots = new Set();
+    const launches = createLaunchRequests(refreshActiveQueue);
+    const feedback = createActionFeedback(
+      () => store.getState().workspace.current?.path,
+      refreshActiveQueue
+    );
+    const userSend = feedback.wrap((type, payload) =>
+      tracked_send(/** @type {MessageType} */ (type), payload)
+    );
+    const worker_read = createReadNotice(worker_root, '워커 대기열', () => {
+      clearWorkerQueueChannel();
+      ensureWorkerQueueChannel(true);
+    });
+    const monitor_read = createReadNotice(monitor_root, '모니터', () => {
+      clearMonitorPipelineChannel();
+      ensureMonitorPipelineChannel(true);
+    });
+    const adr_read = createReadNotice(adr_root, '설계 결정', () => {
+      clearAdrChannel();
+      ensureAdrChannel(true);
+    });
+    /** @param {string} root */
+    function refreshActiveQueue(root) {
+      if (restoring || client.getState?.() !== 'open') {
+        return false;
+      }
+      if (
+        worker_queue_unsub &&
+        root === store.getState().workspace.current?.path
+      ) {
+        clearWorkerQueueChannel();
+        ensureWorkerQueueChannel(true);
+        return true;
+      }
+      if (monitor_pipeline_unsub) {
+        clearMonitorPipelineChannel();
+        ensureMonitorPipelineChannel(true);
+        return true;
+      }
+      return false;
+    }
     bindRecoveryStatus(
       worker_root,
       '.worker-top, .worker-lanes-host',
@@ -438,7 +496,7 @@ export function bootstrap(root_element, preview) {
         });
         usage_meter.bindLimitPolicy({
           store: limit_policy_settings_store,
-          transport: (type, payload) => tracked_send(type, payload)
+          transport: userSend
         });
       }
     }
@@ -580,12 +638,36 @@ export function bootstrap(root_element, preview) {
         return;
       }
       adr_store.set({ workspaces: p.workspaces });
+      adr_read.end();
     });
 
     // Route the aggregated monitor pipeline snapshot (UI-nprg) into its store.
     // No workspace guard, unlike the worker queue: this payload is deliberately
     // server-global and each entry names its own repo, so there is no "wrong
     // workspace" to drop.
+    /** @param {boolean} patch */
+    function adoptPipelineFeedback(patch) {
+      const entries = monitor_pipeline_store.get() || [];
+      const roots = new Set(entries.map((row) => row.root_dir));
+      for (const root of pipeline_roots) {
+        if (
+          !roots.has(root) &&
+          !(
+            worker_queue_unsub &&
+            root === store.getState().workspace.current?.path
+          )
+        ) {
+          launches.snapshot(root, {}, patch);
+        }
+      }
+      pipeline_roots = roots;
+      for (const row of entries) {
+        launches.snapshot(row.root_dir, row, patch);
+        if (!patch) {
+          feedback.snapshot(row.root_dir, row);
+        }
+      }
+    }
     client.on('monitor-pipeline-snapshot', (payload) => {
       const p = /** @type {any} */ (payload);
       if (!p || !Array.isArray(p.workspaces)) {
@@ -597,6 +679,8 @@ export function bootstrap(root_element, preview) {
         // array rather than derived from it. A server that omits it leaves the
         // store's empty default in place.
         monitor_pipeline_store.set(p.workspaces, p.workspaces_state, p.seq);
+        monitor_read.end();
+        adoptPipelineFeedback(false);
         monitor_pipeline_recovering = false;
         logs.refresh(true);
       } catch {
@@ -610,6 +694,7 @@ export function bootstrap(root_element, preview) {
         return;
       }
       if (monitor_pipeline_store.applyPatch(p)) {
+        adoptPipelineFeedback(true);
         logs.refresh(true);
       } else {
         log('monitor-pipeline patch sequence mismatch; resubscribing');
@@ -694,6 +779,7 @@ export function bootstrap(root_element, preview) {
     });
     let workspace_bootstrap_done = false;
     let is_switching_workspace = false;
+    let workspace_change_sequence = 0;
 
     /**
      * @param {string} id
@@ -992,11 +1078,17 @@ export function bootstrap(root_element, preview) {
           id: WORKER_QUEUE_CLIENT_ID
         });
       worker_queue_unsub = unsubscribe;
+      worker_read.begin(
+        Boolean(worker_queue_store.get() || worker_queue_store.retained())
+      );
       void tracked_send('subscribe-worker-queue', {
         format: 'summary',
         id: WORKER_QUEUE_CLIENT_ID
       }).catch((err) => {
         log('subscribe-worker-queue failed: %o', err);
+        if (worker_queue_unsub === unsubscribe) {
+          worker_read.fail();
+        }
         if (recovering && worker_queue_unsub === unsubscribe) {
           worker_queue_unsub = null;
           showFatalFromError(err, 'worker');
@@ -1005,6 +1097,7 @@ export function bootstrap(root_element, preview) {
     }
 
     function clearWorkerQueueChannel() {
+      worker_read.end();
       worker_queue_recovering = false;
       if (worker_queue_unsub) {
         void worker_queue_unsub().catch(() => {});
@@ -1067,12 +1160,20 @@ export function bootstrap(root_element, preview) {
         });
       monitor_pipeline_unsub = unsubscribe;
       monitor_pipeline_passive = passive;
+      monitor_read.begin(
+        Boolean(
+          monitor_pipeline_store.get() || monitor_pipeline_store.retained()
+        )
+      );
       void tracked_send('subscribe-monitor-pipeline', {
         format: 'summary',
         id: MONITOR_PIPELINE_CLIENT_ID,
         ...(passive ? { passive: true } : {})
       }).catch((err) => {
         log('subscribe-monitor-pipeline failed: %o', err);
+        if (monitor_pipeline_unsub === unsubscribe) {
+          monitor_read.fail();
+        }
         if (recovering && monitor_pipeline_unsub === unsubscribe) {
           monitor_pipeline_unsub = null;
           showFatalFromError(err, 'monitor');
@@ -1081,6 +1182,7 @@ export function bootstrap(root_element, preview) {
     }
 
     function clearMonitorPipelineChannel() {
+      monitor_read.end();
       monitor_pipeline_passive = false;
       monitor_pipeline_recovering = false;
       if (monitor_pipeline_unsub) {
@@ -1109,9 +1211,11 @@ export function bootstrap(root_element, preview) {
       if (adr_unsub) {
         return;
       }
+      adr_read.begin(!!adr_store.get(), true);
       void tracked_send('subscribe-adr', { id: ADR_SNAPSHOT_KEY }).catch(
         (err) => {
           log('subscribe-adr failed: %o', err);
+          adr_read.fail();
         }
       );
       adr_unsub = () =>
@@ -1119,6 +1223,7 @@ export function bootstrap(root_element, preview) {
     }
 
     function clearAdrChannel() {
+      adr_read.end();
       if (adr_unsub) {
         void adr_unsub().catch(() => {});
         adr_unsub = null;
@@ -1380,10 +1485,15 @@ export function bootstrap(root_element, preview) {
           }
         } catch (err) {
           log('workspace restore after reconnect failed: %o', err);
+          connection_notice.textContent =
+            '저장소 복원 실패 · 연결과 저장소 선택을 확인하세요';
+          connection_notice.hidden = false;
           return;
         }
       }
       restoring = false;
+      connection_notice.textContent = '';
+      connection_notice.hidden = true;
       subscribeDisplayPolicy();
       syncSubscriptionsToView();
       bead_detail_store.reconnect();
@@ -1457,13 +1567,37 @@ export function bootstrap(root_element, preview) {
         preview.work.reset();
       }
       log('requesting workspace switch to %s', workspace_path);
+      const sequence = ++workspace_change_sequence;
       is_switching_workspace = true;
       try {
-        const result = await client.send('set-workspace', {
-          path: workspace_path
+        const request = client.send('set-workspace', { path: workspace_path });
+        let deadline = 0;
+        /** @type {Promise<any>} */
+        const observed = new Promise((resolve) => {
+          deadline = window.setTimeout(() => {
+            if (
+              sequence !== workspace_change_sequence ||
+              client.getState?.() !== 'open'
+            ) {
+              return;
+            }
+            void timedRead(client.send('list-workspaces', {}))
+              .then((list) => {
+                if (
+                  list?.current?.root_dir === workspace_path &&
+                  typeof list.current.db_path === 'string'
+                ) {
+                  resolve({ changed: true, workspace: list.current });
+                }
+              })
+              .catch(() => {});
+          }, 30000);
         });
+        const result = await Promise.race([request, observed]).finally(() =>
+          window.clearTimeout(deadline)
+        );
         log('workspace switch result: %o', result);
-        if (!accept_response()) {
+        if (sequence !== workspace_change_sequence || !accept_response()) {
           return false;
         }
         if (
@@ -1502,7 +1636,9 @@ export function bootstrap(root_element, preview) {
         showToast('Failed to switch workspace', 'error', 3000);
         throw err;
       } finally {
-        is_switching_workspace = false;
+        if (sequence === workspace_change_sequence) {
+          is_switching_workspace = false;
+        }
       }
     }
 
@@ -1562,7 +1698,9 @@ export function bootstrap(root_element, preview) {
             'warning',
             4000
           );
-          return;
+          throw Object.assign(new Error('stash_pop_conflict'), {
+            code: 'stash_pop_conflict'
+          });
         }
         showToast(
           'Git pulled ' + getProjectName(workspace_path),
@@ -1573,13 +1711,20 @@ export function bootstrap(root_element, preview) {
         log('workspace git pull failed: %o', err);
         const code = /** @type {any} */ (err)?.code;
         const detail = /** @type {any} */ (err)?.message;
+        if (
+          code === 'stash_pop_conflict' ||
+          detail === 'ws disconnected' ||
+          code === 'timeout'
+        ) {
+          throw err;
+        }
         if (code === 'rebase_conflict') {
           showToast(
             'Git pull conflicts — reverted (manual resolve required)',
             'error',
             4000
           );
-          return;
+          throw err;
         }
         if (code === 'rebase_conflict_abort_failed') {
           showToast(
@@ -1587,7 +1732,7 @@ export function bootstrap(root_element, preview) {
             'error',
             6000
           );
-          return;
+          throw err;
         }
         if (code === 'busy') {
           showToast(
@@ -1595,7 +1740,7 @@ export function bootstrap(root_element, preview) {
             'warning',
             3000
           );
-          return;
+          throw err;
         }
         const reason = detail ? `: ${detail}` : '';
         showToast(`Git pull failed${reason}`, 'error', 3000);
@@ -1618,7 +1763,7 @@ export function bootstrap(root_element, preview) {
         String(visible)
       );
       try {
-        await client.send('set-workspace-visibility', {
+        await userSend('set-workspace-visibility', {
           path: workspace_path,
           visible
         });
@@ -1730,10 +1875,18 @@ export function bootstrap(root_element, preview) {
       /** @type {(s: 'connecting'|'open'|'closed'|'reconnecting') => void} */
       const onConn = (s) => {
         log('ws state %s', s);
+        connection_notice.textContent =
+          s === 'open' && !had_disconnect
+            ? ''
+            : s === 'connecting' && !had_disconnect
+              ? '서버 연결 중…'
+              : '다시 연결 중…';
+        connection_notice.hidden = !connection_notice.textContent;
         compare_connected = s === 'open';
         setCompareConnection?.(compare_connected);
         if (s === 'reconnecting' || s === 'closed') {
           restoring = true;
+          launches.disconnect();
           logs.pause();
           worker_queue_store.suspend();
           monitor_pipeline_store.suspend();
@@ -1809,6 +1962,9 @@ export function bootstrap(root_element, preview) {
       }
       try {
         worker_queue_store.setSnapshot(p);
+        worker_read.end();
+        launches.snapshot(p.root_dir, p.queue);
+        feedback.snapshot(p.root_dir, p.queue);
         worker_queue_recovering = false;
         logs.refresh(false);
       } catch {
@@ -1831,6 +1987,10 @@ export function bootstrap(root_element, preview) {
         return;
       }
       if (worker_queue_store.applyPatch(p)) {
+        const queue = worker_queue_store.get();
+        if (queue) {
+          launches.snapshot(p.root_dir, queue, true);
+        }
         logs.refresh(false);
       } else {
         log('worker-queue patch sequence mismatch; resubscribing');
@@ -1850,6 +2010,8 @@ export function bootstrap(root_element, preview) {
     // Request types whose caller must distinguish a valid empty result or render
     // the server rejection verbatim propagate instead of becoming `[]`.
     const PROPAGATED_ERROR_TYPES = new Set([
+      'worker-attempt-retry-now',
+      'worker-queue-start-now',
       'get-comments',
       'dep-add',
       'dep-remove',
@@ -1877,7 +2039,8 @@ export function bootstrap(root_element, preview) {
         if (source?.retained() && !isReadRequest(type)) {
           throw new Error('상태 갱신 중에는 변경할 수 없습니다');
         }
-        return await tracked_send(/** @type {MessageType} */ (type), payload);
+        const result = userSend(type, payload);
+        return await (type.startsWith('get-') ? timedRead(result) : result);
       } catch (err) {
         if (PROPAGATED_ERROR_TYPES.has(type)) {
           throw err;
@@ -1921,10 +2084,7 @@ export function bootstrap(root_element, preview) {
     }
 
     // Global New Issue dialog mounted at root so it is always available.
-    const new_issue_dialog = createNewIssueDialog(
-      root_element,
-      (type, payload) => tracked_send(type, payload)
-    );
+    const new_issue_dialog = createNewIssueDialog(root_element, tracked_send);
     try {
       const btn_new = /** @type {HTMLButtonElement|null} */ (
         document.getElementById('new-issue-btn')
@@ -1952,54 +2112,56 @@ export function bootstrap(root_element, preview) {
       externalWaitSettingsStore: external_wait_settings_store,
       limitPolicySettingsStore: limit_policy_settings_store,
       codexCreditStore: codex_credit_store,
-      transport: createSettingsTransport({
-        send: tracked_send,
-        connectedRoot: () =>
-          workspace_bootstrap_done
-            ? store.getState().workspace.current?.path
-            : undefined,
-        initialWorkspace: workspace_bootstrap_ready,
-        queueFor: (root) =>
-          root === store.getState().workspace.current?.path
-            ? worker_queue_store.get()
-            : monitor_pipeline_store
-                .getWorkspacesState()
-                .find((row) => row.root_dir === root),
-        refresh: (type) => {
-          if (
-            type === 'conversation-settings-set' ||
-            type === 'relay-defaults-set'
-          ) {
+      transport: feedback.wrap(
+        createSettingsTransport({
+          send: tracked_send,
+          connectedRoot: () =>
+            workspace_bootstrap_done
+              ? store.getState().workspace.current?.path
+              : undefined,
+          initialWorkspace: workspace_bootstrap_ready,
+          queueFor: (root) =>
+            root === store.getState().workspace.current?.path
+              ? worker_queue_store.get()
+              : monitor_pipeline_store
+                  .getWorkspacesState()
+                  .find((row) => row.root_dir === root),
+          refresh: (type) => {
+            if (
+              type === 'conversation-settings-set' ||
+              type === 'relay-defaults-set'
+            ) {
+              return tracked_send(
+                type === 'conversation-settings-set'
+                  ? 'conversation-settings-get'
+                  : 'relay-defaults-get',
+                {}
+              );
+            }
+            if (type === 'display-policy-set') {
+              return tracked_send('subscribe-display-policy', {
+                id: displayPolicyId()
+              });
+            }
+            if (type.startsWith('impl-preset-')) {
+              return tracked_send('subscribe-impl-presets', {
+                id: EXEC_PRESETS_CLIENT_ID
+              });
+            }
+            if (type === 'auto-pool-set') {
+              return tracked_send('subscribe-auto-pool', {
+                schema: AUTO_POOL_SCHEMA,
+                id: AUTO_POOL_CLIENT_ID
+              });
+            }
+            const channel = type.replace(/-set$/, '');
             return tracked_send(
-              type === 'conversation-settings-set'
-                ? 'conversation-settings-get'
-                : 'relay-defaults-get',
-              {}
+              /** @type {MessageType} */ (`subscribe-${channel}`),
+              { id: channel }
             );
           }
-          if (type === 'display-policy-set') {
-            return tracked_send('subscribe-display-policy', {
-              id: displayPolicyId()
-            });
-          }
-          if (type.startsWith('impl-preset-')) {
-            return tracked_send('subscribe-impl-presets', {
-              id: EXEC_PRESETS_CLIENT_ID
-            });
-          }
-          if (type === 'auto-pool-set') {
-            return tracked_send('subscribe-auto-pool', {
-              schema: AUTO_POOL_SCHEMA,
-              id: AUTO_POOL_CLIENT_ID
-            });
-          }
-          const channel = type.replace(/-set$/, '');
-          return tracked_send(
-            /** @type {MessageType} */ (`subscribe-${channel}`),
-            { id: channel }
-          );
-        }
-      }),
+        })
+      ),
       // 모니터 탭에서 연 헤더 ⚙의 일괄 모드는 보이는 저장소 행을 대상으로 쓴다
       // (UI-nu43 §4.1). 레포 카드 ⚙도 같은 창을 `scope: 'repo'`로 열므로 일괄
       // 적용 뒤 열린 패널을 다시 읽던 경로는 없다 (UI-e1ta §7).
@@ -2120,6 +2282,7 @@ export function bootstrap(root_element, preview) {
     // sets the selection directly instead of routing, so the hash stays put; a
     // Worker `?issue=` deep link opens the same overlay (UI-p7s2 §7.1).
     const worker_view = createWorkerView(worker_root, {
+      launches,
       preview: Boolean(preview),
       beadDetailStore: bead_detail_store,
       transport: (type, payload) =>
@@ -2161,6 +2324,7 @@ export function bootstrap(root_element, preview) {
     // the workspace its card belongs to. A card from another repo switches the
     // workspace through the picker's own path before opening the issue.
     const monitor_view = createMonitorView(monitor_root, {
+      launches,
       preview: Boolean(preview),
       beadDetailStore: bead_detail_store,
       openRepoSettings: (root_dir) =>
@@ -2197,6 +2361,7 @@ export function bootstrap(root_element, preview) {
     });
 
     onAccountChange = () => {
+      launches.clear();
       preview?.work.reset();
       owner_generation += 1;
       logs.reset();

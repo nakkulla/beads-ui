@@ -14,6 +14,110 @@ export function isReadRequest(type) {
 }
 
 /**
+ * Keep the settings-specific response deadline in sync with the socket.
+ *
+ * @param {string} type
+ * @param {unknown} payload
+ */
+export function settingsDeadline(type, payload) {
+  return (
+    /^(set-(session-defaults|workspace-accounts|worker-url-common)|worker-queue-set-|worker-provider-limit-policy-set|worker-repo-ops-opt-out-toggle|impl-preset-|apply-impl-preset-global)|-set$/.test(
+      type
+    ) || /** @type {any} */ (payload)?.with_revision === true
+  );
+}
+
+/**
+ * Bound one read without repeating the request that led to it.
+ *
+ * @template T
+ * @param {Promise<T>} read
+ * @returns {Promise<T>}
+ */
+export function timedRead(read) {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(
+      () =>
+        reject(
+          Object.assign(new Error('조회 응답이 늦어지고 있습니다'), {
+            code: 'timeout'
+          })
+        ),
+      30000
+    );
+    void read.then(
+      (result) => {
+        window.clearTimeout(timer);
+        resolve(result);
+      },
+      (error) => {
+        window.clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
+/**
+ * A subscription reply only registers the reader. A snapshot ends the wait.
+ *
+ * @param {HTMLElement} root
+ * @param {string} subject
+ * @param {()=>void} reload
+ */
+export function createReadNotice(root, subject, reload) {
+  const notice = document.createElement('div');
+  notice.className = 'ui-notice channel-feedback';
+  notice.setAttribute('role', 'status');
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'op-btn';
+  button.textContent = '다시 불러오기';
+  button.addEventListener('click', reload);
+  let timer = 0;
+  let active = false;
+  function end() {
+    window.clearTimeout(timer);
+    active = false;
+    notice.remove();
+    root.removeAttribute('data-first-read');
+    root
+      .querySelector('.worker-lanes-host,.mon,.adr-body')
+      ?.removeAttribute('aria-busy');
+  }
+  function fail() {
+    if (active) {
+      window.clearTimeout(timer);
+      root
+        .querySelector('.worker-lanes-host,.mon,.adr-body')
+        ?.removeAttribute('aria-busy');
+      notice.replaceChildren(subject + ' 조회를 확인하지 못했습니다 ', button);
+      root.prepend(notice);
+    }
+  }
+  return {
+    end,
+    fail,
+    /** @param {boolean} retained
+     * @param {boolean} [own_loading] */
+    begin(retained, own_loading = false) {
+      end();
+      active = true;
+      root.toggleAttribute('data-first-read', !retained);
+      root
+        .querySelector('.worker-lanes-host,.mon,.adr-body')
+        ?.setAttribute('aria-busy', 'true');
+      if (!own_loading || retained) {
+        notice.textContent =
+          subject + (retained ? ' 갱신 중…' : ' 불러오는 중…');
+        root.prepend(notice);
+      }
+      timer = window.setTimeout(fail, 30000);
+    }
+  };
+}
+
+/**
  * The transcript overlay remains readable and closable during a refresh.
  * The sender separately rejects writes from dialogs and pending handlers.
  *

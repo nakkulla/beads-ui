@@ -262,6 +262,7 @@ import {
   parseConversationResult,
   parseReverifyChoice
 } from './interactive-progress.js';
+import { createLaunchFeedback } from './launch-feedback.js';
 import { resolutionLineage } from './merge-queue.js';
 import { resolvePrRef } from './pr-poller.js';
 import {
@@ -2024,7 +2025,8 @@ export function interactiveTurnState(running, attention) {
  * @returns {{
  *   quiesceHumanWait: (workspace: string, owner: import('./human-wait-store.js').WaitOwner, controller: NonNullable<SchedulerDeps['processController']>) => Promise<string|null>,
  *   commentsIdle: () => Promise<void>,
- *   tick: (workspace: string) => Promise<void>,
+ *   tick: (workspace: string, request?:import('../../app/protocol.js').LaunchRequest) => Promise<void>,
+ *   launchFeedback: (workspace:string,queue?:import('./queue-store.js').Queue)=>Record<string,import('../../app/protocol.js').LaunchFeedback>,
  *   recheckExecAccount: (workspace: string, bead_id: string) => Promise<void>,
  *   recheckAttemptPr: (workspace: string, attempt_id: string) => Promise<import('../../app/protocol.js').WorkerAttemptPrRecheckResult>,
  *   disposeStaleResidue: (workspace: string, bead_id: string, observation: WorktreeObservation, resume_attempt: Attempt|null, cut_base: string) => Promise<any>,
@@ -2032,7 +2034,7 @@ export function interactiveTurnState(running, attention) {
  *   stopReviewSessionProcess: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   pause: (workspace: string, attempt_id: string, options?: { require_durable?: boolean }) => Promise<{ ok: boolean, reason?: string }>,
  *   withdraw: (workspace: string, attempt_id: string) => Promise<{ ok: boolean, reason?: string, already_settled?: boolean }>,
- *   retryNow: (workspace: string, bead_id: string, expected_revision?: number) => Promise<{ ok: boolean, reason?: string }>,
+ *   retryNow: (workspace: string, bead_id: string, expected_revision?: number,feedback_id?:string) => Promise<{ ok: boolean, reason?: string }>,
  *   sweepStalledContinuations: (workspace: string) => { rearmed: string[], restored: string[] },
  *   resumeExternalWait: (workspace: string, wait_id: string, options: { mode: 'fork'|'fresh'|'session', automatic?: boolean, refused?: 'resume_reserved' }) => Promise<{ ok: true, attempt_id: string }|import('./external-wait/session-resume.js').SessionResumeResult|{ ok: false, reason: string }>,
  *   settleExternalWaitReservations: (workspace: string) => Promise<void>,
@@ -2073,6 +2075,7 @@ export function interactiveTurnState(running, attention) {
  */
 export function createScheduler(deps) {
   const now = deps.now || (() => Date.now());
+  const feedback = createLaunchFeedback(notifyChanged);
   const codex_limit_since = now();
   const conditionWait =
     deps.conditionWaitPolicy || (() => conditionWaitPolicy());
@@ -5609,6 +5612,7 @@ export function createScheduler(deps) {
   function recordSkipReason(workspace, bead_id, reason, extra) {
     const blockers = extra?.blockers;
     const gate = extra?.gate;
+    feedback.wait(workspace, bead_id, reason, gate);
     noteRetrySkip(bead_id, reason);
     // Armed here rather than at one call site: the scan's admission check
     // reads the same base resolution, so a retry pass can stop on a fetch
@@ -5669,6 +5673,7 @@ export function createScheduler(deps) {
    * @param {string} reason
    */
   function deferDispatch(workspace, bead_id, reason) {
+    feedback.wait(workspace, bead_id, reason);
     const q = deps.store.snapshot(workspace);
     if (!waitingEntryOf(q, bead_id)) {
       return;
@@ -5703,6 +5708,7 @@ export function createScheduler(deps) {
    * @param {string} reason
    */
   function logExpectedDispatchWait(workspace, bead_id, reason) {
+    feedback.wait(workspace, bead_id, reason);
     log('dispatch pass skipped %s in %s: %s', bead_id, workspace, reason);
     const { admission } = deps.store.snapshot(workspace);
     if (
@@ -7430,6 +7436,13 @@ export function createScheduler(deps) {
     expected_revision,
     failure_resume_source
   ) {
+    const progress = feedback.current(workspace, attempt.bead_id);
+    if (progress && progress.value.source_attempt_id === prior.attempt_id) {
+      feedback.update(progress, {
+        stage: 'session',
+        attempt_id: attempt.attempt_id
+      });
+    }
     if (resolution_wait) {
       return prerecordResolutionAttempt(
         workspace,
@@ -25233,6 +25246,7 @@ export function createScheduler(deps) {
     // The queue pass supplies a lease before dispatch. Standalone retries
     // and continuations take their own and cannot be replayed by that pass.
     const queue_dispatch = reservation !== null;
+    const progress = feedback.current(workspace, bead_id);
     if (
       deps.store.humanWaitBlocked?.(workspace, bead_id) ||
       deps.store.snapshot(workspace).fix_waits[bead_id]?.state === 'waiting'
@@ -25673,6 +25687,7 @@ export function createScheduler(deps) {
           retry_options
         );
       }
+      feedback.update(progress, { stage: 'worktree' });
       if (stale_context) {
         // The base may have advanced since the card was recorded. All local
         // identity fields, including dirty and untracked bytes, must match.
@@ -25829,6 +25844,7 @@ export function createScheduler(deps) {
       let worktree_setup = null;
       if (!stale_context) {
         if (typeof deps.worktree.installDependencies === 'function') {
+          feedback.update(progress, { stage: 'install' });
           try {
             worktree_setup = await deps.worktree.installDependencies({
               path: wt.path
@@ -25845,6 +25861,7 @@ export function createScheduler(deps) {
       // Admission re-check against the PINNED base_oid — the tick scan validated
       // against a moving base tip, so a base advance between scan and worktree
       // creation (TOCTOU) is caught here, fail-closed.
+      feedback.update(progress, { stage: 'rechecking' });
       const adm = await checkAdmission(snap, wt.base_oid);
       if (adm.ok && adm.stale) {
         // The re-check is pinned to base_oid, so ITS payload — not the scan's —
@@ -26043,6 +26060,7 @@ export function createScheduler(deps) {
       // the next dispatch.
       const session_lane = execLaneOfSnapshot(final_snap) === 'session';
 
+      feedback.update(progress, { stage: 'session', attempt_id });
       // DURABLE pre-record before the FIRST metadata write. It carries the whole
       // effective 15-key snapshot and exact cleanup provenance.
       if (
@@ -26236,7 +26254,7 @@ export function createScheduler(deps) {
         claim,
         continuation: stale_context !== null && stale_context !== undefined
       });
-      await launchSession({
+      const launch_result = await launchSession({
         workspace,
         attempt_id,
         bead_id,
@@ -26329,6 +26347,10 @@ export function createScheduler(deps) {
                   )
                 }
               : { id: bead_id }
+      });
+      feedback.update(progress, {
+        stage: launch_result.ok ? 'launched' : 'failed',
+        attempt_id
       });
     } finally {
       agy_pin?.release?.();
@@ -36182,14 +36204,23 @@ export function createScheduler(deps) {
    * attempt, then runs one dispatch pass.
    *
    * @param {string} workspace
+   * @param {import('../../app/protocol.js').LaunchRequest} [request]
    * @returns {Promise<void>}
    */
-  async function tick(workspace) {
-    publishActivity(workspace);
-    gcUsageReceiptInboxes(workspace);
-    dispatch_refused.clear();
-    grace_refused.clear();
-    await tickPass(workspace);
+  async function tick(workspace, request) {
+    const progress =
+      request &&
+      feedback.begin(workspace, request.bead_id, 'start', request.feedback_id);
+    try {
+      publishActivity(workspace);
+      gcUsageReceiptInboxes(workspace);
+      dispatch_refused.clear();
+      grace_refused.clear();
+      await tickPass(workspace);
+      feedback.update(progress, { stage: 'waiting', reason: 'admission' });
+    } finally {
+      feedback.update(progress, { stage: 'failed' });
+    }
   }
 
   /**
@@ -37568,6 +37599,12 @@ export function createScheduler(deps) {
         continue;
       }
       claimed.add(bead_id);
+      const progress = feedback.claim(
+        workspace,
+        bead_id,
+        'retry',
+        before_attempt_id
+      );
       try {
         if (latest_attempt?.conflict_resolution) {
           refusal = await dispatchForRetry(workspace, bead_id, {
@@ -37612,6 +37649,9 @@ export function createScheduler(deps) {
       } catch (err) {
         claimed.delete(bead_id);
         log('retry dispatch failed for %s: %o', bead_id, err);
+        feedback.update(progress, {
+          stage: 'failed'
+        });
       }
       const after_queue = deps.store.snapshot(workspace);
       const after_attempt = latest_attempt?.conflict_resolution
@@ -37622,6 +37662,10 @@ export function createScheduler(deps) {
         : latestImplementationAttempt(after_queue, bead_id);
       const after_attempt_id = after_attempt?.attempt_id ?? null;
       if (after_attempt_id !== null && after_attempt_id !== before_attempt_id) {
+        feedback.update(progress, {
+          stage: after_attempt?.status === 'running' ? 'launched' : 'failed',
+          attempt_id: after_attempt_id
+        });
         // A synchronous launch failure may already have scheduled the next rung.
         if (after_attempt?.status === 'running') {
           deps.store.applyRetryEvent(workspace, {
@@ -37639,6 +37683,7 @@ export function createScheduler(deps) {
         )
       ) {
         settleRefusedRetry(workspace, bead_id, refusal, at);
+        feedback.wait(workspace, bead_id, refusal || 'admission');
       }
     }
     armRetryTimer(workspace);
@@ -38293,6 +38338,7 @@ export function createScheduler(deps) {
           : paused_beads.has(entry.bead_id)
             ? 'bead_paused'
             : 'bead_running';
+        feedback.wait(workspace, entry.bead_id, reason);
         log(
           'dispatch pass skipped %s in %s: %s',
           entry.bead_id,
@@ -38437,12 +38483,17 @@ export function createScheduler(deps) {
     }
     await Promise.all(
       launches.map(async (launch) => {
+        const progress = feedback.claim(workspace, launch.bead_id, 'start');
         try {
           await dispatch(workspace, launch.bead_id, launch.lease);
+          feedback.update(progress, { stage: 'waiting', reason: 'admission' });
         } catch (err) {
           launch.lease.release();
           claimed.delete(launch.bead_id);
           log('dispatch failed for %s: %o', launch.bead_id, err);
+          feedback.update(progress, {
+            stage: 'failed'
+          });
           requestRescan();
         }
       })
@@ -39609,9 +39660,10 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} root - The clicked queue row, or the retry tile itself.
    * @param {number} [expected_revision]
+   * @param {string} [feedback_id]
    * @returns {Promise<{ ok: boolean, reason?: string }>}
    */
-  async function retryNow(workspace, root, expected_revision) {
+  async function retryNow(workspace, root, expected_revision, feedback_id) {
     let bead_id = root;
     if (expected_revision !== undefined) {
       /** @type {import('./queue-store.js').Queue} */
@@ -39685,8 +39737,19 @@ export function createScheduler(deps) {
       event: { kind: 'retry_now', bead_id, at },
       now: at
     });
-    notifyChanged(workspace);
-    await runDueRetries(workspace);
+    const progress = feedback.begin(
+      workspace,
+      bead_id,
+      'retry',
+      feedback_id,
+      source?.attempt_id
+    );
+    try {
+      await runDueRetries(workspace);
+      feedback.update(progress, { stage: 'waiting', reason: 'admission' });
+    } finally {
+      feedback.update(progress, { stage: 'failed' });
+    }
     return { ok: true };
   }
 
@@ -40161,6 +40224,8 @@ export function createScheduler(deps) {
       return comment_chain;
     },
     tick,
+    launchFeedback: (workspace, queue) =>
+      feedback.snapshot(workspace, queue ?? deps.store.snapshot(workspace)),
     recheckExecAccount,
     recheckAttemptPr,
     disposeStaleResidue,

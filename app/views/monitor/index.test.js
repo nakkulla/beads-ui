@@ -16,6 +16,65 @@ const WS_A = '/tmp/example/repo-a';
 const WS_B = '/tmp/example/repo-b';
 
 describe('parallel slot usage and lane origins (UI-us7l)', () => {
+  test('async feedback keeps a pushed hold over a late acceptance for the same bead in different repositories', async () => {
+    const workspaces = [WS_A, WS_B].map((root_dir) =>
+      workspace({
+        root_dir,
+        auto_advance: true,
+        queue: [{ bead_id: 'same', added_at: 1 }]
+      })
+    );
+    /** @type {Array<(value:any)=>void>} */
+    const replies = [];
+    const { mount, view, sent } = setup({
+      workspaces,
+      workspaces_state: [WS_A, WS_B].map((root_dir) =>
+        state({ root_dir, auto_advance: true })
+      ),
+      transport: () =>
+        new Promise((resolve) => {
+          replies.push(resolve);
+        })
+    });
+    view.load();
+    const cards = Array.from(
+      mount.querySelectorAll('.worker-mini[data-bead-id="same"]')
+    );
+
+    for (const card of cards) {
+      card
+        .querySelector('button.worker-mini__start-now')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    }
+    const starts = sent.filter((row) => row.type === 'worker-queue-start-now');
+    workspaces[0].launch_feedback = {
+      same: {
+        feedback_id: starts.find((row) => row.payload.root_dir === WS_A)
+          ?.payload.feedback_id,
+        operation: 'start',
+        stage: 'waiting',
+        reason: 'usage_limit',
+        runner: 'claude'
+      }
+    };
+    view.load();
+    for (const resolve of replies) {
+      resolve({ ok: true });
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(starts).toHaveLength(2);
+    expect(
+      mount.querySelector('.worker-mini[data-root-dir="' + WS_A + '"]')
+        ?.textContent
+    ).toContain('Claude 사용량 한도로 대기 중');
+    expect(
+      mount.querySelector('.worker-mini[data-root-dir="' + WS_B + '"]')
+        ?.textContent
+    ).not.toContain('사용량 한도');
+  });
   test('combines queued and live-only repos in name order and marks saturation', () => {
     const { mount, view } = setup({
       workspaces: [
@@ -7013,7 +7072,7 @@ describe('monitor 내리기·지금 재시도·내려옴 (stall-reconcile D7~D9)
     });
   });
 
-  test('retries the bead of a retry_wait tile now with its repo', () => {
+  test('async feedback retries the bead of a retry_wait tile now with its repo', () => {
     const { mount, view, sent } = withAttempt(
       {
         status: 'retry_wait',
@@ -7029,8 +7088,15 @@ describe('monitor 내리기·지금 재시도·내려옴 (stall-reconcile D7~D9)
 
     expect(sent[0]).toEqual({
       type: 'worker-attempt-retry-now',
-      payload: { bead_id: 'A-1', root_dir: WS_A }
+      payload: {
+        bead_id: 'A-1',
+        root_dir: WS_A,
+        feedback_id: expect.any(String)
+      }
     });
+    expect(
+      mount.querySelector('.rtile__retry-now')?.getAttribute('aria-busy')
+    ).toBe('true');
   });
 
   test('draws the withdrawn chip on the candidate card', () => {

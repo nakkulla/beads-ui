@@ -1,5 +1,6 @@
 import { html, nothing } from 'lit-html';
 import { live } from 'lit-html/directives/live.js';
+import { timedRead } from '../../data/channel-recovery.js';
 
 /** @typedef {{scheduled?:string, auto:string, interval_days:number}} Settings */
 
@@ -67,7 +68,7 @@ function differences(original, settings) {
  * @param {HTMLElement} actions.root
  * @param {()=>boolean} [actions.working]
  * @param {(label:string, action:()=>unknown, disabled?:boolean)=>unknown} actions.button
- * @param {(endpoint:string, payload:object)=>Promise<any>} actions.post
+ * @param {(endpoint:string, payload:object, delayed:()=>void)=>Promise<any>} actions.post
  * @param {()=>boolean} actions.canWrite
  * @param {()=>any} actions.cleanup
  * @param {()=>void} actions.draw
@@ -94,6 +95,7 @@ export function createSchedule({
   let generation = 0;
   let failure = '';
   let outcome = '';
+  let write_generation = 0;
 
   function discard() {
     draft = null;
@@ -141,9 +143,11 @@ export function createSchedule({
     failure = '';
     draw();
     try {
-      const response = await fetch('/api/maintenance/schedule-settings', {
-        cache: 'no-store'
-      });
+      const response = await timedRead(
+        fetch('/api/maintenance/schedule-settings', {
+          cache: 'no-store'
+        })
+      );
       const data = await response.json();
       if (started !== generation) {
         return;
@@ -190,6 +194,16 @@ export function createSchedule({
     }
     const { original, settings } = draft;
     const old = legacy;
+    const operation = ++write_generation;
+    let checked = false;
+    function check() {
+      if (!checked && operation === write_generation) {
+        checked = true;
+        busy = false;
+        outcome = UNKNOWN;
+        refresh();
+      }
+    }
     generation++;
     discard();
     busy = true;
@@ -201,10 +215,19 @@ export function createSchedule({
     focus('.maintenance-schedule__status');
     try {
       const data = old
-        ? await post('cleanup-settings', { ...settings, original })
-        : await post('schedule-settings', { original, settings });
+        ? await post('cleanup-settings', { ...settings, original }, check)
+        : await post('schedule-settings', { original, settings }, check);
+      if (operation !== write_generation) {
+        return;
+      }
       const result = settingsOf(data?.result, old);
       if (data?.ok === true && result && !differences(result, settings)) {
+        if (checked && !old) {
+          generation++;
+          loading = false;
+          failure = '';
+          saved = result;
+        }
         outcome = old
           ? `설정 저장됨 · ${switchLabel(result.auto)} · ${result.interval_days}일`
           : '설정을 저장했습니다.';
@@ -216,10 +239,18 @@ export function createSchedule({
         outcome = UNKNOWN;
       }
     } catch {
-      outcome = UNKNOWN;
+      if (operation === write_generation) {
+        outcome = UNKNOWN;
+      }
     } finally {
-      busy = false;
-      refresh();
+      if (operation === write_generation) {
+        busy = false;
+        if (!checked) {
+          refresh();
+        } else {
+          draw();
+        }
+      }
     }
   }
 
@@ -237,6 +268,7 @@ export function createSchedule({
      */
     function edit(change, text = interval_text) {
       if (!locked) {
+        write_generation++;
         outcome = '';
         draft = {
           original,
@@ -378,7 +410,7 @@ export function createSchedule({
     return html`<section
       class="maintenance-report__section maintenance-schedule"
     >
-      <h3>예약 설정 · 모든 저장소 공통</h3>
+      <h3 aria-busy=${String(loading || busy)}>예약 설정 · 모든 저장소 공통</h3>
       <div class="maintenance-schedule__status" role="status" tabindex="-1">
         ${outcome} ${loading ? '설정 조회 중' : failure}
         ${legacy

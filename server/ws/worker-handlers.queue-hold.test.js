@@ -23,6 +23,7 @@ vi.mock('../registry-watcher.js', async (importOriginal) => {
 vi.mock('../worker/attach.js', () => ({
   // Keep unrelated wait rows out of the parked-tile contract.
   workerWaitState: () => ({ wait_reasons: [], external_waits: [] }),
+  workerLaunchFeedback: () => undefined,
   checkWorkerQueueAdmission: () => Promise.resolve({ ok: true }),
   discardWorkerBead: () => Promise.resolve({ ok: true }),
   dismissWorkerRepoOperation: () => Promise.resolve({ ok: true }),

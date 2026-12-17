@@ -10,7 +10,7 @@
  *   const data = await ws.send('update-status', { id, status: 'open' });
  *   const off = ws.on('snapshot', (payload) => { <push event> });
  */
-import { isReadRequest } from './data/channel-recovery.js';
+import { isReadRequest, settingsDeadline } from './data/channel-recovery.js';
 import { MESSAGE_TYPES, makeRequest, nextId } from './protocol.js';
 import { debug } from './utils/logging.js';
 
@@ -244,16 +244,17 @@ export function createWsClient(options = {}) {
         return Promise.reject(new Error(`unknown message type: ${type}`));
       }
       if ((!ws || ws.readyState !== ws.OPEN) && !isReadRequest(type)) {
-        return Promise.reject(new Error('연결을 확인한 뒤 변경할 수 있습니다'));
+        return Promise.reject(
+          Object.assign(new Error('연결을 확인한 뒤 변경할 수 있습니다'), {
+            code: 'offline'
+          })
+        );
       }
       const id = nextId();
       const req = makeRequest(type, payload, id);
       log('send %s id=%s', type, id);
       return new Promise((resolve, reject) => {
-        const settings =
-          /^(set-(session-defaults|workspace-accounts|worker-url-common)|worker-queue-set-|worker-provider-limit-policy-set|worker-repo-ops-opt-out-toggle|impl-preset-|apply-impl-preset-global)|-set$/.test(
-            type
-          ) || /** @type {any} */ (payload)?.with_revision === true;
+        const settings = settingsDeadline(type, payload);
         if (settings) {
           const timeout = setTimeout(() => {
             pending.delete(id);

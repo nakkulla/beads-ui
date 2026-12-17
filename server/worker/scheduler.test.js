@@ -47841,6 +47841,50 @@ describe('worker 하네스 축소 (2026-09-09 spec D1·D2·D3·D5b)', () => {
   });
 
   describe('D3 워크트리 의존성 설치', () => {
+    test('feedback lifetime preserves an installation through a second start and hands off to the exact launch', async () => {
+      const env = setup({ config: { S1: { status: 'open' } }, slots: 1 });
+      seedQueue(env.store, ['S1']);
+      /** @type {()=>void} */
+      let release = () => {};
+      const wait = new Promise((resolve) => {
+        release = () => resolve('ok');
+      });
+      /** @type {()=>void} */
+      let entered = () => {};
+      const installing = new Promise((resolve) => {
+        entered = () => resolve(true);
+      });
+      /** @type {any} */ (env.worktree).installDependencies = () => {
+        entered();
+        return wait;
+      };
+
+      const dispatch = env.scheduler.tick(WS, {
+        bead_id: 'S1',
+        feedback_id: 'r1'
+      });
+      await installing;
+      const duplicate = env.scheduler.tick(WS, {
+        bead_id: 'S1',
+        feedback_id: 'r2'
+      });
+      const during = env.scheduler.launchFeedback?.(WS);
+      const before = env.store.snapshot(WS);
+      release();
+      await Promise.all([dispatch, duplicate]);
+
+      expect(during?.S1).toMatchObject({ feedback_id: 'r1', stage: 'install' });
+      expect(before.attempts).toEqual({});
+      expect(before).not.toHaveProperty('launch_feedback');
+      expect(env.scheduler.launchFeedback(WS).S1).toMatchObject({
+        stage: 'launched',
+        attempt_id: newestAttempt(env.store, 'S1').attempt_id
+      });
+      expect(
+        setup({ config: {}, slots: 1 }).scheduler.launchFeedback(WS)
+      ).toEqual({});
+    });
+
     test('installs into the fresh worktree and records ok', async () => {
       const env = setup({ config: { S1: { status: 'open' } }, slots: 1 });
       const installDependencies = vi.fn(async () => 'ok');
@@ -50751,6 +50795,46 @@ describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
         status: 'retry_wait',
         retry: { next_at: null }
       });
+    });
+
+    test('async feedback reports repeated usage holds per retry without spending a rung or exposing the account', async () => {
+      const env = await retryWaitEnv();
+      seedAttempt(env.store, 'other', 'B2', { status: 'running' });
+      env.store.holdProviderAttempt(WS, {
+        attempt_id: 'other',
+        runner: 'claude',
+        patch: { status: 'paused', cause: 'provider_outage:usage_limit' },
+        target: {
+          kind: 'usage_limit',
+          model: 'opus',
+          account: null,
+          detail: 'limited',
+          last_error: 'private@example.com',
+          resets_at: env.clock.now + 60000,
+          rearm_count: 0,
+          attempt_ids: []
+        }
+      });
+
+      await env.scheduler.retryNow(WS, 'B1', undefined, 'a');
+      const first = env.scheduler.launchFeedback?.(WS).B1;
+      await env.scheduler.retryNow(WS, 'B1', undefined, 'b');
+      const second = env.scheduler.launchFeedback?.(WS).B1;
+
+      expect(first).toMatchObject({
+        feedback_id: 'a',
+        stage: 'waiting',
+        reason: 'usage_limit',
+        runner: 'claude'
+      });
+      expect(second).toMatchObject({
+        feedback_id: 'b',
+        stage: 'waiting',
+        reason: 'usage_limit'
+      });
+      expect(JSON.stringify(second)).not.toContain('private');
+      expect(env.store.snapshot(WS).lineages).toMatchObject([{ attempts: 1 }]);
+      expect(env.runner.spawnOrder).toEqual(['B1']);
     });
 
     test('starts the rung at once on [지금 재시도]', async () => {

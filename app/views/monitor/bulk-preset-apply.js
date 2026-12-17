@@ -19,6 +19,12 @@
  * `worker-queue-set-orchestration-defaults` 두 번이다.
  */
 import { refusalText } from '../../utils/error-text.js';
+import { lostReply } from '../settings-dialog/save-confirmation.js';
+
+/** @param {any} error */
+export function unconfirmedResult(error) {
+  return error?.code === 'unconfirmed' || lostReply(error);
+}
 
 /**
  * @typedef {Object} BulkTarget
@@ -44,7 +50,7 @@ import { refusalText } from '../../utils/error-text.js';
  * @typedef {Object} BulkResult
  * @property {string} root_dir
  * @property {string} name
- * @property {'applied'|'partial'|'failed'|'skipped'} state
+ * @property {'applied'|'partial'|'failed'|'skipped'|'unconfirmed'} state
  * @property {string} detail - 상태를 설명하는 문장 (`applied`는 빈 문자열).
  */
 
@@ -56,6 +62,7 @@ import { refusalText } from '../../utils/error-text.js';
 
 /**
  * @typedef {Object} ApplyState
+ * @property {boolean} [unconfirmed]
  * @property {boolean} kv - 실행 설정 쓰기가 applied 응답으로 확인된 적이
  * 있는가 (§4.2.1).
  * @property {boolean} queue - 오케스트레이션 쓰기가 applied 응답으로 확인된
@@ -300,6 +307,12 @@ function isError(res) {
  * @returns {{ icon: string, text: string }}
  */
 export function formatBulkResult(result) {
+  if (result.state === 'unconfirmed') {
+    return {
+      icon: '?',
+      text: `${result.name} 미확인 · ${result.detail} · 최신 설정을 확인하세요`
+    };
+  }
   if (result.state === 'applied') {
     return { icon: '✓', text: `${result.name} 적용됨` };
   }
@@ -492,6 +505,15 @@ function freshRevision(res, fallback) {
  */
 function judgeTarget(target, state) {
   const base = { root_dir: target.root_dir, name: target.name };
+  if (state.unconfirmed) {
+    return {
+      ...base,
+      state: 'unconfirmed',
+      detail: state.kv
+        ? '실행 설정 저장됨 · 대기열 결과 미확인'
+        : '저장 결과 미확인'
+    };
+  }
   if (!state.kv) {
     return { ...base, state: 'failed', detail: state.detail || NO_REPLY };
   }
@@ -579,6 +601,7 @@ async function runPresetTarget(target, send, adopt, isCancelled) {
       stopped = res.conflict === true;
     }
   } catch (err) {
+    state.unconfirmed = unconfirmedResult(err);
     state.detail = messageOf(err);
   }
   return { result: judgeTarget(target, state), stopped, cancelled };
@@ -643,6 +666,7 @@ async function runFormTarget(target, send, adopt, isCancelled) {
       }
     }
   } catch (err) {
+    state.unconfirmed = unconfirmedResult(err);
     state.detail = messageOf(err);
   }
   return { result: judgeTarget(target, state), stopped: false, cancelled };

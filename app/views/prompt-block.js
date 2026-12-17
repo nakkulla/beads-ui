@@ -41,10 +41,15 @@ export function promptBlockTemplate(label, text) {
  */
 export function promptStatusTemplate(state) {
   if (state.loading) {
-    return html`<div class="prompt-block__status">불러오는 중…</div>`;
+    return html`<div class="prompt-block__status" role="status">
+      프롬프트 불러오는 중…
+    </div>`;
   }
   if (state.error) {
-    return html`<div class="prompt-block__status prompt-block__status--error">
+    return html`<div
+      class="prompt-block__status prompt-block__status--error"
+      role="status"
+    >
       프롬프트를 불러오지 못했습니다
     </div>`;
   }
