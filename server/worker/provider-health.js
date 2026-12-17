@@ -963,7 +963,9 @@ export function createProviderHealth(deps) {
     const existing = timers.get(key);
     const can_cap =
       deadline === undefined &&
-      (runner === 'codex' || isAgyReviewTarget(runner, target)) &&
+      (runner === 'codex' ||
+        runner === 'claude' ||
+        isAgyReviewTarget(runner, target)) &&
       target.kind === 'usage_limit' &&
       failures === 0;
     if (
@@ -1400,10 +1402,14 @@ export function createProviderHealth(deps) {
    * @param {Map<string, symbol>} workspaces
    */
   async function probeCrossCandidates(source, workspaces) {
+    const runner = source.runner;
     /** @type {Account[]} */
     let accounts;
     try {
-      const listed = await (deps.listCodexFresh ?? listAccountsFresh)();
+      const listed =
+        runner === 'claude'
+          ? await deps.accountCatalog.listClaude({ fresh: true })
+          : await (deps.listCodexFresh ?? listAccountsFresh)();
       if (!listed.ok || !Array.isArray(listed.accounts)) {
         return;
       }
@@ -1413,7 +1419,8 @@ export function createProviderHealth(deps) {
       return;
     }
     const { target, generation, since } = source;
-    const credit = deps.codexCredit ?? codexCreditStore();
+    const credit =
+      runner === 'codex' ? (deps.codexCredit ?? codexCreditStore()) : null;
     /** @type {Map<string, 'pass'|'usage_limit'|'failure'>} */
     const probed = new Map();
     /** @type {Set<string>} */
@@ -1452,7 +1459,7 @@ export function createProviderHealth(deps) {
             let outcome = probed.get(account);
             if (outcome === undefined) {
               try {
-                const result = await probeTarget(probeCwd(target), 'codex', {
+                const result = await probeTarget(probeCwd(target), runner, {
                   model: target.model,
                   account
                 });
@@ -1507,7 +1514,7 @@ export function createProviderHealth(deps) {
     const resumed_beads = [];
     /** @type {string[]} */
     const refusals = [];
-    const summary = 'codex 보류 해제 · 전환 후보 프로브 통과';
+    const summary = runner + ' 보류 해제 · 전환 후보 프로브 통과';
     for (const {
       workspace,
       attachment,
@@ -1545,7 +1552,7 @@ export function createProviderHealth(deps) {
         });
         void hooks.notify?.providerAutoResumeDisarmed?.({
           bead_id,
-          runner: 'codex',
+          runner,
           reason: 'auto_resume_cap',
           repo: hooks.repo
         });
@@ -1568,7 +1575,7 @@ export function createProviderHealth(deps) {
     if (first) {
       void first.hooks.notify?.providerRecovered?.({
         bead_id: first.bead_id,
-        runner: 'codex',
+        runner,
         duration_ms: Math.max(0, now() - since),
         resumed_beads,
         refusal: refusals.join(', ') || null,
@@ -1623,7 +1630,7 @@ export function createProviderHealth(deps) {
       }
       result = await probeTarget(probeCwd(live_target), runner, live_target);
       if (
-        runner === 'codex' &&
+        (runner === 'codex' || runner === 'claude') &&
         live_target.kind === 'usage_limit' &&
         result.outage?.detail === 'usage_limit'
       ) {

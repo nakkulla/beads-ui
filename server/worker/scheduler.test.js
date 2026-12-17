@@ -17,6 +17,7 @@ import {
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
+import { publishComparison } from '../../test/shared-comparison.js';
 import { sharedFixture } from '../../test/shared-group.js';
 import { createDepartureStore } from '../active-login-return-store.js';
 import * as bdModule from '../bd.js';
@@ -91,6 +92,7 @@ import {
   createFailureConversationLauncher,
   failureHandoffTarget
 } from './resolve-session.js';
+import { createReviewSession } from './review-session.js';
 import { claudeSpec } from './runner/claude.js';
 import {
   REVIEW_BASE,
@@ -127,6 +129,7 @@ import { createSessionLog, stderrPathOf } from './session-log.js';
 import { createWorkerSessionObservationStore } from './session-observation.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 import { resolveSessionFile } from './session-ref.js';
+import { resolveSharedSpec } from './shared-spec.js';
 import * as specAuthoring from './spec-authoring.js';
 import {
   attemptPromptPath,
@@ -4953,6 +4956,35 @@ describe('scheduler work recovery waits', () => {
       expect(env.runner.spawnOrder).toEqual(['S1', 'S1']);
       expect(env.notify.attemptFailed).toHaveBeenCalledOnce();
       expect(env.comment).toHaveBeenCalledOnce();
+    });
+
+    test('switches a held failure resume without losing its reservation or budget', async () => {
+      const env = await start({
+        config: {
+          S1: {
+            status: 'open',
+            model: 'opus',
+            effort: 'high',
+            claude_account: 'held@example.com'
+          }
+        },
+        ...retryAccountDeps()
+      });
+      holdRetryAccount(env.store);
+
+      await endSession(env, failure);
+
+      expect(env.runner.spawnOrder).toEqual(['S1', 'S1']);
+      expect(env.runner.settingsFor('S1')).toMatchObject({
+        model: 'opus',
+        effort: 'high',
+        claude_account: 'ready@example.com',
+        resume_session_id: 'session-original'
+      });
+      expect(
+        env.store.snapshot(WS).attempt_failure_resumes.S1.fingerprints
+      ).toHaveLength(1);
+      expect(env.notify.attemptFailed).not.toHaveBeenCalled();
     });
 
     test('limits distinct failures to two resumes and resets the budget on a human resume', async () => {
@@ -16703,9 +16735,14 @@ describe('scheduler provider hold and recovery', () => {
     );
   });
 
-  test.each([true, false])(
-    'announces candidate probing according to the Codex switch policy (%s)',
-    async (switching) => {
+  test.each([
+    { runner: 'claude', switching: true },
+    { runner: 'claude', switching: false },
+    { runner: 'codex', switching: true },
+    { runner: 'codex', switching: false }
+  ])(
+    'announces candidate probing according to the $runner leaf switch policy ($switching)',
+    async ({ runner, switching }) => {
       const notify = { providerHoldEntered: vi.fn() };
       const env = setup({
         config: { B1: {} },
@@ -16713,22 +16750,31 @@ describe('scheduler provider hold and recovery', () => {
         notify,
         ...accountDeps()
       });
-      seedProviderAttempt(env.store, 'leaf-held', 'B1');
+      seedProviderAttempt(env.store, 'leaf-held', 'B1', {
+        runner: runner === 'claude' ? 'codex' : 'claude'
+      });
+      const account = runner === 'claude' ? 'leaf@example.com' : 'codex-two';
       env.store.setProviderLimitPolicy(WS, {
         expected_revision: env.store.snapshot(WS).revision,
-        runner: 'codex',
+        runner,
         patch: {
           mode: switching ? 'switch' : 'wait',
-          accounts: ['codex-three']
+          accounts: [runner === 'claude' ? 'spare@example.com' : 'codex-three']
         }
       });
 
-      await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, LEAF_LIMIT);
+      const leaf_limit = {
+        ...LEAF_LIMIT,
+        account,
+        target: { runner, model: runner === 'claude' ? 'opus' : 'astra' }
+      };
+
+      await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, leaf_limit);
 
       expect(notify.providerHoldEntered).toHaveBeenCalledWith(
         expect.objectContaining({
-          runner: 'codex',
-          account: 'codex-two',
+          runner,
+          account,
           cross_runner: true
         })
       );
@@ -21116,6 +21162,45 @@ function accountDeps(overrides = {}) {
     codexRoot: '/codex-root',
     ...overrides
   };
+}
+
+function retryAccountDeps() {
+  const deps = accountDeps();
+  deps.accountCatalog.listClaude = async () => ({
+    ok: true,
+    active_key: 'held@example.com',
+    accounts: ['held@example.com', 'ready@example.com'].map((key, index) => ({
+      key,
+      email: key,
+      number: index + 1,
+      status: 'ok',
+      windows: [{ key: '5h', pct: 5, resetsAt: null }]
+    }))
+  });
+  return deps;
+}
+
+/** @param {ReturnType<typeof makeQueueStore>} queue_store */
+function holdRetryAccount(queue_store) {
+  queue_store.setProviderLimitPolicy(WS, {
+    expected_revision: queue_store.snapshot(WS).revision,
+    runner: 'claude',
+    patch: {
+      mode: 'switch',
+      accounts: ['ready@example.com'],
+      preempt_pct: null
+    }
+  });
+  queue_store.providerHolds.enter({
+    runner: 'claude',
+    origin: WS,
+    target: {
+      kind: 'usage_limit',
+      model: 'opus',
+      account: 'held@example.com',
+      detail: 'usage_limit'
+    }
+  });
 }
 
 const COMPLETION_FAILURE = {
@@ -30286,6 +30371,43 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     });
   });
 
+  test('switches a held conflict retry and preserves the original rung', async () => {
+    const env = setup({
+      config: {
+        X1: {
+          status: 'resolved',
+          ready: false,
+          blocked: true,
+          claude_account: 'held@example.com'
+        }
+      },
+      externalPrs: { X1: EXT_ROW },
+      ...retryAccountDeps()
+    });
+    const original = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main'
+    );
+    env.runner.finish('X1', { success: false, reason: 'nonzero_exit' });
+    await flush();
+    await flush();
+    holdRetryAccount(env.store);
+
+    await env.scheduler.retryNow(WS, 'X1');
+
+    expect(env.runner.spawnOrder).toEqual(['X1', 'X1']);
+    expect(env.runner.settingsFor('X1').claude_account).toBe(
+      'ready@example.com'
+    );
+    expect(Object.values(env.store.snapshot(WS).attempts).at(-1)).toMatchObject(
+      {
+        account_switched_from: 'held@example.com',
+        retry: { origin_attempt_id: original.attempt_id, attempts: 1 }
+      }
+    );
+  });
+
   test('retains conflict ownership and the rung through concurrent retry clicks', async () => {
     const env = extEnv();
     const original = await env.scheduler.dispatchExternalConflict(
@@ -30449,6 +30571,297 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
 });
 
 describe('scheduler review-session dispatch (UI-d7fy §5)', () => {
+  test('defers a review continuation when the candidate becomes held during launch and resumes once', async () => {
+    const bead_id = 'B1';
+    const head_sha = 'b'.repeat(40);
+    const reason = 'review_receipt_missing';
+    const account = 'ready@example.com';
+    let late_hold = '';
+    const env = setup({
+      config: {
+        B1: {
+          status: 'resolved',
+          onSnapshot: () => {
+            if (!late_hold) {
+              const target = env.store.providerHolds.enter({
+                runner: 'claude',
+                origin: WS,
+                target: {
+                  kind: 'usage_limit',
+                  model: 'opus',
+                  account,
+                  detail: 'usage_limit'
+                }
+              });
+              late_hold = String(target?.target_id);
+            }
+          }
+        }
+      },
+      ...retryAccountDeps()
+    });
+    const { store, scheduler, runner } = env;
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: { bead_id, attempt_id: 'impl' }
+    });
+    store.moveToPrWait(WS, {
+      bead_id,
+      attempt_id: 'impl',
+      patch: { status: 'done', finished_at: 1 }
+    });
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ bead_id, head_sha, target_base: 'main' }]
+    });
+    store.setMergeHold(WS, { bead_id, at: 2, hold: { reason, head_sha } });
+    const authority = store.snapshot(WS).merge_queue[0].authority;
+    if (authority?.source !== 'manual') {
+      throw new Error('missing manual merge authority');
+    }
+    const attempt_id = 'review-original';
+    store.claimAutoReviewDispatch(WS, {
+      bead_id,
+      attempt_id,
+      expected: {
+        authority_id: authority.id,
+        authority_source: authority.source,
+        head_sha,
+        hold_reason: reason
+      }
+    });
+    store.updateAttempt(WS, {
+      attempt_id,
+      patch: {
+        status: 'running',
+        runner: 'claude',
+        repo: '/repo',
+        model: 'opus',
+        effort: 'high',
+        session_id: 'sid-review',
+        claude_account: 'held@example.com'
+      }
+    });
+    holdRetryAccount(store);
+    store.holdProviderAttempt(WS, {
+      attempt_id,
+      runner: 'claude',
+      patch: {
+        status: 'paused',
+        cause: 'provider_outage:usage_limit',
+        finished_at: 10
+      },
+      target: {
+        kind: 'usage_limit',
+        account: 'held@example.com',
+        model: 'opus',
+        detail: 'usage_limit',
+        last_error: '',
+        resets_at: null,
+        rearm_count: 0,
+        attempt_ids: [attempt_id]
+      },
+      auto_switch: { candidate_account: account }
+    });
+
+    await scheduler.consumeProviderAutoResume(WS);
+    await scheduler.consumeProviderAutoResume(WS);
+    const waiting = store.snapshot(WS);
+    store.providerHolds.remove(late_hold);
+    await Promise.all([
+      scheduler.consumeProviderAutoResume(WS),
+      scheduler.consumeProviderAutoResume(WS)
+    ]);
+
+    expect(waiting.merge_queue[0].review_dispatch).toMatchObject({
+      attempt_id,
+      state: 'active'
+    });
+    expect(waiting.auto_resume_pending).toHaveLength(1);
+    expect(runner.spawnOrder).toEqual([bead_id]);
+    expect(runner.settingsFor(bead_id)).toMatchObject({
+      launch_kind: 'review',
+      claude_account: account,
+      resume_session_id: 'sid-review'
+    });
+    expect(store.snapshot(WS).auto_resume_pending).toEqual([]);
+  });
+
+  test.each(['claude', 'codex'])(
+    'continues only the shared %s review after an account limit before and after landing',
+    async (runner) => {
+      const f = sharedFixture();
+      const issue = f.rows[f.ids[0]];
+      const bead_id = issue.id;
+      const head_sha = 'a'.repeat(40);
+      const publication = publishComparison(f);
+      const codex = runner === 'codex';
+      const accounts = codex
+        ? ['a::one', 'b::two', 'c::three']
+        : ['a@example.com', 'b@example.com', 'c@example.com'];
+      const model = codex ? 'sol' : 'opus';
+      const list = async () => ({
+        ok: true,
+        active_key: accounts[0],
+        accounts: accounts.map((key, index) => ({
+          key,
+          email: key,
+          number: index + 1,
+          status: 'ok',
+          windows: [{ key: '5h', pct: 0, resetsAt: null }]
+        }))
+      });
+      const account_deps = accountDeps();
+      Object.assign(account_deps.accountCatalog, {
+        listClaude: list,
+        listCodex: list
+      });
+      issue.status = 'resolved';
+      const config = {
+        [bead_id]: {
+          status: issue.status,
+          model,
+          [runner + '_account']: accounts[0],
+          repo: f.owner,
+          placement_issue: issue
+        }
+      };
+      const review_session = {};
+      const env = setup({
+        config,
+        ...account_deps,
+        reviewSession: review_session
+      });
+      const { store, scheduler, runner: processes } = env;
+      const kick = vi.fn();
+      const resumeAcceptance = vi.fn();
+      const review = createReviewSession({
+        workspace: WS,
+        store,
+        scheduler,
+        bd: { readIssue: async () => issue },
+        resolveShared: (root, row) =>
+          resolveSharedSpec(root === WS ? f.owner : root, row, true, f.options),
+        observeReviewReceipt: async () => ({
+          ok: true,
+          head_sha,
+          head_ref: bead_id,
+          state: (await resolveSharedSpec(f.owner, issue, false, f.options))
+            .ready
+            ? 'current'
+            : 'shared_spec_changed'
+        }),
+        kick,
+        resumeAcceptance
+      });
+      Object.assign(review_session, review);
+      const revision = () => store.snapshot(WS).revision;
+      store.setProviderLimitPolicy(WS, {
+        expected_revision: revision(),
+        runner,
+        patch: { mode: 'switch', accounts, preempt_pct: null }
+      });
+      store.appendAttempt(WS, {
+        expected_revision: revision(),
+        attempt: { bead_id, attempt_id: 'impl' }
+      });
+      store.moveToPrWait(WS, {
+        bead_id,
+        attempt_id: 'impl',
+        patch: { status: 'done', finished_at: 1 }
+      });
+      store.enqueueMergeManual(WS, {
+        expected_revision: revision(),
+        entries: [{ bead_id, head_sha, target_base: 'main' }]
+      });
+      const reason = 'shared_spec_changed';
+      store.setMergeHold(WS, { bead_id, at: 2, hold: { reason, head_sha } });
+      const start = () =>
+        review.startShared({ bead_id, head_sha, head_ref: bead_id, reason });
+      const limit = async (
+        /** @type {string} */ session_id,
+        /** @type {string} */ next_account
+      ) => {
+        const count = processes.spawnOrder.length + 1;
+        processes.eventsFor(bead_id).emit('session_id', session_id);
+        processes.finish(bead_id, {
+          success: false,
+          reason: 'turn_failed',
+          raw: codex
+            ? [
+                {
+                  type: 'turn.failed',
+                  error: { message: "You've hit your usage limit." }
+                }
+              ]
+            : [
+                {
+                  type: 'rate_limit_event',
+                  rate_limit_info: { status: 'rejected' }
+                }
+              ]
+        });
+        await vi.waitFor(
+          () => expect(processes.spawnOrder).toHaveLength(count),
+          { timeout: 4000 }
+        );
+        await scheduler.consumeProviderAutoResume(WS);
+        expect(processes.settingsFor(bead_id)).toMatchObject({
+          launch_kind: 'review',
+          resume_session_id: session_id,
+          model,
+          ...(codex
+            ? { env: { CODEX_HOME: '/state/codex-homes/' + next_account } }
+            : { claude_account: next_account })
+        });
+      };
+
+      expect((await start()).ok).toBe(true);
+      await limit('shared-review', accounts[1]);
+      await start();
+      publication.record('provider');
+      processes.finish(bead_id, { success: true });
+      await vi.waitFor(() => expect(kick).toHaveBeenCalledOnce(), {
+        timeout: 4000
+      });
+      expect(store.snapshot(WS).merge_queue[0].review_dispatch).toBeUndefined();
+      for (const cursor of [
+        'base_containment',
+        'repo_operations',
+        'post_merge_jobs',
+        'branch_cleanup',
+        'parent_close'
+      ]) {
+        store.setCleanupCursor(WS, { bead_id, cursor, merge_sha: head_sha });
+      }
+      issue.status = 'closed';
+      config[bead_id].status = 'closed';
+      env.worktree.exists.mockReturnValue(false);
+      publishComparison(f, { parent: publication.tip, title: 'Next' });
+      const current = await resolveSharedSpec(f.owner, issue, true, f.options);
+      const accept = () =>
+        review.startAcceptance(bead_id, head_sha, current.review_key);
+      expect((await accept()).ok).toBe(true);
+      await limit('shared-acceptance', accounts[2]);
+      await accept();
+      processes.finish(bead_id, { success: true });
+      await vi.waitFor(() => expect(resumeAcceptance).toHaveBeenCalledOnce(), {
+        timeout: 4000
+      });
+
+      expect(processes.spawnOrder).toEqual([
+        bead_id,
+        bead_id,
+        bead_id,
+        bead_id
+      ]);
+      expect(processes.cwdFor(bead_id)).toBe(f.owner);
+      expect(env.worktree.restore).not.toHaveBeenCalled();
+      expect((await accept()).ok).toBe(false);
+    },
+    20000
+  );
+
   /**
    * Register the pending `review_session` attempt the click's CAS commits.
    *
@@ -50718,6 +51131,21 @@ describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
     });
   }
 
+  test('rechecks an old shared source refusal once after process recovery', async () => {
+    const env = stallEnv();
+    seedAttempt(env.store, 'old', 'B1', {
+      status: 'paused',
+      cause: 'provider_outage:usage_limit',
+      auto_resume_refused: 'shared_spec_changed',
+      auto_resume_refusal: { kind: 'permanent', at: 1, count: 1, next_at: null }
+    });
+
+    const first = env.scheduler.sweepStalledContinuations(WS);
+    const duplicate = env.scheduler.sweepStalledContinuations(WS);
+
+    expect([first.rearmed, duplicate.rearmed]).toEqual([['old'], []]);
+  });
+
   describe('provider continuation of a conversation return', () => {
     const PARK_VALUE = 'plan_approval_stale:revise';
 
@@ -51217,6 +51645,145 @@ describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
   });
 
   describe('retry_wait lineage invariant (D3·D9)', () => {
+    test.each(['claude', 'codex'])(
+      'switches a pinned %s retry before shared self-review and keeps the original session',
+      async (runner) => {
+        const f = sharedFixture();
+        const issue = f.rows[f.ids[0]];
+        const codex = runner === 'codex';
+        const model = codex ? 'sol' : 'opus';
+        const keys = codex
+          ? ['a::one', 'b::two', 'c::three']
+          : ['a@example.com', 'b@example.com', 'c@example.com'];
+        const list = async () => ({
+          ok: true,
+          active_key: keys[0],
+          accounts: keys.map((key, index) => ({
+            key,
+            email: key,
+            status: 'ok',
+            number: index + 1,
+            windows: [{ key: '5h', pct: 25, resetsAt: null }]
+          }))
+        });
+        const accounts = accountDeps();
+        Object.assign(accounts.accountCatalog, {
+          listClaude: list,
+          listCodex: list
+        });
+        const config = {
+          B1: {
+            model,
+            effort: 'high',
+            [runner + '_account']: keys[0],
+            placement_issue: structuredClone(issue)
+          }
+        };
+        const admission = {
+          validate: async () => {
+            const shared = await resolveSharedSpec(
+              f.owner,
+              config.B1.placement_issue,
+              true,
+              f.options
+            );
+            return validateAdmission({
+              repo: f.owner,
+              base: shared.tip,
+              shared,
+              bead: { ...issue.metadata, spec_id: issue.spec_id },
+              gitRun: async () => ({ code: 0, stdout: '', stderr: '' })
+            });
+          }
+        };
+        const env = stallEnv({ ...accounts, config, admission });
+        seedQueue(env.store, ['B1']);
+        await env.scheduler.tick(WS);
+        env.runner.eventsFor('B1').emit('session_id', 'sid-original');
+        env.runner.finish('B1', {
+          success: false,
+          reason: 'turn_failed',
+          summary: 'unknown failure'
+        });
+        await flush();
+        await flush();
+        const publication = publishComparison(f);
+        config.B1.placement_issue.metadata.workflow_mode = 'fast_track';
+        seedAttempt(env.store, 'other', 'B2', { status: 'running', runner });
+        env.store.holdProviderAttempt(WS, {
+          attempt_id: 'other',
+          runner,
+          patch: { status: 'paused', cause: 'provider_outage:usage_limit' },
+          target: {
+            kind: 'usage_limit',
+            model,
+            account: keys[0],
+            detail: 'usage_limit',
+            last_error: '',
+            resets_at: null,
+            rearm_count: 0,
+            attempt_ids: []
+          }
+        });
+        env.store.setProviderLimitPolicy(WS, {
+          expected_revision: env.store.snapshot(WS).revision,
+          runner,
+          patch: { mode: 'switch', accounts: keys, preempt_pct: null }
+        });
+
+        await env.scheduler.retryNow(WS, 'B1');
+
+        expect(env.runner.spawnOrder).toEqual(['B1', 'B1']);
+        expect(env.runner.settingsFor('B1')).toMatchObject({
+          resume_session_id: 'sid-original',
+          ...(codex
+            ? { env: { CODEX_HOME: '/state/codex-homes/' + keys[1] } }
+            : { claude_account: keys[1] })
+        });
+        expect(env.runner.spawnedBead('B1').prompt).toContain('shared-spec.md');
+        env.runner.eventsFor('B1').emit('session_id', 'sid-original');
+        env.runner.finish('B1', {
+          success: false,
+          reason: 'turn_failed',
+          raw: codex
+            ? [
+                {
+                  type: 'turn.failed',
+                  error: { message: "You've hit your usage limit." }
+                }
+              ]
+            : [
+                {
+                  type: 'rate_limit_event',
+                  rate_limit_info: { status: 'rejected' }
+                }
+              ]
+        });
+        await vi.waitFor(() => expect(env.runner.spawnOrder).toHaveLength(3), {
+          timeout: 5000
+        });
+        expect(env.runner.settingsFor('B1')).toMatchObject({
+          resume_session_id: 'sid-original',
+          ...(codex
+            ? { env: { CODEX_HOME: '/state/codex-homes/' + keys[2] } }
+            : { claude_account: keys[2] })
+        });
+        const restarted = stallEnv({
+          ...accounts,
+          config,
+          admission,
+          store: env.store
+        });
+        await restarted.scheduler.consumeProviderAutoResume(WS);
+        expect(restarted.runner.spawnOrder).toEqual([]);
+        publication.record('provider');
+        expect(
+          (await resolveSharedSpec(f.owner, issue, false, f.options)).ready
+        ).toBe(true);
+      },
+      20000
+    );
+
     beforeEach(() => {
       vi.useFakeTimers({ toFake: ['setTimeout'] });
     });

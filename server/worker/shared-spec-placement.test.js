@@ -326,7 +326,7 @@ test('reconciles lost placement responses after restart and preserves withdrawal
   expect(calls).toEqual([f.owner, f.client, f.client]);
 }, 30000);
 
-test('resumes placement on the original request only after the new publication is covered', async () => {
+test('places the original selection once for stale review even across a second publication', async () => {
   const f = sharedFixture();
   const change = publishComparison(f);
   change.record('client');
@@ -373,17 +373,24 @@ test('resumes placement on the original request only after the new publication i
     { ...request, shared_action: 'preview' },
     options
   );
-  expect(preview.workspaces).toMatchObject([{ root_dir: f.client }]);
-  expect(preview.excluded).toMatchObject([
-    { id: f.ids[0], reason: 'shared_spec_changed' }
+  expect(preview.workspaces).toMatchObject([
+    { root_dir: f.owner },
+    { root_dir: f.client }
   ]);
+  expect(preview.excluded).toEqual([]);
   const submission = {
     ...request,
     request_id: preview.request_id,
     choices: [
       {
-        root_dir: f.client,
+        root_dir: f.owner,
         queue_revision: preview.workspaces[0].queue_revision,
+        targets: [f.ids[0]],
+        lane: 's1'
+      },
+      {
+        root_dir: f.client,
+        queue_revision: preview.workspaces[1].queue_revision,
         targets: [f.ids[1]],
         lane: 's1'
       }
@@ -403,10 +410,7 @@ test('resumes placement on the original request only after the new publication i
     options
   );
 
-  expect(held.workspaces[0]).toMatchObject({
-    reason: 'shared_spec_changed',
-    attempts: 0
-  });
+  expect(held.workspaces[1]).toMatchObject({ state: 'placed', attempts: 1 });
   expect(resumed.workspaces[0]).toMatchObject({ state: 'placed', attempts: 1 });
   expect(store.snapshot(f.client).serial_lanes[0].entries).toMatchObject([
     { bead_id: f.ids[1] }

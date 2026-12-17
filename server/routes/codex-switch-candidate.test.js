@@ -136,6 +136,21 @@ afterEach(() => {
 });
 
 describe('POST /api/codex/switch-candidate (UI-9y1k §4.4)', () => {
+  test('excludes the depleted workspace of the failed number even when the active login differs', async () => {
+    const handler = makeHandler({ active_key: ACCOUNT_3 });
+
+    const res = await postCandidate(handler, {
+      root_dir: ROOT,
+      provider: 'codex',
+      model: 'sol',
+      failed_account_number: 1,
+      tried: [1],
+      limit_kind: 'workspace_credits'
+    });
+
+    expect(res.body).toMatchObject({ decision: 'switch', account_number: 3 });
+  });
+
   test('answers policy_wait while the Codex policy waits', async () => {
     const handler = makeHandler({ policy: { mode: 'wait', accounts: [] } });
 

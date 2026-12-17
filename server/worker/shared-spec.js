@@ -216,21 +216,20 @@ export async function readSharedGroup(issue, options = {}) {
   const revision = plan_path ? pin.plan_sha : pin.sha;
   const latest =
     source.tip === pin.sha ? content : await readDocument(source.tip, spec_id);
-  const latest_plan = plan_path
-    ? await readDocument(source.tip, plan_path)
+  const latest_design = latest === content ? design : parseDesign(latest);
+  const latest_path = latest_design.plan?.path;
+  const latest_plan = latest_path
+    ? await readDocument(source.tip, latest_path)
     : null;
   if (latest_plan !== null) {
     const linked = planBinding(latest_plan).sha;
     requireShared(
-      latest === content
-        ? linked === pin.sha
-        : (await readDocument(linked, spec_id)) === latest,
+      (await readDocument(linked, spec_id)) === latest,
       'shared_spec_plan'
     );
   }
   const approved = impacts(design, plan);
   const pending = latest !== content || latest_plan !== plan;
-  const latest_design = pending ? parseDesign(latest) : design;
   const published = pending ? impacts(latest_design, latest_plan) : approved;
   const current = {
     revision,
@@ -241,6 +240,30 @@ export async function readSharedGroup(issue, options = {}) {
     impacts: approved
   };
   const history = new Map([[revision, current]]);
+
+  async function currentSource() {
+    const [fresh, location] = await Promise.all([
+      read(owner, ref.origin),
+      locations.repository(pin, true)
+    ]);
+    const fields = [
+      'route',
+      'shared_spec',
+      'shared_source',
+      'shared_registration',
+      'plan_path',
+      ...APPROVAL_INPUTS
+    ];
+    if (plan_path && md.plan_approval == null) {
+      fields.push('workflow_mode');
+    }
+    return (
+      fresh.id === ref.origin &&
+      fresh.spec_id === spec_id &&
+      fields.every((key) => isDeepStrictEqual(fresh.metadata[key], md[key])) &&
+      isDeepStrictEqual(location, source)
+    );
+  }
 
   /** @param {any} member */
   async function documents(member) {
@@ -285,7 +308,8 @@ export async function readSharedGroup(issue, options = {}) {
     requireShared(
       task &&
         Object.hasOwn(ledger.members, name) &&
-        !Object.hasOwn(ledger.holds || {}, name),
+        (!Object.hasOwn(ledger.holds || {}, name) ||
+          ledger.holds[name]?.reason === 'shared_spec: revision needs review'),
       'shared_spec_unregistered'
     );
     requireShared(
@@ -390,6 +414,17 @@ export async function readSharedGroup(issue, options = {}) {
   async function check(root, subject, implementation = false) {
     const chosen = reference(subject);
     const needs_comparison = changed(chosen.task);
+    const rereview =
+      (needs_comparison && !(await covered(chosen.task))) ||
+      ledger.holds?.[chosen.task]?.reason ===
+        'shared_spec: revision needs review';
+    requireShared(
+      latest_design.original === design.original,
+      'shared_spec_location'
+    );
+    const active_design = rereview ? latest_design : design;
+    /** @type {any[]} */
+    const consumed = [];
     /** @type {Map<string, any>} */
     const checked = new Map();
     /** @param {string} name
@@ -397,6 +432,15 @@ export async function readSharedGroup(issue, options = {}) {
     async function inspect(name) {
       if (checked.has(name)) {
         return checked.get(name);
+      }
+      const published_task = latest_design.tasks.get(name);
+      requireShared(published_task, 'shared_spec_task_removed');
+      if (
+        rereview &&
+        name !== chosen.task &&
+        (!design.tasks.has(name) || !Object.hasOwn(ledger.members, name))
+      ) {
+        return { ready: false, status: 'unregistered' };
       }
       const member = registration(name);
       const task = design.tasks.get(name);
@@ -411,17 +455,30 @@ export async function readSharedGroup(issue, options = {}) {
       const prior = await documents(member);
       const reviewed = prior.design.tasks.get(name);
       requireShared(reviewed && prior.impacts.get(name) === member.impact);
+      requireShared(
+        ['workspace', 'repo', 'base', 'prefix', 'foreign'].every(
+          (key) =>
+            isDeepStrictEqual(reviewed[key], task[key]) &&
+            isDeepStrictEqual(published_task[key], task[key])
+        ),
+        'shared_spec_location'
+      );
       /** @param {any} issue_row */
       function validate(issue_row) {
         const meta = issue_row.metadata;
         validateRow(name, target.root, issue_row);
-        requireShared(
+        const historical =
           (meta.plan_path ?? null) ===
-            (closed && name !== design.original
+            (name !== design.original
               ? (prior.design.plan?.path ?? null)
               : plan_path) &&
-            (meta.planned_execution ?? null) ===
-              ((closed ? reviewed : task).planned_execution ?? null),
+          (meta.planned_execution ?? null) ===
+            (reviewed.planned_execution ?? null);
+        const approved_fields =
+          (meta.plan_path ?? null) === plan_path &&
+          (meta.planned_execution ?? null) === (task.planned_execution ?? null);
+        requireShared(
+          closed ? historical : approved_fields || (rereview && historical),
           'shared_spec_plan'
         );
         requireShared(
@@ -439,17 +496,26 @@ export async function readSharedGroup(issue, options = {}) {
         requireShared((await locations.canonical(root)) === target.root);
         validate(subject);
       }
-      if (member.renew && !(implementation && chosen.task === name)) {
+      if (
+        !rereview &&
+        member.renew &&
+        !(implementation && chosen.task === name)
+      ) {
         requireShared(
           validRenewal(row.metadata, member.revision),
           'shared_spec_renew'
         );
       }
       await contained(target.work.root, member.base_sha, target.work.tip);
-      if (needs_comparison) {
-        if (name === chosen.task) {
-          requireShared(await covered(name), 'shared_spec_changed');
-        } else if (closed) {
+      let ready = true;
+      if (
+        name !== chosen.task &&
+        closed &&
+        (needs_comparison || changed(name))
+      ) {
+        if (rereview && !completedResult(row, member, task)) {
+          ready = false;
+        } else {
           requireShared(
             completedResult(row, member, task),
             'shared_spec_changed'
@@ -461,13 +527,15 @@ export async function readSharedGroup(issue, options = {}) {
           );
         }
       }
-      let ready = true;
-      if (task.needs.length) {
-        const edges = await (options.edges || readEdges)(target.root, row);
-        for (const dep of task.needs) {
+      const active = active_design.tasks.get(name);
+      if (active.needs.length) {
+        const edges = rereview
+          ? []
+          : await (options.edges || readEdges)(target.root, row);
+        for (const dep of active.needs) {
           const provider = await inspect(dep);
           requireShared(
-            hasEdge(edges, member.id, 'blocks', provider.id),
+            rereview || hasEdge(edges, member.id, 'blocks', provider.id),
             'shared_spec_edge'
           );
           if (
@@ -479,6 +547,14 @@ export async function readSharedGroup(issue, options = {}) {
           }
         }
       }
+      consumed.push([
+        name,
+        member.id,
+        member.revision,
+        member.impact,
+        row.metadata.shared_result ?? null
+      ]);
+      const review_task = rereview && name === chosen.task;
       const result = {
         id: member.id,
         root: target.root,
@@ -486,20 +562,41 @@ export async function readSharedGroup(issue, options = {}) {
         tip: target.work.tip,
         status: row.status,
         row,
-        ready,
-        scope: reviewed.scope,
+        ready: !review_task && ready,
+        ...(review_task
+          ? {
+              action: 'rereview',
+              dependencies_ready: ready,
+              review_key: digest([
+                ref.owner,
+                ref.origin,
+                chosen.task,
+                pin,
+                spec_id,
+                published.get(name),
+                consumed,
+                APPROVAL_INPUTS.map((key) => md[key] ?? null)
+              ])
+            }
+          : {}),
+        scope: active.scope,
         base_sha: member.base_sha,
         revision: member.revision,
         comparison: [member.revision, pending ? source.tip : revision],
-        spec: prior.content,
-        plan: prior.plan,
+        spec: needs_comparison && name === chosen.task ? latest : prior.content,
+        plan:
+          needs_comparison && name === chosen.task ? latest_plan : prior.plan,
         index: [...design.tasks.keys()].indexOf(name) + 1,
         group: digest([ref.owner, ref.origin, pin, spec_id, revision])
       };
       checked.set(name, result);
       return result;
     }
-    return inspect(chosen.task);
+    const result = await inspect(chosen.task);
+    if (rereview && !implementation) {
+      throw new Error('shared_spec_changed');
+    }
+    return result;
   }
   return {
     ref,
@@ -519,6 +616,7 @@ export async function readSharedGroup(issue, options = {}) {
     covered,
     registration,
     validateRow,
+    currentSource,
     check,
     locations,
     read,
@@ -537,6 +635,45 @@ export async function resolveSharedSpec(
   implementation = false,
   options = {}
 ) {
-  const group = await readSharedGroup(issue, options);
-  return group.check(root, issue, implementation);
+  let subject = issue;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const group = await readSharedGroup(subject, options);
+    let checked;
+    try {
+      checked = await group.check(root, subject, implementation);
+    } catch (error) {
+      const stale_entry =
+        issue.id === group.ref.origin &&
+        ['shared_source', 'shared_registration', ...APPROVAL_INPUTS].some(
+          (key) =>
+            !isDeepStrictEqual(
+              subject.metadata[key],
+              group.original.metadata[key]
+            )
+        );
+      if (
+        attempt ||
+        ((await group.currentSource()) &&
+          !(sharedFailure(error) === 'shared_spec_changed' && stale_entry))
+      ) {
+        throw error;
+      }
+    }
+    if (checked && (await group.currentSource())) {
+      return checked;
+    }
+    if (attempt) {
+      break;
+    }
+    subject = await group.read(root, issue.id);
+    requireShared(
+      isDeepStrictEqual(reference(subject), reference(issue)) &&
+        subject.spec_id === issue.spec_id &&
+        subject.id === issue.id &&
+        subject.metadata.shared_spec.marker ===
+          issue.metadata.shared_spec.marker,
+      'shared_spec_location'
+    );
+  }
+  throw new Error('shared_spec_unavailable');
 }

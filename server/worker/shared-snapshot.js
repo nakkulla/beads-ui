@@ -205,26 +205,29 @@ export async function sharedSnapshot(workspace, snapshot, cause = '') {
             const meta = issue.metadata;
             const blockers = view?.blocks_out.get(issue.id) || [];
             let reason = '';
+            let reviewing = false;
             if (group.changed(name)) {
               try {
-                await group.check(root, issue, true);
+                reviewing =
+                  (await group.check(root, issue, true)).action === 'rereview';
               } catch (error) {
                 reason = sharedFailure(error);
               }
             }
-            reason ||= edges.some(
-              (/** @type {string} */ id) => !blockers.includes(id)
-            )
-              ? 'shared_spec_edge'
-              : Object.hasOwn(meta, 'awaiting_user')
-                ? 'awaiting_user'
-                : Object.hasOwn(meta, 'external_wait')
-                  ? 'external_wait'
-                  : '';
+            reason ||=
+              !reviewing &&
+              edges.some((/** @type {string} */ id) => !blockers.includes(id))
+                ? 'shared_spec_edge'
+                : Object.hasOwn(meta, 'awaiting_user')
+                  ? 'awaiting_user'
+                  : Object.hasOwn(meta, 'external_wait')
+                    ? 'external_wait'
+                    : '';
             return {
               ...base,
               status: issue.status,
               accepted:
+                !reviewing &&
                 !reason &&
                 completedResult(issue, record, entry) &&
                 accepted?.[name]?.id === record.id &&

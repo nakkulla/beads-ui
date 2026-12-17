@@ -45,10 +45,11 @@ export function createAccountCatalog({
     /**
      * Read every Claude account row used for automatic outage switching.
      *
+     * @param {{fresh?:boolean}} [options]
      * @returns {Promise<{ ok: true, accounts: Account[], active_key: string|null }|{ ok: false, reason: string }>}
      */
-    async listClaude() {
-      const listed = await listClaude();
+    async listClaude({ fresh = false } = {}) {
+      const listed = await (fresh ? listClaudeFresh : listClaude)();
       if (!listed.ok) {
         return { ok: false, reason: 'claude_account_list_unavailable' };
       }

@@ -28,6 +28,7 @@ import {
 } from './routes/agy-account.js';
 import { agyUsageHandler } from './routes/agy-usage.js';
 import { autoPoolHandler } from './routes/auto-pool.js';
+import { claudeSwitchCandidateHandler } from './routes/claude-switch-candidate.js';
 import { claudeUsageHandler } from './routes/claude-usage.js';
 import { registerCodexActiveLimit } from './routes/codex-active-limit.js';
 import { codexSwitchCandidateHandler } from './routes/codex-switch-candidate.js';
@@ -303,6 +304,7 @@ export function createApp(config) {
   // Which Codex account a session continues on after an account limit
   // (UI-9y1k §4.4). POST only: a choice prepares that account's CODEX_HOME.
   app.post('/api/codex/switch-candidate', codexSwitchCandidateHandler);
+  app.post('/api/claude/switch-candidate', claudeSwitchCandidateHandler);
 
   // The auto-pool candidates dotfiles reads for an `auto` implementation unit
   // (UI-y7h1 §3.3). Read-only; the settings window edits it over WebSocket.

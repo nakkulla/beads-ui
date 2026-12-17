@@ -21,6 +21,8 @@ const TRANSIENT_REASONS = new Set([
   'gh_unavailable',
   'git_error',
   'receipt_unreachable',
+  'shared_spec_unavailable',
+  'shared_spec_changed',
   'workspace_accounts_unavailable',
   'default_exec_preset_resolution_unavailable',
   'default_exec_preset_resolution_failed',
@@ -39,6 +41,7 @@ const TRANSIENT_REASONS = new Set([
 const WAIT_REASONS = new Set([
   'provider_gate',
   'prerequisite_unmet',
+  'shared_spec_prerequisite',
   'grace_period',
   'cpu_wait',
   'serial_lane_not_head',
@@ -121,6 +124,15 @@ export function continuationRefusalClass(reason) {
  */
 export function isRetryableRefusal(refusal_class) {
   return refusal_class === 'transient' || refusal_class === 'wait';
+}
+
+/** @param {unknown} reason */
+export function recoveredSharedRefusal(reason) {
+  return (
+    typeof reason === 'string' &&
+    reason.startsWith('shared_spec_') &&
+    isRetryableRefusal(continuationRefusalClass(reason))
+  );
 }
 
 /**

@@ -222,7 +222,7 @@ async function write(root, id, key, value) {
  * @param {string} root
  * @param {any} issue
  * @param {LandingEvidence|((work:string,base:string,foreign:boolean)=>Promise<LandingEvidence>)} source
- * @param {import('./shared-spec.js').SharedInputs & {write?:typeof write}} [options] */
+ * @param {import('./shared-spec.js').SharedInputs & {write?:typeof write, onRereview?:(key:string)=>void}} [options] */
 export async function finishSharedSpec(root, issue, source, options = {}) {
   const read = options.read || readSharedIssue;
   const save = options.write || write;
@@ -267,8 +267,23 @@ export async function finishSharedSpec(root, issue, source, options = {}) {
       );
       return current;
     }
-    const current = await group.check(root, await read(root, issue.id));
+    const subject = await read(root, issue.id);
+    const current = await group.check(root, subject, !!options.onRereview);
     const member = group.registration(ref.task);
+    if (current.action === 'rereview' && options.onRereview) {
+      requireShared(
+        current.status === 'closed' && !cancelled(current.row),
+        'shared_spec_result'
+      );
+      options.onRereview(current.review_key);
+      return false;
+    }
+    if (member.renew) {
+      requireShared(
+        validRenewal(current.row.metadata, current.revision),
+        'shared_spec_renew'
+      );
+    }
     requireShared(current.ready, 'shared_spec_result');
     const evidence =
       typeof source === 'function'
@@ -336,24 +351,28 @@ export async function finishSharedSpec(root, issue, source, options = {}) {
     if (!isDeepStrictEqual(previous, result)) {
       await confirm(current.root, issue.id, 'shared_result', result);
     }
-    if (group.pending) {
-      return false;
-    }
     /** @type {Record<string,any>} */
     const results = Object.create(null);
     for (const [name, task] of design.tasks) {
       if (
         !Object.hasOwn(ledger.members, name) ||
-        Object.hasOwn(ledger.holds || {}, name)
+        (Object.hasOwn(ledger.holds || {}, name) &&
+          ledger.holds[name].reason !== 'shared_spec: revision needs review')
       ) {
         return false;
       }
       const member = ledger.members[name];
-      if (group.changed(name) && !(await group.covered(name))) {
-        return false;
-      }
       const target = await group.locations.rig(task.workspace, task.prefix);
       const row = await read(target, member.id);
+      if (group.changed(name) && !(await group.covered(name))) {
+        if (row.status === 'closed' && !cancelled(row) && options.onRereview) {
+          const review = await group.check(target, row, true);
+          if (review.action === 'rereview') {
+            options.onRereview(review.review_key);
+          }
+        }
+        return false;
+      }
       const proof = row.metadata.shared_result;
       if (
         !completedResult(row, member, task) ||
@@ -366,6 +385,10 @@ export async function finishSharedSpec(root, issue, source, options = {}) {
       await contained(checked.work, proof.landing, checked.tip);
       results[name] = { id: member.id, result: proof };
     }
+    if (group.pending) {
+      return false;
+    }
+    requireShared(await group.currentSource(), 'shared_spec_changed');
     const acceptance = { ...(ledger.acceptance || {}) };
     const records = { ...results };
     if (Object.hasOwn(acceptance, revision)) {

@@ -60,6 +60,32 @@ const TASK_FIELDS = new Set([
   'planned_execution'
 ]);
 
+/** @param {string} bead_id */
+export function sharedReviewPrompt(bead_id) {
+  return [
+    `Bead ${bead_id}의 중단된 단계에 앞서 workflow references/shared-spec.md § Stale review를 수행하라.`,
+    '등록된 원본과 최신 발행 스펙·계획·선행 결과를 다시 읽고 일반 스펙과 같은 자체 리뷰 및 원본 소유자의 기록 절차를 따른다.',
+    '유효한 ADR 또는 승인된 설계와 실제로 충돌할 때만 방향을 묻는다. 이미 완료된 작업과 유효한 검사 결과를 보존하고 최신 판본의 재검토 결과를 확인한 뒤 진행하라.'
+  ].join('\n');
+}
+
+/** @param {any} queue
+ * @param {any} attempt */
+export function sharedAcceptanceBound(queue, attempt) {
+  return (
+    attempt?.shared_acceptance === true &&
+    !!attempt.shared_review_key &&
+    !!attempt.head_sha &&
+    SHA.test(attempt.head_sha) &&
+    queue.pr_wait.some(
+      (/** @type {any} */ row) =>
+        row.bead_id === attempt.bead_id &&
+        row.cleanup_cursor === 'parent_close' &&
+        row.merge_sha === attempt.head_sha
+    )
+  );
+}
+
 /** @param {any} metadata */
 export function sharedMarked(metadata) {
   return (

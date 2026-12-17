@@ -100,13 +100,13 @@ export async function sharedPlacement(root, request, options = {}) {
     const group = await readSharedGroup(issue, options);
     const { ref, revision, design, ledger, locations } = group;
     requireShared(
-      revision === shared_spec_revision &&
+      (!preview || revision === shared_spec_revision) &&
         ledger.members[ref.task]?.id === bead_id &&
         (await locations.canonical(root)) ===
           (await locations.local(design.tasks.get(ref.task).workspace)),
       'shared_spec_changed'
     );
-    const binding = digest([
+    const original_binding = digest([
       root,
       bead_id,
       ref,
@@ -119,10 +119,22 @@ export async function sharedPlacement(root, request, options = {}) {
         ledger.members[name]?.revision
       ])
     ]);
+    const identity = digest([
+      root,
+      bead_id,
+      ref,
+      group.spec_id,
+      group.source.root,
+      group.pin.workspace,
+      group.pin.repo,
+      group.pin.base,
+      design.original
+    ]);
     /** @type {any} */
     const record = preview
       ? {
-          binding,
+          binding: original_binding,
+          identity,
           request_id: token,
           revision,
           choices: null,
@@ -131,9 +143,14 @@ export async function sharedPlacement(root, request, options = {}) {
         }
       : log.load();
     requireShared(
-      record.binding === binding && record.request_id === token,
+      ((record.binding === original_binding &&
+        record.revision === shared_spec_revision) ||
+        (record.identity === identity &&
+          [record.revision, revision].includes(shared_spec_revision))) &&
+        record.request_id === token,
       'shared_spec_changed'
     );
+    const binding = record.binding;
     /** @type {Map<string,any>} */
     const batches = new Map();
     /** @type {Map<string,string>} */
@@ -213,6 +230,13 @@ export async function sharedPlacement(root, request, options = {}) {
         batch.targets.push({
           id,
           name,
+          destination: digest([
+            task.workspace,
+            task.prefix,
+            task.repo,
+            task.base,
+            task.foreign ?? null
+          ]),
           revision: member.revision,
           needs: task.needs.map(
             (/** @type {string} */ dep) => ledger.members[dep].id
@@ -367,13 +391,27 @@ export async function sharedPlacement(root, request, options = {}) {
         ) {
           continue;
         }
+        const refreshed = current?.targets.filter((/** @type {any} */ item) =>
+          ids.includes(item.id)
+        );
         if (
           !current ||
-          !isDeepStrictEqual(
-            current.targets.filter((/** @type {any} */ item) =>
-              ids.includes(item.id)
-            ),
-            targets
+          !refreshed ||
+          refreshed.length !== targets.length ||
+          !targets.every(
+            (/** @type {any} */ target, /** @type {number} */ i) => {
+              const item = refreshed[i];
+              if (!target.destination) {
+                return isDeepStrictEqual(
+                  { ...target, destination: item.destination },
+                  item
+                );
+              }
+              return isDeepStrictEqual(
+                { ...target, revision: item.revision, needs: item.needs },
+                item
+              );
+            }
           ) ||
           !store.placementRevisionMatches(workspace, batch.queue_revision) ||
           !current.lanes.includes(lane)
@@ -407,7 +445,7 @@ export async function sharedPlacement(root, request, options = {}) {
           ),
           shared_request: {
             version: SHARED_SPEC_VERSION,
-            revision: targets[0].revision
+            revision: refreshed[0].revision
           },
           shared_selection: {
             group: digest([
@@ -417,7 +455,7 @@ export async function sharedPlacement(root, request, options = {}) {
               group.spec_id,
               revision
             ]),
-            targets
+            targets: refreshed
           },
           matches_preview: (q) =>
             ids.every((/** @type {string} */ id) => !occupied(q, id))

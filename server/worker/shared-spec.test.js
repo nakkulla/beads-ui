@@ -169,7 +169,7 @@ test('projects the native member and its dependency on both workspace cards', as
   }
 });
 
-test('shows only the compared task as current across both cards after a plan rebind', async () => {
+test('keeps an uncompared task available for self-review without granting group acceptance', async () => {
   const fixture = nativeFixture();
   const { f, owner, client } = fixture;
   const change = publishComparison(f);
@@ -179,7 +179,7 @@ test('shows only the compared task as current across both cards after a plan reb
 
   for (const row of [owner, client]) {
     expect(row.shared_group.members).toMatchObject([
-      { id: owner.id, reason: 'shared_spec_changed' },
+      { id: owner.id, reason: '', accepted: false },
       { id: client.id, reason: '', revision: f.revision }
     ]);
   }
@@ -197,7 +197,7 @@ test('checks every edit, provider and approval even when a later commit keeps th
   expect(await resume()).toMatchObject({
     ready: true,
     revision: f.revision,
-    spec: f.spec
+    spec: change.spec
   });
   for (const changes of [
     record.changes.slice(1),
@@ -205,7 +205,7 @@ test('checks every edit, provider and approval even when a later commit keeps th
     [{ ...record.changes[0], sha256: '0'.repeat(64) }, record.changes[1]]
   ]) {
     change.ledger.comparisons = [{ ...record, changes }];
-    await expect(resume()).rejects.toThrow('shared_spec_changed');
+    expect(await resume()).toMatchObject({ action: 'rereview', ready: false });
   }
   for (const patch of [
     { verdict: 'affected' },
@@ -217,12 +217,60 @@ test('checks every edit, provider and approval even when a later commit keeps th
     const copy = structuredClone(record);
     Object.assign(copy.changes[1].judgment, patch);
     change.ledger.comparisons = [copy];
-    await expect(resume()).rejects.toThrow('shared_spec_changed');
+    expect(await resume()).toMatchObject({ action: 'rereview', ready: false });
   }
   change.ledger.comparisons = [record];
   owner.metadata.workflow_mode = 'fast_track';
-  await expect(resume()).rejects.toThrow('shared_spec_changed');
+  expect((await resume()).ready).toBe(true);
 }, 30000);
+
+test('reads a restored execution mode without invalidating the original approval', async () => {
+  const f = sharedFixture(true);
+  const row = f.rows[f.ids[0]];
+  const entry = structuredClone(row);
+  entry.metadata.workflow_mode = 'fast_track';
+  const group = await readSharedGroup(entry, f.options);
+
+  const checked = await group.check(f.owner, entry, true);
+
+  expect(checked.ready).toBe(true);
+});
+
+test('blocks a substituted target even for stale self-review', async () => {
+  const f = sharedFixture();
+  publish(
+    f.source,
+    f.spec.replace('example.invalid/a.git', 'example.invalid/other.git'),
+    f.sha
+  );
+
+  const review = resolveSharedSpec(f.owner, f.rows[f.ids[0]], true, f.options);
+
+  await expect(review).rejects.toThrow('shared_spec_location');
+});
+
+test('recollects the published source when the branch advances during the member check', async () => {
+  const f = sharedFixture();
+  let reads = 0;
+  const options = {
+    ...f.options,
+    read: async (/** @type {string} */ root, /** @type {string} */ id) => {
+      if (++reads === 2) {
+        publishComparison(f);
+      }
+      return f.options.read(root, id);
+    }
+  };
+
+  const result = await resolveSharedSpec(
+    f.owner,
+    f.rows[f.ids[0]],
+    true,
+    options
+  );
+
+  expect(result).toMatchObject({ action: 'rereview', ready: false });
+});
 
 test('requires a completed registered provider even with a valid consumer comparison', async () => {
   const f = sharedFixture();

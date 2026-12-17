@@ -1197,11 +1197,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       if (sharedMarked(snap.placement_issue?.metadata)) {
         try {
           const checked = await sharedCommands(() =>
-            resolveSharedSpec(
-              workspace_root,
-              snap.placement_issue,
-              resume_options.check_queued_authoring !== false
-            )
+            resolveSharedSpec(workspace_root, snap.placement_issue, true)
           );
           const {
             group,
@@ -1220,6 +1216,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             revision
           ).difficulty_input;
           shared = {
+            ...(checked.action === 'rereview'
+              ? {
+                  review_key: checked.review_key,
+                  dependencies_ready: checked.dependencies_ready
+                }
+              : {}),
             group,
             index,
             revision,
@@ -1953,6 +1955,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       // the scheduler because the verdict, not the launcher, owns the question.
       guardHook: { readPushLog },
       kick: () => kickWorkerMergeQueue(workspace_root),
+      onSharedReview: async (bead_id) => {
+        await completionActionDriver?.onSharedReview(bead_id);
+      },
+      resumeAcceptance: async (bead_id) => {
+        await prActions?.resumeMigratedClosure(bead_id);
+      },
       notifyChanged: (/** @type {string} */ ws_key) => emitQueueChanged(ws_key)
     });
 
@@ -2371,6 +2379,10 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // use, so a click can never act on a different view of the world than the
   // badges it followed.
   prActions = createPrActions({
+    reviewSharedCompletion: (bead_id, landing, key) =>
+      reviewSession
+        ? reviewSession.startAcceptance(bead_id, landing, key)
+        : Promise.resolve({ ok: false, reason: 'no_attachment' }),
     workspace: keyFor(workspace_root),
     repo,
     store: runtime.queueStore,
@@ -2576,6 +2588,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       // The queue's once-per-head dispatch of the review lineage the
       // `[리뷰 후 머지]` click otherwise has to start by hand (§4 6번).
       reviewSession: {
+        startShared: (
+          /** @type {Parameters<ReturnType<typeof createReviewSession>['startShared']>[0]} */ input
+        ) =>
+          reviewSession
+            ? reviewSession.startShared(input)
+            : Promise.resolve({ ok: false, reason: 'no_attachment' }),
         startAuto: (
           /** @type {{ bead_id: string, head_sha: string, head_ref: string|null, reason: string }} */ input
         ) =>
@@ -2851,6 +2869,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
                   const { scheduleListRefresh } =
                     await import('../ws/refresh.js');
                   scheduleListRefresh('shared-peer', key);
+                  await scheduler.rescanWaiting(key);
                   await mergeQueue.kick();
                 })
                 .catch((error) =>
