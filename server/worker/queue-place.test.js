@@ -238,6 +238,74 @@ test('resumes a pending middle seat after restart using the original automatic s
   ]);
 });
 
+test('joins identical automatic follow-ups that enter admission together', async () => {
+  const request = { ...parentAndRequest(), auto_position: true };
+  const check = vi.fn(async () => ({ ok: true, issue: followupIssue() }));
+  __setUnattachedAdmissionCheckForTest(check);
+
+  const [first, duplicate] = await Promise.all([
+    placeBeadInQueue(WS, request, true),
+    placeBeadInQueue(WS, { ...request }, true)
+  ]);
+
+  expect(first.applied).toBe(true);
+  expect(duplicate).toMatchObject({
+    applied: true,
+    conflict: false,
+    lane: 's1',
+    index: 0,
+    positions: [
+      { bead_id: request.bead_id, lane: 's1', index: 0, source: 'reused' }
+    ],
+    queue: { revision: request.expected_revision + 2 }
+  });
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(snapshot().serial_lanes[0].entries).toHaveLength(1);
+});
+
+test('shares the pending outcome when a simultaneous automatic follow-up loses its final read', async () => {
+  const request = { ...parentAndRequest(), auto_position: true };
+  const issue = followupIssue();
+  const check = vi
+    .fn()
+    .mockResolvedValueOnce({ ok: true, issue })
+    .mockResolvedValueOnce({ ok: true, issue })
+    .mockResolvedValueOnce({ ok: false, reason: 'bd_snapshot_failed' })
+    .mockResolvedValue({ ok: true, issue });
+  __setUnattachedAdmissionCheckForTest(check);
+
+  const [first, duplicate] = await Promise.all([
+    placeBeadInQueue(WS, request, true),
+    placeBeadInQueue(WS, { ...request }, true)
+  ]);
+
+  expect(duplicate).toEqual(first);
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(snapshot().followup_requests[request.bead_id].state).toBe('pending');
+  expect(snapshot().serial_lanes[0].entries).toEqual([]);
+});
+
+test('keeps a different directive separate during automatic follow-up admission', async () => {
+  const request = { ...parentAndRequest(), auto_position: true };
+  admitFollowup();
+
+  const [first, other] = await Promise.all(
+    ['child:1', 'child:2'].map((ref) =>
+      placeBeadInQueue(
+        WS,
+        { ...request, request_origin: { source: 'hermes_directive', ref } },
+        true
+      )
+    )
+  );
+
+  expect(first.applied).toBe(true);
+  expect(other).toMatchObject({ applied: false, conflict: true });
+  expect(snapshot().request_origins[request.bead_id]).toMatchObject({
+    ref: 'child:1'
+  });
+});
+
 test('adopts a lost response when the parent retries alongside the scheduler', async () => {
   const input = await interruptedRequest();
   admitFollowup();
