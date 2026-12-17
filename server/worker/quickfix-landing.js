@@ -62,7 +62,7 @@ const log = debug('worker:quickfix-landing');
 
 // Consumed verbatim from dotfiles `workflow-state.yaml no_change_close`
 // (`close_reason.regex`, `lines: single_line_only`); not redefined here.
-const NO_CHANGE_CLOSE_REASON_RE = /^(?:refuted|no-delta): \S/;
+export const NO_CHANGE_CLOSE_REASON_RE = /^(?:refuted|no-delta): \S/;
 
 /**
  * The durable cursors bound to the head they recorded (UI-1eag §3.1): a

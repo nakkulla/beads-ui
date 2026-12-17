@@ -1,8 +1,8 @@
 {
   "source_repo": "dotfiles",
   "source_path": "docs/contracts/common-settings.json",
-  "source_commit": "4787dc823ca9af699105c8875c8e1a2d9d849bb7",
-  "source_blob_sha": "15039fac23ebb511f7c516b7d4e3f0c6ccfa1f0e",
-  "sha256": "104144dc7b3312e1bc02cab636dbd82295bef01dd7329afbca693826d4fad877",
-  "bytes": 9794
+  "source_commit": "3c9c41bc61ad37c60a07ce5c476a59e640766452",
+  "source_blob_sha": "a1c5b27e78222d30da41e1074b36bad768b3f4e0",
+  "sha256": "e6bba42a933de7f41f7a49ff7e169e17ef1a7635d8ac01b7d9c76ccd66169907",
+  "bytes": 11079
 }

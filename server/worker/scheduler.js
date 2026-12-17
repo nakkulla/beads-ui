@@ -266,6 +266,12 @@ import {
   resolutionStatus,
   resolverHistory
 } from './pr-resolution.js';
+import {
+  hasDeferReason,
+  prerequisiteBlock,
+  registerPrerequisite,
+  verifyPrerequisites
+} from './prerequisite-handoff.js';
 import { inspectProcess, processGroupAlive } from './process-controller.js';
 import { NO_PROGRESS_RELEASE_SUFFIX } from './provider-health.js';
 import { isAgyReviewTarget, providerTargetScope } from './provider-holds.js';
@@ -322,7 +328,7 @@ import {
   landingDeployFailure,
   repoOperationIdOf
 } from './resolve-session.js';
-import { RESULT_DEFER_TEXT } from './result-record.js';
+import { RESULT_DEFER_TEXT, validPrerequisite } from './result-record.js';
 import { foreignReviewPromptSection } from './review-session.js';
 import { agyReviewOuterRoot } from './runner/agy-review-source.js';
 import { claudeTaskNotification } from './runner/claude-task-notification.js';
@@ -1163,6 +1169,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   comment?: (bead_id: string, text: string) => Promise<unknown>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
  *   findIssue?: (bead_id: string) => Promise<Record<string, any>|null>,
+ *   listDeps?: (id:string)=>Promise<Record<string,any>[]>,
  *   addDep?: (from_id: string, to_id: string, type: string) => Promise<void>,
  *   readyBeadIds?: () => Promise<Set<string>>
  * }} bd
@@ -5766,7 +5773,9 @@ export function createScheduler(deps) {
    */
   function isPrerequisiteWaitAttempt(attempt) {
     return (
-      attempt?.status === 'waiting' && attempt.cause === 'prerequisite_unmet'
+      attempt?.status === 'waiting' &&
+      (attempt.cause === 'prerequisite_unmet' ||
+        attempt.cause_detail?.prerequisite_ready === true)
     );
   }
 
@@ -7329,6 +7338,9 @@ export function createScheduler(deps) {
           expected_revision:
             expected_revision ?? deps.store.snapshot(workspace).revision,
           attempt,
+          ...(attempt.prerequisite_requests?.length
+            ? { reserve_prerequisites_at: now() }
+            : {}),
           ...(queued_repair ? { queued_repair } : {}),
           failure_resume_source
         }).ok === true
@@ -9425,6 +9437,9 @@ export function createScheduler(deps) {
           cause: classification.cause,
           cause_detail: {
             summary: classification.summary,
+            ...(classification.cause === 'prerequisite_unmet'
+              ? { verify_blockers: true }
+              : {}),
             blockers,
             bead_status: options.bead_status ?? null,
             ...(classification.cause === 'external_job' ? cause_detail : {}),
@@ -11545,30 +11560,6 @@ export function createScheduler(deps) {
    */
 
   /**
-   * Whether a bead's `defer` field holds anything at all (waiting-tier spec
-   * §4.2 condition 4). A missing field reads as EMPTY — the contract's own
-   * rule — while any present, non-empty value is a non-dependency reason this
-   * bead is out of the queue, which the wait must not claim as its own.
-   *
-   * @param {unknown} value
-   */
-  function hasDeferReason(value) {
-    if (value === null || value === undefined) {
-      return false;
-    }
-    if (typeof value === 'string') {
-      return value.trim().length > 0;
-    }
-    if (Array.isArray(value)) {
-      return value.length > 0;
-    }
-    if (typeof value === 'object') {
-      return Object.keys(value).length > 0;
-    }
-    return true;
-  }
-
-  /**
    * Whether this attempt left no push record at all (§4.2 condition 1).
    *
    * An UNREADABLE record answers the same "no push" the missing one does: the
@@ -11822,6 +11813,24 @@ export function createScheduler(deps) {
     if (verdict.success !== true || !pushRecordAbsent(workspace, attempt_id)) {
       return null;
     }
+    return observePrerequisiteWait(workspace, attempt_id, bead_id);
+  }
+
+  /**
+   * Both paths require the same released claim and outgoing blockers. Only a
+   * handoff may also observe the race where all targets closed.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {string} bead_id
+   * @param {{id:string}[]} [requested]
+   */
+  async function observePrerequisiteWait(
+    workspace,
+    attempt_id,
+    bead_id,
+    requested
+  ) {
     /** @type {string|null} */
     let bead_status;
     try {
@@ -11830,7 +11839,11 @@ export function createScheduler(deps) {
       log('prerequisite wait status read failed for %s: %o', bead_id, err);
       return null;
     }
-    if (bead_status === 'resolved' || bead_status === 'closed') {
+    if (
+      bead_status === 'resolved' ||
+      bead_status === 'closed' ||
+      (requested && bead_status !== 'open')
+    ) {
       return null;
     }
     if (typeof deps.bd.readIssue !== 'function') {
@@ -11840,7 +11853,9 @@ export function createScheduler(deps) {
       return null;
     }
 
-    await releaseBeadClaim(bead_id, { workspace, attempt_id });
+    if (!requested) {
+      await releaseBeadClaim(bead_id, { workspace, attempt_id });
+    }
     /** @type {BeadSnapshot} */
     let snap;
     try {
@@ -11849,7 +11864,7 @@ export function createScheduler(deps) {
       log('prerequisite wait ready read failed for %s: %o', bead_id, err);
       return null;
     }
-    if (snap.ready !== false) {
+    if (!requested && snap.ready !== false) {
       return null;
     }
 
@@ -11862,10 +11877,26 @@ export function createScheduler(deps) {
       return null;
     }
     const blockers = await unresolvedBlockersOf(workspace, issue);
-    if (blockers === null || blockers.length === 0) {
+    if (blockers === null || (!requested && blockers.length === 0)) {
       return null;
     }
-
+    if (
+      requested &&
+      (issue.id !== bead_id ||
+        issue.status !== 'open' ||
+        issue.metadata?.awaiting_user != null ||
+        snap.ready !== (blockers.length === 0) ||
+        (snap.ready && snap.blocked) ||
+        requested.some(
+          ({ id }) =>
+            !issue.dependencies.some(
+              (/** @type {any} */ edge) =>
+                edge.id === id && edge.dependency_type === 'blocks'
+            )
+        ))
+    ) {
+      return null;
+    }
     if (hasDeferReason(issue.defer) || snap.status !== 'open') {
       return null;
     }
@@ -15175,6 +15206,282 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {import('./queue-store.js').ConversationState} conversation
+   */
+  function hasPrerequisite(conversation) {
+    const handoff = conversation.handoff;
+    return (
+      !!handoff &&
+      (Object.hasOwn(handoff, 'prerequisite') ||
+        !!handoff.registrations ||
+        Object.values(conversation.confirmed_results ?? {}).some(
+          (record) => record?.prerequisite !== undefined
+        ))
+    );
+  }
+
+  /**
+   * @typedef {import('./queue-store.js').InteractiveSession & {conversation:import('./queue-store.js').ConversationState}} Inquiry
+   */
+  /**
+   * @param {string} workspace
+   * @param {string} key
+   * @param {Inquiry} record
+   * @param {Attempt} attempt
+   */
+  async function settlePrerequisiteHandoff(workspace, key, record, attempt) {
+    const { bead_id, launched_at } = record;
+    const { attempt_id } = attempt;
+    const conversation = record.conversation;
+    const handoff = conversation.handoff;
+    const request = handoff?.prerequisite;
+    const identity = conversation.processed_result_identity;
+    if (!handoff) {
+      return false;
+    }
+    const current = () => {
+      const q = deps.store.snapshot(workspace);
+      const session = q.interactive_sessions[key];
+      const latest = latestImplementationAttempt(q, bead_id);
+      return (
+        isOpenConversation(session) &&
+        session.attempt_id === attempt_id &&
+        session.launched_at === launched_at &&
+        session.conversation.processed_result_identity === identity &&
+        latest?.attempt_id === attempt_id &&
+        latest.status === attempt.status &&
+        !isWithdrawnAttempt(latest) &&
+        !latest.dismissed_at &&
+        !latest.parked_resumed_at &&
+        !claimed.has(bead_id) &&
+        !!waitingEntryOf(q, bead_id) &&
+        !discardActive(q, { bead_id, attempt_id }) &&
+        !deps.store.humanWaitBlocked?.(workspace, bead_id) &&
+        !hubWindowPending(latest) &&
+        !liveSessionLaneWindow(workspace, bead_id) &&
+        !failureHandoffTarget(q, bead_id) &&
+        !['waiting', 'rerunning'].includes(q.fix_waits[bead_id]?.state || '')
+      );
+    };
+    /** @param {Partial<import('./queue-store.js').ConversationHandoff>} change */
+    const save = (change) =>
+      patchInteractiveRecord(workspace, key, record, {
+        conversation: {
+          ...record.conversation,
+          handoff: { ...handoff, ...record.conversation.handoff, ...change }
+        }
+      });
+    /** @param {string} reason */
+    const hold = (reason) => {
+      if (
+        record.conversation.handoff?.prerequisite_error !== reason &&
+        save({ prerequisite_error: reason })
+      ) {
+        appendTimeline({
+          bead_id,
+          attempt_id,
+          kind: 'interactive_session',
+          seq: `inquiry:${launched_at}:prerequisite:${reason}`,
+          summary: `선행 인계 보류 · ${reason}`
+        });
+      }
+      return false;
+    };
+    const match = Object.entries(conversation.confirmed_results ?? {}).find(
+      ([, result]) =>
+        result?.kind === 'handoff' &&
+        result.display === handoff.line &&
+        isDeepStrictEqual(result.prerequisite, request)
+    );
+    if (
+      record.kind !== 'inquiry' ||
+      attempt.bead_id !== bead_id ||
+      !isImplementationSource(attempt) ||
+      conversation.result_record_version !== 1 ||
+      conversation.result_record_row !== bead_id ||
+      conversation.prerequisite_handoff !== true ||
+      handoff.source !== 'result_line' ||
+      !identity ||
+      !match ||
+      !validPrerequisite(request, bead_id)
+    ) {
+      return hold('인계 기록 불일치');
+    }
+    const [binding, confirmation] = match;
+    const previous = attempt.prerequisite_requests ?? [];
+    if (
+      !Array.isArray(previous) ||
+      previous.some(
+        (item) => !item || !validPrerequisite(item.prerequisite, bead_id)
+      )
+    ) {
+      return hold('이전 인계 기록 불일치');
+    }
+    if (isPrerequisiteWaitAttempt(attempt)) {
+      return previous.some(
+        (item) =>
+          item.identity === identity &&
+          item.attempt_id === attempt_id &&
+          item.launched_at === launched_at &&
+          isDeepStrictEqual(item.prerequisite, request)
+      );
+    }
+    if (previous.some((item) => item.identity === identity)) {
+      return hold('이미 처리한 인계');
+    }
+    const eligible = async () => {
+      const issue = await deps.bd.readIssue?.(bead_id);
+      if (
+        !issue ||
+        issue.id !== bead_id ||
+        (issue.status !== 'open' &&
+          !(
+            issue.status === 'in_progress' && attempt.worker_claim === 'written'
+          )) ||
+        hasDeferReason(issue.defer) ||
+        issue.metadata?.awaiting_user != null ||
+        issue.metadata?.pr_url ||
+        attempt.pr_url ||
+        attempt.merge_sha ||
+        attempt.base_drift?.pushed?.length ||
+        (await deps.bd.readMetadata(bead_id, 'awaiting_user')) !== null
+      ) {
+        return false;
+      }
+      const push = guardHook.readPushLog?.({
+        workspace,
+        attempt_id,
+        strict: true
+      });
+      if (
+        !push ||
+        (push.ok ? push.entries.length !== 0 : push.reason !== 'absent') ||
+        !current()
+      ) {
+        return false;
+      }
+      if (issue.status === 'in_progress') {
+        if (
+          deps.store.snapshot(workspace).attempts[attempt_id]?.worker_claim !==
+          'written'
+        ) {
+          return false;
+        }
+        await releaseBeadClaim(bead_id, { workspace, attempt_id });
+        return (await deps.bd.readStatus(bead_id)) === 'open' && current();
+      }
+      return true;
+    };
+    try {
+      const [session, turn, row] = JSON.parse(binding);
+
+      if (
+        !session ||
+        session !== record.session_id ||
+        !turn ||
+        row !== bead_id ||
+        !confirmation.event_id ||
+        !current() ||
+        !(await eligible())
+      ) {
+        return hold('원 작업·승인·배치 확인 필요');
+      }
+      const snap = await deps.bd.snapshotBead(bead_id);
+      if (
+        snap.repo !== attempt.repo ||
+        snap.status !== 'open' ||
+        Object.hasOwn(snap, 'awaiting_user') ||
+        execLaneOfSnapshot(snap) === 'session' ||
+        !(await checkAdmission(snap, attempt.base_oid ?? undefined)).ok
+      ) {
+        return hold('원 작업 실행 자격 미확인');
+      }
+      /** @type {string[]} */
+      const pending = [];
+      for (const { id } of request.items) {
+        const registrations = record.conversation.handoff?.registrations ?? {};
+        const ok = await registerPrerequisite(
+          deps.bd,
+          workspace,
+          bead_id,
+          id,
+          registrations[id],
+          (value) =>
+            current() &&
+            (isDeepStrictEqual(value, registrations[id]) ||
+              save({ registrations: { ...registrations, [id]: value } })),
+          eligible
+        );
+        if (!ok) {
+          pending.push(
+            `${id} · ${record.conversation.handoff?.registrations?.[id]?.reason ?? '등록 미확인'}`
+          );
+        }
+      }
+      if (pending.length) {
+        return hold(pending.join(', '));
+      }
+      const proven = await observePrerequisiteWait(
+        workspace,
+        attempt_id,
+        bead_id,
+        request.items
+      );
+      if (!proven) {
+        return hold('대기 근거 미확인');
+      }
+      const head_oid = await prerequisiteWaitHeadOid(workspace, attempt_id);
+      if (!(await eligible())) {
+        return hold('원 작업 상태 변경');
+      }
+      const ready = proven.blockers.length === 0;
+      const saved = deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          status: 'waiting',
+          cause: ready ? null : 'prerequisite_unmet',
+          ...(head_oid ? { head_oid } : {}),
+          awaiting_user_present: false,
+          prerequisite_requests: [
+            ...previous,
+            {
+              identity,
+              binding,
+              attempt_id,
+              launched_at,
+              line: handoff.line,
+              prerequisite: request
+            }
+          ],
+          cause_detail: {
+            original_cause: attempt.cause,
+            original_detail: attempt.cause_detail,
+            prerequisite_identity: identity,
+            blockers: proven.blockers,
+            ...(ready ? { prerequisite_ready: true } : {}),
+            summary: ready ? '선행 완료 조건 확인' : '선행 대기'
+          }
+        }
+      });
+      if (!saved.ok) {
+        return false;
+      }
+      appendTimeline({
+        bead_id,
+        attempt_id,
+        kind: 'interactive_session',
+        seq: `inquiry:${launched_at}:prerequisite`,
+        summary: `선행 인계 · ${request.items.map((item) => item.id).join(', ')}`
+      });
+      notifyChanged(workspace);
+      return true;
+    } catch (error) {
+      log('prerequisite handoff failed for %s: %o', bead_id, error);
+      return hold('선행 인계 조회 실패');
+    }
+  }
+
+  /**
    * Continue a conversation handoff once its window is confirmed gone (UI-nuwy
    * §3.4). The single continuing path: a park whose key was already cleared in
    * the conversation takes the existing clear-transition redispatch once;
@@ -15186,7 +15493,7 @@ export function createScheduler(deps) {
    * own settlement owns every later failure.
    *
    * @param {string} workspace
-   * @param {{ bead_id: string, attempt_id: string|null, launched_at: number, line: string, source: 'result_line'|'button' }} input
+   * @param {{ bead_id: string, attempt_id: string|null, launched_at: number, line: string, source: 'result_line'|'button', reservation?:{key:string,record:Inquiry} }} input
    * @returns {Promise<{ done: boolean, ok: boolean, reason: string|null }>}
    */
   async function continueConversationHandoff(workspace, input) {
@@ -15231,6 +15538,18 @@ export function createScheduler(deps) {
         // A person's own pause (UI-6kj0 §3.4) follows the same one-shot
         // rule: `spent()` above already refused a pause a child carries.
         isUserPausedAttempt(attempt));
+    if (input.reservation) {
+      if (!resumable && !isPrerequisiteWaitAttempt(attempt)) {
+        return { done: false, ok: false, reason: 'not_resumable' };
+      }
+      const ok = await settlePrerequisiteHandoff(
+        workspace,
+        input.reservation.key,
+        input.reservation.record,
+        attempt
+      );
+      return { done: ok, ok, reason: ok ? null : 'prerequisite_pending' };
+    }
     if (!resumable) {
       return refuse('not_resumable');
     }
@@ -21998,6 +22317,9 @@ export function createScheduler(deps) {
     async function finishConversation(key, record) {
       const conversation = record.conversation;
       if (record.kind === 'resolve' || record.kind === 'external_resume') {
+        if (hasPrerequisite(conversation)) {
+          return;
+        }
         if (conversation.handoff) {
           // A landing deploy failure that met this reservation is announced
           // once the record is gone (UI-1fss §4.1).
@@ -22047,6 +22369,9 @@ export function createScheduler(deps) {
           attempt_id: record.attempt_id,
           launched_at: record.launched_at,
           line: conversation.handoff.line,
+          ...(hasPrerequisite(conversation)
+            ? { reservation: { key, record } }
+            : {}),
           // `auto_proceed` is a failure conversation's only (UI-19sj).
           source:
             conversation.handoff.source === 'button' ? 'button' : 'result_line'
@@ -22055,6 +22380,9 @@ export function createScheduler(deps) {
           return;
         }
         ended(key, record, 'handoff');
+        if (hasPrerequisite(conversation) && outcome.ok) {
+          await tick(workspace);
+        }
         return;
       }
       const kind = conversation.result?.kind;
@@ -22080,6 +22408,23 @@ export function createScheduler(deps) {
         record,
         record.state === 'exiting' ? 'exit_sent' : 'pane_gone'
       );
+    }
+    /**
+     * @param {string} key
+     * @param {Inquiry} record
+     */
+    async function settleBeforeClose(key, record) {
+      const result = await continueConversationHandoff(workspace, {
+        bead_id: record.bead_id,
+        attempt_id: record.attempt_id,
+        launched_at: record.launched_at,
+        line: record.conversation.handoff?.line ?? '',
+        source: 'result_line',
+        reservation: { key, record }
+      });
+      if (result.ok && isCurrent(key, record) && record.state === 'live') {
+        await closeConversationWindow(workspace, key, record);
+      }
     }
     /**
      * Whether a verify-hold conversation's `수정 대기 · <ID>` names a link of
@@ -22178,14 +22523,19 @@ export function createScheduler(deps) {
      * `open` or could not be read — is only marked processed.
      *
      * @param {string} key
-     * @param {import('./queue-store.js').InteractiveSession & { conversation: import('./queue-store.js').ConversationState }} record
+     * @param {Inquiry} record
+     * @param {boolean} [gone]
      */
-    async function processConversationMessage(key, record) {
+    async function processConversationMessage(key, record, gone = false) {
       const conversation = record.conversation;
       // The record is an open conversation already: `holdsTakeover` minus
       // that part, written out so the record type is not narrowed away.
       const reopenable =
         !conversation.handoff && conversation.result?.kind === 'takeover';
+      if (hasPrerequisite(conversation)) {
+        await settleBeforeClose(key, record);
+        return;
+      }
       if ((conversation.handoff || conversation.result) && !reopenable) {
         // A window that did not take the close is asked again.
         if (
@@ -22454,6 +22804,9 @@ export function createScheduler(deps) {
         next.handoff = {
           line: parsed.line,
           source: 'result_line',
+          ...(outcome?.status === 'confirmed' && outcome.prerequisite
+            ? { prerequisite: outcome.prerequisite, registrations: {} }
+            : {}),
           message_at,
           reserved_at: at,
           // A failure handoff fixes the row it will act on NOW (UI-18a5 §3.4
@@ -22489,6 +22842,12 @@ export function createScheduler(deps) {
         });
       }
       if (parsed?.kind === 'handoff') {
+        if (hasPrerequisite(next)) {
+          if (!gone) {
+            await settleBeforeClose(key, record);
+          }
+          return;
+        }
         await closeConversationWindow(workspace, key, record);
       } else if (parsed?.kind === 'hold' || parsed?.kind === 'fix_wait') {
         if (record.kind === 'inquiry') {
@@ -23013,6 +23372,10 @@ export function createScheduler(deps) {
                 result_context: {
                   session: session_id,
                   row: record.conversation.result_record_row,
+                  ...(record.kind === 'inquiry' &&
+                  record.conversation.prerequisite_handoff === true
+                    ? { prerequisite_handoff: true }
+                    : {}),
                   confirmed: record.conversation.confirmed_results ?? {}
                 }
               }
@@ -23255,6 +23618,20 @@ export function createScheduler(deps) {
           deps.store.snapshot(workspace).interactive_sessions[key]
         );
         if (isOpenConversation(record)) {
+          // A restart can land between persisting the final turn and reserving it.
+          const outcome = record.last_message?.result_evidence?.outcome;
+          if (
+            record.kind === 'inquiry' &&
+            record.conversation.prerequisite_handoff === true &&
+            !record.conversation.handoff &&
+            outcome?.status === 'confirmed' &&
+            outcome.prerequisite
+          ) {
+            await processConversationMessage(key, record, true);
+            if (!record.conversation.handoff) {
+              continue;
+            }
+          }
           await finishConversation(key, record);
           continue;
         }
@@ -24667,6 +25044,69 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {Attempt|undefined} prior
+   */
+  function requiresPrerequisites(prior) {
+    return (
+      !!prior &&
+      isPrerequisiteWaitAttempt(prior) &&
+      (prior.prerequisite_requests !== undefined ||
+        prior.cause_detail?.prerequisite_identity !== undefined ||
+        prior.cause_detail?.verify_blockers === true)
+    );
+  }
+
+  /**
+   * @param {any} queue
+   * @param {Attempt} prior
+   */
+  function ownsPrerequisiteReturn(queue, prior) {
+    const id = prior.bead_id;
+    const current = latestImplementationAttempt(queue, id);
+    const inquiry = queue.interactive_sessions[id + ':inquiry'];
+    return (
+      current?.attempt_id === prior.attempt_id &&
+      current.status === prior.status &&
+      !isWithdrawnAttempt(current) &&
+      !current.dismissed_at &&
+      !isOpenConversation(inquiry) &&
+      !!waitingEntryOf(queue, id) &&
+      serialHeadOf(queue, id).ok &&
+      !discardActive(queue, { bead_id: id }) &&
+      !hubWindowPending(current)
+    );
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} prior
+   */
+  async function checkPrerequisiteReturn(workspace, prior) {
+    const blockers = prior.cause_detail?.blockers;
+    if (
+      prior.cause_detail?.prerequisite_identity !== undefined &&
+      (!Array.isArray(prior.prerequisite_requests) ||
+        prior.prerequisite_requests.at(-1)?.identity !==
+          prior.cause_detail.prerequisite_identity)
+    ) {
+      const reason = '선행 인계 기록 미확인';
+      recordSkipReason(workspace, prior.bead_id, reason);
+      return { ok: /** @type {const} */ (false), reason };
+    }
+    const result = await verifyPrerequisites(
+      deps,
+      workspace,
+      prior.bead_id,
+      prior.prerequisite_requests ?? [],
+      Array.isArray(blockers) ? blockers : []
+    );
+    if (!result.ok) {
+      recordSkipReason(workspace, prior.bead_id, result.reason);
+    }
+    return result;
+  }
+
+  /**
    * Dispatch one bead: re-read bd, guard, worktree, workflow_mode, attempt
    * snapshot, spawn. Releases the claim on any pre-spawn abort.
    *
@@ -24747,6 +25187,28 @@ export function createScheduler(deps) {
         return;
       }
       const waiting = latestImplementationAttempt(dispatch_snapshot, bead_id);
+      const returning = requiresPrerequisites(waiting);
+      const requests = returning
+        ? waiting.prerequisite_requests
+        : (options.retry_source ?? source)?.prerequisite_requests;
+      if (returning) {
+        if (
+          !ownsPrerequisiteReturn(dispatch_snapshot, waiting) ||
+          snap.repo !== waiting.repo ||
+          snap.status !== 'open' ||
+          Object.hasOwn(snap, 'awaiting_user')
+        ) {
+          reservation?.release();
+          claimed.delete(bead_id);
+          return;
+        }
+        const checked = await checkPrerequisiteReturn(workspace, waiting);
+        if (!checked.ok) {
+          reservation?.release();
+          claimed.delete(bead_id);
+          return;
+        }
+      }
       if (
         isPrerequisiteWaitAttempt(waiting) &&
         waiting.cause_detail?.tool_fix_id
@@ -25348,6 +25810,14 @@ export function createScheduler(deps) {
         }
       };
 
+      const checked_return = returning
+        ? await checkPrerequisiteReturn(workspace, waiting)
+        : null;
+      if (checked_return && !checked_return.ok) {
+        await abortPreparedLaunch(checked_return.reason);
+        return;
+      }
+
       // Every awaited preparation step above can change readiness or queue
       // placement. Re-read both immediately before the first durable launch
       // write, then synchronously revalidate the held lane reservation.
@@ -25404,6 +25874,18 @@ export function createScheduler(deps) {
         return;
       }
       const final_queue = deps.store.snapshot(workspace);
+      if (
+        returning &&
+        (!ownsPrerequisiteReturn(final_queue, waiting) ||
+          (dispatch_snapshot.auto_advance && !final_queue.auto_advance) ||
+          final_snap.repo !== waiting.repo ||
+          final_snap.status !== 'open' ||
+          Object.hasOwn(final_snap, 'awaiting_user') ||
+          deps.store.humanWaitBlocked?.(workspace, bead_id))
+      ) {
+        await abortPreparedLaunch('continuation_source_stale');
+        return;
+      }
       const latest = restart_from
         ? latestImplementationAttempt(final_queue, bead_id)
         : null;
@@ -25465,6 +25947,15 @@ export function createScheduler(deps) {
           target_base: snap.target_base,
           base_oid: wt.base_oid,
           ...(restart_from ? { resumed_from: restart_from } : {}),
+          ...(requests?.length ? { prerequisite_requests: requests } : {}),
+          ...(returning
+            ? {
+                resumed_from: waiting.attempt_id,
+                ...(waiting.retry
+                  ? { retry: { ...waiting.retry, next_at: null } }
+                  : {})
+              }
+            : {}),
           ...(stale_context
             ? { head_oid: stale_context.identity.head_sha }
             : {}),
@@ -25603,7 +26094,7 @@ export function createScheduler(deps) {
 
       // The judgement's own route pin decides applicability, so no route test
       // is restated here: a non-quick_fix snapshot yields `null` and no block.
-      const quick_fix_block = quickFixSelfReviewBlock(
+      const review_block = quickFixSelfReviewBlock(
         judgeQuickFixHandoff({
           issue_type: snap.issue_type,
           description: snap.description,
@@ -25614,6 +26105,14 @@ export function createScheduler(deps) {
         }),
         snap.quick_fix_review
       );
+      const handoff_block =
+        checked_return?.block ??
+        (requests?.length
+          ? prerequisiteBlock(requests, dispatch_snapshot.attempts)
+          : null);
+      const quick_fix_block = handoff_block
+        ? [review_block, handoff_block].filter(Boolean).join('\n\n')
+        : review_block;
       // The facts card (spec D1), collected AFTER the workflow_mode stamp so
       // its `workflow_mode=fast_track` line is a recorded fact rather than an
       // intention. `null` on any collection failure, which emits no block.
@@ -30343,9 +30842,17 @@ export function createScheduler(deps) {
       ? null
       : await resumeAncestorFacts(workspace, prior, bead_id);
     const prerequisite_return = isPrerequisiteWaitAttempt(prior);
-    const prerequisite_block = prerequisite_return
-      ? await prerequisiteReturnBlock(workspace, prior)
+    const checked_return = requiresPrerequisites(prior)
+      ? await checkPrerequisiteReturn(workspace, prior)
       : null;
+    if (checked_return && !checked_return.ok) {
+      return checked_return;
+    }
+    const prerequisite_block =
+      checked_return?.block ??
+      (prerequisite_return
+        ? await prerequisiteReturnBlock(workspace, prior)
+        : null);
     /**
      * Render after continuation resolution so prior prose enters only once.
      *
@@ -30420,11 +30927,15 @@ export function createScheduler(deps) {
     const result = await relaunchFromAttempt(workspace, prior, {
       prompt,
       ...(agy_review ? { agy_review } : {}),
-      ...(tool_fix_id
+      ...(tool_fix_id || checked_return
         ? {
             before_launch: () => {
               const queue = deps.store.snapshot(workspace);
               const owned =
+                (!checked_return ||
+                  (ownsPrerequisiteReturn(queue, prior) &&
+                    (!q.auto_advance || queue.auto_advance) &&
+                    !deps.store.humanWaitBlocked?.(workspace, bead_id))) &&
                 latestImplementationAttempt(queue, bead_id)?.attempt_id ===
                   attempt_id &&
                 !!waitingEntryOf(queue, bead_id) &&
@@ -30565,6 +31076,14 @@ export function createScheduler(deps) {
     }
     const q = deps.store.snapshot(workspace);
     const prior = q.attempts?.[attempt_id];
+    const pending_inquiry =
+      q.interactive_sessions?.[prior?.bead_id + ':inquiry'];
+    if (
+      isOpenConversation(pending_inquiry) &&
+      hasPrerequisite(pending_inquiry.conversation)
+    ) {
+      return { ok: false, reason: 'handoff_pending' };
+    }
     const review = prior?.cause_detail?.agy_review;
     const review_in_progress =
       prior?.agy_review_launch_id ||
@@ -32784,7 +33303,7 @@ export function createScheduler(deps) {
     }
     if (
       isPrerequisiteWaitAttempt(prior) &&
-      prior.cause_detail?.tool_fix_id &&
+      (prior.cause_detail?.tool_fix_id || requiresPrerequisites(prior)) &&
       (!bead_snapshot.ready ||
         bead_snapshot.blocked ||
         bead_snapshot.status !== 'open' ||
@@ -33711,10 +34230,21 @@ export function createScheduler(deps) {
       typeof options.prompt === 'function'
         ? options.prompt(new_attempt_id, continuation)
         : options.prompt;
-    const prompt =
+    const resumed_prompt =
       typeof handoff_instructions === 'string'
         ? `${base_prompt || ''}\n\n${handoff_instructions}`.trim()
         : base_prompt;
+    const launch_queue = deps.store.snapshot(workspace);
+    const requests =
+      launch_queue.attempts[new_attempt_id]?.prerequisite_requests ??
+      prior.prerequisite_requests;
+    const prompt =
+      requests?.length &&
+      (!requiresPrerequisites(prior) || options.relaunch_child_id)
+        ? [resumed_prompt, prerequisiteBlock(requests, launch_queue.attempts)]
+            .filter(Boolean)
+            .join('\n\n')
+        : resumed_prompt;
     const target_base =
       typeof prior.target_base === 'string' ? prior.target_base : 'main';
     const quickfix_lane = laneOfRoute(bead_snapshot.route) === 'quick_fix';
@@ -33784,6 +34314,13 @@ export function createScheduler(deps) {
       ) {
         serial_lease.release();
         return { ok: false, reason: 'agy_review_launch_unconfirmed' };
+      }
+    }
+    if (requiresPrerequisites(prior)) {
+      const checked = await checkPrerequisiteReturn(workspace, prior);
+      if (!checked.ok) {
+        serial_lease.release();
+        return checked;
       }
     }
     const revalidated = await revalidateContinuationForAttempt(
@@ -33953,6 +34490,7 @@ export function createScheduler(deps) {
       serial_lane_id: final_lane_id,
       quickfix_lane,
       resumed_from: failure_resume ? null : attempt_id,
+      ...(requests?.length ? { prerequisite_requests: requests } : {}),
       ...(options.agy_review?.review.codex_review
         ? {
             agy_review_launch_id:
@@ -33971,7 +34509,9 @@ export function createScheduler(deps) {
       ...(options.fork_session === true
         ? { forked_from_session_id: prior.session_id }
         : {}),
-      ...(options.retry || prior.retry?.origin_attempt_id
+      ...(options.retry ||
+      prior.retry?.origin_attempt_id ||
+      (requests?.length && prior.retry)
         ? { retry: { ...(options.retry || prior.retry), next_at: null } }
         : {}),
       auto_resume_kind: options.auto_resume_kind ?? null,
@@ -35922,7 +36462,7 @@ export function createScheduler(deps) {
       const record = /** @type {any} */ (attempt);
       if (
         record.status !== 'waiting' ||
-        record.cause !== 'prerequisite_unmet' ||
+        !isPrerequisiteWaitAttempt(record) ||
         latestImplementationAttempt(q, record.bead_id)?.attempt_id !==
           record.attempt_id ||
         !lanes.has(record.bead_id) ||
@@ -37133,6 +37673,13 @@ export function createScheduler(deps) {
    */
   function settledAttemptFence(q, bead_id) {
     const latest = latestImplementationAttempt(q, bead_id);
+    if (
+      latest?.cause_detail?.prerequisite_identity !== undefined &&
+      latest.prerequisite_requests?.at?.(-1)?.identity !==
+        latest.cause_detail.prerequisite_identity
+    ) {
+      return '선행 인계 기록 미확인';
+    }
     // A withdrawn attempt (D7) is handled the same way a dismissed one is:
     // the person already decided, and putting the bead back in a lane is
     // exactly the request to run it again.
@@ -37142,6 +37689,12 @@ export function createScheduler(deps) {
       isWithdrawnAttempt(latest)
     ) {
       return null;
+    }
+    if (
+      isOpenConversation(q.interactive_sessions?.[bead_id + ':inquiry']) &&
+      hasPrerequisite(q.interactive_sessions[bead_id + ':inquiry'].conversation)
+    ) {
+      return PRIOR_WINDOW_ACTIVE;
     }
     if (latest.status === 'failed') {
       return 'failed_unhandled';

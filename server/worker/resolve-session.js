@@ -1840,6 +1840,7 @@ export function createResolveSession(deps) {
           : checkout;
       const row_worktree = path.join(checkout, '.worktrees', input.bead_id);
       const result_format = await conversationResultFormat({
+        implementation: false,
         runner,
         row: input.bead_id,
         getConfig: deps.getConfig,
@@ -2047,6 +2048,7 @@ export function createResolveSession(deps) {
         });
       }
       const result_format = await conversationResultFormat({
+        implementation: false,
         runner,
         row: row_key,
         getConfig: deps.getConfig,

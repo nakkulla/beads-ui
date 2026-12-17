@@ -98,6 +98,23 @@
       "repo_operation": "^repo-op:\\S+$"
     },
     "target_validation": "Full match, followed by exact equality to the opened row. The operation ID is opaque.",
+    "prerequisite": {
+      "optional": true,
+      "kind": "handoff",
+      "environment": "WORKFLOW_PREREQUISITE_HANDOFF",
+      "board_key": "prerequisite_handoff",
+      "capability_field": "prerequisite_handoff",
+      "negotiation": "Advertise boolean true only with v1 support in both publisher and installed guard. Pin boolean true on the board at conversation open only after negotiation. Publishing also requires the opening environment value \"1\" and current guard support.",
+      "fields": {
+        "items": [{"id": "string", "condition": "string"}],
+        "source": ["user", "session"],
+        "progress": "string",
+        "remaining": "string",
+        "decision_ref": "string|null"
+      },
+      "validation": "Require exactly the listed keys on the object and each item. All strings follow single_line_label. Require a nonempty list of distinct ids matching target_patterns.bead in full and different from the opened row. Defer unsupported or invalid extensions as invalid_record.",
+      "authority": "source identifies who determined the prerequisite. Independently, decision_ref points to an existing user decision or is null. Neither the display summary nor the object grants approval or Worker placement. Omit secrets and conversation transcripts."
+    },
     "negotiation": {
       "board_version_key": "result_record_version",
       "version_environment": "WORKFLOW_RESULT_RECORD_VERSION",

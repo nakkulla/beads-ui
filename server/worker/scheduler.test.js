@@ -97,6 +97,7 @@ import {
 } from './runner/fixture-codex-agy-review.js';
 import { makeFixtureSpawn } from './runner/fixture-spawn.js';
 import { __resetRuntimeCatalogForTest, createRunner } from './runner/index.js';
+import { attemptFactsDirective } from './runner/preamble.js';
 import {
   reportedToolFailure,
   runSession,
@@ -3834,6 +3835,7 @@ describe('scheduler work recovery waits', () => {
     const onParkedAttempt = vi.fn();
     const config = {
       S1: {
+        status: 'open',
         ready: true,
         dependencies: [{ id: 'S2', dependency_type: 'blocks' }]
       },
@@ -3858,7 +3860,13 @@ describe('scheduler work recovery waits', () => {
     expect(attempt.cause_detail.recovery).toBeUndefined();
     expect(attempt.cause_detail.tool_failure).toBeUndefined();
     expect(onParkedAttempt).not.toHaveBeenCalled();
-    config.S2.status = 'closed';
+    env.bd.statuses.S2 = 'closed';
+    Object.assign(env.bd, { listDeps: async () => config.S1.dependencies });
+    const read = env.bd.readIssue;
+    env.bd.readIssue = async (id) => ({
+      ...(await read(id)),
+      close_reason: id === 'S2' ? '완료' : null
+    });
     config.S1.ready = true;
 
     const result = await env.scheduler.rescanWaiting(WS);
@@ -5857,7 +5865,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
   }
 
   /**
-   * @param {{ bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any, transcript_reader?: typeof readLastAssistantMessage }} [options]
+   * @param {{ bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any, gitRun?:import('./scheduler.js').SchedulerDeps['gitRun'], transcript_reader?: typeof readLastAssistantMessage }} [options]
    */
   function conversationEnv(options = {}) {
     let at = 1000;
@@ -5911,6 +5919,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
       config,
       slots: options.slots ?? 1,
       sessionLog: options.sessionLog,
+      gitRun: options.gitRun,
       now: () => at,
       verify: options.park
         ? {
@@ -5989,7 +5998,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
    */
   function openConversation(env, prior, patch = {}) {
     env.store.recordInteractiveSession(WS, {
-      bead_id: 'S1',
+      bead_id: prior.bead_id,
       kind: env.kind,
       provider: env.provider,
       pane_id: '%5',
@@ -6044,6 +6053,657 @@ describe('same-session conversation return (UI-nuwy)', () => {
     Object.values(env.store.snapshot(WS).attempts).filter(
       (attempt) => attempt.resumed_from === prior_id
     );
+
+  describe('구현 대화의 선행 인계', () => {
+    const id = 'UI-one';
+    const target = 'UI-two';
+    const foreign = 'other-three';
+    /**
+     * @param {string} [source]
+     * @param {string} [condition]
+     * @param {boolean} [multiple]
+     * @param {import('./scheduler.js').SchedulerDeps['gitRun']} [gitRun]
+     * @param {string|null} [decision_ref]
+     */
+    async function prepare(
+      source = 'session',
+      condition = '완료',
+      multiple = false,
+      gitRun,
+      decision_ref = 'session-original/turn-A'
+    ) {
+      const env = conversationEnv({
+        gitRun,
+        transcript_reader: readLastAssistantMessage,
+        beads: {
+          [id]: { status: 'open', dependencies: [] },
+          [target]: { status: 'in_progress' }
+        }
+      });
+      env.pane.key = id;
+      env.pane.window = id;
+      seedQueue(env.store, [id]);
+      await env.scheduler.tick(WS);
+      env.runner.eventsFor(id).emit('session_id', 'session-original');
+      env.runner.finish(id, {
+        success: true,
+        summary: '범위 밖',
+        terminal_result: { kind: 'recovery_wait', reason: 'authority' }
+      });
+      await flush();
+      await flush();
+      const prior = Object.values(env.store.snapshot(WS).attempts)[0];
+      openConversation(env, prior, {
+        tmux_window: id,
+        conversation: {
+          stop: 'recovery:authority',
+          result_record_version: 1,
+          result_record_row: id,
+          prerequisite_handoff: true
+        }
+      });
+      const items = [
+        { id: target, condition },
+        ...(multiple ? [{ id: foreign, condition: '완료' }] : [])
+      ];
+      const prerequisite = {
+        items,
+        source,
+        progress: '구현 저장',
+        remaining: '통합 검사',
+        decision_ref
+      };
+      const wire = resultWire({
+        kind: 'handoff',
+        target: id,
+        session: 'session-original',
+        prerequisite
+      });
+      writeResultTranscript(
+        env.transcript,
+        claudeResultTurn(
+          '인계 · 선행 대기\n' + wire,
+          'turn-A',
+          'session-original'
+        )
+      );
+      const root = env.config[id];
+      const add = vi.fn(
+        async (
+          /** @type {string} */ from,
+          /** @type {string} */ to,
+          /** @type {string} */ type
+        ) => {
+          env.config[from].dependencies.push({
+            id: to,
+            dependency_type: type,
+            external: to === foreign
+          });
+          root.ready = false;
+        }
+      );
+      Object.assign(env.bd, {
+        listDeps: async (/** @type {string} */ bead) =>
+          env.config[bead]?.dependencies ?? [],
+        addDep: add
+      });
+      const read = env.bd.readIssue;
+      env.bd.readIssue = async (bead) => ({
+        ...(await read(bead)),
+        close_reason: env.config[bead]?.close_reason
+      });
+      const reconcile = () => env.scheduler.reconcileInteractiveSessions(WS);
+      const attempt = () => attemptOf(env, prior.attempt_id);
+      /** @param {string} [reason] */
+      async function complete(reason = '완료') {
+        env.panes.rows = [];
+        await reconcile();
+        env.bd.statuses[target] = 'closed';
+        env.config[target].close_reason = reason;
+        root.ready = true;
+        env.setTime(2000);
+        await Promise.all([env.scheduler.tick(WS), env.scheduler.tick(WS)]);
+      }
+      return { ...env, root, attempt, add, reconcile, complete };
+    }
+
+    test.each(['user', 'session'])(
+      '대화에서 곧바로 선행을 기다린다 · %s',
+      async (source) => {
+        foreign_query_seam.fn = async () => ({
+          ok: true,
+          status: 'in_progress',
+          owner_root: '/foreign',
+          dependencies: []
+        });
+        onTestFinished(() => {
+          foreign_query_seam.fn = null;
+        });
+        const env = await prepare(source, '완료', true);
+
+        await env.reconcile();
+
+        expect(env.add.mock.calls).toEqual([
+          [id, target, 'blocks'],
+          [id, foreign, 'blocks']
+        ]);
+        expect(env.attempt()).toMatchObject({
+          status: 'waiting',
+          cause: 'prerequisite_unmet',
+          cause_detail: { blockers: [{ id: target }, { id: foreign }] }
+        });
+        expect(env.launcher.sendExit).toHaveBeenCalledOnce();
+        expect(env.runner.spawnOrder).toEqual([id]);
+      }
+    );
+
+    test('인계 중단 뒤 확인한 관계부터 잇는다', async ({ onTestFinished }) => {
+      foreign_query_seam.fn = async () => ({
+        ok: true,
+        status: 'in_progress',
+        owner_root: '/foreign',
+        dependencies: []
+      });
+      onTestFinished(() => {
+        foreign_query_seam.fn = null;
+      });
+      const env = await prepare('session', '완료', true);
+      env.add
+        .mockImplementationOnce(async () => {
+          env.root.dependencies.push({ id: target, dependency_type: 'blocks' });
+          throw new Error('response lost');
+        })
+        .mockRejectedValueOnce(new Error('unknown'));
+      await env.reconcile();
+      const store = makeQueueStore();
+      const saved = store.load(WS).interactive_sessions[id + ':inquiry'];
+      const restarted = setup({
+        store,
+        config: env.config,
+        ...{
+          interactiveLauncher: env.launcher,
+          readLastAssistantMessage: readLastAssistantMessage
+        },
+        resolveSessionFile: () => env.transcript.location
+      });
+      Object.assign(restarted.bd, env.bd);
+
+      env.root.dependencies.push({
+        id: foreign,
+        dependency_type: 'blocks',
+        external: true
+      });
+      env.root.ready = false;
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(saved?.conversation?.handoff?.prerequisite?.items).toHaveLength(2);
+      expect(saved?.conversation?.handoff?.prerequisite_error).toContain(
+        foreign
+      );
+      expect(env.add).toHaveBeenCalledTimes(2);
+      expect(store.snapshot(WS).attempts[env.attempt().attempt_id].cause).toBe(
+        'prerequisite_unmet'
+      );
+      expect(restarted.runner.spawnOrder).toEqual([]);
+    });
+
+    test.each(['cycle', 'conflict', 'awaiting_user', 'unreadable'])(
+      '선행 연결을 보류한다 · %s',
+      async (reason) => {
+        const env = await prepare();
+        if (reason === 'cycle') {
+          env.config[target].dependencies = [{ id, dependency_type: 'blocks' }];
+        }
+        if (reason === 'conflict') {
+          env.root.dependencies = [{ id: target, dependency_type: 'related' }];
+        }
+        if (reason === 'awaiting_user') {
+          env.root.metadata = { awaiting_user: PARK_VALUE };
+        }
+        if (reason === 'unreadable') {
+          env.config[target].throwOnReadIssue = true;
+        }
+
+        await env.reconcile();
+        env.panes.rows = [];
+        await env.reconcile();
+
+        expect(env.add).not.toHaveBeenCalled();
+        expect(env.runner.spawnOrder).toEqual([id]);
+        expect(
+          env.store.snapshot(WS).interactive_sessions[id + ':inquiry']
+            ?.conversation?.handoff?.prerequisite
+        ).toBeDefined();
+      }
+    );
+
+    test('미확인 등록의 실행 한도를 반복 대조 뒤에도 유지한다', async () => {
+      const env = await prepare();
+      env.add.mockRejectedValue(new Error('lost'));
+
+      for (let pass = 0; pass < 5; pass += 1) {
+        await env.reconcile();
+      }
+
+      expect(env.add).toHaveBeenCalledTimes(3);
+      expect(env.runner.spawnOrder).toEqual([id]);
+      expect(env.launcher.sendExit).not.toHaveBeenCalled();
+    });
+
+    test('등록 중 모두 닫혀도 이전 창이 사라진 뒤에만 복귀한다', async () => {
+      const env = await prepare();
+      env.add.mockImplementationOnce(async () => {
+        env.root.dependencies.push({ id: target, dependency_type: 'blocks' });
+        env.bd.statuses[target] = 'closed';
+        env.config[target].close_reason = '완료';
+      });
+      await env.reconcile();
+      await env.scheduler.tick(WS);
+      const before = [...env.runner.spawnOrder];
+
+      env.panes.rows = [];
+      env.setTime(2000);
+      await env.reconcile();
+
+      expect(before).toEqual([id]);
+      expect(env.runner.spawnOrder).toEqual([id, id]);
+    });
+
+    test('자동 진행을 끄면 선행이 닫혀도 자리를 유지한다', async () => {
+      const env = await prepare();
+      await env.reconcile();
+      env.store.setAutoAdvance(WS, false);
+
+      await env.complete();
+
+      expect(env.runner.spawnOrder).toEqual([id]);
+      expect(env.store.snapshot(WS).queue.map((row) => row.bead_id)).toEqual([
+        id
+      ]);
+    });
+
+    test('기존 대기열에서 한 번만 복귀한다', async () => {
+      const env = await prepare();
+      await env.reconcile();
+
+      await env.complete();
+
+      expect(env.runner.spawnOrder).toEqual([id, id]);
+      expect(children(env, env.attempt().attempt_id)).toHaveLength(1);
+    });
+
+    const w4 = '새 세션에서도 결정 범위를 유지한다';
+
+    test.each(['missing', 'different'])(
+      w4 + ' · 인계 기록 불일치를 막는다 (%s)',
+      async (mode) => {
+        const env = await prepare();
+        await env.reconcile();
+        const prior = env.attempt();
+        env.store.updateAttempt(WS, {
+          attempt_id: prior.attempt_id,
+          patch: {
+            prerequisite_requests:
+              mode === 'missing'
+                ? undefined
+                : [{ ...prior.prerequisite_requests[0], identity: 'different' }]
+          }
+        });
+
+        await env.complete();
+
+        expect(env.runner.spawnOrder).toEqual([id]);
+        expect(env.store.snapshot(WS).admission[id]?.reason).toBe(
+          '선행 인계 기록 미확인'
+        );
+      }
+    );
+
+    test.each(['awaiting_user', 'withdrawn', 'dismissed'])(
+      w4 + ' · 복귀 직전 중지를 우선한다 (%s)',
+      async (stop) => {
+        const env = await prepare();
+        await env.reconcile();
+        const attempt_id = env.attempt().attempt_id;
+        if (stop === 'awaiting_user') {
+          env.root.awaiting_user = PARK_VALUE;
+        } else if (stop === 'withdrawn') {
+          env.store.withdrawAttempt(WS, {
+            attempt_id,
+            from_status: 'waiting',
+            at: 1500
+          });
+        } else {
+          env.store.updateAttempt(WS, {
+            attempt_id,
+            patch: { dismissed_at: 1500 }
+          });
+        }
+
+        await env.complete();
+
+        expect(env.runner.spawnOrder).toEqual([id]);
+      }
+    );
+
+    test(w4 + ' · 결정 출처가 없으면 허용을 예약하지 않는다', async () => {
+      const env = await prepare('session', '완료', false, undefined, null);
+      await env.reconcile();
+
+      await env.complete();
+
+      const [child] = children(env, env.attempt().attempt_id);
+      expect(child.prerequisite_requests?.[0]).not.toHaveProperty('use');
+      expect(env.runner.spawnedBead(id).prompt).toContain(
+        '허용 없음 — 해당 동작은 기존 권한 확인으로 돌린다'
+      );
+    });
+
+    test(w4 + ' · 선행 대기 중에는 사용을 예약하지 않는다', async () => {
+      const env = await prepare();
+
+      await env.reconcile();
+
+      expect(env.attempt().prerequisite_requests[0]).not.toHaveProperty('use');
+    });
+
+    test(w4 + ' · 인계부터 복귀까지 승인 키를 쓰지 않는다', async () => {
+      const env = await prepare();
+
+      await env.reconcile();
+      await env.complete();
+
+      expect(
+        env.bd.calls.filter(
+          (call) =>
+            ['plan_approval', 'impl_entry', 'impl_dispatch'].includes(
+              call.key ?? ''
+            ) ||
+            (call.key === 'workflow_mode_source' && call.value === 'user')
+        )
+      ).toEqual([]);
+    });
+
+    test(w4 + ' · 복귀 실행의 Worker 모드를 사실 카드에 기록한다', async () => {
+      const env = await prepare();
+      await env.reconcile();
+
+      await env.complete();
+
+      const facts = env.runner.settingsFor(id).attempt_facts;
+      const [child] = children(env, env.attempt().attempt_id);
+      expect(facts.attempt_id).toBe(child.attempt_id);
+      expect(await env.bd.readMetadata(id, 'workflow_mode')).toBe('fast_track');
+      expect(await env.bd.readMetadata(id, 'workflow_mode_source')).toBe(
+        'worker'
+      );
+      expect(attemptFactsDirective(facts)).toContain(
+        'workflow_mode=fast_track'
+      );
+    });
+
+    test(w4 + ' · 깨끗한 폴더의 새 실행에도 선행 블록을 전달한다', async () => {
+      const env = await prepare();
+      await env.reconcile();
+      env.worktree.removeIfDiscardable.mockResolvedValue({
+        ok: true,
+        removed: true,
+        reason: null
+      });
+
+      await env.complete();
+
+      expect(env.runner.spawnedBead(id).prompt).toContain('통합 검사');
+      expect(env.runner.settingsFor(id).resume_session_id).toBeFalsy();
+    });
+
+    test(
+      w4 + ' · 두 번째 선행 대기 뒤에도 첫 사용 예약을 보존한다',
+      async () => {
+        const env = await prepare();
+        await env.reconcile();
+        await env.complete();
+        const [child] = children(env, env.attempt().attempt_id);
+        env.runner.eventsFor(id).emit('session_id', 'session-next');
+        env.runner.finish(id, {
+          success: true,
+          summary: '추가 선행',
+          terminal_result: { kind: 'recovery_wait', reason: 'authority' }
+        });
+        await flush();
+        await flush();
+        env.panes.rows = [env.pane];
+        const second = 'UI-next';
+        env.config[second] = { status: 'open' };
+        env.bd.statuses[second] = 'open';
+        openConversation(env, child, {
+          tmux_window: id,
+          session_id: 'session-next',
+          launched_at: 2100,
+          conversation: {
+            stop: 'recovery:authority',
+            result_record_version: 1,
+            result_record_row: id,
+            prerequisite_handoff: true
+          }
+        });
+        const wire = resultWire({
+          target: id,
+          session: 'session-next',
+          turn: 'turn-B',
+          kind: 'handoff',
+          prerequisite: {
+            items: [{ id: second, condition: '검사 통과' }],
+            source: 'session',
+            progress: '검증 준비',
+            remaining: '추가 검사',
+            decision_ref: null
+          }
+        });
+        const entries = claudeResultTurn(
+          '인계 · 추가 선행\n' + wire,
+          'turn-B',
+          'session-next'
+        );
+        entries[1].timestamp = new Date(2500).toISOString();
+        writeResultTranscript(env.transcript, entries, 2550);
+        env.setTime(2600);
+
+        await env.reconcile();
+        env.panes.rows = [];
+        await env.reconcile();
+        env.bd.statuses[second] = 'closed';
+        env.root.ready = true;
+        env.setTime(3000);
+        await env.scheduler.tick(WS);
+
+        const [next] = children(env, child.attempt_id);
+        expect(next.prerequisite_requests).toHaveLength(2);
+        expect(next.prerequisite_requests?.[0].use).toEqual({
+          attempt_id: child.attempt_id,
+          reserved_at: 2000
+        });
+        expect(next.prerequisite_requests?.[1]).not.toHaveProperty('use');
+        const block = env.runner.spawnedBead(id).prompt;
+        expect(block).toContain('통합 검사');
+        expect(block).toContain('추가 검사');
+        expect(block).toContain('결과부터 대조한다');
+      }
+    );
+
+    test.each(['done', 'failed', 'missing', 'stopped'])(
+      w4 + ' · 재시작 뒤 예약 결과를 대조한다 (%s)',
+      async (status) => {
+        const env = await prepare();
+        await env.reconcile();
+        const prior = env.attempt();
+        const retry = {
+          cause: 'session_failed:network',
+          attempts: 2,
+          max: 3,
+          next_at: null,
+          origin_attempt_id: prior.attempt_id
+        };
+        env.store.updateAttempt(WS, {
+          attempt_id: prior.attempt_id,
+          patch: { retry }
+        });
+        await env.complete();
+        const [child] = children(env, prior.attempt_id);
+        env.store.updateAttempt(WS, {
+          attempt_id: child.attempt_id,
+          patch: {
+            status: 'failed',
+            cause: 'verify_failed:base_not_ancestor',
+            session_id: 'sid-retry',
+            finished_at: 2200
+          }
+        });
+        const owner = status === 'failed' ? child.attempt_id : 'old-use';
+        if (status === 'done' || status === 'stopped') {
+          env.store.appendAttempt(WS, {
+            expected_revision: env.store.snapshot(WS).revision,
+            attempt: { attempt_id: owner, bead_id: id, status, started_at: 1 }
+          });
+        }
+        if (status !== 'failed') {
+          env.store.updateAttempt(WS, {
+            attempt_id: child.attempt_id,
+            patch: {
+              prerequisite_requests: [
+                {
+                  ...prior.prerequisite_requests[0],
+                  use: { attempt_id: owner, reserved_at: 100 }
+                }
+              ]
+            }
+          });
+        }
+        const store = makeQueueStore();
+        const saved = store.load(WS).attempts[child.attempt_id];
+        const restarted = setup({ store, config: env.config, now: () => 3000 });
+
+        const result = await restarted.scheduler.resume(WS, child.attempt_id);
+
+        expect(result.ok).toBe(true);
+        const next = store.snapshot(WS).attempts[String(result.attempt_id)];
+        expect(next.prerequisite_requests).toEqual(saved.prerequisite_requests);
+        expect(next.prerequisite_requests?.[0].use?.attempt_id).toBe(owner);
+        expect(next.retry).toEqual(retry);
+        const block = restarted.runner.spawnedBead(id).prompt;
+        expect(block).toContain(
+          `이미 사용 예약됨 · attempt ${owner} · 결과 ${status === 'done' || status === 'failed' ? status : '미상'}`
+        );
+        expect(block).toContain(
+          status === 'done'
+            ? '소진 — 다시 쓰지 않는다'
+            : '결과부터 대조한다 · 확인 전 다시 쓰지 않는다'
+        );
+        expect(block).toContain('통합 검사');
+        expect(block).toContain('복원 의무는 성공·실패·중단에도 남는다');
+      }
+    );
+
+    test('새 세션에서도 결정 범위를 유지한다', async () => {
+      const env = await prepare();
+      await env.reconcile();
+
+      await env.complete();
+
+      const prompt = String(env.runner.spawnedBead(id).prompt);
+      expect(prompt).toContain('session-original/turn-A');
+      expect(prompt).toContain('구현 저장');
+      expect(prompt).toContain('통합 검사');
+      expect(prompt).toContain(target);
+      expect(
+        env.bd.calls.filter((call) => call.key === 'plan_approval')
+      ).toEqual([]);
+    });
+
+    test.each([0, 1])(
+      '지정 브랜치의 커밋 포함 판정을 따른다 · exit %i',
+      async (exit) => {
+        const sha = 'a'.repeat(40);
+        const tip = 'b'.repeat(40);
+        const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
+          code:
+            args[0] === 'merge-base' ? exit : args[1] === '--verify' ? 0 : 1,
+          stdout: args[2] === 'refs/heads/main^{commit}' ? tip : '',
+          stderr: ''
+        }));
+        const env = await prepare(
+          'user',
+          `merge ${sha} into main`,
+          false,
+          gitRun
+        );
+        await env.reconcile();
+
+        await env.complete();
+
+        expect(
+          gitRun.mock.calls.some(
+            ([args]) =>
+              args.join(' ') === `merge-base --is-ancestor ${sha} ${tip}`
+          )
+        ).toBe(true);
+        expect(env.runner.spawnOrder).toEqual(exit === 0 ? [id, id] : [id]);
+      }
+    );
+
+    test('완료 조건을 다시 확인한다 · 본문에 폐기가 들어간 정상 종료를 인정한다', async () => {
+      const env = await prepare();
+      await env.reconcile();
+
+      await env.complete(
+        '종료된 검증 수리의 폐기 차단 수정. 24,333개 테스트 및 독립 검토 통과, main 반영과 공유 서버 배포 확인'
+      );
+
+      expect(env.runner.spawnOrder).toEqual([id, id]);
+    });
+
+    test('완료 조건을 다시 확인한다 · 자유문 조건을 다음 세션에 전달한다', async () => {
+      const env = await prepare('user', '배포 확인');
+      await env.reconcile();
+
+      await env.complete();
+
+      expect(env.runner.spawnOrder).toEqual([id, id]);
+      const block = env.runner.spawnedBead(id).prompt;
+      expect(block).toContain('배포 확인');
+      expect(block).toContain('세션이 의존 단계 전에 이 조건을 직접 확인한다');
+    });
+
+    test.each([
+      '취소 요청',
+      'refuted: 오류 아님',
+      'no-delta: 수정 없음',
+      'duplicate of X',
+      'removed',
+      '병합',
+      'unparsed'
+    ])('완료 조건을 다시 확인한다 · %s', async (reason) => {
+      const env = await prepare(
+        'user',
+        reason === '병합'
+          ? 'main 병합'
+          : reason === 'unparsed'
+            ? 'MERGE 확인'
+            : '완료'
+      );
+      await env.reconcile();
+      if (reason === 'removed') {
+        env.root.dependencies = [];
+      }
+
+      await env.complete(reason);
+      await env.scheduler.tick(WS);
+
+      expect(env.runner.spawnOrder).toEqual([id]);
+      expect(env.store.snapshot(WS).admission[id]?.reason).toContain(target);
+    });
+  });
 
   test('appends one start event while an absent conversation pane waits for handoff readback', async () => {
     const timeline = createBeadTimeline({ workspace_root: WS });
@@ -45487,14 +46147,20 @@ describe('scheduler prerequisite wait (선행 대기 계층 §4)', () => {
       quickfixLanding: { settle: vi.fn(async () => ({ ok: true })) }
     });
     await runRefusedSession(env, config);
-    // The blocker closed, so `bd ready` lists the bead again — the only
-    // return trigger this tier has.
+    env.bd.statuses.S9 = 'closed';
+    Object.assign(env.bd, { listDeps: async () => config.S1.dependencies });
+    const read = env.bd.readIssue;
+    env.bd.readIssue = async (id) => ({
+      ...(await read(id)),
+      close_reason: null
+    });
     config.S1.ready = true;
 
     await env.scheduler.tick(WS);
 
     expect(env.scheduler.isRunning('S1')).toBe(true);
     expect(env.store.snapshot(WS).attempts['S1-1000-2'].status).toBe('running');
+    expect(env.runner.spawnedBead('S1').prompt).toContain('S9');
   });
 
   test('releases the serial lane it was holding', async () => {

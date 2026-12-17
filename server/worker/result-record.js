@@ -1,6 +1,8 @@
 import catalog from '../../generated/contracts/common-settings.json' with { type: 'json' };
 
 const RECORD = catalog.result_record;
+const BEAD = new RegExp(RECORD.target_patterns.bead);
+export const PREREQUISITE_CAPABILITY = RECORD.prerequisite.capability_field;
 export const RESULT_RECORD_VERSION = RECORD.version;
 const SPECIAL_PREFIXES = ['수정 대기 ·', '자동 진행 ·'];
 const TARGET_PATTERNS = Object.values(RECORD.target_patterns).map(
@@ -25,10 +27,11 @@ export const RESULT_DEFER_TEXT = {
 
 /** @typedef {'handoff'|'takeover'|'hold'} ResultKind */
 /** @typedef {keyof typeof RESULT_DEFER_TEXT} DeferReason */
-/** @typedef {{status: 'confirmed'|'reused', kind: ResultKind, display: string} | {status: 'deferred', reason: DeferReason, display: string} | {status: 'unhandled', display: string}} ResultRead */
-/** @typedef {{session: string|null, turn: string|null, row: string|null}} ResultBinding */
-/** @typedef {{result_record_version: number|null, result_record_row: string}} ResultFormat */
-/** @typedef {{event_id: string, digest: string, kind: ResultKind, display: string}} ConfirmedRecord */
+/** @typedef {{items: {id:string,condition:string}[],source:'session'|'user',progress:string,remaining:string,decision_ref:string|null}} Prerequisite */
+/** @typedef {{status: 'confirmed'|'reused', kind: ResultKind, display: string, prerequisite?:Prerequisite} | {status: 'deferred', reason: DeferReason, display: string} | {status: 'unhandled', display: string}} ResultRead */
+/** @typedef {{session: string|null, turn: string|null, row: string|null, prerequisite_handoff?:boolean}} ResultBinding */
+/** @typedef {{result_record_version: number|null, result_record_row: string, prerequisite_handoff?:boolean}} ResultFormat */
+/** @typedef {{event_id: string, digest: string, kind: ResultKind, display: string, prerequisite?:Prerequisite}} ConfirmedRecord */
 /** @typedef {{outcome: ResultRead, identity: string, body: string, missing_result_line: boolean, confirmation?: {binding: string, record: ConfirmedRecord}}} ResultEvidence */
 
 /**
@@ -50,7 +53,10 @@ export function resultRecordEnv(format) {
   }
   return {
     [RECORD.negotiation.version_environment]: String(RESULT_RECORD_VERSION),
-    [RECORD.negotiation.row_environment]: format.result_record_row
+    [RECORD.negotiation.row_environment]: format.result_record_row,
+    ...(format.prerequisite_handoff === true
+      ? { [RECORD.prerequisite.environment]: '1' }
+      : {})
   };
 }
 
@@ -70,6 +76,55 @@ export function looksLikeResultLine(display) {
   return [...Object.keys(catalog.legacy_prefixes), '직접 마무리 ·'].some(
     (prefix) => display.trim().startsWith(prefix)
   );
+}
+
+/** @param {unknown} value */
+function validLine(value) {
+  return (
+    typeof value === 'string' &&
+    /\P{White_Space}/u.test(value) &&
+    !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)
+  );
+}
+
+/** @param {any} value
+ * @param {string} target
+ * @returns {value is Prerequisite}
+ */
+export function validPrerequisite(value, target) {
+  const fields = RECORD.prerequisite.fields;
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== Object.keys(fields).length ||
+    !Object.keys(fields).every((key) => Object.hasOwn(value, key)) ||
+    !fields.source.includes(value.source) ||
+    !validLine(value.progress) ||
+    !validLine(value.remaining) ||
+    (value.decision_ref !== null && !validLine(value.decision_ref)) ||
+    !Array.isArray(value.items) ||
+    !value.items.length
+  ) {
+    return false;
+  }
+  const seen = new Set([target]);
+  for (const item of value.items) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      Array.isArray(item) ||
+      Object.keys(item).length !== 2 ||
+      typeof item.id !== 'string' ||
+      BEAD.exec(item.id)?.[0] !== item.id ||
+      seen.has(item.id) ||
+      !validLine(item.condition)
+    ) {
+      return false;
+    }
+    seen.add(item.id);
+  }
+  return true;
 }
 
 /**
@@ -112,7 +167,18 @@ function recordError(payload, context) {
   if (!context.turn || payload.turn !== context.turn) {
     return 'turn_mismatch';
   }
-  return payload.target === context.row ? null : 'target_mismatch';
+  if (payload.target !== context.row) {
+    return 'target_mismatch';
+  }
+  if (
+    Object.hasOwn(payload, 'prerequisite') &&
+    (context.prerequisite_handoff !== true ||
+      payload.kind !== RECORD.prerequisite.kind ||
+      !validPrerequisite(payload.prerequisite, payload.target))
+  ) {
+    return 'invalid_record';
+  }
+  return null;
 }
 
 /**
@@ -201,6 +267,9 @@ export function readResultRecord(message, context, format, confirmed, digest) {
   }
   const binding = JSON.stringify([context.session, context.turn, context.row]);
   const signature = digest(canonicalJson(payload));
+  const extension = payload.prerequisite
+    ? { prerequisite: payload.prerequisite }
+    : {};
   const previous = confirmed[binding];
   if (previous) {
     if (previous.digest !== signature) {
@@ -213,17 +282,19 @@ export function readResultRecord(message, context, format, confirmed, digest) {
       outcome: {
         status: 'reused',
         kind: previous.kind,
-        display: previous.display
+        display: previous.display,
+        ...extension
       }
     };
   }
   return {
-    outcome: { status: 'confirmed', kind: payload.kind, display },
+    outcome: { status: 'confirmed', kind: payload.kind, display, ...extension },
     confirmation: {
       binding,
       record: {
         event_id: message.event_id,
         digest: signature,
+        ...extension,
         kind: payload.kind,
         display
       }

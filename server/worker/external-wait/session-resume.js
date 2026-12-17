@@ -562,6 +562,7 @@ export function createExternalWaitSessionResume(deps) {
     }
     const home_dir = deps.sessionRefOptions?.home_dir;
     const result_format = await conversationResultFormat({
+      implementation: false,
       runner: provider,
       row: record.bead_id,
       getConfig,
