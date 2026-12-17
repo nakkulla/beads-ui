@@ -5653,7 +5653,7 @@ describe('manual deploy run', () => {
         const identity = {
           pid: 100 + starts.length,
           pgid: 100 + starts.length,
-          started_at: Date.now()
+          started_at: options.now?.() ?? Date.now()
         };
         const log_path = path.join(root, 'deploy.log');
         launches.set(input.operation_id, {
@@ -5745,6 +5745,403 @@ describe('manual deploy run', () => {
     });
     return result.queue.repo_operations[operation_id].attempt_id;
   }
+
+  test('announces one manual request through restart and duplicate delivery', async () => {
+    /** @type {string[]} */
+    const messages = [];
+    const notify = createNotifier({
+      getConfig: () => ({ worker_notify: { enabled: true, cmd: ['push'] } }),
+      spawnImpl: (_, args) => {
+        messages.push(args.join(' '));
+      }
+    });
+    const { coordinator, restart, starts, finish } = manualQueue({ notify });
+    const request = { request_id: 'once' };
+
+    await Promise.all([
+      coordinator.requestManualDeploy(request),
+      coordinator.requestManualDeploy(request)
+    ]);
+    await coordinator.reconcile(root);
+    const restored = restart().coordinator;
+    await restored.requestManualDeploy(request);
+    finish(starts[0].operation_id);
+    await restored.reconcile(root);
+    await restored.reconcile(root);
+
+    expect(messages).toEqual([
+      expect.stringMatching(/접수[\s\S]*1번째/),
+      expect.stringMatching(/시작[\s\S]*bbbbbbb/),
+      expect.stringMatching(/성공[\s\S]*소요/)
+    ]);
+    expect(
+      messages.every((message) => message.includes(path.basename(root)))
+    ).toBe(true);
+    expect(starts).toHaveLength(1);
+  });
+
+  test('edits the original start after restart with only a structured step and elapsed time', async () => {
+    let time = 1000;
+    const message = { channel: '111111111111111111', id: '222222222222222222' };
+    const manualDeploy = vi.fn(
+      /** @type {import('./manual-deploy-notifications.js').SendNotice} */ (
+        async (text) => (text.includes('시작') ? message : null)
+      )
+    );
+    const { coordinator, store, starts, restart } = manualQueue({
+      notify: { manualDeploy },
+      now: () => time,
+      storeNow: () => time
+    });
+    await coordinator.requestManualDeploy();
+    await coordinator.reconcile(root);
+    const run = store.snapshot(root).repo_operations[starts[0].operation_id];
+    fs.writeFileSync(
+      String(run.log_path),
+      formatBoundaryLine(
+        { event: 'start', attempt_id: run.attempt_id, at: time },
+        false
+      ) + 'repo-ops deploy: step 2/4: 번들 생성\nraw-secret-output\n'
+    );
+
+    time += 31000;
+    const restored = restart().coordinator;
+    await restored.reconcile(root);
+    await restored.reconcile(root);
+
+    const edits = manualDeploy.mock.calls.filter(([, edit]) => edit);
+    expect(edits).toEqual([
+      [expect.stringMatching(/2\/4.*번들 생성.*31초/), message]
+    ]);
+    expect(JSON.stringify(manualDeploy.mock.calls)).not.toContain(
+      'raw-secret-output'
+    );
+  });
+
+  test('announces each five-minute delay once across restored queues even without step data', async () => {
+    let time = 1000;
+    const manualDeploy = vi.fn(
+      /** @type {import('./manual-deploy-notifications.js').SendNotice} */ (
+        async (text) =>
+          text.includes('시작')
+            ? { channel: '111111111111111111', id: '222222222222222222' }
+            : null
+      )
+    );
+    const { coordinator, state, restart } = manualQueue({
+      notify: { manualDeploy },
+      now: () => time,
+      storeNow: () => time
+    });
+    state.busy = true;
+    await coordinator.requestManualDeploy();
+
+    time += 300000;
+    await coordinator.reconcile(root);
+    expect(manualDeploy).toHaveBeenCalledTimes(1);
+    time += 1;
+    await coordinator.reconcile(root);
+    const next = restart().coordinator;
+    await next.reconcile(root);
+    state.busy = false;
+    await next.reconcile(root);
+    time += 300001;
+    await next.reconcile(root);
+    await restart().coordinator.reconcile(root);
+
+    expect(
+      manualDeploy.mock.calls.filter(([, edit]) => !edit).map(([text]) => text)
+    ).toEqual([
+      expect.stringContaining('접수'),
+      expect.stringContaining('대기 지연'),
+      expect.stringContaining('시작'),
+      expect.stringContaining('실행 지연')
+    ]);
+    expect(
+      manualDeploy.mock.calls.some(
+        ([text, edit]) => edit && /실행 중.*300초/.test(text)
+      )
+    ).toBe(true);
+  });
+
+  test('keeps one failure conversation and reports the failed step without raw output after retry', async () => {
+    /** @type {string[]} */
+    const messages = [];
+    const notify = createNotifier({
+      getConfig: () => ({ worker_notify: { enabled: true, cmd: ['push'] } }),
+      spawnImpl: (_, args) => {
+        messages.push(args.join(' '));
+      }
+    });
+    const launchForRepoOperation = vi.fn(async () => ({
+      session: 'launched',
+      tmux_session: 'work',
+      tmux_window: 'diagnose'
+    }));
+    const { coordinator, store, finish, starts, restart, launches } =
+      manualQueue({
+        notify,
+        failureConversation: { launchForRepoOperation }
+      });
+    await coordinator.requestManualDeploy({ request_id: 'failed' });
+    await coordinator.reconcile(root);
+    const id = starts[0].operation_id;
+    finish(id, 1);
+    await coordinator.reconcile(root);
+
+    const next = restart();
+    await next.coordinator.reconcile(root);
+    const run = next.store.snapshot(root).repo_operations[id];
+    const at = launches.get(id).started_at;
+    fs.writeFileSync(
+      String(run.log_path),
+      formatBoundaryLine(
+        { event: 'start', attempt_id: run.attempt_id, at },
+        false
+      ) +
+        'repo-ops deploy: step 3/6: 설치\nraw-sensitive-failure\n' +
+        formatBoundaryLine(
+          { event: 'end', attempt_id: run.attempt_id, at: at + 1 },
+          false
+        )
+    );
+    finish(id, 1);
+    await next.coordinator.reconcile(root);
+    await next.coordinator.reconcile(root);
+
+    expect(store.snapshot(root).manual_deploy_requests).toHaveLength(1);
+    expect(next.store.snapshot(root).repo_operations[id].state).toBe('failed');
+    expect(starts).toHaveLength(2);
+    expect(launchForRepoOperation).toHaveBeenCalledTimes(1);
+    expect(messages).toEqual([
+      expect.stringContaining('접수'),
+      expect.stringContaining('시작'),
+      expect.stringContaining('재시도'),
+      expect.stringMatching(/실패.*3\/6.*설치.*사유.*다음.*work:diagnose/s)
+    ]);
+    expect(messages.join(' ')).not.toContain('raw-sensitive-failure');
+  });
+
+  test('distinguishes withdrawal from an unconfirmed outcome and its later resolution', async () => {
+    const manualDeploy = vi.fn(
+      /** @type {import('./manual-deploy-notifications.js').SendNotice} */ (
+        async () => null
+      )
+    );
+    const { coordinator, store, starts, finish, restart } = manualQueue({
+      notify: { manualDeploy },
+      readPressure: async () => ({ state: 'inactive' })
+    });
+    const first = await coordinator.requestManualDeploy();
+    await coordinator.cancel(
+      String(first.operation_id),
+      store.snapshot(root).revision
+    );
+    await coordinator.requestManualDeploy();
+    await coordinator.reconcile(root);
+    const id = starts[0].operation_id;
+
+    finish(id, 124);
+    await coordinator.reconcile(root);
+    const next = restart();
+    await next.coordinator.reconcile(root);
+    await next.coordinator.confirmDeployment({
+      operation_id: id,
+      attempt_id: next.store.snapshot(root).repo_operations[id].attempt_id,
+      repo_id: root,
+      target_sha: TARGET,
+      confirmed: true
+    });
+    await next.coordinator.reconcile(root);
+
+    expect(manualDeploy.mock.calls.map(([text]) => text)).toEqual([
+      expect.stringContaining('접수'),
+      expect.stringContaining('취소'),
+      expect.stringContaining('접수'),
+      expect.stringContaining('시작'),
+      expect.stringContaining('결과 미확인'),
+      expect.stringContaining('실패')
+    ]);
+    expect(starts).toHaveLength(1);
+  });
+
+  test('recovers unsent events after an uncertain push without replaying that push or running again', async () => {
+    /** @type {string[]} */
+    const events = [];
+    const manualDeploy = async (/** @type {string} */ text) => {
+      events.push(text);
+      if (text.includes('접수')) {
+        return new Promise(() => {});
+      }
+      throw new Error('delivery unknown');
+    };
+    const { coordinator, finish, starts, restart } = manualQueue({
+      notify: { manualDeploy }
+    });
+    await coordinator.requestManualDeploy({ request_id: 'slow' });
+    await coordinator.reconcile(root);
+    finish(starts[0].operation_id);
+    await coordinator.reconcile(root);
+
+    const restored = restart();
+    await restored.coordinator.requestManualDeploy({ request_id: 'slow' });
+    await restored.coordinator.reconcile(root);
+    await restored.coordinator.reconcile(root);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(
+      restored.store.snapshot(root).repo_operations[starts[0].operation_id]
+        .state
+    ).toBe('succeeded');
+    expect(starts).toHaveLength(1);
+    expect(events).toEqual([
+      expect.stringContaining('접수'),
+      expect.stringContaining('시작'),
+      expect.stringContaining('성공')
+    ]);
+  });
+
+  test('does not deliver a disabled start later when an earlier send completes', async () => {
+    const config = { enabled: true, cmd: ['discord', '--channel', 'worker'] };
+    let resume = () => {};
+    const pending = new Promise((resolve) => {
+      resume = () => resolve(null);
+    });
+    const discordProgress = vi.fn(async (/** @type {string} */ text) => {
+      if (text.includes('접수')) {
+        await pending;
+      }
+      return null;
+    });
+    const notify = createNotifier({
+      getConfig: () => ({ worker_notify: config }),
+      discordProgress
+    });
+    const { coordinator, starts, finish } = manualQueue({ notify });
+    await coordinator.requestManualDeploy();
+
+    config.enabled = false;
+    await coordinator.reconcile(root);
+    config.enabled = true;
+    resume();
+    await new Promise((resolve) => setImmediate(resolve));
+    finish(starts[0].operation_id);
+    await coordinator.reconcile(root);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(discordProgress.mock.calls.map(([text]) => text)).toEqual([
+      expect.stringContaining('접수'),
+      expect.stringContaining('성공')
+    ]);
+  });
+
+  test.each([
+    ['deploy', 'automatic'],
+    ['verify', 'manual']
+  ])('ignores an unrelated %s %s on recovery', async (kind, source) => {
+    const manualDeploy = vi.fn(async () => null);
+    const { coordinator, starts, restart } = manualQueue({
+      notify: { manualDeploy }
+    });
+    await coordinator.requestManualDeploy();
+    await coordinator.reconcile(root);
+    const file = path.join(root, 'queue.json');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const run = data.repo_operations[starts[0].operation_id];
+    Object.assign(run, {
+      kind,
+      source,
+      manual_run_id: source === 'automatic' ? null : 1
+    });
+    data.manual_deploy_requests[0].notices = { sent: [] };
+    fs.writeFileSync(file, JSON.stringify(data));
+    manualDeploy.mockClear();
+
+    const next = restart();
+    next.coordinator.refreshNotices();
+
+    expect(
+      next.store.snapshot(root).repo_operations[starts[0].operation_id]
+    ).toMatchObject({ kind, source });
+    expect(manualDeploy).not.toHaveBeenCalled();
+  });
+
+  test('reports a lost deploy target without inventing a start or leaking transport failures', async () => {
+    const manualDeploy = vi.fn(async (/** @type {string} */ text) => {
+      if (text.includes('접수')) {
+        throw new Error('private transport details');
+      }
+      return null;
+    });
+    const { coordinator, starts } = manualQueue({
+      notify: { manualDeploy },
+      resolveBase: async (/** @type {{force?:boolean}} */ options) =>
+        options.force ? { ok: false } : RESOLVED_BASE
+    });
+
+    await coordinator.requestManualDeploy();
+    await coordinator.reconcile(root);
+    await coordinator.reconcile(root);
+
+    expect(starts).toHaveLength(0);
+    expect(manualDeploy.mock.calls.map(([text]) => text)).toEqual([
+      expect.stringContaining('접수'),
+      expect.stringMatching(/실패.*배포 준비.*대상 커밋.*다음/)
+    ]);
+  });
+
+  test('observes delays crossed between polling and a transition', async () => {
+    let time = 1000;
+    const manualDeploy = vi.fn(
+      /** @type {import('./manual-deploy-notifications.js').SendNotice} */ (
+        async () => null
+      )
+    );
+    const { coordinator, starts, finish, markers } = manualQueue({
+      notify: { manualDeploy },
+      now: () => time,
+      storeNow: () => time
+    });
+    await coordinator.requestManualDeploy();
+
+    time += 300001;
+    await coordinator.reconcile(root);
+    time += 300001;
+    const id = starts[0].operation_id;
+    finish(id);
+    markers.get(id).finished_at = time;
+    await coordinator.reconcile(root);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(manualDeploy.mock.calls.map(([text]) => text)).toEqual([
+      expect.stringContaining('접수'),
+      expect.stringContaining('대기 지연'),
+      expect.stringContaining('시작'),
+      expect.stringContaining('실행 지연'),
+      expect.stringContaining('성공')
+    ]);
+  });
+
+  test('reports a held manual deploy only once when early diagnosis is unavailable', async () => {
+    const manualDeploy = vi.fn(async () => null);
+    const needsHuman = vi.fn();
+    const { coordinator, starts, finish } = manualQueue({
+      notify: { manualDeploy, needsHuman },
+      failureConversation: {
+        autoLaunchEnabled: () => true,
+        launchForRepoOperation: async () => ({ session: 'not_launched' })
+      }
+    });
+    await coordinator.requestManualDeploy();
+    await coordinator.reconcile(root);
+
+    finish(starts[0].operation_id, 124);
+    await coordinator.reconcile(root);
+    await coordinator.reconcile(root);
+
+    expect(manualDeploy).toHaveBeenCalledTimes(3);
+    expect(needsHuman).not.toHaveBeenCalled();
+  });
 
   test('cancels an unbound manual deploy and starts only the next receipt after restart', async () => {
     const { coordinator, store, restart, starts } = manualQueue({

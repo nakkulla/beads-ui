@@ -40,6 +40,7 @@ import {
   GITHUB_WAIT_POINT_LABELS
 } from '../../app/utils/github-wait.js';
 import { debug } from '../logging.js';
+import { createDiscordProgress } from './discord-progress.js';
 import { humanWaitReason } from './human-wait-store.js';
 import { sanitizeOutput } from './output-sanitize.js';
 import { parseSessionRef, sessionResumeCommand } from './session-ref.js';
@@ -193,6 +194,7 @@ const HYGIENE_IDLE_CLOSE_PREFIX = 'no-delta: 자동 마감 — 실행 항목 없
 
 /**
  * @typedef {Object} NotifierDeps
+ * @property {ReturnType<typeof createDiscordProgress>} [discordProgress]
  * @property {() => any} getConfig - Runtime config accessor (server/config.js).
  * @property {(command: string, args: string[], options: any) => any} [spawnImpl]
  * @property {(...args: any[]) => void} [log]
@@ -530,6 +532,7 @@ function failureConversationLine(conversation) {
  *
  * @param {NotifierDeps} deps
  * @returns {{
+ *   manualDeploy: import('./manual-deploy-notifications.js').SendNotice,
  *   attemptStarted: (input: { bead_id: string, title?: string|null, runner?: string|null, model?: string|null, effort?: string|null, speed?: string|null, repo?: string|null, kind?: string|null, decision?: string|null, session_lane?: { tmux_session?: string|null, tmux_window?: string|null }|null, hygiene?: boolean }) => Promise<void>,
  *   conversationConfirm: (input: ConversationConfirmInput) => Promise<boolean>,
  *   conversationTakeover: (input: { bead_id: string }) => Promise<boolean>,
@@ -561,6 +564,7 @@ function failureConversationLine(conversation) {
  * }}
  */
 export function createNotifier(deps) {
+  const discordProgress = deps.discordProgress ?? createDiscordProgress();
   const spawnImpl =
     deps.spawnImpl ||
     ((
@@ -844,6 +848,31 @@ export function createNotifier(deps) {
   }
 
   return {
+    async manualDeploy(message, edit = null) {
+      const cmd = resolveCmd();
+      /** @param {string[]|null} args */
+      const workerBot = (args) =>
+        args?.length === 3 &&
+        args[0] === 'discord' &&
+        args[1] === '--channel' &&
+        args[2] === 'worker';
+      if (workerBot(cmd)) {
+        try {
+          const result = await discordProgress(message, edit, () =>
+            workerBot(resolveCmd())
+          );
+          if (result) {
+            return result;
+          }
+        } catch {
+          // A rejected transport can include credentials. Keep only the outcome.
+        }
+        log('manual deployment Discord delivery unconfirmed');
+      } else if (cmd && !edit) {
+        send(cmd, message, true);
+      }
+      return null;
+    },
     conversationConfirm(input) {
       return sendConversation('conversationConfirm', async () => {
         if (input.followup_spec_authoring) {

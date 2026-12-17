@@ -2025,6 +2025,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     getClientCount: () => 1,
     onTick: () => {
       const ws_key = keyFor(workspace_root);
+      repoOperationCoordinator.refreshNotices();
       Promise.resolve(scheduler.reconcileInteractiveSessions(ws_key))
         .catch((err) => {
           log('interactive reconcile pass failed for %s: %o', ws_key, err);

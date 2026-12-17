@@ -1140,7 +1140,7 @@
  */
 /**
  * @import {ResourceWait} from '../../types/worker-resources.js'
- * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', order:number, requested_at:number, execution_id:string|null, cancelled_at?:number, failure?:string,resource_wait?:ResourceWait,pressure_wait_ms?:number,pressure_reason?:string}} ManualDeployRequest
+ * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', notices?:import('./manual-deploy-notifications.js').Notices, order:number, requested_at:number, execution_id:string|null, cancelled_at?:number, failure?:string,resource_wait?:ResourceWait,pressure_wait_ms?:number,pressure_reason?:string}} ManualDeployRequest
  */
 /**
  * @typedef {Object} RepoOperation
@@ -1691,6 +1691,7 @@ import {
   latestImplementationSources
 } from './implementation-attempt.js';
 import { orderLaneByBlocks } from './lane-order.js';
+import { normalizeNotices } from './manual-deploy-notifications.js';
 import { matchingRepairHandoffs } from './operation-recovery.js';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
 import { cleanupSkip, isFailureSkip } from './pr-failure-skip.js';
@@ -8797,6 +8798,7 @@ function normalizeQueue(raw) {
           order: Number(row.order),
           requested_at: row.requested_at,
           execution_id: row.execution_id,
+          ...normalizeNotices(row.notices),
           ...(typeof row.cancelled_at === 'number'
             ? { cancelled_at: row.cancelled_at }
             : {}),
@@ -15082,6 +15084,7 @@ export function createQueueStore(options = {}) {
         }
         const request = {
           ...input,
+          notices: { sent: [] },
           order: next.revision + 1,
           requested_at: now(),
           execution_id: null
@@ -15093,6 +15096,50 @@ export function createQueueStore(options = {}) {
         }
         return true;
       });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} id
+     * @param {import('./manual-deploy-notifications.js').NoticeKind} event
+     */
+    claimManualDeployNotice(workspace, id, event) {
+      return applyUnconditional(workspace, (next) => {
+        const notices = next.manual_deploy_requests.find(
+          (row) => row.operation_id === id
+        )?.notices;
+        if (
+          !notices ||
+          notices.sent.includes(event) ||
+          notices.sent.includes('result')
+        ) {
+          return false;
+        }
+        notices.sent.push(event);
+        return true;
+      }).ok;
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} id
+     * @param {import('./discord-progress.js').MessageRef} message
+     */
+    rememberManualDeployStart(workspace, id, message) {
+      return applyUnconditional(workspace, (next) => {
+        const notices = next.manual_deploy_requests.find(
+          (row) => row.operation_id === id
+        )?.notices;
+        if (
+          !notices?.sent.includes('started') ||
+          notices.sent.includes('result') ||
+          notices.message
+        ) {
+          return false;
+        }
+        notices.message = { channel: message.channel, id: message.id };
+        return true;
+      }).ok;
     },
 
     /**

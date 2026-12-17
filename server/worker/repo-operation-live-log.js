@@ -65,8 +65,9 @@ function readAt(fd, from, size) {
  * @param {number} fd
  * @param {number} size
  * @param {LiveLogTimes|null} times
+ * @param {boolean} [start_only]
  */
-function lastBoundary(fd, size, times) {
+function lastBoundary(fd, size, times, start_only = false) {
   if (
     times &&
     Number.isSafeInteger(times.start_offset) &&
@@ -103,9 +104,9 @@ function lastBoundary(fd, size, times) {
     const first = from === 0 ? 0 : chunk.indexOf(0x0a) + 1;
     const last_newline = block.lastIndexOf(0x0a);
     if ((from === 0 || first > 0) && last_newline >= first) {
-      const last = scanBoundaryLines(
-        block.subarray(first, last_newline + 1)
-      ).at(-1);
+      const last = scanBoundaryLines(block.subarray(first, last_newline + 1))
+        .reverse()
+        .find((row) => !start_only || row.event === 'start');
       if (last) {
         return {
           ...last,
@@ -244,8 +245,16 @@ export function createRepoOperationLiveLog() {
    * @param {string} id
    * @param {Record<string, any>} record
    * @param {Record<string, any>} history
+   * @param {boolean} [include_ended] - Keep the last structured step for a failure notice.
    */
-  function read(workspace, log_path, id, record, history) {
+  function read(
+    workspace,
+    log_path,
+    id,
+    record,
+    history,
+    include_ended = false
+  ) {
     const empty = {
       ok: true,
       status: 'ended',
@@ -255,7 +264,7 @@ export function createRepoOperationLiveLog() {
       step: null,
       typical_ms: null
     };
-    if (record.state !== 'running') {
+    if (record.state !== 'running' && !include_ended) {
       return empty;
     }
     const kind = /** @type {LiveOperationKind} */ (record.kind);
@@ -289,13 +298,16 @@ export function createRepoOperationLiveLog() {
         entry = null;
       }
       if (!entry) {
-        const boundary = lastBoundary(fd, stat.size, checkpoint);
+        const boundary = lastBoundary(fd, stat.size, checkpoint, include_ended);
         // The queue marks an invocation running before its runner writes the
         // start boundary. Until that boundary exists the log holds nothing of
         // this invocation, and an `ended` answer would stop the card polling.
         if (
           boundary?.event !== 'start' ||
-          boundary.payload.attempt_id !== (record.attempt_id ?? null)
+          boundary.payload.attempt_id !== (record.attempt_id ?? null) ||
+          (include_ended &&
+            record.retry?.consumed_key &&
+            !(Number(boundary.payload.at) >= record.retry.first_failed_at))
         ) {
           return {
             ...empty,
@@ -331,9 +343,9 @@ export function createRepoOperationLiveLog() {
         lines.accept(bytes);
         cursor.position += bytes.length;
       }
-      if (cursor.ended) {
+      if (cursor.ended || include_ended) {
         entries.delete(id);
-        return empty;
+        return include_ended ? { ...empty, step: cursor.step } : empty;
       }
       cursor.touched_at = Date.now();
       const time =

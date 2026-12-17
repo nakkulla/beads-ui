@@ -17,6 +17,30 @@ import {
 import { createQueueStore } from './queue-store.js';
 import { judgeWaitReasons } from './wait-judgment.js';
 
+test('routes only the exact Worker command to the bot and never replays an uncertain push', async () => {
+  const section = { enabled: true, cmd: ['discord', '--channel', 'worker'] };
+  const { calls, spawnImpl } = makeFakeSpawn();
+  const discordProgress = vi.fn(async () => null);
+  const notifier = createNotifier({
+    getConfig: () => ({ worker_notify: section }),
+    spawnImpl,
+    discordProgress
+  });
+
+  await notifier.manualDeploy('시작');
+  section.cmd = ['discord', '--channel', 'ops'];
+  await notifier.manualDeploy('진행', { channel: '1', id: '2' });
+  await notifier.manualDeploy('성공');
+  section.enabled = false;
+  section.cmd = ['discord', '--channel', 'worker'];
+  await notifier.manualDeploy('접수');
+
+  expect(discordProgress).toHaveBeenCalledTimes(1);
+  expect(calls.map((call) => call.args)).toEqual([
+    ['--channel', 'ops', '성공']
+  ]);
+});
+
 /**
  * A fake spawn that records every call and hands back a child whose `error`
  * event a test can drive. `unref` is a spy so the fire-and-forget contract is

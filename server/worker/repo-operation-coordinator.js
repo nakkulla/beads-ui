@@ -36,6 +36,7 @@ import {
   createGh,
   isTransientGithubFailure
 } from './gh.js';
+import { createManualDeployNotifications } from './manual-deploy-notifications.js';
 import {
   classifyOperationRecovery,
   matchingRepairHandoffs,
@@ -297,7 +298,7 @@ export function quickfixDeployDisplay(operations, attempt, repo) {
 }
 
 /**
- * @param {{ workspace: string, repo: string, gh?: {prDetail:(repo:string,number:number,include_head_repository:boolean)=>Promise<any>}, readPressure?:()=>Promise<any>, schedulePressure?:(at:number)=>void, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualOperationAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
+ * @param {{ workspace: string, repo: string, gh?: {prDetail:(repo:string,number:number,include_head_repository:boolean)=>Promise<any>}, readPressure?:()=>Promise<any>, schedulePressure?:(at:number)=>void, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualOperationAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { enabled?:()=>boolean, manualDeploy?: import('./manual-deploy-notifications.js').SendNotice, needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
   const fs = deps.fs || nodeFs;
@@ -327,6 +328,18 @@ export function createRepoOperationCoordinator(deps) {
   // wait chain goes through (dotfiles-rnyd9). Optional like the notifier.
   const comment = deps.comment || null;
   const now = deps.now || (() => Date.now());
+  /** @type {Set<string>} */
+  const launching_conversations = new Set();
+  const refreshNotices = createManualDeployNotifications({
+    launching_conversations,
+    repo: deps.repo,
+    workspace: deps.workspace,
+    store: deps.store,
+    now,
+    operationWaits,
+    log,
+    notify
+  });
   const has_pressure =
     Boolean(deps.readPressure) || supportsPressure(deps.repo);
   const sleep =
@@ -1519,6 +1532,28 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   */
+  function tracksManualDeploy(operation_id, operation) {
+    return Boolean(
+      notify?.manualDeploy &&
+      operation.kind === 'deploy' &&
+      operation.source === 'manual' &&
+      operation.manual_request &&
+      deps.store
+        .snapshot(deps.workspace)
+        .manual_deploy_requests.some(
+          (row) =>
+            row.repo_id === deps.repo &&
+            row.operation_id === operation.manual_request &&
+            row.execution_id === operation_id &&
+            row.notices
+        )
+    );
+  }
+
+  /**
    * Announce a manual operation's NEW terminal failure once (UI-jw27 §2,
    * UI-jbl1 §3.1), from the common terminal entry {@link recoverAfterLadder}.
    * The conversation mark is written by the same store write that made the
@@ -1554,14 +1589,29 @@ export function createRepoOperationCoordinator(deps) {
     }
     /** @type {{ code: string, summary?: string, detail?: string }} */
     const failure = operation.failure || { code: 'unknown_error' };
+    const tracked = tracksManualDeploy(operation_id, operation);
     const run = async () => {
-      const conversation = failure_conversation
-        ? await failure_conversation.launchForRepoOperation({
+      if (tracked) {
+        launching_conversations.add(operation_id);
+      }
+      let conversation = null;
+      try {
+        if (failure_conversation) {
+          conversation = await failure_conversation.launchForRepoOperation({
             workspace,
             repo: deps.repo,
             operation_id
-          })
-        : null;
+          });
+        }
+      } finally {
+        if (tracked) {
+          launching_conversations.delete(operation_id);
+          refreshNotices({ operation_id, conversation });
+        }
+      }
+      if (tracked) {
+        return;
+      }
       await notify?.needsHuman({
         bead_id: 'manual',
         title: null,
@@ -5014,6 +5064,7 @@ export function createRepoOperationCoordinator(deps) {
           placement
         }).ok
       ) {
+        refreshNotices();
         return { ok: true, operation_id };
       }
     } catch (err) {
@@ -5865,6 +5916,7 @@ export function createRepoOperationCoordinator(deps) {
       return await cancelLocked(operation_id, expected_revision);
     } finally {
       release();
+      refreshNotices();
     }
   }
 
@@ -6693,6 +6745,7 @@ export function createRepoOperationCoordinator(deps) {
       await reconcileLocked(workspace);
     } finally {
       release();
+      refreshNotices();
     }
     // A hold can predate this Worker. Claim before opening the inquiry so
     // restarting during launch cannot open a second session for this run.
@@ -7382,6 +7435,9 @@ export function createRepoOperationCoordinator(deps) {
         err
       );
     }
+    if (tracksManualDeploy(operation_id, operation)) {
+      return;
+    }
     if (
       !conversation ||
       conversation.session === 'not_launched' ||
@@ -7530,6 +7586,7 @@ export function createRepoOperationCoordinator(deps) {
       }
     } finally {
       release();
+      refreshNotices();
     }
   }
 
@@ -7577,6 +7634,7 @@ export function createRepoOperationCoordinator(deps) {
     }),
     ensureDeploy,
     operationWaits,
+    refreshNotices,
     wakeDeploy,
     requestManualDeploy,
     requestManualVerify,
