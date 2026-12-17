@@ -51,7 +51,11 @@ import {
   resolutionWaitSettingMs,
   writeGithubHold
 } from './merge-queue.js';
-import { classifyOperationRecovery } from './operation-recovery.js';
+import {
+  classifyOperationRecovery,
+  confirmedFailureKey,
+  retriedScriptFailureIn
+} from './operation-recovery.js';
 import {
   hasCurrentVerification,
   originalRepair,
@@ -548,84 +552,6 @@ export function classifyHoldLink(issue, hold_entry_at) {
  */
 export function holdEntryAt(hold) {
   return typeof hold.comment_at === 'number' ? hold.comment_at : hold.at;
-}
-
-/**
- * Whether a failed verify is the one a red-base wait may start from (UI-ty6k
- * §4.1 1단계, contract entry `verify_failure_after_same_candidate_retry`): the
- * workspace's own `script_failed`, with the same-candidate retry actually
- * spent. Read from the raw record — a legacy record with no retry state proves
- * nothing about a re-run. A foreign target's failure stays a plain hold
- * (§4.4), which is what the `repo_id` check enforces.
- *
- * @param {any} operation
- * @param {string} repo_id - The workspace's own repo id.
- * @returns {boolean}
- */
-function retriedScriptFailureIn(operation, repo_id) {
-  return (
-    !!operation &&
-    operation.kind === 'verify' &&
-    operation.state === 'failed' &&
-    operation.repo_id === repo_id &&
-    operation.failure?.code === 'script_failed' &&
-    operation.retry?.outcome === 'consumed' &&
-    !operation.retry.blocked_reason
-  );
-}
-
-/**
- * Omit the candidate SHA only for grouping failures, never for verifying the
- * original handoff key or identifying a run.
- *
- * @param {any} op
- * @param {string} repo
- */
-function confirmedFailureKey(op, repo) {
-  if (
-    !retriedScriptFailureIn(op, repo) ||
-    op.source !== 'automatic' ||
-    op.verify_stage !== 'pre_merge' ||
-    op.retry_of ||
-    op.execution_hold ||
-    op.cancel_request ||
-    op.dismissed ||
-    op.recovery?.outcome_uncertain ||
-    op.failure.interrupted ||
-    op.failure.evidence_confirmed !== true ||
-    !/^[a-f0-9]{64}$/.test(op.failure.fingerprint) ||
-    !op.retry.consumed_key ||
-    op.retry.first_failure?.code !== 'script_failed' ||
-    op.retry.first_failure.evidence_confirmed !== true ||
-    op.retry.first_failure.interrupted ||
-    op.retry.first_failure.fingerprint !== op.failure.fingerprint ||
-    op.retry.first_fingerprint !== op.failure.fingerprint ||
-    !Number.isFinite(op.started_at) ||
-    !Number.isFinite(op.finished_at) ||
-    !Number.isInteger(op.exit_code) ||
-    op.exit_code === 0 ||
-    op.signal ||
-    !op.target_base ||
-    !op.script_path ||
-    op.script_object_type !== 'blob' ||
-    op.script_mode !== '100755' ||
-    !/^[0-9a-f]{40}$/.test(op.script_blob_sha) ||
-    !/^[0-9a-f]{40}$/.test(op.effective_base_sha) ||
-    !/^[0-9a-f]{40}$/.test(op.target_tree) ||
-    op.verify_head_sha !== op.target_sha
-  ) {
-    return null;
-  }
-  return JSON.stringify([
-    repo,
-    op.target_base,
-    op.effective_base_sha,
-    op.script_path,
-    op.script_blob_sha,
-    op.script_mode,
-    op.failure.code,
-    op.failure.fingerprint
-  ]);
 }
 
 /**

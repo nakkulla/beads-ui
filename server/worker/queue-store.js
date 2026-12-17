@@ -1691,6 +1691,7 @@ import {
   latestImplementationSources
 } from './implementation-attempt.js';
 import { orderLaneByBlocks } from './lane-order.js';
+import { matchingRepairHandoffs } from './operation-recovery.js';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
 import { cleanupSkip, isFailureSkip } from './pr-failure-skip.js';
 import {
@@ -14824,16 +14825,17 @@ export function createQueueStore(options = {}) {
           return operation.recovery.handoff.key === input.key;
         }
         if (
-          Object.values(next.repo_operations).some((other) => {
-            const handoff = other.recovery?.handoff;
-            return (
-              handoff?.key === input.key &&
-              (!handoff.handoff_bead_id ||
-                !(input.closed_handoff_bead_ids || []).includes(
-                  handoff.handoff_bead_id
-                ))
-            );
-          })
+          matchingRepairHandoffs(
+            next.repo_operations,
+            operation,
+            input.key
+          ).some(
+            (handoff) =>
+              !handoff.handoff_bead_id ||
+              !(input.closed_handoff_bead_ids || []).includes(
+                handoff.handoff_bead_id
+              )
+          )
         ) {
           existing = true;
           return false;
@@ -14873,16 +14875,21 @@ export function createQueueStore(options = {}) {
           return false;
         }
         if (!recovery.handoff && input.state === 'reused') {
-          const source = Object.values(next.repo_operations).find(
-            (other) =>
-              other.recovery?.handoff?.key === input.key &&
-              other.recovery.handoff.handoff_bead_id === input.handoff_bead_id
+          const source = matchingRepairHandoffs(
+            next.repo_operations,
+            operation,
+            input.key
+          ).find(
+            (handoff) => handoff.handoff_bead_id === input.handoff_bead_id
           );
           if (!source) {
             return false;
           }
           recovery.handoff = {
             key: input.key,
+            ...(source.key !== input.key && source.placement
+              ? { placement: source.placement }
+              : {}),
             state: 'reserved',
             handoff_bead_id: null,
             reserved_at: now(),
