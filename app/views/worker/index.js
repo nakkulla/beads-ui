@@ -172,7 +172,10 @@ import {
   runningTileInput,
   sessionLaneRef
 } from './running-grid.js';
-import { runSessionFinishAction } from './session-finish-action.js';
+import {
+  runSessionFinishAction,
+  sendClosedHandoff
+} from './session-finish-action.js';
 import { startWithSessionReview } from './session-review-start.js';
 import { createSessionToggle } from './session-toggle.js';
 import {
@@ -1436,14 +1439,35 @@ export function createWorkerView(mount_element, options = {}) {
    * @param {string} bead_id
    * @param {string} attempt_id
    * @param {string} [op]
+   * @param {boolean} [worker_override]
    */
-  async function handoffToWorker(bead_id, attempt_id, op) {
+  async function handoffToWorker(
+    bead_id,
+    attempt_id,
+    op,
+    worker_override = false
+  ) {
     if (!transport || !bead_id || handoff_pending.has(bead_id)) {
       return;
     }
     handoff_pending.add(bead_id);
     doRender();
     try {
+      if (op === 'session-worker-handoff') {
+        await sendClosedHandoff(() =>
+          transport(op, { bead_id, root_dir: rootDir() })
+        );
+        return;
+      }
+      if (worker_override) {
+        await sendClosedHandoff(() =>
+          sendQueueCas('worker-attempt-resume', {
+            attempt_id,
+            exec_override: { exec: 'worker' }
+          })
+        );
+        return;
+      }
       if (op === 'worker-attempt-resume') {
         await resumeAttempt(attempt_id);
         return;
@@ -4368,7 +4392,8 @@ export function createWorkerView(mount_element, options = {}) {
       void handoffToWorker(
         handoffBtn.dataset.beadId || tile?.dataset.beadId || '',
         handoffBtn.dataset.attemptId || '',
-        handoffBtn.dataset.handoffOp
+        handoffBtn.dataset.handoffOp,
+        handoffBtn.dataset.handoffExec === 'worker'
       );
       return;
     }

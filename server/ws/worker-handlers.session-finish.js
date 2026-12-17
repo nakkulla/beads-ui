@@ -45,6 +45,8 @@ const HUB_SEND_TIMEOUT_MS = 60000;
 /**
  * @typedef {Object} SessionFinishBead
  * @property {string} [status]
+ * @property {string[]} [labels]
+ * @property {string} [title]
  * @property {Record<string, unknown>} [metadata]
  */
 
@@ -145,6 +147,59 @@ function isInside(root, child) {
 }
 
 /**
+ * @param {SessionFinishDeps} deps
+ * @param {string} root
+ * @param {string} bead_id
+ * @param {string} session_id
+ * @param {import('../worker/queue-store.js').SessionHandoff} [record]
+ */
+export async function inspectHumanSession(
+  deps,
+  root,
+  bead_id,
+  session_id,
+  record
+) {
+  const owned = deps.ownership(root, bead_id);
+  if (
+    [...owned.attempts, ...Object.values(owned.interactive_sessions)].some(
+      (row) => row?.session_id === session_id
+    )
+  ) {
+    return { reason: 'session_mismatch' };
+  }
+  const state = await deps.runHub(['state', session_id], {
+    timeout_ms: HUB_STATE_TIMEOUT_MS
+  });
+  const body = parseHubJson(state.stdout);
+  if (
+    state.code !== 0 ||
+    !body ||
+    body.ok !== true ||
+    typeof body.cwd !== 'string' ||
+    !body.cwd
+  ) {
+    return { reason: 'session_unverified' };
+  }
+  const repo = deps.realpath(root);
+  try {
+    if (!isInside(repo, deps.realpath(body.cwd))) {
+      return { reason: 'session_mismatch' };
+    }
+  } catch (error) {
+    // Only the same cwd verified before our own move/removal can disappear.
+    if (
+      /** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT' ||
+      record?.cwd !== body.cwd ||
+      !['move', 'remove'].includes(record?.worktree_plan.action ?? '')
+    ) {
+      return { reason: 'session_mismatch' };
+    }
+  }
+  return { body };
+}
+
+/**
  * Create the `[마무리]` handler core (UI-lxxf §3.4). The in-flight set lives in
  * memory only, so `in_flight` means "this server process". Nothing here writes
  * a Bead or the queue.
@@ -195,7 +250,13 @@ export function createSessionFinish(deps) {
     in_flight.add(session_id);
     try {
       // Step 3: the session must be a human session of this repository.
-      if (!(await isRepositoryHumanSession(root_dir, bead_id, session_id))) {
+      const inspected = await inspectHumanSession(
+        deps,
+        root_dir,
+        bead_id,
+        session_id
+      ).catch(() => null);
+      if (!inspected?.body) {
         return refusal(bead_id, 'session_mismatch');
       }
       // Step 5: exactly one send, never retried.
@@ -208,45 +269,6 @@ export function createSessionFinish(deps) {
       in_flight.delete(session_id);
     }
   };
-
-  /**
-   * @param {string} root
-   * @param {string} bead_id
-   * @param {string} session_id
-   * @returns {Promise<boolean>}
-   */
-  async function isRepositoryHumanSession(root, bead_id, session_id) {
-    try {
-      const owned = deps.ownership(root, bead_id);
-      for (const attempt of owned.attempts) {
-        if (attempt?.session_id === session_id) {
-          return false;
-        }
-      }
-      for (const record of Object.values(owned.interactive_sessions)) {
-        if (record?.session_id === session_id) {
-          return false;
-        }
-      }
-    } catch {
-      return false;
-    }
-    try {
-      const state = await deps.runHub(['state', session_id], {
-        timeout_ms: HUB_STATE_TIMEOUT_MS
-      });
-      const body = parseHubJson(state.stdout);
-      if (body === null || body.ok !== true || typeof body.cwd !== 'string') {
-        return false;
-      }
-      if (body.cwd.length === 0) {
-        return false;
-      }
-      return isInside(deps.realpath(root), deps.realpath(body.cwd));
-    } catch {
-      return false;
-    }
-  }
 }
 
 /**

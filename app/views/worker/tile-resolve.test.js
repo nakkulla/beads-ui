@@ -1115,9 +1115,10 @@ describe('tileResolveFields session lane (UI-lbm5 §4.5-§4.6)', () => {
     expect(fields).toEqual({});
   });
 
-  test('stands neither half of the pair on a session_exited row', () => {
+  test('offers the Worker override alone on a failed session lane (UI-qihr)', () => {
     const fields = tileResolveFields({
       id: 'UI-1',
+      attempt_id: 'a1',
       exec: 'session',
       run_state: 'failed',
       failure: { cause: 'session_exited' },
@@ -1133,6 +1134,25 @@ describe('tileResolveFields session lane (UI-lbm5 §4.5-§4.6)', () => {
         }
       ],
       interactive_sessions: []
+    });
+
+    expect(fields).toMatchObject({
+      handoff_op: 'worker-attempt-resume',
+      handoff_attempt_id: 'a1',
+      handoff_exec: 'worker',
+      pair_anchor: 'handoff'
+    });
+    expect(fields.resolve_action).toBeUndefined();
+  });
+
+  test('withholds a closed session override from worker-ineligible (UI-qihr)', () => {
+    const fields = tileResolveFields({
+      id: 'UI-1',
+      attempt_id: 'a1',
+      exec: 'session',
+      run_state: 'failed',
+      labels: ['worker-ineligible'],
+      failure: { cause: 'session_exited' }
     });
 
     expect(fields).toEqual({});

@@ -4809,6 +4809,38 @@ describe('scheduler work recovery waits', () => {
       return prior;
     }
 
+    test('keeps automatic recovery on the selected Worker lineage (UI-qihr)', async () => {
+      const item = {
+        status: 'open',
+        model: 'opus',
+        effort: 'high',
+        labels: /** @type {string[]} */ ([]),
+        metadata: {
+          session_preferred_reason: 'external_roundtrip',
+          exec_lane: 'session'
+        }
+      };
+      const env = await start({ config: { S1: item } });
+      const prior = Object.values(env.store.snapshot(WS).attempts)[0];
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch: { exec_origin: 'handoff' }
+      });
+      item.labels.push('session-preferred');
+
+      const child = await endSession(env, failure);
+
+      expect(child).toMatchObject({
+        status: 'running',
+        exec_origin: 'handoff',
+        resumed_from: prior.attempt_id
+      });
+      expect(child.exec).toBeUndefined();
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+        'session-original'
+      );
+    });
+
     test('opens the recorded individual failure with ordered instructions and keeps it on the timeline', async () => {
       const config = { S1: { status: 'open', model: 'opus', effort: 'high' } };
       const env = await start({ config });
@@ -32110,6 +32142,110 @@ describe('scheduler worktree residue hygiene', () => {
     return { ...env, append, notify };
   }
 
+  /** @param {string} [model] */
+  function sessionDispatch(model = 'opus') {
+    const project = path.join(tmp_state, '.claude', 'projects', '-repo');
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, '12345678-abc.jsonl'), '{}\n');
+    const env = residueEnv({
+      homeDir: tmp_state,
+      config: {
+        S1: {
+          status: 'open',
+          model,
+          route: 'spec_backed',
+          session_ref: 'claude:12345678-abc@host'
+        }
+      }
+    });
+    const observed = uniqueStaleObservation();
+    const { store } = env;
+    const removed = store.remove(WS, {
+      bead_id: 'S1',
+      expected_revision: store.snapshot(WS).revision
+    });
+    const saved = store.saveSessionHandoff(
+      WS,
+      'S1',
+      {
+        session_id: '12345678-abc',
+        provider: 'claude',
+        route: 'spec_backed',
+        steps: ['worktree', 'open'],
+        created_at: 1,
+        worktree_plan: {
+          action: 'adopt',
+          base_oid: 'b'.repeat(40),
+          identity: observed.identity,
+          summary: observed.summary
+        }
+      },
+      removed.queue.revision
+    );
+    store.place(WS, {
+      bead_id: 'S1',
+      handoff: 'S1',
+      expected_revision: saved.queue.revision
+    });
+    env.worktree.removeIfDiscardable.mockResolvedValue(observed);
+    return env;
+  }
+
+  test('claims the adopted tree and forks only the human session (UI-qihr)', async () => {
+    const env = sessionDispatch();
+
+    await env.scheduler.tick(WS);
+
+    expect(env.bd.statuses.S1).toBe('in_progress');
+    expect(env.runner.settingsFor('S1')).toMatchObject({
+      fork_session: true,
+      resume_session_id: '12345678-abc'
+    });
+    expect(env.worktree.add).not.toHaveBeenCalled();
+    expect(env.runner.cwdFor('S1')).toBe('/wt/S1');
+    expect(env.store.snapshot(WS).session_handoffs.S1).toBeUndefined();
+  });
+
+  test('uses a fresh task with handoff context for a different provider (UI-qihr)', async () => {
+    const env = sessionDispatch('sol');
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnedBead('S1').prompt).toMatch(
+      /^## 이전 세션 인계[\s\S]*12345678-abc[\s\S]*aaaaaaaa/
+    );
+    expect(env.runner.settingsFor('S1').resume_session_id).toBeFalsy();
+  });
+
+  test('rejudges dirty content changed after the click as residue (UI-qihr)', async () => {
+    const env = sessionDispatch();
+    const changed = uniqueStaleObservation();
+    changed.identity.status_digest = 'd'.repeat(64);
+    env.worktree.removeIfDiscardable.mockResolvedValue(changed);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.append).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'stale_work_auto' })
+    );
+    expect(env.runner.settingsFor('S1')?.fork_session).not.toBe(true);
+  });
+
+  test('preserves the adopted tree on failed launch preparation (UI-qihr)', async () => {
+    const env = sessionDispatch();
+    env.store.appendAttempt = vi.fn(() => ({
+      ok: false,
+      conflict: false,
+      queue: env.store.snapshot(WS)
+    }));
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(env.worktree.remove).not.toHaveBeenCalled();
+    expect(env.store.snapshot(WS).session_handoffs.S1).toBeDefined();
+  });
+
   test('adopts unique work without recording an admission', async () => {
     const env = residueEnv();
     env.worktree.removeIfDiscardable.mockResolvedValue(
@@ -50753,6 +50889,38 @@ describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
       });
     });
 
+    test('keeps the Worker lane and spent retry on a fresh retry dispatch (UI-qihr)', async () => {
+      const env = await retryWaitEnv();
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { exec_origin: 'handoff' }
+      });
+      Object.assign(env.config.B1, {
+        labels: ['session-preferred'],
+        metadata: {
+          exec_lane: 'session',
+          session_preferred_reason: 'external_roundtrip'
+        }
+      });
+      const retry = env.store.snapshot(WS).attempts[env.attempt_id].retry;
+
+      await env.scheduler.retryNow(WS, 'B1');
+
+      const child = Object.values(env.store.snapshot(WS).attempts).find(
+        (a) => a.attempt_id !== env.attempt_id
+      );
+      expect(child).toMatchObject({
+        exec_origin: 'handoff',
+        transport: 'headless',
+        retry: {
+          attempts: retry?.attempts,
+          max: retry?.max,
+          origin_attempt_id: retry?.origin_attempt_id
+        }
+      });
+      expect(env.runner.spawnOrder).toEqual(['B1', 'B1']);
+    });
+
     test('starts the rung at once on [지금 재시도]', async () => {
       const env = await retryWaitEnv();
       env.clock.now += 10_000;
@@ -59510,6 +59678,85 @@ describe('session lane (UI-lbm5)', () => {
 
       expect(result).toEqual({ ok: false, reason: 'pause_unsupported' });
     });
+
+    test.each([true, false])(
+      'hands a closed session to a headless Worker with session id=%s (UI-qihr)',
+      async (has_id) => {
+        const metadata = {
+          exec_lane: 'session',
+          session_preferred_reason: 'external_roundtrip'
+        };
+        const env = laneEnv({
+          config: { S1: { labels: ['session-preferred'], metadata } }
+        });
+        seedQueue(env.store, ['S1']);
+        await env.scheduler.tick(WS);
+        const first = env.laneAttempt('S1');
+        env.panes.rows = [];
+        await env.scheduler.reconcile(WS);
+        await env.scheduler.reconcile(WS);
+        if (!has_id) {
+          env.store.updateAttempt(WS, {
+            attempt_id: first.attempt_id,
+            patch: { session_id: null }
+          });
+        }
+
+        const result = await env.scheduler.resume(WS, first.attempt_id, {
+          exec_override: { exec: 'worker' }
+        });
+
+        expect(result).toMatchObject({ ok: true });
+        const child =
+          env.store.snapshot(WS).attempts[String(result.attempt_id)];
+        expect(child).toMatchObject({
+          exec_origin: 'handoff',
+          resumed_from: first.attempt_id,
+          status: 'running',
+          transport: 'headless'
+        });
+        expect(env.runner.cwdFor('S1')).toBe('/wt/S1');
+        if (has_id) {
+          expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+            first.session_id
+          );
+        } else {
+          expect(env.runner.spawnedBead('S1').prompt).toMatch(
+            /^## 이전 세션 인계/
+          );
+        }
+        expect(metadata.exec_lane).toBe('session');
+      }
+    );
+
+    test.each(['ineligible', 'wrong_cause'])(
+      'refuses the Worker override on %s (UI-qihr)',
+      async (cause) => {
+        const env = laneEnv();
+        seedQueue(env.store, ['S1']);
+        await env.scheduler.tick(WS);
+        const first = env.laneAttempt('S1');
+        env.panes.rows = [];
+        await env.scheduler.reconcile(WS);
+        await env.scheduler.reconcile(WS);
+        if (cause === 'wrong_cause') {
+          env.store.updateAttempt(WS, {
+            attempt_id: first.attempt_id,
+            patch: { cause: 'some_failure' }
+          });
+        }
+
+        const result = await env.scheduler.resume(WS, first.attempt_id, {
+          exec_override: { exec: 'worker' }
+        });
+
+        expect(result).toMatchObject({
+          ok: false,
+          reason: 'exec_override_refused'
+        });
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
 
     test('reopens a session_exited attempt as a new session lane with --resume', async () => {
       const env = laneEnv();

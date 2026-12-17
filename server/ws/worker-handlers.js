@@ -27,6 +27,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { WebSocket } from 'ws';
 import { canonicalJson } from '../../app/data/keyed-patch.js';
 import {
@@ -68,6 +69,7 @@ import {
   EXEC_LANE_WORKER,
   execLaneOf
 } from '../../app/utils/worker-eligibility.js';
+import { runShell } from '../bd.js';
 import { getConversationSettings } from '../conversation-settings.js';
 import { providerLimitPolicyPatchError } from '../limit-policy-settings.js';
 import {
@@ -119,6 +121,7 @@ import {
   stopWorkerReviewSessionProcess,
   tickWorkerQueue,
   withdrawWorkerAttempt,
+  workerAnalysisContext,
   workerAttached,
   workerMergeEffectInFlight,
   workerMergeQueueState,
@@ -134,6 +137,7 @@ import {
   findAttemptPrompts,
   readAttemptPrompts
 } from '../worker/attempt-prompts.js';
+import { createBdMetadata } from '../worker/bd-metadata.js';
 import {
   applyDefer,
   applyRevive,
@@ -159,6 +163,7 @@ import {
 import { discardOperationActive } from '../worker/discard-phase.js';
 import { APPLIES_TO_VALUES } from '../worker/exec-enums.js';
 import { projectExecutionDefaults } from '../worker/execution-defaults.js';
+import { createOwnerLiveness } from '../worker/external-wait/session-resume.js';
 import { failureIncidentLines } from '../worker/failure-incident-lines.js';
 import {
   applyForeignBlockerCleanup,
@@ -182,7 +187,10 @@ import {
   observedReviewReceiptState
 } from '../worker/merge-gate.js';
 import { sanitizeOutput } from '../worker/output-sanitize.js';
-import { recommendDemand } from '../worker/placement-recommend.js';
+import {
+  recommendDemand,
+  recommendPlacement
+} from '../worker/placement-recommend.js';
 import { cleanupSkip, isFailureSkip } from '../worker/pr-failure-skip.js';
 import { resolutionStatus } from '../worker/pr-resolution.js';
 import { currentPrVerification } from '../worker/pr-verification-display.js';
@@ -285,7 +293,7 @@ import {
   readAttemptUsageReceipts
 } from '../worker/usage-receipts.js';
 import { unresolvedTakeoverJob } from '../worker/wait-judgment.js';
-import { branchForBead } from '../worker/worktree.js';
+import { branchForBead, createWorktreeManager } from '../worker/worktree.js';
 import {
   WORKSPACE_ACCOUNTS_KV_KEY,
   normalizeWorkspaceAccounts
@@ -319,6 +327,11 @@ import {
   realpathOf,
   runSessionHub
 } from './worker-handlers.session-finish.js';
+import {
+  createSessionHandoff,
+  mergeSessionRows,
+  pendingSessionRows
+} from './worker-handlers.session-handoff.js';
 import { targetWorkspaceOf } from './workspace-target.js';
 
 // Re-exported so the opt-out rule keeps one import site per consumer lane
@@ -4939,6 +4952,25 @@ export function decorateQueue(
   raw_queue,
   throw_placement_errors = false
 ) {
+  const pending = pendingSessionRows(
+    /** @type {import('../worker/queue-store.js').Queue} */ (raw_queue),
+    peekWorkspaceSnapshot(workspace_key)?.id_index,
+    (id) => {
+      const store = queueStore();
+      const current = store.snapshot(workspace_key);
+      if (current.revision === raw_queue.revision) {
+        const saved = store.saveSessionHandoff(
+          workspace_key,
+          id,
+          null,
+          current.revision
+        );
+        if (saved.ok) {
+          raw_queue = saved.queue;
+        }
+      }
+    }
+  );
   const wait_state = workerWaitState(workspace_key);
   // Overlaid FIRST so every decoration below — observations, activity, titles —
   // sees the external rows without knowing they exist (UI-7agi §2).
@@ -5531,7 +5563,7 @@ export function decorateQueue(
     // 타일을 그린다. 제외 집합은 이 스냅샷의 레인·attempt에서 그 자리에서
     // 계산하므로 캐시가 낡아도 한 bead가 두 레인에 그려지지 않는다.
     session_active: withSessionScope(
-      sessionActiveRows(workspace_key, queue),
+      mergeSessionRows(sessionActiveRows(workspace_key, queue), pending),
       bead_scope
     ),
     // Which waiting beads are parked awaiting a REVISE disposition (UI-hs11
@@ -8917,10 +8949,11 @@ export async function handleWorkerAttemptResume(ws, req) {
     typeof p.instructions === 'string' && p.instructions.trim().length > 0
       ? p.instructions.trim()
       : undefined;
-  /** @type {{ runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }|undefined} */
+  /** @type {{ exec?:string,runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }|undefined} */
   let exec_override;
   if (p.exec_override !== undefined) {
     const allowed = new Set([
+      'exec',
       'runner',
       'model',
       'effort',
@@ -8956,7 +8989,7 @@ export async function handleWorkerAttemptResume(ws, req) {
       const value = p.exec_override[key_name];
       if (typeof value === 'string') {
         exec_override[
-          /** @type {'runner'|'model'|'effort'|'claude_account'|'codex_account'} */ (
+          /** @type {'exec'|'runner'|'model'|'effort'|'claude_account'|'codex_account'} */ (
             key_name
           )
         ] = value.trim();
@@ -9003,22 +9036,27 @@ export async function handleWorkerAttemptResume(ws, req) {
   try {
     const attempt = current.attempts?.[p.attempt_id];
     result =
-      p.restart === true &&
-      (attempt?.status !== 'failed' || !isRunnerMismatchFailure(attempt))
-        ? { ok: false, reason: 'continuation_source_stale' }
-        : attempt?.status === 'waiting' &&
-            attempt.cause_detail?.recovery &&
-            attempt.cause_detail.recovery.reason !== 'provider'
-          ? { ok: false, reason: 'recovery_requires_inquiry' }
-          : await resumeWorkerAttempt(key, p.attempt_id, {
-              continuation: p.continuation,
-              decision_token: p.decision_token,
-              instructions,
-              exec_override,
-              ...(p.hub_account_handoff === true
-                ? { hub_account_handoff: true }
-                : {})
-            });
+      exec_override?.exec !== undefined &&
+      (attempt?.status !== 'failed' ||
+        attempt.exec !== 'session' ||
+        attempt.cause !== 'session_exited')
+        ? { ok: false, reason: 'exec_override_refused' }
+        : p.restart === true &&
+            (attempt?.status !== 'failed' || !isRunnerMismatchFailure(attempt))
+          ? { ok: false, reason: 'continuation_source_stale' }
+          : attempt?.status === 'waiting' &&
+              attempt.cause_detail?.recovery &&
+              attempt.cause_detail.recovery.reason !== 'provider'
+            ? { ok: false, reason: 'recovery_requires_inquiry' }
+            : await resumeWorkerAttempt(key, p.attempt_id, {
+                continuation: p.continuation,
+                decision_token: p.decision_token,
+                instructions,
+                exec_override,
+                ...(p.hub_account_handoff === true
+                  ? { hub_account_handoff: true }
+                  : {})
+              });
   } catch (err) {
     log('worker-attempt-resume failed for %s/%s: %o', key, p.attempt_id, err);
     result = { ok: false, reason: 'error' };
@@ -11470,7 +11508,23 @@ export async function handleWorkerSessionFinish(ws, req) {
   if (key === null) {
     return;
   }
-  const finish = createSessionFinish({
+  const finish = createSessionFinish(sessionDependencies(ws));
+  const result = await finish({ root_dir: key, bead_id: p.bead_id });
+  if (result.sent === true) {
+    SESSION_FINISH_SENT.remember(key, p.bead_id, new Date().toISOString());
+  }
+  ws.send(JSON.stringify(makeOk(req, result)));
+  if (result.sent === true) {
+    fanout(key, queueStore().snapshot(key));
+  }
+}
+
+/**
+ * @param {WebSocket} ws
+ * @returns {import('./worker-handlers.session-finish.js').SessionFinishDeps}
+ */
+function sessionDependencies(ws) {
+  return {
     in_flight: SESSION_FINISH_IN_FLIGHT,
     readBead: async (root_dir, bead_id) => {
       /** @type {any} */
@@ -11490,10 +11544,16 @@ export async function handleWorkerSessionFinish(ws, req) {
         ? shown.data
         : null;
     },
-    snapshot: (root_dir) =>
-      /** @type {Record<string, any>} */ (
-        decorateQueue(root_dir, queueStore().snapshot(root_dir))
-      ),
+    snapshot: (root_dir) => {
+      const queue = withExternalPrWait(
+        root_dir,
+        queueStore().snapshot(root_dir)
+      );
+      return {
+        ...queue,
+        session_ownership: sessionOwnershipFor(root_dir, queue)
+      };
+    },
     // Ownership reads the untrimmed queue, never the display projection that
     // retention trims, and refuses an unreadable queue (UI-lxxf §3.4 step 3).
     ownership: (root_dir, bead_id) => {
@@ -11510,14 +11570,103 @@ export async function handleWorkerSessionFinish(ws, req) {
     },
     runHub: runSessionHub,
     realpath: realpathOf
-  });
-  const result = await finish({ root_dir: key, bead_id: p.bead_id });
-  if (result.sent === true) {
-    SESSION_FINISH_SENT.remember(key, p.bead_id, new Date().toISOString());
+  };
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleSessionWorkerHandoff(ws, req) {
+  const bead_id = /** @type {any} */ (req.payload)?.bead_id;
+  if (
+    typeof bead_id !== 'string' ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(bead_id)
+  ) {
+    ws.send(JSON.stringify(makeError(req, 'bad_request', 'invalid bead_id')));
+    return;
   }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const { locks, humanWaitStore, queueStore: store } = getWorkerRuntime();
+  const manager = createWorktreeManager({ locks });
+  const bd = createBdMetadata({ cwd: key });
+  const liveness = createOwnerLiveness({
+    fs: nodeFs,
+    run: (args, opts) => runShell(args[0], args.slice(1), opts),
+    sessionsDir: path.join(os.homedir(), '.claude', 'sessions'),
+    log
+  });
+  const handoff = createSessionHandoff({
+    ...sessionDependencies(ws),
+    store,
+    locks,
+    blocked: () => humanWaitStore.blocks(key, bead_id),
+    liveness: async (id) => (await liveness('claude', id)).state,
+    shared: async (id) => {
+      const result = await runBdJsonProjectedInWorkspace(
+        ws,
+        'list',
+        [
+          'list',
+          '--status',
+          'in_progress',
+          '--limit',
+          '0',
+          '--tree=false',
+          '--json'
+        ],
+        { cwd: key }
+      );
+      if (!result.ok || !Array.isArray(result.data)) {
+        throw new Error('worktree_unverified');
+      }
+      return result.data.some((row) => {
+        const current = parseSessionRef(row.metadata?.session_ref).at(-1);
+        return (
+          row.id !== bead_id &&
+          current?.provider === 'claude' &&
+          current.session_id.slice(0, 8) === id.slice(0, 8)
+        );
+      });
+    },
+    resolveBase: async () => {
+      const context = workerAnalysisContext(key);
+      const base = await context?.resolveBase();
+      if (!context || !base?.ok || !base.base_oid) {
+        throw new Error('base_unresolved');
+      }
+      return { repo: context.repo, base: base.base_oid };
+    },
+    worktree: manager.sessionWorktree,
+    setReceipt: (receipt) =>
+      bd.setMetadata(bead_id, 'quick_fix_review', receipt),
+    open: () => bd.setStatus(bead_id, 'open'),
+    place: (input) => {
+      const recommendation = recommendPlacement(key, [bead_id]);
+      const body = /** @type {any} */ (
+        'request' in recommendation ? recommendation.request?.body : null
+      );
+      const index =
+        body?.steps?.find((/** @type {any} */ item) => item.bead_id === bead_id)
+          ?.index ?? body?.index;
+      return placeBeadInQueue(key, {
+        ...input,
+        lane: body?.lane,
+        index,
+        request_origin: { source: 'ui_placement' }
+      });
+    }
+  });
+  const before = store.snapshot(key).revision;
+  const result = await handoff({ root_dir: key, bead_id });
   ws.send(JSON.stringify(makeOk(req, result)));
-  if (result.sent === true) {
-    fanout(key, queueStore().snapshot(key));
+  const after = store.snapshot(key);
+  if (before !== after.revision) {
+    triggerMutationRefreshOnce(ws);
+    fanout(key, after);
   }
 }
 

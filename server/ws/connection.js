@@ -138,6 +138,7 @@ import {
   handleGetBeadTimeline,
   handleGetSessionRefs,
   handleGetWorkerSystemPrompt,
+  handleSessionWorkerHandoff,
   handleSubscribeSessionLog,
   handleSubscribeWorkerQueue,
   handleUnsubscribeSessionLog,
@@ -841,6 +842,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-session-finish':
       await handleWorkerSessionFinish(ws, req);
+      return;
+    case 'session-worker-handoff':
+      await handleSessionWorkerHandoff(ws, req);
       return;
     case 'worker-spec-authoring-session':
       await handleWorkerSpecAuthoringSession(ws, req);

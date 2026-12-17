@@ -228,6 +228,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {string|null} [handoff_attempt_id] - The stopped attempt the click
  * hands back.
  * @property {string} [handoff_op] - The server-projected recovery resume operation.
+ * @property {'worker'} [handoff_exec]
  * @property {boolean} [handoff_account] - The shared account chooser opens for this handoff.
  * @property {string} [id] - 이 타일이 그리는 bead의 id. 판정 칩이 `data-bead-id`로
  * 싣는 값이라 `bead_id`와 같되, 두 탭이 같은 칩 렌더러를 쓰므로 레인 항목과 같은
@@ -2171,6 +2172,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         class="op-btn rtile__handoff"
         data-attempt-id=${tile.handoff_attempt_id || ''}
         data-handoff-op=${tile.handoff_op || ''}
+        data-handoff-exec=${tile.handoff_exec || ''}
         ?data-handoff-account=${tile.handoff_account === true}
         ?disabled=${tile.handoff_enabled === false}
         title=${tile.handoff_title ||
@@ -2498,8 +2500,10 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? html`<div class="worker-chips worker-chips--coords">${lane_chip}</div>`
       : ''}${failed && !held && !external_wait
       ? pair_foot
-      : ''}${tile.finish_action
-      ? html`<div class="rtile__foot">${sessionFinishButton(tile, now)}</div>`
+      : ''}${tile.finish_action || (session && !external_wait && handoff_button)
+      ? html`<div class="rtile__foot">
+          ${sessionFinishButton(tile, now)}${handoff_button}
+        </div>`
       : ''}${spec_authoring_launches
       ? html`<div class="rtile__foot">${spec_authoring_launches}</div>`
       : ''}${refusal_times || wait_body_lines.times}${failure_tile
