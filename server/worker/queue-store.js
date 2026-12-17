@@ -15320,9 +15320,15 @@ export function createQueueStore(options = {}) {
     rollbackUnstartedAttempt(workspace, attempt_id) {
       return applyUnconditional(workspace, (next) => {
         const attempt = next.attempts[attempt_id];
+        const review =
+          attempt?.kind === 'review_session' && attempt.resumed_from
+            ? next.attempts[attempt.resumed_from]
+            : null;
         if (
           !attempt ||
-          attempt.status !== 'running' ||
+          (review
+            ? attempt.status !== 'pending'
+            : attempt.status !== 'running') ||
           attempt.started_at !== null ||
           attempt.agy_review_launch_requested === true ||
           attempt.worker_claim === 'written' ||
@@ -15330,6 +15336,25 @@ export function createQueueStore(options = {}) {
           hasFailureResumeLaunchEvidence(next, attempt_id)
         ) {
           return false;
+        }
+        if (review) {
+          if (
+            review.kind !== 'review_session' ||
+            review.status !== 'paused' ||
+            review.bead_id !== attempt.bead_id ||
+            review.authority_id !== attempt.authority_id ||
+            !next.auto_resume_pending.some(
+              (item) => item.attempt_id === review.attempt_id
+            )
+          ) {
+            return false;
+          }
+          const entry = next.merge_queue.find(
+            (item) => item.bead_id === attempt.bead_id
+          );
+          if (entry?.review_dispatch?.attempt_id === attempt_id) {
+            entry.review_dispatch.attempt_id = review.attempt_id;
+          }
         }
         if (attempt.verify_repair && attempt.pr_url && attempt.resumed_from) {
           const repair = next.verify_repairs[attempt.pr_url];

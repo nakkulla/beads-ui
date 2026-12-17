@@ -10285,9 +10285,12 @@ export function createScheduler(deps) {
               candidate.kind === target_kind &&
               candidate.account === classified.account
           )?.auto_switch;
-      const saved_codex_policy = normalizeProviderLimitPolicyEntry(
-        saved.queue?.provider_limit_policy?.codex
-      );
+      const leaf_policy =
+        target_runner === 'codex' || target_runner === 'claude'
+          ? normalizeProviderLimitPolicyEntry(
+              saved.queue?.provider_limit_policy?.[target_runner]
+            )
+          : null;
       const agy_settings =
         target_runner === 'agy' ? activeSwitchSettingsOf('agy') : null;
       const cross_candidate_probe =
@@ -10296,9 +10299,7 @@ export function createScheduler(deps) {
             classified.account !== AGY_HOLD_ACCOUNT)) &&
         usage_limit &&
         typeof saved.target_id === 'string' &&
-        ((target_runner === 'codex' &&
-          saved_codex_policy.mode === 'switch' &&
-          saved_codex_policy.accounts.length > 0) ||
+        ((leaf_policy?.mode === 'switch' && leaf_policy.accounts.length > 0) ||
           (agy_settings?.auto_switch === true &&
             agy_settings.accounts.length > 0));
       const [account_name] = await accountNamesFor(target_runner, [
@@ -14315,7 +14316,7 @@ export function createScheduler(deps) {
       await reconcileInteractiveSessions(workspace);
       await resumeDueProviderWaits(workspace);
       void consumeProviderAutoResume(workspace, true).catch((err) => {
-        log('credential recovery failed for %s: %o', workspace, err);
+        log('deferred provider recovery failed for %s: %o', workspace, err);
       });
       startConditionRechecks(workspace);
       if (
@@ -30876,12 +30877,7 @@ export function createScheduler(deps) {
       // An account hold may be cleared by switching before that final gate.
       if (
         provider_gate.held &&
-        !(
-          provider_gate.kind === 'usage_limit' &&
-          !provider_gate.unresolved &&
-          (prior.runner === 'claude' || prior.runner === 'codex') &&
-          providerLimitPolicyOf(workspace, prior.runner).mode === 'switch'
-        )
+        !canSwitchHeldAccount(workspace, provider_gate)
       ) {
         const { runner, kind, account, unresolved } = provider_gate;
         recordSkipReason(workspace, bead_id, 'provider_gate', {
@@ -31636,10 +31632,10 @@ export function createScheduler(deps) {
    * that one record.
    *
    * @param {string} workspace
-   * @param {boolean} [credential_only] - Reconcile retries deferred credential receipts.
+   * @param {boolean} [deferred_only] - Reconcile retries deferred credential and review receipts.
    * @returns {Promise<ProviderAutoResumeOutcome>}
    */
-  async function consumeProviderAutoResume(workspace, credential_only = false) {
+  async function consumeProviderAutoResume(workspace, deferred_only = false) {
     const snapshot = deps.store.snapshot(workspace);
     /** @type {string[]} */
     const resumed_beads = await resumeAgyReviewReservations(workspace);
@@ -31670,7 +31666,11 @@ export function createScheduler(deps) {
       ) {
         continue;
       }
-      if (credential_only && prior?.cause !== 'provider_outage:credential') {
+      if (
+        deferred_only &&
+        prior?.cause !== 'provider_outage:credential' &&
+        prior?.kind !== 'review_session'
+      ) {
         continue;
       }
       const live_preempt = pending.origin === 'live_preempt';
@@ -31888,10 +31888,14 @@ export function createScheduler(deps) {
         }
         if (
           !result.ok &&
-          (credential_recovery || prior?.kind === 'review_session') &&
-          ['slots_full', 'automatic_resume_disabled', 'provider_gate'].includes(
-            result.reason || ''
-          )
+          ((prior?.kind === 'review_session' &&
+            result.reason === 'bead_running') ||
+            ((credential_recovery || prior?.kind === 'review_session') &&
+              [
+                'slots_full',
+                'automatic_resume_disabled',
+                'provider_gate'
+              ].includes(result.reason || '')))
         ) {
           deferred_attempt_ids.push(pending.attempt_id);
           continue;
@@ -32976,6 +32980,9 @@ export function createScheduler(deps) {
       effort: launch_effort,
       speed: launch_speed
     } = launch;
+    const preempt = ladder
+      ? await applyPreemptSwitch(workspace, runner_name, resolved_exec)
+      : null;
     if (
       ladder &&
       (
@@ -33092,6 +33099,7 @@ export function createScheduler(deps) {
         model: launch_model,
         effort: launch_effort,
         speed: launch_speed,
+        ...(preempt ? { account_switched_from: preempt.from } : {}),
         bead_session_ref: beadSessionRefOf(snap),
         workflow_mode_prior: prior,
         workflow_mode_source_prior: snap.workflow_mode_source ?? null,
@@ -33219,12 +33227,19 @@ export function createScheduler(deps) {
       model: launch_model,
       effort: launch_effort,
       speed: launch_speed,
+      preempt: preempt ?? undefined,
       accounts:
-        resume && runner_name === 'claude' && !prior_attempt?.claude_account
+        resume &&
+        !preempt &&
+        runner_name === 'claude' &&
+        !prior_attempt?.claude_account
           ? { ...resolved_exec.accounts, claude: null }
           : resolved_exec.accounts,
       account_sources:
-        resume && runner_name === 'claude' && !prior_attempt?.claude_account
+        resume &&
+        !preempt &&
+        runner_name === 'claude' &&
+        !prior_attempt?.claude_account
           ? { ...resolved_exec.account_sources, claude: null }
           : resolved_exec.account_sources,
       prior_wf: prior,
@@ -34003,7 +34018,8 @@ export function createScheduler(deps) {
     if (
       options.external_wait_resume !== true &&
       (runner_name === 'claude' || runner_name === 'codex') &&
-      (ladder_retry ||
+      (options.failure_resume ||
+        ladder_retry ||
         provider_wait_resume ||
         preempt?.held ||
         (preempt_allowed &&
@@ -34018,7 +34034,8 @@ export function createScheduler(deps) {
       );
       if (
         gate.held &&
-        (ladder_retry ||
+        (options.failure_resume ||
+          ladder_retry ||
           provider_wait_resume ||
           (gate.kind === 'usage_limit' && !gate.unresolved))
       ) {
@@ -36108,6 +36125,21 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'automatic_resume_disabled' };
     }
     const account = pending.account ?? activeAccountOf(prior);
+    if (claimed.has(bead_id) || hubOwner(q, bead_id)) {
+      return { ok: false, reason: 'bead_running' };
+    }
+    const gate = await providerDispatchHeld(
+      workspace,
+      runner,
+      {
+        claude: runner === 'claude' ? account : null,
+        codex: runner === 'codex' ? account : null
+      },
+      prior.model
+    );
+    if (gate.held) {
+      return { ok: false, reason: 'provider_gate' };
+    }
     if (
       pending.kind === 'account_switch' &&
       (!account ||
@@ -36153,6 +36185,18 @@ export function createScheduler(deps) {
       })
     });
     if (!result.ok) {
+      // Dispatch re-reads the workspace after reserving. A hold or another
+      // owner can appear while those reads are in flight.
+      if (
+        result.reason === 'bead_running' ||
+        result.reason === 'provider_gate'
+      ) {
+        const rolled_back = deps.store.rollbackUnstartedAttempt(
+          workspace,
+          attempt_id
+        );
+        return rolled_back.ok ? result : { ok: false, reason: 'binding_gone' };
+      }
       deps.store.settleReviewSession(workspace, {
         attempt_id,
         outcome: 'failed',
@@ -36406,6 +36450,14 @@ export function createScheduler(deps) {
       removeGuardHook(workspace, attempt_id);
       return refuseLaunch('binding_gone');
     }
+    if (
+      attempt.resumed_from &&
+      (claimed.has(bead_id) ||
+        hubOwner(deps.store.snapshot(workspace), bead_id))
+    ) {
+      removeGuardHook(workspace, attempt_id);
+      return refuseLaunch('bead_running');
+    }
     claimed.add(bead_id);
     const started = deps.store.upsertReviewSessionAttempt(workspace, {
       attempt_id,
@@ -36586,6 +36638,17 @@ export function createScheduler(deps) {
     });
   }
 
+  /** @param {string} workspace
+   * @param {Extract<ProviderGateVerdict,{held:true}>} provider */
+  function canSwitchHeldAccount(workspace, provider) {
+    return (
+      provider.kind === 'usage_limit' &&
+      !provider.unresolved &&
+      (provider.runner === 'claude' || provider.runner === 'codex') &&
+      providerLimitPolicyOf(workspace, provider.runner).mode === 'switch'
+    );
+  }
+
   /**
    * @param {string} workspace
    * @param {Attempt} prior
@@ -36641,7 +36704,7 @@ export function createScheduler(deps) {
       recorded.accounts,
       prior.model
     );
-    if (provider.held) {
+    if (provider.held && !canSwitchHeldAccount(workspace, provider)) {
       return 'provider_gate';
     }
     return sessionOwnerRefusal(workspace, bead_id);
@@ -36713,7 +36776,10 @@ export function createScheduler(deps) {
       reason === 'slots_full' ||
       reason === 'serial_lane_occupied' ||
       reason === 'serial_lane_not_head' ||
-      reason === 'serial_lane_changed'
+      reason === 'serial_lane_changed' ||
+      (reason === 'provider_gate' &&
+        (prior?.runner === 'claude' || prior?.runner === 'codex') &&
+        providerLimitPolicyOf(workspace, prior.runner).mode === 'switch')
     ) {
       return;
     }

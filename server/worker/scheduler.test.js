@@ -4865,6 +4865,35 @@ describe('scheduler work recovery waits', () => {
       expect(env.comment).toHaveBeenCalledOnce();
     });
 
+    test('switches a held failure resume without losing its reservation or budget', async () => {
+      const env = await start({
+        config: {
+          S1: {
+            status: 'open',
+            model: 'opus',
+            effort: 'high',
+            claude_account: 'held@example.com'
+          }
+        },
+        ...retryAccountDeps()
+      });
+      holdRetryAccount(env.store);
+
+      await endSession(env, failure);
+
+      expect(env.runner.spawnOrder).toEqual(['S1', 'S1']);
+      expect(env.runner.settingsFor('S1')).toMatchObject({
+        model: 'opus',
+        effort: 'high',
+        claude_account: 'ready@example.com',
+        resume_session_id: 'session-original'
+      });
+      expect(
+        env.store.snapshot(WS).attempt_failure_resumes.S1.fingerprints
+      ).toHaveLength(1);
+      expect(env.notify.attemptFailed).not.toHaveBeenCalled();
+    });
+
     test('limits distinct failures to two resumes and resets the budget on a human resume', async () => {
       const env = await start();
       await endSession(env, failure);
@@ -16222,9 +16251,14 @@ describe('scheduler provider hold and recovery', () => {
     );
   });
 
-  test.each([true, false])(
-    'announces candidate probing according to the Codex switch policy (%s)',
-    async (switching) => {
+  test.each([
+    { runner: 'claude', switching: true },
+    { runner: 'claude', switching: false },
+    { runner: 'codex', switching: true },
+    { runner: 'codex', switching: false }
+  ])(
+    'announces candidate probing according to the $runner leaf switch policy ($switching)',
+    async ({ runner, switching }) => {
       const notify = { providerHoldEntered: vi.fn() };
       const env = setup({
         config: { B1: {} },
@@ -16232,22 +16266,29 @@ describe('scheduler provider hold and recovery', () => {
         notify,
         ...accountDeps()
       });
-      seedProviderAttempt(env.store, 'leaf-held', 'B1');
+      seedProviderAttempt(env.store, 'leaf-held', 'B1', {
+        runner: runner === 'claude' ? 'codex' : 'claude'
+      });
+      const account = runner === 'claude' ? 'leaf@example.com' : 'codex-two';
       env.store.setProviderLimitPolicy(WS, {
         expected_revision: env.store.snapshot(WS).revision,
-        runner: 'codex',
+        runner,
         patch: {
           mode: switching ? 'switch' : 'wait',
-          accounts: ['codex-three']
+          accounts: [runner === 'claude' ? 'spare@example.com' : 'codex-three']
         }
       });
 
-      await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, LEAF_LIMIT);
+      await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, {
+        ...LEAF_LIMIT,
+        account,
+        target: { runner, model: runner === 'claude' ? 'opus' : 'astra' }
+      });
 
       expect(notify.providerHoldEntered).toHaveBeenCalledWith(
         expect.objectContaining({
-          runner: 'codex',
-          account: 'codex-two',
+          runner,
+          account,
           cross_runner: true
         })
       );
@@ -20635,6 +20676,45 @@ function accountDeps(overrides = {}) {
     codexRoot: '/codex-root',
     ...overrides
   };
+}
+
+function retryAccountDeps() {
+  const deps = accountDeps();
+  deps.accountCatalog.listClaude = async () => ({
+    ok: true,
+    active_key: 'held@example.com',
+    accounts: ['held@example.com', 'ready@example.com'].map((key, index) => ({
+      key,
+      email: key,
+      number: index + 1,
+      status: 'ok',
+      windows: [{ key: '5h', pct: 5, resetsAt: null }]
+    }))
+  });
+  return deps;
+}
+
+/** @param {ReturnType<typeof createQueueStore>} store */
+function holdRetryAccount(store) {
+  store.setProviderLimitPolicy(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    runner: 'claude',
+    patch: {
+      mode: 'switch',
+      accounts: ['ready@example.com'],
+      preempt_pct: null
+    }
+  });
+  store.providerHolds.enter({
+    runner: 'claude',
+    origin: WS,
+    target: {
+      kind: 'usage_limit',
+      model: 'opus',
+      account: 'held@example.com',
+      detail: 'usage_limit'
+    }
+  });
 }
 
 const COMPLETION_FAILURE = {
@@ -29805,6 +29885,43 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
     });
   });
 
+  test('switches a held conflict retry and preserves the original rung', async () => {
+    const env = setup({
+      config: {
+        X1: {
+          status: 'resolved',
+          ready: false,
+          blocked: true,
+          claude_account: 'held@example.com'
+        }
+      },
+      externalPrs: { X1: EXT_ROW },
+      ...retryAccountDeps()
+    });
+    const original = await env.scheduler.dispatchExternalConflict(
+      WS,
+      'X1',
+      'main'
+    );
+    env.runner.finish('X1', { success: false, reason: 'nonzero_exit' });
+    await flush();
+    await flush();
+    holdRetryAccount(env.store);
+
+    await env.scheduler.retryNow(WS, 'X1');
+
+    expect(env.runner.spawnOrder).toEqual(['X1', 'X1']);
+    expect(env.runner.settingsFor('X1').claude_account).toBe(
+      'ready@example.com'
+    );
+    expect(Object.values(env.store.snapshot(WS).attempts).at(-1)).toMatchObject(
+      {
+        account_switched_from: 'held@example.com',
+        retry: { origin_attempt_id: original.attempt_id, attempts: 1 }
+      }
+    );
+  });
+
   test('retains conflict ownership and the rung through concurrent retry clicks', async () => {
     const env = extEnv();
     const original = await env.scheduler.dispatchExternalConflict(
@@ -29968,6 +30085,122 @@ describe('scheduler external-PR conflict dispatch (UI-w0hi §1)', () => {
 });
 
 describe('scheduler review-session dispatch (UI-d7fy §5)', () => {
+  test('defers a review continuation when the candidate becomes held during launch and resumes once', async () => {
+    const bead_id = 'B1';
+    const head_sha = 'b'.repeat(40);
+    const reason = 'review_receipt_missing';
+    const account = 'ready@example.com';
+    let late_hold = '';
+    const env = setup({
+      config: {
+        B1: {
+          status: 'resolved',
+          onSnapshot: () => {
+            if (!late_hold) {
+              const target = env.store.providerHolds.enter({
+                runner: 'claude',
+                origin: WS,
+                target: {
+                  kind: 'usage_limit',
+                  model: 'opus',
+                  account,
+                  detail: 'usage_limit'
+                }
+              });
+              late_hold = String(target?.target_id);
+            }
+          }
+        }
+      },
+      ...retryAccountDeps()
+    });
+    const { store, scheduler, runner } = env;
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: { bead_id, attempt_id: 'impl' }
+    });
+    store.moveToPrWait(WS, {
+      bead_id,
+      attempt_id: 'impl',
+      patch: { status: 'done', finished_at: 1 }
+    });
+    store.enqueueMergeManual(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ bead_id, head_sha, target_base: 'main' }]
+    });
+    store.setMergeHold(WS, { bead_id, at: 2, hold: { reason, head_sha } });
+    const authority = store.snapshot(WS).merge_queue[0].authority;
+    if (!authority) {
+      throw new Error('missing merge authority');
+    }
+    const attempt_id = 'review-original';
+    store.claimAutoReviewDispatch(WS, {
+      bead_id,
+      attempt_id,
+      expected: {
+        authority_id: authority.id,
+        authority_source: authority.source,
+        head_sha,
+        hold_reason: reason
+      }
+    });
+    store.updateAttempt(WS, {
+      attempt_id,
+      patch: {
+        status: 'running',
+        runner: 'claude',
+        repo: '/repo',
+        model: 'opus',
+        effort: 'high',
+        session_id: 'sid-review',
+        claude_account: 'held@example.com'
+      }
+    });
+    holdRetryAccount(store);
+    store.holdProviderAttempt(WS, {
+      attempt_id,
+      runner: 'claude',
+      patch: {
+        status: 'paused',
+        cause: 'provider_outage:usage_limit',
+        finished_at: 10
+      },
+      target: {
+        kind: 'usage_limit',
+        account: 'held@example.com',
+        model: 'opus',
+        detail: 'usage_limit',
+        last_error: '',
+        resets_at: null,
+        rearm_count: 0,
+        attempt_ids: [attempt_id]
+      },
+      auto_switch: { candidate_account: account }
+    });
+
+    await scheduler.consumeProviderAutoResume(WS);
+    await scheduler.consumeProviderAutoResume(WS);
+    const waiting = store.snapshot(WS);
+    store.providerHolds.remove(late_hold);
+    await Promise.all([
+      scheduler.consumeProviderAutoResume(WS),
+      scheduler.consumeProviderAutoResume(WS)
+    ]);
+
+    expect(waiting.merge_queue[0].review_dispatch).toMatchObject({
+      attempt_id,
+      state: 'active'
+    });
+    expect(waiting.auto_resume_pending).toHaveLength(1);
+    expect(runner.spawnOrder).toEqual([bead_id]);
+    expect(runner.settingsFor(bead_id)).toMatchObject({
+      launch_kind: 'review',
+      claude_account: account,
+      resume_session_id: 'sid-review'
+    });
+    expect(store.snapshot(WS).auto_resume_pending).toEqual([]);
+  });
+
   test.each(['claude', 'codex'])(
     'continues only the shared %s review after an account limit before and after landing',
     async (runner) => {
