@@ -34001,6 +34001,7 @@ export function createScheduler(deps) {
           )
         : null;
     if (
+      options.external_wait_resume !== true &&
       (runner_name === 'claude' || runner_name === 'codex') &&
       (ladder_retry ||
         provider_wait_resume ||
