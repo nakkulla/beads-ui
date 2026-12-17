@@ -2489,7 +2489,8 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                 : ''}
               ${monitor_relations}
               ${tile_meta}${resourceUsage(tile.resource, tile.bead_id)}
-              ${discardReceiptTemplate(tile)}${pair_foot} ${times_el}
+              ${discardReceiptTemplate(tile)}${session ? '' : pair_foot}
+              ${times_el}
               <!-- 살아있음만 말하는 비의미적 액센트 (UI-58y2 데스크톱 §실행 타일).
          quick_fix landing의 실제 진행은 위의 별도 진행 줄이 소유한다.
          일시정지된 타일은 살아있지 않으므로 액센트도 없다. -->
