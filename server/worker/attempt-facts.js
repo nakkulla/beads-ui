@@ -24,6 +24,7 @@ import { catalogModelId } from '../../app/utils/execution-defaults.js';
 import { runShell } from '../bd.js';
 import {
   PREREQUISITE_CAPABILITY,
+  PREREQUISITE_CHECK_CAPABILITY,
   negotiatedResultFormat
 } from './result-record.js';
 
@@ -197,7 +198,13 @@ export async function conversationResultFormat(input) {
           result_record_version: 1,
           ...(input.implementation !== false &&
           capabilities[PREREQUISITE_CAPABILITY] === true
-            ? { prerequisite_handoff: true }
+            ? {
+                prerequisite_handoff: true,
+                ...(input.implementation === true &&
+                capabilities[PREREQUISITE_CHECK_CAPABILITY] === true
+                  ? { prerequisite_check: true }
+                  : {})
+              }
             : {})
         };
       }

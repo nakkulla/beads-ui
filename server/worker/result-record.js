@@ -2,7 +2,11 @@ import catalog from '../../generated/contracts/common-settings.json' with { type
 
 const RECORD = catalog.result_record;
 const BEAD = new RegExp(RECORD.target_patterns.bead);
+const CHECK = RECORD.prerequisite.check;
+const BRANCH = new RegExp(`^(?:${CHECK.branch_pattern})$`);
+const SHA = new RegExp(`^(?:${CHECK.sha_pattern})$`);
 export const PREREQUISITE_CAPABILITY = RECORD.prerequisite.capability_field;
+export const PREREQUISITE_CHECK_CAPABILITY = CHECK.capability_field;
 export const RESULT_RECORD_VERSION = RECORD.version;
 const SPECIAL_PREFIXES = ['수정 대기 ·', '자동 진행 ·'];
 const TARGET_PATTERNS = Object.values(RECORD.target_patterns).map(
@@ -27,11 +31,13 @@ export const RESULT_DEFER_TEXT = {
 
 /** @typedef {'handoff'|'takeover'|'hold'} ResultKind */
 /** @typedef {keyof typeof RESULT_DEFER_TEXT} DeferReason */
-/** @typedef {{items: {id:string,condition:string}[],source:'session'|'user',progress:string,remaining:string,decision_ref:string|null}} Prerequisite */
+/** @typedef {{kind:'closed'|'verify'}|{kind:'merge',branch:string,sha:string}} PrerequisiteCheck */
+/** @typedef {{id:string,condition:string,check?:PrerequisiteCheck}} PrerequisiteItem */
+/** @typedef {{items: PrerequisiteItem[],source:'session'|'user',progress:string,remaining:string,decision_ref:string|null}} Prerequisite */
 /** @typedef {{status: 'confirmed'|'reused', kind: ResultKind, display: string, prerequisite?:Prerequisite} | {status: 'deferred', reason: DeferReason, display: string} | {status: 'unhandled', display: string}} ResultRead */
-/** @typedef {{session: string|null, turn: string|null, row: string|null, prerequisite_handoff?:boolean}} ResultBinding */
-/** @typedef {{result_record_version: number|null, result_record_row: string, prerequisite_handoff?:boolean}} ResultFormat */
-/** @typedef {{event_id: string, digest: string, kind: ResultKind, display: string, prerequisite?:Prerequisite}} ConfirmedRecord */
+/** @typedef {{session: string|null, turn: string|null, row: string|null, prerequisite_handoff?:boolean, prerequisite_check?:boolean}} ResultBinding */
+/** @typedef {{result_record_version: number|null, result_record_row: string, prerequisite_handoff?:boolean, prerequisite_check?:boolean}} ResultFormat */
+/** @typedef {{event_id: string, digest: string, kind: ResultKind, display: string, prerequisite?:Prerequisite, prerequisite_check?:boolean, prerequisite_digest?:string}} ConfirmedRecord */
 /** @typedef {{outcome: ResultRead, identity: string, body: string, missing_result_line: boolean, confirmation?: {binding: string, record: ConfirmedRecord}}} ResultEvidence */
 
 /**
@@ -46,6 +52,23 @@ export function negotiatedResultFormat(context) {
     : 'legacy';
 }
 
+/**
+ * Only the observed turn changes after the board pins this conversation.
+ *
+ * @param {Omit<ResultBinding,'turn'>} opening
+ * @param {string|null} turn
+ * @returns {ResultBinding}
+ */
+export function resultBinding(opening, turn) {
+  return {
+    session: opening.session,
+    turn,
+    row: opening.row,
+    prerequisite_handoff: opening.prerequisite_handoff,
+    prerequisite_check: opening.prerequisite_check
+  };
+}
+
 /** @param {ResultFormat} format */
 export function resultRecordEnv(format) {
   if (format.result_record_version !== RESULT_RECORD_VERSION) {
@@ -55,7 +78,12 @@ export function resultRecordEnv(format) {
     [RECORD.negotiation.version_environment]: String(RESULT_RECORD_VERSION),
     [RECORD.negotiation.row_environment]: format.result_record_row,
     ...(format.prerequisite_handoff === true
-      ? { [RECORD.prerequisite.environment]: '1' }
+      ? {
+          [RECORD.prerequisite.environment]: '1',
+          ...(format.prerequisite_check === true
+            ? { [CHECK.environment]: '1' }
+            : {})
+        }
       : {})
   };
 }
@@ -87,11 +115,47 @@ function validLine(value) {
   );
 }
 
+/** @param {any} check */
+function validCheck(check) {
+  const kinds = CHECK.fields_by_kind;
+  if (
+    !check ||
+    typeof check.kind !== 'string' ||
+    !Object.hasOwn(kinds, check.kind)
+  ) {
+    return false;
+  }
+  const fields = kinds[/** @type {keyof typeof kinds} */ (check.kind)];
+  if (
+    Object.keys(check).length !== fields.length ||
+    !fields.every((key) => typeof check[key] === 'string')
+  ) {
+    return false;
+  }
+  if (check.kind !== 'merge') {
+    return true;
+  }
+  const branch = String(check.branch);
+  return (
+    BRANCH.test(branch) &&
+    !branch.startsWith('refs/') &&
+    !branch.includes('..') &&
+    !branch.endsWith('.') &&
+    branch
+      .split('/')
+      .every(
+        (part) => part && !part.startsWith('.') && !part.endsWith('.lock')
+      ) &&
+    SHA.test(check.sha)
+  );
+}
+
 /** @param {any} value
  * @param {string} target
+ * @param {boolean} [checked]
  * @returns {value is Prerequisite}
  */
-export function validPrerequisite(value, target) {
+export function validPrerequisite(value, target, checked = false) {
   const fields = RECORD.prerequisite.fields;
   if (
     !value ||
@@ -109,12 +173,15 @@ export function validPrerequisite(value, target) {
     return false;
   }
   const seen = new Set([target]);
+  const item_keys = Object.keys(checked ? CHECK.item : fields.items[0]);
   for (const item of value.items) {
     if (
       !item ||
       typeof item !== 'object' ||
       Array.isArray(item) ||
-      Object.keys(item).length !== 2 ||
+      Object.keys(item).length !== item_keys.length ||
+      !item_keys.every((key) => Object.hasOwn(item, key)) ||
+      (checked && !validCheck(item.check)) ||
       typeof item.id !== 'string' ||
       BEAD.exec(item.id)?.[0] !== item.id ||
       seen.has(item.id) ||
@@ -174,7 +241,11 @@ function recordError(payload, context) {
     Object.hasOwn(payload, 'prerequisite') &&
     (context.prerequisite_handoff !== true ||
       payload.kind !== RECORD.prerequisite.kind ||
-      !validPrerequisite(payload.prerequisite, payload.target))
+      !validPrerequisite(
+        payload.prerequisite,
+        payload.target,
+        context.prerequisite_check === true
+      ))
   ) {
     return 'invalid_record';
   }
@@ -185,7 +256,7 @@ function recordError(payload, context) {
  * @param {unknown} value
  * @returns {string}
  */
-function canonicalJson(value) {
+export function canonicalJson(value) {
   if (Array.isArray(value)) {
     return `[${value.map(canonicalJson).join(',')}]`;
   }
@@ -294,6 +365,14 @@ export function readResultRecord(message, context, format, confirmed, digest) {
       record: {
         event_id: message.event_id,
         digest: signature,
+        ...(payload.prerequisite && context.prerequisite_check === true
+          ? {
+              prerequisite_check: true,
+              prerequisite_digest: digest(
+                canonicalJson([binding, payload.prerequisite])
+              )
+            }
+          : {}),
         ...extension,
         kind: payload.kind,
         display

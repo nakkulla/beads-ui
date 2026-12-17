@@ -6138,19 +6138,26 @@ describe('same-session conversation return (UI-nuwy)', () => {
     const id = 'UI-one';
     const target = 'UI-two';
     const foreign = 'other-three';
+    const commit = 'a'.repeat(40);
+    const tip = 'b'.repeat(40);
+    const branch = 'release/main';
     /**
      * @param {string} [source]
      * @param {string} [condition]
      * @param {boolean} [multiple]
      * @param {import('./scheduler.js').SchedulerDeps['gitRun']} [gitRun]
      * @param {string|null} [decision_ref]
+     * @param {import('./result-record.js').PrerequisiteCheck} [check]
+     * @param {boolean} [external]
      */
     async function prepare(
       source = 'session',
       condition = '완료',
       multiple = false,
       gitRun,
-      decision_ref = 'session-original/turn-A'
+      decision_ref = 'session-original/turn-A',
+      check,
+      external = false
     ) {
       const env = conversationEnv({
         gitRun,
@@ -6179,12 +6186,13 @@ describe('same-session conversation return (UI-nuwy)', () => {
           stop: 'recovery:authority',
           result_record_version: 1,
           result_record_row: id,
-          prerequisite_handoff: true
+          prerequisite_handoff: true,
+          ...(check ? { prerequisite_check: true } : {})
         }
       });
       const items = [
-        { id: target, condition },
-        ...(multiple ? [{ id: foreign, condition: '완료' }] : [])
+        { id: external ? foreign : target, condition, check },
+        ...(multiple ? [{ id: foreign, condition: '완료', check }] : [])
       ];
       const prerequisite = {
         items,
@@ -6277,56 +6285,77 @@ describe('same-session conversation return (UI-nuwy)', () => {
       }
     );
 
-    test('인계 중단 뒤 확인한 관계부터 잇는다', async ({ onTestFinished }) => {
-      foreign_query_seam.fn = async () => ({
-        ok: true,
-        status: 'in_progress',
-        owner_root: '/foreign',
-        dependencies: []
-      });
-      onTestFinished(() => {
-        foreign_query_seam.fn = null;
-      });
-      const env = await prepare('session', '완료', true);
-      env.add
-        .mockImplementationOnce(async () => {
-          env.root.dependencies.push({ id: target, dependency_type: 'blocks' });
-          throw new Error('response lost');
-        })
-        .mockRejectedValueOnce(new Error('unknown'));
-      await env.reconcile();
-      const store = makeQueueStore();
-      const saved = store.load(WS).interactive_sessions[id + ':inquiry'];
-      const restarted = setup({
-        store,
-        config: env.config,
-        ...{
-          interactiveLauncher: env.launcher,
-          readLastAssistantMessage: readLastAssistantMessage
-        },
-        resolveSessionFile: () => env.transcript.location
-      });
-      Object.assign(restarted.bd, env.bd);
+    test.each([true, false])(
+      '인계 중단 뒤 확인한 관계부터 잇는다 · check %s',
+      async (checked) => {
+        foreign_query_seam.fn = async () => ({
+          ok: true,
+          status: 'in_progress',
+          owner_root: '/foreign',
+          dependencies: []
+        });
+        onTestFinished(() => {
+          foreign_query_seam.fn = null;
+        });
+        const env = await prepare(
+          'session',
+          '완료',
+          true,
+          undefined,
+          undefined,
+          checked ? { kind: 'closed' } : undefined
+        );
+        env.add
+          .mockImplementationOnce(async () => {
+            env.root.dependencies.push({
+              id: target,
+              dependency_type: 'blocks'
+            });
+            throw new Error('response lost');
+          })
+          .mockRejectedValueOnce(new Error('unknown'));
+        await env.reconcile();
+        const store = makeQueueStore();
+        const saved = store.load(WS).interactive_sessions[id + ':inquiry'];
+        const restarted = setup({
+          store,
+          config: env.config,
+          ...{
+            interactiveLauncher: env.launcher,
+            readLastAssistantMessage: readLastAssistantMessage
+          },
+          resolveSessionFile: () => env.transcript.location
+        });
+        Object.assign(restarted.bd, env.bd);
 
-      env.root.dependencies.push({
-        id: foreign,
-        dependency_type: 'blocks',
-        external: true
-      });
-      env.root.ready = false;
-      await restarted.scheduler.reconcileInteractiveSessions(WS);
-      await restarted.scheduler.reconcileInteractiveSessions(WS);
+        env.root.dependencies.push({
+          id: foreign,
+          dependency_type: 'blocks',
+          external: true
+        });
+        env.root.ready = false;
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
 
-      expect(saved?.conversation?.handoff?.prerequisite?.items).toHaveLength(2);
-      expect(saved?.conversation?.handoff?.prerequisite_error).toContain(
-        foreign
-      );
-      expect(env.add).toHaveBeenCalledTimes(2);
-      expect(store.snapshot(WS).attempts[env.attempt().attempt_id].cause).toBe(
-        'prerequisite_unmet'
-      );
-      expect(restarted.runner.spawnOrder).toEqual([]);
-    });
+        expect(saved?.conversation?.handoff?.prerequisite?.items).toHaveLength(
+          2
+        );
+        expect(saved?.conversation?.prerequisite_check).toBe(
+          checked || undefined
+        );
+        expect(saved?.conversation?.handoff?.prerequisite_check).toBe(
+          checked || undefined
+        );
+        expect(saved?.conversation?.handoff?.prerequisite_error).toContain(
+          foreign
+        );
+        expect(env.add).toHaveBeenCalledTimes(2);
+        expect(
+          store.snapshot(WS).attempts[env.attempt().attempt_id].cause
+        ).toBe('prerequisite_unmet');
+        expect(restarted.runner.spawnOrder).toEqual([]);
+      }
+    );
 
     test.each(['cycle', 'conflict', 'awaiting_user', 'unreadable'])(
       '선행 연결을 보류한다 · %s',
@@ -6390,56 +6419,82 @@ describe('same-session conversation return (UI-nuwy)', () => {
       expect(env.runner.spawnOrder).toEqual([id, id]);
     });
 
-    test('등록 중 선행이 모두 닫히면 고유 변경이 남은 작업을 같은 세션에서 재개한다', async () => {
-      const env = await prepare();
-      const head_sha = 'a'.repeat(40);
-      const worktree = env.worktree.pathFor('/repo', id);
-      Object.assign(env.worktree, {
-        observeOwnedByBead: async () => ({
-          ok: true,
-          present: true,
-          path: worktree,
-          branch: id,
-          head_sha,
-          reason: null
-        })
-      });
-      env.worktree.removeIfDiscardable.mockResolvedValue({
-        ok: false,
-        state: 'unique',
-        owned: true,
-        removed: false,
-        cause: 'dirty_unique',
-        identity: {
-          worktree_realpath: worktree,
-          branch: id,
-          head_sha,
-          base_oid: env.attempt().base_oid,
-          status_digest: 'c'.repeat(64)
-        },
-        summary: { unstaged_count: 1 }
-      });
-      env.add.mockImplementationOnce(async () => {
-        env.root.dependencies.push({ id: target, dependency_type: 'blocks' });
-        env.bd.statuses[target] = 'closed';
-      });
-      await env.reconcile();
-      const waiting = env.attempt();
-      env.panes.rows = [];
-      env.setTime(2000);
+    test.each([undefined, commit, 'merge_sha'])(
+      '등록 중 선행이 모두 닫히면 고유 변경이 남은 작업을 같은 세션에서 재개한다 · %s',
+      async (sha) => {
+        const condition = '주 브랜치 반영 뒤 배포 확인';
+        const env = sha
+          ? await prepare(
+              'session',
+              condition,
+              false,
+              gitEvidence(),
+              undefined,
+              { kind: 'merge', branch, sha }
+            )
+          : await prepare();
+        if (sha === 'merge_sha') {
+          env.store.promoteMergedExternal(WS, {
+            bead_id: target,
+            merge_sha: commit
+          });
+          env.store.moveToDone(WS, { bead_id: target });
+        }
+        const head_sha = 'a'.repeat(40);
+        const worktree = env.worktree.pathFor('/repo', id);
+        Object.assign(env.worktree, {
+          observeOwnedByBead: async () => ({
+            ok: true,
+            present: true,
+            path: worktree,
+            branch: id,
+            head_sha,
+            reason: null
+          })
+        });
+        env.worktree.removeIfDiscardable.mockResolvedValue({
+          ok: false,
+          state: 'unique',
+          owned: true,
+          removed: false,
+          cause: 'dirty_unique',
+          identity: {
+            worktree_realpath: worktree,
+            branch: id,
+            head_sha,
+            base_oid: env.attempt().base_oid,
+            status_digest: 'c'.repeat(64)
+          },
+          summary: { unstaged_count: 1 }
+        });
+        env.add.mockImplementationOnce(async () => {
+          env.root.dependencies.push({ id: target, dependency_type: 'blocks' });
+          env.bd.statuses[target] = 'closed';
+        });
+        await env.reconcile();
+        const waiting = env.attempt();
+        env.panes.rows = [];
+        env.setTime(2000);
 
-      await env.reconcile();
+        await env.reconcile();
 
-      expect(waiting).toMatchObject({
-        status: 'waiting',
-        cause: null,
-        cause_detail: { prerequisite_ready: true }
-      });
-      expect(env.runner.spawnOrder).toEqual([id, id]);
-      expect(env.runner.settingsFor(id).resume_session_id).toBe(
-        'session-original'
-      );
-    });
+        expect(waiting).toMatchObject({
+          status: 'waiting',
+          cause: null,
+          cause_detail: { prerequisite_ready: true }
+        });
+        expect(env.runner.spawnOrder).toEqual([id, id]);
+        expect(env.runner.settingsFor(id).resume_session_id).toBe(
+          'session-original'
+        );
+        if (sha) {
+          const prompt = env.runner.spawnedBead(id).prompt;
+          for (const token of [condition, branch, sha, commit, tip]) {
+            expect(prompt).toContain(token);
+          }
+        }
+      }
+    );
 
     test('자동 진행을 끄면 선행이 닫혀도 자리를 유지한다', async () => {
       const env = await prepare();
@@ -6589,10 +6644,17 @@ describe('same-session conversation return (UI-nuwy)', () => {
       expect(env.runner.settingsFor(id).resume_session_id).toBeFalsy();
     });
 
-    test(
-      w4 + ' · 두 번째 선행 대기 뒤에도 첫 사용 예약을 보존한다',
-      async () => {
-        const env = await prepare();
+    test.each([true, false])(
+      w4 + ' · 두 번째 선행 대기 뒤에도 첫 사용 예약을 보존한다 · 첫 check %s',
+      async (checked_first) => {
+        const env = await prepare(
+          'session',
+          '완료',
+          false,
+          undefined,
+          undefined,
+          checked_first ? { kind: 'closed' } : undefined
+        );
         await env.reconcile();
         await env.complete();
         const [child] = children(env, env.attempt().attempt_id);
@@ -6616,7 +6678,8 @@ describe('same-session conversation return (UI-nuwy)', () => {
             stop: 'recovery:authority',
             result_record_version: 1,
             result_record_row: id,
-            prerequisite_handoff: true
+            prerequisite_handoff: true,
+            ...(!checked_first ? { prerequisite_check: true } : {})
           }
         });
         const wire = resultWire({
@@ -6625,7 +6688,13 @@ describe('same-session conversation return (UI-nuwy)', () => {
           turn: 'turn-B',
           kind: 'handoff',
           prerequisite: {
-            items: [{ id: second, condition: '검사 통과' }],
+            items: [
+              {
+                id: second,
+                condition: '검사 통과',
+                ...(!checked_first ? { check: { kind: 'verify' } } : {})
+              }
+            ],
             source: 'session',
             progress: '검증 준비',
             remaining: '추가 검사',
@@ -6651,6 +6720,9 @@ describe('same-session conversation return (UI-nuwy)', () => {
 
         const [next] = children(env, child.attempt_id);
         expect(next.prerequisite_requests).toHaveLength(2);
+        expect(
+          next.prerequisite_requests?.map((item) => item.prerequisite_check)
+        ).toEqual([checked_first || undefined, !checked_first || undefined]);
         expect(next.prerequisite_requests?.[0].use).toEqual({
           attempt_id: child.attempt_id,
           reserved_at: 2000
@@ -6751,6 +6823,325 @@ describe('same-session conversation return (UI-nuwy)', () => {
         env.bd.calls.filter((call) => call.key === 'plan_approval')
       ).toEqual([]);
     });
+
+    /** @param {number} [exit] */
+    function gitEvidence(exit = 0) {
+      return vi.fn(
+        async (
+          /** @type {string[]} */ args,
+          /** @type {{cwd?:string}} */ options
+        ) => {
+          if (args[2] === `refs/heads/${branch}^{commit}` && options.cwd) {
+            return { code: 0, stdout: tip, stderr: '' };
+          }
+          if (args[0] === 'ls-remote') {
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          if (args.includes('--abbrev-ref')) {
+            return {
+              code: 0,
+              stdout: path.basename(options.cwd || ''),
+              stderr: ''
+            };
+          }
+          return {
+            code: args[0] === 'merge-base' ? exit : 1,
+            stdout: '',
+            stderr: ''
+          };
+        }
+      );
+    }
+
+    /** @param {Awaited<ReturnType<typeof prepare>>} env
+     * @param {import('./scheduler.js').SchedulerDeps['gitRun']} [gitRun]
+     */
+    function reload(env, gitRun) {
+      const store = makeQueueStore();
+      store.load(WS);
+      store.setAutoAdvance(WS, true);
+      const restarted = setup({
+        store,
+        config: env.config,
+        gitRun,
+        now: () => 3000,
+        ...{ interactiveLauncher: env.launcher, readLastAssistantMessage },
+        resolveSessionFile: () => env.transcript.location
+      });
+      Object.assign(restarted.bd, env.bd);
+      return restarted;
+    }
+
+    test.each(['verify', 'closed'])(
+      '개설 뒤 재시작해도 설명과 무관하게 %s를 실행한다',
+      async (kind) => {
+        const gitRun = gitEvidence();
+        const condition = '병합 없이 배포 확인';
+        const env = await prepare('user', condition, false, gitRun, null, {
+          kind: kind === 'verify' ? 'verify' : 'closed'
+        });
+        const published = env.transcript.location;
+        env.transcript.location = { ...published, locality: 'missing' };
+        await env.reconcile();
+        expect(env.add).not.toHaveBeenCalled();
+        expect(
+          env.store.snapshot(WS).interactive_sessions[id + ':inquiry']
+            .conversation?.prerequisite_check
+        ).toBe(true);
+        env.transcript.location = published;
+        const restarted = reload(env, gitRun);
+
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        env.panes.rows = [];
+        await restarted.scheduler.reconcileInteractiveSessions(WS);
+        env.bd.statuses[target] = 'closed';
+        env.root.ready = true;
+        const waiting = reload(env, gitRun);
+        await waiting.scheduler.tick(WS);
+        await waiting.scheduler.tick(WS);
+
+        expect(env.add).toHaveBeenCalledOnce();
+        expect(waiting.runner.spawnOrder).toEqual([id]);
+        expect(
+          gitRun.mock.calls.some(
+            ([args]) =>
+              args[0] === 'merge-base' || args[2]?.startsWith('refs/heads/')
+          )
+        ).toBe(false);
+        const prompt = waiting.runner.spawnedBead(id).prompt;
+        expect(prompt).toContain(condition);
+        expect(prompt.includes('직접 확인')).toBe(kind === 'verify');
+      }
+    );
+
+    test.each(['marker', 'target'])(
+      '저장한 선행의 %s 변경을 대기 상태에 둔다',
+      async (change) => {
+        const env = await prepare('session', '검사', false, undefined, null, {
+          kind: 'verify'
+        });
+        await env.reconcile();
+        const prior = env.attempt();
+        const request = structuredClone(prior.prerequisite_requests[0]);
+        if (change === 'marker') {
+          delete request.prerequisite_check;
+        } else {
+          request.prerequisite.items[0].check.kind = 'closed';
+        }
+        env.store.updateAttempt(WS, {
+          attempt_id: prior.attempt_id,
+          patch: { prerequisite_requests: [request] }
+        });
+
+        await env.complete();
+
+        expect(env.runner.spawnOrder).toEqual([id]);
+        expect(env.attempt().status).toBe('waiting');
+      }
+    );
+
+    test.each(
+      [commit, 'merge_sha'].flatMap((sha) =>
+        [true, false].flatMap((external) =>
+          [0, 1, 128].map((exit) => ({ sha, external, exit }))
+        )
+      )
+    )(
+      '소유 저장소의 반영 증거를 재개와 재시도까지 유지한다 · $sha 외부 $external 종료 $exit',
+      async ({ sha, external, exit }) => {
+        const owner = external ? path.join(tmp_state, 'other') : WS;
+        const dependency = external ? foreign : target;
+        const condition = external
+          ? '주 브랜치 반영 뒤 배포 확인'
+          : '주 브랜치 반영';
+        const gitRun = gitEvidence(exit);
+        let closed = false;
+        foreign_query_seam.fn = async () => ({
+          ok: true,
+          status: closed ? 'closed' : 'open',
+          owner_root: owner,
+          dependencies: []
+        });
+        onTestFinished(() => {
+          foreign_query_seam.fn = null;
+        });
+        const env = await prepare(
+          'user',
+          condition,
+          false,
+          gitRun,
+          undefined,
+          { kind: 'merge', branch, sha },
+          external
+        );
+        const completed = sha === 'merge_sha' ? commit : 'c'.repeat(40);
+        if (external) {
+          const file = queueFilePath(owner);
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(
+            file,
+            JSON.stringify({
+              done: [
+                { bead_id: dependency, merge_sha: completed.toUpperCase() },
+                { bead_id: dependency, merge_sha: completed }
+              ]
+            })
+          );
+        } else {
+          env.store.promoteMergedExternal(WS, {
+            bead_id: dependency,
+            merge_sha: completed
+          });
+          env.store.moveToDone(WS, { bead_id: dependency });
+        }
+        await env.reconcile();
+        closed = true;
+
+        await env.complete();
+
+        expect(gitRun).toHaveBeenCalledWith(
+          ['rev-parse', '--verify', `refs/heads/${branch}^{commit}`],
+          { cwd: owner }
+        );
+        expect(gitRun).toHaveBeenCalledWith(
+          ['merge-base', '--is-ancestor', commit, tip],
+          { cwd: owner }
+        );
+        expect(env.runner.spawnOrder).toEqual(exit === 0 ? [id, id] : [id]);
+        if (exit !== 0) {
+          expect(env.store.snapshot(WS).admission[id]?.reason).toContain(
+            dependency
+          );
+          return;
+        }
+        const [child] = children(env, env.attempt().attempt_id);
+        const first = env.runner.spawnedBead(id).prompt;
+        env.store.updateAttempt(WS, {
+          attempt_id: child.attempt_id,
+          patch: {
+            status: 'failed',
+            cause: 'verify_failed:base_not_ancestor',
+            session_id: 'sid-retry',
+            finished_at: 2200
+          }
+        });
+        const retry = reload(env);
+        const resumed = await retry.scheduler.resume(WS, child.attempt_id);
+
+        expect(resumed.ok).toBe(true);
+        for (const prompt of [first, retry.runner.spawnedBead(id).prompt]) {
+          for (const token of [
+            condition,
+            dependency,
+            branch,
+            sha,
+            commit,
+            tip
+          ]) {
+            expect(prompt).toContain(token);
+          }
+          expect(prompt).toMatch(/추가 조건.*확인/);
+        }
+        expect(
+          retry.store.snapshot(WS).attempts[String(resumed.attempt_id)]
+            .prerequisite_requests
+        ).toEqual(child.prerequisite_requests);
+      }
+    );
+
+    test.each(['missing', 'changed'])(
+      '재시도 시 저장한 병합 증거가 %s이면 다시 확인하기 전에는 시작하지 않는다',
+      async (mode) => {
+        const env = await prepare(
+          'user',
+          '반영',
+          false,
+          gitEvidence(),
+          undefined,
+          { kind: 'merge', branch, sha: commit }
+        );
+        await env.reconcile();
+        await env.complete();
+        const [child] = children(env, env.attempt().attempt_id);
+        const requests = structuredClone(child.prerequisite_requests);
+        const evidence = requests?.[0].evidence;
+        if (!requests || !evidence?.items[0].merge) {
+          throw new Error('Missing verified merge');
+        }
+        if (mode === 'missing') {
+          delete requests[0].evidence;
+        } else {
+          evidence.items[0].merge.tip = commit;
+        }
+        env.store.updateAttempt(WS, {
+          attempt_id: child.attempt_id,
+          patch: {
+            status: 'failed',
+            cause: 'verify_failed:base_not_ancestor',
+            session_id: 'sid-retry',
+            finished_at: 2200,
+            prerequisite_requests: requests
+          }
+        });
+        const retry = reload(env, gitEvidence(1));
+
+        const result = await retry.scheduler.resume(WS, child.attempt_id);
+
+        expect(result.ok).toBe(false);
+        expect(retry.runner.spawnOrder).toEqual([]);
+        expect(env.add).toHaveBeenCalledOnce();
+      }
+    );
+
+    test.each(['missing', 'conflict', 'invalid', 'duplicate'])(
+      '재시작해도 완료 기록 전체를 대조한다 · %s',
+      async (mode) => {
+        const gitRun = gitEvidence();
+        const env = await prepare(
+          'session',
+          '주 브랜치 반영',
+          false,
+          gitRun,
+          null,
+          { kind: 'merge', branch, sha: 'merge_sha' }
+        );
+        await env.reconcile();
+        env.panes.rows = [];
+        await env.reconcile();
+        const file = queueFilePath(WS);
+        const queue = JSON.parse(fs.readFileSync(file, 'utf8'));
+        queue.done = [{ bead_id: 'UI-another', merge_sha: commit }];
+        if (mode !== 'missing') {
+          queue.done.push(
+            { bead_id: target, merge_sha: commit },
+            {
+              bead_id: target,
+              merge_sha:
+                mode === 'duplicate'
+                  ? commit.toUpperCase()
+                  : mode === 'invalid'
+                    ? 'damaged'
+                    : tip
+            }
+          );
+        }
+        fs.writeFileSync(file, JSON.stringify(queue));
+        env.bd.statuses[target] = 'closed';
+        env.root.ready = true;
+        const restarted = reload(env, gitRun);
+
+        await restarted.scheduler.tick(WS);
+
+        expect(restarted.runner.spawnOrder).toEqual(
+          mode === 'duplicate' ? [id] : []
+        );
+        if (mode !== 'duplicate') {
+          expect(restarted.store.snapshot(WS).admission[id]?.reason).toContain(
+            target
+          );
+        }
+      }
+    );
 
     test.each([0, 1])(
       '지정 브랜치의 커밋 포함 판정을 따른다 · exit %i',
@@ -57509,54 +57900,125 @@ describe('session lane (UI-lbm5)', () => {
       }
     );
 
-    test('reopens the registered successor after an interrupted grace account switch', async () => {
-      const env = await graceWindow();
-      env.grace();
-      env.answer();
-      await env.scheduler.reconcileInteractiveSessions(WS);
-      env.exit();
-      /** @type {import('./queue-store.js').Attempt|undefined} */
-      let checkpoint;
-      env.launcher.launch.mockImplementationOnce(async () => {
-        checkpoint = Object.values(env.store.snapshot(WS).attempts).find(
-          (attempt) => attempt.resumed_from === env.attempt_id
-        );
-        throw new Error('Interrupted before opening the pane');
-      });
-      await env.scheduler.reconcileInteractiveSessions(WS);
-      expect(checkpoint?.hub_phase).toBe('opening');
-      if (!checkpoint) {
-        throw new Error('Grace continuation was not registered');
-      }
-      env.store.updateAttempt(WS, {
-        attempt_id: checkpoint.attempt_id,
-        patch: checkpoint
-      });
-      const restarted = env.restart();
-
-      await restarted.scheduler.reconcile(WS);
-
-      const queue = restarted.store.snapshot(WS);
-      expect(
-        Object.values(queue.attempts).filter(
-          (a) => a.resumed_from === env.attempt_id
-        )
-      ).toMatchObject([
-        {
-          attempt_id: checkpoint.attempt_id,
-          status: 'running',
-          hub_phase: 'live',
-          claude_account: GRACE_TARGET,
-          auto_resume_kind: 'account_switch'
+    test.each(['plain', 'verified', 'missing', 'target', 'use'])(
+      'reopens the registered successor after an interrupted grace account switch · %s',
+      async (mode) => {
+        const env = await graceWindow();
+        const dependency = 'S1-pre';
+        const condition = `merge ${'c'.repeat(40)} into main`;
+        const use = { attempt_id: env.attempt_id, reserved_at: 1000 };
+        /** @type {import('./queue-store.js').PrerequisiteRequest} */
+        const request = {
+          attempt_id: 'wait-original',
+          launched_at: 500,
+          identity: 'original-answer',
+          binding: JSON.stringify(['original-session', 'turn-A', 'S1']),
+          line: '인계 · 반영 확인',
+          prerequisite: {
+            items: [{ id: dependency, condition }],
+            source: 'user',
+            progress: '구현 저장',
+            remaining: '통합 검사',
+            decision_ref: 'original-session/turn-A'
+          },
+          use
+        };
+        if (mode !== 'plain') {
+          const dependencies = [{ id: dependency, dependency_type: 'blocks' }];
+          Object.assign(env.config.S1, { dependencies });
+          Object.assign(env.bd, { listDeps: async () => dependencies });
+          env.bd.statuses[dependency] = 'closed';
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch: { prerequisite_requests: [request] }
+          });
         }
-      ]);
-      expect(restarted.panes.rows.map((row) => row.attempt_id)).toEqual([
-        checkpoint.attempt_id
-      ]);
-      expect(queue.interactive_sessions['S1:session_lane'].cwd).toBe(
-        env.worktree_path
-      );
-    });
+        env.grace();
+        env.answer();
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        env.exit();
+        /** @type {import('./queue-store.js').Attempt|undefined} */
+        let checkpoint;
+        env.launcher.launch.mockImplementationOnce(async () => {
+          checkpoint = Object.values(env.store.snapshot(WS).attempts).find(
+            (attempt) => attempt.resumed_from === env.attempt_id
+          );
+          throw new Error('Interrupted before opening the pane');
+        });
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(checkpoint?.hub_phase).toBe('opening');
+        if (!checkpoint) {
+          throw new Error('Grace continuation was not registered');
+        }
+        if (mode !== 'plain') {
+          expect(
+            checkpoint.prerequisite_requests?.[0].evidence?.items[0].merge?.tip
+          ).toBe(env.head.oid);
+          expect(
+            env.store.snapshot(WS).attempts[env.attempt_id]
+              .prerequisite_requests
+          ).toEqual([request]);
+        }
+        if (mode === 'target' || mode === 'use') {
+          const changed = structuredClone(request);
+          if (mode === 'target') {
+            changed.prerequisite.items[0].id = 'S1-other';
+          } else {
+            changed.use = { ...use, attempt_id: 'other-use' };
+          }
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch: { prerequisite_requests: [changed] }
+          });
+        }
+        env.store.updateAttempt(WS, {
+          attempt_id: checkpoint.attempt_id,
+          patch: {
+            ...checkpoint,
+            prerequisite_requests:
+              mode === 'missing' ? undefined : checkpoint.prerequisite_requests
+          }
+        });
+        const restarted = env.restart();
+
+        await restarted.scheduler.reconcile(WS);
+
+        const queue = restarted.store.snapshot(WS);
+        if (mode !== 'plain' && mode !== 'verified') {
+          expect(restarted.launcher.launch).not.toHaveBeenCalled();
+          return;
+        }
+        expect(restarted.launcher.launch).toHaveBeenCalledOnce();
+        if (mode === 'verified') {
+          expect(
+            queue.attempts[checkpoint.attempt_id].prerequisite_requests
+          ).toEqual(checkpoint.prerequisite_requests);
+          const prompt = restarted.launchInput().runner_settings.task_prompt;
+          expect(prompt).toContain(condition);
+          expect(prompt).toContain(env.head.oid);
+          expect(prompt).toContain(JSON.stringify(use));
+        }
+        expect(
+          Object.values(queue.attempts).filter(
+            (a) => a.resumed_from === env.attempt_id
+          )
+        ).toMatchObject([
+          {
+            attempt_id: checkpoint.attempt_id,
+            status: 'running',
+            hub_phase: 'live',
+            claude_account: GRACE_TARGET,
+            auto_resume_kind: 'account_switch'
+          }
+        ]);
+        expect(restarted.panes.rows.map((row) => row.attempt_id)).toEqual([
+          checkpoint.attempt_id
+        ]);
+        expect(queue.interactive_sessions['S1:session_lane'].cwd).toBe(
+          env.worktree_path
+        );
+      }
+    );
 
     test('preserves a successor whose pane request may have reached the launcher', async () => {
       const env = await graceWindow();

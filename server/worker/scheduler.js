@@ -264,7 +264,8 @@ import {
 import {
   readLastAssistantMessage as defaultReadLastAssistantMessage,
   parseConversationResult,
-  parseReverifyChoice
+  parseReverifyChoice,
+  resultIdentity
 } from './interactive-progress.js';
 import { createLaunchFeedback } from './launch-feedback.js';
 import { resolutionLineage } from './merge-queue.js';
@@ -277,8 +278,10 @@ import {
 } from './pr-resolution.js';
 import {
   hasDeferReason,
+  needsPrerequisiteEvidence,
   prerequisiteBlock,
   registerPrerequisite,
+  validPrerequisiteRequests,
   verifyPrerequisites
 } from './prerequisite-handoff.js';
 import { inspectProcess, processGroupAlive } from './process-controller.js';
@@ -15454,6 +15457,7 @@ export function createScheduler(deps) {
       ([, result]) =>
         result?.kind === 'handoff' &&
         result.display === handoff.line &&
+        result.prerequisite_check === conversation.prerequisite_check &&
         isDeepStrictEqual(result.prerequisite, request)
     );
     if (
@@ -15463,21 +15467,38 @@ export function createScheduler(deps) {
       conversation.result_record_version !== 1 ||
       conversation.result_record_row !== bead_id ||
       conversation.prerequisite_handoff !== true ||
+      handoff.prerequisite_check !== conversation.prerequisite_check ||
       handoff.source !== 'result_line' ||
       !identity ||
       !match ||
-      !validPrerequisite(request, bead_id)
+      !validPrerequisite(
+        request,
+        bead_id,
+        conversation.prerequisite_check === true
+      )
     ) {
       return hold('인계 기록 불일치');
     }
     const [binding, confirmation] = match;
+    const saved_request = {
+      identity,
+      binding,
+      attempt_id,
+      launched_at,
+      line: handoff.line,
+      prerequisite: request,
+      ...(conversation.prerequisite_check === true
+        ? {
+            prerequisite_check: true,
+            prerequisite_digest: confirmation.prerequisite_digest
+          }
+        : {})
+    };
+    if (!validPrerequisiteRequests([saved_request], bead_id)) {
+      return hold('인계 기록 불일치');
+    }
     const previous = attempt.prerequisite_requests ?? [];
-    if (
-      !Array.isArray(previous) ||
-      previous.some(
-        (item) => !item || !validPrerequisite(item.prerequisite, bead_id)
-      )
-    ) {
+    if (!validPrerequisiteRequests(previous, bead_id)) {
       return hold('이전 인계 기록 불일치');
     }
     if (isPrerequisiteWaitAttempt(attempt)) {
@@ -15486,6 +15507,8 @@ export function createScheduler(deps) {
           item.identity === identity &&
           item.attempt_id === attempt_id &&
           item.launched_at === launched_at &&
+          item.binding === binding &&
+          item.prerequisite_check === conversation.prerequisite_check &&
           isDeepStrictEqual(item.prerequisite, request)
       );
     }
@@ -15544,6 +15567,8 @@ export function createScheduler(deps) {
         !turn ||
         row !== bead_id ||
         !confirmation.event_id ||
+        resultIdentity(confirmation.event_id, true, session, turn) !==
+          identity ||
         !current() ||
         !(await eligible())
       ) {
@@ -15605,17 +15630,7 @@ export function createScheduler(deps) {
           cause: ready ? null : 'prerequisite_unmet',
           ...(head_oid ? { head_oid } : {}),
           awaiting_user_present: false,
-          prerequisite_requests: [
-            ...previous,
-            {
-              identity,
-              binding,
-              attempt_id,
-              launched_at,
-              line: handoff.line,
-              prerequisite: request
-            }
-          ],
+          prerequisite_requests: [...previous, saved_request],
           cause_detail: {
             original_cause: attempt.cause,
             original_detail: attempt.cause_detail,
@@ -22980,7 +22995,13 @@ export function createScheduler(deps) {
           line: parsed.line,
           source: 'result_line',
           ...(outcome?.status === 'confirmed' && outcome.prerequisite
-            ? { prerequisite: outcome.prerequisite, registrations: {} }
+            ? {
+                prerequisite: outcome.prerequisite,
+                registrations: {},
+                ...(conversation.prerequisite_check === true
+                  ? { prerequisite_check: true }
+                  : {})
+              }
             : {}),
           message_at,
           reserved_at: at,
@@ -23583,7 +23604,12 @@ export function createScheduler(deps) {
                   row: record.conversation.result_record_row,
                   ...(record.kind === 'inquiry' &&
                   record.conversation.prerequisite_handoff === true
-                    ? { prerequisite_handoff: true }
+                    ? {
+                        prerequisite_handoff: true,
+                        ...(record.conversation.prerequisite_check === true
+                          ? { prerequisite_check: true }
+                          : {})
+                      }
                     : {}),
                   confirmed: record.conversation.confirmed_results ?? {}
                 }
@@ -25280,6 +25306,10 @@ export function createScheduler(deps) {
     return (
       current?.attempt_id === prior.attempt_id &&
       current.status === prior.status &&
+      isDeepStrictEqual(
+        current.prerequisite_requests,
+        prior.prerequisite_requests
+      ) &&
       !isWithdrawnAttempt(current) &&
       !current.dismissed_at &&
       !isOpenConversation(inquiry) &&
@@ -25317,6 +25347,57 @@ export function createScheduler(deps) {
       recordSkipReason(workspace, prior.bead_id, result.reason);
     }
     return result;
+  }
+
+  /**
+   * A child's first launch may have verified a parent request that lacked
+   * evidence. Compare the request and its use before validating that proof.
+   *
+   * @param {Attempt['prerequisite_requests']} requests
+   */
+  function prerequisiteInputs(requests) {
+    return Array.isArray(requests)
+      ? requests.map((request) => ({ ...request, evidence: undefined }))
+      : requests;
+  }
+
+  /**
+   * A wait always needs fresh observations. A continuation can reuse only
+   * the evidence bound to its own saved requests.
+   *
+   * @param {string} workspace
+   * @param {Attempt|undefined} prior
+   */
+  async function launchPrerequisites(workspace, prior) {
+    if (!prior) {
+      return null;
+    }
+    if (requiresPrerequisites(prior)) {
+      return checkPrerequisiteReturn(workspace, prior);
+    }
+    const requests = prior.prerequisite_requests;
+    if (requests === undefined) {
+      return null;
+    }
+    if (
+      !validPrerequisiteRequests(requests, prior.bead_id) ||
+      !requests.length
+    ) {
+      const reason = '선행 인계 기록 미확인';
+      recordSkipReason(workspace, prior.bead_id, reason);
+      return { ok: /** @type {const} */ (false), reason };
+    }
+    if (needsPrerequisiteEvidence(requests)) {
+      return checkPrerequisiteReturn(workspace, prior);
+    }
+    return {
+      ok: /** @type {const} */ (true),
+      requests,
+      block: prerequisiteBlock(
+        requests,
+        deps.store.snapshot(workspace).attempts
+      )
+    };
   }
 
   /**
@@ -25439,9 +25520,9 @@ export function createScheduler(deps) {
       }
       const waiting = latestImplementationAttempt(dispatch_snapshot, bead_id);
       const returning = requiresPrerequisites(waiting);
-      const requests = returning
-        ? waiting.prerequisite_requests
-        : (options.retry_source ?? source)?.prerequisite_requests;
+      const prerequisite_source = returning
+        ? waiting
+        : (options.retry_source ?? source);
       if (returning) {
         if (
           !ownsPrerequisiteReturn(dispatch_snapshot, waiting) ||
@@ -26077,13 +26158,15 @@ export function createScheduler(deps) {
         }
       };
 
-      const checked_return = returning
-        ? await checkPrerequisiteReturn(workspace, waiting)
-        : null;
+      const checked_return = await launchPrerequisites(
+        workspace,
+        prerequisite_source
+      );
       if (checked_return && !checked_return.ok) {
         await abortPreparedLaunch(checked_return.reason);
         return;
       }
+      const requests = checked_return?.requests;
 
       // Every awaited preparation step above can change readiness or queue
       // placement. Re-read both immediately before the first durable launch
@@ -26422,11 +26505,7 @@ export function createScheduler(deps) {
         }),
         snap.quick_fix_review
       );
-      const handoff_block =
-        checked_return?.block ??
-        (requests?.length
-          ? prerequisiteBlock(requests, dispatch_snapshot.attempts)
-          : null);
+      const handoff_block = checked_return?.block;
       const quick_fix_block = handoff_block
         ? [review_block, handoff_block].filter(Boolean).join('\n\n')
         : review_block;
@@ -31216,10 +31295,9 @@ export function createScheduler(deps) {
       return checked_return;
     }
     const prerequisite_block =
-      checked_return?.block ??
-      (prerequisite_return
+      prerequisite_return && !checked_return
         ? await prerequisiteReturnBlock(workspace, prior)
-        : null);
+        : null;
     /**
      * Render after continuation resolution so prior prose enters only once.
      *
@@ -34729,17 +34807,6 @@ export function createScheduler(deps) {
     ]
       .filter(Boolean)
       .join('\n\n');
-    const launch_queue = deps.store.snapshot(workspace);
-    const requests =
-      launch_queue.attempts[new_attempt_id]?.prerequisite_requests ??
-      prior.prerequisite_requests;
-    const prompt =
-      requests?.length &&
-      (!requiresPrerequisites(prior) || options.relaunch_child_id)
-        ? [resumed_prompt, prerequisiteBlock(requests, launch_queue.attempts)]
-            .filter(Boolean)
-            .join('\n\n')
-        : resumed_prompt;
     const target_base =
       typeof prior.target_base === 'string' ? prior.target_base : 'main';
     const quickfix_lane = laneOfRoute(bead_snapshot.route) === 'quick_fix';
@@ -34806,13 +34873,28 @@ export function createScheduler(deps) {
         return { ok: false, reason: 'agy_review_launch_unconfirmed' };
       }
     }
-    if (requiresPrerequisites(prior)) {
-      const checked = await checkPrerequisiteReturn(workspace, prior);
-      if (!checked.ok) {
-        serial_lease.release();
-        return checked;
-      }
+    const saved_child = options.relaunch_child_id
+      ? deps.store.snapshot(workspace).attempts[new_attempt_id]
+      : undefined;
+    if (
+      saved_child &&
+      !isDeepStrictEqual(
+        prerequisiteInputs(saved_child.prerequisite_requests),
+        prerequisiteInputs(prior.prerequisite_requests)
+      )
+    ) {
+      serial_lease.release();
+      return { ok: false, reason: '선행 인계 기록 미확인' };
     }
+    const checked = await launchPrerequisites(workspace, saved_child ?? prior);
+    if (checked && !checked.ok) {
+      serial_lease.release();
+      return checked;
+    }
+    const requests = checked?.requests;
+    const prompt = checked
+      ? [resumed_prompt, checked.block].filter(Boolean).join('\n\n')
+      : resumed_prompt;
     const revalidated = await revalidateContinuationForAttempt(
       workspace,
       prior,
@@ -35079,10 +35161,13 @@ export function createScheduler(deps) {
       }
       if (
         recovery_child
-          ? recovery_child.transport === 'hub' &&
+          ? (recovery_child.transport === 'hub' || !!requests?.length) &&
             !deps.store.updateAttempt(workspace, {
               attempt_id: new_attempt_id,
               patch: {
+                ...(requests?.length
+                  ? { prerequisite_requests: requests }
+                  : {}),
                 transport: undefined,
                 hub_phase: undefined,
                 started_at: null

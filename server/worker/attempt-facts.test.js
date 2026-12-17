@@ -1148,21 +1148,31 @@ test('resolves the Antigravity publisher in its installed workflow skill', () =>
   );
 });
 
-test.each([true, false, 'true', null])(
-  'pins only boolean prerequisite support from v1 (%j)',
-  async (flag) => {
+test.each([
+  [true, true],
+  [true, false],
+  [true, undefined],
+  [true, 1],
+  [true, 'true'],
+  [false, true],
+  ['true', true],
+  [null, true]
+])(
+  'pins only boolean prerequisite support from v1 (%j, %j)',
+  async (flag, check) => {
     const home_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'publisher-'));
     onTestFinished(() => removeTempDir(home_dir));
     const publisher = resultPublisherPath('codex', home_dir);
     fs.mkdirSync(path.dirname(publisher), { recursive: true });
     fs.writeFileSync(
       publisher,
-      `print('${JSON.stringify({ result_record_versions: [1], prerequisite_handoff: flag })}')`
+      `print('${JSON.stringify({ result_record_versions: [1], prerequisite_handoff: flag, prerequisite_check: check })}')`
     );
 
     const format = await conversationResultFormat({
       runner: 'codex',
       row: 'UI-one',
+      implementation: true,
       home_dir,
       getConfig: () => ({})
     });
@@ -1170,7 +1180,10 @@ test.each([true, false, 'true', null])(
     expect(resultRecordEnv(format)).toEqual({
       WORKFLOW_RESULT_RECORD_VERSION: '1',
       WORKFLOW_RESULT_ROW: 'UI-one',
-      ...(flag === true ? { WORKFLOW_PREREQUISITE_HANDOFF: '1' } : {})
+      ...(flag === true ? { WORKFLOW_PREREQUISITE_HANDOFF: '1' } : {}),
+      ...(flag === true && check === true
+        ? { WORKFLOW_PREREQUISITE_CHECK: '1' }
+        : {})
     });
   }
 );

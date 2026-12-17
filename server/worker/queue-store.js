@@ -38,6 +38,7 @@
  * @property {string} [cleanup_target_sha] - Containing deployment target observed during cleanup.
  * @property {string} [cleanup_head_sha] - PR head associated with that cleanup.
  * @property {string|null} [merge_sha] - Observed merge commit for this row.
+ * @property {(string|null)[]} [other_merge_shas] - Additional evidence from duplicate done rows.
  * @property {string|null} [cleanup_cursor] - Next post-merge cleanup step.
  * @property {string|null} [head_ref] - Branch identity retained for deferred cleanup.
  * @property {string|null} [pr_url] - PR URL retained for deferred notification.
@@ -734,10 +735,22 @@
  * `started_at` is written durably right before the exit is called, so a
  * restart never runs it a second time.
  *
- * @typedef {{attempt_id:string,launched_at:number,identity:string,binding:string,line:string,prerequisite:import('./result-record.js').Prerequisite,use?:{attempt_id:string,reserved_at:number}}} PrerequisiteRequest
+ * @typedef {import('./result-record.js').PrerequisiteItem & {owner_root:string,close_reason:string,closed_at:number|string|null,merge?:{branch:string,commit:string,tip:string}}} PrerequisiteEvidence
+ * @typedef {Object} PrerequisiteRequest
+ * @property {string} attempt_id
+ * @property {number} launched_at
+ * @property {string} identity
+ * @property {string} binding
+ * @property {string} line
+ * @property {import('./result-record.js').Prerequisite} prerequisite
+ * @property {boolean} [prerequisite_check]
+ * @property {string} [prerequisite_digest]
+ * @property {{items:PrerequisiteEvidence[],digest:string}} [evidence]
+ * @property {{attempt_id:string,reserved_at:number}} [use]
  * @typedef {{state:'pending'|'confirmed'|'blocked',reason:string|null,writes?:number}} Registration
  * @typedef {Object} ConversationHandoff
  * @property {import('./result-record.js').Prerequisite} [prerequisite]
+ * @property {boolean} [prerequisite_check]
  * @property {Record<string, Registration>} [registrations]
  * @property {string} [prerequisite_error]
  * @property {string} line
@@ -765,6 +778,7 @@
  * @property {number|null} processed_message_at
  * @property {number|null} [result_record_version]
  * @property {boolean} [prerequisite_handoff]
+ * @property {boolean} [prerequisite_check]
  * @property {string} [result_record_row]
  * @property {string} [processed_result_identity]
  * @property {Record<string, import('./result-record.js').ConfirmedRecord>} [confirmed_results]
@@ -4615,6 +4629,15 @@ function normalizeEntry(entry) {
     merge_sha: isSha(entry.merge_sha)
       ? String(entry.merge_sha).toLowerCase()
       : null,
+    ...(Object.hasOwn(entry, 'other_merge_shas')
+      ? {
+          other_merge_shas: Array.isArray(entry.other_merge_shas)
+            ? entry.other_merge_shas.map((sha) =>
+                isSha(sha) ? sha.toLowerCase() : null
+              )
+            : [null]
+        }
+      : {}),
     cleanup_cursor:
       typeof entry.cleanup_cursor === 'string' &&
       entry.cleanup_cursor.length > 0
@@ -4656,23 +4679,33 @@ function makeQueueEntry(bead_id, added_at) {
 
 /**
  * @param {unknown} arr
+ * @param {boolean} [done]
  * @returns {QueueEntry[]}
  */
-function normalizeLane(arr) {
+function normalizeLane(arr, done = false) {
   if (!Array.isArray(arr)) {
     return [];
   }
-  /** @type {QueueEntry[]} */
-  const out = [];
-  const seen = new Set();
+  /** @type {Map<string,QueueEntry>} */
+  const seen = new Map();
   for (const raw of arr) {
     const e = normalizeEntry(raw);
-    if (e && !seen.has(e.bead_id)) {
-      seen.add(e.bead_id);
-      out.push(e);
+    if (!e) {
+      continue;
+    }
+    const first = seen.get(e.bead_id);
+    if (!first) {
+      seen.set(e.bead_id, e);
+    } else if (done) {
+      // One visible lane row must not hide conflicting completion records.
+      first.other_merge_shas = [
+        ...(first.other_merge_shas ?? []),
+        e.merge_sha ?? null,
+        ...(e.other_merge_shas ?? [])
+      ];
     }
   }
-  return out;
+  return [...seen.values()];
 }
 
 /**
@@ -5068,6 +5101,9 @@ function normalizeConversation(raw) {
           started_at: finiteOrNull(handoff_raw.started_at),
           // Never downgrade a malformed reservation to an ordinary handoff.
           // The scheduler checks the original confirmation before every effect.
+          ...(handoff_raw.prerequisite_check === true
+            ? { prerequisite_check: true }
+            : {}),
           ...(Object.hasOwn(handoff_raw, 'prerequisite')
             ? {
                 prerequisite:
@@ -5103,7 +5139,12 @@ function normalizeConversation(raw) {
           result_record_version: raw.result_record_version === 1 ? 1 : null,
           ...(raw.result_record_version === 1 &&
           raw.prerequisite_handoff === true
-            ? { prerequisite_handoff: true }
+            ? {
+                prerequisite_handoff: true,
+                ...(raw.prerequisite_check === true
+                  ? { prerequisite_check: true }
+                  : {})
+              }
             : {})
         }
       : {}),
@@ -8145,7 +8186,7 @@ function normalizeQueue(raw) {
   // the old regime is not retroactively re-filed as "awaiting a merge click"
   // (worker-phase2 §9 — never rewrite a queue the user built).
   q.pr_wait = normalizeLane(raw.pr_wait);
-  q.done = normalizeLane(raw.done);
+  q.done = normalizeLane(raw.done, true);
   q.placement_strategy = placementStrategy(raw.placement_strategy);
   // Serial lanes (UI-04vo §1). Single-membership invariant across the waiting
   // area: the parallel lane wins first, then lanes in slot order. Entries of a
