@@ -342,6 +342,7 @@ export function createDetailPanel(mount_element, options) {
   /** @type {number|null} */
   let last_comment_count = null;
   let comments_error = false;
+  let comments_loading = false;
   let comment_draft = '';
   let comment_sending = false;
   // Guards a late reply from an issue the reader has already left.
@@ -354,6 +355,7 @@ export function createDetailPanel(mount_element, options) {
     comments_loaded_for = null;
     last_comment_count = null;
     comments_error = false;
+    comments_loading = false;
     comment_draft = '';
     comment_sending = false;
     comments_request_seq += 1;
@@ -363,12 +365,6 @@ export function createDetailPanel(mount_element, options) {
   /**
    * Fetch the comment list for one issue.
    *
-   * The failure branch needs a transport that propagates its rejection; the
-   * production one in `main.js` swallows every error into `[]`, where an empty
-   * list is also a legitimate success value. There it degrades to the
-   * "댓글 없음" empty state rather than the failure line — fail-quiet either way,
-   * and the rest of the panel is untouched.
-   *
    * @param {string} id
    */
   async function fetchComments(id) {
@@ -376,12 +372,17 @@ export function createDetailPanel(mount_element, options) {
       return;
     }
     const seq = ++comments_request_seq;
+    comments_loading = true;
+    comments_error = false;
     try {
       const res = await Promise.resolve(transport('get-comments', { id }));
       if (seq !== comments_request_seq || id !== current_id) {
         return;
       }
-      comments = Array.isArray(res) ? res : [];
+      if (!Array.isArray(res)) {
+        throw new Error('invalid comments');
+      }
+      comments = res;
       comments_error = false;
     } catch {
       if (seq !== comments_request_seq || id !== current_id) {
@@ -389,6 +390,7 @@ export function createDetailPanel(mount_element, options) {
       }
       comments_error = true;
     }
+    comments_loading = false;
     doRender();
   }
 
@@ -465,6 +467,8 @@ export function createDetailPanel(mount_element, options) {
       if (Array.isArray(res) && res.length > 0) {
         ok = true;
         if (id === current_id) {
+          comments_request_seq++;
+          comments_loading = false;
           comments = res;
           comments_error = false;
           comment_draft = '';
@@ -484,6 +488,12 @@ export function createDetailPanel(mount_element, options) {
   }
 
   const comment_handlers = {
+    onRetry: () => {
+      if (current_id) {
+        void fetchComments(current_id);
+        doRender();
+      }
+    },
     onToggle: toggleReport,
     onDraftInput: onCommentDraftInput,
     onSubmit: submitComment
@@ -603,6 +613,8 @@ export function createDetailPanel(mount_element, options) {
   // 없고, 실패·빈 응답은 행 없음이다.
   /** @type {SessionRefView[]} */
   let session_refs = [];
+  let refs_loading = false;
+  let refs_failed = false;
   /** @type {string|null} */
   let session_refs_loaded_for = null;
   // Guards a late reply from an issue (or workspace) the reader has already left.
@@ -625,6 +637,8 @@ export function createDetailPanel(mount_element, options) {
   }
 
   function resetSessionRefs() {
+    refs_loading = false;
+    refs_failed = false;
     session_refs = [];
     session_refs_loaded_for = null;
     session_refs_request_seq += 1;
@@ -639,6 +653,8 @@ export function createDetailPanel(mount_element, options) {
       return;
     }
     const seq = ++session_refs_request_seq;
+    refs_loading = true;
+    refs_failed = false;
     /** @type {any} */
     let res;
     try {
@@ -651,7 +667,11 @@ export function createDetailPanel(mount_element, options) {
     if (seq !== session_refs_request_seq || key !== session_refs_loaded_for) {
       return;
     }
-    session_refs = res && Array.isArray(res.sessions) ? res.sessions : [];
+    refs_loading = false;
+    refs_failed = !Array.isArray(res?.sessions);
+    if (!refs_failed) {
+      session_refs = res.sessions;
+    }
     doRender();
   }
 
@@ -3731,6 +3751,7 @@ export function createDetailPanel(mount_element, options) {
             expanded: comments_expanded,
             draft: comment_draft,
             sending: comment_sending,
+            loading: comments_loading,
             error: comments_error
           })}
           ${notesTemplate(data)} ${labelsTemplate(data)}
@@ -3746,16 +3767,53 @@ export function createDetailPanel(mount_element, options) {
             },
             { onToggle: toggleTaskPrompt }
           )}
-          ${sessionHistoryTemplate(
-            attemptsForBead(),
-            session_handlers,
-            {
-              total: total_usage,
-              expanded: usage_expanded,
-              catalog: runnerCatalog()
-            },
-            session_refs
-          )}
+          ${bead_detail?.get().loading
+            ? html`<div class="ui-notice" role="status">
+                세션과 워커 이력
+                ${worker_timeline.length ? '갱신 중' : '불러오는 중…'}
+              </div>`
+            : ''}
+          ${refs_loading || refs_failed
+            ? html`<div class="ui-notice" role="status">
+                ${refs_loading
+                  ? '참조 세션 불러오는 중…'
+                  : '참조 세션 조회 실패'}
+                ${refs_failed
+                  ? html`<button
+                      type="button"
+                      class="op-btn detail-history-read"
+                      @click=${() => {
+                        if (current_id && session_refs_loaded_for) {
+                          void fetchSessionRefs(
+                            current_id,
+                            session_refs_loaded_for
+                          );
+                          doRender();
+                        }
+                      }}
+                    >
+                      다시 불러오기
+                    </button>`
+                  : ''}
+              </div>`
+            : ''}
+          ${(refs_loading ||
+            refs_failed ||
+            bead_detail?.get().loading ||
+            bead_detail?.get().failed) &&
+          !attemptsForBead().length &&
+          !session_refs.length
+            ? ''
+            : sessionHistoryTemplate(
+                attemptsForBead(),
+                session_handlers,
+                {
+                  total: total_usage,
+                  expanded: usage_expanded,
+                  catalog: runnerCatalog()
+                },
+                session_refs
+              )}
           ${bead_detail?.get().attempts.cursor
             ? html`<button
                 type="button"

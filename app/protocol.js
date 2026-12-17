@@ -38,7 +38,11 @@
  */
 
 /**
- * @typedef {Record<string, unknown> & { external_waits?: ExternalWaitObservation[], external_wait_feedback?: Record<string, ExternalWaitFeedback>, wait_reasons?: WaitReason[] }} WorkerQueueSnapshot
+ * @typedef {'restricted'|'unreadable'} SessionLogReadError
+ * @typedef {{id:string,attempt_id:string,launch_id?:string,lines:unknown[],last_event_at:number|null,expired?:boolean,notice?:string,read_error?:SessionLogReadError}} SessionLogSnapshot
+ * @typedef {{bead_id:string,feedback_id?:string,root_dir?:string}} LaunchRequest
+ * @typedef {{feedback_id:string,operation:'start'|'retry',stage:'checking'|'worktree'|'install'|'rechecking'|'session'|'waiting'|'failed'|'launched',attempt_id?:string,source_attempt_id?:string,reason?:string,runner?:string,next_check_at?:number}} LaunchFeedback
+ * @typedef {Record<string, unknown> & { launch_feedback?: Record<string,LaunchFeedback>, external_waits?: ExternalWaitObservation[], external_wait_feedback?: Record<string, ExternalWaitFeedback>, wait_reasons?: WaitReason[] }} WorkerQueueSnapshot
  */
 
 /**

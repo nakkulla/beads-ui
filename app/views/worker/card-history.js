@@ -48,6 +48,13 @@ export function createCardHistory(store, changed) {
         return '';
       }
       return html`
+        ${detail.loading
+          ? html`<div class="ui-notice" role="status">
+              ${detail.events.items.length
+                ? '이력 갱신 중…'
+                : '이력 불러오는 중…'}
+            </div>`
+          : ''}
         ${workerTimelineTemplate({
           events: detail.events.items,
           shown: detail.events.items.length

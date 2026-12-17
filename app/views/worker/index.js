@@ -128,6 +128,7 @@ import {
   tokenChipTemplate,
   waitBody
 } from './lanes.js';
+import { createLaunchRequests } from './launch-feedback.js';
 import { setMergeLiveViewActive } from './merge-live-progress.js';
 import {
   createPlacementPreview,
@@ -563,10 +564,12 @@ const WORKER_CLIENT_IDS = [
  * Create the Worker console view.
  *
  * @param {HTMLElement} mount_element - Element to render into.
- * @param {{ preview?: boolean, subscribePlacementRefresh?: import('./placement-refresh.js').PlacementRefreshSubscribe, transport?: (type: string, payload?: unknown) => Promise<any>, issueStores?: any, queueStore?: any, beadDetailStore?: ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>, sessionLogStore?: any, execPresetStore?: any, modelVisibilityStore?: any, timingSettingsStore?: any, gotoIssue?: (id: string) => void, getWorkspacePath?: () => (string|undefined), switchWorkspace?: (root_dir: string) => Promise<unknown>, openDoc?: (doc: import('../stepper.js').StepperDoc) => void, doneRange?: import('../../data/closed-range.js').DoneRange, onDoneRangeChange?: (range: import('../../data/closed-range.js').DoneRange) => void, onNewIssue?: () => void }} [options]
+ * @param {{ preview?: boolean, launches?:ReturnType<typeof createLaunchRequests>, subscribePlacementRefresh?: import('./placement-refresh.js').PlacementRefreshSubscribe, transport?: (type: string, payload?: unknown) => Promise<any>, issueStores?: any, queueStore?: any, beadDetailStore?: ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>, sessionLogStore?: any, execPresetStore?: any, modelVisibilityStore?: any, timingSettingsStore?: any, gotoIssue?: (id: string) => void, getWorkspacePath?: () => (string|undefined), switchWorkspace?: (root_dir: string) => Promise<unknown>, openDoc?: (doc: import('../stepper.js').StepperDoc) => void, doneRange?: import('../../data/closed-range.js').DoneRange, onDoneRangeChange?: (range: import('../../data/closed-range.js').DoneRange) => void, onNewIssue?: () => void }} [options]
  * @returns {{ load: () => void, pause: () => void, closeCardHistory: () => void, refreshSessionDefaults: () => void, enableDrag: (enabled:boolean) => void, destroy: () => void }}
  */
 export function createWorkerView(mount_element, options = {}) {
+  const launches = options.launches ?? createLaunchRequests();
+  const stopLaunches = launches.subscribe(doRender);
   /** @type {Set<string>} */
   const external_actions = new Set();
 
@@ -1176,12 +1179,9 @@ export function createWorkerView(mount_element, options = {}) {
     if (!transport || !bead_id) {
       return;
     }
-    const res = /** @type {any} */ (
-      await transport('worker-attempt-retry-now', { bead_id })
+    await launches.run(rootDir(), bead_id, 'retry', (feedback_id) =>
+      transport('worker-attempt-retry-now', { bead_id, feedback_id })
     );
-    if (res && res.retried === false && res.reason) {
-      showToast(`지금 재시도 거부: ${res.reason}`, 'error', 2400);
-    }
   }
 
   /**
@@ -1542,21 +1542,9 @@ export function createWorkerView(mount_element, options = {}) {
     if (!transport || !bead_id) {
       return;
     }
-    const res = /** @type {any} */ (
-      await transport('worker-queue-start-now', { bead_id })
+    await launches.run(rootDir(), bead_id, 'start', (feedback_id) =>
+      transport('worker-queue-start-now', { bead_id, feedback_id })
     );
-    adopt(res);
-    if (res && res.ok === false) {
-      showToast(
-        `지금 시작 거부: ${
-          res.reason === 'not_waiting'
-            ? '이 이슈는 더 이상 대기 레인에 없습니다'
-            : res.reason || ''
-        }`,
-        'error',
-        2800
-      );
-    }
   }
 
   /**
@@ -2024,7 +2012,7 @@ export function createWorkerView(mount_element, options = {}) {
       hygiene_shelf: true,
       groups: 'all'
     });
-    return current_lanes;
+    return launches.decorate(current_lanes, input.workspaces);
   }
 
   /**
@@ -4870,6 +4858,10 @@ export function createWorkerView(mount_element, options = {}) {
       }
     },
     destroy() {
+      stopLaunches();
+      if (!options.launches) {
+        launches.clear();
+      }
       placement_preview.resetRefresh();
       card_history.close();
       stopGraceTimer();

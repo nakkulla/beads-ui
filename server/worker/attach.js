@@ -3912,14 +3912,30 @@ export function initWorkerRuntime(input) {
  * No-op (resolved) otherwise — this is what keeps ws-handler tests hermetic.
  *
  * @param {string} workspace_root
+ * @param {import('../../app/protocol.js').LaunchRequest} [request]
  * @returns {Promise<void>}
  */
-export async function tickWorkerQueue(workspace_root) {
+export async function tickWorkerQueue(workspace_root, request) {
   const att = ATTACHMENTS.get(keyFor(workspace_root));
   if (!att) {
     return;
   }
-  await att.scheduler.tick(keyFor(workspace_root));
+  const key = keyFor(workspace_root);
+  if (request) {
+    await att.scheduler.tick(key, request);
+  } else {
+    await att.scheduler.tick(key);
+  }
+}
+
+/** @param {string} workspace_root
+ * @param {Record<string,any>} queue */
+export function workerLaunchFeedback(workspace_root, queue) {
+  const key = keyFor(workspace_root);
+  return ATTACHMENTS.get(key)?.scheduler?.launchFeedback?.(
+    key,
+    /** @type {import('./queue-store.js').Queue} */ (queue)
+  );
 }
 
 /**
@@ -4283,14 +4299,22 @@ export async function withdrawWorkerAttempt(workspace_root, attempt_id) {
  *
  * @param {string} workspace_root
  * @param {string} bead_id
+ * @param {string} [feedback_id]
  * @returns {Promise<{ ok: boolean, reason?: string }>}
  */
-export async function retryWorkerBeadNow(workspace_root, bead_id) {
+export async function retryWorkerBeadNow(workspace_root, bead_id, feedback_id) {
   const att = ATTACHMENTS.get(keyFor(workspace_root));
   if (!att) {
     return { ok: false, reason: 'no_attachment' };
   }
-  return att.scheduler.retryNow(keyFor(workspace_root), bead_id);
+  return feedback_id
+    ? att.scheduler.retryNow(
+        keyFor(workspace_root),
+        bead_id,
+        undefined,
+        feedback_id
+      )
+    : att.scheduler.retryNow(keyFor(workspace_root), bead_id);
 }
 
 /**

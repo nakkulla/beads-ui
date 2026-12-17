@@ -1,5 +1,6 @@
 import { ISSUE_TYPES, typeLabel } from '../utils/issue-type.js';
 import { priority_levels } from '../utils/priority.js';
+import { lostReply } from './settings-dialog/save-confirmation.js';
 
 /**
  * Create and manage the New Issue dialog (native <dialog>).
@@ -82,6 +83,16 @@ export function createNewIssueDialog(mount_element, sendFn) {
   const btn_close = /** @type {HTMLButtonElement} */ (
     dialog.querySelector('.new-issue__close')
   );
+  let generation = 0;
+  let deadline = 0;
+  const unknown =
+    '이슈 생성 결과를 확인하지 못했습니다 · 목록에서 제목을 먼저 확인하세요';
+
+  function release() {
+    generation++;
+    window.clearTimeout(deadline);
+    setBusy(false);
+  }
 
   // Populate selects
   function populateSelects() {
@@ -110,6 +121,7 @@ export function createNewIssueDialog(mount_element, sendFn) {
   populateSelects();
 
   function requestClose() {
+    release();
     try {
       if (typeof dialog.close === 'function') {
         dialog.close();
@@ -125,6 +137,8 @@ export function createNewIssueDialog(mount_element, sendFn) {
    * @param {boolean} is_busy
    */
   function setBusy(is_busy) {
+    error_box.className = is_busy ? 'ui-notice' : 'new-issue__error';
+    btn_create.setAttribute('aria-busy', String(is_busy));
     input_title.disabled = is_busy;
     sel_type.disabled = is_busy;
     sel_priority.disabled = is_busy;
@@ -132,7 +146,6 @@ export function createNewIssueDialog(mount_element, sendFn) {
     input_description.disabled = is_busy;
     btn_cancel.disabled = is_busy;
     btn_create.disabled = is_busy;
-    btn_create.textContent = is_busy ? 'Creating…' : 'Create';
   }
 
   function clearError() {
@@ -183,6 +196,9 @@ export function createNewIssueDialog(mount_element, sendFn) {
    * @returns {Promise<void>}
    */
   async function createNow() {
+    if (btn_create.disabled) {
+      return;
+    }
     clearError();
     const title = String(input_title.value || '').trim();
     if (title.length === 0) {
@@ -211,22 +227,43 @@ export function createNewIssueDialog(mount_element, sendFn) {
       payload.description = desc;
     }
 
+    const request = ++generation;
     setBusy(true);
+    setError('이슈 생성 요청 중');
+    deadline = window.setTimeout(() => {
+      if (request === generation) {
+        setBusy(false);
+        setError(unknown);
+      }
+    }, 30000);
     try {
       await sendFn('create-issue', payload);
-    } catch {
-      setBusy(false);
-      setError('Failed to create issue');
+    } catch (err) {
+      if (request === generation) {
+        release();
+        setError(
+          lostReply(err)
+            ? unknown
+            : '이슈를 만들지 못했습니다 · 입력 내용과 연결을 확인하세요'
+        );
+      }
       return;
     }
-
+    if (request !== generation) {
+      return;
+    }
     saveDefaults();
-
-    setBusy(false);
+    clearError();
     requestClose();
   }
 
   // Events
+  form.addEventListener('input', () => {
+    if (!btn_create.disabled) {
+      release();
+      clearError();
+    }
+  });
   dialog.addEventListener('cancel', (ev) => {
     ev.preventDefault();
     requestClose();
@@ -249,6 +286,7 @@ export function createNewIssueDialog(mount_element, sendFn) {
       dialog.open &&
       !!(input_title.value || input_description.value || input_labels.value),
     open() {
+      release();
       form.reset();
       clearError();
       loadDefaults();

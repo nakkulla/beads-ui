@@ -544,8 +544,9 @@ export function createMaintenanceRoutes(
     try {
       const { code, data } = await operation;
       res.status(code).json(data);
-    } catch (err) {
-      res.status(502).json({ ok: false, error: String(err) });
+    } catch {
+      // A failed command may still have opened the session. Keep stderr local.
+      res.status(502).json({ ok: false, unknown: true });
     }
   });
   router.post('/decide', async (req, res) => {

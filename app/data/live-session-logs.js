@@ -2,8 +2,8 @@ import { createSessionLogStore } from './session-log-store.js';
 
 /**
  * @typedef {import('../views/worker/transcript-drawer.js').DrawerOpenInput} DrawerOpenInput
- * @typedef {{ id: string, stop: () => void }} Stream
- * @typedef {(input: DrawerOpenInput, live: () => boolean, close: () => void) => Stream} Watch
+ * @typedef {{ id: string, stop: () => void, reload: () => void }} Stream
+ * @typedef {(input: DrawerOpenInput, live: () => boolean, close: () => void, ended:(status:string)=>void) => Stream} Watch
  */
 
 /**
@@ -93,7 +93,7 @@ export function createLiveSessionLogs(options) {
   const streams = new Set();
 
   /** @type {Watch} */
-  const watch = (input, live, close) => {
+  const watch = (input, live, close, ended) => {
     const root = input.root_dir || options.connectedRoot();
     const monitor = !!input.root_dir;
     const id = `session-log:drawer:${++sequence}`;
@@ -103,11 +103,23 @@ export function createLiveSessionLogs(options) {
     let wire = '';
     let paused = false;
     let ready = false;
+    let timer = 0;
+
+    function detach() {
+      window.clearTimeout(timer);
+      if (routes.delete(wire)) {
+        void options
+          .send('unsubscribe-session-log', { id: wire })
+          .catch(() => {});
+      }
+    }
 
     /** @param {boolean} [resume] */
     function subscribe(resume = false) {
       wire = `session-log:stream:${++sequence}`;
       ready = false;
+      store.mark(id, store.get(id) ? 'refreshing' : 'loading');
+      timer = window.setTimeout(() => store.mark(id, 'delayed'), 30000);
       const payload = {
         id: wire,
         attempt_id: input.attempt_id,
@@ -122,26 +134,55 @@ export function createLiveSessionLogs(options) {
       routes.set(wire, {
         snapshot(p) {
           if (!ready && matches(p) && Array.isArray(p.lines)) {
-            ready = true;
-            store.set(id, p.lines, p.last_event_at);
+            ready = !p.expired && !p.read_error;
+            window.clearTimeout(timer);
+            if (p.expired || p.read_error) {
+              routes.delete(payload.id);
+              store.mark(
+                id,
+                p.expired
+                  ? 'expired'
+                  : p.read_error === 'restricted'
+                    ? 'restricted'
+                    : 'unreadable'
+              );
+            } else {
+              store.set(id, p.lines, p.last_event_at);
+            }
           }
         },
         append(p) {
-          if (ready && matches(p)) {
+          if (ready && matches(p) && p.event !== undefined) {
             store.append(id, p.event);
           }
         }
       });
-      void options.send('subscribe-session-log', payload).catch(() => {
-        routes.delete(payload.id);
+      void options.send('subscribe-session-log', payload).catch((err) => {
+        if (!ready && routes.delete(payload.id)) {
+          window.clearTimeout(timer);
+          store.mark(
+            id,
+            ['forbidden', 'unauthorized', 'bad_request'].includes(err?.code)
+              ? 'restricted'
+              : 'unreadable'
+          );
+        }
       });
     }
 
     const stream = {
       close,
       pause() {
+        window.clearTimeout(timer);
         routes.delete(wire);
         paused = true;
+        const state = store.get(id)?.status;
+        if (state === 'restricted' || state === 'expired') {
+          return;
+        }
+        if (live() || !ready) {
+          store.mark(id, 'reconnecting');
+        }
       },
       /** @param {boolean} from_monitor */
       refresh(from_monitor) {
@@ -149,6 +190,25 @@ export function createLiveSessionLogs(options) {
           return;
         }
         const next = identity();
+        const queue = root ? options.queueFor(root, monitor) : null;
+        const attempt = queue?.attempts?.[input.attempt_id];
+        const owner = input.launch_id
+          ? attempt?.delegation_sessions?.find(
+              (/** @type {any} */ item) => item.launch_id === input.launch_id
+            )
+          : attempt;
+        if (
+          !next &&
+          live() &&
+          owner &&
+          owner.status &&
+          owner.status !== 'running' &&
+          (!expected ||
+            !owner.session_id ||
+            owner.session_id === expected.session_id)
+        ) {
+          ended(owner.status);
+        }
         if (!paused) {
           if (
             expected &&
@@ -162,7 +222,21 @@ export function createLiveSessionLogs(options) {
           return;
         }
         paused = false;
+        const previous = store.get(id);
+        if (
+          previous?.status === 'expired' ||
+          previous?.status === 'restricted'
+        ) {
+          return;
+        }
         if (!live()) {
+          if (previous?.status === 'reconnecting') {
+            if (ready) {
+              store.set(id, previous.lines, previous.last_event_at);
+            } else {
+              store.mark(id, 'unreadable');
+            }
+          }
           return;
         }
         if (
@@ -181,13 +255,15 @@ export function createLiveSessionLogs(options) {
     subscribe();
     return {
       id,
+      reload() {
+        if (!paused && streams.has(stream)) {
+          detach();
+          subscribe(!!expected && live());
+        }
+      },
       stop() {
         streams.delete(stream);
-        if (routes.delete(wire)) {
-          void options
-            .send('unsubscribe-session-log', { id: wire })
-            .catch(() => {});
-        }
+        detach();
         store.clear(id);
       }
     };

@@ -44,6 +44,7 @@ export function createWorkMode(
   const working = () => owner !== '';
 
   function updateButton() {
+    button.setAttribute('aria-busy', String(checking));
     button.hidden = working();
     button.disabled =
       !dashboard || checking || leaving || client.getState() !== 'open';

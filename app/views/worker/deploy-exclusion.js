@@ -1,5 +1,6 @@
 /** @import {DeployCard, DeployTarget} from '../../../server/worker/deploy-exclusion.js' */
 import { html, render } from 'lit-html';
+import { showAction } from '../../data/action-feedback.js';
 import { showToast } from '../../utils/toast.js';
 
 const LABEL = { cancel: '배포 대기 취소', 'skip-deploy': '배포 생략 후 정리' };
@@ -55,14 +56,16 @@ function lockButtons(key, disabled) {
   }
 }
 
-/** @param {DeployCard} card */
-async function submit(card) {
+/** @param {DeployCard} card
+ * @param {HTMLElement} trigger */
+async function submit(card, trigger) {
   const { target, action } = card;
   const key = keyOf(target);
   if (!action || PENDING.has(key)) {
     return;
   }
   PENDING.add(key);
+  const notice = showAction(trigger, LABEL[action] + ' 요청 중');
   lockButtons(key, true);
   const token = Array.from(crypto.getRandomValues(new Uint32Array(4))).join(
     '-'
@@ -77,6 +80,9 @@ async function submit(card) {
     });
     const result = await response.json();
     if (response.ok && result.applied === true) {
+      notice.complete(
+        action === 'cancel' ? '배포 대기 취소됨' : '배포 생략 접수'
+      );
       showToast(
         action === 'cancel'
           ? '배포 대기를 취소했습니다. 실패 상세에서 정리 재시도를 선택할 수 있습니다.'
@@ -91,6 +97,7 @@ async function submit(card) {
       response.status === 400 ||
       response.status === 403
     ) {
+      notice.show('요청 거절 · 최신 배포 상태를 확인하세요', false);
       showToast(
         '요청이 거절됐습니다. 목록을 다시 확인하세요. (' +
           (result.reason || result.error || '대상 변경') +
@@ -102,6 +109,7 @@ async function submit(card) {
     }
     throw new Error('unconfirmed');
   } catch {
+    notice.show('결과 확인 중', false);
     showToast(
       '응답을 확인하지 못했습니다. 적용 여부를 다시 조회합니다.',
       'warning'
@@ -114,12 +122,14 @@ async function submit(card) {
       const result = await read.json();
       const saved = result.deploy_cards?.[target.operation_id];
       if (read.ok && saved?.receipt?.request_id === request_id) {
+        notice.complete('반영 확인');
         showToast(saved.reason, 'success', 5000);
         return;
       }
     } catch {
       // Lost acknowledgments are never retried against a new revision.
     }
+    notice.show('결과를 확인하지 못했습니다 · 이슈 이력을 확인하세요', false);
     showToast(
       '적용 여부 미확인 · 이슈 이력과 최신 목록을 확인하세요.',
       'warning',
@@ -208,7 +218,7 @@ export function confirmExclusion(trigger, queue, workspace) {
       return;
     }
     close();
-    void submit(card);
+    void submit(card, trigger);
   };
   render(
     html`<h2>${label}</h2>

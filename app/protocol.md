@@ -1448,10 +1448,25 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `provider_unsupported`, `not_local`, `session_mismatch`, `in_flight`,
   `hub_unavailable`, `hub_invalid_response`, `trust_prompt`,
   `resume_unconfirmed`) or the hub's own `code` verbatim.
-- `worker-attempt-retry-now` payload: `{ bead_id }` — [지금 재시도] (D9): pulls
-  that bead's retry rung to now and runs the due retries; the rung is still
-  spent by the attempt that launches, and no other bead moves (this is not the
-  queue-wide retry-now ADR UI-a5l2 retired). Reply
+- `worker-queue-start-now` accepts `{ bead_id, root_dir?, feedback_id? }`. The
+  reply `{ ok, reason?, queue }` acknowledges queue membership only. Both launch
+  operations accept a client correlation token of 32 lowercase hexadecimal
+  digits. It has no authority over a start or retry. An absent token gets a
+  server-generated identity. The worker queue and each monitor workspace may
+  include `launch_feedback[bead_id]` on snapshots and patches, independent of
+  the queue revision. The same optional field travels on
+  `GET /api/worker/queue?root_dir=…`. Each entry carries `feedback_id`,
+  `operation` (`start` or `retry`) and `stage` (`checking`, `worktree`,
+  `install`, `rechecking`, `session`, `waiting`, `failed` or `launched`).
+  Optional `source_attempt_id` identifies the retry tile, `attempt_id` the
+  handoff. Only public reason codes and runner names travel with a wait.
+  `next_check_at` is an optional confirmed recheck time in epoch ms. These
+  observations live only on the current scheduler. A missing entry never proves
+  that the operation ran.
+- `worker-attempt-retry-now` payload: `{ bead_id, root_dir?, feedback_id? }` —
+  [지금 재시도] (D9): pulls that bead's retry rung to now and runs the due
+  retries; the rung is still spent by the attempt that launches, and no other
+  bead moves (this is not the queue-wide retry-now ADR UI-a5l2 retired). Reply
   `{ bead_id, retried, reason }`; `no_retry_lineage` when the bead has no rung.
 - `worker-attempt-resume` payload:
   `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override? }`
@@ -2011,7 +2026,7 @@ Streams a per-attempt raw runner event stream to the transcript viewer.
   Repeated lines with identical text remain separate events.
 - `unsubscribe-session-log` payload: `{ id: client_id }`.
 - `session-log-snapshot` (push) payload:
-  `{ id, attempt_id, launch_id?, lines:[…], last_event_at, expired?, notice? }`
+  `{ id, attempt_id, launch_id?, lines:[…], last_event_at, expired?, notice?, read_error? }`
   — the persisted raw jsonl events plus the log file's mtime in epoch ms (`null`
   when the file cannot be stat'd). The raw events carry no timestamp, so this is
   where the drawer's "얼마 전에 움직였나" starts; live appends are stamped
@@ -2024,8 +2039,10 @@ Streams a per-attempt raw runner event stream to the transcript viewer.
 - `session-log-append` (push) payload: `{ id, attempt_id, launch_id?, event }` —
   one raw event. Delegation 구독에서는 두 push payload 모두 요청한 `launch_id`를
   echo한다. 다른 workspace의 attempt, unknown launch, unauthorized launch는
-  filesystem을 조회하거나 구분 가능한 오류를 내지 않고
-  `{ lines: [], last_event_at: null }` empty snapshot으로 fail-quiet 처리한다.
+  filesystem을 조회하거나 구분 가능한 오류를 내지 않고 같은
+  `read_error: restricted`를 돌려준다. 실제 읽기 실패는
+  `read_error: unreadable`이다. 오류와 만료는 빈 결과로 처리하지 않는다. 첫
+  묶음이나 오류가 오기 전에는 구독 등록만으로 결과를 알 수 없다.
 
 ### `session_ref` 변형 (UI-4xzk §4.3)
 
@@ -2041,10 +2058,10 @@ Streams a per-attempt raw runner event stream to the transcript viewer.
 - **인가**: 서버는 대상 workspace에서 `bd show <bead_id> --json`을 읽어
   `metadata.session_ref` 항목 중 `(provider, session_id)`가 일치하는 것이 있을
   때에만 파일을 연다. 없으면 **filesystem을 전혀 조회하지 않고**
-  `{ lines: [], last_event_at: null }` empty snapshot이다. 즉 이 경로로 읽히는
-  파일은 "어떤 Bead가 자기 세션이라고 기록한 파일"뿐이다.
-- host 불일치(`remote`)·파일 없음(`missing`)·읽기 실패·`bd show` 실패도 모두
-  같은 empty snapshot이다.
+  `{ lines: [], last_event_at: null, read_error: 'restricted' }`로 답한다. 즉 이
+  경로로 읽히는 파일은 "어떤 Bead가 자기 세션이라고 기록한 파일"뿐이다.
+- host 불일치(`remote`)도 접근 제한으로 답한다. 파일을 찾거나 읽지 못했거나
+  `bd show`가 실패했을 때는 `unreadable`로 답하고 원문이나 경로를 보내지 않는다.
 - snapshot은 **마지막 개행까지만** 파싱한다: 끝에 개행 없이 남은 바이트는 쓰는
   중인 레코드일 수 있으므로 snapshot에 넣지 않고, 그 오프셋이 tail follow의
   시작점이 된다 — 그 레코드는 완성된 뒤 append로 정확히 한 번 도착한다.

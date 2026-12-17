@@ -85,6 +85,7 @@ import {
   waitReasonLines,
   waitStatusBadge
 } from './lanes.js';
+import { launchLabel, launchProgress } from './launch-feedback.js';
 import { logPathTemplate } from './log-path.js';
 import { mergeLiveProgressTemplate } from './merge-live-progress.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
@@ -102,6 +103,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
 
 /**
  * @typedef {Object} RunningTile
+ * @property {import('./launch-feedback.js').LaunchNotice} [launch]
  * @property {import('../../../types/worker-resources.js').CardResource} [resource]
  * @property {import('./human-wait.js').HumanWaitDisplay} [human_wait]
  * @property {import('./tile-resolve.js').SpecAuthoringAction[]} [spec_authoring_actions]
@@ -2278,6 +2280,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? html`<button
           type="button"
           class="op-btn rtile__retry-now"
+          aria-busy=${ifDefined(tile.launch?.busy ? 'true' : undefined)}
           title="예약 시각을 기다리지 않고 지금 재시도 — 재시도 횟수는 그대로 쓴다"
           aria-label="지금 재시도"
         >
@@ -2331,7 +2334,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
           : ''}${status_badges}${interactiveSessionBadgesTemplate(
           tile.interactive_sessions,
           { bead_id: tile.bead_id, now }
-        )}${attr_chips}
+        )}${attr_chips}${launchLabel(tile.launch)}
       </div>
       <div class="rtile__hd-actions">
         ${interactiveSessionClosingTemplate(
@@ -2408,7 +2411,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${tile.continuation_label
+    ${launchProgress(tile.launch)}${tile.continuation_label
       ? html`<div class="ui-notice">${tile.continuation_label}</div>`
       : ''}${tile.verify_failure
       ? html`<div class="ui-notice">

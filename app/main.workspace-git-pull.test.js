@@ -60,6 +60,40 @@ async function setupAndClickGitPull() {
 }
 
 describe('main workspace git pull', () => {
+  test('async feedback shows one pending pull, preserves the control and clears it when the result arrives', async () => {
+    /** @type {(value:any)=>void} */
+    let finish = () => {};
+    CLIENT = makeClient(async (type) => {
+      if (type === 'list-workspaces') {
+        return makeWorkspacePayload();
+      }
+      if (type === 'git-pull-workspace') {
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      }
+      return null;
+    });
+
+    await setupAndClickGitPull();
+    const button = /** @type {HTMLButtonElement} */ (
+      document.querySelector('.workspace-picker__git-pull-button')
+    );
+    button.click();
+    const busy = button.getAttribute('aria-busy');
+    const pending = document.getElementById('workspace-picker')?.textContent;
+    finish({ status: 'up_to_date' });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(busy).toBe('true');
+    expect(pending).toContain('요청 중');
+    expect(
+      CLIENT.send.mock.calls.filter(
+        (/** @type {any[]} */ call) => call[0] === 'git-pull-workspace'
+      )
+    ).toHaveLength(1);
+    expect(button.getAttribute('aria-busy')).not.toBe('true');
+  });
   test('sends git-pull-workspace and shows success toast on updated', async () => {
     CLIENT = makeClient(async (type) => {
       if (type === 'list-workspaces') return makeWorkspacePayload();

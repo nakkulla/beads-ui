@@ -508,6 +508,8 @@ describe('session-log + prompt ops target a root_dir (UI-eey2 §9.5)', () => {
     });
 
     expect(state.read).toHaveBeenCalledWith(WS_OTHER, 'att-9', {
+      onReadError: expect.any(Function),
+      onBoundary: expect.any(Function),
       bead_id: 'UI-1',
       log_path: null
     });
@@ -524,6 +526,8 @@ describe('session-log + prompt ops target a root_dir (UI-eey2 §9.5)', () => {
     });
 
     expect(state.read).toHaveBeenCalledWith(WS, 'att-1', {
+      onReadError: expect.any(Function),
+      onBoundary: expect.any(Function),
       bead_id: null,
       log_path: null
     });
@@ -649,6 +653,8 @@ describe('session-log viewer read resolution (record-timeline-retention §4)', (
       });
 
       expect(state.read).toHaveBeenCalledWith(WS, 'att-9', {
+        onReadError: expect.any(Function),
+        onBoundary: expect.any(Function),
         bead_id: 'UI-9',
         log_path: '/tmp/stored/att-9.jsonl'
       });

@@ -115,6 +115,7 @@ import {
   shelveReplyToast,
   waitLaneTemplate
 } from '../worker/lanes.js';
+import { createLaunchRequests } from '../worker/launch-feedback.js';
 import { setMergeLiveViewActive } from '../worker/merge-live-progress.js';
 import {
   interleavePreview,
@@ -454,6 +455,7 @@ export const MONITOR_PIPELINE_KEY = 'tab:monitor:pipeline';
 
 /**
  * @typedef {Object} MonitorViewOptions
+ * @property {ReturnType<typeof createLaunchRequests>} [launches]
  * @property {boolean} [preview]
  * @property {ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>} [beadDetailStore]
  * @property {(id: string) => void} gotoIssue
@@ -524,6 +526,8 @@ const MOBILE_LANE_ORDER = ['queue', 'runnable', 'done'];
  * @param {MonitorViewOptions} options
  */
 export function createMonitorView(mount_element, options) {
+  const launches = options.launches ?? createLaunchRequests();
+  const stopLaunches = launches.subscribe(doRender);
   const log = debug('views:monitor');
   const gotoIssue = options.gotoIssue;
   const pipelineStore = options.pipelineStore;
@@ -1247,11 +1251,14 @@ export function createMonitorView(mount_element, options) {
     if (!bead_id) {
       return;
     }
-    const res = /** @type {any} */ (
-      await send('worker-attempt-retry-now', { bead_id }, root_dir)
-    );
-    if (res && res.retried === false && res.reason) {
-      showToast(`지금 재시도 거부: ${res.reason}`, 'error', 2400);
+    if (transport) {
+      await launches.run(root_dir, bead_id, 'retry', (feedback_id) =>
+        transport('worker-attempt-retry-now', {
+          bead_id,
+          root_dir,
+          feedback_id
+        })
+      );
     }
   }
 
@@ -2935,7 +2942,10 @@ export function createMonitorView(mount_element, options) {
       // 점검 Bead는 후보에서 빼기만 한다 — 점검 선반은 Worker 탭에만 그린다 (§9).
       hygiene_shelf: true
     };
-    return buildLanes(workspaces, workspaces_state, projection);
+    return launches.decorate(
+      buildLanes(workspaces, workspaces_state, projection),
+      workspaces
+    );
   }
 
   /**
@@ -2965,6 +2975,7 @@ export function createMonitorView(mount_element, options) {
       return {
         ...entry,
         ...adopted,
+        launch_feedback: entry.launch_feedback,
         root_dir: entry.root_dir,
         name: entry.name,
         runnable: entry.runnable,
@@ -3458,24 +3469,9 @@ export function createMonitorView(mount_element, options) {
       doRender();
       return;
     }
-    const res = /** @type {any} */ (
-      await transport('worker-queue-start-now', { bead_id, root_dir })
+    await launches.run(root_dir, bead_id, 'start', (feedback_id) =>
+      transport('worker-queue-start-now', { bead_id, root_dir, feedback_id })
     );
-    if (res && res.queue) {
-      adoptResponse(root_dir, res.queue);
-    }
-    if (res && res.ok === false) {
-      showToast(
-        `지금 시작 거부: ${
-          res.reason === 'not_waiting'
-            ? '이 이슈는 더 이상 대기 레인에 없습니다'
-            : res.reason || ''
-        }`,
-        'error',
-        2800
-      );
-    }
-    doRender();
   }
 
   /**
@@ -4771,6 +4767,10 @@ export function createMonitorView(mount_element, options) {
       }
     },
     clear() {
+      stopLaunches();
+      if (!options.launches) {
+        launches.clear();
+      }
       placement_panel.resetRefresh();
       card_history.close();
       stopTick();

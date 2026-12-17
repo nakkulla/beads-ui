@@ -21,6 +21,24 @@ import {
   workerTransport
 } from './card-parity-fixture.js';
 
+test('async feedback projects the same installation stage beside the waiting row in both tabs', async () => {
+  const launch_feedback = {
+    'Q-1': { feedback_id: 'one', operation: 'start', stage: 'install' }
+  };
+
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    launch_feedback
+  });
+
+  for (const view of [worker, monitor]) {
+    const card = cardsByBead(view).get('Q-1');
+    expect(card?.querySelector('[role="status"]')?.textContent).toContain(
+      '설치 준비 중'
+    );
+    expect(card?.textContent).not.toContain('실행 성공');
+  }
+});
+
 test.each(['claude', 'codex', 'agy'])(
   'projects the same unconfirmed %s hub continuation in both tabs',
   async (runner) => {

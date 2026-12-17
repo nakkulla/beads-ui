@@ -14,6 +14,7 @@ import {
   announceWorkerSessionInquiry,
   reconcileWorkerRepoOperations,
   workerAttached,
+  workerLaunchFeedback,
   workerRepoOperationCoordinator
 } from '../worker/attach.js';
 import {
@@ -339,11 +340,13 @@ export function workerQueueGetHandler(req, res) {
   const queue = getWorkerRuntime().queueStore.snapshot(workspace_key);
   const coordinator = workerRepoOperationCoordinator(workspace_key);
   const cards = coordinator?.deployCards(queue);
+  const launch_feedback = workerLaunchFeedback(workspace_key, queue);
   res.set('Cache-Control', 'no-store');
   res.status(200).json({
     ok: true,
     revision: queue.revision,
     shared_spec_version: SHARED_SPEC_VERSION,
+    ...(launch_feedback ? { launch_feedback } : {}),
     serial_lane_count: queue.serial_lane_count,
     lanes: projectLanes(queue),
     running: projectRunning(queue),

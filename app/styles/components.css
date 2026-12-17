@@ -33,6 +33,35 @@
  */
 
 /* ---------- button ---------- */
+:is(button, summary, a):is(.op-btn, .ui-chip):active:not(:disabled),
+:is(button, summary, a):is(.op-btn, .ui-chip)[aria-busy='true'] {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+:is(.op-btn, .ui-chip, .ui-input, .ui-select)[aria-busy='true'] {
+  cursor: progress;
+}
+
+.ui-notice.action-feedback,
+.ui-notice.launch-label,
+.ui-notice.launch-progress,
+.ui-notice.channel-feedback {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ui-notice.action-feedback,
+.ui-notice.launch-label {
+  margin-inline: var(--sp-4);
+}
+
+.ui-notice.channel-feedback,
+.ui-notice.launch-progress {
+  padding: var(--sp-4) var(--sp-6);
+}
+
 :is(button, summary, a):where(.op-btn) {
   display: inline-flex;
   align-items: center;

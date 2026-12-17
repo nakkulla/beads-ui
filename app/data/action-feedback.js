@@ -1,0 +1,391 @@
+import { isReadRequest, settingsDeadline } from './channel-recovery.js';
+import { canonicalJson } from './keyed-patch.js';
+
+const CARD = '.worker-mini,.worker-card,.rtile';
+const UNCONFIRMED =
+  '결과를 확인하지 못했습니다 · 최신 상태와 이력을 확인하세요';
+/** @type {WeakMap<HTMLElement,()=>void>} */
+const notices = new WeakMap();
+/** @type {Event|null} */
+let activation = null;
+
+/** @param {Event} event */
+function remember(event) {
+  activation = event;
+  // Browser input may run a microtask checkpoint between capture and the
+  // target listener. Retain the event through that input task only.
+  window.setTimeout(() => {
+    if (activation === event) {
+      activation = null;
+    }
+  }, 0);
+}
+
+/** Only a UI event can identify the originating control. */
+export function activeControl() {
+  const origin = activation?.target;
+  return origin instanceof Element
+    ? /** @type {HTMLElement|null} */ (
+        origin.closest(
+          'button,summary,input,textarea,select,[role=button],.worker-mini__id,.rtile__id,.worker-card__id,form,[data-drop]'
+        )
+      )
+    : null;
+}
+
+/**
+ * Keep live text outside the busy control and out of its accessible name.
+ * A later edit on the same control supersedes an older reply.
+ *
+ * @param {HTMLElement} control
+ * @param {string} message
+ * @param {()=>string|undefined} [currentRoot]
+ */
+export function showAction(control, message, currentRoot) {
+  const notice = document.createElement('span');
+  notice.className = 'ui-notice action-feedback';
+  notice.setAttribute('role', 'status');
+  const initial_card = control.closest(CARD);
+  const region =
+    initial_card?.closest('.route,#worker-root,#monitor-root') ||
+    initial_card?.parentElement;
+  /** @param {Element} card */
+  const address = (card) =>
+    JSON.stringify([
+      card.closest('[data-root-dir]')?.getAttribute('data-root-dir') ??
+        currentRoot?.(),
+      card.getAttribute('data-bead-id'),
+      card.getAttribute('data-attempt-id')
+    ]);
+  const identity = initial_card && address(initial_card);
+  const action =
+    control.getAttribute('data-action') ||
+    Array.from(control.classList).find((name) => name.includes('__'));
+  /** @type {HTMLElement|null} */
+  let bound = null;
+  let busy = true;
+  let checking = false;
+  let text = message;
+  let active = true;
+  /** @type {MutationObserver|undefined} */
+  let observer;
+  function detach() {
+    if (bound && notices.get(bound) === stop) {
+      bound.removeAttribute('aria-busy');
+      notices.delete(bound);
+    }
+    bound = null;
+    notice.remove();
+  }
+  function stop() {
+    active = false;
+    observer?.disconnect();
+    detach();
+  }
+  function bind() {
+    if (!active) {
+      return;
+    }
+    const card =
+      region && identity
+        ? initial_card &&
+          region.contains(initial_card) &&
+          address(initial_card) === identity
+          ? initial_card
+          : Array.from(region.querySelectorAll(CARD)).find(
+              (candidate) => address(candidate) === identity
+            )
+        : null;
+    if (initial_card && !card) {
+      detach();
+      if (!busy && !checking) {
+        stop();
+      }
+      return;
+    }
+    const target =
+      card && !card.contains(control)
+        ? Array.from(
+            card.querySelectorAll('button,summary,input,select,textarea')
+          ).find(
+            (candidate) =>
+              action &&
+              (candidate.getAttribute('data-action') === action ||
+                candidate.classList.contains(action))
+          ) || null
+        : control;
+    if (bound !== target) {
+      detach();
+      if (target instanceof HTMLElement) {
+        bound = target;
+        notices.get(target)?.();
+        notices.set(target, stop);
+      }
+    }
+    const anchor =
+      card?.querySelector(
+        '.rtile__title,.worker-mini__body,.worker-card__title'
+      ) ||
+      bound?.closest('.ui-field,.ui-chip') ||
+      bound;
+    if (anchor && anchor.parentElement !== notice.parentElement) {
+      anchor.after(notice);
+    } else if (!anchor && card && notice.parentElement !== card) {
+      card.append(notice);
+    }
+    if (busy) {
+      bound?.setAttribute('aria-busy', 'true');
+    } else {
+      bound?.removeAttribute('aria-busy');
+    }
+    if (notice.textContent !== text) {
+      notice.textContent = text;
+    }
+  }
+  if (region && identity) {
+    observer = new MutationObserver(bind);
+    observer.observe(region, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['data-root-dir', 'data-bead-id', 'data-attempt-id']
+    });
+  }
+  bind();
+  /** @param {string} next
+   * @param {boolean} working
+   * @param {boolean} [confirming] */
+  function show(next, working, confirming = false) {
+    if (!next) {
+      stop();
+      return;
+    }
+    text = next;
+    busy = working;
+    checking = confirming;
+    bind();
+  }
+  return {
+    show,
+    /** @param {string} result */
+    complete(result) {
+      show(result, false);
+      if (result) {
+        window.setTimeout(stop, 1800);
+      }
+    }
+  };
+}
+
+/**
+ * Compare observable results only. A new revision, on its own, proves nothing
+ * about which writer changed it.
+ *
+ * @param {string} type
+ * @param {any} body
+ * @param {any} queue
+ */
+function confirmed(type, body, queue) {
+  const attempt = queue?.attempts?.[body.attempt_id];
+  switch (type) {
+    case 'worker-attempt-pause':
+      return attempt?.status === 'paused';
+    case 'worker-attempt-withdraw':
+      return Object.values(queue?.withdrawn_beads || {}).some(
+        (/** @type {any} */ record) => record.attempt_id === body.attempt_id
+      );
+    case 'worker-automation-toggle':
+    case 'worker-queue-toggle':
+      return typeof body.on === 'boolean' && queue?.auto_advance === body.on;
+    case 'worker-merge-auto-toggle':
+      return typeof body.on === 'boolean' && queue?.auto_merge === body.on;
+    case 'worker-queue-set-slots':
+      return Number.isSafeInteger(body.slots) && queue?.slots === body.slots;
+    case 'worker-queue-remove':
+      return (
+        Array.isArray(queue?.queue) &&
+        ![
+          ...queue.queue,
+          ...(queue.serial_lanes || []).flatMap(
+            (/** @type {any} */ lane) => lane.entries
+          )
+        ].some((entry) => entry.bead_id === body.bead_id)
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Wrap UI commands, never the socket itself. Readbacks use the existing
+ * subscription and cannot recursively schedule another write or check.
+ *
+ * @param {()=>string|undefined} currentRoot
+ * @param {(root:string)=>boolean} refresh
+ */
+export function createActionFeedback(currentRoot, refresh) {
+  for (const type of ['click', 'change', 'submit', 'drop', 'keydown']) {
+    document.addEventListener(type, remember, true);
+  }
+  /** @type {Map<string,Promise<any>>} */
+  const sending = new Map();
+  /** @type {Set<{root:string,resolve:(queue:any)=>void}>} */
+  const checks = new Set();
+
+  /**
+   * @param {(type:string,payload?:unknown)=>Promise<any>} send
+   */
+  function wrap(send) {
+    /** @param {string} type
+     * @param {any} [payload] */
+    return (type, payload) => {
+      const control = activeControl();
+      if (
+        !control ||
+        isReadRequest(type) ||
+        payload?.feedback_id ||
+        control.closest('[data-bulk-apply]')
+      ) {
+        return send(type, payload);
+      }
+      const body = payload || {};
+      const root = body.root_dir ?? currentRoot() ?? '';
+      const key = String(canonicalJson([root, type, body]));
+      const repeated = sending.get(key);
+      if (repeated) {
+        return repeated;
+      }
+      const save =
+        settingsDeadline(type, body) ||
+        /^(update-|edit-|add-comment|label-|dep-)/.test(type);
+      const status = showAction(
+        control,
+        save ? '저장 중' : '요청 중',
+        currentRoot
+      );
+      let checked = false;
+      let settled = false;
+      let timer = 0;
+      /** @type {{root:string,resolve:(queue:any)=>void}|null} */
+      let check = null;
+      function release() {
+        window.clearTimeout(timer);
+        if (check) {
+          checks.delete(check);
+        }
+        if (sending.get(key) === pending) {
+          sending.delete(key);
+        }
+      }
+      /** @param {boolean} [reconnecting] */
+      function verify(reconnecting = false) {
+        if (checked || settled) {
+          return;
+        }
+        checked = true;
+        release();
+        status.show('결과 확인 중', false, true);
+        check = {
+          root,
+          resolve(queue) {
+            release();
+            if (!settled) {
+              if (confirmed(type, body, queue)) {
+                status.complete('반영 확인');
+              } else {
+                status.show(UNCONFIRMED, false);
+              }
+            }
+          }
+        };
+        checks.add(check);
+        if (!type.startsWith('worker-') || (!reconnecting && !refresh(root))) {
+          check.resolve(null);
+        } else {
+          timer = window.setTimeout(() => check?.resolve(null), 30000);
+        }
+      }
+      /** @type {Promise<any>} */
+      let pending;
+      try {
+        pending = send(type, payload);
+      } catch (error) {
+        status.show('전송하지 못했습니다 · 연결을 확인하세요', false);
+        throw error;
+      }
+      sending.set(key, pending);
+      if (!settingsDeadline(type, body)) {
+        timer = window.setTimeout(() => verify(), 30000);
+      }
+      void pending.then(
+        (result) => {
+          release();
+          settled = true;
+          if (
+            result?.code === 'unconfirmed' ||
+            result?.status === 'unconfirmed'
+          ) {
+            status.show(UNCONFIRMED, false);
+          } else if (
+            result?.error ||
+            result?.ok === false ||
+            result?.applied === false ||
+            result?.paused === false ||
+            result?.resumed === false ||
+            result?.withdrawn === false ||
+            result?.settled === false ||
+            result?.retried === false ||
+            result?.sent === false ||
+            (result?.launched === false &&
+              !body.precheck &&
+              result?.session !== 'already_running') ||
+            result?.conflict ||
+            result?.queue_applied === false ||
+            (result?.reason && Object.values(result).includes(false))
+          ) {
+            status.show(
+              result.conflict
+                ? '다른 변경이 있습니다 · 최신 상태를 확인하세요'
+                : '요청 거절 · 대상과 실행 조건을 확인하세요',
+              false
+            );
+          } else {
+            status.complete(save && result != null ? '저장됨' : '');
+          }
+        },
+        (error) => {
+          if (
+            error?.code === 'timeout' ||
+            error?.message === 'ws disconnected'
+          ) {
+            verify(error?.message === 'ws disconnected');
+            return;
+          }
+          release();
+          settled = true;
+          status.show(
+            error?.code === 'unconfirmed'
+              ? UNCONFIRMED
+              : error?.code === 'offline'
+                ? '전송하지 못했습니다 · 연결을 확인하세요'
+                : '요청 실패 · 대상과 권한을 확인하세요',
+            false
+          );
+        }
+      );
+      return pending;
+    };
+  }
+  return {
+    wrap,
+    /** @param {string} root
+     * @param {any} queue */
+    snapshot(root, queue) {
+      for (const check of checks) {
+        if (root === check.root) {
+          check.resolve(queue);
+        }
+      }
+    }
+  };
+}

@@ -873,6 +873,7 @@ export function createAdrView(root, options = {}) {
 
   function template() {
     const workspaces = snapshot();
+    const pending = adrStore?.get() === null;
     if (!ui.repo_pinned) {
       ui.repo = currentWorkspaceRepo();
     }
@@ -884,7 +885,12 @@ export function createAdrView(root, options = {}) {
         : workspaces;
     return html`
       ${toolbar(workspaces)}
-      <div class="adr-body">
+      ${!workspaces.length
+        ? html`<div class="ui-notice adr-loading" role="status">
+            ${pending ? '설계 결정 불러오는 중…' : '설계 결정 없음'}
+          </div>`
+        : ''}
+      <div class="adr-body" aria-busy=${pending ? 'true' : 'false'}>
         ${shown.map((ws) => workspaceSection(ws, workspaces))}
       </div>
     `;

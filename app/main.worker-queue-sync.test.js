@@ -319,7 +319,7 @@ describe('worker-queue resubscribe after reconnect', () => {
     }
   );
 
-  test('resumes the open transcript at its reading position after the same run returns', async () => {
+  test('async feedback resumes the open transcript at its reading position after the same run returns', async () => {
     CLIENT = makeClient({ current: '/repo-a' });
     bootstrap(setupShell());
     await settle();
@@ -357,6 +357,9 @@ describe('worker-queue resubscribe after reconnect', () => {
     body.dispatchEvent(new Event('scroll'));
 
     CLIENT.emitConn('closed');
+    expect(document.querySelector('.sv')?.textContent).toContain(
+      '다시 연결 중'
+    );
     CLIENT.emitConn('open');
     await settle();
     CLIENT.trigger('worker-queue-snapshot', { ...queue, root_dir: '/repo-b' });

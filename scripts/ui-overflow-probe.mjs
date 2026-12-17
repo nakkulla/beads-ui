@@ -25,6 +25,7 @@
  * (docs/design-system.md), never at a shared port.
  */
 /* global document, getComputedStyle, NodeFilter, window, process */
+import assert from 'node:assert/strict';
 import {
   distinctHeights,
   documentOverflowPx,
@@ -194,6 +195,164 @@ async function probeOne(browser, url, hash, vp) {
   }
 }
 
+/**
+ * Hold just the launch response and first log snapshot, leaving the original
+ * isolated fixture in charge of all other messages and authority checks.
+ *
+ * @param {import('playwright-core').Browser} browser
+ * @param {string} layout
+ * @param {boolean} touch
+ */
+async function probeFeedback(browser, layout, touch) {
+  const { ORIGIN, isolate } = await import('./lib/ui-switch-fixture.mjs');
+  const context = await browser.newContext({
+    viewport: touch ? { width: 390, height: 844 } : { width: 640, height: 450 },
+    deviceScaleFactor: touch ? 1 : 2,
+    hasTouch: touch,
+    isMobile: touch,
+    serviceWorkers: 'block',
+    colorScheme: touch ? 'dark' : 'light',
+    reducedMotion: 'reduce'
+  });
+  context.setDefaultTimeout(5000);
+  const starts = [];
+  const snapshots = [];
+  try {
+    const fixture = await isolate({
+      route: context.route.bind(context),
+      routeWebSocket: (pattern, register) =>
+        context.routeWebSocket(pattern, (socket) => {
+          register({
+            url: () => socket.url(),
+            send: (raw) => {
+              const frame = JSON.parse(raw);
+              if (frame.type === 'session-log-snapshot') {
+                snapshots.push((extra) =>
+                  socket.send(
+                    JSON.stringify({
+                      ...frame,
+                      payload: { ...frame.payload, ...extra }
+                    })
+                  )
+                );
+              } else {
+                socket.send(raw);
+              }
+            },
+            onMessage: (receive) =>
+              socket.onMessage((raw) => {
+                const request = JSON.parse(String(raw));
+                if (request.type === 'worker-queue-start-now') {
+                  assert.equal(request.payload.bead_id, 'UI-wait');
+                  starts.push((payload) =>
+                    socket.send(
+                      JSON.stringify({
+                        id: request.id,
+                        type: request.type,
+                        ok: true,
+                        payload
+                      })
+                    )
+                  );
+                } else {
+                  receive(raw);
+                }
+              })
+          });
+        })
+    });
+    fixture.board.auto_advance = true;
+    context.on('weberror', (event) =>
+      fixture.errors.push(event.error().message)
+    );
+    const page = await context.newPage();
+    const path = layout === 'original' ? '/' : '/next/?layout=' + layout;
+    await page.goto(ORIGIN + path + '#/monitor');
+    const act = async (locator) => {
+      if (touch) {
+        await locator.tap();
+      } else {
+        await locator.focus();
+        await locator.press('Enter');
+      }
+    };
+    const lane = async (name) => {
+      const tab = page.locator('[data-preview-lane="' + name + '"]');
+      if (await tab.isVisible()) {
+        await act(tab);
+      }
+    };
+    const inspect = async (containers) => {
+      const result = await page.evaluate(measure, { containers, toolbar: '' });
+      const errors = overflowFailures(result.containers);
+      assert.ok(errors.containers > 0, containers);
+      assert.equal(documentOverflowPx(result), 0, layout);
+      assert.equal(errors.count, 0, errors.failures.join(', '));
+    };
+    await page
+      .locator('#monitor-root .rtile[data-bead-id="UI-run"]')
+      .waitFor({ state: 'attached' });
+    await lane('running');
+    await act(
+      page.locator(
+        '#monitor-root .rtile[data-bead-id="UI-run"] .rtile__session'
+      )
+    );
+    const log = page.locator('.sv__log-status');
+    await log.filter({ hasText: '세션 로그 불러오는 중' }).waitFor();
+    await inspect('.sv__bar,.sv__log-status');
+    assert.equal(snapshots.length, 1);
+    snapshots[0]({ read_error: 'unreadable' });
+    await act(page.locator('.sv__reload'));
+    await log.filter({ hasText: '갱신 중' }).waitFor();
+    assert.equal(snapshots.length, 2);
+    snapshots[1]({});
+    await log.filter({ hasText: '첫 기록' }).waitFor();
+    await act(page.locator('.sv__close'));
+    await lane('queue');
+    const selector = '#monitor-root .worker-mini[data-bead-id="UI-wait"]';
+    const card = page.locator(selector);
+    const start = card.locator('.worker-mini__start-now');
+    await start.waitFor();
+    if (layout !== 'original') {
+      await start.dispatchEvent('click');
+      assert.equal(starts.length, 0);
+      await act(page.locator('#preview-work'));
+      await page.locator('html[data-working]').waitFor();
+      await lane('queue');
+    }
+    await act(start);
+    await card.getByText('시작 요청 중', { exact: true }).waitFor();
+    assert.equal(await start.getAttribute('aria-busy'), 'true');
+    if (!touch) {
+      assert.equal(
+        await start.evaluate((el) => document.activeElement === el),
+        true
+      );
+    }
+    await act(start);
+    await inspect(selector);
+    assert.equal(starts.length, 1);
+    starts[0]({ ok: false, reason: 'not_waiting' });
+    await card.getByText('시작 거절', { exact: true }).waitFor();
+    await inspect(selector);
+    await act(start);
+    await card.getByText('시작 요청 중', { exact: true }).waitFor();
+    await inspect(selector);
+    assert.equal(starts.length, 2);
+    starts[1]({ ok: true });
+    await card.getByText('시작 요청 접수', { exact: true }).waitFor();
+    await inspect(selector);
+    assert.deepEqual(fixture.writes, []);
+    assert.deepEqual(fixture.errors, []);
+    process.stdout.write(
+      `PASS async feedback ${layout} ${touch ? 'dark touch' : 'light keyboard 200%'}\n`
+    );
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const isolated = process.argv[2] === '--isolated';
   const args = parseProbeArgs(process.argv.slice(2));
@@ -228,6 +387,11 @@ async function main() {
   try {
     if (isolated) {
       const { probeSwitch } = await import('./lib/ui-switch-probe.mjs');
+      for (const layout of ['original', 'compact', 'detail']) {
+        for (const touch of [true, false]) {
+          await probeFeedback(browser, layout, touch);
+        }
+      }
       await probeSwitch(browser, measure);
       return 0;
     }
