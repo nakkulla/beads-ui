@@ -121,6 +121,7 @@ import {
   requestStartNow,
   resolveExecProfile,
   staleFailureTier,
+  staleHandbackReceipt,
   withQuickFixSelfReview
 } from './scheduler.js';
 import * as sessionLane from './session-lane.js';
@@ -4812,6 +4813,38 @@ describe('scheduler work recovery waits', () => {
       });
       return prior;
     }
+
+    test('keeps automatic recovery on the selected Worker lineage (UI-qihr)', async () => {
+      const item = {
+        status: 'open',
+        model: 'opus',
+        effort: 'high',
+        labels: /** @type {string[]} */ ([]),
+        metadata: {
+          session_preferred_reason: 'external_roundtrip',
+          exec_lane: 'session'
+        }
+      };
+      const env = await start({ config: { S1: item } });
+      const prior = Object.values(env.store.snapshot(WS).attempts)[0];
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch: { exec_origin: 'handoff' }
+      });
+      item.labels.push('session-preferred');
+
+      const child = await endSession(env, failure);
+
+      expect(child).toMatchObject({
+        status: 'running',
+        exec_origin: 'handoff',
+        resumed_from: prior.attempt_id
+      });
+      expect(child.exec).toBeUndefined();
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+        'session-original'
+      );
+    });
 
     test('opens the recorded individual failure with ordered instructions and keeps it on the timeline', async () => {
       const config = { S1: { status: 'open', model: 'opus', effort: 'high' } };
@@ -32524,6 +32557,110 @@ describe('scheduler worktree residue hygiene', () => {
     return { ...env, append, notify };
   }
 
+  /** @param {string} [model] */
+  function sessionDispatch(model = 'opus') {
+    const project = path.join(tmp_state, '.claude', 'projects', '-repo');
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, '12345678-abc.jsonl'), '{}\n');
+    const env = residueEnv({
+      homeDir: tmp_state,
+      config: {
+        S1: {
+          status: 'open',
+          model,
+          route: 'spec_backed',
+          session_ref: 'claude:12345678-abc@host'
+        }
+      }
+    });
+    const observed = uniqueStaleObservation();
+    const { store } = env;
+    const removed = store.remove(WS, {
+      bead_id: 'S1',
+      expected_revision: store.snapshot(WS).revision
+    });
+    const saved = store.saveSessionHandoff(
+      WS,
+      'S1',
+      {
+        session_id: '12345678-abc',
+        provider: 'claude',
+        route: 'spec_backed',
+        steps: ['worktree', 'open'],
+        created_at: 1,
+        worktree_plan: {
+          action: 'adopt',
+          base_oid: 'b'.repeat(40),
+          identity: observed.identity,
+          summary: observed.summary
+        }
+      },
+      removed.queue.revision
+    );
+    store.place(WS, {
+      bead_id: 'S1',
+      handoff: 'S1',
+      expected_revision: saved.queue.revision
+    });
+    env.worktree.removeIfDiscardable.mockResolvedValue(observed);
+    return env;
+  }
+
+  test('claims the adopted tree and forks only the human session (UI-qihr)', async () => {
+    const env = sessionDispatch();
+
+    await env.scheduler.tick(WS);
+
+    expect(env.bd.statuses.S1).toBe('in_progress');
+    expect(env.runner.settingsFor('S1')).toMatchObject({
+      fork_session: true,
+      resume_session_id: '12345678-abc'
+    });
+    expect(env.worktree.add).not.toHaveBeenCalled();
+    expect(env.runner.cwdFor('S1')).toBe('/wt/S1');
+    expect(env.store.snapshot(WS).session_handoffs.S1).toBeUndefined();
+  });
+
+  test('uses a fresh task with handoff context for a different provider (UI-qihr)', async () => {
+    const env = sessionDispatch('sol');
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnedBead('S1').prompt).toMatch(
+      /^## 이전 세션 인계[\s\S]*12345678-abc[\s\S]*aaaaaaaa/
+    );
+    expect(env.runner.settingsFor('S1').resume_session_id).toBeFalsy();
+  });
+
+  test('rejudges dirty content changed after the click as residue (UI-qihr)', async () => {
+    const env = sessionDispatch();
+    const changed = uniqueStaleObservation();
+    changed.identity.status_digest = 'd'.repeat(64);
+    env.worktree.removeIfDiscardable.mockResolvedValue(changed);
+
+    await env.scheduler.tick(WS);
+
+    expect(env.append).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'stale_work_auto' })
+    );
+    expect(env.runner.settingsFor('S1')?.fork_session).not.toBe(true);
+  });
+
+  test('preserves the adopted tree on failed launch preparation (UI-qihr)', async () => {
+    const env = sessionDispatch();
+    env.store.appendAttempt = vi.fn(() => ({
+      ok: false,
+      conflict: false,
+      queue: env.store.snapshot(WS)
+    }));
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(env.worktree.remove).not.toHaveBeenCalled();
+    expect(env.store.snapshot(WS).session_handoffs.S1).toBeDefined();
+  });
+
   test('adopts unique work without recording an admission', async () => {
     const env = residueEnv();
     env.worktree.removeIfDiscardable.mockResolvedValue(
@@ -48255,6 +48392,50 @@ describe('worker 하네스 축소 (2026-09-09 spec D1·D2·D3·D5b)', () => {
   });
 
   describe('D3 워크트리 의존성 설치', () => {
+    test('feedback lifetime preserves an installation through a second start and hands off to the exact launch', async () => {
+      const env = setup({ config: { S1: { status: 'open' } }, slots: 1 });
+      seedQueue(env.store, ['S1']);
+      /** @type {()=>void} */
+      let release = () => {};
+      const wait = new Promise((resolve) => {
+        release = () => resolve('ok');
+      });
+      /** @type {()=>void} */
+      let entered = () => {};
+      const installing = new Promise((resolve) => {
+        entered = () => resolve(true);
+      });
+      /** @type {any} */ (env.worktree).installDependencies = () => {
+        entered();
+        return wait;
+      };
+
+      const dispatch = env.scheduler.tick(WS, {
+        bead_id: 'S1',
+        feedback_id: 'r1'
+      });
+      await installing;
+      const duplicate = env.scheduler.tick(WS, {
+        bead_id: 'S1',
+        feedback_id: 'r2'
+      });
+      const during = env.scheduler.launchFeedback?.(WS);
+      const before = env.store.snapshot(WS);
+      release();
+      await Promise.all([dispatch, duplicate]);
+
+      expect(during?.S1).toMatchObject({ feedback_id: 'r1', stage: 'install' });
+      expect(before.attempts).toEqual({});
+      expect(before).not.toHaveProperty('launch_feedback');
+      expect(env.scheduler.launchFeedback(WS).S1).toMatchObject({
+        stage: 'launched',
+        attempt_id: newestAttempt(env.store, 'S1').attempt_id
+      });
+      expect(
+        setup({ config: {}, slots: 1 }).scheduler.launchFeedback(WS)
+      ).toEqual({});
+    });
+
     test('installs into the fresh worktree and records ok', async () => {
       const env = setup({ config: { S1: { status: 'open' } }, slots: 1 });
       const installDependencies = vi.fn(async () => 'ok');
@@ -51319,6 +51500,78 @@ describe('일시 장애 정지 복구 (2026-10-01 stall-reconcile)', () => {
         status: 'retry_wait',
         retry: { next_at: null }
       });
+    });
+
+    test('keeps the Worker lane and spent retry on a fresh retry dispatch (UI-qihr)', async () => {
+      const env = await retryWaitEnv();
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { exec_origin: 'handoff' }
+      });
+      Object.assign(env.config.B1, {
+        labels: ['session-preferred'],
+        metadata: {
+          exec_lane: 'session',
+          session_preferred_reason: 'external_roundtrip'
+        }
+      });
+      const retry = env.store.snapshot(WS).attempts[env.attempt_id].retry;
+
+      await env.scheduler.retryNow(WS, 'B1');
+
+      const child = Object.values(env.store.snapshot(WS).attempts).find(
+        (a) => a.attempt_id !== env.attempt_id
+      );
+      expect(child).toMatchObject({
+        exec_origin: 'handoff',
+        transport: 'headless',
+        retry: {
+          attempts: retry?.attempts,
+          max: retry?.max,
+          origin_attempt_id: retry?.origin_attempt_id
+        }
+      });
+      expect(env.runner.spawnOrder).toEqual(['B1', 'B1']);
+    });
+
+    test('async feedback reports repeated usage holds per retry without spending a rung or exposing the account', async () => {
+      const env = await retryWaitEnv();
+      seedAttempt(env.store, 'other', 'B2', { status: 'running' });
+      env.store.holdProviderAttempt(WS, {
+        attempt_id: 'other',
+        runner: 'claude',
+        patch: { status: 'paused', cause: 'provider_outage:usage_limit' },
+        target: {
+          kind: 'usage_limit',
+          model: 'opus',
+          account: null,
+          detail: 'limited',
+          last_error: 'private@example.com',
+          resets_at: env.clock.now + 60000,
+          rearm_count: 0,
+          attempt_ids: []
+        }
+      });
+
+      await env.scheduler.retryNow(WS, 'B1', undefined, 'a');
+      const first = env.scheduler.launchFeedback?.(WS).B1;
+      await env.scheduler.retryNow(WS, 'B1', undefined, 'b');
+      const second = env.scheduler.launchFeedback?.(WS).B1;
+
+      expect(first).toMatchObject({
+        feedback_id: 'a',
+        stage: 'waiting',
+        reason: 'usage_limit',
+        runner: 'claude'
+      });
+      expect(second).toMatchObject({
+        feedback_id: 'b',
+        stage: 'waiting',
+        reason: 'usage_limit'
+      });
+      expect(JSON.stringify(second)).not.toContain('private');
+      expect(env.store.snapshot(WS).lineages).toMatchObject([{ attempts: 1 }]);
+      expect(env.runner.spawnOrder).toEqual(['B1']);
     });
 
     test('starts the rung at once on [지금 재시도]', async () => {
@@ -58745,26 +58998,73 @@ describe('session lane (UI-lbm5)', () => {
       return env;
     }
 
-    test('settles a hub conversation-return child that republished its stale spec', async () => {
-      try {
-        const env = await handbackWindow(true);
+    test.each(['spec_review', 'plan_approval'])(
+      'reads the shared %s handback from the registered owner only',
+      async (key) => {
+        const f = sharedFixture(key === 'plan_approval');
+        const owner = f.rows[f.ids[0]];
+        const member = f.rows[f.ids[1]];
+        owner.status = 'closed';
+        const read = () =>
+          staleHandbackReceipt(
+            f.client,
+            member,
+            key + '_stale:revise',
+            f.options
+          );
 
-        writeHubRecord(env.dir, 'exit.json', {
-          ...readHubRecord(env.dir, 'owner.json', env.attempt_id),
-          code: null
-        });
-        await env.scheduler.reconcileInteractiveSessions(WS);
-        await env.scheduler.reconcileInteractiveSessions(WS);
-        expect(env.store.snapshot(WS).attempts[env.attempt_id]).toMatchObject({
-          status: 'superseded',
-          cause_detail: {
-            conversation_handback: { parent_attempt_id: '1' }
-          }
-        });
-      } finally {
-        vi.unstubAllEnvs();
+        await expect(read()).resolves.toBe(owner.metadata[key]);
+        member.metadata[key] = owner.metadata[key];
+        await expect(read()).rejects.toThrow('shared_spec_invalid');
       }
-    });
+    );
+
+    test.each([false, true])(
+      'releases the hub that republished its stale spec before redispatching once (restart: %s)',
+      async (restart) => {
+        try {
+          const env = await handbackWindow(true);
+
+          const owner = readHubRecord(env.dir, 'owner.json', env.attempt_id);
+          writeHubRecord(env.dir, 'exit.json', {
+            ...owner,
+            code: null
+          });
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          expect(
+            readHubRecord(env.dir, 'release.json', env.attempt_id)
+          ).toBeTruthy();
+          expect(env.store.snapshot(WS).admission.S1).toBeUndefined();
+          expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+
+          writeHubRecord(env.dir, 'released.json', owner);
+          env.panes.rows = [];
+          const active = restart
+            ? laneEnv({
+                config: { S1: { model: 'sol' } },
+                first_hub_pane: 20,
+                extra: { store: createQueueStore(), verify: env.verify }
+              })
+            : env;
+          active.clock.at = env.clock.at + 1;
+          await active.scheduler.reconcileInteractiveSessions(WS);
+          await active.scheduler.reconcileInteractiveSessions(WS);
+          await active.scheduler.onIssuesChanged(WS);
+          expect(
+            active.store.snapshot(WS).attempts[env.attempt_id]
+          ).toMatchObject({
+            status: 'superseded',
+            hub_phase: 'closed',
+            cause_detail: {
+              conversation_handback: { parent_attempt_id: '1' }
+            }
+          });
+          expect(active.launcher.launch).toHaveBeenCalledTimes(restart ? 1 : 2);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    );
 
     test('keeps a conversation-return child open without a stale-parked parent', async () => {
       try {
@@ -60078,6 +60378,85 @@ describe('session lane (UI-lbm5)', () => {
 
       expect(result).toEqual({ ok: false, reason: 'pause_unsupported' });
     });
+
+    test.each([true, false])(
+      'hands a closed session to a headless Worker with session id=%s (UI-qihr)',
+      async (has_id) => {
+        const metadata = {
+          exec_lane: 'session',
+          session_preferred_reason: 'external_roundtrip'
+        };
+        const env = laneEnv({
+          config: { S1: { labels: ['session-preferred'], metadata } }
+        });
+        seedQueue(env.store, ['S1']);
+        await env.scheduler.tick(WS);
+        const first = env.laneAttempt('S1');
+        env.panes.rows = [];
+        await env.scheduler.reconcile(WS);
+        await env.scheduler.reconcile(WS);
+        if (!has_id) {
+          env.store.updateAttempt(WS, {
+            attempt_id: first.attempt_id,
+            patch: { session_id: null }
+          });
+        }
+
+        const result = await env.scheduler.resume(WS, first.attempt_id, {
+          exec_override: { exec: 'worker' }
+        });
+
+        expect(result).toMatchObject({ ok: true });
+        const child =
+          env.store.snapshot(WS).attempts[String(result.attempt_id)];
+        expect(child).toMatchObject({
+          exec_origin: 'handoff',
+          resumed_from: first.attempt_id,
+          status: 'running',
+          transport: 'headless'
+        });
+        expect(env.runner.cwdFor('S1')).toBe('/wt/S1');
+        if (has_id) {
+          expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+            first.session_id
+          );
+        } else {
+          expect(env.runner.spawnedBead('S1').prompt).toMatch(
+            /^## 이전 세션 인계/
+          );
+        }
+        expect(metadata.exec_lane).toBe('session');
+      }
+    );
+
+    test.each(['ineligible', 'wrong_cause'])(
+      'refuses the Worker override on %s (UI-qihr)',
+      async (cause) => {
+        const env = laneEnv();
+        seedQueue(env.store, ['S1']);
+        await env.scheduler.tick(WS);
+        const first = env.laneAttempt('S1');
+        env.panes.rows = [];
+        await env.scheduler.reconcile(WS);
+        await env.scheduler.reconcile(WS);
+        if (cause === 'wrong_cause') {
+          env.store.updateAttempt(WS, {
+            attempt_id: first.attempt_id,
+            patch: { cause: 'some_failure' }
+          });
+        }
+
+        const result = await env.scheduler.resume(WS, first.attempt_id, {
+          exec_override: { exec: 'worker' }
+        });
+
+        expect(result).toMatchObject({
+          ok: false,
+          reason: 'exec_override_refused'
+        });
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
 
     test('reopens a session_exited attempt as a new session lane with --resume', async () => {
       const env = laneEnv();

@@ -29,6 +29,7 @@ export function createBeadDetailStore(send) {
       loading: true
     };
     let generation = 0;
+    let delay_timer = 0;
     let pending_refresh = false;
     let operation = () => request('subscribe-bead-detail');
     let subscribed = false;
@@ -43,6 +44,12 @@ export function createBeadDetailStore(send) {
       operation = () => request(type, stream, cursor);
       state.loading = true;
       state.failed = false;
+      window.clearTimeout(delay_timer);
+      delay_timer = window.setTimeout(() => {
+        state.loading = false;
+        state.failed = true;
+        changed();
+      }, 30000);
       try {
         const reply = await send(type, {
           id,
@@ -60,6 +67,7 @@ export function createBeadDetailStore(send) {
           throw new Error('invalid bead detail response');
         }
         subscribed = true;
+        state.failed = false;
         for (const field of /** @type {Stream[]} */ (['events', 'attempts'])) {
           if (!reply[field]) {
             continue;
@@ -100,6 +108,7 @@ export function createBeadDetailStore(send) {
         }
       } finally {
         if (open.has(id) && generation === version) {
+          window.clearTimeout(delay_timer);
           state.loading = false;
           changed();
           if (pending_refresh) {
@@ -123,9 +132,8 @@ export function createBeadDetailStore(send) {
       invalidate,
       reconnect() {
         pending_refresh = false;
-        state.events = { items: [], cursor: null };
-        state.attempts = { items: [], cursor: null };
         void request('subscribe-bead-detail');
+        changed();
       }
     });
     void operation();
@@ -145,6 +153,7 @@ export function createBeadDetailStore(send) {
         }
       },
       close() {
+        window.clearTimeout(delay_timer);
         if (open.delete(id)) {
           void send('unsubscribe-bead-detail', { id }).catch(() => {});
         }

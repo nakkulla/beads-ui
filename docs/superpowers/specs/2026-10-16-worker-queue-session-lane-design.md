@@ -143,6 +143,12 @@ beads-ui는 session-hub로 대화형 Claude 세션을 열 수 있다. 그런데 
 
 ### 4.5 종료와 결과
 
+**정정(UI-qihr).** `session_exited`는 클릭으로만 재개한다. `↻ 이어하기`로
+세션 창을 다시 열거나, `worker-ineligible`이 없으면 `[워커로 이어가기]`로
+같은 작업 폴더에서 무인 실행한다. 이 지정은 같은 계보의 재시도에만 이어지고
+Bead의 `exec_lane`은 유지한다. 세부 조건은
+`2026-12-17-closed-session-worker-handoff-button-design.md` §3.5를 따른다.
+
 - 종단 결과 줄: 마지막 assistant 메시지 첫 줄이 종단 결과 줄(`성공 ·`·`파킹 ·`·`실패 ·`·`환경 ·`·`대기 ·`)이면, `terminalResultOf`로 만든 verdict를 headless와 같은 `onSessionDone` 분기에 넣는다. 성공이면 PR 확인 → PR 대기 또는 완료로, 그 밖이면 실패·보류·대기로 간다. 그 뒤 창은 기존 대화 종료 규칙(유휴 확인 뒤 `/exit`, 유예 뒤 kill)으로 닫는다. 한 메시지는 한 번만 처리한다.
 - 창 소멸: 종단 결과 줄 없이 pane이 사라지면 attempt를 `failed`(cause `session_exited`)로 닫는다.
   - 재개는 기존 수동 재개 `↻ 이어하기` 하나다.

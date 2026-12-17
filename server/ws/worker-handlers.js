@@ -27,6 +27,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { WebSocket } from 'ws';
 import { canonicalJson } from '../../app/data/keyed-patch.js';
 import {
@@ -68,6 +69,7 @@ import {
   EXEC_LANE_WORKER,
   execLaneOf
 } from '../../app/utils/worker-eligibility.js';
+import { runShell } from '../bd.js';
 import { getConversationSettings } from '../conversation-settings.js';
 import { providerLimitPolicyPatchError } from '../limit-policy-settings.js';
 import {
@@ -119,7 +121,9 @@ import {
   stopWorkerReviewSessionProcess,
   tickWorkerQueue,
   withdrawWorkerAttempt,
+  workerAnalysisContext,
   workerAttached,
+  workerLaunchFeedback,
   workerMergeEffectInFlight,
   workerMergeQueueState,
   workerRepoId,
@@ -134,6 +138,7 @@ import {
   findAttemptPrompts,
   readAttemptPrompts
 } from '../worker/attempt-prompts.js';
+import { createBdMetadata } from '../worker/bd-metadata.js';
 import {
   applyDefer,
   applyRevive,
@@ -159,6 +164,7 @@ import {
 import { discardOperationActive } from '../worker/discard-phase.js';
 import { APPLIES_TO_VALUES } from '../worker/exec-enums.js';
 import { projectExecutionDefaults } from '../worker/execution-defaults.js';
+import { createOwnerLiveness } from '../worker/external-wait/session-resume.js';
 import { failureIncidentLines } from '../worker/failure-incident-lines.js';
 import {
   applyForeignBlockerCleanup,
@@ -182,7 +188,10 @@ import {
   observedReviewReceiptState
 } from '../worker/merge-gate.js';
 import { sanitizeOutput } from '../worker/output-sanitize.js';
-import { recommendDemand } from '../worker/placement-recommend.js';
+import {
+  recommendDemand,
+  recommendPlacement
+} from '../worker/placement-recommend.js';
 import { cleanupSkip, isFailureSkip } from '../worker/pr-failure-skip.js';
 import { resolutionStatus } from '../worker/pr-resolution.js';
 import { currentPrVerification } from '../worker/pr-verification-display.js';
@@ -285,7 +294,7 @@ import {
   readAttemptUsageReceipts
 } from '../worker/usage-receipts.js';
 import { unresolvedTakeoverJob } from '../worker/wait-judgment.js';
-import { branchForBead } from '../worker/worktree.js';
+import { branchForBead, createWorktreeManager } from '../worker/worktree.js';
 import {
   WORKSPACE_ACCOUNTS_KV_KEY,
   normalizeWorkspaceAccounts
@@ -309,13 +318,21 @@ import {
 } from './lane-membership.js';
 import { pushQueueFrames, pushResources } from './push-patch.js';
 import { triggerMutationRefreshOnce } from './refresh.js';
-import { trimQueueProjection } from './snapshot-retention.js';
+import {
+  REPO_OPERATIONS_RECENT,
+  trimQueueProjection
+} from './snapshot-retention.js';
 import {
   SESSION_FINISH_SENT,
   createSessionFinish,
   realpathOf,
   runSessionHub
 } from './worker-handlers.session-finish.js';
+import {
+  createSessionHandoff,
+  mergeSessionRows,
+  pendingSessionRows
+} from './worker-handlers.session-handoff.js';
 import { targetWorkspaceOf } from './workspace-target.js';
 
 // Re-exported so the opt-out rule keeps one import site per consumer lane
@@ -387,6 +404,13 @@ export function pushWorkerResources() {
 
 /** @type {(workspace: string) => boolean} */
 let monitorRetainsHistoricalUsage = () => false;
+
+/** @param {unknown} value */
+function launchFeedbackId(value) {
+  return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value)
+    ? value
+    : undefined;
+}
 
 /**
  * Inject monitor demand without importing the channel that consumes this one.
@@ -4024,19 +4048,33 @@ export function deploymentProjection(queue, repo, retained, sessions = {}) {
  * @param {Record<string,any>} retained
  * @param {Record<string,any>} sessions
  * @param {Map<string,{position:number|null, reason:string}>} [waits]
+ * @param {{operation_id:string,bead_ids:string[]}[]} [targets]
  */
 export function repoOperationSnapshot(
   overlaid,
   repo_id,
   retained,
   sessions,
-  waits = new Map()
+  waits = new Map(),
+  targets = []
 ) {
+  const cancellable = new Map(targets.map((t) => [t.operation_id, t.bead_ids]));
   const selected = { ...retained };
   const journal = /** @type {import('../worker/queue-store.js').Queue} */ (
     overlaid
   );
+  // Retention uses request time. A just-cancelled retry can be days older.
+  /** @type {string[]} */
+  const cancelled = [];
   for (const [id, op] of Object.entries(journal.repo_operations || {})) {
+    if (
+      repo_id &&
+      op?.repo_id === repo_id &&
+      op.state === 'cancelled' &&
+      !op.superseded_by
+    ) {
+      cancelled.push(id);
+    }
     if (
       repo_id &&
       op?.repo_id === repo_id &&
@@ -4048,12 +4086,22 @@ export function repoOperationSnapshot(
       selected[id] = op;
     }
   }
+  const records = journal.repo_operations;
+  cancelled.sort(
+    (a, b) => (records[b].finished_at ?? 0) - (records[a].finished_at ?? 0)
+  );
+  for (const id of cancelled.slice(0, REPO_OPERATIONS_RECENT)) {
+    selected[id] = records[id];
+  }
   const result = deploymentProjection(overlaid, repo_id, selected, sessions);
   for (const card of result.repo_operations) {
     if (!repo_id || card.repo_id !== repo_id) {
       continue;
     }
     const op = journal.repo_operations[card.operation_id];
+    if (cancellable.has(card.operation_id)) {
+      card.cancel_bead_ids = cancellable.get(card.operation_id);
+    }
     const wait = waits.get(card.operation_id);
     if (wait) {
       card.wait = wait;
@@ -4097,13 +4145,20 @@ export function repoOperationSnapshot(
         ...(!row.execution_id && waits.has(row.operation_id)
           ? { wait: waits.get(row.operation_id) }
           : {}),
-        state: row.failure
-          ? 'failed'
-          : linked?.execution_hold
-            ? 'unknown'
-            : (linked?.state ?? (row.execution_id ? 'unknown' : 'queued')),
+        ...(cancellable.has(row.operation_id)
+          ? { cancel_bead_ids: cancellable.get(row.operation_id) }
+          : {}),
+        state:
+          row.cancelled_at !== undefined
+            ? 'cancelled'
+            : row.failure
+              ? 'failed'
+              : linked?.execution_hold
+                ? 'unknown'
+                : (linked?.state ?? (row.execution_id ? 'unknown' : 'queued')),
         target_sha: linked?.target_sha ?? null,
         reason:
+          (row.cancelled_at !== undefined ? 'user_request' : null) ??
           row.failure ??
           (row.execution_id && !linked ? 'execution_unconfirmed' : null) ??
           linked?.hold_reason ??
@@ -4905,6 +4960,49 @@ export function decorateQueue(
   raw_queue,
   throw_placement_errors = false
 ) {
+  /** @type {ReturnType<typeof pendingSessionRows>} */
+  let pending = [];
+  const source = /** @type {import('../worker/queue-store.js').Queue} */ (
+    raw_queue
+  );
+  if (Object.keys(source.session_handoffs || {}).length > 0) {
+    let issues;
+    try {
+      issues = peekWorkspaceSnapshot(workspace_key)?.id_index;
+    } catch (err) {
+      // The durable record alone still draws a retry tile.
+      log(
+        'session handoff snapshot unavailable for %s: %o',
+        workspace_key,
+        err
+      );
+    }
+    pending = pendingSessionRows(source, issues, (id) => {
+      try {
+        const store = queueStore();
+        const current = store.snapshot(workspace_key);
+        if (current.revision !== raw_queue.revision) {
+          return;
+        }
+        const saved = store.saveSessionHandoff(
+          workspace_key,
+          id,
+          null,
+          current.revision
+        );
+        if (saved.ok) {
+          raw_queue = saved.queue;
+        }
+      } catch (err) {
+        log(
+          'session handoff cleanup failed for %s/%s: %o',
+          workspace_key,
+          id,
+          err
+        );
+      }
+    });
+  }
   const wait_state = workerWaitState(workspace_key);
   // Overlaid FIRST so every decoration below — observations, activity, titles —
   // sees the external rows without knowing they exist (UI-7agi §2).
@@ -4912,6 +5010,10 @@ export function decorateQueue(
   const completion_status = completionStatusFor(workspace_key, overlaid);
   /** @type {Record<string, any>} */
   const public_queue = { ...overlaid };
+  const launch_feedback = workerLaunchFeedback(workspace_key, raw_queue);
+  if (launch_feedback) {
+    public_queue.launch_feedback = launch_feedback;
+  }
   try {
     Object.assign(
       public_queue,
@@ -5127,6 +5229,11 @@ export function decorateQueue(
     verify: /** @type {any} */ (overlaid).repo_ops_opt_out?.verify === true,
     deploy: /** @type {any} */ (overlaid).repo_ops_opt_out?.deploy === true
   };
+  const operation_queue = {
+    ...journal,
+    manual_deploy_requests: journal.manual_deploy_requests ?? [],
+    merge_shelved: journal.merge_shelved ?? {}
+  };
   Object.assign(
     public_queue,
     repoOperationSnapshot(
@@ -5134,11 +5241,8 @@ export function decorateQueue(
       repo_id,
       public_queue.repo_operations,
       public_queue.interactive_sessions,
-      coordinator?.operationWaits?.({
-        ...journal,
-        manual_deploy_requests: journal.manual_deploy_requests ?? [],
-        merge_shelved: journal.merge_shelved ?? {}
-      })
+      coordinator?.operationWaits?.(operation_queue),
+      coordinator?.cancellationTargets?.(operation_queue)
     )
   );
   public_queue.repo_operation_policy = projectRepoOperationPolicy();
@@ -5495,7 +5599,7 @@ export function decorateQueue(
     // 타일을 그린다. 제외 집합은 이 스냅샷의 레인·attempt에서 그 자리에서
     // 계산하므로 캐시가 낡아도 한 bead가 두 레인에 그려지지 않는다.
     session_active: withSessionScope(
-      sessionActiveRows(workspace_key, queue),
+      mergeSessionRows(sessionActiveRows(workspace_key, queue), pending),
       bead_scope
     ),
     // Which waiting beads are parked awaiting a REVISE disposition (UI-hs11
@@ -5772,9 +5876,12 @@ async function followSessionRefLog(ws, input) {
    * a leftover entry would answer a later `unsubscribe-session-log` with
    * `unsubscribed: true` for a subscription that never existed.
    */
-  const giveUp = () => {
+  /** @param {import('../../app/protocol.js').SessionLogReadError} [read_error] */
+  const giveUp = (read_error = 'restricted') => {
     SESSION_LOG_SUBS.delete(sub);
-    emitSessionLogSnapshot(ws, client_id, attempt_id, [], null);
+    emitSessionLogSnapshot(ws, client_id, attempt_id, [], null, undefined, {
+      read_error
+    });
   };
   const entries = parseSessionRef(metadata?.session_ref);
   let entry = entries.find(
@@ -5810,7 +5917,7 @@ async function followSessionRefLog(ws, input) {
     }
   }
   if (entry === undefined) {
-    giveUp();
+    giveUp(metadata ? 'restricted' : 'unreadable');
     return;
   }
   const attempt =
@@ -5831,13 +5938,13 @@ async function followSessionRefLog(ws, input) {
     sessions_root ? { sessions_root } : {}
   );
   if (located.locality !== 'local' || located.file === null) {
-    giveUp();
+    giveUp(located.locality === 'remote' ? 'restricted' : 'unreadable');
     return;
   }
   if (entry.provider === 'hermes') {
     const snapshot = readHermesSession(located.file, entry.session_id);
     if (snapshot === null) {
-      giveUp();
+      giveUp('unreadable');
       return;
     }
     const adapter = createSessionRefTranscript('hermes');
@@ -5889,7 +5996,7 @@ async function followSessionRefLog(ws, input) {
   }
   const snapshot = readSessionSnapshot(located.file);
   if (snapshot === null) {
-    giveUp();
+    giveUp('unreadable');
     return;
   }
   // ONE adapter for the whole subscription: a codex tool call below the
@@ -6121,6 +6228,26 @@ export async function handleSubscribeSessionLog(ws, req) {
       attempt_id,
       resume_session_id: p.resume_session_id,
       session_ref
+    }).catch(() => {
+      for (const sub of SESSION_LOG_SUBS) {
+        if (
+          sub.ws === ws &&
+          sub.client_id === client_id &&
+          sub.attempt_id === attempt_id
+        ) {
+          sub.off();
+          SESSION_LOG_SUBS.delete(sub);
+          emitSessionLogSnapshot(
+            ws,
+            client_id,
+            attempt_id,
+            [],
+            null,
+            undefined,
+            { read_error: 'unreadable' }
+          );
+        }
+      }
     });
     return;
   }
@@ -6149,14 +6276,16 @@ export async function handleSubscribeSessionLog(ws, req) {
           authorized.status !== 'running' ||
           authorized.session_id !== p.resume_session_id))
     ) {
-      emitSessionLogSnapshot(ws, client_id, attempt_id, [], null, launch_id);
+      emitSessionLogSnapshot(ws, client_id, attempt_id, [], null, launch_id, {
+        read_error: 'restricted'
+      });
       return;
     }
     // The identity that passed authorization is handed to the reader, not just
     // the launch id: a stream whose on-disk identity disagrees with it is
     // rejected there, so a file swapped under an authorized id yields an empty
     // snapshot instead of another session's transcript.
-    /** @type {{ lines: unknown[], last_event_at: number|null, offset: number }} */
+    /** @type {ReturnType<typeof runtime.sessionLog.readDelegation>} */
     let snapshot = { lines: [], last_event_at: null, offset: 0 };
     try {
       snapshot = runtime.sessionLog.readDelegation(
@@ -6167,7 +6296,12 @@ export async function handleSubscribeSessionLog(ws, req) {
         read_options
       );
     } catch {
-      snapshot = { lines: [], last_event_at: null, offset: 0 };
+      snapshot = {
+        lines: [],
+        last_event_at: null,
+        offset: 0,
+        read_error: 'unreadable'
+      };
     }
     emitSessionLogSnapshot(
       ws,
@@ -6175,8 +6309,12 @@ export async function handleSubscribeSessionLog(ws, req) {
       attempt_id,
       snapshot.lines,
       snapshot.last_event_at,
-      launch_id
+      launch_id,
+      { read_error: snapshot.read_error }
     );
+    if (snapshot.read_error) {
+      return;
+    }
     const snapshot_offset =
       typeof snapshot.offset === 'number' && Number.isFinite(snapshot.offset)
         ? snapshot.offset
@@ -6220,28 +6358,35 @@ export async function handleSubscribeSessionLog(ws, req) {
   const expired =
     located !== null &&
     located.status === 'expired' &&
-    attempt?.status !== 'running';
+    typeof attempt?.status === 'string' &&
+    !['pending', 'running'].includes(attempt.status);
   let boundary = 0;
   if (
     p.resume_session_id !== undefined &&
     (attempt?.status !== 'running' ||
       attempt.session_id !== p.resume_session_id)
   ) {
-    emitSessionLogSnapshot(ws, client_id, attempt_id, [], null);
+    emitSessionLogSnapshot(ws, client_id, attempt_id, [], null, undefined, {
+      read_error: 'restricted'
+    });
     return;
   }
-  const lines = runtime.sessionLog.read(
-    key,
-    attempt_id,
-    p.resume_session_id === undefined
-      ? read_options
-      : {
-          ...read_options,
-          onBoundary: (offset) => {
-            boundary = offset;
-          }
-        }
-  );
+  let unreadable = located?.status === 'unreadable';
+  /** @type {unknown[]} */
+  let lines = [];
+  try {
+    lines = runtime.sessionLog.read(key, attempt_id, {
+      ...read_options,
+      onReadError: () => {
+        unreadable = true;
+      },
+      onBoundary: (offset) => {
+        boundary = offset;
+      }
+    });
+  } catch {
+    unreadable = true;
+  }
   emitSessionLogSnapshot(
     ws,
     client_id,
@@ -6249,8 +6394,15 @@ export async function handleSubscribeSessionLog(ws, req) {
     lines,
     runtime.sessionLog.lastEventAtOf(key, attempt_id, read_options),
     undefined,
-    expired ? { expired: true } : {}
+    unreadable
+      ? { read_error: 'unreadable' }
+      : expired && !lines.length
+        ? { expired: true }
+        : {}
   );
+  if (unreadable || expired) {
+    return;
+  }
 
   const off = runtime.sessionLog.subscribe((a) => {
     if (
@@ -7741,7 +7893,12 @@ export function handleWorkerQueueStartNow(ws, req) {
     return;
   }
   requestStartNow(key, p.bead_id, Date.now());
-  Promise.resolve(tickWorkerQueue(key)).catch((err) => {
+  Promise.resolve(
+    tickWorkerQueue(key, {
+      bead_id: p.bead_id,
+      feedback_id: launchFeedbackId(p.feedback_id)
+    })
+  ).catch((err) => {
     log('worker tick after start-now failed for %s: %o', key, err);
   });
 }
@@ -8749,7 +8906,11 @@ export async function handleWorkerAttemptRetryNow(ws, req) {
   /** @type {{ ok: boolean, reason?: string }} */
   let result = { ok: false, reason: 'no_attachment' };
   try {
-    result = await retryWorkerBeadNow(key, p.bead_id);
+    result = await retryWorkerBeadNow(
+      key,
+      p.bead_id,
+      launchFeedbackId(p.feedback_id)
+    );
   } catch (err) {
     log('worker-attempt-retry-now failed for %s/%s: %o', key, p.bead_id, err);
     result = { ok: false, reason: 'error' };
@@ -8881,10 +9042,11 @@ export async function handleWorkerAttemptResume(ws, req) {
     typeof p.instructions === 'string' && p.instructions.trim().length > 0
       ? p.instructions.trim()
       : undefined;
-  /** @type {{ runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }|undefined} */
+  /** @type {{ exec?:string,runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }|undefined} */
   let exec_override;
   if (p.exec_override !== undefined) {
     const allowed = new Set([
+      'exec',
       'runner',
       'model',
       'effort',
@@ -8920,7 +9082,7 @@ export async function handleWorkerAttemptResume(ws, req) {
       const value = p.exec_override[key_name];
       if (typeof value === 'string') {
         exec_override[
-          /** @type {'runner'|'model'|'effort'|'claude_account'|'codex_account'} */ (
+          /** @type {'exec'|'runner'|'model'|'effort'|'claude_account'|'codex_account'} */ (
             key_name
           )
         ] = value.trim();
@@ -8967,22 +9129,27 @@ export async function handleWorkerAttemptResume(ws, req) {
   try {
     const attempt = current.attempts?.[p.attempt_id];
     result =
-      p.restart === true &&
-      (attempt?.status !== 'failed' || !isRunnerMismatchFailure(attempt))
-        ? { ok: false, reason: 'continuation_source_stale' }
-        : attempt?.status === 'waiting' &&
-            attempt.cause_detail?.recovery &&
-            attempt.cause_detail.recovery.reason !== 'provider'
-          ? { ok: false, reason: 'recovery_requires_inquiry' }
-          : await resumeWorkerAttempt(key, p.attempt_id, {
-              continuation: p.continuation,
-              decision_token: p.decision_token,
-              instructions,
-              exec_override,
-              ...(p.hub_account_handoff === true
-                ? { hub_account_handoff: true }
-                : {})
-            });
+      exec_override?.exec !== undefined &&
+      (attempt?.status !== 'failed' ||
+        attempt.exec !== 'session' ||
+        attempt.cause !== 'session_exited')
+        ? { ok: false, reason: 'exec_override_refused' }
+        : p.restart === true &&
+            (attempt?.status !== 'failed' || !isRunnerMismatchFailure(attempt))
+          ? { ok: false, reason: 'continuation_source_stale' }
+          : attempt?.status === 'waiting' &&
+              attempt.cause_detail?.recovery &&
+              attempt.cause_detail.recovery.reason !== 'provider'
+            ? { ok: false, reason: 'recovery_requires_inquiry' }
+            : await resumeWorkerAttempt(key, p.attempt_id, {
+                continuation: p.continuation,
+                decision_token: p.decision_token,
+                instructions,
+                exec_override,
+                ...(p.hub_account_handoff === true
+                  ? { hub_account_handoff: true }
+                  : {})
+              });
   } catch (err) {
     log('worker-attempt-resume failed for %s/%s: %o', key, p.attempt_id, err);
     result = { ok: false, reason: 'error' };
@@ -11434,7 +11601,23 @@ export async function handleWorkerSessionFinish(ws, req) {
   if (key === null) {
     return;
   }
-  const finish = createSessionFinish({
+  const finish = createSessionFinish(sessionDependencies(ws));
+  const result = await finish({ root_dir: key, bead_id: p.bead_id });
+  if (result.sent === true) {
+    SESSION_FINISH_SENT.remember(key, p.bead_id, new Date().toISOString());
+  }
+  ws.send(JSON.stringify(makeOk(req, result)));
+  if (result.sent === true) {
+    fanout(key, queueStore().snapshot(key));
+  }
+}
+
+/**
+ * @param {WebSocket} ws
+ * @returns {import('./worker-handlers.session-finish.js').SessionFinishDeps}
+ */
+function sessionDependencies(ws) {
+  return {
     in_flight: SESSION_FINISH_IN_FLIGHT,
     readBead: async (root_dir, bead_id) => {
       /** @type {any} */
@@ -11454,10 +11637,16 @@ export async function handleWorkerSessionFinish(ws, req) {
         ? shown.data
         : null;
     },
-    snapshot: (root_dir) =>
-      /** @type {Record<string, any>} */ (
-        decorateQueue(root_dir, queueStore().snapshot(root_dir))
-      ),
+    snapshot: (root_dir) => {
+      const queue = withExternalPrWait(
+        root_dir,
+        queueStore().snapshot(root_dir)
+      );
+      return {
+        ...queue,
+        session_ownership: sessionOwnershipFor(root_dir, queue)
+      };
+    },
     // Ownership reads the untrimmed queue, never the display projection that
     // retention trims, and refuses an unreadable queue (UI-lxxf §3.4 step 3).
     ownership: (root_dir, bead_id) => {
@@ -11474,14 +11663,103 @@ export async function handleWorkerSessionFinish(ws, req) {
     },
     runHub: runSessionHub,
     realpath: realpathOf
-  });
-  const result = await finish({ root_dir: key, bead_id: p.bead_id });
-  if (result.sent === true) {
-    SESSION_FINISH_SENT.remember(key, p.bead_id, new Date().toISOString());
+  };
+}
+
+/**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleSessionWorkerHandoff(ws, req) {
+  const bead_id = /** @type {any} */ (req.payload)?.bead_id;
+  if (
+    typeof bead_id !== 'string' ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(bead_id)
+  ) {
+    ws.send(JSON.stringify(makeError(req, 'bad_request', 'invalid bead_id')));
+    return;
   }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const { locks, humanWaitStore, queueStore: store } = getWorkerRuntime();
+  const manager = createWorktreeManager({ locks });
+  const bd = createBdMetadata({ cwd: key });
+  const liveness = createOwnerLiveness({
+    fs: nodeFs,
+    run: (args, opts) => runShell(args[0], args.slice(1), opts),
+    sessionsDir: path.join(os.homedir(), '.claude', 'sessions'),
+    log
+  });
+  const handoff = createSessionHandoff({
+    ...sessionDependencies(ws),
+    store,
+    locks,
+    blocked: () => humanWaitStore.blocks(key, bead_id),
+    liveness: async (id) => (await liveness('claude', id)).state,
+    shared: async (id) => {
+      const result = await runBdJsonProjectedInWorkspace(
+        ws,
+        'list',
+        [
+          'list',
+          '--status',
+          'in_progress',
+          '--limit',
+          '0',
+          '--tree=false',
+          '--json'
+        ],
+        { cwd: key }
+      );
+      if (!result.ok || !Array.isArray(result.data)) {
+        throw new Error('worktree_unverified');
+      }
+      return result.data.some((row) => {
+        const current = parseSessionRef(row.metadata?.session_ref).at(-1);
+        return (
+          row.id !== bead_id &&
+          current?.provider === 'claude' &&
+          current.session_id.slice(0, 8) === id.slice(0, 8)
+        );
+      });
+    },
+    resolveBase: async () => {
+      const context = workerAnalysisContext(key);
+      const base = await context?.resolveBase();
+      if (!context || !base?.ok || !base.base_oid) {
+        throw new Error('base_unresolved');
+      }
+      return { repo: context.repo, base: base.base_oid };
+    },
+    worktree: manager.sessionWorktree,
+    setReceipt: (receipt) =>
+      bd.setMetadata(bead_id, 'quick_fix_review', receipt),
+    open: () => bd.setStatus(bead_id, 'open'),
+    place: (input) => {
+      const recommendation = recommendPlacement(key, [bead_id]);
+      const body = /** @type {any} */ (
+        'request' in recommendation ? recommendation.request?.body : null
+      );
+      const index =
+        body?.steps?.find((/** @type {any} */ item) => item.bead_id === bead_id)
+          ?.index ?? body?.index;
+      return placeBeadInQueue(key, {
+        ...input,
+        lane: body?.lane,
+        index,
+        request_origin: { source: 'ui_placement' }
+      });
+    }
+  });
+  const before = store.snapshot(key).revision;
+  const result = await handoff({ root_dir: key, bead_id });
   ws.send(JSON.stringify(makeOk(req, result)));
-  if (result.sent === true) {
-    fanout(key, queueStore().snapshot(key));
+  const after = store.snapshot(key);
+  if (before !== after.revision) {
+    triggerMutationRefreshOnce(ws);
+    fanout(key, after);
   }
 }
 

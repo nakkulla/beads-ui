@@ -20,6 +20,7 @@
  */
 import { html, render } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
+import { repeat } from 'lit-html/directives/repeat.js';
 import {
   DONE_RANGE_OPTIONS,
   closedRangeSince,
@@ -114,6 +115,7 @@ import {
   shelveReplyToast,
   waitLaneTemplate
 } from '../worker/lanes.js';
+import { createLaunchRequests } from '../worker/launch-feedback.js';
 import { setMergeLiveViewActive } from '../worker/merge-live-progress.js';
 import {
   interleavePreview,
@@ -142,7 +144,10 @@ import {
 import { queueClearButton } from '../worker/queue-clear.js';
 import { relocationButton } from '../worker/relocation.js';
 import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
-import { createAutoResolveControl } from '../worker/repo-ops-settings.js';
+import {
+  createAutoResolveControl,
+  createRepoOpsSettings
+} from '../worker/repo-ops-settings.js';
 import {
   confirmDeploymentHold,
   createRepoOpsDrawer,
@@ -158,7 +163,10 @@ import {
   runningTileInput,
   sessionLaneRef
 } from '../worker/running-grid.js';
-import { runSessionFinishAction } from '../worker/session-finish-action.js';
+import {
+  runSessionFinishAction,
+  sendClosedHandoff
+} from '../worker/session-finish-action.js';
 import { startWithSessionReview } from '../worker/session-review-start.js';
 import { createSessionToggle } from '../worker/session-toggle.js';
 import {
@@ -447,6 +455,7 @@ export const MONITOR_PIPELINE_KEY = 'tab:monitor:pipeline';
 
 /**
  * @typedef {Object} MonitorViewOptions
+ * @property {ReturnType<typeof createLaunchRequests>} [launches]
  * @property {boolean} [preview]
  * @property {ReturnType<typeof import('../../data/bead-detail-store.js').createBeadDetailStore>} [beadDetailStore]
  * @property {(id: string) => void} gotoIssue
@@ -517,6 +526,8 @@ const MOBILE_LANE_ORDER = ['queue', 'runnable', 'done'];
  * @param {MonitorViewOptions} options
  */
 export function createMonitorView(mount_element, options) {
+  const launches = options.launches ?? createLaunchRequests();
+  const stopLaunches = launches.subscribe(doRender);
   const log = debug('views:monitor');
   const gotoIssue = options.gotoIssue;
   const pipelineStore = options.pipelineStore;
@@ -1240,11 +1251,14 @@ export function createMonitorView(mount_element, options) {
     if (!bead_id) {
       return;
     }
-    const res = /** @type {any} */ (
-      await send('worker-attempt-retry-now', { bead_id }, root_dir)
-    );
-    if (res && res.retried === false && res.reason) {
-      showToast(`지금 재시도 거부: ${res.reason}`, 'error', 2400);
+    if (transport) {
+      await launches.run(root_dir, bead_id, 'retry', (feedback_id) =>
+        transport('worker-attempt-retry-now', {
+          bead_id,
+          root_dir,
+          feedback_id
+        })
+      );
     }
   }
 
@@ -1539,14 +1553,37 @@ export function createMonitorView(mount_element, options) {
    * @param {string} root_dir
    * @param {number} revision
    * @param {string} [op]
+   * @param {boolean} [worker_override]
    */
-  async function handoffToWorker(bead_id, attempt_id, root_dir, revision, op) {
+  async function handoffToWorker(
+    bead_id,
+    attempt_id,
+    root_dir,
+    revision,
+    op,
+    worker_override = false
+  ) {
     if (!bead_id || handoff_pending.has(bead_id)) {
       return;
     }
     handoff_pending.add(bead_id);
     doRender();
     try {
+      if (op === 'session-worker-handoff' && transport) {
+        await sendClosedHandoff(() => transport(op, { bead_id, root_dir }));
+        return;
+      }
+      if (worker_override) {
+        await sendClosedHandoff(() =>
+          sendCas(
+            'worker-attempt-resume',
+            { attempt_id, exec_override: { exec: 'worker' } },
+            root_dir,
+            revision
+          )
+        );
+        return;
+      }
       if (op === 'worker-attempt-resume') {
         await resumeAttempt(bead_id, attempt_id, root_dir, 'session');
         return;
@@ -2593,6 +2630,100 @@ export function createMonitorView(mount_element, options) {
     }
   }
 
+  /** @type {Map<string, ReturnType<typeof createRepoOpsSettings>>} */
+  const operations_views = new Map();
+
+  /** @param {string} root */
+  function operationsQueue(root) {
+    const state = pipelineStore
+      ?.getWorkspacesState?.()
+      .find((row) => row.root_dir === root);
+    if (!state || pipelineStore?.retained?.()) {
+      return {};
+    }
+    const queue = queueOf(root);
+    if (queue.revision >= state.revision) {
+      return queue;
+    }
+    const idle = state.idle_repo_ops;
+    return idle
+      ? {
+          revision: state.revision,
+          workspace_info: { repo_ops: idle.repo_ops },
+          repo_ops_opt_out: idle.repo_ops_opt_out
+        }
+      : {};
+  }
+
+  function operationsBoard() {
+    const rows = pipelineStore?.getWorkspacesState?.() || [];
+    const roots = new Set(rows.map((row) => row.root_dir));
+    for (const root of operations_views.keys()) {
+      if (!roots.has(root)) {
+        operations_views.delete(root);
+      }
+    }
+    if (!rows.length) {
+      return pipelineStore?.retained?.()
+        ? html`<span>검증·배포 미확인</span>`
+        : '';
+    }
+    return html`<details class="mon2-ops">
+      <summary class="op-btn">검증·배포 · 저장소 ${rows.length}곳</summary>
+      ${repeat(
+        rows,
+        (row) => row.root_dir,
+        (row) => {
+          const root = row.root_dir;
+          const queue = operationsQueue(root);
+          const id = queue.workspace_info?.repo_ops?.repo_id;
+          const flags = queue.repo_ops_opt_out;
+          let controls = operations_views.get(root);
+          if (
+            typeof id !== 'string' ||
+            !id ||
+            !['resolved', 'absent'].includes(
+              queue.workspace_info.repo_ops.status
+            ) ||
+            !Number.isInteger(queue.revision) ||
+            typeof flags?.verify !== 'boolean' ||
+            typeof flags?.deploy !== 'boolean'
+          ) {
+            operations_views.delete(root);
+            return html`<div><strong>${row.name}</strong> 미확인</div>`;
+          }
+          if (!controls) {
+            controls = createRepoOpsSettings({
+              queueStore: {
+                get: () => operationsQueue(root),
+                set: (q) => {
+                  if (
+                    (!q.root_dir || q.root_dir === root) &&
+                    q.revision >= operationsQueue(root).revision
+                  ) {
+                    adoptResponse(root, q);
+                  }
+                }
+              },
+              getWorkspacePath: () => root,
+              transport: (type, payload) =>
+                send(
+                  type,
+                  /** @type {Record<string,unknown>} */ (payload),
+                  root
+                ),
+              onChanged: doRender
+            });
+            operations_views.set(root, controls);
+          }
+          return html`<div class="mon2-ops__row" data-root-dir=${root}>
+            <strong>${row.name}</strong>${controls.overview(row.name || root)}
+          </div>`;
+        }
+      )}
+    </details>`;
+  }
+
   /** Keep the deck host mounted across viewport changes.
    *
    * @param {import('lit-html').TemplateResult} panels
@@ -2600,6 +2731,7 @@ export function createMonitorView(mount_element, options) {
    */
   function layout(panels, jumps) {
     return html`<div class="mon2-deck"></div>
+      ${operationsBoard()}
       ${resources.header(
         pipelineStore?.get()?.find((entry) => entry.resources)?.resources
       )}
@@ -2810,7 +2942,10 @@ export function createMonitorView(mount_element, options) {
       // 점검 Bead는 후보에서 빼기만 한다 — 점검 선반은 Worker 탭에만 그린다 (§9).
       hygiene_shelf: true
     };
-    return buildLanes(workspaces, workspaces_state, projection);
+    return launches.decorate(
+      buildLanes(workspaces, workspaces_state, projection),
+      workspaces
+    );
   }
 
   /**
@@ -2840,6 +2975,7 @@ export function createMonitorView(mount_element, options) {
       return {
         ...entry,
         ...adopted,
+        launch_feedback: entry.launch_feedback,
         root_dir: entry.root_dir,
         name: entry.name,
         runnable: entry.runnable,
@@ -3333,24 +3469,9 @@ export function createMonitorView(mount_element, options) {
       doRender();
       return;
     }
-    const res = /** @type {any} */ (
-      await transport('worker-queue-start-now', { bead_id, root_dir })
+    await launches.run(root_dir, bead_id, 'start', (feedback_id) =>
+      transport('worker-queue-start-now', { bead_id, root_dir, feedback_id })
     );
-    if (res && res.queue) {
-      adoptResponse(root_dir, res.queue);
-    }
-    if (res && res.ok === false) {
-      showToast(
-        `지금 시작 거부: ${
-          res.reason === 'not_waiting'
-            ? '이 이슈는 더 이상 대기 레인에 없습니다'
-            : res.reason || ''
-        }`,
-        'error',
-        2800
-      );
-    }
-    doRender();
   }
 
   /**
@@ -3827,7 +3948,8 @@ export function createMonitorView(mount_element, options) {
         button.dataset.attemptId || '',
         root_dir,
         exec_adopted.get(root_dir)?.revision ?? revision,
-        button.dataset.handoffOp
+        button.dataset.handoffOp,
+        button.dataset.handoffExec === 'worker'
       );
       return;
     }
@@ -4645,6 +4767,10 @@ export function createMonitorView(mount_element, options) {
       }
     },
     clear() {
+      stopLaunches();
+      if (!options.launches) {
+        launches.clear();
+      }
       placement_panel.resetRefresh();
       card_history.close();
       stopTick();

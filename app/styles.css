@@ -141,6 +141,7 @@ a {
 
 .workspace-picker {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
 }
@@ -226,6 +227,13 @@ a {
   border: 2px solid color-mix(in srgb, var(--muted) 40%, transparent);
   border-top-color: var(--link);
   animation: header-spin 700ms linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-picker__loading,
+  #header-loading {
+    animation: none;
+  }
 }
 
 /* Project-visibility management: button + checkbox popover (spec §6) */
@@ -2254,6 +2262,17 @@ input.inline-edit:focus {
 
 .issue-search__input::placeholder {
   color: var(--text-dim);
+}
+
+.issue-search__notice {
+  position: absolute;
+  z-index: 1000;
+  top: 100%;
+  inset-inline: 0;
+  padding: var(--sp-4);
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-6);
 }
 
 .issue-search__menu {
@@ -4781,7 +4800,7 @@ summary.repo-ops-log-viewer__attempt-head {
   overflow-x: hidden;
 }
 
-.sv__empty {
+.sv__log-status:not(:empty) {
   color: var(--text-dim);
   font-size: var(--fs-small);
   text-align: center;
@@ -5966,6 +5985,17 @@ summary.repo-ops-log-viewer__attempt-head {
   .is-dragging .worker-wait__lane--empty > .worker-wait__hint {
     display: none;
   }
+}
+
+[data-first-read]
+  :is(
+    .worker-pane__empty,
+    .worker-rungrid__empty,
+    .worker-wait__hint,
+    .mon2-sec__empty
+  ),
+[data-first-read]:has(.channel-feedback) .adr-loading {
+  display: none;
 }
 
 .worker-lane__badge {
@@ -7376,6 +7406,42 @@ summary.repo-ops-log-viewer__attempt-head {
    조작이 아니라 배경 사실이므로 데크 위 오른쪽 끝에 한 줄로만 서고, 타일은
    236px 고정폭 strip으로 가로 스크롤한다 — 레포 수가 늘어도 타일 하나의 독해
    폭은 변하지 않아야 한다. 공통 모델과 저장소별 차이는 전체 설정에서 본다. */
+.mon2-ops {
+  min-width: 0;
+  font-size: var(--fs-caption);
+  overflow-wrap: anywhere;
+}
+
+.mon2-ops > summary::before {
+  content: '▸';
+}
+
+.mon2-ops[open] > summary::before {
+  content: '▾';
+}
+
+.mon2-ops__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-8);
+  padding-block: var(--sp-8);
+  border-bottom: 1px solid var(--border-chip);
+}
+
+.mon2-ops__row > strong {
+  flex: 1 1 10em;
+}
+
+.mon2-ops__row [data-lane] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  flex: 4 1 32em;
+  min-width: 0;
+  gap: var(--sp-4) var(--sp-8);
+}
+
 .mon2-deck:empty {
   display: none;
 }

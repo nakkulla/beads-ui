@@ -44,7 +44,8 @@ import {
   retryRootsOf,
   runBulkApply,
   runBulkTargets,
-  supportsQuickFixLane
+  supportsQuickFixLane,
+  unconfirmedResult
 } from '../monitor/bulk-preset-apply.js';
 import {
   accountDefaultLabel,
@@ -781,6 +782,9 @@ export function createBulkPane(host, options) {
             result.detail =
               result.state === 'applied' ? '' : messageOf(response);
           } catch (err) {
+            if (unconfirmedResult(err)) {
+              result.state = 'unconfirmed';
+            }
             result.detail = messageOf(err);
           }
           return { result, stopped: false, cancelled: false };
@@ -946,6 +950,7 @@ export function createBulkPane(host, options) {
       type="button"
       class="op-btn op-btn--primary settings-dialog__bulk-apply"
       data-bulk-apply=${run_section}
+      aria-busy=${running?.section === run_section ? 'true' : 'false'}
       title=${reason || ''}
       ?disabled=${reason !== null}
       @click=${() => void startRun(run_section)}
@@ -968,7 +973,11 @@ export function createBulkPane(host, options) {
       return '';
     }
     const retryable = retryRootsOf(list).length > 0;
-    return html`<div class="settings-dialog__bulk-results" data-bulk-results>
+    return html`<div
+      class="settings-dialog__bulk-results"
+      data-bulk-results
+      role="status"
+    >
       ${list.some(
         (result) => result.state === 'applied' || result.state === 'partial'
       )

@@ -46,20 +46,20 @@ Bead: `UI-qihr` · 2026-12-17
 
 ## 2. 검증된 전제
 
-- 직접 세션 타일은 Worker attempt가 없는 `in_progress` 행에서 만들어진다. 다만 사람이 인수한 실패 attempt의 Bead(`yielded_bead_ids`)도 제외 집합에서 빠져 같은 타일이 된다 — server/worker/runnable-cache.js:549-562, app/views/worker/lane-model.js:4355-4380, server/ws/lane-membership.js:139-147
+- 직접 세션 타일은 Worker attempt가 없는 `in_progress` 행에서 만들어진다. 다만 사람이 인수한 실패 attempt의 Bead(`yielded_bead_ids`)도 제외 집합에서 빠져 같은 타일이 된다 — server/worker/runnable-cache.js:549-562, app/views/worker/lane-model.js:4389-4446, server/ws/lane-membership.js:139-147
 - `[마무리]`는 마지막 `session_ref` 항목이 claude이고 로컬이며 이 저장소의 사람 세션일 때만 보낸다. 판정 1단계는 `in_progress`만 통과시킨다. 세션의 저장소는 `session-hub state`의 `cwd`로 확인한다 — server/ws/worker-handlers.session-finish.js:159-185, :214-249
 - Claude 세션 생존은 세션 등록부와 `procStart` 대조로 `alive`·`dead`·`unverified`를 판정하는 공용 함수가 있다 — server/worker/external-wait/session-resume.js:102, :150-160, :258-261
-- 세션 레인 창이 결과 줄 없이 사라지면 base 착지가 없을 때 `session_exited`로 실패하고 `ended_by_pane_closure`를 단다. 이 표지는 실패 자동 재개를 막는다 — server/worker/scheduler.js:13007-13046, :9058
+- 세션 레인 창이 결과 줄 없이 사라지면 base 착지가 없을 때 `session_exited`로 실패하고 `ended_by_pane_closure`를 단다. 이 표지는 실패 자동 재개를 막는다 — server/worker/scheduler.js:13142-13181, :9173
 - `session_exited` 세션 레인 행에는 `tileResolveFields`가 이어가기 짝을 세우지 않는다. `worker-ineligible` Bead는 실패 행에 `[워커로 이어가기]`가 없다 — app/views/worker/tile-resolve.js:786-799
-- 실행 방식(세션 레인·headless)은 디스패치 때 Bead 스냅숏에서 다시 정한다. 실패 자동 재개는 현재 Bead와 직전 attempt의 실행 방식이 다르면 거절한다 — server/worker/scheduler.js:1938-1942, :25324-25335, :35516-35527
-- 세션 ID가 없는 attempt의 기본 재개는 `no_session_id`로 거절된다 — server/worker/scheduler.js:32484 (`resolveContinuationForAttempt`)
-- 새 디스패치는 `.worktrees/<id>`에 `git worktree add -B <id> … <base>`를 쓴다. 그 전에 같은 자리의 기존 폴더는 `removeIfDiscardable` 또는 잔재 처분으로 간다. 잔재 채택은 경로·브랜치·브랜치 HEAD·상태 다이제스트를 모두 대조하고(`staleResidueIntact`), 채택한 디스패치는 Worker 점유를 건너뛴다 — server/worker/worktree.js:906-914, server/worker/scheduler.js:24990-25040, :25403-25409, server/worker/stale-work.js:60
-- 기존 배치 API는 대기 항목에 부가 기록을 싣지 않고 성공 직후 실행을 요청한다 — server/worker/queue-place.js:502 (`placeBeadInQueue`)
+- 실행 방식(세션 레인·headless)은 디스패치 때 Bead 스냅숏에서 다시 정한다. 실패 자동 재개는 현재 Bead와 직전 attempt의 실행 방식이 다르면 거절한다 — server/worker/scheduler.js:1970-1978, :26041-26052, :36303-36314
+- 세션 ID가 없는 attempt의 기본 재개는 `no_session_id`로 거절된다 — server/worker/scheduler.js:33823-33830 (`resolveContinuationForAttempt`)
+- 새 디스패치는 `.worktrees/<id>`에 `git worktree add -B <id> … <base>`를 쓴다. 그 전에 같은 자리의 기존 폴더는 `removeIfDiscardable` 또는 잔재 처분으로 간다. 잔재 채택은 경로·브랜치·브랜치 HEAD·상태 다이제스트를 모두 대조하고(`staleResidueIntact`), 채택한 디스패치는 Worker 점유를 건너뛴다 — server/worker/worktree.js:906-914, server/worker/scheduler.js:25682-25732, :26129-26136, server/worker/stale-work.js:60
+- 기존 배치 API는 직접 세션 인계 기록과 대기 항목을 연결하지 않고 성공 직후 실행을 요청한다 — server/worker/queue-place.js:517 (`placeBeadInQueue`)
 - 사람 보류(human wait)는 같은 Bead 잠금 키로 상태·소유자 유지를 확인한 뒤 완료한다 — server/worker/human-wait.js:1, :244
 - 세션 소유 quick_fix 구현은 `.worktrees/.qf/<세션 ID 앞 8자>`에서 한다 — dotfiles `src/shared/skills/flow/workflow/references/execution-quick-fix.md:48`
-- 서버가 quick_fix 넘김 본문을 `judgeQuickFixHandoff`로 판정하고, 누락이 없으면 `worker@<digest>` 영수증을 직접 쓰는 선례가 있다 — server/worker/repo-operation-coordinator.js:1943-1966
-- Worker가 Bead의 `session_ref` 대화를 fork해 잇고, 공급자가 다르면 거절하는 선례가 있다 — server/worker/scheduler.js:29173-29213 (`launchExternalWaitSession`)
-- 현재 유효한 ADR `UI-c45p-2`는 `UI-mpuol` 승계 조항을 유지한다. 그 승계분은 직접 세션 타일의 조작을 `[마무리]` 하나로 정하고 서버의 Bead 쓰기를 갖지 않는다고 하며(:733-754), `session_exited`의 재개를 `↻ 이어하기` 하나로 정한다(:1275-1297) — docs/adr/UI-c45p-2-quickfix-deploy-wait.md:21, docs/adr/history/UI-mpuol-session-pr-intent-and-verify-repair.md:733-754, :1275-1297
+- 서버가 quick_fix 넘김 본문을 `judgeQuickFixHandoff`로 판정하고, 누락이 없으면 `worker@<digest>` 영수증을 직접 쓰는 선례가 있다 — server/worker/repo-operation-coordinator.js:1960-1989
+- Worker가 Bead의 `session_ref` 대화를 fork해 잇고, 공급자가 다르면 거절하는 선례가 있다 — server/worker/scheduler.js:29902-29954 (`launchExternalWaitSession`)
+- 현재 유효한 ADR `UI-teg1-2`는 `UI-c45p-2`를 대체하고 배치안 적용 규칙을 `UI-teg1`로 분리했다. 세션 조작은 `UI-mpuol` 승계 조항을 유지한다. 그 승계분은 직접 세션 타일의 조작을 `[마무리]` 하나로 정하고 서버의 Bead 쓰기를 갖지 않는다고 하며(:733-754), `session_exited`의 재개를 `↻ 이어하기` 하나로 정한다(:1275-1297) — docs/adr/UI-teg1-2-quickfix-deploy-wait.md:21-23, docs/adr/history/UI-mpuol-session-pr-intent-and-verify-repair.md:733-754, :1275-1297
 - 미확인: 등록부가 `~/.claude/sessions`만 보므로 다른 `CLAUDE_CONFIG_DIR`(cswap 계정)로 뜬 세션은 등록이 없어 `dead`로 읽힐 수 있다. §3.1에서 두 관측이 모두 닫힘일 때만 넘긴다.
 
 ## 3. 설계
@@ -159,11 +159,11 @@ Worker 작업 폴더는 `.worktrees/<id>`·브랜치 `<id>`다. route가 원본 
 | 직접 세션 타일에 `[마무리]` 뒤 버튼이 서고 모니터도 같다 | `running-grid.test.js`, `app/views/monitor/card-parity.test.js` | 버튼이 없다 |
 | 기록을 이어가는 재클릭도 생존을 다시 확인해, 세션이 살아 있으면 쓰지 않고 기록을 버린다 | `server/ws/worker-handlers.session-handoff.test.js` | 인계 기록이 없다 |
 | ✕·대기열 비우기·Bead 닫힘·다른 점유가 기록을 버리고 폴더·Bead는 건드리지 않는다 | `server/worker/queue-store` 테스트 | 인계 기록이 없다 |
-| 새 ADR이 UI-c45p-2의 결정과 나머지 승계 조항을 잇고, `AGENTS.md`의 승계 조항 인용 두 곳이 새 ADR을 가리킨다 | `check-adr-candidates.py`, `adr-index.py` | 새 ADR이 없다 |
+| 새 ADR이 UI-teg1-2의 결정과 나머지 승계 조항을 잇고, `AGENTS.md`의 승계 조항 인용 두 곳이 새 ADR을 가리킨다 | `check-adr-candidates.py`, `adr-index.py` | 새 ADR이 없다 |
 | ✕ 철회·폐기한 세션 레인 창 처분은 그대로다 | 기존 scheduler 테스트(보존 확인) | — |
 
 ## 6. 결정 (ADR 후보)
 
-- 전제: ADR UI-c45p-2 — 승계 조항 중 직접 세션 조작과 `session_exited` 재개 경로만 아래 후보로 바꾸고, 그 ADR의 직접 반영 배포 대기 결정과 자동 재개 금지·나머지 승계 조항은 새 ADR이 그대로 잇는다. `AGENTS.md`가 "ADR UI-c45p-2의 승계 조항"으로 가리키는 두 곳은 새 ADR로 바꾼다.
-- 1. 닫힌 세션(직접 세션과 `session_exited` 세션 레인 창)을 Worker에 넘기는 일은 사람의 클릭으로만 일어나고, 그 클릭이 넘김 승인이다. 서버는 클릭 때 생존을 다시 확인해 닫혔을 때만 넘긴다. 이로써 직접 세션 타일은 `[마무리]`와 `[워커로 이어가기]` 두 조작을 갖고 서버는 넘김에 필요한 Bead 쓰기를 하며, `session_exited`는 `↻ 이어하기`와 headless 이어가기 두 클릭 경로를 갖는다. 되돌리려면 서버 op와 인계 기록, 디스패치의 채택, 두 탭의 카드 판정을 함께 바꿔야 한다. 자동 인계를 택하지 않은 이유는 닫힌 터미널이 "나중에 다시 열 것"과 구별되지 않아 두 세션이 같은 Bead에 쓸 수 있기 때문이다. 자동 인계는 손이 덜 가지만 이 위험을 진다. 사람의 승인 경계와 여러 모듈의 쓰기 순서에 걸친 결정이라 한 곳의 주석으로 남기기 어렵다. `summary`: "닫힌 세션은 사람의 클릭으로만 Worker에 넘기고 클릭 때 생존을 재확인하며, 직접 세션 타일은 마무리와 워커 이어가기를, session_exited는 두 클릭 재개 경로를 갖는다" → ADR, supersede UI-c45p-2
+- 전제: ADR UI-teg1-2 — 승계 조항 중 직접 세션 조작과 `session_exited` 재개 경로만 아래 후보로 바꾸고, 그 ADR의 직접 반영 배포 대기 결정과 `UI-teg1`의 배치안 적용 규칙, 자동 재개 금지·나머지 승계 조항은 새 ADR이 그대로 잇는다. `AGENTS.md`가 "ADR UI-teg1-2의 승계 조항"으로 가리키는 두 곳은 새 ADR로 바꾼다.
+- 1. 닫힌 세션(직접 세션과 `session_exited` 세션 레인 창)을 Worker에 넘기는 일은 사람의 클릭으로만 일어나고, 그 클릭이 넘김 승인이다. 서버는 클릭 때 생존을 다시 확인해 닫혔을 때만 넘긴다. 이로써 직접 세션 타일은 `[마무리]`와 `[워커로 이어가기]` 두 조작을 갖고 서버는 넘김에 필요한 Bead 쓰기를 하며, `session_exited`는 `↻ 이어하기`와 headless 이어가기 두 클릭 경로를 갖는다. 되돌리려면 서버 op와 인계 기록, 디스패치의 채택, 두 탭의 카드 판정을 함께 바꿔야 한다. 자동 인계를 택하지 않은 이유는 닫힌 터미널이 "나중에 다시 열 것"과 구별되지 않아 두 세션이 같은 Bead에 쓸 수 있기 때문이다. 자동 인계는 손이 덜 가지만 이 위험을 진다. 사람의 승인 경계와 여러 모듈의 쓰기 순서에 걸친 결정이라 한 곳의 주석으로 남기기 어렵다. `summary`: "닫힌 세션은 사람의 클릭으로만 Worker에 넘기고 클릭 때 생존을 재확인하며, 직접 세션 타일은 마무리와 워커 이어가기를, session_exited는 두 클릭 재개 경로를 갖는다" → ADR, supersede UI-teg1-2
 - 2. 세션 작업 폴더를 Worker 자리(`.worktrees/<id>`)로 옮기는 방식(§3.3). 기본 제외(구현 선택·운영 세부)에 해당하고 §3.3의 소유 규칙과 코드가 정본이다. → ADR 아님

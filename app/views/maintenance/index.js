@@ -1,4 +1,5 @@
 import { html, nothing, render } from 'lit-html';
+import { timedRead } from '../../data/channel-recovery.js';
 import {
   formatTimestampLocal,
   formatTimestampTitle
@@ -64,8 +65,10 @@ export function createMaintenanceView(root, navigation) {
   let snapshot = {};
   /** @type {Map<string,{status:string,revision:string,bead_id?:string,bead_roots:Record<string,string>,row?:any}>} */
   const decisions = new Map();
-  /** @type {Set<string>} */
-  const pending = new Set();
+  /** @type {Map<string,Confirmation>} */
+  const pending = new Map();
+  /** @type {Map<string,Confirmation>} */
+  const latest = new Map();
   /** @type {Map<string,string>} */
   const messages = new Map();
   /** @type {Map<string,{busy?:boolean,revision?:string,error?:string,bead_id?:string,bead_roots?:Record<string,string>}>} */
@@ -214,8 +217,8 @@ export function createMaintenanceView(root, navigation) {
     loading = true;
     draw();
     try {
-      const response = await fetch(
-        '/api/maintenance/report' + (force ? '?refresh=1' : '')
+      const response = await timedRead(
+        fetch('/api/maintenance/report' + (force ? '?refresh=1' : ''))
       );
       if (!response.ok) {
         throw new Error(String(response.status));
@@ -272,19 +275,26 @@ export function createMaintenanceView(root, navigation) {
     }
   }
   /**
-   * Send a JSON mutation to the maintenance service.
+   * Delay changes the notice, not the outcome. Continue listening for this
+   * exact response, including its JSON body.
    *
    * @param {string} endpoint
    * @param {object} payload
+   * @param {()=>void} delayed
    */
-  async function post(endpoint, payload) {
-    const response = await fetch('/api/maintenance/' + endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const data = await response.json();
-    return !response.ok && data?.ok ? { ok: false } : data;
+  async function post(endpoint, payload, delayed) {
+    const deadline = window.setTimeout(delayed, 30000);
+    try {
+      const response = await fetch('/api/maintenance/' + endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await response.json();
+      return !response.ok && data?.ok ? { ok: false } : data;
+    } finally {
+      window.clearTimeout(deadline);
+    }
   }
   /**
    * Open one session per manual kind or amendment item.
@@ -297,21 +307,42 @@ export function createMaintenanceView(root, navigation) {
     if (schedule.busy || sessions.get(key)?.busy) {
       return;
     }
-    sessions.set(key, { busy: true, revision: row?.revision });
+    const entry = { busy: true, revision: row?.revision, error: '' };
+    const unknown = () => {
+      if (sessions.get(key) === entry) {
+        entry.busy = false;
+        entry.error =
+          '세션 열기 결과를 확인하지 못했습니다 · 세션 목록을 확인하세요';
+        draw();
+      }
+    };
+    sessions.set(key, entry);
     draw();
     try {
       const result = await post(
         'open',
-        row ? { kind, item: row.item, revision: row.revision } : { kind }
+        row ? { kind, item: row.item, revision: row.revision } : { kind },
+        unknown
       );
-      sessions.set(key, row ? { ...result, revision: row.revision } : result);
-    } catch (err) {
-      sessions.set(
-        key,
-        row
-          ? { revision: row.revision, error: '결과 확인 못 함 · 다시 시도' }
-          : { error: String(err) }
-      );
+      if (sessions.get(key) !== entry) {
+        return;
+      }
+      if (!row && !result?.bead_id) {
+        if (result?.unknown) {
+          unknown();
+        } else {
+          sessions.set(key, {
+            error: '세션 열기 오류 · 실행 조건을 확인하세요'
+          });
+        }
+      } else {
+        sessions.set(key, row ? { ...result, revision: row.revision } : result);
+      }
+    } catch {
+      if (sessions.get(key) !== entry) {
+        return;
+      }
+      unknown();
     }
     if (row && currentRow(key)?.revision !== row.revision) {
       sessions.delete(key);
@@ -335,30 +366,77 @@ export function createMaintenanceView(root, navigation) {
       return;
     }
     confirmation = null;
-    pending.add(item);
+    pending.set(item, choice);
+    latest.set(item, choice);
     messages.delete(item);
     draw();
+    let checked = false;
+    let checking = false;
+    const check = () => {
+      if (checked || pending.get(item) !== choice) {
+        return;
+      }
+      checked = true;
+      if (!active) {
+        pending.delete(item);
+        messages.set(item, '결과 확인 못 함 · 최신 보고를 확인하세요');
+        return;
+      }
+      messages.set(item, '결과 확인 중');
+      checking = true;
+      void read(true).then(() => {
+        checking = false;
+        if (pending.get(item) !== choice) {
+          return;
+        }
+        if (decisions.get(item)?.revision === revision) {
+          messages.delete(item);
+        } else if (currentRow(item)?.revision === revision) {
+          messages.set(item, '결과 확인 못 함 · 최신 보고를 확인하세요');
+        }
+        pending.delete(item);
+        draw();
+      });
+    };
     try {
-      const data = await post('decide', choice);
+      const data = await post('decide', choice, check);
+      if (latest.get(item) !== choice || decisionResult(row)) {
+        return;
+      }
       const current = currentRow(item);
       if (current?.revision && current.revision !== revision) {
         return;
       }
       if (data.ok) {
+        messages.delete(item);
         decisions.set(item, { ...data, revision, row });
-        void read();
+        if (!checked) {
+          void read();
+        }
       } else if (data.conflict) {
+        checking = false;
         messages.set(item, '충돌: ' + data.reason);
-        void read();
+        if (!checked) {
+          void read();
+        }
+      } else if (data.unknown) {
+        check();
       } else {
+        checking = false;
         messages.set(item, data.error ?? '결과 확인 못 함 · 다시 시도');
       }
     } catch {
-      if (currentRow(item)?.revision === revision) {
-        messages.set(item, '결과 확인 못 함 · 다시 시도');
-      }
+      check();
     } finally {
-      pending.delete(item);
+      if (
+        pending.get(item) === choice &&
+        (!checking || !active || decisionResult(row))
+      ) {
+        pending.delete(item);
+      }
+      if (latest.get(item) === choice) {
+        latest.delete(item);
+      }
       draw();
     }
   }
@@ -400,7 +478,7 @@ export function createMaintenanceView(root, navigation) {
         ${done.bead_id ? bead(done.bead_id, done.bead_roots) : nothing}`;
       }
       if (lock || pending.has(item)) {
-        return lock || '처리 중';
+        return lock || (messages.has(item) ? '' : '처리 중');
       }
       if (selected) {
         const prompt =
@@ -449,7 +527,11 @@ export function createMaintenanceView(root, navigation) {
       ${supported && session?.revision === revision
         ? amendmentResult(session)
         : nothing}
-      ${messages.get(item)}
+      ${messages.has(item)
+        ? html`<span class="ui-notice" role="status"
+            >${messages.get(item)}</span
+          >`
+        : nothing}
       <div class="maintenance-report__actions">${actions()}</div>
     </li>`;
   }
@@ -467,7 +549,11 @@ export function createMaintenanceView(root, navigation) {
         () => open(kind),
         schedule.busy || result?.busy
       )}
-      ${result?.error}
+      ${result?.busy || result?.error
+        ? html`<span class="ui-notice" role="status"
+            >${result.busy ? '세션 열기 요청 중' : result.error}</span
+          >`
+        : nothing}
       ${result?.bead_id
         ? bead(result.bead_id, result.bead_roots ?? {})
         : nothing}
@@ -512,7 +598,7 @@ export function createMaintenanceView(root, navigation) {
       .map(([item, record]) => record.row ?? { item });
     render(
       html`<article class="maintenance-report">
-        <header class="maintenance-report__header">
+        <header class="maintenance-report__header" aria-busy=${String(loading)}>
           <h2>유지보수</h2>
           <div class="maintenance-report__meta">
             조회 기간 ${periodBound(r?.since)} ~ ${periodBound(r?.through)}

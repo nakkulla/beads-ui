@@ -70,6 +70,7 @@ vi.mock('../worker/attach.js', () => {
     // decorateQueue calls it on every projection, which would swamp the
     // workspace-targeting assertions this file makes on attach_calls.
     workerWaitState: () => ({ wait_reasons: [], external_waits: [] }),
+    workerLaunchFeedback: () => undefined,
     checkWorkerQueueAdmission: rec(() => Promise.resolve({ ok: true })),
     discardWorkerPr: rec(() => Promise.resolve({ ok: true })),
     enqueueWorkerDirectMerge: rec(() =>

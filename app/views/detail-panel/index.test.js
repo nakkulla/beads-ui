@@ -3813,7 +3813,7 @@ describe('views/detail-panel session_ref rows (UI-4xzk §6.5)', () => {
     expect(mount.querySelector('.detail-session__id')).toBeNull();
   });
 
-  test('draws no rows when the read fails', async () => {
+  test('offers a retry without reporting an empty history when the session read fails', async () => {
     const { mount } = seedSessionPanel(withKey, () =>
       Promise.reject(new Error('bd show failed'))
     );
@@ -3821,9 +3821,8 @@ describe('views/detail-panel session_ref rows (UI-4xzk §6.5)', () => {
     await Promise.resolve();
 
     expect(mount.querySelector('.detail-session__id')).toBeNull();
-    expect(
-      mount.querySelector('[data-seam="session-history"]')?.textContent
-    ).toBe('세션 이력 없음');
+    expect(mount.querySelector('[data-seam="session-history"]')).toBeNull();
+    expect(mount.querySelector('.detail-history-read')).not.toBeNull();
   });
 
   test('draws no rows for an empty sessions reply', async () => {

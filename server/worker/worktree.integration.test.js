@@ -212,6 +212,141 @@ afterEach(() => {
 });
 
 describe('worker/worktree (real git)', () => {
+  describe('closed session handoff (UI-qihr)', () => {
+    /** @param {boolean} [detached] */
+    function sourceTree(detached = true) {
+      const source = path.join(repo, '.worktrees', '.qf', '12345678');
+      const target = path.join(repo, '.worktrees', 'UI-1');
+      git(
+        [
+          'worktree',
+          'add',
+          ...(detached ? ['--detach'] : ['-b', 'quick-work']),
+          source,
+          'HEAD'
+        ],
+        repo
+      );
+      fs.writeFileSync(path.join(source, 'README.md'), 'draft');
+      fs.writeFileSync(path.join(source, 'notes'), 'untracked');
+      const manager = createWorktreeManager({ locks: createLockManager() });
+      const input = {
+        repo,
+        bead_id: 'UI-1',
+        session_id: '12345678-abc',
+        route: 'quick_fix',
+        base: headOf(repo),
+        shared: false
+      };
+      return { manager, source, target, input };
+    }
+
+    test.each([true, false])(
+      'preserves the dirty tree when moving detached=%s',
+      async (detached) => {
+        const { manager, source, target, input } = sourceTree(detached);
+        const plan = await manager.sessionWorktree(input);
+
+        const result = await manager.sessionWorktree({
+          ...input,
+          plan,
+          apply: true
+        });
+        const observed = await manager.removeIfDiscardable({
+          ...input,
+          preserve: true
+        });
+
+        expect(result.identity).toEqual(observed.identity);
+        expect(observed.identity.branch).toBe('UI-1');
+        expect(fs.existsSync(source)).toBe(false);
+        expect(fs.readFileSync(path.join(target, 'README.md'), 'utf8')).toBe(
+          'draft'
+        );
+        expect(fs.readFileSync(path.join(target, 'notes'), 'utf8')).toBe(
+          'untracked'
+        );
+      }
+    );
+
+    test('preserves commits on a detached clean source (UI-qihr)', async () => {
+      const { manager, source, target, input } = sourceTree();
+      git(['add', 'README.md', 'notes'], source);
+      git(['commit', '-q', '-m', 'save draft'], source);
+      const head = headOf(source);
+      const plan = await manager.sessionWorktree(input);
+
+      const result = await manager.sessionWorktree({
+        ...input,
+        plan,
+        apply: true
+      });
+
+      expect(result.identity?.branch_head_sha).toBe(head);
+      expect(headOf(target)).toBe(head);
+    });
+
+    test.each([true, false])(
+      'removes an empty detached source only with exclusive ownership shared=%s',
+      async (shared) => {
+        const { manager, source, input } = sourceTree();
+        fs.writeFileSync(path.join(source, 'README.md'), '# base\n');
+        fs.unlinkSync(path.join(source, 'notes'));
+        const plan = await manager.sessionWorktree({ ...input, shared });
+
+        await manager.sessionWorktree({ ...input, shared, plan, apply: true });
+
+        expect(fs.existsSync(source)).toBe(shared);
+      }
+    );
+
+    test('recovers a move interrupted before creating the branch', async () => {
+      const { manager, source, target, input } = sourceTree();
+      const plan = await manager.sessionWorktree(input);
+      git(['worktree', 'move', source, target], repo);
+
+      const recovered = await manager.sessionWorktree({
+        ...input,
+        plan,
+        apply: true
+      });
+
+      expect(recovered.identity?.branch).toBe('UI-1');
+      expect(fs.readFileSync(path.join(target, 'notes'), 'utf8')).toBe(
+        'untracked'
+      );
+    });
+
+    test.each(['shared', 'both', 'directory', 'branch'])(
+      'leaves the source alone on %s ownership conflict',
+      async (conflict) => {
+        const { manager, source, target, input } = sourceTree();
+        if (conflict === 'both') {
+          git(['worktree', 'add', '-b', 'UI-1', target, 'HEAD'], repo);
+          fs.writeFileSync(path.join(target, 'mine'), 'untracked');
+        } else if (conflict === 'directory') {
+          fs.mkdirSync(target);
+        } else if (conflict === 'branch') {
+          git(['branch', 'UI-1'], repo);
+        }
+
+        const planning = manager.sessionWorktree({
+          ...input,
+          shared: conflict === 'shared'
+        });
+
+        await expect(planning).rejects.toThrow(
+          ['both', 'shared'].includes(conflict)
+            ? 'worktree_owner_ambiguous'
+            : 'worktree_target_occupied'
+        );
+        expect(fs.readFileSync(path.join(source, 'notes'), 'utf8')).toBe(
+          'untracked'
+        );
+      }
+    );
+  });
+
   test('add creates .worktrees/<bead-id> from base; remove tears it down', async () => {
     const locks = createLockManager();
     const wt = createWorktreeManager({ locks });

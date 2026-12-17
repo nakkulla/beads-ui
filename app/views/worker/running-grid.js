@@ -85,6 +85,7 @@ import {
   waitReasonLines,
   waitStatusBadge
 } from './lanes.js';
+import { launchLabel, launchProgress } from './launch-feedback.js';
 import { logPathTemplate } from './log-path.js';
 import { mergeLiveProgressTemplate } from './merge-live-progress.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
@@ -102,6 +103,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
 
 /**
  * @typedef {Object} RunningTile
+ * @property {import('./launch-feedback.js').LaunchNotice} [launch]
  * @property {import('../../../types/worker-resources.js').CardResource} [resource]
  * @property {import('./human-wait.js').HumanWaitDisplay} [human_wait]
  * @property {import('./tile-resolve.js').SpecAuthoringAction[]} [spec_authoring_actions]
@@ -228,6 +230,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {string|null} [handoff_attempt_id] - The stopped attempt the click
  * hands back.
  * @property {string} [handoff_op] - The server-projected recovery resume operation.
+ * @property {'worker'} [handoff_exec]
  * @property {boolean} [handoff_account] - The shared account chooser opens for this handoff.
  * @property {string} [id] - 이 타일이 그리는 bead의 id. 판정 칩이 `data-bead-id`로
  * 싣는 값이라 `bead_id`와 같되, 두 탭이 같은 칩 렌더러를 쓰므로 레인 항목과 같은
@@ -2171,6 +2174,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         class="op-btn rtile__handoff"
         data-attempt-id=${tile.handoff_attempt_id || ''}
         data-handoff-op=${tile.handoff_op || ''}
+        data-handoff-exec=${tile.handoff_exec || ''}
         ?data-handoff-account=${tile.handoff_account === true}
         ?disabled=${tile.handoff_enabled === false}
         title=${tile.handoff_title ||
@@ -2276,6 +2280,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? html`<button
           type="button"
           class="op-btn rtile__retry-now"
+          aria-busy=${ifDefined(tile.launch?.busy ? 'true' : undefined)}
           title="예약 시각을 기다리지 않고 지금 재시도 — 재시도 횟수는 그대로 쓴다"
           aria-label="지금 재시도"
         >
@@ -2329,7 +2334,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
           : ''}${status_badges}${interactiveSessionBadgesTemplate(
           tile.interactive_sessions,
           { bead_id: tile.bead_id, now }
-        )}${attr_chips}
+        )}${attr_chips}${launchLabel(tile.launch)}
       </div>
       <div class="rtile__hd-actions">
         ${interactiveSessionClosingTemplate(
@@ -2406,7 +2411,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${tile.continuation_label
+    ${launchProgress(tile.launch)}${tile.continuation_label
       ? html`<div class="ui-notice">${tile.continuation_label}</div>`
       : ''}${tile.verify_failure
       ? html`<div class="ui-notice">
@@ -2487,7 +2492,8 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                 : ''}
               ${monitor_relations}
               ${tile_meta}${resourceUsage(tile.resource, tile.bead_id)}
-              ${discardReceiptTemplate(tile)}${pair_foot} ${times_el}
+              ${discardReceiptTemplate(tile)}${session ? '' : pair_foot}
+              ${times_el}
               <!-- 살아있음만 말하는 비의미적 액센트 (UI-58y2 데스크톱 §실행 타일).
          quick_fix landing의 실제 진행은 위의 별도 진행 줄이 소유한다.
          일시정지된 타일은 살아있지 않으므로 액센트도 없다. -->
@@ -2498,8 +2504,10 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? html`<div class="worker-chips worker-chips--coords">${lane_chip}</div>`
       : ''}${failed && !held && !external_wait
       ? pair_foot
-      : ''}${tile.finish_action
-      ? html`<div class="rtile__foot">${sessionFinishButton(tile, now)}</div>`
+      : ''}${tile.finish_action || (session && !external_wait && handoff_button)
+      ? html`<div class="rtile__foot">
+          ${sessionFinishButton(tile, now)}${handoff_button}
+        </div>`
       : ''}${spec_authoring_launches
       ? html`<div class="rtile__foot">${spec_authoring_launches}</div>`
       : ''}${refusal_times || wait_body_lines.times}${failure_tile

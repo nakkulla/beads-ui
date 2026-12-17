@@ -247,7 +247,7 @@ export function beadOfTransferredAttempt(workspace, attempt_id, options = {}) {
  * Both fields are optional: a caller that holds the attempt RECORD passes them
  * and skips every lookup, and one that holds only an id passes neither.
  *
- * @typedef {{ bead_id?: string|null, log_path?: string|null }} SessionLogReadOptions
+ * @typedef {{ bead_id?: string|null, log_path?: string|null, onReadError?: () => void }} SessionLogReadOptions
  */
 
 /**
@@ -401,7 +401,7 @@ function isObject(value) {
  *   publish: (workspace: string, attempt_id: string, event: unknown, launch_id?: string, offset?: number) => void,
  *   attach: (workspace: string, attempt_id: string, events: import('node:events').EventEmitter) => void,
  *   read: (workspace: string, attempt_id: string, options?: { end_offset?: number, onBoundary?: (offset: number) => void } & SessionLogReadOptions) => unknown[],
- *   readDelegation: (workspace: string, attempt_id: string, launch_id: string, known_session?: unknown, options?: SessionLogReadOptions) => { lines: unknown[], last_event_at: number|null, offset: number },
+ *   readDelegation: (workspace: string, attempt_id: string, launch_id: string, known_session?: unknown, options?: SessionLogReadOptions) => DelegationSnapshot,
  *   lastEventAtOf: (workspace: string, attempt_id: string, options?: SessionLogReadOptions) => number|null,
  *   lineBoundaryOf: (workspace: string, attempt_id: string, options?: SessionLogReadOptions) => number|null,
  *   lastEventAt: (workspace: string, attempt_id: string, launch_id?: string) => number|null,
@@ -749,6 +749,10 @@ export function createSessionLog(options = {}) {
   }
 
   /**
+   * @typedef {{ lines: unknown[], last_event_at: number|null, offset: number, read_error?: 'unreadable'|'restricted' }} DelegationSnapshot
+   */
+
+  /**
    * One subagent's transcript, filtered out of the parent's session log
    * (UI-2mpn §6.3): the lines tagged with its launch id plus the `tool_result`
    * that ends it. `offset` is the parent log's own line boundary — the
@@ -758,7 +762,7 @@ export function createSessionLog(options = {}) {
    * @param {string} attempt_id
    * @param {string} launch_id
    * @param {SessionLogReadOptions} [options]
-   * @returns {{ lines: unknown[], last_event_at: number|null, offset: number }}
+   * @returns {DelegationSnapshot}
    */
   function readDelegatedFromParent(
     workspace,
@@ -769,7 +773,12 @@ export function createSessionLog(options = {}) {
     const located = resolveLog(workspace, attempt_id, options);
     const bytes = logBytes(located);
     if (bytes === null || located.status !== 'ok') {
-      return { lines: [], last_event_at: null, offset: 0 };
+      return {
+        lines: [],
+        last_event_at: null,
+        offset: 0,
+        ...(located.status === 'expired' ? {} : { read_error: 'unreadable' })
+      };
     }
     const file = located.path;
     /** @type {unknown[]} */
@@ -1043,8 +1052,12 @@ export function createSessionLog(options = {}) {
      * @returns {unknown[]}
      */
     read(workspace, attempt_id, options = {}) {
-      const bytes = logBytes(resolveLog(workspace, attempt_id, options));
+      const located = resolveLog(workspace, attempt_id, options);
+      const bytes = logBytes(located);
       if (bytes === null) {
+        if (located.status !== 'expired') {
+          options.onReadError?.();
+        }
         return [];
       }
       const end = options.onBoundary
@@ -1088,7 +1101,7 @@ export function createSessionLog(options = {}) {
      * @param {string} launch_id
      * @param {unknown} [known_session]
      * @param {SessionLogReadOptions} [options]
-     * @returns {{ lines: unknown[], last_event_at: number|null, offset: number }}
+     * @returns {DelegationSnapshot}
      */
     readDelegation(
       workspace,
@@ -1107,6 +1120,19 @@ export function createSessionLog(options = {}) {
         (candidate) => candidate.launch_id === launch_id
       );
       if (!stream || !session) {
+        if (
+          /** @type {any} */ (known_session)?.runtime === 'codex' &&
+          scanned.warnings.length
+        ) {
+          return {
+            lines: [],
+            last_event_at: null,
+            offset: 0,
+            read_error: scanned.warnings.includes('identity_conflict')
+              ? 'restricted'
+              : 'unreadable'
+          };
+        }
         // A Claude subagent has no monitor file — its transcript is the subset
         // of the PARENT log tagged with this launch id (UI-2mpn §6.3). The same
         // fallback answers an unknown Codex launch with an empty snapshot,

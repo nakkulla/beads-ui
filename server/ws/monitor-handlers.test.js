@@ -1391,6 +1391,25 @@ describe('buildMonitorPipeline overlay of a done bead (UI-ruwu §6)', () => {
 });
 
 describe('buildMonitorWorkspacesState (UI-qrfo §4)', () => {
+  test('keeps repo operation controls for an idle workspace', () => {
+    const repo_ops = { repo_id: 'A', verify: { path: 'verify' } };
+    const repo_ops_opt_out = { verify: true, deploy: false };
+    const queues = {
+      [WS_A]: snapshot({
+        workspace_info: { repo_ops },
+        repo_ops_opt_out,
+        revision: 9
+      })
+    };
+
+    const [row] = buildState({ workspaces: [WS_A], queues });
+
+    expect(row).toMatchObject({
+      revision: 9,
+      idle_repo_ops: { repo_ops, repo_ops_opt_out }
+    });
+  });
+
   // 파이프라인이 빈 레포가 바로 자동 진행이 꺼져 있는 레포다 — 그 상태를 풀 제어가
   // payload에 없으면 모니터에서 손댈 방법이 사라진다.
   test('includes a workspace whose pipeline is empty', () => {

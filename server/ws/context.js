@@ -607,7 +607,7 @@ export function emitDisplayPolicySnapshot(ws, client_id, policy) {
  * for "how long ago did this session last move". Null when unknown.
  * @param {string} [launch_id] - Delegated session identity. Omitted for the
  * main attempt log so legacy payload bytes remain unchanged.
- * @param {{ expired?: boolean }} [options] - `expired` marks a transcript the
+ * @param {{ expired?: boolean, read_error?: import('../../app/protocol.js').SessionLogReadError }} [options] - `expired` marks a transcript the
  * §4 read-resolution order found in NONE of its three locations, which for a
  * settled attempt means the 180-day retention policy deleted it. It travels as
  * its own flag rather than as an empty `lines` array because "deleted by
@@ -635,6 +635,7 @@ export function emitSessionLogSnapshot(
         : {}),
       lines,
       last_event_at,
+      ...(options.read_error ? { read_error: options.read_error } : {}),
       ...(options.expired === true
         ? { expired: true, notice: EXPIRED_SESSION_LOG_NOTICE }
         : {})

@@ -1,5 +1,6 @@
 /** @vitest-environment node */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import {
@@ -30,6 +31,62 @@ import {
   workerTransport,
   writeHubRecord
 } from './card-parity-fixture.js';
+
+test('shows verification follow-ups on both tabs', async () => {
+  const registry = await import('../../../server/registry-watcher.js');
+  const workspaces = vi
+    .spyOn(registry, 'getAvailableWorkspaces')
+    .mockReturnValue([
+      {
+        path: WS,
+        database: path.join(WS, '.beads'),
+        pid: 1,
+        version: 'dynamic'
+      }
+    ]);
+  teardown.push(() => workspaces.mockRestore());
+  fixture.extra_rows = [
+    row('W-9', { metadata: { route: 'quick_fix', worker_created_from: 'W-7' } })
+  ];
+
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    merge_shelved: {},
+    queue: [...rawQueue().queue, { bead_id: 'W-9', added_at: NOW }],
+    completion_intents: {
+      'W-7': {
+        phase: 'waiting_followup',
+        subject: { role: 'root', bead_id: 'W-7' },
+        auto_resolution: {
+          class: 'base_red_followup',
+          origin_reason: 'script_failed'
+        },
+        followup_wait: {
+          stage: 'waiting',
+          links: ['W-9', 'Q-1', 'missing-9'],
+          deadline_at: NOW + HOUR
+        }
+      }
+    }
+  });
+
+  for (const tab of [worker, monitor]) {
+    const card = cardsByBead(tab).get('W-7');
+    const chips =
+      card?.querySelectorAll('.worker-mini__reason-line .worker-dep') || [];
+    expect(
+      Array.from(chips, (chip) => [
+        chip.textContent?.trim(),
+        chip.tagName,
+        chip.getAttribute('data-dep-id'),
+        chip.getAttribute('data-root-dir')
+      ])
+    ).toEqual([
+      ['워커 자동 생성 W-9', 'BUTTON', 'W-9', WS],
+      ['후속 Q-1', 'BUTTON', 'Q-1', WS],
+      ['후속 missing-9', 'SPAN', null, null]
+    ]);
+  }
+});
 
 test('Worker와 모니터가 같은 시작 대기 줄과 지금 시작 버튼을 그린다', async () => {
   const admission = {
@@ -305,6 +362,82 @@ test('releases only the confirmed deployment from the matching workspace in both
 });
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('offers the same direct handoff and sends its workspace on both tabs (UI-qihr)', async () => {
+    const project = path.join(tmp_root, '.claude', 'projects', '-test');
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, 'direct-session.jsonl'), '{}\n');
+    const home = vi.spyOn(os, 'homedir').mockReturnValue(tmp_root);
+    fixture.extra_rows = [
+      row('Y-2', {
+        status: 'in_progress',
+        metadata: {
+          route: 'quick_fix',
+          session_ref: 'claude:direct-session@host'
+        }
+      })
+    ];
+
+    try {
+      const { worker, monitor } = await drawBothTabs();
+
+      for (const [mount, send] of /** @type {const} */ ([
+        [worker, workerTransport],
+        [monitor, monitorTransport]
+      ])) {
+        const button = cardsByBead(mount)
+          .get('Y-2')
+          ?.querySelector('.rtile__finish + .rtile__handoff');
+        expect(button).toBeTruthy();
+        /** @type {HTMLElement} */ (button).click();
+        expect(send).toHaveBeenCalledWith('session-worker-handoff', {
+          bead_id: 'Y-2',
+          root_dir: WS
+        });
+      }
+    } finally {
+      home.mockRestore();
+    }
+  });
+
+  test('sends a Worker override from either closed session lane tile (UI-qihr)', async () => {
+    const raw = rawQueue();
+    const bead_id = 'Y-3';
+    const attempt_id = 'exit-3';
+    fixture.extra_rows = [row(bead_id, { status: 'open' })];
+
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      attempts: {
+        ...raw.attempts,
+        [attempt_id]: makeAttempt({
+          bead_id,
+          attempt_id,
+          exec: 'session',
+          status: 'failed',
+          cause: 'session_exited',
+          started_at: NOW - HOUR,
+          finished_at: NOW - 1
+        })
+      }
+    });
+
+    for (const [mount, send] of /** @type {const} */ ([
+      [worker, workerTransport],
+      [monitor, monitorTransport]
+    ])) {
+      const tile = cardsByBead(mount).get(bead_id);
+      const button = tile?.querySelector('.rtile__foot .rtile__handoff');
+      expect(button).toBeTruthy();
+      /** @type {HTMLElement} */ (button).click();
+      expect(send).toHaveBeenCalledWith(
+        'worker-attempt-resume',
+        expect.objectContaining({
+          attempt_id,
+          exec_override: { exec: 'worker' }
+        })
+      );
+    }
+  });
+
   test('stands every lane bead of the fixture on both tabs', async () => {
     const { worker, monitor } = await drawBothTabs();
 

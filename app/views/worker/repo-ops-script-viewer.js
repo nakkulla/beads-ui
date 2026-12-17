@@ -9,6 +9,7 @@
  * a working-tree file would claim a content the executor will never run.
  */
 import { html, render } from 'lit-html';
+import { timedRead } from '../../data/channel-recovery.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { showToast } from '../../utils/toast.js';
 
@@ -144,6 +145,7 @@ export function createRepoOpsScriptViewer(options) {
   let state = 'loading';
   let content = '';
   let error_message = '';
+  let retryable = false;
   let request_sequence = 0;
   /** @type {HTMLElement|null} */
   let restore_target = null;
@@ -203,6 +205,7 @@ export function createRepoOpsScriptViewer(options) {
             <button
               type="button"
               class="op-btn repo-ops-script-viewer__copy"
+              aria-busy=${String(state === 'loading')}
               ?disabled=${state !== 'ready'}
               @click=${() => void copyContent()}
             >
@@ -228,6 +231,16 @@ export function createRepoOpsScriptViewer(options) {
                   class="repo-ops-script-viewer__status repo-ops-script-viewer__status--error"
                 >
                   ${error_message}
+                  ${retryable
+                    ? html`<button
+                        type="button"
+                        class="op-btn"
+                        @click=${() =>
+                          current_input && open(current_input, restore_target)}
+                      >
+                        다시 불러오기
+                      </button>`
+                    : ''}
                 </div>`
               : html`<div class="repo-ops-script-viewer__code" tabindex="0">
                   ${lines.map(
@@ -305,6 +318,7 @@ export function createRepoOpsScriptViewer(options) {
         ? document.activeElement
         : null);
     state = 'loading';
+    retryable = false;
     content = '';
     error_message = '';
     doRender();
@@ -334,7 +348,7 @@ export function createRepoOpsScriptViewer(options) {
       '&base_sha=' +
       encodeURIComponent(input.base_sha);
     try {
-      const response = await doFetch(url);
+      const response = await timedRead(doFetch(url));
       const data = await response.json().catch(() => ({}));
       if (sequence !== request_sequence) {
         return;
@@ -367,6 +381,7 @@ export function createRepoOpsScriptViewer(options) {
       }
       state = 'error';
       error_message = '스크립트 요청에 실패했습니다.';
+      retryable = true;
       doRender();
     }
   }

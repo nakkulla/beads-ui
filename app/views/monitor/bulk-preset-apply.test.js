@@ -396,6 +396,27 @@ describe('runBulkApply preset path', () => {
     ]);
   });
 
+  test('async feedback separates a lost preset result from a confirmed rejection and a success', async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce({ applied: true, queue_applied: true })
+      .mockRejectedValueOnce({ code: 'unconfirmed' })
+      .mockResolvedValueOnce({ applied: false, reason: 'rejected' });
+    const targets = ['a', 'b', 'c'].map((name) =>
+      target('/repo/' + name, name, 1)
+    );
+
+    const results = await runBulkApply({ targets, send, adopt: vi.fn() });
+
+    expect(results.map((result) => result.state)).toEqual([
+      'applied',
+      'unconfirmed',
+      'failed'
+    ]);
+    expect(retryRootsOf(results)).toEqual(['/repo/c']);
+    expect(send).toHaveBeenCalledTimes(3);
+  });
+
   test('sends the preset op exactly once per repo', async () => {
     const send = vi
       .fn()

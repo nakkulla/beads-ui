@@ -14,6 +14,7 @@
  * @import { PlacementAuthorization } from './authoring-placement.js'
  */
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
+import { isWorkerIneligible } from '../../app/utils/worker-eligibility.js';
 import { planGroupForPath } from '../list-adapters.js';
 import { debug } from '../logging.js';
 import { resolveSpecEvidence } from '../spec-id.js';
@@ -510,7 +511,7 @@ function sameSubmission(prior, input) {
  * on the same terms a WS caller does.
  *
  * @param {string} workspace_key
- * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, request_origin?: RequestEvidence, matches_preview?: (queue: Queue) => boolean, placement_strategy?: Queue['placement_strategy'], authoring?: PlacementAuthorization, resolve?: ResolveOpening, shared_request?: import('./shared-design.js').SharedRequest }} input
+ * @param {{ bead_id: string, handoff?:string, lane?: string, index?: number, expected_revision: number, request_origin?: RequestEvidence, matches_preview?: (queue: Queue) => boolean, placement_strategy?: Queue['placement_strategy'], authoring?: PlacementAuthorization, resolve?: ResolveOpening, shared_request?: import('./shared-design.js').SharedRequest }} input
  * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
@@ -547,8 +548,26 @@ export async function placeBeadInQueue(
   const admission = await admitBead(
     workspace_key,
     bead_id,
-    submitted || !!resolve || !!input.shared_request
+    submitted || !!resolve || !!input.shared_request || !!input.handoff
   );
+  if (input.handoff && admission.ok) {
+    const queue = queueStore().snapshot(workspace_key);
+    const record = queue.session_handoffs[bead_id];
+    if (
+      !record ||
+      admission.issue?.status !== 'open' ||
+      isWorkerIneligible(admission.issue.labels) ||
+      admission.issue.metadata?.session_ref !== record.session_ref ||
+      admission.issue.metadata?.route !== record.route
+    ) {
+      return {
+        applied: false,
+        conflict: false,
+        reason: 'handoff_changed',
+        queue
+      };
+    }
+  }
   if (
     (input.shared_request &&
       sharedMarked(admission.issue?.metadata) &&
@@ -744,6 +763,7 @@ export async function placeBeadInQueue(
     result = store.place(workspace_key, {
       expected_revision: input.expected_revision,
       bead_id,
+      ...(input.handoff ? { handoff: input.handoff } : {}),
       lane: place_lane,
       index: typeof input.index === 'number' ? input.index : undefined,
       authoring: input.authoring?.proof,

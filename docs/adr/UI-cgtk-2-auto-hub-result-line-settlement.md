@@ -12,7 +12,7 @@ bead: 'UI-83wd'
 
 ## Context
 
-[UI-83wd의 기존 결정](https://github.com/nakkulla/beads-ui/blob/c3de390499bb66273207f9339391d0fce274519b/docs/adr/UI-83wd-auto-hub-result-line-settlement.md#decision)에서 자동 구현 창의 종료 근거를 그대로 이어받는다. 직접 반영 뒤 배포 대기는 [UI-teg1-2](UI-teg1-2-quickfix-deploy-wait.md)가 정한다.
+[UI-83wd의 기존 결정](https://github.com/nakkulla/beads-ui/blob/c3de390499bb66273207f9339391d0fce274519b/docs/adr/UI-83wd-auto-hub-result-line-settlement.md#decision)에서 자동 구현 창의 종료 근거를 그대로 이어받는다. 직접 반영 뒤 배포 대기는 [UI-qihr-2](UI-qihr-2-quickfix-deploy-wait.md)가 정한다.
 
 2026-12-06 진행 안내 문구만으로 Codex 창이 닫혀 재시도 횟수가 깎인 뒤, 자동 구현 창은 확인된 결과 근거(PR, push, 차단 관계 등)가 있을 때만 닫는다는 결정(UI-ts1p9, 조기 대기는 UI-61u6i)이 ADR UI-xy9xl-2와 UI-db973-2의 승계 사슬로 이어졌다. 2026-12-08 두 사례가 그 반대쪽 비용을 보였다. dotfiles-upws2는 유예 경고 뒤 공급자 대기를 선언했지만 종료 훅이 턴을 한 번 이어 붙여 "같은 턴" 조건에서 빠졌고, UI-ypmqt는 살아 있는 창이 실제 주간 한도 거절을 받았는데 처리 경로가 없어 보류·표시·알림 없이 멈췄다.
 

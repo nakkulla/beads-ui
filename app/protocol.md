@@ -254,6 +254,11 @@ or temporarily unreadable config is `null`. `auto_advance_pause_reason` is
 restoration. Other rows carry `null`. Older servers may omit the field. Clients
 show the restart notice only for `'restart'` while `auto_advance` is OFF.
 
+Idle rows without a detailed entry can include
+`idle_repo_ops: { repo_ops, repo_ops_opt_out }` from the same decorated queue as
+`revision`. Missing controls mean unknown. Manual requests and operations keep
+the detailed entry alive.
+
 A `workspaces[]` entry exists only for a repository that still has something to
 show: a non-empty `queue`, `pr_wait`, `done`, `runnable`, `session_active`,
 `external_waits` or `repo_operations`, a non-empty `cleanup_failed` record, a
@@ -1412,6 +1417,19 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `withdrawn_beads[bead_id] = { attempt_id, at, from_status, from_cause, worktree_path, worktree_present, branch, has_session }`
   for every bead whose latest implementation attempt was withdrawn (absent key ⇒
   none).
+- `session-worker-handoff` accepts `{ bead_id, root_dir }` for a closed local
+  Claude session on a direct session tile. Only a click starts or continues the
+  handoff. The server checks ownership, the session registry and hub, records
+  the transfer, preserves local work, reopens the Bead and places it through
+  normal admission. The reply is `{ bead_id, applied, reason }`. An unfinished
+  transfer has `handoff_pending: true` on its `session_active` row even after
+  reopening. A linked seat carries `handoff: bead_id` until removal or the first
+  attempt. The handoff and finish share one busy guard. A failed session-lane
+  attempt with cause `session_exited` uses `worker-attempt-resume` with
+  `exec_override: { exec: 'worker' }`. This sets `exec_origin: 'handoff'` on the
+  resumed lineage only. The server refuses other targets and `worker-ineligible`
+  with `exec_override_refused`. The ordinary resume button keeps its prior
+  behavior.
 - `worker-session-finish` payload: `{ bead_id, root_dir }` — 직접 세션 타일의
   [마무리] (UI-lxxf). The server re-reads the Bead, and only an `in_progress`
   Bead with no `external_wait` key that no active lane or winning Worker attempt
@@ -1430,32 +1448,47 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `provider_unsupported`, `not_local`, `session_mismatch`, `in_flight`,
   `hub_unavailable`, `hub_invalid_response`, `trust_prompt`,
   `resume_unconfirmed`) or the hub's own `code` verbatim.
-- `worker-attempt-retry-now` payload: `{ bead_id }` — [지금 재시도] (D9): pulls
-  that bead's retry rung to now and runs the due retries; the rung is still
-  spent by the attempt that launches, and no other bead moves (this is not the
-  queue-wide retry-now ADR UI-a5l2 retired). Reply
+- `worker-queue-start-now` accepts `{ bead_id, root_dir?, feedback_id? }`. The
+  reply `{ ok, reason?, queue }` acknowledges queue membership only. Both launch
+  operations accept a client correlation token of 32 lowercase hexadecimal
+  digits. It has no authority over a start or retry. An absent token gets a
+  server-generated identity. The worker queue and each monitor workspace may
+  include `launch_feedback[bead_id]` on snapshots and patches, independent of
+  the queue revision. The same optional field travels on
+  `GET /api/worker/queue?root_dir=…`. Each entry carries `feedback_id`,
+  `operation` (`start` or `retry`) and `stage` (`checking`, `worktree`,
+  `install`, `rechecking`, `session`, `waiting`, `failed` or `launched`).
+  Optional `source_attempt_id` identifies the retry tile, `attempt_id` the
+  handoff. Only public reason codes and runner names travel with a wait.
+  `next_check_at` is an optional confirmed recheck time in epoch ms. These
+  observations live only on the current scheduler. A missing entry never proves
+  that the operation ran.
+- `worker-attempt-retry-now` payload: `{ bead_id, root_dir?, feedback_id? }` —
+  [지금 재시도] (D9): pulls that bead's retry rung to now and runs the due
+  retries; the rung is still spent by the attempt that launches, and no other
+  bead moves (this is not the queue-wide retry-now ADR UI-a5l2 retired). Reply
   `{ bead_id, retried, reason }`; `no_retry_lineage` when the bead has no rung.
 - `worker-attempt-resume` payload:
   `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override? }`
-  — `exec_override` accepts `runner`, `model`, `effort`, `claude_account` and
-  `codex_account`; each account key is validated against its own catalog and is
-  only accepted for its own runner (codex-orchestration-parity §5.2). — ▶ on a
-  paused/failed/orphaned attempt; cap-exempt (human-originated). `instructions`
-  is an optional 1..4000 character user instruction; blank after trimming is
-  treated as absent. `continuation` is `auto` | `prior_session` |
-  `fresh_current` | `prior_attempt`. `prior_attempt` (UI-qce9 §5) means "the
-  recorded attempt's session AND its recorded execution settings": it needs NO
-  `decision_token` (it is a fixed policy, not a provider choice), refuses
-  `exec_override` with `bad_request`, never falls back to a fresh session when
-  the transcript is gone, and refuses with `prior_session_unavailable` when the
-  recorded runner/account cannot run here. It has no UI entry point since
-  UI-6icf; the dialog's two branches both send the ordinary `auto` path. A
-  person's own pause (UI-6kj0 §3.3) is refused `conversation_live` while that
-  Bead's `inquiry` record is unsettled or the inquiry launcher holds its
-  reservation; otherwise the resume takes that same reservation until the child
-  attempt exists, so a concurrent conversation launch is refused
-  `inquiry_in_flight`. Only the conversation handoff's own settlement resume
-  passes through.
+  — `exec_override` accepts the closed-session `exec` override above alone, or
+  `runner`, `model`, `effort`, `claude_account` and `codex_account`; each
+  account key is validated against its own catalog and is only accepted for its
+  own runner (codex-orchestration-parity §5.2). — ▶ on a paused/failed/orphaned
+  attempt; cap-exempt (human-originated). `instructions` is an optional 1..4000
+  character user instruction; blank after trimming is treated as absent.
+  `continuation` is `auto` | `prior_session` | `fresh_current` |
+  `prior_attempt`. `prior_attempt` (UI-qce9 §5) means "the recorded attempt's
+  session AND its recorded execution settings": it needs NO `decision_token` (it
+  is a fixed policy, not a provider choice), refuses `exec_override` with
+  `bad_request`, never falls back to a fresh session when the transcript is
+  gone, and refuses with `prior_session_unavailable` when the recorded
+  runner/account cannot run here. It has no UI entry point since UI-6icf; the
+  dialog's two branches both send the ordinary `auto` path. A person's own pause
+  (UI-6kj0 §3.3) is refused `conversation_live` while that Bead's `inquiry`
+  record is unsettled or the inquiry launcher holds its reservation; otherwise
+  the resume takes that same reservation until the child attempt exists, so a
+  concurrent conversation launch is refused `inquiry_in_flight`. Only the
+  conversation handoff's own settlement resume passes through.
 - `pr_observations[bead_id].resolution_status` is optional. It carries
   `{ state, live, history, next_at, allowed, reason }` for a PR repair or
   conflict resolver. `state` is `running`, `paused`, `waiting`, `retry_wait` or
@@ -1744,8 +1777,26 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 `repo_operations`는 이 저장소에서 첫 실행을 기다리는 `queued`와 첫 실패 뒤
 재시도를 기다리는 `retry_pending` 중 취소 가능한 작업을 보여 준다.
 검증(`verify`)과 배포(`deploy`)만 포함한다. 기동이 시작됐거나 결과가 불확실한
-작업, 후속 잡(`job`), 다른 저장소의 검증은 제외한다. Worker가 연결되지 않았거나
-대기 작업이 없으면 빈 배열이다.
+작업, 후속 잡(`job`), 다른 저장소의 검증은 제외한다. 실행 전인 수동 배포는 접수
+번호를 `operation_id`로 쓰고 실행과 연결된 뒤에는 실행 번호를 쓴다. Worker가
+연결되지 않았거나 대기 작업이 없으면 빈 배열이다.
+
+Worker와 모니터 저장소 설정은 같은 판정으로 받은 `cancel_bead_ids`가 있는 대기
+행에만 [✕ 제거]를 표시한다. 이 배열에는 이전 시도에서 이어진 이슈와 실행 준비 뒤
+연결된 PR의 이슈도 포함한다. 빈 배열은 관련 이슈가 없는 수동 요청이다. 실행 전
+수동 배포를 제거하면 접수 기록에 `cancelled_at`을 남기고 같은 요청이 다시
+도착해도 실행하지 않는다.
+
+검증의 [보류 항목 모두 제거]는 현재 저장소에서 순번이 없는 보류 검증 중 취소
+가능한 대상만 한 번에 확인한다. 확인한 목록의 실행 번호를 한 건씩 아래 취소
+요청으로 보내며 성공한 응답의 새 버전을 다음 요청에 쓴다. 목록 충돌, 거절, 응답
+유실 때는 재전송하지 않고 멈춘다.
+
+자동 병합 전 검증의 재시도 대기는 연결된 모든 PR에 대해 같은 저장소, 대상
+브랜치, PR, 커밋으로 더 늦게 요청한 다른 기준 커밋의 검증이 통과했으면 자동으로
+종료한다. 이력의 `state`는 `cancelled`, `cancellation_reason`은
+`newer_verify`다. 원래 검증의 로그와 실패 기록은 보존하며 그 검증을 통과로
+처리하거나 재시도 횟수를 쓰지 않는다.
 
 먼저 아래 요청으로 목록과 큐 버전을 함께 읽는다.
 
@@ -1975,7 +2026,7 @@ Streams a per-attempt raw runner event stream to the transcript viewer.
   Repeated lines with identical text remain separate events.
 - `unsubscribe-session-log` payload: `{ id: client_id }`.
 - `session-log-snapshot` (push) payload:
-  `{ id, attempt_id, launch_id?, lines:[…], last_event_at, expired?, notice? }`
+  `{ id, attempt_id, launch_id?, lines:[…], last_event_at, expired?, notice?, read_error? }`
   — the persisted raw jsonl events plus the log file's mtime in epoch ms (`null`
   when the file cannot be stat'd). The raw events carry no timestamp, so this is
   where the drawer's "얼마 전에 움직였나" starts; live appends are stamped
@@ -1988,8 +2039,10 @@ Streams a per-attempt raw runner event stream to the transcript viewer.
 - `session-log-append` (push) payload: `{ id, attempt_id, launch_id?, event }` —
   one raw event. Delegation 구독에서는 두 push payload 모두 요청한 `launch_id`를
   echo한다. 다른 workspace의 attempt, unknown launch, unauthorized launch는
-  filesystem을 조회하거나 구분 가능한 오류를 내지 않고
-  `{ lines: [], last_event_at: null }` empty snapshot으로 fail-quiet 처리한다.
+  filesystem을 조회하거나 구분 가능한 오류를 내지 않고 같은
+  `read_error: restricted`를 돌려준다. 실제 읽기 실패는
+  `read_error: unreadable`이다. 오류와 만료는 빈 결과로 처리하지 않는다. 첫
+  묶음이나 오류가 오기 전에는 구독 등록만으로 결과를 알 수 없다.
 
 ### `session_ref` 변형 (UI-4xzk §4.3)
 
@@ -2005,10 +2058,10 @@ Streams a per-attempt raw runner event stream to the transcript viewer.
 - **인가**: 서버는 대상 workspace에서 `bd show <bead_id> --json`을 읽어
   `metadata.session_ref` 항목 중 `(provider, session_id)`가 일치하는 것이 있을
   때에만 파일을 연다. 없으면 **filesystem을 전혀 조회하지 않고**
-  `{ lines: [], last_event_at: null }` empty snapshot이다. 즉 이 경로로 읽히는
-  파일은 "어떤 Bead가 자기 세션이라고 기록한 파일"뿐이다.
-- host 불일치(`remote`)·파일 없음(`missing`)·읽기 실패·`bd show` 실패도 모두
-  같은 empty snapshot이다.
+  `{ lines: [], last_event_at: null, read_error: 'restricted' }`로 답한다. 즉 이
+  경로로 읽히는 파일은 "어떤 Bead가 자기 세션이라고 기록한 파일"뿐이다.
+- host 불일치(`remote`)도 접근 제한으로 답한다. 파일을 찾거나 읽지 못했거나
+  `bd show`가 실패했을 때는 `unreadable`로 답하고 원문이나 경로를 보내지 않는다.
 - snapshot은 **마지막 개행까지만** 파싱한다: 끝에 개행 없이 남은 바이트는 쓰는
   중인 레코드일 수 있으므로 snapshot에 넣지 않고, 그 오프셋이 tail follow의
   시작점이 된다 — 그 레코드는 완성된 뒤 append로 정확히 한 번 도착한다.

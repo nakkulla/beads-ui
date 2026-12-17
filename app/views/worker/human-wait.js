@@ -1,4 +1,5 @@
 import { html } from 'lit-html';
+import { showAction } from '../../data/action-feedback.js';
 import { showToast } from '../../utils/toast.js';
 
 /** @typedef {{request_id: string, stage: string, wait_kind?: string, reason: string, rejection_reason: string|null, check_date: string, check_timezone: string}} HumanWaitDisplay */
@@ -149,21 +150,34 @@ export async function runHumanWaitAction(button) {
   }
   const url = `${ENDPOINT}/${encodeURIComponent(requestId)}/revive`;
   button.disabled = true;
+  const notice = showAction(button, '보류 해제 요청 중');
   try {
     const response = await fetch(url, {
+      signal: AbortSignal.timeout(30000),
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ root_dir })
     });
     const result = await response.json();
     if (!response.ok) {
+      notice.show('보류 해제 거절 · 최신 보류 사유를 확인하세요', false);
       showToast(`보류 조작 거절 · ${refusalText(result.error || '')}`, 'error');
       return;
     }
     if (result.stage === 'revived' && result.final_status === 'open') {
+      notice.complete('보류 해제됨');
       showToast('보류를 풀었습니다 · 열린 상태 확인', 'success');
+    } else {
+      notice.show(
+        '해제 결과를 확인하지 못했습니다 · 최신 보류 사유를 확인하세요',
+        false
+      );
     }
   } catch {
+    notice.show(
+      '해제 결과를 확인하지 못했습니다 · 최신 보류 사유를 확인하세요',
+      false
+    );
     showToast('보류 조작 결과를 확인하지 못했습니다', 'error');
   } finally {
     button.disabled = false;

@@ -278,6 +278,73 @@ describe('ws monitor-pipeline channel (UI-nprg)', () => {
     expect(MESSAGE_TYPES).toContain('monitor-pipeline-snapshot');
   });
 
+  test.each([true, false])(
+    'projects idle controls on subscription and transition (idle=%s)',
+    async (idle) => {
+      vi.spyOn(registry, 'getAvailableWorkspaces').mockReturnValue([
+        {
+          path: tmp_state,
+          database: path.join(tmp_state, '.beads'),
+          pid: process.pid,
+          version: 'test'
+        }
+      ]);
+      vi.spyOn(sharedVisibleWorkspacesStore(), 'listHidden').mockReturnValue(
+        []
+      );
+      const snapshot = vi.spyOn(getWorkerRuntime().queueStore, 'snapshot');
+      const base = {
+        revision: 4,
+        attempts: {},
+        repo_ops_opt_out: { verify: true, deploy: false }
+      };
+      const active = {
+        ...base,
+        queue: [{ bead_id: 'UI-1', added_at: Date.now() }]
+      };
+      snapshot.mockReturnValue(/** @type {any} */ (idle ? base : active));
+      const sock = fakeSocket();
+
+      try {
+        await send(sock, 'mon', 'subscribe-monitor-pipeline', {
+          id: 'mon',
+          passive: true,
+          format: 'summary'
+        });
+
+        const first = pipelineSnapshots(sock)[0];
+        expect(first.workspaces).toHaveLength(idle ? 0 : 1);
+        const summary = { repo_ops_opt_out: base.repo_ops_opt_out };
+        expect(first.workspaces_state[0].idle_repo_ops).toEqual(
+          idle ? expect.objectContaining(summary) : undefined
+        );
+        snapshot.mockReturnValue(
+          /** @type {any} */ ({ ...(idle ? active : base), revision: 5 })
+        );
+        notifyMonitorVisibilityChanged();
+        await vi.waitFor(
+          () => {
+            const row = sock.sent
+              .map((raw) => JSON.parse(raw))
+              .find(
+                (frame) =>
+                  frame.type === 'monitor-pipeline-patch' &&
+                  frame.payload.set['state/' + tmp_state]?.revision === 5
+              )?.payload.set['state/' + tmp_state];
+            expect(row).toBeDefined();
+            expect(row.idle_repo_ops).toEqual(
+              idle ? undefined : expect.objectContaining(summary)
+            );
+          },
+          { timeout: 5000 }
+        );
+      } finally {
+        await send(sock, 'off', 'unsubscribe-monitor-pipeline', { id: 'mon' });
+        vi.restoreAllMocks();
+      }
+    }
+  );
+
   test('subscribe emits an initial aggregated snapshot', async () => {
     const sock = fakeSocket();
 

@@ -128,6 +128,10 @@ export function createWorkerQueueStore() {
         root_dir: keyed.get('root_dir') || '',
         queue: q
       });
+      // Progress is ordered by subscription sequence, never by a mutation reply.
+      if (last_seq !== null) {
+        overlay.delete('queue/launch_feedback');
+      }
       if (keyed.has('queue/attempt_summary')) {
         for (const key of overlay.keys()) {
           if (key.startsWith('attempts/') || key === 'queue/attempt_summary') {

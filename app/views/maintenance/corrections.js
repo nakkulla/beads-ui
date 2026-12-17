@@ -69,7 +69,7 @@ function tidyOutcome(result) {
  * @param {(label:string, action:()=>unknown, disabled?:boolean)=>unknown} actions.button
  * @param {(rows:any[]|undefined, format:(row:any)=>unknown)=>unknown} actions.list
  * @param {(value:unknown)=>string} actions.periodBound
- * @param {(endpoint:string, payload:object)=>Promise<any>} actions.post
+ * @param {(endpoint:string, payload:object,delayed:()=>void)=>Promise<any>} actions.post
  * @param {()=>boolean} actions.canWrite
  * @param {()=>void} actions.draw
  * @param {()=>void} actions.refresh
@@ -88,6 +88,7 @@ export function createCorrections({
   /** @type {unknown} */
   let outcome = nothing;
   let busy = false;
+  let generation = 0;
 
   /** Discard choices that have not been confirmed. */
   function discard() {
@@ -103,9 +104,21 @@ export function createCorrections({
     discard();
     busy = true;
     outcome = '처리 중';
+    const operation = ++generation;
+    let checked = false;
     draw();
     try {
-      const data = await post('tidy-learnings', payload);
+      const data = await post('tidy-learnings', payload, () => {
+        if (generation === operation) {
+          busy = false;
+          checked = true;
+          outcome = '실행 결과를 확인하지 못했습니다. 최신 보고를 확인하세요.';
+          refresh();
+        }
+      });
+      if (operation !== generation) {
+        return;
+      }
       if (data.ok === true && data.result) {
         outcome = tidyOutcome(data.result);
       } else if (data.stale) {
@@ -117,11 +130,19 @@ export function createCorrections({
           '실행 결과를 확인하지 못했습니다. 다시 실행하려면 현재 값을 확인하세요.';
       }
     } catch {
-      outcome =
-        '실행 결과를 확인하지 못했습니다. 다시 실행하려면 현재 값을 확인하세요.';
+      if (operation === generation) {
+        outcome =
+          '실행 결과를 확인하지 못했습니다. 다시 실행하려면 현재 값을 확인하세요.';
+      }
     } finally {
-      busy = false;
-      refresh();
+      if (operation === generation) {
+        busy = false;
+        if (!checked) {
+          refresh();
+        } else {
+          draw();
+        }
+      }
     }
   }
 

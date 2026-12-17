@@ -1081,6 +1081,34 @@ describe('shared PR 대기 projection — base 실패 후속 대기 (UI-ty6k §4
     expect([badgeText(row), row.alert]).toEqual(['후속 수정 반영 대기', false]);
   });
 
+  test('explains the confirmed failure and conditional recheck before the deadline', () => {
+    const host = document.createElement('div');
+    const row = waitingRow({
+      deadline_at: new Date(2026, 11, 19, 15, 30).getTime()
+    });
+
+    render(miniRow(row), host);
+
+    expect(host.textContent).toMatch(
+      /이 PR 없이도 대상 브랜치.*실패.*후속 A-9.*모두 닫히고.*바뀌면.*자동.*재검증.*그대로.*기한.*보류.*최대 대기.*2026-12-19 15:30/s
+    );
+    expect(host.textContent).not.toContain('script_failed');
+    expect(row.completion_title).toContain('script_failed');
+  });
+
+  test('keeps a requested base check distinct from a confirmed failure', () => {
+    const host = document.createElement('div');
+    const row = waitingRow({ stage: 'base_verifying', deadline_at: null });
+
+    render(miniRow(row), host);
+
+    expect(badgeText(row)).toBe('대상 브랜치 검증 대기');
+    expect(host.textContent).toContain('이 PR을 제외하고');
+    expect(host.textContent).not.toMatch(
+      /없이도|자동으로 재검증|최대 대기|검증 중/
+    );
+  });
+
   test('leaves the 머지 button clickable on a waiting row', () => {
     const row = waitingRow();
 
@@ -1089,6 +1117,22 @@ describe('shared PR 대기 projection — base 실패 후속 대기 (UI-ty6k §4
       '머지',
       true
     ]);
+  });
+
+  test('keeps an unconfirmed follow-up click from opening the original PR issue', () => {
+    const host = document.createElement('div');
+    render(miniRow(waitingRow()), host);
+    const chip = host.querySelector('.worker-dep');
+    const click = new MouseEvent('click', { bubbles: true });
+    let opened = false;
+    host.addEventListener('click', () => {
+      opened = true;
+    });
+
+    chip?.dispatchEvent(click);
+
+    expect(chip?.tagName).toBe('SPAN');
+    expect(opened).toBe(false);
   });
 
   test('offers no session continuation on a waiting row', () => {
