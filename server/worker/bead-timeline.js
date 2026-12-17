@@ -84,6 +84,8 @@ const SUMMARY_MAX = 200;
 
 /**
  * @typedef {Object} TimelineEvent
+ * @property {string} [discord_url]
+ * @property {string} [session_id]
  * @property {string} event_id - `<kind>:<attempt_id|bead_id>:<seq>`.
  * @property {number} at - Epoch ms.
  * @property {string} bead_id
@@ -117,6 +119,8 @@ const SUMMARY_MAX = 200;
 
 /**
  * @typedef {Object} TimelineAppendInput
+ * @property {string} [discord_url]
+ * @property {string} [session_id]
  * @property {string} bead_id
  * @property {string} kind - Must be one of {@link TIMELINE_KINDS}.
  * @property {string} summary
@@ -183,6 +187,10 @@ function buildEvent(input, now) {
   };
   if (attempt_id.length > 0) {
     event.attempt_id = attempt_id;
+  }
+  if (kind === 'interactive_session' && input.discord_url && input.session_id) {
+    event.discord_url = input.discord_url;
+    event.session_id = input.session_id;
   }
   const detail = String(input?.detail ?? '').trim();
   if (detail.length > 0) {

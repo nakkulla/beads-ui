@@ -2161,6 +2161,21 @@ function discordLinkButton(url, label = '↗ Discord') {
   >`;
 }
 
+/** @param {any[]|undefined} views */
+export function sharedResolutionProgress(views) {
+  return (views || [])
+    .filter((view) => view.shared_resolution && isResolveWindow(view))
+    .map((view) => {
+      const { kind, current, beads, reason } = view.shared_resolution;
+      return html`<div class="worker-mini__reason-line">
+        저장소 ${kind === 'verify' ? '검증' : '배포'} 문제 해결 중 · 관련 이슈
+        ${beads.length}개 · ${view.related ? '대기 · ' : ''}현재 답할 대상
+        <bdi>${current}</bdi>
+        ${reason ? ' · ' + reason : ''}
+      </div>`;
+    });
+}
+
 /**
  * Resolve windows own individual slot-1 controls even before the first turn.
  *
@@ -5157,7 +5172,9 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}${item.merge_track ? mergeTrackTemplate(item.merge_track) : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${launchProgress(item.launch)}${cpuWaitProgress(
+          ${sharedResolutionProgress(
+            item.interactive_sessions
+          )}${launchProgress(item.launch)}${cpuWaitProgress(
             item.cpu_wait
           )}${resourceProgress(item.resource)}${exclusionProgress(
             item.deploy_card,
@@ -6126,9 +6143,9 @@ export function candidateCard(item, place_menu = null, options = {}) {
         : ''}
     </div>
     <div class="worker-card__title">${item.title}</div>
-    ${resourceProgress(item.resource)}${humanWaitProgress(
-      item.human_wait
-    )}${workflow
+    ${sharedResolutionProgress(item.interactive_sessions)}${resourceProgress(
+      item.resource
+    )}${humanWaitProgress(item.human_wait)}${workflow
       ? stepperTemplate(workflow, item.status, {
           onOpenDoc: options.onOpenDoc
         })

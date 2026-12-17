@@ -1,4 +1,8 @@
-import { isDiscordThread, isResolveWindow } from '../../protocol.js';
+import {
+  conversationRows,
+  isDiscordThread,
+  isResolveWindow
+} from '../../protocol.js';
 import { coerceTimestampMs } from '../../utils/relative-time.js';
 import { isWorkerIneligible } from '../../utils/worker-eligibility.js';
 
@@ -343,7 +347,12 @@ const DISCORD_RESOLUTION = '↗ Discord에서 대화를 이어간다';
  */
 export function conversationPayload(queue, bead_id, payload) {
   const windows = Object.values(queue.interactive_sessions || {}).filter(
-    (view) => view.bead_id === bead_id && isResolveWindow(view)
+    (view) =>
+      (conversationRows(view).includes(bead_id) ||
+        view.shared_resolution?.operations?.some(
+          (/** @type {string} */ id) => bead_id === 'repo-op:' + id
+        )) &&
+      isResolveWindow(view)
   );
   const window =
     windows.find((view) => !resolveConnection(view).ready) || windows[0];

@@ -715,7 +715,20 @@ export function createTmuxLauncher(deps = {}) {
       }
       threads_cache = new Map();
       threads_mtime = mtime;
-      const records = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const records = JSON.parse(
+        fs.readFileSync(file, 'utf8'),
+        (
+          key,
+          value,
+          /** @type {{source?:string}|undefined} */ context = undefined
+        ) =>
+          (key === 'guild_id' || key === 'thread_id') &&
+          typeof value === 'number' &&
+          !Number.isSafeInteger(value) &&
+          context?.source
+            ? context.source
+            : value
+      );
       if (records && typeof records === 'object' && !Array.isArray(records)) {
         for (const [session_id, record] of Object.entries(records)) {
           if (

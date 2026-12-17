@@ -16,6 +16,7 @@
  * that simply appears.
  */
 import { html } from 'lit-html';
+import { isDiscordThread } from '../../protocol.js';
 
 /**
  * How many lines the section shows before the first 더 보기, and how many each
@@ -30,6 +31,7 @@ export const WORKER_TIMELINE_PAGE = 10;
 /**
  * @typedef {Object} WorkerTimelineEvent
  * @property {string} event_id
+ * @property {string} [discord_url]
  * @property {number} [at]
  * @property {string} kind
  * @property {string} summary
@@ -92,7 +94,19 @@ export function workerTimelineTemplate(state, handlers = {}) {
                   >${eventTimeText(event.at)}</span
                 >`
               : ''}
-            <span class="detail-timeline__summary">${event.summary}</span>
+            <span class="detail-timeline__summary"
+              >${event.summary}
+              ${event.kind === 'interactive_session' &&
+              isDiscordThread(event.discord_url)
+                ? html`<a
+                    class="op-btn interactive-session-discord"
+                    href=${event.discord_url}
+                    target="_blank"
+                    rel="noopener"
+                    >Discord 기록 보기</a
+                  >`
+                : ''}
+            </span>
           </li>`
       )}
     </ol>

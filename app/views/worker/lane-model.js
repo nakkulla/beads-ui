@@ -23,6 +23,8 @@ import { normalizeStartupWait } from '../../../server/worker/startup-wait.js';
 import { priceUsage } from '../../../server/worker/usage-pricing.js';
 import {
   activeVerifyRepairHold,
+  conversationForRow,
+  conversationRows,
   isExternalWaitObservation
 } from '../../protocol.js';
 import { accountDisplayName } from '../../utils/account-display-name.js';
@@ -482,6 +484,8 @@ const DONE_KIND_LABELS = {
  * @property {number|null} settled_at
  * @property {number} launched_at
  * @property {string|null} discord_url
+ * @property {import('../../protocol.js').SharedResolution} [shared_resolution]
+ * @property {boolean} [related]
  * @property {import('../../protocol.js').DiscordConnection} [discord_state]
  * @property {boolean} [discord_pending] - The server's `discord_pending`
  * (UI-vviq): live, no thread yet, and the bridge beats. Absent reads as false.
@@ -3592,40 +3596,49 @@ export function buildLanes(workspaces, workspaces_state, options) {
     )) {
       landing_failure_beads.add(`${root_dir}\u0000${bead_id}`);
     }
-    for (const [key, record] of Object.entries(
+    for (const [key, source] of Object.entries(
       objectOf(workspace.interactive_sessions)
     )) {
-      const identity = `${root_dir}\u0000${record.bead_id}`;
-      const views = interactive_by_bead.get(identity) || [];
-      views.push({
-        key,
-        kind: record.kind,
-        provider: record.provider,
-        session_id: record.session_id,
-        mode: record.mode,
-        source: record.source,
-        fallback_reason: record.fallback_reason,
-        attempt_id: record.attempt_id,
-        tmux_session: record.tmux_session,
-        tmux_window: record.tmux_window,
-        state: record.state,
-        settled_at: record.settled_at,
-        settled_by: record.settled_by,
-        launched_at: record.launched_at,
-        discord_url: record.discord_url ?? null,
-        discord_state: record.discord_state,
-        discord_pending: record.discord_pending === true,
-        turn_state: record.turn_state ?? null,
-        turn_state_since: record.turn_state_since ?? null,
-        last_message: record.last_message ?? null,
-        ...(record.codex_limit_reason
-          ? { codex_limit_reason: record.codex_limit_reason }
-          : {}),
-        conversation: record.conversation ?? null,
-        startup_wait: normalizeStartupWait(record.startup_wait),
-        closing: record.state === 'exiting' || record.settled_at != null
-      });
-      interactive_by_bead.set(identity, views);
+      for (const row of conversationRows(source)) {
+        const record = conversationForRow(source, row);
+        const identity = `${root_dir}\u0000${row}`;
+        const views = interactive_by_bead.get(identity) || [];
+        views.push({
+          key,
+          ...(record.shared_resolution
+            ? {
+                shared_resolution: record.shared_resolution,
+                related: record.related === true
+              }
+            : {}),
+          kind: record.kind,
+          provider: record.provider,
+          session_id: record.session_id,
+          mode: record.mode,
+          source: record.source,
+          fallback_reason: record.fallback_reason,
+          attempt_id: record.attempt_id,
+          tmux_session: record.tmux_session,
+          tmux_window: record.tmux_window,
+          state: record.state,
+          settled_at: record.settled_at,
+          settled_by: record.settled_by,
+          launched_at: record.launched_at,
+          discord_url: record.discord_url ?? null,
+          discord_state: record.discord_state,
+          discord_pending: record.discord_pending === true,
+          turn_state: record.turn_state ?? null,
+          turn_state_since: record.turn_state_since ?? null,
+          last_message: record.last_message ?? null,
+          ...(record.codex_limit_reason
+            ? { codex_limit_reason: record.codex_limit_reason }
+            : {}),
+          conversation: record.conversation ?? null,
+          startup_wait: normalizeStartupWait(record.startup_wait),
+          closing: record.state === 'exiting' || record.settled_at != null
+        });
+        interactive_by_bead.set(identity, views);
+      }
     }
     // The repo's own unit prices (preset-compare §1.3). Config, not code, owns
     // them, so two repos may price the same model differently.

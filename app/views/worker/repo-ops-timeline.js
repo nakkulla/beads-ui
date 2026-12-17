@@ -31,6 +31,7 @@ import {
   formatElapsed,
   interactiveSessionBadgesTemplate,
   interactiveSessionDiscordTemplate,
+  sharedResolutionProgress,
   shortSha
 } from './lanes.js';
 // One template for the log path, shared with the Worker row's completion card
@@ -707,6 +708,7 @@ function operationEventTemplate(event, repo_ops, repo = '') {
             >`
           : ''}
       </div>
+      ${sharedResolutionProgress(operation.resolve?.interactive_sessions)}
       ${subjects.length > 0
         ? html`<ul class="worker-ev__subjects worker-ev__meta" role="list">
             ${subjects.map(

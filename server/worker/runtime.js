@@ -77,7 +77,7 @@ import { createUsageStore } from './usage-store.js';
  * @property {ReturnType<typeof createRunnableCache>} runnableCache
  * @property {ReturnType<typeof createReviseParkedStore>} reviseParked
  * @property {ReturnType<typeof createDirectionInquiry>} directionInquiry
- * @property {ReturnType<typeof createResolveSession>} resolveSession
+ * @property {Pick<ReturnType<typeof createResolveSession>, 'resolve'|'resolveRepoOperation'>} resolveSession
  * @property {ReturnType<typeof createFailureConversationLauncher>} failureConversation
  * @property {ReturnType<typeof createTmuxLauncher>} interactiveLauncher
  * @property {ReturnType<typeof createSessionLog>} sessionLog
@@ -289,7 +289,11 @@ export function createWorkerRuntime() {
   // the reply on their own socket IS the report.
   const resolveSession = createResolveSession({
     getConfig,
+    registeredRoots: () =>
+      getAvailableWorkspaces().map((workspace) => path.resolve(workspace.path)),
     store: {
+      saveResolution: queueStore.saveResolution,
+      recordResolutionThreads: queueStore.recordResolutionThreads,
       snapshot: (ws) => queueStore.snapshot(ws),
       recordTimelineEvent: (ws, input) =>
         queueStore.recordTimelineEvent(ws, input),

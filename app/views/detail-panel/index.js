@@ -1,5 +1,6 @@
 import { html, render } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
+import { conversationForRow, conversationRows } from '../../protocol.js';
 import {
   isImplementationAttempt,
   latestImplementationAttempts
@@ -38,7 +39,9 @@ import {
   externalJobNotesTemplate,
   externalWaitFeedbackTemplate,
   formatElapsed,
+  interactiveSessionDiscordTemplate,
   placeMenuList,
+  sharedResolutionProgress,
   waitReasonLines
 } from '../worker/lanes.js';
 import {
@@ -2548,12 +2551,26 @@ export function createDetailPanel(mount_element, options) {
    * @returns {Array<Record<string, any>>}
    */
   function currentConversations() {
-    const records = queueStore?.get()?.interactive_sessions ?? {};
+    const root_dir = options.getWorkspacePath?.() || '';
+    const workspace = (pipelineStore?.get() || []).find(
+      (/** @type {any} */ entry) => entry.root_dir === root_dir
+    );
+    const queue = queueStore?.get();
+    const records =
+      (queue?.root_dir && queue.root_dir !== root_dir
+        ? null
+        : queue?.interactive_sessions) ??
+      workspace?.interactive_sessions ??
+      {};
     return Object.values(records)
-      .filter((record) => record?.bead_id === current_id)
+      .filter((record) => conversationRows(record).includes(current_id))
+      .map((record) => conversationForRow(record, current_id || ''))
       .map((record) => ({
         kind: record.kind,
         state: record.state,
+        shared_resolution: record.shared_resolution,
+        related: record.related,
+        discord_state: record.discord_state,
         discord_url: record.discord_url ?? null,
         discord_pending: record.discord_pending === true,
         closing:
@@ -2562,6 +2579,19 @@ export function createDetailPanel(mount_element, options) {
         tmux_session: record.tmux_session,
         tmux_window: record.tmux_window
       }));
+  }
+
+  function sharedConversationsTemplate() {
+    const views = /** @type {any[]} */ (
+      currentConversations().filter((record) => record.shared_resolution)
+    );
+    return views.length
+      ? html`<section>
+          ${interactiveSessionDiscordTemplate(views)}${sharedResolutionProgress(
+            views
+          )}
+        </section>`
+      : '';
   }
 
   /** @type {Set<string>} */
@@ -3824,6 +3854,7 @@ export function createDetailPanel(mount_element, options) {
                 세션 이력 더 보기
               </button>`
             : ''}
+          ${sharedConversationsTemplate()}
           ${workerTimelineTemplate(
             { events: worker_timeline, shown: worker_timeline_shown },
             { onMore: revealMoreWorkerTimeline }
