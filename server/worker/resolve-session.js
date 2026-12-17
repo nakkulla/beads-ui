@@ -1840,9 +1840,6 @@ export function createResolveSession(deps) {
     if (!roots || roots.includes(root)) {
       return root;
     }
-    if (!roots.includes(workspace)) {
-      return workspace;
-    }
     return (
       roots.find((candidate) => resolutionRoot(candidate) === root) || workspace
     );
@@ -2119,11 +2116,21 @@ export function createResolveSession(deps) {
     if (!registered) {
       group.pending.push(requested);
     }
-    const legacy = Object.values(latest.interactive_sessions).find((record) => {
+    const windows = Object.values(latest.interactive_sessions);
+    const other_owner = windows.some(
+      (record) =>
+        record.kind !== 'resolve' &&
+        record.bead_id === row &&
+        record.settled_at === null
+    );
+    const legacy = windows.find((record) => {
+      if (record.kind !== 'resolve') {
+        return false;
+      }
       if (record.bead_id === row && record.settled_at === null) {
         return true;
       }
-      if (record.kind !== 'resolve' || record.shared_kind) {
+      if (record.shared_kind) {
         return false;
       }
       const key = record.bead_id;
@@ -2147,6 +2154,7 @@ export function createResolveSession(deps) {
     if (
       existing ||
       legacy ||
+      other_owner ||
       Object.values(latest.repo_resolutions).some(
         (other) => other.kind !== item.kind && other.active?.item.row === row
       ) ||

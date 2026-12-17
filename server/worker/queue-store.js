@@ -6828,7 +6828,7 @@ export function nextExplicitManualRun(queue) {
  * @param {RepoOperation} prior
  * @param {RepoOperation} success
  */
-function validSubjectDelivery(prior, success) {
+export function validSubjectDelivery(prior, success) {
   return (
     prior.kind === 'deploy' &&
     prior.source !== 'manual' &&
@@ -6837,10 +6837,12 @@ function validSubjectDelivery(prior, success) {
     !prior.execution_hold &&
     !prior.dismissed &&
     !prior.deploy_exclusion &&
+    !prior.cancel_request &&
     !!prior.target_sha &&
     prior.subjects.length > 1 &&
     success.kind === 'deploy' &&
     success.state === 'succeeded' &&
+    !success.cancel_request &&
     !!success.target_sha &&
     success.repo_id === prior.repo_id &&
     success.target_base === prior.target_base &&
@@ -6876,6 +6878,7 @@ export function deployCoversRow(queue, operation_id, bead_id) {
     return (
       !!success &&
       validSubjectDelivery(operation, success) &&
+      !operation.pr_skips?.[bead_id] &&
       success.attempt_id === partial.attempt_id &&
       success.target_sha === partial.target_sha &&
       operation.subjects.some(
@@ -11493,9 +11496,9 @@ export function createQueueStore(options = {}) {
      * @param {string} workspace
      * @param {string} operation_id
      * @param {string} success_id
-     * @param {string[]} ids - Subjects whose target and merge were proven contained under the repo lock.
+     * @param {RepoOperation['subjects']} included - Exact merges proven contained under the repo lock.
      */
-    recordSubjectCoverage(workspace, operation_id, success_id, ids) {
+    recordSubjectCoverage(workspace, operation_id, success_id, included) {
       return applyUnconditional(workspace, (next) => {
         const prior = next.repo_operations[operation_id];
         const success = next.repo_operations[success_id];
@@ -11509,7 +11512,14 @@ export function createQueueStore(options = {}) {
         }
         let changed = false;
         for (const { bead_id, merged_sha } of prior.subjects) {
-          if (!ids.includes(bead_id) || prior.subject_coverage?.[bead_id]) {
+          if (
+            prior.subject_coverage?.[bead_id] ||
+            prior.pr_skips?.[bead_id] ||
+            !included.some(
+              (subject) =>
+                subject.bead_id === bead_id && subject.merged_sha === merged_sha
+            )
+          ) {
             continue;
           }
           prior.subject_coverage = {

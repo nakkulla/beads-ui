@@ -44,7 +44,8 @@ import { describePrVerification } from './pr-verification-display.js';
 import {
   activeFollowupRecheck,
   nextExplicitManualRun,
-  normalizeDeployRestart
+  normalizeDeployRestart,
+  validSubjectDelivery
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { lastAttemptOutput } from './repo-operation-log.js';
@@ -959,8 +960,8 @@ export function createRepoOperationCoordinator(deps) {
 
   /**
    * What a later success must contain to cover a failed deploy record: the
-   * target it bound, or — when it died before binding one — every subject
-   * commit it was created to deploy.
+   * target and all coalesced commits. A pre-bind failure has only the
+   * commits it was created to deploy.
    *
    * `effective_base_sha` is deliberately NOT a fallback. On a verify record or
    * a deploy record written before UI-ymcx it names the commit deployed BEFORE
@@ -973,9 +974,6 @@ export function createRepoOperationCoordinator(deps) {
    * @returns {string[]} Refs that must all be contained, empty when unprovable.
    */
   function coverageRefsOf(operation) {
-    if (typeof operation.target_sha === 'string' && operation.target_sha) {
-      return [operation.target_sha];
-    }
     /** @type {any[]} */
     const subjects = Array.isArray(operation.subjects)
       ? operation.subjects
@@ -986,6 +984,13 @@ export function createRepoOperationCoordinator(deps) {
       .filter(
         (merged_sha) => typeof merged_sha === 'string' && merged_sha.length > 0
       );
+    if (typeof operation.target_sha === 'string' && operation.target_sha) {
+      return subjects.length > 1
+        ? merged.length === subjects.length
+          ? [...new Set([operation.target_sha, ...merged])]
+          : []
+        : [operation.target_sha];
+    }
     return merged.length > 0 && merged.length === subjects.length ? merged : [];
   }
 
@@ -1193,25 +1198,13 @@ export function createRepoOperationCoordinator(deps) {
             continue;
           }
           if (
-            settled.manual_request &&
-            failed.source !== 'manual' &&
-            failed.subjects.length > 1 &&
-            failed.target_sha
-          ) {
-            const included = await coveredSubjects(failed, settled);
-            if (included.length !== failed.subjects.length) {
-              if (included.length) {
-                deps.store.recordSubjectCoverage(
-                  workspace,
-                  failed_id,
-                  operation_id,
-                  included
-                );
-              }
-              continue;
-            }
-          } else if (
-            !(await coversEvery(coverageRefsOf(failed), settled.target_sha))
+            !(await coversFailedDeploy(
+              workspace,
+              failed_id,
+              failed,
+              operation_id,
+              settled
+            ))
           ) {
             continue;
           }
@@ -1229,10 +1222,6 @@ export function createRepoOperationCoordinator(deps) {
       if (settled.superseded_by || settled.manual_request) {
         return;
       }
-      const refs = coverageRefsOf(settled);
-      if (refs.length === 0) {
-        return;
-      }
       for (const [succeeded_id, succeeded] of Object.entries(
         queue.repo_operations
       )) {
@@ -1247,24 +1236,14 @@ export function createRepoOperationCoordinator(deps) {
           continue;
         }
         if (
-          succeeded.manual_request &&
-          settled.source !== 'manual' &&
-          settled.subjects.length > 1 &&
-          settled.target_sha
+          !(await coversFailedDeploy(
+            workspace,
+            operation_id,
+            settled,
+            succeeded_id,
+            succeeded
+          ))
         ) {
-          const included = await coveredSubjects(settled, succeeded);
-          if (included.length !== settled.subjects.length) {
-            if (included.length) {
-              deps.store.recordSubjectCoverage(
-                workspace,
-                operation_id,
-                succeeded_id,
-                included
-              );
-            }
-            continue;
-          }
-        } else if (!(await coversEvery(refs, succeeded.target_sha))) {
           continue;
         }
         try {
@@ -6725,18 +6704,76 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
-   * @param {import('./queue-store.js').RepoOperation} operation
+   * A terminal failure can release individual PRs without retiring the
+   * delivery. An outstanding request still needs the full proof below.
+   *
+   * @param {string} workspace
+   * @param {string} failed_id
+   * @param {import('./queue-store.js').RepoOperation} failed
+   * @param {string} success_id
    * @param {import('./queue-store.js').RepoOperation} success
    */
-  async function coveredSubjects(operation, success) {
-    /** @type {string[]} */
+  async function coversFailedDeploy(
+    workspace,
+    failed_id,
+    failed,
+    success_id,
+    success
+  ) {
+    const target = success.target_sha;
+    if (!target) {
+      return false;
+    }
+    if (
+      !success.manual_request ||
+      failed.source === 'manual' ||
+      failed.subjects.length < 2 ||
+      !failed.target_sha
+    ) {
+      return coversEvery(coverageRefsOf(failed), target);
+    }
+    if (
+      failed.repo_id !== deps.repo ||
+      !validSubjectDelivery(failed, success)
+    ) {
+      return false;
+    }
+    /** @type {import('./queue-store.js').RepoOperation['subjects']} */
     const included = [];
-    for (const subject of operation.subjects) {
-      if (await deliveredBy({ ...operation, subjects: [subject] }, success)) {
-        included.push(subject.bead_id);
+    for (const subject of failed.subjects) {
+      if (
+        !failed.pr_skips?.[subject.bead_id] &&
+        (await containsCommit(subject.merged_sha, target))
+      ) {
+        included.push(subject);
       }
     }
-    return included;
+    if (
+      included.length === failed.subjects.length &&
+      (await containsCommit(failed.target_sha, target))
+    ) {
+      return true;
+    }
+    if (included.length) {
+      deps.store.recordSubjectCoverage(
+        workspace,
+        failed_id,
+        success_id,
+        included
+      );
+    }
+    return false;
+  }
+
+  /**
+   * @param {string} ref
+   * @param {string} target_sha
+   */
+  async function containsCommit(ref, target_sha) {
+    return (
+      /^[a-f0-9]{40}$/.test(ref) &&
+      (ref === target_sha || (await isCoveredByDescendant(ref, target_sha)))
+    );
   }
 
   /**
@@ -6787,10 +6824,7 @@ export function createRepoOperationCoordinator(deps) {
       ...operation.subjects.map((entry) => entry.merged_sha)
     ]);
     for (const ref of refs) {
-      if (
-        !/^[a-f0-9]{40}$/.test(ref) ||
-        (ref !== target_sha && !(await isCoveredByDescendant(ref, target_sha)))
-      ) {
+      if (!(await containsCommit(ref, target_sha))) {
         return false;
       }
     }

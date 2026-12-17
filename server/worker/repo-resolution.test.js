@@ -5,7 +5,9 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { hubReply } from '../../test/session-hub.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { readLastAssistantMessage } from './interactive-progress.js';
+import { createLockManager } from './locks.js';
 import { createQueueStore } from './queue-store.js';
+import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
 import {
   createFailureConversationLauncher,
   createResolveSession,
@@ -91,18 +93,22 @@ function seed() {
 /**
  * @param {'claude'|'codex'|'agy'} [runner]
  * @param {string} [refusal]
+ * @param {string} [registered]
  */
-function fixture(runner = 'claude', refusal = '') {
+function fixture(runner = 'claude', refusal = '', registered) {
   const timeline = createBeadTimeline({ workspace_root: home });
   const store = createQueueStore({ timeline });
   /** @type {string[][]} */
   const calls = [];
+  /** @type {string[][]} */
+  const finds = [];
   const getConfig = () => ({
     worker_direction_inquiry: { enabled: true },
     worker_result_record: false
   });
   const session = createResolveSession({
     store,
+    ...(registered ? { registeredRoots: () => [registered] } : {}),
     getConfig,
     bd: { readIssue: async () => null },
     currentRunner: () => runner,
@@ -126,6 +132,7 @@ function fixture(runner = 'claude', refusal = '') {
     }),
     runSessionHub: async (args) => {
       if (args[0] === 'find') {
+        finds.push(args);
         return hubReply({ found: false });
       }
       if (args[0] === 'alive') {
@@ -169,7 +176,17 @@ function fixture(runner = 'claude', refusal = '') {
         repoOperationFailureContext(queue(), operation_id)
       )
     });
-  return { fail, click, store, calls, queue, automatic, timeline, session };
+  return {
+    fail,
+    click,
+    store,
+    calls,
+    finds,
+    queue,
+    automatic,
+    timeline,
+    session
+  };
 }
 
 test('동시 실패와 클릭을 한 개설로 모은다', async () => {
@@ -191,6 +208,90 @@ test('동시 실패와 클릭을 한 개설로 모은다', async () => {
   expect(
     f.calls.every((args) => args[args.indexOf('--cwd') + 1] === home)
   ).toBe(true);
+});
+
+test('등록 경로 자체가 별칭이어도 실경로와 다른 별칭의 예약을 한 큐에 모은다', async () => {
+  seed();
+  const registered = path.join(home, 'registered');
+  const alias = path.join(home, 'alias');
+  for (const root of [registered, alias]) {
+    fs.symlinkSync(home, root);
+    fs.mkdirSync(path.dirname(queueFilePath(root)), { recursive: true });
+    fs.copyFileSync(queueFilePath(home), queueFilePath(root));
+  }
+  const f = fixture('claude', '', registered);
+
+  await Promise.all([
+    f.fail('UI-1'),
+    f.click('manual', alias),
+    f.click('manual', registered)
+  ]);
+
+  expect(f.calls).toHaveLength(1);
+  expect(
+    f.store.snapshot(registered).repo_resolutions.deploy?.pending
+  ).toHaveLength(1);
+  expect(f.store.snapshot(home).repo_resolutions).toEqual({});
+  expect(f.store.snapshot(alias).repo_resolutions).toEqual({});
+});
+
+test('해제한 배포가 남아 있어도 현재 복구할 작업 한 건을 찾는다', async () => {
+  seed();
+  const file = queueFilePath(home);
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete data.cleanup_failed['UI-4'];
+  const other = data.repo_operations.other;
+  other.recovery = {
+    classification: 'service',
+    disposition: 'wait',
+    reason: null,
+    code_defect: false,
+    prover: null,
+    handoff: null
+  };
+  data.repo_operations.dismissed = {
+    ...other,
+    attempt_id: 'old',
+    dismissed: { at: 10, by: 'user' }
+  };
+  fs.writeFileSync(file, JSON.stringify(data));
+  const f = fixture();
+
+  await f.fail('UI-4');
+
+  expect(f.queue().repo_resolutions.deploy?.active?.item.operation_id).toBe(
+    'other'
+  );
+});
+
+test('같은 행의 문의 창을 해소 창으로 찾거나 덮어쓰지 않는다', async () => {
+  seed();
+  const f = fixture();
+  f.store.recordInteractiveSession(home, {
+    bead_id: 'UI-1',
+    kind: 'inquiry',
+    provider: 'claude',
+    pane_id: '%20',
+    tmux_session: 'test',
+    tmux_window: 'inquiry',
+    launched_at: 1,
+    state: 'live'
+  });
+
+  const result = await f.session.resolve({
+    workspace: home,
+    bead_id: 'UI-1',
+    failure:
+      /** @type {import('./resolve-session.js').ResolveFailureContext} */ (
+        resolveFailureContext(f.queue(), 'UI-1', null, home)
+      )
+  });
+
+  expect(f.finds).toHaveLength(0);
+  expect(f.calls).toHaveLength(0);
+  expect(result.launched).toBe(false);
+  expect(f.queue().interactive_sessions['UI-1:inquiry'].pane_id).toBe('%20');
+  expect(f.queue().repo_resolutions.deploy?.pending).toHaveLength(1);
 });
 
 test('답 대기 중 추가된 실패를 다음 진단에서 읽는다', async () => {
@@ -376,51 +477,103 @@ test('개설 전후와 인계 도중 재시작해도 창과 실행을 중복하�
   expect(restarted.calls).toHaveLength(0);
 });
 
-test('세 이슈의 배포 대화를 공유하고 포함된 둘만 정리한다', async () => {
-  seed();
-  const f = fixture();
-  await f.fail('UI-1');
-  await f.fail('UI-3');
-  const file = queueFilePath(home);
-  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-  data.repo_operations.success = {
-    ...operation('success', ['manual']),
-    state: 'succeeded',
-    exit_code: 0,
-    target_sha: 'e'.repeat(40),
-    failure: null,
-    manual_request: 'manual-later',
-    deploy_order: 10,
-    started_at: 20,
-    finished_at: 30
-  };
-  data.pr_wait = ['UI-1', 'UI-2', 'UI-3'].map((bead_id, i) => ({
-    bead_id,
-    merge_sha: String(i + 1).repeat(40),
-    added_at: 1
-  }));
-  fs.writeFileSync(file, JSON.stringify(data));
-  const next = fixture();
-  next.store.recordSubjectCoverage(home, 'delivery', 'success', [
-    'UI-1',
-    'UI-2'
-  ]);
+test.each(['failure-first', 'success-first'])(
+  '세 이슈의 배포 대화를 공유하고 포함된 둘만 정리한다 (%s)',
+  async (order) => {
+    seed();
+    const f = fixture();
+    await f.fail('UI-1');
+    await f.fail('UI-3');
+    const file = queueFilePath(home);
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    data.manual_deploy_requests = [
+      {
+        repo_id: home,
+        request_id: 'later',
+        operation_id: 'manual-later',
+        placement: 'normal',
+        order: 9,
+        requested_at: 15,
+        execution_id: 'success'
+      }
+    ];
+    if (order === 'success-first') {
+      Object.assign(data.repo_operations.delivery, {
+        state: 'running',
+        started_at: 1,
+        failure: null
+      });
+    }
+    data.repo_operations.success = {
+      ...operation('success', ['manual']),
+      state: 'succeeded',
+      exit_code: 0,
+      target_sha: 'e'.repeat(40),
+      failure: null,
+      manual_request: 'manual-later',
+      deploy_order: 10,
+      started_at: 20,
+      finished_at: 30
+    };
+    data.pr_wait = ['UI-1', 'UI-2', 'UI-3'].map((bead_id, i) => ({
+      bead_id,
+      merge_sha: String(i + 1).repeat(40),
+      added_at: 1
+    }));
+    fs.writeFileSync(file, JSON.stringify(data));
+    const next = fixture();
+    const coordinator = createRepoOperationCoordinator({
+      workspace: home,
+      repo: home,
+      store: next.store,
+      locks: createLockManager(),
+      policySupported: () => false,
+      gitRun: async (args) => ({
+        code:
+          args[0] === 'merge-base' &&
+          args[1] === '--is-ancestor' &&
+          ['1'.repeat(40), '2'.repeat(40)].includes(args[2]) &&
+          args[3] === 'e'.repeat(40)
+            ? 0
+            : 1,
+        stdout: '',
+        stderr: ''
+      }),
+      runner: /** @type {any} */ ({
+        readLaunchMarker: () => null,
+        readMarker: () => ({
+          exit_code: 1,
+          signal: null,
+          started_at: 1,
+          finished_at: 10
+        })
+      }),
+      transition: /** @type {any} */ ({ reclaim: () => {} })
+    });
 
-  const claims = ['UI-1', 'UI-2', 'UI-3', 'UI-2'].map(
-    (id) => next.store.claimCoverageResume(home, 'delivery', id).ok
-  );
+    await coordinator.reconcile(home);
+    await coordinator.reconcile(home);
 
-  expect(f.calls).toHaveLength(1);
-  expect(claims).toEqual([true, true, false, false]);
-  expect(next.queue().cleanup_failed['UI-3']).toBeTruthy();
-  expect(next.queue().repo_operations.delivery.state).toBe('failed');
-  expect(
-    next.store.resolveOpening(
-      home,
-      String(next.queue().interactive_sessions['UI-1:resolve'].session_id)
-    )
-  ).toBeNull();
-});
+    const claims = ['UI-1', 'UI-2', 'UI-3', 'UI-2'].map(
+      (id) => next.store.claimCoverageResume(home, 'delivery', id).ok
+    );
+
+    expect(f.calls).toHaveLength(1);
+    expect(claims).toEqual([true, true, false, false]);
+    expect(next.queue().cleanup_failed['UI-3']).toBeTruthy();
+    expect(next.queue().repo_operations.delivery.state).toBe('failed');
+    expect(next.queue().repo_operations.delivery.superseded_by).toBeNull();
+    expect(
+      Object.keys(next.queue().repo_operations.delivery.subject_coverage || {})
+    ).toEqual(['UI-1', 'UI-2']);
+    expect(
+      next.store.resolveOpening(
+        home,
+        String(next.queue().interactive_sessions['UI-1:resolve'].session_id)
+      )
+    ).toBeNull();
+  }
+);
 
 test('닫힌 이슈 한 건과 늦은 Discord 연결을 창과 분리해서 기록한다', async () => {
   seed();
@@ -452,8 +605,15 @@ test('닫힌 이슈 한 건과 늦은 Discord 연결을 창과 분리해서 기�
 
   expect(f.queue().interactive_sessions['UI-1:resolve'].settled_at).toBeNull();
   for (const id of ['UI-2', 'UI-3', 'UI-4']) {
-    expect(
-      f.timeline.readTimeline(id).filter((event) => event.discord_url)
-    ).toHaveLength(1);
+    const events = f.timeline
+      .readTimeline(id)
+      .filter((event) => event.discord_url);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      incident: id === 'UI-4' ? 'other' : 'delivery',
+      session_id: session,
+      discord_url: 'https://discord.com/channels/1/2',
+      at: expect.any(Number)
+    });
   }
 });

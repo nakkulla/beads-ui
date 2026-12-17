@@ -197,6 +197,7 @@ export function resolutionItem(queue, repo, row, stage, early_id = null) {
         op.recovery &&
         op.state === 'failed' &&
         !op.superseded_by &&
+        !op.dismissed &&
         !op.recovery.handoff?.handoff_bead_id &&
         op.subjects.some((subject) => subject.bead_id === row)
     );
