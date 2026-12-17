@@ -236,17 +236,6 @@ a {
   }
 }
 
-[data-first-read]
-  :is(
-    .worker-pane__empty,
-    .worker-rungrid__empty,
-    .worker-wait__hint,
-    .mon2-sec__empty
-  ),
-[data-first-read]:has(.channel-feedback) .adr-loading {
-  display: none;
-}
-
 /* Project-visibility management: button + checkbox popover (spec §6) */
 .workspace-picker__manage {
   position: relative;
@@ -5996,6 +5985,17 @@ summary.repo-ops-log-viewer__attempt-head {
   .is-dragging .worker-wait__lane--empty > .worker-wait__hint {
     display: none;
   }
+}
+
+[data-first-read]
+  :is(
+    .worker-pane__empty,
+    .worker-rungrid__empty,
+    .worker-wait__hint,
+    .mon2-sec__empty
+  ),
+[data-first-read]:has(.channel-feedback) .adr-loading {
+  display: none;
 }
 
 .worker-lane__badge {

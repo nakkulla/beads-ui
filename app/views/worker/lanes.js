@@ -5131,10 +5131,9 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}${item.merge_track ? mergeTrackTemplate(item.merge_track) : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${launchProgress(item.launch)}
-          ${cpuWaitProgress(item.cpu_wait)}${resourceProgress(
-            item.resource
-          )}${exclusionProgress(
+          ${launchProgress(item.launch)}${cpuWaitProgress(
+            item.cpu_wait
+          )}${resourceProgress(item.resource)}${exclusionProgress(
             item.deploy_card,
             merging?.deploy_detail,
             item.deploy_actions

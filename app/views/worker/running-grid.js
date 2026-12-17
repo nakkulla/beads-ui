@@ -2409,8 +2409,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${launchProgress(tile.launch)}
-    ${tile.continuation_label
+    ${launchProgress(tile.launch)}${tile.continuation_label
       ? html`<div class="ui-notice">${tile.continuation_label}</div>`
       : ''}${tile.verify_failure
       ? html`<div class="ui-notice">
