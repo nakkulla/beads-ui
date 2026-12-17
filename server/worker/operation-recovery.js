@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
+import { parsePrNumber } from '../workflow-enrich.js';
 import { ENV_ERROR_PATTERNS, SCRIPT_FAILURE_LINE_RE } from './failure-class.js';
-import { scriptIdentity } from './resolution-ladder.js';
+import {
+  scriptIdentity,
+  scriptRetryConsumptionKey
+} from './resolution-ladder.js';
+import { workRecoveryClassification } from './work-recovery-policy.js';
 
 const OWNERSHIP_FAILURES = new Set([
   'repo_ops_worktree_unowned',
@@ -119,6 +124,167 @@ export function classifyOperationRecovery({
           .digest('hex')
       : null
   };
+}
+
+/**
+ * Whether a failed verify is the one a red-base wait may start from (UI-ty6k
+ * §4.1 1단계, contract entry `verify_failure_after_same_candidate_retry`): the
+ * workspace's own `script_failed`, with the same-candidate retry actually
+ * spent. Read from the raw record — a legacy record with no retry state proves
+ * nothing about a re-run. A foreign target's failure stays a plain hold
+ * (§4.4), which is what the `repo_id` check enforces.
+ *
+ * @param {any} operation
+ * @param {string} repo_id - The workspace's own repo id.
+ * @returns {boolean}
+ */
+export function retriedScriptFailureIn(operation, repo_id) {
+  return (
+    !!operation &&
+    operation.kind === 'verify' &&
+    operation.state === 'failed' &&
+    operation.repo_id === repo_id &&
+    operation.failure?.code === 'script_failed' &&
+    operation.retry?.outcome === 'consumed' &&
+    !operation.retry.blocked_reason
+  );
+}
+
+/**
+ * Omit the candidate SHA only for grouping failures, never for verifying the
+ * original handoff key or identifying a run.
+ *
+ * @param {any} op
+ * @param {string} repo
+ */
+export function confirmedFailureKey(op, repo) {
+  if (
+    !retriedScriptFailureIn(op, repo) ||
+    op.source !== 'automatic' ||
+    op.verify_stage !== 'pre_merge' ||
+    op.retry_of ||
+    op.execution_hold ||
+    op.cancel_request ||
+    op.dismissed ||
+    op.recovery?.outcome_uncertain ||
+    op.failure.interrupted ||
+    op.failure.evidence_confirmed !== true ||
+    !/^[a-f0-9]{64}$/.test(op.failure.fingerprint) ||
+    !op.retry.consumed_key ||
+    op.retry.first_failure?.code !== 'script_failed' ||
+    op.retry.first_failure.evidence_confirmed !== true ||
+    op.retry.first_failure.interrupted ||
+    op.retry.first_failure.fingerprint !== op.failure.fingerprint ||
+    op.retry.first_fingerprint !== op.failure.fingerprint ||
+    !Number.isFinite(op.started_at) ||
+    !Number.isFinite(op.finished_at) ||
+    !Number.isInteger(op.exit_code) ||
+    op.exit_code === 0 ||
+    op.signal ||
+    !op.target_base ||
+    !op.script_path ||
+    op.script_object_type !== 'blob' ||
+    op.script_mode !== '100755' ||
+    !/^[0-9a-f]{40}$/.test(op.script_blob_sha) ||
+    !/^[0-9a-f]{40}$/.test(op.effective_base_sha) ||
+    !/^[0-9a-f]{40}$/.test(op.target_tree) ||
+    op.verify_head_sha !== op.target_sha
+  ) {
+    return null;
+  }
+  return JSON.stringify([
+    repo,
+    op.target_base,
+    op.effective_base_sha,
+    op.script_path,
+    op.script_blob_sha,
+    op.script_mode,
+    op.failure.code,
+    op.failure.fingerprint
+  ]);
+}
+
+/**
+ * Check the actual retry and PR binding before sharing a repair. The base
+ * diagnostic may be terminal before its recovery classification is saved.
+ *
+ * @param {import('./queue-store.js').RepoOperation} op
+ * @param {string} repo
+ * @param {string} [key]
+ */
+function repairGroup(op, repo, key) {
+  const group = confirmedFailureKey(op, repo);
+  if (!group || op.superseded_by || op.recovery?.policy_supported === false) {
+    return null;
+  }
+  const retry = scriptRetryConsumptionKey(op);
+  if (
+    !retry ||
+    !retry.every((part, i) => part === op.retry?.consumed_key?.[i])
+  ) {
+    return null;
+  }
+  const result = classifyOperationRecovery({
+    operation: op,
+    policy_supported: true,
+    classify: workRecoveryClassification
+  });
+  if (!result?.code_defect) {
+    return null;
+  }
+  if (op.target === 'base_only') {
+    return !key && op.target_sha === op.effective_base_sha ? group : null;
+  }
+  const subject = op.subjects[0];
+  const binding = op.pr_verifications?.[subject.bead_id];
+  return op.recovery?.code_defect &&
+    op.recovery.disposition === 'repair' &&
+    result.handoff_key === key &&
+    binding &&
+    binding.pr_number === parsePrNumber(binding.pr_url) &&
+    binding.head_sha === op.target_sha &&
+    subject.merged_sha === op.target_sha
+    ? group
+    : null;
+}
+
+/**
+ * Keep the per-operation key for creation and retry. A failed base check can
+ * additionally identify a prior reservation made before that check ran.
+ *
+ * @param {Record<string, import('./queue-store.js').RepoOperation>} operations
+ * @param {import('./queue-store.js').RepoOperation} operation
+ * @param {string} key
+ */
+export function matchingRepairHandoffs(operations, operation, key) {
+  const rows = Object.values(operations);
+  const repo = operation.repo_id;
+  const group = repairGroup(operation, repo, key);
+  const reproduced =
+    group &&
+    rows.some(
+      (base) => base.target === 'base_only' && repairGroup(base, repo) === group
+    );
+  /** @type {import('./queue-store.js').RepairHandoff[]} */
+  const exact = [];
+  /** @type {import('./queue-store.js').RepairHandoff[]} */
+  const shared = [];
+  for (const other of rows) {
+    const handoff = other.recovery?.handoff;
+    if (!handoff) {
+      continue;
+    }
+    if (handoff.key === key) {
+      exact.push(handoff);
+    } else if (
+      reproduced &&
+      handoff.state !== 'reused' &&
+      repairGroup(other, repo, handoff.key) === group
+    ) {
+      shared.push(handoff);
+    }
+  }
+  return [...exact, ...shared];
 }
 
 /**

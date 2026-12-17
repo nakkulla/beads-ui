@@ -6321,8 +6321,9 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
 
   /**
    * @param {(snapshot:any,issues:Record<string,any>) => void} [change]
+   * @param {boolean} [shared]
    */
-  async function sameFailureWaits(change) {
+  async function sameFailureWaits(change, shared = false) {
     const first = registeredFailure(
       'UI-first',
       NEW_HEAD,
@@ -6337,6 +6338,13 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
       'verify-one',
       'UI-copy'
     );
+    if (shared) {
+      Object.assign(second.operation.recovery.handoff, {
+        handoff_bead_id: first.issue.id,
+        state: 'reused',
+        placement: first.operation.recovery.handoff.placement
+      });
+    }
     const h = waitHarness({
       operations: {
         'verify-one': second.operation,
@@ -6383,7 +6391,9 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
       ...snapshot.completion_intents
     };
     snapshot.pr_wait.push({ ...snapshot.pr_wait[0], bead_id: 'UI-first' });
-    snapshot.queue.push({ ...snapshot.pr_wait[0], bead_id: 'UI-copy' });
+    if (!shared) {
+      snapshot.queue.push({ ...snapshot.pr_wait[0], bead_id: 'UI-copy' });
+    }
     first.issue.status = 'closed';
     Object.assign(first.issue.metadata, {
       impl_review: `opus@${FIX_SHA}`,
@@ -6403,6 +6413,28 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     });
     return restored;
   }
+
+  test('returns each PR for verification once when their shared repair lands', async () => {
+    const h = await sameFailureWaits(undefined, true);
+
+    await Promise.all([h.driver.onIssuesChanged(), h.driver.onIssuesChanged()]);
+    const saved = restartedStore(h).snapshot(DRIVER_WS);
+
+    expect(saved.merge_queue.map((row) => row.bead_id)).toEqual([
+      'UI-first',
+      'UI-root'
+    ]);
+    for (const [id, head_sha] of [
+      ['UI-first', NEW_HEAD],
+      ['UI-root', RED_HEAD]
+    ]) {
+      expect(saved.completion_intents[id]).toMatchObject({
+        phase: 'gating',
+        subject: { base_sha: MOVED_BASE, head_sha },
+        followup_wait: { links: ['UI-fixed'], outcome: 'base_moved' }
+      });
+    }
+  });
 
   test('returns both the direct and untouched duplicate wait once for a landed repair', async () => {
     const h = await sameFailureWaits();

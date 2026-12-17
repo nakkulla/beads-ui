@@ -38,6 +38,7 @@ import {
 } from './gh.js';
 import {
   classifyOperationRecovery,
+  matchingRepairHandoffs,
   repairHandoffDescription
 } from './operation-recovery.js';
 import { describePrVerification } from './pr-verification-display.js';
@@ -1884,11 +1885,12 @@ export function createRepoOperationCoordinator(deps) {
         }
         /** @type {string[]} */
         const closed_handoff_bead_ids = [];
-        for (const other of Object.values(
-          deps.store.snapshot(workspace).repo_operations
+        for (const handoff of matchingRepairHandoffs(
+          deps.store.snapshot(workspace).repo_operations,
+          operation,
+          key
         )) {
-          const handoff = other.recovery?.handoff;
-          if (handoff?.key !== key || !handoff.handoff_bead_id) {
+          if (!handoff.handoff_bead_id) {
             continue;
           }
           const status = await adapter.issueStatus(handoff.handoff_bead_id);
@@ -1897,6 +1899,9 @@ export function createRepoOperationCoordinator(deps) {
           }
           if (status === 'closed') {
             closed_handoff_bead_ids.push(handoff.handoff_bead_id);
+          } else if (handoff.key !== key && !handoff.placement) {
+            // The creator still owns the dependency, review and placement.
+            return;
           } else {
             handoff_bead_id = handoff.handoff_bead_id;
             state = 'reused';
@@ -1949,13 +1954,18 @@ export function createRepoOperationCoordinator(deps) {
           'discovered-from'
         );
       }
-      deps.store.recordRepairHandoffBead(workspace, {
+      const linked = deps.store.recordRepairHandoffBead(workspace, {
         operation_id,
         key,
         handoff_bead_id,
         state
       });
-      if (!recovery.handoff?.placement) {
+      if (!linked.ok) {
+        throw new Error('repair_handoff_record_failed');
+      }
+      if (
+        !linked.queue.repo_operations[operation_id].recovery?.handoff?.placement
+      ) {
         let issue = await adapter.readIssue(handoff_bead_id);
         const judgment = judgeQuickFixHandoff({
           ...issue,

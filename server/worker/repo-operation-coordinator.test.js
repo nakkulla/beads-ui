@@ -233,8 +233,14 @@ describe('repo operation after-ladder recovery', () => {
    * @param {any} store
    * @param {string} [operation_id]
    * @param {'deploy' | 'verify'} [kind]
+   * @param {Record<string, any>} [fields]
    */
-  function seedRunning(store, operation_id = 'op-1', kind = 'deploy') {
+  function seedRunning(
+    store,
+    operation_id = 'op-1',
+    kind = 'deploy',
+    fields = {}
+  ) {
     store.ensureRepoOperation(root, {
       operation_id,
       repo_id: root,
@@ -251,7 +257,8 @@ describe('repo operation after-ladder recovery', () => {
       script_blob_sha: 'd'.repeat(40),
       ...(kind === 'verify'
         ? { verify_head_sha: TARGET, deploy_worktree: root }
-        : {})
+        : {}),
+      ...fields
     });
     const attempt_id =
       store.snapshot(root).repo_operations[operation_id].attempt_id;
@@ -268,9 +275,16 @@ describe('repo operation after-ladder recovery', () => {
    * @param {any} store
    * @param {string} [operation_id]
    * @param {Record<string, any>} [patch]
+   * @param {Record<string, any>} [verify]
    */
-  function seedFailed(store, operation_id = 'op-1', patch = {}) {
-    const attempt_id = seedRunning(store, operation_id);
+  function seedFailed(store, operation_id = 'op-1', patch = {}, verify) {
+    const attempt_id = seedRunning(
+      store,
+      operation_id,
+      verify ? 'verify' : 'deploy',
+      verify
+    );
+    const op = store.snapshot(root).repo_operations[operation_id];
     const failure = {
       code: 'script_failed',
       fingerprint: 'same',
@@ -290,7 +304,7 @@ describe('repo operation after-ladder recovery', () => {
     store.consumeRepoOperationRetry(root, {
       operation_id,
       attempt_id,
-      consumed_key: [attempt_id, TARGET, `${'d'.repeat(40)}:100755`]
+      consumed_key: [attempt_id, op.target_sha, scriptIdentity(op)]
     });
     store.startRepoOperation(root, {
       operation_id,
@@ -306,6 +320,169 @@ describe('repo operation after-ladder recovery', () => {
       failure
     });
   }
+
+  /**
+   * @param {ReturnType<typeof createQueueStore>} store
+   * @param {string} id
+   * @param {string} head
+   * @param {Record<string, any>} [fields]
+   * @param {Record<string, any>} [failure]
+   */
+  function seedVerify(store, id, head, fields = {}, failure = {}) {
+    const bead_id = `UI-${id}`;
+    const number = head === HEAD ? 1 : 2;
+    seedFailed(
+      store,
+      id,
+      { fingerprint: 'a'.repeat(64), ...failure },
+      {
+        subjects: [{ bead_id, merged_sha: head }],
+        effective_base_sha: BASE,
+        target_sha: head,
+        verify_head_sha: head,
+        target_tree: head === HEAD ? TREE : FINAL_TREE,
+        verify_stage: 'pre_merge',
+        ...(head === BASE
+          ? { target: 'base_only' }
+          : {
+              pr_verification: {
+                bead_id,
+                binding: {
+                  head_sha: head,
+                  pr_number: number,
+                  pr_url: `https://github.com/o/r/pull/${number}`,
+                  at: 1,
+                  reason: 'initial',
+                  base_changed: false
+                }
+              }
+            }),
+        ...fields
+      }
+    );
+  }
+
+  test('reuses a repair across PRs only after the base reproduces the failure', async () => {
+    const repairHandoff = adapter();
+    const first = coordinatorFor({ repairHandoff });
+    seedVerify(first.store, 'first', HEAD);
+    await first.coordinator.reconcile(root);
+    seedVerify(first.store, 'base', BASE);
+    seedVerify(first.store, 'second', ADVANCED_HEAD);
+    const before = first.store.snapshot(root).repo_operations.second;
+    const restarted = coordinatorFor({ repairHandoff });
+
+    await restarted.coordinator.reconcile(root);
+    await restarted.coordinator.reconcile(root);
+    const saved = restarted.store.snapshot(root);
+    const original = saved.repo_operations.first.recovery?.handoff;
+    const reused = saved.repo_operations.second.recovery?.handoff;
+
+    expect(repairHandoff.createIssue).toHaveBeenCalledTimes(1);
+    expect(repairHandoff.addDependency).toHaveBeenCalledExactlyOnceWith(
+      'UI-repair',
+      'UI-first',
+      'discovered-from'
+    );
+    expect(saved.queue.map((entry) => entry.bead_id)).toEqual(['UI-repair']);
+    expect(original).toMatchObject({
+      state: 'bead_recorded',
+      handoff_bead_id: 'UI-repair'
+    });
+    expect(reused).toMatchObject({
+      state: 'reused',
+      handoff_bead_id: 'UI-repair',
+      placement: original?.placement
+    });
+    expect(reused?.key).not.toBe(original?.key);
+    expect(saved.repo_operations.second).toMatchObject({
+      failure: before.failure,
+      retry: before.retry,
+      target_sha: ADVANCED_HEAD
+    });
+    expect(saved.repo_operations.base.recovery?.handoff).toBeNull();
+  });
+
+  test('keeps the creating PR reservation across a lost creation response', async () => {
+    const repairHandoff = adapter();
+    const create = repairHandoff.createIssue.getMockImplementation();
+    /** @type {Map<string, string>} */
+    const created = new Map();
+    repairHandoff.createIssue.mockImplementation(async (input) => {
+      const key = input.metadata.repair_key;
+      const existing = created.get(key);
+      if (existing) {
+        return existing;
+      }
+      created.set(
+        key,
+        await /** @type {NonNullable<typeof create>} */ (create)(input)
+      );
+      throw new Error('response lost');
+    });
+    const first = coordinatorFor({ repairHandoff });
+    seedVerify(first.store, 'first', HEAD);
+    seedVerify(first.store, 'base', BASE);
+    seedVerify(first.store, 'second', ADVANCED_HEAD);
+
+    await first.coordinator.reconcile(root);
+    const pending = first.store.snapshot(root).repo_operations;
+    const restarted = coordinatorFor({ repairHandoff });
+    await restarted.coordinator.reconcile(root);
+    await restarted.coordinator.reconcile(root);
+    const saved = restarted.store.snapshot(root);
+
+    expect(created.size).toBe(1);
+    expect(pending.first.recovery?.handoff?.state).toBe('reserved');
+    expect(pending.second.recovery?.handoff).toBeNull();
+    expect(saved.repo_operations.second.recovery?.handoff).toMatchObject({
+      state: 'reused',
+      handoff_bead_id: 'UI-repair'
+    });
+    expect(saved.queue.map((row) => row.bead_id)).toEqual(['UI-repair']);
+  });
+
+  test.each([
+    { reason: 'no base run', base: null },
+    { reason: 'different branch', base: { target_base: 'release' } },
+    { reason: 'different repo', base: { repo_id: '/other' } },
+    { reason: 'different commit', base: { effective_base_sha: FINAL } },
+    { reason: 'different script', base: { script_blob_sha: FINAL } },
+    { reason: 'different path', base: { script_path: 'other' } },
+    { reason: 'manual check', base: { source: 'manual' } },
+    { reason: 'post-merge check', base: { verify_stage: 'post_merge' } },
+    { reason: 'different failure', failure: { fingerprint: 'b'.repeat(64) } },
+    { reason: 'unconfirmed failure', failure: { evidence_confirmed: false } },
+    { reason: 'unbound PR', second: { pr_verification: undefined } },
+    { reason: 'closed issue', closed: true }
+  ])(
+    'creates separate repairs with $reason',
+    async ({ base, failure, second, closed }) => {
+      const repairHandoff = adapter();
+      const { store, coordinator } = coordinatorFor({ repairHandoff });
+      seedVerify(store, 'first', HEAD);
+      await coordinator.reconcile(root);
+      if (base !== null) {
+        seedVerify(store, 'base', BASE, base, failure);
+      }
+      if (closed) {
+        repairHandoff.issueStatus.mockImplementation(async (id) =>
+          id === 'UI-repair' ? 'closed' : 'open'
+        );
+      }
+      repairHandoff.createIssue.mockResolvedValue('UI-new');
+      seedVerify(store, 'second', ADVANCED_HEAD, second);
+
+      await coordinator.reconcile(root);
+
+      expect(
+        store.snapshot(root).repo_operations.second.recovery?.handoff
+      ).toMatchObject({
+        state: 'bead_recorded',
+        handoff_bead_id: 'UI-new'
+      });
+    }
+  );
 
   test.each([
     ['an ordinary', 1, {}],
