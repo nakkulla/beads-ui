@@ -878,6 +878,29 @@ export function prStatusBadge(input) {
   if (input.conflicting) {
     return badge('충돌 해결 필요', { alert: true });
   }
+  // A direct merge bypasses old gate verdicts, but never a current stop or
+  // post-merge operation. A queue position alone doesn't mean it has started.
+  const stopped = input.recovery?.badge || input.queue_failure;
+  if (!stopped && (!input.merge_step || input.merge_step.step === 'merge')) {
+    if (merged) {
+      return badge('머지됨', { detail: input.merge_step ? '' : check_label });
+    }
+    if (input.merge_step) {
+      return badge('머지 진행 중', {
+        live: input.merge_step.label !== PR_STAGE_LABELS.merge_confirmation,
+        detail: input.verify_step?.operation ? input.merge_step.label : ''
+      });
+    }
+    if (input.stage === 'merge_confirmation') {
+      return badge('머지 진행 중', { detail: stage_label });
+    }
+    if (input.direct_calling || (input.direct_queued && input.queue_active)) {
+      return badge('머지 진행 중', { live: true, detail: check_label });
+    }
+    if (input.direct_queued) {
+      return badge(`머지 대기 #${input.queue_position}`, { track: true });
+    }
+  }
   if (
     input.gate?.reason === 'base_behind' &&
     input.stage !== 'base_update' &&
@@ -978,16 +1001,7 @@ export function prStatusBadge(input) {
       alert: true
     });
   }
-  if (input.merge_step && !input.recovery?.badge && !input.queue_failure) {
-    if (input.merge_step.step === 'merge') {
-      if (merged) {
-        return badge('머지됨');
-      }
-      return badge('머지 진행 중', {
-        live: input.merge_step.label !== PR_STAGE_LABELS.merge_confirmation,
-        detail: input.verify_step?.operation ? input.merge_step.label : ''
-      });
-    }
+  if (input.merge_step && !stopped) {
     if (
       !input.cleanup_failed &&
       !input.merge_step.failed &&
@@ -1074,12 +1088,6 @@ export function prStatusBadge(input) {
         .join('\n'),
       alert: true
     });
-  }
-  if (merged) {
-    return badge('머지됨', { detail: check_label });
-  }
-  if (input.stage === 'merge_confirmation') {
-    return badge('머지 진행 중', { detail: stage_label });
   }
   if (input.verify_step) {
     return badge(input.verify_step.label, {
@@ -1405,14 +1413,17 @@ function prWaitRow(
         : conflict_session === 'running'
           ? '충돌 자동 해결 중'
           : queue_waiting);
+  /** @param {Record<string, any>|undefined} pin */
+  const matchesPr = (pin) =>
+    !!pin &&
+    !!pr &&
+    pin.pr_url === pr.url &&
+    pin.head_sha === pr.head_sha &&
+    pin.target_base === pr.base_ref;
+  const direct_queued =
+    queued && pr?.state === 'OPEN' && matchesPr(authority?.direct);
   const last = merge_queue?.direct_result;
-  const result =
-    last &&
-    last.pr_url === pr?.url &&
-    last.head_sha === pr?.head_sha &&
-    last.target_base === pr?.base_ref
-      ? last.state
-      : null;
+  const result = matchesPr(last) ? last.state : null;
   const conflicting =
     gate?.base_badge === '충돌' ||
     pr?.mergeable === 'CONFLICTING' ||
@@ -1637,12 +1648,15 @@ function prWaitRow(
   const merged =
     gate?.tier === 'merged' ||
     pr?.state === 'MERGED' ||
+    (result === 'merged' && isMergeSha(last.merge_sha)) ||
     isMergeSha(progress.merge_sha) ||
     (completion?.subject_bead_id === bead_id &&
       (!pr?.head_sha || completion.head_sha === pr.head_sha) &&
       isMergeSha(completion.merged_sha));
   const status_badge = prStatusBadge({
     merged,
+    direct_queued,
+    direct_calling: result === 'calling' && pr?.state === 'OPEN',
     deployment_retry,
     auto_pending,
     continuation_required,
@@ -1691,14 +1705,11 @@ function prWaitRow(
     stage: active?.stage || null
   });
   const merge_track =
-    status_badge?.track || (authority?.direct && !merged && !merge_step)
+    status_badge?.track || (direct_queued && !merged && !merge_step)
       ? mergeTrackView({
           gate,
           stage: active?.stage || null,
-          direct:
-            !!authority?.direct &&
-            authority.direct.head_sha === pr?.head_sha &&
-            authority.direct.pr_url === pr?.url,
+          direct: direct_queued,
           stage_context: active?.stage_context || null
         })
       : null;

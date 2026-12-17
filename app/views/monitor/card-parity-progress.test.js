@@ -290,6 +290,37 @@ test('shows active verification repair with its original failure in both tabs', 
 });
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('keeps direct merge progress visible on both tabs between activity updates', async () => {
+    const direct = {
+      bead_id: 'W-1',
+      pr_number: 11,
+      pr_url: 'https://github.com/example/repo/pull/11',
+      target_base: 'main',
+      head_sha: '1'.repeat(40)
+    };
+
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      merge_queue: [
+        { bead_id: 'W-1', authority: { id: 'm1', source: 'manual', direct } }
+      ],
+      direct_merges: {
+        'W-1': {
+          ...direct,
+          state: 'calling',
+          request_id: 'm1',
+          merge_sha: null
+        }
+      }
+    });
+
+    for (const mount of [worker, monitor]) {
+      const card = cardsByBead(mount).get('W-1');
+      expect(
+        card?.querySelector('.worker-mini__badge--activity')?.textContent
+      ).toContain('머지 진행 중');
+    }
+  });
+
   test('draws the same six-step merge track on a queued PR in both tabs', async () => {
     getWorkerRuntime().activityStore.beginStage(
       WS,

@@ -852,6 +852,110 @@ describe('shared PR 대기 projection — 머지 전 검증 실패 (UI-6i6ws)', 
     expect(moved.merge_label).toBe('머지');
   });
 
+  const direct = {
+    bead_id: 'A-1',
+    pr_number: VERIFY_FAILED.pr.number,
+    pr_url: VERIFY_FAILED.pr.url,
+    target_base: VERIFY_FAILED.pr.base_ref,
+    head_sha: VERIFY_FAILED.pr.head_sha
+  };
+
+  test.each([
+    [null, '머지 대기 #1'],
+    ['A-1', '머지 진행 중']
+  ])(
+    'shows direct merge progress over a past verify failure (active %s)',
+    (active, label) => {
+      const queue = workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        pr_observations: { 'A-1': VERIFY_FAILED },
+        merge_queue: [
+          { bead_id: 'A-1', authority: { source: 'manual', direct } }
+        ],
+        merge_queue_state: { active, failures: {} }
+      });
+
+      const [row] = rowsOf(queue);
+
+      expect([badgeText(row), row.alert]).toEqual([label, false]);
+    }
+  );
+
+  test('shows direct merge progress through a bypassed shared review hold', () => {
+    const queue = workspace({
+      pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+      pr_observations: {
+        'A-1': {
+          pr: VERIFY_FAILED.pr,
+          gate: {
+            tier: 'review',
+            reason: 'shared_spec_changed',
+            enabled: false
+          }
+        }
+      },
+      merge_queue: [
+        { bead_id: 'A-1', authority: { source: 'manual', direct } }
+      ],
+      pr_activity: { 'A-1': { merge_progress: { step: 'merge_request' } } }
+    });
+
+    const [row] = rowsOf(queue);
+
+    expect(badgeText(row)).toBe('머지 진행 중');
+  });
+
+  test('shows direct merge progress during confirmation even with the old verify verdict', () => {
+    const queue = workspace({
+      pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+      pr_observations: { 'A-1': VERIFY_FAILED },
+      pr_activity: { 'A-1': { stage: 'merge_confirmation' } }
+    });
+
+    const [row] = rowsOf(queue);
+
+    expect([badgeText(row), row.reason, row.alert]).toEqual([
+      '머지 진행 중',
+      'GitHub 머지 확인 대기',
+      false
+    ]);
+  });
+
+  test.each([
+    { head_sha: 'b'.repeat(40) },
+    { base_ref: 'release' },
+    { url: 'https://github.com/o/r/pull/8', number: 8 }
+  ])(
+    'limits confirmed direct merge progress to the original PR target (%j)',
+    (changed) => {
+      const queue = workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        pr_observations: { 'A-1': VERIFY_FAILED },
+        direct_merges: {
+          'A-1': {
+            ...direct,
+            state: 'merged',
+            merge_sha: 'c'.repeat(40),
+            request_id: 'm1'
+          }
+        }
+      });
+
+      const [original] = rowsOf(queue);
+      const [other] = rowsOf({
+        ...queue,
+        pr_observations: {
+          'A-1': { ...VERIFY_FAILED, pr: { ...VERIFY_FAILED.pr, ...changed } }
+        }
+      });
+
+      expect([badgeText(original), badgeText(other)]).toEqual([
+        '머지됨',
+        '검증 실패 · 수정 대기'
+      ]);
+    }
+  );
+
   test('allows a direct click alongside cancel on a queued failed verify', () => {
     const [row] = rowsOf(
       workspace({
