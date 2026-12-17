@@ -27,7 +27,7 @@ bead: 'UI-cfsz'
 - 시작 예약 대조: 스케줄러의 시작 예약(lane launch lease)을 큐 저장소의 `laneLaunches`로 옮겼다. 그래서 같은 동기 변경 안에서 예약과 대조한다.
 - 화면: Worker 탭과 모니터 탭은 같은 POST를 쓰는 공용 [레인 변경] 조작(`app/views/worker/relocation.js`)으로만 이 요청을 보낸다. 자동 재전송은 하지 않는다.
 
-ADR UI-teg1의 배치안 적용 경로(`sendPlacement*`)는 이 요청을 재사용하지 않는다. 두 결정은 서로 다른 권한으로 함께 유효하다.
+ADR UI-xa8m의 배치안 적용 경로(`sendPlacement*`)는 이 요청을 재사용하지 않는다. 두 결정은 서로 다른 권한으로 함께 유효하다.
 
 ## Consequences
 

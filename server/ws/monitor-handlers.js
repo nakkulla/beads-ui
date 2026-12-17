@@ -1182,6 +1182,8 @@ export function buildMonitorWorkspacesState(
       provider_limit_policy: queue.provider_limit_policy,
       ...(queue.difficulty_supported ? { difficulty_supported: true } : {}),
       placement_strategy: queue.placement_strategy,
+      auto_position: true,
+      queue_actions: 1,
       runner_catalog,
       // A legacy queue with no key is in the state the default describes: one
       // serial lane. It is read the same way the Worker snapshot reads it, so a

@@ -1,7 +1,12 @@
 /** @vitest-environment node */
 import { describe, expect, test } from 'vitest';
 import { placementPairKey } from '../../../server/placement/wire.js';
-import { computePlacement, sameBundle, samePlace } from './compute.js';
+import {
+  computePlacement,
+  registrationPlan,
+  sameBundle,
+  samePlace
+} from './compute.js';
 
 /**
  * A wire relation built from the candidate's side: `kind` is how `c` relates
@@ -689,6 +694,25 @@ function busyLanes(over = {}) {
 }
 
 describe('computePlacement new serial lanes (UI-lsr4)', () => {
+  test('keeps new replan candidates in selection order instead of opening an extra lane', () => {
+    const chosen = ['C-2', 'C-1'];
+    const queue = busyLanes({
+      auto_position: true,
+      placement_status: { 'C-1': { state: 'ready' }, 'C-2': { state: 'ready' } }
+    });
+
+    const result = registrationPlan({
+      queue,
+      mode: 'replan',
+      chosen,
+      display_order: chosen,
+      relations: Object.fromEntries([rel('C-1', 'C-2', 'conflict')])
+    });
+
+    expect(result.layout.parallel).toEqual(chosen);
+    expect(result.lane_count).toBe(2);
+  });
+
   test('opens a new serial lane when every lane is occupied', () => {
     const queue = busyLanes();
 

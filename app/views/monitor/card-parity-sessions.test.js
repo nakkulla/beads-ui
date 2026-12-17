@@ -103,8 +103,17 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
     const worker_boxes = planIncludes(
       /** @type {Element} */ (worker.querySelector('#worker-pane-queue'))
     );
-    expect(worker_boxes.map((box) => [box.id, box.on_card])).toEqual([
-      ['C-1', true]
+    expect(
+      worker_boxes.map((box) => [
+        box.id,
+        box.on_card,
+        box.checked,
+        box.disabled
+      ])
+    ).toEqual([
+      ['C-1', true, true, false],
+      ['C-2', true, true, false],
+      ['C-3', true, true, false]
     ]);
     expect(
       planIncludes(
@@ -188,7 +197,7 @@ describe('placement recommendation parity (UI-izba §4.7)', () => {
       laneSequence(worker, selector)
     );
     expect(worker_lanes).toEqual([
-      ['R-1', 'S-1', 'Q-1', 'E-1', 'preview:C-2'],
+      ['R-1', 'S-1', 'Q-1', 'E-1', 'preview:C-2', 'preview:C-3'],
       ['preview:C-1']
     ]);
     expect(
@@ -275,7 +284,7 @@ describe('session-inquiry row parity between the Worker and Monitor tabs (UI-gsk
     for (const send of [workerTransport, monitorTransport]) {
       expect(send).toHaveBeenCalledWith(
         'worker-queue-set-repo-ops-auto-resolve',
-        { root_dir: WS, expected_revision: expect.any(Number), enabled: true }
+        { root_dir: WS, expected_revision: 7, queue_actions: 1, enabled: true }
       );
     }
   });

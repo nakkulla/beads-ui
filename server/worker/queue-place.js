@@ -2,8 +2,8 @@
  * The queue `place` mutation body, shared by the WS handler and the HTTP route
  * (UI-1gpj §3.3).
  *
- * This module holds NO judgement of its own: "which lane suits this bead" stays
- * with the caller (ADR 0009). What it owns is the admission → CAS place →
+ * Automatic registration chooses a position synchronously after admission.
+ * Explicit requests retain the caller's lane. Both use the admission → CAS place →
  * admission-record → fanout → tick sequence that both entry points must run
  * identically, because a second copy of it would drift.
  *
@@ -34,6 +34,14 @@ import { resolveSourceId } from './authoring-evidence.js';
 import { authoringFailure } from './authoring-placement.js';
 import { beadDeferLockKey } from './bead-defer.js';
 import { isImplementationSource } from './implementation-attempt.js';
+import { actionKeys } from './queue-actions.js';
+import {
+  actualPositions,
+  registeredPosition,
+  registrationEdges,
+  registrationRefusal,
+  registrationSeats
+} from './queue-registration.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { getWorkerRuntime } from './runtime.js';
 import { matchesSharedRequest, sharedMarked } from './shared-design.js';
@@ -53,6 +61,7 @@ const ADMISSION_LOOKUP_FAILURES = new Set([
 
 /**
  * @typedef {Object} PlaceOutcome
+ * @property {import('../../app/utils/placement/apply.js').Position[]} [positions]
  * @property {boolean} applied - True when the bead was written into a lane.
  * @property {boolean} conflict - True when the revision CAS rejected the write.
  * @property {string} [admission_reason] - Why auto-run admission refused; the
@@ -379,9 +388,12 @@ async function finishFollowup(
   return followupOutcome(workspace, request, store);
 }
 
+/** @type {WeakMap<ReturnType<typeof queueStore>, Map<string,Promise<PlaceOutcome>>>} */
+const followup_checks = new WeakMap();
+
 /**
- * A live synchronous admission keeps its original rules even if a scheduler
- * pass or retransmission sees the journal before that admission returns.
+ * Share the active check for this durable generation. A second waiter taking
+ * the lock alone could repeat an inconclusive final read as a fresh recovery.
  *
  * @param {string} workspace
  * @param {FollowupRequest} request
@@ -390,13 +402,55 @@ async function finishFollowup(
  * @param {typeof admitBead} [check]
  * @param {typeof readSpecAuthoringIssue} [readIssue]
  */
-async function checkFollowup(
+function checkFollowup(
   workspace,
   request,
   replay,
   store = queueStore(),
   check = admitBead,
   readIssue = readSpecAuthoringIssue
+) {
+  let checks = followup_checks.get(store);
+  if (!checks) {
+    checks = new Map();
+    followup_checks.set(store, checks);
+  }
+  const key = JSON.stringify([
+    workspace,
+    request.bead_id,
+    request.accepted_revision
+  ]);
+  const active = checks.get(key);
+  if (active) {
+    return active;
+  }
+  const processing = checkLockedFollowup(
+    workspace,
+    request,
+    replay,
+    store,
+    check,
+    readIssue
+  ).finally(() => checks.delete(key));
+  checks.set(key, processing);
+  return processing;
+}
+
+/**
+ * @param {string} workspace
+ * @param {FollowupRequest} request
+ * @param {boolean} replay
+ * @param {ReturnType<typeof queueStore>} store
+ * @param {typeof admitBead} check
+ * @param {typeof readSpecAuthoringIssue} readIssue
+ */
+async function checkLockedFollowup(
+  workspace,
+  request,
+  replay,
+  store,
+  check,
+  readIssue
 ) {
   const release = await getWorkerRuntime().locks.acquire(
     beadDeferLockKey(workspace, request.bead_id)
@@ -485,14 +539,26 @@ function settleAdmission(
 
 /**
  * @param {FollowupRequest|undefined} prior
- * @param {{expected_revision:number,lane?:string,index?:number}} input
+ * @param {{expected_revision:number,lane?:string,index?:number,auto_position?:boolean,request_origin?:RequestEvidence}} input
  */
 function sameSubmission(prior, input) {
-  if (
-    !prior ||
-    input.expected_revision !== prior.submitted_revision ||
-    (input.lane || 'parallel') !== prior.lane
-  ) {
+  if (!prior || input.expected_revision !== prior.submitted_revision) {
+    return false;
+  }
+  if (prior.auto_selection || input.auto_position) {
+    const ref =
+      input.request_origin?.source === 'hermes_directive'
+        ? input.request_origin.ref
+        : undefined;
+    return (
+      !!input.auto_position &&
+      !!prior.auto_selection &&
+      (prior.state !== 'pending' || prior.request_ref === ref) &&
+      input.lane === prior.auto_selection.lane &&
+      input.index === prior.auto_selection.index
+    );
+  }
+  if ((input.lane || 'parallel') !== prior.lane) {
     return false;
   }
   const index =
@@ -511,7 +577,7 @@ function sameSubmission(prior, input) {
  * on the same terms a WS caller does.
  *
  * @param {string} workspace_key
- * @param {{ bead_id: string, handoff?:string, lane?: string, index?: number, expected_revision: number, request_origin?: RequestEvidence, matches_preview?: (queue: Queue) => boolean, placement_strategy?: Queue['placement_strategy'], authoring?: PlacementAuthorization, resolve?: ResolveOpening, shared_request?: import('./shared-design.js').SharedRequest }} input
+ * @param {{ bead_id: string, handoff?:string, lane?: string, index?: number, expected_revision: number, auto_position?:boolean, queue_actions?:number, request_origin?: RequestEvidence, matches_preview?: (queue: Queue) => boolean, placement_strategy?: Queue['placement_strategy'], authoring?: PlacementAuthorization, resolve?: ResolveOpening, shared_request?: import('./shared-design.js').SharedRequest }} input
  * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
@@ -521,6 +587,12 @@ export async function placeBeadInQueue(
   submitted = false
 ) {
   const { bead_id, resolve } = input;
+  /** @type {PlaceOutcome['positions']} */
+  let positions;
+  const submitted_revision = input.expected_revision;
+  const auto_selection = input.auto_position
+    ? { lane: input.lane, index: input.index }
+    : undefined;
   if (
     input.matches_preview &&
     !queueStore().placementRevisionMatches(
@@ -534,21 +606,38 @@ export async function placeBeadInQueue(
       queue: queueStore().snapshot(workspace_key)
     };
   }
-  if (
-    submitted &&
-    input.shared_request?.version === undefined &&
-    input.shared_request?.revision === undefined
-  ) {
+  function joinSubmission() {
+    if (
+      !submitted ||
+      input.shared_request?.version !== undefined ||
+      input.shared_request?.revision !== undefined
+    ) {
+      return null;
+    }
     const prior =
       queueStore().snapshot(workspace_key).followup_requests[bead_id];
-    if (sameSubmission(prior, input)) {
-      return checkFollowup(workspace_key, prior, true);
+    if (!sameSubmission(prior, input)) {
+      return null;
     }
+    return checkFollowup(workspace_key, prior, true).then((result) => {
+      const seat = registeredPosition(result.queue, bead_id);
+      return input.auto_position && result.applied && seat
+        ? { ...result, positions: [seat] }
+        : result;
+    });
+  }
+  const existing_submission = joinSubmission();
+  if (existing_submission) {
+    return existing_submission;
   }
   const admission = await admitBead(
     workspace_key,
     bead_id,
-    submitted || !!resolve || !!input.shared_request || !!input.handoff
+    submitted ||
+      !!resolve ||
+      !!input.shared_request ||
+      !!input.handoff ||
+      !!input.auto_position
   );
   if (input.handoff && admission.ok) {
     const queue = queueStore().snapshot(workspace_key);
@@ -595,7 +684,10 @@ export async function placeBeadInQueue(
       input.expected_revision,
       input.authoring.proof.session,
       checked,
-      valid
+      valid,
+      input.auto_position
+        ? { proof: input.authoring.proof, admissions: [admission] }
+        : undefined
     );
     if (failure) {
       return failure;
@@ -614,14 +706,55 @@ export async function placeBeadInQueue(
       queue: queueStore().snapshot(workspace_key)
     };
   }
+  // Another submission can reach the journal while admission is in flight.
+  // Compare the original options before resolving the automatic destination.
+  const simultaneous = joinSubmission();
+  if (simultaneous) {
+    return simultaneous;
+  }
+  if (input.auto_position && admission.ok) {
+    const queue = queueStore().snapshot(workspace_key);
+    const existing = registeredPosition(queue, bead_id);
+    if (
+      existing &&
+      submitted_revision >= 0 &&
+      submitted_revision <= queue.revision
+    ) {
+      return {
+        applied: true,
+        conflict: false,
+        lane: existing.lane,
+        index: existing.index,
+        positions: [existing],
+        queue
+      };
+    }
+    const refusal = registrationRefusal(admission, bead_id);
+    if (refusal) {
+      return { applied: false, conflict: false, reason: refusal, queue };
+    }
+    const choice = registrationSeats(workspace_key, queue, [bead_id], input);
+    if ('error' in choice) {
+      return {
+        applied: false,
+        conflict: choice.conflict,
+        reason: choice.error,
+        queue
+      };
+    }
+    positions = choice.positions;
+    input = {
+      ...input,
+      lane: choice.lane,
+      index: choice.index,
+      expected_revision: queue.revision
+    };
+  }
   if (submitted) {
     const store = queueStore();
     const queue = store.snapshot(workspace_key);
     const prior = queue.followup_requests[bead_id];
     const lane = input.lane || 'parallel';
-    if (sameSubmission(prior, input)) {
-      return checkFollowup(workspace_key, prior, true);
-    }
     if (
       prior?.state === 'pending' ||
       input.expected_revision <= (queue.followup_invalid_through[bead_id] ?? -1)
@@ -660,6 +793,8 @@ export async function placeBeadInQueue(
       }
       const result = store.acceptFollowup(workspace_key, {
         ...input,
+        submitted_revision,
+        auto_selection,
         ...evidence,
         request_ref:
           input.request_origin?.source === 'hermes_directive'
@@ -694,7 +829,9 @@ export async function placeBeadInQueue(
           log('tick after follow-up: %o', err)
         );
       }
-      return outcome;
+      return outcome.applied && positions
+        ? { ...outcome, positions: actualPositions(outcome.queue, positions) }
+        : outcome;
     }
   }
   if (!admission.ok) {
@@ -742,6 +879,27 @@ export async function placeBeadInQueue(
       ? input.lane
       : undefined;
   const before = queueStore().snapshot(workspace_key);
+  if (
+    input.queue_actions === 1 &&
+    !input.auto_position &&
+    !input.matches_preview
+  ) {
+    if (
+      !queueStore().actionRevisionMatches(
+        workspace_key,
+        submitted_revision,
+        actionKeys(before, 'worker-queue-place', input)
+      )
+    ) {
+      return {
+        applied: false,
+        conflict: true,
+        reason: 'selection_changed',
+        queue: before
+      };
+    }
+    input = { ...input, expected_revision: before.revision };
+  }
   if (input.matches_preview && !input.matches_preview(before)) {
     return { applied: false, conflict: true, queue: before };
   }
@@ -774,8 +932,12 @@ export async function placeBeadInQueue(
           : (input.request_origin ??
             (submitted ? entryChoice(admission) : undefined)),
       append_only: !!input.matches_preview,
+      auto_position: input.auto_position,
       placement_strategy: input.placement_strategy,
-      blocks_edges: laneBlocksEdges(workspace_key, before, place_lane, bead_id)
+      blocks_edges: [
+        ...laneBlocksEdges(workspace_key, before, place_lane, bead_id),
+        ...registrationEdges(bead_id, admission)
+      ]
     });
   } finally {
     if (resolve && !result?.ok) {
@@ -811,6 +973,9 @@ export async function placeBeadInQueue(
   return {
     applied: true,
     conflict: false,
+    ...(positions
+      ? { positions: actualPositions(result.queue, positions) }
+      : {}),
     ...(seat ? { lane: seat.lane, index: seat.index } : {}),
     queue: result.queue
   };

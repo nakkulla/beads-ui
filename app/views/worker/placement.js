@@ -42,6 +42,7 @@ import {
 import {
   computePlacement,
   movablePositions,
+  registrationPlan,
   serialLaneNumber
 } from '../../utils/placement/compute.js';
 import { sharedSpecState } from '../../utils/plan-group.js';
@@ -442,6 +443,30 @@ export function recommendButtonState(status) {
   }
 }
 
+/** @param {any} queue */
+export function registrationAvailable(queue) {
+  return (
+    queue?.auto_position === true ||
+    isPlacementStrategy(queue?.placement_strategy)
+  );
+}
+
+/** @param {any} queue
+ * @param {string} id
+ * @param {boolean} eligible
+ * @returns {PlacementStatus|undefined} */
+export function registrationStatus(queue, id, eligible) {
+  if (!eligible) {
+    return undefined;
+  }
+  return (
+    queue?.placement_status?.[id] ||
+    (registrationAvailable(queue)
+      ? { state: 'unavailable', reason: 'candidate_missing' }
+      : undefined)
+  );
+}
+
 /**
  * Position line — "직렬 2 · #2 — UI-a7f2 뒤", or "병렬 · 대기 #2". 번호는 그 레인
  * 대기 항목 안의 최종 순번이다 (blocks 정렬 뒤). `— X 뒤`·`맨 앞`은 앞 항목이 끝나야
@@ -766,10 +791,48 @@ export function placementSkippedNotice(result) {
  * candidate went in as shown. The Worker tab and the monitor use the same
  * words.
  *
- * @param {Pick<PlacementBatchResult, 'relocated'>} result
+ * @param {Pick<PlacementBatchResult, 'relocated'|'positions'>} result
  * @returns {string}
  */
 export function placementRelocatedNotice(result) {
+  if (result.positions?.length) {
+    const names = {
+      reused: '이미 등록됨',
+      specified: '지정 배치',
+      fallback: '기본 배치',
+      recommended: '추천 배치'
+    };
+    return result.positions
+      .map((p) => {
+        const seat =
+          p.state === 'running'
+            ? '실행 중'
+            : p.state === 'pr_wait'
+              ? 'PR 대기'
+              : placeLaneLabel(/** @type {PlacementLane} */ (p.lane)) +
+                ' #' +
+                (Number(p.index) + 1);
+        const warnings = p.warnings?.some(
+          (w) => w.paths || w.code === 'concurrent'
+        )
+          ? ' · 코드 겹침 주의'
+          : '';
+        const reason = p.reason ? ' · 추천을 쓰지 못함 (' + p.reason + ')' : '';
+        return (
+          p.bead_id +
+          ' ' +
+          names[p.source] +
+          ' · ' +
+          seat +
+          reason +
+          warnings +
+          (p.lane === 'parallel' && p.state === 'waiting'
+            ? ' · 병렬 실행 가능'
+            : '')
+        );
+      })
+      .join(' · ');
+  }
   const moved = result.relocated || [];
   if (moved.length === 0) {
     return '';
@@ -792,10 +855,11 @@ export function placementRelocatedNotice(result) {
  * `priority` from, so the Worker tab and the monitor order the same rows the
  * same way. A row without a numeric `priority` gets no entry.
  *
- * @param {Array<{ id: string, priority?: number }>} candidates
+ * @param {Array<{ id: string, priority?: number, queue_placeable?:boolean }>} candidates
  * @returns {PlacementOrder}
  */
 export function placementOrderOf(candidates) {
+  candidates = candidates.filter((row) => row.queue_placeable !== false);
   /** @type {Record<string, number>} */
   const priority = {};
   for (const row of candidates) {
@@ -817,6 +881,15 @@ export function placementOrderOf(candidates) {
 export function placementRecompute(order, strategy) {
   return (queue, chosen) => {
     const selected = strategy || placementStrategy(queue?.placement_strategy);
+    if (registrationAvailable(queue)) {
+      return registrationPlan({
+        queue,
+        chosen,
+        ...order,
+        placement_strategy: selected,
+        relations: queue.placement_relations
+      });
+    }
     const statuses = projectStatuses(queue?.placement_status, selected);
     return computePlacement({
       queue,
@@ -1054,7 +1127,9 @@ export function fullPlacementPlan(
   const waiting = mode === 'replan' ? movablePositions(queue) : {};
   const ready = [
     ...new Set([
-      ...recommendableIds({ placement_status: status }),
+      ...(registrationAvailable(queue)
+        ? order.display_order
+        : recommendableIds({ placement_status: status })),
       ...Object.keys(waiting)
     ])
   ];
@@ -1065,7 +1140,9 @@ export function fullPlacementPlan(
     const pins = Object.fromEntries(
       Object.entries(waiting).filter(([id]) => !ids.includes(id))
     );
-    const plan = computePlacement({
+    const plan = (
+      registrationAvailable(queue) ? registrationPlan : computePlacement
+    )({
       queue,
       mode,
       placement_strategy: strategy,
@@ -1074,11 +1151,10 @@ export function fullPlacementPlan(
       relations: queue?.placement_relations,
       ...order
     });
-    plan.unchecked = Object.keys(status).filter(
-      (id) => checks.get(id) === false
-    );
+    plan.unchecked = ready.filter((id) => checks.get(id) === false);
     if (
       mode === 'replan' &&
+      !queue?.auto_position &&
       Object.keys(waiting).some(
         (id) => !isRecommendableState(waiting_status[id]?.state)
       )
@@ -1261,6 +1337,9 @@ export function recommendBoxTemplate(placement, state) {
   const growth = state.lanes ? laneGrowthText(state.lanes) : null;
   return html`<div class="worker-recommend" data-bead-id=${placement.id}>
     <div class="worker-recommend__pos">
+      ${placement.fallback
+        ? '기본 배치 · 병렬 끝 · 겹침 판정 불가 · 병렬 실행 가능'
+        : ''}
       ${placementPositionText(placement, state.lanes?.configured_lane_count)}
     </div>
     ${placement.pulled.map(
@@ -1378,6 +1457,11 @@ export function previewCardTemplate(
         : ''}
     </div>
     ${title ? html`<div class="worker-card__title">${title}</div>` : ''}
+    ${placement.fallback
+      ? html`<div class="worker-plan__line">
+          기본 배치 · 병렬 끝 · 병렬 실행 가능
+        </div>`
+      : ''}
     ${include ? warningLines(placement.warnings) : ''}${issues}
     ${route_el
       ? html`<div class="worker-chips worker-chips--coords">${route_el}</div>`
@@ -1662,13 +1746,18 @@ export function canApplySingle(plan, id) {
 /**
  * @param {PlacementStatus|undefined} status
  * @param {{id: string, plan: PlacementPlan, busy: boolean, notice: string|null, strategy?: import('lit-html').TemplateResult}} [preview]
+ * @param {boolean} [allow_fallback]
  * @returns {RecommendSlot|null}
  */
-export function recommendSlot(status, preview) {
+export function recommendSlot(status, preview, allow_fallback = false) {
   if (!status || typeof status !== 'object') {
     return null;
   }
   const state = recommendButtonState(status);
+  if (allow_fallback && !state.enabled) {
+    state.enabled = true;
+    state.title += ' · 기본 배치로 병렬 끝에 넣을 수 있습니다';
+  }
   if (!preview) {
     return { ...state, open: false, box: '' };
   }
@@ -1747,7 +1836,7 @@ export function createPlacementPreview(options) {
     const status = queue?.placement_status;
     return status && typeof status === 'object'
       ? status
-      : isPlacementStrategy(queue?.placement_strategy)
+      : registrationAvailable(queue)
         ? {}
         : null;
   }
@@ -1803,7 +1892,9 @@ export function createPlacementPreview(options) {
   function openPlan() {
     if (
       open_id === null ||
-      !isRecommendableState(statusMap()?.[open_id]?.state)
+      (registrationAvailable(getQueue())
+        ? !orderNow().display_order.includes(open_id)
+        : !isRecommendableState(statusMap()?.[open_id]?.state))
     ) {
       return null;
     }
@@ -1940,7 +2031,7 @@ export function createPlacementPreview(options) {
       checks.clear();
       options.showToast(
         plan.mode === 'replan'
-          ? '미리 본 대기열 순서를 적용했습니다'
+          ? relocated || '미리 본 대기열 순서를 적용했습니다'
           : `${result.placed.length}건을 넣었습니다${relocated_tail}`,
         'success'
       );
@@ -1972,19 +2063,28 @@ export function createPlacementPreview(options) {
      * @returns {RecommendSlot|null}
      */
     cardSlot(item) {
-      const status = statusMap()?.[item.id];
+      const allow = registrationAvailable(getQueue());
+      const status = registrationStatus(
+        getQueue(),
+        item.id,
+        !allow || orderNow().display_order.includes(item.id)
+      );
       const plan = !full_open && open_id === item.id ? openPlan() : null;
       if (!plan) {
-        return recommendSlot(status);
+        return recommendSlot(status, undefined, allow);
       }
       displayed = plan;
-      return recommendSlot(status, {
-        id: item.id,
-        plan,
-        busy: busy || strategy.saving,
-        strategy: strategy.template(rootDir(), plan, busy),
-        notice: box_notice?.id === item.id ? box_notice.text : null
-      });
+      return recommendSlot(
+        status,
+        {
+          id: item.id,
+          plan,
+          busy: busy || strategy.saving,
+          strategy: strategy.template(rootDir(), plan, busy),
+          notice: box_notice?.id === item.id ? box_notice.text : null
+        },
+        allow
+      );
     },
     /**
      * The drawn rows of one waiting lane with this render's dotted cards.
@@ -2026,8 +2126,10 @@ export function createPlacementPreview(options) {
       if (!statusMap() && !refresh_button.locked) {
         return '';
       }
-      const any_ready = recommendableIds(queue).length > 0;
-      const can_replan = hasReplanRows(queue);
+      const any_ready = registrationAvailable(queue)
+        ? orderNow().display_order.length > 0
+        : recommendableIds(queue).length > 0;
+      const can_replan = any_ready || hasReplanRows(queue);
       const progress = objectOf(objectOf(queue).placement_progress);
       const judging =
         typeof progress.done === 'number' &&
@@ -2043,8 +2145,8 @@ export function createPlacementPreview(options) {
           aria-pressed=${full_open && mode === 'append' ? 'true' : 'false'}
           ?disabled=${!any_ready}
           title=${any_ready
-            ? '추천할 수 있는 후보(jev 판정 완료·고정 조건만) 전부의 배치안을 봅니다'
-            : '추천할 수 있는 후보가 없습니다'}
+            ? '대기열에 넣을 후보와 배치 위치를 확인합니다'
+            : '등록할 수 있는 후보가 없습니다'}
         >
           ${PLACEMENT_LABELS.append}
         </button>

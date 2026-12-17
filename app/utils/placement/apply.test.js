@@ -84,6 +84,117 @@ function planFromQueue(queue) {
 }
 
 describe('sendPlacement', () => {
+  test('stops a legacy fallback batch after an intervening unknown change', async () => {
+    const queue = { revision: 7, placement_strategy: 'aggressive', queue: [] };
+    const transport = vi
+      .fn()
+      .mockResolvedValue({
+        applied: true,
+        queue: { ...queue, revision: 10, queue: [{ bead_id: 'A' }] }
+      });
+
+    const outcome = await sendPlacementBatch({
+      transport,
+      root_dir: '/repo',
+      queue,
+      shown: ['A', 'B'].map((id) =>
+        placed(id, { lane: 'parallel', fallback: 'pending' })
+      ),
+      recompute: planFromQueue,
+      adopt: vi.fn(),
+      snapshot: () => queue
+    });
+
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(outcome.placed).toEqual(['A']);
+    expect(outcome.stopped?.id).toBe('B');
+  });
+
+  test('saves a legacy strategy change explicitly before placing an unjudged candidate', async () => {
+    const queue = { revision: 4, placement_strategy: 'aggressive', queue: [] };
+    const preview_plan = computePlacement({
+      queue,
+      chosen: ['A'],
+      relations: {},
+      display_order: ['A'],
+      placement_strategy: 'conservative'
+    });
+    const saved = { ...queue, placement_strategy: 'conservative', revision: 5 };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({ applied: true, queue: saved })
+      .mockResolvedValueOnce({
+        applied: true,
+        queue: { ...saved, revision: 6, queue: [{ bead_id: 'A' }] }
+      });
+
+    await sendPlacementBatch({
+      transport,
+      root_dir: '/repo',
+      preview_plan,
+      queue,
+      shown: [placed('A', { lane: 'parallel', fallback: 'pending' })],
+      recompute: planFromQueue,
+      adopt: vi.fn(),
+      snapshot: () => queue
+    });
+
+    expect(transport.mock.calls).toEqual([
+      [
+        'worker-queue-set-placement-strategy',
+        {
+          root_dir: '/repo',
+          expected_revision: 4,
+          placement_strategy: 'conservative'
+        }
+      ],
+      [
+        'worker-queue-place',
+        {
+          root_dir: '/repo',
+          expected_revision: 5,
+          lane: 'parallel',
+          bead_id: 'A'
+        }
+      ]
+    ]);
+  });
+
+  test('keeps sending independent selections when the recommendation disappears', async () => {
+    const queue = { revision: 7, auto_position: true };
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({
+        applied: false,
+        admission_reason: 'closed',
+        queue
+      })
+      .mockResolvedValueOnce({
+        applied: true,
+        queue,
+        positions: [
+          { bead_id: 'B', lane: 'parallel', index: 0, source: 'fallback' }
+        ]
+      });
+
+    const result = await sendPlacementBatch({
+      transport,
+      root_dir: '/repo',
+      shown: [placed('A'), placed('B')],
+      queue,
+      recompute: planFromQueue,
+      adopt: vi.fn(),
+      snapshot: () => queue
+    });
+
+    expect(result.placed).toEqual(['B']);
+    expect(result.skipped).toEqual([{ id: 'A', reason: 'closed' }]);
+    expect(transport.mock.calls.map(([, request]) => request.bead_id)).toEqual([
+      'A',
+      'B'
+    ]);
+  });
+
   test('sends the preview revision, lane and index', async () => {
     const transport = vi
       .fn()

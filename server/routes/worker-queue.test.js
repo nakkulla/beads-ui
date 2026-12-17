@@ -6,6 +6,7 @@
  * `serial_lane_id` are exactly the shapes no public store method composes, and
  * the loader is the contract this projection reads through anyway.
  */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import os from 'node:os';
@@ -497,6 +498,46 @@ test.each([true, false])(
   }
 );
 
+test.each(['UI-other', 'UI-first'])(
+  'guards only the verified authoring prefix while %s joins the queue',
+  async (id) => {
+    const store = getWorkerRuntime().queueStore;
+    const decision = JSON.stringify({
+      version: 'authoring-v1',
+      target: 'UI-target',
+      route: 'full_plan',
+      members: [{ id: 'UI-first' }, { id: 'UI-target' }]
+    });
+    const proof = {
+      ...AUTHORING_PROOF,
+      decision_sha256: createHash('sha256').update(decision).digest('hex')
+    };
+    __setUnattachedAdmissionCheckForTest(async () => ({
+      ok: true,
+      issue: {
+        id: 'UI-target',
+        status: 'open',
+        metadata: { authoring_decision_v1: decision }
+      }
+    }));
+    verifyAuthoringPlacement.mockImplementationOnce(async () => {
+      store.place(workspace, { bead_id: id, expected_revision: 0 });
+      return true;
+    });
+
+    const result = await postPlace({
+      root_dir: workspace,
+      auto_position: true,
+      bead_id: 'UI-target',
+      expected_revision: 0,
+      authoring_verification: proof
+    });
+
+    expect(result.body.applied).toBe(id === 'UI-other');
+    expect(result.body.conflict).toBe(id === 'UI-first');
+  }
+);
+
 describe.each(['single', 'bundle'])('automatic %s', (kind) => {
   const members = kind === 'single' ? ['UI-target'] : ['UI-target', 'UI-next'];
   const submit = (/** @type {number} */ expected_revision) => {
@@ -979,9 +1020,11 @@ test('keeps the existing GET keys alongside pending repository operations', asyn
 
   expect(Object.keys(body).sort()).toEqual([
     'attempts',
+    'auto_position',
     'lanes',
     'ok',
     'pr_wait',
+    'queue_actions',
     'repo_operations',
     'revision',
     'running',
@@ -990,6 +1033,8 @@ test('keeps the existing GET keys alongside pending repository operations', asyn
   ]);
   expect(body).toMatchObject({
     ok: true,
+    auto_position: true,
+    queue_actions: 1,
     shared_spec_version: 1,
     revision: 9,
     serial_lane_count: 1,
@@ -1341,6 +1386,67 @@ test('projects a legacy pr_wait row without a lane as null', async () => {
     { bead_id: 'UI-pr', serial_lane_id: 's1' },
     { bead_id: 'UI-legacy', serial_lane_id: null }
   ]);
+});
+
+test('chooses the current parallel tail after another issue arrives during admission', async () => {
+  const store = getWorkerRuntime().queueStore;
+  const initial = await getQueue(`root_dir=${encodeURIComponent(workspace)}`);
+  __setUnattachedAdmissionCheckForTest(async () => {
+    store.place(workspace, { bead_id: 'UI-other', expected_revision: 0 });
+    return { ok: true };
+  });
+
+  const result = await postPlace({
+    root_dir: workspace,
+    bead_id: 'UI-a',
+    auto_position: true,
+    expected_revision: 0
+  });
+
+  expect(initial.body.auto_position).toBe(true);
+  expect(result.body).toMatchObject({
+    applied: true,
+    revision: 2,
+    lane: 'parallel',
+    index: 1,
+    positions: [
+      { bead_id: 'UI-a', lane: 'parallel', index: 1, source: 'fallback' }
+    ]
+  });
+});
+
+test('seats an automatic bundle at the designated lane tail in selection order', async () => {
+  const body = {
+    root_dir: workspace,
+    auto_position: true,
+    bead_ids: ['UI-z', 'UI-a'],
+    lane: 's1',
+    expected_revision: 0
+  };
+
+  const result = await postPlaceBundle(body);
+
+  expect(result.body).toMatchObject({
+    applied: true,
+    revision: 1,
+    positions: [
+      { bead_id: 'UI-z', lane: 's1', index: 0 },
+      { bead_id: 'UI-a', lane: 's1', index: 1 }
+    ]
+  });
+});
+
+test('rejects a fabricated preview instead of treating it as automatic selection', async () => {
+  const result = await postPlace({
+    root_dir: workspace,
+    bead_id: 'UI-a',
+    auto_position: true,
+    expected_revision: 0,
+    append_preview: {}
+  });
+
+  expect(result.status).toBe(400);
+  expect(getWorkerRuntime().queueStore.snapshot(workspace).revision).toBe(0);
 });
 
 test('rejects a place without expected_revision', async () => {

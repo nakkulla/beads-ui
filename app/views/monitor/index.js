@@ -27,6 +27,10 @@ import {
   normalizeDoneRange
 } from '../../data/closed-range.js';
 import { prCounts } from '../../data/pr-counts.js';
+import {
+  queueActionTransport,
+  resumeSelection
+} from '../../data/queue-actions.js';
 import { formatAttemptTuple } from '../../utils/attempt-display.js';
 import { createChipPresetToggle } from '../../utils/chip-preset-binding.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
@@ -531,7 +535,18 @@ export function createMonitorView(mount_element, options) {
   const log = debug('views:monitor');
   const gotoIssue = options.gotoIssue;
   const pipelineStore = options.pipelineStore;
-  const transport = options.transport;
+  const transport = queueActionTransport(
+    options.transport,
+    (root_dir) => {
+      const queue = queueOf(root_dir);
+      return queue.revision !== undefined
+        ? queue
+        : pipelineStore
+            ?.getWorkspacesState?.()
+            .find((row) => row.root_dir === root_dir);
+    },
+    (message) => showToast(message, 'error', 3200)
+  );
 
   /** @type {Set<string>} */
   const external_actions = new Set();
@@ -957,7 +972,7 @@ export function createMonitorView(mount_element, options) {
       root_dir,
       expected_revision: revision
     });
-    if (res && res.conflict && retry_conflict) {
+    if (res && res.conflict && retry_conflict && !res.guarded) {
       if (res.queue) {
         adoptResponse(root_dir, res.queue);
         adopted = true;
@@ -1370,13 +1385,28 @@ export function createMonitorView(mount_element, options) {
         revision,
         request.type !== 'worker-merge-direct'
       );
+    } catch {
+      showToast(
+        bead_id +
+          ' · 머지 접수 결과 미확인. 연결 복구 후 현재 요청을 확인하세요.',
+        'error',
+        3200
+      );
+      return;
     } finally {
       merge_pending.delete(key);
       doRender();
     }
     // The same refusal notice as the Worker tab (UI-aui8 §3.10) — a GitHub
     // refusal must not read as a dead button here either.
-    if (res && !res.applied && !res.conflict) {
+    if (res?.conflict && !res.guarded) {
+      showToast(
+        bead_id +
+          ' · PR 또는 머지 요청이 바뀌었습니다. 최신 커밋을 확인하세요.',
+        'error',
+        3200
+      );
+    } else if (res && !res.applied && !res.conflict) {
       showToast(
         mergeQueueRefusalText(res.reason, res.failure_class),
         'error',
@@ -1670,16 +1700,22 @@ export function createMonitorView(mount_element, options) {
    * 단위 액션이고 revision도 레포마다 다르다.
    */
   async function mergeQueueAddAll() {
-    /** @type {Map<string, number>} */
+    /** @type {Map<string, {revision:number, ids:string[]}>} */
     const targets = new Map();
     // 보관 행만 남은 레포에는 보낼 것이 없다 (UI-sd12 §3.3).
     for (const item of pr_rows.filter((row) => !row.shelved)) {
       if (!targets.has(item.root_dir)) {
-        targets.set(item.root_dir, item.expected_revision);
+        targets.set(item.root_dir, {
+          revision: item.expected_revision,
+          ids: []
+        });
       }
+      targets.get(item.root_dir)?.ids.push(item.id);
     }
-    for (const [root_dir, revision] of targets) {
-      await sendCas('worker-merge-queue-add-all', {}, root_dir, revision);
+    for (const [root_dir, { revision, ids }] of targets) {
+      const payload =
+        queueOf(root_dir).queue_actions === 1 ? { targets: ids } : {};
+      await sendCas('worker-merge-queue-add-all', payload, root_dir, revision);
     }
   }
 
@@ -3592,7 +3628,7 @@ export function createMonitorView(mount_element, options) {
         kind: resume_kind,
         tuple: item ? formatAttemptTuple(item) : ''
       },
-      transport: (payload) =>
+      transport: resumeSelection((payload) =>
         sendCas(
           'worker-attempt-resume',
           { attempt_id, ...base_payload, ...payload },
@@ -3601,6 +3637,7 @@ export function createMonitorView(mount_element, options) {
             casOf(bead_id, root_dir).revision,
           false
         )
+      )
       // `adopt`는 넘기지 않는다 — `sendCas`가 응답의 큐를 `exec_adopted`에
       // 이미 채택하고, 위 revision 읽기가 그 값을 본다.
     });

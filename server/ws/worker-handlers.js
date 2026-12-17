@@ -47,6 +47,7 @@ import {
   computePlacement,
   isLonePlace,
   movablePositions,
+  registrationPlan,
   waitingLayout
 } from '../../app/utils/placement/compute.js';
 import {
@@ -196,12 +197,21 @@ import {
   usageResetGraceMs,
   usageUnknownResetMs
 } from '../worker/provider-health.js';
+import { actionKeys } from '../worker/queue-actions.js';
 import { onQueueChanged } from '../worker/queue-events.js';
 import {
   placeBundleInQueue,
   placeBundleShapeOf
 } from '../worker/queue-place-bundle.js';
 import { placeBeadInQueue, placePlanInQueue } from '../worker/queue-place.js';
+import {
+  finalizeReplan,
+  registrationEdges,
+  registrationRefusal,
+  replanPositions,
+  validAutoPosition,
+  validReplanSelection
+} from '../worker/queue-registration.js';
 import { removeBeadFromQueue } from '../worker/queue-remove.js';
 import {
   APPLIED_PRESET_FIELDS,
@@ -821,6 +831,41 @@ function mutationWorkspaceOf(ws, req) {
         )
       )
     );
+    return null;
+  }
+  const p = /** @type {any} */ (req.payload);
+  const automatic =
+    p?.auto_position === true &&
+    [
+      'worker-queue-place',
+      'worker-queue-place-bundle',
+      'worker-queue-replan'
+    ].includes(req.type);
+  if (p?.queue_actions === 1 && !automatic) {
+    const store = queueStore();
+    const queue = store.snapshot(key);
+    const keys = actionKeys(queue, req.type, p);
+    if (
+      !keys.length ||
+      !store.actionRevisionMatches(key, revisionOf(p), keys)
+    ) {
+      ws.send(
+        JSON.stringify(
+          makeOk(req, {
+            applied: false,
+            conflict: true,
+            reason: 'selection_changed',
+            bead_id: p.bead_id,
+            attempt_id: p.attempt_id,
+            queue: decorateQueue(key, queue)
+          })
+        )
+      );
+      return null;
+    }
+    // Pass the checked revision to synchronous legacy operations. Placement
+    // and direct merge repeat the scoped check after their last async read.
+    p.expected_revision = queue.revision;
   }
   return key;
 }
@@ -5419,6 +5464,8 @@ export function decorateQueue(
     // boolean the queue itself carries — the snapshot never authors a second
     // meaning for either.
     merge_direct: true,
+    auto_position: true,
+    queue_actions: 1,
     manual_merge_continuation: MANUAL_MERGE_CONTINUATION,
     runner_catalog,
     ...(claude_account_catalog || codex_account_catalog
@@ -7185,13 +7232,22 @@ export function handleUnsubscribeWorkerQueue(ws, req) {
  * @param {string} workspace_key
  * @param {import('../worker/queue-store.js').QueueOpResult} result
  * @param {boolean} [notify] - False when the shared body already fanned out.
+ * @param {import('../../app/utils/placement/apply.js').Position[]} [positions]
  */
-function replyMutation(ws, req, workspace_key, result, notify = true) {
+function replyMutation(
+  ws,
+  req,
+  workspace_key,
+  result,
+  notify = true,
+  positions
+) {
   ws.send(
     JSON.stringify(
       makeOk(req, {
         applied: result.ok,
         ...result.batch,
+        ...(positions ? { positions, revision: result.queue.revision } : {}),
         conflict: result.conflict,
         queue: decorateQueue(workspace_key, /** @type {any} */ (result.queue))
       })
@@ -7307,7 +7363,7 @@ function placementPriority(workspace, snapshot) {
  */
 export async function handleWorkerQueuePlace(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
-  if (typeof p.bead_id !== 'string') {
+  if (typeof p.bead_id !== 'string' || !validAutoPosition(p, false, true)) {
     ws.send(
       JSON.stringify(
         makeError(req, 'bad_request', 'payload requires { bead_id: string }')
@@ -7321,6 +7377,9 @@ export async function handleWorkerQueuePlace(ws, req) {
   }
   const outcome = await placeBeadInQueue(key, {
     bead_id: p.bead_id,
+    auto_position: p.auto_position,
+    queue_actions: p.queue_actions,
+    ...(p.auto_position ? { placement_strategy: p.placement_strategy } : {}),
     request_origin: { source: 'ui_placement' },
     lane: typeof p.lane === 'string' ? p.lane : undefined,
     index: typeof p.index === 'number' ? p.index : undefined,
@@ -7334,6 +7393,19 @@ export async function handleWorkerQueuePlace(ws, req) {
         }),
     expected_revision: revisionOf(p)
   });
+  if (p.auto_position) {
+    const { queue, ...result } = outcome;
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          ...result,
+          revision: queue.revision,
+          queue: decorateQueue(key, queue)
+        })
+      )
+    );
+    return;
+  }
   if (typeof outcome.admission_reason === 'string') {
     // The refusal's own fanout already happened inside the shared body; this
     // reply only carries the reason back to the client that asked.
@@ -7349,11 +7421,17 @@ export async function handleWorkerQueuePlace(ws, req) {
     );
     return;
   }
-  replyMutation(ws, req, key, {
-    ok: outcome.applied,
-    conflict: outcome.conflict,
-    queue: outcome.queue
-  });
+  replyMutation(
+    ws,
+    req,
+    key,
+    {
+      ok: outcome.applied,
+      conflict: outcome.conflict,
+      queue: outcome.queue
+    },
+    false
+  );
 }
 
 /**
@@ -7454,7 +7532,11 @@ export async function handleWorkerQueuePlacePlan(ws, req) {
  */
 export async function handleWorkerQueuePlaceBundle(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
-  if (typeof p.lane !== 'string' || !/^s[1-5]$/.test(p.lane)) {
+  if (
+    !validAutoPosition(p, true, true) ||
+    (!p.auto_position &&
+      (typeof p.lane !== 'string' || !/^s[1-5]$/.test(p.lane)))
+  ) {
     ws.send(
       JSON.stringify(
         makeError(
@@ -7485,6 +7567,9 @@ export async function handleWorkerQueuePlaceBundle(ws, req) {
   }
   const outcome = await placeBundleInQueue(key, {
     lane: p.lane,
+    auto_position: p.auto_position,
+    index: p.index,
+    ...(p.auto_position ? { placement_strategy: p.placement_strategy } : {}),
     binds: shape.binds,
     steps: shape.steps,
     ...(p.append_preview === undefined
@@ -7502,6 +7587,9 @@ export async function handleWorkerQueuePlaceBundle(ws, req) {
       makeOk(req, {
         applied: outcome.applied,
         conflict: outcome.conflict,
+        ...(p.auto_position
+          ? { positions: outcome.positions, revision: outcome.queue.revision }
+          : {}),
         ...(outcome.reason ? { reason: outcome.reason } : {}),
         ...(outcome.admission_reason
           ? {
@@ -7629,12 +7717,14 @@ export async function handleWorkerQueueReplan(ws, req) {
     return;
   }
   const p = /** @type {any} */ (req.payload || {});
+  const automatic = p.auto_position === true;
   const strings = (/** @type {unknown} */ value) =>
     Array.isArray(value) && value.every((id) => typeof id === 'string');
   if (
     (p.placement_strategy !== undefined &&
       !isPlacementStrategy(p.placement_strategy)) ||
     !strings(p.chosen) ||
+    new Set(p.chosen).size !== p.chosen.length ||
     !strings(p.unchecked) ||
     !strings(p.display_order) ||
     !p.layout ||
@@ -7656,7 +7746,15 @@ export async function handleWorkerQueueReplan(ws, req) {
       conflict: true,
       queue: snapshot()
     });
-  if (snapshot().revision !== p.expected_revision) {
+  const matches = () =>
+    automatic
+      ? queueStore().actionRevisionMatches(
+          key,
+          revisionOf(p),
+          actionKeys(snapshot(), req.type, p)
+        )
+      : snapshot().revision === p.expected_revision;
+  if (!matches()) {
     refuse();
     return;
   }
@@ -7665,12 +7763,20 @@ export async function handleWorkerQueueReplan(ws, req) {
       .filter(isPlaceableCandidate)
       .map((row) => row.bead_id)
   );
-  if (p.chosen.some((/** @type {string} */ id) => !available.has(id))) {
+  if (
+    (!automatic &&
+      p.chosen.some((/** @type {string} */ id) => !available.has(id))) ||
+    p.chosen.some((/** @type {string} */ id) => p.unchecked.includes(id))
+  ) {
     refuse();
     return;
   }
   const before = waitingLayout(snapshot());
   const proposed_ids = new Set(Object.values(p.layout).flat());
+  if (automatic && !validReplanSelection(snapshot(), p)) {
+    refuse();
+    return;
+  }
   const changed = new Set(
     p.chosen.filter((/** @type {string} */ id) => proposed_ids.has(id))
   );
@@ -7683,14 +7789,27 @@ export async function handleWorkerQueueReplan(ws, req) {
   }
   /** @type {string[]} */
   const stale = [];
+  /** @type {{blocker:string,blockee:string}[]} */
+  const edges = [];
   for (const id of changed) {
-    const admission = await checkWorkerQueueAdmission(key, id);
-    if (!admission.ok) {
+    const admission = await checkWorkerQueueAdmission(key, id, automatic);
+    if (
+      !admission.ok ||
+      (automatic &&
+        p.chosen.includes(id) &&
+        (registrationRefusal(admission, id) ||
+          (!available.has(id) &&
+            (admission.issue?.id !== id ||
+              admission.issue?.status !== 'open'))))
+    ) {
       refuse();
       return;
     }
     if (admission.stale) {
       stale.push(id);
+    }
+    if (automatic) {
+      edges.push(...registrationEdges(id, admission));
     }
   }
   const queue = /** @type {any} */ (decorateQueue(key, snapshot()));
@@ -7701,12 +7820,15 @@ export async function handleWorkerQueueReplan(ws, req) {
     strategy
   );
   if (
-    queue.revision !== p.expected_revision ||
-    !queue.placement_status ||
-    p.chosen.some(
-      (/** @type {string} */ id) =>
-        !['ready', 'fixed_only', 'no_counterpart'].includes(statuses[id]?.state)
-    )
+    !matches() ||
+    (!automatic &&
+      (!queue.placement_status ||
+        p.chosen.some(
+          (/** @type {string} */ id) =>
+            !['ready', 'fixed_only', 'no_counterpart'].includes(
+              statuses[id]?.state
+            )
+        )))
   ) {
     refuse();
     return;
@@ -7717,11 +7839,15 @@ export async function handleWorkerQueueReplan(ws, req) {
       ['ready', 'fixed_only', 'no_counterpart'].includes(statuses[id].state) &&
       !p.unchecked.includes(id)
   );
-  if (canonicalJson(ready.sort()) !== canonicalJson([...p.chosen].sort())) {
+  if (
+    !automatic &&
+    canonicalJson(ready.sort()) !== canonicalJson([...p.chosen].sort())
+  ) {
     refuse();
     return;
   }
   if (
+    !automatic &&
     waiting.some(
       (id) =>
         !['ready', 'fixed_only', 'no_counterpart'].includes(
@@ -7732,7 +7858,7 @@ export async function handleWorkerQueueReplan(ws, req) {
     refuse();
     return;
   }
-  const plan = computePlacement({
+  const plan = (automatic ? registrationPlan : computePlacement)({
     mode: 'replan',
     placement_strategy: strategy,
     queue,
@@ -7742,11 +7868,30 @@ export async function handleWorkerQueueReplan(ws, req) {
     priority: placementPriority(key, queue),
     pins: p.pins
   });
-  if (plan.blocked || canonicalJson(plan.layout) !== canonicalJson(p.layout)) {
+  const layout = automatic ? plan.layout : p.layout;
+  if (automatic) {
+    for (const lane of Object.keys(layout)) {
+      edges.push(...laneBlocksEdges(key, queue, lane, layout[lane]));
+    }
+    if (!finalizeReplan(queue, plan, p.layout, edges)) {
+      refuse();
+      return;
+    }
+  }
+  if (
+    plan.blocked ||
+    (!automatic && canonicalJson(plan.layout) !== canonicalJson(p.layout)) ||
+    (automatic &&
+      Object.entries(before).some(([lane, ids]) =>
+        ids.some(
+          (id, index) => layout[lane]?.[index] !== id && !changed.has(id)
+        )
+      ))
+  ) {
     refuse();
     return;
   }
-  if (canonicalJson(before) === canonicalJson(p.layout)) {
+  if (canonicalJson(before) === canonicalJson(layout)) {
     if (strategy !== queue.placement_strategy) {
       replyMutation(
         ws,
@@ -7754,7 +7899,7 @@ export async function handleWorkerQueueReplan(ws, req) {
         key,
         queueStore().setPlacementStrategy(key, {
           placement_strategy: strategy,
-          expected_revision: p.expected_revision
+          expected_revision: queue.revision
         })
       );
     } else {
@@ -7769,14 +7914,21 @@ export async function handleWorkerQueueReplan(ws, req) {
     return;
   }
   const result = queueStore().replan(key, {
-    expected_revision: p.expected_revision,
+    expected_revision: queue.revision,
     placement_strategy: p.placement_strategy,
-    layout: p.layout,
+    layout,
     pins: plan.pins || {},
     added: plan.added || [],
     stale
   });
-  replyMutation(ws, req, key, result);
+  replyMutation(
+    ws,
+    req,
+    key,
+    result,
+    true,
+    automatic && result.ok ? replanPositions(result.queue, plan) : undefined
+  );
   if (result.ok) {
     void tickWorkerQueue(key).catch((err) => log('tick after replan: %o', err));
   }
@@ -9207,6 +9359,7 @@ export async function handleWorkerMergeDirect(ws, req) {
           'pr_url',
           'head_sha',
           'target_base',
+          'queue_actions',
           'expected_revision'
         ].includes(key)
     )
@@ -9409,7 +9562,8 @@ export function handleWorkerMergeQueueAddAll(ws, req) {
     return;
   }
   const result = enrollWorkerMergeCandidates(key, {
-    expected_revision: revisionOf(p)
+    expected_revision: revisionOf(p),
+    ...(p.queue_actions === 1 ? { targets: p.targets } : {})
   });
   const queue = /** @type {any} */ (result.queue || queueStore().snapshot(key));
   if (!result.applied) {
@@ -9628,6 +9782,7 @@ export function handleWorkerMergeQueueRemove(ws, req) {
     const result = queueStore().cancelMerge(key, {
       expected_revision: revisionOf(p),
       all: true,
+      ...(p.queue_actions === 1 ? { targets: p.targets } : {}),
       keep: state ? state.active : null
     });
     ws.send(

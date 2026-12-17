@@ -9,7 +9,8 @@ import {
   REFERENCE_CONFIDENCE,
   placementPairKey,
   placementStrategy,
-  projectRelation
+  projectRelation,
+  projectStatuses
 } from '../../../server/placement/wire.js';
 import { activeBeadIds } from '../active-attempts.js';
 import { orderLaneByBlocks } from './lane-order.js';
@@ -114,6 +115,7 @@ import { occupancyReader } from './occupancy.js';
  * One candidate's place in the plan.
  *
  * @typedef {Object} PlannedPlacement
+ * @property {string} [fallback] - Why the selected candidate uses the parallel tail.
  * @property {string} id
  * @property {number} number - 1-based apply order among every `move` and
  * `place` step; also the number drawn.
@@ -151,6 +153,7 @@ import { occupancyReader } from './occupancy.js';
 /**
  * @typedef {{a:string,b:string,paths:string[],reason:'merge_only'|'independent'|'unknown'}} MergeRisk
  * @typedef {Object} PlacementPlan
+ * @property {boolean} [auto_position]
  * @property {PlacementStrategy} [placement_strategy]
  * @property {PlacementStrategy} [saved_strategy]
  * @property {MergeRisk[]} [merge_risks]
@@ -610,6 +613,138 @@ export function computePlacement(input) {
     // Each retry fixes or removes one member, then plans its partners afresh.
     (result.waiting ? retained : omitted).push(result.issue);
   }
+}
+
+/**
+ * A recommendation can choose a seat only for the selected candidates. Run
+ * the planner with the usable subset first, then append the rest in the
+ * caller's order. Unjudged waiting rows stay pinned during a full replan.
+ *
+ * @param {PlacementInput} input
+ * @param {string} [failure]
+ * @returns {PlacementPlan}
+ */
+export function registrationPlan(input, failure) {
+  const { queue, mode } = input;
+  const strategy =
+    input.placement_strategy || placementStrategy(queue.placement_strategy);
+  const chosen = [...new Set(input.chosen)];
+  const statuses = projectStatuses(queue.placement_status, strategy);
+  const waiting = projectStatuses(queue.placement_waiting_status, strategy);
+  /** @param {string|undefined} state */
+  const ready = (state) =>
+    ['ready', 'fixed_only', 'no_counterpart'].includes(state || '');
+  const pins = { ...input.pins };
+  if (mode === 'replan') {
+    for (const [id, position] of Object.entries(movablePositions(queue))) {
+      if (!ready(waiting[id]?.state)) {
+        pins[id] = position;
+      }
+    }
+  }
+  const usable = chosen.filter((id) => ready(statuses[id]?.state));
+  const plan = computePlacement({
+    ...input,
+    pins,
+    chosen: usable,
+    placement_strategy: strategy
+  });
+  const unsupported = plan.order.filter(
+    (row) =>
+      usable.includes(row.id) &&
+      (serialLaneNumber(row.lane) > plan.configured_lane_count ||
+        (mode !== 'replan' &&
+          row.bundle_steps.some((step) => step.kind !== 'place')))
+  );
+  if (unsupported.length) {
+    const omitted = new Set(unsupported.map((row) => row.id));
+    return registrationPlan(
+      {
+        ...input,
+        queue: {
+          ...queue,
+          placement_status: Object.fromEntries(
+            Object.entries(statuses).filter(([id]) => !omitted.has(id))
+          )
+        },
+        chosen
+      },
+      'lane_or_move_required'
+    );
+  }
+  plan.user_pins = input.pins || {};
+  plan.auto_position = queue.auto_position === true;
+  plan.selected = chosen;
+  const parallel = plan.layout.parallel || [];
+  const seated = new Set(Object.values(plan.layout).flat());
+  const active = new Set([
+    ...idsOf(queue.pr_wait),
+    ...activeBeadIds(objectOf(queue.attempts), new Map())
+  ]);
+  for (const id of chosen) {
+    if (seated.has(id) || active.has(id)) {
+      continue;
+    }
+    const index = parallel.length;
+    const before = parallel[index - 1] ?? null;
+    const number = plan.order.length + 1;
+    const bundle = plan.bundles.length;
+    /** @type {BundleStep[]} */
+    const steps = [
+      {
+        kind: 'place',
+        id,
+        from_lane: null,
+        from_index: null,
+        from_state: null,
+        index,
+        final_index: index,
+        before,
+        number
+      }
+    ];
+    /** @type {PlannedPlacement} */
+    const row = {
+      id,
+      number,
+      bundle,
+      lane: 'parallel',
+      index,
+      final_index: index,
+      before,
+      reasons: [],
+      references: [],
+      outside: [],
+      pulled: [],
+      warnings: [],
+      pair_counts: {
+        total: 0,
+        conflict: 0,
+        order: 0,
+        independent: 0,
+        unknown: 0
+      },
+      only_unknown: true,
+      judged_at: null,
+      bundle_steps: steps,
+      fallback:
+        statuses[id]?.reason ||
+        (ready(statuses[id]?.state)
+          ? 'no_placeable_candidate'
+          : statuses[id]?.state) ||
+        failure ||
+        (queue.placement_status
+          ? 'candidate_missing'
+          : 'placement_service_missing')
+    };
+    plan.bundles.push({ bundle, lane: 'parallel', members: [id], steps });
+    plan.by_id[id] = row;
+    plan.order.push(row);
+    plan.added?.push(id);
+    parallel.push(id);
+  }
+  plan.layout.parallel = parallel;
+  return plan;
 }
 
 /**

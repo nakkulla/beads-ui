@@ -8,6 +8,7 @@ import {
   bundleStepText,
   candidatePlacement,
   createPlacementPreview,
+  fullPlacementPlan,
   placeMenuLanes,
   placementFromFacts,
   placementOrderOf,
@@ -21,6 +22,19 @@ import { createWorkspaceAdapter } from './workspace-adapter.js';
 const RECEIPT = 'codex@' + 'a'.repeat(40);
 
 const SORT = normalizeCandidateSort(null);
+
+test('keeps selected candidates in order even when judgment is missing or pending', () => {
+  const queue = queueOf({
+    auto_position: true,
+    placement_status: { B: { state: 'pending' }, C: { state: 'unavailable' } }
+  });
+  const order = placementOrderOf([{ id: 'A' }, { id: 'B' }, { id: 'C' }]);
+
+  const preview = fullPlacementPlan(queue, order, new Map([['B', false]]));
+
+  expect(preview.plan.layout.parallel).toEqual(['A', 'C']);
+  expect(preview.base.layout.parallel).toEqual(['A', 'B', 'C']);
+});
 
 /**
  * @param {Partial<any>} [over]

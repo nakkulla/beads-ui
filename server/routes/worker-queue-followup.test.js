@@ -78,15 +78,17 @@ function queueInSerialLane(bead_id) {
   });
 }
 
-/** @param {number} [index] */
-async function submit(index) {
+/** @param {number} [index]
+ * @param {Record<string,unknown>} [options] */
+async function submit(index, options = {}) {
   const body = {
     root_dir: workspace,
     bead_id: 'UI-child',
     lane: 's1',
     index,
     expected_revision:
-      getWorkerRuntime().queueStore.snapshot(workspace).revision
+      getWorkerRuntime().queueStore.snapshot(workspace).revision,
+    ...options
   };
   const res = {
     set: vi.fn().mockReturnThis(),
@@ -99,6 +101,27 @@ async function submit(index) {
   );
   return res.json.mock.calls[0][0];
 }
+
+test('recovers a chosen automatic seat once after response loss and restart', async () => {
+  seedParent();
+  show.mockResolvedValue({ ok: true, data: followup });
+  const request = {
+    expected_revision: 1,
+    auto_position: true,
+    lane: undefined
+  };
+  await submit(undefined, request);
+  __resetWorkerRuntimeForTest();
+
+  const response = await submit(undefined, request);
+
+  expect(response.positions).toMatchObject([
+    { bead_id: 'UI-child', source: 'reused', lane: 'parallel', index: 0 }
+  ]);
+  expect(getWorkerRuntime().queueStore.snapshot(workspace).queue).toHaveLength(
+    1
+  );
+});
 
 test('keeps synchronous admission for an explicit handoff with an unpublished blocker', async () => {
   seedParent();

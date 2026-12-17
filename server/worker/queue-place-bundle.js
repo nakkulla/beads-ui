@@ -7,8 +7,7 @@
  * order. Writing it as ONE store CAS leaves no gap between the steps for a
  * partner or the candidate to start in, and no half-applied bundle.
  *
- * This module holds NO judgement of its own: the lane and every step come from
- * the caller (ADR UI-hf8v). What it owns is the admission → CAS write →
+ * Automatic requests name the approved members only. Both paths share admission → CAS write →
  * admission-record → fanout → tick sequence both entry points must run alike.
  *
  * @import { Queue } from './queue-store.js'
@@ -21,6 +20,13 @@ import { debug } from '../logging.js';
 import { fanout, laneBlocksEdges } from '../ws/worker-handlers.js';
 import { checkWorkerQueueAdmission, tickWorkerQueue } from './attach.js';
 import { authoringFailure } from './authoring-placement.js';
+import {
+  actualPositions,
+  registeredPosition,
+  registrationEdges,
+  registrationRefusal,
+  registrationSeats
+} from './queue-registration.js';
 import { getWorkerRuntime } from './runtime.js';
 import { matchesSharedRequest } from './shared-design.js';
 
@@ -28,6 +34,8 @@ const log = debug('worker:queue-place-bundle');
 
 /**
  * @typedef {Object} PlaceBundleInput
+ * @property {boolean} [auto_position]
+ * @property {number} [index]
  * @property {string} lane - The serial lane (`s1`..`s5`) the bundle seats in.
  * @property {string[]} binds - At most one bead to bind to the lane.
  * @property {Array<{ bead_id: string, index: number }>} steps - The beads to
@@ -44,6 +52,7 @@ const log = debug('worker:queue-place-bundle');
 
 /**
  * @typedef {Object} PlaceBundleOutcome
+ * @property {import('../../app/utils/placement/apply.js').Position[]} [positions]
  * @property {boolean} applied - True when the whole bundle was written.
  * @property {boolean} conflict - True when the revision CAS rejected it.
  * @property {string} [reason] - The store's reason when it refused the bundle
@@ -125,6 +134,17 @@ function isWaiting(queue, bead_id) {
  * @returns {{ binds: string[], steps: Array<{ bead_id: string, index: number }> }|null}
  */
 export function placeBundleShapeOf(payload) {
+  if (payload.auto_position === true && Array.isArray(payload.bead_ids)) {
+    return {
+      binds: [],
+      steps: payload.bead_ids.map(
+        (/** @type {string} */ bead_id, /** @type {number} */ index) => ({
+          bead_id,
+          index
+        })
+      )
+    };
+  }
   const binds = payload.binds;
   const steps = payload.steps;
   if (
@@ -167,9 +187,11 @@ export function placeBundleShapeOf(payload) {
  * @returns {Promise<PlaceBundleOutcome>}
  */
 export async function placeBundleInQueue(workspace_key, input) {
-  const { lane, binds, steps, expected_revision } = input;
+  const { binds, expected_revision } = input;
+  let { lane, steps } = input;
   const before = queueStore().snapshot(workspace_key);
   if (
+    !input.auto_position &&
     !queueStore().placementRevisionMatches(workspace_key, expected_revision)
   ) {
     return { applied: false, conflict: true, queue: before };
@@ -181,13 +203,14 @@ export async function placeBundleInQueue(workspace_key, input) {
   const checked_steps = [];
   for (const step of steps) {
     const waiting = isWaiting(before, step.bead_id);
-    if (waiting && !input.shared_request) {
+    if (waiting && !input.shared_request && !input.auto_position) {
       continue;
     }
     const admission = await admitBead(workspace_key, step.bead_id);
     checked_steps.push(admission);
     if (
       waiting &&
+      !input.auto_position &&
       !admission.shared &&
       !admission.reason?.startsWith('shared_spec_')
     ) {
@@ -210,7 +233,7 @@ export async function placeBundleInQueue(workspace_key, input) {
   const selection = input.shared_selection;
   if (
     !refusal &&
-    (input.shared_request || selection) &&
+    (input.shared_request || selection || input.auto_position) &&
     ((selection
       ? !checked_steps.every(
           (entry, i) =>
@@ -243,7 +266,10 @@ export async function placeBundleInQueue(workspace_key, input) {
       expected_revision,
       input.authoring.proof.session,
       checked,
-      valid
+      valid,
+      input.auto_position
+        ? { proof: input.authoring.proof, admissions: checked_steps }
+        : undefined
     );
     if (failure) {
       return failure;
@@ -257,7 +283,64 @@ export async function placeBundleInQueue(workspace_key, input) {
   if (input.matches_preview && !input.matches_preview(current)) {
     return { applied: false, conflict: true, queue: current };
   }
+  /** @type {PlaceBundleOutcome['positions']} */
+  let positions;
+  if (input.auto_position) {
+    const existing = incoming.flatMap(
+      (id) => registeredPosition(current, id) || []
+    );
+    if (
+      existing.length === incoming.length &&
+      expected_revision >= 0 &&
+      expected_revision <= current.revision
+    ) {
+      return {
+        applied: true,
+        conflict: false,
+        positions: existing,
+        queue: current
+      };
+    }
+    if (existing.length || binds.length) {
+      return {
+        applied: false,
+        conflict: true,
+        reason: 'bundle_changed',
+        queue: current
+      };
+    }
+    for (const [i, admission] of checked_steps.entries()) {
+      const reason = registrationRefusal(admission, incoming[i]);
+      if (reason) {
+        return {
+          applied: false,
+          conflict: false,
+          reason,
+          bead_id: incoming[i],
+          queue: current
+        };
+      }
+    }
+    const choice = registrationSeats(workspace_key, current, incoming, input);
+    if ('error' in choice) {
+      return {
+        applied: false,
+        conflict: choice.conflict,
+        reason: choice.error,
+        queue: current
+      };
+    }
+    lane = choice.lane;
+    positions = choice.positions;
+    steps = incoming.map((bead_id, i) => ({
+      bead_id,
+      index: choice.index + i
+    }));
+  }
   const blocks_edges = laneBlocksEdges(workspace_key, current, lane, incoming);
+  for (const { id, admission } of added) {
+    blocks_edges.push(...registrationEdges(id, admission));
+  }
   for (const target of selection?.targets || []) {
     for (const blocker of target.needs) {
       if (
@@ -270,7 +353,10 @@ export async function placeBundleInQueue(workspace_key, input) {
     }
   }
   const result = queueStore().placeBundle(workspace_key, {
-    expected_revision,
+    expected_revision: input.auto_position
+      ? current.revision
+      : expected_revision,
+    auto_position: input.auto_position,
     lane,
     binds,
     steps,
@@ -299,5 +385,10 @@ export async function placeBundleInQueue(workspace_key, input) {
   Promise.resolve(tickWorkerQueue(workspace_key)).catch((err) => {
     log('worker tick after bundle place failed for %s: %o', workspace_key, err);
   });
-  return { applied: true, conflict: false, queue };
+  return {
+    applied: true,
+    conflict: false,
+    ...(positions ? { positions: actualPositions(queue, positions) } : {}),
+    queue
+  };
 }

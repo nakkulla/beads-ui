@@ -49,6 +49,19 @@ import { ensureUsageReceiptInbox } from './usage-receipts.js';
 let tmp_state;
 const WS = '/tmp/example-workspace/project-a';
 
+test('keeps the revision for an unchanged slot limit', () => {
+  const store = createQueueStore();
+  const initial = store.snapshot(WS);
+
+  const result = store.setSlots(WS, {
+    slots: initial.slots,
+    expected_revision: initial.revision
+  });
+
+  expect(result.ok).toBe(true);
+  expect(result.queue.revision).toBe(initial.revision);
+});
+
 test('refuses a replan that would move the waiting row of a running review', () => {
   const store = createQueueStore();
   store.place(WS, {

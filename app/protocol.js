@@ -566,6 +566,8 @@ export const MESSAGE_TYPES = /** @type {const} */ ([
   'unsubscribe-worker-queue',
   'worker-queue-snapshot',
   'worker-queue-patch',
+  // auto_position takes bead_id or ordered bead_ids. queue_actions:1 opts
+  // into action-specific comparisons with the original expected_revision.
   'worker-queue-place',
   'worker-queue-place-plan',
   // One placement-plan 묶음 in one CAS (UI-blx2 §3.4): bind at most one

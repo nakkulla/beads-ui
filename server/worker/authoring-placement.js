@@ -6,12 +6,52 @@ import { runShell } from '../bd.js';
 import { debug } from '../logging.js';
 import { resolveDotfilesRoot, resolveWorkflowPython } from './attempt-facts.js';
 import { authoringVerification } from './authoring-evidence.js';
+import { targetKeys } from './queue-actions.js';
 import { verifySharedAuthoring } from './shared-authoring.js';
+import { authoringDecision, sha256 } from './shared-design.js';
 
 /** @import { AuthoringVerification } from './authoring-evidence.js' */
 /** @import { Queue } from './queue-store.js' */
 
 /** @typedef {{proof: AuthoringVerification, verify: (queue: Queue) => Promise<boolean>}} PlacementAuthorization */
+
+/**
+ * Only the decision authenticated by the verifier can identify the ordered
+ * prefix it consulted. Older receipts with no readable member list retain
+ * the full placement guard.
+ *
+ * @param {AuthoringVerification} proof
+ * @param {import('./admission.js').AdmissionResult[]} admissions
+ * @returns {string[]|null}
+ */
+function authoringKeys(proof, admissions) {
+  for (const admission of admissions) {
+    const metadata = admission.issue?.metadata;
+    const raw = metadata?.authoring_decision_v1;
+    if (typeof raw !== 'string' || sha256(raw) !== proof.decision_sha256) {
+      continue;
+    }
+    const decision = authoringDecision(metadata);
+    if (
+      decision?.target !== proof.target ||
+      !Array.isArray(decision.members) ||
+      !decision.members.length ||
+      !decision.members.every(
+        (/** @type {any} */ row) => typeof row?.id === 'string' && row.id.length
+      )
+    ) {
+      continue;
+    }
+    return [
+      'authoring_openings:' + proof.session,
+      ...targetKeys(proof.target),
+      ...decision.members.flatMap((/** @type {{id:string}} */ row) =>
+        targetKeys(row.id)
+      )
+    ];
+  }
+  return null;
+}
 
 /**
  * Run synchronously after the last await, including before recording a refusal.
@@ -23,6 +63,7 @@ import { verifySharedAuthoring } from './shared-authoring.js';
  * @param {string} session
  * @param {Queue} checked
  * @param {boolean} valid
+ * @param {{proof:AuthoringVerification,admissions:import('./admission.js').AdmissionResult[]}} [automatic]
  */
 export function authoringFailure(
   store,
@@ -30,13 +71,18 @@ export function authoringFailure(
   revision,
   session,
   checked,
-  valid
+  valid,
+  automatic
 ) {
   const queue = store.snapshot(root);
+  const keys =
+    automatic && authoringKeys(automatic.proof, automatic.admissions);
   // The verifier may have seen a temporary prefix between two identical seats.
   if (
-    !store.placementRevisionMatches(root, revision) ||
-    !store.placementRevisionMatches(root, checked.revision)
+    keys
+      ? !store.actionRevisionMatches(root, revision, keys)
+      : !store.placementRevisionMatches(root, revision) ||
+        !store.placementRevisionMatches(root, checked.revision)
   ) {
     return { applied: false, conflict: true, queue };
   }

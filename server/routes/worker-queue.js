@@ -29,12 +29,14 @@ import { verifyAuthoringPlacement } from '../worker/authoring-placement.js';
 import { validDeployRequest } from '../worker/deploy-exclusion.js';
 import { WAIT_ID_RE } from '../worker/external-wait/contract.js';
 import { recommendPlacement } from '../worker/placement-recommend.js';
+import { targetKeys } from '../worker/queue-actions.js';
 import { emitQueueChanged } from '../worker/queue-events.js';
 import {
   placeBundleInQueue,
   placeBundleShapeOf
 } from '../worker/queue-place-bundle.js';
 import { placeBeadInQueue } from '../worker/queue-place.js';
+import { validAutoPosition } from '../worker/queue-registration.js';
 import { isRelocation, relocateQueue } from '../worker/queue-relocate.js';
 import { removeBeadFromQueue } from '../worker/queue-remove.js';
 import { validRequestRef } from '../worker/request-origin.js';
@@ -351,6 +353,8 @@ export function workerQueueGetHandler(req, res) {
   res.status(200).json({
     ok: true,
     revision: queue.revision,
+    auto_position: true,
+    queue_actions: 1,
     shared_spec_version: SHARED_SPEC_VERSION,
     ...(launch_feedback ? { launch_feedback } : {}),
     serial_lane_count: queue.serial_lane_count,
@@ -416,6 +420,7 @@ export async function workerQueuePlaceHandler(req, res) {
     typeof body.bead_id !== 'string' ||
     body.bead_id.length === 0 ||
     !lane_ok ||
+    !validAutoPosition(body, false) ||
     (has_request_ref && !validRequestRef(body.request_ref)) ||
     !Number.isInteger(body.expected_revision) ||
     (body.index !== undefined && !Number.isInteger(body.index))
@@ -446,7 +451,9 @@ export async function workerQueuePlaceHandler(req, res) {
     ? checkAuthoringPlacement(
         workspace_key,
         body.authoring_verification,
-        body.expected_revision,
+        body.auto_position
+          ? getWorkerRuntime().queueStore.snapshot(workspace_key).revision
+          : body.expected_revision,
         [body.bead_id],
         res,
         body.shared_spec_version === SHARED_SPEC_VERSION
@@ -459,6 +466,7 @@ export async function workerQueuePlaceHandler(req, res) {
     workspace_key,
     {
       bead_id: body.bead_id,
+      auto_position: body.auto_position,
       request_origin:
         !automatic && !opening && has_request_ref
           ? { source: 'hermes_directive', ref: body.request_ref }
@@ -477,6 +485,11 @@ export async function workerQueuePlaceHandler(req, res) {
   );
   if (outcome.reason === 'resolve_verification_invalid') {
     rejectResolveVerification(res);
+    return;
+  }
+  if (body.auto_position) {
+    const { queue, ...result } = outcome;
+    res.status(200).json({ ok: true, ...result, revision: queue.revision });
     return;
   }
   if (typeof outcome.admission_reason === 'string') {
@@ -540,8 +553,9 @@ export async function workerQueuePlaceBundleHandler(req, res) {
   const shape = placeBundleShapeOf(body);
   if (
     workspace_key === null ||
-    typeof body.lane !== 'string' ||
-    !/^s[1-5]$/.test(body.lane) ||
+    !validAutoPosition(body, true) ||
+    (!body.auto_position &&
+      (typeof body.lane !== 'string' || !/^s[1-5]$/.test(body.lane))) ||
     shape === null ||
     !Number.isInteger(body.expected_revision)
   ) {
@@ -554,7 +568,9 @@ export async function workerQueuePlaceBundleHandler(req, res) {
     ? checkAuthoringPlacement(
         workspace_key,
         body.authoring_verification,
-        body.expected_revision,
+        body.auto_position
+          ? getWorkerRuntime().queueStore.snapshot(workspace_key).revision
+          : body.expected_revision,
         shape.steps.map((step) => step.bead_id),
         res,
         body.shared_spec_version === SHARED_SPEC_VERSION
@@ -565,6 +581,8 @@ export async function workerQueuePlaceBundleHandler(req, res) {
   }
   const outcome = await placeBundleInQueue(workspace_key, {
     lane: body.lane,
+    auto_position: body.auto_position,
+    index: body.index,
     binds: shape.binds,
     steps: shape.steps,
     shared_request: {
@@ -574,6 +592,11 @@ export async function workerQueuePlaceBundleHandler(req, res) {
     expected_revision: body.expected_revision,
     ...(proof ? { authoring: proof } : {})
   });
+  if (body.auto_position) {
+    const { queue, ...result } = outcome;
+    res.status(200).json({ ok: true, ...result, revision: queue.revision });
+    return;
+  }
   if (typeof outcome.admission_reason === 'string') {
     res.status(200).json({
       ok: true,
@@ -648,7 +671,15 @@ export function workerQueueRemoveHandler(req, res) {
   }
   const result = removeBeadFromQueue(workspace_key, {
     bead_id: body.bead_id,
-    expected_revision: body.expected_revision
+    expected_revision:
+      body.queue_actions === 1 &&
+      getWorkerRuntime().queueStore.actionRevisionMatches(
+        workspace_key,
+        body.expected_revision,
+        targetKeys(body.bead_id)
+      )
+        ? getWorkerRuntime().queueStore.snapshot(workspace_key).revision
+        : body.expected_revision
   });
   sendQueueResult(res, result);
 }

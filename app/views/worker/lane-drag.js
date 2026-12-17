@@ -174,7 +174,7 @@ export function createLaneDrag(options) {
       expected_revision
     });
     let response = await transport(type, body(revision));
-    if (response?.conflict) {
+    if (response?.conflict && !response.guarded) {
       if (response.queue) {
         adoptQueue?.(root_dir, response.queue);
       }

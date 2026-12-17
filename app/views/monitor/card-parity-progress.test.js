@@ -646,6 +646,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
       for (const send of [workerTransport, monitorTransport]) {
         expect(send).toHaveBeenCalledWith('worker-cleanup-retry', {
           bead_id: 'W-2',
+          queue_actions: 1,
           expected_revision: 7,
           ...(send === monitorTransport ? { root_dir: WS } : {}),
           deploy_retry: {
@@ -820,6 +821,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
         expect(confirm).toHaveBeenCalledTimes(off ? 0 : 2);
         expect(send).toHaveBeenCalledWith('worker-cleanup-retry', {
           bead_id: id,
+          queue_actions: 1,
           expected_revision: 7,
           ...(view === monitor ? { root_dir: WS } : {}),
           skip_failure: {

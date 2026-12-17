@@ -253,7 +253,7 @@ describe('session defaults preset identity', () => {
           }
           store.setOrchestrationDefaults(workspace, {
             expected_revision: store.snapshot(workspace).revision,
-            values: { orchestration_effort: 'high' }
+            values: { orchestration_effort: calls === 1 ? 'high' : null }
           });
           return clear(workspace, input);
         });

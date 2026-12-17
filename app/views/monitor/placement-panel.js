@@ -51,6 +51,8 @@ import {
   placementStopReason,
   placementTitleOf,
   recommendSlot,
+  registrationAvailable,
+  registrationStatus,
   requestPlacementPreview,
   rerenderPlacementCheck
 } from '../worker/placement.js';
@@ -197,7 +199,7 @@ export function createMonitorPlacementPanel(options) {
         const status = queue.placement_status;
         return (
           (!!status && typeof status === 'object') ||
-          isPlacementStrategy(queue.placement_strategy)
+          registrationAvailable(queue)
         );
       })
       .sort((a, b) => a.name.localeCompare(b.name));
@@ -239,8 +241,8 @@ export function createMonitorPlacementPanel(options) {
     const queue = options.queueOf(root_dir);
     const status = queue?.placement_status?.[id];
     if (
-      !isRecommendableState(status?.state) ||
-      !options.candidatesOf(root_dir).some((item) => item.id === id)
+      (!registrationAvailable(queue) && !isRecommendableState(status?.state)) ||
+      !orderOf(root_dir).display_order.includes(id)
     ) {
       return null;
     }
@@ -450,7 +452,8 @@ export function createMonitorPlacementPanel(options) {
           // A newer pipeline push can overtake a conflict or lane-growth reply.
           const current =
             single === selected &&
-            isRecommendableState(queue?.placement_status?.[id]?.state) &&
+            (registrationAvailable(queue) ||
+              isRecommendableState(queue?.placement_status?.[id]?.state)) &&
             !(queue.revision < options.queueOf(root_dir).revision);
           return recompute(queue, current ? chosen : []);
         },
@@ -590,8 +593,14 @@ export function createMonitorPlacementPanel(options) {
       </label>
       ${on ? '' : html`<span class="mon-plan__off">적용 대상에서 뺌</span>`}
       <span class="mon-plan__count"
-        >추천 ${material.ready.length} /
-        ${Object.keys(material.status).length}</span
+        >추천
+        ${registrationAvailable(queue)
+          ? material.base.order.filter((row) => !row.fallback).length
+          : material.ready.length}
+        /
+        ${registrationAvailable(queue)
+          ? material.ready.length
+          : Object.keys(material.status).length}</span
       >
       ${progress
         ? html`<span class="mon-plan__progress"
@@ -720,14 +729,16 @@ export function createMonitorPlacementPanel(options) {
       if (material.length === 0 && !refresh_button.locked) {
         return '';
       }
-      const shown = material.filter(
-        (repo) =>
-          Object.keys(objectOf(options.queueOf(repo.root_dir).placement_status))
-            .length > 0
+      const shown = material.filter((repo) =>
+        registrationAvailable(options.queueOf(repo.root_dir))
+          ? orderOf(repo.root_dir).display_order.length > 0
+          : Object.keys(
+              objectOf(options.queueOf(repo.root_dir).placement_status)
+            ).length > 0
       ).length;
-      const can_replan = material.some((repo) =>
-        hasReplanRows(options.queueOf(repo.root_dir))
-      );
+      const can_replan =
+        shown > 0 ||
+        material.some((repo) => hasReplanRows(options.queueOf(repo.root_dir)));
       const judging = material.filter(
         (repo) => judgingProgress(options.queueOf(repo.root_dir)) !== null
       ).length;
@@ -807,7 +818,10 @@ export function createMonitorPlacementPanel(options) {
         return null;
       }
       const status = objectOf(options.queueOf(root_dir)).placement_status;
-      if (!status || typeof status !== 'object') {
+      if (
+        !registrationAvailable(options.queueOf(root_dir)) &&
+        (!status || typeof status !== 'object')
+      ) {
         return null;
       }
       return fullPlacementPreview(planOf(root_dir));
@@ -817,17 +831,27 @@ export function createMonitorPlacementPanel(options) {
      * @param {string} id
      */
     cardSlot(root_dir, id) {
-      const status = options.queueOf(root_dir)?.placement_status?.[id];
+      const queue = options.queueOf(root_dir);
+      const allow = registrationAvailable(queue);
+      const status = registrationStatus(
+        queue,
+        id,
+        !allow || orderOf(root_dir).display_order.includes(id)
+      );
       if (!single?.plan || single.root_dir !== root_dir || single.id !== id) {
-        return recommendSlot(status);
+        return recommendSlot(status, undefined, allow);
       }
       const { plan, notice } = single;
-      return recommendSlot(status, {
-        id,
-        plan,
-        busy: !!applying || strategy.saving,
-        notice
-      });
+      return recommendSlot(
+        status,
+        {
+          id,
+          plan,
+          busy: !!applying || strategy.saving,
+          notice
+        },
+        allow
+      );
     },
     /**
      * @param {string} root_dir

@@ -6,6 +6,7 @@ import { requestWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
 import { runnableScanSubscriberCount } from '../ws/monitor-handlers.js';
 import { decorateQueue } from '../ws/worker-handlers.js';
 import {
+  automaticPlan,
   createRecommendDemand,
   mergeTargetStatuses,
   recommendPlacement
@@ -281,6 +282,20 @@ test('checks lane growth only for the first bundle that will be sent', () => {
     state: 'ready',
     request: { body: { bead_id: 'UI-a' } }
   });
+});
+
+test('keeps the approved target at the parallel tail when projection fails', () => {
+  const project = projectStatuses({});
+  project.mockImplementation(() => {
+    throw new Error('projection failed');
+  });
+  const snapshot = getWorkerRuntime().queueStore.snapshot(WORKSPACE);
+
+  const plan = automaticPlan(WORKSPACE, snapshot, ['UI-a']);
+
+  expect(plan.order).toMatchObject([
+    { id: 'UI-a', lane: 'parallel', fallback: 'recommend_failed' }
+  ]);
 });
 
 test('returns an unavailable result if projecting the recommendation throws', () => {

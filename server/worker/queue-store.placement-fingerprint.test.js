@@ -469,6 +469,18 @@ test.each(unrelated_changes)(
   }
 );
 
+test('distinguishes a new seat with the same id and timestamp from the cancelled one', () => {
+  const store = createQueueStore({ now: () => 100 });
+  store.place(WS, { bead_id: 'A', expected_revision: 0 });
+  store.remove(WS, { bead_id: 'A', expected_revision: 1 });
+  store.place(WS, { bead_id: 'A', expected_revision: 2 });
+
+  const result = store.remove(WS, { bead_id: 'A', expected_revision: 1 });
+
+  expect(result.conflict).toBe(true);
+  expect(result.queue.queue.map((row) => row.bead_id)).toEqual(['A']);
+});
+
 test('accepts the current placement revision on first load', () => {
   const store = createQueueStore();
 
