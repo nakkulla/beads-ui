@@ -882,6 +882,15 @@ describe('interactive session reconciliation', () => {
     expect(h.store.snapshot(WS).interactive_sessions).toEqual({});
   });
 
+  test('leaves a released PR conversation open after merge', async () => {
+    const h = interactiveFixture({ settled_at: 1, settled_by: 'merged' });
+
+    await h.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(h.launcher.sendExit).not.toHaveBeenCalled();
+    expect(h.launcher.killWindow).not.toHaveBeenCalled();
+  });
+
   test('keeps unsettled panes open even when the bead has a done row', async () => {
     const h = interactiveFixture();
     h.store.moveToDone(WS, { bead_id: 'B1' });

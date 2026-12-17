@@ -305,7 +305,52 @@ export async function reviewReceiptState(
   if ((!shared && !spec_review) || !impl_review) {
     return 'missing';
   }
-  const receipt_sha = impl_review[1].toLowerCase();
+  return reviewAncestry(impl_review[1], head_sha, probeAncestry);
+}
+
+/**
+ * Display the implementation evidence even when the shared revision blocks automation.
+ *
+ * @param {any} issue
+ * @param {string} head_sha
+ * @param {AncestryProbe} [probeAncestry]
+ * @returns {Promise<CurrentState>}
+ */
+export async function implementationReviewState(
+  issue,
+  head_sha,
+  probeAncestry
+) {
+  if (!issue) {
+    return 'undetermined';
+  }
+  const metadata = issue.metadata;
+  if (metadata?.route === 'quick_fix') {
+    return 'current';
+  }
+  if (!['spec_backed', 'full_plan'].includes(metadata?.route)) {
+    return 'invalid';
+  }
+  if (metadata.impl_review == null || metadata.impl_review === '') {
+    return 'missing';
+  }
+  const receipt =
+    typeof metadata.impl_review === 'string' &&
+    REVIEW_RECEIPT_RE.exec(metadata.impl_review.trim());
+  if (!receipt) {
+    return 'invalid';
+  }
+  return reviewAncestry(receipt[1], head_sha, probeAncestry);
+}
+
+/**
+ * @param {string} receipt
+ * @param {string} head_sha
+ * @param {AncestryProbe} [probeAncestry]
+ * @returns {Promise<CurrentState>}
+ */
+async function reviewAncestry(receipt, head_sha, probeAncestry) {
+  const receipt_sha = receipt.toLowerCase();
   const head = String(head_sha || '').toLowerCase();
   if (receipt_sha === head) {
     return 'current';

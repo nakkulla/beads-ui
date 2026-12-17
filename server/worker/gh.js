@@ -436,7 +436,34 @@ export function createGh(deps = {}) {
       return { state: 'error', reason: 'gh_spawn_failed' };
     }
     if (r.code !== 0) {
-      return exitError(r);
+      const failure = exitError(r);
+      if (
+        args[0] === 'pr' &&
+        args[1] === 'merge' &&
+        failure.failure_class === 'unknown'
+      ) {
+        const message = r.stderr + ' ' + r.stdout;
+        if (
+          /head branch (?:is |was )?(?:out.of.date|behind)|must be up.to.date|update (?:the |your )?branch first/i.test(
+            message
+          )
+        ) {
+          failure.reason = 'base_behind';
+        } else if (
+          /merge conflict|conflicts? (?:must be resolved|with the base)|merge commit cannot be cleanly created/i.test(
+            message
+          )
+        ) {
+          failure.reason = 'conflict';
+        } else if (
+          /protected branch|branch protection|base branch policy prohibits|not permitted to merge/i.test(
+            message
+          )
+        ) {
+          failure.reason = 'protected_branch';
+        }
+      }
+      return failure;
     }
     return { state: 'ok', data: true };
   }

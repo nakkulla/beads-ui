@@ -422,6 +422,7 @@ function holdsConversationOutcome(interactive_sessions) {
 /** @param {any} view */
 function conversationHoldsOutcome(view) {
   return (
+    view?.settled_by !== 'merged' &&
     !!view?.conversation &&
     (!!view.conversation.handoff ||
       view.conversation.result?.kind === 'takeover')

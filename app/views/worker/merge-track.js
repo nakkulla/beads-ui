@@ -106,7 +106,7 @@ function observedStates(gate) {
  * Project a queued PR's gate verdict and live stage onto the six steps, or
  * null once the PR is merged or closed (the merge progress owns that card).
  *
- * @param {{ gate: Record<string, any>|null, stage: string|null, stage_context?: string|null }} input
+ * @param {{ gate: Record<string, any>|null, stage: string|null, direct?:boolean,stage_context?: string|null }} input
  * @returns {MergeTrackView|null}
  */
 export function mergeTrackView(input) {
@@ -127,6 +127,11 @@ export function mergeTrackView(input) {
     for (let index = running + 1; index < states.length; index++) {
       states[index] = 'pending';
     }
+  }
+  if (input.direct) {
+    states[1] = 'skipped';
+    states[2] = 'skipped';
+    states[3] = 'skipped';
   }
   const stopped = states.findIndex(
     (state) => state === 'failed' || state === 'held'

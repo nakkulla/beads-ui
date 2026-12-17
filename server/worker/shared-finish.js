@@ -16,6 +16,30 @@ import {
 /** @typedef {{landing:string,verify:string,deploy:string}} LandingEvidence */
 
 /**
+ * A session that merged directly may have finished the shared_result first;
+ * its record stands as the evidence for the same landing.
+ *
+ * @param {Record<string, any>|null|undefined} metadata
+ * @param {string|null|undefined} landing
+ * @returns {LandingEvidence|null}
+ */
+export function completedSharedEvidence(metadata, landing) {
+  const previous = metadata?.shared_result;
+  if (
+    typeof landing !== 'string' ||
+    !SHA.test(landing) ||
+    previous?.landing !== landing ||
+    previous.verified !== true ||
+    previous.deployed !== true ||
+    !nonempty(previous.verify) ||
+    !nonempty(previous.deploy)
+  ) {
+    return null;
+  }
+  return { landing, verify: previous.verify, deploy: previous.deploy };
+}
+
+/**
  * A reused verification can name the pre-merge head. Its tree and script
  * must still be the exact ones selected by the merge's first parent.
  *
@@ -264,6 +288,12 @@ export async function finishSharedSpec(root, issue, source, options = {}) {
     );
     await contained(current.work, evidence.landing, current.tip);
     const previous = current.row.metadata.shared_result;
+    const completed =
+      previous?.landing === evidence.landing &&
+      previous.verified === true &&
+      previous.deployed === true &&
+      nonempty(previous.verify) &&
+      nonempty(previous.deploy);
     requireShared(
       previous === undefined ||
         (previous?.revision === current.revision &&
@@ -274,10 +304,12 @@ export async function finishSharedSpec(root, issue, source, options = {}) {
           (!Object.hasOwn(previous, 'verified') ||
             previous.verified === true) &&
           (!Object.hasOwn(previous, 'deploy') ||
+            completed ||
             previous.deploy === evidence.deploy) &&
           (!Object.hasOwn(previous, 'review') ||
             validRenewal(current.row.metadata, current.revision)) &&
           (!Object.hasOwn(previous, 'verify') ||
+            completed ||
             previous.verify === evidence.verify ||
             (member.renew &&
               validRenewal(current.row.metadata, current.revision)))),

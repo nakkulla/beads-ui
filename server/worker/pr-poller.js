@@ -43,7 +43,11 @@ import {
   repositorySlugOf
 } from './foreign-target.js';
 import { GH_CALL_TIMEOUT_MS } from './gh.js';
-import { createAncestryProbe, reviewReceiptState } from './merge-gate.js';
+import {
+  createAncestryProbe,
+  implementationReviewState,
+  reviewReceiptState
+} from './merge-gate.js';
 import { onQueueChanged } from './queue-events.js';
 import {
   COMPLETION_VERIFY_SUPPRESSED_PHASES,
@@ -264,7 +268,7 @@ export async function observedOriginBase(gitRun, repo, base_ref) {
  * @param {{
  *   workspace: string,
  *   repo: string,
- *   store: { snapshot: (workspace: string) => Queue, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
+ *   store: { snapshot: (workspace: string) => Queue, forgetDirectRejection?: (workspace:string,bead_id:string,request_id:string)=>unknown, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
  *   gh: { prDetail: (repo_dir: string, number: number) => Promise<import('./gh.js').GhResult<import('./gh.js').PrDetail>>, repoSlug?: (repo_dir: string) => Promise<string|null> },
  *   observations: ReturnType<typeof import('./pr-observations.js').createPrObservationStore>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
@@ -635,7 +639,9 @@ export function createPrPoller(deps) {
       }
       if (
         pr.state === 'MERGED' &&
-        !queue.cleanup_failed?.[bead_id] &&
+        (!queue.cleanup_failed?.[bead_id] ||
+          queue.cleanup_failed[bead_id].reason ===
+            'verify_head_sha_unobserved') &&
         typeof deps.onMerged === 'function'
       ) {
         const merge_sha = pr.merge_sha || pr.merged_sha;
@@ -657,6 +663,20 @@ export function createPrPoller(deps) {
         retireClosedRow(bead_id);
       }
       return { verify: null };
+    }
+    const rejection = queue.direct_merges?.[bead_id];
+    if (
+      rejection &&
+      ['base_behind', 'conflict', 'refused'].includes(rejection.state) &&
+      (pr.url !== rejection.pr_url ||
+        pr.head_sha !== rejection.head_sha ||
+        pr.base_ref !== rejection.target_base)
+    ) {
+      deps.store.forgetDirectRejection?.(
+        workspace,
+        bead_id,
+        rejection.request_id
+      );
     }
     if (closed_before && retireClosedRow(bead_id)) {
       return { verify: null };
@@ -683,9 +703,15 @@ export function createPrPoller(deps) {
     // the gate; only the first is a fact worth a badge.
     /** @type {import('./merge-gate.js').CurrentState} */
     let review_receipt_state = 'undetermined';
+    let implementation_review = 'undetermined';
     if (typeof deps.readIssue === 'function') {
       try {
         const issue = await deps.readIssue(bead_id);
+        implementation_review = await implementationReviewState(
+          issue,
+          pr.head_sha,
+          probeAncestry
+        );
         review_receipt_state = await reviewReceiptState(
           issue,
           pr.head_sha,
@@ -700,6 +726,7 @@ export function createPrPoller(deps) {
       error: null,
       pr,
       session_base_sha,
+      implementation_review,
       review_receipt: {
         state: review_receipt_state,
         head_sha: pr.head_sha
@@ -931,7 +958,9 @@ export function createPrPoller(deps) {
       });
       if (
         pr.state === 'MERGED' &&
-        !queue.cleanup_failed?.[bead_id] &&
+        (!queue.cleanup_failed?.[bead_id] ||
+          queue.cleanup_failed[bead_id].reason ===
+            'verify_head_sha_unobserved') &&
         typeof deps.onMerged === 'function'
       ) {
         const merge_sha = pr.merge_sha || pr.merged_sha;
@@ -993,9 +1022,19 @@ export function createPrPoller(deps) {
     }
     /** @type {import('./merge-gate.js').CurrentState} */
     let review_receipt_state = 'undetermined';
+    let implementation_review = 'undetermined';
     if (typeof deps.readIssue === 'function') {
       try {
         const issue = await deps.readIssue(bead_id);
+        implementation_review = await implementationReviewState(
+          issue,
+          pr.head_sha,
+          createAncestryProbe({
+            gitRun: git,
+            repo: bound.target.path,
+            remote: bound.target.remote
+          })
+        );
         review_receipt_state = await reviewReceiptState(
           issue,
           pr.head_sha,
@@ -1025,6 +1064,7 @@ export function createPrPoller(deps) {
         error: judgment.reason,
         pr,
         review_receipt,
+        implementation_review,
         foreign
       });
       return { verify: null };
@@ -1036,6 +1076,7 @@ export function createPrPoller(deps) {
         error: foreignHandoffReason(judgment.handoff),
         pr,
         review_receipt,
+        implementation_review,
         foreign
       });
       announceHandoff(bead_id, judgment.handoff, pr, target, judgment.base_sha);
@@ -1046,6 +1087,7 @@ export function createPrPoller(deps) {
       error: null,
       pr,
       review_receipt,
+      implementation_review,
       foreign
     });
     if (
@@ -1116,6 +1158,17 @@ export function createPrPoller(deps) {
    * @param {string} head_sha
    */
   function verifySuppressed(queue, bead_id, head_sha) {
+    if (
+      deps.store
+        .snapshot(workspace)
+        .merge_queue?.some(
+          (entry) =>
+            entry.bead_id === bead_id &&
+            entry.authority?.direct?.head_sha === head_sha
+        )
+    ) {
+      return true;
+    }
     if (Object.hasOwn(queue.merge_shelved ?? {}, bead_id)) {
       return true;
     }
@@ -1166,7 +1219,11 @@ export function createPrPoller(deps) {
    */
   async function cleanupMerged(bead_id, merge_sha, refs = {}) {
     const before = deps.store.snapshot(workspace);
-    if (cleaning.has(bead_id) || before.cleanup_failed?.[bead_id]) {
+    if (
+      cleaning.has(bead_id) ||
+      (before.cleanup_failed?.[bead_id] &&
+        before.cleanup_failed[bead_id].reason !== 'verify_head_sha_unobserved')
+    ) {
       return;
     }
     cleaning.add(bead_id);

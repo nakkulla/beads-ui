@@ -41,7 +41,7 @@
  * A MERGE IS NOT A DELIVERY: closure waits for the repo-declared RepoOperation
  * lane to reach a terminal success on the exact merged SHA.
  *
- * @import { Queue } from './queue-store.js'
+ * @import { Queue, DirectMergePin, MergeAuthority } from './queue-store.js'
  * @import { GithubFailureClass, PrDetail } from './gh.js'
  * @import { GithubWaitPoint } from '../../app/utils/github-wait.js'
  * @import { BaseSyncOutcome } from './base-sync.js'
@@ -87,7 +87,7 @@ import {
 } from './merge-gate.js';
 import { endGithubHold, queuedGithubHold } from './merge-queue.js';
 import { createPostMergeJobRunner } from './post-merge-job.js';
-import { cleanupSkip, mergeSkip } from './pr-failure-skip.js';
+import { cleanupSkip, stopped } from './pr-failure-skip.js';
 import {
   observedOriginBase,
   prMatchesOrigin,
@@ -113,7 +113,11 @@ import {
   conditionWaitTipFor
 } from './resolution-ladder.js';
 import { sharedMarked } from './shared-design.js';
-import { finishSharedSpec, sharedLandingEvidence } from './shared-finish.js';
+import {
+  completedSharedEvidence,
+  finishSharedSpec,
+  sharedLandingEvidence
+} from './shared-finish.js';
 import { branchForBead } from './worktree.js';
 
 const log = debug('worker:pr-actions');
@@ -528,6 +532,8 @@ export function createPrActions(deps) {
    */
   const in_flight = new Set();
   /** @type {Set<string>} */
+  const mutating = new Set();
+  /** @type {Set<string>} */
   const shared_subjects = new Set();
 
   const activity = deps.activity || null;
@@ -590,6 +596,9 @@ export function createPrActions(deps) {
    * @param {string} step
    */
   function markStep(bead_id, step) {
+    if (['merge_request', 'merge_confirmation', 'base_update'].includes(step)) {
+      mutating.add(bead_id);
+    }
     if (!activity) {
       return;
     }
@@ -605,6 +614,7 @@ export function createPrActions(deps) {
    * @param {string} bead_id
    */
   function clearStep(bead_id) {
+    mutating.delete(bead_id);
     if (!activity) {
       return;
     }
@@ -1390,7 +1400,7 @@ export function createPrActions(deps) {
     const authority = entry && entry.authority ? entry.authority : null;
     return (
       authority !== null &&
-      !authority.skip_failure &&
+      !authority.direct &&
       authority.source === 'manual' &&
       authority.requested_head_sha === String(head_sha).toLowerCase()
     );
@@ -1519,6 +1529,9 @@ export function createPrActions(deps) {
    * @returns {Promise<any>}
    */
   async function foreignGateNow(bead_id, number, target) {
+    if (directQueued(bead_id)) {
+      return { error: 'direct_merge_pending' };
+    }
     const observed = await observeNow(bead_id, number, target);
     if ('error' in observed) {
       return observed;
@@ -1705,6 +1718,7 @@ export function createPrActions(deps) {
       ensured.operation_id,
       {
         head_sha: pr.head_sha,
+        gate_bead_id: bead_id,
         timeout_ms: ensured.timeout_ms
       }
     );
@@ -1753,7 +1767,7 @@ export function createPrActions(deps) {
    * @param {string} bead_id
    * @param {number} number
    * @param {import('./target-base.js').TargetBaseResult} [base_pin]
-   * @param {{ granted_at: number, head_sha: string, reverify?: import('./queue-store.js').ReverifyBasis, authority_id?: string, skip_failure?: import('./pr-failure-skip.js').FailureSkip }|null} [verify_retry] - The
+   * @param {{ granted_at: number, head_sha: string, reverify?: import('./queue-store.js').ReverifyBasis, authority_id?: string }|null} [verify_retry] - The
    * queue item's `[머지]` authority (UI-6i6ws): when it was granted on the head
    * observed here, a verify that failed before the grant runs once more.
    * @returns {Promise<{ pr: PrDetail, verdict: import('./merge-gate.js').MergeGateVerdict, target_base?: string, base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, verify_attempted?: boolean, authority_unreadable?: boolean, receipt_state?: import('./merge-gate.js').ReceiptGateState }|{ error: string, failure_class?: GithubFailureClass, head_unread?: boolean, pr?: PrDetail }>}
@@ -1761,12 +1775,14 @@ export function createPrActions(deps) {
    * with the PR it read (UI-aui8 §3.1).
    */
   async function gateNow(bead_id, number, base_pin, verify_retry = null) {
+    if (directQueued(bead_id)) {
+      return { error: 'direct_merge_pending' };
+    }
     const observed = await observeNow(bead_id, number);
     if ('error' in observed) {
       return observed;
     }
     const pr = observed.pr;
-    const skip = verify_retry?.skip_failure;
     const basis = verify_retry?.reverify;
     const cancelled = (/** @type {string} */ reason) => ({
       error: `${AUTO_REVERIFY_CANCELLED} · ${reason}`,
@@ -1890,25 +1906,7 @@ export function createPrActions(deps) {
           return cancelled('verify_base_changed');
         }
       }
-      if (
-        skip &&
-        (!isDeepStrictEqual(
-          skip,
-          mergeSkip(
-            deps.store.snapshot(workspace),
-            bead_id,
-            repo,
-            pr,
-            pinned.base_oid
-          )
-        ) ||
-          skip.target_base !== pinned.base ||
-          !preliminary.enabled ||
-          receipt_state.state !== 'ok')
-      ) {
-        return { error: 'skip_failure_stale', pr };
-      }
-      if (skip || !preliminary.enabled || !config.verify_script_path) {
+      if (!preliminary.enabled || !config.verify_script_path) {
         return {
           pr,
           verdict: preliminary,
@@ -1920,6 +1918,9 @@ export function createPrActions(deps) {
           authority_unreadable,
           receipt_state
         };
+      }
+      if (directQueued(bead_id)) {
+        return { error: 'direct_merge_pending' };
       }
       const verify_order = deps.observations.beginVerifyRead();
       const ensured = await duringStage(bead_id, 'verify_preparing', () =>
@@ -2003,6 +2004,7 @@ export function createPrActions(deps) {
         ensured.operation_id,
         {
           head_sha: pr.head_sha,
+          gate_bead_id: bead_id,
           timeout_ms: ensured.timeout_ms
         }
       );
@@ -2146,8 +2148,7 @@ export function createPrActions(deps) {
         Number.isFinite(authority.clicked_at)
           ? authority.clicked_at
           : authority.granted_at,
-      head_sha: authority.requested_head_sha,
-      skip_failure: authority.skip_failure
+      head_sha: authority.requested_head_sha
     };
   }
 
@@ -3119,23 +3120,27 @@ export function createPrActions(deps) {
     if (shared) {
       try {
         const queue = /** @type {Queue} */ (deps.store.snapshot(workspace));
-        await finishSharedSpec(workspace, issue, (work, base, foreign) =>
-          sharedLandingEvidence({
-            work,
-            base,
-            foreign,
-            bead_id,
-            queue,
-            landing: row.merge_sha,
-            target_sha: row.cleanup_target_sha,
-            head_sha:
-              row.cleanup_head_sha ||
-              queue.completion_intents[bead_id]?.merge_head_sha ||
-              deps.observations.get(workspace, bead_id)?.pr?.head_sha,
-            operations: repo_operations,
-            gitRun: deps.gitRun,
-            resolveRepoOps
-          })
+        await finishSharedSpec(
+          workspace,
+          issue,
+          async (work, base, foreign) =>
+            completedSharedEvidence(issue?.metadata, row.merge_sha) ||
+            sharedLandingEvidence({
+              work,
+              base,
+              foreign,
+              bead_id,
+              queue,
+              landing: row.merge_sha,
+              target_sha: row.cleanup_target_sha,
+              head_sha:
+                row.cleanup_head_sha ||
+                queue.completion_intents[bead_id]?.merge_head_sha ||
+                deps.observations.get(workspace, bead_id)?.pr?.head_sha,
+              operations: repo_operations,
+              gitRun: deps.gitRun,
+              resolveRepoOps
+            })
         );
         shared_subjects.delete(bead_id);
       } catch (error) {
@@ -3441,9 +3446,9 @@ export function createPrActions(deps) {
             const pin = op.pr_skips?.[bead_id];
             return (
               pin &&
-              !pin.merge_rejected &&
               op.kind === 'verify' &&
-              op.state === 'failed' &&
+              op.verify_stage !== 'pre_merge' &&
+              stopped(op) &&
               pin.bead_id === bead_id &&
               pin.operation_id === id &&
               op.repo_id === repo &&
@@ -3454,10 +3459,9 @@ export function createPrActions(deps) {
                 (refs.verified_head_sha ||
                   row?.cleanup_head_sha ||
                   deps.observations.get(workspace, bead_id)?.pr?.head_sha) &&
-              (pin.stage === 'pre_merge' ||
-                (pin.stage === 'post_merge' &&
-                  pin.merge_sha === merge_sha &&
-                  pin.target_sha === synced.sha))
+              pin.stage === 'post_merge' &&
+              pin.merge_sha === merge_sha &&
+              pin.target_sha === synced.sha
             );
           }
         );
@@ -3467,6 +3471,7 @@ export function createPrActions(deps) {
         ) {
           const verified_head_sha =
             refs.verified_head_sha ||
+            row?.cleanup_head_sha ||
             (
               await repo_operations.findCleanupVerifyOperation?.({
                 target_base,
@@ -3521,59 +3526,86 @@ export function createPrActions(deps) {
                       )
                   )?.[0]
                 : null);
-            const verified = await repo_operations.ensureVerify({
-              repo,
-              origin: 'origin',
-              target_base,
-              base_sha: effective_base_sha,
-              head_sha: verified_head_sha,
-              final_sha: merge_sha,
-              bead_id,
-              pr_number: parsePrNumber(pr_url || '') || 0,
-              script_path: verify_policy.verify_script_path,
-              receipt_operation_id: receipt_operation_id || null,
-              retry_chain: true,
-              ...(automatic_retry ? { automatic_retry: true } : {}),
-              ...(retry_authorized
-                ? {
-                    retry_authorized: true,
-                    on_retry_recorded: () => resumeRetriedRow(bead_id)
-                  }
-                : {})
-            });
-            if (!verified.ok) {
-              return failCleanup(
+            const direct = q.direct_merges?.[bead_id];
+            const direct_merge =
+              direct?.state === 'merged' &&
+              direct.merge_sha === merge_sha &&
+              direct.head_sha === verified_head_sha &&
+              direct.pr_url === pr_url &&
+              direct.target_base === target_base;
+            for (let pass = 0; pass < 2; pass++) {
+              const verified = await repo_operations.ensureVerify({
+                ...(direct_merge ? { direct_merge: true } : {}),
+                repo,
+                origin: 'origin',
+                target_base,
+                base_sha: effective_base_sha,
+                head_sha: verified_head_sha,
+                final_sha: merge_sha,
                 bead_id,
-                'repo_operations',
-                verified.code || 'verify_failed',
-                base_sync
-              );
-            }
-            if (!verified.inert && typeof verified.operation_id === 'string') {
-              const receipt =
-                (await repo_operations.waitForTerminal(verified.operation_id, {
-                  head_sha: verified_head_sha,
-                  timeout_ms: verified.timeout_ms
-                })) ||
-                repo_operations.verifyReceipt(
-                  verified.operation_id,
-                  verified_head_sha
-                );
-              if (!receipt || receipt.state !== 'succeeded') {
+                pr_number: parsePrNumber(pr_url || '') || 0,
+                script_path: verify_policy.verify_script_path,
+                receipt_operation_id: receipt_operation_id || null,
+                retry_chain: true,
+                ...(automatic_retry ? { automatic_retry: true } : {}),
+                ...(retry_authorized
+                  ? {
+                      retry_authorized: true,
+                      on_retry_recorded: () => resumeRetriedRow(bead_id)
+                    }
+                  : {})
+              });
+              if (!verified.ok) {
                 return failCleanup(
                   bead_id,
                   'repo_operations',
-                  receipt?.reason || 'verify_failed',
-                  base_sync,
-                  undefined,
-                  undefined,
-                  undefined,
-                  receipt?.log_path,
-                  receipt?.state === 'failed'
-                    ? { verify_operation_id: receipt.operation_id }
-                    : {}
+                  verified.code || 'verify_failed',
+                  base_sync
                 );
               }
+              if (
+                !verified.inert &&
+                typeof verified.operation_id === 'string'
+              ) {
+                const receipt =
+                  (await repo_operations.waitForTerminal(
+                    verified.operation_id,
+                    {
+                      head_sha: verified_head_sha,
+                      timeout_ms: verified.timeout_ms
+                    }
+                  )) ||
+                  repo_operations.verifyReceipt(
+                    verified.operation_id,
+                    verified_head_sha
+                  );
+                if (!receipt || receipt.state !== 'succeeded') {
+                  if (
+                    pass === 0 &&
+                    direct_merge &&
+                    receipt?.state === 'failed' &&
+                    deps.store.snapshot(workspace).repo_operations[
+                      receipt.operation_id
+                    ]?.verify_stage === 'pre_merge'
+                  ) {
+                    continue;
+                  }
+                  return failCleanup(
+                    bead_id,
+                    'repo_operations',
+                    receipt?.reason || 'verify_failed',
+                    base_sync,
+                    undefined,
+                    undefined,
+                    undefined,
+                    receipt?.log_path,
+                    receipt?.state === 'failed'
+                      ? { verify_operation_id: receipt.operation_id }
+                      : {}
+                  );
+                }
+              }
+              break;
             }
           }
         }
@@ -4351,10 +4383,9 @@ export function createPrActions(deps) {
    * verification are allowed because they are the evidence this probe returns.
    *
    * @param {string} bead_id
-   * @param {import('./pr-failure-skip.js').FailureSkip} [skip]
    * @returns {Promise<MergeabilityProbe>}
    */
-  async function probeMergeability(bead_id, skip) {
+  async function probeMergeability(bead_id) {
     const q = deps.store.snapshot(workspace);
     const member = await laneMembership(q, bead_id);
     if (!member.ok) {
@@ -4417,27 +4448,13 @@ export function createPrActions(deps) {
     }
     /** @type {any} */
     const retry = verifyRetry(q, bead_id);
-    if (target && (skip || retry?.skip_failure)) {
-      return {
-        ok: false,
-        kind: 'blocked',
-        reason: 'skip_failure_stale',
-        head_sha: null,
-        base_ref: null,
-        external: is_external
-      };
-    }
     const observed = target
       ? await foreignGateNow(bead_id, pinned.number, target)
       : await gateNow(
           bead_id,
           pinned.number,
           undefined,
-          skip
-            ? { skip_failure: skip, granted_at: 0, head_sha: skip.head_sha }
-            : retry?.reverify || retry?.skip_failure
-              ? retry
-              : null
+          retry?.reverify ? retry : null
         );
     if ('error' in observed) {
       // A foreign handoff still names the head and base it was judged on, so
@@ -4489,8 +4506,18 @@ export function createPrActions(deps) {
         reason: 'pr_closed_unmerged'
       };
     }
-    if (isConflicting(observed.pr)) {
+    const rejected = q.direct_merges?.[bead_id];
+    const rejection =
+      rejected?.head_sha === observed.pr.head_sha &&
+      rejected?.pr_url === observed.pr.url &&
+      rejected?.target_base === observed.pr.base_ref
+        ? rejected?.state
+        : null;
+    if (isConflicting(observed.pr) || rejection === 'conflict') {
       return { ok: true, kind: 'dirty', ...common };
+    }
+    if (rejection === 'base_behind') {
+      return { ok: false, kind: 'blocked', ...common, reason: 'base_behind' };
     }
     if (!observed.verdict.enabled) {
       return {
@@ -4589,6 +4616,203 @@ export function createPrActions(deps) {
     };
   }
 
+  /** @param {string} bead_id */
+  function directQueued(bead_id) {
+    const queue = deps.store.snapshot(workspace);
+    return (
+      queue.direct_merges?.[bead_id]?.state !== 'merged' &&
+      queue.merge_queue?.some(
+        (/** @type {any} */ entry) =>
+          entry.bead_id === bead_id && entry.authority?.direct
+      )
+    );
+  }
+
+  /**
+   * Re-read only the binding and the repository constraints, never a gate that starts work.
+   *
+   * @param {DirectMergePin} pin
+   */
+  async function directTarget(pin) {
+    const { bead_id } = pin;
+    const q = deps.store.snapshot(workspace);
+    if (mutating.has(bead_id) || discardActive(q, bead_id)) {
+      return { error: 'action_in_flight' };
+    }
+    const member = await laneMembership(q, bead_id);
+    if (!member.ok) {
+      return { error: member.reason };
+    }
+    const ref = resolvePrRef(
+      q,
+      bead_id,
+      member.external
+        ? { pr_url: member.pr_url, pr_number: parsePrNumber(member.pr_url) }
+        : null
+    );
+    if (!ref || ref.number !== pin.pr_number || ref.url !== pin.pr_url) {
+      return { error: 'direct_target_changed' };
+    }
+    const foreign = await foreignTargetFor(
+      bead_id,
+      member.external ? member.pr_url : null,
+      member.external ? member.metadata : null
+    );
+    if (foreign.state === 'invalid') {
+      return { error: foreign.reason };
+    }
+    const target = foreign.state === 'ok' ? foreign.target : null;
+    if (!prNumberFor(target, ref).ok) {
+      return { error: 'direct_target_changed' };
+    }
+    if (!target) {
+      if (
+        member.external &&
+        !(await sameRepositoryPr(bead_id, member.pr_url, member.metadata))
+      ) {
+        return { error: 'external_completion_unsupported' };
+      }
+      const base = await baseGate(q, bead_id, pin.target_base);
+      if (!base.ok) {
+        return { error: base.reason };
+      }
+    }
+    const observed = await observeNow(bead_id, pin.pr_number, target);
+    if ('error' in observed) {
+      return { error: observed.error };
+    }
+    const { pr } = observed;
+    if (
+      pin.pr_number !== pr.number ||
+      pin.pr_url !== pr.url ||
+      pin.head_sha !== pr.head_sha ||
+      pin.target_base !== pr.base_ref
+    ) {
+      return { error: 'direct_target_changed' };
+    }
+    if (pr.state === 'CLOSED') {
+      return { error: 'pr_closed_unmerged' };
+    }
+    if (pr.state === 'OPEN' && isConflicting(pr)) {
+      return { error: 'conflict_resolution_required' };
+    }
+    if (
+      pr.state === 'OPEN' &&
+      (pr.mergeable !== 'MERGEABLE' || pr.merge_state_status === 'UNKNOWN')
+    ) {
+      return { error: 'mergeability_unknown' };
+    }
+    if (target) {
+      if (q.completion_intents?.[bead_id]?.session_pr) {
+        return { error: 'external_completion_unsupported' };
+      }
+      const bound = await bindForeignTarget(target, deps.gitRun);
+      if (!bound.ok) {
+        return { error: bound.reason };
+      }
+      if (pr.state === 'OPEN') {
+        const judgment = await judgeForeignPreMerge({
+          target: bound.target,
+          pr,
+          gitRun: deps.gitRun,
+          resolveRepoOps
+        });
+        if (!judgment.ok) {
+          return { error: judgment.reason };
+        }
+        if (judgment.handoff !== null) {
+          return { error: foreignHandoffReason(judgment.handoff) };
+        }
+      }
+      return { pr, target: bound.target, external: member.external === true };
+    }
+    return { pr, target: null, external: member.external === true };
+  }
+
+  /**
+   * @param {MergeAuthority} authority
+   * @param {DirectMergePin} pin
+   * @returns {Promise<MergeClickResult>}
+   */
+  async function mergeDirect(authority, pin) {
+    const { bead_id, head_sha, pr_number } = pin;
+    const checked = await directTarget(pin);
+    if (!checked.pr) {
+      if (
+        deps.store.snapshot(workspace).direct_merges?.[bead_id]?.state ===
+        'calling'
+      ) {
+        return {
+          ok: false,
+          action: 'merge_unconfirmed',
+          reason: 'merge_pending',
+          head_sha
+        };
+      }
+      const reason = checked.error || 'direct_target_changed';
+      deps.store.recordDirectMerge(workspace, authority, 'refused');
+      return refuse(reason);
+    }
+    const { pr, target } = checked;
+    const q = deps.store.snapshot(workspace);
+    const prior = q.direct_merges?.[bead_id];
+    const pending = {
+      ok: false,
+      action: /** @type {const} */ ('merge_unconfirmed'),
+      reason: 'merge_pending',
+      head_sha
+    };
+    const refs = {
+      pr_url: pin.pr_url,
+      base_ref: pin.target_base,
+      head_ref: pr.head_ref,
+      verified_head_sha: head_sha
+    };
+    if (pr.state === 'OPEN') {
+      if (prior) {
+        return pending;
+      }
+      return doMerge(bead_id, pr_number, head_sha, 'merged', refs, {
+        direct: authority,
+        target
+      });
+    }
+    const merge_sha = authoritativeMergeSha(pr);
+    if (pr.state !== 'MERGED' || !merge_sha) {
+      return pending;
+    }
+    if (
+      prior?.state !== 'merged' &&
+      !deps.store.recordDirectMerge(workspace, authority, 'merged', merge_sha)
+        .ok
+    ) {
+      return pending;
+    }
+    if (q.cleanup_failed?.[bead_id]) {
+      return {
+        ok: false,
+        action: 'already_merged',
+        reason: 'merged_cleanup_failed',
+        head_sha,
+        prior_cleanup_failure: true
+      };
+    }
+    if (q.completion_intents?.[bead_id]?.session_pr) {
+      return promoteCompletionSessionPr(bead_id, pr)
+        ? { ok: true, action: 'already_merged', reason: null, head_sha }
+        : refuse('external_deployment_promote_failed');
+    }
+    const c = await runCleanup(bead_id, { ...refs, merge_sha });
+    return {
+      ok: c.ok,
+      action: c.pending ? 'cleanup_pending' : 'already_merged',
+      reason: c.reason,
+      cleanup_step: c.step,
+      base_sync: c.base_sync,
+      head_sha
+    };
+  }
+
   /**
    * The authoritative [머지] click (§6).
    *
@@ -4610,6 +4834,12 @@ export function createPrActions(deps) {
     in_flight.add(bead_id);
     try {
       const q = deps.store.snapshot(workspace);
+      const authority = q.merge_queue?.find(
+        (/** @type {any} */ entry) => entry.bead_id === bead_id
+      )?.authority;
+      if (authority?.direct) {
+        return await mergeDirect(authority, authority.direct);
+      }
       const reverify = reverifyAuthority(q, bead_id);
       if (reverify && !q.auto_merge) {
         return refuse(`${AUTO_REVERIFY_CANCELLED} · auto_merge_disabled`);
@@ -4659,12 +4889,6 @@ export function createPrActions(deps) {
       }
       const target = foreign.state === 'ok' ? foreign.target : null;
       const retry = verifyRetry(q, bead_id);
-      if (
-        retry?.skip_failure &&
-        (target || ref.url !== retry.skip_failure.pr_url)
-      ) {
-        return refuse('skip_failure_stale');
-      }
       if (reverify && target) {
         return refuse(`${AUTO_REVERIFY_CANCELLED} · foreign_pr`);
       }
@@ -4741,9 +4965,7 @@ export function createPrActions(deps) {
           q.completion_intents?.[bead_id]?.active_op?.kind === 'merge_subject';
         if (
           prior_failure &&
-          (options.retry_failed_cleanup === false ||
-            replaying_operation ||
-            retry?.skip_failure)
+          (options.retry_failed_cleanup === false || replaying_operation)
         ) {
           return {
             ok: false,
@@ -4832,8 +5054,7 @@ export function createPrActions(deps) {
           repo_operations: first.repo_operations === true,
           verify_operation_id: first.verify_operation_id || null,
           target: first.target || null,
-          reverify_authority_id: reverify?.id,
-          skip_failure: retry?.skip_failure
+          reverify_authority_id: reverify?.id
         }
       );
     } finally {
@@ -4858,7 +5079,7 @@ export function createPrActions(deps) {
    * @param {number} number
    * @param {string} head_sha - The head the gate verified.
    * @param {string|null} base_ref - The PR base branch the gate verified.
-   * @param {{ base_sha?: string, skip_failure?:import('./pr-failure-skip.js').FailureSkip, target?: import('./foreign-target.js').BoundForeignTarget|null }} verification
+   * @param {{ base_sha?: string, direct?:MergeAuthority, target?: import('./foreign-target.js').BoundForeignTarget|null }} verification
    * @returns {Promise<MergeClickResult|null>}
    */
   async function recheckCandidate(number, head_sha, base_ref, verification) {
@@ -4918,10 +5139,6 @@ export function createPrActions(deps) {
     if (
       pr.state !== 'OPEN' ||
       pr.head_sha !== head_sha ||
-      (verification.skip_failure &&
-        (pr.url !== verification.skip_failure.pr_url ||
-          pr.mergeable !== 'MERGEABLE' ||
-          pr.merge_state_status !== 'CLEAN')) ||
       fresh_base.base_oid !== verification.base_sha ||
       (pr.base_ref || null) !== base_ref
     ) {
@@ -4957,7 +5174,7 @@ export function createPrActions(deps) {
    * @param {string} head_sha
    * @param {'merged'|'updated_and_merged'} action
    * @param {{ base_ref?: string|null, head_ref?: string|null, pr_url?: string|null, merge_sha?: string|null }} [refs]
-   * @param {{ base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, reverify_authority_id?: string, skip_failure?:import('./pr-failure-skip.js').FailureSkip, target?: import('./foreign-target.js').BoundForeignTarget|null }} [verification]
+   * @param {{ base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, reverify_authority_id?: string, direct?:MergeAuthority, target?: import('./foreign-target.js').BoundForeignTarget|null }} [verification]
    * - `target` is a pinned foreign PR's bound checkout: the merge goes through
    * `gh pr merge --repo <pinned slug>` and the candidate freshness re-check
    * re-fetches `foreign_base` there (UI-k467 §3.4).
@@ -4989,7 +5206,7 @@ export function createPrActions(deps) {
       }
     }
     // Candidate verification may outlive the approved source even when the PR head is unchanged.
-    if (shared_subjects.has(bead_id) || verification.skip_failure) {
+    if (!verification.direct && shared_subjects.has(bead_id)) {
       const probe = target
         ? createAncestryProbe({
             gitRun: deps.gitRun,
@@ -5016,11 +5233,7 @@ export function createPrActions(deps) {
               : 'shared_spec_unavailable';
         return { ok: false, action: 'refused', reason, head_sha };
       }
-      if (
-        verification.skip_failure
-          ? current.receipt_state.state !== 'ok'
-          : !['waived', 'ok'].includes(current.receipt_state.state)
-      ) {
+      if (!['waived', 'ok'].includes(current.receipt_state.state)) {
         return {
           ok: false,
           action: 'refused',
@@ -5042,7 +5255,10 @@ export function createPrActions(deps) {
         `${AUTO_REVERIFY_CANCELLED} · auto_merge_disabled_or_authority_changed`
       );
     }
-    if (deps.store.snapshot(workspace).completion_intents?.[bead_id]) {
+    if (
+      !verification.direct &&
+      deps.store.snapshot(workspace).completion_intents?.[bead_id]
+    ) {
       const recorded = deps.store.recordCompletionMergeHead(workspace, {
         root_bead_id: bead_id,
         head_sha
@@ -5051,25 +5267,27 @@ export function createPrActions(deps) {
         return refuse('merge_prerecord_failed');
       }
     }
-    if (verification.skip_failure) {
-      const pin = verification.skip_failure;
-      const queue = deps.store.snapshot(workspace);
-      const pr = deps.observations.get(workspace, bead_id)?.pr;
+    const latest = deps.store.snapshot(workspace);
+    if (verification.direct) {
       if (
-        discardActive(queue, bead_id) ||
-        !isDeepStrictEqual(
-          pin,
-          mergeSkip(queue, bead_id, repo, pr, pin.base_sha)
-        ) ||
-        !deps.store.skipPrFailure(workspace, queue.revision, repo, pin).ok
+        !deps.store.recordDirectMerge(workspace, verification.direct, 'calling')
+          .ok
       ) {
-        return refuse('skip_failure_stale');
+        return refuse('direct_target_changed');
       }
+    } else if (
+      latest.merge_queue?.some(
+        (/** @type {any} */ entry) =>
+          entry.bead_id === bead_id && entry.authority?.direct
+      ) ||
+      latest.direct_merges?.[bead_id]?.state === 'calling'
+    ) {
+      return refuse('direct_merge_pending');
     }
     markStep(bead_id, 'merge_request');
     try {
       // Pinned to the head the gate approved — GitHub refuses the merge if the
-      // branch moved since, so an unverified commit can never land (§5/§6).
+      // branch moved since the last read.
       merged = await gh.mergeSquash(repo, number, head_sha);
     } catch {
       merged = { state: 'error', reason: 'gh_spawn_failed' };
@@ -5077,15 +5295,31 @@ export function createPrActions(deps) {
     if (merged.state !== 'ok') {
       // A network error also covers timeouts and lost replies. OPEN alone
       // cannot distinguish those from a merge still in GitHub's queue.
-      if (
-        verification.skip_failure &&
-        (merged.failure_class === 'rate_limit' ||
+      if (verification.direct) {
+        if (
+          merged.reason === 'base_behind' ||
+          merged.reason === 'conflict' ||
           merged.failure_class === 'auth' ||
-          ['gh_spawn_failed', 'gh_missing', 'origin_unresolvable'].includes(
+          merged.failure_class === 'rate_limit' ||
+          ['gh_missing', 'origin_unresolvable', 'protected_branch'].includes(
             merged.reason
-          ))
-      ) {
-        deps.store.rejectSkippedMerge(workspace, verification.skip_failure);
+          )
+        ) {
+          deps.store.recordDirectMerge(
+            workspace,
+            verification.direct,
+            merged.reason === 'base_behind' || merged.reason === 'conflict'
+              ? merged.reason
+              : 'refused'
+          );
+          return refuse('merge_failed:' + merged.reason);
+        }
+        return {
+          ok: false,
+          action: 'merge_unconfirmed',
+          reason: 'merge_pending',
+          head_sha
+        };
       }
       // The command may have failed after GitHub merged: the rejudge after
       // the wait runs the gate first, which sees MERGED (UI-aui8 §3.2).
@@ -5117,10 +5351,11 @@ export function createPrActions(deps) {
       const read = deps.observations.beginPrRead();
       after = await gh.prDetail(repo, number);
       if (after.state === 'ok' && after.data.state === 'MERGED') {
-        const pin = verification.skip_failure;
+        const pin = verification.direct?.direct;
         if (
           pin &&
-          (after.data.url !== pin.pr_url ||
+          (after.data.number !== pin.pr_number ||
+            after.data.url !== pin.pr_url ||
             after.data.head_sha !== pin.head_sha ||
             after.data.base_ref !== pin.target_base ||
             !authoritativeMergeSha(after.data))
@@ -5128,7 +5363,23 @@ export function createPrActions(deps) {
           return {
             ok: false,
             action: 'merge_unconfirmed',
-            reason: 'skip_failure_stale',
+            reason: 'direct_target_changed',
+            head_sha
+          };
+        }
+        if (
+          verification.direct &&
+          !deps.store.recordDirectMerge(
+            workspace,
+            verification.direct,
+            'merged',
+            authoritativeMergeSha(after.data)
+          ).ok
+        ) {
+          return {
+            ok: false,
+            action: 'merge_unconfirmed',
+            reason: 'direct_target_changed',
             head_sha
           };
         }
@@ -5177,9 +5428,7 @@ export function createPrActions(deps) {
       ...refs,
       merge_sha: authoritativeMergeSha(after.data),
       verify_operation_id: verification.verify_operation_id || null,
-      verified_base_sha: verification.skip_failure
-        ? undefined
-        : verification.base_sha,
+      verified_base_sha: verification.base_sha,
       verified_head_sha: head_sha
     });
     return {
@@ -5386,6 +5635,7 @@ export function createPrActions(deps) {
       return refuse('action_in_flight');
     }
     in_flight.add(bead_id);
+    mutating.add(bead_id);
     try {
       const latest = await probeMergeability(bead_id);
       // A re-probe that could not reach GitHub decides nothing (UI-aui8 §3.2):
@@ -5484,6 +5734,20 @@ export function createPrActions(deps) {
         return { ok: false, step: null, reason: 'not_in_pr_wait' };
       }
       if (q.cleanup_failed?.[bead_id]) {
+        const row = q.pr_wait.find(
+          (/** @type {any} */ item) => item.bead_id === bead_id
+        );
+        const pr = deps.observations.get(workspace, bead_id)?.pr;
+        if (
+          q.cleanup_failed[bead_id].reason === 'verify_head_sha_unobserved' &&
+          row?.merge_sha === merge_sha &&
+          pr?.state === 'MERGED' &&
+          pr.url === row.pr_url &&
+          authoritativeMergeSha(pr) === merge_sha &&
+          normalizeSha(pr.head_sha)
+        ) {
+          return await cleanupObservedMergeHeld(bead_id, merge_sha, refs);
+        }
         return { ok: false, step: null, reason: 'merged_cleanup_failed' };
       }
       return await cleanupObservedMergeHeld(bead_id, merge_sha, refs);
@@ -5668,7 +5932,10 @@ export function createPrActions(deps) {
       (/** @type {any} */ row) =>
         CLEANUP_STEPS.includes(row.cleanup_cursor) &&
         typeof row.merge_sha === 'string' &&
-        !queue.cleanup_failed?.[row.bead_id]
+        (!queue.cleanup_failed?.[row.bead_id] ||
+          ['verify_head_sha_unobserved', 'deployment_unconfirmed'].includes(
+            queue.cleanup_failed[row.bead_id].reason
+          ))
     );
     for (const row of rows) {
       const closure_only =
@@ -5756,6 +6023,12 @@ export function createPrActions(deps) {
             // where a base fetch or checkout failure would stop a row whose
             // verify is still running. A tip that already failed is adopted,
             // never re-run: this entry carries no retry authority.
+            if (
+              queue.cleanup_failed?.[row.bead_id]?.reason ===
+              'deployment_unconfirmed'
+            ) {
+              continue;
+            }
             const verify = await operations.findCleanupVerifyOperation?.({
               target_base: expected.base,
               bead_id: row.bead_id,
@@ -5778,6 +6051,21 @@ export function createPrActions(deps) {
                 })) ||
                 operations.verifyReceipt(verify.operation_id, verify.head_sha);
               if (receipt?.state === 'failed') {
+                const direct = queue.direct_merges?.[row.bead_id];
+                if (
+                  direct?.state === 'merged' &&
+                  direct.merge_sha === row.merge_sha &&
+                  direct.head_sha === verify.head_sha &&
+                  queue.repo_operations[receipt.operation_id]?.verify_stage ===
+                    'pre_merge'
+                ) {
+                  await runCleanup(row.bead_id, {
+                    merge_sha: row.merge_sha,
+                    pr_url: row.pr_url,
+                    verified_head_sha: verify.head_sha
+                  });
+                  continue;
+                }
                 await failCleanup(
                   row.bead_id,
                   'repo_operations',
@@ -5811,6 +6099,9 @@ export function createPrActions(deps) {
               }
             }
           }
+        }
+        if (queue.cleanup_failed?.[row.bead_id]) {
+          continue;
         }
         await runCleanup(row.bead_id, {
           merge_sha: row.merge_sha,
@@ -6473,6 +6764,21 @@ export function createPrActions(deps) {
     }
     /** @type {any} */
     let updated;
+    if (
+      deps.store
+        .snapshot(workspace)
+        .merge_queue?.some(
+          (/** @type {any} */ entry) =>
+            entry.bead_id === bead_id && entry.authority?.direct
+        )
+    ) {
+      return {
+        ok: false,
+        reason: 'direct_merge_pending',
+        result_head_sha: null
+      };
+    }
+    mutating.add(bead_id);
     try {
       updated = await duringStage(bead_id, 'base_update', () =>
         ghFor(target).updateBranch(repo, pinned.number)
@@ -6484,6 +6790,8 @@ export function createPrActions(deps) {
         reason: 'update_branch_failed',
         result_head_sha: null
       };
+    } finally {
+      mutating.delete(bead_id);
     }
     if (
       !updated ||
@@ -6733,6 +7041,7 @@ export function createPrActions(deps) {
   return {
     merge,
     settleMerged,
+    directTarget,
     probeMergeability,
     observeReviewReceipt,
     updateBase,

@@ -785,7 +785,7 @@ function completionFailureReason(fact) {
  * authoritative fact. The function is pure so reconciliation and live paths
  * share the same judgment.
  *
- * @param {{ auto_merge: boolean, manual_skip?:boolean, intent: any, fact?: ObservedCompletionFact|null, now?: number }} input
+ * @param {{ auto_merge: boolean, intent: any, fact?: ObservedCompletionFact|null, now?: number }} input
  * @returns {CompletionAction|null}
  */
 export function decideCompletionAction(input) {
@@ -797,7 +797,7 @@ export function decideCompletionAction(input) {
   if (intent.phase === 'needs_human' || intent.phase === 'completed') {
     return null;
   }
-  if (input.auto_merge !== true && !input.manual_skip) {
+  if (input.auto_merge !== true) {
     return intent.active_op || intent.phase === 'paused'
       ? null
       : { kind: 'pause' };
@@ -1038,30 +1038,7 @@ export function createCompletionIntentCoordinator(deps) {
         const entry = queue.merge_queue?.find(
           (/** @type {any} */ item) => item.bead_id === root_bead_id
         );
-        if (
-          entry?.authority?.source === 'manual' &&
-          entry.authority.skip_failure?.stage === 'pre_merge' &&
-          entry.authority.skip_failure.bead_id === root_bead_id
-        ) {
-          if (
-            queue.merge_queue.find(
-              (/** @type {any} */ item) =>
-                !item.hold && item.resolution?.state !== 'yielded'
-            ) === entry ||
-            entry.hold
-          ) {
-            const fact = await observe(root_bead_id, intent, queue);
-            const action = decideCompletionAction({
-              auto_merge: false,
-              manual_skip: true,
-              intent,
-              fact,
-              now: now()
-            });
-            if (action) {
-              await onAction(root_bead_id, action, intent);
-            }
-          }
+        if (entry?.authority?.direct) {
           continue;
         }
         if (reverifyAuthority(queue, root_bead_id)) {
@@ -1154,6 +1131,9 @@ export function createCompletionIntentCoordinator(deps) {
         if (head?.hold) {
           continue;
         }
+        return;
+      }
+      if (head.authority?.direct) {
         return;
       }
       const intent = intents[root_bead_id];
@@ -4639,6 +4619,16 @@ export function createCompletionActionDriver(deps) {
    * @param {any} intent
    */
   async function onAction(root_bead_id, action, intent) {
+    if (
+      deps.store
+        .snapshot(deps.workspace)
+        .merge_queue?.some(
+          (/** @type {any} */ entry) =>
+            entry.bead_id === root_bead_id && entry.authority?.direct
+        )
+    ) {
+      return;
+    }
     if (action.kind === 'cancel_reverify') {
       cancelReverify(root_bead_id, action.reason ?? AUTO_REVERIFY_CANCELLED);
       return;

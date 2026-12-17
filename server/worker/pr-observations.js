@@ -72,6 +72,8 @@ import path from 'node:path';
  * signal" (worker-phase2 §5).
  * @property {import('./gh.js').GithubFailureClass} [failure_class]
  * @property {PrDetail|null} pr - Last successfully observed PR detail.
+ * @property {string} [implementation_review]
+ * @property {string|null} [shared_review]
  * @property {ReviewReceiptObservation|null} review_receipt - Workflow review
  * state from the same poll pass, bound to the observed head SHA.
  * @property {VerifyObservation|null} verify - Last local verification result.
@@ -200,7 +202,7 @@ export function createPrObservationStore(options = {}) {
      *
      * @param {string} workspace
      * @param {string} bead_id
-     * @param {{ error?: string|null, failure_class?: import('./gh.js').GithubFailureClass, pr?: PrDetail|null, review_receipt?: ReviewReceiptObservation|null, foreign?: ForeignObservation|null, session_base_sha?: string|null, verification_base_sha?: string|null, review_observed?: boolean, presentation_only?: boolean, read_order?: number }} input
+     * @param {{ error?: string|null, failure_class?: import('./gh.js').GithubFailureClass, pr?: PrDetail|null, implementation_review?:string, review_receipt?: ReviewReceiptObservation|null, foreign?: ForeignObservation|null, session_base_sha?: string|null, verification_base_sha?: string|null, review_observed?: boolean, presentation_only?: boolean, read_order?: number }} input
      * @returns {PrObservationEntry}
      */
     record(workspace, bead_id, input) {
@@ -257,6 +259,16 @@ export function createPrObservationStore(options = {}) {
         ...(input.failure_class ? { failure_class: input.failure_class } : {}),
         pr: input.pr ?? null,
         review_receipt: input.review_receipt ?? null,
+        implementation_review:
+          input.implementation_review ??
+          (same_pr ? shown?.implementation_review : undefined),
+        shared_review: review_observed
+          ? review.state.startsWith('shared_spec_')
+            ? review.state
+            : null
+          : same_pr
+            ? shown?.shared_review
+            : null,
         verify: prior ? prior.verify : null,
         ...(review_action ? { review_action } : {}),
         ...(input.verification_base_sha !== undefined

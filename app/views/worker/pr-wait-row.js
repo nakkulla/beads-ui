@@ -95,9 +95,7 @@ const FOREIGN_HANDOFF_BADGE = '외부 PR · 사람 조치 필요';
 const FOREIGN_LABELLED_MERGE = new Set([
   '머지',
   '충돌 해소 후 머지',
-  'base 갱신 후 머지',
-  '리뷰 후 머지',
-  '다시 머지'
+  'base 갱신 후 머지'
 ]);
 
 /**
@@ -114,12 +112,11 @@ function objectOf(value) {
 }
 
 /**
- * Korean text for a `[리뷰 후 머지]` session's termination reason (UI-d7fy §5.4).
+ * Korean text for a review session's termination reason (UI-d7fy §5.4).
  *
  * Three shapes end one: the receipt was re-judged and is still not current, the
- * session process itself failed, and the launch never happened. All three
- * re-enable the button, so the text says WHAT to expect from another click
- * rather than only what went wrong. An unknown cause travels through verbatim —
+ * session process itself failed, and the launch never happened.
+ * An unknown cause travels through verbatim —
  * a server that grew one must not blank the reason.
  *
  * @param {string} cause
@@ -222,6 +219,12 @@ export function mergeFailureText(reason) {
  * @returns {string}
  */
 export function mergeQueueRefusalText(reason, failure_class = null) {
+  if (reason === 'direct_target_changed') {
+    return 'PR 대상 또는 대기열 상태가 바뀌었습니다. 현재 카드를 확인하세요.';
+  }
+  if (reason === 'direct_target_unreadable') {
+    return 'PR 정보를 확인할 수 없어 병합을 요청하지 않았습니다.';
+  }
   if (reason === 'lane_occupied') {
     return '실행 레인에 남아 있어 머지 대상이 아닙니다';
   }
@@ -297,6 +300,9 @@ function githubHoldView(hold) {
  * @returns {string}
  */
 function verifyHoldBadgeText(reason) {
+  if (reason === 'repo_operation_cancelled') {
+    return '검증 취소됨';
+  }
   return typeof reason === 'string' &&
     /spawn|timeout|timed_out|script_materialize/.test(reason)
     ? '검증 실행 실패 · 환경 확인'
@@ -394,11 +400,7 @@ const AUTO_RESOLUTION_PHASES = new Set([
 ]);
 
 /**
- * 리뷰 lineage 하나가 출구인 게이트 보류 사유 넷 (UI-qksl §4 1번). 큐는 이
- * 넷에서 head당 1회 리뷰 세션을 자동 dispatch하고, 그 뒤의 출구는 `[리뷰 후
- * 머지]` 하나다 — 그래서 뱃지도 버튼도 넷을 한 집합으로 읽는다. 서버
- * `REVIEW_AFTER_MERGE_GATE_REASONS`와 같은 집합이며, 갈라지면 서버가 받아주는
- * 보류에서 버튼이 사라진다.
+ * Review holds eligible for the queue's automatic review session.
  *
  * @type {Set<string>}
  */
@@ -913,12 +915,12 @@ export function prStatusBadge(input) {
     // 없이 판정되므로, 지속적 probe 오류의 출구도 리뷰 lineage다.
     const hold_title =
       review_reason === 'review_receipt_stale'
-        ? '리뷰 영수증이 현재 head의 조상이 아닙니다 — 히스토리 재작성·브랜치 리셋 복구 경로입니다. [리뷰 후 머지]가 이 보류의 출구입니다'
+        ? '리뷰 영수증이 현재 head의 조상이 아닙니다 — 히스토리 재작성·브랜치 리셋 복구 경로입니다. [머지]는 이 보류를 건너뜁니다'
         : review_reason === 'review_receipt_invalid'
-          ? '리뷰 영수증 기록이 성립하지 않습니다 — [리뷰 후 머지]가 이 보류의 출구입니다'
+          ? '리뷰 영수증 기록이 성립하지 않습니다 — [머지]는 이 보류를 건너뜁니다'
           : review_reason === 'review_receipt_undetermined'
-            ? '리뷰 영수증의 ancestry probe를 완료하지 못했습니다 — [리뷰 후 머지]가 이 보류의 출구입니다'
-            : '리뷰 영수증이 없습니다 — [리뷰 후 머지]가 이 보류의 출구입니다';
+            ? '리뷰 영수증의 ancestry probe를 완료하지 못했습니다 — [머지]는 이 보류를 건너뜁니다'
+            : '리뷰 영수증이 없습니다 — [머지]는 이 보류를 건너뜁니다';
     // §5.4의 종료 사유는 게이트 뱃지 옆 텍스트다. 실행 중인 세션이 우선한다 —
     // 지난 실패는 이미 다시 눌린 뒤이므로 지금 무슨 일이 일어나는지가 답이다.
     if (input.review_session?.active === true) {
@@ -1215,7 +1217,7 @@ const PR_STAGE_LABELS = {
  * durable lane membership an external row does not have), and a MERGED row
  * becomes a cleanup-retry [정리 재시도] button because nothing auto-cleans it. 충돌 해소 is NOT one
  * of them any more — the attempt-less dispatch (UI-w0hi §1) runs it.
- * @param {{ position: number, active: boolean, failure: string|null, waiting?: string|null, resolution?: import('../../data/worker-queue-store.js').ResolutionProjection|null, continuation_action?: any, hold?: any, authority?: any, review_dispatch?: any }|null} [merge_queue]
+ * @param {{ position: number, active: boolean, failure: string|null, waiting?: string|null, resolution?: import('../../data/worker-queue-store.js').ResolutionProjection|null, continuation_action?: any, hold?: any, authority?: any, direct_result?:any, review_dispatch?: any }|null} [merge_queue]
  * This row's place in the sequential merge queue (UI-5v7d §4): a 1-based
  * `position` while it waits (0 = not queued), whether the driver is on it right
  * now, and the reason it was skipped, if any.
@@ -1239,7 +1241,7 @@ const PR_STAGE_LABELS = {
  * 받는다 — 레인이 바뀌어도 "이 이슈가 지금 무엇과 부딪히나"는 같은 질문이다.
  * 재료가 없으면 null이고 행은 그 줄을 그리지 않는다 (fail-quiet).
  * @param {{ active: boolean, failure: string|null, origin?: 'auto'|'click'|null }} [review_session] - 이 행의
- * `[리뷰 후 머지]` 세션 상태 (UI-d7fy §5.4). 실행 중이면 버튼이 잠기고, 마지막
+ * 리뷰 세션 상태 (UI-d7fy §5.4). 마지막
  * 세션의 종료 사유는 게이트 뱃지 옆 텍스트가 된다. `origin`은 그 세션을 사람이
  * 눌렀는지 큐가 자동으로 띄웠는지다 (UI-qksl §7).
  * @param {{ foreign?: boolean, repo_slug?: string, pr_url?: string, pr_number?: number, foreign_target?: { slug: string, repo_name: string }|null }} [external_pr]
@@ -1403,7 +1405,20 @@ function prWaitRow(
         : conflict_session === 'running'
           ? '충돌 자동 해결 중'
           : queue_waiting);
-  const conflicting = !!gate && gate.base_badge === '충돌';
+  const last = merge_queue?.direct_result;
+  const result =
+    last &&
+    last.pr_url === pr?.url &&
+    last.head_sha === pr?.head_sha &&
+    last.target_base === pr?.base_ref
+      ? last.state
+      : null;
+  const conflicting =
+    gate?.base_badge === '충돌' ||
+    pr?.mergeable === 'CONFLICTING' ||
+    pr?.merge_state_status === 'DIRTY' ||
+    result === 'conflict';
+  const update_base = !conflicting && result === 'base_behind';
   const enabled = !!gate && gate.enabled === true;
   // A merge in flight owns the row: both buttons go quiet until it settles, so
   // a second click cannot land on an action the server would refuse anyway.
@@ -1531,19 +1546,6 @@ function prWaitRow(
     !!cleanup_failed &&
     !!gate &&
     gate.tier === 'merged';
-  // A failed pre-merge verify (UI-6i6ws): the click's manual authority re-runs
-  // the verify once on the same head before merging, so it is a continuation
-  // like the review holds below, not a refused merge. A pinned foreign PR is
-  // excluded: its verify is never re-run by a click, so the button would only
-  // re-read the same failure and halt the queue.
-  const verify_failed =
-    !pinned_foreign &&
-    !verify_step?.active &&
-    !!gate &&
-    gate.tier === 'verify' &&
-    gate.gate_badge === '검증 실패';
-  // A re-click restores the action surface, but it cannot turn an otherwise
-  // terminal/unknown gate into a server continuation (UI-vkk8 §2).
   const queue_review_hold = merge_queue?.hold;
   const current_review_hold =
     pr?.state === 'OPEN' &&
@@ -1560,32 +1562,34 @@ function prWaitRow(
     REVIEW_AFTER_MERGE_GATE_REASONS.has(obs.review_action.reason)
       ? obs.review_action
       : null;
-  const review_after_merge =
-    !!review_action ||
-    current_review_hold !== null ||
-    current_review_wait !== null;
-  const review_reason =
-    current_review_hold || review_action?.reason || current_review_wait;
-  const reclick_continuable =
-    needs_reclick &&
+  const review_hold =
+    !!review_action || !!current_review_hold || !!current_review_wait;
+  const direct =
+    !continuation_required &&
+    !conflicting &&
+    !update_base &&
+    !cleanup_failed &&
+    !status &&
+    !foreign_pr &&
+    !foreign_handoff &&
+    !progress.merge_sha &&
+    gate?.tier !== 'merged' &&
+    gate?.tier !== 'closed_unmerged' &&
+    (!pr?.state || pr.state === 'OPEN');
+  const direct_available =
+    direct &&
     (enabled ||
-      conflicting ||
-      verify_failed ||
+      review_hold ||
       gate?.reason === 'base_behind' ||
-      // 리뷰 보류 넷 전부 (UI-qksl §4 1번). 버튼이 나오는 사유와 재클릭이
-      // 살아나는 사유가 갈리면, 넓힌 둘(`invalid`·`undetermined`)에서만 재클릭이
-      // 죽는 자리가 생긴다.
-      review_after_merge ||
-      cleanup_retry ||
-      external_cleanup);
-  // 이 행이 [리뷰 후 머지]를 내는 행인가 (UI-d7fy §5.1, 사유 집합은 UI-qksl §4
-  // 1번이 넷으로 넓혔다). `spec_id_missing`은 여전히 제외다 — 리뷰로 해소되지
-  // 않고 Bead 메타데이터 write만이 고친다(UI-yqw9 사고 규칙). 이 행은 큐에
-  // 들어가 authority를 받은 뒤에도 버튼을 유지한다: 자동 1회가 소진된 뒤 보류의
-  // 출구가 그 버튼뿐이고, 세션이 실패하면 다시 눌러야 하기 때문이다.
-  // The red-base wait's one button (UI-ty6k §3 결정 5): `[리뷰 후 머지]` ends
-  // the wait into the ordinary gate and hold path, like a `[머지]` re-click.
-  const followup_waiting = completion?.phase === 'waiting_followup';
+      ['verify', 'review', 'receipt'].includes(gate?.tier) ||
+      auto_resolution_phase);
+  const busy =
+    !!authority?.direct ||
+    active?.stage === 'merge_request' ||
+    active?.stage === 'merge_confirmation' ||
+    result === 'calling' ||
+    active?.stage === 'base_update' ||
+    !!resolution;
   // An external conflict WITHOUT a worktree has nowhere to run: the dispatch
   // never recreates one (UI-w0hi 제외), so the button would refuse every time.
   // The badge reports the conflict; the user resolves it in their own session.
@@ -1686,13 +1690,18 @@ function prWaitRow(
     activity: conflict_badge ? null : (active && active.activity) || null,
     stage: active?.stage || null
   });
-  const merge_track = status_badge?.track
-    ? mergeTrackView({
-        gate,
-        stage: active?.stage || null,
-        stage_context: active?.stage_context || null
-      })
-    : null;
+  const merge_track =
+    status_badge?.track || (authority?.direct && !merged && !merge_step)
+      ? mergeTrackView({
+          gate,
+          stage: active?.stage || null,
+          direct:
+            !!authority?.direct &&
+            authority.direct.head_sha === pr?.head_sha &&
+            authority.direct.pr_url === pr?.url,
+          stage_context: active?.stage_context || null
+        })
+      : null;
   const rendered_status_badge =
     status_badge?.live === true && status_badge.title
       ? html`<span title=${status_badge.title}>${status_badge.label}</span>`
@@ -1700,13 +1709,31 @@ function prWaitRow(
   const receipt_badge_codes = receiptBadgeCodes(
     obs && obs.receipt_check ? obs.receipt_check : null
   );
+  const review_text = /** @type {Record<string,string>} */ ({
+    missing: '구현 리뷰 없음',
+    invalid: '구현 리뷰 기록 오류',
+    stale: '구현 리뷰 커밋 불일치',
+    pending: '리뷰 확인 중',
+    undetermined: '리뷰 확인 실패'
+  })[obs?.implementation_review];
   const row = {
     id: bead_id,
     title: external ? html`${title}<span class="muted"> · 세션</span>` : title,
     deployment_retry,
-    reason:
+    reason: [
       deployment_retry?.disabled_reason ||
-      (cleanup_stopped || merge_track ? '' : status_badge?.detail || ''),
+        (cleanup_stopped || merge_track ? '' : status_badge?.detail || ''),
+      !merged && review_text,
+      !merged &&
+        obs?.shared_review &&
+        gate?.reason !== obs.shared_review &&
+        (obs.shared_review === 'shared_spec_changed'
+          ? '공유 스펙 재검토 대기'
+          : '공유 스펙 원본 확인 대기')
+    ]
+      .filter(Boolean)
+      .join(' · '),
+    direct,
     ...(merge_track ? { merge_track } : {}),
     cleanup_stopped,
     draggable: false,
@@ -1754,23 +1781,23 @@ function prWaitRow(
     live_badge: status_badge?.live === true ? rendered_status_badge : null,
     usage,
     alert: status_badge?.alert === true,
-    // A queued row has nothing to click but [취소]: the merge is the driver's
-    // now, and a second [머지] would only be a no-op re-queue (UI-5v7d §4).
-    // The exception is a row the driver will not carry forward on its own
-    // (UI-58w8 §1) — there the click IS the recovery path, and the server
-    // re-validates the PR identity before issuing a new manual authority.
-    // A shelved row has no [머지] (UI-sd12 §3.4): the server refuses its
-    // enqueue, and [보관 해제] beside it is the way back.
-    merge_action: shelved
-      ? false
-      : gate?.tier === 'merged' && !cleanup_retry && !external_cleanup
+    merge_action:
+      shelved || pr?.state === 'CLOSED'
         ? false
-        : !!deployment_retry ||
-          !queued ||
-          continuation_required ||
-          retry_wait ||
-          needs_reclick ||
-          review_after_merge,
+        : gate?.tier === 'merged' && !cleanup_retry && !external_cleanup
+          ? false
+          : !!deployment_retry ||
+            !queued ||
+            continuation_required ||
+            retry_wait ||
+            needs_reclick ||
+            review_hold ||
+            (direct_available &&
+              !github_hold &&
+              (authority?.source === 'automatic' ||
+                gate?.tier === 'verify' ||
+                gate?.tier === 'receipt' ||
+                gate?.tier === 'review')),
     cancel_action: queued && !continuation_required,
     shelved,
     // [보관] stands on a row until its merge is observed; [보관 해제] on every
@@ -1851,35 +1878,18 @@ function prWaitRow(
       (status ? retry_allowed : !conflict_session) &&
       !discard_blocks_merge &&
       !base_exception &&
-      (retry_allowed || !(recovery && recovery.lock_actions)) &&
+      (direct_available ||
+        retry_allowed ||
+        !(recovery && recovery.lock_actions)) &&
       !external_conflict_unresolvable &&
-      // 리뷰 세션이 도는 동안은 잠근다 (UI-d7fy §5.2 per-Bead in-flight 가드):
-      // 두 번째 클릭은 서버에서도 no-op이므로, 버튼이 살아 있으면 아무 일도
-      // 하지 않는 클릭만 만든다.
-      review_session.active !== true &&
-      // A re-click recovery stays clickable on a CLOSED gate on purpose
-      // (UI-58w8 §1): stale receipt and BEHIND are exactly the gates the new
-      // authority's continuation exists to carry, and the server re-observes
-      // the PR before it issues one.
-      // §9: the click is ACTIVE in the three automatic-resolution phases,
-      // whatever the gate currently says. It is not a re-click on a terminal
-      // gate (the UI-vkk8 §2 rule `reclick_continuable` guards): the server
-      // has a defined effect for it — end the wait, clear `auto_resolution`,
-      // return to `gating`, and promote the automatic authority to manual,
-      // which is exactly the authority that waives the receipt hold those
-      // phases are usually waiting on.
-      (enabled ||
-        conflicting ||
-        verify_failed ||
-        gate?.reason === 'base_behind' ||
-        // 리뷰 보류 넷 (UI-qksl §4 1번): probe를 완료하지 못한 행도 여기 있다 —
-        // 리뷰 세션이 최종 head에 정확히 쓴 새 영수증은 probe 없이 `equal`로
-        // 판정되므로, 반복되는 probe 오류의 출구도 이 클릭이다.
-        review_after_merge ||
-        cleanup_retry ||
-        external_cleanup ||
-        reclick_continuable ||
-        (auto_resolution_phase && !queue_active)),
+      (direct_available
+        ? !busy
+        : conflicting ||
+          update_base ||
+          cleanup_retry ||
+          external_cleanup ||
+          continuation_required ||
+          retry_allowed),
     // The label says what the click DOES: on a conflicting gate it dispatches a
     // resolution session, and a button reading 머지 there is the misread that
     // put this bead here (UI-dxgz §2).
@@ -1894,15 +1904,14 @@ function prWaitRow(
           : '정리 재시도'
         : conflicting && !merge_step && !cleanup_retry
           ? '충돌 해소 후 머지'
-          : gate?.reason === 'base_behind'
+          : update_base
             ? 'base 갱신 후 머지'
-            : review_after_merge || followup_waiting
-              ? '리뷰 후 머지'
-              : verify_failed
-                ? '검증 후 머지'
-                : needs_reclick
-                  ? '다시 머지'
-                  : undefined,
+            : review_hold ||
+                gate?.gate_badge === '검증 실패' ||
+                needs_reclick ||
+                completion?.phase === 'waiting_followup'
+              ? '머지'
+              : undefined,
     merge_title: discard_blocks_merge
       ? discard.error
         ? `폐기 실패: ${discard.error} — [워커로 이어가기]로 다시 시도하거나 상태를 확인하세요`
@@ -1932,34 +1941,21 @@ function prWaitRow(
                           ? `머지 완료 — 클릭하면 Worker가 남은 정리를 ${cleanup_failed ? `${cleanupStepLabel(cleanup_failed.step)} 단계` : '실패 단계'}부터 다시 돌립니다`
                           : conflicting
                             ? '충돌 — 큐에 넣으면 해소 세션을 띄우고 완료 후 자동으로 재머지합니다'
-                            : gate?.reason === 'base_behind'
+                            : update_base
                               ? 'base를 자동 갱신한 뒤 머지합니다'
-                              : review_session.active === true
-                                ? review_session.origin === 'auto'
-                                  ? '자동 self 리뷰 실행 중 — 끝나면 영수증을 다시 판정합니다'
-                                  : '리뷰 세션 실행 중 — 끝나면 영수증을 다시 판정합니다'
-                                : review_reason === 'review_receipt_missing'
-                                  ? '리뷰 영수증 없음 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 리뷰만 수행시키고, 영수증이 최종 head에 유효해지면 큐가 머지합니다'
-                                  : review_reason === 'review_receipt_stale'
-                                    ? 'head 재작성됨(영수증이 현재 head의 조상이 아님) — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 영수증이 유효해지면 큐가 머지합니다'
-                                    : review_reason === 'review_receipt_invalid'
-                                      ? '리뷰 영수증 기록이 성립하지 않음 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 영수증이 유효해지면 큐가 머지합니다'
-                                      : review_reason ===
-                                          'review_receipt_undetermined'
-                                        ? '리뷰 영수증 ancestry probe 미완료 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 새 영수증이 최종 head에 유효해지면 큐가 머지합니다'
-                                        : gate?.reason === 'spec_id_missing'
-                                          ? 'native spec_id 미기록 — bd update --spec-id로 기록한 뒤 다시 머지하세요'
-                                          : followup_waiting
-                                            ? '후속 착지 대기를 끝내고 지금 다시 판정합니다 — 이 head는 다시 대기하지 않습니다'
-                                            : verify_failed
-                                              ? `머지 전 검증 실패 (${gate.reason || '원인 미상'}) — 클릭하면 같은 head에서 검증을 새로 한 번 돌리고, 통과하면 큐가 머지합니다`
-                                              : enabled
-                                                ? `머지 (${gate.gate_badge}) — 큐에 넣어 순서대로 머지합니다 (차례가 되면 다시 확인)`
-                                                : gate && gate.tier === 'merged'
-                                                  ? // Already merged with no cleanup failure recorded: the cleanup
-                                                    // is running, so "머지 불가: 관측 대기" would be a lie about why.
-                                                    '머지됨 — 머지 후 정리 진행 중'
-                                                  : `머지 불가: ${(gate && gate.reason) || '관측 대기'}`
+                              : direct_available
+                                ? [
+                                    '리뷰·머지 전 검증 없이 바로 병합',
+                                    review_session.active && '리뷰 실행 중',
+                                    gate?.reason
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')
+                                : gate && gate.tier === 'merged'
+                                  ? // Already merged with no cleanup failure recorded: the cleanup
+                                    // is running, so "머지 불가: 관측 대기" would be a lie about why.
+                                    '머지됨 — 머지 후 정리 진행 중'
+                                  : `머지 불가: ${(gate && gate.reason) || '관측 대기'}`
   };
   if (
     status_text &&
@@ -2237,6 +2233,7 @@ export function prWaitRowsOf(input) {
           resolution: merge.resolutions.get(e.bead_id),
           continuation_action: merge.continuations.get(e.bead_id),
           authority: merge.authorities.get(e.bead_id) || null,
+          direct_result: q.direct_merges?.[e.bead_id],
           hold: merge_entries.get(e.bead_id)?.hold || null,
           review_dispatch: merge_entries.get(e.bead_id)?.review_dispatch || null
         },
@@ -2284,9 +2281,34 @@ export function prWaitRowsOf(input) {
       // 세션·워커 이어가기 짝은 `tileResolveFields` 하나가 정한다 (UI-18a5
       // §3.2): 이 행의 실패 재료와 Bead의 대화형 세션·거절 기록을 그 함수에
       // 넘기고, 그 답만 싣는다.
+      if (
+        q.interactive_sessions?.[e.bead_id + ':resolve']?.settled_by ===
+        'merged'
+      ) {
+        pr_row.reason = ['해결 대화 · 병합됨', pr_row.reason]
+          .filter(Boolean)
+          .join(' · ');
+      }
+      if (pr_row.direct) {
+        const pr = pr_obs[e.bead_id]?.pr;
+        if (q.workspace_info?.repo_ops?.deploy && !q.repo_ops_opt_out?.deploy) {
+          pr_row.merge_title += ' · 검증하지 않은 코드가 배포될 수 있음';
+        }
+        pr_row.direct_request = {
+          supported: q.merge_direct === true,
+          payload: {
+            bead_id: e.bead_id,
+            pr_number: pr?.number,
+            pr_url: pr?.url,
+            target_base: pr?.base_ref,
+            head_sha: pr?.head_sha
+          }
+        };
+      }
       const failure = e.failure_skip;
       const skip =
         failure &&
+        ['deploy', 'post_merge'].includes(failure.pin?.stage) &&
         !pr_row.shelved &&
         !pr_row.foreign_pinned &&
         !conflict_sessions.has(e.bead_id) &&
@@ -2300,7 +2322,6 @@ export function prWaitRowsOf(input) {
           ? failure.pin
           : null;
       const deploy = skip?.stage === 'deploy';
-      const pre = skip?.stage === 'pre_merge';
       const opted_out =
         q.repo_ops_opt_out?.[deploy ? 'deploy' : 'verify'] === true;
       const row = {
@@ -2323,33 +2344,19 @@ export function prWaitRowsOf(input) {
                 revision: q.revision,
                 pending: !!queueing,
                 confirm: !opted_out,
-                label: pre
-                  ? '검증 없이 머지'
-                  : deploy
-                    ? '배포 없이 정리'
-                    : '검증 없이 정리'
+                label: deploy ? '배포 없이 정리' : '검증 없이 정리'
               },
               merge_action: !opted_out,
-              merge_label: pre
-                ? '검증 후 머지'
-                : deploy
-                  ? '배포 재시도'
-                  : '검증 재시도',
+              merge_label: deploy ? '배포 재시도' : '검증 재시도',
               merge_enabled:
                 !queueing &&
                 !opted_out &&
                 (!deploy || !row.deployment_retry?.disabled_reason),
-              merge_title: pre
-                ? '검증을 다시 실행하고 통과하면 머지합니다.'
-                : deploy
-                  ? '배포를 다시 실행합니다.'
-                  : '검증을 다시 실행합니다.',
+              merge_title: deploy
+                ? '배포를 다시 실행합니다.'
+                : '검증을 다시 실행합니다.',
               badges: [
-                pre
-                  ? '머지 전 · 검증 실패'
-                  : deploy
-                    ? '머지 완료 · 배포 실패'
-                    : '머지 완료 · 검증 실패'
+                `머지 완료 · ${deploy ? '배포' : '검증'} ${failure.code === 'repo_operation_cancelled' ? '취소됨' : '실패'}`
               ],
               reason:
                 cardText(
@@ -2457,4 +2464,24 @@ export function prWaitRowsOf(input) {
       };
     }
   );
+}
+
+/**
+ * @param {HTMLElement} button
+ * @param {string} bead_id
+ */
+export function mergeRequest(button, bead_id) {
+  const request = /** @type {any} */ (button).directRequest;
+  if (!request) {
+    return { type: 'worker-merge-queue-add', payload: { bead_id } };
+  }
+  if (
+    !request.supported ||
+    request.payload.bead_id !== bead_id ||
+    !request.payload.head_sha ||
+    !request.payload.target_base
+  ) {
+    return null;
+  }
+  return { type: 'worker-merge-direct', payload: request.payload };
 }

@@ -128,6 +128,7 @@ import {
 import { createPrShelf } from '../worker/pr-locations.js';
 import {
   mergeQueueRefusalText,
+  mergeRequest,
   pendingKey,
   prWaitRowsOf
 } from '../worker/pr-wait-row.js';
@@ -1316,8 +1317,9 @@ export function createMonitorView(mount_element, options) {
    * @param {string} bead_id
    * @param {string} root_dir
    * @param {number} revision
+   * @param {HTMLElement} button
    */
-  async function queueMerge(bead_id, root_dir, revision) {
+  async function queueMerge(bead_id, root_dir, revision, button) {
     const action = queuedContinuation(root_dir, bead_id);
     if (action?.mismatch && action.continuation === null) {
       await decideQueuedContinuation(
@@ -1337,11 +1339,21 @@ export function createMonitorView(mount_element, options) {
     /** @type {any} */
     let res;
     try {
+      const request = mergeRequest(button, bead_id);
+      if (!request) {
+        showToast(
+          '바로 병합을 사용할 수 없습니다. 서버 연결과 PR 정보를 확인하세요.',
+          'error',
+          3200
+        );
+        return;
+      }
       res = await sendCas(
-        'worker-merge-queue-add',
-        { bead_id },
+        request.type,
+        request.payload,
         root_dir,
-        revision
+        revision,
+        request.type !== 'worker-merge-direct'
       );
     } finally {
       merge_pending.delete(key);
@@ -3881,7 +3893,7 @@ export function createMonitorView(mount_element, options) {
       ) {
         void retryCleanup(bead_id, root_dir, revision, button);
       } else {
-        void queueMerge(bead_id, root_dir, revision);
+        void queueMerge(bead_id, root_dir, revision, button);
       }
       return;
     }

@@ -1457,14 +1457,28 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `allowed: true` offers to resume the existing request. The repair reservation
   and its original failure log remain on the server. A missing status grants no
   retry authority.
-- `worker-merge-queue-add` payload:
-  `{ bead_id, expected_revision, continuation?, decision_token?, skip_failure? }`
-  — the `[머지]` click (UI-5v7d §3). It QUEUES rather than merges: the durable
-  `merge_queue` is FIFO and one server-side driver merges its head, so two
-  clicks never merge at once. Everything the direct click used to derive stays
-  in the driver's `merge()` call — click-time `gh` re-read, gate re-evaluation
-  against the observed head SHA, BEHIND update-branch, DIRTY resolution dispatch
-  — so the snapshot badges remain ADVISORY. Reply:
+- `worker-merge-direct` payload
+  `{ root_dir, bead_id, pr_number, pr_url, target_base, head_sha, expected_revision }`.
+  Worker and Monitor send this only when the workspace advertises
+  `merge_direct: true`. Missing support or `unknown_type` requires a connection
+  check. Never fall back to legacy enrollment. The authenticated click pins one
+  PR and commit, bypasses internal holds and pre-merge verification, and keeps
+  the existing queue position and retry history. The reply carries
+  `{ applied, conflict, queued, queue, bead_id, reason? }`. Mixed fields or a
+  bad pin yield `bad_request`. Stale revisions return `conflict: true` without
+  automatic replay. `direct_target_changed`, `direct_target_unreadable` and
+  `resolution_owner_busy` refuse the action. The manual authority carries
+  `direct` until removed. `direct_merges[bead_id]` records the request ID, PR
+  identity and state (`calling`, `merged`, `base_behind`, `conflict`,
+  `refused`). A pending call requires observation before any further action.
+  Only a confirmed merge SHA starts cleanup. A rejection belongs to its head.
+  The observation exposes `implementation_review` independently of
+  `shared_review`.
+- `worker-merge-queue-add` payload
+  `{ bead_id, expected_revision, continuation?, decision_token? }` keeps the
+  legacy eligibility and verification path including the checks against the
+  observed head SHA, BEHIND update-branch, DIRTY resolution dispatch — so the
+  snapshot badges remain ADVISORY. Reply:
   `{ bead_id, applied, conflict, queued, queue, reason? }`; queuing a bead that
   is already queued is a no-op (`applied:false`) except for an allowed conflict
   retry. In that case the same click rechecks the current owner, queue revision
@@ -1666,9 +1680,8 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 `expected_revision`과 원본 `pin`을 `skip_failure`로 보낸다. 충돌 시 새 버전으로
 자동 재전송하지 않는다.
 
-- `pre_merge`는 `worker-merge-queue-add`에만 보낸다. `merge_sha`는 null이고
-  대상은 PR head다. 이어하기 선택과 결합할 수 없다. 대기열에서 현재 검토와 실행
-  근거, 브랜치와 커밋을 다시 확인한다.
+- 확정 실패와 사용자 취소만 생략한다. 배포 취소는 배포 확인이 끝나야 한다.
+  중단·시간 초과·결과 불명은 제외한다.
 - `post_merge`와 `deploy`는 `worker-cleanup-retry`에만 보낸다. `deploy_retry`와
   결합할 수 없다. 대상은 정리할 때 확인한 기준 브랜치 커밋이다. 검증을 생략해도
   배포는 저장소 설정을 따른다. `retried`는 요청한 진행의 처리 결과이며 생략한
