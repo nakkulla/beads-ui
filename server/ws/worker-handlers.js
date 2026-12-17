@@ -4952,13 +4952,30 @@ export function decorateQueue(
   raw_queue,
   throw_placement_errors = false
 ) {
-  const pending = pendingSessionRows(
-    /** @type {import('../worker/queue-store.js').Queue} */ (raw_queue),
-    peekWorkspaceSnapshot(workspace_key)?.id_index,
-    (id) => {
-      const store = queueStore();
-      const current = store.snapshot(workspace_key);
-      if (current.revision === raw_queue.revision) {
+  /** @type {ReturnType<typeof pendingSessionRows>} */
+  let pending = [];
+  const source = /** @type {import('../worker/queue-store.js').Queue} */ (
+    raw_queue
+  );
+  if (Object.keys(source.session_handoffs || {}).length > 0) {
+    let issues;
+    try {
+      issues = peekWorkspaceSnapshot(workspace_key)?.id_index;
+    } catch (err) {
+      // The durable record alone still draws a retry tile.
+      log(
+        'session handoff snapshot unavailable for %s: %o',
+        workspace_key,
+        err
+      );
+    }
+    pending = pendingSessionRows(source, issues, (id) => {
+      try {
+        const store = queueStore();
+        const current = store.snapshot(workspace_key);
+        if (current.revision !== raw_queue.revision) {
+          return;
+        }
         const saved = store.saveSessionHandoff(
           workspace_key,
           id,
@@ -4968,9 +4985,16 @@ export function decorateQueue(
         if (saved.ok) {
           raw_queue = saved.queue;
         }
+      } catch (err) {
+        log(
+          'session handoff cleanup failed for %s/%s: %o',
+          workspace_key,
+          id,
+          err
+        );
       }
-    }
-  );
+    });
+  }
   const wait_state = workerWaitState(workspace_key);
   // Overlaid FIRST so every decoration below — observations, activity, titles —
   // sees the external rows without knowing they exist (UI-7agi §2).
