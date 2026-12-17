@@ -221,7 +221,9 @@ export function createAutoResolveControl(options) {
         />
         자동 해소 세션
       </label>
-      이 저장소의 수동·Worker 검증이나 배포가 실패하면 대화를 엽니다.
+      이 저장소의 수동·Worker 검증이나 배포가 실패하면 대화를 엽니다. 검증은
+      검증끼리, 배포는 배포끼리 대화 하나를 공유하며 답은 현재 대상에만
+      적용됩니다.
       ${queue.conversation_auto_launch === false
         ? html`<span class="ui-notice--warn"
             >전체 ‘대화 자동 기동’이 꺼져 있어 버튼으로만 열 수 있습니다.</span

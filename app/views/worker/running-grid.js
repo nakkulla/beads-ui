@@ -77,6 +77,7 @@ import {
   sessionLaneChipTemplate,
   sessionLaneDiscordTemplate,
   sessionLaneProgressTemplate,
+  sharedResolutionProgress,
   specAuthoringActionsTemplate,
   specAuthoringChips,
   specAuthoringProgressTemplate,
@@ -2430,7 +2431,9 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? failureCauseTemplate(failure, tile.status)
       : wait_body_lines.body}${parked || waiting || paused
       ? interactiveProgressLineTemplate(tile.interactive_sessions, now)
-      : ''}${specAuthoringProgressTemplate(tile, now)}${external_wait
+      : ''}${sharedResolutionProgress(
+      tile.interactive_sessions
+    )}${specAuthoringProgressTemplate(tile, now)}${external_wait
       ? // 세션 소유 외부 대기 타일 (UI-l48z §4.1): 활동 줄 없이 4a·4b·5 재료와
         // 슬롯 6 조작만 싣는다.
         html`${monitor_relations}${tile_meta}${resourceUsage(

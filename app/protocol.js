@@ -968,6 +968,38 @@ export function decodeReply(json) {
   return json;
 }
 /** @typedef {'checking'|'pending'|'ready'|'stopped'|'unreadable'|'invalid'} DiscordConnection */
+/** @typedef {{kind:'verify'|'deploy',current:string,beads:string[],operations:string[],reason?:string|null}} SharedResolution */
+
+/** @param {any} record */
+export function conversationRows(record) {
+  const shared = record?.shared_resolution;
+  return shared && Array.isArray(shared.beads)
+    ? shared.beads
+    : [record?.bead_id];
+}
+
+/**
+ * @param {any} record
+ * @param {string} row
+ */
+export function conversationForRow(record, row) {
+  return record.bead_id === row
+    ? record
+    : {
+        kind: record.kind,
+        provider: record.provider,
+        session_id: record.session_id,
+        state: record.state,
+        shared_resolution: record.shared_resolution,
+        related: true,
+        tmux_session: record.tmux_session,
+        tmux_window: record.tmux_window,
+        launched_at: record.launched_at,
+        discord_url: record.discord_url,
+        discord_state: record.discord_state,
+        discord_pending: record.discord_pending
+      };
+}
 
 /**
  * @param {unknown} value

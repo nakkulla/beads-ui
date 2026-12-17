@@ -318,6 +318,11 @@ import {
 } from './receipt-check.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
+  resolutionMarker,
+  resolutionMatches,
+  windowKey
+} from './repo-resolution.js';
+import {
   FIX_WAIT_LIMIT_MS,
   conditionWaitState,
   conditionWaitTipFor,
@@ -1246,7 +1251,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * after a `parked` record whose attempt came from the stale re-review lane.
  * Absent wiring simply means the park stays a park and the click disposition
  * is the only way out.
- * @property {{ launchForBead: (input: { workspace: string, repo: string|null, bead_id: string }) => Promise<any>, launchForRepoOperation?: (input: { workspace: string, repo: string, operation_id: string }) => Promise<any> }|null} [failureConversation]
+ * @property {{ reconcileShared?:(workspace:string,launcher:any)=>Promise<void>, launchForBead: (input: { workspace: string, repo: string|null, bead_id: string }) => Promise<any>, launchForRepoOperation?: (input: { workspace: string, repo: string, operation_id: string }) => Promise<any> }|null} [failureConversation]
  * The automatic failure conversation (UI-jbl1 §3.1) a terminal dispatch
  * residue disposition failure opens once (UI-68r5 §3.2), and a quick_fix
  * landing's `[deploy]` condition wait opens once when its chain's deadline
@@ -1821,7 +1826,10 @@ const INTERACTIVE_PANE_MARKERS = {
  * @returns {{ marker: string, key: string }}
  */
 function recordWindowTarget(record) {
-  return { marker: INTERACTIVE_PANE_MARKERS[record.kind], key: record.bead_id };
+  return {
+    marker: INTERACTIVE_PANE_MARKERS[record.kind],
+    key: windowKey(record)
+  };
 }
 
 /**
@@ -15842,6 +15850,9 @@ export function createScheduler(deps) {
             status
           );
         }
+        if (!resolutionMatches(deps.store.snapshot(workspace), live)) {
+          return { ok: false, reason: 'record_changed' };
+        }
         return reserveButtonHandoff(workspace, handback_key, live);
       }
       const key = `${input.bead_id}:inquiry`;
@@ -16456,6 +16467,30 @@ export function createScheduler(deps) {
       expected_target_sha = /** @type {{ expected_target_sha: string }} */ (
         pinned
       ).expected_target_sha;
+    }
+    if (record.shared_kind) {
+      const queue = deps.store.snapshot(workspace);
+      const item = queue.repo_resolutions[record.shared_kind]?.active?.item;
+      if (
+        !resolutionMatches(queue, record) ||
+        identityNow() !== target.identity ||
+        conversation.early_diagnosis
+      ) {
+        refuseConversationHandoff(
+          workspace,
+          record,
+          '원래 검증·배포 대상이 달라졌거나 진단 전용입니다'
+        );
+        return { done: true };
+      }
+      if (
+        record.shared_kind === 'deploy' &&
+        item?.operation_id &&
+        !auto_proceed
+      ) {
+        expected_target_sha =
+          queue.repo_operations[item.operation_id]?.target_sha || null;
+      }
     }
     if (
       !patchInteractiveRecord(workspace, key, record, {
@@ -21977,6 +22012,15 @@ export function createScheduler(deps) {
     // That includes the session-lane liveness below (UI-lbm5 §5): a pass whose
     // marker listing failed judges no session-lane attempt at all.
     if (partial) {
+      for (const record of Object.values(records)) {
+        if (record.shared_kind) {
+          deps.store.observeResolutionOwner?.(
+            workspace,
+            record,
+            '창 상태 확인 필요'
+          );
+        }
+      }
       log(
         'interactive pane observation failed for %s: %o %o %o %o %o',
         workspace,
@@ -22196,7 +22240,7 @@ export function createScheduler(deps) {
         runner: record.provider,
         pane: record.pane_id,
         marker: INTERACTIVE_PANE_MARKERS[record.kind],
-        key: record.bead_id
+        key: windowKey(record)
       };
       /** @type {import('./tmux-launcher.js').StartupScreenResult} */
       let read;
@@ -22682,6 +22726,9 @@ export function createScheduler(deps) {
       const message_at = message.at ?? message.event_at ?? null;
       const recorded = conversation.result_record_version === 1;
       const evidence = message.result_evidence;
+      if (record.shared_kind && typeof message.at !== 'number') {
+        return;
+      }
       if (
         message_at === null ||
         message_at <= record.launched_at ||
@@ -22748,6 +22795,25 @@ export function createScheduler(deps) {
           : !recorded || outcome?.status === 'unhandled'
             ? parseConversationResult(message.first_line ?? message.text)
             : null;
+      if (
+        record.shared_kind &&
+        read &&
+        read.kind !== 'hold' &&
+        !resolutionMatches(deps.store.snapshot(workspace), record)
+      ) {
+        if (
+          patchInteractiveRecord(workspace, key, record, {
+            conversation: processed
+          })
+        ) {
+          refuseConversationHandoff(
+            workspace,
+            record,
+            '개설한 검증·배포 대상이 달라져 다시 확인해야 합니다'
+          );
+        }
+        return;
+      }
       if (
         read?.kind === 'hold' &&
         !reopenable &&
@@ -22878,7 +22944,10 @@ export function createScheduler(deps) {
             used_identities: [...(previous?.used_identities || []), identity],
             source: /** @type {const} */ ('result_line')
           };
-          if (!deps.store.recordFixWait(workspace, record.bead_id, wait).ok) {
+          if (
+            !resolutionMatches(deps.store.snapshot(workspace), record) ||
+            !deps.store.recordFixWait(workspace, record.bead_id, wait).ok
+          ) {
             return;
           }
           appendTimeline({
@@ -22997,6 +23066,9 @@ export function createScheduler(deps) {
       const verdict = reverify
         ? await reverifyVerdict(workspace, record, line)
         : await autoProceedVerdict(workspace, record);
+      if (!resolutionMatches(deps.store.snapshot(workspace), record)) {
+        return;
+      }
       /** @type {string|null} */
       let refusal = verdict.ok
         ? null
@@ -23502,6 +23574,7 @@ export function createScheduler(deps) {
         const message = reader({
           provider: record.provider,
           file: location.file,
+          ...(record.shared_kind ? { opening_id: record.opening_id } : {}),
           ...(record.conversation?.result_record_version === 1 &&
           record.conversation.result_record_row
             ? {
@@ -23583,6 +23656,17 @@ export function createScheduler(deps) {
         )
         .map(([, record]) => record.bead_id)
     );
+    for (const group of Object.values(hub_queue.repo_resolutions || {})) {
+      if (group.active) {
+        for (const item of [group.active.item, ...group.pending]) {
+          for (const id of item.beads) {
+            if (!group.active.closed.includes(id)) {
+              unsettled_beads.add(id);
+            }
+          }
+        }
+      }
+    }
     for (const bead_id of unsettled_beads) {
       try {
         const status = await deps.bd.readStatus(bead_id);
@@ -23676,7 +23760,7 @@ export function createScheduler(deps) {
       // herdr window moved between workspaces gets a new id, UI-3xxa0 §3.2)
       // and the record's location follows it.
       const live_rows = panes[record.kind].filter(
-        (pane) => pane.key === record.bead_id && pane.dead === '0'
+        (pane) => pane.key === windowKey(record) && pane.dead === '0'
       );
       const owner =
         record.kind === SESSION_LANE_KIND && record.attempt_id
@@ -23691,6 +23775,27 @@ export function createScheduler(deps) {
                 pane.pane === record.pane_id &&
                 muxOf(pane.mux) === muxOf(record.mux)
             ) ?? live_rows.find((row) => !row.attempt_id));
+      if (
+        record.shared_kind &&
+        pane_row &&
+        (live_rows.length !== 1 ||
+          (pane_row.agent_runtime &&
+            pane_row.agent_runtime !== record.provider) ||
+          (pane_row.session_id &&
+            record.session_id &&
+            pane_row.session_id !== record.session_id))
+      ) {
+        log('shared resolution owner unconfirmed for %s', key);
+        deps.store.observeResolutionOwner?.(
+          workspace,
+          record,
+          '창의 세션과 소유 확인 필요'
+        );
+        continue;
+      }
+      if (record.shared_kind && pane_row) {
+        deps.store.observeResolutionOwner?.(workspace, record, null);
+      }
       if (
         owner?.transport === 'hub' &&
         (!pane_row ||
@@ -23723,6 +23828,13 @@ export function createScheduler(deps) {
           recordWindowTarget(record)
         );
         if (confirmed !== 'dead') {
+          if (record.shared_kind) {
+            deps.store.observeResolutionOwner?.(
+              workspace,
+              record,
+              '창 종료 확인 필요'
+            );
+          }
           log(
             'interactive window %s not ended: %s',
             key,
@@ -23755,6 +23867,43 @@ export function createScheduler(deps) {
         );
         if (isOpenConversation(record)) {
           // A restart can land between persisting the final turn and reserving it.
+          if (record.shared_kind) {
+            const reason =
+              deps.store.snapshot(workspace).repo_resolutions?.[
+                record.shared_kind
+              ]?.active?.reason;
+            if (reason === '창의 세션과 소유 확인 필요') {
+              continue;
+            }
+            deps.store.observeResolutionOwner?.(workspace, record, null);
+          }
+          if (
+            record.shared_kind &&
+            record.session_id &&
+            !record.conversation.handoff &&
+            !record.conversation.result
+          ) {
+            const final = interactiveLastMessagePatch(
+              key,
+              record,
+              record.session_id
+            );
+            if (Object.keys(final).length) {
+              update(key, record, {
+                ...final,
+                ...(record.turn_state === 'running'
+                  ? { turn_state: 'idle' }
+                  : {})
+              });
+            }
+            if (record.last_message) {
+              await processConversationMessage(key, record, true);
+              Object.assign(
+                record,
+                deps.store.snapshot(workspace).interactive_sessions[key]
+              );
+            }
+          }
           const outcome = record.last_message?.result_evidence?.outcome;
           if (
             record.kind === 'inquiry' &&
@@ -23974,9 +24123,29 @@ export function createScheduler(deps) {
         if (pane.attempt_id || (kind === SESSION_LANE_KIND && !pane.key)) {
           continue;
         }
-        const key = `${pane.key}:${kind}`;
+        const shared =
+          kind === 'resolve' && pane.key.startsWith('repo-resolve-');
+        const active = shared
+          ? Object.values(deps.store.snapshot(workspace).repo_resolutions || {})
+              .map((group) => group.active)
+              .find(
+                (entry) =>
+                  entry && resolutionMarker(entry.opening_id) === pane.key
+              )
+          : null;
+        if (shared && !active) {
+          continue;
+        }
+        const row = active?.item.row || pane.key;
+        const key = `${row}:${kind}`;
         // Markers are machine-wide; only this workspace's checkouts belong here.
-        const relative_cwd = path.relative(workspace, pane.cwd);
+        const relative_cwd = path.relative(
+          active
+            ? deps.store.snapshot(workspace).repo_resolutions[active.item.kind]
+                .repo
+            : workspace,
+          pane.cwd
+        );
         if (
           !pane.cwd ||
           relative_cwd === '..' ||
@@ -24009,12 +24178,22 @@ export function createScheduler(deps) {
           kind === 'resolve' || kind === 'inquiry'
             ? recoverConversationOpening(workspace, key)
             : null;
-        if (opening === 'pending') {
+        if (
+          opening === 'pending' ||
+          (active &&
+            (!opening ||
+              opening.opening_id !== active.opening_id ||
+              opening.shared_kind !== active.item.kind ||
+              opening.provider !== active.provider ||
+              (active.session_id &&
+                pane.session_id &&
+                pane.session_id !== active.session_id)))
+        ) {
           continue;
         }
         const result = deps.store.recordInteractiveSession(workspace, {
           ...opening,
-          bead_id: pane.key,
+          bead_id: row,
           kind,
           provider:
             opening?.provider ??
@@ -24053,6 +24232,11 @@ export function createScheduler(deps) {
           notifyChanged(workspace);
         }
       }
+    }
+    try {
+      await deps.failureConversation?.reconcileShared?.(workspace, launcher);
+    } catch (err) {
+      log('shared resolution reconciliation failed: %o', err);
     }
   }
 

@@ -30,12 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import { canonicalJson } from '../../app/data/keyed-patch.js';
-import {
-  isDiscordThread,
-  isResolveWindow,
-  makeError,
-  makeOk
-} from '../../app/protocol.js';
+import { isResolveWindow, makeError, makeOk } from '../../app/protocol.js';
 import {
   activeAttemptStates,
   isImplementationAttempt,
@@ -231,6 +226,13 @@ import {
   repoOpsDisplayFor,
   repoOpsVerifyReceiptState
 } from '../worker/repo-ops-display.js';
+import {
+  bridgeProjection,
+  resolutionRoot,
+  resolutionView,
+  sharedWindow,
+  windowKey
+} from '../worker/repo-resolution.js';
 import {
   conditionWaitSchedule,
   conditionWaitState,
@@ -3653,77 +3655,7 @@ function operationOutputTail(log_path) {
   }
 }
 
-/**
- * Read each bridge source once per queue snapshot.
- *
- * @param {any} launcher
- */
-export function bridgeProjection(launcher) {
-  /** @type {Map<string,any>|undefined} */
-  let threads;
-  let unreadable = false;
-  try {
-    threads = launcher?.readBridgeThreads?.();
-    unreadable = launcher?.bridgeThreadsReadable?.(threads) === false;
-  } catch {
-    unreadable = true;
-  }
-  /** @type {boolean|null|undefined} */
-  let active;
-  /** @param {any} record */
-  function sessionDiscord(record) {
-    const thread =
-      typeof record.session_id === 'string' && record.session_id
-        ? threads?.get(record.session_id)
-        : null;
-    const url = thread?.url || null;
-    const resolve = isResolveWindow(record);
-    if (
-      active === undefined &&
-      (resolve || (record.state === 'live' && !url))
-    ) {
-      try {
-        active = launcher?.bridgeActive?.() ?? null;
-      } catch {
-        active = null;
-      }
-    }
-    if (!resolve) {
-      return {
-        discord_url: url,
-        discord_pending: !url && record.state === 'live' && active === true
-      };
-    }
-    // A numeric snowflake may have lost precision in JSON. Compare only
-    // identifiers whose original decimal spelling is known.
-    const discord_url =
-      isDiscordThread(url) &&
-      [thread.guild_id, thread.thread_id].every(
-        (value, index) =>
-          (typeof value !== 'string' && !Number.isSafeInteger(value)) ||
-          String(value) === url.split('/')[index + 4]
-      )
-        ? url
-        : null;
-    const discord_state = unreadable
-      ? 'unreadable'
-      : url && !discord_url
-        ? 'invalid'
-        : active === false
-          ? 'stopped'
-          : !threads || active !== true || (thread && !url)
-            ? 'checking'
-            : discord_url
-              ? 'ready'
-              : 'pending';
-    return {
-      discord_url,
-      discord_state,
-      discord_pending: discord_state === 'pending'
-    };
-  }
-  return { threads, sessionDiscord };
-}
+export { bridgeProjection };
 
 /**
  * Bind a stopped cleanup to a unique deployment chain in the untrimmed ledger.
@@ -4459,9 +4391,19 @@ function repoOperationResolveMaterial(operation_id, raw, interactive_sessions) {
         operation_id
       ) !== null,
     interactive_sessions: Object.entries(interactive_sessions || {})
-      .filter(([, record]) => record?.bead_id === row_key)
+      .filter(
+        ([, record]) =>
+          record?.bead_id === row_key ||
+          record?.shared_resolution?.operations.includes(operation_id)
+      )
       .map(([key, record]) => ({
         key,
+        ...(record.shared_resolution
+          ? {
+              shared_resolution: record.shared_resolution,
+              related: record.bead_id !== row_key
+            }
+          : {}),
         kind: record.kind,
         provider: record.provider,
         session_id: record.session_id ?? null,
@@ -4481,7 +4423,8 @@ function repoOperationResolveMaterial(operation_id, raw, interactive_sessions) {
         startup_wait: record.startup_wait,
         turn_state_since: record.turn_state_since ?? null,
         last_message: record.last_message ?? null,
-        conversation: record.conversation ?? null,
+        conversation:
+          record.bead_id === row_key ? (record.conversation ?? null) : null,
         closing: record.state === 'exiting' || record.settled_at != null
       }))
   };
@@ -5010,6 +4953,7 @@ export function decorateQueue(
   const completion_status = completionStatusFor(workspace_key, overlaid);
   /** @type {Record<string, any>} */
   const public_queue = { ...overlaid };
+  delete public_queue.repo_resolutions;
   const launch_feedback = workerLaunchFeedback(workspace_key, raw_queue);
   if (launch_feedback) {
     public_queue.launch_feedback = launch_feedback;
@@ -5133,6 +5077,35 @@ export function decorateQueue(
   const journal = /** @type {import('../worker/queue-store.js').Queue} */ (
     raw_queue
   );
+  for (const group of Object.values(journal.repo_resolutions || {})) {
+    if (
+      !group.active ||
+      group.repo !== resolutionRoot(repo_id || workspace_key)
+    ) {
+      continue;
+    }
+    const view = resolutionView(journal, group);
+    const key = group.active.item.row + ':resolve';
+    const record = public_queue.interactive_sessions[key];
+    if (
+      record?.opening_id === group.active.opening_id &&
+      record.state === 'live' &&
+      record.settled_at == null
+    ) {
+      record.shared_resolution = view;
+    } else if (!record && group.active.reason) {
+      public_queue.interactive_sessions[key] = {
+        kind: 'resolve',
+        bead_id: group.active.item.row,
+        state: 'starting',
+        launched_at: group.active.launched_at,
+        provider: group.active.provider,
+        shared_resolution: view,
+        discord_state: 'checking',
+        discord_url: null
+      };
+    }
+  }
   if (coordinator) {
     const cards = coordinator.deployCards(journal);
     if (cards && Object.keys(cards).length) {
@@ -11088,7 +11061,9 @@ export async function handleWorkerResolveInSession(ws, req) {
   try {
     if (p.precheck === true) {
       for (const [kind, marker] of Object.entries(CONVERSATION_PANE_MARKERS)) {
-        const record = current.interactive_sessions?.[`${p.bead_id}:${kind}`];
+        const record =
+          current.interactive_sessions?.[`${p.bead_id}:${kind}`] ||
+          (kind === 'resolve' ? sharedWindow(current, p.bead_id) : null);
         if (
           !matchesFocus(p, kind, record) ||
           !record ||
@@ -11105,7 +11080,7 @@ export async function handleWorkerResolveInSession(ws, req) {
           });
         }
         const live_pane = listed.rows.find(
-          (pane) => pane.key === p.bead_id && pane.dead === '0'
+          (pane) => pane.key === windowKey(record) && pane.dead === '0'
         );
         if (live_pane) {
           await review(null, 'conversation', live_pane.pane);
@@ -11394,7 +11369,7 @@ export async function handleWorkerResolveInSession(ws, req) {
       result = await getWorkerRuntime().resolveSession.resolve(
         {
           workspace: key,
-          repo: key,
+          repo: workerRepoId(key) || key,
           bead_id: p.bead_id,
           failure: /** @type {any} */ (failure),
           attempt: latest_attempt,
@@ -11792,7 +11767,9 @@ function matchesFocus(payload, kind, record) {
  */
 async function focusLiveConversation(queue, bead_id, payload, beforeFocus) {
   for (const [kind, marker] of Object.entries(CONVERSATION_PANE_MARKERS)) {
-    const record = queue.interactive_sessions?.[`${bead_id}:${kind}`];
+    const record =
+      queue.interactive_sessions?.[`${bead_id}:${kind}`] ||
+      (kind === 'resolve' ? sharedWindow(queue, bead_id) : null);
     if (
       !matchesFocus(payload, kind, record) ||
       !record ||
@@ -11805,7 +11782,7 @@ async function focusLiveConversation(queue, bead_id, payload, beforeFocus) {
       const focused = await getWorkerRuntime().interactiveLauncher.focusRunning(
         {
           marker,
-          key: bead_id,
+          key: windowKey(record),
           tmux_session: record.tmux_session,
           window_name: record.tmux_window,
           placement: 'user'
@@ -11981,7 +11958,7 @@ async function resolveRepoOperationInSession(ws, req, p) {
   try {
     result = await getWorkerRuntime().resolveSession.resolveRepoOperation({
       workspace: key,
-      repo: diagnosis ? repo : key,
+      repo,
       operation_id,
       failure
     });

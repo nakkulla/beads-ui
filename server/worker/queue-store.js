@@ -639,6 +639,7 @@
  */
 /**
  * @typedef {Object} InteractiveSession
+ * @property {import('./repo-resolution.js').ResolutionKind} [shared_kind]
  * @property {string} bead_id
  * @property {'resolve'|'inquiry'|'external_resume'|'session_lane'|'spec_authoring'} kind
  * @property {'claude'|'codex'|'agy'} provider
@@ -826,6 +827,7 @@
  * @property {Record<string, { at: number, session: string, reason: string|null }>} spec_authoring_launches - Per-blocker automatic opening, retained after failure or restart.
  * @property {Queue['spec_authoring_launches']} followup_spec_authoring_launches - Independent per-follow-up automatic opening.
  * @property {Record<string, StoredResolveOpening>} resolve_openings
+ * @property {import('./repo-resolution.js').RepoResolutions} repo_resolutions
  * @property {Record<string, string>} resolve_placements
  * @property {Record<string, AuthoringOpening>} authoring_openings
  * @property {Record<string, AuthoringVerification>} authoring_placements - Verified placement per bead.
@@ -1142,6 +1144,7 @@
  * when its row standing on this failed deploy was resumed once after a
  * succeeded deploy covered it (UI-8ufc); an entry spends that row's one
  * resume, and every other subject keeps its own.
+ * @property {Record<string, {operation_id:string,attempt_id:string,target_sha:string,merged_sha:string}>} [subject_coverage]
  * @property {number} schema
  * @property {string} repo_id
  * @property {'verify'|'deploy'|'job'} kind
@@ -1686,6 +1689,13 @@ import {
   normalizeRetryState,
   reduceRetryState
 } from './queue-hold.js';
+import {
+  captureLinks,
+  finishResolution,
+  normalizeResolutions,
+  resolutionMatches,
+  threadEvent
+} from './repo-resolution.js';
 import {
   normalizeRequestOrigin,
   pendingRequestIds,
@@ -3615,6 +3625,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'followup_spec_authoring_launches',
   'authoring_openings',
   'resolve_openings',
+  'repo_resolutions',
   'resolve_placements',
   'authoring_placements',
   'session_inquiries',
@@ -3703,6 +3714,7 @@ function emptyQueue() {
     followup_spec_authoring_launches: {},
     authoring_openings: {},
     resolve_openings: {},
+    repo_resolutions: {},
     resolve_placements: {},
     authoring_placements: {},
     session_inquiries: {},
@@ -4126,7 +4138,11 @@ export function isDirectMergePin(pin) {
  */
 function releaseMergedResolve(next, bead_id, at) {
   const session = next.interactive_sessions[bead_id + ':resolve'];
-  if (session?.settled_at === null && session.kind === 'resolve') {
+  if (
+    session?.settled_at === null &&
+    session.kind === 'resolve' &&
+    !session.shared_kind
+  ) {
     session.settled_at = at;
     session.settled_by = 'merged';
   }
@@ -5687,6 +5703,10 @@ function normalizeInteractiveSessions(raw) {
         ? { codex_limit_reason: value.codex_limit_reason }
         : {}),
       conversation: normalizeConversation(value.conversation),
+      ...(value.kind === 'resolve' &&
+      (value.shared_kind === 'verify' || value.shared_kind === 'deploy')
+        ? { shared_kind: value.shared_kind }
+        : {}),
       ...(typeof value.opening_id === 'string' && authoringId(value.opening_id)
         ? { opening_id: value.opening_id }
         : {}),
@@ -5745,6 +5765,37 @@ function recordAuthoringOpening(queue, root, record) {
  * @param {InteractiveSession} record
  */
 function recordResolveOpening(queue, root, record) {
+  if (record.shared_kind) {
+    const group = queue.repo_resolutions[record.shared_kind];
+    const active = group?.active;
+    if (
+      !group ||
+      !active ||
+      active.opening_id !== record.opening_id ||
+      active.item.row !== record.bead_id ||
+      active.launched_at !== record.launched_at ||
+      active.provider !== record.provider ||
+      (active.session_id && active.session_id !== record.session_id)
+    ) {
+      return false;
+    }
+    if (record.session_id) {
+      const prior = queue.resolve_openings[record.session_id];
+      if (prior && prior.opening_id !== record.opening_id) {
+        if (
+          group.history.at(-1)?.opening_id !== prior.opening_id ||
+          liveResolveOpening(queue, root, record.session_id)
+        ) {
+          return false;
+        }
+        delete queue.resolve_openings[record.session_id];
+      }
+      active.session_id = record.session_id;
+    }
+    if (active.reason === '개설 결과 확인 필요') {
+      delete active.reason;
+    }
+  }
   if (
     record.kind !== 'resolve' &&
     !(record.kind === 'inquiry' && isNoProgressStop(record.conversation?.stop))
@@ -5784,6 +5835,7 @@ function liveResolveOpening(queue, root, session) {
       record.session_id === session &&
       record.state === 'live' &&
       record.settled_at === null &&
+      resolutionMatches(queue, record) &&
       (kind === 'resolve' || isNoProgressStop(record.conversation?.stop))
     );
   })
@@ -6773,6 +6825,38 @@ export function nextExplicitManualRun(queue) {
 }
 
 /**
+ * @param {RepoOperation} prior
+ * @param {RepoOperation} success
+ */
+function validSubjectDelivery(prior, success) {
+  return (
+    prior.kind === 'deploy' &&
+    prior.source !== 'manual' &&
+    prior.state === 'failed' &&
+    !prior.superseded_by &&
+    !prior.execution_hold &&
+    !prior.dismissed &&
+    !prior.deploy_exclusion &&
+    !!prior.target_sha &&
+    prior.subjects.length > 1 &&
+    success.kind === 'deploy' &&
+    success.state === 'succeeded' &&
+    !!success.target_sha &&
+    success.repo_id === prior.repo_id &&
+    success.target_base === prior.target_base &&
+    !success.covered_by &&
+    !success.execution_hold &&
+    success.exit_code === 0 &&
+    !success.signal &&
+    !!success.log_path &&
+    success.started_at !== null &&
+    success.finished_at !== null &&
+    !!success.manual_request &&
+    (success.deploy_order || 0) > (prior.deploy_order || 0)
+  );
+}
+
+/**
  * A retry owns cleanup only for its own subjects. For a different PR the
  * recorded stop and merge must still identify the original deploy, and the
  * retry must prove delivery of that exact target. Ordinary descendant
@@ -6784,6 +6868,25 @@ export function nextExplicitManualRun(queue) {
  */
 export function deployCoversRow(queue, operation_id, bead_id) {
   const operation = queue.repo_operations[operation_id];
+  const partial = operation?.subject_coverage?.[bead_id];
+  if (partial && !operation.superseded_by) {
+    const success = queue.repo_operations[partial.operation_id];
+    const stop = queue.cleanup_failed[bead_id];
+    const row = queue.pr_wait.find((item) => item.bead_id === bead_id);
+    return (
+      !!success &&
+      validSubjectDelivery(operation, success) &&
+      success.attempt_id === partial.attempt_id &&
+      success.target_sha === partial.target_sha &&
+      operation.subjects.some(
+        (item) =>
+          item.bead_id === bead_id && item.merged_sha === partial.merged_sha
+      ) &&
+      row?.merge_sha === partial.merged_sha &&
+      stop?.step === 'repo_operations' &&
+      stop.deploy_operation_id === operation_id
+    );
+  }
   if (
     operation?.kind !== 'deploy' ||
     (operation.state !== 'failed' && !operation.covered_by) ||
@@ -7242,6 +7345,13 @@ function normalizeRepoOperation(value) {
       : {}),
     ...(Object.keys(pr_skips).length ? { pr_skips } : {}),
     ...(coverage_resumed ? { coverage_resumed } : {}),
+    ...(isRecord(value.subject_coverage)
+      ? {
+          subject_coverage: /** @type {RepoOperation['subject_coverage']} */ (
+            value.subject_coverage
+          )
+        }
+      : {}),
     ...(recovery ? { recovery } : {}),
     superseded_by:
       typeof value.superseded_by === 'string' ? value.superseded_by : null,
@@ -8481,6 +8591,7 @@ function normalizeQueue(raw) {
     }
   }
   q.session_inquiries = normalizeSessionInquiries(raw.session_inquiries);
+  q.repo_resolutions = normalizeResolutions(raw.repo_resolutions);
   q.resolve_openings = Object.fromEntries(
     Object.entries(
       isRecord(raw.resolve_openings) ? raw.resolve_openings : {}
@@ -11286,6 +11397,135 @@ export function createQueueStore(options = {}) {
       );
     },
     canReserveResolvePlacement,
+    /**
+     * @param {string} workspace
+     * @param {import('./repo-resolution.js').RepoResolution} group
+     * @param {number} revision
+     */
+    saveResolution(workspace, group, revision) {
+      return applyUnconditional(workspace, (next) => {
+        if (next.revision !== revision) {
+          return false;
+        }
+        next.repo_resolutions[group.kind] = clone(group);
+        return true;
+      }).ok;
+    },
+    /**
+     * @param {string} workspace
+     * @param {InteractiveSession} record
+     * @param {string|null} reason
+     */
+    observeResolutionOwner(workspace, record, reason) {
+      const kind = record.shared_kind;
+      if (!kind) {
+        return;
+      }
+      const active = ensureLoaded(workspace).repo_resolutions[kind]?.active;
+      if (
+        !active ||
+        active.opening_id !== record.opening_id ||
+        (active.reason || null) === reason
+      ) {
+        return;
+      }
+      applyUnconditional(workspace, (next) => {
+        const current = next.repo_resolutions[kind]?.active;
+        if (!current || current.opening_id !== record.opening_id) {
+          return false;
+        }
+        if (reason) {
+          current.reason = reason;
+        } else {
+          delete current.reason;
+        }
+        return true;
+      });
+    },
+    /**
+     * Journal links before appending. Timeline event ids make the append
+     * idempotent across an interruption before the final acknowledgement.
+     *
+     * @param {string} workspace
+     * @param {import('./repo-resolution.js').ResolutionKind} kind
+     * @param {string|null} session_id
+     * @param {string|null} url
+     */
+    recordResolutionThreads(workspace, kind, session_id, url) {
+      const current = ensureLoaded(workspace).repo_resolutions[kind];
+      if (!current) {
+        return;
+      }
+      if (url && session_id && current.active?.session_id === session_id) {
+        const group = clone(current);
+        captureLinks(group, url, now());
+        if (group.links.length !== current.links.length) {
+          applyUnconditional(workspace, (next) => {
+            next.repo_resolutions[kind] = group;
+            return true;
+          });
+        }
+      }
+      const timeline = timelineFor(workspace);
+      const group = ensureLoaded(workspace).repo_resolutions[kind];
+      if (!timeline || !group) {
+        return;
+      }
+      const saved = group.links.flatMap((link, index) =>
+        !link.saved && timeline.append(threadEvent(link, kind)).ok
+          ? [index]
+          : []
+      );
+      if (saved.length) {
+        applyUnconditional(workspace, (next) => {
+          const updated = next.repo_resolutions[kind];
+          if (!updated) {
+            return false;
+          }
+          for (const index of saved) {
+            updated.links[index].saved = true;
+          }
+          return true;
+        });
+      }
+    },
+    /**
+     * @param {string} workspace
+     * @param {string} operation_id
+     * @param {string} success_id
+     * @param {string[]} ids - Subjects whose target and merge were proven contained under the repo lock.
+     */
+    recordSubjectCoverage(workspace, operation_id, success_id, ids) {
+      return applyUnconditional(workspace, (next) => {
+        const prior = next.repo_operations[operation_id];
+        const success = next.repo_operations[success_id];
+        if (
+          !prior ||
+          !success ||
+          !validSubjectDelivery(prior, success) ||
+          !success.target_sha
+        ) {
+          return false;
+        }
+        let changed = false;
+        for (const { bead_id, merged_sha } of prior.subjects) {
+          if (!ids.includes(bead_id) || prior.subject_coverage?.[bead_id]) {
+            continue;
+          }
+          prior.subject_coverage = {
+            ...prior.subject_coverage,
+            [bead_id]: {
+              operation_id: success_id,
+              attempt_id: success.attempt_id,
+              target_sha: success.target_sha,
+              merged_sha
+            }
+          };
+          changed = true;
+        }
+        return changed;
+      });
+    },
     placementRevisionMatches,
     /**
      * Advance a preset apply past unrelated queue activity only. Other queue
@@ -11602,6 +11842,16 @@ export function createQueueStore(options = {}) {
           return false;
         }
         for (const record of Object.values(records)) {
+          const prior =
+            next.interactive_sessions[record.bead_id + ':' + record.kind];
+          if (
+            prior?.shared_kind &&
+            (prior.opening_id !== record.opening_id ||
+              prior.pane_id !== record.pane_id ||
+              prior.shared_kind !== record.shared_kind)
+          ) {
+            return false;
+          }
           if (
             record.source !== 'recovered' &&
             conflictAttemptOwns(next, record)
@@ -11611,7 +11861,9 @@ export function createQueueStore(options = {}) {
           if (!recordAuthoringOpening(next, keyFor(workspace), record)) {
             return false;
           }
-          recordResolveOpening(next, keyFor(workspace), record);
+          if (recordResolveOpening(next, keyFor(workspace), record) === false) {
+            return false;
+          }
         }
         Object.assign(next.interactive_sessions, records);
         // A new conversation answers the last refusal (UI-18a5 §3.4): the
@@ -11919,6 +12171,7 @@ export function createQueueStore(options = {}) {
             ...current,
             ...patch,
             authoring: current.authoring,
+            shared_kind: current.shared_kind,
             opening_id: current.opening_id
           }
         })[key];
@@ -11938,7 +12191,9 @@ export function createQueueStore(options = {}) {
         if (!recordAuthoringOpening(next, keyFor(workspace), record)) {
           return false;
         }
-        recordResolveOpening(next, keyFor(workspace), record);
+        if (recordResolveOpening(next, keyFor(workspace), record) === false) {
+          return false;
+        }
         next.interactive_sessions[key] = record;
         return true;
       });
@@ -12178,6 +12433,7 @@ export function createQueueStore(options = {}) {
         if (!next.interactive_sessions[key]) {
           return false;
         }
+        finishResolution(next, next.interactive_sessions[key], now());
         delete next.interactive_sessions[key];
         return true;
       });
@@ -12191,8 +12447,23 @@ export function createQueueStore(options = {}) {
      */
     markInteractiveSessionsSettled(workspace, bead_id, settled_by) {
       return applyUnconditional(workspace, (next) => {
+        let closed = false;
+        for (const group of Object.values(next.repo_resolutions)) {
+          const active = group.active;
+          if (
+            active &&
+            !active.closed.includes(bead_id) &&
+            [active.item, ...group.pending].some((item) =>
+              item.beads.includes(bead_id)
+            )
+          ) {
+            active.closed.push(bead_id);
+            closed = true;
+          }
+        }
         const records = Object.values(next.interactive_sessions).filter(
           (record) =>
+            !record.shared_kind &&
             record.bead_id === bead_id &&
             record.settled_at === null &&
             !(
@@ -12202,7 +12473,7 @@ export function createQueueStore(options = {}) {
             )
         );
         if (records.length === 0) {
-          return false;
+          return closed;
         }
         const at = now();
         for (const record of records) {

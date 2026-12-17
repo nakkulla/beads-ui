@@ -289,7 +289,11 @@ export function createWorkerRuntime() {
   // the reply on their own socket IS the report.
   const resolveSession = createResolveSession({
     getConfig,
+    registeredRoots: () =>
+      getAvailableWorkspaces().map((workspace) => path.resolve(workspace.path)),
     store: {
+      saveResolution: queueStore.saveResolution,
+      recordResolutionThreads: queueStore.recordResolutionThreads,
       snapshot: (ws) => queueStore.snapshot(ws),
       recordTimelineEvent: (ws, input) =>
         queueStore.recordTimelineEvent(ws, input),

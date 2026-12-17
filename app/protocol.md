@@ -592,6 +592,13 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   while the session is alive; ended session history is available through
   `get-bead-timeline` events of kind `interactive_session`. Missing records
   produce no session badges.
+- A repository verification or deployment conversation carries one optional
+  `shared_resolution` with `kind`, `current` (the only row accepting results),
+  `beads`, `operations` and an optional `reason`. Worker, Monitor, detail and
+  operation views use these associations for display and focus. Only the current
+  opening can authorize placement. Timeline events retain the verified
+  `discord_url`, `session_id`, operation `incident` and timestamp after the live
+  record disappears.
 - Each `interactive_sessions` record also carries four nullable turn fields
   written by the reconcile pass (UI-ri8n): `turn_state`
   (`running`|`question`|`limit`|`idle`, `null` until the first observation of

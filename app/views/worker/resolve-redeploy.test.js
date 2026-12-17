@@ -1,6 +1,7 @@
 import { render } from 'lit-html';
 import { expect, test } from 'vitest';
 import { createWorkerQueueStore } from '../../data/worker-queue-store.js';
+import { workerTimelineTemplate } from '../detail-panel/worker-timeline.js';
 import { createMonitorView } from '../monitor/index.js';
 import { createWorkerView } from './index.js';
 import { buildLanes } from './lane-model.js';
@@ -142,6 +143,47 @@ test.each(['worker', 'monitor'])(
     }
   }
 );
+
+test('두 탭과 상세에서 같은 스레드를 열고 종료 후 이력으로 찾는다', () => {
+  const discord_url = 'https://discord.com/channels/1/2';
+  const record = {
+    kind: 'resolve',
+    bead_id: 'B',
+    state: 'live',
+    session_id: 'id',
+    discord_state: 'ready',
+    discord_url,
+    shared_resolution: {
+      kind: 'deploy',
+      current: 'B',
+      beads: ['A', 'B', 'C'],
+      operations: ['old']
+    }
+  };
+
+  const { host } = card({ ...queue, interactive_sessions: { b: record } });
+  const history = document.createElement('div');
+  render(
+    workerTimelineTemplate({
+      events: [
+        {
+          event_id: 'a',
+          kind: 'interactive_session',
+          summary: '배포',
+          discord_url
+        }
+      ]
+    }),
+    history
+  );
+
+  expect(
+    host.querySelectorAll('.worker-mini__head a.interactive-session-discord')
+  ).toHaveLength(1);
+  expect(host.textContent?.replace(/\s+/g, ' ')).toContain('관련 이슈 3개');
+  expect(host.textContent).toContain('대기');
+  expect(history.querySelector('a')?.getAttribute('href')).toBe(discord_url);
+});
 
 test('keeps focus and history for a legacy URL with unknown relay health', () => {
   const record = {

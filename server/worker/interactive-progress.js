@@ -327,7 +327,7 @@ function readRecordedAnswer(provider, lines, context) {
  * With completed_turn_only, a Claude hub may act only on the current turn's
  * final text. The default keeps the latest display excerpt across turns.
  *
- * @param {{ provider: 'claude'|'codex'|'agy', file: string, result_context?: ResultContext, since_offset?: number, completed_turn_only?: boolean, claude_turn?: Parameters<typeof readClaudeTurn>[1], observe_turn?: (turn: ReturnType<typeof readClaudeTurn>) => void, fs?: Pick<typeof nodeFs, 'statSync'|'openSync'|'readSync'|'closeSync'> }} input
+ * @param {{ provider: 'claude'|'codex'|'agy', file: string, opening_id?:string, result_context?: ResultContext, since_offset?: number, completed_turn_only?: boolean, claude_turn?: Parameters<typeof readClaudeTurn>[1], observe_turn?: (turn: ReturnType<typeof readClaudeTurn>) => void, fs?: Pick<typeof nodeFs, 'statSync'|'openSync'|'readSync'|'closeSync'> }} input
  * @returns {(import('./queue-store.js').InteractiveLastMessage & {first_line: string, excerpt: string})|null}
  */
 export function readLastAssistantMessage(input) {
@@ -351,9 +351,10 @@ export function readLastAssistantMessage(input) {
   const file_system = input.fs || nodeFs;
   const size = file_system.statSync(input.file).size;
   const floor = Math.max(0, input.since_offset || 0);
-  const start = input.result_context
-    ? 0
-    : Math.max(floor, size - PROGRESS_TAIL_BYTES);
+  const start =
+    input.result_context || input.opening_id
+      ? 0
+      : Math.max(floor, size - PROGRESS_TAIL_BYTES);
   if (start >= size) {
     return null;
   }
@@ -365,6 +366,40 @@ export function readLastAssistantMessage(input) {
     file_system.closeSync(fd);
   }
   const lines = buffer.toString('utf8').split('\n');
+  if (input.opening_id) {
+    // Transcript mtime alone also advances for tool and metadata events.
+    const marker = '개설 표식: ' + input.opening_id;
+    const boundary = lines.findIndex((line) => {
+      if (!line.includes(marker)) {
+        return false;
+      }
+      try {
+        const event = JSON.parse(line);
+        return input.provider === 'claude'
+          ? event.type === 'user' && !event.isSidechain
+          : input.provider === 'agy'
+            ? event.type === 'USER_INPUT'
+            : (event.type === 'response_item' &&
+                event.payload?.role === 'user') ||
+              (event.type === 'event_msg' &&
+                event.payload?.type === 'user_message');
+      } catch {
+        return false;
+      }
+    });
+    if (boundary < 0) {
+      return null;
+    }
+    // Keep session metadata and stable event offsets for the v1 verifier.
+    for (let i = 0; i < boundary; i++) {
+      if (
+        input.provider !== 'codex' ||
+        !/^\s*\{[^\n]*?"type"\s*:\s*"session_meta"/.test(lines[i])
+      ) {
+        lines[i] = '';
+      }
+    }
+  }
   if (input.result_context) {
     return readRecordedAnswer(input.provider, lines, input.result_context);
   }

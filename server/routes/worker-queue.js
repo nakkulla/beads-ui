@@ -229,7 +229,13 @@ function findResolveOpening(session) {
     const opening = store.resolveOpening(root, session);
     return opening ? [opening] : [];
   });
-  return matches.length === 1 ? matches[0] : null;
+  const distinct = new Map(
+    matches.map((opening) => [
+      JSON.stringify([opening.root, opening.row, opening.opening_id]),
+      opening
+    ])
+  );
+  return distinct.size === 1 ? matches[0] : null;
 }
 
 /**

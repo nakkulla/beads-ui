@@ -1193,6 +1193,24 @@ export function createRepoOperationCoordinator(deps) {
             continue;
           }
           if (
+            settled.manual_request &&
+            failed.source !== 'manual' &&
+            failed.subjects.length > 1 &&
+            failed.target_sha
+          ) {
+            const included = await coveredSubjects(failed, settled);
+            if (included.length !== failed.subjects.length) {
+              if (included.length) {
+                deps.store.recordSubjectCoverage(
+                  workspace,
+                  failed_id,
+                  operation_id,
+                  included
+                );
+              }
+              continue;
+            }
+          } else if (
             !(await coversEvery(coverageRefsOf(failed), settled.target_sha))
           ) {
             continue;
@@ -1224,9 +1242,29 @@ export function createRepoOperationCoordinator(deps) {
           succeeded.target_base !== settled.target_base ||
           succeeded.covered_by ||
           succeeded.state !== 'succeeded' ||
-          typeof succeeded.target_sha !== 'string' ||
-          !(await coversEvery(refs, succeeded.target_sha))
+          typeof succeeded.target_sha !== 'string'
         ) {
+          continue;
+        }
+        if (
+          succeeded.manual_request &&
+          settled.source !== 'manual' &&
+          settled.subjects.length > 1 &&
+          settled.target_sha
+        ) {
+          const included = await coveredSubjects(settled, succeeded);
+          if (included.length !== settled.subjects.length) {
+            if (included.length) {
+              deps.store.recordSubjectCoverage(
+                workspace,
+                operation_id,
+                succeeded_id,
+                included
+              );
+            }
+            continue;
+          }
+        } else if (!(await coversEvery(refs, succeeded.target_sha))) {
           continue;
         }
         try {
@@ -6684,6 +6722,21 @@ export function createRepoOperationCoordinator(deps) {
         });
       }
     }
+  }
+
+  /**
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {import('./queue-store.js').RepoOperation} success
+   */
+  async function coveredSubjects(operation, success) {
+    /** @type {string[]} */
+    const included = [];
+    for (const subject of operation.subjects) {
+      if (await deliveredBy({ ...operation, subjects: [subject] }, success)) {
+        included.push(subject.bead_id);
+      }
+    }
+    return included;
   }
 
   /**
