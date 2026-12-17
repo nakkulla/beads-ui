@@ -2073,10 +2073,12 @@ describe('세션 타일의 session_ref (UI-4xzk §6.4)', () => {
   const FINISH_TITLE =
     '이 세션에 마감 지시를 보낸다 — 세션이 이 Bead의 남은 마감 절차를 끝낸다';
 
-  test('draws the 마무리 button in the slot-6 foot of a direct session tile', () => {
+  test('draws exactly one direct handoff immediately after finish (UI-qihr)', () => {
     const tile = renderSession({
       session_refs: [view()],
       root_dir: '/repo-a',
+      handoff_action: true,
+      handoff_op: 'session-worker-handoff',
       finish_action: { enabled: true, title: FINISH_TITLE, label: '마무리' }
     });
     const button = /** @type {HTMLButtonElement} */ (
@@ -2084,6 +2086,12 @@ describe('세션 타일의 session_ref (UI-4xzk §6.4)', () => {
     );
 
     expect(button.textContent?.trim()).toBe('마무리');
+    expect(tile.querySelectorAll('.rtile__handoff')).toHaveLength(1);
+    expect(
+      button.nextElementSibling?.matches(
+        '.op-btn.rtile__handoff[data-handoff-op="session-worker-handoff"]'
+      )
+    ).toBe(true);
     expect(button.disabled).toBe(false);
     expect(button.getAttribute('title')).toBe(FINISH_TITLE);
     expect(button.closest('.rtile')?.getAttribute('data-bead-id')).toBe(

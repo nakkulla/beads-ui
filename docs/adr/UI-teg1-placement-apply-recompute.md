@@ -20,7 +20,7 @@ Worker와 모니터의 `[적용]`·`[전체 적용]`·`[이 레포만 적용]`·
 
 배치안 적용은 매 묶음을 최신 큐로 다시 계산한 자리로, 그 큐의 revision과 함께 보낸다. 서버 충돌이면 응답 큐로 다시 계산해 정해진 횟수 안에서 다시 보낸다. 보인 자리와 달라져 들어간 후보는 Worker 탭과 모니터가 같은 문구로 알린다. 계획이 막혔거나 후보에 자리가 없거나, 다른 화면이 저장 전략을 바꿨거나, 단건 추천이 다른 이슈를 옮겨야 하거나, 거절·오류·횟수 초과면 지금처럼 멈춘다. 전체 재배치는 이 규칙 밖이다. 규칙은 `app/utils/placement/apply.js`의 `sendPlacementBatch`·`sendPlacement`가, 문구는 `app/views/worker/placement.js`의 `placementRelocatedNotice`가 갖는다. 서버의 배치 지문 확인과 미리보기 검산은 바꾸지 않는다.
 
-UI-c45p-2가 승계한 조항 중 이 적용 조항만 바꾼다. UI-c45p-2의 나머지 결정과 승계 조항은 [UI-teg1-2](UI-teg1-2-quickfix-deploy-wait.md)가 그대로 잇는다.
+UI-c45p-2가 승계한 조항 중 이 적용 조항만 바꾼다. UI-c45p-2의 나머지 조항은 [UI-qihr-2](UI-qihr-2-quickfix-deploy-wait.md)가 잇고, 세션 인계는 [UI-qihr](UI-qihr-closed-session-worker-handoff.md)가 정한다.
 
 ## Consequences
 

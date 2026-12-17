@@ -1,5 +1,6 @@
 /** @vitest-environment node */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import {
@@ -305,6 +306,82 @@ test('releases only the confirmed deployment from the matching workspace in both
 });
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('offers the same direct handoff and sends its workspace on both tabs (UI-qihr)', async () => {
+    const project = path.join(tmp_root, '.claude', 'projects', '-test');
+    fs.mkdirSync(project, { recursive: true });
+    fs.writeFileSync(path.join(project, 'direct-session.jsonl'), '{}\n');
+    const home = vi.spyOn(os, 'homedir').mockReturnValue(tmp_root);
+    fixture.extra_rows = [
+      row('Y-2', {
+        status: 'in_progress',
+        metadata: {
+          route: 'quick_fix',
+          session_ref: 'claude:direct-session@host'
+        }
+      })
+    ];
+
+    try {
+      const { worker, monitor } = await drawBothTabs();
+
+      for (const [mount, send] of /** @type {const} */ ([
+        [worker, workerTransport],
+        [monitor, monitorTransport]
+      ])) {
+        const button = cardsByBead(mount)
+          .get('Y-2')
+          ?.querySelector('.rtile__finish + .rtile__handoff');
+        expect(button).toBeTruthy();
+        /** @type {HTMLElement} */ (button).click();
+        expect(send).toHaveBeenCalledWith('session-worker-handoff', {
+          bead_id: 'Y-2',
+          root_dir: WS
+        });
+      }
+    } finally {
+      home.mockRestore();
+    }
+  });
+
+  test('sends a Worker override from either closed session lane tile (UI-qihr)', async () => {
+    const raw = rawQueue();
+    const bead_id = 'Y-3';
+    const attempt_id = 'exit-3';
+    fixture.extra_rows = [row(bead_id, { status: 'open' })];
+
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      attempts: {
+        ...raw.attempts,
+        [attempt_id]: makeAttempt({
+          bead_id,
+          attempt_id,
+          exec: 'session',
+          status: 'failed',
+          cause: 'session_exited',
+          started_at: NOW - HOUR,
+          finished_at: NOW - 1
+        })
+      }
+    });
+
+    for (const [mount, send] of /** @type {const} */ ([
+      [worker, workerTransport],
+      [monitor, monitorTransport]
+    ])) {
+      const tile = cardsByBead(mount).get(bead_id);
+      const button = tile?.querySelector('.rtile__foot .rtile__handoff');
+      expect(button).toBeTruthy();
+      /** @type {HTMLElement} */ (button).click();
+      expect(send).toHaveBeenCalledWith(
+        'worker-attempt-resume',
+        expect.objectContaining({
+          attempt_id,
+          exec_override: { exec: 'worker' }
+        })
+      );
+    }
+  });
+
   test('stands every lane bead of the fixture on both tabs', async () => {
     const { worker, monitor } = await drawBothTabs();
 

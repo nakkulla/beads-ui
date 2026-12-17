@@ -1417,6 +1417,19 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `withdrawn_beads[bead_id] = { attempt_id, at, from_status, from_cause, worktree_path, worktree_present, branch, has_session }`
   for every bead whose latest implementation attempt was withdrawn (absent key ⇒
   none).
+- `session-worker-handoff` accepts `{ bead_id, root_dir }` for a closed local
+  Claude session on a direct session tile. Only a click starts or continues the
+  handoff. The server checks ownership, the session registry and hub, records
+  the transfer, preserves local work, reopens the Bead and places it through
+  normal admission. The reply is `{ bead_id, applied, reason }`. An unfinished
+  transfer has `handoff_pending: true` on its `session_active` row even after
+  reopening. A linked seat carries `handoff: bead_id` until removal or the first
+  attempt. The handoff and finish share one busy guard. A failed session-lane
+  attempt with cause `session_exited` uses `worker-attempt-resume` with
+  `exec_override: { exec: 'worker' }`. This sets `exec_origin: 'handoff'` on the
+  resumed lineage only. The server refuses other targets and `worker-ineligible`
+  with `exec_override_refused`. The ordinary resume button keeps its prior
+  behavior.
 - `worker-session-finish` payload: `{ bead_id, root_dir }` — 직접 세션 타일의
   [마무리] (UI-lxxf). The server re-reads the Bead, and only an `in_progress`
   Bead with no `external_wait` key that no active lane or winning Worker attempt
@@ -1457,25 +1470,25 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `{ bead_id, retried, reason }`; `no_retry_lineage` when the bead has no rung.
 - `worker-attempt-resume` payload:
   `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override? }`
-  — `exec_override` accepts `runner`, `model`, `effort`, `claude_account` and
-  `codex_account`; each account key is validated against its own catalog and is
-  only accepted for its own runner (codex-orchestration-parity §5.2). — ▶ on a
-  paused/failed/orphaned attempt; cap-exempt (human-originated). `instructions`
-  is an optional 1..4000 character user instruction; blank after trimming is
-  treated as absent. `continuation` is `auto` | `prior_session` |
-  `fresh_current` | `prior_attempt`. `prior_attempt` (UI-qce9 §5) means "the
-  recorded attempt's session AND its recorded execution settings": it needs NO
-  `decision_token` (it is a fixed policy, not a provider choice), refuses
-  `exec_override` with `bad_request`, never falls back to a fresh session when
-  the transcript is gone, and refuses with `prior_session_unavailable` when the
-  recorded runner/account cannot run here. It has no UI entry point since
-  UI-6icf; the dialog's two branches both send the ordinary `auto` path. A
-  person's own pause (UI-6kj0 §3.3) is refused `conversation_live` while that
-  Bead's `inquiry` record is unsettled or the inquiry launcher holds its
-  reservation; otherwise the resume takes that same reservation until the child
-  attempt exists, so a concurrent conversation launch is refused
-  `inquiry_in_flight`. Only the conversation handoff's own settlement resume
-  passes through.
+  — `exec_override` accepts the closed-session `exec` override above alone, or
+  `runner`, `model`, `effort`, `claude_account` and `codex_account`; each
+  account key is validated against its own catalog and is only accepted for its
+  own runner (codex-orchestration-parity §5.2). — ▶ on a paused/failed/orphaned
+  attempt; cap-exempt (human-originated). `instructions` is an optional 1..4000
+  character user instruction; blank after trimming is treated as absent.
+  `continuation` is `auto` | `prior_session` | `fresh_current` |
+  `prior_attempt`. `prior_attempt` (UI-qce9 §5) means "the recorded attempt's
+  session AND its recorded execution settings": it needs NO `decision_token` (it
+  is a fixed policy, not a provider choice), refuses `exec_override` with
+  `bad_request`, never falls back to a fresh session when the transcript is
+  gone, and refuses with `prior_session_unavailable` when the recorded
+  runner/account cannot run here. It has no UI entry point since UI-6icf; the
+  dialog's two branches both send the ordinary `auto` path. A person's own pause
+  (UI-6kj0 §3.3) is refused `conversation_live` while that Bead's `inquiry`
+  record is unsettled or the inquiry launcher holds its reservation; otherwise
+  the resume takes that same reservation until the child attempt exists, so a
+  concurrent conversation launch is refused `inquiry_in_flight`. Only the
+  conversation handoff's own settlement resume passes through.
 - `pr_observations[bead_id].resolution_status` is optional. It carries
   `{ state, live, history, next_at, allowed, reason }` for a PR repair or
   conflict resolver. `state` is `running`, `paused`, `waiting`, `retry_wait` or

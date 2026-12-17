@@ -75,6 +75,7 @@ import {
   workerQueueSubscriberTotal
 } from './worker-handlers.js';
 import { SESSION_FINISH_SENT } from './worker-handlers.session-finish.js';
+import { mergeSessionRows } from './worker-handlers.session-handoff.js';
 
 /** @typedef {{ include_unadmitted?: boolean }} RunnableReadOptions */
 
@@ -883,7 +884,12 @@ export function buildMonitorPipeline(options = {}) {
       log('monitor: session_active lookup failed for %s: %o', root_dir, err);
       session_active = [];
     }
-    projected.session_active = session_active;
+    projected.session_active = mergeSessionRows(
+      session_active,
+      (decorated.session_active || []).filter(
+        (/** @type {any} */ row) => row.handoff_pending
+      )
+    );
     try {
       const deferred = deferredFor(root_dir);
       if (deferred.length > 0) {
@@ -953,8 +959,12 @@ function laneCountsFor(root_dir, queue, runnableFor, sessionActiveFor) {
   // pipeline's session lane will draw.
   let session_active = 0;
   try {
-    const rows =
-      sessionActiveFor(root_dir, sessionExcludedBeadIds(queue)) || [];
+    const rows = mergeSessionRows(
+      sessionActiveFor(root_dir, sessionExcludedBeadIds(queue)) || [],
+      (queue.session_active || []).filter(
+        (/** @type {any} */ row) => row.handoff_pending
+      )
+    );
     for (const row of rows) {
       const bead_id = /** @type {any} */ (row)?.bead_id;
       if (typeof bead_id !== 'string' || bead_id.length === 0) {
