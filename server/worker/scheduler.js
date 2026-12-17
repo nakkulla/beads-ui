@@ -72,7 +72,10 @@ import {
   resumeKindOf
 } from '../../app/utils/quickfix-resume-kind.js';
 import { createTranscriptReducer } from '../../app/utils/transcript-lines.js';
-import { execLaneOf } from '../../app/utils/worker-eligibility.js';
+import {
+  execLaneOf,
+  isWorkerIneligible
+} from '../../app/utils/worker-eligibility.js';
 import { runShell } from '../bd.js';
 import { DEFAULT_INQUIRY_TMUX_SESSION } from '../config.js';
 import {
@@ -295,6 +298,7 @@ import {
   conflictConversationOwns,
   conflictRetryValid,
   deployCoversRow,
+  handoffSeat,
   hasFailureResumeLaunchEvidence,
   heldSerialLaneOf,
   holdsHandoffReservation,
@@ -1005,6 +1009,22 @@ export function quickFixSelfReviewBlock(judgement, receipt) {
     ].join('\n'),
     '구현에 들어가기 전에 workflow 계약의 quick_fix delta self-review 레인을 먼저 수행하라.'
   ].join('\n\n');
+}
+
+/**
+ * @param {string} reference
+ * @param {string} location
+ * @param {string|null|undefined} head
+ * @param {WorktreeSummary} [summary]
+ */
+function previousSessionBlock(reference, location, head, summary) {
+  return [
+    '## 이전 세션 인계',
+    `세션 참조 ${reference}`,
+    `작업 폴더 ${location}${summary ? ` · 스테이징 ${summary.staged_count}건 · 수정 ${summary.unstaged_count}건 · 미추적 ${summary.untracked_count}건` : ''}`,
+    `마지막 커밋 ${head || '확인 필요'}`,
+    'git status와 git diff로 남은 변경을 확인하고 보존하면서 끝내지 못한 작업을 이어가라.'
+  ].join('\n');
 }
 
 /**
@@ -2042,7 +2062,7 @@ export function interactiveTurnState(running, attention) {
  *   resumeExternalWait: (workspace: string, wait_id: string, options: { mode: 'fork'|'fresh'|'session', automatic?: boolean, refused?: 'resume_reserved' }) => Promise<{ ok: true, attempt_id: string }|import('./external-wait/session-resume.js').SessionResumeResult|{ ok: false, reason: string }>,
  *   settleExternalWaitReservations: (workspace: string) => Promise<void>,
  *   inspectExternalWaitOwner: (workspace: string, wait_id: string, input: { bead_id: string, version: number, action: 'recheck'|'focus' }) => Promise<{ ok: boolean, reason: string, focus_error?: string|null }>,
- *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
+ *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
  *   consumeProviderAutoResume: (workspace: string) => Promise<ProviderAutoResumeOutcome>,
  *   reevaluateProviderSwitches: (workspace: string, catalog_accounts?: import('./account-catalog.js').Account[]) => Promise<void>,
  *   livePreemptPass: (workspace: string) => Promise<void>,
@@ -25336,7 +25356,7 @@ export function createScheduler(deps) {
       claimed.delete(bead_id);
       return;
     }
-    const stale_context = options.stale_work || null;
+    let stale_context = options.stale_work || null;
     // The env ladder this dispatch continues (spec §3.3), stamped onto the new
     // attempt so the tile can say "자동 재시도 2/3" without walking history.
     const source = options.runner_change;
@@ -25381,6 +25401,43 @@ export function createScheduler(deps) {
       // `serial_lane_id` snapshot must match the lane the launch actually
       // consumed.
       const dispatch_snapshot = deps.store.snapshot(workspace);
+      const linked = dispatch_snapshot.session_handoffs?.[bead_id];
+      const transfer =
+        linked && handoffSeat(dispatch_snapshot, bead_id)?.handoff === bead_id
+          ? linked
+          : null;
+      const handoff = options.stale_work ? null : transfer;
+      const plan = handoff?.worktree_plan;
+      const inherited =
+        options.retry_source?.exec_origin === 'handoff' ||
+        source?.exec_origin === 'handoff';
+      if ((transfer || inherited) && isWorkerIneligible(snap.labels)) {
+        reservation?.release();
+        refuseDispatch(workspace, bead_id, 'exec_override_refused');
+        return;
+      }
+      if (
+        transfer &&
+        (snap.status !== 'open' ||
+          transfer.route !== snap.route ||
+          (transfer.session_ref && transfer.session_ref !== snap.session_ref))
+      ) {
+        reservation?.release();
+        refuseDispatch(workspace, bead_id, 'handoff_changed');
+        return;
+      }
+      if (plan?.identity && plan.summary) {
+        stale_context = {
+          residue: 'worktree',
+          state: 'unique',
+          cause: 'session_handoff',
+          can_resume: false,
+          can_continue: true,
+          can_backup_fresh: false,
+          identity: plan.identity,
+          summary: plan.summary
+        };
+      }
       const defer_prior_window =
         !options.retry && waitingEntryOf(dispatch_snapshot, bead_id) !== null;
       if (defer_prior_window && hubOwner(dispatch_snapshot, bead_id)) {
@@ -25775,6 +25832,19 @@ export function createScheduler(deps) {
         const expected_identity = restart_from
           ? { ...stale_context.identity, base_oid: cut_base }
           : stale_context.identity;
+        if (handoff) {
+          const reason = await staleWorkOwnerReason(
+            workspace,
+            bead_id,
+            snap.repo,
+            expected_identity
+          ).catch(() => 'remote_ref_observe_failed');
+          if (reason) {
+            removeGuardHook(workspace, attempt_id);
+            refuseDispatch(workspace, bead_id, reason);
+            return;
+          }
+        }
         if (typeof deps.worktree.removeIfDiscardable !== 'function') {
           await recheckStale(null, 'observer_unavailable');
           return;
@@ -26081,6 +26151,21 @@ export function createScheduler(deps) {
         return;
       }
       const final_queue = deps.store.snapshot(workspace);
+      if ((transfer || inherited) && isWorkerIneligible(final_snap.labels)) {
+        await abortPreparedLaunch('exec_override_refused');
+        return;
+      }
+      if (
+        transfer &&
+        (!isDeepStrictEqual(final_queue.session_handoffs[bead_id], transfer) ||
+          handoffSeat(final_queue, bead_id)?.handoff !== bead_id ||
+          final_snap.status !== 'open' ||
+          final_snap.route !== transfer.route ||
+          final_snap.session_ref !== snap.session_ref)
+      ) {
+        await abortPreparedLaunch('handoff_changed');
+        return;
+      }
       if (
         returning &&
         (!ownsPrerequisiteReturn(final_queue, waiting) ||
@@ -26141,7 +26226,20 @@ export function createScheduler(deps) {
       // The exec lane is a dispatch-time SNAPSHOT (UI-lbm5 §4.1), taken off the
       // same final read the launch stands on; a later chip click applies from
       // the next dispatch.
-      const session_lane = execLaneOfSnapshot(final_snap) === 'session';
+      const session_lane =
+        !inherited && !transfer && execLaneOfSnapshot(final_snap) === 'session';
+      const qualified =
+        handoff && runner_name === 'claude'
+          ? qualifySessionFork(
+              { session_ref: final_snap.session_ref },
+              runner_name,
+              { home_dir: deps.homeDir }
+            )
+          : null;
+      const fork_id =
+        qualified?.ok && qualified.session_id === handoff?.session_id
+          ? qualified.session_id
+          : null;
 
       feedback.update(progress, { stage: 'session', attempt_id });
       // DURABLE pre-record before the FIRST metadata write. It carries the whole
@@ -26150,6 +26248,8 @@ export function createScheduler(deps) {
         !prerecordAttempt(workspace, {
           attempt_id,
           bead_id,
+          ...(inherited ? { exec_origin: 'handoff' } : {}),
+          ...(fork_id ? { forked_from_session_id: fork_id } : {}),
           ...(session_lane ? { exec: /** @type {const} */ ('session') } : {}),
           repo: snap.repo,
           target_base: snap.target_base,
@@ -26230,11 +26330,30 @@ export function createScheduler(deps) {
       // WORKER-SIDE CLAIM (harness-reduction spec D2). A stale-work
       // continuation keeps today's behaviour: its bead was claimed by the
       // attempt whose worktree this is.
-      const claim = stale_context
-        ? { claimed: false, status: snap.status ?? null }
-        : await forAttempt(workspace, bead_id, attempt_id, () =>
-            claimBeadForDispatch(workspace, bead_id, attempt_id)
-          );
+      const claim =
+        stale_context && !transfer
+          ? { claimed: false, status: snap.status ?? null }
+          : await forAttempt(workspace, bead_id, attempt_id, () =>
+              claimBeadForDispatch(workspace, bead_id, attempt_id)
+            );
+      if (transfer && !claim.claimed) {
+        const current = deps.store.snapshot(workspace).attempts[attempt_id];
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            status: 'failed',
+            cause: 'bead_claim_failed',
+            finished_at: now()
+          }
+        });
+        if (current.worker_claim === 'written') {
+          await releaseBeadClaim(bead_id, { workspace, attempt_id });
+        }
+        removeGuardHook(workspace, attempt_id);
+        claimed.delete(bead_id);
+        notifyChanged(workspace);
+        return;
+      }
 
       // Record + readback workflow_mode=fast_track (double-delivered with prompt).
       // The set AND its confirming readback are contained: a bd failure or a
@@ -26333,7 +26452,8 @@ export function createScheduler(deps) {
         claim,
         continuation: stale_context !== null && stale_context !== undefined
       });
-      const launch_result = await launchSession({
+      /** @type {Parameters<typeof launchSession>[0]} */
+      const launch_input = {
         workspace,
         attempt_id,
         bead_id,
@@ -26342,6 +26462,7 @@ export function createScheduler(deps) {
         base_oid: wt.base_oid,
         runner_name,
         attempt_facts,
+        ...(fork_id ? { resume_session_id: fork_id, fork_session: true } : {}),
         session_lane,
         defer_prior_window: defer_prior_window && stale_context !== null,
         model: exec.orchestration_model ?? null,
@@ -26426,7 +26547,17 @@ export function createScheduler(deps) {
                   )
                 }
               : { id: bead_id }
-      });
+      };
+      if (handoff && !fork_id) {
+        const context = previousSessionBlock(
+          `${handoff.provider}:${handoff.session_id}`,
+          `${wt.path} · ${plan?.identity ? '기존 작업 보존' : '새로 준비'}`,
+          plan?.identity?.head_sha ?? wt.base_oid,
+          plan?.summary
+        );
+        launch_input.spawnBead.prompt = `${context}\n\n${launch_input.spawnBead.prompt || defaultTaskPrompt(bead_id)}`;
+      }
+      const launch_result = await launchSession(launch_input);
       feedback.update(progress, {
         stage: launch_result.ok ? 'launched' : 'failed',
         attempt_id
@@ -28445,11 +28576,12 @@ export function createScheduler(deps) {
             settings.claude_account
           )
         : null;
+    const use_hub =
+      process.env.BDUI_LOCAL_WORKER_TRANSPORT === 'hub' &&
+      deps.store.snapshot(workspace).attempts[attempt_id]?.exec_origin !==
+        'handoff';
     try {
-      if (
-        input.before_spawn &&
-        process.env.BDUI_LOCAL_WORKER_TRANSPORT !== 'hub'
-      ) {
+      if (input.before_spawn && !use_hub) {
         const reason =
           (await input.before_spawn()) ?? input.before_spawn_sync?.();
         if (reason) {
@@ -28458,7 +28590,7 @@ export function createScheduler(deps) {
           return { ok: false, reason };
         }
       }
-      if (process.env.BDUI_LOCAL_WORKER_TRANSPORT === 'hub') {
+      if (use_hub) {
         try {
           return await launchSessionLane({
             ...input,
@@ -30369,7 +30501,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
+   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -30391,6 +30523,7 @@ export function createScheduler(deps) {
   async function resumeAttempt(workspace, attempt_id, continuation = {}) {
     const initial = deps.store.snapshot(workspace);
     const subject = initial.attempts[attempt_id];
+    const worker_override = continuation.exec_override?.exec === 'worker';
     if (
       subject &&
       observesQuickfixDeploy(
@@ -30408,7 +30541,7 @@ export function createScheduler(deps) {
       // newer session took over (UI-68r5 §3.4·§3.5).
       const clicked = deps.store.snapshot(workspace).attempts?.[attempt_id];
       if (clicked?.bead_id) {
-        if (!isRunnerMismatchFailure(clicked)) {
+        if (!worker_override && !isRunnerMismatchFailure(clicked)) {
           const cleared = deps.store.clearAttemptFailureResume(workspace, {
             bead_id: clicked.bead_id
           });
@@ -30949,6 +31082,12 @@ export function createScheduler(deps) {
     ) {
       return { ok: false, reason: notReadyReason(snap) };
     }
+    if (
+      (worker_override || prior.exec_origin === 'handoff') &&
+      isWorkerIneligible(snap.labels)
+    ) {
+      return { ok: false, reason: 'exec_override_refused' };
+    }
     const lane_mismatch = provider_wait_resume
       ? laneMismatchOf(prior, snap)
       : refuseLaneMismatch(workspace, prior, snap);
@@ -31193,7 +31332,8 @@ export function createScheduler(deps) {
       resolve_provider_account: continuation.resolve_provider_account === true,
       auto_resume_kind: continuation.auto_resume_kind,
       auto_resume_origin: continuation.auto_resume_origin,
-      exec_override: continuation.exec_override,
+      worker_override,
+      exec_override: worker_override ? undefined : continuation.exec_override,
       account_switched_from: continuation.account_switched_from,
       hub_account_handoff: continuation.hub_account_handoff,
       hub_account_refusal: continuation.hub_account_refusal,
@@ -31283,6 +31423,30 @@ export function createScheduler(deps) {
    * @returns {ReturnType<typeof resumeAttempt>}
    */
   async function resume(workspace, attempt_id, continuation = {}) {
+    if (continuation.exec_override?.exec !== undefined) {
+      const queue = deps.store.snapshot(workspace);
+      const subject = queue.attempts[attempt_id];
+      if (
+        continuation.exec_override.exec !== 'worker' ||
+        Object.keys(continuation.exec_override).length !== 1 ||
+        (continuation.continuation && continuation.continuation !== 'auto') ||
+        subject?.exec !== 'session' ||
+        subject.status !== 'failed' ||
+        subject.cause !== 'session_exited' ||
+        subject.withdrawn ||
+        subject.dismissed_at != null ||
+        latestImplementationAttempt(queue, subject.bead_id)?.attempt_id !==
+          attempt_id
+      ) {
+        return { ok: false, reason: 'exec_override_refused' };
+      }
+      const current = await deps.bd
+        .snapshotBead(subject.bead_id)
+        .catch(() => null);
+      if (!current || isWorkerIneligible(current.labels)) {
+        return { ok: false, reason: 'exec_override_refused' };
+      }
+    }
     if (continuation.hub_account_handoff === true) {
       return withInteractiveLock(workspace, () =>
         requestManualHubHandoff(workspace, attempt_id, continuation)
@@ -33504,6 +33668,12 @@ export function createScheduler(deps) {
         return { ok: false, reason: 'bd_snapshot_failed' };
       }
     }
+    if (
+      (options.worker_override || prior.exec_origin === 'handoff') &&
+      isWorkerIneligible(bead_snapshot.labels)
+    ) {
+      return { ok: false, reason: 'exec_override_refused' };
+    }
     if (sharedMarked(bead_snapshot.placement_issue?.metadata)) {
       const admission = await checkAdmission(bead_snapshot, undefined, {
         allow_external_wait_resume: !!wait_receipt,
@@ -33790,7 +33960,8 @@ export function createScheduler(deps) {
       })
     };
     const runner_mismatch = prior_runner !== resolved.exec.runner;
-    const override_cross_runner = override_result.applied && runner_mismatch;
+    const override_cross_runner =
+      (override_result.applied || options.worker_override) && runner_mismatch;
     const explicit_fresh_current =
       !runner_mismatch && requested_decision === 'fresh_current';
     // A choice is meaningful only while the provider boundary still exists.
@@ -33924,6 +34095,7 @@ export function createScheduler(deps) {
       decision === 'auto' &&
       options.resume !== false &&
       !has_session &&
+      !options.worker_override &&
       !restart_before_session
     ) {
       return { ok: false, reason: 'no_session_id' };
@@ -34068,6 +34240,7 @@ export function createScheduler(deps) {
     }
     let continuation_mode =
       decision === 'fresh_current' ||
+      (options.worker_override && !has_session) ||
       options.hub_account_refusal === true ||
       options.resume === false ||
       restart_before_session
@@ -34119,12 +34292,14 @@ export function createScheduler(deps) {
       }
     }
     const needs_handoff =
-      (runner_mismatch && !use_prior && continuation_mode === 'fresh') ||
-      resume_fallback !== null ||
-      (continuation_mode === 'fresh' && prior.cause === STORED_LOGIN_REFUSED) ||
-      (explicit_fresh_current &&
-        typeof prior.cause === 'string' &&
-        prior.cause.startsWith('provider_outage:'));
+      !options.worker_override &&
+      ((runner_mismatch && !use_prior && continuation_mode === 'fresh') ||
+        resume_fallback !== null ||
+        (continuation_mode === 'fresh' &&
+          prior.cause === STORED_LOGIN_REFUSED) ||
+        (explicit_fresh_current &&
+          typeof prior.cause === 'string' &&
+          prior.cause.startsWith('provider_outage:')));
     return {
       ok: true,
       bead_snapshot,
@@ -34458,8 +34633,17 @@ export function createScheduler(deps) {
       typeof options.prompt === 'function'
         ? options.prompt(new_attempt_id, continuation)
         : options.prompt;
-    const resumed_prompt =
-      typeof handoff_instructions === 'string'
+    const handoff_context =
+      options.worker_override && continuation_mode === 'fresh'
+        ? previousSessionBlock(
+            `${prior.runner || 'worker'}:${prior.session_id || attempt_id}`,
+            `${bead_id} · 기존 작업 보존`,
+            prior.head_oid || prior.base_oid
+          )
+        : null;
+    const resumed_prompt = handoff_context
+      ? `${handoff_context}\n\n${base_prompt}`
+      : typeof handoff_instructions === 'string'
         ? `${base_prompt || ''}\n\n${handoff_instructions}`.trim()
         : base_prompt;
     const target_base =
@@ -34470,8 +34654,12 @@ export function createScheduler(deps) {
     // `worker-ineligible` Bead is never relaunched headless. A REVISE
     // disposition repairs the spec, not the implementation, and keeps its own
     // headless shape.
+    const worker_lineage =
+      options.worker_override || prior.exec_origin === 'handoff';
     const session_lane =
-      !options.disposition && execLaneOfSnapshot(bead_snapshot) === 'session';
+      !worker_lineage &&
+      !options.disposition &&
+      execLaneOfSnapshot(bead_snapshot) === 'session';
     const lineage_id = serialLineageId(prior) || bead_id;
 
     if (failure_resume) {
@@ -34685,6 +34873,9 @@ export function createScheduler(deps) {
     const relaunch_attempt = {
       attempt_id: new_attempt_id,
       bead_id,
+      ...(worker_lineage
+        ? { exec_origin: /** @type {const} */ ('handoff') }
+        : {}),
       ...(session_lane ? { exec: /** @type {const} */ ('session') } : {}),
       repo,
       target_base,
@@ -34733,6 +34924,7 @@ export function createScheduler(deps) {
         ? { forked_from_session_id: prior.session_id }
         : {}),
       ...(options.retry ||
+      (worker_lineage && prior.retry) ||
       prior.retry?.origin_attempt_id ||
       (requests?.length && prior.retry)
         ? { retry: { ...(options.retry || prior.retry), next_at: null } }
@@ -36424,7 +36616,9 @@ export function createScheduler(deps) {
     }
     if (
       (snap.route ?? null) !== reservation.route ||
-      execLaneOfSnapshot(snap) !== (prior.exec ?? 'worker')
+      (prior.exec_origin === 'handoff'
+        ? isWorkerIneligible(snap.labels)
+        : execLaneOfSnapshot(snap) !== (prior.exec ?? 'worker'))
     ) {
       return 'route_changed';
     }
@@ -37627,9 +37821,11 @@ export function createScheduler(deps) {
       const retry = {
         cause: lineage.cause,
         attempts: lineage.attempts,
-        max: latest_attempt?.conflict_resolution
-          ? Math.min(RETRY_MAX, latest_attempt.retry.max)
-          : RETRY_MAX,
+        max:
+          latest_attempt?.conflict_resolution ||
+          latest_attempt?.exec_origin === 'handoff'
+            ? Math.min(RETRY_MAX, latest_attempt.retry?.max ?? RETRY_MAX)
+            : RETRY_MAX,
         next_at: null,
         origin_attempt_id: lineage.origin_attempt_id,
         ...(lineage.base_moved_count

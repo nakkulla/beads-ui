@@ -18,7 +18,19 @@
  *
  * @import { PlacementStrategy } from '../placement/wire.js'
  * @import { RequestEvidence, RequestOrigin } from './request-origin.js'
+ * @typedef {Object} SessionHandoff
+ * @property {string} provider
+ * @property {string} session_id
+ * @property {string} route
+ * @property {string} [session_ref]
+ * @property {string} [cwd]
+ * @property {string} [title]
+ * @property {string[]} [labels]
+ * @property {number} created_at
+ * @property {string[]} steps
+ * @property {import('./worktree.js').SessionWorktreePlan} worktree_plan
  * @typedef {Object} QueueEntry
+ * @property {string} [handoff]
  * @property {RequestOrigin|null} [request_origin] - Evidence at the done transition.
  * @property {string} bead_id - The bead placed in this lane.
  * @property {number} added_at - Epoch ms the bead entered this lane.
@@ -243,6 +255,8 @@
  * values from the 15-key dispatch contract, kept independently from the worker
  * stamp subset so relaunch decisions can prove their exact current or explicit
  * prior provenance. Null on legacy attempts.
+ * @property {SessionHandoff} [session_handoff]
+ * @property {'handoff'} [exec_origin]
  * @property {'session'} [exec] - Present only on a SESSION-LANE attempt
  * (UI-lbm5 §4.3): the queue row ran as an interactive session-hub window
  * instead of a headless spawn. Absent means the ordinary Worker run.
@@ -875,6 +889,7 @@
  * @property {number} slots - Concurrency cap: how many sessions the scheduler
  * may run at once (worker-phase2 §3). Integer ≥ 1, default 2. `slots = 1` IS
  * the retired serial lane's semantics.
+ * @property {Record<string,SessionHandoff>} session_handoffs
  * @property {QueueEntry[]} queue - The ONE waiting lane, in dispatch order
  * (worker-phase2 §3). Ordering/dependency safety is carried by the admission
  * validator + bd deps, not by a lane split.
@@ -3653,6 +3668,7 @@ function emptySerialLanes(count) {
  */
 function emptyQueue() {
   return {
+    session_handoffs: {},
     request_origins: {},
     followup_requests: {},
     followup_invalid_through: {},
@@ -6054,6 +6070,12 @@ export function makeAttempt(fields) {
       ? { dispatch_route: fields.dispatch_route }
       : {}),
     ...(session_lane ? { exec: /** @type {const} */ ('session') } : {}),
+    ...(fields.exec_origin === 'handoff'
+      ? { exec_origin: fields.exec_origin }
+      : {}),
+    ...(fields.session_handoff
+      ? { session_handoff: fields.session_handoff }
+      : {}),
     ...(fields.transport === 'hub' || fields.transport === 'headless'
       ? { transport: fields.transport }
       : {}),
@@ -8005,6 +8027,20 @@ function normalizeQueue(raw) {
     q.auto_advance_restart_pending = true;
   }
   q.applied_exec_preset = normalizeAppliedExecPreset(raw.applied_exec_preset);
+  if (isRecord(raw.session_handoffs)) {
+    for (const [id, record] of Object.entries(raw.session_handoffs)) {
+      if (
+        isRecord(record) &&
+        record.provider === 'claude' &&
+        typeof record.session_id === 'string' &&
+        isRecord(record.worktree_plan) &&
+        typeof record.created_at === 'number' &&
+        Array.isArray(record.steps)
+      ) {
+        q.session_handoffs[id] = /** @type {SessionHandoff} */ (record);
+      }
+    }
+  }
   if (isRecord(raw.difficulty_policy)) {
     q.difficulty_policy = /** @type {Record<string,string>} */ (
       raw.difficulty_policy
@@ -8847,6 +8883,19 @@ function activeBeadIds(q, facts = laneHoldFacts(q)) {
     }
   }
   return active;
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} bead_id
+ */
+export function handoffSeat(queue, bead_id) {
+  return (
+    queue.queue.find((row) => row.bead_id === bead_id) ??
+    queue.serial_lanes
+      .flatMap((lane) => lane.entries)
+      .find((row) => row.bead_id === bead_id)
+  );
 }
 
 /**
@@ -10382,8 +10431,9 @@ export function createQueueStore(options = {}) {
       return prior.queue;
     }
     const out = { ...q, provider_hold: deepFreeze(holds) };
+    Object.defineProperty(out, 'session_handoffs', { enumerable: false });
     for (const attempt of Object.values(q.attempts)) {
-      if (!attempt.role_evidence) {
+      if (!attempt.role_evidence && !attempt.session_handoff) {
         continue;
       }
       if (out.attempts === q.attempts) {
@@ -10391,6 +10441,9 @@ export function createQueueStore(options = {}) {
       }
       const copy = { ...attempt };
       delete copy.role_evidence;
+      if (copy.session_handoff) {
+        Object.defineProperty(copy, 'session_handoff', { enumerable: false });
+      }
       out.attempts[attempt.attempt_id] = Object.freeze(copy);
     }
     if (q.auto_advance_restart_pending === true) {
@@ -10878,6 +10931,18 @@ export function createQueueStore(options = {}) {
    * @returns {QueueOpResult}
    */
   function persistMutation(workspace, cur, next, done) {
+    // Replanning and bundled moves may recreate the seat. Only an already
+    // linked record follows a move. A removed seat retires its link.
+    for (const [id, record] of Object.entries(next.session_handoffs)) {
+      if (record.steps.includes('placed')) {
+        const seat = handoffSeat(next, id);
+        if (seat) {
+          seat.handoff = id;
+        } else {
+          delete next.session_handoffs[id];
+        }
+      }
+    }
     const observe = attempt_settlement_observers.get(keyFor(workspace));
     const attempts = Object.values(next.attempts);
     const settled = attempts.filter(
@@ -12422,7 +12487,7 @@ export function createQueueStore(options = {}) {
      * count is REJECTED without a write.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
+     * @param {{ expected_revision: number, bead_id: string, handoff?:string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
@@ -12493,6 +12558,21 @@ export function createQueueStore(options = {}) {
           next.serial_lanes.some((serial) =>
             serial.entries.some((row) => row.bead_id === bead_id)
           );
+        const record = next.session_handoffs[bead_id];
+        if (input.handoff !== undefined) {
+          if (
+            input.handoff !== bead_id ||
+            already_waiting ||
+            !record?.steps.includes('open') ||
+            next.revision !== expected_revision ||
+            activeBeadIds(next).has(bead_id)
+          ) {
+            return false;
+          }
+          record.steps.push('placed');
+        } else if (record && !record.steps.includes('placed')) {
+          return false;
+        }
         removeFromLanes(next, bead_id, already_waiting);
         const arr = /** @type {QueueEntry[]} */ (
           waitingLaneEntries(next, lane)
@@ -15205,6 +15285,43 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {SessionHandoff|null} record
+     * @param {number} revision
+     */
+    saveSessionHandoff(workspace, bead_id, record, revision) {
+      return applyMutation(workspace, revision, (next) => {
+        const seat = handoffSeat(next, bead_id);
+        if (record === null) {
+          if (!next.session_handoffs[bead_id]) {
+            return false;
+          }
+          delete next.session_handoffs[bead_id];
+          if (seat?.handoff === bead_id) {
+            // A live session revoked this click. Its seat cannot turn into
+            // an ordinary dispatch against the person's worktree.
+            if (!activeBeadIds(next).has(bead_id)) {
+              removePlacement(next, bead_id);
+            } else {
+              delete seat.handoff;
+            }
+          }
+        } else {
+          if (
+            seat ||
+            humanWaitBlocked(workspace, bead_id) ||
+            hasActiveDiscardOperation(next, bead_id)
+          ) {
+            return false;
+          }
+          next.session_handoffs[bead_id] = clone(record);
+        }
+        return true;
+      });
+    },
+
+    /**
      * Persist an attempt record (spec §5.2). CAS-guarded. Keyed by attempt_id.
      *
      * @param {string} workspace
@@ -15362,6 +15479,17 @@ export function createQueueStore(options = {}) {
             requests[index] = { ...request, use };
           }
           child.prerequisite_requests = requests;
+        }
+        const record = next.session_handoffs[attempt.bead_id];
+        if (record && isImplementationAttempt(attempt)) {
+          const seat = handoffSeat(next, attempt.bead_id);
+          if (seat?.handoff === attempt.bead_id) {
+            if (!attempt.resumed_from) {
+              child.session_handoff = record;
+            }
+            delete seat.handoff;
+          }
+          delete next.session_handoffs[attempt.bead_id];
         }
         next.attempts[attempt.attempt_id] = child;
         return true;

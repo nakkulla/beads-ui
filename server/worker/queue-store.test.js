@@ -9,6 +9,7 @@ import {
   __resetLimitPolicySettingsForTest,
   __setLimitPolicySettingsForTest
 } from '../limit-policy-settings.js';
+import { pendingSessionRows } from '../ws/worker-handlers.session-handoff.js';
 import { createUnhandledFailurePredicate } from './attempt-failure.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { ensureDelegationMonitorDir } from './delegation-monitor.js';
@@ -134,6 +135,84 @@ test('replaces waiting entries at one exact revision and preserves their records
   expect(applied.queue.queue[1]).toEqual(before.queue[0]);
   expect(stale.conflict).toBe(true);
   expect(stale.queue.revision).toBe(applied.queue.revision);
+});
+
+describe('closed session handoffs (UI-qihr)', () => {
+  function queued() {
+    const store = createQueueStore();
+    const record = {
+      provider: 'claude',
+      session_id: 'abc12345',
+      route: 'quick_fix',
+      created_at: 123,
+      steps: ['receipt', 'worktree', 'open'],
+      worktree_plan: { action: 'fresh', base_oid: 'a' }
+    };
+    const saved = store.saveSessionHandoff(
+      WS,
+      'B1',
+      record,
+      store.snapshot(WS).revision
+    );
+    const placed = store.place(WS, {
+      bead_id: 'B1',
+      handoff: 'B1',
+      expected_revision: saved.queue.revision
+    });
+    return { store, placed };
+  }
+
+  test.each(['closed', 'in_progress'])(
+    'drops the record after a competing projection %s',
+    (status) => {
+      const { store, placed } = queued();
+      const issues = new Map([
+        ['B1', { status, metadata: { session_ref: 'claude:another@host' } }]
+      ]);
+
+      const rows = pendingSessionRows(placed.queue, issues, (id) =>
+        store.saveSessionHandoff(WS, id, null, placed.queue.revision)
+      );
+
+      expect(rows).toEqual([]);
+      expect(createQueueStore().load(WS).session_handoffs.B1).toBeUndefined();
+    }
+  );
+
+  test('moves the same link and consumes it with the first attempt', () => {
+    const { store, placed } = queued();
+    const moved = store.place(WS, {
+      bead_id: 'B1',
+      lane: 's1',
+      expected_revision: placed.queue.revision
+    });
+    const latest = createQueueStore().load(WS);
+
+    const { queue } = store.appendAttempt(WS, {
+      expected_revision: moved.queue.revision,
+      attempt: { attempt_id: 'initial', bead_id: 'B1', status: 'running' }
+    });
+
+    expect(latest.serial_lanes[0].entries[0].handoff).toBe('B1');
+    expect(queue.attempts.initial.session_handoff).toEqual(
+      latest.session_handoffs.B1
+    );
+    expect(queue.session_handoffs.B1).toBeUndefined();
+    expect(queue.serial_lanes[0].entries[0].handoff).toBeUndefined();
+  });
+
+  test.each(['remove', 'clear'])('forgets a linked handoff on %s', (action) => {
+    const { store, placed } = queued();
+    const expected_revision = placed.queue.revision;
+
+    const result =
+      action === 'remove'
+        ? store.remove(WS, { bead_id: 'B1', expected_revision })
+        : store.removeWaiting(WS, { bead_ids: ['B1'], expected_revision });
+
+    expect(result.ok).toBe(true);
+    expect(createQueueStore().load(WS).session_handoffs.B1).toBeUndefined();
+  });
 });
 
 describe('interactive session persistence', () => {

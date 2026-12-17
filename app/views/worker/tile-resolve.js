@@ -755,7 +755,7 @@ function failureRow(item) {
  * `merge_action`).
  * @param {boolean} [resolve_pending]
  * @param {boolean} [handoff_pending]
- * @returns {{ deploy_actions?: DeployActions, resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, handoff_account?: boolean, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, cleanup_retry_hint?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
+ * @returns {{ deploy_actions?: DeployActions, resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, handoff_exec?: 'worker', handoff_account?: boolean, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, cleanup_retry_hint?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
  */
 export function tileResolveFields(
   item,
@@ -784,15 +784,47 @@ export function tileResolveFields(
   if (item.deploy_wait) {
     return {};
   }
-  // A running session-lane attempt opens its transcript through `▤ 세션`
-  // (UI-i40h), so neither continuation button stands. A `session_exited`
-  // failure still uses only `↻ 이어하기` to reopen its window.
+  if (
+    item.kind === 'session' &&
+    !item.external_wait &&
+    !item.direct_handoff_blocked &&
+    !isWorkerIneligible(item.labels) &&
+    Array.isArray(item.session_refs) &&
+    item.session_refs.some(
+      (/** @type {any} */ ref) =>
+        ref?.current && ref.provider === 'claude' && ref.locality === 'local'
+    )
+  ) {
+    return {
+      handoff_action: true,
+      handoff_enabled: !handoff_pending,
+      handoff_title: '닫힌 세션의 작업을 보존해 Worker 대기열에 넣습니다',
+      handoff_op: 'session-worker-handoff'
+    };
+  }
+  // Keep the window reopen action independent of the Worker override.
   if (item.exec === 'session') {
     if (item.run_state === 'running') {
       return {};
     }
     if (item.failure?.cause === 'session_exited') {
-      return {};
+      if (
+        item.run_state !== 'failed' ||
+        !item.attempt_id ||
+        isWorkerIneligible(item.labels) ||
+        holdsConversationOutcome(item.interactive_sessions)
+      ) {
+        return {};
+      }
+      return {
+        handoff_action: true,
+        handoff_enabled: !handoff_pending,
+        handoff_title: '같은 작업 폴더에서 Worker가 무인으로 이어갑니다',
+        handoff_op: 'worker-attempt-resume',
+        handoff_attempt_id: item.attempt_id,
+        handoff_exec: 'worker',
+        pair_anchor: 'handoff'
+      };
     }
   }
   // A `worker-ineligible` Bead never continues headless (UI-lbm5 §4.5): its

@@ -163,7 +163,10 @@ import {
   runningTileInput,
   sessionLaneRef
 } from '../worker/running-grid.js';
-import { runSessionFinishAction } from '../worker/session-finish-action.js';
+import {
+  runSessionFinishAction,
+  sendClosedHandoff
+} from '../worker/session-finish-action.js';
 import { startWithSessionReview } from '../worker/session-review-start.js';
 import { createSessionToggle } from '../worker/session-toggle.js';
 import {
@@ -1550,14 +1553,37 @@ export function createMonitorView(mount_element, options) {
    * @param {string} root_dir
    * @param {number} revision
    * @param {string} [op]
+   * @param {boolean} [worker_override]
    */
-  async function handoffToWorker(bead_id, attempt_id, root_dir, revision, op) {
+  async function handoffToWorker(
+    bead_id,
+    attempt_id,
+    root_dir,
+    revision,
+    op,
+    worker_override = false
+  ) {
     if (!bead_id || handoff_pending.has(bead_id)) {
       return;
     }
     handoff_pending.add(bead_id);
     doRender();
     try {
+      if (op === 'session-worker-handoff' && transport) {
+        await sendClosedHandoff(() => transport(op, { bead_id, root_dir }));
+        return;
+      }
+      if (worker_override) {
+        await sendClosedHandoff(() =>
+          sendCas(
+            'worker-attempt-resume',
+            { attempt_id, exec_override: { exec: 'worker' } },
+            root_dir,
+            revision
+          )
+        );
+        return;
+      }
       if (op === 'worker-attempt-resume') {
         await resumeAttempt(bead_id, attempt_id, root_dir, 'session');
         return;
@@ -3922,7 +3948,8 @@ export function createMonitorView(mount_element, options) {
         button.dataset.attemptId || '',
         root_dir,
         exec_adopted.get(root_dir)?.revision ?? revision,
-        button.dataset.handoffOp
+        button.dataset.handoffOp,
+        button.dataset.handoffExec === 'worker'
       );
       return;
     }

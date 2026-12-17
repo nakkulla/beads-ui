@@ -557,6 +557,7 @@ const DONE_KIND_LABELS = {
  *   overlap_chips?: OverlapChip[],
  *   scope_state?: 'declared'|'missing',
  *   session_refs?: import('../../../server/worker/session-ref.js').SessionRefView[],
+ *   direct_handoff_blocked?: boolean,
  *   interactive_sessions?: InteractiveSessionView[],
  *   external_wait?: import('../../protocol.js').ExternalWaitObservation,
  *   watch_id?: string|null,
@@ -4430,6 +4431,18 @@ export function buildLanes(workspaces, workspaces_state, options) {
         title: entry.title || titles[bead_id] || bead_id,
         lane: 'running',
         kind: 'session',
+        direct_handoff_blocked:
+          yielded_bead_ids.has(bead_id) ||
+          queue_lane.some(
+            (/** @type {any} */ row) => row.bead_id === bead_id
+          ) ||
+          serial_lanes.some((/** @type {any} */ lane) =>
+            lane.entries.some(
+              (/** @type {any} */ row) => row.bead_id === bead_id
+            )
+          ) ||
+          !!session_wait ||
+          entry.has_external_wait === true,
         ...(show_human_wait ? { human_wait: human_wait_record } : {}),
         status: entry.status === 'open' ? 'open' : 'in_progress',
         // 세션 타일의 경과는 시작 시각이 없으면 마지막 갱신 시각으로 물러나고,
@@ -4509,15 +4522,17 @@ export function buildLanes(workspaces, workspaces_state, options) {
           : [],
         // `[마무리]` (UI-lxxf §3.1): 술어는 한 곳이 정한다. 외부 대기는 레코드가
         // 아니라 Bead의 키가 판정하므로 투영 플래그와 붙은 레코드를 함께 본다.
-        ...sessionFinishFields(
-          {
-            session_refs: entry.session_refs,
-            has_external_wait: entry.has_external_wait === true,
-            external_wait: session_wait,
-            finish_sent_at: entry.finish_sent_at
-          },
-          now
-        ),
+        ...(entry.handoff_pending && entry.status === 'open'
+          ? {}
+          : sessionFinishFields(
+              {
+                session_refs: entry.session_refs,
+                has_external_wait: entry.has_external_wait === true,
+                external_wait: session_wait,
+                finish_sent_at: entry.finish_sent_at
+              },
+              now
+            )),
         badges: [],
         alert: false
       });

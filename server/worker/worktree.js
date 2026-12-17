@@ -23,6 +23,7 @@ import {
   inventoryDigest,
   sameInventory
 } from './recovery-archive.js';
+import { sameStaleIdentity } from './stale-work.js';
 import { prepareWorktreeContainer } from './worktree-container.js';
 
 /**
@@ -740,6 +741,220 @@ async function observeStatusDigest(run, fs, wt, identity) {
 }
 
 /**
+ * @typedef {Object} SessionWorktreePlan
+ * @property {string} action
+ * @property {string} base_oid
+ * @property {string} [git_dir]
+ * @property {string|null} [source_branch]
+ * @property {WorktreeIdentity} [identity]
+ * @property {WorktreeSummary} [summary]
+ * @typedef {{repo:string, bead_id:string, session_id:string, route:string, base:string, shared:boolean, plan?:SessionWorktreePlan, apply?:boolean}} SessionWorktreeInput
+ */
+
+/**
+ * The git administration directory survives a move, including a crash before
+ * attaching HEAD. Fingerprint the source using its destination coordinates so
+ * both sides can be compared without resetting any files.
+ *
+ * @param {SessionWorktreeInput} input
+ * @param {GitRunner} run
+ * @param {typeof nodeFs} fs
+ * @returns {Promise<SessionWorktreePlan>}
+ */
+async function prepareSessionTree(input, run, fs) {
+  const { repo, bead_id, session_id, route, shared, plan, apply } = input;
+  const base_oid = plan?.base_oid ?? input.base;
+  const prefix = session_id.slice(0, 8);
+  if (
+    !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(bead_id) ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(prefix) ||
+    !/^[0-9a-f]{40,64}$/i.test(base_oid) ||
+    (apply && !plan)
+  ) {
+    throw new Error('worktree_unverified');
+  }
+  const container = resolvedWorktreeContainer(repo, fs);
+  const target = path.join(container, bead_id);
+  const quick = route === 'quick_fix';
+  const source = path.join(container, '.qf', prefix);
+  const listed = await run(['worktree', 'list', '--porcelain', '-z'], {
+    cwd: repo
+  });
+  const branch = await run(
+    ['show-ref', '--verify', '--quiet', `refs/heads/${bead_id}`],
+    { cwd: repo }
+  );
+  if (listed.code !== 0 || ![0, 1].includes(branch.code)) {
+    throw new Error('worktree_unverified');
+  }
+  const records = parseWorktreeRecords(listed.stdout);
+  /** @param {string} dir */
+  async function inspect(dir) {
+    const record = records.find((item) => item.path === dir);
+    try {
+      if (
+        !fs.lstatSync(dir).isDirectory() ||
+        !record ||
+        fs.realpathSync(dir) !== dir
+      ) {
+        throw new Error('worktree_target_occupied');
+      }
+    } catch (error) {
+      if (
+        /** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT' &&
+        !record
+      ) {
+        return null;
+      }
+      throw new Error('worktree_target_occupied');
+    }
+    const info = await run(
+      ['rev-parse', '--show-toplevel', '--absolute-git-dir', 'HEAD'],
+      {
+        cwd: dir
+      }
+    );
+    const [top, git_dir, head_sha] = info.stdout.trim().split('\n');
+    if (
+      info.code !== 0 ||
+      top !== dir ||
+      !git_dir ||
+      !/^[0-9a-f]{40,64}$/i.test(head_sha)
+    ) {
+      throw new Error('worktree_unverified');
+    }
+    const identity = {
+      worktree_realpath: target,
+      branch: bead_id,
+      head_sha,
+      branch_head_sha: head_sha,
+      base_oid
+    };
+    const status = await observeStatusDigest(run, fs, dir, identity);
+    if (!status.ok) {
+      throw new Error('worktree_unverified');
+    }
+    const ahead =
+      head_sha === base_oid
+        ? 0
+        : parseCount(
+            await run(['rev-list', '--count', `${base_oid}..${head_sha}`], {
+              cwd: dir
+            })
+          );
+    if (ahead === null) {
+      throw new Error('worktree_unverified');
+    }
+    const summary = {
+      staged_count: status.staged_paths.length,
+      unstaged_count: status.unstaged_paths.length,
+      untracked_count: status.parsed.untracked.size,
+      branch_ahead: ahead,
+      head_ahead: ahead
+    };
+    const work =
+      head_sha !== base_oid ||
+      !!status.parsed.cause ||
+      !!(
+        summary.staged_count +
+        summary.unstaged_count +
+        summary.untracked_count
+      );
+    return {
+      git_dir,
+      source_branch: record.branch,
+      identity: { ...identity, status_digest: status.status_digest },
+      summary,
+      work
+    };
+  }
+  const at_target = await inspect(target);
+  const at_source =
+    quick || (at_target?.work && records.some((row) => row.path === source))
+      ? await inspect(source)
+      : null;
+  if (at_source?.work && (shared || at_target?.work)) {
+    throw new Error('worktree_owner_ambiguous');
+  }
+  const moved =
+    quick &&
+    plan?.action === 'move' &&
+    !at_source &&
+    !!at_target &&
+    at_target.git_dir === plan.git_dir;
+  const attached = at_target?.source_branch === `refs/heads/${bead_id}`;
+  if (
+    (at_target && (quick ? !moved : !attached)) ||
+    (branch.code === 0 && !attached) ||
+    (moved && !attached && at_target?.source_branch !== plan?.source_branch)
+  ) {
+    throw new Error('worktree_target_occupied');
+  }
+  const tree = moved || !quick ? at_target : at_source;
+  if (!tree) {
+    if (plan && plan.action !== 'fresh' && plan.action !== 'remove') {
+      throw new Error('worktree_identity_changed');
+    }
+    return plan ?? { action: 'fresh', base_oid };
+  }
+  const action = tree.work
+    ? quick
+      ? 'move'
+      : 'adopt'
+    : quick && !shared
+      ? 'remove'
+      : 'fresh';
+  if (!plan) {
+    return {
+      action,
+      base_oid,
+      git_dir: tree.git_dir,
+      source_branch: tree.source_branch,
+      ...(tree.work ? { identity: tree.identity, summary: tree.summary } : {})
+    };
+  }
+  if (
+    action !== plan.action ||
+    plan.git_dir !== tree.git_dir ||
+    (!moved && tree.source_branch !== plan.source_branch) ||
+    (tree.work &&
+      (!plan.identity || !sameStaleIdentity(plan.identity, tree.identity)))
+  ) {
+    throw new Error('worktree_identity_changed');
+  }
+  if (apply && action === 'remove') {
+    const removed = await run(['worktree', 'remove', source], { cwd: repo });
+    if (removed.code !== 0) {
+      throw new Error('worktree_remove_failed');
+    }
+  }
+  if (apply && action === 'move') {
+    if (!moved) {
+      const result = await run(['worktree', 'move', source, target], {
+        cwd: repo
+      });
+      if (result.code !== 0) {
+        throw new Error('worktree_move_failed');
+      }
+      const moved_dir = await run(['rev-parse', '--absolute-git-dir'], {
+        cwd: target
+      });
+      if (moved_dir.code !== 0 || moved_dir.stdout.trim() !== plan.git_dir) {
+        throw new Error('worktree_identity_changed');
+      }
+    }
+    if (!attached) {
+      const result = await run(['switch', '-c', bead_id], { cwd: target });
+      if (result.code !== 0) {
+        throw new Error('worktree_branch_failed');
+      }
+    }
+    return prepareSessionTree({ ...input, apply: false }, run, fs);
+  }
+  return plan;
+}
+
+/**
  * Create a worktree manager bound to a lock manager.
  *
  * @param {{ locks: { topologyLock: (repo: string) => Promise<() => void> }, run?: GitRunner, npm_runner?: GitRunner, fs?: typeof import('node:fs'), createBranchArchive?: (input: { archive_id: string, repo: string, ref: string, base_oid: string, branch_head_sha: string }) => { ok: boolean, reason?: string }|Promise<{ ok: boolean, reason?: string }>, createWorktreeArchive?: CreateWorktreeArchive }} deps
@@ -750,6 +965,7 @@ async function observeStatusDigest(run, fs, wt, identity) {
  * it that content still refuses the cleanup.
  * @returns {{
  *   pathFor: (repo: string, bead_id: string) => string,
+ *   sessionWorktree: (input: SessionWorktreeInput) => Promise<SessionWorktreePlan>,
  *   exists: (repo: string, bead_id: string) => boolean,
  *   checkPrHead: (input: { repo: string, bead_id: string, head_ref: string, head_sha: string }) => Promise<string|null>,
  *   add: (input: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>,
@@ -808,6 +1024,16 @@ export function createWorktreeManager(deps) {
 
   return {
     pathFor,
+
+    /** @param {SessionWorktreeInput} input */
+    async sessionWorktree(input) {
+      const release = await locks.topologyLock(input.repo);
+      try {
+        return await prepareSessionTree(input, run, fs);
+      } finally {
+        release();
+      }
+    },
 
     /**
      * Run `fn` holding this repo's git-topology lock (layer 2) — the seam other

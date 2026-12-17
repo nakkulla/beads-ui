@@ -16,7 +16,7 @@ bead: 'UI-jwac'
 
 ## Decision
 
-`server/worker/deploy-exclusion.js`가 실행 전 보류와 대상 하나를 확인하고 사용자가 확인한 요청을 다시 검사한다. `server/worker/queue-store.js`는 취소와 해당 직접 반영 시도의 정리 근거를 함께 저장한다. `server/worker/quickfix-landing.js`만 일치하는 대기에서 이 근거로 후속 작업과 정리를 잇는다. [UI-teg1-2](UI-teg1-2-quickfix-deploy-wait.md)의 성공 후 재개와 [UI-wi8a](UI-wi8a-repo-operation-progress.md)의 성공 판정은 유지한다.
+`server/worker/deploy-exclusion.js`가 실행 전 보류와 대상 하나를 확인하고 사용자가 확인한 요청을 다시 검사한다. `server/worker/queue-store.js`는 취소와 해당 직접 반영 시도의 정리 근거를 함께 저장한다. `server/worker/quickfix-landing.js`만 일치하는 대기에서 이 근거로 후속 작업과 정리를 잇는다. [UI-qihr-2](UI-qihr-2-quickfix-deploy-wait.md)의 성공 후 재개와 [UI-wi8a](UI-wi8a-repo-operation-progress.md)의 성공 판정은 유지한다.
 
 ## Consequences
 
