@@ -118,6 +118,7 @@ import { resolutionStatus } from './pr-resolution.js';
 import { createProcessController } from './process-controller.js';
 import { checkProtectedPaths } from './protected-paths.js';
 import { createProviderHealth } from './provider-health.js';
+import { targetKeys } from './queue-actions.js';
 import { emitQueueChanged, onQueueChanged } from './queue-events.js';
 import { createQuickfixLanding } from './quickfix-landing.js';
 import {
@@ -4777,7 +4778,7 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
  * subscribes to nothing, so it leaves no listener behind.
  *
  * @param {string} workspace_root
- * @param {{ expected_revision?: number|null }} [input]
+ * @param {{ expected_revision?: number|null, targets?:string[] }} [input]
  * @returns {{ applied: boolean, conflict: boolean, queued: number, queue: import('./queue-store.js').Queue|null }}
  */
 export function enrollWorkerMergeCandidates(workspace_root, input = {}) {
@@ -5190,8 +5191,19 @@ export async function enqueueWorkerDirectMerge(workspace_root, input) {
   if (!att?.prActions) {
     return { ok: false, conflict: false, reason: 'no_attachment', queue };
   }
-  if (queue.revision !== input.expected_revision) {
-    return { ok: false, conflict: true, queue };
+  if (
+    !store.actionRevisionMatches(
+      key,
+      input.expected_revision,
+      targetKeys(input.bead_id)
+    )
+  ) {
+    return {
+      ok: false,
+      conflict: true,
+      queue,
+      reason: 'direct_target_changed'
+    };
   }
   if (resolutionStatus(key, queue, input.bead_id)) {
     return {
@@ -5203,6 +5215,14 @@ export async function enqueueWorkerDirectMerge(workspace_root, input) {
   }
   try {
     const checked = await att.prActions.directTarget(input);
+    if (resolutionStatus(key, store.snapshot(key), input.bead_id)) {
+      return {
+        ok: false,
+        conflict: true,
+        reason: 'resolution_owner_busy',
+        queue: store.snapshot(key)
+      };
+    }
     if (!checked.pr) {
       return {
         ok: false,

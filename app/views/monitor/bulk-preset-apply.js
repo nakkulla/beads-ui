@@ -18,6 +18,7 @@
  * (큐에 프리셋 기록이 선다), 그 밖에는 `set-session-defaults`와
  * `worker-queue-set-orchestration-defaults` 두 번이다.
  */
+import { queueActionTransport } from '../../data/queue-actions.js';
 import { refusalText } from '../../utils/error-text.js';
 import { lostReply } from '../settings-dialog/save-confirmation.js';
 
@@ -226,6 +227,7 @@ export function planBulkApply({
         },
         queue_payload: {
           values: { ...form.queue_values },
+          ...(row.queue_actions === 1 ? { queue_actions: 1 } : {}),
           root_dir,
           expected_revision: revision
         }
@@ -637,7 +639,15 @@ async function runFormTarget(target, send, adopt, isCancelled) {
       cancelled = true;
       return { result: judgeTarget(target, state), stopped: false, cancelled };
     }
-    let res = await send(ORCHESTRATION_OP, { ...queue_payload });
+    const sendQueue =
+      queueActionTransport(
+        send,
+        () => queue_payload,
+        () => {
+          state.detail = FORM_QUEUE_CONFLICT;
+        }
+      ) || send;
+    let res = await sendQueue(ORCHESTRATION_OP, { ...queue_payload });
     adoptQueue(adopt, target.root_dir, res);
     if (isCancelled?.() === true) {
       cancelled = true;
@@ -645,6 +655,7 @@ async function runFormTarget(target, send, adopt, isCancelled) {
       !isError(res) &&
       isRecord(res) &&
       res.applied === false &&
+      !res.guarded &&
       res.conflict === true
     ) {
       res = await send(ORCHESTRATION_OP, {

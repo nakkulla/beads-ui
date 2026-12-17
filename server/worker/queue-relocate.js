@@ -9,7 +9,9 @@ import {
   prefixOfBeadId
 } from './foreign-blocker-status.js';
 import { isImplementationSource } from './implementation-attempt.js';
+import { targetKeys } from './queue-actions.js';
 import { admitBead } from './queue-place.js';
+import { registrationEdges } from './queue-registration.js';
 import { getWorkerRuntime } from './runtime.js';
 import { matchesSharedRequest, sharedMarked } from './shared-design.js';
 
@@ -135,7 +137,14 @@ async function relocateLocked(workspace, input) {
     };
   }
   const before = store.snapshot(workspace);
-  if (before.revision !== input.expected_revision) {
+  const keys = [
+    'lane:' + input.lane,
+    ...ids.flatMap(targetKeys),
+    ...input.members.flatMap((m) =>
+      m.from === 'new' ? [] : ['seat:' + m.bead_id]
+    )
+  ];
+  if (!store.actionRevisionMatches(workspace, input.expected_revision, keys)) {
     return refuse('revision_changed');
   }
   const live = input.members.filter((m) => m.from === 'running');
@@ -191,22 +200,7 @@ async function relocateLocked(workspace, input) {
     }
     // The title cache can be cold. Include both directions of the same
     // authoritative issue read, including edges to unselected waiting rows.
-    for (const dep of issue.dependencies || []) {
-      if (
-        dep?.status !== 'closed' &&
-        (dep?.dependency_type || dep?.type) === 'blocks'
-      ) {
-        edges.push({ blocker: dep.depends_on_id || dep.id, blockee: bead_id });
-      }
-    }
-    for (const dep of issue.dependents || []) {
-      if (
-        dep?.status !== 'closed' &&
-        (dep?.dependency_type || dep?.type) === 'blocks'
-      ) {
-        edges.push({ blocker: bead_id, blockee: dep.issue_id || dep.id });
-      }
-    }
+    edges.push(...registrationEdges(bead_id, admission));
   }
   if (
     !matchesSharedRequest(
@@ -220,9 +214,18 @@ async function relocateLocked(workspace, input) {
     return refuse('shared_spec_version');
   }
   let result;
-  edges.push(...laneBlocksEdges(workspace, before, input.lane, ids));
+  const current = store.snapshot(workspace);
+  if (!store.actionRevisionMatches(workspace, input.expected_revision, keys)) {
+    return refuse('revision_changed');
+  }
+  edges.push(...laneBlocksEdges(workspace, current, input.lane, ids));
   try {
-    result = store.relocate(workspace, input, edges, stale);
+    result = store.relocate(
+      workspace,
+      { ...input, expected_revision: current.revision },
+      edges,
+      stale
+    );
   } catch (err) {
     log('relocation failed for %s: %o', workspace, err);
     return refuse('save_failed');

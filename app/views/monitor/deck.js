@@ -514,17 +514,18 @@ export function createRepoDeck(mount_element, options) {
   }
 
   /**
-   * One switch op. 그 레포의 revision으로 CAS하고, 충돌하면 응답이 실어 온 최신
-   * revision으로 **한 번** 재시도한다 (스펙 §12). Resolves `true` only when the
+   * One switch op. Keep the revision of each workspace at click time.
+   * Only a legacy server may request one retry. Resolves `true` only when the
    * final reply says `applied`: the app transport turns a rejected request into
    * `[]` instead of throwing, so the absence of a conflict is not success.
    *
    * @param {string} type
    * @param {string} root_dir
    * @param {Record<string, unknown>} payload
+   * @param {number} [revision]
    * @returns {Promise<boolean>}
    */
-  async function applySwitch(type, root_dir, payload) {
+  async function applySwitch(type, root_dir, payload, revision) {
     const transport = options.transport;
     const queue = queueFor(root_dir);
     if (!transport || !isRecord(queue)) {
@@ -533,12 +534,12 @@ export function createRepoDeck(mount_element, options) {
     let res = await transport(type, {
       ...payload,
       root_dir,
-      expected_revision: queue.revision
+      expected_revision: revision ?? queue.revision
     });
     if (isRecord(res?.queue)) {
       adoptSwitchQueue(root_dir, res.queue);
     }
-    if (res && res.conflict) {
+    if (res && res.conflict && !res.guarded) {
       const fresh =
         isRecord(res.queue) && typeof res.queue.revision === 'number'
           ? res.queue.revision
@@ -668,9 +669,13 @@ export function createRepoDeck(mount_element, options) {
     const spec = ALL_SWITCHES[kind];
     const list = rows();
     const on = onCount(list, spec.field) < list.length;
-    const targets = list.filter(
-      (row) => (queueFor(row.root_dir)?.[spec.field] === true) !== on
-    );
+    const targets = list
+      .filter((row) => (queueFor(row.root_dir)?.[spec.field] === true) !== on)
+      .map((row) => ({
+        root_dir: row.root_dir,
+        name: row.name,
+        revision: queueFor(row.root_dir)?.revision
+      }));
     all_busy = true;
     doRender();
     // 사람이 전체 자동화를 직접 맞추면 남은 예약은 그 뜻과 어긋나므로 먼저
@@ -690,7 +695,9 @@ export function createRepoDeck(mount_element, options) {
     const failed = [];
     for (const row of targets) {
       try {
-        if (!(await applySwitch(spec.type, row.root_dir, { on }))) {
+        if (
+          !(await applySwitch(spec.type, row.root_dir, { on }, row.revision))
+        ) {
           failed.push(row.name);
         }
       } catch {

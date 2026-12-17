@@ -730,6 +730,37 @@ describe('runBulkApply preset path', () => {
 });
 
 describe('runBulkApply form path (UI-628r §4.2)', () => {
+  test('stops a guarded form write without overwriting the updated profile', async () => {
+    const plan = planBulkApply({
+      rows: [row({ queue_actions: 1 })],
+      selected_roots: new Set(['/repo/a']),
+      preset_state: null,
+      preset_id: '',
+      form: formValues()
+    });
+    const send = vi
+      .fn()
+      .mockResolvedValueOnce(KV_OK)
+      .mockResolvedValue({
+        applied: false,
+        conflict: true,
+        queue: { revision: 4 }
+      });
+
+    const results = await runBulkApply({
+      targets: plan.targets,
+      send,
+      adopt: vi.fn()
+    });
+
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1]).toMatchObject({
+      queue_actions: 1,
+      expected_revision: 1
+    });
+    expect(results[0].state).toBe('partial');
+  });
+
   test('sends the kv write before the queue write for each repo', async () => {
     const send = vi.fn(async (type) =>
       type === 'set-session-defaults'

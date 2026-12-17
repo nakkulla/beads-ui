@@ -230,6 +230,30 @@ function recommend(root) {
   return `.mon2-item[data-root-dir="${root}"] .worker-card__recommend`;
 }
 
+test('previews and sends a candidate from a repository without judgments', async () => {
+  const entry = repo('A', 'repo-a', WS_A, { auto_position: true });
+  delete entry.placement_status;
+  const { mount, send } = setup([entry], async () => ({
+    applied: true,
+    queue: { ...entry, revision: 6 }
+  }));
+
+  click(mount, recommend(WS_A));
+  expect(send).not.toHaveBeenCalled();
+  expect(mount.querySelector('.worker-recommend__apply')).not.toBeNull();
+  click(mount, '.worker-recommend__apply');
+  await flush();
+
+  expect(send).toHaveBeenCalledWith(
+    'worker-queue-place',
+    expect.objectContaining({
+      auto_position: true,
+      bead_id: 'A-1',
+      root_dir: WS_A
+    })
+  );
+});
+
 test('switches read-only previews by repository even for identical IDs', () => {
   const { mount, send } = setup([
     repo('A', 'repo-a', WS_A),

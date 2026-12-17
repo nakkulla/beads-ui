@@ -88,6 +88,22 @@ function snapshot() {
   return getWorkerRuntime().queueStore.snapshot(WS);
 }
 
+test('prevents a delayed automatic submission from reviving a removed seat', async () => {
+  const store = getWorkerRuntime().queueStore;
+  const request = {
+    bead_id: 'UI-a',
+    auto_position: true,
+    expected_revision: 0
+  };
+  await placeBeadInQueue(WS, request);
+  store.remove(WS, { bead_id: 'UI-a', expected_revision: 1 });
+
+  const delayed = await placeBeadInQueue(WS, request);
+
+  expect(delayed.conflict).toBe(true);
+  expect(snapshot().queue).toEqual([]);
+});
+
 /** @param {string[]} [blockers] */
 function followupIssue(blockers = []) {
   const description = 'reviewed body';
@@ -184,6 +200,42 @@ test('rejects a changed lane order after reload', async () => {
     serial_lanes: [{ entries: [{ bead_id: 'other' }] }],
     followup_requests: { 'UI-child': { state: 'changed' } }
   });
+});
+
+test('resumes a pending middle seat after restart using the original automatic submission', async () => {
+  const input = parentAndRequest();
+  const store = getWorkerRuntime().queueStore;
+  store.place(WS, {
+    bead_id: 'UI-other',
+    lane: 's1',
+    expected_revision: input.expected_revision
+  });
+  const request = {
+    ...input,
+    expected_revision: snapshot().revision,
+    auto_position: true
+  };
+  const automatic = {
+    ...request,
+    auto_selection: { lane: request.lane },
+    index: 0,
+    source_id: 'UI-source',
+    digest: followupIssue().metadata.quick_fix_review.split('@')[1],
+    blockers: [],
+    prior_attempt_ids: [],
+    blocks_edges: []
+  };
+  store.acceptFollowup(WS, automatic);
+  __resetWorkerRuntimeForTest();
+  admitFollowup();
+
+  const result = await placeBeadInQueue(WS, request, true);
+
+  expect(result).toMatchObject({ applied: true, lane: 's1', index: 0 });
+  expect(snapshot().serial_lanes[0].entries.map((row) => row.bead_id)).toEqual([
+    'UI-child',
+    'UI-other'
+  ]);
 });
 
 test('adopts a lost response when the parent retries alongside the scheduler', async () => {

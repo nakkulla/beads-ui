@@ -153,7 +153,7 @@ export function createAutoMerge(deps) {
    * automation is broken" and is the exact regression this shape exists to
    * prevent.
    *
-   * @param {{ expected_revision?: number|null }} [input]
+   * @param {{ expected_revision?: number|null, targets?:string[] }} [input]
    * @returns {{ applied: boolean, conflict: boolean, queued: number, queue: Queue }}
    */
   function enroll(input = {}) {
@@ -185,6 +185,9 @@ export function createAutoMerge(deps) {
     for (const c of candidates(workspace, overlaid, verify_policy, {
       include_review_holds
     })) {
+      if (input.targets && !input.targets.includes(c.bead_id)) {
+        continue;
+      }
       const head_sha = headSha(c.bead_id);
       if (!head_sha) {
         // Fail closed, the merge gate's own first rule: an unreadable head

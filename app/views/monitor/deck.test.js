@@ -898,6 +898,29 @@ describe('createRepoDeck switches (§4.2·§12)', () => {
     ]);
   });
 
+  test('stops a guarded switch at the first settings conflict', async () => {
+    const { mount, deck, calls } = setup({
+      rows: [
+        state({
+          queue_actions: 1,
+          counts: { running: 1, pr_wait: 0, queue: 0, runnable: 0 }
+        })
+      ],
+      transport: async () => ({
+        applied: false,
+        guarded: true,
+        conflict: true,
+        queue: { revision: 7 }
+      })
+    });
+
+    deck.render();
+    click(mount, '.mon2-deck__auto');
+    await settle();
+
+    expect(calls.map(([, payload]) => payload.expected_revision)).toEqual([1]);
+  });
+
   test('retries a conflicted switch once with the response revision', async () => {
     let seen = 0;
     const { mount, deck, calls } = setup({

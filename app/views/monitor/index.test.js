@@ -7973,6 +7973,21 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
       ]).toEqual([null, false]);
     });
 
+    test('identifies the selected row after a direct merge conflict', async () => {
+      const mount = mountClickable(async () => ({
+        applied: false,
+        conflict: true
+      }));
+      const id = mount
+        .querySelector('#monitor-pr_wait .worker-mini__merge')
+        ?.getAttribute('data-bead-id');
+
+      click(mount, '#monitor-pr_wait .worker-mini__merge');
+      await flushMicrotasks();
+
+      expect(document.querySelector('.toast')?.textContent).toContain(id);
+    });
+
     test('toasts the connection-wait notice for a refused [머지] click', async () => {
       const mount = mountClickable(async (type) =>
         type === 'worker-merge-direct'

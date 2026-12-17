@@ -1457,6 +1457,32 @@ describe('views/worker', () => {
     });
   });
 
+  test('keeps the changed slot limit after a guarded conflict', async () => {
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const store = createWorkerQueueStore();
+    store.set(queueOf({ revision: 1, queue_actions: 1 }));
+    const transport = vi.fn().mockResolvedValue({
+      applied: false,
+      conflict: true,
+      queue: queueOf({ revision: 8, slots: 4, queue_actions: 1 })
+    });
+    createWorkerView(mount, {
+      issueStores: seedCandidates(),
+      queueStore: store,
+      transport
+    });
+    const input = /** @type {HTMLInputElement} */ (
+      mount.querySelector('.worker-slots__input')
+    );
+
+    input.value = '3';
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await flush();
+
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(store.get()?.slots).toBe(4);
+  });
+
   test('a CAS conflict retries the slot edit once against the fresh revision', async () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const store = createWorkerQueueStore();
@@ -12462,7 +12488,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     );
   });
 
-  test('surfaces a transport failure of the merge click as a toast', async () => {
+  test('reports the uncertain merge target without sending another merge', async () => {
     const transport = vi.fn(async () => {
       throw new Error('ws disconnected');
     });
@@ -12473,9 +12499,8 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     ).click();
     await flush();
 
-    expect(document.querySelector('.toast')?.textContent).toContain(
-      '머지 클릭이 서버에 전달되지 않았습니다'
-    );
+    expect(document.querySelector('.toast')?.textContent).toContain('RD-1');
+    expect(transport).toHaveBeenCalledTimes(1);
   });
 
   test('a queued row under a live manual authority still swaps 머지 for 취소', () => {
@@ -12986,6 +13011,31 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
     );
 
     expect(rowOf(mount, 'RD-1').textContent).not.toContain('자동 머지 제외');
+  });
+
+  test('sends only the queued merge IDs with a guarded bulk cancellation', async () => {
+    const { mount, transport } = mountLane(
+      laneOf(['RD-1', 'RD-2', 'RD-3'], {
+        queue_actions: 1,
+        merge_queue: [
+          { bead_id: 'RD-2', resolution_rounds: 0 },
+          { bead_id: 'RD-1', resolution_rounds: 0 }
+        ],
+        merge_queue_state: { active: 'RD-2', failures: {} }
+      })
+    );
+
+    mount
+      .querySelector('.worker-merge-all')
+      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await flush();
+
+    expect(transport).toHaveBeenCalledWith('worker-merge-queue-remove', {
+      all: true,
+      targets: ['RD-2', 'RD-1'],
+      expected_revision: 1,
+      queue_actions: 1
+    });
   });
 
   test('a running queue turns the header button into 일괄 머지 중단', async () => {

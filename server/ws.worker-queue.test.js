@@ -488,6 +488,27 @@ describe('ws worker-queue channel', () => {
     expect(snaps[0]).toMatchObject({ revision: 0, queue: [], slots: 2 });
   });
 
+  test('advertises automatic placement and pushes only the first registration', async () => {
+    const sock = fakeSocket();
+    await send(sock, 'sub', 'subscribe-worker-queue', { id: 'wq' });
+    const request = {
+      bead_id: 'UI-1',
+      expected_revision: 0,
+      auto_position: true
+    };
+
+    await send(sock, 'first', 'worker-queue-place', request);
+    await send(sock, 'again', 'worker-queue-place', request);
+
+    expect(queueSnapshots(sock)).toMatchObject([
+      { revision: 0, auto_position: true, queue_actions: 1 },
+      { revision: 1, auto_position: true }
+    ]);
+    expect(replyFor(sock, 'again').payload.positions).toMatchObject([
+      { bead_id: 'UI-1', source: 'reused' }
+    ]);
+  });
+
   test('place bumps revision and pushes a fresh snapshot to subscribers', async () => {
     const sock = fakeSocket();
     await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });
@@ -1309,6 +1330,74 @@ describe('ws worker-queue-place-bundle (UI-blx2 §3.4)', () => {
 });
 
 describe('ws worker-queue-set-slots (worker-phase2 §3)', () => {
+  test('applies a guarded slot edit across another bead registration', async () => {
+    const sock = fakeSocket();
+    await send(sock, 'first', 'worker-queue-place', {
+      bead_id: 'UI-before',
+      expected_revision: 0
+    });
+
+    await send(sock, 'slots', 'worker-queue-set-slots', {
+      queue_actions: 1,
+      expected_revision: 0,
+      slots: 4
+    });
+
+    expect(replyFor(sock, 'slots').payload).toMatchObject({
+      applied: true,
+      queue: { slots: 4, revision: 2 }
+    });
+  });
+
+  test('rejects a guarded change to the same setting after a different click', async () => {
+    const sock = fakeSocket();
+    await send(sock, 'first', 'worker-queue-set-slots', {
+      expected_revision: 0,
+      slots: 3
+    });
+
+    await send(sock, 'late', 'worker-queue-set-slots', {
+      queue_actions: 1,
+      expected_revision: 0,
+      slots: 4
+    });
+
+    expect(replyFor(sock, 'late').payload).toMatchObject({
+      conflict: true,
+      reason: 'selection_changed',
+      queue: { slots: 3 }
+    });
+  });
+
+  test('rejects a guarded removal after a new seat with the same identifier', async () => {
+    const sock = fakeSocket();
+    const bead_id = 'UI-1';
+    await send(sock, 'first', 'worker-queue-place', {
+      bead_id,
+      expected_revision: 0
+    });
+    await send(sock, 'removed', 'worker-queue-remove', {
+      bead_id,
+      expected_revision: 1
+    });
+    await send(sock, 'again', 'worker-queue-place', {
+      bead_id,
+      expected_revision: 2
+    });
+
+    await send(sock, 'late', 'worker-queue-remove', {
+      queue_actions: 1,
+      expected_revision: 1,
+      bead_id
+    });
+
+    expect(replyFor(sock, 'late').payload).toMatchObject({
+      conflict: true,
+      reason: 'selection_changed',
+      queue: { queue: [{ bead_id }] }
+    });
+  });
+
   test('is a routed message type', () => {
     expect(MESSAGE_TYPES).toContain('worker-queue-set-slots');
   });
@@ -2535,6 +2624,61 @@ describe('ws worker merge queue (UI-5v7d §3)', () => {
 
     expect(replyFor(sock, 'm2').payload.applied).toBe(false);
     expect(store.snapshot('').merge_queue.length).toBe(1);
+  });
+
+  test('keeps a later PR outside a guarded bulk merge', async () => {
+    parkInPrWait('UI-1');
+    observeGreen('UI-1');
+    registerDriver();
+    const sock = fakeSocket();
+    const store = getWorkerRuntime().queueStore;
+    const expected_revision = store.snapshot('').revision;
+    parkInPrWait('UI-2');
+    observeGreen('UI-2');
+
+    await send(sock, 'all', 'worker-merge-queue-add-all', {
+      expected_revision,
+      queue_actions: 1,
+      targets: ['UI-1']
+    });
+
+    expect(replyFor(sock, 'all').payload).toMatchObject({
+      applied: true,
+      queued: 1
+    });
+    expect(store.snapshot('').merge_queue.map((row) => row.bead_id)).toEqual([
+      'UI-1'
+    ]);
+    expect(store.snapshot('').merge_queue[0].authority?.direct).toBeUndefined();
+  });
+
+  test('keeps a later request outside a guarded bulk cancellation', async () => {
+    parkInPrWait('UI-1');
+    parkInPrWait('UI-2');
+    registerDriver();
+    const sock = fakeSocket();
+    const store = getWorkerRuntime().queueStore;
+    await send(sock, 'first', 'worker-merge-queue-add', {
+      bead_id: 'UI-1',
+      expected_revision: store.snapshot('').revision
+    });
+    const expected_revision = store.snapshot('').revision;
+    await send(sock, 'second', 'worker-merge-queue-add', {
+      bead_id: 'UI-2',
+      expected_revision
+    });
+
+    await send(sock, 'stop', 'worker-merge-queue-remove', {
+      all: true,
+      expected_revision,
+      queue_actions: 1,
+      targets: ['UI-1']
+    });
+
+    expect(replyFor(sock, 'stop').payload.applied).toBe(true);
+    expect(store.snapshot('').merge_queue.map((row) => row.bead_id)).toEqual([
+      'UI-2'
+    ]);
   });
 
   test('add-all queues every mergeable row in lane order', async () => {

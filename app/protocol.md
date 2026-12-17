@@ -1139,24 +1139,33 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
 - `worker-queue-set-placement-strategy` accepts
   `{ root_dir?, expected_revision, placement_strategy }` from a preview. It
   saves the strategy alone after checking the placement revision.
-- UI requests for `worker-queue-place` and `worker-queue-place-bundle` can
-  include
+- Worker and Monitor subscriptions advertise `auto_position: true` and
+  `queue_actions: 1`. For `worker-queue-place` send `auto_position: true`,
+  `bead_id` and the original `expected_revision`. For an atomic
+  `worker-queue-place-bundle` use ordered `bead_ids` instead of `bead_id`.
+  Include `root_dir` when targeting a specific workspace. Optional `lane` and
+  zero-based `index` are explicit constraints. The UI can include a deliberate
+  `placement_strategy` change. Never mix these requests with `append_preview`,
+  `binds` or `steps`. The automatic response includes `revision`, `applied`,
+  `conflict`, the latest `queue` and, on success, `positions` as described under
+  the HTTP API.
+- Legacy UI requests for `worker-queue-place` and `worker-queue-place-bundle`
+  can include
   `append_preview: { chosen, display_order, placement_strategy?, policy? }`. The
   server checks the proposed steps again using this strategy before committing
-  it with the placement. Worker and Monitor single recommendations use the same
-  append preview as a batch, with only the selected ID in `chosen` and no
-  `policy`. The preview can warn about concurrent work. Only explicit
-  confirmation sends `worker-queue-place`, and recalculation cannot move or bind
-  another issue. The server still accepts `policy: 'automatic'` for a legacy
-  single request. The automatic recommendation API keeps its stricter conflict
-  exclusions. Omitting the strategy preserves the saved value. A stale proposal
-  returns the latest queue for another preview.
+  it with the placement. The preview can warn about concurrent work. Only
+  explicit confirmation sends `worker-queue-place`, and recalculation cannot
+  move or bind another issue. The server still accepts `policy: 'automatic'` for
+  a legacy single request. The automatic recommendation API keeps its stricter
+  conflict exclusions. Omitting the strategy preserves the saved value. A stale
+  proposal returns the latest queue for another preview.
 - `worker-queue-replan` accepts
   `{ root_dir?, expected_revision, chosen, unchecked, display_order, pins, layout, placement_strategy? }`.
-  The store replaces one repository's waiting lanes at the exact preview
-  revision. `chosen` and `unchecked` identify new candidates, `pins` maps fixed
-  IDs to lane and zero-based index, and `layout` maps each lane to its ordered
-  bead IDs. A changed proposal returns
+  With `auto_position: true` the server recomputes the selection on the latest
+  snapshot, retaining unjudged waiting rows and explicit pins. Legacy requests
+  require the exact preview revision. `chosen` and `unchecked` identify new
+  candidates, `pins` maps fixed IDs to lane and zero-based index, and `layout`
+  maps each lane to its ordered bead IDs. A changed proposal returns
   `{ applied: false, conflict: true, queue }` for another preview. Success
   returns `{ applied: true, conflict: false, queue }`.
 - `POST /api/worker/queue/recommend` reads `{ root_dir, bead_ids }`. Responses
@@ -1396,8 +1405,8 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   retries, held attempts, PR waits and ongoing discards stay in place. A
   non-conflict batch reply adds `removed` and `skipped` (unique ID arrays) and
   `remaining` (parallel plus serial entry count). All skipped means
-  `applied: false` without a write. On conflict retry once with the fresh
-  revision and the same IDs. Invalid lists return `bad_request`.
+  `applied: false` without a write. A conflict requires a new selection. Invalid
+  lists return `bad_request`.
 - `worker-attempt-pause` payload: `{ attempt_id, require_durable? }` — pauses
   (⏸) a running attempt while preserving its resumable state. Reply
   `{ attempt_id, paused, phase, reason }` exposes the durable control phase
@@ -1525,15 +1534,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   PR and commit, bypasses internal holds and pre-merge verification, and keeps
   the existing queue position and retry history. The reply carries
   `{ applied, conflict, queued, queue, bead_id, reason? }`. Mixed fields or a
-  bad pin yield `bad_request`. Stale revisions return `conflict: true` without
-  automatic replay. `direct_target_changed`, `direct_target_unreadable` and
-  `resolution_owner_busy` refuse the action. The manual authority carries
-  `direct` until removed. `direct_merges[bead_id]` records the request ID, PR
-  identity and state (`calling`, `merged`, `base_behind`, `conflict`,
-  `refused`). A pending call requires observation before any further action.
-  Only a confirmed merge SHA starts cleanup. A rejection belongs to its head.
-  The observation exposes `implementation_review` independently of
-  `shared_review`.
+  bad pin yield `bad_request`. The server checks the pinned row and its
+  authorization before and after GitHub lookup. An intervening cancellation,
+  replacement or changed commit invalidates the click. `direct_target_changed`,
+  `direct_target_unreadable` and `resolution_owner_busy` refuse the action. The
+  manual authority carries `direct` until removed. `direct_merges[bead_id]`
+  records the request ID, PR identity and state (`calling`, `merged`,
+  `base_behind`, `conflict`, `refused`). A pending call requires observation
+  before any further action. Only a confirmed merge SHA starts cleanup. A
+  rejection belongs to its head. The observation exposes `implementation_review`
+  independently of `shared_review`.
 - `worker-merge-queue-add` payload
   `{ bead_id, expected_revision, continuation?, decision_token? }` keeps the
   legacy eligibility and verification path including the checks against the
@@ -1551,10 +1561,13 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   shelved, see `worker-merge-shelve`). A durable cross-runner
   `continuation_action` reuses this message to bind `prior_session` or
   `fresh_current` to the server-issued token before the driver resumes.
-- `worker-merge-queue-add-all` payload: `{ expected_revision }` — the lane
-  header's `[일괄 머지]`: the SERVER picks every currently mergeable `pr_wait`
-  row (the same disjuncts the row's `merge_enabled` uses, external rows
-  included) and queues them in lane order in one CAS write. Reply
+- With `queue_actions: 1`, bulk add and bulk cancel require `targets`, the
+  nonempty array of Bead IDs selected at click time. Later arrivals are outside
+  the selection. Eligibility and automatic verification still apply.
+- Legacy `worker-merge-queue-add-all` payload: `{ expected_revision }` — the
+  lane header's `[일괄 머지]`: the SERVER picks every currently mergeable
+  `pr_wait` row (the same disjuncts the row's `merge_enabled` uses, external
+  rows included) and queues them in lane order in one CAS write. Reply
   `{ applied, conflict, queued, queue }` where `queued` is how many rows were
   actually added.
 - `worker-merge-queue-remove` payload: `{ bead_id, expected_revision }`, or
@@ -1683,21 +1696,26 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `{ bead_id, operation_id, accepted, discarded, pending, reused, conflict, phase, reason, receipt, queue }`;
   `pending:'merged_revert'` means the PR was merged during observation and the
   operation is waiting for the revert lifecycle. A displayed `operation_id`
-  retries that exact failed durable operation after one CAS re-sync. Terminal
-  `receipt` preserves the archive path plus UI-safe original/revert PR links in
-  the success toast after the completed operation leaves active snapshots.
+  retries that exact failed durable operation. Terminal `receipt` preserves the
+  archive path plus UI-safe original/revert PR links in the success toast after
+  the completed operation leaves active snapshots.
 - `worker-pr-discard` and `worker-attempt-stop` are retired protocol names. The
   server replies `{ ok:false, error:{ code:'action_retired' } }` and never
   mutates state; active clients use `worker-discard` exclusively.
 
-Every queue mutation replies `{ applied, conflict, queue }`; a stale
-`expected_revision` yields `conflict:true` + the current queue for re-sync.
+For guarded queue operations send `queue_actions: 1` with the original
+`expected_revision` and the selected Bead, attempt, request or setting. The
+server compares the relevant transitions in that workspace, including removal
+and re-entry with the same ID. The last 1024 revisions are available in memory.
+A missing history or changed target yields `conflict: true` with the current
+queue. After a conflict, show the changed selection and require a new click.
+Repeating an unchanged setting consumes no revision.
 
 ### HTTP 세션 API
 
 등록된 워크스페이스의 절대 경로 `root_dir`로 대기열을 읽고 배치·제거한다. POST
 본문은 JSON이다. 변경 요청은 GET에서 읽은 정수 `expected_revision`을 필수로
-보내며, 그 사이 큐 버전이 바뀌면 새 스냅샷을 읽어 다시 판단한다. 응답은
+보낸다. 서버는 선택한 대상과 관련된 변경을 확인한다. 응답은
 `Cache-Control: no-store`이며 CORS 헤더는 제공하지 않는다.
 
 | 요청                                             | 입력                                                      | 성공 응답 (HTTP 200)                                                                           |
@@ -1713,11 +1731,32 @@ Every queue mutation replies `{ applied, conflict, queue }`; a stale
 `{ attempt_id, bead_id, status, kind }[]`다. 완료 레인 `done`은 GET에 포함하지
 않는다.
 
-배치의 `lane`은 생략하면 `parallel`이며, `parallel` 또는 `s1`부터 `s5`까지
-허용한다. 선택한 직렬 레인이 실제 설정 범위를 벗어나면 거부한다. `index`는
-선택적 정수이고 생략하면 꼬리에 배치한다. 응답의 `lane`·`index`는 의존성 순서
-보정 후 실제 자리다. 제거는 병렬·직렬 대기 레인과 `pr_wait`·`done`에 적용하며,
-실행 중인 프로세스를 정지하지 않는다.
+조회가 `auto_position: true`를 제공하면 `/api/worker/queue/place`에
+`{ root_dir, bead_id, expected_revision, auto_position: true }`를 보낸다. 한
+번에 등록해야 하는 묶음은 `/api/worker/queue/place-bundle`에 같은 필드와
+`bead_id` 대신 승인 순서대로 쓴 `bead_ids` 배열을 보낸다. `lane`과 0부터 세는
+`index`를 지정할 수 있다. 위치만 자동으로 정한다. 기존 작성 승인 증빙, 공유 설계
+판본, 후속 요청과 출처 검사는 그대로 적용한다. HTTP에서 배치 전략을 변경할 수
+없다.
+
+서버는 저장 직전에 추천 자료가 없거나 선택 밖의 작업을 옮겨야 하면 병렬 끝, 지정
+레인이 있으면 그 끝을 쓴다. 선행 관계에 따라 최종 위치가 바뀔 수 있다. 성공
+응답은 `{ ok, applied, conflict, revision, positions }`이며 단건은 `lane`과 대기
+중인 경우 `index`도 제공한다. `positions`의 각 항목은
+`{ bead_id, state, lane, index?, attempt_id?, source, reason?, warnings? }`이다.
+`state`는 `waiting`, `running`, `pr_wait` 중 하나다. `source`는 추천
+`recommended`, 기본 배치 `fallback`, 직접 지정 `specified`, 기존 자리 재사용
+`reused`를 구분한다. `reason`은 기본 위치를 쓴 이유이며 `warnings`는 동시 실행
+가능성이나 코드 겹침, 판정 불가를 알린다. 거절은 `reason` 또는
+`admission_reason`으로 알린다. 응답이 유실되면 같은 저장소를 다시 조회한다.
+결과를 확인하기 전에는 요청을 재전송하지 않는다.
+
+이 필드가 없는 구형 서버에는 기존 형식으로 명시적 위치만 보낸다. 기존 배치의
+`lane`은 생략하면 `parallel`이며, `parallel` 또는 `s1`부터 `s5`까지 허용한다.
+선택한 직렬 레인이 실제 설정 범위를 벗어나면 거부한다. `index`는 선택적 정수이고
+생략하면 꼬리에 배치한다. 응답의 `lane`·`index`는 의존성 순서 보정 후 실제
+자리다. 제거는 병렬·직렬 대기 레인과 `pr_wait`·`done`에 적용하며, 실행 중인
+프로세스를 정지하지 않는다.
 
 | 상황                                       | HTTP 상태 | 응답                                                             |
 | ------------------------------------------ | --------- | ---------------------------------------------------------------- |

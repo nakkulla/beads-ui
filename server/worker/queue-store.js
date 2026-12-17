@@ -829,7 +829,7 @@
 /**
  * @typedef {'pending'|'consumed'|'changed'|'held'|'cancelled'} FollowupState
  * @typedef {{bead_id:string, source_id:string, digest:string, lane:string, index:number,
- * lane_length:number, submitted_revision:number, accepted_revision:number, accepted_at:number,
+ * lane_length:number, auto_selection?:{lane?:string,index?:number}, submitted_revision:number, accepted_revision:number, accepted_at:number,
  * premises:string, blockers:string[], prior_attempt_ids:string[], state:FollowupState, request_ref?:string, recovered_seat?:boolean, seat?:{lane:string,index:number}}} FollowupRequest
  */
 /**
@@ -1700,6 +1700,7 @@ import {
   effectiveProviderHolds,
   providerTargetScope
 } from './provider-holds.js';
+import { createActionHistory, targetKeys } from './queue-actions.js';
 import {
   RETRY_MAX,
   normalizeRetryState,
@@ -10037,6 +10038,19 @@ export function createQueueStore(options = {}) {
   const exports = new WeakMap();
   /** @type {Map<string, Map<number, string>>} */
   const placement_fingerprints = new Map();
+  const action_history = createActionHistory();
+
+  /** @param {string} workspace
+   * @param {number} revision
+   * @param {string[]} keys */
+  function actionRevisionMatches(workspace, revision, keys) {
+    const current = ensureLoaded(workspace);
+    return (
+      revision === current.revision ||
+      (revision < current.revision &&
+        action_history.matches(keyFor(workspace), revision, keys))
+    );
+  }
 
   /**
    * Remember only the latest 1024 revisions, including gaps on projection failure.
@@ -10046,6 +10060,7 @@ export function createQueueStore(options = {}) {
    */
   function rememberPlacementFingerprint(workspace, queue) {
     const key = keyFor(workspace);
+    action_history.observe(key, queue);
     /** @type {Map<number, string>} */
     const history = placement_fingerprints.get(key) || new Map();
     placement_fingerprints.set(key, history);
@@ -10969,13 +10984,15 @@ export function createQueueStore(options = {}) {
    * @param {number} expected_revision
    * @param {(next: Queue) => boolean} mutate - Returns false to reject.
    * @param {boolean} [placement] - Compare placement premises instead of exact revisions.
+   * @param {boolean} [reserve] - A profile clear reserves the next write even when the value is null.
    * @returns {QueueOpResult}
    */
   function applyMutation(
     workspace,
     expected_revision,
     mutate,
-    placement = false
+    placement = false,
+    reserve = false
   ) {
     const cur = ensureLoaded(workspace);
     if (
@@ -10989,7 +11006,7 @@ export function createQueueStore(options = {}) {
     if (!mutate(next)) {
       return { ok: false, conflict: false, queue: exportQueue(workspace, cur) };
     }
-    return persistMutation(workspace, cur, next);
+    return persistMutation(workspace, cur, next, undefined, reserve);
   }
 
   /**
@@ -11045,9 +11062,10 @@ export function createQueueStore(options = {}) {
    * @param {Queue} cur
    * @param {Queue} next
    * @param {DoneTransition} [done]
+   * @param {boolean} [reserve]
    * @returns {QueueOpResult}
    */
-  function persistMutation(workspace, cur, next, done) {
+  function persistMutation(workspace, cur, next, done, reserve = true) {
     // Replanning and bundled moves may recreate the seat. Only an already
     // linked record follows a move. A removed seat retires its link.
     for (const [id, record] of Object.entries(next.session_handoffs)) {
@@ -11081,12 +11099,16 @@ export function createQueueStore(options = {}) {
         implementation: { reason: 'source_missing' }
       });
     }
-    next.revision = cur.revision + 1;
     if (next.auto_advance === true) {
       delete next.auto_advance_restart_pending;
     }
     transferProcessedAttempts(workspace, next);
     pruneRequestOrigins(next);
+    // Even an unchanged setting can retire processed attempts on this pass.
+    if (!reserve && isDeepStrictEqual(cur, next)) {
+      return { ok: true, conflict: false, queue: exportQueue(workspace, cur) };
+    }
+    next.revision = cur.revision + 1;
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
     rememberPlacementFingerprint(workspace, next);
@@ -11581,6 +11603,7 @@ export function createQueueStore(options = {}) {
       });
     },
     placementRevisionMatches,
+    actionRevisionMatches,
     /**
      * Advance a preset apply past unrelated queue activity only. Other queue
      * callers still require their original revision.
@@ -11606,7 +11629,7 @@ export function createQueueStore(options = {}) {
 
     /**
      * @param {string} workspace
-     * @param {{bead_id:string,source_id:string,digest:string,lane:string,index?:number,expected_revision:number,blockers:string[],prior_attempt_ids:string[],blocks_edges:{blocker:string,blockee:string}[],request_ref?:string}} input
+     * @param {{bead_id:string,source_id:string,digest:string,lane:string,index?:number,expected_revision:number,submitted_revision?:number,auto_selection?:{lane?:string,index?:number},blockers:string[],prior_attempt_ids:string[],blocks_edges:{blocker:string,blockee:string}[],request_ref?:string}} input
      */
     acceptFollowup(workspace, input) {
       return applyPlacement(workspace, input.expected_revision, (q) => {
@@ -11626,6 +11649,9 @@ export function createQueueStore(options = {}) {
         const index = clampIndex(input.index ?? entries.length, entries.length);
         q.followup_requests[bead_id] = {
           bead_id,
+          ...(input.auto_selection
+            ? { auto_selection: input.auto_selection }
+            : {}),
           ...(validRequestRef(input.request_ref)
             ? { request_ref: input.request_ref }
             : {}),
@@ -11635,7 +11661,8 @@ export function createQueueStore(options = {}) {
           index,
           blockers,
           prior_attempt_ids: input.prior_attempt_ids,
-          submitted_revision: input.expected_revision,
+          submitted_revision:
+            input.submitted_revision ?? input.expected_revision,
           accepted_revision: q.revision + 1,
           accepted_at: now(),
           lane_length: entries.length,
@@ -12780,7 +12807,7 @@ export function createQueueStore(options = {}) {
      * count is REJECTED without a write.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, handoff?:string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
+     * @param {{ expected_revision: number, bead_id: string, handoff?:string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
@@ -12820,14 +12847,18 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const previous = waitingLaneEntries(next, lane);
-        if (previous === null) {
+        if (
+          previous === null ||
+          (input.auto_position &&
+            (activeBeadIds(next).has(bead_id) || handoffSeat(next, bead_id)))
+        ) {
           return false;
         }
         if (
           !applyPreviewStrategy(
             next,
             input.placement_strategy,
-            !!input.append_only
+            !!input.append_only || !!input.auto_position
           )
         ) {
           return false;
@@ -13502,7 +13533,7 @@ export function createQueueStore(options = {}) {
      * (the {@link rebindLineageLane} invariant: seat and occupancy agree).
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, shared_placement_id?:string }} input
+     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, shared_placement_id?:string }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     placeBundle(workspace, input) {
@@ -13510,8 +13541,9 @@ export function createQueueStore(options = {}) {
       /** @type {string|null} */
       let reason = null;
       const result = applyPlacement(workspace, expected_revision, (next) => {
-        const index = serialLaneIndex(lane);
-        if (index === null || index >= next.serial_lane_count) {
+        const parallel = lane === 'parallel' && !!input.auto_position;
+        const previous = waitingLaneEntries(next, lane);
+        if (!previous || (!parallel && serialLaneIndex(lane) === null)) {
           reason = 'lane_invalid';
           return false;
         }
@@ -13540,12 +13572,24 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const member_ids = [...binds, ...steps.map((step) => step.bead_id)];
-        const previous = next.serial_lanes[index].entries;
+        if (
+          input.auto_position &&
+          (binds.length ||
+            member_ids.some(
+              (id) =>
+                handoffSeat(next, id) ||
+                humanWaitBlocked(workspace, id) ||
+                next.session_handoffs[id]
+            ))
+        ) {
+          reason = 'member_changed';
+          return false;
+        }
         if (
           !applyPreviewStrategy(
             next,
             input.placement_strategy,
-            !!input.append_only
+            !!input.append_only || !!input.auto_position
           )
         ) {
           return false;
@@ -13654,7 +13698,6 @@ export function createQueueStore(options = {}) {
           }
         }
         const added_at = now();
-        const target = next.serial_lanes[index];
         const already_waiting = new Set(
           [
             ...next.queue,
@@ -13668,33 +13711,39 @@ export function createQueueStore(options = {}) {
             already_waiting.has(step.bead_id)
           );
           settleFollowup(next, step.bead_id, 'consumed');
-          target.entries.splice(
-            clampIndex(step.index, target.entries.length),
-            0,
-            {
-              ...makeQueueEntry(step.bead_id, added_at),
-              ...(input.shared_placement_id
-                ? { shared_placement_id: input.shared_placement_id }
-                : {})
-            }
+          const target = /** @type {QueueEntry[]} */ (
+            waitingLaneEntries(next, lane)
           );
-          rebindLineageLane(next, step.bead_id, lane_id);
+          target.splice(clampIndex(step.index, target.length), 0, {
+            ...makeQueueEntry(step.bead_id, added_at),
+            ...(input.shared_placement_id
+              ? { shared_placement_id: input.shared_placement_id }
+              : {})
+          });
+          rebindLineageLane(next, step.bead_id, parallel ? null : lane_id);
           if (input.authoring && !already_waiting.has(step.bead_id)) {
             next.authoring_placements[step.bead_id] = input.authoring;
           }
         }
         applyLaneBlocksOrder(next, lane, input.blocks_edges);
+        const target = /** @type {QueueEntry[]} */ (
+          waitingLaneEntries(next, lane)
+        );
         if (
-          expected &&
-          next.serial_lanes[index].entries.some(
-            (row, i) => row.bead_id !== expected[i]
-          )
+          input.auto_position &&
+          target
+            .filter((row) => member_ids.includes(row.bead_id))
+            .some((row, i) => row.bead_id !== member_ids[i])
         ) {
+          reason = 'selection_order_changed';
+          return false;
+        }
+        if (expected && target.some((row, i) => row.bead_id !== expected[i])) {
           reason = 'append_changed';
           return false;
         }
         if (bound_row !== null) {
-          target.entries.unshift(bound_row);
+          target.unshift(bound_row);
         }
         return true;
       });
@@ -15606,6 +15655,13 @@ export function createQueueStore(options = {}) {
             expected_revision <= current.followup_invalid_through[bead_id]))
           ? current.revision
           : expected_revision;
+      if (!actionRevisionMatches(workspace, revision, targetKeys(bead_id))) {
+        return {
+          ok: false,
+          conflict: true,
+          queue: exportQueue(workspace, current)
+        };
+      }
       const result = applyPlacement(workspace, revision, (next) => {
         if (hasActiveDiscardOperation(next, bead_id)) {
           return false;
@@ -17996,7 +18052,15 @@ export function createQueueStore(options = {}) {
     createDiscardOperation(workspace, input) {
       const { expected_revision, operation } = input;
       const current = ensureLoaded(workspace);
-      if (expected_revision !== current.revision) {
+      if (
+        expected_revision !== current.revision &&
+        (!operation?.attempt_id ||
+          !actionRevisionMatches(
+            workspace,
+            expected_revision,
+            targetKeys(operation.bead_id)
+          ))
+      ) {
         return {
           ok: false,
           conflict: true,
@@ -18038,7 +18102,7 @@ export function createQueueStore(options = {}) {
           queue: exportQueue(workspace, current)
         };
       }
-      const result = applyMutation(workspace, expected_revision, (next) => {
+      const result = applyMutation(workspace, current.revision, (next) => {
         if (Object.hasOwn(next.discard_operations, normalized.operation_id)) {
           return false;
         }
@@ -19033,7 +19097,21 @@ export function createQueueStore(options = {}) {
           duplicate: true
         };
       }
-      return applyMutation(workspace, input.expected_revision, (next) => {
+      if (
+        !actionRevisionMatches(
+          workspace,
+          input.expected_revision,
+          targetKeys(bead_id)
+        )
+      ) {
+        return {
+          ok: false,
+          conflict: true,
+          queue: exportQueue(workspace, current),
+          reason: 'direct_target_changed'
+        };
+      }
+      return applyMutation(workspace, current.revision, (next) => {
         const entry = next.merge_queue.find((item) => item.bead_id === bead_id);
         const intent = next.completion_intents[bead_id];
         const prior = next.direct_merges?.[bead_id];
@@ -19419,7 +19497,9 @@ export function createQueueStore(options = {}) {
             target[field] = null;
           }
           return true;
-        }
+        },
+        false,
+        true
       );
       return recordProfileWrite(workspace, result, fields);
     },
@@ -22910,7 +22990,7 @@ export function createQueueStore(options = {}) {
      * whether an item is active is the driver's judgment, made before this.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id?: string, all?: boolean, keep?: string|null }} input
+     * @param {{ expected_revision: number, bead_id?: string, all?: boolean, keep?: string|null, targets?:string[] }} input
      * @returns {QueueOpResult}
      */
     cancelMerge(workspace, input) {
@@ -22921,7 +23001,11 @@ export function createQueueStore(options = {}) {
         const doomed = all
           ? next.merge_queue
               .map((e) => e.bead_id)
-              .filter((id) => id !== (keep || null))
+              .filter(
+                (id) =>
+                  id !== (keep || null) &&
+                  (!input.targets || input.targets.includes(id))
+              )
           : [bead_id];
         const removed = next.merge_queue.filter((e) =>
           doomed.includes(e.bead_id)

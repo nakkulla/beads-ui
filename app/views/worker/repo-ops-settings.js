@@ -1486,7 +1486,7 @@ export function createRepoOpsSettings(options) {
           return;
         }
         adopt(res);
-        if (!res?.conflict || repo !== currentRepoId()) {
+        if (!res?.conflict || res.guarded || repo !== currentRepoId()) {
           if (!res?.queue || res.ok === false) {
             showToast(res?.reason || '자동 실행 설정 저장 미확인', 'error');
           }

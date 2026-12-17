@@ -332,7 +332,8 @@ export async function sendPlacement(input) {
  *
  * @typedef {{ id: string, lane: PlannedPlacement['lane'] }} RelocatedPlacement
  * @typedef {{ id: string, reason: string|null }} SkippedPlacement
- * @typedef {{ placed: string[], skipped?: SkippedPlacement[], relocated?: RelocatedPlacement[], stopped: null|{ id: string, cause: 'moved'|'contended'|'grow_refused'|'unsupported'|'error', result: PlacementSendResult } }} PlacementBatchResult
+ * @typedef {{bead_id:string,lane:string,index?:number,state?:'waiting'|'running'|'pr_wait',attempt_id?:string,source:'fallback'|'specified'|'recommended'|'reused',reason?:string,warnings?:Array<{code?:string,paths?:string[]}>}} Position
+ * @typedef {{ placed: string[], positions?: Position[], skipped?: SkippedPlacement[], relocated?: RelocatedPlacement[], stopped: null|{ id: string, cause: 'moved'|'contended'|'grow_refused'|'unsupported'|'error', result: PlacementSendResult } }} PlacementBatchResult
  */
 
 /**
@@ -346,6 +347,213 @@ export function isSinglePlacement(rows, id) {
     isLonePlace(rows[0]) &&
     rows[0].bundle_steps[0].id === id
   );
+}
+
+/** @param {any} queue
+ * @param {string} bead_id
+ * @returns {Position|null} */
+export function registeredPosition(queue, bead_id) {
+  const common = { bead_id, source: /** @type {const} */ ('reused') };
+  const running = Object.values(
+    /** @type {Record<string,any>} */ (queue.attempts || {})
+  ).find(
+    (attempt) => attempt.bead_id === bead_id && attempt.status === 'running'
+  );
+  if (running) {
+    return {
+      ...common,
+      state: 'running',
+      attempt_id: running.attempt_id,
+      lane: running.serial_lane_id || 'parallel'
+    };
+  }
+  const pr = (queue.pr_wait || []).find(
+    (/** @type {any} */ row) => row.bead_id === bead_id
+  );
+  if (pr) {
+    return {
+      ...common,
+      state: 'pr_wait',
+      lane: pr.serial_lane_id || 'parallel'
+    };
+  }
+  for (const lane of [
+    { id: 'parallel', entries: queue.queue || [] },
+    ...(queue.serial_lanes || [])
+  ]) {
+    const index = lane.entries.findIndex(
+      (/** @type {any} */ row) => row.bead_id === bead_id
+    );
+    if (index >= 0) {
+      return { ...common, state: 'waiting', lane: lane.id, index };
+    }
+  }
+  return null;
+}
+
+/**
+ * Keep the selection and revision of the original click for every independent
+ * request. Read an uncertain reply back once without resending the mutation.
+ *
+ * @param {Parameters<typeof sendPlacementBatch>[0]} input
+ * @returns {Promise<PlacementBatchResult>}
+ */
+async function registerSelection(input) {
+  const { transport, root_dir, adopt, shown, preview_plan: plan } = input;
+  const revision = plan?.revision ?? input.queue.revision;
+  /** @type {Position[]} */
+  const positions = [];
+  /** @type {string[]} */
+  const placed = [];
+  /** @type {SkippedPlacement[]} */
+  const skipped = [];
+  const selected = new Set(shown.map((row) => row.id));
+  const automatic = input.queue.auto_position === true;
+  const strategy =
+    plan?.placement_strategy !== plan?.saved_strategy
+      ? plan?.placement_strategy
+      : undefined;
+  let saved = false;
+  let queue = input.queue;
+  /** @param {PlacementBatchResult['stopped']} stopped */
+  const finish = (stopped) => ({
+    placed,
+    positions,
+    ...(skipped.length ? { skipped } : {}),
+    stopped
+  });
+  let confirmed_revision = revision;
+  /** @param {string} id */
+  const changed = (id) =>
+    finish({
+      id,
+      cause: /** @type {const} */ ('moved'),
+      result: { status: /** @type {const} */ ('moved'), placement: null, queue }
+    });
+  if (!automatic && plan && strategy) {
+    if (
+      queue.revision !== revision ||
+      placementStrategy(queue.placement_strategy) !== plan.saved_strategy
+    ) {
+      return changed(shown[0].id);
+    }
+    const ok = await sendPlacementStrategy(
+      transport,
+      root_dir,
+      plan,
+      (next) => {
+        queue = next;
+        adopt(next);
+      }
+    );
+    if (!ok || queue.revision !== revision + 1) {
+      return changed(shown[0].id);
+    }
+    confirmed_revision = queue.revision;
+  }
+  for (const row of shown) {
+    if (!selected.has(row.id)) {
+      continue;
+    }
+    const ids = row.bundle_steps
+      .filter((step) => step.kind === 'place' && selected.has(step.id))
+      .map((step) => step.id);
+    if (!ids.length || input.single_id !== undefined) {
+      ids.splice(0, ids.length, row.id);
+    }
+    for (const id of ids) {
+      selected.delete(id);
+    }
+    const single = ids.length === 1;
+    if (
+      !automatic &&
+      (queue.revision !== confirmed_revision ||
+        ids.some((id) => registeredPosition(queue, id)) ||
+        (strategy && queue.placement_strategy !== strategy))
+    ) {
+      return changed(row.id);
+    }
+    const payload = automatic
+      ? {
+          auto_position: true,
+          ...(single ? { bead_id: ids[0] } : { bead_ids: ids }),
+          ...(strategy && !saved ? { placement_strategy: strategy } : {}),
+          ...(root_dir ? { root_dir } : {}),
+          expected_revision: revision
+        }
+      : row.fallback
+        ? {
+            bead_id: row.id,
+            lane: 'parallel',
+            ...(root_dir ? { root_dir } : {}),
+            expected_revision: confirmed_revision
+          }
+        : single
+          ? placePayload(row, confirmed_revision, root_dir)
+          : bundlePayload(row, confirmed_revision, root_dir);
+    const type = single ? 'worker-queue-place' : 'worker-queue-place-bundle';
+    /** @type {any} */
+    let reply;
+    try {
+      reply = await transport(type, payload);
+    } catch (error) {
+      if (isUnknownType(error)) {
+        return finish({
+          id: row.id,
+          cause: 'unsupported',
+          result: { status: 'unsupported' }
+        });
+      }
+    }
+    if (reply?.queue) {
+      adopt(reply.queue);
+      queue = reply.queue;
+    }
+    if (reply?.conflict || reply?.applied === false) {
+      if (!automatic && reply.conflict) {
+        return changed(row.id);
+      }
+      const reason = reply.conflict
+        ? '대상이나 설정이 바뀌었습니다. 다시 선택하세요'
+        : refusalReason(reply);
+      skipped.push(...ids.map((id) => ({ id, reason })));
+      continue;
+    }
+    if (!reply?.applied) {
+      queue = await readPlacement(transport, root_dir, adopt);
+      if (!queue || !ids.every((id) => registeredPosition(queue, id))) {
+        return finish({
+          id: row.id,
+          cause: 'error',
+          result: {
+            status: 'error',
+            message: row.id + ' 등록 결과 미확인 · 다시 보내지 않았습니다'
+          }
+        });
+      }
+    }
+    saved ||= !!strategy && queue?.placement_strategy === strategy;
+    // On a legacy server only an adjacent revision proves our last write was
+    // the sole change. A later response must not renew the remaining clicks.
+    if (!automatic) {
+      confirmed_revision++;
+    }
+    for (const id of ids) {
+      const found = reply?.positions?.find(
+        (/** @type {Position} */ p) => p.bead_id === id
+      );
+      const actual = found || registeredPosition(queue, id);
+      if (actual) {
+        positions.push(
+          !automatic && row.fallback
+            ? { ...actual, source: 'fallback', reason: row.fallback }
+            : actual
+        );
+      }
+      placed.push(id);
+    }
+  }
+  return finish(null);
 }
 
 /**
@@ -398,6 +606,9 @@ export async function sendPlacementBatch(input) {
     };
   }
   const shown_plan = input.preview_plan;
+  if (queue?.auto_position === true || shown.some((row) => row.fallback)) {
+    return registerSelection(input);
+  }
   const strategy =
     shown_plan &&
     (isPlacementStrategy(queue?.placement_strategy) ||
@@ -597,6 +808,7 @@ export async function sendReplan(transport, root_dir, plan, adopt) {
     try {
       const reply = await transport('worker-queue-replan', {
         ...(root_dir ? { root_dir } : {}),
+        ...(plan.auto_position ? { auto_position: true } : {}),
         expected_revision: plan.revision,
         ...(plan.placement_strategy !== plan.saved_strategy
           ? { placement_strategy: plan.placement_strategy }
@@ -611,6 +823,15 @@ export async function sendReplan(transport, root_dir, plan, adopt) {
         adopt(reply.queue);
       }
       if (reply?.applied) {
+        if (plan.auto_position) {
+          return {
+            placed: Array.isArray(reply.positions)
+              ? reply.positions.map((/** @type {Position} */ p) => p.bead_id)
+              : placed,
+            positions: reply.positions,
+            stopped: null
+          };
+        }
         return { placed, stopped: null };
       }
     } catch (error) {

@@ -42,6 +42,10 @@ import {
 } from '../../data/closed-range.js';
 import { createListSelectors } from '../../data/list-selectors.js';
 import { prCounts } from '../../data/pr-counts.js';
+import {
+  queueActionTransport,
+  resumeSelection
+} from '../../data/queue-actions.js';
 import { formatAttemptTuple } from '../../utils/attempt-display.js';
 import { createChipPresetToggle } from '../../utils/chip-preset-binding.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
@@ -611,7 +615,7 @@ export function createWorkerView(mount_element, options = {}) {
     }
   }
   const {
-    transport,
+    transport: sendRequest,
     issueStores,
     queueStore,
     sessionLogStore,
@@ -626,6 +630,11 @@ export function createWorkerView(mount_element, options = {}) {
     onDoneRangeChange,
     onNewIssue
   } = options;
+  const transport = queueActionTransport(
+    sendRequest,
+    () => currentQueue(),
+    (message) => showToast(message, 'error', 3200)
+  );
   // 후보 순서는 정렬 체인과 그 뒤의 의존 인접화 패스가 정한다 (UI-d13v §6,
   // UI-q1y7 §2) — 수동 rank 채널은 Board 탭과 함께 사라졌다 (UI-p7s2 §7.2).
   const selectors = issueStores
@@ -1219,15 +1228,17 @@ export function createWorkerView(mount_element, options = {}) {
         kind: resume_kind,
         tuple: attempt ? formatAttemptTuple(attempt) : ''
       },
-      transport: (payload) =>
-        /** @type {any} */ (
-          send('worker-attempt-resume', {
-            attempt_id,
-            expected_revision: currentRevision(),
-            ...base_payload,
-            ...payload
-          })
-        ),
+      transport: resumeSelection(
+        (payload) =>
+          /** @type {any} */ (
+            send('worker-attempt-resume', {
+              attempt_id,
+              expected_revision: currentRevision(),
+              ...base_payload,
+              ...payload
+            })
+          )
+      ),
       adopt
     });
   }
@@ -1252,7 +1263,7 @@ export function createWorkerView(mount_element, options = {}) {
       await send(type, { ...payload, expected_revision: currentRevision() })
     );
     adopt(res);
-    if (res && res.conflict && retry_conflict) {
+    if (res && res.conflict && retry_conflict && !res.guarded) {
       res = /** @type {any} */ (
         await send(type, {
           ...payload,
@@ -1306,7 +1317,8 @@ export function createWorkerView(mount_element, options = {}) {
       // unhandled rejection: the click died with NO feedback and no server-side
       // trace, which reads exactly like a dead button.
       showToast(
-        '머지 클릭이 서버에 전달되지 않았습니다(연결 문제) — 연결 복구 후 다시 눌러주세요',
+        bead_id +
+          ' · 머지 접수 결과 미확인. 연결 복구 후 현재 요청을 확인하세요.',
         'error',
         3200
       );
@@ -1322,7 +1334,8 @@ export function createWorkerView(mount_element, options = {}) {
       // The click's snapshot went stale even after the transport's retry: say
       // so instead of swallowing it, or the button reads as dead.
       showToast(
-        '큐가 바뀌어 머지 클릭이 적용되지 않았습니다 — 다시 눌러주세요',
+        bead_id +
+          ' · PR 또는 머지 요청이 바뀌었습니다. 최신 커밋을 확인하세요.',
         'error',
         2400
       );
@@ -1729,7 +1742,7 @@ export function createWorkerView(mount_element, options = {}) {
       })
     );
     adopt(res);
-    if (res && res.conflict) {
+    if (res && res.conflict && !res.guarded) {
       res = /** @type {any} */ (
         await transport('worker-discard', {
           bead_id,
@@ -1783,7 +1796,7 @@ export function createWorkerView(mount_element, options = {}) {
       })
     );
     adopt(res);
-    if (res && res.conflict) {
+    if (res && res.conflict && !res.guarded) {
       res = /** @type {any} */ (
         await transport('worker-discard-abandon', {
           bead_id,
@@ -1838,7 +1851,7 @@ export function createWorkerView(mount_element, options = {}) {
         );
       res = await send();
       adopt(res);
-      if (res && res.conflict) {
+      if (res && res.conflict && !res.guarded) {
         res = /** @type {any} */ (
           await transport(type, {
             bead_id,
@@ -1890,7 +1903,7 @@ export function createWorkerView(mount_element, options = {}) {
       expected_revision: currentRevision()
     });
     adopt(res);
-    if (res && res.conflict) {
+    if (res && res.conflict && !res.guarded) {
       await transport('worker-automation-toggle', {
         on,
         expected_revision: currentRevision()
@@ -1935,7 +1948,7 @@ export function createWorkerView(mount_element, options = {}) {
       expected_revision: currentRevision()
     });
     adopt(res);
-    if (res && res.conflict) {
+    if (res && res.conflict && !res.guarded) {
       await transport('worker-queue-set-slots', {
         slots: value,
         expected_revision: currentRevision()
@@ -1975,7 +1988,7 @@ export function createWorkerView(mount_element, options = {}) {
     });
     let res = await transport('worker-queue-set-serial-lane-count', payload());
     adopt(res);
-    if (res && res.conflict) {
+    if (res && res.conflict && !res.guarded) {
       res = await transport('worker-queue-set-serial-lane-count', payload());
       adopt(res);
     }

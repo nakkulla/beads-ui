@@ -665,6 +665,29 @@ test('rejects a mixed bundle carrying the REST shared request', async () => {
   expect(store.snapshot(WS).revision).toBe(before.revision);
 });
 
+test('rechecks automatic placement after judgments disappear', async () => {
+  const store = conflictQueue('append');
+  const before = store.snapshot(WS);
+  const socket = /** @type {any} */ ({ send: vi.fn() });
+  setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+  __setPlacementServiceForTest(null);
+
+  await handleWorkerQueuePlace(socket, {
+    id: 'auto',
+    type: 'worker-queue-place',
+    payload: {
+      bead_id: 'A',
+      auto_position: true,
+      expected_revision: before.revision
+    }
+  });
+
+  expect(
+    JSON.parse(socket.send.mock.calls[0][0]).payload.positions
+  ).toMatchObject([{ source: 'fallback', bead_id: 'A', lane: 'parallel' }]);
+  expect(store.snapshot(WS).serial_lanes).toEqual(before.serial_lanes);
+});
+
 test('marks only the single bead selected in the UI', async () => {
   const store = conflictQueue('append');
   const socket = /** @type {any} */ ({ send: vi.fn() });
@@ -727,6 +750,107 @@ test.each([
     );
   }
 );
+
+test.each([
+  {
+    chosen: ['S'],
+    display_order: ['S'],
+    layout: { parallel: [], s1: ['S'], s2: [] }
+  },
+  { layout: { parallel: ['A'], s1: [], s2: [] } },
+  { layout: { parallel: ['A', 'A'], s1: ['S'], s2: [] } },
+  { layout: { parallel: ['A'], s1: ['S'], s2: [], s3: [] } },
+  {
+    chosen: ['unknown'],
+    display_order: ['unknown'],
+    layout: { parallel: ['unknown'], s1: ['S'], s2: [] }
+  },
+  { pins: { S: { lane: 'parallel', index: 0 } } }
+])(
+  'rejects a forged automatic replan %j without changing a waiting seat',
+  async (override) => {
+    const store = conflictQueue('append');
+    const before = store.snapshot(WS);
+    const socket = /** @type {any} */ ({ send: vi.fn() });
+    setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+    __setPlacementServiceForTest(null);
+
+    await handleWorkerQueueReplan(socket, {
+      id: 'invalid',
+      type: 'worker-queue-replan',
+      payload: {
+        expected_revision: before.revision,
+        auto_position: true,
+        chosen: ['A'],
+        unchecked: [],
+        display_order: ['A'],
+        layout: { parallel: ['A'], s1: ['S'], s2: [] },
+        pins: {},
+        ...override
+      }
+    });
+
+    expect(JSON.parse(socket.send.mock.calls[0][0]).payload.applied).toBe(
+      false
+    );
+    expect(store.snapshot(WS)).toEqual(before);
+  }
+);
+
+test('reports actual fallback seats after replan judgments disappear and orders direct prerequisites', async () => {
+  const store = conflictQueue('append');
+  const before = store.snapshot(WS);
+  const socket = /** @type {any} */ ({ send: vi.fn() });
+  setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+  __setPlacementServiceForTest(null);
+  vi.mocked(workerAttach.checkWorkerQueueAdmission).mockImplementation(
+    async (_root, id) => ({
+      ok: true,
+      issue: {
+        ...issueRow(id),
+        dependencies: id === 'A' ? [{ dependency_type: 'blocks', id: 'B' }] : []
+      }
+    })
+  );
+
+  await handleWorkerQueueReplan(socket, {
+    id: 'changed',
+    type: 'worker-queue-replan',
+    payload: {
+      expected_revision: before.revision,
+      auto_position: true,
+      chosen: ['A', 'B'],
+      unchecked: [],
+      display_order: ['A', 'B'],
+      layout: { parallel: [], s1: ['S'], s2: ['A', 'B'] },
+      pins: {}
+    }
+  });
+
+  expect(store.snapshot(WS).queue.map((row) => row.bead_id)).toEqual([
+    'B',
+    'A'
+  ]);
+  expect(JSON.parse(socket.send.mock.calls[0][0]).payload).toMatchObject({
+    applied: true,
+    positions: [
+      {
+        bead_id: 'A',
+        source: 'fallback',
+        lane: 'parallel',
+        index: 1,
+        reason: 'placement_service_missing'
+      },
+      {
+        bead_id: 'B',
+        source: 'fallback',
+        lane: 'parallel',
+        index: 0,
+        reason: 'placement_service_missing'
+      }
+    ]
+  });
+});
 
 test('applies a warned replan as one queue revision', async () => {
   const store = conflictQueue('replan');

@@ -9,6 +9,7 @@ import {
 import {
   computePlacement,
   isLonePlace,
+  registrationPlan,
   serialLaneNumber
 } from '../../app/utils/placement/compute.js';
 import { requestWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
@@ -21,6 +22,43 @@ import { decorateQueue, laneMemberIds } from '../ws/worker-handlers.js';
 import { getWorkerRuntime } from './runtime.js';
 
 const DEMAND_MS = 120_000;
+
+/**
+ * Read only available material. No demand, scan, async refresh or retry
+ * separates this choice from the synchronous write.
+ *
+ * @param {string} workspace
+ * @param {import('./queue-store.js').Queue} snapshot
+ * @param {string[]} chosen
+ * @param {import('../placement/wire.js').PlacementStrategy} [strategy]
+ */
+export function automaticPlan(workspace, snapshot, chosen, strategy) {
+  const selection = {
+    chosen,
+    display_order: chosen,
+    placement_strategy: strategy
+  };
+  try {
+    const queue = /** @type {any} */ (decorateQueue(workspace, snapshot, true));
+    return registrationPlan({
+      ...selection,
+      queue,
+      relations: queue.placement_relations,
+      priority: Object.fromEntries(
+        getWorkerRuntime()
+          .runnableCache.runnablePeek(workspace)
+          .filter((row) => typeof row.priority === 'number')
+          .map((row) => [row.bead_id, Number(row.priority)])
+      )
+    });
+  } catch (err) {
+    log('placement material unavailable in %s: %o', workspace, err);
+    return registrationPlan(
+      { ...selection, queue: snapshot, relations: {} },
+      'recommend_failed'
+    );
+  }
+}
 
 /**
  * @param {() => void} onExpire
