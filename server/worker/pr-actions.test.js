@@ -9278,6 +9278,22 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     expect(restored.snapshot(WS).pr_wait[0].cleanup_cursor).toBeNull();
   });
 
+  test('marks the re-read before a skipped verification merge as the final check', async () => {
+    const { options } = await queuedFailedCandidate();
+    const activity = createActivityStore({ now: () => 1000 });
+    const begin = vi.spyOn(activity, 'beginStage');
+    const env = makeActions({ ...options, activity });
+
+    await env.actions.merge(BEAD);
+
+    expect(begin.mock.calls.map((c) => [c[2], c[3] ?? null])).toEqual(
+      expect.arrayContaining([
+        ['execution_receipt', 'final'],
+        ['review_receipt', 'final']
+      ])
+    );
+  });
+
   test.each(['moved_head', 'moved_pr', 'conflict', 'review', 'unconfirmed'])(
     'keeps the other merge gates closed for %s after the skip click',
     async (reason) => {

@@ -617,9 +617,10 @@ export function createPrActions(deps) {
    * @param {string} bead_id
    * @param {string} stage
    * @param {() => Promise<T>} run
+   * @param {'final'|null} [context]
    */
-  async function duringStage(bead_id, stage, run) {
-    const finish = activity?.beginStage(workspace, bead_id, stage);
+  async function duringStage(bead_id, stage, run, context = null) {
+    const finish = activity?.beginStage(workspace, bead_id, stage, context);
     if (finish) {
       notifyChanged(workspace);
     }
@@ -1238,9 +1239,15 @@ export function createPrActions(deps) {
    * @param {string} bead_id
    * @param {string} head_sha
    * @param {import('./merge-gate.js').AncestryProbe} [probe]
+   * @param {'final'|null} [context] - `final` marks the re-read just before merge.
    * @returns {Promise<{ review_receipt_state: import('./merge-gate.js').CurrentState, receipt_state: import('./merge-gate.js').ReceiptGateState, authority_unreadable: boolean, fetch_failure_class: GithubFailureClass|null }>}
    */
-  async function readGateAuthority(bead_id, head_sha, probe = probeAncestry) {
+  async function readGateAuthority(
+    bead_id,
+    head_sha,
+    probe = probeAncestry,
+    context = null
+  ) {
     /** @type {GithubFailureClass|null} */
     let fetch_failure_class = null;
     /** @type {import('./merge-gate.js').AncestryProbe} */
@@ -1292,8 +1299,11 @@ export function createPrActions(deps) {
         fetch_failure_class
       };
     }
-    const receipt_state = await duringStage(bead_id, 'execution_receipt', () =>
-      receiptGateStateOf(metadata, bead_id, head_sha, tracked)
+    const receipt_state = await duringStage(
+      bead_id,
+      'execution_receipt',
+      () => receiptGateStateOf(metadata, bead_id, head_sha, tracked),
+      context
     );
     const review_receipt_state = await duringStage(
       bead_id,
@@ -1305,7 +1315,8 @@ export function createPrActions(deps) {
           tracked,
           workspace,
           deps.resolveShared
-        )
+        ),
+      context
     );
     return {
       authority_unreadable: false,
@@ -4986,7 +4997,12 @@ export function createPrActions(deps) {
             remote: target.remote
           })
         : probeAncestry;
-      const current = await readGateAuthority(bead_id, head_sha, probe);
+      const current = await readGateAuthority(
+        bead_id,
+        head_sha,
+        probe,
+        'final'
+      );
       if (
         current.authority_unreadable ||
         current.review_receipt_state !== 'current'

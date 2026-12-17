@@ -49,6 +49,7 @@ import {
   cleanupStalledReason,
   cleanupStepLabel
 } from './merge-steps.js';
+import { mergeTrackView } from './merge-track.js';
 import {
   isMergeSha,
   isPrWaitCleanupActive,
@@ -724,7 +725,7 @@ export function receiptBadgeCodes(summary) {
  * facts remain in its tooltip instead of stacking another badge (UI-vkk8 §3).
  *
  * @param {Record<string, any>} input
- * @returns {{ label: string, title: string, detail: string, live: boolean, alert: boolean }|null}
+ * @returns {{ label: string, title: string, detail: string, live: boolean, alert: boolean, track: boolean }|null}
  */
 export function prStatusBadge(input) {
   const merged = input.merged || input.gate?.tier === 'merged';
@@ -741,7 +742,7 @@ export function prStatusBadge(input) {
       : '';
   /**
    * @param {string} label
-   * @param {{ title?: string, detail?: string, live?: boolean, alert?: boolean }} [options]
+   * @param {{ title?: string, detail?: string, live?: boolean, alert?: boolean, track?: boolean }} [options]
    */
   const badge = (label, options = {}) => {
     const details = [options.title || '', failure_title].filter(Boolean);
@@ -750,7 +751,8 @@ export function prStatusBadge(input) {
       title: details.join('\n'),
       detail: options.detail ?? (options.title || ''),
       live: options.live === true,
-      alert: options.alert === true
+      alert: options.alert === true,
+      track: options.track === true
     };
   };
 
@@ -1129,7 +1131,11 @@ export function prStatusBadge(input) {
         title: `머지 대기 #${input.queue_position} · 다시 머지하면 진행합니다`
       });
     }
-    return badge(`머지 대기 #${input.queue_position}`, { detail: check_label });
+    // The six-step track (UI-c1qz) replaces the bare check sentence here.
+    return badge(`머지 대기 #${input.queue_position}`, {
+      detail: check_label,
+      track: true
+    });
   }
   if (input.gate?.enabled === true) {
     return badge('머지할 수 있음', { detail: check_label });
@@ -1196,7 +1202,7 @@ const PR_STAGE_LABELS = {
  * post-merge cleanup failure for this bead, if any (§6).
  * @param {import('../../utils/token-usage.js').UsageRecord|import('../../utils/token-usage.js').UsageProjection|null} [usage] - Token usage of the
  * bead's last attempt (UI-raqh §1).
- * @param {{ activity: 'checking'|'verifying'|null, merge_progress: { step: string }|null, stage?: string, verification?: Record<string, any>, queueing?: 'merge'|'cleanup'|null }|null} [active]
+ * @param {{ activity: 'checking'|'verifying'|null, merge_progress: { step: string }|null, stage?: string, stage_context?: 'final', verification?: Record<string, any>, queueing?: 'merge'|'cleanup'|null }|null} [active]
  * What the server is doing to this bead right now (UI-raqh §3/§4). `queueing`
  * is the client's own click-to-reply window instead: the request is in flight
  * and the server has not answered, so nothing is merging yet and the row must
@@ -1680,6 +1686,13 @@ function prWaitRow(
     activity: conflict_badge ? null : (active && active.activity) || null,
     stage: active?.stage || null
   });
+  const merge_track = status_badge?.track
+    ? mergeTrackView({
+        gate,
+        stage: active?.stage || null,
+        stage_context: active?.stage_context || null
+      })
+    : null;
   const rendered_status_badge =
     status_badge?.live === true && status_badge.title
       ? html`<span title=${status_badge.title}>${status_badge.label}</span>`
@@ -1693,7 +1706,8 @@ function prWaitRow(
     deployment_retry,
     reason:
       deployment_retry?.disabled_reason ||
-      (cleanup_stopped ? '' : status_badge?.detail || ''),
+      (cleanup_stopped || merge_track ? '' : status_badge?.detail || ''),
+    ...(merge_track ? { merge_track } : {}),
     cleanup_stopped,
     draggable: false,
     done: true,

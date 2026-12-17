@@ -323,6 +323,17 @@ describe('worker console styles', () => {
     expect(headRule).toContain('min-width: 0');
   });
 
+  test('wraps the merge track summary on a narrow card instead of overflowing (UI-c1qz)', () => {
+    const rule = CSS.match(
+      /\.worker-merge-track > summary\.worker-merge-track__summary\s*{([^}]*)}/
+    );
+
+    const declarations = rule?.[1] || '';
+
+    expect(declarations).toContain('white-space: normal');
+    expect(declarations).toContain('overflow-wrap: anywhere');
+  });
+
   test('wraps wait summaries within every card header instead of ellipsizing (UI-l48z §4.5)', () => {
     const summaryRule = CSS.match(
       /:is\(([^)]*)\)\s*:is\(\.wait-verdict,\s*\.external-wait-summary\)\s*>\s*summary\s*{([^}]*)}/

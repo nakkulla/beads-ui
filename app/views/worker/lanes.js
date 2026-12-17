@@ -67,6 +67,7 @@ import {
   mergeLiveProgressTemplate
 } from './merge-live-progress.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
+import { mergeTrackTemplate } from './merge-track.js';
 import { placementTitle } from './placement.js';
 import { planDefaultLane } from './plan-place.js';
 import {
@@ -2523,6 +2524,8 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {import('./log-path.js').LogViewMaterial} [log_view] - 로그 팝업
  * 재료 (UI-i8cy §5.5). 공유 PR 대기 투영이 싣고, 없으면 경로 + 복사로 선다.
  * @property {string[]} [badges] - Gate / base-state badges (worker-phase2 §5).
+ * @property {import('./merge-track.js').MergeTrackView} [merge_track] - 머지
+ * 대기 카드의 여섯 단계 (UI-c1qz). 슬롯 3의 확인 문구 대신 선다.
  * @property {string|null} [live_badge] - Which of {@link MiniItem.badges}
  * reports live server activity rather than a settled state (UI-raqh §3); it is
  * drawn neutral with a breathing dot instead of the alert colour.
@@ -5083,7 +5086,7 @@ export function miniRow(item, options = {}) {
           </div>
           ${reason_el
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
-            : ''}
+            : ''}${item.merge_track ? mergeTrackTemplate(item.merge_track) : ''}
           <div class="worker-mini__body">${title_el}</div>
           ${cpuWaitProgress(item.cpu_wait)}${resourceProgress(
             item.resource

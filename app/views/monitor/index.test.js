@@ -7318,8 +7318,13 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
 
       expect(prBadge(mount)).toBe('머지 대기 #1');
       expect(
-        el(mount, '#monitor-pr_wait .worker-mini__reason')?.textContent
-      ).toBe(stage ? '충돌 여부 확인 중' : undefined);
+        (
+          el(mount, '#monitor-pr_wait .worker-merge-track summary')
+            ?.textContent || ''
+        )
+          .replace(/\s+/g, ' ')
+          .includes('1/6 충돌 확인 · 진행 중')
+      ).toBe(stage !== null);
       expect(
         el(mount, '#monitor-pr_wait .worker-mini__merge-cancel')?.hasAttribute(
           'disabled'

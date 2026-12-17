@@ -6503,6 +6503,51 @@ summary.repo-ops-log-viewer__attempt-head {
   color: var(--accent-danger);
 }
 
+/* 머지 전 여섯 단계 (UI-c1qz): 접힌 줄은 점과 현재 단계, 열면 단계 목록. */
+.worker-merge-track {
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-small);
+}
+
+.worker-merge-track > summary.worker-merge-track__summary {
+  gap: var(--sp-6);
+  max-width: 100%;
+  font-size: var(--fs-small);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.worker-merge-track__pips {
+  display: inline-flex;
+  gap: var(--sp-2);
+  color: var(--text-dim);
+}
+
+.worker-merge-track__pip--done {
+  color: var(--accent-success);
+}
+
+.worker-merge-track__pip--running,
+.worker-merge-track__pip--held {
+  color: var(--accent-warn);
+}
+
+.worker-merge-track__pip--failed {
+  color: var(--accent-danger);
+}
+
+.worker-merge-track__steps {
+  margin: var(--sp-2) 0 0;
+  padding-left: var(--sp-20);
+  overflow-wrap: anywhere;
+}
+
+.worker-merge-track__step[aria-current='step'] {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
 /* PR-wait row surface (worker-phase2 §4/§5): the PR is a LINK, never a button
    — the only action-class button in this lane will be [머지] (Phase 5), and
    putting view and act side by side at the same weight invites misclicks. */

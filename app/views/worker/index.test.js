@@ -12703,9 +12703,11 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
           (b) => b.textContent
         )
       ).toContain('머지 대기 #1');
-      expect(row.querySelector('.worker-mini__reason')?.textContent).toBe(
-        stage ? '충돌 여부 확인 중' : undefined
-      );
+      expect(
+        (row.querySelector('.worker-merge-track summary')?.textContent || '')
+          .replace(/\s+/g, ' ')
+          .includes('1/6 충돌 확인 · 진행 중')
+      ).toBe(stage !== null);
       const cancel = /** @type {HTMLButtonElement} */ (
         row.querySelector('.worker-mini__merge-cancel')
       );

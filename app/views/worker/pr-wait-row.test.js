@@ -1085,7 +1085,13 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
         ...queued,
         pr_activity: { 'A-1': { stage } }
       });
-      return [badgeText(row), row.reason, row.cancel_enabled];
+      const now = row.merge_track?.steps[row.merge_track.current];
+      return [
+        badgeText(row),
+        row.reason,
+        `${now?.label} · ${now?.state}`,
+        row.cancel_enabled
+      ];
     });
     const [blocked] = rowsOf({
       ...queued,
@@ -1094,17 +1100,40 @@ describe('shared PR 대기 projection — 머지 재료 (UI-f2sy §4)', () => {
     });
 
     expect(checks).toEqual([
-      ['머지 대기 #1', '충돌 여부 확인 중', true],
-      ['머지 대기 #1', '', true],
-      ['머지 대기 #1', '충돌 여부 확인 중', true],
-      ['머지 대기 #1', '리뷰 기록 확인 중', true],
-      ['머지 대기 #1', '실행 기록 확인 중', true],
-      ['머지 대기 #1', '머지 직전 변경 확인 중', true]
+      ['머지 대기 #1', '', '충돌 확인 · running', true],
+      ['머지 대기 #1', '', '실행 기록 · pending', true],
+      ['머지 대기 #1', '', '충돌 확인 · running', true],
+      ['머지 대기 #1', '', '리뷰 기록 · running', true],
+      ['머지 대기 #1', '', '실행 기록 · running', true],
+      ['머지 대기 #1', '', '최종 확인 · running', true]
     ]);
     expect([badgeText(blocked), blocked.alert]).toEqual([
       '충돌 해결 필요',
       true
     ]);
+  });
+
+  test('places the record re-read before merge on the final step', () => {
+    const [row] = rowsOf({
+      ...queued,
+      pr_activity: {
+        'A-1': { stage: 'review_receipt', stage_context: 'final' }
+      }
+    });
+
+    const now = row.merge_track?.steps[row.merge_track.current];
+
+    expect([row.merge_track?.current, now?.state]).toEqual([4, 'running']);
+  });
+
+  test('draws no six-step track on a row that is not queued', () => {
+    const [row] = rowsOf({
+      ...queued,
+      merge_queue: [],
+      pr_activity: { 'A-1': { stage: 'review_receipt' } }
+    });
+
+    expect(row.merge_track).toBeUndefined();
   });
 
   test('offers [취소] instead of [머지] on a queued row', () => {

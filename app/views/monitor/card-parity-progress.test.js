@@ -10,6 +10,7 @@ import {
   __setWorkerAccountCatalogForTest,
   cardsByBead,
   drawBothTabs,
+  getWorkerRuntime,
   monitorTransport,
   rawQueue,
   teardown,
@@ -67,6 +68,34 @@ test.each(['claude', 'codex', 'agy'])(
 );
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
+  test('draws the same six-step merge track on a queued PR in both tabs', async () => {
+    getWorkerRuntime().activityStore.beginStage(
+      WS,
+      'W-1',
+      'review_receipt',
+      'final'
+    );
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      merge_queue: [
+        {
+          bead_id: 'W-1',
+          authority: { source: 'manual', target_base: 'main' }
+        }
+      ]
+    });
+
+    const tracks = [worker, monitor].map((mount) =>
+      cardsByBead(mount)
+        .get('W-1')
+        ?.querySelector('.worker-merge-track')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim()
+    );
+
+    expect(tracks[0]).toBe(tracks[1]);
+    expect(tracks[0]).toContain('5/6 최종 확인 · 진행 중');
+  });
+
   test.each(['ended-attempt', 'older-attempt'])(
     'binds early PR log completion to the displayed attempt (%s)',
     async (id) => {

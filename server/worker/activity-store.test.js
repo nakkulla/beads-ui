@@ -11,6 +11,26 @@ describe('worker/activity-store — poller activity', () => {
 
     expect(store.get('/ws', 'UI-1')?.stage).toBe('candidate_recheck');
   });
+
+  test('carries the final check context of the current stage', () => {
+    const store = createActivityStore();
+
+    store.beginStage('/ws', 'UI-1', 'review_receipt', 'final');
+
+    expect(store.get('/ws', 'UI-1')).toMatchObject({
+      stage: 'review_receipt',
+      stage_context: 'final'
+    });
+  });
+
+  test('omits the check context of a first-pass stage', () => {
+    const store = createActivityStore();
+
+    store.beginStage('/ws', 'UI-1', 'review_receipt');
+
+    expect(store.get('/ws', 'UI-1')).not.toHaveProperty('stage_context');
+  });
+
   test('reports no activity for a bead nothing touched', () => {
     const store = createActivityStore();
 

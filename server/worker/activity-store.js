@@ -30,13 +30,23 @@ import path from 'node:path';
 /**
  * One bead's activity as it goes on the wire.
  *
- * @typedef {{ activity: 'checking'|'verifying'|null, merge_progress: MergeProgress|null, stage?: string }} ActivityEntry
+ * `stage_context` is `final` when the stage re-reads a record the first pass
+ * already checked, right before the merge request (UI-c1qz). It is display
+ * only — no merge decision reads it.
+ *
+ * @typedef {{ activity: 'checking'|'verifying'|null, merge_progress: MergeProgress|null, stage?: string, stage_context?: 'final' }} ActivityEntry
+ */
+
+/**
+ * One open stage and the pass it belongs to.
+ *
+ * @typedef {{ stage: string, context: 'final'|null }} StageRecord
  */
 
 /**
  * The mutable per-bead record behind {@link ActivityEntry}.
  *
- * @typedef {{ checking: number, verifying: number, merge_progress: MergeProgress|null, stages: Map<symbol, string> }} ActivityRecord
+ * @typedef {{ checking: number, verifying: number, merge_progress: MergeProgress|null, stages: Map<symbol, StageRecord> }} ActivityRecord
  */
 
 /**
@@ -116,7 +126,7 @@ export function createActivityStore(options = {}) {
    * @returns {ActivityEntry}
    */
   function project(record) {
-    const stage = Array.from(record.stages.values()).at(-1);
+    const current = Array.from(record.stages.values()).at(-1);
     return {
       activity:
         record.verifying > 0
@@ -127,7 +137,8 @@ export function createActivityStore(options = {}) {
       merge_progress: record.merge_progress
         ? { ...record.merge_progress }
         : null,
-      ...(stage ? { stage } : {})
+      ...(current ? { stage: current.stage } : {}),
+      ...(current?.context ? { stage_context: current.context } : {})
     };
   }
 
@@ -175,11 +186,12 @@ export function createActivityStore(options = {}) {
      * @param {string} workspace
      * @param {string} bead_id
      * @param {string} stage
+     * @param {'final'|null} [context] - `final` for the pre-merge re-check.
      */
-    beginStage(workspace, bead_id, stage) {
+    beginStage(workspace, bead_id, stage, context = null) {
       const record = recordFor(workspace, bead_id);
       const owner = Symbol(stage);
-      record.stages.set(owner, stage);
+      record.stages.set(owner, { stage, context });
       return () => {
         const current = laneFor(workspace).get(bead_id);
         if (current?.stages.delete(owner)) {
