@@ -547,7 +547,7 @@ describe('sendPlacementBatch', () => {
     });
   });
 
-  test('stops an automatic single apply whose recomputed place needs a partner move', async () => {
+  test('validates a single preview without a saved strategy and stops before a retry would move a partner', async () => {
     const shown_row = placed('C-1', { before: null, index: 0 });
     const with_move = placed('C-1', {
       bundle_steps: [
@@ -567,16 +567,20 @@ describe('sendPlacementBatch', () => {
       shown: [shown_row],
       queue: { revision: 3, places: { 'C-1': shown_row } },
       recompute: planFromQueue,
-      policy: 'automatic',
+      single_id: 'C-1',
       adopt: () => {},
       snapshot: () => ({})
     });
 
     expect(transport).toHaveBeenCalledOnce();
+    expect(transport.mock.calls[0][1].append_preview).toEqual({
+      chosen: ['C-1'],
+      display_order: []
+    });
     expect(result.stopped).toMatchObject({ id: 'C-1', cause: 'moved' });
   });
 
-  test('sends an automatic apply whose shown place already moves a partner', async () => {
+  test('sends a full plan whose shown place already moves a partner', async () => {
     const lone = placed('C-1', { before: null, index: 0 });
     const with_move = placed('C-1', {
       bundle_steps: [
@@ -594,7 +598,6 @@ describe('sendPlacementBatch', () => {
       shown: [with_move],
       queue: { revision: 3, places: { 'C-1': with_move } },
       recompute: planFromQueue,
-      policy: 'automatic',
       adopt: () => {},
       snapshot: () => ({})
     });

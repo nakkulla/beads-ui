@@ -614,6 +614,48 @@ test('marks only the single bead selected in the UI', async () => {
   });
 });
 
+test.each([
+  { lane: 's2', automatic: false, applied: true },
+  { lane: 's1', automatic: false, applied: false },
+  { lane: 's2', automatic: true, applied: false }
+])(
+  'rechecks a single conflict seat in $lane (automatic=$automatic) without moving incumbents',
+  async ({ lane, automatic, applied }) => {
+    const store = conflictQueue('append');
+    const before = store.snapshot(WS);
+    const socket = /** @type {any} */ ({ send: vi.fn() });
+    setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+
+    await handleWorkerQueuePlace(socket, {
+      id: 'warned-single',
+      type: 'worker-queue-place',
+      payload: {
+        expected_revision: before.revision,
+        bead_id: 'A',
+        lane,
+        index: 0,
+        append_preview: {
+          chosen: ['A'],
+          display_order: ['A', 'B'],
+          placement_strategy: 'aggressive',
+          ...(automatic ? { policy: 'automatic' } : {})
+        }
+      }
+    });
+
+    const after = store.snapshot(WS);
+    expect(JSON.parse(socket.send.mock.calls[0][0]).payload.applied).toBe(
+      applied
+    );
+    expect(after.revision).toBe(before.revision + Number(applied));
+    expect(after.pr_wait).toEqual(before.pr_wait);
+    expect(after.serial_lanes[0]).toEqual(before.serial_lanes[0]);
+    expect(after.serial_lanes[1].entries.map((entry) => entry.bead_id)).toEqual(
+      applied ? ['A'] : []
+    );
+  }
+);
+
 test('applies a warned replan as one queue revision', async () => {
   const store = conflictQueue('replan');
   const before = store.snapshot(WS);

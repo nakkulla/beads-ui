@@ -973,7 +973,13 @@ describe('[적용]', () => {
     expect(transport.mock.calls).toEqual([
       [
         'worker-queue-place',
-        { bead_id: 'RD-1', lane: 's2', index: 2, expected_revision: 5 }
+        {
+          bead_id: 'RD-1',
+          lane: 's2',
+          index: 2,
+          expected_revision: 5,
+          append_preview: { chosen: ['RD-1'], display_order: ['RD-1', 'RD-3'] }
+        }
       ]
     ]);
   });
@@ -998,8 +1004,20 @@ describe('[적용]', () => {
     await flush();
 
     expect(transport.mock.calls.map((call) => call[1])).toEqual([
-      { bead_id: 'RD-1', lane: 's2', index: 2, expected_revision: 5 },
-      { bead_id: 'RD-1', lane: 's2', index: 2, expected_revision: 8 }
+      {
+        bead_id: 'RD-1',
+        lane: 's2',
+        index: 2,
+        expected_revision: 5,
+        append_preview: { chosen: ['RD-1'], display_order: ['RD-1', 'RD-3'] }
+      },
+      {
+        bead_id: 'RD-1',
+        lane: 's2',
+        index: 2,
+        expected_revision: 8,
+        append_preview: { chosen: ['RD-1'], display_order: ['RD-1', 'RD-3'] }
+      }
     ]);
   });
 
@@ -2117,21 +2135,59 @@ describe('new serial lane (UI-lsr4 §3.3)', () => {
       ],
       [
         'worker-queue-place',
-        { bead_id: 'RD-1', lane: 's3', index: 0, expected_revision: 6 }
+        {
+          bead_id: 'RD-1',
+          lane: 's3',
+          index: 0,
+          expected_revision: 6,
+          append_preview: { chosen: ['RD-1'], display_order: ['RD-1', 'RD-3'] }
+        }
       ]
     ]);
   });
 });
 
-test('explains why a single recommendation cannot append beside its waiting partner', () => {
-  const { mount } = mountView(vi.fn(), partnerQueue());
+test('offers a warned single seat and retries only that candidate beside a parallel occupant', async () => {
+  const queue = {
+    ...partnerQueue(),
+    queue: [],
+    pr_wait: [{ bead_id: 'P-1', added_at: 1 }],
+    placement_strategy: 'aggressive'
+  };
+  const transport = vi
+    .fn()
+    .mockResolvedValueOnce({ conflict: true, queue: { ...queue, revision: 6 } })
+    .mockResolvedValueOnce({ applied: true, queue: { ...queue, revision: 7 } });
+  const { mount } = mountView(transport, queue);
 
   click(recommendButton(mount, 'RD-3'));
 
-  expect(mount.querySelector('.worker-recommend')?.textContent).toContain(
-    'P-1'
+  expect(transport).not.toHaveBeenCalled();
+  expect(mount.querySelector('.worker-recommend__pos')?.textContent).toContain(
+    '직렬 1'
   );
-  expect(mount.querySelector('.worker-recommend__apply')).toBeNull();
+  expect(mount.querySelector('.worker-recommend__warn')?.textContent).toContain(
+    'P-1(병렬)과 동시에 돌 수 있음'
+  );
+  click(mount.querySelector('.worker-recommend__apply'));
+  await flush();
+
+  expect(transport.mock.calls).toEqual(
+    [5, 6].map((expected_revision) => [
+      'worker-queue-place',
+      {
+        bead_id: 'RD-3',
+        lane: 's1',
+        index: 0,
+        expected_revision,
+        append_preview: {
+          chosen: ['RD-3'],
+          display_order: ['RD-1', 'RD-3'],
+          placement_strategy: 'aggressive'
+        }
+      }
+    ])
+  );
 });
 
 describe('dotted card chips (UI-05qw)', () => {

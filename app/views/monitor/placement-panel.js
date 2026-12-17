@@ -24,11 +24,7 @@ import {
   isPlacementStrategy,
   projectStatus
 } from '../../../server/placement/wire.js';
-import {
-  isSinglePlacement,
-  sendPlacementBatch,
-  sendReplan
-} from '../../utils/placement/apply.js';
+import { sendPlacementBatch, sendReplan } from '../../utils/placement/apply.js';
 import {
   formatClockLocal,
   formatTimestampLocal
@@ -36,6 +32,7 @@ import {
 import { createPlacementRefresh } from '../worker/placement-refresh.js';
 import {
   PLACEMENT_LABELS,
+  canApplySingle,
   candidatePlacementStatus,
   createStrategyControls,
   fullPlacementPlan,
@@ -246,7 +243,7 @@ export function createMonitorPlacementPanel(options) {
     ) {
       return null;
     }
-    return placementRecompute(orderOf(root_dir), 'automatic')(queue, [id]);
+    return placementRecompute(orderOf(root_dir))(queue, [id]);
   }
 
   /**
@@ -368,11 +365,7 @@ export function createMonitorPlacementPanel(options) {
                 shown,
                 queue: options.queueOf(root_dir),
                 preview_plan: plan,
-                recompute: placementRecompute(
-                  order,
-                  undefined,
-                  plan.placement_strategy
-                ),
+                recompute: placementRecompute(order, plan.placement_strategy),
                 validate_preview: true,
                 adopt: (queue) => adoptQueue(root_dir, queue),
                 snapshot: () => options.queueOf(root_dir)
@@ -422,14 +415,6 @@ export function createMonitorPlacementPanel(options) {
     requestRender();
   }
 
-  /**
-   * @param {PlacementPlan} plan
-   * @param {string} id
-   */
-  function canApplySingle(plan, id) {
-    return !plan.blocked && isSinglePlacement(plan.order, id);
-  }
-
   async function applySingle() {
     if (!transport || !single || applying || strategy.saving) {
       return;
@@ -441,7 +426,6 @@ export function createMonitorPlacementPanel(options) {
     }
     const recompute = placementRecompute(
       orderOf(root_dir),
-      'automatic',
       plan.placement_strategy
     );
     applying = { at: 1, total: 1 };
@@ -453,7 +437,6 @@ export function createMonitorPlacementPanel(options) {
         single_id: id,
         shown: plan.order,
         preview_plan: plan,
-        policy: 'automatic',
         queue: options.queueOf(root_dir),
         recompute: (queue, chosen) => {
           // A newer pipeline push can overtake a conflict or lane-growth reply.
@@ -832,8 +815,7 @@ export function createMonitorPlacementPanel(options) {
         id,
         plan,
         busy: !!applying || strategy.saving,
-        notice,
-        restricted: !canApplySingle(plan, id)
+        notice
       });
     },
     /**

@@ -167,7 +167,7 @@ export function placementSendNotice(result) {
 
 /**
  * Whether a recomputed place may still go out: it exists, and a lone-only send
- * (the automatic single recommendation) still places just that candidate.
+ * still places just that candidate.
  *
  * @param {PlannedPlacement} placement - The place sent before.
  * @param {PlannedPlacement|null} next
@@ -183,7 +183,7 @@ function sendable(placement, next, lone_only) {
 }
 
 /**
- * @typedef {{chosen: string[], display_order: string[],placement_strategy?:PlacementStrategy,policy?:'automatic'}} AppendPreview
+ * @typedef {{chosen: string[], display_order: string[], placement_strategy?: PlacementStrategy}} AppendPreview
  */
 
 /**
@@ -192,7 +192,7 @@ function sendable(placement, next, lone_only) {
  * bundle with its revision; stop when nothing sendable is left on that
  * snapshot, when `stale` says its premise changed, or when a sixth conflict
  * arrives — the lane growth and the place share that one conflict budget. A
- * lone-only send (the automatic single recommendation) also stops when the
+ * lone-only send also stops when the
  * recomputed bundle would move another issue. A lone candidate goes as
  * `worker-queue-place`, any other bundle as one `worker-queue-place-bundle`
  * (UI-blx2 §3.3). A bundle beyond `configured_lane_count` first grows the
@@ -360,9 +360,8 @@ export function isSinglePlacement(rows, id) {
  * @param {() => any} input.snapshot - The latest snapshot, read when a reply
  * carries no queue.
  * @param {boolean} [input.validate_preview]
- * @param {string} [input.single_id] - Restrict the whole send to this one candidate.
+ * @param {string} [input.single_id] - Validate the preview and send only this candidate.
  * @param {PlacementPlan} [input.preview_plan]
- * @param {'automatic'} [input.policy]
  * @returns {Promise<PlacementBatchResult>}
  */
 export async function sendPlacementBatch(input) {
@@ -372,21 +371,12 @@ export async function sendPlacementBatch(input) {
   /** @type {RelocatedPlacement[]} */
   const relocated = [];
   let queue = input.queue;
-  // A single recommendation shown as a lone place never turns into a bundle
-  // that moves another issue; one shown with its moves goes out as shown.
-  const lone_only =
-    input.single_id !== undefined ||
-    (input.policy === 'automatic' &&
-      shown.length === 1 &&
-      isSinglePlacement(shown, shown[0].id));
-  if (
-    input.single_id !== undefined &&
-    !isSinglePlacement(shown, input.single_id)
-  ) {
+  const { single_id } = input;
+  if (single_id !== undefined && !isSinglePlacement(shown, single_id)) {
     return {
       placed,
       stopped: {
-        id: input.single_id,
+        id: single_id,
         cause: 'moved',
         result: { status: 'moved', placement: null, queue }
       }
@@ -431,13 +421,11 @@ export async function sendPlacementBatch(input) {
    * @returns {AppendPreview|undefined}
    */
   const previewOf = (plan, chosen) =>
-    input.validate_preview || strategy
+    single_id !== undefined || input.validate_preview || strategy
       ? {
           chosen: plan.selected || chosen,
           display_order: plan.display_order || [],
-          ...(strategy
-            ? { placement_strategy: strategy, policy: input.policy }
-            : {})
+          ...(strategy ? { placement_strategy: strategy } : {})
         }
       : undefined;
   /**
@@ -449,23 +437,22 @@ export async function sendPlacementBatch(input) {
    * @param {string[]} chosen - The candidates still to place.
    * @returns {PlannedPlacement|null}
    */
-  const head = (plan, chosen) =>
-    plan.blocked
-      ? null
-      : lone_only
-        ? plan.by_id[shown[0].id] || null
-        : plan.order.find((row) => chosen.includes(row.id)) || null;
+  const head = (plan, chosen) => {
+    if (plan.blocked) {
+      return null;
+    }
+    if (single_id !== undefined) {
+      return isSinglePlacement(plan.order, single_id) ? plan.order[0] : null;
+    }
+    return plan.order.find((row) => chosen.includes(row.id)) || null;
+  };
   /** @type {string[]} */
   let remaining = shown.map((item) => item.id);
   while (remaining.length > 0) {
     const chosen = remaining;
     const now_plan = recompute(queue, chosen);
     const now = head(now_plan, chosen);
-    if (
-      !now ||
-      (lone_only && !isSinglePlacement([now], now.id)) ||
-      strategyChanged(queue)
-    ) {
+    if (!now || strategyChanged(queue)) {
       return outcome({
         id: now ? now.id : remaining[0],
         cause: 'moved',
@@ -480,7 +467,7 @@ export async function sendPlacementBatch(input) {
       revision: typeof queue?.revision === 'number' ? queue.revision : 0,
       configured_lane_count: now_plan.configured_lane_count,
       lane_count: now_plan.lane_count,
-      lone_only,
+      lone_only: single_id !== undefined,
       stale: strategyChanged,
       pick: (plan) => head(plan, chosen),
       preview: (plan) => previewOf(plan, chosen),

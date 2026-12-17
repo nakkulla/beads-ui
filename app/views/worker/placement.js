@@ -33,6 +33,7 @@ import {
 import { resolveSpecEvidence } from '../../../server/spec-id.js';
 import { WORKFLOW_ROUTES } from '../../../server/worker/routes.js';
 import {
+  isSinglePlacement,
   placementSendNotice,
   sendPlacementBatch,
   sendPlacementStrategy,
@@ -798,18 +799,16 @@ export function placementOrderOf(candidates) {
  * `recompute` input of `sendPlacementBatch`.
  *
  * @param {PlacementOrder} order
- * @param {'automatic'} [policy]
  * @param {PlacementStrategy} [strategy]
  * @returns {(queue: any, chosen: string[]) => PlacementPlan}
  */
-export function placementRecompute(order, policy, strategy) {
+export function placementRecompute(order, strategy) {
   return (queue, chosen) => {
     const selected = strategy || placementStrategy(queue?.placement_strategy);
     const statuses = projectStatuses(queue?.placement_status, selected);
     return computePlacement({
       queue,
       placement_strategy: selected,
-      policy,
       relations: queue?.placement_relations,
       display_order: order.display_order,
       priority: order.priority,
@@ -1641,8 +1640,16 @@ export function planTargetsLane(plan, lane) {
  */
 
 /**
+ * @param {PlacementPlan} plan
+ * @param {string} id
+ */
+export function canApplySingle(plan, id) {
+  return !plan.blocked && isSinglePlacement(plan.order, id);
+}
+
+/**
  * @param {PlacementStatus|undefined} status
- * @param {{id: string, plan: PlacementPlan, busy: boolean, notice: string|null, strategy?: import('lit-html').TemplateResult, restricted?: boolean}} [preview]
+ * @param {{id: string, plan: PlacementPlan, busy: boolean, notice: string|null, strategy?: import('lit-html').TemplateResult}} [preview]
  * @returns {RecommendSlot|null}
  */
 export function recommendSlot(status, preview) {
@@ -1653,7 +1660,8 @@ export function recommendSlot(status, preview) {
   if (!preview) {
     return { ...state, open: false, box: '' };
   }
-  const { id, plan, busy, notice, strategy, restricted } = preview;
+  const { id, plan, busy, notice, strategy } = preview;
+  const restricted = !canApplySingle(plan, id);
   const placement = plan.by_id[id];
   const box =
     placement && !restricted
@@ -1751,11 +1759,10 @@ export function createPlacementPreview(options) {
    * @returns {PlacementPlan}
    */
   function planOn(queue, chosen) {
-    return placementRecompute(
-      orderNow(),
-      'automatic',
-      strategy.selected(rootDir(), queue)
-    )(queue, chosen);
+    return placementRecompute(orderNow(), strategy.selected(rootDir(), queue))(
+      queue,
+      chosen
+    );
   }
 
   /**
@@ -1803,7 +1810,7 @@ export function createPlacementPreview(options) {
       return fullPlacementPreview(fullPlanOn(getQueue()));
     }
     const plan = openPlan();
-    return plan
+    return plan && open_id && canApplySingle(plan, open_id)
       ? {
           ...plan,
           order: plan.order.filter(
@@ -1814,8 +1821,7 @@ export function createPlacementPreview(options) {
   }
 
   /**
-   * `[적용]`: the candidate's bundle through the same send and stop rules as
-   * `[전체 적용]` (UI-blx2 §3.7).
+   * Apply just the previewed candidate, including after a queue conflict.
    *
    * @param {string} id
    */
@@ -1823,13 +1829,8 @@ export function createPlacementPreview(options) {
     const queue = getQueue();
     // The order the shown place was computed with recomputes every reply.
     const plan = displayed || planOn(queue, [id]);
-    const recompute = placementRecompute(
-      orderNow(),
-      'automatic',
-      plan.placement_strategy
-    );
-    const placement = plan.by_id[id];
-    if (!transport || !placement || busy || strategy.saving) {
+    const recompute = placementRecompute(orderNow(), plan.placement_strategy);
+    if (!transport || !canApplySingle(plan, id) || busy || strategy.saving) {
       return;
     }
     busy = true;
@@ -1839,9 +1840,9 @@ export function createPlacementPreview(options) {
     const result = await sendPlacementBatch({
       transport,
       root_dir,
-      shown: [placement],
+      shown: plan.order,
       preview_plan: plan,
-      policy: 'automatic',
+      single_id: id,
       queue,
       recompute,
       adopt: (next) => adopt(next, root_dir),
@@ -1903,11 +1904,7 @@ export function createPlacementPreview(options) {
             shown,
             queue,
             preview_plan: plan,
-            recompute: placementRecompute(
-              order,
-              undefined,
-              plan.placement_strategy
-            ),
+            recompute: placementRecompute(order, plan.placement_strategy),
             validate_preview: true,
             adopt: (next) => adopt(next, root_dir),
             snapshot: getQueue

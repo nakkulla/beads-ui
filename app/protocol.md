@@ -1143,9 +1143,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   include
   `append_preview: { chosen, display_order, placement_strategy?, policy? }`. The
   server checks the proposed steps again using this strategy before committing
-  it with the placement. A single recommendation uses `policy: 'automatic'`.
-  Omitting the strategy preserves the saved value. A stale proposal returns the
-  latest queue for another preview.
+  it with the placement. Worker and Monitor single recommendations use the same
+  append preview as a batch, with only the selected ID in `chosen` and no
+  `policy`. The preview can warn about concurrent work. Only explicit
+  confirmation sends `worker-queue-place`, and recalculation cannot move or bind
+  another issue. The server still accepts `policy: 'automatic'` for a legacy
+  single request. The automatic recommendation API keeps its stricter conflict
+  exclusions. Omitting the strategy preserves the saved value. A stale proposal
+  returns the latest queue for another preview.
 - `worker-queue-replan` accepts
   `{ root_dir?, expected_revision, chosen, unchecked, display_order, pins, layout, placement_strategy? }`.
   The store replaces one repository's waiting lanes at the exact preview

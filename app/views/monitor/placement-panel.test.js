@@ -250,11 +250,15 @@ test('switches read-only previews by repository even for identical IDs', () => {
   expect(send).not.toHaveBeenCalled();
 });
 
-test('applies only the clicked repository once and leaves the next preview intact', async () => {
+test('applies a warned seat only in the clicked repository and leaves the next preview intact', async () => {
   const { mount, send } = setup(
     [
       repo('A', 'repo-a', WS_A),
-      repo('A', 'repo-b', WS_B, { placement_strategy: 'conservative' })
+      repo('A', 'repo-b', WS_B, {
+        placement_strategy: 'conservative',
+        pr_wait: [{ bead_id: 'A-R', added_at: 1 }],
+        placement_relations: Object.fromEntries([rel('A-1', 'A-R', 'conflict')])
+      })
     ],
     async () => ({
       applied: true,
@@ -263,6 +267,13 @@ test('applies only the clicked repository once and leaves the next preview intac
   );
   click(mount, recommend(WS_B));
 
+  expect(send).not.toHaveBeenCalled();
+  expect(text(mount.querySelector('.worker-recommend__pos'))).toContain(
+    '직렬 1'
+  );
+  expect(text(mount.querySelector('.worker-recommend__warn'))).toContain(
+    'A-R(병렬)과 동시에 돌 수 있음'
+  );
   click(mount, '.worker-recommend__apply');
   click(mount, '.worker-recommend__apply');
   click(mount, recommend(WS_A));
@@ -275,13 +286,12 @@ test('applies only the clicked repository once and leaves the next preview intac
         root_dir: WS_B,
         bead_id: 'A-1',
         expected_revision: 5,
-        lane: 'parallel',
-        index: 1,
+        lane: 's1',
+        index: 0,
         append_preview: {
           chosen: ['A-1'],
           display_order: ['A-1'],
-          placement_strategy: 'conservative',
-          policy: 'automatic'
+          placement_strategy: 'conservative'
         }
       }
     ]
@@ -291,7 +301,7 @@ test('applies only the clicked repository once and leaves the next preview intac
   ).not.toBeNull();
 });
 
-test('stops a conflict retry when a newer push already requires a partner move', async () => {
+test('stops a stale retry and offers a warned seat from the newer push', async () => {
   const workspaces = [repo('A', 'repo-a', WS_A)];
   const { mount, send } = setup(workspaces, async () => {
     workspaces[0] = repo('A', 'repo-a', WS_A, {
@@ -306,9 +316,11 @@ test('stops a conflict retry when a newer push already requires a partner move',
   await flush();
 
   expect(send).toHaveBeenCalledTimes(1);
-  expect(text(mount.querySelector('.worker-recommend'))).toContain('A-P');
-  expect(mount.querySelector('.worker-recommend__apply')).toBeNull();
-  expect(mount.querySelector('.worker-card--preview')).toBeNull();
+  expect(text(mount.querySelector('.worker-recommend__warn'))).toContain('A-P');
+  expect(
+    mount.querySelector('.worker-recommend__apply:enabled')
+  ).not.toBeNull();
+  expect(mount.querySelector('[data-preview-id="A-1"]')).not.toBeNull();
 });
 
 test('keeps just one preview open when switching plans and closing the card', () => {
