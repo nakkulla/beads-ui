@@ -13,6 +13,7 @@ const ORIGINAL = 'UI-1';
 const FIX = 'UI-2';
 const PR = 'https://github.com/example/project/pull/1';
 const SHA = 'a'.repeat(40);
+const DIRECT = /** @type {const} */ ({ source: 'ui_placement' });
 const START = {
   bead_id: ORIGINAL,
   attempt_id: 'run-1',
@@ -92,6 +93,11 @@ function fixture() {
 
 test('delivers a repair, resumed verification and final delivery once across page boundaries', async () => {
   const { feed, store, notify, start, succeed } = fixture();
+  store.place(ROOT, {
+    bead_id: ORIGINAL,
+    expected_revision: 0,
+    request_origin: DIRECT
+  });
   start(ORIGINAL, 'run-1');
   feed.timeline.append({
     ...START,
@@ -156,8 +162,243 @@ test('delivers a repair, resumed verification and final delivery once across pag
   expect(events[3].refs.related_bead_id).toBe(ORIGINAL);
   expect(events[4].parent_attempt_id).toBe('run-1');
   expect(events[6].refs.pr_url).toBe(PR);
+  expect(events.filter((event) => event.final_notice)).toEqual([events[9]]);
+  for (const event of events) {
+    expect(event.request_origin).toEqual(
+      event.bead_id === ORIGINAL ? { ...DIRECT, at: 101 } : null
+    );
+  }
+  expect(
+    createQueueStore()
+      .snapshot(ROOT)
+      .done.find((row) => row.bead_id === ORIGINAL)?.request_origin
+  ).toEqual({ ...DIRECT, at: 101 });
   expect(second.has_more).toBe(false);
 });
+
+test('keeps direct evidence off earlier events including late recovery', () => {
+  const { feed, store, start } = fixture();
+  start(ORIGINAL, 'run-1');
+  store.place(ROOT, {
+    bead_id: ORIGINAL,
+    expected_revision: store.snapshot(ROOT).revision,
+    request_origin: DIRECT
+  });
+  createBeadTimeline(options).append({
+    ...START,
+    kind: 'attempt_failed',
+    seq: 'late',
+    at: 90
+  });
+  start(ORIGINAL, 'run-2', 'run-1');
+  store.moveToDone(ROOT, {
+    bead_id: ORIGINAL,
+    attempt_id: 'run-2',
+    patch: { status: 'done', done_kind: 'refuted' }
+  });
+  feed.reconcile();
+
+  const events = createHistoryFeed(options).read().events;
+
+  expect(events.filter((e) => e.attempt_id === 'run-1')).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        kind: 'dispatched',
+        request_origin: null,
+        final_notice: false
+      }),
+      expect.objectContaining({
+        kind: 'attempt_failed',
+        request_origin: null,
+        final_notice: false
+      })
+    ])
+  );
+  expect(events.filter((e) => e.final_notice)).toMatchObject([
+    {
+      kind: 'no_change',
+      reason: 'refuted',
+      request_origin: { source: 'ui_placement' }
+    }
+  ]);
+});
+
+test('reserves final notice through verification, deployment, parking and session exit', () => {
+  const { feed, store, start } = fixture();
+  store.place(ROOT, {
+    bead_id: ORIGINAL,
+    expected_revision: 0,
+    request_origin: DIRECT
+  });
+  start(ORIGINAL, 'run-1');
+  const attempt_id = 'run-1';
+  feed.timeline.append({
+    ...START,
+    kind: 'session_ended',
+    seq: 'exit',
+    summary: '완료'
+  });
+  feed.timeline.append({ ...START, kind: 'attempt_retry', seq: 'retry' });
+  store.updateAttempt(ROOT, { attempt_id, patch: { status: 'parked' } });
+  store.updateAttempt(ROOT, {
+    attempt_id,
+    patch: {
+      status: 'waiting',
+      cause: 'condition_wait',
+      quickfix_landing: {
+        cursor: 'repo_operations',
+        head_sha: SHA,
+        reason: null,
+        deploy_wait: {
+          repo: ROOT,
+          bead_id: ORIGINAL,
+          attempt_id,
+          target_base: 'main',
+          merged_sha: SHA,
+          operation_id: 'deploy-op',
+          state: 'queued',
+          started_at: null
+        }
+      }
+    }
+  });
+
+  const { events } = feed.read();
+
+  expect(events.map((e) => e.kind)).toEqual(
+    expect.arrayContaining([
+      'session_ended',
+      'attempt_retry',
+      'awaiting_user',
+      'waiting',
+      'deploy_wait'
+    ])
+  );
+  expect(events.some((e) => e.kind === 'completed')).toBe(false);
+  expect(
+    events.every(
+      (e) =>
+        e.final_notice === false && e.request_origin?.source === 'ui_placement'
+    )
+  ).toBe(true);
+});
+
+test.each([true, false])(
+  'summarizes merged cleanup with direct evidence %s',
+  (direct) => {
+    const { store, start } = fixture();
+    const bead_id = ORIGINAL;
+    store.place(ROOT, {
+      bead_id,
+      expected_revision: 0,
+      request_origin: direct ? DIRECT : undefined
+    });
+    start(bead_id, 'run-1');
+    store.moveToPrWait(ROOT, {
+      bead_id,
+      attempt_id: 'run-1',
+      patch: { status: 'done', finished_at: 115 }
+    });
+    store.setCleanupCursor(ROOT, {
+      bead_id,
+      cursor: 'base_containment',
+      merge_sha: SHA
+    });
+    store.recordCleanupFailure(ROOT, {
+      bead_id,
+      step: 'base_containment',
+      reason: 'stopped'
+    });
+
+    store.settleMergedPrWait(ROOT, { bead_id, merge_sha: SHA });
+    const restarted = createQueueStore();
+    const origin = direct ? { ...DIRECT, at: 101 } : null;
+
+    expect(restarted.snapshot(ROOT).done[0].request_origin).toEqual(origin);
+    restarted.pruneDoneBefore(ROOT, { before: 1000 });
+    expect(restarted.snapshot(ROOT).request_origins).toEqual({});
+    expect(createHistoryFeed(options).read().events.at(-1)).toMatchObject({
+      kind: 'settled',
+      reason: 'merged_without_cleanup',
+      request_origin: origin,
+      final_notice: direct
+    });
+  }
+);
+
+test.each(['stopped', 'discarded'])(
+  'distinguishes a retained %s attempt from a final lane exit',
+  (status) => {
+    const { store, start } = fixture();
+    const bead_id = ORIGINAL;
+    store.place(ROOT, {
+      bead_id,
+      lane: 's1',
+      expected_revision: 0,
+      request_origin: DIRECT
+    });
+    for (const attempt_id of ['first', 'second']) {
+      start(bead_id, attempt_id);
+      store.discardAttempt(ROOT, {
+        bead_id,
+        attempt_id,
+        preserve_waiting: attempt_id === 'first',
+        patch: { status, cause: null, finished_at: 150 }
+      });
+    }
+
+    const kind = status === 'stopped' ? 'cancelled' : 'discarded';
+    const events = createHistoryFeed(options)
+      .read()
+      .events.filter((e) => e.kind === kind);
+
+    expect(events).toMatchObject([
+      {
+        attempt_id: 'first',
+        request_origin: { ...DIRECT, at: 101 },
+        final_notice: false
+      },
+      {
+        attempt_id: 'second',
+        request_origin: { ...DIRECT, at: 101 },
+        final_notice: true
+      }
+    ]);
+    expect(store.snapshot(ROOT).request_origins).toEqual({});
+  }
+);
+
+test.each([true, false])(
+  'keeps the discard summary after removing a seat with direct evidence %s',
+  (direct) => {
+    const { store } = fixture();
+    const bead_id = ORIGINAL;
+    const operation_id = 'discard-1';
+    store.place(ROOT, {
+      bead_id,
+      expected_revision: 0,
+      request_origin: direct ? DIRECT : undefined
+    });
+    store.createDiscardOperation(ROOT, {
+      expected_revision: 1,
+      operation: { bead_id, operation_id, source_snapshot: {} }
+    });
+
+    store.completeDiscardOperation(ROOT, {
+      operation_id,
+      expected_phase: 'requested'
+    });
+
+    expect(createHistoryFeed(options).read().events).toMatchObject([
+      {
+        kind: 'discarded',
+        final_notice: direct,
+        request_origin: direct ? { ...DIRECT, at: 101 } : null
+      }
+    ]);
+    expect(store.snapshot(ROOT).request_origins).toEqual({});
+  }
+);
 
 test('distinguishes a repeated failure and new ending from replay of the same transition', () => {
   const { feed, store, start } = fixture();
@@ -194,6 +435,7 @@ test('distinguishes a repeated failure and new ending from replay of the same tr
     ['next', 'no_delta']
   ]);
   expect(events.some((e) => e.kind === 'completed')).toBe(false);
+  expect(events.every((e) => e.final_notice === false)).toBe(true);
 });
 
 test('identifies a repository-only operation by its own id', () => {

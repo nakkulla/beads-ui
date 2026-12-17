@@ -467,10 +467,15 @@ test.each([true, false])(
   async (accepted) => {
     const store = getWorkerRuntime().queueStore;
     verifyAuthoringPlacement.mockResolvedValueOnce(accepted);
+    __setUnattachedAdmissionCheckForTest(async () => ({
+      ok: true,
+      issue: { metadata: { impl_entry: 'user@' + 'a'.repeat(40) } }
+    }));
 
     const result = await postPlace({
       root_dir: workspace,
       bead_id: 'UI-target',
+      request_ref: 'directive:1',
       expected_revision: store.snapshot(workspace).revision,
       authoring_verification: AUTHORING_PROOF
     });
@@ -482,6 +487,7 @@ test.each([true, false])(
     );
     __resetWorkerRuntimeForTest();
     const queue = getWorkerRuntime().queueStore.snapshot(workspace);
+    expect(queue.request_origins).toEqual({});
     expect(queue.authoring_placements).toEqual(
       accepted ? { 'UI-target': AUTHORING_PROOF } : {}
     );
@@ -1341,6 +1347,68 @@ test('rejects a place without a bead_id', async () => {
   expect(body).toEqual({ ok: false, error: 'bad_request' });
 });
 
+test.each([null, 123, '', '_bad', 'private/path', 'a'.repeat(129)])(
+  'rejects malformed request evidence %j before placement',
+  async (request_ref) => {
+    const result = await postPlace({
+      root_dir: workspace,
+      bead_id: 'UI-a',
+      expected_revision: 0,
+      request_ref
+    });
+
+    expect(result).toEqual({
+      status: 400,
+      body: { ok: false, error: 'bad_request' }
+    });
+    expect(getWorkerRuntime().queueStore.snapshot(workspace).revision).toBe(0);
+  }
+);
+
+test.each([
+  {
+    request_ref: 'directive:1.a-b_c',
+    impl_entry: 'user@' + 'a'.repeat(40),
+    source: 'hermes_directive'
+  },
+  {
+    request_ref: undefined,
+    impl_entry: 'user@' + 'a'.repeat(40),
+    source: 'entry_choice'
+  },
+  { request_ref: undefined, impl_entry: 'user@short', source: null }
+])(
+  'retains only confirmed HTTP placement evidence ($source)',
+  async ({ request_ref, impl_entry, source }) => {
+    __setUnattachedAdmissionCheckForTest(async (_root, id) => ({
+      ok: true,
+      issue: { id, metadata: { impl_entry } }
+    }));
+
+    const result = await postPlace({
+      root_dir: workspace,
+      bead_id: 'UI-a',
+      expected_revision: 0,
+      request_ref,
+      request_origin: { source: 'ui_placement', at: 1 }
+    });
+
+    expect(result.body.applied).toBe(true);
+    const queue = getWorkerRuntime().queueStore.snapshot(workspace);
+    expect(queue.request_origins).toEqual(
+      source
+        ? {
+            'UI-a': {
+              source,
+              at: queue.queue[0].added_at,
+              ...(request_ref ? { ref: request_ref } : {})
+            }
+          }
+        : {}
+    );
+  }
+);
+
 test('places a bead and reports the seat it landed in', async () => {
   const { status, body } = await postPlace({
     root_dir: workspace,
@@ -1938,13 +2006,19 @@ test.each(['UI-failed', 'repo-op:UI-failed'])(
   'places a repair for %s',
   async (row) => {
     const store = openResolve(workspace, { bead_id: row });
-    allowResolveTarget();
+    allowResolveTarget({
+      route: 'quick_fix',
+      auto_fix_for: 'UI-failed',
+      impl_entry: 'user@' + 'a'.repeat(40)
+    });
 
     const result = await postResolve({
+      request_ref: 'directive:1',
       resolve_verification: { ...RESOLVE_PROOF, row }
     });
 
     expect(result.body).toMatchObject({ applied: true });
+    expect(store.snapshot(workspace).request_origins).toEqual({});
     expect(
       store.snapshot(workspace).queue.map((entry) => entry.bead_id)
     ).toEqual(['UI-fix']);

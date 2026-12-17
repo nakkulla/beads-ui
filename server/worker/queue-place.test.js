@@ -439,7 +439,17 @@ test('retains an accepted follow-up when the second admission read fails', async
       .mockResolvedValue({ ok: false, reason: 'bd_snapshot_failed' })
   );
 
-  const outcome = await placeBeadInQueue(WS, input, true);
+  const outcome = await placeBeadInQueue(
+    WS,
+    {
+      ...input,
+      request_origin: { source: 'hermes_directive', ref: 'child:1' }
+    },
+    true
+  );
+  __resetWorkerRuntimeForTest();
+  admitFollowup();
+  await recoverSubmittedPlacements(WS);
 
   expect(outcome).toMatchObject({
     applied: false,
@@ -447,6 +457,120 @@ test('retains an accepted follow-up when the second admission read fails', async
       followup_requests: { 'UI-child': { state: 'pending' } },
       serial_lanes: expect.arrayContaining([{ id: 's1', entries: [] }])
     }
+  });
+  expect(outcome.queue.request_origins).toEqual({});
+  const queue = snapshot();
+  expect(queue.request_origins).toEqual({
+    'UI-child': {
+      source: 'hermes_directive',
+      ref: 'child:1',
+      at: queue.serial_lanes[0].entries[0].added_at
+    }
+  });
+});
+
+test('keeps first direct evidence on a bundle move without marking companions', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(100);
+  await placeBeadInQueue(WS, {
+    bead_id: 'UI-a',
+    expected_revision: 0,
+    request_origin: { source: 'ui_placement' }
+  });
+
+  const result = await placeBundleInQueue(WS, {
+    expected_revision: snapshot().revision,
+    lane: 's1',
+    binds: [],
+    steps: [
+      { bead_id: 'UI-a', index: 0 },
+      { bead_id: 'UI-b', index: 1 }
+    ]
+  });
+  __resetWorkerRuntimeForTest();
+
+  expect(result.applied).toBe(true);
+  expect(snapshot().request_origins).toEqual({
+    'UI-a': { source: 'ui_placement', at: 100 }
+  });
+});
+
+test('promotes a seat once without changing attempts, retry budget or placement', async () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100);
+  const bead_id = 'UI-a';
+  await placeBeadInQueue(WS, { bead_id, expected_revision: 0 });
+  const retry = {
+    cause: 'env',
+    attempts: 2,
+    max: 3,
+    next_at: 900,
+    origin_attempt_id: 'first'
+  };
+  getWorkerRuntime().queueStore.appendAttempt(WS, {
+    expected_revision: snapshot().revision,
+    attempt: { bead_id, attempt_id: 'second', status: 'retry_wait', retry }
+  });
+  const before = snapshot();
+
+  clock.mockReturnValue(200);
+  const direct = await placeBeadInQueue(WS, {
+    bead_id,
+    expected_revision: before.revision,
+    request_origin: { source: 'ui_placement' }
+  });
+  clock.mockReturnValue(300);
+  await placeBeadInQueue(
+    WS,
+    {
+      bead_id,
+      expected_revision: snapshot().revision,
+      request_origin: { source: 'hermes_directive', ref: 'ref-1' }
+    },
+    true
+  );
+  await placeBeadInQueue(WS, {
+    bead_id,
+    expected_revision: snapshot().revision
+  });
+  __resetWorkerRuntimeForTest();
+
+  expect(before.request_origins).toEqual({});
+  expect(direct).toMatchObject({
+    applied: true,
+    conflict: false,
+    lane: 'parallel',
+    index: 0
+  });
+  const after = snapshot();
+  expect(after.request_origins).toEqual({
+    [bead_id]: { source: 'ui_placement', at: 200 }
+  });
+  expect(after.attempts.second.retry).toEqual(retry);
+  expect(after.attempts).toEqual(before.attempts);
+  expect(after.lineages).toEqual(before.lineages);
+  expect(after.queue.map((entry) => entry.bead_id)).toEqual([bead_id]);
+});
+
+test('drops malformed or orphaned origins and strips unrelated fields on restore', () => {
+  const file = queueFilePath(WS);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      queue: ['A', 'B', 'C', 'D'].map((bead_id) => ({ bead_id, added_at: 10 })),
+      request_origins: {
+        A: { source: 'ui_placement', at: 10, ref: 'unused', detail: 'private' },
+        B: { source: 'entry_choice', at: 1.5 },
+        C: { source: 'unknown', at: 10 },
+        D: { source: 'hermes_directive', at: 10, ref: 'invalid/ref' },
+        E: { source: 'entry_choice', at: 10 }
+      }
+    })
+  );
+
+  const queue = snapshot();
+
+  expect(queue.request_origins).toEqual({
+    A: { source: 'ui_placement', at: 10 }
   });
 });
 
@@ -528,6 +652,7 @@ test('records the refusal and leaves every lane untouched on admission refusal',
 
   const outcome = await placeBeadInQueue(WS, {
     bead_id: 'UI-a',
+    request_origin: { source: 'ui_placement' },
     expected_revision: 0
   });
 
@@ -537,6 +662,7 @@ test('records the refusal and leaves every lane untouched on admission refusal',
     admission_reason: 'worker_ineligible'
   });
   expect(snapshot().queue).toEqual([]);
+  expect(snapshot().request_origins).toEqual({});
   expect(snapshot().admission['UI-a']).toMatchObject({
     reason: 'worker_ineligible'
   });
@@ -714,18 +840,21 @@ test('reports a conflict and fans nothing out on a stale revision', async () => 
 
   const outcome = await placeBeadInQueue(WS, {
     bead_id: 'UI-b',
+    request_origin: { source: 'ui_placement' },
     expected_revision: 0
   });
 
   expect(outcome).toMatchObject({ applied: false, conflict: true });
   expect(outcome.reason).toBeUndefined();
   expect(snapshot().revision).toBe(before);
+  expect(snapshot().request_origins).toEqual({});
   expect(state.fanout_calls).toEqual([]);
 });
 
 test('reports rejected when the store refuses a lane beyond the configured count', async () => {
   const outcome = await placeBeadInQueue(WS, {
     bead_id: 'UI-a',
+    request_origin: { source: 'ui_placement' },
     lane: 's5',
     expected_revision: 0
   });
@@ -735,5 +864,6 @@ test('reports rejected when the store refuses a lane beyond the configured count
     conflict: false,
     reason: 'rejected'
   });
+  expect(snapshot().request_origins).toEqual({});
   expect(state.fanout_calls).toEqual([]);
 });

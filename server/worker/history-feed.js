@@ -3,6 +3,7 @@
  * assigned on arrival, including for facts recovered from older timelines.
  *
  * @import {Queue, Attempt, QueueEntry} from './queue-store.js'
+ * @import {RequestOrigin} from './request-origin.js'
  * @import {TimelineEvent, TimelineAppendInput} from './bead-timeline.js'
  */
 import { createHash } from 'node:crypto';
@@ -11,6 +12,7 @@ import path from 'node:path';
 import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
 import { debug } from '../logging.js';
 import { TIMELINE_KINDS, createBeadTimeline } from './bead-timeline.js';
+import { normalizeRequestOrigin, pendingRequestIds } from './request-origin.js';
 import {
   beadTimelinePath,
   beadsRootDir,
@@ -26,7 +28,7 @@ const MAX_RECOVERED = 100;
  * @typedef {ReturnType<typeof createBeadTimeline>} Timeline
  * @typedef {ReturnType<typeof import('./notify.js').createNotifier>} Notifier
  * @typedef {{related_bead_id?:string, pr_url?:string|null, operation_id?:string, report_ref?:string}} References
- * @typedef {{source_event_id:string, bead_id?:string|null, operation?:string|null, attempt_id?:string|null, parent_attempt_id?:string|null, at?:number, kind:string, state?:string, reason?:string|null, refs?:References}} Fact
+ * @typedef {{source_event_id:string, bead_id?:string|null, operation?:string|null, attempt_id?:string|null, parent_attempt_id?:string|null, at?:number, kind:string, state?:string, reason?:string|null, refs?:References, request_origin?:RequestOrigin|null, final_notice?:boolean}} Fact
  * @typedef {ReturnType<typeof project>} Event
  */
 
@@ -92,6 +94,15 @@ function sourceId(id) {
  */
 function project(input, workspace, seq, at) {
   const { kind, refs } = input;
+  const origin = normalizeRequestOrigin(input.request_origin);
+  const request_origin =
+    token(input.bead_id) && origin && origin.at <= at ? origin : null;
+  const terminal =
+    kind === 'completed' ||
+    kind === 'no_change' ||
+    kind === 'settled' ||
+    ((kind === 'cancelled' || kind === 'discarded') &&
+      input.final_notice === true);
   const action = kind === 'needs_human' || kind === 'awaiting_user';
   const pr = refs?.pr_url;
   const related = token(refs?.related_bead_id);
@@ -129,7 +140,8 @@ function project(input, workspace, seq, at) {
               : kind === 'waiting' || input.state === 'waiting'
                 ? 'condition'
                 : null,
-    request_origin: null,
+    request_origin,
+    final_notice: terminal && request_origin !== null,
     refs: {
       ...(related ? { related_bead_id: related } : {}),
       ...(operation_id ? { operation_id } : {}),
@@ -373,6 +385,7 @@ function timelineFact(event, queue) {
     ...lineage(attempt),
     attempt_id,
     bead_id: bead_id === 'manual' ? null : bead_id,
+    request_origin: queue?.request_origins[bead_id],
     operation: bead_id === 'manual' ? operation_id : null,
     reason: event.code ?? event.reason,
     state: event.code === 'condition_wait' ? 'waiting' : kind,
@@ -418,15 +431,17 @@ export function createHistoryFeed(options) {
   }
 
   /**
+   * @param {Queue} queue
    * @param {QueueEntry} row
    * @param {Attempt|undefined} attempt
    * @param {string|null} [pr_url]
    */
-  function prWait(row, attempt, pr_url) {
+  function prWait(queue, row, attempt, pr_url) {
     record({
       source_event_id: `pr_wait:${row.bead_id}:${row.added_at}`,
       kind: 'pr_wait',
       bead_id: row.bead_id,
+      request_origin: queue.request_origins[row.bead_id],
       at: row.added_at,
       ...lineage(attempt),
       refs: { pr_url: pr_url ?? row.pr_url }
@@ -447,13 +462,14 @@ export function createHistoryFeed(options) {
       // already carry it. A missing notification is recovered on the next read.
       if (!prior && !row.merge_sha && (!previous || row.pr_url)) {
         latest ||= latestImplementationAttempts(current.attempts);
-        prWait(row, latest.get(row.bead_id));
+        prWait(current, row, latest.get(row.bead_id));
       }
       if (row.merge_sha && prior?.merge_sha !== row.merge_sha) {
         record({
           source_event_id: `merged:${row.bead_id}:${row.merge_sha}`,
           kind: 'merged',
           bead_id: row.bead_id,
+          request_origin: current.request_origins[row.bead_id],
           refs: { pr_url: row.pr_url }
         });
       }
@@ -484,6 +500,7 @@ export function createHistoryFeed(options) {
           source_event_id: `${kind}:${bead_id}:${operation_id}`,
           kind,
           bead_id: manual ? null : bead_id,
+          request_origin: current.request_origins[bead_id],
           operation: manual ? operation_id : null,
           attempt_id: op.attempt_id,
           at: op.finished_at ?? now(),
@@ -499,10 +516,27 @@ export function createHistoryFeed(options) {
   }
 
   /**
-   * @param {Attempt[]} attempts
+   * A stop can drop the last seat and its evidence in the same write. Use
+   * the prior evidence for that exit and the new lanes for terminality.
+   *
+   * @param {string} bead_id
+   * @param {Queue} current
    * @param {Queue|undefined} previous
    */
-  function observeAttempts(attempts, previous) {
+  function attemptExit(bead_id, current, previous) {
+    return {
+      request_origin:
+        current.request_origins[bead_id] ?? previous?.request_origins[bead_id],
+      final_notice: !pendingRequestIds(current).has(bead_id)
+    };
+  }
+
+  /**
+   * @param {Attempt[]} attempts
+   * @param {Queue} current
+   * @param {Queue|undefined} previous
+   */
+  function observeAttempts(attempts, current, previous) {
     for (const attempt of attempts) {
       const { attempt_id, bead_id, status, cause, finished_at } = attempt;
       const old = previous?.attempts[attempt_id];
@@ -518,6 +552,7 @@ export function createHistoryFeed(options) {
           source_event_id: `deploy_wait:${attempt_id}:${deploy.operation_id}`,
           kind: 'deploy_wait',
           bead_id,
+          request_origin: current.request_origins[bead_id],
           ...lineage(attempt),
           state: deploy.state,
           refs: { operation_id: deploy.operation_id }
@@ -551,6 +586,9 @@ export function createHistoryFeed(options) {
         source_event_id: `${kind}:${attempt_id}:${finished_at ?? attempt.started_at ?? 0}`,
         kind,
         bead_id,
+        ...(kind === 'cancelled' || kind === 'discarded'
+          ? attemptExit(bead_id, current, previous)
+          : { request_origin: current.request_origins[bead_id] }),
         ...lineage(attempt),
         reason: cause ?? (status === 'stopped' ? 'stopped' : kind),
         at: finished_at ?? now()
@@ -568,7 +606,7 @@ export function createHistoryFeed(options) {
     observe(() => {
       observePrs(current, previous);
       operationResults(current, previous);
-      observeAttempts(attempts, previous);
+      observeAttempts(attempts, current, previous);
       for (const op of Object.values(current.discard_operations)) {
         if (
           op.kind === 'discard' &&
@@ -579,6 +617,7 @@ export function createHistoryFeed(options) {
             source_event_id: 'discarded:' + op.operation_id,
             kind: 'discarded',
             bead_id: op.bead_id,
+            ...attemptExit(op.bead_id, current, previous),
             attempt_id: op.attempt_id,
             reason: op.mode,
             refs: { operation_id: op.operation_id }
@@ -609,6 +648,7 @@ export function createHistoryFeed(options) {
         kind,
         bead_id,
         at: row.added_at,
+        request_origin: row.request_origin,
         ...lineage(attempt),
         reason: settled
           ? 'merged_without_cleanup'
@@ -654,6 +694,7 @@ export function createHistoryFeed(options) {
           );
           if (queue && row) {
             prWait(
+              queue,
               row,
               latestImplementationAttempts(queue.attempts).get(input.bead_id),
               input.pr_url
@@ -680,7 +721,7 @@ export function createHistoryFeed(options) {
     const queue = snapshot?.();
     if (queue) {
       observePrs(queue, undefined);
-      observeAttempts(Object.values(queue.attempts), undefined);
+      observeAttempts(Object.values(queue.attempts), queue, undefined);
     }
     const root = beadsRootDir(workspace_root);
     if (!remaining.length && fs.existsSync(root)) {

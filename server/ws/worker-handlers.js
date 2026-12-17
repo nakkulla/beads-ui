@@ -7067,6 +7067,7 @@ export async function handleWorkerQueuePlace(ws, req) {
   }
   const outcome = await placeBeadInQueue(key, {
     bead_id: p.bead_id,
+    request_origin: { source: 'ui_placement' },
     lane: typeof p.lane === 'string' ? p.lane : undefined,
     index: typeof p.index === 'number' ? p.index : undefined,
     ...(p.append_preview === undefined
