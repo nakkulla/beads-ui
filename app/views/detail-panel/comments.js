@@ -27,6 +27,7 @@ import { parseReport, parseReviewComment } from '../../utils/report-marker.js';
 
 /**
  * @typedef {Object} CommentsHandlers
+ * @property {()=>void} [onRetry]
  * @property {(id: string) => void} [onToggle] - Collapse/expand one report card.
  * @property {(value: string) => void} [onDraftInput]
  * @property {() => void} [onSubmit]
@@ -34,6 +35,7 @@ import { parseReport, parseReviewComment } from '../../utils/report-marker.js';
 
 /**
  * @typedef {Object} CommentsView
+ * @property {boolean} [loading]
  * @property {Set<string>} [expanded] - Comment ids whose report is open.
  * @property {string} [draft]
  * @property {boolean} [sending]
@@ -246,11 +248,30 @@ export function commentsTemplate(comments, handlers = {}, view = {}) {
     );
 
   return html`
-    <div class="detail-section-label">댓글 (${list.length})</div>
-    ${view.error
-      ? html`<div class="detail-empty" data-seam="comments-error">
-          댓글을 불러오지 못했습니다
+    <div class="detail-section-label" aria-busy=${String(!!view.loading)}>
+      댓글 ${view.loading && !list.length ? '' : `(${list.length})`}
+    </div>
+    ${view.loading
+      ? html`<div role="status" class="ui-notice">
+          ${list.length ? '댓글 갱신 중…' : '댓글 불러오는 중…'}
         </div>`
+      : ''}
+    ${view.error
+      ? html`<div class="detail-empty" role="status" data-seam="comments-error">
+          댓글을 불러오지 못했습니다
+          ${handlers.onRetry
+            ? html`<button
+                type="button"
+                class="op-btn"
+                @click=${handlers.onRetry}
+              >
+                다시 불러오기
+              </button>`
+            : ''}
+        </div>`
+      : ''}
+    ${(view.error || view.loading) && !sorted.length
+      ? ''
       : sorted.length === 0
         ? html`<div class="detail-empty" data-seam="comments">댓글 없음</div>`
         : html`<div class="detail-comments" data-seam="comments">

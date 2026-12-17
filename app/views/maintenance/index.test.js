@@ -374,6 +374,69 @@ test('cancels without sending a decision', async () => {
 
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
+
+test('feedback lifetime accepts a late session result without posting twice', async () => {
+  const { root, control, fetcher } = await setup();
+  const request = delayedResponse();
+  fetcher.mockReturnValueOnce(request.promise);
+  vi.useFakeTimers();
+
+  control('보정 세션 열기')?.click();
+  await vi.advanceTimersByTimeAsync(30000);
+  const unknown = root.textContent;
+  request.resolve(
+    Response.json({
+      ok: true,
+      bead_id: 'dotfiles-late',
+      bead_roots: { 'dotfiles-late': '/owner' }
+    })
+  );
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(unknown).toContain('확인하지 못');
+  expect(root.textContent).toContain('dotfiles-late');
+  expect(
+    fetcher.mock.calls.filter(([url]) => url.endsWith('/open'))
+  ).toHaveLength(1);
+});
+
+test('feedback lifetime conceals a raw session transport error', async () => {
+  const { root, control, fetcher } = await setup();
+  fetcher.mockRejectedValueOnce(new Error('private@example.com'));
+
+  control('보정 세션 열기')?.click();
+  await vi.waitFor(() =>
+    expect(control('보정 세션 열기 다시 시도')).toBeTruthy()
+  );
+
+  expect(root.textContent).not.toContain('private@example.com');
+  expect(root.textContent).toContain('확인하지 못');
+});
+
+test('feedback lifetime reconciles a disconnected decision from its exact report revision once', async () => {
+  const { root, control, fetcher } = await setup();
+  fetcher.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce(
+    Response.json({
+      state: 'ok',
+      report,
+      decisions: {
+        [row.item]: { revision: row.revision, status: 'approved' }
+      }
+    })
+  );
+
+  control('승인')?.click();
+  control('확정')?.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  expect(root.textContent).toContain('승인됨');
+  expect(
+    fetcher.mock.calls.filter(([url]) => url.endsWith('/decide'))
+  ).toHaveLength(1);
+  expect(
+    fetcher.mock.calls.filter(([url]) => url.includes('/report'))
+  ).toHaveLength(2);
+});
 test('keeps a confirmed item locked through an older report', async () => {
   const { root, control, fetcher } = await setup();
   fetcher.mockResolvedValueOnce(
@@ -392,7 +455,7 @@ test('keeps a confirmed item locked through an older report', async () => {
 });
 test.each([
   [{ conflict: true, reason: '판본 변경' }, '충돌: 판본 변경', 3],
-  [{ unknown: true }, '결과 확인 못 함', 2]
+  [{ unknown: true }, '결과 확인 못 함', 3]
 ])('shows the unresolved result', async (result, message, count) => {
   const { root, control, fetcher } = await setup();
   fetcher.mockResolvedValueOnce(Response.json(result));

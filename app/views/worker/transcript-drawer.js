@@ -43,6 +43,16 @@ import { parseTranscript } from './transcript-render.js';
 /** A run of this many identical tool lines collapses into one group. */
 const FOLD_AT = 5;
 
+const LOG_STATUS = {
+  loading: '세션 로그 불러오는 중…',
+  refreshing: '세션 로그 갱신 중…',
+  reconnecting: '세션 로그 다시 연결 중…',
+  expired: '세션 로그 만료됨 · 보존 기간이 지났습니다',
+  restricted: '세션 로그 접근 제한 · 저장소와 세션을 확인하세요',
+  unreadable: '세션 로그를 읽지 못했습니다',
+  delayed: '세션 로그 응답이 늦어지고 있습니다'
+};
+
 /**
  * A past work bundle with this many rows starts collapsed to its summary
  * (UI-2dbn §4.3); the trailing bundle and shorter ones start open.
@@ -466,7 +476,7 @@ function verdictClass(verdict) {
  * @param {HTMLElement} mount_element
  * @param {{
  *   transport?: (type: string, payload?: unknown) => Promise<any>,
- *   sessionLogStore?: { get: (id: string) => { lines: unknown[], last_event_at?: number|null } | null, subscribe: (fn: () => void) => () => void, watch?: import('../../data/live-session-logs.js').Watch },
+ *   sessionLogStore?: { get: (id: string) => { lines: unknown[], last_event_at?: number|null, status?: import('../../data/session-log-store.js').LogStatus } | null, subscribe: (fn: () => void) => () => void, watch?: import('../../data/live-session-logs.js').Watch },
  *   onClose?: () => void
  * }} [options]
  * @returns {{ open: (input: DrawerOpenInput) => void, updateMeta: (meta: DrawerMeta) => void, close: () => void, isOpen: () => boolean, destroy: () => void }}
@@ -489,6 +499,7 @@ export function createTranscriptDrawer(mount_element, options = {}) {
   let subscription_id = null;
   /** @type {import('../../data/live-session-logs.js').Stream|undefined} */
   let stream;
+  let subscription_failed = false;
   /**
    * Which workspace the open attempt belongs to (UI-eey2 §9.5). The monitor
    * opens sessions of repos this connection is NOT pointed at, so both reads
@@ -1103,6 +1114,25 @@ export function createTranscriptDrawer(mount_element, options = {}) {
     const session_id = meta.session_id || '';
     const follow_label = `라이브 따라가기 ${follow ? 'ON' : 'OFF'}`;
     const live = isLive();
+    const buffer = subscription_id
+      ? sessionLogStore?.get(subscription_id)
+      : null;
+    const state = buffer
+      ? buffer.status
+      : subscription_failed
+        ? 'unreadable'
+        : 'loading';
+    const busy =
+      state === 'loading' || state === 'refreshing' || state === 'reconnecting';
+    const notice = state
+      ? LOG_STATUS[state]
+      : lines.length
+        ? ''
+        : buffer?.lines.length
+          ? '표시할 기록 없음 · 현재 보기에서 지원하는 기록이 없습니다'
+          : live
+            ? '세션 실행 중 · 첫 기록을 기다리고 있습니다'
+            : '세션 로그 없음';
     const ago = live ? formatAgo(lastEventAt(), Date.now()) : '';
     const finished = live ? null : finishedState(lines, meta.status);
     const title = meta.label || (launch_id ? meta.role || '' : attempt_id);
@@ -1212,14 +1242,26 @@ export function createTranscriptDrawer(mount_element, options = {}) {
           : ''}
       </div>
       ${show_prompt ? promptTemplate() : ''}
-      <div class="sv__body">
-        ${lines.length === 0
-          ? html`<div class="sv__empty">세션 로그 없음</div>`
-          : blocksOf(segmentsOf(lines)).map((block) =>
-              block.kind === 'work'
-                ? workTemplate(block)
-                : segmentTemplate(block.seg)
-            )}
+      ${notice
+        ? html`<div class="sv__log-status ui-notice" role="status">
+            ${notice}
+            ${stream && (state === 'unreadable' || state === 'delayed')
+              ? html`<button
+                  type="button"
+                  class="op-btn sv__reload"
+                  @click=${stream.reload}
+                >
+                  다시 불러오기
+                </button>`
+              : ''}
+          </div>`
+        : ''}
+      <div class="sv__body" aria-busy=${busy ? 'true' : 'false'}>
+        ${blocksOf(segmentsOf(lines)).map((block) =>
+          block.kind === 'work'
+            ? workTemplate(block)
+            : segmentTemplate(block.seg)
+        )}
       </div>
       ${pending || thinking
         ? html`<div class="sv__now">
@@ -1556,6 +1598,7 @@ export function createTranscriptDrawer(mount_element, options = {}) {
     }
     const previous_subscription_id = stream ? null : subscription_id;
     stream?.stop();
+    subscription_failed = false;
     attempt_id = next_id;
     launch_id = next_launch_id;
     session_ref = next_session_ref;
@@ -1591,11 +1634,13 @@ export function createTranscriptDrawer(mount_element, options = {}) {
     stream = sessionLogStore?.watch?.(
       input,
       () => isLive() && !finishedState(currentLines(), meta.status),
-      close
+      close,
+      (status) => updateMeta({ status })
     );
     if (stream) {
       subscription_id = stream.id;
     } else if (transport) {
+      const current = subscription_id;
       void Promise.resolve(
         transport('subscribe-session-log', {
           id: subscription_id,
@@ -1604,7 +1649,12 @@ export function createTranscriptDrawer(mount_element, options = {}) {
           ...(session_ref ? { session_ref } : {}),
           ...(root_dir ? { root_dir } : {})
         })
-      ).catch(() => {});
+      ).catch(() => {
+        if (subscription_id === current) {
+          subscription_failed = true;
+          doRender();
+        }
+      });
     }
     bindOutsideClose();
     doRender();

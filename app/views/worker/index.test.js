@@ -2768,6 +2768,49 @@ describe('views/worker', () => {
     ]).toEqual([true, true, null]);
   });
 
+  test('async feedback merges repeated start clicks through acceptance and keeps the action focused', async () => {
+    /** @type {(result: any)=>void} */
+    let accept = () => {};
+    const transport = vi.fn((type) =>
+      type === 'worker-queue-start-now'
+        ? new Promise((resolve) => {
+            accept = resolve;
+          })
+        : Promise.resolve({})
+    );
+    const mount = mountProviderGated(
+      {
+        provider_hold: CLAUDE_OUTAGE_HOLD,
+        queue: [{ bead_id: 'P-1', added_at: 1 }]
+      },
+      transport
+    );
+    const button = /** @type {HTMLButtonElement} */ (
+      mount.querySelector('[data-action="queue-start-now"]')
+    );
+    button.focus();
+
+    button.click();
+    button.click();
+    const pending = mount.querySelector('.worker-mini')?.textContent;
+    const busy = button.getAttribute('aria-busy');
+    accept({ ok: true });
+    await flush();
+
+    expect(
+      transport.mock.calls.filter(([type]) => type === 'worker-queue-start-now')
+    ).toHaveLength(1);
+    expect(busy).toBe('true');
+    expect(pending).toContain('요청 중');
+    expect(document.activeElement).toBe(button);
+    expect(mount.querySelector('.worker-mini')?.textContent).toContain(
+      '시작 요청 접수'
+    );
+    expect(mount.querySelector('.worker-mini')?.textContent).not.toContain(
+      '요청 중'
+    );
+  });
+
   test('starts a gated row now even after its grace has passed', async () => {
     const transport = vi.fn().mockResolvedValue({ ok: true });
     const mount = mountProviderGated(
@@ -2784,6 +2827,7 @@ describe('views/worker', () => {
     await flush();
 
     expect(transport).toHaveBeenCalledWith('worker-queue-start-now', {
+      feedback_id: expect.any(String),
       bead_id: 'P-1'
     });
   });
@@ -4014,6 +4058,7 @@ describe('views/worker', () => {
     await flush();
 
     expect(transport).toHaveBeenCalledWith('worker-attempt-retry-now', {
+      feedback_id: expect.any(String),
       bead_id: 'S1'
     });
   });

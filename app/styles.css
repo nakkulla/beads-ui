@@ -141,6 +141,7 @@ a {
 
 .workspace-picker {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
 }
@@ -226,6 +227,13 @@ a {
   border: 2px solid color-mix(in srgb, var(--muted) 40%, transparent);
   border-top-color: var(--link);
   animation: header-spin 700ms linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-picker__loading,
+  #header-loading {
+    animation: none;
+  }
 }
 
 /* Project-visibility management: button + checkbox popover (spec §6) */
@@ -2254,6 +2262,17 @@ input.inline-edit:focus {
 
 .issue-search__input::placeholder {
   color: var(--text-dim);
+}
+
+.issue-search__notice {
+  position: absolute;
+  z-index: 1000;
+  top: 100%;
+  inset-inline: 0;
+  padding: var(--sp-4);
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--r-6);
 }
 
 .issue-search__menu {
@@ -4781,7 +4800,7 @@ summary.repo-ops-log-viewer__attempt-head {
   overflow-x: hidden;
 }
 
-.sv__empty {
+.sv__log-status:not(:empty) {
   color: var(--text-dim);
   font-size: var(--fs-small);
   text-align: center;
@@ -5966,6 +5985,17 @@ summary.repo-ops-log-viewer__attempt-head {
   .is-dragging .worker-wait__lane--empty > .worker-wait__hint {
     display: none;
   }
+}
+
+[data-first-read]
+  :is(
+    .worker-pane__empty,
+    .worker-rungrid__empty,
+    .worker-wait__hint,
+    .mon2-sec__empty
+  ),
+[data-first-read]:has(.channel-feedback) .adr-loading {
+  display: none;
 }
 
 .worker-lane__badge {

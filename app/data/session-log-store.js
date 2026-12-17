@@ -16,16 +16,22 @@
  */
 
 /**
+ * @typedef {'loading'|'refreshing'|'reconnecting'|'delayed'|'expired'|'restricted'|'unreadable'} LogStatus
+ * @typedef {{ lines: unknown[], last_event_at: number|null, status?: LogStatus }} LogBuffer
+ */
+
+/**
  * @returns {{
  *   set: (subscription_id: string, lines: unknown[], last_event_at?: number|null) => void,
+ *   mark: (subscription_id: string, status: LogStatus) => void,
  *   append: (subscription_id: string, event: unknown) => void,
- *   get: (subscription_id: string) => { lines: unknown[], last_event_at: number|null } | null,
+ *   get: (subscription_id: string) => LogBuffer | null,
  *   clear: (subscription_id?: string) => void,
  *   subscribe: (fn: () => void) => () => void
  * }}
  */
 export function createSessionLogStore() {
-  /** @type {Map<string, { lines: unknown[], last_event_at: number|null }>} */
+  /** @type {Map<string, LogBuffer>} */
   const by_subscription = new Map();
   /** @type {Set<() => void>} */
   const listeners = new Set();
@@ -53,6 +59,21 @@ export function createSessionLogStore() {
   }
 
   return {
+    /** @param {string} subscription_id
+     * @param {LogStatus} status */
+    mark(subscription_id, status) {
+      const key = subscriptionKey(subscription_id);
+      const current = by_subscription.get(key);
+      if (current?.status !== status) {
+        by_subscription.set(key, {
+          lines: [],
+          last_event_at: null,
+          ...current,
+          status
+        });
+        emit();
+      }
+    },
     /**
      * @param {string} subscription_id
      * @param {unknown[]} lines
@@ -76,6 +97,7 @@ export function createSessionLogStore() {
         last_event_at: null
       };
       rec.lines = [...rec.lines, event];
+      delete rec.status;
       // The event itself carries no time, so arrival IS the event time.
       rec.last_event_at = Date.now();
       by_subscription.set(key, rec);
@@ -83,7 +105,7 @@ export function createSessionLogStore() {
     },
     /**
      * @param {string} subscription_id
-     * @returns {{ lines: unknown[], last_event_at: number|null } | null}
+     * @returns {LogBuffer | null}
      */
     get(subscription_id) {
       return by_subscription.get(subscriptionKey(subscription_id)) || null;

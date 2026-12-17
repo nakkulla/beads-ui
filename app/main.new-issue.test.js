@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 import { bootstrap } from './main.js';
+import { createNewIssueDialog } from './views/new-issue-dialog.js';
 
 // Polyfill <dialog> for jsdom
 if (typeof HTMLDialogElement !== 'undefined') {
@@ -40,6 +41,29 @@ vi.mock('./ws.js', () => ({
 }));
 
 describe('UI-106 new issue flow', () => {
+  test('feedback lifetime keeps creation progress inside the form and preserves the draft after a lost reply', async () => {
+    const root = document.createElement('main');
+    const send = vi.fn(async () => {
+      throw new Error('ws disconnected');
+    });
+    const dialog = createNewIssueDialog(root, send);
+    dialog.open();
+    const title = /** @type {HTMLInputElement} */ (
+      root.querySelector('#new-title')
+    );
+    title.value = 'draft';
+    const form = /** @type {HTMLFormElement} */ (root.querySelector('form'));
+
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    const pending = form.querySelector('[role="status"]')?.textContent;
+    await Promise.resolve();
+
+    expect(pending).toContain('요청 중');
+    expect(form.textContent).toContain('확인하지 못');
+    expect(title.value).toBe('draft');
+    expect(send).toHaveBeenCalledTimes(1);
+    dialog.close();
+  });
   test('button opens dialog', async () => {
     document.body.innerHTML =
       '<header class="app-header"><div class="header-actions"><button id="new-issue-btn">New issue</button></div></header><main id="app"></main>';
