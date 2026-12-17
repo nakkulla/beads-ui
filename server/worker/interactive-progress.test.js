@@ -14,6 +14,7 @@ import {
 import {
   negotiatedResultFormat,
   readResultRecord,
+  resultBinding,
   resultTurn
 } from './result-record.js';
 
@@ -299,8 +300,9 @@ test('hides the record from the saved excerpt before clipping', () => {
 });
 
 test.each(results.cases)('reads contract example $name', (example) => {
-  const context = { ...results.opening_context, ...example.open };
-  const format = negotiatedResultFormat(context);
+  const opening = { ...results.opening_context, ...example.open };
+  const context = { ...opening };
+  const format = negotiatedResultFormat(opening);
   /** @type {Record<string, import('./result-record.js').ConfirmedRecord>} */
   const confirmed = {};
 
@@ -310,7 +312,7 @@ test.each(results.cases)('reads contract example $name', (example) => {
     }
     const read = readResultRecord(
       observation.message,
-      context,
+      resultBinding(opening, context.turn),
       format,
       confirmed,
       (value) => createHash('sha256').update(value).digest('hex')
@@ -321,9 +323,65 @@ test.each(results.cases)('reads contract example $name', (example) => {
     return read.outcome;
   });
 
+  expect(format).toBe(example.format);
   expect(outcomes).toEqual(
     example.observations.map((observation) => observation.expected)
   );
+});
+
+test.each([
+  'refs/heads/main',
+  'main.',
+  'a//b',
+  'a/..b',
+  'a/.b',
+  'a/b.lock/c',
+  'a/b/',
+  'a\n',
+  '-a',
+  'a@b'
+])('rejects a merge branch outside the short-name contract (%j)', (branch) => {
+  const binding = { session: 's', turn: 't', row: 'UI-one' };
+  const payload = {
+    v: 1,
+    kind: 'handoff',
+    target: binding.row,
+    session: 's',
+    turn: 't',
+    prerequisite: {
+      items: [
+        {
+          id: 'UI-two',
+          condition: '주 브랜치 반영',
+          check: { kind: 'merge', branch, sha: 'merge_sha' }
+        }
+      ],
+      source: 'user',
+      progress: '조사',
+      remaining: '검증',
+      decision_ref: null
+    }
+  };
+
+  const read = readResultRecord(
+    {
+      ...binding,
+      text: '인계\n@workflow-result ' + JSON.stringify(payload),
+      role: 'assistant',
+      final: true,
+      complete: true,
+      event_id: 'entry'
+    },
+    { ...binding, prerequisite_handoff: true, prerequisite_check: true },
+    'v1',
+    {},
+    (value) => value
+  );
+
+  expect(read.outcome).toMatchObject({
+    status: 'deferred',
+    reason: 'invalid_record'
+  });
 });
 
 test.each(turns)('binds the answer to its turn in $name', (example) => {

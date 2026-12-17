@@ -112,6 +112,26 @@
         "remaining": "string",
         "decision_ref": "string|null"
       },
+      "check": {
+        "environment": "WORKFLOW_PREREQUISITE_CHECK",
+        "board_key": "prerequisite_check",
+        "capability_field": "prerequisite_check",
+        "negotiation": "Advertise true only when publisher and installed guard both support v1, prerequisite_handoff and prerequisite_check. Only literal boolean true enables a capability. A missing or malformed check flag leaves older features intact.",
+        "opening": "Only a supporting consumer opening an implementation stop conversation may pin both flags true and set both opening environment values to \"1\". Use this item shape for every item then, and the original fields.items shape otherwise. Never mix shapes or change them after opening. A prerequisite still requires prerequisite_handoff.",
+        "publication": "Require current guard support for the pinned features. On support loss or invalid input stop without publishing or downgrading. Resolve pending records with a supporting reader or preserve them on hold before rollback.",
+        "item": {"id": "string", "condition": "string", "check": "object"},
+        "fields_by_kind": {
+          "closed": ["kind"],
+          "merge": ["kind", "branch", "sha"],
+          "verify": ["kind"]
+        },
+        "branch_pattern": "[A-Za-z0-9][A-Za-z0-9._/-]*",
+        "branch": "Full match on a short branch under refs/heads/ in the prerequisite repository. Reject a refs/ prefix, .., a trailing dot, and empty, dot-prefixed or .lock-suffixed path components.",
+        "sha_pattern": "[0-9A-Fa-f]{40}|merge_sha",
+        "sha": "Full match. Only literal merge_sha selects the prerequisite's own merge commit from its completion record. Missing or conflicting evidence remains unresolved. Never substitute it for an explicit commit.",
+        "validation": "Require exactly the keys for the selected kind, each a string. Preserve condition verbatim for every item. Never infer a kind or target from the description.",
+        "consumer": "First confirm the dependency and normal closure for every kind. Cancellation or missing evidence is insufficient. closed requires nothing else. For verify, the resumed session checks condition before the dependent step. For either merge form, confirm the branch contains the commit before resuming and always forward the original condition with the evidence. The resumed session compares both against the request and verifies any additional requirements before the dependent step."
+      },
       "validation": "Require exactly the listed keys on the object and each item. All strings follow single_line_label. Require a nonempty list of distinct ids matching target_patterns.bead in full and different from the opened row. Defer unsupported or invalid extensions as invalid_record.",
       "authority": "source identifies who determined the prerequisite. Independently, decision_ref points to an existing user decision or is null. Neither the display summary nor the object grants approval or Worker placement. Omit secrets and conversation transcripts."
     },

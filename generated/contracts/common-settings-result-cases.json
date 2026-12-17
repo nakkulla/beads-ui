@@ -958,6 +958,337 @@
           "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
         }
       ]
+    },
+    {
+      "name": "prerequisite check session with merge evidence and additional verification",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "producer_kind": "handoff",
+          "producer_prerequisite": {"items": [{"id": "other-b", "condition": "병합 없이 배포 확인", "check": {"kind": "verify"}}, {"id": "other-c", "condition": "정상 종료", "check": {"kind": "closed"}}, {"id": "other-m00", "condition": "main 반영", "check": {"kind": "merge", "branch": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}}, {"id": "other-m01", "condition": "main 반영 뒤 배포 성공 확인", "check": {"kind": "merge", "branch": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}}, {"id": "other-m10", "condition": "main 반영", "check": {"kind": "merge", "branch": "main", "sha": "merge_sha"}}, {"id": "other-m11", "condition": "main 반영 뒤 배포 성공 확인", "check": {"kind": "merge", "branch": "main", "sha": "merge_sha"}}], "source": "session", "progress": "설계 확정", "remaining": "구현", "decision_ref": "session-B/turn-3"},
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-b\",\"condition\":\"병합 없이 배포 확인\",\"check\":{\"kind\":\"verify\"}},{\"id\":\"other-c\",\"condition\":\"정상 종료\",\"check\":{\"kind\":\"closed\"}},{\"id\":\"other-m00\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}},{\"id\":\"other-m01\",\"condition\":\"main 반영 뒤 배포 성공 확인\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}},{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"merge_sha\"}},{\"id\":\"other-m11\",\"condition\":\"main 반영 뒤 배포 성공 확인\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"merge_sha\"}}],\"source\":\"session\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":\"session-B/turn-3\"}}"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "인계 · 결정", "prerequisite": {"items": [{"id": "other-b", "condition": "병합 없이 배포 확인", "check": {"kind": "verify"}}, {"id": "other-c", "condition": "정상 종료", "check": {"kind": "closed"}}, {"id": "other-m00", "condition": "main 반영", "check": {"kind": "merge", "branch": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}}, {"id": "other-m01", "condition": "main 반영 뒤 배포 성공 확인", "check": {"kind": "merge", "branch": "main", "sha": "0123456789abcdef0123456789abcdef01234567"}}, {"id": "other-m10", "condition": "main 반영", "check": {"kind": "merge", "branch": "main", "sha": "merge_sha"}}, {"id": "other-m11", "condition": "main 반영 뒤 배포 성공 확인", "check": {"kind": "merge", "branch": "main", "sha": "merge_sha"}}], "source": "session", "progress": "설계 확정", "remaining": "구현", "decision_ref": "session-B/turn-3"}}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check user replay and conflicting kind",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "producer_kind": "handoff",
+          "producer_prerequisite": {"items": [{"id": "other-b", "condition": "병합 없이 배포 확인", "check": {"kind": "verify"}}, {"id": "other-c", "condition": "정상 종료", "check": {"kind": "closed"}}], "source": "user", "progress": "설계 확정", "remaining": "구현", "decision_ref": null},
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-b\",\"condition\":\"병합 없이 배포 확인\",\"check\":{\"kind\":\"verify\"}},{\"id\":\"other-c\",\"condition\":\"정상 종료\",\"check\":{\"kind\":\"closed\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "인계 · 결정", "prerequisite": {"items": [{"id": "other-b", "condition": "병합 없이 배포 확인", "check": {"kind": "verify"}}, {"id": "other-c", "condition": "정상 종료", "check": {"kind": "closed"}}], "source": "user", "progress": "설계 확정", "remaining": "구현", "decision_ref": null}}
+        },
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-b\",\"condition\":\"병합 없이 배포 확인\",\"check\":{\"kind\":\"verify\"}},{\"id\":\"other-c\",\"condition\":\"정상 종료\",\"check\":{\"kind\":\"closed\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "reused", "kind": "handoff", "display": "인계 · 결정", "prerequisite": {"items": [{"id": "other-b", "condition": "병합 없이 배포 확인", "check": {"kind": "verify"}}, {"id": "other-c", "condition": "정상 종료", "check": {"kind": "closed"}}], "source": "user", "progress": "설계 확정", "remaining": "구현", "decision_ref": null}}
+        },
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-b\",\"condition\":\"병합 없이 배포 확인\",\"check\":{\"kind\":\"closed\"}},{\"id\":\"other-c\",\"condition\":\"정상 종료\",\"check\":{\"kind\":\"closed\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "conflicting_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check conflicting merge target",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "producer_kind": "handoff",
+          "producer_prerequisite": {"items": [{"id": "other-m10", "condition": "main 반영", "check": {"kind": "merge", "branch": "main", "sha": "merge_sha"}}], "source": "user", "progress": "설계 확정", "remaining": "구현", "decision_ref": null},
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"merge_sha\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "confirmed", "kind": "handoff", "display": "인계 · 결정", "prerequisite": {"items": [{"id": "other-m10", "condition": "main 반영", "check": {"kind": "merge", "branch": "main", "sha": "merge_sha"}}], "source": "user", "progress": "설계 확정", "remaining": "구현", "decision_ref": null}}
+        },
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "conflicting_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check not enabled at opening",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true},
+      "observations": [
+        {
+          "context_update": {"prerequisite_handoff": true, "prerequisite_check": true},
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-b\",\"condition\":\"병합 없이 배포 확인\",\"check\":{\"kind\":\"verify\"}},{\"id\":\"other-c\",\"condition\":\"정상 종료\",\"check\":{\"kind\":\"closed\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check without handoff",
+      "format": "v1",
+      "open": {"prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-b\",\"condition\":\"병합 없이 배포 확인\",\"check\":{\"kind\":\"verify\"}},{\"id\":\"other-c\",\"condition\":\"정상 종료\",\"check\":{\"kind\":\"closed\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check old format",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-z\",\"condition\":\"정상 종료\"}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check mixed items",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-z\",\"condition\":\"정상 종료\"},{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"merge_sha\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check missing condition",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-z\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"merge_sha\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check extra item key",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"merge_sha\"},\"approved\":true}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check wrong check type",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":\"merge\"}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check unknown kind",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"manual\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check missing merge branch",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check missing merge sha",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check extra check key",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"merge_sha\",\"approved\":true}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check closed with target",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"closed\",\"branch\":\"main\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check verify with target",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"verify\",\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check invalid branch",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"refs/heads/main\",\"sha\":\"merge_sha\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check invalid branch component",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main/.private\",\"sha\":\"merge_sha\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check invalid sha",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":\"MERGE_SHA\"}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
+    },
+    {
+      "name": "prerequisite check numeric sha",
+      "format": "v1",
+      "open": {"prerequisite_handoff": true, "prerequisite_check": true},
+      "observations": [
+        {
+          "message": {
+            "role": "assistant", "final": true, "complete": true,
+            "session": "session-A", "turn": "turn-1", "row": "dotfiles-9036c", "event_id": "event-1",
+            "text": "인계 · 결정\n@workflow-result {\"v\":1,\"kind\":\"handoff\",\"target\":\"dotfiles-9036c\",\"session\":\"session-A\",\"turn\":\"turn-1\",\"prerequisite\":{\"items\":[{\"id\":\"other-m10\",\"condition\":\"main 반영\",\"check\":{\"kind\":\"merge\",\"branch\":\"main\",\"sha\":1}}],\"source\":\"user\",\"progress\":\"설계 확정\",\"remaining\":\"구현\",\"decision_ref\":null}}"
+          },
+          "expected": {"status": "deferred", "reason": "invalid_record", "display": "인계 · 결정"}
+        }
+      ]
     }
   ]
 }

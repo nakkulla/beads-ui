@@ -2023,7 +2023,7 @@ test.each([true, false])(
     fs.mkdirSync(scripts, { recursive: true });
     fs.writeFileSync(
       path.join(scripts, 'workflow-result.py'),
-      `print('{"result_record_versions":[1],"prerequisite_handoff":true}')`
+      `print('{"result_record_versions":[1],"prerequisite_handoff":true,"prerequisite_check":true}')`
     );
     const tmux = launchingHub();
     const recordInteractiveSession = vi.fn();
@@ -2041,6 +2041,7 @@ test.each([true, false])(
         .find((call) => call[0] === 'open')
         ?.filter((_arg, index, args) => args[index - 1] === '--env') ?? [];
     expect(env.includes('WORKFLOW_PREREQUISITE_HANDOFF=1')).toBe(enabled);
+    expect(env.includes('WORKFLOW_PREREQUISITE_CHECK=1')).toBe(enabled);
     expect(env.filter((arg) => arg.startsWith('WORKFLOW_RESULT_'))).toEqual(
       enabled
         ? ['WORKFLOW_RESULT_RECORD_VERSION=1', `WORKFLOW_RESULT_ROW=${BEAD}`]
@@ -2050,7 +2051,9 @@ test.each([true, false])(
       '/ws',
       expect.objectContaining({
         conversation: expect.objectContaining({
-          ...(enabled ? { prerequisite_handoff: true } : {}),
+          ...(enabled
+            ? { prerequisite_handoff: true, prerequisite_check: true }
+            : {}),
           result_record_version: enabled ? 1 : null,
           result_record_row: BEAD
         })
