@@ -54,7 +54,10 @@ import {
   listAccountsFresh as listClaudeAccountsFresh,
   resolveCswapPath
 } from '../routes/claude-usage.js';
-import { listAccounts as listCodexAccounts } from '../routes/codex-usage.js';
+import {
+  listAccounts as listCodexAccounts,
+  listAccountsFresh as listCodexAccountsFresh
+} from '../routes/codex-usage.js';
 import { resolveSpecId } from '../spec-id.js';
 import { watchDb } from '../watcher.js';
 import { parsePrNumber } from '../workflow-enrich.js';
@@ -95,12 +98,14 @@ import {
 import { createForeignHandoffAnnouncer } from './foreign-handoff.js';
 import { isTransientGithubFailure } from './gh.js';
 import { readPushLog } from './guard-hook.js';
+import { createHistoryFeed } from './history-feed.js';
 import {
   observationVerifyPolicy,
   observedHeadSha
 } from './merge-candidates.js';
 import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';
+import { createNoticeOwner } from './notice-owner.js';
 import {
   FOLLOWUP_LOOKUP_TIMEOUT_MS,
   createNotifier,
@@ -999,6 +1004,7 @@ export function defaultProbePid(pid) {
  *   makeRunner?: (name: string) => any,
  *   accountCatalog?: ReturnType<typeof createAccountCatalog>,
  *   codexCredit?: import('./codex-switch-candidate.js').CreditLedger,
+ *   recoverCodexLimit?: import('../codex-active-limit.js').RecoverLimit,
  *   spawn_impl?: (command: string, args: string[], options: any) => any,
  *   kill_impl?: (pid: number, signal?: NodeJS.Signals|number) => void,
  *   probePid?: (pid: number|null) => { alive: boolean, started_at: number|null },
@@ -1044,7 +1050,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // history it owns is per workspace and its single-writer guarantee only holds
   // if nobody else constructs a second instance — producers (scheduler, merge
   // queue, repo-operation coordinator, ws handlers) receive THIS one.
-  const timeline = options.timeline || createBeadTimeline({ workspace_root });
+  const historyFeed = createHistoryFeed({
+    workspace_root,
+    timeline: options.timeline || createBeadTimeline({ workspace_root }),
+    snapshot: () => runtime.queueStore.snapshot(workspace_root)
+  });
+  const timeline = historyFeed.timeline;
   // The queue store is process-wide while a timeline is per workspace, so the
   // attachment is what pairs them (record-timeline-retention §7): the store may
   // only transfer a processed-terminal attempt out of `queue.json` once THIS
@@ -1333,7 +1344,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // The outward attempt-lifecycle push (UI-2yoq). Config is read per call, so a
   // machine that never opted into `[worker.notify]` pushes nothing and a toggle
   // takes effect without a restart.
-  const notify =
+  const notifier =
     options.notify ||
     createNotifier({
       getConfig,
@@ -1357,6 +1368,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             })
         }).listByMetadataField(key, value)
     });
+  const noticeOwner = createNoticeOwner({
+    workspace_root,
+    notifier: historyFeed.withNotifier(notifier),
+    feed: historyFeed
+  });
+  const notify = noticeOwner.notifier;
 
   // The `foreign_handoff` announcer (UI-k467 §3.7): the Bead timeline holds the
   // once-record, so a restart or re-observation of the same wall stays silent.
@@ -1522,7 +1539,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     createAccountCatalog({
       listClaude: listClaudeAccounts,
       listClaudeFresh: listClaudeAccountsFresh,
-      listCodex: listCodexAccounts
+      listCodex: listCodexAccounts,
+      listCodexFresh: listCodexAccountsFresh
     });
 
   // The disposition actions need the scheduler and the scheduler needs their
@@ -1554,6 +1572,11 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     options.sessionMonitors ||
     createSessionMonitors({
       store: runtime.queueStore,
+      onCodexLimit: (workspace, attempt_id) => {
+        void scheduler
+          .observeCodexRejection(workspace, attempt_id)
+          .catch(() => log('Codex rejection observation unavailable'));
+      },
       sessionLog: runtime.sessionLog,
       usage: runtime.usageStore,
       workerSessionObservations: runtime.workerSessionObservations,
@@ -1625,6 +1648,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     // The server-global credit settings the Codex switch's credit pass reads
     // (UI-9y1k §4.2).
     codexCredit: options.codexCredit || codexCreditStore(),
+    recoverCodexLimit: options.recoverCodexLimit,
     providerHealth: {
       /**
        * Forward a durable hold transition after the controller is bound.
@@ -3025,6 +3049,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     recordRetentionPoller,
     providerHealth,
     stopProviderHoldFanout,
+    historyFeed,
+    noticeOwner,
     timeline,
     repo,
     resolveBase,
@@ -3033,6 +3059,16 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     gitRun,
     workspace: workspace_root
   };
+}
+
+/** @param {string} workspace_root */
+export function getHistoryFeed(workspace_root) {
+  return ATTACHMENTS.get(keyFor(workspace_root))?.historyFeed;
+}
+
+/** @param {string} workspace_root */
+export function getNoticeOwner(workspace_root) {
+  return ATTACHMENTS.get(keyFor(workspace_root))?.noticeOwner;
 }
 
 /**
@@ -3819,7 +3855,7 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
  * poller also honors durable auto-merge/merge-queue/deployment demand; omitting
  * the provider stays silent only when none of those internal consumers exist.
  *
- * @param {{ workspaces: string[], getSubscriberCount?: (workspace: string) => number, runtime_identity?: any }} input
+ * @param {{ workspaces: string[], getSubscriberCount?: (workspace: string) => number, runtime_identity?: any,recoverCodexLimit?: import('../codex-active-limit.js').RecoverLimit }} input
  * @returns {ReturnType<typeof createWorkerAttachment>[]}
  */
 export function initWorkerRuntime(input) {
@@ -3837,6 +3873,7 @@ export function initWorkerRuntime(input) {
     let created = false;
     if (!att) {
       att = createWorkerAttachment(key, {
+        recoverCodexLimit: input.recoverCodexLimit,
         runtime_identity: input.runtime_identity,
         getSubscriberCount:
           typeof countFor === 'function' ? () => countFor(key) : undefined
@@ -5082,6 +5119,7 @@ export function __setUnattachedAdmissionCheckForTest(reader) {
  */
 export function __resetWorkerAttachmentsForTest() {
   for (const att of ATTACHMENTS.values()) {
+    att.noticeOwner?.stop();
     att.stopExternalWaitHooks?.();
     att.waitJudge?.stop();
     att.discardCoordinator?.stop?.();

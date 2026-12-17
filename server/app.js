@@ -29,13 +29,16 @@ import {
 import { agyUsageHandler } from './routes/agy-usage.js';
 import { autoPoolHandler } from './routes/auto-pool.js';
 import { claudeUsageHandler } from './routes/claude-usage.js';
+import { registerCodexActiveLimit } from './routes/codex-active-limit.js';
 import { codexSwitchCandidateHandler } from './routes/codex-switch-candidate.js';
 import { codexUsageHandler } from './routes/codex-usage.js';
 import { docHandler } from './routes/doc.js';
 import { createMaintenanceRoutes } from './routes/maintenance.js';
 import { repoOpsLogHandler } from './routes/repo-ops-log.js';
 import { repoOpsScriptHandler } from './routes/repo-ops-script.js';
+import { registerHistoryFeedRoutes } from './routes/worker-history-feed.js';
 import { registerHumanWaitRoutes } from './routes/worker-human-wait.js';
+import { registerNoticeOwnerRoutes } from './routes/worker-notice-owner.js';
 import {
   externalWaitCheckHandler,
   externalWaitGetHandler,
@@ -148,7 +151,7 @@ function freshGzipSibling(app_dir, req) {
 /**
  * Create and configure the Express application.
  *
- * @param {{ host: string, port: number, app_dir: string, root_dir: string, frontend_mode: 'live' | 'static', workspace_config?: { default_workspace: string | null }, health_probes?: { bd_probe?: () => boolean | Promise<boolean>, db_probe?: () => boolean | Promise<boolean>, bd_capability_probe?: (root_dir: string) => Promise<{ ok: boolean, diagnostics: Record<string, unknown> }> }, runtime_identity?: () => any }} config - Server configuration.
+ * @param {{ host: string, port: number, app_dir: string, root_dir: string, frontend_mode: 'live' | 'static', workspace_config?: { default_workspace: string | null }, health_probes?: { bd_probe?: () => boolean | Promise<boolean>, db_probe?: () => boolean | Promise<boolean>, bd_capability_probe?: (root_dir: string) => Promise<{ ok: boolean, diagnostics: Record<string, unknown> }> }, runtime_identity?: () => any, recoverCodexLimit?: import('./codex-active-limit.js').RecoverLimit }} config - Server configuration.
  * @returns {Express} Configured Express app instance.
  */
 export function createApp(config) {
@@ -209,6 +212,7 @@ export function createApp(config) {
   );
 
   // Enable JSON body parsing for API endpoints
+  registerCodexActiveLimit(app, config.recoverCodexLimit);
   app.use(express.json());
 
   // `/api/worker/merge-lock` is retired with the merge axis (worker-phase2 §2):
@@ -268,6 +272,8 @@ export function createApp(config) {
     workerRepoOperationSkipHandler
   );
   registerHumanWaitRoutes(app);
+  registerHistoryFeedRoutes(app);
+  registerNoticeOwnerRoutes(app);
   app.post('/api/worker/external-wait', externalWaitRegisterHandler);
   app.post('/api/worker/external-wait/:id/hold', externalWaitHoldHandler);
   app.get('/api/worker/external-wait/:id', externalWaitGetHandler);

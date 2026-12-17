@@ -7,12 +7,13 @@
 /**
  * Build the launch-time account resolver over the cached usage catalogs.
  *
- * @param {{ listClaude: () => Promise<AccountList>, listClaudeFresh?: () => Promise<AccountList>, listCodex: () => Promise<AccountList> }} deps
+ * @param {{ listClaude: () => Promise<AccountList>, listClaudeFresh?: () => Promise<AccountList>, listCodex: () => Promise<AccountList>, listCodexFresh?:()=>Promise<AccountList> }} deps
  */
 export function createAccountCatalog({
   listClaude,
   listClaudeFresh = listClaude,
-  listCodex
+  listCodex,
+  listCodexFresh = listCodex
 }) {
   /** @type {Set<CatalogObserver>} */
   const claude_observers = new Set();
@@ -66,10 +67,11 @@ export function createAccountCatalog({
      * no `activeCodex`/`readCodex` twin: codex-auth exposes the durable key and
      * its usage windows, and nothing else this worker consumes.
      *
+     * @param {{fresh?:boolean}} [options]
      * @returns {Promise<{ ok: true, accounts: Account[], active_key: string|null }|{ ok: false, reason: string }>}
      */
-    async listCodex() {
-      const listed = await listCodex();
+    async listCodex({ fresh = false } = {}) {
+      const listed = await (fresh ? listCodexFresh : listCodex)();
       if (!listed.ok) {
         return { ok: false, reason: 'codex_account_list_unavailable' };
       }

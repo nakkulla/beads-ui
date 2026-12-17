@@ -9,6 +9,7 @@ import {
 } from './automation-schedule.js';
 import { createClaudeActiveReturn } from './claude-active-return.js';
 import { printServerUrl } from './cli/daemon.js';
+import { reserveLimitSwitch } from './codex-active-limit.js';
 import {
   ACTIVE_RETURN_INTERVAL_MS,
   createCodexActiveReturn
@@ -142,6 +143,7 @@ let app;
 try {
   app = createApp({
     ...config,
+    recoverCodexLimit: (limit) => codex_active_return.recoverLimit(limit),
     runtime_identity: () => runtime_identity
   });
 } catch (err) {
@@ -332,7 +334,10 @@ registerAgySwitchNotifier((message) => {
 const run_codex_switch = createAccountSwitchRunner({ provider: 'codex' });
 const codex_active_return = createCodexActiveReturn({
   balanceCredit: codexCreditStore(),
-  listAccounts: () => listCodexAccounts(),
+  listAccounts: () => listCodexAccounts({ retry_unavailable: true }),
+  reserveSwitch: reserveLimitSwitch,
+  report: ({ at, reason }) =>
+    console.info('codex active login', new Date(at).toISOString(), reason),
   listAccountsFresh: () => listCodexAccountsFresh(),
   settingsOf: (provider) => activeSwitchSettingsOf(provider),
   departures: active_login_departures,
@@ -367,8 +372,7 @@ subscribeAccountListObservations((list) => {
 // Hermes's own openai-codex pool puts the same account first after every
 // Codex switch, manual or automatic (UI-ow0x).
 installHermesCodexFollow();
-// The Codex timer otherwise arms only on an observed trigger; a departure
-// record that survived the restart arms it here so the return still happens.
+// Read the shared cache on the ordinary cadence even without a usage view.
 codex_active_return.start();
 
 // Claude active-account return (UI-btp3 §4, UI-32oq §4.2): the same flow,
@@ -441,9 +445,6 @@ setInterval(() => {
   checkActiveBalance('codex');
 }, ACTIVE_RETURN_INTERVAL_MS).unref();
 
-// A settings write hands both passes one judgment at once: the Codex timer is
-// idle until a trigger, and a changed default or a switch turned off ends a
-// departure record at the top of the next pass (UI-32oq §4.2 rule 5).
 async function checkAgyReturn() {
   try {
     await checkAgyActiveAccount(
@@ -456,6 +457,7 @@ async function checkAgyReturn() {
 setInterval(checkAgyReturn, ACTIVE_RETURN_INTERVAL_MS).unref();
 checkAgyReturn();
 onLimitPolicySettingsChanged((next, previous) => {
+  codex_active_return.syncTimer();
   const balance_fields = /** @type {const} */ ([
     'balance_enabled',
     'balance_min_delta_pct',
@@ -594,6 +596,7 @@ server.listen(config.port, config.host, async () => {
     // identity `/healthz` serves, so it reads the published one rather than
     // deriving a second source_sha of its own.
     initWorkerRuntime({
+      recoverCodexLimit: codex_active_return.recoverLimit,
       workspaces: Array.from(worker_roots),
       getSubscriberCount: pollDemandFor,
       runtime_identity

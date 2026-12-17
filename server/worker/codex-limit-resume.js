@@ -1,20 +1,9 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import {
-  acquireSwitchLock,
-  createAccountSwitchRunner,
-  performAccountSwitch,
-  releaseSwitchLock
-} from '../routes/account-switch.js';
-import { invalidateCache, listAccountsFresh } from '../routes/codex-usage.js';
-import {
-  selectCodexSwitchCandidate,
-  workspaceIdOf
-} from './codex-switch-candidate.js';
+import { accountHash } from '../codex-active-limit.js';
 import { providerTargetScope } from './provider-holds.js';
 import { SESSION_LANE_PANE_MARKER } from './tmux-launcher.js';
 
@@ -41,7 +30,6 @@ async function readJson(command, args) {
 }
 
 export const codexLimitIO = {
-  list: () => listAccountsFresh(),
   /** @param {string[]} args */
   hub: (args) => readJson(path.join(os.homedir(), 'bin', 'session-hub'), args),
   /**
@@ -57,37 +45,8 @@ export const codexLimitIO = {
       sid,
       String(start),
       String(end)
-    ]),
-  /** @param {number} number */
-  switchAccount: (number) =>
-    performAccountSwitch({
-      provider: 'codex',
-      account_number: number,
-      runSwitch: createAccountSwitchRunner({ provider: 'codex' }),
-      invalidateUsageCache: invalidateCache
-    })
+    ])
 };
-
-/** Match the guardian's Python json.dumps((user, workspace)) encoding.
- *
- * @param {string} key
- */
-function accountHash(key) {
-  const parts = key.split('::');
-  if (parts.length !== 2 || parts.some((part) => !part.trim())) {
-    return null;
-  }
-  const encoded = parts
-    .map((part) => JSON.stringify(part))
-    .join(', ')
-    .replace(
-      /[\u007f-\uffff]/g,
-      (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')
-    );
-  return createHash('sha256')
-    .update('[' + encoded + ']')
-    .digest('hex');
-}
 
 /**
  * @param {object} input
@@ -100,7 +59,10 @@ function accountHash(key) {
  * @param {()=>Promise<boolean>} input.current
  * @param {()=>import('./queue-store.js').ProviderLimitPolicy} input.policy
  * @param {()=>import('./queue-store.js').Queue['provider_hold']} input.holds
- * @param {import('./codex-switch-candidate.js').CreditLedger} [input.credit]
+ * @param {string} input.workspace
+ * @param {string} input.attempt_id
+ * @param {import('../codex-active-limit.js').RecoverLimit} [input.recover]
+ * @param {(reason:string)=>void} [input.report]
  */
 export async function resumeCodexLimit(input) {
   const { io = codexLimitIO, session_id, pane, bead, file, turn } = input;
@@ -122,8 +84,8 @@ export async function resumeCodexLimit(input) {
   if (input.policy().mode !== 'switch') {
     return '한도 대기 모드';
   }
-  if (!acquireSwitchLock('codex')) {
-    return '다른 계정 전환 진행 중';
+  if (!input.recover) {
+    return '공용 계정 전환 서비스 확인 불가';
   }
   let reason = '실패 요청과 창 소유권 확인 불가';
   try {
@@ -160,102 +122,53 @@ export async function resumeCodexLimit(input) {
     if (original.session_id !== session_id || !original.turn_account_id) {
       return reason;
     }
-    const listed = await io.list().catch(() => null);
-    if (!listed?.ok) {
-      return { pending: '계정 목록 조회 실패' };
-    }
-    const { accounts, active_key } = listed;
-    const failed = accounts.filter(
-      (row) => accountHash(row.key) === original.turn_account_id
-    );
-    if (failed.length !== 1) {
-      return reason;
-    }
-    const from = failed[0].key;
-    const active_row = accounts.find((row) => row.key === active_key);
     if (
-      !active_key ||
-      !accountHash(active_key) ||
-      accounts.filter((row) => row.key === active_key).length !== 1 ||
       original.application !== 'applied' ||
-      original.account_id !== accountHash(active_key)
+      !/^[a-f0-9]{64}$/.test(original.account_id) ||
+      !/^[a-f0-9]{64}$/.test(original.turn_account_id)
     ) {
       return '활성 로그인과 창 적용 계정 확인 불가';
     }
-    if (
-      active_key !== from &&
-      (active_row?.status !== 'ok' ||
-        !active_row.windows.length ||
-        active_row.windows.some((window) => !Number.isFinite(window.pct)))
-    ) {
-      return '활성 계정 가용성 확인 불가';
-    }
-    const choose = () => {
-      const policy = input.policy();
-      const targets = input.holds().codex?.targets ?? [];
-      if (
-        policy.mode !== 'switch' ||
-        targets.some((target) => providerTargetScope(target) !== 'account')
-      ) {
-        return null;
-      }
-      const allowed = policy.accounts.filter(
-        (key) => accountHash(key) && workspaceIdOf(key) !== workspaceIdOf(from)
-      );
-      const options = {
-        accounts,
-        allowed,
-        current_account: from,
-        held_accounts: targets
-          .map((target) => target.account)
-          .filter((key) => typeof key === 'string'),
-        policy,
-        credit: input.credit
-      };
-      const active = selectCodexSwitchCandidate({
-        ...options,
-        allowed: allowed.filter((key) => key === active_key)
-      });
-      return active.decision === 'switch'
-        ? active
-        : selectCodexSwitchCandidate(options);
-    };
-    const candidate = choose();
-    if (!candidate || candidate.decision !== 'switch') {
-      return '허용된 다른 워크스페이스에 가용 계정 없음';
-    }
-    const { key, number } = candidate;
-    const target = accountHash(key);
-    if (
-      !target ||
-      !number ||
-      accounts.filter((row) => row.number === number).length !== 1
-    ) {
-      return '대상 계정 확인 불가';
-    }
     const ready = async () => {
-      if (!(await input.current())) {
-        return false;
-      }
       const checked = await inspect();
-      const selected = choose();
       return (
         checked.ok &&
         checked.binding === proof.binding &&
         checked.owner_pid === proof.owner_pid &&
-        selected?.decision === 'switch' &&
-        selected.key === key
+        (await input.current())
       );
     };
-    if (key !== active_key) {
-      if (!(await ready())) {
-        return '실패 요청 또는 전환 조건 변경';
+    reason = '계정 전환 결과 불명';
+    const outcome = await input.recover(
+      {
+        request_id: turn.digest,
+        failed_account_id: original.turn_account_id,
+        limit_kind: turn.limit_kind,
+        ...(turn.resets_at === null
+          ? {}
+          : { resets_at: Math.ceil(turn.resets_at / 1000) })
+      },
+      {
+        workspace: input.workspace,
+        attempt_id: input.attempt_id,
+        session_id,
+        pane,
+        ready,
+        policy: input.policy,
+        applied_account_id: original.account_id
       }
-      reason = '계정 전환 결과 불명';
-      if (!(await io.switchAccount(number)).ok) {
-        return reason;
+    );
+    if (!('target_account_id' in outcome)) {
+      if (outcome.reason === 'list_unavailable') {
+        return { pending: '계정 목록 조회 실패' };
       }
+      return outcome.status === 'unknown'
+        ? reason
+        : '공용 전환 보류 · 가용 계정 또는 전환 조건 확인 필요 (' +
+            outcome.reason +
+            ')';
     }
+    const target = outcome.target_account_id;
     reason = '대상 계정 적용 확인 불가';
     for (let i = 0; i < 6; i++) {
       const applied = await report();
@@ -264,9 +177,22 @@ export async function resumeCodexLimit(input) {
         applied.application === 'applied' &&
         applied.account_id === target
       ) {
-        if (!(await ready())) {
+        const checked = await ready();
+        const policy = input.policy();
+        const held = input.holds().codex?.targets ?? [];
+        if (
+          !checked ||
+          policy.mode !== 'switch' ||
+          !policy.accounts.some((key) => accountHash(key) === target) ||
+          held.some(
+            (row) =>
+              providerTargetScope(row) !== 'account' ||
+              (row.account && accountHash(row.account) === target)
+          )
+        ) {
           return '실패 요청 또는 전환 조건 변경';
         }
+        input.report?.('login_applied');
         reason = '재개 결과 불명';
         const result = await io.hub([
           ...args,
@@ -280,6 +206,7 @@ export async function resumeCodexLimit(input) {
           result.delivered === true &&
           result.outcome === 'delivered'
         ) {
+          input.report?.('resumed');
           return '';
         }
         if (result.outcome === 'refused') {
@@ -291,7 +218,7 @@ export async function resumeCodexLimit(input) {
         }
         return reason;
       }
-      if (key === active_key || applied.account_id !== original.account_id) {
+      if (applied.account_id !== original.account_id) {
         break;
       }
       await delay(500);
@@ -299,7 +226,5 @@ export async function resumeCodexLimit(input) {
     return reason;
   } catch {
     return reason;
-  } finally {
-    releaseSwitchLock('codex');
   }
 }

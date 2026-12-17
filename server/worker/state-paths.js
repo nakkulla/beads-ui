@@ -60,6 +60,16 @@ export function workspaceStateDir(workspace_root) {
 }
 
 /** @param {string} workspace_root */
+export function historyFeedPath(workspace_root) {
+  return path.join(workspaceStateDir(workspace_root), 'history-feed.jsonl');
+}
+
+/** @param {string} workspace_root */
+export function noticeOwnerPath(workspace_root) {
+  return path.join(workspaceStateDir(workspace_root), 'notice-owner.json');
+}
+
+/** @param {string} workspace_root */
 export function historicalReviewEvidencePath(workspace_root) {
   return path.join(
     workspaceStateDir(workspace_root),

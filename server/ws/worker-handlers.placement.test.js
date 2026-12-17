@@ -25,6 +25,7 @@ import { setConnWorkspace } from './context.js';
 import {
   decorateQueue,
   handleWorkerPlacementRejudge,
+  handleWorkerQueuePlace,
   handleWorkerQueuePlaceBundle,
   handleWorkerQueueReplan
 } from './worker-handlers.js';
@@ -591,6 +592,27 @@ function conflictQueue(mode) {
   });
   return store;
 }
+
+test('marks only the single bead selected in the UI', async () => {
+  const store = conflictQueue('append');
+  const socket = /** @type {any} */ ({ send: vi.fn() });
+  setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+  vi.spyOn(Date, 'now').mockReturnValue(123);
+
+  await handleWorkerQueuePlace(socket, {
+    id: 'single',
+    type: 'worker-queue-place',
+    payload: {
+      bead_id: 'A',
+      expected_revision: store.snapshot(WS).revision,
+      request_ref: 'ignored'
+    }
+  });
+
+  expect(store.snapshot(WS).request_origins).toEqual({
+    A: { source: 'ui_placement', at: 123 }
+  });
+});
 
 test('applies a warned replan as one queue revision', async () => {
   const store = conflictQueue('replan');

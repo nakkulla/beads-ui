@@ -86,7 +86,10 @@ import {
   normalizeProviderLimitPolicyEntry
 } from '../limit-policy-settings.js';
 import { debug } from '../logging.js';
-import { isSwitchInFlight } from '../routes/account-switch.js';
+import {
+  afterCodexSwitch,
+  isSwitchInFlight
+} from '../routes/account-switch.js';
 import {
   agyAccountIsolation,
   listAgyAccounts,
@@ -174,7 +177,8 @@ import { resumeCodexLimit } from './codex-limit-resume.js';
 import {
   WINDOW_LIMIT_PCT,
   selectCodexSwitchCandidate,
-  windowsHaveRoom
+  windowsHaveRoom,
+  workspaceIdOf
 } from './codex-switch-candidate.js';
 import { forAttempt, sharedCommands } from './command-cpu.js';
 import {
@@ -331,6 +335,7 @@ import {
   liftDelegation,
   observeClaudeLaunch
 } from './runner/claude.js';
+import { isWorkspaceCreditLimit } from './runner/codex-outage.js';
 import { isShellCompletion } from './runner/codex.js';
 import {
   judgeCodexHookLoad,
@@ -1126,7 +1131,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * without it either.
  * @property {(runner_name: string) => { name: string, spawn: (bead: any, workspace: string, settings: any) => RunnerHandle }} makeRunner
  * @property {typeof acquireClaudeLaunch} [acquireClaudeLaunch]
- * @property {{ resolveClaude: (email: string) => Promise<any>, resolveCodex: (key: string) => Promise<any>, readClaude?: (email: string) => Promise<any>, activeClaude?: (options?: {fresh?: boolean}) => Promise<any>, listClaude?: () => Promise<any>, listCodex?: () => Promise<any> }} [accountCatalog]
+ * @property {{ resolveClaude: (email: string) => Promise<any>, resolveCodex: (key: string) => Promise<any>, readClaude?: (email: string) => Promise<any>, activeClaude?: (options?: {fresh?: boolean}) => Promise<any>, listClaude?: () => Promise<any>, listCodex?: (options?:{fresh?:boolean}) => Promise<any> }} [accountCatalog]
  * @property {() => { from: { number: number, email: string|null }|null, to: { number: number, email: string|null }, at: number }|null} [recentClaudeSwitch]
  * The last Claude switch that moved the active login (UI-btp3 §4.1). An
  * accountless Claude attempt's error settled within
@@ -1140,6 +1145,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {string} [codexRoot]
  * @property {import('./codex-switch-candidate.js').CreditLedger} [codexCredit]
  * @property {typeof import('./codex-limit-resume.js').codexLimitIO} [codexLimitIO]
+ * @property {import('../codex-active-limit.js').RecoverLimit} [recoverCodexLimit]
  * @property {(runner:'claude'|'codex') => import('./balance-runtime.js').BalanceObservation} [peekBalanceAccounts]
  * The server-global Codex credit settings and today's consumption (UI-9y1k
  * §4.3). Absent wiring reads as every account's credits off, so a Codex
@@ -2047,6 +2053,7 @@ export function interactiveTurnState(running, attention) {
  *   onConditionRecheck: (listener: (workspace: string) => Promise<unknown>) => () => void,
  *   observeQuickfixDeployWaits: (workspace: string) => void,
  *   reconcileInteractiveSessions: (workspace: string) => Promise<void>,
+ *   observeCodexRejection: (workspace:string,attempt_id:string)=>Promise<void>,
  *   conversationHandoff: (workspace: string, input: { bead_id: string, attempt_id: string|null }) => Promise<{ ok: boolean, reason: string|null, pending?: boolean }>,
  *   sweepClosedQueue: (workspace: string, statuses: Record<string, string>) => void,
  *   activeBeadIds: (workspace: string) => Set<string>,
@@ -3455,9 +3462,10 @@ export function createScheduler(deps) {
    * Read switch candidates without turning unavailable usage into evidence.
    *
    * @param {string} runner
+   * @param {boolean} [fresh]
    * @returns {Promise<import('./account-catalog.js').Account[]>}
    */
-  async function providerSwitchAccounts(runner) {
+  async function providerSwitchAccounts(runner, fresh = false) {
     const list =
       runner === 'codex'
         ? deps.accountCatalog?.listCodex
@@ -3466,7 +3474,10 @@ export function createScheduler(deps) {
       return [];
     }
     try {
-      const listed = await list.call(deps.accountCatalog);
+      const listed =
+        fresh && runner === 'codex'
+          ? await deps.accountCatalog.listCodex?.({ fresh: true })
+          : await list.call(deps.accountCatalog);
       return listed?.ok && Array.isArray(listed.accounts)
         ? listed.accounts
         : [];
@@ -3481,7 +3492,7 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} runner
    * @param {string|null} current_account
-   * @param {{ catalog_accounts?: import('./account-catalog.js').Account[], kind?: 'reactive'|'preempt', exclude_same_workspace?: boolean }} [options]
+   * @param {{ catalog_accounts?: import('./account-catalog.js').Account[], kind?: 'reactive'|'preempt', exclude_same_workspace?: boolean, fresh?:boolean }} [options]
    * @returns {Promise<string|null>}
    */
   async function selectProviderSwitchAccount(
@@ -3497,7 +3508,8 @@ export function createScheduler(deps) {
       }
     }
     const accounts =
-      options.catalog_accounts || (await providerSwitchAccounts(runner));
+      options.catalog_accounts ||
+      (await providerSwitchAccounts(runner, options.fresh));
     const policy = providerLimitPolicyOf(workspace, runner);
     const allowed = policy.accounts;
     if (policy.mode !== 'switch' || allowed.length === 0) {
@@ -3514,9 +3526,18 @@ export function createScheduler(deps) {
       }
     }
     if (runner === 'codex') {
+      const excluded = options.exclude_same_workspace
+        ? workspaceIdOf(current_account)
+        : null;
       const decision = selectCodexSwitchCandidate({
         accounts,
-        allowed,
+        allowed:
+          excluded === null
+            ? allowed
+            : allowed.filter(
+                (key) =>
+                  workspaceIdOf(key) !== excluded && workspaceIdOf(key) !== null
+              ),
         current_account,
         held_accounts,
         policy,
@@ -10085,6 +10106,13 @@ export function createScheduler(deps) {
       200
     );
     const usage_limit = isProviderUsageLimitDetail(outage.detail);
+    const limit_kind =
+      classified.target?.limit_kind ??
+      (target_runner === 'codex' &&
+      usage_limit &&
+      isWorkspaceCreditLimit(outage.message)
+        ? 'workspace_credits'
+        : undefined);
     const target_kind =
       usage_limit || outage.detail === 'access_disabled'
         ? 'usage_limit'
@@ -10103,8 +10131,8 @@ export function createScheduler(deps) {
             target_runner,
             classified.account,
             {
-              exclude_same_workspace:
-                classified.target?.limit_kind === 'workspace_credits'
+              exclude_same_workspace: limit_kind === 'workspace_credits',
+              fresh: target_runner === 'codex'
             }
           )
         : null;
@@ -10184,9 +10212,7 @@ export function createScheduler(deps) {
         resets_at: outage.resets_at,
         rearm_count: 0,
         attempt_ids: [attempt_id],
-        ...(classified.target?.limit_kind === undefined
-          ? {}
-          : { limit_kind: classified.target.limit_kind })
+        ...(limit_kind === undefined ? {} : { limit_kind })
       },
       ...(cross_runner ? { cross_runner: true } : {}),
       ...(usage_limit && !cross_runner
@@ -10939,6 +10965,11 @@ export function createScheduler(deps) {
           } else if (
             !fallback_used &&
             !strict_preserved &&
+            !(
+              failed_record.runner === 'codex' &&
+              failed_record.auto_resume_kind === 'account_switch' &&
+              isProviderUsageLimitCause(source?.cause)
+            ) &&
             !failed_record.forked_from_session_id &&
             (!failed_record.auto_resume_kind ||
               source?.cause !== 'provider_outage:credential') &&
@@ -14546,6 +14577,42 @@ export function createScheduler(deps) {
     return withInteractiveLock(workspace, () =>
       reconcileInteractivePass(workspace)
     );
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   */
+  function observeCodexRejection(workspace, attempt_id) {
+    return withInteractiveLock(workspace, async () => {
+      const listing = await deps.interactiveLauncher?.listPanesExtended(
+        SESSION_LANE_PANE_MARKER,
+        true
+      );
+      const queue = deps.store.snapshot(workspace);
+      const attempt = queue.attempts[attempt_id];
+      if (
+        !listing?.ok ||
+        attempt?.runner !== 'codex' ||
+        !automaticImplementationHub(attempt) ||
+        !sessionLaneJudgeable(attempt_id, attempt) ||
+        attempt.control ||
+        attempt.hub_close_intent ||
+        attempt.withdrawn ||
+        latestImplementationAttempt(queue, attempt.bead_id) !== attempt ||
+        discardActive(queue, attempt)
+      ) {
+        return;
+      }
+      await forAttempt(workspace, attempt.bead_id, attempt_id, () =>
+        observeHubAttempt(
+          workspace,
+          attempt,
+          listing.rows,
+          queue.interactive_sessions[attempt.bead_id + ':' + SESSION_LANE_KIND]
+        )
+      );
+    });
   }
 
   /**
@@ -21433,7 +21500,8 @@ export function createScheduler(deps) {
             }
           );
           return location.locality === 'local' ? location.file : null;
-        }
+        },
+        wakeCodexLimit
       );
     } catch {
       log('session activity unavailable');
@@ -22638,6 +22706,30 @@ export function createScheduler(deps) {
       });
     }
     /**
+     * @param {string} attempt_id
+     * @param {string} session_id
+     */
+    function wakeCodexLimit(attempt_id, session_id) {
+      void withInteractiveLock(workspace, async () => {
+        const queue = deps.store.snapshot(workspace);
+        const live = queue.attempts[attempt_id];
+        const key = live?.bead_id + ':' + SESSION_LANE_KIND;
+        const record = queue.interactive_sessions[key];
+        if (
+          live?.status === 'running' &&
+          live.session_id === session_id &&
+          live.runner === 'codex' &&
+          live.transport === 'hub' &&
+          live.exec === 'session' &&
+          record?.attempt_id === attempt_id &&
+          record.session_id === session_id &&
+          awaitingStart(key, record)
+        ) {
+          await observeCodexLimit(key, record, live, session_id);
+        }
+      }).catch(() => log('Codex limit event unavailable'));
+    }
+    /**
      * @param {string} key
      * @param {import('./queue-store.js').InteractiveSession} record
      * @param {import('./queue-store.js').Attempt} attempt
@@ -22720,7 +22812,11 @@ export function createScheduler(deps) {
         return (
           awaitingStart(key, record) &&
           queue.interactive_sessions[key].session_id === session_id &&
+          queue.interactive_sessions[key].turn_state !== 'question' &&
           live?.status === 'running' &&
+          !live.withdrawn &&
+          !deps.store.humanWaitBlocked?.(workspace, attempt.bead_id) &&
+          !discardActive(queue, live) &&
           live.hub_phase === 'live' &&
           !live.control &&
           !live.hub_close_intent &&
@@ -22740,6 +22836,9 @@ export function createScheduler(deps) {
         providerLimitPolicyOf(workspace, 'codex').mode === 'switch' &&
         isSwitchInFlight('codex')
       ) {
+        afterCodexSwitch(turn.digest, () =>
+          wakeCodexLimit(attempt.attempt_id, session_id)
+        );
         display('다른 계정 전환 진행 중');
         return true;
       }
@@ -22755,6 +22854,10 @@ export function createScheduler(deps) {
           ? '질문 또는 권한 대기 중'
           : await resumeCodexLimit({
               io: deps.codexLimitIO,
+              recover: deps.recoverCodexLimit,
+              attempt_id: attempt.attempt_id,
+              workspace,
+              report: (reason) => log('Codex limit %d %s', now(), reason),
               session_id,
               pane: record.pane_id,
               bead: attempt.bead_id,
@@ -22762,8 +22865,7 @@ export function createScheduler(deps) {
               turn,
               current,
               policy: () => providerLimitPolicyOf(workspace, 'codex'),
-              holds: () => snapshot().provider_hold,
-              credit: deps.codexCredit
+              holds: () => snapshot().provider_hold
             });
       // A read-only failure gets one more observation. No switch or send
       // outcome, including timeout, can replenish this budget.
@@ -27152,6 +27254,13 @@ export function createScheduler(deps) {
     // `occupiedBeadIds` judge an unclaimed attempt only.
     claimed.delete(bead_id);
     if (automatic) {
+      if (runner_name === 'codex') {
+        const live = deps.store.snapshot(workspace).attempts[attempt_id];
+        // The tail reader tolerates the launcher's initial file-creation race.
+        if (live?.log_path) {
+          deps.sessionMonitors?.start?.(workspace, live);
+        }
+      }
       startLivePreemptPolling(workspace);
       startUsageReceiptPolling(workspace, attempt_id);
       startDelegationPolling(workspace, attempt_id);
@@ -31158,6 +31267,17 @@ export function createScheduler(deps) {
         } else if (prior.status === 'waiting' && prior.cause_detail?.recovery) {
           result = { ok: false, reason: 'recovery_wait' };
         } else if (
+          prior.runner === 'codex' &&
+          isProviderUsageLimitCause(prior.cause) &&
+          prior.auto_resume_kind === 'account_switch' &&
+          prior.resumed_from &&
+          isProviderUsageLimitCause(
+            current.attempts[prior.resumed_from]?.cause
+          ) &&
+          current.attempts[prior.resumed_from]?.session_id === prior.session_id
+        ) {
+          result = { ok: false, reason: 'auto_resume_cap' };
+        } else if (
           locked &&
           resume_kind !== 'account_switch' &&
           !agy_credential &&
@@ -33349,6 +33469,9 @@ export function createScheduler(deps) {
       if (
         prior_attempt_choice ||
         strict_preserved ||
+        (account_switch &&
+          runner_name === 'codex' &&
+          isProviderUsageLimitCause(prior.cause)) ||
         ladder_retry ||
         credential_recovery
       ) {
@@ -39516,6 +39639,7 @@ export function createScheduler(deps) {
     onConditionRecheck,
     observeQuickfixDeployWaits,
     reconcileInteractiveSessions,
+    observeCodexRejection,
     conversationHandoff,
     sweepClosedQueue,
     activeBeadIds,

@@ -75,6 +75,8 @@
  * or a departure record stands.
  * @property {string} effect - The notice line on when the new login applies.
  * @typedef {Object} ActiveReturnDeps
+ * @property {(request_id:string)=>boolean} [reserveSwitch]
+ * @property {(event:{at:number,reason:string})=>void} [report]
  * @property {() => Promise<AccountListRead>} listAccounts - The cached list
  * the timer re-reads.
  * @property {() => Promise<AccountListRead>} listAccountsFresh - The
@@ -115,6 +117,7 @@
 import { accountDisplayName } from '../app/utils/account-display-name.js';
 import { clockOf } from '../app/utils/active-login-return.js';
 import { createDepartureStore } from './active-login-return-store.js';
+import { accountHash } from './codex-active-limit.js';
 import { balanceEnabled } from './worker/balance-account.js';
 import {
   selectCodexSwitchCandidate,
@@ -244,6 +247,23 @@ export function createActiveReturn(rules, deps) {
   /** @type {any} */
   let timer = null;
   let pass_running = false;
+  let recovering = 0;
+  let watching = false;
+  /** @type {Promise<void>} */
+  let pending = Promise.resolve();
+  /** @type {Set<string>} */
+  const reservations = new Set();
+  /** @type {{key:string,fetched:string}|null} */
+  let rejected_snapshot = null;
+
+  /** @param {string} reason */
+  function report(reason) {
+    try {
+      deps.report?.({ at: now(), reason });
+    } catch {
+      // Reporting cannot change a confirmed login or stall the next pass.
+    }
+  }
 
   /**
    * The settings when they allow an automatic switch at all: `auto_switch`
@@ -349,6 +369,16 @@ export function createActiveReturn(rules, deps) {
     if (!row || row.status !== 'ok' || !Number.isInteger(row.number)) {
       return false;
     }
+    // A delayed usage snapshot already contradicted by a rejection is not
+    // proof that the default recovered. Wait for a newer usage observation.
+    if (
+      record.until === null &&
+      rejected_snapshot &&
+      rejected_snapshot.key === row.key &&
+      rejected_snapshot.fetched === row.fetchedAt
+    ) {
+      return false;
+    }
     const windows = judgedWindowsOf(row);
     return (
       windows.length > 0 &&
@@ -365,18 +395,39 @@ export function createActiveReturn(rules, deps) {
   /**
    * Snapshot every readable registered queue, in workspace key order.
    *
+   * @param {import('./codex-active-limit.js').WorkerOwner} [owner]
+   * @param {boolean} [strict]
    * @returns {any[]}
    */
-  function readQueues() {
+  function readQueues(owner, strict = false) {
     /** @type {{ key: string, queue: any }[]} */
     const queues = [];
     for (const workspace of deps.listWorkspaces()) {
       try {
-        queues.push({
-          key: workspace.key,
-          queue: deps.queueSnapshot(workspace.key)
-        });
+        let queue = deps.queueSnapshot(workspace.key);
+        // Only the verified, idle Worker pane reporting its own refusal is
+        // exempt from the running accountless process guard.
+        if (owner && workspace.key === owner.workspace) {
+          const attempt = queue.attempts[owner.attempt_id];
+          if (
+            attempt?.status === 'running' &&
+            attempt.exec === 'session' &&
+            attempt.runner === 'codex' &&
+            attempt.transport === 'hub' &&
+            !attempt.codex_account &&
+            attempt.session_id === owner.session_id &&
+            attempt.interactive?.pane_id === owner.pane
+          ) {
+            const attempts = { ...queue.attempts };
+            delete attempts[owner.attempt_id];
+            queue = { ...queue, attempts };
+          }
+        }
+        queues.push({ key: workspace.key, queue });
       } catch {
+        if (strict) {
+          throw new Error('queue_unavailable');
+        }
         // An unreadable queue contributes no running or held account.
       }
     }
@@ -423,9 +474,10 @@ export function createActiveReturn(rules, deps) {
    *
    * @param {{ ok: true, accounts: any[] }} list
    * @param {boolean} locked - The confirm stage already holds the lock.
+   * @param {{limit:import('./codex-active-limit.js').CodexLimit,queues:any[]}} [rejection]
    * @returns {Assessment}
    */
-  function judge(list, locked) {
+  function judge(list, locked, rejection) {
     const settings = switchingSettings();
     if (settings === null) {
       return { kind: 'off' };
@@ -454,9 +506,10 @@ export function createActiveReturn(rules, deps) {
       exhausted_pct
     );
     /** @type {ReturnType<typeof readQueues> | undefined} */
-    let queues;
+    let queues = rejection?.queues;
     let credits_remain = false;
     if (
+      !rejection &&
       balancing &&
       provider === 'codex' &&
       triggered.length > 0 &&
@@ -477,11 +530,18 @@ export function createActiveReturn(rules, deps) {
         }).decision === 'switch';
     }
     const exhausted = credits_remain ? [] : triggered;
+    if (rejection?.limit.resets_at !== undefined) {
+      exhausted.push({
+        key: 'usage_limit',
+        pct: exhausted_pct,
+        resetsAt: new Date(rejection.limit.resets_at * 1000).toISOString()
+      });
+    }
     const returning =
       !balancing &&
       record !== null &&
       returnDue(record, list.accounts, settings, !locked);
-    if (exhausted.length === 0 && !returning) {
+    if (!rejection && exhausted.length === 0 && !returning) {
       return { kind: 'clear', forget };
     }
     if (!locked && deps.isLocked(provider)) {
@@ -514,7 +574,7 @@ export function createActiveReturn(rules, deps) {
           record
         };
       }
-      if (exhausted.length === 0) {
+      if (!rejection && exhausted.length === 0) {
         return { kind: 'none', reason: 'default_unavailable', forget };
       }
     }
@@ -570,16 +630,30 @@ export function createActiveReturn(rules, deps) {
    * @returns {Promise<void>}
    */
   function evaluateNow() {
+    if (watching && !rules.always_on && switchingSettings() === null) {
+      syncTimer();
+      return Promise.resolve();
+    }
     return Promise.resolve()
       .then(() => deps.listAccounts())
       .then((list) => observe(list))
       .catch((err) => {
+        report('list_unavailable');
         log(`${provider} active return tick failed: %o`, err);
       });
   }
 
   function tick() {
     void evaluateNow().then(() => deps.balanceAfterTick?.());
+  }
+
+  function syncTimer() {
+    forgetUnbackedRecord();
+    if (rules.always_on || switchingSettings() !== null) {
+      startTimer();
+    } else {
+      stopTimer();
+    }
   }
 
   /**
@@ -590,6 +664,10 @@ export function createActiveReturn(rules, deps) {
    * @param {Assessment} outcome
    */
   function settle(outcome) {
+    if (watching) {
+      syncTimer();
+      return;
+    }
     if (rules.always_on) {
       return;
     }
@@ -671,6 +749,7 @@ export function createActiveReturn(rules, deps) {
     const to = confirmed.candidate;
     const result = await deps.switchAccount(to.number);
     if (!result?.ok) {
+      report('switch_failed');
       log(
         `${provider} active return switch #%d -> #%d failed: %s`,
         from.number,
@@ -680,6 +759,7 @@ export function createActiveReturn(rules, deps) {
       return;
     }
     const record = recordAfterSwitch(confirmed);
+    report(confirmed.returning ? 'returned' : 'switched');
     if (confirmed.returning) {
       log(
         `${provider} active return went back to the default #%d -> #%d`,
@@ -729,9 +809,11 @@ export function createActiveReturn(rules, deps) {
     forgetUnbackedRecord();
     // A failed read decides nothing and leaves the timer as it was.
     if (!isList(list)) {
+      report('list_unavailable');
       return;
     }
     const first = judge(list, false);
+    report(first.kind === 'none' ? first.reason : first.kind);
     settle(first);
     if (
       !acts(first) ||
@@ -745,11 +827,13 @@ export function createActiveReturn(rules, deps) {
     try {
       const fresh = await deps.listAccountsFresh();
       if (!isList(fresh)) {
+        report('confirm_unavailable');
         return;
       }
       // From here to `switchAccount` nothing awaits: the settings, record and
       // queues the judgment reads are the ones the switch acts on.
       const confirmed = judge(fresh, true);
+      report(confirmed.kind === 'none' ? confirmed.reason : confirmed.kind);
       if (confirmed.kind !== 'off' && confirmed.forget) {
         departures.clear(provider);
         log(
@@ -767,6 +851,212 @@ export function createActiveReturn(rules, deps) {
   }
 
   /**
+   * @param {import('./codex-active-limit.js').CodexLimit} limit
+   * @param {import('./codex-active-limit.js').WorkerOwner} [owner]
+   * @returns {Promise<import('./codex-active-limit.js').LimitResult>}
+   */
+  async function recoverUnderLock(limit, owner) {
+    if (provider !== 'codex' || switchingSettings() === null) {
+      return { status: 'blocked', reason: 'switch_disabled' };
+    }
+    if (!deps.acquireLock(provider)) {
+      return { status: 'blocked', reason: 'switch_in_flight' };
+    }
+    try {
+      const fresh = await deps.listAccountsFresh();
+      if (!fresh.ok) {
+        return { status: 'unknown', reason: 'list_unavailable' };
+      }
+      const failed = fresh.accounts.filter(
+        (row) => accountHash(row.key) === limit.failed_account_id
+      );
+      if (failed.length !== 1) {
+        return { status: 'blocked', reason: 'failed_account_unknown' };
+      }
+      const from = failed[0].key;
+      if (owner && !(await owner.ready())) {
+        return { status: 'blocked', reason: 'owner_changed' };
+      }
+      forgetUnbackedRecord();
+      const settings = switchingSettings();
+      const policy = owner?.policy();
+      if (!settings || (policy && policy.mode !== 'switch')) {
+        return { status: 'blocked', reason: 'switch_disabled' };
+      }
+      const queues = readQueues(owner, true);
+      if (
+        queues.some((queue) =>
+          queue.provider_hold?.codex?.targets?.some(
+            (/** @type {any} */ target) =>
+              providerTargetScope(target) !== 'account'
+          )
+        )
+      ) {
+        return { status: 'blocked', reason: 'provider_hold' };
+      }
+      const { held_credit_workspaces } = creditHoldsOf(queues);
+      if (limit.limit_kind === 'workspace_credits') {
+        held_credit_workspaces.add(workspaceIdOf(from) ?? '');
+      }
+      /** @param {any} row */
+      const eligible = (row) =>
+        accountHash(row.key) !== null &&
+        !held_credit_workspaces.has(workspaceIdOf(row.key) ?? '') &&
+        (!policy || policy.accounts.includes(row.key));
+      /** @param {any[]} rows */
+      const uniqueActive = (rows) =>
+        rows.filter((row) => row.active === true).length === 1 &&
+        new Set(rows.map((row) => row.key)).size === rows.length &&
+        new Set(rows.map((row) => row.number)).size === rows.length;
+      if (
+        !uniqueActive(fresh.accounts) ||
+        !fresh.active_key ||
+        !fresh.accounts.some(
+          (row) => row.active && row.key === fresh.active_key
+        )
+      ) {
+        return { status: 'blocked', reason: 'login_unconfirmed' };
+      }
+      /**
+       * @param {any} active
+       * @param {any[]} latest
+       */
+      function usable(active, latest) {
+        const current = switchingSettings();
+        const local = owner?.policy();
+        const scan = scanQueues([active], latest);
+        const holds = creditHoldsOf(latest);
+        return (
+          current &&
+          eligible(active) &&
+          (!local ||
+            (local.mode === 'switch' && local.accounts.includes(active.key))) &&
+          (current.default_account === active.key ||
+            current.accounts.includes(active.key)) &&
+          !holds.held_accounts.has(active.key) &&
+          !holds.held_credit_workspaces.has(workspaceIdOf(active.key) ?? '') &&
+          !latest.some((queue) =>
+            queue.provider_hold?.codex?.targets?.some(
+              (/** @type {any} */ row) => providerTargetScope(row) !== 'account'
+            )
+          ) &&
+          rules.pickCandidate({
+            accounts: [active],
+            allowed: [active.key],
+            current_account: from,
+            held_accounts: holds.held_accounts,
+            excluded_accounts: scan.in_use,
+            policy: current
+          })
+        );
+      }
+      if (fresh.active_key !== from) {
+        const active = fresh.accounts.find((row) => row.active);
+        const target = accountHash(active.key);
+        if (!target || !usable(active, queues)) {
+          return { status: 'blocked', reason: 'active_unavailable' };
+        }
+        return {
+          status: 'already_changed',
+          reason: 'active_changed',
+          target_account_id: target
+        };
+      }
+      if (owner && owner.applied_account_id !== limit.failed_account_id) {
+        return { status: 'blocked', reason: 'login_changed' };
+      }
+      const accounts = fresh.accounts.filter(
+        (row) => row.active || eligible(row)
+      );
+      const confirmed = judge({ ok: true, accounts }, true, { limit, queues });
+      if (confirmed.kind !== 'switch') {
+        return {
+          status: 'blocked',
+          reason: confirmed.kind === 'none' ? confirmed.reason : 'no_candidate'
+        };
+      }
+      const { key, number } = confirmed.candidate;
+      const target = accountHash(key);
+      if (!target || !Number.isSafeInteger(number) || number < 1) {
+        return { status: 'blocked', reason: 'invalid_target' };
+      }
+      if (
+        reservations.has(limit.request_id) ||
+        (deps.reserveSwitch && !deps.reserveSwitch(limit.request_id))
+      ) {
+        return { status: 'unknown', reason: 'already_attempted' };
+      }
+      if (!deps.reserveSwitch) {
+        reservations.add(limit.request_id);
+      }
+      const result = await deps.switchAccount(number);
+      if (!result.ok) {
+        return { status: 'unknown', reason: 'switch_unconfirmed' };
+      }
+      const after = await deps.listAccountsFresh();
+      if (
+        !after.ok ||
+        !uniqueActive(after.accounts) ||
+        after.active_key !== key ||
+        !after.accounts.some(
+          (row) => row.active && row.key === key && row.number === number
+        )
+      ) {
+        return { status: 'unknown', reason: 'login_unconfirmed' };
+      }
+      if (confirmed.forget) {
+        departures.clear(provider);
+      }
+      recordAfterSwitch(confirmed);
+      if (from === settings.default_account) {
+        const previous = after.accounts.find((row) => row.key === from);
+        rejected_snapshot = previous?.fetchedAt
+          ? { key: from, fetched: previous.fetchedAt }
+          : null;
+      }
+      forgetUnbackedRecord();
+      if (
+        !usable(
+          after.accounts.find((row) => row.active),
+          readQueues(owner, true)
+        )
+      ) {
+        return { status: 'blocked', reason: 'active_unavailable' };
+      }
+      return {
+        status: 'switched',
+        reason: limit.limit_kind,
+        target_account_id: target
+      };
+    } finally {
+      deps.releaseLock(provider);
+    }
+  }
+
+  // A fresh read publishes synchronously. Keep the periodic observer out
+  // until readback completes and serialize requests across all consumers.
+  /**
+   * @param {import('./codex-active-limit.js').CodexLimit} limit
+   * @param {import('./codex-active-limit.js').WorkerOwner} [owner]
+   * @returns {Promise<import('./codex-active-limit.js').LimitResult>}
+   */
+  function recoverLimit(limit, owner) {
+    report('limit_requested');
+    recovering++;
+    const decision = pending
+      .then(() => recoverUnderLock(limit, owner))
+      .catch(() => ({
+        status: /** @type {const} */ ('unknown'),
+        reason: 'recovery_unavailable'
+      }));
+    pending = decision.then((result) => {
+      recovering--;
+      report(result.reason);
+    });
+    return decision;
+  }
+
+  /**
    * Judge one parsed account list. An observation arriving while a pass runs
    * is skipped; the pass already decides on newer data.
    *
@@ -774,37 +1064,39 @@ export function createActiveReturn(rules, deps) {
    * @returns {Promise<void>}
    */
   function observe(list) {
-    if (pass_running) {
+    if (pass_running || recovering > 0) {
       return Promise.resolve();
     }
     pass_running = true;
-    return runPass(list)
+    pending = runPass(list)
       .catch((err) => {
         log(`${provider} active return pass failed: %o`, err);
       })
       .finally(() => {
         pass_running = false;
       });
+    return pending;
   }
 
   return {
     observe,
+    recoverLimit,
+    syncTimer,
     /**
      * Read the cached list and judge it once now — the server entry calls
      * this after a settings write.
      */
     evaluateNow,
     /**
-     * Arm the timer now: an always-on pass always, a trigger-only pass when
-     * a departure record survived the restart (it waits for the return).
+     * Keep observing an enabled login even if the last window was healthy.
      */
     start() {
-      if (rules.always_on || departures.get(provider) !== null) {
-        startTimer();
-      }
+      watching = true;
+      syncTimer();
     },
     /** Stop the timer for good. */
     stop() {
+      watching = false;
       stopTimer();
     },
     /** @returns {boolean} */
@@ -816,8 +1108,7 @@ export function createActiveReturn(rules, deps) {
 
 /**
  * Create the Codex pass. `observe(list)` takes every parsed Codex account
- * list; its timer runs only while the active account is at the trigger or a
- * departure record stands.
+ * list; after start the timer observes the shared cache while enabled.
  *
  * @param {CodexActiveReturnDeps} deps
  */

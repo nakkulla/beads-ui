@@ -17,7 +17,9 @@
  * queue writes. The shared server restores it after workspace recovery.
  *
  * @import { PlacementStrategy } from '../placement/wire.js'
+ * @import { RequestEvidence, RequestOrigin } from './request-origin.js'
  * @typedef {Object} QueueEntry
+ * @property {RequestOrigin|null} [request_origin] - Evidence at the done transition.
  * @property {string} bead_id - The bead placed in this lane.
  * @property {number} added_at - Epoch ms the bead entered this lane.
  * @property {string} [shared_placement_id] - Opaque evidence of the CAS which created this seat.
@@ -792,10 +794,11 @@
  * @typedef {'pending'|'consumed'|'changed'|'held'|'cancelled'} FollowupState
  * @typedef {{bead_id:string, source_id:string, digest:string, lane:string, index:number,
  * lane_length:number, submitted_revision:number, accepted_revision:number, accepted_at:number,
- * premises:string, blockers:string[], prior_attempt_ids:string[], state:FollowupState, recovered_seat?:boolean, seat?:{lane:string,index:number}}} FollowupRequest
+ * premises:string, blockers:string[], prior_attempt_ids:string[], state:FollowupState, request_ref?:string, recovered_seat?:boolean, seat?:{lane:string,index:number}}} FollowupRequest
  */
 /**
  * @typedef {Object} Queue
+ * @property {Record<string, RequestOrigin>} request_origins
  * @property {Record<string, FollowupRequest>} followup_requests
  * @property {Record<string, number>} followup_invalid_through
  * @property {Record<string, import('../../app/protocol.js').ExternalWaitFeedback>} external_wait_feedback
@@ -1656,6 +1659,11 @@ import {
   normalizeRetryState,
   reduceRetryState
 } from './queue-hold.js';
+import {
+  normalizeRequestOrigin,
+  pendingRequestIds,
+  validRequestRef
+} from './request-origin.js';
 import { CODEX_FAMILIES, isCodexPinnedName } from './runner-catalog.js';
 import { runtimeCatalog } from './runner/index.js';
 import { normalizeModelObservations } from './runner/model-observation.js';
@@ -3352,6 +3360,7 @@ function normalizeExecPresetRecord(value) {
 // migration deletes them itself once its completion marker is written.
 const KNOWN_QUEUE_FIELDS = new Set([
   'difficulty_policy',
+  'request_origins',
   'followup_requests',
   'followup_invalid_through',
   'applied_exec_preset',
@@ -3454,6 +3463,7 @@ function emptySerialLanes(count) {
  */
 function emptyQueue() {
   return {
+    request_origins: {},
     followup_requests: {},
     followup_invalid_through: {},
     applied_exec_preset: null,
@@ -4353,6 +4363,9 @@ function normalizeEntry(entry) {
   }
   const normalized = {
     ...entry,
+    ...(Object.hasOwn(entry, 'request_origin')
+      ? { request_origin: normalizeRequestOrigin(entry.request_origin) }
+      : {}),
     bead_id: entry.bead_id,
     added_at: typeof entry.added_at === 'number' ? entry.added_at : 0,
     merge_sha: isSha(entry.merge_sha)
@@ -7660,6 +7673,28 @@ function retireDeliveredRetries(queue, attempts) {
 }
 
 /**
+ * Check membership after the entire mutation. Cross-lane moves temporarily
+ * remove the bead from all lanes.
+ *
+ * @param {Queue} queue
+ */
+function pruneRequestOrigins(queue) {
+  const keys = Object.keys(queue.request_origins);
+  if (!keys.length) {
+    return;
+  }
+  const retained = pendingRequestIds(queue);
+  for (const row of queue.done) {
+    retained.add(row.bead_id);
+  }
+  for (const id of keys) {
+    if (!retained.has(id)) {
+      delete queue.request_origins[id];
+    }
+  }
+}
+
+/**
  * @param {unknown} raw
  * @returns {Queue}
  */
@@ -7691,6 +7726,14 @@ function normalizeQueue(raw) {
       ? Math.max(0, Math.floor(raw.revision))
       : 0;
   q.provider_hold = normalizeProviderHolds(raw.provider_hold);
+  if (isRecord(raw.request_origins)) {
+    for (const [id, value] of Object.entries(raw.request_origins)) {
+      const origin = normalizeRequestOrigin(value);
+      if (origin && id && !Object.hasOwn(Object.prototype, id)) {
+        q.request_origins[id] = origin;
+      }
+    }
+  }
   for (const [id, revision] of Object.entries(
     isRecord(raw.followup_invalid_through) ? raw.followup_invalid_through : {}
   )) {
@@ -7726,6 +7769,9 @@ function normalizeQueue(raw) {
         String(req.state)
       )
     ) {
+      if (req.state !== 'pending' || !validRequestRef(req.request_ref)) {
+        delete req.request_ref;
+      }
       q.followup_requests[id] = /** @type {FollowupRequest} */ (req);
     }
   }
@@ -8316,6 +8362,7 @@ function normalizeQueue(raw) {
       delivered.has(attempt.bead_id)
     )
   );
+  pruneRequestOrigins(q);
   // auto_advance intentionally left false — see load() restart-safety note.
   return q;
 }
@@ -8503,6 +8550,11 @@ function removeFromLanes(q, bead_id, preserve_authoring = false) {
     lane.entries = lane.entries.filter((e) => e.bead_id !== bead_id);
   }
   q.pr_wait = q.pr_wait.filter((e) => e.bead_id !== bead_id);
+  // Leaving `done` ends that run, so its direct-request evidence must not be
+  // inherited by the next placement; a done row keeps its own snapshot.
+  if (q.done.some((e) => e.bead_id === bead_id)) {
+    delete q.request_origins[bead_id];
+  }
   q.done = q.done.filter((e) => e.bead_id !== bead_id);
   q.merge_queue = q.merge_queue.filter((e) => e.bead_id !== bead_id);
   // The auto-merge exclusion describes a `pr_wait` member (UI-yk55 §3.2.1): a
@@ -8547,6 +8599,7 @@ function settleFollowup(q, bead_id, state) {
       request.state = state;
     }
     delete request.recovered_seat;
+    delete request.request_ref;
   }
   if (request || Object.hasOwn(q.followup_invalid_through, bead_id)) {
     q.followup_invalid_through[bead_id] = q.revision;
@@ -9420,8 +9473,10 @@ export function createQueueStore(options = {}) {
   /**
    * Per-workspace timelines registered by that workspace's attachment.
    *
-   * @type {Map<string, ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>>}
+   * @typedef {{bead_id:string, attempt_id?:string, settled?:boolean}} DoneTransition
+   * @typedef {ReturnType<typeof import('./bead-timeline.js').createBeadTimeline> & {onQueueChange?:(previous:Queue, current:Queue, attempts:Attempt[], done?:DoneTransition)=>void}} WorkspaceTimeline
    */
+  /** @type {Map<string, WorkspaceTimeline>} */
   const timelines = new Map();
   /** @type {Map<string, (attempt: Attempt) => Promise<void>>} */
   const attempt_settlement_observers = new Map();
@@ -10442,15 +10497,16 @@ export function createQueueStore(options = {}) {
    *
    * @param {string} workspace
    * @param {(next: Queue) => boolean} mutate
+   * @param {DoneTransition} [done]
    * @returns {QueueOpResult}
    */
-  function applyUnconditional(workspace, mutate) {
+  function applyUnconditional(workspace, mutate, done) {
     const cur = ensureLoaded(workspace);
     const next = clone(cur);
     if (!mutate(next)) {
       return { ok: false, conflict: false, queue: exportQueue(workspace, cur) };
     }
-    return persistMutation(workspace, cur, next);
+    return persistMutation(workspace, cur, next, done);
   }
 
   /**
@@ -10460,11 +10516,13 @@ export function createQueueStore(options = {}) {
    * @param {string} workspace
    * @param {Queue} cur
    * @param {Queue} next
+   * @param {DoneTransition} [done]
    * @returns {QueueOpResult}
    */
-  function persistMutation(workspace, cur, next) {
+  function persistMutation(workspace, cur, next, done) {
     const observe = attempt_settlement_observers.get(keyFor(workspace));
-    const settled = Object.values(next.attempts).filter(
+    const attempts = Object.values(next.attempts);
+    const settled = attempts.filter(
       (attempt) =>
         isImplementationAttempt(attempt) &&
         typeof attempt.finished_at === 'number' &&
@@ -10488,9 +10546,18 @@ export function createQueueStore(options = {}) {
       delete next.auto_advance_restart_pending;
     }
     transferProcessedAttempts(workspace, next);
+    pruneRequestOrigins(next);
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
     rememberPlacementFingerprint(workspace, next);
+    // The transfer can remove the ending attempt. Publish only after persist.
+    try {
+      timelines
+        .get(keyFor(workspace))
+        ?.onQueueChange?.(cur, next, attempts, done);
+    } catch {
+      log('worker history unavailable');
+    }
     if (options.recordDeployment) {
       void options
         .recordDeployment(workspace, cur, next)
@@ -10843,7 +10910,7 @@ export function createQueueStore(options = {}) {
 
     /**
      * @param {string} workspace
-     * @param {{bead_id:string,source_id:string,digest:string,lane:string,index?:number,expected_revision:number,blockers:string[],prior_attempt_ids:string[],blocks_edges:{blocker:string,blockee:string}[]}} input
+     * @param {{bead_id:string,source_id:string,digest:string,lane:string,index?:number,expected_revision:number,blockers:string[],prior_attempt_ids:string[],blocks_edges:{blocker:string,blockee:string}[],request_ref?:string}} input
      */
     acceptFollowup(workspace, input) {
       return applyPlacement(workspace, input.expected_revision, (q) => {
@@ -10863,6 +10930,9 @@ export function createQueueStore(options = {}) {
         const index = clampIndex(input.index ?? entries.length, entries.length);
         q.followup_requests[bead_id] = {
           bead_id,
+          ...(validRequestRef(input.request_ref)
+            ? { request_ref: input.request_ref }
+            : {}),
           source_id,
           digest,
           lane,
@@ -11729,7 +11799,7 @@ export function createQueueStore(options = {}) {
      * attempt records in `queue.json`.
      *
      * @param {string} workspace
-     * @param {ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>} timeline
+     * @param {WorkspaceTimeline} timeline
      */
     useTimeline(workspace, timeline) {
       timelines.set(keyFor(workspace), timeline);
@@ -11929,7 +11999,7 @@ export function createQueueStore(options = {}) {
      * count is REJECTED without a write.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
+     * @param {{ expected_revision: number, bead_id: string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
@@ -12004,10 +12074,11 @@ export function createQueueStore(options = {}) {
         const arr = /** @type {QueueEntry[]} */ (
           waitingLaneEntries(next, lane)
         );
+        const added_at = now();
         arr.splice(
           clampIndex(index ?? arr.length, arr.length),
           0,
-          makeQueueEntry(bead_id, now())
+          makeQueueEntry(bead_id, added_at)
         );
         rebindLineageLane(
           next,
@@ -12039,6 +12110,15 @@ export function createQueueStore(options = {}) {
         }
         if (input.authoring) {
           next.authoring_placements[bead_id] = input.authoring;
+        }
+        if (input.request_origin && !next.request_origins[bead_id]) {
+          const origin = normalizeRequestOrigin({
+            ...input.request_origin,
+            at: added_at
+          });
+          if (origin) {
+            next.request_origins[bead_id] = origin;
+          }
         }
         return true;
       });
@@ -17504,7 +17584,8 @@ export function createQueueStore(options = {}) {
         typeof attempt_id === 'string' && attempt_id.length > 0
           ? terminalReceiptPatch(workspace, attempt_id, patch || {})
           : { patch: patch || {}, files: [], drain: undefined };
-      const result = applyUnconditional(workspace, (next) => {
+      /** @param {Queue} next */
+      const move = (next) => {
         if (typeof bead_id !== 'string' || bead_id.length === 0) {
           return false;
         }
@@ -17560,9 +17641,15 @@ export function createQueueStore(options = {}) {
         if (!done_entry) {
           return false;
         }
+        done_entry.request_origin =
+          next.request_origins[bead_id] ?? done_entry.request_origin ?? null;
         next.done.push(done_entry);
         completeIntentForDone(next, bead_id);
         return true;
+      };
+      const result = applyUnconditional(workspace, move, {
+        bead_id,
+        attempt_id
       });
       consumeTerminalReceipts(result, prepared.files, prepared.drain);
       return result;
@@ -17585,7 +17672,8 @@ export function createQueueStore(options = {}) {
       const { bead_id, merge_sha } = input;
       /** @type {string|null} */
       let reason = null;
-      const result = applyUnconditional(workspace, (next) => {
+      /** @param {Queue} next */
+      const move = (next) => {
         reason = settleMergedRefusal(next, bead_id, merge_sha);
         const row = next.pr_wait.find((entry) => entry.bead_id === bead_id);
         if (reason !== null || !row) {
@@ -17614,8 +17702,13 @@ export function createQueueStore(options = {}) {
         if (!done_entry) {
           return false;
         }
+        done_entry.request_origin = next.request_origins[bead_id] ?? null;
         next.done.push(done_entry);
         return true;
+      };
+      const result = applyUnconditional(workspace, move, {
+        bead_id,
+        settled: true
       });
       return reason === null ? result : { ...result, reason };
     },
