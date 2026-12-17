@@ -5253,6 +5253,15 @@ export function createCompletionActionDriver(deps) {
     adoptLegacyTimeout,
     onAttemptSettled,
     onIssuesChanged,
+    /** @param {string} bead_id */
+    async onSharedReview(bead_id) {
+      const intent = deps.store.snapshot(deps.workspace).completion_intents?.[
+        bead_id
+      ];
+      if (completionReviewWaitReason(intent)?.startsWith('shared_spec_')) {
+        await runMetadataCheck(bead_id, 'event');
+      }
+    },
     applyMetadataGate,
     onMergeResult,
 

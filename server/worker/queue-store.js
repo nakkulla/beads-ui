@@ -469,6 +469,8 @@
  * @property {string|null} authority_id - Merge authority this attempt was
  * dispatched under, so a late result can fail its CAS against a replaced one.
  * @property {string|null} head_sha - Head the review was bound to.
+ * @property {string} [shared_review_key] - Shared source and consumer proof, independent of implementation review.
+ * @property {true} [shared_acceptance] - Recheck the already landed group, without merge authority.
  * @property {string|null} log_path - The session log file the log view reads.
  * The transcript is NOT copied into the queue.
  */
@@ -1627,6 +1629,7 @@ import {
   REVIEW_HOLD_REASONS,
   completionReviewWaitReason
 } from './completion-wait-reason.js';
+import { recoveredSharedRefusal } from './continuation-refusal.js';
 import { TRANSIENT_ADMISSION_REASONS } from './continuation-refusal.js';
 import {
   finalizeDelegationSessions,
@@ -1684,6 +1687,7 @@ import {
   hasSessionObservation,
   readTerminalObservation
 } from './session-observation.js';
+import { sharedAcceptanceBound } from './shared-design.js';
 import { normalizeStartupWait } from './startup-wait.js';
 import {
   attemptRecordPath,
@@ -6205,6 +6209,13 @@ export function makeAttempt(fields) {
       : null,
     guard_hook_judged: fields.guard_hook_judged === true,
     spec_review_stale: fields.spec_review_stale === true,
+    ...(fields.shared_acceptance === true && fields.shared_review_key
+      ? { shared_acceptance: /** @type {const} */ (true) }
+      : {}),
+    ...(typeof fields.shared_review_key === 'string' &&
+    /^[0-9a-f]{64}$/u.test(fields.shared_review_key)
+      ? { shared_review_key: fields.shared_review_key }
+      : {}),
     disposition: fields.disposition ?? null,
     disposition_receipt: fields.disposition_receipt ?? null,
     disposition_resume: fields.disposition_resume === true,
@@ -9964,7 +9975,7 @@ export function createQueueStore(options = {}) {
     const attempt = next.attempts[attempt_id];
     if (
       member?.cross_runner !== true ||
-      member.runner !== 'codex' ||
+      (member.runner !== 'codex' && member.runner !== 'claude') ||
       member.target_id !== target.target_id ||
       !(heldLimitLeaf(next, attempt_id) || activeLeafLimitQuestion(attempt))
     ) {
@@ -15116,6 +15127,64 @@ export function createQueueStore(options = {}) {
       return reason === null ? result : { ...result, reason };
     },
 
+    /** @param {string} workspace
+     * @param {{prior_id:string,attempt_id:string,account:string|null,mode:'session'|'fresh',pending:AutoResumePending}} input */
+    reserveReviewContinuation(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const prior = next.attempts[input.prior_id];
+        const entry = next.merge_queue.find(
+          (item) => item.bead_id === prior?.bead_id
+        );
+        if (
+          prior?.kind !== 'review_session' ||
+          prior.status !== 'paused' ||
+          (prior.shared_acceptance
+            ? !sharedAcceptanceBound(next, prior)
+            : !entry?.authority ||
+              entry.authority.id !== prior.authority_id ||
+              entry.authority.direct) ||
+          Object.hasOwn(next.attempts, input.attempt_id) ||
+          hasInFlightReviewSession(next, prior.bead_id) ||
+          !next.auto_resume_pending.some((pending) =>
+            isDeepStrictEqual(pending, input.pending)
+          ) ||
+          Object.values(next.attempts).some(
+            (attempt) => attempt.resumed_from === input.prior_id
+          )
+        ) {
+          return false;
+        }
+        next.attempts[input.attempt_id] = makeAttempt({
+          attempt_id: input.attempt_id,
+          bead_id: prior.bead_id,
+          kind: 'review_session',
+          origin: prior.origin,
+          status: 'pending',
+          authority_id: prior.authority_id,
+          head_sha: prior.head_sha,
+          shared_review_key: prior.shared_review_key,
+          shared_acceptance: prior.shared_acceptance,
+          resumed_from: prior.attempt_id,
+          continuation_mode: input.mode,
+          repo: prior.repo,
+          target_base: prior.target_base,
+          runner: prior.runner,
+          model: prior.model,
+          effort: prior.effort,
+          speed: prior.speed,
+          requested_model_id: prior.requested_model_id,
+          auto_resume_kind: input.pending.kind,
+          account_switched_from: input.pending.switched_from,
+          claude_account: prior.runner === 'claude' ? input.account : null,
+          codex_account: prior.runner === 'codex' ? input.account : null
+        });
+        if (entry?.review_dispatch?.attempt_id === prior.attempt_id) {
+          entry.review_dispatch.attempt_id = input.attempt_id;
+        }
+        return true;
+      });
+    },
+
     /**
      * Atomically prerecord a conflict-resolution attempt and bind its owning
      * merge queue item before the resolver process can outlive the driver.
@@ -16069,7 +16138,13 @@ export function createQueueStore(options = {}) {
      */
     crossCandidateInputs(workspace, target) {
       const q = ensureLoaded(workspace);
-      const policy = limitPolicyOf(q, 'codex');
+      const runner = Object.values(q.provider_hold_members).find(
+        (member) => member.target_id === target.target_id && member.cross_runner
+      )?.runner;
+      if (runner !== 'claude' && runner !== 'codex') {
+        return null;
+      }
+      const policy = limitPolicyOf(q, runner);
       if (
         load_failures.has(keyFor(workspace)) ||
         policy.mode !== 'switch' ||
@@ -16497,7 +16572,7 @@ export function createQueueStore(options = {}) {
         if (cross_candidate) {
           const { source, passed } = cross_candidate;
           if (
-            source.runner !== 'codex' ||
+            (source.runner !== 'codex' && source.runner !== 'claude') ||
             source.target.kind !== 'usage_limit' ||
             load_failures.has(keyFor(workspace)) ||
             !isDeepStrictEqual(
@@ -16508,7 +16583,7 @@ export function createQueueStore(options = {}) {
             return false;
           }
           for (const { account, group } of passed) {
-            if (switchDecision(next, 'codex', account) === 'switch') {
+            if (switchDecision(next, source.runner, account) === 'switch') {
               for (const attempt_id of group.attempt_ids) {
                 passing_members.set(attempt_id, {
                   limit_kind: group.limit_kind,
@@ -16549,7 +16624,7 @@ export function createQueueStore(options = {}) {
             const account =
               passing_members.get(attempt_id)?.account ?? member.account;
             if (
-              member.runner === 'codex' &&
+              (member.runner === 'codex' || member.runner === 'claude') &&
               question &&
               account &&
               !providerAutoResumeCapped(next.attempts, attempt)
@@ -18961,9 +19036,18 @@ export function createQueueStore(options = {}) {
     restoreRetryLineage(workspace, input) {
       return applyUnconditional(workspace, (next) => {
         const attempt = next.attempts[input.attempt_id];
+        const shared_retry =
+          attempt?.status === 'failed' &&
+          recoveredSharedRefusal(attempt.cause_detail?.retry_refused) &&
+          !attempt.dismissed_at &&
+          !attempt.control &&
+          !attempt.retry?.exhausted &&
+          !humanWaitBlocked(workspace, attempt.bead_id) &&
+          !next.done.some((item) => item.bead_id === attempt.bead_id) &&
+          !next.pr_wait.some((item) => item.bead_id === attempt.bead_id);
         if (
           !attempt ||
-          attempt.status !== 'retry_wait' ||
+          (attempt.status !== 'retry_wait' && !shared_retry) ||
           attempt.withdrawn ||
           !attempt.retry ||
           (attempt.conflict_resolution &&
@@ -18987,6 +19071,12 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const retry = attempt.retry;
+        if (shared_retry) {
+          attempt.status = 'retry_wait';
+          if (attempt.cause_detail) {
+            delete attempt.cause_detail.retry_refused;
+          }
+        }
         next.lineages.push({
           bead_id: attempt.bead_id,
           origin_attempt_id: retry.origin_attempt_id ?? attempt.attempt_id,
@@ -19558,8 +19648,9 @@ export function createQueueStore(options = {}) {
           (item) => item.bead_id === attempt.bead_id
         );
         if (
-          entry?.authority?.direct &&
-          entry.authority.id !== attempt.authority_id
+          (entry?.authority?.direct &&
+            entry.authority.id !== attempt.authority_id) ||
+          sharedAcceptanceBound(next, attempt)
         ) {
           attempt.control = null;
           attempt.finished_at = now();
@@ -19581,6 +19672,12 @@ export function createQueueStore(options = {}) {
             : now();
         attempt.control = null;
         attempt.finished_at = at;
+        if (attempt.shared_review_key) {
+          // Only a fresh gate read can clear the hold or change the requested head.
+          attempt.status = input.outcome === 'current' ? 'done' : 'failed';
+          attempt.cause = input.cause || null;
+          return true;
+        }
         // A GitHub hold (UI-aui8 §3.3) is the merge queue's own record of a
         // GitHub failure, not a review verdict: a review session settling
         // never clears or rewrites it.
@@ -19682,7 +19779,7 @@ export function createQueueStore(options = {}) {
      * simply judges the row again.
      *
      * @param {string} workspace
-     * @param {{ bead_id: string, attempt_id: string, session_source?: string|null, expected: { authority_id: string, authority_source: 'manual'|'automatic', hold_reason: string, head_sha: string } }} input
+     * @param {{ bead_id: string, attempt_id: string, session_source?: string|null, shared_review_key?:string, expected: { authority_id: string, authority_source: 'manual'|'automatic', hold_reason: string, head_sha: string } }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     claimAutoReviewDispatch(workspace, input) {
@@ -19742,6 +19839,38 @@ export function createQueueStore(options = {}) {
         if (hasInFlightReviewSession(next, bead_id)) {
           reason = 'review_session_in_flight';
           return false;
+        }
+        if (expected.hold_reason === 'shared_spec_changed') {
+          if (
+            !input.shared_review_key ||
+            !/^[a-f0-9]{64}$/u.test(input.shared_review_key) ||
+            humanWaitBlocked(workspace, bead_id) ||
+            Object.values(next.attempts).some(
+              (attempt) =>
+                attempt.bead_id === bead_id &&
+                (attempt.status === 'running' ||
+                  (attempt.authority_id === expected.authority_id &&
+                    attempt.head_sha === head_sha &&
+                    attempt.shared_review_key === input.shared_review_key &&
+                    !attempt.cause?.startsWith('launch_failed:provider_gate')))
+            )
+          ) {
+            reason = 'review_dispatch_claimed';
+            return false;
+          }
+          next.attempts[attempt_id] = makeAttempt({
+            attempt_id,
+            bead_id,
+            kind: 'review_session',
+            origin: 'auto',
+            status: 'pending',
+            authority_id: entry.authority.id,
+            head_sha,
+            shared_review_key: input.shared_review_key,
+            continuation_mode:
+              input.session_source === 'resume' ? 'session' : 'fresh'
+          });
+          return true;
         }
         const claim = entry.review_dispatch ?? null;
         // A claim already covers this head when it names it, and a

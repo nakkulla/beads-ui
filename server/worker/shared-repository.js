@@ -371,10 +371,11 @@ export async function repositories(options = {}) {
     requireShared(SHA.test(tip));
     return { root, tip };
   }
-  /** @param {any} pin */
-  function repository(pin) {
+  /** @param {any} pin
+   * @param {boolean} [refresh] */
+  function repository(pin, refresh = false) {
     const key = JSON.stringify([pin.workspace, pin.repo, pin.base]);
-    const promise = resolved.get(key) || resolve(pin);
+    const promise = (!refresh && resolved.get(key)) || resolve(pin);
     resolved.set(key, promise);
     return promise;
   }

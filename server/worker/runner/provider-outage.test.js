@@ -1233,6 +1233,36 @@ describe('runner/provider-outage codex leaf limit evidence (UI-gggh)', () => {
     expect(result?.leaf?.runner).toBe('codex');
   });
 
+  test('binds a terminal Claude runner result to its own depleted account', () => {
+    const manifest = {
+      transport: 'claude_runner',
+      launch_id: 'impl-1',
+      process_started: true,
+      account_number: 2,
+      requested_model: 'opus',
+      error_code: 'usage_limit'
+    };
+    const raw = [
+      toolResultEvent(
+        JSON.stringify({
+          outer_transport: 'claude_runner_outer',
+          launch_id: 'impl-1',
+          state: 'result_ready',
+          terminal: true,
+          bridge_result: manifest
+        })
+      )
+    ];
+
+    const result = classifyProviderRecoveryOutage({ raw });
+
+    expect(result?.leaf).toMatchObject({
+      runner: 'claude',
+      account_number: 2,
+      requested_model: 'opus'
+    });
+  });
+
   test('lets a later rejected window win over an earlier bridge manifest', () => {
     const raw = [
       toolResultEvent(bridgeEnvelope(usageLimitManifest())),
@@ -1318,6 +1348,17 @@ describe('runner/provider-outage stderr classification', () => {
     const result = classifyProviderOutage({ raw: [], stderr_tail });
 
     expect(result).toBeNull();
+  });
+
+  test('recognizes a native rejection when Claude exits before producing a result', () => {
+    const raw = [rateLimitEvent({ status: 'rejected', resetsAt: 1790877600 })];
+
+    const result = classifyProviderOutage({ raw, stderr_tail: null });
+
+    expect(result).toMatchObject({
+      detail: 'usage_limit',
+      resets_at: 1790877600000
+    });
   });
 
   test('does not fall back to stderr after a final result', () => {

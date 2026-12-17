@@ -38,6 +38,8 @@
  */
 import { debug } from '../logging.js';
 import { qualifySessionFork, recordedSessionProvider } from './session-ref.js';
+import { sharedAcceptanceBound, sharedReviewPrompt } from './shared-design.js';
+import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
 
 const log = debug('worker:review-session');
 
@@ -118,6 +120,18 @@ export function selectReviewSession(metadata, options = {}) {
  * @returns {string}
  */
 export function reviewSessionPrompt(input) {
+  if (input.gate_reason === 'shared_acceptance') {
+    return [
+      sharedReviewPrompt(input.bead_id),
+      `이미 병합·배포된 ${input.head_sha}의 공유 결과와 전체 인수를 확인한다. 원본에서 shared-spec.py inspect로 변경된 닫힌 작업을 확인하고 해당 작업의 자체 리뷰 근거만 갱신하라. 기존 이슈·PR을 다시 열거나 코드를 변경하거나 배포를 다시 실행하지 마라. 완료 기록과 인수 판정은 워커가 다시 확인한다.`
+    ].join('\n');
+  }
+  if (input.gate_reason === 'shared_spec_changed') {
+    return [
+      sharedReviewPrompt(input.bead_id),
+      `PR head ${input.head_sha}의 병합 대기 중 공유 스펙 자체 리뷰만 맡는다. 기존 구현 리뷰와 검증을 보존하고 필요한 수정과 영향받은 검사를 마친 뒤 결과를 보고하라. 병합이나 배포는 워커가 기존 요청으로 진행한다.`
+    ].join('\n');
+  }
   return [
     `Bead ${input.bead_id} — 머지 게이트 리뷰 보류 해소 (리뷰 lineage 전용).`,
     input.trigger === 'auto'
@@ -191,6 +205,9 @@ function holdReasonFor(state) {
  * @param {{
  *   workspace: string,
  *   store: any,
+ *   resolveShared?: typeof resolveSharedSpec,
+ *   resumeAcceptance?: (bead_id:string)=>Promise<void>,
+ *   onSharedReview?: (bead_id:string)=>Promise<void>,
  *   bd: { readIssue: (bead_id: string) => Promise<Record<string, any>> },
  *   scheduler: { dispatchReviewSession: (workspace: string, input: { bead_id: string, attempt_id: string, prompt: string, resume_session_id: string|null, resume_runner?: 'claude'|'codex'|null, head_ref: string|null }) => Promise<{ ok: boolean, reason?: string }> },
  *   observeReviewReceipt: (bead_id: string) => Promise<{ ok: true, head_sha: string, head_ref: string|null, state: string }|{ ok: false, reason: string }>,
@@ -256,6 +273,9 @@ export function createReviewSession(deps) {
       (attempt.status !== 'pending' && attempt.status !== 'running')
     ) {
       return false;
+    }
+    if (attempt.shared_acceptance) {
+      return sharedAcceptanceBound(q, attempt);
     }
     const entry = (q.merge_queue || []).find(
       (/** @type {any} */ item) => item.bead_id === attempt.bead_id
@@ -454,6 +474,140 @@ export function createReviewSession(deps) {
   }
 
   return {
+    /** @param {string} bead_id
+     * @param {string} head_sha
+     * @param {string} shared_review_key */
+    async startAcceptance(bead_id, head_sha, shared_review_key) {
+      const issue = await deps.bd.readIssue(bead_id);
+      const queue = deps.store.snapshot(workspace);
+      const attempt = {
+        attempt_id: makeAttemptId(bead_id),
+        bead_id,
+        head_sha,
+        shared_review_key,
+        shared_acceptance: true,
+        kind: 'review_session',
+        origin: 'auto',
+        status: 'pending'
+      };
+      if (
+        !sharedAcceptanceBound(queue, attempt) ||
+        issue.status !== 'closed' ||
+        !issue.metadata?.shared_spec ||
+        Object.hasOwn(issue.metadata, 'awaiting_user') ||
+        Object.hasOwn(issue.metadata, 'external_wait')
+      ) {
+        return { ok: false, reason: 'shared_spec_held' };
+      }
+      const history = Object.values(queue.attempts).filter(
+        (/** @type {any} */ row) => row.bead_id === bead_id
+      );
+      // A limit leaves its parent paused even after the continuation ends.
+      const resumed = new Set(
+        history.map((/** @type {any} */ row) => row.resumed_from)
+      );
+      const prior = history.find(
+        (/** @type {any} */ row) =>
+          row.shared_acceptance &&
+          !resumed.has(row.attempt_id) &&
+          row.head_sha === head_sha &&
+          row.shared_review_key === shared_review_key
+      );
+      if (prior) {
+        return {
+          ok: ['pending', 'running', 'paused'].includes(
+            /** @type {any} */ (prior).status
+          ),
+          reason: 'shared_spec_changed'
+        };
+      }
+      if (
+        history.some((/** @type {any} */ row) =>
+          ['running', 'pending'].includes(row.status)
+        ) ||
+        !deps.store.appendAttempt(workspace, {
+          expected_revision: queue.revision,
+          attempt
+        }).ok
+      ) {
+        return { ok: false, reason: 'shared_spec_occupied' };
+      }
+      return launch({
+        bead_id,
+        attempt_id: attempt.attempt_id,
+        trigger: 'auto',
+        head_sha,
+        head_ref: null,
+        pr_url: issue.metadata.pr_url || null,
+        reason: 'shared_acceptance',
+        metadata: issue.metadata,
+        selection: {
+          resume_session_id: null,
+          resume_runner: recordedSessionProvider(issue.metadata),
+          session_source: 'fresh'
+        }
+      });
+    },
+
+    /** @param {{bead_id:string,head_sha:string,head_ref:string|null,reason:string}} input */
+    async startShared(input) {
+      const { bead_id, head_sha } = input;
+      const authority = authorityOf(bead_id);
+      if (!authority || input.reason !== 'shared_spec_changed') {
+        return { ok: false, reason: 'authority_missing' };
+      }
+      try {
+        const issue = await deps.bd.readIssue(bead_id);
+        const checked = await (deps.resolveShared || resolveSharedSpec)(
+          workspace,
+          issue,
+          true
+        );
+        const row = checked.row;
+        if (
+          checked.action !== 'rereview' ||
+          !checked.dependencies_ready ||
+          row.status !== 'resolved' ||
+          row.defer_until ||
+          row.defer ||
+          Object.hasOwn(row.metadata, 'awaiting_user') ||
+          Object.hasOwn(row.metadata, 'external_wait')
+        ) {
+          return { ok: false, reason: 'shared_spec_prerequisite' };
+        }
+        const selection = selectReviewSession(row.metadata, {
+          ...(deps.homeDir ? { home_dir: deps.homeDir } : {})
+        });
+        const attempt_id = makeAttemptId(bead_id);
+        const claimed = deps.store.claimAutoReviewDispatch(workspace, {
+          bead_id,
+          attempt_id,
+          shared_review_key: checked.review_key,
+          session_source: selection.session_source,
+          expected: {
+            authority_id: authority.id,
+            authority_source: authority.source,
+            hold_reason: input.reason,
+            head_sha
+          }
+        });
+        if (!claimed.ok) {
+          return claimed;
+        }
+        notifyChanged(workspace);
+        return launch({
+          ...input,
+          trigger: 'auto',
+          attempt_id,
+          pr_url: row.metadata.pr_url || null,
+          metadata: row.metadata,
+          selection
+        });
+      } catch (error) {
+        return { ok: false, reason: sharedFailure(error) };
+      }
+    },
+
     /**
      * The click (§5.2). `probe` is the click's OWN authoritative observation —
      * the same one `[머지]` binds its authority to — so the authority, the
@@ -586,6 +740,17 @@ export function createReviewSession(deps) {
       if (!bindingAlive(attempt_id)) {
         return orphanLostBinding(attempt_id);
       }
+      if (
+        deps.store.snapshot(workspace).attempts[attempt_id]?.shared_acceptance
+      ) {
+        const settled = settle(attempt_id, {
+          outcome: input.session_ok ? 'current' : 'failed'
+        });
+        if (settled.ok) {
+          await deps.resumeAcceptance?.(input.bead_id);
+        }
+        return { ok: settled.ok };
+      }
       // The re-observation runs AHEAD of the death branch (2026-08-28
       // auto-review-dispatch spec §5.2), not only for the receipt: every
       // receipt-less ending has to say where the head ended up, because that
@@ -609,6 +774,23 @@ export function createReviewSession(deps) {
         observed.ok === true && typeof observed.head_sha === 'string'
           ? observed.head_sha
           : null;
+      if (
+        deps.store.snapshot(workspace).attempts[attempt_id]?.shared_review_key
+      ) {
+        const current = observed.ok === true && observed.state === 'current';
+        const settled = settle(attempt_id, {
+          outcome: current ? 'current' : 'failed',
+          cause: current ? null : observed.state || 'shared_spec_unavailable'
+        });
+        if (settled.reason === 'binding_gone') {
+          return orphanLostBinding(attempt_id);
+        }
+        if (settled.ok) {
+          await deps.onSharedReview?.(input.bead_id);
+          await deps.kick?.();
+        }
+        return { ok: settled.ok };
+      }
       // Every settlement below can still come back `binding_gone`: the binding
       // was alive when it was read, and the `gh` re-observation above takes
       // seconds, in which a merge or a cancel can take the row away. All four

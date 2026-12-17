@@ -85,12 +85,12 @@ const MONTHS = {
  */
 
 /**
- * The identity a codex-runner bridge manifest gives one exhausted Codex leaf
+ * The identity a runner manifest gives one exhausted leaf
  * (UI-gggh §3.1). A field the manifest left invalid is null; the caller then
  * cannot resolve a hold target and keeps the recovery wait.
  *
- * @typedef {Object} CodexLeafLimit
- * @property {'codex'} runner
+ * @typedef {Object} BridgeLeafLimit
+ * @property {'claude'|'codex'} runner
  * @property {number|null} account_number
  * @property {string|null} limit_kind
  * @property {string|null} requested_model
@@ -99,7 +99,7 @@ const MONTHS = {
 /**
  * @typedef {{ launch_id: string, mode: 'review'|'implement', model: string, cwd: string, packet_file: string|null, packet_sha256: string|null, checkout_head: string|null, outer?: {run_id: string, packet: string} }} AgyReviewRequest
  * @typedef {{ runner: 'agy', launch_id: string|null, requested_model: string|null, account_key: string|null, limit_kind: string|null, request: AgyReviewRequest|null }} AgyReviewLimit
- * @typedef {ProviderOutage & { leaf?: CodexLeafLimit|AgyReviewLimit }} ProviderRecoveryOutage
+ * @typedef {ProviderOutage & { leaf?: BridgeLeafLimit|AgyReviewLimit }} ProviderRecoveryOutage
  */
 
 /**
@@ -1189,23 +1189,32 @@ function reviewManifestOutcome(manifest, model) {
  * hand-back paragraph quoting the token, or unparseable text is not.
  *
  * @param {any} item
- * @returns {{ leaf: CodexLeafLimit, message: string }|null}
+ * @returns {{ leaf: BridgeLeafLimit, message: string }|null}
  */
 function bridgeLimitOf(item) {
-  return codexBridgeLimitOf(bridgeEnvelope(item));
+  return bridgeEnvelopeLimit(bridgeEnvelope(item));
 }
 
 /** @param {any} envelope */
-function codexBridgeLimitOf(envelope) {
+function bridgeEnvelopeLimit(envelope) {
   const manifest =
     envelope && typeof envelope === 'object' && !Array.isArray(envelope)
       ? envelope.bridge_result
       : null;
+  const claude =
+    manifest?.transport === 'claude_runner' &&
+    envelope.outer_transport === 'claude_runner_outer' &&
+    envelope.terminal === true &&
+    envelope.state === 'result_ready' &&
+    manifest.process_started === true &&
+    typeof manifest.launch_id === 'string' &&
+    manifest.launch_id.length > 0 &&
+    manifest.launch_id === envelope.launch_id;
   if (
     !manifest ||
     typeof manifest !== 'object' ||
     Array.isArray(manifest) ||
-    manifest.transport !== 'codex_runner_bridge' ||
+    (!claude && manifest.transport !== 'codex_runner_bridge') ||
     manifest.error_code !== 'usage_limit'
   ) {
     return null;
@@ -1219,14 +1228,15 @@ function codexBridgeLimitOf(envelope) {
       : undefined;
   return {
     leaf: {
-      runner: /** @type {const} */ ('codex'),
+      runner: /** @type {'claude'|'codex'} */ (claude ? 'claude' : 'codex'),
       account_number:
         Number.isInteger(manifest.account_number) && manifest.account_number > 0
           ? manifest.account_number
           : null,
-      limit_kind:
-        typeof manifest.limit_kind === 'string' &&
-        manifest.limit_kind.length > 0
+      limit_kind: claude
+        ? 'account'
+        : typeof manifest.limit_kind === 'string' &&
+            manifest.limit_kind.length > 0
           ? manifest.limit_kind
           : null,
       requested_model:
@@ -1235,11 +1245,13 @@ function codexBridgeLimitOf(envelope) {
           ? manifest.requested_model
           : null
     },
-    message: errorDetail(
-      diagnostics
-        ? `codex_runner_bridge usage_limit: ${diagnostics}`
-        : 'codex_runner_bridge usage_limit'
-    )
+    message: claude
+      ? 'claude_runner usage_limit'
+      : errorDetail(
+          diagnostics
+            ? `codex_runner_bridge usage_limit: ${diagnostics}`
+            : 'codex_runner_bridge usage_limit'
+        )
   };
 }
 
@@ -1247,7 +1259,7 @@ function codexBridgeLimitOf(envelope) {
  * The codex leaf limit evidence one stream event carries, latest item first.
  *
  * @param {any} event
- * @returns {{ leaf: CodexLeafLimit, message: string }|null}
+ * @returns {{ leaf: BridgeLeafLimit, message: string }|null}
  */
 function leafLimitOf(event) {
   const content = event?.type === 'user' ? event.message?.content : null;
@@ -1460,7 +1472,9 @@ export function classifyCodexProviderRecoveryOutage({
       after === undefined ? raw : raw.slice(after + 1)
     ).filter((event) => event?.type !== 'rate_limit_event')
   });
-  return after === undefined || outage?.leaf?.runner === 'codex'
+  return after === undefined ||
+    outage?.leaf?.runner === 'codex' ||
+    outage?.leaf?.runner === 'claude'
     ? outage
     : null;
 }
@@ -1479,7 +1493,7 @@ export function leafQuestionOutage(raw, runner, launch) {
   for (let index = events.length - 1; index >= 0; index--) {
     for (const { envelope } of agyResultEnvelopes(events[index])) {
       const limit =
-        envelope.launch_id === launch && codexBridgeLimitOf(envelope);
+        envelope.launch_id === launch && bridgeEnvelopeLimit(envelope);
       if (limit) {
         return {
           ...limit,
@@ -1541,6 +1555,26 @@ export function hubProviderLimit(raw) {
 export function classifyProviderOutage(ctx) {
   const raw = Array.isArray(ctx.raw) ? ctx.raw : [];
   const result_index = raw.map((event) => event?.type).lastIndexOf('result');
+  // Only native events in the final failed or incomplete turn are evidence.
+  if (result_index !== raw.length - 1 || raw[result_index]?.is_error === true) {
+    const end = raw.at(-1)?.type === 'result' ? raw.length - 1 : raw.length;
+    for (let i = end - 1; i >= 0 && raw[i]?.type !== 'result'; i--) {
+      const event = raw[i];
+      const rejected =
+        claudeUsageRejection(event) ??
+        (event?.type === 'rate_limit_event' &&
+        event.rate_limit_info?.status === 'rejected'
+          ? usageRejection(event.rate_limit_info)
+          : null);
+      if (
+        rejected &&
+        (result_index !== raw.length - 1 ||
+          !Number.isInteger(raw[result_index].api_error_status))
+      ) {
+        return rejected;
+      }
+    }
+  }
   if (result_index !== -1) {
     const result = raw[result_index];
     if (result.is_error !== true) {

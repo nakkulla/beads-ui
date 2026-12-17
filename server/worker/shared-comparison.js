@@ -17,7 +17,6 @@ export const APPROVAL_INPUTS = [
   'spec_review',
   'plan_review',
   'plan_approval',
-  'workflow_mode',
   'authoring_decision_v1'
 ];
 
@@ -198,16 +197,12 @@ export function comparisonReader(input) {
 
   /** @param {string} name */
   function changed(name) {
-    for (const key of closure(approved, name)) {
-      const impact = approved.impacts.get(key);
-      if (
-        ledger.members[key]?.impact !== impact ||
-        impact !== published.impacts.get(key)
-      ) {
-        return true;
-      }
-    }
-    return false;
+    // The consumer fingerprint already contains its transitive providers.
+    const impact = approved.impacts.get(name);
+    return (
+      ledger.members[name]?.impact !== impact ||
+      impact !== published.impacts.get(name)
+    );
   }
 
   /** @param {string|null} from_revision
@@ -254,16 +249,23 @@ export function comparisonReader(input) {
       return false;
     }
     const latest = hashes(published);
+    const inputs = APPROVAL_INPUTS.map((key) => md[key] ?? null);
     const approval = {
       revision: approved.revision,
       spec_sha: approved.spec_sha,
       ...hashes(approved),
-      approval_hash: digest(APPROVAL_INPUTS.map((key) => md[key] ?? null))
+      approval_hash: digest(inputs)
     };
+    const hashes_allowed = new Set([
+      approval.approval_hash,
+      ...[null, 'standard', 'fast_track'].map((mode) =>
+        digest([...inputs.slice(0, 3), mode, inputs[3]])
+      )
+    ]);
     const records = ledger.comparisons.filter(
       (/** @type {any} */ row) =>
         row?.task === name &&
-        isDeepStrictEqual(row.approved, approval) &&
+        hashes_allowed.has(row.approved?.approval_hash) &&
         row.published?.spec_hash === latest.spec_hash &&
         row.published.plan_hash === latest.plan_hash
     );
@@ -327,7 +329,7 @@ export function comparisonReader(input) {
         task: name,
         id: registered[name].id,
         registered,
-        approved: approval,
+        approved: { ...approval, approval_hash: row.approved.approval_hash },
         published: { tip, ...latest },
         changes: sections.map((section, i) => ({
           ...section,

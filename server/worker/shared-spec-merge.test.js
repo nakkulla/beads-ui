@@ -7,6 +7,7 @@ import { createMergeQueue } from './merge-queue.js';
 import { createPrActions } from './pr-actions.js';
 import { createPrObservationStore } from './pr-observations.js';
 import { createQueueStore } from './queue-store.js';
+import { createReviewSession } from './review-session.js';
 import { resolveSharedSpec } from './shared-spec.js';
 
 test('holds an unreadable shared source separately from a missing issue review', async () => {
@@ -90,8 +91,12 @@ test('requires renewed verification for the registered revision and exact implem
   expect(await review()).toBe('current');
 });
 
-test('keeps a manual authority on a source hold and lets the next PR proceed without spending review', async () => {
-  const { owner: workspace, ids } = sharedFixture();
+test('runs shared self-review once while an independent PR proceeds without spending implementation review', async () => {
+  const f = sharedFixture();
+  const { owner: workspace, ids } = f;
+  const publication = publishComparison(f);
+  const issue = f.rows[ids[0]];
+  issue.status = 'resolved';
   const store = createQueueStore();
   const head = 'a'.repeat(40);
   for (const bead_id of ids) {
@@ -122,13 +127,33 @@ test('keeps a manual authority on a source hold and lets the next PR proceed wit
     }))
   });
   let changed = true;
-  const startAuto = vi.fn(async () => ({ ok: true }));
+  const dispatchReviewSession = vi.fn(
+    async (/** @type {string} */ root, /** @type {any} */ input) => ({
+      ok: root === workspace && input.bead_id === ids[0]
+    })
+  );
+  const reviewSession = createReviewSession({
+    workspace,
+    store,
+    bd: { readIssue: async () => issue },
+    scheduler: { dispatchReviewSession },
+    resolveShared: (root, row) => resolveSharedSpec(root, row, true, f.options),
+    observeReviewReceipt: async () => ({
+      ok: true,
+      state: 'current',
+      head_sha: head,
+      head_ref: ids[0]
+    }),
+    kick: /** @returns {Promise<void>} */ async () => {
+      await queue.kick();
+    }
+  });
   const landed = /** @type {string[]} */ ([]);
   const queue = createMergeQueue({
     workspace,
     store,
     headSha: () => head,
-    reviewSession: { startAuto },
+    reviewSession,
     observePr: async () => ({ state: 'OPEN' }),
     merge: async (bead_id) => {
       if (bead_id === ids[0] && changed) {
@@ -147,15 +172,24 @@ test('keeps a manual authority on a source hold and lets the next PR proceed wit
 
   await queue.kick();
   expect(landed).toEqual([ids[1]]);
+  await queue.kick();
+  expect(dispatchReviewSession).toHaveBeenCalledOnce();
+  expect(
+    store.snapshot(workspace).merge_queue[0].review_dispatch
+  ).toBeUndefined();
   expect(store.snapshot(workspace).merge_queue[0]).toMatchObject({
     authority: { source: 'manual' },
     hold: { reason: 'shared_spec_changed' }
   });
+  publication.record('provider');
   changed = false;
-  await queue.kick();
+  await reviewSession.complete({
+    attempt_id: dispatchReviewSession.mock.calls[0][1].attempt_id,
+    bead_id: ids[0],
+    session_ok: true
+  });
 
   expect(landed).toEqual([ids[1], ids[0]]);
-  expect(startAuto).not.toHaveBeenCalled();
   queue.stop();
 });
 

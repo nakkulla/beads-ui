@@ -104,6 +104,7 @@ const PLAN_REVIEW_RE = /^[A-Za-z0-9_-]{1,32}@[0-9a-f]{12}$/;
  * plan-only delta therefore produces an object with only `plan`.
  *
  * @typedef {Object} AdmissionStale
+ * @property {string} [shared_review_key]
  * @property {string} [receipt_sha]
  * @property {string[]} [delta_shas]
  * @property {string[]} [changed_paths]
@@ -111,7 +112,7 @@ const PLAN_REVIEW_RE = /^[A-Za-z0-9_-]{1,32}@[0-9a-f]{12}$/;
  */
 
 /**
- * @typedef {{group:string,index:number,revision:string,work:string,base_sha:string,scope:string[],ready:boolean,comparison?:string[],root?:string,tip?:string}} SharedAdmission
+ * @typedef {{group:string,index:number,revision:string,work:string,base_sha:string,scope:string[],ready:boolean,comparison?:string[],root?:string,tip?:string,review_key?:string,dependencies_ready?:boolean}} SharedAdmission
  */
 /**
  * @typedef {Object} AdmissionResult
@@ -327,7 +328,11 @@ export async function validateAdmission(input) {
 
   try {
     if (shared) {
-      if (!shared.ready && !input.placing) {
+      if (
+        !shared.ready &&
+        !input.placing &&
+        !(shared.review_key && shared.dependencies_ready)
+      ) {
         return { ok: false, reason: 'shared_spec_prerequisite' };
       }
       const anchor = shared.base_sha;
@@ -353,8 +358,16 @@ export async function validateAdmission(input) {
       return {
         ok: true,
         shared,
-        ...(delta.delta_shas.length
-          ? { stale: { receipt_sha: from, ...delta } }
+        ...(delta.delta_shas.length || shared.review_key
+          ? {
+              stale: {
+                receipt_sha: from,
+                ...delta,
+                ...(shared.review_key
+                  ? { shared_review_key: shared.review_key }
+                  : {})
+              }
+            }
           : {})
       };
     }

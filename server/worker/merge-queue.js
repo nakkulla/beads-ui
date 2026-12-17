@@ -680,7 +680,7 @@ export function resolutionLineage(q, entry) {
  *   isExternalRow?: (bead_id: string) => boolean,
  *   conflictDispatchBlocked?: (queue_bead_id: string, subject_bead_id: string) => boolean,
  *   reviewDispatchBlocked?: (bead_id: string) => boolean,
- *   reviewSession?: { startAuto: (input: { bead_id: string, head_sha: string, head_ref: string|null, reason: string }) => Promise<{ ok: boolean, reason?: string }> },
+ *   reviewSession?: { startAuto: (input: { bead_id: string, head_sha: string, head_ref: string|null, reason: string }) => Promise<{ ok: boolean, reason?: string }>, startShared?: (input: { bead_id: string, head_sha: string, head_ref: string|null, reason: string }) => Promise<{ ok: boolean, reason?: string }> },
  *   updateBase?: (bead_id: string) => Promise<{ ok: boolean, reason: string|null, result_head_sha: string|null, failure_class?: string }>,
  *   onCompletionResult?: (root_bead_id: string, subject_bead_id: string, result: MergeClickResult) => Promise<void>|void,
  *   prepare?: () => Promise<unknown>,
@@ -1229,7 +1229,7 @@ export function createMergeQueue(deps) {
     //    carried none cannot be told apart from any other.
     if (
       !REVIEW_HOLD_REASONS.has(reason) ||
-      reason.startsWith('shared_spec_') ||
+      reason === 'shared_spec_unavailable' ||
       typeof raw_head_sha !== 'string' ||
       !SHA40_RE.test(raw_head_sha)
     ) {
@@ -1266,7 +1266,8 @@ export function createMergeQueue(deps) {
     // 4. The claim: this head gets at most one lineage, whichever trigger
     //    spent it. A `head_sha: null` exhausted claim (§5.2 fail-closed) covers
     //    EVERY head.
-    const claim = entry.review_dispatch ?? null;
+    const shared = reason === 'shared_spec_changed';
+    const claim = shared ? null : (entry.review_dispatch ?? null);
     if (claim && (claim.head_sha === null || claim.head_sha === head_sha)) {
       if (claim.state === 'active') {
         // Same head, `active`, and no attempt in flight: the records disagree,
@@ -1300,11 +1301,14 @@ export function createMergeQueue(deps) {
       return;
     }
     writeHold(bead_id, reason, head_sha, null);
-    if (typeof deps.reviewSession?.startAuto !== 'function') {
+    const start = shared
+      ? deps.reviewSession?.startShared
+      : deps.reviewSession?.startAuto;
+    if (typeof start !== 'function') {
       return;
     }
     try {
-      const started = await deps.reviewSession.startAuto({
+      const started = await start({
         bead_id,
         head_sha,
         head_ref,
@@ -1423,7 +1427,10 @@ export function createMergeQueue(deps) {
           return;
         }
         const fresh_reason = gated.verdict?.reason;
-        if (AUTO_REVIEW_HOLD_REASONS.has(fresh_reason)) {
+        if (
+          AUTO_REVIEW_HOLD_REASONS.has(fresh_reason) ||
+          fresh_reason === 'shared_spec_changed'
+        ) {
           await holdEntry(
             bead_id,
             fresh_reason,

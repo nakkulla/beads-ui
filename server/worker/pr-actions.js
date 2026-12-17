@@ -297,6 +297,7 @@ function authoritativeMergeSha(pr) {
  *   workspace: string,
  *   repo: string,
  *   resolveShared?: typeof import('./shared-spec.js').resolveSharedSpec,
+ *   reviewSharedCompletion?:(bead_id:string,landing:string,review_key:string)=>Promise<{ok:boolean,reason?:string}>,
  *   store: any,
  *   gh: any,
  *   observations: ReturnType<typeof import('./pr-observations.js').createPrObservationStore>,
@@ -2954,6 +2955,18 @@ export function createPrActions(deps) {
       };
     }
     const prior_failure = q.cleanup_failed?.[bead_id];
+    if (
+      !prior_failure &&
+      row.cleanup_cursor === 'parent_close' &&
+      Object.values(q.attempts || {}).some(
+        (/** @type {any} */ attempt) =>
+          attempt.bead_id === bead_id &&
+          attempt.shared_acceptance &&
+          attempt.head_sha === row.merge_sha
+      )
+    ) {
+      return closeAndSettle(bead_id, row);
+    }
     const closure_start = CLEANUP_STEPS.indexOf(CLOSURE_STEPS[0]);
     const prior_step_index = prior_failure
       ? CLEANUP_STEPS.indexOf(prior_failure.step)
@@ -3120,6 +3133,7 @@ export function createPrActions(deps) {
     if (shared) {
       try {
         const queue = /** @type {Queue} */ (deps.store.snapshot(workspace));
+        let review_key;
         await finishSharedSpec(
           workspace,
           issue,
@@ -3140,8 +3154,32 @@ export function createPrActions(deps) {
               operations: repo_operations,
               gitRun: deps.gitRun,
               resolveRepoOps
-            })
+            }),
+          deps.reviewSharedCompletion
+            ? {
+                onRereview: (key) => {
+                  review_key = key;
+                }
+              }
+            : {}
         );
+        if (review_key && deps.reviewSharedCompletion) {
+          const result = await deps.reviewSharedCompletion(
+            bead_id,
+            row.merge_sha,
+            review_key
+          );
+          if (!result.ok) {
+            throw new Error(result.reason || 'shared_spec_unavailable');
+          }
+          return {
+            ok: true,
+            pending: true,
+            step: 'parent_close',
+            reason: null,
+            base_sync: null
+          };
+        }
         shared_subjects.delete(bead_id);
       } catch (error) {
         log('shared acceptance unavailable for %s: %o', bead_id, error);
