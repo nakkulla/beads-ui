@@ -51432,9 +51432,12 @@ describe('session lane (UI-lbm5)', () => {
             payload: {
               type: 'task_complete',
               turn_id: id,
-              error: personal
-                ? "You've hit your usage limit."
-                : 'Your workspace is out of credits.'
+              error: {
+                message: personal
+                  ? "You've hit your usage limit."
+                  : 'Your workspace is out of credits. Add credits to continue.',
+                codex_error_info: 'usage_limit_exceeded'
+              }
             }
           }
         ];
@@ -54926,7 +54929,10 @@ describe('session lane (UI-lbm5)', () => {
     test('자동 창의 task_complete.error 단독 거절을 정산한다', async () => {
       const env = await resultWindow('codex');
       env.event('task_complete', {
-        error: 'Your workspace is out of credits.'
+        error: {
+          message: 'Your workspace is out of credits. Add credits to continue.',
+          codex_error_info: 'usage_limit_exceeded'
+        }
       });
       env.pane.agent_attention = 'limit';
 

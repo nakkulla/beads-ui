@@ -511,6 +511,23 @@ describe('codex rollout projection', () => {
     expect(result).toEqual([{ type: 'turn.failed', error: { message } }]);
   });
 
+  test('projects an object task_complete.error as a failed turn', () => {
+    const adapter = createSessionRefTranscript('codex');
+    const message =
+      'Your workspace is out of credits. Add credits to continue.';
+
+    const result = adapter.project(
+      rollout('event_msg', {
+        type: 'task_complete',
+        turn_id: 't1',
+        last_agent_message: null,
+        error: { message, codex_error_info: 'usage_limit_exceeded' }
+      })
+    );
+
+    expect(result).toEqual([{ type: 'turn.failed', error: { message } }]);
+  });
+
   test('projects task_complete onto turn.completed', () => {
     const adapter = createSessionRefTranscript('codex');
 

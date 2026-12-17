@@ -8,7 +8,10 @@ import {
   isWorkspaceCreditLimit
 } from './runner/codex-outage.js';
 import { terminalResultLineOf } from './runner/session.js';
-import { createSessionRefTranscript } from './session-ref-transcript.js';
+import {
+  codexTaskErrorMessage,
+  createSessionRefTranscript
+} from './session-ref-transcript.js';
 
 /** @typedef {{id:string,root:string,start:number,end:number,digest:string,size:number,limit_kind:'workspace_credits'|'usage_limit_reached',resets_at:number|null}} CodexLimitTurn */
 
@@ -72,7 +75,7 @@ export function readCodexLimit(file, session_id) {
     } else if (event.type === 'task_complete') {
       const end = Date.parse(row.timestamp);
       const outage = classifyProviderOutage({
-        raw: [{ type: 'error', message: event.error }],
+        raw: [{ type: 'error', message: codexTaskErrorMessage(event.error) }],
         finished_at: end
       });
       if (
@@ -207,7 +210,7 @@ function codexTurn(records, task_prompt) {
       case 'task_complete':
         complete = !!turn_id && event.turn_id === turn_id;
         completed_at = Date.parse(record.timestamp);
-        if (complete && typeof event.error === 'string' && event.error.trim()) {
+        if (complete && codexTaskErrorMessage(event.error)) {
           complete = false;
           answer = null;
           refusal = pending.size
