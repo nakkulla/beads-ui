@@ -831,7 +831,7 @@ test('recovers the format reserved before opening an external wait conversation'
   fs.mkdirSync(scripts, { recursive: true });
   fs.writeFileSync(
     path.join(scripts, 'workflow-result.py'),
-    `print('{"result_record_versions":[1]}')`
+    `print('{"result_record_versions":[1],"prerequisite_handoff":true,"prerequisite_check":true}')`
   );
   const env = fixture({
     panes: {
@@ -858,10 +858,10 @@ test('recovers the format reserved before opening an external wait conversation'
 
   expect(env.launcher.launch).toHaveBeenCalledWith(
     expect.objectContaining({
-      env: expect.objectContaining({
+      env: {
         WORKFLOW_RESULT_RECORD_VERSION: '1',
         WORKFLOW_RESULT_ROW: 'B1'
-      })
+      }
     })
   );
   expect(env.recordInteractiveSession).toHaveBeenCalledWith(

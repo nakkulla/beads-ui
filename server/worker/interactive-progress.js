@@ -14,6 +14,7 @@ import {
   hideResultRecord,
   looksLikeResultLine,
   readResultRecord,
+  resultBinding,
   resultTurn
 } from './result-record.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
@@ -213,7 +214,7 @@ function lineTimestamp(line, event) {
 }
 
 /**
- * @typedef {{session: string, row: string, prerequisite_handoff?:boolean, confirmed: Record<string, import('./result-record.js').ConfirmedRecord>}} ResultContext
+ * @typedef {{session: string, row: string, prerequisite_handoff?:boolean, prerequisite_check?:boolean, confirmed: Record<string, import('./result-record.js').ConfirmedRecord>}} ResultContext
  */
 
 /**
@@ -221,6 +222,16 @@ function lineTimestamp(line, event) {
  */
 function digest(value) {
   return createHash('sha256').update(value).digest('hex');
+}
+
+/**
+ * @param {string} event_id
+ * @param {boolean} final
+ * @param {string|null} session
+ * @param {string|null} turn
+ */
+export function resultIdentity(event_id, final, session, turn) {
+  return digest(JSON.stringify([event_id, final, session, turn]));
 }
 
 /**
@@ -284,12 +295,7 @@ function readRecordedAnswer(provider, lines, context) {
         row: context.row,
         event_id
       },
-      {
-        session: context.session,
-        turn,
-        row: context.row,
-        prerequisite_handoff: context.prerequisite_handoff
-      },
+      resultBinding(context, turn),
       'v1',
       context.confirmed,
       digest
@@ -305,7 +311,7 @@ function readRecordedAnswer(provider, lines, context) {
       ),
       result_evidence: {
         ...read,
-        identity: digest(JSON.stringify([event_id, final, session, turn])),
+        identity: resultIdentity(event_id, final, session, turn),
         body:
           read.outcome.status === 'confirmed' && read.outcome.kind === 'hold'
             ? text.split(/\r?\n/).slice(2).join('\n').trim()

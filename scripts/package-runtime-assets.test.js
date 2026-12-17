@@ -254,25 +254,30 @@ describe('published package file set', () => {
   });
 });
 
+const CHECK_COMMIT = 'a8fb27f1656b135c856724709860ab3f620af516';
+
 test.each([
   [
     'common-settings',
     'docs/contracts/common-settings.json',
-    'a1c5b27e78222d30da41e1074b36bad768b3f4e0'
+    '0fcfd5b3a0bb4cf070150dbb09bf72f1f5c25b9a',
+    CHECK_COMMIT
   ],
   [
     'common-settings-result-cases',
     'tests/fixtures/common-settings/result-cases.json',
-    'a7b5cb7ba1b97df9c4f417353f40a8a6f72ebce4'
+    '8ef1eb96912cf3128f77e8123b9f1dbe910e169b',
+    CHECK_COMMIT
   ],
   [
     'common-settings-turn-cases',
     'tests/fixtures/common-settings/turn-cases.json',
-    'fd14751933e4a3d2a41379b05ea303508345ef55'
+    'fd14751933e4a3d2a41379b05ea303508345ef55',
+    '3c9c41bc61ad37c60a07ce5c476a59e640766452'
   ]
 ])(
   'matches the pinned dotfiles artifact %s',
-  (name, source_path, source_blob_sha) => {
+  (name, source_path, source_blob_sha, source_commit) => {
     const base = path.join(REPO_ROOT, 'generated/contracts', name);
     const content = readFileSync(base + '.json');
     const provenance = JSON.parse(
@@ -288,7 +293,7 @@ test.each([
     expect(provenance).toEqual({
       source_repo: 'dotfiles',
       source_path,
-      source_commit: '3c9c41bc61ad37c60a07ce5c476a59e640766452',
+      source_commit,
       source_blob_sha,
       sha256: createHash('sha256').update(content).digest('hex'),
       bytes: content.length
