@@ -34,6 +34,7 @@ import {
   placeBundleShapeOf
 } from '../worker/queue-place-bundle.js';
 import { placeBeadInQueue } from '../worker/queue-place.js';
+import { isRelocation, relocateQueue } from '../worker/queue-relocate.js';
 import { removeBeadFromQueue } from '../worker/queue-remove.js';
 import { validRequestRef } from '../worker/request-origin.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
@@ -646,6 +647,24 @@ export async function workerQueuePlaceBundleHandler(req, res) {
     applied: true,
     revision: outcome.queue.revision
   });
+}
+
+/** @param {Request} req
+ * @param {Response} res */
+export async function workerQueueRelocateHandler(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const workspace = workspaceKeyOf(req.body?.root_dir);
+  if (!workspace || !isRelocation(req.body)) {
+    res.status(400).json({
+      ok: false,
+      error: 'bad_request',
+      applied: false,
+      conflict: false,
+      reason: 'bad_request'
+    });
+    return;
+  }
+  res.status(200).json(await relocateQueue(workspace, req.body));
 }
 
 /**

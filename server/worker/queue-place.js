@@ -112,7 +112,7 @@ function waitingSeatOf(queue, bead_id) {
  * @param {boolean} [include_issue]
  * @returns {Promise<AdmissionResult>}
  */
-async function admitBead(workspace_key, bead_id, include_issue = false) {
+export async function admitBead(workspace_key, bead_id, include_issue = false) {
   try {
     return await checkWorkerQueueAdmission(
       workspace_key,

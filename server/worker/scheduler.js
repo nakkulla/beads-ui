@@ -1433,6 +1433,26 @@ function dispatchLaneOf(q, bead_id) {
 }
 
 /**
+ * Resolve a continuation from the live queue even when the caller captured
+ * its prior attempt before a relocation. A cleared binding is meaningful.
+ *
+ * @param {LaneQueueView} q
+ * @param {Attempt} prior
+ * @returns {string|null}
+ */
+export function resumeSerialLane(q, prior) {
+  const { bead_id, attempt_id } = prior;
+  const current = q.attempts?.[attempt_id] ?? prior;
+  if (current.status === 'waiting' && waitingEntryOf(q, bead_id) !== null) {
+    return waitingLaneOf(q, bead_id);
+  }
+  return (
+    current.serial_lane_id ??
+    heldSerialLaneOf(q, bead_id, serialLineageId(current) || bead_id)
+  );
+}
+
+/**
  * Check whether a bead is either outside a serial lane or at its head. A bead
  * with no waiting row takes the lane its lineage holds ({@link dispatchLaneOf})
  * and has no head position to check: it is that lane's holder already.
@@ -2515,26 +2535,6 @@ export function createScheduler(deps) {
    *   revalidate: (input: LaneLaunchInput) => ({ ok: true, lease: LaneLaunchLease }|{ ok: false, reason: string })
    * }} LaneLaunchLease
    */
-  /**
-   * The lane-occupancy launch coordinator is deliberately process-local. Queue
-   * state remains the recovery source; reservations only close the await gaps
-   * before a durable attempt exists.
-   *
-   * @type {Map<string, { launches: Map<string, LaneLaunchInput> }>} */
-  const serial_coordinators = new Map();
-
-  /**
-   * @param {string} workspace
-   * @returns {{ launches: Map<string, LaneLaunchInput> }}
-   */
-  function serialCoordinator(workspace) {
-    let coordinator = serial_coordinators.get(workspace);
-    if (!coordinator) {
-      coordinator = { launches: new Map() };
-      serial_coordinators.set(workspace, coordinator);
-    }
-    return coordinator;
-  }
   /**
    * Attempts whose `onSessionDone` is in flight. That handler drops the
    * `running` + `claimed` fences at entry and only THEN awaits the verify, so
@@ -8718,12 +8718,12 @@ export function createScheduler(deps) {
    * @returns {string|null}
    */
   function laneLaunchRefusal(workspace, input, excluded_token = null) {
-    const coordinator = serialCoordinator(workspace);
+    const launches = deps.store.laneLaunches(workspace);
     const q = deps.store.snapshot(workspace);
     if (observesQuickfixDeploy(latestImplementationAttempt(q, input.bead_id))) {
       return 'landing_deploy_wait';
     }
-    const launch_values = [...coordinator.launches.entries()]
+    const launch_values = [...launches.entries()]
       .filter(([token]) => token !== excluded_token)
       .map(([, launch]) => launch);
     if (launch_values.some((item) => item.bead_id === input.bead_id)) {
@@ -8782,13 +8782,13 @@ export function createScheduler(deps) {
    * @returns {{ ok: true, lease: LaneLaunchLease }|{ ok: false, reason: string }}
    */
   function acquireLaneLaunch(workspace, input) {
-    const coordinator = serialCoordinator(workspace);
+    const launches = deps.store.laneLaunches(workspace);
     const refusal = laneLaunchRefusal(workspace, input);
     if (refusal) {
       return { ok: false, reason: refusal };
     }
-    const token = `${input.bead_id}:${Date.now()}:${coordinator.launches.size}`;
-    coordinator.launches.set(token, {
+    const token = `${input.bead_id}:${Date.now()}:${launches.size}`;
+    launches.set(token, {
       bead_id: input.bead_id,
       lineage_id: input.lineage_id,
       serial_lane_id: input.serial_lane_id
@@ -8802,7 +8802,7 @@ export function createScheduler(deps) {
       }
       held = false;
       balance.release();
-      coordinator.launches.delete(token);
+      launches.delete(token);
     }
     /**
      * @param {LaneLaunchInput} next_input
@@ -8816,7 +8816,7 @@ export function createScheduler(deps) {
       if (next_refusal) {
         return { ok: false, reason: next_refusal };
       }
-      const launch = coordinator.launches.get(token);
+      const launch = launches.get(token);
       if (!launch) {
         return { ok: false, reason: 'bead_running' };
       }
@@ -31969,7 +31969,7 @@ export function createScheduler(deps) {
       claimed.has(bead_id) ||
       attempts.some((attempt) => attempt.status === 'running') ||
       (!launch_reserved &&
-        [...serialCoordinator(workspace).launches.values()].some(
+        [...deps.store.laneLaunches(workspace).values()].some(
           (launch) => launch.bead_id === bead_id
         ))
     ) {
@@ -33853,18 +33853,6 @@ export function createScheduler(deps) {
     const session_lane =
       !options.disposition && execLaneOfSnapshot(bead_snapshot) === 'session';
     const lineage_id = serialLineageId(prior) || bead_id;
-    /**
-     * A queued waiting attempt follows its current placement. Continuations
-     * without a waiting row can still inherit their lane from the prior run.
-     *
-     * @param {LaneQueueView} q
-     */
-    function resumeSerialLane(q) {
-      if (prior.status === 'waiting' && waitingEntryOf(q, bead_id) !== null) {
-        return waitingLaneOf(q, bead_id);
-      }
-      return prior.serial_lane_id ?? heldSerialLaneOf(q, bead_id, lineage_id);
-    }
 
     if (failure_resume) {
       const refusal = failureResumeLaunchFence(
@@ -33882,7 +33870,10 @@ export function createScheduler(deps) {
         return prepared;
       }
     }
-    const serial_lane_id = resumeSerialLane(deps.store.snapshot(workspace));
+    const serial_lane_id = resumeSerialLane(
+      deps.store.snapshot(workspace),
+      prior
+    );
     const serial_launch = acquireLaneLaunch(workspace, {
       bead_id,
       lineage_id,
@@ -33940,7 +33931,7 @@ export function createScheduler(deps) {
     // may have bound this lineage to a lane since the acquire: re-read
     // synchronously and revalidate the held reservation with the lane the
     // child records (the dispatch path's `final_lane_id` fence).
-    let final_lane_id = resumeSerialLane(deps.store.snapshot(workspace));
+    let final_lane_id = resumeSerialLane(deps.store.snapshot(workspace), prior);
     const final_launch = serial_lease.revalidate({
       bead_id,
       lineage_id,
@@ -33959,7 +33950,7 @@ export function createScheduler(deps) {
         return fenced;
       }
       const q = deps.store.snapshot(workspace);
-      final_lane_id = resumeSerialLane(q);
+      final_lane_id = resumeSerialLane(q, prior);
       const fenced_launch = serial_lease.revalidate({
         bead_id,
         lineage_id,

@@ -192,8 +192,9 @@ npx vitest run --reporter=dot $(awk -F'`' '/^\| [A-F][0-9][0-9] / {print $2}' do
 | B18 | G 독립 스위치        | 해당 저장소             | 자동 진행 상태 변경         | 진행만 끔                        | 머지 설정과 이미 등록된 머지 보존   | 빠른 설정 스위치    | G             | `server/worker/queue-store.test.js` keeps auto merge and every merge entry when turning auto advance off                                     |
 | B19 | G 저장소 대기 비우기 | 병렬·직렬 출발 전 대기  | draggable 행 1건 이상       | 확인한 목록만 빼고 건수 표시     | 충돌 시 같은 목록 한 번 재전송      | W 대기·M 묶음 머리  | G 후보 재배치 | `app/views/worker/index.test.js` retries clearing only the confirmed queue once after conflict                                               |
 | B20 | M 전체 비우기        | 보이는 저장소 대기      | B19 대상 1건 이상           | 한 번 확인 후 저장소별 순차 처리 | 거절·연결 실패도 저장소별 알림      | M 대기 머리         | G 후보 재배치 | `app/views/monitor/index.test.js` clears confirmed queues across repositories despite a failed request                                       |
+| B21 | G 레인 변경          | 대기·실행·새 후속       | 기존 작업 1건 이상 선택     | 목적지와 순서 확인 후 한 번 적용 | 사유·최신 자리 표시, 재전송 없음    | W 대기·M 묶음 머리  | 원래 버튼     | `app/views/monitor/relocation.test.js` shows the same relocation in both boards                                                              |
 
-두 버튼은 큐 스냅샷의 `queue`와 `serial_lanes`에서 대기 행을 계산한다.
+두 비우기 버튼은 큐 스냅샷의 `queue`와 `serial_lanes`에서 대기 행을 계산한다.
 390px에서도 머리줄은 버튼이 보이도록 줄바꿈한다.
 
 ### 세션과 실행

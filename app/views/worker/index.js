@@ -156,6 +156,7 @@ import {
 import { deriveWorkerBlockers } from './queue-blockers.js';
 import { queueClearButton } from './queue-clear.js';
 import { deriveWorkerOverlaps } from './queue-overlaps.js';
+import { relocationButton } from './relocation.js';
 import { createRepoOpsLogViewer } from './repo-ops-log-viewer.js';
 import { createRepoOpsScriptViewer } from './repo-ops-script-viewer.js';
 import { createRepoOpsSettings } from './repo-ops-settings.js';
@@ -3276,6 +3277,10 @@ export function createWorkerView(mount_element, options = {}) {
     return html`${queueClearButton(
       current_lanes.queue_groups,
       (type, payload) => sendQueueCas(type, payload)
+    )}${relocationButton(
+      rootDir(),
+      current_lanes.runnable,
+      currentQueue()
     )}${placement_preview.headerControls()}${last_workspaces[0]
       ?.difficulty_supported
       ? difficultyButton(

@@ -1580,6 +1580,7 @@ import {
   GITHUB_WAIT_POINT_LABELS,
   isGithubHold
 } from '../../app/utils/github-wait.js';
+import { waitingOrders } from '../../app/utils/placement/relocation.js';
 import {
   defaultProviderLimitPolicy,
   mergeSwitchPolicyPatch,
@@ -9497,6 +9498,21 @@ export function placementFingerprint(queue) {
  * @param {{ now?: () => number, recordDeployment?:typeof import("./deployment-history.js").recordDeployment, randomUUID?: () => string, filePathFor?: (workspace: string) => string, fs?: typeof import('node:fs'), delegationStore?: ReturnType<typeof import('./delegation-store.js').createDelegationStore>, timeline?: ReturnType<typeof import('./bead-timeline.js').createBeadTimeline>, providerHolds?: ReturnType<typeof createProviderHoldStore>, humanWaitBlocked?: (workspace: string, bead_id: string) => boolean }} [options]
  */
 export function createQueueStore(options = {}) {
+  // Keep launch leases beside the synchronous queue mutation. No reservation
+  // survives process exit; durable attempts take over at scheduler handoff.
+  /** @typedef {{bead_id:string,lineage_id:string,serial_lane_id:string|null}} Launch */
+  /** @type {Map<string,Map<string,Launch>>} */
+  const launches = new Map();
+  /** @param {string} workspace */
+  function laneLaunches(workspace) {
+    const key = keyFor(workspace);
+    let active = launches.get(key);
+    if (!active) {
+      active = new Map();
+      launches.set(key, active);
+    }
+    return active;
+  }
   const now = options.now || (() => Date.now());
   const humanWaitBlocked = options.humanWaitBlocked || (() => false);
   const randomUUID = options.randomUUID || (() => nodeCrypto.randomUUID());
@@ -11001,6 +11017,7 @@ export function createQueueStore(options = {}) {
         : expected_revision;
     },
     humanWaitBlocked,
+    laneLaunches,
 
     /**
      * @param {string} workspace
@@ -12216,6 +12233,239 @@ export function createQueueStore(options = {}) {
         }
         return true;
       });
+    },
+
+    /**
+     * Explicit relocation uses the exact queue revision, including changes
+     * which would be harmless to a recomputed placement recommendation.
+     *
+     * @param {string} workspace
+     * @param {import('../../app/utils/placement/relocation.js').Relocation} input
+     * @param {{blocker:string,blockee:string}[]} edges
+     * @param {Set<string>} stale
+     */
+    relocate(workspace, input, edges, stale) {
+      const { members, lane, expected_revision } = input;
+      const ids = members.map((m) => m.bead_id);
+      const selected = new Set(ids);
+      const serial = lane === 'parallel' ? null : lane;
+      const live = members.filter((m) => m.from === 'running');
+      const waiting = members.filter((m) => m.from !== 'running');
+      let reason = 'source_changed';
+      let bead_ids = ids;
+      /** @param {string} why
+       * @param {string[]} [related] */
+      function reject(why, related = ids) {
+        reason = why;
+        bead_ids = related;
+        return false;
+      }
+      const result = applyMutation(workspace, expected_revision, (next) => {
+        const target = waitingLaneEntries(next, lane);
+        if (!target || selected.size !== members.length) {
+          return reject('lane_invalid');
+        }
+        const lanes = [
+          { id: 'parallel', entries: next.queue },
+          ...next.serial_lanes
+        ];
+        const attempts = Object.values(next.attempts);
+        const running = attempts.filter((a) => a.status === 'running');
+        const holders = [...running, ...next.pr_wait];
+        const orders = waitingOrders(lanes, holders);
+        const facts = laneHoldFacts(next);
+        const holds = laneHolds(next);
+        const active = activeBeadIds(next, facts);
+        const rows = new Map(
+          lanes.flatMap((l) =>
+            l.entries.map((e) => /** @type {const} */ ([e.bead_id, e]))
+          )
+        );
+        const moving = new Set(ids);
+        /** @type {Set<string>} */
+        const transferring = new Set();
+        for (const member of members) {
+          const id = member.bead_id;
+          if (
+            hasActiveDiscardOperation(next, id) ||
+            next.pr_wait.some((e) => e.bead_id === id)
+          ) {
+            return reject('source_changed', [id]);
+          }
+          const own = attempts.filter((a) => a.bead_id === id);
+          const leaves = own.filter((a) => attemptHoldsSerialLane(a, facts));
+          if (member.from === 'running') {
+            const current = next.attempts[member.attempt_id];
+            if (
+              !current ||
+              current.bead_id !== id ||
+              current.status !== 'running' ||
+              !isImplementationSource(current) ||
+              current.external_conflict ||
+              (current.serial_lane_id ?? 'parallel') !== member.lane ||
+              own.filter((a) => a.status === 'running').length !== 1 ||
+              !leaves.includes(current) ||
+              facts.latest_implementation.get(id) !== current ||
+              !orders.has(member.lane) ||
+              (rows.has(id) &&
+                !waitingLaneEntries(next, member.lane)?.some(
+                  (row) => row.bead_id === id
+                ))
+            ) {
+              return reject('source_changed', [id]);
+            }
+            if (member.lane === lane) {
+              moving.delete(id);
+            }
+          } else if (member.from === 'waiting') {
+            if (
+              orders.get(member.lane)?.[member.index] !== id ||
+              active.has(id)
+            ) {
+              return reject('source_changed', [id]);
+            }
+          } else if (
+            rows.has(id) ||
+            active.has(id) ||
+            leaves.length ||
+            humanWaitBlocked(workspace, id)
+          ) {
+            return reject('source_changed', [id]);
+          }
+          if (
+            leaves.length > 1 ||
+            leaves.some(
+              (a) =>
+                !isImplementationSource(a) ||
+                (member.from !== 'new' &&
+                  (a.serial_lane_id ?? 'parallel') !== member.lane)
+            )
+          ) {
+            return reject('source_changed', [id]);
+          }
+          for (const leaf of leaves) {
+            const lineage = serialLineageId(leaf) || id;
+            transferring.add(lineage);
+            const mixed = holds.find(
+              (h) =>
+                h.bead_id !== id &&
+                (h.lineage_id === lineage || h.lane_id === leaf.serial_lane_id)
+            );
+            if (mixed) {
+              return reject('lane_occupied', [id, mixed.bead_id]);
+            }
+          }
+        }
+        if (serial && live.length > 1) {
+          return reject(
+            'already_running_together',
+            live.map((m) => m.bead_id)
+          );
+        }
+        const order = (orders.get(lane) || []).filter(
+          (id) => !selected.has(id)
+        );
+        const index = input.index ?? 0;
+        if (index > order.length) {
+          return reject('index_invalid');
+        }
+        order.splice(index, 0, ...waiting.map((m) => m.bead_id));
+        const unchanged =
+          members.every((m) => m.from !== 'new' && m.lane === lane) &&
+          isDeepStrictEqual(order, orders.get(lane));
+        if (unchanged) {
+          return reject('unchanged');
+        }
+        // The scheduler holds these leases across awaits until the durable
+        // attempt takes over. No await separates this check and persist.
+        for (const launch of laneLaunches(workspace).values()) {
+          if (
+            selected.has(launch.bead_id) ||
+            selected.has(launch.lineage_id) ||
+            transferring.has(launch.lineage_id) ||
+            (serial &&
+              launch.serial_lane_id === serial &&
+              (transferring.size || index === 0))
+          ) {
+            return reject('lane_occupied', [
+              ...new Set([...ids, launch.bead_id])
+            ]);
+          }
+        }
+        const positions = new Map(
+          (serial ? [...live.map((m) => m.bead_id), ...order] : ids).map(
+            (id, i) => /** @type {const} */ ([id, i])
+          )
+        );
+        for (const { blocker, blockee } of edges) {
+          const first = positions.get(blocker);
+          const second = positions.get(blockee);
+          if (first !== undefined && second !== undefined && first >= second) {
+            return reject('dependency_conflict', [blocker, blockee]);
+          }
+        }
+        for (const source of lanes) {
+          for (let i = source.entries.length - 1; i >= 0; i--) {
+            if (moving.has(source.entries[i].bead_id)) {
+              source.entries.splice(i, 1);
+            }
+          }
+        }
+        const at = now();
+        for (const member of members) {
+          const id = member.bead_id;
+          if (member.from === 'new') {
+            if (stale.has(id)) {
+              next.admission[id] = {
+                reason: 'spec_review_stale',
+                stale: true,
+                at
+              };
+            } else {
+              delete next.admission[id];
+            }
+          }
+          if (moving.has(id)) {
+            rebindLineageLane(next, id, serial);
+          }
+          settleFollowup(next, id, 'consumed');
+        }
+        // Never create a waiting row for a rowless launch. A retained live
+        // row precedes the first waiting index, including on a serial lane.
+        const retained = live.flatMap((m) =>
+          moving.has(m.bead_id) ? (rows.get(m.bead_id) ?? []) : []
+        );
+        target.unshift(...retained);
+        const following = order[index + waiting.length];
+        const insert =
+          following === undefined
+            ? target.length
+            : target.findIndex((e) => e.bead_id === following);
+        target.splice(
+          insert,
+          0,
+          ...waiting.map(
+            (m) => rows.get(m.bead_id) ?? makeQueueEntry(m.bead_id, at)
+          )
+        );
+        if (serial) {
+          const occupants = laneHolds(next).filter((h) => h.lane_id === serial);
+          if (
+            occupants.some((h) => selected.has(h.bead_id)) &&
+            new Set(occupants.map((h) => h.bead_id)).size > 1
+          ) {
+            return reject('lane_occupied', [
+              ...new Set(occupants.map((h) => h.bead_id))
+            ]);
+          }
+        }
+        return true;
+      });
+      return {
+        ...result,
+        reason: result.conflict ? 'revision_changed' : reason,
+        bead_ids
+      };
     },
 
     /**

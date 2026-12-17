@@ -54,6 +54,7 @@ import {
   workerQueuePlaceBundleHandler,
   workerQueuePlaceHandler,
   workerQueueRecommendHandler,
+  workerQueueRelocateHandler,
   workerQueueRemoveHandler,
   workerRepoOperationCancelHandler,
   workerRepoOperationSkipHandler,
@@ -184,23 +185,30 @@ export function createApp(config) {
     })
   );
 
+  /**
+   * @param {{ type?: string }} err
+   * @param {Request} _req
+   * @param {Response} res
+   * @param {NextFunction} next
+   */
+  function queueJsonError(err, _req, res, next) {
+    if (err.type === 'entity.parse.failed') {
+      res.status(400).json({ ok: false, error: 'bad_request' });
+      return;
+    }
+    next(err);
+  }
   app.post(
     '/api/worker/queue/recommend',
     express.json(),
-    /**
-     * @param {{ type?: string }} err
-     * @param {Request} _req
-     * @param {Response} res
-     * @param {NextFunction} next
-     */
-    (err, _req, res, next) => {
-      if (err.type === 'entity.parse.failed') {
-        res.status(400).json({ ok: false, error: 'bad_request' });
-        return;
-      }
-      next(err);
-    },
+    queueJsonError,
     workerQueueRecommendHandler
+  );
+  app.post(
+    '/api/worker/queue/relocate',
+    express.json(),
+    queueJsonError,
+    workerQueueRelocateHandler
   );
 
   // Enable JSON body parsing for API endpoints
