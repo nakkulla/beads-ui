@@ -1,5 +1,7 @@
+import { render } from 'lit-html';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { createDisplayPolicyStore } from '../../data/display-policy-store.js';
+import { createRepoOpsSettings } from '../worker/repo-ops-settings.js';
 import {
   PICK_ONE_REPO,
   SERVER_TABS,
@@ -1326,6 +1328,30 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
       root.querySelector('[data-seam="repo-ops-deploy-confirm"]')
     ).toBeNull();
     expect(callsOf(transport, 'worker-repo-operation-deploy-run')).toEqual([]);
+  });
+
+  test('blocks a second verification from the overview during settings submission', async () => {
+    const { root, transport: send_settings } = await openRepoTab();
+    const panel = document.createElement('div');
+    const transport = vi.fn(async () => ({
+      ok: true,
+      operation_id: 'another'
+    }));
+    const board = createRepoOpsSettings({
+      queueStore: { get: () => ENTRY, set: vi.fn() },
+      transport
+    });
+    render(board.overview('repo-b'), panel);
+    const selector = '[data-seam="repo-ops-verify-run"]';
+
+    /** @type {HTMLButtonElement} */ (root.querySelector(selector)).click();
+    /** @type {HTMLButtonElement} */ (panel.querySelector(selector)).click();
+    await settle();
+
+    expect(
+      callsOf(send_settings, 'worker-repo-operation-verify-run')
+    ).toHaveLength(1);
+    expect(transport).not.toHaveBeenCalled();
   });
 
   test('runs verification for the selected repository with automation off', async () => {

@@ -10,6 +10,7 @@
  * @typedef {{ get: () => any, set: (q: any) => void, subscribe?: (fn: () => void) => () => void }} QueueStore
  */
 import { html } from 'lit-html';
+import { ifDefined } from 'lit-html/directives/if-defined.js';
 import { live } from 'lit-html/directives/live.js';
 import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
 import { showToast } from '../../utils/toast.js';
@@ -97,6 +98,11 @@ const CANCEL_REFUSALS = {
 };
 
 /** @typedef {{repo_id:string,request_id:string,placement?:'front'|'normal'}} ManualClick */
+// The dialog and monitor have separate render lifetimes but share requests.
+/** @type {Set<string>} */
+const in_flight = new Set();
+/** @type {Map<string,ManualClick>} */
+const unacknowledged = new Map();
 /** @typedef {{repo_id:string,operation_id:string,attempt_id:string,started_at:number,pid:number}} CancelTarget */
 /** @type {Record<string,string>} */
 const RUN_STATES = {
@@ -373,8 +379,6 @@ export function createRepoOpsSettings(options) {
   let confirmation = null;
   /** @type {Partial<Record<'verify'|'deploy',ManualClick>>} */
   const sending = {};
-  /** @type {Partial<Record<'verify'|'deploy',ManualClick>>} */
-  const unknown = {};
   /** @type {{repo_id:string,operation_id:string}|null} */
   let accepted = null;
 
@@ -389,7 +393,7 @@ export function createRepoOpsSettings(options) {
   /** @param {string} repo_id
    * @param {'verify'|'deploy'} kind */
   function unconfirmed(repo_id, kind) {
-    let pending = unknown[kind];
+    let pending = unacknowledged.get(kind + '-click:' + repo_id);
     if (!pending) {
       try {
         pending = JSON.parse(
@@ -428,7 +432,8 @@ export function createRepoOpsSettings(options) {
     focus?.focus();
   }
 
-  function verifyRunButton() {
+  /** @param {string} [workspace] */
+  function verifyRunButton(workspace = '') {
     const repo_id = currentRepoId();
     const pending = repo_id && unconfirmed(repo_id, 'verify');
     const busy = sending.verify?.repo_id === repo_id;
@@ -436,6 +441,14 @@ export function createRepoOpsSettings(options) {
       type="button"
       class="op-btn op-btn--primary"
       data-seam="repo-ops-verify-run"
+      aria-label=${ifDefined(
+        workspace
+          ? workspace +
+              (pending
+                ? ' 검증 접수 미확인 · 같은 요청 다시 보내기'
+                : ' 검증 실행')
+          : undefined
+      )}
       ?disabled=${!repo_id || busy}
       title="원격 기준 브랜치의 최신 커밋을 한 번 검증합니다. PR 머지 판정에는 쓰지 않습니다."
       @click=${() => {
@@ -458,13 +471,15 @@ export function createRepoOpsSettings(options) {
     </button>`;
   }
 
-  function deployRunButton() {
+  /** @param {string} [workspace] */
+  function deployRunButton(workspace = '') {
     const repo_id = currentRepoId();
+    const prefix = workspace ? workspace + ' ' : '';
     const draft = confirmation;
     if (draft && draft.repo_id === repo_id) {
       return html` <select
           class="ui-select"
-          aria-label="배포 순서"
+          aria-label=${prefix + '배포 순서'}
           data-seam="repo-ops-deploy-placement"
           @change=${(/** @type {Event} */ event) => {
             draft.placement =
@@ -484,6 +499,9 @@ export function createRepoOpsSettings(options) {
           type="button"
           class="op-btn op-btn--primary"
           data-seam="repo-ops-deploy-confirm"
+          aria-label=${ifDefined(
+            workspace ? prefix + '배포 실행 확인' : undefined
+          )}
           @click=${() => {
             if (draft !== confirmation) {
               return;
@@ -501,6 +519,7 @@ export function createRepoOpsSettings(options) {
           type="button"
           class="op-btn"
           data-seam="repo-ops-deploy-cancel"
+          aria-label=${ifDefined(workspace ? prefix + '배포 취소' : undefined)}
           @click=${(/** @type {MouseEvent} */ event) => {
             confirmation = null;
             renderAndFocus(event, 'run');
@@ -518,6 +537,7 @@ export function createRepoOpsSettings(options) {
       type="button"
       class="op-btn worker-repo-ops__deploy-run"
       data-seam="repo-ops-deploy-run"
+      aria-label=${ifDefined(workspace ? prefix + '배포 실행' : undefined)}
       ?disabled=${!repo_id || sending.deploy?.repo_id === repo_id}
       title=${repo_id
         ? '배포 대기 순서를 선택합니다'
@@ -1159,8 +1179,9 @@ export function createRepoOpsSettings(options) {
     </div>`;
   }
 
-  /** @param {'verify'|'deploy'} kind */
-  function laneStatus(kind) {
+  /** @param {'verify'|'deploy'} kind
+   * @param {string} [workspace] */
+  function laneStatus(kind, workspace = '') {
     const repo_id = currentRepoId();
     if (!repo_id) {
       return '';
@@ -1180,6 +1201,38 @@ export function createRepoOpsSettings(options) {
       );
     const label = kind === 'verify' ? '검증' : '배포';
     const counts = `실행 중 ${running.length}건 · 대기 ${waiting.length}건 · 보류 ${held.length}건`;
+    if (workspace) {
+      const last = history[0];
+      const target = last?.op?.target_sha ?? last?.request?.target_sha;
+      const end = last?.op?.finished_at ?? last?.request?.finished_at;
+      const declared = currentWorkspaceInfo().repo_ops[kind];
+      return html`<div
+        role="group"
+        aria-label=${workspace + ' ' + label}
+        data-lane=${kind}
+      >
+        <strong>${label}</strong>
+        ${declared
+          ? html`${laneRunToggle(
+              kind,
+              currentOptOut()[kind],
+              workspace + ' ' + label
+            )}
+            ${kind === 'verify'
+              ? verifyRunButton(workspace)
+              : deployRunButton(workspace)}`
+          : '선언 없음'}
+        <span>${counts}</span>
+        <span
+          >최근 ${last ? RUN_STATES[last.state] : '기록 없음'}
+          ${target?.slice(0, 8)}
+          ${Number.isFinite(end)
+            ? new Date(end).toLocaleString('ko-KR')
+            : ''}</span
+        >
+        ${kind === 'deploy' && declared ? deployNotice(repo_id) : ''}
+      </div>`;
+    }
     return html`<section
       class="worker-repo-ops__queue"
       role="status"
@@ -1259,20 +1312,22 @@ export function createRepoOpsSettings(options) {
    *
    * @param {'verify'|'deploy'} lane
    * @param {boolean} opted_out
+   * @param {string} [label]
    * @returns {import('lit-html').TemplateResult}
    */
-  function laneRunToggle(lane, opted_out) {
+  function laneRunToggle(lane, opted_out, label = '') {
     return html`<label class="worker-repo-ops__lane-run">
       <input
         type="checkbox"
-        .checked=${!opted_out}
+        .checked=${live(!opted_out)}
+        aria-label=${ifDefined(label ? label + ' 자동 실행' : undefined)}
         @change=${(/** @type {Event} */ ev) =>
           void saveRepoOpsOptOut(
             lane,
             !(/** @type {HTMLInputElement} */ (ev.target).checked)
           )}
       />
-      이 workspace에서 자동 실행
+      ${label ? '자동 실행' : '이 workspace에서 자동 실행'}
     </label>`;
   }
 
@@ -1417,19 +1472,31 @@ export function createRepoOpsSettings(options) {
     if (!transport) {
       return;
     }
-    const res = await transport(
-      /** @type {any} */ ('worker-repo-ops-opt-out-toggle'),
-      { kind, opted_out, expected_revision: currentRevision() }
-    );
-    adopt(res);
-    if (res && res.conflict) {
-      const retried = await transport(
-        /** @type {any} */ ('worker-repo-ops-opt-out-toggle'),
-        { kind, opted_out, expected_revision: currentRevision() }
-      );
-      adopt(retried);
+    const repo = currentRepoId();
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await transport('worker-repo-ops-opt-out-toggle', {
+          kind,
+          opted_out,
+          expected_revision: currentRevision()
+        });
+        if (repo !== currentRepoId()) {
+          return;
+        }
+        adopt(res);
+        if (!res?.conflict || repo !== currentRepoId()) {
+          if (!res?.queue || res.ok === false) {
+            showToast(res?.reason || '자동 실행 설정 저장 미확인', 'error');
+          }
+          return;
+        }
+      }
+      showToast('자동 실행 설정이 다시 변경되었습니다', 'error');
+    } catch {
+      showToast('자동 실행 설정 저장 미확인', 'error');
+    } finally {
+      doRender();
     }
-    doRender();
   }
 
   /** @param {'verify'|'deploy'} kind
@@ -1438,13 +1505,10 @@ export function createRepoOpsSettings(options) {
     const { repo_id, request_id } = click;
     const key = kind + '-click:' + repo_id;
     const label = kind === 'deploy' ? '배포' : '검증';
-    if (
-      !transport ||
-      currentRepoId() !== repo_id ||
-      sending[kind]?.repo_id === repo_id
-    ) {
+    if (!transport || currentRepoId() !== repo_id || in_flight.has(key)) {
       return;
     }
+    in_flight.add(key);
     sending[kind] = click;
     try {
       sessionStorage.setItem(key, JSON.stringify(click));
@@ -1469,6 +1533,7 @@ export function createRepoOpsSettings(options) {
     } catch {
       res = null;
     }
+    in_flight.delete(key);
     if (sending[kind] === click) {
       delete sending[kind];
     }
@@ -1477,7 +1542,11 @@ export function createRepoOpsSettings(options) {
       typeof res.operation_id === 'string' &&
       res.operation_id;
     const lost = !confirmed && res?.ok !== false;
-    unknown[kind] = lost ? click : undefined;
+    if (lost) {
+      unacknowledged.set(key, click);
+    } else {
+      unacknowledged.delete(key);
+    }
     try {
       if (
         !lost &&
@@ -1610,6 +1679,16 @@ export function createRepoOpsSettings(options) {
 
   return {
     autoResolveTemplate,
+    /** @param {string} name */
+    overview(name) {
+      if (
+        !currentWorkspaceInfo().repo_ops?.deploy ||
+        confirmation?.repo_id !== currentRepoId()
+      ) {
+        confirmation = null;
+      }
+      return html`${laneStatus('verify', name)}${laneStatus('deploy', name)}`;
+    },
     /** @returns {import('lit-html').TemplateResult} */
     template() {
       if (

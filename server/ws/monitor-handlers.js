@@ -1061,9 +1061,13 @@ function laneCountsFor(root_dir, queue, runnableFor, sessionActiveFor) {
  *   runnableFor?: (workspace_key: string, exclude_ids: Set<string>, options?: RunnableReadOptions) => Array<Record<string, unknown>>,
  *   sessionActiveFor?: (workspace_key: string, exclude_ids: Set<string>) => Array<Record<string, unknown>>,
  * }} [options] - Test seams; each defaults to the live server source.
+ * @param {Set<unknown>} [detailed]
  * @returns {Array<Record<string, unknown>>}
  */
-export function buildMonitorWorkspacesState(options = {}) {
+export function buildMonitorWorkspacesState(
+  options = {},
+  detailed = new Set()
+) {
   const snapshotFor =
     options.snapshotFor ||
     ((/** @type {string} */ key) =>
@@ -1154,6 +1158,17 @@ export function buildMonitorWorkspacesState(options = {}) {
       root_dir,
       name: path.basename(root_dir),
       issue_prefix,
+      ...(!detailed.has(root_dir) &&
+      !hasPipeline(queue) &&
+      queue.workspace_info?.repo_ops &&
+      queue.repo_ops_opt_out
+        ? {
+            idle_repo_ops: {
+              repo_ops: queue.workspace_info.repo_ops,
+              repo_ops_opt_out: queue.repo_ops_opt_out
+            }
+          }
+        : {}),
       auto_advance: queue.auto_advance === true,
       auto_advance_pause_reason:
         queue.auto_advance_pause_reason === 'restart' ? 'restart' : null,
@@ -1279,7 +1294,7 @@ function pushNow() {
   }
   const body = {
     workspaces,
-    workspaces_state: safeWorkspacesState()
+    workspaces_state: safeWorkspacesState({}, workspaces)
   };
   try {
     pushQueueFrames(SUBSCRIBERS, 'monitor-pipeline', body);
@@ -1294,11 +1309,15 @@ function pushNow() {
  * throws must degrade the group headers, not suppress the whole push.
  *
  * @param {Parameters<typeof buildMonitorWorkspacesState>[0]} [options]
+ * @param {Array<Record<string, unknown>>} [workspaces]
  * @returns {Array<Record<string, unknown>>}
  */
-function safeWorkspacesState(options = {}) {
+function safeWorkspacesState(options = {}, workspaces = []) {
   try {
-    return buildMonitorWorkspacesState(options);
+    return buildMonitorWorkspacesState(
+      options,
+      new Set(workspaces.map((row) => row.root_dir))
+    );
   } catch (err) {
     log('monitor: workspace state build failed: %o', err);
     return [];
@@ -1808,7 +1827,7 @@ export function handleSubscribeMonitorPipeline(ws, req) {
   try {
     const body = {
       workspaces,
-      workspaces_state: safeWorkspacesState(options)
+      workspaces_state: safeWorkspacesState(options, workspaces)
     };
     pushQueueFrames([sub], 'monitor-pipeline', body);
   } catch (err) {
