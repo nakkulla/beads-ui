@@ -12513,11 +12513,20 @@ export function createQueueStore(options = {}) {
             closed = true;
           }
         }
+        // A retry clears the failure before the PR leaves post-merge cleanup.
+        const keep_resolve =
+          settled_by === 'bd_closed' &&
+          (Object.hasOwn(next.cleanup_failed, bead_id) ||
+            next.pr_wait.some(
+              (row) =>
+                row.bead_id === bead_id && (row.merge_sha || row.cleanup_cursor)
+            ));
         const records = Object.values(next.interactive_sessions).filter(
           (record) =>
             !record.shared_kind &&
             record.bead_id === bead_id &&
             record.settled_at === null &&
+            !(keep_resolve && record.kind === 'resolve') &&
             !(
               record.kind === 'session_lane' &&
               record.attempt_id &&

@@ -1059,6 +1059,66 @@ describe('interactive session reconciliation', () => {
     expect(h.current().settled_by).toBe(expected);
   });
 
+  test('keeps resolve live during post-merge cleanup failure in the closed sweep', () => {
+    const h = interactiveFixture();
+    h.store.recordCleanupFailure(WS, {
+      bead_id: 'B1',
+      step: 'parent_close',
+      reason: 'shared_spec_result'
+    });
+    h.store.recordInteractiveSession(WS, {
+      ...h.current(),
+      kind: 'inquiry',
+      pane_id: '%2'
+    });
+
+    h.scheduler.sweepClosedQueue(WS, { B1: 'closed' });
+
+    expect(h.store.snapshot(WS).interactive_sessions).toMatchObject({
+      'B1:resolve': { state: 'live', settled_at: null, settled_by: null },
+      'B1:inquiry': { settled_by: 'bd_closed' }
+    });
+  });
+
+  test('keeps resolve live during post-merge cleanup retry in the interactive pass', async () => {
+    const h = interactiveFixture();
+    seedPrWait(h.store, 'B1');
+    h.store.setCleanupCursor(WS, { bead_id: 'B1', cursor: 'base_containment' });
+    h.store.recordCleanupFailure(WS, {
+      bead_id: 'B1',
+      step: 'base_containment',
+      reason: 'fetch_failed'
+    });
+    h.store.clearCleanupFailure(WS, 'B1');
+    vi.spyOn(h.bd, 'readStatus').mockResolvedValue('closed');
+
+    await h.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(h.current()).toMatchObject({
+      state: 'live',
+      settled_at: null,
+      settled_by: null
+    });
+    expect(h.launcher.sendExit).not.toHaveBeenCalled();
+    expect(h.launcher.killWindow).not.toHaveBeenCalled();
+  });
+
+  test.each(/** @type {const} */ (['done', 'discard']))(
+    'settles resolve on explicit %s even with a cleanup failure',
+    (reason) => {
+      const h = interactiveFixture();
+      h.store.recordCleanupFailure(WS, {
+        bead_id: 'B1',
+        step: 'parent_close',
+        reason: 'shared_spec_result'
+      });
+
+      h.store.markInteractiveSessionsSettled(WS, 'B1', reason);
+
+      expect(h.current().settled_by).toBe(reason);
+    }
+  );
+
   test.each(['closed', 'resolved', 'open', 'deferred', null])(
     'reads current %s status during the interactive pass',
     async (status) => {
