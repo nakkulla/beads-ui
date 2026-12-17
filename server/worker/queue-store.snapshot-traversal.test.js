@@ -236,6 +236,38 @@ function seedCollections() {
     resolve_placements: {
       'resolve-opening': 'QUEUED'
     },
+    repo_resolutions: {
+      deploy: {
+        repo: WS,
+        kind: 'deploy',
+        active: null,
+        pending: [],
+        history: [
+          {
+            item: {
+              kind: 'deploy',
+              row: 'DONE',
+              operation_id: 'deploy',
+              id: 'd'.repeat(64),
+              pin: 'e'.repeat(64),
+              beads: ['DONE'],
+              stage: 'repo_operations',
+              early: false,
+              summary: { row: 'DONE', operation_id: 'deploy', target: SHA }
+            },
+            provider: 'claude',
+            session_id: 'deploy-session',
+            opening_id: 'deploy-opening',
+            launched_at: 1,
+            ended_at: 2,
+            result: 'hold',
+            recovered: false,
+            closed: []
+          }
+        ],
+        links: []
+      }
+    },
     session_inquiries: {
       'si-012345abcdef': {
         repo: WS,
@@ -291,6 +323,10 @@ test('decorates a frozen queue with every collection populated', () => {
 
   const decorated = decorateQueue(WS, snapshot);
 
+  expect(snapshot.repo_resolutions.deploy?.history[0].item.operation_id).toBe(
+    'deploy'
+  );
+  expect(decorated).not.toHaveProperty('repo_resolutions');
   expect(decorated.revision).toBe(snapshot.revision);
   expect(decorated.queue).toHaveLength(1);
   expect(decorated.manual_deploy_requests).toMatchObject([

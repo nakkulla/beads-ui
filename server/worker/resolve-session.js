@@ -459,6 +459,27 @@ export function deploymentDiagnosisContext(queue, operation_id) {
 }
 
 /**
+ * @param {import('./queue-store.js').Queue} queue
+ * @param {string} operation_id
+ * @returns {ResolveFailureContext|null}
+ */
+function conditionDiagnosis(queue, operation_id) {
+  const operation = queue.repo_operations?.[operation_id];
+  if (operation?.failure?.code !== 'condition_wait') {
+    return null;
+  }
+  return {
+    failure_class: '배포 조건 대기',
+    reason: 'condition_wait',
+    stage: 'deploy',
+    operation_id,
+    detail: operation.failure.summary || operation.failure.detail || null,
+    log_path: operation.log_path,
+    early_diagnosis: true
+  };
+}
+
+/**
  * The terminal failure a repo-operation row's conversation is about (UI-jbl1
  * §3.3, dotfiles `Worker 세션 대화` Bead-less row): the manual deploy failure
  * class and cause code, with the operation id, target SHA and deploy worktree
@@ -1828,6 +1849,18 @@ export function createResolveSession(deps) {
   }
 
   /**
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {import('./repo-resolution.js').RepoResolution} group
+   */
+  function pendingFailures(queue, group) {
+    return group.pending.filter(
+      (item) =>
+        !group.active?.closed.includes(item.row) &&
+        currentResolutionItem(queue, group, item)
+    );
+  }
+
+  /**
    * @param {string} workspace
    * @param {any} bridge
    */
@@ -1880,11 +1913,7 @@ export function createResolveSession(deps) {
       if (!group || !group.pending.length) {
         continue;
       }
-      const pending = group.pending.filter(
-        (item) =>
-          !group.active?.closed.includes(item.row) &&
-          currentResolutionItem(queue, group, item)
-      );
+      const pending = pendingFailures(queue, group);
       if (pending.length !== group.pending.length) {
         store.saveResolution(workspace, { ...group, pending }, queue.revision);
       }
@@ -1902,7 +1931,7 @@ export function createResolveSession(deps) {
    */
   async function openShared(input, review) {
     const store = deps.store;
-    const { bead_id: row, failure } = input;
+    let { bead_id: row, failure, attempt, verify_hold } = input;
     if (
       !store?.snapshot ||
       !store.saveResolution ||
@@ -1917,7 +1946,7 @@ export function createResolveSession(deps) {
     const workspace = resolutionWorkspace(input.workspace);
     const repo = resolutionRoot(input.repo || workspace);
     const queue = store.snapshot(workspace);
-    const item = resolutionItem(
+    const requested = resolutionItem(
       queue,
       repo,
       row,
@@ -1945,7 +1974,7 @@ export function createResolveSession(deps) {
       tmux_session: record?.tmux_session || null,
       tmux_window: record?.tmux_window || null
     });
-    if (!item) {
+    if (!requested) {
       // An ordinary cleanup stop without a repository operation keeps its original path.
       const stop = queue.cleanup_failed[row];
       if (
@@ -1960,9 +1989,45 @@ export function createResolveSession(deps) {
       }
       return refused('resolution_target_unconfirmed');
     }
-    const prior = queue.repo_resolutions[item.kind];
+    const prior = queue.repo_resolutions[requested.kind];
     if (prior && prior.repo !== repo) {
       return refused('resolution_owner_unconfirmed');
+    }
+    // A click requests the common window. Only the oldest valid failure
+    // supplies its prompt, result row and placement proof.
+    const item =
+      (!automatic && prior && !prior.active
+        ? pendingFailures(queue, prior)[0]
+        : null) || requested;
+    if (item.pin !== requested.pin) {
+      row = item.row;
+      const selected =
+        item.early && item.operation_id
+          ? repoOperationIdOf(row) !== null
+            ? deploymentDiagnosisContext(queue, item.operation_id)
+            : conditionDiagnosis(queue, item.operation_id)
+          : resolveFailureContext(queue, row, null, repo);
+      if (
+        !selected ||
+        selected.stage !== item.stage ||
+        selected.failure_class === FOREIGN_HANDOFF_NOTIFY_LABEL
+      ) {
+        return refused('resolution_target_changed');
+      }
+      failure = selected;
+      verify_hold =
+        selected.failure_class === PRE_MERGE_HOLD_NOTIFY_LABEL
+          ? verifyHoldOf(queue, row)
+          : null;
+      attempt =
+        selected.session_pr || repoOperationIdOf(row) !== null
+          ? null
+          : Object.values(queue.attempts)
+              .filter(
+                (record) =>
+                  record.bead_id === row && isImplementationSource(record)
+              )
+              .at(-1);
     }
     const last = prior?.history.at(-1);
     const replacement = !automatic && prior?.blocked === 'resume_refused';
@@ -1982,7 +2047,7 @@ export function createResolveSession(deps) {
               await forkTarget(
                 workspace,
                 row,
-                failure.session_pr ? null : input.attempt
+                failure.session_pr ? null : attempt
               )
             ).runner;
     const runner = resume_id ? inherited : freshRunner(inherited);
@@ -2010,35 +2075,49 @@ export function createResolveSession(deps) {
         links: []
       }
     );
-    if (group.repo !== repo || !currentResolutionItem(latest, group, item)) {
+    if (
+      group.repo !== repo ||
+      !currentResolutionItem(latest, group, item) ||
+      (requested !== item && !currentResolutionItem(latest, group, requested))
+    ) {
       return refused('resolution_target_changed');
     }
     if (automatic && latest.repo_ops_auto_resolve !== true) {
       return refused('disabled');
     }
     const existing = group.active;
+    if (!existing) {
+      group.pending = pendingFailures(latest, group);
+      if (item !== requested && group.pending[0]?.pin !== item.pin) {
+        return refused('resolution_target_changed');
+      }
+    }
     const previous = group.history.at(-1);
     const duplicate = group.history
       .slice()
       .reverse()
       .find((entry) => entry.item.id === item.id);
-    const queued = group.pending.find((entry) => entry.id === item.id);
+    const queued = group.pending.find((entry) => entry.id === requested.id);
     if (automatic && duplicate && !queued) {
       return refused('resolution_handled');
     }
-    const registered = existing?.item.id === item.id ? existing.item : queued;
+    const registered =
+      existing?.item.id === requested.id ? existing.item : queued;
     const joined =
-      registered && item.beads.some((id) => !registered.beads.includes(id));
+      registered &&
+      requested.beads.some((id) => !registered.beads.includes(id));
     if (joined) {
-      registered.beads = [...new Set([...registered.beads, ...item.beads])];
+      registered.beads = [
+        ...new Set([...registered.beads, ...requested.beads])
+      ];
       registered.summary = {
         ...registered.summary,
         beads: registered.beads,
-        prs: item.summary.prs
+        prs: requested.summary.prs
       };
     }
     if (!registered) {
-      group.pending.push(item);
+      group.pending.push(requested);
     }
     const legacy = Object.values(latest.interactive_sessions).find((record) => {
       if (record.bead_id === row && record.settled_at === null) {
@@ -2185,13 +2264,13 @@ export function createResolveSession(deps) {
       session_id_source: session_id ? 'launch' : null,
       mode,
       source: 'fresh',
-      attempt_id: input.attempt?.attempt_id || null,
+      attempt_id: attempt?.attempt_id || null,
       opening_id,
       launched_at: opened_at,
       cwd: repo,
       failure_class: failure.failure_class,
       conversation: {
-        ...newConversation(failure, input.verify_hold || null),
+        ...newConversation(failure, verify_hold || null),
         ...format
       }
     };
@@ -2934,19 +3013,7 @@ export function createFailureConversationLauncher(deps) {
               input.repo ?? input.workspace
             );
       if (input.early_diagnosis) {
-        const operation = queue.repo_operations?.[input.early_diagnosis];
-        if (operation?.failure?.code === 'condition_wait') {
-          failure = {
-            failure_class: '배포 조건 대기',
-            reason: 'condition_wait',
-            stage: 'deploy',
-            operation_id: input.early_diagnosis,
-            detail:
-              operation.failure.summary || operation.failure.detail || null,
-            log_path: operation.log_path,
-            early_diagnosis: true
-          };
-        }
+        failure = conditionDiagnosis(queue, input.early_diagnosis) || failure;
       }
       if (!failure) {
         return notLaunched('no_terminal_failure');

@@ -5146,8 +5146,9 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}${item.merge_track ? mergeTrackTemplate(item.merge_track) : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${sharedResolutionProgress(item.interactive_sessions)}
-          ${launchProgress(item.launch)}${cpuWaitProgress(
+          ${sharedResolutionProgress(
+            item.interactive_sessions
+          )}${launchProgress(item.launch)}${cpuWaitProgress(
             item.cpu_wait
           )}${resourceProgress(item.resource)}${exclusionProgress(
             item.deploy_card,
@@ -6116,10 +6117,9 @@ export function candidateCard(item, place_menu = null, options = {}) {
         : ''}
     </div>
     <div class="worker-card__title">${item.title}</div>
-    ${sharedResolutionProgress(item.interactive_sessions)}
-    ${resourceProgress(item.resource)}${humanWaitProgress(
-      item.human_wait
-    )}${workflow
+    ${sharedResolutionProgress(item.interactive_sessions)}${resourceProgress(
+      item.resource
+    )}${humanWaitProgress(item.human_wait)}${workflow
       ? stepperTemplate(workflow, item.status, {
           onOpenDoc: options.onOpenDoc
         })

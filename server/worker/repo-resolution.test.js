@@ -9,7 +9,8 @@ import { createQueueStore } from './queue-store.js';
 import {
   createFailureConversationLauncher,
   createResolveSession,
-  repoOperationFailureContext
+  repoOperationFailureContext,
+  resolveFailureContext
 } from './resolve-session.js';
 import { queueFilePath } from './state-paths.js';
 
@@ -168,7 +169,7 @@ function fixture(runner = 'claude', refusal = '') {
         repoOperationFailureContext(queue(), operation_id)
       )
     });
-  return { fail, click, store, calls, queue, automatic, timeline };
+  return { fail, click, store, calls, queue, automatic, timeline, session };
 }
 
 test('동시 실패와 클릭을 한 개설로 모은다', async () => {
@@ -210,6 +211,79 @@ test('답 대기 중 추가된 실패를 다음 진단에서 읽는다', async (
   expect(saved.pending[1].beads).toEqual([]);
   expect(JSON.stringify(saved)).not.toContain('token=private');
   expect(f.calls[0].join(' ')).toContain(queueFilePath(home));
+});
+
+test('자동 해소를 끈 뒤 뒤쪽 이슈를 눌러도 가장 먼저 대기한 작업만 답을 받는다', async () => {
+  seed();
+  const f = fixture();
+  await f.fail('UI-1');
+  const session_id = String(
+    f.queue().interactive_sessions['UI-1:resolve'].session_id
+  );
+  await f.click('manual');
+  await f.fail('UI-4');
+  f.store.setRepoOpsAutoResolve(home, {
+    expected_revision: f.queue().revision,
+    enabled: false
+  });
+  f.store.removeInteractiveSession(home, 'UI-1:resolve');
+  const restarted = fixture();
+  await restarted.automatic.reconcileShared(home, {});
+  expect(restarted.calls).toHaveLength(0);
+
+  const result = await restarted.session.resolve({
+    workspace: home,
+    repo: home,
+    bead_id: 'UI-4',
+    failure:
+      /** @type {import('./resolve-session.js').ResolveFailureContext} */ (
+        resolveFailureContext(restarted.queue(), 'UI-4', null, home)
+      )
+  });
+
+  expect(result.session).toBe('launched');
+  expect(restarted.store.resolveOpening(home, session_id)?.row).toBe(
+    'repo-op:manual'
+  );
+  expect(
+    restarted.queue().interactive_sessions['UI-4:resolve']
+  ).toBeUndefined();
+  expect(
+    restarted.queue().repo_resolutions.deploy?.pending.map((item) => item.row)
+  ).toEqual(['UI-4']);
+  expect(
+    restarted.queue().interactive_sessions['repo-op:manual:resolve']
+      .conversation?.result_record_row
+  ).toBe('repo-op:manual');
+});
+
+test('수동 배포에서 재개하면 이미 해결된 건을 건너뛰고 대기 이슈의 대화를 잇는다', async () => {
+  seed();
+  const f = fixture();
+  await f.click('manual');
+  const session_id = String(
+    f.queue().interactive_sessions['repo-op:manual:resolve'].session_id
+  );
+  await f.fail('UI-1');
+  await f.fail('UI-4');
+  f.store.setRepoOpsAutoResolve(home, {
+    expected_revision: f.queue().revision,
+    enabled: false
+  });
+  f.store.removeInteractiveSession(home, 'repo-op:manual:resolve');
+  const file = queueFilePath(home);
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  saved.repo_operations.delivery.state = 'succeeded';
+  fs.writeFileSync(file, JSON.stringify(saved));
+  const restarted = fixture();
+
+  const result = await restarted.click('manual');
+
+  expect(result.session).toBe('launched');
+  expect(restarted.store.resolveOpening(home, session_id)?.row).toBe('UI-4');
+  expect(
+    restarted.queue().repo_resolutions.deploy?.pending.map((item) => item.row)
+  ).toEqual(['repo-op:manual']);
 });
 
 test.each(/** @type {const} */ (['claude', 'codex', 'agy']))(
