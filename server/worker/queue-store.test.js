@@ -21226,16 +21226,30 @@ describe('worker/queue-store red-base follow-up wait (UI-ty6k)', () => {
     expect(result.queue.merge_queue).toEqual([]);
   });
 
+  /**
+   * @param {ReturnType<typeof createQueueStore>} store
+   * @param {string} [root_bead_id]
+   */
+  function returnRequest(store, root_bead_id = 'UI-root') {
+    return {
+      root_bead_id,
+      head_sha: HEAD,
+      base_sha: 'c'.repeat(40),
+      expect: store.snapshot(WS).completion_intents[root_bead_id],
+      repo_id: WS,
+      pr_number: 1,
+      checked_at: 30,
+      script_path: 'repo-ops/script/verify',
+      script_blob_sha: 'd'.repeat(40)
+    };
+  }
+
   test('returns a moved-base wait to gating at the queue tail', () => {
     const store = storeWithIntent();
     beginWait(store);
     settleBaseVerify(store);
 
-    const result = store.finishCompletionFollowupWait(WS, {
-      root_bead_id: 'UI-root',
-      head_sha: HEAD,
-      base_sha: 'c'.repeat(40)
-    });
+    const result = store.finishCompletionFollowupWait(WS, returnRequest(store));
 
     expect(result.ok).toBe(true);
     expect(result.queue.completion_intents['UI-root']).toMatchObject({
@@ -21247,6 +21261,104 @@ describe('worker/queue-store red-base follow-up wait (UI-ty6k)', () => {
     expect(result.queue.merge_queue.map((entry) => entry.bead_id)).toEqual([
       'UI-root'
     ]);
+  });
+
+  test.each([
+    'base verification',
+    'replaced wait',
+    'opt-out',
+    'auto-merge off',
+    'deadline'
+  ])(
+    'rejects a return after %s without consuming the current wait',
+    (change) => {
+      const store = storeWithIntent();
+      beginWait(store);
+      if (change !== 'base verification') {
+        settleBaseVerify(store);
+      }
+      const request = returnRequest(store);
+      if (change === 'replaced wait') {
+        request.expect = structuredClone(request.expect);
+        Object.assign(request.expect.followup_wait ?? {}, { at: 9 });
+      } else if (change === 'opt-out') {
+        store.setRepoOpsOptOut(WS, {
+          expected_revision: store.snapshot(WS).revision,
+          kind: 'verify',
+          opted_out: true
+        });
+      } else if (change === 'auto-merge off') {
+        store.toggleAutoMerge(WS, {
+          expected_revision: store.snapshot(WS).revision,
+          on: false
+        });
+      } else if (change === 'deadline') {
+        request.checked_at = 99;
+      }
+      const before = store.snapshot(WS);
+
+      const result = store.finishCompletionFollowupWait(WS, request);
+
+      expect(result.ok).toBe(false);
+      expect(result.queue).toEqual(before);
+    }
+  );
+
+  test('keeps a consumed return across a lost acknowledgement and another root id', () => {
+    const store = storeWithIntent();
+    beginWait(store);
+    settleBaseVerify(store);
+    const request = returnRequest(store);
+    const snapshot = store.snapshot(WS, { copy: true });
+    const alias = structuredClone(snapshot.completion_intents['UI-root']);
+    alias.subject.bead_id = 'UI-alias';
+    snapshot.completion_intents['UI-alias'] = alias;
+    snapshot.pr_wait.push({ ...snapshot.pr_wait[0], bead_id: 'UI-alias' });
+    fs.writeFileSync(queueFilePath(WS), JSON.stringify(snapshot));
+    const writer = createQueueStore();
+
+    const first = writer.finishCompletionFollowupWait(WS, request);
+    const duplicate = writer.finishCompletionFollowupWait(WS, request);
+    const restored = createQueueStore();
+    const other = restored.finishCompletionFollowupWait(
+      WS,
+      returnRequest(restored, 'UI-alias')
+    );
+
+    expect([first.ok, duplicate.ok, other.ok]).toEqual([true, false, false]);
+    expect(other.queue.merge_queue.map((row) => row.bead_id)).toEqual([
+      'UI-root'
+    ]);
+  });
+
+  test.each([
+    ['UI-root', 'human hold'],
+    ['UI-fix1', 'human hold'],
+    ['UI-root', 'launch reservation'],
+    ['UI-fix1', 'launch reservation']
+  ])('refuses a returned wait when %s acquired a %s', (bead_id, reason) => {
+    const initial = storeWithIntent();
+    beginWait(initial);
+    settleBaseVerify(initial);
+    initial.place(WS, {
+      expected_revision: initial.snapshot(WS).revision,
+      bead_id: 'UI-fix1',
+      lane: 'parallel'
+    });
+    const store = createQueueStore({
+      humanWaitBlocked: (_ws, id) => id === bead_id && reason === 'human hold'
+    });
+    const request = { ...returnRequest(store), duplicate: 'UI-fix1' };
+    if (reason === 'launch reservation') {
+      store
+        .laneLaunches(WS)
+        .set('launch', { bead_id, lineage_id: bead_id, serial_lane_id: null });
+    }
+
+    const result = store.finishCompletionFollowupWait(WS, request);
+
+    expect(result.ok).toBe(false);
+    expect(result.queue.merge_queue).toEqual([]);
   });
 
   test('resumes a parked wait off the runnable queue through the enroller', () => {

@@ -18,6 +18,7 @@ import {
 } from '../../app/utils/failure-sentences.js';
 import { GITHUB_UNREACHABLE } from '../../app/utils/github-wait.js';
 import { debug } from '../logging.js';
+import { duplicateStillUntouched } from './completion-intent.js';
 import { createDeployExclusion } from './deploy-exclusion.js';
 import { acquireDeployLock } from './deploy-lock.js';
 import { scriptSummary } from './failure-class.js';
@@ -30,13 +31,18 @@ import {
   readForeignCandidateOwner,
   writeForeignCandidateOwner
 } from './foreign-target.js';
-import { classifyGithubFailure, isTransientGithubFailure } from './gh.js';
+import {
+  classifyGithubFailure,
+  createGh,
+  isTransientGithubFailure
+} from './gh.js';
 import {
   classifyOperationRecovery,
   repairHandoffDescription
 } from './operation-recovery.js';
 import { describePrVerification } from './pr-verification-display.js';
 import {
+  activeFollowupRecheck,
   nextExplicitManualRun,
   normalizeDeployRestart
 } from './queue-store.js';
@@ -289,7 +295,7 @@ export function quickfixDeployDisplay(operations, attempt, repo) {
 }
 
 /**
- * @param {{ workspace: string, repo: string, readPressure?:()=>Promise<any>, schedulePressure?:(at:number)=>void, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualOperationAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
+ * @param {{ workspace: string, repo: string, gh?: {prDetail:(repo:string,number:number,include_head_repository:boolean)=>Promise<any>}, readPressure?:()=>Promise<any>, schedulePressure?:(at:number)=>void, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualOperationAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
   const fs = deps.fs || nodeFs;
@@ -2805,6 +2811,40 @@ export function createRepoOperationCoordinator(deps) {
       return { ok: false, code: 'verify_candidate_mismatch' };
     }
     const display_requested_at = now();
+    const wait =
+      candidate.final_sha === undefined
+        ? deps.store.snapshot(deps.workspace).completion_intents[
+            candidate.bead_id
+          ]?.followup_wait
+        : null;
+    if (wait?.recheck) {
+      const active = activeFollowupRecheck(
+        deps.store.snapshot(deps.workspace),
+        candidate.bead_id,
+        display_requested_at
+      );
+      if (
+        !active ||
+        candidate.foreign ||
+        candidate.pr_url !== active.authority.reverify.pr_url ||
+        candidate.pr_number !== active.claim.pr_number ||
+        active.claim.repo_id !== deps.repo ||
+        candidate.head_sha !== active.authority.requested_head_sha ||
+        candidate.base_sha !== active.authority.reverify_base_sha ||
+        candidate.target_base !== active.authority.target_base ||
+        candidate.script_path !== active.authority.reverify.script_path
+      ) {
+        return { ok: false, code: 'followup_recheck_stopped' };
+      }
+      // A return can adopt its own operation, never a human retry successor.
+      candidate = {
+        ...candidate,
+        followup_authority_id: active.authority.id,
+        retry_requested_at: undefined,
+        retry_chain: false,
+        receipt_operation_id: undefined
+      };
+    }
     const release = await deps.locks.repoOperationLock(deps.repo);
     try {
       return await ensureVerifyLocked({ ...candidate, display_requested_at });
@@ -2946,18 +2986,28 @@ export function createRepoOperationCoordinator(deps) {
     // materialize는 await다 — 그 사이 사용자가 opt-out을 켰다면 작업을 사전기록
     // 하기 전에 멈춘다. opt-out은 "새 작업을 만들지 않는다"는 뜻이므로 판정은
     // 진입 시점이 아니라 생성 직전 값이 소유한다. 이미 만든 checkout은 되돌린다.
+    const stopped =
+      candidate.followup_authority_id &&
+      activeFollowupRecheck(
+        deps.store.snapshot(deps.workspace),
+        candidate.bead_id,
+        now()
+      )?.authority.id !== candidate.followup_authority_id;
     if (
-      manual_id
+      stopped ||
+      (manual_id
         ? deps.manualOperationAllowed?.() === false
-        : !foreign && optOutOf().verify
+        : !foreign && optOutOf().verify)
     ) {
       await verify_checkout.cleanup({
         repo: deps.repo,
         path: materialized.path
       });
-      return manual_id
-        ? { ok: false, code: 'target_unresolved' }
-        : { ok: true, inert: true, opted_out: true };
+      return stopped
+        ? { ok: false, code: 'followup_recheck_stopped' }
+        : manual_id
+          ? { ok: false, code: 'target_unresolved' }
+          : { ok: true, inert: true, opted_out: true };
     }
     const verify_identity = {
       effective_base_sha: candidate.base_sha,
@@ -3286,6 +3336,80 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Re-read both remote inputs after preparation, including a queued launch
+   * or script retry recovered by another Worker process.
+   *
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   */
+  async function followupLaunchAllowed(operation_id, operation) {
+    const id = operation.subjects[0]?.bead_id;
+    const current = () =>
+      activeFollowupRecheck(deps.store.snapshot(deps.workspace), id, now());
+    const active = current();
+    if (
+      !active ||
+      active.claim.operation_id !== operation_id ||
+      active.authority.id !== operation.followup_authority_id ||
+      operation.repo_id !== deps.repo ||
+      operation.repo_id !== active.claim.repo_id ||
+      operation.target_sha !== active.authority.requested_head_sha ||
+      operation.effective_base_sha !== active.authority.reverify_base_sha ||
+      operation.target_base !== active.authority.target_base ||
+      operation.script_blob_sha !== active.authority.reverify.script_blob_sha ||
+      operation.script_path !== active.authority.reverify.script_path ||
+      operation.script_mode !== '100755' ||
+      operation.script_object_type !== 'blob'
+    ) {
+      return false;
+    }
+    try {
+      const gh = deps.gh ?? createGh({ git_run: deps.gitRun });
+      const [base, pr] = await Promise.all([
+        deps.resolveBase?.({ force: true }),
+        gh.prDetail(deps.repo, active.claim.pr_number, true)
+      ]);
+      const duplicate = active.claim.duplicate;
+      if (
+        duplicate &&
+        !(await duplicateStillUntouched(
+          deps.readDeployIssue,
+          deps.store.snapshot(deps.workspace),
+          id,
+          duplicate,
+          active.authority.reverify.operation_id,
+          deps.repo
+        ))
+      ) {
+        return false;
+      }
+      const latest = deps.store.snapshot(deps.workspace).repo_operations[
+        operation_id
+      ];
+      return (
+        latest?.attempt_id === operation.attempt_id &&
+        latest.state === operation.state &&
+        !latest.cancel_request &&
+        !latest.execution_hold &&
+        !deps.store.followupBlocked(deps.workspace, id, duplicate) &&
+        base?.ok === true &&
+        base.base === operation.target_base &&
+        base.base_oid === operation.effective_base_sha &&
+        pr.state === 'ok' &&
+        pr.data.state === 'OPEN' &&
+        pr.data.url === active.authority.reverify.pr_url &&
+        pr.data.is_cross_repository === false &&
+        pr.data.number === active.claim.pr_number &&
+        pr.data.head_sha === operation.target_sha &&
+        pr.data.base_ref === operation.target_base &&
+        current()?.authority.id === active.authority.id
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * The script acquires the same lock. Release after the durable claim, before
    * spawn, or from the caller's finally when preparation stops earlier.
    *
@@ -3312,6 +3436,21 @@ export function createRepoOperationCoordinator(deps) {
    * @param {{ script_path: string, cwd: string, target_sha: string, timeout_ms: number, target_tree?: string, deploy_worktree?: string, retry?: boolean, releaseDeploy?:()=>Promise<void> }} input
    */
   async function spawnRecorded(workspace, operation_id, operation, input) {
+    if (
+      operation.followup_authority_id &&
+      !(await followupLaunchAllowed(operation_id, operation))
+    ) {
+      const code = 'followup_recheck_stopped';
+      if (input.retry) {
+        await settleConsumedRetry(workspace, {
+          operation_id,
+          blocked_reason: code
+        });
+      } else {
+        await settleFailure(workspace, operation, operation_id, { code });
+      }
+      return { ok: false, code, operation_id };
+    }
     const readback_retry =
       input.retry &&
       operation.kind === 'deploy' &&
