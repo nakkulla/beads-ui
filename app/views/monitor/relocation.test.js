@@ -91,6 +91,33 @@ test('hides relocation in both boards when the queue is empty', async () => {
   }
 });
 
+test('reports a confirmed apply when the follow-up read fails', async () => {
+  const { worker } = await drawBothTabs(undefined, startingQueue());
+  __resetWorkerRuntimeForTest();
+  const before = (await relocationFixture(WS, startingQueue()).request()).data;
+  let posted = false;
+  vi.stubGlobal(
+    'fetch',
+    async (/** @type {string} */ url, /** @type {RequestInit} */ init) => {
+      if (init?.method === 'POST') {
+        posted = true;
+        return Response.json({ ok: true, applied: true, revision: 8 });
+      }
+      if (posted) {
+        throw new TypeError('network down');
+      }
+      return Response.json(before);
+    }
+  );
+
+  await preview(worker);
+  element('.relocate-apply').click();
+
+  await vi.waitFor(() =>
+    expect(element('.relocate-result').textContent).toContain('레인 변경 완료')
+  );
+}, 20000);
+
 test('shows the same relocation in both boards', async () => {
   vi.stubGlobal('innerWidth', 390);
   const { worker, monitor } = await drawBothTabs(undefined, startingQueue());

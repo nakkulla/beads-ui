@@ -134,13 +134,13 @@ function resultTemplate(outcome, request) {
       (REASONS.get(reason) || reasonText(reason)) +
       ' ' +
       related.join(', ')
-    : !observed
-      ? '결과 미확인'
-      : applied
-        ? '레인 변경 완료'
-        : unchanged
-          ? '이미 같은 자리입니다.'
-          : '응답 유실 · 현재 자리 확인';
+    : applied
+      ? '레인 변경 완료'
+      : unchanged
+        ? '이미 같은 자리입니다.'
+        : observed
+          ? '응답 유실 · 현재 자리 확인'
+          : '결과 미확인';
   const sources = latest ? relocationSources(latest).sources : null;
   return html`<section class="relocate-result" role="status">
     <strong>${message}</strong>
