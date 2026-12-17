@@ -2991,7 +2991,16 @@ export function createRepoOperationCoordinator(deps) {
             (tip.state === 'cancelled' &&
               candidate.automatic_retry !== true)) &&
           ((candidate.retry_chain === true &&
-            candidate.retry_authorized === true) ||
+            (candidate.retry_authorized === true ||
+              (candidate.direct_merge === true &&
+                !!candidate.final_sha &&
+                tip.verify_stage === 'pre_merge' &&
+                tip.verify_head_shas.includes(candidate.head_sha) &&
+                tip.subjects.some(
+                  (subject) =>
+                    subject.bead_id === candidate.bead_id &&
+                    subject.merged_sha === candidate.head_sha
+                )))) ||
             failedBeforeRequest(tip, candidate.retry_requested_at))
         ) {
           retry_of = tip_id;
@@ -5739,7 +5748,7 @@ export function createRepoOperationCoordinator(deps) {
 
   /**
    * @param {string} operation_id
-   * @param {{ head_sha?: string, timeout_ms?: number, poll_ms?: number }} [options]
+   * @param {{ head_sha?: string, timeout_ms?: number, poll_ms?: number, gate_bead_id?:string }} [options]
    */
   async function waitForTerminal(operation_id, options = {}) {
     const head_sha = options.head_sha;
@@ -5766,6 +5775,16 @@ export function createRepoOperationCoordinator(deps) {
       await reconcile(deps.workspace);
       const receipt = verifyReceipt(operation_id, head_sha);
       const queue = deps.store.snapshot(deps.workspace);
+      // Release the old gate waiter without cancelling the shared execution.
+      if (
+        options.gate_bead_id &&
+        queue.merge_queue.some(
+          (entry) =>
+            entry.bead_id === options.gate_bead_id && entry.authority?.direct
+        )
+      ) {
+        return null;
+      }
       const operation = receipt && queue.repo_operations[receipt.operation_id];
       if (
         !receipt ||

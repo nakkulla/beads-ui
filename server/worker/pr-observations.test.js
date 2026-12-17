@@ -200,3 +200,21 @@ describe('worker/pr-observations', () => {
     expect(store.get('/ws', 'UI-1')).toBe(null);
   });
 });
+
+test('retains an independent implementation review across partial reads of the same PR only', () => {
+  const store = createPrObservationStore();
+  store.record('/ws', 'UI-1', {
+    pr: prOf(),
+    implementation_review: 'missing',
+    review_receipt: { state: 'shared_spec_changed', head_sha: SHA }
+  });
+
+  store.record('/ws', 'UI-1', { pr: prOf() });
+  const same = store.snapshot('/ws', true)['UI-1'];
+  store.record('/ws', 'UI-1', { pr: prOf({ head_sha: 'b'.repeat(40) }) });
+
+  expect(same.implementation_review).toBe('missing');
+  expect(store.snapshot('/ws', true)['UI-1'].implementation_review).not.toBe(
+    'missing'
+  );
+});

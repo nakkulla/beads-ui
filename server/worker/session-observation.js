@@ -708,8 +708,9 @@ export function createWorkerSessionObservationStore(options = {}) {
     /** @param {string} workspace
      * @param {any} queue
      * @param {(attempt:any)=>string|null} locate
+     * @param {(attempt_id:string,session_id:string)=>void} [onLimit]
      */
-    reconcileLanes(workspace, queue, locate) {
+    reconcileLanes(workspace, queue, locate, onLimit) {
       const targets = Object.values(queue.interactive_sessions || {}).flatMap(
         (/** @type {any} */ record) => {
           const attempt = queue.attempts?.[record?.attempt_id];
@@ -723,6 +724,8 @@ export function createWorkerSessionObservationStore(options = {}) {
               ? [
                   {
                     bead_id: key,
+                    onLimit: () =>
+                      onLimit?.(attempt.attempt_id, attempt.session_id),
                     provider: attempt.runner,
                     session_id: attempt.session_id,
                     file,
@@ -2208,6 +2211,18 @@ export function createSessionObservationStore(options = {}) {
         }
         entry.accumulator?.apply(record);
         entry.child_observer?.applyRoot(record);
+        if (
+          entry.provider === 'codex' &&
+          record.type === 'event_msg' &&
+          record.payload?.type === 'task_complete' &&
+          record.payload.error
+        ) {
+          // Only live consumers receive the wake-up. The scheduler re-reads
+          // the failure and its binding; history never initiates a send.
+          for (const consumer of entry.consumers.values()) {
+            consumer.onLimit?.();
+          }
+        }
       }
     } catch {
       // A damaged complete record contributes no invented observation.
@@ -2245,7 +2260,7 @@ export function createSessionObservationStore(options = {}) {
   return {
     /**
      * @param {string} workspace - Workspace root.
-     * @param {Array<{ bead_id: string, provider: 'claude'|'codex'|'agy', session_id: string, file: string, started_at?:number }>} targets - Current local references.
+     * @param {Array<{ bead_id: string, provider: 'claude'|'codex'|'agy', session_id: string, file: string, started_at?:number, onLimit?:()=>void }>} targets - Current local references.
      */
     reconcile(workspace, targets) {
       const root = path.resolve(workspace);
@@ -2371,7 +2386,11 @@ export function createSessionObservationStore(options = {}) {
         if (!entry) {
           continue;
         }
-        entry.consumers.set(key, { workspace: root, bead_id: target.bead_id });
+        entry.consumers.set(key, {
+          workspace: root,
+          bead_id: target.bead_id,
+          onLimit: target.onLimit
+        });
         if (entry.observation) {
           values.set(key, entry.observation);
         } else {

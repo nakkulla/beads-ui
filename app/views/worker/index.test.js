@@ -1847,7 +1847,7 @@ describe('views/worker', () => {
     expect(tiles[2].querySelector('.rtile__elapsed')).toBeNull();
     expect(
       tiles[2].querySelector('.wait-verdict summary')?.textContent?.trim()
-    ).toBe('⛔ 확인 필요 · 조치 필요');
+    ).toBe('⛔ 조치 필요');
     expect(tiles[2].querySelector('.op-btn.rtile__resolve')).not.toBeNull();
     expect(
       tiles[2].querySelector('.rtile__foot .rtile__discard')
@@ -5925,6 +5925,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
             number: 304,
             url: 'https://github.com/o/r/pull/304',
             state: 'OPEN',
+            base_ref: 'main',
             head_sha: 'a'.repeat(40)
           },
           ...([
@@ -5964,6 +5965,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     createWorkerView(mount, {
       issueStores: seedCandidates(),
       queueStore,
+      getWorkspacePath: () => (queue.merge_direct ? '/repo' : undefined),
       transport
     });
     return { mount, queueStore, transport };
@@ -6038,7 +6040,9 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
         mount.querySelector('.worker-mini__merge')
       );
       expect(btn.disabled).toBe(false);
-      expect(btn.getAttribute('title')).toContain(t.gate_badge);
+      expect(btn.getAttribute('title')).toContain(
+        '리뷰·머지 전 검증 없이 바로 병합'
+      );
       expect(
         /** @type {HTMLElement} */ (mount.querySelector('.worker-mini__badge'))
           .textContent
@@ -6056,6 +6060,8 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       );
       if (t.tier === 'merged') {
         expect(btn).toBeNull();
+      } else if (t.tier === 'verify') {
+        expect(btn?.disabled).toBe(false);
       } else {
         expect(btn?.disabled).toBe(true);
         expect(btn?.getAttribute('title')).toContain(t.reason);
@@ -6072,10 +6078,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     reason: 'review_receipt_missing'
   };
 
-  // `review_receipt_undetermined`는 더 이상 제외가 아니다 (UI-qksl §4 1번이
-  // UI-d7fy §5.1의 그 제외를 supersede한다). 남은 제외는 리뷰로 해소되지 않는
-  // `spec_id_missing` 하나다.
-  test('offers no [리뷰 후 머지] on spec_id_missing (UI-yqw9)', () => {
+  test('offers [머지] on spec_id_missing (UI-yqw9)', () => {
     const { mount } = mountWith(
       queueWithGate({
         enabled: false,
@@ -6089,10 +6092,10 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     const button = /** @type {HTMLButtonElement} */ (
       mount.querySelector('.worker-mini__merge')
     );
-    expect(button.textContent?.trim()).not.toBe('리뷰 후 머지');
+    expect(button.textContent?.trim()).toBe('머지');
   });
 
-  test('keeps [리뷰 후 머지] on the row the click already queued (UI-d7fy §5.1)', () => {
+  test('keeps [머지] on the row the click already queued (UI-d7fy §5.1)', () => {
     const { mount } = mountWith(
       queueWithGate(REVIEW_HOLD_GATE, {
         merge_queue: [
@@ -6112,11 +6115,11 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     const button = /** @type {HTMLButtonElement} */ (
       mount.querySelector('.worker-mini__merge')
     );
-    expect(button.textContent?.trim()).toBe('리뷰 후 머지');
+    expect(button.textContent?.trim()).toBe('머지');
     expect(button.disabled).toBe(false);
   });
 
-  test('locks the button while its review session runs (UI-d7fy §5.2)', () => {
+  test('allows direct merge while its review session runs (UI-d7fy §5.2)', () => {
     const { mount } = mountWith(
       queueWithGate(REVIEW_HOLD_GATE, {
         merge_queue: [
@@ -6139,10 +6142,8 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     const button = /** @type {HTMLButtonElement} */ (
       mount.querySelector('.worker-mini__merge')
     );
-    expect(button.disabled).toBe(true);
-    expect(button.title).toBe(
-      '리뷰 세션 실행 중 — 끝나면 영수증을 다시 판정합니다'
-    );
+    expect(button.disabled).toBe(false);
+    expect(button.title).toContain('리뷰·머지 전 검증 없이 바로 병합');
     expect(mount.textContent).toContain('리뷰 중');
   });
 
@@ -6207,9 +6208,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     const button = /** @type {HTMLButtonElement} */ (
       mount.querySelector('.worker-mini__merge')
     );
-    expect(button.title).toBe(
-      '자동 self 리뷰 실행 중 — 끝나면 영수증을 다시 판정합니다'
-    );
+    expect(button.title).toContain('리뷰·머지 전 검증 없이 바로 병합');
     expect(mount.textContent).toContain('자동 리뷰 중');
   });
 
@@ -6331,76 +6330,64 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     );
   });
 
-  test.each([
-    [
-      'review_receipt_missing',
-      '리뷰 후 머지',
-      '리뷰 영수증 없음 — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 리뷰만 수행시키고, 영수증이 최종 head에 유효해지면 큐가 머지합니다'
-    ],
-    [
-      'review_receipt_stale',
-      '리뷰 후 머지',
-      'head 재작성됨(영수증이 현재 head의 조상이 아님) — 머지 게이트 보류입니다. 클릭하면 기록된 세션을 이어 최종 head를 다시 리뷰시키고, 영수증이 유효해지면 큐가 머지합니다'
-    ],
-    ['base_behind', 'base 갱신 후 머지', 'base를 자동 갱신한 뒤 머지합니다']
-  ])('enables the manual continuation for %s', (reason, label, title) => {
-    const { mount } = mountWith(
-      queueWithGate({
-        enabled: false,
-        tier: reason === 'base_behind' ? 'mergeability' : 'review',
-        gate_badge: '차단',
-        base_badge: reason === 'base_behind' ? 'base 뒤처짐' : '최신',
-        reason
-      })
-    );
-
-    const button = /** @type {HTMLButtonElement} */ (
-      mount.querySelector('.worker-mini__merge')
-    );
-    expect(button.disabled).toBe(false);
-    expect(button.textContent?.trim()).toBe(label);
-    expect(button.title).toBe(title);
-  });
-
-  test.each([
-    ['review_receipt_invalid', '리뷰 영수증 기록이 성립하지 않음'],
-    ['review_receipt_undetermined', '리뷰 영수증 ancestry probe 미완료']
-  ])(
-    'offers the same [리뷰 후 머지] on %s (UI-qksl §4 1번)',
-    (reason, title_head) => {
+  test.each(['review_receipt_missing', 'review_receipt_stale', 'base_behind'])(
+    'offers direct merge for %s',
+    (reason) => {
       const { mount } = mountWith(
-        queueWithGate(
-          {
-            enabled: false,
-            tier: 'review',
-            gate_badge: '차단',
-            base_badge: '최신',
-            reason
-          },
-          reason === 'review_receipt_undetermined'
-            ? {
-                merge_queue: [
-                  {
-                    bead_id: 'RD-1',
-                    hold: { reason, head_sha: 'a'.repeat(40), since: 5 }
-                  }
-                ]
-              }
-            : {}
-        )
+        queueWithGate({
+          enabled: false,
+          tier: reason === 'base_behind' ? 'mergeability' : 'review',
+          gate_badge: '차단',
+          base_badge: reason === 'base_behind' ? 'base 뒤처짐' : '최신',
+          reason
+        })
       );
 
       const button = /** @type {HTMLButtonElement} */ (
         mount.querySelector('.worker-mini__merge')
       );
       expect(button.disabled).toBe(false);
-      expect(button.textContent?.trim()).toBe('리뷰 후 머지');
-      expect(button.title).toContain(title_head);
-      expect(mount.querySelector('.worker-mini__badge')?.textContent).toBe(
-        '리뷰 필요'
-      );
+      expect(button.textContent?.trim()).toBe('머지');
+      expect(button.title).toContain('리뷰·머지 전 검증 없이 바로 병합');
     }
   );
+
+  test.each([
+    ['review_receipt_invalid', '리뷰 영수증 기록이 성립하지 않음'],
+    ['review_receipt_undetermined', '리뷰 영수증 ancestry probe 미완료']
+  ])('offers the same [머지] on %s (UI-qksl §4 1번)', (reason) => {
+    const { mount } = mountWith(
+      queueWithGate(
+        {
+          enabled: false,
+          tier: 'review',
+          gate_badge: '차단',
+          base_badge: '최신',
+          reason
+        },
+        reason === 'review_receipt_undetermined'
+          ? {
+              merge_queue: [
+                {
+                  bead_id: 'RD-1',
+                  hold: { reason, head_sha: 'a'.repeat(40), since: 5 }
+                }
+              ]
+            }
+          : {}
+      )
+    );
+
+    const button = /** @type {HTMLButtonElement} */ (
+      mount.querySelector('.worker-mini__merge')
+    );
+    expect(button.disabled).toBe(false);
+    expect(button.textContent?.trim()).toBe('머지');
+    expect(button.title).toContain('리뷰·머지 전 검증 없이 바로 병합');
+    expect(mount.querySelector('.worker-mini__badge')?.textContent).toBe(
+      '리뷰 필요'
+    );
+  });
 
   test.each([
     ['mergeability_unknown', 'GitHub 확인 실패'],
@@ -6557,16 +6544,13 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     expect(btn.getAttribute('title')).toContain('gh_failed');
   });
 
-  test('enables 검증 후 머지 on a failed verify and says why it failed (UI-6i6ws)', () => {
+  test('enables 머지 on a failed verify and says why it failed (UI-6i6ws)', () => {
     const { mount } = mountWith(queueWithGate(RED));
 
     const btn = /** @type {HTMLButtonElement} */ (
       mount.querySelector('.worker-mini__merge')
     );
-    expect([btn.textContent?.trim(), btn.disabled]).toEqual([
-      '검증 후 머지',
-      false
-    ]);
+    expect([btn.textContent?.trim(), btn.disabled]).toEqual(['머지', false]);
     expect(btn.getAttribute('title')).toContain('verify_cmd_failed');
   });
 
@@ -6588,17 +6572,39 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     expect(btn.getAttribute('title')).toContain('해소 세션');
   });
 
-  test('sends worker-merge-queue-add with the current revision on click', () => {
+  test('sends the displayed PR and revision with a direct click', () => {
+    const { mount, transport } = mountWith(
+      queueWithGate(GREEN, { merge_direct: true })
+    );
+    const button = /** @type {HTMLButtonElement} */ (
+      mount.querySelector('.worker-mini__merge')
+    );
+    const label = button.getAttribute('aria-label');
+
+    button.click();
+
+    expect(transport).toHaveBeenCalledWith(
+      'worker-merge-direct',
+      expect.objectContaining({
+        bead_id: 'RD-1',
+        pr_number: 304,
+        pr_url: 'https://github.com/o/r/pull/304',
+        head_sha: 'a'.repeat(40),
+        target_base: 'main',
+        expected_revision: 1
+      })
+    );
+    expect(label).toContain('리뷰·머지 전 검증 없이 바로 병합');
+  });
+
+  test('sends nothing to a server without direct support', () => {
     const { mount, transport } = mountWith(queueWithGate(GREEN));
 
     /** @type {HTMLButtonElement} */ (
       mount.querySelector('.worker-mini__merge')
     ).click();
 
-    expect(transport).toHaveBeenCalledWith('worker-merge-queue-add', {
-      bead_id: 'RD-1',
-      expected_revision: 1
-    });
+    expect(transport).not.toHaveBeenCalled();
   });
 
   test('confirms before sending the destructive discard', () => {
@@ -7293,7 +7299,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     );
 
     expect([button.textContent?.trim(), button.disabled]).toEqual([
-      '검증 후 머지',
+      '머지',
       false
     ]);
   });
@@ -9557,6 +9563,7 @@ describe('merge progress — view (UI-raqh §4)', () => {
     queueStore.set(
       queueOf({
         ...queue_over,
+        merge_direct: true,
         pr_wait: [queue_over.pr_wait_entry || { bead_id: 'RD-1', added_at: 1 }],
         pr_observations: {
           'RD-1': {
@@ -9564,6 +9571,7 @@ describe('merge progress — view (UI-raqh §4)', () => {
               number: 304,
               url: 'https://github.com/o/r/pull/304',
               state: 'OPEN',
+              base_ref: 'main',
               head_sha: 'a'.repeat(40)
             },
             verify: null,
@@ -9925,7 +9933,7 @@ describe('merge progress — view (UI-raqh §4)', () => {
     const transport = vi.fn(
       (/** @type {string} */ type) =>
         new Promise((resolve) => {
-          if (type === 'worker-merge-queue-add') {
+          if (type === 'worker-merge-direct') {
             release = resolve;
           } else {
             resolve({ applied: true, conflict: false });
@@ -9957,7 +9965,7 @@ describe('merge progress — view (UI-raqh §4)', () => {
     const transport = vi.fn(
       (/** @type {string} */ type) =>
         new Promise((resolve) => {
-          if (type === 'worker-merge-queue-add') {
+          if (type === 'worker-merge-direct') {
             release = resolve;
           } else {
             resolve({ applied: true, conflict: false });
@@ -11972,6 +11980,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
           number: 1,
           url: 'https://github.com/o/r/pull/1',
           state: 'OPEN',
+          base_ref: 'main',
           head_sha: 'a'.repeat(40)
         },
         verify: null,
@@ -11981,6 +11990,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
       };
     }
     return queueOf({
+      merge_direct: true,
       pr_wait: bead_ids.map((bead_id) => ({ bead_id, added_at: 1 })),
       pr_observations,
       ...over
@@ -12349,7 +12359,7 @@ describe('순차 머지 큐 — PR 대기 레인 (UI-5v7d §4)', () => {
       /** @type {HTMLButtonElement} */ (
         waiting.querySelector('.worker-mini__merge')
       ).textContent
-    ).toContain('다시 머지');
+    ).toContain('머지');
   });
 
   test('renders an execution-slot wait as a nonterminal resolution badge', () => {
@@ -13884,7 +13894,7 @@ describe('prStatusBadge priority (UI-vkk8 §3)', () => {
 
     expect(result?.label).toBe('리뷰 필요');
     expect(result?.title).toContain('ancestry probe를 완료하지 못했습니다');
-    expect(result?.title).toContain('[리뷰 후 머지]가 이 보류의 출구입니다');
+    expect(result?.title).toContain('[머지]는 이 보류를 건너뜁니다');
   });
 
   test('keeps the stale wording to history, not to probe failure', () => {

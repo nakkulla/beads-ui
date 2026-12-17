@@ -11,7 +11,7 @@
  * instead (the running-tile grid), so all five columns share one pane shell
  * rather than growing a second one.
  */
-import { html } from 'lit-html';
+import { html, nothing } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
 import { discardOperationActive } from '../../../server/worker/discard-phase.js';
 import {
@@ -155,9 +155,9 @@ function reviewSessionOrigin(origin) {
 }
 
 /**
- * `[리뷰 후 머지]` 세션의 행 상태 — 한 bead 기준 (UI-d7fy §5.4).
+ * Project the review session state for one Bead (UI-d7fy §5.4).
  *
- * PR 대기 행이 두 가지를 물어본다: 지금 리뷰 세션이 도는가(그러면 버튼을 잠근다),
+ * PR 대기 행이 두 가지를 물어본다: 지금 리뷰 세션이 도는가,
  * 그리고 마지막 세션이 왜 끝났는가(그러면 게이트 뱃지 옆에 사유를 적는다).
  * 진행 중인 세션이 하나라도 있으면 그것이 답이고, 없으면 가장 최근에 끝난 실패가
  * 답이다 — 성공한 세션은 authority 재결속으로 이미 보류를 걷어냈으므로 남길 말이
@@ -942,17 +942,32 @@ function overlapAsChip(chip) {
 }
 
 /**
- * One chip group in ID 사전순 (UI-8x90 §4.1). 복사본을 정렬하므로 투영이 실어
- * 준 배열은 그대로 남는다.
+ * Deduplicate within one relationship only. Released chips keep closed_at order.
  *
- * @template {{ id: string }} T
- * @param {T[]|undefined} chips
- * @returns {T[]}
+ * @param {DependencyChip[]|undefined} chips
+ * @param {boolean} [keep_order]
  */
-function byId(chips) {
-  return Array.isArray(chips)
-    ? chips.slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    : [];
+function relationshipChips(chips, keep_order = false) {
+  /** @type {Set<string>} */
+  const seen = new Set();
+  const unique = (Array.isArray(chips) ? chips : []).filter((chip) => {
+    const key = JSON.stringify([
+      chip.root_dir,
+      chip.id,
+      chip.label,
+      chip.title,
+      chip.openable,
+      chip.foreign
+    ]);
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+  return keep_order
+    ? unique
+    : unique.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
 /**
@@ -1101,10 +1116,12 @@ export function dependencyChipsTemplate(
   // `blocked_by` 배열 순서·겹침 판정 순서라 카드마다 달라지므로, 같은 칩 집합이
   // 언제나 같은 자리에 서도록 여기서 한 번 정렬한다. `released`만 예외로 그
   // 스펙이 정한 `closed_at` 내림차순을 그대로 쓴다.
-  const predecessors = byId(chips.predecessors);
-  const released = Array.isArray(chips.released) ? chips.released : [];
-  const dependents = byId(chips.dependents);
-  const overlaps = byId(chips.overlaps);
+  const predecessors = relationshipChips(chips.predecessors);
+  const released = relationshipChips(chips.released, true);
+  const dependents = relationshipChips(chips.dependents);
+  const overlaps = relationshipChips(
+    Array.isArray(chips.overlaps) ? chips.overlaps.map(overlapAsChip) : []
+  );
   const scope_missing = chips.scope_missing === true;
   const has_primary =
     predecessors.length > 0 ||
@@ -1130,7 +1147,7 @@ export function dependencyChipsTemplate(
         ${released.map((chip) =>
           openableChipTemplate(chip, 'released')
         )}${overlaps.map((chip) =>
-          openableChipTemplate(overlapAsChip(chip), 'overlap')
+          openableChipTemplate(chip, 'overlap')
         )}${scope_missing
           ? html`<span
               class="ui-chip worker-dep worker-dep--muted"
@@ -2570,6 +2587,7 @@ export function interactiveSessionClosingTemplate(views) {
  * §4.2), from the snapshot's `landing_deploy_failures`.
  * @property {ReturnType<typeof discardProjection>} [discard] - Shared durable
  * discard eligibility, phase, error, archive, and PR-receipt projection.
+ * @property {object} [direct_request]
  * @property {boolean} [merge_enabled] - Whether the gate lets [머지] be clicked.
  * @property {ReturnType<typeof import('./cleanup-retry.js').cleanupRetryView>} [deployment_retry]
  * @property {boolean} [discard_enabled] - Whether [폐기] may be clicked; false
@@ -3173,11 +3191,12 @@ function waitBadgeChoice(material, reasons) {
   let badge_row = held_row;
   if (held_row) {
     const same_kind = reasons.filter(
-      (entry) => waitKindRow(entry) === held_row
+      (entry) => entry.kind === held_row_id || waitKindRow(entry) === held_row
     );
     reason = /** @type {import('../../protocol.js').WaitReason|null} */ (
       representativeWaitReason(same_kind)
     );
+    badge_row = waitKindRow(reason) || held_row;
   } else {
     reason = /** @type {import('../../protocol.js').WaitReason|null} */ (
       representativeWaitReason(reasons)
@@ -3467,7 +3486,7 @@ function waitBadgeTemplate(row, reason, others, hold, now, overrides = {}) {
       ].filter(Boolean);
   return html`<details class="wait-verdict" @click=${stopWaitClick}>
     <summary
-      class="worker-mini__badge"
+      class="ui-chip worker-mini__badge"
       data-verdict=${ifDefined(
         reason ? reason.verdict : overrides.verdict || undefined
       )}
@@ -3515,7 +3534,13 @@ function waitTimesText(reason, now_ms) {
   const next = row.next_word
     ? formatClockLocal(reason.next_check_at, now_ms)
     : '';
-  const tail = reset ? `리셋 ${reset}` : next ? `${row.next_word} ${next}` : '';
+  const resume = reason.provider_wait?.resume;
+  const round = resume ? ` (${resume.number}/${resume.total})` : '';
+  const tail = reset
+    ? `리셋 ${reset}`
+    : next
+      ? `${row.next_word} ${next}${round}`
+      : '';
   if (!elapsed) {
     return tail;
   }
@@ -3728,7 +3753,10 @@ export function waitReasonLines(reason, options = {}) {
   return {
     badge: label
       ? html`<details class="wait-verdict" @click=${stopWaitClick}>
-          <summary class="worker-mini__badge" data-verdict=${reason.verdict}>
+          <summary
+            class="ui-chip worker-mini__badge"
+            data-verdict=${reason.verdict}
+          >
             ${label}${countdown}
           </summary>
           ${chipPopoverTemplate({
@@ -4008,7 +4036,9 @@ export function blockedSummary(workspaces) {
         .map((entry) => ({
           ...entry,
           reasons: entry.reasons.filter((reason) =>
-            group.kinds.includes(reason.kind)
+            group.kinds.includes(
+              reason.provider_wait ? 'provider_hold' : reason.kind
+            )
           )
         }))
         .filter((entry) => entry.reasons.length > 0)
@@ -4775,6 +4805,10 @@ export function miniRow(item, options = {}) {
           type="button"
           class="op-btn op-btn--truncate worker-mini__merge"
           data-bead-id=${item.id}
+          .directRequest=${item.direct_request}
+          aria-label=${item.direct_request
+            ? `${item.merge_label || '머지'} · ${item.merge_title}`
+            : nothing}
           ?disabled=${item.merge_enabled === false}
           title=${item.merge_title || ''}
         >
@@ -4785,6 +4819,10 @@ export function miniRow(item, options = {}) {
           class="op-btn worker-mini__merge"
           data-bead-id=${item.id}
           .deploymentRetry=${item.deployment_retry}
+          .directRequest=${item.direct_request}
+          aria-label=${item.direct_request
+            ? `${item.merge_label || '머지'} · ${item.merge_title}`
+            : nothing}
           ?disabled=${item.merge_enabled === false}
           title=${item.merge_title || ''}
         >
@@ -5080,9 +5118,9 @@ export function miniRow(item, options = {}) {
             ${timesMeta(item)}
           </div>`
       : html`<div class="worker-mini__head">
-            ${grip}${seq_el}${repo_el}${id_el}${pri_el}${withdrawn_el}${attrs_el}${pr_el}${foreign_repo_el}${badge_els}${specAuthoringBadgeTemplate(
+            ${grip}${seq_el}${repo_el}${id_el}${pri_el}${withdrawn_el}${pr_el}${foreign_repo_el}${badge_els}${specAuthoringBadgeTemplate(
               item
-            )}${interactive_badges}${wait_badge}${interactive_closing}${interactive_discord}${actions_el}
+            )}${interactive_badges}${wait_badge}${attrs_el}${interactive_closing}${interactive_discord}${actions_el}
           </div>
           ${reason_el
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`

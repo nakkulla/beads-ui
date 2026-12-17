@@ -9,6 +9,10 @@ import {
   createCodexActiveReturn,
   returnHintOf
 } from './codex-active-return.js';
+import {
+  invalidateCache,
+  listAccounts as readAccounts
+} from './routes/codex-usage.js';
 import { selectCodexSwitchCandidate } from './worker/codex-switch-candidate.js';
 import { activeAccountOf } from './worker/instructions-restart.js';
 
@@ -1661,12 +1665,207 @@ describe('Codex timer while a departure record stands', () => {
     expect(harness.pass.timerRunning()).toBe(true);
   });
 
-  test('arms no timer on start without a record', () => {
-    const harness = makeHarness({ settings: defaultSettings() });
+  test('observes exhaustion after idle cache expiry and recovers on the next tick after a failed read', async () => {
+    invalidateCache();
+    const harness = makeHarness({
+      accounts: [account(K1, 1, 1), account(K3, 3, 1, { active: true })],
+      fresh: commonAccounts()
+    });
+    const runCodexAuth = vi.fn(async () => {
+      const tick =
+        (harness.state.now - BEFORE_RESET) / ACTIVE_RETURN_INTERVAL_MS;
+      return {
+        code: tick === 3 ? 1 : 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          schema_version: 1,
+          command: 'list',
+          active_account_key: K3,
+          accounts: [K1, K3].map((key, i) => ({
+            account_key: key,
+            number: i === 0 ? 1 : 3,
+            email: 'fake@example.test',
+            usage: {
+              source: 'api',
+              updated_at: harness.state.now / 1000,
+              primary: {
+                used_percent: i === 1 && tick > 0 ? 100 : 1,
+                window_minutes: 300,
+                resets_at: Date.parse(RESET_5H) / 1000
+              }
+            }
+          }))
+        })
+      };
+    });
+    harness.listAccounts.mockImplementation(() =>
+      readAccounts({
+        runCodexAuth,
+        now: () => harness.state.now,
+        retry_unavailable: true
+      })
+    );
 
     harness.pass.start();
+    try {
+      await harness.pass.evaluateNow();
+      expect(harness.pass.timerRunning()).toBe(true);
+      for (let i = 1; i <= 4; i++) {
+        harness.state.now += ACTIVE_RETURN_INTERVAL_MS;
+        await harness.tick();
+      }
 
-    expect(harness.arm).not.toHaveBeenCalled();
+      expect(runCodexAuth).toHaveBeenCalledTimes(3);
+      expect(harness.switchAccount.mock.calls).toEqual([[1]]);
+    } finally {
+      harness.pass.stop();
+      invalidateCache();
+    }
+  });
+});
+
+// Python hashlib.sha256(json.dumps((user, workspace)).encode()).hexdigest().
+const HASH_1 =
+  'cc008b0e14a0d00ed4a95e1650185cf044eee031293400d6c09a0b0598939cb5';
+const HASH_2 =
+  '6903ae880c1baebde06c3db9252659ae931eba49e4db5a591f4581aac1248ffc';
+const HASH_3 =
+  '30ce3239a1e20ac919cd7787c8a97c434da03c89c4625daca329d7216cb0c264';
+const LIMIT = {
+  request_id: 'f'.repeat(64),
+  failed_account_id: HASH_1,
+  limit_kind: /** @type {const} */ ('usage_limit_reached'),
+  resets_at: Date.parse(RESET_5H) / 1000
+};
+
+function rejectionHarness() {
+  const harness = makeHarness({
+    accounts: [
+      account(K1, 1, 10, { active: true }),
+      account(K2, 2, 15),
+      account(K3, 3, 20)
+    ],
+    settings: settingsOf([K1, K2, K3], { default_account: K1 })
+  });
+  harness.switchAccount.mockImplementation(async (number) => {
+    harness.show(
+      harness.state.fresh.accounts.map((/** @type {UsageAccount} */ row) => ({
+        ...row,
+        active: row.number === number
+      }))
+    );
+    return { ok: true };
+  });
+  return harness;
+}
+
+describe('confirmed Codex rejections', () => {
+  test('switches once on concurrent personal rejections ahead of the usage display and preserves the default reset', async () => {
+    const h = rejectionHarness();
+
+    const results = await Promise.all([
+      h.pass.recoverLimit(LIMIT),
+      h.pass.recoverLimit({ ...LIMIT, request_id: 'd'.repeat(64) }),
+      h.pass.recoverLimit(LIMIT)
+    ]);
+    await h.pass.observe(h.state.fresh);
+
+    expect(h.switchAccount.mock.calls).toEqual([[2]]);
+    expect(results.map((r) => r.status)).toEqual([
+      'switched',
+      'already_changed',
+      'already_changed'
+    ]);
+    expect(
+      results.every(
+        (r) => 'target_account_id' in r && r.target_account_id === HASH_2
+      )
+    ).toBe(true);
+    expect(h.departures.get('codex')).toEqual({
+      default_account: K1,
+      to_account: K2,
+      until: RESET_5H
+    });
+    expect(JSON.stringify(h.notify.mock.calls)).not.toContain('@');
+  });
+
+  test('excludes the whole depleted workspace including free-looking siblings', async () => {
+    const h = rejectionHarness();
+
+    const result = await h.pass.recoverLimit({
+      ...LIMIT,
+      limit_kind: 'workspace_credits'
+    });
+
+    expect(result).toMatchObject({
+      status: 'switched',
+      target_account_id: HASH_3
+    });
+    expect(h.switchAccount.mock.calls).toEqual([[3]]);
+  });
+
+  test.each([
+    'locked',
+    'disabled',
+    'busy',
+    'held',
+    'manual',
+    'unavailable',
+    'empty',
+    'ambiguous'
+  ])('blocks %s instead of moving an unverified login', async (condition) => {
+    const h = rejectionHarness();
+    if (condition === 'locked') {
+      h.state.locked = true;
+    }
+    if (condition === 'disabled') {
+      h.state.settings.auto_switch = false;
+    }
+    if (condition === 'busy') {
+      h.state.workspaces[0].queue.attempts = {
+        one: { runner: 'codex', status: 'running' }
+      };
+    }
+    if (condition === 'held') {
+      h.state.workspaces[0].queue.provider_hold = {
+        codex: { targets: [{ account: K2 }, { account: K3 }] }
+      };
+    }
+    if (condition === 'manual') {
+      h.state.settings.default_account = null;
+      h.state.settings.accounts = [K2, K3];
+    }
+    if (condition === 'unavailable') {
+      h.show([
+        account(K1, 1, 15),
+        account(K2, 2, 100, { active: true }),
+        account(K3, 3, 45)
+      ]);
+    }
+    if (condition === 'empty') {
+      h.state.settings.accounts = [K1];
+    }
+    if (condition === 'ambiguous') {
+      h.state.fresh.accounts[2].number = 2;
+    }
+
+    const result = await h.pass.recoverLimit(LIMIT);
+
+    expect(result.status).toBe('blocked');
+    expect(h.switchAccount).not.toHaveBeenCalled();
+  });
+
+  test('returns unknown on mismatched readback and never repeats a switch for that request', async () => {
+    const h = rejectionHarness();
+    h.switchAccount.mockResolvedValue({ ok: true });
+
+    const first = await h.pass.recoverLimit(LIMIT);
+    await h.pass.recoverLimit(LIMIT);
+
+    expect(first.status).toBe('unknown');
+    expect(h.switchAccount).toHaveBeenCalledTimes(1);
+    expect(h.departures.get('codex')).toBeNull();
+    expect(h.state.locked).toBe(false);
   });
 });
 

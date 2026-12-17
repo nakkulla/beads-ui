@@ -54,7 +54,10 @@ import {
   listAccountsFresh as listClaudeAccountsFresh,
   resolveCswapPath
 } from '../routes/claude-usage.js';
-import { listAccounts as listCodexAccounts } from '../routes/codex-usage.js';
+import {
+  listAccounts as listCodexAccounts,
+  listAccountsFresh as listCodexAccountsFresh
+} from '../routes/codex-usage.js';
 import { resolveSpecId } from '../spec-id.js';
 import { watchDb } from '../watcher.js';
 import { parsePrNumber } from '../workflow-enrich.js';
@@ -95,12 +98,14 @@ import {
 import { createForeignHandoffAnnouncer } from './foreign-handoff.js';
 import { isTransientGithubFailure } from './gh.js';
 import { readPushLog } from './guard-hook.js';
+import { createHistoryFeed } from './history-feed.js';
 import {
   observationVerifyPolicy,
   observedHeadSha
 } from './merge-candidates.js';
 import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';
+import { createNoticeOwner } from './notice-owner.js';
 import {
   FOLLOWUP_LOOKUP_TIMEOUT_MS,
   createNotifier,
@@ -999,6 +1004,7 @@ export function defaultProbePid(pid) {
  *   makeRunner?: (name: string) => any,
  *   accountCatalog?: ReturnType<typeof createAccountCatalog>,
  *   codexCredit?: import('./codex-switch-candidate.js').CreditLedger,
+ *   recoverCodexLimit?: import('../codex-active-limit.js').RecoverLimit,
  *   spawn_impl?: (command: string, args: string[], options: any) => any,
  *   kill_impl?: (pid: number, signal?: NodeJS.Signals|number) => void,
  *   probePid?: (pid: number|null) => { alive: boolean, started_at: number|null },
@@ -1044,7 +1050,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // history it owns is per workspace and its single-writer guarantee only holds
   // if nobody else constructs a second instance — producers (scheduler, merge
   // queue, repo-operation coordinator, ws handlers) receive THIS one.
-  const timeline = options.timeline || createBeadTimeline({ workspace_root });
+  const historyFeed = createHistoryFeed({
+    workspace_root,
+    timeline: options.timeline || createBeadTimeline({ workspace_root }),
+    snapshot: () => runtime.queueStore.snapshot(workspace_root)
+  });
+  const timeline = historyFeed.timeline;
   // The queue store is process-wide while a timeline is per workspace, so the
   // attachment is what pairs them (record-timeline-retention §7): the store may
   // only transfer a processed-terminal attempt out of `queue.json` once THIS
@@ -1333,7 +1344,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // The outward attempt-lifecycle push (UI-2yoq). Config is read per call, so a
   // machine that never opted into `[worker.notify]` pushes nothing and a toggle
   // takes effect without a restart.
-  const notify =
+  const notifier =
     options.notify ||
     createNotifier({
       getConfig,
@@ -1357,6 +1368,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             })
         }).listByMetadataField(key, value)
     });
+  const noticeOwner = createNoticeOwner({
+    workspace_root,
+    notifier: historyFeed.withNotifier(notifier),
+    feed: historyFeed
+  });
+  const notify = noticeOwner.notifier;
 
   // The `foreign_handoff` announcer (UI-k467 §3.7): the Bead timeline holds the
   // once-record, so a restart or re-observation of the same wall stays silent.
@@ -1522,7 +1539,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     createAccountCatalog({
       listClaude: listClaudeAccounts,
       listClaudeFresh: listClaudeAccountsFresh,
-      listCodex: listCodexAccounts
+      listCodex: listCodexAccounts,
+      listCodexFresh: listCodexAccountsFresh
     });
 
   // The disposition actions need the scheduler and the scheduler needs their
@@ -1554,6 +1572,11 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     options.sessionMonitors ||
     createSessionMonitors({
       store: runtime.queueStore,
+      onCodexLimit: (workspace, attempt_id) => {
+        void scheduler
+          .observeCodexRejection(workspace, attempt_id)
+          .catch(() => log('Codex rejection observation unavailable'));
+      },
       sessionLog: runtime.sessionLog,
       usage: runtime.usageStore,
       workerSessionObservations: runtime.workerSessionObservations,
@@ -1625,6 +1648,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     // The server-global credit settings the Codex switch's credit pass reads
     // (UI-9y1k §4.2).
     codexCredit: options.codexCredit || codexCreditStore(),
+    recoverCodexLimit: options.recoverCodexLimit,
     providerHealth: {
       /**
        * Forward a durable hold transition after the controller is bound.
@@ -3025,6 +3049,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     recordRetentionPoller,
     providerHealth,
     stopProviderHoldFanout,
+    historyFeed,
+    noticeOwner,
     timeline,
     repo,
     resolveBase,
@@ -3033,6 +3059,16 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     gitRun,
     workspace: workspace_root
   };
+}
+
+/** @param {string} workspace_root */
+export function getHistoryFeed(workspace_root) {
+  return ATTACHMENTS.get(keyFor(workspace_root))?.historyFeed;
+}
+
+/** @param {string} workspace_root */
+export function getNoticeOwner(workspace_root) {
+  return ATTACHMENTS.get(keyFor(workspace_root))?.noticeOwner;
 }
 
 /**
@@ -3819,7 +3855,7 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
  * poller also honors durable auto-merge/merge-queue/deployment demand; omitting
  * the provider stays silent only when none of those internal consumers exist.
  *
- * @param {{ workspaces: string[], getSubscriberCount?: (workspace: string) => number, runtime_identity?: any }} input
+ * @param {{ workspaces: string[], getSubscriberCount?: (workspace: string) => number, runtime_identity?: any,recoverCodexLimit?: import('../codex-active-limit.js').RecoverLimit }} input
  * @returns {ReturnType<typeof createWorkerAttachment>[]}
  */
 export function initWorkerRuntime(input) {
@@ -3837,6 +3873,7 @@ export function initWorkerRuntime(input) {
     let created = false;
     if (!att) {
       att = createWorkerAttachment(key, {
+        recoverCodexLimit: input.recoverCodexLimit,
         runtime_identity: input.runtime_identity,
         getSubscriberCount:
           typeof countFor === 'function' ? () => countFor(key) : undefined
@@ -4577,7 +4614,7 @@ function unreadableIdentityRefusal(probe) {
  * failure after the identity was read queues like any blocked probe.
  *
  * @param {string} workspace_root
- * @param {{ bead_id: string, expected_revision: number, skip_failure?: import('./pr-failure-skip.js').FailureSkip }} input
+ * @param {{ bead_id: string, expected_revision: number }} input
  * @returns {Promise<import('./queue-store.js').QueueOpResult & { reason?: string, failure_class?: string, wait_point?: string }>}
  */
 export async function enqueueWorkerManualMerge(workspace_root, input) {
@@ -4609,7 +4646,7 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   }
   const status = resolutionStatus(key, at_click, input.bead_id);
   if (status) {
-    if (!status.allowed || input.skip_failure) {
+    if (!status.allowed) {
       return {
         ok: false,
         conflict: false,
@@ -4631,9 +4668,7 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   /** @type {any} */
   let probe = null;
   try {
-    probe = input.skip_failure
-      ? await att.prActions.probeMergeability(input.bead_id, input.skip_failure)
-      : await att.prActions.probeMergeability(input.bead_id);
+    probe = await att.prActions.probeMergeability(input.bead_id);
   } catch (err) {
     log('manual merge probe failed for %s: %o', input.bead_id, err);
   }
@@ -4661,31 +4696,19 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   // decides it, not the badge the person clicked: the same authority is granted
   // either way, and the only difference is that a held row also gets a review
   // session registered in the same write and dispatched after it.
-  if (input.skip_failure) {
-    if (
-      !probe.ok ||
-      probe.kind !== 'clean' ||
-      probe.pr_url !== input.skip_failure.pr_url
-    ) {
-      return {
-        ok: false,
-        conflict: false,
-        reason: probe.reason || 'skip_failure_stale',
-        queue: store.snapshot(key)
-      };
-    }
-    return store.enqueueMergeManual(key, {
-      expected_revision: input.expected_revision,
-      entries: [
-        {
-          bead_id: input.bead_id,
-          head_sha,
-          target_base,
-          external: probe.external === true,
-          skip_failure: input.skip_failure
-        }
-      ]
-    });
+  if (
+    store
+      .snapshot(key)
+      .merge_queue.some(
+        (item) => item.bead_id === input.bead_id && item.authority?.direct
+      )
+  ) {
+    return {
+      ok: false,
+      conflict: false,
+      reason: 'direct_merge_pending',
+      queue: store.snapshot(key)
+    };
   }
   if (att.reviewSession && isReviewAfterMergeReason(probe.reason)) {
     return att.reviewSession.start({
@@ -5082,6 +5105,7 @@ export function __setUnattachedAdmissionCheckForTest(reader) {
  */
 export function __resetWorkerAttachmentsForTest() {
   for (const att of ATTACHMENTS.values()) {
+    att.noticeOwner?.stop();
     att.stopExternalWaitHooks?.();
     att.waitJudge?.stop();
     att.discardCoordinator?.stop?.();
@@ -5126,4 +5150,55 @@ export function __resetWorkerAttachmentsForTest() {
   ATTACHMENT_STARTUPS.clear();
   __resetRecordMigrationPendingForTest();
   unattachedAdmissionCheck = checkUnattachedWorkerAdmission;
+}
+
+/**
+ * @param {string} workspace_root
+ * @param {import('./queue-store.js').DirectMergePin & {expected_revision:number}} input
+ * @returns {Promise<import('./queue-store.js').QueueOpResult & {reason?:string}>}
+ */
+export async function enqueueWorkerDirectMerge(workspace_root, input) {
+  const key = keyFor(workspace_root);
+  const store = getWorkerRuntime().queueStore;
+  const att = ATTACHMENTS.get(key);
+  const queue = store.snapshot(key);
+  if (!att?.prActions) {
+    return { ok: false, conflict: false, reason: 'no_attachment', queue };
+  }
+  if (queue.revision !== input.expected_revision) {
+    return { ok: false, conflict: true, queue };
+  }
+  if (resolutionStatus(key, queue, input.bead_id)) {
+    return {
+      ok: false,
+      conflict: false,
+      reason: 'resolution_owner_busy',
+      queue
+    };
+  }
+  try {
+    const checked = await att.prActions.directTarget(input);
+    if (!checked.pr) {
+      return {
+        ok: false,
+        conflict: false,
+        reason: checked.error || 'direct_target_changed',
+        queue: store.snapshot(key)
+      };
+    }
+    const result = store.enqueueDirectMerge(key, {
+      ...input,
+      external: checked.external
+    });
+    return result.ok || result.conflict
+      ? result
+      : { ...result, reason: 'direct_target_changed' };
+  } catch {
+    return {
+      ok: false,
+      conflict: false,
+      reason: 'direct_target_unreadable',
+      queue: store.snapshot(key)
+    };
+  }
 }

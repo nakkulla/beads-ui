@@ -414,8 +414,8 @@ export async function runBulkTargets({
  * {@link runBulkTargets}가 동시 상한 안에서 병렬로 보낸다.
  *
  * 응답 `queue`는 성공·실패와 무관하게 즉시 `adopt`한다 — 그 저장소의 다음
- * 계획이 읽는 revision이 최신이 된다. 큐 미적용이면 응답 revision으로 **한 번만**
- * 다시 보내고, 프리셋 revision 충돌(`conflict:true`)이면 아직 시작하지 않은
+ * 계획이 읽는 revision이 최신이 된다. 서버가 확인한 profile 충돌은 다시 쓰지
+ * 않고, 프리셋 revision 충돌(`conflict:true`)이면 아직 시작하지 않은
  * 대상을 `skipped`로 두고 멈춘다 — 바뀐 프리셋을 다시 읽은 뒤 사용자가 다시
  * 적용해야 한다.
  *
@@ -529,7 +529,9 @@ function readPresetResponse(state, res) {
   state.detail =
     res.conflict === true
       ? '프리셋이 방금 변경되었습니다'
-      : '큐가 방금 변경되었습니다';
+      : res.queue_conflict === true
+        ? '저장소 실행 설정을 다시 확인하세요'
+        : '큐가 방금 변경되었습니다';
 }
 
 /**
@@ -560,6 +562,7 @@ async function runPresetTarget(target, send, adopt, isCancelled) {
       !isError(res) &&
       isRecord(res) &&
       res.queue_applied === false &&
+      res.queue_conflict !== true &&
       !payload.expected_session_revision
     ) {
       res = await send(PRESET_APPLY_OP, {

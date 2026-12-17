@@ -143,6 +143,7 @@ import {
 import { createPrShelf } from './pr-locations.js';
 import {
   mergeQueueRefusalText,
+  mergeRequest,
   prWaitRowsOf as projectPrWaitRows
 } from './pr-wait-row.js';
 import {
@@ -155,6 +156,7 @@ import {
 import { deriveWorkerBlockers } from './queue-blockers.js';
 import { queueClearButton } from './queue-clear.js';
 import { deriveWorkerOverlaps } from './queue-overlaps.js';
+import { relocationButton } from './relocation.js';
 import { createRepoOpsLogViewer } from './repo-ops-log-viewer.js';
 import { createRepoOpsScriptViewer } from './repo-ops-script-viewer.js';
 import { createRepoOpsSettings } from './repo-ops-settings.js';
@@ -1260,15 +1262,12 @@ export function createWorkerView(mount_element, options = {}) {
   }
 
   /**
-   * The [머지] click (UI-5v7d §4). It no longer merges — it takes a place in the
-   * sequential queue, and the server's driver merges when the turn comes. What
-   * the old direct click decided at click time (re-gate, BEHIND update, DIRTY
-   * resolution) is decided the same way, just at that later moment, so the
-   * badges here stay advisory exactly as before.
+   * Queue the exact operation displayed on this PR without replaying a stale direct click.
    *
    * @param {string} bead_id
+   * @param {HTMLElement} button
    */
-  async function queueMerge(bead_id) {
+  async function queueMerge(bead_id, button) {
     if (!transport || !bead_id) {
       return;
     }
@@ -1279,12 +1278,26 @@ export function createWorkerView(mount_element, options = {}) {
       await decideQueuedContinuation(bead_id, action.mismatch);
       return;
     }
+    const request = mergeRequest(button, bead_id);
+    if (!request) {
+      showToast(
+        '바로 병합을 사용할 수 없습니다. 서버 연결과 PR 정보를 확인하세요.',
+        'error',
+        3200
+      );
+      return;
+    }
     merge_pending.add(bead_id);
     doRender();
-    /** @type {any} */
     let res;
     try {
-      res = await sendQueueCas('worker-merge-queue-add', { bead_id });
+      res = await sendQueueCas(
+        request.type,
+        request.type === 'worker-merge-direct'
+          ? { ...request.payload, root_dir: rootDir() }
+          : request.payload,
+        request.type !== 'worker-merge-direct'
+      );
     } catch {
       // A transport rejection (ws dropped mid-restart) previously escaped as an
       // unhandled rejection: the click died with NO feedback and no server-side
@@ -3264,6 +3277,10 @@ export function createWorkerView(mount_element, options = {}) {
     return html`${queueClearButton(
       current_lanes.queue_groups,
       (type, payload) => sendQueueCas(type, payload)
+    )}${relocationButton(
+      rootDir(),
+      current_lanes.runnable,
+      currentQueue()
     )}${placement_preview.headerControls()}${last_workspaces[0]
       ?.difficulty_supported
       ? difficultyButton(
@@ -4295,7 +4312,7 @@ export function createWorkerView(mount_element, options = {}) {
       ) {
         void retryCleanup(bead_id, mergeBtn);
       } else {
-        void queueMerge(bead_id);
+        void queueMerge(bead_id, mergeBtn);
       }
       return;
     }

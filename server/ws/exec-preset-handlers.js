@@ -766,7 +766,11 @@ async function applyWorkspacePreset(ws, req, workspace_key) {
   let cleared;
   try {
     cleared = queueStore().clearAppliedExecPreset(workspace_key, {
-      expected_revision: expected_queue_revision,
+      expected_revision: queueStore().presetApplyRevision(
+        workspace_key,
+        expected_queue_revision,
+        applies_to
+      ),
       applies_to
     });
   } catch (err) {
@@ -873,7 +877,11 @@ async function applyWorkspacePreset(ws, req, workspace_key) {
   let queue_result;
   try {
     queue_result = queueStore().setOrchestrationDefaults(workspace_key, {
-      expected_revision: cleared.queue.revision,
+      expected_revision: queueStore().presetApplyRevision(
+        workspace_key,
+        cleared.queue.revision,
+        applies_to
+      ),
       values: orchestration_values,
       [APPLIED_PRESET_FIELDS[applies_to]]: {
         id: resolved.preset.id,

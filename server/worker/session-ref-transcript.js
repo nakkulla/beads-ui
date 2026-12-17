@@ -38,6 +38,14 @@ function isObject(value) {
 }
 
 /**
+ * @param {unknown} error
+ */
+export function codexTaskErrorMessage(error) {
+  const message = isObject(error) ? error.message : error;
+  return typeof message === 'string' && message.trim() ? message : '';
+}
+
+/**
  * Concatenated text of a codex tool-call output, which is either the raw string
  * or a list of `{ text }` parts.
  *
@@ -155,11 +163,13 @@ function projectCodexEvent(payload) {
             }
           ]
         : [];
-    case 'task_complete':
-      if (typeof payload.error === 'string' && payload.error.trim()) {
-        return [{ type: 'turn.failed', error: { message: payload.error } }];
+    case 'task_complete': {
+      const message = codexTaskErrorMessage(payload.error);
+      if (message) {
+        return [{ type: 'turn.failed', error: { message } }];
       }
       return [{ type: 'turn.completed' }];
+    }
     case 'error':
       return [{ type: 'error', message: String(payload.message ?? '') }];
     default:

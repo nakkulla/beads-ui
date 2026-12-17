@@ -1245,7 +1245,7 @@ export function createMergeQueue(deps) {
           (/** @type {any} */ item) => item.bead_id === bead_id
         )
       : null;
-    if (!entry) {
+    if (!entry || entry.authority?.direct) {
       return;
     }
     // 2. An automatic dispatch rides the authority the row ALREADY has and
@@ -2043,6 +2043,9 @@ export function createMergeQueue(deps) {
       if (!entry) {
         return { kind: 'gone' };
       }
+      if (entry.authority?.direct) {
+        return { kind: 'none' };
+      }
       let resolution = entry.resolution;
       if (!resolution) {
         if (
@@ -2663,9 +2666,13 @@ export function createMergeQueue(deps) {
       halted = true;
       return null;
     }
-    if (queuedEntry(queue_bead_id)?.authority?.source === AUTO_REVERIFY) {
+    if (
+      queuedEntry(queue_bead_id)?.authority?.direct ||
+      queuedEntry(queue_bead_id)?.authority?.source === AUTO_REVERIFY
+    ) {
       return runMerge(subject_bead_id, queue_bead_id);
     }
+    const initial_authority = queuedEntry(queue_bead_id)?.authority?.id;
     if (typeof deps.probeMergeability !== 'function') {
       if (
         ready_attempt_id &&
@@ -2701,6 +2708,12 @@ export function createMergeQueue(deps) {
     }
     // A probe that could not reach GitHub decides nothing (UI-aui8 §3.2): the
     // ready resolution stays unconsumed, so the wait costs no round.
+    if (
+      queuedEntry(queue_bead_id)?.authority?.direct &&
+      queuedEntry(queue_bead_id)?.authority?.id !== initial_authority
+    ) {
+      return null;
+    }
     if (!probe.ok && probe.reason === GITHUB_UNREACHABLE) {
       return githubUnreachable(
         probe,
@@ -2940,7 +2953,10 @@ export function createMergeQueue(deps) {
    * @param {any} intent
    */
   async function processCompletionItem(root_bead_id, intent) {
-    if (completionReviewWaitReason(intent)) {
+    if (
+      !queuedEntry(root_bead_id)?.authority?.direct &&
+      completionReviewWaitReason(intent)
+    ) {
       await holdCompletionReview(root_bead_id, intent);
       return;
     }
@@ -3022,12 +3038,18 @@ export function createMergeQueue(deps) {
       ) {
         return;
       }
+      const started_authority = queuedEntry(root_bead_id)?.authority;
       const result = await runLatestMerge(
         root_bead_id,
         subject_bead_id,
         resolution.kind === 'ready' ? resolution.attempt_id || null : null
       );
-      if (!result) {
+      const current_authority = queuedEntry(root_bead_id)?.authority;
+      if (
+        !result ||
+        ((started_authority?.direct || current_authority?.direct) &&
+          started_authority?.id !== current_authority?.id)
+      ) {
         return;
       }
       if (result.continuation_mismatch) {
@@ -3360,12 +3382,18 @@ export function createMergeQueue(deps) {
       // carry and no `resolver-self:` receipt to demand.
       const verified_operation = verifiedOperation(bead_id);
       const lost_base_update = githubHoldOf(bead_id)?.base_update ?? null;
+      const started_authority = queuedEntry(bead_id)?.authority;
       const result = await runLatestMerge(
         bead_id,
         bead_id,
         resolution.kind === 'ready' ? resolution.attempt_id || null : null
       );
-      if (!result) {
+      const current_authority = queuedEntry(bead_id)?.authority;
+      if (
+        !result ||
+        ((started_authority?.direct || current_authority?.direct) &&
+          started_authority?.id !== current_authority?.id)
+      ) {
         return;
       }
       if (result.continuation_mismatch) {

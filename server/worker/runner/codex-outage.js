@@ -32,6 +32,11 @@ const WORKSPACE_CREDITS_RE = /^\s*Your workspace is out of credits\.(?:\s|$)/i;
 
 const USAGE_LIMIT_RE = /^\s*You['’]ve hit your usage limit\./i;
 
+/** @param {string} message */
+export function isWorkspaceCreditLimit(message) {
+  return WORKSPACE_CREDITS_RE.test(message);
+}
+
 /**
  * An `error.type` that names rate or usage limiting rather than a request
  * defect.
@@ -258,7 +263,7 @@ export function classifyProviderOutage(ctx) {
         resets_at: null
       };
     }
-    if (WORKSPACE_CREDITS_RE.test(message) || USAGE_LIMIT_RE.test(message)) {
+    if (isWorkspaceCreditLimit(message) || USAGE_LIMIT_RE.test(message)) {
       return {
         detail: 'usage_limit',
         message: errorDetail(message),

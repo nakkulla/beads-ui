@@ -8233,6 +8233,30 @@ describe('worker/queue-store — 외부 머지 durable 승격 (UI-exua §3.2)', 
     });
   });
 
+  test('releases the open resolve conversation when a session PR merge links', () => {
+    const store = createQueueStore();
+    store.recordInteractiveSession(WS, {
+      bead_id: 'X1',
+      kind: 'resolve',
+      provider: 'claude',
+      pane_id: '%1',
+      tmux_session: 'interactive',
+      tmux_window: 'resolve-X1',
+      launched_at: 10,
+      state: 'live'
+    });
+
+    store.promoteMergedExternal(WS, {
+      bead_id: 'X1',
+      merge_sha: 'a'.repeat(40),
+      pr_url: 'https://github.com/o/r/pull/9'
+    });
+
+    expect(store.snapshot(WS).interactive_sessions['X1:resolve']).toMatchObject(
+      { settled_by: 'merged' }
+    );
+  });
+
   test('keeps external origin across normalization on cold load', () => {
     const store = createQueueStore();
     store.promoteMergedExternal(WS, {
@@ -10763,9 +10787,7 @@ describe('worker/queue-store — merge queue (UI-5v7d §1)', () => {
   });
 
   test('pairs every queue-entry creation point with a zero rebase budget', () => {
-    // The two budgets are written together at eight literal sites (spec §3.2;
-    // the automatic-review enrolment site left with UI-d7fy §3.4, the red-base
-    // wait's moved-base return joined with UI-ty6k §4.2).
+    // Direct enrollment adds the tenth site. Either budget may end the object.
     // Normalization and consumption both floor a missed one, so this is about
     // the third guarantee: no creation point drifts apart from the others.
     const source = fs.readFileSync(
@@ -10774,11 +10796,11 @@ describe('worker/queue-store — merge queue (UI-5v7d §1)', () => {
     );
 
     const created = source.match(
-      /resolution_rounds: 0,\n\s*rebase_rounds: 0,/g
+      /resolution_rounds: 0,\n\s*rebase_rounds: 0(?=,|\s*\})/g
     );
 
-    expect(source.match(/resolution_rounds: 0,/g)).toHaveLength(9);
-    expect(created).toHaveLength(9);
+    expect(source.match(/resolution_rounds: 0,/g)).toHaveLength(10);
+    expect(created).toHaveLength(10);
   });
 });
 

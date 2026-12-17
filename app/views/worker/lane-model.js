@@ -21,7 +21,10 @@
 import { TRANSIENT_ADMISSION_REASONS } from '../../../server/worker/continuation-refusal.js';
 import { normalizeStartupWait } from '../../../server/worker/startup-wait.js';
 import { priceUsage } from '../../../server/worker/usage-pricing.js';
-import { isExternalWaitObservation } from '../../protocol.js';
+import {
+  activeVerifyRepairHold,
+  isExternalWaitObservation
+} from '../../protocol.js';
 import { accountDisplayName } from '../../utils/account-display-name.js';
 import {
   activeAttemptStates,
@@ -475,6 +478,7 @@ const DONE_KIND_LABELS = {
  * @property {string} tmux_session
  * @property {string} tmux_window
  * @property {'starting'|'live'|'exiting'} state
+ * @property {string|null} [settled_by]
  * @property {number|null} settled_at
  * @property {number} launched_at
  * @property {string|null} discord_url
@@ -529,6 +533,9 @@ const DONE_KIND_LABELS = {
  *   wait?: import('./running-grid.js').WaitTile|null,
  *   retry?: import('./running-grid.js').RetryTile|null,
  *   conflict_resolution?: boolean,
+ *   verify_repair?: boolean,
+ *   verify_failure?: string,
+ *   continuation_label?: string,
  *   base_exception?: string|null,
  *   landing?: { step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean },
  *   added_at?: number,
@@ -1601,6 +1608,40 @@ function providerTargetOf(attempt, provider_hold) {
     }
   }
   return null;
+}
+
+/**
+ * Use only an unambiguous public number for each side of the switch.
+ *
+ * @param {Record<string, any>|null} attempt
+ * @param {unknown} catalog
+ */
+function accountSwitchLabel(attempt, catalog) {
+  const from = attempt?.account_switched_from;
+  const runner = attempt?.runner;
+  if (!from || !attempt || (runner !== 'codex' && runner !== 'claude')) {
+    return '';
+  }
+  const to = attempt[runner + '_account'];
+  if (!to || to === from) {
+    return '';
+  }
+  const rows = objectOf(catalog)[runner];
+  const name = runner === 'codex' ? 'Codex' : 'Claude';
+  const label = name + ' 계정 전환';
+  if (!Array.isArray(rows)) {
+    return label;
+  }
+  const numbers = [from, to].map((key) => {
+    const matches = rows.filter(
+      (row) => (runner === 'codex' ? row?.key : row?.email) === key
+    );
+    return matches.length === 1 ? matches[0].number : null;
+  });
+  return numbers.every((n) => Number.isSafeInteger(n) && n > 0) &&
+    numbers[0] !== numbers[1]
+    ? `${label} · ${numbers[0]}번 → ${numbers[1]}번`
+    : label;
 }
 
 /**
@@ -3568,6 +3609,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
         tmux_window: record.tmux_window,
         state: record.state,
         settled_at: record.settled_at,
+        settled_by: record.settled_by,
         launched_at: record.launched_at,
         discord_url: record.discord_url ?? null,
         discord_state: record.discord_state,
@@ -4103,6 +4145,16 @@ export function buildLanes(workspaces, workspaces_state, options) {
       const conflict_resolution = attempt
         ? resolvesConflict(attempt, attempt_by_id)
         : false;
+      const verify_hold = attempt && activeVerifyRepairHold(workspace, attempt);
+      const continuation_label = [
+        attempt?.auto_resume_kind === 'provider_wait' &&
+        live.run_state === 'running'
+          ? '공급자 대기 후 자동 재개'
+          : '',
+        accountSwitchLabel(attempt, workspace.account_catalog)
+      ]
+        .filter(Boolean)
+        .join(' · ');
       // quick_fix 착지 진행 (`prWaitProgress`): 착지 중인 attempt만 그 줄을 얻고,
       // 나머지 타일에는 키가 없다.
       const quickfix_landing =
@@ -4247,6 +4299,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
                 objectOf(observations[bead_id]).pr?.state === 'MERGED'
             }),
         ...(conflict_resolution ? { conflict_resolution: true } : {}),
+        ...(attempt?.verify_repair ? { verify_repair: true } : {}),
+        ...(verify_hold?.summary
+          ? { verify_failure: verify_hold.summary }
+          : {}),
+        ...(continuation_label ? { continuation_label } : {}),
         ...(base_exception ? { base_exception } : {}),
         ...(landing ? { landing } : {}),
         badges: deploy_wait
@@ -5806,6 +5863,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
       );
       if (item.wait?.recovery && recovery_reason) {
         item.wait.recovery.sentence = recovery_reason.headline;
+        const row = waitKindRow(recovery_reason);
+        if (row && recovery_reason.provider_wait) {
+          item.wait.recovery.label = row.label;
+          item.badges = [`${row.glyph} ${row.label}`];
+        }
       }
       item.wait_reasons = reasons.filter(
         (reason) =>

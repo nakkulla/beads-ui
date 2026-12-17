@@ -20,6 +20,7 @@
 import nodeFs from 'node:fs';
 import { debug } from '../logging.js';
 import { observeCodexChildren as defaultObserveCodexChildren } from './codex-children/reader.js';
+import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
 import { claudeSpec } from './runner/claude.js';
 import {
   findMergeViolation,
@@ -78,6 +79,7 @@ const SHELL_COMPLETION_HINT = 'command_execution';
  * @property {(pid: number, signal?: NodeJS.Signals|number) => void} [kill_impl]
  * @property {{ probe: (identity: { pid: number, pgid: number, started_at: number }) => { state: 'owned'|'gone'|'recycled'|'unknown', reason?: string }, signal: (identity: { pid: number, pgid: number, started_at: number }, signal: NodeJS.Signals|number) => { ok: boolean, state: 'owned'|'gone'|'recycled'|'unknown', reason?: string } }} [processController]
  * @property {(workspace: string) => void} [notifyChanged]
+ * @property {(workspace:string, attempt_id:string)=>void} [onCodexLimit]
  * @property {(input: { attempt: any, parent_terminated?: boolean }) => import('./codex-children/accumulate.js').CodexChildRow[]} [observeCodexChildren] -
  * Codex NATIVE subagent observation (UI-mn5u §6.3), read from the rollout files
  * Codex itself wrote. The monitor is the live half of that reader: it runs the
@@ -112,6 +114,8 @@ export function createSessionMonitors(deps) {
    * @type {Map<string, { workspace: string, attempt_id: string, repo: string|null, target_base: string|null, disposition: boolean, quickfix_lane: boolean, codex: boolean, hook_judged: boolean, killed: boolean, spec: import('./runner/session.js').AdapterSpec, guard_mirror: 'verified'|'absent'|null, guard_pending: import('./runner/guard-mirror.js').GuardPendingEntry[], terminated: boolean, reader: ReturnType<typeof createTailReader> }>}
    */
   const monitors = new Map();
+  /** @type {Map<string,import('node:fs').FSWatcher>} */
+  const limit_exits = new Map();
   /** @type {Map<string, ReturnType<typeof monitorGuardEvents>>} */
   const guard_readers = new Map();
   /** @type {Map<string, ReturnType<typeof setTimeout>>} */
@@ -940,6 +944,51 @@ export function createSessionMonitors(deps) {
     } catch (err) {
       log('drawer re-broadcast failed for %s: %o', attempt_id, err);
     }
+    if (
+      entry.codex &&
+      deps.onCodexLimit &&
+      obj?.type === 'turn.failed' &&
+      entry.spec.classifyProviderOutage?.({ raw: [obj], stderr_tail: null })
+        ?.detail === 'usage_limit'
+    ) {
+      const attempt = attemptOf(workspace, attempt_id);
+      const key = keyOf(workspace, attempt_id);
+      if (
+        attempt?.transport === 'hub' &&
+        attempt.exec !== 'session' &&
+        monitors.has(key)
+      ) {
+        // Wake this attempt once on the refusal and again on the bootstrap's
+        // exit receipt. Only the scheduler may decide whether to stop/resume.
+        const dir = hubAttemptDirectory(workspace, attempt_id);
+        if (!limit_exits.has(key)) {
+          try {
+            const watcher = fs.watch(
+              dir,
+              { persistent: false },
+              (_event, name) => {
+                if (
+                  name === 'exit.json' &&
+                  readHubRecord(dir, 'exit.json', attempt_id)
+                ) {
+                  watcher.close();
+                  limit_exits.delete(key);
+                  deps.onCodexLimit?.(workspace, attempt_id);
+                }
+              }
+            );
+            watcher.on('error', () => {
+              watcher.close();
+              limit_exits.delete(key);
+            });
+            limit_exits.set(key, watcher);
+          } catch {
+            log('Codex exit watcher unavailable');
+          }
+        }
+        deps.onCodexLimit(workspace, attempt_id);
+      }
+    }
 
     if (deps.delegation && typeof entry.spec.liftDelegation === 'function') {
       try {
@@ -1240,6 +1289,8 @@ export function createSessionMonitors(deps) {
      */
     stop(workspace, attempt_id) {
       const key = keyOf(workspace, attempt_id);
+      limit_exits.get(key)?.close();
+      limit_exits.delete(key);
       const entry = monitors.get(key);
       if (!entry) {
         child_identities.delete(key);

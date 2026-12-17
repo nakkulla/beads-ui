@@ -34,7 +34,9 @@ import {
   placeBundleShapeOf
 } from '../worker/queue-place-bundle.js';
 import { placeBeadInQueue } from '../worker/queue-place.js';
+import { isRelocation, relocateQueue } from '../worker/queue-relocate.js';
 import { removeBeadFromQueue } from '../worker/queue-remove.js';
+import { validRequestRef } from '../worker/request-origin.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import {
   INQUIRY_ID_RE,
@@ -431,7 +433,7 @@ export function workerQueueRecommendHandler(req, res) {
 /**
  * POST /api/worker/queue/place
  *
- * Body `{ root_dir, bead_id, lane?, index?, expected_revision }`. Runs the same
+ * Body `{ root_dir, bead_id, lane?, index?, expected_revision, request_ref? }`. Runs the same
  * shared body the WS mutation runs, so a session placement is indistinguishable
  * from a drag in the Worker tab — including the fanout every subscriber sees.
  *
@@ -448,11 +450,13 @@ export async function workerQueuePlaceHandler(req, res) {
   const lane_ok =
     body.lane === undefined ||
     (typeof body.lane === 'string' && /^(parallel|s[1-5])$/.test(body.lane));
+  const has_request_ref = Object.hasOwn(body, 'request_ref');
   if (
     workspace_key === null ||
     typeof body.bead_id !== 'string' ||
     body.bead_id.length === 0 ||
     !lane_ok ||
+    (has_request_ref && !validRequestRef(body.request_ref)) ||
     !Number.isInteger(body.expected_revision) ||
     (body.index !== undefined && !Number.isInteger(body.index))
   ) {
@@ -495,6 +499,10 @@ export async function workerQueuePlaceHandler(req, res) {
     workspace_key,
     {
       bead_id: body.bead_id,
+      request_origin:
+        !automatic && !opening && has_request_ref
+          ? { source: 'hermes_directive', ref: body.request_ref }
+          : undefined,
       shared_request: {
         version: body.shared_spec_version,
         revision: body.shared_spec_revision
@@ -639,6 +647,24 @@ export async function workerQueuePlaceBundleHandler(req, res) {
     applied: true,
     revision: outcome.queue.revision
   });
+}
+
+/** @param {Request} req
+ * @param {Response} res */
+export async function workerQueueRelocateHandler(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const workspace = workspaceKeyOf(req.body?.root_dir);
+  if (!workspace || !isRelocation(req.body)) {
+    res.status(400).json({
+      ok: false,
+      error: 'bad_request',
+      applied: false,
+      conflict: false,
+      reason: 'bad_request'
+    });
+    return;
+  }
+  res.status(200).json(await relocateQueue(workspace, req.body));
 }
 
 /**

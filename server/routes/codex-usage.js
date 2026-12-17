@@ -634,10 +634,15 @@ async function loadCodexUsage(runCodexAuth, now, run_options) {
  *
  * @param {RunCodexAuth} runCodexAuth
  * @param {() => number} now
+ * @param {boolean} [retry_unavailable] - The background pass retries failures each tick.
  * @returns {Promise<CodexUsagePayload>}
  */
-async function getCodexUsage(runCodexAuth, now) {
-  if (cached_payload && now() < cache_expires_at) {
+async function getCodexUsage(runCodexAuth, now, retry_unavailable = false) {
+  if (
+    cached_payload &&
+    now() < cache_expires_at &&
+    (!retry_unavailable || Array.isArray(cached_payload.accounts))
+  ) {
     return cached_payload;
   }
   if (in_flight) {
@@ -699,13 +704,16 @@ export function invalidateCache() {
 /**
  * List normalized Codex accounts through the route's shared cache.
  *
- * @param {{ runCodexAuth?: RunCodexAuth, now?: () => number }} [options]
+ * @param {{ runCodexAuth?: RunCodexAuth, now?: () => number, retry_unavailable?:boolean }} [options]
  * @returns {Promise<{ ok: true, accounts: UsageAccount[], active_key: string|null }|{ ok: false, error: string }>}
  */
 export async function listAccounts(options = {}) {
   const runCodexAuth = options.runCodexAuth || run_codex_auth_command;
   const now = options.now || (() => Date.now());
-  const payload = withCurrentAge(await getCodexUsage(runCodexAuth, now), now);
+  const payload = withCurrentAge(
+    await getCodexUsage(runCodexAuth, now, options.retry_unavailable),
+    now
+  );
   return accountListOf(payload);
 }
 

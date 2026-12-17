@@ -160,6 +160,7 @@ import {
   handleWorkerExternalWait,
   handleWorkerExternalWaitTakeover,
   handleWorkerMergeAutoToggle,
+  handleWorkerMergeDirect,
   handleWorkerMergeQueueAdd,
   handleWorkerMergeQueueAddAll,
   handleWorkerMergeQueueRemove,
@@ -846,6 +847,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-conversation-handoff':
       await handleWorkerConversationHandoff(ws, req);
+      return;
+    case 'worker-merge-direct':
+      handleWorkerMergeDirect(ws, req);
       return;
     case 'worker-merge-queue-add':
       handleWorkerMergeQueueAdd(ws, req);

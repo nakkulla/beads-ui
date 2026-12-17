@@ -29,9 +29,15 @@ const ITEM = {
 test('renders independent identity and execution chips and omits missing historical assignments', () => {
   const host = document.createElement('div');
 
-  render(attributeChipsTemplate(ITEM), host);
+  render(
+    attributeChipsTemplate({ ...ITEM, complex_reason: 'hard_diagnosis' }),
+    host
+  );
+  expect(
+    host.querySelector('[data-chip-key="complex"]')?.textContent?.trim()
+  ).toBe('복잡');
   expect(host.querySelector('[data-difficulty]')?.textContent).toContain(
-    '복잡 · 설계 AI'
+    '난이도 복잡 · 설계 AI'
   );
   render(assignmentChip(ITEM), host);
   expect(host.textContent).toContain('표준형 · 자동');

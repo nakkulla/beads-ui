@@ -325,14 +325,14 @@ describe('relation and summary chips', () => {
   });
 });
 
-test('shares one session label across parked and recovery kinds', () => {
+test('shows the action verdict once for a confirmation wait', () => {
   const rows = ['awaiting_user', 'recovery'].map((kind) =>
     waitKindRow({ kind })
   );
 
   expect(rows.map((row) => waitBadgeText(row, 'action_required'))).toEqual([
-    '⛔ 확인 필요 · 조치 필요',
-    '⛔ 확인 필요 · 조치 필요'
+    '⛔ 조치 필요',
+    '⛔ 조치 필요'
   ]);
 });
 

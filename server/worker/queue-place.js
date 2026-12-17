@@ -8,6 +8,7 @@
  * identically, because a second copy of it would drift.
  *
  * @import { Queue, FollowupRequest } from './queue-store.js'
+ * @import { RequestEvidence } from './request-origin.js'
  * @import { AdmissionResult } from './admission.js'
  * @import { ResolveOpening } from './authoring-evidence.js'
  * @import { PlacementAuthorization } from './authoring-placement.js'
@@ -16,6 +17,7 @@ import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { planGroupForPath } from '../list-adapters.js';
 import { debug } from '../logging.js';
 import { resolveSpecEvidence } from '../spec-id.js';
+import { parseImplEntry } from '../workflow-enrich.js';
 import { requestWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
 // Import cycle accepted: `worker-handlers.js` imports this module back. Both
 // symbols are function declarations called only after both modules initialize,
@@ -110,7 +112,7 @@ function waitingSeatOf(queue, bead_id) {
  * @param {boolean} [include_issue]
  * @returns {Promise<AdmissionResult>}
  */
-async function admitBead(workspace_key, bead_id, include_issue = false) {
+export async function admitBead(workspace_key, bead_id, include_issue = false) {
   try {
     return await checkWorkerQueueAdmission(
       workspace_key,
@@ -121,6 +123,16 @@ async function admitBead(workspace_key, bead_id, include_issue = false) {
     log('admission check failed for %s/%s: %o', workspace_key, bead_id, err);
     return { ok: false, reason: 'git_error' };
   }
+}
+
+/**
+ * @param {AdmissionResult} admission
+ * @returns {RequestEvidence|undefined}
+ */
+function entryChoice(admission) {
+  return parseImplEntry(admission.issue?.metadata?.impl_entry)
+    ? { source: 'entry_choice' }
+    : undefined;
 }
 
 /**
@@ -346,6 +358,9 @@ async function finishFollowup(
     index,
     expected_revision: queue.revision,
     followup_generation: request.accepted_revision,
+    request_origin: request.request_ref
+      ? { source: 'hermes_directive', ref: request.request_ref }
+      : entryChoice(admission),
     blocks_edges: followupLaneEdges(
       queue,
       lane,
@@ -495,7 +510,7 @@ function sameSubmission(prior, input) {
  * on the same terms a WS caller does.
  *
  * @param {string} workspace_key
- * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, matches_preview?: (queue: Queue) => boolean, placement_strategy?: Queue['placement_strategy'], authoring?: PlacementAuthorization, resolve?: ResolveOpening, shared_request?: import('./shared-design.js').SharedRequest }} input
+ * @param {{ bead_id: string, lane?: string, index?: number, expected_revision: number, request_origin?: RequestEvidence, matches_preview?: (queue: Queue) => boolean, placement_strategy?: Queue['placement_strategy'], authoring?: PlacementAuthorization, resolve?: ResolveOpening, shared_request?: import('./shared-design.js').SharedRequest }} input
  * @param {boolean} [submitted] - A single HTTP request from a session.
  * @returns {Promise<PlaceOutcome>}
  */
@@ -627,6 +642,10 @@ export async function placeBeadInQueue(
       const result = store.acceptFollowup(workspace_key, {
         ...input,
         ...evidence,
+        request_ref:
+          input.request_origin?.source === 'hermes_directive'
+            ? input.request_origin.ref
+            : undefined,
         prior_attempt_ids,
         lane,
         blocks_edges: followupLaneEdges(
@@ -729,6 +748,11 @@ export async function placeBeadInQueue(
       index: typeof input.index === 'number' ? input.index : undefined,
       authoring: input.authoring?.proof,
       resolve_opening_id: resolve?.opening_id,
+      request_origin:
+        input.authoring || resolve
+          ? undefined
+          : (input.request_origin ??
+            (submitted ? entryChoice(admission) : undefined)),
       append_only: !!input.matches_preview,
       placement_strategy: input.placement_strategy,
       blocks_edges: laneBlocksEdges(workspace_key, before, place_lane, bead_id)

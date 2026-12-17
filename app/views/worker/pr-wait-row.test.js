@@ -403,9 +403,9 @@ describe('shared PR 대기 projection — 외부 저장소 PR (UI-kyky §6)', ()
 
 describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
   test.each([
-    ['review', '리뷰 필요', '리뷰 후 머지'],
-    ['previous_failure', 'main 변경으로 재검증 중', undefined],
-    ['merge_request', '머지 진행 중', undefined]
+    ['review', '리뷰 필요', '머지'],
+    ['previous_failure', 'main 변경으로 재검증 중', '머지'],
+    ['merge_request', '머지 진행 중', '머지']
   ])(
     'keeps current PR verification visible alongside %s',
     (kind, label, button) => {
@@ -485,7 +485,7 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
   });
 
   test.each([
-    ['h1', '리뷰 필요', '리뷰 후 머지'],
+    ['h1', '리뷰 필요', '머지'],
     ['older-head', 'PR 상태 확인 대기', undefined]
   ])(
     'binds a review metadata wait on %s to the current head',
@@ -524,7 +524,7 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
     expect(row.alert).toBe(true);
   });
 
-  test('labels the review-hold button 리뷰 후 머지', () => {
+  test('labels the review-hold button 머지', () => {
     const [row] = rowsOf(
       workspace({
         pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
@@ -532,7 +532,7 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
       })
     );
 
-    expect(row.merge_label).toBe('리뷰 후 머지');
+    expect(row.merge_label).toBe('머지');
   });
 
   test.each([
@@ -733,7 +733,13 @@ describe('shared PR 대기 projection — 리뷰 보류 (UI-qksl §4)', () => {
 
 describe('shared PR 대기 projection — 머지 전 검증 실패 (UI-6i6ws)', () => {
   const VERIFY_FAILED = {
-    pr: { number: 7, url: 'https://github.com/o/r/pull/7' },
+    pr: {
+      number: 7,
+      url: 'https://github.com/o/r/pull/7',
+      state: 'OPEN',
+      base_ref: 'main',
+      head_sha: 'a'.repeat(40)
+    },
     gate: {
       enabled: false,
       tier: 'verify',
@@ -755,24 +761,21 @@ describe('shared PR 대기 projection — 머지 전 검증 실패 (UI-6i6ws)', 
   }
 
   test.each([false, true])(
-    'enables 검증 후 머지 on a failed verify row (external %s)',
+    'enables 머지 on a failed verify row (external %s)',
     (external) => {
       const row = failedRow(external);
 
-      expect([row.merge_enabled, row.merge_label]).toEqual([
-        true,
-        '검증 후 머지'
-      ]);
+      expect([row.merge_enabled, row.merge_label]).toEqual([true, '머지']);
     }
   );
 
-  test('says the click re-runs the verify on the same head', () => {
+  test('describes direct merge after a failed check', () => {
     const row = failedRow(false);
 
-    expect(row.merge_title).toContain('같은 head에서 검증을 새로 한 번');
+    expect(row.merge_title).toContain('리뷰·머지 전 검증 없이 바로 병합');
   });
 
-  test('leaves a failed verify on a pinned foreign PR disabled', () => {
+  test('allows a direct click for a pinned foreign PR', () => {
     const [row] = rowsOf(
       workspace({
         pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
@@ -792,12 +795,64 @@ describe('shared PR 대기 projection — 머지 전 검증 실패 (UI-6i6ws)', 
     );
 
     expect([row.merge_enabled, row.merge_label]).toEqual([
-      false,
+      true,
       '머지 ↗ research-repo-template'
     ]);
   });
 
-  test('keeps a queued failed verify row on its cancel button', () => {
+  test.each([
+    ['repo_operation_cancelled', '검증 취소됨'],
+    ['script_materialize_failed', '검증 실행 실패 · 환경 확인']
+  ])('shows the cause of %s alongside the review fact', (reason, label) => {
+    const input = workspace({
+      pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+      pr_observations: {
+        'A-1': {
+          ...VERIFY_FAILED,
+          implementation_review: 'missing',
+          gate: { ...VERIFY_FAILED.gate, reason }
+        }
+      }
+    });
+
+    const [row] = rowsOf(input);
+
+    expect(badgeText(row)).toBe(label);
+    expect(row.reason).toContain('구현 리뷰 없음');
+    expect(row.merge_enabled).toBe(true);
+  });
+
+  test.each([
+    ['base_behind', 'base 갱신 후 머지'],
+    ['conflict', '충돌 해소 후 머지']
+  ])('limits a GitHub %s rejection to its head', (state, label) => {
+    const pr = VERIFY_FAILED.pr;
+    const input = workspace({
+      pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+      pr_observations: { 'A-1': VERIFY_FAILED },
+      direct_merges: {
+        'A-1': {
+          state,
+          head_sha: pr.head_sha,
+          target_base: pr.base_ref,
+          pr_url: pr.url
+        }
+      }
+    });
+
+    const [same] = rowsOf(input);
+    const [moved] = rowsOf({
+      ...input,
+      pr_observations: {
+        'A-1': { ...VERIFY_FAILED, pr: { ...pr, head_sha: 'b'.repeat(40) } }
+      }
+    });
+
+    expect(same.merge_label).toBe(label);
+    expect(moved.merge_label).toBe('머지');
+  });
+
+  test('allows a direct click alongside cancel on a queued failed verify', () => {
     const [row] = rowsOf(
       workspace({
         pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
@@ -817,7 +872,7 @@ describe('shared PR 대기 projection — 머지 전 검증 실패 (UI-6i6ws)', 
       })
     );
 
-    expect([row.merge_action, row.cancel_action]).toEqual([false, true]);
+    expect([row.merge_action, row.cancel_action]).toEqual([true, true]);
   });
 });
 
@@ -922,12 +977,12 @@ describe('shared PR 대기 projection — base 실패 후속 대기 (UI-ty6k §4
     expect([badgeText(row), row.alert]).toEqual(['후속 수정 반영 대기', false]);
   });
 
-  test('leaves the 리뷰 후 머지 button clickable on a waiting row', () => {
+  test('leaves the 머지 button clickable on a waiting row', () => {
     const row = waitingRow();
 
     expect([row.merge_action, row.merge_label, row.merge_enabled]).toEqual([
       true,
-      '리뷰 후 머지',
+      '머지',
       true
     ]);
   });
@@ -1621,7 +1676,7 @@ describe('pinned foreign PR rows (UI-k467 §3.8)', () => {
     expect(row.merge_truncate).toBe(true);
   });
 
-  test('labels a review-held row 리뷰 후 머지 with the target name', () => {
+  test('labels a review-held row 머지 with the target name', () => {
     const row = pinnedRow({
       pr: {
         number: 4,
@@ -1643,7 +1698,7 @@ describe('pinned foreign PR rows (UI-k467 §3.8)', () => {
       }
     });
 
-    expect(row.merge_label).toBe('리뷰 후 머지 ↗ research-repo-template');
+    expect(row.merge_label).toBe('머지 ↗ research-repo-template');
   });
 
   test('marks the slot 1 repository as one this Worker merges', () => {

@@ -96,6 +96,7 @@ import {
   conversationHandoffWorker,
   discardWorkerBead,
   dismissWorkerRepoOperation,
+  enqueueWorkerDirectMerge,
   enqueueWorkerManualMerge,
   enrollWorkerMergeCandidates,
   inspectWorkerExternalWaitOwner,
@@ -182,11 +183,7 @@ import {
 } from '../worker/merge-gate.js';
 import { sanitizeOutput } from '../worker/output-sanitize.js';
 import { recommendDemand } from '../worker/placement-recommend.js';
-import {
-  cleanupSkip,
-  isFailureSkip,
-  mergeSkip
-} from '../worker/pr-failure-skip.js';
+import { cleanupSkip, isFailureSkip } from '../worker/pr-failure-skip.js';
 import { resolutionStatus } from '../worker/pr-resolution.js';
 import { currentPrVerification } from '../worker/pr-verification-display.js';
 import {
@@ -208,6 +205,7 @@ import {
   MANUAL_MERGE_CONTINUATION,
   TERMINAL_ATTEMPT_STATUSES,
   beadHoldsHandoffReservation,
+  isDirectMergePin,
   laneHoldFacts,
   orderLaneByBlocks
 } from '../worker/queue-store.js';
@@ -1251,6 +1249,12 @@ function prObservationsFor(workspace_key, queue, verify_policy) {
       error: record ? record.error : null,
       ...(record?.failure_class ? { failure_class: record.failure_class } : {}),
       observed_at: record ? record.observed_at : null,
+      ...(record?.pr?.state === 'OPEN'
+        ? {
+            implementation_review: record.implementation_review || 'pending',
+            shared_review: record.shared_review ?? null
+          }
+        : {}),
       ...(record?.review_action ? { review_action: record.review_action } : {}),
       ...(record?.verification_base_sha
         ? { verification_base_sha: record.verification_base_sha }
@@ -4769,6 +4773,102 @@ function landingDeployFailuresOf(raw_queue) {
 }
 
 /**
+ * Match the planner's impl_retry notes to both observed child launches.
+ * A reservation alone is not evidence that the next account ran.
+ *
+ * @param {string} root
+ * @param {Record<string, any>} attempt
+ */
+function childSwitchSummary(root, attempt) {
+  const sessions = attempt.delegation_sessions;
+  if (!Array.isArray(sessions)) {
+    return '';
+  }
+  const calls = new Set(
+    sessions
+      .filter(
+        (s) =>
+          s?.provider === 'codex' &&
+          s.role === 'implementation' &&
+          typeof s.launch_id === 'string' &&
+          s.launch_id
+      )
+      .map((s) => s.launch_id)
+  );
+  if (calls.size < 2) {
+    return '';
+  }
+  const notes = peekWorkspaceSnapshot(root)?.id_index.get(
+    attempt.bead_id
+  )?.notes;
+  if (typeof notes !== 'string') {
+    return '';
+  }
+  /** @type {Map<string, number[]>} */
+  const pending = new Map();
+  let summary = '';
+  for (const line of notes.split('\n')) {
+    const match = /^impl_retry_(reservation|result) (.+)$/.exec(line);
+    if (!match) {
+      continue;
+    }
+    /** @type {Record<string, any>} */
+    let record;
+    try {
+      record = JSON.parse(match[2]);
+    } catch {
+      continue;
+    }
+    if (
+      record?.class !== 'codex_account_switch' ||
+      record.attempt !== attempt.attempt_id ||
+      !calls.has(record.failed_call) ||
+      !record.unit ||
+      !record.origin_dispatch
+    ) {
+      continue;
+    }
+    const key = JSON.stringify([
+      record.origin_dispatch,
+      record.unit,
+      record.failed_call
+    ]);
+    if (match[1] === 'reservation') {
+      const account = record.account;
+      if (
+        record.error_code === 'usage_limit' &&
+        Array.isArray(account?.tried) &&
+        account.tried.length
+      ) {
+        const chain = [...account.tried, account.number];
+        if (
+          chain.every((n) => Number.isSafeInteger(n) && n > 0) &&
+          new Set(chain).size === chain.length
+        ) {
+          pending.set(key, chain);
+        }
+      }
+      continue;
+    }
+    const chain = pending.get(key);
+    if (
+      chain &&
+      calls.has(record.retry_call) &&
+      typeof record.outcome === 'string' &&
+      record.outcome.length > 0 &&
+      record.retry_call !== record.failed_call
+    ) {
+      summary = 'Codex 계정 전환 · ' + chain.map((n) => `${n}번`).join(' → ');
+      if (record.outcome === 'terminal_no_result_usage_limit') {
+        summary += ' · 사용량 한도 도달 · 전환 후 실행 결과 미확인';
+      }
+      pending.delete(key);
+    }
+  }
+  return summary;
+}
+
+/**
  * Decorate a queue snapshot with computed, non-persisted workspace info:
  *   - the pinned repository-operation declaration used by the merge gate,
  *   - `slots` (the live concurrency cap from the attachment), so the tab can
@@ -5200,25 +5300,14 @@ export function decorateQueue(
     ) {
       return entry;
     }
-    const pin = entry.merge_sha
-      ? cleanupSkip(ledger, id, repo_id)
-      : mergeSkip(
-          ledger,
-          id,
-          repo_id,
-          observed?.pr,
-          verify_policy.base_sha || observed?.verification_base_sha
-        );
+    const pin = cleanupSkip(ledger, id, repo_id);
     if (
       !pin ||
       (observed?.pr &&
         (observed.pr.url !== pin.pr_url ||
           observed.pr.head_sha !== pin.head_sha ||
           observed.pr.base_ref !== pin.target_base ||
-          (pin.merge_sha && observed.pr.state !== 'MERGED'))) ||
-      (pin.stage === 'pre_merge' &&
-        observed?.verify?.operation_id &&
-        observed.verify.operation_id !== pin.operation_id)
+          (pin.merge_sha && observed.pr.state !== 'MERGED')))
     ) {
       return entry;
     }
@@ -5228,7 +5317,10 @@ export function decorateQueue(
       failure_skip: {
         pin,
         log_path: operation.log_path,
-        code: operation.failure?.code,
+        code:
+          operation.state === 'cancelled'
+            ? 'repo_operation_cancelled'
+            : operation.failure?.code,
         cause: operation.failure?.summary || operation.failure?.detail
       }
     };
@@ -5241,6 +5333,7 @@ export function decorateQueue(
     // of the queue schema's own constant, independent of the `auto_merge`
     // boolean the queue itself carries — the snapshot never authors a second
     // meaning for either.
+    merge_direct: true,
     manual_merge_continuation: MANUAL_MERGE_CONTINUATION,
     runner_catalog,
     ...(claude_account_catalog || codex_account_catalog
@@ -5356,9 +5449,37 @@ export function decorateQueue(
     external_waits: wait_state.external_waits.filter(
       (row) => row.root_dir === workspace_key
     ),
-    wait_reasons: wait_state.wait_reasons.filter(
-      (reason) => reason.subject.root_dir === workspace_key
-    ),
+    wait_reasons: wait_state.wait_reasons
+      .filter((reason) => reason.subject.root_dir === workspace_key)
+      .map((reason) => {
+        if (!reason.provider_wait) {
+          return reason;
+        }
+        const attempt = ledger.attempts[reason.provider_wait.attempt_id];
+        if (attempt?.bead_id !== reason.subject.bead_id) {
+          return reason;
+        }
+        const summary = childSwitchSummary(workspace_key, attempt);
+        const headline = [summary, reason.headline].filter(Boolean).join(' · ');
+        // The scheduler waits for the review scan only while its source log exists.
+        if (
+          reason.provider_wait.resume &&
+          attempt.runner === 'codex' &&
+          !attempt.provider_agy_review_checked &&
+          typeof attempt.log_path === 'string' &&
+          nodeFs.existsSync(attempt.log_path)
+        ) {
+          const pending = {
+            ...reason,
+            headline,
+            provider_wait: { ...reason.provider_wait, resume: null },
+            release: '실행 기록을 확인한 뒤 자동 재개 여부를 정합니다'
+          };
+          delete pending.next_check_at;
+          return pending;
+        }
+        return summary ? { ...reason, headline } : reason;
+      }),
     // Owning workspace of live or persisted waiting cross-rig blockers, so an
     // open or released chip can open the blocker in the rig that holds it. Its
     // own key keeps the same partiality contract as `bead_titles`/`bead_times`:
@@ -7067,6 +7188,7 @@ export async function handleWorkerQueuePlace(ws, req) {
   }
   const outcome = await placeBeadInQueue(key, {
     bead_id: p.bead_id,
+    request_origin: { source: 'ui_placement' },
     lane: typeof p.lane === 'string' ? p.lane : undefined,
     index: typeof p.index === 'number' ? p.index : undefined,
     ...(p.append_preview === undefined
@@ -8919,6 +9041,62 @@ function replyMergeQueue(ws, req, workspace_key, result, extra = {}) {
 }
 
 /**
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerMergeDirect(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (
+    !isDirectMergePin(p) ||
+    !Number.isSafeInteger(revisionOf(p)) ||
+    revisionOf(p) < 0 ||
+    Object.keys(p).some(
+      (key) =>
+        ![
+          'root_dir',
+          'bead_id',
+          'pr_number',
+          'pr_url',
+          'head_sha',
+          'target_base',
+          'expected_revision'
+        ].includes(key)
+    )
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', 'invalid direct merge target')
+      )
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const before = queueStore().snapshot(key).merge_queue?.length || 0;
+  const result = await enqueueWorkerDirectMerge(key, {
+    ...p,
+    expected_revision: revisionOf(p)
+  });
+  if (result.ok) {
+    recordUserAction(
+      key,
+      p.bead_id,
+      'merge_queue_add',
+      '[머지] 클릭 · 리뷰·머지 전 검증 생략'
+    );
+  }
+  replyMergeQueue(ws, req, key, result, {
+    bead_id: p.bead_id,
+    reason: result.reason,
+    queued: result.ok
+      ? Math.max(0, result.queue.merge_queue.length - before)
+      : 0
+  });
+}
+
+/**
  * Handle `worker-merge-queue-add`. Payload:
  * `{ bead_id, expected_revision, continuation?, decision_token? }`.
  *
@@ -8947,11 +9125,9 @@ export async function handleWorkerMergeQueueAdd(ws, req) {
   }
   const has_continuation = p.continuation !== undefined;
   if (
-    p.skip_failure !== undefined &&
-    (!isFailureSkip(p.skip_failure) ||
-      p.skip_failure.bead_id !== p.bead_id ||
-      p.skip_failure.stage !== 'pre_merge' ||
-      has_continuation)
+    p.skip_failure !== undefined ||
+    p.direct !== undefined ||
+    p.head_sha !== undefined
   ) {
     ws.send(
       JSON.stringify(makeError(req, 'bad_request', 'invalid skip_failure'))
@@ -9007,7 +9183,6 @@ export async function handleWorkerMergeQueueAdd(ws, req) {
   // is the overlay-aware one.
   const result = await enqueueWorkerManualMerge(key, {
     bead_id: p.bead_id,
-    ...(p.skip_failure ? { skip_failure: p.skip_failure } : {}),
     expected_revision: revisionOf(p)
   });
   // The write also APPLIES when it only dropped an auto-merge exclusion for an
@@ -9022,9 +9197,7 @@ export async function handleWorkerMergeQueueAdd(ws, req) {
     key,
     p.bead_id,
     'merge_queue_add',
-    p.skip_failure
-      ? '[검증 없이 머지] 클릭'
-      : mergeClickSummary(/** @type {any} */ (result))
+    mergeClickSummary(/** @type {any} */ (result))
   );
   // A GitHub refusal also carries its class and wait point (UI-aui8 §3.10),
   // so either tab can phrase the notice without asking again.
@@ -10562,7 +10735,6 @@ export async function handleWorkerCleanupRetry(ws, req) {
       const pin = p.skip_failure;
       result =
         !isFailureSkip(pin) ||
-        pin.stage === 'pre_merge' ||
         pin.bead_id !== p.bead_id ||
         p.deploy_retry !== undefined
           ? { ok: false, reason: 'skip_failure_stale' }

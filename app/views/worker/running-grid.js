@@ -52,7 +52,7 @@ import {
   failureText,
   isConditionWait
 } from './failure-labels.js';
-import { autoResumeRefusalBadge } from './gate-labels.js';
+import { autoResumeRefusalBadge, autoSwitchText } from './gate-labels.js';
 import { humanWaitProgress } from './human-wait.js';
 import {
   attributeChipsTemplate,
@@ -187,6 +187,9 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * 없으면 null이고 meta 줄이 그만큼 짧아진다.
  * @property {import('../../utils/token-usage.js').UsageRecord|import('../../utils/token-usage.js').UsageProjection|null} [usage] - Live token usage
  * of this attempt (UI-raqh §1); absent/null renders nothing.
+ * @property {boolean} [verify_repair] - Verification repair running in the PR resolution seat.
+ * @property {string} [verify_failure] - Failure of the matching pre-merge verification.
+ * @property {string} [continuation_label] - Display-only resume and account switch facts.
  * @property {boolean} [conflict_resolution] - Attempt dispatched to resolve a
  * PR conflict (worker-phase2 §6) rather than to do the bead's work; the tile
  * says so, because the two look identical otherwise (UI-dxgz §1).
@@ -1639,10 +1642,16 @@ function heldBodyTemplate(
   discard_failed = false
 ) {
   if (kind === 'provider_hold') {
-    const relogin = /** @type {HoldTile|null} */ (held)?.relogin;
+    const hold = /** @type {HoldTile|null} */ (held);
+    const relogin = hold?.relogin;
+    const switch_reason =
+      hold?.kind === 'usage_limit' && !hold.switch_ready_at
+        ? autoSwitchText(hold.auto_switch)
+        : '';
     const account_key = relogin?.account_key;
-    return html`${relogin
-        ? html`<p class="rtile__held-summary">${relogin.summary}</p>`
+    const summary = relogin?.summary || switch_reason;
+    return html`${summary
+        ? html`<p class="rtile__held-summary">${summary}</p>`
         : ''}${detail_rows}
       <div class="rtile__foot">
         ${account_key
@@ -1877,11 +1886,17 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   const usage_label = formatUsageTotalWithCost(tile.usage);
   // Same badge style the lane rows use — a resolution session is a different
   // KIND of run, not a louder one.
-  const conflict_badge = tile.conflict_resolution
-    ? paused
-      ? '충돌 해소 일시정지'
-      : '충돌 해소'
-    : null;
+  const conflict_badge = tile.verify_repair
+    ? held || failed
+      ? null
+      : paused
+        ? '검증 복구 일시정지'
+        : '검증 복구 중'
+    : tile.conflict_resolution
+      ? paused
+        ? '충돌 해소 일시정지'
+        : '충돌 해소'
+      : null;
   // 이 세션이 선언 base가 아닌 곳을 향해 일하고 있다 (UI-j6wa §3). 툴바 칩이
   // 워크스페이스의 base를 상시 말하므로, 타일은 그와 다를 때만 입을 연다.
   const base_badge = tile.base_exception || null;
@@ -1923,15 +1938,19 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     : null;
   // route 칩은 헤더가 아니라 meta 줄이 싣는다: 분류 사실은 슬롯 5고, 헤더에
   // 끼면 좁은 타일에서 조작 버튼이 통째로 다음 줄로 밀린다 (UI-251y §2).
-  const route_chip = routeChipTemplate(tile.workflow);
-  const held_route_row =
-    (provider_hold || (waiting && !wait?.recovery && !external.badge)) &&
-    (tile.workflow?.chips?.route || tile.workflow?.route)
-      ? html`<div class="rtile__meta">
-          <div class="worker-chips worker-chips--coords">${route_chip}</div>
+  const route_chip =
+    held &&
+    !external_wait &&
+    !(tile.workflow?.chips?.route || tile.workflow?.route)
+      ? ''
+      : routeChipTemplate(tile.workflow);
+  const source_chips = creationSourceChipsTemplate(tile);
+  const coordinates =
+    lane_chip || plan_chip || route_chip || source_chips
+      ? html`<div class="worker-chips worker-chips--coords">
+          ${lane_chip}${plan_chip}${route_chip}${source_chips}
         </div>`
       : '';
-  const source_chips = creationSourceChipsTemplate(tile);
   // Bead 속성 칩은 다른 레인과 같은 슬롯 1, `P n` 뒤다 (UI-refs §3.2) — 같은
   // 공유 템플릿이 같은 칩·같은 클릭을 낸다. 그 칩의 사유 팝업은 머리줄 아래에
   // 열리고, 나머지 판정 팝업(plan)은 지금처럼 meta 줄 끝이다. 팝업은 조작 묶음
@@ -1984,10 +2003,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       </button>`
     : '';
   const tile_meta =
-    lane_chip ||
-    plan_chip ||
-    route_chip ||
-    source_chips ||
+    coordinates ||
     session_ref_chip ||
     session_receipt_chip ||
     session_lane_chip ||
@@ -1996,11 +2012,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     provider_badges.length > 0 ||
     usage_label
       ? html`<div class="rtile__meta">
-          ${lane_chip || plan_chip || route_chip || source_chips
-            ? html`<div class="worker-chips worker-chips--coords">
-                ${lane_chip}${plan_chip}${route_chip}${source_chips}
-              </div>`
-            : ''}${session_ref_chip ||
+          ${coordinates}${session_ref_chip ||
           session_receipt_chip ||
           session_lane_chip ||
           tile.difficulty?.source ||
@@ -2103,7 +2115,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         </div>`
       : '';
   const status_badges = html`${conflict_badge
-    ? html`<span class="worker-mini__badge">${conflict_badge}</span>`
+    ? html`<span class="ui-chip worker-mini__badge">${conflict_badge}</span>`
     : ''}${base_badge
     ? html`<span
         class="worker-mini__badge"
@@ -2304,7 +2316,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         ></span>
         ${repo_chip}
         <span class="rtile__id" title="클릭하면 ID 복사">${tile.bead_id}</span>
-        ${priorityBadgeTemplate(tile.priority)}${attr_chips}${lineage
+        ${priorityBadgeTemplate(tile.priority)}${lineage
           ? html`<span class="rtile__resumed" title=${lineage}>↻</span>`
           : ''}${session && !external_wait
           ? html`<span
@@ -2317,7 +2329,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
           : ''}${status_badges}${interactiveSessionBadgesTemplate(
           tile.interactive_sessions,
           { bead_id: tile.bead_id, now }
-        )}
+        )}${attr_chips}
       </div>
       <div class="rtile__hd-actions">
         ${interactiveSessionClosingTemplate(
@@ -2394,7 +2406,13 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${resourceProgress(tile.resource)}${exclusionProgress(
+    ${tile.continuation_label
+      ? html`<div class="ui-notice">${tile.continuation_label}</div>`
+      : ''}${tile.verify_failure
+      ? html`<div class="ui-notice">
+          이전 검증 실패 · ${tile.verify_failure}
+        </div>`
+      : ''}${resourceProgress(tile.resource)}${exclusionProgress(
       tile.deploy_card,
       tile.deploy_wait?.detail,
       tile.deploy_actions
@@ -2441,12 +2459,11 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
               : retry_now_button
                 ? html`${retry_now_button}${discard_actions}`
                 : discard_actions,
-            html`${waiting
-              ? monitor_relations
-              : ''}${held_route_row}${resourceUsage(
-              tile.resource,
-              tile.bead_id
-            )}`,
+            html`${monitor_relations}${coordinates
+              ? html`<div class="rtile__meta">
+                  ${coordinates}${chip_popover}
+                </div>`
+              : ''}${resourceUsage(tile.resource, tile.bead_id)}`,
             resolve_button,
             parked && !!tile.discard?.error
           )
@@ -2477,7 +2494,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
               ${failed || paused
                 ? ''
                 : html`<div class="rtile__accent" aria-hidden="true"></div>`}`}
-    ${(held || failed) && lane_chip
+    ${failed && !held && lane_chip
       ? html`<div class="worker-chips worker-chips--coords">${lane_chip}</div>`
       : ''}${failed && !held && !external_wait
       ? pair_foot
