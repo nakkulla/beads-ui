@@ -95,12 +95,14 @@ import {
 import { createForeignHandoffAnnouncer } from './foreign-handoff.js';
 import { isTransientGithubFailure } from './gh.js';
 import { readPushLog } from './guard-hook.js';
+import { createHistoryFeed } from './history-feed.js';
 import {
   observationVerifyPolicy,
   observedHeadSha
 } from './merge-candidates.js';
 import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';
+import { createNoticeOwner } from './notice-owner.js';
 import {
   FOLLOWUP_LOOKUP_TIMEOUT_MS,
   createNotifier,
@@ -1044,7 +1046,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // history it owns is per workspace and its single-writer guarantee only holds
   // if nobody else constructs a second instance — producers (scheduler, merge
   // queue, repo-operation coordinator, ws handlers) receive THIS one.
-  const timeline = options.timeline || createBeadTimeline({ workspace_root });
+  const historyFeed = createHistoryFeed({
+    workspace_root,
+    timeline: options.timeline || createBeadTimeline({ workspace_root }),
+    snapshot: () => runtime.queueStore.snapshot(workspace_root)
+  });
+  const timeline = historyFeed.timeline;
   // The queue store is process-wide while a timeline is per workspace, so the
   // attachment is what pairs them (record-timeline-retention §7): the store may
   // only transfer a processed-terminal attempt out of `queue.json` once THIS
@@ -1333,7 +1340,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // The outward attempt-lifecycle push (UI-2yoq). Config is read per call, so a
   // machine that never opted into `[worker.notify]` pushes nothing and a toggle
   // takes effect without a restart.
-  const notify =
+  const notifier =
     options.notify ||
     createNotifier({
       getConfig,
@@ -1357,6 +1364,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             })
         }).listByMetadataField(key, value)
     });
+  const noticeOwner = createNoticeOwner({
+    workspace_root,
+    notifier: historyFeed.withNotifier(notifier),
+    feed: historyFeed
+  });
+  const notify = noticeOwner.notifier;
 
   // The `foreign_handoff` announcer (UI-k467 §3.7): the Bead timeline holds the
   // once-record, so a restart or re-observation of the same wall stays silent.
@@ -3025,6 +3038,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     recordRetentionPoller,
     providerHealth,
     stopProviderHoldFanout,
+    historyFeed,
+    noticeOwner,
     timeline,
     repo,
     resolveBase,
@@ -3033,6 +3048,16 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     gitRun,
     workspace: workspace_root
   };
+}
+
+/** @param {string} workspace_root */
+export function getHistoryFeed(workspace_root) {
+  return ATTACHMENTS.get(keyFor(workspace_root))?.historyFeed;
+}
+
+/** @param {string} workspace_root */
+export function getNoticeOwner(workspace_root) {
+  return ATTACHMENTS.get(keyFor(workspace_root))?.noticeOwner;
 }
 
 /**
@@ -5082,6 +5107,7 @@ export function __setUnattachedAdmissionCheckForTest(reader) {
  */
 export function __resetWorkerAttachmentsForTest() {
   for (const att of ATTACHMENTS.values()) {
+    att.noticeOwner?.stop();
     att.stopExternalWaitHooks?.();
     att.waitJudge?.stop();
     att.discardCoordinator?.stop?.();

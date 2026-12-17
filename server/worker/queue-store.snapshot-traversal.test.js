@@ -66,6 +66,7 @@ function seedCollections() {
   const raw = {
     ...store.snapshot(WS),
     revision: 3,
+    request_origins: { QUEUED: { source: 'ui_placement', at: 1 } },
     followup_requests: {
       FOLLOWUP: {
         bead_id: 'FOLLOWUP',
