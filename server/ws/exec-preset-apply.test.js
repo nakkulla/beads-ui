@@ -210,6 +210,38 @@ describe('global preset identity recording', () => {
     return { ws, sent, store, preset_id, applied_exec_preset, req };
   }
 
+  test.each(['before', 'during'])(
+    'preserves an issue queued %s the settings write and applies the full preset',
+    async (timing) => {
+      const { ws, sent, store, preset_id, req } = appliedFixture();
+      const placeIssue = () =>
+        store.place('/workspace', {
+          expected_revision: store.snapshot('/workspace').revision,
+          bead_id: 'waiting'
+        });
+      if (timing === 'before') {
+        placeIssue();
+      } else {
+        kvSetJsonInWorkspace.mockImplementationOnce(async () => {
+          placeIssue();
+          return { ok: true };
+        });
+      }
+
+      await handleApplyImplPresetGlobal(ws, req);
+
+      expect(sent.at(-1).payload).toMatchObject({
+        applied: true,
+        queue_applied: true,
+        queue: {
+          queue: [{ bead_id: 'waiting' }],
+          orchestration_model: 'sol',
+          applied_exec_preset: { id: preset_id }
+        }
+      });
+    }
+  );
+
   test('clears identity before kv and commits new identity with queue settings', async () => {
     const { ws, store, preset_id, req } = appliedFixture();
     kvSetJsonInWorkspace.mockImplementation(async () => {
