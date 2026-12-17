@@ -1,4 +1,5 @@
 import { html, render } from 'lit-html';
+import { timedRead } from '../../data/channel-recovery.js';
 import { renderMarkdown } from '../../utils/markdown.js';
 
 /**
@@ -71,6 +72,8 @@ export function createMdViewer(mount_element, options) {
   /** @type {string | null} */
   let front_text = null;
   let error_message = '';
+  /** @type {(()=>void)|null} */
+  let retry = null;
 
   /**
    * @param {KeyboardEvent} ev
@@ -91,7 +94,7 @@ export function createMdViewer(mount_element, options) {
       <div class="mv-overlay" role="dialog" aria-modal="true">
         <div class="mv-overlay__backdrop" @click=${() => close()}></div>
         <div class="mv">
-          <div class="mv__bar">
+          <div class="mv__bar" aria-busy=${String(state === 'loading')}>
             <span class="mv__path" title=${current_path}
               >${shortPath(current_path)}</span
             >
@@ -106,12 +109,23 @@ export function createMdViewer(mount_element, options) {
           </div>
           <div class="mv__body">
             ${state === 'loading'
-              ? html`<div class="mv__status">불러오는 중…</div>`
+              ? html`<div class="mv__status" role="status">
+                  문서 불러오는 중…
+                </div>`
               : state === 'pending'
                 ? html`<div class="mv__status">${error_message}</div>`
                 : state === 'error'
                   ? html`<div class="mv__status mv__status--error">
                       ${error_message || '문서를 불러오지 못했습니다'}
+                      ${retry
+                        ? html`<button
+                            type="button"
+                            class="op-btn"
+                            @click=${retry}
+                          >
+                            다시 불러오기
+                          </button>`
+                        : ''}
                     </div>`
                   : html`${front_text === null
                       ? null
@@ -133,6 +147,7 @@ ${front_text}</pre
    * @param {MdViewerOpenOptions} [open_options]
    */
   async function open(doc_path, open_options = {}) {
+    retry = null;
     current_path = doc_path;
     state = 'loading';
     body_html = '';
@@ -161,7 +176,7 @@ ${front_text}</pre
       '&path=' +
       encodeURIComponent(doc_path);
     try {
-      const resp = await doFetch(url);
+      const resp = await timedRead(doFetch(url));
       const data = await resp.json().catch(() => ({}));
       if (request !== generation) {
         return;
@@ -195,6 +210,7 @@ ${front_text}</pre
       }
       state = 'error';
       error_message = '문서 요청 실패';
+      retry = () => void open(doc_path, { ...open_options, workspace });
       doRender();
     }
   }

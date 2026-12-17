@@ -12,6 +12,7 @@
  * snapshot subscription exists for this.
  */
 import { html, render } from 'lit-html';
+import { timedRead } from '../../data/channel-recovery.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { showToast } from '../../utils/toast.js';
 import { formatElapsed } from './lanes.js';
@@ -541,7 +542,7 @@ export function createRepoOpsLogViewer(options = {}) {
     let body = null;
     let status_ok = false;
     try {
-      const response = await doFetch(url, { cache: 'no-store' });
+      const response = await timedRead(doFetch(url, { cache: 'no-store' }));
       status_ok = response.ok;
       body = await response.json().catch(() => null);
     } catch {
@@ -586,6 +587,9 @@ export function createRepoOpsLogViewer(options = {}) {
   /** Ask again after polling gave up. */
   function reload() {
     stopPolling();
+    if (!data) {
+      state = 'loading';
+    }
     poll_failures = 0;
     offer_reload = false;
     const sequence = ++request_sequence;

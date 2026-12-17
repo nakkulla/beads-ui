@@ -1106,6 +1106,7 @@ export function createCompareView(root, options = {}) {
         <button
           type="button"
           class="op-btn cmp-refresh"
+          aria-busy=${String(loading)}
           ?disabled=${loading}
           @click=${() => void fetchSnapshot()}
         >
@@ -1728,7 +1729,7 @@ export function createCompareView(root, options = {}) {
   function bodyTemplate() {
     if (success_at === null) {
       return loading
-        ? html`<div class="cmp-empty" role="status">읽는 중…</div>`
+        ? html`<div class="cmp-empty" role="status">비교 자료 읽는 중…</div>`
         : nothing;
     }
     if (group_by === 'impl_model' && model.pairs && model.tasks.length) {

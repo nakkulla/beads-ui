@@ -20,6 +20,57 @@ function makeStore(workspace, view = 'worker') {
 }
 
 describe('views/workspace-picker', () => {
+  test.each(['switch', 'pull'])(
+    'feedback lifetime ends busy after a delayed workspace %s and accepts its late reply',
+    async (kind) => {
+      vi.useFakeTimers();
+      const mount = document.createElement('div');
+      const store = makeStore({
+        current: { path: '/a' },
+        available: [{ path: '/a' }, { path: '/b' }]
+      });
+      /** @type {()=>void} */
+      let finish = () => {};
+      const send = vi.fn(
+        () =>
+          new Promise(
+            /** @param {(value:void)=>void} resolve */ (resolve) => {
+              finish = resolve;
+            }
+          )
+      );
+      const picker = createWorkspacePicker(mount, store, send, send);
+      const select = /** @type {HTMLSelectElement} */ (
+        mount.querySelector('select')
+      );
+      const pull = /** @type {HTMLButtonElement} */ (
+        mount.querySelector('.workspace-picker__git-pull-button')
+      );
+      try {
+        if (kind === 'switch') {
+          select.value = '/b';
+          select.dispatchEvent(new Event('change'));
+        } else {
+          pull.click();
+        }
+        vi.advanceTimersByTime(30000);
+        const delayed = mount.textContent;
+        const busy = (kind === 'switch' ? select : pull).getAttribute(
+          'aria-busy'
+        );
+        finish();
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(busy).not.toBe('true');
+        expect(delayed).toContain('확인하지 못');
+        expect(mount.textContent).not.toContain('확인하지 못');
+        expect(send).toHaveBeenCalledTimes(1);
+      } finally {
+        picker.destroy();
+        vi.useRealTimers();
+      }
+    }
+  );
   test('forwards a same-workspace selection from Monitor', async () => {
     document.body.innerHTML = '<div id="mount"></div>';
     const mount = /** @type {HTMLElement} */ (document.getElementById('mount'));

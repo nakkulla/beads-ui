@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { createLiveSessionLogs } from '../../data/live-session-logs.js';
 import { createSessionLogStore } from '../../data/session-log-store.js';
 import { createTranscriptDrawer } from './transcript-drawer.js';
 
@@ -89,6 +90,126 @@ beforeEach(() => {
 });
 
 describe('transcript drawer', () => {
+  test('feedback lifetime preserves a read error when the session ends on a disconnected socket', () => {
+    const attempt = {
+      attempt_id: 'a',
+      bead_id: 'B',
+      status: 'running',
+      session_id: 's',
+      runner: 'claude'
+    };
+    const logs = createLiveSessionLogs({
+      connectedRoot: () => '/one',
+      queueFor: () => ({ attempts: { a: attempt } }),
+      send: mockTransport()
+    });
+    const drawer = createTranscriptDrawer(mount, {
+      sessionLogStore: logs.store
+    });
+    drawer.open({
+      attempt_id: 'a',
+      meta: { status: 'running', session_id: 's' }
+    });
+    logs.snapshot({ ...sends[0].payload, lines: [], read_error: 'unreadable' });
+
+    logs.pause();
+    attempt.status = 'done';
+    logs.refresh(false);
+    const text = mount.textContent;
+    drawer.destroy();
+
+    expect(text).toContain('읽지 못');
+    expect(text).not.toContain('세션 로그 없음');
+  });
+  test('async feedback distinguishes a pending snapshot, a live empty log and its first event', () => {
+    const drawer = createTranscriptDrawer(mount, { sessionLogStore: store });
+
+    drawer.open({ attempt_id: 'live', meta: { status: 'running' } });
+    const pending = mount.textContent;
+    const busy = mount.querySelector('.sv__body')?.getAttribute('aria-busy');
+    store.set('live', []);
+    const waiting = mount.textContent;
+    store.append('live', TEXT_EVENT);
+
+    expect(busy).toBe('true');
+    expect(pending).toContain('세션 로그 불러오는 중');
+    expect(waiting).toContain('첫 기록');
+    expect(mount.textContent).not.toContain('첫 기록');
+    expect(mount.querySelector('.sv__as')?.textContent).toContain('issueToken');
+    drawer.destroy();
+  });
+
+  test('async feedback reports a settled empty session separately from hidden events', () => {
+    const drawer = createTranscriptDrawer(mount, { sessionLogStore: store });
+    drawer.open({ attempt_id: 'done', meta: { status: 'running' } });
+    store.set('done', []);
+
+    drawer.updateMeta({ status: 'done' });
+    const empty = mount.textContent;
+    store.set('done', [{ type: 'unknown' }]);
+
+    expect(empty).toContain('세션 로그 없음');
+    expect(mount.textContent).toContain('표시할 기록 없음');
+    drawer.destroy();
+  });
+
+  test('async feedback retries an unreadable subscription with a fresh wire id and isolates expiry', () => {
+    const logs = createLiveSessionLogs({
+      connectedRoot: () => '/repo',
+      queueFor: () => null,
+      send: mockTransport()
+    });
+    const drawer = createTranscriptDrawer(mount, {
+      sessionLogStore: logs.store
+    });
+    drawer.open({ attempt_id: 'a' });
+    const first = sends[0].payload;
+
+    logs.snapshot({ ...first, lines: [], read_error: 'unreadable' });
+    const error = mount.textContent;
+    mount
+      .querySelector('button.sv__reload')
+      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    const next = sends.at(-1)?.payload;
+    logs.snapshot({ ...first, lines: [TEXT_EVENT] });
+    logs.snapshot({ ...next, lines: [], expired: true });
+
+    expect(error).toContain('읽지 못');
+    expect(next.id).not.toBe(first.id);
+    expect(mount.textContent).toContain('만료');
+    expect(mount.textContent).not.toContain('issueToken');
+    expect(mount.querySelector('.sv__reload')).toBeNull();
+    drawer.destroy();
+  });
+
+  test('async feedback ends a delayed subscription only on its own snapshot or close', () => {
+    vi.useFakeTimers();
+    const logs = createLiveSessionLogs({
+      connectedRoot: () => '/repo',
+      queueFor: () => null,
+      send: mockTransport()
+    });
+    const drawer = createTranscriptDrawer(mount, {
+      sessionLogStore: logs.store
+    });
+    try {
+      drawer.open({ attempt_id: 'a' });
+      drawer.open({ attempt_id: 'b' });
+
+      logs.snapshot({ ...sends[0].payload, lines: [TEXT_EVENT] });
+      vi.advanceTimersByTime(30000);
+      const delayed = mount.querySelector('.sv__reload');
+      drawer.close();
+      vi.advanceTimersByTime(30000);
+
+      expect(delayed).not.toBeNull();
+      expect(mount.textContent).toBe('');
+    } finally {
+      drawer.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   test('open() subscribes and renders the persisted (Done) log', () => {
     // A Done session: its log is already in the store (from the snapshot push).
     store.set('session-log:att-1', [TEXT_EVENT, READ_EVENT, RESULT_EVENT]);

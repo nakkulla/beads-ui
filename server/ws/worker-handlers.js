@@ -120,6 +120,7 @@ import {
   tickWorkerQueue,
   withdrawWorkerAttempt,
   workerAttached,
+  workerLaunchFeedback,
   workerMergeEffectInFlight,
   workerMergeQueueState,
   workerRepoId,
@@ -390,6 +391,13 @@ export function pushWorkerResources() {
 
 /** @type {(workspace: string) => boolean} */
 let monitorRetainsHistoricalUsage = () => false;
+
+/** @param {unknown} value */
+function launchFeedbackId(value) {
+  return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value)
+    ? value
+    : undefined;
+}
 
 /**
  * Inject monitor demand without importing the channel that consumes this one.
@@ -4946,6 +4954,10 @@ export function decorateQueue(
   const completion_status = completionStatusFor(workspace_key, overlaid);
   /** @type {Record<string, any>} */
   const public_queue = { ...overlaid };
+  const launch_feedback = workerLaunchFeedback(workspace_key, raw_queue);
+  if (launch_feedback) {
+    public_queue.launch_feedback = launch_feedback;
+  }
   try {
     Object.assign(
       public_queue,
@@ -5808,9 +5820,12 @@ async function followSessionRefLog(ws, input) {
    * a leftover entry would answer a later `unsubscribe-session-log` with
    * `unsubscribed: true` for a subscription that never existed.
    */
-  const giveUp = () => {
+  /** @param {import('../../app/protocol.js').SessionLogReadError} [read_error] */
+  const giveUp = (read_error = 'restricted') => {
     SESSION_LOG_SUBS.delete(sub);
-    emitSessionLogSnapshot(ws, client_id, attempt_id, [], null);
+    emitSessionLogSnapshot(ws, client_id, attempt_id, [], null, undefined, {
+      read_error
+    });
   };
   const entries = parseSessionRef(metadata?.session_ref);
   let entry = entries.find(
@@ -5846,7 +5861,7 @@ async function followSessionRefLog(ws, input) {
     }
   }
   if (entry === undefined) {
-    giveUp();
+    giveUp(metadata ? 'restricted' : 'unreadable');
     return;
   }
   const attempt =
@@ -5867,13 +5882,13 @@ async function followSessionRefLog(ws, input) {
     sessions_root ? { sessions_root } : {}
   );
   if (located.locality !== 'local' || located.file === null) {
-    giveUp();
+    giveUp(located.locality === 'remote' ? 'restricted' : 'unreadable');
     return;
   }
   if (entry.provider === 'hermes') {
     const snapshot = readHermesSession(located.file, entry.session_id);
     if (snapshot === null) {
-      giveUp();
+      giveUp('unreadable');
       return;
     }
     const adapter = createSessionRefTranscript('hermes');
@@ -5925,7 +5940,7 @@ async function followSessionRefLog(ws, input) {
   }
   const snapshot = readSessionSnapshot(located.file);
   if (snapshot === null) {
-    giveUp();
+    giveUp('unreadable');
     return;
   }
   // ONE adapter for the whole subscription: a codex tool call below the
@@ -6157,6 +6172,26 @@ export async function handleSubscribeSessionLog(ws, req) {
       attempt_id,
       resume_session_id: p.resume_session_id,
       session_ref
+    }).catch(() => {
+      for (const sub of SESSION_LOG_SUBS) {
+        if (
+          sub.ws === ws &&
+          sub.client_id === client_id &&
+          sub.attempt_id === attempt_id
+        ) {
+          sub.off();
+          SESSION_LOG_SUBS.delete(sub);
+          emitSessionLogSnapshot(
+            ws,
+            client_id,
+            attempt_id,
+            [],
+            null,
+            undefined,
+            { read_error: 'unreadable' }
+          );
+        }
+      }
     });
     return;
   }
@@ -6185,14 +6220,16 @@ export async function handleSubscribeSessionLog(ws, req) {
           authorized.status !== 'running' ||
           authorized.session_id !== p.resume_session_id))
     ) {
-      emitSessionLogSnapshot(ws, client_id, attempt_id, [], null, launch_id);
+      emitSessionLogSnapshot(ws, client_id, attempt_id, [], null, launch_id, {
+        read_error: 'restricted'
+      });
       return;
     }
     // The identity that passed authorization is handed to the reader, not just
     // the launch id: a stream whose on-disk identity disagrees with it is
     // rejected there, so a file swapped under an authorized id yields an empty
     // snapshot instead of another session's transcript.
-    /** @type {{ lines: unknown[], last_event_at: number|null, offset: number }} */
+    /** @type {ReturnType<typeof runtime.sessionLog.readDelegation>} */
     let snapshot = { lines: [], last_event_at: null, offset: 0 };
     try {
       snapshot = runtime.sessionLog.readDelegation(
@@ -6203,7 +6240,12 @@ export async function handleSubscribeSessionLog(ws, req) {
         read_options
       );
     } catch {
-      snapshot = { lines: [], last_event_at: null, offset: 0 };
+      snapshot = {
+        lines: [],
+        last_event_at: null,
+        offset: 0,
+        read_error: 'unreadable'
+      };
     }
     emitSessionLogSnapshot(
       ws,
@@ -6211,8 +6253,12 @@ export async function handleSubscribeSessionLog(ws, req) {
       attempt_id,
       snapshot.lines,
       snapshot.last_event_at,
-      launch_id
+      launch_id,
+      { read_error: snapshot.read_error }
     );
+    if (snapshot.read_error) {
+      return;
+    }
     const snapshot_offset =
       typeof snapshot.offset === 'number' && Number.isFinite(snapshot.offset)
         ? snapshot.offset
@@ -6256,28 +6302,35 @@ export async function handleSubscribeSessionLog(ws, req) {
   const expired =
     located !== null &&
     located.status === 'expired' &&
-    attempt?.status !== 'running';
+    typeof attempt?.status === 'string' &&
+    !['pending', 'running'].includes(attempt.status);
   let boundary = 0;
   if (
     p.resume_session_id !== undefined &&
     (attempt?.status !== 'running' ||
       attempt.session_id !== p.resume_session_id)
   ) {
-    emitSessionLogSnapshot(ws, client_id, attempt_id, [], null);
+    emitSessionLogSnapshot(ws, client_id, attempt_id, [], null, undefined, {
+      read_error: 'restricted'
+    });
     return;
   }
-  const lines = runtime.sessionLog.read(
-    key,
-    attempt_id,
-    p.resume_session_id === undefined
-      ? read_options
-      : {
-          ...read_options,
-          onBoundary: (offset) => {
-            boundary = offset;
-          }
-        }
-  );
+  let unreadable = located?.status === 'unreadable';
+  /** @type {unknown[]} */
+  let lines = [];
+  try {
+    lines = runtime.sessionLog.read(key, attempt_id, {
+      ...read_options,
+      onReadError: () => {
+        unreadable = true;
+      },
+      onBoundary: (offset) => {
+        boundary = offset;
+      }
+    });
+  } catch {
+    unreadable = true;
+  }
   emitSessionLogSnapshot(
     ws,
     client_id,
@@ -6285,8 +6338,15 @@ export async function handleSubscribeSessionLog(ws, req) {
     lines,
     runtime.sessionLog.lastEventAtOf(key, attempt_id, read_options),
     undefined,
-    expired ? { expired: true } : {}
+    unreadable
+      ? { read_error: 'unreadable' }
+      : expired && !lines.length
+        ? { expired: true }
+        : {}
   );
+  if (unreadable || expired) {
+    return;
+  }
 
   const off = runtime.sessionLog.subscribe((a) => {
     if (
@@ -7777,7 +7837,12 @@ export function handleWorkerQueueStartNow(ws, req) {
     return;
   }
   requestStartNow(key, p.bead_id, Date.now());
-  Promise.resolve(tickWorkerQueue(key)).catch((err) => {
+  Promise.resolve(
+    tickWorkerQueue(key, {
+      bead_id: p.bead_id,
+      feedback_id: launchFeedbackId(p.feedback_id)
+    })
+  ).catch((err) => {
     log('worker tick after start-now failed for %s: %o', key, err);
   });
 }
@@ -8785,7 +8850,11 @@ export async function handleWorkerAttemptRetryNow(ws, req) {
   /** @type {{ ok: boolean, reason?: string }} */
   let result = { ok: false, reason: 'no_attachment' };
   try {
-    result = await retryWorkerBeadNow(key, p.bead_id);
+    result = await retryWorkerBeadNow(
+      key,
+      p.bead_id,
+      launchFeedbackId(p.feedback_id)
+    );
   } catch (err) {
     log('worker-attempt-retry-now failed for %s/%s: %o', key, p.bead_id, err);
     result = { ok: false, reason: 'error' };

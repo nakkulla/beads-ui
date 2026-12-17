@@ -1,6 +1,30 @@
 import { describe, expect, test, vi } from 'vitest';
 import { createAdrView } from './index.js';
 
+test('async feedback distinguishes ADR startup from a confirmed empty list', () => {
+  /** @type {{workspaces: any[]}|null} */
+  let data = null;
+  /** @type {()=>void} */
+  let refresh = () => {};
+  const { root, view } = mount([], {
+    adrStore: {
+      get: () => data,
+      subscribe: (/** @type {()=>void} */ fn) => {
+        refresh = fn;
+        return () => {};
+      }
+    }
+  });
+
+  const initial = root.textContent;
+  data = { workspaces: [] };
+  refresh();
+
+  expect(initial).toContain('설계 결정 불러오는 중');
+  expect(root.textContent).toContain('설계 결정 없음');
+  view.destroy();
+});
+
 /** Let pending microtasks run. */
 function settle() {
   return new Promise((resolve) => setTimeout(resolve, 0));

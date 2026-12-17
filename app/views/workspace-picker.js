@@ -1,6 +1,7 @@
 import { html, render } from 'lit-html';
 import { live } from 'lit-html/directives/live.js';
 import { debug } from '../utils/logging.js';
+import { lostReply } from './settings-dialog/save-confirmation.js';
 
 /**
  * @typedef {import('../state.js').WorkspaceInfo} WorkspaceInfo
@@ -44,6 +45,60 @@ export function createWorkspacePicker(
   let is_git_pulling = false;
   /** @type {boolean} */
   let is_managing = false;
+  let generation = 0;
+  let deadline = 0;
+  let message = '';
+
+  /**
+   * Release only this request's indicator. A late answer is still useful
+   * until another request owns the picker.
+   *
+   * @param {'전환'|'동기화'} operation
+   * @param {string} path
+   */
+  function begin(operation, path) {
+    window.clearTimeout(deadline);
+    const request = ++generation;
+    const target = getProjectName(path) + ' ' + operation;
+    const unknown =
+      target + ' 결과를 확인하지 못했습니다 · 저장소 상태를 확인하세요';
+    message = '';
+    is_switching = operation === '전환';
+    is_git_pulling = !is_switching;
+    doRender();
+    /** @param {string} next */
+    function finish(next) {
+      if (request === generation) {
+        window.clearTimeout(deadline);
+        is_switching = false;
+        is_git_pulling = false;
+        message = next;
+        doRender();
+      }
+    }
+    deadline = window.setTimeout(() => finish(unknown), 30000);
+    return {
+      complete: () => finish(''),
+      /** @param {any} error */
+      fail(error) {
+        if (lostReply(error)) {
+          finish(unknown);
+          return;
+        }
+        const reason =
+          error?.code === 'busy'
+            ? '다른 작업이 끝나면 다시 시도하세요'
+            : error?.code === 'rebase_conflict_abort_failed'
+              ? '충돌 정리가 끝나지 않았습니다 · 저장소의 rebase 상태를 확인하세요'
+              : error?.code === 'rebase_conflict'
+                ? '충돌로 변경을 되돌렸습니다 · 저장소를 확인하세요'
+                : error?.code === 'stash_pop_conflict'
+                  ? '임시 저장 복원 충돌 · git stash list를 확인하세요'
+                  : '연결과 저장소 상태를 확인하세요';
+        finish(target + ' 실패 · ' + reason);
+      }
+    };
+  }
 
   /**
    * Handle workspace selection change.
@@ -61,15 +116,13 @@ export function createWorkspacePicker(
       (new_path !== current_path || store.getState().view === 'monitor')
     ) {
       log('switching workspace to %s', new_path);
-      is_switching = true;
-      doRender();
+      const pending = begin('전환', new_path);
       try {
         await onWorkspaceChange(new_path);
+        pending.complete();
       } catch (err) {
         log('workspace switch failed: %o', err);
-      } finally {
-        is_switching = false;
-        doRender();
+        pending.fail(err);
       }
     }
   }
@@ -83,15 +136,13 @@ export function createWorkspacePicker(
     }
 
     log('git-pulling workspace %s', current_path);
-    is_git_pulling = true;
-    doRender();
+    const pending = begin('동기화', current_path);
     try {
       await onWorkspaceGitPull(current_path);
+      pending.complete();
     } catch (err) {
       log('workspace git pull failed: %o', err);
-    } finally {
-      is_git_pulling = false;
-      doRender();
+      pending.fail(err);
     }
   }
 
@@ -179,6 +230,7 @@ export function createWorkspacePicker(
       <button
         type="button"
         class="op-btn op-btn--icon workspace-picker__git-pull-button"
+        aria-busy=${is_git_pulling ? 'true' : 'false'}
         @click=${onGitPullClick}
         ?disabled=${is_switching || is_git_pulling}
         aria-label="Git Pull"
@@ -186,6 +238,12 @@ export function createWorkspacePicker(
       >
         <span aria-hidden="true">⬇</span>
       </button>
+      ${is_git_pulling || is_switching || message
+        ? html`<span class="ui-notice" role="status"
+            >${message ||
+            (is_switching ? '저장소 전환 중' : '동기화 요청 중')}</span
+          >`
+        : ''}
     `;
   }
 
@@ -288,6 +346,7 @@ export function createWorkspacePicker(
       <div class="workspace-picker">
         <select
           class="ui-select workspace-picker__select"
+          aria-busy=${is_switching ? 'true' : 'false'}
           @change=${onChange}
           .value=${live(selecting_from_monitor ? '' : current_path)}
           ?disabled=${is_switching || is_git_pulling}
@@ -329,6 +388,8 @@ export function createWorkspacePicker(
 
   return {
     destroy() {
+      generation++;
+      window.clearTimeout(deadline);
       if (unsubscribe) {
         unsubscribe();
         unsubscribe = null;

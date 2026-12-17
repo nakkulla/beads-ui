@@ -73,6 +73,8 @@ export function createIssueSearch(options) {
   let generation = 0;
   /** A request of the current generation is awaiting its reply. */
   let in_flight = false;
+  let delayed = false;
+  let delay_timer = 0;
   /** Enter was pressed while the request was in flight: open the first hit. */
   let open_when_ready = false;
   /** @type {ReturnType<typeof setTimeout>|null} */
@@ -90,6 +92,8 @@ export function createIssueSearch(options) {
 
   /** Drop the pending timer and invalidate any request in flight. */
   function cancelPending() {
+    window.clearTimeout(delay_timer);
+    delayed = false;
     generation += 1;
     in_flight = false;
     open_when_ready = false;
@@ -163,13 +167,37 @@ export function createIssueSearch(options) {
       html`<input
           type="search"
           class="ui-input issue-search__input"
+          aria-busy=${in_flight ? 'true' : 'false'}
           placeholder="ID·제목 검색"
           aria-label="이슈 검색 (ID·제목)"
           .value=${query}
           @input=${onInput}
           @keydown=${onKeyDown}
           @focus=${onFocus}
-        />${menuTemplate()}`,
+        />${in_flight ||
+        (open &&
+          hasQuery() &&
+          resultsCurrent() &&
+          !failed &&
+          !results.length &&
+          !partial)
+          ? html`<div class="ui-notice issue-search__notice" role="status">
+              ${in_flight
+                ? delayed
+                  ? '검색 응답이 늦어지고 있습니다'
+                  : '이슈 검색 중…'
+                : '검색 결과 없음'}
+              ${delayed
+                ? html`<button
+                    type="button"
+                    class="op-btn"
+                    @click=${() => void run(false)}
+                  >
+                    다시 불러오기
+                  </button>`
+                : ''}
+            </div>`
+          : ''}${menuTemplate()}`,
       element
     );
   }
@@ -186,6 +214,13 @@ export function createIssueSearch(options) {
     const mine = ++generation;
     const asked = query.trim();
     in_flight = true;
+    delayed = false;
+    window.clearTimeout(delay_timer);
+    delay_timer = window.setTimeout(() => {
+      delayed = true;
+      renderBox();
+    }, 30000);
+    renderBox();
     open_when_ready = open_first;
     const transport = options.transport;
     /** @type {any} */
@@ -203,6 +238,8 @@ export function createIssueSearch(options) {
     if (mine !== generation) {
       return;
     }
+    window.clearTimeout(delay_timer);
+    delayed = false;
     in_flight = false;
     const should_open = open_when_ready;
     open_when_ready = false;
