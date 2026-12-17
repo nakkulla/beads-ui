@@ -3000,7 +3000,7 @@ describe('worker/completion-intent lifecycle', () => {
     expect(onAction).not.toHaveBeenCalled();
   });
 
-  test('keeps a manual verification skip moving while unrelated intents pause', async () => {
+  test('leaves a direct merge to its queue driver while unrelated intents pause', async () => {
     const onAction = vi.fn();
     const coordinator = createCompletionIntentCoordinator({
       workspace: '/repo',
@@ -3012,7 +3012,7 @@ describe('worker/completion-intent lifecycle', () => {
               bead_id: 'UI-root',
               authority: {
                 source: 'manual',
-                skip_failure: { stage: 'pre_merge', bead_id: 'UI-root' }
+                direct: { bead_id: 'UI-root' }
               }
             }
           ],
@@ -3032,10 +3032,7 @@ describe('worker/completion-intent lifecycle', () => {
 
     expect(
       onAction.mock.calls.map(([root, action]) => [root, action.kind])
-    ).toEqual([
-      ['UI-root', 'merge_subject'],
-      ['UI-other', 'pause']
-    ]);
+    ).toEqual([['UI-other', 'pause']]);
   });
 
   test('pauses an idle intent after auto-merge clears its queue position', async () => {

@@ -72,6 +72,14 @@ vi.mock('../worker/attach.js', () => {
     workerWaitState: () => ({ wait_reasons: [], external_waits: [] }),
     checkWorkerQueueAdmission: rec(() => Promise.resolve({ ok: true })),
     discardWorkerPr: rec(() => Promise.resolve({ ok: true })),
+    enqueueWorkerDirectMerge: rec(() =>
+      Promise.resolve({
+        ok: false,
+        conflict: false,
+        reason: 'direct_target_changed',
+        queue: { revision: 0, merge_queue: [] }
+      })
+    ),
     enqueueWorkerManualMerge: rec(() =>
       Promise.resolve({
         ok: false,
@@ -185,6 +193,18 @@ const MUTATIONS = [
     action: 'worker-attempt-resume',
     run: handlers.handleWorkerAttemptResume,
     payload: { attempt_id: 'a1', expected_revision: 0 }
+  },
+  {
+    action: 'worker-merge-direct',
+    run: handlers.handleWorkerMergeDirect,
+    payload: {
+      bead_id: 'UI-1',
+      pr_url: 'https://github.com/o/r/pull/304',
+      pr_number: 304,
+      head_sha: 'a'.repeat(40),
+      target_base: 'main',
+      expected_revision: 0
+    }
   },
   {
     action: 'worker-merge-queue-add',
@@ -371,6 +391,21 @@ describe('worker-queue-remove batch', () => {
       'pr'
     ]);
   });
+});
+
+test('rejects a direct request mixed with a legacy skip before dispatch', async () => {
+  const row = MUTATIONS.find((item) => item.action === 'worker-merge-direct');
+  if (!row) {
+    throw new Error('direct handler missing');
+  }
+
+  const { keys, replies } = await dispatch(row, {
+    ...row.payload,
+    skip_failure: {}
+  });
+
+  expect(keys).toEqual([]);
+  expect(replies[0].error.code).toBe('bad_request');
 });
 
 describe.each(MUTATIONS)('$action workspace targeting (UI-qrfo §5)', (row) => {

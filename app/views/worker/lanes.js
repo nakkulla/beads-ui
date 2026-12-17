@@ -11,7 +11,7 @@
  * instead (the running-tile grid), so all five columns share one pane shell
  * rather than growing a second one.
  */
-import { html } from 'lit-html';
+import { html, nothing } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
 import { discardOperationActive } from '../../../server/worker/discard-phase.js';
 import {
@@ -155,9 +155,9 @@ function reviewSessionOrigin(origin) {
 }
 
 /**
- * `[리뷰 후 머지]` 세션의 행 상태 — 한 bead 기준 (UI-d7fy §5.4).
+ * Project the review session state for one Bead (UI-d7fy §5.4).
  *
- * PR 대기 행이 두 가지를 물어본다: 지금 리뷰 세션이 도는가(그러면 버튼을 잠근다),
+ * PR 대기 행이 두 가지를 물어본다: 지금 리뷰 세션이 도는가,
  * 그리고 마지막 세션이 왜 끝났는가(그러면 게이트 뱃지 옆에 사유를 적는다).
  * 진행 중인 세션이 하나라도 있으면 그것이 답이고, 없으면 가장 최근에 끝난 실패가
  * 답이다 — 성공한 세션은 authority 재결속으로 이미 보류를 걷어냈으므로 남길 말이
@@ -2570,6 +2570,7 @@ export function interactiveSessionClosingTemplate(views) {
  * §4.2), from the snapshot's `landing_deploy_failures`.
  * @property {ReturnType<typeof discardProjection>} [discard] - Shared durable
  * discard eligibility, phase, error, archive, and PR-receipt projection.
+ * @property {object} [direct_request]
  * @property {boolean} [merge_enabled] - Whether the gate lets [머지] be clicked.
  * @property {ReturnType<typeof import('./cleanup-retry.js').cleanupRetryView>} [deployment_retry]
  * @property {boolean} [discard_enabled] - Whether [폐기] may be clicked; false
@@ -4775,6 +4776,10 @@ export function miniRow(item, options = {}) {
           type="button"
           class="op-btn op-btn--truncate worker-mini__merge"
           data-bead-id=${item.id}
+          .directRequest=${item.direct_request}
+          aria-label=${item.direct_request
+            ? `${item.merge_label || '머지'} · ${item.merge_title}`
+            : nothing}
           ?disabled=${item.merge_enabled === false}
           title=${item.merge_title || ''}
         >
@@ -4785,6 +4790,10 @@ export function miniRow(item, options = {}) {
           class="op-btn worker-mini__merge"
           data-bead-id=${item.id}
           .deploymentRetry=${item.deployment_retry}
+          .directRequest=${item.direct_request}
+          aria-label=${item.direct_request
+            ? `${item.merge_label || '머지'} · ${item.merge_title}`
+            : nothing}
           ?disabled=${item.merge_enabled === false}
           title=${item.merge_title || ''}
         >

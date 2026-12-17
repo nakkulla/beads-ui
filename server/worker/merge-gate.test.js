@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from 'vitest';
 import {
   createAncestryProbe,
   evaluateMergeGate,
+  implementationReviewState,
   observedReviewReceiptState,
   reviewReceiptState,
   verifyReceiptMatches
@@ -437,6 +438,22 @@ describe('worker/merge-gate — shared review receipt state', () => {
   const nonAncestor = async () => 'non_ancestor';
   /** @type {import('./merge-gate.js').AncestryProbe} */
   const probeError = async () => 'probe_error';
+
+  test.each([
+    [undefined, 'missing'],
+    ['invalid', 'invalid'],
+    ['self@' + OLD_SHA, 'stale'],
+    ['self@' + SHA, 'current']
+  ])(
+    'reads implementation receipt %s independently of shared approval',
+    async (impl_review, state) => {
+      const issue = issueOf({ shared_spec: {}, impl_review });
+
+      const actual = await implementationReviewState(issue, SHA, nonAncestor);
+
+      expect(actual).toBe(state);
+    }
+  );
 
   /**
    * @param {Record<string, any>} [metadata]

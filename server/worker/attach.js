@@ -4614,7 +4614,7 @@ function unreadableIdentityRefusal(probe) {
  * failure after the identity was read queues like any blocked probe.
  *
  * @param {string} workspace_root
- * @param {{ bead_id: string, expected_revision: number, skip_failure?: import('./pr-failure-skip.js').FailureSkip }} input
+ * @param {{ bead_id: string, expected_revision: number }} input
  * @returns {Promise<import('./queue-store.js').QueueOpResult & { reason?: string, failure_class?: string, wait_point?: string }>}
  */
 export async function enqueueWorkerManualMerge(workspace_root, input) {
@@ -4646,7 +4646,7 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   }
   const status = resolutionStatus(key, at_click, input.bead_id);
   if (status) {
-    if (!status.allowed || input.skip_failure) {
+    if (!status.allowed) {
       return {
         ok: false,
         conflict: false,
@@ -4668,9 +4668,7 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   /** @type {any} */
   let probe = null;
   try {
-    probe = input.skip_failure
-      ? await att.prActions.probeMergeability(input.bead_id, input.skip_failure)
-      : await att.prActions.probeMergeability(input.bead_id);
+    probe = await att.prActions.probeMergeability(input.bead_id);
   } catch (err) {
     log('manual merge probe failed for %s: %o', input.bead_id, err);
   }
@@ -4698,31 +4696,19 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
   // decides it, not the badge the person clicked: the same authority is granted
   // either way, and the only difference is that a held row also gets a review
   // session registered in the same write and dispatched after it.
-  if (input.skip_failure) {
-    if (
-      !probe.ok ||
-      probe.kind !== 'clean' ||
-      probe.pr_url !== input.skip_failure.pr_url
-    ) {
-      return {
-        ok: false,
-        conflict: false,
-        reason: probe.reason || 'skip_failure_stale',
-        queue: store.snapshot(key)
-      };
-    }
-    return store.enqueueMergeManual(key, {
-      expected_revision: input.expected_revision,
-      entries: [
-        {
-          bead_id: input.bead_id,
-          head_sha,
-          target_base,
-          external: probe.external === true,
-          skip_failure: input.skip_failure
-        }
-      ]
-    });
+  if (
+    store
+      .snapshot(key)
+      .merge_queue.some(
+        (item) => item.bead_id === input.bead_id && item.authority?.direct
+      )
+  ) {
+    return {
+      ok: false,
+      conflict: false,
+      reason: 'direct_merge_pending',
+      queue: store.snapshot(key)
+    };
   }
   if (att.reviewSession && isReviewAfterMergeReason(probe.reason)) {
     return att.reviewSession.start({
@@ -5164,4 +5150,55 @@ export function __resetWorkerAttachmentsForTest() {
   ATTACHMENT_STARTUPS.clear();
   __resetRecordMigrationPendingForTest();
   unattachedAdmissionCheck = checkUnattachedWorkerAdmission;
+}
+
+/**
+ * @param {string} workspace_root
+ * @param {import('./queue-store.js').DirectMergePin & {expected_revision:number}} input
+ * @returns {Promise<import('./queue-store.js').QueueOpResult & {reason?:string}>}
+ */
+export async function enqueueWorkerDirectMerge(workspace_root, input) {
+  const key = keyFor(workspace_root);
+  const store = getWorkerRuntime().queueStore;
+  const att = ATTACHMENTS.get(key);
+  const queue = store.snapshot(key);
+  if (!att?.prActions) {
+    return { ok: false, conflict: false, reason: 'no_attachment', queue };
+  }
+  if (queue.revision !== input.expected_revision) {
+    return { ok: false, conflict: true, queue };
+  }
+  if (resolutionStatus(key, queue, input.bead_id)) {
+    return {
+      ok: false,
+      conflict: false,
+      reason: 'resolution_owner_busy',
+      queue
+    };
+  }
+  try {
+    const checked = await att.prActions.directTarget(input);
+    if (!checked.pr) {
+      return {
+        ok: false,
+        conflict: false,
+        reason: checked.error || 'direct_target_changed',
+        queue: store.snapshot(key)
+      };
+    }
+    const result = store.enqueueDirectMerge(key, {
+      ...input,
+      external: checked.external
+    });
+    return result.ok || result.conflict
+      ? result
+      : { ...result, reason: 'direct_target_changed' };
+  } catch {
+    return {
+      ok: false,
+      conflict: false,
+      reason: 'direct_target_unreadable',
+      queue: store.snapshot(key)
+    };
+  }
 }

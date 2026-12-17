@@ -266,3 +266,11 @@ describe('mergeTrackTemplate', () => {
     );
   });
 });
+
+test('shows skipped checks for a direct click despite the previous failure', () => {
+  const gate = { tier: 'verify', gate_badge: '검증 실패' };
+
+  const view = mergeTrackView({ gate, stage: null, direct: true });
+
+  expect(view?.steps[3].state).toBe('skipped');
+});

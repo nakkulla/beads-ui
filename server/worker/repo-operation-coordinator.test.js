@@ -9280,6 +9280,46 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     expect(harness.start).toHaveBeenCalledTimes(2);
   });
 
+  test('reuses the single direct post-merge successor after a failed candidate', async () => {
+    const harness = retryHarness();
+    const { failed_id } = await seedFailedPreMergeVerify(harness);
+    const candidate = cleanupVerifyCandidate({ direct_merge: true });
+
+    const retried = await harness.coordinator.ensureVerify(candidate);
+    const duplicate = await harness.coordinator.ensureVerify(candidate);
+
+    expect(duplicate.operation_id).toBe(retried.operation_id);
+    expect(
+      harness.store.snapshot(root).repo_operations[String(retried.operation_id)]
+    ).toMatchObject({ retry_of: failed_id, verify_stage: 'post_merge' });
+    expect(harness.start).toHaveBeenCalledTimes(2);
+  });
+
+  test('joins a running candidate and replaces its cancellation once after direct merge', async () => {
+    const { coordinator, marker, store, start } = retryHarness({
+      now: () => 20
+    });
+    const first = await coordinator.ensureVerify(verifyCandidate());
+    const request = cleanupVerifyCandidate({ direct_merge: true });
+    const joined = await coordinator.ensureVerify(request);
+    marker.current = { exit_code: 1, signal: null };
+    await coordinator.reconcile(root);
+    marker.current = null;
+    const id = String(first.operation_id);
+    await coordinator.cancel(id, store.snapshot(root).revision);
+
+    const retry = await coordinator.ensureVerify(request);
+    const duplicate = await coordinator.ensureVerify(request);
+
+    expect(joined.operation_id).toBe(id);
+    expect(duplicate.operation_id).toBe(retry.operation_id);
+    expect(coordinator.observe(String(retry.operation_id))).toMatchObject({
+      retry_of: id,
+      verify_stage: 'post_merge'
+    });
+    expect(start).toHaveBeenCalledTimes(2);
+  });
+
   test('adopts a failed cleanup verify without authority', async () => {
     const harness = retryHarness();
     const failed_id = await seedFailedVerify(harness);

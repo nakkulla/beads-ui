@@ -648,7 +648,7 @@
  * @property {number} launched_at
  * @property {number|null} last_seen_alive_at
  * @property {number|null} settled_at
- * @property {'done'|'discard'|'bd_closed'|null} settled_by
+ * @property {'done'|'discard'|'bd_closed'|'merged'|null} settled_by
  * @property {'live'|'exiting'} state
  * @property {number|null} exit_requested_at
  * @property {number|null} defer_since
@@ -910,6 +910,7 @@
  * in bd metadata because the bd contract surface is owned by dotfiles
  * (`docs/contracts/workflow.md`) and beads-ui only consumes it; this is
  * server-owned queue state about a lane member, exactly like {@link admission}.
+ * @property {Record<string,DirectMergeRecord>} [direct_merges]
  * @property {MergeQueueEntry[]} merge_queue - The sequential merge queue
  * (UI-5v7d §1), FIFO. DURABLE because a `pr_wait` merge deploys, and a beads-ui
  * deploy restarts this very server: a queue that lived in memory would be lost
@@ -1266,7 +1267,7 @@
  */
 /**
  * @typedef {Object} MergeAuthority
- * @property {import('./pr-failure-skip.js').FailureSkip} [skip_failure]
+ * @property {DirectMergePin} [direct]
  * @property {string} id
  * @property {'manual'|'automatic'|'auto_reverify'} source
  * @property {ReverifyBasis} [reverify]
@@ -3411,6 +3412,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'verify_repairs',
   'attempt_failure_resumes',
   'codex_limit_requests',
+  'direct_merges',
   'merge_shelved',
   'completion_intents',
   'discard_operations',
@@ -3899,6 +3901,46 @@ function resolutionDispatchIdentity(input) {
   return { dispatch_head_sha, base_ref, head_ref };
 }
 
+/**
+ * @typedef {{bead_id:string,pr_url:string,pr_number:number,target_base:string,head_sha:string}} DirectMergePin
+ * @typedef {DirectMergePin & {request_id:string,state:'calling'|'merged'|'base_behind'|'conflict'|'refused',merge_sha:string|null}} DirectMergeRecord
+ */
+
+/**
+ * @param {any} pin
+ * @returns {pin is DirectMergePin}
+ */
+export function isDirectMergePin(pin) {
+  return (
+    !!pin &&
+    typeof pin.bead_id === 'string' &&
+    pin.bead_id.length > 0 &&
+    typeof pin.pr_url === 'string' &&
+    Number.isSafeInteger(pin.pr_number) &&
+    pin.pr_number > 0 &&
+    pin.pr_url.endsWith('/pull/' + pin.pr_number) &&
+    typeof pin.target_base === 'string' &&
+    pin.target_base.trim().length > 0 &&
+    isSha(pin.head_sha)
+  );
+}
+
+/**
+ * A merge confirmed for the Bead ends the resolve conversation's ownership;
+ * its window stays open (settled_by `merged`).
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ * @param {number} at
+ */
+function releaseMergedResolve(next, bead_id, at) {
+  const session = next.interactive_sessions[bead_id + ':resolve'];
+  if (session?.settled_at === null && session.kind === 'resolve') {
+    session.settled_at = at;
+    session.settled_by = 'merged';
+  }
+}
+
 /** Queue-owned runtime capability projected by health and Worker snapshots. */
 export const MANUAL_MERGE_CONTINUATION = Object.freeze({
   schema_version: 2
@@ -3934,14 +3976,20 @@ function normalizeMergeAuthority(value) {
     target_base: value.target_base
   };
   if (value.skip_failure !== undefined) {
+    return null;
+  }
+  if (value.direct !== undefined) {
     if (
-      authority.source !== 'manual' ||
-      !isFailureSkip(value.skip_failure) ||
-      value.skip_failure.stage !== 'pre_merge'
+      value.source !== 'manual' ||
+      value.via !== undefined ||
+      value.reverify !== undefined ||
+      !isDirectMergePin(value.direct) ||
+      value.direct.head_sha !== authority.requested_head_sha ||
+      value.direct.target_base !== authority.target_base
     ) {
       return null;
     }
-    authority.skip_failure = value.skip_failure;
+    authority.direct = value.direct;
   }
   if (authority.source === AUTO_REVERIFY) {
     const basis = normalizeReverifyBasis(value.reverify);
@@ -4185,8 +4233,10 @@ function normalizeMergeQueue(arr) {
     if (
       isRecord(raw.authority) &&
       (raw.authority.source === AUTO_REVERIFY ||
-        raw.authority.skip_failure !== undefined) &&
-      !authority
+        raw.authority.skip_failure !== undefined ||
+        raw.authority.direct !== undefined) &&
+      (!authority ||
+        (authority.direct && authority.direct.bead_id !== raw.bead_id))
     ) {
       continue;
     }
@@ -5399,6 +5449,7 @@ function normalizeInteractiveSessions(raw) {
       last_seen_alive_at: numberOrNull('last_seen_alive_at'),
       settled_at: numberOrNull('settled_at'),
       settled_by:
+        value.settled_by === 'merged' ||
         value.settled_by === 'done' ||
         value.settled_by === 'discard' ||
         value.settled_by === 'bd_closed'
@@ -8107,6 +8158,23 @@ function normalizeQueue(raw) {
   );
   // A queue.json written before UI-sd12 has no key → nothing shelved.
   q.merge_shelved = normalizeMergeShelved(raw.merge_shelved);
+  if (isRecord(raw.direct_merges)) {
+    q.direct_merges = {};
+    for (const [id, item] of Object.entries(raw.direct_merges)) {
+      if (
+        isRecord(item) &&
+        item.bead_id === id &&
+        typeof item.request_id === 'string' &&
+        ['calling', 'merged', 'base_behind', 'conflict', 'refused'].includes(
+          String(item.state)
+        ) &&
+        (item.state !== 'merged' || isSha(item.merge_sha)) &&
+        isDirectMergePin(item)
+      ) {
+        q.direct_merges[id] = /** @type {DirectMergeRecord} */ (item);
+      }
+    }
+  }
   q.completion_intents = normalizeCompletionIntents(raw.completion_intents);
   recoverLegacyCompletionAnchors(q);
   q.discard_operations = normalizeDiscardOperations(raw.discard_operations);
@@ -17551,6 +17619,7 @@ export function createQueueStore(options = {}) {
         }
         if (isSha(input.merge_sha)) {
           entry.merge_sha = input.merge_sha.toLowerCase();
+          releaseMergedResolve(next, input.bead_id, now());
         }
         if (typeof input.head_ref === 'string') {
           entry.head_ref = input.head_ref;
@@ -17632,10 +17701,12 @@ export function createQueueStore(options = {}) {
           }
           existing.merge_sha = input.merge_sha.toLowerCase();
           existing.head_ref = input.head_ref || null;
+          releaseMergedResolve(next, input.bead_id, now());
           return true;
         }
         const entry = makeQueueEntry(input.bead_id, now());
         entry.merge_sha = input.merge_sha.toLowerCase();
+        releaseMergedResolve(next, input.bead_id, now());
         entry.head_ref = input.head_ref || null;
         entry.pr_url = input.pr_url || null;
         entry.external = true;
@@ -17819,24 +17890,204 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * A refused GitHub mutation did not consume this PR's merge permission.
-     * A lost response never reaches this transition.
-     *
      * @param {string} workspace
-     * @param {import('./pr-failure-skip.js').FailureSkip} pin
+     * @param {DirectMergePin & {expected_revision:number,external?:boolean}} input
      */
-    rejectSkippedMerge(workspace, pin) {
-      return applyUnconditional(workspace, (next) => {
-        const receipt =
-          next.repo_operations[pin.operation_id]?.pr_skips?.[pin.bead_id];
+    enqueueDirectMerge(workspace, input) {
+      const { bead_id, pr_number, pr_url, head_sha, target_base } = input;
+      const direct = { bead_id, pr_number, pr_url, head_sha, target_base };
+      const current = ensureLoaded(workspace);
+      const existing = current.merge_queue.find(
+        (item) => item.bead_id === bead_id
+      );
+      if (isDeepStrictEqual(existing?.authority?.direct, direct)) {
+        return {
+          ok: true,
+          conflict: false,
+          queue: exportQueue(workspace, current),
+          duplicate: true
+        };
+      }
+      return applyMutation(workspace, input.expected_revision, (next) => {
+        const entry = next.merge_queue.find((item) => item.bead_id === bead_id);
+        const intent = next.completion_intents[bead_id];
+        const prior = next.direct_merges?.[bead_id];
+        const row = next.pr_wait.find((item) => item.bead_id === bead_id);
         if (
-          !receipt ||
-          receipt.stage !== 'pre_merge' ||
-          !isDeepStrictEqual(receipt, { ...pin, at: receipt.at })
+          !isDirectMergePin(direct) ||
+          !enqueueMember(next, bead_id, input.external === true) ||
+          isMergeShelved(next, bead_id) ||
+          hasActiveDiscardOperation(next, bead_id) ||
+          row?.merge_sha ||
+          (row?.pr_url && row.pr_url !== pr_url) ||
+          entry?.resolution ||
+          entry?.continuation_action ||
+          entry?.hold?.base_update ||
+          next.verify_repairs[pr_url]?.reservation ||
+          (prior &&
+            prior.state !== 'refused' &&
+            prior.pr_url === pr_url &&
+            (prior.state === 'calling' ||
+              (prior.head_sha === head_sha &&
+                prior.target_base === target_base))) ||
+          Object.values(next.attempts).some(
+            (a) =>
+              a.bead_id === bead_id &&
+              a.conflict_resolution &&
+              !TERMINAL_ATTEMPT_STATUSES.has(String(a.status))
+          ) ||
+          (intent &&
+            (intent.subject.bead_id !== bead_id ||
+              intent.target_base !== target_base ||
+              intent.subject.pr_url !== pr_url ||
+              intent.subject.merged_sha ||
+              intent.phase === 'completed' ||
+              (intent.active_op && intent.active_op.kind !== 'merge_subject')))
         ) {
           return false;
         }
-        receipt.merge_rejected = true;
+        if (intent) {
+          intent.phase = 'merging';
+          intent.subject.head_sha = head_sha;
+          intent.terminal_reason = null;
+          intent.hold = null;
+          intent.auto_resolution = null;
+          intent.paused_resolution = null;
+          delete intent.followup_wait;
+          delete intent.hold_return;
+        }
+        delete next.auto_merge_skips[bead_id];
+        if (next.direct_merges) {
+          delete next.direct_merges[bead_id];
+        }
+        const authority = {
+          source: /** @type {const} */ ('manual'),
+          id: randomUUID(),
+          requested_head_sha: head_sha,
+          target_base,
+          granted_at: now(),
+          direct
+        };
+        if (entry) {
+          entry.authority = authority;
+          delete entry.hold;
+        } else {
+          insertRunnableMergeEntry(next, {
+            bead_id,
+            authority,
+            resolution: null,
+            resolution_rounds: 0,
+            rebase_rounds: 0
+          });
+        }
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {string} request_id
+     */
+    forgetDirectRejection(workspace, bead_id, request_id) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.direct_merges?.[bead_id];
+        if (
+          !next.direct_merges ||
+          record?.request_id !== request_id ||
+          !['base_behind', 'conflict', 'refused'].includes(record.state)
+        ) {
+          return false;
+        }
+        delete next.direct_merges[bead_id];
+        return true;
+      });
+    },
+
+    /**
+     * Save the call before contacting GitHub. Only its original owner can settle it.
+     *
+     * @param {string} workspace
+     * @param {MergeAuthority} authority
+     * @param {DirectMergeRecord['state']} state
+     * @param {string|null} [merge_sha]
+     */
+    recordDirectMerge(workspace, authority, state, merge_sha = null) {
+      return applyUnconditional(workspace, (next) => {
+        const pin = authority.direct;
+        if (!pin) {
+          return false;
+        }
+        const id = pin.bead_id;
+        const entry = next.merge_queue.find((item) => item.bead_id === id);
+        const intent = next.completion_intents[id];
+        const prior = next.direct_merges?.[id];
+        if (
+          !entry ||
+          !isDeepStrictEqual(entry.authority, authority) ||
+          entry.resolution ||
+          next.verify_repairs[pin.pr_url]?.reservation ||
+          hasActiveDiscardOperation(next, id) ||
+          isMergeShelved(next, id) ||
+          (intent &&
+            (intent.subject.pr_url !== pin.pr_url ||
+              intent.subject.head_sha !== pin.head_sha ||
+              intent.phase !== 'merging')) ||
+          (prior &&
+            (prior.request_id !== authority.id ||
+              prior.state !== 'calling' ||
+              state === 'calling'))
+        ) {
+          return false;
+        }
+        next.direct_merges ??= {};
+        next.direct_merges[id] = {
+          ...pin,
+          state,
+          request_id: authority.id,
+          merge_sha
+        };
+        if (intent && state !== 'refused') {
+          intent.merge_head_sha = pin.head_sha;
+        }
+        if (
+          state === 'base_behind' ||
+          state === 'conflict' ||
+          state === 'refused'
+        ) {
+          next.merge_queue = next.merge_queue.filter(
+            (item) => item.bead_id !== id
+          );
+          if (intent) {
+            intent.phase = 'paused';
+            intent.active_op = null;
+          }
+        }
+        return true;
+      });
+    },
+
+    /**
+     * An observed MERGED PR settles the `calling` record for the same pinned
+     * PR and base, whichever path saw the merge first; the call pinned the head.
+     *
+     * @param {string} workspace
+     * @param {{bead_id:string,pr_url:string,target_base:string,merge_sha:string}} observed
+     */
+    settleObservedDirectMerge(workspace, observed) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.direct_merges?.[observed.bead_id];
+        if (
+          !record ||
+          record.state !== 'calling' ||
+          !isSha(observed.merge_sha) ||
+          record.pr_url !== observed.pr_url ||
+          record.target_base !== observed.target_base
+        ) {
+          return false;
+        }
+        record.state = 'merged';
+        record.merge_sha = observed.merge_sha.toLowerCase();
         return true;
       });
     },
@@ -17856,43 +18107,16 @@ export function createQueueStore(options = {}) {
         if (!op) {
           return false;
         }
-        const prior = op.pr_skips?.[id];
-        if (
-          prior &&
-          !(
-            pin.stage === 'pre_merge' &&
-            prior.merge_rejected === true &&
-            isDeepStrictEqual(prior, {
-              ...pin,
-              at: prior.at,
-              merge_rejected: true
-            })
-          )
-        ) {
+        if (!isDeepStrictEqual(cleanupSkip(next, id, repo), pin)) {
           return false;
         }
-        if (pin.stage === 'pre_merge') {
-          const authority = next.merge_queue.find(
-            (entry) => entry.bead_id === id
-          )?.authority;
-          if (
-            authority?.source !== 'manual' ||
-            !isDeepStrictEqual(authority.skip_failure, pin)
-          ) {
-            return false;
-          }
-        } else {
-          if (!isDeepStrictEqual(cleanupSkip(next, id, repo), pin)) {
-            return false;
-          }
-          const row = next.pr_wait.find((entry) => entry.bead_id === id);
-          if (!row) {
-            return false;
-          }
-          delete next.cleanup_failed[id];
-          if (pin.stage === 'deploy') {
-            row.cleanup_cursor = 'post_merge_jobs';
-          }
+        const row = next.pr_wait.find((entry) => entry.bead_id === id);
+        if (!row) {
+          return false;
+        }
+        delete next.cleanup_failed[id];
+        if (pin.stage === 'deploy') {
+          row.cleanup_cursor = 'post_merge_jobs';
         }
         op.pr_skips = { ...op.pr_skips, [id]: { ...pin, at: now() } };
         return true;
@@ -18612,7 +18836,7 @@ export function createQueueStore(options = {}) {
      * lock is a convenience above this; the server no-op is the canonical rule.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, entries: Array<{ bead_id: string, head_sha?: string|null, target_base?: string|null, external?: boolean, via?: 'lane', clicked_at?: number, skip_failure?:import('./pr-failure-skip.js').FailureSkip }>, review_session?: { attempt_id: string, session_source?: string|null }|null }} input
+     * @param {{ expected_revision: number, entries: Array<{ bead_id: string, head_sha?: string|null, target_base?: string|null, external?: boolean, via?: 'lane', clicked_at?: number }>, review_session?: { attempt_id: string, session_source?: string|null }|null }} input
      * @returns {QueueOpResult & { review_session_registered?: boolean }}
      */
     enqueueMergeManual(workspace, input) {
@@ -18809,35 +19033,12 @@ export function createQueueStore(options = {}) {
           if (!head_sha || !target_base) {
             continue;
           }
-          const skip_failure = entry.skip_failure;
-          const completion = next.completion_intents[bead_id];
           if (
-            skip_failure &&
-            completion &&
-            (completion.active_op ||
-              completion.subject.bead_id !== bead_id ||
-              completion.subject.pr_url !== skip_failure.pr_url ||
-              completion.subject.merged_sha ||
-              completion.subject.head_sha !== skip_failure.head_sha ||
-              completion.subject.base_sha !== skip_failure.base_sha ||
-              (completion.hold?.operation_id &&
-                completion.hold.operation_id !== skip_failure.operation_id))
+            next.merge_queue.some(
+              (item) => item.bead_id === bead_id && item.authority?.direct
+            )
           ) {
-            reason = 'skip_failure_stale';
-            continue;
-          }
-          if (
-            skip_failure &&
-            (skip_failure.stage !== 'pre_merge' ||
-              skip_failure.bead_id !== bead_id ||
-              skip_failure.head_sha !== head_sha ||
-              skip_failure.target_base !== target_base ||
-              open_entries.length !== 1 ||
-              entry.via ||
-              review_session ||
-              next.merge_queue.some((item) => item.bead_id === bead_id))
-          ) {
-            reason = 'skip_failure_stale';
+            reason = 'direct_merge_pending';
             continue;
           }
           const via = entry.via === 'lane' ? entry.via : null;
@@ -18859,7 +19060,10 @@ export function createQueueStore(options = {}) {
             continue;
           }
           const intent = next.completion_intents[bead_id];
-          if (skip_failure && intent?.phase === 'paused') {
+          if (
+            intent?.phase === 'paused' &&
+            next.direct_merges?.[bead_id]?.head_sha === head_sha
+          ) {
             intent.phase = 'gating';
           }
           if (
@@ -18956,7 +19160,6 @@ export function createQueueStore(options = {}) {
             authority: {
               id: authority_id,
               source: 'manual',
-              ...(skip_failure ? { skip_failure } : {}),
               granted_at: now(),
               requested_head_sha: head_sha,
               target_base,
@@ -19041,6 +19244,16 @@ export function createQueueStore(options = {}) {
         const entry = next.merge_queue.find(
           (item) => item.bead_id === attempt.bead_id
         );
+        if (
+          entry?.authority?.direct &&
+          entry.authority.id !== attempt.authority_id
+        ) {
+          attempt.control = null;
+          attempt.finished_at = now();
+          attempt.status = input.outcome === 'current' ? 'done' : 'failed';
+          attempt.cause = input.cause || null;
+          return true;
+        }
         if (
           !entry ||
           !entry.authority ||
@@ -19186,7 +19399,7 @@ export function createQueueStore(options = {}) {
           reason = 'claim_input_stale';
           return false;
         }
-        if (!entry.authority) {
+        if (!entry.authority || entry.authority.direct) {
           reason = 'authority_missing';
           return false;
         }
@@ -21502,6 +21715,16 @@ export function createQueueStore(options = {}) {
         }
         const at = now();
         for (const entry of removed) {
+          if (entry.authority?.direct) {
+            if (next.direct_merges?.[entry.bead_id]?.state === 'calling') {
+              return false;
+            }
+            const intent = next.completion_intents[entry.bead_id];
+            if (intent?.phase === 'merging') {
+              intent.phase = 'paused';
+              intent.active_op = null;
+            }
+          }
           const review_hold =
             entry.hold && REVIEW_HOLD_REASONS.has(entry.hold.reason)
               ? entry.hold
@@ -21600,6 +21823,19 @@ export function createQueueStore(options = {}) {
         }
         if (isMergeShelved(next, bead_id)) {
           return false;
+        }
+        if (next.direct_merges?.[bead_id]?.state === 'calling') {
+          return false;
+        }
+        const intent = next.completion_intents[bead_id];
+        if (
+          intent?.phase === 'merging' &&
+          next.merge_queue.some(
+            (entry) => entry.bead_id === bead_id && entry.authority?.direct
+          )
+        ) {
+          intent.phase = 'paused';
+          intent.active_op = null;
         }
         next.merge_shelved[bead_id] = { at: now() };
         next.merge_queue = next.merge_queue.filter(
