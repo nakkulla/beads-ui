@@ -7406,6 +7406,42 @@ summary.repo-ops-log-viewer__attempt-head {
    조작이 아니라 배경 사실이므로 데크 위 오른쪽 끝에 한 줄로만 서고, 타일은
    236px 고정폭 strip으로 가로 스크롤한다 — 레포 수가 늘어도 타일 하나의 독해
    폭은 변하지 않아야 한다. 공통 모델과 저장소별 차이는 전체 설정에서 본다. */
+.mon2-ops {
+  min-width: 0;
+  font-size: var(--fs-caption);
+  overflow-wrap: anywhere;
+}
+
+.mon2-ops > summary::before {
+  content: '▸';
+}
+
+.mon2-ops[open] > summary::before {
+  content: '▾';
+}
+
+.mon2-ops__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-8);
+  padding-block: var(--sp-8);
+  border-bottom: 1px solid var(--border-chip);
+}
+
+.mon2-ops__row > strong {
+  flex: 1 1 10em;
+}
+
+.mon2-ops__row [data-lane] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  flex: 4 1 32em;
+  min-width: 0;
+  gap: var(--sp-4) var(--sp-8);
+}
+
 .mon2-deck:empty {
   display: none;
 }

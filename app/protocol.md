@@ -254,6 +254,11 @@ or temporarily unreadable config is `null`. `auto_advance_pause_reason` is
 restoration. Other rows carry `null`. Older servers may omit the field. Clients
 show the restart notice only for `'restart'` while `auto_advance` is OFF.
 
+Idle rows without a detailed entry can include
+`idle_repo_ops: { repo_ops, repo_ops_opt_out }` from the same decorated queue as
+`revision`. Missing controls mean unknown. Manual requests and operations keep
+the detailed entry alive.
+
 A `workspaces[]` entry exists only for a repository that still has something to
 show: a non-empty `queue`, `pr_wait`, `done`, `runnable`, `session_active`,
 `external_waits` or `repo_operations`, a non-empty `cleanup_failed` record, a

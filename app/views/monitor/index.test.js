@@ -2,6 +2,7 @@ import { render } from 'lit-html';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { formatTimestampLocal } from '../../utils/relative-time.js';
 import { providerProbeRefusalText } from '../worker/lanes.js';
+import { createRepoOpsSettings } from '../worker/repo-ops-settings.js';
 import { createMonitorView, parseCandidateSort } from './index.js';
 
 // A pass-through spy: the idle-render tests count how often the view hands its
@@ -333,6 +334,255 @@ function state(patch = {}) {
   };
 }
 
+test('keeps the most recent completed verification beside live work', () => {
+  const op = {
+    repo_id: 'A',
+    kind: 'verify',
+    state: 'failed',
+    finished_at: 400,
+    target_sha: 'abcd12345678'
+  };
+  const queue = workspace({
+    workspace_info: {
+      repo_ops: { status: 'resolved', repo_id: 'A', verify: {} }
+    },
+    repo_ops_opt_out: { verify: false, deploy: true },
+    repo_operations: [
+      { ...op, state: 'running', operation_id: 'active' },
+      op,
+      { ...op, finished_at: 200, state: 'succeeded', target_sha: 'older' }
+    ]
+  });
+
+  const { mount, view } = setup({
+    workspaces: [queue],
+    workspaces_state: [state()]
+  });
+
+  view.load();
+
+  const board = el(mount, '.mon2-ops');
+  expect(board.textContent).toMatch(/실행 중 1건.*실패.*abcd1234/s);
+  expect(board.textContent).not.toContain('older');
+  expect(board.querySelector('[data-lane="deploy"] button')).toBeNull();
+});
+
+test('targets the idle repository and retries its opt-out conflict once', async () => {
+  const repo_ops = { status: 'resolved', repo_id: 'B', verify: {} };
+  const repo_ops_opt_out = { verify: true, deploy: false };
+  const idle = state({
+    root_dir: WS_B,
+    name: 'repo-b',
+    revision: 7,
+    idle_repo_ops: { repo_ops, repo_ops_opt_out }
+  });
+  const { mount, view, sent } = setup({
+    workspaces: [],
+    workspaces_state: [state(), idle],
+    transport: async () => ({
+      conflict: true,
+      queue: workspace({
+        root_dir: WS_B,
+        revision: 8,
+        workspace_info: { repo_ops },
+        repo_ops_opt_out
+      })
+    })
+  });
+  view.load();
+
+  el(mount, '.mon2-ops input').click();
+  await flushMicrotasks();
+
+  expect(
+    sent
+      .filter((call) => call.type === 'worker-repo-ops-opt-out-toggle')
+      .map((call) => call.payload)
+  ).toEqual(
+    [7, 8].map((expected_revision) => ({
+      root_dir: WS_B,
+      kind: 'verify',
+      opted_out: false,
+      expected_revision
+    }))
+  );
+});
+
+test('shares a pending verification with the settings panel', async () => {
+  const queue = workspace({
+    workspace_info: {
+      repo_ops: {
+        status: 'resolved',
+        repo_id: 'shared',
+        verify: { script: 'verify' }
+      }
+    },
+    repo_ops_opt_out: { verify: false, deploy: false }
+  });
+  const transport = vi.fn(async () => ({ ok: true, operation_id: 'one' }));
+  const { mount, view } = setup({
+    workspaces: [queue],
+    workspaces_state: [state()],
+    transport
+  });
+  const panel = document.createElement('div');
+  const settings = createRepoOpsSettings({
+    queueStore: { get: () => queue, set: vi.fn() },
+    transport
+  });
+  view.load();
+  render(settings.template(), panel);
+
+  el(mount, '[data-seam="repo-ops-verify-run"]').click();
+  el(panel, '[data-seam="repo-ops-verify-run"]').click();
+  await flushMicrotasks();
+
+  expect(transport).toHaveBeenCalledTimes(1);
+});
+
+test('names the automatic switch by workspace and operation for keyboard users', () => {
+  const queue = workspace({
+    workspace_info: {
+      repo_ops: { status: 'resolved', repo_id: 'A', deploy: {} }
+    },
+    repo_ops_opt_out: { verify: true, deploy: false }
+  });
+  const { view, mount } = setup({
+    workspaces: [queue],
+    workspaces_state: [state()]
+  });
+
+  view.load();
+
+  expect(el(mount, '.mon2-ops input').getAttribute('aria-label')).toBe(
+    'repo-a 배포 자동 실행'
+  );
+});
+
+test.each(['pending', 'error', 'absent', 'missing', 'retained'])(
+  'withholds operation controls for %s data',
+  (status) => {
+    const queue = workspace({
+      workspace_info: {
+        repo_ops: {
+          status: status === 'retained' ? 'resolved' : status,
+          repo_id: 'A',
+          verify: status === 'absent' ? null : {}
+        }
+      },
+      repo_ops_opt_out: { verify: true, deploy: false }
+    });
+    const { view, mount } = setup({
+      workspaces: status === 'missing' ? [] : [queue],
+      workspaces_state: [state()],
+      retained: status === 'retained'
+    });
+
+    view.load();
+
+    const board = el(mount, '.mon2-ops');
+    expect(board.textContent).toContain(
+      status === 'absent' ? '선언 없음' : '미확인'
+    );
+    expect(board.querySelector('button,input')).toBeNull();
+  }
+);
+
+test('shows one linked deployment and orders results without an end time', () => {
+  const op = { kind: 'deploy', repo_id: 'A', source: 'manual' };
+  const queue = workspace({
+    workspace_info: {
+      repo_ops: { status: 'resolved', repo_id: 'A', deploy: {} }
+    },
+    repo_ops_opt_out: { verify: true, deploy: false },
+    manual_deploy_requests: [
+      {
+        repo_id: 'A',
+        operation_id: 'request',
+        execution_id: 'running',
+        state: 'queued',
+        wait: { position: 1 }
+      }
+    ],
+    repo_operations: [
+      { ...op, state: 'running', operation_id: 'running' },
+      { ...op, state: 'failed', finished_at: 20 },
+      { ...op, state: 'cancelled', requested_at: 30, target_sha: 'latest' }
+    ]
+  });
+  const { view, mount } = setup({
+    workspaces: [queue],
+    workspaces_state: [state()]
+  });
+
+  view.load();
+
+  expect(el(mount, '.mon2-ops [data-lane="deploy"]').textContent).toMatch(
+    /실행 중 1건 · 대기 0건 · 보류 0건.*취소.*latest/s
+  );
+});
+
+test('reuses the deployment placement and request after a lost reply across views', async () => {
+  const queue = workspace({
+    workspace_info: {
+      repo_ops: {
+        status: 'resolved',
+        repo_id: 'retry-A',
+        deploy: { script: 'deploy' }
+      }
+    },
+    repo_ops_opt_out: { verify: false, deploy: true }
+  });
+  const { view, mount, sent } = setup({
+    workspaces: [queue],
+    workspaces_state: [state()]
+  });
+  view.load();
+  const action = (/** @type {string} */ key) =>
+    el(mount, '[data-seam="repo-ops-deploy-' + key + '"]');
+  action('run').click();
+  action('cancel').click();
+  expect(sent).toEqual([]);
+
+  action('run').click();
+  const select = /** @type {HTMLSelectElement} */ (action('placement'));
+  select.value = 'normal';
+  select.dispatchEvent(new Event('change'));
+  action('confirm').click();
+  await flushMicrotasks();
+  const panel = document.createElement('div');
+  const transport = vi.fn(async () => ({ ok: true, operation_id: 'done' }));
+  const settings = createRepoOpsSettings({
+    queueStore: { get: () => queue, set: vi.fn() },
+    transport
+  });
+  const storage = vi.spyOn(Storage.prototype, 'getItem').mockReturnValue(null);
+  try {
+    render(settings.template(), panel);
+  } finally {
+    storage.mockRestore();
+  }
+  el(panel, '[data-seam="repo-ops-deploy-retry"]').click();
+  await flushMicrotasks();
+
+  expect(sent).toEqual([
+    {
+      type: 'worker-repo-operation-deploy-run',
+      payload: {
+        repo_id: 'retry-A',
+        root_dir: WS_A,
+        request_id: expect.any(String),
+        placement: 'normal'
+      }
+    }
+  ]);
+  expect(transport).toHaveBeenCalledWith(sent[0].type, {
+    repo_id: 'retry-A',
+    request_id: sent[0].payload.request_id,
+    placement: 'normal'
+  });
+});
+
 test('demotes a prerequisite wait to its queue row and keeps the summary', () => {
   const reason = {
     kind: 'prerequisite',
@@ -398,12 +648,13 @@ async function reviewTransport(type, payload) {
 }
 
 /**
- * @param {{ workspaces?: any[], workspaces_state?: any[], cross_lanes?: { revision: number, lanes: Array<Record<string, any>> }|null, now?: () => number, current?: string, switchWorkspace?: (root: string) => Promise<unknown>, transport?: (type: string, payload?: any) => Promise<any>, confirm?: (message: string) => boolean, openDoc?: (doc: any, root_dir?: string) => void, execPresetStore?: any }} [input]
+ * @param {{ retained?: boolean, workspaces?: any[], workspaces_state?: any[], cross_lanes?: { revision: number, lanes: Array<Record<string, any>> }|null, now?: () => number, current?: string, switchWorkspace?: (root: string) => Promise<unknown>, transport?: (type: string, payload?: any) => Promise<any>, confirm?: (message: string) => boolean, openDoc?: (doc: any, root_dir?: string) => void, execPresetStore?: any }} [input]
  */
 function setup(input = {}) {
   document.body.innerHTML = '<div id="m"></div>';
   const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
   const pipelineStore = {
+    retained: () => input.retained || null,
     get() {
       return input.workspaces || null;
     },
