@@ -39,6 +39,11 @@ beads-ui 기준 `9c8637268d383b302496e18a237c45ed607a2eb9`. dotfiles 기준 `39d
 - 가드는 개설 표식과 그 뒤의 사용자 입력을 확인한다. 중계기는 세션 ID로 기존 스레드를 찾아 보관 상태를 풀 수 있다 — dotfiles/src/shared/hooks/worker_placement.py:824, dotfiles/src/claude/scripts/discord-bridge/bridge.py:1894
 - 서버는 세션 ID로 Discord 주소를 찾아 검증한다. 상세의 현재 대화는 이슈 ID로 거르며 종료 이력은 별도 조회한다 — server/ws/worker-handlers.js:3656, server/ws/worker-handlers.js:3678, app/views/detail-panel/index.js:2533, app/views/detail-panel/index.js:744, app/protocol.md:591
 - 직접 반영 배포 대기 결정에는 이전의 행별 개설·원본 선택·종료 조항이 승계돼 있다 — docs/adr/UI-teg1-2-quickfix-deploy-wait.md:23, docs/adr/history/UI-mpuol-session-pr-intent-and-verify-repair.md:2097, docs/adr/history/UI-mpuol-session-pr-intent-and-verify-repair.md:2100, docs/adr/history/UI-mpuol-session-pr-intent-and-verify-repair.md:2156
+- UI-qihr가 같은 ADR을 먼저 대체한다. 구현 중인 판본에서 인계는 UI-qihr, 나머지 승계 조항은 UI-qihr-2에 있고 두 인용도 옮겨졌다 — docs/superpowers/specs/2026-12-17-closed-session-worker-handoff-button-design.md:167, `git show 3af4248715928f0415bb6154c81803072552d600:docs/adr/UI-qihr-2-quickfix-deploy-wait.md`, `git show 3af4248715928f0415bb6154c81803072552d600:AGENTS.md`
+
+## 선행 의존
+
+UI-45ce는 UI-qihr가 반영된 뒤 구현한다. `bd dep list UI-45ce --json`의 `blocks` 선행은 UI-qihr다. UI-qihr의 닫힌 직접 세션 인계·`session_exited` 재개 선택지와 사람 클릭 조건은 그대로 둔다. 그 작업이 남기는 UI-qihr-2에서 검증·배포 실패 대화 조항만 바꾼다. 반영된 기준 브랜치에서 승계 문서의 번호가 달라졌으면 기존 설계 최신성 검토 절차로 실제 유효한 번호와 인용을 맞춘다.
 
 ## 대화가 열리는 범위
 
@@ -106,7 +111,7 @@ beads-ui 기준 `9c8637268d383b302496e18a237c45ed607a2eb9`. dotfiles 기준 `39d
 
 보존 검사로 기존 충돌 재개, PR 무인 수리와 한도, 자동 설정 꺼짐과 수동 이어가기, 조건 대기·결과 미확인, 사용자 취소·생략, 수정 대기·자동 진행, 단일 배치와 결과 기록 신구 형식, 독립된 일반 문의·정리 중단을 확인한다. 저장소 표준 설치 후 변경 파일 형식, `npm run tsc`, `npm run lint`, `npm test -- --reporter=dot` 및 `npm run build`와 카드 동일성·폭 검사를 통과해야 한다.
 
-기존 직접 반영 대기와 정리 재개 결정은 후속 ADR에 따로 보존한다. `AGENTS.md`의 카드 문법·배포 선언 인용과 유효한 ADR의 연결을 갱신한 뒤 `adr-index.py --check`와 `adr-cite-check.py`로 확인한다.
+UI-qihr-2의 직접 반영 배포 대기와 정리 재개 결정은 후속 ADR에 따로 보존한다. UI-qihr의 인계 규칙이 유지되고 `AGENTS.md`의 카드 문법·배포 선언 두 인용과 유효한 ADR의 연결이 후속 문서를 가리키는지 확인한다. `check-adr-candidates.py`, `adr-index.py --check`와 `adr-cite-check.py`를 통과해야 한다.
 
 ## 착지 뒤 확인
 
@@ -121,4 +126,4 @@ beads-ui 기준 `9c8637268d383b302496e18a237c45ed607a2eb9`. dotfiles 기준 `39d
 - 전제: ADR UI-wi8a — 진행 표시와 실행 성공을 구별한다.
 - 전제: ADR UI-ttvg-2 — 생략은 대상이 확인된 한 건에만 적용한다.
 - 전제: ADR dotfiles/dotfiles-g9xs — 서버가 개설한 해당 실패 행의 증빙으로만 자동 수정 이슈를 배치한다.
-- 검증·배포 대화를 저장소와 종류별로 공유하고 실행 권한은 개설별 한 대상에 둔다. 개별 창을 열면 같은 원인을 반복 진단하고, 대화 전체에 답을 적용하면 무관한 변경을 실행할 수 있다. 같은 세션에서 대상을 바꿀 때 실행 창을 다시 열 수 있는 비용을 감수한다. 같은 Discord 링크가 서로 다른 작업의 실행 권한을 주지 않는 이유는 개설·복구, 결과 판독, 배치 검증, 이슈별 이력을 함께 봐야 알 수 있고 되돌릴 때도 이들이 함께 바뀐다. 한 모듈에 근거를 담기 어렵다. UI-teg1-2가 승계한 검증·배포 실패의 행별 기동·원본 선택·정산 단위만 대체하고 직접 반영 배포 대기·포함 확인·정리 재개와 나머지 승계 조항을 보존한다. `summary`: "검증·배포 해소 대화는 저장소와 종류별로 공유하고 각 개설의 결과와 실행 권한은 해당 실패 한 건에만 적용한다" → ADR, supersede UI-teg1-2
+- 검증·배포 대화를 저장소와 종류별로 공유하고 실행 권한은 개설별 한 대상에 둔다. 개별 창을 열면 같은 원인을 반복 진단하고, 대화 전체에 답을 적용하면 무관한 변경을 실행할 수 있다. 같은 세션에서 대상을 바꿀 때 실행 창을 다시 열 수 있는 비용을 감수한다. 같은 Discord 링크가 서로 다른 작업의 실행 권한을 주지 않는 이유는 개설·복구, 결과 판독, 배치 검증, 이슈별 이력을 함께 봐야 알 수 있고 되돌릴 때도 이들이 함께 바뀐다. 한 모듈에 근거를 담기 어렵다. UI-qihr-2가 승계한 검증·배포 실패의 행별 기동·원본 선택·정산 단위만 대체하고 직접 반영 배포 대기·포함 확인·정리 재개와 나머지 승계 조항을 보존한다. `summary`: "검증·배포 해소 대화는 저장소와 종류별로 공유하고 각 개설의 결과와 실행 권한은 해당 실패 한 건에만 적용한다" → ADR, supersede UI-qihr-2
