@@ -73,6 +73,7 @@ export const SETTING_LABELS = {
   impl_model: '모델',
   impl_effort: 'effort',
   impl_speed: '속도',
+  orchestration_runtime: '총괄 런타임',
   orchestration_model: '오케스트레이션 모델',
   orchestration_effort: '오케스트레이션 effort',
   orchestration_speed: '오케스트레이션 속도'

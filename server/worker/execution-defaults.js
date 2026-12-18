@@ -196,7 +196,7 @@ function gitBlobSha(bytes) {
  * @param {string} digest
  * @returns {boolean}
  */
-function provenanceMatches(provenance, bytes, digest) {
+export function provenanceMatches(provenance, bytes, digest) {
   return (
     isRecord(provenance) &&
     typeof provenance.source_repo === 'string' &&

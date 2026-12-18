@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import {
@@ -82,6 +82,101 @@ function fixture(context) {
   const coordinator = createExecPresetCoordinator({ queueStore, presetStore });
   return { dir, queueStore, presetStore, coordinator };
 }
+
+test('keeps only verified classifications for selection and discards stale work', () => {
+  const classification = {
+    work: ['fixed_change'],
+    deliverable: 'change',
+    verification: 'specified_checks',
+    risks: ['security'],
+    title: 'private'
+  };
+  const current = { ...RECORD, classification };
+  const issue = {
+    ...ISSUE,
+    metadata: {
+      ...ISSUE.metadata,
+      issue_difficulty: { schema_version: 1, current, history: [] }
+    }
+  };
+
+  const input = difficultyBead(issue).difficulty_input;
+  const stale = difficultyBead(issue, 'stale').difficulty_input;
+
+  expect(input.classification).toEqual({
+    work: ['fixed_change'],
+    deliverable: 'change',
+    verification: 'specified_checks',
+    risks: ['security']
+  });
+  expect(stale.classification).toBeUndefined();
+  expect(JSON.stringify(input)).not.toContain('private');
+});
+
+test('ignores late preparation after a new work revision and reads the last result across restart', async (context) => {
+  const { queueStore, presetStore, dir } = fixture(context);
+  const workspace = 'race';
+  /** @type {()=>void} */
+  let release = () => {};
+  const promise = new Promise((resolve) => {
+    release = () => resolve(null);
+  });
+  /** @type {any[]} */
+  const inputs = [];
+  const invokeAssignment = async (
+    /** @type {string} */ action,
+    /** @type {any} */ input
+  ) => {
+    inputs.push(input);
+    if (input.revision === SHA) {
+      await promise;
+    }
+    return {
+      ...input,
+      status: 'ready',
+      selection: {
+        runtime: 'claude',
+        model: 'opus',
+        model_id: 'opus',
+        effort: input.revision === SHA ? 'high' : 'medium'
+      }
+    };
+  };
+  const make = () =>
+    createExecPresetCoordinator({ queueStore, presetStore, invokeAssignment });
+  const first = make();
+  const bead = {
+    ...difficultyBead(ISSUE),
+    model: 'auto',
+    effort: 'auto',
+    orchestration_runtime: 'claude'
+  };
+  const next = {
+    ...bead,
+    difficulty_input: { ...bead.difficulty_input, revision: 'revision2' }
+  };
+  const private_workspace = workspace;
+  context.onTestFinished(() => vi.unstubAllEnvs());
+  vi.stubEnv('XDG_STATE_HOME', dir);
+  const task = first.prepareController(private_workspace, bead, 'select');
+  const duplicate = first.prepareController(private_workspace, bead, 'select');
+
+  await first.prepareController(private_workspace, next, 'select');
+  release();
+  await Promise.all([task, duplicate]);
+  const restored = make().resolveForDispatch(private_workspace, next);
+
+  expect(restored).toMatchObject({
+    exec: { orchestration_model: 'opus', orchestration_effort: 'medium' }
+  });
+  expect(inputs).toHaveLength(2);
+  expect(inputs[1].intake_id).toBe(inputs[0].intake_id);
+  expect(inputs[1].settings_revision).toBeGreaterThan(
+    inputs[0].settings_revision
+  );
+  expect(JSON.stringify(restored)).not.toContain(inputs[0].intake_id);
+  expect(JSON.stringify(inputs)).not.toContain(ISSUE.title);
+});
 
 test('rejects inconsistent totals, thresholds, floors and malformed external values without throwing', () => {
   const pending = {

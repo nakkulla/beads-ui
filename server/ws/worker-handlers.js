@@ -7253,6 +7253,18 @@ function replyMutation(
       })
     )
   );
+  if (
+    result.ok &&
+    [
+      'worker-queue-place',
+      'worker-queue-start-now',
+      'worker-queue-set-orchestration-defaults'
+    ].includes(req.type)
+  ) {
+    void import('./difficulty-handlers.js')
+      .then(({ prepareAssignments }) => prepareAssignments(workspace_key))
+      .catch(() => {});
+  }
   if (result.ok && notify) {
     fanout(workspace_key, /** @type {any} */ (result.queue));
   }
@@ -7501,6 +7513,11 @@ export async function handleWorkerQueuePlacePlan(ws, req) {
     lane: p.lane,
     expected_revision: revisionOf(p)
   });
+  if (outcome.applied) {
+    void import('./difficulty-handlers.js')
+      .then(({ prepareAssignments }) => prepareAssignments(key))
+      .catch(() => {});
+  }
   ws.send(
     JSON.stringify(
       makeOk(req, {
@@ -7582,6 +7599,11 @@ export async function handleWorkerQueuePlaceBundle(ws, req) {
         }),
     expected_revision: revisionOf(p)
   });
+  if (outcome.applied) {
+    void import('./difficulty-handlers.js')
+      .then(({ prepareAssignments }) => prepareAssignments(key))
+      .catch(() => {});
+  }
   ws.send(
     JSON.stringify(
       makeOk(req, {
@@ -8838,6 +8860,25 @@ export function handleWorkerQueueSetOrchestrationDefaults(ws, req) {
       value === '' ? null : value
     ])
   );
+  if (
+    p.assignment_version !== 1 &&
+    Object.keys(values).some(
+      (name) =>
+        (name.endsWith('orchestration_runtime') || queue[name] === 'auto') &&
+        queue[name] !== values[name]
+    )
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'revision_conflict',
+          '새 설정이 있습니다. 새로고침 후 다시 저장하세요.'
+        )
+      )
+    );
+    return;
+  }
   const next_queue = { ...queue, ...values };
   // One write may carry general and quick_fix orchestration keys together, so
   // each profile's record is judged on its own key set and only the falsified

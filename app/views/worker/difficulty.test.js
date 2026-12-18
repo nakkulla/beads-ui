@@ -1,7 +1,6 @@
 import { render } from 'lit-html';
 import { expect, test } from 'vitest';
 import { previewSend } from '../../next/transport.js';
-import { policyForm } from '../settings-dialog/difficulty.js';
 import {
   assignmentChip,
   matchesDifficulty,
@@ -94,28 +93,91 @@ test('limits every bulk mode to sendable unrated pairs while allowing individual
   expect(matchesDifficulty(manual, filter)).toBe(false);
 });
 
-test('shows mixed repository choices and sends only the changed fallback grade', () => {
+test('separates unresolved, planned and launched controllers', () => {
   const host = document.createElement('div');
-  const options = [
-    { policy: { mode: 'effort', fallback: 'simple' } },
-    { policy: { mode: 'fixed', fallback: 'expert' } }
-  ];
-  /** @type {Record<string,string>} */
-  const patch = {};
+  const label = (/** @type {string} */ lane, /** @type {any} */ controller) => {
+    render(
+      assignmentChip({
+        ...ITEM,
+        lane,
+        difficulty: { ...ITEM.difficulty, controller }
+      }),
+      host
+    );
+    return host.textContent?.trim();
+  };
+  const ready = {
+    status: 'ready',
+    selection: { model: 'astra', effort: 'high' }
+  };
 
-  render(
-    policyForm(options, patch, () => {}),
-    host
+  expect(label('queue', { status: 'pending' })).toBe('총괄 배정 중');
+  expect(label('runnable', ready)).toBe('총괄 Astra · high 예정');
+  expect(label('running', ready)).toBe('총괄 Astra · high 요청');
+  expect(label('done', ready)).toBe('총괄 Astra · high 요청');
+});
+
+test('opens the recorded reasons independently of current settings and restores focus', async (context) => {
+  const button = document.createElement('button');
+  document.body.append(button);
+  button.focus();
+  const recorded = {
+    ...ITEM.difficulty,
+    values: {},
+    controller: {
+      axes: { runtime: 'codex', model: 'auto', effort: 'auto' },
+      status: 'ready',
+      selection: {
+        runtime: 'codex',
+        model: 'astra',
+        tier: 'expert',
+        table_version: 1,
+        effort_range: { min: 'low', max: 'xhigh' },
+        effort: 'high',
+        assessment: {
+          effort: {
+            source: 'supported_range',
+            proposed: 'xhigh',
+            reason: ['nearest_supported_effort']
+          },
+          model: { source: 'controller', reason: ['model_uncalibrated'] }
+        }
+      }
+    }
+  };
+  context.onTestFinished(() => {
+    button.remove();
+    document.querySelector('.difficulty-dialog')?.remove();
+  });
+
+  openDifficulty(
+    async () => ({
+      groups: [
+        {
+          rows: [
+            {
+              ...ITEM,
+              difficulty: {
+                ...ITEM.difficulty,
+                values: { orchestration_model: 'opus' }
+              }
+            }
+          ]
+        }
+      ]
+    }),
+    { id: ITEM.id, root_dir: ITEM.root_dir },
+    {},
+    recorded
   );
-  const select = host.querySelector('select[name="fallback"]');
-  if (!(select instanceof HTMLSelectElement)) {
-    throw Error('fallback');
-  }
-  expect(select.selectedOptions[0].textContent).toContain('혼합');
-  select.value = 'complex';
-  select.dispatchEvent(new Event('change'));
+  await Promise.resolve();
+  const dialog = document.querySelector('.difficulty-dialog');
 
-  expect(patch).toEqual({ fallback: 'complex' });
+  expect(dialog?.textContent).toContain('검증 전 · 기존 기준 적용');
+  expect(dialog?.textContent).toContain('지원 범위 보정');
+  expect(dialog?.textContent).not.toContain('opus');
+  dialog?.dispatchEvent(new Event('close'));
+  expect(document.activeElement).toBe(button);
 });
 
 test('submits only the visible unrated selection with its monitor scope after confirmation', async (context) => {

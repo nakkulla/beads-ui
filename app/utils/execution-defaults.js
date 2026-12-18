@@ -24,9 +24,11 @@ export const EXECUTION_SETTING_KEYS = [
   'quick_fix_impl_review_model',
   'quick_fix_impl_review_effort',
   'quick_fix_impl_review_speed',
+  'orchestration_runtime',
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed',
+  'quick_fix_orchestration_runtime',
   'quick_fix_orchestration_model',
   'quick_fix_orchestration_effort',
   'quick_fix_orchestration_speed'
@@ -53,12 +55,14 @@ export const IMPL_RUNTIME_OPTION_LABELS = Object.freeze({
 });
 
 const GENERAL_ORCHESTRATION_KEYS = [
+  'orchestration_runtime',
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed'
 ];
 
 const QUICK_FIX_ORCHESTRATION_KEYS = [
+  'quick_fix_orchestration_runtime',
   'quick_fix_orchestration_model',
   'quick_fix_orchestration_effort',
   'quick_fix_orchestration_speed'
@@ -79,6 +83,7 @@ const QUICK_FIX_RESOLUTION_KEYS = {
   quick_fix_impl_review_model: 'impl_review_model',
   quick_fix_impl_review_effort: 'impl_review_effort',
   quick_fix_impl_review_speed: 'impl_review_speed',
+  quick_fix_orchestration_runtime: 'orchestration_runtime',
   quick_fix_orchestration_model: 'orchestration_model',
   quick_fix_orchestration_effort: 'orchestration_effort',
   quick_fix_orchestration_speed: 'orchestration_speed'
@@ -659,9 +664,11 @@ export function resolveExecutionSettings(input) {
       const upper_runtime =
         stored_upper_runtime === 'auto' ? null : stored_upper_runtime;
       quick_fix_model_accepted =
-        quick_fix_model !== null &&
-        quick_fix_derived.runtime !== null &&
-        (upper_runtime === null || upper_runtime === quick_fix_derived.runtime);
+        quick_fix_model === 'auto' ||
+        (quick_fix_model !== null &&
+          quick_fix_derived.runtime !== null &&
+          (upper_runtime === null ||
+            upper_runtime === quick_fix_derived.runtime));
 
       const pinned_dispatch = usableString(pin.impl_dispatch);
       const quick_fix_dispatch = usableString(
@@ -673,7 +680,7 @@ export function resolveExecutionSettings(input) {
       } else if (quick_fix_dispatch !== null) {
         rows.impl_dispatch = explicitResult(quick_fix_dispatch, 'global');
         impl_origins.impl_dispatch = 'quick_fix';
-      } else if (quick_fix_model_accepted) {
+      } else if (quick_fix_model_accepted && quick_fix_model !== 'auto') {
         rows.impl_dispatch = result(
           'delegated',
           'global',
@@ -704,7 +711,10 @@ export function resolveExecutionSettings(input) {
       } else if (quick_fix_runtime !== null) {
         rows.impl_runtime = explicitResult(quick_fix_runtime, 'global');
         impl_origins.impl_runtime = 'quick_fix';
-      } else if (quick_fix_model_accepted) {
+      } else if (
+        quick_fix_model_accepted &&
+        quick_fix_derived.runtime !== null
+      ) {
         const derived_runtime = /** @type {string} */ (
           quick_fix_derived.runtime
         );
@@ -1100,6 +1110,10 @@ export function resolveExecutionSettings(input) {
       rows[key] = result(null, 'base', '기본값 확인 불가', null, 'unavailable');
       continue;
     }
+    if (chosen.value === 'auto') {
+      rows[key] = result('auto', chosen.source, 'auto', 'auto', 'dynamic');
+      continue;
+    }
     if (key === 'orchestration_model') {
       const full_value =
         chosen.source === 'base'
@@ -1137,6 +1151,22 @@ export function resolveExecutionSettings(input) {
           'explicit'
         )
       : explicitResult(chosen.value, chosen.source);
+  }
+  if (
+    rows.orchestration_runtime?.source === 'base' &&
+    rows.orchestration_model?.value !== 'auto'
+  ) {
+    const derived =
+      runner_catalog?.model_index?.[rows.orchestration_model.value || ''];
+    if (derived) {
+      rows.orchestration_runtime = result(
+        derived,
+        'base',
+        derived,
+        derived,
+        'default'
+      );
+    }
   }
   // A speed from a lower layer than the model was chosen for another model; it
   // applies only where this model supports it, the same rule the dispatch

@@ -11,6 +11,7 @@ import {
 } from '../worker/exec-enums.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import { execPresetsFilePath } from '../worker/state-paths.js';
+import { settingsRevision } from './settings-revision.js';
 
 /** The two chip keys every editor apply unsets in the same argv (design 4.4). */
 const CHIP_KEY_UNSETS = [
@@ -172,6 +173,60 @@ afterEach(() => {
   delete process.env.XDG_STATE_HOME;
   __resetImplPresetsForTest();
   removeTempDir(tmp_state);
+});
+
+test('applies a versioned quick fix recipe without changing inherited reviews or speed', async () => {
+  const { ws, sent } = fakeWs();
+  const values = {
+    quick_fix_impl_runtime: 'codex',
+    quick_fix_impl_model: 'sol',
+    quick_fix_impl_speed: 'fast',
+    impl_review_model: 'fable'
+  };
+  let stored = /** @type {Record<string,unknown>} */ ({ schema: 1, ...values });
+  kvGetJsonInWorkspace.mockImplementation(async () => ({
+    ok: true,
+    value: stored
+  }));
+  kvSetJsonInWorkspace.mockImplementation(async (_ws, _key, value) => {
+    stored = value;
+    return { ok: true };
+  });
+  const revision = settingsRevision('/workspace', 'workflow_session_defaults', {
+    values,
+    warnings: []
+  });
+
+  await handleApplyImplPresetGlobal(ws, {
+    id: 'apply-axes',
+    type: 'apply-impl-preset-global',
+    payload: {
+      preset_id: 'assignment',
+      assignment_version: 1,
+      assignment_patch: {
+        impl_runtime: 'codex',
+        impl_model: 'auto',
+        impl_effort: 'auto'
+      },
+      applies_to: 'quick_fix',
+      expected_revision: 0,
+      expected_queue_revision: 0,
+      expected_session_revision: revision
+    }
+  });
+
+  expect(sent.at(-1)).toMatchObject({
+    ok: true,
+    payload: { applied: true, queue_applied: true }
+  });
+  expect(stored).toEqual({
+    schema: 1,
+    ...values,
+    assignment_version: 1,
+    quick_fix_impl_model: 'auto',
+    quick_fix_impl_dispatch: 'delegated',
+    quick_fix_impl_effort: 'auto'
+  });
 });
 
 describe('global preset identity recording', () => {
@@ -844,6 +899,7 @@ describe('buildApplyImplPresetArgs', () => {
       .filter((_, index) => index % 2 === 1)
       .map((value) => value.split('=')[0]);
     expect(named).toEqual([
+      'orchestration_runtime',
       'orchestration_model',
       'orchestration_effort',
       'orchestration_speed',
@@ -859,7 +915,9 @@ describe('buildApplyImplPresetArgs', () => {
     ]);
     expect(args).toContain('impl_dispatch=delegated');
     expect(args).toContain('impl_effort=high');
-    expect(args.slice(2, 8)).toEqual([
+    expect(args.slice(2, 10)).toEqual([
+      '--unset-metadata',
+      'orchestration_runtime',
       '--set-metadata',
       'orchestration_model=sol',
       '--unset-metadata',
@@ -869,19 +927,20 @@ describe('buildApplyImplPresetArgs', () => {
     ]);
   });
 
-  test('unsets exactly the 11 pin keys for an empty preset', () => {
+  test('unsets exactly the 12 pin keys for an empty preset', () => {
     const args = buildApplyImplPresetArgs('UI-1', {}, 'preset-1');
 
     const named = args.slice(2, -2).filter((_, index) => index % 2 === 1);
-    expect(named).toHaveLength(11);
+    expect(named).toHaveLength(12);
     expect(named).not.toContain('workflow_mode');
-    expect(named.slice(0, 3)).toEqual([
+    expect(named.slice(0, 4)).toEqual([
+      'orchestration_runtime',
       'orchestration_model',
       'orchestration_effort',
       'orchestration_speed'
     ]);
     expect(args.slice(2, -2).filter((_, index) => index % 2 === 0)).toEqual(
-      Array(11).fill('--unset-metadata')
+      Array(12).fill('--unset-metadata')
     );
   });
 
@@ -933,7 +992,9 @@ describe('handleApplyImplPreset (Bead metadata path)', () => {
       });
 
       const args = runBdInWorkspace.mock.calls[0][1];
-      expect(args.slice(2, 8)).toEqual([
+      expect(args.slice(2, 10)).toEqual([
+        '--unset-metadata',
+        'orchestration_runtime',
         '--set-metadata',
         'orchestration_model=astra',
         '--set-metadata',
@@ -972,7 +1033,9 @@ describe('handleApplyImplPreset (Bead metadata path)', () => {
     });
 
     const args = runBdInWorkspace.mock.calls[0][1];
-    expect(args.slice(2, 8)).toEqual([
+    expect(args.slice(2, 10)).toEqual([
+      '--unset-metadata',
+      'orchestration_runtime',
       '--set-metadata',
       'orchestration_model=sol',
       '--set-metadata',
@@ -1022,6 +1085,7 @@ describe('handleApplyImplPreset (Bead metadata path)', () => {
     expect(named).not.toContain('spec_review_model');
     expect(named).not.toContain('plan_review_model');
     expect(named).toEqual([
+      'orchestration_runtime',
       'orchestration_model',
       'orchestration_effort',
       'orchestration_speed',
@@ -1053,7 +1117,16 @@ describe('handleApplyImplPreset (Bead metadata path)', () => {
     'rejects incompatible %s orchestration projection before writing',
     async (route, applies_to, settings, reason) => {
       const { ws, sent } = fakeWs();
-      const preset_id = seedPreset(ws, sent, settings, applies_to);
+      const preset_id = 'prior';
+      const file = execPresetsFilePath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          revision: 1,
+          presets: [{ id: preset_id, name: '이전 조합', settings, applies_to }]
+        })
+      );
       runBdJsonProjectedInWorkspace.mockResolvedValue({
         ok: true,
         data: { id: 'UI-1', metadata: { route } }

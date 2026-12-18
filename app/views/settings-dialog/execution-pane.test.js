@@ -206,6 +206,20 @@ function optionsOf(root, key) {
 }
 
 describe('execution sub tabs', () => {
+  test('keeps each role’s effective runtime in the default recipe preview', async () => {
+    const { root, pane, calls } = mount({
+      queue: queueRow({ assignment_version: 1, orchestration_model: 'opus' }),
+      values: { impl_model: 'sol', impl_review_effort: 'high' }
+    });
+    await pane.load();
+
+    el(root, '[data-assignment-recipe="keep"]').click();
+
+    expect(
+      root.querySelector('[data-assignment-preview]')?.textContent
+    ).toMatch(/claude.+auto.+auto[\s\S]+codex.+auto.+auto/u);
+    expect(payloadsOf(calls, 'apply-impl-preset-global')).toEqual([]);
+  });
   test('renders execution sub tabs with the worker tab first', async () => {
     const { root, pane } = mount();
 
@@ -215,7 +229,7 @@ describe('execution sub tabs', () => {
       Array.from(root.querySelectorAll('[data-execution-subtab]'), (button) =>
         button.textContent?.trim()
       )
-    ).toEqual(['워커', 'quick fix', '세션 리뷰', '자동 배정']);
+    ).toEqual(['워커', 'quick fix', '세션 리뷰']);
     expect(
       el(root, '[data-execution-subtab="worker"]').getAttribute('aria-pressed')
     ).toBe('true');

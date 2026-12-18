@@ -210,7 +210,7 @@ describe('effective-settings card route visibility', () => {
 
     expect(counts?.textContent).toContain('핀 0');
     expect(counts?.textContent).toContain('전역 0');
-    expect(counts?.textContent).toContain('기본 11');
+    expect(counts?.textContent).toContain('기본 12');
   });
 
   test('shows only the known runtime repository default after a route change', () => {

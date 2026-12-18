@@ -12,6 +12,7 @@ import {
   SESSION_DEFAULTS_KV_KEY,
   normalizeSessionDefaults
 } from '../session-defaults.js';
+import { createControllerAssignments } from './controller-assignment.js';
 import { resolveAssignment } from './difficulty.js';
 import {
   CHIP_BINDING_KEYS,
@@ -128,6 +129,7 @@ function implSubsetOf(settings, applies_to) {
  * @param {{
  *   queueStore: ReturnType<typeof import('./queue-store.js').createQueueStore>,
  *   presetStore: ReturnType<typeof import('../exec-preset-store.js').createExecPresetStore>,
+ *   invokeAssignment?: typeof import('./assignment-contract.js').invokeAssignment,
  *   discover?: () => ReturnType<typeof discoverQueueStates>,
  *   workspaceKeyFor?: (workspace: string) => string,
  *   kvGet?: (workspace: string, key: string) => Promise<{ ok: boolean, value?: Record<string, unknown>, warning?: string, error?: string }>,
@@ -136,6 +138,7 @@ function implSubsetOf(settings, applies_to) {
  * }} options
  */
 export function createExecPresetCoordinator(options) {
+  const controllers = createControllerAssignments(options.invokeAssignment);
   const queueStore = options.queueStore;
   const presetStore = options.presetStore;
   const discover = options.discover || (() => discoverQueueStates());
@@ -328,7 +331,8 @@ export function createExecPresetCoordinator(options) {
     // instead of either running an unknown model or stopping.
     /** @param {unknown} value */
     const usable = (value) =>
-      typeof value === 'string' && modelRunner(catalog, value) !== null
+      typeof value === 'string' &&
+      (value === 'auto' || modelRunner(catalog, value) !== null)
         ? value
         : null;
     const queue_values = /** @type {Record<string, unknown>} */ (queue);
@@ -364,6 +368,7 @@ export function createExecPresetCoordinator(options) {
     // it applies only where the quick_fix model supports it (UI-kjb1r).
     if (
       quick_fix &&
+      settings.orchestration_model !== 'auto' &&
       usable(queue_values[QUICK_FIX_LANE_MAP.orchestration_model]) !== null &&
       typeof queue_values[QUICK_FIX_LANE_MAP.orchestration_speed] !==
         'string' &&
@@ -391,6 +396,7 @@ export function createExecPresetCoordinator(options) {
         defaults: settings
       });
     }
+    raw_exec = controllers.project(workspace, bead_snapshot, raw_exec, queue);
     const exec = Object.freeze({
       ...raw_exec,
       stamped_keys: Object.freeze([...raw_exec.stamped_keys])
@@ -892,6 +898,28 @@ export function createExecPresetCoordinator(options) {
       return annotated(presetStore.bindChip(input));
     },
     resolveForDispatch,
+    /** @param {string} workspace
+     * @param {any} bead
+     * @param {string} action
+     * @param {string} [batch] */
+    async prepareController(workspace, bead, action, batch) {
+      const queue = queueStore.snapshot(workspace);
+      const resolved = resolveForDispatch(workspace, bead, {
+        queue,
+        presets: snapshot(),
+        session: bead.session_defaults
+      });
+      if (resolved.ok) {
+        await controllers.prepare(
+          workspace,
+          bead,
+          resolved.exec,
+          queue,
+          action,
+          batch
+        );
+      }
+    },
     migrateWorkspace,
     migrateWorkspaces,
     /**

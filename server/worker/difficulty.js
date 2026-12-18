@@ -3,12 +3,15 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { parseDescriptionScope } from './artifact-scope.js';
+import { classificationOf } from './assignment-contract.js';
+import { controllerAxes, isAutomatic } from './controller-assignment.js';
 import {
   ORCHESTRATION_KEYS,
   QUICK_FIX_LANE_MAP,
   validateImplPresetSettings,
   validateOrchestrationPin
 } from './exec-enums.js';
+import { provenanceMatches } from './execution-defaults.js';
 import { resolveExecSettings } from './policy.js';
 
 /** @param {string} value */
@@ -29,7 +32,9 @@ function installedContract() {
     if (
       projection.schema_version !== 1 ||
       contract.version !== 1 ||
-      digest(raw) !== pin.sha256
+      pin.source_repo !== 'dotfiles' ||
+      pin.source_path !== 'generated/contracts/issue-difficulty.json' ||
+      !provenanceMatches(pin, Buffer.from(raw), digest(raw))
     ) {
       return null;
     }
@@ -272,6 +277,7 @@ export function difficultyBead(row, revision = inputRevision(row)) {
   const effective = status === 'rated' ? manual || current : null;
   return {
     ...md,
+    bead_id: row?.id,
     model: md.orchestration_model,
     effort: md.orchestration_effort,
     difficulty_input: {
@@ -280,6 +286,23 @@ export function difficultyBead(row, revision = inputRevision(row)) {
       mode: invalid || unsupported ? 'inherit' : mode?.mode || 'inherit',
       grade: effective?.grade,
       rating_source: effective?.source,
+      classification:
+        !invalid && !unsupported && !stale
+          ? classificationOf(current?.classification)
+          : undefined,
+      ...(effective?.scores
+        ? { scores: effective.scores, floors: effective.floors }
+        : {}),
+      ...(md.protected === true ||
+      row?.protected === true ||
+      current?.classification?.protected === true
+        ? { protected: true }
+        : {}),
+      ...(md.transmission_allowed === false ||
+      row?.transmission_allowed === false ||
+      current?.classification?.transmission_allowed === false
+        ? { transmission_allowed: false }
+        : {}),
       rating_id: effective?.id
     }
   };
@@ -382,12 +405,20 @@ export function resolveAssignment(
 ) {
   const rating = bead.difficulty_input;
   const base = resolveExecSettings({ bead, defaults });
-  if (!installation || !rating || rating.status === 'unsupported') {
+  if (!rating) {
     return base;
   }
-  const policy = queue.difficulty_policy || {};
+  const axes = controllerAxes(bead, defaults, queue);
   const profile = bead.route === 'quick_fix' ? 'quick_fix' : 'general';
-  const mode = rating.mode === 'inherit' ? policy.mode || 'fixed' : rating.mode;
+  const migrated =
+    queue.assignment_profiles?.[profile] ||
+    bead.orchestration_runtime ||
+    bead.model === 'auto' ||
+    bead.effort === 'auto';
+  const legacy = !migrated && installation && rating.status !== 'unsupported';
+  const policy = legacy ? queue.difficulty_policy || {} : {};
+  const mode =
+    legacy && rating.mode !== 'inherit' ? rating.mode : policy.mode || 'fixed';
   const grade =
     rating.grade ||
     (['unrated', 'pending'].includes(rating.status) ? policy.fallback : null);
@@ -404,7 +435,7 @@ export function resolveAssignment(
     : preset?.settings || {};
   const keys = [
     ...ORCHESTRATION_KEYS,
-    ...installation.contract.execution.settings
+    ...(installation?.contract.execution.settings || [])
   ];
   /** @type {Record<string,string>} */
   const recommendation = {};
@@ -479,7 +510,11 @@ export function resolveAssignment(
   const exec = apply ? candidate : base;
   /** @type {Record<string,string>} */
   const values = { ...workspace, ...(apply ? recommendation : {}), ...direct };
+  const open = isAutomatic(axes);
   for (const k of ORCHESTRATION_KEYS) {
+    if (k === 'orchestration_runtime' || open) {
+      continue;
+    }
     const value = /** @type {any} */ (exec)[k];
     if (value) {
       values[k] = value;
@@ -499,7 +534,7 @@ export function resolveAssignment(
         : 'workspace';
     if (
       sources[k] === 'auto' &&
-      installation.contract.execution.settings.includes(k)
+      installation?.contract.execution.settings.includes(k)
     ) {
       settings[k] = values[k];
     }
@@ -535,9 +570,55 @@ export function resolveAssignment(
     Object.entries(recommendation).some(
       ([k, v]) => Object.hasOwn(values, k) && values[k] !== v
     );
+  const selected = apply
+    ? controllerAxes(
+        {
+          ...bead,
+          model: exec.orchestration_model,
+          effort: exec.orchestration_effort
+        },
+        defaults,
+        queue
+      )
+    : axes;
+  const conflict =
+    !open && selected.runtime && selected.runtime !== exec.runner;
+  const dispatch =
+    bead.impl_dispatch ||
+    (profile === 'quick_fix'
+      ? session?.quick_fix_impl_dispatch ||
+        (session?.quick_fix_impl_model &&
+        session.quick_fix_impl_model !== 'auto'
+          ? 'delegated'
+          : 'main')
+      : 'delegated');
+  if (open && installation) {
+    for (const key of installation.contract.execution.settings) {
+      if (sources[key] === 'workspace') {
+        settings[key] = values[key];
+      }
+    }
+  }
   return {
     ...exec,
+    ...(conflict && !exec.invalid_reason
+      ? { invalid_reason: 'provider_model_mismatch' }
+      : {}),
     difficulty: {
+      controller: open
+        ? { status: 'pending', axes }
+        : {
+            status: exec.invalid_reason || conflict ? 'blocked' : 'ready',
+            axes: { ...selected, effort: exec.orchestration_effort },
+            selection: {
+              runtime: exec.runner,
+              model: exec.orchestration_model,
+              effort: exec.orchestration_effort,
+              source: { runtime: 'fixed', model: 'fixed', effort: 'fixed' }
+            }
+          },
+      dispatch,
+      legacy: !!(legacy && ['effort', 'preset'].includes(mode)),
       ...rating,
       mode,
       policy,
@@ -545,12 +626,12 @@ export function resolveAssignment(
       route: bead.route,
       preset_revision: presets.revision,
       preset_id: identity || null,
-      source,
+      source: open ? (manual ? 'mixed' : 'auto') : source,
       sources,
       settings,
       values,
       name,
-      reason,
+      reason: mode === 'fixed' && !configured ? null : reason,
       recommendation,
       mismatch
     }

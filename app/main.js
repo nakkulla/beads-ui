@@ -535,6 +535,9 @@ export function bootstrap(root_element, preview) {
           revision: snapshot.revision,
           presets: snapshot.presets,
           chip_bindings: snapshot.chip_bindings,
+          ...(snapshot.assignment_version === 1
+            ? { assignment_version: 1 }
+            : {}),
           quick_fix_chip_bindings: snapshot.quick_fix_chip_bindings
         });
       }

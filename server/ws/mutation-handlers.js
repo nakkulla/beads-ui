@@ -19,7 +19,8 @@ import {
   sessionDefaultEnums,
   splitAgyWorkflowModels,
   validateExecSpeeds,
-  validateImplSettings
+  validateImplSettings,
+  validateOrchestrationPin
 } from '../worker/exec-enums.js';
 import { projectExecutionDefaults } from '../worker/execution-defaults.js';
 import { emitQueueChanged } from '../worker/queue-events.js';
@@ -433,6 +434,23 @@ async function beadSpeedWriteError(ws, id, patch) {
     execution_defaults: projectExecutionDefaults(catalog),
     route: metadata.route || null
   });
+  if (Object.keys(patch).some((key) => key.startsWith('orchestration_'))) {
+    const active = /** @type {any} */ (queue);
+    const prefix = metadata.route === 'quick_fix' ? 'quick_fix_' : '';
+    const fields = Object.fromEntries(
+      ['runtime', 'model', 'effort'].map((axis) => {
+        const key = 'orchestration_' + axis;
+        return [
+          key,
+          metadata[key] || active[prefix + key] || active[key] || undefined
+        ];
+      })
+    );
+    const check = validateOrchestrationPin(fields, { catalog });
+    if (!check.ok) {
+      return check.reason;
+    }
+  }
   const result = validateExecSpeeds(
     Object.fromEntries(
       Object.entries(rows).map(([name, row]) => [name, row.value])
@@ -476,6 +494,7 @@ export async function handleUpdateExecSettings(ws, req) {
     return;
   }
   if (
+    key === 'orchestration_effort' ||
     /^(orchestration|impl|spec_review|plan_review|impl_review)_(model|runtime|speed)$/.test(
       key
     )
@@ -522,6 +541,16 @@ export async function handleUpdateExecSettings(ws, req) {
       )
     );
     return;
+  }
+  if (key.startsWith('orchestration_')) {
+    const root = targetWorkspaceOf(ws, {});
+    if (root) {
+      void import('./difficulty-handlers.js')
+        .then(({ prepareAssignments }) =>
+          prepareAssignments(root, [shown.data])
+        )
+        .catch(() => {});
+    }
   }
   ws.send(JSON.stringify(makeOk(req, shown.data)));
   try {

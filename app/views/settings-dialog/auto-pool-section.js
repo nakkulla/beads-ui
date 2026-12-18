@@ -70,7 +70,7 @@ function refusalText(code) {
  * @param {AutoPoolRuntime} [stored]
  * @returns {RowDraft}
  */
-function rowFromSnapshot(choice, stored) {
+export function rowFromSnapshot(choice, stored) {
   const entry = stored ?? choice.defaults;
   const models = 'models' in entry ? entry.models : null;
   const tiers = { ...choice.defaults.tiers };

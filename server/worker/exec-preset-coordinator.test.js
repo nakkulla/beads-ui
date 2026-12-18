@@ -29,6 +29,46 @@ const RESEED_PRESETS = [
   }
 ];
 
+test('preserves legacy mappings and transitions only the configured route', () => {
+  const { coordinator, queueStore } = createFixture();
+  queueStore.setDifficultyPolicy(WORKSPACE, 0, {
+    mode: 'effort',
+    general_complex_effort: 'high',
+    quick_fix_complex_effort: 'low'
+  });
+  const bead = {
+    bead_id: 'A-1',
+    difficulty_input: {
+      grade: 'complex',
+      status: 'rated',
+      mode: 'inherit',
+      revision: 'one'
+    }
+  };
+  const run = (/** @type {string} */ route) =>
+    /** @type {any} */ (
+      coordinator.resolveForDispatch(WORKSPACE, { ...bead, route })
+    ).exec;
+
+  queueStore.setOrchestrationDefaults(WORKSPACE, {
+    expected_revision: 1,
+    values: {
+      quick_fix_orchestration_runtime: 'claude',
+      quick_fix_orchestration_model: 'auto',
+      quick_fix_orchestration_effort: 'auto'
+    }
+  });
+
+  expect(run('spec_backed').orchestration_effort).toBe('high');
+  expect(run('quick_fix').difficulty.controller).toMatchObject({
+    status: 'pending',
+    axes: { runtime: 'claude', model: 'auto', effort: 'auto' }
+  });
+  expect(queueStore.snapshot(WORKSPACE).difficulty_policy).toMatchObject({
+    quick_fix_complex_effort: 'low'
+  });
+});
+
 beforeEach(() => {
   tmp_dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-coordinator-'));
 });

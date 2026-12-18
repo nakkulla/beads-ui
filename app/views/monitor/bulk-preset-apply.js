@@ -219,6 +219,7 @@ export function planBulkApply({
         name,
         mode: 'form',
         kv_payload: {
+          ...(row.assignment_version === 1 ? { assignment_version: 1 } : {}),
           values: { ...form.kv_values },
           root_dir,
           ...(row.session_defaults_revision
@@ -226,6 +227,7 @@ export function planBulkApply({
             : {})
         },
         queue_payload: {
+          ...(row.assignment_version === 1 ? { assignment_version: 1 } : {}),
           values: { ...form.queue_values },
           ...(row.queue_actions === 1 ? { queue_actions: 1 } : {}),
           root_dir,
@@ -626,9 +628,13 @@ async function runFormTarget(target, send, adopt, isCancelled) {
   const queue_payload = target.queue_payload || {};
   let cancelled = false;
   try {
-    const kv_res = await send(SESSION_DEFAULTS_OP, {
-      ...(target.kv_payload || {})
-    });
+    const kv_res =
+      queue_payload.assignment_version === 1 &&
+      !Object.keys(target.kv_payload?.values || {}).length
+        ? {}
+        : await send(SESSION_DEFAULTS_OP, {
+            ...(target.kv_payload || {})
+          });
     if (isError(kv_res) || !isRecord(kv_res)) {
       state.detail = isRecord(kv_res) ? messageOf(kv_res) : NO_REPLY;
       return { result: judgeTarget(target, state), stopped: false, cancelled };
@@ -637,6 +643,14 @@ async function runFormTarget(target, send, adopt, isCancelled) {
     state.detail = FORM_QUEUE_UNAPPLIED;
     if (isCancelled?.() === true) {
       cancelled = true;
+      return { result: judgeTarget(target, state), stopped: false, cancelled };
+    }
+    if (
+      queue_payload.assignment_version === 1 &&
+      !Object.keys(queue_payload.values || {}).length
+    ) {
+      state.queue = true;
+      state.detail = '';
       return { result: judgeTarget(target, state), stopped: false, cancelled };
     }
     const sendQueue =
@@ -655,6 +669,7 @@ async function runFormTarget(target, send, adopt, isCancelled) {
       !isError(res) &&
       isRecord(res) &&
       res.applied === false &&
+      queue_payload.assignment_version !== 1 &&
       !res.guarded &&
       res.conflict === true
     ) {

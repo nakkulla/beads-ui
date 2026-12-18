@@ -870,6 +870,9 @@
  * @property {PlacementStrategy} placement_strategy
  * @property {number} serial_lane_count - How many serial lanes are active
  * (1..5). Shrinking returns truncated waiting entries to the parallel lane.
+ * @property {string|null} [orchestration_runtime]
+ * @property {string|null} [quick_fix_orchestration_runtime]
+ * @property {Record<string,any>} [assignment_profiles]
  * @property {string|null} orchestration_model - Workspace default outer launch
  * model, stored as a VALUE rather than a preset reference (spec §C.5). Null
  * leaves dispatch on the hardcoded `opus` fallback.
@@ -1721,7 +1724,11 @@ import {
   pendingRequestIds,
   validRequestRef
 } from './request-origin.js';
-import { CODEX_FAMILIES, isCodexPinnedName } from './runner-catalog.js';
+import {
+  CODEX_FAMILIES,
+  isCodexPinnedName,
+  modelRunner
+} from './runner-catalog.js';
 import { runtimeCatalog } from './runner/index.js';
 import { normalizeModelObservations } from './runner/model-observation.js';
 import {
@@ -3608,6 +3615,9 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'serial_lanes',
   'serial_lane_count',
   'placement_strategy',
+  'assignment_profiles',
+  'orchestration_runtime',
+  'quick_fix_orchestration_runtime',
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed',
@@ -3700,6 +3710,8 @@ function emptyQueue() {
     wait_notified: {},
     provider_limit_policy: emptyProviderLimitPolicy(),
     auto_resume_pending: [],
+    orchestration_runtime: null,
+    quick_fix_orchestration_runtime: null,
     orchestration_model: null,
     orchestration_effort: null,
     orchestration_speed: null,
@@ -8167,6 +8179,9 @@ function normalizeQueue(raw) {
         q.session_handoffs[id] = /** @type {SessionHandoff} */ (record);
       }
     }
+  }
+  if (isRecord(raw.assignment_profiles)) {
+    q.assignment_profiles = raw.assignment_profiles;
   }
   if (isRecord(raw.difficulty_policy)) {
     q.difficulty_policy = /** @type {Record<string,string>} */ (
@@ -19530,6 +19545,53 @@ export function createQueueStore(options = {}) {
         }
         if (Object.keys(normalized).length === 0) {
           return false;
+        }
+        for (const profile of ['general', 'quick_fix']) {
+          const prefix = profile === 'quick_fix' ? 'quick_fix_' : '';
+          const keys = ['runtime', 'model', 'effort'].map(
+            (axis) => prefix + 'orchestration_' + axis
+          );
+          if (!keys.some((key) => Object.hasOwn(normalized, key))) {
+            continue;
+          }
+          const [runtime, model, effort] = keys.map((key) =>
+            Object.hasOwn(normalized, key) ? normalized[key] : stored[key]
+          );
+          if (
+            runtime &&
+            runtime !== 'auto' &&
+            model &&
+            model !== 'auto' &&
+            modelRunner(runtimeCatalog(), model) !== runtime
+          ) {
+            return false;
+          }
+          if (runtime || model === 'auto' || effort === 'auto') {
+            const previous = next.assignment_profiles?.[profile];
+            const last =
+              stored[prefix + 'orchestration_model'] ||
+              stored.orchestration_model;
+            const strength =
+              stored[prefix + 'orchestration_effort'] ||
+              stored.orchestration_effort;
+            const defaults =
+              last && last !== 'auto' && modelRunner(runtimeCatalog(), last)
+                ? {
+                    runtime: modelRunner(runtimeCatalog(), last),
+                    model: last,
+                    ...(strength && strength !== 'auto'
+                      ? { effort: strength }
+                      : {})
+                  }
+                : previous?.defaults;
+            next.assignment_profiles = {
+              ...next.assignment_profiles,
+              [profile]: {
+                defaults,
+                prior_policy: previous?.prior_policy || next.difficulty_policy
+              }
+            };
+          }
         }
         for (const [key, value] of Object.entries(normalized)) {
           stored[key] = value;

@@ -452,7 +452,7 @@ describe('createSettingsDialog tabs (UI-32oq §4.4)', () => {
 
     expect(groups).toEqual([
       '프리셋',
-      '오케스트레이션',
+      '총괄',
       '구현',
       '리뷰 게이트',
       '워커 시스템 프롬프트'
@@ -2488,6 +2488,40 @@ describe('createSettingsDialog 실행 tab session defaults', () => {
 });
 
 describe('createSettingsDialog execution tab orchestration', () => {
+  test('offers auto separately from an inherited controller in both profiles', async () => {
+    const { root, dialog } = mount({
+      queue: {
+        revision: 1,
+        assignment_version: 1,
+        runner_catalog: CATALOG,
+        execution_defaults: EXECUTION_DEFAULTS,
+        quick_fix_orchestration_model: null
+      }
+    });
+    dialog.open();
+    await settle();
+
+    for (const prefix of ['', 'quick_fix_']) {
+      if (prefix) {
+        root
+          .querySelector('button[data-execution-subtab="quick_fix"]')
+          ?.dispatchEvent(new Event('click'));
+      }
+      for (const field of ['runtime', 'model', 'effort']) {
+        const options = Array.from(
+          root.querySelectorAll(
+            'select[data-key="' +
+              prefix +
+              'orchestration_' +
+              field +
+              '"] option'
+          ),
+          (option) => option.getAttribute('value')
+        );
+        expect(options).toEqual(expect.arrayContaining(['', 'auto']));
+      }
+    }
+  });
   test('renders Worker launcher defaults from the snapshot projection', async () => {
     const { root, dialog } = mount();
     dialog.open();

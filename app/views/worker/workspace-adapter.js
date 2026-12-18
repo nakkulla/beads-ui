@@ -725,6 +725,8 @@ export function createWorkspaceAdapter(options = {}) {
             session_defaults: sessionDefaultsFor(root_dir),
             // 전역 실행 값의 orchestration 3키는 큐 스냅샷이 소유한다
             // (`execGlobalValues`) — 워크스페이스 kv 위에 이 값이 덮인다.
+            orchestration_runtime: q.orchestration_runtime,
+            quick_fix_orchestration_runtime: q.quick_fix_orchestration_runtime,
             orchestration_model: q.orchestration_model,
             orchestration_effort: q.orchestration_effort,
             orchestration_speed: q.orchestration_speed,

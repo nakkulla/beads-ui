@@ -80,6 +80,24 @@ function coordinatorFor(root_dir) {
             async onSnapshot(start, current, previous) {
               const { recordDirectChanges } =
                 await import('./worker/compare-direct-history.js');
+              if (previous) {
+                const changed = current.all.filter((row) => {
+                  const before = previous.id_index.get(row.id);
+                  return (
+                    !before ||
+                    before.description !== row.description ||
+                    JSON.stringify(before.metadata) !==
+                      JSON.stringify(row.metadata)
+                  );
+                });
+                if (changed.length) {
+                  void import('./ws/difficulty-handlers.js')
+                    .then(({ prepareAssignments }) =>
+                      prepareAssignments(root_dir, changed)
+                    )
+                    .catch(() => {});
+                }
+              }
               await recordDirectChanges(
                 root_dir,
                 start,

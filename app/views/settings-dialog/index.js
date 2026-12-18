@@ -270,12 +270,11 @@ export function createSettingsDialog(mount_element, options) {
   chip_group.append(chip_title, chip_host);
   const model_host = document.createElement('div');
   const auto_pool_host = document.createElement('div');
-  presets_host.append(
-    preset_manage_host,
-    chip_group,
-    model_host,
-    auto_pool_host
-  );
+  const advanced = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = '고급 설정 · 위임 구현 자동 후보';
+  advanced.append(summary, auto_pool_host);
+  presets_host.append(preset_manage_host, chip_group, model_host, advanced);
 
   /** @type {ReturnType<typeof createWorkerUrlSection>|null} */
   let worker_url_section = null;
@@ -394,12 +393,6 @@ export function createSettingsDialog(mount_element, options) {
   function globalRunnerCatalog() {
     return globalRunnerQueue()?.runner_catalog ?? null;
   }
-  function difficultySupported() {
-    return (
-      options.queueStore?.get()?.difficulty_supported === true ||
-      monitorRows().some((row) => row.difficulty_supported === true)
-    );
-  }
 
   /**
    * The `실행`·`계정` pane for the single target. The connected workspace binds
@@ -419,8 +412,7 @@ export function createSettingsDialog(mount_element, options) {
     }
     execution_pane = createExecutionPane(pane_host, {
       executionSubtab: execution_subtab,
-      difficultySupported,
-      openPresets: () => selectTab('presets'),
+      autoPoolStore: options.autoPoolStore,
       onExecutionSubtabChange: (tab) => {
         execution_subtab = tab;
       },
@@ -508,8 +500,7 @@ export function createSettingsDialog(mount_element, options) {
     if (!bulk_pane) {
       bulk_pane = createBulkPane(bulk_host, {
         executionSubtab: execution_subtab,
-        difficultySupported,
-        openPresets: () => selectTab('presets'),
+        autoPoolStore: options.autoPoolStore,
         onExecutionSubtabChange: (tab) => {
           execution_subtab = tab;
         },

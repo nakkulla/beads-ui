@@ -19,6 +19,7 @@ import {
   mergeSessionDefaults,
   normalizeSessionDefaults
 } from '../session-defaults.js';
+import { assignmentInstallation } from '../worker/assignment-contract.js';
 import {
   APPLIED_EXEC_PRESET_KEY,
   CHIP_BINDING_KEYS,
@@ -169,6 +170,7 @@ function emitSnapshot(ws, client_id, snapshot) {
         payload: {
           type: 'impl-presets-snapshot',
           id: client_id,
+          ...(assignmentInstallation() ? { assignment_version: 1 } : {}),
           revision: snapshot.revision,
           presets: snapshot.presets,
           chip_bindings: snapshot.chip_bindings ?? emptyChipBindings(),
@@ -221,6 +223,32 @@ function handleMutation(ws, req, operation) {
             .snapshot()
             .presets.find((preset) => preset.id === input.id)
         : null;
+    if (operation === 'update' && input.assignment_version !== 1) {
+      const prior = coordinator()
+        .snapshot()
+        .presets.find((entry) => entry.id === input.id);
+      if (
+        prior &&
+        Object.entries(prior.settings).some(
+          ([key, value]) =>
+            (key === 'orchestration_runtime' ||
+              (key.startsWith('orchestration_') && value === 'auto') ||
+              (prior.applies_to === 'quick_fix' && value === 'auto')) &&
+            input.settings?.[key] !== value
+        )
+      ) {
+        ws.send(
+          JSON.stringify(
+            makeError(
+              req,
+              'revision_conflict',
+              '새 설정이 있습니다. 새로고침 후 다시 저장하세요.'
+            )
+          )
+        );
+        return;
+      }
+    }
     const result = coordinator()[operation](input);
     if (result.applied && before) {
       const after = result.presets.find((preset) => preset.id === input.id);
@@ -624,6 +652,12 @@ export async function handleApplyImplPreset(ws, req) {
       })
     )
   );
+  const root = targetWorkspaceOf(ws, {});
+  if (root) {
+    void import('./difficulty-handlers.js')
+      .then(({ prepareAssignments }) => prepareAssignments(root, [shown.data]))
+      .catch(() => {});
+  }
 }
 
 /**
@@ -689,7 +723,39 @@ export async function handleApplyImplPresetGlobal(ws, req) {
 async function applyWorkspacePreset(ws, req, workspace_key) {
   const payload = /** @type {any} */ (req.payload);
   const { preset_id, expected_revision, expected_queue_revision } = payload;
-  const resolved = resolvePresetForApply(ws, req, preset_id, expected_revision);
+  const recipe = payload.assignment_patch;
+  if (
+    recipe !== undefined &&
+    (!recipe ||
+      typeof recipe !== 'object' ||
+      Array.isArray(recipe) ||
+      !Object.keys(recipe).length ||
+      !assignmentInstallation() ||
+      payload.assignment_version !== 1 ||
+      !['general', 'quick_fix'].includes(payload.applies_to) ||
+      Object.keys(recipe).some(
+        (key) => !/^(orchestration|impl)_(runtime|model|effort)$/u.test(key)
+      ) ||
+      !validateImplPresetSettings(recipe, { applies_to: payload.applies_to })
+        .ok)
+  ) {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', '실행 조합을 확인하세요.'))
+    );
+    return;
+  }
+  const resolved = recipe
+    ? {
+        ok: /** @type {const} */ (true),
+        preset: {
+          settings: recipe,
+          applies_to: payload.applies_to,
+          id: null,
+          name: null
+        },
+        revision: coordinator().snapshot().revision
+      }
+    : resolvePresetForApply(ws, req, preset_id, expected_revision);
   if (!resolved.ok) {
     return;
   }
@@ -727,6 +793,20 @@ async function applyWorkspacePreset(ws, req, workspace_key) {
   }
   const expected_session = payload.expected_session_revision;
   if (
+    recipe &&
+    (expected_session === undefined ||
+      queueStore().snapshot(workspace_key).revision !==
+        expected_queue_revision ||
+      normalizeSessionDefaults(read.value).warnings.length)
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'revision_conflict', '변경된 설정을 확인하세요.')
+      )
+    );
+    return;
+  }
+  if (
     expected_session !== undefined &&
     expected_session !==
       settingsRevision(
@@ -756,12 +836,24 @@ async function applyWorkspacePreset(ws, req, workspace_key) {
   const patch = {};
   for (const canonical_key of presetKeysFor(applies_to)) {
     const storage_key = storageKeyFor(canonical_key, applies_to);
-    if (!kv_keys.includes(storage_key)) {
+    if (
+      !kv_keys.includes(storage_key) ||
+      (recipe && !Object.hasOwn(recipe, canonical_key))
+    ) {
       continue;
     }
     patch[storage_key] = Object.hasOwn(resolved.preset.settings, canonical_key)
       ? resolved.preset.settings[canonical_key]
       : null;
+  }
+  if (
+    recipe &&
+    patch.quick_fix_impl_model === 'auto' &&
+    !read.value?.quick_fix_impl_dispatch &&
+    read.value?.quick_fix_impl_model &&
+    read.value.quick_fix_impl_model !== 'auto'
+  ) {
+    patch.quick_fix_impl_dispatch = 'delegated';
   }
   let cleared;
   try {
@@ -805,10 +897,13 @@ async function applyWorkspacePreset(ws, req, workspace_key) {
   if (cleared.queue.revision !== expected_queue_revision) {
     fanoutWorkerQueue(workspace_key, cleared.queue);
   }
-  const written = await writeKv(
-    SESSION_DEFAULTS_KV_KEY,
-    mergeSessionDefaults(read.value, patch)
-  );
+  const written =
+    Object.keys(patch).length === 0
+      ? { ok: true, error: '' }
+      : await writeKv(
+          SESSION_DEFAULTS_KV_KEY,
+          mergeSessionDefaults(read.value, patch)
+        );
   if (!written.ok) {
     ws.send(
       JSON.stringify(
@@ -868,6 +963,9 @@ async function applyWorkspacePreset(ws, req, workspace_key) {
   /** @type {Record<string, string|null>} */
   const orchestration_values = {};
   for (const canonical_key of ORCHESTRATION_KEYS) {
+    if (recipe && !Object.hasOwn(recipe, canonical_key)) {
+      continue;
+    }
     orchestration_values[storageKeyFor(canonical_key, applies_to)] =
       Object.hasOwn(resolved.preset.settings, canonical_key)
         ? resolved.preset.settings[canonical_key]
@@ -876,20 +974,24 @@ async function applyWorkspacePreset(ws, req, workspace_key) {
   /** @type {import('../worker/queue-store.js').QueueOpResult} */
   let queue_result;
   try {
-    queue_result = queueStore().setOrchestrationDefaults(workspace_key, {
-      expected_revision: queueStore().presetApplyRevision(
-        workspace_key,
-        cleared.queue.revision,
-        applies_to
-      ),
-      values: orchestration_values,
-      [APPLIED_PRESET_FIELDS[applies_to]]: {
-        id: resolved.preset.id,
-        name: resolved.preset.name,
-        revision: resolved.revision,
-        applied_at: Date.now()
-      }
-    });
+    queue_result = !Object.keys(orchestration_values).length
+      ? cleared
+      : queueStore().setOrchestrationDefaults(workspace_key, {
+          expected_revision: queueStore().presetApplyRevision(
+            workspace_key,
+            cleared.queue.revision,
+            applies_to
+          ),
+          values: orchestration_values,
+          [APPLIED_PRESET_FIELDS[applies_to]]: recipe
+            ? null
+            : {
+                id: resolved.preset.id,
+                name: resolved.preset.name,
+                revision: resolved.revision,
+                applied_at: Date.now()
+              }
+        });
   } catch {
     const queue = queueStore().snapshot(workspace_key);
     const response = {
@@ -920,6 +1022,9 @@ async function applyWorkspacePreset(ws, req, workspace_key) {
   ws.send(JSON.stringify(makeOk(req, response)));
   if (queue_result.ok) {
     fanoutWorkerQueue(workspace_key, queue_result.queue);
+    void import('./difficulty-handlers.js')
+      .then(({ prepareAssignments }) => prepareAssignments(workspace_key))
+      .catch(() => {});
   }
 }
 

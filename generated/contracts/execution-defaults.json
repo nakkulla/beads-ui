@@ -247,6 +247,56 @@
         "deep",
         "expert"
       ],
+      "controller": {
+        "defaults": {
+          "runtime": "claude",
+          "model": "opus",
+          "effort": "high"
+        },
+        "speed_by_transport": {
+          "controller-codex": [
+            "default",
+            "fast"
+          ]
+        },
+        "transport": {
+          "codex": "controller-codex",
+          "claude": "controller-claude",
+          "agy": "controller-agy"
+        },
+        "effort": {
+          "codex": {
+            "min": "low",
+            "max": "xhigh"
+          },
+          "claude": {
+            "min": "low",
+            "max": "xhigh"
+          },
+          "agy": {
+            "min": "low",
+            "max": "high"
+          }
+        },
+        "grade": {
+          "simple": {
+            "model": "standard",
+            "effort": "low"
+          },
+          "moderate": {
+            "model": "standard",
+            "effort": "medium"
+          },
+          "complex": {
+            "model": "deep",
+            "effort": "high"
+          },
+          "expert": {
+            "model": "expert",
+            "effort": "xhigh"
+          }
+        }
+      },
       "auto_runtimes": [
         "claude",
         "codex"
@@ -273,6 +323,26 @@
           "high",
           "xhigh",
           "max"
+        ],
+        "controller-codex": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "ultra"
+        ],
+        "controller-claude": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "controller-agy": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
         ],
         "implement-codex": [
           "low",

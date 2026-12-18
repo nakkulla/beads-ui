@@ -1096,6 +1096,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * NOTHING may dispatch: there is no base to cut from, admit against, or compare
  * a PR to.
  * @property {string} [model] - orchestration_model.
+ * @property {string} [orchestration_runtime]
  * @property {Record<string,any>} [difficulty_input]
  * @property {Record<string,unknown>|null} [session_defaults]
  * @property {string} [effort] - orchestration_effort.
@@ -25790,12 +25791,27 @@ export function createScheduler(deps) {
           await checkAdmission(snap);
         }
         await readAssignmentDefaults(workspace, snap);
+        try {
+          await deps.execPresetCoordinator.prepareController?.(
+            workspace,
+            { ...snap, bead_id },
+            'finalize'
+          );
+        } catch {
+          reservation.release();
+          refuseDispatch(workspace, bead_id, 'assignment_unavailable');
+          return;
+        }
       }
       const resolved_exec =
         options.retry_source &&
         (requested_model.id !== undefined || options.retry_source.difficulty)
           ? recordedDispatchSettings(options.retry_source)
-          : resolveDispatchSettings(workspace, snap, workspace_accounts);
+          : resolveDispatchSettings(
+              workspace,
+              { ...snap, bead_id },
+              workspace_accounts
+            );
       if (!resolved_exec.ok) {
         reservation?.release();
         refuseDispatch(workspace, bead_id, resolved_exec.reason);
@@ -26381,9 +26397,17 @@ export function createScheduler(deps) {
             snap.difficulty_input.revision
           ).difficulty_input;
         }
+        if (
+          exec.difficulty.controller?.axes &&
+          Object.values(exec.difficulty.controller.axes).includes('auto')
+        ) {
+          await readAssignmentDefaults(workspace, final_snap);
+        } else {
+          final_snap.session_defaults = snap.session_defaults;
+        }
         const checked = resolveDispatchSettings(
           workspace,
-          { ...final_snap, session_defaults: snap.session_defaults },
+          { ...final_snap, bead_id },
           workspace_accounts
         );
         if (
@@ -30439,6 +30463,14 @@ export function createScheduler(deps) {
     if (mode === 'fork' && !fs.existsSync(record.worktree)) {
       return { ok: false, reason: 'worktree_missing' };
     }
+    if (snap.difficulty_input && !retry) {
+      await readAssignmentDefaults(workspace, snap);
+      await deps.execPresetCoordinator.prepareController?.(
+        workspace,
+        snap,
+        'finalize'
+      );
+    }
     const resolved = resolveDispatchSettings(
       workspace,
       snap,
@@ -34042,12 +34074,21 @@ export function createScheduler(deps) {
       options.hub_account_handoff === true;
     if (!reuse_execution && bead_snapshot.difficulty_input) {
       await readAssignmentDefaults(workspace, bead_snapshot);
+      try {
+        await deps.execPresetCoordinator.prepareController?.(
+          workspace,
+          { ...bead_snapshot, bead_id },
+          'finalize'
+        );
+      } catch {
+        return { ok: false, reason: 'assignment_unavailable' };
+      }
     }
     const base_resolved = reuse_execution
       ? recordedDispatchSettings(prior)
       : resolveDispatchSettings(
           workspace,
-          bead_snapshot,
+          { ...bead_snapshot, bead_id },
           await readWorkspaceAccountsLayer(workspace)
         );
     if (!base_resolved.ok) {

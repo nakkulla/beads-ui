@@ -40,6 +40,7 @@ import {
   implModelOptions,
   joinAgyWorkflowModels,
   normalizeAppliesTo,
+  orchestrationEffortOptions,
   orchestrationModelOptions,
   speedVisible
 } from '../settings-dialog/session-model.js';
@@ -204,14 +205,16 @@ export function optionsForKey(key, effective, catalog) {
     case 'impl_speed':
     case 'orchestration_speed':
       return IMPL_SPEEDS;
+    case 'orchestration_runtime':
+      return IMPL_RUNTIMES;
     case 'orchestration_model':
-      return orchestrationModelOptions(catalog, null);
+      return ['auto', ...orchestrationModelOptions(catalog, null)];
     case 'orchestration_effort':
-      return implEffortOptions(
+      return orchestrationEffortOptions(
         catalog,
         undefined,
         /** @type {any} */ (effective.orchestration_model) || AUTO_LITERAL
-      ).filter((effort) => effort !== AUTO_LITERAL);
+      );
     default:
       return [];
   }
@@ -559,6 +562,9 @@ function summaryTokens(effective, keys) {
       row.resolution === 'not_applicable' ||
       row.resolution === 'unavailable'
     ) {
+      continue;
+    }
+    if (key === 'orchestration_runtime' && row.source === 'base') {
       continue;
     }
     if (key.endsWith('_speed') && row.value === 'default') {

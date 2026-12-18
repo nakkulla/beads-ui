@@ -29,7 +29,8 @@ import { tickWorkerQueue } from '../worker/attach.js';
 import {
   APPLIES_TO_VALUES,
   QUICK_FIX_LANE_MAP,
-  validateExecSpeeds
+  validateExecSpeeds,
+  validateImplSettings
 } from '../worker/exec-enums.js';
 import { APPLIED_PRESET_FIELDS } from '../worker/queue-store.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
@@ -226,6 +227,8 @@ function queueSettings(root) {
     'provider_limit_policy',
     'repo_ops_auto_resolve',
     'repo_ops_opt_out',
+    'orchestration_runtime',
+    'quick_fix_orchestration_runtime',
     'orchestration_model',
     'orchestration_effort',
     'orchestration_speed',
@@ -333,6 +336,24 @@ async function saveSessionDefaults(ws, req, target) {
   const { values, expected_revision: expected } = /** @type {any} */ (
     req.payload || {}
   );
+  const supports_auto =
+    /** @type {any} */ (req.payload)?.assignment_version === 1;
+  if (
+    !supports_auto &&
+    [values?.quick_fix_impl_runtime, values?.quick_fix_impl_model].includes(
+      'auto'
+    )
+  ) {
+    sendReply(
+      ws,
+      makeError(
+        req,
+        'bad_request',
+        '새 빠른 수정 규격을 사용하려면 새로고침하세요.'
+      )
+    );
+    return;
+  }
   const validated = validateSessionDefaultsPatch(values);
   if (!validated.ok) {
     sendReply(ws, makeError(req, 'bad_request', validated.reason));
@@ -367,8 +388,51 @@ async function saveSessionDefaults(ws, req, target) {
     sendReply(ws, makeError(req, 'bad_request', against_stored.reason));
     return;
   }
+  if (
+    !supports_auto &&
+    ['quick_fix_impl_model', 'quick_fix_impl_runtime'].some(
+      (key) =>
+        Object.hasOwn(values, key) &&
+        (values[key] === 'auto' || before.values[key] === 'auto')
+    )
+  ) {
+    sendReply(
+      ws,
+      makeError(
+        req,
+        'bad_request',
+        '새 설정이 있습니다. 새로고침 후 다시 저장하세요.'
+      )
+    );
+    return;
+  }
   const next = mergeSessionDefaults(before.raw, against_stored.patch);
+  if (
+    supports_auto &&
+    values.quick_fix_impl_model === 'auto' &&
+    !Object.hasOwn(values, 'quick_fix_impl_dispatch') &&
+    !before.values.quick_fix_impl_dispatch &&
+    before.values.quick_fix_impl_model &&
+    before.values.quick_fix_impl_model !== 'auto'
+  ) {
+    next.quick_fix_impl_dispatch = 'delegated';
+  }
   const planned = normalizeSessionDefaults(next);
+  if (supports_auto) {
+    for (const prefix of ['', 'quick_fix_']) {
+      if (
+        !Object.keys(values).some((key) => key.startsWith(prefix + 'impl_'))
+      ) {
+        continue;
+      }
+      const lane = prefix ? quickFixLaneValues(planned.values) : planned.values;
+      const check = validateImplSettings(lane, { active_writer: false });
+      if (!check.ok && lane.impl_dispatch !== 'main') {
+        sendReply(ws, makeError(req, 'bad_request', check.reason));
+        return;
+      }
+    }
+  }
   const general_speed = validateExecSpeeds(planned.values);
   const quick_fix_speed = validateExecSpeeds(
     quickFixLaneValues(planned.values)

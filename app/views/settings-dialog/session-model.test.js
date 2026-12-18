@@ -227,7 +227,7 @@ describe('session key lists', () => {
   test('mirrors the 17 server pin keys with orchestration first', () => {
     expect(BEAD_PIN_KEYS).toEqual([...ORCHESTRATION_KEYS, ...BEAD_APPLY_KEYS]);
     expect(BEAD_PIN_KEYS).toEqual([...SERVER_BEAD_PIN_KEYS]);
-    expect(BEAD_PIN_KEYS).toHaveLength(11);
+    expect(BEAD_PIN_KEYS).toHaveLength(12);
   });
 
   test('keeps workflow_mode out of the per-bead keys', () => {
@@ -271,13 +271,15 @@ describe('session key lists', () => {
     }
   });
 
-  test('maps exactly eleven preset fields onto the quick_fix lane', () => {
+  test('maps exactly twelve preset fields onto the quick_fix lane', () => {
     expect(QUICK_FIX_ORCHESTRATION_KEYS).toEqual([
+      'quick_fix_orchestration_runtime',
       'quick_fix_orchestration_model',
       'quick_fix_orchestration_effort',
       'quick_fix_orchestration_speed'
     ]);
     expect(QUICK_FIX_LANE_MAP).toEqual({
+      orchestration_runtime: 'quick_fix_orchestration_runtime',
       orchestration_model: 'quick_fix_orchestration_model',
       orchestration_effort: 'quick_fix_orchestration_effort',
       orchestration_speed: 'quick_fix_orchestration_speed',
@@ -310,7 +312,7 @@ describe('session key lists', () => {
 
   test('carries eleven keys in the general profile', () => {
     expect(GENERAL_PRESET_KEYS).toEqual([...SERVER_GENERAL_PRESET_KEYS]);
-    expect(GENERAL_PRESET_KEYS).toHaveLength(11);
+    expect(GENERAL_PRESET_KEYS).toHaveLength(12);
   });
 
   test('carries eleven canonical keys in the quick_fix profile', () => {
@@ -321,7 +323,7 @@ describe('session key lists', () => {
       'impl_review_effort',
       'impl_review_speed'
     ]);
-    expect(QUICK_FIX_PRESET_KEYS).toHaveLength(11);
+    expect(QUICK_FIX_PRESET_KEYS).toHaveLength(12);
   });
 
   test('leaves the six session review keys out of the quick_fix profile', () => {
@@ -653,7 +655,7 @@ describe('buildPresetDiff', () => {
     ]);
   });
 
-  test('compares exactly the sixteen keys one general apply writes', () => {
+  test('compares exactly the eleven keys one general apply writes', () => {
     const every_key = Object.fromEntries(
       [
         ...GENERAL_PRESET_KV_KEYS,
@@ -673,6 +675,7 @@ describe('buildPresetDiff', () => {
       'impl_model',
       'impl_effort',
       'impl_speed',
+      'orchestration_runtime',
       'orchestration_model',
       'orchestration_effort',
       'orchestration_speed'

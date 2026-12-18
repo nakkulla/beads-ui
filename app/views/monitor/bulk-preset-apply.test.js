@@ -278,6 +278,7 @@ describe('planBulkApply form path (UI-628r §4.2)', () => {
     expect(Object.values(plan.targets[0].queue_payload?.values || {})).toEqual([
       null,
       null,
+      null,
       null
     ]);
   });
