@@ -30465,11 +30465,15 @@ export function createScheduler(deps) {
     }
     if (snap.difficulty_input && !retry) {
       await readAssignmentDefaults(workspace, snap);
-      await deps.execPresetCoordinator.prepareController?.(
-        workspace,
-        snap,
-        'finalize'
-      );
+      try {
+        await deps.execPresetCoordinator.prepareController?.(
+          workspace,
+          snap,
+          'finalize'
+        );
+      } catch {
+        return { ok: false, reason: 'assignment_unavailable' };
+      }
     }
     const resolved = resolveDispatchSettings(
       workspace,

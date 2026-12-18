@@ -30,7 +30,8 @@ import {
 } from '../monitor/dep-candidates.js';
 import {
   ORCHESTRATION_KEYS,
-  QUICK_FIX_ORCHESTRATION_KEYS
+  QUICK_FIX_ORCHESTRATION_KEYS,
+  orchestrationEffortOptions
 } from '../settings-dialog/session-model.js';
 import { openDeferDialog } from '../worker/defer-dialog.js';
 import { openDifficulty } from '../worker/difficulty.js';
@@ -130,6 +131,11 @@ export function statusOptionsFor(status, pr_url) {
 
 /** Allowed priority values (handleUpdatePriority accepts a number 0..4). */
 const PRIORITY_OPTIONS = [0, 1, 2, 3, 4];
+const CONTROLLER_AXES = [
+  'orchestration_runtime',
+  'orchestration_model',
+  'orchestration_effort'
+];
 
 /**
  * Shared detail panel (spec §3). Opens as a right-side overlay from a board
@@ -203,6 +209,8 @@ export function createDetailPanel(mount_element, options) {
   }
   /** @type {Record<string, string>} */
   let exec_local = {};
+  let controller_notice = '';
+  let controller_busy = false;
   let selected_preset_id = '';
   let applying_preset = false;
   let effective_expanded = false;
@@ -1454,6 +1462,7 @@ export function createDetailPanel(mount_element, options) {
         for (const key of EXEC_KEYS) {
           delete exec_local[key];
         }
+        controller_notice = '';
         selected_preset_id = '';
         showToast('실행 프리셋을 적용했습니다.', 'success', 4000);
         return;
@@ -1698,6 +1707,93 @@ export function createDetailPanel(mount_element, options) {
     ev.preventDefault();
     ev.stopPropagation();
     void md_viewer.open(path, { missing_state });
+  }
+
+  function discardControllerDraft() {
+    for (const key of CONTROLLER_AXES) {
+      delete exec_local[key];
+    }
+    controller_notice = '';
+    doRender();
+  }
+
+  /** Keep incompatible intermediate edits local. Unchanged pins and inherited
+   * values must stay at their original layer.
+   *
+   * @param {string} key
+   * @param {string} value
+   */
+  async function onControllerChange(key, value) {
+    if (controller_busy || applying_preset || !current_id || !transport) {
+      return;
+    }
+    const draft = exec_local;
+    draft[key] = value;
+    const controller = Object.fromEntries(
+      CONTROLLER_AXES.filter((name) => Object.hasOwn(draft, name)).map(
+        (name) => [name, draft[name]]
+      )
+    );
+    const metadata = { ...current?.metadata, ...controller };
+    const defaults = execDefaults();
+    const prefix = metadata.route === 'quick_fix' ? 'quick_fix_' : '';
+    /** @param {string} name */
+    const field = (name) =>
+      metadata[name] || defaults[prefix + name] || defaults[name];
+    const runtime = field('orchestration_runtime');
+    const model = field('orchestration_model');
+    const effort = field('orchestration_effort');
+    const catalog = runnerCatalog();
+    const provider = modelRunnerOf(catalog, model);
+    if (provider && runtime && runtime !== 'auto' && runtime !== provider) {
+      controller_notice =
+        '런타임과 모델이 맞지 않아 아직 저장하지 않았습니다. 두 항목을 함께 확인하세요.';
+      doRender();
+      return;
+    }
+    if (
+      provider &&
+      effort &&
+      !orchestrationEffortOptions(catalog, provider, model).includes(effort)
+    ) {
+      controller_notice =
+        '선택한 모델에 맞는 추론 강도를 고르면 변경한 항목을 함께 저장합니다.';
+      doRender();
+      return;
+    }
+    controller_notice = '';
+    controller_busy = true;
+    doRender();
+    try {
+      const payload =
+        Object.keys(controller).length === 1
+          ? { id: current_id, key, value }
+          : { id: current_id, controller };
+      const response = await transport('update-exec-settings', payload);
+      if (draft !== exec_local) {
+        return;
+      }
+      const issue = /** @type {any} */ (
+        Array.isArray(response) ? response[0] : response
+      );
+      if (!issue || issue.id !== current_id) {
+        throw Error('controller readback failed');
+      }
+      current = issue;
+      for (const name of CONTROLLER_AXES) {
+        delete exec_local[name];
+      }
+    } catch {
+      if (draft === exec_local) {
+        controller_notice =
+          '총괄 설정 저장을 확인할 수 없습니다. 입력값을 유지했습니다.';
+      }
+    } finally {
+      if (draft === exec_local) {
+        controller_busy = false;
+        doRender();
+      }
+    }
   }
 
   /**
@@ -3738,14 +3834,21 @@ export function createDetailPanel(mount_element, options) {
               presets: execPresetState()?.presets || [],
               presets_loaded: execPresetState() !== null,
               preset_id: selected_preset_id,
-              preset_busy: applying_preset
+              controller_notice,
+              controller_busy: controller_busy || applying_preset,
+              preset_busy: applying_preset || controller_busy
             },
             {
               onToggle: (open) => {
                 effective_expanded = open;
                 doRender();
               },
+              onControllerDiscard: discardControllerDraft,
               onEdit: (key, value) => {
+                if (CONTROLLER_AXES.includes(key)) {
+                  void onControllerChange(key, value ?? '');
+                  return;
+                }
                 if (
                   key === 'impl_runtime' ||
                   key === 'impl_model' ||
@@ -3890,6 +3993,8 @@ export function createDetailPanel(mount_element, options) {
   return {
     hasDraft: () =>
       !!(
+        controller_notice ||
+        controller_busy ||
         comment_draft ||
         label_draft ||
         (editing_title && title_draft !== (current?.title || '')) ||
@@ -3909,6 +4014,8 @@ export function createDetailPanel(mount_element, options) {
       if (id !== current_id) {
         session_defaults = {};
         exec_local = {};
+        controller_notice = '';
+        controller_busy = false;
         place_menu_open = false;
         selected_preset_id = '';
         effective_expanded = false;
@@ -3941,6 +4048,8 @@ export function createDetailPanel(mount_element, options) {
       session_defaults = {};
       current = null;
       exec_local = {};
+      controller_notice = '';
+      controller_busy = false;
       place_menu_open = false;
       selected_preset_id = '';
       applying_preset = false;

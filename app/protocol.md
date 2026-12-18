@@ -209,9 +209,11 @@ timestamps.
 - `update-assignee` payload: `{ id, assignee }`
 - `edit-text` payload:
   `{ id, field: 'title'|'description'|'acceptance'|'notes'|'design', value }`
-- `update-exec-settings` payload: `{ id, key, value }` — execution-preference
-  metadata (the 12 keys + `workflow_mode`; `workflow_mode='standard'` unsets the
-  override key). Replaces the removed v3 `update-workflow-settings`.
+- `update-exec-settings` accepts `{ id, key, value }` or `{ id, controller }`.
+  `controller` contains the edited subset of `orchestration_runtime`,
+  `orchestration_model` and `orchestration_effort`. The server validates the
+  resulting settings including inherited values and speed before one issue
+  update. An empty string clears a pin. Omitted keys stay unchanged.
 - `create-issue` payload: `{ title, type?, priority?, description? }`
 - `delete-issue` payload: `{ id }`
 - `dep-add` / `dep-remove` payload: `{ a, b, view_id?, root_dir? }` (`a` depends
