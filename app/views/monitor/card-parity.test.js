@@ -32,6 +32,30 @@ import {
   writeHubRecord
 } from './card-parity-fixture.js';
 
+test('shows the recorded controller request in both running cards', async () => {
+  const attempts = rawQueue().attempts;
+  const difficulty = {
+    source: 'auto',
+    controller: {
+      status: 'ready',
+      selection: { model: 'astra', effort: 'high' }
+    }
+  };
+
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    attempts: { ...attempts, 'att-r1': { ...attempts['att-r1'], difficulty } }
+  });
+
+  for (const tab of [worker, monitor]) {
+    expect(
+      cardsByBead(tab)
+        .get('R-1')
+        ?.querySelector('[data-difficulty="assignment"]')
+        ?.textContent?.trim()
+    ).toBe('총괄 Astra · high 요청');
+  }
+});
+
 test('shows verification follow-ups on both tabs', async () => {
   const registry = await import('../../../server/registry-watcher.js');
   const workspaces = vi

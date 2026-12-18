@@ -150,6 +150,7 @@ export function isHttpOriginValue(value) {
 
 /** The three orchestration keys the workspace queue stores as values. */
 export const ORCHESTRATION_KEYS = [
+  'orchestration_runtime',
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed'
@@ -175,6 +176,7 @@ export const CHIP_PRESET_RESTORE_KEY = 'chip_preset_restore';
 
 /** Route-scoped queue keys used only for quick_fix dispatches. */
 export const QUICK_FIX_ORCHESTRATION_KEYS = [
+  'quick_fix_orchestration_runtime',
   'quick_fix_orchestration_model',
   'quick_fix_orchestration_effort',
   'quick_fix_orchestration_speed'
@@ -192,6 +194,7 @@ export const QUICK_FIX_ORCHESTRATION_KEYS = [
  * @type {Readonly<Record<string, string>>}
  */
 export const QUICK_FIX_LANE_MAP = Object.freeze({
+  orchestration_runtime: 'quick_fix_orchestration_runtime',
   orchestration_model: 'quick_fix_orchestration_model',
   orchestration_effort: 'quick_fix_orchestration_effort',
   orchestration_speed: 'quick_fix_orchestration_speed',
@@ -538,9 +541,7 @@ export function orchestrationEffortOptions(catalog, runtime, model) {
 }
 
 /**
- * Orchestration model options. The Worker tab's runtime selector is a UI-ONLY
- * grouping filter (spec §A/§D): the stored key stays `orchestration_model` and
- * the launch client is derived from it.
+ * Keep all controller models available while runtime inherits or stays open.
  *
  * @param {any} catalog
  * @param {string|null|undefined} runtime
@@ -548,9 +549,10 @@ export function orchestrationEffortOptions(catalog, runtime, model) {
  */
 export function orchestrationModelOptions(catalog, runtime) {
   const pairs = runnerModels(catalog);
-  const selected = runtime
-    ? pairs.filter(([runner]) => runner === runtime)
-    : pairs;
+  const selected =
+    runtime && runtime !== 'auto'
+      ? pairs.filter(([runner]) => runner === runtime)
+      : pairs;
   return selected.flatMap(([, models]) => models);
 }
 
@@ -828,6 +830,7 @@ export const PRESET_DIFF_LABELS = {
   impl_effort: '구현 effort',
   impl_speed: '구현 속도',
   impl_dispatch: '실행 방식',
+  orchestration_runtime: '총괄 런타임',
   orchestration_model: '워커 모델',
   orchestration_effort: '워커 effort',
   orchestration_speed: '워커 속도'

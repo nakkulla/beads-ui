@@ -1,0 +1,179 @@
+{
+  "schema_version": 1,
+  "assignment": {
+    "version": 1,
+    "tool": "workflow/scripts/assignment-selector.py",
+    "actions": [
+      "capabilities",
+      "select",
+      "lookup",
+      "finalize",
+      "local"
+    ],
+    "roles": [
+      "controller",
+      "implementation"
+    ],
+    "routes": [
+      "quick_fix",
+      "spec_backed",
+      "full_plan"
+    ],
+    "settings": {
+      "enable_auto_quick_fix_impl": {
+        "assignment_version": 1
+      },
+      "axes": [
+        "runtime",
+        "model",
+        "effort"
+      ],
+      "controller": [
+        "orchestration_runtime",
+        "orchestration_model",
+        "orchestration_effort"
+      ],
+      "implementation": [
+        "impl_runtime",
+        "impl_model",
+        "impl_effort"
+      ],
+      "precedence": [
+        "issue",
+        "issue_preset",
+        "route",
+        "general",
+        "default"
+      ],
+      "quick_fix_prefix": "quick_fix_",
+      "candidates": "execution-defaults.json#implementation.delegation",
+      "controller_pool": "harness",
+      "implementation_pool": "global",
+      "missing": "inherit",
+      "open": "auto"
+    },
+    "request": {
+      "required": [
+        "schema_version",
+        "role",
+        "route",
+        "workspace",
+        "unit",
+        "revision",
+        "settings_revision",
+        "axes",
+        "speed"
+      ],
+      "optional": [
+        "issue_id",
+        "request_id",
+        "intake_id",
+        "identity_status",
+        "controller_runtime",
+        "work",
+        "deliverable",
+        "verification",
+        "risks",
+        "difficulty_status",
+        "grade",
+        "scores",
+        "floors",
+        "defaults",
+        "transmission_allowed",
+        "protected",
+        "candidate_revision"
+      ],
+      "identity": [
+        "workspace",
+        "issue_id",
+        "role",
+        "request_id",
+        "unit"
+      ],
+      "identity_status": [
+        "new",
+        "resume",
+        "lost"
+      ],
+      "revision": "opaque_work_revision",
+      "settings_revision": "monotonic_nonnegative_integer",
+      "candidate_revision": "opaque_candidate_version",
+      "implementation_requires": [
+        "controller_runtime"
+      ],
+      "classification": [
+        "work",
+        "deliverable",
+        "verification",
+        "risks"
+      ],
+      "rubric": "issue-difficulty.json#issue_difficulty.rubric",
+      "summary": [
+        "role",
+        "work",
+        "deliverable",
+        "verification",
+        "risks",
+        "grade",
+        "scores",
+        "floors"
+      ],
+      "stop": [
+        "key_missing",
+        "http_401",
+        "http_403",
+        "http_429",
+        "http_529"
+      ],
+      "max_sends_per_target": 1
+    },
+    "result": {
+      "statuses": [
+        "missing",
+        "pending",
+        "ready",
+        "blocked",
+        "conflict",
+        "unsupported"
+      ],
+      "required": [
+        "schema_version",
+        "status"
+      ],
+      "ready": [
+        "axes",
+        "selection",
+        "input_digest",
+        "settings_revision",
+        "candidate_revision",
+        "reason"
+      ],
+      "selected": [
+        "runtime",
+        "family",
+        "model",
+        "model_id",
+        "tier",
+        "effort",
+        "effort_range",
+        "source",
+        "reason",
+        "table_version",
+        "pool_revision",
+        "assessment"
+      ],
+      "assessment": [
+        "requested",
+        "local",
+        "proposed",
+        "source",
+        "reason",
+        "selected"
+      ],
+      "observed": [
+        "actual_model",
+        "actual_effort"
+      ]
+    }
+  }
+}

@@ -19,6 +19,7 @@
  * @property {number} revision
  * @property {ExecPreset[]} presets
  * @property {Record<string, string|null>} [chip_bindings]
+ * @property {number} [assignment_version]
  * @property {Record<string, string|null>} [quick_fix_chip_bindings]
  */
 import { CHIP_BINDING_KEYS } from '../views/settings-dialog/session-model.js';
@@ -83,6 +84,10 @@ export function createExecPresetStore() {
       state = next_state
         ? {
             ...next_state,
+            ...(state?.assignment_version === 1 &&
+            next_state.assignment_version === undefined
+              ? { assignment_version: 1 }
+              : {}),
             chip_bindings: normalizeChipBindings(carried),
             quick_fix_chip_bindings: normalizeChipBindings(carried_quick_fix)
           }

@@ -19,7 +19,8 @@ import {
   sessionDefaultEnums,
   splitAgyWorkflowModels,
   validateExecSpeeds,
-  validateImplSettings
+  validateImplSettings,
+  validateOrchestrationPin
 } from '../worker/exec-enums.js';
 import { projectExecutionDefaults } from '../worker/execution-defaults.js';
 import { emitQueueChanged } from '../worker/queue-events.js';
@@ -433,6 +434,23 @@ async function beadSpeedWriteError(ws, id, patch) {
     execution_defaults: projectExecutionDefaults(catalog),
     route: metadata.route || null
   });
+  if (Object.keys(patch).some((key) => key.startsWith('orchestration_'))) {
+    const active = /** @type {any} */ (queue);
+    const prefix = metadata.route === 'quick_fix' ? 'quick_fix_' : '';
+    const fields = Object.fromEntries(
+      ['runtime', 'model', 'effort'].map((axis) => {
+        const key = 'orchestration_' + axis;
+        return [
+          key,
+          metadata[key] || active[prefix + key] || active[key] || undefined
+        ];
+      })
+    );
+    const check = validateOrchestrationPin(fields, { catalog });
+    if (!check.ok) {
+      return check.reason;
+    }
+  }
   const result = validateExecSpeeds(
     Object.fromEntries(
       Object.entries(rows).map(([name, row]) => [name, row.value])
@@ -443,50 +461,72 @@ async function beadSpeedWriteError(ws, id, patch) {
 }
 
 /**
- * Set or unset one of the 12 exec-preference metadata keys (+ workflow_mode) via
- * `bd update --set-metadata` / `--unset-metadata`. Selecting `standard` (or
- * clearing a value) removes the key rather than storing a literal.
+ * Save a single preference or a sparse controller draft in one bd update.
+ * Only an empty string clears a pin. Omitted fields are never written.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
 export async function handleUpdateExecSettings(ws, req) {
   log('update-exec-settings');
-  const { id, key, value } = /** @type {any} */ (req.payload || {});
+  const { id, key, value, controller } = /** @type {any} */ (req.payload || {});
+  const grouped = controller !== undefined;
   if (
     typeof id !== 'string' ||
-    id.length === 0 ||
-    typeof key !== 'string' ||
-    typeof value !== 'string'
+    !id.length ||
+    (grouped
+      ? key !== undefined ||
+        value !== undefined ||
+        !controller ||
+        typeof controller !== 'object' ||
+        Array.isArray(controller) ||
+        !Object.keys(controller).length ||
+        Object.entries(controller).some(
+          ([name, token]) =>
+            ![
+              'orchestration_runtime',
+              'orchestration_model',
+              'orchestration_effort'
+            ].includes(name) || typeof token !== 'string'
+        )
+      : typeof key !== 'string' || typeof value !== 'string')
   ) {
     ws.send(
       JSON.stringify(
         makeError(
           req,
           'bad_request',
-          'payload requires { id: string, key: string, value: string }'
+          'Expected one setting or a controller draft'
         )
       )
     );
     return;
   }
-  const invalid = validateExecSetting(key, value);
-  if (invalid) {
-    ws.send(JSON.stringify(makeError(req, 'bad_request', invalid)));
-    return;
+  /** @type {Record<string,string>} */
+  const patch = grouped ? controller : { [key]: value };
+  const args = ['update', id];
+  for (const [name, token] of Object.entries(patch)) {
+    const invalid = validateExecSetting(name, token);
+    if (invalid) {
+      ws.send(JSON.stringify(makeError(req, 'bad_request', invalid)));
+      return;
+    }
+    args.push(...buildExecSettingsArgs(id, name, token).slice(2));
   }
   if (
+    grouped ||
+    key === 'orchestration_effort' ||
     /^(orchestration|impl|spec_review|plan_review|impl_review)_(model|runtime|speed)$/.test(
       key
     )
   ) {
-    const speed_error = await beadSpeedWriteError(ws, id, { [key]: value });
+    const speed_error = await beadSpeedWriteError(ws, id, patch);
     if (speed_error) {
       ws.send(JSON.stringify(makeError(req, 'bad_request', speed_error)));
       return;
     }
   }
-  const res = await runBdInWorkspace(ws, buildExecSettingsArgs(id, key, value));
+  const res = await runBdInWorkspace(ws, args);
   if (res.code !== 0) {
     ws.send(
       JSON.stringify(makeError(req, 'bd_error', res.stderr || 'bd failed'))
@@ -522,6 +562,16 @@ export async function handleUpdateExecSettings(ws, req) {
       )
     );
     return;
+  }
+  if (grouped || key.startsWith('orchestration_')) {
+    const root = targetWorkspaceOf(ws, {});
+    if (root) {
+      void import('./difficulty-handlers.js')
+        .then(({ prepareAssignments }) =>
+          prepareAssignments(root, [shown.data])
+        )
+        .catch(() => {});
+    }
   }
   ws.send(JSON.stringify(makeOk(req, shown.data)));
   try {

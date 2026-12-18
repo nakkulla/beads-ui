@@ -175,6 +175,37 @@ async function request(payload = {}) {
   expect(reply.ok).toBe(true);
   return reply.payload;
 }
+test('previews only verified classifications with empty acceptance criteria and never sends on read', async () => {
+  issue.metadata.issue_difficulty = {
+    schema_version: 1,
+    current: {
+      ...proposal,
+      classification: {
+        work: ['visual_acceptance'],
+        verification: 'judgment',
+        risks: ['authorization'],
+        deliverable: 'change'
+      }
+    },
+    history: []
+  };
+
+  const [first, again] = await Promise.all([
+    request({ id: issue.id }),
+    request({ id: issue.id })
+  ]);
+
+  const fields = first.groups[0].rows[0].fields;
+  expect(fields).toMatchObject({
+    summary: expect.stringContaining('visual_acceptance'),
+    verification: expect.stringContaining('judgment'),
+    risks: expect.stringContaining('authorization')
+  });
+  expect(JSON.stringify(fields)).not.toContain(issue.title);
+  expect(again.groups[0].rows[0].fields).toEqual(fields);
+  expect(sendToProvider).not.toHaveBeenCalled();
+});
+
 test('skips hidden roots before monitor preview reads while keeping the current worker and policy scope', async () => {
   const other = join(root_dir, 'other');
   sharedVisibleWorkspacesStore().setVisibility(root_dir, false);
@@ -301,7 +332,9 @@ test('rejects bulk rerating even with a matching individual preview version', as
 test('lets a verified shared member preview, pin and replace a rating through projected list and show replies', async () => {
   const first = (await request()).groups[0].rows[0];
   expect(first.revision).toBe(REVISION);
-  expect(first.fields.summary).toBe(issue.title);
+  expect(first.fields.summary).toContain('미상');
+  expect(first.fields.verification).toContain('미상');
+  expect(JSON.stringify(first.fields)).not.toContain(issue.title);
   expect(sendToProvider).not.toHaveBeenCalled();
   const pin = await request({
     action: 'manual',

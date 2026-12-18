@@ -1281,6 +1281,88 @@ describe('createBulkPane 관측 (UI-e1ta §3)', () => {
 });
 
 describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
+  test('keeps each repository runtime and skips a pending read in a recipe', async () => {
+    const { host, pane, calls } = setup({
+      rows: [
+        row({
+          assignment_version: 1,
+          session_defaults_revision: 'one',
+          orchestration_model: 'opus',
+          session_defaults: { impl_model: 'sol', impl_speed: 'fast' }
+        }),
+        row({
+          root_dir: WS_B,
+          name: 'repo-b',
+          assignment_version: 1,
+          session_defaults_revision: 'two',
+          orchestration_model: 'sol',
+          session_defaults: { impl_runtime: 'auto' }
+        }),
+        row({
+          root_dir: WS_C,
+          name: 'repo-c',
+          assignment_version: 1,
+          session_defaults_state: 'pending'
+        })
+      ]
+    });
+    pane.render('execution');
+
+    click(host, '[data-assignment-recipe="keep"]');
+    click(host, '[data-assignment-apply]');
+    await settle();
+
+    const patches = calls
+      .filter(([type]) => type === 'apply-impl-preset-global')
+      .map(([, data]) => [data.root_dir, data.assignment_patch]);
+    const axes = {
+      orchestration_model: 'auto',
+      orchestration_effort: 'auto',
+      impl_model: 'auto',
+      impl_effort: 'auto'
+    };
+    expect(patches).toEqual([
+      [
+        WS_A,
+        { ...axes, orchestration_runtime: 'claude', impl_runtime: 'codex' }
+      ],
+      [WS_B, { ...axes, orchestration_runtime: 'codex', impl_runtime: 'auto' }]
+    ]);
+  });
+
+  test('keeps the quick fix model provider ahead of a different general runtime', async () => {
+    const { host, pane, calls } = setup({
+      rows: [
+        row({
+          assignment_version: 1,
+          session_defaults_revision: 'one',
+          orchestration_model: 'opus',
+          session_defaults: {
+            impl_runtime: 'claude',
+            quick_fix_impl_model: 'sol'
+          }
+        })
+      ]
+    });
+    pane.render('execution');
+    const quick = qb(host);
+
+    click(quick, '[data-assignment-recipe="keep"]');
+    click(quick, '[data-assignment-apply]');
+    await settle();
+
+    expect(payloadsOf(calls, 'apply-impl-preset-global')).toMatchObject([
+      {
+        applies_to: 'quick_fix',
+        assignment_patch: {
+          impl_runtime: 'codex',
+          impl_model: 'auto',
+          impl_effort: 'auto'
+        }
+      }
+    ]);
+  });
+
   test('offers only repository execution controls', () => {
     const { host, pane } = setup();
 
@@ -1290,7 +1372,7 @@ describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
       Array.from(host.querySelectorAll('[data-execution-subtab]'), (el) =>
         el.getAttribute('data-execution-subtab')
       )
-    ).toEqual(['worker', 'quick_fix', 'session_review', 'difficulty']);
+    ).toEqual(['worker', 'quick_fix', 'session_review']);
   });
 
   test('applies session review rows without writing a preset or queue value', async () => {

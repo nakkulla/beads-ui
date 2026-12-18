@@ -778,6 +778,10 @@ export function createLiveBd(config) {
         bead_id,
         ready,
         difficulty_input: difficultyBead(issue).difficulty_input,
+        orchestration_runtime:
+          typeof md.orchestration_runtime === 'string'
+            ? md.orchestration_runtime
+            : undefined,
         ...(include_issue || sharedMarked(md)
           ? { placement_issue: issue }
           : {}),

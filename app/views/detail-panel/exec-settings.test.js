@@ -265,12 +265,11 @@ describe('views/detail-panel/exec-settings key surface (dotfiles-mqcj)', () => {
     expect(
       mount.querySelectorAll('[data-exec-settings-advanced] select[data-key]')
     ).toHaveLength(6);
-    expect(EXEC_KEYS).toHaveLength(9);
+    expect(EXEC_KEYS).toHaveLength(10);
     expect(
       EXEC_ADVANCED_GROUPS.find((group) => group.id === 'review')?.keys
     ).toHaveLength(3);
-    // 16, not 15: the label table also carries the per-bead-only workflow_mode.
-    expect(Object.keys(EXEC_SETTING_PRESENTATION)).toHaveLength(16);
+    expect(Object.keys(EXEC_SETTING_PRESENTATION)).toHaveLength(17);
   });
 
   test('counts non-default advanced values in the fold summary', () => {

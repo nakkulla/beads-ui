@@ -149,14 +149,19 @@ export function normalizeSessionDefaults(raw, options = {}) {
     ...KV_ONLY_SESSION_DEFAULT_ENUMS
   };
   for (const [key, value] of Object.entries(raw)) {
-    if (key === 'schema') {
+    if (key === 'schema' || (key === 'assignment_version' && value === 1)) {
       continue;
     }
     if (!WORKSPACE_KV_KEYS.includes(key)) {
       warnings.push(`unknown_key:${key}`);
       continue;
     }
-    if (!isValidSessionDefaultValue(key, value, enums)) {
+    if (
+      (raw.assignment_version !== 1 &&
+        ['quick_fix_impl_runtime', 'quick_fix_impl_model'].includes(key) &&
+        value === 'auto') ||
+      !isValidSessionDefaultValue(key, value, enums)
+    ) {
       warnings.push(`invalid_value:${key}`);
       continue;
     }
@@ -235,6 +240,12 @@ export function mergeSessionDefaults(current, patch) {
     } else {
       next[key] = value;
     }
+  }
+  if (
+    patch.quick_fix_impl_runtime === 'auto' ||
+    patch.quick_fix_impl_model === 'auto'
+  ) {
+    next.assignment_version = 1;
   }
   return next;
 }

@@ -540,6 +540,24 @@ describe('프리셋 값 편집 (UI-c6hsz)', () => {
     }
   );
 
+  test('saves an explicit controller runtime with both open axes', async () => {
+    const { transport } = mount({ ...SNAPSHOT, assignment_version: 1 });
+    button('preset-create').click();
+    enterName('자동');
+    choose('orchestration_runtime', 'claude');
+    choose('orchestration_model', 'auto');
+    choose('orchestration_effort', 'auto');
+
+    button('preset-values-save').click();
+    await settle();
+
+    expect(transport.mock.calls[0][1].settings).toMatchObject({
+      orchestration_runtime: 'claude',
+      orchestration_model: 'auto',
+      orchestration_effort: 'auto'
+    });
+  });
+
   test('saves a Gemini orchestration id and reviewer token without UI filters', async () => {
     const { transport } = mount(SNAPSHOT);
     button('preset-create').click();

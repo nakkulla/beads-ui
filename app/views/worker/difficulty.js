@@ -101,6 +101,32 @@ export function difficultyChip(item) {
 /** @param {any} item */
 export function assignmentChip(item) {
   const d = item.difficulty;
+  const controller = d?.controller;
+  if (controller) {
+    if (controller.status !== 'ready') {
+      return chip(
+        item,
+        controller.status === 'blocked' ? '총괄 배정 불가' : '총괄 배정 중',
+        'assignment'
+      );
+    }
+    const model = controller.selection?.model;
+    if (!model) {
+      return '';
+    }
+    const label = model[0].toUpperCase() + model.slice(1);
+    const launched =
+      d.recorded || ['running', 'pr_wait', 'done'].includes(item.lane);
+    return chip(
+      item,
+      '총괄 ' +
+        label +
+        ' · ' +
+        (controller.selection.effort || 'CLI 기본') +
+        (launched ? ' 요청' : ' 예정'),
+      'assignment'
+    );
+  }
   return d?.source
     ? chip(
         item,
@@ -234,6 +260,120 @@ function historyRow(item) {
   </div>`;
 }
 
+/** @type {Record<string,string>} */
+const BASIS = {
+  fixed: '직접 지정',
+  fixed_model: '고정 모델로 결정',
+  jev: 'JEV',
+  controller: '기존 기준',
+  default: '저장소 또는 실행 기본값',
+  policy: '보호 규칙',
+  supported_range: '지원 범위 보정',
+  standard: '일반',
+  deep: '심층',
+  expert: '최고난도',
+  diagnostic_minimum: '진단 강도 하한 적용',
+  nearest_supported_effort: '지원하는 가장 가까운 강도',
+  diagnostic_range_limit: '지원 범위 안에서 최대 강도',
+  explicit_only: '직접 지정 전용 모델 제외',
+  protected_change: '보호 대상 변경',
+  preferred_runtime_ineligible: '우선 도구 사용 불가',
+  transmission_denied: '외부 전송 금지',
+  insufficient_evidence: '판단 근거 부족',
+  timeout: '응답 시간 초과',
+  input_changed: '판정 입력 변경',
+  delivery_unknown: '전송 결과 미확인',
+  model_unavailable: '현재 모델 사용 불가',
+  selector_unavailable: '선택기 사용 불가',
+  unsupported_effort: '지원하지 않는 강도',
+  provider_model_mismatch: '도구와 모델이 맞지 않음',
+  no_implementation_candidates: '지원하는 후보 없음'
+};
+
+/** @param {string} reason */
+function decisionReason(reason) {
+  if (reason?.endsWith('_uncalibrated')) {
+    return '검증 전 · 기존 기준 적용';
+  }
+  if (reason?.endsWith('_low_confidence')) {
+    return '신뢰도 부족 · 기존 기준 적용';
+  }
+  return BASIS[reason] || '판정 사용 불가';
+}
+
+/** @param {any} assignment */
+function controllerDetails(assignment) {
+  const controller = assignment.controller;
+  if (!controller) {
+    return '';
+  }
+  const selected = controller.selection;
+  const keys = ['runtime', 'model', 'effort'];
+  const values = assignment.values;
+  return html`<div class="difficulty-stack">
+    <strong
+      >총괄 요청 ·
+      ${keys
+        .map((key) => controller.axes?.[key] || 'CLI 기본')
+        .join(' / ')}</strong
+    >
+    <div>난이도 · ${gradeText(assignment) || '미상'}</div>
+    ${assignment.legacy ? '이전 방식 · 난이도별 연결' : ''}
+    ${controller.status === 'ready' && selected
+      ? html`
+          ${selected.tier
+            ? html`<div>
+                판단 수준 · ${BASIS[selected.tier] || selected.tier} · 후보표
+                v${selected.table_version} · 강도 ${selected.effort_range?.min}
+                ~ ${selected.effort_range?.max}
+              </div>`
+            : ''}
+          <div>
+            선택 · ${selected.runtime} / ${selected.model} /
+            ${selected.effort || 'CLI 기본'}
+          </div>
+          ${keys.map((key, index) => {
+            const a = selected.assessment?.[key];
+            const source = a?.source || selected.source?.[key];
+            return html`<div>
+              ${['런타임', '모델', '추론 강도'][index]} ·
+              ${BASIS[source] || '미확인'}
+              ${a?.proposed ? ' · JEV 제안 ' + a.proposed : ''}
+              ${a?.reason?.length
+                ? ' · ' + a.reason.map(decisionReason).join(' · ')
+                : ''}
+            </div>`;
+          })}
+          ${controller.reason === 'selector_unavailable'
+            ? decisionReason(controller.reason)
+            : ''}
+        `
+      : controller.status === 'blocked'
+        ? '배정 불가 · ' + decisionReason(controller.reason)
+        : '총괄 배정 중'}
+    ${assignment.observed_effort
+      ? html`<div>총괄 실측 강도 · ${assignment.observed_effort}</div>`
+      : ''}
+    ${assignment.dispatch === 'main'
+      ? '총괄이 직접 구현'
+      : assignment.units?.length
+        ? assignment.units.map(
+            (/** @type {any} */ unit, /** @type {number} */ index) =>
+              html`<div>
+                위임 구현 ${index + 1} · ${unit.model || '미확인'} ·
+                ${unit.effort || '강도 미확인'}
+              </div>`
+          )
+        : html`<div>
+            위임 구현 ·
+            ${values.impl_model && values.impl_model !== 'auto'
+              ? values.impl_model
+              : '작업별 자동'}
+            · ${values.impl_effort || '기본 강도'}
+          </div>`}
+  </div>`;
+}
+
 /** @param {any} assignment
  * @param {string} heading */
 function assignmentDetails(assignment, heading) {
@@ -249,6 +389,7 @@ function assignmentDetails(assignment, heading) {
       ${SOURCES[assignment.source]}
       ${assignment.mismatch ? '· 추천과 다름' : ''}
     </summary>
+    ${controllerDetails(assignment)}
     ${assignment.session_read_failed
       ? html`<div class="ui-notice ui-notice--warn">
           저장소의 구현·리뷰 설정을 읽지 못해 이 실행의 기본값을 확인할 수
@@ -260,14 +401,22 @@ function assignmentDetails(assignment, heading) {
           ${STATUS[assignment.reason] || assignment.reason}
         </div>`
       : ''}
-    ${[...keys].map(
-      (key) =>
-        html`<div>
-          ${key} · 추천 ${recommended[key] || '—'} → ${values[key] || '—'}
-          (${SOURCES[assignment.sources?.[key]] || '미확인'})
-        </div>`
-    )}
-    ${assignment.observed_effort &&
+    ${[...keys]
+      .filter(
+        (key) =>
+          !assignment.controller ||
+          key.endsWith('_speed') ||
+          key.includes('_review_')
+      )
+      .map(
+        (key) =>
+          html`<div>
+            ${key} · 추천 ${recommended[key] || '—'} → ${values[key] || '—'}
+            (${SOURCES[assignment.sources?.[key]] || '미확인'})
+          </div>`
+      )}
+    ${!assignment.controller &&
+    assignment.observed_effort &&
     assignment.observed_effort !== values.orchestration_effort
       ? html`<div>관측한 effort · ${assignment.observed_effort}</div>`
       : ''}
@@ -282,6 +431,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   if (!transport) {
     return;
   }
+  const previous_focus = document.activeElement;
   const dialog = document.createElement('dialog');
   dialog.className = 'difficulty-dialog';
   dialog.setAttribute(
@@ -434,7 +584,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   /** @param {any} row */
   function details(row) {
     if (!row) {
-      return '';
+      return recorded ? assignmentDetails(recorded, '실행 기록') : '';
     }
     const history = Array.isArray(row.records?.history)
       ? row.records.history
@@ -450,10 +600,9 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
             ${[...history].reverse().map(historyRow)}
           </details>`
         : ''}
-      ${assignmentDetails(recorded, '실행 기록')}${assignmentDetails(
-        row.difficulty,
-        '다음 실행'
-      )}
+      ${recorded
+        ? assignmentDetails(recorded, '실행 기록')
+        : assignmentDetails(row.difficulty, '다음 실행')}
       ${row.editable
         ? html`<div class="difficulty-line">
             <label
@@ -472,29 +621,6 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
                       value=${key}
                       ?selected=${(row.manual?.grade || '') === key}
                     >
-                      ${name}
-                    </option>`
-                )}
-              </select></label
-            >
-            <label
-              >배정 방식
-              <select
-                class="ui-select"
-                ?disabled=${busy}
-                @change=${(/** @type {Event} */ e) =>
-                  manual(row, {
-                    mode: /** @type {HTMLSelectElement} */ (e.target).value
-                  })}
-              >
-                ${Object.entries({
-                  inherit: '저장소 따르기',
-                  fixed: '고정',
-                  effort: 'effort만 자동',
-                  preset: '프리셋 자동'
-                }).map(
-                  ([key, name]) =>
-                    html`<option value=${key} ?selected=${row.mode === key}>
                       ${name}
                     </option>`
                 )}
@@ -731,6 +857,9 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
     () => {
       stopped = true;
       dialog.remove();
+      if (previous_focus instanceof HTMLElement) {
+        previous_focus.focus({ preventScroll: true });
+      }
     },
     { once: true }
   );

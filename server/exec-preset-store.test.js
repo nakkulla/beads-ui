@@ -882,7 +882,7 @@ describe('exec-preset-store profiles', () => {
     });
   });
 
-  test('rejects an auto implementation runtime in a quick_fix preset', () => {
+  test('stores open controller and implementation axes in a quick_fix preset', () => {
     const store = createExecPresetStore({
       filePath: path.join(tmp_dir, 'exec-presets.json')
     });
@@ -891,10 +891,19 @@ describe('exec-preset-store profiles', () => {
       expected_revision: 0,
       name: '자동 런타임',
       applies_to: 'quick_fix',
-      settings: { impl_runtime: 'auto' }
+      settings: {
+        impl_runtime: 'auto',
+        impl_model: 'auto',
+        orchestration_runtime: 'auto',
+        orchestration_model: 'auto',
+        orchestration_effort: 'auto'
+      }
     });
 
-    expect(result.applied).toBe(false);
+    expect(result.applied).toBe(true);
+    expect(store.snapshot().presets[0].settings).toEqual(
+      result.presets[0].settings
+    );
   });
 
   test('rejects a prefixed quick_fix key in a general preset', () => {

@@ -169,6 +169,7 @@ function hiddenValueKeys(main, catalog, targets) {
 
 /**
  * @typedef {object} ValueEdit
+ * @property {boolean} automatic
  * @property {string|null} id
  * @property {string} name
  * @property {'general'|'quick_fix'} profile
@@ -203,7 +204,7 @@ function valueChoices(edit, values, catalog, projection, disabled_models) {
   const impl_models = implModelOptions(
     catalog,
     impl_runtime ?? undefined
-  ).filter((model) => !quick_fix || model !== AUTO_LITERAL);
+  ).filter((model) => edit.automatic || !quick_fix || model !== AUTO_LITERAL);
   const runtimes = orchestrationRuntimeOptions(catalog);
   const orchestration_models = orchestrationModelOptions(
     catalog,
@@ -249,10 +250,12 @@ function valueChoices(edit, values, catalog, projection, disabled_models) {
   });
   const reviewer = reviewModel(values.impl_review_model, projection);
   return {
-    orchestration_runtime: runtimes,
-    orchestration_model: values.orchestration_runtime
-      ? groupModels(orchestration_models)
-      : [],
+    orchestration_runtime: edit.automatic ? ['auto', ...runtimes] : runtimes,
+    orchestration_model: edit.automatic
+      ? ['auto', ...groupModels(orchestration_models)]
+      : values.orchestration_runtime
+        ? groupModels(orchestration_models)
+        : [],
     orchestration_effort: AGY_WORKFLOW_FAMILIES.includes(
       values.orchestration_model
     )
@@ -261,16 +264,17 @@ function valueChoices(edit, values, catalog, projection, disabled_models) {
           catalog,
           values.orchestration_runtime,
           values.orchestration_model
-        ).filter((effort) => effort !== AUTO_LITERAL),
+        ).filter((effort) => edit.automatic || effort !== AUTO_LITERAL),
     orchestration_speed: presetSpeedOptions(
       catalog,
       speed_targets.orchestration_speed
     ),
     impl_dispatch: IMPL_DISPATCHES,
-    impl_runtime: quick_fix
-      ? IMPL_RUNTIMES.filter((runtime) => runtime !== AUTO_LITERAL)
-      : IMPL_RUNTIMES,
-    impl_model: impl_runtime ? groupModels(impl_models) : [],
+    impl_runtime:
+      quick_fix && !edit.automatic
+        ? IMPL_RUNTIMES.filter((runtime) => runtime !== AUTO_LITERAL)
+        : IMPL_RUNTIMES,
+    impl_model: impl_runtime || edit.automatic ? groupModels(impl_models) : [],
     impl_effort: AGY_WORKFLOW_FAMILIES.includes(values.impl_model)
       ? [AUTO_LITERAL, ...familyEfforts(values.impl_model)]
       : implEffortOptions(catalog, values.impl_runtime, values.impl_model),
@@ -484,8 +488,11 @@ export function createPresetManageSection(host, options) {
       settings.orchestration_model = pair.family;
       settings.orchestration_effort = pair.effort;
     }
-    settings.orchestration_runtime =
-      modelRuntime(catalog, settings.orchestration_model) ?? '';
+    const automatic = options.implPresetStore?.get()?.assignment_version === 1;
+    if (!automatic) {
+      settings.orchestration_runtime =
+        modelRuntime(catalog, settings.orchestration_model) ?? '';
+    }
     settings.impl_review_runtime =
       modelRuntime(
         catalog,
@@ -495,6 +502,7 @@ export function createPresetManageSection(host, options) {
         )
       ) ?? '';
     value_edit = {
+      automatic,
       id: preset?.id ?? null,
       name: preset?.name ?? '',
       profile,
@@ -539,6 +547,11 @@ export function createPresetManageSection(host, options) {
             : settings[model_key];
         // A preset can leave delegation runtime implicit and derive it from its model.
         if (
+          !(
+            edit.automatic &&
+            prefix !== 'impl_review' &&
+            (!value || value === 'auto' || model === 'auto')
+          ) &&
           !(prefix === 'impl' && (!value || value === AUTO_LITERAL)) &&
           modelRuntime(catalog, model) !== value
         ) {
@@ -593,7 +606,9 @@ export function createPresetManageSection(host, options) {
     for (const key of hidden_keys) {
       delete settings[key];
     }
-    delete settings.orchestration_runtime;
+    if (!edit.automatic) {
+      delete settings.orchestration_runtime;
+    }
     delete settings.impl_review_runtime;
     if (AGY_WORKFLOW_FAMILIES.includes(settings.orchestration_model)) {
       if (!settings.orchestration_effort) {
@@ -612,6 +627,7 @@ export function createPresetManageSection(host, options) {
           : { id: edit.id, keep_applied_records: true }),
         name: edit.name.trim(),
         settings,
+        ...(edit.automatic ? { assignment_version: 1 } : {}),
         expected_revision: edit.revision
       },
       '프리셋 값 저장 실패'

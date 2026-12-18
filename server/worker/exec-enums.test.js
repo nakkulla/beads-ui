@@ -82,6 +82,21 @@ describe('validateExecSpeeds', () => {
 });
 
 describe('validateOrchestrationPin', () => {
+  test('locks explicit controller models while allowing open axes', () => {
+    const fixed = {
+      orchestration_model: 'astra',
+      orchestration_effort: 'auto'
+    };
+
+    const save = (/** @type {string} */ runtime) =>
+      validateImplPresetSettings({ ...fixed, orchestration_runtime: runtime });
+
+    expect(save('auto')).toEqual({ ok: true });
+    expect(save('claude')).toEqual({
+      ok: false,
+      reason: 'provider_model_mismatch'
+    });
+  });
   test.each(['general', 'quick_fix'])(
     'rejects Claude fast and accepts Codex fast in the %s preset',
     (applies_to) => {
@@ -120,10 +135,7 @@ describe('validateOrchestrationPin', () => {
       { orchestration_effort: 'ultra', orchestration_speed: 'fast' },
       { ok: true }
     ],
-    [
-      { orchestration_effort: 'auto' },
-      { ok: false, reason: 'invalid_orchestration_effort' }
-    ],
+    [{ orchestration_effort: 'auto' }, { ok: true }],
     [
       { orchestration_speed: 'turbo' },
       { ok: false, reason: 'invalid_orchestration_speed' }
@@ -139,7 +151,7 @@ describe('validateOrchestrationPin', () => {
     }
   );
 
-  test.each(['missing-model', 'auto', '', null, 42])(
+  test.each(['missing-model', '', null, 42])(
     'rejects unknown catalog model %j',
     (model) => {
       const catalog = resolveCatalog({ warn: () => {} });
@@ -193,6 +205,7 @@ describe('validateOrchestrationPin', () => {
 
 /** The 15 workspace-global-capable exec keys (workflow_mode excluded). */
 const EXPECTED_KEYS = [
+  'orchestration_runtime',
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed',
@@ -207,8 +220,8 @@ const EXPECTED_KEYS = [
 describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
   test('orders the 17 issue pin keys with orchestration first', () => {
     expect(BEAD_PIN_KEYS).toEqual([...ORCHESTRATION_KEYS, ...BEAD_APPLY_KEYS]);
-    expect(BEAD_PIN_KEYS).toHaveLength(11);
-    expect(new Set(BEAD_PIN_KEYS).size).toBe(11);
+    expect(BEAD_PIN_KEYS).toHaveLength(12);
+    expect(new Set(BEAD_PIN_KEYS).size).toBe(12);
   });
 
   test('keeps account pins outside every preset and exec axis', () => {
@@ -224,9 +237,9 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
     }
   });
 
-  test('keeps eleven keys in each preset profile', () => {
-    expect(GENERAL_PRESET_KEYS).toHaveLength(11);
-    expect(QUICK_FIX_PRESET_KEYS).toHaveLength(11);
+  test('keeps twelve keys in each preset profile', () => {
+    expect(GENERAL_PRESET_KEYS).toHaveLength(12);
+    expect(QUICK_FIX_PRESET_KEYS).toHaveLength(12);
 
     expect(GENERAL_PRESET_KEYS).toEqual(
       BEAD_PIN_KEYS.filter(
@@ -240,7 +253,7 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
   });
 
   test('carries orchestration plus the five implementation keys in the quick_fix profile', () => {
-    expect(QUICK_FIX_PRESET_KEYS).toHaveLength(11);
+    expect(QUICK_FIX_PRESET_KEYS).toHaveLength(12);
 
     expect(QUICK_FIX_PRESET_KEYS).toEqual([
       ...ORCHESTRATION_KEYS,
@@ -429,19 +442,28 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
     }
   });
 
-  test('offers the catalog model tokens to quick_fix_impl_model without auto', () => {
+  test('offers versioned auto alongside catalog model tokens', () => {
     const catalog = resolveCatalog({ warn: () => {} });
 
     const session_enums = sessionDefaultEnums(catalog);
 
     expect(session_enums.quick_fix_impl_model).toEqual([
+      'auto',
       ...Object.keys(catalog.model_index),
       'neon',
       'carbon',
       'argon',
       'hydrogen'
     ]);
-    expect(session_enums.quick_fix_impl_model).not.toContain('auto');
+    expect(
+      normalizeSessionDefaults({ quick_fix_impl_model: 'auto' }).values
+    ).toEqual({});
+    expect(
+      normalizeSessionDefaults({
+        assignment_version: 1,
+        quick_fix_impl_model: 'auto'
+      }).values
+    ).toEqual({ quick_fix_impl_model: 'auto' });
   });
 
   test('mirrors every quick_fix session enum from the contract', () => {
@@ -454,6 +476,7 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
       'main'
     ]);
     expect(session_enums.quick_fix_impl_runtime).toEqual([
+      'auto',
       'claude',
       'codex',
       'agy'
@@ -550,25 +573,25 @@ describe('worker/exec-enums preset profiles', () => {
     });
   });
 
-  test('rejects an auto runtime in the quick_fix profile while the general profile takes it', () => {
+  test('accepts an auto runtime in both profiles', () => {
     const quick_fix = validateImplPresetSettings(
       { impl_runtime: 'auto' },
       { applies_to: 'quick_fix' }
     );
     const general = validateImplPresetSettings({ impl_runtime: 'auto' });
 
-    expect(quick_fix).toEqual({ ok: false, reason: 'invalid_impl_runtime' });
+    expect(quick_fix).toEqual({ ok: true });
     expect(general).toEqual({ ok: true });
   });
 
-  test('rejects an auto model in the quick_fix profile while the general profile takes it', () => {
+  test('accepts an auto model in both profiles', () => {
     const quick_fix = validateImplPresetSettings(
       { impl_model: 'auto' },
       { applies_to: 'quick_fix' }
     );
     const general = validateImplPresetSettings({ impl_model: 'auto' });
 
-    expect(quick_fix).toEqual({ ok: false, reason: 'invalid_impl_model' });
+    expect(quick_fix).toEqual({ ok: true });
     expect(general).toEqual({ ok: true });
   });
 
@@ -782,7 +805,10 @@ describe('worker/exec-enums execSettingEnums (catalog-driven)', () => {
 
     const table = execSettingEnums(catalog);
 
-    expect(table.orchestration_model).toEqual(Object.keys(catalog.model_index));
+    expect(table.orchestration_model).toEqual([
+      'auto',
+      ...Object.keys(catalog.model_index)
+    ]);
     expect(table.impl_model).toEqual([
       ...Object.keys(catalog.model_index),
       'neon',
@@ -798,6 +824,7 @@ describe('worker/exec-enums execSettingEnums (catalog-driven)', () => {
     const table = execSettingEnums(resolveCatalog({ warn: () => {} }));
 
     expect(table.orchestration_effort).toEqual([
+      'auto',
       'low',
       'medium',
       'high',
@@ -1282,7 +1309,12 @@ describe('worker/exec-enums agy write paths (UI-ufgo Phase 4)', () => {
     expect(IMPL_RUNTIMES).toContain('agy');
     expect(REVIEW_STEP_MODELS).toContain('neon');
     expect(PLAN_REVIEW_MODELS).toContain('neon');
-    expect(table.quick_fix_impl_runtime).toEqual(['claude', 'codex', 'agy']);
+    expect(table.quick_fix_impl_runtime).toEqual([
+      'auto',
+      'claude',
+      'codex',
+      'agy'
+    ]);
     expect(table.quick_fix_impl_review_model).toContain('neon');
   });
 

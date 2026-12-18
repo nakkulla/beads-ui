@@ -687,7 +687,7 @@ describe('effective-settings card', () => {
     expect(summary.textContent).toContain('5.6-sol');
     expect(summary.textContent).toContain('핀 0');
     expect(summary.textContent).toContain('전역 0');
-    expect(summary.textContent).toContain('기본 12');
+    expect(summary.textContent).toContain('기본 13');
     expect(
       summary.querySelector('.detail-effective__summary')?.getAttribute('title')
     ).toContain('gpt-5.6-sol');
@@ -951,7 +951,7 @@ describe('effective-settings card', () => {
     ).toBe('핀 1');
     expect(
       mount.querySelector('.detail-effective__count--base')?.textContent
-    ).toBe('기본 7');
+    ).toBe('기본 8');
     panel.destroy();
   });
 
@@ -1006,6 +1006,63 @@ describe('effective-settings card', () => {
     ).toContain('1');
     panel.destroy();
   });
+
+  test.each([
+    ['runtime', 'model'],
+    ['model', 'runtime']
+  ])(
+    'keeps a conflicting %s draft until the %s and effort can be saved together',
+    async (first, second) => {
+      const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+      const controller = {
+        orchestration_runtime: 'claude',
+        orchestration_model: 'opus',
+        orchestration_effort: 'high'
+      };
+      const transport = vi.fn(async (/** @type {string} */ type) =>
+        type === 'update-exec-settings'
+          ? { ...BASE_ISSUE, metadata: controller }
+          : []
+      );
+      const { panel } = seed(mount, {
+        queue: {
+          assignment_version: 1,
+          orchestration_runtime: 'codex',
+          orchestration_model: 'sol',
+          orchestration_effort: 'medium'
+        },
+        transport
+      });
+      await settle();
+      await openEffective(mount);
+      transport.mockClear();
+      /** @param {string} axis */
+      function edit(axis) {
+        const key = 'orchestration_' + axis;
+        const select = /** @type {HTMLSelectElement} */ (
+          mount.querySelector('[data-edit-key="' + key + '"]')
+        );
+        select.value = /** @type {Record<string,string>} */ (controller)[key];
+        select.dispatchEvent(new Event('change'));
+      }
+
+      edit(first);
+      await settle();
+      edit(second);
+      await settle();
+
+      expect(transport).not.toHaveBeenCalled();
+      expect(panel.hasDraft()).toBe(true);
+      expect(mount.querySelector('[data-controller-notice]')).not.toBeNull();
+      edit('effort');
+      await settle();
+      expect(transport.mock.calls).toEqual([
+        ['update-exec-settings', { id: 'UI-1', controller }]
+      ]);
+      expect(panel.hasDraft()).toBe(false);
+      panel.destroy();
+    }
+  );
 
   test('writes workflow_mode=standard as a literal, not a deletion', async () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));

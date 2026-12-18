@@ -36,6 +36,7 @@ import {
   AGY_FAMILIES,
   agyFamilyEffort
 } from './agy-model-list.js';
+import { assignmentInstallation } from './assignment-contract.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import {
   catalogEfforts,
@@ -118,8 +119,7 @@ export const IMPL_RUNTIMES = ['auto', 'claude', 'codex', 'agy'];
 export const STORED_IMPL_RUNTIMES = IMPL_RUNTIMES;
 
 /**
- * `quick_fix_impl_runtime` choices: the contract's quick_fix runtimes, which
- * have no `auto` because the provider is derived from the model token.
+ * Compatible legacy quick fix runtimes before the assignment v1 handshake.
  *
  * @type {ReadonlyArray<string>}
  */
@@ -270,11 +270,12 @@ export const WORKSPACE_KV_KEYS = [
 ];
 
 /**
- * The three orchestration keys stored directly as workspace queue values.
+ * The four controller settings stored directly in the queue.
  *
  * @type {ReadonlyArray<string>}
  */
 export const ORCHESTRATION_KEYS = [
+  'orchestration_runtime',
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed'
@@ -313,6 +314,7 @@ export const CHIP_PRESET_RESTORE_KEY = 'chip_preset_restore';
 
 /** Route-scoped queue keys used only for quick_fix dispatches. */
 export const QUICK_FIX_ORCHESTRATION_KEYS = [
+  'quick_fix_orchestration_runtime',
   'quick_fix_orchestration_model',
   'quick_fix_orchestration_effort',
   'quick_fix_orchestration_speed'
@@ -330,6 +332,7 @@ export const QUICK_FIX_ORCHESTRATION_KEYS = [
  * @type {Readonly<Record<string, string>>}
  */
 export const QUICK_FIX_LANE_MAP = Object.freeze({
+  orchestration_runtime: 'quick_fix_orchestration_runtime',
   orchestration_model: 'quick_fix_orchestration_model',
   orchestration_effort: 'quick_fix_orchestration_effort',
   orchestration_speed: 'quick_fix_orchestration_speed',
@@ -441,8 +444,7 @@ export function presetKvKeysFor(applies_to) {
  * `auto` literal to their catalog vocabulary; every other key reuses the
  * existing metadata enum so the kv layer cannot diverge from the pin layer.
  *
- * `quick_fix_impl_model` takes bare catalog tokens: the contract forbids `auto`
- * there because runtime is DERIVED from the token's catalog uniqueness.
+ * Quick fix opens the provider and model axes only with a compatible installed selector.
  *
  * @param {ResolvedCatalog} [catalog]
  * @returns {Record<string, ReadonlyArray<string>>}
@@ -476,8 +478,12 @@ export function sessionDefaultEnums(catalog = runtimeCatalog()) {
     impl_effort: [AUTO_LITERAL, ...base.impl_effort],
     impl_speed: IMPL_SPEEDS,
     quick_fix_impl_dispatch: IMPL_DISPATCHES,
-    quick_fix_impl_runtime: QUICK_FIX_IMPL_RUNTIMES,
-    quick_fix_impl_model: base.impl_model,
+    quick_fix_impl_runtime: assignmentInstallation()
+      ? IMPL_RUNTIMES
+      : QUICK_FIX_IMPL_RUNTIMES,
+    quick_fix_impl_model: assignmentInstallation()
+      ? [AUTO_LITERAL, ...base.impl_model]
+      : base.impl_model,
     quick_fix_impl_effort: [AUTO_LITERAL, ...base.impl_effort],
     quick_fix_impl_speed: IMPL_SPEEDS,
     quick_fix_impl_review_model: REVIEW_STEP_MODELS,
@@ -574,19 +580,9 @@ function workflowModelRunner(catalog, model) {
 /**
  * Allowed values per preset key, for one profile.
  *
- * The three orchestration keys reuse the queue-facing execution table in BOTH
- * profiles. That is not a simplification: the retired
- * `quick_fix_orchestration_*` entries resolved through
- * {@link QUICK_FIX_LANE_MAP} to those same three lists, so the two profiles
- * genuinely share one orchestration vocabulary.
- *
- * The profiles differ on the implementation axis only, and that difference is
- * the contract's (ADR 0012), carried over key for key from the
- * `quick_fix_impl_*` rows of {@link sessionDefaultEnums}: `general` reuses the
- * session table, which adds the `auto` literal to runtime, model, and effort,
- * while `quick_fix` takes `claude`|`codex` with no `auto` runtime and bare
- * catalog tokens with no `auto` model, because there the provider is DERIVED
- * from the model token.
+ * Controller keys share one vocabulary. Implementation keys use the
+ * session table for the requested profile, including assignment v1 support
+ * for quick fix runtime and model auto.
  *
  * @param {unknown} applies_to
  * @param {ResolvedCatalog} [catalog]
@@ -730,7 +726,8 @@ export function validateImplPresetSettings(settings, options = {}) {
     }
   }
 
-  return validateExecSpeeds(settings, catalog);
+  const check = validateExecSpeeds(settings, catalog);
+  return check.ok ? validateOrchestrationPin(settings, { catalog }) : check;
 }
 
 /**
@@ -740,6 +737,7 @@ export function validateImplPresetSettings(settings, options = {}) {
  * @type {ReadonlyArray<string>}
  */
 export const EXEC_SETTING_KEYS = [
+  'orchestration_runtime',
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed',
@@ -928,12 +926,28 @@ export function validateExecSettings(settings, options = {}) {
 export function validateOrchestrationPin(settings, options = {}) {
   const catalog = options.catalog ?? runtimeCatalog();
   const enums = execSettingEnums(catalog);
-  const model = settings.orchestration_model;
+  const model =
+    settings.orchestration_model === AUTO_LITERAL
+      ? undefined
+      : settings.orchestration_model;
+  const runtime = settings.orchestration_runtime;
+  if (
+    model !== undefined &&
+    runtime &&
+    runtime !== 'auto' &&
+    modelRunner(catalog, model) &&
+    modelRunner(catalog, model) !== runtime
+  ) {
+    return { ok: false, reason: 'provider_model_mismatch' };
+  }
   if (model !== undefined && !modelRunner(catalog, model)) {
     return { ok: false, reason: 'invalid_orchestration_model' };
   }
   if (model !== undefined) {
-    enums.orchestration_effort = modelOrchestrationEfforts(catalog, model);
+    enums.orchestration_effort = [
+      AUTO_LITERAL,
+      ...modelOrchestrationEfforts(catalog, model)
+    ];
     enums.orchestration_speed = modelSpeedTiers(catalog, model);
   }
   for (const key of ORCHESTRATION_KEYS) {
@@ -980,8 +994,9 @@ export function execSettingEnums(catalog = runtimeCatalog()) {
     }
   }
   return {
-    orchestration_model: models,
-    orchestration_effort: orchestration_efforts,
+    orchestration_runtime: [AUTO_LITERAL, ...Object.keys(catalog.runners)],
+    orchestration_model: [AUTO_LITERAL, ...models],
+    orchestration_effort: [AUTO_LITERAL, ...orchestration_efforts],
     orchestration_speed: catalogSpeedTiers(catalog),
     impl_review_model: REVIEW_STEP_MODELS,
     impl_review_effort: REVIEW_EFFORTS,

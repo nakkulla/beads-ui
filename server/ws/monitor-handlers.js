@@ -1181,6 +1181,16 @@ export function buildMonitorWorkspacesState(
       // (UI-8ncz §5).
       provider_limit_policy: queue.provider_limit_policy,
       ...(queue.difficulty_supported ? { difficulty_supported: true } : {}),
+      ...(queue.assignment_version
+        ? {
+            assignment_version: queue.assignment_version,
+            orchestration_runtime: queue.orchestration_runtime ?? null,
+            quick_fix_orchestration_runtime:
+              queue.quick_fix_orchestration_runtime ?? null,
+            assignment_profiles: queue.assignment_profiles,
+            difficulty_policy: queue.difficulty_policy
+          }
+        : {}),
       placement_strategy: queue.placement_strategy,
       auto_position: true,
       queue_actions: 1,

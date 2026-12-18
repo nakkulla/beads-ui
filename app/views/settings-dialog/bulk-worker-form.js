@@ -78,7 +78,7 @@ const HOLD_LABEL = { mixed: '갈림 — 유지', pending: '미확인 — 유지'
 /** The badge the preset-only row carries instead of an observation (§4). */
 const PRESET_ONLY_BADGE = '프리셋에만 담김 · 저장소에는 안 씀';
 
-/** A workspace quick_fix runtime is concrete; `inherit` has no controller. */
+/** Concrete quick fix runtime choices for pre-assignment servers. */
 const QUICK_FIX_IMPL_RUNTIMES = ['claude', 'codex', 'agy'];
 
 /** Disabled copy for a server that never had the quick_fix lane. */
@@ -241,6 +241,7 @@ export function createBulkWorkerForm({
   /** The UI-only orchestration provider axis; `null` = derive it. */
   /** @type {string|null} */
   let runtime_pick = null;
+  const supportsAssignment = () => firstRow()?.assignment_version === 1;
 
   /**
    * @param {Record<string, any>} row
@@ -400,6 +401,9 @@ export function createBulkWorkerForm({
    * @returns {string|null}
    */
   function orchestrationRuntime() {
+    if (supportsAssignment()) {
+      return resolutionOf().orchestration_runtime || null;
+    }
     if (runtime_pick !== null) {
       return runtime_pick;
     }
@@ -591,7 +595,12 @@ export function createBulkWorkerForm({
     cleared_speeds.delete(key);
     edited.add(key);
     writeValue(key, value === UNSET ? undefined : value);
-    pruneHiddenSpeeds(key);
+    if (
+      !supportsAssignment() ||
+      !/^(quick_fix_)?(impl|orchestration)_(runtime|model|effort)$/u.test(key)
+    ) {
+      pruneHiddenSpeeds(key);
+    }
     notifyChange();
   }
 
@@ -636,7 +645,9 @@ export function createBulkWorkerForm({
     for (const coupled of coupled_keys) {
       writeValue(coupled, narrowed[coupled]);
     }
-    pruneHiddenSpeeds(key);
+    if (!supportsAssignment()) {
+      pruneHiddenSpeeds(key);
+    }
     notifyChange();
   }
 
@@ -754,7 +765,10 @@ export function createBulkWorkerForm({
     for (const key of keys) {
       if (
         applied.has(key) &&
-        (profile !== 'session_review' ||
+        ((key !== 'orchestration_runtime' &&
+          key !== 'quick_fix_orchestration_runtime') ||
+          supportsAssignment()) &&
+        ((profile !== 'session_review' && !supportsAssignment()) ||
           edited.has(key) ||
           cleared_speeds.has(key))
       ) {
@@ -975,41 +989,57 @@ export function createBulkWorkerForm({
   function orchestrationGroup(visibility, disabled) {
     const catalog = catalogOf();
     const runtime = orchestrationRuntime();
-    const models = orchestrationModelOptions(catalog, runtime);
+    const models = [
+      ...(supportsAssignment() ? ['auto'] : []),
+      ...orchestrationModelOptions(catalog, runtime)
+    ];
     const efforts = orchestrationEffortOptions(
       catalog,
       runtime,
       values.orchestration_model || AUTO_LITERAL
-    ).filter((effort) => effort !== AUTO_LITERAL);
+    ).filter((effort) => supportsAssignment() || effort !== AUTO_LITERAL);
     return html`<div
       class="settings-dialog__group"
       data-bulk-group="orchestration"
     >
-      <div class="settings-dialog__group-title">오케스트레이션</div>
-      <div class="settings-dialog__row">
-        <span class="settings-dialog__row-label">런타임</span>
-        <span class="settings-dialog__controls">
-          <select
-            class="ui-select ui-select--bare"
-            aria-label="런타임"
-            data-bulk-key="orchestration_runtime"
-            ?disabled=${disabled}
-            .value=${live(runtime || UNSET)}
-            @change=${(/** @type {Event} */ ev) =>
-              onOrchestrationRuntimeChange(
-                String(/** @type {HTMLSelectElement} */ (ev.target).value)
-              )}
-          >
-            ${orchestrationRuntimeOptions(catalog).map(
-              (option) =>
-                html`<option value=${option} ?selected=${option === runtime}>
-                  ${option}
-                </option>`
-            )}
-          </select>
-          <span class="settings-dialog__hint">이 provider의 모델만 냅니다</span>
-        </span>
-      </div>
+      <div class="settings-dialog__group-title">총괄</div>
+      ${supportsAssignment()
+        ? selectRow(
+            'orchestration_runtime',
+            '런타임',
+            ['auto', ...orchestrationRuntimeOptions(catalog)],
+            onValueChange,
+            disabled
+          )
+        : html`<div class="settings-dialog__row">
+            <span class="settings-dialog__row-label">런타임</span>
+            <span class="settings-dialog__controls">
+              <select
+                class="ui-select ui-select--bare"
+                aria-label="런타임"
+                data-bulk-key="orchestration_runtime"
+                ?disabled=${disabled}
+                .value=${live(runtime || UNSET)}
+                @change=${(/** @type {Event} */ ev) =>
+                  onOrchestrationRuntimeChange(
+                    String(/** @type {HTMLSelectElement} */ (ev.target).value)
+                  )}
+              >
+                ${orchestrationRuntimeOptions(catalog).map(
+                  (option) =>
+                    html`<option
+                      value=${option}
+                      ?selected=${option === runtime}
+                    >
+                      ${option}
+                    </option>`
+                )}
+              </select>
+              <span class="settings-dialog__hint"
+                >이 provider의 모델만 냅니다</span
+              >
+            </span>
+          </div>`}
       ${selectRow(
         'orchestration_model',
         '모델',
@@ -1181,7 +1211,7 @@ export function createBulkWorkerForm({
       catalog,
       null,
       null
-    ).filter((effort) => effort !== AUTO_LITERAL);
+    ).filter((effort) => supportsAssignment() || effort !== AUTO_LITERAL);
     return html`<div
       class="settings-dialog__group"
       data-bulk-group="quick_fix_orchestration"
@@ -1195,10 +1225,25 @@ export function createBulkWorkerForm({
             : QUICK_FIX_UNSUPPORTED}</span
         >
       </div>
+      ${supportsAssignment()
+        ? quickFixRow(
+            'quick_fix_orchestration_runtime',
+            '런타임',
+            ['auto', ...orchestrationRuntimeOptions(catalog)],
+            onValueChange,
+            disabled
+          )
+        : ''}
       ${quickFixRow(
         'quick_fix_orchestration_model',
         '모델',
-        orchestrationModelOptions(catalog, null),
+        [
+          ...(supportsAssignment() ? ['auto'] : []),
+          ...orchestrationModelOptions(
+            catalog,
+            values.quick_fix_orchestration_runtime
+          )
+        ],
         onValueChange,
         disabled
       )}
@@ -1234,10 +1279,9 @@ export function createBulkWorkerForm({
   function quickFixImplGroup(visibility, disabled) {
     const catalog = catalogOf();
     const supported = quickFixSupported();
-    // Every catalog token, runtime-independent: the delegation runtime is
-    // DERIVED from this key's model, so the 위임 대상 row must not narrow it.
+    // A quick fix model can supply the runtime when the route omits one.
     const models = implModelOptions(catalog, undefined).filter(
-      (token) => token !== AUTO_LITERAL
+      (token) => supportsAssignment() || token !== AUTO_LITERAL
     );
     const efforts = implEffortOptions(catalog, undefined, undefined);
     return html`<div
@@ -1263,7 +1307,7 @@ export function createBulkWorkerForm({
             ${quickFixRow(
               'quick_fix_impl_runtime',
               '위임 대상',
-              QUICK_FIX_IMPL_RUNTIMES,
+              supportsAssignment() ? IMPL_RUNTIMES : QUICK_FIX_IMPL_RUNTIMES,
               onValueChange,
               disabled
             )}

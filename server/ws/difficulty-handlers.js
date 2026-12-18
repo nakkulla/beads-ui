@@ -3,9 +3,11 @@
  * @import {RequestEnvelope} from '../../app/protocol.js'
  */
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { canonicalJson } from '../../app/data/keyed-patch.js';
 import { makeError, makeOk } from '../../app/protocol.js';
+import { isWorkerIneligible } from '../../app/utils/worker-eligibility.js';
 import { requireBdJsonCapabilityForWorkspace } from '../bd-effect-gate.js';
 import { normalizeIssueList } from '../list-adapters.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
@@ -14,6 +16,7 @@ import {
   normalizeSessionDefaults
 } from '../session-defaults.js';
 import { sharedVisibleWorkspacesStore } from '../visible-workspaces-store.js';
+import { assignmentInstallation } from '../worker/assignment-contract.js';
 import {
   createDifficultyRequests,
   eligibleIssues
@@ -30,7 +33,6 @@ import {
   QUICK_FIX_ORCHESTRATION_KEYS,
   execSettingEnums
 } from '../worker/exec-enums.js';
-import { sanitizeOutput } from '../worker/output-sanitize.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import { resolveSharedSpec } from '../worker/shared-spec.js';
 import { stateHome } from '../worker/state-paths.js';
@@ -53,9 +55,6 @@ import { targetWorkspaceOf } from './workspace-target.js';
  * @param {any[]} issues
  */
 export function difficultyProjection(root_dir, queue, issues) {
-  if (!installation) {
-    return {};
-  }
   const coordinator = getWorkerRuntime().execPresetCoordinator;
   const presets = coordinator.snapshot();
   const session = cachedSessionDefaultsFor(root_dir).values;
@@ -79,6 +78,9 @@ export function difficultyProjection(root_dir, queue, issues) {
         status,
         grade,
         rating_source,
+        controller,
+        dispatch,
+        legacy,
         source,
         name,
         reason,
@@ -90,6 +92,9 @@ export function difficultyProjection(root_dir, queue, issues) {
         status,
         grade,
         rating_source,
+        controller,
+        dispatch,
+        legacy,
         source,
         name,
         reason,
@@ -99,7 +104,11 @@ export function difficultyProjection(root_dir, queue, issues) {
       };
     }
   }
-  return { difficulty_supported: true, difficulty_assignments: assignments };
+  return {
+    difficulty_supported: !!installation,
+    difficulty_assignments: assignments,
+    ...(assignmentInstallation() ? { assignment_version: 1 } : {})
+  };
 }
 
 /** @param {string} action
@@ -134,30 +143,85 @@ function outboundFields(issue) {
   if (!installation) {
     return null;
   }
-  const fields = {
-    summary: String(issue.title || '').trim(),
-    verification: String(issue.acceptance_criteria || '검증 조건 미상')
-      .trim()
-      .replace(/\s+/gu, ' '),
-    risks:
-      '유형 ' +
-      (issue.issue_type || '미상') +
-      ' · 우선순위 ' +
-      (issue.priority ?? '미상')
+  const input = difficultyBead(
+    issue,
+    issue.revision || inputRevision(issue)
+  ).difficulty_input;
+  if (input.transmission_allowed === false || input.protected) {
+    return null;
+  }
+  const c = input.classification;
+  return {
+    summary: [
+      c?.work?.join(', ') || '작업 미상',
+      c?.deliverable || '산출물 미상'
+    ].join(' · '),
+    verification: c?.verification || '검증 조건 미상',
+    risks: c?.risks?.join(', ') || '위험 미상'
   };
-  for (const [key, value] of Object.entries(fields)) {
-    if (
-      !value ||
-      value.length > installation.contract.request.fields[key] ||
-      sanitizeOutput(value) !== value ||
-      /[\r\n]|(?:https?:|op:)\/\/|(?:\/Users\/|\/home\/|~\/)|\S+@\S+\.\S+|\b(?:bearer|sk-|github_pat_|gh[pousr]_|xox[baprs]-|AKIA)|PRIVATE KEY/iu.test(
-        value
-      )
-    ) {
-      return null;
+}
+
+/** Queue edits and verified scope changes start preparation. A projection only
+ * reads the local journal, even when no selection exists yet.
+ *
+ * @param {string} root
+ * @param {any[]} [rows]
+ */
+export function prepareAssignments(root, rows) {
+  const batch = randomUUID();
+  async function prepare() {
+    const { execPresetCoordinator: coordinator, queueStore } =
+      getWorkerRuntime();
+    const queue = /** @type {any} */ (queueStore.snapshot(root));
+    let issues = rows;
+    if (!issues) {
+      if (
+        !['', 'quick_fix_'].some((prefix) =>
+          ['runtime', 'model', 'effort'].some(
+            (axis) => queue[prefix + 'orchestration_' + axis] === 'auto'
+          )
+        )
+      ) {
+        return;
+      }
+      const read = await requestWorkspaceSnapshot(root, 'assignment-apply');
+      if (!read.ok || read.stale || !read.snapshot) {
+        return;
+      }
+      issues = read.snapshot.all;
+    }
+    for (const issue of issues) {
+      if (
+        issue.status !== 'open' ||
+        !issue.id ||
+        isWorkerIneligible(issue.labels)
+      ) {
+        continue;
+      }
+      try {
+        let revision = inputRevision(issue);
+        if (!revision && issue.metadata?.shared_spec) {
+          revision = (await resolveSharedSpec(root, issue, true)).revision;
+        }
+        const bead = difficultyBead(issue, revision);
+        if (!['quick_fix', 'spec_backed', 'full_plan'].includes(bead.route)) {
+          continue;
+        }
+        const planned = coordinator.resolveForDispatch(root, bead);
+        if (
+          !planned.ok ||
+          planned.exec.difficulty?.controller?.status !== 'pending'
+        ) {
+          continue;
+        }
+        await coordinator.prepareController(root, bead, 'select', batch);
+        fanout(root, queueStore.snapshot(root));
+      } catch {
+        // A failed optional preparation is recovered at launch for this issue.
+      }
     }
   }
-  return fields;
+  void prepare().catch(() => {});
 }
 
 /** @param {string} root_dir */
@@ -208,7 +272,7 @@ function project(issue, state, identity = inputRevision(issue), bulk = false) {
       issue.id,
       issue.status,
       issue.updated_at,
-      outboundFields(issue),
+      outboundFields({ ...issue, revision }),
       revision,
       issue.metadata || {},
       settings
@@ -219,7 +283,7 @@ function project(issue, state, identity = inputRevision(issue), bulk = false) {
     difficulty &&
     (!bulk || difficulty.status === 'unrated') &&
     !['read_error', 'unsupported'].includes(difficulty.status)
-      ? outboundFields(issue)
+      ? outboundFields({ ...issue, revision })
       : null;
   return {
     id: issue.id,
@@ -432,7 +496,13 @@ async function change(ws, input) {
     return service.stop(input);
   }
   if (input.action === 'manual' || input.action === 'apply') {
-    return service.apply(input, input.action === 'manual');
+    const applied = await service.apply(input, input.action === 'manual');
+    if (applied.status === 'applied') {
+      void read()
+        .then(({ issue }) => prepareAssignments(root_dir, [issue]))
+        .catch(() => {});
+    }
+    return applied;
   }
   if (!['lookup', 'submit'].includes(input.action)) {
     return { status: 'denied' };

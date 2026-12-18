@@ -50,9 +50,9 @@ import {
   departureSignature,
   warnsPinnedEmpty
 } from './active-login-status.js';
+import { createAssignmentControls } from './assignment-controls.js';
 import { appliedPresetFieldFor } from './bulk-observation.js';
 import { createCodexCreditControls } from './codex-credit-controls.js';
-import { createPolicyEditor } from './difficulty.js';
 import {
   SESSION_REVIEW_NOTICE,
   executionSubtabs
@@ -103,7 +103,7 @@ const UNSET = '';
 /** The three coupled implementation keys one runtime change re-narrows. */
 const IMPL_TARGET_KEYS = ['impl_runtime', 'impl_model', 'impl_effort'];
 
-/** A workspace quick_fix runtime is concrete; `inherit` has no controller yet. */
+/** Concrete quick fix runtime choices for pre-assignment servers. */
 const QUICK_FIX_IMPL_RUNTIMES = ['claude', 'codex', 'agy'];
 
 /** Copy a server with no quick_fix lane locks that whole tab with (§6.1). */
@@ -197,8 +197,7 @@ function isRecord(value) {
  * @property {() => void} [onOpenActiveAccount] - Switch the dialog to the
  * `활성 계정` tab; without it the status line has no link.
  * @property {(tab: string) => void} [openQuickDetail]
- * @property {()=>void} [openPresets]
- * @property {()=>boolean} [difficultySupported]
+ * @property {{get:()=>any}} [autoPoolStore]
  * @property {()=>boolean} [working]
  */
 
@@ -348,7 +347,12 @@ export function createExecutionPane(mount_element, binding) {
   let active_section = 'execution';
   /** @type {import('./execution-subtabs.js').ExecutionSubtab} */
   let execution_subtab = binding.executionSubtab || 'worker';
-  const policy_editor = createPolicyEditor(send, doRender, binding.openPresets);
+  const assignment_controls = createAssignmentControls(
+    send,
+    doRender,
+    (_root, res) => adoptPresetApply(res)
+  );
+  const supportsAssignment = () => queueOf()?.assignment_version === 1;
   let review_runtime = 'claude';
 
   let destroyed = false;
@@ -534,7 +538,10 @@ export function createExecutionPane(mount_element, binding) {
     session_loading = initial;
     doRender();
     try {
-      const res = await send('get-session-defaults', { ...rootPayload() });
+      const res = await send('get-session-defaults', {
+        ...rootPayload(),
+        ...(supportsAssignment() ? { with_revision: true } : {})
+      });
       if (
         !res ||
         !isCurrent(request_generation, request_root) ||
@@ -642,6 +649,7 @@ export function createExecutionPane(mount_element, binding) {
     const sent = { ...session_draft };
     try {
       const payload = {
+        ...(supportsAssignment() ? { assignment_version: 1 } : {}),
         values: patch,
         ...rootPayload(),
         ...(session_revision
@@ -884,7 +892,11 @@ export function createExecutionPane(mount_element, binding) {
     } else {
       session_draft[key] = value;
     }
-    const pruned = pruneHiddenSpeeds(key);
+    const pruned =
+      supportsAssignment() &&
+      /^(quick_fix_)?impl_(runtime|model|effort)$/u.test(key)
+        ? { queue: false }
+        : pruneHiddenSpeeds(key);
     doRender();
     queueSessionSave();
     if (pruned.queue) {
@@ -926,7 +938,9 @@ export function createExecutionPane(mount_element, binding) {
     writeImplTargetKey('impl_runtime', narrowed.impl_runtime);
     writeImplTargetKey('impl_model', narrowed.impl_model);
     writeImplTargetKey('impl_effort', narrowed.impl_effort);
-    pruneHiddenSpeeds();
+    if (!supportsAssignment()) {
+      pruneHiddenSpeeds();
+    }
     doRender();
     queueSessionSave();
   }
@@ -938,6 +952,9 @@ export function createExecutionPane(mount_element, binding) {
       return;
     }
     const baseline = {
+      orchestration_runtime: queue.orchestration_runtime ?? null,
+      quick_fix_orchestration_runtime:
+        queue.quick_fix_orchestration_runtime ?? null,
       orchestration_model: queue.orchestration_model ?? null,
       orchestration_effort: queue.orchestration_effort ?? null,
       orchestration_speed: queue.orchestration_speed ?? null,
@@ -958,6 +975,7 @@ export function createExecutionPane(mount_element, binding) {
       const res = await sendQueueCas(
         'worker-queue-set-orchestration-defaults',
         {
+          ...(supportsAssignment() ? { assignment_version: 1 } : {}),
           values: patch
         }
       );
@@ -982,7 +1000,9 @@ export function createExecutionPane(mount_element, binding) {
    */
   function onWorkerChange(key, value) {
     worker_draft[key] = value === UNSET ? null : value;
-    const pruned = pruneHiddenSpeeds();
+    const pruned = supportsAssignment()
+      ? { session: false }
+      : pruneHiddenSpeeds();
     doRender();
     void saveOrchestration();
     if (pruned.session) {
@@ -1051,6 +1071,17 @@ export function createExecutionPane(mount_element, binding) {
    * @returns {string|null}
    */
   function orchestrationRuntime() {
+    if (supportsAssignment()) {
+      const current = currentOrchestrationValues();
+      return (
+        current.orchestration_runtime ||
+        orchestrationRuntimeInitial(
+          runnerCatalog(),
+          current.orchestration_model,
+          null
+        )
+      );
+    }
     if (orchestration_runtime !== null) {
       return orchestration_runtime;
     }
@@ -1310,6 +1341,7 @@ export function createExecutionPane(mount_element, binding) {
     try {
       const res = selected
         ? await send('impl-preset-update', {
+            ...(supportsAssignment() ? { assignment_version: 1 } : {}),
             expected_revision: state.revision,
             id: selected.id,
             name,
@@ -1981,6 +2013,17 @@ export function createExecutionPane(mount_element, binding) {
             : '현재 화면의 실행 설정을 새 프리셋으로 저장합니다'
         } — ${PRESET_LIST_GLOBAL}`;
     return html`
+      ${assignment_controls.template(profile, [
+        {
+          ...queueOf(),
+          auto_pool: binding.autoPoolStore?.get(),
+          session_defaults_warnings: session_warnings,
+          root_dir: session_revision?.root_dir || root_dir,
+          session_defaults: session_baseline,
+          session_defaults_state: session_read ? 'ready' : 'pending',
+          session_defaults_revision: session_revision?.revision
+        }
+      ])}
       <div class="settings-dialog__preset-bar" data-preset-bar=${profile}>
         <select
           class="ui-select"
@@ -2068,37 +2111,56 @@ export function createExecutionPane(mount_element, binding) {
     const catalog = runnerCatalog();
     const orchestration = currentOrchestrationValues();
     const runtime = orchestrationRuntime();
-    const models = orchestrationModelOptions(catalog, runtime);
+    const models = [
+      ...(supportsAssignment() ? ['auto'] : []),
+      ...orchestrationModelOptions(
+        catalog,
+        supportsAssignment() ? orchestration.orchestration_runtime : runtime
+      )
+    ];
     const efforts = orchestrationEffortOptions(
       catalog,
-      runtime,
+      supportsAssignment() ? orchestration.orchestration_runtime : runtime,
       orchestration.orchestration_model || AUTO_LITERAL
-    ).filter((effort) => effort !== AUTO_LITERAL);
+    ).filter((effort) => supportsAssignment() || effort !== AUTO_LITERAL);
     return html`<div class="settings-dialog__group">
-      <div class="settings-dialog__group-title">오케스트레이션</div>
-      <div class="settings-dialog__row">
-        <span class="settings-dialog__row-label">런타임</span>
-        <span class="settings-dialog__controls">
-          <select
-            class="ui-select ui-select--bare"
-            aria-label="런타임"
-            data-key="orchestration_runtime"
-            .value=${live(runtime || UNSET)}
-            @change=${(/** @type {Event} */ ev) =>
-              onOrchestrationRuntimeChange(
-                String(/** @type {HTMLSelectElement} */ (ev.target).value)
-              )}
-          >
-            ${orchestrationRuntimeOptions(catalog).map(
-              (option) =>
-                html`<option value=${option} ?selected=${option === runtime}>
-                  ${option}
-                </option>`
-            )}
-          </select>
-          <span class="settings-dialog__hint">이 provider의 모델만 냅니다</span>
-        </span>
-      </div>
+      <div class="settings-dialog__group-title">총괄</div>
+      ${supportsAssignment()
+        ? selectRow(
+            'orchestration_runtime',
+            '런타임',
+            ['auto', ...orchestrationRuntimeOptions(catalog)],
+            onWorkerChange,
+            orchestration
+          )
+        : html`<div class="settings-dialog__row">
+            <span class="settings-dialog__row-label">런타임</span>
+            <span class="settings-dialog__controls">
+              <select
+                class="ui-select ui-select--bare"
+                aria-label="런타임"
+                data-key="orchestration_runtime"
+                .value=${live(runtime || UNSET)}
+                @change=${(/** @type {Event} */ ev) =>
+                  onOrchestrationRuntimeChange(
+                    String(/** @type {HTMLSelectElement} */ (ev.target).value)
+                  )}
+              >
+                ${orchestrationRuntimeOptions(catalog).map(
+                  (option) =>
+                    html`<option
+                      value=${option}
+                      ?selected=${option === runtime}
+                    >
+                      ${option}
+                    </option>`
+                )}
+              </select>
+              <span class="settings-dialog__hint"
+                >이 provider의 모델만 냅니다</span
+              >
+            </span>
+          </div>`}
       ${selectRow(
         'orchestration_model',
         '모델',
@@ -2108,7 +2170,7 @@ export function createExecutionPane(mount_element, binding) {
       )}
       ${selectRow(
         'orchestration_effort',
-        'effort',
+        '추론 강도',
         efforts,
         onWorkerChange,
         orchestration
@@ -2274,7 +2336,7 @@ export function createExecutionPane(mount_element, binding) {
       catalog,
       null,
       null
-    ).filter((effort) => effort !== AUTO_LITERAL);
+    ).filter((effort) => supportsAssignment() || effort !== AUTO_LITERAL);
     return html`<div
       class="settings-dialog__group"
       data-quick-fix-group="orchestration"
@@ -2286,10 +2348,25 @@ export function createExecutionPane(mount_element, binding) {
           >${'비어 있는 값은 일반 프로파일로 떨어집니다.'}</span
         >
       </div>
+      ${supportsAssignment()
+        ? quickFixRow(
+            'quick_fix_orchestration_runtime',
+            '런타임',
+            ['auto', ...orchestrationRuntimeOptions(catalog)],
+            onWorkerChange,
+            orchestration
+          )
+        : ''}
       ${quickFixRow(
         'quick_fix_orchestration_model',
         '모델',
-        orchestrationModelOptions(catalog, null),
+        [
+          ...(supportsAssignment() ? ['auto'] : []),
+          ...orchestrationModelOptions(
+            catalog,
+            orchestration.quick_fix_orchestration_runtime
+          )
+        ],
         onWorkerChange,
         orchestration
       )}
@@ -2324,10 +2401,9 @@ export function createExecutionPane(mount_element, binding) {
   function quickFixImplGroup(visibility) {
     const catalog = runnerCatalog();
     const disabled_title = quickFixDisabledTitle();
-    // Every catalog token, runtime-independent: the delegation runtime is
-    // DERIVED from this key's model, so the 위임 대상 row must not narrow it.
+    // A quick fix model can supply the runtime when the route omits one.
     const models = implModelOptions(catalog, undefined).filter(
-      (token) => token !== AUTO_LITERAL
+      (token) => supportsAssignment() || token !== AUTO_LITERAL
     );
     const efforts = implEffortOptions(catalog, undefined, undefined);
     return html`<div
@@ -2353,7 +2429,7 @@ export function createExecutionPane(mount_element, binding) {
             ${quickFixRow(
               'quick_fix_impl_runtime',
               '위임 대상',
-              QUICK_FIX_IMPL_RUNTIMES,
+              supportsAssignment() ? IMPL_RUNTIMES : QUICK_FIX_IMPL_RUNTIMES,
               onSessionChange,
               session_draft
             )}
@@ -2398,60 +2474,54 @@ export function createExecutionPane(mount_element, binding) {
    * @returns {TemplateResult}
    */
   function executionSection() {
-    const subtabs = executionSubtabs(
-      execution_subtab,
-      (tab) => {
-        execution_subtab = tab;
-        binding.onExecutionSubtabChange?.(tab);
-        doRender();
-      },
-      binding.difficultySupported?.()
-    );
+    const subtabs = executionSubtabs(execution_subtab, (tab) => {
+      execution_subtab = tab;
+      binding.onExecutionSubtabChange?.(tab);
+      doRender();
+    });
     if (session_loading) {
       return html`<div class="settings-dialog__empty">불러오는 중…</div>`;
     }
     const visibility = speedVisibility();
     return html`
       ${subtabs} ${sessionWarningBanner()} ${projectionBanner()}
-      ${execution_subtab === 'difficulty'
-        ? policy_editor.template([root_dir])
-        : execution_subtab === 'worker'
-          ? html`
-              <section class="settings-dialog__block" data-exec-block="worker">
-                <div class="settings-dialog__block-title">
-                  워커
-                  <span class="settings-dialog__hint"
-                    >Worker와 대화형 세션이 함께 쓰는 실행 프로파일</span
-                  >
-                </div>
-                ${presetStripTemplate('general')}
-                ${orchestrationGroup(visibility)} ${implGroup(visibility)}
-                ${reviewGatesGroup(visibility)} ${systemPromptSection()}
-              </section>
-            `
-          : execution_subtab === 'quick_fix'
-            ? html`<section
-                class="settings-dialog__block"
-                data-exec-block="quick_fix"
-                title=${quickFixDisabledTitle() || ''}
-              >
-                <div class="settings-dialog__block-title">quick fix</div>
-                ${supportsQuickFixLane()
-                  ? ''
-                  : html`<p class="settings-dialog__hint">
-                      ${QUICK_FIX_UNSUPPORTED}
-                    </p>`}
-                ${presetStripTemplate('quick_fix')}
-                ${quickFixOrchestrationGroup(visibility)}
-                ${quickFixImplGroup(visibility)} ${reviewGatesGroup(visibility)}
-              </section>`
-            : html`<section
-                class="settings-dialog__block"
-                data-exec-block="session_review"
-              >
-                <p class="settings-dialog__hint">${SESSION_REVIEW_NOTICE}</p>
-                ${reviewGatesGroup(visibility)}
-              </section>`}
+      ${execution_subtab === 'worker'
+        ? html`
+            <section class="settings-dialog__block" data-exec-block="worker">
+              <div class="settings-dialog__block-title">
+                워커
+                <span class="settings-dialog__hint"
+                  >Worker와 대화형 세션이 함께 쓰는 실행 프로파일</span
+                >
+              </div>
+              ${presetStripTemplate('general')}
+              ${orchestrationGroup(visibility)} ${implGroup(visibility)}
+              ${reviewGatesGroup(visibility)} ${systemPromptSection()}
+            </section>
+          `
+        : execution_subtab === 'quick_fix'
+          ? html`<section
+              class="settings-dialog__block"
+              data-exec-block="quick_fix"
+              title=${quickFixDisabledTitle() || ''}
+            >
+              <div class="settings-dialog__block-title">quick fix</div>
+              ${supportsQuickFixLane()
+                ? ''
+                : html`<p class="settings-dialog__hint">
+                    ${QUICK_FIX_UNSUPPORTED}
+                  </p>`}
+              ${presetStripTemplate('quick_fix')}
+              ${quickFixOrchestrationGroup(visibility)}
+              ${quickFixImplGroup(visibility)} ${reviewGatesGroup(visibility)}
+            </section>`
+          : html`<section
+              class="settings-dialog__block"
+              data-exec-block="session_review"
+            >
+              <p class="settings-dialog__hint">${SESSION_REVIEW_NOTICE}</p>
+              ${reviewGatesGroup(visibility)}
+            </section>`}
     `;
   }
 
@@ -2645,7 +2715,6 @@ export function createExecutionPane(mount_element, binding) {
 
   return {
     hasDraft: () =>
-      policy_editor.hasDraft() ||
       Object.keys(buildSessionDefaultsPatch(session_baseline, session_draft))
         .length > 0 ||
       Object.keys(accountPatch()).length > 0 ||

@@ -898,6 +898,43 @@ describe('external wait resume', () => {
     expect(env.launches).toHaveLength(0);
   });
 
+  test('records controller finalization refusal before reserving a session-owned external resume', async () => {
+    const notifyQueueChanged = vi.fn();
+    const env = fixture({
+      seed_prior: false,
+      snapshot: { difficulty_input: { status: 'rated', grade: 'complex' } },
+      record: {
+        owner: {
+          kind: 'session',
+          session_ref: 'missing',
+          session_pid: 3333,
+          session_start: AT
+        }
+      },
+      deps: {
+        notifyQueueChanged,
+        execPresetCoordinator: {
+          prepareController: async () => {
+            throw Error('exec_settings_changed');
+          }
+        }
+      }
+    });
+
+    const result = await env.scheduler.resumeExternalWait(WS, WAIT, {
+      mode: 'fresh'
+    });
+
+    expect(result).toEqual({ ok: false, reason: 'assignment_unavailable' });
+    expect(recordOf(env)?.resume).toMatchObject({
+      attempt_id: null,
+      reserved_at: null,
+      error: 'assignment_unavailable'
+    });
+    expect(notifyQueueChanged).toHaveBeenCalledWith(WS);
+    expect(env.launches).toHaveLength(0);
+  });
+
   test('claims a user-owned wait before launching a fresh Worker attempt', async () => {
     const env = fixture({
       seed_prior: false,

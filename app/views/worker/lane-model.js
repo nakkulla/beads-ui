@@ -5717,6 +5717,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
       if (run?.difficulty) {
         item.difficulty = {
           ...run.difficulty,
+          recorded: true,
+          units: run.delegation_sessions?.map((/** @type {any} */ unit) => ({
+            model: unit.model,
+            effort: unit.effort
+          })),
           observed_effort: run.observed_effort
         };
       } else if (planned) {
@@ -5728,7 +5733,12 @@ export function buildLanes(workspaces, workspaces_state, options) {
       }
     } else if (planned) {
       item.difficulty = planned;
-      if (planned.source === 'auto' || planned.source === 'mixed') {
+      if (
+        planned.controller?.status === 'pending' ||
+        planned.controller?.status === 'blocked'
+      ) {
+        item.exec_chips = undefined;
+      } else if (planned.source === 'auto' || planned.source === 'mixed') {
         item.exec_chips =
           execChipsFor(
             objectOf(state_by_root.get(item.root_dir)),

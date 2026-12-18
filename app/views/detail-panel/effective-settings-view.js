@@ -40,6 +40,7 @@ import {
   implModelOptions,
   joinAgyWorkflowModels,
   normalizeAppliesTo,
+  orchestrationEffortOptions,
   orchestrationModelOptions,
   speedVisible
 } from '../settings-dialog/session-model.js';
@@ -204,14 +205,16 @@ export function optionsForKey(key, effective, catalog) {
     case 'impl_speed':
     case 'orchestration_speed':
       return IMPL_SPEEDS;
+    case 'orchestration_runtime':
+      return IMPL_RUNTIMES;
     case 'orchestration_model':
-      return orchestrationModelOptions(catalog, null);
+      return ['auto', ...orchestrationModelOptions(catalog, null)];
     case 'orchestration_effort':
-      return implEffortOptions(
+      return orchestrationEffortOptions(
         catalog,
         undefined,
         /** @type {any} */ (effective.orchestration_model) || AUTO_LITERAL
-      ).filter((effort) => effort !== AUTO_LITERAL);
+      );
     default:
       return [];
   }
@@ -222,7 +225,7 @@ export function optionsForKey(key, effective, catalog) {
  * is expanded — the three-state editor.
  *
  * @param {EffectiveRow} row
- * @param {{ selected: unknown, expanded: boolean, options: ReadonlyArray<{ value: string, label: string, full_value: string|null }>, default_label: string, default_full_value: string|null, onEdit: (key: string, value: string|null) => void }} view
+ * @param {{ selected: unknown, expanded: boolean, controller_busy?: boolean, options: ReadonlyArray<{ value: string, label: string, full_value: string|null }>, default_label: string, default_full_value: string|null, onEdit: (key: string, value: string|null) => void }} view
  * @returns {TemplateResult}
  */
 function rowTemplate(row, view) {
@@ -245,7 +248,8 @@ function rowTemplate(row, view) {
           class="ui-select ui-select--bare detail-effective__edit"
           data-edit-key=${row.key}
           aria-label=${`${SETTING_LABELS[row.key] || row.key} 편집`}
-          ?disabled=${row.resolution === 'not_applicable'}
+          ?disabled=${row.resolution === 'not_applicable' ||
+          (view.controller_busy && row.key.startsWith('orchestration_'))}
           @change=${(/** @type {Event} */ ev) => {
             const next = String(
               /** @type {HTMLSelectElement} */ (ev.target).value
@@ -293,12 +297,15 @@ function rowTemplate(row, view) {
  *   presets_loaded: boolean,
  *   preset_id: string,
  *   preset_busy: boolean,
+ *   controller_busy?: boolean,
+ *   controller_notice?: string,
  * }} model
  * @param {{
  *   onToggle: (open: boolean) => void,
  *   onEdit: (key: string, value: string|null) => void,
  *   onPresetSelect: (id: string) => void,
- *   onPresetApply: () => void
+ *   onPresetApply: () => void,
+ *   onControllerDiscard?: ()=>void
  * }} handlers
  * @returns {TemplateResult}
  */
@@ -497,6 +504,22 @@ export function effectiveSettingsCardTemplate(model, handlers) {
           ${groups.map(
             (group) => html`
               <div class="detail-effective__subhead">${group.label}</div>
+              ${group.id === 'orchestration' && model.controller_notice
+                ? html`<div
+                    class="ui-notice ui-notice--warn"
+                    data-controller-notice
+                    role="alert"
+                  >
+                    ${model.controller_notice}
+                    <button
+                      type="button"
+                      class="op-btn"
+                      @click=${handlers.onControllerDiscard}
+                    >
+                      변경 취소
+                    </button>
+                  </div>`
+                : ''}
               ${rows
                 .filter((row) => group.keys.includes(row.key))
                 .map((row) => {
@@ -522,6 +545,7 @@ export function effectiveSettingsCardTemplate(model, handlers) {
                     controller_runtime: model.controller_runtime || null
                   });
                   return rowTemplate(row, {
+                    controller_busy: model.controller_busy,
                     selected: effective_values[row.key] ?? row.value,
                     expanded: model.expanded,
                     options: option_view.options,
@@ -559,6 +583,9 @@ function summaryTokens(effective, keys) {
       row.resolution === 'not_applicable' ||
       row.resolution === 'unavailable'
     ) {
+      continue;
+    }
+    if (key === 'orchestration_runtime' && row.source === 'base') {
       continue;
     }
     if (key.endsWith('_speed') && row.value === 'default') {

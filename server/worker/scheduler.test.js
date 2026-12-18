@@ -25501,6 +25501,157 @@ describe('scheduler resume (spec §1)', () => {
     };
   }
 
+  test.each([
+    ['claude', 'auto', 'auto', 'approved', 'opus', 'medium', 1],
+    ['auto', 'auto', 'auto', 'approved', 'opus', 'medium', 1],
+    ['auto', 'sonnet', 'auto', 'approved', 'sonnet', 'medium', 1],
+    ['claude', 'sonnet', 'high', 'approved', 'sonnet', 'high', 0],
+    ['claude', 'auto', 'auto', 'timeout', 'sonnet', 'medium', 1],
+    ['claude', 'auto', 'auto', 'unverified', 'sonnet', 'medium', 1]
+  ])(
+    'C1: freezes %s / %s / %s (%s) from the installed selector through launch and resume',
+    async (
+      runtime,
+      model,
+      effort,
+      scenario,
+      expected_model,
+      expected_effort,
+      count
+    ) => {
+      const store = makeQueueStore();
+      const tool = path.join(
+        os.homedir(),
+        '.codex/skills/workflow/scripts/assignment-selector.py'
+      );
+      const invoke = async (
+        /** @type {string} */ action,
+        /** @type {any} */ input
+      ) =>
+        JSON.parse(
+          execFileSync(
+            'python3',
+            ['test/assignment-selector.py', tool, action, String(scenario)],
+            {
+              input: JSON.stringify(input),
+              encoding: 'utf8',
+              timeout: 10000,
+              env: {
+                HOME: tmp_state,
+                XDG_STATE_HOME: tmp_state,
+                PATH: process.env.PATH,
+                PYTHONDONTWRITEBYTECODE: '1'
+              }
+            }
+          )
+        );
+      const coordinator = createExecPresetCoordinator({
+        queueStore: store,
+        presetStore: createExecPresetStore(),
+        invokeAssignment: invoke
+      });
+      seedExecDefaults(store, {
+        orchestration_runtime: runtime,
+        orchestration_model: model,
+        orchestration_effort: effort
+      });
+      const difficulty_input = {
+        status: 'rated',
+        grade: 'moderate',
+        mode: 'inherit',
+        revision: 'rev1'
+      };
+      const bead = { bead_id: 'B1', route: 'spec_backed', difficulty_input };
+      const env = setup({
+        store,
+        execPresetCoordinator: coordinator,
+        config: { B1: { ...bead, model: null, effort: null } }
+      });
+      seedQueue(store, ['B1']);
+      await coordinator.prepareController(WS, bead, 'select');
+      const card = /** @type {any} */ (coordinator.resolveForDispatch(WS, bead))
+        .exec.difficulty;
+      const sends = () =>
+        fs.existsSync(path.join(tmp_state, 'sends'))
+          ? fs
+              .readFileSync(path.join(tmp_state, 'sends'), 'utf8')
+              .trim()
+              .split('\n')
+          : [];
+
+      await env.scheduler.tick(WS);
+
+      expect(card.controller.selection).toMatchObject({
+        model: expected_model,
+        effort: expected_effort
+      });
+      expect(env.runner.settingsFor('B1')).toMatchObject({
+        model: expected_model,
+        effort: expected_effort
+      });
+      const first = /** @type {any} */ (
+        Object.values(store.snapshot(WS).attempts)[0]
+      );
+      expect(first.difficulty.controller).toEqual(card.controller);
+      if (scenario === 'approved' && model === 'auto') {
+        expect(card.controller.selection.assessment).toMatchObject({
+          model: { source: 'jev' },
+          effort: { source: 'controller', reason: ['effort_low_confidence'] }
+        });
+      }
+      const restored = makeQueueStore({
+        filePathFor: () => path.join(tmp_state, 'restored.json')
+      });
+      seedAttempt(
+        restored,
+        'restored',
+        resumablePrior({
+          model: first.model,
+          effort: first.effort,
+          difficulty: first.difficulty
+        })
+      );
+      const restart = setup({
+        store: restored,
+        config: { B1: { model: 'astra', effort: 'high' } }
+      });
+      const result = await restart.scheduler.resume(WS, 'restored');
+      expect(
+        restored.snapshot(WS).attempts[String(result.attempt_id)]
+      ).toMatchObject({
+        model: first.model,
+        effort: first.effort,
+        difficulty: { controller: card.controller, reused: true }
+      });
+      expect(sends()).toEqual(Array(Number(count)).fill('controller'));
+      const implementation = await invoke('select', {
+        schema_version: 1,
+        role: 'implementation',
+        route: 'spec_backed',
+        controller_runtime: 'claude',
+        workspace: WS,
+        issue_id: 'B1',
+        unit: 1,
+        revision: 'rev1',
+        settings_revision: 1,
+        speed: 'default',
+        axes: { runtime: 'claude', model: 'auto', effort: 'auto' },
+        work: ['fixed_change'],
+        deliverable: 'change',
+        verification: 'specified_checks',
+        risks: []
+      });
+      expect(implementation.selection).toMatchObject({
+        model: 'sonnet',
+        effort: 'medium'
+      });
+      expect(sends()).toEqual([
+        ...Array(Number(count)).fill('controller'),
+        'implementation'
+      ]);
+    }
+  );
+
   test('resumes a Claude session on its recorded launch account after the login changed', async () => {
     const env = setup({
       config: { B1: {} },

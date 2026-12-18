@@ -179,6 +179,90 @@ describe('handleUpdateExecSettings', () => {
     }
   );
 
+  test('writes only the changed controller axes in one validated issue mutation', async () => {
+    const { ws, sent } = fakeWs();
+    const controller = {
+      orchestration_runtime: 'claude',
+      orchestration_model: 'opus',
+      orchestration_effort: ''
+    };
+    runBdJsonProjectedInWorkspace.mockResolvedValueOnce(
+      projectedResponse(null, {
+        code: 0,
+        stdoutJson: {
+          id: 'UI-1',
+          metadata: {
+            orchestration_runtime: 'codex',
+            orchestration_model: 'astra',
+            orchestration_effort: 'ultra'
+          }
+        }
+      })
+    );
+
+    await handleUpdateExecSettings(ws, {
+      id: 'change',
+      type: 'update-exec-settings',
+      payload: { id: 'UI-1', controller }
+    });
+
+    expect(sent[0].ok).toBe(true);
+    expect(runBdInWorkspace.mock.calls).toEqual([
+      [
+        ws,
+        [
+          'update',
+          'UI-1',
+          '--set-metadata',
+          'orchestration_runtime=claude',
+          '--set-metadata',
+          'orchestration_model=opus',
+          '--unset-metadata',
+          'orchestration_effort'
+        ]
+      ]
+    ]);
+  });
+
+  test.each([
+    [
+      { orchestration_runtime: 'codex', orchestration_model: 'opus' },
+      'provider_model_mismatch'
+    ],
+    [
+      {
+        orchestration_runtime: 'claude',
+        orchestration_model: 'opus',
+        orchestration_effort: 'ultra'
+      },
+      'invalid_orchestration_effort'
+    ],
+    [
+      { orchestration_runtime: 'claude', orchestration_model: 'opus' },
+      'orchestration_speed_unsupported'
+    ]
+  ])(
+    'rejects incompatible controller axes %j before writing',
+    async (controller, reason) => {
+      const { ws, sent } = fakeWs();
+      runBdJsonProjectedInWorkspace.mockResolvedValueOnce(
+        projectedResponse(null, {
+          code: 0,
+          stdoutJson: { id: 'UI-1', metadata: { orchestration_speed: 'fast' } }
+        })
+      );
+
+      await handleUpdateExecSettings(ws, {
+        id: 'change',
+        type: 'update-exec-settings',
+        payload: { id: 'UI-1', controller }
+      });
+
+      expect(sent[0].error.message).toBe(reason);
+      expect(runBdInWorkspace).not.toHaveBeenCalled();
+    }
+  );
+
   test('standard workflow_mode calls bd with --set-metadata (argv capture)', async () => {
     const { ws, sent } = fakeWs();
     await handleUpdateExecSettings(ws, {

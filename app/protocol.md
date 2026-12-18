@@ -33,6 +33,18 @@ The optional queue fields `difficulty_supported` and `difficulty_assignments`
 cover the installed version 1 contract. An attempt stores its frozen
 `difficulty`. An absent attempt field carries no evidence about past settings.
 
+`assignment_version: 1` on the queue and preset snapshot signals a verified
+assignment selector. Both roles accept `runtime`, `model` and `effort` as
+independent axes. Absence inherits a value and `auto` asks the selector to
+choose. The queue stores the `orchestration_*` keys and their `quick_fix_`
+overrides. Quick fix implementation runtime and model accept `auto` only with
+the matching version marker in workspace session defaults.
+
+`difficulty.controller` contains the requested axes, status, and, when ready,
+the selected model, effort and per-axis evidence. Cards read a local projection.
+Preparing a changed target or receiving a launch can contact the selector.
+Resume consumes the recorded decision. Tracking identities stay private.
+
 - `difficulty-preview` reads one `root_dir` (connection by default). For bulk
   previews, `all: true` limits reads to registered roots visible in Monitor.
   Both tabs consider open and in-progress issues even outside the queue.
@@ -46,12 +58,12 @@ cover the installed version 1 contract. An attempt stores its frozen
 - `difficulty-action` accepts `policy` with a version and changed keys, or
   `manual`, `submit`, `lookup`, `stop`, `apply` with the original `request_id`,
   `root_dir`, `id` and `version`. Only `submit` with explicit confirmation can
-  contact JEV. Bulk submissions include `bulk: "worker" | "monitor"` and require
-  a fresh `unrated` status. Monitor submissions also recheck visibility.
-  Individual submissions omit `bulk` and allow rerating. Manual replacements
-  require explicit selection twice. An unknown outcome permits lookup only. The
-  server reconstructs all fields and proposals and rechecks permissions before
-  each effect.
+  contact JEV for a difficulty rating. Bulk submissions include
+  `bulk: "worker" | "monitor"` and require a fresh `unrated` status. Monitor
+  submissions also recheck visibility. Individual submissions omit `bulk` and
+  allow rerating. Manual replacements require explicit selection twice. An
+  unknown outcome permits lookup only. The server reconstructs all fields and
+  proposals and rechecks permissions before each effect.
 
 ## Manual session review selection
 
@@ -197,9 +209,11 @@ timestamps.
 - `update-assignee` payload: `{ id, assignee }`
 - `edit-text` payload:
   `{ id, field: 'title'|'description'|'acceptance'|'notes'|'design', value }`
-- `update-exec-settings` payload: `{ id, key, value }` — execution-preference
-  metadata (the 12 keys + `workflow_mode`; `workflow_mode='standard'` unsets the
-  override key). Replaces the removed v3 `update-workflow-settings`.
+- `update-exec-settings` accepts `{ id, key, value }` or `{ id, controller }`.
+  `controller` contains the edited subset of `orchestration_runtime`,
+  `orchestration_model` and `orchestration_effort`. The server validates the
+  resulting settings including inherited values and speed before one issue
+  update. An empty string clears a pin. Omitted keys stay unchanged.
 - `create-issue` payload: `{ title, type?, priority?, description? }`
 - `delete-issue` payload: `{ id }`
 - `dep-add` / `dep-remove` payload: `{ a, b, view_id?, root_dir? }` (`a` depends
@@ -254,7 +268,7 @@ the original snapshot and patch format.
 Every visible workspace has a `workspaces_state` row:
 `{ root_dir, name, issue_prefix: string|null, auto_advance, auto_advance_pause_reason, auto_merge, slots, revision, runner_catalog }`
 plus, since UI-eey2 §9.4, the repo-panel control fields:
-`{ serial_lane_count, orchestration_model, orchestration_effort, orchestration_speed, quick_fix_orchestration_model, quick_fix_orchestration_effort, quick_fix_orchestration_speed, execution_defaults, session_defaults, session_defaults_warnings, counts, provider_limit_policy }`
+`{ serial_lane_count, orchestration_runtime, orchestration_model, orchestration_effort, orchestration_speed, quick_fix_orchestration_runtime, quick_fix_orchestration_model, quick_fix_orchestration_effort, quick_fix_orchestration_speed, execution_defaults, session_defaults, session_defaults_warnings, counts, provider_limit_policy }`
 and, since UI-e1ta §8, the observation fields
 `{ session_defaults_state, workspace_accounts?, applied_exec_preset, applied_quick_fix_preset }`.
 `issue_prefix` comes from that workspace's bd config cache; missing, malformed,
@@ -2377,29 +2391,29 @@ the pair back into the id for display. The review model keys also take `neon`.
   issue takes a `quick_fix` preset, every other route (a missing route included)
   takes a `general` one. A mismatch is `preset_route_mismatch` and nothing is
   written; a client that lists only the issue's own profile never reaches it.
-  Otherwise the apply replaces exactly that profile's key set: the general 17
-  pin keys, or the quick_fix 8, leaving the nine review pins alone. A preset
-  value is set and a key the preset omits is unset. A model with no explicit
-  runtime derives its runtime in either profile, and an explicit `impl_runtime`
-  wins over the derived one. The same `bd update` also writes
-  `applied_exec_preset=<preset id>` — one metadata key for either profile — the
-  origin of those pins, and unsets `chip_preset_source`/`chip_preset_restore`: a
-  person choosing a preset here ends any chip's ownership of those pins.
-  `chip-preset-toggle` is the only other writer of `applied_exec_preset`. An
-  incompatible projected pin is `impl_preset_incompatible` and no metadata is
-  written.
+  The apply replaces the twelve profile pins. Spec and plan review settings stay
+  unchanged. A preset value is set and a key the preset omits is unset. A model
+  with no explicit runtime derives its runtime in either profile, and an
+  explicit `impl_runtime` wins over the derived one. The same `bd update` also
+  writes `applied_exec_preset=<preset id>` — one metadata key for either profile
+  — the origin of those pins, and unsets
+  `chip_preset_source`/`chip_preset_restore`: a person choosing a preset here
+  ends any chip's ownership of those pins. `chip-preset-toggle` is the only
+  other writer of `applied_exec_preset`. An incompatible projected pin is
+  `impl_preset_incompatible` and no metadata is written.
 - `apply-impl-preset-global` payload:
   `{ preset_id, expected_revision, expected_queue_revision, root_dir? }`. A
   `lane` field is `bad_request`. The preset's profile decides what one apply
   replaces:
-  - `general`: the 13 canonical kv keys of that profile (`impl_dispatch` has no
-    workspace-global storage by contract) and the three `orchestration_*` queue
-    keys. The five `quick_fix_impl_*` kv keys and the three
-    `quick_fix_orchestration_*` queue keys are PRESERVED.
-  - `quick_fix`: the five `quick_fix_impl_*` kv keys (the profile's canonical
-    implementation keys written under their prefixed storage names) and the
-    three `quick_fix_orchestration_*` queue keys. The general kv keys and the
-    three `orchestration_*` queue keys are PRESERVED.
+  - `general` replaces seven session defaults and four controller queue keys.
+  - `quick_fix` replaces eight session defaults and four controller queue keys
+    with the route prefix.
+
+  A built-in combination uses `assignment_patch`, `assignment_version: 1`,
+  `applies_to`, and the expected queue and session revisions. Only the supplied
+  controller and implementation axes change. No user preset is created or
+  replaced. If a fixed quick fix model previously implied delegation, replacing
+  that model with auto preserves delegation explicitly.
 
   A key the sparse preset omits is unset WITHIN its own profile; a key outside
   the profile never appears in the patch, so `workflow_mode`,

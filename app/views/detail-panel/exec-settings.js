@@ -54,6 +54,7 @@ export const WORKFLOW_MODES = ['standard', 'fast_track'];
  * and therefore not part of it.
  */
 export const EXEC_KEYS = [
+  'orchestration_runtime',
   'orchestration_model',
   'orchestration_effort',
   'orchestration_speed',
@@ -94,6 +95,7 @@ export const EXEC_ADVANCED_GROUPS = [
  * @type {Record<string, { title: string, help?: string }>}
  */
 export const EXEC_SETTING_PRESENTATION = {
+  orchestration_runtime: { title: '총괄 런타임' },
   orchestration_model: { title: '워커 실행 모델' },
   orchestration_effort: { title: '워커 reasoning effort' },
   orchestration_speed: {
@@ -494,6 +496,7 @@ export function normalizeImplTarget(target, runner_catalog) {
   const keeps_any_provider = normalized.impl_runtime === 'auto';
   if (
     normalized.impl_model &&
+    normalized.impl_model !== 'auto' &&
     !keeps_any_provider &&
     (!effective_runtime || model_runtime !== effective_runtime)
   ) {
@@ -501,13 +504,15 @@ export function normalizeImplTarget(target, runner_catalog) {
     normalized.impl_effort = '';
     return normalized;
   }
-  const allowed_efforts = normalized.impl_model
-    ? effortsForModel(runner_catalog, normalized.impl_model)
-    : effective_runtime
-      ? runtimeEffortUnion(runner_catalog, effective_runtime)
-      : catalogEffortUnion(runner_catalog);
+  const allowed_efforts =
+    normalized.impl_model && normalized.impl_model !== 'auto'
+      ? effortsForModel(runner_catalog, normalized.impl_model)
+      : effective_runtime
+        ? runtimeEffortUnion(runner_catalog, effective_runtime)
+        : catalogEffortUnion(runner_catalog);
   if (
     normalized.impl_effort &&
+    normalized.impl_effort !== 'auto' &&
     allowed_efforts.length > 0 &&
     !allowed_efforts.includes(normalized.impl_effort)
   ) {
@@ -589,7 +594,9 @@ export function execSettingRows(input) {
     /** @type {SelectGroup[]} */
     let groups;
     let disabled = false;
-    if (key === 'orchestration_model') {
+    if (key === 'orchestration_runtime') {
+      groups = valueGroups(IMPL_RUNTIMES, selected, IMPL_RUNTIME_OPTION_LABELS);
+    } else if (key === 'orchestration_model') {
       groups = modelGroups(runner_catalog, selected);
     } else if (key === 'impl_runtime') {
       groups = valueGroups(IMPL_RUNTIMES, selected, IMPL_RUNTIME_OPTION_LABELS);
