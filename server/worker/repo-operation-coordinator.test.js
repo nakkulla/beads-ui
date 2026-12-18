@@ -178,6 +178,25 @@ function coordinatorFor(overrides = {}) {
   return { store, coordinator };
 }
 
+/**
+ * @param {ReturnType<typeof coordinatorFor>['store']} store
+ * @param {string} operation_id
+ */
+function selection(store, operation_id) {
+  const { revision, repo_operations } = store.snapshot(root);
+  const op = repo_operations[operation_id];
+  return {
+    operation_id,
+    repo_id: op.repo_id,
+    attempt_id: op.attempt_id,
+    target_sha: op.target_sha,
+    state: op.state,
+    execution_hold: op.execution_hold ?? null,
+    hold_reason: op.hold_reason ?? null,
+    expected_revision: revision
+  };
+}
+
 describe('repo operation after-ladder recovery', () => {
   /** @param {Record<string, any>} [patch] */
   function adapter(patch = {}) {
@@ -5745,6 +5764,205 @@ describe('manual deploy run', () => {
     });
     return result.queue.repo_operations[operation_id].attempt_id;
   }
+
+  test('두 수동 요청의 결과를 확인해야 뒤의 자동 배포가 순번을 받는다', async () => {
+    const { coordinator, store, starts, finish, restart } = manualQueue();
+    for (const request_id of ['first', 'second']) {
+      await coordinator.requestManualDeploy({
+        request_id,
+        placement: 'normal'
+      });
+      await coordinator.reconcile(root);
+      finish(starts.at(-1).operation_id, 124);
+      await coordinator.reconcile(root);
+    }
+    queueAutomatic(store, 'next');
+    const { coordinator: restored, store: journal } = restart();
+    const receipts = journal.snapshot(root).manual_deploy_requests;
+    const position = () =>
+      restored.operationWaits(journal.snapshot(root)).get('next')?.position;
+    const positions = [position()];
+    const before = starts.length;
+
+    for (const receipt of receipts) {
+      const id = String(receipt.execution_id);
+      const target = selection(journal, id);
+      expect(target.execution_hold).toBe('deployment_unconfirmed');
+      const result = await restored.confirmDeployment({
+        ...target,
+        target_sha: TARGET,
+        confirmed: true,
+        service_checked: true
+      });
+      expect(result.ok).toBe(true);
+      positions.push(position());
+    }
+
+    expect(positions).toEqual([null, null, 1]);
+    expect(starts).toHaveLength(before);
+    expect(before).toBe(2);
+    for (const receipt of receipts) {
+      expect(restored.observe(String(receipt.execution_id))).toMatchObject({
+        source: 'manual',
+        manual_request: receipt.operation_id,
+        state: 'failed',
+        failure: { code: 'timeout' },
+        log_path: path.join(root, 'deploy.log')
+      });
+    }
+  });
+
+  test('두 보류를 개별 확인한 뒤 후속 대기를 재판정한다', async () => {
+    const { coordinator, store, starts, launches, finish } = manualQueue();
+    for (const id of ['first', 'second']) {
+      const attempt_id = queueAutomatic(store, id, { timeout_mode: 'total' });
+      const identity = {
+        pid: id === 'first' ? 501 : 502,
+        pgid: id === 'first' ? 501 : 502,
+        started_at: Date.now()
+      };
+      const log_path = path.join(root, id + '.log');
+      launches.set(id, { ...identity, target_sha: TARGET, log_path });
+      store.startRepoOperation(root, {
+        operation_id: id,
+        attempt_id,
+        process_identity: identity,
+        log_path
+      });
+      if (id === 'second') {
+        store.requestRepoOperationCancel(root, {
+          operation_id: id,
+          attempt_id,
+          repo_id: root,
+          ...identity
+        });
+      }
+      finish(id, 124);
+      store.holdRepoOperation(root, {
+        operation_id: id,
+        attempt_id,
+        hold: 'deployment_unconfirmed',
+        reason: id === 'first' ? 'timeout:aligned' : 'cancelled:aligned',
+        exit_code: 124
+      });
+    }
+    queueAutomatic(store, 'next');
+    const position = () =>
+      coordinator.operationWaits(store.snapshot(root)).get('next')?.position;
+    /** @param {string} id */
+    const check = (id) =>
+      coordinator.confirmDeployment({
+        ...selection(store, id),
+        target_sha: TARGET,
+        confirmed: true,
+        service_checked: true
+      });
+
+    const before = position();
+    const first = await check('first');
+    const remaining = position();
+    const second = await check('second');
+
+    expect([before, first.ok, remaining, second.ok, position()]).toEqual([
+      null,
+      true,
+      null,
+      true,
+      1
+    ]);
+    expect(coordinator.observe('first')).toMatchObject({
+      state: 'failed',
+      log_path: path.join(root, 'first.log')
+    });
+    expect(coordinator.observe('second')).toMatchObject({
+      state: 'cancelled',
+      log_path: path.join(root, 'second.log')
+    });
+    expect(starts).toHaveLength(0);
+  });
+
+  test.each([
+    'busy',
+    'target',
+    'unchecked',
+    'exit',
+    'success',
+    'changed',
+    'timeout_reason',
+    'different_exit',
+    'raw_exit',
+    'group_unknown',
+    'legacy'
+  ])('진행 신호가 없는 자동 배포를 개별 확인한다 · %s', async (scenario) => {
+    const { coordinator, store, state, launches, starts, finish, markers } =
+      manualQueue();
+    const operation_id = 'auto';
+    const attempt_id = queueAutomatic(store, operation_id, {
+      timeout_mode: 'total'
+    });
+    const process_identity = { pid: 555, pgid: 555, started_at: Date.now() };
+    const log_path = path.join(root, 'deploy.log');
+    store.startRepoOperation(root, {
+      operation_id,
+      attempt_id,
+      process_identity,
+      log_path
+    });
+    launches.set(operation_id, {
+      ...process_identity,
+      log_path,
+      target_sha: TARGET
+    });
+    if (scenario !== 'exit') {
+      finish(operation_id, 0);
+    }
+    if (scenario === 'raw_exit') {
+      markers.get(operation_id).raw_exit_code = 2;
+    }
+    if (scenario === 'group_unknown') {
+      markers.get(operation_id).cleanup_unconfirmed = true;
+    }
+    store.holdRepoOperation(root, {
+      operation_id,
+      attempt_id,
+      hold: 'deployment_unconfirmed',
+      reason:
+        scenario === 'timeout_reason'
+          ? 'timeout:aligned'
+          : 'deployment_readback_failed',
+      exit_code: scenario === 'different_exit' ? 124 : 0
+    });
+    state.busy = scenario === 'busy';
+    const observed = selection(store, operation_id);
+    const before = store.snapshot(root);
+
+    const result = await coordinator.confirmDeployment({
+      ...(scenario === 'legacy'
+        ? {}
+        : {
+            ...observed,
+            service_checked: scenario !== 'unchecked',
+            hold_reason:
+              scenario === 'changed'
+                ? 'interrupted:aligned'
+                : observed.hold_reason
+          }),
+      repo_id: root,
+      operation_id,
+      attempt_id,
+      confirmed: true,
+      target_sha: scenario === 'target' ? HEAD : TARGET
+    });
+
+    if (scenario === 'success') {
+      expect(result.ok).toBe(true);
+      expect(coordinator.observe(operation_id)?.state).toBe('succeeded');
+    } else {
+      expect(result.ok).toBe(false);
+      expect(store.snapshot(root)).toEqual(before);
+    }
+    expect(starts).toHaveLength(0);
+  });
 
   test('announces one manual request through restart and duplicate delivery', async () => {
     /** @type {string[]} */
@@ -11661,6 +11879,54 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       );
     }
 
+    test('조건 대기 제거가 재시작 뒤에도 재확인을 멈춘다', async () => {
+      const h = waitHarness();
+      const id = await settleRun(h, 75);
+      const before = h.coordinator.observe(id);
+
+      const result = await h.coordinator.removeOperation({
+        ...selection(h.store, id),
+        action: 'stop_condition',
+        confirmed: true
+      });
+      const next = waitHarness();
+      next.clock.now += POLICY.interval_ms;
+      await next.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+
+      expect(result.ok).toBe(true);
+      expect(next.coordinator.observe(id)).toEqual({
+        ...before,
+        dismissed: { at: h.clock.now, by: 'user' }
+      });
+      expect(successorsOf(next, id)).toHaveLength(0);
+      expect(next.start).not.toHaveBeenCalled();
+    });
+
+    test.each(['expired', 'successor', 'ordinary', 'unconfirmed'])(
+      '조건 대기 제거 범위를 벗어나면 기록을 유지한다 · %s',
+      async (scenario) => {
+        const h = waitHarness();
+        const id = await settleRun(h, scenario === 'ordinary' ? 1 : 75);
+        const input = selection(h.store, id);
+        if (scenario === 'successor') {
+          h.clock.now += POLICY.interval_ms;
+          await h.coordinator.ensureDeploy(DEPLOY_SUBJECT);
+        } else if (scenario === 'expired') {
+          h.clock.now += POLICY.deadline_ms;
+        }
+        const before = h.store.snapshot(root);
+
+        const result = await h.coordinator.removeOperation({
+          ...input,
+          action: 'stop_condition',
+          confirmed: scenario !== 'unconfirmed'
+        });
+
+        expect(result.ok).toBe(false);
+        expect(h.store.snapshot(root)).toEqual(before);
+      }
+    );
+
     test('settles a deploy exit 75 as condition_wait', async () => {
       const harness = waitHarness();
 
@@ -12442,6 +12708,137 @@ describe('running repo operation cancel', () => {
     };
   }
 
+  test.each([
+    'legacy',
+    'metadata',
+    'claimed',
+    'unregistered',
+    'consumed',
+    'timeout',
+    'interrupted',
+    'missing'
+  ])('기존 대기 취소에서 빠진 행을 한 번 판정한다 · %s', async (scenario) => {
+    const h = cancelHarness();
+    const operation_id = 'op-1';
+    const first = h.operation();
+    const queued = ['legacy', 'metadata', 'claimed', 'unregistered'].includes(
+      scenario
+    );
+    const timeout = scenario === 'timeout';
+    if (queued) {
+      const queue = h.store.snapshot(root);
+      const prior = queue.repo_operations[operation_id];
+      const empty = coordinatorFor({ runner: h.runner });
+      const input = {
+        operation_id: 'waiting',
+        repo_id: root,
+        kind: /** @type {const} */ ('verify'),
+        subjects: prior.subjects,
+        effective_base_sha: TARGET,
+        target_base: 'main',
+        target_sha: TARGET,
+        script_mode: '100755',
+        script_blob_sha: 'd'.repeat(40),
+        verify_head_sha: TARGET,
+        target_tree: TREE,
+        deploy_worktree: root,
+        ...(scenario === 'claimed' ? { verify_wait_timeout_ms: 123 } : {})
+      };
+      const op = empty.store.ensureRepoOperation(root, input).queue
+        .repo_operations.waiting;
+      if (scenario === 'claimed') {
+        empty.store.claimRepoOperationLaunch(root, {
+          operation_id: 'waiting',
+          attempt_id: op.attempt_id
+        });
+      }
+      const recorded = structuredClone(empty.store.snapshot(root));
+      if (scenario === 'unregistered') {
+        delete recorded.repo_operations.waiting.verify_wait_attempt_id;
+      }
+      if (scenario === 'metadata') {
+        recorded.repo_operations.waiting.retry = {
+          first_failure: null,
+          first_fingerprint: null,
+          first_failed_at: null,
+          consumed_key: null,
+          absorbed: null,
+          outcome: 'not_applicable',
+          blocked_reason: null
+        };
+      }
+      fs.writeFileSync(path.join(root, 'queue.json'), JSON.stringify(recorded));
+    } else {
+      h.store.deferRepoOperationRetry(root, {
+        operation_id,
+        attempt_id: first.attempt_id,
+        exit_code: timeout ? 124 : null,
+        signal: timeout ? null : 'SIGTERM',
+        failure: {
+          code: timeout ? 'timeout' : 'interrupted',
+          detail: 'first',
+          fingerprint: 'abc',
+          interrupted: !timeout
+        }
+      });
+      if (scenario === 'consumed') {
+        h.store.consumeRepoOperationRetry(root, {
+          operation_id,
+          attempt_id: first.attempt_id,
+          consumed_key: [first.attempt_id, TARGET, 'test']
+        });
+      }
+      if (scenario !== 'missing') {
+        h.state.marker = exitMarker({
+          cancelled: false,
+          ...(timeout ? { exit_code: 124, signal: null, timed_out: true } : {})
+        });
+      }
+    }
+    const runner = queued
+      ? { ...h.runner, readLaunchMarker: () => null, readMarker: () => null }
+      : h.runner;
+    const { coordinator, store } = coordinatorFor({
+      ...h.options_for_store,
+      runner
+    });
+    const id = queued ? 'waiting' : operation_id;
+    const before = store.snapshot(root);
+    const input = selection(store, id);
+    expect(
+      coordinator
+        .cancellationTargets(before)
+        .some((item) => item.operation_id === id)
+    ).toBe(false);
+
+    const review = await coordinator.removeOperation({
+      ...input,
+      action: 'recheck'
+    });
+    const after_review = store.snapshot(root);
+    const result = await coordinator.removeOperation({
+      ...input,
+      action: 'cancel_wait',
+      confirmed: true,
+      bead_ids: ['UI-source']
+    });
+
+    expect(after_review).toEqual(before);
+    if (['claimed', 'unregistered', 'consumed', 'missing'].includes(scenario)) {
+      expect(review).toMatchObject({ ok: false, code: expect.any(String) });
+      expect(result.ok).toBe(false);
+      expect(store.snapshot(root)).toEqual(before);
+    } else {
+      expect(review).toMatchObject({ ok: true, bead_ids: ['UI-source'] });
+      expect(result.ok).toBe(true);
+      expect(coordinator.observe(id)).toMatchObject({
+        state: 'cancelled',
+        retry: before.repo_operations[id].retry
+      });
+    }
+    expect(runner.start).not.toHaveBeenCalled();
+  });
+
   test('signals the owned supervisor and records the request on the running record', async () => {
     const h = cancelHarness();
 
@@ -12525,6 +12922,260 @@ describe('running repo operation cancel', () => {
       already_requested: true
     });
     expect(h.operation().cancel_request).toEqual(first);
+    expect(h.runner.cancel).toHaveBeenCalledOnce();
+  });
+
+  test.each([false, true])(
+    '재확인한 검증 실패는 재시작 후에도 다시 실행하거나 수리하지 않는다 · 재시도 사용 %s',
+    async (retried) => {
+      const h = cancelHarness();
+      if (retried) {
+        h.store.deferRepoOperationRetry(root, {
+          operation_id: 'op-1',
+          attempt_id: h.attempt_id,
+          exit_code: 1,
+          signal: null,
+          failure: {
+            code: 'script_failed',
+            fingerprint: 'original',
+            detail: 'first',
+            interrupted: false
+          }
+        });
+        h.store.consumeRepoOperationRetry(root, {
+          operation_id: 'op-1',
+          attempt_id: h.attempt_id,
+          consumed_key: [
+            h.attempt_id,
+            TARGET,
+            String(scriptIdentity(h.operation()))
+          ]
+        });
+        const identity = { pid: 4500, pgid: 4500, started_at: Date.now() };
+        h.state.launch = { ...h.state.launch, ...identity };
+        h.store.startRepoOperation(root, {
+          operation_id: 'op-1',
+          attempt_id: h.attempt_id,
+          process_identity: identity,
+          log_path: h.state.launch.log_path
+        });
+      }
+      const original = h.operation().retry;
+      h.store.holdRepoOperation(root, {
+        operation_id: 'op-1',
+        attempt_id: h.attempt_id,
+        hold: 'cleanup_unconfirmed',
+        reason: 'supervisor_lost'
+      });
+      h.state.marker = exitMarker({
+        cancelled: false,
+        exit_code: 2,
+        raw_exit_code: 2,
+        signal: null,
+        started_at: h.state.launch.started_at,
+        finished_at: h.state.launch.started_at + 1
+      });
+      h.state.probe = 'gone';
+
+      const result = await h.coordinator.removeOperation({
+        ...selection(h.store, 'op-1'),
+        action: 'recheck'
+      });
+      const settled = h.operation();
+      const { coordinator } = coordinatorFor(h.options_for_store);
+      await coordinator.reconcile(root);
+      await coordinator.reconcile(root);
+
+      expect(result.ok).toBe(true);
+      expect(settled).toMatchObject({
+        state: 'failed',
+        attempt_id: h.attempt_id,
+        exit_code: 2,
+        failure: { code: 'script_failed' },
+        retry: original
+          ? {
+              outcome: 'consumed',
+              consumed_key: original.consumed_key,
+              first_failure: original.first_failure,
+              first_failed_at: original.first_failed_at
+            }
+          : { outcome: 'not_applicable', consumed_key: null }
+      });
+      expect(coordinator.observe('op-1')).toEqual(settled);
+      expect(h.runner.start).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each(['success', 'mismatch'])(
+    '생존 검사 중 도착한 배포 종료 기록을 다시 대조한다 · %s',
+    async (scenario) => {
+      const h = cancelHarness({ kind: 'deploy' });
+      h.store.holdRepoOperation(root, {
+        operation_id: 'op-1',
+        attempt_id: h.attempt_id,
+        hold: 'cleanup_unconfirmed',
+        reason: 'supervisor_lost'
+      });
+      h.state.launch.script_identity = { ...IDENTITY };
+      h.runner.processController.probe = () => {
+        h.state.marker = exitMarker({
+          exit_code: 0,
+          raw_exit_code: 0,
+          signal: null,
+          cancelled: false,
+          target_sha: scenario === 'success' ? TARGET : HEAD
+        });
+        return { state: 'gone' };
+      };
+      const before = h.operation();
+
+      const result = await h.coordinator.removeOperation({
+        ...selection(h.store, 'op-1'),
+        action: 'recheck'
+      });
+
+      if (scenario === 'success') {
+        expect(result.ok).toBe(true);
+        expect(h.operation().state).toBe('succeeded');
+      } else {
+        expect(result).toMatchObject({
+          ok: false,
+          code: 'marker_identity_mismatch'
+        });
+        expect(h.operation()).toEqual(before);
+      }
+      expect(h.runner.start).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each(['interrupted', 'timeout'])(
+    '배포 재시도 대기는 서비스 확인 뒤 원래 실패와 시도 이력을 남긴다 · %s',
+    async (code) => {
+      const h = cancelHarness({ kind: 'deploy' });
+      const timeout = code === 'timeout';
+      const exit = {
+        exit_code: timeout ? 124 : null,
+        signal: timeout ? null : 'SIGTERM'
+      };
+      h.store.deferRepoOperationRetry(root, {
+        operation_id: 'op-1',
+        attempt_id: h.attempt_id,
+        ...exit,
+        failure: {
+          code,
+          detail: 'first failure',
+          fingerprint: 'abc',
+          interrupted: !timeout
+        }
+      });
+      h.state.marker = exitMarker({
+        ...exit,
+        cancelled: false,
+        timed_out: timeout
+      });
+      const prior = h.operation();
+      const input = selection(h.store, 'op-1');
+
+      const review = await h.coordinator.removeOperation({
+        ...input,
+        action: 'recheck'
+      });
+      const hold = h.operation();
+      const { coordinator, store } = coordinatorFor(h.options_for_store);
+      const result = await coordinator.confirmDeployment({
+        ...selection(store, 'op-1'),
+        target_sha: TARGET,
+        confirmed: true,
+        service_checked: true
+      });
+      await coordinator.reconcile(root);
+
+      expect(review).toMatchObject({ ok: true, applied: true });
+      expect(hold).toMatchObject({
+        state: 'retry_pending',
+        execution_hold: 'deployment_unconfirmed',
+        retry: prior.retry
+      });
+      expect(result.ok).toBe(true);
+      expect(coordinator.observe('op-1')).toMatchObject({
+        state: 'failed',
+        attempt_id: prior.attempt_id,
+        log_path: prior.log_path,
+        failure: { code, detail: expect.stringContaining('first failure') },
+        retry: {
+          outcome: 'not_applicable',
+          first_failure: prior.retry?.first_failure,
+          first_failed_at: prior.retry?.first_failed_at,
+          consumed_key: null
+        }
+      });
+      expect(h.runner.start).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each(['launch', 'marker', 'group', 'missing', 'ended'])(
+    '종료 불명은 한 번 재확인하고 이유를 남긴다 · %s',
+    async (scenario) => {
+      const h = cancelHarness();
+      await h.request();
+      h.state.marker = exitMarker({ cleanup_unconfirmed: true });
+      await h.coordinator.reconcile(root);
+      h.state.launch.script_identity = { ...IDENTITY };
+      h.state.probe = scenario === 'group' ? 'unknown' : 'gone';
+      if (scenario === 'launch') {
+        h.state.launch.pid++;
+      } else if (scenario === 'marker') {
+        h.state.marker.started_at = 500;
+      } else if (scenario === 'missing') {
+        h.state.marker = null;
+      }
+      const before = h.operation();
+
+      const result = await h.coordinator.removeOperation({
+        ...selection(h.store, 'op-1'),
+        action: 'recheck'
+      });
+
+      if (scenario === 'ended') {
+        expect(result.ok).toBe(true);
+        expect(h.operation().state).toBe('cancelled');
+      } else {
+        expect(result).toMatchObject({
+          ok: false,
+          code: {
+            launch: 'launch_identity_mismatch',
+            marker: 'marker_identity_mismatch',
+            group: 'group_exit_unconfirmed',
+            missing: 'marker_missing'
+          }[scenario]
+        });
+        expect(h.operation()).toEqual(before);
+      }
+      expect(h.runner.start).not.toHaveBeenCalled();
+      expect(h.runner.cancel).toHaveBeenCalledOnce();
+    }
+  );
+
+  test('재확인 때 종료가 확인된 배포는 서비스 확인을 기다린다', async () => {
+    const h = cancelHarness({ kind: 'deploy' });
+    await h.request();
+    h.state.marker = exitMarker({ cleanup_unconfirmed: true });
+    await h.coordinator.reconcile(root);
+    h.state.launch.script_identity = { ...IDENTITY };
+    h.state.probe = 'gone';
+
+    const result = await h.coordinator.removeOperation({
+      ...selection(h.store, 'op-1'),
+      action: 'recheck'
+    });
+
+    expect(result.ok).toBe(true);
+    expect(h.operation()).toMatchObject({
+      state: 'running',
+      execution_hold: 'deployment_unconfirmed',
+      hold_reason: 'cancelled:aligned'
+    });
+    expect(h.runner.start).not.toHaveBeenCalled();
   });
 
   test('records a cancelled verify only after the supervisor marker confirms the end', async () => {

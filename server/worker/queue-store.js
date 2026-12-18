@@ -1181,6 +1181,7 @@
  * @property {'cleanup_unconfirmed'|'deployment_unconfirmed'} [execution_hold]
  * @property {string} [hold_reason]
  * @property {number} [verify_wait_timeout_ms] - Pinned timeout only while awaiting first launch.
+ * @property {string} [verify_wait_attempt_id] - Registration consumed before spawn, independently of a timeout.
  * @property {string[]} verify_head_shas
  * @property {string|null} deploy_worktree
  * @property {string} script_object_type
@@ -7325,6 +7326,11 @@ function normalizeRepoOperation(value) {
             started_at: Number(value.cancel_request.started_at)
           }
         }
+      : {}),
+    ...(value.kind === 'verify' &&
+    state === 'queued' &&
+    typeof value.verify_wait_attempt_id === 'string'
+      ? { verify_wait_attempt_id: value.verify_wait_attempt_id }
       : {}),
     ...(value.kind === 'verify' &&
     state === 'queued' &&
@@ -14106,6 +14112,7 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
+        const attempt_id = input.attempt_id || `${input.operation_id}:${now()}`;
         next.repo_operations[input.operation_id] = {
           schema: 1,
           repo_id: input.repo_id,
@@ -14160,7 +14167,10 @@ export function createQueueStore(options = {}) {
           script_mode: input.script_mode,
           script_blob_sha: input.script_blob_sha.toLowerCase(),
           state: 'queued',
-          attempt_id: input.attempt_id || `${input.operation_id}:${now()}`,
+          attempt_id,
+          ...(input.kind === 'verify'
+            ? { verify_wait_attempt_id: attempt_id }
+            : {}),
           requested_at: now(),
           started_at: null,
           finished_at: null,
@@ -14287,7 +14297,9 @@ export function createQueueStore(options = {}) {
           operation?.kind === 'verify' &&
           (!operation.execution_hold ||
             (operation.execution_hold === 'cleanup_unconfirmed' &&
-              operation.hold_reason === 'group_exit_unconfirmed'));
+              (operation.hold_reason === 'group_exit_unconfirmed' ||
+                (input.hold_reason !== undefined &&
+                  operation.hold_reason === input.hold_reason))));
         if (
           !operation ||
           operation.attempt_id !== input.attempt_id ||
@@ -14423,6 +14435,7 @@ export function createQueueStore(options = {}) {
           }
         }
         delete operation.verify_wait_timeout_ms;
+        delete operation.verify_wait_attempt_id;
         return true;
       });
     },
@@ -14511,7 +14524,8 @@ export function createQueueStore(options = {}) {
           operation.retry ||
           operation.deploy_launch_requested_at !== undefined ||
           (operation.kind === 'verify' &&
-            operation.verify_wait_timeout_ms === undefined)
+            operation.verify_wait_timeout_ms === undefined &&
+            operation.verify_wait_attempt_id !== input.attempt_id)
         ) {
           return false;
         }
@@ -14520,6 +14534,7 @@ export function createQueueStore(options = {}) {
           operation.deploy_launch_requested_at = now();
         } else {
           delete operation.verify_wait_timeout_ms;
+          delete operation.verify_wait_attempt_id;
         }
         return true;
       });
@@ -14529,7 +14544,7 @@ export function createQueueStore(options = {}) {
      * Bind a live detached process to the pre-recorded operation.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, attempt_id: string, process_identity: RepoOperation['process_identity'], log_path: string, target_sha?: string, target_tree?: string, deploy_worktree?: string, started_at?: number }} input
+     * @param {{ operation_id: string, attempt_id: string, process_identity: RepoOperation['process_identity'], log_path: string, target_sha?: string, target_tree?: string, deploy_worktree?: string, started_at?: number, observed_cleanup?:string }} input
      * @returns {QueueOpResult}
      */
     startRepoOperation(workspace, input) {
@@ -14539,14 +14554,22 @@ export function createQueueStore(options = {}) {
           !operation ||
           operation.attempt_id !== input.attempt_id ||
           (operation.state !== 'queued' && operation.state !== 'running') ||
+          (input.observed_cleanup !== undefined &&
+            (operation.execution_hold !== 'cleanup_unconfirmed' ||
+              operation.hold_reason !== input.observed_cleanup)) ||
           !input.process_identity ||
           typeof input.log_path !== 'string'
         ) {
           return false;
         }
         operation.state = 'running';
+        if (input.observed_cleanup !== undefined) {
+          delete operation.execution_hold;
+          delete operation.hold_reason;
+        }
         delete operation.deploy_launch_requested_at;
         delete operation.verify_wait_timeout_ms;
+        delete operation.verify_wait_attempt_id;
         operation.started_at = Number.isFinite(input.started_at)
           ? Number(input.started_at)
           : (operation.started_at ?? now());
@@ -14726,6 +14749,7 @@ export function createQueueStore(options = {}) {
         if (operation.state === 'succeeded' || operation.state === 'failed')
           return true;
         delete operation.deploy_launch_requested_at;
+        delete operation.verify_wait_attempt_id;
         operation.exit_code = Number.isInteger(input.exit_code)
           ? input.exit_code
           : null;
@@ -14800,6 +14824,9 @@ export function createQueueStore(options = {}) {
                   ? input.retry_blocked_reason
                   : null
             };
+          } else if (operation.retry && input.retry_blocked_reason) {
+            // Preserve an already spent attempt and its first failure.
+            operation.retry.blocked_reason = input.retry_blocked_reason;
           }
         }
         return true;

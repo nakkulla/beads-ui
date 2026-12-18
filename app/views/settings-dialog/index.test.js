@@ -1468,7 +1468,7 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
   function cancelButton(root, suffix = '') {
     return /** @type {HTMLButtonElement|null} */ (
       root.querySelector(
-        `[data-seam="repo-ops-cancel-running${suffix ? '-' + suffix : ''}"]`
+        `[data-seam="repo-ops-${suffix ? 'cancel-running-' + suffix : 'remove'}"]`
       )
     );
   }
@@ -1493,7 +1493,7 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     expect([
       cancelButton(root, 'confirmation'),
       cancelButton(root)?.textContent?.trim()
-    ]).toEqual([null, '취소']);
+    ]).toEqual([null, '제거']);
     expect(callsOf(transport, 'worker-repo-operation-cancel-running')).toEqual(
       []
     );
@@ -1503,9 +1503,9 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     const { root } = await openRunningDeploy({ cancel_requested_at: 1800 });
 
     expect([
-      cancelButton(root),
+      cancelButton(root)?.disabled,
       cancelButton(root, 'progress')?.textContent?.trim()
-    ]).toEqual([null, '취소 중 · 종료 확인 대기']);
+    ]).toEqual([true, '취소 중 · 종료 확인 대기']);
   });
 
   test('reports an accepted monitor cancel as waiting for confirmation of the end', async () => {
@@ -1544,7 +1544,7 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     const { root, transport } = await openRunningDeploy();
 
     /** @type {HTMLButtonElement} */ (
-      root.querySelector('[data-seam="repo-ops-cancel-running"]')
+      root.querySelector('[data-seam="repo-ops-remove"]')
     ).click();
     await settle();
     /** @type {HTMLButtonElement} */ (
@@ -1556,6 +1556,8 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
       [
         'worker-repo-operation-cancel-running',
         {
+          expected_revision: ENTRY.revision,
+          target_sha: 'a'.repeat(40),
           repo_id: REPO_B,
           operation_id: 'execution',
           attempt_id: 'execution:1',
@@ -1564,6 +1566,44 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
           confirmed: true,
           root_dir: REPO_B
         }
+      ]
+    ]);
+  });
+
+  test('선택한 저장소의 조건 대기 제거만 확인해 보낸다', async () => {
+    const { root, transport } = await openRunningDeploy({
+      state: 'failed',
+      condition_wait: true,
+      next_retry_at: Date.now() + 1000
+    });
+    cancelButton(root)?.click();
+    await settle();
+
+    const prompt = root.querySelector(
+      '[data-seam="repo-ops-remove-confirmation"]'
+    );
+    expect(prompt?.textContent).toContain('자동 재확인 중단');
+    /** @type {HTMLButtonElement | null} */ (
+      prompt?.querySelector('[data-seam="repo-ops-remove-confirm"]')
+    )?.click();
+    await settle();
+
+    expect(callsOf(transport, 'worker-repo-operation-dismiss')).toEqual([
+      [
+        'worker-repo-operation-dismiss',
+        {
+          root_dir: REPO_B,
+          removal: expect.objectContaining({
+            action: 'stop_condition',
+            expected_revision: ENTRY.revision,
+            operation_id: 'execution',
+            confirmed: true
+          })
+        }
+      ],
+      [
+        'worker-repo-operation-dismiss',
+        { root_dir: REPO_B, removal: { action: 'snapshot' } }
       ]
     ]);
   });

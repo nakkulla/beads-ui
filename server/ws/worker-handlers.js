@@ -225,7 +225,10 @@ import {
   orderLaneByBlocks
 } from '../worker/queue-store.js';
 import { summarizeReceiptCheck } from '../worker/receipt-check.js';
-import { quickfixDeployDisplay } from '../worker/repo-operation-coordinator.js';
+import {
+  operationImpact,
+  quickfixDeployDisplay
+} from '../worker/repo-operation-coordinator.js';
 import { stripBoundaryLines } from '../worker/repo-operation-log.js';
 import {
   classifyRepoOperationFailure,
@@ -4007,7 +4010,7 @@ export function deploymentProjection(queue, repo, retained, sessions = {}) {
   for (const id of history) {
     delete selected[id];
   }
-  const repo_operations = projectRepoOperations(selected, sessions);
+  const repo_operations = projectRepoOperations(selected, sessions, operations);
   for (const card of repo_operations) {
     const wait = queue.fix_waits?.[repoOperationRowKey(card.operation_id)];
     if (
@@ -4052,6 +4055,14 @@ export function repoOperationSnapshot(
   /** @type {string[]} */
   const cancelled = [];
   for (const [id, op] of Object.entries(journal.repo_operations || {})) {
+    const schedule =
+      op?.failure?.code === 'condition_wait'
+        ? conditionWaitSchedule(
+            journal.repo_operations,
+            id,
+            conditionWaitPolicy()
+          )
+        : null;
     if (
       repo_id &&
       op?.repo_id === repo_id &&
@@ -4066,6 +4077,7 @@ export function repoOperationSnapshot(
       ['verify', 'deploy'].includes(op.kind) &&
       !op.superseded_by &&
       (op.execution_hold ||
+        (schedule && conditionWaitState(schedule, Date.now()) !== 'expired') ||
         ['queued', 'retry_pending', 'running'].includes(op.state))
     ) {
       selected[id] = op;
@@ -4091,10 +4103,12 @@ export function repoOperationSnapshot(
     if (wait) {
       card.wait = wait;
     }
-    if (op.pr_verifications) {
-      card.prs = Object.entries(op.pr_verifications).map(
-        ([bead_id, binding]) => ({ bead_id, pr_number: binding.pr_number })
-      );
+    const impact = operationImpact(journal.repo_operations, op);
+    if (Array.isArray(op.subjects) || impact.bead_ids.length) {
+      card.affected_bead_ids = impact.bead_ids;
+    }
+    if (impact.prs.length) {
+      card.prs = impact.prs;
     }
   }
   // Receipts survive card retention and bind an unconfirmed click to its run.
@@ -4171,9 +4185,14 @@ export function repoOperationSnapshot(
  *
  * @param {unknown} operations
  * @param {Record<string, any>} [interactive_sessions] - The decorated records.
+ * @param {Record<string,any>} [journal] - Including predecessors omitted from recent history.
  * @returns {Record<string, any>[]}
  */
-function projectRepoOperations(operations, interactive_sessions = {}) {
+function projectRepoOperations(
+  operations,
+  interactive_sessions = {},
+  journal = {}
+) {
   if (!operations || typeof operations !== 'object') {
     return [];
   }
@@ -4191,11 +4210,7 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
     const failure = raw.failure || null;
     const schedule =
       failure?.code === 'condition_wait'
-        ? conditionWaitSchedule(
-            /** @type {Record<string, any>} */ (operations),
-            operation_id,
-            conditionWaitPolicy()
-          )
+        ? conditionWaitSchedule(journal, operation_id, conditionWaitPolicy())
         : null;
     cards.push({
       operation_id,
@@ -4211,8 +4226,9 @@ function projectRepoOperations(operations, interactive_sessions = {}) {
       ...(raw.timeout_mode
         ? { timeout_mode: raw.timeout_mode, timeout_ms: raw.timeout_ms }
         : {}),
-      ...(raw.state === 'running' ||
-      raw.execution_hold === 'deployment_unconfirmed'
+      ...(['running', 'queued', 'retry_pending'].includes(raw.state) ||
+      raw.execution_hold ||
+      schedule
         ? { attempt_id: raw.attempt_id }
         : {}),
       // The running invocation's identity and any pending cancel request
@@ -8283,7 +8299,20 @@ export function handleWorkerRepoOpsOptOutToggle(ws, req) {
  */
 export async function handleWorkerRepoOperationConfirmDeployment(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
+  const settings =
+    p.expected_revision !== undefined || p.service_checked !== undefined;
+  if (p.read_only === true) {
+    ws.send(JSON.stringify(makeError(req, 'read_only', 'read only')));
+    return;
+  }
   if (
+    (settings &&
+      (!p.root_dir ||
+        !Number.isSafeInteger(p.expected_revision) ||
+        p.service_checked !== true ||
+        p.execution_hold !== 'deployment_unconfirmed' ||
+        !p.hold_reason ||
+        !p.state)) ||
     p.confirmed !== true ||
     ![p.repo_id, p.operation_id, p.attempt_id].every(
       (value) => typeof value === 'string' && value.length > 0
@@ -8314,6 +8343,15 @@ export async function handleWorkerRepoOperationConfirmDeployment(ws, req) {
       operation_id: p.operation_id,
       attempt_id: p.attempt_id,
       target_sha: p.target_sha,
+      ...(settings
+        ? {
+            expected_revision: p.expected_revision,
+            state: p.state,
+            execution_hold: p.execution_hold,
+            hold_reason: p.hold_reason,
+            service_checked: true
+          }
+        : {}),
       confirmed: true
     });
   } catch (err) {
@@ -8325,6 +8363,7 @@ export async function handleWorkerRepoOperationConfirmDeployment(ws, req) {
     JSON.stringify(
       makeOk(req, {
         ok: result.ok,
+        ...(settings ? { applied: result.ok } : {}),
         reason: result.code,
         queue: decorateQueue(key, queue)
       })
@@ -8347,7 +8386,13 @@ export async function handleWorkerRepoOperationConfirmDeployment(ws, req) {
  */
 export async function handleWorkerRepoOperationCancelRunning(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
+  if (p.read_only === true) {
+    ws.send(JSON.stringify(makeError(req, 'read_only', 'read only')));
+    return;
+  }
   if (
+    (p.expected_revision !== undefined &&
+      (!p.root_dir || !Number.isSafeInteger(p.expected_revision))) ||
     p.confirmed !== true ||
     ![p.repo_id, p.operation_id, p.attempt_id].every(
       (value) => typeof value === 'string' && value.length > 0
@@ -8383,6 +8428,9 @@ export async function handleWorkerRepoOperationCancelRunning(ws, req) {
         attempt_id: p.attempt_id,
         started_at: p.started_at,
         pid: p.pid,
+        ...(p.expected_revision !== undefined
+          ? { expected_revision: p.expected_revision, target_sha: p.target_sha }
+          : {}),
         confirmed: true
       });
     } catch (err) {
@@ -8417,6 +8465,69 @@ export async function handleWorkerRepoOperationCancelRunning(ws, req) {
  */
 export async function handleWorkerRepoOperationDismiss(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
+  if (p.read_only === true) {
+    ws.send(JSON.stringify(makeError(req, 'read_only', 'read only')));
+    return;
+  }
+  // No top-level operation_id on this branch: an older server must reject
+  // a settings request rather than accidentally acknowledging a failure.
+  if (p.removal !== undefined) {
+    const input = p.removal;
+    if (
+      !p.root_dir ||
+      p.operation_id !== undefined ||
+      !input ||
+      (input.action !== 'snapshot' &&
+        (!['stop_condition', 'cancel_wait', 'recheck'].includes(input.action) ||
+          ![input.repo_id, input.operation_id, input.state].every(
+            (value) => typeof value === 'string' && value
+          ) ||
+          !Number.isSafeInteger(input.expected_revision) ||
+          input.expected_revision < 0 ||
+          (input.action !== 'recheck' && input.confirmed !== true)))
+    ) {
+      ws.send(JSON.stringify(makeError(req, 'bad_request', 'invalid removal')));
+      return;
+    }
+    const key = mutationWorkspaceOf(ws, req);
+    if (key === null) {
+      return;
+    }
+    /** @type {import('../worker/repo-operation-coordinator.js').RemovalResult} */
+    let outcome = { ok: true };
+    if (input.action !== 'snapshot') {
+      const coordinator = workerRepoOperationCoordinator(key);
+      try {
+        outcome = coordinator
+          ? await coordinator.removeOperation(
+              input,
+              () =>
+                workerRepoOperationCoordinator(key) === coordinator &&
+                targetWorkspaceOf(ws, p) === key
+            )
+          : { ok: false, code: 'no_attachment' };
+      } catch (error) {
+        log('repo operation removal failed for %s: %o', key, error);
+        outcome = { ok: false, code: 'execution_unconfirmed' };
+      }
+    }
+    const queue = queueStore().snapshot(key);
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          ok: outcome.ok,
+          applied: outcome.applied === true,
+          reason: outcome.code,
+          bead_ids: outcome.bead_ids,
+          queue: decorateQueue(key, queue)
+        })
+      )
+    );
+    if (outcome.applied) {
+      fanout(key, queue);
+    }
+    return;
+  }
   if (typeof p.operation_id !== 'string' || p.operation_id.length === 0) {
     ws.send(
       JSON.stringify(

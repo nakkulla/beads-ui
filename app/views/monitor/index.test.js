@@ -522,6 +522,42 @@ test('shows one linked deployment and orders results without an end time', () =>
   );
 });
 
+test('모니터 저장소 설정의 활성 행마다 제거를 한 번 표시한다', () => {
+  const repo_id = 'A';
+  const queue = workspace({
+    workspace_info: { repo_ops: { repo_id, status: 'resolved', deploy: {} } },
+    repo_operations: ['a', 'b'].map((operation_id) => ({
+      operation_id,
+      kind: 'deploy',
+      repo_id,
+      state: 'running',
+      execution_hold: 'deployment_unconfirmed',
+      hold_reason: 'timeout:aligned'
+    })),
+    manual_deploy_requests: [
+      {
+        repo_id,
+        operation_id: 'click',
+        state: 'unknown',
+        reason: 'execution_unconfirmed'
+      }
+    ]
+  });
+  const panel = document.createElement('div');
+  const settings = createRepoOpsSettings({
+    queueStore: { get: () => queue, set: vi.fn() },
+    getWorkspacePath: () => WS_A,
+    transport: vi.fn()
+  });
+
+  render(settings.template(), panel);
+
+  expect(panel.querySelectorAll('[data-seam="repo-ops-remove"]')).toHaveLength(
+    3
+  );
+  expect(panel.querySelector('[data-seam="repo-ops-remove-held"]')).toBeNull();
+});
+
 test('reuses the deployment placement and request after a lost reply across views', async () => {
   const queue = workspace({
     workspace_info: {

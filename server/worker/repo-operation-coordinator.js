@@ -43,6 +43,7 @@ import {
   repairHandoffDescription
 } from './operation-recovery.js';
 import { describePrVerification } from './pr-verification-display.js';
+import { DEFAULT_START_TOLERANCE_MS } from './process-controller.js';
 import {
   activeFollowupRecheck,
   nextExplicitManualRun,
@@ -94,12 +95,54 @@ import { createRepoOpsDeployWorktreeManager } from './worktree.js';
  */
 
 /**
- * @typedef {{ repo_id: string, operation_id: string, attempt_id: string, target_sha: string, confirmed: boolean }} DeploymentConfirmation
+ * @typedef {import('./queue-store.js').RepoOperation} RepoOperation
+ * @typedef {{ expected_revision: number, state:string, execution_hold:string|null, hold_reason:string|null }} RemovalObservation
+ * @typedef {{ repo_id: string, operation_id: string, attempt_id: string, target_sha: string, confirmed: boolean, service_checked?:boolean } & Partial<RemovalObservation>} DeploymentConfirmation
+ * @typedef {{ repo_id:string, operation_id:string, attempt_id?:string|null, target_sha:string|null, action:'stop_condition'|'recheck'|'cancel_wait', confirmed?:boolean, bead_ids?:string[] } & RemovalObservation} RemovalRequest
+ * @typedef {{ok:boolean, applied?:boolean, code?:string, bead_ids?:string[]}} RemovalResult
  */
 
 const default_log = debug('worker:repo-ops');
 
 const RECONCILE_GRACE_MS = 5000;
+
+/**
+ * Shared verifies can acquire PR bindings after their subjects freeze. A
+ * successor still serves the issues attached to each earlier attempt.
+ *
+ * @param {Record<string,RepoOperation>} operations
+ * @param {RepoOperation} operation
+ */
+export function operationImpact(operations, operation) {
+  const chain = new Set([operation]);
+  /** @type {Set<string>} */
+  const ids = new Set();
+  /** @type {Map<string,{bead_id:string,pr_number:number}>} */
+  const prs = new Map();
+  for (const record of chain) {
+    for (const { bead_id } of record.subjects || []) {
+      ids.add(bead_id);
+    }
+    for (const [bead_id, { pr_number }] of Object.entries(
+      record.pr_verifications ?? {}
+    )) {
+      ids.add(bead_id);
+      prs.set(bead_id + '#' + pr_number, { bead_id, pr_number });
+    }
+    const prior = record.retry_of && operations[record.retry_of];
+    if (
+      prior &&
+      prior.repo_id === operation.repo_id &&
+      prior.kind === operation.kind
+    ) {
+      chain.add(prior);
+    }
+  }
+  if (operation.source === 'manual') {
+    ids.delete('manual');
+  }
+  return { bead_ids: [...ids], prs: [...prs.values()] };
+}
 
 /**
  * Stable failure identity per master spec §5: a digest over the failure class
@@ -1645,8 +1688,15 @@ export function createRepoOperationCoordinator(deps) {
    * instead of the settlement time, so a settlement read late still schedules
    * a `condition_wait` recheck and deadline from the exit (dotfiles-rnyd9
    * `interval_from: tip_exit`).
+   * @param {boolean} [observe_only] - A settings readback never starts repair work.
    */
-  async function settleFailure(workspace, operation, operation_id, failure) {
+  async function settleFailure(
+    workspace,
+    operation,
+    operation_id,
+    failure,
+    observe_only = false
+  ) {
     const current =
       deps.store.snapshot(workspace).repo_operations[operation_id] || operation;
     const evidence = current.log_path
@@ -1689,6 +1739,7 @@ export function createRepoOperationCoordinator(deps) {
       subject: current
     });
     if (
+      !observe_only &&
       !condition_wait &&
       !current.cancel_request &&
       current.state === 'running' &&
@@ -1706,8 +1757,9 @@ export function createRepoOperationCoordinator(deps) {
       });
       return 'retry_pending';
     }
-    const blocked_reason =
-      current.state === 'running' && current.retry === null
+    const blocked_reason = observe_only
+      ? 'removal_recheck'
+      : current.state === 'running' && current.retry === null
         ? current.cancel_request
           ? 'user_cancel'
           : !policySupported()
@@ -1744,16 +1796,19 @@ export function createRepoOperationCoordinator(deps) {
       // carries the mark too (UI-1fss §4.1): a quick_fix landing spends it
       // once, before its one notification and automatic conversation.
       conversation_target:
-        isManualRun(current) || condition_wait || current.kind === 'deploy'
+        !observe_only &&
+        (isManualRun(current) || condition_wait || current.kind === 'deploy')
     });
-    if (condition_wait) {
+    if (condition_wait && !observe_only) {
       announceConditionWait(workspace, operation_id);
       await diagnoseConditionWait(workspace, operation_id);
     }
     recordOperationFailure(current, operation_id, failure, failure_record);
     await sweepDescendantCoverage(workspace, operation_id);
     transition.reclaim(workspace, operation_id);
-    await recoverAfterLadder(workspace, operation_id);
+    if (!observe_only) {
+      await recoverAfterLadder(workspace, operation_id);
+    }
     return 'failed';
   }
 
@@ -1850,6 +1905,11 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} operation_id
    */
   async function recoverAfterLadder(workspace, operation_id) {
+    // The same failed row is visited on every restart. A settings observation
+    // never authorizes a repair or a new conversation on those later passes.
+    if (observe(operation_id)?.retry?.blocked_reason === 'removal_recheck') {
+      return;
+    }
     announceManualFailure(workspace, operation_id);
     let operation =
       deps.store.snapshot(workspace).repo_operations[operation_id];
@@ -2449,12 +2509,14 @@ export function createRepoOperationCoordinator(deps) {
    * @param {import('./queue-store.js').RepoOperation} operation
    * @param {ReturnType<typeof runner.readLaunchMarker>} launch
    * @param {NonNullable<ReturnType<typeof runner.readMarker>>} marker
+   * @param {()=>boolean} [stillSelected] - Settings already holds the deploy lock and can only adopt proven success here.
    */
   async function settleAutomaticDeploy(
     operation_id,
     operation,
     launch,
-    marker
+    marker,
+    stillSelected
   ) {
     const { workspace } = deps;
     const { attempt_id, target_sha } = operation;
@@ -2462,7 +2524,8 @@ export function createRepoOperationCoordinator(deps) {
       operation.repo_id !== deps.repo ||
       operation.state !== 'running' ||
       operation.superseded_by ||
-      (operation.execution_hold === 'deployment_unconfirmed' &&
+      (!stillSelected &&
+        operation.execution_hold === 'deployment_unconfirmed' &&
         (operation.hold_reason !== 'deployment_readback_failed' ||
           operation.exit_code !== 0 ||
           operation.signal !== null))
@@ -2484,6 +2547,9 @@ export function createRepoOperationCoordinator(deps) {
       marker.started_at <= 0 ||
       !Number.isSafeInteger(marker.finished_at)
     ) {
+      if (stillSelected) {
+        return false;
+      }
       holdExecution(
         operation_id,
         operation,
@@ -2493,24 +2559,28 @@ export function createRepoOperationCoordinator(deps) {
       );
       return false;
     }
-    const lock = await deployLock({
-      repo: deps.repo,
-      nonblocking: true,
-      timeout_ms: operation.timeout_ms ?? DEFAULT_REPO_OPS_TIMEOUT_MS
-    });
+    const lock = stillSelected
+      ? null
+      : await deployLock({
+          repo: deps.repo,
+          nonblocking: true,
+          timeout_ms: operation.timeout_ms ?? DEFAULT_REPO_OPS_TIMEOUT_MS
+        });
     try {
-      const exact = lock.ok && (await progressTargetAligned(target_sha)).ok;
+      const locked = lock === null || lock.ok;
+      const exact = locked && (await progressTargetAligned(target_sha)).ok;
       if (!exact && operation.execution_hold === 'cleanup_unconfirmed') {
         return false;
       }
       const restart =
-        lock.ok && !exact ? laterRestart(operation, marker.finished_at) : null;
+        locked && !exact ? laterRestart(operation, marker.finished_at) : null;
       const covered =
         restart &&
         (await containsDelivery(operation, restart.target_sha)) &&
         (await progressTargetAligned(restart.target_sha)).ok &&
         isDeepStrictEqual(restart, laterRestart(operation, marker.finished_at));
       if (
+        stillSelected?.() === false ||
         !isDeepStrictEqual(operation, observe(operation_id)) ||
         !isDeepStrictEqual(
           launch,
@@ -2524,6 +2594,9 @@ export function createRepoOperationCoordinator(deps) {
         return false;
       }
       if (!exact && !covered) {
+        if (stillSelected) {
+          return false;
+        }
         holdExecution(
           operation_id,
           operation,
@@ -2543,7 +2616,7 @@ export function createRepoOperationCoordinator(deps) {
         ...(restart ? { restart_evidence: restart } : {})
       }).ok;
     } finally {
-      if (lock.ok) {
+      if (lock?.ok) {
         await lock.release();
       }
     }
@@ -2609,8 +2682,15 @@ export function createRepoOperationCoordinator(deps) {
    * @param {import('./queue-store.js').RepoOperation} operation
    * @param {string} operation_id
    * @param {{ exit_code: number|null, signal: string|null, started_at: number, finished_at: number, cleanup_unconfirmed?: boolean }} marker
+   * @param {string} [observed_cleanup] - A settings check verified the exact launch and cancellation marker.
    */
-  async function settleUserCancel(workspace, operation, operation_id, marker) {
+  async function settleUserCancel(
+    workspace,
+    operation,
+    operation_id,
+    marker,
+    observed_cleanup
+  ) {
     if (
       marker.cleanup_unconfirmed &&
       !scriptGone(
@@ -2633,6 +2713,7 @@ export function createRepoOperationCoordinator(deps) {
     const applied = deps.store.settleRepoOperationCancelled(workspace, {
       operation_id,
       attempt_id: operation.attempt_id,
+      hold_reason: observed_cleanup,
       exit_code: marker.exit_code,
       signal: marker.signal,
       log_digest: operation.log_path
@@ -2664,8 +2745,15 @@ export function createRepoOperationCoordinator(deps) {
    * @param {any} operation
    * @param {string} operation_id
    * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean, cancelled?: boolean, cleanup_unconfirmed?: boolean }} marker
+   * @param {()=>boolean} [stillSelected] - Only used to adopt an observed success. A failed readback grants no automatic retry.
    */
-  async function settleFromMarker(workspace, operation, operation_id, marker) {
+  async function settleFromMarker(
+    workspace,
+    operation,
+    operation_id,
+    marker,
+    stillSelected
+  ) {
     if (marker.cancelled && operation.cancel_request) {
       await settleUserCancel(workspace, operation, operation_id, marker);
       return;
@@ -2738,6 +2826,9 @@ export function createRepoOperationCoordinator(deps) {
                       repo: deps.repo,
                       target_sha: operation.target_sha
                     });
+      if (stillSelected && (!aligned.ok || !stillSelected())) {
+        return;
+      }
       if (!aligned.ok) {
         if (progress_deploy || operation.manual_request) {
           holdExecution(
@@ -3366,16 +3457,15 @@ export function createRepoOperationCoordinator(deps) {
         operation_id
       };
     }
-    if (waiting) {
-      if (
-        operationBlocked(deps.store.snapshot(workspace), operation_id) ||
-        !deps.store.claimRepoOperationLaunch(workspace, {
-          operation_id,
-          attempt_id: operation.attempt_id
-        }).ok
-      ) {
-        return { ok: true, queued: true, operation_id, timeout_ms };
-      }
+    if (
+      (waiting &&
+        operationBlocked(deps.store.snapshot(workspace), operation_id)) ||
+      !deps.store.claimRepoOperationLaunch(workspace, {
+        operation_id,
+        attempt_id: operation.attempt_id
+      }).ok
+    ) {
+      return { ok: true, queued: true, operation_id, timeout_ms };
     }
     const result = await spawnRecorded(workspace, operation_id, operation, {
       script_path: script.path,
@@ -5689,10 +5779,484 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * A captured start comes from ps (seconds), while the handshake is written
+   * by the supervisor in milliseconds. The exit must match the latter exactly.
+   *
+   * @param {RepoOperation} op
+   * @param {NonNullable<ReturnType<typeof runner.readLaunchMarker>>} launch
+   */
+  function matchesLaunch(op, launch) {
+    const identity = op.process_identity;
+    return (
+      !!op.target_sha &&
+      launch.target_sha === op.target_sha &&
+      !!launch.log_path &&
+      (!op.log_path || launch.log_path === op.log_path) &&
+      launch.pid > 1 &&
+      launch.pgid === launch.pid &&
+      Number.isSafeInteger(launch.started_at) &&
+      launch.started_at > 0 &&
+      (!identity ||
+        (launch.pid === identity.pid &&
+          launch.pgid === identity.pgid &&
+          Math.abs(launch.started_at - identity.started_at) <=
+            DEFAULT_START_TOLERANCE_MS)) &&
+      (!op.retry?.consumed_key ||
+        (typeof op.retry.first_failed_at === 'number' &&
+          launch.started_at >= op.retry.first_failed_at))
+    );
+  }
+
+  /**
+   * @param {RemovalObservation} input
+   * @param {RepoOperation} op
+   */
+  function sameSelection(input, op) {
+    return (
+      input.expected_revision ===
+        deps.store.snapshot(deps.workspace).revision &&
+      input.state === op.state &&
+      input.execution_hold === (op.execution_hold ?? null) &&
+      input.hold_reason === (op.hold_reason ?? null) &&
+      deps.manualOperationAllowed?.() !== false
+    );
+  }
+
+  /**
+   * Read both paths strictly. A malformed file is not an absent handshake.
+   *
+   * @param {string} id
+   * @param {RepoOperation} op
+   */
+  function invocationEvidence(id, op) {
+    const launch = runner.readLaunchMarker(
+      deps.workspace,
+      id,
+      op.attempt_id,
+      true
+    );
+    const marker = runner.readMarker(deps.workspace, id, op.attempt_id, true);
+    let problem = null;
+    if (launch && !matchesLaunch(op, launch)) {
+      problem = 'launch_identity_mismatch';
+    } else if (
+      marker &&
+      (!launch ||
+        marker.target_sha !== op.target_sha ||
+        marker.started_at !== launch.started_at ||
+        !Number.isSafeInteger(marker.finished_at) ||
+        marker.finished_at < marker.started_at ||
+        ((op.exit_code !== null || op.signal !== null) &&
+          (op.execution_hold || !op.retry?.consumed_key) &&
+          (op.exit_code !== marker.exit_code || op.signal !== marker.signal)))
+    ) {
+      problem = 'marker_identity_mismatch';
+    } else if (marker?.cleanup_unconfirmed && !scriptGone(launch)) {
+      problem = 'group_exit_unconfirmed';
+    }
+    return { launch, marker, problem };
+  }
+
+  /**
+   * The old, timeout-less verify shape is also the shape just after a launch
+   * claim. Only an unconsumed registration distinguishes those two states.
+   *
+   * @param {RepoOperation} op
+   * @param {ReturnType<typeof invocationEvidence>} evidence
+   */
+  function individualWaitRefusal(op, { launch, marker }) {
+    const retry = op.retry;
+    if (
+      op.execution_hold ||
+      op.process_identity ||
+      (op.started_at !== null && op.state === 'queued') ||
+      op.finished_at !== null ||
+      op.deploy_launch_requested_at !== undefined ||
+      op.cancel_request ||
+      op.recovery?.outcome_uncertain ||
+      retry?.absorbed ||
+      retry?.consumed_key ||
+      retry?.outcome === 'consumed' ||
+      retry?.outcome === 'absorbed'
+    ) {
+      return 'launch_unconfirmed';
+    }
+    if (op.state === 'queued') {
+      const registered =
+        op.kind === 'verify'
+          ? op.verify_wait_attempt_id === op.attempt_id &&
+            op.verify_head_sha &&
+            op.target_tree &&
+            op.deploy_worktree
+          : op.deploy_order && op.deploy_order > 0;
+      return registered &&
+        !launch &&
+        !marker &&
+        !op.log_path &&
+        !op.log_digest &&
+        !op.failure &&
+        op.exit_code === null &&
+        op.signal === null &&
+        (!retry ||
+          (!retry.first_failure &&
+            retry.first_failed_at === null &&
+            !retry.first_fingerprint &&
+            retry.consumed_key === null))
+        ? null
+        : 'launch_unconfirmed';
+    }
+    return op.state === 'retry_pending' &&
+      retry?.outcome === 'pending' &&
+      retry.first_failure &&
+      retry.first_failure.fingerprint === retry.first_fingerprint &&
+      (retry.first_failure.interrupted ||
+        retry.first_failure.code === 'timeout') &&
+      retry.consumed_key === null &&
+      launch &&
+      marker &&
+      !marker.cancelled &&
+      op.log_path === launch.log_path &&
+      typeof retry.first_failed_at === 'number' &&
+      marker.finished_at <= retry.first_failed_at &&
+      marker.exit_code === op.exit_code &&
+      marker.signal === op.signal &&
+      (marker.signal || (marker.exit_code !== null && marker.exit_code !== 0))
+      ? null
+      : 'previous_exit_unconfirmed';
+  }
+
+  /**
+   * Inspect exactly one invocation without entering reconcile, which may
+   * launch new work, send a signal again or start a repair conversation.
+   *
+   * @param {RemovalRequest} input
+   * @param {()=>boolean} [attached]
+   * @returns {Promise<RemovalResult>}
+   */
+  async function removeOperation(input, attached = () => true) {
+    const { workspace, repo, store } = deps;
+    const id = input.operation_id;
+    const stale = { ok: false, code: 'selection_changed' };
+    const release = await deps.locks.repoOperationLock(repo);
+    try {
+      const queue = store.snapshot(workspace);
+      let op = queue.repo_operations[id];
+      if (!op) {
+        const receipt = queue.manual_deploy_requests.find(
+          (row) => row.operation_id === id && row.repo_id === repo
+        );
+        return {
+          ok: false,
+          code: receipt?.execution_id
+            ? 'execution_unconfirmed'
+            : 'repo_operation_missing'
+        };
+      }
+      /** @type {RemovalObservation} */
+      let observed = input;
+      const current = () => attached() && sameSelection(observed, op);
+      if (!input.attempt_id || !op.attempt_id) {
+        return { ok: false, code: 'launch_identity_missing' };
+      }
+      if (
+        !current() ||
+        input.repo_id !== repo ||
+        op.repo_id !== repo ||
+        !['verify', 'deploy'].includes(op.kind) ||
+        op.superseded_by ||
+        op.covered_by ||
+        retrySuccessorOf(queue.repo_operations, id) ||
+        op.target_sha !== input.target_sha ||
+        op.attempt_id !== input.attempt_id ||
+        (op.manual_request &&
+          !queue.manual_deploy_requests.some(
+            (receipt) =>
+              receipt.operation_id === op.manual_request &&
+              receipt.execution_id === id &&
+              receipt.repo_id === repo &&
+              !receipt.failure &&
+              receipt.cancelled_at === undefined
+          ))
+      ) {
+        return stale;
+      }
+      if (input.action === 'stop_condition') {
+        const schedule = conditionWaitSchedule(
+          queue.repo_operations,
+          id,
+          conditionWait()
+        );
+        if (
+          input.confirmed !== true ||
+          !schedule ||
+          op.execution_hold ||
+          conditionWaitState(schedule, now()) === 'expired'
+        ) {
+          return stale;
+        }
+        return store.dismissRepoOperation(workspace, {
+          operation_id: id,
+          by: 'user'
+        }).ok
+          ? { ok: true, applied: true }
+          : stale;
+      }
+      if (
+        !['queued', 'running', 'retry_pending'].includes(op.state) ||
+        op.execution_hold === 'deployment_unconfirmed' ||
+        !['recheck', 'cancel_wait'].includes(input.action)
+      ) {
+        return stale;
+      }
+      if (!op.target_sha || op.deploy_evidence_invalid) {
+        return { ok: false, code: 'target_unresolved' };
+      }
+      if (
+        op.retry?.absorbed ||
+        op.retry?.outcome === 'absorbed' ||
+        (op.retry?.outcome === 'consumed' && !op.retry.consumed_key)
+      ) {
+        return { ok: false, code: 'launch_unconfirmed' };
+      }
+      const lock =
+        op.kind === 'deploy'
+          ? await deployLock({
+              repo,
+              nonblocking: true,
+              timeout_ms: op.timeout_ms ?? DEFAULT_REPO_OPS_TIMEOUT_MS
+            })
+          : null;
+      if (lock && !lock.ok) {
+        return { ok: false, code: lock.code };
+      }
+      try {
+        if (!current()) {
+          return stale;
+        }
+        let evidence;
+        let live = null;
+        try {
+          evidence = invocationEvidence(id, op);
+          if (
+            input.action === 'recheck' &&
+            op.state !== 'retry_pending' &&
+            !evidence.problem &&
+            evidence.launch &&
+            !evidence.marker
+          ) {
+            live = runner.processController.probe(
+              op.process_identity ?? evidence.launch
+            ).state;
+            if (live !== 'owned') {
+              // The supervisor publishes the exit atomically before dying.
+              // Re-read both files while the same selection is locked.
+              const latest = invocationEvidence(id, op);
+              if (!isDeepStrictEqual(latest.launch, evidence.launch)) {
+                return { ok: false, code: 'launch_identity_mismatch' };
+              }
+              evidence = latest;
+            }
+          }
+        } catch {
+          return { ok: false, code: 'execution_unconfirmed' };
+        }
+        const { launch, marker, problem } = evidence;
+        if (problem) {
+          return { ok: false, code: problem };
+        }
+        if (marker?.cancelled && !op.cancel_request) {
+          return { ok: false, code: 'marker_identity_mismatch' };
+        }
+        if (
+          op.state === 'retry_pending' ||
+          (op.state === 'queued' && !launch)
+        ) {
+          if (canCancel(id, op, evidence)) {
+            return input.action === 'recheck'
+              ? { ok: true, applied: false }
+              : stale;
+          }
+          const refusal = individualWaitRefusal(op, evidence);
+          if (refusal) {
+            return { ok: false, code: refusal };
+          }
+          if (op.state === 'retry_pending' && op.kind === 'deploy') {
+            if (input.action !== 'recheck') {
+              return stale;
+            }
+            holdExecution(
+              id,
+              op,
+              'deployment_unconfirmed',
+              op.retry?.first_failure?.code === 'timeout'
+                ? 'timeout:retry_pending'
+                : 'interrupted:retry_pending',
+              marker ?? undefined
+            );
+            return { ok: true, applied: true };
+          }
+          const { bead_ids } = operationImpact(queue.repo_operations, op);
+          if (input.action === 'recheck') {
+            return { ok: true, applied: false, bead_ids };
+          }
+          if (
+            input.confirmed !== true ||
+            !isDeepStrictEqual(input.bead_ids, bead_ids)
+          ) {
+            return stale;
+          }
+          const result = await cancelLocked(id, queue.revision, undefined, op);
+          return result.ok ? { ok: true, applied: true } : stale;
+        }
+        if (input.action !== 'recheck') {
+          return stale;
+        }
+        if (
+          !launch ||
+          !launch.log_path ||
+          (op.state === 'running' && (!op.process_identity || !op.log_path))
+        ) {
+          return { ok: false, code: 'launch_identity_missing' };
+        }
+        if (!marker && live !== 'owned') {
+          if (live === 'unknown' || !scriptGone(launch)) {
+            return { ok: false, code: 'group_exit_unconfirmed' };
+          }
+          if (op.kind !== 'deploy' || op.state !== 'running') {
+            return { ok: false, code: 'marker_missing' };
+          }
+          holdExecution(id, op, 'deployment_unconfirmed', 'marker_missing');
+          return { ok: true, applied: true };
+        }
+        if (op.state === 'queued' || (!marker && op.execution_hold)) {
+          const adopted = store.startRepoOperation(workspace, {
+            operation_id: id,
+            attempt_id: op.attempt_id,
+            process_identity: op.process_identity ?? launch,
+            log_path: launch.log_path,
+            started_at: op.started_at ?? launch.started_at,
+            observed_cleanup: op.hold_reason
+          });
+          if (!adopted.ok) {
+            return stale;
+          }
+          if (!marker) {
+            return { ok: true, applied: true };
+          }
+          // A crash can leave both files next to a still-queued record.
+          // Finish this observation on exactly the invocation we just adopted.
+          op = adopted.queue.repo_operations[id];
+          observed = {
+            expected_revision: adopted.queue.revision,
+            state: op.state,
+            execution_hold: op.execution_hold ?? null,
+            hold_reason: op.hold_reason ?? null
+          };
+        }
+        if (!marker) {
+          return { ok: true, applied: false };
+        }
+        const unchanged = () =>
+          current() && isDeepStrictEqual(evidence, invocationEvidence(id, op));
+        if (marker.cancelled && op.cancel_request) {
+          if (
+            op.cancel_request.pid !== launch.pid ||
+            op.cancel_request.started_at !== op.process_identity?.started_at
+          ) {
+            return stale;
+          }
+          if (op.kind === 'deploy') {
+            const aligned = await progressTargetAligned(op.target_sha);
+            if (!unchanged()) {
+              return stale;
+            }
+            holdExecution(
+              id,
+              op,
+              'deployment_unconfirmed',
+              aligned.ok
+                ? 'cancelled:aligned'
+                : 'cancelled:alignment_unconfirmed',
+              marker
+            );
+          } else {
+            await settleUserCancel(workspace, op, id, marker, op.hold_reason);
+          }
+        } else if (
+          marker.exit_code === 0 &&
+          !marker.signal &&
+          !marker.timed_out &&
+          !marker.cancelled &&
+          (marker.raw_exit_code == null || marker.raw_exit_code === 0)
+        ) {
+          if (op.kind === 'deploy' && op.source === 'automatic') {
+            if (
+              await settleAutomaticDeploy(id, op, launch, marker, unchanged)
+            ) {
+              await sweepDescendantCoverage(workspace, id);
+              transition.reclaim(workspace, id);
+            }
+          } else {
+            await settleFromMarker(workspace, op, id, marker, unchanged);
+          }
+        } else if (
+          op.kind === 'verify' &&
+          !marker.cancelled &&
+          (marker.signal ||
+            (marker.exit_code !== null && marker.exit_code !== 0))
+        ) {
+          await settleFailure(
+            workspace,
+            op,
+            id,
+            {
+              code: marker.exit_code === 124 ? 'timeout' : 'script_failed',
+              exit_code: marker.exit_code,
+              signal: marker.signal,
+              started_at: marker.started_at,
+              finished_at: marker.finished_at
+            },
+            true
+          );
+          await verify_checkout.cleanup({
+            repo,
+            path: op.deploy_worktree,
+            cancelled: true
+          });
+        }
+        if (op.kind === 'deploy' && unchanged()) {
+          holdExecution(
+            id,
+            op,
+            'deployment_unconfirmed',
+            marker.timed_out || marker.exit_code === 124
+              ? 'timeout:ended'
+              : marker.exit_code === 0
+                ? 'deployment_readback_failed'
+                : 'interrupted:ended',
+            marker
+          );
+        }
+        const result = observe(id);
+        return result &&
+          (result.execution_hold === 'deployment_unconfirmed' ||
+            ['succeeded', 'cancelled', 'failed'].includes(result.state))
+          ? { ok: true, applied: true }
+          : { ok: false, code: 'execution_unconfirmed' };
+      } finally {
+        await lock?.release();
+      }
+    } finally {
+      release();
+    }
+  }
+
+  /**
    * @param {string} operation_id
    * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {ReturnType<typeof invocationEvidence>} [evidence]
    */
-  function canCancel(operation_id, operation) {
+  function canCancel(operation_id, operation, evidence) {
     if (
       operation.repo_id !== deps.repo ||
       (operation.kind !== 'verify' && operation.kind !== 'deploy') ||
@@ -5731,18 +6295,22 @@ export function createRepoOperationCoordinator(deps) {
     let launch;
     let marker;
     try {
-      launch = runner.readLaunchMarker(
-        workspace,
-        operation_id,
-        operation.attempt_id,
-        true
-      );
-      marker = runner.readMarker(
-        workspace,
-        operation_id,
-        operation.attempt_id,
-        true
-      );
+      launch = evidence
+        ? evidence.launch
+        : runner.readLaunchMarker(
+            workspace,
+            operation_id,
+            operation.attempt_id,
+            true
+          );
+      marker = evidence
+        ? evidence.marker
+        : runner.readMarker(
+            workspace,
+            operation_id,
+            operation.attempt_id,
+            true
+          );
     } catch {
       return false;
     }
@@ -5777,33 +6345,13 @@ export function createRepoOperationCoordinator(deps) {
         if (!canCancel(operation_id, operation)) {
           return [];
         }
-        const chain = new Set([operation]);
-        for (const record of chain) {
-          const prior =
-            record.retry_of && queue.repo_operations[record.retry_of];
-          if (
-            prior &&
-            prior.repo_id === operation.repo_id &&
-            prior.kind === operation.kind
-          ) {
-            chain.add(prior);
-          }
-        }
-        const bead_ids = new Set(
-          [...chain].flatMap((record) => [
-            ...record.subjects.map((subject) => subject.bead_id),
-            ...Object.keys(record.pr_verifications ?? {})
-          ])
-        );
-        if (operation.source === 'manual') {
-          bead_ids.delete('manual');
-        }
+        const { bead_ids } = operationImpact(queue.repo_operations, operation);
         return [
           {
             operation_id,
             kind: operation.kind,
             state: operation.state,
-            bead_ids: [...bead_ids]
+            bead_ids
           }
         ];
       }
@@ -5881,14 +6429,23 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} operation_id
    * @param {number} expected_revision
    * @param {'newer_verify'} [reason]
+   * @param {RepoOperation} [verified] - Exact row checked by the individual removal immediately before this write.
    */
-  async function cancelLocked(operation_id, expected_revision, reason) {
+  async function cancelLocked(
+    operation_id,
+    expected_revision,
+    reason,
+    verified
+  ) {
     const result = deps.store.cancelRepoOperation(deps.workspace, {
       operation_id,
       expected_revision,
       reason,
       repo_id: deps.repo,
-      canCancel: (operation) => canCancel(operation_id, operation)
+      canCancel: (operation) =>
+        verified
+          ? isDeepStrictEqual(operation, verified)
+          : canCancel(operation_id, operation)
     });
     const operation = result.queue.repo_operations[operation_id];
     if (result.ok && operation?.kind === 'verify') {
@@ -5913,6 +6470,14 @@ export function createRepoOperationCoordinator(deps) {
   async function cancel(operation_id, expected_revision) {
     const release = await deps.locks.repoOperationLock(deps.repo);
     try {
+      if (deps.manualOperationAllowed?.() === false) {
+        return {
+          ok: false,
+          conflict: false,
+          reason: 'no_attachment',
+          queue: deps.store.snapshot(deps.workspace)
+        };
+      }
       return await cancelLocked(operation_id, expected_revision);
     } finally {
       release();
@@ -5929,7 +6494,7 @@ export function createRepoOperationCoordinator(deps) {
    * signal happen here — settlement waits for the supervisor's marker, so the
    * record says `cancelled` only after the script group is gone.
    *
-   * @param {{ operation_id: string, attempt_id: string, repo_id: string, started_at?: number, pid?: number, confirmed?: boolean }} input
+   * @param {{ operation_id: string, attempt_id: string, repo_id: string, started_at?: number, pid?: number, confirmed?: boolean, expected_revision?:number, target_sha?:string|null }} input
    * @returns {Promise<{ ok: true, operation_id: string, already_requested?: true } | { ok: false, code: string }>}
    */
   async function cancelRunning(input) {
@@ -5949,6 +6514,11 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (
         operation.attempt_id !== input.attempt_id ||
+        deps.manualOperationAllowed?.() === false ||
+        (input.expected_revision !== undefined &&
+          (deps.store.snapshot(deps.workspace).revision !==
+            input.expected_revision ||
+            operation.target_sha !== input.target_sha)) ||
         operation.superseded_by
       ) {
         return { ok: false, code: 'repo_operation_cancel_stale' };
@@ -5982,7 +6552,6 @@ export function createRepoOperationCoordinator(deps) {
         ) {
           return { ok: false, code: 'repo_operation_cancel_stale' };
         }
-        runner.cancel(identity);
         return {
           ok: true,
           operation_id: input.operation_id,
@@ -5995,7 +6564,8 @@ export function createRepoOperationCoordinator(deps) {
         runner.readMarker(
           deps.workspace,
           input.operation_id,
-          operation.attempt_id
+          operation.attempt_id,
+          input.expected_revision !== undefined
         )
       ) {
         return { ok: false, code: 'repo_operation_finishing' };
@@ -6003,10 +6573,17 @@ export function createRepoOperationCoordinator(deps) {
       const launch = runner.readLaunchMarker(
         deps.workspace,
         input.operation_id,
-        operation.attempt_id
+        operation.attempt_id,
+        input.expected_revision !== undefined
       );
       if (!launch?.cancel || launch.pid !== identity.pid) {
         return { ok: false, code: 'repo_operation_cancel_unsupported' };
+      }
+      if (
+        input.expected_revision !== undefined &&
+        !matchesLaunch(operation, launch)
+      ) {
+        return { ok: false, code: 'launch_identity_mismatch' };
       }
       if (runner.processController.probe(identity).state !== 'owned') {
         return { ok: false, code: 'repo_operation_finishing' };
@@ -7016,6 +7593,15 @@ export function createRepoOperationCoordinator(deps) {
         }
         continue;
       }
+      // A fixed-timeout deployment may now be waiting for a person after a
+      // settings recheck. A later poll must not retry that same held script.
+      if (
+        operation.execution_hold === 'deployment_unconfirmed' &&
+        operation.timeout_mode !== 'progress' &&
+        !operation.manual_request
+      ) {
+        continue;
+      }
       if (
         (operation.timeout_mode === 'progress' || operation.manual_request) &&
         (operation.state === 'queued' || operation.state === 'running')
@@ -7333,6 +7919,28 @@ export function createRepoOperationCoordinator(deps) {
    * @param {ReturnType<typeof runner.readMarker>} marker
    */
   function deploymentEnded(operation, launch, marker) {
+    if (
+      operation.state === 'retry_pending' &&
+      operation.hold_reason?.endsWith(':retry_pending')
+    ) {
+      return (
+        !!launch &&
+        !!marker &&
+        !!operation.retry?.first_failure &&
+        operation.retry.outcome === 'pending' &&
+        operation.retry.consumed_key === null &&
+        !operation.retry.absorbed &&
+        !operation.process_identity &&
+        matchesLaunch(operation, launch) &&
+        marker.started_at === launch.started_at &&
+        marker.finished_at >= marker.started_at &&
+        marker.finished_at <= (operation.retry.first_failed_at ?? 0) &&
+        marker.target_sha === operation.target_sha &&
+        marker.exit_code === operation.exit_code &&
+        marker.signal === operation.signal &&
+        (!marker.cleanup_unconfirmed || scriptGone(launch))
+      );
+    }
     if (operation.hold_reason === 'deployment_exit_missing') {
       // Alignment stopped before spawn. A pending retry can retain the first
       // failed invocation's files, but no new launch or consumption.
@@ -7455,18 +8063,31 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
-   * A human has checked the service and deployment history. The only write
-   * this permits is a failed settlement of the held attempt.
+   * A human check closes a hold as failure or cancellation. Only the usual
+   * independent exit and deployment evidence can establish success.
    *
    * @param {DeploymentConfirmation} input
    */
   async function confirmDeployment(input) {
     const { operation_id, attempt_id, repo_id, target_sha } = input;
+    const settings =
+      input.expected_revision !== undefined ||
+      input.service_checked !== undefined;
     const release = await deps.locks.repoOperationLock(deps.repo);
     try {
       const operation = observe(operation_id);
+      const selected = () =>
+        deps.manualOperationAllowed?.() !== false &&
+        (!settings ||
+          (input.service_checked === true &&
+            !!operation &&
+            sameSelection(
+              /** @type {RemovalObservation} */ (input),
+              operation
+            )));
       if (
         input.confirmed !== true ||
+        !selected() ||
         repo_id !== deps.repo ||
         !/^[a-f0-9]{40}$/.test(target_sha) ||
         !operation ||
@@ -7477,7 +8098,8 @@ export function createRepoOperationCoordinator(deps) {
         operation.superseded_by ||
         (operation.timeout_mode !== 'progress' &&
           !operation.manual_request &&
-          !operation.hold_reason?.startsWith('cancelled:')) ||
+          !operation.hold_reason?.startsWith('cancelled:') &&
+          !(settings && operation.source === 'automatic')) ||
         operation.execution_hold !== 'deployment_unconfirmed' ||
         !operation.hold_reason
       ) {
@@ -7492,16 +8114,137 @@ export function createRepoOperationCoordinator(deps) {
         return { ok: false, code: acquired.code };
       }
       try {
+        if (!selected()) {
+          return { ok: false, code: 'deployment_confirmation_stale' };
+        }
+        if (
+          settings &&
+          (operation.deploy_evidence_invalid ||
+            operation.deploy_launch_requested_at !== undefined ||
+            retrySuccessorOf(
+              deps.store.snapshot(deps.workspace).repo_operations,
+              operation_id
+            ))
+        ) {
+          return { ok: false, code: 'deployment_confirmation_stale' };
+        }
         const launch = runner.readLaunchMarker(
           deps.workspace,
           operation_id,
-          attempt_id
+          attempt_id,
+          settings
         );
         const marker = runner.readMarker(
           deps.workspace,
           operation_id,
-          attempt_id
+          attempt_id,
+          settings
         );
+        if (settings) {
+          if (launch && !matchesLaunch(operation, launch)) {
+            return { ok: false, code: 'launch_identity_mismatch' };
+          }
+          if (marker?.cleanup_unconfirmed && !scriptGone(launch)) {
+            return { ok: false, code: 'group_exit_unconfirmed' };
+          }
+          if (
+            operation.source === 'automatic' &&
+            marker?.exit_code === 0 &&
+            (marker.signal ||
+              marker.timed_out ||
+              (marker.raw_exit_code != null && marker.raw_exit_code !== 0) ||
+              (marker.cancelled
+                ? !operation.hold_reason.startsWith('cancelled:')
+                : !(
+                    operation.hold_reason === 'deployment_readback_failed' ||
+                    operation.hold_reason.split(':')[0] === 'marker_missing'
+                  )))
+          ) {
+            return { ok: false, code: 'marker_identity_mismatch' };
+          }
+          if (
+            marker &&
+            (!launch ||
+              marker.started_at !== launch.started_at ||
+              !Number.isSafeInteger(marker.finished_at) ||
+              marker.finished_at < marker.started_at ||
+              marker.target_sha !== operation.target_sha ||
+              ((operation.exit_code !== null || operation.signal !== null) &&
+                (operation.exit_code !== marker.exit_code ||
+                  operation.signal !== marker.signal)))
+          ) {
+            return { ok: false, code: 'marker_identity_mismatch' };
+          }
+          if (
+            operation.state === 'running' &&
+            (!operation.process_identity || !operation.log_path || !launch)
+          ) {
+            return { ok: false, code: 'launch_identity_missing' };
+          }
+          if (
+            operation.state === 'queued' &&
+            operation.timeout_mode !== 'progress' &&
+            (!operation.deploy_order ||
+              operation.retry ||
+              operation.log_path ||
+              operation.recovery?.outcome_uncertain)
+          ) {
+            return { ok: false, code: 'launch_unconfirmed' };
+          }
+          if (
+            operation.hold_reason.startsWith('cancelled:') &&
+            (!operation.cancel_request ||
+              operation.cancel_request.pid !==
+                operation.process_identity?.pid ||
+              operation.cancel_request.started_at !==
+                operation.process_identity.started_at)
+          ) {
+            return { ok: false, code: 'deployment_confirmation_stale' };
+          }
+        }
+        if (
+          settings &&
+          operation.source === 'automatic' &&
+          operation.state === 'running' &&
+          marker?.exit_code === 0 &&
+          !marker.signal &&
+          !marker.timed_out &&
+          !marker.cancelled &&
+          launch &&
+          !operation.hold_reason.startsWith('cancelled:')
+        ) {
+          if (
+            await settleAutomaticDeploy(
+              operation_id,
+              operation,
+              launch,
+              marker,
+              selected
+            )
+          ) {
+            await sweepDescendantCoverage(deps.workspace, operation_id);
+            transition.reclaim(deps.workspace, operation_id);
+            return { ok: true, operation_id };
+          }
+          if (
+            !selected() ||
+            !isDeepStrictEqual(
+              launch,
+              runner.readLaunchMarker(
+                deps.workspace,
+                operation_id,
+                attempt_id,
+                true
+              )
+            ) ||
+            !isDeepStrictEqual(
+              marker,
+              runner.readMarker(deps.workspace, operation_id, attempt_id, true)
+            )
+          ) {
+            return { ok: false, code: 'deployment_confirmation_stale' };
+          }
+        }
         if (!deploymentEnded(operation, launch, marker)) {
           return { ok: false, code: 'cleanup_unconfirmed' };
         }
@@ -7642,6 +8385,7 @@ export function createRepoOperationCoordinator(deps) {
     ensureVerify,
     canCancel,
     cancellationTargets,
+    removeOperation,
     cancel,
     cancelRunning,
     observe,
