@@ -10,6 +10,7 @@ import {
 } from '../../app/data/keyed-patch.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { normalizeIssueList } from '../list-adapters.js';
+import { sharedVisibleWorkspacesStore } from '../visible-workspaces-store.js';
 import {
   __resetWorkerRuntimeForTest,
   getWorkerRuntime
@@ -48,6 +49,8 @@ let issue;
 const sendToProvider = vi.fn();
 const resolveMember = vi.fn();
 const write = vi.fn();
+const readSettings = vi.fn();
+const readSnapshot = vi.fn();
 vi.mock('node:child_process', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
   execFile: (
@@ -72,15 +75,15 @@ vi.mock('node:child_process', async (importOriginal) => ({
 }));
 vi.mock('../workspace-snapshot-runtime.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
-  requestWorkspaceSnapshot: async () => ({
-    ok: true,
-    snapshot: { all: normalizeIssueList([structuredClone(issue)]) }
-  }),
+  requestWorkspaceSnapshot: (/** @type {string} */ root) => readSnapshot(root),
   signalWorkspaceSnapshotMutation: () => {}
 }));
 vi.mock('../registry-watcher.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
-  getAvailableWorkspaces: () => [{ path: root_dir }]
+  getAvailableWorkspaces: () => [
+    { path: root_dir },
+    { path: join(root_dir, 'other') }
+  ]
 }));
 vi.mock('../worker/shared-spec.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
@@ -96,7 +99,7 @@ vi.mock('./refresh.js', async (importOriginal) => ({
 }));
 vi.mock('./context.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
-  kvGetJsonAtRoot: async () => ({ ok: true, value: { schema: 1 } }),
+  kvGetJsonAtRoot: (/** @type {string} */ root) => readSettings(root),
   runBdJsonProjectedInWorkspace: async () => ({
     ok: true,
     data: {
@@ -137,10 +140,18 @@ beforeEach(() => {
     metadata: { route: 'spec_backed', shared_spec: shared }
   };
   resolveMember.mockReset().mockResolvedValue({ revision: REVISION });
+  readSettings
+    .mockReset()
+    .mockResolvedValue({ ok: true, value: { schema: 1 } });
+  readSnapshot.mockReset().mockImplementation(async () => ({
+    ok: true,
+    snapshot: { all: normalizeIssueList([structuredClone(issue)]) }
+  }));
   sendToProvider.mockReset();
   write.mockReset();
 });
 afterEach(() => {
+  sharedVisibleWorkspacesStore().__clearCacheForTest();
   __resetWorkerRuntimeForTest();
   vi.unstubAllEnvs();
   removeTempDir(root_dir);
@@ -164,6 +175,129 @@ async function request(payload = {}) {
   expect(reply.ok).toBe(true);
   return reply.payload;
 }
+test('skips hidden roots before monitor preview reads while keeping the current worker and policy scope', async () => {
+  const other = join(root_dir, 'other');
+  sharedVisibleWorkspacesStore().setVisibility(root_dir, false);
+
+  const monitor = await request({ all: true });
+
+  expect(readSettings.mock.calls).toEqual([[other]]);
+  expect(readSnapshot.mock.calls).toEqual([[other]]);
+  expect(monitor.groups).toMatchObject([{ root_dir: other }]);
+  expect((await request()).groups).toMatchObject([{ root_dir }]);
+  expect((await request({ all: true, policy: true })).groups).toMatchObject([
+    { root_dir, policy: {} },
+    { root_dir: other, policy: {} }
+  ]);
+  expect(sendToProvider).not.toHaveBeenCalled();
+});
+test('skips shared revision reads for existing ratings before projecting open and active candidates', async () => {
+  const existing = [
+    proposal,
+    { ...proposal, revision: 'c'.repeat(40) },
+    {
+      ...proposal,
+      status: 'pending',
+      grade: null,
+      total: null,
+      scores: { ...proposal.scores, impact: null }
+    }
+  ];
+  const manual = {
+    schema_version: 1,
+    id: proposal.id,
+    at: proposal.at,
+    revision: REVISION,
+    source: 'manual',
+    grade: 'expert'
+  };
+  const all = normalizeIssueList([
+    { ...issue, metadata: {} },
+    { ...issue, metadata: {}, id: 'B-2', status: 'in_progress' },
+    ...existing.map((current, index) => ({
+      ...issue,
+      id: 'R-' + index,
+      metadata: {
+        ...issue.metadata,
+        issue_difficulty: { schema_version: 1, current, history: [] }
+      }
+    })),
+    {
+      ...issue,
+      id: 'M-1',
+      metadata: { ...issue.metadata, difficulty_manual: manual }
+    },
+    { ...issue, id: 'C-1', status: 'closed' }
+  ]);
+  readSnapshot.mockResolvedValue({ ok: true, snapshot: { all } });
+
+  const preview = await request();
+
+  expect(resolveMember).not.toHaveBeenCalled();
+  expect(preview.groups[0].rows).toMatchObject([
+    { id: 'B-1', difficulty: { status: 'unrated' }, editable: true },
+    { id: 'B-2', difficulty: { status: 'unrated' }, editable: true }
+  ]);
+  expect(sendToProvider).not.toHaveBeenCalled();
+});
+test('reports unreadable ratings without probing them or losing other visible workspaces', async () => {
+  issue.metadata.issue_difficulty = { schema_version: 1, current: null };
+  readSnapshot.mockResolvedValueOnce({ ok: false });
+
+  const preview = await request({ all: true });
+
+  expect(preview.groups).toMatchObject([
+    { root_dir, error: 'read_error' },
+    {
+      rows: [
+        {
+          id: issue.id,
+          difficulty: { status: 'read_error' },
+          fields: null,
+          editable: false
+        }
+      ]
+    }
+  ]);
+  expect(resolveMember).not.toHaveBeenCalled();
+  expect(sendToProvider).not.toHaveBeenCalled();
+});
+test('denies monitor submission when the workspace was hidden after preview', async () => {
+  const first = (await request({ all: true })).groups[0].rows[0];
+  sharedVisibleWorkspacesStore().setVisibility(root_dir, false);
+
+  const result = await request({
+    action: 'submit',
+    bulk: 'monitor',
+    confirmed: true,
+    id: issue.id,
+    request_id: 'hidden',
+    version: first.version
+  });
+
+  expect(result.status).toBe('denied');
+  expect(sendToProvider).not.toHaveBeenCalled();
+});
+test('rejects bulk rerating even with a matching individual preview version', async () => {
+  issue.metadata.issue_difficulty = {
+    schema_version: 1,
+    current: proposal,
+    history: []
+  };
+  const row = (await request({ id: issue.id })).groups[0].rows[0];
+
+  const result = await request({
+    action: 'submit',
+    bulk: 'worker',
+    confirmed: true,
+    id: issue.id,
+    request_id: 'bulk',
+    version: row.version
+  });
+
+  expect(result.status).toBe('failed');
+  expect(sendToProvider).not.toHaveBeenCalled();
+});
 test('lets a verified shared member preview, pin and replace a rating through projected list and show replies', async () => {
   const first = (await request()).groups[0].rows[0];
   expect(first.revision).toBe(REVISION);
@@ -176,7 +310,7 @@ test('lets a verified shared member preview, pin and replace a rating through pr
     version: first.version,
     request_id: 'manual'
   });
-  const second = (await request()).groups[0].rows[0];
+  const second = (await request({ id: issue.id })).groups[0].rows[0];
   const target = {
     id: issue.id,
     request_id: 'rate',

@@ -13,6 +13,7 @@ import {
   SESSION_DEFAULTS_KV_KEY,
   normalizeSessionDefaults
 } from '../session-defaults.js';
+import { sharedVisibleWorkspacesStore } from '../visible-workspaces-store.js';
 import {
   createDifficultyRequests,
   eligibleIssues
@@ -189,8 +190,9 @@ async function layers(root_dir) {
 /** @param {any} issue
  * @param {Awaited<ReturnType<typeof layers>>} state
  * @param {string|null} [identity]
+ * @param {boolean} [bulk]
  */
-function project(issue, state, identity = inputRevision(issue)) {
+function project(issue, state, identity = inputRevision(issue), bulk = false) {
   const { settings, root_dir } = state;
   const revision = identity;
   const bead = difficultyBead(issue, identity);
@@ -215,6 +217,7 @@ function project(issue, state, identity = inputRevision(issue)) {
   const fields =
     identity &&
     difficulty &&
+    (!bulk || difficulty.status === 'unrated') &&
     !['read_error', 'unsupported'].includes(difficulty.status)
       ? outboundFields(issue)
       : null;
@@ -236,11 +239,16 @@ function project(issue, state, identity = inputRevision(issue)) {
  * @param {any} payload
  */
 async function preview(ws, payload) {
+  const hidden = new Set(
+    payload.all === true && !payload.policy && !payload.id
+      ? sharedVisibleWorkspacesStore().listHidden()
+      : []
+  );
   const roots =
     payload.all === true
-      ? getAvailableWorkspaces({ strict: true }).map((entry) =>
-          path.resolve(entry.path)
-        )
+      ? getAvailableWorkspaces({ strict: true })
+          .map((entry) => path.resolve(entry.path))
+          .filter((root) => !hidden.has(root))
       : [targetWorkspaceOf(ws, payload)];
   const groups = await Promise.all(
     [...new Set(roots)].map(async (root_dir) => {
@@ -268,10 +276,31 @@ async function preview(ws, payload) {
         const rows = payload.id
           ? result.snapshot.all.filter((row) => row.id === payload.id)
           : eligibleIssues(result.snapshot.all);
+        /** @type {any[]} */
         const projected = [];
         for (const issue of rows) {
+          const metadata = /** @type {any} */ (issue.metadata);
+          if (
+            !payload.id &&
+            (metadata?.issue_difficulty !== undefined ||
+              metadata?.difficulty_manual !== undefined)
+          ) {
+            // Validate stored data without resolving the shared revision or computing a recommendation.
+            const { status } = difficultyBead(issue, null).difficulty_input;
+            if (status === 'read_error' || status === 'unsupported') {
+              projected.push({
+                root_dir,
+                id: issue.id,
+                title: issue.title,
+                difficulty: { status },
+                fields: null,
+                editable: false
+              });
+            }
+            continue;
+          }
           let revision = inputRevision(issue);
-          if (/** @type {any} */ (issue.metadata)?.shared_spec) {
+          if (metadata?.shared_spec) {
             try {
               revision = (await resolveSharedSpec(root_dir, issue, true))
                 .revision;
@@ -279,7 +308,7 @@ async function preview(ws, payload) {
               revision = null;
             }
           }
-          const row = project(issue, state, revision);
+          const row = project(issue, state, revision, !payload.id);
           projected.push({
             ...row,
             editable:
@@ -306,8 +335,12 @@ async function change(ws, input) {
   if (!root_dir || root_dir !== input.root_dir) {
     return { status: 'denied' };
   }
+  const bulk = input.action === 'submit' && input.bulk;
   const authorize = () =>
-    ws.readyState === ws.OPEN && targetWorkspaceOf(ws, input) === root_dir;
+    ws.readyState === ws.OPEN &&
+    targetWorkspaceOf(ws, input) === root_dir &&
+    (bulk !== 'monitor' ||
+      !sharedVisibleWorkspacesStore().listHidden().includes(root_dir));
   if (!authorize()) {
     return { status: 'denied' };
   }
@@ -363,7 +396,7 @@ async function change(ws, input) {
       ? (await resolveSharedSpec(input.root_dir, issue, true)).revision
       : inputRevision(issue);
     const state = await layers(input.root_dir);
-    const row = project(issue, state, revision);
+    const row = project(issue, state, revision, !!bulk);
     if (
       !revision ||
       ['unsupported', 'read_error'].includes(row.difficulty?.status) ||

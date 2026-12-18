@@ -122,6 +122,17 @@ export function matchesDifficulty(row, filter) {
   );
 }
 
+/** @param {any} row
+ * @param {boolean} individual */
+function canSubmit(row, individual) {
+  return (
+    !!row.fields &&
+    row.editable === true &&
+    (individual ||
+      (row.difficulty?.status === 'unrated' && !row.manual && !row.records))
+  );
+}
+
 /** @param {any[]} rows
  * @param {string} mode
  * @param {any} filter
@@ -129,19 +140,16 @@ export function matchesDifficulty(row, filter) {
 export function selectTargets(rows, mode, filter, selected) {
   const unique = new Map(rows.map((row) => [identity(row), row]));
   return [...unique.values()].filter((row) => {
-    if (row.fields === null || row.editable === false) {
+    if (!canSubmit(row, mode === 'individual')) {
       return false;
     }
-    if (mode === 'selected') {
+    if (mode === 'selected' || mode === 'individual') {
       return selected.has(identity(row));
-    }
-    if (row.difficulty?.rating_source === 'manual') {
-      return false;
     }
     return mode === 'filtered'
       ? (!filter.visible || filter.visible.has(identity(row))) &&
           matchesDifficulty(row, filter)
-      : row.difficulty?.status === 'unrated';
+      : mode === 'unrated';
   });
 }
 
@@ -293,7 +301,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   const results = new Map();
   /** @type {any[]} */
   let targets = [];
-  let mode = scope.id ? 'selected' : 'unrated';
+  let mode = scope.id ? 'individual' : 'unrated';
   let busy = false;
   let stopped = false;
   let notice = '';
@@ -329,7 +337,10 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
         selected.add(identity(allRows()[0]));
       }
       if (!groups.length) {
-        notice = '지원하는 저장소를 확인할 수 없습니다.';
+        notice =
+          scope.all && data.groups
+            ? '모니터에 표시한 저장소가 없습니다.'
+            : '지원하는 저장소를 확인할 수 없습니다.';
       }
     } catch {
       notice = '목록을 조회하지 못했습니다.';
@@ -368,7 +379,13 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
       }
       const result = await send(
         action,
-        action === 'submit' ? { ...input, confirmed: true } : input
+        action === 'submit'
+          ? {
+              ...input,
+              confirmed: true,
+              bulk: scope.id ? undefined : scope.all ? 'monitor' : 'worker'
+            }
+          : input
       );
       results.set(key, result);
       if (result.status === 'rated' && !input.replace_manual) {
@@ -505,9 +522,11 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
         ><input
           type="checkbox"
           .checked=${selected.has(key)}
-          ?disabled=${!row.fields || !row.editable || busy}
+          ?disabled=${!canSubmit(row, !!scope.id) || busy}
           @change=${() => {
-            mode = 'selected';
+            if (!scope.id) {
+              mode = 'selected';
+            }
             toggle(selected, key);
           }}
         />
@@ -517,13 +536,15 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
       ${!row.fields || !row.editable
         ? html`<div class="ui-notice">
             전송 제외 ·
-            ${!row.revision
-              ? '판본 미확정'
-              : !row.editable
-                ? '종료된 이슈'
-                : !row.difficulty?.revision
-                  ? '판본 미확정'
-                  : '자료 확인 필요'}
+            ${['read_error', 'unsupported'].includes(row.difficulty?.status)
+              ? STATUS[row.difficulty.status]
+              : !row.revision
+                ? '판본 미확정'
+                : !row.editable
+                  ? '종료된 이슈'
+                  : !row.difficulty?.revision
+                    ? '판본 미확정'
+                    : '자료 확인 필요'}
           </div>`
         : ''}
     </div>`;
@@ -582,9 +603,12 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
           >${busy ? '확인 중…' : notice}</span
         >
         <p class="ui-notice">
-          ${scope.all ? '숨긴 저장소를 포함한 연결 저장소 전체' : '현재 저장소'}
-          · 대기열 밖의 열림·진행 중 이슈도 포함합니다. 실행 중인 이슈에는 다음
-          실행부터 반영합니다.
+          ${scope.id
+            ? ''
+            : html`${scope.all ? '모니터에 표시한 저장소' : '현재 저장소'}에서
+              열림·진행 중인 미판정 이슈만 전송합니다. 대기열 밖의 이슈도
+              포함합니다. 재판정은 개별 이슈에서 할 수 있습니다.`}
+          실행 중인 이슈에는 다음 실행부터 반영합니다.
         </p>
         ${has_results
           ? html` <div class="difficulty-line">
@@ -646,9 +670,8 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
                     </div>
                     ${mode === 'filtered'
                       ? html`<span class="ui-notice"
-                          >현재 보이는 후보 중 전송 가능한
-                          ${selected_rows.length}건 · 수동 등급은 직접
-                          선택하세요.</span
+                          >현재 보이는 후보 중 전송 가능한 미판정 이슈
+                          ${selected_rows.length}건</span
                         >`
                       : ''}`
                 : ''}
@@ -669,7 +692,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
                       .checked=${!excluded.has(root)}
                       @change=${() => toggle(excluded, root)}
                     />
-                    ${root.split('/').pop()} · 전체 ${group.rows.length}건 ·
+                    ${root.split('/').pop()} · 미리보기 ${group.rows.length}건 ·
                     대상 ${count}건 · 제외 ${group.rows.length - count}건</label
                   >
                   ${!excluded.has(root)

@@ -33,16 +33,25 @@ The optional queue fields `difficulty_supported` and `difficulty_assignments`
 cover the installed version 1 contract. An attempt stores its frozen
 `difficulty`. An absent attempt field carries no evidence about past settings.
 
-- `difficulty-preview` reads one `root_dir` (connection by default), or all
-  registered roots including hidden ones with `all: true`. Optional `id` selects
-  one issue. `policy: true` requests only policy settings and choices. Each
-  group returns either its rows or a read error. No provider call is made.
+- `difficulty-preview` reads one `root_dir` (connection by default). For bulk
+  previews, `all: true` limits reads to registered roots visible in Monitor.
+  Both tabs consider open and in-progress issues even outside the queue.
+  Existing ratings and manual grades skip revision and recommendation work. Each
+  group returns preview rows or an error. Rows with unreadable data or
+  unconfirmed revisions cannot be sent. Only sendable `unrated` rows count
+  toward a bulk request, including selected and filtered requests. An explicit
+  `id` loads individual details including previous ratings. `policy: true` reads
+  settings and choices only. Individual and policy reads keep their registered
+  scope. No preview contacts the provider.
 - `difficulty-action` accepts `policy` with a version and changed keys, or
   `manual`, `submit`, `lookup`, `stop`, `apply` with the original `request_id`,
   `root_dir`, `id` and `version`. Only `submit` with explicit confirmation can
-  contact JEV. Manual replacements require explicit selection twice. An unknown
-  outcome permits lookup only. The server reconstructs all fields and proposals
-  and rechecks permissions before each effect.
+  contact JEV. Bulk submissions include `bulk: "worker" | "monitor"` and require
+  a fresh `unrated` status. Monitor submissions also recheck visibility.
+  Individual submissions omit `bulk` and allow rerating. Manual replacements
+  require explicit selection twice. An unknown outcome permits lookup only. The
+  server reconstructs all fields and proposals and rechecks permissions before
+  each effect.
 
 ## Manual session review selection
 
