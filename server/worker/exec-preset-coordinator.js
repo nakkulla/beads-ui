@@ -396,7 +396,13 @@ export function createExecPresetCoordinator(options) {
         defaults: settings
       });
     }
-    raw_exec = controllers.project(workspace, bead_snapshot, raw_exec, queue);
+    raw_exec = controllers.project(
+      workspace,
+      bead_snapshot,
+      raw_exec,
+      queue,
+      !!preview
+    );
     const exec = Object.freeze({
       ...raw_exec,
       stamped_keys: Object.freeze([...raw_exec.stamped_keys])

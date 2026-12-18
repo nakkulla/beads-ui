@@ -1330,6 +1330,39 @@ describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
     ]);
   });
 
+  test('keeps the quick fix model provider ahead of a different general runtime', async () => {
+    const { host, pane, calls } = setup({
+      rows: [
+        row({
+          assignment_version: 1,
+          session_defaults_revision: 'one',
+          orchestration_model: 'opus',
+          session_defaults: {
+            impl_runtime: 'claude',
+            quick_fix_impl_model: 'sol'
+          }
+        })
+      ]
+    });
+    pane.render('execution');
+    const quick = qb(host);
+
+    click(quick, '[data-assignment-recipe="keep"]');
+    click(quick, '[data-assignment-apply]');
+    await settle();
+
+    expect(payloadsOf(calls, 'apply-impl-preset-global')).toMatchObject([
+      {
+        applies_to: 'quick_fix',
+        assignment_patch: {
+          impl_runtime: 'codex',
+          impl_model: 'auto',
+          impl_effort: 'auto'
+        }
+      }
+    ]);
+  });
+
   test('offers only repository execution controls', () => {
     const { host, pane } = setup();
 

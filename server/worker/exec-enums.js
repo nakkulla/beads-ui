@@ -119,8 +119,7 @@ export const IMPL_RUNTIMES = ['auto', 'claude', 'codex', 'agy'];
 export const STORED_IMPL_RUNTIMES = IMPL_RUNTIMES;
 
 /**
- * `quick_fix_impl_runtime` choices: the contract's quick_fix runtimes, which
- * have no `auto` because the provider is derived from the model token.
+ * Compatible legacy quick fix runtimes before the assignment v1 handshake.
  *
  * @type {ReadonlyArray<string>}
  */
@@ -581,19 +580,9 @@ function workflowModelRunner(catalog, model) {
 /**
  * Allowed values per preset key, for one profile.
  *
- * The four controller keys reuse the queue-facing execution table in BOTH
- * profiles. That is not a simplification: the retired
- * `quick_fix_orchestration_*` entries resolved through
- * {@link QUICK_FIX_LANE_MAP} to those same three lists, so the two profiles
- * genuinely share one orchestration vocabulary.
- *
- * The profiles differ on the implementation axis only, and that difference is
- * the contract's (ADR 0012), carried over key for key from the
- * `quick_fix_impl_*` rows of {@link sessionDefaultEnums}: `general` reuses the
- * session table, which adds the `auto` literal to runtime, model, and effort,
- * while `quick_fix` takes `claude`|`codex` with no `auto` runtime and bare
- * catalog tokens with no `auto` model, because there the provider is DERIVED
- * from the model token.
+ * Controller keys share one vocabulary. Implementation keys use the
+ * session table for the requested profile, including assignment v1 support
+ * for quick fix runtime and model auto.
  *
  * @param {unknown} applies_to
  * @param {ResolvedCatalog} [catalog]

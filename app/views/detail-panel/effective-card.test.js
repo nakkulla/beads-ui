@@ -687,7 +687,7 @@ describe('effective-settings card', () => {
     expect(summary.textContent).toContain('5.6-sol');
     expect(summary.textContent).toContain('핀 0');
     expect(summary.textContent).toContain('전역 0');
-    expect(summary.textContent).toContain('기본 12');
+    expect(summary.textContent).toContain('기본 13');
     expect(
       summary.querySelector('.detail-effective__summary')?.getAttribute('title')
     ).toContain('gpt-5.6-sol');
@@ -951,7 +951,7 @@ describe('effective-settings card', () => {
     ).toBe('핀 1');
     expect(
       mount.querySelector('.detail-effective__count--base')?.textContent
-    ).toBe('기본 7');
+    ).toBe('기본 8');
     panel.destroy();
   });
 

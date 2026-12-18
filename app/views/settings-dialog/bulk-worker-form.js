@@ -78,7 +78,7 @@ const HOLD_LABEL = { mixed: '갈림 — 유지', pending: '미확인 — 유지'
 /** The badge the preset-only row carries instead of an observation (§4). */
 const PRESET_ONLY_BADGE = '프리셋에만 담김 · 저장소에는 안 씀';
 
-/** A workspace quick_fix runtime is concrete; `inherit` has no controller. */
+/** Concrete quick fix runtime choices for pre-assignment servers. */
 const QUICK_FIX_IMPL_RUNTIMES = ['claude', 'codex', 'agy'];
 
 /** Disabled copy for a server that never had the quick_fix lane. */
@@ -1279,8 +1279,7 @@ export function createBulkWorkerForm({
   function quickFixImplGroup(visibility, disabled) {
     const catalog = catalogOf();
     const supported = quickFixSupported();
-    // Every catalog token, runtime-independent: the delegation runtime is
-    // DERIVED from this key's model, so the 위임 대상 row must not narrow it.
+    // A quick fix model can supply the runtime when the route omits one.
     const models = implModelOptions(catalog, undefined).filter(
       (token) => supportsAssignment() || token !== AUTO_LITERAL
     );

@@ -103,7 +103,7 @@ const UNSET = '';
 /** The three coupled implementation keys one runtime change re-narrows. */
 const IMPL_TARGET_KEYS = ['impl_runtime', 'impl_model', 'impl_effort'];
 
-/** A workspace quick_fix runtime is concrete; `inherit` has no controller yet. */
+/** Concrete quick fix runtime choices for pre-assignment servers. */
 const QUICK_FIX_IMPL_RUNTIMES = ['claude', 'codex', 'agy'];
 
 /** Copy a server with no quick_fix lane locks that whole tab with (§6.1). */
@@ -2401,8 +2401,7 @@ export function createExecutionPane(mount_element, binding) {
   function quickFixImplGroup(visibility) {
     const catalog = runnerCatalog();
     const disabled_title = quickFixDisabledTitle();
-    // Every catalog token, runtime-independent: the delegation runtime is
-    // DERIVED from this key's model, so the 위임 대상 row must not narrow it.
+    // A quick fix model can supply the runtime when the route omits one.
     const models = implModelOptions(catalog, undefined).filter(
       (token) => supportsAssignment() || token !== AUTO_LITERAL
     );

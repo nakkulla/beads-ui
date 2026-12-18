@@ -25,11 +25,22 @@ function effective(row, profile, role) {
     values[(quick ? 'quick_fix_' : '') + role + '_' + name] ||
     values[role + '_' + name];
   const model = value('model') || defaults?.model;
+  const derived = AGY_WORKFLOW_FAMILIES.includes(model)
+    ? 'agy'
+    : rowRunner(row.runner_catalog, { model });
+  // A quick fix model names its provider before the general runtime applies.
+  const quick_provider =
+    quick &&
+    role === 'impl' &&
+    values.quick_fix_impl_model &&
+    values.quick_fix_impl_model !== 'auto'
+      ? derived
+      : null;
   const runtime =
-    value('runtime') ||
-    (AGY_WORKFLOW_FAMILIES.includes(model)
-      ? 'agy'
-      : rowRunner(row.runner_catalog, { model })) ||
+    (quick && values['quick_fix_' + role + '_runtime']) ||
+    quick_provider ||
+    values[role + '_runtime'] ||
+    derived ||
     defaults?.runtime;
   return {
     runtime,

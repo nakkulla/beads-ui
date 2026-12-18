@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJson } from '../../app/data/keyed-patch.js';
-import { agyFamilyEffort } from './agy-model-list.js';
+import { AGY_FAMILIES, agyFamilyEffort, agyModelId } from './agy-model-list.js';
 import {
   assignmentInstallation,
   invokeAssignment
@@ -77,6 +77,7 @@ function requestFor(workspace, bead, difficulty, queue) {
         ...(effort && effort !== 'auto' ? { effort } : {})
       }
     : queue.assignment_profiles?.[profile]?.defaults;
+  const pair = agyFamilyEffort(defaults?.model);
   const delegation =
     loadExecutionDefaults().session?.implementation?.delegation;
   const manual_only =
@@ -96,7 +97,11 @@ function requestFor(workspace, bead, difficulty, queue) {
       loadExecutionDefaults().digest,
       catalog.runners
     ]),
-    defaults: manual_only ? undefined : defaults,
+    defaults: manual_only
+      ? undefined
+      : pair
+        ? { runtime: 'agy', model: pair.family, effort: pair.effort }
+        : defaults,
     difficulty_status: rating.status,
     grade: rating.grade,
     scores: rating.scores,
@@ -176,26 +181,29 @@ function defaultsOnly(request) {
   if (!row) {
     return { status: 'blocked', reason: 'selector_unavailable' };
   }
-  const fallback = runtimeCatalog().runners[axes.runtime]?.default_model;
-  const model =
+  const catalog = runtimeCatalog();
+  const candidate =
     axes.model !== 'auto'
       ? axes.model
       : axes.runtime === 'auto' || axes.runtime === row.runtime
         ? row.model
-        : fallback;
+        : catalog.runners[axes.runtime]?.default_model;
+  const pair = agyFamilyEffort(candidate);
+  const model = pair?.family || candidate;
   const runtime =
     axes.runtime === 'auto'
-      ? modelRunner(runtimeCatalog(), model)
+      ? AGY_FAMILIES.includes(model)
+        ? 'agy'
+        : modelRunner(catalog, model)
       : axes.runtime;
   const effort =
     axes.effort === 'auto'
-      ? row.effort || policy?.defaults?.effort
+      ? pair?.effort || row.effort || policy?.defaults?.effort
       : axes.effort;
+  const name = runtime === 'agy' ? agyModelId(model, effort) : model;
   const model_id =
-    runtime && model
-      ? runtimeCatalog().runners[runtime]?.models[model]?.id
-      : null;
-  if (!model_id || !effort) {
+    runtime && name ? catalog.runners[runtime]?.models[name]?.id : null;
+  if (!model_id || !effort || modelRunner(catalog, name) !== runtime) {
     return { status: 'blocked', reason: 'selector_unavailable' };
   }
   return {
@@ -338,26 +346,39 @@ export function createControllerAssignments(invoke = invokeAssignment) {
           }
         }
       }
-      if (
-        result.status === 'pending' ||
-        (result.status === 'blocked' &&
-          result.reason === 'exec_settings_changed')
-      ) {
+      const finalize = action === 'finalize';
+      if (!finalize && result.status === 'pending') {
         return;
       }
-      journal(workspace, true, (db) =>
-        db
-          .prepare(
-            'UPDATE controller SET result=?, frozen=? WHERE target=? AND revision=? AND digest=? AND frozen=0'
-          )
-          .run(
-            JSON.stringify(result),
-            Number(action === 'finalize' && result.status === 'ready'),
-            row.target,
-            row.revision,
-            digest
-          )
+      // A preview finishing after finalization may only replace what it read.
+      // An immutable previous result cannot stand in for a refused finalize.
+      const committed = journal(
+        workspace,
+        true,
+        (db) =>
+          db
+            .prepare(
+              'UPDATE controller SET result=?, frozen=? WHERE target=? AND revision=? AND digest=? AND frozen=0 AND (? OR result IS ?)'
+            )
+            .run(
+              JSON.stringify(result),
+              Number(finalize && result.status === 'ready'),
+              row.target,
+              row.revision,
+              digest,
+              Number(finalize),
+              row.result ?? null
+            ).changes
       );
+      if (
+        finalize &&
+        !committed &&
+        (!row.frozen ||
+          result.status !== 'ready' ||
+          row.result !== JSON.stringify(result))
+      ) {
+        throw Error('exec_settings_changed');
+      }
     };
     const task = run().finally(() => preparing.delete(key));
     preparing.set(key, task);
@@ -367,20 +388,25 @@ export function createControllerAssignments(invoke = invokeAssignment) {
   /** @param {string} workspace
    * @param {any} bead
    * @param {any} exec
-   * @param {any} queue */
-  function project(workspace, bead, exec, queue) {
+   * @param {any} queue
+   * @param {boolean} preview */
+  function project(workspace, bead, exec, queue, preview) {
     const d = exec.difficulty;
     if (!d?.controller || !isAutomatic(d.controller.axes)) {
       return exec;
     }
     const request = requestFor(workspace, bead, d, queue);
+    let frozen = false;
     try {
       const row = journal(workspace, false, (db) =>
         db
-          .prepare('SELECT result FROM controller WHERE target=? AND digest=?')
+          .prepare(
+            'SELECT result, frozen FROM controller WHERE target=? AND digest=?'
+          )
           .get(fingerprint(bead.bead_id), fingerprint(request))
       );
       if (row?.result) {
+        frozen = row.frozen === 1;
         Object.assign(d.controller, JSON.parse(row.result));
       }
     } catch {
@@ -424,7 +450,13 @@ export function createControllerAssignments(invoke = invokeAssignment) {
       orchestration_model: launch,
       orchestration_effort: selected.effort
     };
-    return { ...resolved, difficulty: d };
+    return {
+      ...resolved,
+      ...(!preview && !frozen && !resolved.invalid_reason
+        ? { invalid_reason: 'assignment_pending' }
+        : {}),
+      difficulty: d
+    };
   }
   return { project, prepare };
 }

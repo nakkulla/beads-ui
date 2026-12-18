@@ -8,6 +8,7 @@ import { controllerAxes, isAutomatic } from './controller-assignment.js';
 import {
   ORCHESTRATION_KEYS,
   QUICK_FIX_LANE_MAP,
+  inferImplRuntime,
   validateImplPresetSettings,
   validateOrchestrationPin
 } from './exec-enums.js';
@@ -443,6 +444,10 @@ export function resolveAssignment(
   const direct = {};
   /** @type {Record<string,string>} */
   const workspace = {};
+  const quick_provider =
+    profile === 'quick_fix'
+      ? inferImplRuntime({ impl_model: session?.quick_fix_impl_model })
+      : undefined;
   for (const k of keys) {
     const by_issue =
       k === 'orchestration_model'
@@ -455,6 +460,7 @@ export function resolveAssignment(
       (profile === 'quick_fix'
         ? session?.[QUICK_FIX_LANE_MAP[k]]
         : undefined) ??
+      (k === 'impl_runtime' ? quick_provider : undefined) ??
       session?.[k];
     if (typeof by_issue === 'string') {
       direct[k] = by_issue;
@@ -492,8 +498,7 @@ export function resolveAssignment(
         ...auto,
         orchestration_model: candidate.orchestration_model
       }).ok ||
-      // compatiblePreset validates the profile itself. The merged execution
-      // can also inherit general auto values that a quick_fix preset cannot store.
+      // Check the effective tuple as well as the sparse preset.
       (!effort_only &&
         !validateImplPresetSettings(
           { ...workspace, ...auto },
@@ -592,9 +597,14 @@ export function resolveAssignment(
           ? 'delegated'
           : 'main')
       : 'delegated');
-  if (open && installation) {
+  const automatic_implementation =
+    dispatch === 'delegated' &&
+    ['impl_runtime', 'impl_model', 'impl_effort'].some(
+      (key) => values[key] === 'auto'
+    );
+  if ((open || automatic_implementation) && installation) {
     for (const key of installation.contract.execution.settings) {
-      if (sources[key] === 'workspace') {
+      if (sources[key] === 'workspace' && !key.startsWith('impl_review_')) {
         settings[key] = values[key];
       }
     }

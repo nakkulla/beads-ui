@@ -94,6 +94,7 @@ describe('ws impl-preset channel', () => {
       {
         type: 'impl-presets-snapshot',
         id: 'exec:presets',
+        assignment_version: 1,
         revision: 0,
         presets: [],
         chip_bindings: { complex: null, frontend: null, backend: null },

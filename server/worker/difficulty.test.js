@@ -156,7 +156,9 @@ test('ignores late preparation after a new work revision and reads the last resu
     difficulty_input: { ...bead.difficulty_input, revision: 'revision2' }
   };
   const private_workspace = workspace;
-  context.onTestFinished(() => vi.unstubAllEnvs());
+  context.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
   vi.stubEnv('XDG_STATE_HOME', dir);
   const task = first.prepareController(private_workspace, bead, 'select');
   const duplicate = first.prepareController(private_workspace, bead, 'select');
@@ -167,7 +169,11 @@ test('ignores late preparation after a new work revision and reads the last resu
   const restored = make().resolveForDispatch(private_workspace, next);
 
   expect(restored).toMatchObject({
-    exec: { orchestration_model: 'opus', orchestration_effort: 'medium' }
+    exec: {
+      orchestration_model: 'opus',
+      orchestration_effort: 'medium',
+      invalid_reason: 'assignment_pending'
+    }
   });
   expect(inputs).toHaveLength(2);
   expect(inputs[1].intake_id).toBe(inputs[0].intake_id);
@@ -176,6 +182,145 @@ test('ignores late preparation after a new work revision and reads the last resu
   );
   expect(JSON.stringify(restored)).not.toContain(inputs[0].intake_id);
   expect(JSON.stringify(inputs)).not.toContain(ISSUE.title);
+});
+
+test('prevents a late preview from authorizing launch after a conflicting finalization', async (context) => {
+  const { queueStore, presetStore, dir } = fixture(context);
+  vi.stubEnv('XDG_STATE_HOME', dir);
+  context.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  /** @type {()=>void} */
+  let release = () => {};
+  const wait = new Promise((resolve) => {
+    release = () => resolve(null);
+  });
+  const invokeAssignment = async (
+    /** @type {string} */ action,
+    /** @type {any} */ input
+  ) => {
+    if (action === 'finalize') {
+      return { status: 'conflict', reason: 'stale_request' };
+    }
+    await wait;
+    return {
+      ...input,
+      status: 'ready',
+      selection: {
+        runtime: 'claude',
+        model: 'opus',
+        model_id: 'opus',
+        effort: 'high'
+      }
+    };
+  };
+  const coordinator = createExecPresetCoordinator({
+    queueStore,
+    presetStore,
+    invokeAssignment
+  });
+  const bead = {
+    ...difficultyBead(ISSUE),
+    model: 'auto',
+    effort: 'auto',
+    orchestration_runtime: 'claude'
+  };
+
+  const preview = coordinator.prepareController('race', bead, 'select');
+  await coordinator.prepareController('race', bead, 'finalize');
+  release();
+  await preview;
+  const launch = coordinator.resolveForDispatch('race', bead);
+
+  expect(launch).toMatchObject({
+    exec: {
+      invalid_reason: 'exec_settings_changed',
+      difficulty: { controller: { status: 'blocked' } }
+    }
+  });
+});
+
+test('retains the exact agy family and effort when an open runtime falls back to the catalog', async (context) => {
+  const { queueStore, presetStore, dir } = fixture(context);
+  const { __setAgyModelListForTest } = await import('./agy-model-list.js');
+  const { __resetRuntimeCatalogForTest } = await import('./runner/index.js');
+  const id = 'gemini-4-neon-medium';
+  vi.stubEnv('XDG_STATE_HOME', dir);
+  __setAgyModelListForTest(
+    /** @type {any} */ ({
+      names: () => [id],
+      revision: () => 1,
+      status: () => null,
+      stop: () => {}
+    })
+  );
+  __resetRuntimeCatalogForTest();
+  context.onTestFinished(() => {
+    vi.unstubAllEnvs();
+    __setAgyModelListForTest(null);
+    __resetRuntimeCatalogForTest();
+  });
+  const coordinator = createExecPresetCoordinator({
+    queueStore,
+    presetStore,
+    invokeAssignment: async () => ({ status: 'unsupported' })
+  });
+  const bead = {
+    ...difficultyBead(ISSUE),
+    orchestration_runtime: 'auto',
+    model: id
+  };
+
+  await coordinator.prepareController('one', bead, 'finalize');
+  const launch = coordinator.resolveForDispatch('one', bead);
+
+  expect(launch).toMatchObject({
+    exec: {
+      runner: 'agy',
+      orchestration_model: id,
+      difficulty: {
+        controller: {
+          status: 'ready',
+          selection: {
+            runtime: 'agy',
+            model: 'neon',
+            model_id: id,
+            effort: 'medium'
+          }
+        }
+      }
+    }
+  });
+});
+
+test('keeps automatic delegated settings with a fixed controller without adding workspace review settings', (context) => {
+  const { coordinator } = fixture(context);
+  const bead = {
+    ...difficultyBead(ISSUE),
+    route: 'quick_fix',
+    model: 'opus',
+    effort: 'high',
+    session_defaults: {
+      impl_runtime: 'claude',
+      quick_fix_impl_model: 'sol',
+      quick_fix_impl_effort: 'auto',
+      impl_review_model: 'self',
+      impl_speed: 'fast'
+    }
+  };
+
+  const first = coordinator.resolveForDispatch('one', bead);
+  if (!first.ok) {
+    throw Error('dispatch');
+  }
+  const env = recommendationEnv(first.exec.difficulty, ISSUE.id, 'new');
+
+  expect(JSON.parse(env.BDUI_EXECUTION_RECOMMENDATION).settings).toEqual({
+    impl_runtime: 'codex',
+    impl_model: 'sol',
+    impl_effort: 'auto',
+    impl_speed: 'fast'
+  });
 });
 
 test('rejects inconsistent totals, thresholds, floors and malformed external values without throwing', () => {
