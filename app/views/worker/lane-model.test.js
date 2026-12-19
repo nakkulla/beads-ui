@@ -4153,44 +4153,53 @@ describe('monitor 세션 진행 이슈 (UI-yrzu §5)', () => {
     expect(tile.alert).toBe(false);
   });
 
-  test('projects the current conversation usage and delegation facts', () => {
-    const lanes = buildLanes(
-      [
-        workspace({
-          session_active: [
-            sessionActive('A-1', {
-              session_observation: {
-                provider: 'codex',
-                session_id: 'root',
-                model: 'gpt-5.6-sol',
-                usage: { input_tokens: 100, output_tokens: 10 },
-                usage_legs: [],
-                delegations: [
-                  {
-                    agent_path: '/root/implementation',
-                    model: 'gpt-5.6-terra',
-                    status: 'failed',
-                    usage: { input_tokens: 20, output_tokens: 2 }
-                  }
-                ]
-              }
-            })
-          ]
-        })
-      ],
-      [state()]
-    );
+  test.each([
+    [undefined, ''],
+    ['high', ' · high']
+  ])(
+    'projects current conversation delegation with effort %s',
+    (effort, suffix) => {
+      const lanes = buildLanes(
+        [
+          workspace({
+            session_active: [
+              sessionActive('A-1', {
+                session_observation: {
+                  provider: 'codex',
+                  session_id: 'root',
+                  model: 'gpt-5.6-sol',
+                  usage: { input_tokens: 100, output_tokens: 10 },
+                  usage_legs: [],
+                  delegations: [
+                    {
+                      agent_path: '/root/implementation',
+                      effort,
+                      model: 'gpt-5.6-terra',
+                      status: 'failed',
+                      usage: { input_tokens: 20, output_tokens: 2 }
+                    }
+                  ]
+                }
+              })
+            ]
+          })
+        ],
+        [state()]
+      );
 
-    const tile = lanes.running[0];
-    expect(/** @type {any} */ (tile.usage).providers.codex.subtotal).toBe(110);
-    expect(tile.legs).toMatchObject([
-      {
-        label: 'implementation · codex · gpt-5.6-terra',
-        state: 'failed',
-        native: true
-      }
-    ]);
-  });
+      const tile = lanes.running[0];
+      expect(/** @type {any} */ (tile.usage).providers.codex.subtotal).toBe(
+        110
+      );
+      expect(tile.legs).toMatchObject([
+        {
+          label: 'implementation · codex · gpt-5.6-terra' + suffix,
+          state: 'failed',
+          native: true
+        }
+      ]);
+    }
+  );
 
   test.each([
     {
@@ -4331,7 +4340,10 @@ describe('monitor 세션 진행 이슈 (UI-yrzu §5)', () => {
     ).toBe(4.25);
   });
 
-  test('adds native child usage to the worker parent total', () => {
+  test.each([
+    [undefined, ''],
+    ['high', ' · high']
+  ])('projects native child usage and effort %s', (effort, suffix) => {
     const lanes = buildLanes(
       [
         workspace({
@@ -4347,6 +4359,7 @@ describe('monitor 세션 진행 이슈 (UI-yrzu §5)', () => {
                 {
                   thread_id: 'child',
                   agent_path: '/root/unit',
+                  effort,
                   model: 'gpt-5.6-terra',
                   status: 'done',
                   usage: { input_tokens: 50, output_tokens: 5 },
@@ -4370,7 +4383,7 @@ describe('monitor 세션 진행 이슈 (UI-yrzu §5)', () => {
     const tile = lanes.running[0];
     expect(/** @type {any} */ (tile.usage).providers.codex.subtotal).toBe(165);
     expect(/** @type {any} */ (tile.legs)[0]).toMatchObject({
-      label: 'unit · gpt-5.6-terra',
+      label: 'unit · gpt-5.6-terra' + suffix,
       state: 'done',
       native: true,
       usage_included: true

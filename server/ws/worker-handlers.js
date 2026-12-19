@@ -3286,7 +3286,8 @@ export function attemptsWithUsage(queue, workspace_key) {
               label: [
                 child.agent_path?.split('/').pop() || '위임',
                 'codex',
-                child.model
+                child.model,
+                child.effort
               ]
                 .filter(Boolean)
                 .join(' · '),
