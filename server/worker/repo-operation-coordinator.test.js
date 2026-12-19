@@ -13156,6 +13156,34 @@ describe('running repo operation cancel', () => {
     }
   );
 
+  test.each([
+    ['target_sha', 'target_unresolved'],
+    ['hold_reason', 'execution_unconfirmed']
+  ])(
+    '배포 보류 재확인 시 %s 누락 사유를 알리고 보류를 유지한다',
+    async (missing, code) => {
+      const h = cancelHarness({ kind: 'deploy' });
+      const queue = structuredClone(h.store.snapshot(root));
+      const op = queue.repo_operations['op-1'];
+      op.execution_hold = 'deployment_unconfirmed';
+      op.target_sha = missing === 'target_sha' ? null : TARGET;
+      op.hold_reason = missing === 'hold_reason' ? '' : 'timeout:aligned';
+      fs.writeFileSync(path.join(root, 'queue.json'), JSON.stringify(queue));
+      const { coordinator, store } = coordinatorFor(h.options_for_store);
+      const before = store.snapshot(root);
+
+      const result = await coordinator.removeOperation({
+        ...selection(store, 'op-1'),
+        action: 'recheck'
+      });
+
+      expect(result).toEqual({ ok: false, code });
+      expect(store.snapshot(root)).toEqual(before);
+      expect(h.runner.start).not.toHaveBeenCalled();
+      expect(h.runner.cancel).not.toHaveBeenCalled();
+    }
+  );
+
   test('재확인 때 종료가 확인된 배포는 서비스 확인을 기다린다', async () => {
     const h = cancelHarness({ kind: 'deploy' });
     await h.request();

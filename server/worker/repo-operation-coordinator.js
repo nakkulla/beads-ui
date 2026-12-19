@@ -6001,15 +6001,21 @@ export function createRepoOperationCoordinator(deps) {
           ? { ok: true, applied: true }
           : stale;
       }
+      const deployment_held = op.execution_hold === 'deployment_unconfirmed';
       if (
         !['queued', 'running', 'retry_pending'].includes(op.state) ||
-        op.execution_hold === 'deployment_unconfirmed' ||
+        (deployment_held && input.action !== 'recheck') ||
         !['recheck', 'cancel_wait'].includes(input.action)
       ) {
         return stale;
       }
       if (!op.target_sha || op.deploy_evidence_invalid) {
         return { ok: false, code: 'target_unresolved' };
+      }
+      if (deployment_held) {
+        return op.hold_reason
+          ? stale
+          : { ok: false, code: 'execution_unconfirmed' };
       }
       if (
         op.retry?.absorbed ||
