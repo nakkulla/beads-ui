@@ -199,6 +199,22 @@ function holdReasonFor(state) {
     : `review_receipt_${state}`;
 }
 
+/** @param {import('./queue-store.js').Attempt} row */
+function unstartedAssignment(row) {
+  return (
+    row.kind === 'review_session' &&
+    row.origin === 'auto' &&
+    row.status === 'failed' &&
+    row.cause === 'launch_failed:assignment_pending' &&
+    row.resumed_from === null &&
+    row.started_at === null &&
+    row.pid === null &&
+    row.runner === null &&
+    row.session_id === null &&
+    !row.withdrawn
+  );
+}
+
 /**
  * Build the `[리뷰 후 머지]` coordinator for ONE workspace.
  *
@@ -499,31 +515,37 @@ export function createReviewSession(deps) {
       ) {
         return { ok: false, reason: 'shared_spec_held' };
       }
-      const history = Object.values(queue.attempts).filter(
-        (/** @type {any} */ row) => row.bead_id === bead_id
-      );
+      const history = /** @type {import('./queue-store.js').Attempt[]} */ (
+        Object.values(queue.attempts)
+      ).filter((row) => row.bead_id === bead_id);
       // A limit leaves its parent paused even after the continuation ends.
-      const resumed = new Set(
-        history.map((/** @type {any} */ row) => row.resumed_from)
-      );
-      const prior = history.find(
-        (/** @type {any} */ row) =>
+      const resumed = new Set(history.map((row) => row.resumed_from));
+      const matching = history.filter(
+        (row) =>
           row.shared_acceptance &&
-          !resumed.has(row.attempt_id) &&
           row.head_sha === head_sha &&
           row.shared_review_key === shared_review_key
       );
-      if (prior) {
+      // The original refusal stays in history. A second reservation spends
+      // the cleanup recovery even if assignment fails again.
+      const recover =
+        matching.length === 1 &&
+        unstartedAssignment(matching[0]) &&
+        !resumed.has(matching[0].attempt_id);
+      if (matching.length && !recover) {
         return {
-          ok: ['pending', 'running', 'paused'].includes(
-            /** @type {any} */ (prior).status
+          ok: matching.some(
+            (row) =>
+              !resumed.has(row.attempt_id) &&
+              ['pending', 'running', 'paused'].includes(row.status ?? '')
           ),
           reason: 'shared_spec_changed'
         };
       }
       if (
-        history.some((/** @type {any} */ row) =>
-          ['running', 'pending'].includes(row.status)
+        Object.hasOwn(queue.attempts, attempt.attempt_id) ||
+        history.some(
+          (row) => row.status === 'running' || row.status === 'pending'
         ) ||
         !deps.store.appendAttempt(workspace, {
           expected_revision: queue.revision,

@@ -313,6 +313,108 @@ describe('review-session — prompt (UI-d7fy §5.3)', () => {
   });
 });
 
+describe('shared acceptance at parent_close', () => {
+  const key = 'c'.repeat(64);
+
+  function acceptance() {
+    const store = prWaitStore();
+    for (const cursor of [
+      'base_containment',
+      'repo_operations',
+      'post_merge_jobs',
+      'branch_cleanup',
+      'parent_close'
+    ]) {
+      store.setCleanupCursor(WS, {
+        bead_id: 'UI-1',
+        cursor,
+        merge_sha: CLICK_HEAD
+      });
+    }
+    const dispatchReviewSession = vi.fn(async () => ({ ok: true, reason: '' }));
+    let sequence = 0;
+    const startAfterRestart = () => {
+      const review = createReviewSession({
+        workspace: WS,
+        store: createQueueStore(),
+        bd: {
+          readIssue: async () => ({
+            status: 'closed',
+            metadata: { shared_spec: { task: 'host' } }
+          })
+        },
+        scheduler: { dispatchReviewSession },
+        observeReviewReceipt: vi.fn(),
+        makeAttemptId: () => 'accept-' + ++sequence
+      });
+      return review.startAcceptance('UI-1', CLICK_HEAD, key);
+    };
+    const attempts = () => createQueueStore().snapshot(WS).attempts;
+    return { attempts, startAfterRestart, dispatchReviewSession };
+  }
+
+  test('completes one unstarted assignment after restart and retains its failure', async () => {
+    const { attempts, startAfterRestart, dispatchReviewSession } = acceptance();
+    dispatchReviewSession.mockResolvedValueOnce({
+      ok: false,
+      reason: 'assignment_pending'
+    });
+    await startAfterRestart();
+    const failed = attempts()['accept-1'];
+
+    const results = await Promise.all([
+      startAfterRestart(),
+      startAfterRestart()
+    ]);
+    await startAfterRestart();
+
+    expect(results.every((result) => result.ok)).toBe(true);
+    expect(dispatchReviewSession).toHaveBeenCalledTimes(2);
+    expect(failed.cause).toBe('launch_failed:assignment_pending');
+    expect(attempts()['accept-1']).toEqual(failed);
+  });
+
+  test('keeps the recovery spent when assignment still fails', async () => {
+    const { startAfterRestart, dispatchReviewSession } = acceptance();
+    dispatchReviewSession.mockResolvedValue({
+      ok: false,
+      reason: 'assignment_pending'
+    });
+    await startAfterRestart();
+    await startAfterRestart();
+
+    await startAfterRestart();
+
+    expect(dispatchReviewSession).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([
+    { started_at: 1 },
+    { pid: 42 },
+    { runner: 'claude' },
+    { session_id: 'sid' },
+    { status: 'orphaned' },
+    { status: 'done' },
+    { status: 'running' },
+    { status: 'paused' },
+    { cause: 'cancelled' },
+    { cause: 'launch_failed:timeout' },
+    { resumed_from: 'earlier' }
+  ])('does not relaunch an acceptance with %o', async (patch) => {
+    const { startAfterRestart, dispatchReviewSession } = acceptance();
+    dispatchReviewSession.mockResolvedValueOnce({
+      ok: false,
+      reason: 'assignment_pending'
+    });
+    await startAfterRestart();
+    createQueueStore().updateAttempt(WS, { attempt_id: 'accept-1', patch });
+
+    await startAfterRestart();
+
+    expect(dispatchReviewSession).toHaveBeenCalledOnce();
+  });
+});
+
 describe('review-session — the click (UI-d7fy §5.2)', () => {
   test('commits the authority and the attempt as one write', () => {
     const { review, store, dispatchReviewSession } = coordinator();

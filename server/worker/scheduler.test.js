@@ -31049,15 +31049,7 @@ describe('scheduler review-session dispatch (UI-d7fy §5)', () => {
         timeout: 4000
       });
       expect(store.snapshot(WS).merge_queue[0].review_dispatch).toBeUndefined();
-      for (const cursor of [
-        'base_containment',
-        'repo_operations',
-        'post_merge_jobs',
-        'branch_cleanup',
-        'parent_close'
-      ]) {
-        store.setCleanupCursor(WS, { bead_id, cursor, merge_sha: head_sha });
-      }
+      advanceToParentClose(store, bead_id, head_sha);
       issue.status = 'closed';
       config[bead_id].status = 'closed';
       env.worktree.exists.mockReturnValue(false);
@@ -31103,6 +31095,101 @@ describe('scheduler review-session dispatch (UI-d7fy §5)', () => {
       }
     });
   }
+
+  /**
+   * @param {any} store
+   * @param {string} bead_id
+   * @param {string} merge_sha
+   */
+  function advanceToParentClose(store, bead_id, merge_sha) {
+    for (const cursor of [
+      'base_containment',
+      'repo_operations',
+      'post_merge_jobs',
+      'branch_cleanup',
+      'parent_close'
+    ]) {
+      store.setCleanupCursor(WS, { bead_id, cursor, merge_sha });
+    }
+  }
+
+  test('starts a closed shared review with automatic effort for the current revision', async () => {
+    const store = makeQueueStore();
+    const bead_id = 'B1';
+    const head_sha = 'a'.repeat(40);
+    const issue = {
+      status: 'closed',
+      metadata: { shared_spec: { task: 'host' } }
+    };
+    seedExecDefaults(store, {
+      orchestration_model: 'sonnet',
+      orchestration_effort: 'medium'
+    });
+    seedPrWait(store, bead_id);
+    advanceToParentClose(store, bead_id, head_sha);
+    const invokeAssignment = vi
+      .fn(async () => ({ status: 'unsupported' }))
+      .mockResolvedValueOnce({ status: 'pending' });
+    const { scheduler, runner } = setup({
+      store,
+      execPresetCoordinator: createExecPresetCoordinator({
+        queueStore: store,
+        presetStore: createExecPresetStore(),
+        invokeAssignment
+      }),
+      config: {
+        B1: {
+          status: 'closed',
+          model: 'sonnet',
+          effort: 'auto',
+          placement_issue: issue,
+          difficulty_input: {
+            status: 'unconfirmed',
+            revision: null,
+            mode: 'inherit'
+          }
+        }
+      },
+      admission: {
+        validate: async (/** @type {any} */ snap) => {
+          snap.difficulty_input = difficultyBead(
+            issue,
+            'shared-rev'
+          ).difficulty_input;
+          return { ok: true };
+        }
+      }
+    });
+    const review = createReviewSession({
+      workspace: WS,
+      store,
+      scheduler,
+      bd: { readIssue: async () => issue },
+      observeReviewReceipt: vi.fn()
+    });
+
+    const accept = () =>
+      review.startAcceptance(bead_id, head_sha, 'b'.repeat(64));
+    const refused = await accept();
+
+    const [result] = await Promise.all([accept(), accept()]);
+
+    expect(refused).toMatchObject({ ok: false, reason: 'assignment_pending' });
+    expect(result.ok, result.reason).toBe(true);
+    expect(invokeAssignment).toHaveBeenCalledWith(
+      'finalize',
+      expect.objectContaining({
+        issue_id: bead_id,
+        revision: 'shared-rev'
+      })
+    );
+    expect(runner.spawnOrder).toEqual([bead_id]);
+    expect(runner.settingsFor(bead_id)).toMatchObject({
+      launch_kind: 'review',
+      model: 'sonnet',
+      effort: 'medium'
+    });
+  });
 
   test('checks the review receipt after a clean hub exit without a result line', async () => {
     vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');

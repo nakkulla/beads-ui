@@ -36892,9 +36892,28 @@ export function createScheduler(deps) {
         return refuseLaunch(restored.reason);
       }
     }
+    const review_snapshot = { ...snap, bead_id };
+    if (review_snapshot.difficulty_input) {
+      // Admission supplies the shared revision. Review authority comes from
+      // the existing binding, including after the issue has closed.
+      if (sharedMarked(review_snapshot.placement_issue?.metadata)) {
+        await checkAdmission(review_snapshot);
+      }
+      await readAssignmentDefaults(workspace, review_snapshot);
+      try {
+        await deps.execPresetCoordinator.prepareController?.(
+          workspace,
+          review_snapshot,
+          'finalize'
+        );
+      } catch {
+        removeGuardHook(workspace, attempt_id);
+        return refuseLaunch('assignment_unavailable');
+      }
+    }
     const resolved_exec = resolveDispatchSettings(
       workspace,
-      snap,
+      review_snapshot,
       await readWorkspaceAccountsLayer(workspace)
     );
     if (!resolved_exec.ok) {
