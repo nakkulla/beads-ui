@@ -42,6 +42,7 @@ import {
   setCurrentWss,
   setDefaultWorkspace
 } from './context.js';
+import { handleControllerGrades } from './controller-grade-handlers.js';
 import {
   handleConversationSettingsGet,
   handleConversationSettingsSet
@@ -644,6 +645,10 @@ export async function handleMessage(ws, data) {
       return;
     case 'auto-pool-set':
       handleAutoPoolSet(ws, req);
+      return;
+    case 'controller-grade-table-get':
+    case 'controller-grade-table-set':
+      await handleControllerGrades(ws, req, data.toString());
       return;
     case 'subscribe-automation-schedule':
       handleSubscribeAutomationSchedule(ws, req);

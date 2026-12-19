@@ -34,6 +34,7 @@ import { createAutoPoolSection } from './auto-pool-section.js';
 import { createBulkPane } from './bulk-pane.js';
 import { createChipBindingsTab } from './chip-bindings-tab.js';
 import { createCodexCreditControls } from './codex-credit-controls.js';
+import { createControllerGradeEditor } from './controller-grade-editor.js';
 import { createConversationSection } from './conversation-section.js';
 import { chipsSection, labelsSection, prefixesSection } from './display-tab.js';
 import { createExecutionPane } from './execution-pane.js';
@@ -53,6 +54,7 @@ import { createWorkerUrlSection } from './worker-url-section.js';
  */
 export const TARGET_TABS = [
   { id: 'execution', label: '실행', glyph: '◆' },
+  { id: 'assignment', label: '배정 기준', glyph: '◈' },
   { id: 'account', label: '계정', glyph: '◎' },
   { id: 'repo', label: '저장소', glyph: '▣' },
   { id: 'display', label: '표시', glyph: '◫' }
@@ -98,6 +100,12 @@ const TAB_COPY = {
     sub: '이 저장소의 Worker와 quick fix가 어떤 모델로 도는지 정합니다.',
     multi_sub:
       '선택한 저장소의 현재 실행 프로필을 읽어 세웁니다. 프리셋을 고르면 그 블록의 행이 그 값으로 채워집니다.'
+  },
+  assignment: {
+    title: '배정 기준',
+    sub: '이슈에 직접 지정한 값과 이슈 프리셋이 저장소 설정보다 우선합니다.',
+    multi_sub:
+      '여러 저장소의 총괄 설정과 자동 선택 기준은 실행 탭에서 확인합니다.'
   },
   account: {
     title: '계정',
@@ -224,6 +232,25 @@ export function createSettingsDialog(mount_element, options) {
 
   /** @type {ReturnType<typeof createExecutionPane>|null} */
   let execution_pane = null;
+  /** @type {ReturnType<typeof createControllerGradeEditor>|null} */
+  let grade_editor = null;
+
+  function ensureGrades() {
+    if (
+      !grade_editor &&
+      (active_tab === 'assignment' ||
+        (active_tab === 'execution' &&
+          globalRunnerQueue()?.assignment_version === 1))
+    ) {
+      grade_editor = createControllerGradeEditor(options, () => {
+        if (is_open) {
+          execution_pane?.render();
+          bulk_pane?.render();
+        }
+      });
+      void grade_editor.reload();
+    }
+  }
   const pane_host = makeHost();
   /** @type {ReturnType<typeof createRepoPane>|null} */
   let repo_pane = null;
@@ -411,6 +438,9 @@ export function createSettingsDialog(mount_element, options) {
       observed_target = rowOf(targetPath());
     }
     execution_pane = createExecutionPane(pane_host, {
+      grades: () => grade_editor,
+      targetName: () => nameOf(targetPath()),
+      onOpenAssignment: () => selectTab('assignment'),
       executionSubtab: execution_subtab,
       autoPoolStore: options.autoPoolStore,
       onExecutionSubtabChange: (tab) => {
@@ -499,6 +529,7 @@ export function createSettingsDialog(mount_element, options) {
   function ensureBulkPane() {
     if (!bulk_pane) {
       bulk_pane = createBulkPane(bulk_host, {
+        gradeSnapshot: () => grade_editor?.snapshot(),
         executionSubtab: execution_subtab,
         autoPoolStore: options.autoPoolStore,
         onExecutionSubtabChange: (tab) => {
@@ -634,6 +665,7 @@ export function createSettingsDialog(mount_element, options) {
 
   /** Tear down the server-wide sections. */
   function destroyServerSections() {
+    grade_editor = null;
     active_login_status?.destroy();
     active_login_status = null;
     preview_credits?.destroy();
@@ -690,6 +722,7 @@ export function createSettingsDialog(mount_element, options) {
       is_open &&
       !!(
         targetDraft() ||
+        grade_editor?.hasDraft() ||
         worker_url_section?.hasDraft() ||
         timing_section?.hasDraft() ||
         external_wait_section?.hasDraft() ||
@@ -912,6 +945,8 @@ export function createSettingsDialog(mount_element, options) {
    */
   function activeSlot() {
     switch (active_tab) {
+      case 'assignment':
+        return target_mode === 'single' ? 'execution' : null;
       case 'quick':
       case 'execution':
       case 'account':
@@ -936,7 +971,7 @@ export function createSettingsDialog(mount_element, options) {
     if (slot !== null) {
       return paneSection(slot);
     }
-    if (active_tab === 'repo') {
+    if (active_tab === 'repo' || active_tab === 'assignment') {
       return paneSection(
         '',
         noticeTemplate(
@@ -1072,6 +1107,9 @@ export function createSettingsDialog(mount_element, options) {
   }
 
   function doRender() {
+    if (is_open) {
+      ensureGrades();
+    }
     renderShell();
     mountActiveHost();
   }
@@ -1221,6 +1259,14 @@ export function createSettingsDialog(mount_element, options) {
       })
     );
   }
+  if (options.autoPoolStore?.subscribe) {
+    unsubscribers.push(
+      options.autoPoolStore.subscribe(() => {
+        execution_pane?.render();
+        bulk_pane?.render();
+      })
+    );
+  }
   if (options.modelVisibilityStore?.subscribe) {
     unsubscribers.push(
       options.modelVisibilityStore.subscribe(() => {
@@ -1242,6 +1288,7 @@ export function createSettingsDialog(mount_element, options) {
         if (!is_open) {
           return;
         }
+        ensureGrades();
         if (
           options.preview &&
           !options.working?.() &&
@@ -1283,6 +1330,7 @@ export function createSettingsDialog(mount_element, options) {
         if (!is_open) {
           return;
         }
+        ensureGrades();
         preset_manage?.render();
         model_section?.render();
         if (targetIsConnected()) {
@@ -1375,6 +1423,9 @@ export function createSettingsDialog(mount_element, options) {
     open,
     close,
     hasDraft,
+    /** @param {unknown} snapshot */
+    receiveGrades: (snapshot) => grade_editor?.adopt(snapshot),
+    refreshGrades: () => grade_editor?.reload(),
     refreshTarget: doRender,
     /**
      * The repository a monitor repo strip ⚙ or the picker bound the window

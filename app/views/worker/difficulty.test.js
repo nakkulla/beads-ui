@@ -642,6 +642,50 @@ test('separates unresolved, planned and launched controllers', () => {
   expect(label('runnable', ready)).toBe('총괄 Astra · high 예정');
   expect(label('running', ready)).toBe('총괄 Astra · high 요청');
   expect(label('done', ready)).toBe('총괄 Astra · high 요청');
+  const evidence = {
+    model: {
+      source: 'controller',
+      basis: { source: 'grade', grade: 'simple', value: 'expert' }
+    },
+    effort: {
+      source: 'controller',
+      basis: { source: 'grade', grade: 'simple', value: 'high' }
+    }
+  };
+  const model = { model: 'astra', effort: 'high' };
+  expect(
+    label('queue', {
+      status: 'ready',
+      selection: { ...model, assessment: evidence }
+    })
+  ).toContain('단순 → Astra · high 예정');
+  expect(
+    label('running', {
+      status: 'ready',
+      selection: {
+        ...model,
+        assessment: { ...evidence, model: { source: 'fixed' } }
+      }
+    })
+  ).toContain('모델 고정 · 강도 자동');
+  expect(
+    label('queue', {
+      status: 'ready',
+      selection: { ...model, source: { model: 'fixed', effort: 'fixed' } }
+    })
+  ).toContain('고정 설정');
+  expect(
+    label('queue', {
+      status: 'ready',
+      selection: {
+        ...model,
+        assessment: {
+          ...evidence,
+          model: { source: 'policy', reason: ['protected_change'] }
+        }
+      }
+    })
+  ).toContain('보호 변경');
 });
 
 test('opens the recorded reasons independently of current settings and restores focus', async (context) => {
@@ -667,8 +711,13 @@ test('opens the recorded reasons independently of current settings and restores 
             proposed: 'xhigh',
             reason: ['nearest_supported_effort']
           },
-          model: { source: 'controller', reason: ['model_uncalibrated'] }
-        }
+          model: {
+            source: 'controller',
+            reason: ['model_uncalibrated'],
+            basis: { source: 'grade', grade: 'complex', value: 'expert' }
+          }
+        },
+        controller_grade_table: { source: 'server', revision: 19 }
       }
     }
   };
@@ -702,6 +751,8 @@ test('opens the recorded reasons independently of current settings and restores 
 
   expect(dialog?.textContent).toContain('검증 전 · 기존 기준 적용');
   expect(dialog?.textContent).toContain('지원 범위 보정');
+  expect(dialog?.textContent).toContain('복잡 → 최고난도');
+  expect(dialog?.textContent).toContain('공용 표 · 판본 19');
   expect(dialog?.textContent).not.toContain('opus');
   dialog?.dispatchEvent(new Event('close'));
   expect(document.activeElement).toBe(button);

@@ -156,6 +156,7 @@ const ACCOUNT_FIELDS = [
  * @property {(type: any, payload?: unknown) => Promise<any>} transport
  * @property {import('./execution-subtabs.js').ExecutionSubtab} [executionSubtab]
  * @property {{get:()=>any}} [autoPoolStore]
+ * @property {()=>any} [gradeSnapshot]
  * @property {(tab: import('./execution-subtabs.js').ExecutionSubtab) => void} [onExecutionSubtabChange]
  * @property {() => Array<Record<string, any>>} rows - The monitor pipeline
  * store's `workspaces_state`.
@@ -1294,6 +1295,7 @@ export function createBulkPane(host, options) {
     const holds = form.holdCounts();
     return html`${assignmentCriteria({
         ...selectedRows()[0],
+        grade_snapshot: options.gradeSnapshot?.(),
         auto_pool: options.autoPoolStore?.get()
       })}${presetBarTemplate(tab)}
       ${appliedPresetTemplate(tab)} ${form.template(running !== null)}

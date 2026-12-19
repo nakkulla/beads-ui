@@ -130,6 +130,7 @@ function implSubsetOf(settings, applies_to) {
  *   queueStore: ReturnType<typeof import('./queue-store.js').createQueueStore>,
  *   presetStore: ReturnType<typeof import('../exec-preset-store.js').createExecPresetStore>,
  *   invokeAssignment?: typeof import('./assignment-contract.js').invokeAssignment,
+ *   readControllerGrades?: typeof import('../controller-grade-table.js').controllerGradeSnapshot,
  *   discover?: () => ReturnType<typeof discoverQueueStates>,
  *   workspaceKeyFor?: (workspace: string) => string,
  *   kvGet?: (workspace: string, key: string) => Promise<{ ok: boolean, value?: Record<string, unknown>, warning?: string, error?: string }>,
@@ -138,7 +139,10 @@ function implSubsetOf(settings, applies_to) {
  * }} options
  */
 export function createExecPresetCoordinator(options) {
-  const controllers = createControllerAssignments(options.invokeAssignment);
+  const controllers = createControllerAssignments(
+    options.invokeAssignment,
+    options.readControllerGrades
+  );
   const queueStore = options.queueStore;
   const presetStore = options.presetStore;
   const discover = options.discover || (() => discoverQueueStates());

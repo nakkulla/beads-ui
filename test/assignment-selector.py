@@ -34,7 +34,11 @@ if scenario != "unverified":
         approved[axis] = dict(policy.binding(role, config, provider, model, digests[name]),
                               approved=True, minimum=0.9, violations=0,
                               samples={key: 10 for key in questions[name]["criteria"]})
-config["policy"]["providers"][provider]["assignment"] = {role: approved}
+if scenario != "installed":
+    config["policy"]["providers"][provider]["assignment"] = {role: approved}
+if action == "capabilities":
+    print(json.dumps(policy.controller_grade_capabilities(config, judge["load_implementation_defaults"]())))
+    sys.exit(0)
 
 
 def send(payload, _):
@@ -42,7 +46,7 @@ def send(payload, _):
     assert set(state) <= set(policy.contract()["assignment"]["request"]["summary"])
     with (home / "sends").open("a", encoding="utf-8") as stream:
         print(role, file=stream)
-    if scenario == "timeout":
+    if scenario == "timeout" or scenario == "installed" and role == "controller":
         raise TimeoutError()
     answers = {}
     for name, question in payload["questions"].items():

@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "controller_grade_table": {
+    "version": 1,
+    "role": "controller",
+    "request": {
+      "required": [
+        "version",
+        "revision",
+        "rows"
+      ],
+      "revision": "monotonic_nonnegative_integer",
+      "grades": [
+        "simple",
+        "moderate",
+        "complex",
+        "expert"
+      ],
+      "row": {
+        "model": [
+          "standard",
+          "deep",
+          "expert"
+        ],
+        "effort": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
+      }
+    },
+    "capabilities": [
+      "version",
+      "contract",
+      "contract_digest",
+      "defaults",
+      "models",
+      "efforts",
+      "runtimes",
+      "auto_runtimes",
+      "risk_tier",
+      "diagnostic_minimum"
+    ],
+    "runtime": [
+      "tiers",
+      "explicit_only",
+      "effort"
+    ],
+    "selection": {
+      "required": [
+        "version",
+        "source",
+        "revision",
+        "rows_digest",
+        "contract_digest"
+      ],
+      "source": [
+        "installed",
+        "server"
+      ],
+      "installed_revision": null
+    },
+    "assessment": {
+      "basis": {
+        "grade": [
+          "source",
+          "grade",
+          "value"
+        ],
+        "work": [
+          "source",
+          "value"
+        ],
+        "reason": [
+          "work_priority"
+        ]
+      }
+    }
+  }
+}

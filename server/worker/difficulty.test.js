@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
+import { gradeEdit, gradeRequest } from '../../test/controller-grade.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import {
@@ -182,6 +183,82 @@ test('ignores late preparation after a new work revision and reads the last resu
   );
   expect(JSON.stringify(restored)).not.toContain(inputs[0].intake_id);
   expect(JSON.stringify(inputs)).not.toContain(ISSUE.title);
+});
+
+test('U3 drops the old table response, reuses intake and orders a save after in-flight finalization', async (context) => {
+  const { queueStore, presetStore, dir } = fixture(context);
+  vi.stubEnv('XDG_STATE_HOME', dir);
+  context.onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const bead = {
+    ...difficultyBead(ISSUE),
+    model: 'auto',
+    effort: 'auto',
+    orchestration_runtime: 'claude'
+  };
+  function signal() {
+    /** @type {()=>void} */
+    let release = () => {};
+    const promise = new Promise((resolve) => {
+      release = () => resolve(null);
+    });
+    return { promise, release };
+  }
+  const waiting = signal();
+  const started = signal();
+  const finished = signal();
+  /** @type {any[]} */
+  const inputs = [];
+  const invokeAssignment = async (
+    /** @type {string} */ action,
+    /** @type {any} */ input
+  ) => {
+    inputs.push(input);
+    if (inputs.length === 1) {
+      await waiting.promise;
+    }
+    if (action === 'finalize') {
+      started.release();
+      await finished.promise;
+    }
+    return { status: 'unsupported' };
+  };
+  const coordinator = createExecPresetCoordinator({
+    queueStore,
+    presetStore,
+    invokeAssignment
+  });
+  const first = await gradeRequest();
+  expect(first.ok).toBe(true);
+  const initial = first.payload.snapshot;
+
+  const late = coordinator.prepareController('race', bead, 'select');
+  const save = await gradeRequest(
+    gradeEdit(initial, initial.capabilities.defaults)
+  );
+  waiting.release();
+  await late;
+  const hidden = coordinator.resolveForDispatch('race', bead);
+  const launch = coordinator.prepareController('race', bead, 'finalize');
+  await started.promise;
+  const reset = gradeRequest(gradeEdit(save.payload.snapshot, null));
+  const current = await gradeRequest();
+  finished.release();
+  await launch;
+
+  expect(hidden).toMatchObject({
+    exec: { invalid_reason: 'assignment_pending' }
+  });
+  expect(current.payload.snapshot.revision).toBe(1);
+  expect((await reset).payload.snapshot.revision).toBe(2);
+  await coordinator.prepareController('race', bead, 'select');
+  expect(inputs[1].intake_id).toBe(inputs[0].intake_id);
+  expect(inputs[1].controller_grade_table.revision).toBe(1);
+  expect(inputs[2].controller_grade_table).toBeUndefined();
+  expect(inputs[2].settings_revision).toBeGreaterThan(
+    inputs[1].settings_revision
+  );
 });
 
 test('prevents a late preview from authorizing launch after a conflicting finalization', async (context) => {

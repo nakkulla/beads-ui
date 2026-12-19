@@ -12,25 +12,83 @@ import {
 /** @type {any} */
 let installed;
 
-/** Read the installed interface only. No execution reads a development checkout. */
-export function assignmentInstallation() {
-  if (installed !== undefined) {
+/** @param {string} name */
+function pinnedContract(name) {
+  const dir = new URL('../../generated/contracts/', import.meta.url);
+  const bytes = readFileSync(new URL(name + '.json', dir));
+  const pin = JSON.parse(
+    readFileSync(new URL(name + '.provenance.json', dir), 'utf8')
+  );
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  if (
+    pin.source_repo !== 'dotfiles' ||
+    pin.source_path !== 'generated/contracts/' + name + '.json' ||
+    !/^[a-f0-9]{40}$/u.test(pin.source_commit) ||
+    !provenanceMatches(pin, bytes, digest)
+  ) {
+    throw Error('unsupported');
+  }
+  return JSON.parse(bytes.toString());
+}
+
+/** An absent or incompatible extension leaves base assignments available.
+ *
+ * @param {any} reply */
+function gradeCapabilities(reply) {
+  try {
+    const caps = reply.controller_grade_table;
+    const expected = pinnedContract('controller-grade-table');
+    const spec = expected.controller_grade_table;
+    const policy = reply.table;
+    if (
+      spec.version !== 1 ||
+      !isDeepStrictEqual(caps.contract, expected) ||
+      caps.version !== spec.version ||
+      !/^[a-f0-9]{64}$/u.test(caps.contract_digest) ||
+      !isDeepStrictEqual(caps.models, spec.request.row.model) ||
+      !isDeepStrictEqual(caps.efforts, spec.request.row.effort) ||
+      !isDeepStrictEqual(caps.defaults, policy.controller.grade) ||
+      !isDeepStrictEqual(caps.auto_runtimes, policy.auto_runtimes) ||
+      caps.risk_tier !== policy.risk_tier ||
+      caps.diagnostic_minimum !== policy.diagnostic_minimum ||
+      !isDeepStrictEqual(
+        Object.keys(caps.runtimes).sort(),
+        Object.keys(policy.runtimes).sort()
+      )
+    ) {
+      return null;
+    }
+    for (const name of Object.keys(policy.runtimes)) {
+      const entry = policy.runtimes[name];
+      const runtime = caps.runtimes[name];
+      if (
+        !isDeepStrictEqual(runtime.effort, policy.controller.effort[name]) ||
+        !isDeepStrictEqual(runtime.explicit_only, entry.explicit_only) ||
+        caps.models.some(
+          (/** @type {string} */ tier) =>
+            runtime.tiers[tier] !== entry.tiers[tier]
+        )
+      ) {
+        return null;
+      }
+    }
+    return caps;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the installed interface only. No execution reads a development checkout.
+ *
+ * @param {boolean} [refresh] */
+export function assignmentInstallation(refresh = false) {
+  if (!refresh && installed !== undefined) {
     return installed;
   }
   try {
-    const dir = new URL('../../generated/contracts/', import.meta.url);
-    const bytes = readFileSync(new URL('assignment.json', dir));
-    const pin = JSON.parse(
-      readFileSync(new URL('assignment.provenance.json', dir), 'utf8')
-    );
-    const expected = JSON.parse(bytes.toString());
+    const expected = pinnedContract('assignment');
     const defaults = loadExecutionDefaults();
-    const digest = createHash('sha256').update(bytes).digest('hex');
     if (
-      pin.source_repo !== 'dotfiles' ||
-      pin.source_path !== 'generated/contracts/assignment.json' ||
-      !/^[a-f0-9]{40}$/u.test(pin.source_commit) ||
-      !provenanceMatches(pin, bytes, digest) ||
       expected.schema_version !== 1 ||
       expected.assignment.version !== 1 ||
       expected.assignment.tool !== 'workflow/scripts/assignment-selector.py' ||
@@ -64,6 +122,7 @@ export function assignmentInstallation() {
     installed = {
       tool,
       contract: expected.assignment,
+      controller_grade_table: gradeCapabilities(reply),
       table: reply.table,
       vocabulary: reply.vocabulary
     };

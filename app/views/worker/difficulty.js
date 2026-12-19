@@ -104,6 +104,44 @@ export function difficultyChip(item) {
     'rating'
   );
 }
+
+/** Only attach an explanation recorded with this selection.
+ *
+ * @param {any} selected */
+function shortReason(selected) {
+  const model = selected.assessment?.model;
+  const effort = selected.assessment?.effort;
+  const m = model?.source || selected.source?.model;
+  const e = effort?.source || selected.source?.effort;
+  if (!m || !e) {
+    return '';
+  }
+  if (m === 'fixed' && e === 'fixed') {
+    return '고정 설정';
+  }
+  if (m === 'fixed' || e === 'fixed') {
+    return m === 'fixed' ? '모델 고정 · 강도 자동' : '모델 자동 · 강도 고정';
+  }
+  if (model?.reason?.includes('protected_change')) {
+    return '보호 변경 → ' + (BASIS[selected.tier] || '최고 등급');
+  }
+  if (m === 'jev' || e === 'jev') {
+    return '외부 판정';
+  }
+  if (effort?.reason?.includes('diagnostic_minimum')) {
+    return '진단 강도 하한';
+  }
+  if (m === 'default' || e === 'default') {
+    return '기본값 적용';
+  }
+  if (model?.basis?.source === 'work') {
+    return model.basis.reason === 'work_priority'
+      ? '작업 요구 우선'
+      : '작업 기준';
+  }
+  return '';
+}
+
 /** @param {any} item */
 export function assignmentChip(item) {
   const d = item.difficulty;
@@ -121,15 +159,26 @@ export function assignmentChip(item) {
       return '';
     }
     const label = model[0].toUpperCase() + model.slice(1);
+    const selected = controller.selection;
+    const why = shortReason(selected);
+    const basis = selected.assessment?.model?.basis;
+    const grade =
+      !why &&
+      basis?.source === 'grade' &&
+      selected.assessment.model.source === 'controller'
+        ? GRADE_LABELS[basis.grade]
+        : null;
     const launched =
       d.recorded || ['running', 'pr_wait', 'done'].includes(item.lane);
     return chip(
       item,
       '총괄 ' +
+        (grade ? grade + ' → ' : '') +
         label +
         ' · ' +
         (controller.selection.effort || 'CLI 기본') +
-        (launched ? ' 요청' : ' 예정'),
+        (launched ? ' 요청' : ' 예정') +
+        (why ? ' · ' + why : ''),
       'assignment'
     );
   }
@@ -281,6 +330,13 @@ const BASIS = {
   nearest_supported_effort: '지원하는 가장 가까운 강도',
   diagnostic_range_limit: '지원 범위 안에서 최대 강도',
   explicit_only: '직접 지정 전용 모델 제외',
+  work_priority: '등급보다 높은 작업 요구 우선',
+  local_only: '내부 기준 적용',
+  identity_missing: '이전 전송 기록 미확인',
+  batch_stopped: '일괄 전송 중단',
+  call_cap: '전송 한도 도달',
+  provider_unavailable: '외부 판정 사용 불가',
+  invalid_controller_grade_table: '공용 표 입력 거절',
   protected_change: '보호 대상 변경',
   preferred_runtime_ineligible: '우선 도구 사용 불가',
   transmission_denied: '외부 전송 금지',
@@ -314,6 +370,7 @@ function controllerDetails(assignment) {
     return '';
   }
   const selected = controller.selection;
+  const table = selected?.controller_grade_table;
   const keys = ['runtime', 'model', 'effort'];
   const values = assignment.values;
   return html`<div class="difficulty-stack">
@@ -327,6 +384,26 @@ function controllerDetails(assignment) {
     ${assignment.legacy ? '이전 방식 · 난이도별 연결' : ''}
     ${controller.status === 'ready' && selected
       ? html`
+          ${table
+            ? html`<div>
+                ${table.source === 'server'
+                  ? '공용 표 · 판본 ' + table.revision
+                  : '설치 기본표' +
+                    (controller.grade_table?.revision != null
+                      ? ' · 판본 ' + controller.grade_table.revision
+                      : '')}
+              </div>`
+            : ''}
+          ${controller.grade_table?.error
+            ? html`<div>
+                공용 표 미적용 ·
+                ${controller.grade_table.error === 'read_failed'
+                  ? '저장 문서 읽기 실패'
+                  : controller.grade_table.error === 'unsupported'
+                    ? '설치 버전 미지원'
+                    : '선택기 사용 불가'}
+              </div>`
+            : ''}
           ${selected.tier
             ? html`<div>
                 판단 수준 · ${BASIS[selected.tier] || selected.tier} · 후보표
@@ -341,8 +418,22 @@ function controllerDetails(assignment) {
           ${keys.map((key, index) => {
             const a = selected.assessment?.[key];
             const source = a?.source || selected.source?.[key];
+            const basis = a?.basis;
+            const value = BASIS[basis?.value] || basis?.value;
+            const reference =
+              basis?.source === 'grade'
+                ? GRADE_LABELS[basis.grade] + ' → ' + value
+                : basis?.source === 'work'
+                  ? '작업 기준 → ' + value
+                  : '';
             return html`<div>
               ${['런타임', '모델', '추론 강도'][index]} ·
+              ${controller.axes?.[key]
+                ? '요청 ' + controller.axes[key] + ' · '
+                : ''}
+              ${reference ? reference + ' · ' : ''}
+              ${basis?.reason ? decisionReason(basis.reason) + ' · ' : ''}
+              ${'최종 ' + (selected[key] || 'CLI 기본') + ' · '}
               ${BASIS[source] || '미확인'}
               ${a?.proposed ? ' · JEV 제안 ' + a.proposed : ''}
               ${a?.reason?.length

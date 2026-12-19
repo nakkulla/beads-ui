@@ -1095,17 +1095,23 @@ export function resolveExecutionSettings(input) {
    */
   const orchestration_ranks = {};
   for (const key of GENERAL_ORCHESTRATION_KEYS) {
-    if (!orchestration) {
-      rows[key] = unavailableResult(key, pin, global_values);
-      continue;
-    }
-    const base_key = key.replace('orchestration_', '');
-    const base_value = usableString(orchestration[base_key]);
     const quick_fix_key = `quick_fix_${key}`;
     const quick_fix_value =
       input.route === 'quick_fix'
         ? usableString(global_values[quick_fix_key])
         : null;
+    if (!orchestration) {
+      rows[key] = unavailableResult(
+        key,
+        pin,
+        quick_fix_value === null
+          ? global_values
+          : { ...global_values, [key]: quick_fix_value }
+      );
+      continue;
+    }
+    const base_key = key.replace('orchestration_', '');
+    const base_value = usableString(orchestration[base_key]);
     const pinned = usableString(pin[key]);
     const chosen =
       pinned !== null
