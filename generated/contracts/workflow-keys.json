@@ -1,0 +1,150 @@
+{
+  "patterns": {
+    "plan_path": "^docs/(?:[^/]+/)*[^/]+\\.md$",
+    "plan_approval": "^(user)@([0-9a-f]{40})$",
+    "spec_review": "^([A-Za-z0-9_.:+-]+)@([0-9a-f]{40})$",
+    "spec_review_stats": "^r[0-9]+:b[0-9]+/m[0-9]+:(APPROVE|REVISE)@[0-9a-f]{40}$",
+    "impl_review": "^([A-Za-z0-9_.:+-]+)@([0-9a-f]{40})$",
+    "impl_review_stats": "^r[0-9]+:b[0-9]+/m[0-9]+:(APPROVE|REVISE)@[0-9a-f]{40}$",
+    "impl_review_first": "^[A-Za-z0-9_.:+-]+:b[0-9]+/m[0-9]+(?::c[0-9]+/p[0-9]+/x[0-9]+)?:(APPROVE|REVISE)@[0-9a-f]{40}$",
+    "last_checked_sha": "^[0-9a-f]{40}$"
+  },
+  "review_selection": {
+    "spec": {
+      "model": "spec_review_model",
+      "effort": "spec_review_effort",
+      "speed": "spec_review_speed"
+    },
+    "implementation": {
+      "model": "impl_review_model",
+      "effort": "impl_review_effort",
+      "speed": "impl_review_speed"
+    },
+    "plan": {
+      "model": "plan_review_model",
+      "effort": "plan_review_effort",
+      "speed": "plan_review_speed"
+    }
+  },
+  "review_auto": {
+    "version": 1,
+    "requests": {
+      "model": [
+        "codex",
+        "astra",
+        "opus",
+        "fable",
+        "neon",
+        "self",
+        "skip",
+        "auto"
+      ],
+      "effort": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "auto"
+      ]
+    },
+    "authorship": {
+      "key": "review_authorship",
+      "layout": {
+        "version": 1,
+        "spec": "revisions",
+        "plan": "revisions",
+        "implementation": "revisions"
+      },
+      "revision": [
+        "gate",
+        "base",
+        "anchor",
+        "previous",
+        "runtimes",
+        "units"
+      ],
+      "units": "map_of_public_unit_name_to_sorted_distinct_writing_runtimes",
+      "implementation": {
+        "field": "execution",
+        "roles": [
+          "main",
+          "delegated"
+        ],
+        "value": "public_unit_to_roles_to_sorted_distinct_executed_runtimes",
+        "source": "verified_controller_edit_or_completed_unit_binding",
+        "exec_receipt": "additional_check_only_when_current",
+        "private": [
+          "session_id",
+          "delegation_call",
+          "request",
+          "account"
+        ]
+      },
+      "draft": "sha256_12_hex",
+      "plan_publication": "optional_publication_commit_for_same_draft"
+    },
+    "selection": {
+      "keys": {
+        "spec": "spec_review_selection",
+        "plan": "plan_review_selection",
+        "implementation": "impl_review_selection"
+      },
+      "fields": [
+        "version",
+        "gate",
+        "runtime",
+        "model_token",
+        "model_id",
+        "effort",
+        "sources",
+        "model_source",
+        "effort_source",
+        "excluded_runtimes",
+        "quota",
+        "exhausted_runtimes",
+        "risk"
+      ],
+      "persisted": {
+        "anchor": {
+          "spec": "commit_40_hex",
+          "plan": "sha256_12_hex",
+          "implementation": "commit_40_hex"
+        },
+        "round": "positive_integer"
+      },
+      "quota": [
+        "available",
+        "unknown",
+        "not_checked"
+      ],
+      "risk": [
+        "complex",
+        "protected",
+        "protection_unknown"
+      ],
+      "authority": "none",
+      "prelaunch": {
+        "identity": [
+          "gate",
+          "anchor",
+          "round"
+        ],
+        "serialized_by": [
+          "rig",
+          "bead"
+        ],
+        "confirmed": "pinned",
+        "existing_or_uncertain": "reconcile"
+      }
+    },
+    "errors": [
+      "author_unknown",
+      "no_candidate"
+    ]
+  },
+  "complex_signals": [
+    "hard_diagnosis",
+    "invariant_reasoning",
+    "verification_by_judgment"
+  ]
+}

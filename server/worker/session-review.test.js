@@ -1,4 +1,8 @@
-import { expect, test } from 'vitest';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { manualReviewGate } from './session-review.js';
 
 const target = {
@@ -30,6 +34,58 @@ function confirm(values, answers, runtime = target.runtime) {
     async () => ({ ok: true, value: values })
   );
 }
+
+test.each(['claude', 'codex', 'agy'])(
+  'accepts configured auto and forwards a separate automatic answer on %s',
+  async (runtime) => {
+    const plan = { model: 'auto', effort: 'auto' };
+    const gate = confirm(
+      { [runtime + '_spec_review_model']: 'auto' },
+      { plan },
+      runtime
+    );
+
+    const environment = await gate(runtime, 'fork', 'old');
+
+    expect(JSON.parse(environment.WORKFLOW_SESSION_REVIEW)).toEqual({
+      runtime,
+      plan
+    });
+  }
+);
+
+test('stops unsupported stored automatic effort without blocking fixed choices', async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'review-legacy-'));
+  try {
+    vi.stubEnv('HOME', home);
+    vi.resetModules();
+    const { manualReviewGate: legacyGate } =
+      await import('./session-review.js');
+    const values = {
+      codex_spec_review_model: 'opus',
+      codex_spec_review_effort: 'auto',
+      codex_plan_review_model: 'self',
+      codex_plan_review_effort: 'auto'
+    };
+    const open = legacyGate(
+      { bead_id: 'B' },
+      'repo',
+      'spec',
+      () => 1,
+      async () => ({ ok: true, value: values })
+    );
+
+    await expect(open('codex', 'fresh')).rejects.toMatchObject({
+      payload: { review_error: expect.stringContaining('사양') }
+    });
+    values.codex_spec_review_effort = 'high';
+    await expect(open('codex', 'fresh')).resolves.toEqual({});
+  } finally {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+    removeTempDir(home);
+  }
+});
 
 test('drops an answered stage once its stored default becomes valid', async () => {
   const gate = confirm(

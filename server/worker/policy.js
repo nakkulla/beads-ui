@@ -36,8 +36,8 @@
  * @import { ResolvedCatalog } from './runner-catalog.js'
  */
 import {
-  REVIEW_EFFORTS,
   REVIEW_SPEEDS,
+  STORED_REVIEW_EFFORTS,
   STORED_REVIEW_STEP_MODELS,
   validateImplSettings
 } from './exec-enums.js';
@@ -318,7 +318,10 @@ export function resolveExecSettings(input) {
     STORED_REVIEW_STEP_MODELS,
     bead.impl_review_model
   );
-  const impl_review_effort = pickBead(REVIEW_EFFORTS, bead.impl_review_effort);
+  const impl_review_effort = pickBead(
+    STORED_REVIEW_EFFORTS,
+    bead.impl_review_effort
+  );
   const impl_review_speed = pickBead(REVIEW_SPEEDS, bead.impl_review_speed);
   const bead_impl = normalizeImplLayer(bead, catalog);
   const impl_validation = validateImplSettings(bead_impl.values, {

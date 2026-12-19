@@ -1,7 +1,9 @@
 import nodeCrypto from 'node:crypto';
 import nodeFs from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
 
 const CONTRACTS_DIR = path.resolve(
@@ -317,6 +319,86 @@ export function loadExecutionDefaults(deps = {}) {
   return loaded;
 }
 
+/** @typedef {{model:boolean, effort:boolean, selection:boolean}} ReviewSupport */
+/** @type {ReviewSupport|undefined} */
+let review_support;
+
+/**
+ * Check the installed selector's two projections without invoking a review.
+ *
+ * @param {string} [selector]
+ * @returns {ReviewSupport}
+ */
+export function reviewAutoSupport(selector) {
+  if (selector === undefined && review_support) {
+    return review_support;
+  }
+  const result = { model: false, effort: false, selection: false };
+  try {
+    const tool = nodeFs.realpathSync(
+      selector ??
+        path.join(
+          homedir(),
+          '.codex/skills/workflow/scripts/review-selector.py'
+        )
+    );
+    const dir = path.resolve(
+      path.dirname(tool),
+      '../../../../../../generated/contracts'
+    );
+    const bytes = nodeFs.readFileSync(
+      path.join(CONTRACTS_DIR, 'workflow-keys.json')
+    );
+    const pin = JSON.parse(
+      nodeFs.readFileSync(
+        path.join(CONTRACTS_DIR, 'workflow-keys.provenance.json'),
+        'utf8'
+      )
+    );
+    const expected = JSON.parse(bytes.toString()).review_auto;
+    const defaults = loadExecutionDefaults();
+    if (
+      pin.source_repo !== 'dotfiles' ||
+      pin.source_path !== 'generated/contracts/workflow-keys.json' ||
+      !/^[a-f0-9]{40}$/u.test(pin.source_commit) ||
+      !provenanceMatches(
+        pin,
+        bytes,
+        nodeCrypto.createHash('sha256').update(bytes).digest('hex')
+      ) ||
+      expected.version !== 1 ||
+      !defaults.supported ||
+      !defaults.session?.review?.auto
+    ) {
+      throw Error('unsupported');
+    }
+    const installed = JSON.parse(
+      nodeFs.readFileSync(path.join(dir, 'workflow-keys.json'), 'utf8')
+    ).review_auto;
+    if (installed?.version === 1) {
+      result.selection =
+        isDeepStrictEqual(expected.selection, installed.selection) &&
+        isDeepStrictEqual(expected.authorship, installed.authorship);
+      const review = JSON.parse(
+        nodeFs.readFileSync(path.join(dir, 'execution-defaults.json'), 'utf8')
+      ).review;
+      const policy = defaults.session.review.auto;
+      result.model =
+        isDeepStrictEqual(policy.order, review?.auto?.order) &&
+        isDeepStrictEqual(installed.requests?.model, expected.requests.model);
+      result.effort =
+        isDeepStrictEqual(policy.effort, review?.auto?.effort) &&
+        isDeepStrictEqual(installed.requests?.effort, expected.requests.effort);
+    }
+  } catch {
+    // An unreadable installation grants no additional choices.
+  }
+  if (selector === undefined) {
+    review_support = result;
+  }
+  return result;
+}
+
 /**
  * @param {import('./runner-catalog.js').ResolvedCatalog|null|undefined} runner_catalog
  * @param {{ fs?: ExecutionDefaultsFs }} [deps]
@@ -335,6 +417,7 @@ export function projectExecutionDefaults(runner_catalog, deps = {}) {
       : null;
   return {
     ...loaded,
+    review_auto: reviewAutoSupport(),
     session: withDefaultModelId(loaded.session, runner_catalog),
     orchestration: {
       runtime: typeof runtime === 'string' ? runtime : null,

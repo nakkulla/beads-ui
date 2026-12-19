@@ -50,7 +50,7 @@ import {
   departureSignature,
   warnsPinnedEmpty
 } from './active-login-status.js';
-import { createAssignmentControls } from './assignment-controls.js';
+import { assignmentCriteria } from './assignment-controls.js';
 import { appliedPresetFieldFor } from './bulk-observation.js';
 import { createCodexCreditControls } from './codex-credit-controls.js';
 import {
@@ -347,11 +347,6 @@ export function createExecutionPane(mount_element, binding) {
   let active_section = 'execution';
   /** @type {import('./execution-subtabs.js').ExecutionSubtab} */
   let execution_subtab = binding.executionSubtab || 'worker';
-  const assignment_controls = createAssignmentControls(
-    send,
-    doRender,
-    (_root, res) => adoptPresetApply(res)
-  );
   const supportsAssignment = () => queueOf()?.assignment_version === 1;
   let review_runtime = 'claude';
 
@@ -1658,7 +1653,7 @@ export function createExecutionPane(mount_element, binding) {
         aria-label=${label}
         title=${full_value || ''}
         ?disabled=${disabled === true ||
-        (route !== 'quick_fix' && view.disabled)}
+        ((route !== 'quick_fix' || key.includes('_review_')) && view.disabled)}
         .value=${live(String(selected))}
         @change=${(/** @type {Event} */ ev) =>
           onChange(
@@ -2013,17 +2008,10 @@ export function createExecutionPane(mount_element, binding) {
             : '현재 화면의 실행 설정을 새 프리셋으로 저장합니다'
         } — ${PRESET_LIST_GLOBAL}`;
     return html`
-      ${assignment_controls.template(profile, [
-        {
-          ...queueOf(),
-          auto_pool: binding.autoPoolStore?.get(),
-          session_defaults_warnings: session_warnings,
-          root_dir: session_revision?.root_dir || root_dir,
-          session_defaults: session_baseline,
-          session_defaults_state: session_read ? 'ready' : 'pending',
-          session_defaults_revision: session_revision?.revision
-        }
-      ])}
+      ${assignmentCriteria({
+        ...queueOf(),
+        auto_pool: binding.autoPoolStore?.get()
+      })}
       <div class="settings-dialog__preset-bar" data-preset-bar=${profile}>
         <select
           class="ui-select"

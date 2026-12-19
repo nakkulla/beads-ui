@@ -3,6 +3,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { createBulkPane } from './bulk-pane.js';
+import { HOLD } from './bulk-worker-form.js';
 
 const WS_A = '/tmp/example/repo-a';
 const WS_B = '/tmp/example/repo-b';
@@ -1281,86 +1282,43 @@ describe('createBulkPane 관측 (UI-e1ta §3)', () => {
 });
 
 describe('createBulkPane 실행 tab (UI-32oq §4.4)', () => {
-  test('keeps each repository runtime and skips a pending read in a recipe', async () => {
-    const { host, pane, calls } = setup({
-      rows: [
-        row({
-          assignment_version: 1,
-          session_defaults_revision: 'one',
-          orchestration_model: 'opus',
-          session_defaults: { impl_model: 'sol', impl_speed: 'fast' }
-        }),
-        row({
-          root_dir: WS_B,
-          name: 'repo-b',
-          assignment_version: 1,
-          session_defaults_revision: 'two',
-          orchestration_model: 'sol',
-          session_defaults: { impl_runtime: 'auto' }
-        }),
-        row({
-          root_dir: WS_C,
-          name: 'repo-c',
-          assignment_version: 1,
-          session_defaults_state: 'pending'
-        })
-      ]
-    });
-    pane.render('execution');
-
-    click(host, '[data-assignment-recipe="keep"]');
-    click(host, '[data-assignment-apply]');
-    await settle();
-
-    const patches = calls
-      .filter(([type]) => type === 'apply-impl-preset-global')
-      .map(([, data]) => [data.root_dir, data.assignment_patch]);
-    const axes = {
-      orchestration_model: 'auto',
-      orchestration_effort: 'auto',
-      impl_model: 'auto',
-      impl_effort: 'auto'
+  test('keeps mixed reviews untouched and removes recipes from both profiles', () => {
+    const execution_defaults = {
+      ...EXECUTION_DEFAULTS,
+      review_auto: { model: true, effort: true }
     };
-    expect(patches).toEqual([
-      [
-        WS_A,
-        { ...axes, orchestration_runtime: 'claude', impl_runtime: 'codex' }
-      ],
-      [WS_B, { ...axes, orchestration_runtime: 'codex', impl_runtime: 'auto' }]
-    ]);
-  });
-
-  test('keeps the quick fix model provider ahead of a different general runtime', async () => {
     const { host, pane, calls } = setup({
       rows: [
         row({
           assignment_version: 1,
-          session_defaults_revision: 'one',
-          orchestration_model: 'opus',
-          session_defaults: {
-            impl_runtime: 'claude',
-            quick_fix_impl_model: 'sol'
-          }
+          execution_defaults,
+          session_defaults: { impl_review_model: 'opus' }
+        }),
+        row({
+          assignment_version: 1,
+          execution_defaults,
+          root_dir: WS_B,
+          session_defaults: { impl_review_model: 'auto' }
         })
       ]
     });
+
     pane.render('execution');
-    const quick = qb(host);
 
-    click(quick, '[data-assignment-recipe="keep"]');
-    click(quick, '[data-assignment-apply]');
-    await settle();
-
-    expect(payloadsOf(calls, 'apply-impl-preset-global')).toMatchObject([
-      {
-        applies_to: 'quick_fix',
-        assignment_patch: {
-          impl_runtime: 'codex',
-          impl_model: 'auto',
-          impl_effort: 'auto'
-        }
-      }
-    ]);
+    for (const [tab, prefix] of [
+      ['worker', ''],
+      ['quick_fix', 'quick_fix_']
+    ]) {
+      click(host, '[data-execution-subtab="' + tab + '"]');
+      expect(host.querySelector('[data-assignment-recipe]')).toBeNull();
+      const model = el(
+        host,
+        '[data-bulk-key="' + prefix + 'impl_review_model"]'
+      );
+      expect(model.value).toBe(prefix ? '' : HOLD);
+      expect(model.querySelector('option[value="auto"]')).toBeTruthy();
+    }
+    expect(payloadsOf(calls, 'apply-impl-preset-global')).toEqual([]);
   });
 
   test('offers only repository execution controls', () => {

@@ -26,7 +26,8 @@ import {
   WORKSPACE_KV_KEYS,
   sessionDefaultEnums,
   splitAgyWorkflowModels,
-  storedSessionDefaultEnums
+  storedSessionDefaultEnums,
+  unsupportedReviewReplacement
 } from './worker/exec-enums.js';
 
 /** The single `bd kv` key holding every workspace session default. */
@@ -195,6 +196,12 @@ export function validateSessionDefaultsPatch(raw, options = {}) {
     ...sessionDefaultEnums(options.catalog),
     ...KV_ONLY_SESSION_DEFAULT_ENUMS
   };
+  if (unsupportedReviewReplacement(options.current, Object.keys(raw))) {
+    return {
+      ok: false,
+      reason: '저장된 자동 리뷰 설정을 지원하는 설치가 필요합니다.'
+    };
+  }
   const split = splitAgyWorkflowModels(raw, options.current);
   if (!split.ok) {
     return { ok: false, reason: split.reason };

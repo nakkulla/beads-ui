@@ -45,6 +45,7 @@ import {
   speedVisible
 } from '../settings-dialog/session-model.js';
 import { judgementPopoverContent, planChipLabel } from '../worker/lanes.js';
+import { reviewSelectionDetails } from '../worker/review-selection.js';
 import { reasonText, repositoryLabel } from '../worker/shared-spec.js';
 import {
   EFFECTIVE_GROUPS,
@@ -286,6 +287,7 @@ function rowTemplate(row, view) {
  *
  * @param {{
  *   metadata: Record<string, unknown>,
+ *   review_selections?: import('../../../types/review-selection.js').ReviewSelection[],
  *   route?: string|null,
  *   workspace_values: Record<string, unknown>,
  *   catalog: any,
@@ -498,6 +500,11 @@ export function effectiveSettingsCardTemplate(model, handlers) {
     </summary>
     ${model.expanded
       ? html`<div class="detail-effective__body">
+          ${model.review_selections?.length
+            ? html`<div class="detail-effective__subhead">당시 리뷰 선택</div>
+                ${reviewSelectionDetails(model.review_selections)}
+                <div class="detail-effective__subhead">현재 요청</div>`
+            : ''}
           ${defaults.map(
             (line) => html`<p>저장소 기본값 (${runtime}) · ${line}</p>`
           )}

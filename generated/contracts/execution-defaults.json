@@ -3,6 +3,18 @@
   "workflow_mode_default": "standard",
   "review": {
     "default": "astra",
+    "auto": {
+      "order": [
+        "astra",
+        "opus",
+        "neon",
+        "codex"
+      ],
+      "effort": {
+        "normal": "medium",
+        "risk": "high"
+      }
+    },
     "reviewers": {
       "codex": {
         "model": "sol",

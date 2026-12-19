@@ -27,6 +27,7 @@ import { debug } from './logging.js';
 import { resolveRealpathWithinDocs } from './path-safety.js';
 import { resolveSpecEvidence, resolveSpecId } from './spec-id.js';
 import { judgeQuickFixHandoff } from './worker/quick-fix-handoff.js';
+import { reviewSelections } from './worker/review-selection.js';
 
 const log = debug('workflow-enrich');
 const execFileAsync = promisify(execFile);
@@ -39,7 +40,7 @@ const PLAN_RECEIPT_RE = /^(user|triage|codex)@([0-9a-fA-F]{40})$/;
 
 /** New plan draft review evidence, bound to exact draft bytes. */
 const PLAN_REVIEW_RECEIPT_RE =
-  /^(codex|astra|opus|fable|self|skipped)@([0-9a-fA-F]{12})$/;
+  /^(codex|astra|opus|fable|neon|self|skipped)@([0-9a-fA-F]{12})$/;
 
 /** New native Plan Mode approval, bound to the saved plan commit. */
 const PLAN_APPROVAL_RECEIPT_RE = /^(user)@([0-9a-fA-F]{40})$/;
@@ -199,6 +200,7 @@ const REVIEW_REVIEWER_TOKENS = new Set([
   'astra',
   'opus',
   'fable',
+  'neon',
   'self',
   'triage'
 ]);
@@ -608,7 +610,7 @@ export function parsePlanReviewReceipt(value) {
  * discriminates the record, it does not narrow who may review.
  */
 const PLAN_REVIEW_COMMIT_RECEIPT_RE =
-  /^(codex|astra|opus|fable|self|skipped)@([0-9a-fA-F]{40})$/;
+  /^(codex|astra|opus|fable|neon|self|skipped)@([0-9a-fA-F]{40})$/;
 
 /**
  * Classify `plan_review` against the D7 discrimination rule.
@@ -741,6 +743,18 @@ export async function warmWorkflowProbes(items, workspace_root, generation) {
     const md = issue.metadata || {};
     const spec_receipt = parseReceipt(md.spec_review);
     const spec_path = resolveSpecId(issue).path;
+    const selected_spec = reviewSpecAnchor(md);
+    if (selected_spec && spec_path && !Object.hasOwn(md, 'shared_spec')) {
+      probes.push(
+        warmPathChange(
+          workspace_root,
+          captured_head,
+          selected_spec,
+          spec_path,
+          context
+        )
+      );
+    }
     if (
       !Object.hasOwn(md, 'shared_spec') &&
       spec_receipt &&
@@ -2006,6 +2020,7 @@ function mergeStage(md, status) {
  * @property {{ actor: string, sha: string }|null} impl_entry
  * @property {ResolverReceipt|null} resolver
  * @property {{ spec: ReviewStats|null, impl: ReviewStats|null, plan: ReviewStats|null }} review_stats
+ * @property {import('../types/review-selection.js').ReviewSelection[]} [review_selections]
  * @property {string|null} worker_created_from
  * Structured review outcome per step, read from the contract's
  * `<step>_review_stats` metadata. Display only — a step whose key is absent or
@@ -2021,6 +2036,14 @@ function mergeStage(md, status) {
  * `predecessors` resolver (false when absent — the check is skipped, not
  * failed); reservation tokens appear on every call path regardless.
  */
+
+/** @param {Record<string,any>} metadata */
+function reviewSpecAnchor(metadata) {
+  const rows = metadata.review_authorship?.spec;
+  return metadata.spec_review_selection && Array.isArray(rows)
+    ? validCursor(rows.at(-1)?.anchor)
+    : null;
+}
 
 /**
  * Build the compact `workflow` summary for one issue.
@@ -2149,6 +2172,41 @@ export function enrichIssueWorkflow(
       impl_entry
     }
   };
+  if (md.review_authorship?.version === 1) {
+    const impl_head =
+      md.impl_review_selection && bead_id && workspace_root
+        ? probes
+          ? probes.branch_tips.get(bead_id)
+          : runGit(workspace_root, [
+              'rev-parse',
+              '--verify',
+              '--quiet',
+              'refs/heads/' + bead_id
+            ])?.trim()
+        : null;
+    const anchor = reviewSpecAnchor(md);
+    const published = shared ? parseReceipt(group?.spec_review)?.sha : null;
+    const changed =
+      anchor && published_spec_path
+        ? pathChangedSinceOrNull(
+            workspace_root,
+            resolved_head,
+            anchor,
+            published_spec_path,
+            probes
+          )
+        : null;
+    const selections = reviewSelections(issue, {
+      impl_head,
+      spec_stale:
+        Boolean(changed ?? spec_stale) ||
+        Boolean(published && published !== anchor) ||
+        Boolean(group?.reason?.startsWith('shared_spec_'))
+    });
+    if (selections.length) {
+      summary.review_selections = selections;
+    }
+  }
   const quick_fix_review = quickFixReview(issue, probes?.predecessors ?? null);
   if (quick_fix_review) {
     summary.quick_fix_review = quick_fix_review;

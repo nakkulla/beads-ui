@@ -48,7 +48,38 @@ import {
   validateImplSettings,
   validateOrchestrationPin
 } from './exec-enums.js';
+import { reviewAutoSupport } from './execution-defaults.js';
 import { resolveCatalog } from './runner-catalog.js';
+
+test.each([
+  ['auto', 'low'],
+  ['opus', 'auto'],
+  ['auto', 'auto'],
+  ['opus', 'high']
+])(
+  'persists independent review choices %s and %s for both profiles',
+  (model, effort) => {
+    const settings = { impl_review_model: model, impl_review_effort: effort };
+    const values = {
+      ...settings,
+      quick_fix_impl_review_model: model,
+      quick_fix_impl_review_effort: effort
+    };
+
+    const stored = normalizeSessionDefaults({ schema: 1, ...values });
+
+    expect(stored.values).toMatchObject(values);
+    expect(validateSessionDefaultsPatch(values)).toMatchObject({
+      ok: true,
+      patch: values
+    });
+    for (const applies_to of ['general', 'quick_fix']) {
+      expect(validateImplPresetSettings(settings, { applies_to })).toEqual({
+        ok: true
+      });
+    }
+  }
+);
 
 describe('validateExecSpeeds', () => {
   const AGY_CATALOG = resolveCatalog({
@@ -67,6 +98,18 @@ describe('validateExecSpeeds', () => {
     const result = enums.validateExecSpeeds(settings, AGY_CATALOG);
 
     expect(result).toEqual({ ok: false, reason: 'impl_speed_unsupported' });
+  });
+
+  test('prevents a review fast override when the provider is still automatic', () => {
+    const result = validateImplPresetSettings({
+      impl_review_model: 'auto',
+      impl_review_speed: 'fast'
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      reason: 'impl_review_speed_unsupported'
+    });
   });
 
   test('rejects fast for the neon reviewer', () => {
@@ -871,8 +914,14 @@ describe('worker/exec-enums execSettingEnums (catalog-driven)', () => {
   test('the review keys are catalog-independent contract vocabularies', () => {
     const table = execSettingEnums(resolveCatalog({ active: ['claude'] }));
 
-    expect(table.impl_review_model).toEqual(REVIEW_STEP_MODELS);
-    expect(table.impl_review_effort).toEqual(REVIEW_EFFORTS);
+    expect(table.impl_review_model).toEqual(
+      reviewAutoSupport().model
+        ? [...REVIEW_STEP_MODELS, 'auto']
+        : REVIEW_STEP_MODELS
+    );
+    expect(table.impl_review_effort).toEqual(
+      reviewAutoSupport().effort ? [...REVIEW_EFFORTS, 'auto'] : REVIEW_EFFORTS
+    );
     expect(table.impl_review_speed).toEqual(REVIEW_SPEEDS);
   });
 

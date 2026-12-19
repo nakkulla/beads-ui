@@ -817,7 +817,8 @@ export function createBulkWorkerForm({
         data-bulk-key=${key}
         aria-label=${label}
         title=${full_value || ''}
-        ?disabled=${disabled || (route !== 'quick_fix' && view.disabled)}
+        ?disabled=${disabled ||
+        ((route !== 'quick_fix' || key.includes('_review_')) && view.disabled)}
         .value=${live(String(selected))}
         @change=${(/** @type {Event} */ ev) =>
           onSelect(

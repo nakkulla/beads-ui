@@ -76,6 +76,7 @@ import {
   resourceProgress,
   resourceUsage
 } from './resource-usage.js';
+import { reviewSelectionChip } from './review-selection.js';
 import { reasonText, repositoryLabel, sharedPopover } from './shared-spec.js';
 import { resolveConnection, waitResolutionLine } from './tile-resolve.js';
 import {
@@ -2786,11 +2787,12 @@ function doneThreeLineRow(item, chip_ctx = null) {
   // 없으므로 ID 바로 뒤다.
   const attrs_el = attributeChipsTemplate(item, chip_ctx);
   const attr_open = attributePopoverOpen(item);
-  const exec_el = html`${assignmentChip(item)}${sessionLaneChipTemplate(
-    item
-  )}${execChipsTemplate(item.exec_chips)}`;
+  const exec_el = html`${assignmentChip(item)}${reviewSelectionChip(
+    item.workflow?.review_selections
+  )}${sessionLaneChipTemplate(item)}${execChipsTemplate(item.exec_chips)}`;
   const has_exec_el =
     item.difficulty?.source ||
+    item.workflow?.review_selections?.length ||
     item.exec === 'session' ||
     !!(item.exec_chips?.orchestration || item.exec_chips?.worker);
   // plan 묶음 칩은 슬롯 5a 좌표다 (UI-ruwu §2): route 앞, 팝업은 그 줄 아래.
@@ -4980,8 +4982,12 @@ export function miniRow(item, options = {}) {
     (item.exec_chips.orchestration || item.exec_chips.worker)
   );
   const exec_chips_el =
-    has_exec_chips || item.difficulty?.source
-      ? html`${assignmentChip(item)}${execChipsTemplate(item.exec_chips, {
+    has_exec_chips ||
+    item.difficulty?.source ||
+    item.workflow?.review_selections?.length
+      ? html`${assignmentChip(item)}${reviewSelectionChip(
+          item.workflow?.review_selections
+        )}${execChipsTemplate(item.exec_chips, {
           pin: item.exec_chips_pinned === true
         })}`
       : '';
@@ -6165,9 +6171,13 @@ export function candidateCard(item, place_menu = null, options = {}) {
             : ''}
         </div>`
       : ''}
-    ${has_exec_chips || item.difficulty?.source
+    ${has_exec_chips ||
+    item.difficulty?.source ||
+    item.workflow?.review_selections?.length
       ? html`<div class="worker-chips worker-chips--run">
-          ${assignmentChip(item)}${execChipsTemplate(item.exec_chips)}
+          ${assignmentChip(item)}${reviewSelectionChip(
+            item.workflow?.review_selections
+          )}${execChipsTemplate(item.exec_chips)}
         </div>`
       : ''}
     ${resourceUsage(item.resource, item.id)}${is_deferred

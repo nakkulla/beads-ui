@@ -71,6 +71,8 @@ const LOCAL = [
   '[data-seam="comments-error"] button',
   '.issue-search__row',
   '.judgement-chip:not(.judgement-chip--bound)',
+  'button[type="button"][data-review-selection]',
+  'dialog.review-selections button[type="button"][data-review-selection-close]',
   '.worker-dep__open',
   '[data-external-open]',
   '.wait-summary .worker-kpi__chip',

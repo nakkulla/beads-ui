@@ -32,6 +32,7 @@ import { html } from 'lit-html';
  * @typedef {Object} WorkflowSummary
  * @property {'quick_fix'|'spec_backed'|'full_plan'} route
  * @property {Record<string, WorkflowStage>} stages
+ * @property {import('../../types/review-selection.js').ReviewSelection[]} [review_selections]
  */
 
 /**

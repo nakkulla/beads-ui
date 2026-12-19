@@ -1,8 +1,5 @@
-import {
-  REVIEW_STEP_MODELS,
-  sessionDefaultEnums,
-  validateExecSpeeds
-} from './exec-enums.js';
+import { sessionDefaultEnums, validateExecSpeeds } from './exec-enums.js';
+import { reviewAutoSupport } from './execution-defaults.js';
 
 /** A manual open paused before launch. */
 export class SessionReviewReply extends Error {
@@ -79,6 +76,18 @@ export function manualReviewGate(
           typeof model === 'string' &&
           enums[prefix + 'model'].includes(model)
         ) {
+          // A valid stored model takes priority over any session-start answer.
+          if (
+            !['self', 'skip'].includes(model) &&
+            read.value?.[prefix + 'effort'] === 'auto' &&
+            !enums[prefix + 'effort'].includes('auto')
+          ) {
+            throw new SessionReviewReply({
+              review_error:
+                (stage === 'spec' ? '사양' : '계획') +
+                ' 리뷰에 저장한 자동 추론 강도를 현재 설치에서 지원하지 않습니다.'
+            });
+          }
           continue;
         }
         stages[stage] =
@@ -128,7 +137,8 @@ export function manualReviewGate(
         review_stages: stages,
         ...(Object.keys(stages).length
           ? {
-              review_fast_models: REVIEW_STEP_MODELS.filter(
+              review_auto: reviewAutoSupport(),
+              review_fast_models: enums.impl_review_model.filter(
                 (model) =>
                   validateExecSpeeds({
                     [runtime + '_spec_review_model']: model,

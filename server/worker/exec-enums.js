@@ -37,7 +37,10 @@ import {
   agyFamilyEffort
 } from './agy-model-list.js';
 import { assignmentInstallation } from './assignment-contract.js';
-import { loadExecutionDefaults } from './execution-defaults.js';
+import {
+  loadExecutionDefaults,
+  reviewAutoSupport
+} from './execution-defaults.js';
 import {
   catalogEfforts,
   catalogOrchestrationEfforts,
@@ -77,14 +80,11 @@ export const PLAN_REVIEW_MODELS = REVIEW_STEP_MODELS.filter(
 );
 
 /**
- * Reviewer values a durable layer may carry. Since the agy runtime opened its
- * write paths (UI-ufgo) every stored reviewer is also writable, so the read
- * vocabulary is the write one; the names stay for the readers that judge a
- * durable layer.
+ * Durable records keep automatic requests even when installation checks fail.
  *
  * @type {ReadonlyArray<string>}
  */
-export const STORED_REVIEW_STEP_MODELS = REVIEW_STEP_MODELS;
+export const STORED_REVIEW_STEP_MODELS = [...REVIEW_STEP_MODELS, 'auto'];
 
 /** @type {ReadonlyArray<string>} */
 export const STORED_PLAN_REVIEW_MODELS = PLAN_REVIEW_MODELS;
@@ -97,6 +97,19 @@ export const STORED_PLAN_REVIEW_MODELS = PLAN_REVIEW_MODELS;
  * @type {ReadonlyArray<string>}
  */
 export const REVIEW_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+
+export const STORED_REVIEW_EFFORTS = [...REVIEW_EFFORTS, 'auto'];
+
+/** @param {Record<string,any>|undefined} before
+ * @param {readonly string[]} keys */
+export function unsupportedReviewReplacement(before, keys) {
+  return keys.some(
+    (key) =>
+      before?.[key] === 'auto' &&
+      ((key.endsWith('_review_model') && !reviewAutoSupport().model) ||
+        (key.endsWith('_review_effort') && !reviewAutoSupport().effort))
+  );
+}
 
 /** Speed vocabulary shared by all three review steps. */
 export const REVIEW_SPEEDS = ['default', 'fast'];
@@ -456,10 +469,10 @@ export function sessionDefaultEnums(catalog = runtimeCatalog()) {
       SESSION_REVIEW_KEYS.map((key) => [
         key,
         key.endsWith('_effort')
-          ? REVIEW_EFFORTS
+          ? base.impl_review_effort
           : key.endsWith('_speed')
             ? REVIEW_SPEEDS
-            : REVIEW_STEP_MODELS
+            : base.impl_review_model
       ])
     ),
     workflow_mode: WORKFLOW_MODES,
@@ -469,8 +482,8 @@ export function sessionDefaultEnums(catalog = runtimeCatalog()) {
     plan_review_model: PLAN_REVIEW_MODELS,
     plan_review_effort: REVIEW_EFFORTS,
     plan_review_speed: REVIEW_SPEEDS,
-    impl_review_model: REVIEW_STEP_MODELS,
-    impl_review_effort: REVIEW_EFFORTS,
+    impl_review_model: base.impl_review_model,
+    impl_review_effort: base.impl_review_effort,
     impl_review_speed: REVIEW_SPEEDS,
     impl_dispatch: IMPL_DISPATCHES,
     impl_runtime: IMPL_RUNTIMES,
@@ -486,23 +499,35 @@ export function sessionDefaultEnums(catalog = runtimeCatalog()) {
       : base.impl_model,
     quick_fix_impl_effort: [AUTO_LITERAL, ...base.impl_effort],
     quick_fix_impl_speed: IMPL_SPEEDS,
-    quick_fix_impl_review_model: REVIEW_STEP_MODELS,
-    quick_fix_impl_review_effort: REVIEW_EFFORTS,
+    quick_fix_impl_review_model: base.impl_review_model,
+    quick_fix_impl_review_effort: base.impl_review_effort,
     quick_fix_impl_review_speed: REVIEW_SPEEDS
   };
 }
 
 /**
- * The vocabulary the READ path judges a durable kv object with. It equals
- * {@link sessionDefaultEnums} since the stored-only `agy`/`neon` values became
- * writable (UI-ufgo); kept as its own entry so a future read-only value has
- * one place to widen.
+ * Read automatic requests without allowing old installations to write them.
  *
  * @param {ResolvedCatalog} [catalog]
  * @returns {Record<string, ReadonlyArray<string>>}
  */
 export function storedSessionDefaultEnums(catalog = runtimeCatalog()) {
-  return sessionDefaultEnums(catalog);
+  const values = sessionDefaultEnums(catalog);
+  for (const key of [
+    ...SESSION_REVIEW_KEYS,
+    'impl_review_model',
+    'impl_review_effort',
+    'quick_fix_impl_review_model',
+    'quick_fix_impl_review_effort'
+  ]) {
+    if (key.endsWith('_model')) {
+      values[key] = STORED_REVIEW_STEP_MODELS;
+    }
+    if (key.endsWith('_effort')) {
+      values[key] = STORED_REVIEW_EFFORTS;
+    }
+  }
+  return values;
 }
 
 /**
@@ -643,7 +668,11 @@ export function validateExecSpeeds(settings, catalog = runtimeCatalog()) {
       continue;
     }
     const token = settings[`${prefix}_model`];
-    if (token === 'self' || token === 'skip') {
+    if (
+      token === 'self' ||
+      token === 'skip' ||
+      (token === 'auto' && prefix.endsWith('_review'))
+    ) {
       return { ok: false, reason: `${prefix}_speed_unsupported` };
     }
     const model =
@@ -998,8 +1027,12 @@ export function execSettingEnums(catalog = runtimeCatalog()) {
     orchestration_model: [AUTO_LITERAL, ...models],
     orchestration_effort: [AUTO_LITERAL, ...orchestration_efforts],
     orchestration_speed: catalogSpeedTiers(catalog),
-    impl_review_model: REVIEW_STEP_MODELS,
-    impl_review_effort: REVIEW_EFFORTS,
+    impl_review_model: reviewAutoSupport().model
+      ? STORED_REVIEW_STEP_MODELS
+      : REVIEW_STEP_MODELS,
+    impl_review_effort: reviewAutoSupport().effort
+      ? STORED_REVIEW_EFFORTS
+      : REVIEW_EFFORTS,
     impl_review_speed: REVIEW_SPEEDS,
     impl_runtime: IMPL_RUNTIMES,
     impl_model: workflow_models,

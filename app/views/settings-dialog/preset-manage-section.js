@@ -16,7 +16,8 @@ import { errorText } from '../../utils/error-text.js';
 import {
   IMPL_RUNTIME_OPTION_LABELS,
   REVIEWER_OPTION_LABELS,
-  resolveExecutionSettings
+  resolveExecutionSettings,
+  reviewChoices
 } from '../../utils/execution-defaults.js';
 import {
   disabledModelsOf,
@@ -237,7 +238,17 @@ function valueChoices(edit, values, catalog, projection, disabled_models) {
       )
     ];
   }
-  const review_models = REVIEW_STEP_MODELS.filter((token) => {
+  const support = projection?.review_auto;
+  const review_models = reviewChoices(
+    'impl_review_model',
+    REVIEW_STEP_MODELS,
+    support
+  ).filter((token) => {
+    if (token === 'auto') {
+      return (
+        !values.impl_review_runtime || values.impl_review_runtime === 'auto'
+      );
+    }
     if (!values.impl_review_runtime) {
       return token === 'self' || token === 'skip';
     }
@@ -279,18 +290,25 @@ function valueChoices(edit, values, catalog, projection, disabled_models) {
       ? [AUTO_LITERAL, ...familyEfforts(values.impl_model)]
       : implEffortOptions(catalog, values.impl_runtime, values.impl_model),
     impl_speed: presetSpeedOptions(catalog, speed_targets.impl_speed),
-    impl_review_runtime: runtimes.filter((runtime) =>
-      REVIEW_STEP_MODELS.some(
-        (token) =>
-          modelRuntime(catalog, reviewModel(token, projection)) === runtime
+    impl_review_runtime: [
+      ...(support?.model ? ['auto'] : []),
+      ...runtimes.filter((runtime) =>
+        REVIEW_STEP_MODELS.some(
+          (token) =>
+            modelRuntime(catalog, reviewModel(token, projection)) === runtime
+        )
       )
-    ),
+    ],
     impl_review_model: review_models,
-    impl_review_effort: AGY_WORKFLOW_FAMILIES.includes(reviewer)
-      ? familyEfforts(reviewer)
-      : ['self', 'skip'].includes(reviewer)
-        ? []
-        : REVIEW_EFFORTS,
+    impl_review_effort: ['self', 'skip'].includes(reviewer)
+      ? []
+      : reviewChoices(
+          'impl_review_effort',
+          AGY_WORKFLOW_FAMILIES.includes(reviewer)
+            ? familyEfforts(reviewer)
+            : REVIEW_EFFORTS,
+          support
+        ),
     impl_review_speed: presetSpeedOptions(
       catalog,
       speed_targets.impl_review_speed
@@ -494,13 +512,15 @@ export function createPresetManageSection(host, options) {
         modelRuntime(catalog, settings.orchestration_model) ?? '';
     }
     settings.impl_review_runtime =
-      modelRuntime(
-        catalog,
-        reviewModel(
-          settings.impl_review_model,
-          options.executionDefaults?.() ?? null
-        )
-      ) ?? '';
+      settings.impl_review_model === 'auto'
+        ? 'auto'
+        : (modelRuntime(
+            catalog,
+            reviewModel(
+              settings.impl_review_model,
+              options.executionDefaults?.() ?? null
+            )
+          ) ?? '');
     value_edit = {
       automatic,
       id: preset?.id ?? null,
@@ -536,11 +556,19 @@ export function createPresetManageSection(host, options) {
       settings[key] = value;
     }
 
-    if (catalog && (key.endsWith('_runtime') || key.endsWith('_model'))) {
+    if (
+      (catalog || key.startsWith('impl_review_')) &&
+      (key.endsWith('_runtime') || key.endsWith('_model'))
+    ) {
       const prefix = key.slice(0, key.lastIndexOf('_'));
       const model_key = prefix + '_model';
       const projection = options.executionDefaults?.() ?? null;
-      if (key.endsWith('_runtime') && settings[model_key]) {
+      if (prefix === 'impl_review' && value === 'auto') {
+        settings.impl_review_runtime = 'auto';
+        settings.impl_review_model = 'auto';
+      } else if (prefix === 'impl_review' && key === model_key && !value) {
+        delete settings.impl_review_runtime;
+      } else if (key.endsWith('_runtime') && settings[model_key]) {
         const model =
           prefix === 'impl_review'
             ? reviewModel(settings[model_key], projection)
@@ -568,7 +596,7 @@ export function createPresetManageSection(host, options) {
       for (const suffix of ['_effort', '_speed']) {
         const dependent_key = prefix + suffix;
         if (
-          !settings[model_key] ||
+          (!settings[model_key] && prefix !== 'impl_review') ||
           !choices[dependent_key].includes(settings[dependent_key])
         ) {
           delete settings[dependent_key];
@@ -608,6 +636,19 @@ export function createPresetManageSection(host, options) {
     }
     if (!edit.automatic) {
       delete settings.orchestration_runtime;
+    }
+    if (
+      settings.impl_review_runtime &&
+      settings.impl_review_runtime !== 'auto' &&
+      !settings.impl_review_model
+    ) {
+      error = '구현 리뷰에서 선택한 도구의 모델을 선택하세요.';
+      doRender();
+      const control = /** @type {HTMLSelectElement|null} */ (
+        host.querySelector('select[data-preset-key="impl_review_model"]')
+      );
+      control?.focus();
+      return;
     }
     delete settings.impl_review_runtime;
     if (AGY_WORKFLOW_FAMILIES.includes(settings.orchestration_model)) {
@@ -929,7 +970,8 @@ export function createPresetManageSection(host, options) {
                       ?disabled=${busy ||
                       (!selected &&
                         (visible.length === 0 ||
-                          (key.endsWith('_effort') &&
+                          (key !== 'impl_review_effort' &&
+                            key.endsWith('_effort') &&
                             !values[key.replace(/_effort$/, '_model')])))}
                       .value=${live(selected)}
                       @change=${(/** @type {Event} */ ev) =>
@@ -944,11 +986,16 @@ export function createPresetManageSection(host, options) {
                       </option>
                       ${visible.map((choice) => {
                         const labels =
-                          key === 'impl_review_model'
+                          key === 'impl_review_model' ||
+                          key === 'impl_review_runtime'
                             ? REVIEWER_OPTION_LABELS
-                            : key === 'impl_runtime'
-                              ? IMPL_RUNTIME_OPTION_LABELS
-                              : {};
+                            : key === 'impl_review_effort'
+                              ? /** @type {Record<string,string>} */ ({
+                                  auto: '자동(auto)'
+                                })
+                              : key === 'impl_runtime'
+                                ? IMPL_RUNTIME_OPTION_LABELS
+                                : {};
                         return html`<option
                           value=${choice}
                           ?selected=${choice === selected}
