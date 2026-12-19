@@ -45,6 +45,15 @@ the selected model, effort and per-axis evidence. Cards read a local projection.
 Preparing a changed target or receiving a launch can contact the selector.
 Resume consumes the recorded decision. Tracking identities stay private.
 
+The controller can additionally record `grade_table: {revision,error}`. The
+revision identifies the server document used at preparation, including a reset.
+A selection's optional `controller_grade_table` identifies the actual selector
+input with `version`, `source` (`installed` or `server`), `revision` (null for
+installed rows), `rows_digest` and `contract_digest`. `assessment.model.basis`
+and `assessment.effort.basis` can carry a grade and its value or a work
+classification's value, with `work_priority` when work takes precedence. Older
+decisions without this evidence remain valid.
+
 - `difficulty-preview` reads one `root_dir` (connection by default). For bulk
   previews, `all: true` limits reads to registered roots visible in Monitor.
   Both tabs consider open and in-progress issues even outside the queue. Groups
@@ -2590,6 +2599,43 @@ all-unreported candidates use the allow-list order. An old stored `preempt_pct`
 supplies both thresholds on read. Legacy writes of `preempt_pct` update both
 periods, with any explicit period field taking precedence. Replies use the
 period-specific fields.
+
+## Controller grade table
+
+This server-wide table is independent of workspace profile and preset edits. It
+only affects automatic controller decisions for future runs. The server stores
+`{version:1, revision, rows}` under
+`$XDG_STATE_HOME/bdui/controller-grade-table.json`. A missing file starts at
+revision 0 with null rows. Null rows select the installed defaults. A reset
+still advances the revision. An unreadable document is preserved.
+
+- `controller-grade-table-get` takes no arguments and replies with
+  `{snapshot:{version,revision,rows,capabilities,error}}`. The optional selector
+  extension must match the pinned
+  `generated/contracts/controller-grade-table.json`. Capabilities include its
+  fingerprint, defaults, tiers, effort choices, runtime mappings, direct-only
+  models and exceptions. A missing extension (`unsupported`), unavailable
+  selector (`selector_unavailable`) or damaged document (`read_failed`, null
+  revision) disables table writes. The base selector can still choose from
+  installed defaults when the extension or document is unavailable. Selector
+  outages retain the existing local fallback.
+- `controller-grade-table-set` requires exactly
+  `{version:1,expected_revision,contract_digest,rows}`. The revision and
+  capabilities fingerprint must match the last read. Each of `simple`,
+  `moderate`, `complex` and `expert` requires one `{model,effort}` entry.
+  Allowed values come from `capabilities.models` and `capabilities.efforts`.
+  Pass `rows:null` to reset. Read-only clients cannot submit edits. The server
+  checks the request with a non-reserving selector lookup before atomically
+  replacing the document. Writes and controller finalizations are ordered within
+  this server. A conflict returns `error.code=conflict` with
+  `error.details.snapshot`. Invalid input and persistence failures leave the
+  previous revision intact.
+- Success replies with `{snapshot}` and pushes the snapshot itself as
+  `controller-grade-table-snapshot` to every connected client. Reconnects and
+  lost acknowledgements read the current state again. A matching next revision,
+  fingerprint and complete rows confirm the result without replaying a write.
+  Preview identity includes the contract, rows and revision even after reset.
+  Previously launched attempts keep their recorded selection and evidence.
 
 ## Auto pool channel
 

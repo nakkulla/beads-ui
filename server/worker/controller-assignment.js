@@ -4,6 +4,10 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJson } from '../../app/data/keyed-patch.js';
+import {
+  controllerGradeSnapshot,
+  finalizeController
+} from '../controller-grade-table.js';
 import { AGY_FAMILIES, agyFamilyEffort, agyModelId } from './agy-model-list.js';
 import {
   assignmentInstallation,
@@ -58,8 +62,9 @@ export function controllerAxes(bead, defaults, queue) {
 /** @param {string} workspace
  * @param {any} bead
  * @param {any} difficulty
- * @param {any} queue */
-function requestFor(workspace, bead, difficulty, queue) {
+ * @param {any} queue
+ * @param {ReturnType<typeof controllerGradeSnapshot>} grades */
+function requestFor(workspace, bead, difficulty, queue, grades) {
   const { axes } = difficulty.controller;
   const profile = bead.route === 'quick_fix' ? 'quick_fix' : 'general';
   const rating = bead.difficulty_input;
@@ -95,8 +100,21 @@ function requestFor(workspace, bead, difficulty, queue) {
     speed: difficulty.values.orchestration_speed || 'default',
     candidate_revision: fingerprint([
       loadExecutionDefaults().digest,
-      catalog.runners
+      catalog.runners,
+      grades.revision,
+      grades.capabilities?.contract_digest,
+      grades.error,
+      grades.rows
     ]),
+    ...(grades.rows
+      ? {
+          controller_grade_table: {
+            version: grades.version,
+            revision: grades.revision,
+            rows: grades.rows
+          }
+        }
+      : {}),
     defaults: manual_only
       ? undefined
       : pair
@@ -222,8 +240,9 @@ function defaultsOnly(request) {
 }
 
 /** @param {any} response
- * @param {any} input */
-function publicDecision(response, input) {
+ * @param {any} input
+ * @param {any} grades */
+function publicDecision(response, input, grades) {
   if (
     !response ||
     response.status === 'pending' ||
@@ -235,6 +254,8 @@ function publicDecision(response, input) {
     return defaultsOnly(input);
   }
   const selection = response.selection;
+  const table = selection?.controller_grade_table;
+  const expected = input.controller_grade_table;
   if (
     response.status !== 'ready' ||
     !selection ||
@@ -242,6 +263,17 @@ function publicDecision(response, input) {
     response.settings_revision !== input.settings_revision ||
     response.candidate_revision !== input.candidate_revision ||
     response.speed !== input.speed ||
+    ((expected || table) &&
+      grades.capabilities &&
+      !isDeepStrictEqual(table, {
+        version: 1,
+        source: expected ? 'server' : 'installed',
+        revision: expected?.revision ?? null,
+        rows_digest: fingerprint(
+          expected?.rows || grades.capabilities.defaults
+        ),
+        contract_digest: grades.capabilities.contract_digest
+      })) ||
     AXES.some(
       (axis) =>
         typeof selection[axis] !== 'string' ||
@@ -285,13 +317,18 @@ function publicDecision(response, input) {
       reason,
       table_version,
       pool_revision,
+      controller_grade_table: table,
       assessment
     }
   };
 }
 
-/** @param {typeof invokeAssignment} [invoke] */
-export function createControllerAssignments(invoke = invokeAssignment) {
+/** @param {typeof invokeAssignment} [invoke]
+ * @param {typeof controllerGradeSnapshot} [readGrades] */
+export function createControllerAssignments(
+  invoke = invokeAssignment,
+  readGrades = controllerGradeSnapshot
+) {
   /** @type {Map<string,Promise<any>>} */
   const preparing = new Map();
 
@@ -306,7 +343,24 @@ export function createControllerAssignments(invoke = invokeAssignment) {
     if (!d?.controller || !isAutomatic(d.controller.axes) || !bead.bead_id) {
       return;
     }
-    const request = requestFor(workspace, bead, d, queue);
+    if (action === 'finalize') {
+      return finalizeController(() =>
+        prepareCurrent(workspace, bead, d, queue, action, batch)
+      );
+    }
+    return prepareCurrent(workspace, bead, d, queue, action, batch);
+  }
+
+  /** @param {string} workspace
+   * @param {any} bead
+   * @param {any} d
+   * @param {any} queue
+   * @param {string} action
+   * @param {string} [batch] */
+  async function prepareCurrent(workspace, bead, d, queue, action, batch) {
+    const finalize = action === 'finalize';
+    const grades = readGrades(finalize || !assignmentInstallation());
+    const request = requestFor(workspace, bead, d, queue, grades);
     const digest = fingerprint(request);
     const key = action + digest;
     const current = preparing.get(key);
@@ -327,29 +381,47 @@ export function createControllerAssignments(invoke = invokeAssignment) {
       } else {
         try {
           const response = await invoke(action, input);
-          result = publicDecision(response, input);
+          result = publicDecision(response, input, grades);
         } catch {
           try {
             const lookup = await invoke('lookup', input);
             result =
               lookup.status === 'ready' && action !== 'finalize'
-                ? publicDecision(lookup, input)
+                ? publicDecision(lookup, input, grades)
                 : publicDecision(
                     await invoke(action === 'finalize' ? 'finalize' : 'local', {
                       ...input,
                       identity_status: 'lost'
                     }),
-                    input
+                    input,
+                    grades
                   );
           } catch {
             result = defaultsOnly(input);
           }
         }
       }
-      const finalize = action === 'finalize';
+      const current_grades = readGrades();
+      if (
+        requestFor(workspace, bead, d, queue, current_grades)
+          .candidate_revision !== request.candidate_revision
+      ) {
+        if (finalize) {
+          throw Error('exec_settings_changed');
+        }
+        return;
+      }
+      const grade_table = {
+        revision: grades.revision,
+        error:
+          result.reason === 'selector_unavailable'
+            ? result.reason
+            : grades.error
+      };
       if (!finalize && result.status === 'pending') {
         return;
       }
+      const record = JSON.stringify({ ...result, grade_table });
       // A preview finishing after finalization may only replace what it read.
       // An immutable previous result cannot stand in for a refused finalize.
       const committed = journal(
@@ -361,7 +433,7 @@ export function createControllerAssignments(invoke = invokeAssignment) {
               'UPDATE controller SET result=?, frozen=? WHERE target=? AND revision=? AND digest=? AND frozen=0 AND (? OR result IS ?)'
             )
             .run(
-              JSON.stringify(result),
+              record,
               Number(finalize && result.status === 'ready'),
               row.target,
               row.revision,
@@ -373,9 +445,7 @@ export function createControllerAssignments(invoke = invokeAssignment) {
       if (
         finalize &&
         !committed &&
-        (!row.frozen ||
-          result.status !== 'ready' ||
-          row.result !== JSON.stringify(result))
+        (!row.frozen || result.status !== 'ready' || row.result !== record)
       ) {
         throw Error('exec_settings_changed');
       }
@@ -395,7 +465,7 @@ export function createControllerAssignments(invoke = invokeAssignment) {
     if (!d?.controller || !isAutomatic(d.controller.axes)) {
       return exec;
     }
-    const request = requestFor(workspace, bead, d, queue);
+    const request = requestFor(workspace, bead, d, queue, readGrades());
     let frozen = false;
     try {
       const row = journal(workspace, false, (db) =>

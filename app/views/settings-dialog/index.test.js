@@ -335,7 +335,7 @@ describe('createSettingsDialog tabs (UI-32oq §4.4)', () => {
       TARGET_TABS.map((tab) => tab.label),
       SERVER_TABS.map((tab) => tab.label)
     ]).toEqual([
-      ['실행', '계정', '저장소', '표시'],
+      ['실행', '배정 기준', '계정', '저장소', '표시'],
       ['활성 계정', '프리셋·모델', '세션', '운영']
     ]);
   });
@@ -2528,6 +2528,249 @@ describe('createSettingsDialog 실행 tab session defaults', () => {
 });
 
 describe('createSettingsDialog execution tab orchestration', () => {
+  const defaults = {
+    simple: { model: 'standard', effort: 'low' },
+    moderate: { model: 'standard', effort: 'medium' },
+    complex: { model: 'deep', effort: 'high' },
+    expert: { model: 'expert', effort: 'xhigh' }
+  };
+  const capabilities = {
+    version: 1,
+    contract_digest: 'c'.repeat(64),
+    defaults,
+    models: ['standard', 'deep', 'expert'],
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    runtimes: {
+      codex: {
+        tiers: { standard: 'terra', deep: 'sol', expert: 'astra' },
+        explicit_only: {},
+        effort: { min: 'low', max: 'xhigh' }
+      }
+    },
+    auto_runtimes: ['codex'],
+    risk_tier: 'expert',
+    diagnostic_minimum: 'high'
+  };
+  const queue = {
+    revision: 3,
+    assignment_version: 1,
+    runner_catalog: CATALOG,
+    execution_defaults: EXECUTION_DEFAULTS,
+    orchestration_model: 'sol',
+    orchestration_effort: 'high',
+    orchestration_speed: 'fast',
+    orchestration_runtime: 'codex',
+    quick_fix_orchestration_model: null,
+    quick_fix_orchestration_effort: null
+  };
+
+  test('U2 keeps explicit quick fix choices distinct from the inherited value without a defaults projection', async () => {
+    const { root, dialog } = mount({
+      queue: {
+        ...queue,
+        execution_defaults: null,
+        quick_fix_orchestration_effort: 'auto'
+      }
+    });
+
+    dialog.open('assignment');
+    await settle();
+
+    const summary = root.querySelector(
+      '[data-controller-summary]'
+    )?.textContent;
+    expect(summary).toContain('일반 · 난이도와 무관하게 Sol · high');
+    expect(summary).toContain('빠른 수정 · 모델 Sol 고정 · 강도 자동');
+    const choices = Array.from(
+      root.querySelectorAll(
+        'select[data-key="quick_fix_orchestration_effort"] option'
+      ),
+      (option) => option.textContent?.trim()
+    );
+    expect(choices[0]).toContain('high');
+    expect(choices).toContain('auto');
+    expect(choices).toContain('medium');
+  });
+
+  test.each(['general', 'quick_fix'])(
+    'U2 preserves an unsaved table when switching the %s profile to auto',
+    async (profile) => {
+      const snapshot = { version: 1, revision: 7, rows: null, capabilities };
+      const transport = vi.fn(async (type, payload) => {
+        if (type === 'controller-grade-table-get') {
+          return { snapshot };
+        }
+        if (type === 'controller-grade-table-set') {
+          return { snapshot: { ...snapshot, revision: 8, rows: payload.rows } };
+        }
+        return {
+          values: {},
+          warnings: [],
+          applied: true,
+          queue: { ...queue, ...payload.values, revision: 4 }
+        };
+      });
+      const { root, dialog } = mount({
+        queue,
+        transport,
+        connectedRoot: REPO_A
+      });
+      dialog.open();
+      await settle();
+      expect(root.querySelector('[data-key="orchestration_model"]')).toBeNull();
+      root
+        .querySelector('button[data-open-assignment]')
+        ?.dispatchEvent(new Event('click'));
+      await settle();
+      const model = /** @type {HTMLSelectElement} */ (
+        root.querySelector('[aria-label="단순 모델 수준"]')
+      );
+      model.value = 'deep';
+      model.dispatchEvent(new Event('change'));
+
+      root
+        .querySelector('[data-controller-auto="' + profile + '"]')
+        ?.dispatchEvent(new Event('click'));
+      await settle();
+
+      const prefix = profile === 'quick_fix' ? 'quick_fix_' : '';
+      expect(
+        payloadsOf(transport, 'worker-queue-set-orchestration-defaults')
+      ).toEqual([
+        {
+          assignment_version: 1,
+          expected_revision: 3,
+          values: {
+            [prefix + 'orchestration_model']: 'auto',
+            [prefix + 'orchestration_effort']: 'auto'
+          }
+        }
+      ]);
+      expect(payloadsOf(transport, 'controller-grade-table-set')).toEqual([]);
+      await openTab(root, 'execution');
+      await openTab(root, 'assignment');
+      root
+        .querySelector('[data-grade-save]')
+        ?.dispatchEvent(new Event('click'));
+      await settle();
+      expect(payloadsOf(transport, 'controller-grade-table-set')).toEqual([
+        {
+          version: 1,
+          expected_revision: 7,
+          contract_digest: capabilities.contract_digest,
+          rows: { ...defaults, simple: { model: 'deep', effort: 'low' } }
+        }
+      ]);
+    }
+  );
+
+  test.each(['conflict', 'timeout'])(
+    'U2 reads back a %s without overwriting the draft or repeating a write',
+    async (result) => {
+      const before = {
+        version: 1,
+        revision: 7,
+        rows: { ...defaults, simple: { model: 'deep', effort: 'medium' } },
+        capabilities
+      };
+      const after = {
+        ...before,
+        revision: 8,
+        rows:
+          result === 'timeout'
+            ? null
+            : { ...defaults, simple: { model: 'expert', effort: 'high' } }
+      };
+      let current = /** @type {any} */ (before);
+      const transport = vi.fn(async (type) => {
+        if (type === 'controller-grade-table-get') {
+          return { snapshot: current };
+        }
+        if (type === 'controller-grade-table-set') {
+          current = after;
+          throw Object.assign(Error(result), { code: result });
+        }
+        return { values: {}, warnings: [] };
+      });
+      const { root, dialog } = mount({ transport, queue });
+      dialog.open('assignment');
+      await settle();
+      root
+        .querySelector('[data-grade-reset]')
+        ?.dispatchEvent(new Event('click'));
+      expect(payloadsOf(transport, 'controller-grade-table-set')).toEqual([]);
+
+      root
+        .querySelector('[data-grade-save]')
+        ?.dispatchEvent(new Event('click'));
+      await settle();
+      await settle();
+
+      expect(payloadsOf(transport, 'controller-grade-table-set')).toEqual([
+        {
+          version: 1,
+          expected_revision: 7,
+          contract_digest: capabilities.contract_digest,
+          rows: null
+        }
+      ]);
+      expect(
+        root
+          .querySelector('[data-grade-state]')
+          ?.getAttribute('data-grade-state')
+      ).toBe(result === 'timeout' ? 'verified' : 'conflict');
+      if (result === 'conflict') {
+        expect(
+          root.querySelector('[data-grade-comparison]')?.textContent
+        ).toContain('최고난도');
+      }
+    }
+  );
+
+  test.each([false, true])(
+    'U2 opens current read-only criteria from execution (bulk=%s)',
+    async (bulk) => {
+      const snapshot = {
+        version: 1,
+        revision: 3,
+        rows: { ...defaults, simple: { model: 'expert', effort: 'high' } },
+        capabilities
+      };
+      const transport = vi.fn(async (type) =>
+        type === 'controller-grade-table-get'
+          ? { snapshot }
+          : { values: {}, warnings: [] }
+      );
+      const { root, dialog } = mount({
+        queue,
+        transport,
+        monitorRows: [monitorRow(REPO_B, 'repo-b', queue)],
+        connectedRoot: REPO_A
+      });
+      dialog.open('execution', {
+        scope: bulk ? 'monitor' : 'repo',
+        root_dir: REPO_A
+      });
+      await settle();
+
+      root
+        .querySelector('details.difficulty-entry summary')
+        ?.dispatchEvent(new MouseEvent('click'));
+
+      expect(
+        root.querySelector(
+          'details.difficulty-entry[open] [data-grade="simple"]'
+        )?.textContent
+      ).toContain('최고난도');
+      expect(root.querySelector('[data-grade-save]')).toBeNull();
+      if (bulk) {
+        expect(
+          root.querySelector('[data-bulk-key="orchestration_model"]')
+        ).not.toBeNull();
+      }
+    }
+  );
+
   test('offers auto separately from an inherited controller in both profiles', async () => {
     const { root, dialog } = mount({
       queue: {
@@ -2538,15 +2781,10 @@ describe('createSettingsDialog execution tab orchestration', () => {
         quick_fix_orchestration_model: null
       }
     });
-    dialog.open();
+    dialog.open('assignment');
     await settle();
 
     for (const prefix of ['', 'quick_fix_']) {
-      if (prefix) {
-        root
-          .querySelector('button[data-execution-subtab="quick_fix"]')
-          ?.dispatchEvent(new Event('click'));
-      }
       for (const field of ['runtime', 'model', 'effort']) {
         const options = Array.from(
           root.querySelectorAll(

@@ -144,8 +144,9 @@ function invokeTool(action, input) {
  *
  * @param {string} root
  * @param {any[]} [rows]
+ * @param {boolean} [all_profiles] - A global edit also affects issue-level auto pins.
  */
-export function prepareAssignments(root, rows) {
+export function prepareAssignments(root, rows, all_profiles = false) {
   const batch = randomUUID();
   async function prepare() {
     const { execPresetCoordinator: coordinator, queueStore } =
@@ -154,6 +155,7 @@ export function prepareAssignments(root, rows) {
     let issues = rows;
     if (!issues) {
       if (
+        !all_profiles &&
         !['', 'quick_fix_'].some((prefix) =>
           ['runtime', 'model', 'effort'].some(
             (axis) => queue[prefix + 'orchestration_' + axis] === 'auto'

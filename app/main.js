@@ -1464,6 +1464,7 @@ export function bootstrap(root_element, preview) {
       adr_unsub = null;
       worker_unsubs.clear();
       sub_generation.worker += 1;
+      void settings_dialog.refreshGrades();
       subscribeExecPresets();
       subscribeModelVisibility();
       subscribeAutoPool();
@@ -2157,6 +2158,9 @@ export function bootstrap(root_element, preview) {
                 id: AUTO_POOL_CLIENT_ID
               });
             }
+            if (type === 'controller-grade-table-set') {
+              return tracked_send('controller-grade-table-get', {});
+            }
             const channel = type.replace(/-set$/, '');
             return tracked_send(
               /** @type {MessageType} */ (`subscribe-${channel}`),
@@ -2221,6 +2225,7 @@ export function bootstrap(root_element, preview) {
         return Array.from(seen).sort();
       }
     });
+    client.on('controller-grade-table-snapshot', settings_dialog.receiveGrades);
     try {
       const btn_settings = /** @type {HTMLButtonElement|null} */ (
         document.getElementById('display-settings-btn')

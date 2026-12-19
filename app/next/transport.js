@@ -11,6 +11,7 @@ const READS = new Set([
   'get-workspace-accounts',
   'get-worker-system-prompt',
   'conversation-settings-get',
+  'controller-grade-table-get',
   'relay-defaults-get',
   'get-compare',
   'get-comments',

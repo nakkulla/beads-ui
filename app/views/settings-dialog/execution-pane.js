@@ -161,7 +161,7 @@ function presetApplyTitle(state) {
  *
  * @type {ReadonlyArray<string>}
  */
-export const PANE_SECTIONS = ['execution', 'account'];
+export const PANE_SECTIONS = ['execution', 'assignment', 'account'];
 
 /**
  * @param {unknown} value
@@ -198,6 +198,9 @@ function isRecord(value) {
  * `활성 계정` tab; without it the status line has no link.
  * @property {(tab: string) => void} [openQuickDetail]
  * @property {{get:()=>any}} [autoPoolStore]
+ * @property {()=>ReturnType<typeof import('./controller-grade-editor.js').createControllerGradeEditor>|null} [grades]
+ * @property {()=>string} [targetName]
+ * @property {()=>void} [onOpenAssignment]
  * @property {()=>boolean} [working]
  */
 
@@ -940,8 +943,10 @@ export function createExecutionPane(mount_element, binding) {
     queueSessionSave();
   }
 
-  /** Save the orchestration diff under the queue CAS. */
-  async function saveOrchestration() {
+  /** Save the orchestration diff under the queue CAS.
+   *
+   * @param {Record<string,string|null>} [changes] */
+  async function saveOrchestration(changes = { ...worker_draft }) {
     const queue = queueOf();
     if (!queue) {
       return;
@@ -961,9 +966,12 @@ export function createExecutionPane(mount_element, binding) {
     };
     const patch = buildOrchestrationPatch(baseline, {
       ...baseline,
-      ...worker_draft
+      ...changes
     });
     if (Object.keys(patch).length === 0) {
+      for (const key of Object.keys(changes)) {
+        delete worker_draft[key];
+      }
       return;
     }
     try {
@@ -982,7 +990,11 @@ export function createExecutionPane(mount_element, binding) {
         );
         return;
       }
-      worker_draft = {};
+      for (const key of Object.keys(changes)) {
+        if (worker_draft[key] === changes[key]) {
+          delete worker_draft[key];
+        }
+      }
     } catch (err) {
       notify(`Worker 설정 저장 실패: ${errorText(err)}`);
     }
@@ -2010,6 +2022,7 @@ export function createExecutionPane(mount_element, binding) {
     return html`
       ${assignmentCriteria({
         ...queueOf(),
+        grade_snapshot: binding.grades?.()?.snapshot(),
         auto_pool: binding.autoPoolStore?.get()
       })}
       <div class="settings-dialog__preset-bar" data-preset-bar=${profile}>
@@ -2456,6 +2469,108 @@ export function createExecutionPane(mount_element, binding) {
     </div>`;
   }
 
+  /** @param {'general'|'quick_fix'} profile */
+  function controllerSummary(profile) {
+    const queue = queueOf();
+    if (!queue || (profile === 'quick_fix' && !supportsQuickFixLane())) {
+      return '설정 미확인';
+    }
+    const rows = resolveExecutionSettings({
+      global: queue,
+      execution_defaults: executionProjection(),
+      runner_catalog: runnerCatalog(),
+      route: profile
+    });
+    const model = rows.orchestration_model.value;
+    const effort = rows.orchestration_effort.value;
+    if (!model) {
+      return '모델 미확인';
+    }
+    const name = model[0].toUpperCase() + model.slice(1);
+    if (model === 'auto') {
+      return effort === 'auto'
+        ? '난이도 기준 자동'
+        : '모델 자동 · 강도 ' + (effort ? effort + ' 고정' : '기본값');
+    }
+    if (effort === 'auto') {
+      return '모델 ' + name + ' 고정 · 강도 자동';
+    }
+    return '난이도와 무관하게 ' + name + ' · ' + (effort || 'CLI 기본');
+  }
+
+  /** @param {'general'|'quick_fix'} profile */
+  function controllerGroup(profile) {
+    const quick = profile === 'quick_fix';
+    const prefix = quick ? 'quick_fix_' : '';
+    const label = quick ? '빠른 수정' : '일반';
+    const automatic = () => {
+      const patch = {
+        [prefix + 'orchestration_model']: 'auto',
+        [prefix + 'orchestration_effort']: 'auto'
+      };
+      Object.assign(worker_draft, patch);
+      doRender();
+      void saveOrchestration(patch);
+    };
+    return html`<section
+      data-controller-profile=${profile}
+      aria-label=${label + ' 총괄'}
+    >
+      <div class="settings-dialog__controls">
+        <strong>${label}</strong>
+        ${supportsAssignment()
+          ? html`<button
+              type="button"
+              class="op-btn"
+              data-controller-auto=${profile}
+              aria-label=${label + ' 모델·강도 자동'}
+              ?disabled=${(quick && !supportsQuickFixLane()) ||
+              binding.working?.() === false}
+              @click=${automatic}
+            >
+              모델·강도 자동
+            </button>`
+          : ''}
+      </div>
+      ${quick
+        ? quickFixOrchestrationGroup(speedVisibility())
+        : orchestrationGroup(speedVisibility())}
+    </section>`;
+  }
+
+  function assignmentSection() {
+    return html`<div class="difficulty-stack">
+      <div class="ui-notice" data-controller-summary>
+        <strong
+          >${binding.targetName?.() || root_dir || '연결된 저장소'}</strong
+        >
+        <div>일반 · ${controllerSummary('general')}</div>
+        <div>빠른 수정 · ${controllerSummary('quick_fix')}</div>
+      </div>
+      ${supportsAssignment()
+        ? ''
+        : html`<div class="ui-notice ui-notice--warn">
+            자동 배정을 확인하지 못했습니다. 고정 설정은 계속 사용할 수
+            있습니다.
+          </div>`}
+      ${controllerGroup('general')} ${controllerGroup('quick_fix')}
+      ${binding.grades?.()?.template()}
+    </div>`;
+  }
+
+  function assignmentLink() {
+    return html`<div class="settings-dialog__controls">
+      <button
+        type="button"
+        class="op-btn op-btn--ghost"
+        data-open-assignment
+        @click=${binding.onOpenAssignment}
+      >
+        총괄 모델·강도 · 배정 기준 ›
+      </button>
+    </div>`;
+  }
+
   /**
    * The execution sub tab selector and the selected repository form.
    *
@@ -2483,8 +2598,11 @@ export function createExecutionPane(mount_element, binding) {
                 >
               </div>
               ${presetStripTemplate('general')}
-              ${orchestrationGroup(visibility)} ${implGroup(visibility)}
-              ${reviewGatesGroup(visibility)} ${systemPromptSection()}
+              ${supportsAssignment() && binding.onOpenAssignment
+                ? assignmentLink()
+                : orchestrationGroup(visibility)}
+              ${implGroup(visibility)} ${reviewGatesGroup(visibility)}
+              ${systemPromptSection()}
             </section>
           `
         : execution_subtab === 'quick_fix'
@@ -2500,7 +2618,9 @@ export function createExecutionPane(mount_element, binding) {
                     ${QUICK_FIX_UNSUPPORTED}
                   </p>`}
               ${presetStripTemplate('quick_fix')}
-              ${quickFixOrchestrationGroup(visibility)}
+              ${supportsAssignment() && binding.onOpenAssignment
+                ? assignmentLink()
+                : quickFixOrchestrationGroup(visibility)}
               ${quickFixImplGroup(visibility)} ${reviewGatesGroup(visibility)}
             </section>`
           : html`<section
@@ -2691,7 +2811,11 @@ export function createExecutionPane(mount_element, binding) {
           ${status}
         </div>`
       : ''}
-    ${account ? accountSection() : executionSection()}`;
+    ${account
+      ? accountSection()
+      : active_section === 'assignment'
+        ? assignmentSection()
+        : executionSection()}`;
   }
 
   function doRender() {

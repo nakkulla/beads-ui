@@ -15,6 +15,7 @@ import {
   vi
 } from 'vitest';
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
+import { gradeEdit, gradeRequest } from '../../test/controller-grade.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
 import { publishComparison } from '../../test/shared-comparison.js';
@@ -22,6 +23,7 @@ import { sharedFixture } from '../../test/shared-group.js';
 import { createDepartureStore } from '../active-login-return-store.js';
 import * as bdModule from '../bd.js';
 import { createCodexActiveReturn } from '../codex-active-return.js';
+import { controllerGradeSnapshot } from '../controller-grade-table.js';
 import * as conversationSettings from '../conversation-settings.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import {
@@ -25507,7 +25509,11 @@ describe('scheduler resume (spec §1)', () => {
     ['auto', 'sonnet', 'auto', 'approved', 'sonnet', 'medium', 1],
     ['claude', 'sonnet', 'high', 'approved', 'sonnet', 'high', 0],
     ['claude', 'auto', 'auto', 'timeout', 'sonnet', 'medium', 1],
-    ['claude', 'auto', 'auto', 'unverified', 'sonnet', 'medium', 1]
+    ['claude', 'auto', 'auto', 'unverified', 'sonnet', 'medium', 1],
+    ['claude', 'auto', 'auto', 'grade_simple', 'opus', 'high', 2],
+    ['claude', 'auto', 'auto', 'grade_moderate', 'opus', 'high', 2],
+    ['claude', 'auto', 'auto', 'grade_complex', 'sonnet', 'low', 2],
+    ['claude', 'auto', 'auto', 'grade_expert', 'sonnet', 'low', 2]
   ])(
     'C1: freezes %s / %s / %s (%s) from the installed selector through launch and resume',
     async (
@@ -25520,6 +25526,7 @@ describe('scheduler resume (spec §1)', () => {
       count
     ) => {
       const store = makeQueueStore();
+      const grade = String(scenario).split('grade_')[1];
       const tool = path.join(
         os.homedir(),
         '.codex/skills/workflow/scripts/assignment-selector.py'
@@ -25531,7 +25538,12 @@ describe('scheduler resume (spec §1)', () => {
         JSON.parse(
           execFileSync(
             'python3',
-            ['test/assignment-selector.py', tool, action, String(scenario)],
+            [
+              'test/assignment-selector.py',
+              tool,
+              action,
+              grade ? 'installed' : String(scenario)
+            ],
             {
               input: JSON.stringify(input),
               encoding: 'utf8',
@@ -25545,11 +25557,21 @@ describe('scheduler resume (spec §1)', () => {
             }
           )
         );
-      const coordinator = createExecPresetCoordinator({
-        queueStore: store,
-        presetStore: createExecPresetStore(),
-        invokeAssignment: invoke
-      });
+      // Calibration is part of the selector fingerprint. Only the synthetic
+      // approval cases need their matching synthetic capabilities.
+      const capabilities = grade
+        ? null
+        : await invoke('capabilities', { role: 'controller' });
+      const restartCoordinator = () =>
+        createExecPresetCoordinator({
+          queueStore: store,
+          presetStore: createExecPresetStore(),
+          readControllerGrades: capabilities
+            ? () => ({ ...controllerGradeSnapshot(), capabilities })
+            : undefined,
+          invokeAssignment: invoke
+        });
+      let coordinator = restartCoordinator();
       seedExecDefaults(store, {
         orchestration_runtime: runtime,
         orchestration_model: model,
@@ -25557,11 +25579,54 @@ describe('scheduler resume (spec §1)', () => {
       });
       const difficulty_input = {
         status: 'rated',
-        grade: 'moderate',
+        grade: grade || 'moderate',
         mode: 'inherit',
         revision: 'rev1'
       };
       const bead = { bead_id: 'B1', route: 'spec_backed', difficulty_input };
+      if (grade) {
+        const other = path.join(tmp_state, 'second');
+        const settings = (/** @type {string} */ value) =>
+          store.setOrchestrationDefaults(other, {
+            expected_revision: store.snapshot(other).revision,
+            values: {
+              orchestration_runtime: 'claude',
+              orchestration_model: value,
+              orchestration_effort: value === 'auto' ? 'auto' : 'medium'
+            }
+          });
+        const planned = (/** @type {string} */ root) =>
+          /** @type {any} */ (coordinator.resolveForDispatch(root, bead)).exec
+            .difficulty.controller;
+        settings('opus');
+        await coordinator.prepareController(WS, bead, 'select');
+        const initial = (await gradeRequest()).payload.snapshot;
+        const rows = {
+          ...initial.capabilities.defaults,
+          [grade]: {
+            model: expected_model === 'opus' ? 'deep' : 'standard',
+            effort: expected_effort
+          }
+        };
+
+        const saved = await gradeRequest(gradeEdit(initial, rows));
+        coordinator = restartCoordinator();
+
+        expect(saved.ok).toBe(true);
+        expect(planned(WS).status).toBe('pending');
+        expect(planned(other).selection).toMatchObject({
+          model: 'opus',
+          effort: 'medium'
+        });
+        settings('auto');
+        await coordinator.prepareController(other, bead, 'finalize');
+        expect(planned(other).selection).toMatchObject({
+          model: expected_model,
+          effort: expected_effort,
+          controller_grade_table: { source: 'server', revision: 1 },
+          assessment: { model: { basis: { source: 'grade', grade } } }
+        });
+      }
       const env = setup({
         store,
         execPresetCoordinator: coordinator,
@@ -25593,6 +25658,14 @@ describe('scheduler resume (spec §1)', () => {
         Object.values(store.snapshot(WS).attempts)[0]
       );
       expect(first.difficulty.controller).toEqual(card.controller);
+      if (grade) {
+        expect(card.controller.selection.controller_grade_table).toMatchObject({
+          source: 'server',
+          revision: 1
+        });
+        const changed = (await gradeRequest()).payload.snapshot;
+        expect((await gradeRequest(gradeEdit(changed, null))).ok).toBe(true);
+      }
       if (scenario === 'approved' && model === 'auto') {
         expect(card.controller.selection.assessment).toMatchObject({
           model: { source: 'jev' },
