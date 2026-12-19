@@ -61,7 +61,7 @@ const write = vi.fn();
 const readSettings = vi.fn();
 const readSnapshot = vi.fn();
 const showIssue = vi.fn();
-let registered = true;
+const listWorkspaces = vi.fn();
 vi.mock('node:child_process', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
   execFile: (
@@ -90,8 +90,8 @@ vi.mock('../workspace-snapshot-runtime.js', async (importOriginal) => ({
 }));
 vi.mock('../registry-watcher.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
-  getAvailableWorkspaces: () =>
-    registered ? [{ path: root_dir }, { path: join(root_dir, 'other') }] : []
+  getAvailableWorkspaces: (/** @type {any} */ options) =>
+    listWorkspaces(options)
 }));
 vi.mock('../worker/shared-spec.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
@@ -159,7 +159,9 @@ beforeEach(() => {
     ok: true,
     snapshot: { all: normalizeIssueList([structuredClone(issue)]) }
   }));
-  registered = true;
+  listWorkspaces
+    .mockReset()
+    .mockReturnValue([{ path: root_dir }, { path: join(root_dir, 'other') }]);
   showIssue.mockReset().mockImplementation(() => issue);
   sendToProvider
     .mockReset()
@@ -173,7 +175,7 @@ afterEach(() => {
   removeTempDir(root_dir);
 });
 /** @param {any} payload */
-async function request(payload = {}) {
+async function response(payload) {
   /** @type {any} */
   let reply;
   const ws = /** @type {any} */ ({
@@ -186,8 +188,13 @@ async function request(payload = {}) {
   await handleDifficulty(ws, {
     id: 'job',
     type: payload.action ? 'difficulty-action' : 'difficulty-preview',
-    payload: { ...payload, root_dir }
+    payload: 'stage' in payload ? payload : { root_dir, ...payload }
   });
+  return reply;
+}
+/** @param {any} payload */
+async function request(payload = {}) {
+  const reply = await response(payload);
   expect(reply.ok).toBe(true);
   return reply.payload;
 }
@@ -526,6 +533,101 @@ test('skips hidden roots before monitor preview reads while keeping the current 
   ]);
   expect(sendToProvider).not.toHaveBeenCalled();
 });
+const ROOTS = { all: true, stage: 'roots' };
+const GROUP = { all: true, stage: 'group' };
+
+test('lists distinct visible monitor roots in registry order without reading issues or settings', async () => {
+  const first = join(root_dir, 'z');
+  const second = join(root_dir, 'a');
+  listWorkspaces.mockReturnValue([
+    { path: first },
+    { path: root_dir },
+    { path: second },
+    { path: first + '/' }
+  ]);
+  sharedVisibleWorkspacesStore().setVisibility(root_dir, false);
+
+  const preview = await request(ROOTS);
+
+  expect(preview).toEqual({ roots: [first, second] });
+  expect(readSettings).not.toHaveBeenCalled();
+  expect(readSnapshot).not.toHaveBeenCalled();
+  expect(resolveMember).not.toHaveBeenCalled();
+  expect(sendToProvider).not.toHaveBeenCalled();
+});
+
+test('distinguishes an unreadable registry from a successful empty root list', async () => {
+  listWorkspaces
+    .mockImplementationOnce(({ strict }) => {
+      if (strict) {
+        throw Error('unavailable');
+      }
+      return [];
+    })
+    .mockReturnValue([]);
+
+  const failure = await response(ROOTS);
+  const empty = await request(ROOTS);
+
+  expect(failure.ok).toBe(false);
+  expect(empty).toEqual({ roots: [] });
+});
+
+test('rejects invalid monitor stages before any workspace read', async () => {
+  const invalid = [
+    { stage: 'roots' },
+    { ...ROOTS, stage: 'other' },
+    { ...ROOTS, id: issue.id },
+    { ...ROOTS, root_dir },
+    { ...GROUP, root_dir, all: false },
+    { ...GROUP, root_dir, policy: false },
+    GROUP,
+    { ...GROUP, root_dir: 'relative' }
+  ];
+
+  const replies = await Promise.all(invalid.map(response));
+
+  expect(replies.every((reply) => !reply.ok)).toBe(true);
+  expect(readSettings).not.toHaveBeenCalled();
+  expect(readSnapshot).not.toHaveBeenCalled();
+});
+
+test.each(['hide', 'unregister'])(
+  'withholds rows when access changes during a group read (%s)',
+  async (change) => {
+    readSnapshot.mockImplementationOnce(async () => {
+      if (change === 'hide') {
+        sharedVisibleWorkspacesStore().setVisibility(root_dir, false);
+      } else {
+        listWorkspaces.mockReturnValue([]);
+      }
+      return { ok: true, snapshot: { all: [issue] } };
+    });
+
+    const first = await request({ ...GROUP, root_dir });
+    const again = await request({ ...GROUP, root_dir });
+
+    expect(first).toEqual({ groups: [{ root_dir, error: 'denied' }] });
+    expect(again).toEqual(first);
+    expect(readSettings.mock.calls).toEqual([[root_dir]]);
+    expect(readSnapshot.mock.calls).toEqual([[root_dir]]);
+    expect(sendToProvider).not.toHaveBeenCalled();
+  }
+);
+
+test('refuses a stale snapshot for the requested group alone', async () => {
+  readSnapshot.mockResolvedValue({
+    ok: true,
+    stale: true,
+    snapshot: { all: [issue] }
+  });
+
+  const preview = await request({ ...GROUP, root_dir });
+
+  expect(preview).toEqual({ groups: [{ root_dir, error: 'read_error' }] });
+  expect(resolveMember).not.toHaveBeenCalled();
+});
+
 test('resolves pending revisions once while skipping final and manual ratings and keeping seven unsaved results eligible', async () => {
   const unrated = Array.from({ length: 7 }, (_, index) => ({
     ...issue,
@@ -591,6 +693,17 @@ test('resolves pending revisions once while skipping final and manual ratings an
     { id: 'R-2', difficulty: { status: 'pending' }, editable: true },
     { id: 'R-3', difficulty: { status: 'stale' }, fields: null }
   ]);
+  const monitor = await request({ all: true });
+  const { roots } = await request(ROOTS);
+  resolveMember.mockClear();
+  const staged = await Promise.all(
+    roots.map((/** @type {string} */ root_dir) =>
+      request({ ...GROUP, root_dir })
+    )
+  );
+
+  expect(staged.flatMap(({ groups }) => groups)).toEqual(monitor.groups);
+  expect(resolveMember).toHaveBeenCalledTimes(2 * roots.length);
   expect(sendToProvider).not.toHaveBeenCalled();
   for (const { id, version } of rows) {
     await submit({ id, version });
@@ -655,7 +768,7 @@ test.each([
   } else if (field === 'status') {
     issue.status = 'closed';
   } else {
-    registered = false;
+    listWorkspaces.mockReturnValue([]);
   }
 
   const result = await submit(row);

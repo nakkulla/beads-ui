@@ -1,5 +1,5 @@
 import { render } from 'lit-html';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { reviewFixture } from '../../../test/review-selection-fixture.js';
 import { bindControls } from '../../next/controls.js';
 import { previewSend } from '../../next/transport.js';
@@ -196,6 +196,291 @@ function dialogFixture(context, scope) {
   });
   return storage;
 }
+
+/** @param {import('vitest').TestContext} context */
+function monitorClock(context) {
+  vi.useFakeTimers();
+  context.onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  return dialogFixture(context, { all: true });
+}
+
+/** @param {string} root_dir
+ * @param {any[]} [rows] */
+function groupFor(root_dir, rows = [NEW]) {
+  return {
+    groups: [{ root_dir, rows: rows.map((row) => ({ ...row, root_dir })) }]
+  };
+}
+
+function currentDialog() {
+  return /** @type {HTMLDialogElement} */ (
+    document.querySelector('.difficulty-dialog')
+  );
+}
+
+test('shows the first monitor group in place while four reads proceed and confirms only the final filtered pairs', async (context) => {
+  monitorClock(context);
+  const roots = ['/slow', '/first', '/broken', '/skip', '/empty'];
+  /** @type {any[]} */
+  const actions = [];
+  /** @type {any[]} */
+  const reads = [];
+  let active = 0;
+  let peak = 0;
+  openDifficulty(
+    async (/** @type {string} */ type, /** @type {any} */ input) => {
+      if (type === 'difficulty-action') {
+        actions.push(input);
+        return { status: 'pending' };
+      }
+      reads.push(input);
+      if (input.stage !== 'group') {
+        return { roots };
+      }
+      const root = input.root_dir;
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) =>
+        setTimeout(
+          resolve,
+          root === '/first' ? 1000 : root === '/slow' ? 8000 : 2000
+        )
+      );
+      active--;
+      if (root === '/broken') {
+        throw Error('closed');
+      }
+      return groupFor(
+        root,
+        root === '/empty'
+          ? []
+          : root === '/first'
+            ? [NEW, NEW, PENDING]
+            : [PENDING]
+      );
+    },
+    { all: true },
+    {
+      visible: new Set(['/first\u0000A-1', '/slow\u0000A-2', '/skip\u0000A-2'])
+    }
+  );
+
+  await vi.advanceTimersByTimeAsync(1000);
+  const dialog = currentDialog();
+  const details = /** @type {HTMLDetailsElement} */ (
+    dialog.querySelector('details')
+  );
+
+  expect(reads).toEqual([
+    { all: true, stage: 'roots' },
+    ...roots.map((root_dir) => ({ all: true, stage: 'group', root_dir }))
+  ]);
+  expect(peak).toBe(4);
+  expect(dialog.textContent).toContain('1/5');
+  expect(dialog.textContent).toContain('잠정');
+  expect(details.textContent).toContain(NEW.id);
+  details.open = true;
+  expect(dialog.querySelector('input')?.disabled).toBe(true);
+  expect(buttonFor('선택한 이슈').disabled).toBe(true);
+  const early = buttonFor('2건 판정');
+  expect(early.disabled).toBe(true);
+  early.click();
+  early.dispatchEvent(new Event('click'));
+  await vi.advanceTimersByTimeAsync(6999);
+  expect(actions).toEqual([]);
+  expect(dialog.textContent).toContain('4/5');
+  expect(dialog.textContent).toMatch(/empty\s*·\s*미리보기 0건/u);
+  expect(buttonFor('3건 판정').disabled).toBe(true);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(dialog.textContent).toContain('5/5');
+  expect(buttonFor('4건 판정').disabled).toBe(false);
+  expect(dialog.textContent).toMatch(/broken.*조회 실패.*제외/su);
+  expect(dialog.querySelector('details')).toBe(details);
+  expect(details.open).toBe(true);
+  const skip = Array.from(dialog.querySelectorAll('input')).find((input) =>
+    input.parentElement?.textContent?.includes('skip')
+  );
+  skip?.click();
+  buttonFor('현재 필터 결과').click();
+  buttonFor('2건 판정').click();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(actions).toMatchObject([
+    {
+      action: 'submit',
+      confirmed: true,
+      bulk: 'monitor',
+      root_dir: '/first',
+      id: NEW.id
+    },
+    {
+      action: 'submit',
+      confirmed: true,
+      bulk: 'monitor',
+      root_dir: '/slow',
+      id: PENDING.id
+    }
+  ]);
+});
+
+test('finishes disconnected and timed out read-only groups separately without repeating or adopting late success', async (context) => {
+  monitorClock(context);
+  const reads = vi.fn(
+    async (/** @type {string} */ type, /** @type {any} */ payload) => {
+      if (payload.stage === 'roots') {
+        return { roots: ['/lost', '/late'] };
+      }
+      if (payload.root_dir === '/lost') {
+        throw Error('closed');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 31000));
+      return groupFor('/late');
+    }
+  );
+
+  openDifficulty(previewSend(reads), { all: true });
+  await vi.advanceTimersByTimeAsync(29999);
+  const dialog = currentDialog();
+
+  expect(dialog.textContent).toContain('1/2');
+  expect(dialog.textContent).toContain('조회 실패');
+  await vi.advanceTimersByTimeAsync(1);
+  expect(dialog.textContent).toContain('2/2');
+  expect(dialog.textContent).toContain('결과 미확인');
+  expect(dialog.textContent).not.toContain('미리보기 0건');
+  await vi.advanceTimersByTimeAsync(31000);
+  expect(dialog.textContent).not.toContain(NEW.id);
+  expect(buttonFor('0건 판정').disabled).toBe(true);
+  expect(reads).toHaveBeenCalledTimes(3);
+});
+
+test('expires a root read and ignores its later response until a new listing is requested', async (context) => {
+  monitorClock(context);
+  const reads = vi.fn(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 31000));
+    return { roots: ['/late'] };
+  });
+
+  openDifficulty(reads, { all: true });
+  await vi.advanceTimersByTimeAsync(30000);
+
+  expect(currentDialog().textContent).toContain('결과 미확인');
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(buttonFor('0건 판정').disabled).toBe(true);
+});
+
+test.for(['close', 'reload'])(
+  'abandons queued groups and restores only the active listing after %s',
+  async (operation, context) => {
+    const storage = monitorClock(context);
+    const target = {
+      id: NEW.id,
+      root_dir: '/new',
+      version: NEW.version,
+      request_id: 'previous',
+      bulk: 'monitor'
+    };
+    localStorage.setItem(
+      storage,
+      JSON.stringify({ request_id: 'previous', targets: [target] })
+    );
+    /** @type {any[]} */
+    const actions = [];
+    /** @type {string[]} */
+    const reads = [];
+    let first = true;
+    openDifficulty(
+      async (/** @type {string} */ type, /** @type {any} */ input) => {
+        if (type === 'difficulty-action') {
+          actions.push(input);
+          return [];
+        }
+        if (input.stage !== 'group') {
+          return {
+            roots: first ? ['/a', '/b', '/c', '/d', '/queued'] : ['/new']
+          };
+        }
+        reads.push(input.root_dir);
+        if (first) {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        return groupFor(input.root_dir);
+      },
+      { all: true }
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    first = false;
+
+    if (operation === 'close') {
+      currentDialog().dispatchEvent(new Event('close'));
+    } else {
+      buttonFor('목록 다시 조회').click();
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(reads).toEqual([
+      '/a',
+      '/b',
+      '/c',
+      '/d',
+      ...(operation === 'reload' ? ['/new'] : [])
+    ]);
+    expect(actions).toEqual(
+      operation === 'reload' ? [{ ...target, action: 'lookup' }] : []
+    );
+    if (operation === 'reload') {
+      expect(buttonFor('새 비교').disabled).toBe(true);
+      expect(currentDialog().textContent).toContain('결과 미확인');
+    }
+  }
+);
+
+test('excludes duplicate group replies and foreign rows without adding them to another workspace', async (context) => {
+  dialogFixture(context, { all: true });
+  const valid = groupFor('/ok').groups[0];
+  openDifficulty(
+    async (/** @type {string} */ type, /** @type {any} */ input) => {
+      if (input.stage === 'roots') {
+        return { roots: ['/ok', '/foreign', '/duplicate', '/wrong'] };
+      }
+      if (input.root_dir === '/duplicate') {
+        const group = groupFor('/duplicate').groups[0];
+        return { groups: [group, group] };
+      }
+      if (input.root_dir === '/foreign') {
+        return { groups: [{ root_dir: '/foreign', rows: [NEW] }] };
+      }
+      return { groups: [valid] };
+    },
+    { all: true }
+  );
+
+  await flush();
+
+  expect(currentDialog().querySelectorAll('details')).toHaveLength(1);
+  for (const root of ['/foreign', '/duplicate', '/wrong']) {
+    expect(currentDialog().textContent).toContain(root);
+  }
+  expect(buttonFor('1건 판정').disabled).toBe(false);
+});
+
+test.for([
+  [{ status: 'unsupported' }, '미지원'],
+  [{ roots: ['relative'] }, '응답'],
+  [[], '조회 실패']
+])(
+  'blocks confirmation on an unavailable monitor listing (%j)',
+  async ([reply, message], context) => {
+    dialogFixture(context, { all: true });
+
+    openDifficulty(async () => reply, { all: true });
+    await flush();
+
+    expect(currentDialog().textContent).toContain(message);
+    expect(buttonFor('0건 판정').disabled).toBe(true);
+  }
+);
 
 test('shows pending costs, exclusion reasons and final fields and removes excluded monitor repositories from the count', async (context) => {
   const scope = { all: true };
@@ -495,7 +780,7 @@ test('opens the empty waiting lane selection without sending and keeps a read-on
           root_dir: 'one',
           rows: [
             {
-              ...ITEM,
+              ...NEW,
               editable: true,
               difficulty: { status: 'unrated' },
               fields: { summary: 'title', verification: 'tests', risks: 'low' }

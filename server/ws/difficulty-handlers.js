@@ -297,28 +297,55 @@ function project(issue, state, identity = inputRevision(issue), bulk) {
   };
 }
 
+/** @param {boolean} visible_only */
+function previewRoots(visible_only) {
+  const hidden = new Set(
+    visible_only ? sharedVisibleWorkspacesStore().listHidden() : []
+  );
+  const roots = getAvailableWorkspaces({ strict: true })
+    .map((entry) => path.resolve(entry.path))
+    .filter((root) => !hidden.has(root));
+  return [...new Set(roots)];
+}
+
 /** @param {WebSocket} ws
  * @param {any} payload
  */
 async function preview(ws, payload) {
+  const { stage, root_dir } = payload;
+  if (stage !== undefined) {
+    if (
+      payload.all !== true ||
+      'id' in payload ||
+      'policy' in payload ||
+      !['roots', 'group'].includes(stage) ||
+      (stage === 'roots'
+        ? 'root_dir' in payload
+        : typeof root_dir !== 'string' || !path.isAbsolute(root_dir))
+    ) {
+      throw Error('invalid_stage');
+    }
+  }
   const bulk = payload.id
     ? undefined
     : payload.all === true
       ? 'monitor'
       : 'worker';
-  const hidden = new Set(
-    bulk === 'monitor' && !payload.policy
-      ? sharedVisibleWorkspacesStore().listHidden()
-      : []
-  );
-  const roots =
+  let roots =
     payload.all === true
-      ? getAvailableWorkspaces({ strict: true })
-          .map((entry) => path.resolve(entry.path))
-          .filter((root) => !hidden.has(root))
+      ? previewRoots(bulk === 'monitor' && !payload.policy)
       : [targetWorkspaceOf(ws, payload)];
+  if (stage === 'roots') {
+    return { roots };
+  }
+  if (stage === 'group') {
+    if (!roots.includes(root_dir)) {
+      return { groups: [{ root_dir, error: 'denied' }] };
+    }
+    roots = [root_dir];
+  }
   const groups = await Promise.all(
-    [...new Set(roots)].map(async (root_dir) => {
+    roots.map(async (root_dir) => {
       if (!root_dir || targetWorkspaceOf(ws, { root_dir }) !== root_dir) {
         return { root_dir, error: 'denied' };
       }
@@ -382,6 +409,9 @@ async function preview(ws, payload) {
       }
     })
   );
+  if (stage === 'group' && !previewRoots(true).includes(root_dir)) {
+    return { groups: [{ root_dir, error: 'denied' }] };
+  }
   return { groups };
 }
 

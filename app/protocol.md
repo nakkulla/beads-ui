@@ -57,6 +57,28 @@ Resume consumes the recorded decision. Tracking identities stay private.
   old requests or contacts the provider. An explicit `id` loads individual
   details including previous ratings. `policy: true` reads settings and choices
   only. Individual and policy reads keep their registered scope.
+- Monitor may request a bulk preview in two stages. `{all:true, stage:"roots"}`
+  returns `{roots:string[]}` in registry order, with each visible absolute path
+  once. It skips settings, snapshots and revision checks. A registry read error
+  fails the request. An empty registry returns `{roots:[]}`. For each path,
+  `{all:true, stage:"group", root_dir}` returns `{groups:[group]}` using the
+  same snapshot and revision checks as the full preview. The server checks
+  registration and visibility before reading and again before replying. Loss of
+  access returns `{root_dir, error:"denied"}` without rows. A stale or
+  unavailable snapshot returns `error:"read_error"`. Unknown stages, missing
+  `all:true`, either `id` or `policy`, a path on `roots`, or a missing or
+  relative path on `group` yield `bad_request`. Requests without a stage retain
+  their existing behavior, including the single Worker request.
+- The dialog uses an older server's `groups` reply to `roots` once, without
+  further group reads. Otherwise it reads up to four groups concurrently,
+  appending them in arrival order. Each staged read has a 30-second deadline. A
+  timeout leaves its result unknown. A disconnect fails the read. The dialog
+  never retries automatically and ignores late, closed and superseded replies.
+  Reload starts at `roots`. Each group must match its requested path, including
+  every row. Invalid or unsupported listings block submission. Failed groups are
+  named as exclusions. Selection and explicit confirmation open only after every
+  path has settled and only sendable targets from successful groups can be
+  submitted.
 - Sendable rows preview the exact three `fields`. The server combines the title,
   requested work from the description and verified work and deliverable
   classifications into `summary` (1200 Unicode characters). `verification` and
