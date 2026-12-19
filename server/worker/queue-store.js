@@ -17,7 +17,7 @@
  * queue writes. The shared server restores it after workspace recovery.
  *
  * @import { PlacementStrategy } from '../placement/wire.js'
- * @import { RequestEvidence, RequestOrigin } from './request-origin.js'
+ * @import { RequestEvidence, RequestOrigin, RequestedStep } from './request-origin.js'
  * @typedef {Object} SessionHandoff
  * @property {string} provider
  * @property {string} session_id
@@ -8137,6 +8137,22 @@ function retireDeliveredRetries(queue, attempts) {
 }
 
 /**
+ * @param {Queue} queue
+ * @param {string} bead_id
+ * @param {RequestEvidence|undefined} evidence
+ * @param {number} added_at
+ */
+function recordRequestOrigin(queue, bead_id, evidence, added_at) {
+  if (!evidence || queue.request_origins[bead_id]) {
+    return;
+  }
+  const origin = normalizeRequestOrigin({ ...evidence, at: added_at });
+  if (origin) {
+    queue.request_origins[bead_id] = origin;
+  }
+}
+
+/**
  * Check membership after the entire mutation. Cross-lane moves temporarily
  * remove the bead from all lanes.
  *
@@ -12970,15 +12986,7 @@ export function createQueueStore(options = {}) {
         if (input.authoring) {
           next.authoring_placements[bead_id] = input.authoring;
         }
-        if (input.request_origin && !next.request_origins[bead_id]) {
-          const origin = normalizeRequestOrigin({
-            ...input.request_origin,
-            at: added_at
-          });
-          if (origin) {
-            next.request_origins[bead_id] = origin;
-          }
-        }
+        recordRequestOrigin(next, bead_id, input.request_origin, added_at);
         return true;
       });
     },
@@ -13565,7 +13573,7 @@ export function createQueueStore(options = {}) {
      * (the {@link rebindLineageLane} invariant: seat and occupancy agree).
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, shared_placement_id?:string }} input
+     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, requested_step?: RequestedStep, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, shared_placement_id?:string }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     placeBundle(workspace, input) {
@@ -13753,8 +13761,17 @@ export function createQueueStore(options = {}) {
               : {})
           });
           rebindLineageLane(next, step.bead_id, parallel ? null : lane_id);
-          if (input.authoring && !already_waiting.has(step.bead_id)) {
-            next.authoring_placements[step.bead_id] = input.authoring;
+          if (!already_waiting.has(step.bead_id)) {
+            if (input.authoring) {
+              next.authoring_placements[step.bead_id] = input.authoring;
+            } else if (input.requested_step?.bead_id === step.bead_id) {
+              recordRequestOrigin(
+                next,
+                step.bead_id,
+                input.requested_step.request_origin,
+                added_at
+              );
+            }
           }
         }
         applyLaneBlocksOrder(next, lane, input.blocks_edges);

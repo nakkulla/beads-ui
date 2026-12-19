@@ -1,0 +1,105 @@
+{
+  "placed_at": 1800000000000,
+  "completed_at": 1800000060000,
+  "single": {
+    "request": {
+      "endpoint": "/place",
+      "body": {
+        "root_dir": "/workspace/example",
+        "expected_revision": 0,
+        "auto_position": true,
+        "bead_id": "UI-a",
+        "request_ref": "hermes:example:42:7"
+      }
+    },
+    "events": [
+      {
+        "version": 1,
+        "seq": 1,
+        "source_event_id": "completed:UI-a:1800000060000",
+        "workspace": "example-863c29bb9a6e",
+        "bead_id": "UI-a",
+        "operation": null,
+        "attempt_id": null,
+        "parent_attempt_id": null,
+        "at": 1800000060000,
+        "kind": "completed",
+        "state": "completed",
+        "reason": null,
+        "summary": "완료",
+        "human_action": null,
+        "remaining": null,
+        "request_origin": {
+          "source": "hermes_directive",
+          "at": 1800000000000,
+          "ref": "hermes:example:42:7"
+        },
+        "final_notice": true,
+        "refs": {}
+      }
+    ]
+  },
+  "bundle": {
+    "request": {
+      "endpoint": "/place-bundle",
+      "body": {
+        "root_dir": "/workspace/example",
+        "expected_revision": 0,
+        "lane": "s1",
+        "binds": [],
+        "steps": [
+          { "bead_id": "UI-b", "index": 0 },
+          { "bead_id": "UI-a", "index": 1 }
+        ],
+        "request_bead_id": "UI-a",
+        "request_ref": "hermes:example:42:7"
+      }
+    },
+    "events": [
+      {
+        "version": 1,
+        "seq": 1,
+        "source_event_id": "completed:UI-b:1800000060000",
+        "workspace": "example-863c29bb9a6e",
+        "bead_id": "UI-b",
+        "operation": null,
+        "attempt_id": null,
+        "parent_attempt_id": null,
+        "at": 1800000060000,
+        "kind": "completed",
+        "state": "completed",
+        "reason": null,
+        "summary": "완료",
+        "human_action": null,
+        "remaining": null,
+        "request_origin": null,
+        "final_notice": false,
+        "refs": {}
+      },
+      {
+        "version": 1,
+        "seq": 2,
+        "source_event_id": "completed:UI-a:1800000060000",
+        "workspace": "example-863c29bb9a6e",
+        "bead_id": "UI-a",
+        "operation": null,
+        "attempt_id": null,
+        "parent_attempt_id": null,
+        "at": 1800000060000,
+        "kind": "completed",
+        "state": "completed",
+        "reason": null,
+        "summary": "완료",
+        "human_action": null,
+        "remaining": null,
+        "request_origin": {
+          "source": "hermes_directive",
+          "at": 1800000000000,
+          "ref": "hermes:example:42:7"
+        },
+        "final_notice": true,
+        "refs": {}
+      }
+    ]
+  }
+}

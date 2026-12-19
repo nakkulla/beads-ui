@@ -532,6 +532,8 @@ export async function workerQueuePlaceHandler(req, res) {
  * POST /api/worker/queue/place-bundle
  *
  * Body `{ root_dir, expected_revision, lane, binds, steps }` (UI-blx2 §3.4).
+ * Optional HTTP-only pair `request_bead_id` and `request_ref` names one
+ * selected step before automatic positioning, independent of its order.
  * Runs the same shared body the WS `worker-queue-place-bundle` runs, fanout
  * included. `expected_revision` is REQUIRED, as for `place`: the session built
  * the bundle from a snapshot it fetched separately.
@@ -551,12 +553,19 @@ export async function workerQueuePlaceBundleHandler(req, res) {
   }
   const workspace_key = workspaceKeyOf(body.root_dir);
   const shape = placeBundleShapeOf(body);
+  const has_request_ref = Object.hasOwn(body, 'request_ref');
   if (
     workspace_key === null ||
     !validAutoPosition(body, true) ||
     (!body.auto_position &&
       (typeof body.lane !== 'string' || !/^s[1-5]$/.test(body.lane))) ||
     shape === null ||
+    has_request_ref !== Object.hasOwn(body, 'request_bead_id') ||
+    (has_request_ref &&
+      (!validRequestRef(body.request_ref) ||
+        shape.binds.includes(body.request_bead_id) ||
+        shape.steps.filter((step) => step.bead_id === body.request_bead_id)
+          .length !== 1)) ||
     !Number.isInteger(body.expected_revision)
   ) {
     res.status(400).json({ ok: false, error: 'bad_request' });
@@ -585,6 +594,16 @@ export async function workerQueuePlaceBundleHandler(req, res) {
     index: body.index,
     binds: shape.binds,
     steps: shape.steps,
+    requested_step:
+      !automatic && has_request_ref
+        ? {
+            bead_id: body.request_bead_id,
+            request_origin: {
+              source: 'hermes_directive',
+              ref: body.request_ref
+            }
+          }
+        : undefined,
     shared_request: {
       version: body.shared_spec_version,
       revision: body.shared_spec_revision

@@ -41,6 +41,7 @@ const log = debug('worker:queue-place-bundle');
  * @property {Array<{ bead_id: string, index: number }>} steps - The beads to
  * move or add, in order; `index` counts the lane's rows at that moment without
  * the bound bead's own row.
+ * @property {import('./request-origin.js').RequestedStep} [requested_step]
  * @property {number} expected_revision
  * @property {(queue: Queue) => boolean} [matches_preview]
  * @property {Queue['placement_strategy']} [placement_strategy]
@@ -360,6 +361,7 @@ export async function placeBundleInQueue(workspace_key, input) {
     lane,
     binds,
     steps,
+    requested_step: input.requested_step,
     authoring: input.authoring?.proof,
     append_only: !!input.matches_preview && !selection,
     ...(selection ? { shared_placement_id: input.shared_placement_id } : {}),
