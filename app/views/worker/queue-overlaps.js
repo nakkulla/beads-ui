@@ -11,11 +11,46 @@
  *
  * @import { OverlapChip } from './lanes.js'
  */
+import { placementPairKey } from '../../../server/placement/wire.js';
 import {
-  overlapPrefixes,
+  overlapDisplay,
   scopeSourceOf,
   sharesScopeSource
 } from '../../utils/scope-overlap.js';
+
+/**
+ * Use the snapshot's adopted relation, including conservative overrides.
+ *
+ * @param {string} a
+ * @param {string} b
+ * @param {string[]} left
+ * @param {string[]} right
+ * @param {Record<string, any>|undefined} relations
+ * @returns {import('../../utils/scope-overlap.js').OverlapDisplay}
+ */
+export function pairDisplay(a, b, left, right, relations) {
+  const display = overlapDisplay(left, right);
+  const key = placementPairKey(a, b);
+  const pair = relations?.[key];
+  if (
+    !pair ||
+    !((pair.a === a && pair.b === b) || (pair.a === b && pair.b === a))
+  ) {
+    return display;
+  }
+  if (pair.relation === 'conflict') {
+    display.emphasis = 'priority';
+  } else if (
+    pair.relation === 'independent' &&
+    pair.source === 'jev' &&
+    pair.jev_choice === 'independent' &&
+    Number.isFinite(pair.confidence) &&
+    Number.isFinite(pair.judged_at)
+  ) {
+    display.emphasis = 'independent';
+  }
+  return display;
+}
 
 /**
  * One 화면 사실 항목: 후보·병렬 대기·직렬 레인·실행 중·PR 대기 어딘가에 서 있는
@@ -45,9 +80,10 @@ import {
  *
  * @param {unknown} bead_scope
  * @param {LaneMember[]} members
+ * @param {Record<string, any>} [relations]
  * @returns {Map<string, { overlaps: OverlapChip[], scope_missing: boolean }>}
  */
-export function deriveWorkerOverlaps(bead_scope, members) {
+export function deriveWorkerOverlaps(bead_scope, members, relations) {
   /** @type {Map<string, { overlaps: OverlapChip[], scope_missing: boolean }>} */
   const facts = new Map();
   if (!bead_scope || typeof bead_scope !== 'object') {
@@ -85,26 +121,29 @@ export function deriveWorkerOverlaps(bead_scope, members) {
       if (sharesScopeSource(declared[left].source, declared[right].source)) {
         continue;
       }
-      const prefixes = overlapPrefixes(
-        declared[left].scope,
-        declared[right].scope
-      );
-      if (prefixes.length === 0) {
-        continue;
-      }
       const a = declared[left].member;
       const b = declared[right].member;
+      const display = pairDisplay(
+        a.id,
+        b.id,
+        declared[left].scope,
+        declared[right].scope,
+        relations
+      );
+      if (display.prefixes.length === 0) {
+        continue;
+      }
       facts.get(a.id)?.overlaps.push({
         id: b.id,
         title: b.title,
         location_label: b.location_label,
-        prefixes
+        ...display
       });
       facts.get(b.id)?.overlaps.push({
         id: a.id,
         title: a.title,
         location_label: a.location_label,
-        prefixes
+        ...display
       });
     }
   }

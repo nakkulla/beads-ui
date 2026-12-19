@@ -33,6 +33,51 @@ import {
   writeHubRecord
 } from './card-parity-fixture.js';
 
+test('keeps four specific overlaps visible and folds fifteen broad peers on both boards', async () => {
+  const peers = Array.from({ length: 19 }, (_, i) => 'Peer-' + i);
+  const { worker, monitor, queueStore, pipelineStore } = await drawBothTabs(
+    undefined,
+    {
+      queue: ['Q-1', ...peers].map((bead_id) => ({ bead_id, added_at: NOW }))
+    }
+  );
+  const bead_scope = {
+    'Q-1': { scope: ['tests/', 'generated/', 'src/'], artifacts: [] },
+    ...Object.fromEntries(
+      peers.map((id, i) => [
+        id,
+        {
+          artifacts: [],
+          scope: [
+            'tests/' + id + '.js',
+            ...(i >= 13 && i < 15 ? ['generated/' + id] : []),
+            ...(i >= 15 ? ['src/' + id + '.js'] : [])
+          ]
+        }
+      ])
+    )
+  };
+
+  queueStore.set(overTheWire({ ...queueStore.get(), bead_scope }));
+  pipelineStore.set(
+    [{ ...pipelineStore.get()?.[0], bead_scope }],
+    pipelineStore.getWorkspacesState()
+  );
+
+  for (const tab of [worker, monitor]) {
+    const card = cardsByBead(tab).get('Q-1');
+    expect(
+      card?.querySelectorAll('.worker-deps--secondary > .worker-dep--overlap')
+    ).toHaveLength(4);
+    expect(
+      card?.querySelector('.worker-overlap-toggle')?.textContent
+    ).toContain('넓은 범위 15건');
+    expect(
+      card?.querySelectorAll('[hidden] .worker-dep--overlap')
+    ).toHaveLength(15);
+  }
+});
+
 test('shows the same current review choice on both boards', async () => {
   const { metadata } = reviewFixture();
   fixture.extra_rows = [

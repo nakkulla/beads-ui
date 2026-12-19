@@ -43,6 +43,24 @@ export function scopeItemsOverlap(left, right) {
  * @returns {string[]}
  */
 export function overlapPrefixes(scope_a, scope_b) {
+  return overlapDisplay(scope_a, scope_b).prefixes;
+}
+
+/**
+ * @typedef {{prefixes:string[], emphasis?:'priority'|'broad'|'independent'}} OverlapDisplay
+ */
+
+/**
+ * Rank before collapsing pairs to their longer prefix. A blanket tests/
+ * declaration and an exact test file can produce the same prefix.
+ *
+ * @param {string[]} scope_a
+ * @param {string[]} scope_b
+ * @returns {OverlapDisplay}
+ */
+export function overlapDisplay(scope_a, scope_b) {
+  let priority = false;
+  let broad = true;
   /** @type {Set<string>} */
   const prefixes = new Set();
   for (const left_item of scope_a) {
@@ -52,12 +70,30 @@ export function overlapPrefixes(scope_a, scope_b) {
       }
       const left_prefix = normalizeScopePrefix(left_item);
       const right_prefix = normalizeScopePrefix(right_item);
+      if (
+        left_prefix !== 'tests' &&
+        right_prefix !== 'tests' &&
+        left_prefix !== 'generated' &&
+        right_prefix !== 'generated' &&
+        !(left_prefix === 'src' && right_prefix === 'src')
+      ) {
+        broad = false;
+        if (left_item === right_item && !left_item.endsWith('/')) {
+          priority = true;
+        }
+      }
       prefixes.add(
         left_prefix.length >= right_prefix.length ? left_prefix : right_prefix
       );
     }
   }
-  return [...prefixes].sort();
+  const paths = [...prefixes].sort();
+  if (priority) {
+    return { prefixes: paths, emphasis: 'priority' };
+  }
+  return broad && paths.length
+    ? { prefixes: paths, emphasis: 'broad' }
+    : { prefixes: paths };
 }
 
 /**

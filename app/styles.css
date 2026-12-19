@@ -8081,6 +8081,18 @@ summary.repo-ops-log-viewer__attempt-head {
 /* scope 겹침 칩 (UI-qm12 §5.3): 🔒/🔗는 blocks 의존 전용이므로 재사용하지 않고
    겹침은 호박색 `⧉`로 따로 말한다. 치수는 기존 `worker-dep` 그대로다 — 같은
    줄에 서는 칩이 서로 다른 높이를 가지면 줄이 흔들린다. */
+.worker-overlap-group:not([hidden]) {
+  display: contents;
+}
+
+.worker-overlap-toggle::before {
+  content: '▸';
+}
+
+.worker-overlap-toggle[aria-expanded='true']::before {
+  content: '▾';
+}
+
 .worker-dep--overlap {
   border-color: var(--border-warn);
   background: color-mix(in srgb, var(--accent-warn) 14%, transparent);

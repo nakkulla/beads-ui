@@ -62,11 +62,7 @@ import {
   resumeKindOf
 } from '../../utils/quickfix-resume-kind.js';
 import { formatClockLocal } from '../../utils/relative-time.js';
-import {
-  overlapPrefixes,
-  scopeSourceOf,
-  sharesScopeSource
-} from '../../utils/scope-overlap.js';
+import { scopeSourceOf, sharesScopeSource } from '../../utils/scope-overlap.js';
 import { sessionPreferredReason } from '../../utils/session-preferred.js';
 import {
   SUM_FIELDS,
@@ -113,6 +109,7 @@ import {
   releasedChip,
   resolvedBlockerChip
 } from './queue-blockers.js';
+import { pairDisplay } from './queue-overlaps.js';
 import { applyResource } from './resource-usage.js';
 import {
   sessionFinishFields,
@@ -3022,6 +3019,7 @@ function declaredScopeOf(
  * @param {Map<string, import('../../utils/scope-overlap.js').ScopeSource>} runnable_source_by_bead
  * @param {Map<string, import('../monitor/blockers.js').BlockerLocation>} locations
  * @param {Array<Record<string, any>>} states
+ * @param {Map<string, Record<string, any>>} relations_by_root
  */
 function applyScopeOverlaps(
   model,
@@ -3029,7 +3027,8 @@ function applyScopeOverlaps(
   runnable_scope_by_bead,
   runnable_source_by_bead,
   locations,
-  states
+  states,
+  relations_by_root
 ) {
   /** @type {Map<string, ScopeBead>} */
   const bead_by_key = new Map();
@@ -3085,16 +3084,16 @@ function applyScopeOverlaps(
   /**
    * @param {ScopeBead} bead
    * @param {ScopeBead} counterpart
-   * @param {string[]} prefixes
+   * @param {import('../../utils/scope-overlap.js').OverlapDisplay} display
    */
-  const pushChip = (bead, counterpart, prefixes) => {
+  const pushChip = (bead, counterpart, display) => {
     const other = counterpart.cards[0];
     /** @type {OverlapChip} */
     const chip = {
       id: other.id,
       title: other.title,
       location_label: rowLocationLabel(other.id, locations, states),
-      prefixes,
+      ...display,
       // 겹침은 레포 안에서만 정의되지만 (UI-qm12 §5.2) 그 레포가 지금 활성
       // workspace라는 보장은 없다 — 칩 클릭이 이슈 상세가 된 뒤로 (UI-8x90 §4.3)
       // 소유 레포를 싣지 않으면 Monitor에서 현재 레포로 잘못 열린다.
@@ -3111,7 +3110,7 @@ function applyScopeOverlaps(
     }
   };
 
-  for (const entries of declared_by_root.values()) {
+  for (const [root, entries] of declared_by_root) {
     for (let left = 0; left < entries.length; left += 1) {
       for (let right = left + 1; right < entries.length; right += 1) {
         // 한 plan의 이슈들은 설계상 같은 scope를 나누어 가지므로 서로 겹침이
@@ -3119,15 +3118,18 @@ function applyScopeOverlaps(
         if (sharesScopeSource(entries[left].source, entries[right].source)) {
           continue;
         }
-        const prefixes = overlapPrefixes(
+        const display = pairDisplay(
+          entries[left].cards[0].id,
+          entries[right].cards[0].id,
           entries[left].scope,
-          entries[right].scope
+          entries[right].scope,
+          relations_by_root.get(root)
         );
-        if (prefixes.length === 0) {
+        if (display.prefixes.length === 0) {
           continue;
         }
-        pushChip(entries[left], entries[right], prefixes);
-        pushChip(entries[right], entries[left], prefixes);
+        pushChip(entries[left], entries[right], display);
+        pushChip(entries[right], entries[left], display);
       }
     }
   }
@@ -3543,6 +3545,8 @@ export function buildLanes(workspaces, workspaces_state, options) {
   // 모으고, 실행가능 항목의 scope는 큐 장식이 아니라 자기 행이 싣고 온다.
   /** @type {Map<string, Record<string, any>>} */
   const bead_scope_by_root = new Map();
+  /** @type {Map<string, Record<string, any>>} */
+  const relations_by_root = new Map();
   /** @type {Map<string, string[]>} */
   const runnable_scope_by_bead = new Map();
   /** @type {Map<string, import('../../utils/scope-overlap.js').ScopeSource>} */
@@ -3674,6 +3678,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
     // 빈 객체와 "서버가 사실을 보내지 않는다"는 다른 말이다.
     if (Object.hasOwn(workspace, 'bead_scope')) {
       bead_scope_by_root.set(root_dir, objectOf(workspace.bead_scope));
+      relations_by_root.set(root_dir, objectOf(workspace.placement_relations));
     }
     // 키가 없는 구서버 스냅샷은 묶음이 없는 것으로 읽는다 (fail-quiet).
     if (Object.hasOwn(workspace, 'bead_plan_groups')) {
@@ -6064,7 +6069,8 @@ export function buildLanes(workspaces, workspaces_state, options) {
     runnable_scope_by_bead,
     runnable_source_by_bead,
     locations,
-    states
+    states,
+    relations_by_root
   );
 
   const cross_wait_cycles = detectSerialLaneHeadCycles(model.queue_groups);

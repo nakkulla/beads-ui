@@ -5019,6 +5019,25 @@ describe('monitor scope 겹침 파생 (UI-qm12 §5.2)', () => {
     return { scope, artifacts: artifacts ?? [`docs/spec-${spec_seq}.md`] };
   }
 
+  test('prioritizes an adopted conflict over broad scope on both cards', () => {
+    const snapshot = workspace({
+      queue: [{ bead_id: 'A-1' }, { bead_id: 'A-2' }],
+      bead_scope: {
+        'A-1': declared(['tests/']),
+        'A-2': declared(['tests/a.js'])
+      },
+      placement_relations: {
+        'A-1|A-2': { a: 'A-1', b: 'A-2', relation: 'conflict' }
+      }
+    });
+
+    const lanes = buildLanes([snapshot], [state()]);
+
+    expect(lanes.queue.map((item) => item.overlap_chips?.[0].emphasis)).toEqual(
+      ['priority', 'priority']
+    );
+  });
+
   test('gives a running and a waiting bead each other as an overlap chip', () => {
     const lanes = buildLanes(
       [

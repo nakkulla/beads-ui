@@ -6460,6 +6460,47 @@ describe('열리는 칩 네 종 (UI-8x90 §4.2·§4.3)', () => {
     expect(row.querySelector('.worker-dep__open')).toBeNull();
   });
 
+  test('toggles separate overlap groups without activating the card or losing dependency links', () => {
+    const [normal, priority, broad, independent] = overlaps(4);
+    priority.emphasis = 'priority';
+    broad.emphasis = 'broad';
+    independent.emphasis = 'independent';
+    const row = renderChips({
+      predecessors: [{ id: 'P', label: '⛓ P', openable: true }],
+      overlaps: [normal, priority, broad, broad, independent]
+    });
+    const card = vi.fn();
+    row.addEventListener('click', card);
+    row.addEventListener('keydown', card);
+
+    const [wide, free] = Array.from(
+      row.querySelectorAll('button[aria-expanded]')
+    );
+    wide.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })
+    );
+    /** @type {HTMLElement} */ (wide).click();
+
+    expect(card).not.toHaveBeenCalled();
+    expect(wide.getAttribute('aria-expanded')).toBe('true');
+    expect(free.getAttribute('aria-expanded')).toBe('false');
+    expect(free.textContent).toContain('독립 1건');
+    expect(wide.textContent).toContain('넓은 범위 1건');
+    expect(
+      Array.from(row.querySelectorAll('[data-dep-id]'))
+        .filter((el) => !el.closest('[hidden]'))
+        .map((el) => el.getAttribute('data-dep-id'))
+    ).toEqual(['P', 'UI-o2', 'UI-o1', 'UI-o3']);
+    const link = /** @type {HTMLButtonElement} */ (
+      wide.nextElementSibling?.querySelector('button')
+    );
+    expect(link.title).toContain('server/worker');
+    link.click();
+    expect(card).toHaveBeenCalledTimes(1);
+    /** @type {HTMLElement} */ (wide).click();
+    expect(link.closest('[hidden]')).not.toBeNull();
+  });
+
   test('makes the 겹침 chip an openable button', () => {
     const row = renderChips({ overlaps: overlaps(1) });
 

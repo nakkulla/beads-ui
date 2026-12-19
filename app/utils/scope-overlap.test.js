@@ -1,11 +1,39 @@
 import { describe, expect, test } from 'vitest';
 import {
   normalizeScopePrefix,
+  overlapDisplay,
   overlapPrefixes,
   scopeItemsOverlap,
   scopeSourceOf,
   sharesScopeSource
 } from './scope-overlap.js';
+
+test('prioritizes an explicitly shared extensionless file', () => {
+  const display = overlapDisplay(['Makefile'], ['Makefile']);
+
+  expect(display.emphasis).toBe('priority');
+});
+
+test('ranks the strongest original declaration pair while retaining every path', () => {
+  const scopes = ['tests/', 'generated/', 'src/'];
+
+  const broad = overlapDisplay(scopes, ['tests/a.js', 'generated/b', 'src']);
+  const narrow = overlapDisplay(scopes, ['tests/a.js', 'src/lib/']);
+  const direct = overlapDisplay(
+    [...scopes, 'tests/a.js'],
+    ['tests/a.js', 'src/lib/']
+  );
+
+  expect(broad).toEqual({
+    emphasis: 'broad',
+    prefixes: ['generated/b', 'src', 'tests/a.js']
+  });
+  expect(narrow).toEqual({ prefixes: ['src/lib', 'tests/a.js'] });
+  expect(direct).toEqual({ emphasis: 'priority', prefixes: narrow.prefixes });
+  expect(overlapDisplay(['tests/lib/'], ['tests/lib/'])).toEqual({
+    prefixes: ['tests/lib']
+  });
+});
 
 describe('scopeItemsOverlap (UI-t4zy §3.3, moved by UI-qm12 §5.1)', () => {
   test('treats identical items as overlapping', () => {

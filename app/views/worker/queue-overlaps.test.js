@@ -18,6 +18,38 @@ function member(over) {
 }
 
 describe('deriveWorkerOverlaps', () => {
+  test('uses the adopted relation and keeps uncertain pairs out of the independent group', () => {
+    const ids = ['A', 'B', 'C', 'D', 'E'];
+    const scopes = Object.fromEntries(
+      ids.map((id) => [id, { scope: ['tests/'] }])
+    );
+    const answer = {
+      a: 'A',
+      source: 'jev',
+      jev_choice: 'independent',
+      confidence: 0.85,
+      judged_at: 10
+    };
+
+    const facts = deriveWorkerOverlaps(
+      scopes,
+      ids.map((id) => member({ id })),
+      {
+        'A|B': { ...answer, b: 'B', relation: 'conflict', overlap_guard: true },
+        'A|C': { ...answer, b: 'C', relation: 'independent' },
+        'A|D': { ...answer, b: 'D', relation: 'unknown' },
+        'A|E': { ...answer, b: 'E', relation: 'independent', confidence: null }
+      }
+    );
+
+    expect(facts.get('A')?.overlaps.map((chip) => chip.emphasis)).toEqual([
+      'priority',
+      'independent',
+      'broad',
+      'broad'
+    ]);
+  });
+
   test('derives pairwise chips in both directions with colliding prefixes', () => {
     const bead_scope = {
       'A-1': { scope: ['server/worker'], artifacts: ['a.md'] },

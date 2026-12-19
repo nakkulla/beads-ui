@@ -13,6 +13,7 @@
  */
 import { html, nothing } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
+import { keyed } from 'lit-html/directives/keyed.js';
 import { discardOperationActive } from '../../../server/worker/discard-phase.js';
 import {
   STARTUP_WAIT_LABELS,
@@ -872,6 +873,7 @@ export function execChipsTemplate(chips, options = {}) {
  * (UI-8x90 §9).
  *
  * @typedef {Object} OverlapChip
+ * @property {import('../../utils/scope-overlap.js').OverlapDisplay['emphasis']} [emphasis]
  * @property {string} id - 상대 bead.
  * @property {string} title
  * @property {string} location_label - `실행중` · `#n` · `s1 #n` · `실행가능`.
@@ -941,6 +943,67 @@ function overlapAsChip(chip) {
     openable: true,
     ...(chip.root_dir ? { root_dir: chip.root_dir } : {})
   };
+}
+
+/** @param {Event} event */
+function toggleOverlaps(event) {
+  event.stopPropagation();
+  const button = /** @type {HTMLButtonElement} */ (event.currentTarget);
+  const group = /** @type {HTMLElement} */ (button.nextElementSibling);
+  group.hidden = !group.hidden;
+  button.setAttribute('aria-expanded', String(!group.hidden));
+}
+
+/**
+ * @param {OverlapChip[]} chips
+ */
+function overlapGroups(chips) {
+  const rank = { priority: 0, normal: 1, broad: 2, independent: 3 };
+  const ordered = [...chips].sort(
+    (a, b) =>
+      rank[a.emphasis ?? 'normal'] - rank[b.emphasis ?? 'normal'] ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
+  /** @type {Set<string>} */
+  const seen = new Set();
+  const unique = ordered.filter((chip) => {
+    if (seen.has(chip.id)) {
+      return false;
+    }
+    seen.add(chip.id);
+    return true;
+  });
+  /** @param {OverlapChip} chip */
+  const link = (chip) => openableChipTemplate(overlapAsChip(chip), 'overlap');
+  /**
+   * @param {'broad'|'independent'} kind
+   * @param {string} label
+   */
+  const fold = (kind, label) => {
+    const group = unique.filter((chip) => chip.emphasis === kind);
+    if (!group.length) {
+      return nothing;
+    }
+    return keyed(
+      JSON.stringify(group.map((chip) => [chip.root_dir, chip.id])),
+      html`<button
+          type="button"
+          class="ui-chip worker-dep worker-overlap-toggle"
+          aria-expanded="false"
+          @keydown=${(/** @type {KeyboardEvent} */ event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.stopPropagation();
+            }
+          }}
+          @click=${toggleOverlaps}
+        >
+          ${label} ${group.length}건</button
+        ><span class="worker-overlap-group" hidden>${group.map(link)}</span>`
+    );
+  };
+  return html`${unique
+    .filter((chip) => !chip.emphasis || chip.emphasis === 'priority')
+    .map(link)}${fold('broad', '넓은 범위')}${fold('independent', '독립')}`;
 }
 
 /**
@@ -1121,9 +1184,7 @@ export function dependencyChipsTemplate(
   const predecessors = relationshipChips(chips.predecessors);
   const released = relationshipChips(chips.released, true);
   const dependents = relationshipChips(chips.dependents);
-  const overlaps = relationshipChips(
-    Array.isArray(chips.overlaps) ? chips.overlaps.map(overlapAsChip) : []
-  );
+  const overlaps = Array.isArray(chips.overlaps) ? chips.overlaps : [];
   const scope_missing = chips.scope_missing === true;
   const has_primary =
     predecessors.length > 0 ||
@@ -1148,9 +1209,7 @@ export function dependencyChipsTemplate(
     ? html`<div class="worker-deps worker-deps--secondary">
         ${released.map((chip) =>
           openableChipTemplate(chip, 'released')
-        )}${overlaps.map((chip) =>
-          openableChipTemplate(chip, 'overlap')
-        )}${scope_missing
+        )}${overlapGroups(overlaps)}${scope_missing
           ? html`<span
               class="ui-chip worker-dep worker-dep--muted"
               title="겹침 판정 불가 — 아티팩트가 있으면 스펙/플랜 front-matter, 없으면 description \`## scope\`에 선언 필요"

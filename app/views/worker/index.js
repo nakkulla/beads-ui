@@ -2436,7 +2436,11 @@ export function createWorkerView(mount_element, options = {}) {
     }
     const q = currentQueue();
     // `bead_scope` 키 자체가 없는 구서버는 겹침 계산을 통째로 건너뛴다.
-    overlap_facts_by_bead = deriveWorkerOverlaps(q.bead_scope, members);
+    overlap_facts_by_bead = deriveWorkerOverlaps(
+      q.bead_scope,
+      members,
+      q.placement_relations
+    );
     // blocked 칩의 원천을 하나로 정규화한다 (UI-anna §5.1): 행이 실어 온 값
     // (후보 사다리·세션 항목) 위에 큐 장식이 이긴다 — 서버가 스냅샷마다 다시
     // 계산하는 값이고, 빈 배열도 "없다"이지 "모른다"가 아니다.
