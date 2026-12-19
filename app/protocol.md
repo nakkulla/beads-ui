@@ -47,23 +47,41 @@ Resume consumes the recorded decision. Tracking identities stay private.
 
 - `difficulty-preview` reads one `root_dir` (connection by default). For bulk
   previews, `all: true` limits reads to registered roots visible in Monitor.
-  Both tabs consider open and in-progress issues even outside the queue.
-  Existing ratings and manual grades skip revision and recommendation work. Each
-  group returns preview rows or an error. Rows with unreadable data or
-  unconfirmed revisions cannot be sent. Only sendable `unrated` rows count
-  toward a bulk request, including selected and filtered requests. An explicit
-  `id` loads individual details including previous ratings. `policy: true` reads
-  settings and choices only. Individual and policy reads keep their registered
-  scope. No preview contacts the provider.
+  Both tabs consider open and in-progress issues even outside the queue. Groups
+  return rows or an error. Each workspace and issue pair counts once. Final and
+  manual grades skip revision and recommendation work. Stored `pending` records
+  require a matching revision. Bulk selection includes sendable `unrated` and
+  `pending` rows, intersected with the selected issues or the current filter
+  when requested. The two status filters remain separate. A previous pending
+  response without a stored rating leaves the issue unrated. No preview searches
+  old requests or contacts the provider. An explicit `id` loads individual
+  details including previous ratings. `policy: true` reads settings and choices
+  only. Individual and policy reads keep their registered scope.
+- Sendable rows preview the exact three `fields`. The server combines the title,
+  requested work from the description and verified work and deliverable
+  classifications into `summary` (1200 Unicode characters). `verification` and
+  `risks` (600 each) prefer verified classifications, then explicit conditions
+  in the description, otherwise an unknown marker. Sensitive values are removed
+  locally before clipping. Protected, transmission-denied and insufficient or
+  unsafe evidence returns `fields: null` with an `exclusion` reason. Unreadable,
+  unsupported and unconfirmed rows also have no sendable fields.
 - `difficulty-action` accepts `policy` with a version and changed keys, or
   `manual`, `submit`, `lookup`, `stop`, `apply` with the original `request_id`,
   `root_dir`, `id` and `version`. Only `submit` with explicit confirmation can
   contact JEV for a difficulty rating. Bulk submissions include
-  `bulk: "worker" | "monitor"` and require a fresh `unrated` status. Monitor
-  submissions also recheck visibility. Individual submissions omit `bulk` and
-  allow rerating. Manual replacements require explicit selection twice. An
-  unknown outcome permits lookup only. The server reconstructs all fields and
-  proposals and rechecks permissions before each effect.
+  `bulk: "worker" | "monitor"` and require a fresh `unrated` or `pending`
+  status. Keep the same `bulk` value for subsequent lookups and application.
+  Monitor submissions also recheck visibility. Individual submissions omit
+  `bulk` and allow rerating. Manual replacements require explicit selection
+  twice. The server reconstructs the fields and proposals and rechecks access,
+  state, revision, restrictions and settings. A changed version requires another
+  preview and confirmation, even if only the outbound text changed.
+- Every confirmed comparison has a new request ID, even for identical pending
+  evidence. A pending response finishes the request for that issue without
+  applying a grade. A new comparison only reloads the preview. Repeated
+  submissions and restoration use the original identity for lookup. An unknown
+  outcome permits lookup only. Stop and shared authorization or rate-limit
+  failures halt unsent targets. A local failure leaves other targets available.
 
 ## Manual session review selection
 

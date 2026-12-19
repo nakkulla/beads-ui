@@ -108,12 +108,28 @@ export function createDifficultyRequests({
     return { identity, file, stop: join(dir, 'stop') };
   }
 
+  /** @param {string} file
+   * @param {string} stop
+   * @param {any} result */
+  function remember(file, stop, result) {
+    if (
+      installation?.contract.request.stop.includes(result.reason) ||
+      result.status === 'stopped'
+    ) {
+      reserve(stop, { status: 'stopped' });
+    }
+    if (result.status !== 'unknown') {
+      reserve(file + '.result', result);
+    }
+    return result;
+  }
+
   /** @param {Target} input */
   async function lookup(input) {
     if (!authorize(input)) {
       return { status: 'denied' };
     }
-    const { file, identity } = paths(input);
+    const { file, identity, stop } = paths(input);
     const attempt = saved(file);
     if (!attempt) {
       return { status: 'missing' };
@@ -147,8 +163,7 @@ export function createDifficultyRequests({
     try {
       const back = await tool('lookup', identity);
       if (!['missing', 'unknown', 'read_error'].includes(back.status)) {
-        reserve(file + '.result', back);
-        return back;
+        return remember(file, stop, back);
       }
     } catch {
       /* An unknown reservation never authorizes another send. */
@@ -168,7 +183,10 @@ export function createDifficultyRequests({
     if (existsSync(stop)) {
       return { status: 'stopped' };
     }
-    const context = await read(input);
+    const context = await read(input).catch(() => null);
+    if (!context) {
+      return { status: 'read_error' };
+    }
     if (context.version !== input.version) {
       return { status: 'changed' };
     }
@@ -209,16 +227,7 @@ export function createDifficultyRequests({
         transmission_allowed: true,
         fields: context.fields
       });
-      if (
-        installation?.contract.request.stop.includes(result.reason) ||
-        result.status === 'stopped'
-      ) {
-        reserve(stop, { status: 'stopped' });
-      }
-      if (result.status !== 'unknown') {
-        reserve(file + '.result', result);
-      }
-      return result;
+      return remember(file, stop, result);
     } catch {
       return { status: 'unknown' };
     }

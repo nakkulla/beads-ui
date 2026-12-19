@@ -97,7 +97,7 @@ test('renders independent identity and execution chips and omits missing histori
   expect(host.textContent).toBe('');
 });
 
-test('limits every bulk mode to sendable unrated pairs while allowing individual manual replacement', () => {
+test('includes pending pairs in every bulk mode while keeping filters distinct and manual replacement individual', () => {
   const rated = { ...ITEM, editable: true, fields: { summary: 'title' } };
   const manual = {
     ...rated,
@@ -106,6 +106,12 @@ test('limits every bulk mode to sendable unrated pairs while allowing individual
     difficulty: { ...ITEM.difficulty, rating_source: 'manual' }
   };
   const unrated = { ...rated, id: 'A-3', difficulty: { status: 'unrated' } };
+  const pending = {
+    ...rated,
+    id: 'A-6',
+    difficulty: { status: 'pending' },
+    records: { current: { status: 'pending' } }
+  };
   const rows = [
     rated,
     manual,
@@ -114,9 +120,12 @@ test('limits every bulk mode to sendable unrated pairs while allowing individual
     { ...unrated, root_dir: 'two' },
     { ...unrated, id: 'A-4', fields: null },
     { ...unrated, id: 'A-5', editable: false },
-    ...['pending', 'stale', 'read_error', 'unconfirmed', 'unsupported'].map(
-      (status) => ({ ...rated, id: status, difficulty: { status } })
-    )
+    pending,
+    ...['stale', 'read_error', 'unconfirmed', 'unsupported'].map((status) => ({
+      ...rated,
+      id: status,
+      difficulty: { status }
+    }))
   ];
   const filter = {
     grade: 'complex',
@@ -135,14 +144,195 @@ test('limits every bulk mode to sendable unrated pairs while allowing individual
 
   expect(filtered).toEqual([unrated]);
   expect(selectTargets(rows, 'filtered', filter, selected)).toEqual([]);
-  expect(selectTargets(rows, 'filtered', {}, selected)).toHaveLength(2);
+  expect(selectTargets(rows, 'filtered', {}, selected)).toHaveLength(3);
+  expect(
+    selectTargets(rows, 'filtered', { grade: 'pending' }, selected)
+  ).toEqual([pending]);
   expect(
     selectTargets(rows, 'unrated', {}, new Set()).map((row) => row.root_dir)
-  ).toEqual(['one', 'two']);
-  expect(selectTargets(rows, 'selected', {}, selected)).toEqual([unrated]);
+  ).toEqual(['one', 'two', 'one']);
+  expect(selectTargets(rows, 'selected', {}, selected)).toEqual([
+    unrated,
+    pending
+  ]);
   expect(selectTargets([manual], 'individual', {}, selected)).toEqual([manual]);
   expect(matchesDifficulty(ITEM, filter)).toBe(true);
   expect(matchesDifficulty(manual, filter)).toBe(false);
+});
+
+const NEW = {
+  ...ITEM,
+  editable: true,
+  version: 'v1',
+  revision: 'r1',
+  fields: {
+    summary: '탭 전환 수정',
+    verification: '키보드 확인',
+    risks: '선택 유실'
+  },
+  difficulty: { status: 'unrated' }
+};
+const PENDING = { ...NEW, id: 'A-2', difficulty: { status: 'pending' } };
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** @param {string} text */
+function buttonFor(text) {
+  const button = Array.from(
+    document.querySelectorAll('.difficulty-dialog button')
+  ).find((item) => item.textContent?.trim().includes(text));
+  if (!(button instanceof HTMLButtonElement)) {
+    throw Error('Missing button ' + text);
+  }
+  return button;
+}
+
+/** @param {import('vitest').TestContext} context
+ * @param {any} scope */
+function dialogFixture(context, scope) {
+  const storage = 'bdui.difficulty.' + JSON.stringify(scope);
+  context.onTestFinished(() => {
+    document.querySelector('.difficulty-dialog')?.remove();
+    localStorage.removeItem(storage);
+  });
+  return storage;
+}
+
+test('shows pending costs, exclusion reasons and final fields and removes excluded monitor repositories from the count', async (context) => {
+  const scope = { all: true };
+  dialogFixture(context, scope);
+  const groups = [
+    {
+      root_dir: 'one',
+      rows: [
+        NEW,
+        PENDING,
+        { ...NEW, id: 'A-3', fields: null, exclusion: 'insufficient_evidence' }
+      ]
+    },
+    { root_dir: 'two', rows: [{ ...PENDING, root_dir: 'two' }] },
+    { root_dir: 'three', error: 'read_error' }
+  ];
+
+  openDifficulty(async () => ({ groups }), scope);
+  await flush();
+  const dialog = /** @type {HTMLDialogElement} */ (
+    document.querySelector('.difficulty-dialog')
+  );
+
+  expect(buttonFor('미판정·판정 보류').getAttribute('aria-pressed')).toBe(
+    'true'
+  );
+  expect(buttonFor('3건 판정').disabled).toBe(false);
+  expect(dialog.textContent).toContain('보류 2건');
+  expect(dialog.textContent).toContain('추가 비용');
+  expect(dialog.textContent).toContain('판단 근거 부족');
+  expect(dialog.textContent).toContain('조회 실패');
+  for (const field of Object.values(NEW.fields)) {
+    expect(dialog.textContent).toContain(field);
+  }
+  const roots = dialog.querySelectorAll('label > input[type=checkbox]');
+  const second = Array.from(roots).find((el) =>
+    el.parentElement?.textContent?.includes('two')
+  );
+  /** @type {HTMLInputElement} */ (second).click();
+  expect(buttonFor('2건 판정').disabled).toBe(false);
+  expect(dialog.textContent).toContain('보류 1건');
+});
+
+test('restores a pending worker request by lookup and only sends again after a new comparison and explicit confirmation', async (context) => {
+  const scope = { root_dir: 'one' };
+  const storage = dialogFixture(context, scope);
+  /** @type {any[]} */
+  const calls = [];
+  let reads = 0;
+  const open = () =>
+    openDifficulty(
+      async (/** @type {string} */ type, /** @type {any} */ input) => {
+        if (type === 'difficulty-preview') {
+          reads++;
+          return { groups: [{ root_dir: 'one', rows: [NEW] }] };
+        }
+        calls.push(input);
+        return { status: 'pending' };
+      },
+      scope
+    );
+
+  open();
+  await flush();
+  const first = buttonFor('1건 판정');
+  first.click();
+  first.click();
+  await flush();
+  document
+    .querySelector('.difficulty-dialog')
+    ?.dispatchEvent(new Event('close'));
+  open();
+  await flush();
+
+  expect(calls.map((input) => input.action)).toEqual(['submit', 'lookup']);
+  expect(calls[1].request_id).toBe(calls[0].request_id);
+  expect(document.querySelector('.difficulty-dialog')?.textContent).toContain(
+    '판정 보류'
+  );
+  expect(localStorage.getItem(storage)).not.toContain(NEW.fields.summary);
+  buttonFor('새 비교').click();
+  await flush();
+  expect(reads).toBe(3);
+  expect(calls).toHaveLength(2);
+  expect(document.querySelector('.difficulty-dialog')?.textContent).toContain(
+    '보류 1건'
+  );
+  buttonFor('1건 판정').click();
+  await flush();
+  expect(calls[2]).toMatchObject({
+    action: 'submit',
+    confirmed: true,
+    bulk: 'worker',
+    version: NEW.version
+  });
+  expect(calls[2].request_id).not.toBe(calls[0].request_id);
+  expect(calls).toHaveLength(3);
+});
+
+test('permits lookup alone after a lost reply and only applies the selected successful proposal', async (context) => {
+  const scope = { root_dir: 'one' };
+  dialogFixture(context, scope);
+  /** @type {any[]} */
+  const calls = [];
+  openDifficulty(
+    async (/** @type {string} */ type, /** @type {any} */ input) => {
+      if (type === 'difficulty-preview') {
+        return { groups: [{ root_dir: 'one', rows: [NEW, PENDING] }] };
+      }
+      calls.push(input);
+      if (input.id === NEW.id) {
+        return {
+          status: input.action === 'apply' ? 'applied' : 'rated',
+          record: { grade: 'simple' }
+        };
+      }
+      return { status: input.action === 'lookup' ? 'pending' : 'unknown' };
+    },
+    scope
+  );
+  await flush();
+
+  buttonFor('2건 판정').click();
+  await flush();
+
+  expect(buttonFor('새 비교').disabled).toBe(true);
+  buttonFor('결과 다시 조회').click();
+  await flush();
+  buttonFor('선택한 판정 반영').click();
+  await flush();
+  expect(calls.map((c) => [c.action, c.id])).toEqual([
+    ['submit', NEW.id],
+    ['submit', PENDING.id],
+    ['lookup', NEW.id],
+    ['lookup', PENDING.id],
+    ['apply', NEW.id]
+  ]);
 });
 
 test('separates unresolved, planned and launched controllers', () => {
