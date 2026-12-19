@@ -17,7 +17,7 @@ const PRIVATE = [
   /-----BEGIN ([^-\n]*(?:PRIVATE KEY|SECRET)(?: BLOCK)?)[\s\S]*?(?:-----END \1-----|$)/giu,
   // A credential in a URL may have several query parameters or path segments.
   /(?<![\w+.-])[\w+.-]+:\/\/[^\s"'`]*?(?:@|[?&#](?:[\w.-]*(?:token|password|secret|signature|api[_-]?key)|key|auth|sig|code|credential|x-amz-credential)=)[^\s"'`]*/giu,
-  /https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/[^\s"'`]+|https?:\/\/hooks\.slack\.com\/services\/[^\s"'`]+|op:\/\/[^\s"'`]+/giu,
+  /https?:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/[^\s"'`]+|https?:\/\/hooks\.slack\.com\/services\/[^\s"'`]+|op:\/\/[^\s"'`]*/giu,
   SECRET_ASSIGNMENT,
   /(?:주민등록번호|주민번호|여권번호|운전면허번호|연락처|전화번호|전화|휴대폰|이메일|e-?mail|phone|passport|ssn)\s*[:：=＝]\s*[^\n]+/giu,
   /--(?:password|passwd|secret|token|api[-_]key)\s+[^\n]+/giu,

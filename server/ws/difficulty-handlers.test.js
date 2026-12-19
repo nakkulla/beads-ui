@@ -311,6 +311,21 @@ test('prioritizes the requested change and keeps every field printable within it
   ).toBe('ok');
 });
 
+test('removes a bare credential reference while keeping the surrounding work sendable', async () => {
+  issue.title = '자격 증명 참조 op://';
+  issue.description = '입력 안내를 수정한다.';
+
+  const row = (await request()).groups[0].rows[0];
+  await submit(row);
+
+  expect(row.fields.summary).toContain('자격 증명 참조');
+  expect(row.fields.summary).toContain('입력 안내를 수정한다.');
+  expect(row.fields.summary).not.toContain('op://');
+  expect(sendToProvider).toHaveBeenCalledWith(
+    expect.objectContaining({ fields: row.fields })
+  );
+});
+
 test('removes credentials and identifying details before clipping while retaining independent work', async () => {
   issue.title = '로그인 수정 token="PRIVATE alpha"';
   issue.description = [
