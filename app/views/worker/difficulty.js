@@ -937,21 +937,21 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   /** @param {any[]} rows
    * @param {number} request */
   async function prepare(rows, request) {
-    /** @type {Map<string,any>} */
-    const blocked = new Map();
+    /** @type {Set<string>} */
+    const blocked = new Set();
+    /** @type {{input:any, result:any}[]} */
+    const previous = [];
     for (const input of previousTargets(false)) {
-      const key = identity(input);
-      if (blocked.has(key) || settled.has(attemptKey(input))) {
+      if (settled.has(attemptKey(input))) {
         continue;
       }
       const result = await send('lookup', input);
       if (!current(request) || stopped) {
         return [];
       }
-      if (!SETTLED.has(result.status)) {
-        blocked.set(key, input);
-      } else {
-        settled.add(attemptKey(input));
+      if (result.status === 'rated' || !SETTLED.has(result.status)) {
+        blocked.add(identity(input));
+        previous.push({ input, result });
       }
     }
     const request_id = requestId();
@@ -966,13 +966,15 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
         throw Error('request_not_saved');
       }
     }
-    for (const input of blocked.values()) {
-      results.set(attemptKey(input), {
-        status: 'unknown',
-        reason: 'previous_request'
-      });
+    for (const { input, result } of previous) {
+      results.set(
+        attemptKey(input),
+        result.status === 'rated'
+          ? { ...result, recovered: true }
+          : { status: 'unknown', reason: 'previous_request' }
+      );
     }
-    targets = [...batch, ...blocked.values()];
+    targets = [...batch, ...previous.map(({ input }) => input)];
     selected.clear();
     return batch;
   }
@@ -1034,11 +1036,6 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
         return;
       }
       results.set(key, result);
-      if (SETTLED.has(result.status)) {
-        settled.add(key);
-      } else {
-        settled.delete(key);
-      }
       if (result.status !== 'rated') {
         accepted.delete(key);
       } else if (!input.replace_manual && action === 'submit') {
@@ -1058,6 +1055,14 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   function compareAgain() {
     if (loading || busy) {
       return;
+    }
+    // A recovered grade permits another paid request only after it was shown.
+    for (const [key, result] of results) {
+      if (SETTLED.has(result.status)) {
+        settled.add(key);
+      } else {
+        settled.delete(key);
+      }
     }
     targets = [];
     results.clear();
@@ -1208,6 +1213,11 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
           : ''}
         ${row.replace_manual ? ' · 수동 등급 교체' : ''}
       </label>
+      ${data?.recovered
+        ? html`<div class="ui-notice">
+            지난 요청에서 등급을 복구해 다시 전송하지 않았습니다.
+          </div>`
+        : ''}
       ${BASIS[data?.reason] || data?.reason || ''}${historyRow(data?.record)}
       ${rated
         ? html`${assignmentDetails(

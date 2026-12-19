@@ -842,6 +842,135 @@ test.for(['stop', 'close', 'http_401'])(
   }
 );
 
+test.for(['timeout', 'close'])(
+  'shows the recovered grade after %s before allowing a new paid request',
+  async (interruption, context) => {
+    const scope = { root_dir: 'one' };
+    dialogFixture(context, scope);
+    /** @type {any[]} */
+    const calls = [];
+    /** @type {()=>void} */
+    let release = () => {};
+    const first = new Promise((resolve) => {
+      release = () => resolve({ status: 'unknown', reason: 'timeout' });
+    });
+    const open = () =>
+      openDifficulty(
+        async (/** @type {string} */ type, /** @type {any} */ input) => {
+          if (type === 'difficulty-preview') {
+            return groupFor('one', [NEW, PENDING]);
+          }
+          calls.push(input);
+          if (calls.length === 1) {
+            return first;
+          }
+          return {
+            status: 'rated',
+            record: { grade: 'simple', source: 'jev' }
+          };
+        },
+        scope
+      );
+    open();
+    await flush();
+    checkbox(NEW.id).click();
+    buttonFor('1건 판정').click();
+    await flush();
+    if (interruption === 'close') {
+      currentDialog().dispatchEvent(new Event('close'));
+      open();
+    }
+    release();
+    await flush();
+    if (interruption === 'timeout') {
+      buttonFor('목록으로').click();
+      await flush();
+    }
+
+    checkbox('전체 선택').click();
+    buttonFor('2건 판정').click();
+    await flush();
+
+    expect(calls).toMatchObject([
+      { action: 'submit', id: NEW.id },
+      { action: 'lookup', id: NEW.id, request_id: calls[0].request_id },
+      { action: 'submit', id: PENDING.id }
+    ]);
+    expect(calls[2].request_id).not.toBe(calls[0].request_id);
+    expect(checkbox(NEW.id).checked).toBe(false);
+    expect(checkbox(NEW.id).parentElement?.textContent).toContain('단순');
+    expect(
+      checkbox(NEW.id).closest('.difficulty-entry')?.textContent
+    ).toContain('복구');
+    expect(checkbox(PENDING.id).checked).toBe(true);
+    buttonFor('목록으로').click();
+    await flush();
+    checkbox(NEW.id).click();
+    buttonFor('1건 판정').click();
+    await flush();
+    expect(calls).toHaveLength(4);
+    expect(calls[3]).toMatchObject({ action: 'submit', id: NEW.id });
+    expect(calls[3].request_id).not.toBe(calls[0].request_id);
+  }
+);
+
+test('keeps every unseen grade recoverable after a failed save and applies only the chosen request', async (context) => {
+  const scope = { root_dir: 'one' };
+  const storage = dialogFixture(context, scope);
+  for (const request_id of ['first', 'second']) {
+    const target = {
+      ...scope,
+      id: NEW.id,
+      version: NEW.version,
+      bulk: 'worker',
+      request_id
+    };
+    localStorage.setItem(
+      storage + '.' + request_id,
+      JSON.stringify({ request_id, targets: [target] })
+    );
+  }
+  /** @type {any[]} */
+  const calls = [];
+  openDifficulty(
+    async (/** @type {string} */ type, /** @type {any} */ input) => {
+      if (type === 'difficulty-preview') {
+        return groupFor('one', [NEW, PENDING]);
+      }
+      calls.push(input);
+      if (input.action === 'lookup') {
+        const grade = input.request_id === 'first' ? 'simple' : 'complex';
+        return { status: 'rated', record: { grade, source: 'jev' } };
+      }
+      return { status: input.action === 'apply' ? 'applied' : 'failed' };
+    },
+    scope
+  );
+  await flush();
+  checkbox('전체 선택').click();
+  vi.spyOn(STORAGE_API, 'setItem').mockImplementationOnce(() => {
+    throw Error('quota');
+  });
+  buttonFor('2건 판정').click();
+  await flush();
+  expect(calls.every((input) => input.action === 'lookup')).toBe(true);
+
+  buttonFor('2건 판정').click();
+  await flush();
+
+  expect(calls.filter((input) => input.action === 'submit')).toMatchObject([
+    { id: PENDING.id }
+  ]);
+  expect(buttonFor('선택한 판정 반영').disabled).toBe(true);
+  expect(checkbox('단순').checked).toBe(false);
+  checkbox('복잡').click();
+  buttonFor('선택한 판정 반영').click();
+  await flush();
+  expect(calls.filter((input) => input.action === 'apply')).toMatchObject([
+    { id: NEW.id, request_id: 'second' }
+  ]);
+});
+
 test.for(['submit', 'apply'])(
   'checks only overlapping attempts across scopes after a lost %s response',
   async (lost, context) => {
