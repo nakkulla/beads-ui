@@ -234,7 +234,7 @@ export async function placeBundleInQueue(workspace_key, input) {
   const selection = input.shared_selection;
   if (
     !refusal &&
-    (input.shared_request || selection || input.auto_position) &&
+    (input.shared_request || selection) &&
     ((selection
       ? !checked_steps.every(
           (entry, i) =>

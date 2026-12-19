@@ -594,8 +594,15 @@ function conflictQueue(mode) {
   return store;
 }
 
-function sharedQueue() {
+/** @param {boolean} [ordinary_first] */
+function sharedQueue(ordinary_first = false) {
   const store = conflictQueue('append');
+  if (ordinary_first) {
+    vi.mocked(workerAttach.checkWorkerQueueAdmission).mockResolvedValueOnce({
+      ok: true,
+      issue: issueRow('B')
+    });
+  }
   vi.mocked(workerAttach.checkWorkerQueueAdmission).mockResolvedValueOnce({
     ok: true,
     issue: issueRow('A'),
@@ -643,6 +650,31 @@ test.each([
     expect(
       store.snapshot(WS).serial_lanes[1].entries.map((entry) => entry.bead_id)
     ).toEqual(ids);
+  }
+);
+
+test.each([{ ids: ['A', 'B'] }, { ids: ['B', 'A'] }])(
+  'registers a mixed automatic WS bundle in selection order $ids',
+  async ({ ids }) => {
+    const store = sharedQueue(ids[0] === 'B');
+    const socket = /** @type {any} */ ({ send: vi.fn() });
+    setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+    __setPlacementServiceForTest(null);
+
+    await handleWorkerQueuePlaceBundle(socket, {
+      id: 'mixed-auto',
+      type: 'worker-queue-place-bundle',
+      payload: {
+        auto_position: true,
+        bead_ids: ids,
+        expected_revision: store.snapshot(WS).revision
+      }
+    });
+
+    expect(JSON.parse(socket.send.mock.calls[0][0]).payload).toMatchObject({
+      applied: true
+    });
+    expect(store.snapshot(WS).queue.map((entry) => entry.bead_id)).toEqual(ids);
   }
 );
 
