@@ -97,7 +97,7 @@ test('renders independent identity and execution chips and omits missing histori
   expect(host.textContent).toBe('');
 });
 
-test('includes pending pairs in every bulk mode while keeping filters distinct and manual replacement individual', () => {
+test('intersects explicit choices with the eligible pairs in each scope', () => {
   const rated = { ...ITEM, editable: true, fields: { summary: 'title' } };
   const manual = {
     ...rated,
@@ -139,19 +139,17 @@ test('includes pending pairs in every bulk mode while keeping filters distinct a
     rows,
     'filtered',
     { visible: selected, grade: 'unrated' },
-    new Set()
+    selected
   );
 
   expect(filtered).toEqual([unrated]);
   expect(selectTargets(rows, 'filtered', filter, selected)).toEqual([]);
-  expect(selectTargets(rows, 'filtered', {}, selected)).toHaveLength(3);
+  expect(selectTargets(rows, 'filtered', {}, selected)).toHaveLength(2);
   expect(
     selectTargets(rows, 'filtered', { grade: 'pending' }, selected)
   ).toEqual([pending]);
-  expect(
-    selectTargets(rows, 'unrated', {}, new Set()).map((row) => row.root_dir)
-  ).toEqual(['one', 'two', 'one']);
-  expect(selectTargets(rows, 'selected', {}, selected)).toEqual([
+  expect(selectTargets(rows, 'unrated', {}, new Set())).toEqual([]);
+  expect(selectTargets(rows, 'unrated', {}, selected)).toEqual([
     unrated,
     pending
   ]);
@@ -186,16 +184,36 @@ function buttonFor(text) {
   return button;
 }
 
+/** @param {string} text */
+function checkbox(text) {
+  const input = Array.from(currentDialog().querySelectorAll('input')).find(
+    (item) => item.parentElement?.textContent?.includes(text)
+  );
+  if (!input) {
+    throw Error('Missing checkbox ' + text);
+  }
+  return input;
+}
+
 /** @param {import('vitest').TestContext} context
  * @param {any} scope */
 function dialogFixture(context, scope) {
   const storage = 'bdui.difficulty.' + JSON.stringify(scope);
   context.onTestFinished(() => {
     document.querySelector('.difficulty-dialog')?.remove();
-    localStorage.removeItem(storage);
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(storage)) {
+        localStorage.removeItem(key);
+      }
+    }
   });
   return storage;
 }
+
+const STORAGE_API = Object.hasOwn(localStorage, 'getItem')
+  ? localStorage
+  : Storage.prototype;
 
 /** @param {import('vitest').TestContext} context */
 function monitorClock(context) {
@@ -268,9 +286,7 @@ test('shows the first monitor group in place while four reads proceed and confir
 
   await vi.advanceTimersByTimeAsync(1000);
   const dialog = currentDialog();
-  const details = /** @type {HTMLDetailsElement} */ (
-    dialog.querySelector('details')
-  );
+  const first = checkbox(NEW.id);
 
   expect(reads).toEqual([
     { all: true, stage: 'roots' },
@@ -278,32 +294,34 @@ test('shows the first monitor group in place while four reads proceed and confir
   ]);
   expect(peak).toBe(4);
   expect(dialog.textContent).toContain('1/5');
-  expect(dialog.textContent).toContain('잠정');
-  expect(details.textContent).toContain(NEW.id);
-  details.open = true;
-  expect(dialog.querySelector('input')?.disabled).toBe(true);
-  expect(buttonFor('선택한 이슈').disabled).toBe(true);
-  const early = buttonFor('2건 판정');
+  expect(first.disabled).toBe(true);
+  expect(checkbox('전체 선택').disabled).toBe(true);
+  expect(buttonFor('현재 필터').disabled).toBe(true);
+  const early = buttonFor('0건 판정');
   expect(early.disabled).toBe(true);
   early.click();
   early.dispatchEvent(new Event('click'));
   await vi.advanceTimersByTimeAsync(6999);
   expect(actions).toEqual([]);
   expect(dialog.textContent).toContain('4/5');
-  expect(dialog.textContent).toMatch(/empty\s*·\s*미리보기 0건/u);
-  expect(buttonFor('3건 판정').disabled).toBe(true);
+  expect(dialog.textContent).toMatch(/empty\s*·\s*미리보기\s+0건/u);
+  expect(buttonFor('0건 판정').disabled).toBe(true);
   await vi.advanceTimersByTimeAsync(1);
   expect(dialog.textContent).toContain('5/5');
-  expect(buttonFor('4건 판정').disabled).toBe(false);
+  expect(buttonFor('0건 판정').disabled).toBe(true);
   expect(dialog.textContent).toMatch(/broken.*조회 실패.*제외/su);
-  expect(dialog.querySelector('details')).toBe(details);
-  expect(details.open).toBe(true);
-  const skip = Array.from(dialog.querySelectorAll('input')).find((input) =>
-    input.parentElement?.textContent?.includes('skip')
-  );
-  skip?.click();
-  buttonFor('현재 필터 결과').click();
-  buttonFor('2건 판정').click();
+  expect(first).toBe(checkbox(NEW.id));
+  expect(first.closest('details:not([open])')).toBeNull();
+  checkbox('전체 선택').click();
+  expect(buttonFor('4건 판정').disabled).toBe(false);
+  checkbox('skip').click();
+  checkbox('skip').click();
+  expect(buttonFor('3건 판정').disabled).toBe(false);
+  buttonFor('현재 필터').click();
+  buttonFor('미판정').click();
+  const submit = buttonFor('2건 판정');
+  submit.click();
+  submit.click();
   await vi.advanceTimersByTimeAsync(0);
   expect(actions).toMatchObject([
     {
@@ -426,11 +444,12 @@ test.for(['close', 'reload'])(
       '/d',
       ...(operation === 'reload' ? ['/new'] : [])
     ]);
-    expect(actions).toEqual(
-      operation === 'reload' ? [{ ...target, action: 'lookup' }] : []
-    );
+    expect(actions).toEqual([]);
     if (operation === 'reload') {
-      expect(buttonFor('새 비교').disabled).toBe(true);
+      buttonFor('지난 결과 보기').click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(actions).toEqual([{ ...target, action: 'lookup' }]);
+      expect(buttonFor('목록으로').disabled).toBe(false);
       expect(currentDialog().textContent).toContain('결과 미확인');
     }
   }
@@ -458,10 +477,11 @@ test('excludes duplicate group replies and foreign rows without adding them to a
 
   await flush();
 
-  expect(currentDialog().querySelectorAll('details')).toHaveLength(1);
+  expect(checkbox(NEW.id).disabled).toBe(false);
   for (const root of ['/foreign', '/duplicate', '/wrong']) {
     expect(currentDialog().textContent).toContain(root);
   }
+  checkbox('전체 선택').click();
   expect(buttonFor('1건 판정').disabled).toBe(false);
 });
 
@@ -482,14 +502,19 @@ test.for([
   }
 );
 
-test('shows pending costs, exclusion reasons and final fields and removes excluded monitor repositories from the count', async (context) => {
+test('keeps costs and exclusions outside a folded narrow-screen preview and refolds after a target change', async (context) => {
   const scope = { all: true };
   dialogFixture(context, scope);
+  vi.stubGlobal('innerWidth', 320);
+  context.onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const fields = { ...NEW.fields, summary: '작업 '.repeat(400) };
   const groups = [
     {
       root_dir: 'one',
       rows: [
-        NEW,
+        { ...NEW, fields },
         PENDING,
         { ...NEW, id: 'A-3', fields: null, exclusion: 'insufficient_evidence' }
       ]
@@ -504,16 +529,24 @@ test('shows pending costs, exclusion reasons and final fields and removes exclud
     document.querySelector('.difficulty-dialog')
   );
 
-  expect(buttonFor('미판정·판정 보류').getAttribute('aria-pressed')).toBe(
-    'true'
+  checkbox('전체 선택').click();
+  const preview = /** @type {HTMLDetailsElement} */ (
+    dialog.querySelector('details')
   );
+  expect(preview.querySelector('summary')?.textContent).toContain(
+    '보낼 글 3건'
+  );
+  expect(preview.open).toBe(false);
+  expect(preview.contains(buttonFor('3건 판정'))).toBe(false);
+  expect(preview.textContent).not.toMatch(/비용|조회 실패/u);
   expect(buttonFor('3건 판정').disabled).toBe(false);
-  expect(dialog.textContent).toContain('보류 2건');
+  expect(dialog.textContent).toContain('이전 등급 없음 2건');
   expect(dialog.textContent).toContain('추가 비용');
   expect(dialog.textContent).toContain('판단 근거 부족');
   expect(dialog.textContent).toContain('조회 실패');
-  for (const field of Object.values(NEW.fields)) {
-    expect(dialog.textContent).toContain(field);
+  preview.open = true;
+  for (const field of Object.values(fields)) {
+    expect(preview.textContent).toContain(field);
   }
   const roots = dialog.querySelectorAll('label > input[type=checkbox]');
   const second = Array.from(roots).find((el) =>
@@ -521,64 +554,176 @@ test('shows pending costs, exclusion reasons and final fields and removes exclud
   );
   /** @type {HTMLInputElement} */ (second).click();
   expect(buttonFor('2건 판정').disabled).toBe(false);
-  expect(dialog.textContent).toContain('보류 1건');
+  expect(dialog.textContent).toContain('이전 등급 없음 1건');
+  expect(dialog.querySelector('details')?.open).toBe(false);
+  checkbox('전체 선택').click();
+  expect(buttonFor('0건 판정').disabled).toBe(true);
 });
 
-test('restores a pending worker request by lookup and only sends again after a new comparison and explicit confirmation', async (context) => {
+test('opens old worker results only on request and preserves new checks on return', async (context) => {
   const scope = { root_dir: 'one' };
   const storage = dialogFixture(context, scope);
+  const old = {
+    ...scope,
+    id: PENDING.id,
+    version: PENDING.version,
+    request_id: 'previous',
+    bulk: 'worker'
+  };
+  localStorage.setItem(
+    storage,
+    JSON.stringify({ request_id: old.request_id, targets: [old] })
+  );
   /** @type {any[]} */
   const calls = [];
-  let reads = 0;
-  const open = () =>
-    openDifficulty(
-      async (/** @type {string} */ type, /** @type {any} */ input) => {
-        if (type === 'difficulty-preview') {
-          reads++;
-          return { groups: [{ root_dir: 'one', rows: [NEW] }] };
-        }
-        calls.push(input);
-        return { status: 'pending' };
-      },
-      scope
-    );
+  const read = vi.spyOn(STORAGE_API, 'getItem');
+  context.onTestFinished(() => {
+    read.mockRestore();
+  });
 
-  open();
+  openDifficulty(
+    async (/** @type {string} */ type, /** @type {any} */ input) => {
+      if (type === 'difficulty-preview') {
+        return groupFor('one', [NEW, PENDING]);
+      }
+      calls.push(input);
+      return { status: 'pending' };
+    },
+    scope
+  );
   await flush();
+  buttonFor('목록 다시 조회').click();
+  await flush();
+
+  expect(read).not.toHaveBeenCalledWith(storage);
+  expect(calls).toEqual([]);
+  expect(buttonFor('0건 판정').disabled).toBe(true);
+  checkbox(NEW.id).click();
+  buttonFor('지난 결과 보기').click();
+  await flush();
+  expect(calls).toEqual([{ ...old, action: 'lookup' }]);
+  expect(currentDialog().textContent).toContain('이전 등급 없음');
+  buttonFor('목록으로').click();
+  await flush();
+  expect(checkbox(NEW.id).checked).toBe(true);
   const first = buttonFor('1건 판정');
   first.click();
   first.click();
   await flush();
-  document
-    .querySelector('.difficulty-dialog')
-    ?.dispatchEvent(new Event('close'));
-  open();
-  await flush();
-
-  expect(calls.map((input) => input.action)).toEqual(['submit', 'lookup']);
-  expect(calls[1].request_id).toBe(calls[0].request_id);
-  expect(document.querySelector('.difficulty-dialog')?.textContent).toContain(
-    '판정 보류'
-  );
-  expect(localStorage.getItem(storage)).not.toContain(NEW.fields.summary);
-  buttonFor('새 비교').click();
-  await flush();
-  expect(reads).toBe(3);
   expect(calls).toHaveLength(2);
-  expect(document.querySelector('.difficulty-dialog')?.textContent).toContain(
-    '보류 1건'
-  );
-  buttonFor('1건 판정').click();
-  await flush();
-  expect(calls[2]).toMatchObject({
+  expect(calls[1]).toMatchObject({
     action: 'submit',
     confirmed: true,
     bulk: 'worker',
-    version: NEW.version
+    version: NEW.version,
+    id: NEW.id
   });
-  expect(calls[2].request_id).not.toBe(calls[0].request_id);
-  expect(calls).toHaveLength(3);
+  expect(calls[1].request_id).not.toBe(old.request_id);
+  expect(currentDialog().textContent).toContain('등급 없는 응답');
+  expect(buttonFor('선택한 판정 반영').disabled).toBe(true);
+  expect(localStorage.getItem(storage)).toContain(old.request_id);
+  for (let i = 0; i < localStorage.length; i++) {
+    expect(localStorage.getItem(localStorage.key(i) || '')).not.toContain(
+      NEW.fields.summary
+    );
+  }
 });
+
+test('rejects a saved request outside the selected workspace without looking it up', async (context) => {
+  const scope = { root_dir: 'one' };
+  const storage = dialogFixture(context, scope);
+  const target = {
+    request_id: 'old',
+    id: NEW.id,
+    root_dir: 'two',
+    bulk: 'worker',
+    version: NEW.version
+  };
+  localStorage.setItem(
+    storage,
+    JSON.stringify({ request_id: 'old', targets: [target] })
+  );
+  const transport = vi.fn(async () => groupFor('one'));
+
+  openDifficulty(transport, scope);
+  await flush();
+  buttonFor('지난 결과 보기').click();
+  await flush();
+
+  expect(transport).toHaveBeenCalledTimes(1);
+  expect(currentDialog().textContent).toMatch(/저장.*확인/u);
+  expect(checkbox(NEW.id).disabled).toBe(false);
+});
+
+test('leaves all checked rows unsent when the request cannot be saved', async (context) => {
+  const scope = { root_dir: 'one' };
+  dialogFixture(context, scope);
+  const transport = vi.fn(async () => groupFor('one', [NEW, PENDING]));
+  const save = vi.spyOn(STORAGE_API, 'setItem').mockImplementation(() => {
+    throw Error('quota');
+  });
+  context.onTestFinished(() => {
+    save.mockRestore();
+  });
+
+  openDifficulty(transport, scope);
+  await flush();
+  checkbox('전체 선택').click();
+  buttonFor('2건 판정').click();
+  await flush();
+
+  expect(transport).toHaveBeenCalledTimes(1);
+  expect(currentDialog().textContent).toContain('전송하지 않았습니다');
+  expect(buttonFor('2건 판정').disabled).toBe(false);
+});
+
+test.for([true, false])(
+  'requires an individual choice and a separate apply for manual replacement (%s)',
+  async (manual, context) => {
+    const scope = { id: ITEM.id, root_dir: ITEM.root_dir };
+    dialogFixture(context, scope);
+    const row = {
+      ...NEW,
+      difficulty: { ...ITEM.difficulty, values: {} },
+      manual: manual ? { grade: 'complex', source: 'manual' } : null
+    };
+    /** @type {any[]} */
+    const calls = [];
+    openDifficulty(
+      async (/** @type {string} */ type, /** @type {any} */ input) => {
+        if (type === 'difficulty-preview') {
+          return groupFor('one', [row]);
+        }
+        calls.push(input);
+        return input.action === 'apply'
+          ? { status: 'applied' }
+          : { status: 'rated', record: { grade: 'simple', source: 'jev' } };
+      },
+      scope
+    );
+    await flush();
+
+    expect(buttonFor('0건 판정').disabled).toBe(true);
+    checkbox(ITEM.id).click();
+    expect(currentDialog().querySelector('details')?.open).toBe(true);
+    buttonFor('1건 판정').click();
+    await flush();
+
+    expect(calls).toMatchObject([{ action: 'submit', replace_manual: manual }]);
+    expect(buttonFor('선택한 판정 반영').disabled).toBe(manual);
+    if (manual) {
+      checkbox(ITEM.id).click();
+    }
+    buttonFor('선택한 판정 반영').click();
+    await flush();
+    expect(calls[1]).toMatchObject({
+      action: 'apply',
+      request_id: calls[0].request_id,
+      replace_manual: manual
+    });
+    expect(calls).toHaveLength(2);
+  }
+);
 
 test('permits lookup alone after a lost reply and only applies the selected successful proposal', async (context) => {
   const scope = { root_dir: 'one' };
@@ -603,10 +748,11 @@ test('permits lookup alone after a lost reply and only applies the selected succ
   );
   await flush();
 
+  checkbox('전체 선택').click();
   buttonFor('2건 판정').click();
   await flush();
 
-  expect(buttonFor('새 비교').disabled).toBe(true);
+  expect(buttonFor('목록으로').disabled).toBe(false);
   buttonFor('결과 다시 조회').click();
   await flush();
   buttonFor('선택한 판정 반영').click();
@@ -619,6 +765,148 @@ test('permits lookup alone after a lost reply and only applies the selected succ
     ['apply', NEW.id]
   ]);
 });
+
+test.for(['stop', 'close', 'http_401'])(
+  'recovers unsent rows after %s without repeating the first request',
+  async (operation, context) => {
+    const scope = { root_dir: 'one' };
+    dialogFixture(context, scope);
+    /** @type {(value:any)=>void} */
+    let release = () => {};
+    const first = new Promise((resolve) => {
+      release = resolve;
+    });
+    /** @type {any[]} */
+    const calls = [];
+    const open = () =>
+      openDifficulty(
+        async (/** @type {string} */ type, /** @type {any} */ input) => {
+          if (type === 'difficulty-preview') {
+            return groupFor('one', [NEW, PENDING]);
+          }
+          calls.push(input);
+          if (input.action === 'lookup') {
+            return { status: input.id === NEW.id ? 'unknown' : 'missing' };
+          }
+          if (input.action === 'stop') {
+            return { status: 'stopped' };
+          }
+          return input.id === NEW.id ? first : { status: 'failed' };
+        },
+        scope
+      );
+    open();
+    await flush();
+    checkbox('전체 선택').click();
+    buttonFor('2건 판정').click();
+    await flush();
+
+    if (operation === 'close') {
+      currentDialog().dispatchEvent(new Event('close'));
+      open();
+      await flush();
+    } else if (operation === 'stop') {
+      buttonFor('미전송 중단').click();
+    }
+    release(
+      operation === 'http_401'
+        ? { status: 'failed', reason: operation }
+        : { status: 'unknown', reason: 'timeout' }
+    );
+    await flush();
+
+    expect(calls.filter((input) => input.action === 'submit')).toHaveLength(1);
+    if (operation === 'close') {
+      expect(buttonFor('0건 판정').disabled).toBe(true);
+      buttonFor('지난 결과 보기').click();
+      await flush();
+      expect(
+        calls
+          .filter((input) => input.action === 'lookup')
+          .every((input) => input.request_id === calls[0].request_id)
+      ).toBe(true);
+    }
+    expect(currentDialog().textContent).toContain('다시 선택 가능');
+    if (operation !== 'http_401') {
+      expect(currentDialog().textContent).toContain('결과 미확인');
+    }
+    buttonFor('목록으로').click();
+    await flush();
+    expect(buttonFor('0건 판정').disabled).toBe(true);
+    checkbox(PENDING.id).click();
+    buttonFor('1건 판정').click();
+    await flush();
+    const sent = calls.filter((input) => input.action === 'submit');
+    expect(sent.map((input) => input.id)).toEqual([NEW.id, PENDING.id]);
+    expect(sent[1].request_id).not.toBe(sent[0].request_id);
+  }
+);
+
+test.for(['submit', 'apply'])(
+  'checks only overlapping attempts across scopes after a lost %s response',
+  async (lost, context) => {
+    const worker = { root_dir: 'one' };
+    const monitor = { all: true };
+    dialogFixture(context, worker);
+    dialogFixture(context, monitor);
+    /** @type {any[]} */
+    const calls = [];
+    const transport = async (
+      /** @type {string} */ type,
+      /** @type {any} */ input
+    ) => {
+      if (type === 'difficulty-preview') {
+        return groupFor('one', [NEW, PENDING]);
+      }
+      calls.push(input);
+      if (input.action === 'lookup' || input.action === lost) {
+        throw Error('closed');
+      }
+      return { status: 'rated', record: { grade: 'simple', source: 'jev' } };
+    };
+    openDifficulty(transport, worker);
+    await flush();
+    checkbox(NEW.id).click();
+    buttonFor('1건 판정').click();
+    await flush();
+    if (lost === 'apply') {
+      buttonFor('선택한 판정 반영').click();
+      await flush();
+    }
+    expect(currentDialog().textContent).toContain('결과 미확인');
+    currentDialog().dispatchEvent(new Event('close'));
+
+    openDifficulty(transport, monitor);
+    await flush();
+    checkbox('전체 선택').click();
+    buttonFor('2건 판정').click();
+    await flush();
+
+    expect(calls.slice(-2)).toMatchObject([
+      {
+        action: 'lookup',
+        id: NEW.id,
+        request_id: calls[0].request_id,
+        bulk: 'worker'
+      },
+      { action: 'submit', id: PENDING.id, bulk: 'monitor' }
+    ]);
+    expect(calls.filter((input) => input.action === 'submit')).toHaveLength(2);
+    expect(currentDialog().textContent).toContain('결과 미확인');
+    currentDialog().dispatchEvent(new Event('close'));
+    openDifficulty(transport, worker);
+    await flush();
+    buttonFor('지난 결과 보기').click();
+    await flush();
+    expect(calls.at(-1)).toMatchObject({
+      action: 'lookup',
+      request_id: calls[0].request_id
+    });
+    expect(calls.filter((input) => input.action === 'apply')).toHaveLength(
+      lost === 'apply' ? 1 : 0
+    );
+  }
+);
 
 test('separates unresolved, planned and launched controllers', () => {
   const host = document.createElement('div');
@@ -781,10 +1069,7 @@ test('submits only the visible unrated selection with its monitor scope after co
   ];
   /** @type {any[]} */
   const calls = [];
-  context.onTestFinished(() => {
-    document.querySelector('.difficulty-dialog')?.remove();
-    localStorage.removeItem('bdui.difficulty.' + JSON.stringify(scope));
-  });
+  dialogFixture(context, scope);
   openDifficulty(
     async (/** @type {string} */ type, /** @type {any} */ input) => {
       if (type === 'difficulty-preview') {
@@ -803,10 +1088,15 @@ test('submits only the visible unrated selection with its monitor scope after co
   const submit = () =>
     /** @type {HTMLButtonElement} */ (dialog.querySelector('.op-btn--primary'));
 
-  expect(submit().textContent).toContain('2건 판정');
-  dialog
-    .querySelectorAll('button[aria-pressed]')[2]
-    .dispatchEvent(new Event('click'));
+  expect(submit().textContent).toContain('0건 판정');
+  buttonFor('현재 필터').click();
+  expect(submit().disabled).toBe(true);
+  buttonFor('미판정').click();
+  checkbox('A-1').click();
+  checkbox('A-2').click();
+  buttonFor('현재 필터').click();
+  buttonFor('미판정').click();
+  expect(checkbox('A-1').checked).toBe(false);
   expect(submit().textContent).toContain('1건 판정');
   expect(dialog.textContent?.replace(/\s+/gu, ' ')).toContain(
     '대상 1건 · 제외 2건'
@@ -814,6 +1104,7 @@ test('submits only the visible unrated selection with its monitor scope after co
   expect(dialog.textContent).toContain('판본 미확정');
   expect(calls).toEqual([]);
   submit().click();
+  await flush();
 
   expect(calls).toMatchObject([
     { action: 'submit', bulk: 'monitor', id: 'A-2', confirmed: true }
@@ -851,7 +1142,7 @@ test('opens the empty waiting lane selection without sending and keeps a read-on
   const dialog = document.querySelector('.difficulty-dialog');
 
   expect(dialog?.querySelector('.op-btn--primary')?.textContent).toContain(
-    '1건 판정'
+    '0건 판정'
   );
   expect(dialog?.textContent).toContain('조회 실패');
   await expect(
