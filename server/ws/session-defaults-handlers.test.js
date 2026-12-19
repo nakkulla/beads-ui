@@ -221,6 +221,10 @@ describe('session defaults preset identity', () => {
       });
     kvSetJsonAtRoot.mockImplementation(async () => {
       expect(store.snapshot(WS_OTHER).applied_exec_preset).toBeNull();
+      store.setOrchestrationDefaults(WS_OTHER, {
+        expected_revision: 3,
+        values: { orchestration_effort: null }
+      });
       return { ok: true };
     });
 
@@ -230,10 +234,17 @@ describe('session defaults preset identity', () => {
       [WS_OTHER, { expected_revision: 1, applies_to: ['general'] }],
       [WS_OTHER, { expected_revision: 2, applies_to: ['general'] }]
     ]);
-    expect(store.snapshot(WS_OTHER).applied_exec_preset).toBeNull();
+    expect(store.snapshot(WS_OTHER)).toMatchObject({
+      applied_exec_preset: null,
+      revision: 4
+    });
     expect(sent.at(-1)).toMatchObject({
       ok: true,
-      payload: { values: { impl_runtime: 'claude' } }
+      payload: {
+        root_dir: WS_OTHER,
+        preset_clear: { before: 2, after: 3 },
+        values: { impl_runtime: 'claude' }
+      }
     });
   });
 
@@ -329,6 +340,7 @@ describe('session defaults preset identity', () => {
     expect(clearAppliedExecPreset).toHaveBeenCalledTimes(1);
     expect(store.snapshot(WS_OTHER).applied_exec_preset).toBeNull();
     expect(sent.at(-1).ok).toBe(true);
+    expect(sent.at(-1).payload).not.toHaveProperty('preset_clear');
   });
 
   test.each([

@@ -625,7 +625,7 @@ async function runPresetTarget(target, send, adopt, isCancelled) {
 async function runFormTarget(target, send, adopt, isCancelled) {
   /** @type {ApplyState} */
   const state = { kv: false, queue: false, detail: '' };
-  const queue_payload = target.queue_payload || {};
+  const queue_payload = { ...target.queue_payload };
   let cancelled = false;
   try {
     const kv_res =
@@ -652,6 +652,20 @@ async function runFormTarget(target, send, adopt, isCancelled) {
       state.queue = true;
       state.detail = '';
       return { result: judgeTarget(target, state), stopped: false, cancelled };
+    }
+    // Cross only our own preset clear. A gap could hide an intervening edit.
+    const clear = kv_res.preset_clear;
+    if (
+      isRecord(clear) &&
+      kv_res.root_dir === target.root_dir &&
+      queue_payload.root_dir === target.root_dir &&
+      Number.isSafeInteger(clear.before) &&
+      clear.before >= 0 &&
+      clear.before === queue_payload.expected_revision &&
+      Number.isSafeInteger(clear.after) &&
+      clear.after === clear.before + 1
+    ) {
+      queue_payload.expected_revision = clear.after;
     }
     const sendQueue =
       queueActionTransport(

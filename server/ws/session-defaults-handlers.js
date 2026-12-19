@@ -446,6 +446,8 @@ async function saveSessionDefaults(ws, req, target) {
     sendReply(ws, makeError(req, 'bad_request', reason));
     return;
   }
+  /** @type {{ before: number, after: number }|undefined} */
+  let preset_clear;
   try {
     const runtime = getWorkerRuntime();
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -471,6 +473,11 @@ async function saveSessionDefaults(ws, req, target) {
         applies_to
       });
       if (cleared.ok) {
+        // Capture only this successful CAS. Other queue writes can land during kv I/O.
+        preset_clear = {
+          before: queue.revision,
+          after: cleared.queue.revision
+        };
         break;
       }
       if (!cleared.conflict || attempt === 1) {
@@ -544,9 +551,12 @@ async function saveSessionDefaults(ws, req, target) {
   sendReply(
     ws,
     makeOk(req, {
+      ...(expected !== undefined || preset_clear
+        ? { root_dir: target.root }
+        : {}),
+      ...(preset_clear ? { preset_clear } : {}),
       ...(expected !== undefined
         ? {
-            root_dir: target.root,
             revision: settingsRevision(
               target.root,
               SESSION_DEFAULTS_KV_KEY,

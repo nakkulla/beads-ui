@@ -731,6 +731,69 @@ describe('runBulkApply preset path', () => {
 });
 
 describe('runBulkApply form path (UI-628r §4.2)', () => {
+  test('advances only the matching repo by its own single preset clear', async () => {
+    const rows = Object.entries({
+      '/a': 1,
+      '/b': 5,
+      '/stale': 3,
+      '/foreign': 1,
+      '/gap': 1,
+      '/legacy': 1
+    }).map(([root_dir, revision]) =>
+      row({ root_dir, revision, queue_actions: 1, assignment_version: 1 })
+    );
+    const { targets } = planBulkApply({
+      rows,
+      selected_roots: defaultSelectedRoots(rows),
+      preset_state: null,
+      preset_id: '',
+      form: formValues({ impl_runtime: 'claude' })
+    });
+    const cleared = (
+      /** @type {string} */ root_dir,
+      /** @type {number} */ before,
+      after = before + 1
+    ) => ({
+      ...KV_OK,
+      root_dir,
+      revision: 'settings',
+      preset_clear: { before, after }
+    });
+    /** @type {Map<string, object>} */
+    const replies = new Map([
+      ['/a', cleared('/a', 1)],
+      ['/b', cleared('/b', 5)],
+      ['/stale', cleared('/stale', 5)],
+      ['/foreign', cleared('/a', 1)],
+      ['/gap', cleared('/gap', 1, 4)],
+      ['/legacy', KV_OK]
+    ]);
+    const send = vi.fn(async (type, payload) =>
+      type === 'set-session-defaults'
+        ? replies.get(payload.root_dir)
+        : { applied: false, conflict: true, queue: { revision: 9 } }
+    );
+
+    const results = await runBulkApply({ targets, send, adopt: vi.fn() });
+
+    expect(
+      send.mock.calls
+        .filter(([type]) => type === 'worker-queue-set-orchestration-defaults')
+        .map(([, p]) => [p.root_dir, p.expected_revision])
+        .sort()
+    ).toEqual([
+      ['/a', 2],
+      ['/b', 6],
+      ['/foreign', 1],
+      ['/gap', 1],
+      ['/legacy', 1],
+      ['/stale', 3]
+    ]);
+    expect(results.map((result) => result.state)).toEqual(
+      rows.map(() => 'partial')
+    );
+  });
+
   test('stops a guarded form write without overwriting the updated profile', async () => {
     const plan = planBulkApply({
       rows: [row({ queue_actions: 1 })],
