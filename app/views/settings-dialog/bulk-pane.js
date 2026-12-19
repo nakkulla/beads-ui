@@ -53,7 +53,7 @@ import {
   loadAccountCatalog,
   policyAccountCatalog
 } from './account-catalog.js';
-import { createAssignmentControls } from './assignment-controls.js';
+import { assignmentCriteria } from './assignment-controls.js';
 import {
   appliedPresetProjected,
   observationBadge,
@@ -208,16 +208,6 @@ export function createBulkPane(host, options) {
   let section = 'execution';
   /** @type {import('./execution-subtabs.js').ExecutionSubtab} */
   let execution_subtab = options.executionSubtab || 'worker';
-  const assignment_controls = createAssignmentControls(
-    (type, payload) => options.transport(/** @type {any} */ (type), payload),
-    doRender,
-    (root, response) =>
-      adopted.set(root, {
-        ...response.queue,
-        session_defaults: response.values,
-        session_defaults_revision: response.session_revision
-      })
-  );
   let destroyed = false;
 
   /** Mutation response queues per repo (newer than the aggregate rows). */
@@ -1302,13 +1292,10 @@ export function createBulkPane(host, options) {
     const form = formOf(tab);
     const plan = presetPlan(tab);
     const holds = form.holdCounts();
-    return html`${assignment_controls.template(
-        tab === 'quick_fix' ? 'quick_fix' : 'general',
-        selectedRows().map((row) => ({
-          ...row,
-          auto_pool: options.autoPoolStore?.get()
-        }))
-      )}${presetBarTemplate(tab)}
+    return html`${assignmentCriteria({
+        ...selectedRows()[0],
+        auto_pool: options.autoPoolStore?.get()
+      })}${presetBarTemplate(tab)}
       ${appliedPresetTemplate(tab)} ${form.template(running !== null)}
       <div class="settings-dialog__bulk-hd settings-dialog__bulk-foot">
         <span class="settings-dialog__bulk-count" data-bulk-count

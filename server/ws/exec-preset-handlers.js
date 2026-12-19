@@ -32,6 +32,7 @@ import {
   normalizeAppliesTo,
   presetKeysFor,
   presetKvKeysFor,
+  unsupportedReviewReplacement,
   validateImplPresetSettings,
   validateImplSettings,
   validateOrchestrationPin
@@ -223,19 +224,26 @@ function handleMutation(ws, req, operation) {
             .snapshot()
             .presets.find((preset) => preset.id === input.id)
         : null;
-    if (operation === 'update' && input.assignment_version !== 1) {
+    if (operation === 'update') {
       const prior = coordinator()
         .snapshot()
         .presets.find((entry) => entry.id === input.id);
       if (
         prior &&
-        Object.entries(prior.settings).some(
-          ([key, value]) =>
-            (key === 'orchestration_runtime' ||
-              (key.startsWith('orchestration_') && value === 'auto') ||
-              (prior.applies_to === 'quick_fix' && value === 'auto')) &&
-            input.settings?.[key] !== value
-        )
+        (unsupportedReviewReplacement(
+          prior.settings,
+          Object.keys(prior.settings)
+        ) ||
+          (input.assignment_version !== 1 &&
+            Object.entries(prior.settings).some(
+              ([key, value]) =>
+                (key === 'orchestration_runtime' ||
+                  (key.startsWith('orchestration_') && value === 'auto') ||
+                  (prior.applies_to === 'quick_fix' &&
+                    !key.startsWith('impl_review_') &&
+                    value === 'auto')) &&
+                input.settings?.[key] !== value
+            )))
       ) {
         ws.send(
           JSON.stringify(
@@ -564,6 +572,23 @@ export async function handleApplyImplPreset(ws, req) {
     return;
   }
 
+  if (
+    unsupportedReviewReplacement(
+      current.data?.metadata,
+      projected.replaced_keys
+    )
+  ) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'revision_conflict',
+          '저장된 자동 리뷰 설정을 지원하는 설치가 필요합니다.'
+        )
+      )
+    );
+    return;
+  }
   // A person choosing a preset in the editor ends the chip's ownership, and
   // the restore point loses its meaning with it (design §4.4). Same argv, so
   // the pins and the end of chip ownership never land separately.
@@ -832,6 +857,18 @@ async function applyWorkspacePreset(ws, req, workspace_key) {
   // belong to no profile — keep whatever the workspace holds (design §4).
   const applies_to = normalizeAppliesTo(resolved.preset.applies_to);
   const kv_keys = presetKvKeysFor(applies_to);
+  if (!recipe && unsupportedReviewReplacement(read.value, kv_keys)) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'revision_conflict',
+          '저장된 자동 리뷰 설정을 지원하는 설치가 필요합니다.'
+        )
+      )
+    );
+    return;
+  }
   /** @type {Record<string, string|null>} */
   const patch = {};
   for (const canonical_key of presetKeysFor(applies_to)) {
@@ -1254,6 +1291,18 @@ async function runChipPresetToggle(ws, req, input) {
     return;
   }
 
+  if (unsupportedReviewReplacement(metadata, presetKeysFor(profile))) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'revision_conflict',
+          '저장된 자동 리뷰 설정을 지원하는 설치가 필요합니다.'
+        )
+      )
+    );
+    return;
+  }
   const restoring =
     metadata[CHIP_PRESET_SOURCE_KEY] === chip &&
     metadata[APPLIED_EXEC_PRESET_KEY] === preset_id;
@@ -1274,6 +1323,21 @@ async function runChipPresetToggle(ws, req, input) {
       } catch {
         // A broken keepsake is not a reason to refuse the click.
       }
+    }
+    if (
+      restore_point &&
+      unsupportedReviewReplacement(restore_point, presetKeysFor(profile))
+    ) {
+      ws.send(
+        JSON.stringify(
+          makeError(
+            req,
+            'revision_conflict',
+            '저장된 자동 리뷰 설정을 지원하는 설치가 필요합니다.'
+          )
+        )
+      );
+      return;
     }
     restore_fallback = restore_point === null;
     args = buildChipRestoreArgs(id, restore_point, profile);

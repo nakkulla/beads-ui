@@ -3824,6 +3824,7 @@ export function createDetailPanel(mount_element, options) {
             {
               metadata: effective.metadata,
               route: effective.workflow?.route,
+              review_selections: effective.workflow?.review_selections,
               controller_runtime: session_refs.find((entry) => entry.current)
                 ?.provider,
               workspace_values: execDefaults(),

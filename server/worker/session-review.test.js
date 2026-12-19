@@ -31,6 +31,25 @@ function confirm(values, answers, runtime = target.runtime) {
   );
 }
 
+test.each(['claude', 'codex', 'agy'])(
+  'accepts configured auto and forwards a separate automatic answer on %s',
+  async (runtime) => {
+    const plan = { model: 'auto', effort: 'auto' };
+    const gate = confirm(
+      { [runtime + '_spec_review_model']: 'auto' },
+      { plan },
+      runtime
+    );
+
+    const environment = await gate(runtime, 'fork', 'old');
+
+    expect(JSON.parse(environment.WORKFLOW_SESSION_REVIEW)).toEqual({
+      runtime,
+      plan
+    });
+  }
+);
+
 test('drops an answered stage once its stored default becomes valid', async () => {
   const gate = confirm(
     { codex_spec_review_model: 'opus' },

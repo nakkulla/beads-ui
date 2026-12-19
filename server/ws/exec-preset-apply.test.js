@@ -2609,6 +2609,44 @@ describe('chip-preset-toggle (design §4)', () => {
   });
 });
 
+test.each(['general', 'quick_fix'])(
+  'applies automatic review from %s to the canonical issue keys',
+  async (profile) => {
+    const { ws, sent } = fakeWs();
+    const settings = { impl_review_model: 'auto', impl_review_effort: 'auto' };
+    const preset_id = seedPreset(
+      ws,
+      sent,
+      settings,
+      profile === 'quick_fix' ? 'quick_fix' : 'general'
+    );
+    runBdJsonProjectedInWorkspace.mockResolvedValue({
+      ok: true,
+      data: {
+        id: 'UI-1',
+        metadata: {
+          route: profile === 'quick_fix' ? 'quick_fix' : 'spec_backed'
+        }
+      }
+    });
+    runBdInWorkspace.mockResolvedValue({ code: 0, stderr: '' });
+
+    await handleApplyImplPreset(ws, {
+      id: 'apply',
+      type: 'apply-impl-preset',
+      payload: { id: 'UI-1', preset_id, expected_revision: 1 }
+    });
+
+    expect(sent[0].payload.presets[0].settings).toEqual(settings);
+    expect(runBdInWorkspace.mock.calls[0][1]).toEqual(
+      expect.arrayContaining([
+        'impl_review_model=auto',
+        'impl_review_effort=auto'
+      ])
+    );
+  }
+);
+
 describe('agy presets (UI-ufgo Phase 4)', () => {
   test('stores a chosen agy id as its family and effort on save', () => {
     const { ws, sent } = fakeWs();

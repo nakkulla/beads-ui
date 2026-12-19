@@ -5709,6 +5709,15 @@ export function buildLanes(workspaces, workspaces_state, options) {
       interactive_by_bead.get(`${item.root_dir}\u0000${item.id}`) || [];
     const workspace = list.find((entry) => entry.root_dir === item.root_dir);
     const planned = workspace?.difficulty_assignments?.[item.id];
+    const head = workspace?.pr_observations?.[item.id]?.pr?.head_sha;
+    if (head && item.workflow?.review_selections) {
+      item.workflow = {
+        ...item.workflow,
+        review_selections: item.workflow.review_selections.filter(
+          (row) => row.gate !== 'implementation' || row.anchor === head
+        )
+      };
+    }
     const started = ['running', 'done', 'pr_wait'].includes(item.lane);
     const run = item.attempt_id
       ? workspace?.attempts?.[item.attempt_id]

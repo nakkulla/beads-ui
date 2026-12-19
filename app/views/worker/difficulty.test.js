@@ -1,5 +1,6 @@
 import { render } from 'lit-html';
 import { expect, test } from 'vitest';
+import { reviewFixture } from '../../../test/review-selection-fixture.js';
 import { previewSend } from '../../next/transport.js';
 import {
   assignmentChip,
@@ -8,6 +9,7 @@ import {
   selectTargets
 } from './difficulty.js';
 import { attributeChipsTemplate } from './lanes.js';
+import { reviewSelectionChip } from './review-selection.js';
 
 const ITEM = {
   id: 'A-1',
@@ -24,6 +26,30 @@ const ITEM = {
     mismatch: true
   }
 };
+
+test('opens a single read-only explanation for multiple review selections', () => {
+  const host = document.createElement('div');
+  const selections =
+    /** @type {import('../../../types/review-selection.js').ReviewSelection[]} */ (
+      ['spec', 'plan', 'implementation'].map((gate) => ({
+        ...reviewFixture(gate).record,
+        verdict: null,
+        reviewer: null
+      }))
+    );
+
+  render(reviewSelectionChip(selections), host);
+  const buttons = host.querySelectorAll('button');
+  buttons[0].click();
+
+  expect(buttons).toHaveLength(1);
+  const dialog = document.querySelector('dialog');
+  expect(dialog?.textContent).toContain('구현 리뷰');
+  expect(dialog?.textContent).toContain('작성 참여');
+  expect(dialog?.textContent).toContain('복잡');
+  expect(dialog?.textContent).not.toContain('완료');
+  dialog?.remove();
+});
 
 test('renders independent identity and execution chips and omits missing historical assignments', () => {
   const host = document.createElement('div');

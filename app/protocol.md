@@ -2443,11 +2443,12 @@ the pair back into the id for display. The review model keys also take `neon`.
   - `quick_fix` replaces eight session defaults and four controller queue keys
     with the route prefix.
 
-  A built-in combination uses `assignment_patch`, `assignment_version: 1`,
-  `applies_to`, and the expected queue and session revisions. Only the supplied
-  controller and implementation axes change. No user preset is created or
-  replaced. If a fixed quick fix model previously implied delegation, replacing
-  that model with auto preserves delegation explicitly.
+  Older clients can still send a partial change with `assignment_patch`,
+  `assignment_version: 1`, `applies_to`, and the expected queue and session
+  revisions. Only the supplied controller and implementation axes change. No
+  user preset is created or replaced. If a fixed quick fix model previously
+  implied delegation, replacing that model with auto preserves delegation
+  explicitly.
 
   A key the sparse preset omits is unset WITHIN its own profile; a key outside
   the profile never appears in the patch, so `workflow_mode`,
@@ -3023,3 +3024,17 @@ reading the workspace's `repo_health` kv key; dotfiles may keep writing it.
 
 Errors follow `{ code, message, details? }`. Common codes: `bad_request`
 (malformed payload / unknown type), `not_found`, `bd_error`, `unknown_type`.
+
+### Automatic review choices
+
+The `execution_defaults.review_auto` flags `model`, `effort` and `selection`
+advertise independent installed capabilities. The session review precheck also
+returns `review_auto`. Only supported review axes offer literal `auto`. An
+automatic reviewer chooses both provider and model. No review runtime key is
+persisted. Existing general and quick fix preset replacement scopes and the
+legacy partial `assignment_patch` validation are unchanged. The settings panes
+send only preset and individual changes.
+
+Optional `workflow.review_selections` contains current v1 selections matched
+against authorship and review rounds. Each row carries the public selection, a
+nullable verdict and a nullable observed reviewer. It grants no authority.

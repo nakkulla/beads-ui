@@ -2,7 +2,8 @@ import { html } from 'lit-html';
 import {
   IMPL_RUNTIME_OPTION_LABELS,
   REVIEWER_OPTION_LABELS,
-  resolveExecutionSettings
+  resolveExecutionSettings,
+  reviewChoices
 } from '../../utils/execution-defaults.js';
 import {
   IMPL_RUNTIMES,
@@ -573,6 +574,7 @@ function implModelGroups(runner_catalog, selected, runner_filter = null) {
  * force, not the value this one layer happens to hold.
  *
  * @param {{
+ *   review_auto?:Record<string,boolean>,
  *   selectedOf: (key: string) => string,
  *   effectiveOf: (key: string) => string,
  *   resolvedOf?: (key: string) => { resolution?: string, full_value?: string|null }|undefined,
@@ -652,13 +654,17 @@ export function execSettingRows(input) {
       groups = speedGroups(speed_tiers, selected);
       disabled = speed_tiers.length < 2;
     } else if (Object.hasOwn(REVIEW_EFFORT_PAIR, key)) {
-      groups = valueGroups(REVIEW_EFFORTS, selected);
+      groups = valueGroups(
+        reviewChoices(key, REVIEW_EFFORTS, input.review_auto),
+        selected,
+        { auto: '자동(auto)' }
+      );
       disabled = EFFORT_GATING_MODELS.includes(
         effectiveOf(REVIEW_EFFORT_PAIR[key])
       );
     } else {
       groups = valueGroups(
-        REVIEW_STEP_MODELS,
+        reviewChoices(key, REVIEW_STEP_MODELS, input.review_auto),
         selected,
         REVIEWER_OPTION_LABELS
       );
@@ -941,6 +947,7 @@ export function execSettingsTemplate(
   /** @param {string} key */
   const resolvedOf = (key) => resolved[key];
   const rows = execSettingRows({
+    review_auto: execution_defaults?.review_auto,
     selectedOf,
     effectiveOf,
     resolvedOf,

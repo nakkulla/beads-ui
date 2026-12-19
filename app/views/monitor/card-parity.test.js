@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
+import { reviewFixture } from '../../../test/review-selection-fixture.js';
 import {
   HOUR,
   NOW,
@@ -31,6 +32,26 @@ import {
   workerTransport,
   writeHubRecord
 } from './card-parity-fixture.js';
+
+test('shows the same current review choice on both boards', async () => {
+  const { metadata } = reviewFixture();
+  fixture.extra_rows = [
+    row('Q-9', { metadata: { ...metadata, route: 'quick_fix' } })
+  ];
+
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    queue: [...rawQueue().queue, { bead_id: 'Q-9', added_at: NOW }]
+  });
+
+  for (const tab of [worker, monitor]) {
+    expect(
+      cardsByBead(tab)
+        .get('Q-9')
+        ?.querySelector('[data-review-selection]')
+        ?.textContent?.trim()
+    ).toBe('구현 리뷰 선택 · Opus · high');
+  }
+});
 
 test('shows the recorded controller request in both running cards', async () => {
   const attempts = rawQueue().attempts;

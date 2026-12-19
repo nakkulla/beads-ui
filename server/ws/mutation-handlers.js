@@ -18,6 +18,7 @@ import {
   execSettingEnums,
   sessionDefaultEnums,
   splitAgyWorkflowModels,
+  unsupportedReviewReplacement,
   validateExecSpeeds,
   validateImplSettings,
   validateOrchestrationPin
@@ -409,6 +410,9 @@ async function beadSpeedWriteError(ws, id, patch) {
     return 'failed to read execution settings';
   }
   const metadata = { ...before.data.metadata };
+  if (unsupportedReviewReplacement(metadata, Object.keys(patch))) {
+    return '저장된 자동 리뷰 설정을 지원하는 설치가 필요합니다.';
+  }
   for (const [key, value] of Object.entries(patch)) {
     if (value) {
       metadata[key] = value;
@@ -516,6 +520,8 @@ export async function handleUpdateExecSettings(ws, req) {
   if (
     grouped ||
     key === 'orchestration_effort' ||
+    (key === 'impl_review_effort' &&
+      !execSettingEnums().impl_review_effort.includes('auto')) ||
     /^(orchestration|impl|spec_review|plan_review|impl_review)_(model|runtime|speed)$/.test(
       key
     )

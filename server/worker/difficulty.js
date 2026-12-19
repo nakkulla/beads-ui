@@ -468,7 +468,10 @@ export function resolveAssignment(
     if (typeof value === 'string') {
       workspace[k] = value;
     }
-    if (typeof proposed[k] === 'string') {
+    if (
+      typeof proposed[k] === 'string' &&
+      !(k.startsWith('impl_review_') && proposed[k] === 'auto')
+    ) {
       recommendation[k] = proposed[k];
     }
   }
@@ -667,6 +670,7 @@ export function recommendationEnv(assignment, issue_id, attempt_id) {
         : assignment.settings[key];
     if (
       assignment.sources?.[key] !== 'manual' &&
+      !(key.startsWith('impl_review_') && value === 'auto') &&
       typeof value === 'string' &&
       value
     ) {

@@ -142,6 +142,21 @@ describe('resolveLayer', () => {
 });
 
 describe('effectiveRows', () => {
+  test('keeps explicit auto separate from a fixed workspace default', () => {
+    const pin = { impl_review_model: 'auto', impl_review_effort: 'auto' };
+
+    const rows = effectiveRows(
+      Object.keys(pin),
+      pin,
+      { impl_review_model: 'fable', impl_review_effort: 'low' },
+      PROJECTION
+    );
+
+    expect(rows.map((row) => [row.value, row.source, row.display])).toEqual([
+      ['auto', 'pin', '자동(auto) · 실행 도구와 모델'],
+      ['auto', 'pin', '자동(auto)']
+    ]);
+  });
   test('reads the quick fix review value first on a quick fix issue', () => {
     const workspace = {
       impl_review_model: 'codex',

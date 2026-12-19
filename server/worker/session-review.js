@@ -1,8 +1,5 @@
-import {
-  REVIEW_STEP_MODELS,
-  sessionDefaultEnums,
-  validateExecSpeeds
-} from './exec-enums.js';
+import { sessionDefaultEnums, validateExecSpeeds } from './exec-enums.js';
+import { reviewAutoSupport } from './execution-defaults.js';
 
 /** A manual open paused before launch. */
 export class SessionReviewReply extends Error {
@@ -128,7 +125,8 @@ export function manualReviewGate(
         review_stages: stages,
         ...(Object.keys(stages).length
           ? {
-              review_fast_models: REVIEW_STEP_MODELS.filter(
+              review_auto: reviewAutoSupport(),
+              review_fast_models: enums.impl_review_model.filter(
                 (model) =>
                   validateExecSpeeds({
                     [runtime + '_spec_review_model']: model,

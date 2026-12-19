@@ -9,7 +9,11 @@
  *
  * @typedef {{ key: string, label: string, before: string|null, after: string|null, kind: 'added'|'removed'|'changed' }} PresetDiffRow
  */
-import { buildOptionView } from '../../utils/execution-defaults.js';
+import {
+  REVIEWER_OPTION_LABELS,
+  buildOptionView,
+  reviewChoices
+} from '../../utils/execution-defaults.js';
 
 /**
  * The fourteen session keys a PER-BEAD write may carry — the per-bead preset
@@ -880,7 +884,7 @@ function presetIgnoredKeysFor(applies_to) {
  */
 const PRESET_WRITE_VALUES = Object.freeze({
   impl_runtime: IMPL_RUNTIMES,
-  impl_review_model: REVIEW_STEP_MODELS
+  impl_review_model: [...REVIEW_STEP_MODELS, AUTO_LITERAL]
 });
 
 /**
@@ -989,8 +993,13 @@ export function buildExecutionOptionView(
 ) {
   if (SESSION_REVIEW_KEYS.includes(key)) {
     const stored = draft[key];
+    const supported = key.endsWith('_speed')
+      ? choices
+      : reviewChoices(key, choices, execution_defaults?.review_auto);
     const options =
-      stored && !choices.includes(stored) ? [stored, ...choices] : choices;
+      stored && !supported.includes(stored)
+        ? [stored, ...supported]
+        : supported;
     const model_key = key.replace(/_(effort|speed)$/, '_model');
     return {
       unset_label: key === model_key ? '시작할 때 묻기' : '기본값',
@@ -1000,7 +1009,14 @@ export function buildExecutionOptionView(
         key !== model_key && ['self', 'skip'].includes(draft[model_key] || ''),
       options: options.map((value) => ({
         value,
-        label: hidden_choices.includes(value) ? `${value} (비활성)` : value,
+        label:
+          value === 'auto'
+            ? key === model_key
+              ? REVIEWER_OPTION_LABELS.auto
+              : '자동(auto)'
+            : hidden_choices.includes(value)
+              ? `${value} (비활성)`
+              : value,
         full_value: value
       }))
     };

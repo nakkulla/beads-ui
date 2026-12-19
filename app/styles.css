@@ -56,6 +56,11 @@ body {
   border-top: var(--sp-1) solid var(--border-chip);
   padding-block: var(--sp-8);
 }
+.review-selections {
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
 .ui-chip.difficulty-chip {
   max-width: 100%;
   height: auto;

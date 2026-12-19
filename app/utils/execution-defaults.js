@@ -41,7 +41,8 @@ export const EXECUTION_SETTING_KEYS = [
  */
 export const REVIEWER_OPTION_LABELS = Object.freeze({
   codex: 'Codex · Sol',
-  astra: 'Codex · Astra'
+  astra: 'Codex · Astra',
+  auto: '자동(auto) · 실행 도구와 모델'
 });
 
 /**
@@ -53,6 +54,16 @@ export const REVIEWER_OPTION_LABELS = Object.freeze({
 export const IMPL_RUNTIME_OPTION_LABELS = Object.freeze({
   auto: 'auto (실행 시 결정)'
 });
+
+/** @param {string} key
+ * @param {ReadonlyArray<string>} values
+ * @param {Record<string,any>|null|undefined} support */
+export function reviewChoices(key, values, support) {
+  const axis = key.endsWith('_model') ? 'model' : 'effort';
+  return support?.[axis] === true && !values.includes('auto')
+    ? [...values, 'auto']
+    : [...values];
+}
 
 const GENERAL_ORCHESTRATION_KEYS = [
   'orchestration_runtime',
@@ -529,6 +540,14 @@ export function resolveExecutionSettings(input) {
           null,
           'unavailable'
         );
+      } else if (chosen.value === 'auto') {
+        rows[model_key] = result(
+          'auto',
+          chosen.source,
+          REVIEWER_OPTION_LABELS.auto,
+          null,
+          'dynamic'
+        );
       } else if (
         chosen.value !== 'self' &&
         chosen.value !== 'skip' &&
@@ -570,15 +589,19 @@ export function resolveExecutionSettings(input) {
       );
       const chosen = layeredValue(effort_key, pin, global_values, preset);
       rows[effort_key] =
-        chosen.value === null
-          ? result(null, 'base', '기본값 확인 불가', null, 'unavailable')
-          : result(
-              chosen.value,
-              chosen.source,
-              chosen.value,
-              chosen.value,
-              chosen.source === 'base' ? 'default' : 'explicit'
-            );
+        chosen.value === 'auto'
+          ? result('auto', chosen.source, '자동(auto)', null, 'dynamic')
+          : chosen.value === null && reviewer === 'auto'
+            ? result(null, 'base', '선택된 리뷰어 기본값', null, 'dynamic')
+            : chosen.value === null
+              ? result(null, 'base', '기본값 확인 불가', null, 'unavailable')
+              : result(
+                  chosen.value,
+                  chosen.source,
+                  chosen.value,
+                  chosen.value,
+                  chosen.source === 'base' ? 'default' : 'explicit'
+                );
     }
 
     for (const [speed_key, model_key] of Object.entries(REVIEW_SPEED_PAIRS)) {
@@ -1366,7 +1389,13 @@ export function buildOptionView(input) {
   const current = resolveWith(own_values)[input.key];
   const stored = usableString(own_values[input.key]);
   /** @type {string[]} */
-  const choices = [...input.choices];
+  const choices = /^(quick_fix_)?impl_review_(model|effort)$/u.test(input.key)
+    ? reviewChoices(
+        input.key,
+        input.choices,
+        input.execution_defaults?.review_auto
+      )
+    : [...input.choices];
   if (stored !== null && !choices.includes(stored)) {
     choices.unshift(stored);
   }

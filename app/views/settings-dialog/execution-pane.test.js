@@ -206,18 +206,47 @@ function optionsOf(root, key) {
 }
 
 describe('execution sub tabs', () => {
-  test('keeps each role’s effective runtime in the default recipe preview', async () => {
+  test('opens the automatic criteria without sending a recipe for either profile', async () => {
     const { root, pane, calls } = mount({
-      queue: queueRow({ assignment_version: 1, orchestration_model: 'opus' }),
-      values: { impl_model: 'sol', impl_review_effort: 'high' }
+      queue: queueRow({
+        assignment_version: 1,
+        execution_defaults: {
+          ...EXECUTION_DEFAULTS,
+          review_auto: { model: true, effort: true },
+          session: {
+            ...EXECUTION_DEFAULTS.session,
+            implementation: {
+              ...EXECUTION_DEFAULTS.session.implementation,
+              delegation: { controller: {}, runtimes: {} }
+            }
+          }
+        }
+      })
     });
+
     await pane.load();
 
-    el(root, '[data-assignment-recipe="keep"]').click();
-
-    expect(
-      root.querySelector('[data-assignment-preview]')?.textContent
-    ).toMatch(/claude.+auto.+auto[\s\S]+codex.+auto.+auto/u);
+    for (const [tab, prefix] of [
+      ['worker', ''],
+      ['quick_fix', 'quick_fix_']
+    ]) {
+      el(root, '[data-execution-subtab="' + tab + '"]').click();
+      expect(root.textContent).not.toContain('기본 조합');
+      expect(root.querySelector('[data-assignment-apply]')).toBeNull();
+      expect(root.textContent).toContain('자동 선택 기준');
+      const criteria = el(root, '.difficulty-entry summary');
+      criteria.click();
+      expect(criteria.parentElement?.hasAttribute('open')).toBe(true);
+      criteria.click();
+      expect(
+        optionsOf(root, prefix + 'impl_review_model').map((o) =>
+          o.textContent?.trim()
+        )
+      ).toContain('자동(auto) · 실행 도구와 모델');
+      expect(
+        optionsOf(root, prefix + 'impl_review_effort').map((o) => o.value)
+      ).toContain('auto');
+    }
     expect(payloadsOf(calls, 'apply-impl-preset-global')).toEqual([]);
   });
   test('renders execution sub tabs with the worker tab first', async () => {
@@ -980,7 +1009,9 @@ describe('createExecutionPane preset strip', () => {
           return {
             values: {
               quick_fix_impl_dispatch: 'delegated',
-              quick_fix_impl_runtime: 'codex'
+              quick_fix_impl_runtime: 'codex',
+              quick_fix_impl_review_model: 'auto',
+              quick_fix_impl_review_effort: 'auto'
             },
             warnings: []
           };
@@ -1001,7 +1032,9 @@ describe('createExecutionPane preset strip', () => {
     expect(payloadsOf(calls, 'impl-preset-create')[0].settings).toEqual({
       orchestration_model: 'opus',
       impl_dispatch: 'delegated',
-      impl_runtime: 'codex'
+      impl_runtime: 'codex',
+      impl_review_model: 'auto',
+      impl_review_effort: 'auto'
     });
   });
 

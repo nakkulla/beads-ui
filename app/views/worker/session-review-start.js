@@ -1,5 +1,9 @@
 import { html, render } from 'lit-html';
 import {
+  REVIEWER_OPTION_LABELS,
+  reviewChoices
+} from '../../utils/execution-defaults.js';
+import {
   PLAN_REVIEW_MODELS,
   REVIEW_EFFORTS,
   REVIEW_SPEEDS,
@@ -30,8 +34,18 @@ function askReview(state) {
           ?disabled=${!required}
         >
           <option value="">${required ? '선택' : '기본값'}</option>
-          ${choices.map(
-            (value) => html`<option value=${value}>${value}</option>`
+          ${(key.endsWith('_speed')
+            ? choices
+            : reviewChoices(key, choices, state.review_auto)
+          ).map(
+            (value) =>
+              html`<option value=${value}>
+                ${value === 'auto'
+                  ? required
+                    ? REVIEWER_OPTION_LABELS.auto
+                    : '자동(auto)'
+                  : value}
+              </option>`
           )}
         </select></label
       >`;

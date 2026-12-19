@@ -86,6 +86,33 @@ async function choose(name, value) {
   control.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
+test('forwards automatic model and effort when offered at session start', async () => {
+  const send = vi
+    .fn()
+    .mockResolvedValueOnce({
+      review_target: target,
+      review_stages: { spec: '' },
+      review_auto: { model: true, effort: true }
+    })
+    .mockResolvedValueOnce({ launched: true });
+
+  const pending = startWithSessionReview(
+    'worker-resolve-in-session',
+    payload,
+    send
+  );
+  await choose('spec_model', 'auto');
+  await choose('spec_effort', 'auto');
+  await closeDialog('confirm');
+  await pending;
+
+  expect(send).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      review_answers: { spec: { model: 'auto', effort: 'auto' } }
+    })
+  );
+});
+
 test('submits both answers with only the options their models support', async () => {
   const send = vi
     .fn()

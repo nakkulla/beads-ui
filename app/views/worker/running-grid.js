@@ -91,6 +91,7 @@ import { logPathTemplate } from './log-path.js';
 import { mergeLiveProgressTemplate } from './merge-live-progress.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
 import { resourceProgress, resourceUsage } from './resource-usage.js';
+import { reviewSelectionChip } from './review-selection.js';
 import {
   SESSION_OPEN_BLOCKED,
   liveConversationResolution,
@@ -2012,6 +2013,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     session_receipt_chip ||
     session_lane_chip ||
     tile.difficulty?.source ||
+    tile.workflow?.review_selections?.length ||
     exec_chips ||
     provider_badges.length > 0 ||
     usage_label
@@ -2020,12 +2022,13 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
           session_receipt_chip ||
           session_lane_chip ||
           tile.difficulty?.source ||
+          tile.workflow?.review_selections?.length ||
           exec_chips ||
           provider_badges.length > 0 ||
           usage_label
             ? html`<div class="worker-chips worker-chips--run">
-                ${assignmentChip(
-                  tile
+                ${assignmentChip(tile)}${reviewSelectionChip(
+                  tile.workflow?.review_selections
                 )}${session_ref_chip}${session_receipt_chip}${session_lane_chip}${session
                   ? ''
                   : execChipsTemplate(exec_chips)}

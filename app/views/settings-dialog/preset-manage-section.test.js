@@ -190,6 +190,7 @@ function mount(state, response = { ...SNAPSHOT, applied: true, revision: 6 }) {
       get: () => ({ disabled_models: ['astra', 'gemini-4-neon-low'] })
     },
     executionDefaults: () => ({
+      review_auto: { model: true, effort: true },
       supported: true,
       session: {
         implementation: { route_defaults: { quick_fix: { dispatch: 'main' } } },
@@ -539,6 +540,26 @@ describe('프리셋 값 편집 (UI-c6hsz)', () => {
       );
     }
   );
+
+  test('links automatic reviewer to its filter without persisting a runtime', async () => {
+    const { transport } = mount(SNAPSHOT);
+    button('preset-create').click();
+    enterName('모두 자동');
+
+    choose('impl_review_runtime', 'auto');
+    expect(select('impl_review_model').value).toBe('auto');
+    choose('impl_review_runtime', 'agy');
+    expect(select('impl_review_model').value).toBe('');
+    choose('impl_review_runtime', 'auto');
+    choose('impl_review_effort', 'auto');
+    button('preset-values-save').click();
+    await settle();
+
+    expect(transport.mock.calls[0][1].settings).toEqual({
+      impl_review_model: 'auto',
+      impl_review_effort: 'auto'
+    });
+  });
 
   test('saves an explicit controller runtime with both open axes', async () => {
     const { transport } = mount({ ...SNAPSHOT, assignment_version: 1 });
