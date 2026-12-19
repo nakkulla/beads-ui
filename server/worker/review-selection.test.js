@@ -90,6 +90,50 @@ test('hides an earlier selection after an inconsistent round comment', () => {
   expect(reviewSelections({ metadata, comments })).toEqual([]);
 });
 
+/** @param {number} round
+ * @param {string} anchor
+ * @param {string} findings */
+function reviewComment(round, anchor, findings) {
+  return {
+    text:
+      '## 🔎 리뷰 결과 · impl · r' +
+      round +
+      '\nVERDICT: ' +
+      (round === 3 ? 'APPROVE' : 'REVISE') +
+      '\nanchor: ' +
+      anchor +
+      '\n\n' +
+      findings
+  };
+}
+
+test('requires an unbroken review history before showing a third round', () => {
+  const { metadata, record, anchor } = reviewFixture();
+  record.round = 3;
+  metadata.impl_review_stats = 'r3:b0/m0:APPROVE@' + anchor;
+  const finding = '1. blocking | file | problem | fix';
+  const first = reviewComment(1, anchor, finding);
+  const last = reviewComment(3, anchor, '- 지적 없음');
+  const middle = reviewComment(2, anchor, finding);
+
+  expect(reviewSelections({ metadata })).toEqual([]);
+  expect(reviewSelections({ metadata, comments: [first, last] })).toEqual([]);
+  expect(
+    reviewSelections({ metadata, comments: [first, middle, last] })
+  ).toMatchObject([{ round: 3, verdict: 'APPROVE' }]);
+});
+
+test.each(['- 지적 없음', '1. severity(minor) | file | problem | fix'])(
+  'rejects round findings inconsistent with blocking counts %s',
+  (findings) => {
+    const { metadata, anchor } = reviewFixture();
+    metadata.impl_review_stats = 'r1:b1/m0:REVISE@' + anchor;
+    const comments = [reviewComment(1, anchor, findings)];
+
+    expect(reviewSelections({ metadata, comments })).toEqual([]);
+  }
+);
+
 test('checks an independently identified implementation head', () => {
   const { metadata } = reviewFixture();
 

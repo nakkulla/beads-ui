@@ -109,11 +109,24 @@ export function reviewSelectionChip(rows) {
       dialog.className = 'op-dialog review-selections';
       dialog.setAttribute('aria-label', '리뷰 선택 근거');
       render(
-        html`<h2>리뷰 선택 근거</h2>
+        html`<h2 tabindex="-1" autofocus>리뷰 선택 근거</h2>
           ${reviewSelectionDetails(rows)}
-          <form method="dialog" class="op-dialog__actions">
-            <button class="op-btn">닫기</button>
-          </form>`,
+          <div class="op-dialog__actions">
+            <button
+              type="button"
+              class="op-btn"
+              data-review-selection-close
+              @click=${() => {
+                if (typeof dialog.close === 'function') {
+                  dialog.close();
+                } else {
+                  dialog.dispatchEvent(new Event('close'));
+                }
+              }}
+            >
+              닫기
+            </button>
+          </div>`,
         dialog
       );
       dialog.addEventListener(
@@ -130,6 +143,8 @@ export function reviewSelectionChip(rows) {
       } else {
         dialog.open = true;
       }
+      dialog.querySelector('h2')?.focus({ preventScroll: true });
+      dialog.scrollTop = 0;
     }}
   >
     ${rows.length === 1

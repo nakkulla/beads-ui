@@ -1,6 +1,7 @@
 import { render } from 'lit-html';
 import { expect, test } from 'vitest';
 import { reviewFixture } from '../../../test/review-selection-fixture.js';
+import { bindControls } from '../../next/controls.js';
 import { previewSend } from '../../next/transport.js';
 import {
   assignmentChip,
@@ -27,7 +28,7 @@ const ITEM = {
   }
 };
 
-test('opens a single read-only explanation for multiple review selections', () => {
+test('opens a single read-only explanation for multiple review selections', async () => {
   const host = document.createElement('div');
   const selections =
     /** @type {import('../../../types/review-selection.js').ReviewSelection[]} */ (
@@ -39,16 +40,41 @@ test('opens a single read-only explanation for multiple review selections', () =
     );
 
   render(reviewSelectionChip(selections), host);
+  document.body.append(host);
   const buttons = host.querySelectorAll('button');
-  buttons[0].click();
+  const blocked = document.createElement('button');
+  host.append(blocked);
+  const working = bindControls(
+    host,
+    document.createElement('div'),
+    document.createElement('div')
+  );
+  try {
+    buttons[0].click();
+    await Promise.resolve();
 
-  expect(buttons).toHaveLength(1);
-  const dialog = document.querySelector('dialog');
-  expect(dialog?.textContent).toContain('구현 리뷰');
-  expect(dialog?.textContent).toContain('작성 참여');
-  expect(dialog?.textContent).toContain('복잡');
-  expect(dialog?.textContent).not.toContain('완료');
-  dialog?.remove();
+    expect(blocked.hasAttribute('data-preview-blocked')).toBe(true);
+    expect(buttons[0].hasAttribute('data-preview-blocked')).toBe(false);
+
+    expect(buttons).toHaveLength(1);
+    const dialog = document.querySelector('dialog');
+    expect(dialog?.textContent).toContain('구현 리뷰');
+    expect(dialog?.textContent).toContain('작성 참여');
+    expect(dialog?.textContent).toContain('복잡');
+    expect(dialog?.textContent).not.toContain('완료');
+    expect(document.activeElement).toBe(dialog?.querySelector('h2'));
+    const close = dialog?.querySelector('button');
+    expect(close?.type).toBe('button');
+    expect(close?.hasAttribute('data-preview-blocked')).toBe(false);
+    close?.click();
+    expect(document.querySelector('dialog[open]')).toBeNull();
+    expect(document.activeElement).toBe(buttons[0]);
+  } finally {
+    working(true);
+    window.dispatchEvent(new Event('pagehide'));
+    host.remove();
+    document.querySelector('dialog')?.remove();
+  }
 });
 
 test('renders independent identity and execution chips and omits missing historical assignments', () => {

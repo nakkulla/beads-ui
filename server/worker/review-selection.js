@@ -23,6 +23,7 @@ const SELECTION_FIELDS = [
   'quota',
   'risk'
 ];
+const GATES = /** @type {const} */ (['spec', 'plan', 'implementation']);
 const COMMIT = /^[a-f0-9]{40}$/u;
 const DRAFT = /^[a-f0-9]{12}$/u;
 const RUNTIMES = ['agy', 'claude', 'codex'];
@@ -60,6 +61,7 @@ function union(values) {
 }
 
 /** Validate one gate independently. A bad plan never suppresses implementation.
+ *
  * @param {string} gate
  * @param {any} revisions */
 function validHistory(gate, revisions) {
@@ -243,8 +245,32 @@ function validChoice(selection, revisions, defaults) {
     : !risk.length;
 }
 
+/** @param {string} body */
+function findingCounts(body) {
+  if (body === '- 지적 없음') {
+    return { blocking: 0, minor: 0 };
+  }
+  let blocking = 0;
+  const lines = body.split(/\r?\n/u);
+  for (const [index, line] of lines.entries()) {
+    const finding =
+      /^([1-9]\d*)\. (?:severity\()?(blocking|minor)\)? \| /u.exec(line);
+    if (
+      !finding ||
+      Number(finding[1]) !== index + 1 ||
+      line.split(' | ').length < 4
+    ) {
+      return null;
+    }
+    if (finding[2] === 'blocking') {
+      blocking++;
+    }
+  }
+  return { blocking, minor: lines.length - blocking };
+}
+
 /** @param {any} issue
- * @param {string} gate
+ * @param {ReviewSelection['gate']} gate
  * @param {any} defaults
  * @param {{impl_head?:string|null,spec_stale?:boolean}} targets
  * @returns {ReviewSelection|null} */
@@ -304,6 +330,14 @@ function selectionFor(issue, gate, defaults, targets) {
   }
   const verdict = same ? stats.verdict : null;
   const comments = Array.isArray(issue.comments) ? issue.comments : [];
+  const order = /** @type {string[]} */ (
+    revisions.map((/** @type {any} */ row) => row.anchor)
+  );
+  /** @type {Map<string,{anchor:string,round:number,verdict:string,blocking:number,minor:number}>} */
+  const rounds = new Map();
+  if (stats) {
+    rounds.set(target + ':' + stats.round, { ...stats, anchor: target });
+  }
   for (const comment of comments) {
     const text = typeof comment === 'string' ? comment : comment?.text;
     if (
@@ -313,28 +347,53 @@ function selectionFor(issue, gate, defaults, targets) {
       continue;
     }
     const match =
-      /^## 🔎 리뷰 결과 · (spec|plan|impl) · r([1-9]\d*)\r?\nVERDICT: (APPROVE|REVISE)\r?\nanchor: ([0-9a-f]+)(?:\r?\n|$)/u.exec(
+      /^## 🔎 리뷰 결과 · (spec|plan|impl) · r([1-9]\d*)\r?\nVERDICT: (APPROVE|REVISE)\r?\nanchor: ([0-9a-f]+)\r?\n\r?\n([\s\S]+)$/u.exec(
         text
       );
     if (!match) {
       return null;
     }
+    const counts = findingCounts(match[5].trim());
     const anchor = draftOf(match[4]);
     const number = Number(match[2]);
     if (
-      !anchor ||
+      !counts ||
+      !order.includes(anchor) ||
+      !Number.isSafeInteger(number) ||
       (!stats && anchor !== choice.anchor) ||
-      !revisions.some((/** @type {any} */ row) => row.anchor === anchor) ||
-      (anchor === choice.anchor &&
-        (number > choice.round ||
-          (number === choice.round && verdict && verdict !== match[3]))) ||
-      (stats &&
-        anchor === target &&
-        number === stats.round &&
-        match[3] !== stats.verdict)
+      (anchor === choice.anchor && number > choice.round)
     ) {
       return null;
     }
+    const identity = anchor + ':' + number;
+    const row = { anchor, round: number, verdict: match[3], ...counts };
+    const existing = rounds.get(identity);
+    if (existing && !isDeepStrictEqual(existing, row)) {
+      return null;
+    }
+    rounds.set(identity, row);
+  }
+  // Comments may arrive in either order, and a revision can span several rounds.
+  const sequence = [...rounds.values()].sort(
+    (a, b) =>
+      order.indexOf(a.anchor) - order.indexOf(b.anchor) || a.round - b.round
+  );
+  let expected = 1;
+  for (const row of sequence) {
+    if (row.round !== expected) {
+      return null;
+    }
+    expected = row.verdict === 'REVISE' ? row.round + 1 : 1;
+  }
+  const last = sequence.at(-1);
+  if (
+    last &&
+    !(last.anchor === choice.anchor && last.round === choice.round) &&
+    (last.anchor !== target ||
+      last.round !== stats?.round ||
+      expected !== choice.round)
+  ) {
+    return null;
   }
   let reviewer = null;
   const receipt =
@@ -400,7 +459,7 @@ export function reviewSelections(issue, targets = {}) {
   ) {
     return [];
   }
-  return ['spec', 'plan', 'implementation'].flatMap((gate) => {
+  return GATES.flatMap((gate) => {
     try {
       const entry = selectionFor(
         issue,

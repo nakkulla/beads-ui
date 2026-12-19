@@ -325,6 +325,7 @@ let review_support;
 
 /**
  * Check the installed selector's two projections without invoking a review.
+ *
  * @param {string} [selector]
  * @returns {ReviewSupport}
  */
