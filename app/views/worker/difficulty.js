@@ -155,7 +155,7 @@ function canSubmit(row, individual) {
     !!row.fields &&
     row.editable === true &&
     (individual ||
-      (row.difficulty?.status === 'unrated' && !row.manual && !row.records))
+      (!row.manual && ['unrated', 'pending'].includes(row.difficulty?.status)))
   );
 }
 
@@ -280,6 +280,7 @@ const BASIS = {
   preferred_runtime_ineligible: '우선 도구 사용 불가',
   transmission_denied: '외부 전송 금지',
   insufficient_evidence: '판단 근거 부족',
+  unsafe_or_invalid_text: '안전한 전송 문구를 확인할 수 없음',
   timeout: '응답 시간 초과',
   input_changed: '판정 입력 변경',
   delivery_unknown: '전송 결과 미확인',
@@ -449,6 +450,8 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   const accepted = new Set();
   /** @type {Map<string,any>} */
   const results = new Map();
+  /** @type {Map<string,string>} */
+  const previous_pending = new Map();
   /** @type {any[]} */
   let targets = [];
   let mode = scope.id ? 'individual' : 'unrated';
@@ -461,10 +464,17 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   const included = () => allRows().filter((row) => !excluded.has(row.root_dir));
   const chosen = () => selectTargets(included(), mode, filter, selected);
   /** @param {any} row */
+  const retrying = (row) =>
+    row.difficulty?.status === 'pending' ||
+    (row.difficulty?.status === 'unrated' &&
+      !!row.version &&
+      previous_pending.get(identity(row)) === row.version);
+  /** @param {any} row */
   const target = (row) => ({
     id: row.id,
     root_dir: row.root_dir,
     version: row.version,
+    bulk: scope.id ? undefined : scope.all ? 'monitor' : 'worker',
     replace_manual: !!row.manual,
     request_id
   });
@@ -479,12 +489,17 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   }
   async function load() {
     busy = true;
+    groups = [];
     draw();
     try {
       const data = await transport('difficulty-preview', scope);
       groups = data.groups || [];
-      if (scope.id && allRows()[0] && !allRows()[0].manual) {
-        selected.add(identity(allRows()[0]));
+      if (scope.id) {
+        selected.clear();
+        const row = allRows()[0];
+        if (row && !row.manual) {
+          selected.add(identity(row));
+        }
       }
       if (!groups.length) {
         notice =
@@ -500,7 +515,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   }
   /** @param {string} action */
   async function run(action) {
-    if (busy) {
+    if (busy || (action === 'submit' && targets.length)) {
       return;
     }
     busy = true;
@@ -529,19 +544,14 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
       }
       const result = await send(
         action,
-        action === 'submit'
-          ? {
-              ...input,
-              confirmed: true,
-              bulk: scope.id ? undefined : scope.all ? 'monitor' : 'worker'
-            }
-          : input
+        action === 'submit' ? { ...input, confirmed: true } : input
       );
+      const previous = results.get(key);
       results.set(key, result);
-      if (result.status === 'rated' && !input.replace_manual) {
-        accepted.add(key);
-      } else {
+      if (result.status !== 'rated') {
         accepted.delete(key);
+      } else if (!input.replace_manual && previous?.status !== 'rated') {
+        accepted.add(key);
       }
       if (
         action === 'submit' &&
@@ -560,6 +570,20 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
     }
     busy = false;
     draw();
+  }
+  function compareAgain() {
+    previous_pending.clear();
+    for (const row of targets) {
+      const key = identity(row);
+      if (results.get(key)?.status === 'pending') {
+        previous_pending.set(key, row.version);
+      }
+    }
+    targets = [];
+    results.clear();
+    accepted.clear();
+    notice = '';
+    void load();
   }
   /** @param {any} row
    * @param {any} change */
@@ -662,14 +686,16 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
       ${!row.fields || !row.editable
         ? html`<div class="ui-notice">
             전송 제외 ·
-            ${['read_error', 'unsupported'].includes(row.difficulty?.status)
-              ? STATUS[row.difficulty.status]
-              : !row.revision
-                ? '판본 미확정'
-                : !row.editable
-                  ? '종료된 이슈'
-                  : !row.difficulty?.revision
-                    ? '판본 미확정'
+            ${row.exclusion
+              ? decisionReason(row.exclusion)
+              : ['read_error', 'unsupported', 'stale'].includes(
+                    row.difficulty?.status
+                  )
+                ? STATUS[row.difficulty.status]
+                : !row.revision
+                  ? '판본 미확정'
+                  : !row.editable
+                    ? '종료된 이슈'
                     : '자료 확인 필요'}
           </div>`
         : ''}
@@ -699,7 +725,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
           : ''}
         ${row.replace_manual ? ' · 수동 등급 교체' : ''}
       </label>
-      ${data?.reason || ''}${historyRow(data?.record)}
+      ${BASIS[data?.reason] || data?.reason || ''}${historyRow(data?.record)}
       ${rated
         ? html`${assignmentDetails(
             issue?.difficulty,
@@ -710,6 +736,8 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   }
   function draw() {
     const selected_rows = chosen();
+    const pending_count = selected_rows.filter(retrying).length;
+    const has_preview = groups.some((group) => !group.error);
     const has_results = targets.length > 0;
     const unresolved = targets.some(
       (row) =>
@@ -732,8 +760,8 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
           ${scope.id
             ? ''
             : html`${scope.all ? '모니터에 표시한 저장소' : '현재 저장소'}에서
-              열림·진행 중인 미판정 이슈만 전송합니다. 대기열 밖의 이슈도
-              포함합니다. 재판정은 개별 이슈에서 할 수 있습니다.`}
+              열림·진행 중인 미판정과 판정 보류 이슈를 대기열 밖까지 확인합니다.
+              확정된 등급은 개별 이슈에서 다시 판정할 수 있습니다.`}
           실행 중인 이슈에는 다음 실행부터 반영합니다.
         </p>
         ${has_results
@@ -754,14 +782,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
                       <button
                         class="op-btn"
                         ?disabled=${unresolved}
-                        @click=${() => {
-                          targets = [];
-                          results.clear();
-                          accepted.clear();
-                          selected.clear();
-                          localStorage.removeItem(storage);
-                          void load();
-                        }}
+                        @click=${compareAgain}
                       >
                         새 비교
                       </button>
@@ -775,78 +796,93 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
               </div>
               ${targets.map(resultRow)}`
           : html` ${!scope.id
-                ? html`<div class="difficulty-line">
-                      ${Object.entries({
-                        unrated: '미판정만',
-                        selected: '선택한 이슈',
-                        filtered: '현재 필터 결과'
-                      }).map(
-                        ([key, label]) =>
-                          html`<button
-                            class="op-btn"
-                            aria-pressed=${mode === key}
-                            @click=${() => {
-                              mode = key;
-                              draw();
-                            }}
-                          >
-                            ${label}
-                          </button>`
-                      )}
-                    </div>
-                    ${mode === 'filtered'
-                      ? html`<span class="ui-notice"
-                          >현재 보이는 후보 중 전송 가능한 미판정 이슈
-                          ${selected_rows.length}건</span
-                        >`
-                      : ''}`
-                : ''}
-              ${groups.map((group) => {
-                const root = group.root_dir || '';
-                if (group.error) {
-                  return html`<div class="ui-notice ui-notice--warn">
-                    ${root} · ${STATUS[group.error]}
-                  </div>`;
-                }
-                const count = selected_rows.filter(
-                  (row) => row.root_dir === root
-                ).length;
-                return html`<div>
-                  <label
-                    ><input
-                      type="checkbox"
-                      .checked=${!excluded.has(root)}
-                      @change=${() => toggle(excluded, root)}
-                    />
-                    ${root.split('/').pop()} · 미리보기 ${group.rows.length}건 ·
-                    대상 ${count}건 · 제외 ${group.rows.length - count}건</label
-                  >
-                  ${!excluded.has(root)
-                    ? html`<details ?open=${!!scope.id || mode === 'selected'}>
-                        <summary>이슈 선택</summary>
-                        ${group.rows.map(choice)}
-                      </details>`
-                    : ''}
+              ? html`<div class="difficulty-line">
+                    ${Object.entries({
+                      unrated: '미판정·판정 보류',
+                      selected: '선택한 이슈',
+                      filtered: '현재 필터 결과'
+                    }).map(
+                      ([key, label]) =>
+                        html`<button
+                          class=${mode === key ? 'op-btn is-active' : 'op-btn'}
+                          aria-pressed=${mode === key}
+                          @click=${() => {
+                            mode = key;
+                            draw();
+                          }}
+                        >
+                          ${label}
+                        </button>`
+                    )}
+                  </div>
+                  ${mode === 'filtered' && has_preview
+                    ? html`<span class="ui-notice"
+                        >현재 보이는 후보 중 전송 가능한 미판정·판정 보류 이슈
+                        ${selected_rows.length}건</span
+                      >`
+                    : ''}`
+              : ''}
+            ${groups.map((group) => {
+              const root = group.root_dir || '';
+              if (group.error) {
+                return html`<div class="ui-notice ui-notice--warn">
+                  ${root} · ${STATUS[group.error]}
                 </div>`;
-              })}
-              <div class="ui-notice">
-                외부 전송 항목 · 작업 요약, 검증 조건, 위험 신호
-              </div>
-              ${selected_rows.map(
-                (row) =>
-                  html`<div class="difficulty-entry">
-                    ${row.id} · ${row.fields.summary}<br />${row.fields
-                      .verification}
-                    · ${row.fields.risks}
-                  </div>`
-              )}
-              <button
-                class="op-btn op-btn--primary"
-                ?disabled=${busy || !selected_rows.length}
-                @click=${() => run('submit')}
-              >
-                ${selected_rows.length}건 판정
-              </button>`}
+              }
+              const count = selected_rows.filter(
+                (row) => row.root_dir === root
+              ).length;
+              return html`<div>
+                <label
+                  ><input
+                    type="checkbox"
+                    .checked=${!excluded.has(root)}
+                    @change=${() => toggle(excluded, root)}
+                  />
+                  ${root.split('/').pop()} · 미리보기 ${group.rows.length}건 ·
+                  대상 ${count}건 · 제외 ${group.rows.length - count}건</label
+                >
+                ${!excluded.has(root)
+                  ? html`<details ?open=${!!scope.id || mode === 'selected'}>
+                      <summary>이슈 선택</summary>
+                      ${group.rows.map(choice)}
+                    </details>`
+                  : ''}
+              </div>`;
+            })}
+            ${selected_rows.length
+              ? html`<strong>JEV에 전송할 내용</strong>`
+              : ''}
+            ${selected_rows.map(
+              (row) =>
+                html`<div class="difficulty-entry">
+                  <strong
+                    >${row.root_dir.split('/').pop()} · ${row.id}
+                    ${retrying(row) ? ' · 판정 보류 재전송' : ''}</strong
+                  >
+                  <div>작업 요약 · ${row.fields.summary}</div>
+                  <div>검증 조건 · ${row.fields.verification}</div>
+                  <div>위험 신호 · ${row.fields.risks}</div>
+                </div>`
+            )}
+            ${selected_rows.length
+              ? html`<div class="ui-notice ui-notice--warn">
+                  총
+                  ${selected_rows.length}건${pending_count
+                    ? ' · 보류 ' + pending_count + '건 재전송'
+                    : ''}.
+                  다시 전송하면 추가 비용이 발생할 수 있습니다.
+                </div>`
+              : ''}
+            ${has_preview
+              ? html`<button
+                  class="op-btn op-btn--primary"
+                  ?disabled=${busy || !selected_rows.length}
+                  @click=${() => run('submit')}
+                >
+                  ${selected_rows.length}건 판정
+                </button>`
+              : ''}`}
       </section>`,
       dialog
     );

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
@@ -788,6 +788,106 @@ test('excludes deferred and closed issues and deduplicates open and active rows'
   const eligible = eligibleIssues(rows);
 
   expect(eligible.map((row) => row.id)).toEqual(['A-1', 'A-2']);
+});
+
+test('distinguishes current pending records from stale or overridden ones without exposing private classification data', () => {
+  const current = {
+    ...RECORD,
+    grade: null,
+    status: 'pending',
+    total: null,
+    scores: { ...RECORD.scores, state: null },
+    classification: {
+      work: ['fixed_change', 'private'],
+      transmission_allowed: false
+    }
+  };
+  const metadata = {
+    ...ISSUE.metadata,
+    issue_difficulty: { schema_version: 1, current, history: [] }
+  };
+  const difficulty_manual = {
+    schema_version: 1,
+    source: 'manual',
+    id: current.id,
+    at: current.at,
+    revision: SHA,
+    grade: 'simple'
+  };
+
+  const row = difficultyBead({ ...ISSUE, metadata });
+  const stale = difficultyBead({ ...ISSUE, metadata }, 'stale');
+  const pinned = difficultyBead({
+    ...ISSUE,
+    metadata: { ...metadata, difficulty_manual }
+  });
+
+  expect(row.difficulty_input).toMatchObject({
+    status: 'pending',
+    classification: { work: ['fixed_change'] },
+    transmission_allowed: false
+  });
+  expect(stale.difficulty_input.status).toBe('stale');
+  expect(pinned.difficulty_input).toMatchObject({
+    status: 'rated',
+    rating_source: 'manual'
+  });
+});
+
+test('preserves an unknown send across restarts and stops the request on a recovered rate limit without saving fields', async (context) => {
+  const { dir } = fixture(context);
+  const input = {
+    request_id: 'unknown',
+    root_dir: 'one',
+    id: ISSUE.id,
+    version: 'v1',
+    confirmed: true
+  };
+  const tool = vi
+    .fn()
+    .mockResolvedValueOnce({ status: 'unknown', reason: 'timeout' })
+    .mockResolvedValueOnce({ status: 'unknown' })
+    .mockResolvedValue({ status: 'failed', reason: 'http_429' });
+  const options = {
+    directory: join(dir, 'requests'),
+    authorize: () => true,
+    read: async () => ({
+      issue: ISSUE,
+      revision: SHA,
+      version: input.version,
+      fields: {
+        summary: 'private work',
+        verification: 'private test',
+        risks: 'private risk'
+      }
+    }),
+    tool,
+    update: vi.fn()
+  };
+
+  const first = await createDifficultyRequests(options).submit(input);
+  const duplicate = await createDifficultyRequests(options).submit(input);
+  const recovered = await createDifficultyRequests(options).lookup(input);
+  const unsent = await createDifficultyRequests(options).submit({
+    ...input,
+    id: 'A-2'
+  });
+
+  expect(
+    [first, duplicate, recovered, unsent].map((result) => result.status)
+  ).toEqual(['unknown', 'unknown', 'failed', 'stopped']);
+  expect(tool.mock.calls.map(([action]) => action)).toEqual([
+    'jev',
+    'lookup',
+    'lookup'
+  ]);
+  const [folder] = readdirSync(options.directory);
+  const journal = join(options.directory, folder);
+  for (const file of readdirSync(journal)) {
+    expect(readFileSync(join(journal, file), 'utf8')).not.toMatch(
+      /private|add list/u
+    );
+  }
 });
 
 test('recovers a lost reply with lookup, stops unsent rows and rejects stale or unauthorized application', async (context) => {

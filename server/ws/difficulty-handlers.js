@@ -17,6 +17,7 @@ import {
 } from '../session-defaults.js';
 import { sharedVisibleWorkspacesStore } from '../visible-workspaces-store.js';
 import { assignmentInstallation } from '../worker/assignment-contract.js';
+import { difficultyEvidence } from '../worker/difficulty-evidence.js';
 import {
   createDifficultyRequests,
   eligibleIssues
@@ -138,29 +139,6 @@ function invokeTool(action, input) {
   });
 }
 
-/** @param {any} issue */
-function outboundFields(issue) {
-  if (!installation) {
-    return null;
-  }
-  const input = difficultyBead(
-    issue,
-    issue.revision || inputRevision(issue)
-  ).difficulty_input;
-  if (input.transmission_allowed === false || input.protected) {
-    return null;
-  }
-  const c = input.classification;
-  return {
-    summary: [
-      c?.work?.join(', ') || '작업 미상',
-      c?.deliverable || '산출물 미상'
-    ].join(' · '),
-    verification: c?.verification || '검증 조건 미상',
-    risks: c?.risks?.join(', ') || '위험 미상'
-  };
-}
-
 /** Queue edits and verified scope changes start preparation. A projection only
  * reads the local journal, even when no selection exists yet.
  *
@@ -251,12 +229,25 @@ async function layers(root_dir) {
   return { root_dir, settings, queue, session, presets };
 }
 
+/** @param {string} root_dir
+ * @param {any} issue */
+async function revisionFor(root_dir, issue) {
+  if (!issue.metadata?.shared_spec) {
+    return inputRevision(issue);
+  }
+  try {
+    return (await resolveSharedSpec(root_dir, issue, true)).revision;
+  } catch {
+    return null;
+  }
+}
+
 /** @param {any} issue
  * @param {Awaited<ReturnType<typeof layers>>} state
  * @param {string|null} [identity]
- * @param {boolean} [bulk]
+ * @param {string} [bulk]
  */
-function project(issue, state, identity = inputRevision(issue), bulk = false) {
+function project(issue, state, identity = inputRevision(issue), bulk) {
   const { settings, root_dir } = state;
   const revision = identity;
   const bead = difficultyBead(issue, identity);
@@ -266,36 +257,43 @@ function project(issue, state, identity = inputRevision(issue), bulk = false) {
     state
   );
   const difficulty = resolved.ok ? resolved.exec.difficulty : null;
+  const { title, fields, exclusion } = difficultyEvidence(
+    issue,
+    bead.difficulty_input
+  );
   const version = digest(
     canonicalJson([
       root_dir,
+      bulk === 'monitor',
       issue.id,
       issue.status,
       issue.updated_at,
-      outboundFields({ ...issue, revision }),
+      fields,
       revision,
       issue.metadata || {},
       settings
     ]) || ''
   );
-  const fields =
-    identity &&
-    difficulty &&
-    (!bulk || difficulty.status === 'unrated') &&
-    !['read_error', 'unsupported'].includes(difficulty.status)
-      ? outboundFields({ ...issue, revision })
-      : null;
+  const editable =
+    !!revision &&
+    !!difficulty &&
+    !['unsupported', 'read_error'].includes(difficulty.status) &&
+    ['open', 'in_progress'].includes(issue.status);
+  const in_scope =
+    editable && (!bulk || ['unrated', 'pending'].includes(difficulty.status));
   return {
     id: issue.id,
     root_dir,
-    title: issue.title,
+    title,
     version,
     revision,
     difficulty,
-    fields,
+    editable,
+    fields: in_scope ? fields : null,
+    exclusion: in_scope ? exclusion : undefined,
     mode: bead.difficulty_input.mode,
     manual: issue.metadata?.difficulty_manual,
-    records: issue.metadata?.issue_difficulty
+    records: bulk ? undefined : issue.metadata?.issue_difficulty
   };
 }
 
@@ -303,8 +301,13 @@ function project(issue, state, identity = inputRevision(issue), bulk = false) {
  * @param {any} payload
  */
 async function preview(ws, payload) {
+  const bulk = payload.id
+    ? undefined
+    : payload.all === true
+      ? 'monitor'
+      : 'worker';
   const hidden = new Set(
-    payload.all === true && !payload.policy && !payload.id
+    bulk === 'monitor' && !payload.policy
       ? sharedVisibleWorkspacesStore().listHidden()
       : []
   );
@@ -349,7 +352,8 @@ async function preview(ws, payload) {
             (metadata?.issue_difficulty !== undefined ||
               metadata?.difficulty_manual !== undefined)
           ) {
-            // Validate stored data without resolving the shared revision or computing a recommendation.
+            // Only a valid, non-overridden pending record needs a revision
+            // check. A null revision still validates the complete history.
             const { status } = difficultyBead(issue, null).difficulty_input;
             if (status === 'read_error' || status === 'unsupported') {
               projected.push({
@@ -360,27 +364,17 @@ async function preview(ws, payload) {
                 fields: null,
                 editable: false
               });
+              continue;
             }
-            continue;
-          }
-          let revision = inputRevision(issue);
-          if (metadata?.shared_spec) {
-            try {
-              revision = (await resolveSharedSpec(root_dir, issue, true))
-                .revision;
-            } catch {
-              revision = null;
+            if (
+              metadata.difficulty_manual ||
+              metadata.issue_difficulty?.current?.status !== 'pending'
+            ) {
+              continue;
             }
           }
-          const row = project(issue, state, revision, !payload.id);
-          projected.push({
-            ...row,
-            editable:
-              !!revision &&
-              !!row.difficulty &&
-              !['unsupported', 'read_error'].includes(row.difficulty.status) &&
-              ['open', 'in_progress'].includes(issue.status)
-          });
+          const revision = await revisionFor(root_dir, issue);
+          projected.push(project(issue, state, revision, bulk));
         }
         return { root_dir, rows: projected };
       } catch {
@@ -400,6 +394,13 @@ async function change(ws, input) {
     return { status: 'denied' };
   }
   const bulk = input.action === 'submit' && input.bulk;
+  if (
+    input.action === 'submit' &&
+    input.bulk !== undefined &&
+    !['worker', 'monitor'].includes(input.bulk)
+  ) {
+    return { status: 'denied' };
+  }
   const authorize = () =>
     ws.readyState === ws.OPEN &&
     targetWorkspaceOf(ws, input) === root_dir &&
@@ -456,15 +457,14 @@ async function change(ws, input) {
       throw Error('read_error');
     }
     const issue = normalizeIssueList([response.data])[0];
-    const revision = response.data?.metadata?.shared_spec
-      ? (await resolveSharedSpec(input.root_dir, issue, true)).revision
-      : inputRevision(issue);
+    const revision = await revisionFor(input.root_dir, issue);
     const state = await layers(input.root_dir);
-    const row = project(issue, state, revision, !!bulk);
+    const row = project(issue, state, revision, input.bulk);
     if (
-      !revision ||
-      ['unsupported', 'read_error'].includes(row.difficulty?.status) ||
-      !row.difficulty
+      input.action !== 'submit' &&
+      (!revision ||
+        ['unsupported', 'read_error'].includes(row.difficulty?.status) ||
+        !row.difficulty)
     ) {
       throw Error('read_error');
     }
