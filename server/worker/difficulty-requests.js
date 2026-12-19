@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync
+} from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { digest, installation, validRecord } from './difficulty.js';
@@ -20,6 +26,9 @@ export function eligibleIssues(rows) {
 
 /** @type {Map<string,Promise<any>>} */
 const writes = new Map();
+// Validation awaits the workspace before the durable reservation exists.
+/** @type {Map<string,string>} */
+const submitting = new Map();
 
 /** @param {string} key
  * @param {()=>Promise<any>} run
@@ -105,31 +114,84 @@ export function createDifficultyRequests({
       issue_id: id
     };
     const file = join(dir, digest(JSON.stringify(identity)));
-    return { identity, file, stop: join(dir, 'stop') };
+    const key = JSON.stringify([directory, identity.workspace, id]);
+    return { identity, file, key, stop: join(dir, 'stop') };
+  }
+
+  /** Only inspect unfinished reservations. Versions differ across tabs.
+   *
+   * @param {{workspace:string, issue_id:string}} identity */
+  function unresolved(identity) {
+    for (const dir of readdirSync(directory, { withFileTypes: true })) {
+      if (!dir.isDirectory() || !/^[a-f0-9]{64}$/u.test(dir.name)) {
+        continue;
+      }
+      const folder = join(directory, dir.name);
+      const files = new Set(readdirSync(folder));
+      for (const name of files) {
+        if (
+          !/^[a-f0-9]{64}$/u.test(name) ||
+          files.has(name + '.applied') ||
+          (files.has(name + '.result') && !files.has(name + '.writing'))
+        ) {
+          continue;
+        }
+        const attempt = saved(join(folder, name));
+        if (
+          attempt?.workspace === identity.workspace &&
+          attempt.issue_id === identity.issue_id &&
+          attempt.revision
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /** @param {string} file
    * @param {string} stop
+   * @param {{revision:string, grade_required?:boolean}} attempt
    * @param {any} result */
-  function remember(file, stop, result) {
+  function remember(file, stop, attempt, result) {
     if (
       installation?.contract.request.stop.includes(result.reason) ||
       result.status === 'stopped'
     ) {
       reserve(stop, { status: 'stopped' });
     }
-    if (result.status !== 'unknown') {
-      reserve(file + '.result', result);
+    if (
+      !['rated', 'pending', 'failed', 'stopped', 'conflict'].includes(
+        result.status
+      )
+    ) {
+      return result.status === 'unknown' ? result : { status: 'unknown' };
     }
+    if (
+      attempt.grade_required &&
+      (result.status === 'pending' ||
+        (result.status === 'rated' &&
+          (result.record?.status !== 'rated' ||
+            result.record.source !== 'jev' ||
+            result.record.revision !== attempt.revision ||
+            !validRecord(result.record))))
+    ) {
+      result = { status: 'failed', reason: 'missing_grade' };
+    }
+    reserve(file + '.result', result);
     return result;
   }
 
-  /** @param {Target} input */
-  async function lookup(input) {
+  /** @param {Target} input
+   * @param {boolean} [applying] */
+  async function lookup(input, applying = false) {
     if (!authorize(input)) {
       return { status: 'denied' };
     }
-    const { file, identity, stop } = paths(input);
+    const { file, identity, stop, key } = paths(input);
+    if (submitting.get(key) === file || (!applying && writes.has(key))) {
+      return { status: 'unknown' };
+    }
     const attempt = saved(file);
     if (!attempt) {
       return { status: 'missing' };
@@ -162,9 +224,7 @@ export function createDifficultyRequests({
     }
     try {
       const back = await tool('lookup', identity);
-      if (!['missing', 'unknown', 'read_error'].includes(back.status)) {
-        return remember(file, stop, back);
-      }
+      return remember(file, stop, attempt, back);
     } catch {
       /* An unknown reservation never authorizes another send. */
     }
@@ -176,13 +236,29 @@ export function createDifficultyRequests({
     if (!authorize(input) || input.confirmed !== true) {
       return { status: 'denied' };
     }
-    const { file, identity, stop } = paths(input);
+    const reservation = paths(input);
+    const { file, identity, stop, key } = reservation;
     if (existsSync(file)) {
       return lookup(input);
     }
     if (existsSync(stop)) {
       return { status: 'stopped' };
     }
+    if (submitting.has(key) || writes.has(key) || unresolved(identity)) {
+      return { status: 'unknown', reason: 'previous_request' };
+    }
+    submitting.set(key, file);
+    try {
+      return await confirm(input, reservation);
+    } finally {
+      submitting.delete(key);
+    }
+  }
+
+  /** @param {Target} input
+   * @param {ReturnType<typeof paths>} reservation */
+  async function confirm(input, reservation) {
+    const { file, identity, stop } = reservation;
     const context = await read(input).catch(() => null);
     if (!context) {
       return { status: 'read_error' };
@@ -209,14 +285,14 @@ export function createDifficultyRequests({
     if (existsSync(stop)) {
       return { status: 'stopped' };
     }
-    if (
-      !reserve(file, {
-        ...identity,
-        version: input.version,
-        revision: context.revision,
-        replace_manual: input.replace_manual === true
-      })
-    ) {
+    const attempt = {
+      ...identity,
+      version: input.version,
+      revision: context.revision,
+      replace_manual: input.replace_manual === true,
+      grade_required: true
+    };
+    if (!reserve(file, attempt)) {
       return lookup(input);
     }
     try {
@@ -227,7 +303,7 @@ export function createDifficultyRequests({
         transmission_allowed: true,
         fields: context.fields
       });
-      return remember(file, stop, result);
+      return remember(file, stop, attempt, result);
     } catch {
       return { status: 'unknown' };
     }
@@ -241,12 +317,15 @@ export function createDifficultyRequests({
       return { status: 'denied' };
     }
     const { contract } = installation;
-    const { file, identity } = paths(input);
-    return exclusive(identity.workspace + '\u0000' + input.id, async () => {
+    const { file, identity, key } = paths(input);
+    if (!manual && submitting.has(key)) {
+      return { status: 'unknown' };
+    }
+    return exclusive(key, async () => {
       if (existsSync(file + '.writing')) {
-        return lookup(input);
+        return lookup(input, true);
       }
-      const proposal = manual ? null : await lookup(input);
+      const proposal = manual ? null : await lookup(input, true);
       const context = await read(input);
       if (
         context.version !== input.version ||

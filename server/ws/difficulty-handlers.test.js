@@ -28,6 +28,7 @@ const shared = { version: 1, owner: 'design', origin: 'A-1', task: 'execute' };
 const proposal = {
   id: 'a'.repeat(32),
   source: 'jev',
+  model: 'test-model',
   at: '2026-12-15T00:00:00Z',
   revision: REVISION,
   rubric_version: 1,
@@ -715,13 +716,13 @@ test('resolves pending revisions once while skipping final and manual ratings an
   expect(write).not.toHaveBeenCalled();
 });
 
-test('allows only another confirmed request to retry a pending result on the same revision', async () => {
+test('rejects an ungraded reply from an older tool and only applies a new confirmed grade', async () => {
   issue.metadata.issue_difficulty = {
     schema_version: 1,
     current: pending,
     history: []
   };
-  sendToProvider.mockReturnValue({ status: 'pending', record: pending });
+  sendToProvider.mockReturnValueOnce({ status: 'pending', record: pending });
   const row = (await request()).groups[0].rows[0];
 
   const first = await submit(row, 'one');
@@ -731,11 +732,19 @@ test('allows only another confirmed request to retry a pending result on the sam
     action: 'lookup',
     request_id: 'one'
   });
+  const rejected = await request({
+    ...row,
+    action: 'apply',
+    request_id: 'one'
+  });
   const second = await submit((await request()).groups[0].rows[0], 'two');
 
-  expect([first, duplicate, restored, second].map((r) => r.status)).toEqual(
-    Array(4).fill('pending')
-  );
+  expect(row.difficulty.status).toBe('pending');
+  for (const result of [first, duplicate, restored]) {
+    expect(result).toEqual({ status: 'failed', reason: 'missing_grade' });
+  }
+  expect(rejected.status).not.toBe('applied');
+  expect(second).toMatchObject({ status: 'rated', record: proposal });
   expect(sendToProvider.mock.calls.map(([body]) => body.request_id)).toEqual([
     'one',
     'two'
@@ -744,6 +753,19 @@ test('allows only another confirmed request to retry a pending result on the sam
     sendToProvider.mock.calls[1][0].fields
   );
   expect(write).not.toHaveBeenCalled();
+  const applied = await request({
+    ...row,
+    action: 'apply',
+    request_id: 'two',
+    bulk: 'worker'
+  });
+  expect(applied.status).toBe('applied');
+  expect(issue.metadata.issue_difficulty).toEqual({
+    schema_version: 1,
+    current: proposal,
+    history: [pending]
+  });
+  expect(write).toHaveBeenCalledTimes(1);
 });
 
 test.each([

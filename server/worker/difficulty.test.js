@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
@@ -910,6 +910,188 @@ test('distinguishes current pending records from stale or overridden ones withou
     rating_source: 'manual'
   });
 });
+
+test('protects one issue before validation and after a restart until the original call is resolved', async (context) => {
+  const { dir } = fixture(context);
+  const input = {
+    request_id: 'first',
+    id: ISSUE.id,
+    root_dir: 'one',
+    version: 'v1',
+    confirmed: true
+  };
+  const other = { ...input, request_id: 'second', version: 'v2' };
+  /** @type {()=>void} */
+  let release = () => {};
+  const pending = new Promise((resolve) => {
+    release = () => resolve(null);
+  });
+  const tool = vi
+    .fn()
+    .mockResolvedValueOnce({ status: 'unknown', reason: 'timeout' })
+    .mockResolvedValueOnce({ status: 'missing' })
+    .mockResolvedValue({ status: 'failed', reason: 'invalid_response' });
+  const options = {
+    directory: join(dir, 'requests'),
+    authorize: () => true,
+    read: async (/** @type {any} */ row) => {
+      if (row.request_id === input.request_id) {
+        await pending;
+      }
+      return {
+        issue: ISSUE,
+        revision: SHA,
+        version: row.version,
+        fields: { summary: 'work', verification: 'tests', risks: 'none' }
+      };
+    },
+    tool,
+    update: vi.fn()
+  };
+  const service = createDifficultyRequests(options);
+
+  const first = service.submit(input);
+  const before = await service.lookup(input);
+  const overlap = createDifficultyRequests(options).submit(other);
+  release();
+  const first_results = await Promise.all([first, overlap]);
+  const restored = createDifficultyRequests(options);
+  const unresolved = await restored.lookup(input);
+  const blocked = await restored.submit(other);
+  const unstarted = await restored.lookup({ ...input, id: 'A-2' });
+
+  expect(
+    [before, ...first_results, unresolved, blocked].map((r) => r.status)
+  ).toEqual(Array(5).fill('unknown'));
+  expect(unstarted.status).toBe('missing');
+  expect(tool.mock.calls.map(([action]) => action)).toEqual(['jev', 'lookup']);
+  await restored.lookup(input);
+  await restored.submit(other);
+  expect(
+    tool.mock.calls.map(([action, body]) => [action, body.request_id])
+  ).toEqual([
+    ['jev', 'first'],
+    ['lookup', 'first'],
+    ['lookup', 'first'],
+    ['jev', 'second']
+  ]);
+});
+
+test('keeps an uncertain application read-only across restarts and new request IDs', async (context) => {
+  const { dir } = fixture(context);
+  const input = {
+    request_id: 'apply',
+    id: ISSUE.id,
+    root_dir: 'one',
+    version: 'v1',
+    confirmed: true
+  };
+  const record = { ...RECORD, id: 'e'.repeat(32), source: 'jev' };
+  const options = {
+    directory: join(dir, 'requests'),
+    authorize: () => true,
+    read: async () => ({
+      issue: ISSUE,
+      revision: SHA,
+      version: input.version,
+      fields: { summary: 'work', verification: 'tests', risks: 'none' }
+    }),
+    tool: vi.fn().mockResolvedValue({ status: 'rated', record }),
+    update: vi.fn().mockRejectedValue(Error('closed'))
+  };
+  const service = createDifficultyRequests(options);
+  await service.submit(input);
+  await service.apply(input);
+
+  const restored = createDifficultyRequests(options);
+  const back = await restored.lookup(input);
+  const duplicate = await restored.apply(input);
+  const other = await restored.submit({ ...input, request_id: 'new' });
+
+  expect([back.status, duplicate.status, other.status]).toEqual([
+    'unknown',
+    'unknown',
+    'unknown'
+  ]);
+  expect(options.tool).toHaveBeenCalledTimes(1);
+  expect(options.update).toHaveBeenCalledTimes(1);
+});
+
+test.for(['pending', 'wrong_revision', 'legacy_pending'])(
+  'checks a recovered proposal against its original reservation after a lost reply (%s)',
+  async (kind, context) => {
+    const { dir } = fixture(context);
+    const directory = join(dir, 'requests');
+    const input = {
+      request_id: 'lost',
+      root_dir: 'one',
+      id: ISSUE.id,
+      version: 'v1',
+      confirmed: true
+    };
+    const record =
+      kind === 'wrong_revision'
+        ? { ...RECORD, source: 'jev', revision: 'b'.repeat(40) }
+        : {
+            ...RECORD,
+            source: 'jev',
+            status: 'pending',
+            scores: { ...RECORD.scores, state: null },
+            total: null,
+            grade: null
+          };
+    const recovered = { status: record.status, record };
+    const tool = vi
+      .fn()
+      .mockRejectedValueOnce(Error('closed'))
+      .mockResolvedValue(recovered);
+    const options = {
+      directory,
+      authorize: () => true,
+      read: async () => ({
+        issue: ISSUE,
+        revision: SHA,
+        version: input.version,
+        fields: { summary: 'work', verification: 'tests', risks: 'none' }
+      }),
+      tool,
+      update: vi.fn()
+    };
+    await createDifficultyRequests(options).submit(input);
+    if (kind === 'legacy_pending') {
+      const folder = join(directory, readdirSync(directory)[0]);
+      const { schema_version, request_id, workspace, issue_id, revision } =
+        tool.mock.calls[0][1];
+      writeFileSync(
+        join(folder, readdirSync(folder)[0]),
+        JSON.stringify({
+          schema_version,
+          request_id,
+          workspace,
+          issue_id,
+          revision,
+          version: input.version,
+          replace_manual: false
+        })
+      );
+    }
+
+    const result = await createDifficultyRequests(options).lookup(input);
+    const duplicate = await createDifficultyRequests(options).submit(input);
+
+    expect(result).toEqual(
+      kind === 'legacy_pending'
+        ? recovered
+        : { status: 'failed', reason: 'missing_grade' }
+    );
+    expect(duplicate).toEqual(result);
+    expect(tool.mock.calls.map(([action]) => action)).toEqual([
+      'jev',
+      'lookup'
+    ]);
+    expect(options.update).not.toHaveBeenCalled();
+  }
+);
 
 test('preserves an unknown send across restarts and stops the request on a recovered rate limit without saving fields', async (context) => {
   const { dir } = fixture(context);

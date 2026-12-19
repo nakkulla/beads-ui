@@ -1,4 +1,5 @@
 import { html, render } from 'lit-html';
+import { keyed } from 'lit-html/directives/keyed.js';
 import { timedRead } from '../../data/channel-recovery.js';
 
 /** @type {Record<string,string>} */
@@ -25,7 +26,7 @@ const SOURCES = {
 /** @type {Record<string,string>} */
 const STATUS = {
   unrated: '미판정',
-  pending: '판정 보류',
+  pending: '이전 등급 없음',
   stale: '지난 판정',
   unconfirmed: '판본 미확정',
   read_error: '조회 실패',
@@ -35,8 +36,9 @@ const STATUS = {
   changed: '변경됨 · 다시 비교하세요',
   applied: '반영됨',
   unknown: '결과 미확인',
-  missing: '미전송',
-  stopped: '중단됨',
+  sending: '판정 중',
+  missing: '미전송 · 다시 선택 가능',
+  stopped: '중단됨 · 다시 선택 가능',
   failed: '실패',
   conflict: '충돌',
   preset_unavailable: '프리셋 미연결 또는 사용 불가',
@@ -214,23 +216,28 @@ function canSubmit(row, individual) {
   );
 }
 
+/** @param {any} row
+ * @param {string} mode
+ * @param {any} filter */
+function inScope(row, mode, filter) {
+  return (
+    mode !== 'filtered' ||
+    ((!filter.visible || filter.visible.has(identity(row))) &&
+      matchesDifficulty(row, filter))
+  );
+}
+
 /** @param {any[]} rows
  * @param {string} mode
  * @param {any} filter
  * @param {Set<string>} selected */
 export function selectTargets(rows, mode, filter, selected) {
-  return uniqueRows(rows).filter((row) => {
-    if (!canSubmit(row, mode === 'individual')) {
-      return false;
-    }
-    if (mode === 'selected' || mode === 'individual') {
-      return selected.has(identity(row));
-    }
-    return mode === 'filtered'
-      ? (!filter.visible || filter.visible.has(identity(row))) &&
-          matchesDifficulty(row, filter)
-      : mode === 'unrated';
-  });
+  return uniqueRows(rows).filter(
+    (row) =>
+      selected.has(identity(row)) &&
+      canSubmit(row, mode === 'individual') &&
+      inScope(row, mode, filter)
+  );
 }
 
 /** @param {any} filter
@@ -261,7 +268,7 @@ export function difficultyFilters(filter, refresh) {
     ${select('grade', '난이도', {
       ...GRADE_LABELS,
       unrated: '미판정',
-      pending: '판정 보류',
+      pending: STATUS.pending,
       stale: '지난 판정'
     })}
     ${select('rating_source', '판정 출처', RATINGS)}
@@ -286,7 +293,7 @@ function historyRow(item) {
   }
   return html`<div class="difficulty-entry">
     <strong
-      >${GRADE_LABELS[item.grade] || '판정 보류'} ·
+      >${GRADE_LABELS[item.grade] || STATUS.pending} ·
       ${RATINGS[item.source]}</strong
     >
     ${item.at} ${item.model || ''}
@@ -299,7 +306,7 @@ function historyRow(item) {
           ${Object.keys(AXES)
             .map((key) => AXES[key] + ' ' + (item.scores[key] ?? '?'))
             .join(' · ')}
-          · 합계 ${item.total ?? '보류'}
+          · 합계 ${item.total ?? '—'}
         </div>`
       : ''}
     ${item.floors?.length
@@ -343,6 +350,13 @@ const BASIS = {
   insufficient_evidence: '판단 근거 부족',
   unsafe_or_invalid_text: '안전한 전송 문구를 확인할 수 없음',
   timeout: '응답 시간 초과',
+  missing_grade: '등급 없는 응답 오류',
+  previous_request: '기존 요청의 지난 결과를 확인하세요.',
+  key_missing: '인증 키 없음',
+  http_401: '인증 실패',
+  http_403: '접근 거부',
+  http_429: '호출 제한',
+  http_529: '공급자 과부하',
   input_changed: '판정 입력 변경',
   delivery_unknown: '전송 결과 미확인',
   model_unavailable: '현재 모델 사용 불가',
@@ -571,9 +585,6 @@ function previewGroup(group, root_dir) {
 /** @param {any[]} groups
  * @param {any} scope */
 function previewGroups(groups, scope) {
-  if (scope.id) {
-    return groups;
-  }
   const roots = groups.map((group) => group?.root_dir);
   if (
     roots.some((root) => typeof root !== 'string' || !root) ||
@@ -583,7 +594,93 @@ function previewGroups(groups, scope) {
   ) {
     return null;
   }
-  return groups.map((group) => previewGroup(group, group.root_dir));
+  const listing = groups.map((group) => previewGroup(group, group.root_dir));
+  if (scope.id && listing[0]?.rows?.some((row) => row.id !== scope.id)) {
+    return null;
+  }
+  return listing;
+}
+
+const STORAGE_PREFIX = 'bdui.difficulty.';
+const SETTLED = new Set([
+  'missing',
+  'rated',
+  'pending',
+  'failed',
+  'changed',
+  'applied',
+  'stopped'
+]);
+const STOP_REASONS = [
+  'key_missing',
+  'http_401',
+  'http_403',
+  'http_429',
+  'http_529'
+];
+
+/** @param {any} target */
+function attemptKey(target) {
+  return target.request_id + '\u0000' + identity(target);
+}
+
+/** @param {string} [scope_key] */
+function storedKeys(scope_key) {
+  /** @type {string[]} */
+  const keys = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i);
+    if (
+      key?.startsWith(STORAGE_PREFIX) &&
+      (!scope_key || key === scope_key || key.startsWith(scope_key + '.'))
+    ) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+/** Validate both the old single request and the per-request keys before lookup.
+ *
+ * @param {string} key */
+function storedRequest(key) {
+  const scope_key = key.replace(/\.[\w-]+$/u, '');
+  const scope = JSON.parse(scope_key.slice(STORAGE_PREFIX.length));
+  const { request_id, targets } = JSON.parse(
+    localStorage.getItem(key) || 'null'
+  );
+  const bulk = scope.id ? undefined : scope.all === true ? 'monitor' : 'worker';
+  if (
+    typeof request_id !== 'string' ||
+    !/^[\w-]{1,100}$/u.test(request_id) ||
+    (key !== scope_key && key !== scope_key + '.' + request_id) ||
+    !Array.isArray(targets) ||
+    !targets.length
+  ) {
+    throw Error('invalid_request');
+  }
+  const rows = targets.map((/** @type {any} */ target) => {
+    const { id, root_dir, version, replace_manual } = target;
+    if (
+      target.request_id !== request_id ||
+      target.bulk !== bulk ||
+      typeof root_dir !== 'string' ||
+      !root_dir ||
+      root_dir.includes('\u0000') ||
+      (scope.root_dir && scope.root_dir !== root_dir) ||
+      typeof id !== 'string' ||
+      !/^[\w][\w.:-]*$/u.test(id) ||
+      (scope.id && scope.id !== id) ||
+      typeof version !== 'string' ||
+      !version ||
+      (replace_manual !== undefined && typeof replace_manual !== 'boolean') ||
+      (bulk && replace_manual)
+    ) {
+      throw Error('invalid_target');
+    }
+    return { id, root_dir, version, bulk, replace_manual, request_id };
+  });
+  return { rows: uniqueRows(rows), legacy: key === scope_key };
 }
 
 /** @param {any} transport
@@ -612,13 +709,15 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   const accepted = new Set();
   /** @type {Map<string,any>} */
   const results = new Map();
-  /** @type {Map<string,string>} */
-  const previous_pending = new Map();
+  /** @type {Set<string>} */
+  const legacy = new Set();
+  /** @type {Set<string>} */
+  const settled = new Set();
   /** @type {any[]} */
   let targets = [];
   const monitor = scope.all === true && !scope.id;
   let generation = 0;
-  let restore = true;
+  let has_history = false;
   let loading = false;
   let total = 0;
   let in_flight = 0;
@@ -628,19 +727,20 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   let busy = '';
   let stopped = false;
   let notice = '';
-  let request_id = '';
-  const storage = 'bdui.difficulty.' + JSON.stringify(scope);
+  const storage = STORAGE_PREFIX + JSON.stringify(scope);
   const allRows = () => groups.flatMap((group) => group.rows || []);
   const included = () => allRows().filter((row) => !excluded.has(row.root_dir));
   const chosen = () => selectTargets(included(), mode, filter, selected);
-  /** @param {any} row */
-  const retrying = (row) =>
-    row.difficulty?.status === 'pending' ||
-    (row.difficulty?.status === 'unrated' &&
-      !!row.version &&
-      previous_pending.get(identity(row)) === row.version);
-  /** @param {any} row */
-  const target = (row) => ({
+  function trimChoices() {
+    const remaining = chosen();
+    selected.clear();
+    for (const row of remaining) {
+      selected.add(identity(row));
+    }
+  }
+  /** @param {any} row
+   * @param {string} request_id */
+  const target = (row, request_id) => ({
     id: row.id,
     root_dir: row.root_dir,
     version: row.version,
@@ -652,10 +752,24 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
    * @param {any} input */
   async function send(action, input) {
     try {
-      const result = await transport('difficulty-action', { ...input, action });
-      return result?.status ? result : { status: 'unknown' };
-    } catch {
-      return { status: 'unknown' };
+      const result = await timedRead(
+        transport('difficulty-action', { ...input, action })
+      );
+      if (
+        (result?.status === 'pending' && !legacy.has(attemptKey(input))) ||
+        (result?.status === 'rated' &&
+          !Object.hasOwn(GRADE_LABELS, result.record?.grade))
+      ) {
+        return { status: 'failed', reason: 'missing_grade' };
+      }
+      return result?.status && result.status !== 'read_error'
+        ? result
+        : { status: 'unknown' };
+    } catch (error) {
+      return {
+        status: 'unknown',
+        reason: readFailure(error) === 'unknown' ? 'timeout' : undefined
+      };
     }
   }
   /** @param {number} request */
@@ -664,19 +778,12 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   }
   function finishLoad() {
     loading = false;
-    if (restore) {
-      restore = false;
-      try {
-        const previous = JSON.parse(localStorage.getItem(storage) || 'null');
-        if (previous?.targets?.length) {
-          request_id = previous.request_id;
-          targets = previous.targets;
-          void run('lookup');
-          return;
-        }
-      } catch {
-        /* Storage availability is required again before sending. */
-      }
+    trimChoices();
+    try {
+      has_history = storedKeys(storage).length > 0;
+    } catch {
+      has_history = false;
+      notice = '저장된 요청을 확인할 수 없습니다.';
     }
     draw();
   }
@@ -727,6 +834,9 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   }
   /** @param {string} [message] */
   async function load(message = '') {
+    if (busy || targets.length) {
+      return;
+    }
     const request = ++generation;
     loading = true;
     notice = message;
@@ -739,7 +849,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
         ? await timedRead(
             transport('difficulty-preview', { all: true, stage: 'roots' })
           )
-        : await transport('difficulty-preview', scope);
+        : await timedRead(transport('difficulty-preview', scope));
       if (!current(request)) {
         return;
       }
@@ -775,13 +885,6 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
       } else {
         notice = STATUS[previewFailure(data)];
       }
-      if (scope.id) {
-        selected.clear();
-        const row = allRows()[0];
-        if (row && !row.manual) {
-          selected.add(identity(row));
-        }
-      }
       if (!groups.length && !notice) {
         notice = monitor
           ? '모니터에 표시한 저장소가 없습니다.'
@@ -795,38 +898,135 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
     }
     finishLoad();
   }
+  /** A past-results view belongs to this scope. A confirmed send checks the
+   * same workspace/issue pair across every scope, including individual views.
+   *
+   * @param {boolean} past */
+  function previousTargets(past) {
+    /** @type {Map<string,any>} */
+    const previous = new Map();
+    for (const key of storedKeys(past ? storage : undefined)) {
+      try {
+        const saved = storedRequest(key);
+        for (const row of saved.rows) {
+          if (
+            past
+              ? !groups.some(
+                  (group) =>
+                    group.root_dir === row.root_dir && group.error !== 'denied'
+                )
+              : !selected.has(identity(row))
+          ) {
+            continue;
+          }
+          const id = attemptKey(row);
+          if (saved.legacy) {
+            legacy.add(id);
+          }
+          previous.set(id, row);
+        }
+      } catch {
+        if (past) {
+          notice = '저장된 요청을 확인할 수 없습니다.';
+        }
+      }
+    }
+    return [...previous.values()];
+  }
+
+  /** @param {any[]} rows
+   * @param {number} request */
+  async function prepare(rows, request) {
+    /** @type {Set<string>} */
+    const blocked = new Set();
+    /** @type {{input:any, result:any}[]} */
+    const previous = [];
+    for (const input of previousTargets(false)) {
+      if (settled.has(attemptKey(input))) {
+        continue;
+      }
+      const result = await send('lookup', input);
+      if (!current(request) || stopped) {
+        return [];
+      }
+      if (result.status === 'rated' || !SETTLED.has(result.status)) {
+        blocked.add(identity(input));
+        previous.push({ input, result });
+      }
+    }
+    const request_id = requestId();
+    const batch = rows
+      .filter((row) => !blocked.has(identity(row)))
+      .map((row) => target(row, request_id));
+    if (batch.length) {
+      const key = storage + '.' + request_id;
+      const value = JSON.stringify({ request_id, targets: batch });
+      localStorage.setItem(key, value);
+      if (localStorage.getItem(key) !== value) {
+        throw Error('request_not_saved');
+      }
+    }
+    for (const { input, result } of previous) {
+      results.set(
+        attemptKey(input),
+        result.status === 'rated'
+          ? { ...result, recovered: true }
+          : { status: 'unknown', reason: 'previous_request' }
+      );
+    }
+    targets = [...batch, ...previous.map(({ input }) => input)];
+    selected.clear();
+    return batch;
+  }
+
   /** @param {string} action */
   async function run(action) {
     const request = generation;
     if (loading || busy || !current(request)) {
       return;
     }
-    if (action === 'submit') {
-      const rows = chosen();
-      if (targets.length || !rows.length) {
-        return;
-      }
-      request_id = requestId();
-      targets = rows.map(target);
-      try {
-        localStorage.setItem(storage, JSON.stringify({ request_id, targets }));
-      } catch {
-        notice = '요청을 보존할 수 없어 전송하지 않았습니다.';
-        targets = [];
-        draw();
-        return;
-      }
+    const rows = chosen();
+    if (action === 'submit' && (targets.length || !rows.length)) {
+      return;
     }
     busy = action;
     stopped = false;
+    notice = '';
+    let batch = targets;
+    try {
+      if (action === 'submit') {
+        draw();
+        batch = await prepare(rows, request);
+      } else if (action === 'lookup' && !targets.length) {
+        targets = previousTargets(true);
+        batch = targets;
+        if (!targets.length) {
+          notice = '저장된 요청을 확인할 수 없습니다.';
+        }
+      }
+    } catch {
+      notice =
+        action === 'submit'
+          ? '요청을 보존할 수 없어 전송하지 않았습니다.'
+          : '저장된 요청을 확인할 수 없습니다.';
+      busy = '';
+      draw();
+      return;
+    }
+    if (!current(request)) {
+      return;
+    }
     draw();
-    for (const input of targets) {
-      const key = identity(input);
+    for (const input of batch) {
+      const key = attemptKey(input);
       if (action === 'apply' && !accepted.has(key)) {
         continue;
       }
       if (stopped || !current(request)) {
         break;
+      }
+      if (action === 'submit') {
+        results.set(key, { status: 'sending' });
       }
       const result = await send(
         action,
@@ -835,23 +1035,15 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
       if (!current(request)) {
         return;
       }
-      const previous = results.get(key);
       results.set(key, result);
       if (result.status !== 'rated') {
         accepted.delete(key);
-      } else if (!input.replace_manual && previous?.status !== 'rated') {
+      } else if (!input.replace_manual && action === 'submit') {
         accepted.add(key);
       }
       if (
         action === 'submit' &&
-        ([
-          'key_missing',
-          'http_401',
-          'http_403',
-          'http_429',
-          'http_529'
-        ].includes(result.reason) ||
-          result.status === 'stopped')
+        (STOP_REASONS.includes(result.reason) || result.status === 'stopped')
       ) {
         stopped = true;
       }
@@ -860,22 +1052,16 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
     busy = '';
     draw();
   }
-  function unresolved() {
-    return targets.some(
-      (row) =>
-        (!stopped && !results.has(identity(row))) ||
-        results.get(identity(row))?.status === 'unknown'
-    );
-  }
   function compareAgain() {
-    if (loading || busy || unresolved()) {
+    if (loading || busy) {
       return;
     }
-    previous_pending.clear();
-    for (const row of targets) {
-      const key = identity(row);
-      if (results.get(key)?.status === 'pending') {
-        previous_pending.set(key, row.version);
+    // A recovered grade permits another paid request only after it was shown.
+    for (const [key, result] of results) {
+      if (SETTLED.has(result.status)) {
+        settled.add(key);
+      } else {
+        settled.delete(key);
       }
     }
     targets = [];
@@ -886,22 +1072,22 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   /** @param {any} row
    * @param {any} change */
   async function manual(row, change) {
-    if (loading || busy) {
+    if (loading || busy || targets.length) {
       return;
     }
     busy = 'manual';
     draw();
     const intent = {
-      ...target(row),
-      request_id: requestId(),
+      ...target(row, requestId()),
       ...change
     };
     let result = await send('manual', intent);
-    if (result.status === 'unknown') {
+    if (result.status === 'unknown' && current(generation)) {
       result = await send('lookup', intent);
     }
     busy = '';
     if (current(generation)) {
+      selected.clear();
       await load(STATUS[result.status] || '저장 실패');
     }
   }
@@ -927,7 +1113,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
       ${recorded
         ? assignmentDetails(recorded, '실행 기록')
         : assignmentDetails(row.difficulty, '다음 실행')}
-      ${row.editable
+      ${row.editable && !targets.length
         ? html`<div class="difficulty-line">
             <label
               >등급 직접 지정
@@ -962,6 +1148,9 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
     } else {
       set.add(key);
     }
+    if (set === excluded) {
+      trimChoices();
+    }
     draw();
   }
   /** @param {any} row */
@@ -973,12 +1162,7 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
           type="checkbox"
           .checked=${selected.has(key)}
           ?disabled=${loading || busy || !canSubmit(row, !!scope.id)}
-          @change=${() => {
-            if (!scope.id) {
-              mode = 'selected';
-            }
-            toggle(selected, key);
-          }}
+          @change=${() => toggle(selected, key)}
         />
         ${row.id} · ${gradeText(row.difficulty)} ${row.title}</label
       >
@@ -1003,9 +1187,9 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   }
   /** @param {any} row */
   function resultRow(row) {
-    const key = identity(row);
+    const key = attemptKey(row);
     const data = results.get(key);
-    const issue = allRows().find((item) => identity(item) === key);
+    const issue = allRows().find((item) => identity(item) === identity(row));
     const rated = data?.status === 'rated';
     return html`<div class="difficulty-entry">
       <label
@@ -1019,12 +1203,21 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
         ${gradeText(issue?.difficulty)} →
         ${rated
           ? GRADE_LABELS[data.record.grade]
-          : STATUS[data?.status] || (stopped ? '미전송' : '확인 중')}
+          : data
+            ? STATUS[data.status] || STATUS.unknown
+            : stopped
+              ? STATUS.missing
+              : '확인 중'}
         ${rated && data.record.grade === issue?.difficulty?.grade
           ? ' · 등급 변경 없음'
           : ''}
         ${row.replace_manual ? ' · 수동 등급 교체' : ''}
       </label>
+      ${data?.recovered
+        ? html`<div class="ui-notice">
+            지난 요청에서 등급을 복구해 다시 전송하지 않았습니다.
+          </div>`
+        : ''}
       ${BASIS[data?.reason] || data?.reason || ''}${historyRow(data?.record)}
       ${rated
         ? html`${assignmentDetails(
@@ -1036,9 +1229,14 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
   }
   function draw() {
     const selected_rows = chosen();
-    const pending_count = selected_rows.filter(retrying).length;
-    const has_preview = groups.some((group) => !group.error);
+    const pending_count = selected_rows.filter(
+      (row) => row.difficulty?.status === 'pending'
+    ).length;
+    const selectable = included().filter(
+      (row) => canSubmit(row, !!scope.id) && inScope(row, mode, filter)
+    );
     const has_results = targets.length > 0;
+    const requests = [...new Set(targets.map((row) => row.request_id))];
     const failures = groups.filter((group) => group.error);
     const progress =
       monitor && total && !has_results
@@ -1050,10 +1248,25 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
       html`<section class="difficulty-stack">
         <div class="difficulty-line">
           <strong>${scope.id ? '난이도와 배정' : 'JEV 일괄 판정'}</strong>
-          ${monitor && !has_results
-            ? html`<button type="button" class="op-btn" @click=${() => load()}>
-                목록 다시 조회
-              </button>`
+          ${!has_results
+            ? html`<button
+                  type="button"
+                  class="op-btn"
+                  ?disabled=${busy}
+                  @click=${() => load()}
+                >
+                  목록 다시 조회
+                </button>
+                ${has_history
+                  ? html`<button
+                      type="button"
+                      class="op-btn"
+                      ?disabled=${loading || busy}
+                      @click=${() => run('lookup')}
+                    >
+                      지난 결과 보기
+                    </button>`
+                  : ''}`
             : ''}
           <button type="button" class="op-btn" @click=${() => dialog.close()}>
             닫기
@@ -1061,16 +1274,14 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
         </div>
         ${scope.id ? details(allRows()[0]) : ''}
         <span role="status" class="ui-notice"
-          >${busy ? '확인 중…' : notice || progress}${loading && total
-            ? ` · 잠정 대상 ${selected_rows.length}건`
-            : ''}</span
+          >${busy ? '확인 중…' : notice || progress}</span
         >
         <p class="ui-notice">
           ${scope.id
             ? ''
             : html`${scope.all ? '모니터에 표시한 저장소' : '현재 저장소'}에서
-              열림·진행 중인 미판정과 판정 보류 이슈를 대기열 밖까지 확인합니다.
-              확정된 등급은 개별 이슈에서 다시 판정할 수 있습니다.`}
+              열림·진행 중인 미판정 이슈와 이전 등급이 없는 이슈를 대기열 밖까지
+              확인합니다. 확정된 등급은 개별 이슈에서 다시 판정할 수 있습니다.`}
           실행 중인 이슈에는 다음 실행부터 반영합니다.
         </p>
         ${has_results
@@ -1078,9 +1289,11 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
                 ${busy === 'submit'
                   ? html`<button
                       class="op-btn op-btn--warn"
+                      ?disabled=${stopped}
                       @click=${() => {
                         stopped = true;
                         void send('stop', targets[0]);
+                        draw();
                       }}
                     >
                       미전송 중단
@@ -1094,10 +1307,10 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
                       </button>
                       <button
                         class="op-btn"
-                        ?disabled=${busy || unresolved()}
+                        ?disabled=${busy}
                         @click=${compareAgain}
                       >
-                        새 비교
+                        목록으로
                       </button>
                       <button
                         class="op-btn op-btn--primary"
@@ -1107,103 +1320,138 @@ export function openDifficulty(transport, scope, filters = {}, recorded) {
                         선택한 판정 반영 (${accepted.size})
                       </button>`}
               </div>
-              ${targets.map(resultRow)}`
+              <div aria-busy=${!!busy}>
+                ${requests.map(
+                  (id, index) => html`
+                    ${requests.length > 1
+                      ? html`<strong>판정 요청 ${index + 1}</strong>`
+                      : ''}
+                    ${targets
+                      .filter((row) => row.request_id === id)
+                      .map(resultRow)}
+                  `
+                )}
+              </div>`
           : html` ${!scope.id
-              ? html`<div class="difficulty-line">
+                ? html`<div class="difficulty-line">
                     ${Object.entries({
-                      unrated: '미판정·판정 보류',
-                      selected: '선택한 이슈',
+                      unrated: '미판정',
                       filtered: '현재 필터 결과'
                     }).map(
                       ([key, label]) =>
                         html`<button
                           class=${mode === key ? 'op-btn is-active' : 'op-btn'}
                           aria-pressed=${mode === key}
-                          ?disabled=${loading}
+                          ?disabled=${loading || busy}
                           @click=${() => {
                             mode = key;
+                            trimChoices();
                             draw();
                           }}
                         >
                           ${label}
                         </button>`
                     )}
-                  </div>
-                  ${mode === 'filtered' && has_preview
-                    ? html`<span class="ui-notice"
-                        >현재 보이는 후보 중 전송 가능한 미판정·판정 보류 이슈
-                        ${selected_rows.length}건</span
+                    <label class="ui-field">
+                      <input
+                        type="checkbox"
+                        .checked=${selectable.length > 0 &&
+                        selected_rows.length === selectable.length}
+                        .indeterminate=${selected_rows.length > 0 &&
+                        selected_rows.length < selectable.length}
+                        ?disabled=${loading || busy || !selectable.length}
+                        @change=${(/** @type {Event} */ event) => {
+                          selected.clear();
+                          if (
+                            /** @type {HTMLInputElement} */ (event.target)
+                              .checked
+                          ) {
+                            for (const row of selectable) {
+                              selected.add(identity(row));
+                            }
+                          }
+                          draw();
+                        }}
+                      />
+                      전체 선택 (${selectable.length}건)
+                    </label>
+                  </div>`
+                : ''}
+              ${groups.map((group) => {
+                const root = group.root_dir || '';
+                if (group.error) {
+                  return html`<div class="ui-notice ui-notice--warn">
+                    ${root} · ${STATUS[group.error]} · 전송 제외
+                  </div>`;
+                }
+                const count = selected_rows.filter(
+                  (row) => row.root_dir === root
+                ).length;
+                return html`<div>
+                  ${!scope.id
+                    ? html`<label
+                        ><input
+                          type="checkbox"
+                          .checked=${!excluded.has(root)}
+                          ?disabled=${loading || busy}
+                          @change=${() => toggle(excluded, root)}
+                        />
+                        ${root.split('/').pop()} · 미리보기
+                        ${group.rows.length}건 · 대상 ${count}건 · 제외
+                        ${group.rows.length - count}건</label
                       >`
-                    : ''}`
-              : ''}
-            ${groups.map((group) => {
-              const root = group.root_dir || '';
-              if (group.error) {
-                return html`<div class="ui-notice ui-notice--warn">
-                  ${root} · ${STATUS[group.error]} · 전송 제외
-                </div>`;
-              }
-              const count = selected_rows.filter(
-                (row) => row.root_dir === root
-              ).length;
-              return html`<div>
-                <label
-                  ><input
-                    type="checkbox"
-                    .checked=${!excluded.has(root)}
-                    ?disabled=${loading}
-                    @change=${() => toggle(excluded, root)}
-                  />
-                  ${root.split('/').pop()} · 미리보기 ${group.rows.length}건 ·
-                  대상 ${count}건 · 제외 ${group.rows.length - count}건</label
-                >
-                ${!excluded.has(root)
-                  ? html`<details ?open=${!!scope.id || mode === 'selected'}>
-                      <summary>이슈 선택</summary>
-                      ${group.rows.map(choice)}
-                    </details>`
-                  : ''}
-              </div>`;
-            })}
-            ${selected_rows.length
-              ? html`<strong>JEV에 전송할 내용</strong>`
-              : ''}
-            ${selected_rows.map(
-              (row) =>
-                html`<div class="difficulty-entry">
-                  <strong
-                    >${row.root_dir.split('/').pop()} · ${row.id}
-                    ${retrying(row) ? ' · 판정 보류 재전송' : ''}</strong
-                  >
-                  <div>작업 요약 · ${row.fields.summary}</div>
-                  <div>검증 조건 · ${row.fields.verification}</div>
-                  <div>위험 신호 · ${row.fields.risks}</div>
-                </div>`
-            )}
-            ${selected_rows.length
-              ? html`<div class="ui-notice ui-notice--warn">
-                  ${loading ? '잠정' : '총'}
-                  ${selected_rows.length}건${pending_count
-                    ? ' · 보류 ' + pending_count + '건 재전송'
-                    : ''}.
-                  다시 전송하면 추가 비용이 발생할 수 있습니다.
-                  ${failures.length
-                    ? html`<div>
-                        조회하지 못해 전송에서 제외한 저장소 ·
-                        ${failures.map((group) => group.root_dir).join(', ')}
-                      </div>`
                     : ''}
-                </div>`
-              : ''}
-            ${monitor || has_preview
-              ? html`<button
-                  class="op-btn op-btn--primary"
-                  ?disabled=${loading || busy || !selected_rows.length}
-                  @click=${() => run('submit')}
-                >
-                  ${selected_rows.length}건 판정
-                </button>`
-              : ''}`}
+                  ${!excluded.has(root)
+                    ? group.rows
+                        .filter((/** @type {any} */ row) =>
+                          inScope(row, mode, filter)
+                        )
+                        .map(choice)
+                    : ''}
+                </div>`;
+              })}
+              ${selected_rows.length
+                ? keyed(
+                    JSON.stringify(selected_rows.map(identity)),
+                    html`<details>
+                      <summary>보낼 글 ${selected_rows.length}건</summary>
+                      ${selected_rows.map(
+                        (row) =>
+                          html`<div class="difficulty-entry">
+                            <strong
+                              >${row.root_dir.split('/').pop()} ·
+                              ${row.id}</strong
+                            >
+                            <div>작업 요약 · ${row.fields.summary}</div>
+                            <div>검증 조건 · ${row.fields.verification}</div>
+                            <div>위험 신호 · ${row.fields.risks}</div>
+                          </div>`
+                      )}
+                    </details>`
+                  )
+                : ''}
+              ${selected_rows.length
+                ? html`<div class="ui-notice ui-notice--warn">
+                    총
+                    ${selected_rows.length}건${pending_count
+                      ? ' · 이전 등급 없음 ' + pending_count + '건 재전송'
+                      : ''}.
+                    다시 전송하면 추가 비용이 발생할 수 있습니다.
+                    ${failures.length
+                      ? html`<div>
+                          조회하지 못해 전송에서 제외한 저장소 ·
+                          ${failures.map((group) => group.root_dir).join(', ')}
+                        </div>`
+                      : ''}
+                  </div>`
+                : ''}
+              <button
+                class="op-btn op-btn--primary"
+                ?disabled=${loading || busy || !selected_rows.length}
+                @click=${() => run('submit')}
+              >
+                ${selected_rows.length}건 판정
+              </button>`}
       </section>`,
       dialog
     );
