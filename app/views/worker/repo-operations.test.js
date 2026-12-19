@@ -798,14 +798,14 @@ describe('저장소 검증·배포 대기 제거', () => {
 
   /** @param {Record<string, any>} [over] */
   function mountWaits(over = {}) {
-    const ask = vi.fn(() => true);
+    let root = '/ws';
+    const transport = vi.fn();
     const send = vi.fn().mockResolvedValue({
       ok: true,
       json: async () => ({ ok: true, applied: true, revision: 4 })
     });
-    vi.stubGlobal('confirm', ask);
     vi.stubGlobal('fetch', send);
-    const { mount } = mountWorker(
+    const { mount, queueStore } = mountWorker(
       {
         workspace_info: {
           repo_ops: repoOps({ verify: { script: 'verify', timeout_ms: 8000 } })
@@ -813,18 +813,355 @@ describe('저장소 검증·배포 대기 제거', () => {
         repo_operations: [waiting()],
         ...over
       },
-      vi.fn(),
-      { getWorkspacePath: () => '/ws' }
+      transport,
+      { getWorkspacePath: () => root }
     );
     const control = (/** @type {string} */ selector) =>
       /** @type {HTMLButtonElement} */ (
         openSettings(mount).querySelector(selector)
       );
-    return { ask, send, control };
+    const confirm = () =>
+      control('[data-seam="repo-ops-remove-confirm"]')?.click();
+    return {
+      send,
+      control,
+      confirm,
+      transport,
+      queueStore,
+      switchRepo: () => {
+        root = '/other';
+      }
+    };
   }
 
+  test('활성 행마다 제거를 한 번 표시한다', () => {
+    const active = ['verify', 'deploy'].flatMap((kind) =>
+      ['automatic', 'manual'].flatMap((source) =>
+        [
+          { state: 'queued' },
+          { state: 'retry_pending' },
+          { state: 'running' },
+          { state: 'running', execution_hold: 'cleanup_unconfirmed' },
+          ...(kind === 'deploy'
+            ? [{ state: 'running', execution_hold: 'deployment_unconfirmed' }]
+            : []),
+          ...(kind === 'deploy' && source === 'automatic'
+            ? [
+                {
+                  state: 'failed',
+                  condition_wait: true,
+                  next_retry_at: Date.now() + 1000
+                }
+              ]
+            : [])
+        ].map((row, i) =>
+          operationCard({
+            ...row,
+            kind,
+            source,
+            operation_id: kind + source + i
+          })
+        )
+      )
+    );
+    const { control } = mountWaits({
+      repo_operations: [
+        ...active,
+        operationCard({ operation_id: 'done' }),
+        waiting({ operation_id: 'past', superseded_by: 'new' })
+      ],
+      manual_deploy_requests: [
+        {
+          repo_id: '/repo',
+          operation_id: 'linked',
+          execution_id: 'deploymanual0',
+          state: 'queued'
+        },
+        {
+          repo_id: '/repo',
+          operation_id: 'unbound',
+          state: 'queued',
+          cancel_bead_ids: []
+        },
+        {
+          repo_id: '/repo',
+          operation_id: 'missing',
+          state: 'unknown',
+          reason: 'execution_unconfirmed'
+        }
+      ]
+    });
+
+    const rows = control(
+      '.worker-repo-ops-settings > [data-verify-status]'
+    ).parentElement;
+
+    for (const id of [
+      ...active.map((op) => op.operation_id),
+      'unbound',
+      'missing'
+    ]) {
+      expect(
+        rows?.querySelectorAll(
+          `[data-operation-id="${id}"] [data-seam="repo-ops-remove"]`
+        ),
+        id
+      ).toHaveLength(1);
+    }
+    expect(
+      rows?.querySelectorAll('[data-seam="repo-ops-remove"]')
+    ).toHaveLength(active.length + 2);
+    expect(control('[data-operation-id="linked"]')).toBeNull();
+  });
+
+  test('배포 결과 미확인은 실제 서비스 확인을 별도로 받고 대상과 판본을 보낸다', async () => {
+    const { control, transport, confirm } = mountWaits({
+      repo_operations: [
+        operationCard({
+          state: 'running',
+          attempt_id: 'try',
+          execution_hold: 'deployment_unconfirmed',
+          hold_reason: 'timeout:aligned'
+        })
+      ]
+    });
+    control('[data-seam="repo-ops-remove"]').click();
+    confirm();
+    expect(transport).not.toHaveBeenCalled();
+
+    control('[data-seam="repo-ops-service-checked"]').click();
+    confirm();
+
+    expect(transport).toHaveBeenCalledWith(
+      'worker-repo-operation-confirm-deployment',
+      expect.objectContaining({
+        root_dir: '/ws',
+        repo_id: '/repo',
+        operation_id: 'op-1',
+        attempt_id: 'try',
+        target_sha: 'c'.repeat(40),
+        expected_revision: 3,
+        hold_reason: 'timeout:aligned',
+        service_checked: true,
+        confirmed: true
+      })
+    );
+  });
+
+  test('종료 불명은 한 번 재확인하고 이유를 남긴다', async () => {
+    const { control, transport } = mountWaits({
+      repo_operations: [
+        operationCard({
+          state: 'running',
+          attempt_id: 'try',
+          execution_hold: 'cleanup_unconfirmed',
+          hold_reason: 'supervisor_lost'
+        })
+      ]
+    });
+    transport.mockResolvedValue({
+      ok: false,
+      reason: 'marker_identity_mismatch',
+      queue: undefined
+    });
+
+    control('[data-seam="repo-ops-remove"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(
+      transport.mock.calls.filter(([, p]) => p.removal?.action === 'recheck')
+    ).toHaveLength(1);
+    expect(control('[data-operation-id="op-1"]').textContent).toContain(
+      '종료 기록 불일치'
+    );
+    expect(control('[data-seam="repo-ops-remove"]').disabled).toBe(false);
+  });
+
+  test.each(['queued', 'running'])(
+    '재확인으로 드러난 %s 작업은 새 확인을 받아야 제거한다',
+    async (state) => {
+      const { control, transport, queueStore, send } = mountWaits({
+        repo_operations: [
+          waiting({
+            attempt_id: 'try',
+            state: 'queued',
+            cancel_bead_ids: undefined
+          })
+        ]
+      });
+      const running = state === 'running';
+      const op = waiting({
+        attempt_id: 'try',
+        state,
+        run_started_at: 1700,
+        run_pid: 43,
+        cancel_bead_ids: running ? undefined : ['UI-a'],
+        wait: running ? undefined : { position: 1, reason: 'ready' }
+      });
+      transport.mockResolvedValueOnce({
+        ok: true,
+        applied: running,
+        queue: { ...queueStore.get(), revision: 4, repo_operations: [op] }
+      });
+
+      control('[data-seam="repo-ops-remove"]').click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(control('[data-seam$="-confirmation"]')).toBeNull();
+      control('[data-seam="repo-ops-remove"]').click();
+      expect(transport).toHaveBeenCalledOnce();
+      expect(send).not.toHaveBeenCalled();
+      control(
+        running
+          ? '[data-seam="repo-ops-cancel-running-confirm"]'
+          : '[data-seam="repo-ops-remove-confirm"]'
+      ).click();
+
+      if (running) {
+        expect(transport).toHaveBeenLastCalledWith(
+          'worker-repo-operation-cancel-running',
+          expect.objectContaining({
+            attempt_id: 'try',
+            expected_revision: 4,
+            pid: 43,
+            started_at: 1700,
+            confirmed: true
+          })
+        );
+      } else {
+        expect(JSON.parse(send.mock.calls[0][1].body)).toMatchObject({
+          operation_id: 'op-1',
+          expected_revision: 4
+        });
+      }
+    }
+  );
+
+  test.each([{ read_only: true }, { can_write: false }])(
+    '쓰기 권한이 없으면 개별·일괄 제거를 막고 이유를 표시한다 · %j',
+    (permissions) => {
+      const { control, send, transport } = mountWaits(permissions);
+
+      const buttons = ['repo-ops-remove', 'repo-ops-remove-held'].map((key) =>
+        control(`[data-seam="${key}"]`)
+      );
+      for (const button of buttons) {
+        button.click();
+      }
+
+      expect(buttons.every((button) => button.disabled)).toBe(true);
+      expect(control('[data-verify-status]').textContent).toContain(
+        'read_only' in permissions ? '읽기 전용' : '쓰기 권한 없음'
+      );
+      expect(control('[data-seam="repo-ops-remove-confirmation"]')).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+      expect(transport).not.toHaveBeenCalled();
+    }
+  );
+
+  test('확인하던 실행의 대상이 바뀌면 이전 확인을 폐기한다', async () => {
+    const { control, queueStore, send } = mountWaits();
+    control('[data-seam="repo-ops-remove"]').click();
+    const old = control('[data-seam="repo-ops-remove-confirm"]');
+
+    queueStore.set(
+      /** @type {any} */ ({
+        ...queueStore.get(),
+        repo_operations: [waiting({ target_sha: 'd'.repeat(40) })]
+      })
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    old.click();
+
+    expect(control('[data-seam="repo-ops-remove-confirmation"]')).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test('두 수동 배포 보류 뒤의 자동 한 건만 일괄 제거하고 대상이 없어지면 버튼을 숨긴다', async () => {
+    const manual = ['first', 'second'].map((operation_id) =>
+      operationCard({
+        operation_id,
+        source: 'manual',
+        attempt_id: operation_id + ':1',
+        state: 'running',
+        execution_hold: 'deployment_unconfirmed',
+        hold_reason: 'timeout:aligned'
+      })
+    );
+    const { control, send, confirm, queueStore, transport } = mountWaits({
+      repo_operations: [
+        ...manual,
+        operationCard({
+          operation_id: 'next',
+          state: 'queued',
+          source: 'automatic',
+          retry: null,
+          wait: { position: null, reason: 'deployment_unconfirmed' },
+          cancel_bead_ids: ['UI-a']
+        })
+      ],
+      manual_deploy_requests: manual.map(({ operation_id }, index) => ({
+        operation_id: 'request-' + index,
+        execution_id: operation_id,
+        repo_id: '/repo',
+        order: index + 1,
+        state: 'unknown'
+      }))
+    });
+    transport.mockResolvedValueOnce({
+      ok: true,
+      queue: { ...queueStore.get(), revision: 4, repo_operations: manual }
+    });
+    const bulk = control('[data-seam="repo-ops-remove-held"]');
+    expect(bulk.textContent).toContain('시작 전 보류 제거 (1건)');
+
+    bulk.click();
+    confirm();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0][1].body).operation_id).toBe('next');
+    expect(control('[data-seam="repo-ops-remove-held"]')).toBeNull();
+    expect(
+      control('[data-deploy-status]').querySelectorAll(
+        '[data-seam="repo-ops-remove"]'
+      )
+    ).toHaveLength(2);
+  });
+
+  test('미기동을 확인한 대기는 새로 계산한 영향과 함께 한 건만 다시 확인한다', async () => {
+    const { control, transport, confirm, send } = mountWaits({
+      repo_operations: [
+        waiting({ attempt_id: 'try', cancel_bead_ids: undefined })
+      ]
+    });
+    transport.mockResolvedValueOnce({
+      ok: true,
+      applied: false,
+      bead_ids: ['UI-a', 'UI-past']
+    });
+
+    control('[data-seam="repo-ops-remove"]').click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(
+      control('[data-seam="repo-ops-remove-confirmation"]').textContent
+    ).toContain('UI-past');
+    confirm();
+
+    expect(transport).toHaveBeenLastCalledWith(
+      'worker-repo-operation-dismiss',
+      expect.objectContaining({
+        removal: expect.objectContaining({
+          action: 'cancel_wait',
+          bead_ids: ['UI-a', 'UI-past'],
+          confirmed: true
+        })
+      })
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
+
   test('removes a single manual deployment by receipt before execution', async () => {
-    const { control, send } = mountWaits({
+    const { control, send, confirm } = mountWaits({
       repo_operations: [],
       manual_deploy_requests: [
         {
@@ -842,6 +1179,10 @@ describe('저장소 검증·배포 대기 제거', () => {
     control(
       '[data-operation-id="receipt"] [data-seam="repo-ops-remove"]'
     )?.click();
+    expect(
+      control('[data-seam="repo-ops-remove-confirmation"]')?.textContent
+    ).toContain('연결 이슈 없음');
+    confirm();
 
     expect(send).toHaveBeenCalledOnce();
     expect(JSON.parse(send.mock.calls[0][1].body)).toEqual({
@@ -853,24 +1194,30 @@ describe('저장소 검증·배포 대기 제거', () => {
   });
 
   test('leaves a shared verification in place when confirmation is withdrawn', () => {
-    const { control, ask, send } = mountWaits();
-    ask.mockReturnValue(false);
+    const { control, send } = mountWaits();
 
     control('[data-seam="repo-ops-remove"]')?.click();
+    const preview = control(
+      '[data-seam="repo-ops-remove-confirmation"]'
+    )?.textContent;
+    control('[data-seam="repo-ops-remove-withdraw"]')?.click();
 
-    expect(ask).toHaveBeenCalledOnce();
+    expect(preview).toMatch(/#837.*UI-b/);
+    expect(control('[data-seam="repo-ops-remove-confirmation"]')).toBeNull();
     expect(send).not.toHaveBeenCalled();
   });
 
   test('stops a bulk removal on a lost reply without submitting twice', async () => {
-    const { control, send } = mountWaits({
+    const { control, send, confirm } = mountWaits({
       repo_operations: [waiting(), waiting({ operation_id: 'two' })]
     });
     send.mockRejectedValueOnce(new Error('lost'));
     const button = control('[data-seam="repo-ops-remove-held"]');
 
     button?.click();
-    button?.click();
+    const submit = control('[data-seam="repo-ops-remove-confirm"]');
+    confirm();
+    submit?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(send).toHaveBeenCalledOnce();
@@ -878,7 +1225,7 @@ describe('저장소 검증·배포 대기 제거', () => {
   });
 
   test('removes only confirmed held verifications in order and stops on conflict', async () => {
-    const { ask, send, control } = mountWaits({
+    const { confirm, send, control } = mountWaits({
       repo_operations: [
         waiting(),
         waiting({ operation_id: 'second' }),
@@ -904,11 +1251,13 @@ describe('저장소 검증·배포 대기 제거', () => {
     const all = control('[data-seam="repo-ops-remove-held"]');
     expect(all?.textContent).toContain('(3)');
     all.click();
+    const preview = control(
+      '[data-seam="repo-ops-remove-confirmation"]'
+    )?.textContent;
+    confirm();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(ask).toHaveBeenCalledExactlyOnceWith(
-      expect.stringMatching(/#837.*UI-b/)
-    );
+    expect(preview).toMatch(/#837.*UI-b/);
     expect(
       send.mock.calls.map(([url, init]) => [url, JSON.parse(init.body)])
     ).toEqual([
@@ -923,8 +1272,96 @@ describe('저장소 검증·배포 대기 제거', () => {
     ]);
     expect(
       control('[data-operation-id="unsafe"] [data-seam="repo-ops-remove"]')
-    ).toBeNull();
+    ).not.toBeNull();
   });
+
+  test.each(['lost', 'conflict', 'switch', 'refused'])(
+    '배포 일괄 제거가 미기동 보류만 처리한다 · %s',
+    async (scenario) => {
+      const held = {
+        kind: 'deploy',
+        state: 'queued',
+        retry: null,
+        wait: { position: null, reason: 'deployment_unconfirmed' }
+      };
+      const { control, send, confirm, switchRepo, transport } = mountWaits({
+        repo_operations: [
+          ...['first', 'second', 'third'].map((operation_id) =>
+            waiting({ ...held, operation_id })
+          ),
+          waiting({ kind: 'deploy', operation_id: 'retry' }),
+          waiting({ ...held, operation_id: 'ranked', wait: { position: 1 } }),
+          waiting({
+            ...held,
+            operation_id: 'held',
+            execution_hold: 'deployment_unconfirmed',
+            state: 'running'
+          }),
+          waiting({
+            ...held,
+            operation_id: 'exception',
+            cancel_bead_ids: undefined
+          })
+        ],
+        manual_deploy_requests: [
+          {
+            repo_id: '/repo',
+            operation_id: 'manual',
+            state: 'queued',
+            cancel_bead_ids: []
+          }
+        ]
+      });
+      send.mockImplementationOnce(async () => ({
+        ok: true,
+        json: async () => {
+          if (scenario === 'switch') {
+            switchRepo();
+          }
+          return { ok: true, applied: true, revision: 4 };
+        }
+      }));
+      if (scenario === 'lost') {
+        send.mockRejectedValueOnce(new Error('lost'));
+      } else {
+        send.mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            ok: true,
+            applied: false,
+            conflict: scenario === 'conflict'
+          })
+        });
+      }
+
+      const bulk = control(
+        '[data-deploy-status] [data-seam="repo-ops-remove-held"]'
+      );
+      expect(bulk?.textContent).toContain('시작 전 보류 제거 (4건)');
+      bulk.click();
+      expect(
+        control('[data-seam="repo-ops-remove-confirmation"]').textContent
+      ).toMatch(/제외.*개별/s);
+      confirm();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(
+        send.mock.calls.map(([, init]) => JSON.parse(init.body).operation_id)
+      ).toEqual(scenario === 'switch' ? ['first'] : ['first', 'second']);
+      expect(document.body.textContent).toContain(
+        scenario === 'switch' ? '미시도 3건' : '미시도 2건'
+      );
+      expect(document.body.textContent).toContain(
+        scenario === 'lost' ? '결과 미확인 1건' : '결과 미확인 0건'
+      );
+      if (scenario !== 'switch') {
+        expect(transport).toHaveBeenCalledWith(
+          'worker-repo-operation-dismiss',
+          { root_dir: '/ws', removal: { action: 'snapshot' } }
+        );
+      }
+    }
+  );
 });
 
 describe('저장소 작업 선언 설정 (UI-q0uy §4.5)', () => {
@@ -989,7 +1426,7 @@ describe('저장소 작업 선언 설정 (UI-q0uy §4.5)', () => {
       Array.from(lane?.querySelectorAll('[data-operation-id]') || [], (node) =>
         node.getAttribute('data-operation-id')
       )
-    ).toEqual(['click', 'next', 'retry', 'queued', 'held']);
+    ).toEqual(['release', 'next', 'retry', 'queued', 'held']);
     expect(lane?.textContent).toContain('실행 중 1건 · 대기 3건 · 보류 1건');
     expect(
       lane?.querySelector('[data-operation-id="next"]')?.textContent
@@ -1211,12 +1648,10 @@ describe('저장소 작업 선언 설정 (UI-q0uy §4.5)', () => {
       openSettings(mount).setAttribute('open', '');
       await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(3));
 
-      for (const [row, id] of [
-        ['auto', 'auto'],
-        ['check', 'check'],
-        ['request', 'release']
-      ]) {
-        const receipt = mount.querySelector(`[data-operation-id="${row}"]`);
+      for (const id of ['auto', 'check', 'release']) {
+        const receipt = openSettings(mount).querySelector(
+          `[data-operation-id="${id}"]`
+        );
         expect(receipt?.querySelector('[role=progressbar]')).not.toBeNull();
         expect(receipt?.textContent).toContain('output ' + id);
         expect(
@@ -2069,7 +2504,8 @@ describe('실행 중 작업 취소 (UI-v474)', () => {
         },
         repo_operations: [runningCard(card_patch)]
       },
-      transport
+      transport,
+      { getWorkspacePath: () => '/ws' }
     );
   }
 
@@ -2080,7 +2516,7 @@ describe('실행 중 작업 취소 (UI-v474)', () => {
   function cancelSeam(mount, suffix = '') {
     return /** @type {HTMLButtonElement|null} */ (
       mount.querySelector(
-        `[data-seam="repo-ops-cancel-running${suffix ? '-' + suffix : ''}"]`
+        `[data-seam="repo-ops-${suffix ? 'cancel-running-' + suffix : 'remove'}"]`
       )
     );
   }
@@ -2097,7 +2533,7 @@ describe('실행 중 작업 취소 (UI-v474)', () => {
     const button = cancelSeam(mount);
 
     expect([button?.textContent?.trim(), button?.className]).toEqual([
-      '취소',
+      '제거',
       'op-btn op-btn--danger'
     ]);
   });
@@ -2106,16 +2542,14 @@ describe('실행 중 작업 취소 (UI-v474)', () => {
     const { mount } = mountRunning({ kind: 'verify' });
 
     expect(
-      mount.querySelector(
-        '[data-verify-status] [data-seam="repo-ops-cancel-running"]'
-      )
+      mount.querySelector('[data-verify-status] [data-seam="repo-ops-remove"]')
     ).not.toBeNull();
   });
 
-  test('draws no cancel button on a running card that does not name its invocation', () => {
+  test('rechecks a running card that does not name its invocation', () => {
     const { mount } = mountRunning({ run_started_at: undefined });
 
-    expect(cancelSeam(mount)).toBeNull();
+    expect(cancelSeam(mount)?.textContent?.trim()).toBe('제거');
   });
 
   test('asks once with the target before sending anything', () => {
@@ -2158,7 +2592,7 @@ describe('실행 중 작업 취소 (UI-v474)', () => {
     expect([
       cancelSeam(mount, 'confirmation'),
       cancelSeam(mount)?.textContent?.trim()
-    ]).toEqual([null, '취소']);
+    ]).toEqual([null, '제거']);
     expect(transport).not.toHaveBeenCalled();
   });
 
@@ -2173,6 +2607,9 @@ describe('실행 중 작업 취소 (UI-v474)', () => {
     expect(transport).toHaveBeenCalledExactlyOnceWith(
       'worker-repo-operation-cancel-running',
       {
+        root_dir: '/ws',
+        expected_revision: 3,
+        target_sha: 'c'.repeat(40),
         repo_id: '/repo',
         operation_id: 'op-1',
         attempt_id: 'op-1:1',
@@ -2183,10 +2620,10 @@ describe('실행 중 작업 취소 (UI-v474)', () => {
     );
   });
 
-  test('draws no cancel button on a running card that does not name its process', () => {
+  test('rechecks a running card that does not name its process', () => {
     const { mount } = mountRunning({ run_pid: undefined });
 
-    expect(cancelSeam(mount)).toBeNull();
+    expect(cancelSeam(mount)?.textContent?.trim()).toBe('제거');
   });
 
   test('shows the request in progress while the reply is pending', () => {
@@ -2207,9 +2644,9 @@ describe('실행 중 작업 취소 (UI-v474)', () => {
     const { mount } = mountRunning({ cancel_requested_at: 1800 });
 
     expect([
-      cancelSeam(mount),
+      cancelSeam(mount)?.disabled,
       cancelSeam(mount, 'progress')?.textContent?.trim()
-    ]).toEqual([null, '취소 중 · 종료 확인 대기']);
+    ]).toEqual([true, '취소 중 · 종료 확인 대기']);
   });
 
   test('reports an accepted request as waiting for confirmation of the end', async () => {

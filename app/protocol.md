@@ -1353,6 +1353,40 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `cancelled` instead, and the prompt says so. The operation retains its
   evidence and retry history. No deployment is launched by the confirmation. A
   refusal returns `{ ok: false, reason, queue }`.
+- Repository settings send the same deployment confirmation with `root_dir`,
+  `expected_revision`, the stored `state`, `execution_hold`, `hold_reason` and
+  `service_checked: true`. This form also accepts a held automatic deployment
+  with a fixed timeout. Under both locks the Worker checks the selected revision
+  and invocation and first evaluates genuine success evidence. The service check
+  never supplies success evidence. Settings also include `root_dir`,
+  `target_sha` and `expected_revision` on
+  `worker-repo-operation-cancel-running`. A duplicate stop request sends no new
+  signal.
+- Settings use `worker-repo-operation-dismiss` with `{ root_dir, removal }` and
+  **no top-level operation_id**. The original failed-card acknowledgment stays
+  separate. `removal` contains `action`, `repo_id`, `operation_id`,
+  `expected_revision`, the stored `state`, and nullable `attempt_id`,
+  `target_sha`, `execution_hold`, `hold_reason`. A receipt without an execution
+  uses its own operation ID for observation. A missing attempt cannot authorize
+  a write.
+  - `stop_condition` requires `confirmed: true` and acknowledges only the
+    current unexpired automatic condition wait, preserving its failure.
+  - `recheck` inspects one invocation once. It never launches, retries or
+    signals. A response containing `bead_ids` offers an individual waiting
+    cancellation after proof of non-launch. `cancel_wait` echoes the exact list
+    with `confirmed: true` and repeats the evidence checks under lock. These
+    exceptions never appear in `cancel_bead_ids` or bulk removal.
+  - `{ action: "snapshot" }` needs no other removal fields. It reads the current
+    decorated queue after a conflict, lost reply or HTTP cancellation. Replies
+    contain `{ ok, applied, reason?, bead_ids?, queue }`. A read or preview has
+    `applied: false`. An uncertain write is never resubmitted.
+  - Active cards include `attempt_id` where known. `affected_bead_ids` and `prs`
+    include prior attempts and shared PR bindings. An empty impact list means no
+    linked issues. Absence conveys unknown impact. Waiting cancellation
+    continues to use `POST /api/worker/repo-operations/cancel` with
+    `{ root_dir, operation_id, expected_revision }`. A batch advances only with
+    an acknowledged newer revision and stops at the first refusal, conflict,
+    unknown result or repository change.
 - `worker-repo-operation-verify-run` accepts
   `{ repo_id, request_id, root_dir? }` with the same repository and write checks
   as deployment. A request key is required. Replaying it returns the same

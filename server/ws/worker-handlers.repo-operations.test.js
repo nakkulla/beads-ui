@@ -93,6 +93,91 @@ afterEach(() => {
   removeTempDir(tmp_state);
 });
 
+test('keeps the latest condition schedule and retry-chain impact outside recent history', () => {
+  const operation = {
+    schema: 1,
+    repo_id: WS,
+    state: 'failed',
+    kind: 'deploy',
+    finished_at: Date.now(),
+    attempt_id: 'tip:1',
+    failure: { code: 'condition_wait' },
+    subjects: [{ bead_id: 'UI-tip' }]
+  };
+  const queue = {
+    repo_operations: {
+      tip: { ...operation, retry_of: 'prior' },
+      prior: {
+        ...operation,
+        subjects: [{ bead_id: 'UI-prior' }],
+        superseded_by: 'tip',
+        pr_verifications: { 'UI-shared': { pr_number: 5 } }
+      }
+    }
+  };
+
+  const snapshot = handlers.repoOperationSnapshot(queue, WS, {}, {});
+
+  expect(snapshot.repo_operations).toMatchObject([
+    {
+      operation_id: 'tip',
+      condition_wait: true,
+      attempt_id: 'tip:1',
+      affected_bead_ids: expect.arrayContaining([
+        'UI-tip',
+        'UI-prior',
+        'UI-shared'
+      ]),
+      prs: [{ bead_id: 'UI-shared', pr_number: 5 }]
+    }
+  ]);
+});
+
+test.each(['missing', 'read_only', 'unknown_root', 'snapshot'])(
+  'limits settings removal by repository and permission · %s',
+  async (scenario) => {
+    const sock = fakeSocket();
+    setConnWorkspace(sock, { root_dir: WS, db_path: '' });
+    const removal = {
+      action: scenario === 'snapshot' ? 'snapshot' : 'recheck',
+      repo_id: WS,
+      operation_id: 'op-1',
+      expected_revision: 1,
+      state: 'queued',
+      target_sha: null,
+      hold_reason: null,
+      execution_hold: null
+    };
+
+    await handlers.handleWorkerRepoOperationDismiss(sock, {
+      id: 'read',
+      type: 'worker-repo-operation-dismiss',
+      payload: {
+        root_dir: scenario === 'unknown_root' ? '/not-registered' : WS,
+        read_only: scenario === 'read_only',
+        removal
+      }
+    });
+    const result = JSON.parse(sock.sent.at(-1));
+
+    if (scenario === 'snapshot') {
+      expect(result.payload).toMatchObject({
+        ok: true,
+        queue: expect.any(Object)
+      });
+    } else if (scenario === 'missing') {
+      expect(result.payload).toMatchObject({
+        ok: false,
+        reason: 'no_attachment'
+      });
+    } else {
+      expect(result.error.code).toBe(
+        scenario === 'read_only' ? 'read_only' : 'bad_request'
+      );
+    }
+  }
+);
+
 describe('worker-repo-operation-cancel-running (UI-v474)', () => {
   test('refuses a cancel without explicit confirmation before the coordinator', async () => {
     const cancel_running = attachCoordinator(async () => ({ ok: true }));

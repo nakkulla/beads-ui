@@ -94,6 +94,18 @@ const CANCEL_REFUSALS = {
   repo_operation_cancel_unsupported:
     '이 실행은 취소를 지원하지 않음 (이전 버전에서 시작됨)',
   repo_operation_cancel_failed: '서버 오류',
+  deployment_confirmation_stale: '배포 대상 또는 보류가 바뀌었습니다',
+  cleanup_unconfirmed: '이전 실행 종료 미확인',
+  deployment_unconfirmed: '실제 서비스 상태를 확인해야 합니다',
+  launch_unconfirmed: '기동 여부 확인 불가',
+  previous_exit_unconfirmed: '이전 실행 종료 미확인',
+  marker_missing: '종료 기록 없음',
+  deploy_lock_busy: '다른 배포가 진행 중입니다',
+  deploy_lock_unavailable: '배포 잠금을 확인할 수 없습니다',
+  deploy_lock_timeout: '배포 잠금 대기 시간 초과',
+  read_only: '읽기 전용',
+  forbidden: '쓰기 권한 없음',
+  selection_changed: '목록이 바뀌었습니다. 최신 상태를 확인해 주세요',
   no_attachment: 'Worker가 연결되지 않음'
 };
 
@@ -103,7 +115,6 @@ const CANCEL_REFUSALS = {
 const in_flight = new Set();
 /** @type {Map<string,ManualClick>} */
 const unacknowledged = new Map();
-/** @typedef {{repo_id:string,operation_id:string,attempt_id:string,started_at:number,pid:number}} CancelTarget */
 /** @type {Record<string,string>} */
 const RUN_STATES = {
   queued: '접수 · 대기 중',
@@ -688,17 +699,22 @@ export function createRepoOpsSettings(options) {
   function operationSubjects(op, affected = []) {
     /** @type {Map<string,string>} */
     const subjects = new Map(affected.map((id) => [id, id]));
-    for (const { bead_id } of op.subjects || []) {
-      subjects.set(bead_id, bead_id);
+    for (const { bead_id } of op?.subjects || []) {
+      if (bead_id !== 'manual') {
+        subjects.set(bead_id, bead_id);
+      }
     }
-    for (const { bead_id, pr_number } of op.prs || []) {
-      subjects.set(bead_id, `${bead_id} · PR #${pr_number}`);
+    for (const { bead_id, pr_number } of op?.prs || []) {
+      subjects.set(
+        bead_id,
+        `${subjects.get(bead_id) || bead_id} · PR #${pr_number}`
+      );
     }
     return [...subjects.values()].join(', ');
   }
 
   /**
-   * A receipt owns the row, but only its execution can own a log or a session.
+   * Use the receipt ID until the execution takes over the same row.
    *
    * @param {string} repo_id
    * @param {'verify'|'deploy'} kind
@@ -744,6 +760,7 @@ export function createRepoOpsSettings(options) {
         const running = state === 'running';
         const cancel_ids = op ? op.cancel_bead_ids : request?.cancel_bead_ids;
         return {
+          kind,
           op,
           request,
           state,
@@ -755,76 +772,212 @@ export function createRepoOpsSettings(options) {
           removable:
             ['queued', 'retry_pending'].includes(state) &&
             Array.isArray(cancel_ids),
-          affected: cancel_ids,
+          affected: cancel_ids ?? op?.affected_bead_ids,
           requested_at: request?.requested_at ?? op?.requested_at ?? null,
-          operation_id: request?.operation_id ?? op.operation_id,
+          operation_id: op ? op.operation_id : request.operation_id,
           repo_id
         };
       });
   }
 
   /** @typedef {ReturnType<typeof laneRows>[number]} WaitRow */
-  let removing = false;
+  /** @typedef {'cancel'|'stop_condition'|'cancel_running'|'confirm_deploy'|'recheck'|'cancel_wait'} RemovalAction */
+  /** @typedef {{rows:WaitRow[],excluded:WaitRow[],root:string,revision:number,action:RemovalAction,bulk:boolean,checked:boolean,verified_ids?:string[]}} Removal */
+  /** @type {Removal|null} */
+  let draft = null;
+  /** @type {Set<string>} */
+  const busy_rows = new Set();
+  /** @type {Map<string,string>} */
+  const notices = new Map();
+
+  /** @param {WaitRow} row */
+  function rowKey(row) {
+    return JSON.stringify([
+      row.repo_id,
+      row.operation_id,
+      row.op?.attempt_id,
+      row.op?.target_sha,
+      row.state,
+      row.op?.execution_hold,
+      row.op?.hold_reason,
+      row.op?.run_started_at,
+      row.op?.run_pid,
+      row.op?.cancel_requested_at,
+      row.removable,
+      row.position,
+      row.affected
+    ]);
+  }
+
+  /** @param {WaitRow} row
+   * @returns {RemovalAction} */
+  function removalAction(row) {
+    const { op } = row;
+    if (row.removable) {
+      return 'cancel';
+    }
+    if (!op?.attempt_id) {
+      return 'recheck';
+    }
+    if (
+      op.execution_hold === 'deployment_unconfirmed' &&
+      op.target_sha &&
+      op.hold_reason
+    ) {
+      return 'confirm_deploy';
+    }
+    if (row.state === 'condition_wait') {
+      return 'stop_condition';
+    }
+    if (
+      row.running &&
+      Number.isFinite(op.run_started_at) &&
+      Number.isInteger(op.run_pid)
+    ) {
+      return 'cancel_running';
+    }
+    return 'recheck';
+  }
+
+  /** @param {WaitRow} row */
+  function bulkEligible(row) {
+    if (!row.held || !row.removable) {
+      return false;
+    }
+    if (row.kind === 'verify') {
+      return row.op?.wait?.position === null;
+    }
+    return (
+      row.state === 'queued' &&
+      !row.op?.retry?.first_failure &&
+      row.op?.retry?.first_failed_at == null &&
+      !['consumed', 'absorbed'].includes(row.op?.retry?.status)
+    );
+  }
 
   /** @param {WaitRow} row */
   function removalSubject(row) {
-    const sha = row.op?.target_sha?.slice(0, 8);
-    const id = row.op?.operation_id ?? row.operation_id;
-    const name = row.request?.order ? '#' + row.request.order : id.slice(0, 8);
-    const affected = row.op ? operationSubjects(row.op, row.affected) : '';
-    return [name, affected, sha].filter(Boolean).join(' · ');
+    const sha = row.op?.target_sha ?? row.request?.target_sha;
+    const name = row.request?.order
+      ? '요청 #' + row.request.order
+      : row.operation_id.slice(0, 8);
+    const affected =
+      operationSubjects(row.op, row.affected) ||
+      (Array.isArray(row.affected) ? '연결 이슈 없음' : '영향 미확인');
+    return [
+      row.request || row.op?.source === 'manual' ? '수동' : '자동',
+      row.kind === 'verify' ? '검증' : '배포',
+      name,
+      affected,
+      sha?.slice(0, 8)
+    ]
+      .filter(Boolean)
+      .join(' · ');
   }
 
-  /**
-   * Chain only the revisions acknowledged for this selection. A refresh
-   * cannot add a new target or authorize a second try after a lost reply.
-   *
-   * @param {WaitRow[]} rows
-   * @param {string} root
-   * @param {number} revision
-   * @param {boolean} bulk
-   */
-  async function removeWaiting(rows, root, revision, bulk) {
+  /** @param {Removal} selection */
+  function sameRepository(selection) {
+    return (
+      !!selection.root &&
+      selection.root === options.getWorkspacePath?.() &&
+      selection.rows[0].repo_id === currentRepoId()
+    );
+  }
+
+  function readOnlyReason() {
     if (
-      removing ||
-      root !== options.getWorkspacePath?.() ||
-      currentRevision() !== revision
+      location.pathname === '/next' ||
+      location.pathname.startsWith('/next/') ||
+      currentQueue().read_only === true ||
+      !transport
     ) {
+      return '읽기 전용';
+    }
+    if (currentQueue().can_write === false) {
+      return '쓰기 권한 없음';
+    }
+    return !options.getWorkspacePath?.() || !hasRevision(currentQueue())
+      ? '저장소 또는 판본 미확인'
+      : '';
+  }
+
+  /** @param {Removal} selection */
+  function isCurrent(selection) {
+    if (
+      !sameRepository(selection) ||
+      readOnlyReason() ||
+      currentRevision() !== selection.revision
+    ) {
+      return false;
+    }
+    const first = selection.rows[0];
+    const current = new Set(laneRows(first.repo_id, first.kind).map(rowKey));
+    return selection.rows.every((row) => current.has(rowKey(row)));
+  }
+
+  /** @param {Removal} selection
+   * @param {any} reply */
+  function adoptRemoval(selection, reply) {
+    const queue = reply?.queue;
+    if (
+      !sameRepository(selection) ||
+      !hasRevision(queue) ||
+      queue.revision < currentRevision() ||
+      (queue.root_dir && queue.root_dir !== selection.root) ||
+      (queue.workspace_info?.repo_ops?.repo_id &&
+        queue.workspace_info.repo_ops.repo_id !== selection.rows[0].repo_id)
+    ) {
+      return false;
+    }
+    adopt(reply);
+    return true;
+  }
+
+  /** @param {Removal} selection */
+  async function refreshRemoval(selection) {
+    if (!transport || !sameRepository(selection)) {
       return;
     }
-    const kind = rows[0].op?.kind === 'verify' ? '검증' : '배포';
-    const label = bulk ? '보류 검증' : kind;
-    if (
-      !globalThis.confirm(
-        [
-          `${root} · ${label} ${rows.length}건을 대기에서 제거할까요?`,
-          ...rows.map(removalSubject),
-          '자동 실행과 재시도가 중단되며 연결된 작업이 멈출 수 있습니다. PR과 이슈, 기록은 유지됩니다.'
-        ].join('\n')
-      )
-    ) {
-      return;
+    try {
+      const response = await transport('worker-repo-operation-dismiss', {
+        root_dir: selection.root,
+        removal: { action: 'snapshot' }
+      });
+      adoptRemoval(selection, response);
+    } catch {
+      showToast(
+        '목록을 확인하지 못했습니다. 연결 후 다시 확인해 주세요.',
+        'warning'
+      );
     }
-    removing = true;
-    doRender();
+  }
+
+  /** @param {Removal} selection */
+  async function removeWaiting(selection) {
+    const { rows, root, bulk } = selection;
+    let revision = selection.revision;
     let removed = 0;
+    let attempted = 0;
+    let unknown = 0;
     let reason = '';
     try {
       for (const row of rows) {
-        if (
-          root !== options.getWorkspacePath?.() ||
-          row.repo_id !== currentRepoId()
-        ) {
-          reason = '저장소 변경';
+        if (!sameRepository(selection) || readOnlyReason()) {
+          reason = '저장소 또는 권한 변경';
           break;
         }
+        if (currentRevision() > revision) {
+          reason = '목록 변경';
+          break;
+        }
+        attempted++;
         const response = await fetch('/api/worker/repo-operations/cancel', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: AbortSignal.timeout(10000),
           body: JSON.stringify({
             root_dir: root,
-            operation_id: row.op?.operation_id ?? row.operation_id,
+            operation_id: row.operation_id,
             expected_revision: revision
           })
         });
@@ -836,276 +989,380 @@ export function createRepoOpsSettings(options) {
           !Number.isSafeInteger(result.revision) ||
           result.revision <= revision
         ) {
-          reason = result.conflict
-            ? '목록 변경'
-            : result.applied === false
-              ? '제거 거절'
-              : '결과 미확인';
+          if (result.conflict) {
+            reason = '목록 변경';
+          } else if (result.applied === false || response.status === 403) {
+            reason =
+              CANCEL_REFUSALS[result.reason || result.error] || '제거 거절';
+          } else {
+            reason = '응답 확인 불가';
+            unknown = 1;
+          }
           break;
         }
         revision = result.revision;
         removed++;
       }
     } catch {
-      reason = '결과 미확인';
-    } finally {
-      removing = false;
-      doRender();
+      reason = '응답 확인 불가';
+      unknown = 1;
     }
+    const label = rows[0].kind === 'verify' ? '검증' : '배포';
     showToast(
-      reason
-        ? `${label} ${removed}건 제거 후 중단 · ${reason} · 나머지 ${rows.length - removed}건은 최신 목록에서 확인해 주세요`
-        : `${label} ${removed}건을 대기에서 제거했습니다`,
+      reason || bulk
+        ? `${label} 제거 ${removed}건 · 결과 미확인 ${unknown}건 · 미시도 ${rows.length - attempted}건${reason ? ' · ' + reason : ''}`
+        : label + ' 1건을 대기에서 제거했습니다',
       reason ? 'warning' : 'success',
       5000
     );
+    await refreshRemoval(selection);
   }
 
-  /** @param {WaitRow[]} rows
-   * @param {boolean} [bulk] */
-  function removeButton(rows, bulk = false) {
-    const root = options.getWorkspacePath?.();
-    const revision = currentRevision();
-    if (
-      !transport ||
-      !root ||
-      !rows.length ||
-      location.pathname.startsWith('/next/')
-    ) {
-      return '';
+  /** @param {Removal} selection */
+  async function removeOne(selection) {
+    if (!transport) {
+      return;
     }
-    const label = bulk ? `보류 항목 모두 제거 (${rows.length})` : '✕ 제거';
-    const title = bulk
-      ? '취소 가능한 보류 검증만 대기에서 제거합니다'
-      : removalSubject(rows[0]) + ' 대기에서 제거';
-    return html`<button
-      type="button"
-      class="op-btn op-btn--danger"
-      data-seam=${bulk ? 'repo-ops-remove-held' : 'repo-ops-remove'}
-      title=${title}
-      aria-label=${bulk ? label : title}
-      ?disabled=${removing}
-      @click=${() => void removeWaiting(rows, root, revision, bulk)}
-    >
-      ${label}
-    </button>`;
-  }
-
-  /** @type {CancelTarget|null} */
-  let cancel_draft = null;
-  /** @type {Set<string>} */
-  const cancelling = new Set();
-
-  /**
-   * The invocation a running row's 취소 aims at; `null` when the card does not
-   * name it, so the button is not drawn for a request the server cannot check.
-   *
-   * @param {ReturnType<typeof laneRows>[number]} row
-   * @returns {CancelTarget|null}
-   */
-  function cancelTarget(row) {
-    const op = row.op;
-    if (
-      !row.running ||
-      !op ||
-      op.execution_hold ||
-      typeof op.attempt_id !== 'string' ||
-      !op.attempt_id ||
-      !Number.isFinite(op.run_started_at) ||
-      !Number.isInteger(op.run_pid)
-    ) {
-      return null;
-    }
-    return {
-      repo_id: row.repo_id,
-      operation_id: op.operation_id,
-      attempt_id: op.attempt_id,
-      started_at: op.run_started_at,
-      pid: op.run_pid
+    const { root, revision, action } = selection;
+    const row = selection.rows[0];
+    const { op, operation_id, repo_id } = row;
+    const target = {
+      repo_id,
+      operation_id,
+      expected_revision: revision,
+      attempt_id: op?.attempt_id ?? null,
+      target_sha: op?.target_sha ?? null
     };
-  }
-
-  /**
-   * @param {CancelTarget|null} left
-   * @param {CancelTarget|null} right
-   */
-  function sameTarget(left, right) {
-    return (
-      !!left &&
-      !!right &&
-      left.repo_id === right.repo_id &&
-      left.operation_id === right.operation_id &&
-      left.attempt_id === right.attempt_id &&
-      left.started_at === right.started_at &&
-      left.pid === right.pid
-    );
-  }
-
-  /**
-   * Send one confirmed 취소. `ok` only means the stop was requested: the row
-   * keeps running until the server confirms the run ended.
-   *
-   * @param {CancelTarget} target
-   */
-  async function cancelRunning(target) {
-    const { repo_id, operation_id } = target;
-    if (
-      !transport ||
-      repo_id !== currentRepoId() ||
-      cancelling.has(operation_id)
-    ) {
-      return;
-    }
-    cancelling.add(operation_id);
-    doRender();
-    /** @type {any} */
-    let res = null;
-    let lost = false;
+    const observed = {
+      ...target,
+      state: op?.state ?? row.state,
+      execution_hold: op?.execution_hold ?? null,
+      hold_reason: op?.hold_reason ?? null
+    };
+    const running = action === 'cancel_running';
+    let reply;
     try {
-      res = await transport('worker-repo-operation-cancel-running', {
-        ...target,
-        confirmed: true
-      });
+      reply = running
+        ? await transport('worker-repo-operation-cancel-running', {
+            ...target,
+            root_dir: root,
+            started_at: op.run_started_at,
+            pid: op.run_pid,
+            confirmed: true
+          })
+        : action === 'confirm_deploy'
+          ? await transport('worker-repo-operation-confirm-deployment', {
+              ...observed,
+              root_dir: root,
+              confirmed: true,
+              service_checked: selection.checked
+            })
+          : await transport('worker-repo-operation-dismiss', {
+              root_dir: root,
+              removal: {
+                ...observed,
+                action,
+                ...(action === 'recheck' ? {} : { confirmed: true }),
+                ...(action === 'cancel_wait'
+                  ? { bead_ids: selection.verified_ids }
+                  : {})
+              }
+            });
     } catch (error) {
-      lost = lostReply(error);
-      res = lost
-        ? null
-        : { ok: false, reason: /** @type {any} */ (error)?.code || '' };
-    } finally {
-      cancelling.delete(operation_id);
+      if (!lostReply(error) && /** @type {any} */ (error)?.code) {
+        reply = { ok: false, reason: /** @type {any} */ (error).code };
+      }
     }
-    if (repo_id !== currentRepoId()) {
-      doRender();
+    if (!sameRepository(selection)) {
       return;
     }
-    if (res?.queue && res.queue.revision >= currentRevision()) {
-      adopt(res);
+    const adopted = adoptRemoval(selection, reply);
+    if (
+      reply?.ok === true &&
+      action === 'recheck' &&
+      Array.isArray(reply.bead_ids) &&
+      isCurrent(selection)
+    ) {
+      draft = {
+        ...selection,
+        action: 'cancel_wait',
+        verified_ids: reply.bead_ids
+      };
+      return;
     }
-    if (res?.ok === true) {
+    if (reply?.ok === false) {
+      const code = reply.reason;
+      const reason =
+        CANCEL_REFUSALS[code] ||
+        WAIT_REASONS[code] ||
+        RUN_REFUSALS[code] ||
+        code ||
+        '응답 없음';
+      notices.set(rowKey(row), reason);
       showToast(
-        res.already_requested
+        (running ? '취소하지 못했습니다 — ' : '제거하지 못했습니다 · ') +
+          reason,
+        'error'
+      );
+    } else if (
+      reply?.ok !== true ||
+      (!running && action !== 'recheck' && reply.applied !== true)
+    ) {
+      showToast(
+        (running ? '취소 요청' : '제거') +
+          ' 결과를 확인하지 못했습니다 · 작업 상태를 확인해 주세요',
+        'error'
+      );
+    } else if (running) {
+      showToast(
+        reply.already_requested
           ? '이미 취소를 요청했습니다 · 종료 확인을 기다립니다'
           : '취소를 요청했습니다 · 종료가 확인되면 취소로 기록합니다',
         'success'
       );
-    } else if (res?.ok === false) {
-      const reason = typeof res.reason === 'string' ? res.reason : '';
-      showToast(
-        '취소하지 못했습니다 — ' +
-          (Object.hasOwn(CANCEL_REFUSALS, reason)
-            ? CANCEL_REFUSALS[reason]
-            : reason || '응답 없음'),
-        'error'
-      );
     } else {
       showToast(
-        '취소 요청 결과를 확인하지 못했습니다 · 작업 상태를 확인해 주세요',
-        'error'
+        action === 'recheck'
+          ? '실행 기록을 다시 확인했습니다. 최신 상태를 확인해 주세요.'
+          : action === 'stop_condition'
+            ? '자동 재확인을 중단했습니다. 실패 이력은 유지됩니다.'
+            : action === 'confirm_deploy'
+              ? '배포 기록을 반영했습니다.'
+              : '대기에서 제거했습니다.',
+        action === 'recheck' ? 'info' : 'success'
       );
     }
-    doRender();
+    if (!adopted) {
+      await refreshRemoval(selection);
+    }
   }
 
-  /**
-   * The 취소 control of a running row: the button, its one confirmation that
-   * names the target and impact, or the progress once requested.
-   *
-   * @param {ReturnType<typeof laneRows>[number]} row
-   * @param {string} subject
-   * @param {string|undefined} target_sha
-   */
-  function cancelControl(row, subject, target_sha) {
-    const target = cancelTarget(row);
-    if (!target || !transport) {
-      return { button: '', confirm: '' };
+  /** @param {Removal} selection */
+  async function submitRemoval(selection) {
+    if (
+      !isCurrent(selection) ||
+      selection.rows.some((row) => busy_rows.has(row.operation_id)) ||
+      (selection.action === 'confirm_deploy' && !selection.checked)
+    ) {
+      return;
     }
-    if (row.op.cancel_requested_at) {
-      return {
-        button: html`<span data-seam="repo-ops-cancel-running-progress"
-          >취소 중 · 종료 확인 대기</span
-        >`,
-        confirm: ''
-      };
+    if (selection === draft) {
+      draft = null;
     }
-    if (cancelling.has(target.operation_id)) {
-      return {
-        button: html`<button
+    for (const row of selection.rows) {
+      busy_rows.add(row.operation_id);
+      notices.delete(rowKey(row));
+    }
+    doRender();
+    try {
+      if (selection.action === 'cancel') {
+        await removeWaiting(selection);
+      } else {
+        await removeOne(selection);
+      }
+    } finally {
+      for (const row of selection.rows) {
+        busy_rows.delete(row.operation_id);
+      }
+      doRender();
+    }
+  }
+
+  /** @param {WaitRow} row */
+  function exclusion(row) {
+    if (row.state === 'queued' && row.position !== null) {
+      return '순번 있음';
+    }
+    if (row.state === 'condition_wait') {
+      return '조건 대기 · 자동 재확인 중단';
+    }
+    if (row.op?.execution_hold === 'deployment_unconfirmed') {
+      return '서비스 확인 필요';
+    }
+    if (row.running) {
+      return '실행 중 · 중단 요청 필요';
+    }
+    return row.state === 'retry_pending'
+      ? '재시도 대기 · 이전 실행 확인 필요'
+      : '기동 여부 재확인 필요';
+  }
+
+  /** @param {Removal} selection */
+  function confirmationPanel(selection) {
+    const { action, rows, root, excluded } = selection;
+    const first = rows[0];
+    const running = action === 'cancel_running';
+    const service = action === 'confirm_deploy';
+    const prefix = running ? 'repo-ops-cancel-running' : 'repo-ops-remove';
+    const effect = running
+      ? '실행을 멈춥니다. 종료가 확인된 뒤 취소로 기록하고 자동 재시도하지 않습니다.' +
+        (first.kind === 'deploy'
+          ? ' 이미 반영된 변경은 남을 수 있어 종료 후 배포 결과 확인이 필요합니다.'
+          : '')
+      : service
+        ? (first.op.hold_reason.startsWith('cancelled:') ? '취소' : '실패') +
+          '로 기록합니다. 실제 성공이 확인되면 그 결과를 따릅니다. 다음 배포가 시작될 수 있습니다.'
+        : action === 'stop_condition'
+          ? '실패 이력과 시도 횟수를 남기고 자동 재확인을 중단합니다.'
+          : '대기와 자동 재시도를 중단합니다. 연결된 작업이 멈출 수 있습니다. PR과 이슈, 취소 이력은 유지됩니다.';
+    const label = running
+      ? '실행 중단 요청'
+      : service
+        ? '배포 결과 확인'
+        : action === 'stop_condition'
+          ? '자동 재확인 중단'
+          : '대기 제거';
+    return html`<div
+      role="group"
+      aria-label=${label + ' 확인'}
+      data-seam=${prefix + '-confirmation'}
+      class="ui-notice ui-notice--warn"
+    >
+      <strong>${label} · ${rows.length}건</strong>
+      <div>
+        <code class="worker-repo-ops__vd-cmd"
+          >${root}${first.repo_id !== root ? ' · ' + first.repo_id : ''}</code
+        >
+      </div>
+      ${rows.map(
+        (row) =>
+          html`<div>
+            ${removalSubject(
+              selection.verified_ids
+                ? { ...row, affected: selection.verified_ids }
+                : row
+            )}${rows.length === 1 ? ' ' + effect : ''}
+          </div>`
+      )}
+      ${rows.length > 1 ? effect : ''}
+      ${excluded.length
+        ? html`<details>
+            <summary>
+              제외 ${excluded.length}건 · 각 행의 제거로 개별 확인
+            </summary>
+            ${excluded.map(
+              (row) =>
+                html`<div>${removalSubject(row)} · ${exclusion(row)}</div>`
+            )}
+          </details>`
+        : ''}
+      ${service
+        ? html`<label
+            ><input
+              type="checkbox"
+              data-seam="repo-ops-service-checked"
+              .checked=${live(selection.checked)}
+              @change=${(/** @type {Event} */ event) => {
+                selection.checked = /** @type {HTMLInputElement} */ (
+                  event.target
+                ).checked;
+                doRender();
+              }}
+            />실제 서비스를 확인했습니다</label
+          >`
+        : ''}
+      <div class="worker-repo-ops__vd-line">
+        <button
           type="button"
           class="op-btn op-btn--danger"
-          data-seam="repo-ops-cancel-running"
-          disabled
+          data-seam=${prefix + '-confirm'}
+          ?disabled=${service && !selection.checked}
+          @click=${() => {
+            if (draft === selection) {
+              void submitRemoval(selection);
+            }
+          }}
         >
-          취소 요청 중
-        </button>`,
-        confirm: ''
-      };
-    }
-    const label = row.op.kind === 'deploy' ? '배포' : '검증';
-    if (sameTarget(cancel_draft, target)) {
-      const impact = [
-        label,
-        subject,
-        target_sha ? target_sha.slice(0, 8) : '',
-        '실행을 멈춥니다. 종료가 확인된 뒤 취소로 기록하고 자동 재시도하지 않습니다.',
-        row.op.kind === 'deploy'
-          ? '이미 반영된 변경은 남을 수 있어 종료 후 배포 결과 확인이 필요합니다.'
-          : ''
-      ]
-        .filter(Boolean)
-        .join(' ');
-      return {
-        button: '',
-        confirm: html`<div
-          class="worker-repo-ops__vd-line ui-notice--warn"
-          role="group"
-          aria-label="실행 취소 확인"
-          data-seam="repo-ops-cancel-running-confirmation"
-        >
-          <span>${impact}</span>
-          <button
-            type="button"
-            class="op-btn op-btn--danger"
-            data-seam="repo-ops-cancel-running-confirm"
-            @click=${() => {
-              if (!sameTarget(cancel_draft, target)) {
-                return;
-              }
-              cancel_draft = null;
-              void cancelRunning(target);
-            }}
-          >
-            ${label} 취소
-          </button>
-          <button
-            type="button"
-            class="op-btn"
-            data-seam="repo-ops-cancel-running-withdraw"
-            @click=${() => {
-              cancel_draft = null;
-              doRender();
-            }}
-          >
-            되돌리기
-          </button>
-        </div>`
-      };
-    }
-    return {
-      button: html`<button
-        type="button"
-        class="op-btn op-btn--danger"
-        data-seam="repo-ops-cancel-running"
-        title="실행 중인 ${label} 작업을 멈춥니다"
-        @click=${() => {
-          if (target.repo_id === currentRepoId()) {
-            cancel_draft = target;
+          ${label}
+        </button>
+        <button
+          type="button"
+          class="op-btn"
+          data-seam=${prefix + '-withdraw'}
+          @click=${() => {
+            draft = null;
             doRender();
-          }
-        }}
-      >
-        취소
-      </button>`,
-      confirm: ''
+          }}
+        >
+          되돌리기
+        </button>
+      </div>
+    </div>`;
+  }
+
+  /** @param {WaitRow[]} rows
+   * @param {WaitRow[]} [excluded] */
+  function removalControl(rows, excluded) {
+    if (!rows.length || rows[0].terminal) {
+      return { button: '', confirm: '' };
+    }
+    const first = rows[0];
+    const bulk = excluded !== undefined;
+    const action = removalAction(first);
+    const reason = readOnlyReason();
+    const busy = rows.some((row) => busy_rows.has(row.operation_id));
+    const pending =
+      !bulk && first.running && Number.isFinite(first.op?.cancel_requested_at);
+    const label = bulk
+      ? first.kind === 'deploy'
+        ? `시작 전 보류 제거 (${rows.length}건)`
+        : `보류 항목 모두 제거 (${rows.length})`
+      : '제거';
+    const selection =
+      draft &&
+      draft.bulk === bulk &&
+      draft.rows[0].operation_id === first.operation_id
+        ? draft
+        : null;
+    const progress = busy
+      ? action === 'cancel_running'
+        ? '취소 요청 중'
+        : action === 'recheck'
+          ? '재확인 중'
+          : '제거 처리 중'
+      : label;
+    const root = options.getWorkspacePath?.() || '';
+    const revision = currentRevision();
+    return {
+      button: html`
+        <button
+          type="button"
+          class="op-btn op-btn--danger"
+          data-seam=${bulk ? 'repo-ops-remove-held' : 'repo-ops-remove'}
+          ?disabled=${busy || pending || !!reason || !!selection}
+          aria-label=${bulk ? label : removalSubject(first) + ' 제거'}
+          title=${reason ||
+          (action === 'recheck' ? '실행 여부를 한 번 다시 확인합니다' : label)}
+          @click=${() => {
+            const next = {
+              rows,
+              root,
+              revision,
+              bulk,
+              action,
+              excluded: excluded || [],
+              checked: false
+            };
+            if (!isCurrent(next) || busy || pending) {
+              return;
+            }
+            if (action === 'recheck') {
+              void submitRemoval(next);
+            } else {
+              draft = next;
+              doRender();
+            }
+          }}
+        >
+          ${progress}
+        </button>
+        ${pending
+          ? html`<span data-seam="repo-ops-cancel-running-progress"
+              >취소 중 · 종료 확인 대기</span
+            >`
+          : reason}
+      `,
+      confirm: selection ? confirmationPanel(selection) : ''
     };
   }
 
@@ -1139,7 +1396,8 @@ export function createRepoOpsSettings(options) {
           : reason
             ? WAIT_REASONS[reason] || RUN_REFUSALS[reason] || reason
             : '';
-    const cancel = cancelControl(row, subject, target);
+    const removal = removalControl([row]);
+    const notice = notices.get(rowKey(row));
     return html`<div
       data-operation-id=${row.operation_id}
       class=${held || state === 'failed' ? 'ui-notice--warn' : ''}
@@ -1170,10 +1428,19 @@ export function createRepoOpsSettings(options) {
               ? '대상 확정 전'
               : '대상 미확정'}</code
         >
-        ${manual ? resolveButton(op) : ''} ${cancel.button}
-        ${row.removable ? removeButton([row]) : ''}
+        ${manual ? resolveButton(op) : ''} ${removal.button}
       </div>
-      ${cancel.confirm}
+      ${removal.confirm}
+      ${notice
+        ? html`<div class="ui-notice--warn">
+            ${notice}
+            ${op?.log_path
+              ? html`<code class="worker-repo-ops__vd-cmd"
+                  >${op.log_path}</code
+                >`
+              : ''}
+          </div>`
+        : ''}
       ${detail
         ? html`<div class="worker-repo-ops__reason">${detail}</div>`
         : ''}
@@ -1235,6 +1502,10 @@ export function createRepoOpsSettings(options) {
         ${kind === 'deploy' && declared ? deployNotice(repo_id) : ''}
       </div>`;
     }
+    const bulk = removalControl(
+      held.filter(bulkEligible),
+      rows.filter((row) => !row.terminal && !bulkEligible(row))
+    );
     return html`<section
       class="worker-repo-ops__queue"
       role="status"
@@ -1242,17 +1513,9 @@ export function createRepoOpsSettings(options) {
       ?data-deploy-status=${kind === 'deploy'}
     >
       <div class="worker-repo-ops__vd-line">
-        <strong>${label}</strong> ${counts}
-        ${kind === 'verify'
-          ? removeButton(
-              held.filter(
-                (row) => row.removable && row.op?.wait?.position === null
-              ),
-              true
-            )
-          : ''}
+        <strong>${label}</strong> ${counts} ${bulk.button}
       </div>
-      ${kind === 'deploy' ? deployNotice(repo_id) : ''}
+      ${bulk.confirm} ${kind === 'deploy' ? deployNotice(repo_id) : ''}
       ${rows.length === history.length
         ? html`<div class="worker-repo-ops__reason">
             진행 중이거나 대기 중인 작업이 없습니다.
@@ -1693,6 +1956,9 @@ export function createRepoOpsSettings(options) {
     },
     /** @returns {import('lit-html').TemplateResult} */
     template() {
+      if (draft && !isCurrent(draft)) {
+        draft = null;
+      }
       if (
         confirmation &&
         (confirmation.repo_id !== currentRepoId() ||

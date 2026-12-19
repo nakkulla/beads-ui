@@ -1446,8 +1446,13 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       }
       return resolveBase(request);
     },
-    manualOperationAllowed: () =>
-      ATTACHMENTS.get(keyFor(workspace_root))?.repo === repo,
+    manualOperationAllowed: () => {
+      const attachment = ATTACHMENTS.get(keyFor(workspace_root));
+      return (
+        attachment?.repo === repo &&
+        attachment.repoOperationCoordinator === repoOperationCoordinator
+      );
+    },
     readDeployIssue: (bead_id) => bd.readIssue(bead_id),
     repairHandoff: createOperationRepairHandoff(bd),
     gitRun,
