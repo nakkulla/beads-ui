@@ -3,6 +3,7 @@
  *
  * @import {Queue} from './queue-store.js'
  * @typedef {{source:'ui_placement'|'entry_choice'} | {source:'hermes_directive', ref:string}} RequestEvidence
+ * @typedef {{bead_id:string, request_origin:RequestEvidence}} RequestedStep
  * @typedef {RequestEvidence & {at:number}} RequestOrigin
  */
 

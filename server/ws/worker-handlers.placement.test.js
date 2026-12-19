@@ -709,6 +709,28 @@ test('marks only the single bead selected in the UI', async () => {
   });
 });
 
+test('ignores direct HTTP request evidence in a WebSocket bundle', async () => {
+  const store = conflictQueue('append');
+  const socket = /** @type {any} */ ({ send: vi.fn() });
+  setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+
+  await handleWorkerQueuePlaceBundle(socket, {
+    id: 'bundle',
+    type: 'worker-queue-place-bundle',
+    payload: {
+      expected_revision: store.snapshot(WS).revision,
+      lane: 's2',
+      binds: [],
+      steps: [{ bead_id: 'A', index: 0 }],
+      request_bead_id: 'A',
+      request_ref: 'ignored'
+    }
+  });
+
+  expect(JSON.parse(socket.send.mock.calls[0][0]).payload.applied).toBe(true);
+  expect(store.snapshot(WS).request_origins).toEqual({});
+});
+
 test.each([
   { lane: 's2', automatic: false, applied: true },
   { lane: 's1', automatic: false, applied: false },
