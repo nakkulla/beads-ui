@@ -1189,7 +1189,9 @@ function observedLegs(source, catalog) {
         ? child.agent_path.split('/').filter(Boolean).pop()
         : null;
     rows.push({
-      label: [name || 'native child', child.model].filter(Boolean).join(' · '),
+      label: [name || 'native child', child.model, child.effort]
+        .filter(Boolean)
+        .join(' · '),
       state:
         child.status === 'running'
           ? 'live'
@@ -4504,7 +4506,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
                       delegation.forwarded?.runtime ??
                         entry.session_observation.provider,
                       delegation.forwarded?.model ?? delegation.model,
-                      delegation.forwarded?.effort
+                      delegation.forwarded
+                        ? delegation.forwarded.effort
+                        : entry.session_observation.provider === 'codex'
+                          ? delegation.effort
+                          : null
                     ]
                       .filter(Boolean)
                       .join(' · '),

@@ -496,6 +496,36 @@ test('keeps the live usage tally with a delegation snapshot', () => {
   }
 });
 
+test('labels Codex lane children with only their observed effort', () => {
+  const child = { agent_path: '/root/unit', model: 'astra', status: 'running' };
+  vi.spyOn(
+    getWorkerRuntime().workerSessionObservations,
+    'lane'
+  ).mockReturnValue(
+    /** @type {any} */ ({
+      provider: 'codex',
+      delegations: [{ ...child, effort: 'high' }, child]
+    })
+  );
+  const attempt = {
+    attempt_id: 'a',
+    bead_id: 'UI-1',
+    exec: 'session',
+    runner: 'codex',
+    status: 'running',
+    effort: 'low'
+  };
+
+  const queue = /** @type {any} */ (
+    decorateQueue(WS, { attempts: { a: attempt } })
+  );
+
+  expect(queue.attempts.a.legs).toMatchObject([
+    { label: 'unit · codex · astra · high' },
+    { label: 'unit · codex · astra' }
+  ]);
+});
+
 test('binds lane progress to the same live attempt, account and session', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lane-activity-'));
   const file = path.join(dir, 'session.jsonl');
