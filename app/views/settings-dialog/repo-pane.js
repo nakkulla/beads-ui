@@ -5,7 +5,8 @@
  * What a repository owns beyond its execution profile lives here, in this
  * order: the concurrency cap, serial-lane count and declared base; `main 동기화`
  * (the `base_sync_accept_local_commits` session default); `옆 창` (the
- * `side_agent` session default); the repo-operation
+ * `side_agent` session default); automatic placement of authoring windows;
+ * the repo-operation
  * declaration block the Worker tab draws inline, with the button that opens the
  * same timeline drawer the monitor badge opens; and a stored `workflow_mode`
  * that no screen edits any more,
@@ -46,6 +47,8 @@ const BASE_SYNC_KEY = 'base_sync_accept_local_commits';
 
 /** The session-default key the `옆 창` row writes (a contract enum). */
 const SIDE_AGENT_KEY = 'side_agent';
+
+const AUTHORING_PLACEMENT_KEY = 'authoring_auto_placement';
 
 /**
  * Stored session defaults no screen edits any more (UI-32oq §4.5), in display
@@ -543,6 +546,49 @@ export function createRepoPane(host, options) {
     </section>`;
   }
 
+  function authoringPlacementGroup() {
+    if (session_values === null) {
+      return '';
+    }
+    const on = session_values[AUTHORING_PLACEMENT_KEY] !== false;
+    return html`<section
+      class="settings-dialog__group"
+      data-seam="authoring-auto-placement"
+    >
+      <div class="settings-dialog__row">
+        <span class="settings-dialog__row-label">자동 작성 창 배치</span>
+        <span class="settings-dialog__controls">
+          <span
+            class="settings-dialog__seg"
+            role="group"
+            aria-label="자동 작성 창 배치"
+          >
+            ${[true, false].map(
+              (value) =>
+                html`<button
+                  type="button"
+                  class=${on === value ? 'op-btn is-active' : 'op-btn'}
+                  data-value=${String(value)}
+                  aria-pressed=${String(on === value)}
+                  @click=${() =>
+                    writeSessionKey(
+                      AUTHORING_PLACEMENT_KEY,
+                      value ? null : false
+                    )}
+                >
+                  ${value ? '켜짐' : '꺼짐'}
+                </button>`
+            )}
+          </span>
+        </span>
+      </div>
+      <div class="settings-dialog__hint">
+        자동으로 열린 스펙 작성 창에서 리뷰가 끝나면 Worker에 바로 배치합니다.
+        끄면 배치할지 묻습니다. 이미 대기열에 오른 항목은 그대로입니다.
+      </div>
+    </section>`;
+  }
+
   /**
    * The stored-only values: one read-only line with `지우기` per key that is
    * stored (or stored in a shape the server refused), nothing otherwise.
@@ -608,7 +654,7 @@ export function createRepoPane(host, options) {
         <div class="settings-dialog__group-title">동시 실행</div>
         ${concurrencyRows(queue)} ${entry ? baseRow(entry) : ''}
       </section>
-      ${mainSyncGroup()} ${sideAgentGroup()}
+      ${mainSyncGroup()} ${sideAgentGroup()} ${authoringPlacementGroup()}
       ${entry
         ? html`<section
             class="settings-dialog__group"

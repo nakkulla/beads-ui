@@ -12,10 +12,8 @@
  * `write_rule: user_write_only`, so a workspace-global copy of it would pin a
  * dispatch nobody chose for the bead it lands on. A value left behind in an
  * older kv object drops through the ordinary `unknown_key:` warning.
- * The quick_fix profile, `base_sync_accept_local_commits`, and `side_agent`
- * run the other way: all are kv-only keys with no bead-metadata layer.
- * `base_sync_accept_local_commits` is typed `type: bool` and judged here by
- * JSON type rather than against an enum; `side_agent` takes its enum from
+ * The quick_fix profile, boolean keys and `side_agent` live only in kv.
+ * Boolean keys use the JSON type, and `side_agent` takes its enum from
  * `KV_ONLY_SESSION_DEFAULT_ENUMS`, outside the per-bead table.
  *
  * @import { ResolvedCatalog } from './worker/runner-catalog.js'
@@ -99,7 +97,10 @@ const SESSION_DEFAULT_FORMATS = {};
  *
  * @type {ReadonlyArray<string>}
  */
-export const SESSION_DEFAULT_BOOLEAN_KEYS = ['base_sync_accept_local_commits'];
+export const SESSION_DEFAULT_BOOLEAN_KEYS = [
+  'base_sync_accept_local_commits',
+  'authoring_auto_placement'
+];
 
 /**
  * Judge one session-default value: by JSON type for a `type: bool` key, by

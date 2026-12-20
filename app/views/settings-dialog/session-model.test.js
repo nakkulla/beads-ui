@@ -238,17 +238,18 @@ describe('session key lists', () => {
     expect(WORKSPACE_KV_KEYS[0]).toBe('workflow_mode');
   });
 
-  test('drops impl_dispatch from the twenty-four workspace kv keys', () => {
-    expect(WORKSPACE_KV_KEYS).toHaveLength(42);
+  test('drops impl_dispatch from the workspace kv keys', () => {
+    expect(WORKSPACE_KV_KEYS).toHaveLength(43);
 
     expect(WORKSPACE_KV_KEYS).not.toContain('impl_dispatch');
   });
 
   test('mirrors the quick_fix kv block after the per-bead keys', () => {
-    expect(WORKSPACE_KV_KEYS.slice(-10)).toEqual([
+    expect(WORKSPACE_KV_KEYS.slice(-11)).toEqual([
       ...QUICK_FIX_KV_KEYS,
       'base_sync_accept_local_commits',
-      'side_agent'
+      'side_agent',
+      'authoring_auto_placement'
     ]);
   });
 
@@ -256,7 +257,8 @@ describe('session key lists', () => {
     for (const key of [
       'bdui_url',
       'base_sync_accept_local_commits',
-      'side_agent'
+      'side_agent',
+      'authoring_auto_placement'
     ]) {
       expect(GENERAL_PRESET_KEYS).not.toContain(key);
       expect(GENERAL_PRESET_KV_KEYS).not.toContain(key);
@@ -692,7 +694,8 @@ describe('buildPresetDiff', () => {
       ...SESSION_REVIEW_KEYS,
       ...QUICK_FIX_KV_KEYS,
       'base_sync_accept_local_commits',
-      'side_agent'
+      'side_agent',
+      'authoring_auto_placement'
     ]);
   });
 
@@ -940,6 +943,22 @@ describe('buildSessionDefaultsPatch', () => {
     );
 
     expect(patch).toEqual({});
+  });
+
+  test.each([
+    [{}, { authoring_auto_placement: false }, false],
+    [
+      { authoring_auto_placement: false },
+      { authoring_auto_placement: true },
+      null
+    ]
+  ])('changes automatic placement from %j to %j', (before, after, expected) => {
+    const baseline = adoptSessionDefaultValues(before);
+    const draft = adoptSessionDefaultValues(after);
+
+    const patch = buildSessionDefaultsPatch(baseline, draft);
+
+    expect(patch).toEqual({ authoring_auto_placement: expected });
   });
 
   test('sends the checked bool key as a JSON boolean, not the draft marker', () => {

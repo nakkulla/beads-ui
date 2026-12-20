@@ -1,6 +1,45 @@
 import { expect, test, vi } from 'vitest';
 import { createRepoPane } from './repo-pane.js';
 
+test.each([
+  { values: {}, on: true, expected: false },
+  { values: { authoring_auto_placement: false }, on: false, expected: null }
+])(
+  'toggles automatic placement from $values',
+  async ({ values, on, expected }) => {
+    const host = document.createElement('div');
+    const transport = vi.fn().mockResolvedValue({ values });
+    const pane = createRepoPane(host, {
+      root_dir: '/repo',
+      transport,
+      stateRow: () => ({ slots: 1, revision: 1 }),
+      pipelineItem: () => null,
+      adopted: () => null,
+      onQueueAdopt: vi.fn(),
+      onOpenRepoOps: vi.fn()
+    });
+
+    try {
+      await pane.load();
+      const group = host.querySelector(
+        '[data-seam="authoring-auto-placement"]'
+      );
+      const active = group?.querySelector('[aria-pressed="true"]');
+      const other = group?.querySelector('button[aria-pressed="false"]');
+      other?.dispatchEvent(new MouseEvent('click'));
+      await Promise.resolve();
+
+      expect(active?.getAttribute('data-value')).toBe(String(on));
+      expect(transport).toHaveBeenCalledWith('set-session-defaults', {
+        root_dir: '/repo',
+        values: { authoring_auto_placement: expected }
+      });
+    } finally {
+      pane.destroy();
+    }
+  }
+);
+
 test('opens a finished manual run inside settings after switching repositories', () => {
   const dialog = document.createElement('dialog');
   const host = document.createElement('div');
