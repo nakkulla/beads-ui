@@ -250,15 +250,13 @@ export const KV_ONLY_SESSION_DEFAULT_ENUMS = Object.freeze({
  * object therefore drops per key with a warning, never failing the layer.
  *
  * The list is NOT a subset of the per-bead list: it carries the route-scoped
- * {@link QUICK_FIX_KV_KEYS} profile, `base_sync_accept_local_commits`, and
- * `side_agent` (`key_scoped`, `metadata_key: forbidden`). None of those keys is
+ * {@link QUICK_FIX_KV_KEYS} profile, `base_sync_accept_local_commits`,
+ * `side_agent`, and `authoring_auto_placement` (metadata forbidden). None is
  * a {@link GENERAL_PRESET_KEYS} member, so {@link presetKvKeysFor} leaves them
  * out of the general profile and a general preset apply preserves them.
  *
- * The last two keys have no entry in {@link sessionDefaultEnums}: the contract
- * types `base_sync_accept_local_commits` `type: bool`, so it is judged in
- * `server/session-defaults.js` by JSON type, and `side_agent` is judged there
- * against {@link KV_ONLY_SESSION_DEFAULT_ENUMS}.
+ * For the last three keys, `server/session-defaults.js` checks JSON boolean
+ * types or, for `side_agent`, {@link KV_ONLY_SESSION_DEFAULT_ENUMS}.
  *
  * @type {ReadonlyArray<string>}
  */
@@ -279,7 +277,8 @@ export const WORKSPACE_KV_KEYS = [
   ...BEAD_APPLY_KEYS.filter((key) => key !== 'impl_dispatch'),
   ...QUICK_FIX_KV_KEYS,
   'base_sync_accept_local_commits',
-  'side_agent'
+  'side_agent',
+  'authoring_auto_placement'
 ];
 
 /**
