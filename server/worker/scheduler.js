@@ -51,6 +51,7 @@
  * @typedef {{ kind: 'result_line', line: string, limit?: ReturnType<typeof hubProviderLimit>, grace?: boolean } |
  *   { kind: 'provider_rejection', reason: string, summary: string|null, outage: ProviderOutage|null }} HubStopDecision
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
 import os from 'node:os';
@@ -246,6 +247,7 @@ import {
   hubWindowPending,
   matchesHubBootstrap,
   readHubRecord,
+  reserveHubRecord,
   reserveHubStop,
   writeHubRecord
 } from './hub-attempt.js';
@@ -580,6 +582,7 @@ const agy_machine_dispatch = new WeakMap();
 /** @type {Set<string>} */
 const hub_close_in_flight = new Set();
 const HUB_RELEASE_GRACE_MS = 10_000;
+const HUB_UNCONFIRMED_MS = 300_000;
 const PRIOR_WINDOW_DELAY_MS = 5 * 60_000;
 // A wait receipt whose account could not be resolved is judged again at most
 // once a minute (UI-np4t §4.3): every catalog observation consumes receipts,
@@ -14656,6 +14659,8 @@ export function createScheduler(deps) {
 
   /** @type {Map<string, Promise<unknown>>} */
   const interactive_passes = new Map();
+  /** @type {AsyncLocalStorage<{workspace:string, active:boolean}>} */
+  const interactive_owner = new AsyncLocalStorage();
   /** @type {Map<string, { pane_id: string, launched_at: number, session_id: string, read_at: number }>} */
   const interactive_message_reads = new Map();
 
@@ -14697,7 +14702,17 @@ export function createScheduler(deps) {
    */
   function withInteractiveLock(workspace, step) {
     const prior = interactive_passes.get(workspace) || Promise.resolve();
-    const pass = prior.catch(() => {}).then(step);
+    const pass = prior
+      .catch(() => {})
+      .then(async () => {
+        const owner = { workspace, active: true };
+        try {
+          return await interactive_owner.run(owner, step);
+        } finally {
+          // Timers created by the pass can outlive its lock.
+          owner.active = false;
+        }
+      });
     interactive_passes.set(workspace, pass);
     return pass.finally(() => {
       if (interactive_passes.get(workspace) === pass) {
@@ -14713,9 +14728,19 @@ export function createScheduler(deps) {
    * @returns {Promise<void>}
    */
   function reconcileInteractiveSessions(workspace) {
-    return withInteractiveLock(workspace, () =>
+    const owner = interactive_owner.getStore();
+    const pass = withInteractiveLock(workspace, () =>
       reconcileInteractivePass(workspace)
     );
+    // A review can settle its PR inside this lock. Its recheck must queue
+    // normally, but awaiting it here would wait for our own release.
+    if (owner?.active && owner.workspace === workspace) {
+      void pass.catch((err) => {
+        log('deferred interactive reconcile failed for %s: %o', workspace, err);
+      });
+      return Promise.resolve();
+    }
+    return pass;
   }
 
   /**
@@ -18024,6 +18049,62 @@ export function createScheduler(deps) {
             ? { pane_id: owner.pane_id, mux: owner.mux }
             : null)
       });
+    const codex = automatic && attempt.runner === 'codex';
+    let binding_blocked = false;
+    if (codex && attempt.status === 'running' && !exit) {
+      const bound = conversation?.session_id || attempt.session_id;
+      const conflict =
+        (conversation?.session_id &&
+          attempt.session_id &&
+          conversation.session_id !== attempt.session_id) ||
+        (conversation?.bootstrap_pid != null &&
+          !matchesHubBootstrap(conversation, owner)) ||
+        (row?.session_id && bound && row.session_id !== bound);
+      const needs_binding =
+        row?.session_id && !conversation && attempt.hub_phase !== 'closing';
+      const missing_owner =
+        needs_binding &&
+        (owner?.bead_id !== bead_id ||
+          owner.pane_id !== row.pane ||
+          row.attempt_id !== attempt_id);
+      binding_blocked = !!(
+        conflict ||
+        missing_owner ||
+        (needs_binding &&
+          !reserveHubRecord(dir, 'conversation.json', {
+            ...owner,
+            session_id: row.session_id
+          }))
+      );
+      const previous = attempt.session_conflict_since ?? null;
+      const conflict_since =
+        attempt.session_id && binding_blocked
+          ? (previous ?? now())
+          : !row?.session_id
+            ? previous
+            : null;
+      const since =
+        !attempt.session_id && (binding_blocked || (!bound && !needs_binding))
+          ? attempt.started_at
+          : conflict_since;
+      const overdue =
+        typeof since === 'number' && now() - since >= HUB_UNCONFIRMED_MS;
+      if (
+        (attempt.hub_phase === 'live' ||
+          attempt.hub_phase === 'recovery_wait') &&
+        (previous !== conflict_since ||
+          overdue !== !!attempt.session_unconfirmed)
+      ) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            session_conflict_since: conflict_since,
+            session_unconfirmed: overdue || undefined
+          }
+        });
+        notifyChanged(workspace);
+      }
+    }
     const key = bead_id + ':' + SESSION_LANE_KIND;
     observeSessionLaneId(
       workspace,
@@ -18034,25 +18115,26 @@ export function createScheduler(deps) {
       conversation,
       owner
     );
+    const discovered_id = binding_blocked ? null : conversation?.session_id;
     if (
       attempt.status === 'running' &&
-      ((conversation?.session_id &&
-        conversation.session_id !== attempt.session_id) ||
+      ((discovered_id && discovered_id !== attempt.session_id) ||
         (initialized?.guard_mirror &&
           initialized.guard_mirror !== attempt.guard_mirror))
     ) {
       deps.store.updateAttempt(workspace, {
         attempt_id,
         patch: {
-          ...(conversation?.session_id
-            ? { session_id: conversation.session_id }
-            : {}),
+          ...(discovered_id ? { session_id: discovered_id } : {}),
           ...(initialized?.guard_mirror
             ? { guard_mirror: initialized.guard_mirror }
             : {})
         }
       });
       attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+      if (codex && discovered_id) {
+        notifyChanged(workspace);
+      }
     }
     if (saved && !exit && !readHubRecord(dir, 'stop.json', attempt_id)) {
       writeHubRecord(dir, 'stop.json', { attempt_id });
@@ -18067,6 +18149,7 @@ export function createScheduler(deps) {
     }
     if (
       row &&
+      !binding_blocked &&
       attempt.status === 'running' &&
       attempt.hub_phase !== 'closing'
     ) {
@@ -18078,8 +18161,13 @@ export function createScheduler(deps) {
         gone_at: null
       };
       const runner_id = conversation?.session_id;
-      const sid = runner_id || row.session_id || attempt.session_id || null;
+      const sid =
+        runner_id ||
+        (codex && exit ? null : row.session_id) ||
+        attempt.session_id ||
+        null;
       if (
+        !codex &&
         row.session_id &&
         !runner_id &&
         readHubRecord(dir, 'owner.json', attempt_id)
@@ -18105,6 +18193,9 @@ export function createScheduler(deps) {
             session_id: sid
           }
         });
+        if (codex && sid) {
+          notifyChanged(workspace);
+        }
       }
       if (
         !record &&
@@ -18154,6 +18245,11 @@ export function createScheduler(deps) {
       if (!pausing.has(attempt_id)) {
         await drivePauseControl(workspace, attempt_id);
       }
+      return;
+    }
+    // A conflicting session cannot supply a result, but the owner's pending
+    // stop, withdrawal and pause above must still run.
+    if (binding_blocked) {
       return;
     }
     const bound = ownsClaudeTurn(attempt);
@@ -19794,6 +19890,7 @@ export function createScheduler(deps) {
         turn.completed_at === activity.at
         ? {
             number: Number(pr[1]),
+            at: activity.at,
             key: JSON.stringify([
               turn.key,
               activity.at,
@@ -19863,9 +19960,17 @@ export function createScheduler(deps) {
         notifyChanged(workspace);
       }
     }
+    /** @param {Attempt} subject */
+    function unconfirmedActivity(subject) {
+      if (completed) {
+        const checked = completedCodexPr(workspace, subject, row, exit);
+        return checked?.key === completed.key ? completed.at : null;
+      }
+      return idleActivityAt(workspace, subject, row);
+    }
     /** @param {Attempt} a */
     async function markUnconfirmed(a) {
-      const activity_at = idleActivityAt(workspace, a, row);
+      const activity_at = unconfirmedActivity(a);
       if (activity_at == null) {
         endIdle(a);
         return;
@@ -19884,7 +19989,7 @@ export function createScheduler(deps) {
         notifyChanged(workspace);
       } else if (
         !a.result_unconfirmed_notified &&
-        now() - a.result_unconfirmed_since >= 300_000
+        now() - a.result_unconfirmed_since >= HUB_UNCONFIRMED_MS
       ) {
         const issue = await deps.bd.readIssue?.(bead_id).catch(() => null);
         const latest = current();
@@ -19893,7 +19998,7 @@ export function createScheduler(deps) {
           latest.result_unconfirmed_notified ||
           latest.result_unconfirmed_since !== a.result_unconfirmed_since ||
           latest.session_id !== a.session_id ||
-          idleActivityAt(workspace, latest, row) !== activity_at
+          unconfirmedActivity(latest) !== activity_at
         ) {
           return;
         }
@@ -19927,6 +20032,7 @@ export function createScheduler(deps) {
           patch: { result_unconfirmed_notified: true }
         });
         if (receipt.ok) {
+          notifyChanged(workspace);
           notifyLifecycle('resultUnconfirmed', {
             bead_id,
             repo: latest.repo,
@@ -19982,6 +20088,7 @@ export function createScheduler(deps) {
         parsePrUrlStrict(evidence.identity.split('@')[0])?.number !==
           completed.number)
     ) {
+      await markUnconfirmed(live);
       return;
     }
     if (evidence !== undefined) {
@@ -20001,7 +20108,7 @@ export function createScheduler(deps) {
         const verified = await observeEvidence(live);
         if (verified === undefined) {
           const latest = current();
-          if (latest && !completed) {
+          if (latest) {
             await markUnconfirmed(latest);
           }
           return;

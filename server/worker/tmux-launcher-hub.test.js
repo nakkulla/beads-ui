@@ -288,6 +288,86 @@ async function runStartup(boundary) {
   }
 }
 
+test('binds automatic Codex without the Worker only after its marker becomes unique', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-codex-'));
+  const dir = path.join(root, 'attempt');
+  const attempt_id = 'codex-owner';
+  const row = {
+    mux: 'herdr',
+    pane_id: 'mine',
+    workspace: 'hub',
+    session_id: 'own-session',
+    markers: {
+      '@bdui_worker_attempt': attempt_id,
+      '@bdui_session_lane_bead': 'S1'
+    }
+  };
+  const windows = path.join(root, 'windows');
+  fs.mkdirSync(path.join(root, 'bin'));
+  fs.writeFileSync(path.join(root, 'herdr'), '#!/bin/sh\nexit 0\n', {
+    mode: 0o700
+  });
+  fs.writeFileSync(
+    path.join(root, 'bin', 'session-hub'),
+    '#!/bin/sh\ncat windows\ntouch queried\n',
+    { mode: 0o700 }
+  );
+  fs.writeFileSync(
+    windows,
+    hubReply({ windows: [row, { ...row, pane_id: 'duplicate' }] }).stdout
+  );
+  reserveHubCommand(dir, {
+    attempt_id,
+    bead_id: 'S1',
+    cwd: root,
+    runner: 'codex',
+    automatic: true,
+    command: process.execPath,
+    args: ['-e', 'setTimeout(() => {}, 12000)'],
+    settings: {}
+  });
+  const launcher = fileURLToPath(
+    new URL('./hub-attempt-start.js', import.meta.url)
+  );
+  const child = spawn(process.execPath, [launcher, dir, attempt_id], {
+    cwd: root,
+    env: {
+      ...process.env,
+      HOME: root,
+      HERDR_PANE_ID: 'mine',
+      PATH: root + path.delimiter + process.env.PATH
+    },
+    stdio: 'ignore'
+  });
+  const closed = once(child, 'close');
+  try {
+    await vi.waitFor(
+      () => expect(fs.existsSync(path.join(root, 'queried'))).toBe(true),
+      { timeout: 3500 }
+    );
+    expect(readHubRecord(dir, 'conversation.json', attempt_id)).toBeNull();
+
+    fs.writeFileSync(windows, hubReply({ windows: [row] }).stdout);
+
+    await vi.waitFor(
+      () =>
+        expect(
+          readHubRecord(dir, 'conversation.json', attempt_id)
+        ).toMatchObject({
+          session_id: row.session_id,
+          pane_id: row.pane_id,
+          attempt_id
+        }),
+      { timeout: 4500 }
+    );
+  } finally {
+    writeHubRecord(dir, 'stop.json', { attempt_id });
+    writeHubRecord(dir, 'release.json', { attempt_id });
+    await closed;
+    await removeTempDir(root);
+  }
+}, 16000);
+
 describe('interactive Claude startup', () => {
   test('preserves inherited terminal input, resize and foreground stop', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'h-pty-'));

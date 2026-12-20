@@ -273,6 +273,8 @@
  * @property {number|null} [background_wait_since] - First evidence of the current Claude background wait.
  * @property {{ awaiting_user: string|null, blockers: string[] }} [hub_initial_wait]
  * @property {import('./hub-delivery.js').InitialDelivery} [hub_initial_delivery]
+ * @property {true} [session_unconfirmed]
+ * @property {number|null} [session_conflict_since]
  * @property {number|null} [result_unconfirmed_since]
  * @property {boolean} [result_unconfirmed_notified]
  * @property {boolean} [hub_retry_excluded] - This historical no_result rung was initiated by the Worker.
@@ -6164,6 +6166,21 @@ export function makeAttempt(fields) {
       typeof fields.hub_initial_wait.awaiting_user === 'string') &&
     Array.isArray(fields.hub_initial_wait.blockers)
       ? { hub_initial_wait: fields.hub_initial_wait }
+      : {}),
+    ...(fields.status === 'running' &&
+    fields.runner === 'codex' &&
+    fields.transport === 'hub' &&
+    ['live', 'recovery_wait'].includes(fields.hub_phase ?? '')
+      ? {
+          ...(typeof fields.session_conflict_since === 'number'
+            ? { session_conflict_since: fields.session_conflict_since }
+            : {}),
+          ...(fields.session_unconfirmed &&
+          (!fields.session_id ||
+            typeof fields.session_conflict_since === 'number')
+            ? { session_unconfirmed: /** @type {const} */ (true) }
+            : {})
+        }
       : {}),
     ...(fields.transport === 'hub' &&
     fields.status === 'running' &&

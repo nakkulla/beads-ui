@@ -9906,6 +9906,31 @@ describe('점유 행 배지 (UI-ey6v §3.2)', () => {
     };
   }
 
+  test.each([
+    ['session_unconfirmed', '세션 연결 확인 필요'],
+    ['result_unconfirmed_notified', '결과 확인 필요']
+  ])(
+    'shows %s in the shared running tile without releasing the slot',
+    (flag, label) => {
+      const attempts = attemptOf({
+        status: 'running',
+        finished_at: null,
+        runner: 'codex',
+        transport: 'hub',
+        [flag]: true
+      });
+      const lanes = buildLanes([workspace({ attempts })], [state()]);
+      const host = document.createElement('div');
+
+      render(runningTile(runningTileInput(lanes.running[0]), 5000), host);
+
+      expect(host.querySelector('.rtile__elapsed')?.textContent).toContain(
+        label
+      );
+      expect(lanes.running[0].run_state).toBe('running');
+    }
+  );
+
   test('labels each occupant status with its own badge', () => {
     /** @type {Array<[Record<string, any>, string]>} */
     const table = [

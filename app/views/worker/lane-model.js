@@ -1117,10 +1117,15 @@ function liveAttemptFields(
     status: typeof a.status === 'string' ? a.status : null,
     // 세션 레인 attempt (UI-lbm5 §4.6): 칩·조작·진행 줄이 이 사실 하나를 읽는다.
     ...(a.exec === 'session' ? { exec: /** @type {const} */ ('session') } : {}),
-    ...(run_state === 'running' &&
-    attempts[a.resumed_from]?.cause_detail?.recovery
-      ? { status_label: '복구 중' }
-      : {}),
+    ...(run_state !== 'running'
+      ? {}
+      : a.session_unconfirmed
+        ? { status_label: '세션 연결 확인 필요' }
+        : a.runner === 'codex' && a.result_unconfirmed_notified
+          ? { status_label: '결과 확인 필요' }
+          : attempts[a.resumed_from]?.cause_detail?.recovery
+            ? { status_label: '복구 중' }
+            : {}),
     usage: Object.hasOwn(attempt_summary, a.bead_id)
       ? attempt_summary[a.bead_id].usage
       : sumAttemptUsage(attempts, a.bead_id, runner_catalog)

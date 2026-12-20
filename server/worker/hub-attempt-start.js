@@ -5,11 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { runShell } from '../bd.js';
 import {
   ATTEMPT_PANE_MARKER,
   hubRecordAbsent,
   matchesHubBootstrap,
   readHubRecord,
+  reserveHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
 import { inspectProcess, processGroupAlive } from './process-controller.js';
@@ -18,11 +20,18 @@ import { adapterSpec } from './runner/index.js';
 import { claudePrelaunchLoginAccount } from './runner/provider-outage.js';
 import { runSession } from './runner/session.js';
 import { createTailReader } from './runner/tail-reader.js';
-import { SESSION_LANE_FORBIDDEN_ENV } from './session-lane.js';
+import {
+  SESSION_LANE_FORBIDDEN_ENV,
+  sessionLaneWindowRow
+} from './session-lane.js';
 import { observeClaudeTranscript } from './session-log.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 import { resolveSessionFile } from './session-ref.js';
-import { requestHerdrWindow } from './tmux-launcher.js';
+import {
+  SESSION_LANE_PANE_MARKER,
+  createTmuxLauncher,
+  requestHerdrWindow
+} from './tmux-launcher.js';
 import {
   hasTaggedLeafLimitQuestion,
   leafLimitQuestionPolicy
@@ -254,6 +263,59 @@ function transcript(session_id) {
  * @param {(line:string) => void} onLine
  */
 function interactiveSource(file, offset, onLine) {
+  const launcher =
+    spec.runner === 'codex' && !spec.settings.session_id
+      ? createTmuxLauncher({
+          runSessionHub: (args) =>
+            runShell(path.join(os.homedir(), 'bin', 'session-hub'), args, {
+              timeout_ms: 5000
+            })
+        })
+      : null;
+  let probing = false;
+  let next_probe = 0;
+  async function discover() {
+    if (!launcher || probing || Date.now() < next_probe) {
+      return;
+    }
+    probing = true;
+    try {
+      const listing = await launcher.listPanesExtended(
+        SESSION_LANE_PANE_MARKER,
+        true
+      );
+      if (
+        !listing.ok ||
+        !timer ||
+        reader ||
+        !hubRecordAbsent(dir, 'stop.json')
+      ) {
+        return;
+      }
+      const row = sessionLaneWindowRow(listing.rows, {
+        ...identity,
+        transport: 'hub'
+      });
+      if (
+        row?.session_id &&
+        row.pane === pane_id &&
+        row.attempt_id === attempt_id &&
+        matchesHubBootstrap(
+          readHubRecord(dir, 'owner.json', attempt_id),
+          identity
+        )
+      ) {
+        reserveHubRecord(dir, 'conversation.json', {
+          ...identity,
+          session_id: row.session_id
+        });
+      }
+    } finally {
+      probing = false;
+      next_probe =
+        Date.now() + (Date.now() - launched_at < 300_000 ? 2000 : 30_000);
+    }
+  }
   const adapter = createSessionRefTranscript(spec.runner, {
     command_starts: true,
     task_notifications: true
@@ -270,6 +332,12 @@ function interactiveSource(file, offset, onLine) {
     const sid =
       spec.settings.session_id ||
       readHubRecord(dir, 'conversation.json', attempt_id)?.session_id;
+    if (!sid) {
+      void discover().catch(() => {
+        // A transient lookup failure must not stop the independent Worker binding.
+      });
+      return;
+    }
     const target = transcript(sid);
     if (!target) {
       return;
@@ -336,6 +404,7 @@ function interactiveSource(file, offset, onLine) {
     },
     stop() {
       clearInterval(timer);
+      timer = undefined;
       reader?.stop();
     }
   };
@@ -450,9 +519,14 @@ try {
       guard_mirror: handle.guard_mirror,
       ...(startup ? { startup_capture: true } : {})
     });
-    handle.events.on('session_id', (session_id) =>
-      writeHubRecord(dir, 'conversation.json', { ...identity, session_id })
-    );
+    handle.events.on('session_id', (session_id) => {
+      const record = { ...identity, session_id };
+      if (spec.runner === 'codex' && !spec.stream_job) {
+        reserveHubRecord(dir, 'conversation.json', record);
+      } else {
+        writeHubRecord(dir, 'conversation.json', record);
+      }
+    });
     handle.events.on('raw', (raw) => {
       if (raw.type === 'system' && raw.subtype === 'init') {
         writeHubRecord(dir, 'initialized.json', {

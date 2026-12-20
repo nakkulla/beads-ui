@@ -310,6 +310,29 @@ describe('interactive session reconciliation', () => {
     };
   }
 
+  test('runs a settlement recheck after the observing pass releases its turn', async () => {
+    const h = interactiveFixture();
+    /** @type {string[]} */
+    const order = [];
+    h.launcher.listPanesExtended.mockImplementation(async (marker) => {
+      if (marker === RESOLVE_PANE_MARKER) {
+        if (order.length === 0) {
+          order.push('observing');
+          await h.scheduler.reconcileInteractiveSessions(WS);
+          order.push('settled');
+        } else {
+          order.push('rechecked');
+        }
+      }
+      return { ok: true, rows: marker === RESOLVE_PANE_MARKER ? [h.pane] : [] };
+    });
+
+    await h.scheduler.reconcileInteractiveSessions(WS);
+    await h.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(order).toEqual(['observing', 'settled', 'rechecked', 'rechecked']);
+  }, 2500);
+
   test.each(['alive', 'unknown'])(
     'keeps a record whose missing row the pane backend answers %s',
     async (answer) => {
@@ -55960,6 +55983,79 @@ describe('session lane (UI-lbm5)', () => {
       return { ...env, dir, attempt_id: a.attempt_id, pane };
     }
 
+    test('flags a missing Codex session after five minutes until a late binding', async () => {
+      const env = await automaticWindow();
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const { attempt_id, scheduler, clock, pane } = env;
+      env.store.updateAttempt(WS, {
+        attempt_id,
+        patch: { runner: 'codex', session_id: null }
+      });
+      Object.assign(pane, {
+        agent_running: '1',
+        session_id: null,
+        agent_attention: ''
+      });
+      clock.at = env.laneAttempt('S1').started_at + 299999;
+      await scheduler.reconcileInteractiveSessions(WS);
+      expect(env.laneAttempt('S1').session_unconfirmed).toBeUndefined();
+
+      clock.at++;
+      await scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1')).toMatchObject({
+        session_unconfirmed: true,
+        status: 'running',
+        retry: null
+      });
+      pane.session_id = 'late-thread';
+      await scheduler.reconcileInteractiveSessions(WS);
+      expect(env.laneAttempt('S1').session_id).toBe('late-thread');
+      expect(env.laneAttempt('S1').session_unconfirmed).toBeUndefined();
+      expect(env.laneAttempt('S1').result_unconfirmed_since).toBeUndefined();
+      expect(readHubRecord(env.dir, 'stop.json', attempt_id)).toBeNull();
+    });
+
+    test('keeps the bound Codex session when the pane reports another ID', async () => {
+      const env = await resultWindow('codex');
+      env.clock.at += 600000;
+      env.pane.session_id = 'different-thread';
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1').session_id).toBe('result-thread');
+      expect(
+        readHubRecord(env.dir, 'conversation.json', env.attempt_id)
+      ).toBeNull();
+      expect(env.laneAttempt('S1').session_unconfirmed).toBeUndefined();
+      env.clock.at += 300000;
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(env.laneAttempt('S1').session_unconfirmed).toBe(true);
+      env.pane.session_id = 'result-thread';
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(env.laneAttempt('S1').session_unconfirmed).toBeUndefined();
+    });
+
+    test('continues a pending stop despite a conflicting Codex pane ID', async () => {
+      const env = await resultWindow('codex');
+      env.pane.session_id = 'different-thread';
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { hub_close_intent: 'stop' }
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toMatchObject(
+        {
+          attempt_id: env.attempt_id
+        }
+      );
+      expect(env.laneAttempt('S1').session_id).toBe('result-thread');
+    });
+
     test('leaves a hub exit to the pending human-wait stop', async () => {
       let blocked = false;
       const store = makeQueueStore({
@@ -56530,6 +56626,21 @@ describe('session lane (UI-lbm5)', () => {
         ).toEqual([]);
       }
     );
+
+    test('flags a completed Codex turn missing PR evidence despite a stale running marker', async () => {
+      const env = await completedPrWindow();
+      fs.unlinkSync(pushLogPath(WS, env.attempt_id));
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      env.clock.at += 300000;
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.laneAttempt('S1')).toMatchObject({
+        status: 'running',
+        result_unconfirmed_notified: true
+      });
+      expect(readHubRecord(env.dir, 'stop.json', env.attempt_id)).toBeNull();
+    });
 
     test.each([
       'tool',

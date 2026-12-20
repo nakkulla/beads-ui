@@ -32,10 +32,21 @@ export function writeHubRecord(dir, file, record) {
  * @param {any} record
  */
 export function reserveHubStop(dir, record) {
+  return reserveHubRecord(dir, 'stop.json', record);
+}
+
+/**
+ * The pane and Worker can discover the same conversation concurrently.
+ *
+ * @param {string} dir
+ * @param {'stop.json'|'conversation.json'} file
+ * @param {any} record
+ */
+export function reserveHubRecord(dir, file, record) {
   const tmp = path.join(dir, randomUUID());
   fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600, flag: 'wx' });
   try {
-    fs.linkSync(tmp, path.join(dir, 'stop.json'));
+    fs.linkSync(tmp, path.join(dir, file));
     return true;
   } catch (err) {
     if (/** @type {NodeJS.ErrnoException} */ (err).code !== 'EEXIST') {
