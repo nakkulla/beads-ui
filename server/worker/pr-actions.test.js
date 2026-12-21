@@ -15,6 +15,7 @@
  *     click-time re-read, and that the poller cannot publish a discard's own
  *     close as an abandonment.
  */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,6 +46,13 @@ import { createRepoOperationCoordinator } from './repo-operation-coordinator.js'
 import { __resetWorkerRuntimeForTest, getWorkerRuntime } from './runtime.js';
 import * as sharedFinish from './shared-finish.js';
 import { queueFilePath } from './state-paths.js';
+import { createVerificationQueue } from './verification-queue.js';
+import {
+  LandingIssue,
+  createLandingTurns,
+  operationContext,
+  operationTurn
+} from './verification-turns.js';
 
 const WS = '/tmp/example-workspace/project-p5';
 const REPO = '/tmp/example-workspace/project-p5';
@@ -773,6 +781,449 @@ const ON_BASE = {
   gitStatus: '',
   gitHead: BASE_SHA
 };
+
+describe('managed PR completion after a competing landing', () => {
+  /** @param {{moves?:number,write_move?:boolean,unreadable?:number,reset?:boolean,fail_deploy?:boolean,failed_read?:boolean,unready?:boolean,deadline?:number,stop?:string}} [options] */
+  function landing(options = {}) {
+    const repo = path.join(tmp_state, 'beads-ui');
+    fs.mkdirSync(repo);
+    /** @param {...string} args */
+    const git = (...args) =>
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=fixture',
+          '-c',
+          'user.email=test@example.invalid',
+          ...args
+        ],
+        {
+          cwd: repo,
+          encoding: 'utf8',
+          env: {
+            PATH: process.env.PATH,
+            HOME: tmp_state,
+            GIT_ALLOW_PROTOCOL: 'file',
+            GIT_CONFIG_SYSTEM: '/dev/null',
+            GIT_CONFIG_GLOBAL: '/dev/null'
+          }
+        }
+      ).trim();
+    git('init', '-b', 'main');
+    git('remote', 'add', 'origin', repo);
+    const advance = () => {
+      git('commit', '-qm', 'next', '--allow-empty');
+      return git('rev-parse', 'HEAD');
+    };
+    const original = advance();
+    let tip = advance();
+    const pr = prOf({ head_sha: '9'.repeat(40) });
+    const host = createVerificationQueue(tmp_state);
+    let now = 1000;
+    /** @type {number[]} */
+    const waits = [];
+    /** @type {string[]} */
+    const checked = [];
+    /** @type {any} */
+    const row = {
+      state: 'waiting',
+      attempts: 0,
+      attempt_limit: 1,
+      accepted_ms: now,
+      ticket: 7,
+      fence: 0,
+      generation: 1,
+      deadline_ms: options.deadline,
+      priority: 'pr',
+      child_live: false
+    };
+    /** @type {string[]} */
+    const effects = [];
+    let unreadable = options.unreadable ?? 0;
+    let moves = options.moves ?? 0;
+    let write_move = options.write_move;
+    let lost = '';
+    let stopped = false;
+    let stop = options.stop;
+    let failed_read = options.failed_read;
+    let unready = options.unready;
+    const verified = new Set();
+    /** @param {string} where */
+    function interrupt(where) {
+      if (where === stop) {
+        stopped = true;
+        stop = '';
+        throw new Error('interrupted');
+      }
+    }
+    const ids = new Set();
+    host.supports = async () => true;
+    host.call = async (action, request) => {
+      if (stopped) {
+        throw new Error('interrupted');
+      }
+      ids.add(request.request_id);
+      if (action === 'submit' && !row.candidate) {
+        row.candidate = request.candidate;
+        row.base_sha = request.base_sha;
+      }
+      if (action === 'yield') {
+        row.state = 'paused';
+      }
+      if (action === 'retarget') {
+        if (
+          request.previous_candidate !== row.candidate ||
+          row.state !== 'paused'
+        ) {
+          throw new Error('invalid retarget');
+        }
+        row.generation++;
+        row.candidate = request.candidate;
+        row.base_sha = request.base_sha;
+      }
+      if (action === 'resume') {
+        row.state = 'waiting';
+        row.reason = null;
+      }
+      if (action === 'claim') {
+        row.state = 'held';
+        row.fence++;
+        if (moves-- > 0) {
+          tip = options.reset ? original : advance();
+          git('update-ref', 'refs/heads/main', tip);
+        }
+      }
+      if (action === 'begin-write') {
+        row.state = 'writing';
+        row.write_sha = request.write_sha;
+        row.attempts++;
+      }
+      if (action === 'observe') {
+        row.state = request.observation === 'included' ? 'landed' : 'writing';
+        if (row.state === 'landed') {
+          pr.state = 'MERGED';
+          pr.merged_sha = 'c'.repeat(40);
+        }
+      }
+      if (!['status', 'submit'].includes(action)) {
+        effects.push(action);
+      }
+      if (lost === action) {
+        lost = '';
+        throw new Error('reply lost');
+      }
+      interrupt(action);
+      return { ...row };
+    };
+    const store = seedStore();
+    const deploy = vi.fn(async () => ({ ok: true, operation_id: 'deploy' }));
+    const delivered = vi.fn(async () => ({
+      state: options.fail_deploy ? 'failed' : 'succeeded'
+    }));
+    const clock = {
+      now: () => now,
+      sleep: async (/** @type {number} */ ms) => {
+        expect(row.state).toBe('paused');
+        waits.push(ms);
+        now += ms;
+      }
+    };
+    const open = () =>
+      makeActions({
+        ...ON_BASE,
+        repo,
+        store,
+        details: [pr],
+        afterMerge: {
+          state: 'ok',
+          data: { ...pr, state: 'MERGED', merged_sha: 'c'.repeat(40) }
+        },
+        landingTurns: createLandingTurns(repo, host, clock),
+        resolveBase: async () => {
+          if (row.fence > 0 && unreadable-- > 0) {
+            return { ok: false, step: 'fetch', failure_class: 'network' };
+          }
+          return { ok: true, base: 'main', base_oid: tip, remote: 'origin' };
+        },
+        repoOperations: {
+          hasConfig: async () => {
+            if (checked.length && !row.attempts) {
+              interrupt('before-write');
+            }
+            if (write_move && checked.length) {
+              tip = advance();
+              write_move = false;
+            }
+            return {
+              ok: true,
+              present: true,
+              verify_script_path: VERIFY_SCRIPT_PATH
+            };
+          },
+          ensureVerify: async (/** @type {any} */ input) => {
+            if (!input.final_sha && !verified.has(input.base_sha)) {
+              if (failed_read) {
+                failed_read = false;
+                unreadable = 1;
+                const tree = git('write-tree');
+                operationTurn(
+                  input.base_sha,
+                  { token: input.turn.token, checkout: repo, tree },
+                  host
+                );
+                try {
+                  await operationContext(
+                    input.base_sha,
+                    {
+                      repo_id: repo,
+                      deploy_worktree: repo,
+                      target_sha: input.head_sha,
+                      target_base: 'main',
+                      effective_base_sha: input.base_sha,
+                      target_tree: tree,
+                      subjects: [{ bead_id: BEAD, merged_sha: input.head_sha }]
+                    },
+                    host
+                  );
+                } catch (error) {
+                  if (!(error instanceof LandingIssue)) {
+                    throw error;
+                  }
+                  return {
+                    ok: false,
+                    operation_id: input.base_sha,
+                    code: error.code
+                  };
+                }
+              }
+              if (unready) {
+                unready = false;
+                row.state = 'paused';
+                row.reason = 'candidate_unconfirmed';
+                return {
+                  ok: false,
+                  operation_id: input.base_sha,
+                  code: 'verify_failed'
+                };
+              }
+              interrupt('before-check');
+              checked.push(input.base_sha);
+              verified.add(input.base_sha);
+              interrupt('after-check');
+            }
+            return { ok: true, operation_id: input.base_sha };
+          },
+          waitForTerminal: async (/** @type {string} */ operation_id) => ({
+            state: 'succeeded',
+            ok: true,
+            operation_id,
+            effective_base_sha: operation_id,
+            head_sha: pr.head_sha,
+            candidate_tree_sha: 'c'.repeat(40),
+            script_object_type: 'blob',
+            script_mode: '100755',
+            script_blob_sha: 'd'.repeat(40),
+            at: 1
+          }),
+          ensureDeploy: deploy,
+          waitForDeployTerminal: delivered
+        }
+      });
+    return {
+      open,
+      row,
+      waits,
+      checked,
+      ids,
+      effects,
+      tip: () => tip,
+      deploy,
+      delivered,
+      restore() {
+        expect(stopped).toBe(true);
+        stopped = false;
+        if (row.state === 'held' || row.state === 'waiting') {
+          row.state = 'paused';
+          row.reason = 'owner_gone';
+        }
+        return open();
+      },
+      lose: (/** @type {string} */ action) => {
+        lost = action;
+      }
+    };
+  }
+
+  test.each([
+    'yield',
+    'retarget',
+    'resume',
+    'claim',
+    'before-check',
+    'after-check',
+    'before-write',
+    'observe'
+  ])(
+    'resumes a stopped controller at %s without repeating an external effect',
+    async (stop) => {
+      const h = landing({ moves: 1, stop, deadline: 30000 });
+      const first = h.open();
+
+      await expect(first.actions.merge(BEAD)).rejects.toThrow('interrupted');
+      const restored = h.restore();
+      const result = await restored.actions.merge(BEAD);
+
+      expect(result.ok).toBe(true);
+      expect(h.ids.size).toBe(1);
+      expect(h.row).toMatchObject({
+        ticket: 7,
+        attempts: 1,
+        deadline_ms: 30000,
+        state: 'landed'
+      });
+      expect(h.effects.filter((effect) => effect === 'retarget')).toHaveLength(
+        1
+      );
+      expect(h.checked).toEqual([h.tip()]);
+      expect(
+        first.gh.mergeSquash.mock.calls.length +
+          restored.gh.mergeSquash.mock.calls.length
+      ).toBe(1);
+      expect(h.deploy).toHaveBeenCalledOnce();
+    }
+  );
+
+  test.each(['failed_read', 'unready'])(
+    'yields before retrying an unstarted check on the same base (%s)',
+    async (mode) => {
+      const h = landing({ [mode]: true });
+
+      const result = await h.open().actions.merge(BEAD);
+
+      expect(result).toMatchObject({ ok: true, action: 'merged' });
+      expect(h.waits).toEqual([2000]);
+      expect(h.row).toMatchObject({ attempts: 1, fence: 2 });
+      expect(h.checked).toEqual([h.tip()]);
+    }
+  );
+
+  test('honors the original deadline while a moved base is released', async () => {
+    const h = landing({ moves: 1, deadline: 2400 });
+
+    const result = await h.open().actions.merge(BEAD);
+
+    expect(result.reason).toBe('landing_deadline_expired');
+    expect(h.waits).toEqual([1400]);
+    expect(h.checked).toEqual([]);
+    expect(h.row.attempts).toBe(0);
+  });
+
+  test('observes a recorded write after restart without sending another merge', async () => {
+    const h = landing({ stop: 'begin-write' });
+    const first = h.open();
+
+    const initial = await first.actions.merge(BEAD);
+    const restored = h.restore();
+    const result = await restored.actions.merge(BEAD);
+
+    expect(initial.action).toBe('merge_unconfirmed');
+    expect(result.action).toBe('merge_unconfirmed');
+    expect(h.row.attempts).toBe(1);
+    expect(restored.gh.mergeSquash).not.toHaveBeenCalled();
+    expect(h.deploy).not.toHaveBeenCalled();
+  });
+
+  test('finishes the latest candidate once when the base moves on two grants and again before writing', async () => {
+    const h = landing({ moves: 2, write_move: true });
+    const session = h.open();
+
+    const merging = session.actions.merge(BEAD);
+    const duplicate = await session.actions.merge(BEAD);
+    const result = await merging;
+
+    expect(duplicate.reason).toBe('action_in_flight');
+    expect(result).toMatchObject({ ok: true, action: 'merged' });
+    expect(h.waits).toEqual([2000, 5000, 15000]);
+    expect(h.ids.size).toBe(1);
+    expect(h.row).toMatchObject({
+      ticket: 7,
+      attempts: 1,
+      fence: 4,
+      state: 'landed'
+    });
+    expect(h.checked).toHaveLength(2);
+    expect(h.checked[1]).toBe(h.tip());
+    expect(session.gh.mergeSquash).toHaveBeenCalledOnce();
+    expect(h.deploy).toHaveBeenCalledOnce();
+    expect(h.delivered).toHaveBeenCalledOnce();
+    expect(session.store.snapshot(WS).pr_wait).toHaveLength(0);
+    expect(session.calls).toContain('bd:setStatus:' + BEAD + ':closed');
+  });
+
+  test('keeps the original movement budget across a recreated coordinator', async () => {
+    const h = landing({ moves: 5 });
+
+    const result = await h.open().actions.merge(BEAD);
+    const duplicate = await h.open().actions.merge(BEAD);
+
+    expect(result.reason).toBe('landing_refresh_exhausted');
+    expect(duplicate.reason).toBe(result.reason);
+    expect(h.waits).toEqual([2000, 5000, 15000]);
+    expect(h.ids.size).toBe(1);
+    expect(h.row).toMatchObject({ attempts: 0, fence: 4, state: 'paused' });
+    expect(h.checked).toEqual([]);
+  });
+
+  test('stops after three read retries without treating a network failure as a movement', async () => {
+    const h = landing({ unreadable: 10 });
+
+    const result = await h.open().actions.merge(BEAD);
+
+    expect(result.reason).toBe('landing_read_unconfirmed');
+    expect(h.waits).toEqual([2000, 5000, 15000]);
+    expect(h.effects).not.toContain('retarget');
+    expect(h.checked).toEqual([]);
+    expect(h.row.attempts).toBe(0);
+  });
+
+  test('refuses a rewritten base without reusing the merge authority', async () => {
+    const h = landing({ moves: 1, reset: true });
+
+    const result = await h.open().actions.merge(BEAD);
+
+    expect(result.reason).toBe('landing_base_replaced');
+    expect(h.effects).not.toContain('retarget');
+    expect(h.checked).toEqual([]);
+    expect(h.row.attempts).toBe(0);
+  });
+
+  test.each(['yield', 'retarget', 'resume', 'claim'])(
+    'reconciles a lost %s reply and preserves the deployment stop',
+    async (action) => {
+      const h = landing({ moves: 1, fail_deploy: true });
+      h.lose(action);
+      const session = h.open();
+
+      const result = await session.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        ok: false,
+        action: 'merged',
+        cleanup_step: 'repo_operations'
+      });
+      expect(h.effects.filter((effect) => effect === 'retarget')).toHaveLength(
+        1
+      );
+      expect(h.effects.filter((effect) => effect === 'claim')).toHaveLength(2);
+      expect(h.waits).toEqual([2000]);
+      expect(h.row.attempts).toBe(1);
+      expect(h.deploy).toHaveBeenCalledOnce();
+      expect(session.store.snapshot(WS).pr_wait).toHaveLength(1);
+      expect(session.calls).not.toContain('bd:setStatus:' + BEAD + ':closed');
+    }
+  );
+});
 
 describe('worker/pr-actions — quick_fix merge non-participation', () => {
   test('issues no merge or cleanup effects for a quick_fix attempt naturally lacking pr_url and pr_wait', async () => {

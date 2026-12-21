@@ -1181,6 +1181,7 @@
  * @property {string|null} target_tree
  * @property {string|null} verify_head_sha
  * @property {'pre_merge'|'post_merge'} [verify_stage]
+ * @property {true} [verify_turn_required] - A missing private PR receipt must stop even a recovered launch.
  * @property {'progress'|'total'} [timeout_mode] - Effective policy at registration, absent on legacy records.
  * @property {number} [timeout_ms]
  * @property {'cleanup_unconfirmed'|'deployment_unconfirmed'} [execution_hold]
@@ -7314,6 +7315,9 @@ function normalizeRepoOperation(value) {
     ...(Object.keys(pr_verifications).length > 0 ? { pr_verifications } : {}),
     ...(typeof value.followup_authority_id === 'string'
       ? { followup_authority_id: value.followup_authority_id }
+      : {}),
+    ...(value.kind === 'verify' && value.verify_turn_required === true
+      ? { verify_turn_required: /** @type {const} */ (true) }
       : {}),
     ...(value.kind === 'verify' &&
     (value.verify_stage === 'pre_merge' || value.verify_stage === 'post_merge')
@@ -14029,7 +14033,7 @@ export function createQueueStore(options = {}) {
      * record the coordinator must receive before it asks the runner to spawn.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_stage?: 'pre_merge'|'post_merge', verify_wait_timeout_ms?: number, timeout_mode?: 'progress'|'total', timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, manual_request?: string, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
+     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_stage?: 'pre_merge'|'post_merge', verify_turn_required?: boolean, verify_wait_timeout_ms?: number, timeout_mode?: 'progress'|'total', timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, manual_request?: string, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
      * @returns {QueueOpResult}
      */
     ensureRepoOperation(workspace, input) {
@@ -14223,6 +14227,9 @@ export function createQueueStore(options = {}) {
             : null,
           ...(input.kind === 'verify' && input.verify_stage
             ? { verify_stage: input.verify_stage }
+            : {}),
+          ...(input.kind === 'verify' && input.verify_turn_required
+            ? { verify_turn_required: true }
             : {}),
           ...(input.kind !== 'job' && input.timeout_mode && input.timeout_ms
             ? { timeout_mode: input.timeout_mode, timeout_ms: input.timeout_ms }

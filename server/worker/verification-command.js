@@ -863,9 +863,18 @@ export async function managedCommand({
     const { token, checkout } = operation;
     if (
       fs.realpathSync(checkout) !== process.cwd() ||
+      !process.env.VERIFICATION_REQUEST_ID ||
+      token.workspace !== 'beads-ui' ||
+      token.route !== 'pr' ||
+      process.env.VERIFICATION_PR_CONTEXT !==
+        path.join(
+          host.directory,
+          'operation-' +
+            digest(process.env.VERIFICATION_REQUEST_ID.replace(/\/retry$/, ''))
+        ) ||
       process.env.REPO_OPS_TARGET_SHA !== token.head_sha ||
       process.env.REPO_OPS_TARGET_BASE !== token.branch ||
-      !process.env.VERIFICATION_REQUEST_ID
+      (operation.priority_required && !(await host.supports('priority')))
     ) {
       throw new Error('PR verification context mismatch');
     }
@@ -1052,8 +1061,28 @@ export async function managedCommand({
   let name = root;
   if (saved) {
     let prior = await host.call('status', original);
+    const rebind =
+      operation &&
+      prior.state === 'paused' &&
+      ['turn_lost', 'candidate_unconfirmed', 'owner_gone'].includes(
+        prior.reason
+      );
+    if (operation) {
+      if (
+        operation.reference?.tickets?.[kind] &&
+        operation.reference.tickets[kind] !== prior.ticket
+      ) {
+        return 125;
+      }
+      request.attempt_limit = prior.attempt_limit;
+      request.previous_candidate = prior.candidate;
+      if (prior.deadline_ms) {
+        request.deadline_ms = Math.min(deadline, prior.deadline_ms);
+      }
+    }
     if (
       prior.candidate !== request.candidate ||
+      rebind ||
       (request.turn && prior.state === 'paused' && prior.reason === 'turn_lost')
     ) {
       const budget =

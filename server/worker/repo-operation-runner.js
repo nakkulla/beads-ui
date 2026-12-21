@@ -13,6 +13,7 @@ import {
   repoOperationLogDir,
   repoOperationMarkerPath
 } from './state-paths.js';
+import { privateRecord } from './verification-queue.js';
 
 const CHILD_PATH = fileURLToPath(
   new URL('./repo-operation-runner-child.js', import.meta.url)
@@ -60,6 +61,15 @@ export function createRepoOperationRunner(deps = {}) {
     }
     // Only a consumed, explicitly authorized script retry starts another lease.
     const run_id = input.attempt_id + (input.retry ? '/retry' : '');
+    const reference = input.verification_turn
+      ? privateRecord(input.verification_turn)?.reference
+      : null;
+    const deadline = Math.min(
+      reference?.deadline_ms ?? Infinity,
+      input.timeout_mode === 'progress'
+        ? Infinity
+        : Date.now() + input.timeout_ms
+    );
     const verification_env = {
       ...(input.verification_turn
         ? {
@@ -71,12 +81,16 @@ export function createRepoOperationRunner(deps = {}) {
         : {}),
       VERIFICATION_RUN_ID: run_id,
       VERIFICATION_REQUEST_ID:
-        input.operation_id + (input.retry ? '/retry' : ''),
-      VERIFICATION_ATTEMPT_ID: input.attempt_id,
+        (reference?.request_id ?? input.operation_id) +
+        (input.retry ? '/retry' : ''),
+      VERIFICATION_ATTEMPT_ID: reference?.attempt_id ?? input.attempt_id,
       ...(input.bead_id ? { VERIFICATION_BEAD_ID: input.bead_id } : {}),
       ...(input.timeout_mode === 'progress'
         ? { VERIFICATION_IDLE_MS: String(input.timeout_ms) }
-        : { VERIFICATION_DEADLINE_MS: String(Date.now() + input.timeout_ms) })
+        : {}),
+      ...(Number.isFinite(deadline)
+        ? { VERIFICATION_DEADLINE_MS: String(deadline) }
+        : {})
     };
     const protocol_env = {
       ...(input.kind === 'deploy' && input.deploy_request_id && input.repo
