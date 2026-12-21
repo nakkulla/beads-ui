@@ -10,7 +10,7 @@ import {
 } from './hub-attempt.js';
 
 /** @typedef {(operation:string, payload:any)=>Promise<any>} WorkerHub */
-/** @typedef {{enter?:string, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string}} Intent */
+/** @typedef {{enter?:string, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
 
 /**
  * The hub compares these identities in microseconds under the pane lock.
@@ -172,7 +172,9 @@ export function createWorkerSession(deps) {
       return { ok: false, reason: 'record_changed' };
     }
     if (!row.active) {
-      return save();
+      return input.decision
+        ? { ok: false, reason: 'question_changed' }
+        : save();
     }
     /** @param {string|null} [reason] */
     function save(reason = null) {
@@ -212,6 +214,21 @@ export function createWorkerSession(deps) {
     if (input.close) {
       row.close_reason = input.close;
       row.pending_resume = null;
+    }
+    // Keep a verified reservation while reconciling an earlier command or
+    // waiting for a readable window. It is not an answer until observed again.
+    if (input.decision) {
+      if (
+        row.queued_decision ||
+        row.decision ||
+        row.answered ||
+        row.close_reason ||
+        (row.request && !['pause', 'enter'].includes(row.request.operation))
+      ) {
+        return { ok: false, reason: 'question_changed' };
+      }
+      row.queued_decision = input.decision;
+      save();
     }
     if (input.pause || input.close) {
       row.paused = true;
@@ -303,6 +320,15 @@ export function createWorkerSession(deps) {
       row.last_request = { ...request, outcome: result.outcome };
       row.request = null;
       if (result.outcome === 'refused') {
+        if (
+          request.operation === 'close' &&
+          request.reason === 'unsupported' &&
+          row.close_reason === 'unsupported'
+        ) {
+          row.phase = request.recovery ? 'conversation' : 'waiting';
+          row.close_reason = null;
+          row.paused = false;
+        }
         if (request.operation === 'answer') {
           row.refused_answer_ref = request.evidence_ref;
           row.decision = null;
@@ -373,9 +399,6 @@ export function createWorkerSession(deps) {
       return save();
     }
     if (row.request) {
-      if (input.decision) {
-        return { ok: false, reason: 'question_changed' };
-      }
       const request_id = row.request.request_id;
       const receipt = await hub('status', { ...subject, request_id }).catch(
         () => null
@@ -393,7 +416,12 @@ export function createWorkerSession(deps) {
         row.service_children = receipt.current.service_children || [];
         row.commands_stopped = row.children_stopped = row.edits_stopped = true;
       }
-      return consume(receipt);
+      const result = consume(receipt);
+      if (!row.queued_decision || row.request || !row.active) {
+        return row.request && input.decision
+          ? save('request_in_progress')
+          : result;
+      }
     }
     const observed = await hub('observe', subject).catch(() => null);
     const current = observed?.current;
@@ -554,17 +582,21 @@ export function createWorkerSession(deps) {
       row.decision = null;
       return save('question_changed');
     }
-    if (input.decision) {
+    if (row.queued_decision) {
+      const decision = row.queued_decision;
+      row.queued_decision = null;
       if (
         row.answered ||
         row.decision ||
         row.close_reason ||
         deps.canAnswer?.(latest(id)) === false ||
-        !originalQuestion(input.decision)
+        !originalQuestion(decision)
       ) {
+        row.refused_answer_ref = decision.evidence_ref;
         return save('question_changed');
       }
-      row.decision = input.decision;
+      row.decision = decision;
+      row.refused = null;
       save();
     }
     /**
@@ -583,8 +615,13 @@ export function createWorkerSession(deps) {
       ) {
         return save(row.refused.reason || 'refused');
       }
-      if (stopping.has(id) && !['pause', 'close'].includes(operation)) {
+      if (stopping.has(id) && !input.close && operation !== 'pause') {
         return save('pausing');
+      }
+      if (operation === 'close' && (input.pr_followup || input.recovery)) {
+        row.phase = 'closing';
+        row.close_reason = 'unsupported';
+        row.paused = true;
       }
       const request_id = randomUUID();
       row.request = { operation, request_id, ...fields };
@@ -592,6 +629,51 @@ export function createWorkerSession(deps) {
       return consume(
         await hub(operation, { ...subject, request_id }).catch(() => null)
       );
+    }
+    if (input.pr_followup || input.recovery) {
+      const recent = latest(id);
+      const leaf = recent?.leaf_limit_question;
+      const eligible = input.recovery
+        ? row.phase === 'conversation' &&
+          row.question_state === 'open' &&
+          !!question &&
+          question === expected?.question_id &&
+          !!row.fingerprint &&
+          row.fingerprint === expected.fingerprint &&
+          !!row.event_id &&
+          row.event_id === expected.event_id &&
+          recent?.status === 'running' &&
+          recent.leaf_limit_question_ready &&
+          !!leaf?.ready &&
+          leaf.session_id === row.session_id &&
+          leaf.q === input.recovery.q &&
+          leaf.launch === input.recovery.launch
+        : row.phase === 'waiting' &&
+          row.wait === 'pr' &&
+          !question &&
+          recent?.status === 'done';
+      if (
+        !eligible ||
+        !quiet ||
+        row.slot ||
+        row.paused ||
+        row.close_reason ||
+        row.decision ||
+        row.answered ||
+        row.authorized ||
+        row.cancelled ||
+        row.pending_resume ||
+        row.state !== 'idle' ||
+        recent?.withdrawn ||
+        recent?.control ||
+        recent?.hub_close_intent
+      ) {
+        return save('record_changed');
+      }
+      return perform('close', {
+        reason: 'unsupported',
+        ...(input.recovery ? { recovery: input.recovery } : {})
+      });
     }
     if (row.paused || row.close_reason) {
       if (row.phase === 'paused' && !row.close_reason) {

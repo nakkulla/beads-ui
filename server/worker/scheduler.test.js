@@ -2850,6 +2850,98 @@ function busyCpu(at = 1000) {
   onTestFinished(() => cpuStart.sample(at, null));
 }
 
+/** @param {'completed'|'refused'|'lost'} [outcome] */
+function retainedTransport(outcome = 'lost') {
+  const calls = /** @type {any[]} */ ([]);
+  const screen = /** @type {any} */ ({
+    window_id: 'original-window',
+    owner: [20, 10000000],
+    turn: 'turn',
+    cursor: 200,
+    generation: 8,
+    state: 'idle',
+    dialog: 'none',
+    question_id: null,
+    choices: []
+  });
+  const hub = async (/** @type {string} */ op, /** @type {any} */ body) => {
+    if (op === 'observe') {
+      return { ok: true, current: { ...screen } };
+    }
+    const row = readHubRecord(
+      hubAttemptDirectory(WS, body.attempt_id),
+      'control.json',
+      body.attempt_id
+    );
+    calls.push({ op, ...row.request });
+    if (op === 'close' && outcome === 'lost') {
+      throw new Error('lost ack');
+    }
+    return {
+      ok: true,
+      operation: row.request.operation,
+      request_id: body.request_id,
+      outcome:
+        op === 'status' ? 'completed' : op === 'close' ? outcome : 'completed',
+      reason: outcome === 'refused' ? 'state_changed' : null
+    };
+  };
+  const extra = {
+    workspace: WS,
+    sleep: async () => {},
+    sessionQuiescent: () => true,
+    workerDelivery: {
+      ready: async () => false,
+      state: () => 'active',
+      connect: () => {},
+      hub
+    }
+  };
+  /** @param {any} store
+   * @param {string} attempt_id
+   * @param {boolean} [pr]
+   */
+  function bind(store, attempt_id, pr = true) {
+    const attempt = store.snapshot(WS).attempts[attempt_id];
+    const pane = attempt.interactive?.pane_id || 'w1:p7';
+    const phase = pr ? 'waiting' : 'work';
+    const dir = hubAttemptDirectory(WS, attempt_id);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const session_id = attempt.session_id || 'implementation-session';
+    const agent = attempt.runner || 'claude';
+    writeHubRecord(dir, 'control.json', {
+      version: 1,
+      root_dir: WS,
+      attempt_id,
+      session_id,
+      agent,
+      bead_id: attempt.bead_id,
+      active: true,
+      phase,
+      round: 0,
+      position: pr ? 'pr' : 'implementation',
+      slot: pr ? null : attempt_id,
+      wait: pr ? 'pr' : null,
+      pane,
+      socket: 's',
+      terminal: 't',
+      ...screen
+    });
+    store.updateAttempt(WS, {
+      attempt_id,
+      patch: {
+        transport: 'hub',
+        hub_phase: 'live',
+        session_id,
+        runner: agent,
+        interactive: { ...attempt.interactive, pane_id: pane, mux: 'herdr' },
+        continuity: { phase, slot: !pr, ...(pr ? { reason: 'pr' } : {}) }
+      }
+    });
+  }
+  return { extra, bind, calls, screen };
+}
+
 describe('scheduler verify repair reservations', () => {
   const BEAD = 'UI-repair';
   const PR_URL = 'https://github.com/o/r/pull/811';
@@ -2857,7 +2949,7 @@ describe('scheduler verify repair reservations', () => {
   const BASE = 'b'.repeat(40);
   const ATTEMPT = 'repair-reserved';
 
-  /** @param {{ session_pr?: boolean, labels?: string[], session_ref?: string, home_dir?: string, launcher?:any }} [options] */
+  /** @param {{ session_pr?: boolean, labels?: string[], session_ref?: string, home_dir?: string, launcher?:any, retained?:ReturnType<typeof retainedTransport> }} [options] */
   function repairHarness(options = {}) {
     const file = path.join(tmp_state, 'repair-queue.json');
     const openStore = () => makeQueueStore({ filePathFor: () => file });
@@ -2897,6 +2989,7 @@ describe('scheduler verify repair reservations', () => {
           slots: 1,
           worktree: { checkPrHead: vi.fn(async () => null) },
           verifyRepair: { readPr, hold },
+          ...options.retained?.extra,
           interactiveLauncher: options.launcher
         })
       );
@@ -3327,6 +3420,19 @@ describe('scheduler verify repair reservations', () => {
       count: 1,
       reservation: { attempt_id: ATTEMPT, launched: true }
     });
+  });
+
+  test('waits for the retained PR window to close before launching a reserved repair', async () => {
+    const retained = retainedTransport();
+    const h = repairHarness({ retained });
+    retained.bind(h.store, 'source');
+    const env = h.newScheduler(h.store);
+
+    await env.scheduler.tick(WS);
+
+    expect(retained.calls.map((call) => call.op)).toEqual(['close', 'status']);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+    expect(h.hold).not.toHaveBeenCalled();
   });
 
   test('protects a repair prerecord during its in-process launch', async () => {
@@ -29204,6 +29310,25 @@ describe('scheduler conflict resolution (worker-phase2 §6)', () => {
     }
   );
 
+  test('ends the retained PR writer before resolving a conflict in its worktree', async () => {
+    setFreshConflictDefaults();
+    const retained = retainedTransport();
+    const env = setup({ config: {}, slots: 1, ...retained.extra });
+    seedDoneAttempt(env.store);
+    env.store.moveToPrWait(WS, {
+      bead_id: 'B1',
+      attempt_id: 'd1',
+      patch: { status: 'done' }
+    });
+    retained.bind(env.store, 'd1');
+
+    const result = await env.scheduler.resolveConflict(WS, 'B1');
+
+    expect(retained.calls.map((call) => call.op)).toEqual(['close', 'status']);
+    expect(result.ok).toBe(true);
+    expect(env.runner.spawnOrder).toEqual(['B1']);
+  });
+
   test('resumes the original session in its existing worktree', async () => {
     setFreshConflictDefaults();
     const env = setup({
@@ -31913,6 +32038,30 @@ describe('scheduler review-session dispatch (UI-d7fy §5)', () => {
       expect(env.runner.settingsFor('B1').env).not.toHaveProperty(name);
     }
   });
+
+  test.each(['lost', 'refused'])(
+    'gates review on the original retained PR window after a %s close',
+    async (mode) => {
+      const retained = retainedTransport(mode === 'lost' ? 'lost' : 'refused');
+      const env = setup({ config: {}, slots: 1, ...retained.extra });
+      seedPrWait(env.store, 'B1');
+      retained.bind(env.store, 'att-B1');
+      seedPendingReviewSession(env.store);
+
+      const result = await env.scheduler.dispatchReviewSession(WS, {
+        bead_id: 'B1',
+        attempt_id: 'review:1',
+        prompt: '리뷰',
+        resume_session_id: null
+      });
+
+      expect(retained.calls.map((call) => call.op)).toEqual(
+        mode === 'lost' ? ['close', 'status'] : ['close']
+      );
+      expect(result.ok).toBe(mode === 'lost');
+      expect(env.runner.spawnOrder).toEqual(mode === 'lost' ? ['B1'] : []);
+    }
+  );
 
   test('restores a missing worktree from the PR head branch', async () => {
     const env = setup({ config: {}, slots: 1 });
@@ -54355,6 +54504,16 @@ describe('session lane (UI-lbm5)', () => {
     }
   );
 
+  test('removes the same retained session record on synchronous withdrawal', async () => {
+    const { env, attempt_id, idle } = await continuousLane(true);
+    idle();
+
+    const result = await env.scheduler.withdraw(WS, attempt_id);
+
+    expect(result.ok).toBe(true);
+    expect(env.laneRecord('S1')).toBeUndefined();
+  });
+
   test.each(['이 대화에서 마무리', '워커가 이어감'])(
     'reserves work in the same session only once after %s',
     async (result) => {
@@ -57531,11 +57690,11 @@ describe('session lane (UI-lbm5)', () => {
 
     /**
      * @param {'claude'|'codex'} runner
-     * @param {{codex_leaf?: boolean, reminder?: boolean}} [options]
+     * @param {{codex_leaf?: boolean, reminder?: boolean, retained?:ReturnType<typeof retainedTransport>}} [options]
      */
     async function leafQuestionWindow(
       runner,
-      { codex_leaf = false, reminder = false } = {}
+      { codex_leaf = false, reminder = false, retained } = {}
     ) {
       const group = vi
         .spyOn(processController, 'processGroupAlive')
@@ -57586,7 +57745,10 @@ describe('session lane (UI-lbm5)', () => {
           slots: [slot]
         })
       };
-      const env = await automaticWindow({ config, extra });
+      const env = await automaticWindow({
+        config,
+        extra: { ...extra, ...retained?.extra }
+      });
       const session_id = 'question-thread';
       const q = 'dd666a12';
       const launch = 'leaf-question-1';
@@ -57637,6 +57799,17 @@ describe('session lane (UI-lbm5)', () => {
         attempt_id: env.attempt_id,
         patch: { session_id, log_path: file, result_unconfirmed_since: 1000 }
       });
+      if (retained) {
+        retained.bind(env.store, env.attempt_id, false);
+        Object.assign(retained.screen, {
+          question_id: 'ask',
+          choices: ['기다리기'],
+          dialog: 'ordinary',
+          question_state: 'open',
+          event_id: 'question-event',
+          fingerprint: 'fp'
+        });
+      }
       writeHubRecord(env.dir, 'turn.json', {
         attempt_id: env.attempt_id,
         session_id,
@@ -57830,6 +58003,63 @@ describe('session lane (UI-lbm5)', () => {
             /^한도 회복 재개: leaf_limit · S1 · q=dd666a12 · launch=leaf-question-1\n/
           )
         });
+      }
+    );
+
+    test.each(['lost', 'refused', 'human'])(
+      'preserves the original recovery boundary on a retained quota question (%s)',
+      async (mode) => {
+        const retained = retainedTransport(
+          mode === 'refused' ? 'refused' : 'lost'
+        );
+        const env = await leafQuestionWindow('claude', { retained });
+        env.recover();
+        if (mode === 'human') {
+          env.append({
+            type: 'user',
+            origin: { kind: 'human' },
+            message: { content: '제가 이어갈게요.' }
+          });
+        }
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await env.scheduler.reconcileInteractiveSessions(WS);
+
+        const calls = retained.calls.filter((item) => item.op !== 'enter');
+        expect(calls.map((call) => call.op)).toEqual(
+          mode === 'human'
+            ? []
+            : mode === 'refused'
+              ? ['close']
+              : ['close', 'status']
+        );
+        if (mode !== 'human') {
+          expect(calls[0]).toMatchObject({
+            reason: 'unsupported',
+            recovery: {
+              kind: 'leaf_limit_recovered',
+              q: env.q,
+              launch: env.launch
+            }
+          });
+        }
+        if (mode === 'lost') {
+          expect(calls[1].request_id).toBe(calls[0].request_id);
+          expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+          expect(
+            env.launcher.launch.mock.calls[1][0].runner_settings
+              .resume_session_id
+          ).toBe(env.session_id);
+        } else {
+          expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+          expect(
+            readHubRecord(env.dir, 'control.json', env.attempt_id)
+          ).toMatchObject({
+            active: true,
+            phase: 'conversation',
+            question_id: 'ask'
+          });
+        }
       }
     );
 
@@ -61009,64 +61239,69 @@ describe('session lane (UI-lbm5)', () => {
       }
     );
 
-    test('settles a vanished Claude hub once from its dead pane and process group', async () => {
-      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
-      const bootstrap = vi
-        .spyOn(processController, 'inspectProcess')
-        .mockReturnValue({ ok: true, alive: false });
-      const group = vi
-        .spyOn(processController, 'processGroupAlive')
-        .mockReturnValue(false);
-      try {
-        const env = laneEnv({ config: { S1: {} } });
-        seedQueue(env.store, ['S1']);
-        await env.scheduler.tick(WS);
-        const { attempt_id, interactive, session_id } = env.laneAttempt('S1');
-        const dir = hubAttemptDirectory(WS, attempt_id);
-        fs.mkdirSync(dir, { recursive: true });
-        writeHubRecord(dir, 'owner.json', {
-          attempt_id,
-          bead_id: 'S1',
-          pane_id: interactive.pane_id,
-          bootstrap_pid: 789,
-          pane_group: 789,
-          bootstrap_started_at: 1000
-        });
-        writeHubRecord(dir, 'correction.json', {
-          attempt_id,
-          at: 1000,
-          end: 123,
-          session_id
-        });
-        env.panes.rows = [];
-        const updates = vi.spyOn(env.store, 'updateAttempt');
+    test.each([false, true])(
+      'settles a vanished Claude hub once from its dead pane and process group (retained %s)',
+      async (continuous) => {
+        vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+        const bootstrap = vi
+          .spyOn(processController, 'inspectProcess')
+          .mockReturnValue({ ok: true, alive: false });
+        const group = vi
+          .spyOn(processController, 'processGroupAlive')
+          .mockReturnValue(false);
+        try {
+          const retained = continuous ? retainedTransport() : null;
+          const env = laneEnv({ config: { S1: {} }, extra: retained?.extra });
+          seedQueue(env.store, ['S1']);
+          await env.scheduler.tick(WS);
+          const { attempt_id, interactive, session_id } = env.laneAttempt('S1');
+          retained?.bind(env.store, attempt_id, false);
+          const dir = hubAttemptDirectory(WS, attempt_id);
+          fs.mkdirSync(dir, { recursive: true });
+          writeHubRecord(dir, 'owner.json', {
+            attempt_id,
+            bead_id: 'S1',
+            pane_id: interactive.pane_id,
+            bootstrap_pid: 789,
+            pane_group: 789,
+            bootstrap_started_at: 1000
+          });
+          writeHubRecord(dir, 'correction.json', {
+            attempt_id,
+            at: 1000,
+            end: 123,
+            session_id
+          });
+          env.panes.rows = [];
+          const updates = vi.spyOn(env.store, 'updateAttempt');
 
-        await env.scheduler.reconcileInteractiveSessions(WS);
-        await env.scheduler.reconcileInteractiveSessions(WS);
+          await env.scheduler.reconcileInteractiveSessions(WS);
+          await env.scheduler.reconcileInteractiveSessions(WS);
 
-        expect(readHubRecord(dir, 'exit.json', attempt_id)).toBeNull();
-        expect(readHubRecord(dir, 'gone.json', attempt_id)).toMatchObject({
-          pane_group: 789
-        });
-        expect(readHubRecord(dir, 'release.json', attempt_id)).toBeTruthy();
-        expect(env.store.snapshot(WS).attempts[attempt_id]).toMatchObject({
-          status: 'retry_wait',
-          cause: 'session_failed:session_exited',
-          hub_phase: 'closed'
-        });
-        expect(
-          updates.mock.calls.filter(
-            ([, input]) =>
-              input.attempt_id === attempt_id &&
-              input.patch.status === 'retry_wait'
-          )
-        ).toHaveLength(1);
-      } finally {
-        group.mockRestore();
-        bootstrap.mockRestore();
-        vi.unstubAllEnvs();
+          expect(readHubRecord(dir, 'exit.json', attempt_id)).toBeNull();
+          expect(readHubRecord(dir, 'gone.json', attempt_id)).toMatchObject({
+            pane_group: 789
+          });
+          expect(readHubRecord(dir, 'release.json', attempt_id)).toBeTruthy();
+          expect(env.store.snapshot(WS).attempts[attempt_id]).toMatchObject({
+            status: 'retry_wait',
+            cause: 'session_failed:session_exited',
+            hub_phase: 'closed'
+          });
+          expect(
+            updates.mock.calls.filter(
+              ([, input]) =>
+                input.attempt_id === attempt_id &&
+                input.patch.status === 'retry_wait'
+            )
+          ).toHaveLength(1);
+        } finally {
+          group.mockRestore();
+          bootstrap.mockRestore();
+          vi.unstubAllEnvs();
+        }
       }
-    });
+    );
 
     test.each([
       '진행 상황을 확인합니다',

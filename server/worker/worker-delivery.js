@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isDiscordThread } from '../../app/protocol.js';
+import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
 import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
 import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
 import { resolutionMatches, windowKey } from './repo-resolution.js';
@@ -522,7 +523,15 @@ export function createWorkerDelivery(deps) {
   let cursor = 0;
   async function update() {
     if (!state() || state() === 'prepared') {
-      await ready('codex');
+      const agents = await probeWorker(hub).catch(() => null);
+      if (
+        !contract.worker_continuity.agents.some((agent) =>
+          agents?.includes(agent)
+        )
+      ) {
+        return;
+      }
+      await transition.reconcile();
     }
     if (state() !== 'active') {
       return;
@@ -534,24 +543,20 @@ export function createWorkerDelivery(deps) {
     }
     const queue = store.snapshot(root_dir);
     const live = [
-      ...new Map(
-        Object.values(queue.attempts)
-          .filter(
-            (a) =>
-              !a.withdrawn &&
-              ([
-                'running',
-                'paused',
-                'waiting',
-                'parked',
-                'failed',
-                'needs_human'
-              ].includes(a.status || '') ||
-                queue.pr_wait.some((p) => p.bead_id === a.bead_id))
-          )
-          .map((a) => [a.bead_id, a])
-      ).values()
-    ];
+      ...latestImplementationAttempts(queue.attempts).values()
+    ].filter(
+      (a) =>
+        !a.withdrawn &&
+        ([
+          'running',
+          'paused',
+          'waiting',
+          'parked',
+          'failed',
+          'needs_human'
+        ].includes(a.status || '') ||
+          queue.pr_wait.some((p) => p.bead_id === a.bead_id))
+    );
     let changed = false;
     for (let n = 0; n < Math.min(live.length, 8); n++) {
       const attempt = live[cursor++ % live.length];
@@ -563,7 +568,12 @@ export function createWorkerDelivery(deps) {
           ? (discordDelivery(result.events) ??
             (attempt.continuity?.question ? { state: 'unknown' } : null))
           : { state: 'unknown' };
-      const current = store.snapshot(root_dir).attempts[attempt.attempt_id];
+      const current = latestImplementationAttempts(
+        store.snapshot(root_dir).attempts
+      ).get(attempt.bead_id);
+      if (current?.attempt_id !== attempt.attempt_id) {
+        continue;
+      }
       if (
         info?.state === 'unknown' &&
         current?.discord_delivery?.url &&
@@ -937,7 +947,8 @@ export function createWorkerDelivery(deps) {
         (/** @type {string} */ choice) => choice === data.text
       ).length !== 1 ||
       row.answered ||
-      row.decision
+      row.decision ||
+      row.queued_decision
     ) {
       return refused;
     }

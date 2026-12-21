@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, expect, test, vi } from 'vitest';
+import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
 import { createBdMetadata } from './bd-metadata.js';
 import { createHistoryFeed } from './history-feed.js';
 import {
@@ -282,140 +283,282 @@ test.each(['codex', 'claude', 'agy'])(
   }
 );
 
-test('applies only the reserved late Codex choice after explicit return and recovers the lost answer receipt', async () => {
-  const { current, operations, inspect, hub, store } = fixture('codex');
-  const feed = createHistoryFeed({ workspace_root: ROOT });
-  const owner = createNoticeOwner({
-    workspace_root: ROOT,
-    feed,
-    notifier: /** @type {any} */ ({})
-  });
-  const boundary = {
-    version: 1,
-    root_dir: ROOT,
-    workspace_id: 'repo-1',
-    epoch: 'one',
-    history_seq: 0,
-    hub_seq: 1,
-    relay_connected: true,
-    reconciled: true,
-    state: 'active'
-  };
-  owner.setBoundary(boundary);
-  vi.stubEnv('DISCORD_USER_ID', '48');
-  const data = {
-    root_dir: ROOT,
-    event_id: 'a'.repeat(64),
-    reply_id: '45',
-    key: 'question',
-    bead_id: BEAD,
-    attempt_id: ID,
-    action_key: 'key',
-    question_state: 'closed_unanswered',
-    window_id: current.window_id,
-    session_id: SID,
-    generation: current.generation,
-    user_id: '48',
-    message_id: '47',
-    thread_id: '46',
-    text: 'yes'
-  };
-  const event = {
-    ...data,
-    id: data.event_id,
-    discord_id: data.message_id,
-    discord: 'sent',
-    answer: 'waiting',
-    delivery_mode: 'discord_only',
-    reply: 'unknown',
-    reply_user_id: data.user_id,
-    reply_text_sha256: createHash('sha256').update(data.text).digest('hex'),
-    reply_current: true,
-    kind: 'question'
-  };
-  const journal = {
-    ...event,
-    turn: current.turn,
-    worker_fingerprint: 'fp',
-    source: { continuity: true, agent: 'codex' },
-    worker: {
+test.each(['late', 'enter', 'pause', 'observe'])(
+  'applies only the original Codex choice and recovers its receipt after %s',
+  async (mode) => {
+    const { current, operations, inspect, hub, store } = fixture('codex');
+    const feed = createHistoryFeed({ workspace_root: ROOT });
+    const owner = createNoticeOwner({
+      workspace_root: ROOT,
+      feed,
+      notifier: /** @type {any} */ ({})
+    });
+    const boundary = {
+      version: 1,
       root_dir: ROOT,
-      attempt_id: ID,
+      workspace_id: 'repo-1',
+      epoch: 'one',
+      history_seq: 0,
+      hub_seq: 1,
+      relay_connected: true,
+      reconciled: true,
+      state: 'active'
+    };
+    owner.setBoundary(boundary);
+    vi.stubEnv('DISCORD_USER_ID', '48');
+    const data = {
+      root_dir: ROOT,
+      event_id: 'a'.repeat(64),
+      reply_id: '45',
+      key: 'question',
       bead_id: BEAD,
-      action_key: data.action_key
+      attempt_id: ID,
+      action_key: 'key',
+      question_state: mode === 'late' ? 'closed_unanswered' : 'open',
+      window_id: current.window_id,
+      session_id: SID,
+      generation: current.generation,
+      user_id: '48',
+      message_id: '47',
+      thread_id: '46',
+      text: 'yes'
+    };
+    const event = {
+      ...data,
+      id: data.event_id,
+      discord_id: data.message_id,
+      discord: 'sent',
+      answer: 'waiting',
+      delivery_mode: 'discord_only',
+      reply: 'unknown',
+      reply_user_id: data.user_id,
+      reply_text_sha256: createHash('sha256').update(data.text).digest('hex'),
+      reply_current: true,
+      kind: 'question'
+    };
+    const journal = {
+      ...event,
+      turn: current.turn,
+      worker_fingerprint: 'fp',
+      source: { continuity: true, agent: 'codex' },
+      worker: {
+        root_dir: ROOT,
+        attempt_id: ID,
+        bead_id: BEAD,
+        action_key: data.action_key
+      }
+    };
+    let transient = false;
+    const statuses = /** @type {string[]} */ ([]);
+    const adapter = async (
+      /** @type {string} */ op,
+      /** @type {any} */ input
+    ) => {
+      if (op === 'delivery-status') {
+        return { ...boundary, mode: 'discord_only', ok: true, events: [event] };
+      }
+      if (op === 'get') {
+        return { ok: true, event: journal };
+      }
+      if (op === 'observe' && transient && mode === 'observe') {
+        throw new Error('temporarily unavailable');
+      }
+      const result = await hub(op, input);
+      if (op === 'status') {
+        statuses.push(input.request_id);
+        if (transient && mode === 'pause') {
+          return { ...result, outcome: 'in_progress' };
+        }
+      }
+      if (op === mode && (op === 'enter' || op === 'pause')) {
+        throw new Error('lost operation ack');
+      }
+      if (op === 'answer') {
+        throw new Error('lost');
+      }
+      return result;
+    };
+    const boot = () => {
+      const service = deliveries.createWorkerDelivery({
+        root_dir: ROOT,
+        owner,
+        store,
+        feed,
+        hub: adapter
+      });
+      const worker = sessions.createWorkerSession({
+        root_dir: ROOT,
+        store,
+        hub: adapter,
+        quiescent: () => true,
+        authorize: async () => true
+      });
+      service.connect(worker.observe);
+      return { service, worker };
+    };
+    Object.assign(current, {
+      question_id: data.key,
+      event_id: data.event_id,
+      choices: ['yes', 'no'],
+      fingerprint: 'fp',
+      dialog: 'ordinary',
+      question_state: 'open'
+    });
+    const { service, worker } = boot();
+    await worker.observe(ID);
+    if (mode !== 'late') {
+      if (mode === 'pause') {
+        await worker.observe(ID, { pause: true });
+      }
+      const previous = inspect().request?.request_id;
+      transient = true;
+      const initial = await service.reply(data);
+      expect(initial?.accepted).not.toBe(false);
+      if (previous) {
+        expect(statuses).toContain(previous);
+      }
+      transient = false;
+      const restored = boot();
+      await restored.worker.observe(ID);
+      if (mode === 'pause') {
+        expect(operations).not.toContain('answer');
+        await restored.worker.observe(ID, { resume: true });
+      }
+      await restored.worker.observe(ID);
+      await restored.worker.observe(ID);
+
+      expect((await restored.service.reply(data))?.accepted).toBe(true);
+      expect(restored.service.replyStatus(data)?.accepted).toBe(true);
+      expect(inspect().last_request.choice).toBe('yes');
+      expect(operations.filter((op) => op === 'answer')).toHaveLength(1);
+      return;
     }
-  };
-  const adapter = async (
-    /** @type {string} */ op,
-    /** @type {any} */ input
-  ) => {
-    if (op === 'delivery-status') {
-      return { ...boundary, mode: 'discord_only', ok: true, events: [event] };
-    }
-    if (op === 'get') {
-      return { ok: true, event: journal };
-    }
-    const result = await hub(op, input);
-    if (op === 'answer') {
-      throw new Error('lost');
-    }
-    return result;
-  };
-  const boot = () => {
+    await worker.observe(ID, { pause: true });
+    Object.assign(current, {
+      dialog: 'none',
+      question_state: data.question_state,
+      cursor: 123
+    });
+
+    expect((await service.reply({ ...data, text: 'no' }))?.accepted).toBe(
+      false
+    );
+    expect((await service.reply(data))?.accepted).toBe(true);
+    expect(inspect().decision.choice).toBe('yes');
+    expect(operations).toEqual(['enter', 'pause']);
+    const restored = boot();
+    await restored.worker.observe(ID, { resume: true });
+    const request = inspect().request;
+    await boot().worker.observe(ID);
+    await boot().worker.observe(ID);
+
+    expect(request).toMatchObject({
+      operation: 'answer',
+      choice: 'yes',
+      source: 'user',
+      evidence_ref: data.event_id + ':' + data.reply_id
+    });
+    expect(operations).toEqual(['enter', 'pause', 'answer']);
+    expect(inspect().last_request.request_id).toBe(request.request_id);
+    expect(boot().service.replyStatus(data)?.accepted).toBe(true);
+  }
+);
+
+test.each(['active', 'prepared'])(
+  'refreshes the latest PR implementation with only Claude ready (%s)',
+  async (state) => {
+    const { store } = fixture('claude');
+    store.moveToPrWait(ROOT, {
+      bead_id: BEAD,
+      attempt_id: ID,
+      patch: { status: 'done', started_at: 100 }
+    });
+    store.appendAttempt(ROOT, {
+      expected_revision: store.snapshot(ROOT).revision,
+      attempt: {
+        attempt_id: 'old',
+        bead_id: BEAD,
+        status: 'failed',
+        started_at: 20
+      }
+    });
+    store.upsertReviewSessionAttempt(ROOT, {
+      attempt_id: 'review',
+      patch: {
+        bead_id: BEAD,
+        kind: 'review_session',
+        status: 'running',
+        started_at: 200,
+        authority_id: 'authority-1',
+        head_sha: 'a'.repeat(40)
+      }
+    });
+    const feed = createHistoryFeed({ workspace_root: ROOT });
+    const owner = createNoticeOwner({
+      workspace_root: ROOT,
+      feed,
+      notifier: /** @type {any} */ ({})
+    });
+    const boundary = {
+      version: 1,
+      root_dir: ROOT,
+      workspace_id: 'repo-1',
+      epoch: 'one',
+      history_seq: 0,
+      hub_seq: 1,
+      relay_connected: true,
+      reconciled: true,
+      state
+    };
+    owner.setBoundary(boundary);
+    const url = 'https://discord.com/channels/123/456';
     const service = deliveries.createWorkerDelivery({
       root_dir: ROOT,
-      owner,
       store,
       feed,
-      hub: adapter
+      owner,
+      hub: async (op) => {
+        if (op === 'capabilities') {
+          return {
+            ok: true,
+            protocol: 1,
+            delivery: { version: 1 },
+            worker_continuity: contract.worker_continuity
+          };
+        }
+        if (op === 'probe') {
+          return { ok: true, version: 1, ready: true, agents: ['claude'] };
+        }
+        return {
+          ok: true,
+          ...boundary,
+          mode: 'discord_only',
+          cursor: 2,
+          events: [
+            {
+              delivery_mode: 'discord_only',
+              thread_state: 'linked',
+              url,
+              discord: 'failed',
+              undelivered: true
+            }
+          ]
+        };
+      }
     });
-    const worker = sessions.createWorkerSession({
-      root_dir: ROOT,
-      store,
-      hub: adapter,
-      quiescent: () => true,
-      authorize: async () => true
+
+    await service.refresh();
+
+    expect(service.state()).toBe('active');
+    const queue = store.snapshot(ROOT);
+    expect(queue.attempts[ID].discord_delivery).toEqual({
+      state: 'failed',
+      url
     });
-    service.connect(worker.observe);
-    return { service, worker };
-  };
-  Object.assign(current, {
-    question_id: data.key,
-    event_id: data.event_id,
-    choices: ['yes', 'no'],
-    fingerprint: 'fp',
-    dialog: 'ordinary',
-    question_state: 'open'
-  });
-  const { service, worker } = boot();
-  await worker.observe(ID);
-  await worker.observe(ID, { pause: true });
-  Object.assign(current, {
-    dialog: 'none',
-    question_state: data.question_state,
-    cursor: 123
-  });
-
-  expect((await service.reply({ ...data, text: 'no' }))?.accepted).toBe(false);
-  expect((await service.reply(data))?.accepted).toBe(true);
-  expect(inspect().decision.choice).toBe('yes');
-  expect(operations).toEqual(['enter', 'pause']);
-  const restored = boot();
-  await restored.worker.observe(ID, { resume: true });
-  const request = inspect().request;
-  await boot().worker.observe(ID);
-  await boot().worker.observe(ID);
-
-  expect(request).toMatchObject({
-    operation: 'answer',
-    choice: 'yes',
-    source: 'user',
-    evidence_ref: data.event_id + ':' + data.reply_id
-  });
-  expect(operations).toEqual(['enter', 'pause', 'answer']);
-  expect(inspect().last_request.request_id).toBe(request.request_id);
-  expect(boot().service.replyStatus(data)?.accepted).toBe(true);
-});
+    expect(queue.attempts.old.discord_delivery).toBeUndefined();
+    expect(queue.attempts.review.discord_delivery).toBeUndefined();
+  }
+);
 
 test('checks the owner again before applying the continuation', async () => {
   const { restore, authorize, operations, inspect } = fixture('claude');
