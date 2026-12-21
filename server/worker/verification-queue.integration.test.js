@@ -438,6 +438,10 @@ test.skipIf(!fs.existsSync(PROVIDER))(
       );
     expect(await inspect()).toMatchObject([{ phase: 'running' }]);
     expect(await inspect()).toMatchObject([{ phase: 'running' }]);
+    const { checksForDisplay } = await import('./verification-display.js');
+    const check = checksForDisplay(repo, Date.now())?.get('UI-1');
+    expect(check).toMatchObject({ phase: 'running', handed_off: true });
+    expect(JSON.stringify(check)).not.toContain(request.request_id);
 
     attempt.status = 'paused';
     expect(hasVerificationOffer(attempted)).toBe(true);

@@ -2090,6 +2090,48 @@ input.inline-edit:focus {
   font-size: var(--fs-small);
   column-gap: var(--sp-12);
 }
+.verification-panel {
+  flex: 1 0 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.verification-panel summary {
+  cursor: pointer;
+  color: var(--text-title);
+}
+.verification-list {
+  max-height: 30vh;
+  overflow: auto;
+}
+.verification-run {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-4) var(--sp-8);
+  border-inline-start: var(--sp-4) solid var(--accent-warn);
+  padding: var(--sp-4) var(--sp-8);
+  margin-block: var(--sp-4);
+  background: var(--bg-panel);
+}
+.verification-run[data-state='running'] {
+  border-color: var(--accent);
+}
+.verification-run:nth-child(3n + 2) .resource-track i {
+  background: var(--stage-impl-on);
+}
+.verification-run:nth-child(3n) .resource-track i {
+  background: var(--stage-spec-on);
+}
+.verification-run .resource-track {
+  flex: 1 1 6em;
+  max-width: 12em;
+}
+.verification-run .op-btn {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+}
 .resource-machine {
   display: flex;
   flex-wrap: wrap;

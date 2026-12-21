@@ -532,12 +532,17 @@ export async function inspectHandoffs(
           phase: 'push',
           at_ms: resumed.at_ms
         });
-        publishCheck(workspace, bead_id, {
-          phase: 'push',
-          kind: 'test',
-          since_ms: resumed.at_ms,
-          at_ms: Date.now()
-        });
+        publishCheck(
+          workspace,
+          bead_id,
+          {
+            phase: 'push',
+            kind: 'test',
+            since_ms: resumed.at_ms,
+            at_ms: Date.now()
+          },
+          { attempt_id: id }
+        );
         continue;
       }
       const done = privateRecord(file + '.done');
@@ -582,10 +587,12 @@ export async function inspectHandoffs(
         link.ticket === status.ticket
           ? privateRecord(link.source)
           : null;
-      const executing =
+      const execution =
         source && digest(source.request) === link.execution
-          ? await host.call('status', source.request)
-          : status;
+          ? source.request
+          : request;
+      const executing =
+        execution === request ? status : await host.call('status', execution);
       const reused =
         source &&
         source.pid !== wrapper.pid &&
@@ -629,18 +636,29 @@ export async function inspectHandoffs(
         }
       }
       rows.push({ attempt_id: id, bead_id, file, phase, at_ms });
-      publishCheck(workspace, bead_id, {
-        kind: 'test',
-        phase,
-        since_ms: at_ms,
-        at_ms: Date.now(),
-        granted: executing.granted,
-        reused: reused
-          ? true
-          : executing.attempts > 0 && !source
-            ? false
-            : undefined
-      });
+      publishCheck(
+        workspace,
+        bead_id,
+        {
+          kind: 'test',
+          phase,
+          since_ms: at_ms,
+          at_ms: Date.now(),
+          granted: executing.granted,
+          ahead: executing.ahead,
+          reused: reused
+            ? true
+            : executing.attempts > 0 && !source
+              ? false
+              : undefined
+        },
+        {
+          attempt_id: id,
+          run_id: digest(execution.request_id) + '/test',
+          source_attempt: execution.attempt_id,
+          source_bead: execution.bead_id
+        }
+      );
     } catch {
       warn('verification handoff unavailable');
     }

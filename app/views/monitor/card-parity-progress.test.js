@@ -21,6 +21,63 @@ import {
   workerTransport
 } from './card-parity-fixture.js';
 
+test('links the observed return to the same card and result in both tabs', async () => {
+  const { worker, monitor, queueStore, pipelineStore } = await drawBothTabs();
+  const resources = {
+    at_ms: NOW,
+    cores: 8,
+    bytes: 2 ** 30,
+    mode: 'auto',
+    idle_pct: null,
+    granted: 0,
+    target: 6,
+    issues: { cpu: null, rss: null },
+    shared: { cpu: null, rss: null },
+    verification_runs: [],
+    rows: {
+      'R-1': {
+        cpu: null,
+        rss: null,
+        valid: false,
+        history: [],
+        queue_check: {
+          kind: 'test',
+          phase: 'return',
+          at_ms: NOW,
+          since_ms: NOW - 3000,
+          reused: true,
+          handed_off: true
+        }
+      }
+    }
+  };
+
+  const queue = queueStore.get();
+  if (!queue) {
+    throw new Error('missing worker queue');
+  }
+  const snapshot = { ...queue, resources };
+  queueStore.set(snapshot);
+  pipelineStore.set(
+    [{ ...pipelineStore.get()?.[0], resources }],
+    pipelineStore.getWorkspacesState()
+  );
+
+  for (const view of [worker, monitor]) {
+    const panel = view.querySelector('details.verification-panel');
+    const card = cardsByBead(view).get('R-1');
+    expect(panel?.textContent).toMatch(
+      /구현 복귀 대기.*동일 입력 결과 재사용/s
+    );
+    expect(card?.querySelector('.resource-progress')?.textContent).toMatch(
+      /구현 복귀 대기.*동일 입력 결과 재사용/s
+    );
+    panel?.querySelector('summary')?.click();
+    panel?.querySelector('button')?.click();
+    expect(document.activeElement).toBe(card);
+  }
+});
+
 test('async feedback projects the same installation stage beside the waiting row in both tabs', async () => {
   const launch_feedback = {
     'Q-1': { feedback_id: 'one', operation: 'start', stage: 'install' }

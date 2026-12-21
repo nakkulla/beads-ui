@@ -904,6 +904,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   automatic deployment or pending manual receipt carries the same timing fields
   in `wait` with `reason: "resource_wait"`. A queue turn, verification slot and
   exit 75 remain distinct. None of these displays authorizes a launch or retry.
+  Optional `verification_runs` lists fresh host executions once per machine
+  sample, including unlinked runs. Each entry carries only workspace, sample
+  time and the public verification fields. Optional `limits` contains validated
+  workspace limits. Counts and usage come from this single list, never from the
+  number of observers. Missing measurements differ from zero. Workspace-local
+  issue rows may reference this array through `run_indexes` and a handed-off
+  `queue_check.run_index`. References apply only to the same `at_ms` sample.
+  `queue_check.handed_off` marks a released implementation slot. Turn waits,
+  result reuse and returns can appear without an active run. Unmatched IDs,
+  request keys, private bindings and process identities stay off the wire.
   Optional `history_summary` is the host-wide rolling seven-day aggregation by
   UTC finish date. It includes warning counts, results, missing pressure, waits,
   reuse misses and the sum of repeated execution durations. When `idle` is true

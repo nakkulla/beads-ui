@@ -3,14 +3,24 @@
 /** @type {Map<string,Map<string,QueueCheck>>} */
 const samples = new Map();
 
+/** @typedef {{attempt_id:string, run_id?:string, source_attempt?:string, source_bead?:string}} Binding */
+/** @type {WeakMap<QueueCheck,Binding>} */
+const bindings = new WeakMap();
+
+/** @param {QueueCheck} sample */
+export function checkBinding(sample) {
+  return bindings.get(sample);
+}
+
 /**
  * Only these fields are displayable. No scheduler or merge gate reads them.
  *
  * @param {string} root
  * @param {string} bead
  * @param {QueueCheck|null} sample
+ * @param {Binding} [handoff]
  */
-export function publishCheck(root, bead, sample) {
+export function publishCheck(root, bead, sample, handoff) {
   const rows = samples.get(root) || new Map();
   if (!sample) {
     rows.delete(bead);
@@ -30,7 +40,8 @@ export function publishCheck(root, bead, sample) {
   ) {
     return;
   }
-  rows.set(bead, {
+  /** @type {QueueCheck} */
+  const display = {
     kind,
     phase,
     since_ms,
@@ -45,7 +56,12 @@ export function publishCheck(root, bead, sample) {
       : {}),
     ...(typeof reused === 'boolean' ? { reused } : {}),
     ...(typeof base_changed === 'boolean' ? { base_changed } : {})
-  });
+  };
+  if (handoff) {
+    display.handed_off = true;
+    bindings.set(display, handoff);
+  }
+  rows.set(bead, display);
   samples.set(root, rows);
 }
 

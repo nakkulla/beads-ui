@@ -1,6 +1,7 @@
 import { render } from 'lit-html';
 import { expect, test } from 'vitest';
 import {
+  applyResource,
   createResourceView,
   refreshResourceTime,
   resourceProgress,
@@ -26,6 +27,182 @@ function device() {
     rows: {}
   };
 }
+
+test('reveals only the matching repository card until focus leaves it', () => {
+  const mount = document.createElement('div');
+  document.body.append(mount);
+  try {
+    const header = document.createElement('div');
+    mount.innerHTML =
+      '<div data-root-dir="/other"><div class="worker-card" data-bead-id="UI-a"></div></div><div data-root-dir="/repo"><div class="worker-card" data-bead-id="UI-a"><button data-usage="running">상세</button></div></div>';
+    mount.prepend(header);
+    const view = createResourceView(mount);
+    const value = device();
+    value.rows['UI-a'] = {
+      valid: false,
+      cpu: null,
+      rss: null,
+      history: [],
+      queue_check: {
+        phase: 'turn',
+        kind: 'test',
+        since_ms: 1000,
+        at_ms: 5000,
+        ahead: 0
+      }
+    };
+    render(
+      view.workspaceHeader([{ root_dir: '/repo', resources: value }]),
+      header
+    );
+    const card = mount.querySelector('[data-root-dir="/repo"] .worker-card');
+    const filter = /** @type {HTMLButtonElement} */ (
+      header.querySelector('[data-resource-filter="waiting"]')
+    );
+
+    filter.click();
+    header.querySelector('summary')?.click();
+    header
+      .querySelector('details button')
+      ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+    expect(document.activeElement === card).toBe(true);
+    expect(header.textContent).toContain('앞선 요청 0건');
+    card?.querySelector('button')?.focus();
+    expect(card?.hasAttribute('hidden')).toBe(false);
+    filter.focus();
+    expect(card?.hasAttribute('hidden')).toBe(true);
+    expect(filter.getAttribute('aria-pressed')).toBe('true');
+  } finally {
+    mount.remove();
+  }
+});
+
+test('shows each concurrent verification once on the issue card', () => {
+  const mount = document.createElement('div');
+  const value = device();
+  const run = /** @type {const} */ ({
+    kind: 'build',
+    state: 'running',
+    at_ms: 5000,
+    since_ms: 1000,
+    workspace: 'beads-ui',
+    granted: 1,
+    requested: 1,
+    next_check_ms: null,
+    reason: null
+  });
+  value.verification_runs = [
+    run,
+    { ...run, kind: 'test', state: 'waiting', granted: 0, reason: 'capacity' }
+  ];
+  value.rows['UI-a'] = {
+    valid: false,
+    cpu: null,
+    rss: null,
+    history: [],
+    run_indexes: [0, 1, 0]
+  };
+  const item = /** @type {import('./lane-model.js').LaneItem} */ ({
+    id: 'UI-a',
+    lane: 'running'
+  });
+
+  applyResource(item, value);
+  render(resourceProgress(item.resource), mount);
+  refreshResourceTime(mount, 6000);
+
+  expect(mount.textContent?.match(/빌드/g)).toHaveLength(1);
+  expect(mount.textContent).toMatch(
+    /테스트.*검증 자리 대기 5초.*기기 검증 자리 부족/s
+  );
+});
+
+test('counts a shared execution once and keeps its observers and other waits across refreshes', () => {
+  const mount = document.createElement('div');
+  const view = createResourceView(mount);
+  const value = device();
+  const run = /** @type {const} */ ({
+    workspace: 'beads-ui',
+    kind: 'test',
+    state: 'running',
+    at_ms: 5000,
+    since_ms: 1000,
+    next_check_ms: null,
+    granted: 2,
+    requested: 6,
+    reason: null
+  });
+  value.verification_runs = [
+    run,
+    {
+      ...run,
+      workspace: 'dotfiles',
+      state: 'waiting',
+      granted: 0,
+      reason: 'repo_limit'
+    }
+  ];
+  value.granted = 2;
+  value.limits = { 'beads-ui': 6, dotfiles: 4 };
+  for (const id of ['UI-a', 'UI-b']) {
+    value.rows[id] = {
+      valid: false,
+      cpu: null,
+      rss: null,
+      history: [],
+      queue_check: {
+        phase: 'running',
+        kind: 'test',
+        since_ms: 1000,
+        at_ms: 5000,
+        handed_off: true,
+        run_index: 0
+      }
+    };
+  }
+  const other = device();
+  other.rows['dot-c'] = {
+    valid: false,
+    cpu: null,
+    rss: null,
+    history: [],
+    run_indexes: [1]
+  };
+  const draw = () =>
+    render(
+      view.workspaceHeader([
+        { root_dir: '/beads-ui', resources: value },
+        { root_dir: '/dotfiles', resources: other }
+      ]),
+      mount
+    );
+
+  draw();
+  const panel = mount.querySelector('details.verification-panel');
+  expect(panel).toBeInstanceOf(HTMLDetailsElement);
+  if (!(panel instanceof HTMLDetailsElement)) {
+    return;
+  }
+  panel.open = true;
+  draw();
+  refreshResourceTime(mount, 6000);
+
+  expect(panel.open && mount.contains(panel)).toBe(true);
+  expect(panel.querySelectorAll('.verification-run')).toHaveLength(2);
+  expect(panel.textContent).toMatch(/실행 1건.*대기 1건/s);
+  expect(panel.textContent).toMatch(/beads-ui 2 \/\s*6/);
+  expect(panel.textContent).toMatch(/dotfiles 0 \/\s*4/);
+  expect(panel.textContent).toMatch(/2개 배정.*6개 요청/s);
+  expect(panel.textContent).toContain('구현 자리 반환');
+  expect(panel.textContent).toContain('저장소 검증 한도');
+  expect(panel.textContent).toContain('5초');
+  expect(
+    Array.from(panel.querySelectorAll('button'), (button) =>
+      button.textContent?.trim()
+    )
+  ).toEqual(['UI-a', 'UI-b', 'dot-c']);
+});
 
 test('직접 전환한 자동 정책의 사유를 직접 전환으로 표시한다', () => {
   const mount = document.createElement('div');

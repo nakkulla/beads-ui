@@ -2768,10 +2768,7 @@ export function createMonitorView(mount_element, options) {
   function layout(panels, jumps) {
     return html`<div class="mon2-deck"></div>
       ${operationsBoard()}
-      ${resources.header(
-        pipelineStore?.get()?.find((entry) => entry.resources)?.resources
-      )}
-      ${jumps}
+      ${resources.workspaceHeader(pipelineStore?.get() || [])} ${jumps}
       <div class="worker-lanes-host">${panels}</div>
       ${providerResumeDialogTemplate(
         provider_resume?.draft || null,

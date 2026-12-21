@@ -508,6 +508,77 @@ test('keeps queue reads independent of overlapping or failed samples and skips i
   expect(readProcesses).toHaveBeenCalledTimes(3);
 });
 
+test('distinguishes unavailable run records from a verified idle queue', async () => {
+  const { dir, tick } = fixture();
+  const rows = [ps(101, 1, 1)];
+  const empty = await tick(rows);
+  fs.chmodSync(path.join(dir, 'runs'), 0o755);
+
+  const missing = await tick(rows);
+
+  expect(empty?.verification_runs).toEqual([]);
+  expect(empty?.granted).toBe(0);
+  expect(missing?.verification_runs).toBeUndefined();
+  expect(missing?.granted).toBeNull();
+});
+
+test('projects live runs once across repositories and links only the verified attempt', async () => {
+  const { dir, tick, attempts, sampler, root } = fixture();
+  const rows = [
+    { workspace: 'beads-ui', run_id: 'private-run', granted: 2, pgid: 102 },
+    { workspace: 'dotfiles', run_id: 'foreign', granted: null },
+    { workspace: 'beads-ui', run_id: 'old', at_ms: START - 10000 },
+    {
+      workspace: 'beads-ui',
+      run_id: 'other',
+      attempt_id: 'wrong',
+      granted: 0,
+      state: 'waiting',
+      reason: 'repo_limit'
+    }
+  ];
+  for (const row of rows) {
+    const key = createHash('sha256')
+      .update(row.workspace + '\n' + row.run_id)
+      .digest('hex');
+    fs.writeFileSync(
+      path.join(dir, 'runs', key + '.json'),
+      JSON.stringify({
+        version: 1,
+        at_ms: START,
+        since_ms: START,
+        kind: 'test',
+        bead_id: 'UI-a',
+        attempt_id: 'first',
+        requested: 6,
+        granted: 1,
+        state: 'running',
+        reason: null,
+        next_check_ms: null,
+        ...row
+      }),
+      { mode: 0o600 }
+    );
+  }
+
+  const device = await tick([ps(101, 1, 1), ps(102, 101, 0)]);
+  attempts.first.status = 'done';
+
+  expect(device?.verification_runs).toHaveLength(3);
+  expect(device?.granted).toBeNull();
+  expect(device?.rows['UI-a'].verification).toMatchObject({
+    requested: 6,
+    granted: 2
+  });
+  expect(device?.rows['UI-a'].run_indexes).toEqual([
+    device?.verification_runs?.findIndex((run) => run.granted === 2)
+  ]);
+  expect(sampler.get(root)?.rows['UI-a']).toBeUndefined();
+  expect(JSON.stringify(device)).not.toMatch(
+    /private-run|foreign|wrong|pgid|attempt_id/
+  );
+});
+
 test('binds a private waiting record to a live matching launch and writes numeric pressure only', async () => {
   const { dir, root, repo_operations, tick, sampler } = fixture();
   repo_operations.verify = {

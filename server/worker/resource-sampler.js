@@ -1,13 +1,13 @@
 /**
  * Measurements and private host diagnostics only. No queue writes or bd reads.
  *
- * @import { WorkerResources, MachineResources, IssueResource, ResourceUsage, VerificationResource } from '../../types/worker-resources.js'
+ * @import { WorkerResources, MachineResources, IssueResource, ResourceUsage } from '../../types/worker-resources.js'
  * @import { Run, PressurePoint } from './verification-records.js'
  * @typedef {{start:number,cpu:number,children:number}} Counters
  * @typedef {{pid:number,ppid:number,pgid:number,started_at:number,cpu:number,rss:number,dolt:boolean,counters?:Counters|null}} Sample
  * @typedef {{pid:number,pgid:number,started_at:number}} Identity
  * @typedef {{attempts:Record<string,any>,repo_operations:Record<string,any>,manual_deploy_requests?:{resource_wait?:import('../../types/worker-resources.js').ResourceWait, execution_id:string|null, failure?:string}[]}} Source
- * @typedef {{root:string,bead_id:string,ids:string[],verification?:VerificationResource}} Subject
+ * @typedef {{root:string,bead_id:string,ids:string[],run_indexes:number[]}} Subject
  * @typedef {{sample:Sample,owner:string|null}} OwnedSample
  * @typedef {{at_ms:number,records:Map<number,OwnedSample>}} Frame
  */
@@ -22,10 +22,10 @@ import { commandCpu } from './command-cpu.js';
 import { cpuStart } from './cpu-start.js';
 import { hubAttemptDirectory } from './hub-attempt.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
-import { checksForDisplay } from './verification-display.js';
+import { checkBinding, checksForDisplay } from './verification-display.js';
 import {
   archivePressure,
-  pressureWait,
+  displayRun,
   readHistorySummary,
   readVerificationRecords,
   writePressure
@@ -220,6 +220,7 @@ async function ownership(sources, table, runs) {
     const subject = subjects.get(key) || {
       root,
       bead_id,
+      run_indexes: /** @type {number[]} */ ([]),
       ids: /** @type {string[]} */ ([])
     };
     subject.ids.push(id);
@@ -328,35 +329,10 @@ async function ownership(sources, table, runs) {
                 groupBelongsTo(table, run.pgid, script?.pid || leader.pid))
           );
           const run = confirmed.length === 1 ? confirmed[0] : null;
-          if (run) {
-            const subject = subjects.get(owner_keys.get(owner) || '');
-            if (subject) {
-              const {
-                state,
-                reason,
-                since_ms,
-                next_check_ms,
-                kind,
-                granted,
-                requested
-              } = run;
-              const pressure =
-                state === 'waiting' &&
-                reason === 'capacity' &&
-                granted === 0 &&
-                run.wait_kind === 'resource_wait' &&
-                run.wait_started_ms === since_ms &&
-                pressureWait(run);
-              subject.verification = {
-                state,
-                reason,
-                since_ms,
-                next_check_ms,
-                kind,
-                granted,
-                requested,
-                ...(pressure ? { wait_kind: 'resource_wait', ...pressure } : {})
-              };
+          const subject = subjects.get(owner_keys.get(owner) || '');
+          if (subject) {
+            for (const match of confirmed) {
+              subject.run_indexes.push(runs.indexOf(match));
             }
           }
           // A waiting verification has no work of its own yet. The wrapper is
@@ -367,6 +343,39 @@ async function ownership(sources, table, runs) {
     }
   }
   await Promise.all(lookups);
+  for (const owner of new Set(roots.values())) {
+    const key = owner && owner_keys.get(owner);
+    const subject = key && subjects.get(key);
+    if (!subject) {
+      continue;
+    }
+    const { root, bead_id, run_indexes } = subject;
+    for (const [index, run] of runs.entries()) {
+      const attempt =
+        run.attempt_id && sources.get(root)?.attempts[run.attempt_id];
+      if (
+        !attempt ||
+        attempt.status !== 'running' ||
+        attempt.bead_id !== bead_id ||
+        owner !== JSON.stringify([key, run.attempt_id]) ||
+        run.workspace !== path.basename(root) ||
+        run.bead_id !== bead_id
+      ) {
+        continue;
+      }
+      const leader = run.pgid && table.get(run.pgid);
+      if (
+        run.state === 'waiting' ||
+        (leader &&
+          leader.pgid === run.pgid &&
+          leader.started_at >= run.since_ms - 1000 &&
+          leader.started_at <= run.at_ms &&
+          ancestor(leader, table, roots) === owner)
+      ) {
+        run_indexes.push(index);
+      }
+    }
+  }
   // A standalone verification has no Worker owner. Only a newly started
   // matching group leader may contribute to the machine's shared estimate.
   for (const run of runs) {
@@ -722,7 +731,10 @@ export function createResourceSampler(options) {
     busy = true;
     last = start;
     try {
-      const { base, policy, runs } = await readVerificationRecords(home, start);
+      const { base, policy, runs, available } = await readVerificationRecords(
+        home,
+        start
+      );
       if (base) {
         void refreshHistory(base);
       }
@@ -879,8 +891,10 @@ export function createResourceSampler(options) {
       const next = new Map();
       /** @type {typeof generations} */
       const ids = new Map();
+      const verification_runs = runs.map(displayRun);
       for (const [key, subject] of subjects) {
-        const { root, bead_id, verification } = subject;
+        const { root, bead_id } = subject;
+        const run_indexes = [...new Set(subject.run_indexes)];
         const rows = next.get(root) || Object.create(null);
         const generation = JSON.stringify(subject.ids.sort());
         ids.set(key, generation);
@@ -897,19 +911,45 @@ export function createResourceSampler(options) {
           ...usage,
           valid: usage.rss !== null || usage.cpu !== null,
           history: history.slice(-13),
-          ...(verification ? { verification } : {})
+          ...(run_indexes.length ? { run_indexes } : {}),
+          ...(run_indexes.length === 1
+            ? { verification: verification_runs[run_indexes[0]] }
+            : {})
         };
         next.set(root, rows);
       }
-      for (const root of sources.keys()) {
+      for (const [root, source] of sources) {
         for (const [id, queue_check] of checksForDisplay(root, at_ms) || []) {
+          const binding = checkBinding(queue_check);
+          const attempt = binding && source.attempts[binding.attempt_id];
+          if (
+            binding &&
+            (attempt?.status !== 'running' ||
+              attempt.attempt_id !== binding.attempt_id ||
+              attempt.bead_id !== id)
+          ) {
+            continue;
+          }
+          const index = binding?.run_id
+            ? runs.findIndex(
+                (run) =>
+                  run.workspace === path.basename(root) &&
+                  run.run_id === binding.run_id &&
+                  run.attempt_id === binding.source_attempt &&
+                  run.bead_id === binding.source_bead &&
+                  run.kind === queue_check.kind &&
+                  run.state === queue_check.phase
+              )
+            : -1;
           const rows = next.get(root) || Object.create(null);
           if (!rows[id]) {
             ids.set(JSON.stringify([root, id]), JSON.stringify([]));
           }
           rows[id] = {
             ...(rows[id] || { ...emptyUsage(), valid: false, history: [] }),
-            queue_check
+            queue_check:
+              index < 0 ? queue_check : { ...queue_check, run_index: index },
+            ...(index >= 0 ? { verification: verification_runs[index] } : {})
           };
           next.set(root, rows);
         }
@@ -919,7 +959,7 @@ export function createResourceSampler(options) {
       generations = ids;
       const running = runs.filter((run) => run.state === 'running');
       const granted =
-        base && !running.some((run) => run.granted === null)
+        available && !running.some((run) => run.granted === null)
           ? running.reduce((sum, run) => sum + (run.granted || 0), 0)
           : null;
       machine = {
@@ -932,6 +972,7 @@ export function createResourceSampler(options) {
         issues,
         shared,
         granted,
+        ...(available ? { verification_runs } : {}),
         ...policy
       };
       if (base && options.write_pressure !== false) {

@@ -3350,7 +3350,7 @@ export function createWorkerView(mount_element, options = {}) {
     syncFinishTimer(m);
     refreshOverlapFacts(m);
     render(
-      html`${topTemplate(m)}${resources.header(last_workspaces[0]?.resources)}`,
+      html`${topTemplate(m)}${resources.workspaceHeader(last_workspaces)}`,
       top_el
     );
     render(lanesTemplate(m), lanes_el);

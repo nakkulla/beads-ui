@@ -1,5 +1,7 @@
 /**
- * @import { CardResource, WorkerResources, ResourceWait, HistorySummary } from '../../../types/worker-resources.js'
+ * @import { CardResource, WorkerResources, ResourceWait, HistorySummary, QueueCheck, VerificationResource } from '../../../types/worker-resources.js'
+ * @typedef {{root_dir?:string,resources?:WorkerResources}} Workspace
+ * @typedef {{root:string,id:string,check?:QueueCheck}} Observer
  * @import { LaneItem } from './lane-model.js'
  */
 import { html, svg } from 'lit-html';
@@ -165,14 +167,24 @@ export function applyResource(item, device) {
     device && Object.hasOwn(device.rows, item.id)
       ? device.rows[item.id]
       : undefined;
-  const verification = observed?.verification;
+  const check = observed?.queue_check;
+  const indexes = new Set(observed?.run_indexes);
+  if (check?.run_index != null) {
+    indexes.delete(check.run_index);
+  }
+  const runs = [...indexes].flatMap(
+    (index) => device?.verification_runs?.[index] || []
+  );
+  const verification =
+    check?.run_index != null
+      ? observed?.verification
+      : (runs.shift() ?? observed?.verification);
   const reason = representativeWaitReason(item.wait_reasons || []);
   const pressure =
     deploy_pressure?.wait_reason ??
     (verification?.wait_kind === 'resource_wait'
       ? verification.wait_reason
       : undefined);
-  const check = observed?.queue_check;
   const wait = pressure
     ? '부하 대기 · ' + (REASONS.get(pressure) || '부하 미확인')
     : check && ['turn', 'waiting', 'return'].includes(check.phase)
@@ -193,6 +205,8 @@ export function applyResource(item, device) {
     history_summary: device?.history_summary,
     deploy_pressure,
     ...(observed || { valid: false, cpu: null, rss: null, history: [] }),
+    verification,
+    other_runs: runs,
     wait
   };
 }
@@ -325,33 +339,27 @@ export function resourceProgress(resource) {
       ></span>
     </div>`;
   }
-  const run = resource?.verification;
-  const check = resource?.queue_check;
-  if (check && run?.wait_kind !== 'resource_wait') {
-    return html`<div class="resource-progress">
-      ${KINDS[check.kind]} · ${CHECK_PHASES[check.phase]}
-      <span
-        data-check-since=${check.since_ms}
-        data-sample-at=${check.at_ms}
-      ></span>
-      ${check.phase === 'running' && check.granted
-        ? ' · ' + check.granted + '개 배정'
-        : ''}
-    </div>`;
-  }
-  if (!run || !resource) {
+  if (!resource || (!resource.verification && !resource.queue_check)) {
     return '';
   }
+  const { verification, queue_check: check, other_runs = [] } = resource;
+  const linked = check?.run_index != null;
+  const runs =
+    verification && !linked ? [verification, ...other_runs] : other_runs;
   return html`<div class="resource-progress">
-    ${KINDS[run.kind]} ·
-    ${run.state === 'waiting'
-      ? html`<span
-          data-resource-since=${run.wait_started_ms ?? run.since_ms}
-          data-pressure-reason=${ifDefined(run.wait_reason)}
-          data-sample-at=${resource.at_ms}
-          data-resource-next=${run.next_check_ms || 0}
-        ></span>`
-      : `검증 ${run.granted === null ? '배정 미확인' : run.granted + '개 실행'} / ${run.requested}개 요청`}
+    ${check
+      ? verificationProgress(
+          linked ? verification : undefined,
+          check,
+          linked ? (verification?.at_ms ?? check.at_ms) : check.at_ms
+        )
+      : ''}
+    ${runs.map(
+      (run) =>
+        html`<div>
+          ${verificationProgress(run, undefined, run.at_ms ?? resource.at_ms)}
+        </div>`
+    )}
   </div>`;
 }
 
@@ -594,9 +602,215 @@ function machineGauges(device) {
   </div>`;
 }
 
+/**
+ * @param {VerificationResource|undefined} run
+ * @param {QueueCheck|undefined} check
+ * @param {number} at
+ */
+function verificationProgress(run, check, at) {
+  const phase = check?.phase ?? run?.state;
+  const kind = check?.kind ?? run?.kind;
+  if (!phase || !kind) {
+    return '';
+  }
+  const waiting = phase === 'waiting';
+  const granted = run ? run.granted : check?.granted;
+  const pressure = run?.wait_kind === 'resource_wait';
+  const reason = pressure ? run.wait_reason : run?.reason;
+  return html`${KINDS[kind]} ·
+  ${waiting && run
+    ? html`<span
+        data-resource-since=${run.wait_started_ms ?? run.since_ms}
+        data-pressure-reason=${ifDefined(run.wait_reason)}
+        data-resource-next=${run.next_check_ms ?? 0}
+        data-sample-at=${at}
+      ></span>`
+    : html`${CHECK_PHASES[phase]}
+        <span
+          data-check-since=${run?.since_ms ?? check?.since_ms}
+          data-sample-at=${at}
+        ></span>`}
+  ${waiting && !pressure
+    ? ' · ' + (REASONS.get(reason || '') || '사유 미확인')
+    : ''}
+  ${check?.ahead != null ? ' · 앞선 요청 ' + check.ahead + '건' : ''}
+  ${phase === 'running' || waiting
+    ? html` · ${granted == null ? '배정 미확인' : granted + '개 배정'} /
+      ${run ? run.requested + '개 요청' : '요청 미확인'}
+      ${phase === 'running' && run && granted != null && granted < run.requested
+        ? ' · 부분 배정'
+        : ''}`
+    : ''}
+  ${check?.handed_off ? ' · 구현 자리 반환' : ''}
+  ${check?.reused ? ' · 동일 입력 결과 재사용' : ''}`;
+}
+
+/**
+ * @param {WorkerResources} device
+ * @param {Workspace[]} workspaces
+ * @param {(observer:Observer)=>void} jump
+ */
+function verificationPanel(device, workspaces, jump) {
+  const runs = device.verification_runs;
+  /** @type {Observer[][]} */
+  const observers = (runs || []).map(() => []);
+  /** @type {Observer[]} */
+  const checks = [];
+  for (const { root_dir, resources } of workspaces) {
+    if (!resources || resources.at_ms !== device.at_ms) {
+      continue;
+    }
+    for (const [id, row] of Object.entries(resources.rows)) {
+      const check = row.queue_check;
+      const observer = { root: root_dir || '', id };
+      const indexes = new Set(row.run_indexes);
+      if (check?.run_index != null && observers[check.run_index]) {
+        indexes.add(check.run_index);
+      } else if (check) {
+        checks.push({ ...observer, check });
+      }
+      for (const index of indexes) {
+        observers[index]?.push({
+          ...observer,
+          check: check?.run_index === index ? check : undefined
+        });
+      }
+    }
+  }
+  const running = runs?.filter((run) => run.state === 'running');
+  const repositories = new Set([
+    ...Object.keys(device.limits || {}),
+    ...(runs || []).map((run) => run.workspace)
+  ]);
+  /** @param {Observer} observer */
+  function issue(observer) {
+    return html`<button
+      type="button"
+      class="op-btn op-btn--ghost"
+      @click=${() => jump(observer)}
+    >
+      ${observer.id}
+    </button>`;
+  }
+  return html`<details
+    class="verification-panel"
+    @click=${(/** @type {Event} */ event) => event.stopPropagation()}
+  >
+    <summary>
+      검증 실행 현황 ·
+      ${runs && running
+        ? `실행 ${running.length}건 · 대기 ${runs.length - running.length}건`
+        : '실행·대기 미확인'}
+      ${checks.length ? ' · 그 외 단계 ' + checks.length + '건' : ''}
+    </summary>
+    <div class="resource-breakdown">
+      ${repositories.size ? '저장소별 배정 / 한도' : ''}
+      ${[...repositories].map((workspace) => {
+        const active = running?.filter((run) => run.workspace === workspace);
+        const used =
+          active && active.every((run) => run.granted !== null)
+            ? active.reduce((sum, run) => sum + (run.granted ?? 0), 0)
+            : '미확인';
+        return html`<span
+          >${workspace} ${used} /
+          ${device.limits?.[workspace] ?? '미확인'}</span
+        >`;
+      })}
+    </div>
+    <div class="verification-list">
+      ${runs
+        ?.map((run, index) => ({ run, index }))
+        .sort(
+          (a, b) =>
+            Number(!!observers[b.index].length) -
+            Number(!!observers[a.index].length)
+        )
+        .map(({ run, index }) => {
+          const linked = observers[index];
+          const check = linked.find((entry) => entry.check)?.check;
+          return html`<div class="verification-run" data-state=${run.state}>
+            <span>${run.workspace}</span>
+            ${linked.length ? linked.map(issue) : '이슈 연결 미확인'}
+            <span>${verificationProgress(run, check, run.at_ms)}</span>
+            ${run.state === 'running' && run.granted != null
+              ? html`<span class="resource-track" aria-hidden="true"
+                  ><i
+                    style=${'width:' +
+                    (100 * run.granted) / run.requested +
+                    '%'}
+                  ></i
+                ></span>`
+              : ''}
+          </div>`;
+        })}
+      ${checks.map(
+        (observer) =>
+          html`<div
+            class="verification-run"
+            data-state=${observer.check?.phase}
+          >
+            <span>${observer.root.split('/').pop()}</span>${issue(observer)}
+            <span
+              >${verificationProgress(
+                undefined,
+                observer.check,
+                observer.check?.at_ms ?? device.at_ms
+              )}</span
+            >
+          </div>`
+      )}
+    </div>
+    <div role="status"></div>
+  </details>`;
+}
+
 /** @param {HTMLElement} mount */
 export function createResourceView(mount) {
   let filter = 'all';
+  /** @type {HTMLElement|null} */
+  let revealed = null;
+  /** @param {Observer} observer */
+  function jump({ root, id }) {
+    const status = mount.querySelector('.verification-panel [role="status"]');
+    const card = Array.from(
+      mount.querySelectorAll(
+        '.rtile,.worker-mini:not(.worker-mini--ghost),.worker-card'
+      )
+    ).find(
+      (item) =>
+        item.getAttribute('data-bead-id') === id &&
+        item.closest('[data-root-dir]')?.getAttribute('data-root-dir') === root
+    );
+    if (status) {
+      status.textContent = card ? '' : '현재 화면에 해당 카드가 없습니다.';
+    }
+    if (!(card instanceof HTMLElement)) {
+      return;
+    }
+    revealed = card;
+    apply();
+    /** @param {FocusEvent} event */
+    function restore(event) {
+      if (
+        !(card instanceof HTMLElement) ||
+        (event.relatedTarget instanceof Node &&
+          card.contains(event.relatedTarget))
+      ) {
+        return;
+      }
+      card.removeEventListener('focusout', restore);
+      if (revealed === card) {
+        revealed = null;
+        apply();
+      }
+    }
+    card.addEventListener('focusout', restore);
+    if (!card.hasAttribute('tabindex')) {
+      card.tabIndex = -1;
+    }
+    card.focus({ preventScroll: true });
+    card.scrollIntoView?.({ block: 'center' });
+  }
   function apply() {
     const selected = mount.querySelector(
       '[data-resource-filter][aria-pressed="true"]'
@@ -617,31 +831,51 @@ export function createResourceView(mount) {
       const state = item
         .querySelector('[data-usage]')
         ?.getAttribute('data-usage');
-      const hide = current !== 'all' && current !== state;
+      const hide = current !== 'all' && current !== state && item !== revealed;
       item.hidden = hide;
       item.toggleAttribute('data-resource-hidden', hide);
     }
   }
-  /** @param {WorkerResources|undefined} device */
-  function header(device) {
+  /** @param {Workspace[]} workspaces */
+  function workspaceHeader(workspaces) {
+    const devices = workspaces.flatMap((entry) =>
+      entry.resources ? [entry.resources] : []
+    );
+    const device =
+      devices
+        .filter((entry) => !entry.idle)
+        .sort((a, b) => b.at_ms - a.at_ms)[0] || devices[0];
+    return header(device, workspaces);
+  }
+  /**
+   * @param {WorkerResources|undefined} device
+   * @param {Workspace[]} [workspaces]
+   */
+  function header(device, workspaces = [{ resources: device }]) {
     if (!device) {
       return '';
     }
     if (device.idle) {
       return executionHistory(device.history_summary);
     }
-    const mode = { observe: '관측', fixed: '고정', auto: '자동' }[device.mode];
+    const mode =
+      device.target == null
+        ? '모드 미확인'
+        : { observe: '관측', fixed: '고정', auto: '자동' }[device.mode];
     return html`<section class="resource-summary" aria-label="기기 사용량">
       ${machineGauges(device)}
       <span
         >검증 ${device.granted ?? '미확인'} /
-        ${device.mode === 'observe' ? '모의 ' : ''}목표
+        ${device.mode === 'observe' && device.target != null ? '모의 ' : ''}목표
         ${device.target ?? '미확인'} · ${mode}</span
       >
       ${device.recommended != null
         ? html`<span>beads-ui 다음 배정 예상 ${device.recommended}개</span>`
         : ''}
-      ${REASONS.get(device.reason || '') || ''} ${timestamp(device.at_ms)}
+      <span
+        >최근 조정 · ${REASONS.get(device.reason || '') || '사유 미확인'}</span
+      >
+      ${timestamp(device.at_ms)} ${verificationPanel(device, workspaces, jump)}
       ${executionHistory(device.history_summary)}
       <div class="resource-filters" role="group" aria-label="작업 필터">
         ${[
@@ -658,6 +892,7 @@ export function createResourceView(mount) {
               @click=${(/** @type {Event} */ event) => {
                 event.stopPropagation();
                 filter = key;
+                revealed = null;
                 for (const button of Array.from(
                   mount.querySelectorAll('[data-resource-filter]')
                 )) {
@@ -675,5 +910,5 @@ export function createResourceView(mount) {
       </div>
     </section>`;
   }
-  return { header, apply };
+  return { header, workspaceHeader, apply };
 }

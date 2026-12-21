@@ -4,7 +4,7 @@
  * @import { VerificationResource, MachineResources, ResourceWait, HistorySummary } from '../../types/worker-resources.js'
  * @typedef {{instance_id:string,seq:number,at_ms:number,cpu_idle_pct:number|null,loop_delay_ms:number|null,memory_pressure:MachineResources['memory_pressure']}} PressurePoint
  * @typedef {VerificationResource & {workspace:string,run_id:string,bead_id:string|null,attempt_id:string|null,target_sha?:string,pgid?:number,at_ms:number}} Run
- * @typedef {Pick<MachineResources,'target'|'mode'|'recommended'|'reason'>} Policy
+ * @typedef {Pick<MachineResources,'target'|'mode'|'recommended'|'reason'|'limits'>} Policy
  */
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -306,7 +306,12 @@ function policyOf(row) {
     mode: row.mode,
     target: row.target,
     reason,
-    recommended: row.recommended['beads-ui']
+    recommended: row.recommended['beads-ui'],
+    limits: Object.fromEntries(
+      WORKSPACES.filter(
+        (repo) => Number.isSafeInteger(row.limits[repo]) && row.limits[repo] > 0
+      ).map((repo) => [repo, row.limits[repo]])
+    )
   };
 }
 
@@ -324,7 +329,12 @@ export async function readVerificationRecords(home, now) {
   );
   /** @type {Run[]} */
   const runs = [];
-  const missing = { base: null, policy: policyOf(null), runs };
+  const missing = {
+    base: null,
+    policy: policyOf(null),
+    runs,
+    available: false
+  };
   try {
     let current = home;
     for (const dir of ['.local', 'state', 'verification-resources', 'v1']) {
@@ -342,20 +352,22 @@ export async function readVerificationRecords(home, now) {
     await record(path.join(base, 'policy.json'), now).catch(() => null)
   );
   const directory = path.join(base, 'runs');
+  const unavailable = { base, policy, runs, available: false };
+  if (!(await safeDirectory(directory).catch(() => false))) {
+    return unavailable;
+  }
+  const stat = await lstat(directory).catch(() => null);
+  if (!stat) {
+    return unavailable;
+  }
   // All writes replace the directory entry. No recent replacements means
   // that even the newest heartbeat has expired.
-  if (
-    (await safeDirectory(directory).catch(() => false)) &&
-    now -
-      (await lstat(directory).then(
-        (stat) => stat.mtimeMs,
-        () => -Infinity
-      )) <
-      15000
-  ) {
-    const names = (await readdir(directory).catch(() => [])).filter((name) =>
-      /^[0-9a-f]{64}\.json$/.test(name)
-    );
+  if (now - stat.mtimeMs < 15000) {
+    const files = await readdir(directory).catch(() => null);
+    if (!files) {
+      return unavailable;
+    }
+    const names = files.filter((name) => /^[0-9a-f]{64}\.json$/.test(name));
     // Keep finished receipts out of the read path without opening every file.
     for (let i = 0; i < names.length; i += 32) {
       await Promise.all(
@@ -377,7 +389,46 @@ export async function readVerificationRecords(home, now) {
       );
     }
   }
-  return { base, policy, runs };
+  runs.sort(
+    (a, b) => a.since_ms - b.since_ms || a.run_id.localeCompare(b.run_id)
+  );
+  return { base, policy, runs, available: true };
+}
+
+/** @param {Run} run */
+export function displayRun(run) {
+  const {
+    workspace,
+    at_ms,
+    state,
+    reason,
+    since_ms,
+    next_check_ms,
+    kind,
+    granted,
+    requested
+  } = run;
+  const pressure =
+    state === 'waiting' &&
+    reason === 'capacity' &&
+    granted === 0 &&
+    run.wait_kind === 'resource_wait' &&
+    run.wait_started_ms === since_ms &&
+    pressureWait(run);
+  return {
+    workspace,
+    at_ms,
+    state,
+    reason,
+    since_ms,
+    next_check_ms,
+    kind,
+    granted,
+    requested,
+    ...(pressure
+      ? { wait_kind: /** @type {const} */ ('resource_wait'), ...pressure }
+      : {})
+  };
 }
 
 /**

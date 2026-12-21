@@ -28,6 +28,7 @@ export interface HistorySummary {
 }
 
 export interface VerificationResource {
+  at_ms?: number;
   state: 'waiting' | 'running';
   kind: 'install' | 'test' | 'build' | 'typecheck';
   reason: 'capacity' | 'repo_limit' | 'reserved' | 'unknown' | null;
@@ -45,6 +46,7 @@ export interface IssueResource extends ResourceUsage {
   valid: boolean;
   history: { at_ms: number; cpu: number | null }[];
   verification?: VerificationResource;
+  run_indexes?: number[];
   queue_check?: QueueCheck;
 }
 
@@ -56,10 +58,17 @@ export interface QueueCheck {
   ahead?: number | null;
   granted?: number | null;
   reused?: boolean;
+  handed_off?: boolean;
+  run_index?: number;
   base_changed?: boolean;
 }
 
 export interface MachineResources {
+  verification_runs?: (VerificationResource & {
+    workspace: string;
+    at_ms: number;
+  })[];
+  limits?: Record<string, number>;
   history_summary?: HistorySummary;
   idle?: boolean;
   memory_used: number | null;
@@ -82,6 +91,7 @@ export interface WorkerResources extends MachineResources {
 }
 
 export interface CardResource extends IssueResource {
+  other_runs?: VerificationResource[];
   history_summary?: HistorySummary;
   deploy_pressure?: ResourceWait;
   at_ms: number;
