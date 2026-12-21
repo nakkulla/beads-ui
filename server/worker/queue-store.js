@@ -10748,12 +10748,16 @@ export function createQueueStore(options = {}) {
       fs.renameSync(tmp, file);
     } catch (error) {
       // An interrupted rename can report failure after installing the file.
-      if (
-        !q.placement_batches ||
-        fs.readFileSync(file, 'utf8') !== serialized
-      ) {
-        throw error;
+      if (q.placement_batches) {
+        try {
+          if (fs.readFileSync(file, 'utf8') === serialized) {
+            return;
+          }
+        } catch {
+          // The first write may have no previous file. Keep the rename error.
+        }
       }
+      throw error;
     }
   }
 

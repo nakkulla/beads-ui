@@ -10630,7 +10630,9 @@ export async function handleWorkerBeadDefer(ws, req) {
         p.bead_id,
         result.outcome === 'unknown'
           ? 'unknown'
-          : result.outcome === 'applied' || result.outcome === 'partial'
+          : result.outcome === 'applied' ||
+              result.outcome === 'partial' ||
+              result.reason === 'already_deferred'
             ? 'deferred'
             : 'failed'
       );

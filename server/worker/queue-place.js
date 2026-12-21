@@ -51,7 +51,7 @@ import {
 } from './spec-authoring.js';
 
 const log = debug('worker:queue-place');
-const ADMISSION_LOOKUP_FAILURES = new Set([
+export const ADMISSION_LOOKUP_FAILURES = new Set([
   'bd_snapshot_failed',
   'gh_unavailable',
   'git_error',

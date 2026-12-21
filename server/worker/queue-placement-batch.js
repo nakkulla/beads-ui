@@ -16,6 +16,7 @@ import {
 } from '../ws/worker-handlers.js';
 import { checkWorkerQueueAdmission, tickWorkerQueue } from './attach.js';
 import { beadDeferLockKey } from './bead-defer.js';
+import { ADMISSION_LOOKUP_FAILURES } from './queue-place.js';
 import {
   ACCEPT_MS,
   CHECK_LIMIT,
@@ -320,8 +321,7 @@ async function inspect(turn, ids) {
       ids.map((id) => (checked.has(id) ? check(turn.root, id) : { ok: true }))
     );
     const declined = checks.find(
-      (a) =>
-        !a.ok && !['bd_snapshot_failed', 'git_error'].includes(a.reason || '')
+      (a) => !a.ok && !ADMISSION_LOOKUP_FAILURES.has(a.reason || '')
     );
     if (declined || checks.every((a) => a.ok) || turn.attempt === CHECK_LIMIT) {
       return checks;

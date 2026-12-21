@@ -289,35 +289,72 @@ test('rechecks a whole layout and keeps the excluded row pinned', async () => {
   expect(tick).toHaveBeenCalledTimes(1);
 });
 
-test('다시 시작해도 승인과 남은 횟수를 보존한다', async () => {
-  const input = request([['A']]);
-  const pending = gate();
-  const check = vi.mocked(attach.checkWorkerQueueAdmission);
-  check
-    .mockImplementationOnce(() => pending.promise)
-    .mockResolvedValue({ ok: false, reason: 'bd_snapshot_failed' });
+test.each(
+  /** @type {const} */ ([
+    'gh_unavailable',
+    'base_unresolved:git_error',
+    'base_unresolved:fetch'
+  ])
+)(
+  'registers once after two transient %s admission failures',
+  async (reason) => {
+    const input = request([['A']]);
+    const check = vi.mocked(attach.checkWorkerQueueAdmission);
+    check
+      .mockResolvedValueOnce({ ok: false, reason })
+      .mockResolvedValueOnce({ ok: false, reason });
 
-  expect((await send(SUBMIT, input)).state).toBe('accepted');
-  await vi.waitFor(() => expect(check).toHaveBeenCalledTimes(1));
-  restart();
-  const { recoverPlacementBatches } =
-    await import('../worker/queue-placement-batch.js');
-  await Promise.all([
-    recoverPlacementBatches(root),
-    recoverPlacementBatches(root)
-  ]);
-  pending.resolve({ ok: true });
-  const reply = await completed(input);
+    await send(SUBMIT, input);
+    const reply = await completed(input);
 
-  expect(reply.items[0]).toMatchObject({
-    state: 'rejected',
-    reason: 'bd_snapshot_failed'
-  });
-  expect(check).toHaveBeenCalledTimes(3);
-  expect(tick).not.toHaveBeenCalled();
-});
+    expect(reply.items[0]).toMatchObject({ id: 'A', state: 'placed' });
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(tick).toHaveBeenCalledTimes(1);
+    expect(store.snapshot(root).queue.map((row) => row.bead_id)).toEqual(['A']);
+  }
+);
 
-test.each(['cancel', 'config', 'defer', 'failed', 'partial', 'unknown'])(
+test.each(/** @type {const} */ (['bd_snapshot_failed', 'gh_unavailable']))(
+  '다시 시작해도 승인과 남은 횟수를 보존한다 %s',
+  async (reason) => {
+    const input = request([['A']]);
+    const pending = gate();
+    const check = vi.mocked(attach.checkWorkerQueueAdmission);
+    check
+      .mockImplementationOnce(() => pending.promise)
+      .mockResolvedValue({ ok: false, reason });
+
+    expect((await send(SUBMIT, input)).state).toBe('accepted');
+    await vi.waitFor(() => expect(check).toHaveBeenCalledTimes(1));
+    restart();
+    const { recoverPlacementBatches } =
+      await import('../worker/queue-placement-batch.js');
+    await Promise.all([
+      recoverPlacementBatches(root),
+      recoverPlacementBatches(root)
+    ]);
+    pending.resolve({ ok: true });
+    const reply = await completed(input);
+
+    expect(reply.items[0]).toMatchObject({
+      state: 'rejected',
+      reason
+    });
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(tick).not.toHaveBeenCalled();
+  }
+);
+
+const DEFER_CASES = [
+  'cancel',
+  'config',
+  'defer',
+  'failed',
+  'partial',
+  'unknown',
+  'refused'
+];
+test.each(DEFER_CASES)(
   'retains %s through a delayed admission and reload',
   async (action) => {
     const input = request();
@@ -383,6 +420,8 @@ test.each(['cancel', 'config', 'defer', 'failed', 'partial', 'unknown'])(
         });
       }
     } else {
+      // An external defer wins after the pending admission read saw open.
+      deferred = action === 'refused';
       const payload = {
         root_dir: root,
         bead_id: 'A',
@@ -391,6 +430,13 @@ test.each(['cancel', 'config', 'defer', 'failed', 'partial', 'unknown'])(
       };
       const reply = await send('worker-bead-defer', payload);
       expect(reply.outcome).toBe(action === 'defer' ? 'applied' : action);
+      if (action === 'refused') {
+        expect(reply).toMatchObject({
+          applied: false,
+          reason: 'already_deferred'
+        });
+        expect(context.runBdInWorkspace).not.toHaveBeenCalled();
+      }
       if (reply.applied) {
         expect(
           (
@@ -422,7 +468,7 @@ test.each(['cancel', 'config', 'defer', 'failed', 'partial', 'unknown'])(
     expect(reply.items[0].state).toBe(
       action === 'failed' ? 'placed' : 'rejected'
     );
-    if (['defer', 'partial'].includes(action)) {
+    if (['defer', 'partial', 'refused'].includes(action)) {
       expect(reply.items[0].reason).toBe('deferred');
       expect(tick).toHaveBeenCalledTimes(1);
     }
@@ -445,6 +491,21 @@ test('never treats damaged history as permission to re-register', async () => {
   expect(reply.state).toBe('unknown');
   expect((await send(SUBMIT, input)).state).toBe('unknown');
   expect(tick).not.toHaveBeenCalled();
+});
+
+test('retains the original rename failure when the first queue cannot be read back', () => {
+  const failure = Object.assign(new Error('first rename failed'), {
+    code: 'EIO'
+  });
+  vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => {
+    throw failure;
+  });
+
+  const firstWrite = () => store.editPlacementBatches(root, () => true);
+
+  expect(firstWrite).toThrow(failure);
+  expect(fs.existsSync(filePathFor())).toBe(false);
+  expect(store.snapshot(root).placement_batches).toBeUndefined();
 });
 
 test.each(['before', 'after'])(
