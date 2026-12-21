@@ -23,7 +23,11 @@ import {
   agyModelList
 } from './agy-model-list.js';
 import { authoringId } from './authoring-evidence.js';
-import { ATTEMPT_PANE_MARKER, reserveHubCommand } from './hub-attempt.js';
+import {
+  ATTEMPT_PANE_MARKER,
+  reserveHubCommand,
+  writeHubRecord
+} from './hub-attempt.js';
 import { SELECTABLE_RUNNERS } from './runner-catalog.js';
 import { agyLauncherPath } from './runner/agy.js';
 import { runtimeCatalog } from './runner/index.js';
@@ -236,6 +240,7 @@ const EXIT_WAIT_S = 10;
  * executable.
  * @property {string} [attempt_id]
  * @property {string} [attempt_dir]
+ * @property {Record<string,any>} [worker_control]
  * @property {boolean} [automatic]
  * @property {boolean} [stream_job]
  * @property {Record<string, any>} [runner_settings]
@@ -1362,7 +1367,7 @@ export function createTmuxLauncher(deps = {}) {
       try {
         reserveHubCommand(input.attempt_dir, {
           attempt_id: input.attempt_id,
-          bead_id: input.key,
+          bead_id: input.worker_control?.bead_id ?? input.key,
           cwd: input.cwd,
           command,
           args,
@@ -1375,6 +1380,13 @@ export function createTmuxLauncher(deps = {}) {
           stderr_path: input.stderr_path,
           settings: input.runner_settings
         });
+        if (input.worker_control) {
+          writeHubRecord(
+            input.attempt_dir,
+            'control.json',
+            input.worker_control
+          );
+        }
       } catch (err) {
         return /** @type {LaunchOutcome} */ ({
           session: 'not_launched',
@@ -1409,7 +1421,20 @@ export function createTmuxLauncher(deps = {}) {
       input.key,
       '--session',
       input.tmux_session,
-      ...Object.entries(input.attempt_id ? {} : extra_env)
+      ...Object.entries(
+        input.attempt_id
+          ? input.worker_control
+            ? Object.fromEntries(
+                [
+                  'BDUI_WORKER_RUNTIME',
+                  'WORKFLOW_REPO_ROOT',
+                  'WORKFLOW_BEAD_ID',
+                  'BDUI_SESSION_CONTROL'
+                ].map((name) => [name, extra_env[name]])
+              )
+            : {}
+          : extra_env
+      )
         .filter(([name]) => name !== 'CODEX_HOME' || codex_home === null)
         .flatMap(([name, value]) => ['--env', `${name}=${value}`]),
       ...(codex_home === null ? [] : ['--env', `CODEX_HOME=${codex_home}`]),

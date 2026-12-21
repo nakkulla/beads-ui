@@ -80,7 +80,7 @@ export function isUserPausedAttempt(attempt) {
       record.cause === null ||
       record.cause === '') &&
     !isWithdrawnAttempt(attempt) &&
-    record.exec !== 'session' &&
+    (record.exec !== 'session' || !!record.continuity) &&
     isImplementationAttempt(attempt)
   );
 }

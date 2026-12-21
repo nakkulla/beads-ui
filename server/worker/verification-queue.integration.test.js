@@ -632,14 +632,16 @@ test.skipIf(!fs.existsSync(PROVIDER))(
     await host.call('cancel', first.request);
     await host.call('cancel', second.request);
 
+    // Both consumers can exit before the shared child's TERM handler finishes.
     await vi.waitFor(
-      () =>
+      () => {
         expect([first.child.exitCode, second.child.exitCode]).toEqual([
           125, 125
-        ]),
+        ]);
+        expect(fs.existsSync(path.join(home, 'stopped'))).toBe(true);
+      },
       { timeout: 10000 }
     );
-    expect(fs.existsSync(path.join(home, 'stopped'))).toBe(true);
     expect(fs.readFileSync(path.join(home, 'started'), 'utf8')).toBe('run\n');
   },
   35000

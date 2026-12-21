@@ -469,6 +469,9 @@ try {
         ...adapter,
         detectQuestion(raw) {
           const reason = adapter.detectQuestion(raw);
+          if (reason && spec.env?.BDUI_SESSION_CONTROL && !spec.stream_job) {
+            return null;
+          }
           if (
             !reason ||
             spec.stream_job ||
@@ -583,6 +586,9 @@ try {
     const interactive_env = { ...process.env, ...spec.env };
     for (const name of SESSION_LANE_FORBIDDEN_ENV) {
       delete interactive_env[name];
+    }
+    if (spec.env?.BDUI_SESSION_CONTROL) {
+      interactive_env.BDUI_ATTEMPT_ID = attempt_id;
     }
     const child = spawn(spec.command, spec.args, {
       stdio: 'inherit',

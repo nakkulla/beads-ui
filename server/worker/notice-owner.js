@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import node_fs from 'node:fs';
 import path from 'node:path';
 import { debug } from '../logging.js';
+import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
 import { noticeOwnerPath } from './state-paths.js';
 
 const log = debug('worker:notice-owner');
@@ -16,7 +17,8 @@ const KEY = /^notice:([A-Za-z0-9._-]{1,128}):[0-9a-f]{16}$/;
  * @typedef {'bridge'|'worker'} Owner
  * @typedef {Call & {key:string,bead_id:string,first_requested_at:number,deadline_at:number,window:boolean,owner:Owner|null,owner_at:number|null,state:'pending'|'bridge'|'sending'|'sent'|'unknown'}} Notice
  * @typedef {{enabled:boolean,at:number,seq:number}} Cutover
- * @typedef {{cutover:Cutover|null,records:Record<string, Notice>}} Ledger
+ * @typedef {{version:number,root_dir:string,workspace_id:string,epoch:string,state:string,history_seq:number,hub_seq:number,relay_connected:boolean,reconciled:boolean}} Boundary
+ * @typedef {{cutover:Cutover|null,records:Record<string, Notice>,continuity?:Boundary}} Ledger
  */
 
 /** @param {unknown} key
@@ -92,6 +94,9 @@ function load(fs, file) {
       return ledger;
     }
     const cutover = data.cutover;
+    if (data.continuity?.version === 1) {
+      ledger.continuity = data.continuity;
+    }
     if (
       typeof cutover?.enabled === 'boolean' &&
       Number.isSafeInteger(cutover.at) &&
@@ -120,7 +125,7 @@ function load(fs, file) {
  * One synchronous writer per attached workspace. Only the notification itself
  * runs outside the durable ownership transition.
  *
- * @param {{workspace_root:string,notifier:Notifier,feed:Pick<Feed,'record'|'lastSeq'>,fs?:typeof node_fs,now?:()=>number,setTimer?:(fn:()=>void,ms:number)=>NodeJS.Timeout,clearTimer?:(timer:NodeJS.Timeout)=>void}} options
+ * @param {{workspace_root:string,notifier:Notifier,feed:Pick<Feed,'record'|'lastSeq'>,attempt?:(bead_id:string)=>any,fs?:typeof node_fs,now?:()=>number,setTimer?:(fn:()=>void,ms:number)=>NodeJS.Timeout,clearTimer?:(timer:NodeJS.Timeout)=>void}} options
  */
 export function createNoticeOwner(options) {
   const {
@@ -145,7 +150,11 @@ export function createNoticeOwner(options) {
    * @param {Notice|null} notice
    * @param {Cutover|null} [cutover]
    */
-  function save(notice, cutover = ledger.cutover) {
+  function save(
+    notice,
+    cutover = ledger.cutover,
+    continuity = ledger.continuity
+  ) {
     const records = { ...ledger.records };
     if (notice) {
       records[notice.key] = notice;
@@ -156,7 +165,7 @@ export function createNoticeOwner(options) {
         delete records[row.key];
       }
     }
-    const next = { version: 1, cutover, records };
+    const next = { version: 1, cutover, records, continuity };
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const tmp = file + '.' + randomBytes(8).toString('hex');
     try {
@@ -174,7 +183,24 @@ export function createNoticeOwner(options) {
   }
 
   function getCutover() {
-    return ledger.cutover ?? { enabled: false, at: null, seq: 0 };
+    return {
+      ...(ledger.cutover ?? { enabled: false, at: null, seq: 0 }),
+      ...(ledger.continuity ? { continuity: ledger.continuity } : {})
+    };
+  }
+
+  /** @param {Boundary} boundary */
+  function setBoundary(boundary) {
+    if (boundary.root_dir !== workspace_root) {
+      throw new Error('workspace_changed');
+    }
+    save(null, ledger.cutover, boundary);
+  }
+
+  function reconciled() {
+    return Object.values(ledger.records).every(
+      (row) => row.owner !== null && !['sending', 'unknown'].includes(row.state)
+    );
   }
 
   /** @param {boolean} enabled */
@@ -200,17 +226,66 @@ export function createNoticeOwner(options) {
    * @param {'notice_request'|'notice_owner'} kind
    */
   function record(row, kind) {
+    const attempt =
+      ledger.continuity && kind === 'notice_request'
+        ? options.attempt?.(row.bead_id)
+        : null;
+    const binding = attempt?.continuity?.question
+      ? readHubRecord(
+          hubAttemptDirectory(workspace_root, attempt.attempt_id),
+          'control.json',
+          attempt.attempt_id
+        )
+      : null;
+    const current =
+      binding?.active &&
+      binding.root_dir === workspace_root &&
+      binding.bead_id === row.bead_id &&
+      binding.session_id === attempt.session_id &&
+      !binding.close_reason &&
+      binding.question_id &&
+      binding.event_id &&
+      binding.window_id &&
+      Number.isSafeInteger(binding.generation);
+    const reason =
+      row.method === 'awaiting_user'
+        ? row.input.awaiting_user
+        : row.input.reason;
     feed.record({
       kind,
       source_event_id: kind + ':' + row.key,
       bead_id: row.bead_id,
+      ...(current
+        ? {
+            attempt_id: attempt.attempt_id,
+            window_id: binding.window_id,
+            session_id: binding.session_id,
+            generation: binding.generation,
+            call_id: binding.question_id
+          }
+        : {}),
       at:
         kind === 'notice_request'
           ? row.first_requested_at
           : (row.owner_at ?? row.first_requested_at),
       state: row.owner ?? 'pending',
       reason: row.method,
-      refs: { notice_key: row.key }
+      refs: {
+        notice_key: row.key,
+        ...(current ? { action_id: binding.event_id } : {}),
+        ...(reason &&
+        [
+          'verify_lease_expired',
+          'verification_failed',
+          'deployment_failed',
+          'review_conflict',
+          'owner_mismatch',
+          'usage_limit',
+          'scope_change'
+        ].includes(reason)
+          ? { public_reason: reason }
+          : {})
+      }
     });
   }
 
@@ -295,7 +370,7 @@ export function createNoticeOwner(options) {
 
   /** @param {Call} call */
   function request(call) {
-    if (!ledger.cutover?.enabled) {
+    if (!ledger.continuity && !ledger.cutover?.enabled) {
       return direct(call);
     }
     /** @type {Notice} */
@@ -320,6 +395,9 @@ export function createNoticeOwner(options) {
       // No claimant can see an unsaved key, so the approved direct path keeps
       // the live request from being lost.
       log('notice reservation failed');
+      if (ledger.continuity) {
+        return Promise.resolve();
+      }
       return direct(call);
     }
     try {
@@ -330,7 +408,9 @@ export function createNoticeOwner(options) {
     } catch {
       log('notice record failed');
     }
-    if (!row.window) {
+    if (!row.window && ledger.continuity) {
+      claimFor(row.key, 'bridge');
+    } else if (!row.window) {
       schedule(row);
     }
     return Promise.resolve();
@@ -356,13 +436,19 @@ export function createNoticeOwner(options) {
         log('notice recovery failed');
       }
     } else if (row.owner === null) {
-      schedule(row);
+      if (ledger.continuity) {
+        claimFor(row.key, 'bridge');
+      } else {
+        schedule(row);
+      }
     }
   }
 
   return {
     notifier: wrapped,
     getCutover,
+    setBoundary,
+    reconciled,
     setCutover,
     get,
     /** @param {string} key */

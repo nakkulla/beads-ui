@@ -174,6 +174,10 @@ function projectAttempts(queue) {
       attempt_id: attempt.attempt_id,
       bead_id: attempt.bead_id,
       status: attempt.status,
+      ...(attempt.continuity ? { continuity: attempt.continuity } : {}),
+      ...(attempt.discord_delivery
+        ? { discord_delivery: attempt.discord_delivery }
+        : {}),
       kind: /** @type {any} */ (attempt).kind ?? null
     });
   }

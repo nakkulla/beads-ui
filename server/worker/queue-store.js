@@ -262,6 +262,9 @@
  * instead of a headless spawn. Absent means the ordinary Worker run.
  * @property {'hub'|'headless'} [transport] - Stored independently from participation policy.
  * @property {'opening'|'live'|'recovery_wait'|'closing'|'closed'|'refused'} [hub_phase]
+ * @property {{phase:string,slot:boolean,reason?:string,question?:boolean,disposition?:string}} [continuity]
+ * @property {{state:string,url?:string}} [discord_delivery]
+ * @property {string} [claim_actor]
  * @property {'listing_unavailable'|'owner_unconfirmed'|'pane_gone'} [hub_recovery_reason]
  * @property {'stop'|'withdraw'} [hub_close_intent]
  * @property {HubCloseHold} [hub_close_hold]
@@ -3292,6 +3295,8 @@ export function laneHoldFacts(q) {
  */
 export function attemptHoldsSerialLane(attempt, facts) {
   if (
+    (attempt.continuity?.phase === 'waiting' &&
+      attempt.continuity.reason === 'prerequisite') ||
     isWithdrawnAttempt(attempt) ||
     LANE_RELEASING_ATTEMPT_STATUSES.has(String(attempt.status)) ||
     facts.resumed_ids.has(attempt.attempt_id)
@@ -6155,6 +6160,17 @@ export function makeAttempt(fields) {
       : {}),
     ...(fields.transport === 'hub' && fields.hub_phase
       ? { hub_phase: fields.hub_phase }
+      : {}),
+    ...(fields.transport === 'hub' &&
+    fields.continuity &&
+    typeof fields.continuity.slot === 'boolean'
+      ? { continuity: fields.continuity }
+      : {}),
+    ...(fields.discord_delivery
+      ? { discord_delivery: fields.discord_delivery }
+      : {}),
+    ...(typeof fields.claim_actor === 'string'
+      ? { claim_actor: fields.claim_actor }
       : {}),
     ...(fields.hub_retry_excluded === true ? { hub_retry_excluded: true } : {}),
     ...(fields.transport === 'hub' && isRecord(fields.hub_initial_delivery)
@@ -9804,6 +9820,7 @@ export function transferableAttempts(q) {
   const candidates = [];
   for (const attempt of Object.values(q.attempts)) {
     if (
+      (attempt.continuity && attempt.hub_phase !== 'closed') ||
       held.has(attempt.bead_id) ||
       stopped.has(attempt.bead_id) ||
       q.attempt_failure_resumes?.[attempt.bead_id]?.reservation

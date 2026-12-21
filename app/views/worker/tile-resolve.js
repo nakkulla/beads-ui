@@ -774,6 +774,27 @@ export function tileResolveFields(
   if (!item || !item.id) {
     return {};
   }
+  if (
+    item.continuity?.phase === 'conversation' &&
+    item.run_state === 'running'
+  ) {
+    return {
+      handoff_action: true,
+      handoff_enabled: !item.continuity.question && !handoff_pending,
+      handoff_attempt_id: item.attempt_id,
+      handoff_title: item.continuity.question
+        ? '원래 창의 질문에 먼저 답하세요'
+        : '이 창에서 승인된 작업 이어가기',
+      pair_anchor: 'handoff'
+    };
+  }
+  if (item.continuity?.phase === 'paused' && item.user_paused) {
+    return {
+      pause_resume_mode: 'dialog',
+      pause_resume_title: '같은 창에서 재개',
+      pair_anchor: 'resume'
+    };
+  }
   const held_deploy = item.held_deploy ?? item.merge_step?.held_deploy;
   if (canCheckDeployment(held_deploy)) {
     const sessions = held_deploy.resolve?.interactive_sessions;
