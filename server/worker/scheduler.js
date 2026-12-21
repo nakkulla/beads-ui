@@ -41,7 +41,7 @@
  * Fully injectable (fake clock / runner / bd / worktree / verify / PID probe) so
  * no real subprocess is spawned in tests.
  *
- * @import { Attempt } from './queue-store.js'
+ * @import { Attempt, ClaudeReview } from './queue-store.js'
  * @import { RunnerHandle, RunnerVerdict } from './runner/session.js'
  * @import { WorktreeObservation, WorktreeSummary } from './worktree.js'
  * @import { WaitRecord } from './external-wait/store.js'
@@ -1432,7 +1432,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {(workspace: string) => void} [publishActivity]
  * External `tick` activity publisher. Tests may replace the process-local bus.
  * @property {{ cover_ms: number, max_wait_ms: number }} [waitingRescan]
- * @property {{ sync: (workspace: string) => void }} [providerHealth]
+ * @property {{ sync: (workspace: string) => void, probeClaudeReviews?: (target_id: string) => Promise<void> }} [providerHealth]
  * Waiting-return throttle timings. Production uses the constants above.
  * @property {{ confirmIdentity?:()=>Promise<boolean>, refresh?:()=>Promise<boolean>, usage?:()=>{groups:unknown,identity?:string|null}|null,ready: () => boolean, names: () => string[], checkCredentials: () => boolean, quota: () => Promise<import('./agy-model-list.js').AgyQuota> }} [agyModels]
  * The agy model list and pre-run quota read (agy-runtime §3.2-§3.3); the
@@ -2118,7 +2118,8 @@ export function interactiveTurnState(running, attention) {
  *   reevaluateProviderSwitches: (workspace: string, catalog_accounts?: import('./account-catalog.js').Account[]) => Promise<void>,
  *   livePreemptPass: (workspace: string) => Promise<void>,
  *   preemptRunningAttempt: (workspace: string, attempt_id: string, switch_to: { from: string, to: string, window: string, pct: number }) => Promise<{ ok: boolean, reason?: string }>,
- *   holdAttempt: (workspace: string, attempt_id: string, bead_id: string, prior: string|null, classified: { outage: { detail: string, message: string, scope: 'provider'|'account', resets_at: number|null }, account: string|null }) => Promise<void>,
+ *   holdAttempt: (workspace: string, attempt_id: string, bead_id: string, prior: string|null, classified: RecoveryHold) => Promise<void>,
+ *   canResumeClaudeReview: (workspace: string, attempt_id: string, review: ClaudeReview, account: string, number: number) => Promise<boolean>,
  *   resolveConflict: (workspace: string, bead_id: string, resolution_wait?: { queue_bead_id: string, wait_ms: number, manual_authority?: boolean, dispatch_head_sha?: string, base_ref?: string, head_ref?: string }|null, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any }, head_ref?: string|null) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any }>,
  *   dispatchExternalConflict: (workspace: string, bead_id: string, target_base?: string, resolution_wait?: { queue_bead_id: string, wait_ms: number, manual_authority?: boolean, dispatch_head_sha?: string, base_ref?: string, head_ref?: string }|null, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any }, head_ref?: string|null) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any }>,
  *   queueConflictBlocked: (workspace: string, queue_bead_id: string, subject_bead_id: string) => boolean,
@@ -3772,6 +3773,9 @@ export function createScheduler(deps) {
           const follow = state.follow;
           state.follow = false;
           const snapshot = deps.store.snapshot(workspace);
+          if (follow && snapshot.provider_hold.claude) {
+            bindHeldClaudeReviews(workspace, snapshot);
+          }
           for (const [runner, hold] of Object.entries(snapshot.provider_hold)) {
             if (!state.all_runners && runner !== 'claude') {
               continue;
@@ -4607,6 +4611,60 @@ export function createScheduler(deps) {
   }
 
   /**
+   * A relay verification wraps the same terminal envelope as a direct status
+   * read. Keep the adapter responsible for classifying the limit itself.
+   *
+   * @param {any} event
+   */
+  function claudeRunnerEnvelope(event) {
+    const item = event?.item;
+    const output = item?.aggregated_output;
+    if (
+      event?.type !== 'item.completed' ||
+      item?.type !== 'command_execution' ||
+      typeof output !== 'string' ||
+      !output.includes('claude_runner_outer')
+    ) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(
+        output
+          .trim()
+          .replace(
+            /^Script completed\r?\nWall time [\d.]+ seconds\r?\nOutput:\r?\n/,
+            ''
+          )
+      );
+      const value =
+        typeof parsed?.chunk_id === 'string'
+          ? JSON.parse(parsed.output)
+          : parsed;
+      const envelope =
+        value?.bound === true &&
+        value.terminal === true &&
+        value.state === 'result_ready' &&
+        value.error_code === 'usage_limit' &&
+        /codex-relay\.py["']? verify\b/.test(item.command) &&
+        item.command.includes(value.envelope?.run_id)
+          ? value.envelope
+          : value;
+      if (
+        envelope?.outer_transport !== 'claude_runner_outer' ||
+        (value === envelope &&
+          !/outer_lifecycle\.py["']? (?:start-readonly|status|wait)\b/.test(
+            item.command
+          ))
+      ) {
+        return null;
+      }
+      return envelope;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Require both the session's provider wait and adapter-owned stream evidence.
    * A delegated leaf's limit names its own runner's hold `target` and account
    * (UI-gggh §3.2), never the attempt runner's account.
@@ -4642,7 +4700,18 @@ export function createScheduler(deps) {
       const source = codexReviewSource(workspace, attempt_id);
       const evidence = codexAgyReviewEvidence(verdict.raw, source);
       const outage = classifyCodexProviderRecoveryOutage({
-        raw: verdict.raw,
+        raw: verdict.raw.map((/** @type {any} */ event) => {
+          const envelope = claudeRunnerEnvelope(event);
+          return envelope
+            ? {
+                ...event,
+                item: {
+                  ...event.item,
+                  aggregated_output: JSON.stringify(envelope)
+                }
+              }
+            : event;
+        }),
         agy_review_evidence: evidence
       });
       if (outage) {
@@ -4763,13 +4832,16 @@ export function createScheduler(deps) {
     return { outage, account: account.account };
   }
 
-  /** @param {{ packet_file: string, packet_sha256: string }} input */
-  function readAgyReviewPacket(input) {
+  /**
+   * @param {string} file
+   * @param {string} [sha256]
+   */
+  function readReviewFile(file, sha256) {
     /** @type {number|undefined} */
     let fd;
     try {
       fd = nodeFs.openSync(
-        input.packet_file,
+        file,
         nodeFs.constants.O_RDONLY |
           nodeFs.constants.O_NOFOLLOW |
           nodeFs.constants.O_NONBLOCK
@@ -4784,8 +4856,8 @@ export function createScheduler(deps) {
         return null;
       }
       const packet = data.subarray(0, bytes);
-      return createHash('sha256').update(packet).digest('hex') ===
-        input.packet_sha256
+      return sha256 === undefined ||
+        createHash('sha256').update(packet).digest('hex') === sha256
         ? packet.toString('utf8')
         : null;
     } catch {
@@ -4794,6 +4866,292 @@ export function createScheduler(deps) {
       if (fd !== undefined) {
         nodeFs.closeSync(fd);
       }
+    }
+  }
+
+  /**
+   * Older holds have the terminal stream and stop tip, but no review binding.
+   * Use the same evidence on entry and reattachment.
+   *
+   * @param {string} workspace
+   * @param {import('./queue-store.js').Queue} q
+   */
+  function bindHeldClaudeReviews(workspace, q) {
+    for (const [attempt_id, member] of Object.entries(
+      q.provider_hold_members || {}
+    )) {
+      const attempt = q.attempts[attempt_id];
+      if (
+        !member.cross_runner ||
+        member.runner !== 'claude' ||
+        attempt?.status !== 'paused' ||
+        attempt.cause !== 'provider_outage:usage_limit' ||
+        attempt.cause_detail?.message !== 'claude_runner usage_limit' ||
+        attempt.cause_detail.claude_review ||
+        !attempt.stop_head_oid
+      ) {
+        continue;
+      }
+      const source = deps.store.providerHolds.find(member.target_id);
+      if (
+        source?.runner !== 'claude' ||
+        source.target.account !== member.account ||
+        source.target.kind !== 'usage_limit' ||
+        source.target.detail !== 'usage_limit'
+      ) {
+        continue;
+      }
+      const review = claudeReviewInput(
+        workspace,
+        attempt,
+        source.target.model,
+        attempt.stop_head_oid
+      );
+      if (review) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            cause_detail: { ...attempt.cause_detail, claude_review: review }
+          }
+        });
+      }
+    }
+  }
+
+  /**
+   * Read only the runner's private copy. Neither paths nor instructions from
+   * a command's stdout are trusted as the review request.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {string} model
+   * @param {string|null} head
+   * @returns {ClaudeReview|null}
+   */
+  function claudeReviewInput(workspace, attempt, model, head) {
+    const { attempt_id, session_id, base_oid: base, repo } = attempt;
+    if (
+      attempt.runner !== 'codex' ||
+      !session_id ||
+      !repo ||
+      !base ||
+      !head ||
+      !/^[a-f0-9]{40}$/.test(base) ||
+      !/^[a-f0-9]{40}$/.test(head)
+    ) {
+      return null;
+    }
+    try {
+      const raw = persistedSessionRaw(workspace, attempt_id, attempt);
+      if (!raw) {
+        return null;
+      }
+      const launches = raw.map(claudeRunnerEnvelope).filter(Boolean);
+      const latest = launches.at(-1);
+      const manifest = latest?.bridge_result;
+      const launch_id = latest?.launch_id;
+      const run_id = latest?.run_id;
+      if (
+        latest?.terminal !== true ||
+        latest.state !== 'result_ready' ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(run_id) ||
+        !/^[\w.:-]+-(?:impl|implementation)-review-[\w.:-]+$/.test(launch_id) ||
+        manifest?.launch_id !== launch_id ||
+        manifest.transport !== 'claude_runner' ||
+        manifest.mode !== 'review' ||
+        manifest.process_started !== true ||
+        manifest.error_code !== 'usage_limit' ||
+        manifest.requested_model !== model ||
+        !Number.isSafeInteger(manifest.account_number) ||
+        manifest.account_number < 1 ||
+        (manifest.actual_model &&
+          leafCatalogModel(manifest.actual_model, 'claude') !== model) ||
+        (manifest.actual_effort &&
+          manifest.actual_effort !== manifest.requested_effort)
+      ) {
+        return null;
+      }
+      const dir = path.join(
+        codexAttemptHomeDir(workspace, attempt_id),
+        'state',
+        'claude-runner-outer',
+        'runs',
+        run_id
+      );
+      const request = JSON.parse(
+        readReviewFile(path.join(dir, 'request.json')) || 'null'
+      );
+      const result = JSON.parse(
+        readReviewFile(path.join(dir, 'result.json')) || 'null'
+      );
+      if (
+        !isDeepStrictEqual(result, manifest) ||
+        request?.caller !== 'review' ||
+        request.mode !== 'review' ||
+        request.launch_id !== launch_id ||
+        request.model !== model ||
+        request.effort !== manifest.requested_effort ||
+        !['low', 'medium', 'high', 'xhigh'].includes(request.effort) ||
+        request.account_number !== undefined ||
+        !['.worktrees', '.worktrees.nosync'].some(
+          (name) =>
+            request.cwd ===
+            path.join(nodeFs.realpathSync(repo), name, '.review', launch_id)
+        ) ||
+        !/^[a-f0-9]{64}$/.test(request.packet_sha256)
+      ) {
+        return null;
+      }
+      const packet = readReviewFile(
+        path.join(dir, 'packet.txt'),
+        request.packet_sha256
+      );
+      if (
+        !packet ||
+        packet.split(/\r?\n/, 1)[0] !==
+          `Claude-Packet: caller=review mode=review launch-id=${launch_id}` ||
+        !packet.includes(base + '..' + head)
+      ) {
+        return null;
+      }
+      /** @type {Set<number>} */
+      const tried = new Set([manifest.account_number]);
+      for (const { bridge_result: prior } of launches) {
+        if (
+          prior?.mode === 'review' &&
+          prior.requested_model === model &&
+          prior.error_code === 'usage_limit' &&
+          Number.isSafeInteger(prior.account_number)
+        ) {
+          tried.add(prior.account_number);
+        }
+      }
+      return {
+        run_id,
+        launch_id,
+        session_id,
+        model,
+        effort: request.effort,
+        packet_sha256: request.packet_sha256,
+        base,
+        head,
+        failed: manifest.account_number,
+        tried: [...tried]
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * A candidate belongs to the leaf. It must never override the parent login.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {ClaudeReview} review
+   * @param {string} account
+   * @param {number} number
+   */
+  async function canResumeClaudeReview(
+    workspace,
+    attempt_id,
+    review,
+    account,
+    number
+  ) {
+    const prior = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (!prior || !deps.bd.readIssue || review.tried.includes(number)) {
+      return false;
+    }
+    try {
+      const [issue, head, accounts] = await Promise.all([
+        deps.bd.readIssue(prior.bead_id),
+        branchTip(prior.repo, prior.bead_id),
+        providerSwitchAccounts('claude', true)
+      ]);
+      const metadata = issue.metadata;
+      // The runner owns the retry ledger. A reservation (even without a
+      // result) spends the failed call, independently of the Worker job id.
+      for (const line of (issue.notes || '').split(/\r?\n/)) {
+        const note = /^impl_retry_(?:reservation|result) (.+)$/.exec(line);
+        if (note) {
+          const record = JSON.parse(note[1]);
+          if (
+            [review.launch_id, review.run_id].includes(record.failed_call) ||
+            (record.unit?.endsWith(':' + review.launch_id) &&
+              (record.account?.number === number ||
+                record.account?.tried?.includes(number)))
+          ) {
+            return false;
+          }
+        }
+      }
+      const matches = accounts.filter(
+        (row) => row.number === number || row.key === account
+      );
+      const row = matches[0];
+      const { candidate, ...original } = review;
+      const q = deps.store.snapshot(workspace);
+      const current = q.attempts[attempt_id];
+      const policy = providerLimitPolicyOf(workspace, 'claude');
+      if (
+        !current ||
+        current.status !== 'paused' ||
+        !q.auto_advance ||
+        (!candidate &&
+          latestImplementationSources(q.attempts).get(prior.bead_id)
+            ?.attempt_id !== attempt_id) ||
+        current.cause !== 'provider_outage:usage_limit' ||
+        current.leaf_limit_question ||
+        !retryRequestedModel(workspace, current).ok ||
+        !work_recovery_policy.workRecoveryReady() ||
+        current.control ||
+        current.withdrawn ||
+        current.dismissed_at != null ||
+        current.awaiting_user_present ||
+        current.continuation_choice === 'prior_attempt' ||
+        current.session_id !== review.session_id ||
+        current.stop_head_oid !== head ||
+        current.cause_detail?.message !== 'claude_runner usage_limit' ||
+        !isDeepStrictEqual(current.cause_detail?.claude_review, review) ||
+        discardActive(q, current) ||
+        deps.store.humanWaitBlocked?.(workspace, prior.bead_id) ||
+        !transcriptPresent('codex', review.session_id, current) ||
+        !['open', 'in_progress'].includes(issue.status) ||
+        !metadata ||
+        metadata.awaiting_user != null ||
+        metadata.impl_review?.endsWith('@' + review.head) ||
+        metadata.impl_review_stats?.endsWith('@' + review.head) ||
+        policy.mode !== 'switch' ||
+        !policy.accounts.includes(account) ||
+        deps.store.providerHolds.heldAccounts().has(account) ||
+        matches.length !== 1 ||
+        row.key !== account ||
+        row.number !== number ||
+        row.status !== 'ok' ||
+        !windowsHaveRoom(row) ||
+        providerAutoResumeCapped(q.attempts, current)
+      ) {
+        return false;
+      }
+      if (candidate) {
+        const source = deps.store.providerHolds.find(candidate.target_id);
+        if (
+          source?.runner !== 'claude' ||
+          source.generation !== candidate.generation ||
+          source.target.model !== review.model ||
+          source.target.kind !== 'usage_limit' ||
+          source.target.detail !== 'usage_limit'
+        ) {
+          return false;
+        }
+      }
+      return isDeepStrictEqual(
+        claudeReviewInput(workspace, current, review.model, head),
+        original
+      );
+    } catch {
+      return false;
     }
   }
 
@@ -4867,8 +5225,7 @@ export function createScheduler(deps) {
     }
     const { cwd, packet_file, packet_sha256 } = request;
     const packet =
-      request.outer?.packet ??
-      readAgyReviewPacket({ packet_file, packet_sha256 });
+      request.outer?.packet ?? readReviewFile(packet_file, packet_sha256);
     const base = attempt.base_oid;
     if (
       !packet ||
@@ -10433,6 +10790,14 @@ export function createScheduler(deps) {
       await reevaluateProviderSwitches(workspace);
     }
     deps.providerHealth?.sync(workspace);
+    if (
+      cross_runner &&
+      target_runner === 'claude' &&
+      usage_limit &&
+      saved.target_id
+    ) {
+      await deps.providerHealth?.probeClaudeReviews?.(saved.target_id);
+    }
   }
 
   /**
@@ -24936,7 +25301,7 @@ export function createScheduler(deps) {
       ) {
         return 'review_input_unavailable';
       }
-    } else if (!readAgyReviewPacket(input)) {
+    } else if (!readReviewFile(input.packet_file, input.packet_sha256)) {
       return 'review_input_unavailable';
     }
     try {
@@ -29579,6 +29944,7 @@ export function createScheduler(deps) {
     // insufficient evidence that the delegated review never ran.
     const agy_prelaunch =
       input.agy_review_launch && !input.agy_review_launch.requested;
+    const claude_prelaunch = cause === 'claude_review_recheck';
     removeGuardHook(input.workspace, input.attempt_id);
     usage_receipts.removeEmptyUsageReceiptInbox(
       input.workspace,
@@ -29610,6 +29976,7 @@ export function createScheduler(deps) {
     if (
       !window_wait &&
       !agy_prelaunch &&
+      !claude_prelaunch &&
       !input.failure_resume &&
       !childLaunchCancelled(input.workspace, input.attempt_id) &&
       !reviewSessionOf(input.workspace, input.attempt_id)
@@ -29653,6 +30020,12 @@ export function createScheduler(deps) {
         workspace: input.workspace,
         attempt_id: input.attempt_id
       });
+    }
+    if (
+      claude_prelaunch &&
+      !childLaunchCancelled(input.workspace, input.attempt_id)
+    ) {
+      deps.store.rollbackUnstartedAttempt(input.workspace, input.attempt_id);
     }
     if (agy_prelaunch) {
       rollbackUnstartedAgyReview(
@@ -30992,6 +31365,9 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'landing_deploy_wait' };
     }
     const agy_review = continuation.agy_review;
+    const claude_review = continuation.provider_receipt_resume
+      ? prior?.cause_detail?.claude_review
+      : null;
     if (
       prior?.cause_detail?.agy_review &&
       (!agy_review || agy_review.review.state !== 'reserved') &&
@@ -31655,6 +32031,14 @@ export function createScheduler(deps) {
           .join('\n');
       }
       const question = prior.leaf_limit_question;
+      if (claude_review?.candidate) {
+        return [
+          '같은 세션에서 중단된 Claude 구현 리뷰만 한 번 재개한다. 완료한 구현과 다른 리뷰를 반복하지 마라.',
+          `원래 호출 ${claude_review.launch_id}, run_id=${claude_review.run_id}, 검토 범위 ${claude_review.base}..${claude_review.head}, 원본 패킷 SHA-256 ${claude_review.packet_sha256}.`,
+          `review 스킬의 계정 전환 절차로 원래 예약·결과와 입력을 확인하고 같은 본문, ${claude_review.model}/${claude_review.effort}, account_number=${claude_review.candidate.number}로만 재개한다. 기시도 계정 번호 ${claude_review.tried.join(', ')}.`,
+          '완료·취소·입력 변경·결과 불명·후보 불일치 시 새 호출을 만들지 마라. 실행 전 기존 재시도 한도와 예약을 확인하고 같은 요청의 결과를 기록하라.'
+        ].join('\n');
+      }
       const resume_line =
         question?.ready && continuation.provider_receipt_resume
           ? default_work_recovery_policy.leafLimitResumeLine(
@@ -31709,6 +32093,7 @@ export function createScheduler(deps) {
     const result = await relaunchFromAttempt(workspace, prior, {
       prompt,
       ...(agy_review ? { agy_review } : {}),
+      ...(claude_review?.candidate ? { claude_review } : {}),
       ...(tool_fix_id || checked_return
         ? {
             before_launch: () => {
@@ -31892,6 +32277,26 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'handoff_pending' };
     }
     const review = prior?.cause_detail?.agy_review;
+    if (
+      prior?.cause_detail?.claude_review?.candidate &&
+      !continuation.provider_receipt_resume &&
+      q.auto_resume_pending.some(
+        (/** @type {import('./queue-store.js').AutoResumePending} */ pending) =>
+          pending.attempt_id === attempt_id
+      )
+    ) {
+      if (resume_in_flight.has(attempt_id)) {
+        return { ok: false, reason: 'bead_running' };
+      }
+      const outcome = await consumeProviderAutoResume(
+        workspace,
+        false,
+        attempt_id
+      );
+      return outcome.resumed_beads.includes(prior.bead_id)
+        ? { ok: true }
+        : { ok: false, reason: 'provider_gate' };
+    }
     const review_in_progress =
       prior?.agy_review_launch_id ||
       (review?.codex_review &&
@@ -32270,12 +32675,19 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {boolean} [deferred_only] - Reconcile retries deferred credential and review receipts.
+   * @param {string} [only_attempt] - A manual click consumes only its own reservation.
    * @returns {Promise<ProviderAutoResumeOutcome>}
    */
-  async function consumeProviderAutoResume(workspace, deferred_only = false) {
+  async function consumeProviderAutoResume(
+    workspace,
+    deferred_only = false,
+    only_attempt
+  ) {
     const snapshot = deps.store.snapshot(workspace);
     /** @type {string[]} */
-    const resumed_beads = await resumeAgyReviewReservations(workspace);
+    const resumed_beads = only_attempt
+      ? []
+      : await resumeAgyReviewReservations(workspace);
     /** @type {string[]} */
     const refusals = [];
     /** @type {string[]} */
@@ -32290,8 +32702,18 @@ export function createScheduler(deps) {
     const wait_reads = {};
     let consumed = resumed_beads.length > 0;
     for (const pending of snapshot.auto_resume_pending || []) {
+      if (only_attempt && pending.attempt_id !== only_attempt) {
+        continue;
+      }
       const current = deps.store.snapshot(workspace);
       const prior = current.attempts[pending.attempt_id];
+      if (
+        prior?.cause_detail?.claude_review?.candidate &&
+        !current.auto_advance
+      ) {
+        deferred_attempt_ids.push(pending.attempt_id);
+        continue;
+      }
       if (
         prior?.verify_repair &&
         !current.auto_merge &&
@@ -32306,6 +32728,7 @@ export function createScheduler(deps) {
       if (
         deferred_only &&
         prior?.cause !== 'provider_outage:credential' &&
+        !prior?.cause_detail?.claude_review?.candidate &&
         prior?.kind !== 'review_session'
       ) {
         continue;
@@ -32448,11 +32871,13 @@ export function createScheduler(deps) {
           !wait &&
           resume_kind !== 'account_switch' &&
           pending.account_removed !== true;
+        const claude_review = prior?.cause_detail?.claude_review?.candidate;
         const options = {
           continuation: /** @type {'auto'|'prior_attempt'|'prior_session'} */ (
             locked
               ? 'prior_attempt'
               : prior?.runner === 'agy' ||
+                  claude_review ||
                   prior?.leaf_limit_question?.ready ||
                   prior?.cause_detail?.agy_review
                 ? 'prior_session'
@@ -32461,6 +32886,7 @@ export function createScheduler(deps) {
           provider_auto_resume: true,
           provider_receipt_resume: true,
           resolve_provider_account:
+            !claude_review &&
             !credential_recovery &&
             !keep_claude_account &&
             pending.account === null,
@@ -32502,6 +32928,17 @@ export function createScheduler(deps) {
           pending.account !== activeAccountOf(prior)
         ) {
           result = { ok: false, reason: 'prior_attempt_locked' };
+        } else if (
+          claude_review &&
+          !(await canResumeClaudeReview(
+            workspace,
+            prior.attempt_id,
+            prior.cause_detail.claude_review,
+            claude_review.account,
+            claude_review.number
+          ))
+        ) {
+          result = { ok: false, reason: 'claude_review_recheck' };
         } else if (prior.kind === 'review_session') {
           result = await resumeLimitedReview(workspace, prior, pending);
         } else if (prior.disposition) {
@@ -32527,7 +32964,9 @@ export function createScheduler(deps) {
           !result.ok &&
           ((prior?.kind === 'review_session' &&
             result.reason === 'bead_running') ||
-            ((credential_recovery || prior?.kind === 'review_session') &&
+            ((credential_recovery ||
+              claude_review ||
+              prior?.kind === 'review_session') &&
               [
                 'slots_full',
                 'automatic_resume_disabled',
@@ -32535,6 +32974,19 @@ export function createScheduler(deps) {
               ].includes(result.reason || '')))
         ) {
           deferred_attempt_ids.push(pending.attempt_id);
+          continue;
+        }
+        if (
+          !result.ok &&
+          result.reason === 'claude_review_recheck' &&
+          deps.store.rebindClaudeReviewReceipt(
+            workspace,
+            pending,
+            prior.cause_detail.claude_review
+          ).ok
+        ) {
+          rebound_attempt_ids.push(pending.attempt_id);
+          consumed = true;
           continue;
         }
         deps.store.consumeAutoResumePending(workspace, pending);
@@ -35841,6 +36293,23 @@ export function createScheduler(deps) {
         ? {
             before_spawn: () =>
               checkRepairResume(workspace, options.repair_url, new_attempt_id)
+          }
+        : {}),
+      ...(options.claude_review
+        ? {
+            before_spawn: async () => {
+              const review = options.claude_review;
+              return resume_session_id === review.session_id &&
+                (await canResumeClaudeReview(
+                  workspace,
+                  attempt_id,
+                  review,
+                  review.candidate.account,
+                  review.candidate.number
+                ))
+                ? null
+                : 'claude_review_recheck';
+            }
           }
         : {}),
       ...(failure_resume
@@ -41350,6 +41819,7 @@ export function createScheduler(deps) {
     inspectExternalWaitOwner,
     settleExternalWaitReservations,
     consumeProviderAutoResume,
+    canResumeClaudeReview,
     reevaluateProviderSwitches,
     livePreemptPass,
     preemptRunningAttempt,

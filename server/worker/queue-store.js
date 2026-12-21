@@ -169,7 +169,7 @@
  * attempt off the Worker with ✕ (2026-10-01 stall-reconcile D7): the work is
  * kept, the attempt is settled `paused`, and no automatic continuation may
  * touch it again. Absent on every attempt nobody withdrew.
- * @property {{ reason?: string, command?: string|null, summary?: string|null, agy_review?: AgyReviewRecovery, [k: string]: unknown }|null} cause_detail -
+ * @property {{ reason?: string, command?: string|null, summary?: string|null, agy_review?: AgyReviewRecovery, claude_review?: ClaudeReview, [k: string]: unknown }|null} cause_detail -
  * What the fail-closed path actually caught, when the cause alone cannot say
  * it (UI-2o4z §2): the caught `reason` plus the simple command it matched
  * (`command` null for an interactive-question blocker). Every fail-closed path
@@ -7926,8 +7926,9 @@ function normalizeProviderHolds(value) {
 
 /**
  * @typedef {import('./provider-holds.js').ProviderHoldMember & { limit_kind?: string }} QueueProviderHoldMember
- * @typedef {{ limit_kind: string, attempt_ids: string[] }} CrossCandidateGroup
- * @typedef {{ account: string, group: CrossCandidateGroup }} PassedCrossCandidate
+ * @typedef {{ run_id: string, launch_id: string, session_id: string, model: string, effort: string, packet_sha256: string, base: string, head: string, failed: number, tried: number[], candidate?: {account:string, number:number, target_id:string, generation:number} }} ClaudeReview
+ * @typedef {{ limit_kind: string, attempt_ids: string[], review?: ClaudeReview }} CrossCandidateGroup
+ * @typedef {{ account: string, group: CrossCandidateGroup, number?: number }} PassedCrossCandidate
  * @typedef {NonNullable<ReturnType<ReturnType<typeof createProviderHoldStore>['find']>>} ProviderTargetLocation
  */
 
@@ -10429,7 +10430,7 @@ export function createQueueStore(options = {}) {
   }
 
   /**
-   * The limit kind a matching, resumable Codex leaf membership was held on.
+   * The limit kind a matching, resumable leaf membership was held on.
    * Legacy members inherit the target's observation.
    *
    * @param {Queue} next
@@ -10449,6 +10450,34 @@ export function createQueueStore(options = {}) {
       return null;
     }
     return member.limit_kind ?? target.limit_kind ?? 'account';
+  }
+
+  /**
+   * @param {Queue} q
+   * @param {Attempt} attempt
+   * @param {import('./provider-holds.js').GlobalProviderTarget} target
+   * @param {ClaudeReview} review
+   */
+  function claudeReviewHeld(q, attempt, target, review) {
+    return (
+      q.auto_advance &&
+      q.provider_hold_members[attempt.attempt_id]?.account === target.account &&
+      attempt.status === 'paused' &&
+      attempt.cause === 'provider_outage:usage_limit' &&
+      !attempt.control &&
+      !attempt.awaiting_user_present &&
+      !attempt.leaf_limit_question &&
+      !review.candidate &&
+      attempt.continuation_choice !== 'prior_attempt' &&
+      attempt.session_id === review.session_id &&
+      attempt.base_oid === review.base &&
+      attempt.stop_head_oid === review.head &&
+      target.kind === 'usage_limit' &&
+      target.detail === 'usage_limit' &&
+      target.model === review.model &&
+      !providerAutoResumeCapped(q.attempts, attempt) &&
+      isDeepStrictEqual(attempt.cause_detail?.claude_review, review)
+    );
   }
 
   /** @param {Attempt|undefined} attempt */
@@ -17098,7 +17127,7 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Read the repo's reactive switch inputs for the target's resumable Codex
+     * Read the repo's reactive switch inputs for the target's resumable
      * leaf members. Each limit kind has its own candidate eligibility.
      *
      * @param {string} workspace
@@ -17126,6 +17155,18 @@ export function createQueueStore(options = {}) {
       for (const attempt_id of Object.keys(q.provider_hold_members)) {
         const limit_kind = crossCandidateLimitKind(q, attempt_id, target);
         if (limit_kind === null) {
+          continue;
+        }
+        const attempt = q.attempts[attempt_id];
+        const review = attempt.cause_detail?.claude_review;
+        if (runner === 'claude' && review) {
+          if (claudeReviewHeld(q, attempt, target, review)) {
+            groups.set('review:' + attempt_id, {
+              limit_kind,
+              attempt_ids: [attempt_id],
+              review
+            });
+          }
           continue;
         }
         let group = groups.get(limit_kind);
@@ -17536,7 +17577,7 @@ export function createQueueStore(options = {}) {
       const generation = Math.max(1, provider_holds.generation());
       const cross_candidate = options.cross_candidate;
       const result = applyUnconditional(workspace, (next) => {
-        /** @type {Map<string, { limit_kind: string, account: string }>} */
+        /** @type {Map<string, { limit_kind: string, account: string, candidate?: ClaudeReview['candidate'] }>} */
         const passing_members = new Map();
         if (cross_candidate) {
           const { source, passed } = cross_candidate;
@@ -17551,10 +17592,44 @@ export function createQueueStore(options = {}) {
           ) {
             return false;
           }
-          for (const { account, group } of passed) {
+          for (const { account, group, number } of passed) {
             if (switchDecision(next, source.runner, account) === 'switch') {
               for (const attempt_id of group.attempt_ids) {
+                /** @type {ClaudeReview['candidate']} */
+                let candidate;
+                if (group.review) {
+                  const attempt = next.attempts[attempt_id];
+                  if (
+                    source.runner !== 'claude' ||
+                    !attempt ||
+                    next.provider_hold_members[attempt_id]?.runner !==
+                      source.runner ||
+                    !claudeReviewHeld(
+                      next,
+                      attempt,
+                      source.target,
+                      group.review
+                    ) ||
+                    !number ||
+                    !Number.isSafeInteger(number) ||
+                    number < 1 ||
+                    group.review.tried.includes(number)
+                  ) {
+                    continue;
+                  }
+                  candidate = {
+                    account,
+                    number,
+                    target_id: source.target.target_id,
+                    generation: source.generation
+                  };
+                } else if (
+                  next.attempts[attempt_id]?.cause_detail?.claude_review
+                ) {
+                  continue;
+                }
                 passing_members.set(attempt_id, {
+                  candidate,
                   limit_kind: group.limit_kind,
                   account
                 });
@@ -17680,6 +17755,19 @@ export function createQueueStore(options = {}) {
             continue;
           }
           recovered_attempt_ids.push(attempt_id);
+          const candidate = passing_members.get(attempt_id)?.candidate;
+          if (candidate && attempt.cause_detail?.claude_review) {
+            next.attempts[attempt_id] = makeAttempt({
+              ...attempt,
+              cause_detail: {
+                ...attempt.cause_detail,
+                claude_review: {
+                  ...attempt.cause_detail.claude_review,
+                  candidate
+                }
+              }
+            });
+          }
           const roster = listed[member.runner];
           const account_removed =
             member.cross_runner !== true &&
@@ -17893,6 +17981,56 @@ export function createQueueStore(options = {}) {
         return { ok: false, migrated: moves.length };
       }
       return { ok: true, migrated: moves.length };
+    },
+
+    /**
+     * Return an unlaunched review to its original probe in one queue write.
+     * Never recreate or edit a global hold after its generation has moved.
+     *
+     * @param {string} workspace
+     * @param {AutoResumePending} pending
+     * @param {ClaudeReview} expected
+     */
+    rebindClaudeReviewReceipt(workspace, pending, expected) {
+      return applyUnconditional(workspace, (next) => {
+        const { attempt_id } = pending;
+        const attempt = next.attempts[attempt_id];
+        const { candidate, ...review } = expected;
+        const source = candidate && provider_holds.find(candidate.target_id);
+        const index = next.auto_resume_pending.findIndex((entry) =>
+          isDeepStrictEqual(entry, pending)
+        );
+        if (
+          index < 0 ||
+          !candidate ||
+          source?.runner !== 'claude' ||
+          source.generation !== candidate.generation ||
+          source.target.kind !== 'usage_limit' ||
+          source.target.model !== review.model ||
+          !source.target.account ||
+          next.provider_hold_members[attempt_id] ||
+          !heldLimitLeaf(next, attempt_id, true) ||
+          !isDeepStrictEqual(attempt.cause_detail?.claude_review, expected)
+        ) {
+          return false;
+        }
+        next.auto_resume_pending.splice(index, 1);
+        next.provider_hold_members[attempt_id] = {
+          runner: 'claude',
+          target_id: candidate.target_id,
+          account: source.target.account,
+          cross_runner: true,
+          limit_kind: 'account',
+          auto_switch: null,
+          switch_ready_at: null,
+          switch_ready_account: null
+        };
+        next.attempts[attempt_id] = makeAttempt({
+          ...attempt,
+          cause_detail: { ...attempt.cause_detail, claude_review: review }
+        });
+        return true;
+      });
     },
 
     /**

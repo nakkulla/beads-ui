@@ -2259,6 +2259,25 @@ describe('worker/attach construction + live loop (F1)', () => {
     expect(second).toHaveBeenCalledExactlyOnceWith(path.resolve(other));
   });
 
+  test('checks held Claude reviews only for a Claude login switch', async () => {
+    const probeClaudeReviews = vi.fn(async () => {});
+    __registerWorkerAttachmentForTest(
+      WS,
+      /** @type {any} */ ({
+        scheduler: { reevaluateProviderSwitches: vi.fn(async () => {}) },
+        providerHealth: { probeClaudeReviews }
+      })
+    );
+
+    notifyAccountSwitched('codex');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(probeClaudeReviews).not.toHaveBeenCalled();
+    notifyAccountSwitched('claude');
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(probeClaudeReviews).toHaveBeenCalledTimes(1);
+  });
+
   test('passes execution overrides through the resume attachment boundary', async () => {
     const resume = vi.fn(async () => ({ ok: true, attempt_id: 'att-10' }));
     __registerWorkerAttachmentForTest(

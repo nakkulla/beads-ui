@@ -41,6 +41,7 @@ import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
 } from '../timing-settings.js';
+import { createAccountCatalog } from './account-catalog.js';
 import { validateAdmission } from './admission.js';
 import * as agyAccountModule from './agy-active-account.js';
 import { agySlotDigest } from './agy-active-account.js';
@@ -15291,6 +15292,545 @@ describe('scheduler provider hold and recovery', () => {
   const AGY_RESET = '2026-12-06T01:00:00Z';
   const reviewed_head = 'a'.repeat(40);
   const reviewed_base = 'b'.repeat(40);
+
+  function claudeReviewFixture() {
+    const attempt_id = 'codex-parent';
+    const launch_id = 'b1-implementation-review-1';
+    const run_id = '49340fe6-f575-4374-959f-8fc6203b706e';
+    const repo = fs.realpathSync(tmp_state);
+    const dir = path.join(
+      codexAttemptHomeDir(WS, attempt_id),
+      'state',
+      'claude-runner-outer',
+      'runs',
+      run_id
+    );
+    const packet = `Claude-Packet: caller=review mode=review launch-id=${launch_id}\nTarget diff ${reviewed_base}..${reviewed_head}\n`;
+    const request = {
+      launch_id,
+      caller: 'review',
+      mode: 'review',
+      model: 'opus',
+      effort: 'high',
+      cwd: path.join(repo, '.worktrees', '.review', launch_id),
+      packet_sha256: createHash('sha256').update(packet).digest('hex')
+    };
+    const result = {
+      launch_id,
+      transport: 'claude_runner',
+      mode: 'review',
+      process_started: true,
+      requested_model: 'opus',
+      requested_effort: 'high',
+      account_number: 1,
+      error_code: 'usage_limit'
+    };
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const packet_file = path.join(dir, 'packet.txt');
+    fs.writeFileSync(packet_file, packet, { mode: 0o600 });
+    fs.writeFileSync(path.join(dir, 'request.json'), JSON.stringify(request), {
+      mode: 0o600
+    });
+    fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify(result), {
+      mode: 0o600
+    });
+    const envelope = {
+      outer_transport: 'claude_runner_outer',
+      run_id,
+      launch_id,
+      terminal: true,
+      state: 'result_ready',
+      bridge_result: result
+    };
+    const log_path = beadSessionLogPath(WS, 'B1', attempt_id);
+    fs.mkdirSync(path.dirname(log_path), { recursive: true });
+    fs.writeFileSync(
+      log_path,
+      JSON.stringify({
+        type: 'item.completed',
+        item: {
+          type: 'command_execution',
+          command: 'outer_lifecycle.py status --run-id ' + run_id,
+          aggregated_output: JSON.stringify(envelope)
+        }
+      }) + '\n'
+    );
+    const clock = {
+      now: 1000,
+      head: reviewed_head,
+      active: 'held@example.com',
+      pct: 10
+    };
+    const store = makeQueueStore({ now: () => clock.now });
+    const listClaude = vi.fn(async () => ({
+      ok: /** @type {const} */ (true),
+      active_key: clock.active,
+      accounts: ['held@example.com', 'ready@example.com'].map((key, i) => ({
+        key,
+        email: key,
+        number: i + 1,
+        status: 'ok',
+        windows: [{ key: '5h', pct: i ? clock.pct : 100, resetsAt: null }]
+      }))
+    }));
+    const catalog = createAccountCatalog({
+      listClaude,
+      listCodex: async () => ({ ok: false, error: 'unavailable' })
+    });
+    const probe = vi.fn(
+      makeFixtureSpawn({
+        lines: [
+          JSON.stringify({ type: 'result', is_error: false, result: 'ok' })
+        ],
+        exit: 0
+      })
+    );
+    const health = createProviderHealth({
+      store,
+      accountCatalog: catalog,
+      now: () => clock.now,
+      spawnImpl: probe,
+      acquireClaudeLaunch: async () => () => {},
+      resolveCswapPath: () => '/bin/cswap',
+      setTimeoutImpl: () => ({}),
+      clearTimeoutImpl: () => {},
+      catalog: /** @type {any} */ ({
+        runners: {
+          claude: {
+            command: 'claude',
+            efforts: [],
+            models: { opus: { id: 'claude-opus-4-8' } }
+          }
+        }
+      })
+    });
+    const options = {
+      config: { B1: { repo, model: 'sol', effort: 'high' } },
+      store,
+      providerHealth: health,
+      sessionLog: createSessionLog(),
+      probePid: () => ({ alive: false, started_at: null }),
+      now: () => clock.now,
+      ...accountDeps({
+        accountCatalog: { ...catalog, ...accountDeps().accountCatalog }
+      }),
+      gitRun: async (/** @type {string[]} */ args) => ({
+        code: 0,
+        stdout: args.includes('--abbrev-ref')
+          ? 'B1'
+          : args[0] === 'rev-parse'
+            ? clock.head
+            : '',
+        stderr: ''
+      })
+    };
+    const env = setup(options);
+    health.register(WS, {
+      onPending: env.scheduler.consumeProviderAutoResume,
+      canResumeClaudeReview: env.scheduler.canResumeClaudeReview,
+      onSwitchReady: env.scheduler.reevaluateProviderSwitches
+    });
+    health.sync(WS);
+    onTestFinished(() => health.stop(WS));
+    store.setAutoAdvance(WS, true);
+    allowSwitchAccounts(store, 'claude', ['ready@example.com']);
+    seedProviderAttempt(store, attempt_id, 'B1', {
+      repo,
+      runner: 'codex',
+      model: 'sol',
+      requested_model_id: 'gpt-6.2-sol',
+      effort: 'high',
+      speed: 'default',
+      target_base: 'main',
+      session_id: 'codex-session',
+      base_oid: reviewed_base,
+      log_path,
+      codex_account: 'parent',
+      exec_values: { ...resumableExecValues(), orchestration_model: 'sol' }
+    });
+    const hold = () =>
+      env.scheduler.holdAttempt(WS, attempt_id, 'B1', null, {
+        outage: {
+          detail: 'usage_limit',
+          scope: 'account',
+          message: 'claude_runner usage_limit',
+          resets_at: null
+        },
+        account: 'held@example.com',
+        target: { runner: 'claude', model: 'opus', limit_kind: 'account' }
+      });
+    return {
+      ...env,
+      hold,
+      clock,
+      health,
+      catalog,
+      probe,
+      packet_file,
+      request,
+      launch_id,
+      attempt_id,
+      options,
+      listClaude,
+      log_path,
+      envelope
+    };
+  }
+
+  test('recovers a verified Claude review account limit from the stopped Codex session log', async () => {
+    const env = claudeReviewFixture();
+    const verified = {
+      bound: true,
+      terminal: true,
+      state: 'result_ready',
+      error_code: 'usage_limit',
+      mismatches: [],
+      envelope: env.envelope
+    };
+    fs.writeFileSync(
+      env.log_path,
+      [
+        {
+          type: 'item.completed',
+          item: {
+            type: 'command_execution',
+            command:
+              'codex-relay.py verify --provider claude --run-id ' +
+              env.envelope.run_id,
+            aggregated_output: JSON.stringify(verified)
+          }
+        },
+        {
+          type: 'item.completed',
+          item: { type: 'agent_message', text: '대기 · recovery:provider' }
+        },
+        { type: 'turn.completed' }
+      ]
+        .map((event) => JSON.stringify(event))
+        .join('\n') + '\n'
+    );
+    env.store.updateAttempt(WS, {
+      attempt_id: env.attempt_id,
+      patch: { pid: 4242, started_at: 900 }
+    });
+
+    await env.scheduler.reconcile(WS);
+
+    expect(env.store.snapshot(WS).attempts[env.attempt_id]).toMatchObject({
+      status: 'paused',
+      cause: 'provider_outage:usage_limit',
+      auto_resume_refused: null
+    });
+    await vi.waitFor(() => expect(env.runner.spawnOrder).toEqual(['B1']));
+    expect(env.runner.spawnedBead('B1').prompt).toContain(env.launch_id);
+  });
+
+  test('probes an allowed Claude review account on hold entry and resumes only the interrupted Opus review', async () => {
+    const env = claudeReviewFixture();
+    seedProviderAttempt(env.store, 'other', 'B2');
+    registerProviderHold(env.store, 'other', 'usage_limit', 'held@example.com');
+
+    await env.hold();
+
+    expect(
+      env.probe.mock.calls.map(([, args]) => [
+        args[1],
+        args[args.indexOf('--model') + 1]
+      ])
+    ).toEqual([['ready@example.com', 'claude-opus-4-8']]);
+    expect(env.runner.spawnOrder).toEqual(['B1']);
+    expect(env.runner.settingsFor('B1')).toMatchObject({
+      resume_session_id: 'codex-session',
+      env: { CODEX_HOME: '/state/codex-homes/parent' }
+    });
+    const prompt = env.runner.spawnedBead('B1').prompt;
+    expect(prompt).toContain(env.launch_id);
+    expect(prompt).toContain(env.request.packet_sha256);
+    expect(prompt).toContain('account_number=2');
+    expect(
+      env.store.snapshot(WS).provider_hold.claude.targets[0].attempt_ids
+    ).toEqual(['other']);
+    expect(env.store.snapshot(WS).provider_hold.claude.targets[0].account).toBe(
+      'held@example.com'
+    );
+  });
+
+  test('rechecks a Claude review account once when a new active login appears before the scheduled probe', async () => {
+    const env = claudeReviewFixture();
+    env.clock.pct = 100;
+    await env.hold();
+    const held = env.store.snapshot(WS).provider_hold.claude.targets[0];
+    expect(env.probe).not.toHaveBeenCalled();
+    expect(env.runner.spawnOrder).toEqual([]);
+
+    env.clock.now += 100;
+    env.clock.active = 'ready@example.com';
+    env.clock.pct = 5;
+    await Promise.all([env.catalog.listClaude(), env.catalog.listClaude()]);
+    await vi.waitFor(() => expect(env.runner.spawnOrder).toEqual(['B1']));
+    await env.catalog.listClaude();
+    await env.scheduler.consumeProviderAutoResume(WS);
+
+    expect(env.clock.now).toBeLessThan(Number(held.next_probe_at));
+    expect(env.probe).toHaveBeenCalledTimes(1);
+    expect(env.runner.spawnOrder).toEqual(['B1']);
+    expect(env.store.snapshot(WS).auto_resume_pending).toEqual([]);
+  });
+
+  test('recovers an existing Claude review hold from its original evidence after reattachment', async () => {
+    const env = claudeReviewFixture();
+    env.clock.pct = 100;
+    await env.hold();
+    env.health.stop(WS);
+    env.store.updateAttempt(WS, {
+      attempt_id: env.attempt_id,
+      patch: {
+        cause_detail: {
+          kind: 'provider_outage',
+          message: 'claude_runner usage_limit'
+        }
+      }
+    });
+
+    await env.health.start(WS);
+    env.clock.pct = 5;
+    await env.health.probeClaudeReviews();
+
+    expect(env.runner.spawnOrder).toEqual(['B1']);
+    expect(env.runner.spawnedBead('B1').prompt).toContain(env.launch_id);
+  });
+
+  test('preserves the reserved Claude review across a restart and concurrent manual and automatic resumes', async () => {
+    const env = claudeReviewFixture();
+    env.health.register(WS, {
+      canResumeClaudeReview: env.scheduler.canResumeClaudeReview
+    });
+    await env.hold();
+    expect(env.store.snapshot(WS).auto_resume_pending).toHaveLength(1);
+    env.health.stop(WS);
+    const cold = setup({
+      ...env.options,
+      store: makeQueueStore(),
+      providerHealth: undefined
+    });
+    cold.store.setAutoAdvance(WS, true);
+
+    await Promise.all([
+      cold.scheduler.resume(WS, env.attempt_id, { job_retry_authorized: true }),
+      cold.scheduler.consumeProviderAutoResume(WS),
+      cold.scheduler.consumeProviderAutoResume(WS)
+    ]);
+    await cold.scheduler.consumeProviderAutoResume(WS);
+
+    expect(cold.runner.spawnOrder).toEqual(['B1']);
+    expect(cold.runner.spawnedBead('B1').prompt).toContain(env.launch_id);
+    expect(cold.store.snapshot(WS).auto_resume_pending).toEqual([]);
+  });
+
+  test.each(['consume', 'before spawn'])(
+    'restores the Claude review hold when the candidate fills at %s and recovers on reset',
+    async (stage) => {
+      const env = claudeReviewFixture();
+      env.health.register(WS, {
+        canResumeClaudeReview: env.scheduler.canResumeClaudeReview
+      });
+      await env.hold();
+      const reserved = env.store.snapshot(WS);
+      expect(reserved.auto_resume_pending).toHaveLength(1);
+      const source = reserved.provider_hold.claude.targets[0];
+      const read = env.listClaude.getMockImplementation();
+      env.listClaude.mockImplementation(async () => {
+        if (
+          stage === 'consume' ||
+          Object.values(env.store.snapshot(WS).attempts).some(
+            (child) => child.resumed_from === env.attempt_id
+          )
+        ) {
+          env.clock.pct = 100;
+        }
+        return /** @type {NonNullable<typeof read>} */ (read)();
+      });
+
+      await env.scheduler.consumeProviderAutoResume(WS);
+
+      const held = env.store.snapshot(WS);
+      expect(env.runner.spawnOrder).toEqual([]);
+      expect(held.provider_hold_members[env.attempt_id]).toMatchObject({
+        runner: 'claude',
+        cross_runner: true,
+        account: 'held@example.com',
+        target_id: source.target_id
+      });
+      expect(held.provider_hold.claude.targets[0].next_probe_at).toBe(
+        source.next_probe_at
+      );
+      expect(
+        held.attempts[env.attempt_id].cause_detail?.claude_review?.candidate
+      ).toBeUndefined();
+      expect(held.auto_resume_pending).toEqual([]);
+      env.health.register(WS, {
+        onPending: env.scheduler.consumeProviderAutoResume
+      });
+      env.health.probeNow('claude');
+      await vi.waitFor(() => expect(env.runner.spawnOrder).toEqual(['B1']));
+      expect(env.runner.settingsFor('B1').resume_session_id).toBe(
+        'codex-session'
+      );
+    }
+  );
+
+  test('keeps the scheduled Claude probe after an unexpected candidate model and recovers on the original account', async () => {
+    const env = claudeReviewFixture();
+    env.probe.mockImplementationOnce(
+      makeFixtureSpawn({
+        lines: [
+          JSON.stringify({
+            type: 'system',
+            subtype: 'init',
+            model: 'claude-sonnet-4-8'
+          }),
+          JSON.stringify({ type: 'result', is_error: false, result: 'ok' })
+        ]
+      })
+    );
+
+    await env.hold();
+
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(
+      env.store.snapshot(WS).provider_hold.claude.targets[0].next_probe_at
+    ).toBeGreaterThan(env.clock.now);
+    expect(env.health.probeNow('claude')).toEqual({ armed: 1, eligible: 1 });
+    await vi.waitFor(() => expect(env.runner.spawnOrder).toEqual(['B1']));
+    expect(env.probe.mock.calls.map(([, args]) => args[1])).toEqual([
+      'ready@example.com',
+      'held@example.com'
+    ]);
+  });
+
+  test.each([
+    'wait',
+    'pinned',
+    'forbidden',
+    'missing account',
+    'tried',
+    'disabled',
+    'failed lookup',
+    'ambiguous evidence'
+  ])('keeps Claude review account probing idle with %s', async (condition) => {
+    const env = claudeReviewFixture();
+    if (condition === 'wait') {
+      allowSwitchAccounts(env.store, 'claude', ['ready@example.com'], {
+        mode: 'wait'
+      });
+    } else if (condition === 'forbidden') {
+      allowSwitchAccounts(env.store, 'claude', ['denied@example.com']);
+    } else if (condition === 'pinned') {
+      env.store.updateAttempt(WS, {
+        attempt_id: env.attempt_id,
+        patch: { continuation_choice: 'prior_attempt' }
+      });
+    } else if (condition === 'disabled') {
+      env.store.setAutoAdvance(WS, false);
+    } else if (condition === 'failed lookup') {
+      env.listClaude.mockRejectedValue(new Error('unavailable'));
+    } else if (condition === 'missing account') {
+      env.listClaude.mockResolvedValue({
+        ok: true,
+        active_key: env.clock.active,
+        accounts: []
+      });
+    } else if (condition === 'tried') {
+      const issue = await env.bd.readIssue('B1');
+      env.bd.readIssue = async () => ({
+        ...issue,
+        notes:
+          'impl_retry_reservation ' +
+          JSON.stringify({
+            attempt: env.attempt_id,
+            unit: 'review:implementation:' + env.launch_id,
+            failed_call: env.launch_id,
+            class: 'claude_account_switch',
+            account: { number: 2, tried: [1] }
+          })
+      });
+    } else {
+      fs.appendFileSync(env.packet_file, 'different input');
+    }
+
+    await env.hold();
+    await env.health.probeClaudeReviews();
+
+    expect(env.probe.mock.calls).toHaveLength(0);
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(env.store.snapshot(WS).provider_hold_members).toHaveProperty(
+      env.attempt_id
+    );
+  });
+
+  test.each([
+    'packet',
+    'checkout',
+    'session',
+    'human',
+    'policy',
+    'cancel',
+    'generation',
+    'completed',
+    'prior account'
+  ])(
+    'retains the Claude review hold when the probe races a change to %s',
+    async (change) => {
+      const env = claudeReviewFixture();
+      const spawn = env.probe.getMockImplementation();
+      env.probe.mockImplementationOnce((...args) => {
+        if (change === 'packet') {
+          fs.appendFileSync(env.packet_file, 'new input');
+        } else if (change === 'checkout') {
+          env.clock.head = 'd'.repeat(40);
+        } else if (change === 'policy') {
+          allowSwitchAccounts(env.store, 'claude', ['different@example.com']);
+        } else if (change === 'generation') {
+          const target = env.store.providerHolds.holds().claude.targets[0];
+          env.store.providerHolds.update(target.target_id, {
+            last_error: 'newer rejection'
+          });
+        } else if (change === 'completed') {
+          env.bd.readIssue = async () => ({
+            status: 'open',
+            metadata: { impl_review: 'opus@' + reviewed_head }
+          });
+        } else if (change === 'prior account') {
+          env.clock.active = 'other@example.com';
+          env.listClaude.mockResolvedValue({
+            ok: true,
+            active_key: env.clock.active,
+            accounts: []
+          });
+        } else {
+          env.store.updateAttempt(WS, {
+            attempt_id: env.attempt_id,
+            patch:
+              change === 'session'
+                ? { session_id: 'different' }
+                : change === 'human'
+                  ? { awaiting_user_present: true }
+                  : { dismissed_at: env.clock.now }
+          });
+        }
+        return /** @type {NonNullable<typeof spawn>} */ (spawn)(...args);
+      });
+
+      await env.hold();
+
+      expect(env.probe).toHaveBeenCalledOnce();
+      expect(env.runner.spawnOrder).toEqual([]);
+      expect(env.store.snapshot(WS).provider_hold_members).toHaveProperty(
+        env.attempt_id
+      );
+      expect(env.store.snapshot(WS).auto_resume_pending).toEqual([]);
+    }
+  );
 
   /** @param {{pending?: boolean, missing_checkout?: boolean, dead?: boolean, unreadable_slots?: boolean}} [conditions] */
   function codexReviewRecoveryFixture(conditions = {}) {

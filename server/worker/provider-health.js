@@ -117,6 +117,7 @@ function targetKey(runner, generation, target_id) {
  * @property {any} [notify]
  * @property {(workspace: string) => Promise<any>} [onPending]
  * @property {(workspace: string, accounts?: Account[]) => Promise<void>} [onSwitchReady]
+ * @property {ReturnType<typeof import('./scheduler.js').createScheduler>['canResumeClaudeReview']} [canResumeClaudeReview]
  * @property {(workspace: string) => Promise<any>|any} [tick]
  */
 
@@ -352,6 +353,9 @@ export function createProviderHealth(deps) {
   // `timers` alone cannot answer this (release spec §3.3).
   /** @type {Set<string>} */
   const in_flight = new Set();
+  // A candidate check leaves the original probe timer and its backoff intact.
+  /** @type {Map<string, Promise<void>>} */
+  const review_checks = new Map();
   // A new attachment must not inherit work selected before its detach.
   /** @type {Map<string, symbol>} */
   const active_workspaces = new Map();
@@ -452,6 +456,9 @@ export function createProviderHealth(deps) {
    */
   function refreshUsageTargets(accounts, active_key) {
     const changed = loginChanged('claude', active_key);
+    if (changed && active_key) {
+      void probeClaudeReviews();
+    }
     for (const workspace of active_workspaces.keys()) {
       void (changed
         ? reevaluateSwitches(workspace)
@@ -502,7 +509,7 @@ export function createProviderHealth(deps) {
       const reset_at = resets.length ? Math.min(...resets) : null;
       const hint = JSON.stringify([available, reset_at]);
       const key = targetKey('claude', hold.generation, target.target_id);
-      if (catalog_hints.get(key) === hint) {
+      if (catalog_hints.get(key) === hint || review_checks.has(key)) {
         continue;
       }
       const entry = timers.get(key);
@@ -852,6 +859,18 @@ export function createProviderHealth(deps) {
     }
     const parsed = parseProbeOutput(result.stdout);
     if (result.code === 0 && parsed && parsed.result.is_error === false) {
+      if (
+        runner === 'claude' &&
+        target.review &&
+        parsed.events.some(
+          (event) =>
+            event.type === 'system' &&
+            event.subtype === 'init' &&
+            event.model !== argv.args[argv.args.indexOf('--model') + 1]
+        )
+      ) {
+        return { ok: false, outage: null, error: 'probe_model_mismatch' };
+      }
       return { ok: true, outage: null, error: '' };
     }
     let account_row = null;
@@ -1377,14 +1396,22 @@ export function createProviderHealth(deps) {
    * Capture the eligible attachments at the failed-account rejection.
    *
    * @param {GlobalProviderTarget} target
+   * @param {boolean} [reviews_only]
    * @returns {Map<string, symbol>}
    */
-  function crossCandidateWorkspaces(target) {
+  function crossCandidateWorkspaces(target, reviews_only = false) {
     /** @type {Map<string, symbol>} */
     const workspaces = new Map();
     for (const [workspace, attachment] of active_workspaces) {
       try {
-        if (deps.store.crossCandidateInputs(workspace, target)) {
+        const inputs = deps.store.crossCandidateInputs(workspace, target);
+        if (
+          inputs &&
+          (!reviews_only ||
+            inputs.groups.some(
+              (/** @type {CrossCandidateGroup} */ group) => group.review
+            ))
+        ) {
           workspaces.set(workspace, attachment);
         }
       } catch (err) {
@@ -1400,8 +1427,13 @@ export function createProviderHealth(deps) {
    *
    * @param {ProviderTargetLocation} source
    * @param {Map<string, symbol>} workspaces
+   * @param {boolean} [reviews_only]
    */
-  async function probeCrossCandidates(source, workspaces) {
+  async function probeCrossCandidates(
+    source,
+    workspaces,
+    reviews_only = false
+  ) {
     const runner = source.runner;
     /** @type {Account[]} */
     let accounts;
@@ -1440,9 +1472,41 @@ export function createProviderHealth(deps) {
         /** @type {PassedCrossCandidate[]} */
         const passed = [];
         groups: for (const group of inputs.groups) {
+          const review = group.review;
+          if (reviews_only && !review) {
+            continue;
+          }
+          const eligible = review
+            ? accounts.filter(
+                (row) =>
+                  typeof row.number === 'number' &&
+                  Number.isSafeInteger(row.number) &&
+                  row.number > 0 &&
+                  accounts.filter(
+                    (other) =>
+                      other.key === row.key || other.number === row.number
+                  ).length === 1
+              )
+            : accounts;
+          if (
+            review &&
+            !eligible.some(
+              (row) =>
+                row.key === target.account && row.number === review.failed
+            )
+          ) {
+            continue;
+          }
+          const candidates = review
+            ? eligible.filter(
+                (row) =>
+                  typeof row.number === 'number' &&
+                  !review.tried.includes(row.number)
+              )
+            : accounts;
           while (active_workspaces.get(workspace) === attachment) {
             const candidate = selectCodexSwitchCandidate({
-              accounts,
+              accounts: candidates,
               allowed: inputs.allowed,
               policy: { candidate_order: inputs.candidate_order },
               held_accounts: inputs.held_accounts,
@@ -1456,11 +1520,35 @@ export function createProviderHealth(deps) {
               break;
             }
             const account = candidate.key;
-            let outcome = probed.get(account);
+            const validate = hooksFor(workspace).canResumeClaudeReview;
+            const eligibleReview = async () =>
+              !review ||
+              Boolean(
+                candidate.number &&
+                (await validate?.(
+                  workspace,
+                  group.attempt_ids[0],
+                  review,
+                  account,
+                  candidate.number
+                ))
+              );
+            const probe_key = review
+              ? JSON.stringify(['review', account])
+              : account;
+            let outcome = probed.get(probe_key);
             if (outcome === undefined) {
+              if (
+                review &&
+                (!(await eligibleReview()) ||
+                  active_workspaces.get(workspace) !== attachment)
+              ) {
+                break;
+              }
               try {
                 const result = await probeTarget(probeCwd(target), runner, {
                   model: target.model,
+                  review: Boolean(review),
                   account
                 });
                 outcome = result.ok
@@ -1472,10 +1560,18 @@ export function createProviderHealth(deps) {
                 log('cross candidate probe failed for %s: %o', account, err);
                 outcome = 'failure';
               }
-              probed.set(account, outcome);
+              probed.set(probe_key, outcome);
             }
             if (outcome === 'pass') {
-              passed.push({ account, group });
+              if (!review || (await eligibleReview())) {
+                passed.push({
+                  account,
+                  group,
+                  ...(review && candidate.number
+                    ? { number: candidate.number }
+                    : {})
+                });
+              }
               break;
             }
             if (outcome === 'failure') {
@@ -1588,6 +1684,44 @@ export function createProviderHealth(deps) {
   }
 
   /**
+   * @param {string} [target_id] - Only the newly held target on entry.
+   */
+  async function probeClaudeReviews(target_id) {
+    for (const target of holds.holds().claude?.targets || []) {
+      if (target_id && target.target_id !== target_id) {
+        continue;
+      }
+      const source = holds.find(target.target_id);
+      if (
+        !source ||
+        target.kind !== 'usage_limit' ||
+        target.detail !== 'usage_limit' ||
+        !target.account
+      ) {
+        continue;
+      }
+      const key = targetKey('claude', source.generation, target.target_id);
+      const workspaces = crossCandidateWorkspaces(target, true);
+      if (!workspaces.size || in_flight.has(key)) {
+        continue;
+      }
+      let check = review_checks.get(key);
+      if (!check) {
+        check = Promise.resolve()
+          .then(() => probeCrossCandidates(source, workspaces, true))
+          .catch((err) => {
+            log('Claude review candidate check failed: %o', err);
+          })
+          .finally(() => {
+            review_checks.delete(key);
+          });
+        review_checks.set(key, check);
+      }
+      await check;
+    }
+  }
+
+  /**
    * Execute one scheduled target transition and then resynchronize timers.
    *
    * @param {string} runner
@@ -1614,6 +1748,10 @@ export function createProviderHealth(deps) {
     /** @type {Awaited<ReturnType<typeof probeTarget>>} */
     let result;
     try {
+      const checking = review_checks.get(probe_key);
+      if (checking) {
+        await checking;
+      }
       if (isAgyReviewTarget(runner, live_target)) {
         await runAgyReviewProbe(located);
         return;
@@ -2357,6 +2495,7 @@ export function createProviderHealth(deps) {
     },
 
     probeNow,
+    probeClaudeReviews,
     probeArgv,
     probeTarget
   };

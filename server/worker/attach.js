@@ -1670,6 +1670,10 @@ export function createWorkerAttachment(workspace_root, options = {}) {
        */
       sync(workspace) {
         providerHealth?.sync(workspace);
+      },
+      /** @param {string} target_id */
+      async probeClaudeReviews(target_id) {
+        await providerHealth?.probeClaudeReviews(target_id);
       }
     },
     // The WHOLE bd surface, `createBdMetadata`'s readers included. `readIssue`
@@ -1835,6 +1839,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       timeline,
       notify,
       onPending: (workspace) => scheduler.consumeProviderAutoResume(workspace),
+      canResumeClaudeReview: scheduler.canResumeClaudeReview,
       onSwitchReady: (workspace, accounts) =>
         scheduler.reevaluateProviderSwitches(workspace, accounts),
       tick: (workspace) => scheduler.tick(workspace)
@@ -4016,9 +4021,21 @@ export async function reevaluateWorkerProviderSwitches(workspace_root) {
  * own switch (UI-np4t §4.4-1). Each workspace runs on its own; one failing
  * pass never stops the others.
  *
+ * @param {import('../routes/account-switch.js').SwitchProvider} [provider]
  * @returns {Promise<void>}
  */
-export async function followWorkerActiveAccounts() {
+export async function followWorkerActiveAccounts(provider) {
+  if (provider === 'claude') {
+    // Production attachments share one controller across workspaces.
+    const controllers = new Set(
+      [...ATTACHMENTS.values()].map((att) => att.providerHealth)
+    );
+    for (const health of controllers) {
+      void health?.probeClaudeReviews?.().catch((err) => {
+        log('Claude review switch check failed: %o', err);
+      });
+    }
+  }
   await Promise.all(
     [...ATTACHMENTS].map(([key, att]) =>
       Promise.resolve()
@@ -4030,7 +4047,7 @@ export async function followWorkerActiveAccounts() {
   );
 }
 
-subscribeAccountSwitched(() => followWorkerActiveAccounts());
+subscribeAccountSwitched(followWorkerActiveAccounts);
 
 /**
  * Confirm the Bead is readable when a workspace has no live scheduler
