@@ -1538,6 +1538,38 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `remaining` (parallel plus serial entry count). All skipped means
   `applied: false` without a write. A conflict requires a new selection. Invalid
   lists return `bad_request`.
+- On an opted-in Worker window, both implementation lanes expose
+  `attempt.continuity` with `phase`, `slot`, optional `question` and `reason`.
+  The phases are `work`, `conversation`, `waiting`, `pausing`, `paused`,
+  `resuming`, `closing` and `closed`. Only a confirmed stop releases the slot. A
+  pause in progress replies with `pending: true` and `paused: false`. Explicit
+  resume returns to the original question if still open. Withdrawal keeps the
+  worktree and ends automatic return. The session identity, draft, decisions and
+  operation requests remain private. A direct user session retains its existing
+  controls.
+- `discord_delivery` has a `state` of `pending`, `sent`, `failed` or `unknown`
+  and an optional confirmed thread `url`. The GET response from
+  `/api/worker/notice-owner/cutover` preserves the legacy fields and adds
+  `continuity` with the workspace identity, ledger epoch and separate
+  `history_seq` and `hub_seq` boundaries. States are `prepared`, `active` and
+  `frozen`. The local hub checks the current resolution opening with
+  `GET /api/worker/session-question`, submits a reply to
+  `POST /api/worker/session-reply` and reads the original receipt from
+  `GET /api/worker/session-reply/status` with `root_dir`, `event_id` and
+  `reply_id`. An unconfirmed reply has no boolean `accepted` value. Local
+  `POST /api/worker/notice-owner/rollback` freezes the original boundary. Local
+  `POST /api/worker/notice-owner/prepare` can reactivate that same boundary once
+  both services have confirmed the frozen coordinates. A live session can expose
+  `continuity.disposition` as `hold` or `takeover`. Before accepting an answer
+  the Worker compares the hub's current reservation (`reply_current`,
+  `action_key`, `reply_id`, `reply_user_id`, and the SHA-256 of the exact UTF-8
+  answer text in `reply_text_sha256`) against the original message, thread,
+  session, generation, attempt and question. Shared resolutions must also match
+  the opening's `operation`, `failure_id` and `call_id`. A legacy steerable
+  window uses the public owner connection. A dedicated window accepts a late
+  Codex choice only when the hub recovers the original `closed_unanswered` call.
+  A paused choice stays private until explicit resume. Loss of the submission
+  acknowledgement permits only a status lookup using the same operation ID.
 - `worker-attempt-pause` payload: `{ attempt_id, require_durable? }` — pauses
   (⏸) a running attempt while preserving its resumable state. Reply
   `{ attempt_id, paused, phase, reason }` exposes the durable control phase

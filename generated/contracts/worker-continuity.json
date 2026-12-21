@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "worker_continuity": {
+    "version": 1,
+    "operations": [
+      "probe",
+      "status",
+      "observe",
+      "enter",
+      "answer",
+      "pause",
+      "resume",
+      "close",
+      "delivery-status",
+      "cutover",
+      "rollback",
+      "ingest",
+      "bridge"
+    ],
+    "agents": [
+      "claude",
+      "codex",
+      "agy"
+    ],
+    "outcomes": [
+      "completed",
+      "in_progress",
+      "refused",
+      "unknown"
+    ],
+    "modes": [
+      "legacy",
+      "discord_only",
+      "frozen"
+    ],
+    "control_env": "BDUI_SESSION_CONTROL",
+    "marker": "@bdui_worker_attempt",
+    "instruction_prefixes": {
+      "enter": "[worker] conversation ",
+      "resume": "[worker] resume "
+    },
+    "result_record_versions": [
+      1
+    ]
+  }
+}

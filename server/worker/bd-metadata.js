@@ -58,6 +58,8 @@ import { RECEIPT_METADATA_KEYS } from './receipt-check.js';
  *   unsetMetadata: (bead_id: string, key: string) => Promise<void>,
  *   readMetadata: (bead_id: string, key: string) => Promise<string|null>,
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
+ *   ensureWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<boolean>,
+ *   releaseWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<boolean>,
  *   readStatus: (bead_id: string) => Promise<string|null>,
  *   readIssue: (bead_id: string) => Promise<Record<string, any>>,
  *   findIssue: (bead_id: string) => Promise<Record<string, any>|null>,
@@ -91,12 +93,16 @@ export function createBdMetadata(deps = {}) {
    *
    * @param {string[]} args
    * @param {any} [options]
+   * @param {()=>boolean} [current]
    * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
    */
-  const run = async (args, options) => {
+  const run = async (args, options, current = () => true) => {
     const allowed = await requireCapability('write');
     if (allowed.ok !== true) {
       throw new Error(`bd write refused: ${allowed.error.code}`);
+    }
+    if (!current()) {
+      throw new Error('worker_owner_changed');
     }
     return run_unguarded(args, options);
   };
@@ -131,6 +137,92 @@ export function createBdMetadata(deps = {}) {
   // confirming readback (`closeWithReason` reads `readStatus`) without a second
   // copy of the fail-closed `bd show` handling.
   const adapter = {
+    /**
+     * The CLI claims an unassigned issue atomically. Only its own actor can
+     * reuse the claim, including after an unconfirmed response.
+     *
+     * @param {string} bead_id
+     * @param {string} actor
+     * @param {()=>boolean} [current]
+     */
+    async ensureWorkerClaim(bead_id, actor, current = () => true) {
+      try {
+        const issue = await adapter.readIssue(bead_id);
+        if (issue.id !== bead_id || !actor || !current()) {
+          return false;
+        }
+        if (issue.status === 'in_progress') {
+          return issue.assignee === actor;
+        }
+        if (
+          issue.status !== 'open' ||
+          (issue.assignee && issue.assignee !== actor)
+        ) {
+          return false;
+        }
+        const result = await run(
+          ['update', bead_id, '--claim', '--actor', actor, '--json'],
+          opts,
+          current
+        );
+        if (result.code !== 0) {
+          return false;
+        }
+        const claimed = await adapter.readIssue(bead_id);
+        return (
+          claimed.id === bead_id &&
+          claimed.status === 'in_progress' &&
+          claimed.assignee === actor &&
+          current()
+        );
+      } catch {
+        return false;
+      }
+    },
+    /**
+     * @param {string} bead_id
+     * @param {string} actor
+     * @param {()=>boolean} [current]
+     */
+    async releaseWorkerClaim(bead_id, actor, current = () => true) {
+      const issue = await adapter.readIssue(bead_id);
+      if (
+        issue.id !== bead_id ||
+        !actor ||
+        issue.status !== 'in_progress' ||
+        issue.assignee !== actor ||
+        !current()
+      ) {
+        return false;
+      }
+      const result = await run(
+        [
+          'update',
+          bead_id,
+          // The CLI rechecks the same actor's claim before applying fields.
+          // A different assignee or a terminal status stops the update.
+          '--claim',
+          '--assignee',
+          '',
+          '--status',
+          'open',
+          '--actor',
+          actor,
+          '--json'
+        ],
+        opts,
+        current
+      );
+      if (result.code !== 0) {
+        return false;
+      }
+      const released = await adapter.readIssue(bead_id);
+      return (
+        released.id === bead_id &&
+        released.status === 'open' &&
+        !released.assignee
+      );
+    },
     /**
      * A non-zero bd exit MUST surface as a throw — callers (workflow_mode
      * stamp/revert) are fail-closed and a swallowed failure would let a stray

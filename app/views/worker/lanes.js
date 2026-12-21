@@ -19,7 +19,7 @@ import {
   STARTUP_WAIT_LABELS,
   normalizeStartupWait
 } from '../../../server/worker/startup-wait.js';
-import { isResolveWindow } from '../../protocol.js';
+import { isDiscordThread, isResolveWindow } from '../../protocol.js';
 import {
   AREA_LABELS,
   areaLabels,
@@ -2503,10 +2503,16 @@ export function specAuthoringProgressTemplate(item, now = Date.now()) {
 }
 
 /**
- * @param {{ interactive_sessions?: import('./lane-model.js').InteractiveSessionView[], spec_authoring_actions?: import('./tile-resolve.js').SpecAuthoringAction[] }} item
+ * @param {{ interactive_sessions?: import('./lane-model.js').InteractiveSessionView[], spec_authoring_actions?: import('./tile-resolve.js').SpecAuthoringAction[], discord_delivery?:{url?:string} }} item
  * @param {{ pending?: boolean }} [options]
  */
 export function cardConversationDiscordTemplate(item, options) {
+  if (
+    item.discord_delivery?.url &&
+    isDiscordThread(item.discord_delivery.url)
+  ) {
+    return discordLinkButton(item.discord_delivery.url);
+  }
   const self_progress = item.spec_authoring_actions?.some(
     (action) => action.self && action.session
   );
@@ -2559,6 +2565,7 @@ export function interactiveSessionClosingTemplate(views) {
 
 /**
  * @typedef {Object} MiniItem
+ * @property {{state:string,url?:string}} [discord_delivery]
  * @property {{cause:string, chips:DependencyChip[], next:string, deadline:string}} [followup_reason]
  * @property {import('./launch-feedback.js').LaunchNotice} [launch]
  * @property {{at:number,deadline_at:number}} [cpu_wait]
@@ -5239,7 +5246,14 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}${item.merge_track ? mergeTrackTemplate(item.merge_track) : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${sharedResolutionProgress(
+          ${item.discord_delivery?.state === 'failed' ||
+          item.discord_delivery?.state === 'unknown'
+            ? html`<div class="ui-notice">
+                ${item.discord_delivery.state === 'failed'
+                  ? 'Discord 미전달'
+                  : 'Discord 전달 미확인'}
+              </div>`
+            : ''}${sharedResolutionProgress(
             item.interactive_sessions
           )}${launchProgress(item.launch)}${cpuWaitProgress(
             item.cpu_wait

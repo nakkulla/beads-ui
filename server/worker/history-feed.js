@@ -27,8 +27,8 @@ const MAX_RECOVERED = 100;
 /**
  * @typedef {ReturnType<typeof createBeadTimeline>} Timeline
  * @typedef {ReturnType<typeof import('./notify.js').createNotifier>} Notifier
- * @typedef {{related_bead_id?:string, pr_url?:string|null, operation_id?:string, report_ref?:string, notice_key?:string}} References
- * @typedef {{source_event_id:string, bead_id?:string|null, operation?:string|null, attempt_id?:string|null, parent_attempt_id?:string|null, at?:number, kind:string, state?:string, reason?:string|null, refs?:References, request_origin?:RequestOrigin|null, final_notice?:boolean}} Fact
+ * @typedef {{related_bead_id?:string, pr_url?:string|null, operation_id?:string, report_ref?:string, notice_key?:string,action_id?:string,progress_id?:string,failure_id?:string,issue_ids?:string[],public_reason?:string}} References
+ * @typedef {{source_event_id:string, bead_id?:string|null, operation?:string|null, attempt_id?:string|null, parent_attempt_id?:string|null, at?:number, kind:string, state?:string, reason?:string|null, refs?:References, request_origin?:RequestOrigin|null, final_notice?:boolean,window_id?:string,session_id?:string,generation?:number,call_id?:string}} Fact
  * @typedef {ReturnType<typeof project>} Event
  */
 
@@ -131,6 +131,16 @@ function project(input, workspace, seq, at) {
     operation: token(input.operation),
     attempt_id: token(input.attempt_id),
     parent_attempt_id: token(input.parent_attempt_id),
+    ...(token(input.window_id) &&
+    token(input.session_id) &&
+    Number.isSafeInteger(input.generation)
+      ? {
+          window_id: input.window_id,
+          session_id: input.session_id,
+          generation: input.generation,
+          ...(token(input.call_id) ? { call_id: input.call_id } : {})
+        }
+      : {}),
     at,
     kind,
     state: token(input.state) || kind,
@@ -156,6 +166,16 @@ function project(input, workspace, seq, at) {
       ...(operation_id ? { operation_id } : {}),
       ...(report_ref ? { report_ref } : {}),
       ...(notice_key ? { notice_key } : {}),
+      ...(token(refs?.action_id) ? { action_id: refs?.action_id } : {}),
+      ...(token(refs?.progress_id) ? { progress_id: refs?.progress_id } : {}),
+      ...(token(refs?.public_reason)
+        ? { public_reason: refs?.public_reason }
+        : {}),
+      ...(token(refs?.failure_id) &&
+      Array.isArray(refs?.issue_ids) &&
+      refs.issue_ids.every(token)
+        ? { failure_id: refs.failure_id, issue_ids: refs.issue_ids }
+        : {}),
       ...(typeof pr === 'string' &&
       /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(pr)
         ? { pr_url: pr }
@@ -399,7 +419,23 @@ function timelineFact(event, queue) {
     operation: bead_id === 'manual' ? operation_id : null,
     reason: event.code ?? event.reason,
     state: event.code === 'condition_wait' ? 'waiting' : kind,
-    refs: { related_bead_id: relatedBead(queue, bead_id), operation_id }
+    refs: {
+      related_bead_id: relatedBead(queue, bead_id),
+      operation_id,
+      ...(attempt?.continuity &&
+      ['landing_step', 'merge_step', 'waiting', 'deploy_wait'].includes(kind)
+        ? {
+            progress_id: sourceId(
+              'progress:' +
+                bead_id +
+                ':' +
+                kind +
+                ':' +
+                (operation_id || attempt_id)
+            )
+          }
+        : {})
+    }
   };
 }
 

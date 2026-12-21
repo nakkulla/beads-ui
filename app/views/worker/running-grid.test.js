@@ -17,6 +17,32 @@ describe('worker failed running tile template', () => {
     document.body.innerHTML = '<div id="m"></div>';
   });
 
+  test('shows the same pause and delivery state on a Worker-owned human lane', () => {
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const item = {
+      id: 'UI-1',
+      attempt_id: 'attempt',
+      exec: 'session',
+      run_state: 'running',
+      continuity: { phase: 'pausing', slot: true },
+      discord_delivery: {
+        state: 'failed',
+        url: 'https://discord.com/channels/123/456'
+      }
+    };
+
+    render(runningTile(runningTileInput(item), 1000), mount);
+
+    expect(mount.textContent).toContain('정지 중');
+    expect(mount.textContent).toContain('Discord 미전달');
+    expect(mount.querySelector('.rtile__pause')?.hasAttribute('disabled')).toBe(
+      true
+    );
+    expect(mount.querySelector('a')?.getAttribute('href')).toBe(
+      item.discord_delivery.url
+    );
+  });
+
   test('draws a held badge and failure actions while automatic resume is pending', () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const item = {

@@ -6,6 +6,7 @@
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
 | UI-s1dc | [검증을 인계한 Worker의 구현 자리와 작업 소유권](UI-s1dc-verification-handoff.md) | 2026-12-21 | 검증을 인계한 Worker는 구현 자리만 반환하고 같은 시도의 작업 소유권과 복귀 지점을 유지한다 |
+| UI-nla4 | [Worker 대기 중 창 유지와 재개 권한](UI-nla4-worker-session-continuity.md) | 2026-12-21 | Worker는 대기와 일시정지 중 창을 유지하고 완료·내리기 또는 실행을 이어갈 수 없는 경우에만 닫는다 |
 | UI-bl4f | [서버 공용 총괄 등급표의 저장과 판정](UI-bl4f-controller-grade-table.md) | 2026-12-19 | 서버 전체의 총괄 등급표를 beads-ui가 저장하고 dotfiles 선택기가 자동 판정에 적용한다 |
 | UI-cx7h | [총괄 배정의 준비와 실행 기록](UI-cx7h-controller-assignment.md) | 2026-12-18 | 프리셋과 개별 설정의 auto로 총괄 배정을 준비하고 이슈 카드와 실제 실행이 같은 판정 기록을 사용한다 |
 | UI-xa8m-2 | [대기열 조작별 변경 대조와 취소 보호](UI-xa8m-2-queue-action-conflicts.md) | 2026-12-17 | 대기열 조작은 선택한 대상과 실행 조건의 변경만 충돌로 판단하고 늦은 요청이 취소를 되돌리지 못하게 한다 |
@@ -29,9 +30,7 @@
 | UI-jkxc | [저장소별 작업 배치 전략과 공통 추천](UI-jkxc-placement-strategy.md) | 2026-12-14 | beads-ui가 작업 관계를 저장소 전략에 따라 해석하고 화면과 대화가 그 추천을 공유한다 |
 | UI-1800 | [자동 구현 후보를 세 등급으로 나눠 서버 전역에서 관리한다](UI-1800-delegation-tier-settings.md) | 2026-12-14 | 자동 구현 설정은 beads-ui 서버가 전역으로 소유하고 공통 등급별 후보와 기존 설정을 함께 제공하며 dotfiles는 조회 API로 읽는다 |
 | UI-qjiq | [비교 탭의 과거 리뷰어 출처와 dotfiles 계약 소비](UI-qjiq-compare-historical-reviewer.md) | 2026-12-13 | dotfiles 계약 키 부재 시 표시를 생략한다. 비교 탭의 과거 리뷰어 이름은 검증된 읽기 전용 증거와 출처를 표시할 수 있으며 계약 키·품질 통계는 기존 규칙으로 읽는다. |
-| UI-cgtk-2 | [자동 구현 창의 결과 줄 정산과 공급자 거절](UI-cgtk-2-auto-hub-result-line-settlement.md) | 2026-12-13 | 자동 구현 창은 성공만 확인된 결과로 닫고, 그 밖의 정식 결과 줄과 살아 있는 창의 공급자 거절은 끝난 세션과 같은 정산으로 닫는다 |
 | UI-wksu | [agy 실행별 계정 지정과 머신 로그인 대체 금지](UI-wksu-agy-per-run-account-pin.md) | 2026-12-10 | agy 실행은 저장소가 정한 계정을 실행별로 받아 계정별 홈에서 돌고, 계정 지정에 실패하면 머신 로그인으로 대신 실행하지 않는다 |
-| UI-kfu5 | [하위 실행 한도 질문 창의 보류와 같은 세션 재개](UI-kfu5-leaf-limit-question-window-resume.md) | 2026-12-10 | 하위 실행 한도로 질문 중인 자동 창은 닫지 않고, 원래 모델이 회복되면 답 없는 창만 끝내 같은 세션을 재개한다 |
 | UI-wgnb | [리뷰 영수증 보류 행의 큐 등록과 자동 self 리뷰](UI-wgnb-review-hold-auto-self-review.md) | 2026-12-09 | 자동 머지 저장소의 리뷰 영수증 보류 행은 큐에 등록된 채 양보하며 head당 1회 자동 self 리뷰를 받고, 사람이 취소한 head는 자동 등록에서 빠진다 |
 | UI-xy9xl | [작업 레인 배지와 대화 알림의 사이드바 어휘 통일](UI-xy9xl-worker-lane-sidebar-words.md) | 2026-12-08 | 작업 레인 배지와 대화 알림은 사이드바 이름표와 결과 종류의 기본 표시 이름과 같은 말을 쓴다. |
 | UI-sw8k4 | [Worker 대화 결과의 형식 고정과 둘째 줄 기록 판정](UI-sw8k4-conversation-result-record-format.md) | 2026-12-08 | Worker 대화 결과는 열 때 정한 형식에 따라 새 형식 대화는 둘째 줄 기록으로만, 옛 형식 대화는 말머리로 판정한다. |

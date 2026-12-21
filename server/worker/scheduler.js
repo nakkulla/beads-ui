@@ -137,7 +137,11 @@ import {
   agyModelList,
   agyUsageBuckets
 } from './agy-model-list.js';
-import { buildAttemptFacts, shellQuote } from './attempt-facts.js';
+import {
+  buildAttemptFacts,
+  conversationResultFormat,
+  shellQuote
+} from './attempt-facts.js';
 import { readAttemptPrompts, writeAttemptPrompts } from './attempt-prompts.js';
 import { isNoProgressStop } from './authoring-evidence.js';
 import { queuedAuthoringVerification } from './authoring-placement.js';
@@ -240,6 +244,7 @@ import {
 } from './foreign-target.js';
 import * as default_guard_hook from './guard-hook.js';
 import {
+  ATTEMPT_PANE_MARKER,
   claudeStartupDiagnostic,
   hubAttemptDirectory,
   hubOwner,
@@ -349,7 +354,11 @@ import {
   landingDeployFailure,
   repoOperationIdOf
 } from './resolve-session.js';
-import { RESULT_DEFER_TEXT, validPrerequisite } from './result-record.js';
+import {
+  RESULT_DEFER_TEXT,
+  resultRecordEnv,
+  validPrerequisite
+} from './result-record.js';
 import {
   foreignReviewPromptSection,
   reviewSessionPrompt
@@ -478,6 +487,7 @@ import {
   providerWaitResumeSchedule
 } from './wait-judgment.js';
 import * as default_work_recovery_policy from './work-recovery-policy.js';
+import { createWorkerSession, sessionQuiescent } from './worker-session.js';
 import { publishWorkspaceActivity } from './workspace-activity.js';
 import { branchForBead, readRebaseBranch } from './worktree.js';
 
@@ -1180,6 +1190,9 @@ export function withQuickFixSelfReview(base_prompt, block) {
 
 /**
  * @typedef {Object} SchedulerDeps
+ * @property {ReturnType<typeof import('./worker-delivery.js').createWorkerDelivery>} [workerDelivery]
+ * @property {typeof sessionQuiescent} [sessionQuiescent]
+ * @property {()=>{worker_result_record?:boolean}} [getResultConfig]
  * @property {Pick<typeof default_work_recovery_policy, 'workRecoveryReady'|'workRecoveryClassification'|'workRecoveryReadinessEnv'|'recoveryResultLineReasons'>} [workRecoveryPolicy]
  * @property {any} store - Queue store (queue-store.js).
  * @property {(root:string)=>Promise<string>} [recoverConflict]
@@ -1244,6 +1257,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   readMetadata: (bead_id: string, key: string) => Promise<string|null>,
  *   readMetadataKeys?: (bead_id:string, keys:readonly string[])=>Promise<Record<string,string|null>>,
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
+ *   ensureWorkerClaim?: (bead_id:string,actor:string,current?:()=>boolean)=>Promise<boolean>,
+ *   releaseWorkerClaim?: (bead_id:string,actor:string,current?:()=>boolean)=>Promise<boolean>,
  *   readStatus: (bead_id: string) => Promise<string|null>,
  *   comment?: (bead_id: string, text: string) => Promise<unknown>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
@@ -2164,6 +2179,126 @@ export function createScheduler(deps) {
     log
   });
   const guardHook = deps.guardHook || default_guard_hook;
+  const delivery = deps.workerDelivery;
+  const liveRoot = deps.workspace;
+  const liveSession =
+    delivery && liveRoot
+      ? createWorkerSession({
+          root_dir: liveRoot,
+          store: deps.store,
+          hub: delivery.hub,
+          quiescent: (current, attempt) =>
+            !hasRunningHubChild(liveRoot, attempt) &&
+            (deps.sessionQuiescent || sessionQuiescent)(current),
+          changed: () => notifyChanged(liveRoot),
+          canAnswer(attempt) {
+            const q = deps.store.snapshot(liveRoot);
+            return (
+              !!attempt &&
+              latestImplementationAttempt(q, attempt.bead_id)?.attempt_id ===
+                attempt.attempt_id &&
+              !attempt.withdrawn &&
+              !attempt.hub_close_intent &&
+              !attempt.control &&
+              ['running', 'paused'].includes(attempt.status) &&
+              !discardActive(q, attempt) &&
+              delivery.state() === 'active'
+            );
+          },
+          canRun(attempt) {
+            const q = deps.store.snapshot(liveRoot);
+            if (
+              !attempt ||
+              attempt.withdrawn ||
+              attempt.hub_close_intent ||
+              attempt.control ||
+              latestImplementationAttempt(q, attempt.bead_id)?.attempt_id !==
+                attempt.attempt_id ||
+              discardActive(q, attempt) ||
+              deps.store.humanWaitBlocked?.(liveRoot, attempt.bead_id) ||
+              !['running', 'paused'].includes(attempt.status) ||
+              delivery.state() !== 'active'
+            ) {
+              return false;
+            }
+            const busy = occupiedBeadIds(q);
+            busy.delete(attempt.bead_id);
+            return (
+              busy.size < slotsOf(q) &&
+              (!attempt.serial_lane_id ||
+                !laneOccupiedByOther(
+                  activeLaneLineages(q),
+                  attempt.serial_lane_id,
+                  serialLineageId(attempt) || attempt.bead_id
+                ))
+            );
+          },
+          async authorize(attempt) {
+            if (
+              !deps.bd.ensureWorkerClaim ||
+              !attempt.repo ||
+              !attempt.claim_actor
+            ) {
+              return false;
+            }
+            const wt = await proveOwnedWorktree(attempt.repo, attempt.bead_id);
+            const row = readHubRecord(
+              hubAttemptDirectory(liveRoot, attempt.attempt_id),
+              'control.json',
+              attempt.attempt_id
+            );
+            if (
+              !wt.ok ||
+              wt.path !== row?.worktree ||
+              row?.claim_actor !== attempt.claim_actor ||
+              !row.active ||
+              row.paused ||
+              row.cancelled ||
+              row.close_reason
+            ) {
+              return false;
+            }
+            const issue = await deps.bd.readIssue?.(attempt.bead_id);
+            if (
+              !issue ||
+              issue.id !== attempt.bead_id ||
+              hasDeferReason(issue.defer) ||
+              (attempt.exec !== 'session' &&
+                isWorkerIneligible(issue.labels || []))
+            ) {
+              return false;
+            }
+            if ((await unresolvedBlockersOf(liveRoot, issue, true))?.length) {
+              return false;
+            }
+            const snap = await deps.bd.snapshotBead(attempt.bead_id);
+            if (
+              snap.repo !== attempt.repo ||
+              !(
+                await checkAdmission(snap, attempt.base_oid ?? undefined, {
+                  allow_conversation_return:
+                    !!row.pending_resume &&
+                    row.return_to === 'conversation' &&
+                    !!row.parked_reason &&
+                    row.parked_reason === snap.awaiting_user
+                })
+              ).ok
+            ) {
+              return false;
+            }
+            return (
+              await claimBeadForDispatch(
+                liveRoot,
+                attempt.bead_id,
+                attempt.attempt_id
+              )
+            ).claimed;
+          }
+        })
+      : null;
+  if (liveSession) {
+    delivery?.connect(liveSession.observe);
+  }
   const interactiveTmuxSession =
     deps.interactiveTmuxSession || (() => DEFAULT_INQUIRY_TMUX_SESSION);
   const sleep =
@@ -8963,12 +9098,8 @@ export function createScheduler(deps) {
    * misdiagnosis. Writing it here removes the round trip without changing what
    * the check means.
    *
-   * FAIL-QUIET AND NARROW. Only an exactly-`open` bead is claimed: any other
-   * status belongs to somebody else's transition, and `resolved`→`in_progress`
-   * would break the delivery lifecycle outright. A bd failure writes nothing
-   * and lets the dispatch continue — the session then claims itself, exactly as
-   * it does today. `session_ref` is NOT written: the contract forbids a Worker
-   * runner from recording one.
+   * The live bd adapter verifies the actor before any implementation launch.
+   * The original status-only adapter is retained for older consumers.
    *
    * @param {string} workspace
    * @param {string} bead_id
@@ -8977,6 +9108,101 @@ export function createScheduler(deps) {
    * status, so the facts card can state it without a second `bd` read.
    */
   async function claimBeadForDispatch(workspace, bead_id, attempt_id) {
+    if (deps.bd.ensureWorkerClaim) {
+      const q = deps.store.snapshot(workspace);
+      const attempt = q.attempts[attempt_id];
+      const parent = q.attempts[attempt?.resumed_from];
+      let actor =
+        attempt?.claim_actor ||
+        (parent?.bead_id === bead_id ? parent.claim_actor : null) ||
+        'bdui-' + attempt_id;
+      // Human handoff sets status=open but preserves the previous assignee.
+      // Match bd's own configured actor and the verified session reference.
+      if (
+        !attempt?.claim_actor &&
+        attempt?.session_handoff &&
+        deps.bd.readIssue
+      ) {
+        const issue = await deps.bd.readIssue(bead_id).catch(() => null);
+        if (
+          !issue ||
+          issue.id !== bead_id ||
+          issue.metadata?.session_ref !== attempt.session_handoff.session_ref
+        ) {
+          return { claimed: false, status: null };
+        }
+        if (issue.assignee) {
+          const git_user = await deps
+            .gitRun?.(['config', 'user.name'], { cwd: workspace })
+            .catch(() => null);
+          const local =
+            process.env.BEADS_ACTOR ||
+            process.env.BD_ACTOR ||
+            (git_user?.code === 0 ? git_user.stdout.trim() : null) ||
+            process.env.USER;
+          if (!local || issue.assignee !== local) {
+            return { claimed: false, status: issue.status };
+          }
+          actor = local;
+        }
+      }
+      const currentOwner = (/** @type {any} */ queue) =>
+        latestImplementationAttempt(queue, bead_id)?.attempt_id ===
+          attempt_id ||
+        queue.attempt_failure_resumes?.[bead_id]?.reservation
+          ?.child_attempt_id === attempt_id;
+      if (
+        !attempt ||
+        attempt.withdrawn ||
+        attempt.bead_id !== bead_id ||
+        !currentOwner(q)
+      ) {
+        return { claimed: false, status: null };
+      }
+      if (
+        !attempt.claim_actor &&
+        !deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: { claim_actor: actor }
+        }).ok
+      ) {
+        return { claimed: false, status: null };
+      }
+      const acquired = await deps.bd.ensureWorkerClaim(bead_id, actor, () => {
+        const live = deps.store.snapshot(workspace);
+        const current = live.attempts[attempt_id];
+        return (
+          !!current &&
+          currentOwner(live) &&
+          !current.withdrawn &&
+          !current.control &&
+          !current.hub_close_intent &&
+          current.claim_actor === actor &&
+          !['pausing', 'paused', 'closing', 'closed'].includes(
+            current.continuity?.phase
+          )
+        );
+      });
+      if (!acquired) {
+        return { claimed: false, status: null };
+      }
+      const live = deps.store.snapshot(workspace);
+      const current = live.attempts[attempt_id];
+      if (
+        !current ||
+        current.withdrawn ||
+        current.control ||
+        current.hub_close_intent ||
+        !currentOwner(live) ||
+        !deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: { worker_claim: 'written' }
+        }).ok
+      ) {
+        return { claimed: false, status: null };
+      }
+      return { claimed: true, status: 'in_progress' };
+    }
     /** @type {string|null} */
     let status = null;
     try {
@@ -9044,6 +9270,32 @@ export function createScheduler(deps) {
       return;
     }
     try {
+      if (deps.bd.releaseWorkerClaim) {
+        const actor =
+          attempt &&
+          deps.store.snapshot(attempt.workspace).attempts[attempt.attempt_id]
+            ?.claim_actor;
+        if (
+          actor &&
+          attempt &&
+          (await deps.bd.releaseWorkerClaim(bead_id, actor, () => {
+            const live = deps.store.snapshot(attempt.workspace);
+            const current = latestImplementationAttempt(live, bead_id);
+            return (
+              current?.attempt_id === attempt.attempt_id &&
+              current.worker_claim === 'written' &&
+              current.claim_actor === actor &&
+              !(
+                current.continuity &&
+                ['paused', 'pausing'].includes(current.continuity.phase)
+              )
+            );
+          }))
+        ) {
+          markWorkerClaimReleased(attempt);
+        }
+        return;
+      }
       if ((await deps.bd.readStatus(bead_id)) !== 'in_progress') {
         return;
       }
@@ -13715,6 +13967,18 @@ export function createScheduler(deps) {
       const message = reader({
         provider: attempt.runner,
         file: location.file,
+        ...(attempt.control_format?.result_record_version === 1
+          ? {
+              result_context: {
+                session: session_id,
+                row: attempt.bead_id,
+                confirmed: attempt.control_format.confirmed_results || {},
+                prerequisite_handoff:
+                  attempt.control_format.prerequisite_handoff,
+                prerequisite_check: attempt.control_format.prerequisite_check
+              }
+            }
+          : {}),
         ...(workspace && attempt.runner === 'claude'
           ? { completed_turn_only: true }
           : {}),
@@ -15811,6 +16075,9 @@ export function createScheduler(deps) {
     const handoff = conversation.handoff;
     const request = handoff?.prerequisite;
     const identity = conversation.processed_result_identity;
+    const retained =
+      record.kind === SESSION_LANE_KIND &&
+      attempt.continuity?.phase === 'conversation';
     if (!handoff) {
       return false;
     }
@@ -15829,11 +16096,15 @@ export function createScheduler(deps) {
         !latest.dismissed_at &&
         !latest.parked_resumed_at &&
         !claimed.has(bead_id) &&
-        !!waitingEntryOf(q, bead_id) &&
+        (retained || !!waitingEntryOf(q, bead_id)) &&
         !discardActive(q, { bead_id, attempt_id }) &&
         !deps.store.humanWaitBlocked?.(workspace, bead_id) &&
-        !hubWindowPending(latest) &&
-        !liveSessionLaneWindow(workspace, bead_id) &&
+        (retained
+          ? latest.continuity?.phase === 'conversation' &&
+            !latest.continuity.question &&
+            latest.session_id === session.session_id
+          : !hubWindowPending(latest) &&
+            !liveSessionLaneWindow(workspace, bead_id)) &&
         !failureHandoffTarget(q, bead_id) &&
         !['waiting', 'rerunning'].includes(q.fix_waits[bead_id]?.state || '')
       );
@@ -15870,7 +16141,7 @@ export function createScheduler(deps) {
         isDeepStrictEqual(result.prerequisite, request)
     );
     if (
-      record.kind !== 'inquiry' ||
+      (!retained && record.kind !== 'inquiry') ||
       attempt.bead_id !== bead_id ||
       !isImplementationSource(attempt) ||
       conversation.result_record_version !== 1 ||
@@ -15910,7 +16181,10 @@ export function createScheduler(deps) {
     if (!validPrerequisiteRequests(previous, bead_id)) {
       return hold('이전 인계 기록 불일치');
     }
-    if (isPrerequisiteWaitAttempt(attempt)) {
+    if (
+      isPrerequisiteWaitAttempt(attempt) ||
+      (retained && previous.some((item) => item.identity === identity))
+    ) {
       return previous.some(
         (item) =>
           item.identity === identity &&
@@ -15988,7 +16262,7 @@ export function createScheduler(deps) {
         snap.repo !== attempt.repo ||
         snap.status !== 'open' ||
         Object.hasOwn(snap, 'awaiting_user') ||
-        execLaneOfSnapshot(snap) === 'session' ||
+        (!retained && execLaneOfSnapshot(snap) === 'session') ||
         !(await checkAdmission(snap, attempt.base_oid ?? undefined)).ok
       ) {
         return hold('원 작업 실행 자격 미확인');
@@ -16035,8 +16309,8 @@ export function createScheduler(deps) {
       const saved = deps.store.updateAttempt(workspace, {
         attempt_id,
         patch: {
-          status: 'waiting',
-          cause: ready ? null : 'prerequisite_unmet',
+          status: retained ? 'running' : 'waiting',
+          cause: retained || ready ? null : 'prerequisite_unmet',
           ...(head_oid ? { head_oid } : {}),
           awaiting_user_present: false,
           prerequisite_requests: [...previous, saved_request],
@@ -16305,6 +16579,40 @@ export function createScheduler(deps) {
           : null;
       const sessions =
         deps.store.snapshot(workspace).interactive_sessions || {};
+      const original =
+        attempt_id && deps.store.snapshot(workspace).attempts[attempt_id];
+      if (
+        liveSession &&
+        attempt_id &&
+        original?.continuity &&
+        original.bead_id === input.bead_id
+      ) {
+        if (
+          original.continuity.phase !== 'conversation' ||
+          original.continuity.question
+        ) {
+          return { ok: false, reason: 'not_awaiting_answer' };
+        }
+        const row = readHubRecord(
+          hubAttemptDirectory(workspace, attempt_id),
+          'control.json',
+          attempt_id
+        );
+        if (
+          !row?.active ||
+          row.request ||
+          row.phase !== 'conversation' ||
+          !row.turn ||
+          row.question_id
+        ) {
+          return { ok: false, reason: 'record_changed' };
+        }
+        const result = await liveSession.observe(attempt_id, {
+          handoff: 'button:' + row.turn + ':' + row.round,
+          expected: row
+        });
+        return { ok: result.ok, reason: result.reason ?? null };
+      }
       const handback_key = ['inquiry', 'resolve', 'external_resume']
         .map((kind) => `${input.bead_id}:${kind}`)
         .find((candidate) => {
@@ -18320,14 +18628,16 @@ export function createScheduler(deps) {
     if (
       !record ||
       !row ||
-      attempt.exec !== 'session' ||
+      (attempt.exec !== 'session' && !attempt.continuity) ||
       attempt.status !== 'running' ||
       attempt.hub_phase === 'closing' ||
       attempt.hub_close_intent ||
       record.kind !== SESSION_LANE_KIND ||
       record.attempt_id !== attempt.attempt_id ||
       record.provider !== attempt.runner ||
-      !['claude', 'codex'].includes(record.provider) ||
+      !(
+        attempt.continuity ? ['claude', 'codex', 'agy'] : ['claude', 'codex']
+      ).includes(record.provider) ||
       attempt.interactive?.pane_id !== row.pane ||
       record.pane_id !== row.pane ||
       muxOf(attempt.interactive.mux) !== muxOf(row.mux) ||
@@ -18360,6 +18670,533 @@ export function createScheduler(deps) {
     };
     if (deps.store.updateInteractiveSession(workspace, key, patch).ok) {
       notifyChanged(workspace);
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  function removeRetainedRecord(workspace, attempt) {
+    const key = attempt.bead_id + ':' + SESSION_LANE_KIND;
+    if (
+      deps.store.snapshot(workspace).interactive_sessions[key]?.attempt_id ===
+      attempt.attempt_id
+    ) {
+      deps.store.removeInteractiveSession(workspace, key);
+    }
+  }
+
+  /**
+   * Only an idle implementation handed off to this PR can yield its window.
+   * Other callers still see the original owner until close is confirmed.
+   *
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {string} bead_id
+   */
+  function retainedPrOwner(queue, bead_id) {
+    const owner = hubOwner(queue, bead_id);
+    return liveSession &&
+      owner &&
+      owner.status === 'done' &&
+      isImplementationSource(owner) &&
+      !owner.withdrawn &&
+      !owner.hub_close_intent &&
+      !owner.control &&
+      owner.continuity?.slot === false &&
+      ['waiting', 'closing'].includes(owner.continuity.phase) &&
+      queue.pr_wait.some((entry) => entry.bead_id === bead_id) &&
+      !discardActive(queue, owner)
+      ? owner
+      : null;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} bead_id
+   */
+  async function releaseRetainedPr(workspace, bead_id) {
+    const q = deps.store.snapshot(workspace);
+    const owner = retainedPrOwner(q, bead_id);
+    if (
+      !owner ||
+      !liveSession ||
+      hasVerificationOffer({ [owner.attempt_id]: owner })
+    ) {
+      return false;
+    }
+    const id = owner.attempt_id;
+    const dir = hubAttemptDirectory(workspace, id);
+    const control = readHubRecord(dir, 'control.json', id);
+    if (
+      control?.wait !== 'pr' ||
+      !control.active ||
+      control.session_id !== owner.session_id ||
+      control.pane !== owner.interactive?.pane_id ||
+      (control.request &&
+        (control.request.operation !== 'close' ||
+          control.request.reason !== 'unsupported'))
+    ) {
+      return false;
+    }
+    let result = await liveSession.observe(
+      id,
+      control.request ? {} : { pr_followup: true, expected: control }
+    );
+    for (
+      let waited = 0;
+      !result.closed && waited < SESSION_LANE_CLOSE_GRACE_MS;
+      waited += SESSION_LANE_CLOSE_STEP_MS
+    ) {
+      const pending = readHubRecord(dir, 'control.json', id)?.request;
+      if (pending?.operation !== 'close' || pending.reason !== 'unsupported') {
+        return false;
+      }
+      await sleep(SESSION_LANE_CLOSE_STEP_MS);
+      result = await liveSession.observe(id);
+    }
+    const latest = deps.store.snapshot(workspace);
+    if (
+      !result.closed ||
+      hubOwner(latest, bead_id) ||
+      latest.attempts[id]?.hub_phase !== 'closed' ||
+      discardActive(latest, owner) ||
+      !latest.pr_wait.some(
+        (/** @type {any} */ entry) => entry.bead_id === bead_id
+      )
+    ) {
+      return false;
+    }
+    removeRetainedRecord(workspace, owner);
+    return true;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  async function finishRetainedWithdrawal(workspace, attempt) {
+    const { attempt_id, bead_id } = attempt;
+    const current = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (current?.withdrawn) {
+      return { ok: true };
+    }
+    if (current?.hub_phase !== 'closed') {
+      return { ok: false, reason: 'hub_window_closing' };
+    }
+    removeRetainedRecord(workspace, current);
+    const result = deps.store.withdrawAttempt(workspace, {
+      attempt_id,
+      from_status: current.status,
+      at: now(),
+      patch: { finished_at: now() }
+    });
+    if (!result.ok) {
+      return { ok: false, reason: 'withdraw_persist_failed' };
+    }
+    deps.sessionMonitors?.stop(workspace, attempt_id);
+    await revertStamps(workspace, attempt_id, {
+      bead_id,
+      prior: attempt.workflow_mode_prior ?? null
+    });
+    removeGuardHook(workspace, attempt_id);
+    await releaseBeadClaim(bead_id, { workspace, attempt_id });
+    armRetryTimer(workspace);
+    notifyChanged(workspace);
+    await tick(workspace);
+    return { ok: true };
+  }
+
+  /**
+   * A waiting PR or deployment keeps its original pane after settlement.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow|null} pane
+   */
+  async function observeRetainedWindow(workspace, attempt, pane) {
+    if (!liveSession) {
+      return;
+    }
+    const { attempt_id, bead_id } = attempt;
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    const shared = hasVerificationOffer({ [attempt_id]: attempt });
+    const outcome = await liveSession.observe(attempt_id, { shared });
+    const row = readHubRecord(dir, 'control.json', attempt_id);
+    if (!row) {
+      return;
+    }
+    const queue = deps.store.snapshot(workspace);
+    const current = queue.attempts[attempt_id];
+    if (outcome.closed) {
+      removeRetainedRecord(workspace, current);
+      if (row.close_reason === 'removed' && !discardActive(queue, attempt)) {
+        await finishRetainedWithdrawal(workspace, current);
+      } else if (
+        row.close_reason === 'unsupported' &&
+        row.last_request?.recovery
+      ) {
+        await finishRetainedRecovery(workspace, current, row);
+      }
+      return;
+    }
+    if (
+      !current ||
+      !pane ||
+      !row.active ||
+      row.paused ||
+      row.request ||
+      row.close_reason ||
+      current.withdrawn ||
+      row.reason === 'observe_only' ||
+      row.reason === 'awaiting_quiescence' ||
+      row.reason === 'user_typing' ||
+      row.session_id !== attempt.session_id ||
+      settling.has(attempt_id) ||
+      shared
+    ) {
+      return;
+    }
+    if (current.status === 'done' || observesQuickfixDeploy(current)) {
+      const relates = (/** @type {any} */ item) => item.bead_id === bead_id;
+      const held =
+        queue.pr_wait.some(relates) ||
+        queue.merge_queue.some(relates) ||
+        observesQuickfixDeploy(current);
+      if (!held && queue.done.some(relates)) {
+        await liveSession.observe(attempt_id, { close: 'completed' });
+      }
+      return;
+    }
+    if (
+      current.status !== 'running' ||
+      latestImplementationAttempt(queue, bead_id)?.attempt_id !== attempt_id
+    ) {
+      return;
+    }
+    if (row.question_id) {
+      if (attempt.leaf_limit_question_ready) {
+        await observeLeafLimitQuestion(workspace, current, pane);
+      }
+      return;
+    }
+    if (
+      row.state !== 'idle' ||
+      row.resumed_turn === row.turn ||
+      hasRunningHubChild(workspace, current) ||
+      row.pending_resume
+    ) {
+      return;
+    }
+    if (current.leaf_limit_question) {
+      const leaf = current.leaf_limit_question;
+      const message = readSessionLaneMessage(current, current.session_id);
+      const end = terminalResultOf(message?.first_line);
+      const at = message?.at ?? message?.event_at;
+      if (
+        leaf.session_id === row.session_id &&
+        at &&
+        at > leaf.at &&
+        end?.kind === 'recovery_wait' &&
+        end.reason === 'provider'
+      ) {
+        // Only a real wait result can leave the question. An open dialog
+        // still belongs to the person, including after a quota reset.
+        if (row.wait !== 'provider') {
+          await liveSession.observe(attempt_id, {
+            wait: 'provider',
+            expected: row
+          });
+          return;
+        }
+        const text =
+          leaf.ready &&
+          default_work_recovery_policy.leafLimitResumeLine(
+            bead_id,
+            leaf.q,
+            leaf.launch
+          );
+        if (text && !row.paused && row.last_handoff !== text) {
+          await liveSession.observe(attempt_id, {
+            handoff: text,
+            text,
+            expected: row
+          });
+        }
+        return;
+      }
+      await observeLeafLimitQuestion(workspace, current, pane);
+    }
+    if (row.wait === 'prerequisite') {
+      let instructions;
+      if (current.prerequisite_requests?.length) {
+        const checked = await checkPrerequisiteReturn(workspace, current);
+        if (!checked.ok) {
+          return;
+        }
+        instructions = checked.block;
+        if (
+          !deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: { prerequisite_requests: checked.requests }
+          }).ok
+        ) {
+          return;
+        }
+      }
+      const issue = await deps.bd.readIssue?.(bead_id);
+      const blockers =
+        issue?.id === bead_id
+          ? await unresolvedBlockersOf(workspace, issue, true)
+          : null;
+      if (
+        issue?.id === bead_id &&
+        (blockers?.length === 0 || (instructions && !blockers))
+      ) {
+        await liveSession.observe(attempt_id, {
+          handoff: 'prerequisite:' + row.turn,
+          ...(instructions
+            ? {
+                instructions,
+                text: 'BDUI_SESSION_CONTROL 파일의 instructions에서 확인된 선행 작업 결과를 읽고 기존 승인 범위 안에서 남은 단계만 진행하세요.'
+              }
+            : {}),
+          expected: row
+        });
+      }
+      return;
+    }
+    if (row.phase === 'conversation') {
+      const key = bead_id + ':' + SESSION_LANE_KIND;
+      const original = queue.interactive_sessions[key];
+      if (
+        !isOpenConversation(original) ||
+        original.attempt_id !== attempt_id ||
+        original.pane_id !== row.pane ||
+        original.session_id !== row.session_id
+      ) {
+        return;
+      }
+      const record = { ...original };
+      const message = readSessionLaneMessage(
+        {
+          ...current,
+          control_format: {
+            ...row,
+            confirmed_results: record.conversation.confirmed_results
+          }
+        },
+        current.session_id
+      );
+      const evidence = message?.result_evidence;
+      const answer = /** @type {any} */ (
+        row.result_record_version === 1
+          ? evidence?.outcome
+          : parseConversationResult(message?.first_line ?? message?.text)
+      );
+      const at = message?.at ?? message?.event_at;
+      const identity = evidence?.identity || 'legacy:' + at;
+      if (
+        !at ||
+        at <= (row.conversation_since ?? current.started_at ?? 0) ||
+        !['handoff', 'hold', 'takeover'].includes(answer?.kind) ||
+        (row.result_record_version === 1 &&
+          !['confirmed', 'reused'].includes(answer.status))
+      ) {
+        return;
+      }
+      const conversation = record.conversation;
+      if (identity !== conversation.processed_result_identity) {
+        if (
+          answer.status === 'reused' ||
+          (conversation.processed_message_at &&
+            conversation.processed_message_at >= at)
+        ) {
+          return;
+        }
+        const line = answer.display || answer.line;
+        const confirmation = evidence?.confirmation;
+        if (row.result_record_version === 1 && !confirmation) {
+          return;
+        }
+        const next = {
+          ...conversation,
+          result_record_version: row.result_record_version,
+          result_record_row: bead_id,
+          prerequisite_handoff: row.prerequisite_handoff,
+          prerequisite_check: row.prerequisite_check,
+          processed_result_identity: identity,
+          processed_message_at: at,
+          ...(confirmation
+            ? {
+                confirmed_results: {
+                  ...conversation.confirmed_results,
+                  [confirmation.binding]: confirmation.record
+                }
+              }
+            : {}),
+          result: { kind: answer.kind, line, at },
+          handoff:
+            answer.kind === 'handoff'
+              ? {
+                  line,
+                  source: /** @type {const} */ ('result_line'),
+                  reserved_at: now(),
+                  message_at: at,
+                  target: null,
+                  started_at: null,
+                  ...(answer.prerequisite
+                    ? {
+                        prerequisite: answer.prerequisite,
+                        prerequisite_check: row.prerequisite_check,
+                        registrations: {}
+                      }
+                    : {})
+                }
+              : null
+        };
+        if (
+          !patchInteractiveRecord(workspace, key, record, {
+            conversation: next
+          })
+        ) {
+          return;
+        }
+        appendTimeline({
+          bead_id,
+          attempt_id,
+          kind: 'interactive_session',
+          seq: 'conversation:' + identity,
+          summary: '대화 결과 · ' + line
+        });
+      }
+      if (answer.kind === 'handoff') {
+        if (answer.prerequisite) {
+          if (
+            await settlePrerequisiteHandoff(workspace, key, record, current)
+          ) {
+            await liveSession.observe(attempt_id, {
+              wait: 'prerequisite',
+              expected: row
+            });
+          }
+        } else {
+          await liveSession.observe(attempt_id, {
+            handoff: identity,
+            expected: row
+          });
+        }
+        return;
+      }
+      if (answer.kind === 'takeover') {
+        await liveSession.observe(attempt_id, {
+          disposition: 'takeover',
+          handoff: identity,
+          text: '사용자가 이 대화에서 직접 마무리하기로 선택했습니다. 같은 세션에서 대화형 마무리 절차를 따르고 기존 승인 범위와 검사 횟수를 유지하세요. Worker는 이슈 완료 또는 PR을 확인합니다.',
+          expected: row
+        });
+        return;
+      }
+      if (row.disposition !== 'hold') {
+        await liveSession.observe(attempt_id, {
+          disposition: 'hold',
+          expected: row
+        });
+      }
+      return;
+    }
+    if (
+      (row.phase !== 'work' &&
+        row.phase !== 'conversation' &&
+        !['pr', 'deployment'].includes(row.wait)) ||
+      !idleHubPane(workspace, current, pane, true)
+    ) {
+      return;
+    }
+    const candidate = automaticImplementationHub(current)
+      ? automaticStopDecision(workspace, current, pane)
+      : null;
+    if (candidate?.decision.kind === 'provider_rejection') {
+      await observeAutomaticResult(workspace, current, pane);
+      return;
+    }
+    const message = readSessionLaneMessage(current, current.session_id);
+    const line =
+      candidate?.decision.kind === 'result_line'
+        ? candidate.decision.line
+        : (message?.at ?? message?.event_at ?? 0) >
+            (row.work_since ?? current.started_at ?? 0)
+          ? message?.first_line
+          : null;
+    const terminal = terminalResultOf(line);
+    const evidence = await readHubEvidence(
+      workspace,
+      current,
+      false,
+      true
+    ).catch(() => undefined);
+    if (evidence === undefined) {
+      return;
+    }
+    if (
+      evidence?.kind === 'blocks' ||
+      terminal?.kind === 'waiting_blocks' ||
+      (terminal?.kind === 'recovery_wait' && terminal.reason === 'prerequisite')
+    ) {
+      const issue = await deps.bd.readIssue?.(bead_id);
+      if (
+        issue?.id === bead_id &&
+        (await unresolvedBlockersOf(workspace, issue, true))?.length
+      ) {
+        await liveSession.observe(attempt_id, { wait: 'prerequisite' });
+      }
+      return;
+    }
+    if (evidence && ['pr', 'push', 'no_change'].includes(evidence.kind)) {
+      const verified = await readHubEvidence(workspace, current, false, true);
+      const verdict = hubEvidenceVerdict(verified);
+      if (
+        !verdict ||
+        verified?.kind !== evidence.kind ||
+        verified.identity !== evidence.identity ||
+        !sameDeliveryTarget(verified.target, evidence.target)
+      ) {
+        return;
+      }
+      const wait = evidence.kind === 'pr' ? 'pr' : 'deployment';
+      await liveSession.observe(attempt_id, { wait });
+      const check = readHubRecord(dir, 'control.json', attempt_id);
+      if (
+        check?.wait !== wait ||
+        check.paused ||
+        check.slot ||
+        !check.commands_stopped ||
+        !check.edits_stopped ||
+        !check.children_stopped ||
+        check.state !== 'idle' ||
+        check.turn !== row.turn ||
+        check.cursor !== row.cursor
+      ) {
+        return;
+      }
+      await settleSessionLaneVerdict(
+        workspace,
+        attempt_id,
+        current,
+        verdict,
+        false,
+        verified
+      );
+      return;
+    }
+    const new_park =
+      evidence?.kind === 'parked' && evidence.identity !== row.parked_reason;
+    if (new_park || sessionLaneHoldsWindow(terminal)) {
+      await liveSession.observe(attempt_id, {
+        enter: new_park ? 'parked' : terminal?.kind || 'parked',
+        parked_reason: new_park ? evidence.identity : undefined,
+        expected: row
+      });
     }
   }
 
@@ -18604,6 +19441,36 @@ export function createScheduler(deps) {
       discardActive(deps.store.snapshot(workspace), { attempt_id, bead_id })
     ) {
       return;
+    }
+    if (
+      liveSession &&
+      attempt.continuity?.phase === 'closed' &&
+      attempt.status === 'running' &&
+      attempt.leaf_limit_question?.ready
+    ) {
+      const control = readHubRecord(dir, 'control.json', attempt_id);
+      if (control?.last_request?.recovery && !control.active) {
+        await finishRetainedRecovery(workspace, attempt, control);
+        return;
+      }
+    }
+    if (
+      liveSession &&
+      attempt.continuity &&
+      (!exit || attempt.continuity.phase === 'closing')
+    ) {
+      const current = deps.store.snapshot(workspace).attempts[attempt_id];
+      if (
+        !binding_blocked &&
+        current &&
+        (row || current.continuity?.phase === 'closing')
+      ) {
+        await observeRetainedWindow(workspace, current, row ?? null);
+        return;
+      }
+      if (binding_blocked) {
+        return;
+      }
     }
     if (attempt.status === 'running' && attempt.hub_close_intent) {
       if (attempt.hub_close_intent === 'stop') {
@@ -19658,6 +20525,17 @@ export function createScheduler(deps) {
       ) {
         return { status: 'unconfirmed', reason: 'idle_unconfirmed' };
       }
+      if (latest.attempt.continuity && liveSession) {
+        await observeRetainedWindow(
+          workspace,
+          latest.attempt,
+          sessionLaneWindowRow(listing.rows, latest.attempt)
+        );
+        const retained = deps.store.snapshot(workspace).attempts[attempt_id];
+        return retained?.status === 'done'
+          ? { status: 'accepted', reason: null }
+          : { status: 'unconfirmed', reason: 'pr_unconfirmed' };
+      }
       const accepted = reserveHubStop(dir, {
         ...owner,
         recovered_pr: true,
@@ -20002,28 +20880,77 @@ export function createScheduler(deps) {
     if (questions.size !== 1) {
       return null;
     }
-    for (const question of [...questions.values()].flat()) {
-      const tag = default_work_recovery_policy.parseLeafLimitQuestionTag(
-        attempt.bead_id,
-        question?.question
-      );
-      if (tag) {
-        const outage = leafQuestionOutage(
-          raw.slice(start),
-          attempt.runner ?? '',
-          tag.launch
+    for (const [call_id, items] of questions) {
+      for (const question of items) {
+        const tag = default_work_recovery_policy.parseLeafLimitQuestionTag(
+          attempt.bead_id,
+          question?.question
         );
-        if (outage) {
-          return {
-            ...tag,
-            outage,
-            human_inputs,
-            session_id: attempt.session_id
-          };
+        if (tag) {
+          const outage = leafQuestionOutage(
+            raw.slice(start),
+            attempt.runner ?? '',
+            tag.launch
+          );
+          if (outage) {
+            return {
+              ...tag,
+              call_id,
+              outage,
+              human_inputs,
+              session_id: attempt.session_id
+            };
+          }
         }
       }
     }
     return null;
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {any} row
+   */
+  async function finishRetainedRecovery(workspace, attempt, row) {
+    const { attempt_id, bead_id, leaf_limit_question: leaf } = attempt;
+    const request = row.last_request;
+    if (
+      !leaf?.ready ||
+      attempt.hub_phase !== 'closed' ||
+      attempt.status !== 'running' ||
+      attempt.withdrawn ||
+      attempt.control ||
+      attempt.hub_close_intent ||
+      row.active ||
+      row.close_reason !== 'unsupported' ||
+      row.session_id !== leaf.session_id ||
+      leaf.session_id !== attempt.session_id ||
+      request?.outcome !== 'completed' ||
+      request.operation !== 'close' ||
+      request.reason !== 'unsupported' ||
+      request.recovery?.kind !== 'leaf_limit_recovered' ||
+      request.recovery.q !== leaf.q ||
+      request.recovery.launch !== leaf.launch ||
+      discardActive(deps.store.snapshot(workspace), attempt)
+    ) {
+      return;
+    }
+    removeRetainedRecord(workspace, attempt);
+    deps.sessionMonitors?.stop(workspace, attempt_id);
+    await revertStamps(workspace, attempt_id, {
+      bead_id,
+      prior: attempt.workflow_mode_prior ?? null
+    });
+    removeGuardHook(workspace, attempt_id);
+    await releaseBeadClaim(bead_id, { workspace, attempt_id });
+    if (
+      deps.store.finishLeafLimitQuestion(workspace, attempt_id, leaf, true).ok
+    ) {
+      notifyChanged(workspace);
+      await consumeProviderAutoResume(workspace);
+      await tick(workspace);
+    }
   }
 
   /**
@@ -20103,6 +21030,37 @@ export function createScheduler(deps) {
         idleHubPane(workspace, current, pane) &&
         Number.isFinite(owner?.bootstrap_started_at)
       ) {
+        if (current.continuity) {
+          const control = readHubRecord(dir, 'control.json', attempt_id);
+          if (
+            liveSession &&
+            control?.active &&
+            !control.request &&
+            !control.paused &&
+            !control.answered &&
+            !control.decision &&
+            !control.queued_decision &&
+            control.question_id === checked.call_id &&
+            question.call_id === checked.call_id &&
+            control.session_id === session_id &&
+            control.pane === pane.pane &&
+            isDeepStrictEqual(current.leaf_limit_question, saved) &&
+            !hasVerificationOffer({ [attempt_id]: current })
+          ) {
+            const result = await liveSession.observe(attempt_id, {
+              expected: control,
+              recovery: { kind: 'leaf_limit_recovered', q, launch }
+            });
+            if (result.closed) {
+              await finishRetainedRecovery(
+                workspace,
+                deps.store.snapshot(workspace).attempts[attempt_id],
+                readHubRecord(dir, 'control.json', attempt_id)
+              );
+            }
+          }
+          return true;
+        }
         reserveHubStop(dir, {
           ...owner,
           evidence: { kind: 'leaf_limit_recovered' },
@@ -21895,8 +22853,28 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {'stop'|'withdraw'|'discard'} [intent]
+   * @returns {Promise<{ok:boolean,reason?:string}>}
    */
   async function closeOwnedHubWindow(workspace, attempt, intent) {
+    const dir = hubAttemptDirectory(workspace, attempt.attempt_id);
+    if (
+      liveSession &&
+      attempt.continuity &&
+      attempt.hub_phase !== 'closed' &&
+      !readHubRecord(dir, 'exit.json', attempt.attempt_id) &&
+      !readHubRecord(dir, 'gone.json', attempt.attempt_id)
+    ) {
+      if (intent === 'discard') {
+        const result = await liveSession.observe(attempt.attempt_id, {
+          close: 'removed',
+          shared: hasVerificationOffer({ [attempt.attempt_id]: attempt })
+        });
+        return result.closed
+          ? { ok: true }
+          : { ok: false, reason: result.reason || 'hub_window_closing' };
+      }
+      return { ok: false, reason: 'hub_window_retained' };
+    }
     const mode = automaticImplementationHub(attempt)
       ? 'automatic'
       : intent === 'discard' && attempt.exec === 'session'
@@ -23968,6 +24946,10 @@ export function createScheduler(deps) {
       const attempt = attempt_id
         ? deps.store.snapshot(workspace).attempts?.[attempt_id]
         : null;
+      if (attempt?.continuity && attempt_id && attempt.hub_phase !== 'closed') {
+        mirrorSessionLaneTurn(workspace, attempt_id, record);
+        return;
+      }
       if (
         !attempt_id ||
         !attempt ||
@@ -25950,7 +26932,10 @@ export function createScheduler(deps) {
       // no session and waits for a new dispatch, which `bd ready` admits only
       // once the bead is `open` again — so it is a release candidate, never a
       // live owner.
-      if (a && a.status === 'running') {
+      if (
+        a &&
+        (a.status === 'running' || (a.continuity && a.hub_phase !== 'closed'))
+      ) {
         live_beads.add(a.bead_id);
       }
     }
@@ -25988,7 +26973,30 @@ export function createScheduler(deps) {
             continue;
           }
         }
-        await deps.bd.setStatus(a.bead_id, 'open');
+        if (deps.bd.releaseWorkerClaim) {
+          if (
+            !a.claim_actor ||
+            a.continuity?.phase === 'paused' ||
+            !(await deps.bd.releaseWorkerClaim(a.bead_id, a.claim_actor, () => {
+              const latest = latestImplementationAttempt(
+                deps.store.snapshot(workspace),
+                a.bead_id
+              );
+              return (
+                latest?.attempt_id === attempt_id &&
+                latest.claim_actor === a.claim_actor &&
+                latest.worker_claim === 'written' &&
+                latest.status === a.status &&
+                !claimed.has(a.bead_id) &&
+                !hubWindowPending(latest)
+              );
+            }))
+          ) {
+            continue;
+          }
+        } else {
+          await deps.bd.setStatus(a.bead_id, 'open');
+        }
         const readback = await deps.bd.readStatus(a.bead_id);
         if (readback !== 'open') {
           log(
@@ -27156,7 +28164,10 @@ export function createScheduler(deps) {
           : await forAttempt(workspace, bead_id, attempt_id, () =>
               claimBeadForDispatch(workspace, bead_id, attempt_id)
             );
-      if (transfer && !claim.claimed) {
+      if (
+        (transfer || (deps.bd.ensureWorkerClaim && !stale_context)) &&
+        !claim.claimed
+      ) {
         const current = deps.store.snapshot(workspace).attempts[attempt_id];
         deps.store.updateAttempt(workspace, {
           attempt_id,
@@ -28290,6 +29301,29 @@ export function createScheduler(deps) {
     ) {
       return refuse(`${runner_name}_unsupported`);
     }
+    const implementation =
+      owned &&
+      !input.stream_job &&
+      !input.disposition &&
+      !!deps.store.snapshot(workspace).attempts[attempt_id]?.claim_actor &&
+      isImplementationSource(
+        deps.store.snapshot(workspace).attempts[attempt_id]
+      );
+    const continuous = !!(
+      implementation && (await deps.workerDelivery?.ready(runner_name))
+    );
+    if (implementation && !continuous && deps.workerDelivery?.state()) {
+      return refuse('worker_continuity_unconfirmed');
+    }
+    const result_format = continuous
+      ? await conversationResultFormat({
+          runner: runner_name,
+          row: bead_id,
+          getConfig: deps.getResultConfig || (() => ({})),
+          home_dir: deps.homeDir,
+          implementation: true
+        })
+      : null;
     deps.store.updateAttempt(workspace, {
       attempt_id,
       patch: { claude_account: null, codex_account: null }
@@ -28437,14 +29471,27 @@ export function createScheduler(deps) {
     if (input.agy_pin?.isolated && input.agy_pin.slot) {
       env.DOTFILES_AGY_ACCOUNT = input.agy_pin.slot.name;
     }
+    if (continuous && result_format) {
+      Object.assign(env, resultRecordEnv(result_format), {
+        BDUI_ATTEMPT_ID: attempt_id,
+        BDUI_WORKER_RUNTIME: runner_name,
+        WORKFLOW_REPO_ROOT: workspace,
+        WORKFLOW_BEAD_ID: bead_id,
+        BDUI_SESSION_CONTROL: path.join(
+          hubAttemptDirectory(workspace, attempt_id),
+          'control.json'
+        )
+      });
+    }
     const hub_initial =
       owned &&
-      automatic &&
+      (automatic || continuous) &&
       !input.stream_job &&
-      automaticImplementationHub({
-        ...deps.store.snapshot(workspace).attempts[attempt_id],
-        transport: 'hub'
-      })
+      (continuous ||
+        automaticImplementationHub({
+          ...deps.store.snapshot(workspace).attempts[attempt_id],
+          transport: 'hub'
+        }))
         ? await initialHubFacts(bead_id, input.quickfix_lane === true)
         : null;
     const start_oid =
@@ -28502,6 +29549,7 @@ export function createScheduler(deps) {
     const started_at = now();
     const facts = {
       ...(automatic ? {} : { exec: /** @type {const} */ ('session') }),
+      ...(continuous ? { continuity: { phase: 'work', slot: true } } : {}),
       ...hub_initial,
       ...(input.failure_resume ? { status: 'running' } : {}),
       ...(start_oid === null ? {} : { head_oid: start_oid }),
@@ -28567,8 +29615,33 @@ export function createScheduler(deps) {
         input.agy_review_launch.requested = true;
       }
       outcome = await launcher.launch({
-        marker: SESSION_LANE_PANE_MARKER,
-        key: bead_id,
+        marker: continuous ? ATTEMPT_PANE_MARKER : SESSION_LANE_PANE_MARKER,
+        key: continuous ? attempt_id : bead_id,
+        ...(continuous
+          ? {
+              worker_control: {
+                version: 1,
+                root_dir: workspace,
+                bead_id,
+                attempt_id,
+                agent: runner_name,
+                session_id,
+                worktree: wt_path,
+                active: true,
+                phase: 'work',
+                round: 0,
+                slot: attempt_id,
+                position: 'implementation',
+                decision_ref: attempt_id,
+                claim_actor:
+                  deps.store.snapshot(workspace).attempts[attempt_id]
+                    ?.claim_actor,
+                authorized: true,
+                owner_verified: true,
+                ...result_format
+              }
+            }
+          : {}),
         tmux_session: interactiveTmuxSession(),
         window_name: bead_id,
         cwd: wt_path,
@@ -29069,16 +30142,46 @@ export function createScheduler(deps) {
 
   /** @param {Parameters<typeof launchPreparedSession>[0]} input */
   async function spawnPreparedSession(input) {
-    const existing = hubOwner(
+    let existing = hubOwner(
       deps.store.snapshot(input.workspace),
       input.bead_id
     );
+    if (
+      existing &&
+      existing.attempt_id !== input.attempt_id &&
+      (input.disposition || input.launch_kind === 'conflict') &&
+      (await releaseRetainedPr(input.workspace, input.bead_id))
+    ) {
+      existing = hubOwner(deps.store.snapshot(input.workspace), input.bead_id);
+    }
     if (existing) {
       if (existing.attempt_id === input.attempt_id) {
         return { ok: true };
       }
       await finalizeLaunchRefusal(input, PRIOR_WINDOW_ACTIVE, false);
       return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
+    }
+    const source = deps.store.snapshot(input.workspace).attempts[
+      input.attempt_id
+    ];
+    if (
+      deps.bd.ensureWorkerClaim &&
+      isImplementationSource(source) &&
+      input.launch_kind !== 'conflict' &&
+      input.launch_kind !== 'review' &&
+      !input.disposition &&
+      !source.external_conflict &&
+      !source.conflict_resolution
+    ) {
+      const claim = await claimBeadForDispatch(
+        input.workspace,
+        input.bead_id,
+        input.attempt_id
+      );
+      if (!claim.claimed) {
+        await finalizeLaunchRefusal(input, 'owner_mismatch', false);
+        return { ok: false, reason: 'owner_mismatch' };
+      }
     }
     if (input.session_lane === true) {
       return launchSessionLane(input);
@@ -32294,6 +33397,26 @@ export function createScheduler(deps) {
    * @returns {ReturnType<typeof resumeAttempt>}
    */
   async function resume(workspace, attempt_id, continuation = {}) {
+    const original = deps.store.snapshot(workspace).attempts?.[attempt_id];
+    if (
+      liveSession &&
+      original?.continuity &&
+      original.hub_phase !== 'closed'
+    ) {
+      if (
+        original.continuity.phase !== 'paused' ||
+        original.withdrawn ||
+        continuation.exec_override ||
+        continuation.provider_auto_resume
+      ) {
+        return { ok: false, reason: 'not_resumable' };
+      }
+      const result = await liveSession.observe(attempt_id, {
+        resume: true,
+        text: continuation.instructions
+      });
+      return { ok: result.ok, reason: result.reason, attempt_id };
+    }
     if (continuation.exec_override?.exec !== undefined) {
       const queue = deps.store.snapshot(workspace);
       const subject = queue.attempts[attempt_id];
@@ -34034,6 +35157,12 @@ export function createScheduler(deps) {
       if (lane_mismatch) {
         return lane_mismatch;
       }
+    }
+    if (
+      retainedPrOwner(initial_queue, bead_id) &&
+      (!(await releaseRetainedPr(workspace, bead_id)) || !prepare().ok)
+    ) {
+      return { ok: false, reason: PRIOR_WINDOW_ACTIVE };
     }
     const repo = prior_attempt?.repo || snap.repo;
     const wt_present =
@@ -36838,7 +37967,7 @@ export function createScheduler(deps) {
       if (
         !q.auto_merge ||
         !reservation ||
-        hubOwner(q, bead_id) ||
+        (hubOwner(q, bead_id) && !retainedPrOwner(q, bead_id)) ||
         claimed.has(bead_id) ||
         q.verify_repairs[pr_url]?.reservation?.attempt_id !==
           reservation.attempt_id
@@ -36984,6 +38113,21 @@ export function createScheduler(deps) {
           );
           continue;
         }
+        if (hubOwner(q, bead_id)) {
+          if (!(await releaseRetainedPr(workspace, bead_id))) {
+            continue;
+          }
+          const fresh = deps.store.snapshot(workspace);
+          if (
+            !fresh.auto_merge ||
+            fresh.merge_shelved[bead_id] ||
+            fresh.auto_merge_skips[bead_id] ||
+            fresh.verify_repairs[pr_url]?.reservation?.attempt_id !==
+              reservation.attempt_id
+          ) {
+            continue;
+          }
+        }
         const result = await launchVerifyRepair(workspace, pr_url, repair);
         if (!result.ok && deps.store.snapshot(workspace).auto_merge) {
           settleVerifyRepairAttempt(workspace, reservation.attempt_id, null);
@@ -37041,7 +38185,9 @@ export function createScheduler(deps) {
     for (const [attempt_id, attempt] of Object.entries(q.attempts || {})) {
       const a = /** @type {any} */ (attempt);
       if (hubWindowPending(a)) {
-        occupied.add(a.bead_id);
+        if (a.continuity?.slot !== false) {
+          occupied.add(a.bead_id);
+        }
         continue;
       }
       if (!a || a.status !== 'running' || !isSchedulerOwned(a)) {
@@ -37111,10 +38257,15 @@ export function createScheduler(deps) {
       log
     );
     const q = deps.store.snapshot(workspace);
-    const current = accepted.filter((row) => active(row.attempt_id));
+    const current = accepted.filter(
+      (row) =>
+        active(row.attempt_id) &&
+        (!q.attempts[row.attempt_id].continuity ||
+          q.attempts[row.attempt_id].continuity.phase === 'work')
+    );
     const slots = verificationSlots(physicalBeadIds(q), current, slotsOf(q));
     for (const row of current) {
-      if (slots.resume.includes(row.attempt_id)) {
+      if (slots.resume.includes(row.attempt_id) && active(row.attempt_id)) {
         resumeVerification(row.file);
       }
     }
@@ -37394,7 +38545,10 @@ export function createScheduler(deps) {
       return { ok: false, reason: 'automatic_resume_disabled' };
     }
     const account = pending.account ?? activeAccountOf(prior);
-    if (claimed.has(bead_id) || hubOwner(q, bead_id)) {
+    if (
+      claimed.has(bead_id) ||
+      (hubOwner(q, bead_id) && !retainedPrOwner(q, bead_id))
+    ) {
       return { ok: false, reason: 'bead_running' };
     }
     const gate = await providerDispatchHeld(
@@ -37530,7 +38684,10 @@ export function createScheduler(deps) {
     if (discardActive(q, { bead_id })) {
       return refuseLaunch('discard_in_progress');
     }
-    if (claimed.has(bead_id) || hubOwner(q, bead_id)) {
+    if (
+      claimed.has(bead_id) ||
+      (hubOwner(q, bead_id) && !retainedPrOwner(q, bead_id))
+    ) {
       return refuseLaunch('bead_running');
     }
     /** @type {BeadSnapshot} */
@@ -37739,9 +38896,20 @@ export function createScheduler(deps) {
       return refuseLaunch('binding_gone');
     }
     if (
-      attempt.resumed_from &&
-      (claimed.has(bead_id) ||
-        hubOwner(deps.store.snapshot(workspace), bead_id))
+      hubOwner(q, bead_id) &&
+      !(await releaseRetainedPr(workspace, bead_id))
+    ) {
+      removeGuardHook(workspace, attempt_id);
+      return refuseLaunch('bead_running');
+    }
+    const ready = deps.store.snapshot(workspace);
+    if (
+      claimed.has(bead_id) ||
+      hubOwner(ready, bead_id) ||
+      ready.attempts[attempt_id]?.status !== 'pending' ||
+      discardActive(ready, { bead_id }) ||
+      ((attempt.shared_review_key || attempt.resumed_from) &&
+        !reviewBound(ready, attempt))
     ) {
       removeGuardHook(workspace, attempt_id);
       return refuseLaunch('bead_running');
@@ -40311,6 +41479,29 @@ export function createScheduler(deps) {
     const require_durable = options?.require_durable === true;
     const snapshot = deps.store.snapshot(workspace);
     const attempt = snapshot.attempts?.[attempt_id];
+    if (liveSession && attempt?.continuity && attempt.hub_phase !== 'closed') {
+      if (
+        attempt.withdrawn ||
+        attempt.status !== 'running' ||
+        discardActive(snapshot, attempt)
+      ) {
+        return { ok: false, reason: 'not_running' };
+      }
+      const result = await liveSession.observe(attempt_id, {
+        pause: true,
+        shared: hasVerificationOffer({ [attempt_id]: attempt })
+      });
+      if (
+        !deps.store.snapshot(workspace).attempts[attempt_id]?.continuity?.slot
+      ) {
+        await tick(workspace);
+      }
+      return result.ok ||
+        deps.store.snapshot(workspace).attempts[attempt_id]?.continuity
+          ?.phase === 'pausing'
+        ? { ok: true }
+        : result;
+    }
     // A session-lane window has no pause (UI-lbm5 §4.5 결정): it already
     // waits when nobody answers, and stopping its process would freeze the
     // window a person is using.
@@ -41247,6 +42438,16 @@ export function createScheduler(deps) {
     const refusal = withdrawRefusal(q, attempt);
     if (refusal !== null) {
       return { ok: false, reason: refusal };
+    }
+    if (liveSession && attempt.continuity && attempt.hub_phase !== 'closed') {
+      const result = await liveSession.observe(attempt_id, {
+        close: 'removed',
+        shared: hasVerificationOffer({ [attempt_id]: attempt })
+      });
+      if (!result.closed) {
+        return { ok: false, reason: result.reason || 'hub_window_closing' };
+      }
+      return finishRetainedWithdrawal(workspace, attempt);
     }
     if (attempt.status === 'running' && attempt.exec === 'session') {
       return withdrawSessionLane(workspace, attempt);

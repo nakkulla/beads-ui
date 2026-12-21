@@ -514,6 +514,8 @@ const DONE_KIND_LABELS = {
  *   deploy_pressure?: import('../../../types/worker-resources.js').ResourceWait,
  *   deployment?: import('./merge-live-progress.js').DirectDeployment,
  *   status_label?: string,
+ *   continuity?: {phase:string,slot:boolean,reason?:string,question?:boolean,disposition?:string},
+ *   discord_delivery?: {state:string,url?:string},
  *   can_pause?: boolean,
  *   can_resume?: boolean,
  *   user_paused?: boolean,
@@ -996,9 +998,11 @@ export function activeByBead(attempts, done_at_by_bead, input = {}) {
       ...(run_state === 'paused' && isUserPausedAttempt(a)
         ? { user_paused: true, ...pausedConversationEnd(a) }
         : {}),
-      // A session-lane attempt has no pause (UI-lbm5 §4.5): its tile draws
-      // neither `⏸` nor `▶`.
-      can_pause: run_state === 'running' && has_session && a.exec !== 'session',
+      can_pause:
+        run_state === 'running' &&
+        has_session &&
+        (a.exec !== 'session' || !!a.continuity) &&
+        !['pausing', 'closing'].includes(a.continuity?.phase),
       can_resume: resume_eligible
     });
   }
@@ -1098,6 +1102,8 @@ function liveAttemptFields(
   return {
     attempt_id: typeof a.attempt_id === 'string' ? a.attempt_id : '',
     run_state,
+    ...(a.continuity ? { continuity: a.continuity } : {}),
+    ...(a.discord_delivery ? { discord_delivery: a.discord_delivery } : {}),
     last_event_at: typeof a.last_event_at === 'number' ? a.last_event_at : null,
     hub_handoff_accounts: a.hub_handoff_accounts,
     last_activity:
@@ -4273,6 +4279,10 @@ export function buildLanes(workspaces, workspaces_state, options) {
         workflow: /** @type {any} */ (bead_workflow[bead_id] || null),
         can_pause: live.can_pause,
         can_resume: live.can_resume,
+        ...(live.continuity ? { continuity: live.continuity } : {}),
+        ...(live.discord_delivery
+          ? { discord_delivery: live.discord_delivery }
+          : {}),
         ...(live.user_paused === true
           ? {
               user_paused: true,
@@ -4582,6 +4592,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
       pr_wait.push({
         ...base(bead_id),
         lane: 'pr_wait',
+        ...(last_impl_by_bead.get(bead_id)?.discord_delivery
+          ? {
+              discord_delivery: last_impl_by_bead.get(bead_id)?.discord_delivery
+            }
+          : {}),
         ...(entry.merge_sha ? { merge_sha: entry.merge_sha } : {}),
         ...prWaitLaneOriginFields(entry, last_impl_by_bead),
         ...(last_impl_by_bead.get(bead_id)?.exec === 'session'

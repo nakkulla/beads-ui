@@ -1,0 +1,8 @@
+{
+  "source_repo": "dotfiles",
+  "source_path": "generated/contracts/worker-continuity.json",
+  "source_commit": "5277851c0674a430263d52daca87b3c40339fb12",
+  "source_blob_sha": "9ee7d6d3fe6fd56084d638d6c09bce42e4ab091a",
+  "sha256": "018cbb39b1dd3a99676099a80d2c95dd0aefc3dd7265c7977676d6de4ef34983",
+  "bytes": 796
+}
