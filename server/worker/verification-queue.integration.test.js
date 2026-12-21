@@ -1,11 +1,12 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 
-const PROVIDER = path.join(
+const CHECKOUT = path.join(
   os.homedir(),
   'GitHub',
   'dotfiles',
@@ -14,6 +15,97 @@ const PROVIDER = path.join(
   'bin',
   'verification-resources'
 );
+
+/**
+ * The installed CLI locates its Python package from its real executable,
+ * independently of the isolated HOME that holds the test journal.
+ *
+ * @param {string[]} programs
+ */
+function verifiedProvider(programs) {
+  for (const program of programs) {
+    if (!fs.existsSync(program)) {
+      continue;
+    }
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'queue-version-'));
+    try {
+      const resolved = fs.realpathSync(program);
+      const parent = path.dirname(path.dirname(resolved));
+      const runtime =
+        path.basename(parent) === 'shell'
+          ? path.dirname(parent)
+          : path.join(
+              parent,
+              '.local',
+              'share',
+              'projectmgr',
+              'current',
+              'src'
+            );
+      const module = path.join(
+        runtime,
+        'shell',
+        'lib',
+        'verification_resources',
+        'queue.py'
+      );
+      if (!fs.existsSync(module)) {
+        continue;
+      }
+      const options = {
+        cwd: home,
+        encoding: /** @type {const} */ ('utf8'),
+        timeout: 5000,
+        env: {
+          HOME: home,
+          PATH: process.env.PATH,
+          PYTHONDONTWRITEBYTECODE: '1'
+        }
+      };
+      const result = spawnSync(resolved, ['capabilities', '--json'], options);
+      if (result.status !== 0) {
+        continue;
+      }
+      const probe = JSON.parse(result.stdout);
+      if (
+        probe.queue_version !== 1 ||
+        !['run', 'turn', 'begin-write', 'observe', 'retarget'].every((key) =>
+          probe.features?.includes(key)
+        )
+      ) {
+        continue;
+      }
+      const imported = spawnSync(
+        'python3',
+        [
+          '-I',
+          '-B',
+          '-c',
+          `import sys,pathlib
+sys.path.insert(0,sys.argv[1])
+from shell.lib.verification_resources import queue
+assert queue.VERSION==1 and pathlib.Path(queue.__file__).samefile(sys.argv[2])`,
+          runtime,
+          module
+        ],
+        options
+      );
+      if (imported.status === 0) {
+        return { program: resolved, runtime };
+      }
+    } catch {
+      // An incomplete checkout can still have a working installed provider.
+    } finally {
+      removeTempDir(home);
+    }
+  }
+  return { program: '', runtime: '' };
+}
+
+const { program: PROVIDER, runtime: PROVIDER_RUNTIME } = verifiedProvider([
+  CHECKOUT,
+  path.join(os.homedir(), 'bin', 'verification-resources')
+]);
 
 async function isolated() {
   const { createVerificationQueue } = await import('./verification-queue.js');
@@ -91,8 +183,166 @@ async function isolated() {
     candidate: git('rev-parse', 'HEAD'),
     base_sha: tip()
   });
-  return { env, home, repo, git, host, turns, tip, candidate, quick };
+  /**
+   * @param {Record<string,unknown>} descriptor
+   * @param {NodeJS.ProcessEnv} [extra]
+   */
+  function check(descriptor, extra = {}) {
+    const runner = path.resolve(
+      import.meta.dirname,
+      '../../scripts/run-verification.js'
+    );
+    const file = path.join(home, 'check.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...descriptor, route: 'check', stage: 'pre-handoff' }),
+      { mode: 0o600 }
+    );
+    const result = spawnSync(
+      process.execPath,
+      [runner, 'test', 'vitest', 'run'],
+      {
+        env: { ...env, ...extra, VERIFICATION_QUEUE_FILE: file },
+        cwd: repo,
+        timeout: 15000
+      }
+    );
+    return result.status;
+  }
+  return { env, home, repo, git, host, turns, tip, candidate, quick, check };
 }
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'admits only a new head or manual authority after a confirmed PR rejection',
+  async () => {
+    const { turns, host, candidate, git } = await isolated();
+    const initial = { ...candidate(1), manual_key: 'click-1' };
+    const first = await turns.acquire(initial);
+    await first.begin();
+    await expect(turns.acquire(initial)).rejects.toThrow(
+      'observation required'
+    );
+    await first.observe('absent');
+    await expect(turns.acquire(initial)).rejects.toThrow(
+      'observation required'
+    );
+    await expect(turns.acquire(candidate(1))).rejects.toThrow(
+      'observation required'
+    );
+    const renewed = await turns.acquire({ ...initial, manual_key: 'click-2' });
+    await renewed.begin();
+    await renewed.observe('absent');
+    await expect(turns.acquire(initial)).rejects.toThrow(
+      'observation required'
+    );
+    git('commit', '--allow-empty', '-m', 'resolve conflict');
+    const next = await turns.acquire(candidate(1));
+
+    expect(
+      new Set([first, renewed, next].map((turn) => turn.token.request_id)).size
+    ).toBe(3);
+    expect(await host.call('status', first.token)).toMatchObject({
+      state: 'paused',
+      attempts: 1,
+      reason: 'not_landed'
+    });
+    await next.release();
+  },
+  30000
+);
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'replaces a failed automatic source only for a new request and keeps the original spent across retargets',
+  async () => {
+    const { home, quick, check, git } = await isolated();
+    fs.writeFileSync(
+      path.join(home, 'bin', 'vitest'),
+      '#!/bin/sh\necho run >> "$HOME/runs"\n[ -f "$HOME/fixed" ] || exit 3\n'
+    );
+    const first = { ...quick(1), obligation: 'automatic' };
+    expect(check(first)).toBe(3);
+    fs.writeFileSync(path.join(home, 'fixed'), '');
+    const next = { ...quick(2), obligation: 'automatic' };
+    const fresh = check(next);
+    git('commit', '--allow-empty', '-m', 'new base');
+    const replay = check({
+      ...first,
+      candidate: quick(3).candidate,
+      previous_candidate: first.candidate,
+      approved: true
+    });
+
+    expect(fresh).toBe(0);
+    expect(replay).toBe(125);
+    expect(fs.readFileSync(path.join(home, 'runs'), 'utf8')).toBe('run\nrun\n');
+  },
+  30000
+);
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'retargets a failed candidate only with approval and the originally remaining attempt',
+  async () => {
+    const { home, host, quick, check, git } = await isolated();
+    fs.writeFileSync(
+      path.join(home, 'bin', 'vitest'),
+      '#!/bin/sh\necho run >> "$HOME/runs"\n[ -f "$HOME/fixed" ] || exit 3\n'
+    );
+    const first = { ...quick(4), attempt_limit: 2 };
+    expect(check(first)).toBe(3);
+    git('commit', '--allow-empty', '-m', 'fix');
+    fs.writeFileSync(path.join(home, 'fixed'), '');
+    const next = {
+      ...first,
+      candidate: quick(4).candidate,
+      previous_candidate: first.candidate
+    };
+    expect(check(next)).toBe(125);
+    const result = check({ ...next, approved: true });
+
+    expect(result).toBe(0);
+    expect(await host.call('result', next)).toMatchObject({
+      state: 'finished',
+      exit: 0,
+      attempts: 2,
+      attempt_limit: 2,
+      previous: [expect.objectContaining({ exit: 3 })]
+    });
+    expect(fs.readFileSync(path.join(home, 'runs'), 'utf8')).toBe('run\nrun\n');
+  },
+  30000
+);
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'records a confirmed timeout when a Vitest process and its child ignore TERM',
+  async () => {
+    const { home, host, quick, check } = await isolated();
+    fs.writeFileSync(
+      path.join(home, 'bin', 'vitest'),
+      '#!/bin/sh\ntrap "" TERM\nsleep 15 &\necho $! > "$HOME/stubborn"\nwait\n'
+    );
+    const clock = path.join(home, 'clock.mjs');
+    fs.writeFileSync(
+      clock,
+      'const original=globalThis.setTimeout;globalThis.setTimeout=(fn,ms,...args)=>original(fn,ms===300000?500:ms,...args);'
+    );
+    const request = quick(7);
+    const result = check(request, {
+      NODE_OPTIONS: '--import=' + pathToFileURL(clock).href
+    });
+
+    expect(result).toBe(124);
+    expect(await host.call('result', request)).toMatchObject({
+      state: 'finished',
+      exit: 124,
+      attempts: 1,
+      child_live: false
+    });
+    expect(fs.readFileSync(path.join(home, 'stubborn'), 'utf8')).toMatch(
+      /^\d+/
+    );
+  },
+  25000
+);
 
 test.skipIf(!fs.existsSync(PROVIDER))(
   'cancels a real accepted foreground handoff after the Worker has persisted its pause',
@@ -448,7 +698,7 @@ test.skipIf(!fs.existsSync(PROVIDER))(
 sys.path.insert(0,sys.argv[1])
 from shell.lib.verification_resources import queue
 queue.exchange('begin-write',json.load(sys.stdin),internal=True)`,
-            path.resolve(PROVIDER, '../../..')
+            PROVIDER_RUNTIME
           ],
           { cwd: repo, env, input: JSON.stringify(token) }
         );

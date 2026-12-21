@@ -271,6 +271,15 @@ export function createPrObservationStore(options = {}) {
             ? shown?.shared_review
             : null,
         verify: prior ? prior.verify : null,
+        ...(same_pr &&
+        prior?.verification_deferred &&
+        prior.pr?.url === pr.url &&
+        prior.pr?.head_sha === pr.head_sha &&
+        prior.pr?.base_ref === pr.base_ref &&
+        (input.verification_base_sha === undefined ||
+          input.verification_base_sha === prior.verification_base_sha)
+          ? { verification_deferred: true }
+          : {}),
         ...(review_action ? { review_action } : {}),
         ...(input.verification_base_sha !== undefined
           ? { verification_base_sha: input.verification_base_sha }

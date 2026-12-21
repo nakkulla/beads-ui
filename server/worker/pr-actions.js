@@ -280,6 +280,27 @@ function normalizeSha(sha) {
 }
 
 /**
+ * Bind a manual click to the same approved PR head. Automatic enrollment
+ * and a lane move do not establish a new write after a rejection.
+ *
+ * @param {MergeAuthority|undefined} authority
+ * @param {string} head
+ * @param {string} branch
+ */
+function manualLandingKey(authority, head, branch) {
+  return authority?.source === 'manual' &&
+    !authority.via &&
+    authority.requested_head_sha === head &&
+    authority.target_base === branch &&
+    authority.id
+    ? JSON.stringify([
+        authority.id,
+        authority.clicked_at ?? authority.granted_at
+      ])
+    : null;
+}
+
+/**
  * @param {PrDetail|Record<string, any>|null|undefined} pr
  * @returns {string|null}
  */
@@ -4915,6 +4936,7 @@ export function createPrActions(deps) {
               ) === true;
           turn = await turns.acquire({
             repo: target?.path || repo,
+            manual_key: manualLandingKey(authority, head_sha, pin.target_base),
             origin: target?.remote || 'origin',
             bead_id,
             head_sha,
@@ -5238,6 +5260,11 @@ export function createPrActions(deps) {
         const bound = first.target;
         const input = {
           repo: bound?.path || repo,
+          manual_key: manualLandingKey(
+            authority,
+            first.pr.head_sha,
+            first.target_base
+          ),
           origin: bound?.remote || 'origin',
           bead_id,
           head_sha: first.pr.head_sha,

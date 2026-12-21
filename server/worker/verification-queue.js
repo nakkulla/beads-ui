@@ -110,6 +110,33 @@ export function savePrivate(file, record, exclusive = false) {
   }
 }
 
+/**
+ * Each terminal request has at most one immutable successor. Appending
+ * with savePrivate(..., true) is atomic across processes; an old receipt
+ * can still be queried after the active request has changed.
+ *
+ * @param {string} root
+ */
+export function privateSequence(root) {
+  const seen = new Set();
+  /** @type {any[]} */
+  const history = [];
+  let file = root;
+  for (;;) {
+    const record = privateRecord(file);
+    if (!record) {
+      return { file, history };
+    }
+    const id = record.request_id;
+    if (typeof id !== 'string' || !id || seen.has(id)) {
+      throw new Error('invalid verification sequence');
+    }
+    seen.add(id);
+    history.push(record);
+    file = root + '.after-' + digest(id);
+  }
+}
+
 /** @param {string} [home] */
 export function createVerificationQueue(home = os.homedir()) {
   const program = path.join(home, 'bin', 'verification-resources');

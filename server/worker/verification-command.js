@@ -11,6 +11,8 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
+import { inspectProcess } from './process-controller.js';
+import { groupMembers } from './repo-operation-runner-watchdog.js';
 import { offerVerification } from './verification-handoff.js';
 import {
   createVerificationQueue,
@@ -18,6 +20,7 @@ import {
   privateBytes,
   privateDirectory,
   privateRecord,
+  privateSequence,
   savePrivate
 } from './verification-queue.js';
 import { currentOperationTurn } from './verification-turns.js';
@@ -89,7 +92,11 @@ function commandInputs(command, host) {
       state.update(hash(fs.readFileSync(file)));
     } else if (stat.isSymbolicLink()) {
       state.update(fs.readlinkSync(file));
-      if (!fs.realpathSync(file).startsWith(root + path.sep)) {
+      try {
+        if (!fs.realpathSync(file).startsWith(root + path.sep)) {
+          shareable = false;
+        }
+      } catch {
         shareable = false;
       }
     } else {
@@ -233,24 +240,60 @@ export async function executeLeased(file, command, workers) {
     env,
     stdio: ['inherit', 'pipe', 'pipe', progress ? 'pipe' : 'ignore']
   });
+  /** @type {NodeJS.Timeout|undefined} */
+  let escalation;
+  /** @type {NodeJS.Timeout|undefined} */
+  let cleanup;
+  // Keep the launcher in the host's recorded group and alive to persist
+  // the timeout. A late, reused PID cannot authorize a KILL.
+  function stopMembers() {
+    for (const member of groupMembers(process.pid)) {
+      const observed = inspectProcess(member.pid);
+      if (
+        observed.ok &&
+        observed.alive &&
+        observed.pgid === process.pid &&
+        observed.started_at === member.started_at
+      ) {
+        try {
+          process.kill(member.pid, 'SIGKILL');
+        } catch {
+          // Only the provider's final group observation settles a race.
+        }
+      }
+    }
+  }
+  /** @type {()=>void} */
+  let abandon;
+  /** @type {Promise<number|null>} */
+  const closed = new Promise((resolve) => {
+    abandon = () => {
+      complete = false;
+      for (const stream of child.stdio) {
+        stream?.destroy();
+      }
+      child.unref();
+      resolve(null);
+    };
+    child.once('error', () => {
+      complete = false;
+    });
+    child.once('close', resolve);
+  });
   const watch = progress
     ? watchModules(() => {
         timed_out = true;
-        // The managed provider starts this launcher as the session leader.
-        // Kill the entire owned group even when a Vitest fork has stalled.
         try {
           process.once('SIGTERM', () => {});
           process.kill(-process.pid, 'SIGTERM');
-          setTimeout(() => {
-            try {
-              process.kill(-process.pid, 'SIGKILL');
-            } catch {
-              child.kill('SIGKILL');
-            }
-          }, 2000).unref();
         } catch {
-          child.kill('SIGKILL');
+          child.kill('SIGTERM');
         }
+        escalation = setTimeout(() => {
+          stopMembers();
+          child.kill('SIGKILL');
+          cleanup = setTimeout(abandon, 2000);
+        }, 2000);
       })
     : null;
   if (watch) {
@@ -280,17 +323,16 @@ export async function executeLeased(file, command, workers) {
       }
     });
   }
-  /** @type {number|null} */
-  const code = await new Promise((resolve) => {
-    child.once('error', () => {
-      complete = false;
-    });
-    child.once('close', resolve);
-  });
+  const code = await closed;
+  clearTimeout(escalation);
+  clearTimeout(cleanup);
+  if (timed_out) {
+    stopMembers();
+  }
   watch?.close();
   fs.fsyncSync(fd);
   fs.closeSync(fd);
-  const exit = timed_out ? 124 : (code ?? 125);
+  const exit = !complete ? 125 : timed_out ? 124 : (code ?? 125);
   if (complete && (code !== null || timed_out)) {
     savePrivate(output + '.exit', {
       binding: digest(receipt),
@@ -404,6 +446,144 @@ async function observe(host, receipt, consumer) {
 
 /**
  * @param {VerificationQueue} host
+ * @param {any} execution
+ */
+async function reusableSource(host, execution) {
+  const source = path.join(
+    host.directory,
+    digest(execution.request_id) + '.json'
+  );
+  const record = privateRecord(source);
+  if (!record || !privateRecord(record.output + '.accepted')) {
+    // The command is spawned only after both records were durably written.
+    try {
+      process.kill(execution.owner_pid, 0);
+      return true;
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ESRCH') {
+        return false;
+      }
+      throw error;
+    }
+  }
+  if (digest(record.request) !== digest(execution)) {
+    throw new Error('shared source mismatch');
+  }
+  let status = await host.call('status', execution);
+  if (status.cancelled && status.state === 'running') {
+    // Cancellation is asynchronous. Until the old group has settled it
+    // is neither a source for this consumer nor permission to start again.
+    for (let i = 0; i < 4 && status.state === 'running'; i++) {
+      await delay(750);
+      status = await host.call('status', execution);
+    }
+  }
+  if (
+    status.state === 'unknown' &&
+    status.reason === 'child_live' &&
+    !status.child_live
+  ) {
+    status = await host
+      .call('reconcile', execution)
+      .catch(() => host.call('status', execution));
+  }
+  if (
+    !status.cancelled &&
+    ['waiting', 'ready', 'running'].includes(status.state)
+  ) {
+    return true;
+  }
+  if (status.child_live !== false) {
+    throw new Error('shared child unconfirmed');
+  }
+  if (status.state === 'finished') {
+    if (status.exit !== 0) {
+      return false;
+    }
+    try {
+      return (await confirm(host, record, status, false)) === 0;
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+        return false;
+      }
+      throw error;
+    }
+  }
+  if (
+    ['cancelled', 'expired'].includes(status.state) ||
+    (status.state === 'paused' &&
+      status.reason === 'owner_gone' &&
+      status.attempts === 0)
+  ) {
+    return false;
+  }
+  throw new Error('shared outcome unconfirmed');
+}
+
+/**
+ * Consumer tickets do not launch a child. Charge their linked physical
+ * attempts across candidate changes before asking the host to retarget.
+ *
+ * @param {VerificationQueue} host
+ * @param {string} root
+ * @param {any} prior
+ */
+async function sharedBudget(host, root, prior) {
+  let attempts = prior.attempts;
+  let failed = !!prior.exit;
+  for (let i = 1; i <= prior.generation; i++) {
+    const name = root + (i === 1 ? '' : '-' + i);
+    const link = privateRecord(name + '.link');
+    if (!link) {
+      continue;
+    }
+    const record = privateRecord(name + '.json');
+    const original = privateRecord(link.source);
+    if (
+      !record ||
+      !original ||
+      link.consumer !== digest(record) ||
+      link.execution !== digest(original.request) ||
+      link.ticket !== prior.ticket ||
+      original.request.candidate !== record.request.candidate ||
+      original.environment !== record.environment
+    ) {
+      throw new Error('shared attempt binding missing');
+    }
+    const status = await host.call('status', original.request);
+    if (
+      status.child_live !== false ||
+      !['finished', 'cancelled', 'expired'].includes(status.state)
+    ) {
+      throw new Error('shared attempt outcome unconfirmed');
+    }
+    attempts += status.attempts;
+    if (i === prior.generation) {
+      failed = status.state !== 'finished' || status.exit !== 0;
+    }
+  }
+  return { attempts, failed };
+}
+
+/**
+ * @param {VerificationQueue} host
+ * @param {any} execution
+ * @param {any} request
+ */
+function subscribe(host, execution, request) {
+  const subscribers = privateDirectory(
+    path.join(host.directory, digest(execution.request_id) + '.json.consumers')
+  );
+  savePrivate(
+    path.join(subscribers, digest(request.request_id)),
+    request,
+    true
+  );
+  return subscribers;
+}
+
+/**
+ * @param {VerificationQueue} host
  * @param {any} receipt
  * @param {string} shared
  * @param {string} name
@@ -426,8 +606,21 @@ async function shareCheck(host, receipt, shared, name, status, options) {
     handoff: false,
     obligation: 'shared-execution'
   };
-  const first = savePrivate(shared, proposed, true);
-  const execution = privateRecord(shared);
+  const link = name + '.link';
+  const prior = privateRecord(link);
+  const { history, file: next } = privateSequence(shared);
+  // An existing consumer always follows the first execution it attached
+  // to, even after a different request has replaced the shared source.
+  let execution = prior
+    ? history.find((item) => digest(item) === prior.execution)
+    : history.at(-1);
+  let first = false;
+  let execution_file = shared;
+  if (!prior && (!execution || !(await reusableSource(host, execution)))) {
+    execution_file = next;
+    first = savePrivate(next, proposed, true);
+    execution = first ? proposed : privateRecord(next);
+  }
   if (
     execution?.obligation !== 'shared-execution' ||
     execution.candidate !== request.candidate ||
@@ -441,7 +634,6 @@ async function shareCheck(host, receipt, shared, name, status, options) {
     host.directory,
     digest(execution.request_id) + '.json'
   );
-  const link = name + '.link';
   const relation = {
     source,
     consumer: digest(receipt),
@@ -449,26 +641,20 @@ async function shareCheck(host, receipt, shared, name, status, options) {
     ticket: status.ticket,
     inputs: receipt.environment
   };
-  const prior = privateRecord(link);
   if (prior && !isDeepStrictEqual(prior, relation)) {
     return 125;
   }
   if (!prior && !savePrivate(link, relation, true)) {
     return 125;
   }
-  const subscribers = privateDirectory(shared + '.consumers');
-  savePrivate(
-    path.join(subscribers, digest(request.request_id)),
-    request,
-    true
-  );
+  const subscribers = subscribe(host, execution, request);
   const handoff = offerVerification(host, request, status, name + '.json');
   let exit = 125;
   try {
     if (first) {
       const actual = await managedCommand({
         ...options,
-        file: shared,
+        file: execution_file,
         supervisor: { subscribers, consumer: request }
       });
       if (actual === null) {
@@ -553,7 +739,8 @@ function monitorConsumers(host, subscribers, execution) {
     }
     checking = true;
     try {
-      for (const file of fs.readdirSync(subscribers)) {
+      const files = fs.readdirSync(subscribers);
+      for (const file of files) {
         const consumer = privateRecord(path.join(subscribers, file));
         if (
           !consumer ||
@@ -561,6 +748,11 @@ function monitorConsumers(host, subscribers, execution) {
         ) {
           return;
         }
+      }
+      // A sibling may have registered while these status reads were in
+      // flight. Its ticket must also be checked before cancelling the child.
+      if (fs.readdirSync(subscribers).some((file) => !files.includes(file))) {
+        return;
       }
       clearInterval(timer);
       await host.call('cancel', execution);
@@ -783,12 +975,16 @@ export async function managedCommand({
       prior.candidate !== request.candidate ||
       (request.turn && prior.state === 'paused' && prior.reason === 'turn_lost')
     ) {
+      const budget =
+        request.obligation === 'automatic' && !request.turn
+          ? await sharedBudget(host, root, prior)
+          : { attempts: prior.attempts, failed: !!prior.exit };
       if (
         request.previous_candidate !== prior.candidate ||
         prior.child_live ||
         !['paused', 'finished'].includes(prior.state) ||
-        prior.attempts >= prior.attempt_limit ||
-        prior.exit
+        budget.attempts >= prior.attempt_limit ||
+        (budget.failed && request.approved !== true)
       ) {
         return 125;
       }
@@ -824,6 +1020,14 @@ export async function managedCommand({
   const receipt = fresh ? record : privateRecord(name + '.json');
   if (receipt?.identity !== identity) {
     return 125;
+  }
+  if (shared && fresh) {
+    // Announce the join before the host publishes this consumer's waiting
+    // ticket. An unacknowledged join cannot authorize a cancellation.
+    const current = privateSequence(shared).history.at(-1);
+    if (current) {
+      subscribe(host, current, request);
+    }
   }
   const status = await host.call('submit', request).catch(async () => {
     // Only a lost acknowledgement of our already-bound, identical request

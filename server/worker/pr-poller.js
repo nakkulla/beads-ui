@@ -1371,6 +1371,7 @@ export function createPrPoller(deps) {
           policy.base_sha,
           true
         );
+        notifyChanged(workspace);
       }
       return;
     }

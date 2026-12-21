@@ -4,7 +4,7 @@
  * @import {VerificationQueue} from './verification-queue.js'
  * @typedef {ReturnType<typeof createLandingTurns>} LandingTurns
  * @typedef {Awaited<ReturnType<LandingTurns['acquire']>>} LandingTurn
- * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,active:()=>boolean}} Target
+ * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,manual_key?:string|null,active:()=>boolean}} Target
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -16,6 +16,7 @@ import {
   createVerificationQueue,
   digest,
   privateRecord,
+  privateSequence,
   savePrivate
 } from './verification-queue.js';
 
@@ -74,7 +75,7 @@ export function createLandingTurns(
   const file = (url) =>
     path.join(host.directory, 'pr-' + digest([workspace, url]));
   /** @param {string} url */
-  const pending = (url) => privateRecord(file(url));
+  const pending = (url) => privateSequence(file(url)).history.at(-1);
   /** @param {string} [url] */
   async function enabled(url) {
     const available = await host.supports('turn');
@@ -117,7 +118,7 @@ export function createLandingTurns(
     }
     const remote = await destination(target);
     const candidate = digest([base_sha, head_sha]);
-    const filename = file(pr_url);
+    const root = file(pr_url);
     const request = {
       version: 1,
       owner: randomUUID(),
@@ -134,10 +135,16 @@ export function createLandingTurns(
       base_sha,
       candidate,
       bead_id,
+      manual_key: target.manual_key || null,
       head_sha
     };
-    const fresh = savePrivate(filename, request, true);
-    const prior = fresh ? request : pending(pr_url);
+    let fresh = savePrivate(root, request, true);
+    const { history, file: next } = privateSequence(root);
+    let prior = history.at(-1);
+    let filename =
+      history.length === 1
+        ? root
+        : root + '.after-' + digest(history.at(-2).request_id);
     if (
       prior.worktree !== repo ||
       prior.remote !== remote ||
@@ -146,20 +153,43 @@ export function createLandingTurns(
     ) {
       throw new Error('landing owner changed');
     }
+    const identity = {
+      version: 1,
+      request_id: prior.request_id,
+      owner: prior.owner
+    };
+    let status = await host
+      .call('submit', prior)
+      .catch(() => host.call('status', identity));
+    const new_head = !history.some((row) => row.head_sha === head_sha);
+    const new_click =
+      request.manual_key &&
+      !history.some((row) => row.manual_key === request.manual_key);
+    if (
+      status.state === 'paused' &&
+      status.reason === 'not_landed' &&
+      status.child_live === false &&
+      status.candidate === prior.candidate &&
+      status.write_sha === prior.head_sha &&
+      (new_head || new_click) &&
+      active()
+    ) {
+      if (!savePrivate(next, request, true)) {
+        throw new Error('landing reentry already claimed');
+      }
+      prior = request;
+      fresh = true;
+      filename = next;
+      status = await host
+        .call('submit', request)
+        .catch(() => host.call('status', request));
+    }
     const data = {
       ...request,
       owner: prior.owner,
       request_id: prior.request_id
     };
-    const identity = {
-      version: 1,
-      request_id: data.request_id,
-      owner: data.owner
-    };
     const changed = prior.candidate !== candidate;
-    let status = await host
-      .call('submit', prior)
-      .catch(() => host.call('status', identity));
     if (
       status.state === 'writing' ||
       status.state === 'landed' ||
@@ -167,7 +197,11 @@ export function createLandingTurns(
     ) {
       throw new Error('landing observation required');
     }
-    if (status.state === 'held' && !fresh && prior.owner_pid !== process.pid) {
+    if (
+      ['waiting', 'held'].includes(status.state) &&
+      !fresh &&
+      prior.owner_pid !== process.pid
+    ) {
       throw new Error('landing owner still live');
     }
     if (changed) {
@@ -266,6 +300,16 @@ export function createLandingTurns(
           !active()
         ) {
           throw new Error('landing base moved');
+        }
+        // Only the sender may reconcile a lost begin-write reply as absent.
+        if (
+          !savePrivate(
+            filename + '.write-' + token.fence,
+            { ticket: status.ticket, head_sha },
+            true
+          )
+        ) {
+          throw new Error('landing already issued');
         }
         const write = await host
           .call('begin-write', {

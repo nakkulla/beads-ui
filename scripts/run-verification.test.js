@@ -376,6 +376,17 @@ test('reuses only automatic identical inputs and requires the full original capt
   expect(finalTest().status).toBe(125);
 });
 
+test('runs each check normally without sharing when a worktree link is broken', () => {
+  fs.symlinkSync('missing-target', path.join(cwd, 'unresolved-link'));
+  managed({ obligation: 'automatic' });
+  const first = finalTest();
+  managed({ obligation: 'automatic', request_id: 'another' });
+  const next = finalTest();
+
+  expect([first.status, next.status]).toEqual([0, 0]);
+  expect(read('command').filter((arg) => arg === 'run')).toHaveLength(2);
+}, 15000);
+
 test('distinguishes file mode, source, tool, options and independent obligations', () => {
   const file = path.join(cwd, 'extra.js');
   fs.writeFileSync(file, 'one', { mode: 0o600 });
