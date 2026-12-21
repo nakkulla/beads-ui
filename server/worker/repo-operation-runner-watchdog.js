@@ -16,7 +16,7 @@ export const KILL_GRACE_MS = 5_000;
  *
  * @param {number} pgid
  */
-function groupMembers(pgid) {
+export function groupMembers(pgid) {
   /** @type {Array<{pid: number, started_at: number}>} */
   const members = [];
   try {

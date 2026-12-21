@@ -134,6 +134,7 @@ function repoOperations(input = {}) {
  *   originSlug?: string,
  *   resolveBase?: any,
  *   repoOperations?: any,
+ *   landingTurns?: import('./verification-turns.js').LandingTurns,
  *   onMerged?: any,
  *   onDeployment?: any,
  *   onDiscardObservation?: any,
@@ -199,6 +200,7 @@ function makePoller(input = {}) {
       input.resolveBase ??
       (async () => ({ ok: true, base: 'main', base_oid: BASE_SHA })),
     repoOperations: input.repoOperations,
+    landingTurns: input.landingTurns,
     onMerged: input.onMerged,
     onDiscardObservation: input.onDiscardObservation,
     external: input.external,
@@ -837,6 +839,39 @@ describe('worker/pr-poller — optional verification binding (§5)', () => {
       head_sha: SHA,
       ok: true
     });
+  });
+
+  test('publishes a late deferred verification to subscribers and retains it only on the same open PR', async () => {
+    let allow = () => {};
+    const probe = new Promise((resolve) => {
+      allow = () => resolve(true);
+    });
+    const operations = repoOperations();
+    const { poller, observations, notifyChanged } = makePoller({
+      repoOperations: operations,
+      landingTurns: /** @type {any} */ ({ enabled: () => probe })
+    });
+    /** @type {boolean[]} */
+    const observed = [];
+    notifyChanged.mockImplementation(() =>
+      observed.push(
+        observations.get('/ws', 'UI-1')?.verification_deferred === true
+      )
+    );
+    const pending = poller.tick();
+    await vi.waitFor(() => expect(observed).toContain(false));
+    allow();
+    await pending;
+
+    expect(observed.at(-1)).toBe(true);
+    const refreshed = observations.record('/ws', 'UI-1', { pr: detailOf() });
+    expect(refreshed.verification_deferred).toBe(true);
+    expect(
+      observations.record('/ws', 'UI-1', {
+        pr: detailOf({ head_sha: NEW_SHA })
+      }).verification_deferred
+    ).not.toBe(true);
+    expect(operations.ensureVerify).not.toHaveBeenCalled();
   });
 
   test('resolves pinned repo policy for every open PR', async () => {

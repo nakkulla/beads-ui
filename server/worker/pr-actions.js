@@ -280,6 +280,27 @@ function normalizeSha(sha) {
 }
 
 /**
+ * Bind a manual click to the same approved PR head. Automatic enrollment
+ * and a lane move do not establish a new write after a rejection.
+ *
+ * @param {MergeAuthority|undefined} authority
+ * @param {string} head
+ * @param {string} branch
+ */
+function manualLandingKey(authority, head, branch) {
+  return authority?.source === 'manual' &&
+    !authority.via &&
+    authority.requested_head_sha === head &&
+    authority.target_base === branch &&
+    authority.id
+    ? JSON.stringify([
+        authority.id,
+        authority.clicked_at ?? authority.granted_at
+      ])
+    : null;
+}
+
+/**
  * @param {PrDetail|Record<string, any>|null|undefined} pr
  * @returns {string|null}
  */
@@ -301,6 +322,7 @@ function authoritativeMergeSha(pr) {
  *   store: any,
  *   gh: any,
  *   observations: ReturnType<typeof import('./pr-observations.js').createPrObservationStore>,
+ *   landingTurns?: import('./verification-turns.js').LandingTurns,
  *   activity?: ReturnType<typeof import('./activity-store.js').createActivityStore>,
  *   bd: {
  *     setStatus: (bead_id: string, status: string) => Promise<void>,
@@ -391,6 +413,7 @@ export function createPrActions(deps) {
         exit: null
       }));
   const repo_operations = deps.repoOperations || null;
+  const turns = deps.landingTurns;
   const resolveRepoOps = deps.resolveRepoOps || defaultResolveRepoOps;
   const conditionWait =
     deps.conditionWaitPolicy || (() => conditionWaitPolicy());
@@ -1529,7 +1552,14 @@ export function createPrActions(deps) {
    * @param {import('./foreign-target.js').ForeignPrTarget} target
    * @returns {Promise<any>}
    */
-  async function foreignGateNow(bead_id, number, target) {
+  async function foreignGateNow(
+    bead_id,
+    number,
+    target,
+    turn = /** @type {import('./verification-turns.js').LandingTurn|null} */ (
+      null
+    )
+  ) {
     if (directQueued(bead_id)) {
       return { error: 'direct_merge_pending' };
     }
@@ -1654,9 +1684,29 @@ export function createPrActions(deps) {
         verify_receipt_state: { declaration_state: 'absent', receipt: null }
       }
     );
-    if (!preliminary.enabled || judgment.verify_script_path === null) {
+    if (
+      turn &&
+      (!(await turn.current()) ||
+        (turn.token &&
+          (turn.token.head_sha !== pr.head_sha ||
+            turn.token.base_sha !== base_sha ||
+            turn.token.branch !== target.base)))
+    ) {
+      return { error: VERIFY_CANDIDATE_MOVED, pr };
+    }
+    const verify_deferred = !!(
+      preliminary.enabled &&
+      !turn &&
+      (await turns?.enabled(pr.url))
+    );
+    if (
+      !preliminary.enabled ||
+      judgment.verify_script_path === null ||
+      verify_deferred
+    ) {
       return {
         ...common,
+        verify_deferred,
         verdict: preliminary,
         verify_operation_id: null,
         verify_attempted: false
@@ -1665,6 +1715,7 @@ export function createPrActions(deps) {
     const verify_order = deps.observations.beginVerifyRead();
     const ensured = await duringStage(bead_id, 'verify_preparing', () =>
       repo_operations.ensureVerify({
+        ...(turn ? { turn } : {}),
         repo: bound.target.path,
         origin: bound.target.remote,
         target_base: target.base,
@@ -1771,11 +1822,19 @@ export function createPrActions(deps) {
    * @param {{ granted_at: number, head_sha: string, reverify?: import('./queue-store.js').ReverifyBasis, authority_id?: string }|null} [verify_retry] - The
    * queue item's `[머지]` authority (UI-6i6ws): when it was granted on the head
    * observed here, a verify that failed before the grant runs once more.
-   * @returns {Promise<{ pr: PrDetail, verdict: import('./merge-gate.js').MergeGateVerdict, target_base?: string, base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, verify_attempted?: boolean, authority_unreadable?: boolean, receipt_state?: import('./merge-gate.js').ReceiptGateState }|{ error: string, failure_class?: GithubFailureClass, head_unread?: boolean, pr?: PrDetail }>}
+   * @returns {Promise<{ pr: PrDetail, verdict: import('./merge-gate.js').MergeGateVerdict, target_base?: string, base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, verify_attempted?: boolean, verify_deferred?: boolean, authority_unreadable?: boolean, receipt_state?: import('./merge-gate.js').ReceiptGateState }|{ error: string, failure_class?: GithubFailureClass, head_unread?: boolean, pr?: PrDetail }>}
    * A PR or ancestry fetch that could not reach GitHub is the connection wait
    * with the PR it read (UI-aui8 §3.1).
    */
-  async function gateNow(bead_id, number, base_pin, verify_retry = null) {
+  async function gateNow(
+    bead_id,
+    number,
+    base_pin,
+    verify_retry = null,
+    turn = /** @type {import('./verification-turns.js').LandingTurn|null} */ (
+      null
+    )
+  ) {
     if (directQueued(bead_id)) {
       return { error: 'direct_merge_pending' };
     }
@@ -1907,9 +1966,30 @@ export function createPrActions(deps) {
           return cancelled('verify_base_changed');
         }
       }
-      if (!preliminary.enabled || !config.verify_script_path) {
+      if (
+        turn &&
+        (!(await turn.current()) ||
+          (turn.token &&
+            (turn.token.head_sha !== pr.head_sha ||
+              turn.token.base_sha !== pinned.base_oid ||
+              turn.token.branch !== pinned.base ||
+              pr.base_ref !== pinned.base)))
+      ) {
+        return { error: VERIFY_CANDIDATE_MOVED, pr };
+      }
+      const verify_deferred = !!(
+        preliminary.enabled &&
+        !turn &&
+        (await turns?.enabled(pr.url || undefined))
+      );
+      if (
+        !preliminary.enabled ||
+        !config.verify_script_path ||
+        verify_deferred
+      ) {
         return {
           pr,
+          verify_deferred,
           verdict: preliminary,
           target_base: pinned.base,
           base_sha: pinned.base_oid,
@@ -1926,6 +2006,7 @@ export function createPrActions(deps) {
       const verify_order = deps.observations.beginVerifyRead();
       const ensured = await duringStage(bead_id, 'verify_preparing', () =>
         repo_operations.ensureVerify({
+          ...(turn ? { turn } : {}),
           repo,
           origin: 'origin',
           target_base: pinned.base,
@@ -4831,15 +4912,60 @@ export function createPrActions(deps) {
       if (prior) {
         return pending;
       }
-      return doMerge(bead_id, pr_number, head_sha, 'merged', refs, {
-        direct: authority,
-        target
-      });
+      let turn = null;
+      try {
+        if (turns && (await turns.enabled(pin.pr_url))) {
+          const base = target
+            ? await fetchForeignBaseTip(target, deps.gitRun)
+            : await deps.resolveBase?.({ force: true });
+          if (!base?.ok) {
+            return refuse('base_sha_unobserved');
+          }
+          const base_sha = 'sha' in base ? base.sha : base.base_oid;
+          if (!base_sha) {
+            return refuse('base_sha_unobserved');
+          }
+          const active = () =>
+            deps.store
+              .snapshot(workspace)
+              .merge_queue?.some(
+                (/** @type {any} */ row) =>
+                  row.bead_id === bead_id &&
+                  row.authority?.id === authority.id &&
+                  !row.hold
+              ) === true;
+          turn = await turns.acquire({
+            repo: target?.path || repo,
+            manual_key: manualLandingKey(authority, head_sha, pin.target_base),
+            origin: target?.remote || 'origin',
+            bead_id,
+            head_sha,
+            base_sha,
+            branch: pin.target_base,
+            pr_url: pin.pr_url,
+            active
+          });
+          const fresh = await directTarget(pin);
+          if (!fresh.pr || fresh.pr.state !== 'OPEN' || !active()) {
+            return refuse('direct_target_changed');
+          }
+        }
+        return await doMerge(bead_id, pr_number, head_sha, 'merged', refs, {
+          direct: authority,
+          target,
+          turn
+        });
+      } finally {
+        await turn
+          ?.release()
+          .catch(() => log('direct landing release unconfirmed'));
+      }
     }
     const merge_sha = authoritativeMergeSha(pr);
     if (pr.state !== 'MERGED' || !merge_sha) {
       return pending;
     }
+    await turns?.included(pin.pr_url, head_sha, pin.target_base);
     if (
       prior?.state !== 'merged' &&
       !deps.store.recordDirectMerge(workspace, authority, 'merged', merge_sha)
@@ -4891,6 +5017,8 @@ export function createPrActions(deps) {
       return refuse('discard_in_progress');
     }
     in_flight.add(bead_id);
+    /** @type {import('./verification-turns.js').LandingTurn|null} */
+    let turn = null;
     try {
       const q = deps.store.snapshot(workspace);
       const authority = q.merge_queue?.find(
@@ -4957,7 +5085,7 @@ export function createPrActions(deps) {
       }
 
       /** @type {any} */
-      const first = target
+      let first = target
         ? await foreignGateNow(bead_id, pinned.number, target)
         : await gateNow(bead_id, pinned.number, undefined, retry);
       if ('error' in first) {
@@ -5000,6 +5128,13 @@ export function createPrActions(deps) {
       // whole of the [정리] button: the poller never starts its cleanup, but it
       // may resume a nonterminal attempt this click already authorized.
       if (first.pr.state === 'MERGED') {
+        if (authoritativeMergeSha(first.pr) && first.pr.url) {
+          await turns?.included(
+            first.pr.url,
+            first.pr.head_sha,
+            first.pr.base_ref
+          );
+        }
         if (reverify) {
           deps.store.recordAutoReverifyMerge(workspace, bead_id);
         }
@@ -5102,6 +5237,83 @@ export function createPrActions(deps) {
       // cleanup, which is exactly what the guard promises — returning the
       // promise unawaited would run this `finally` before the merge even
       // issued.
+      if (first.verify_deferred) {
+        if (!turns || !(await turns.enabled(first.pr.url))) {
+          return refuse('landing_turn_unconfirmed');
+        }
+        const queued = q.merge_queue?.[0];
+        const active = () => {
+          const latest = deps.store.snapshot(workspace);
+          const head = latest.merge_queue?.[0];
+          return (
+            !discardActive(latest, bead_id) &&
+            !latest.merge_shelved?.[bead_id] &&
+            (!queued ||
+              (head?.bead_id === queued.bead_id &&
+                head?.authority?.id === queued.authority?.id &&
+                !head?.hold &&
+                (queued.authority?.source === 'manual' ||
+                  !q.auto_merge ||
+                  latest.auto_merge === true)))
+          );
+        };
+        const bound = first.target;
+        const input = {
+          repo: bound?.path || repo,
+          manual_key: manualLandingKey(
+            authority,
+            first.pr.head_sha,
+            first.target_base
+          ),
+          origin: bound?.remote || 'origin',
+          bead_id,
+          head_sha: first.pr.head_sha,
+          base_sha: first.base_sha,
+          branch: first.target_base,
+          pr_url: first.pr.url,
+          active
+        };
+        turn = await turns.acquire(input);
+        // The previous writer may have changed the base while we waited.
+        const base = bound
+          ? await fetchForeignBaseTip(bound, deps.gitRun)
+          : await deps.resolveBase?.({ force: true });
+        if (!base?.ok) {
+          return refuse('base_sha_unobserved');
+        }
+        const latest = 'sha' in base ? base.sha : base.base_oid;
+        if (!latest) {
+          return refuse('base_sha_unobserved');
+        }
+        if (input.base_sha !== latest) {
+          await turn.release();
+          turn = await turns.acquire({ ...input, base_sha: latest });
+        }
+        first = target
+          ? await foreignGateNow(bead_id, pinned.number, target, turn)
+          : await gateNow(bead_id, pinned.number, undefined, retry, turn);
+        if ('error' in first) {
+          return { ok: false, action: 'refused', ...gateFailure(first) };
+        }
+        if (
+          !active() ||
+          first.pr.state !== 'OPEN' ||
+          first.pr.url !== input.pr_url ||
+          first.pr.head_sha !== input.head_sha ||
+          first.pr.base_ref !== input.branch ||
+          isConflicting(first.pr)
+        ) {
+          return refuse(VERIFY_CANDIDATE_MOVED);
+        }
+        if (!first.verdict.enabled) {
+          return {
+            ok: false,
+            action: first.verify_attempted ? 'verify_blocked' : 'refused',
+            reason: first.verdict.reason || 'gate_blocked',
+            head_sha: first.pr.head_sha
+          };
+        }
+      }
       return await doMerge(
         bead_id,
         pinned.number,
@@ -5110,6 +5322,7 @@ export function createPrActions(deps) {
         refs,
         {
           base_sha: first.base_sha,
+          turn,
           repo_operations: first.repo_operations === true,
           verify_operation_id: first.verify_operation_id || null,
           target: first.target || null,
@@ -5117,6 +5330,7 @@ export function createPrActions(deps) {
         }
       );
     } finally {
+      await turn?.release().catch(() => log('PR landing release unconfirmed'));
       in_flight.delete(bead_id);
       clearStep(bead_id);
     }
@@ -5233,7 +5447,7 @@ export function createPrActions(deps) {
    * @param {string} head_sha
    * @param {'merged'|'updated_and_merged'} action
    * @param {{ base_ref?: string|null, head_ref?: string|null, pr_url?: string|null, merge_sha?: string|null }} [refs]
-   * @param {{ base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, reverify_authority_id?: string, direct?:MergeAuthority, target?: import('./foreign-target.js').BoundForeignTarget|null }} [verification]
+   * @param {{ base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, reverify_authority_id?: string, direct?:MergeAuthority, target?: import('./foreign-target.js').BoundForeignTarget|null,turn?:import('./verification-turns.js').LandingTurn|null }} [verification]
    * - `target` is a pinned foreign PR's bound checkout: the merge goes through
    * `gh pr merge --repo <pinned slug>` and the candidate freshness re-check
    * re-fetches `foreign_base` there (UI-k467 §3.4).
@@ -5326,12 +5540,53 @@ export function createPrActions(deps) {
         return refuse('merge_prerecord_failed');
       }
     }
+    const turn = verification.turn;
+    if (turn && !verification.direct && verification.base_sha && !target) {
+      const policy = await repo_operations?.hasConfig(verification.base_sha, {
+        current_target_base: true
+      });
+      if (
+        !policy?.ok ||
+        !!policy.verify_script_path !== !!verification.verify_operation_id
+      ) {
+        return refuse('verify_declaration_changed');
+      }
+    }
+    if (turn) {
+      try {
+        await turn.begin();
+      } catch {
+        return refuse('landing_turn_unconfirmed');
+      }
+      // No remote effect has been issued. Settle this exact fence if the
+      // final policy or queue owner changed during the admission round trip.
+      if (!verification.direct && verification.base_sha && !target) {
+        const policy = await repo_operations
+          ?.hasConfig(verification.base_sha, { current_target_base: true })
+          .catch(() => null);
+        if (
+          !policy?.ok ||
+          !!policy.verify_script_path !== !!verification.verify_operation_id
+        ) {
+          await turn.observe('absent');
+          return refuse('verify_declaration_changed');
+        }
+      }
+      if (
+        turn.authorized?.() === false ||
+        discardActive(deps.store.snapshot(workspace), bead_id)
+      ) {
+        await turn.observe('absent');
+        return refuse('landing_authority_changed');
+      }
+    }
     const latest = deps.store.snapshot(workspace);
     if (verification.direct) {
       if (
         !deps.store.recordDirectMerge(workspace, verification.direct, 'calling')
           .ok
       ) {
+        await turn?.observe('absent');
         return refuse('direct_target_changed');
       }
     } else if (
@@ -5341,6 +5596,7 @@ export function createPrActions(deps) {
       ) ||
       latest.direct_merges?.[bead_id]?.state === 'calling'
     ) {
+      await turn?.observe('absent');
       return refuse('direct_merge_pending');
     }
     markStep(bead_id, 'merge_request');
@@ -5352,6 +5608,18 @@ export function createPrActions(deps) {
       merged = { state: 'error', reason: 'gh_spawn_failed' };
     }
     if (merged.state !== 'ok') {
+      if (turn) {
+        const settled =
+          [
+            'base_behind',
+            'conflict',
+            'gh_missing',
+            'origin_unresolvable',
+            'protected_branch'
+          ].includes(merged.reason) ||
+          ['auth', 'rate_limit'].includes(merged.failure_class);
+        await turn.observe(settled ? 'absent' : 'unknown');
+      }
       // A network error also covers timeouts and lost replies. OPEN alone
       // cannot distinguish those from a merge still in GitHub's queue.
       if (verification.direct) {
@@ -5451,6 +5719,24 @@ export function createPrActions(deps) {
       }
     } catch {
       after = { state: 'error', reason: 'gh_spawn_failed' };
+    }
+    if (turn) {
+      const landed =
+        after.state === 'ok' &&
+        after.data.state === 'MERGED' &&
+        authoritativeMergeSha(after.data) &&
+        after.data.url === refs.pr_url &&
+        after.data.head_sha === head_sha &&
+        after.data.base_ref === refs.base_ref;
+      await turn.observe(landed ? 'included' : 'unknown');
+      if (!landed) {
+        return {
+          ok: false,
+          action: 'merge_unconfirmed',
+          reason: 'merge_pending',
+          head_sha
+        };
+      }
     }
     if (after.state !== 'ok') {
       // The merge command succeeded but we cannot see the result: refuse to

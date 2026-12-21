@@ -205,3 +205,233 @@ test('preserves plain npm ci for an unrelated checkout advertising a script', as
     '--no-fund'
   ]);
 });
+
+/** @param {Record<string,unknown>} [overrides] */
+function managed(overrides = {}) {
+  const file = path.join(home, 'request.json');
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      workspace: 'beads-ui',
+      route: 'check',
+      kind: 'test',
+      scope: 'full',
+      stage: 'pre-handoff',
+      worktree: fs.realpathSync(cwd),
+      candidate: 'a'.repeat(64),
+      owner: 'session',
+      owner_pid: process.pid,
+      request_id: 'original',
+      ...overrides
+    }),
+    { mode: 0o600 }
+  );
+  vi.stubEnv('VERIFICATION_QUEUE_FILE', file);
+  fs.writeFileSync(
+    path.join(home, 'bin', 'verification-resources'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const {spawnSync} = require('node:child_process');
+const argv = process.argv.slice(2);
+const write = (value) => console.log(JSON.stringify(value));
+const home = process.env.HOME;
+if (argv[0] === 'capabilities') {
+  if (fs.existsSync(home+'/lost')) process.exit(125);
+  write({queue_version:1,features:['submit','status','run','result','yield','cancel','resume','reconcile','retarget']});
+} else if (argv[0] === 'queue') {
+  const request = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const file = home+'/'+request.request_id+'.json.status';
+  if (!fs.existsSync(file) && argv[1] === 'submit') {
+    fs.writeFileSync(file,JSON.stringify({version:1,state:'waiting',ticket:1,attempt_limit:1,attempts:0,generation:1,kind:'test',scope:'full',candidate:request.candidate,accepted_ms:Date.now()-301000,child_live:false}));
+  }
+  const status = JSON.parse(fs.readFileSync(file));
+  if(argv[1]==='yield'&&status.state==='waiting'){
+    status.state='paused';
+    status.reason='yielded';
+    fs.writeFileSync(file,JSON.stringify(status));
+  }
+  if(argv[1]==='cancel'){
+    status.state='cancelled';
+    fs.writeFileSync(file,JSON.stringify(status));
+  }
+  if (argv[1]==='result' && status.state==='finished') {
+    status.confirmed_ms ??= Date.now();
+    fs.writeFileSync(file,JSON.stringify(status));
+  }
+  write(status);
+} else {
+  fs.writeFileSync(home+'/lease',argv.join('\\n'));
+  const file = home+'/'+argv[argv.indexOf('--request-id')+1]+'.json.status';
+  if (!argv.includes('--queue-file') || argv.includes('--wait-seconds') && !process.env.VERIFICATION_DEADLINE_MS) process.exit(124);
+  const status = JSON.parse(fs.readFileSync(file));
+  if (status.state!=='waiting') process.exit(125);
+  const started_ms = Date.now();
+  fs.writeFileSync(file,JSON.stringify({...status,state:'running',attempts:1,started_ms,granted:2,child_live:true}));
+  const command = argv.slice(argv.indexOf('--')+1);
+  const result = spawnSync(command[0],command.slice(1),{stdio:'inherit',env:{...process.env,VERIFICATION_MODE:'auto',VERIFICATION_GRANTED:'2'}});
+  fs.writeFileSync(file,JSON.stringify({...status,state:'finished',attempts:1,started_ms,finished_ms:Date.now(),exit:result.status,granted:2}));
+  process.exit(result.status ?? 125);
+}`
+  );
+}
+
+/** @param {string[]} [args] */
+function finalTest(args = []) {
+  return spawnSync(
+    process.execPath,
+    [RUNNER, 'test', 'vitest', 'run', ...args],
+    { cwd, encoding: 'utf8', timeout: 10000 }
+  );
+}
+
+test('starts a managed suite after 301 seconds in the queue and recovers the same exit after a job change', () => {
+  managed();
+  const first = finalTest(['--maxWorkers=1']);
+  vi.stubEnv('VERIFICATION_RUN_ID', 'replacement');
+  const again = finalTest(['--maxWorkers=1']);
+
+  expect([first.status, again.status], first.stderr + again.stderr).toEqual([
+    0, 0
+  ]);
+  expect(read('lease')).not.toContain('--wait-seconds');
+  expect(read('command').filter((arg) => arg === 'run')).toHaveLength(1);
+  expect(read('command')).toContain('--maxWorkers=1');
+});
+
+test('keeps a failed child exit across managed duplicate submissions', () => {
+  managed();
+  vi.stubEnv('FAIL_NPM', 'yes');
+
+  const first = finalTest();
+  const second = finalTest();
+
+  expect([first.status, second.status]).toEqual([3, 3]);
+  expect(read('command').filter((arg) => arg === 'run')).toHaveLength(1);
+});
+
+test('keeps an expired private deadline from starting the command', () => {
+  managed({ deadline_ms: 1 });
+
+  const result = finalTest();
+
+  expect(result.status).toBe(124);
+  expect(read('command')).toEqual([]);
+});
+
+test('blocks an unconfirmed capability probe without starting a second path', () => {
+  managed();
+  fs.writeFileSync(path.join(home, 'lost'), '');
+
+  const result = finalTest();
+
+  expect(result.status).toBe(125);
+  expect(read('lease')).toEqual([]);
+});
+
+test('refuses a missing operation context even when another valid descriptor was supplied', () => {
+  managed();
+  vi.stubEnv('VERIFICATION_PR_CONTEXT', path.join(home, 'missing-operation'));
+
+  const result = finalTest();
+
+  expect(result.status).toBe(125);
+  expect(read('command')).toEqual([]);
+});
+
+test('rejects an altered owner on a completed private request', () => {
+  managed();
+  expect(finalTest().status).toBe(0);
+  managed({ owner: ['session'] });
+
+  const result = finalTest();
+
+  expect(result.status).toBe(125);
+  expect(read('command').filter((value) => value === 'run')).toHaveLength(1);
+});
+
+test('reuses only automatic identical inputs and requires the full original capture', () => {
+  managed({ obligation: 'automatic' });
+  fs.writeFileSync(
+    path.join(home, 'bin', 'vitest'),
+    '#!/bin/sh\necho run >> "$HOME/command"\necho capture'
+  );
+  const original = finalTest();
+  managed({ obligation: 'automatic', request_id: 'second' });
+  const attached = finalTest();
+
+  expect(
+    [original.status, attached.status],
+    original.stderr + attached.stderr
+  ).toEqual([0, 0]);
+  expect(attached.stdout).toContain('capture');
+  expect(read('command')).toEqual(['run']);
+  const captures = fs
+    .readdirSync(home, { recursive: true, encoding: 'utf8' })
+    .filter((name) => name.endsWith('.capture'));
+  expect(captures.length).toBeGreaterThan(0);
+  for (const file of captures) {
+    fs.truncateSync(path.join(home, file));
+  }
+  expect(finalTest().status).toBe(125);
+});
+
+test('runs each check normally without sharing when a worktree link is broken', () => {
+  fs.symlinkSync('missing-target', path.join(cwd, 'unresolved-link'));
+  managed({ obligation: 'automatic' });
+  const first = finalTest();
+  managed({ obligation: 'automatic', request_id: 'another' });
+  const next = finalTest();
+
+  expect([first.status, next.status]).toEqual([0, 0]);
+  expect(read('command').filter((arg) => arg === 'run')).toHaveLength(2);
+}, 15000);
+
+test('distinguishes file mode, source, tool, options and independent obligations', () => {
+  const file = path.join(cwd, 'extra.js');
+  fs.writeFileSync(file, 'one', { mode: 0o600 });
+  let index = 0;
+  /**
+   * @param {string[]} [args]
+   * @param {string} [obligation]
+   */
+  function check(args = [], obligation = 'automatic') {
+    managed({ obligation, request_id: 'check-' + index++ });
+    const run = finalTest(args);
+    expect(run.status, run.stderr).toBe(0);
+  }
+
+  check();
+  fs.chmodSync(file, 0o700);
+  check();
+  fs.writeFileSync(file, 'two');
+  check();
+  fs.appendFileSync(path.join(home, 'bin', 'vitest'), '\n# tool v2\n');
+  check();
+  check(['--maxWorkers=1']);
+  check(['--maxWorkers=1'], 'independent');
+
+  expect(read('command').filter((arg) => arg === 'run')).toHaveLength(6);
+}, 20000);
+
+test('renews the 300 second idle timer only on first completion of each module', async () => {
+  const { watchModules } =
+    await import('../server/worker/verification-command.js');
+  vi.useFakeTimers();
+  try {
+    const stop = vi.fn();
+    const watch = watchModules(stop);
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(200000);
+      watch.complete('module-' + i);
+    }
+    vi.advanceTimersByTime(11000);
+    expect(stop).not.toHaveBeenCalled();
+    watch.complete('module-4');
+    vi.advanceTimersByTime(289000);
+    expect(stop).toHaveBeenCalledTimes(1);
+    watch.close();
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -156,6 +156,7 @@ import { sharedMarked } from './shared-design.js';
 import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
 import { baseUnresolvedReason, resolveTargetBase } from './target-base.js';
 import { replayUsage } from './usage-replay.js';
+import { createLandingTurns } from './verification-turns.js';
 import { runVerifyAtSha } from './verify-cmd.js';
 import { createVerifier } from './verify.js';
 import { judgeWaitReasons } from './wait-judgment.js';
@@ -2007,6 +2008,15 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         });
     }
   });
+  const verification_poller = createPoller({
+    intervalSeconds: 5,
+    getClientCount: () => 1,
+    onTick: () => {
+      void scheduler
+        .pollVerification(keyFor(workspace_root))
+        .catch(() => log('verification handoff unavailable'));
+    }
+  });
   // The session-owned human-needed rows of this workspace (UI-gske §3.2):
   // observed on the conversation pass below, resumed with the same session id.
   const sessionInquiry =
@@ -2387,7 +2397,9 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // observation cache, worktree manager and scheduler the poller and dispatch
   // use, so a click can never act on a different view of the world than the
   // badges it followed.
+  const landing_turns = createLandingTurns(keyFor(workspace_root));
   prActions = createPrActions({
+    landingTurns: landing_turns,
     reviewSharedCompletion: (bead_id, landing, key) =>
       reviewSession
         ? reviewSession.startAcceptance(bead_id, landing, key)
@@ -2933,6 +2945,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // is 0, while durable auto-merge/merge-queue/deployment demand can still wake
   // it after restart.
   const prPoller = createPrPoller({
+    landingTurns: landing_turns,
     workspace: keyFor(workspace_root),
     repo,
     store: runtime.queueStore,
@@ -3051,6 +3064,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     stopExternalWaitHooks,
     waitJudge,
     reconciler,
+    verificationPoller: verification_poller,
     interactiveReconciler: interactive_reconciler,
     sessionInquiry,
     prPoller,
@@ -3821,6 +3835,7 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
   }
   try {
     att.reconciler.start();
+    att.verificationPoller?.start();
   } catch (err) {
     log('reconcile timer start failed for %s: %o', key, err);
   }

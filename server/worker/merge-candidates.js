@@ -301,6 +301,10 @@ export function mergeQueueCandidates(
         gate.reason === 'shared_spec_unavailable');
     const eligible =
       gate.enabled === true ||
+      (record?.verification_deferred === true &&
+        ['verify_missing', 'verify_receipt_stale', 'verify_sha_stale'].includes(
+          gate.reason || ''
+        )) ||
       (conflicting &&
         !external &&
         verify_policy.declaration_state !== 'invalid') ||

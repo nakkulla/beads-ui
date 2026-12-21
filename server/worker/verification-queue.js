@@ -1,0 +1,247 @@
+/**
+ * Private v1 transport. A diagnostic sample never serves as a queue receipt.
+ *
+ * @typedef {ReturnType<typeof createVerificationQueue>} VerificationQueue
+ */
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const ACTIONS = ['submit', 'status', 'cancel', 'result'];
+const FEATURES = {
+  run: ['run', 'reconcile', 'resume', 'yield', 'retarget'],
+  turn: [
+    'turn',
+    'claim',
+    'yield',
+    'resume',
+    'retarget',
+    'begin-write',
+    'observe'
+  ]
+};
+
+/** @param {unknown} value */
+export function digest(value) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+/** @param {string} dir */
+export function privateDirectory(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(dir);
+  if (
+    !stat.isDirectory() ||
+    stat.uid !== process.getuid?.() ||
+    (stat.mode & 0o7777) !== 0o700
+  ) {
+    throw new Error('unsafe verification directory');
+  }
+  return dir;
+}
+
+/** @param {string} file */
+export function privateBytes(file) {
+  const fd = fs.openSync(
+    file,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+  );
+  try {
+    const stat = fs.fstatSync(fd);
+    if (
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      stat.uid !== process.getuid?.() ||
+      (stat.mode & 0o7777) !== 0o600
+    ) {
+      throw new Error('unsafe verification evidence');
+    }
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** @param {string} file */
+export function privateRecord(file) {
+  try {
+    const record = JSON.parse(privateBytes(file).toString());
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+      throw new Error('invalid verification evidence');
+    }
+    return record;
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+      return null;
+    }
+    throw error;
+  }
+}
+
+/**
+ * @param {string} file
+ * @param {unknown} record
+ * @param {boolean} [exclusive]
+ */
+export function savePrivate(file, record, exclusive = false) {
+  privateDirectory(path.dirname(file));
+  const tmp = file + '.' + randomUUID();
+  fs.writeFileSync(tmp, JSON.stringify(record), {
+    mode: 0o600,
+    flag: 'wx',
+    flush: true
+  });
+  if (!exclusive) {
+    fs.renameSync(tmp, file);
+    return true;
+  }
+  try {
+    fs.linkSync(tmp, file);
+    return true;
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'EEXIST') {
+      return false;
+    }
+    throw error;
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+}
+
+/**
+ * Each terminal request has at most one immutable successor. Appending
+ * with savePrivate(..., true) is atomic across processes; an old receipt
+ * can still be queried after the active request has changed.
+ *
+ * @param {string} root
+ */
+export function privateSequence(root) {
+  const seen = new Set();
+  /** @type {any[]} */
+  const history = [];
+  let file = root;
+  for (;;) {
+    const record = privateRecord(file);
+    if (!record) {
+      return { file, history };
+    }
+    const id = record.request_id;
+    if (typeof id !== 'string' || !id || seen.has(id)) {
+      throw new Error('invalid verification sequence');
+    }
+    seen.add(id);
+    history.push(record);
+    file = root + '.after-' + digest(id);
+  }
+}
+
+/** @param {string} [home] */
+export function createVerificationQueue(home = os.homedir()) {
+  const program = path.join(home, 'bin', 'verification-resources');
+  const directory = path.join(
+    home,
+    '.local',
+    'state',
+    'bdui',
+    'verification-v1'
+  );
+  const env = {
+    HOME: home,
+    PATH: process.env.PATH,
+    LC_ALL: 'C',
+    PYTHONDONTWRITEBYTECODE: '1'
+  };
+
+  /**
+   * @param {string[]} args
+   * @param {unknown} [data]
+   * @returns {Promise<any>}
+   */
+  function exchange(args, data) {
+    return new Promise((resolve, reject) => {
+      const child = execFile(
+        program,
+        [...args, '--json'],
+        { env, timeout: 7000, maxBuffer: 65536, killSignal: 'SIGKILL' },
+        (error, stdout, stderr) => {
+          if (error) {
+            if (
+              !data &&
+              ((error.code === 'ENOENT' && !fs.existsSync(program)) ||
+                (error.code === 2 &&
+                  /invalid choice: ['"]capabilities['"]/.test(stderr) &&
+                  /['"]run['"]/.test(stderr)))
+            ) {
+              resolve(null);
+              return;
+            }
+            reject(new Error('verification queue unavailable'));
+            return;
+          }
+          try {
+            const value = JSON.parse(stdout);
+            if (!value || typeof value !== 'object' || Array.isArray(value)) {
+              throw new Error();
+            }
+            resolve(value);
+          } catch {
+            reject(new Error('verification queue reply invalid'));
+          }
+        }
+      );
+      child.stdin?.on('error', () => {});
+      child.stdin?.end(data ? JSON.stringify(data) : '');
+    });
+  }
+  /** @param {'run'|'turn'} feature */
+  async function supports(feature) {
+    const reply = await exchange(['capabilities']);
+    if (reply === null) {
+      return false;
+    }
+    if (
+      !Number.isSafeInteger(reply.queue_version) ||
+      !Array.isArray(reply.features)
+    ) {
+      throw new Error('invalid queue capabilities');
+    }
+    return (
+      reply.queue_version === 1 &&
+      [...ACTIONS, ...FEATURES[feature]].every((name) =>
+        reply.features.includes(name)
+      )
+    );
+  }
+  /**
+   * @param {string} action
+   * @param {Record<string,any>} request
+   */
+  async function call(action, request) {
+    const result = await exchange(['queue', action], request);
+    if (
+      result.version !== 1 ||
+      !Number.isSafeInteger(result.ticket) ||
+      result.ticket <= 0 ||
+      !Number.isSafeInteger(result.generation) ||
+      result.generation < 1 ||
+      !Number.isSafeInteger(result.attempts) ||
+      result.attempts < 0 ||
+      !Number.isSafeInteger(result.attempt_limit) ||
+      result.attempt_limit < 1 ||
+      result.attempts > result.attempt_limit ||
+      !Number.isSafeInteger(result.accepted_ms) ||
+      !result.state ||
+      !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(result.candidate) ||
+      (request.candidate && result.candidate !== request.candidate) ||
+      (request.base_sha && result.base_sha !== request.base_sha) ||
+      (request.kind && result.kind !== request.kind) ||
+      (request.scope && result.scope !== request.scope)
+    ) {
+      throw new Error('verification queue identity mismatch');
+    }
+    return result;
+  }
+  return { path: program, home, directory, call, supports };
+}

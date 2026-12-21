@@ -81,6 +81,7 @@ import path from 'node:path';
  * this bead's PR was observed through (UI-k467), or absent.
  * @property {string|null} [session_base_sha] - Observed base tip for a same-repo session PR.
  * @property {string|null} [verification_base_sha]
+ * @property {boolean} [verification_deferred]
  * @property {{ pr_number: number, head_sha: string, reason: string }} [review_action]
  */
 
@@ -270,6 +271,15 @@ export function createPrObservationStore(options = {}) {
             ? shown?.shared_review
             : null,
         verify: prior ? prior.verify : null,
+        ...(same_pr &&
+        prior?.verification_deferred &&
+        prior.pr?.url === pr.url &&
+        prior.pr?.head_sha === pr.head_sha &&
+        prior.pr?.base_ref === pr.base_ref &&
+        (input.verification_base_sha === undefined ||
+          input.verification_base_sha === prior.verification_base_sha)
+          ? { verification_deferred: true }
+          : {}),
         ...(review_action ? { review_action } : {}),
         ...(input.verification_base_sha !== undefined
           ? { verification_base_sha: input.verification_base_sha }
@@ -344,8 +354,9 @@ export function createPrObservationStore(options = {}) {
      * @param {string} bead_id
      * @param {PrDetail} pr
      * @param {string} sha
+     * @param {boolean} [deferred]
      */
-    recordVerifyTarget(workspace, bead_id, pr, sha) {
+    recordVerifyTarget(workspace, bead_id, pr, sha, deferred = false) {
       const record = laneFor(workspace).get(bead_id);
       if (
         record?.pr === pr &&
@@ -353,6 +364,7 @@ export function createPrObservationStore(options = {}) {
       ) {
         laneFor(workspace).set(bead_id, {
           ...record,
+          ...(deferred ? { verification_deferred: true } : {}),
           verification_base_sha: sha
         });
       }

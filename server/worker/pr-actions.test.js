@@ -219,6 +219,7 @@ function seedStore(options = {}) {
  *   resolveBase?: (options?: { force?: boolean }) => Promise<any>,
  *   resolveVerify?: (pin?: { sha?: string|null, force?: boolean }) => Promise<any>,
  *   repoOperations?: any,
+ *   landingTurns?: import('./verification-turns.js').LandingTurns,
  *   resolveRepoOps?: (input: any) => Promise<any>,
  *   locks?: { acquire: (key: string) => Promise<() => void> },
  *   noNotify?: boolean,
@@ -599,6 +600,7 @@ function makeActions(options = {}) {
   });
 
   const actions = createPrActions({
+    landingTurns: options.landingTurns,
     workspace: WS,
     // Distinct from `workspace` only where a test needs to prove which of the two
     // a path is keyed on (attach.js resolves `options.repo || workspace_root`, so
@@ -924,6 +926,65 @@ describe('merge click — the three branches (worker-phase2 §6)', () => {
     expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
   });
 
+  test('holds the same target through the merge observation without verifying an opted out PR', async () => {
+    /** @type {string[]} */
+    const events = [];
+    const head = '9'.repeat(40);
+    const pr = prOf({ head_sha: head });
+    const h = makeActions({
+      details: [pr],
+      afterMerge: {
+        state: 'ok',
+        data: { ...pr, state: 'MERGED', merged_sha: 'c'.repeat(40) }
+      },
+      landingTurns: /** @type {any} */ ({
+        enabled: async () => true,
+        acquire: async () => {
+          events.push('held');
+          return {
+            current: async () => true,
+            begin: async () => {
+              events.push('writing');
+            },
+            observe: async (/** @type {string} */ state) => {
+              events.push(state);
+            },
+            release: async () => {
+              events.push('released');
+            }
+          };
+        }
+      }),
+      repoOperations: {
+        hasConfig: async () => ({
+          ok: true,
+          present: false,
+          verify_script_path: null,
+          verify_opted_out: true
+        }),
+        ensureVerify: async () => {
+          events.push('verify');
+        }
+      }
+    });
+    const merge = h.gh.mergeSquash.getMockImplementation();
+    h.gh.mergeSquash.mockImplementation(async () => {
+      events.push('merge');
+      return /** @type {any} */ (merge)();
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result.action).toBe('merged');
+    expect(events).toEqual([
+      'held',
+      'writing',
+      'merge',
+      'included',
+      'released'
+    ]);
+  });
+
   test('settles interactive sessions immediately after moving a merged row to done', async () => {
     const h = makeActions();
     h.store.recordInteractiveSession(WS, {
@@ -955,6 +1016,59 @@ describe('merge click — the three branches (worker-phase2 §6)', () => {
     expect(settled.mock.invocationCallOrder[0]).toBeLessThan(
       h.scheduler.reconcileInteractiveSessions.mock.invocationCallOrder[0]
     );
+  });
+
+  test('refuses a deferred mandatory check when the host changes before admission', async () => {
+    let probes = 0;
+    const h = makeActions({
+      details: [prOf({ head_sha: '9'.repeat(40) })],
+      landingTurns: /** @type {any} */ ({
+        enabled: async () => ++probes === 1
+      }),
+      repoOperations: {
+        hasConfig: async () => ({
+          ok: true,
+          present: true,
+          verify_script_path: 'verify'
+        })
+      }
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result.action).toBe('refused');
+    expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+  });
+
+  test('refuses the write if an opt-out is removed while waiting for the write fence', async () => {
+    let enabled = false;
+    const h = makeActions({
+      details: [prOf({ head_sha: '9'.repeat(40) })],
+      landingTurns: /** @type {any} */ ({
+        enabled: async () => true,
+        acquire: async () => ({
+          current: async () => true,
+          begin: async () => {
+            enabled = true;
+          },
+          observe: async () => {},
+          release: async () => {}
+        })
+      }),
+      repoOperations: {
+        hasConfig: async () => ({
+          ok: true,
+          present: true,
+          verify_opted_out: !enabled,
+          verify_script_path: enabled ? 'verify' : null
+        })
+      }
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result.action).toBe('refused');
+    expect(h.gh.mergeSquash).not.toHaveBeenCalled();
   });
 
   test('keeps merged settlement durable when immediate pane reconciliation fails', async () => {

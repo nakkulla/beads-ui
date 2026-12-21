@@ -275,6 +275,7 @@ export async function observedOriginBase(gitRun, repo, base_ref) {
  *   gitRun?: (args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>,
  *   activity?: ReturnType<typeof import('./activity-store.js').createActivityStore>,
  *   getSubscriberCount: () => number,
+ *   landingTurns?: import('./verification-turns.js').LandingTurns,
  *   resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>,
  *   repoOperations?: { hasConfig: (sha: string, options?: { current_target_base?: boolean }) => Promise<any>, ensureVerify: (candidate: any) => Promise<any>, waitForTerminal: (operation_id: string, options?: any) => Promise<any>, verifyReceipt: (operation_id: string, head_sha: string) => any, refreshDisplay?: (input: { base: string|null, sha: string|null }) => Promise<any> },
  *   onMerged?: (bead_id: string, merge_sha: string, refs?: { head_ref: string|null, pr_url: string|null }) => Promise<unknown>,
@@ -626,6 +627,17 @@ export function createPrPoller(deps) {
     // implementation, two triggers); CLOSED-unmerged is NOT a completion, so the
     // bead simply stays where it is awaiting a human decision (§4).
     if (pr.state !== 'OPEN') {
+      if (
+        pr.state === 'MERGED' &&
+        pr.url &&
+        pr.head_sha &&
+        pr.base_ref &&
+        (pr.merge_sha || pr.merged_sha)
+      ) {
+        await deps.landingTurns
+          ?.included(pr.url, pr.head_sha, pr.base_ref)
+          .catch(() => log('PR landing confirmation unavailable'));
+      }
       deps.observations.record(workspace, bead_id, {
         error: null,
         pr,
@@ -951,6 +963,17 @@ export function createPrPoller(deps) {
       };
     }
     if (pr.state !== 'OPEN') {
+      if (
+        pr.state === 'MERGED' &&
+        pr.url &&
+        pr.head_sha &&
+        pr.base_ref &&
+        (pr.merge_sha || pr.merged_sha)
+      ) {
+        await deps.landingTurns
+          ?.included(pr.url, pr.head_sha, pr.base_ref)
+          .catch(() => log('foreign landing confirmation unavailable'));
+      }
       deps.observations.record(workspace, bead_id, {
         error: null,
         pr,
@@ -1327,6 +1350,29 @@ export function createPrPoller(deps) {
    */
   async function startVerify(bead_id, pr_number, head_sha, policy) {
     if (!repo_operations) {
+      return;
+    }
+    // A background observation is not a prepared merge. On a shared host
+    // only the authorized queue head can start final verification.
+    const deferred = await deps.landingTurns
+      ?.enabled(policy.pr_url)
+      .catch(() => null);
+    if (deferred === null) {
+      log('PR verification support unconfirmed');
+      return;
+    }
+    if (deferred) {
+      const pr = deps.observations.get(workspace, bead_id)?.pr;
+      if (pr?.head_sha === head_sha && pr.url === policy.pr_url) {
+        deps.observations.recordVerifyTarget(
+          workspace,
+          bead_id,
+          pr,
+          policy.base_sha,
+          true
+        );
+        notifyChanged(workspace);
+      }
       return;
     }
     const key = `${bead_id}\u0000${policy.base_sha}\u0000${head_sha}\u0000${policy.script_path}`;

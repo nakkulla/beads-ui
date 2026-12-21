@@ -199,6 +199,47 @@ vi.mock('./foreign-blocker-status.js', async (importOriginal) => {
 
 const WS = '/tmp/example-workspace/project-a';
 
+test('keeps the implementation slot until an exclusive foreground check has a matching owner', async () => {
+  const { exclusiveVerification } = await import('./verification-handoff.js');
+  const owner = { pid: 10, pgid: 10, started_at: 2000 };
+  const wrapper = { pid: 12, pgid: 12, started_at: 3000 };
+  const processes = [
+    { ...owner, ppid: 1 },
+    { pid: 11, ppid: 10, pgid: 11, started_at: 3000 },
+    { ...wrapper, ppid: 11 }
+  ];
+
+  expect(exclusiveVerification(owner, wrapper, processes)).toBe(true);
+  expect(
+    exclusiveVerification(owner, wrapper, [
+      ...processes,
+      { pid: 14, ppid: 10, pgid: 14, started_at: 3000 }
+    ])
+  ).toBe(false);
+  expect(
+    exclusiveVerification({ ...owner, started_at: 1000 }, wrapper, processes)
+  ).toBe(false);
+});
+
+test('reserves the first released slot for the original attempt and separates the handoff backlog', async () => {
+  const { verificationSlots } = await import('./verification-handoff.js');
+  const handoffs = [
+    { bead_id: 'B1', attempt_id: 'a', phase: 'running', at_ms: 1000 },
+    { bead_id: 'B2', attempt_id: 'b', phase: 'return', at_ms: 1000 }
+  ];
+  const occupied = new Set(['B1', 'B2', 'B3', 'B4']);
+
+  const full = verificationSlots(occupied, handoffs, 2);
+  occupied.delete('B4');
+  const free = verificationSlots(occupied, handoffs, 2);
+
+  expect(full.resume).toEqual([]);
+  expect(full.hold).toBe(true);
+  expect(free.resume).toEqual(['b']);
+  expect(free.occupied).toEqual(new Set(['B2', 'B3']));
+  expect(free.hold).toBe(false);
+});
+
 const fix_query_seam = vi.hoisted(() => ({
   /** @type {null|string[]} */ roots: null,
   /** @type {null|((family: string, args: string[], options: any) => Promise<any>)} */ run: null

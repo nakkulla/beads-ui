@@ -1,0 +1,1150 @@
+/**
+ * The provider owns admission and the child group. Only the repository
+ * launcher records and confirms the actual command's output and exit.
+ *
+ * @import { VerificationQueue } from './verification-queue.js'
+ */
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { inspectProcess } from './process-controller.js';
+import { groupMembers } from './repo-operation-runner-watchdog.js';
+import { offerVerification } from './verification-handoff.js';
+import {
+  createVerificationQueue,
+  digest,
+  privateBytes,
+  privateDirectory,
+  privateRecord,
+  privateSequence,
+  savePrivate
+} from './verification-queue.js';
+import { currentOperationTurn } from './verification-turns.js';
+
+/** @param {()=>void} stop */
+export function watchModules(stop) {
+  const completed = new Set();
+  const timer = setTimeout(stop, 300000);
+  return {
+    /** @param {string} id */
+    complete(id) {
+      if (id && !completed.has(id)) {
+        completed.add(id);
+        timer.refresh();
+      }
+    },
+    close() {
+      clearTimeout(timer);
+    }
+  };
+}
+
+/** @param {Buffer} bytes */
+function hash(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/**
+ * Include ignored and untracked inputs, the installed dependency tree and
+ * executable bytes. Never follow an unenumerated link to share a success.
+ *
+ * @param {string[]} command
+ * @param {string} host
+ */
+function commandInputs(command, host) {
+  const root = process.cwd();
+  const state = createHash('sha256');
+  if (fs.existsSync(path.join(root, '.git'))) {
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    }).trim();
+    if (!/^[0-9a-f]{40}$/.test(head)) {
+      throw new Error('unconfirmed verification head');
+    }
+    state.update(head);
+  }
+  let shareable = true;
+  /** @param {string} file */
+  function visit(file) {
+    const stat = fs.lstatSync(file);
+    state.update(JSON.stringify([file, stat.mode]));
+    if (stat.isDirectory()) {
+      for (const name of fs.readdirSync(file).sort()) {
+        if (
+          (file === root &&
+            ['.git', '.worktrees', '.beads', '.dolt', '.bdui'].includes(
+              name
+            )) ||
+          (file === path.join(root, 'node_modules') &&
+            ['.vite', '.vite-temp'].includes(name))
+        ) {
+          continue;
+        }
+        visit(path.join(file, name));
+      }
+    } else if (stat.isFile()) {
+      state.update(hash(fs.readFileSync(file)));
+    } else if (stat.isSymbolicLink()) {
+      state.update(fs.readlinkSync(file));
+      try {
+        if (!fs.realpathSync(file).startsWith(root + path.sep)) {
+          shareable = false;
+        }
+      } catch {
+        shareable = false;
+      }
+    } else {
+      shareable = false;
+    }
+  }
+  visit(root);
+  const tool = command[0].includes(path.sep)
+    ? path.resolve(command[0])
+    : process.env.PATH?.split(path.delimiter)
+        .map((dir) => path.resolve(dir, command[0]))
+        .find((file) => {
+          try {
+            fs.accessSync(file, fs.constants.X_OK);
+            return fs.statSync(file).isFile();
+          } catch {
+            return false;
+          }
+        });
+  if (!tool) {
+    throw new Error('verification tool missing');
+  }
+  for (const file of [
+    process.execPath,
+    tool,
+    host,
+    import.meta.filename,
+    path.join(import.meta.dirname, 'verification-reporter.js')
+  ]) {
+    const real = fs.realpathSync(file);
+    state.update(
+      JSON.stringify([
+        file,
+        real,
+        fs.statSync(real).mode,
+        hash(fs.readFileSync(real))
+      ])
+    );
+  }
+  // The shell's logical PWD can differ from the physical cwd after exec
+  // (notably /var versus /private/var). The physical root is already bound.
+  const transient = [
+    'VERIFICATION_QUEUE_FILE',
+    'VERIFICATION_RUN_ID',
+    'VERIFICATION_REQUEST_ID',
+    'VERIFICATION_GRANTED',
+    'VERIFICATION_MODE',
+    'VERIFICATION_EXECUTION',
+    'VERIFICATION_ATTEMPT_ID',
+    'VERIFICATION_BEAD_ID',
+    'VERIFICATION_DEADLINE_MS',
+    'VERIFICATION_PARENT',
+    '_',
+    'SHLVL',
+    'PWD'
+  ];
+  const tree = state.copy().digest('hex');
+  state.update(
+    JSON.stringify([
+      command,
+      process.platform,
+      process.arch,
+      process.versions,
+      Object.keys(process.env)
+        .sort()
+        .filter((key) => !transient.includes(key))
+        .map((key) => [key, process.env[key]])
+    ])
+  );
+  return { key: state.digest('hex'), tree, shareable };
+}
+
+/**
+ * @param {string} file
+ * @param {string[]} command
+ * @param {(argv:string[],grant:number)=>number} workers
+ */
+export async function executeLeased(file, command, workers) {
+  const receipt = privateRecord(file);
+  if (!receipt || !isDeepStrictEqual(command, receipt.command)) {
+    throw new Error('verification command changed');
+  }
+  const { request, inputs, output } = receipt;
+  if (receipt.operation) {
+    const { checkout, tree, token } = receipt.operation;
+    if (
+      !(await currentOperationTurn(receipt.operation, checkout, token.head_sha))
+    ) {
+      throw new Error('PR landing turn expired');
+    }
+    process.chdir(checkout);
+    const options = { encoding: /** @type {const} */ ('utf8'), timeout: 10000 };
+    if (
+      execFileSync('git', ['write-tree'], options).trim() !== tree ||
+      execFileSync(
+        'git',
+        ['diff', '--no-ext-diff', '--name-only'],
+        options
+      ).trim()
+    ) {
+      throw new Error('PR verification checkout changed');
+    }
+  }
+  if (
+    receipt.check_inputs &&
+    commandInputs(command, receipt.host).tree !== inputs
+  ) {
+    throw new Error('verification inputs changed before start');
+  }
+  if (request.kind === 'test') {
+    const grant = Number(process.env.VERIFICATION_GRANTED);
+    if (Number.isSafeInteger(grant) && grant > 0) {
+      workers(command, grant);
+    }
+  }
+  const progress =
+    request.stage === 'pre-handoff' &&
+    request.kind === 'test' &&
+    request.scope === 'full';
+  if (progress) {
+    if (!command.some((arg) => /^--reporter(?:=|$)/.test(arg))) {
+      command.push('--reporter=default');
+    }
+    command.push(
+      '--reporter=' + path.join(import.meta.dirname, 'verification-reporter.js')
+    );
+  }
+  const fd = fs.openSync(output + '.capture', 'wx', 0o600);
+  let timed_out = false;
+  let complete = true;
+  const env = { ...process.env };
+  for (const key of [
+    'VERIFICATION_EXECUTION',
+    'VERIFICATION_QUEUE_FILE',
+    'VERIFICATION_PR_CONTEXT',
+    'VERIFICATION_PR_ADAPTER'
+  ]) {
+    delete env[key];
+  }
+  const child = spawn(command[0], command.slice(1), {
+    env,
+    stdio: ['inherit', 'pipe', 'pipe', progress ? 'pipe' : 'ignore']
+  });
+  /** @type {NodeJS.Timeout|undefined} */
+  let escalation;
+  /** @type {NodeJS.Timeout|undefined} */
+  let cleanup;
+  // Keep the launcher in the host's recorded group and alive to persist
+  // the timeout. A late, reused PID cannot authorize a KILL.
+  function stopMembers() {
+    for (const member of groupMembers(process.pid)) {
+      const observed = inspectProcess(member.pid);
+      if (
+        observed.ok &&
+        observed.alive &&
+        observed.pgid === process.pid &&
+        observed.started_at === member.started_at
+      ) {
+        try {
+          process.kill(member.pid, 'SIGKILL');
+        } catch {
+          // Only the provider's final group observation settles a race.
+        }
+      }
+    }
+  }
+  /** @type {()=>void} */
+  let abandon;
+  /** @type {Promise<number|null>} */
+  const closed = new Promise((resolve) => {
+    abandon = () => {
+      complete = false;
+      for (const stream of child.stdio) {
+        stream?.destroy();
+      }
+      child.unref();
+      resolve(null);
+    };
+    child.once('error', () => {
+      complete = false;
+    });
+    child.once('close', resolve);
+  });
+  const watch = progress
+    ? watchModules(() => {
+        timed_out = true;
+        try {
+          process.once('SIGTERM', () => {});
+          process.kill(-process.pid, 'SIGTERM');
+        } catch {
+          child.kill('SIGTERM');
+        }
+        escalation = setTimeout(() => {
+          stopMembers();
+          child.kill('SIGKILL');
+          cleanup = setTimeout(abandon, 2000);
+        }, 2000);
+      })
+    : null;
+  if (watch) {
+    const stream = /** @type {import('node:stream').Readable} */ (
+      child.stdio[3]
+    );
+    createInterface({ input: stream }).on('line', (line) => {
+      if (/^[0-9a-f]{64}$/.test(line)) {
+        watch.complete(line);
+      }
+    });
+  }
+  const captured = createHash('sha256');
+  for (const [input, stream] of /** @type {const} */ ([
+    [child.stdout, process.stdout],
+    [child.stderr, process.stderr]
+  ])) {
+    input?.on('data', (bytes) => {
+      stream.write(bytes);
+      try {
+        if (fs.writeSync(fd, bytes) !== bytes.length) {
+          complete = false;
+        }
+        captured.update(bytes);
+      } catch {
+        complete = false;
+      }
+    });
+  }
+  const code = await closed;
+  clearTimeout(escalation);
+  clearTimeout(cleanup);
+  if (timed_out) {
+    stopMembers();
+  }
+  watch?.close();
+  fs.fsyncSync(fd);
+  fs.closeSync(fd);
+  const exit = !complete ? 125 : timed_out ? 124 : (code ?? 125);
+  if (complete && (code !== null || timed_out)) {
+    savePrivate(output + '.exit', {
+      binding: digest(receipt),
+      exit,
+      hash: captured.digest('hex')
+    });
+  }
+  return exit;
+}
+
+/**
+ * @param {VerificationQueue} host
+ * @param {any} receipt
+ * @param {any} status
+ * @param {boolean} replay
+ */
+async function confirm(host, receipt, status, replay) {
+  const { request, output } = receipt;
+  const admission = privateRecord(output + '.accepted');
+  if (status.state === 'unknown' && !status.child_live) {
+    status = await host.call('reconcile', request);
+  }
+  if (status.state === 'expired') {
+    return 124;
+  }
+  if (
+    !admission ||
+    admission.ticket !== status.ticket ||
+    admission.generation !== status.generation ||
+    admission.attempts + 1 !== status.attempts ||
+    admission.accepted_ms !== status.accepted_ms ||
+    status.state !== 'finished' ||
+    status.child_live !== false ||
+    !Number.isInteger(status.exit) ||
+    status.attempts < 1 ||
+    !Number.isSafeInteger(status.started_ms) ||
+    status.started_ms < status.accepted_ms ||
+    !Number.isSafeInteger(status.finished_ms) ||
+    status.finished_ms < status.started_ms
+  ) {
+    return 125;
+  }
+  const evidence = privateRecord(output + '.exit');
+  const capture = privateBytes(output + '.capture');
+  if (
+    !evidence ||
+    evidence.binding !== digest(receipt) ||
+    evidence.exit !== status.exit ||
+    evidence.hash !== hash(capture)
+  ) {
+    return 125;
+  }
+  const result = await host.call('result', request);
+  if (
+    result.state !== 'finished' ||
+    result.child_live !== false ||
+    result.ticket !== status.ticket ||
+    result.generation !== status.generation ||
+    result.exit !== status.exit ||
+    result.finished_ms !== status.finished_ms ||
+    result.started_ms !== status.started_ms ||
+    !Number.isSafeInteger(result.confirmed_ms) ||
+    result.confirmed_ms < result.finished_ms
+  ) {
+    return 125;
+  }
+  if (replay) {
+    process.stdout.write(capture);
+  }
+  return result.exit;
+}
+
+/**
+ * Waiters have their own tickets. The execution ticket is private to this
+ * supervisor so cancelling even the first waiter cannot cancel a sibling.
+ *
+ * @param {VerificationQueue} host
+ * @param {any} receipt
+ * @param {any} [consumer]
+ */
+async function observe(host, receipt, consumer) {
+  for (;;) {
+    const status = await host.call('status', receipt.request);
+    if (consumer && (await host.call('status', consumer)).state !== 'waiting') {
+      return 125;
+    }
+    if (!['ready', 'running', 'waiting'].includes(status.state)) {
+      if (
+        receipt.check_inputs &&
+        commandInputs(receipt.command, host.path).key !== receipt.environment
+      ) {
+        return 125;
+      }
+      return confirm(host, receipt, status, true);
+    }
+    if (status.state === 'waiting') {
+      try {
+        process.kill(receipt.pid, 0);
+      } catch {
+        return 125;
+      }
+    }
+    await delay(
+      Math.max(
+        100,
+        Math.min(5000, (status.next_check_ms ?? Date.now() + 1000) - Date.now())
+      )
+    );
+  }
+}
+
+/**
+ * @param {VerificationQueue} host
+ * @param {any} execution
+ */
+async function reusableSource(host, execution) {
+  const source = path.join(
+    host.directory,
+    digest(execution.request_id) + '.json'
+  );
+  const record = privateRecord(source);
+  if (!record || !privateRecord(record.output + '.accepted')) {
+    // The command is spawned only after both records were durably written.
+    try {
+      process.kill(execution.owner_pid, 0);
+      return true;
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ESRCH') {
+        return false;
+      }
+      throw error;
+    }
+  }
+  if (digest(record.request) !== digest(execution)) {
+    throw new Error('shared source mismatch');
+  }
+  let status = await host.call('status', execution);
+  if (status.cancelled && status.state === 'running') {
+    // Cancellation is asynchronous. Until the old group has settled it
+    // is neither a source for this consumer nor permission to start again.
+    for (let i = 0; i < 4 && status.state === 'running'; i++) {
+      await delay(750);
+      status = await host.call('status', execution);
+    }
+  }
+  if (
+    status.state === 'unknown' &&
+    status.reason === 'child_live' &&
+    !status.child_live
+  ) {
+    status = await host
+      .call('reconcile', execution)
+      .catch(() => host.call('status', execution));
+  }
+  if (
+    !status.cancelled &&
+    ['waiting', 'ready', 'running'].includes(status.state)
+  ) {
+    return true;
+  }
+  if (status.child_live !== false) {
+    throw new Error('shared child unconfirmed');
+  }
+  if (status.state === 'finished') {
+    if (status.exit !== 0) {
+      return false;
+    }
+    try {
+      return (await confirm(host, record, status, false)) === 0;
+    } catch (error) {
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+        return false;
+      }
+      throw error;
+    }
+  }
+  if (
+    ['cancelled', 'expired'].includes(status.state) ||
+    (status.state === 'paused' &&
+      status.reason === 'owner_gone' &&
+      status.attempts === 0)
+  ) {
+    return false;
+  }
+  throw new Error('shared outcome unconfirmed');
+}
+
+/**
+ * Consumer tickets do not launch a child. Charge their linked physical
+ * attempts across candidate changes before asking the host to retarget.
+ *
+ * @param {VerificationQueue} host
+ * @param {string} root
+ * @param {any} prior
+ */
+async function sharedBudget(host, root, prior) {
+  let attempts = prior.attempts;
+  let failed = !!prior.exit;
+  for (let i = 1; i <= prior.generation; i++) {
+    const name = root + (i === 1 ? '' : '-' + i);
+    const link = privateRecord(name + '.link');
+    if (!link) {
+      continue;
+    }
+    const record = privateRecord(name + '.json');
+    const original = privateRecord(link.source);
+    if (
+      !record ||
+      !original ||
+      link.consumer !== digest(record) ||
+      link.execution !== digest(original.request) ||
+      link.ticket !== prior.ticket ||
+      original.request.candidate !== record.request.candidate ||
+      original.environment !== record.environment
+    ) {
+      throw new Error('shared attempt binding missing');
+    }
+    const status = await host.call('status', original.request);
+    if (
+      status.child_live !== false ||
+      !['finished', 'cancelled', 'expired'].includes(status.state)
+    ) {
+      throw new Error('shared attempt outcome unconfirmed');
+    }
+    attempts += status.attempts;
+    if (i === prior.generation) {
+      failed = status.state !== 'finished' || status.exit !== 0;
+    }
+  }
+  return { attempts, failed };
+}
+
+/**
+ * @param {VerificationQueue} host
+ * @param {any} execution
+ * @param {any} request
+ */
+function subscribe(host, execution, request) {
+  const subscribers = privateDirectory(
+    path.join(host.directory, digest(execution.request_id) + '.json.consumers')
+  );
+  savePrivate(
+    path.join(subscribers, digest(request.request_id)),
+    request,
+    true
+  );
+  return subscribers;
+}
+
+/**
+ * @param {VerificationQueue} host
+ * @param {any} receipt
+ * @param {string} shared
+ * @param {string} name
+ * @param {any} status
+ * @param {{script:string,kind:string,command:string[],requested:number}} options
+ */
+async function shareCheck(host, receipt, shared, name, status, options) {
+  const { request } = receipt;
+  if (
+    !['waiting', 'paused'].includes(status.state) ||
+    status.attempts !== 0 ||
+    (status.state === 'paused' && status.reason !== 'yielded')
+  ) {
+    return 125;
+  }
+  const proposed = {
+    ...request,
+    owner_pid: process.pid,
+    request_id: randomUUID(),
+    handoff: false,
+    obligation: 'shared-execution'
+  };
+  const link = name + '.link';
+  const prior = privateRecord(link);
+  const { history, file: next } = privateSequence(shared);
+  // An existing consumer always follows the first execution it attached
+  // to, even after a different request has replaced the shared source.
+  let execution = prior
+    ? history.find((item) => digest(item) === prior.execution)
+    : history.at(-1);
+  let first = false;
+  let execution_file = shared;
+  if (!prior && (!execution || !(await reusableSource(host, execution)))) {
+    execution_file = next;
+    first = savePrivate(next, proposed, true);
+    execution = first ? proposed : privateRecord(next);
+  }
+  if (
+    execution?.obligation !== 'shared-execution' ||
+    execution.candidate !== request.candidate ||
+    execution.stage !== request.stage ||
+    execution.scope !== request.scope ||
+    execution.turn
+  ) {
+    return 125;
+  }
+  const source = path.join(
+    host.directory,
+    digest(execution.request_id) + '.json'
+  );
+  const relation = {
+    source,
+    consumer: digest(receipt),
+    execution: digest(execution),
+    ticket: status.ticket,
+    inputs: receipt.environment
+  };
+  if (prior && !isDeepStrictEqual(prior, relation)) {
+    return 125;
+  }
+  if (!prior && !savePrivate(link, relation, true)) {
+    return 125;
+  }
+  const subscribers = subscribe(host, execution, request);
+  const handoff = offerVerification(host, request, status, name + '.json');
+  let exit = 125;
+  try {
+    if (first) {
+      const actual = await managedCommand({
+        ...options,
+        file: execution_file,
+        supervisor: { subscribers, consumer: request }
+      });
+      if (actual === null) {
+        return 125;
+      }
+      exit = actual;
+    } else {
+      let original = privateRecord(source);
+      while (!original || !privateRecord(original.output + '.accepted')) {
+        if (execution.owner_pid === process.pid) {
+          return 125;
+        }
+        if ((await host.call('status', request)).state !== 'waiting') {
+          return 125;
+        }
+        try {
+          process.kill(execution.owner_pid, 0);
+        } catch {
+          return 125;
+        }
+        await delay(200);
+        original = privateRecord(source);
+      }
+      if (
+        original.environment !== receipt.environment ||
+        digest(original.request) !== relation.execution
+      ) {
+        return 125;
+      }
+      if (status.state === 'paused') {
+        if (
+          status.reason !== 'yielded' ||
+          !isDeepStrictEqual(privateRecord(link + '.confirmed'), relation)
+        ) {
+          return 125;
+        }
+        exit = await observe(host, original);
+        return exit;
+      }
+      exit = await observe(host, original, request);
+    }
+    const consumer = await host.call('status', request);
+    if (
+      consumer.state !== 'waiting' ||
+      consumer.ticket !== status.ticket ||
+      commandInputs(receipt.command, host.path).key !== receipt.environment
+    ) {
+      exit = 125;
+      return exit;
+    }
+    // The original journal must remain explicit that this ticket did not
+    // run. A verified local link carries the originating result instead.
+    const stopped = await host.call('yield', request);
+    if (
+      stopped.state !== 'paused' ||
+      stopped.reason !== 'yielded' ||
+      stopped.attempts !== 0 ||
+      stopped.ticket !== status.ticket
+    ) {
+      exit = 125;
+      return exit;
+    }
+    if (exit === 0) {
+      savePrivate(link + '.confirmed', relation);
+    }
+    return exit;
+  } finally {
+    await handoff?.finish(exit);
+  }
+}
+
+/**
+ * @param {VerificationQueue} host
+ * @param {string} subscribers
+ * @param {any} execution
+ */
+function monitorConsumers(host, subscribers, execution) {
+  let checking = false;
+  const timer = setInterval(async () => {
+    if (checking) {
+      return;
+    }
+    checking = true;
+    try {
+      const files = fs.readdirSync(subscribers);
+      for (const file of files) {
+        const consumer = privateRecord(path.join(subscribers, file));
+        if (
+          !consumer ||
+          (await host.call('status', consumer)).state === 'waiting'
+        ) {
+          return;
+        }
+      }
+      // A sibling may have registered while these status reads were in
+      // flight. Its ticket must also be checked before cancelling the child.
+      if (fs.readdirSync(subscribers).some((file) => !files.includes(file))) {
+        return;
+      }
+      clearInterval(timer);
+      await host.call('cancel', execution);
+    } catch {
+      // Unknown subscribers cannot authorize cancellation.
+    } finally {
+      checking = false;
+    }
+  }, 1000);
+  timer.unref();
+  return timer;
+}
+
+/**
+ * @param {{script:string,kind:string,command:string[],requested:number,file:string,supervisor?:{subscribers:string,consumer:any}}} input
+ * @returns {Promise<number|null>}
+ */
+export async function managedCommand({
+  script,
+  kind,
+  command,
+  requested,
+  file,
+  supervisor
+}) {
+  const host = createVerificationQueue();
+  const operation = process.env.VERIFICATION_PR_CONTEXT
+    ? privateRecord(process.env.VERIFICATION_PR_CONTEXT)
+    : null;
+  if (
+    process.env.VERIFICATION_PR_CONTEXT !== undefined &&
+    (!operation || file)
+  ) {
+    throw new Error('missing or conflicting operation binding');
+  }
+  let request = file ? privateRecord(file) : null;
+  if (operation) {
+    const { token, checkout } = operation;
+    if (
+      fs.realpathSync(checkout) !== process.cwd() ||
+      process.env.REPO_OPS_TARGET_SHA !== token.head_sha ||
+      process.env.REPO_OPS_TARGET_BASE !== token.branch ||
+      !process.env.VERIFICATION_REQUEST_ID
+    ) {
+      throw new Error('PR verification context mismatch');
+    }
+    // Queue from the stable owner worktree. The leased adapter enters the
+    // detached squash only after validating the pinned tree and live fence.
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: token.worktree,
+      encoding: 'utf8',
+      timeout: 10000
+    }).trim();
+    request = {
+      version: 1,
+      workspace: 'beads-ui',
+      owner: token.owner,
+      owner_pid: process.pid,
+      route: 'check',
+      stage: 'repo-ops-' + kind,
+      request_id: process.env.VERIFICATION_REQUEST_ID + '/' + kind,
+      kind,
+      scope: kind === 'test' ? 'full' : 'short',
+      bead_id: token.bead_id,
+      attempt_id: process.env.VERIFICATION_ATTEMPT_ID,
+      turn: { ...token, head },
+      worktree: token.worktree,
+      candidate: token.candidate,
+      base_sha: token.base_sha,
+      remote: token.remote,
+      branch: token.branch
+    };
+  }
+  if (
+    !request ||
+    request.version !== 1 ||
+    ![request.owner, request.request_id, request.stage, request.worktree].every(
+      (value) =>
+        typeof value === 'string' &&
+        value.trim() &&
+        !/[\r\n\0]/.test(value) &&
+        value.length <= 4096
+    ) ||
+    !Number.isSafeInteger(request.owner_pid) ||
+    request.owner_pid <= 1 ||
+    !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(request.candidate) ||
+    (request.obligation === 'shared-execution' && !supervisor) ||
+    (request.stage === 'pre-handoff' &&
+      (kind !== 'test' || request.scope !== 'full')) ||
+    request.workspace !== 'beads-ui' ||
+    request.route !== 'check' ||
+    request.kind !== kind ||
+    !['short', 'full'].includes(request.scope) ||
+    (!operation && fs.realpathSync(request.worktree) !== process.cwd()) ||
+    (request.turn &&
+      (request.turn.version !== 1 ||
+        !Number.isSafeInteger(request.turn.fence) ||
+        request.turn.fence < 1 ||
+        request.turn.candidate !== request.candidate ||
+        request.turn.base_sha !== request.base_sha)) ||
+    (process.env.VERIFICATION_ATTEMPT_ID &&
+      request.attempt_id !== process.env.VERIFICATION_ATTEMPT_ID) ||
+    (process.env.VERIFICATION_BEAD_ID &&
+      request.bead_id !== process.env.VERIFICATION_BEAD_ID)
+  ) {
+    throw new Error('verification request mismatch');
+  }
+  const suite =
+    kind === 'test' &&
+    request.scope === 'full' &&
+    request.stage === 'pre-handoff';
+  const options = command.slice(2);
+  for (let i = 0; i < options.length; i++) {
+    if (/^--(?:maxWorkers|max-workers|reporter)$/.test(options[i])) {
+      options[i] += '=' + options.splice(i + 1, 1)[0];
+    }
+  }
+  if (
+    suite &&
+    (command[0] !== 'vitest' ||
+      command[1] !== 'run' ||
+      options.some(
+        (arg) =>
+          !/^--(?:reporter=(?:dot|default|verbose)|max(?:Workers|-workers)=[1-9]\d*%?|no-file-parallelism)$/.test(
+            arg
+          )
+      ))
+  ) {
+    throw new Error('invalid final verification command');
+  }
+  const dir = host.directory;
+  const root = path.join(dir, digest(request.request_id));
+  const binding = {
+    owner: request.owner,
+    stage: request.stage,
+    scope: request.scope,
+    kind,
+    worktree: request.worktree,
+    bead_id: request.bead_id ?? null,
+    turn: request.turn?.request_id ?? null,
+    target: request.remote ?? null,
+    branch: request.branch ?? null,
+    obligation: request.obligation ?? null
+  };
+  const saved = privateRecord(root + '.binding');
+  if (saved && !isDeepStrictEqual(saved, binding)) {
+    return 125;
+  }
+  if (!(await host.supports('run'))) {
+    if (
+      saved ||
+      supervisor ||
+      request.turn ||
+      request.accepted_ms ||
+      request.ticket
+    ) {
+      throw new Error('managed verification cannot fall back');
+    }
+    return null;
+  }
+  privateDirectory(dir);
+  if (
+    !saved &&
+    !savePrivate(root + '.binding', binding, true) &&
+    !isDeepStrictEqual(privateRecord(root + '.binding'), binding)
+  ) {
+    return 125;
+  }
+  const deadline = Math.min(
+    request.deadline_ms ?? Infinity,
+    Number(process.env.VERIFICATION_DEADLINE_MS ?? Infinity)
+  );
+  if (deadline !== Infinity) {
+    if (!Number.isSafeInteger(deadline)) {
+      return 125;
+    }
+    request.deadline_ms = deadline;
+  }
+  const automatic =
+    suite &&
+    request.obligation === 'automatic' &&
+    !request.turn &&
+    !process.env.HERMES_CRON_SESSION;
+  const inputs = suite
+    ? commandInputs(command, host.path)
+    : {
+        key: digest([kind, command, requested, process.version]),
+        tree: null,
+        shareable: false
+      };
+  const identity = digest([
+    request.owner,
+    request.candidate,
+    request.stage,
+    request.kind,
+    request.scope,
+    request.worktree,
+    request.obligation,
+    request.turn,
+    inputs.key,
+    requested,
+    script
+  ]);
+  const shared =
+    automatic && inputs.shareable
+      ? path.join(
+          dir,
+          'shared-' + digest([request.candidate, inputs.key, requested, script])
+        )
+      : null;
+  const original = {
+    version: 1,
+    request_id: request.request_id,
+    owner: request.owner
+  };
+  let name = root;
+  if (saved) {
+    let prior = await host.call('status', original);
+    if (
+      prior.candidate !== request.candidate ||
+      (request.turn && prior.state === 'paused' && prior.reason === 'turn_lost')
+    ) {
+      const budget =
+        request.obligation === 'automatic' && !request.turn
+          ? await sharedBudget(host, root, prior)
+          : { attempts: prior.attempts, failed: !!prior.exit };
+      if (
+        request.previous_candidate !== prior.candidate ||
+        prior.child_live ||
+        !['paused', 'finished'].includes(prior.state) ||
+        budget.attempts >= prior.attempt_limit ||
+        (budget.failed && request.approved !== true)
+      ) {
+        return 125;
+      }
+      prior = await host.call('retarget', request);
+    }
+    if (
+      prior.state === 'paused' &&
+      ['owner_gone', 'approval'].includes(prior.reason) &&
+      !prior.child_live
+    ) {
+      prior = await host.call('resume', request);
+    }
+    if (prior.generation !== 1) {
+      name = root + '-' + prior.generation;
+    }
+  }
+  if (request.turn) {
+    name += '-fence-' + request.turn.fence;
+  }
+  const record = {
+    request,
+    identity,
+    command,
+    inputs: inputs.tree,
+    environment: inputs.key,
+    check_inputs: suite,
+    output: name + '-' + randomUUID(),
+    pid: process.pid,
+    host: host.path,
+    operation
+  };
+  const fresh = savePrivate(name + '.json', record, true);
+  const receipt = fresh ? record : privateRecord(name + '.json');
+  if (receipt?.identity !== identity) {
+    return 125;
+  }
+  if (shared && fresh) {
+    // Announce the join before the host publishes this consumer's waiting
+    // ticket. An unacknowledged join cannot authorize a cancellation.
+    const current = privateSequence(shared).history.at(-1);
+    if (current) {
+      subscribe(host, current, request);
+    }
+  }
+  const status = await host.call('submit', request).catch(async () => {
+    // Only a lost acknowledgement of our already-bound, identical request
+    // can be recovered. A mismatched submission never launches a command.
+    if (!fresh) {
+      throw new Error('verification submission conflict');
+    }
+    return host.call('status', request);
+  });
+  if (status.state === 'expired' || deadline <= Date.now()) {
+    return 124;
+  }
+  if (shared) {
+    return shareCheck(host, receipt, shared, name, status, {
+      script,
+      kind,
+      command,
+      requested
+    });
+  }
+  if (!fresh && status.state === 'waiting' && !status.child_live) {
+    let live = true;
+    try {
+      process.kill(receipt.pid, 0);
+    } catch (error) {
+      live = /** @type {NodeJS.ErrnoException} */ (error).code !== 'ESRCH';
+    }
+    if (
+      live ||
+      !savePrivate(name + '.resume-' + receipt.pid, { pid: process.pid }, true)
+    ) {
+      return observe(host, receipt);
+    }
+    receipt.pid = process.pid;
+    savePrivate(name + '.json', receipt);
+  }
+  if (status.state !== 'waiting') {
+    return observe(host, receipt);
+  }
+  savePrivate(
+    receipt.output + '.accepted',
+    {
+      ticket: status.ticket,
+      generation: status.generation,
+      attempts: status.attempts,
+      accepted_ms: status.accepted_ms
+    },
+    true
+  );
+  savePrivate(name + '.request', request);
+  const args = [
+    'run',
+    '--workspace',
+    'beads-ui',
+    '--kind',
+    kind,
+    '--scope',
+    request.scope,
+    '--run-id',
+    (process.env.VERIFICATION_RUN_ID || digest(request.request_id)) +
+      '/' +
+      kind,
+    '--request-id',
+    request.request_id,
+    '--requested',
+    String(requested),
+    '--queue-file',
+    name + '.request',
+    '--',
+    process.execPath,
+    script,
+    'managed-child',
+    ...command
+  ];
+  const handoff = suite
+    ? offerVerification(host, request, status, name + '.json')
+    : null;
+  const child = spawn(host.path, args, {
+    cwd: request.worktree,
+    // A terminal interrupt belongs to its consumer. The shared executor
+    // remains awaited and is cancelled only after all subscribers leave.
+    detached: !!supervisor,
+    stdio: 'inherit',
+    env: { ...process.env, VERIFICATION_EXECUTION: name + '.json' }
+  });
+  const consumers = supervisor
+    ? monitorConsumers(host, supervisor.subscribers, request)
+    : null;
+  for (const signal of /** @type {const} */ (['SIGINT', 'SIGHUP', 'SIGTERM'])) {
+    process.once(signal, () => {
+      void host.call('cancel', supervisor?.consumer || request).catch(() => {
+        if (!supervisor) {
+          child.kill(signal);
+        }
+      });
+    });
+  }
+  await new Promise((resolve) => {
+    child.once('error', () => resolve(null));
+    child.once('close', resolve);
+  });
+  if (consumers) {
+    clearInterval(consumers);
+  }
+  let exit = 125;
+  try {
+    const ended = await host.call('status', request);
+    if (
+      suite &&
+      ended.exit === 0 &&
+      commandInputs(command, host.path).key !== inputs.key
+    ) {
+      return 125;
+    }
+    exit = await confirm(host, receipt, ended, false);
+    return exit;
+  } finally {
+    await handoff?.finish(exit);
+  }
+}
