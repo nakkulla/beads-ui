@@ -491,48 +491,122 @@ test.skipIf(!fs.existsSync(PROVIDER))(
   20000
 );
 
-test.skipIf(!fs.existsSync(PROVIDER))(
-  'keeps a shared execution alive when the first consumer cancels',
-  async () => {
-    const { home, repo, env, host, quick } = await isolated();
-    const runner = path.resolve(
-      import.meta.dirname,
-      '../../scripts/run-verification.js'
-    );
-    fs.writeFileSync(
-      path.join(home, 'bin', 'vitest'),
-      '#!/bin/sh\necho run >> "$HOME/started"\nwhile [ ! -f "$HOME/go" ];do sleep 0.1;done\n'
-    );
-    /** @param {number} n */
-    function launch(n) {
-      const request = {
-        ...quick(n),
-        route: 'check',
-        stage: 'pre-handoff',
-        obligation: 'automatic'
-      };
-      const file = path.join(home, 'request-' + n);
-      fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
-      const child = spawn(process.execPath, [runner, 'test', 'vitest', 'run'], {
-        cwd: repo,
-        env: { ...env, VERIFICATION_QUEUE_FILE: file }
-      });
-      return { request, child };
-    }
-    const first = launch(1);
-    onTestFinished(() => fs.writeFileSync(path.join(home, 'go'), ''));
+/**
+ * Return both real status snapshots in a fixed order. The supervisor
+ * reconciles the exit before the remaining consumer gets its snapshot.
+ *
+ * @param {string} program
+ */
+function orderExitReaders(program) {
+  fs.unlinkSync(program);
+  fs.writeFileSync(
+    program,
+    `#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+provider = ${JSON.stringify(PROVIDER)}
+if sys.argv[1:3] != ['queue', 'status']:
+    os.execv(provider, [provider, *sys.argv[1:]])
+sys.path.insert(0, ${JSON.stringify(PROVIDER_RUNTIME)})
+from shell.lib.verification_resources import queue
+request = json.load(sys.stdin)
+home = pathlib.Path.home()
+def status():
+    return queue.exchange('status', request)
+def wait(ready):
+    until = time.monotonic() + 5
+    while not ready():
+        if time.monotonic() >= until:
+            raise TimeoutError('exit reader did not advance')
+        time.sleep(.02)
+result = status()
+if request.get('obligation') == 'shared-execution':
+    supervisor = os.getppid() == request['owner_pid']
+    if not supervisor and result['state'] == 'running':
+        (home / 'observing').touch()
+    if result.get('reason') == 'child_live':
+        (home / 'reap').touch()
+        wait(lambda: not status()['child_live'])
+        result = status()
+        if supervisor:
+            wait((home / 'snapshot').exists)
+        else:
+            (home / 'snapshot').touch()
+            wait(lambda: status()['state'] == 'finished')
+print(json.dumps(result))
+`,
+    { mode: 0o700 }
+  );
+}
+
+/** @param {boolean} concurrent */
+async function startSharedCheck(concurrent) {
+  const { home, repo, env, host, quick } = await isolated();
+  const runner = path.resolve(
+    import.meta.dirname,
+    '../../scripts/run-verification.js'
+  );
+  if (concurrent) {
+    orderExitReaders(host.path);
+  }
+  fs.writeFileSync(
+    path.join(home, 'bin', 'vitest'),
+    `#!/bin/sh
+trap 'touch "$HOME/stopped"; exit 1' TERM
+echo run >> "$HOME/started"
+while [ -d "$HOME" ] && [ ! -f "$HOME/go" ]; do sleep 0.1; done
+` +
+      // Leave a descendant in the group until the provider records leader exit.
+      (concurrent
+        ? '(while [ -d "$HOME" ] && [ ! -f "$HOME/reap" ]; do sleep 0.1; done) >/dev/null 2>&1 3>&- &\n'
+        : '')
+  );
+  /** @param {number} n */
+  function launch(n) {
+    const request = {
+      ...quick(n),
+      route: 'check',
+      stage: 'pre-handoff',
+      obligation: 'automatic'
+    };
+    const file = path.join(home, 'request-' + n);
+    fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+    const child = spawn(process.execPath, [runner, 'test', 'vitest', 'run'], {
+      cwd: repo,
+      env: { ...env, VERIFICATION_QUEUE_FILE: file }
+    });
+    return { request, child };
+  }
+  const first = launch(1);
+  onTestFinished(() => {
+    fs.writeFileSync(path.join(home, 'go'), '');
+    fs.writeFileSync(path.join(home, 'reap'), '');
+  });
+  await vi.waitFor(
+    () => expect(fs.existsSync(path.join(home, 'started'))).toBe(true),
+    { timeout: 10000 }
+  );
+  const second = launch(2);
+  if (concurrent) {
     await vi.waitFor(
-      () => expect(fs.existsSync(path.join(home, 'started'))).toBe(true),
+      () => expect(fs.existsSync(path.join(home, 'observing'))).toBe(true),
       { timeout: 10000 }
     );
-    const second = launch(2);
-    await vi.waitFor(
-      async () =>
-        expect(await host.call('status', second.request)).toMatchObject({
-          state: 'waiting'
-        }),
-      { timeout: 10000, interval: 250 }
-    );
+  }
+  await vi.waitFor(
+    async () =>
+      expect(await host.call('status', second.request)).toMatchObject({
+        state: 'waiting'
+      }),
+    { timeout: 10000, interval: 250 }
+  );
+  return { home, host, first, second };
+}
+
+test.skipIf(!fs.existsSync(PROVIDER)).each(['normal', 'concurrent reconcile'])(
+  'keeps a shared execution alive when the first consumer cancels (%s)',
+  async (mode) => {
+    const concurrent = mode === 'concurrent reconcile';
+    const { home, host, first, second } = await startSharedCheck(concurrent);
 
     await host.call('cancel', first.request);
     fs.writeFileSync(path.join(home, 'go'), '');
@@ -542,6 +616,30 @@ test.skipIf(!fs.existsSync(PROVIDER))(
       { timeout: 10000 }
     );
 
+    expect(fs.readFileSync(path.join(home, 'started'), 'utf8')).toBe('run\n');
+    if (concurrent) {
+      expect(fs.existsSync(path.join(home, 'snapshot'))).toBe(true);
+    }
+  },
+  35000
+);
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'stops a shared execution when both consumers cancel',
+  async () => {
+    const { home, host, first, second } = await startSharedCheck(false);
+
+    await host.call('cancel', first.request);
+    await host.call('cancel', second.request);
+
+    await vi.waitFor(
+      () =>
+        expect([first.child.exitCode, second.child.exitCode]).toEqual([
+          125, 125
+        ]),
+      { timeout: 10000 }
+    );
+    expect(fs.existsSync(path.join(home, 'stopped'))).toBe(true);
     expect(fs.readFileSync(path.join(home, 'started'), 'utf8')).toBe('run\n');
   },
   35000

@@ -345,6 +345,25 @@ export async function executeLeased(file, command, workers) {
 
 /**
  * @param {VerificationQueue} host
+ * @param {any} request
+ * @param {any} status
+ */
+async function reconcileExit(host, request, status) {
+  if (
+    status.state === 'unknown' &&
+    status.reason === 'child_live' &&
+    status.child_live === false
+  ) {
+    // A sibling can settle the same exit between status and reconcile.
+    return host
+      .call('reconcile', request)
+      .catch(() => host.call('status', request));
+  }
+  return status;
+}
+
+/**
+ * @param {VerificationQueue} host
  * @param {any} receipt
  * @param {any} status
  * @param {boolean} replay
@@ -352,9 +371,7 @@ export async function executeLeased(file, command, workers) {
 async function confirm(host, receipt, status, replay) {
   const { request, output } = receipt;
   const admission = privateRecord(output + '.accepted');
-  if (status.state === 'unknown' && !status.child_live) {
-    status = await host.call('reconcile', request);
-  }
+  status = await reconcileExit(host, request, status);
   if (status.state === 'expired') {
     return 124;
   }
@@ -478,15 +495,7 @@ async function reusableSource(host, execution) {
       status = await host.call('status', execution);
     }
   }
-  if (
-    status.state === 'unknown' &&
-    status.reason === 'child_live' &&
-    !status.child_live
-  ) {
-    status = await host
-      .call('reconcile', execution)
-      .catch(() => host.call('status', execution));
-  }
+  status = await reconcileExit(host, execution, status);
   if (
     !status.cancelled &&
     ['waiting', 'ready', 'running'].includes(status.state)
