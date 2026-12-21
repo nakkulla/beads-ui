@@ -429,6 +429,137 @@ test.skipIf(!PRIORITY)(
   30000
 );
 
+test.skipIf(!PRIORITY)(
+  'accepts a newly approved automatic head without reopening the previous grant',
+  async () => {
+    const { createLandingTurns } = await import('./verification-turns.js');
+    const { repo, git, host, candidate, tip } = await isolated();
+    const grant = {
+      ...candidate(5),
+      authority_key: 'auto-1',
+      refresh: async () => tip()
+    };
+    const first = await createLandingTurns(repo, host).acquire(grant);
+    await first.release();
+    const renewed = createLandingTurns(repo, host);
+    await expect(
+      renewed.acquire({ ...grant, authority_key: 'auto-2' })
+    ).rejects.toMatchObject({ code: 'landing_authority_changed' });
+    git('commit', '-qm', 'reviewed repair', '--allow-empty');
+    const updated = { ...grant, head_sha: git('rev-parse', 'HEAD') };
+    await expect(renewed.acquire(updated)).rejects.toMatchObject({
+      code: 'landing_authority_changed'
+    });
+    await expect(
+      renewed.acquire({
+        ...updated,
+        authority_key: 'auto-2',
+        approved_head_sha: grant.head_sha
+      })
+    ).rejects.toMatchObject({ code: 'landing_authority_changed' });
+
+    const next = await renewed.acquire({
+      ...updated,
+      authority_key: 'auto-2',
+      approved_head_sha: updated.head_sha
+    });
+
+    expect(next.token.request_id).not.toBe(first.token.request_id);
+    expect(await host.call('status', first.token)).toMatchObject({
+      state: 'paused',
+      attempts: 0
+    });
+    expect(await host.call('status', next.token)).toMatchObject({
+      state: 'held',
+      attempts: 0,
+      priority: 'pr'
+    });
+    await next.release();
+  },
+  30000
+);
+
+test.skipIf(!PRIORITY).each(['retarget', 'resume'])(
+  'reconciles a lost check %s acknowledgement using its original ticket',
+  async (lost) => {
+    const {
+      createLandingTurns,
+      operationTurn,
+      operationContext,
+      LandingIssue
+    } = await import('./verification-turns.js');
+    const { repo, host, candidate, tip, git } = await isolated('dotfiles');
+    const target = {
+      ...candidate(6),
+      authority_key: 'auto-1',
+      refresh: async () => tip()
+    };
+    const clock = { now: Date.now, sleep: async () => {} };
+    const first = await createLandingTurns(repo, host, clock).acquire(target);
+    const tree = git('write-tree');
+    const operation = {
+      repo_id: repo,
+      deploy_worktree: repo,
+      target_tree: tree,
+      target_sha: target.head_sha,
+      effective_base_sha: target.base_sha,
+      target_base: 'main',
+      attempt_id: 'attempt',
+      subjects: [{ bead_id: target.bead_id, merged_sha: target.head_sha }]
+    };
+    const id = 'verify-6';
+    operationTurn(id, { token: first.token, checkout: repo, tree }, host);
+    await operationContext(id, operation, host);
+    const descriptor = {
+      ...first.token,
+      request_id: id,
+      route: 'check',
+      stage: 'required',
+      turn: first.token,
+      attempt_id: 'attempt'
+    };
+    const original = await host.call('submit', descriptor);
+    await first.recover(new LandingIssue('landing_read_failed'));
+    expect(await host.call('status', descriptor)).toMatchObject({
+      state: 'paused',
+      reason: 'turn_lost'
+    });
+    const call = host.call;
+    /** @type {string[]} */
+    const changes = [];
+    host.call = async (action, data) => {
+      const row = await call(action, data);
+      if (data.request_id === id && ['resume', 'retarget'].includes(action)) {
+        changes.push(action);
+        if (action === lost) {
+          throw new Error('response lost');
+        }
+      }
+      return row;
+    };
+    const restored = await createLandingTurns(repo, host, clock).acquire(
+      target
+    );
+    operationTurn(
+      'next',
+      { token: restored.token, checkout: repo, tree },
+      host
+    );
+
+    await operationContext('next', operation, host);
+
+    expect(changes).toEqual(['retarget', 'resume']);
+    expect(await host.call('status', descriptor)).toMatchObject({
+      ticket: original.ticket,
+      state: 'waiting',
+      attempts: 0,
+      priority: 'pr'
+    });
+    await restored.release();
+  },
+  30000
+);
+
 test.skipIf(!PRIORITY).each(['dotfiles', 'beads-ui'])(
   'binds the priority adapter to a live %s checkout and rejects a replaced fence',
   async (workspace) => {

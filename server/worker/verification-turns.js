@@ -4,13 +4,15 @@
  * @import {VerificationQueue} from './verification-queue.js'
  * @typedef {ReturnType<typeof createLandingTurns>} LandingTurns
  * @typedef {Awaited<ReturnType<LandingTurns['acquire']>>} LandingTurn
- * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,manual_key?:string|null,active:()=>boolean,authority_key?:string,refresh?:(recovering?:boolean)=>Promise<string>,deadline_ms?:number}} Target
+ * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,manual_key?:string|null,active:()=>boolean,authority_key?:string,approved_head_sha?:string|null,refresh?:(recovering?:boolean)=>Promise<string>,deadline_ms?:number}} Target
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { VERIFY_CANDIDATE_MOVED } from '../../app/utils/github-wait.js';
+import { isMetadataWaitVerdict } from './completion-wait-reason.js';
 import { publishCheck } from './verification-display.js';
 import {
   createVerificationQueue,
@@ -45,6 +47,46 @@ export class LandingIssue extends Error {
 }
 
 /**
+ * A lost host reply must not spend another transition. The host confirms
+ * the linked turn at resume, including same-candidate fence replacements.
+ *
+ * @param {VerificationQueue} host
+ * @param {'retarget'|'resume'} action
+ * @param {any} request
+ * @param {any} previous
+ */
+export async function transitionPrCheck(host, action, request, previous) {
+  const next = await host.call(action, request).catch(() =>
+    host.call('status', {
+      version: 1,
+      owner: request.owner,
+      request_id: request.request_id
+    })
+  );
+  const changed =
+    action === 'retarget' && previous.candidate !== request.candidate;
+  if (
+    next.ticket !== previous.ticket ||
+    next.generation !== previous.generation + Number(changed) ||
+    next.attempts !== previous.attempts ||
+    next.attempt_limit !== previous.attempt_limit ||
+    next.candidate !== request.candidate ||
+    next.base_sha !== request.base_sha ||
+    next.child_live ||
+    next.cancelled ||
+    !(
+      next.state === 'waiting' ||
+      (action === 'retarget' &&
+        next.state === 'paused' &&
+        next.reason === 'approval')
+    )
+  ) {
+    throw new LandingIssue('landing_check_unconfirmed');
+  }
+  return next;
+}
+
+/**
  * The script id changes with the squash tree. The host check belongs to
  * the first submission, even if the server died before receiving its exit.
  * Keep using that key on unknown responses, so a duplicate cannot run.
@@ -72,7 +114,10 @@ async function recoverChecks(host, token, reference, now) {
       continue;
     }
     const identity = { version: 1, request_id, owner: token.owner };
-    const row = await host.call('status', identity).catch(() => null);
+    const row = await host
+      .call('status', identity)
+      .catch(() => host.call('status', identity))
+      .catch(() => null);
     if (!row && dotfiles && !known) {
       // The pinned script selects its own optional tiers. The same original
       // key still goes to it, including when status cannot confirm a tier.
@@ -95,6 +140,14 @@ async function recoverChecks(host, token, reference, now) {
     }
     if (row.state === 'expired' || now >= (reference.deadline_ms ?? Infinity)) {
       throw new LandingIssue('landing_deadline_expired');
+    }
+    const linked =
+      dotfiles &&
+      row.candidate === token.candidate &&
+      row.base_sha === token.base_sha &&
+      row.priority === 'pr';
+    if (linked && row.state === 'waiting') {
+      continue;
     }
     if (
       !['paused', 'finished'].includes(row.state) ||
@@ -136,8 +189,13 @@ async function recoverChecks(host, token, reference, now) {
         attempt_limit: row.attempt_limit,
         previous_candidate: row.candidate
       };
-      await host.call('retarget', request);
-      await host.call('resume', request);
+      const paused =
+        linked && row.reason === 'approval'
+          ? row
+          : await transitionPrCheck(host, 'retarget', request, row);
+      if (paused.state === 'paused') {
+        await transitionPrCheck(host, 'resume', request, paused);
+      }
     }
   }
 }
@@ -352,17 +410,23 @@ export function createLandingTurns(
     const new_click =
       request.manual_key &&
       !history.some((row) => row.manual_key === request.manual_key);
+    const approved_head =
+      new_head &&
+      target.authority_key &&
+      target.approved_head_sha === head_sha &&
+      prior.authority_key !== target.authority_key;
     if (
-      ((status.state === 'paused' && status.reason === 'not_landed') ||
+      ((status.state === 'paused' &&
+        status.reason === 'not_landed' &&
+        (new_click || approved_head || (!prior.authority_key && new_head))) ||
         (['paused', 'cancelled', 'expired'].includes(status.state) &&
           prior.authority_key &&
           !status.attempts &&
-          new_click &&
+          (new_click || approved_head) &&
           prior.authority_key !== target.authority_key)) &&
       status.child_live === false &&
       status.candidate === prior.candidate &&
       (!status.attempts || status.write_sha === prior.head_sha) &&
-      (new_head || new_click) &&
       active()
     ) {
       if (!savePrivate(next, request, true)) {
@@ -850,6 +914,8 @@ export function createLandingTurns(
           );
         }
         if (
+          isMetadataWaitVerdict(failure) ||
+          failure === VERIFY_CANDIDATE_MOVED ||
           [
             'landing_owner_changed',
             'landing_check_unconfirmed',

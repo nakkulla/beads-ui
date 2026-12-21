@@ -3688,7 +3688,14 @@ export function createRepoOperationCoordinator(deps) {
           error instanceof LandingIssue
             ? error.code
             : 'landing_turn_unconfirmed';
-        await settleFailure(workspace, operation, operation_id, { code });
+        if (input.retry) {
+          await settleConsumedRetry(workspace, {
+            operation_id,
+            blocked_reason: code
+          });
+        } else {
+          await settleFailure(workspace, operation, operation_id, { code });
+        }
         return { ok: false, code, operation_id };
       }
     }

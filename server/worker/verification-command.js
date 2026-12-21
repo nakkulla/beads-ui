@@ -26,7 +26,10 @@ import {
   privateSequence,
   savePrivate
 } from './verification-queue.js';
-import { currentOperationTurn } from './verification-turns.js';
+import {
+  currentOperationTurn,
+  transitionPrCheck
+} from './verification-turns.js';
 
 /** @param {()=>void} stop */
 export function watchModules(stop) {
@@ -1098,14 +1101,18 @@ export async function managedCommand({
       ) {
         return 125;
       }
-      prior = await host.call('retarget', request);
+      prior = operation
+        ? await transitionPrCheck(host, 'retarget', request, prior)
+        : await host.call('retarget', request);
     }
     if (
       prior.state === 'paused' &&
       ['owner_gone', 'approval'].includes(prior.reason) &&
       !prior.child_live
     ) {
-      prior = await host.call('resume', request);
+      prior = operation
+        ? await transitionPrCheck(host, 'resume', request, prior)
+        : await host.call('resume', request);
     }
     if (prior.generation !== 1) {
       name = root + '-' + prior.generation;

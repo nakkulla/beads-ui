@@ -229,6 +229,7 @@ function seedStore(options = {}) {
  *   resolveVerify?: (pin?: { sha?: string|null, force?: boolean }) => Promise<any>,
  *   repoOperations?: any,
  *   landingTurns?: import('./verification-turns.js').LandingTurns,
+ *   resolveShared?: typeof import('./shared-spec.js').resolveSharedSpec,
  *   resolveRepoOps?: (input: any) => Promise<any>,
  *   locks?: { acquire: (key: string) => Promise<() => void> },
  *   noNotify?: boolean,
@@ -610,6 +611,7 @@ function makeActions(options = {}) {
 
   const actions = createPrActions({
     landingTurns: options.landingTurns,
+    resolveShared: options.resolveShared,
     workspace: WS,
     // Distinct from `workspace` only where a test needs to prove which of the two
     // a path is keyed on (attach.js resolves `options.repo || workspace_root`, so
@@ -783,7 +785,7 @@ const ON_BASE = {
 };
 
 describe('managed PR completion after a competing landing', () => {
-  /** @param {{moves?:number,write_move?:boolean,unreadable?:number,reset?:boolean,fail_deploy?:boolean,failed_read?:boolean,unready?:boolean,deadline?:number,stop?:string}} [options] */
+  /** @param {{moves?:number,write_move?:boolean,unreadable?:number,reset?:boolean,fail_deploy?:boolean,failed_read?:boolean,unready?:boolean,deadline?:number,stop?:string,on_wait?:string,unknown?:'grant'|'write',failed_check?:boolean}} [options] */
   function landing(options = {}) {
     const repo = path.join(tmp_state, 'beads-ui');
     fs.mkdirSync(repo);
@@ -819,6 +821,9 @@ describe('managed PR completion after a competing landing', () => {
     const original = advance();
     let tip = advance();
     const pr = prOf({ head_sha: '9'.repeat(40) });
+    /** @type {Record<string,unknown>} */
+    const metadata = {};
+    const details = [pr];
     const host = createVerificationQueue(tmp_state);
     let now = 1000;
     /** @type {number[]} */
@@ -892,6 +897,9 @@ describe('managed PR completion after a competing landing', () => {
         if (moves-- > 0) {
           tip = options.reset ? original : advance();
           git('update-ref', 'refs/heads/main', tip);
+          if (options.unknown === 'grant') {
+            pr.mergeable = 'UNKNOWN';
+          }
         }
       }
       if (action === 'begin-write') {
@@ -927,6 +935,18 @@ describe('managed PR completion after a competing landing', () => {
         expect(row.state).toBe('paused');
         waits.push(ms);
         now += ms;
+        pr.mergeable =
+          options.on_wait === 'conflict' ? 'CONFLICTING' : 'MERGEABLE';
+        pr.merge_state_status = 'CLEAN';
+        details[0] = pr;
+        if (options.on_wait === 'review') {
+          metadata.route = 'spec_backed';
+          metadata.spec_review = 'self@' + '3'.repeat(40);
+          metadata.impl_review = 'self@' + '4'.repeat(40);
+        }
+        if (options.on_wait === 'shared') {
+          metadata.shared_spec = 'changed';
+        }
       }
     };
     const open = () =>
@@ -934,7 +954,12 @@ describe('managed PR completion after a competing landing', () => {
         ...ON_BASE,
         repo,
         store,
-        details: [pr],
+        details,
+        gitResult: (args) =>
+          args[0] === 'merge-base' && args[2] === '4'.repeat(40) ? 1 : null,
+        bdMetadata: metadata,
+        bdSpecId: 'docs/spec.md',
+        resolveShared: async () => /** @type {any} */ ({ ready: false }),
         afterMerge: {
           state: 'ok',
           data: { ...pr, state: 'MERGED', merged_sha: 'c'.repeat(40) }
@@ -954,6 +979,9 @@ describe('managed PR completion after a competing landing', () => {
             if (write_move && checked.length) {
               tip = advance();
               write_move = false;
+              if (options.unknown === 'write') {
+                details[0] = { ...pr, merge_state_status: 'UNKNOWN' };
+              }
             }
             return {
               ok: true,
@@ -1010,13 +1038,18 @@ describe('managed PR completion after a competing landing', () => {
               interrupt('before-check');
               checked.push(input.base_sha);
               verified.add(input.base_sha);
+              if (options.failed_check) {
+                row.state = 'paused';
+                row.reason = 'check_failed';
+              }
               interrupt('after-check');
             }
             return { ok: true, operation_id: input.base_sha };
           },
           waitForTerminal: async (/** @type {string} */ operation_id) => ({
-            state: 'succeeded',
-            ok: true,
+            state: options.failed_check ? 'failed' : 'succeeded',
+            ok: !options.failed_check,
+            reason: options.failed_check ? 'verify_failed' : null,
             operation_id,
             effective_base_sha: operation_id,
             head_sha: pr.head_sha,
@@ -1054,6 +1087,61 @@ describe('managed PR completion after a competing landing', () => {
       }
     };
   }
+
+  test.each([
+    ['conflict', 'verify_candidate_moved'],
+    ['review', 'review_receipt_stale'],
+    ['shared', 'shared_spec_changed']
+  ])(
+    'returns the pinned PR to the merge queue when refresh finds %s',
+    async (on_wait, reason) => {
+      const h = landing({ moves: 1, on_wait });
+
+      const result = await h.open().actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        action: 'refused',
+        reason,
+        head_sha: '9'.repeat(40),
+        head_ref: BEAD,
+        base_ref: 'main'
+      });
+      expect(h.checked).toEqual([]);
+      expect(h.row.attempts).toBe(0);
+    }
+  );
+
+  test.each(/** @type {const} */ (['grant', 'write']))(
+    'refreshes a moved base while mergeability is unknown at %s',
+    async (unknown) => {
+      const h = landing({
+        unknown,
+        moves: unknown === 'grant' ? 1 : 0,
+        write_move: unknown === 'write'
+      });
+
+      const result = await h.open().actions.merge(BEAD);
+
+      expect(result).toMatchObject({ action: 'merged', ok: true });
+      expect(h.waits).toEqual([2000]);
+      expect(h.checked.at(-1)).toBe(h.tip());
+      expect(h.row.attempts).toBe(1);
+    }
+  );
+
+  test('keeps a failed verification blocked after the PR turn pauses', async () => {
+    const h = landing({ failed_check: true });
+
+    const result = await h.open().actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      action: 'verify_blocked',
+      reason: 'verify_failed',
+      head_sha: '9'.repeat(40)
+    });
+    expect(h.checked).toHaveLength(1);
+    expect(h.row.attempts).toBe(0);
+  });
 
   test.each([
     'yield',

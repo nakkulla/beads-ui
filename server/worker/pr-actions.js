@@ -1688,7 +1688,10 @@ export function createPrActions(deps) {
         verify_receipt_state: { declaration_state: 'absent', receipt: null }
       }
     );
-    if (turn && preliminary.enabled) {
+    if (
+      turn &&
+      (preliminary.enabled || preliminary.reason === 'mergeability_unknown')
+    ) {
       await turn.validate?.(pr, base_sha, target.base);
     }
     const verify_deferred = !!(
@@ -1965,7 +1968,10 @@ export function createPrActions(deps) {
           return cancelled('verify_base_changed');
         }
       }
-      if (turn && preliminary.enabled) {
+      if (
+        turn &&
+        (preliminary.enabled || preliminary.reason === 'mergeability_unknown')
+      ) {
         await turn.validate?.(pr, pinned.base_oid, pinned.base);
       }
       const verify_deferred = !!(
@@ -5015,6 +5021,8 @@ export function createPrActions(deps) {
     let turn = null;
     /** @type {string|null} */
     let landing_key = null;
+    /** @type {Pick<MergeClickResult,'head_sha'|'head_ref'|'base_ref'>} */
+    let landing_refs = {};
     try {
       const q = deps.store.snapshot(workspace);
       const authority = q.merge_queue?.find(
@@ -5243,6 +5251,11 @@ export function createPrActions(deps) {
           reverify_authority_id: reverify?.id
         });
       if (first.verify_deferred) {
+        landing_refs = {
+          head_sha: first.pr.head_sha,
+          head_ref: first.pr.head_ref,
+          base_ref: first.pr.base_ref
+        };
         if (!turns || !(await turns.enabled(first.pr.url))) {
           return refuse('landing_turn_unconfirmed');
         }
@@ -5295,20 +5308,38 @@ export function createPrActions(deps) {
           if ('error' in renewed) {
             throw new LandingIssue(gateFailure(renewed).reason);
           }
+          const same_candidate =
+            renewed.pr.state === 'OPEN' &&
+            renewed.pr.url === input.pr_url &&
+            renewed.pr.number === pinned.number &&
+            renewed.pr.head_sha === input.head_sha &&
+            renewed.pr.base_ref === input.branch &&
+            renewed.target_base === input.branch &&
+            (renewed.target?.path || repo) === input.repo &&
+            (renewed.target?.remote || 'origin') === input.origin &&
+            active();
+          if (same_candidate && isConflicting(renewed.pr)) {
+            throw new LandingIssue(VERIFY_CANDIDATE_MOVED);
+          }
+          if (
+            same_candidate &&
+            renewed.verdict.reason === 'mergeability_unknown'
+          ) {
+            if (
+              !recovering &&
+              turn?.token &&
+              turn.token.base_sha !== renewed.base_sha
+            ) {
+              throw new LandingIssue('landing_base_moved', renewed.base_sha);
+            }
+            throw new LandingIssue('landing_read_failed');
+          }
           if (
             !renewed.verdict.enabled ||
             !renewed.verify_deferred ||
             renewed.authority_unreadable ||
             (recovering && renewed.receipt_state?.state === 'waived') ||
-            renewed.pr.state !== 'OPEN' ||
-            renewed.pr.url !== input.pr_url ||
-            renewed.pr.number !== pinned.number ||
-            renewed.pr.head_sha !== input.head_sha ||
-            renewed.pr.base_ref !== input.branch ||
-            renewed.target_base !== input.branch ||
-            (renewed.target?.path || repo) !== input.repo ||
-            (renewed.target?.remote || 'origin') !== input.origin ||
-            !active()
+            !same_candidate
           ) {
             throw new LandingIssue(
               renewed.verdict.reason || 'landing_authority_changed'
@@ -5330,6 +5361,11 @@ export function createPrActions(deps) {
           branch: first.target_base,
           pr_url: first.pr.url,
           authority_key,
+          approved_head_sha:
+            queued?.authority &&
+            queued.authority.target_base === first.target_base
+              ? queued.authority.requested_head_sha
+              : null,
           refresh,
           active
         };
@@ -5353,7 +5389,12 @@ export function createPrActions(deps) {
           try {
             first = await gate(turn);
             if ('error' in first) {
-              return { ok: false, action: 'refused', ...gateFailure(first) };
+              return {
+                ok: false,
+                action: 'refused',
+                ...landing_refs,
+                ...gateFailure(first)
+              };
             }
             if (!active()) {
               return refuse('landing_authority_changed');
@@ -5366,14 +5407,17 @@ export function createPrActions(deps) {
               first.pr.base_ref !== input.branch ||
               isConflicting(first.pr)
             ) {
-              return refuse(VERIFY_CANDIDATE_MOVED);
+              return { ...refuse(VERIFY_CANDIDATE_MOVED), ...landing_refs };
             }
             if (!first.verdict.enabled) {
+              if (first.verdict.reason === 'mergeability_unknown') {
+                throw new LandingIssue('landing_read_failed');
+              }
               return {
                 ok: false,
                 action: first.verify_attempted ? 'verify_blocked' : 'refused',
                 reason: first.verdict.reason || 'gate_blocked',
-                head_sha: first.pr.head_sha
+                ...landing_refs
               };
             }
             return await finish();
@@ -5395,10 +5439,11 @@ export function createPrActions(deps) {
         return {
           ok: false,
           action: 'merge_unconfirmed',
-          reason: 'merge_pending'
+          reason: 'merge_pending',
+          ...landing_refs
         };
       }
-      return refuse(error.code);
+      return { ...refuse(error.code), ...landing_refs };
     } finally {
       await turn?.release().catch(() => log('PR landing release unconfirmed'));
       if (landing_key) {
@@ -5492,14 +5537,19 @@ export function createPrActions(deps) {
         pr.head_sha !== head_sha ||
         pr.base_ref !== base_ref ||
         pr.state !== 'OPEN' ||
-        pr.mergeable !== 'MERGEABLE' ||
-        pr.merge_state_status !== 'CLEAN' ||
+        isConflicting(pr) ||
         (fresh_base.base && fresh_base.base !== base_ref)
       ) {
         return { ...refuse(VERIFY_CANDIDATE_MOVED), head_sha };
       }
       if (fresh_base.base_oid !== verification.base_sha) {
         throw new LandingIssue('landing_base_moved', fresh_base.base_oid);
+      }
+      if (pr.mergeable === 'UNKNOWN' || pr.merge_state_status === 'UNKNOWN') {
+        throw new LandingIssue('landing_read_failed');
+      }
+      if (pr.mergeable !== 'MERGEABLE' || pr.merge_state_status !== 'CLEAN') {
+        return { ...refuse(VERIFY_CANDIDATE_MOVED), head_sha };
       }
     }
     if (
