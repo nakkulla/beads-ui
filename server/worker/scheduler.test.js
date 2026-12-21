@@ -7301,6 +7301,38 @@ describe('same-session conversation return (UI-nuwy)', () => {
       }
     );
 
+    test.each([
+      ['no-delta: 설치본 검증 통과', true],
+      ['no-delta:', false],
+      ['no-delta: 검증\n통과', false],
+      ['no-delta:검증', false],
+      ['refuted: 오류 아님', false],
+      ['취소', false],
+      ['duplicate of UI-other', false]
+    ])(
+      '일반 선행의 no-delta 형식을 확인하고 명시 조건과 함께 한 번만 인계한다 · %s',
+      async (close_reason, resume) => {
+        const env = await prepare('user', '배포 확인');
+        await env.reconcile();
+        const extra = 'UI-extra';
+        env.root.dependencies.push({ id: extra, dependency_type: 'blocks' });
+        env.config[extra] = { close_reason };
+        env.bd.statuses[extra] = 'closed';
+
+        await env.complete();
+        await env.scheduler.tick(WS);
+
+        expect(env.runner.spawnOrder).toEqual(resume ? [id, id] : [id]);
+        if (resume) {
+          const prompt = env.runner.spawnedBead(id).prompt;
+          expect(prompt).toContain(close_reason);
+          expect(prompt).toContain('배포 확인');
+        } else {
+          expect(env.store.snapshot(WS).admission[id]?.reason).toContain(extra);
+        }
+      }
+    );
+
     test('완료 조건을 다시 확인한다 · 본문에 폐기가 들어간 정상 종료를 인정한다', async () => {
       const env = await prepare();
       await env.reconcile();

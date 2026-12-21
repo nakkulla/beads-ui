@@ -5,7 +5,7 @@ import {
   prefixOfBeadId,
   queryForeignBlockerStatus
 } from './foreign-blocker-status.js';
-import { NO_CHANGE_CLOSE_REASON_RE } from './quickfix-landing.js';
+import { noChangeCloseKind } from './quickfix-landing.js';
 import { canonicalJson, validPrerequisite } from './result-record.js';
 import { queueFilePath } from './state-paths.js';
 
@@ -503,6 +503,8 @@ export async function verifyPrerequisites(
       return { ok: false, reason: '선행 인계 기록 미확인' };
     }
     const required = new Set(blockers.map((blocker) => blocker.id));
+    /** @type {Set<string>} */
+    const conditioned = new Set();
     for (const [id, type] of [...edges, ...confirmed]) {
       if (type === 'blocks') {
         required.add(id);
@@ -511,6 +513,7 @@ export async function verifyPrerequisites(
     for (const request of requests) {
       for (const item of request.prerequisite.items) {
         required.add(item.id);
+        conditioned.add(item.id);
       }
     }
     if (!required.size) {
@@ -531,7 +534,10 @@ export async function verifyPrerequisites(
       const reason = facts.close_reason?.trim() ?? '';
       if (
         facts.status !== 'closed' ||
-        NO_CHANGE_CLOSE_REASON_RE.test(reason) ||
+        reason.startsWith('refuted:') ||
+        (/^no-delta\b/iu.test(reason) &&
+          (conditioned.has(id) ||
+            noChangeCloseKind(facts.close_reason) !== 'no_delta')) ||
         reason.startsWith('duplicate of ') ||
         /^(?:취소|폐기|철회|cancel(?:l)?ed|wontfix|abandoned)(?:$|[\s:])/iu.test(
           reason
