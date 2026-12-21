@@ -45,6 +45,18 @@ export interface IssueResource extends ResourceUsage {
   valid: boolean;
   history: { at_ms: number; cpu: number | null }[];
   verification?: VerificationResource;
+  queue_check?: QueueCheck;
+}
+
+export interface QueueCheck {
+  kind: VerificationResource['kind'];
+  phase: 'turn' | 'waiting' | 'running' | 'return' | 'push' | 'checking';
+  since_ms: number;
+  at_ms: number;
+  ahead?: number | null;
+  granted?: number | null;
+  reused?: boolean;
+  base_changed?: boolean;
 }
 
 export interface MachineResources {

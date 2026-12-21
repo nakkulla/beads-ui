@@ -467,6 +467,12 @@ import {
   reachesSwitchThreshold
 } from './usage-switch-policy.js';
 import {
+  hasVerificationOffer,
+  inspectHandoffs,
+  resumeVerification,
+  verificationSlots
+} from './verification-handoff.js';
+import {
   providerWaitResumeCandidate,
   providerWaitResumeSchedule
 } from './wait-judgment.js';
@@ -2127,6 +2133,7 @@ export function interactiveTurnState(running, attention) {
  *   onIssuesChanged: (workspace: string) => Promise<void>,
  *   rescanWaiting: (workspace: string) => Promise<{ checked: number, returned: number }>,
  *   reconcile: (workspace: string) => Promise<void>,
+ *   pollVerification: (workspace:string) => Promise<void>,
  *   onConditionRecheck: (listener: (workspace: string) => Promise<unknown>) => () => void,
  *   observeQuickfixDeployWaits: (workspace: string) => void,
  *   reconcileInteractiveSessions: (workspace: string) => Promise<void>,
@@ -2566,6 +2573,8 @@ export function createScheduler(deps) {
   const running = new Map();
   /** Beads currently claimed (dispatching or running) — prevents double launch. @type {Set<string>} */
   const claimed = new Set();
+  /** @type {Awaited<ReturnType<typeof inspectHandoffs>>} */
+  let handed_off = [];
   const agy_machine = agy_machine_dispatch.get(deps.store) ?? {
     waiters: new Map(),
     workspaces: new Set()
@@ -17924,6 +17933,7 @@ export function createScheduler(deps) {
 
   /**
    * Save only positive ID evidence for the window captured before the listing.
+   *
    * @param {string} workspace
    * @param {string} key
    * @param {import('./queue-store.js').InteractiveSession|undefined} record
@@ -36500,7 +36510,7 @@ export function createScheduler(deps) {
    * @param {Record<string, any>} q
    * @returns {Set<string>}
    */
-  function occupiedBeadIds(q) {
+  function physicalBeadIds(q) {
     const occupied = new Set(claimed);
     for (const [attempt_id, attempt] of Object.entries(q.attempts || {})) {
       const a = /** @type {any} */ (attempt);
@@ -36523,6 +36533,68 @@ export function createScheduler(deps) {
       }
     }
     return occupied;
+  }
+
+  /** @param {Record<string,any>} q */
+  function occupiedBeadIds(q) {
+    const occupied = physicalBeadIds(q);
+    for (const row of handed_off) {
+      const live = q.attempts?.[row.attempt_id];
+      if (
+        live?.status === 'running' &&
+        live.bead_id === row.bead_id &&
+        !live.control
+      ) {
+        occupied.delete(row.bead_id);
+      }
+    }
+    return occupied;
+  }
+
+  /** @param {string} workspace */
+  async function pollVerification(workspace) {
+    const q = deps.store.snapshot(workspace);
+    if (handed_off.length || hasVerificationOffer(q.attempts)) {
+      await tickPass(workspace);
+    }
+  }
+
+  /** @param {string} workspace */
+  async function reconcileVerifications(workspace) {
+    const snapshot = deps.store.snapshot(workspace);
+    /** @param {string} id */
+    const active = (id) => {
+      const q = deps.store.snapshot(workspace);
+      const attempt = q.attempts[id];
+      return (
+        !!attempt &&
+        attempt.status === 'running' &&
+        !attempt.control &&
+        !attempt.withdrawn &&
+        !attempt.hub_close_intent &&
+        !pausing.has(id) &&
+        !settling.has(id) &&
+        !discardActive(q, { attempt_id: id, bead_id: attempt.bead_id })
+      );
+    };
+    const accepted = await inspectHandoffs(
+      workspace,
+      snapshot.attempts,
+      proveOwnedWorktree,
+      active,
+      log
+    );
+    const q = deps.store.snapshot(workspace);
+    const current = accepted.filter((row) => active(row.attempt_id));
+    const slots = verificationSlots(physicalBeadIds(q), current, slotsOf(q));
+    for (const row of current) {
+      if (slots.resume.includes(row.attempt_id)) {
+        resumeVerification(row.file);
+      }
+    }
+    handed_off = current.filter(
+      (row) => !slots.resume.includes(row.attempt_id)
+    );
   }
 
   /**
@@ -39127,6 +39199,12 @@ export function createScheduler(deps) {
    * @returns {Promise<void>}
    */
   async function runPass(workspace, targets) {
+    if (
+      handed_off.length ||
+      hasVerificationOffer(deps.store.snapshot(workspace).attempts)
+    ) {
+      await reconcileVerifications(workspace);
+    }
     if (targets === null) {
       if (deps.recoverSubmittedPlacements) {
         await deps.recoverSubmittedPlacements(workspace);
@@ -39234,6 +39312,8 @@ export function createScheduler(deps) {
     const occupied = occupiedBeadIds(q);
     const slots = slotsOf(q);
     let free = slots - occupied.size;
+    const backlog =
+      handed_off.filter((row) => row.phase !== 'push').length >= slots;
     const closing_windows = new Set(
       Object.values(q.attempts)
         .filter(
@@ -39381,7 +39461,7 @@ export function createScheduler(deps) {
         stopSerialLane();
         continue;
       }
-      if (free <= 0) {
+      if (free <= 0 || (backlog && !entry.explicit_target)) {
         if (lane_id !== null && waiting_on_untracked_slot) {
           deferDispatch(workspace, entry.bead_id, 'slots_full');
         } else {
@@ -41289,6 +41369,7 @@ export function createScheduler(deps) {
     onIssuesChanged,
     rescanWaiting,
     reconcile,
+    pollVerification,
     onConditionRecheck,
     observeQuickfixDeployWaits,
     reconcileInteractiveSessions,

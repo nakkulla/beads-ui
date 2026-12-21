@@ -1,6 +1,11 @@
 import { render } from 'lit-html';
 import { expect, test } from 'vitest';
-import { createResourceView } from './resource-usage.js';
+import {
+  createResourceView,
+  refreshResourceTime,
+  resourceProgress,
+  resourceUsage
+} from './resource-usage.js';
 
 /** @returns {import('../../../types/worker-resources.js').WorkerResources} */
 function device() {
@@ -66,4 +71,33 @@ test('shows only the measured busy bar when attributed estimates exceed it', () 
   expect(mount.querySelector('.resource-cpu-track')).toBeNull();
   expect(mount.textContent).toContain('기타/미분류 미확인');
   expect(mount.textContent).toContain('추정 합계가 전체 사용량을 초과');
+});
+
+test('shows only observed queue facts and freezes elapsed time after samples stop', () => {
+  const mount = document.createElement('div');
+  /** @type {import('../../../types/worker-resources.js').CardResource} */
+  const resource = {
+    ...device(),
+    valid: false,
+    cpu: null,
+    rss: null,
+    history: [],
+    queue_check: {
+      kind: 'test',
+      phase: 'turn',
+      since_ms: 1000,
+      at_ms: 5000,
+      ahead: 2,
+      base_changed: true
+    }
+  };
+
+  render(resourceProgress(resource), mount);
+  refreshResourceTime(mount, 30000);
+
+  expect(mount.textContent).toMatch(/반영 차례 대기\s*4초/);
+  render(resourceUsage(resource, 'UI-1'), mount);
+  expect(mount.textContent).toMatch(/앞선 요청 2건/);
+  expect(mount.textContent).toContain('기준 변경');
+  expect(mount.textContent).not.toContain('0개 배정');
 });

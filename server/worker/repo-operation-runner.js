@@ -30,7 +30,7 @@ export function createRepoOperationRunner(deps = {}) {
   const kill = deps.kill || ((pid, signal) => process.kill(pid, signal));
 
   /**
-   * @param {{ workspace: string, operation_id: string, attempt_id: string, deploy_request_id?:string, bead_id?:string, retry?:boolean, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string }} input
+   * @param {{ workspace: string, operation_id: string, attempt_id: string, deploy_request_id?:string, bead_id?:string, retry?:boolean, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string, verification_turn?:string }} input
    */
   async function start(input) {
     const log_path = path.join(
@@ -61,6 +61,14 @@ export function createRepoOperationRunner(deps = {}) {
     // Only a consumed, explicitly authorized script retry starts another lease.
     const run_id = input.attempt_id + (input.retry ? '/retry' : '');
     const verification_env = {
+      ...(input.verification_turn
+        ? {
+            VERIFICATION_PR_CONTEXT: input.verification_turn,
+            VERIFICATION_PR_ADAPTER: fileURLToPath(
+              new URL('../../scripts/run-verification.js', import.meta.url)
+            )
+          }
+        : {}),
       VERIFICATION_RUN_ID: run_id,
       VERIFICATION_REQUEST_ID:
         input.operation_id + (input.retry ? '/retry' : ''),

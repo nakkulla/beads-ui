@@ -64,8 +64,12 @@
   증거이고, 직접 만든 워크트리는 `npm run ci:verified`로 `npm ci`한다(다른
   체크아웃의 `node_modules` 차용·심링크 금지 — 소스맵이 경로 독립적이어야 한다).
 - `npm run tsc`, `npm run lint`, `npx prettier --write <변경 파일>`,
-  `npm test -- --reporter=dot`(timeout 300초; fork-pool이 드물게 교착하면 죽이고
-  재실행; `| tail`로 진행을 가리지 않는다).
+  `npm test -- --reporter=dot`을 지킨다. 개발 중에는 관련 검사로 재현하고 제출할
+  후보에서 전체 검사를 한다. 일반 실행의 300초 기한은 유지한다. 관리되는 인계 전
+  전체 검사만 실제 시작 또는 새 파일의 첫 완료 뒤 300초 무진전으로 중단한다.
+  배정 대기는 여기에 넣지 않는다. 명시한 전체 기한과 상위 작업 기한은 대기에도
+  적용한다. 종료 근거와 남은 실행 승인을 확인한다. `| tail`로 진행을 가리지
+  않는다.
 - 직접·야간·Worker의 설치·타입 검사·빌드·Vitest는 위 npm 스크립트와
   `npm run build`, `npm run test:watch`로 실행한다. 단일 파일과 `--maxWorkers`도
   `npm test --` 뒤에 넘긴다. 기기 공통 실행기가 없으면 사유를 남기고 같은 명령을
@@ -74,6 +78,25 @@
   `npm run build`.
 
 ## Worker pitfalls
+
+- 최종 검사 전에 `node scripts/run-verification.js capabilities --json`과
+  `$HOME/bin/verification-resources capabilities --json`을 대조한다. 양쪽의 v1
+  지원이 확인되면 workflow의 `execution-dispatch.md` 중 Shared verification
+  queue를 따른다. 구판 확인 시 기존 명령을 유지한다. 조회 오류나 응답 유실은
+  원래 요청으로 확인하고 우회 실행하지 않는다.
+- 각 단계마다 공통 계약의 비공개 `route=check` 접수 JSON(0600)을 세션 저장소에
+  남겨 `VERIFICATION_QUEUE_FILE="$file" npm test -- --reporter=dot`처럼 해당
+  명령에만 넘긴다. 인계 전 전체 Vitest는 `stage=pre-handoff`, `scope=full`이다.
+  자동 검사만 `obligation=automatic`을 쓴다. 독립 확인·수동·강제·야간·재현은
+  별도 요청으로 실행한다. 결과 확인은 npm 진입점이 맡는다. 기한과 실행 횟수는
+  후보가 바뀌어도 유지한다.
+- Worker는 편집과 다른 명령을 모두 끝낸 뒤 마지막 전체 검사를 전경에서 기다린다.
+  이때만 `handoff=true`로 하고 `attempt_id`와 `owner`는 `BDUI_ATTEMPT_ID`,
+  `bead_id`는 `WORKFLOW_BEAD_ID`를 사용한다. quick_fix는 먼저
+  `land-quick-fix.py`의 `--prepare-turn`으로 차례를 얻어 반환된 `turn`과 같은
+  후보·원격·기준을 검사한다. 반영만 남은 복귀에서는 편집하지 않고 원래 세션이
+  같은 차례로 한 번 반영하고 원격을 확인한다. 수정이 필요하면 차례를 양보하고
+  구현 자리를 다시 받는다.
 
 - zsh: 글롭은 따옴표 — `grep -rn 'x' --include='*.js' server`;
   `app/main.bundle.js`는 grep에서 제외.

@@ -22,6 +22,7 @@ import { commandCpu } from './command-cpu.js';
 import { cpuStart } from './cpu-start.js';
 import { hubAttemptDirectory } from './hub-attempt.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
+import { checksForDisplay } from './verification-display.js';
 import {
   archivePressure,
   pressureWait,
@@ -728,6 +729,9 @@ export function createResourceSampler(options) {
       const sources = options.sources();
       const active =
         cpuStart.waiters.size > 0 ||
+        [...sources.keys()].some(
+          (root) => checksForDisplay(root, start)?.size
+        ) ||
         runs.length > 0 ||
         [...sources.values()].some(
           (source) =>
@@ -896,6 +900,19 @@ export function createResourceSampler(options) {
           ...(verification ? { verification } : {})
         };
         next.set(root, rows);
+      }
+      for (const root of sources.keys()) {
+        for (const [id, queue_check] of checksForDisplay(root, at_ms) || []) {
+          const rows = next.get(root) || Object.create(null);
+          if (!rows[id]) {
+            ids.set(JSON.stringify([root, id]), JSON.stringify([]));
+          }
+          rows[id] = {
+            ...(rows[id] || { ...emptyUsage(), valid: false, history: [] }),
+            queue_check
+          };
+          next.set(root, rows);
+        }
       }
       previous = { at_ms, records };
       by_root = next;

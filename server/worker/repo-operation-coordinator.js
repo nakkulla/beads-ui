@@ -83,6 +83,7 @@ import {
   readPressure,
   supportsPressure
 } from './verification-records.js';
+import { currentOperationTurn, operationTurn } from './verification-turns.js';
 import { conditionWaitRelease } from './wait-judgment.js';
 import {
   workRecoveryClassification,
@@ -2976,6 +2977,9 @@ export function createRepoOperationCoordinator(deps) {
    * @param {any} candidate
    */
   async function ensureVerify(candidate) {
+    if (candidate.turn && !(await candidate.turn.current())) {
+      return { ok: false, code: 'verify_candidate_mismatch' };
+    }
     if (candidate.final_sha === null) {
       candidate = { ...candidate, final_sha: undefined };
     }
@@ -3312,6 +3316,28 @@ export function createRepoOperationCoordinator(deps) {
       operationBlocked(deps.store.snapshot(deps.workspace), null, op_repo);
     const pre_merge =
       candidate.final_sha === undefined || candidate.base_only === true;
+    if (candidate.turn && !existing_before) {
+      const { token } = candidate.turn;
+      if (
+        !token ||
+        token.base_sha !== candidate.base_sha ||
+        token.head_sha !== candidate.head_sha ||
+        token.branch !== candidate.target_base ||
+        token.worktree !== op_repo ||
+        token.bead_id !== candidate.bead_id
+      ) {
+        await verify_checkout.cleanup({
+          repo: op_repo,
+          path: materialized.path
+        });
+        return { ok: false, code: 'verify_candidate_mismatch' };
+      }
+      operationTurn(operation_id, {
+        token,
+        tree: materialized.tree_sha,
+        checkout: materialized.path
+      });
+    }
     const prerecord = deps.store.ensureRepoOperation(deps.workspace, {
       operation_id,
       // A foreign verify is recorded under the TARGET checkout, so the
@@ -3612,6 +3638,27 @@ export function createRepoOperationCoordinator(deps) {
    * @param {{ script_path: string, cwd: string, target_sha: string, timeout_ms: number, target_tree?: string, deploy_worktree?: string, retry?: boolean, releaseDeploy?:()=>Promise<void> }} input
    */
   async function spawnRecorded(workspace, operation_id, operation, input) {
+    let verification_turn;
+    if (operation.kind === 'verify' && operation.verify_stage === 'pre_merge') {
+      const { record, file } = operationTurn(operation_id);
+      if (record) {
+        if (
+          !(await currentOperationTurn(
+            record,
+            input.cwd,
+            input.target_sha
+          ).catch(() => false))
+        ) {
+          await settleFailure(workspace, operation, operation_id, {
+            code: 'verify_candidate_mismatch'
+          });
+          return { ok: false, code: 'verify_candidate_mismatch', operation_id };
+        }
+        if (path.basename(operation.repo_id) === 'beads-ui') {
+          verification_turn = file;
+        }
+      }
+    }
     if (
       operation.followup_authority_id &&
       !(await followupLaunchAllowed(operation_id, operation))
@@ -3681,6 +3728,7 @@ export function createRepoOperationCoordinator(deps) {
       started = await runner.start({
         workspace,
         operation_id,
+        ...(verification_turn ? { verification_turn } : {}),
         ...(deploy_request_id ? { deploy_request_id } : {}),
         attempt_id: operation.attempt_id,
         ...(operation.subjects?.length === 1 &&
@@ -6867,7 +6915,7 @@ export function createRepoOperationCoordinator(deps) {
         generation: display_generation
       });
     }
-    if (!resolved.ok && resolved.code) {
+    if (resolved.ok === false) {
       return resolved;
     }
     const opt_out = optOutOf();

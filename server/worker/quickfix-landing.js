@@ -56,6 +56,7 @@ import {
 import { createPostMergeJobRunner } from './post-merge-job.js';
 import { collectChangedPaths } from './protected-paths.js';
 import { resolveRepoOps } from './repo-ops-resolver.js';
+import { observeQuickFixTurn } from './verification-handoff.js';
 import { branchForBead } from './worktree.js';
 
 const log = debug('worker:quickfix-landing');
@@ -1960,6 +1961,14 @@ export function createQuickfixLanding(deps) {
         head_sha,
         landing_extra,
         bound
+      );
+    }
+
+    // Only the existing receipt and remote containment prove delivery.
+    // A recovered turn may still need that observation after a lost reply.
+    if (!foreign) {
+      await observeQuickFixTurn(attempt_id, head_sha, target_base).catch(() =>
+        log('quick_fix landing turn observation unavailable')
       );
     }
 

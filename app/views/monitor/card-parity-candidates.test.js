@@ -35,6 +35,15 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
         'R-1': {
           cpu: 4.6,
           rss: 6.3 * 2 ** 30,
+          queue_check: {
+            kind: 'test',
+            phase: 'running',
+            at_ms: NOW,
+            since_ms: NOW - 3000,
+            granted: 2,
+            reused: false,
+            base_changed: true
+          },
           history: [{ at_ms: NOW, cpu: 4.6 }]
         },
         'W-1': {
@@ -79,6 +88,9 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
       const waiting = cardsByBead(mount).get('W-1');
       expect(running?.textContent).toContain('29%');
       expect(running?.textContent).toContain('6.3GB');
+      expect(running?.textContent).toMatch(/검증 실행\s*3초/);
+      expect(running?.textContent).toContain('기준 변경');
+      expect(running?.textContent).toContain('새 검증 실행');
       expect(running?.querySelectorAll('[role="meter"]')).toHaveLength(2);
       expect(waiting?.textContent).toContain('검증 자리 대기 42초');
       expect(waiting?.querySelector('[role="meter"]')).toBeNull();

@@ -67,9 +67,14 @@ function workers(argv, grant) {
   const requested = serial
     ? 1
     : configured > 0
-      ? configured
+      ? Math.min(configured, specified?.limit ?? Infinity)
       : (specified?.limit ?? defaults);
-  if (!grant || (env.VERIFICATION_MODE === 'observe' && grant >= requested)) {
+  if (
+    !grant ||
+    (env.VERIFICATION_MODE === 'observe' &&
+      grant >= requested &&
+      (!Number.isFinite(configured) || configured <= requested))
+  ) {
     return requested;
   }
   const effective = Math.min(grant, requested, specified?.limit ?? Infinity);
@@ -110,7 +115,26 @@ function run(args) {
   return child;
 }
 
-function launch() {
+async function launch() {
+  if (kind === 'capabilities' && command[0] === '--json') {
+    console.log(
+      JSON.stringify({
+        queue_version: 1,
+        features: ['run', 'result', 'turn', 'pre-handoff']
+      })
+    );
+    return;
+  }
+  if (kind === 'managed-child') {
+    const { executeLeased } =
+      await import('../server/worker/verification-command.js');
+    process.exitCode = await executeLeased(
+      env.VERIFICATION_EXECUTION || '',
+      command,
+      workers
+    );
+    return;
+  }
   if (kind === 'leased-install') {
     // The host starts a separate process group. Recheck the original
     // deadline after waiting and cover that group even if runShell has
@@ -146,6 +170,35 @@ function launch() {
     }
     run(command);
     return;
+  }
+  // The pinned repo-ops installer can also evaluate this script as source.
+  // Keep the legacy path standalone, including on older base revisions.
+  if (
+    env.VERIFICATION_PR_CONTEXT &&
+    env.VERIFICATION_PR_ADAPTER &&
+    script !== env.VERIFICATION_PR_ADAPTER
+  ) {
+    run([process.execPath, env.VERIFICATION_PR_ADAPTER, kind, ...command]);
+    return;
+  }
+  if (
+    env.VERIFICATION_QUEUE_FILE !== undefined ||
+    env.VERIFICATION_PR_CONTEXT !== undefined
+  ) {
+    const { managedCommand } =
+      await import('../server/worker/verification-command.js');
+    const requested = kind === 'test' ? workers(command) : 1;
+    const exit = await managedCommand({
+      script,
+      kind,
+      command,
+      requested,
+      file: env.VERIFICATION_QUEUE_FILE || ''
+    });
+    if (exit !== null) {
+      process.exitCode = exit;
+      return;
+    }
   }
   try {
     accessSync(host, constants.X_OK);
@@ -208,4 +261,9 @@ function launch() {
   run([...args, ...command]);
 }
 
-launch();
+launch().catch(() => {
+  console.error(
+    'verification-resources: request or original result unconfirmed'
+  );
+  process.exitCode = 125;
+});

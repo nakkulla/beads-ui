@@ -1,0 +1,579 @@
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { expect, onTestFinished, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
+
+const PROVIDER = path.join(
+  os.homedir(),
+  'GitHub',
+  'dotfiles',
+  'src',
+  'shell',
+  'bin',
+  'verification-resources'
+);
+
+async function isolated() {
+  const { createVerificationQueue } = await import('./verification-queue.js');
+  const { createLandingTurns } = await import('./verification-turns.js');
+  const home = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-turns-'))
+  );
+  onTestFinished(() => removeTempDir(home));
+  fs.mkdirSync(path.join(home, 'bin'));
+  fs.symlinkSync(PROVIDER, path.join(home, 'bin', 'verification-resources'));
+  fs.writeFileSync(
+    path.join(home, 'bin', 'vitest'),
+    '#!/bin/sh\nset -e\ngit diff --exit-code\ngit rev-parse HEAD^\n',
+    { mode: 0o700 }
+  );
+  const env = {
+    HOME: home,
+    PATH: path.join(home, 'bin') + path.delimiter + process.env.PATH,
+    PYTHONDONTWRITEBYTECODE: '1',
+    GIT_CONFIG_SYSTEM: '/dev/null',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ALLOW_PROTOCOL: 'file'
+  };
+  const repo = path.join(home, 'beads-ui');
+  fs.mkdirSync(repo);
+  /** @param {...string} args */
+  function git(...args) {
+    return execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        ...args
+      ],
+      { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+    ).trim();
+  }
+  const remote = path.join(home, 'target.git');
+  git('init', '--bare', '-b', 'main', remote);
+  git('init', '-b', 'main');
+  git('remote', 'add', 'origin', remote);
+  git('commit', '--allow-empty', '-m', 'initial');
+  git('push', 'origin', 'HEAD:main');
+  const host = createVerificationQueue(home);
+  const turns = createLandingTurns(repo, host);
+  const tip = () =>
+    git('ls-remote', 'origin', 'refs/heads/main').split(/\s/)[0];
+  /** @param {number} i */
+  const candidate = (i) => ({
+    bead_id: 'UI-' + i,
+    repo,
+    origin: 'origin',
+    branch: 'main',
+    base_sha: tip(),
+    head_sha: git('rev-parse', 'HEAD'),
+    pr_url: 'https://github.com/fixture/project/pull/' + i,
+    active: () => true
+  });
+  /** @param {number} i */
+  const quick = (i) => ({
+    version: 1,
+    owner: 'session-' + i,
+    request_id: 'direct-' + i,
+    owner_pid: process.pid,
+    workspace: 'beads-ui',
+    worktree: repo,
+    remote,
+    branch: 'main',
+    route: 'quick_fix',
+    kind: 'test',
+    scope: 'full',
+    stage: 'landing',
+    candidate: git('rev-parse', 'HEAD'),
+    base_sha: tip()
+  });
+  return { env, home, repo, git, host, turns, tip, candidate, quick };
+}
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'cancels a real accepted foreground handoff after the Worker has persisted its pause',
+  async () => {
+    const { env, home, repo, host, quick } = await isolated();
+    const { inspectHandoffs, hasVerificationOffer } =
+      await import('./verification-handoff.js');
+    const { inspectProcess } = await import('./process-controller.js');
+    vi.stubEnv('HOME', home);
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const runner = path.resolve(
+      import.meta.dirname,
+      '../../scripts/run-verification.js'
+    );
+    const request = {
+      ...quick(1),
+      route: 'check',
+      stage: 'pre-handoff',
+      owner: 'worker',
+      attempt_id: 'worker',
+      bead_id: 'UI-1',
+      handoff: true
+    };
+    const file = path.join(home, 'request');
+    fs.writeFileSync(
+      path.join(home, 'bin', 'vitest'),
+      '#!/bin/sh\ntouch "$HOME/started"\nwhile [ ! -f "$HOME/stop" ];do sleep 0.1;done\n'
+    );
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `
+    const request=JSON.parse(process.argv[1]);
+    request.owner_pid=process.pid;
+    require('fs').writeFileSync(process.env.VERIFICATION_QUEUE_FILE,JSON.stringify(request),{mode:0o600});
+    const ran=require('child_process').spawnSync(process.execPath,[process.argv[2],'test','vitest','run'],{stdio:'inherit'});
+    process.exit(ran.status??125)
+  `,
+        JSON.stringify(request),
+        runner
+      ],
+      {
+        cwd: repo,
+        detached: true,
+        env: {
+          ...env,
+          VERIFICATION_QUEUE_FILE: file,
+          BDUI_ATTEMPT_ID: 'worker',
+          WORKFLOW_REPO_ROOT: repo,
+          WORKFLOW_BEAD_ID: 'UI-1'
+        }
+      }
+    );
+    onTestFinished(async () => {
+      fs.writeFileSync(path.join(home, 'stop'), '');
+      const { digest, savePrivate } = await import('./verification-queue.js');
+      savePrivate(
+        path.join(host.directory, digest(request.request_id) + '.json.resume'),
+        { phase: 'aborted' },
+        true
+      );
+      await vi.waitFor(() => expect(child.exitCode).not.toBeNull(), {
+        timeout: 5000
+      });
+    });
+    await vi.waitFor(
+      () => expect(fs.existsSync(path.join(home, 'started'))).toBe(true),
+      { timeout: 12000 }
+    );
+    const identity = inspectProcess(Number(child.pid));
+    const attempt = {
+      repo,
+      status: 'running',
+      attempt_id: 'worker',
+      bead_id: 'UI-1',
+      process_identity: {
+        pid: child.pid,
+        pgid: identity.pgid,
+        started_at: identity.started_at
+      }
+    };
+    const attempted = { worker: attempt };
+    const inspect = () =>
+      inspectHandoffs(
+        repo,
+        attempted,
+        async () => ({ ok: true, path: repo }),
+        () => attempt.status === 'running',
+        () => {}
+      );
+    expect(await inspect()).toMatchObject([{ phase: 'running' }]);
+    expect(await inspect()).toMatchObject([{ phase: 'running' }]);
+
+    attempt.status = 'paused';
+    expect(hasVerificationOffer(attempted)).toBe(true);
+    expect(await inspect()).toEqual([]);
+    await vi.waitFor(() => expect(child.exitCode).toBe(125), {
+      timeout: 12000
+    });
+
+    expect(await host.call('status', request)).toMatchObject({
+      state: 'cancelled',
+      attempts: 1,
+      child_live: false
+    });
+  },
+  30000
+);
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'resolves an accepted write with a lost reply without spending a second attempt',
+  async () => {
+    const { home, turns, host, candidate, quick } = await isolated();
+    const wrapper = path.join(home, 'bin', 'verification-resources');
+    fs.unlinkSync(wrapper);
+    fs.writeFileSync(
+      wrapper,
+      '#!/bin/sh\nif [ "$2" = begin-write ];then "' +
+        PROVIDER +
+        '" "$@" >/dev/null;exit 125;fi\nexec "' +
+        PROVIDER +
+        '" "$@"\n',
+      { mode: 0o700 }
+    );
+    const turn = await turns.acquire(candidate(1));
+
+    await expect(turn.begin()).rejects.toThrow();
+    const pending = await host.call('status', turn.token);
+    expect(pending).toMatchObject({
+      state: 'paused',
+      reason: 'not_landed',
+      attempts: 1
+    });
+    const next = quick(2);
+    await host.call('submit', next);
+
+    expect(await host.call('claim', next)).toMatchObject({ state: 'held' });
+  },
+  20000
+);
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'keeps a shared execution alive when the first consumer cancels',
+  async () => {
+    const { home, repo, env, host, quick } = await isolated();
+    const runner = path.resolve(
+      import.meta.dirname,
+      '../../scripts/run-verification.js'
+    );
+    fs.writeFileSync(
+      path.join(home, 'bin', 'vitest'),
+      '#!/bin/sh\necho run >> "$HOME/started"\nwhile [ ! -f "$HOME/go" ];do sleep 0.1;done\n'
+    );
+    /** @param {number} n */
+    function launch(n) {
+      const request = {
+        ...quick(n),
+        route: 'check',
+        stage: 'pre-handoff',
+        obligation: 'automatic'
+      };
+      const file = path.join(home, 'request-' + n);
+      fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+      const child = spawn(process.execPath, [runner, 'test', 'vitest', 'run'], {
+        cwd: repo,
+        env: { ...env, VERIFICATION_QUEUE_FILE: file }
+      });
+      return { request, child };
+    }
+    const first = launch(1);
+    onTestFinished(() => fs.writeFileSync(path.join(home, 'go'), ''));
+    await vi.waitFor(
+      () => expect(fs.existsSync(path.join(home, 'started'))).toBe(true),
+      { timeout: 10000 }
+    );
+    const second = launch(2);
+    await vi.waitFor(
+      async () =>
+        expect(await host.call('status', second.request)).toMatchObject({
+          state: 'waiting'
+        }),
+      { timeout: 10000, interval: 250 }
+    );
+
+    await host.call('cancel', first.request);
+    fs.writeFileSync(path.join(home, 'go'), '');
+    await vi.waitFor(
+      () =>
+        expect([first.child.exitCode, second.child.exitCode]).toEqual([125, 0]),
+      { timeout: 10000 }
+    );
+
+    expect(fs.readFileSync(path.join(home, 'started'), 'utf8')).toBe('run\n');
+  },
+  35000
+);
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'orders six local changes from a single base across direct and PR owners',
+  async () => {
+    const { env, home, repo, git, host, turns, tip, candidate, quick } =
+      await isolated();
+    const base = tip();
+    const heads = Array.from({ length: 6 }, (_, i) => {
+      git('checkout', '-b', 'change-' + i, base);
+      fs.writeFileSync(path.join(repo, 'change-' + i), 'ok');
+      git('add', '.');
+      git('commit', '-m', 'change ' + i);
+      return git('rev-parse', 'HEAD');
+    });
+    /** @type {string[]} */
+    const starts = [];
+    const landed = [base];
+    const runner = path.resolve(
+      import.meta.dirname,
+      '../../scripts/run-verification.js'
+    );
+    /** @type {{wait_ms:number,run_ms:number}[]} */
+    const samples = [];
+    /** @type {typeof samples} */
+    const earlier = [];
+    /**
+     * @param {any} check
+     * @param {typeof samples} history
+     */
+    async function runCheck(check, history) {
+      const file = path.join(home, 'request-' + check.request_id);
+      fs.writeFileSync(file, JSON.stringify(check), { mode: 0o600 });
+      const result = execFileSync(
+        process.execPath,
+        [runner, 'test', 'vitest', 'run', '--maxWorkers=1'],
+        {
+          cwd: repo,
+          env: { ...env, VERIFICATION_QUEUE_FILE: file },
+          encoding: 'utf8',
+          timeout: 15000
+        }
+      );
+      const confirmed = await host.call('result', check);
+      expect(confirmed).toMatchObject({
+        state: 'finished',
+        exit: 0,
+        attempts: 1
+      });
+      history.push({
+        wait_ms: confirmed.started_ms - confirmed.accepted_ms,
+        run_ms: confirmed.finished_ms - confirmed.started_ms
+      });
+      return result.trim();
+    }
+    /** @param {string} id */
+    async function shortStart(id) {
+      const check = {
+        ...quick(50),
+        route: 'check',
+        stage: 'focused',
+        request_id: id,
+        scope: 'short'
+      };
+      const file = path.join(home, id);
+      fs.writeFileSync(file, JSON.stringify(check), { mode: 0o600 });
+      execFileSync(
+        host.path,
+        [
+          'run',
+          '--workspace',
+          'beads-ui',
+          '--kind',
+          'test',
+          '--request-id',
+          id,
+          '--run-id',
+          id,
+          '--requested',
+          '1',
+          '--queue-file',
+          file,
+          '--',
+          'git',
+          'diff',
+          '--exit-code'
+        ],
+        { env, cwd: repo }
+      );
+      const status = await host.call('result', check);
+      return status.started_ms - status.accepted_ms;
+    }
+    const before = Date.now();
+    const first_short = await shortStart('old-short');
+    /** @type {Map<number,string>} */
+    const premature = new Map();
+    for (const [i, head] of heads.entries()) {
+      if (i === 3) {
+        continue;
+      }
+      git('checkout', '--detach', head);
+      premature.set(
+        i,
+        await runCheck(
+          { ...quick(100 + i), route: 'check', stage: 'pre-handoff' },
+          earlier
+        )
+      );
+    }
+    let stale = 0;
+    git('checkout', '-b', 'unsequenced', base);
+    for (const [i, head] of heads.entries()) {
+      const current = git('rev-parse', 'HEAD');
+      git('cherry-pick', head);
+      if (i !== 3 && current !== premature.get(i)) {
+        stale++;
+        await runCheck(
+          { ...quick(200 + i), route: 'check', stage: 'pre-handoff' },
+          earlier
+        );
+      }
+      git('push', 'origin', 'HEAD:unsequenced');
+    }
+    const elapsed = Date.now() - before;
+    const started = Date.now();
+    const second_short = await shortStart('new-short');
+    git('checkout', 'main');
+    for (const [i, head] of heads.entries()) {
+      git('cherry-pick', head);
+      const direct = quick(i);
+      if (i % 2 === 0) {
+        await host.call('submit', direct);
+        const held = await host.call('claim', direct);
+        const token = { ...direct, fence: held.fence };
+        const next = { ...quick(900 + i), route: 'pr' };
+        await host.call('submit', next);
+        expect(await host.call('claim', next)).toMatchObject({
+          state: 'waiting',
+          ahead: 1
+        });
+        await host.call('yield', next);
+        const check = {
+          ...direct,
+          route: 'check',
+          stage: 'pre-handoff',
+          request_id: 'test-' + i,
+          turn: token
+        };
+        starts.push(await runCheck(check, samples));
+        execFileSync(
+          'python3',
+          [
+            '-c',
+            `import json,sys
+sys.path.insert(0,sys.argv[1])
+from shell.lib.verification_resources import queue
+queue.exchange('begin-write',json.load(sys.stdin),internal=True)`,
+            path.resolve(PROVIDER, '../../..')
+          ],
+          { cwd: repo, env, input: JSON.stringify(token) }
+        );
+        git('push', 'origin', 'HEAD:main');
+        await host.call('observe', { ...token, observation: 'included' });
+      } else {
+        const turn = await turns.acquire(candidate(i));
+        if (i !== 3) {
+          starts.push(
+            await runCheck(
+              {
+                ...turn.token,
+                route: 'check',
+                stage: 'pre-handoff',
+                request_id: 'pr-check-' + i,
+                turn: { ...turn.token, head: turn.token.head_sha }
+              },
+              samples
+            )
+          );
+        }
+        await turn.begin();
+        git('push', 'origin', 'HEAD:main');
+        await turn.observe('included');
+        await turn.release();
+      }
+      landed.push(tip());
+    }
+
+    expect(starts).toEqual([
+      landed[0],
+      landed[1],
+      landed[2],
+      landed[4],
+      landed[5]
+    ]);
+    expect(new Set(landed).size).toBe(7);
+    expect(samples.every((row) => row.wait_ms >= 0 && row.run_ms >= 0)).toBe(
+      true
+    );
+    expect(stale).toBe(4);
+    expect(samples).toHaveLength(5);
+    console.info(
+      'isolated delivery',
+      JSON.stringify({
+        early: {
+          elapsed_ms: elapsed,
+          first_short_ms: first_short,
+          samples: earlier,
+          stale
+        },
+        sequenced: {
+          elapsed_ms: Date.now() - started,
+          first_short_ms: second_short,
+          samples,
+          stale: 0
+        },
+        requested: 1,
+        excluded: 1,
+        carried: 'same first base only'
+      })
+    );
+  },
+  60000
+);
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'fences a yielded writer and observes an unresolved write after coordinator restart',
+  async () => {
+    const { repo, host, turns, candidate, quick } = await isolated();
+    const { createLandingTurns } = await import('./verification-turns.js');
+    const first = await turns.acquire(candidate(1));
+    await first.release();
+    const second = await turns.acquire(candidate(2));
+    await expect(first.begin()).rejects.toThrow();
+    await second.begin();
+    await second.observe('unknown');
+    await second.release();
+    const direct = quick(3);
+    await host.call('submit', direct);
+    expect(await host.call('claim', direct)).toMatchObject({
+      state: 'waiting',
+      ahead: 1
+    });
+    const other = { ...quick(4), branch: 'other' };
+    await host.call('submit', other);
+    expect(await host.call('claim', other)).toMatchObject({ state: 'held' });
+    const restarted = createLandingTurns(repo, host);
+
+    await restarted.included(
+      candidate(2).pr_url,
+      candidate(2).head_sha,
+      'main'
+    );
+
+    expect(await host.call('claim', direct)).toMatchObject({ state: 'held' });
+  },
+  30000
+);
+
+test.skipIf(!fs.existsSync(PROVIDER))(
+  'keeps a moved base and a confirmed rejection separate from a lost write',
+  async () => {
+    const { git, host, turns, candidate, quick } = await isolated();
+    const first = candidate(1);
+    const held = await turns.acquire(first);
+    git('commit', '--allow-empty', '-m', 'external');
+    git('push', 'origin', 'HEAD:main');
+    await expect(held.begin()).rejects.toThrow('base moved');
+    await held.release();
+    const resumed = await turns.acquire({
+      ...first,
+      base_sha: candidate(1).base_sha
+    });
+    expect(resumed.token.request_id).toBe(held.token.request_id);
+    expect(resumed.token.fence).toBeGreaterThan(held.token.fence);
+    await resumed.begin();
+    await resumed.observe('absent');
+    const direct = quick(3);
+    await host.call('submit', direct);
+
+    expect(await host.call('claim', direct)).toMatchObject({ state: 'held' });
+    await expect(
+      turns.acquire({ ...first, base_sha: direct.base_sha })
+    ).rejects.toThrow('observation required');
+  },
+  30000
+);

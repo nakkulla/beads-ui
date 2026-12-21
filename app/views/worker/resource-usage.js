@@ -30,6 +30,14 @@ const KINDS = {
   build: '빌드',
   typecheck: '타입 검사'
 };
+const CHECK_PHASES = {
+  turn: '반영 차례 대기',
+  waiting: '검증 자리 대기',
+  running: '검증 실행',
+  return: '구현 복귀 대기',
+  push: '반영 확인',
+  checking: '결과 확인'
+};
 
 const OUTCOMES = new Map([
   ['success', '성공'],
@@ -164,14 +172,17 @@ export function applyResource(item, device) {
     (verification?.wait_kind === 'resource_wait'
       ? verification.wait_reason
       : undefined);
+  const check = observed?.queue_check;
   const wait = pressure
     ? '부하 대기 · ' + (REASONS.get(pressure) || '부하 미확인')
-    : verification?.state === 'waiting'
-      ? REASONS.get(verification.reason || '') || '검증 자리 대기'
-      : !observed
-        ? waitKindRow(reason)?.label ||
-          (item.blocked_by?.length ? '선행 대기' : undefined)
-        : undefined;
+    : check && ['turn', 'waiting', 'return'].includes(check.phase)
+      ? CHECK_PHASES[check.phase]
+      : verification?.state === 'waiting'
+        ? REASONS.get(verification.reason || '') || '검증 자리 대기'
+        : !observed
+          ? waitKindRow(reason)?.label ||
+            (item.blocked_by?.length ? '선행 대기' : undefined)
+          : undefined;
   if (!observed && !wait) {
     return;
   }
@@ -250,6 +261,17 @@ function timestamp(at_ms) {
  * @param {boolean} [offline]
  */
 export function refreshResourceTime(mount, now, offline = false) {
+  for (const clock of Array.from(
+    mount.querySelectorAll('[data-check-since]')
+  )) {
+    const since = Number(clock.getAttribute('data-check-since'));
+    const at = Number(clock.getAttribute('data-sample-at'));
+    const stale = offline || now - at >= 15000;
+    clock.textContent =
+      Math.max(0, Math.floor(((stale ? at : now) - since) / 1000)) +
+      '초' +
+      (stale ? ' · 갱신 중단' : '');
+  }
   for (const clock of Array.from(mount.querySelectorAll('[data-cpu-since]'))) {
     const text = cpuWaitText(
       Number(clock.getAttribute('data-cpu-since')),
@@ -304,6 +326,19 @@ export function resourceProgress(resource) {
     </div>`;
   }
   const run = resource?.verification;
+  const check = resource?.queue_check;
+  if (check && run?.wait_kind !== 'resource_wait') {
+    return html`<div class="resource-progress">
+      ${KINDS[check.kind]} · ${CHECK_PHASES[check.phase]}
+      <span
+        data-check-since=${check.since_ms}
+        data-sample-at=${check.at_ms}
+      ></span>
+      ${check.phase === 'running' && check.granted
+        ? ' · ' + check.granted + '개 배정'
+        : ''}
+    </div>`;
+  }
   if (!run || !resource) {
     return '';
   }
@@ -421,7 +456,7 @@ export function resourceUsage(resource, id) {
   if (!resource) {
     return '';
   }
-  const { cpu, rss, cores, bytes, wait, verification } = resource;
+  const { cpu, rss, cores, bytes, wait, verification, queue_check } = resource;
   const waiting = !!wait && rss === null && cpu === null;
   return keyed(
     id,
@@ -469,6 +504,26 @@ export function resourceUsage(resource, id) {
               ${verification.granted === null
                 ? '배정 미확인'
                 : verification.granted + '개 배정'}
+            </div>`
+          : ''}
+        ${queue_check
+          ? html`<div>
+              ${queue_check.ahead != null
+                ? '앞선 요청 ' + queue_check.ahead + '건 · '
+                : ''}
+              ${queue_check.granted
+                ? '배정 ' + queue_check.granted + '개 · '
+                : ''}
+              ${queue_check.reused === true
+                ? '동일 입력 결과 재사용'
+                : queue_check.reused === false
+                  ? '새 검증 실행'
+                  : ''}
+              ${queue_check.base_changed === true
+                ? '기준 변경'
+                : queue_check.base_changed === false
+                  ? '기준 유지'
+                  : ''}
             </div>`
           : ''}
         ${executionHistory(resource.history_summary)}
