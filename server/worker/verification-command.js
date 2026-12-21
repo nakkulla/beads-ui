@@ -413,11 +413,28 @@ export async function executeLeased(file, command, workers) {
  * @param {any} status
  */
 async function reconcileExit(host, request, status) {
-  if (
-    status.state === 'unknown' &&
-    status.reason === 'child_live' &&
-    status.child_live === false
-  ) {
+  // The host can record the leader's exit while the last member of its
+  // group is still exiting. Observe only that attempt, without a new lease.
+  const pending = () =>
+    status.state === 'unknown' && status.reason === 'child_live';
+  const until = Math.min(Date.now() + 2000, status.deadline_ms ?? Infinity);
+  for (const wait of [100, 200, 400, 800]) {
+    if (!pending() || status.child_live !== true || Date.now() + wait > until) {
+      break;
+    }
+    await delay(wait);
+    const next = await host.call('status', request);
+    if (
+      next.ticket !== status.ticket ||
+      next.generation !== status.generation ||
+      next.attempts !== status.attempts ||
+      next.started_ms !== status.started_ms
+    ) {
+      return status;
+    }
+    status = next;
+  }
+  if (pending() && status.child_live === false) {
     // A sibling can settle the same exit between status and reconcile.
     return host
       .call('reconcile', request)
@@ -435,6 +452,7 @@ async function reconcileExit(host, request, status) {
 async function confirm(host, receipt, status, replay) {
   const { request, output } = receipt;
   const admission = privateRecord(output + '.accepted');
+  const late_exit = status.state === 'unknown';
   status = await reconcileExit(host, request, status);
   if (status.state === 'expired') {
     return 124;
@@ -453,6 +471,14 @@ async function confirm(host, receipt, status, replay) {
     status.started_ms < status.accepted_ms ||
     !Number.isSafeInteger(status.finished_ms) ||
     status.finished_ms < status.started_ms
+  ) {
+    return 125;
+  }
+  if (
+    late_exit &&
+    status.exit === 0 &&
+    receipt.check_inputs &&
+    commandInputs(receipt.command, host.path).key !== receipt.environment
   ) {
     return 125;
   }

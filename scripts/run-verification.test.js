@@ -246,6 +246,17 @@ if (argv[0] === 'capabilities') {
     fs.writeFileSync(file,JSON.stringify({version:1,state:'waiting',ticket:1,attempt_limit:1,attempts:0,generation:1,kind:'test',scope:'full',candidate:request.candidate,accepted_ms:Date.now()-301000,child_live:false}));
   }
   const status = JSON.parse(fs.readFileSync(file));
+  if (status.state==='unknown' && argv[1]==='status') {
+    status.reads++;
+    if (status.release_after===status.reads) status.child_live=false;
+    fs.writeFileSync(file,JSON.stringify(status));
+  }
+  if (argv[1]==='reconcile') {
+    fs.appendFileSync(home+'/reconcile',request.request_id+'\\n');
+    if(status.child_live || status.reason!=='child_live') process.exit(125);
+    Object.assign(status,{state:'cancelled',reason:null,finished_ms:Date.now(),exit:0});
+    fs.writeFileSync(file,JSON.stringify(status));
+  }
   if(argv[1]==='yield'&&status.state==='waiting'){
     status.state='paused';
     status.reason='yielded';
@@ -270,6 +281,12 @@ if (argv[0] === 'capabilities') {
   fs.writeFileSync(file,JSON.stringify({...status,state:'running',attempts:1,started_ms,granted:2,child_live:true}));
   const command = argv.slice(argv.indexOf('--')+1);
   const result = spawnSync(command[0],command.slice(1),{stdio:'inherit',env:{...process.env,VERIFICATION_MODE:'auto',VERIFICATION_GRANTED:'2'}});
+  if(fs.existsSync(home+'/pending-group')) {
+    const release_after=Number(fs.readFileSync(home+'/pending-group','utf8'));
+    fs.writeFileSync(file,JSON.stringify({...status,state:'unknown',reason:'child_live',child_live:true,
+      cancelled:true,attempts:1,started_ms,reads:0,release_after}));
+    process.exit(125);
+  }
   fs.writeFileSync(file,JSON.stringify({...status,state:'finished',attempts:1,started_ms,finished_ms:Date.now(),exit:result.status,granted:2}));
   process.exit(result.status ?? 125);
 }`
@@ -284,6 +301,43 @@ function finalTest(args = []) {
     { cwd, encoding: 'utf8', timeout: 10000 }
   );
 }
+
+test('settles a cancelled check only after the remaining group exits without rerunning it', () => {
+  managed();
+  fs.writeFileSync(path.join(home, 'pending-group'), '3');
+
+  const first = finalTest();
+  const settled = JSON.parse(read('original.json.status')[0]);
+  vi.stubEnv('VERIFICATION_RUN_ID', 'replacement');
+  const duplicate = finalTest();
+
+  expect([first.status, duplicate.status]).toEqual([125, 125]);
+  expect(settled).toMatchObject({
+    state: 'cancelled',
+    child_live: false,
+    attempts: 1
+  });
+  expect(read('reconcile')).toEqual(['original']);
+  expect(read('command').filter((arg) => arg === 'run')).toHaveLength(1);
+});
+
+test('stops observing a cancelled check that still has a live group without reconciling it', () => {
+  managed();
+  fs.writeFileSync(path.join(home, 'pending-group'), '0');
+
+  const result = finalTest();
+  const pending = JSON.parse(read('original.json.status')[0]);
+
+  expect(result.status, result.stderr).toBe(125);
+  expect(pending).toMatchObject({
+    state: 'unknown',
+    child_live: true,
+    attempts: 1
+  });
+  expect(pending.reads).toBeGreaterThan(1);
+  expect(read('reconcile')).toEqual([]);
+  expect(read('command').filter((arg) => arg === 'run')).toHaveLength(1);
+}, 15000);
 
 test('starts a managed suite after 301 seconds in the queue and recovers the same exit after a job change', () => {
   managed();
