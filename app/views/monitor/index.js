@@ -2442,8 +2442,9 @@ export function createMonitorView(mount_element, options) {
    * @returns {import('lit-html').TemplateResult}
    */
   function waitBodyTemplate(groups) {
+    const rows = groups.map((group) => queueGroupTemplate(group));
     return html`<div class="worker-wait mon2-queue-body">
-      ${groups.map((group) => queueGroupTemplate(group))}
+      ${placement_panel.strategyTemplate()} ${rows}
       ${placement_panel.summaryTemplate()}
     </div>`;
   }

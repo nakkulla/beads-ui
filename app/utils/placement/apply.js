@@ -763,13 +763,48 @@ async function readPlacement(transport, root_dir, adopt) {
 }
 
 /**
+ * @typedef {Pick<PlacementPlan,'revision'|'placement_strategy'>} StrategyRequest
+ * @typedef {'saved'|'failed'|'unknown'} StrategyOutcome
+ */
+
+/**
+ * A read can confirm a change only on a newer snapshot. Missing or stale
+ * evidence must not enable another write.
+ *
  * @param {PlacementTransport} transport
  * @param {string} root_dir
- * @param {PlacementPlan} plan
+ * @param {StrategyRequest} plan
  * @param {(queue:any)=>void} adopt
- * @returns {Promise<boolean>}
+ * @returns {Promise<StrategyOutcome>}
  */
-export async function sendPlacementStrategy(transport, root_dir, plan, adopt) {
+export async function readPlacementStrategy(transport, root_dir, plan, adopt) {
+  const current = await readPlacement(transport, root_dir, adopt);
+  if (
+    !isPlacementStrategy(current?.placement_strategy) ||
+    !Number.isInteger(current.revision) ||
+    current.revision < plan.revision
+  ) {
+    return 'unknown';
+  }
+  if (current.placement_strategy !== plan.placement_strategy) {
+    return 'failed';
+  }
+  return current.revision > plan.revision ? 'saved' : 'unknown';
+}
+
+/**
+ * @param {PlacementTransport} transport
+ * @param {string} root_dir
+ * @param {StrategyRequest} plan
+ * @param {(queue:any)=>void} adopt
+ * @returns {Promise<StrategyOutcome>}
+ */
+export async function sendPlacementStrategyResult(
+  transport,
+  root_dir,
+  plan,
+  adopt
+) {
   try {
     const reply = await transport('worker-queue-set-placement-strategy', {
       ...(root_dir ? { root_dir } : {}),
@@ -779,18 +814,32 @@ export async function sendPlacementStrategy(transport, root_dir, plan, adopt) {
     if (reply?.queue) {
       adopt(reply.queue);
     }
-    return (
+    if (
       reply?.applied === true &&
       reply.queue?.placement_strategy === plan.placement_strategy
-    );
+    ) {
+      return 'saved';
+    }
+    return reply?.applied === false || reply?.conflict === true
+      ? 'failed'
+      : 'unknown';
   } catch {
-    const current = await readPlacement(transport, root_dir, adopt);
-    return (
-      !!current &&
-      current.placement_strategy === plan.placement_strategy &&
-      current.revision > plan.revision
-    );
+    return readPlacementStrategy(transport, root_dir, plan, adopt);
   }
+}
+
+/**
+ * @param {PlacementTransport} transport
+ * @param {string} root_dir
+ * @param {PlacementPlan} plan
+ * @param {(queue:any)=>void} adopt
+ * @returns {Promise<boolean>}
+ */
+export async function sendPlacementStrategy(transport, root_dir, plan, adopt) {
+  return (
+    (await sendPlacementStrategyResult(transport, root_dir, plan, adopt)) ===
+    'saved'
+  );
 }
 
 /**

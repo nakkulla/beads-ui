@@ -451,6 +451,487 @@ test('saves only the selected empty repository strategy', async () => {
   ).toHaveProperty('value', 'aggressive');
 });
 
+describe('monitor strategy commands', () => {
+  const empty = {
+    placement_strategy: 'aggressive',
+    placement_status: {},
+    placement_relations: {},
+    queue: []
+  };
+  const save = 'worker-queue-set-placement-strategy';
+
+  /** @param {HTMLElement} mount
+   * @param {string} root
+   */
+  function strategy(mount, root) {
+    return /** @type {HTMLSelectElement} */ (
+      head(mount, root).querySelector('.worker-plan__strategy')
+    );
+  }
+
+  /** @param {HTMLElement} mount
+   * @param {string} root
+   * @param {string} value
+   */
+  function choose(mount, root, value) {
+    const select = strategy(mount, root);
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  /** @param {HTMLElement} mount
+   * @param {string} root
+   */
+  function result(mount, root) {
+    return text(head(mount, root).querySelector('.mon-plan__strategy-result'));
+  }
+
+  /** @param {string} root_dir
+   * @param {number} expected_revision
+   * @param {string} [placement_strategy]
+   */
+  function write(
+    root_dir,
+    expected_revision,
+    placement_strategy = 'conservative'
+  ) {
+    return [save, { root_dir, expected_revision, placement_strategy }];
+  }
+
+  test('saves a checked idle workspace without creating a placement', async () => {
+    const idle = { ...state(WS_A, 'repo-a'), placement_strategy: 'aggressive' };
+    const { mount, send } = setup(
+      [],
+      async () => ({
+        applied: true,
+        queue: { ...idle, placement_strategy: 'conservative', revision: 2 }
+      }),
+      undefined,
+      [idle]
+    );
+    click(mount, '.mon-plan__strategy-open');
+
+    expect(mount.querySelector('.mon-plan__target-box:checked')).not.toBeNull();
+    expect(
+      mount.querySelector('.mon-plan__save-strategy:disabled')
+    ).not.toBeNull();
+    click(mount, '.mon-plan__conservative');
+    setTarget(mount, WS_A, false);
+    expect(text(mount.querySelector('.mon-plan__strategy-count'))).toBe(
+      '선택 0개 레포 · 변경 0개'
+    );
+    click(mount, '.mon-plan__save-strategy');
+    click(mount, '.mon-plan__apply-all');
+    expect(send).not.toHaveBeenCalled();
+    setTarget(mount, WS_A, true);
+    click(mount, '.mon-plan__save-strategy');
+    await flush();
+
+    expect(send.mock.calls).toEqual([write(WS_A, 1)]);
+    expect(result(mount, WS_A)).toBe('저장됨');
+    expect(text(mount.querySelector('.mon-plan__total'))).toBe(
+      '0건 · 0개 레포'
+    );
+    expect(mount.querySelector('.mon-plan__apply-all:disabled')).not.toBeNull();
+  });
+
+  test.each(['open', 'replan'])(
+    'recomputes shared-file seats and warnings from the current selection in %s',
+    (mode) => {
+      const [key, pair] = rel('A-1', 'A-2', 'independent');
+      const { mount, send } = setup([
+        repo('A', 'repo-a', WS_A, {
+          queue: [],
+          placement_strategy: 'aggressive',
+          placement_status: {
+            'A-1': { state: 'ready' },
+            'A-2': { state: 'ready' }
+          },
+          placement_relations: {
+            [key]: { ...pair, overlap: ['x.js'], shared_files: ['x.js'] }
+          }
+        }),
+        repo('B', 'repo-b', WS_B, {
+          ...empty,
+          placement_strategy: 'conservative'
+        })
+      ]);
+      click(mount, '.mon-plan__' + mode);
+      const seats = () =>
+        Array.from(
+          card(mount, WS_A).querySelectorAll('[data-preview-id]'),
+          (node) => {
+            const lane = node.closest('[data-drop]');
+            return (
+              lane?.getAttribute('data-lane-id') ||
+              lane?.getAttribute('data-drop')
+            );
+          }
+        );
+
+      expect(text(mount.querySelector('.mon-plan__strategy-count'))).toBe(
+        '선택 2개 레포 · 변경 0개'
+      );
+      expect(seats()).toEqual(['parallel', 'parallel']);
+      click(mount, '.mon-plan__conservative');
+      expect(seats()).toEqual(['s1', 's1']);
+      expect(head(mount, WS_A).querySelector('.worker-plan__risk')).toBeNull();
+      choose(mount, WS_A, 'aggressive');
+      expect(seats()).toEqual(['parallel', 'parallel']);
+      expect(
+        text(head(mount, WS_A).querySelector('.worker-plan__risk'))
+      ).toContain('x.js');
+      setInclude(
+        card(mount, WS_A).querySelector('[data-preview-id="A-2"] input'),
+        false
+      );
+      click(mount, '.mon-plan__conservative');
+
+      expect(text(mount.querySelector('.mon-plan__total'))).toContain(
+        '1건 · 1개 레포'
+      );
+      expect(
+        card(mount, WS_A).querySelector('[data-preview-id="A-2"] input')
+      ).toHaveProperty('checked', false);
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
+
+  test('keeps individual exceptions and unchecked drafts across modes without replaying a command', () => {
+    const a = repo('A', 'repo-a', WS_A, { placement_strategy: 'aggressive' });
+    const b = repo('B', 'repo-b', WS_B, { placement_strategy: 'conservative' });
+    const workspaces = [a, b];
+    const { mount, send, view } = setup(workspaces);
+    click(mount, '.mon-plan__open');
+    click(mount, '.mon-plan__conservative');
+    choose(mount, WS_B, 'aggressive');
+    setTarget(mount, WS_B, false);
+    workspaces.push(repo('C', 'repo-c', WS_C, empty));
+    view.load();
+
+    click(mount, '.mon-plan__replan');
+    expect(
+      [WS_A, WS_B, WS_C].map((root) => strategy(mount, root).value)
+    ).toEqual(['conservative', 'aggressive', 'aggressive']);
+    expect(
+      head(mount, WS_B).querySelector('.mon-plan__target-box')
+    ).toHaveProperty('checked', false);
+    click(mount, '.mon-plan__restore');
+    setTarget(mount, WS_B, true);
+    expect(strategy(mount, WS_A).value).toBe('aggressive');
+    expect(strategy(mount, WS_B).value).toBe('aggressive');
+    click(mount, '.mon-plan__restore');
+    expect(strategy(mount, WS_B).value).toBe('conservative');
+    click(mount, '.mon-plan__aggressive');
+    setTarget(mount, WS_A, false);
+    click(mount, '.mon-plan__close');
+    click(mount, '.mon-plan__open');
+
+    expect(strategy(mount, WS_B).value).toBe('conservative');
+    expect(
+      mount.querySelectorAll('.mon-plan__target-box:checked')
+    ).toHaveLength(3);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  test('sends changed roots in visible order including folded and unchecked-candidate groups, then applies only selected seats', async () => {
+    const a = repo('A', 'same', WS_A, { placement_strategy: 'conservative' });
+    const b = repo('B', 'same', WS_B, {
+      placement_strategy: 'aggressive',
+      revision: 9
+    });
+    const c = repo('C', 'idle', WS_C, { ...empty, revision: 7 });
+    const d = repo('D', 'unchanged', '/d', {
+      ...empty,
+      placement_strategy: 'conservative'
+    });
+    const workspaces = [
+      a,
+      b,
+      c,
+      d,
+      repo('E', 'excluded', '/e', empty),
+      repo('F', 'hidden', '/f', empty)
+    ];
+    const before = structuredClone(a);
+    const { mount, view, send } = setup(workspaces, async (type, payload) => {
+      const row = workspaces.find((row) => row.root_dir === payload.root_dir);
+      if (payload.root_dir === WS_C) {
+        workspaces.push(repo('G', 'new', '/g', empty));
+      }
+      return {
+        applied: true,
+        queue: {
+          ...row,
+          revision: payload.expected_revision + 1,
+          placement_strategy:
+            payload.placement_strategy || row?.placement_strategy
+        }
+      };
+    });
+    click(mount, '.mon-plan__open');
+    setInclude(card(mount, WS_B).querySelector('.worker-plan__include'), false);
+    click(card(mount, WS_B), '.mon2-sec__toggle');
+    click(mount, '.mon-plan__conservative');
+    choose(mount, WS_A, 'aggressive');
+    setTarget(mount, '/e', false);
+    workspaces.pop();
+    view.load();
+
+    click(mount, '.mon-plan__save-strategy');
+    await flush();
+
+    expect(send.mock.calls).toEqual([
+      write(WS_C, 7),
+      write(WS_A, 5, 'aggressive'),
+      write(WS_B, 9)
+    ]);
+    expect(result(mount, '/d')).toBe('변경 없음');
+    expect(strategy(mount, '/g').value).toBe('aggressive');
+    expect(a).toEqual(before);
+    expect(
+      card(mount, WS_A).querySelector('[data-bead-id="A-P"]')
+    ).not.toBeNull();
+    expect(head(mount, WS_A).querySelector('.mon-plan__result')).toBeNull();
+    click(mount, '.mon-plan__conservative');
+    click(mount, '.mon-plan__apply-all');
+    await flush();
+    expect(send.mock.calls.slice(3)).toEqual([
+      [
+        'worker-queue-place',
+        expect.objectContaining({
+          root_dir: WS_A,
+          expected_revision: 6,
+          append_preview: expect.objectContaining({
+            placement_strategy: 'conservative'
+          })
+        })
+      ]
+    ]);
+    expect(
+      head(mount, WS_A).querySelector('.worker-plan__strategy')
+    ).toBeNull();
+    expect(text(mount.querySelector('.mon-plan__strategy-count'))).toContain(
+      '선택 4개 레포'
+    );
+  });
+
+  test('continues after rejection and retries only the still-selected failure at its newly displayed revision', async () => {
+    const workspaces = [
+      repo('A', 'a', WS_A, empty),
+      repo('B', 'b', WS_B, empty),
+      repo('C', 'c', WS_C, empty),
+      repo('D', 'd', '/d', empty)
+    ];
+    const { mount, send } = setup(workspaces, async (type, payload) => {
+      const rejected =
+        payload.root_dir === WS_B && payload.expected_revision === 5;
+      return {
+        applied: !rejected,
+        conflict: rejected,
+        queue: {
+          ...empty,
+          revision: payload.expected_revision + 1,
+          placement_strategy: rejected ? 'aggressive' : 'conservative'
+        }
+      };
+    });
+    click(mount, '.mon-plan__strategy-open');
+    click(mount, '.mon-plan__conservative');
+    setTarget(mount, '/d', false);
+
+    click(mount, '.mon-plan__save-strategy');
+    click(mount, '.mon-plan__save-strategy');
+    await flush();
+    expect([WS_A, WS_B, WS_C].map((root) => result(mount, root))).toEqual([
+      '저장됨',
+      '저장 실패',
+      '저장됨'
+    ]);
+    expect(strategy(mount, WS_B).value).toBe('conservative');
+    expect(text(head(mount, WS_B))).toContain('저장된 전략 · 적극적');
+    setTarget(mount, '/d', true);
+    setTarget(mount, WS_B, false);
+    expect(mount.querySelector('.mon-plan__retry-strategy:enabled')).toBeNull();
+    setTarget(mount, WS_B, true);
+    click(mount, '.mon-plan__retry-strategy');
+    click(mount, '.mon-plan__retry-strategy');
+    await flush();
+
+    expect(send.mock.calls).toEqual([
+      write(WS_A, 5),
+      write(WS_B, 5),
+      write(WS_C, 5),
+      write(WS_B, 6)
+    ]);
+    expect(result(mount, WS_B)).toBe('저장됨');
+    expect(mount.querySelector('.mon-plan__retry-strategy:enabled')).toBeNull();
+  });
+
+  test.each(['edit', 'restore'])(
+    'removes the old failure from retry after %s even if the value is selected again',
+    async (change) => {
+      const { mount, send } = setup(
+        [repo('A', 'a', WS_A, empty)],
+        async () => ({ applied: false })
+      );
+      click(mount, '.mon-plan__strategy-open');
+      click(mount, '.mon-plan__conservative');
+      click(mount, '.mon-plan__save-strategy');
+      await flush();
+      expect(
+        mount.querySelector('.mon-plan__retry-strategy:enabled')
+      ).not.toBeNull();
+
+      if (change === 'edit') {
+        choose(mount, WS_A, 'aggressive');
+      } else {
+        click(mount, '.mon-plan__restore');
+      }
+      click(mount, '.mon-plan__conservative');
+
+      expect(
+        mount.querySelector('.mon-plan__retry-strategy:enabled')
+      ).toBeNull();
+      expect(send.mock.calls).toEqual([write(WS_A, 5)]);
+    }
+  );
+
+  test('skips a changed revision mid-batch until a read confirms the missed write', async () => {
+    const b = repo('B', 'b', WS_B, empty);
+    const workspaces = [
+      repo('A', 'a', WS_A, empty),
+      b,
+      repo('C', 'c', WS_C, empty)
+    ];
+    const { mount, send } = setup(workspaces, async (type, payload) => {
+      if (payload.root_dir === WS_A) {
+        b.revision = 7;
+      }
+      return type === save
+        ? {
+            applied: true,
+            queue: {
+              ...empty,
+              revision: payload.expected_revision + 1,
+              placement_strategy: 'conservative'
+            }
+          }
+        : { queue: { ...b, revision: 8 } };
+    });
+    click(mount, '.mon-plan__strategy-open');
+    click(mount, '.mon-plan__conservative');
+
+    click(mount, '.mon-plan__save-strategy');
+    await flush();
+    expect(send.mock.calls).toEqual([write(WS_A, 5), write(WS_C, 5)]);
+    expect(result(mount, WS_B)).toBe('확인 필요');
+    expect(mount.querySelector('.mon-plan__retry-strategy:enabled')).toBeNull();
+    click(head(mount, WS_B), '.mon-plan__recheck-strategy');
+    await flush();
+    expect(result(mount, WS_B)).toBe('저장 실패');
+    click(mount, '.mon-plan__retry-strategy');
+    await flush();
+
+    expect(send.mock.calls.slice(2)).toEqual([
+      ['worker-placement-preview', { root_dir: WS_B, read_only: true }],
+      write(WS_B, 8)
+    ]);
+    expect(result(mount, WS_B)).toBe('저장됨');
+  });
+
+  test('guards an unknown write across individual, bulk and placement actions until a read succeeds', async () => {
+    const a = repo('A', 'a', WS_A, { placement_strategy: 'aggressive' });
+    let online = false;
+    const { mount, send } = setup([a], async () => {
+      if (!online) {
+        throw new Error('offline');
+      }
+      return {
+        queue: { ...a, revision: 6, placement_strategy: 'conservative' }
+      };
+    });
+    click(mount, '.mon-plan__open');
+    click(mount, '.mon-plan__conservative');
+    click(mount, '.mon-plan__save-strategy');
+    await flush();
+
+    expect(result(mount, WS_A)).toBe('확인 필요');
+    click(mount, '.mon-plan__save-strategy');
+    click(mount, '.worker-plan__save-strategy');
+    click(mount, '.mon-plan__apply-repo');
+    click(mount, '.mon-plan__apply-all');
+    click(mount, '.mon-plan__close');
+    click(mount, '.mon-plan__open');
+    await flush();
+    click(mount, '.mon-plan__conservative');
+    click(mount, '.mon-plan__save-strategy');
+    expect(result(mount, WS_A)).toBe('확인 필요');
+    online = true;
+    click(mount, '.mon-plan__recheck-strategy');
+    await flush();
+
+    expect(send.mock.calls.filter(([type]) => type === save)).toEqual([
+      write(WS_A, 5)
+    ]);
+    expect(
+      send.mock.calls
+        .slice(1)
+        .every(
+          ([type, payload]) =>
+            type === 'worker-placement-preview' && payload.read_only === true
+        )
+    ).toBe(true);
+    expect(mount.querySelector('.mon-plan__recheck-strategy')).toBeNull();
+    expect(strategy(mount, WS_A).value).toBe('conservative');
+    expect(mount.querySelector('.mon-plan__apply-all:enabled')).not.toBeNull();
+  });
+
+  test('locks the sending panel and leaves reopened choices and newer state intact when a late response arrives', async () => {
+    const a = repo('A', 'a', WS_A, { placement_strategy: 'aggressive' });
+    /** @type {(value: any) => void} */
+    let release = () => {};
+    const { mount, send } = setup(
+      [a],
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        })
+    );
+    click(mount, '.mon-plan__open');
+    click(mount, '.mon-plan__conservative');
+    click(mount, '.mon-plan__save-strategy');
+    expect(text(mount.querySelector('.mon-plan__strategy-bulk'))).toContain(
+      '저장 중 · 1/1'
+    );
+    expect(
+      mount.querySelector(
+        '.mon-plan__target-box:enabled, .worker-plan__strategy:enabled, .worker-plan__include:enabled, .mon-plan__apply-all:enabled, .mon-plan__apply-repo:enabled'
+      )
+    ).toBeNull();
+
+    click(mount, '.mon-plan__close');
+    a.revision = 9;
+    click(mount, '.mon-plan__open');
+    click(mount, '.mon-plan__conservative');
+    click(mount, '.mon-plan__save-strategy');
+    setTarget(mount, WS_A, false);
+    release({
+      applied: true,
+      queue: { ...a, revision: 6, placement_strategy: 'conservative' }
+    });
+    await flush();
+
+    expect(send.mock.calls).toEqual([write(WS_A, 5)]);
+    expect(strategy(mount, WS_A).value).toBe('conservative');
+    expect(text(head(mount, WS_A))).toContain('저장된 전략 · 적극적');
+    expect(
+      head(mount, WS_A).querySelector('.mon-plan__target-box')
+    ).toHaveProperty('checked', false);
+    expect(result(mount, WS_A)).toBe('');
+  });
+});
+
 describe('monitor queue header controls (UI-hf8v §3.2)', () => {
   test('counts the repositories with candidate entries on [전체 배치안]', () => {
     const { mount } = setup([
@@ -651,16 +1132,24 @@ describe('monitor placement panel (UI-hf8v §3.3, UI-5cmo §3.3)', () => {
     ).not.toBeNull();
   });
 
-  test('draws no panel frame at the top of the queue body', () => {
+  test('draws a single strategy bar before the first repository only in the full plan', () => {
     const { mount } = setup([repo('A', 'repo-a', WS_A)]);
 
+    click(mount, recommend(WS_A));
+    expect(mount.querySelector('.mon-plan__strategy-bulk')).toBeNull();
     click(mount, '.mon-plan__open');
 
     const body = /** @type {HTMLElement} */ (
       mount.querySelector('#monitor-queue .mon2-queue-body')
     );
     expect(mount.querySelector('.mon-plan__hd')).toBeNull();
-    expect(body.firstElementChild?.classList.contains('mon2-sec')).toBe(true);
+    expect(body.querySelectorAll('.mon-plan__strategy-bulk')).toHaveLength(1);
+    expect(
+      body.firstElementChild?.classList.contains('mon-plan__strategy-bulk')
+    ).toBe(true);
+    expect(
+      body.firstElementChild?.nextElementSibling?.classList.contains('mon2-sec')
+    ).toBe(true);
   });
 
   test('puts the summary row at the bottom of the queue body', () => {

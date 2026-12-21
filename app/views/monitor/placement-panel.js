@@ -16,15 +16,22 @@
  * 그 차례의 최신 큐에서 `sendPlacementBatch`를 부른다 — 그 사이 자리가 바뀐 후보는
  * 다시 계산한 자리로 넣고 결과 줄에 알린다(UI-teg1).
  *
- * @import { PlacementStatus } from '../../../server/placement/wire.js'
+ * @import { PlacementStatus, PlacementStrategy } from '../../../server/placement/wire.js'
+ * @import { StrategyOutcome } from '../../utils/placement/apply.js'
  * @import { PlacementPlan, PlannedPlacement } from '../../utils/placement/compute.js'
  */
 import { html } from 'lit-html';
 import {
   isPlacementStrategy,
+  placementStrategy,
   projectStatus
 } from '../../../server/placement/wire.js';
-import { sendPlacementBatch, sendReplan } from '../../utils/placement/apply.js';
+import {
+  readPlacementStrategy,
+  sendPlacementBatch,
+  sendPlacementStrategyResult,
+  sendReplan
+} from '../../utils/placement/apply.js';
 import {
   formatClockLocal,
   formatTimestampLocal
@@ -81,7 +88,30 @@ import {
 
 /**
  * @typedef {{ placed: number, relocated: string, skipped: string, stopped: null|{ id: string, why: string } }} RepoApplyResult
+ * @typedef {{ root_dir:string, revision:number, saved_strategy:PlacementStrategy, placement_strategy:PlacementStrategy }} StrategyTarget
+ * @typedef {{ target:StrategyTarget, status:StrategyOutcome|'unchanged', retryable:boolean }} StrategyRecord
  */
+
+const STRATEGY_RESULTS = {
+  unchanged: '변경 없음',
+  saved: '저장됨',
+  failed: '저장 실패',
+  unknown: '확인 필요'
+};
+
+/**
+ * @param {string} root_dir
+ * @param {PlacementPlan} plan
+ * @returns {StrategyTarget}
+ */
+function strategyTarget(root_dir, plan) {
+  return {
+    root_dir,
+    revision: plan.revision,
+    saved_strategy: placementStrategy(plan.saved_strategy),
+    placement_strategy: placementStrategy(plan.placement_strategy)
+  };
+}
 
 /**
  * @param {unknown} value
@@ -132,7 +162,13 @@ export function foldedStateCounts(status, rows) {
 export function createMonitorPlacementPanel(options) {
   const { transport, requestRender } = options;
   const refresh = createPlacementRefresh(options);
-  const strategy = createStrategyControls(options);
+  const strategy = createStrategyControls({
+    ...options,
+    onChange: forgetStrategyResult,
+    onSave: (root, plan) => {
+      void saveStrategies([strategyTarget(root, plan)], 'individual');
+    }
+  });
   let open = false;
   /** @type {{root_dir: string, id: string, plan: PlacementPlan|null, notice: string|null}|null} */
   let single = null;
@@ -156,6 +192,12 @@ export function createMonitorPlacementPanel(options) {
   const targets = new Map();
   /** @type {Map<string, RepoApplyResult>} */
   const results = new Map();
+  /** @type {Map<string, StrategyRecord>} */
+  const strategy_results = new Map();
+  /** @type {Set<string>} */
+  const checking = new Set();
+  /** @type {{ at: number, total: number, started: number }|null} */
+  let saving = null;
   /** @type {{ at: number, total: number }|null} */
   let applying = null;
   /**
@@ -163,6 +205,43 @@ export function createMonitorPlacementPanel(options) {
    * results or clear checks into a panel reopened after it started.
    */
   let generation = 0;
+
+  function locked() {
+    return applying !== null || saving?.started === generation;
+  }
+
+  /** @param {string} root */
+  function unconfirmed(root) {
+    return strategy_results.get(root)?.status === 'unknown';
+  }
+
+  /** @param {StrategyTarget} target */
+  function needsSave(target) {
+    return (
+      !unconfirmed(target.root_dir) &&
+      target.saved_strategy !== target.placement_strategy
+    );
+  }
+
+  /** @param {string} root */
+  function writeLocked(root) {
+    return applying !== null || saving !== null || unconfirmed(root);
+  }
+
+  /**
+   * Closing or editing clears a batch's retry intent, never the guard on an
+   * unresolved write.
+   *
+   * @param {string} root
+   */
+  function forgetStrategyResult(root) {
+    const record = strategy_results.get(root);
+    if (record?.status === 'unknown') {
+      record.retryable = false;
+    } else {
+      strategy_results.delete(root);
+    }
+  }
 
   /**
    * @param {string} root_dir
@@ -186,6 +265,15 @@ export function createMonitorPlacementPanel(options) {
     return map;
   }
 
+  /** @param {string} root */
+  function hasMaterial(root) {
+    const queue = objectOf(options.queueOf(root));
+    const status = queue.placement_status;
+    return (
+      (!!status && typeof status === 'object') || registrationAvailable(queue)
+    );
+  }
+
   /**
    * Visible repositories with judgments or a stored strategy, by name.
    *
@@ -194,14 +282,7 @@ export function createMonitorPlacementPanel(options) {
   function materialRepos() {
     return options
       .repos()
-      .filter((repo) => {
-        const queue = objectOf(options.queueOf(repo.root_dir));
-        const status = queue.placement_status;
-        return (
-          (!!status && typeof status === 'object') ||
-          registrationAvailable(queue)
-        );
-      })
+      .filter((repo) => hasMaterial(repo.root_dir))
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
@@ -215,7 +296,10 @@ export function createMonitorPlacementPanel(options) {
     const list = materialRepos();
     const seen = new Set(list.map((repo) => repo.root_dir));
     for (const repo of options.repos()) {
-      if (results.has(repo.root_dir) && !seen.has(repo.root_dir)) {
+      if (
+        (results.has(repo.root_dir) || unconfirmed(repo.root_dir)) &&
+        !seen.has(repo.root_dir)
+      ) {
         list.push(repo);
       }
     }
@@ -289,7 +373,9 @@ export function createMonitorPlacementPanel(options) {
    */
   function applicable() {
     return panelRepos()
-      .filter((repo) => !results.has(repo.root_dir))
+      .filter(
+        (repo) => !results.has(repo.root_dir) && !unconfirmed(repo.root_dir)
+      )
       .map((repo) => {
         const { plan } = planOf(repo.root_dir);
         return { repo, count: placementApplyCount(plan) };
@@ -315,6 +401,166 @@ export function createMonitorPlacementPanel(options) {
     checks.clear();
     targets.clear();
     results.clear();
+    for (const root of strategy_results.keys()) {
+      forgetStrategyResult(root);
+    }
+  }
+
+  /**
+   * @param {StrategyTarget[]} chosen
+   * @param {PlacementStrategy|null} value
+   */
+  function chooseStrategy(chosen, value) {
+    if (locked()) {
+      return;
+    }
+    for (const { root_dir, placement_strategy } of chosen) {
+      if (value === null) {
+        strategy.reset(root_dir);
+        forgetStrategyResult(root_dir);
+      } else if (value !== placement_strategy) {
+        strategy.select(root_dir, value);
+      }
+    }
+    requestRender();
+  }
+
+  /**
+   * @param {StrategyTarget} target
+   * @param {boolean} read_only
+   * @returns {Promise<StrategyOutcome>}
+   */
+  async function requestStrategy(target, read_only) {
+    const { root_dir } = target;
+    if (!transport) {
+      return 'unknown';
+    }
+    const request = read_only
+      ? readPlacementStrategy
+      : sendPlacementStrategyResult;
+    const started = generation;
+    let stale = false;
+    const outcome = await request(transport, root_dir, target, (queue) => {
+      if (
+        !Number.isInteger(queue.revision) ||
+        queue.revision < options.queueOf(root_dir).revision ||
+        !isPlacementStrategy(queue.placement_strategy)
+      ) {
+        stale = true;
+        return;
+      }
+      options.adopt(root_dir, queue);
+    });
+    return stale && (read_only || started === generation) ? 'unknown' : outcome;
+  }
+
+  /** @param {string} root */
+  async function recheckStrategy(root) {
+    const record = strategy_results.get(root);
+    if (record?.status !== 'unknown' || checking.has(root)) {
+      return;
+    }
+    const started = generation;
+    checking.add(root);
+    requestRender();
+    try {
+      record.status = await requestStrategy(record.target, true);
+      if (started !== generation && record.status !== 'unknown') {
+        strategy_results.delete(root);
+      }
+    } finally {
+      checking.delete(root);
+      requestRender();
+    }
+  }
+
+  /**
+   * Recheck the original selection before each write. A panel reopened while
+   * this batch is in flight owns a separate set of checks and drafts.
+   *
+   * @param {StrategyTarget} target
+   * @param {number} started
+   * @param {boolean} individual
+   */
+  function stillCurrent(target, started, individual) {
+    const { root_dir, revision, saved_strategy, placement_strategy } = target;
+    const queue = options.queueOf(root_dir);
+    return (
+      options.repos().some((repo) => repo.root_dir === root_dir) &&
+      hasMaterial(root_dir) &&
+      !results.has(root_dir) &&
+      !unconfirmed(root_dir) &&
+      queue.revision === revision &&
+      placementStrategy(queue.placement_strategy) === saved_strategy &&
+      (generation !== started ||
+        ((individual || isTarget(root_dir)) &&
+          strategy.selected(root_dir, queue) === placement_strategy))
+    );
+  }
+
+  /**
+   * @param {StrategyTarget[]} chosen
+   * @param {'save'|'retry'|'individual'} action
+   */
+  async function saveStrategies(chosen, action) {
+    if (!transport || applying || saving || !open) {
+      return;
+    }
+    const batch = chosen.filter(needsSave);
+    if (!batch.length) {
+      return;
+    }
+    const started = generation;
+    const individual = action === 'individual';
+    if (action === 'save') {
+      for (const record of strategy_results.values()) {
+        record.retryable = false;
+      }
+      for (const target of chosen) {
+        if (
+          !unconfirmed(target.root_dir) &&
+          target.saved_strategy === target.placement_strategy
+        ) {
+          strategy_results.set(target.root_dir, {
+            target,
+            status: 'unchanged',
+            retryable: false
+          });
+        }
+      }
+    }
+    try {
+      for (const [index, target] of batch.entries()) {
+        const root = target.root_dir;
+        saving = { at: index + 1, total: batch.length, started };
+        requestRender();
+        const status = stillCurrent(target, started, individual)
+          ? await requestStrategy(target, false)
+          : 'unknown';
+        const current = generation === started;
+        if (current || status === 'unknown') {
+          strategy_results.set(root, {
+            target,
+            status,
+            retryable: current && !individual
+          });
+        }
+        if (current && status === 'saved') {
+          strategy.reset(root);
+        }
+        if (current && individual) {
+          options.showToast(
+            status === 'saved'
+              ? '배치 전략을 저장했습니다'
+              : '전략 저장을 확인하지 못했습니다. 최신 배치안을 확인하세요',
+            status === 'saved' ? 'success' : 'warning'
+          );
+        }
+      }
+    } finally {
+      saving = null;
+      requestRender();
+    }
   }
 
   /**
@@ -325,13 +571,13 @@ export function createMonitorPlacementPanel(options) {
    * @param {MonitorPlacementRepo[]} repos
    */
   async function apply(repos) {
-    if (!transport || applying !== null || strategy.saving) {
+    if (!transport || applying !== null || saving) {
       return;
     }
     /** @type {Array<{ repo: MonitorPlacementRepo, order: import('../worker/placement.js').PlacementOrder, shown: PlannedPlacement[],plan:PlacementPlan }>} */
     const targets = [];
     for (const repo of repos) {
-      if (results.has(repo.root_dir)) {
+      if (results.has(repo.root_dir) || unconfirmed(repo.root_dir)) {
         continue;
       }
       const order = orderOf(repo.root_dir);
@@ -402,6 +648,7 @@ export function createMonitorPlacementPanel(options) {
       }
       if (generation === started) {
         strategy.reset(root_dir);
+        forgetStrategyResult(root_dir);
         results.set(root_dir, result);
         if (result.stopped === null && !result.skipped) {
           checks.delete(root_dir);
@@ -426,7 +673,7 @@ export function createMonitorPlacementPanel(options) {
   }
 
   async function applySingle() {
-    if (!transport || !single || applying || strategy.saving) {
+    if (!transport || !single || writeLocked(single.root_dir)) {
       return;
     }
     const selected = single;
@@ -547,6 +794,36 @@ export function createMonitorPlacementPanel(options) {
     </div>`;
   }
 
+  /** @param {string} root */
+  function strategyResultTemplate(root) {
+    const record = strategy_results.get(root);
+    if (!record) {
+      return '';
+    }
+    const { status } = record;
+    const revision = options.queueOf(root)?.revision;
+    return html`<span
+        class="mon-plan__strategy-result"
+        role="status"
+        data-status=${status}
+        >${STRATEGY_RESULTS[status]}</span
+      >
+      ${(status === 'failed' || status === 'unknown') &&
+      Number.isInteger(revision)
+        ? html`<span>현재 판본 ${revision}</span>`
+        : ''}
+      ${status === 'unknown'
+        ? html` <button
+            type="button"
+            class="op-btn mon-plan__recheck-strategy"
+            ?disabled=${checking.has(root) || !!saving || !!applying}
+            @click=${() => recheckStrategy(root)}
+          >
+            ${checking.has(root) ? '확인 중' : '최신 전략 확인'}
+          </button>`
+        : ''}`;
+  }
+
   /**
    * One repository's line under its repo group head (UI-golv): the `적용 대상`
    * check, the counts, the judging progress and time, and `[이 레포만 적용]` —
@@ -560,15 +837,15 @@ export function createMonitorPlacementPanel(options) {
     if (result) {
       return resultHeadTemplate(repo, result);
     }
-    const material = planOf(repo.root_dir);
-    const queue = options.queueOf(repo.root_dir);
-    const busy = applying !== null || strategy.saving;
-    const controls = strategy.template(repo.root_dir, material.plan, busy);
-    if (material.ready.length === 0) {
+    if (!hasMaterial(repo.root_dir)) {
       return html`<div class="mon-plan__head" data-root-dir=${repo.root_dir}>
-        ${controls}
+        ${strategyResultTemplate(repo.root_dir)}
       </div>`;
     }
+    const material = planOf(repo.root_dir);
+    const queue = options.queueOf(repo.root_dir);
+    const busy = locked();
+    const write_locked = writeLocked(repo.root_dir);
     const progress = judgingProgress(queue);
     const latest = latestJudgedAt(queue);
     displayed.set(repo.root_dir, material.plan);
@@ -580,7 +857,7 @@ export function createMonitorPlacementPanel(options) {
     >
       <label
         class="ui-field mon-plan__target"
-        title="[선택한 레포 적용]이 이 레포를 보낼지 정합니다"
+        title="일괄 전략 변경과 배치에 이 레포를 포함합니다"
       >
         <input
           type="checkbox"
@@ -592,40 +869,43 @@ export function createMonitorPlacementPanel(options) {
         적용 대상
       </label>
       ${on ? '' : html`<span class="mon-plan__off">적용 대상에서 뺌</span>`}
-      <span class="mon-plan__count"
-        >추천
-        ${registrationAvailable(queue)
-          ? material.base.order.filter((row) => !row.fallback).length
-          : material.ready.length}
-        /
-        ${registrationAvailable(queue)
-          ? material.ready.length
-          : Object.keys(material.status).length}</span
-      >
-      ${progress
-        ? html`<span class="mon-plan__progress"
-            >jev ${progress.done}/${progress.total}</span
-          >`
+      ${material.ready.length
+        ? html` <span class="mon-plan__count"
+              >추천
+              ${registrationAvailable(queue)
+                ? material.base.order.filter((row) => !row.fallback).length
+                : material.ready.length}
+              /
+              ${registrationAvailable(queue)
+                ? material.ready.length
+                : Object.keys(material.status).length}</span
+            >
+            ${progress
+              ? html`<span class="mon-plan__progress"
+                  >jev ${progress.done}/${progress.total}</span
+                >`
+              : ''}
+            ${typeof latest === 'number'
+              ? html`<span
+                  class="mon-plan__time"
+                  title=${`마지막 jev 판정 ${formatTimestampLocal(latest)}`}
+                  >판정 ${formatClockLocal(latest)}</span
+                >`
+              : ''}
+            <button
+              type="button"
+              class="op-btn op-btn--primary mon-plan__apply-repo"
+              data-root-dir=${repo.root_dir}
+              ?disabled=${count === 0 || write_locked}
+              title=${mode === 'replan'
+                ? '이 저장소의 대기열 순서를 한 번에 반영합니다'
+                : '체크한 후보를 기존 대기열 뒤에 넣습니다'}
+            >
+              이 레포만 적용 (${count})
+            </button>`
         : ''}
-      ${typeof latest === 'number'
-        ? html`<span
-            class="mon-plan__time"
-            title=${`마지막 jev 판정 ${formatTimestampLocal(latest)}`}
-            >판정 ${formatClockLocal(latest)}</span
-          >`
-        : ''}
-      <button
-        type="button"
-        class="op-btn op-btn--primary mon-plan__apply-repo"
-        data-root-dir=${repo.root_dir}
-        ?disabled=${count === 0 || busy}
-        title=${mode === 'replan'
-          ? '이 저장소의 대기열 순서를 한 번에 반영합니다'
-          : '체크한 후보를 기존 대기열 뒤에 넣습니다'}
-      >
-        이 레포만 적용 (${count})
-      </button>
-      ${controls}
+      ${strategy.template(repo.root_dir, material.plan, busy, write_locked)}
+      ${strategyResultTemplate(repo.root_dir)}
     </div>`;
   }
 
@@ -639,7 +919,7 @@ export function createMonitorPlacementPanel(options) {
    * @returns {import('lit-html').TemplateResult|''}
    */
   function repoBlockTemplate(repo) {
-    if (results.has(repo.root_dir)) {
+    if (results.has(repo.root_dir) || !hasMaterial(repo.root_dir)) {
       return '';
     }
     const material = planOf(repo.root_dir);
@@ -703,6 +983,7 @@ export function createMonitorPlacementPanel(options) {
     resetRefresh: refresh.reset,
     // Freeze one calculation for both the card and its lane in this render.
     preparePreview() {
+      displayed.clear();
       if (single) {
         const plan = singlePlan(single.root_dir, single.id);
         if (plan) {
@@ -847,7 +1128,7 @@ export function createMonitorPlacementPanel(options) {
         {
           id,
           plan,
-          busy: !!applying || strategy.saving,
+          busy: writeLocked(root_dir),
           notice
         },
         allow
@@ -898,7 +1179,7 @@ export function createMonitorPlacementPanel(options) {
       if (!open || results.has(root_dir)) {
         return null;
       }
-      return { busy: applying !== null || strategy.saving, root_dir };
+      return { busy: locked(), root_dir };
     },
     /**
      * Whether a repository's `적용 대상` box is off while the panel is open —
@@ -940,6 +1221,81 @@ export function createMonitorPlacementPanel(options) {
       const repo = panelRepos().find((item) => item.root_dir === root_dir);
       return repo ? repoBlockTemplate(repo) : '';
     },
+    // The heads populate displayed in the exact order shown, including ties.
+    strategyTemplate() {
+      if (!open) {
+        return '';
+      }
+      const chosen = [...displayed]
+        .filter(([root]) => isTarget(root))
+        .map(([root, plan]) => strategyTarget(root, plan));
+      const changed = chosen.filter(needsSave);
+      const retry = changed.filter(({ root_dir, placement_strategy }) => {
+        const record = strategy_results.get(root_dir);
+        return (
+          record?.status === 'failed' &&
+          record.retryable &&
+          record.target.placement_strategy === placement_strategy
+        );
+      });
+      const disabled = !chosen.length || locked();
+      const busy = !!saving || !!applying || !transport;
+      return html`<div
+        class="mon-plan__strategy-bulk"
+        role="group"
+        aria-label="선택한 레포 배치 전략"
+      >
+        <span class="mon-plan__strategy-count" aria-live="polite"
+          >선택 ${chosen.length}개 레포 · 변경 ${changed.length}개</span
+        >
+        <button
+          class="op-btn mon-plan__conservative"
+          type="button"
+          ?disabled=${disabled}
+          @click=${() => chooseStrategy(chosen, 'conservative')}
+        >
+          보수적
+        </button>
+        <button
+          class="op-btn mon-plan__aggressive"
+          type="button"
+          ?disabled=${disabled}
+          @click=${() => chooseStrategy(chosen, 'aggressive')}
+        >
+          적극적
+        </button>
+        <button
+          class="op-btn mon-plan__restore"
+          type="button"
+          ?disabled=${disabled}
+          @click=${() => chooseStrategy(chosen, null)}
+        >
+          레포별 설정 유지
+        </button>
+        <button
+          class="op-btn op-btn--primary mon-plan__save-strategy"
+          type="button"
+          aria-label="선택한 레포 전략만 저장"
+          ?disabled=${busy || !changed.length}
+          @click=${() => saveStrategies(chosen, 'save')}
+        >
+          전략만 저장
+        </button>
+        ${retry.length
+          ? html`<button
+              class="op-btn mon-plan__retry-strategy"
+              type="button"
+              ?disabled=${busy}
+              @click=${() => saveStrategies(retry, 'retry')}
+            >
+              실패한 레포만 다시 저장
+            </button>`
+          : ''}
+        <span role="status"
+          >${saving ? `저장 중 · ${saving.at}/${saving.total} 레포` : ''}</span
+        >
+      </div>`;
+    },
     /**
      * The summary row at the bottom of the queue-lane body (UI-5cmo §3.3):
      * the target count line, `[선택한 레포 적용]` and the close `✕`. Nothing
@@ -962,7 +1318,7 @@ export function createMonitorPlacementPanel(options) {
         <button
           type="button"
           class="op-btn op-btn--primary mon-plan__apply-all"
-          ?disabled=${total === 0 || applying !== null || strategy.saving}
+          ?disabled=${total === 0 || applying !== null || !!saving}
           title="적용 대상으로 고른 레포 중 체크한 자리가 있는 레포를 이름순으로 하나씩 적용합니다"
         >
           선택한 레포 적용
@@ -1044,9 +1400,16 @@ export function createMonitorPlacementPanel(options) {
           } else {
             reset();
           }
-          if (open && !toggle.classList.contains('mon-plan__strategy-open')) {
+          if (open) {
             const started = generation;
             for (const repo of materialRepos()) {
+              if (unconfirmed(repo.root_dir)) {
+                void recheckStrategy(repo.root_dir);
+                continue;
+              }
+              if (toggle.classList.contains('mon-plan__strategy-open')) {
+                continue;
+              }
               const queue = options.queueOf(repo.root_dir);
               if (
                 !Object.keys(queue.placement_status || {}).length &&
@@ -1127,7 +1490,7 @@ export function createMonitorPlacementPanel(options) {
       // and a dotted card's checkbox are not cards: a click inside them must
       // not fall through to the card's open-detail default.
       return !!target.closest(
-        '.mon-plan__head, .mon-plan__repo, .mon-plan__summary, .mon-plan-controls, .worker-card--preview'
+        '.mon-plan__head, .mon-plan__repo, .mon-plan__summary, .mon-plan__strategy-bulk, .mon-plan-controls, .worker-card--preview'
       );
     },
     /**
@@ -1146,7 +1509,7 @@ export function createMonitorPlacementPanel(options) {
       );
       if (target_box) {
         const root_dir = target_box.dataset.rootDir || '';
-        if (root_dir) {
+        if (root_dir && !locked()) {
           targets.set(root_dir, target_box.checked);
           requestRender();
         }
@@ -1160,7 +1523,7 @@ export function createMonitorPlacementPanel(options) {
       }
       const root_dir = box.dataset.rootDir || '';
       const id = box.dataset.beadId || '';
-      if (root_dir && id) {
+      if (root_dir && id && !locked()) {
         checksOf(root_dir).set(id, box.checked);
         rerenderPlacementCheck(box, requestRender);
       }
