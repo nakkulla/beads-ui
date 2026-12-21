@@ -577,19 +577,39 @@ export function createPrPoller(deps) {
     const session_row =
       external_row !== null ||
       queue.pr_wait.some((row) => row.bead_id === bead_id && row.external);
+    const intent = queue.completion_intents?.[bead_id];
+    // A held session has no Worker attempt to seed the replacement head.
+    const replacement =
+      intent?.session_pr === true &&
+      intent.phase === 'holding' &&
+      intent.hold?.cause === 'verify_failure' &&
+      intent.hold.head_sha !== null &&
+      intent.hold.head_sha === intent.subject.head_sha &&
+      intent.hold.head_sha !== pr.head_sha &&
+      intent.subject.pr_url === pr.url &&
+      intent.target_base === pr.base_ref &&
+      pr.url === ref.url &&
+      pr.state === 'OPEN' &&
+      !repair?.reservation &&
+      !queue.merge_shelved?.[bead_id];
     /** @type {string|null|undefined} */
     let session_base_sha;
-    if (
-      session_row &&
-      queue.auto_merge &&
-      !queue.completion_intents?.[bead_id]
-    ) {
+    if (session_row && queue.auto_merge && (!intent || replacement)) {
       const prior = deps.observations.get(workspace, bead_id);
+      // A deferred verification has a target before it has a receipt.
+      const verification_base =
+        prior?.verification_base_sha ??
+        (prior?.verify?.head_sha === pr.head_sha
+          ? prior.verify.effective_base_sha
+          : null);
       if (
         prior?.pr?.url === pr.url &&
         prior.pr.head_sha === pr.head_sha &&
         prior.pr.base_ref === pr.base_ref &&
-        typeof prior.session_base_sha === 'string'
+        typeof prior.session_base_sha === 'string' &&
+        (!replacement ||
+          !verification_base ||
+          verification_base === prior.session_base_sha)
       ) {
         session_base_sha = prior.session_base_sha;
       } else {

@@ -1,9 +1,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  assert,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi
+} from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createAutoMerge } from './auto-merge.js';
+import { createPrPoller } from './pr-poller.js';
 import { createQueueStore } from './queue-store.js';
 import { getWorkerRuntime } from './runtime.js';
 
@@ -126,6 +135,203 @@ function enroller(store, input = {}) {
     listeners
   };
 }
+
+describe('세션 PR 검증 보류 뒤 수정 커밋', () => {
+  const bead_id = 'UI-held-session';
+  const pr_url = 'https://github.com/o/r/pull/981';
+  const fixed = 'c'.repeat(40);
+  const base = 'b'.repeat(40);
+
+  afterEach(() => {
+    getWorkerRuntime().externalPrs.clear();
+    getWorkerRuntime().prObservations.clear();
+  });
+
+  function heldSession() {
+    const file = path.join(tmp_state, 'queue.json');
+    const pair = { pr_url, head_sha: HEAD };
+    const old_base = 'd'.repeat(40);
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        ...createQueueStore().snapshot(WS),
+        auto_merge: true,
+        completion_intents: {
+          [bead_id]: {
+            session_pr: true,
+            phase: 'gating',
+            target_base: 'main',
+            subject: {
+              role: 'root',
+              bead_id,
+              ...pair,
+              base_sha: old_base,
+              merged_sha: null
+            },
+            active_op: null,
+            terminal_reason: null,
+            reverify_uses: [{ ...pair, used_at: 1, line: 'retry' }],
+            reverify_results: [{ ...pair, outcome: 'held', at: 2 }]
+          }
+        },
+        verify_repairs: { [pr_url]: { bead_id, count: 2, reservation: null } }
+      })
+    );
+    const { externalPrs, prObservations: observations } = getWorkerRuntime();
+    externalPrs.replace(WS, [{ bead_id, pr_url, pr_number: 981 }]);
+    const gitRun = vi.fn(async () => ({
+      code: 0,
+      stdout: `${base}\trefs/heads/main\n`,
+      stderr: ''
+    }));
+    function start() {
+      const store = createQueueStore({ filePathFor: () => file });
+      const auto = createAutoMerge({
+        workspace: WS,
+        store,
+        verifyState: () => verifyPolicy('present')
+      });
+      const poller = createPrPoller({
+        workspace: WS,
+        repo: WS,
+        store,
+        observations,
+        gitRun,
+        getSubscriberCount: () => 0,
+        external: { refresh: async () => {}, list: () => externalPrs.list(WS) },
+        gh: {
+          repoSlug: async () => 'o/r',
+          prDetail: async () => ({
+            state: 'ok',
+            data: {
+              number: 981,
+              url: pr_url,
+              state: 'OPEN',
+              mergeable: 'MERGEABLE',
+              merge_state_status: 'CLEAN',
+              head_ref: bead_id,
+              head_sha: fixed,
+              base_ref: 'main'
+            }
+          })
+        },
+        readIssue: async () => ({ metadata: { route: 'quick_fix' } })
+      });
+      return { store, auto, poller };
+    }
+    const running = start();
+    const held = running.store.holdCompletionIntent(WS, {
+      root_bead_id: bead_id,
+      hold: {
+        class: 'pre_merge_hold',
+        cause: 'verify_failure',
+        reason: 'script_failed',
+        operation_id: 'failed',
+        summary: null,
+        log_path: null,
+        head_sha: HEAD,
+        base_sha: old_base,
+        at: 2,
+        comment_at: null
+      }
+    });
+    expect(held.ok).toBe(true);
+    function pass() {
+      observations.recordVerify(WS, bead_id, {
+        head_sha: fixed,
+        effective_base_sha: base,
+        ok: true,
+        reason: 'ok',
+        at: 3
+      });
+    }
+    return {
+      ...running,
+      before: held.queue,
+      start,
+      observations,
+      gitRun,
+      pass
+    };
+  }
+
+  test('검증 통과 뒤 한 번만 등록하고 재시작해도 기존 요청과 수리 기록을 유지한다', async () => {
+    const h = heldSession();
+    await h.poller.tick();
+    expect(h.auto.enroll().queued).toBe(0);
+
+    h.pass();
+    const enrolled = h.auto.enroll();
+    await h.poller.tick();
+    h.auto.scan();
+    h.observations.clear();
+    const restarted = h.start();
+    await restarted.poller.tick();
+    h.pass();
+    restarted.auto.scan();
+
+    expect(enrolled.queued).toBe(1);
+    const saved = restarted.store.snapshot(WS);
+    expect(saved.merge_queue).toMatchObject([
+      {
+        bead_id,
+        authority: {
+          source: 'automatic',
+          requested_head_sha: fixed,
+          target_base: 'main'
+        }
+      }
+    ]);
+    expect(saved.completion_intents).toEqual(h.before.completion_intents);
+    expect(saved.verify_repairs).toEqual(h.before.verify_repairs);
+    expect(h.gitRun).toHaveBeenCalledTimes(2);
+  });
+
+  test('대기열에서 검증할 때도 기준이 바뀌면 새 기준을 확인한 뒤 등록한다', async () => {
+    const h = heldSession();
+    h.gitRun.mockResolvedValueOnce({
+      code: 0,
+      stdout: `${'e'.repeat(40)}\trefs/heads/main\n`,
+      stderr: ''
+    });
+    await h.poller.tick();
+    const pr = h.observations.get(WS, bead_id)?.pr;
+    assert(pr);
+    h.observations.recordVerifyTarget(WS, bead_id, pr, base, true);
+
+    const invalid = h.auto.enroll();
+    await h.poller.tick();
+    const recovered = h.auto.enroll();
+
+    expect(invalid.queued).toBe(0);
+    expect(recovered.queued).toBe(1);
+  });
+
+  test.each([
+    { problem: '조회 실패', code: 1, stdout: '' },
+    { problem: '다른 브랜치', code: 0, stdout: `${base}\trefs/heads/other\n` },
+    {
+      problem: '검증과 다른 기준 커밋',
+      code: 0,
+      stdout: `${'e'.repeat(40)}\trefs/heads/main\n`
+    }
+  ])(
+    '$problem 뒤 기준이 확인된 관측으로 복구한다',
+    async ({ code, stdout }) => {
+      const h = heldSession();
+      h.gitRun.mockResolvedValueOnce({ code, stdout, stderr: '' });
+
+      await h.poller.tick();
+      h.pass();
+      const invalid = h.auto.enroll();
+      await h.poller.tick();
+      const recovered = h.auto.enroll();
+
+      expect(invalid.queued).toBe(0);
+      expect(recovered.queued).toBe(1);
+    }
+  );
+});
 
 describe('worker/auto-merge — 편입 (UI-yk55 §4.2)', () => {
   test.each([

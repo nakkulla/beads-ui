@@ -1184,29 +1184,72 @@ describe('worker/pr-poller — external PR rows (UI-7agi §1)', () => {
     expect(observations.get('/ws', 'UI-1')?.session_base_sha).toBe(BASE_SHA);
   });
 
-  test('skips the base-tip lookup for a session PR with a completion intent', async () => {
-    const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
-      code: 1,
-      stdout: '',
-      stderr: args.join(' ')
-    }));
-    const { poller } = makePoller({
+  test.each([
+    { name: 'existing intent', intent: { phase: 'gating' } },
+    { name: 'held head', pr: { head_sha: SHA } },
+    {
+      name: 'other PR',
+      intent: {
+        subject: { pr_url: 'https://github.com/o/r/pull/1', head_sha: SHA }
+      }
+    },
+    { name: 'other base', intent: { target_base: 'release' } },
+    {
+      name: 'missing held head',
+      intent: { hold: { cause: 'verify_failure', head_sha: null } }
+    },
+    { name: 'other origin', origin: 'other/r' },
+    { name: 'closed', pr: { state: 'CLOSED' } },
+    { name: 'shelved', queue: { merge_shelved: { 'UI-1': { at: 1 } } } },
+    { name: 'paused', intent: { phase: 'paused' } },
+    { name: 'needs human', intent: { phase: 'needs_human' } },
+    {
+      name: 'repair reserved',
       queue: {
-        ...queueOf({ pr_wait: [] }),
-        auto_merge: true,
-        completion_intents: { 'UI-1': { session_pr: true } }
-      },
-      external: externalOf([{ bead_id: 'UI-1' }]),
-      originSlug: 'o/r',
-      gitRun
-    });
+        verify_repairs: {
+          [PR_URL]: { bead_id: 'UI-1', reservation: { attempt_id: 'repair' } }
+        }
+      }
+    },
+    { name: 'auto merge off', queue: { auto_merge: false } },
+    { name: 'non-session intent', intent: { session_pr: false } }
+  ])(
+    'skips the session base lookup for $name',
+    async ({ intent, pr, queue, origin }) => {
+      const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
+        code: 1,
+        stdout: '',
+        stderr: args.join(' ')
+      }));
+      const { poller } = makePoller({
+        queue: {
+          ...queueOf({ pr_wait: [] }),
+          auto_merge: true,
+          ...queue,
+          completion_intents: {
+            'UI-1': {
+              session_pr: true,
+              phase: 'holding',
+              subject: { pr_url: PR_URL, head_sha: SHA },
+              target_base: 'main',
+              hold: { cause: 'verify_failure', head_sha: SHA },
+              ...intent
+            }
+          }
+        },
+        external: externalOf([{ bead_id: 'UI-1' }]),
+        originSlug: origin ?? 'o/r',
+        detail: { state: 'ok', data: detailOf({ head_sha: NEW_SHA, ...pr }) },
+        gitRun
+      });
 
-    await poller.tick();
+      await poller.tick();
 
-    expect(gitRun.mock.calls.some(([args]) => args[0] === 'ls-remote')).toBe(
-      false
-    );
-  });
+      expect(gitRun.mock.calls.some(([args]) => args[0] === 'ls-remote')).toBe(
+        false
+      );
+    }
+  );
 
   test.each([
     { same_pr: true, reserved: false, dropped: true },

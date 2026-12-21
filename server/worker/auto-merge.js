@@ -203,6 +203,18 @@ export function createAutoMerge(deps) {
           c.external
         );
         if (completion) {
+          // The origin lookup and verification can straddle a base update.
+          const intent = snapshot.completion_intents[c.bead_id];
+          if (
+            c.external &&
+            intent?.session_pr &&
+            intent.phase === 'holding' &&
+            completion.subject.merged_sha === null &&
+            verify_policy.declaration_state === 'present' &&
+            completion.subject.base_sha !== verify_policy.base_sha
+          ) {
+            continue;
+          }
           const target_base = c.review_hold ? baseRef(c.bead_id) : null;
           const observed_at = c.review_hold ? observedAt(c.bead_id) : null;
           if (

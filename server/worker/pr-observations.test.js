@@ -73,9 +73,10 @@ describe('worker/pr-observations', () => {
     expect(store.snapshot('/ws', true)['UI-1'].verify?.operation_id).toBe(
       'selected'
     );
+    expect(store.get('/ws', 'UI-1')?.verify?.operation_id).toBe('selected');
   });
 
-  test('keeps a newer head in the display after an older PR read finishes', () => {
+  test('keeps the newer head for display and enrollment when an old base lookup finishes late', () => {
     const store = createPrObservationStore();
     const older = prOf();
     const latest = prOf({ head_sha: 'b'.repeat(40) });
@@ -88,9 +89,12 @@ describe('worker/pr-observations', () => {
 
     store.record('/ws', 'UI-1', {
       pr: older,
+      session_base_sha: 'c'.repeat(40),
       review_receipt: { head_sha: SHA, state: 'missing' }
     });
 
+    expect(store.get('/ws', 'UI-1')?.pr?.head_sha).toBe(latest.head_sha);
+    expect(store.snapshot('/ws')['UI-1'].session_base_sha).toBeUndefined();
     const shown = store.snapshot('/ws', true)['UI-1'];
     expect(shown.pr?.head_sha).toBe(latest.head_sha);
     expect(shown.review_action).toBeUndefined();

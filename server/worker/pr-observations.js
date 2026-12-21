@@ -296,10 +296,10 @@ export function createPrObservationStore(options = {}) {
             ? { session_base_sha: prior.session_base_sha }
             : {})
       };
-      if (!input.presentation_only) {
-        lane.set(bead_id, next);
-      }
       if (!current || order >= current.pr_order) {
+        if (!input.presentation_only) {
+          lane.set(bead_id, next);
+        }
         display.set(key, {
           entry: { ...next, verify: shown ? shown.verify : next.verify },
           pr_order: order,
@@ -318,7 +318,9 @@ export function createPrObservationStore(options = {}) {
      * @param {number} [order]
      */
     recordVerify(workspace, bead_id, verify, order = ++sequence) {
-      if (discarding.has(discardKey(workspace, bead_id))) {
+      const key = discardKey(workspace, bead_id);
+      const current = display.get(key);
+      if (discarding.has(key) || (current && order < current.verify_order)) {
         return;
       }
       const lane = laneFor(workspace);
@@ -327,13 +329,10 @@ export function createPrObservationStore(options = {}) {
         ...(prior || emptyEntry(bead_id)),
         verify
       });
-      const key = discardKey(workspace, bead_id);
-      const current = display.get(key);
       const shown = current?.entry;
       if (
         current &&
         shown &&
-        order >= current.verify_order &&
         shown.pr?.head_sha === verify.head_sha &&
         (!shown.verification_base_sha ||
           shown.verification_base_sha === verify.effective_base_sha) &&
