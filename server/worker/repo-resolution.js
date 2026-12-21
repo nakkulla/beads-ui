@@ -415,23 +415,64 @@ export function currentResolutionItem(queue, group, item) {
  * @param {Queue} queue
  * @param {InteractiveSession} record
  */
+function matchingOpening(queue, record) {
+  const group =
+    record.shared_kind && queue.repo_resolutions?.[record.shared_kind];
+  const active = group?.active;
+  if (
+    !group ||
+    !active ||
+    active.opening_id !== record.opening_id ||
+    active.item.row !== record.bead_id ||
+    active.provider !== record.provider ||
+    !record.session_id ||
+    active.session_id !== record.session_id ||
+    active.reason
+  ) {
+    return null;
+  }
+  return { group, active };
+}
+
+/**
+ * @param {Queue} queue
+ * @param {InteractiveSession} record
+ */
 export function resolutionMatches(queue, record) {
   if (!record.shared_kind) {
     return true;
   }
-  const group = queue.repo_resolutions?.[record.shared_kind];
-  const active = group?.active;
+  const match = matchingOpening(queue, record);
+  if (!match) {
+    return false;
+  }
+  const { group, active } = match;
   return (
-    !!group &&
-    !!active &&
-    active.opening_id === record.opening_id &&
-    active.item.row === record.bead_id &&
-    active.provider === record.provider &&
-    !!record.session_id &&
-    active.session_id === record.session_id &&
-    !active.reason &&
     !active.closed.includes(record.bead_id) &&
     !!currentResolutionItem(queue, group, active.item)
+  );
+}
+
+/**
+ * A closed Bead alone does not prove the Worker finished cleanup.
+ *
+ * @param {Queue} queue
+ * @param {InteractiveSession} record
+ */
+export function resolutionCompleted(queue, record) {
+  const match = matchingOpening(queue, record);
+  if (
+    !match ||
+    match.group.blocked ||
+    match.group.pending.length ||
+    match.active.launched_at !== record.launched_at
+  ) {
+    return false;
+  }
+  const done = new Set(queue.done.map((row) => row.bead_id));
+  return (
+    done.has(record.bead_id) &&
+    match.active.item.beads.every((id) => done.has(id))
   );
 }
 

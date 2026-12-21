@@ -11761,6 +11761,182 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
     );
   });
 
+  /** @param {string} [scenario] */
+  function restoredSharedCodex(scenario = '') {
+    const row = FORMAT.result_record_row;
+    const opening_id = 'fresh';
+    const session_id = 'fork-session';
+    const original = makeQueueStore();
+    const item = {
+      row,
+      kind: 'verify',
+      stage: 'verify',
+      id: 'incident',
+      pin: 'original',
+      operation_id: null,
+      beads: scenario === '같은 실행의 다른 대상' ? [row, 'F-two'] : [row],
+      early: false,
+      summary: {}
+    };
+    const file = queueFilePath(WS);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        done:
+          scenario === '이슈만 닫힘' ? [] : [{ bead_id: row, added_at: 940 }],
+        repo_resolutions: {
+          verify: {
+            repo: WS,
+            kind: 'verify',
+            pending:
+              scenario === '다른 실패 대기'
+                ? [{ ...item, id: 'other', row: 'F-two', beads: ['F-two'] }]
+                : [],
+            history: [],
+            links: [],
+            active: {
+              item,
+              opening_id,
+              session_id,
+              provider: 'codex',
+              launched_at: 500,
+              recovered: false,
+              closed: [row]
+            }
+          }
+        }
+      })
+    );
+    const line = '워커가 이어감 · 검증 완료';
+    const text = line + '\n' + resultWire({ kind: 'handoff' });
+    original.recordInteractiveSession(WS, {
+      bead_id: row,
+      kind: 'resolve',
+      shared_kind: 'verify',
+      opening_id,
+      provider: 'codex',
+      session_id,
+      pane_id: '%7',
+      tmux_session: 'dev',
+      tmux_window: 'verify',
+      cwd: WS,
+      launched_at: 500,
+      state: 'live',
+      conversation: { stop: '검증 실패', ...FORMAT },
+      last_message_read_at: 950,
+      last_message: {
+        text: line,
+        at: 900,
+        event_at: 950,
+        result_evidence: {
+          identity: 'old',
+          outcome: {
+            status: 'deferred',
+            reason: 'not_final_assistant',
+            display: line
+          },
+          body: '',
+          missing_result_line: true
+        }
+      }
+    });
+    const env = failureEnv({ transcript_reader: readLastAssistantMessage });
+    Object.assign(env.pane, {
+      key: 'repo-resolve-' + opening_id,
+      window: 'verify',
+      agent_runtime: 'codex',
+      session_id
+    });
+    writeResultTranscript(env.transcript, [
+      { type: 'session_meta', payload: { id: session_id } },
+      {
+        type: 'event_msg',
+        payload: { type: 'task_started', turn_id: 'turn-A' }
+      },
+      {
+        type: 'event_msg',
+        payload: { type: 'user_message', message: '개설 표식: ' + opening_id }
+      },
+      {
+        type: 'response_item',
+        timestamp: new Date(900).toISOString(),
+        payload: {
+          type: 'message',
+          role: 'assistant',
+          phase: 'final_answer',
+          content: [{ type: 'output_text', text }]
+        }
+      },
+      {
+        type: 'event_msg',
+        payload: { type: 'task_complete', turn_id: 'turn-A' }
+      }
+    ]);
+    const current = () =>
+      env.real.snapshot(WS).interactive_sessions[row + ':resolve'];
+    return { env, current };
+  }
+
+  test('공유 Codex 판독 보류를 재시작 뒤 전사 변경 없이 다시 확인한다', async () => {
+    const { env, current } = restoredSharedCodex();
+    expect(current()?.last_message_read_at).toBe(950);
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(current()?.last_message?.result_evidence?.outcome).toMatchObject({
+      status: 'confirmed',
+      kind: 'handoff'
+    });
+  });
+
+  test('공유 Codex 인계 대상이 완료됐으면 실행 예약 없이 해당 창만 정리한다', async () => {
+    const { env, current } = restoredSharedCodex();
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(current()?.state).toBe('exiting');
+    expect(current()?.conversation?.handoff).toBeNull();
+    env.panes.rows = [];
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.launcher.killWindow).toHaveBeenCalledExactlyOnceWith(
+      'dev',
+      'verify',
+      {
+        marker: RESOLVE_PANE_MARKER,
+        key: 'repo-resolve-fresh'
+      }
+    );
+    expect(current()).toBeUndefined();
+    expect(env.real.snapshot(WS).repo_resolutions.verify?.active).toBeNull();
+    for (const exit of Object.values(env.exits)) {
+      expect(exit).not.toHaveBeenCalled();
+    }
+    expect(env.notify.conversationConfirm).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    '같은 실행의 다른 대상',
+    '이슈만 닫힘',
+    '다른 실패 대기',
+    '입력 대기',
+    '세션 미확인'
+  ])('공유 Codex 인계를 읽어도 창을 유지한다 (%s)', async (scenario) => {
+    const { env, current } = restoredSharedCodex(scenario);
+    if (scenario === '입력 대기') {
+      env.pane.agent_attention = 'question';
+    }
+    if (scenario === '세션 미확인') {
+      Object.assign(env.pane, { session_id: null });
+    }
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(current()?.state).toBe('live');
+    expect(current()?.conversation?.handoff).toBeNull();
+    expect(env.launcher.killWindow).not.toHaveBeenCalled();
+  });
+
   test('settles only a completed Codex final answer after commentary', async () => {
     const env = failureEnv({ transcript_reader: readLastAssistantMessage });
     env.pane.agent_runtime = 'codex';

@@ -324,6 +324,7 @@ import {
 } from './receipt-check.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
+  resolutionCompleted,
   resolutionMarker,
   resolutionMatches,
   windowKey
@@ -23313,6 +23314,16 @@ export function createScheduler(deps) {
       }
       const outcome = recorded ? evidence?.outcome : null;
       if (
+        record.shared_kind &&
+        record.provider === 'codex' &&
+        recorded &&
+        (!record.opening_id ||
+          conversation.result_record_row !== record.bead_id ||
+          record.turn_state !== 'idle')
+      ) {
+        return;
+      }
+      if (
         outcome?.status === 'reused' ||
         (outcome?.status === 'deferred' &&
           outcome.reason === 'not_final_assistant')
@@ -23372,6 +23383,25 @@ export function createScheduler(deps) {
         read.kind !== 'hold' &&
         !resolutionMatches(deps.store.snapshot(workspace), record)
       ) {
+        // Cleanup has already finished. Acknowledge this answer without
+        // reserving any work for finishConversation after the pane disappears.
+        if (
+          !reopenable &&
+          record.provider === 'codex' &&
+          outcome?.status === 'confirmed' &&
+          outcome.kind === 'handoff' &&
+          resolutionCompleted(deps.store.snapshot(workspace), record)
+        ) {
+          if (gone || (await closeConversationWindow(workspace, key, record))) {
+            patchInteractiveRecord(workspace, key, record, {
+              conversation: {
+                ...processed,
+                result: { kind: 'handoff', line: read.line, at }
+              }
+            });
+          }
+          return;
+        }
         if (
           patchInteractiveRecord(workspace, key, record, {
             conversation: processed
@@ -24126,6 +24156,17 @@ export function createScheduler(deps) {
         record.last_message_read_at ?? -Infinity,
         observed_at ?? -Infinity
       );
+      // A previous Worker could lose task_started at the opening marker.
+      // Recheck that deferred answer once per process, even at the same mtime.
+      const prior = record.last_message?.result_evidence?.outcome;
+      const recheck =
+        observed_at === null &&
+        record.shared_kind &&
+        record.opening_id &&
+        record.provider === 'codex' &&
+        record.conversation?.result_record_version === 1 &&
+        prior?.status === 'deferred' &&
+        prior.reason === 'not_final_assistant';
       try {
         const location = resolver(
           {
@@ -24144,7 +24185,8 @@ export function createScheduler(deps) {
           location.locality !== 'local' ||
           location.file === null ||
           location.last_event_at === null ||
-          location.last_event_at <= read_at
+          location.last_event_at < read_at ||
+          (location.last_event_at === read_at && !recheck)
         ) {
           return {};
         }
@@ -24173,7 +24215,14 @@ export function createScheduler(deps) {
             : {})
         });
         if (message === null) {
-          return { last_message_read_at: location.last_event_at };
+          return {
+            last_message_read_at: location.last_event_at,
+            ...(record.shared_kind &&
+            record.provider === 'codex' &&
+            record.conversation?.result_record_version === 1
+              ? { last_message: null }
+              : {})
+          };
         }
         const previous = record.last_message;
         if (
@@ -24641,6 +24690,14 @@ export function createScheduler(deps) {
         if (record.kind === SESSION_LANE_KIND) {
           await processSessionLaneMessage(key, record);
         } else if (isOpenConversation(record)) {
+          if (
+            record.shared_kind &&
+            record.provider === 'codex' &&
+            record.conversation.result_record_version === 1 &&
+            (!pane_row.session_id || pane_row.session_id !== record.session_id)
+          ) {
+            continue;
+          }
           await processConversationMessage(key, record);
         }
         continue;
