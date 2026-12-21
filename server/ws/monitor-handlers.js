@@ -1197,6 +1197,7 @@ export function buildMonitorWorkspacesState(
         : {}),
       placement_strategy: queue.placement_strategy,
       auto_position: true,
+      placement_batch: 1,
       queue_actions: 1,
       runner_catalog,
       // A legacy queue with no key is in the state the default describes: one

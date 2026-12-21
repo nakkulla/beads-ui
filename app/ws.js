@@ -10,7 +10,11 @@
  *   const data = await ws.send('update-status', { id, status: 'open' });
  *   const off = ws.on('snapshot', (payload) => { <push event> });
  */
-import { isReadRequest, settingsDeadline } from './data/channel-recovery.js';
+import {
+  isReadRequest,
+  placementBatchDeadline,
+  settingsDeadline
+} from './data/channel-recovery.js';
 import { MESSAGE_TYPES, makeRequest, nextId } from './protocol.js';
 import { debug } from './utils/logging.js';
 
@@ -255,15 +259,24 @@ export function createWsClient(options = {}) {
       log('send %s id=%s', type, id);
       return new Promise((resolve, reject) => {
         const settings = settingsDeadline(type, payload);
-        if (settings) {
-          const timeout = setTimeout(() => {
-            pending.delete(id);
-            reject(
-              Object.assign(new Error('설정 응답 시간 초과'), {
-                code: 'timeout'
-              })
-            );
-          }, 60000);
+        const batch = placementBatchDeadline(type);
+        if (settings || batch) {
+          const timeout = setTimeout(
+            () => {
+              pending.delete(id);
+              reject(
+                Object.assign(
+                  new Error(
+                    batch ? '배치 응답 시간 초과' : '설정 응답 시간 초과'
+                  ),
+                  {
+                    code: 'timeout'
+                  }
+                )
+              );
+            },
+            batch ? 10000 : 60000
+          );
           pending.set(id, {
             type,
             resolve(value) {

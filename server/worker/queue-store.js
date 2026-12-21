@@ -844,6 +844,7 @@
  * @property {Record<string, RequestOrigin>} request_origins
  * @property {Record<string, FollowupRequest>} followup_requests
  * @property {Record<string, number>} followup_invalid_through
+ * @property {import('./queue-placement-batch-records.js').Journal|null} [placement_batches]
  * @property {Record<string, import('../../app/protocol.js').ExternalWaitFeedback>} external_wait_feedback
  * @property {Record<string, { at: number, session: string, reason: string|null }>} spec_authoring_launches - Per-blocker automatic opening, retained after failure or restart.
  * @property {Queue['spec_authoring_launches']} followup_spec_authoring_launches - Independent per-follow-up automatic opening.
@@ -1718,6 +1719,11 @@ import {
   normalizeRetryState,
   reduceRetryState
 } from './queue-hold.js';
+import {
+  cancelBatchTarget,
+  readBatchJournal,
+  reconcileBatchChanges
+} from './queue-placement-batch-records.js';
 import {
   captureLinks,
   finishResolution,
@@ -3595,6 +3601,7 @@ function normalizeExecPresetRecord(value) {
 // migration that stops part-way still finds its source on the next start. The
 // migration deletes them itself once its completion marker is written.
 const KNOWN_QUEUE_FIELDS = new Set([
+  'placement_batches',
   'difficulty_policy',
   'request_origins',
   'followup_requests',
@@ -8257,6 +8264,9 @@ function normalizeQueue(raw) {
       ? Math.max(0, Math.floor(raw.revision))
       : 0;
   q.provider_hold = normalizeProviderHolds(raw.provider_hold);
+  if (Object.hasOwn(raw, 'placement_batches')) {
+    q.placement_batches = readBatchJournal(raw.placement_batches);
+  }
   if (isRecord(raw.request_origins)) {
     for (const [id, value] of Object.entries(raw.request_origins)) {
       const origin = normalizeRequestOrigin(value);
@@ -10674,6 +10684,7 @@ export function createQueueStore(options = {}) {
       return prior.queue;
     }
     const out = { ...q, provider_hold: deepFreeze(holds) };
+    Object.defineProperty(out, 'placement_batches', { enumerable: false });
     Object.defineProperty(out, 'session_handoffs', { enumerable: false });
     for (const attempt of Object.values(q.attempts)) {
       if (!attempt.role_evidence && !attempt.session_handoff) {
@@ -10731,8 +10742,19 @@ export function createQueueStore(options = {}) {
     const file = filePathFor(workspace);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(serializable(workspace, q), null, 2));
-    fs.renameSync(tmp, file);
+    const serialized = JSON.stringify(serializable(workspace, q), null, 2);
+    fs.writeFileSync(tmp, serialized);
+    try {
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      // An interrupted rename can report failure after installing the file.
+      if (
+        !q.placement_batches ||
+        fs.readFileSync(file, 'utf8') !== serialized
+      ) {
+        throw error;
+      }
+    }
   }
 
   /**
@@ -11220,6 +11242,7 @@ export function createQueueStore(options = {}) {
       return { ok: true, conflict: false, queue: exportQueue(workspace, cur) };
     }
     next.revision = cur.revision + 1;
+    reconcileBatchChanges(cur, next);
     persist(workspace, next);
     cache.set(keyFor(workspace), deepFreeze(next));
     rememberPlacementFingerprint(workspace, next);
@@ -11715,6 +11738,39 @@ export function createQueueStore(options = {}) {
     },
     placementRevisionMatches,
     actionRevisionMatches,
+    /**
+     * Journal-only writes neither renew a preview nor change public queue
+     * state. A seat and its receipt use the guarded mutation below instead.
+     *
+     * @param {string} workspace
+     * @param {(journal:import('./queue-placement-batch-records.js').Journal)=>boolean} edit
+     * @param {boolean} [invalidate] - Advance the revision for a confirmed external transition.
+     */
+    editPlacementBatches(workspace, edit, invalidate = false) {
+      const current = ensureLoaded(workspace);
+      if (
+        load_failures.has(keyFor(workspace)) ||
+        current.placement_batches === null
+      ) {
+        throw new Error('placement_history_unreadable');
+      }
+      const journal = clone(
+        current.placement_batches || { records: [], deferring: [] }
+      );
+      if (!edit(journal)) {
+        return false;
+      }
+      if (invalidate) {
+        return applyUnconditional(workspace, (next) => {
+          next.placement_batches = journal;
+          return true;
+        }).ok;
+      }
+      const next = { ...current, placement_batches: journal };
+      persist(workspace, next);
+      cache.set(keyFor(workspace), deepFreeze(next));
+      return true;
+    },
     /**
      * Advance a preset apply past unrelated queue activity only. Other queue
      * callers still require their original revision.
@@ -12898,7 +12954,7 @@ export function createQueueStore(options = {}) {
 
     /**
      * @param {string} workspace
-     * @param {{expected_revision:number,placement_strategy:PlacementStrategy}} input
+     * @param {{expected_revision:number,placement_strategy:PlacementStrategy,finishBatch?:(next:Queue)=>boolean}} input
      */
     setPlacementStrategy(workspace, input) {
       return applyPlacement(workspace, input.expected_revision, (next) => {
@@ -12906,7 +12962,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         next.placement_strategy = input.placement_strategy;
-        return true;
+        return input.finishBatch?.(next) ?? true;
       });
     },
 
@@ -12918,7 +12974,7 @@ export function createQueueStore(options = {}) {
      * count is REJECTED without a write.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, handoff?:string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string }} input
+     * @param {{ expected_revision: number, bead_id: string, handoff?:string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string,finishBatch?:(next:Queue)=>boolean }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
@@ -13050,7 +13106,7 @@ export function createQueueStore(options = {}) {
           next.authoring_placements[bead_id] = input.authoring;
         }
         recordRequestOrigin(next, bead_id, input.request_origin, added_at);
-        return true;
+        return input.finishBatch?.(next) ?? true;
       });
     },
 
@@ -13291,7 +13347,7 @@ export function createQueueStore(options = {}) {
      * Replace the waiting lanes in one exact-revision write.
      *
      * @param {string} workspace
-     * @param {{expected_revision:number,layout:Record<string,string[]>,pins:Record<string,{lane:string,index:number}>,added:string[], stale?:string[],placement_strategy?:PlacementStrategy}} input
+     * @param {{expected_revision:number,layout:Record<string,string[]>,pins:Record<string,{lane:string,index:number}>,added:string[], stale?:string[],placement_strategy?:PlacementStrategy,finishBatch?:(next:Queue)=>boolean}} input
      */
     replan(workspace, input) {
       return applyMutation(workspace, input.expected_revision, (next) => {
@@ -13402,7 +13458,7 @@ export function createQueueStore(options = {}) {
             next.serial_lanes[Number(lane.slice(1)) - 1].entries = entries;
           }
         }
-        return true;
+        return input.finishBatch?.(next) ?? true;
       });
     },
 
@@ -13636,7 +13692,7 @@ export function createQueueStore(options = {}) {
      * (the {@link rebindLineageLane} invariant: seat and occupancy agree).
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, requested_step?: RequestedStep, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, shared_placement_id?:string }} input
+     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, requested_step?: RequestedStep, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, shared_placement_id?:string,finishBatch?:(next:Queue)=>boolean }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     placeBundle(workspace, input) {
@@ -13857,7 +13913,7 @@ export function createQueueStore(options = {}) {
         if (bound_row !== null) {
           target.unshift(bound_row);
         }
-        return true;
+        return input.finishBatch?.(next) ?? true;
       });
       return reason === null ? result : { ...result, reason };
     },
@@ -15808,6 +15864,9 @@ export function createQueueStore(options = {}) {
             ...next.done
           ].some((entry) => entry.bead_id === bead_id)
         ) {
+          if (cancelBatchTarget(next, bead_id, 'cancelled')) {
+            return true;
+          }
           not_found = true;
           return false;
         }

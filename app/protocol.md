@@ -1223,6 +1223,57 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
 - `worker-placement-preview` requests missing judgments for
   `{ root_dir?, mode: 'append'|'replan' }` and returns the decorated queue. With
   `read_only: true` it only reads the queue.
+- Monitor workspaces advertise `placement_batch: 1`. On preview, read
+  `worker-placement-batch-status` with `{ version: 1, root_dir }` for server
+  time and the first unfinished or most recent completed receipt. No history
+  returns `state: 'none'`. Both batch operations require the same registered
+  absolute workspace and writable connection. The monitor uses legacy sends only
+  when the capability was absent before the click.
+- `worker-placement-batch` takes
+  `{ version: 1, root_dir, batch_id, issued_at, expected_revision, saved_strategy, placement_strategy, mode }`
+  with these additional fields.
+  - `append` includes ordered `groups: [{ ids: string[], preview_lane }]`. Every
+    ID occurs once. Each nonempty group is atomic. The preview lane orders
+    checks that share a destination. The server calculates actual positions,
+    checks admission and keeps the approved group order.
+  - `replan` includes `chosen, unchecked, display_order, layout, pins` as in
+    automatic `worker-queue-replan`. The whole rechecked layout is atomic.
+  - A different final strategy requests one change with the first successful
+    queue update. A click creates one random `batch_id` shared across roots. The
+    original request, deadline and send count are saved per browser origin,
+    profile and workspace before sending. A slow workspace history read keeps
+    its original selection and shares this server's preview clock. It waits for
+    a confirmed history result before sending while other workspaces proceed. A
+    dismissed result stays closed across reloads. Up to five independent
+    submissions run concurrently. A receipt frees the slot immediately.
+    Repeating the identical input returns the existing result even after the
+    seats leave the queue. Changed input returns `batch_conflict`.
+- `worker-placement-batch-status` with
+  `{ version: 1, root_dir, batch_id, issued_at }` reads that receipt without
+  triggering work. Both requests return
+  `{ version: 1, root_dir, server_time, state, batch_id?, issued_at?, items?, strategy_saved? }`.
+  An `accepted` receipt is durable. A `done` receipt records all outcomes. Each
+  item carries `{ id, state, position?, reason? }` with state `processing`,
+  `placed`, `reused`, `moved`, `unchanged` or `rejected`. Positions include
+  warnings and fallback reasons. The private selection and processing journal
+  stay out of subscriptions and replies.
+- Both operations have a 10 second response deadline. After a lost reply,
+  reconnect or reload, read by the original ID first. Only a matching versioned
+  `absent` within the acceptance window allows another send of the identical
+  request, at most twice beyond the first attempt. A failed read, `unknown`
+  history or `expired` request never permits replay. Retry failed reads from 1
+  second with exponential backoff capped at 30 seconds. Five consecutive
+  failures pause polling until reconnect or explicit status check. Server
+  admission reads reserve each attempt durably before execution and permit at
+  most two more attempts for transient failures. A timed out admission read
+  cannot commit later.
+- Times are Unix milliseconds. Derive `issued_at` once from `server_time` at
+  preview plus monotonic elapsed time to the click. The server accepts new
+  receipts for 24 hours from issue, retains completed ones through that window
+  and for at least 24 hours after completion, and resumes unfinished work even
+  after the window closes. Defer, cancellation and conflicting changes
+  invalidate affected units across restarts. A placement and its terminal item
+  results share the same queue-file replacement.
 - `worker-placement-rejudge` accepts `{ root_dir?, mode?, request_id? }` and
   refreshes judgments for the selected mode. Replan includes waiting pairs. Its
   receipt is `{ cleared, request_id, root_dir, total, reason? }`. The server

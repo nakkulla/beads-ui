@@ -205,9 +205,14 @@ import {
 } from '../worker/queue-place-bundle.js';
 import { placeBeadInQueue, placePlanInQueue } from '../worker/queue-place.js';
 import {
+  noteBatchDefer,
+  placementBatchRequest
+} from '../worker/queue-placement-batch.js';
+import {
   finalizeReplan,
   registrationEdges,
   registrationRefusal,
+  replanChanges,
   replanPositions,
   validAutoPosition,
   validReplanSelection
@@ -5042,6 +5047,7 @@ export function decorateQueue(
   }
   delete public_queue.followup_requests;
   delete public_queue.followup_invalid_through;
+  delete public_queue.placement_batches;
   const followup_status = followupPlacementStatus(workspace_key, overlaid);
   if (Object.keys(followup_status).length > 0) {
     public_queue.followup_status = followup_status;
@@ -5482,6 +5488,7 @@ export function decorateQueue(
     // meaning for either.
     merge_direct: true,
     auto_position: true,
+    placement_batch: 1,
     queue_actions: 1,
     manual_merge_continuation: MANUAL_MERGE_CONTINUATION,
     runner_catalog,
@@ -7697,6 +7704,45 @@ export async function handleWorkerPlacementRejudge(ws, req) {
 /** @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
+export function handleWorkerPlacementBatch(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  const key = targetWorkspaceOf(ws, p);
+  const socket = /** @type {any} */ (ws);
+  if (!key || p.root_dir !== key) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', 'require a registered workspace')
+      )
+    );
+    return;
+  }
+  if (
+    socket.read_only === true ||
+    socket.can_write === false ||
+    p.read_only === true ||
+    p.can_write === false
+  ) {
+    ws.send(JSON.stringify(makeError(req, 'read_only', 'read only')));
+    return;
+  }
+  const result = placementBatchRequest(
+    key,
+    p,
+    req.type === 'worker-placement-batch'
+  );
+  ws.send(
+    JSON.stringify(
+      result.code
+        ? makeError(req, result.code, 'placement request rejected')
+        : makeOk(req, result)
+    )
+  );
+}
+
+export { handleWorkerPlacementBatch as handleWorkerPlacementBatchStatus };
+
+/** @param {WebSocket} ws
+ * @param {RequestEnvelope} req */
 export async function handleWorkerPlacementPreview(ws, req) {
   const key = mutationWorkspaceOf(ws, req);
   if (key === null) {
@@ -7811,21 +7857,11 @@ export async function handleWorkerQueueReplan(ws, req) {
     return;
   }
   const before = waitingLayout(snapshot());
-  const proposed_ids = new Set(Object.values(p.layout).flat());
   if (automatic && !validReplanSelection(snapshot(), p)) {
     refuse();
     return;
   }
-  const changed = new Set(
-    p.chosen.filter((/** @type {string} */ id) => proposed_ids.has(id))
-  );
-  for (const [lane, ids] of Object.entries(before)) {
-    for (const [index, id] of ids.entries()) {
-      if (p.layout[lane]?.[index] !== id) {
-        changed.add(id);
-      }
-    }
-  }
+  const changed = replanChanges(before, p);
   /** @type {string[]} */
   const stale = [];
   /** @type {{blocker:string,blockee:string}[]} */
@@ -7908,24 +7944,11 @@ export async function handleWorkerQueueReplan(ws, req) {
     pins: p.pins
   });
   const layout = automatic ? plan.layout : p.layout;
-  if (automatic) {
-    for (const lane of Object.keys(layout)) {
-      edges.push(...laneBlocksEdges(key, queue, lane, layout[lane]));
-    }
-    if (!finalizeReplan(queue, plan, p.layout, edges)) {
-      refuse();
-      return;
-    }
-  }
   if (
     plan.blocked ||
     (!automatic && canonicalJson(plan.layout) !== canonicalJson(p.layout)) ||
     (automatic &&
-      Object.entries(before).some(([lane, ids]) =>
-        ids.some(
-          (id, index) => layout[lane]?.[index] !== id && !changed.has(id)
-        )
-      ))
+      !validateAutomaticLayout(key, queue, plan, p.layout, edges, changed))
   ) {
     refuse();
     return;
@@ -7971,6 +7994,67 @@ export async function handleWorkerQueueReplan(ws, req) {
   if (result.ok) {
     void tickWorkerQueue(key).catch((err) => log('tick after replan: %o', err));
   }
+}
+
+/** @param {string} key
+ * @param {import('../worker/queue-store.js').Queue} queue
+ * @param {import('../../app/utils/placement/compute.js').PlacementPlan} plan
+ * @param {Record<string,string[]>} proposed
+ * @param {{blocker:string,blockee:string}[]} edges
+ * @param {Set<string>} changed */
+function validateAutomaticLayout(key, queue, plan, proposed, edges, changed) {
+  const layout = /** @type {Record<string,string[]>} */ (plan.layout);
+  for (const lane of Object.keys(layout)) {
+    edges.push(...laneBlocksEdges(key, queue, lane, layout[lane]));
+  }
+  return (
+    finalizeReplan(queue, plan, proposed, edges) &&
+    !Object.entries(waitingLayout(queue)).some(([lane, ids]) =>
+      ids.some((id, index) => layout[lane]?.[index] !== id && !changed.has(id))
+    )
+  );
+}
+
+/** @param {string} key
+ * @param {import('../worker/queue-store.js').Queue} snapshot
+ * @param {Extract<import('../worker/queue-placement-batch-records.js').Selection,{mode:'replan'}>} input
+ * @param {{blocker:string,blockee:string}[]} edges
+ * @param {import('../worker/admission.js').AdmissionResult[]} admissions */
+export function checkedBatchReplan(key, snapshot, input, edges, admissions) {
+  if (!validReplanSelection(snapshot, input)) {
+    return null;
+  }
+  const available = new Set(
+    runnableRows(key, snapshot)
+      .filter(isPlaceableCandidate)
+      .map((row) => row.bead_id)
+  );
+  if (
+    input.chosen.some(
+      (id) =>
+        !available.has(id) &&
+        !admissions.some(
+          (a) => a.issue?.id === id && a.issue?.status === 'open'
+        )
+    )
+  ) {
+    return null;
+  }
+  const changed = replanChanges(waitingLayout(snapshot), input);
+  const queue = /** @type {any} */ (decorateQueue(key, snapshot));
+  const plan = registrationPlan({
+    mode: 'replan',
+    queue,
+    chosen: input.chosen,
+    display_order: input.display_order,
+    placement_strategy: input.placement_strategy,
+    relations: queue.placement_relations,
+    priority: placementPriority(key, queue),
+    pins: /** @type {any} */ (input.pins)
+  });
+  return validateAutomaticLayout(key, queue, plan, input.layout, edges, changed)
+    ? plan
+    : null;
 }
 
 /**
@@ -10520,8 +10604,37 @@ export async function handleWorkerBeadDefer(ws, req) {
           ? '이슈 상세에서 사용자가 보류로 지정'
           : '보관 행에서 사용자가 보류로 전환'),
       remove_edges,
-      prepareQueue: (status) => prepareDeferQueue(key, p.bead_id, status)
+      prepareQueue: (status) => {
+        const refusal = prepareDeferQueue(key, p.bead_id, status);
+        if (!refusal) {
+          noteBatchDefer(key, p.bead_id, 'pending');
+        }
+        return refusal;
+      }
     });
+    if (
+      result.outcome === 'unknown' &&
+      queueStore()
+        .snapshot(key)
+        .placement_batches?.deferring.includes(p.bead_id)
+    ) {
+      const back = await beadDeferBd(ws, key).show(p.bead_id);
+      noteBatchDefer(
+        key,
+        p.bead_id,
+        back.ok && back.data?.status === 'deferred' ? 'deferred' : 'unknown'
+      );
+    } else {
+      noteBatchDefer(
+        key,
+        p.bead_id,
+        result.outcome === 'unknown'
+          ? 'unknown'
+          : result.outcome === 'applied' || result.outcome === 'partial'
+            ? 'deferred'
+            : 'failed'
+      );
+    }
     if (result.outcome === 'applied' || result.outcome === 'partial') {
       noteBeadStatus(key, p.bead_id, 'deferred');
       recordUserAction(
@@ -10695,6 +10808,7 @@ export async function handleWorkerBeadRevive(ws, req) {
     });
     if (result.outcome === 'applied' || result.outcome === 'partial') {
       noteBeadStatus(key, p.bead_id, String(result.status));
+      noteBatchDefer(key, p.bead_id, 'deferred');
       shelf_cleared = liftRevivedShelf(key, p.bead_id);
       recordUserAction(key, p.bead_id, 'bead_revive', '[되살리기] 클릭');
     }
