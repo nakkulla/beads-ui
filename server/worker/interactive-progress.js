@@ -238,9 +238,10 @@ export function resultIdentity(event_id, final, session, turn) {
  * @param {'claude'|'codex'|'agy'} provider
  * @param {string[]} lines
  * @param {ResultContext} context
+ * @param {number} first_candidate
  * @returns {(import('./queue-store.js').InteractiveLastMessage & {first_line: string, excerpt: string})|null}
  */
-function readRecordedAnswer(provider, lines, context) {
+function readRecordedAnswer(provider, lines, context, first_candidate) {
   const transcript = createSessionRefTranscript(provider);
   const entries = lines.map((line) => {
     try {
@@ -251,9 +252,20 @@ function readRecordedAnswer(provider, lines, context) {
     }
   });
   const metadata = entries.find((entry) => entry.type === 'session_meta');
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
+  for (let index = entries.length - 1; index >= first_candidate; index -= 1) {
     const entry = entries[index];
     const payload = isObject(entry.payload) ? entry.payload : {};
+    if (
+      provider === 'codex' &&
+      first_candidate > 0 &&
+      ((entry.type === 'response_item' && payload.role === 'user') ||
+        (entry.type === 'event_msg' &&
+          (payload.type === 'user_message' ||
+            payload.type === 'task_started' ||
+            payload.type === 'turn_aborted')))
+    ) {
+      return null;
+    }
     const event =
       provider === 'codex'
         ? null
@@ -372,6 +384,7 @@ export function readLastAssistantMessage(input) {
     file_system.closeSync(fd);
   }
   const lines = buffer.toString('utf8').split('\n');
+  let first_candidate = 0;
   if (input.opening_id) {
     // Transcript mtime alone also advances for tool and metadata events.
     const marker = '개설 표식: ' + input.opening_id;
@@ -396,18 +409,17 @@ export function readLastAssistantMessage(input) {
     if (boundary < 0) {
       return null;
     }
-    // Keep session metadata and stable event offsets for the v1 verifier.
-    for (let i = 0; i < boundary; i++) {
-      if (
-        input.provider !== 'codex' ||
-        !/^\s*\{[^\n]*?"type"\s*:\s*"session_meta"/.test(lines[i])
-      ) {
-        lines[i] = '';
-      }
-    }
+    // Limit answers only. Codex starts the turn before the opening prompt,
+    // and resultTurn needs its original boundaries and stable event offsets.
+    first_candidate = boundary + 1;
   }
   if (input.result_context) {
-    return readRecordedAnswer(input.provider, lines, input.result_context);
+    return readRecordedAnswer(
+      input.provider,
+      lines,
+      input.result_context,
+      first_candidate
+    );
   }
   // A tail cut starts inside a record; that fragment is not a line of its
   // own. `since_offset` is the caller's line boundary and is kept whole.
@@ -420,7 +432,7 @@ export function readLastAssistantMessage(input) {
   let completed = false;
   /** @type {{ text: string, at: number|null, first_line: string, excerpt: string }|null} */
   let last = null;
-  for (const line of lines) {
+  for (const line of lines.slice(first_candidate)) {
     for (const event of transcript.project(line)) {
       if (require_completion && isObject(event)) {
         if (event.type === 'result') {

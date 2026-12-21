@@ -136,7 +136,91 @@ function codexAgentMessage(message, phase = 'final_answer') {
   });
 }
 
+/** @param {string[]} events */
+function sharedAnswer(events) {
+  const context = { session: 'shared', row: 'UI-one', confirmed: {} };
+  const text =
+    '인계\n@workflow-result ' +
+    JSON.stringify({
+      v: 1,
+      kind: 'handoff',
+      target: context.row,
+      session: context.session,
+      turn: 'first'
+    });
+  const file = transcriptFile(
+    [
+      { type: 'session_meta', payload: { id: context.session } },
+      ...events.map((type) => {
+        if (type === 'prompt') {
+          return {
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'user',
+              content: [{ type: 'input_text', text: '개설 표식: fresh' }]
+            }
+          };
+        }
+        if (type === 'answer') {
+          return {
+            type: 'response_item',
+            payload: {
+              type: 'message',
+              role: 'assistant',
+              phase: 'final_answer',
+              content: [{ type: 'output_text', text }]
+            }
+          };
+        }
+        return { type: 'event_msg', payload: { type, turn_id: 'first' } };
+      })
+    ]
+      .map((entry) => JSON.stringify(entry))
+      .join('\n')
+  );
+  return readLastAssistantMessage({
+    provider: 'codex',
+    file,
+    opening_id: 'fresh',
+    result_context: context
+  });
+}
+
 describe('readLastAssistantMessage', () => {
+  test('개설 표식 앞에서 시작된 Codex 첫 턴의 인계를 확인한다', () => {
+    const events = ['task_started', 'prompt', 'answer', 'task_complete'];
+
+    const answer = sharedAnswer(events);
+
+    expect(answer?.result_evidence?.outcome).toMatchObject({
+      status: 'confirmed',
+      kind: 'handoff'
+    });
+  });
+
+  test.each([
+    ['이전 개설', ['task_started', 'answer', 'task_complete', 'prompt']],
+    ['미완료', ['task_started', 'prompt', 'answer']],
+    ['중단', ['task_started', 'prompt', 'answer', 'turn_aborted']],
+    [
+      '시작 누락',
+      ['task_started', 'task_complete', 'prompt', 'answer', 'task_complete']
+    ],
+    [
+      '후속 입력',
+      ['task_started', 'prompt', 'answer', 'task_complete', 'user_message']
+    ],
+    [
+      '다음 턴',
+      ['task_started', 'prompt', 'answer', 'task_complete', 'task_started']
+    ]
+  ])('개설 표식으로 제한한 Codex 인계를 거절한다 (%s)', (_, events) => {
+    const answer = sharedAnswer(events);
+
+    expect(answer?.result_evidence?.outcome.status).not.toBe('confirmed');
+  });
+
   test('reads the last agy assistant message time from its own record', () => {
     const created_at = '2026-11-26T00:00:01Z';
     const file = transcriptFile(
