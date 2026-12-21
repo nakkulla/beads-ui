@@ -1,4 +1,4 @@
-import { getNoticeOwner } from '../worker/attach.js';
+import { getNoticeOwner, getWorkerDelivery } from '../worker/attach.js';
 import { isNoticeKey } from '../worker/notice-owner.js';
 import { workspaceKeyOf } from './worker-queue.js';
 
@@ -62,4 +62,55 @@ export function registerNoticeOwnerRoutes(app, deps = {}) {
   app.post(BASE + '/handoff-failed', handler('handoffFailed'));
   app.get(BASE + '/cutover', handler('getCutover'));
   app.post(BASE + '/cutover', handler('setCutover'));
+
+  /**
+   * @param {'question'|'reply'|'replyStatus'|'freeze'|'prepare'} action
+   * @returns {RequestHandler}
+   */
+  function sessionHandler(action) {
+    return async (req, res) => {
+      res.set('Cache-Control', 'no-store');
+      try {
+        const data = req.method === 'GET' ? req.query : req.body;
+        const root = workspaceKey(data?.root_dir);
+        const service = root && getWorkerDelivery(root);
+        // The registered hub can use this machine's own Tailscale address.
+        // Only a direct connection from the same host can submit a receipt.
+        const peer = req.socket.remoteAddress;
+        const local =
+          !!peer &&
+          (peer === req.socket.localAddress ||
+            ['::1', '127.0.0.1', '::ffff:127.0.0.1'].includes(peer));
+        if (
+          !service ||
+          !local ||
+          req.headers.origin ||
+          req.headers.forwarded ||
+          req.headers['x-forwarded-for'] ||
+          root !== data.root_dir
+        ) {
+          res.status(403).json({ error: 'unverified_worker' });
+          return;
+        }
+        const result =
+          action === 'prepare'
+            ? { active: await service.prepare() }
+            : action === 'freeze'
+              ? { frozen: await service.freeze() }
+              : await service[action](data);
+        if (result === null) {
+          res.status(404).json({ error: 'unknown_request' });
+          return;
+        }
+        res.json(result);
+      } catch {
+        res.status(503).json({ error: 'worker_session_unavailable' });
+      }
+    };
+  }
+  app.get('/api/worker/session-question', sessionHandler('question'));
+  app.post('/api/worker/session-reply', sessionHandler('reply'));
+  app.get('/api/worker/session-reply/status', sessionHandler('replyStatus'));
+  app.post(BASE + '/rollback', sessionHandler('freeze'));
+  app.post(BASE + '/prepare', sessionHandler('prepare'));
 }

@@ -9066,13 +9066,15 @@ export async function handleWorkerAttemptPause(ws, req) {
   }
   const queue = /** @type {any} */ (queueStore().snapshot(key));
   const phase =
+    queue.attempts?.[p.attempt_id]?.continuity?.phase ||
     queue.attempts?.[p.attempt_id]?.control?.phase ||
     (result.ok ? 'done' : null);
   ws.send(
     JSON.stringify(
       makeOk(req, {
         attempt_id: p.attempt_id,
-        paused: !!result.ok,
+        paused: !!result.ok && phase !== 'pausing',
+        ...(phase === 'pausing' ? { pending: true } : {}),
         phase,
         reason: result.ok ? null : result.reason || null
       })

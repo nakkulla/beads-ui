@@ -29,7 +29,10 @@ import { execFileSync, spawn } from 'node:child_process';
 import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sessionGuardedAttempt } from '../../app/utils/active-attempts.js';
+import {
+  latestImplementationAttempts,
+  sessionGuardedAttempt
+} from '../../app/utils/active-attempts.js';
 import { isGithubHold } from '../../app/utils/github-wait.js';
 import {
   execLaneOf,
@@ -160,6 +163,7 @@ import { createLandingTurns } from './verification-turns.js';
 import { runVerifyAtSha } from './verify-cmd.js';
 import { createVerifier } from './verify.js';
 import { judgeWaitReasons } from './wait-judgment.js';
+import { createWorkerDelivery } from './worker-delivery.js';
 import {
   onWorkspaceActivity,
   publishWorkspaceActivity
@@ -1356,6 +1360,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     options.notify ||
     createNotifier({
       getConfig,
+      discordOnly: () => !!noticeOwner.getCutover().continuity,
       // The snapshot title cache doubles as the push's title source (UI-vb0t
       // §3.3): a notification naming only a bead id is one the notification
       // centre cannot place, and the cache already knows how to read — and not
@@ -1378,10 +1383,21 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     });
   const noticeOwner = createNoticeOwner({
     workspace_root,
+    attempt: (id) =>
+      latestImplementationAttempts(
+        runtime.queueStore.snapshot(workspace_root).attempts
+      ).get(id),
     notifier: historyFeed.withNotifier(notifier),
     feed: historyFeed
   });
   const notify = noticeOwner.notifier;
+  const workerDelivery = createWorkerDelivery({
+    root_dir: workspace_root,
+    changed: () => emitQueueChanged(keyFor(workspace_root)),
+    store: runtime.queueStore,
+    feed: historyFeed,
+    owner: noticeOwner
+  });
 
   // The `foreign_handoff` announcer (UI-k467 §3.7): the Bead timeline holds the
   // once-record, so a restart or re-observation of the same wall stays silent.
@@ -1604,6 +1620,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   let providerHealth = null;
 
   const scheduler = createScheduler({
+    workerDelivery,
+    getResultConfig: getConfig,
     async recoverSubmittedPlacements(workspace) {
       const requests = runtime.queueStore.snapshot(workspace).followup_requests;
       if (
@@ -2000,6 +2018,9 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     getClientCount: () => 1,
     onTick: () => {
       const ws_key = keyFor(workspace_root);
+      void workerDelivery
+        .refresh()
+        .catch(() => log('Worker delivery status unavailable'));
       Promise.resolve(scheduler.reconcile(ws_key)).catch((err) => {
         log('reconcile pass failed for %s: %o', ws_key, err);
       });
@@ -3100,6 +3121,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     stopProviderHoldFanout,
     historyFeed,
     noticeOwner,
+    workerDelivery,
     timeline,
     repo,
     resolveBase,
@@ -3118,6 +3140,11 @@ export function getHistoryFeed(workspace_root) {
 /** @param {string} workspace_root */
 export function getNoticeOwner(workspace_root) {
   return ATTACHMENTS.get(keyFor(workspace_root))?.noticeOwner;
+}
+
+/** @param {string} workspace_root */
+export function getWorkerDelivery(workspace_root) {
+  return ATTACHMENTS.get(keyFor(workspace_root))?.workerDelivery;
 }
 
 /**

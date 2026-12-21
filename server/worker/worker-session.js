@@ -1,0 +1,713 @@
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { workflowReferencePath } from './attempt-facts.js';
+import {
+  hubAttemptDirectory,
+  readHubRecord,
+  writeHubRecord
+} from './hub-attempt.js';
+
+/** @typedef {(operation:string, payload:any)=>Promise<any>} WorkerHub */
+/** @typedef {{enter?:string, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string}} Intent */
+
+/**
+ * The hub compares these identities in microseconds under the pane lock.
+ * Unknown or busy descendants must keep blocking pause and handoff.
+ *
+ * @param {number[]} owner
+ * @param {{pid:number,ppid:number}[]} rows
+ * @returns {number[][]}
+ */
+export function sessionServices(owner, rows) {
+  if (
+    !Array.isArray(owner) ||
+    owner.length !== 2 ||
+    !owner.every((value) => Number.isSafeInteger(value) && value > 1)
+  ) {
+    return [];
+  }
+  const pids = rows
+    .filter(
+      (row) =>
+        row.ppid === owner[0] && !rows.some((child) => child.ppid === row.pid)
+    )
+    .map((row) => row.pid);
+  if (!pids.length || process.platform !== 'darwin') {
+    return [];
+  }
+  try {
+    return JSON.parse(
+      execFileSync(
+        'python3',
+        [
+          '-IB',
+          path.join(import.meta.dirname, 'macos-resources.py'),
+          '--worker-services',
+          ...owner.map(String),
+          ...pids.map(String)
+        ],
+        { encoding: 'utf8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'] }
+      )
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The hub checks kernel start microseconds under its pane lock. Independently
+ * verify the same process at ps precision, including children before yielding
+ * a slot on a wait that sends no input to the hub.
+ *
+ * @param {any} current
+ */
+export function sessionQuiescent(current) {
+  const [pid, start] = current.owner || [];
+  if (
+    !Number.isSafeInteger(pid) ||
+    pid <= 1 ||
+    !Number.isSafeInteger(start) ||
+    start <= 0
+  ) {
+    return false;
+  }
+  try {
+    const rows = execFileSync('ps', ['-axo', 'pid=,ppid=,stat=,lstart='], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C' },
+      timeout: 3000,
+      maxBuffer: 8 * 1024 * 1024
+    });
+    let live = false;
+    /** @type {{pid:number,ppid:number}[]} */
+    const table = [];
+    for (const line of rows.trim().split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+      if (!match) {
+        return false;
+      }
+      if (match[3].startsWith('Z')) {
+        continue;
+      }
+      table.push({ pid: Number(match[1]), ppid: Number(match[2]) });
+      if (Number(match[1]) === pid) {
+        live = Date.parse(match[4]) === Math.trunc(start / 1000000) * 1000;
+      }
+    }
+    current.service_children = sessionServices(current.owner, table);
+    return (
+      live &&
+      current.service_children.length ===
+        table.filter((row) => row.ppid === pid).length
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Only this projection enters the queue. Choices, request ids, transcripts and
+ * pending user decisions stay in the private control record.
+ *
+ * @param {any} row
+ */
+function projection(row) {
+  return {
+    phase: row.phase,
+    slot: !!row.slot,
+    ...(row.disposition ? { disposition: row.disposition } : {}),
+    ...(row.reason ? { reason: row.reason } : {}),
+    ...(row.question_id ? { question: true } : {})
+  };
+}
+
+/**
+ * A hub request is persisted before the call. On restart or lost response
+ * only status with that same request id may advance the state.
+ *
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,authorize:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
+ */
+export function createWorkerSession(deps) {
+  const { root_dir, store, hub } = deps;
+  const quiescent = deps.quiescent || sessionQuiescent;
+  /** @type {Map<string,Promise<any>>} */
+  const pending = new Map();
+  /** @type {Set<string>} */
+  const stopping = new Set();
+  /** @param {string} id */
+  function latest(id) {
+    return store.snapshot(root_dir).attempts[id];
+  }
+
+  /**
+   * @param {string} id
+   * @param {Intent} input
+   * @returns {Promise<{ok:boolean,reason?:string,closed?:boolean}>}
+   */
+  async function run(id, input) {
+    const dir = hubAttemptDirectory(root_dir, id);
+    const row = readHubRecord(dir, 'control.json', id);
+    const attempt = latest(id);
+    if (
+      !attempt?.continuity ||
+      !row ||
+      row.version !== 1 ||
+      row.root_dir !== root_dir ||
+      row.bead_id !== attempt.bead_id ||
+      row.agent !== attempt.runner ||
+      attempt.withdrawn
+    ) {
+      return { ok: false, reason: 'observe_only' };
+    }
+    const subject = { root_dir, attempt_id: id };
+    const expected = input.expected;
+    if (
+      expected &&
+      !['turn', 'generation', 'window_id', 'round', 'cursor'].every(
+        (key) => row[key] === expected[key]
+      )
+    ) {
+      return { ok: false, reason: 'record_changed' };
+    }
+    if (!row.active) {
+      return save();
+    }
+    /** @param {string|null} [reason] */
+    function save(reason = null) {
+      row.reason =
+        reason ||
+        (row.question_id && latest(id)?.leaf_limit_question?.ready
+          ? 'leaf_limit_recovered'
+          : null);
+      writeHubRecord(dir, 'control.json', row);
+      const continuity = projection(row);
+      const current = latest(id);
+      if (!isDeepStrictEqual(current.continuity, continuity)) {
+        const resumed =
+          current.status === 'paused' &&
+          row.phase !== 'paused' &&
+          !row.paused &&
+          !row.close_reason;
+        store.updateAttempt(root_dir, {
+          attempt_id: id,
+          patch: {
+            continuity,
+            ...(row.phase === 'paused' && current.status === 'running'
+              ? { status: 'paused', cause: null }
+              : {}),
+            ...(resumed ? { status: 'running', finished_at: null } : {}),
+            ...(row.phase === 'closed' ? { hub_phase: 'closed' } : {})
+          }
+        });
+        deps.changed?.();
+      }
+      return {
+        ok: !reason,
+        ...(reason ? { reason } : {}),
+        closed: !row.active
+      };
+    }
+    if (input.close) {
+      row.close_reason = input.close;
+      row.pending_resume = null;
+    }
+    if (input.pause || input.close) {
+      row.paused = true;
+      row.authorized = false;
+      if (row.phase !== 'paused' && row.phase !== 'closing') {
+        row.phase = 'pausing';
+      }
+      save();
+    }
+    if (input.resume && row.phase === 'paused' && !row.close_reason) {
+      row.paused = false;
+      row.phase =
+        !row.wait && (row.question_id || row.return_to === 'conversation')
+          ? 'conversation'
+          : 'waiting';
+      if (row.phase !== 'conversation' && !row.wait) {
+        row.pending_resume = 'manual:' + row.round + ':' + row.turn;
+        if (input.text) {
+          row.instructions = input.text;
+          row.resume_text =
+            '원래 승인 범위 안에서 BDUI_SESSION_CONTROL 파일의 instructions에 기록된 사용자 지시를 확인하고 남은 단계부터 이어가세요.';
+        }
+      }
+      save();
+    }
+    if (input.enter && row.phase === 'work' && !row.paused) {
+      row.enter = input.enter;
+      row.parked_reason = input.parked_reason;
+      row.public_reason = input.enter === 'parked' ? 'scope_change' : undefined;
+      row.conversation_since = Date.now();
+      row.authorized = false;
+      row.phase = 'conversation';
+      row.round++;
+      row.return_to = 'conversation';
+      save();
+    }
+    if (input.wait && !row.paused && !row.close_reason) {
+      row.phase = 'waiting';
+      row.authorized = false;
+      row.wait = input.wait;
+      row.position = input.wait;
+      save();
+    }
+    if (!row.terminal || !row.socket) {
+      if (!attempt.session_id || !attempt.interactive?.pane_id) {
+        return save('session_unconfirmed');
+      }
+      const binding = await hub('inspect', {
+        session_id: attempt.session_id
+      }).catch(() => null);
+      if (
+        !binding?.ok ||
+        binding.agent !== row.agent ||
+        binding.session_id !== attempt.session_id ||
+        binding.pane_id !== attempt.interactive.pane_id ||
+        !binding.terminal ||
+        !binding.socket ||
+        (row.session_id && row.session_id !== binding.session_id)
+      ) {
+        return save('observe_only');
+      }
+      Object.assign(row, {
+        session_id: binding.session_id,
+        pane: binding.pane_id,
+        terminal: binding.terminal,
+        socket: binding.socket
+      });
+      save();
+    }
+    if (
+      row.session_id !== attempt.session_id ||
+      row.pane !== attempt.interactive?.pane_id
+    ) {
+      return save('observe_only');
+    }
+    /**
+     * @param {any} result
+     */
+    function consume(result) {
+      const request = row.request;
+      if (
+        !result?.ok ||
+        result.request_id !== request.request_id ||
+        result.operation !== request.operation ||
+        !['completed', 'refused'].includes(result.outcome)
+      ) {
+        return save(result?.reason || 'unconfirmed');
+      }
+      row.last_request = { ...request, outcome: result.outcome };
+      row.request = null;
+      if (result.outcome === 'refused') {
+        if (request.operation === 'answer') {
+          row.refused_answer_ref = request.evidence_ref;
+          row.decision = null;
+        }
+        if (request.operation === 'resume') {
+          row.authorized = false;
+          row.slot = null;
+          row.owner_verified = false;
+          row.phase = row.paused ? 'pausing' : 'conversation';
+          row.last_handoff = row.pending_resume;
+          row.pending_resume = null;
+          row.pending_state = null;
+        }
+        row.refused = {
+          operation: request.operation,
+          turn: row.turn,
+          cursor: row.cursor,
+          reason: result.reason
+        };
+        return save(result.reason || 'refused');
+      }
+      row.refused = null;
+      switch (request.operation) {
+        case 'pause':
+          row.phase = 'paused';
+          row.slot = null;
+          row.paused = true;
+          row.authorized = false;
+          break;
+        case 'answer':
+          row.answer_ref = request.evidence_ref;
+          row.answered = row.question_id;
+          row.entered_question = row.question_id;
+          row.decision = null;
+          break;
+        case 'enter':
+          row.enter = null;
+          row.slot = null;
+          if (row.question_id) {
+            row.entered_question = row.question_id;
+          }
+          if (!row.paused) {
+            row.phase = 'conversation';
+          }
+          break;
+        case 'resume':
+          row.disposition = row.disposition === 'takeover' ? 'takeover' : null;
+          row.work_since = Date.now();
+          row.resumed_turn = row.turn;
+          row.last_handoff = row.pending_resume;
+          row.pending_state = null;
+          row.pending_resume = null;
+          row.wait = null;
+          row.resume_text = null;
+          if (!row.paused) {
+            row.phase = 'work';
+            row.return_to = 'work';
+            row.authorized = true;
+          }
+          break;
+        case 'close':
+          row.active = false;
+          row.authorized = false;
+          row.phase = 'closed';
+          row.slot = null;
+          break;
+      }
+      return save();
+    }
+    if (row.request) {
+      if (input.decision) {
+        return { ok: false, reason: 'question_changed' };
+      }
+      const request_id = row.request.request_id;
+      const receipt = await hub('status', { ...subject, request_id }).catch(
+        () => null
+      );
+      if (
+        row.request.operation === 'pause' &&
+        receipt?.current?.state === 'idle' &&
+        ['in_progress', 'unknown'].includes(receipt.outcome) &&
+        !input.shared &&
+        isDeepStrictEqual(row.owner, receipt.current.owner) &&
+        row.window_id === receipt.current.window_id &&
+        row.generation === receipt.current.generation &&
+        quiescent(receipt.current, attempt)
+      ) {
+        row.service_children = receipt.current.service_children || [];
+        row.commands_stopped = row.children_stopped = row.edits_stopped = true;
+      }
+      return consume(receipt);
+    }
+    const observed = await hub('observe', subject).catch(() => null);
+    const current = observed?.current;
+    if (
+      !observed?.ok ||
+      !current ||
+      !current.turn ||
+      !Number.isSafeInteger(current.cursor) ||
+      !Number.isSafeInteger(current.generation) ||
+      !Array.isArray(current.owner) ||
+      !current.window_id ||
+      (row.owner &&
+        (!isDeepStrictEqual(current.owner, row.owner) ||
+          (row.generation !== current.generation &&
+            (current.generation < row.generation ||
+              current.turn === row.turn)) ||
+          row.window_id !== current.window_id))
+    ) {
+      return save(observed?.reason || 'observe_only');
+    }
+    const question = current.question_id;
+    const idle = current.state === 'idle' || !!question;
+    const quiet = idle && !input.shared && quiescent(current, attempt);
+    if (
+      expected &&
+      !['turn', 'generation', 'window_id', 'cursor'].every(
+        (key) => current[key] === expected[key]
+      )
+    ) {
+      return save('record_changed');
+    }
+    if (row.generation !== undefined && row.generation !== current.generation) {
+      if (row.decision) {
+        row.refused_answer_ref = row.decision.evidence_ref;
+      }
+      row.decision = null;
+      row.answered = null;
+      row.entered_question = null;
+      row.question_id = null;
+      if (row.pending_resume && row.pending_resume.startsWith('button:')) {
+        row.pending_resume = null;
+      }
+    }
+    Object.assign(row, {
+      state: current.state,
+      service_children: quiet ? current.service_children || [] : [],
+      owner: current.owner,
+      generation: current.generation,
+      window_id: current.window_id,
+      turn: current.turn,
+      cursor: current.cursor,
+      commands_stopped: quiet,
+      children_stopped: quiet,
+      edits_stopped: quiet,
+      shared_operation: !!input.shared,
+      interruptible: !input.shared && current.state === 'running'
+    });
+    if (
+      input.disposition &&
+      row.phase === 'conversation' &&
+      !row.paused &&
+      !question
+    ) {
+      row.disposition = input.disposition;
+      row.pending_resume = null;
+      row.authorized = false;
+    }
+    if (
+      row.pending_state &&
+      !['generation', 'turn', 'cursor', 'window_id'].every(
+        (key) => row.pending_state[key] === row[key]
+      )
+    ) {
+      row.pending_state = null;
+      row.pending_resume = null;
+      if (!row.paused && !row.wait) {
+        row.phase = 'conversation';
+      }
+      return save('record_changed');
+    }
+    if (
+      input.handoff &&
+      row.phase !== 'work' &&
+      !row.close_reason &&
+      !question &&
+      row.last_handoff !== input.handoff
+    ) {
+      row.pending_resume = input.handoff;
+      row.pending_state = {
+        generation: row.generation,
+        turn: row.turn,
+        cursor: row.cursor,
+        window_id: row.window_id
+      };
+      row.resume_text = input.text;
+      row.instructions = input.instructions;
+      save();
+    }
+    if (question && row.question_id !== question) {
+      row.conversation_since = Date.now();
+      if (
+        row.phase !== 'conversation' ||
+        row.question_id ||
+        row.entered_question
+      ) {
+        row.round++;
+      }
+      row.authorized = false;
+      row.return_to = 'conversation';
+      row.disposition = null;
+      row.enter = null;
+      row.pending_resume = null;
+      if (!row.paused) {
+        row.phase = 'conversation';
+      }
+    }
+    if (row.question_id !== question) {
+      if (row.decision) {
+        row.refused_answer_ref = row.decision.evidence_ref;
+      }
+      row.decision = null;
+      row.answered = null;
+    }
+    Object.assign(row, {
+      question_id: question || null,
+      question_state: question ? current.question_state || 'open' : null,
+      fingerprint: current.fingerprint,
+      event_id: current.event_id,
+      choices: current.choices
+    });
+    if (input.bind_question) {
+      return save();
+    }
+    /** @param {any} decision */
+    function originalQuestion(decision) {
+      return (
+        !!question &&
+        !!current.fingerprint &&
+        decision.question_id === question &&
+        decision.round === row.round &&
+        decision.fingerprint === current.fingerprint &&
+        ['event_id', 'turn', 'window_id', 'generation'].every(
+          (key) => decision[key] === undefined || decision[key] === row[key]
+        ) &&
+        (decision.question_state === undefined ||
+          decision.question_state === row.question_state ||
+          (row.agent === 'codex' &&
+            decision.event_id === row.event_id &&
+            decision.question_state === 'open' &&
+            row.question_state === 'closed_unanswered')) &&
+        current.choices?.filter(
+          (/** @type {string} */ choice) => choice === decision.choice
+        ).length === 1
+      );
+    }
+    if (row.decision && !originalQuestion(row.decision)) {
+      row.refused_answer_ref = row.decision.evidence_ref;
+      row.decision = null;
+      return save('question_changed');
+    }
+    if (input.decision) {
+      if (
+        row.answered ||
+        row.decision ||
+        row.close_reason ||
+        deps.canAnswer?.(latest(id)) === false ||
+        !originalQuestion(input.decision)
+      ) {
+        return save('question_changed');
+      }
+      row.decision = input.decision;
+      save();
+    }
+    /**
+     * @param {string} operation
+     * @param {any} [fields]
+     */
+    async function perform(operation, fields = {}) {
+      if (
+        row.refused?.operation === operation &&
+        !(operation === 'answer' && input.decision) &&
+        row.refused.turn === row.turn &&
+        row.refused.cursor === row.cursor &&
+        !input.resume &&
+        !input.close &&
+        !input.pause
+      ) {
+        return save(row.refused.reason || 'refused');
+      }
+      if (stopping.has(id) && !['pause', 'close'].includes(operation)) {
+        return save('pausing');
+      }
+      const request_id = randomUUID();
+      row.request = { operation, request_id, ...fields };
+      save();
+      return consume(
+        await hub(operation, { ...subject, request_id }).catch(() => null)
+      );
+    }
+    if (row.paused || row.close_reason) {
+      if (row.phase === 'paused' && !row.close_reason) {
+        return save();
+      }
+      if (input.shared) {
+        return save('verification');
+      }
+      if (
+        row.close_reason &&
+        quiet &&
+        (!question ||
+          (row.close_reason === 'removed' &&
+            row.event_id &&
+            row.fingerprint &&
+            !row.decision &&
+            !row.answered))
+      ) {
+        row.phase = 'closing';
+        return perform('close', { reason: row.close_reason });
+      }
+      if (row.close_reason && question && row.phase === 'paused') {
+        return save('question_open');
+      }
+      row.phase = 'pausing';
+      if (!quiet && (idle || !row.interruptible)) {
+        return save('awaiting_quiescence');
+      }
+      return perform('pause');
+    }
+    if (!quiet) {
+      return save(idle && !input.shared ? 'awaiting_quiescence' : null);
+    }
+    if (question) {
+      if (row.decision && !row.answered) {
+        if (deps.canAnswer?.(latest(id)) === false) {
+          return save('observe_only');
+        }
+        return perform('answer', { ...row.decision, source: 'user' });
+      }
+      if (row.entered_question !== question) {
+        return perform('enter');
+      }
+      return save();
+    }
+    if (row.enter) {
+      return perform('enter', {
+        text:
+          '대화 사유 멈춤 · ' +
+          row.enter +
+          ' · 원래 이슈 ' +
+          row.bead_id +
+          '의 대기 사유를 확인하고 ' +
+          workflowReferencePath(row.agent, 'worker-conversation-entry.md') +
+          ' 지침에 따라 같은 창에서 사용자 결정을 물으세요. 승인된 범위와 원래 결과 기록 형식을 유지하세요.'
+      });
+    }
+    if (row.wait) {
+      row.slot = null;
+    }
+    if (row.pending_resume) {
+      if (stopping.has(id) || deps.canRun?.(latest(id)) === false) {
+        return save('slot_wait');
+      }
+      row.phase = 'resuming';
+      row.owner_verified = false;
+      row.authorized = false;
+      row.slot = id;
+      save();
+      const confirmed = await deps.authorize(latest(id)).catch(() => false);
+      if (
+        !confirmed ||
+        stopping.has(id) ||
+        deps.canRun?.(latest(id)) === false ||
+        latest(id).withdrawn
+      ) {
+        row.slot = null;
+        row.phase = 'waiting';
+        return save('owner_mismatch');
+      }
+      row.authorized = true;
+      row.owner_verified = true;
+      row.decision_ref = row.pending_resume;
+      row.position = 'implementation';
+      return perform('resume', {
+        text:
+          row.resume_text ||
+          '원래 시도와 승인 범위, 검증 횟수와 기한을 유지하고 남은 단계부터 이어가세요. 기존 요청의 결과를 먼저 확인하세요.'
+      });
+    }
+    return save(row.wait || null);
+  }
+
+  /**
+   * Serialize all surfaces for this attempt. Stop intents fence in-flight
+   * authorization before waiting for the preceding observation.
+   *
+   * @param {string} id
+   * @param {Intent} [input]
+   */
+  function observe(id, input = {}) {
+    if (input.pause || input.close) {
+      stopping.add(id);
+    }
+    const prior = pending.get(id) || Promise.resolve();
+    const next = prior
+      .catch(() => {})
+      .then(() => run(id, input))
+      .finally(() => {
+        if (pending.get(id) === next) {
+          pending.delete(id);
+          stopping.delete(id);
+        }
+      });
+    pending.set(id, next);
+    return next;
+  }
+  return { observe };
+}

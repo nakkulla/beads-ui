@@ -1,0 +1,991 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { isDiscordThread } from '../../app/protocol.js';
+import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
+import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
+import { resolutionMatches, windowKey } from './repo-resolution.js';
+import { workspaceSlug, workspaceStateDir } from './state-paths.js';
+import {
+  privateDirectory,
+  privateRecord,
+  savePrivate
+} from './verification-queue.js';
+
+/** @typedef {import('./worker-session.js').WorkerHub} WorkerHub */
+/** @typedef {import('./notice-owner.js').Boundary} Boundary */
+/** @typedef {ReturnType<typeof import('./queue-store.js').createQueueStore>} QueueStore */
+
+/**
+ * @param {string} executable
+ * @param {string[]} args
+ * @param {string} [body]
+ * @returns {Promise<any>}
+ */
+function command(executable, args, body = '') {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      executable,
+      args,
+      { timeout: 15000, maxBuffer: 1024 * 1024 },
+      (error, out) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        try {
+          // Discord snowflakes exceed JavaScript's exact integer range.
+          resolve(
+            JSON.parse(
+              out.replace(
+                /("(?:thread|guild|discord|mention|user|reply)_id"\s*:\s*)(\d+)/g,
+                '$1"$2"'
+              )
+            )
+          );
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+    child.stdin?.on('error', reject);
+    child.stdin?.end(body);
+  });
+}
+
+/** @type {WorkerHub} */
+export async function workerHub(operation, payload) {
+  const executable = path.join(os.homedir(), 'bin', 'session-hub');
+  if (operation === 'capabilities') {
+    return command(executable, [operation]);
+  }
+  if (operation === 'owner-answer') {
+    return command(
+      'python3',
+      ['-I', '-B', path.join(import.meta.dirname, 'worker-reply.py')],
+      JSON.stringify(payload)
+    );
+  }
+  if (operation === 'inspect') {
+    return command(executable, [
+      operation,
+      payload.session_id,
+      ...(payload.request ? ['--request', payload.request] : [])
+    ]);
+  }
+  if (['find', 'lookup', 'get', 'details'].includes(operation)) {
+    return command(
+      executable,
+      ['delivery', operation],
+      JSON.stringify({ consumer: 'discord', ...payload })
+    );
+  }
+  const body = JSON.stringify({ ...payload, version: 1 });
+  if (Buffer.byteLength(body) > 65536) {
+    throw new Error('worker_request_too_large');
+  }
+  return command(executable, ['worker', operation], body);
+}
+
+async function relayStatus() {
+  const root = path.join(os.homedir(), '.hermes');
+  const result = await command('python3', [
+    '-B',
+    path.join(root, 'profiles/dev/plugins/relay-watch/delivery.py'),
+    'status',
+    '--root',
+    root
+  ]);
+  return result.worker_continuity;
+}
+
+/** @param {WorkerHub} hub */
+export async function probeWorker(hub) {
+  const capabilities = await hub('capabilities', {});
+  if (
+    contract.schema_version !== 1 ||
+    !capabilities.ok ||
+    capabilities.protocol !== 1 ||
+    capabilities.delivery?.version !== 1 ||
+    !isDeepStrictEqual(
+      capabilities.worker_continuity,
+      contract.worker_continuity
+    )
+  ) {
+    return null;
+  }
+  const probe = await hub('probe', {});
+  return probe.ok &&
+    probe.version === 1 &&
+    probe.ready === true &&
+    Array.isArray(probe.agents)
+    ? probe.agents
+    : null;
+}
+
+/** @param {any} state
+ * @param {Boundary} saved
+ */
+function sameBoundary(state, saved) {
+  return ['workspace_id', 'history_seq', 'hub_seq', 'epoch'].every(
+    (key) => state?.[key] === /** @type {any} */ (saved)[key]
+  );
+}
+
+/**
+ * @param {{root_dir:string,owner:ReturnType<typeof import('./notice-owner.js').createNoticeOwner>,hub:WorkerHub,feed:ReturnType<typeof import('./history-feed.js').createHistoryFeed>,relay?:()=>Promise<any>}} deps
+ */
+export function createDeliveryTransition(deps) {
+  const { root_dir, owner, hub, feed, relay = relayStatus } = deps;
+  /** @type {Promise<boolean>|null} */
+  let active = null;
+  const status = () => hub('delivery-status', { root_dir });
+  /** @param {'check'|'freeze'|'prepare'} action */
+  async function update(action) {
+    const prior = owner.getCutover().continuity;
+    const state = await status();
+    if (
+      state?.ok !== true ||
+      state.version !== 1 ||
+      !state.epoch ||
+      !Number.isSafeInteger(state.cursor) ||
+      state.cursor < 0
+    ) {
+      return false;
+    }
+    if (
+      prior &&
+      (prior.epoch !== state.epoch ||
+        (state.mode !== 'legacy' && !sameBoundary(state, prior)))
+    ) {
+      return false;
+    }
+    if (!prior && state.mode !== 'legacy') {
+      return false;
+    }
+    if (
+      action === 'freeze' ||
+      (prior?.state === 'frozen' && action !== 'prepare')
+    ) {
+      if (!prior || !sameBoundary(state, prior)) {
+        return false;
+      }
+      const frozen = { ...prior, state: 'frozen' };
+      owner.setBoundary(frozen);
+      if (state.mode !== 'frozen') {
+        await hub('rollback', frozen).catch(() => null);
+      }
+      const readback = await status();
+      return readback.mode === 'frozen' && sameBoundary(readback, prior);
+    }
+    if (prior && state.mode === 'discord_only') {
+      if (prior.state === 'frozen') {
+        return false;
+      }
+      if (prior.state !== 'active') {
+        owner.setBoundary({ ...prior, state: 'active' });
+      }
+      return true;
+    }
+    if (
+      (state.mode !== 'legacy' &&
+        !(
+          state.mode === 'frozen' &&
+          prior &&
+          (prior.state === 'prepared' || action === 'prepare')
+        )) ||
+      (state.mode === 'legacy' && prior?.state === 'frozen') ||
+      prior?.state === 'active' ||
+      !state.bridge_connected ||
+      !owner.reconciled()
+    ) {
+      return false;
+    }
+    const live = await relay();
+    const now = Date.now() / 1000;
+    const fresh = (/** @type {number} */ at) => now >= at && now - at < 30;
+    if (
+      live?.version !== 1 ||
+      !Number.isSafeInteger(live.pid) ||
+      live.pid <= 0 ||
+      !fresh(live.at) ||
+      !live.workspaces?.some(
+        (/** @type {any} */ item) =>
+          item.root_dir === root_dir &&
+          item.epoch === state.epoch &&
+          item.mode === state.mode &&
+          (state.mode === 'legacy' || (prior && sameBoundary(item, prior))) &&
+          fresh(item.at)
+      )
+    ) {
+      return false;
+    }
+    const page = feed.read({ after: feed.lastSeq() });
+    if (
+      page.reset ||
+      page.loss ||
+      page.gaps.length ||
+      ('recovery_pending' in page && page.recovery_pending) ||
+      !owner.reconciled()
+    ) {
+      return false;
+    }
+    const boundary = {
+      version: 1,
+      root_dir,
+      workspace_id: workspaceSlug(root_dir),
+      state: 'prepared',
+      epoch: state.epoch,
+      history_seq: prior?.history_seq ?? feed.lastSeq(),
+      hub_seq:
+        state.mode === 'frozen'
+          ? (prior?.hub_seq ?? state.cursor)
+          : state.cursor,
+      relay_connected: true,
+      reconciled: true
+    };
+    owner.setBoundary(boundary);
+    await hub('cutover', boundary).catch(() => null);
+    const confirmed = await status();
+    if (
+      !confirmed.ok ||
+      confirmed.mode !== 'discord_only' ||
+      !sameBoundary(confirmed, boundary)
+    ) {
+      return false;
+    }
+    owner.setBoundary({ ...boundary, state: 'active' });
+    return true;
+  }
+  /** @param {'check'|'freeze'|'prepare'} [action] */
+  function reconcile(action = 'check') {
+    if (active) {
+      return active;
+    }
+    active = update(action)
+      .catch(() => false)
+      .finally(() => {
+        active = null;
+      });
+    return active;
+  }
+  async function freeze() {
+    if (active) {
+      await active;
+    }
+    return reconcile('freeze');
+  }
+  async function prepare() {
+    if (active) {
+      await active;
+    }
+    return reconcile('prepare');
+  }
+  return { reconcile, freeze, prepare };
+}
+
+/** @param {any[]} events */
+export function discordDelivery(events) {
+  const recent = events.filter((item) => item.delivery_mode === 'discord_only');
+  const event =
+    recent.find((item) => item.answer === 'waiting') ||
+    recent.find((item) => item.discord !== 'skipped');
+  if (!event) {
+    return null;
+  }
+  const url =
+    event.thread_state === 'linked' && isDiscordThread(event.url)
+      ? event.url
+      : null;
+  const state =
+    event.discord === 'unknown' ||
+    event.mention === 'unknown' ||
+    event.thread_state === 'unknown'
+      ? 'unknown'
+      : event.undelivered ||
+          event.discord === 'failed' ||
+          event.mention === 'failed'
+        ? 'failed'
+        : event.discord === 'sent'
+          ? 'sent'
+          : 'pending';
+  return { state, ...(url ? { url } : {}) };
+}
+
+/**
+ * @param {{root_dir:string,store:QueueStore,feed:ReturnType<typeof import('./history-feed.js').createHistoryFeed>,owner:ReturnType<typeof import('./notice-owner.js').createNoticeOwner>,hub?:WorkerHub,changed?:()=>void}} deps
+ */
+export function createWorkerDelivery(deps) {
+  const { root_dir, store, feed, owner, hub = workerHub } = deps;
+  const transition = createDeliveryTransition({ root_dir, feed, owner, hub });
+  const directory = path.join(workspaceStateDir(root_dir), 'worker-delivery');
+  const position = path.join(directory, 'history.json');
+  /** @type {((id:string,input:import('./worker-session.js').Intent)=>Promise<{ok:boolean,reason?:string}>)|null} */
+  let respond = null;
+  const state = () => owner.getCutover().continuity?.state;
+  /** @param {any} query */
+  const delivery = (query) => hub('delivery-status', { root_dir, ...query });
+  /** @param {string} runner */
+  async function ready(runner) {
+    const agents = (await probeWorker(hub).catch(() => null)) || [];
+    if (!agents.includes(runner)) {
+      return false;
+    }
+    return (await transition.reconcile()) && state() === 'active';
+  }
+  /** @param {any} data */
+  function question(data) {
+    const found =
+      typeof data.failure_id === 'string' &&
+      /^[0-9a-f]{64}$/.test(data.failure_id)
+        ? privateRecord(path.join(directory, data.failure_id))
+        : null;
+    const queue = store.snapshot(root_dir);
+    const active =
+      queue.repo_resolutions?.[found?.kind === 'verify' ? 'verify' : 'deploy']
+        ?.active;
+    const record = queue.interactive_sessions[found?.key];
+    const pending =
+      !!found &&
+      !!record &&
+      active?.opening_id === found.opening_id &&
+      active?.session_id === found.binding.session_id &&
+      active?.item.id === found.item_id &&
+      active?.item.pin === found.pin &&
+      resolutionMatches(queue, record) &&
+      record.turn_state === 'question' &&
+      [
+        'operation',
+        'failure_id',
+        'window_id',
+        'session_id',
+        'generation'
+      ].every((key) => String(found.binding[key]) === String(data[key]));
+    return {
+      ...found?.binding,
+      call_id: found?.question_id,
+      pending,
+      owner: pending ? 'bridge' : null
+    };
+  }
+  async function observeOperations() {
+    const queue = store.snapshot(root_dir);
+    for (const [key, record] of Object.entries(queue.interactive_sessions)) {
+      if (
+        !record.shared_kind ||
+        record.turn_state !== 'question' ||
+        !record.session_id ||
+        !resolutionMatches(queue, record)
+      ) {
+        continue;
+      }
+      const opening = queue.repo_resolutions[record.shared_kind]?.active;
+      if (!opening?.item.beads.length) {
+        continue;
+      }
+      const bound = await hub('inspect', { session_id: record.session_id });
+      if (
+        !bound?.ok ||
+        bound.session_id !== record.session_id ||
+        bound.pane_id !== record.pane_id ||
+        !bound.socket ||
+        !bound.terminal ||
+        !bound.question_id ||
+        !Number.isSafeInteger(bound.generation)
+      ) {
+        continue;
+      }
+      const { socket, terminal, session_id, generation, question_id } = bound;
+      const found = await hub('find', {
+        socket,
+        terminal,
+        session_id,
+        generation
+      });
+      if (!found?.ok || !found.window_id) {
+        continue;
+      }
+      const { window_id } = found;
+      const { event } = await hub('lookup', { window_id, key: 'opened' });
+      if (
+        !event ||
+        event.worker?.root_dir !== root_dir ||
+        event.worker.role !== 'resolve' ||
+        event.worker.bead_id !== windowKey(record) ||
+        event.window_id !== window_id
+      ) {
+        continue;
+      }
+      const operation = opening.item.operation_id || opening.opening_id;
+      const failure_id = createHash('sha256')
+        .update(
+          JSON.stringify([
+            operation,
+            opening.opening_id,
+            opening.item.id,
+            opening.item.pin
+          ])
+        )
+        .digest('hex');
+      const binding = {
+        operation,
+        failure_id,
+        window_id,
+        session_id,
+        generation
+      };
+      privateDirectory(directory);
+      savePrivate(
+        path.join(directory, failure_id),
+        {
+          binding,
+          key,
+          kind: record.shared_kind,
+          question_id,
+          item_id: opening.item.id,
+          pin: opening.item.pin,
+          opening_id: opening.opening_id
+        },
+        true
+      );
+      const original = question(binding);
+      if (!original.pending || original.call_id !== question_id) {
+        continue;
+      }
+      feed.record({
+        kind: 'operation_question',
+        state: 'bridge',
+        source_event_id: 'question:' + failure_id,
+        operation,
+        window_id,
+        session_id,
+        generation,
+        call_id: question_id,
+        refs: {
+          failure_id,
+          issue_ids: opening.item.beads,
+          public_reason:
+            record.shared_kind === 'deploy'
+              ? 'deployment_failed'
+              : 'verification_failed'
+        }
+      });
+    }
+  }
+  // The relay and Worker may present the same page. The hub compares the
+  // original history and stores each source id once, even after a lost ACK.
+  async function ingest() {
+    const boundary = owner.getCutover().continuity;
+    if (!boundary || boundary.state !== 'active') {
+      return;
+    }
+    const saved = privateRecord(position);
+    if (
+      saved &&
+      (!sameBoundary(saved, boundary) ||
+        !Number.isSafeInteger(saved.after) ||
+        saved.after < boundary.history_seq)
+    ) {
+      return;
+    }
+    const after = saved?.after ?? boundary.history_seq;
+    const page = feed.read({ after, limit: 80 });
+    if (page.reset || page.gaps.length || page.loss || !page.events.length) {
+      return;
+    }
+    const events = page.events.slice();
+    while (
+      events.length &&
+      Buffer.byteLength(
+        JSON.stringify({ version: 1, root_dir, after, events })
+      ) > 65536
+    ) {
+      events.pop();
+    }
+    const last = events.at(-1);
+    if (!last || last.seq !== after + events.length) {
+      return;
+    }
+    const accepted = await hub('ingest', { root_dir, after, events });
+    if (
+      accepted?.ok === true &&
+      accepted.version === 1 &&
+      accepted.source_event_id === last.source_event_id &&
+      accepted.next_cursor === last.seq
+    ) {
+      privateDirectory(directory);
+      savePrivate(position, { ...boundary, after: last.seq });
+    }
+  }
+  let cursor = 0;
+  async function update() {
+    if (!state() || state() === 'prepared') {
+      await ready('codex');
+    }
+    if (state() !== 'active') {
+      return;
+    }
+    const connected = await transition.reconcile();
+    if (connected && state() === 'active') {
+      await observeOperations().catch(() => {});
+      await ingest().catch(() => {});
+    }
+    const queue = store.snapshot(root_dir);
+    const live = [
+      ...new Map(
+        Object.values(queue.attempts)
+          .filter(
+            (a) =>
+              !a.withdrawn &&
+              ([
+                'running',
+                'paused',
+                'waiting',
+                'parked',
+                'failed',
+                'needs_human'
+              ].includes(a.status || '') ||
+                queue.pr_wait.some((p) => p.bead_id === a.bead_id))
+          )
+          .map((a) => [a.bead_id, a])
+      ).values()
+    ];
+    let changed = false;
+    for (let n = 0; n < Math.min(live.length, 8); n++) {
+      const attempt = live[cursor++ % live.length];
+      const result = connected
+        ? await delivery({ bead_id: attempt.bead_id }).catch(() => null)
+        : null;
+      const info =
+        result?.ok && Array.isArray(result.events)
+          ? (discordDelivery(result.events) ??
+            (attempt.continuity?.question ? { state: 'unknown' } : null))
+          : { state: 'unknown' };
+      const current = store.snapshot(root_dir).attempts[attempt.attempt_id];
+      if (
+        info?.state === 'unknown' &&
+        current?.discord_delivery?.url &&
+        !info.url
+      ) {
+        info.url = current.discord_delivery.url;
+      }
+      if (
+        info &&
+        current &&
+        !isDeepStrictEqual(info, current.discord_delivery)
+      ) {
+        const saved = store.updateAttempt(root_dir, {
+          attempt_id: attempt.attempt_id,
+          patch: { discord_delivery: info }
+        });
+        changed ||= saved.ok;
+      }
+    }
+    if (changed) {
+      deps.changed?.();
+    }
+  }
+  /** @type {Promise<void>|null} */
+  let refreshing = null;
+  function refresh() {
+    refreshing ??= update().finally(() => {
+      refreshing = null;
+    });
+    return refreshing;
+  }
+  /** @param {any} data */
+  function replyFile(data) {
+    return path.join(
+      workspaceStateDir(root_dir),
+      'worker-replies',
+      createHash('sha256')
+        .update(JSON.stringify([data.event_id, data.reply_id]))
+        .digest('hex')
+    );
+  }
+  /** @param {any} data */
+  function replyIdentity(data) {
+    const fields = [
+      'root_dir',
+      'event_id',
+      'reply_id',
+      'action_key',
+      'key',
+      'bead_id',
+      'attempt_id',
+      'window_id',
+      'generation',
+      'session_id',
+      'operation',
+      'failure_id',
+      'question_state',
+      'message_id',
+      'thread_id',
+      'user_id',
+      'text'
+    ];
+    return createHash('sha256')
+      .update(JSON.stringify(fields.map((key) => data[key] ?? null)))
+      .digest('hex');
+  }
+  /** @param {any} data */
+  function replyStatus(data) {
+    const file = replyFile(data);
+    const receipt = privateRecord(file);
+    if (
+      receipt &&
+      data.text !== undefined &&
+      receipt.binding !== replyIdentity(data)
+    ) {
+      return {
+        event_id: data.event_id,
+        reply_id: data.reply_id,
+        accepted: false
+      };
+    }
+    if (
+      receipt?.attempt_id &&
+      receipt.event_id === data.event_id &&
+      receipt.reply_id === data.reply_id
+    ) {
+      const row = readHubRecord(
+        hubAttemptDirectory(root_dir, receipt.attempt_id),
+        'control.json',
+        receipt.attempt_id
+      );
+      const ref = receipt.event_id + ':' + receipt.reply_id;
+      if (
+        row?.answer_ref === ref ||
+        (row?.decision?.evidence_ref === ref && row.paused)
+      ) {
+        const accepted = {
+          event_id: receipt.event_id,
+          reply_id: receipt.reply_id,
+          accepted: true
+        };
+        savePrivate(file, { ...accepted, binding: receipt.binding });
+        return accepted;
+      }
+      if (row?.refused_answer_ref === ref) {
+        const refused = {
+          event_id: receipt.event_id,
+          reply_id: receipt.reply_id,
+          accepted: false
+        };
+        savePrivate(file, { ...refused, binding: receipt.binding });
+        return refused;
+      }
+      return { event_id: receipt.event_id, reply_id: receipt.reply_id };
+    }
+    return receipt?.event_id === data.event_id &&
+      receipt?.reply_id === data.reply_id
+      ? {
+          event_id: receipt.event_id,
+          reply_id: receipt.reply_id,
+          ...(typeof receipt.accepted === 'boolean'
+            ? { accepted: receipt.accepted }
+            : {})
+        }
+      : null;
+  }
+  /**
+   * @param {any} data
+   * @param {any} event
+   */
+  async function answerExisting(data, event) {
+    const { event_id, reply_id, session_id, generation, window_id } = data;
+    const refused = { event_id, reply_id, accepted: false };
+    const original =
+      data.failure_id && question(data).pending
+        ? privateRecord(path.join(directory, data.failure_id))
+        : null;
+    const call_id = original?.question_id || data.key;
+    if (
+      !call_id ||
+      !session_id ||
+      !window_id ||
+      !Number.isSafeInteger(generation) ||
+      (data.failure_id &&
+        (!original ||
+          event.call_id !== original.question_id ||
+          !event.call_id ||
+          event.operation !== data.operation ||
+          event.failure_id !== data.failure_id))
+    ) {
+      return refused;
+    }
+    const [bound, capabilities] = await Promise.all([
+      hub('inspect', { session_id, request: call_id }),
+      hub('capabilities', {})
+    ]);
+    if (
+      !bound?.ok ||
+      bound.control !== 'steerable' ||
+      bound.session_id !== session_id ||
+      bound.generation !== generation ||
+      bound.question_id !== call_id ||
+      bound.consumed ||
+      !bound.pane_id ||
+      !bound.socket ||
+      !bound.terminal ||
+      !capabilities?.ok ||
+      !capabilities.release ||
+      (data.question_state === 'closed_unanswered' &&
+        (bound.agent !== 'codex' || original))
+    ) {
+      return refused;
+    }
+    const window = await hub('find', {
+      socket: bound.socket,
+      terminal: bound.terminal,
+      session_id,
+      generation
+    });
+    if (!window?.ok || window.window_id !== window_id) {
+      return refused;
+    }
+    const queue = store.snapshot(root_dir);
+    const matches = Object.entries(queue.interactive_sessions).filter(
+      ([key, record]) =>
+        record.state === 'live' &&
+        record.settled_at === null &&
+        record.pane_id === bound.pane_id &&
+        record.session_id === session_id &&
+        record.provider === bound.agent &&
+        (original
+          ? key === original.key && question(data).pending
+          : !record.shared_kind &&
+            record.bead_id === data.bead_id &&
+            (!data.attempt_id || record.attempt_id === data.attempt_id))
+    );
+    if (matches.length !== 1) {
+      return refused;
+    }
+    const file = replyFile(data);
+    privateDirectory(path.dirname(file));
+    const binding = replyIdentity(data);
+    if (!savePrivate(file, { event_id, reply_id, binding }, true)) {
+      return replyStatus(data);
+    }
+    const response = await hub('owner-answer', {
+      event_id,
+      session_id,
+      generation,
+      call_id,
+      pane_id: bound.pane_id,
+      release: capabilities.release,
+      key: data.key,
+      question_state: data.question_state,
+      message_id: data.message_id,
+      thread_id: data.thread_id,
+      choice: data.text
+    }).catch(() => null);
+    if (typeof response?.accepted !== 'boolean') {
+      return { event_id, reply_id };
+    }
+    const result = { event_id, reply_id, accepted: response.accepted };
+    savePrivate(file, { ...result, binding });
+    return result;
+  }
+  /** @param {any} data */
+  async function reply(data) {
+    const { event_id, reply_id, attempt_id } = data;
+    const refused = { event_id, reply_id, accepted: false };
+    const boundary = owner.getCutover().continuity;
+    if (
+      !respond ||
+      data.root_dir !== root_dir ||
+      boundary?.state !== 'active' ||
+      !['open', 'closed_unanswered'].includes(data.question_state) ||
+      typeof event_id !== 'string' ||
+      !event_id ||
+      typeof data.text !== 'string' ||
+      !data.text.trim() ||
+      data.text.length > 2000 ||
+      (process.env.DISCORD_USER_ID &&
+        process.env.DISCORD_USER_ID !== data.user_id) ||
+      !data.action_key ||
+      !data.key ||
+      !data.window_id ||
+      !data.session_id ||
+      !Number.isSafeInteger(data.generation) ||
+      ![reply_id, data.user_id, data.message_id, data.thread_id].every(
+        (id) => typeof id === 'string' && /^[1-9]\d+$/.test(id)
+      )
+    ) {
+      return refused;
+    }
+    const original = replyStatus(data);
+    if (original) {
+      return original;
+    }
+    const [result, source] = await Promise.all([
+      delivery({ id: event_id }),
+      hub('get', { id: event_id })
+    ]);
+    const journal = source?.event;
+    const event = result.events?.find(
+      (/** @type {any} */ item) => item.id === event_id
+    );
+    if (
+      !result.ok ||
+      result.version !== 1 ||
+      result.mode !== 'discord_only' ||
+      !sameBoundary(result, boundary) ||
+      state() !== 'active' ||
+      !source?.ok ||
+      journal?.id !== event_id ||
+      journal?.worker?.root_dir !== root_dir ||
+      journal.worker.action_key !== data.action_key ||
+      journal.key !== data.key ||
+      journal.discord !== 'sent' ||
+      String(journal.discord_id) !== data.message_id ||
+      String(journal.thread_id) !== data.thread_id ||
+      journal.reply !== 'unknown' ||
+      journal.reply_id !== reply_id ||
+      (journal.question_state || 'open') !== data.question_state ||
+      journal.answer !== 'waiting' ||
+      !['session_id', 'generation', 'window_id', 'key'].every(
+        (k) => journal[k] === data[k] && journal[k] === event?.[k]
+      ) ||
+      (journal.worker.bead_id ?? null) !== (data.bead_id ?? null) ||
+      (journal.worker.failure?.failure_id ?? null) !==
+        (data.failure_id ?? null) ||
+      (journal.worker.failure?.operation ?? null) !==
+        (data.operation ?? null) ||
+      (data.failure_id &&
+        (journal.worker.fact?.kind !== 'operation_question' ||
+          !journal.worker.fact.call_id ||
+          journal.worker.fact.call_id !== event?.call_id)) ||
+      (journal.worker.attempt_id ?? journal.worker.fact?.attempt_id ?? null) !==
+        (attempt_id ?? null) ||
+      event?.delivery_mode !== 'discord_only' ||
+      event.reply_current !== true ||
+      event.reply_user_id !== data.user_id ||
+      event.reply_text_sha256 !==
+        createHash('sha256').update(data.text, 'utf8').digest('hex') ||
+      event.action_key !== data.action_key ||
+      event.bead_id !== (data.bead_id ?? null) ||
+      event.attempt_id !== (attempt_id ?? null) ||
+      event.question_state !== data.question_state ||
+      event.discord !== 'sent' ||
+      event.answer !== 'waiting' ||
+      event.reply !== 'unknown' ||
+      event.reply_id !== reply_id ||
+      String(event.discord_id) !== data.message_id ||
+      String(event.thread_id) !== data.thread_id
+    ) {
+      return refused;
+    }
+    const attempt =
+      typeof attempt_id === 'string'
+        ? store.snapshot(root_dir).attempts[attempt_id]
+        : null;
+    if (!attempt?.continuity) {
+      if (
+        journal.source?.continuity ||
+        (attempt_id && (!attempt || attempt.withdrawn))
+      ) {
+        return refused;
+      }
+      return answerExisting(data, event);
+    }
+    if (
+      !journal.source?.continuity ||
+      data.failure_id ||
+      !['running', 'paused'].includes(attempt.status || '') ||
+      attempt.hub_phase !== 'live' ||
+      attempt.hub_close_intent ||
+      attempt.control ||
+      attempt.session_id !== data.session_id ||
+      (data.question_state === 'closed_unanswered' &&
+        (attempt.runner !== 'codex' || journal.kind !== 'question'))
+    ) {
+      return refused;
+    }
+    if (data.question_state === 'closed_unanswered') {
+      // The original question may have expired since the last observation.
+      // Let the hub recover its call and choices before binding this receipt.
+      await respond(attempt_id, { bind_question: true });
+    }
+    const row = readHubRecord(
+      hubAttemptDirectory(root_dir, attempt_id),
+      'control.json',
+      attempt_id
+    );
+    if (
+      !row?.active ||
+      row.close_reason ||
+      row.cancelled ||
+      row.turn !== journal.turn ||
+      row.question_state !== data.question_state ||
+      !row.fingerprint ||
+      (journal.worker_fingerprint &&
+        row.fingerprint !== journal.worker_fingerprint) ||
+      row.event_id !== event_id ||
+      attempt?.withdrawn ||
+      attempt?.bead_id !== data.bead_id ||
+      row.bead_id !== data.bead_id ||
+      row.question_id !== data.key ||
+      event.key !== data.key ||
+      !['session_id', 'generation', 'window_id'].every(
+        (k) => row[k] === event[k] && event[k] === data[k]
+      ) ||
+      row.choices?.filter(
+        (/** @type {string} */ choice) => choice === data.text
+      ).length !== 1 ||
+      row.answered ||
+      row.decision
+    ) {
+      return refused;
+    }
+    const file = replyFile(data);
+    privateDirectory(path.dirname(file));
+    const binding = replyIdentity(data);
+    if (!savePrivate(file, { event_id, reply_id, attempt_id, binding }, true)) {
+      return replyStatus(data);
+    }
+    const response = await respond(attempt_id, {
+      decision: {
+        question_id: data.key,
+        question_state: data.question_state,
+        event_id,
+        reply_id,
+        user_id: data.user_id,
+        message_id: data.message_id,
+        thread_id: data.thread_id,
+        turn: row.turn,
+        window_id: row.window_id,
+        round: row.round,
+        generation: row.generation,
+        choice: data.text,
+        fingerprint: row.fingerprint,
+        evidence_ref: event_id + ':' + reply_id
+      }
+    });
+    const confirmed = replyStatus(data);
+    if (response.ok || response.reason !== 'question_changed') {
+      return confirmed;
+    }
+    const receipt = { event_id, reply_id, accepted: false };
+    savePrivate(file, { ...receipt, binding });
+    return receipt;
+  }
+  return {
+    hub,
+    ready,
+    state,
+    refresh,
+    question,
+    reply,
+    replyStatus,
+    freeze: transition.freeze,
+    prepare: transition.prepare,
+    /** @param {(id:string,input:import('./worker-session.js').Intent)=>Promise<{ok:boolean,reason?:string}>} handler */
+    connect(handler) {
+      respond = handler;
+    }
+  };
+}

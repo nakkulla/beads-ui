@@ -13,7 +13,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { inspectProcess } from './process-controller.js';
 import { groupMembers } from './repo-operation-runner-watchdog.js';
-import { offerVerification } from './verification-handoff.js';
+import {
+  offerVerification,
+  workerVerificationOwner
+} from './verification-handoff.js';
 import {
   createVerificationQueue,
   digest,
@@ -170,6 +173,61 @@ function commandInputs(command, host) {
 }
 
 /**
+ * A shared execution needs a live consumer even when the first Worker
+ * has paused. Only a confirmed link to these exact inputs counts.
+ *
+ * @param {string} file
+ * @param {any} receipt
+ */
+async function verificationAuthorized(file, receipt) {
+  if (!receipt.worker_control) {
+    return true;
+  }
+  const { request } = receipt;
+  if (request.obligation !== 'shared-execution') {
+    return workerVerificationOwner(request, receipt.worker_control);
+  }
+  const host = createVerificationQueue();
+  for (const name of fs.readdirSync(file + '.consumers')) {
+    try {
+      const consumer = privateRecord(path.join(file + '.consumers', name));
+      if (!consumer || digest(consumer.request_id) !== name) {
+        continue;
+      }
+      const status = await host.call('status', consumer);
+      if (
+        status.state !== 'waiting' ||
+        status.candidate !== request.candidate
+      ) {
+        continue;
+      }
+      const base = path.join(
+        host.directory,
+        name + (status.generation === 1 ? '' : '-' + status.generation)
+      );
+      const record = privateRecord(base + '.json');
+      const relation = privateRecord(base + '.link');
+      if (
+        record &&
+        relation?.source === file &&
+        relation.ticket === status.ticket &&
+        relation.inputs === receipt.environment &&
+        relation.execution === digest(request) &&
+        relation.consumer === digest(record) &&
+        isDeepStrictEqual(record.request, consumer) &&
+        (!record.worker_control ||
+          (await workerVerificationOwner(consumer, record.worker_control)))
+      ) {
+        return true;
+      }
+    } catch {
+      // Continue checking independent consumers of the same execution.
+    }
+  }
+  return false;
+}
+
+/**
  * @param {string} file
  * @param {string[]} command
  * @param {(argv:string[],grant:number)=>number} workers
@@ -180,6 +238,9 @@ export async function executeLeased(file, command, workers) {
     throw new Error('verification command changed');
   }
   const { request, inputs, output } = receipt;
+  if (!(await verificationAuthorized(file, receipt))) {
+    throw new Error('worker_owner_unconfirmed');
+  }
   if (receipt.operation) {
     const { checkout, tree, token } = receipt.operation;
     if (
@@ -910,6 +971,17 @@ export async function managedCommand({
   if (saved && !isDeepStrictEqual(saved, binding)) {
     return 125;
   }
+  const worker_control = operation
+    ? undefined
+    : process.env.BDUI_SESSION_CONTROL;
+  if (
+    worker_control &&
+    !saved &&
+    !supervisor &&
+    !(await workerVerificationOwner(request, worker_control))
+  ) {
+    throw new Error('worker_owner_unconfirmed');
+  }
   if (!(await host.supports('run'))) {
     if (
       saved ||
@@ -1016,6 +1088,7 @@ export async function managedCommand({
   const record = {
     request,
     identity,
+    ...(worker_control ? { worker_control } : {}),
     command,
     inputs: inputs.tree,
     environment: inputs.key,

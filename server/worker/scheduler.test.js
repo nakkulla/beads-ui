@@ -211,6 +211,31 @@ test('keeps the implementation slot until an exclusive foreground check has a ma
   ];
 
   expect(exclusiveVerification(owner, wrapper, processes)).toBe(true);
+  const service = { pid: 14, ppid: 11, pgid: 14, started_at: 3000 };
+  const authorized = [[14, 3000123]];
+  expect(
+    exclusiveVerification(owner, wrapper, [...processes, service], authorized)
+  ).toBe(true);
+  expect(
+    exclusiveVerification(
+      owner,
+      wrapper,
+      [...processes, service],
+      [[14, 4000123]]
+    )
+  ).toBe(false);
+  expect(
+    exclusiveVerification(
+      owner,
+      wrapper,
+      [
+        ...processes,
+        service,
+        { pid: 15, ppid: 14, pgid: 14, started_at: 4000 }
+      ],
+      authorized
+    )
+  ).toBe(false);
   expect(
     exclusiveVerification(owner, wrapper, [
       ...processes,
@@ -2651,6 +2676,9 @@ function setup(opts) {
     recoverConflict: opts.recoverConflict,
     toolRepairIO: /** @type {any} */ (opts).toolRepairIO,
     workspace: /** @type {any} */ (opts).workspace,
+    workerDelivery: /** @type {any} */ (opts).workerDelivery,
+    sessionQuiescent: /** @type {any} */ (opts).sessionQuiescent,
+    getResultConfig: () => ({ worker_result_record: false }),
     store,
     makeRunner: opts.makeRunner || runner.factory,
     interactiveLauncher: /** @type {any} */ (opts).interactiveLauncher,
@@ -54093,7 +54121,7 @@ describe('session lane (UI-lbm5)', () => {
           ? 'w1:p' + next_hub_pane++
           : '%7';
         panes.rows.push({
-          key: launch_input.key,
+          key: launch_input.worker_control ? '' : launch_input.key,
           ...(launch_input.attempt_id
             ? { attempt_id: launch_input.attempt_id, mux: 'herdr' }
             : {}),
@@ -54190,6 +54218,187 @@ describe('session lane (UI-lbm5)', () => {
       }
     };
   }
+
+  /**
+   * @param {boolean} human
+   * @param {boolean} [queued]
+   */
+  async function continuousLane(human, queued = false) {
+    vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    let quiet = false;
+    const actions = /** @type {string[]} */ ([]);
+    const screen = /** @type {any} */ ({
+      owner: [42, 77000000],
+      generation: 8,
+      turn: 'first',
+      cursor: 50,
+      window_id: 'original',
+      state: 'idle',
+      dialog: 'none',
+      question_id: null,
+      choices: []
+    });
+    const hub = async (/** @type {string} */ op, /** @type {any} */ body) => {
+      if (op === 'inspect') {
+        return {
+          ok: true,
+          session_id: body.session_id,
+          pane_id: 'w1:p7',
+          socket: 'socket',
+          agent: 'claude',
+          terminal: 'original'
+        };
+      }
+      if (op === 'observe') {
+        return { ok: true, outcome: 'completed', current: { ...screen } };
+      }
+      actions.push(op);
+      return {
+        ok: true,
+        operation: op,
+        request_id: body.request_id,
+        outcome: 'completed'
+      };
+    };
+    const env = laneEnv({
+      config: { S1: human ? { labels: ['worker-ineligible'] } : {}, S2: {} },
+      extra: {
+        workspace: WS,
+        sessionQuiescent: () => quiet,
+        workerDelivery: {
+          ready: async () => true,
+          state: () => 'active',
+          hub,
+          connect: () => {}
+        }
+      }
+    });
+    const ensure = vi.fn(async () => true);
+    Object.assign(env.bd, {
+      ensureWorkerClaim: ensure,
+      readIssue: async () => ({
+        id: 'S1',
+        status: 'in_progress',
+        labels: human ? ['worker-ineligible'] : [],
+        dependencies: []
+      })
+    });
+    seedQueue(env.store, queued ? ['S1', 'S2'] : ['S1']);
+    await env.scheduler.tick(WS);
+    const launch = env.launchInput();
+    const { attempt_id } = launch;
+    const dir = hubAttemptDirectory(WS, attempt_id);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeHubRecord(dir, 'control.json', launch.worker_control);
+    writeHubRecord(dir, 'owner.json', {
+      attempt_id,
+      bead_id: 'S1',
+      pane_id: 'w1:p7',
+      mux: 'herdr',
+      bootstrap_pid: 789,
+      bootstrap_started_at: 900,
+      pane_group: 789
+    });
+    Object.assign(env.panes.rows[0], {
+      session_id: launch.worker_control.session_id,
+      agent_running: ''
+    });
+    return {
+      env,
+      attempt_id,
+      dir,
+      actions,
+      screen,
+      ensure,
+      idle() {
+        quiet = true;
+      }
+    };
+  }
+
+  test.each([false, true])(
+    'keeps the scheduler slot until children stop and resumes the same bound lane with a new manifest generation (human %s)',
+    async (human) => {
+      const { env, attempt_id, dir, actions, screen, ensure, idle } =
+        await continuousLane(human, true);
+
+      await env.scheduler.pause(WS, attempt_id);
+      await env.scheduler.tick(WS);
+      expect(env.laneAttempt('S1').continuity).toMatchObject({
+        slot: true,
+        phase: 'pausing'
+      });
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+      idle();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(env.laneAttempt('S1').status).toBe('paused');
+      env.store.setSlots(WS, {
+        slots: 2,
+        expected_revision: env.store.snapshot(WS).revision
+      });
+      screen.generation++;
+      screen.turn = 'second';
+      await env.scheduler.resume(WS, attempt_id);
+
+      expect(actions).toEqual(['pause', 'resume']);
+      expect(env.laneAttempt('S1')).toMatchObject({
+        attempt_id,
+        status: 'running',
+        continuity: { phase: 'work', slot: true }
+      });
+      expect(ensure.mock.calls.length).toBeGreaterThan(1);
+      expect(readHubRecord(dir, 'control.json', attempt_id).generation).toBe(9);
+      expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+    }
+  );
+
+  test.each(['이 대화에서 마무리', '워커가 이어감'])(
+    'reserves work in the same session only once after %s',
+    async (result) => {
+      const { env, attempt_id, dir, actions, screen, idle } =
+        await continuousLane(true);
+      idle();
+      Object.assign(screen, {
+        question_id: 'q',
+        event_id: 'original',
+        fingerprint: 'fp',
+        choices: ['go'],
+        dialog: 'ordinary',
+        question_state: 'open'
+      });
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(env.laneAttempt('S1').continuity).toMatchObject({
+        phase: 'conversation',
+        slot: false
+      });
+
+      Object.assign(screen, {
+        turn: 'selection',
+        question_id: null,
+        cursor: 150,
+        dialog: 'none'
+      });
+      env.message.value = {
+        first_line: result + ' · 사용자 선택',
+        at: Date.now() + 1000
+      };
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(actions).toEqual(['enter', 'resume']);
+      expect(readHubRecord(dir, 'control.json', attempt_id)).toMatchObject({
+        phase: 'work',
+        slot: attempt_id,
+        authorized: true,
+        owner_verified: true,
+        disposition: result === '이 대화에서 마무리' ? 'takeover' : null
+      });
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+    }
+  );
 
   describe('Codex 대화 크레딧 소진', () => {
     /** @param {boolean} [personal] */

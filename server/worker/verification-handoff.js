@@ -23,15 +23,76 @@ import {
   privateRecord,
   savePrivate
 } from './verification-queue.js';
+import { sessionServices } from './worker-session.js';
 
 const execute = promisify(execFile);
+
+/**
+ * Re-read the actor on the actual checkout immediately before a new
+ * verification or return. This path never acquires or releases a claim.
+ *
+ * @param {any} request
+ * @param {string} control
+ */
+export async function workerVerificationOwner(request, control) {
+  const row = privateRecord(control);
+  if (
+    !row ||
+    row.version !== 1 ||
+    !row.root_dir ||
+    !row.claim_actor ||
+    !row.active ||
+    row.paused ||
+    row.cancelled ||
+    !row.authorized ||
+    !row.owner_verified ||
+    !row.decision_ref ||
+    !row.slot ||
+    row.phase !== 'work' ||
+    row.attempt_id !== request.attempt_id ||
+    row.bead_id !== request.bead_id ||
+    row.worktree !== request.worktree ||
+    control !==
+      path.join(
+        hubAttemptDirectory(row.root_dir, row.attempt_id),
+        'control.json'
+      )
+  ) {
+    return false;
+  }
+  const { createBdMetadata } = await import('./bd-metadata.js');
+  const issue = await createBdMetadata({ cwd: row.root_dir }).readIssue(
+    row.bead_id
+  );
+  const latest = privateRecord(control);
+  return (
+    issue.id === row.bead_id &&
+    issue.status === 'in_progress' &&
+    issue.assignee === row.claim_actor &&
+    latest?.phase === 'work' &&
+    latest.root_dir === row.root_dir &&
+    latest.attempt_id === row.attempt_id &&
+    latest.bead_id === row.bead_id &&
+    latest.worktree === row.worktree &&
+    latest.session_id === row.session_id &&
+    latest.active &&
+    !latest.paused &&
+    !latest.cancelled &&
+    latest.owner_verified &&
+    latest.authorized &&
+    latest.slot === row.slot &&
+    latest.claim_actor === row.claim_actor &&
+    latest.decision_ref === row.decision_ref
+  );
+}
 
 /**
  * @param {Identity} owner
  * @param {Identity} wrapper
  * @param {ProcessRow[]} list
+ * @param {number[][]} [services]
  */
-export function exclusiveVerification(owner, wrapper, list) {
+export function exclusiveVerification(owner, wrapper, list, services = []) {
   const by_pid = new Map(list.map((row) => [row.pid, row]));
   /** @param {Identity} expected */
   function matches(expected) {
@@ -52,7 +113,18 @@ export function exclusiveVerification(owner, wrapper, list) {
     if (
       !row ||
       seen.has(cursor) ||
-      list.some((other) => other.ppid === row.ppid && other.pid !== cursor)
+      list.some(
+        (other) =>
+          other.ppid === row.ppid &&
+          other.pid !== cursor &&
+          !(
+            services.some(
+              ([pid, start]) =>
+                pid === other.pid &&
+                Math.trunc(start / 1000000) * 1000 === other.started_at
+            ) && !list.some((child) => child.ppid === other.pid)
+          )
+      )
     ) {
       return false;
     }
@@ -114,6 +186,15 @@ export function hasVerificationOffer(attempts) {
           return false;
         }
         const resumed = privateRecord(offer.file + '.resume');
+        if (attempt.continuity && resumed?.phase === 'push') {
+          const live = inspectProcess(offer.wrapper.pid);
+          if (
+            live.ok &&
+            (!live.alive || live.started_at !== offer.wrapper.started_at)
+          ) {
+            return false;
+          }
+        }
         return (
           !resumed || (resumed.phase === 'push' && attempt.status === 'running')
         );
@@ -332,9 +413,10 @@ function confirmedExit(offer, status) {
  * @param {any} offer
  * @param {any} owner
  * @param {ProcessRow[]} table
+ * @param {number[][]} services
  */
-function originalSession(offer, owner, table) {
-  if (!exclusiveVerification(owner, offer.wrapper, table)) {
+function originalSession(offer, owner, table, services) {
+  if (!exclusiveVerification(owner, offer.wrapper, table, services)) {
     return false;
   }
   let pid = offer.wrapper.pid;
@@ -398,7 +480,7 @@ export async function inspectHandoffs(
   }
   for (const [id, attempt] of Object.entries(attempts)) {
     if (
-      attempt.exec === 'session' ||
+      (attempt.exec === 'session' && !attempt.continuity) ||
       attempt.attempt_id !== id ||
       (attempt.kind && attempt.kind !== 'implementation') ||
       !attempt.repo
@@ -458,6 +540,26 @@ export async function inspectHandoffs(
       };
       if (attempt.status !== 'running' || !active(id)) {
         await abandon();
+        continue;
+      }
+      const live_control = attempt.continuity
+        ? readHubRecord(hubAttemptDirectory(workspace, id), 'control.json', id)
+        : null;
+      if (
+        attempt.continuity &&
+        (attempt.continuity.phase !== 'work' ||
+          live_control?.phase !== 'work' ||
+          !live_control.authorized ||
+          live_control.paused)
+      ) {
+        // The shared execution has its own consumers. Only disconnect this
+        // wrapper after its receipt arrives, without cancelling their check.
+        if (privateRecord(file + '.done') && !resumed && decision?.accepted) {
+          if (turn) {
+            await host.call('yield', turn).catch(() => {});
+          }
+          savePrivate(file + '.resume', { phase: 'aborted' }, true);
+        }
         continue;
       }
       const owner = ownerOf(workspace, attempt);
@@ -546,7 +648,23 @@ export async function inspectHandoffs(
         continue;
       }
       const done = privateRecord(file + '.done');
-      if (!originalSession(offer, owner, table)) {
+      if (
+        done &&
+        attempt.continuity &&
+        !(await workerVerificationOwner(
+          request,
+          path.join(hubAttemptDirectory(workspace, id), 'control.json')
+        ).catch(() => false))
+      ) {
+        if (turn) {
+          await host.call('yield', turn).catch(() => {});
+        }
+        continue;
+      }
+      const services = live_control?.owner
+        ? sessionServices(live_control.owner, table)
+        : [];
+      if (!originalSession(offer, owner, table, services)) {
         const wrapper_live = table.some(
           (row) =>
             row.pid === wrapper.pid &&

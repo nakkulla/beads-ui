@@ -194,6 +194,7 @@ const HYGIENE_IDLE_CLOSE_PREFIX = 'no-delta: 자동 마감 — 실행 항목 없
 
 /**
  * @typedef {Object} NotifierDeps
+ * @property {()=>boolean} [discordOnly]
  * @property {ReturnType<typeof createDiscordProgress>} [discordProgress]
  * @property {() => any} getConfig - Runtime config accessor (server/config.js).
  * @property {(command: string, args: string[], options: any) => any} [spawnImpl]
@@ -579,9 +580,13 @@ export function createNotifier(deps) {
    * throws counts as off — a broken config must not push, and must not throw
    * into the scheduler either.
    *
+   * @param {boolean} [worker]
    * @returns {string[]|null}
    */
-  function resolveCmd() {
+  function resolveCmd(worker = true) {
+    if (worker && deps.discordOnly?.()) {
+      return null;
+    }
     /** @type {any} */
     let section;
     try {
@@ -849,7 +854,7 @@ export function createNotifier(deps) {
 
   return {
     async manualDeploy(message, edit = null) {
-      const cmd = resolveCmd();
+      const cmd = resolveCmd(false);
       /** @param {string[]|null} args */
       const workerBot = (args) =>
         args?.length === 3 &&
@@ -859,7 +864,7 @@ export function createNotifier(deps) {
       if (workerBot(cmd)) {
         try {
           const result = await discordProgress(message, edit, () =>
-            workerBot(resolveCmd())
+            workerBot(resolveCmd(false))
           );
           if (result) {
             return result;
@@ -1008,7 +1013,7 @@ export function createNotifier(deps) {
     },
     async externalWaitCompleted(input) {
       try {
-        const cmd = resolveCmd();
+        const cmd = resolveCmd(!input.session);
         if (!cmd) {
           return false;
         }
@@ -1693,7 +1698,7 @@ export function createNotifier(deps) {
     // last argument like every other push.
     codexCreditNotice(input) {
       try {
-        const cmd = resolveCmd();
+        const cmd = resolveCmd(false);
         if (!cmd) {
           return false;
         }

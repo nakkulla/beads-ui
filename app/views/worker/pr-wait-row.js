@@ -2504,6 +2504,9 @@ export function prWaitRowsOf(input) {
         ...(item?.interactive_sessions
           ? { interactive_sessions: item.interactive_sessions }
           : {}),
+        ...(item?.discord_delivery
+          ? { discord_delivery: item.discord_delivery }
+          : {}),
         ...(item?.conversation_refusal
           ? { conversation_refusal: item.conversation_refusal }
           : {}),

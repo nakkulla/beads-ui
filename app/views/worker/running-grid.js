@@ -179,6 +179,8 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * session tile carries the Bead status (`in_progress` or `open`) instead.
  * @property {string} [status_label] - Recovery label shown alongside elapsed time
  * while running, or terminal status label shown instead of elapsed time.
+ * @property {{phase:string,slot:boolean,reason?:string,question?:boolean,disposition?:string}} [continuity]
+ * @property {{state:string,url?:string}} [discord_delivery]
  * @property {boolean} [can_pause] - Running attempt whose session id is already
  * captured. Pausing before that would strand an unresumable attempt, so the ⏸
  * button renders disabled until it lands (§2.1).
@@ -1510,6 +1512,7 @@ function sessionLaneView(item) {
 
 /**
  * The interactive transcript belonging to this session-lane attempt.
+ *
  * @param {Parameters<typeof sessionLaneView>[0]} item
  * @returns {SessionRefView|null}
  */
@@ -1877,9 +1880,48 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? tile.exec_chips
       : null;
   // A running session-lane tile opens its interactive transcript in slot 1
-  // (UI-i40h). Slot 3 keeps its conversation state; it has no pause (§4.5).
+  // (UI-i40h). Slot 3 keeps its conversation state.
   const session_lane_running =
     !session && tile.exec === 'session' && !failed && !held && !paused;
+  const control = tile.continuity;
+  const stopping = control?.phase === 'pausing' || control?.phase === 'closing';
+  const messages = /** @type {Record<string,string>} */ ({
+    verification: '진행 중인 검사 결과 확인 중',
+    prerequisite: '선행 작업 대기',
+    provider: '하위 실행 한도 회복 대기',
+    user_typing: '작성 중인 입력 유지',
+    owner_mismatch: '이슈 담당 확인 필요',
+    slot_wait: '실행 자리 대기',
+    observe_only: '원래 창 확인 필요',
+    unconfirmed: '조작 결과 확인 중',
+    awaiting_quiescence: '실행 중인 작업이 멈추기를 기다리는 중',
+    awaiting_exit: '원래 창의 종료 확인 중',
+    reconcile_request: '원래 조작의 처리 결과 확인 중',
+    question_changed: '원래 질문과 답변이 일치하는지 확인 필요',
+    question_open: '원래 창에서 질문을 닫으면 창을 정리합니다',
+    leaf_limit_recovered: '한도 회복 · 원래 질문에서 답해 주세요',
+    pr: 'PR 처리 대기',
+    deployment: '배포 결과 확인 중'
+  });
+  const details = [
+    control?.question
+      ? '답 대기'
+      : control?.disposition === 'takeover'
+        ? '이 대화에서 마무리'
+        : control?.phase === 'conversation'
+          ? control.disposition === 'hold'
+            ? '보류'
+            : '사용자 확인 필요'
+          : '',
+    control?.reason ? messages[control.reason] || '조작 결과 확인 필요' : '',
+    tile.discord_delivery?.state === 'failed'
+      ? 'Discord 미전달'
+      : tile.discord_delivery?.state === 'unknown'
+        ? 'Discord 전달 미확인'
+        : ''
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const session_lane_chip = session ? '' : sessionLaneChipTemplate(tile);
   const limit_reason = sessionLaneView(tile)?.codex_limit_reason;
   const lineage = formatContinuationLineage(tile);
@@ -2341,7 +2383,11 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         )}${attr_chips}${launchLabel(tile.launch)}
       </div>
       <div class="rtile__hd-actions">
-        ${interactiveSessionClosingTemplate(
+        ${stopping
+          ? html`<span class="rtile__elapsed"
+              >${control?.phase === 'closing' ? '종료 중' : '정지 중'}</span
+            >`
+          : ''}${interactiveSessionClosingTemplate(
           tile.interactive_sessions
         )}${cardConversationDiscordTemplate(tile, {
           pending: !failure_tile
@@ -2359,7 +2405,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
               : ''}
         ${session || held
           ? ''
-          : session_lane_running
+          : session_lane_running && !control
             ? html`${sessionLaneButton(tile)}${sessionLaneDiscordTemplate(
                 tile.interactive_sessions
               )}${discard_slot1}`
@@ -2377,45 +2423,51 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                     ↻ ${resume_label}
                   </button>
                   ${discard_slot1}`
-              : html`<button
-                    type="button"
-                    class="op-btn rtile__session"
-                    title="라이브 세션 열기"
-                    aria-label="라이브 세션 열기"
-                  >
-                    ▤ 세션
-                  </button>
-                  ${paused
-                    ? html`<button
-                        type="button"
-                        class="op-btn rtile__resume"
-                        data-resume-mode=${tile.pause_resume_mode || 'dialog'}
-                        data-handoff-attempt-id=${tile.pause_resume_attempt_id ||
-                        ''}
-                        ?disabled=${tile.pause_resume_mode === 'disabled'}
-                        title=${tile.pause_resume_title ||
-                        '같은 세션으로 이어서 재개 — 바로 재개하거나 지시를 입력할 수 있음'}
-                        aria-label="재개"
-                      >
-                        ▶ 재개
-                      </button>`
-                    : html`<button
-                        type="button"
-                        class="op-btn rtile__pause"
-                        ?disabled=${tile.can_pause === false}
-                        title=${tile.can_pause === false
+              : html`${session_lane_running
+                  ? sessionLaneButton(tile)
+                  : html`<button
+                      type="button"
+                      class="op-btn rtile__session"
+                      title="라이브 세션 열기"
+                      aria-label="라이브 세션 열기"
+                    >
+                      ▤ 세션
+                    </button>`}
+                ${paused
+                  ? html`<button
+                      type="button"
+                      class="op-btn rtile__resume"
+                      data-resume-mode=${tile.pause_resume_mode || 'dialog'}
+                      data-handoff-attempt-id=${tile.pause_resume_attempt_id ||
+                      ''}
+                      ?disabled=${tile.pause_resume_mode === 'disabled'}
+                      title=${tile.pause_resume_title ||
+                      '같은 세션으로 이어서 재개 — 바로 재개하거나 지시를 입력할 수 있음'}
+                      aria-label="재개"
+                    >
+                      ▶ 재개
+                    </button>`
+                  : html`<button
+                      type="button"
+                      class="op-btn rtile__pause"
+                      ?disabled=${stopping || tile.can_pause === false}
+                      title=${stopping
+                        ? '정지 결과 확인 중'
+                        : tile.can_pause === false
                           ? '세션 ID 기록 전 — 일시정지 불가'
                           : '일시정지 (같은 세션으로 재개 가능)'}
-                        aria-label="일시정지"
-                      >
-                        ⏸
-                      </button>`}
-                  ${discard_slot1}`}${withdraw_button}
+                      aria-label="일시정지"
+                    >
+                      ⏸
+                    </button>`}
+                ${discard_slot1}`}${withdraw_button}
       </div>
       ${head_popover}
     </div>
     <div class="rtile__title">${tile.title}</div>
-    ${launchProgress(tile.launch)}${tile.continuation_label
+    ${details
+      ? html`<div class="ui-notice">${details}</div>`
+      : ''}${launchProgress(tile.launch)}${tile.continuation_label
       ? html`<div class="ui-notice">${tile.continuation_label}</div>`
       : ''}${tile.verify_failure
       ? html`<div class="ui-notice">
