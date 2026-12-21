@@ -666,9 +666,7 @@ export function bootstrap(root_element, preview) {
       pipeline_roots = roots;
       for (const row of entries) {
         launches.snapshot(row.root_dir, row, patch);
-        if (!patch) {
-          feedback.snapshot(row.root_dir, row);
-        }
+        feedback.snapshot(row.root_dir, row, patch);
       }
     }
     client.on('monitor-pipeline-snapshot', (payload) => {
@@ -1994,6 +1992,7 @@ export function bootstrap(root_element, preview) {
         const queue = worker_queue_store.get();
         if (queue) {
           launches.snapshot(p.root_dir, queue, true);
+          feedback.snapshot(p.root_dir, queue, true);
         }
         logs.refresh(false);
       } else {

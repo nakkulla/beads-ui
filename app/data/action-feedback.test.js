@@ -6,6 +6,110 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
+/** @param {Record<string, unknown>} reply */
+function requestPause(reply) {
+  const refresh = vi.fn(() => true);
+  const feedback = createActionFeedback(() => '/one', refresh);
+  const send = vi.fn(() => Promise.resolve(reply));
+  const submit = feedback.wrap(send);
+  const button = document.createElement('button');
+  document.body.append(button);
+  button.onclick = () => {
+    void submit('worker-attempt-pause', { attempt_id: 'a' });
+  };
+  button.click();
+  return { feedback, button, send, refresh };
+}
+
+test.each([
+  { phase: 'signaled', reason: 'hub_runner_stopping' },
+  { phase: 'signaled', reason: 'hub_window_closing' },
+  { phase: 'pausing', pending: true, reason: null }
+])(
+  'keeps a pending hub pause visible until the matching attempt stops ($phase, $reason)',
+  async (progress) => {
+    const { feedback, button, send } = requestPause({
+      paused: false,
+      ...progress
+    });
+    await Promise.resolve();
+
+    feedback.snapshot('/two', { attempts: { a: { status: 'paused' } } });
+    feedback.snapshot('/one', { attempts: { b: { status: 'paused' } } });
+    feedback.snapshot('/one', { attempts: { a: { status: 'running' } } });
+    const waiting = document.body.textContent;
+    const busy = button.getAttribute('aria-busy');
+    button.click();
+    feedback.snapshot('/one', { attempts: { a: { status: 'paused' } } });
+
+    expect(waiting).toBe('일시정지 중…');
+    expect(busy).toBe('true');
+    expect(document.body.textContent).toBe('');
+    expect(button.hasAttribute('aria-busy')).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+  }
+);
+
+test.each([
+  ['paused', { status: 'paused' }, ''],
+  ['failed attempt', { status: 'failed' }, '일시정지 실패'],
+  [
+    'failed',
+    { status: 'running', control: { kind: 'pause', phase: 'failed' } },
+    '일시정지 실패'
+  ]
+])(
+  'uses the %s update even when it precedes the pause reply',
+  async (_phase, attempt, message) => {
+    const { feedback, button } = requestPause({
+      paused: false,
+      phase: 'signaled',
+      reason: 'hub_runner_stopping'
+    });
+
+    feedback.snapshot('/one', { attempts: { a: attempt } });
+    await Promise.resolve();
+
+    expect(document.body.textContent).toBe(message);
+    expect(button.hasAttribute('aria-busy')).toBe(false);
+  }
+);
+
+test.each([
+  ['failed', 'signal_failed', '일시정지 실패'],
+  ['signaled', 'hub_window_unconfirmed', '결과를 확인하지 못했습니다'],
+  ['signaled', 'no_session_id', '요청 거절']
+])(
+  'reports the pause outcome for %s / %s without leaving the button busy',
+  async (phase, reason, message) => {
+    const { button } = requestPause({ paused: false, phase, reason });
+
+    await Promise.resolve();
+
+    expect(document.body.textContent).toContain(message);
+    expect(button.hasAttribute('aria-busy')).toBe(false);
+  }
+);
+
+test('checks a slow pause once and releases it as unconfirmed without resending', async () => {
+  vi.useFakeTimers();
+  const { button, refresh, send } = requestPause({
+    paused: false,
+    phase: 'signaled',
+    reason: 'hub_window_closing'
+  });
+  await Promise.resolve();
+
+  vi.advanceTimersByTime(30000);
+  button.click();
+  vi.advanceTimersByTime(30000);
+
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(refresh).toHaveBeenCalledExactlyOnceWith('/one');
+  expect(document.body.textContent).toContain('결과를 확인하지 못했습니다');
+  expect(button.hasAttribute('aria-busy')).toBe(false);
+});
+
 test('feedback lifetime confirms a disconnected pause with the first matching reconnect snapshot', async () => {
   const feedback = createActionFeedback(
     () => '/one',

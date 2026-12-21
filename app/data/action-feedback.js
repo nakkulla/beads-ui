@@ -177,6 +177,31 @@ export function showAction(control, message, currentRoot) {
   };
 }
 
+/** @param {any} result */
+export function pauseOutcome(result) {
+  if (result?.paused !== false) {
+    return null;
+  }
+  if (result.phase === 'failed') {
+    return 'failed';
+  }
+  if (
+    result.code === 'unconfirmed' ||
+    result.status === 'unconfirmed' ||
+    ['hub_owner_unconfirmed', 'hub_window_unconfirmed'].includes(result.reason)
+  ) {
+    return 'unconfirmed';
+  }
+  if (
+    (result.phase === 'pausing' && result.pending === true) ||
+    (['requested', 'signaled', 'terminated'].includes(result.phase) &&
+      ['hub_runner_stopping', 'hub_window_closing'].includes(result.reason))
+  ) {
+    return 'pending';
+  }
+  return 'refused';
+}
+
 /**
  * Compare observable results only. A new revision, on its own, proves nothing
  * about which writer changed it.
@@ -186,10 +211,7 @@ export function showAction(control, message, currentRoot) {
  * @param {any} queue
  */
 function confirmed(type, body, queue) {
-  const attempt = queue?.attempts?.[body.attempt_id];
   switch (type) {
-    case 'worker-attempt-pause':
-      return attempt?.status === 'paused';
     case 'worker-attempt-withdraw':
       return Object.values(queue?.withdrawn_beads || {}).some(
         (/** @type {any} */ record) => record.attempt_id === body.attempt_id
@@ -229,7 +251,7 @@ export function createActionFeedback(currentRoot, refresh) {
   }
   /** @type {Map<string,Promise<any>>} */
   const sending = new Map();
-  /** @type {Set<{root:string,resolve:(queue:any)=>void}>} */
+  /** @type {Set<{root:string,resolve:(queue:any,patch?:boolean)=>void}>} */
   const checks = new Set();
 
   /**
@@ -250,7 +272,14 @@ export function createActionFeedback(currentRoot, refresh) {
       }
       const body = payload || {};
       const root = body.root_dir ?? currentRoot() ?? '';
-      const key = String(canonicalJson([root, type, body]));
+      const pause = type === 'worker-attempt-pause';
+      const key = String(
+        canonicalJson([
+          root,
+          type,
+          pause ? [body.attempt_id, body.require_durable] : body
+        ])
+      );
       const repeated = sending.get(key);
       if (repeated) {
         return repeated;
@@ -266,13 +295,46 @@ export function createActionFeedback(currentRoot, refresh) {
       let checked = false;
       let settled = false;
       let timer = 0;
-      /** @type {{root:string,resolve:(queue:any)=>void}|null} */
-      let check = null;
+      let pausing = false;
+      const check = {
+        root,
+        /** @param {any} queue
+         * @param {boolean} [patch] */
+        resolve(queue, patch = false) {
+          if (pause) {
+            const attempt = queue?.attempts?.[body.attempt_id];
+            if (attempt?.status === 'paused') {
+              release();
+              settled = true;
+              status.complete(checked && !pausing ? '반영 확인' : '');
+              return;
+            }
+            if (
+              attempt?.status === 'failed' ||
+              (attempt?.control?.kind === 'pause' &&
+                attempt.control.phase === 'failed')
+            ) {
+              release();
+              settled = true;
+              status.show('일시정지 실패', false);
+              return;
+            }
+          }
+          // A patch can prove a pause, but cannot replace a requested full readback.
+          if (!checked || patch || (pausing && queue)) {
+            return;
+          }
+          release();
+          if (confirmed(type, body, queue)) {
+            status.complete('반영 확인');
+          } else {
+            status.show(UNCONFIRMED, false);
+          }
+        }
+      };
       function release() {
         window.clearTimeout(timer);
-        if (check) {
-          checks.delete(check);
-        }
+        checks.delete(check);
         if (sending.get(key) === pending) {
           sending.delete(key);
         }
@@ -283,26 +345,18 @@ export function createActionFeedback(currentRoot, refresh) {
           return;
         }
         checked = true;
-        release();
-        status.show('결과 확인 중', false, true);
-        check = {
-          root,
-          resolve(queue) {
-            release();
-            if (!settled) {
-              if (confirmed(type, body, queue)) {
-                status.complete('반영 확인');
-              } else {
-                status.show(UNCONFIRMED, false);
-              }
-            }
-          }
-        };
+        window.clearTimeout(timer);
+        if (!pause && sending.get(key) === pending) {
+          sending.delete(key);
+        }
         checks.add(check);
+        if (!pausing) {
+          status.show('결과 확인 중', false, true);
+        }
         if (!type.startsWith('worker-') || (!reconnecting && !refresh(root))) {
           check.resolve(null);
         } else {
-          timer = window.setTimeout(() => check?.resolve(null), 30000);
+          timer = window.setTimeout(() => check.resolve(null), 30000);
         }
       }
       /** @type {Promise<any>} */
@@ -314,14 +368,32 @@ export function createActionFeedback(currentRoot, refresh) {
         throw error;
       }
       sending.set(key, pending);
+      // A terminal queue update can arrive before the command reply.
+      if (pause) {
+        checks.add(check);
+      }
       if (!settingsDeadline(type, body)) {
         timer = window.setTimeout(() => verify(), 30000);
       }
       void pending.then(
         (result) => {
+          if (settled) {
+            return;
+          }
+          const outcome = pause && pauseOutcome(result);
+          if (outcome === 'pending') {
+            if (!checked) {
+              pausing = true;
+              status.show('일시정지 중…', true);
+            }
+            return;
+          }
           release();
           settled = true;
-          if (
+          if (outcome === 'failed') {
+            status.show('일시정지 실패', false);
+          } else if (
+            outcome === 'unconfirmed' ||
             result?.code === 'unconfirmed' ||
             result?.status === 'unconfirmed'
           ) {
@@ -354,6 +426,9 @@ export function createActionFeedback(currentRoot, refresh) {
           }
         },
         (error) => {
+          if (settled) {
+            return;
+          }
           if (
             error?.code === 'timeout' ||
             error?.message === 'ws disconnected'
@@ -379,11 +454,12 @@ export function createActionFeedback(currentRoot, refresh) {
   return {
     wrap,
     /** @param {string} root
-     * @param {any} queue */
-    snapshot(root, queue) {
+     * @param {any} queue
+     * @param {boolean} [patch] */
+    snapshot(root, queue, patch = false) {
       for (const check of checks) {
         if (root === check.root) {
-          check.resolve(queue);
+          check.resolve(queue, patch);
         }
       }
     }

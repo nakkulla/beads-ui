@@ -35,6 +35,7 @@
  */
 import { html, render } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
+import { pauseOutcome } from '../../data/action-feedback.js';
 import {
   DONE_RANGE_OPTIONS,
   closedRangeSince,
@@ -1136,10 +1137,8 @@ export function createWorkerView(mount_element, options = {}) {
   }
 
   /**
-   * Pause (⏸) a running attempt: the session is killed but the attempt stays
-   * resumable and the bead stays queued (worker-phase1 §2.1). A refusal
-   * surfaces its reason as a toast — most often `no_session_id`, which the tile
-   * also guards by disabling the button.
+   * Show a reason only for a refused pause. The shared notice follows a
+   * pending pause until the attempt settles.
    *
    * @param {string} attempt_id
    */
@@ -1150,7 +1149,7 @@ export function createWorkerView(mount_element, options = {}) {
     const res = /** @type {any} */ (
       await transport('worker-attempt-pause', { attempt_id })
     );
-    if (res && res.paused === false && res.reason) {
+    if (pauseOutcome(res) === 'refused' && res.reason) {
       showToast(`일시정지 거부: ${res.reason}`, 'error', 2400);
     }
   }

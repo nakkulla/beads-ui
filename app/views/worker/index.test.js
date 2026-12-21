@@ -3955,6 +3955,55 @@ describe('views/worker', () => {
     expect(after.disabled).toBe(false);
   });
 
+  test('toasts only a refused pause while the hub is stopping', async () => {
+    const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
+    const queueStore = createWorkerQueueStore();
+    queueStore.set(
+      queueOf({
+        attempts: {
+          live: {
+            attempt_id: 'live',
+            bead_id: 'S1',
+            status: 'running',
+            session_id: 'sid',
+            started_at: Date.now()
+          }
+        }
+      })
+    );
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({
+        paused: false,
+        phase: 'signaled',
+        reason: 'hub_runner_stopping'
+      })
+      .mockResolvedValueOnce({
+        paused: false,
+        phase: null,
+        reason: 'no_session_id'
+      });
+    createWorkerView(mount, {
+      issueStores: seedCandidates(),
+      queueStore,
+      transport
+    });
+    const button = /** @type {HTMLButtonElement} */ (
+      mount.querySelector('.rtile__pause')
+    );
+
+    button.click();
+    await flush();
+    const pending_toast = document.querySelector('.toast');
+    button.click();
+    await flush();
+
+    expect(pending_toast).toBeNull();
+    expect(document.querySelector('.toast')?.textContent).toBe(
+      '일시정지 거부: no_session_id'
+    );
+  });
+
   test('tile ⏸ sends worker-attempt-pause and ▶ resumes under the CAS contract', async () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const queueStore = createWorkerQueueStore();

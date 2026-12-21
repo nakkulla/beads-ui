@@ -923,6 +923,43 @@ describe('monitor keyed patch lifecycle', () => {
     };
   }
 
+  test('clears the monitor pause notice when a patch confirms the stop', async () => {
+    const { client } = await mountMonitor();
+    const initial = snapshot(1);
+    const attempt = {
+      attempt_id: 'a1',
+      bead_id: 'UI-wait',
+      status: 'running',
+      session_id: 'sid',
+      started_at: NOW
+    };
+    initial.workspaces[0].attempts = { a1: attempt };
+    client._trigger('monitor-pipeline-snapshot', initial);
+    client._reply('worker-attempt-pause', {
+      paused: false,
+      phase: 'signaled',
+      reason: 'hub_window_closing'
+    });
+    await flush();
+    const notice = () =>
+      document.querySelector('#monitor-root .action-feedback');
+
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('#monitor-root .rtile__pause')
+    ).click();
+    await flush();
+    const waiting = notice()?.textContent;
+    client._trigger('monitor-pipeline-patch', {
+      seq: 2,
+      set: { 'ws//tmp/ws-a/attempts/a1': { ...attempt, status: 'paused' } },
+      unset: []
+    });
+    await flush();
+
+    expect(waiting).toBe('일시정지 중…');
+    expect(notice()).toBeNull();
+  });
+
   async function startRefresh() {
     const { client } = await mountMonitor();
     client._trigger('monitor-pipeline-snapshot', snapshot(1));

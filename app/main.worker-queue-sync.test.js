@@ -448,6 +448,46 @@ describe('worker-queue resubscribe after reconnect', () => {
 });
 
 describe('worker-queue keyed patches', () => {
+  test('clears the worker pause notice when a patch confirms the stop', async () => {
+    CLIENT = makeClient({ current: '/repo-a' });
+    bootstrap(setupShell());
+    await settle();
+    const initial = queueSnapshotFor('/repo-a');
+    const attempt = {
+      attempt_id: 'a1',
+      bead_id: 'W1',
+      status: 'running',
+      session_id: 'sid',
+      started_at: Date.now()
+    };
+    initial.queue.attempts = { a1: attempt };
+    CLIENT.trigger('worker-queue-snapshot', initial);
+    await settle();
+    CLIENT.send.mockResolvedValueOnce({
+      paused: false,
+      phase: 'signaled',
+      reason: 'hub_runner_stopping'
+    });
+    const notice = () =>
+      document.querySelector('#worker-root .action-feedback');
+
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('#worker-root .rtile__pause')
+    ).click();
+    await settle();
+    const waiting = notice()?.textContent;
+    CLIENT.trigger('worker-queue-patch', {
+      root_dir: '/repo-a',
+      seq: 2,
+      set: { 'attempts/a1': { ...attempt, status: 'paused' } },
+      unset: []
+    });
+    await settle();
+
+    expect(waiting).toBe('일시정지 중…');
+    expect(notice()).toBeNull();
+  });
+
   test.each(['/repo-a', null])(
     'renders a patch with workspace selection %s',
     async (current) => {
