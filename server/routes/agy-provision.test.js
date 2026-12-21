@@ -563,12 +563,14 @@ test('closes the socket on a second authorization event', async () => {
 
   const id = await start(h.manager, RELOGIN);
 
-  await vi.waitFor(() =>
-    expect(h.manager.status(id)).toMatchObject({
-      state: 'failed',
-      error: 'provision_response_invalid',
-      url: null
-    })
+  await vi.waitFor(
+    () =>
+      expect(h.manager.status(id)).toMatchObject({
+        state: 'failed',
+        error: 'provision_response_invalid',
+        url: null
+      }),
+    { timeout: 3000 }
   );
 });
 

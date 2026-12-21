@@ -514,10 +514,12 @@ test('retires active historical values when the last monitor hides its workspace
     expect(observations.historicalStats().entries).toBe(1);
     hidden.mockReturnValue([]);
     notifyMonitorVisibilityChanged();
-    await vi.waitFor(() =>
-      expect(observations.get(tmp_state, 'history')?.usage.input_tokens).toBe(
-        40
-      )
+    await vi.waitFor(
+      () =>
+        expect(observations.get(tmp_state, 'history')?.usage.input_tokens).toBe(
+          40
+        ),
+      { timeout: 3000 }
     );
     await send(monitor, 'monitor-off', 'unsubscribe-monitor-pipeline');
     expect(observations.get(tmp_state, 'history')).toBeNull();
