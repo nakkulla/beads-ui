@@ -104,6 +104,68 @@ test('matches a pre-merge verification tree and the actual deployment target', a
   });
 });
 
+function skippedDeployment() {
+  const input = landingFixture();
+  input.pr_url = 'https://github.com/example/target/pull/14';
+  const op = input.queue.repo_operations.deployed;
+  op.state = 'failed';
+  op.failure = { code: 'script_failed' };
+  op.finished_at = 1;
+  const pin = {
+    stage: 'deploy',
+    bead_id: input.bead_id,
+    pr_url: input.pr_url,
+    operation_id: 'deployed',
+    target_base: input.base,
+    base_sha: op.effective_base_sha,
+    target_sha: input.target_sha,
+    merge_sha: input.landing,
+    head_sha: input.head_sha,
+    at: 2
+  };
+  op.pr_skips = { [input.bead_id]: pin };
+  const evidence = { state: 'failed', operation_id: 'deployed' };
+  input.operations.deploymentEvidence = async () => evidence;
+  return { input, op, pin, evidence };
+}
+
+test('records a PR deployment skip separately from a successful run', async () => {
+  const { input, op } = skippedDeployment();
+
+  const proof = await sharedLandingEvidence(input);
+
+  expect(proof.deploy).toBe('pr-skip:deploy:deployed');
+  expect(op.state).toBe('failed');
+});
+
+test.each([
+  { pin: { stage: 'post_merge' } },
+  { pin: { bead_id: 'A-2' } },
+  { pin: { pr_url: 'https://github.com/example/target/pull/15' } },
+  { pin: { operation_id: 'other' } },
+  { pin: { target_base: 'other' } },
+  { pin: { head_sha: '9'.repeat(40) } },
+  { pin: { merge_sha: '9'.repeat(40) } },
+  { pin: { target_sha: '9'.repeat(40) } },
+  { pin: { base_sha: '9'.repeat(40) } },
+  { pin: { at: undefined } },
+  { input: { target_sha: undefined } },
+  { op: { subjects: [] } },
+  { op: { failure: { code: 'timeout' } } },
+  { op: { recovery: { outcome_uncertain: true } } },
+  { op: { superseded_by: 'replacement' } },
+  { op: { source: 'manual' } }
+])('rejects an invalid PR deployment skip %j', async (change) => {
+  const { input, op, pin } = skippedDeployment();
+  Object.assign(input, change.input);
+  Object.assign(op, change.op);
+  Object.assign(pin, change.pin);
+
+  await expect(sharedLandingEvidence(input)).rejects.toThrow(
+    'shared_spec_result'
+  );
+});
+
 test.each(['green', 'deployed'])(
   'does not replace missing or failed %s evidence with a config path',
   async (key) => {

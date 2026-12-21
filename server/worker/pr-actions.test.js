@@ -43,6 +43,7 @@ import { createQueueStore } from './queue-store.js';
 import * as receiptCheck from './receipt-check.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
 import { __resetWorkerRuntimeForTest, getWorkerRuntime } from './runtime.js';
+import * as sharedFinish from './shared-finish.js';
 import { queueFilePath } from './state-paths.js';
 
 const WS = '/tmp/example-workspace/project-p5';
@@ -8907,6 +8908,9 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
    */
   function declaring(config) {
     return (args) => {
+      if (args.join(' ') === 'rev-parse --verify ' + MERGED + '^1') {
+        return PREVIOUS;
+      }
       if (
         args[0] === 'show' &&
         String(args[1]).endsWith(':repo-ops/config.toml')
@@ -9277,6 +9281,59 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
       pr_skips: { [BEAD]: { stage: 'deploy', merge_sha: MERGED } }
     });
     expect(world.start).toHaveBeenCalledTimes(runs);
+  });
+
+  test('resumes shared acceptance for a closed PR after a deployment skip and restart', async () => {
+    const world = processWorld();
+    const store = seedStore();
+    const { env } = cleanupRig({ store, config: DEPLOY_ONLY, world });
+    world.marker.current = { exit_code: 1, signal: null };
+    await env.actions.merge(BEAD);
+    const queue = store.snapshot(WS);
+    const pin = cleanupSkip(queue, BEAD, REPO);
+    if (!pin) {
+      throw new Error('missing deployment skip');
+    }
+    const runs = world.start.mock.calls.length;
+    const issue = {
+      ...(await env.bd.readIssue(BEAD)),
+      status: 'closed',
+      metadata: { route: 'spec_backed', shared_spec: { version: 1 } }
+    };
+    env.bd.readIssue.mockResolvedValue(issue);
+    const finish = vi.spyOn(sharedFinish, 'finishSharedSpec');
+    try {
+      finish.mockRejectedValueOnce(new Error('shared_spec_write'));
+      await env.actions.retryCleanup(BEAD, {
+        expected_revision: queue.revision,
+        skip_failure: pin
+      });
+      const restored = createQueueStore();
+      expect(restored.snapshot(WS).cleanup_failed[BEAD]).toMatchObject({
+        step: 'parent_close',
+        reason: 'shared_spec_result'
+      });
+      const retry = cleanupRig({ store: restored, config: DEPLOY_ONLY, world });
+      retry.env.bd.readIssue.mockResolvedValue(issue);
+      let deploy;
+      finish.mockImplementationOnce(async (root, row, source) => {
+        const proof =
+          typeof source === 'function'
+            ? await source(root, 'main', false)
+            : source;
+        deploy = proof.deploy;
+        return true;
+      });
+
+      const result = await retry.env.actions.retryCleanup(BEAD);
+
+      expect(result.ok).toBe(true);
+      expect(deploy).toBe('pr-skip:deploy:' + pin.operation_id);
+      expect(retry.env.bd.setStatus).not.toHaveBeenCalled();
+      expect(world.start).toHaveBeenCalledTimes(runs);
+    } finally {
+      finish.mockRestore();
+    }
   });
 
   test('stops on a separate deploy failure after skipping a failed cleanup verification', async () => {

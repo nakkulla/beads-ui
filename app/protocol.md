@@ -1920,6 +1920,13 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 실패한 실행의 `pr_skips[bead_id]`에 대상과 기록 시각을 남긴다. 다른 PR이나
 작업에 성공 근거로 쓰지 않는다. 대상이 바뀌었거나 이미 처리한 요청은 거절한다.
 
+공유 스펙의 PR 정리에서는 해당 저장소·Bead·PR·기준 브랜치와 커밋(헤드, 머지,
+배포 대상)이 모두 일치하는 배포 실행의 생략만 인정한다. 이때
+`shared_result.deploy`에 `pr-skip:deploy:<operation_id>`를 기록한다.
+`deployed: true`는 이 PR의 배포 단계가 끝났다는 뜻이며 실제 배포 성공은
+`repo-op:<operation_id>`로 구분한다. 이미 닫힌 Bead의 정리를 재개할 때도 같은
+기록을 확인한다. 검증 생략이나 결과가 불명확한 실행에는 적용하지 않는다.
+
 #### 머지 후 배포와 정리 재시도
 
 `worker-cleanup-retry`는 카드의 `bead_id`와 `expected_revision`을 받는다.

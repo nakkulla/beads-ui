@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { requireBdJsonCapabilityForWorkspace } from '../bd-effect-gate.js';
 import { runBd } from '../bd.js';
 import { acquireDeployLock } from './deploy-lock.js';
+import { isFailureSkip, stopped } from './pr-failure-skip.js';
 import { APPROVAL_INPUTS } from './shared-comparison.js';
 import { SHA, nonempty, requireShared } from './shared-design.js';
 import { contained } from './shared-repository.js';
@@ -43,7 +44,7 @@ export function completedSharedEvidence(metadata, landing) {
  * A reused verification can name the pre-merge head. Its tree and script
  * must still be the exact ones selected by the merge's first parent.
  *
- * @param {{work:string,base:string,landing:string,bead_id:string,foreign:boolean,target_sha?:string|null,head_sha?:string|null,queue:import('./queue-store.js').Queue,gitRun:Function,resolveRepoOps:Function,operations:any}} input
+ * @param {{work:string,base:string,landing:string,bead_id:string,foreign:boolean,pr_url?:string|null,target_sha?:string|null,head_sha?:string|null,queue:import('./queue-store.js').Queue,gitRun:Function,resolveRepoOps:Function,operations:any}} input
  * @returns {Promise<LandingEvidence>}
  */
 export async function sharedLandingEvidence(input) {
@@ -101,7 +102,6 @@ export async function sharedLandingEvidence(input) {
     return (
       operation?.repo_id === work &&
       operation.target_base === base &&
-      operation.state === 'succeeded' &&
       !operation.execution_hold &&
       operation.script_path === policy?.script &&
       operation.script_blob_sha === policy?.blob_sha &&
@@ -118,6 +118,7 @@ export async function sharedLandingEvidence(input) {
     const verified = Object.entries(queue.repo_operations).find(
       ([, op]) =>
         op.kind === 'verify' &&
+        op.state === 'succeeded' &&
         matches(op, before.verify) &&
         op.effective_base_sha === parent &&
         op.target_tree === tree &&
@@ -166,7 +167,6 @@ export async function sharedLandingEvidence(input) {
     const op = queue.repo_operations[evidence?.operation_id];
     if (
       !op ||
-      evidence.state !== 'succeeded' ||
       op.kind !== 'deploy' ||
       !op.target_sha ||
       !SHA.test(op.target_sha)
@@ -190,7 +190,34 @@ export async function sharedLandingEvidence(input) {
       matches(op, policy.deploy) && op.effective_base_sha === op.target_sha,
       'shared_spec_result'
     );
-    deploy = 'repo-op:' + evidence.operation_id;
+    if (evidence.state === 'succeeded' && op.state === 'succeeded') {
+      deploy = 'repo-op:' + evidence.operation_id;
+    } else {
+      // A covering run can prove success, but a skip belongs only to its PR and run.
+      const pin = op.pr_skips?.[bead_id];
+      requireShared(
+        evidence.state === 'failed' &&
+          evidence.operation_id === exact.operation_id &&
+          stopped(op) &&
+          isFailureSkip(pin) &&
+          Number.isFinite(pin.at) &&
+          pin.stage === 'deploy' &&
+          pin.operation_id === exact.operation_id &&
+          pin.bead_id === bead_id &&
+          pin.pr_url === input.pr_url &&
+          pin.target_base === base &&
+          pin.base_sha === op.effective_base_sha &&
+          pin.target_sha === input.target_sha &&
+          pin.target_sha === op.target_sha &&
+          pin.head_sha === input.head_sha &&
+          pin.merge_sha === landing &&
+          op.subjects.some(
+            (entry) => entry.bead_id === bead_id && entry.merged_sha === landing
+          ),
+        'shared_spec_result'
+      );
+      deploy = 'pr-skip:deploy:' + exact.operation_id;
+    }
   }
   return { landing, verify, deploy };
 }

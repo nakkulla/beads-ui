@@ -3227,6 +3227,7 @@ export function createPrActions(deps) {
               bead_id,
               queue,
               landing: row.merge_sha,
+              pr_url: row.pr_url,
               target_sha: row.cleanup_target_sha,
               head_sha:
                 row.cleanup_head_sha ||
