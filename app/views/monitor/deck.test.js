@@ -350,7 +350,11 @@ test('shows shared execution values once and names exceptions in settings', () =
   expect(el(mount, '.mon2-deck__strip').textContent).not.toContain(
     '구현 리뷰 자체 검토'
   );
-  expect(el(mount, '.mon2-deck__gear').textContent).toContain('공통');
+  expect(el(mount, '.mon2-deck__gear').title).toContain('공통');
+  expect(el(mount, '.mon2-deck__strip').textContent).not.toContain('공통');
+  expect(
+    mount.querySelector('.mon2-deck__strip .mon2-deck__load-n')
+  ).toBeNull();
 });
 
 test('pages through cards without losing position or highlight on a push and fold', () => {

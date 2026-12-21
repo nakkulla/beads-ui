@@ -327,9 +327,24 @@ restoration. Other rows carry `null`. Older servers may omit the field. Clients
 show the restart notice only for `'restart'` while `auto_advance` is OFF.
 
 Idle rows without a detailed entry can include
-`idle_repo_ops: { repo_ops, repo_ops_opt_out }` from the same decorated queue as
-`revision`. Missing controls mean unknown. Manual requests and operations keep
-the detailed entry alive.
+`idle_repo_ops: { repo_ops, repo_ops_opt_out, repo_ops_auto_resolve, conversation_auto_launch }`
+from the same decorated queue as `revision`. If present, `read_only` and
+`can_write` also travel with these controls. Missing flags mean unknown. Manual
+requests and operations keep the detailed entry alive. Monitor matches the root
+and revision before using a detailed entry. A newer mutation response for that
+root takes precedence until the subscription catches up.
+
+Monitor applies automation changes to declared operations across active roots,
+including idle roots, independent of search. Verify and deploy each use
+`worker-repo-ops-opt-out-toggle` with
+`{ root_dir, kind, opted_out, expected_revision }`. An enabled operation has
+`opted_out: false`. Either declaration permits
+`worker-queue-set-repo-ops-auto-resolve`. Changes on one root use successive
+confirmed queue revisions. On conflict display the returned values. On reply
+loss request `get-session-defaults` with that root, `with_queue: true` and
+`with_revision: true` once. A partial `queue_settings` read can confirm the
+value but cannot replace a full queue or authorize another write. Neither case
+replays the change. Other roots remain independent.
 
 A `workspaces[]` entry exists only for a repository that still has something to
 show: a non-empty `queue`, `pr_wait`, `done`, `runnable`, `session_active`,

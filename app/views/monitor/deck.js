@@ -836,16 +836,17 @@ export function createRepoDeck(mount_element, options) {
         data-act="gear"
         aria-haspopup="dialog"
         aria-label=${`${row.name} 실행 설정`}
-        title=${row.chips
-          .map((/** @type {ModelChip} */ chip) => `${chip.label} ${chip.text}`)
-          .join('\n') || '이 레포의 실행 설정'}
+        title=${(row.chips.length && !row.differences.length
+          ? '공통 설정\n'
+          : '') +
+          row.chips
+            .map(
+              (/** @type {ModelChip} */ chip) => `${chip.label} ${chip.text}`
+            )
+            .join('\n') || '이 레포의 실행 설정'}
       >
         ${iconGear()}
-        ${row.chips.length
-          ? row.differences.length
-            ? `개별 ${row.differences.length}`
-            : '공통'
-          : ''}
+        ${row.differences.length ? `개별 ${row.differences.length}` : ''}
       </button>
       ${!auto && queue.auto_advance_pause_reason === 'restart'
         ? html`<span class="worker-restart-paused" role="status"
@@ -969,7 +970,11 @@ export function createRepoDeck(mount_element, options) {
               class="mon2-deck__load"
               title=${`슬롯 ${slots}개 중 ${running}개 실행 중`}
             >
-              <span class="mon2-deck__load-n">${running}/${slots}</span>
+              ${running > 0
+                ? html`<span class="mon2-deck__load-n"
+                    >${running}/${slots}</span
+                  >`
+                : ''}
               ${slotRail(running, slots)}
             </span>`
           : ''}

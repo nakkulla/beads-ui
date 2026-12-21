@@ -130,6 +130,29 @@ alpha만 session-2로 교체되고 beta는 session-1인 것을 확인한다. 이
 
 ## 기능 장부
 
+### 모니터 자동화 보존 검사
+
+기존판과 두 배치의 모니터 상단에서 **자동화 설정**과 **검증·배포**로 들어간다.
+기존 조작은 아래 장부의 검사로, 추가 경로는 다음 검사로 대조한다.
+
+- B12·B13·B14의 예약, 자동 진행과 자동 머지는 기존 상단 조작과 저장소 카드에
+  남는다. `app/views/monitor/index.test.js`의
+  `chains selected changes on each returned revision and keeps individual exceptions`는
+  선택한 작업만 보내는지 확인한다.
+- E03의 저장소 설정과 수동 실행은 기존 창과 검증·배포 행에서 연다.
+  `app/views/monitor/index.test.js`의
+  `prioritizes a current hold even after a successful verification`,
+  `searches beyond the attention filter and preserves the open repository across refresh`,
+  `shares a pending verification with the settings panel`로 확인한다.
+- E07의 대화 자동 기동은 세션 설정에서만 바꾼다. 모니터는 기동이 꺼진 이유를
+  알린다. `app/views/monitor/index.test.js`의
+  `counts only declared automation targets including idle and unknown settings`,
+  `locks stale and read-only settings including a preview until work mode`와
+  `server/ws/monitor-handlers.test.js`의
+  `keeps repo operation controls for an idle workspace`로 확인한다.
+
+### 장부 읽는 법
+
 W는 `/#/worker`, M은 `/#/monitor`, G는 두 화면 중 진입한 쪽이다. I는 현재
 저장소에서 `/#/worker?issue=UI-1`처럼 열거나 G 위에 띄운 이슈 상세다. S는 G에서
 연 설정 창이다. 복귀 열의 G는 처음 들어온 탭과 저장소로 돌아가고, I와 S는 원래

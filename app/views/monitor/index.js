@@ -20,7 +20,6 @@
  */
 import { html, render } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
-import { repeat } from 'lit-html/directives/repeat.js';
 import {
   DONE_RANGE_OPTIONS,
   closedRangeSince,
@@ -148,10 +147,7 @@ import {
 import { queueClearButton } from '../worker/queue-clear.js';
 import { relocationButton } from '../worker/relocation.js';
 import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
-import {
-  createAutoResolveControl,
-  createRepoOpsSettings
-} from '../worker/repo-ops-settings.js';
+import { createAutoResolveControl } from '../worker/repo-ops-settings.js';
 import {
   confirmDeploymentHold,
   createRepoOpsDrawer,
@@ -182,6 +178,7 @@ import {
 import { createTranscriptDrawer } from '../worker/transcript-drawer.js';
 import { pruneAdopted } from './adopted-queue.js';
 import { createRepoDeck } from './deck.js';
+import { createOperationsBoard } from './operations.js';
 import { createMonitorPlacementPanel } from './placement-panel.js';
 
 /**
@@ -821,8 +818,12 @@ export function createMonitorView(mount_element, options) {
   // `[로그 보기]`가 아래 위임 클릭으로 연다. 요청은 버튼이 실은 저장소를 쓰므로
   // 모니터처럼 여러 저장소가 섞인 화면에서도 그 행의 저장소를 읽는다.
   const repo_ops_log_viewer = createRepoOpsLogViewer();
+  /** @type {Set<string>} */
+  const pending_resolution = new Set();
   const autoResolve = createAutoResolveControl({
     transport,
+    pending: pending_resolution,
+    canEdit: (root) => operations.canEditResolve(root),
     adopt: adoptResponse,
     render: () => doRender()
   });
@@ -2666,99 +2667,23 @@ export function createMonitorView(mount_element, options) {
     }
   }
 
-  /** @type {Map<string, ReturnType<typeof createRepoOpsSettings>>} */
-  const operations_views = new Map();
-
-  /** @param {string} root */
-  function operationsQueue(root) {
-    const state = pipelineStore
-      ?.getWorkspacesState?.()
-      .find((row) => row.root_dir === root);
-    if (!state || pipelineStore?.retained?.()) {
-      return {};
-    }
-    const queue = queueOf(root);
-    if (queue.revision >= state.revision) {
-      return queue;
-    }
-    const idle = state.idle_repo_ops;
-    return idle
-      ? {
-          revision: state.revision,
-          workspace_info: { repo_ops: idle.repo_ops },
-          repo_ops_opt_out: idle.repo_ops_opt_out
-        }
-      : {};
-  }
-
-  function operationsBoard() {
-    const rows = pipelineStore?.getWorkspacesState?.() || [];
-    const roots = new Set(rows.map((row) => row.root_dir));
-    for (const root of operations_views.keys()) {
-      if (!roots.has(root)) {
-        operations_views.delete(root);
-      }
-    }
-    if (!rows.length) {
-      return pipelineStore?.retained?.()
-        ? html`<span>검증·배포 미확인</span>`
-        : '';
-    }
-    return html`<details class="mon2-ops">
-      <summary class="op-btn">검증·배포 · 저장소 ${rows.length}곳</summary>
-      ${repeat(
-        rows,
-        (row) => row.root_dir,
-        (row) => {
-          const root = row.root_dir;
-          const queue = operationsQueue(root);
-          const id = queue.workspace_info?.repo_ops?.repo_id;
-          const flags = queue.repo_ops_opt_out;
-          let controls = operations_views.get(root);
-          if (
-            typeof id !== 'string' ||
-            !id ||
-            !['resolved', 'absent'].includes(
-              queue.workspace_info.repo_ops.status
-            ) ||
-            !Number.isInteger(queue.revision) ||
-            typeof flags?.verify !== 'boolean' ||
-            typeof flags?.deploy !== 'boolean'
-          ) {
-            operations_views.delete(root);
-            return html`<div><strong>${row.name}</strong> 미확인</div>`;
-          }
-          if (!controls) {
-            controls = createRepoOpsSettings({
-              queueStore: {
-                get: () => operationsQueue(root),
-                set: (q) => {
-                  if (
-                    (!q.root_dir || q.root_dir === root) &&
-                    q.revision >= operationsQueue(root).revision
-                  ) {
-                    adoptResponse(root, q);
-                  }
-                }
-              },
-              getWorkspacePath: () => root,
-              transport: (type, payload) =>
-                send(
-                  type,
-                  /** @type {Record<string,unknown>} */ (payload),
-                  root
-                ),
-              onChanged: doRender
-            });
-            operations_views.set(root, controls);
-          }
-          return html`<div class="mon2-ops__row" data-root-dir=${root}>
-            <strong>${row.name}</strong>${controls.overview(row.name || root)}
-          </div>`;
-        }
-      )}
-    </details>`;
-  }
+  const operations = createOperationsBoard({
+    pending_resolution,
+    states: () => pipelineStore?.getWorkspacesState?.() || [],
+    retained: () =>
+      !!pipelineStore?.retained?.() || !Array.isArray(pipelineStore?.get()),
+    detail: (root) =>
+      pipelineStore?.get()?.find((row) => row.root_dir === root),
+    adopted: (root) => exec_adopted.get(root),
+    writable: () =>
+      !!transport &&
+      (!options.preview ||
+        document.documentElement.hasAttribute('data-working')),
+    send,
+    adopt: adoptResponse,
+    render: doRender,
+    openTimeline: openRepoOpsDrawer
+  });
 
   /** Keep the deck host mounted across viewport changes.
    *
@@ -2767,7 +2692,7 @@ export function createMonitorView(mount_element, options) {
    */
   function layout(panels, jumps) {
     return html`<div class="mon2-deck"></div>
-      ${operationsBoard()}
+      ${operations.template()}
       ${resources.workspaceHeader(pipelineStore?.get() || [])} ${jumps}
       <div class="worker-lanes-host">${panels}</div>
       ${providerResumeDialogTemplate(
@@ -4683,8 +4608,13 @@ export function createMonitorView(mount_element, options) {
     unsubscribe_pipeline = pipelineStore.subscribe(() => {
       try {
         const rows = pipelineStore.get();
+        operations.refresh();
         if (Array.isArray(rows)) {
           pruneAdopted(exec_adopted, rows);
+          pruneAdopted(
+            exec_adopted,
+            pipelineStore.getWorkspacesState?.() || []
+          );
         } else {
           exec_adopted.clear();
         }
@@ -4794,6 +4724,9 @@ export function createMonitorView(mount_element, options) {
     },
     /** @param {boolean} enabled */
     enableDrag(enabled) {
+      if (options.preview) {
+        doRender();
+      }
       if (enabled) {
         lane_drag.attach(mount_element);
       } else {
@@ -4801,6 +4734,7 @@ export function createMonitorView(mount_element, options) {
       }
     },
     clear() {
+      operations.reset();
       stopLaunches();
       if (!options.launches) {
         launches.clear();

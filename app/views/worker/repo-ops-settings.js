@@ -126,11 +126,11 @@ const RUN_STATES = {
 };
 
 /**
- * @param {{transport?: (type:any,payload:any)=>Promise<any>, adopt:(root:string,queue:any)=>void, render:()=>void}} options
+ * @param {{transport?: (type:any,payload:any)=>Promise<any>, adopt:(root:string,queue:any)=>void, render:()=>void, pending?:Set<string>, canEdit?:(root:string)=>boolean}} options
  */
 export function createAutoResolveControl(options) {
   /** @type {Set<string>} */
-  const pending = new Set();
+  const pending = options.pending || new Set();
   // A settings readback is partial. Never replace a subscription with it.
   /** @type {Map<string,{revision:number,repo_ops_auto_resolve:boolean}>} */
   const readbacks = new Map();
@@ -212,6 +212,7 @@ export function createAutoResolveControl(options) {
       !root_dir ||
       !options.transport ||
       !hasRevision(queue) ||
+      options.canEdit?.(root_dir) === false ||
       pending.has(root_dir);
     return html`<p class="ui-notice">
       <label class="worker-repo-drawer__hint">
@@ -1448,50 +1449,92 @@ export function createRepoOpsSettings(options) {
     </div>`;
   }
 
-  /** @param {'verify'|'deploy'} kind
-   * @param {string} [workspace] */
-  function laneStatus(kind, workspace = '') {
-    const repo_id = currentRepoId();
-    if (!repo_id) {
-      return '';
-    }
+  /** @param {string} repo_id
+   * @param {'verify'|'deploy'} kind
+   * @param {boolean} monitor */
+  function laneActivity(repo_id, kind, monitor) {
     const rows = laneRows(repo_id, kind);
     const running = rows.filter((row) => row.running);
     const waiting = rows
       .filter((row) => !row.running && !row.held && !row.terminal)
       .sort((a, b) => a.position - b.position);
     const held = rows.filter((row) => row.held);
+    const endTime = (/** @type {WaitRow} */ row) =>
+      row.op?.finished_at ??
+      (monitor ? row.request?.finished_at : null) ??
+      row.requested_at;
     const history = rows
       .filter((row) => row.terminal)
-      .sort(
-        (a, b) =>
-          (b.op?.finished_at ?? b.requested_at) -
-          (a.op?.finished_at ?? a.requested_at)
-      );
+      .sort((a, b) => endTime(b) - endTime(a));
     const label = kind === 'verify' ? '검증' : '배포';
-    const counts = `실행 중 ${running.length}건 · 대기 ${waiting.length}건 · 보류 ${held.length}건`;
+    return { rows, running, waiting, held, history, label };
+  }
+
+  function summary() {
+    const repo_id = currentRepoId();
+    if (!repo_id) {
+      return [];
+    }
+    const kinds = /** @type {const} */ (['verify', 'deploy']);
+    return kinds.flatMap((kind) => {
+      const { rows, running, waiting, held, history, label } = laneActivity(
+        repo_id,
+        kind,
+        true
+      );
+      if (!rows.length && !currentWorkspaceInfo().repo_ops[kind]) {
+        return [];
+      }
+      const latest = history[0]?.state;
+      return [
+        {
+          label,
+          held: held.length,
+          running: running.length,
+          waiting: waiting.length,
+          latest,
+          result: latest ? RUN_STATES[latest] : ''
+        }
+      ];
+    });
+  }
+
+  /** @param {'verify'|'deploy'} kind
+   * @param {string} [workspace]
+   * @param {boolean} [writable] */
+  function laneStatus(kind, workspace = '', writable = true) {
+    const repo_id = currentRepoId();
+    if (!repo_id) {
+      return '';
+    }
+    const { rows, running, waiting, held, history, label } = laneActivity(
+      repo_id,
+      kind,
+      Boolean(workspace)
+    );
     if (workspace) {
       const last = history[0];
       const target = last?.op?.target_sha ?? last?.request?.target_sha;
       const end = last?.op?.finished_at ?? last?.request?.finished_at;
       const declared = currentWorkspaceInfo().repo_ops[kind];
+      if (!declared && !rows.length) {
+        return '';
+      }
       return html`<div
         role="group"
         aria-label=${workspace + ' ' + label}
         data-lane=${kind}
       >
         <strong>${label}</strong>
-        ${declared
-          ? html`${laneRunToggle(
-              kind,
-              currentOptOut()[kind],
-              workspace + ' ' + label
-            )}
-            ${kind === 'verify'
-              ? verifyRunButton(workspace)
-              : deployRunButton(workspace)}`
-          : '선언 없음'}
-        <span>${counts}</span>
+        ${!declared
+          ? '선언 없음'
+          : !writable
+            ? '읽기 전용'
+            : typeof currentQueue().repo_ops_opt_out?.[kind] !== 'boolean'
+              ? '설정 미확인'
+              : kind === 'verify'
+                ? verifyRunButton(workspace)
+                : deployRunButton(workspace)}
         <span
           >최근 ${last ? RUN_STATES[last.state] : '기록 없음'}
           ${target?.slice(0, 8)}
@@ -1499,9 +1542,12 @@ export function createRepoOpsSettings(options) {
             ? new Date(end).toLocaleString('ko-KR')
             : ''}</span
         >
-        ${kind === 'deploy' && declared ? deployNotice(repo_id) : ''}
+        ${kind === 'deploy' && declared && writable
+          ? deployNotice(repo_id)
+          : ''}
       </div>`;
     }
+    const counts = `실행 중 ${running.length}건 · 대기 ${waiting.length}건 · 보류 ${held.length}건`;
     const bulk = removalControl(
       held.filter(bulkEligible),
       rows.filter((row) => !row.terminal && !bulkEligible(row))
@@ -1577,22 +1623,20 @@ export function createRepoOpsSettings(options) {
    *
    * @param {'verify'|'deploy'} lane
    * @param {boolean} opted_out
-   * @param {string} [label]
    * @returns {import('lit-html').TemplateResult}
    */
-  function laneRunToggle(lane, opted_out, label = '') {
+  function laneRunToggle(lane, opted_out) {
     return html`<label class="worker-repo-ops__lane-run">
       <input
         type="checkbox"
         .checked=${live(!opted_out)}
-        aria-label=${ifDefined(label ? label + ' 자동 실행' : undefined)}
         @change=${(/** @type {Event} */ ev) =>
           void saveRepoOpsOptOut(
             lane,
             !(/** @type {HTMLInputElement} */ (ev.target).checked)
           )}
       />
-      ${label ? '자동 실행' : '이 workspace에서 자동 실행'}
+      이 workspace에서 자동 실행
     </label>`;
   }
 
@@ -1944,15 +1988,21 @@ export function createRepoOpsSettings(options) {
 
   return {
     autoResolveTemplate,
-    /** @param {string} name */
-    overview(name) {
+    summary,
+    /** @param {string} name
+     * @param {boolean} [writable] */
+    overview(name, writable = true) {
       if (
         !currentWorkspaceInfo().repo_ops?.deploy ||
         confirmation?.repo_id !== currentRepoId()
       ) {
         confirmation = null;
       }
-      return html`${laneStatus('verify', name)}${laneStatus('deploy', name)}`;
+      return html`${laneStatus('verify', name, writable)}${laneStatus(
+        'deploy',
+        name,
+        writable
+      )}`;
     },
     /** @returns {import('lit-html').TemplateResult} */
     template() {

@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { createSubscriptionIssueStore } from '../../data/subscription-issue-store.js';
 import { createWorkerQueueStore } from '../../data/worker-queue-store.js';
 import { createWorkerView } from './index.js';
+import { createRepoOpsSettings } from './repo-ops-settings.js';
 
 function issueStores() {
   /** @type {Map<string, any>} */
@@ -782,6 +783,35 @@ function repoOps(over = {}) {
     ...over
   };
 }
+
+test('uses the last completed manual request alongside a deployment hold in the monitor', () => {
+  const queue = {
+    workspace_info: { repo_ops: repoOps() },
+    repo_operations: [
+      operationCard({
+        state: 'running',
+        execution_hold: 'deployment_unconfirmed'
+      }),
+      operationCard({ operation_id: 'old', finished_at: 100 })
+    ],
+    manual_deploy_requests: [
+      {
+        repo_id: '/repo',
+        operation_id: 'recent',
+        requested_at: 50,
+        finished_at: 200,
+        state: 'cancelled'
+      }
+    ]
+  };
+  const controls = createRepoOpsSettings({
+    queueStore: { get: () => queue, set: vi.fn() }
+  });
+
+  const summary = controls.summary();
+
+  expect(summary).toMatchObject([{ held: 1, running: 0, latest: 'cancelled' }]);
+});
 
 describe('저장소 검증·배포 대기 제거', () => {
   /** @param {Record<string, any>} [over] */

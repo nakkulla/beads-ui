@@ -367,7 +367,76 @@ test('keeps the most recent completed verification beside live work', () => {
   expect(board.querySelector('[data-lane="deploy"] button')).toBeNull();
 });
 
-test('targets the idle repository and retries its opt-out conflict once', async () => {
+test('prioritizes a current hold even after a successful verification', () => {
+  const op = { repo_id: 'A', kind: 'verify' };
+  const queue = workspace({
+    workspace_info: {
+      repo_ops: { status: 'resolved', repo_id: 'A', verify: {} }
+    },
+    repo_ops_opt_out: { verify: false, deploy: false },
+    repo_operations: [
+      { ...op, state: 'failed', condition_wait: true },
+      { ...op, state: 'succeeded', finished_at: 12 },
+      { ...op, state: 'queued', wait: { position: 1 } }
+    ]
+  });
+  const { mount, view } = setup({
+    workspaces: [queue],
+    workspaces_state: [state(), state({ root_dir: WS_B, name: 'repo-b' })]
+  });
+
+  view.load();
+
+  const rows = mount.querySelectorAll('.mon2-ops__row > summary');
+  expect(rows).toHaveLength(1);
+  expect(rows[0].textContent).toMatch(
+    /repo-a.*검증.*보류 1건.*대기 1건.*최근 성공/s
+  );
+  expect(rows[0].textContent).not.toContain('0건');
+  expect(el(mount, '.mon2-ops__totals').textContent).toContain('미확인 1곳');
+});
+
+test('counts only declared automation targets including idle and unknown settings', () => {
+  const queue = workspace({
+    workspace_info: {
+      repo_ops: { status: 'resolved', repo_id: 'A', verify: {}, deploy: {} }
+    },
+    repo_ops_opt_out: { verify: false, deploy: true },
+    repo_ops_auto_resolve: true,
+    conversation_auto_launch: false
+  });
+  const idle = state({
+    root_dir: WS_B,
+    name: 'repo-b',
+    idle_repo_ops: {
+      repo_ops: { status: 'resolved', repo_id: 'B', verify: {} },
+      repo_ops_opt_out: { verify: true, deploy: false }
+    }
+  });
+  const { mount, view } = setup({
+    workspaces: [queue],
+    workspaces_state: [state(), idle]
+  });
+
+  view.load();
+
+  const panel = el(mount, '.mon2-automation');
+  expect(el(panel, '[data-setting="verify"]').textContent).toMatch(
+    /1\/2.*부분/s
+  );
+  expect(el(panel, '[data-setting="deploy"]').textContent).toMatch(
+    /0\/1.*꺼짐/s
+  );
+  expect(el(panel, '[data-setting="resolve"]').textContent).toMatch(
+    /1\/2.*미확인 1/s
+  );
+  expect(panel.textContent).toContain('대화 자동 기동’이 꺼져');
+  expect(el(panel, '[data-root-dir="' + WS_B + '"]').textContent).toContain(
+    '미확인'
+  );
+});
+
+test('shows the idle repository conflict without overwriting the newer revision', async () => {
   const repo_ops = { status: 'resolved', repo_id: 'B', verify: {} };
   const repo_ops_opt_out = { verify: true, deploy: false };
   const idle = state({
@@ -391,21 +460,268 @@ test('targets the idle repository and retries its opt-out conflict once', async 
   });
   view.load();
 
-  el(mount, '.mon2-ops input').click();
+  el(mount, '.mon2-automation [data-root-dir] input').click();
   await flushMicrotasks();
 
   expect(
     sent
       .filter((call) => call.type === 'worker-repo-ops-opt-out-toggle')
       .map((call) => call.payload)
-  ).toEqual(
-    [7, 8].map((expected_revision) => ({
+  ).toEqual([
+    {
       root_dir: WS_B,
       kind: 'verify',
       opted_out: false,
-      expected_revision
-    }))
+      expected_revision: 7
+    }
+  ]);
+  expect(el(mount, '.mon2-automation [role="status"]').textContent).toMatch(
+    /repo-b.*자동 검증.*충돌.*꺼짐/s
   );
+});
+
+test('chains selected changes on each returned revision and keeps individual exceptions', async () => {
+  const repo_ops = { status: 'resolved', repo_id: 'A', verify: {}, deploy: {} };
+  const queue = workspace({
+    workspace_info: { repo_ops },
+    repo_ops_opt_out: { verify: true, deploy: true },
+    repo_ops_auto_resolve: false
+  });
+  const idle = state({
+    root_dir: WS_B,
+    name: 'repo-b',
+    revision: 5,
+    idle_repo_ops: {
+      repo_ops: { ...repo_ops, repo_id: 'B', deploy: null },
+      repo_ops_opt_out: { verify: false, deploy: true },
+      repo_ops_auto_resolve: true
+    }
+  });
+  let saved = queue;
+  const { mount, view, sent } = setup({
+    workspaces: [queue],
+    workspaces_state: [state(), idle],
+    transport: async (type, body) => {
+      saved = {
+        ...saved,
+        revision: saved.revision + 1,
+        ...(type === 'worker-repo-ops-opt-out-toggle'
+          ? {
+              repo_ops_opt_out: {
+                ...saved.repo_ops_opt_out,
+                [body.kind]: body.opted_out
+              }
+            }
+          : { repo_ops_auto_resolve: body.enabled })
+      };
+      return { applied: true, queue: saved };
+    }
+  });
+  view.load();
+  el(mount, '.mon2-automation summary').click();
+  el(mount, '[data-setting="resolve"] input').click();
+  const apply = el(mount, '[data-apply-selected]');
+
+  apply.click();
+  apply.click();
+  await flushMicrotasks();
+
+  expect(sent.map(({ type, payload }) => [type, payload])).toEqual([
+    [
+      'worker-repo-ops-opt-out-toggle',
+      { root_dir: WS_A, expected_revision: 1, kind: 'verify', opted_out: false }
+    ],
+    [
+      'worker-repo-ops-opt-out-toggle',
+      { root_dir: WS_A, expected_revision: 2, kind: 'deploy', opted_out: false }
+    ],
+    [
+      'worker-queue-set-repo-ops-auto-resolve',
+      { root_dir: WS_A, expected_revision: 3, enabled: true }
+    ]
+  ]);
+  expect(el(mount, '[data-setting="verify"]').textContent).toContain(
+    '전체 켜짐'
+  );
+  el(mount, '.mon2-automation [aria-label="repo-a 배포 자동 실행"]').click();
+  await flushMicrotasks();
+  expect(sent.at(-1)?.payload).toEqual({
+    root_dir: WS_A,
+    expected_revision: 4,
+    kind: 'deploy',
+    opted_out: true
+  });
+  expect(el(mount, '[data-setting="deploy"]').textContent).toContain('꺼짐');
+});
+
+test('keeps the submitted revision when the subscription catches up before the reply', async () => {
+  const queue = workspace({
+    workspace_info: {
+      repo_ops: { repo_id: 'A', status: 'resolved', verify: {}, deploy: {} }
+    },
+    repo_ops_opt_out: { verify: true, deploy: true }
+  });
+  const row = state();
+  const { mount, view, sent } = setup({
+    workspaces: [queue],
+    workspaces_state: [row],
+    transport: async (_type, body) => {
+      row.revision++;
+      queue.revision = row.revision;
+      queue.repo_ops_opt_out = {
+        ...queue.repo_ops_opt_out,
+        [body.kind]: false
+      };
+      return { applied: true, queue: { ...queue } };
+    }
+  });
+  view.load();
+
+  el(mount, '[data-apply-selected]').click();
+  await flushMicrotasks();
+
+  expect(sent.map(({ payload }) => payload.expected_revision)).toEqual([1, 2]);
+  expect(
+    el(mount, '.mon2-automation [role="status"]').textContent
+  ).not.toContain('미확인');
+});
+
+test('verifies a lost reply on the affected root and continues outside the search results', async () => {
+  const rows = [WS_A, WS_B].map((root_dir, i) =>
+    state({
+      root_dir,
+      name: i ? 'repo-b' : 'repo-a',
+      idle_repo_ops: {
+        repo_ops: { status: 'resolved', repo_id: root_dir, verify: {} },
+        repo_ops_opt_out: { verify: false, deploy: false }
+      }
+    })
+  );
+  const { mount, view, sent } = setup({
+    workspaces: [],
+    workspaces_state: rows,
+    transport: async (type, body) => {
+      if (type === 'get-session-defaults') {
+        return {
+          root_dir: WS_B,
+          queue_settings: { revision: 2, repo_ops_opt_out: { verify: true } }
+        };
+      }
+      if (body.root_dir === WS_A) {
+        throw new Error('ws disconnected');
+      }
+      return [];
+    }
+  });
+  view.load();
+  const search = /** @type {HTMLInputElement} */ (
+    el(mount, '.mon2-ops input[type="search"]')
+  );
+  search.value = 'repo-a';
+  search.dispatchEvent(new Event('input'));
+
+  el(mount, '[aria-label="자동 검증 전체 끄기 2곳"]').click();
+  await flushMicrotasks();
+
+  expect(sent.map(({ type, payload }) => [type, payload.root_dir])).toEqual([
+    ['worker-repo-ops-opt-out-toggle', WS_A],
+    ['get-session-defaults', WS_A],
+    ['worker-repo-ops-opt-out-toggle', WS_B],
+    ['get-session-defaults', WS_B]
+  ]);
+  expect(sent[1].payload).toMatchObject({
+    with_queue: true,
+    with_revision: true
+  });
+  expect(el(mount, '.mon2-automation [role="status"]').textContent).toMatch(
+    /repo-a.*미확인.*repo-b.*꺼짐/s
+  );
+  expect(
+    el(mount, '[aria-label="repo-b 검증 자동 실행"]').matches(':checked')
+  ).toBe(false);
+  expect(
+    el(mount, '[aria-label="repo-b 검증 자동 실행"]').matches(':disabled')
+  ).toBe(true);
+  expect(search.value).toBe('repo-a');
+});
+
+test('locks stale and read-only settings including a preview until work mode', async () => {
+  const info = { status: 'resolved', repo_id: 'A', verify: {} };
+  const queue = workspace({
+    workspace_info: { repo_ops: info },
+    repo_ops_auto_resolve: false,
+    repo_ops_opt_out: { verify: true, deploy: false }
+  });
+  const stale = state({ root_dir: WS_B, revision: 3, name: 'repo-b' });
+  const locked = state({
+    root_dir: '/locked',
+    name: 'locked',
+    idle_repo_ops: {
+      repo_ops: { ...info, repo_id: 'locked' },
+      can_write: false,
+      repo_ops_opt_out: queue.repo_ops_opt_out
+    }
+  });
+  const { mount, view, sent } = setup({
+    preview: true,
+    workspaces: [queue, { ...queue, root_dir: WS_B }],
+    workspaces_state: [state(), stale, locked]
+  });
+  view.load();
+  const apply = el(mount, '[data-apply-selected]');
+
+  apply.click();
+  expect(sent).toEqual([]);
+  expect(apply.matches(':disabled')).toBe(true);
+  expect(
+    el(mount, '.mon2-automation [data-root-dir="' + WS_B + '"]').textContent
+  ).toContain('미확인');
+  try {
+    document.documentElement.setAttribute('data-working', '');
+    view.enableDrag(true);
+    apply.click();
+    await flushMicrotasks();
+
+    expect(
+      sent
+        .filter((entry) => entry.type === 'worker-repo-ops-opt-out-toggle')
+        .map((entry) => entry.payload.root_dir)
+    ).toEqual([WS_A]);
+  } finally {
+    document.documentElement.removeAttribute('data-working');
+    view.enableDrag(false);
+  }
+});
+
+test('shares a pending automatic resolution change with the timeline drawer', async () => {
+  const queue = workspace({
+    workspace_info: {
+      repo_ops: { repo_id: 'A', status: 'resolved', verify: {} }
+    },
+    repo_ops_auto_resolve: false,
+    repo_ops_opt_out: { verify: true, deploy: true }
+  });
+  const { mount, view, sent } = setup({
+    workspaces: [queue],
+    workspaces_state: [state()],
+    transport: async () => ({
+      applied: true,
+      queue: { ...queue, revision: 2, repo_ops_auto_resolve: true }
+    })
+  });
+  view.load();
+
+  el(mount, '[aria-label="repo-a 자동 해소 세션"]').click();
+  view.openRepoOps(WS_A);
+  const input = el(
+    mount,
+    '.worker-repo-drawer [data-seam="repo-ops-auto-resolve"]'
+  );
+  input.click();
+  await flushMicrotasks();
+
+  expect(sent).toHaveLength(1);
+  expect(input.matches(':checked')).toBe(true);
 });
 
 test('shares a pending verification with the settings panel', async () => {
@@ -433,6 +749,8 @@ test('shares a pending verification with the settings panel', async () => {
   view.load();
   render(settings.template(), panel);
 
+  el(mount, '[data-ops-filter="all"]').click();
+  el(mount, '.mon2-ops__row > summary').click();
   el(mount, '[data-seam="repo-ops-verify-run"]').click();
   el(panel, '[data-seam="repo-ops-verify-run"]').click();
   await flushMicrotasks();
@@ -454,9 +772,11 @@ test('names the automatic switch by workspace and operation for keyboard users',
 
   view.load();
 
-  expect(el(mount, '.mon2-ops input').getAttribute('aria-label')).toBe(
-    'repo-a 배포 자동 실행'
-  );
+  expect(
+    el(mount, '.mon2-automation [data-root-dir] input').getAttribute(
+      'aria-label'
+    )
+  ).toBe('repo-a 배포 자동 실행');
 });
 
 test.each(['pending', 'error', 'absent', 'missing', 'retained'])(
@@ -484,7 +804,12 @@ test.each(['pending', 'error', 'absent', 'missing', 'retained'])(
     expect(board.textContent).toContain(
       status === 'absent' ? '선언 없음' : '미확인'
     );
-    expect(board.querySelector('button,input')).toBeNull();
+    expect(
+      board.querySelector('[data-lane] button,[data-lane] input')
+    ).toBeNull();
+    expect(
+      mount.querySelector('.mon2-automation [data-root-dir] input')
+    ).toBeNull();
   }
 );
 
@@ -517,9 +842,37 @@ test('shows one linked deployment and orders results without an end time', () =>
 
   view.load();
 
-  expect(el(mount, '.mon2-ops [data-lane="deploy"]').textContent).toMatch(
-    /실행 중 1건 · 대기 0건 · 보류 0건.*취소.*latest/s
+  expect(mount.querySelector('.mon2-ops__row')).toBeNull();
+  el(mount, '[data-ops-filter="cancelled"]').click();
+  const row = el(mount, '.mon2-ops__row');
+  expect(row.textContent).toMatch(/실행 중 1건.*취소.*latest/s);
+  expect(row.textContent).not.toContain('0건');
+});
+
+test('searches beyond the attention filter and preserves the open repository across refresh', () => {
+  const idle = state({
+    idle_repo_ops: {
+      repo_ops: { repo_id: 'A', status: 'resolved', deploy: {} },
+      repo_ops_opt_out: { verify: false, deploy: false }
+    }
+  });
+  const { mount, view } = setup({
+    workspaces: [],
+    workspaces_state: [idle, state({ root_dir: WS_B, name: 'repo-b' })]
+  });
+  view.load();
+
+  const search = /** @type {HTMLInputElement} */ (
+    el(mount, '.mon2-ops input[type="search"]')
   );
+  search.value = 'REPO-A';
+  search.dispatchEvent(new Event('input'));
+  el(mount, '.mon2-ops__row > summary').click();
+  view.load();
+
+  expect(mount.querySelectorAll('.mon2-ops__row')).toHaveLength(1);
+  expect(el(mount, '.mon2-ops__row[open]').textContent).toContain('배포 실행');
+  expect(search.value).toBe('REPO-A');
 });
 
 test('모니터 저장소 설정의 활성 행마다 제거를 한 번 표시한다', () => {
@@ -576,6 +929,8 @@ test('reuses the deployment placement and request after a lost reply across view
   view.load();
   const action = (/** @type {string} */ key) =>
     el(mount, '[data-seam="repo-ops-deploy-' + key + '"]');
+  el(mount, '[data-ops-filter="all"]').click();
+  el(mount, '.mon2-ops__row > summary').click();
   action('run').click();
   action('cancel').click();
   expect(sent).toEqual([]);
@@ -684,7 +1039,7 @@ async function reviewTransport(type, payload) {
 }
 
 /**
- * @param {{ retained?: boolean, workspaces?: any[], workspaces_state?: any[], cross_lanes?: { revision: number, lanes: Array<Record<string, any>> }|null, now?: () => number, current?: string, switchWorkspace?: (root: string) => Promise<unknown>, transport?: (type: string, payload?: any) => Promise<any>, confirm?: (message: string) => boolean, openDoc?: (doc: any, root_dir?: string) => void, execPresetStore?: any }} [input]
+ * @param {{ preview?: boolean, retained?: boolean, workspaces?: any[], workspaces_state?: any[], cross_lanes?: { revision: number, lanes: Array<Record<string, any>> }|null, now?: () => number, current?: string, switchWorkspace?: (root: string) => Promise<unknown>, transport?: (type: string, payload?: any) => Promise<any>, confirm?: (message: string) => boolean, openDoc?: (doc: any, root_dir?: string) => void, execPresetStore?: any }} [input]
  */
 function setup(input = {}) {
   document.body.innerHTML = '<div id="m"></div>';
@@ -719,6 +1074,7 @@ function setup(input = {}) {
   const confirmFn = input.confirm || vi.fn(() => true);
   const view = createMonitorView(mount, {
     gotoIssue,
+    preview: input.preview,
     transport,
     router: { gotoView },
     pipelineStore: /** @type {any} */ (pipelineStore),

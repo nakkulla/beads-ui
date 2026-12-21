@@ -1398,6 +1398,8 @@ describe('buildMonitorWorkspacesState (UI-qrfo §4)', () => {
       [WS_A]: snapshot({
         workspace_info: { repo_ops },
         repo_ops_opt_out,
+        repo_ops_auto_resolve: true,
+        conversation_auto_launch: false,
         revision: 9
       })
     };
@@ -1406,7 +1408,12 @@ describe('buildMonitorWorkspacesState (UI-qrfo §4)', () => {
 
     expect(row).toMatchObject({
       revision: 9,
-      idle_repo_ops: { repo_ops, repo_ops_opt_out }
+      idle_repo_ops: {
+        repo_ops,
+        repo_ops_opt_out,
+        repo_ops_auto_resolve: true,
+        conversation_auto_launch: false
+      }
     });
   });
 

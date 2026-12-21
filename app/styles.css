@@ -7453,40 +7453,138 @@ summary.repo-ops-log-viewer__attempt-head {
    조작이 아니라 배경 사실이므로 데크 위 오른쪽 끝에 한 줄로만 서고, 타일은
    236px 고정폭 strip으로 가로 스크롤한다 — 레포 수가 늘어도 타일 하나의 독해
    폭은 변하지 않아야 한다. 공통 모델과 저장소별 차이는 전체 설정에서 본다. */
-.mon2-ops {
+.mon2-ops,
+.mon2-automation {
   min-width: 0;
-  font-size: var(--fs-caption);
+  font-size: var(--fs-small);
   overflow-wrap: anywhere;
 }
 
-.mon2-ops > summary::before {
+.mon2-ops__row > summary::before,
+.mon2-automation > summary::before {
   content: '▸';
 }
 
-.mon2-ops[open] > summary::before {
+.mon2-ops__row[open] > summary::before,
+.mon2-automation[open] > summary::before {
   content: '▾';
 }
 
-.mon2-ops__row {
+.mon2-ops__bar,
+.mon2-ops__detail,
+.mon2-ops__row > summary,
+.mon2-automation [data-setting] {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-8);
-  padding-block: var(--sp-8);
-  border-bottom: 1px solid var(--border-chip);
+  gap: var(--sp-4) var(--sp-8);
+  min-width: 0;
 }
 
-.mon2-ops__row > strong {
-  flex: 1 1 10em;
+.mon2-ops__bar > .mon2-deck__filters {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.mon2-ops__bar .mon2-deck__search {
+  flex-basis: 10em;
+}
+
+.mon2-ops__totals,
+.mon2-ops__detail > span {
+  color: var(--text-secondary);
+}
+
+.mon2-ops__row > summary {
+  margin-top: var(--sp-4);
+  white-space: normal;
+  border-color: transparent;
+  background: var(--bg-card);
+}
+
+.mon2-ops__row > summary strong,
+.mon2-automation__row strong {
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+.mon2-ops__warning {
+  color: var(--accent-warn);
+  font-weight: bold;
+}
+
+.mon2-ops__detail {
+  padding: var(--sp-8);
+  border-bottom: 1px solid var(--border-chip);
 }
 
 .mon2-ops__row [data-lane] {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  flex: 4 1 32em;
   min-width: 0;
   gap: var(--sp-4) var(--sp-8);
+}
+
+.mon2-automation__grid {
+  display: grid;
+  gap: var(--sp-6);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22em), 1fr));
+  margin-block: var(--sp-8);
+}
+
+.mon2-automation [data-setting] {
+  background: var(--bg-card);
+  padding: var(--sp-8);
+  border-radius: var(--r-8);
+}
+
+.mon2-automation [data-setting] span {
+  flex: 1 0 auto;
+}
+
+.mon2-automation__actions {
+  display: flex;
+  gap: var(--sp-4);
+  flex-wrap: wrap;
+}
+
+.mon2-automation__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, minmax(0, 1fr));
+  align-items: center;
+  justify-items: start;
+  gap: var(--sp-4);
+  padding-block: var(--sp-6);
+  border-bottom: 1px solid var(--border-chip);
+}
+
+.mon2-automation__row .ui-field {
+  border-color: transparent;
+  white-space: normal;
+}
+
+.mon2-automation__row .ui-field:has(:checked) {
+  color: var(--accent);
+}
+
+.mon2-automation [role='status'] {
+  max-height: calc(var(--h-viewport) / 4);
+  overflow-y: auto;
+}
+
+.mon2-automation > summary {
+  white-space: normal;
+}
+
+@media (max-width: 640px) {
+  .mon2-automation__row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .mon2-ops__row > summary > span {
+    flex-basis: 100%;
+  }
 }
 
 .mon2-deck:empty {

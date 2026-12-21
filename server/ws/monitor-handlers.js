@@ -1160,12 +1160,16 @@ export function buildMonitorWorkspacesState(
       issue_prefix,
       ...(!detailed.has(root_dir) &&
       !hasPipeline(queue) &&
-      queue.workspace_info?.repo_ops &&
-      queue.repo_ops_opt_out
+      Number.isSafeInteger(queue.revision) &&
+      queue.workspace_info?.repo_ops
         ? {
             idle_repo_ops: {
               repo_ops: queue.workspace_info.repo_ops,
-              repo_ops_opt_out: queue.repo_ops_opt_out
+              repo_ops_opt_out: queue.repo_ops_opt_out,
+              repo_ops_auto_resolve: queue.repo_ops_auto_resolve,
+              conversation_auto_launch: queue.conversation_auto_launch,
+              read_only: queue.read_only,
+              can_write: queue.can_write
             }
           }
         : {}),
