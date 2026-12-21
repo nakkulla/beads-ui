@@ -932,11 +932,21 @@ const RISK_REASONS = {
  * @param {PlacementPreviewOptions['showToast']} options.showToast
  * @param {() => void} options.requestRender
  * @param {(root:string,queue:any)=>void} options.adopt
+ * @param {(root:string,plan:PlacementPlan)=>void} [options.onSave]
+ * @param {(root:string)=>void} [options.onChange]
  */
 export function createStrategyControls(options) {
   /** @type {Map<string,PlacementStrategy>} */
   const drafts = new Map();
   let saving = false;
+  /**
+   * @param {string} root
+   * @param {PlacementStrategy} value
+   */
+  function select(root, value) {
+    drafts.set(root, value);
+    options.onChange?.(root);
+  }
   /**
    * @param {string} root
    * @param {PlacementPlan} plan
@@ -964,6 +974,7 @@ export function createStrategyControls(options) {
     options.requestRender();
   }
   return {
+    select,
     get saving() {
       return saving;
     },
@@ -988,8 +999,9 @@ export function createStrategyControls(options) {
     /** @param {string} root
      * @param {PlacementPlan} plan
      * @param {boolean} applying
+     * @param {boolean} [save_locked]
      */
-    template(root, plan, applying) {
+    template(root, plan, applying, save_locked = false) {
       const locked = applying || saving;
       const saved = plan.saved_strategy || 'aggressive';
       const selected = plan.placement_strategy || saved;
@@ -1007,7 +1019,7 @@ export function createStrategyControls(options) {
                 const value = /** @type {HTMLSelectElement} */ (event.target)
                   .value;
                 if (!locked && isPlacementStrategy(value)) {
-                  drafts.set(root, value);
+                  select(root, value);
                   options.requestRender();
                 }
               }}
@@ -1020,10 +1032,13 @@ export function createStrategyControls(options) {
             class="op-btn worker-plan__save-strategy"
             type="button"
             data-root-dir=${root}
-            ?disabled=${locked || selected === saved}
+            aria-label=${ifDefined(
+              options.onSave ? '이 레포 전략만 저장' : undefined
+            )}
+            ?disabled=${locked || save_locked || selected === saved}
             @click=${() => {
-              if (!locked && selected !== saved) {
-                void save(root, plan);
+              if (!locked && !save_locked && selected !== saved) {
+                void (options.onSave || save)(root, plan);
               }
             }}
           >

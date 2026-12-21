@@ -3,8 +3,10 @@ import { describe, expect, test, vi } from 'vitest';
 import { placementPairKey } from '../../../server/placement/wire.js';
 import {
   placementSendNotice,
+  readPlacementStrategy,
   sendPlacement,
   sendPlacementBatch,
+  sendPlacementStrategyResult,
   sendReplan
 } from './apply.js';
 import { computePlacement } from './compute.js';
@@ -83,15 +85,97 @@ function planFromQueue(queue) {
   };
 }
 
+describe('strategy confirmation', () => {
+  const plan = /** @type {const} */ ({
+    placement_strategy: 'conservative',
+    revision: 5
+  });
+  const root = '/tmp/example/repo-a';
+  const mutation = [
+    'worker-queue-set-placement-strategy',
+    { root_dir: root, expected_revision: 5, placement_strategy: 'conservative' }
+  ];
+  const read = [
+    'worker-placement-preview',
+    { root_dir: root, read_only: true }
+  ];
+
+  test('reports an explicit refusal and adopts the conflict without resending', async () => {
+    const queue = { placement_strategy: 'aggressive', revision: 6 };
+    const transport = vi
+      .fn()
+      .mockResolvedValue({ applied: false, conflict: true, queue });
+    const adopt = vi.fn();
+
+    const result = await sendPlacementStrategyResult(
+      transport,
+      root,
+      plan,
+      adopt
+    );
+
+    expect(result).toBe('failed');
+    expect(adopt).toHaveBeenCalledWith(queue);
+    expect(transport.mock.calls).toEqual([mutation]);
+  });
+
+  test.each([
+    ['conservative', 6, 'saved'],
+    ['aggressive', 6, 'failed'],
+    ['conservative', 5, 'unknown'],
+    ['aggressive', 4, 'unknown'],
+    [undefined, 6, 'unknown']
+  ])(
+    'checks a lost response against %s at revision %s',
+    async (placement_strategy, revision, outcome) => {
+      const transport = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('lost'))
+        .mockResolvedValueOnce({ queue: { placement_strategy, revision } });
+
+      const result = await sendPlacementStrategyResult(
+        transport,
+        root,
+        plan,
+        vi.fn()
+      );
+
+      expect(result).toBe(outcome);
+      expect(transport.mock.calls).toEqual([mutation, read]);
+    }
+  );
+
+  test('resolves an unavailable first read with a second read only', async () => {
+    const transport = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('lost'))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({
+        queue: { placement_strategy: 'conservative', revision: 7 }
+      });
+    const adopt = vi.fn();
+
+    const initial = await sendPlacementStrategyResult(
+      transport,
+      root,
+      plan,
+      adopt
+    );
+    const resolved = await readPlacementStrategy(transport, root, plan, adopt);
+
+    expect([initial, resolved]).toEqual(['unknown', 'saved']);
+    expect(transport.mock.calls).toEqual([mutation, read, read]);
+    expect(adopt).toHaveBeenCalledOnce();
+  });
+});
+
 describe('sendPlacement', () => {
   test('stops a legacy fallback batch after an intervening unknown change', async () => {
     const queue = { revision: 7, placement_strategy: 'aggressive', queue: [] };
-    const transport = vi
-      .fn()
-      .mockResolvedValue({
-        applied: true,
-        queue: { ...queue, revision: 10, queue: [{ bead_id: 'A' }] }
-      });
+    const transport = vi.fn().mockResolvedValue({
+      applied: true,
+      queue: { ...queue, revision: 10, queue: [{ bead_id: 'A' }] }
+    });
 
     const outcome = await sendPlacementBatch({
       transport,
