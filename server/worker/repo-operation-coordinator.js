@@ -3357,10 +3357,7 @@ export function createRepoOperationCoordinator(deps) {
       target_sha: candidate.final_sha || candidate.head_sha,
       timeout_ms: declaration.timeout_ms,
       verify_stage: pre_merge ? 'pre_merge' : 'post_merge',
-      timeout_mode:
-        declaration.timeout_mode === 'progress' && pre_merge
-          ? 'progress'
-          : 'total',
+      timeout_mode: declaration.timeout_mode,
       // Keep the initial launch claimable if the PR is shelved while the
       // script is being prepared, even when the repository was idle.
       ...(waiting || pr_verification

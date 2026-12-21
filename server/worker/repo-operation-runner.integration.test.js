@@ -175,7 +175,9 @@ console.log(process.env.REPO_OPS_DEPLOY_REQUEST_ID, process.env.REPO_OPS_PRESSUR
   test('extends only verification on split and batched progress beyond two budgets', async () => {
     const run = await launchScript(
       `const { writeSync } = require('node:fs');
-console.log(process.env.REPO_OPS_VERIFY_PROGRESS_FD, process.env.REPO_OPS_VERIFY_IDLE_MS, process.env.REPO_OPS_DEPLOY_PROGRESS_FD);
+const env = process.env;
+console.log(env.REPO_OPS_VERIFY_PROGRESS_FD, env.REPO_OPS_VERIFY_IDLE_MS,
+  env.VERIFICATION_IDLE_MS, env.VERIFICATION_DEADLINE_MS, env.REPO_OPS_DEPLOY_PROGRESS_FD);
 writeSync(3, '1');
 setTimeout(() => writeSync(3, '\\n2\\n'), 300);
 setTimeout(() => writeSync(3, '3\\n'), 900);
@@ -193,7 +195,9 @@ setTimeout(() => {}, 2050);`,
       pgid: expect.any(Number),
       started_at: expect.any(Number)
     });
-    expect(stripBoundaryLines(bytes).toString()).toBe('3 900 undefined\n');
+    expect(stripBoundaryLines(bytes).toString()).toBe(
+      '3 900 900 undefined undefined\n'
+    );
     expect(scanBoundaryLines(bytes)[0].payload).toMatchObject({
       timeout_mode: 'progress',
       timeout_ms: 900

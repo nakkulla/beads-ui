@@ -551,7 +551,8 @@ async function startSharedCheck(concurrent) {
   fs.writeFileSync(
     path.join(home, 'bin', 'vitest'),
     `#!/bin/sh
-trap 'touch "$HOME/stopped"; exit 1' TERM
+trap 'exit 1' TERM
+echo "$$" > "$HOME/check-pid"
 echo run >> "$HOME/started"
 while [ -d "$HOME" ] && [ ! -f "$HOME/go" ]; do sleep 0.1; done
 ` +
@@ -627,18 +628,25 @@ test.skipIf(!fs.existsSync(PROVIDER)).each(['normal', 'concurrent reconcile'])(
 test.skipIf(!fs.existsSync(PROVIDER))(
   'stops a shared execution when both consumers cancel',
   async () => {
+    const { inspectProcess, processGroupAlive } =
+      await import('./process-controller.js');
     const { home, host, first, second } = await startSharedCheck(false);
+    const pid = Number(fs.readFileSync(path.join(home, 'check-pid'), 'utf8'));
+    const { pgid } = inspectProcess(pid);
+    if (!pgid) {
+      throw new Error('shared check has no observable process group');
+    }
 
     await host.call('cancel', first.request);
     await host.call('cancel', second.request);
 
-    // Both consumers can exit before the shared child's TERM handler finishes.
+    // The provider can kill remaining group members before a TERM trap writes.
     await vi.waitFor(
       () => {
         expect([first.child.exitCode, second.child.exitCode]).toEqual([
           125, 125
         ]);
-        expect(fs.existsSync(path.join(home, 'stopped'))).toBe(true);
+        expect(processGroupAlive(pgid)).toBe(false);
       },
       { timeout: 10000 }
     );

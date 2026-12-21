@@ -9270,13 +9270,14 @@ describe('foreign verify candidate location (UI-k467 §3.5)', () => {
    *
    * @param {string} dir
    * @param {string} remote_name
+   * @param {string} [config]
    */
-  function makeRepo(dir, remote_name) {
+  function makeRepo(dir, remote_name, config = VERIFY_CONFIG) {
     const remote = `${dir}.remote.git`;
     git(root, ['init', '-q', '--bare', '-b', 'main', remote]);
     git(root, ['init', '-q', '-b', 'main', dir]);
     fs.mkdirSync(path.join(dir, 'repo-ops', 'script'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'repo-ops', 'config.toml'), VERIFY_CONFIG);
+    fs.writeFileSync(path.join(dir, 'repo-ops', 'config.toml'), config);
     fs.writeFileSync(
       path.join(dir, 'repo-ops', 'script', 'verify'),
       '#!/bin/sh\nexit 0\n',
@@ -9376,6 +9377,39 @@ describe('foreign verify candidate location (UI-k467 §3.5)', () => {
     expect(git(target, ['worktree', 'list', '--porcelain'])).toContain(
       `worktree ${fs.realpathSync(operation.deploy_worktree)}`
     );
+  });
+
+  test('pins post-merge verification to the foreign base script and timeout policy', async () => {
+    const workspace_repo = path.join(root, 'workspace');
+    const target = path.join(root, 'target');
+    makeRepo(workspace_repo, 'origin');
+    const shas = makeRepo(
+      target,
+      'upstream',
+      VERIFY_CONFIG + '\ntimeout_ms = 42000\ntimeout_mode = "progress"'
+    );
+    const script = 'repo-ops/script/verify';
+    const blob = git(target, ['rev-parse', shas.base_sha + ':' + script]);
+    git(target, ['merge', '--ff-only', 'UI-1']);
+    fs.writeFileSync(path.join(target, 'repo-ops/config.toml'), VERIFY_CONFIG);
+    fs.writeFileSync(path.join(target, script), '#!/bin/sh\nexit 1\n');
+    git(target, ['commit', '-qam', 'change verification']);
+    const final_sha = git(target, ['rev-parse', 'HEAD']);
+    const { coordinator } = realCoordinator(workspace_repo);
+
+    const result = await coordinator.ensureVerify({
+      ...foreignCandidate(target, shas),
+      final_sha
+    });
+
+    expect(coordinator.observe(String(result.operation_id))).toMatchObject({
+      state: 'running',
+      verify_stage: 'post_merge',
+      target_sha: final_sha,
+      script_blob_sha: blob,
+      timeout_mode: 'progress',
+      timeout_ms: 42000
+    });
   });
 
   test('keeps the workspace candidate in the temporary directory', async () => {
@@ -10387,15 +10421,28 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     };
   }
 
-  test.each([
-    ['candidate', {}, 'progress'],
-    ['candidate with a null final SHA', { final_sha: null }, 'progress'],
-    ['base', { base_only: true, head_sha: BASE, final_sha: BASE }, 'progress'],
-    ['merged', { final_sha: FINAL }, 'total']
-  ])(
+  test.each(
+    /** @type {const} */ ([
+      ['candidate', {}, 'pre_merge', 'progress'],
+      [
+        'candidate with a null final SHA',
+        { final_sha: null },
+        'pre_merge',
+        'progress'
+      ],
+      [
+        'base',
+        { base_only: true, head_sha: BASE, final_sha: BASE },
+        'pre_merge',
+        'progress'
+      ],
+      ['merged', { final_sha: FINAL }, 'post_merge', 'progress'],
+      ['merged without a mode', { final_sha: FINAL }, 'post_merge', 'total']
+    ])
+  )(
     'binds %s verification timeout at first registration',
-    async (_name, overrides, mode) => {
-      const harness = retryHarness({ progress: true });
+    async (_name, overrides, stage, mode) => {
+      const harness = retryHarness({ progress: mode === 'progress' });
 
       const run = await harness.coordinator.ensureVerify(
         verifyCandidate(overrides)
@@ -10410,9 +10457,33 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       );
       expect(
         harness.store.snapshot(root).repo_operations[String(run.operation_id)]
-      ).toMatchObject({ timeout_mode: mode });
+      ).toMatchObject({ verify_stage: stage, timeout_mode: mode });
     }
   );
+
+  test('keeps a registered total timeout on duplicate post-merge requests and retry after restart', async () => {
+    const candidate = cleanupVerifyCandidate();
+    const original = retryHarness();
+    const run = await original.coordinator.ensureVerify(candidate);
+    const id = String(run.operation_id);
+    const restarted = retryHarness({ progress: true });
+
+    const duplicate = await restarted.coordinator.ensureVerify(candidate);
+    restarted.marker.current = { exit_code: 1, signal: null };
+    await restarted.coordinator.reconcile(root);
+    restarted.marker.current = null;
+    await restarted.coordinator.reconcile(root);
+
+    expect(duplicate).toMatchObject({ adopted: true, operation_id: id });
+    expect(restarted.start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        operation_id: id,
+        retry: true,
+        timeout_mode: 'total',
+        timeout_ms: 600_000
+      })
+    );
+  });
 
   test('cleans up a successful candidate once despite retained launch and exit markers', async () => {
     const harness = retryHarness({ progress: true });
@@ -10436,11 +10507,18 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     expect(harness.cleanup).toHaveBeenCalledOnce();
   });
 
-  test.each([0, 1])(
-    'observes a long verification to its actual exit %i across restart and retry',
-    async (exit_code) => {
+  test.each([
+    { stage: 'candidate', exit_code: 0 },
+    { stage: 'candidate', exit_code: 1 },
+    { stage: 'merged', exit_code: 0 },
+    { stage: 'merged', exit_code: 1 }
+  ])(
+    'observes long $stage verification to exit $exit_code across restart and retry',
+    async ({ stage, exit_code }) => {
+      const candidate =
+        stage === 'merged' ? cleanupVerifyCandidate() : verifyCandidate();
       const original = retryHarness({ progress: true });
-      const run = await original.coordinator.ensureVerify(verifyCandidate());
+      const run = await original.coordinator.ensureVerify(candidate);
       let clock = 1;
       const restarted = retryHarness({
         progress: true,
@@ -10450,8 +10528,7 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
           restarted.marker.current = { exit_code, signal: null };
         }
       });
-      const adopted =
-        await restarted.coordinator.ensureVerify(verifyCandidate());
+      const adopted = await restarted.coordinator.ensureVerify(candidate);
 
       const receipt = await restarted.coordinator.waitForTerminal(
         String(adopted.operation_id),
