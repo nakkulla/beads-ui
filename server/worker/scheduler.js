@@ -445,7 +445,7 @@ import {
   readSpecAuthoringReady,
   reserveToolRepair
 } from './spec-authoring.js';
-import { staleResidueIntact } from './stale-work.js';
+import { sameStaleIdentity, staleResidueIntact } from './stale-work.js';
 import {
   STARTUP_WAIT_LABELS,
   isStartupWaitKind,
@@ -712,6 +712,7 @@ const WORKFLOW_MODE_SOURCE_STAMP_COMMAND =
  * @property {boolean} can_backup_fresh
  * @property {StaleWorkIdentity} identity
  */
+/** @typedef {{wait: Attempt, failure: Attempt, identity: StaleWorkIdentity}} PrerequisiteRetry */
 /**
  * The external-wait resume a residue disposition failure happened inside
  * (UI-68r5 §3.1): its wait and resume mode, so a rerun replays that resume.
@@ -7981,21 +7982,51 @@ export function createScheduler(deps) {
     failure_resume_source,
     queued_repair
   ) {
+    return (
+      appendAttemptResult(
+        workspace,
+        attempt,
+        expected_revision,
+        failure_resume_source,
+        queued_repair
+      ) === null
+    );
+  }
+
+  /**
+   * Only a revision conflict is safe to retry after revalidation.
+   *
+   * @param {string} workspace
+   * @param {any} attempt
+   * @param {number} [expected_revision]
+   * @param {string} [failure_resume_source]
+   * @param {import('./queue-store.js').VerifyRepairReservation|null} [queued_repair]
+   */
+  function appendAttemptResult(
+    workspace,
+    attempt,
+    expected_revision,
+    failure_resume_source,
+    queued_repair
+  ) {
     try {
-      return (
-        deps.store.appendAttempt(workspace, {
-          expected_revision:
-            expected_revision ?? deps.store.snapshot(workspace).revision,
-          attempt,
-          ...(attempt.prerequisite_requests?.length
-            ? { reserve_prerequisites_at: now() }
-            : {}),
-          ...(queued_repair ? { queued_repair } : {}),
-          failure_resume_source
-        }).ok === true
-      );
+      const result = deps.store.appendAttempt(workspace, {
+        expected_revision:
+          expected_revision ?? deps.store.snapshot(workspace).revision,
+        attempt,
+        ...(attempt.prerequisite_requests?.length
+          ? { reserve_prerequisites_at: now() }
+          : {}),
+        ...(queued_repair ? { queued_repair } : {}),
+        failure_resume_source
+      });
+      return result.ok === true
+        ? null
+        : result.conflict === true
+          ? 'revision_conflict'
+          : 'rejected';
     } catch {
-      return false;
+      return 'unconfirmed';
     }
   }
 
@@ -8071,15 +8102,9 @@ export function createScheduler(deps) {
         attempt,
         resolution_wait,
         expected_revision
-      );
-    }
-    if (!completion_resume) {
-      return prerecordAttempt(
-        workspace,
-        attempt,
-        expected_revision,
-        failure_resume_source
-      );
+      )
+        ? null
+        : 'rejected';
     }
     // The completion-owned resume chain belonged to the retired post-merge
     // repair lane (UI-8w4t §2), and its store transfer went with it. A
@@ -8090,9 +8115,9 @@ export function createScheduler(deps) {
       prior.completion_root_id != null ||
       prior.completion_op_id != null ||
       prior.completion_failure_key != null;
-    return completion_owned
-      ? false
-      : prerecordAttempt(
+    return completion_resume && completion_owned
+      ? 'rejected'
+      : appendAttemptResult(
           workspace,
           attempt,
           expected_revision,
@@ -27571,12 +27596,127 @@ export function createScheduler(deps) {
   }
 
   /**
+   * A failed registration has no session. Only follow its uninterrupted
+   * chain of pre-launch failures back to the wait that still owns the HEAD.
+   *
+   * @param {any} queue
+   * @param {Attempt} failure
+   * @returns {PrerequisiteRetry|null}
+   */
+  function registrationWait(queue, failure) {
+    const id = failure.bead_id;
+    const identity = /** @type {StaleResidue|undefined} */ (
+      failure.cause_detail?.residue
+    )?.identity;
+    if (
+      !identity?.head_sha ||
+      !identity.worktree_realpath ||
+      !identity.status_digest ||
+      identity.branch !== id ||
+      latestImplementationAttempt(queue, id)?.attempt_id !== failure.attempt_id
+    ) {
+      return null;
+    }
+    const records = /** @type {Attempt[]} */ (
+      Object.values(queue.attempts)
+    ).filter((row) => row.bead_id === id && isImplementationSource(row));
+    // The handoff keeps its own conversation row until resume returns.
+    // Its pane did not run the implementation named by the failure id.
+    const { [id + ':resolve']: dialog, ...others } = queue.interactive_sessions;
+    const handoff = dialog?.conversation?.handoff;
+    const evidence =
+      dialog?.kind === 'resolve' &&
+      dialog.attempt_id === failure.attempt_id &&
+      dialog.state === 'exiting' &&
+      typeof handoff?.started_at === 'number' &&
+      handoff.target?.identity === 'stale_residue:' + failure.attempt_id
+        ? { ...queue, interactive_sessions: others }
+        : queue;
+    let expected = failure.attempt_id;
+    for (const row of records.reverse()) {
+      if (
+        row.repo !== failure.repo ||
+        row.head_oid !== identity.head_sha ||
+        row.dismissed_at != null ||
+        row.withdrawn
+      ) {
+        return null;
+      }
+      if (!expected) {
+        return requiresPrerequisites(row) && row.session_id
+          ? { wait: row, failure, identity }
+          : null;
+      }
+      const detail = row.cause_detail;
+      const residue = /** @type {StaleResidue|undefined} */ (detail?.residue);
+      if (
+        row.attempt_id !== expected ||
+        row.status !== 'failed' ||
+        row.cause !== 'stale_work_unresolved' ||
+        row.started_at != null ||
+        row.runner ||
+        row.session_id ||
+        row.worker_claim ||
+        row.claim_actor ||
+        hasFailureResumeLaunchEvidence(evidence, row.attempt_id) ||
+        !residue?.can_resume ||
+        residue.state !== 'unique' ||
+        !residue.identity ||
+        !sameStaleIdentity(
+          { ...identity, base_oid: residue.identity.base_oid },
+          residue.identity
+        )
+      ) {
+        return null;
+      }
+      if (detail?.summary === 'prerequisite_unmet' && row.resumed_from) {
+        expected = row.resumed_from;
+      } else if (
+        detail?.summary === 'attempt_prerecord_failed' ||
+        detail?.summary === 'attempt_prerecord_failed:rejected' ||
+        detail?.summary === 'attempt_prerecord_failed:revision_conflict'
+      ) {
+        expected = row.resumed_from || '';
+      } else {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Keep the failure visible to every other consumer, including the dispatch fence.
+   *
+   * @param {any} queue
+   * @param {string} id
+   * @param {PrerequisiteRetry} [recovery]
+   */
+  function prerequisiteSource(queue, id, recovery) {
+    if (!recovery) {
+      return latestImplementationAttempt(queue, id);
+    }
+    const target = failureHandoffTarget(queue, id);
+    const current = queue.attempts[recovery.failure.attempt_id];
+    if (
+      target?.identity !== 'stale_residue:' + recovery.failure.attempt_id ||
+      !isDeepStrictEqual(current, recovery.failure)
+    ) {
+      return null;
+    }
+    const checked = registrationWait(queue, current);
+    return checked && isDeepStrictEqual(checked.wait, recovery.wait)
+      ? checked.wait
+      : null;
+  }
+
+  /**
    * @param {any} queue
    * @param {Attempt} prior
+   * @param {PrerequisiteRetry} [recovery]
    */
-  function ownsPrerequisiteReturn(queue, prior) {
+  function ownsPrerequisiteReturn(queue, prior, recovery) {
     const id = prior.bead_id;
-    const current = latestImplementationAttempt(queue, id);
+    const current = prerequisiteSource(queue, id, recovery);
     const inquiry = queue.interactive_sessions[id + ':inquiry'];
     return (
       current?.attempt_id === prior.attempt_id &&
@@ -27682,7 +27822,7 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} bead_id
    * @param {LaneLaunchLease|null} reservation
-   * @param {{ parked_from?:string, stale_work?: StaleResidue, stale_rechecked?: boolean, runner_change?: Attempt, retry_source?: any, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null } }} [options]
+   * @param {{ parked_from?:string, stale_work?: StaleResidue, stale_rechecked?: boolean, runner_change?: Attempt, prerequisite_retry?: PrerequisiteRetry, retry_source?: any, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null } }} [options]
    * `retry` continues an env backoff ladder (2026-08-28 worker-failure-tiers
    * spec §3.3): the new attempt carries the lineage's origin and rung count.
    */
@@ -27713,6 +27853,7 @@ export function createScheduler(deps) {
     const retry_context = options.retry ?? source?.retry ?? null;
     const retry_options = {
       retry: options.retry,
+      prerequisite_retry: options.prerequisite_retry,
       retry_source: options.retry_source
     };
     /** @type {RepoAgyLaunch|null} */
@@ -27755,6 +27896,12 @@ export function createScheduler(deps) {
           ? linked
           : null;
       const handoff = options.stale_work ? null : transfer;
+      const recovery = options.prerequisite_retry;
+      if (recovery && (transfer || !deps.worktree.removeIfDiscardable)) {
+        reservation?.release();
+        refuseDispatch(workspace, bead_id, 'continuation_source_stale');
+        return;
+      }
       const plan = handoff?.worktree_plan;
       const inherited =
         options.retry_source?.exec_origin === 'handoff' ||
@@ -27793,14 +27940,16 @@ export function createScheduler(deps) {
         refuseDispatch(workspace, bead_id, PRIOR_WINDOW_ACTIVE);
         return;
       }
-      const waiting = latestImplementationAttempt(dispatch_snapshot, bead_id);
+      const waiting =
+        recovery?.wait ??
+        latestImplementationAttempt(dispatch_snapshot, bead_id);
       const returning = requiresPrerequisites(waiting);
       const prerequisite_source = returning
         ? waiting
         : (options.retry_source ?? source);
       if (returning) {
         if (
-          !ownsPrerequisiteReturn(dispatch_snapshot, waiting) ||
+          !ownsPrerequisiteReturn(dispatch_snapshot, waiting, recovery) ||
           snap.repo !== waiting.repo ||
           snap.status !== 'open' ||
           Object.hasOwn(snap, 'awaiting_user')
@@ -28247,9 +28396,11 @@ export function createScheduler(deps) {
         );
         // A prerequisite-wait candidate alone leaves a discardable worktree
         // to ordinary removal (§4.1); only a `unique` residue is kept for it.
-        const preserve = resume_candidates.some(
-          (attempt) => !isPrerequisiteWaitAttempt(attempt)
-        );
+        const preserve =
+          !!recovery ||
+          resume_candidates.some(
+            (attempt) => !isPrerequisiteWaitAttempt(attempt)
+          );
         /** @type {WorktreeObservation} */
         let residue;
         try {
@@ -28265,6 +28416,21 @@ export function createScheduler(deps) {
             cut_base,
             'observe_failed'
           );
+        }
+        if (
+          recovery &&
+          (residue.state !== 'unique' ||
+            !staleResidueIntact(
+              { ...recovery.identity, base_oid: cut_base },
+              residue
+            ) ||
+            matchingResidueAttempt(residue, bead_id, resume_candidates)
+              ?.attempt_id !== recovery.wait.attempt_id)
+        ) {
+          removeGuardHook(workspace, attempt_id);
+          reservation.release();
+          refuseDispatch(workspace, bead_id, 'worktree_identity_changed');
+          return;
         }
         if (resume_candidates.length > 0) {
           const resume_attempt = matchingResidueAttempt(
@@ -29545,7 +29711,7 @@ export function createScheduler(deps) {
    * @param {string} cut_base
    * @param {boolean} [rechecked]
    * @param {(residue: StaleResidue|null) => Promise<void>} [continue_dispatch] - Preserve an external-wait reservation and completion prompt.
-   * @param {{ retry?: any, retry_source?: any, external_wait?: StaleResidueReplay }} [retry_options] - The
+   * @param {{ retry?: any, prerequisite_retry?: PrerequisiteRetry, retry_source?: any, external_wait?: StaleResidueReplay }} [retry_options] - The
    * ladder rung, and in `external_wait` the external-wait resume
    * `continue_dispatch` belongs to, recorded on a failure so its rerun
    * replays that resume.
@@ -29606,6 +29772,28 @@ export function createScheduler(deps) {
       } else if (residue.can_resume && resume_attempt) {
         const result = await resume(workspace, resume_attempt.attempt_id, {
           preclaimed: true,
+          prerequisite_retry: retry_options.prerequisite_retry,
+          before_registration_retry: async () => {
+            if (!deps.worktree.removeIfDiscardable) {
+              return false;
+            }
+            const observed = await deps.worktree.removeIfDiscardable({
+              repo: snap.repo,
+              bead_id,
+              base: cut_base,
+              preserve: true
+            });
+            return (
+              observed.state === 'unique' &&
+              staleResidueIntact(residue.identity, observed) &&
+              !(await staleWorkOwnerReason(
+                workspace,
+                bead_id,
+                snap.repo,
+                residue.identity
+              ))
+            );
+          },
           defer_prior_window,
           ...(retry_options.retry ? { retry: retry_options.retry } : {})
         });
@@ -29624,6 +29812,7 @@ export function createScheduler(deps) {
         ) {
           runner_change = resume_attempt;
         } else if (
+          retry_options.prerequisite_retry ||
           !isPrerequisiteWaitAttempt(resume_attempt) ||
           !PREREQUISITE_RESUME_REFUSALS.has(reason)
         ) {
@@ -33100,7 +33289,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
+   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -33411,6 +33600,21 @@ export function createScheduler(deps) {
       // admission.
       const replay = staleResidueReplayOf(prior);
       const restart = !replay && isRunnerMismatchFailure(prior);
+      const recovery = !replay && !restart ? registrationWait(q, prior) : null;
+      if (
+        !recovery &&
+        !replay &&
+        !restart &&
+        (String(prior.cause_detail?.summary).startsWith(
+          'attempt_prerecord_failed'
+        ) ||
+          prior.cause_detail?.summary === 'prerequisite_unmet') &&
+        Object.values(q.attempts).some(
+          (row) => row.bead_id === bead_id && requiresPrerequisites(row)
+        )
+      ) {
+        return { ok: false, reason: 'continuation_source_stale' };
+      }
       if (
         restart &&
         (prior.status !== 'failed' ||
@@ -33468,13 +33672,18 @@ export function createScheduler(deps) {
             ...(continuation.retry ? { retry: continuation.retry } : {})
           });
         } else {
-          await dispatch(workspace, bead_id);
+          await dispatch(workspace, bead_id, null, {
+            prerequisite_retry: recovery ?? undefined
+          });
         }
         const current = deps.store.snapshot(workspace);
         const child = Object.values(current.attempts).find(
           (attempt) =>
             attempt.bead_id === bead_id &&
             !q.attempts[attempt.attempt_id] &&
+            (!recovery ||
+              attempt.resumed_from === recovery.wait.attempt_id ||
+              attempt.cause === 'stale_work_unresolved') &&
             (!restart ||
               attempt.resumed_from === attempt_id ||
               attempt.cause === 'stale_work_unresolved')
@@ -33483,7 +33692,10 @@ export function createScheduler(deps) {
           deps.store.updateAttempt(workspace, {
             attempt_id: child.attempt_id,
             patch: {
-              resumed_from: attempt_id,
+              resumed_from:
+                recovery && child.resumed_from === recovery.wait.attempt_id
+                  ? child.resumed_from
+                  : attempt_id,
               // A replayed launch is the rung itself, so it carries the
               // ladder exactly as a dispatched rung does.
               ...(continuation.retry &&
@@ -33903,6 +34115,10 @@ export function createScheduler(deps) {
     const result = await relaunchFromAttempt(workspace, prior, {
       prompt,
       technical_recovery: continuation.technical_recovery,
+      prerequisite_retry: continuation.prerequisite_retry,
+      before_registration_retry: checked_return
+        ? continuation.before_registration_retry
+        : undefined,
       ...(agy_review ? { agy_review } : {}),
       ...(claude_review?.candidate ? { claude_review } : {}),
       ...(tool_fix_id || checked_return
@@ -33911,13 +34127,19 @@ export function createScheduler(deps) {
               const queue = deps.store.snapshot(workspace);
               const owned =
                 (!checked_return ||
-                  (ownsPrerequisiteReturn(queue, prior) &&
+                  (ownsPrerequisiteReturn(
+                    queue,
+                    prior,
+                    continuation.prerequisite_retry
+                  ) &&
                     (!q.auto_advance || queue.auto_advance) &&
                     !deps.store.humanWaitBlocked?.(workspace, bead_id))) &&
-                latestImplementationAttempt(queue, bead_id)?.attempt_id ===
-                  attempt_id &&
+                (checked_return ||
+                  latestImplementationAttempt(queue, bead_id)?.attempt_id ===
+                    attempt_id) &&
                 !!waitingEntryOf(queue, bead_id) &&
-                !failureHandoffTarget(queue, bead_id) &&
+                (continuation.prerequisite_retry ||
+                  !failureHandoffTarget(queue, bead_id)) &&
                 !['waiting', 'rerunning'].includes(
                   queue.fix_waits[bead_id]?.state || ''
                 ) &&
@@ -36449,8 +36671,11 @@ export function createScheduler(deps) {
         bead_snapshot.blocked ||
         bead_snapshot.status !== 'open' ||
         Object.hasOwn(bead_snapshot, 'awaiting_user') ||
-        latestImplementationAttempt(deps.store.snapshot(workspace), bead_id)
-          ?.attempt_id !== prior.attempt_id)
+        prerequisiteSource(
+          deps.store.snapshot(workspace),
+          bead_id,
+          options.prerequisite_retry
+        )?.attempt_id !== prior.attempt_id)
     ) {
       return { ok: false, reason: 'prerequisite_unmet' };
     }
@@ -37318,13 +37543,40 @@ export function createScheduler(deps) {
     }
     launching_children.add(child_id);
     try {
-      return await relaunchResolvedAttempt(
-        workspace,
-        prior,
-        { ...options, attempt_id: child_id },
-        continuation,
-        agy_generation
+      const launch = () =>
+        relaunchResolvedAttempt(
+          workspace,
+          prior,
+          { ...options, attempt_id: child_id },
+          continuation,
+          agy_generation
+        );
+      const result = await launch();
+      if (
+        result.reason !== 'attempt_prerecord_failed:revision_conflict' ||
+        !options.before_registration_retry
+      ) {
+        return result;
+      }
+      // A stale revision rejected the write before persistence. Keep the
+      // same id and settings and re-run all launch checks at most once.
+      if (!(await options.before_registration_retry().catch(() => false))) {
+        return { ok: false, reason: 'continuation_source_stale' };
+      }
+      const snapshot = await deps.bd
+        .snapshotBead(prior.bead_id)
+        .catch(() => null);
+      if (!snapshot || snapshot.repo !== prior.repo) {
+        return { ok: false, reason: 'bd_snapshot_failed' };
+      }
+      const admission = await checkAdmission(
+        snapshot,
+        prior.base_oid ?? undefined
       );
+      if (!admission.ok) {
+        return { ok: false, reason: admission.reason || 'git_error' };
+      }
+      return await launch();
     } finally {
       launching_children.delete(child_id);
     }
@@ -37805,30 +38057,29 @@ export function createScheduler(deps) {
         continuation.expected_revision =
           deps.store.snapshot(workspace).revision;
       }
-      if (
-        recovery_child
-          ? (recovery_child.transport === 'hub' || !!requests?.length) &&
-            !deps.store.updateAttempt(workspace, {
-              attempt_id: new_attempt_id,
-              patch: {
-                ...(requests?.length
-                  ? { prerequisite_requests: requests }
-                  : {}),
-                transport: undefined,
-                hub_phase: undefined,
-                started_at: null
-              }
-            }).ok
-          : !prerecordRelaunchAttempt(
-              workspace,
-              prior,
-              relaunch_attempt,
-              options.completion_resume === true,
-              options.resolution_wait ?? null,
-              continuation.expected_revision,
-              failure_resume ? attempt_id : undefined
-            )
-      ) {
+      const registration_failure = recovery_child
+        ? (recovery_child.transport === 'hub' || !!requests?.length) &&
+          !deps.store.updateAttempt(workspace, {
+            attempt_id: new_attempt_id,
+            patch: {
+              ...(requests?.length ? { prerequisite_requests: requests } : {}),
+              transport: undefined,
+              hub_phase: undefined,
+              started_at: null
+            }
+          }).ok
+          ? 'rejected'
+          : null
+        : prerecordRelaunchAttempt(
+            workspace,
+            prior,
+            relaunch_attempt,
+            options.completion_resume === true,
+            options.resolution_wait ?? null,
+            continuation.expected_revision,
+            failure_resume ? attempt_id : undefined
+          );
+      if (registration_failure) {
         serial_lease.release();
         removeGuardHook(workspace, new_attempt_id);
         if (agy_review_launch) {
@@ -37839,9 +38090,16 @@ export function createScheduler(deps) {
             'attempt_prerecord_failed'
           );
         }
-        claimed.delete(bead_id);
+        if (!options.before_registration_retry) {
+          claimed.delete(bead_id);
+        }
         notifyChanged(workspace);
-        return { ok: false, reason: 'attempt_prerecord_failed' };
+        return {
+          ok: false,
+          reason: options.before_registration_retry
+            ? 'attempt_prerecord_failed:' + registration_failure
+            : 'attempt_prerecord_failed'
+        };
       }
       serial_lease.handoff();
     } finally {

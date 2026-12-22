@@ -51002,7 +51002,8 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
   function uniqueResidue(patch = {}) {
     return {
       ok: false,
-      state: 'unique',
+      state: /** @type {const} */ ('unique'),
+      reason: null,
       removed: false,
       cause: 'dirty_unique',
       owned: true,
@@ -51059,8 +51060,9 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
   /**
    * @param {Record<string, any>} [overrides]
    * @param {Record<string, any>} [config_patch]
+   * @param {string[]} [ids]
    */
-  function returnEnv(overrides = {}, config_patch = {}) {
+  function returnEnv(overrides = {}, config_patch = {}, ids = ['S1']) {
     const append = vi.fn();
     const notify = { attemptFailed: vi.fn() };
     const env = setup({
@@ -51075,7 +51077,7 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
       quickfixLanding: { settle: vi.fn(async () => ({ ok: true })) },
       ...overrides
     });
-    seedQueue(env.store, ['S1']);
+    seedQueue(env.store, ids);
     return { ...env, append, notify };
   }
 
@@ -51096,6 +51098,397 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
   function latestAttempt(env) {
     return Object.values(env.store.snapshot(WS).attempts).at(-1);
   }
+
+  /**
+   * @param {Record<string, any>} [overrides]
+   * @param {string[]} [ids]
+   */
+  function checkedWaitEnv(overrides = {}, ids = ['S1']) {
+    const dependencies = [{ id: 'S9', dependency_type: 'blocks' }];
+    const pending = { route: 'quick_fix', status: 'open', dependencies };
+    const env = returnEnv(
+      {
+        config: { S1: pending, S2: pending, S9: { status: 'closed' } },
+        slots: 2,
+        ...overrides
+      },
+      {},
+      ids
+    );
+    Object.assign(env.bd, { listDeps: async () => dependencies });
+    env.worktree.removeIfDiscardable.mockImplementation(
+      async (/** @type {any} */ { bead_id }) => {
+        const residue = uniqueResidue();
+        residue.identity.branch = bead_id;
+        residue.identity.worktree_realpath = '/wt/' + bead_id;
+        return residue;
+      }
+    );
+    for (const id of ids) {
+      seedPrior(env, checkedWait(id));
+    }
+    return env;
+  }
+
+  /** @param {string} bead_id */
+  function checkedWait(bead_id) {
+    const prior = waitingPrior();
+    return {
+      ...prior,
+      bead_id,
+      attempt_id: 'wait-' + bead_id,
+      session_id: 'session-' + bead_id,
+      cause_detail: { ...prior.cause_detail, verify_blockers: true }
+    };
+  }
+
+  test.each(['S1', 'S2'])(
+    'resumes both waiting sessions once when parallel registrations collide with %s first',
+    async (first) => {
+      const ids = [first, first === 'S1' ? 'S2' : 'S1'];
+      const env = checkedWaitEnv({}, ids);
+      // Isolate one collision. Defer post-registration writes until the
+      // concurrent children have both finished their registration checks.
+      const write = env.bd.setMetadata;
+      env.bd.setMetadata = async (...args) => {
+        await new Promise((resolve) => setImmediate(resolve));
+        return write(...args);
+      };
+
+      await env.scheduler.tick(WS);
+
+      const failures = Object.values(env.store.snapshot(WS).attempts)
+        .filter((row) => row.status === 'failed')
+        .map((row) => [row.bead_id, row.cause, row.cause_detail?.summary]);
+      expect(failures).toEqual([]);
+      expect(env.runner.spawnOrder).toEqual(ids);
+      for (const id of ['S1', 'S2']) {
+        expect(env.runner.settingsFor(id).resume_session_id).toBe(
+          'session-' + id
+        );
+      }
+    }
+  );
+
+  test('resumes sequential waits once each while the first session is still running', async () => {
+    const env = checkedWaitEnv();
+    await env.scheduler.tick(WS);
+    seedQueue(env.store, ['S2']);
+    seedPrior(env, checkedWait('S2'));
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual(['S1', 'S2']);
+    expect(env.runner.settingsFor('S2').resume_session_id).toBe('session-S2');
+  });
+
+  test('stops after a second registration conflict without starting either child', async () => {
+    const store = makeQueueStore();
+    const install = vi.fn(() => {
+      const { revision, slots } = store.snapshot(WS);
+      store.setSlots(WS, { expected_revision: revision, slots: slots + 1 });
+      return { ok: true };
+    });
+    const env = checkedWaitEnv({
+      store,
+      guardHook: { install, remove: vi.fn() }
+    });
+
+    await env.scheduler.disposeStaleResidue(
+      WS,
+      'S1',
+      uniqueResidue(),
+      env.store.snapshot(WS).attempts['wait-S1'],
+      BASE
+    );
+
+    expect(latestAttempt(env)?.cause_detail?.summary).toBe(
+      'attempt_prerecord_failed:revision_conflict'
+    );
+    expect(install).toHaveBeenCalledTimes(2);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('rejects a changed worktree before repeating a conflicting registration', async () => {
+    const store = makeQueueStore();
+    const install = vi.fn(() => {
+      store.setAutoAdvance(WS, true);
+      return { ok: true };
+    });
+    const env = checkedWaitEnv({
+      store,
+      guardHook: { install, remove: vi.fn() }
+    });
+    const changed = uniqueResidue();
+    changed.identity.status_digest = 'd'.repeat(64);
+    env.worktree.removeIfDiscardable.mockResolvedValue(changed);
+
+    await env.scheduler.disposeStaleResidue(
+      WS,
+      'S1',
+      uniqueResidue(),
+      store.snapshot(WS).attempts['wait-S1'],
+      BASE
+    );
+
+    expect(latestAttempt(env)?.cause_detail?.summary).toBe(
+      'continuation_source_stale'
+    );
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('rechecks admission when eligibility changes during a registration conflict', async () => {
+    const store = makeQueueStore();
+    let eligible = true;
+    const guardHook = {
+      install() {
+        eligible = false;
+        store.setAutoAdvance(WS, true);
+        return { ok: true };
+      },
+      remove: vi.fn()
+    };
+    const env = checkedWaitEnv({
+      store,
+      guardHook,
+      admission: {
+        validate: async () =>
+          eligible ? { ok: true } : { ok: false, reason: 'receipt_unreachable' }
+      }
+    });
+
+    await env.scheduler.disposeStaleResidue(
+      WS,
+      'S1',
+      uniqueResidue(),
+      store.snapshot(WS).attempts['wait-S1'],
+      BASE
+    );
+
+    expect(latestAttempt(env)?.cause_detail?.summary).toBe(
+      'receipt_unreachable'
+    );
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('stops when the requested effort changes during a conflicting registration', async () => {
+    const store = makeQueueStore();
+    let effort = 'high';
+    const guardHook = {
+      install() {
+        effort = 'medium';
+        store.setAutoAdvance(WS, true);
+        return { ok: true };
+      },
+      remove: vi.fn()
+    };
+    const env = checkedWaitEnv({ store, guardHook });
+    const read = env.bd.snapshotBead;
+    env.bd.snapshotBead = async (id) => ({ ...(await read(id)), effort });
+
+    await env.scheduler.disposeStaleResidue(
+      WS,
+      'S1',
+      uniqueResidue(),
+      store.snapshot(WS).attempts['wait-S1'],
+      BASE
+    );
+
+    expect(latestAttempt(env)?.cause_detail?.summary).toBe(
+      'continuation_settings_changed'
+    );
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('keeps a refused registration stopped until an explicit retry', async () => {
+    let reject = false;
+    const store = makeQueueStore({
+      humanWaitBlocked: () => {
+        const blocked = reject;
+        reject = false;
+        return blocked;
+      }
+    });
+    const install = vi
+      .fn(() => ({ ok: true }))
+      .mockImplementationOnce(() => {
+        reject = true;
+        return { ok: true };
+      });
+    const env = checkedWaitEnv({
+      store,
+      guardHook: { install, remove: vi.fn(), envFor: () => ({}) }
+    });
+
+    await env.scheduler.disposeStaleResidue(
+      WS,
+      'S1',
+      uniqueResidue(),
+      store.snapshot(WS).attempts['wait-S1'],
+      BASE
+    );
+    const failed = latestAttempt(env);
+    const before = [...env.runner.spawnOrder];
+    const result = await env.scheduler.resume(WS, String(failed?.attempt_id));
+
+    expect(failed?.cause_detail?.summary).toBe(
+      'attempt_prerecord_failed:rejected'
+    );
+    expect(before).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+  });
+
+  test('keeps an uncertain registration stopped across a retry and reload', async () => {
+    let timeout = false;
+    const store = makeQueueStore({
+      fs: {
+        ...fs,
+        renameSync(
+          /** @type {fs.PathLike} */ from,
+          /** @type {fs.PathLike} */ to
+        ) {
+          if (timeout) {
+            timeout = false;
+            throw new Error('ETIMEDOUT');
+          }
+          fs.renameSync(from, to);
+        }
+      }
+    });
+    const install = vi.fn(() => {
+      timeout = true;
+      return { ok: true };
+    });
+    const env = checkedWaitEnv({
+      store,
+      guardHook: { install, remove: vi.fn() }
+    });
+
+    await env.scheduler.disposeStaleResidue(
+      WS,
+      'S1',
+      uniqueResidue(),
+      store.snapshot(WS).attempts['wait-S1'],
+      BASE
+    );
+    const failed = latestAttempt(env);
+    store.load(WS);
+    await env.scheduler.resume(WS, String(failed?.attempt_id));
+
+    expect(failed?.cause_detail?.summary).toBe(
+      'attempt_prerecord_failed:unconfirmed'
+    );
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  /** @param {ReturnType<typeof checkedWaitEnv>} env */
+  function seedRegistrationFailures(env) {
+    const residue = {
+      ...uniqueResidue(),
+      can_resume: true,
+      cause: 'resume_available'
+    };
+    const failure = {
+      bead_id: 'S1',
+      repo: '/repo',
+      target_base: 'main',
+      base_oid: BASE,
+      head_oid: HEAD,
+      status: 'failed',
+      cause: 'stale_work_unresolved'
+    };
+    seedPrior(env, {
+      ...failure,
+      attempt_id: 'registration',
+      finished_at: 901,
+      cause_detail: { summary: 'attempt_prerecord_failed', residue }
+    });
+    seedPrior(env, {
+      ...failure,
+      attempt_id: 'retry',
+      finished_at: 902,
+      resumed_from: 'registration',
+      cause_detail: { summary: 'prerequisite_unmet', residue }
+    });
+  }
+
+  test('resumes the original wait once after linked pre-launch failures survive a reload', async () => {
+    const env = checkedWaitEnv();
+    seedRegistrationFailures(env);
+    env.store.load(WS);
+
+    const result = await env.scheduler.resume(WS, 'retry');
+    await env.scheduler.resume(WS, 'retry');
+
+    expect(result.ok).toBe(true);
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+    expect(env.runner.settingsFor('S1').resume_session_id).toBe('session-S1');
+    expect(latestAttempt(env)).toMatchObject({
+      status: 'running',
+      resumed_from: 'wait-S1'
+    });
+    expect(env.store.snapshot(WS).attempts.registration.status).toBe('failed');
+  });
+
+  test('refuses to pass a newer claim in the registration failure chain', async () => {
+    const env = checkedWaitEnv();
+    seedRegistrationFailures(env);
+    env.store.updateAttempt(WS, {
+      attempt_id: 'registration',
+      patch: { claim_actor: 'another-worker' }
+    });
+
+    const result = await env.scheduler.resume(WS, 'retry');
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: 'continuation_source_stale'
+    });
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('distinguishes the exiting failure conversation from a launched implementation', async () => {
+    const env = checkedWaitEnv();
+    seedRegistrationFailures(env);
+    env.store.recordInteractiveSession(WS, {
+      bead_id: 'S1',
+      attempt_id: 'retry',
+      kind: 'resolve',
+      provider: 'codex',
+      pane_id: '%9',
+      tmux_session: 'hub',
+      tmux_window: 'resolve-S1',
+      cwd: '/repo',
+      launched_at: 910,
+      last_seen_alive_at: 910,
+      state: 'exiting',
+      mode: 'fresh',
+      source: 'fresh',
+      session_id: 'conversation',
+      session_id_source: 'launch',
+      conversation: {
+        stop: '실패 잔재 처분 실패 · prerequisite_unmet',
+        processed_message_at: 930,
+        result: { kind: 'handoff', line: '인계 · 재시도', at: 940 },
+        handoff: {
+          line: '인계 · 재시도',
+          source: 'result_line',
+          message_at: 930,
+          reserved_at: 940,
+          started_at: 950,
+          target: { kind: 'stale_residue', identity: 'stale_residue:retry' }
+        }
+      }
+    });
+
+    const result = await env.scheduler.resume(WS, 'retry');
+
+    expect(result.ok).toBe(true);
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+  });
 
   test('resumes the waiting session on the residue whose HEAD it recorded', async () => {
     const env = returnEnv();
