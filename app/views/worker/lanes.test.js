@@ -8509,23 +8509,30 @@ describe('대기 진입 유예 (UI-q1tg §3.3)', () => {
     ).toBe('UI-g1');
   });
 
-  test('draws neither chip nor button on a manual_only row still in grace (UI-3pu9 §4.2)', () => {
+  test('draws the start-now button without the grace chip on a manual_only row (UI-jkn9)', () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
 
     const row = renderWaitingRow({ added_at: NOW - 5_000, manual_only: true });
 
     expect([
       row.querySelector('.worker-dep--grace'),
-      row.querySelector('.worker-mini__start-now')
-    ]).toEqual([null, null]);
+      row.querySelector('.worker-mini__start-now')?.textContent?.trim()
+    ]).toEqual([null, '지금 시작']);
   });
 
-  test('draws no start-now button on an ungated manual_only row past its grace (UI-jq61)', () => {
+  test('titles a manual_only start-now button without promising an automatic start (UI-jkn9)', () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
 
-    const row = renderWaitingRow({ added_at: NOW - 20_000, manual_only: true });
+    const titles = [NOW - 5_000, NOW - 20_000].map((added_at) =>
+      renderWaitingRow({ added_at, manual_only: true })
+        .querySelector('.worker-mini__start-now')
+        ?.getAttribute('title')
+    );
 
-    expect(row.querySelector('.worker-mini__start-now')).toBeNull();
+    expect(titles).toEqual([
+      '자동 진행은 꺼 둔 채 이 항목만 지금 실행합니다',
+      '자동 진행은 꺼 둔 채 이 항목만 지금 실행합니다'
+    ]);
   });
 
   test('keeps the start-now button on a gated manual_only row (UI-3pu9 §4.2)', () => {
@@ -8804,6 +8811,27 @@ describe('직렬 레인 선두 조건의 [지금 시작] (직렬 레인 순서 �
     );
 
     expect(template).toBe('');
+  });
+
+  test('withholds the button from a manual_only non-head serial row (UI-jkn9)', () => {
+    const template = startNowButtonTemplate(
+      row({ added_at: 1, manual_only: true }),
+      NOW
+    );
+
+    expect(template).toBe('');
+  });
+
+  test('keeps the button on a manual_only serial lane head (UI-jkn9)', () => {
+    render(
+      startNowButtonTemplate(
+        row({ queue_index: 0, added_at: 1, manual_only: true }),
+        NOW
+      ),
+      mount
+    );
+
+    expect(mount.querySelector('.worker-mini__start-now')).not.toBeNull();
   });
 
   test('keeps the button on the serial lane head', () => {
