@@ -118,6 +118,7 @@ import {
   finishSharedSpec,
   sharedLandingEvidence
 } from './shared-finish.js';
+import { progressGrant } from './verification-progress.js';
 import { digest } from './verification-queue.js';
 import { LandingIssue } from './verification-turns.js';
 import { branchForBead } from './worktree.js';
@@ -193,6 +194,7 @@ const CLOSURE_STEPS = CLEANUP_STEPS.slice(
  * @property {string|null} reason - Machine-readable cause for a refusal (or a
  * cleanup failure) — null on a clean success.
  * @property {string|null} [cleanup_step] - Which cleanup step stopped, if one did.
+ * @property {string} [verify_operation_id] - Actual terminal check before releasing its turn.
  * @property {BaseSyncOutcome|null} [base_sync] - What the cleanup's base sync
  * did to the local checkout, when a cleanup ran.
  * @property {string|null} [attempt_id] - The resolution attempt, when dispatched.
@@ -5231,6 +5233,10 @@ export function createPrActions(deps) {
             ok: false,
             action: 'verify_blocked',
             reason: first.verdict.reason || 'verify_failed',
+            ...(first.verify_operation_id &&
+            q.completion_intents?.[bead_id]?.worker_decision
+              ? { verify_operation_id: first.verify_operation_id }
+              : {}),
             head_sha: first.pr.head_sha
           };
         }
@@ -5272,12 +5278,27 @@ export function createPrActions(deps) {
             grant?.reverify
           ]);
         const authority_key = scope(queued?.authority);
+        const progress =
+          queued?.authority?.source === 'auto_reverify' &&
+          queued.authority.reverify?.related_sha256
+            ? {
+                operation_id: queued.authority.reverify.operation_id,
+                related_sha256: queued.authority.reverify.related_sha256
+              }
+            : null;
         const active = () => {
           const latest = deps.store.snapshot(workspace);
           const head = latest.merge_queue?.[0];
           return (
             !discardActive(latest, bead_id) &&
             !latest.merge_shelved?.[bead_id] &&
+            (!progress ||
+              progressGrant(
+                latest,
+                bead_id,
+                progress.operation_id,
+                'pre_merge'
+              )) &&
             (!queued ||
               (head?.bead_id === queued.bead_id &&
                 scope(head?.authority) === authority_key &&
@@ -5361,6 +5382,7 @@ export function createPrActions(deps) {
           branch: first.target_base,
           pr_url: first.pr.url,
           authority_key,
+          ...(progress ? { progress } : {}),
           approved_head_sha:
             queued?.authority &&
             queued.authority.target_base === first.target_base
@@ -5417,6 +5439,10 @@ export function createPrActions(deps) {
                 ok: false,
                 action: first.verify_attempted ? 'verify_blocked' : 'refused',
                 reason: first.verdict.reason || 'gate_blocked',
+                ...(first.verify_operation_id &&
+                q.completion_intents?.[bead_id]?.worker_decision
+                  ? { verify_operation_id: first.verify_operation_id }
+                  : {}),
                 ...landing_refs
               };
             }

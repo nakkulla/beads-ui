@@ -69,6 +69,11 @@ import {
   createTmuxLauncher,
   shellQuote
 } from './tmux-launcher.js';
+import {
+  claimDecisionNotice,
+  validWorkerDecision,
+  workerDecisionEnv
+} from './work-recovery-policy.js';
 
 const default_log = debug('worker:direction-inquiry');
 
@@ -796,6 +801,11 @@ export function createDirectionInquiry(deps) {
           situation:
             [
               sentence,
+              attempt.worker_decision?.outcome?.action === 'ask'
+                ? '서버가 예약한 질문 ' +
+                  attempt.worker_decision.outcome.question_id +
+                  '만 한 번 묻는다. 실제 사용자 답과 최신 대상·권한을 대조한 뒤 BDUI_WORKER_DECISION_FILE의 원래 입력에 answer 참조만 추가하고 인계한다. 서버가 worker-decision.py로 답을 한 번 소비한다.'
+                : '',
               attempt.cause_detail?.tool_failure
                 ? [
                     '현재 시도의 도구 실패를 읽기로 진단한다. 정상 권한 거절, 인증·한도, 근거 부족이면 기존 문의로 둔다. 이 대화에서는 수리 Bead나 간선을 쓰지 않는다.',
@@ -879,9 +889,18 @@ export function createDirectionInquiry(deps) {
       // (UI-1fss §4.4).
       const launched = await launchOnActiveLogin(target.runner, () =>
         launcher.launch({
-          ...(review_env || result_format.result_record_version === 1
+          ...(review_env ||
+          result_format.result_record_version === 1 ||
+          attempt.worker_decision
             ? {
                 env: {
+                  ...workerDecisionEnv(
+                    attempt.worker_decision,
+                    deps.sessionRefOptions?.home_dir
+                  ),
+                  ...(validWorkerDecision(attempt.worker_decision)
+                    ? { BDUI_ATTEMPT_ID: attempt.worker_decision.attempt_id }
+                    : {}),
                   ...review_env,
                   ...resultRecordEnv(result_format)
                 }
@@ -1040,9 +1059,39 @@ export function createDirectionInquiry(deps) {
       }
       in_flight.add(bead_id);
       try {
+        const attempt = await readAttempt(input.workspace, input.attempt_id);
+        const pin = attempt?.worker_decision;
+        const decision = pin?.outcome;
+        if (
+          pin &&
+          (!validWorkerDecision(pin) ||
+            !['waiting', 'parked'].includes(attempt.status) ||
+            !(
+              (decision?.action === 'ask' &&
+                decision.question_id &&
+                input.confirm !== false) ||
+              (decision?.action === 'repair' &&
+                attempt.cause_detail?.tool_failure &&
+                input.confirm === false)
+            ))
+        ) {
+          return refusal('decision_unconfirmed');
+        }
+        if (pin && decision.action === 'ask') {
+          if (
+            !claimDecisionNotice(
+              pin,
+              decision,
+              deps.sessionRefOptions?.home_dir
+            )
+          ) {
+            return refusal('decision_already_reserved');
+          }
+        }
         const result = await dispose(input, true);
         if (input.confirm !== false) {
           await announce({
+            ...(pin ? { worker_decision: decision } : {}),
             bead_id,
             title: result.title,
             awaiting_user: awaiting_user || null,

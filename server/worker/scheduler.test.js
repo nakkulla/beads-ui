@@ -3907,6 +3907,29 @@ describe('scheduler work recovery waits', () => {
     });
   });
 
+  test('technical_wait keeps an unconfirmed negotiated stop visible without asking or rescheduling', async () => {
+    const onParkedAttempt = vi.fn();
+    const env = recoveryEnv({ directionInquiry: { onParkedAttempt } });
+    seedQueue(env.store, ['S1']);
+    await env.scheduler.tick(WS);
+    const [id] = Object.keys(env.store.snapshot(WS).attempts);
+    env.store.updateAttempt(WS, {
+      attempt_id: id,
+      patch: { worker_decision: { version: 1, attempt_id: id } }
+    });
+
+    const attempt = await endSession(env, {
+      success: true,
+      summary: 'stalled',
+      terminal_result: { kind: 'recovery_wait', reason: 'no_progress' }
+    });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(onParkedAttempt).not.toHaveBeenCalled();
+    expect(attempt.cause_detail.recovery.reason).toBe('no_progress');
+    expect(Object.keys(env.store.snapshot(WS).attempts)).toEqual([id]);
+  });
+
   test('exhausts the same no-progress fix rerun before opening its only inquiry', async () => {
     const onParkedAttempt = vi.fn(async () => ({
       session: 'not_launched',

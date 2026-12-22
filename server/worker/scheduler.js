@@ -313,7 +313,7 @@ import {
   laneHoldFacts,
   providerAutoResumeCapped,
   reverifyHoldMatches,
-  sameReverifyPair,
+  sameReverifyRound,
   serialLineageId
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
@@ -2191,6 +2191,34 @@ export function createScheduler(deps) {
             !hasRunningHubChild(liveRoot, attempt) &&
             (deps.sessionQuiescent || sessionQuiescent)(current),
           changed: () => notifyChanged(liveRoot),
+          consumeDecision: (attempt) => consumeWorkerAnswer(liveRoot, attempt),
+          async recoveryReady(attempt, wait) {
+            if (
+              !attempt?.repo ||
+              !attempt.claim_actor ||
+              !deps.store.snapshot(liveRoot).auto_advance
+            ) {
+              return false;
+            }
+            if (wait === 'prerequisite') {
+              const issue = await deps.bd.readIssue?.(attempt.bead_id);
+              return (
+                !!issue &&
+                issue.id === attempt.bead_id &&
+                (await unresolvedBlockersOf(liveRoot, issue, true))?.length ===
+                  0
+              );
+            }
+            const target = await branchTip(attempt.repo, attempt.bead_id);
+            return (
+              !!target &&
+              default_work_recovery_policy.workerRecoveryReady(
+                attempt,
+                deps.homeDir,
+                target
+              )
+            );
+          },
           canAnswer(attempt) {
             const q = deps.store.snapshot(liveRoot);
             return (
@@ -8111,6 +8139,92 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Validate current ownership and the live target before consuming a
+   * provider answer. The earlier parked claim may have been released.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  async function consumeWorkerAnswer(workspace, attempt) {
+    const { attempt_id, bead_id, repo, claim_actor } = attempt;
+    const pin = attempt.worker_decision;
+    if (
+      !repo ||
+      !claim_actor ||
+      pin?.owner !== claim_actor ||
+      pin.outcome?.action !== 'ask' ||
+      !deps.store.snapshot(workspace).auto_advance ||
+      (await sessionOwnerRefusal(workspace, bead_id))
+    ) {
+      return false;
+    }
+    const location = await proveOwnedWorktree(repo, bead_id);
+    const issue = await deps.bd.readIssue?.(bead_id);
+    if (
+      !location.ok ||
+      issue?.id !== bead_id ||
+      hasDeferReason(issue.defer) ||
+      !['open', 'in_progress'].includes(issue.status) ||
+      (issue.assignee !== claim_actor &&
+        !(attempt.worker_claim === 'released' && !issue.assignee)) ||
+      (await unresolvedBlockersOf(workspace, issue, true))?.length !== 0
+    ) {
+      return false;
+    }
+    const target = await branchTip(repo, bead_id);
+    const queue = deps.store.snapshot(workspace);
+    const current = queue.attempts[attempt_id];
+    if (
+      !target ||
+      !queue.auto_advance ||
+      !current ||
+      current.status === 'paused' ||
+      current.claim_actor !== claim_actor ||
+      current.repo !== repo ||
+      discardActive(queue, current) ||
+      deps.store.humanWaitBlocked?.(workspace, bead_id) ||
+      pausing.has(attempt_id) ||
+      latestImplementationAttempt(queue, bead_id)?.attempt_id !== attempt_id ||
+      current.worker_decision?.outcome?.question_id !== pin.outcome.question_id
+    ) {
+      return false;
+    }
+    if (current.continuity) {
+      const row = readHubRecord(
+        hubAttemptDirectory(workspace, attempt_id),
+        'control.json',
+        attempt_id
+      );
+      if (
+        !row?.active ||
+        row.paused ||
+        row.cancelled ||
+        row.close_reason ||
+        row.session_id !== current.session_id ||
+        row.claim_actor !== claim_actor ||
+        row.worktree !== location.path ||
+        row.phase !== 'resuming'
+      ) {
+        return false;
+      }
+    }
+    const answer = default_work_recovery_policy.workerAnswer(
+      current,
+      deps.homeDir,
+      target
+    );
+    return (
+      !!answer &&
+      deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          worker_decision: { ...current.worker_decision, outcome: answer }
+        }
+      }).ok
+    );
+  }
+
+  /**
    * The tip of an attempt's own branch, or null when it cannot be read
    * (UI-1xcd §4.2).
    *
@@ -9600,16 +9714,81 @@ export function createScheduler(deps) {
       }
       // A session-lane attempt that settled while its window is still open
       // already has the window a person enters (UI-lbm5 §4.4): no inquiry.
-      if (
-        attempt.exec === 'session' &&
-        liveSessionLaneWindow(workspace, bead_id)
-      ) {
+      const live_session =
+        attempt.exec === 'session' && liveSessionLaneWindow(workspace, bead_id);
+      if (live_session && !attempt.worker_decision) {
         return;
       }
       const queue = deps.store.snapshot(workspace);
       const wait = queue.fix_waits[bead_id];
       const diagnosis = !!attempt.cause_detail?.tool_failure;
       const launch_key = workspace + '\0' + attempt_id;
+      let decision = null;
+      if (attempt.worker_decision) {
+        const pin = attempt.worker_decision;
+        if (
+          !['parked', 'waiting'].includes(attempt.status) ||
+          attempt.control ||
+          latestImplementationAttempt(queue, bead_id)?.attempt_id !==
+            attempt_id ||
+          (pin.outcome?.action === 'ask' &&
+            !default_work_recovery_policy.pendingWorkerConflict(
+              attempt,
+              deps.homeDir
+            ))
+        ) {
+          return;
+        }
+        decision =
+          pin.outcome?.action === 'ask'
+            ? pin.outcome
+            : default_work_recovery_policy.decideWorkerStop(
+                attempt,
+                recovery?.reason || 'parked',
+                deps.homeDir
+              );
+        const saved = deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            worker_decision: {
+              ...pin,
+              outcome: decision,
+              at: now(),
+              owner: attempt.claim_actor,
+              attempts: attempt.retry?.attempts ?? 1,
+              next_check_ms: null
+            }
+          }
+        });
+        if (
+          !saved.ok ||
+          (decision.action !== 'ask' &&
+            !(diagnosis && decision.action === 'repair'))
+        ) {
+          return;
+        }
+        if (live_session) {
+          if (
+            decision.action === 'ask' &&
+            default_work_recovery_policy.claimDecisionNotice(
+              pin,
+              decision,
+              deps.homeDir
+            )
+          ) {
+            notifyLifecycle('conversationConfirm', {
+              bead_id,
+              repo,
+              session: 'already_running',
+              worker_decision: decision,
+              stop: awaiting_user
+                ? 'awaiting_user=' + awaiting_user
+                : 'recovery:' + recovery?.reason
+            });
+          }
+          return;
+        }
+      }
       if (diagnosis) {
         if (
           diagnostic_launches.has(launch_key) ||
@@ -9653,7 +9832,9 @@ export function createScheduler(deps) {
       // later reclassification of the same attempt never repeats it.
       const confirm =
         !!deps.directionInquiry &&
-        typeof attempt.cause_detail?.confirm_notified_at !== 'number';
+        (!decision || decision.action === 'ask') &&
+        (!!decision ||
+          typeof attempt.cause_detail?.confirm_notified_at !== 'number');
       if (confirm) {
         deps.store.updateAttempt(workspace, {
           attempt_id,
@@ -15697,6 +15878,10 @@ export function createScheduler(deps) {
       // nothing is pushed for it.
       awaiting_answer:
         attempt.exec === 'session' &&
+        (!attempt.worker_decision ||
+          ['ask', 'approval'].includes(
+            attempt.worker_decision.outcome?.action
+          )) &&
         sessionLaneAwaitsAnswer(record.turn_state, record.last_message)
     };
     const session_patch =
@@ -16431,6 +16616,11 @@ export function createScheduler(deps) {
     if (!resumable) {
       return refuse('not_resumable');
     }
+    if (attempt.worker_decision?.outcome?.action === 'ask') {
+      if (!(await consumeWorkerAnswer(workspace, attempt).catch(() => false))) {
+        return { done: false, ok: false, reason: 'worker_decision_held' };
+      }
+    }
     if (attempt.status === 'parked') {
       if (typeof attempt.parked_resumed_at === 'number') {
         return { done: true, ok: false, reason: 'already_resumed' };
@@ -16996,6 +17186,12 @@ export function createScheduler(deps) {
         reason: 'verify_hold_changed'
       };
     }
+    if (intent.worker_decision) {
+      return {
+        ok: /** @type {const} */ (false),
+        reason: 'worker_progress_required'
+      };
+    }
     if (!opened.comparisons.includes(choice.comparison)) {
       return {
         ok: /** @type {const} */ (false),
@@ -17014,7 +17210,7 @@ export function createScheduler(deps) {
     if (
       intent.reverify_uses?.some(
         (/** @type {import('./queue-store.js').ReverifyUse} */ use) =>
-          sameReverifyPair(use, opened)
+          sameReverifyRound(use, opened)
       )
     ) {
       return { ok: /** @type {const} */ (false), reason: 'reverify_used' };
@@ -18018,6 +18214,17 @@ export function createScheduler(deps) {
             }
           }
         });
+        if (attempt.worker_decision) {
+          fireDirectionInquiry(
+            workspace,
+            wait.attempt_id,
+            bead_id,
+            workspace,
+            null,
+            { reason: 'no_progress', self_repair_exhausted: exhausted }
+          );
+          continue;
+        }
         await deps.directionInquiry?.onParkedAttempt({
           workspace,
           repo: workspace,
@@ -18892,7 +19099,7 @@ export function createScheduler(deps) {
       return;
     }
     if (row.question_id) {
-      if (attempt.leaf_limit_question_ready) {
+      if (attempt.leaf_limit_question_ready && !attempt.worker_decision) {
         await observeLeafLimitQuestion(workspace, current, pane);
       }
       return;
@@ -18979,6 +19186,73 @@ export function createScheduler(deps) {
               }
             : {}),
           expected: row
+        });
+      }
+      return;
+    }
+    if (
+      row.phase === 'waiting' &&
+      row.wait &&
+      current.worker_decision &&
+      !['pr', 'deployment', 'prerequisite'].includes(row.wait)
+    ) {
+      const pin = current.worker_decision;
+      if (
+        default_work_recovery_policy.pendingWorkerConflict(
+          current,
+          deps.homeDir
+        )
+      ) {
+        const decision = default_work_recovery_policy.decideWorkerStop(
+          current,
+          row.wait,
+          deps.homeDir
+        );
+        if (
+          decision.action === 'ask' &&
+          deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: {
+              worker_decision: {
+                ...pin,
+                outcome: decision,
+                owner: current.claim_actor
+              }
+            }
+          }).ok
+        ) {
+          if (
+            default_work_recovery_policy.claimDecisionNotice(
+              pin,
+              decision,
+              deps.homeDir
+            )
+          ) {
+            notifyLifecycle('conversationConfirm', {
+              bead_id,
+              repo: current.repo,
+              session: 'already_running',
+              stop: 'awaiting_user=' + decision.cause,
+              worker_decision: decision
+            });
+          }
+          await liveSession.observe(attempt_id, {
+            enter: 'parked',
+            expected: row
+          });
+        }
+        return;
+      }
+      if (
+        current.repo &&
+        default_work_recovery_policy.pendingWorkerRecovery(
+          current,
+          deps.homeDir
+        )
+      ) {
+        await liveSession.observe(attempt_id, {
+          expected: row,
+          handoff: 'recovery:' + current.worker_decision.at
         });
       }
       return;
@@ -19209,6 +19483,68 @@ export function createScheduler(deps) {
     const new_park =
       evidence?.kind === 'parked' && evidence.identity !== row.parked_reason;
     if (new_park || sessionLaneHoldsWindow(terminal)) {
+      if (current.worker_decision) {
+        const pin = current.worker_decision;
+        const reason = new_park
+          ? 'parked'
+          : terminal?.reason || terminal?.kind || 'unknown';
+        if (
+          terminal?.kind === 'recovery_wait' &&
+          reason === 'provider' &&
+          automaticImplementationHub(current)
+        ) {
+          await observeAutomaticResult(workspace, current, pane);
+          return;
+        }
+        const recorded = pin.turn === row.turn && pin.outcome;
+        const decision =
+          recorded ||
+          default_work_recovery_policy.decideWorkerStop(
+            current,
+            reason,
+            deps.homeDir
+          );
+        if (
+          !recorded &&
+          !deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: {
+              worker_decision: {
+                ...pin,
+                turn: row.turn,
+                outcome: decision,
+                owner: current.claim_actor,
+                at: now(),
+                next_check_ms: null
+              }
+            }
+          }).ok
+        ) {
+          return;
+        }
+        if (decision.action !== 'ask') {
+          await liveSession.observe(attempt_id, {
+            wait: reason,
+            expected: row
+          });
+          return;
+        }
+        if (
+          default_work_recovery_policy.claimDecisionNotice(
+            pin,
+            decision,
+            deps.homeDir
+          )
+        ) {
+          notifyLifecycle('conversationConfirm', {
+            bead_id,
+            repo: current.repo,
+            session: 'already_running',
+            stop: 'awaiting_user=' + decision.cause,
+            worker_decision: decision
+          });
+        }
+      }
       await liveSession.observe(attempt_id, {
         enter: new_park ? 'parked' : terminal?.kind || 'parked',
         parked_reason: new_park ? evidence.identity : undefined,
@@ -20977,6 +21313,7 @@ export function createScheduler(deps) {
    */
   async function observeLeafLimitQuestion(workspace, attempt, row) {
     if (
+      !!attempt.worker_decision ||
       !attempt.leaf_limit_question_ready ||
       !default_work_recovery_policy.leafLimitQuestionPolicy() ||
       !(attempt.runner === 'claude' || attempt.runner === 'codex')
@@ -23349,6 +23686,26 @@ export function createScheduler(deps) {
       tool_queue.attempts
     ).values()) {
       const detail = attempt.cause_detail;
+      if (
+        attempt.worker_decision &&
+        ['waiting', 'parked'].includes(attempt.status) &&
+        !discardActive(tool_queue, attempt) &&
+        !deps.store.humanWaitBlocked?.(workspace, attempt.bead_id) &&
+        default_work_recovery_policy.pendingWorkerConflict(
+          attempt,
+          deps.homeDir
+        )
+      ) {
+        fireDirectionInquiry(
+          workspace,
+          attempt.attempt_id,
+          attempt.bead_id,
+          attempt.repo,
+          detail?.awaiting_user || null,
+          detail?.recovery
+        );
+        continue;
+      }
       if (!detail?.tool_failure || attempt.status !== 'waiting') {
         continue;
       }
@@ -28808,6 +29165,17 @@ export function createScheduler(deps) {
       return false;
     }
     notifyChanged(workspace);
+    if (row.attempt.worker_decision) {
+      appendTimeline({
+        bead_id,
+        attempt_id: row.attempt.attempt_id,
+        kind: 'session_ended',
+        seq: 'deploy:' + row.operation_id,
+        summary: '배포 대기 · 작업 결과와 복구 조건 확인',
+        at: now()
+      });
+      return true;
+    }
     const same_cause = landingSameCause(workspace, q, row.operation);
     const failure = row.operation.failure || {};
     const repo = row.attempt.repo ?? workspace;
@@ -29420,6 +29788,7 @@ export function createScheduler(deps) {
         owned &&
         !input.stream_job &&
         !input.disposition &&
+        !settings.env?.BDUI_WORKER_DECISION &&
         question_policy &&
         work_recovery_policy.workRecoveryReady() &&
         (runner_name === 'claude' || runner_name === 'codex')
@@ -29441,6 +29810,15 @@ export function createScheduler(deps) {
         guard_env: guardHook.envFor({ workspace, attempt_id }),
         account_env: account_settings.env ?? null
       });
+      const pin =
+        deps.store.snapshot(workspace).attempts[attempt_id]?.worker_decision;
+      if (pin) {
+        Object.assign(
+          env,
+          default_work_recovery_policy.workerDecisionEnv(pin, deps.homeDir),
+          { BDUI_ATTEMPT_ID: attempt_id }
+        );
+      }
       ({ system_prompt, task_prompt } = applyPreamble(
         spawnBead && typeof spawnBead.prompt === 'string'
           ? spawnBead.prompt
@@ -29448,6 +29826,7 @@ export function createScheduler(deps) {
         {
           runtime: runner_name,
           session_lane: true,
+          worker_decision: !!pin,
           fast_track: true,
           pr_submit: input.quickfix_lane !== true,
           quickfix_lane: input.quickfix_lane === true,
@@ -29650,6 +30029,9 @@ export function createScheduler(deps) {
                 slot: attempt_id,
                 position: 'implementation',
                 decision_ref: attempt_id,
+                ...(env.BDUI_WORKER_ORIGINAL_ATTEMPT
+                  ? { original_attempt_id: env.BDUI_WORKER_ORIGINAL_ATTEMPT }
+                  : {}),
                 claim_actor:
                   deps.store.snapshot(workspace).attempts[attempt_id]
                     ?.claim_actor,
@@ -30200,6 +30582,63 @@ export function createScheduler(deps) {
         return { ok: false, reason: 'owner_mismatch' };
       }
     }
+    const attempts = deps.store.snapshot(input.workspace).attempts;
+    const parent_id = source?.resumed_from || source?.retry?.origin_attempt_id;
+    const previous =
+      source?.worker_decision ??
+      (parent_id ? attempts[parent_id]?.worker_decision : null);
+    if (previous && !work_recovery_policy.workRecoveryReady()) {
+      await finalizeLaunchRefusal(input, 'worker_decision_unconfirmed', false);
+      return { ok: false, reason: 'worker_decision_unconfirmed' };
+    }
+    if (
+      source &&
+      !input.disposition &&
+      input.launch_kind !== 'review' &&
+      isImplementationSource(source) &&
+      work_recovery_policy.workRecoveryReady() &&
+      (previous ||
+        (!parent_id &&
+          !input.resume_session_id &&
+          attempts[input.attempt_id]?.claim_actor))
+    ) {
+      try {
+        const support =
+          await default_work_recovery_policy.negotiateWorkerDecision({
+            repo: input.repo,
+            runner: input.runner_name,
+            attempt_id: previous?.attempt_id || input.attempt_id,
+            lane: input.session_lane ? 'session' : 'headless',
+            home: deps.homeDir
+          });
+        if (
+          previous &&
+          (!support ||
+            !default_work_recovery_policy.validWorkerDecision(previous))
+        ) {
+          throw new Error('worker_decision_unconfirmed');
+        }
+        if (
+          support &&
+          !deps.store.updateAttempt(input.workspace, {
+            attempt_id: input.attempt_id,
+            patch: {
+              worker_decision: { ...previous, ...support },
+              leaf_limit_question_ready: false
+            }
+          }).ok
+        ) {
+          throw new Error('worker_decision_unconfirmed');
+        }
+      } catch {
+        await finalizeLaunchRefusal(
+          input,
+          'worker_decision_unconfirmed',
+          false
+        );
+        return { ok: false, reason: 'worker_decision_unconfirmed' };
+      }
+    }
     if (input.session_lane === true) {
       return launchSessionLane(input);
     }
@@ -30347,7 +30786,11 @@ export function createScheduler(deps) {
     ) {
       settings.env = {
         ...settings.env,
-        ...work_recovery_policy.workRecoveryReadinessEnv()
+        ...work_recovery_policy.workRecoveryReadinessEnv(),
+        ...default_work_recovery_policy.workerDecisionEnv(
+          deps.store.snapshot(workspace).attempts[attempt_id]?.worker_decision,
+          deps.homeDir
+        )
       };
     }
     if (!settings.disposition) {
@@ -32626,6 +33069,9 @@ export function createScheduler(deps) {
 
     const recovery_wait =
       prior?.status === 'waiting' && !!prior.cause_detail?.recovery;
+    if (prior?.worker_decision?.outcome?.action === 'ask') {
+      return { ok: false, reason: 'worker_answer_unconfirmed' };
+    }
     // The conversation return (UI-nuwy §3.4) is the ONLY caller that may
     // resume a `parked` attempt; its caller already proved the conversation
     // window of this same attempt is gone.
@@ -40843,6 +41289,8 @@ export function createScheduler(deps) {
     const record = deps.store.snapshot(workspace).attempts?.[attempt_id];
     if (
       !record ||
+      (record.worker_decision &&
+        record.worker_decision.outcome?.action !== 'resume') ||
       record.status !== 'parked' ||
       typeof record.parked_resumed_at === 'number' ||
       claimed.has(bead_id)

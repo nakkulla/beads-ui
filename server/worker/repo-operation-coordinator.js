@@ -78,6 +78,7 @@ import {
   scriptRetryApplicable,
   scriptRetryConsumptionKey
 } from './resolution-ladder.js';
+import { progressGrant } from './verification-progress.js';
 import {
   WAIT_LIMIT_MS,
   readPressure,
@@ -488,7 +489,7 @@ export function createRepoOperationCoordinator(deps) {
    * the merge that produced it, and adopting that record would bind the wait to
    * another PR's run.
    *
-   * @param {{ effective_base_sha: string, target_base: string, target_tree: string, script_object_type: string, script_mode: string, script_blob_sha: string, foreign_repo?: string|null, foreign_head_sha?: string|null, retry_of?: string|null, base_only?: boolean }} input
+   * @param {{ effective_base_sha: string, target_base: string, target_tree: string, script_object_type: string, script_mode: string, script_blob_sha: string, foreign_repo?: string|null, foreign_head_sha?: string|null, retry_of?: string|null, base_only?: boolean, worker_stage?:string }} input
    */
   function verifyOperationId(input) {
     return crypto
@@ -501,6 +502,7 @@ export function createRepoOperationCoordinator(deps) {
             ? { foreign_head_sha: input.foreign_head_sha.toLowerCase() }
             : {}),
           kind: 'verify',
+          ...(input.worker_stage ? { worker_stage: input.worker_stage } : {}),
           target_base: input.target_base,
           effective_base_sha: input.effective_base_sha,
           target_tree: input.target_tree,
@@ -1531,7 +1533,10 @@ export function createRepoOperationCoordinator(deps) {
           bead_id,
           early_diagnosis: operation_id
         });
-        if (conversation?.startup?.state === 'unconfirmed') {
+        if (
+          conversation?.startup?.state === 'unconfirmed' &&
+          !queue.completion_intents?.[bead_id]?.worker_decision
+        ) {
           await notify?.needsHuman({
             bead_id,
             failure_class: '배포 조기 진단',
@@ -1754,9 +1759,19 @@ export function createRepoOperationCoordinator(deps) {
       policy_supported: policySupported(),
       subject: current
     });
+    const owners = deps.store.snapshot(workspace);
+    const negotiated =
+      current.kind === 'verify' &&
+      current.source === 'automatic' &&
+      !current.target &&
+      current.subjects.some(
+        (subject) =>
+          !!owners.completion_intents[subject.bead_id]?.worker_decision
+      );
     if (
       !observe_only &&
       !unstarted &&
+      !negotiated &&
       !condition_wait &&
       !current.cancel_request &&
       current.state === 'running' &&
@@ -1801,10 +1816,15 @@ export function createRepoOperationCoordinator(deps) {
         : {}),
       retry_outcome:
         current.retry === null &&
-        (blocked_reason !== null || !scriptRetryApplicable(current))
+        (negotiated ||
+          blocked_reason !== null ||
+          !scriptRetryApplicable(current))
           ? 'not_applicable'
           : undefined,
-      retry_blocked_reason: blocked_reason,
+      retry_blocked_reason:
+        negotiated && !blocked_reason
+          ? 'worker_progress_required'
+          : blocked_reason,
       // An automatic condition wait is not terminal before its deadline
       // (dotfiles-rnyd9 `condition_wait_chain`), so its once-per-chain
       // announcement waits: the same durable mark a manual failure carries is
@@ -3212,6 +3232,12 @@ export function createRepoOperationCoordinator(deps) {
           : { ok: true, inert: true, opted_out: true };
     }
     const verify_identity = {
+      ...(!manual_id &&
+      !foreign &&
+      !candidate.base_only &&
+      queue.completion_intents[candidate.bead_id]?.worker_decision
+        ? { worker_stage: candidate.final_sha ? 'post_merge' : 'pre_merge' }
+        : {}),
       effective_base_sha: candidate.base_sha,
       target_base: candidate.target_base,
       target_tree: materialized.tree_sha,
@@ -3236,6 +3262,18 @@ export function createRepoOperationCoordinator(deps) {
       if (original?.state === 'failed' || original?.state === 'cancelled') {
         const tip_id = retryTipOf(operations, operation_id);
         const tip = operations[tip_id];
+        const stage = candidate.final_sha ? 'post_merge' : 'pre_merge';
+        const reserved =
+          progressGrant(queue, candidate.bead_id, tip_id, stage) &&
+          tip.target_sha === (candidate.final_sha || candidate.head_sha) &&
+          (candidate.final_sha
+            ? candidate.retry_chain === true
+            : queue.merge_queue.find(
+                (entry) => entry.bead_id === candidate.bead_id
+              )?.authority?.granted_at === candidate.retry_requested_at);
+        const progress_basis = queue.merge_queue.find(
+          (entry) => entry.bead_id === candidate.bead_id
+        )?.authority?.reverify?.related_sha256;
         if (
           (tip.state === 'failed' ||
             (tip.state === 'cancelled' &&
@@ -3257,7 +3295,9 @@ export function createRepoOperationCoordinator(deps) {
                         subject.bead_id === candidate.bead_id &&
                         subject.merged_sha === candidate.head_sha
                     )))) ||
-                failedBeforeRequest(tip, candidate.retry_requested_at))))
+                reserved ||
+                (!progress_basis &&
+                  failedBeforeRequest(tip, candidate.retry_requested_at)))))
         ) {
           retry_of = tip_id;
           operation_id = verifyOperationId({
@@ -3315,6 +3355,7 @@ export function createRepoOperationCoordinator(deps) {
       : null;
     if (
       inherited &&
+      !queue.completion_intents[candidate.bead_id]?.worker_decision &&
       inherited.kind === 'verify' &&
       inherited.source !== 'manual' &&
       inherited.state === 'succeeded' &&
@@ -3676,6 +3717,22 @@ export function createRepoOperationCoordinator(deps) {
    */
   async function spawnRecorded(workspace, operation_id, operation, input) {
     let verification_turn;
+    if (operation.kind === 'verify' && operation.retry_of) {
+      const queue = deps.store.snapshot(workspace);
+      const id = operation.subjects[0]?.bead_id;
+      const grant = queue.completion_intents[id]?.verification_progress?.find(
+        (row) => row.operation_id === operation.retry_of
+      );
+      if (
+        grant &&
+        !progressGrant(queue, id, operation.retry_of, operation.verify_stage)
+      ) {
+        await settleFailure(workspace, operation, operation_id, {
+          code: 'worker_progress_unconfirmed'
+        });
+        return { ok: false, code: 'worker_progress_unconfirmed', operation_id };
+      }
+    }
     if (operation.kind === 'verify' && operation.verify_stage === 'pre_merge') {
       try {
         verification_turn = await operationContext(operation_id, {
@@ -7771,6 +7828,24 @@ export function createRepoOperationCoordinator(deps) {
           );
         }
         if (state.state === 'gone' || state.state === 'recycled') {
+          // The verifier publishes its exit before terminating. A first
+          // read can race that publication while the process probe runs.
+          if (operation.kind === 'verify') {
+            const settled = runner.readMarker(
+              workspace,
+              operation_id,
+              operation.attempt_id
+            );
+            if (settled) {
+              await settleFromMarker(
+                workspace,
+                operation,
+                operation_id,
+                settled
+              );
+              continue;
+            }
+          }
           if (operation.retry?.consumed_key) {
             await settleConsumedRetry(workspace, {
               operation_id
@@ -8138,6 +8213,16 @@ export function createRepoOperationCoordinator(deps) {
       );
     }
     if (tracksManualDeploy(operation_id, operation)) {
+      return;
+    }
+    if (
+      operation.source === 'automatic' &&
+      operation.subjects.some(
+        (subject) =>
+          deps.store.snapshot(workspace).completion_intents[subject.bead_id]
+            ?.worker_decision
+      )
+    ) {
       return;
     }
     if (

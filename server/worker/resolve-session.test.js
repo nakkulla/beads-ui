@@ -3065,6 +3065,23 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
       );
     });
 
+    test('technical_wait refuses a comparison log as evidence of recovery for a negotiated PR', async () => {
+      const queue = reverifyQueue();
+      Object.assign(queue.completion_intents[BEAD], {
+        worker_decision: { version: 1 }
+      });
+      const { auto, resolve } = makeAuto({ queue });
+
+      const result = await auto.launchForBead({
+        workspace: REPO,
+        repo: REPO,
+        bead_id: BEAD
+      });
+
+      expect(result.reason).toBe('technical_wait');
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
     test('lists the ten newest comparisons on unrelated Beads and heads', async () => {
       const queue = reverifyQueue();
       const records = Object.fromEntries(

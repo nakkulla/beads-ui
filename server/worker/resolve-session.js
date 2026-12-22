@@ -96,6 +96,11 @@ import {
   createTmuxLauncher,
   shellQuote
 } from './tmux-launcher.js';
+import {
+  progressInstructions,
+  verificationStop
+} from './verification-progress.js';
+import { workerDecisionEnv } from './work-recovery-policy.js';
 
 const default_log = debug('worker:resolve-session');
 
@@ -778,6 +783,8 @@ function repairFailureContext(queue, row_key, failure, repo = null) {
  * a residue disposition failure names the residue's worktree, or `(없음)`
  * (UI-68r5 §3.2). Absent means the row's `.worktrees/<bead>` when it exists.
  * @property {import('./queue-store.js').ReverifyBasis} [reverify]
+ * @property {Record<string,any>} [worker_decision]
+ * @property {string} [progress_instructions]
  * @property {string[]} [reverify_logs]
  * @property {boolean} [pre_merge_wait] - The hold meets the red-base wait's
  * target conditions at open (UI-nqbx 결정 9); the `상황` carries the
@@ -869,6 +876,17 @@ export function resolveFailureContext(
     baseFailureContext(queue, bead_id, foreign),
     repo
   );
+  const stop = queue.completion_intents?.[bead_id]?.worker_decision;
+  if (stop) {
+    const verification = verificationStop(queue, bead_id);
+    return failure && verification
+      ? {
+          ...failure,
+          worker_decision: stop,
+          progress_instructions: progressInstructions(verification)
+        }
+      : failure;
+  }
   if (failure?.failure_class !== PRE_MERGE_HOLD_NOTIFY_LABEL) {
     return failure;
   }
@@ -1260,6 +1278,7 @@ export function failureSituation(failure) {
   return [
     fields,
     failure.verify_repair,
+    failure.progress_instructions,
     failure.fingerprint ? `지문: ${failure.fingerprint}` : '',
     failure.self_repair_exhausted
       ? `자가 수리: 소진 — ${failure.self_repair_exhausted}`
@@ -2293,7 +2312,14 @@ export function createResolveSession(deps) {
         runner,
         cwd: repo,
         commandArgs: args,
-        env: { ...env, ...resultRecordEnv(format) },
+        env: {
+          ...env,
+          ...resultRecordEnv(format),
+          ...workerDecisionEnv(failure.worker_decision),
+          ...(failure.worker_decision
+            ? { BDUI_ATTEMPT_ID: failure.worker_decision.attempt_id }
+            : {})
+        },
         beforeOpen: () => {
           const fresh = store.snapshot?.(workspace);
           if (
@@ -2482,9 +2508,18 @@ export function createResolveSession(deps) {
       };
       const outcome = await launchOnActiveLogin(runner, () =>
         launcher.launch({
-          ...(review_env || result_format.result_record_version === 1
+          ...(review_env ||
+          result_format.result_record_version === 1 ||
+          input.failure.worker_decision
             ? {
                 env: {
+                  ...workerDecisionEnv(input.failure.worker_decision),
+                  ...(input.failure.worker_decision
+                    ? {
+                        BDUI_ATTEMPT_ID:
+                          input.failure.worker_decision.attempt_id
+                      }
+                    : {}),
                   ...review_env,
                   ...resultRecordEnv(result_format)
                 }
@@ -2987,6 +3022,12 @@ export function createFailureConversationLauncher(deps) {
         return notLaunched('error');
       }
       const gate = rowGate(queue, input.bead_id);
+      if (
+        queue.completion_intents?.[input.bead_id]?.worker_decision &&
+        !verificationStop(queue, input.bead_id)
+      ) {
+        return notLaunched('technical_wait');
+      }
       if (
         gate &&
         (!queue.interactive_sessions?.[input.bead_id + ':resolve']

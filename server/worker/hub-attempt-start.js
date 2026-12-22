@@ -587,7 +587,10 @@ try {
     for (const name of SESSION_LANE_FORBIDDEN_ENV) {
       delete interactive_env[name];
     }
-    if (spec.env?.BDUI_SESSION_CONTROL) {
+    if (
+      spec.env?.BDUI_SESSION_CONTROL ||
+      spec.env?.BDUI_WORKER_DECISION === '1'
+    ) {
       interactive_env.BDUI_ATTEMPT_ID = attempt_id;
     }
     const child = spawn(spec.command, spec.args, {

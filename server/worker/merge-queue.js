@@ -64,6 +64,7 @@ import {
 } from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import { cleanupRetryParked } from './resolution-ladder.js';
+import { reservedProgress } from './verification-progress.js';
 
 /**
  * How many conflict-resolution rounds ONE queue item may consume (spec §2).
@@ -2960,6 +2961,20 @@ export function createMergeQueue(deps) {
    * @param {any} intent
    */
   async function processCompletionItem(root_bead_id, intent) {
+    const basis = queuedEntry(root_bead_id)?.authority?.reverify;
+    if (
+      intent.worker_decision &&
+      basis &&
+      !intent.followup_wait?.recheck &&
+      !reservedProgress(intent, basis)
+    ) {
+      await handoffCompletion(root_bead_id, intent.subject.bead_id, {
+        ok: false,
+        action: 'refused',
+        reason: 'worker_progress_unconfirmed'
+      });
+      return;
+    }
     if (
       !queuedEntry(root_bead_id)?.authority?.direct &&
       completionReviewWaitReason(intent)

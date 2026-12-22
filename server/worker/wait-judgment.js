@@ -993,7 +993,22 @@ export function judgeWaitReasons(input) {
         since: attempt.finished_at,
         next_check_at: schedule?.at
       });
-      if (isSessionStalledRecovery(recovery, recovery_blockers)) {
+      if (
+        attempt.worker_decision &&
+        !['ask', 'approval'].includes(
+          attempt.worker_decision.outcome?.action
+        ) &&
+        isSessionStalledRecovery(recovery, recovery_blockers)
+      ) {
+        result.release =
+          attempt.worker_decision.outcome?.action === 'reconcile'
+            ? '원래 실행의 결과와 권한을 확인한 뒤 이어갑니다'
+            : '원인 해소와 관련 검사 통과를 확인한 뒤 이어갑니다';
+        if (!attempt.cause_detail.summary) {
+          result.headline = '복구 대기 · ' + token;
+        }
+        sessionActions(result, attempt.attempt_id);
+      } else if (isSessionStalledRecovery(recovery, recovery_blockers)) {
         judgeStalledSession(result, queue, bead_id, attempt);
       } else {
         sessionActions(result, attempt.attempt_id);
@@ -1089,14 +1104,25 @@ export function judgeWaitReasons(input) {
     if (attempt?.status === 'parked' && !attempt.parked_resumed_at) {
       const value = line(attempt.cause_detail?.awaiting_user);
       if (value) {
+        const technical =
+          attempt.worker_decision &&
+          !['ask', 'approval'].includes(
+            attempt.worker_decision.outcome?.action
+          );
         const result = reason(
-          'awaiting_user',
+          technical ? 'recovery' : 'awaiting_user',
           bead_id,
           root_dir,
-          `사용자 결정 대기 · ${value}`,
-          '같은 세션과의 대화에서 답하고 Worker로 넘기면 Worker가 이어간다'
+          technical ? '복구 대기 · ' + value : `사용자 결정 대기 · ${value}`,
+          technical
+            ? '미결 조건과 원래 권한을 대조합니다'
+            : '같은 세션과의 대화에서 답하고 Worker로 넘기면 Worker가 이어간다'
         );
-        judgeStalledSession(result, queue, bead_id, attempt);
+        if (technical) {
+          sessionActions(result, attempt.attempt_id);
+        } else {
+          judgeStalledSession(result, queue, bead_id, attempt);
+        }
         addClocks(result, { since: attempt.finished_at });
         wait_reasons.push(result);
       }

@@ -49,7 +49,10 @@ export async function workerVerificationOwner(request, control) {
     !row.decision_ref ||
     !row.slot ||
     row.phase !== 'work' ||
-    row.attempt_id !== request.attempt_id ||
+    (row.attempt_id !== request.attempt_id &&
+      !(
+        request.worker_round && row.original_attempt_id === request.attempt_id
+      )) ||
     row.bead_id !== request.bead_id ||
     row.worktree !== request.worktree ||
     control !==
@@ -72,6 +75,7 @@ export async function workerVerificationOwner(request, control) {
     latest?.phase === 'work' &&
     latest.root_dir === row.root_dir &&
     latest.attempt_id === row.attempt_id &&
+    latest.original_attempt_id === row.original_attempt_id &&
     latest.bead_id === row.bead_id &&
     latest.worktree === row.worktree &&
     latest.session_id === row.session_id &&
@@ -372,6 +376,7 @@ function boundOffer(host, attempt_id) {
     request.scope !== 'full' ||
     request.kind !== 'test' ||
     request.stage !== 'pre-handoff' ||
+    (request.worker_round && request.worker_round !== offer.generation) ||
     record.pid !== offer.wrapper.pid
   ) {
     return null;
@@ -494,6 +499,9 @@ export async function inspectHandoffs(
       const offer = boundOffer(host, id);
       if (
         !offer ||
+        (!!offer.request.worker_round &&
+          (!attempt.worker_decision ||
+            attempt.worker_decision.version !== 1)) ||
         offer.bead_id !== attempt.bead_id ||
         offer.repo !== attempt.repo
       ) {

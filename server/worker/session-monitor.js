@@ -1035,6 +1035,7 @@ export function createSessionMonitors(deps) {
       if (
         attempt?.transport !== 'hub' ||
         attempt.exec === 'session' ||
+        !!attempt.worker_decision ||
         !attempt.leaf_limit_question_ready ||
         !hasTaggedLeafLimitQuestion(obj, attempt.bead_id)
       ) {

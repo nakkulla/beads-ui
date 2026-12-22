@@ -22,6 +22,15 @@ const TURN_FEATURES = [
 const FEATURES = {
   priority: ['priority-v1', 'run', ...TURN_FEATURES],
   run: ['run', 'reconcile', 'resume', 'yield', 'retarget'],
+  progress: [
+    'run',
+    'reconcile',
+    'resume',
+    'yield',
+    'retarget',
+    'worker-progress-v1',
+    'authorize-repair'
+  ],
   turn: TURN_FEATURES
 };
 
@@ -197,7 +206,7 @@ export function createVerificationQueue(home = os.homedir()) {
       child.stdin?.end(data ? JSON.stringify(data) : '');
     });
   }
-  /** @param {'run'|'turn'|'priority'} feature */
+  /** @param {keyof typeof FEATURES} feature */
   async function supports(feature) {
     const reply = await exchange(['capabilities']);
     if (reply === null) {
@@ -222,6 +231,9 @@ export function createVerificationQueue(home = os.homedir()) {
    */
   async function call(action, request) {
     const result = await exchange(['queue', action], request);
+    const progress = request.worker_repair?.progress_version === 1;
+    const shared = request.obligation === 'shared-execution';
+    const used = progress ? result.used_attempts : result.attempts;
     if (
       result.version !== 1 ||
       !Number.isSafeInteger(result.ticket) ||
@@ -230,9 +242,23 @@ export function createVerificationQueue(home = os.homedir()) {
       result.generation < 1 ||
       !Number.isSafeInteger(result.attempts) ||
       result.attempts < 0 ||
-      !Number.isSafeInteger(result.attempt_limit) ||
-      result.attempt_limit < 1 ||
-      result.attempts > result.attempt_limit ||
+      (progress &&
+        (!Number.isSafeInteger(result.worker_round) ||
+          (result.worker_round !== request.worker_round &&
+            !(
+              action === 'status' &&
+              request.inspect_worker === true &&
+              request.worker_round === result.worker_round + 1
+            )) ||
+          (!shared && result.worker_round !== result.generation) ||
+          !Number.isSafeInteger(used) ||
+          used < result.attempts ||
+          result.attempt_limit !==
+            (shared ? 1 : (request.attempt_limit ?? null)))) ||
+      (!(progress && result.attempt_limit === null) &&
+        (!Number.isSafeInteger(result.attempt_limit) ||
+          result.attempt_limit < 1 ||
+          used > result.attempt_limit)) ||
       !Number.isSafeInteger(result.accepted_ms) ||
       !result.state ||
       !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(result.candidate) ||

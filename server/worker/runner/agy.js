@@ -599,6 +599,7 @@ export function agySpec(catalog_entry, options = {}) {
       const { system_prompt, task_prompt } = applyPreamble(promptFor(bead), {
         runtime: 'agy',
         hub: s.hub === true,
+        worker_decision: s.env?.BDUI_WORKER_DECISION === '1',
         work_recovery_ready: Object.entries(recovery_env).some(
           ([name, value]) => s.env?.[name] === value
         ),

@@ -4,7 +4,7 @@
  * @import {VerificationQueue} from './verification-queue.js'
  * @typedef {ReturnType<typeof createLandingTurns>} LandingTurns
  * @typedef {Awaited<ReturnType<LandingTurns['acquire']>>} LandingTurn
- * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,manual_key?:string|null,active:()=>boolean,authority_key?:string,approved_head_sha?:string|null,refresh?:(recovering?:boolean)=>Promise<string>,deadline_ms?:number}} Target
+ * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,manual_key?:string|null,active:()=>boolean,authority_key?:string,approved_head_sha?:string|null,refresh?:(recovering?:boolean)=>Promise<string>,deadline_ms?:number,progress?:{operation_id:string,related_sha256:string}}} Target
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -95,8 +95,15 @@ export async function transitionPrCheck(host, action, request, previous) {
  * @param {any} token
  * @param {any} reference
  * @param {number} now
+ * @param {boolean} [completed_round]
  */
-async function recoverChecks(host, token, reference, now) {
+async function recoverChecks(
+  host,
+  token,
+  reference,
+  now,
+  completed_round = false
+) {
   const dotfiles = token.workspace === 'dotfiles';
   const stages = dotfiles
     ? ['required', 'bd-release-guard', 'bd-release-tier']
@@ -140,6 +147,54 @@ async function recoverChecks(host, token, reference, now) {
     }
     if (row.state === 'expired' || now >= (reference.deadline_ms ?? Infinity)) {
       throw new LandingIssue('landing_deadline_expired');
+    }
+    if (completed_round) {
+      // A new repo-operation round has its own physical checks. Only a
+      // confirmed, stopped predecessor can leave the current fence.
+      if (
+        row.state !== 'finished' ||
+        !row.confirmed_ms ||
+        row.attempts < 1 ||
+        row.candidate !== token.candidate ||
+        row.base_sha !== token.base_sha ||
+        !Number.isInteger(row.exit) ||
+        row.exit < 0 ||
+        row.exit >= 124
+      ) {
+        throw new LandingIssue('landing_check_unconfirmed');
+      }
+      if (!dotfiles) {
+        const key =
+          digest(request_id) +
+          (row.generation === 1 ? '' : '-' + row.generation) +
+          '-fence-' +
+          reference.fence;
+        const original = privateRecord(
+          path.join(host.directory, key + '.json')
+        )?.request;
+        if (
+          !original ||
+          original.request_id !== request_id ||
+          original.owner !== token.owner ||
+          original.turn?.fence !== reference.fence ||
+          original.candidate !== row.candidate
+        ) {
+          throw new LandingIssue('landing_check_unconfirmed');
+        }
+        const limits = (reference.limits ??= {});
+        const used = (reference.used ??= {});
+        if (original.attempt_limit !== undefined) {
+          limits[stage] = Math.min(
+            limits[stage] ?? Infinity,
+            original.attempt_limit
+          );
+        }
+        used[stage] = (used[stage] || 0) + row.attempts;
+        if (used[stage] >= (limits[stage] ?? Infinity)) {
+          throw new LandingIssue('landing_check_exhausted');
+        }
+      }
+      continue;
     }
     const linked =
       dotfiles &&
@@ -495,11 +550,61 @@ export function createLandingTurns(
     ) {
       throw new LandingIssue('landing_owner_changed');
     }
+    // Transfer only verification authority. The original landing ticket,
+    // deadline and write budget remain unchanged across failed rounds.
+    const grant = target.progress;
+    if (managed && grant && prior.authority_key !== target.authority_key) {
+      const last = journal.checks.at(-1);
+      if (
+        !prior.authority_key ||
+        !target.authority_key ||
+        request.manual_key ||
+        prior.manual_key ||
+        prior.head_sha !== head_sha ||
+        target.approved_head_sha !== head_sha ||
+        prior.base_sha !== base_sha ||
+        status.candidate !== candidate ||
+        !/^[a-f0-9]{64}$/.test(grant.related_sha256) ||
+        last?.state !== 'failed' ||
+        last.operation_id !== grant.operation_id ||
+        last.base_sha !== base_sha ||
+        last.fence !== status.fence ||
+        last.successor ||
+        journal.stop ||
+        status.state !== 'paused' ||
+        !['yielded', 'check_failed'].includes(status.reason) ||
+        status.attempts !== 0 ||
+        status.child_live !== false ||
+        !active()
+      ) {
+        throw new LandingIssue('landing_authority_changed');
+      }
+      const reference = journal.verification;
+      if (reference) {
+        await recoverChecks(host, original, reference, clock.now(), true);
+        journal.prior_limits = reference.limits;
+        journal.prior_used = reference.used;
+        journal.prior_deadline_ms = reference.deadline_ms;
+        last.reference = reference;
+        delete journal.verification;
+      } else if (status.reason === 'check_failed') {
+        throw new LandingIssue('landing_check_unconfirmed');
+      }
+      if (!active()) {
+        throw new LandingIssue('landing_authority_changed');
+      }
+      last.successor = { ...grant, authority_key: target.authority_key };
+      journal.progress = grant;
+      original.authority_key = target.authority_key;
+    }
     if (
       managed &&
       (recovery || prior.authority_key) &&
       (prior.head_sha !== head_sha ||
-        prior.authority_key !== target.authority_key)
+        original.authority_key !== target.authority_key ||
+        (journal.progress &&
+          (journal.progress.operation_id !== grant?.operation_id ||
+            journal.progress.related_sha256 !== grant?.related_sha256)))
     ) {
       throw new LandingIssue('landing_authority_changed');
     }
@@ -549,7 +654,8 @@ export function createLandingTurns(
       return Math.min(
         status.deadline_ms ?? Infinity,
         original.deadline_ms ?? Infinity,
-        journal.verification?.deadline_ms ?? Infinity
+        journal.verification?.deadline_ms ?? Infinity,
+        journal.prior_deadline_ms ?? Infinity
       );
     }
     function authorized() {
@@ -773,10 +879,23 @@ export function createLandingTurns(
           if (!priority) {
             return null;
           }
+          if (
+            journal.progress &&
+            !journal.verification &&
+            operation.retry_of !== journal.progress.operation_id
+          ) {
+            throw new LandingIssue('landing_check_unconfirmed');
+          }
           const reference = (journal.verification ??= {
             request_id: operation_id,
             attempt_id: operation.attempt_id,
-            deadline_ms: status.deadline_ms ?? null,
+            deadline_ms: Number.isFinite(deadlineMs()) ? deadlineMs() : null,
+            ...(journal.prior_limits
+              ? {
+                  limits: { ...journal.prior_limits },
+                  used: { ...journal.prior_used }
+                }
+              : {}),
             tickets: {},
             fence: token.fence
           });
@@ -977,6 +1096,14 @@ export function createLandingTurns(
         released = true;
       },
       async begin() {
+        if (
+          journal.progress &&
+          (journal.checks.at(-1)?.state !== 'succeeded' ||
+            journal.checks.at(-1)?.operation_id ===
+              journal.progress.operation_id)
+        ) {
+          throw new LandingIssue('landing_check_unconfirmed');
+        }
         if (issuing) {
           throw new Error('landing already issued');
         }

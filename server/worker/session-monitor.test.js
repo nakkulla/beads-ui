@@ -360,14 +360,21 @@ describe('worker/session-monitor (UI-o2yt §3.3)', () => {
     }
   });
 
-  test.each([true, false])(
-    'guards a tagged question according to hub readiness (%s)',
-    (ready) => {
+  test.each([
+    [true, false],
+    [false, false],
+    [true, true]
+  ])(
+    'guards a tagged question according to hub readiness (%s) and technical_wait pin (%s)',
+    (ready, negotiated) => {
       const env = setup();
       const review = { state: 'held', launch_id: 'leaf-1' };
       const attempt = seedRunningAttempt(env.store, {
         transport: 'hub',
         leaf_limit_question_ready: ready,
+        ...(negotiated
+          ? { worker_decision: /** @type {any} */ ({ version: 1 }) }
+          : {}),
         cause_detail: { agy_review: /** @type {any} */ (review) }
       });
       const question = {
@@ -394,7 +401,7 @@ describe('worker/session-monitor (UI-o2yt §3.3)', () => {
       env.monitors.stop(WS, 'att-1');
 
       const record = env.store.snapshot(WS).attempts['att-1'];
-      if (ready) {
+      if (ready && !negotiated) {
         expect(record.guard_kill).toBeNull();
         expect(record.cause_detail?.agy_review).toMatchObject(review);
         expect(env.kill_impl).not.toHaveBeenCalled();

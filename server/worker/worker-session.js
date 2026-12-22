@@ -127,7 +127,7 @@ function projection(row) {
  * A hub request is persisted before the call. On restart or lost response
  * only status with that same request id may advance the state.
  *
- * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,authorize:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,authorize:(attempt:any)=>Promise<boolean>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
  */
 export function createWorkerSession(deps) {
   const { root_dir, store, hub } = deps;
@@ -254,7 +254,15 @@ export function createWorkerSession(deps) {
       }
       save();
     }
-    if (input.enter && row.phase === 'work' && !row.paused) {
+    if (
+      input.enter &&
+      !row.paused &&
+      (row.phase === 'work' ||
+        (row.phase === 'waiting' &&
+          row.wait &&
+          attempt.worker_decision?.outcome?.action === 'ask'))
+    ) {
+      row.wait = null;
       row.enter = input.enter;
       row.parked_reason = input.parked_reason;
       row.public_reason = input.enter === 'parked' ? 'scope_change' : undefined;
@@ -643,6 +651,7 @@ export function createWorkerSession(deps) {
           !!row.event_id &&
           row.event_id === expected.event_id &&
           recent?.status === 'running' &&
+          !recent.worker_decision &&
           recent.leaf_limit_question_ready &&
           !!leaf?.ready &&
           leaf.session_id === row.session_id &&
@@ -720,6 +729,14 @@ export function createWorkerSession(deps) {
       return save();
     }
     if (row.enter) {
+      const pin = latest(id).worker_decision;
+      if (pin && pin.outcome?.action !== 'ask') {
+        row.phase = 'waiting';
+        row.wait = row.enter;
+        row.enter = null;
+        row.slot = null;
+        return save('technical_wait');
+      }
       return perform('enter', {
         text:
           '대화 사유 멈춤 · ' +
@@ -728,13 +745,29 @@ export function createWorkerSession(deps) {
           row.bead_id +
           '의 대기 사유를 확인하고 ' +
           workflowReferencePath(row.agent, 'worker-conversation-entry.md') +
-          ' 지침에 따라 같은 창에서 사용자 결정을 물으세요. 승인된 범위와 원래 결과 기록 형식을 유지하세요.'
+          (pin
+            ? ' 지침에 따라 예약된 질문 ' +
+              pin.outcome.question_id +
+              '만 묻고 사용자 답과 최신 대상·권한 검토 후 BDUI_WORKER_DECISION_FILE의 원래 입력에 answer 참조를 기록하고 인계하세요.'
+            : ' 지침에 따라 같은 창에서 사용자 결정을 물으세요. 승인된 범위와 원래 결과 기록 형식을 유지하세요.')
       });
     }
     if (row.wait) {
       row.slot = null;
     }
     if (row.pending_resume) {
+      const technical =
+        !!row.wait &&
+        !!attempt.worker_decision &&
+        !['pr', 'deployment'].includes(row.wait);
+      if (
+        technical &&
+        !(await deps.recoveryReady?.(latest(id), row.wait).catch(() => false))
+      ) {
+        row.pending_resume = null;
+        row.pending_state = null;
+        return save('technical_wait');
+      }
       if (stopping.has(id) || deps.canRun?.(latest(id)) === false) {
         return save('slot_wait');
       }
@@ -746,6 +779,10 @@ export function createWorkerSession(deps) {
       const confirmed = await deps.authorize(latest(id)).catch(() => false);
       if (
         !confirmed ||
+        (technical &&
+          !(await deps
+            .recoveryReady?.(latest(id), row.wait)
+            .catch(() => false))) ||
         stopping.has(id) ||
         deps.canRun?.(latest(id)) === false ||
         latest(id).withdrawn
@@ -753,6 +790,16 @@ export function createWorkerSession(deps) {
         row.slot = null;
         row.phase = 'waiting';
         return save('owner_mismatch');
+      }
+      if (
+        latest(id).worker_decision?.outcome?.action === 'ask' &&
+        !(await deps.consumeDecision?.(latest(id)).catch(() => false))
+      ) {
+        row.slot = null;
+        row.pending_resume = null;
+        row.pending_state = null;
+        row.phase = 'conversation';
+        return save('worker_answer_unconfirmed');
       }
       row.authorized = true;
       row.owner_verified = true;

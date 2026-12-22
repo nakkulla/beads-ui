@@ -6434,6 +6434,46 @@ describe('worker/merge-queue — GitHub connection wait (UI-aui8 §3.3–§3.6)'
     });
   }
 
+  test('worker_decision_roundtrip refuses an unbound recovered reverify at the merge boundary', async () => {
+    const real = seedCompletionRoot([]);
+    const snapshot = structuredClone(real.snapshot(WS));
+    snapshot.auto_merge = true;
+    snapshot.completion_intents['UI-root'].worker_decision = { version: 1 };
+    snapshot.merge_queue[0].authority = {
+      source: 'auto_reverify',
+      id: 'unbound',
+      granted_at: 1,
+      requested_head_sha: HEAD,
+      target_base: 'main',
+      reverify: {
+        pr_url: 'https://github.com/o/r/pull/1',
+        head_sha: HEAD,
+        operation_id: 'old',
+        script_path: 'verify',
+        script_blob_sha: HEAD,
+        comparisons: []
+      }
+    };
+    const merge = vi.fn();
+    const result = vi.fn();
+    const mq = driver(
+      { ...real, snapshot: () => snapshot },
+      { merge, onCompletionResult: result }
+    );
+
+    await mq.kick();
+
+    expect(merge).not.toHaveBeenCalled();
+    expect(result).toHaveBeenCalledExactlyOnceWith(
+      'UI-root',
+      'UI-root',
+      expect.objectContaining({
+        action: 'refused',
+        reason: 'worker_progress_unconfirmed'
+      })
+    );
+  });
+
   test('hands an auto reverify back to its hold when automatic merge is off', async () => {
     const real = seedCompletionRoot([]);
     const snapshot = structuredClone(real.snapshot(WS));

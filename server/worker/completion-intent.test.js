@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -53,7 +54,12 @@ import { createRepoOperationCoordinator } from './repo-operation-coordinator.js'
 import { repoOpsVerifyReceiptState } from './repo-ops-display.js';
 import { createFailureConversationLauncher } from './resolve-session.js';
 import { __resetWorkerRuntimeForTest, getWorkerRuntime } from './runtime.js';
-import { workRecoveryClassification } from './work-recovery-policy.js';
+import { verificationProgressFile } from './verification-progress.js';
+import { digest, savePrivate } from './verification-queue.js';
+import {
+  loadWorkRecoveryPolicy,
+  workRecoveryClassification
+} from './work-recovery-policy.js';
 
 const DRIVER_WS = '/repo';
 /** @type {string[]} */
@@ -603,7 +609,9 @@ afterEach(() => {
 /**
  * @returns {ReturnType<typeof createQueueStore>}
  */
-function seededCompletionStore() {
+function seededCompletionStore(
+  worker_decision = /** @type {Record<string,any>|undefined} */ (undefined)
+) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-completion-'));
   tmp_dirs.push(dir);
   const store = createQueueStore({
@@ -614,6 +622,7 @@ function seededCompletionStore() {
     attempt: {
       attempt_id: 'att-root',
       bead_id: 'UI-root',
+      ...(worker_decision ? { worker_decision } : {}),
       repo: DRIVER_WS,
       target_base: 'main',
       base_oid: 'b'.repeat(40),
@@ -637,6 +646,289 @@ function seededCompletionStore() {
   });
   return store;
 }
+
+test
+  .skipIf(
+    !fs.existsSync(
+      path.join(
+        os.homedir(),
+        '.codex',
+        'skills',
+        'workflow',
+        'scripts',
+        'worker-decision.py'
+      )
+    )
+  )
+  .each(['pre_merge', 'post_merge'])(
+  'worker_decision_roundtrip keeps each %s failure and its recovery on the original PR',
+  async (stage) => {
+    const policy = loadWorkRecoveryPolicy();
+    const pin = {
+      version: 1,
+      runner: 'codex',
+      lane: 'headless',
+      digest: policy.digest,
+      source_commit: policy.source_commit,
+      request_id: digest(['worker', 'att-root']),
+      attempt_id: 'att-root'
+    };
+    let store = seededCompletionStore(pin);
+    const state = tmp_dirs.at(-1) || '';
+    process.env.XDG_STATE_HOME = state;
+    const bead_id = 'UI-root';
+    const pre = stage === 'pre_merge';
+    const { head_sha, base_sha, pr_url } = intent().subject;
+    const candidate = pre ? head_sha : 'd'.repeat(40);
+    const snapshot = () => store.snapshot(DRIVER_WS);
+    const subject = { ...intent().subject, merged_sha: pre ? null : candidate };
+    const script = path.join(state, 'verify.cjs');
+    const events = path.join(state, 'events');
+    fs.writeFileSync(
+      script,
+      [
+        '#!' + process.execPath,
+        "const fs=require('node:fs')",
+        "const at=fs.existsSync('events')?fs.readFileSync('events','utf8').split('end').length:1",
+        "fs.appendFileSync('events','start ' + at + '\\n')",
+        "console.log('verification',at)",
+        "fs.appendFileSync('events','end ' + at + '\\n')",
+        'process.exit(at<4 ? 1:0)'
+      ].join('\n'),
+      { mode: 0o700 }
+    );
+    const notify = { needsHuman: vi.fn(), hold: vi.fn() };
+    const merged = vi.fn();
+    const remaining = vi.fn();
+    const current = () => snapshot().completion_intents[bead_id];
+    if (!pre) {
+      store.setCompletionSubject(DRIVER_WS, {
+        root_bead_id: bead_id,
+        phase: 'cleaning',
+        subject
+      });
+    }
+    function restore() {
+      store = createQueueStore({
+        filePathFor: () => path.join(state, 'queue.json')
+      });
+      const operations = createRepoOperationCoordinator({
+        workspace: DRIVER_WS,
+        repo: state,
+        store,
+        locks: createLockManager(),
+        gitRun: async (args) => {
+          const file = args.at(-1);
+          const stdout =
+            args[0] === 'show'
+              ? '[verify]\nscript = "repo-ops/script/verify"\ntimeout_ms = 12000'
+              : args[0] === 'ls-tree'
+                ? (file === 'repo-ops/config.toml' ? '100644' : '100755') +
+                  ' blob ' +
+                  'c'.repeat(40) +
+                  '\t' +
+                  file
+                : '';
+          return { code: 0, stdout, stderr: '' };
+        },
+        verifyCheckout: {
+          materialize: async () => ({
+            ok: true,
+            path: state,
+            tree_sha: 'f'.repeat(40)
+          }),
+          verify: async () => ({ ok: true }),
+          cleanup: async () => {}
+        },
+        transition: /** @type {never} */ ({
+          reclaim: () => {},
+          materialize: async () => ({ ok: true, path: script })
+        })
+      });
+      async function runVerify() {
+        const authority = snapshot().merge_queue.find(
+          (row) => row.bead_id === bead_id
+        )?.authority;
+        const input = {
+          repo: state,
+          origin: 'origin',
+          target_base: 'main',
+          base_sha,
+          head_sha,
+          bead_id,
+          pr_url,
+          pr_number: 1,
+          script_path: 'repo-ops/script/verify',
+          ...(pre
+            ? { retry_requested_at: authority?.granted_at }
+            : { final_sha: candidate, retry_chain: true })
+        };
+        const launched = await operations.ensureVerify(input);
+        expect(launched).toMatchObject({
+          ok: true,
+          operation_id: expect.any(String)
+        });
+        const id = String(launched.operation_id);
+        const receipt = await operations.waitForTerminal(id, {
+          head_sha,
+          poll_ms: 40,
+          timeout_ms: 12000
+        });
+        expect(receipt).toMatchObject({
+          operation_id: id,
+          state: expect.stringMatching(/^(failed|succeeded)$/)
+        });
+        expect(await operations.ensureVerify(input)).toMatchObject({
+          operation_id: id,
+          adopted: true
+        });
+        return /** @type {NonNullable<typeof receipt>} */ (receipt);
+      }
+      const driver = actionDriver(store, {
+        repo: state,
+        notify,
+        prActions: {
+          completionGate: async () => ({
+            ok: true,
+            subject,
+            base_sha,
+            verdict: { enabled: true, tier: 'ready' },
+            evidence: {}
+          }),
+          resumeCompletionCleanup: async () => postCheck()
+        },
+        kickMerge: async () => preCheck()
+      });
+      async function preCheck() {
+        const receipt = await runVerify();
+        if (receipt.ok) {
+          merged();
+          store.moveToDone(DRIVER_WS, { bead_id });
+        } else {
+          await driver.onMergeResult(bead_id, bead_id, {
+            ok: false,
+            action: 'verify_blocked',
+            reason: receipt.reason,
+            head_sha,
+            verify_operation_id: receipt.operation_id
+          });
+        }
+      }
+      async function postCheck() {
+        const receipt = await runVerify();
+        if (receipt.ok) {
+          remaining();
+          store.moveToDone(DRIVER_WS, { bead_id });
+        } else {
+          store.recordCleanupFailure(DRIVER_WS, {
+            bead_id,
+            step: 'repo_operations',
+            reason: receipt.reason,
+            verify_operation_id: receipt.operation_id,
+            log_path: receipt.log_path
+          });
+        }
+        return { ok: receipt.ok };
+      }
+      const coordinator = createCompletionIntentCoordinator({
+        workspace: DRIVER_WS,
+        store,
+        observe: driver.observe,
+        onAction: driver.onAction
+      });
+      return { coordinator, postCheck };
+    }
+    let runtime = restore();
+    if (pre) {
+      await runtime.coordinator.reconcile();
+    } else {
+      await runtime.postCheck();
+    }
+    const history = () =>
+      Object.entries(snapshot().repo_operations).filter(
+        ([, op]) => op.kind === 'verify'
+      );
+    const count = () => fs.readFileSync(events, 'utf8').split('end').length - 1;
+    for (let n = 1; n <= 3; n++) {
+      expect(count()).toBe(n);
+      expect(merged).not.toHaveBeenCalled();
+      expect(remaining).not.toHaveBeenCalled();
+      const [operation_id, op] = history()[n - 1];
+      expect(op).toMatchObject({
+        state: 'failed',
+        failure: { code: 'script_failed', evidence_confirmed: true }
+      });
+      const pending = pre
+        ? current().hold?.operation_id
+        : snapshot().cleanup_failed[bead_id]?.verify_operation_id;
+      expect(pending).toBe(operation_id);
+      runtime = restore();
+      await runtime.coordinator.reconcile();
+      expect(count()).toBe(n);
+      const item = n === 2 ? 'B' : 'A';
+      const file = verificationProgressFile(pin, operation_id);
+      /** @param {string[]} [items] */
+      function evidence(items = [item]) {
+        const command = [
+          process.execPath,
+          '-e',
+          'console.log(process.argv.slice(1).join(","))',
+          ...items
+        ];
+        const check = spawnSync(command[0], command.slice(1), { cwd: state });
+        savePrivate(file, {
+          version: 1,
+          request_id: pin.request_id,
+          attempt_id: pin.attempt_id,
+          stage,
+          operation_id,
+          candidate,
+          base_sha,
+          failure_sha256: op.log_digest,
+          causes: { [item]: item },
+          affected_items: [item],
+          related: [
+            {
+              command,
+              candidate,
+              exit: check.status,
+              items,
+              capture: 'related',
+              sha256: createHash('sha256').update(check.stdout).digest('hex')
+            }
+          ]
+        });
+        fs.writeFileSync(
+          path.join(path.dirname(file), 'related'),
+          check.stdout,
+          { mode: 0o600 }
+        );
+      }
+      evidence();
+      if (n === 3) {
+        await runtime.coordinator.reconcile();
+        expect(count()).toBe(n);
+        evidence(['A', 'B']);
+      }
+      await runtime.coordinator.reconcile();
+      if (pre && count() === n) {
+        runtime = restore();
+        await runtime.coordinator.reconcile();
+      }
+      expect(
+        store.reserveVerificationProgress(DRIVER_WS, bead_id, operation_id).ok
+      ).toBe(false);
+    }
+    expect(history().map(([, op]) => op.exit_code)).toEqual([1, 1, 1, 0]);
+    expect(new Set(history().map(([, op]) => op.log_path)).size).toBe(4);
+    expect(count()).toBe(4);
+    expect(notify.needsHuman).not.toHaveBeenCalled();
+    expect(notify.hold).not.toHaveBeenCalled();
+    expect(merged).toHaveBeenCalledTimes(pre ? 1 : 0);
+    expect(remaining).toHaveBeenCalledTimes(pre ? 0 : 1);
+  },
+  90000
+);
 
 /**
  * @param {Record<string, unknown>} [patch]

@@ -1,8 +1,8 @@
 {
   "source_repo": "dotfiles",
   "source_path": "generated/contracts/work-recovery-policy.json",
-  "source_commit": "6a5e4edc24335220888e62b3e592049daf009349",
-  "source_blob_sha": "5d1fbbc951054a9cebe840c0e16ee5231e14dff6",
-  "sha256": "70fd9d42e44c57c4e7ccbe7662c651af0a30927b3c29bd829f23e73cda02edee",
-  "bytes": 6034
+  "source_commit": "10bbd481180759fb131a33004776a4bf1213c5ce",
+  "source_blob_sha": "9c6e7bd616493ae7eda08c52eb46d5dcef809fb8",
+  "sha256": "1100204f836ace26cffe80f078094ecc799038cc65650e6e73eaeec7a32e8bc3",
+  "bytes": 17615
 }

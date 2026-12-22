@@ -27,6 +27,8 @@ import {
   stopConversationReason
 } from './direction-inquiry.js';
 import { recoverConversationOpening } from './tmux-launcher.js';
+import { digest } from './verification-queue.js';
+import { loadWorkRecoveryPolicy } from './work-recovery-policy.js';
 
 /**
  * Digest of the fenced `text` block in dotfiles
@@ -598,6 +600,58 @@ describe('direction-inquiry sentences', () => {
 });
 
 describe('direction-inquiry same-session launch', () => {
+  test('decision_once opens one conversation and sends one action request across a restart', async () => {
+    const policy = loadWorkRecoveryPolicy();
+    const request_id = digest(['worker', 'a1']);
+    const pin = {
+      version: 1,
+      attempt_id: 'a1',
+      request_id,
+      runner: 'codex',
+      lane: 'headless',
+      digest: policy.digest,
+      source_commit: policy.source_commit,
+      outcome: {
+        action: 'ask',
+        attempt_id: 'a1',
+        request_id,
+        question_id: 'a'.repeat(64)
+      }
+    };
+    const tmux = launchingHub();
+    const opts = {
+      tmux,
+      sessionRefOptions: { ...SESSION_OPTIONS, home_dir: codex_home },
+      readAttempt: async () =>
+        attempt({ status: 'parked', worker_decision: pin })
+    };
+    const first = makeInquiry(opts);
+    const restored = makeInquiry(opts);
+
+    await first.inquiry.onParkedAttempt(parkedInput());
+    await restored.inquiry.onParkedAttempt(parkedInput());
+
+    expect(tmux.names().filter((name) => name === 'open')).toHaveLength(1);
+    expect(first.conversationConfirm).toHaveBeenCalledTimes(1);
+    expect(restored.conversationConfirm).not.toHaveBeenCalled();
+  });
+
+  test.each(['no_progress', 'authority', 'credential'])(
+    'technical_wait keeps %s quiet without a reserved conflict',
+    async (reason) => {
+      const tmux = launchingHub();
+      const { inquiry, conversationConfirm } = makeInquiry({
+        tmux,
+        readAttempt: async () => attempt({ worker_decision: { version: 1 } })
+      });
+
+      await inquiry.onParkedAttempt(recoveryInput({ recovery: { reason } }));
+
+      expect(tmux.names()).not.toContain('open');
+      expect(conversationConfirm).not.toHaveBeenCalled();
+    }
+  );
+
   test('resumes the Codex attempt session without a fork', async () => {
     const tmux = launchingHub();
     const recordInteractiveSession = vi.fn();
