@@ -34,6 +34,14 @@ REVIEW_READBACK_IDLE_MS="${REPO_OPS_REVIEW_READBACK_IDLE_MS:-90000}"
 # success. After a failure, skip past anything it can have reported: one number
 # per fixed evidence row.
 REVIEW_READBACK_SEQ_SKIP=1000
+# The readback reruns only when one of these files, or the pinned research, has
+# changed since the last commit it succeeded on (UI-2fud).
+REVIEW_READBACK_PATHS='app/utils/compare-problem-criteria.js
+scripts/compare-review-evidence.js
+server/worker/compare-projection.js
+server/worker/compare-review-evidence.js
+server/worker/state-paths.js
+server/ws/compare-handlers.js'
 deploy_warning_reasons=''
 deploy_warning_impacts=''
 deploy_warning_actions=''
@@ -220,6 +228,7 @@ marker_common_dir="$(git -C "$repo_root" rev-parse --path-format=absolute --git-
     fail "cannot resolve the main repository directory"
 marker_dir="${marker_common_dir%/*}/.worktrees"
 marker_file="$marker_dir/.repo-ops-deploy.restart.json"
+review_record_file="$marker_dir/.repo-ops-deploy.review-readback.json"
 marker_started=0
 marker_started_at=0
 marker_result='failed'
@@ -600,6 +609,65 @@ except (OSError, ValueError, AttributeError):
     return 0
 }
 
+review_research_digest() {
+    python3 -I -c '
+import hashlib
+import os
+import sys
+digest = hashlib.sha256()
+try:
+    for name in ("audit-44.md", "evidence-44.json", "compare-670.json"):
+        with open(os.path.join(sys.argv[1], name), "rb") as source:
+            digest.update(hashlib.sha256(source.read()).digest())
+except OSError as error:
+    sys.exit(f"repo-ops deploy: cannot fingerprint the reviewer research: {error}")
+print(digest.hexdigest())
+' "$research_dir"
+}
+
+# Print the last commit whose readback succeeded when nothing the comparison
+# depends on has changed since. Any doubt about that record fails, which runs
+# the readback.
+unchanged_review_readback() {
+    review_digest="$(review_research_digest)" || return 1
+    review_compared_sha="$(python3 -I -c '
+import json
+import re
+import sys
+try:
+    with open(sys.argv[1], "rb") as source:
+        record = json.load(source)
+    sha = record.get("target_sha")
+    # JSON `true` equals 1 in Python, so the type is part of the check.
+    if (type(record.get("schema")) is int
+        and record["schema"] == 1
+        and record.get("research_digest") == sys.argv[2]
+        and isinstance(sha, str)
+        and re.fullmatch(r"[0-9a-f]{40}", sha)):
+        print(sha)
+except (OSError, ValueError, AttributeError):
+    pass
+' "$review_record_file" "$review_digest")" || return 1
+    [ -n "$review_compared_sha" ] || return 1
+    git -C "$repo_root" merge-base --is-ancestor \
+        "$review_compared_sha" "$REPO_OPS_TARGET_SHA" 2>/dev/null || return 1
+    # The list is newline separated and none of its paths needs quoting.
+    # shellcheck disable=SC2086
+    git -C "$repo_root" diff --quiet --no-ext-diff \
+        "$review_compared_sha" "$REPO_OPS_TARGET_SHA" -- $REVIEW_READBACK_PATHS || return 1
+    printf '%s\n' "$review_compared_sha"
+}
+
+# Losing this record only costs the next deployment one more comparison.
+record_review_readback() {
+    review_digest="$(review_research_digest)" &&
+        review_record_tmp="$review_record_file.tmp.$$" &&
+        printf '{"schema": 1, "target_sha": "%s", "research_digest": "%s"}\n' \
+            "$REPO_OPS_TARGET_SHA" "$review_digest" >"$review_record_tmp" &&
+        mv -f "$review_record_tmp" "$review_record_file" ||
+        warn review_readback "cannot record the successful comparison"
+}
+
 if [ "$shared_service" -eq 1 ] && resume_review_readback 3>&-; then
     printf '%s\n' 'repo-ops deploy: resuming historical reviewer evidence readback'
 elif [ -n "${BDUI_DEPLOY_READBACK_INSTANCE+x}" ]; then
@@ -654,7 +722,15 @@ done
 marker_instance_id="$pinned_instance_id"
 progress
 
-if [ "$shared_service" -eq 1 ]; then
+review_unchanged_since=''
+# A resumed readback was already found necessary, so it always finishes.
+if [ "$shared_service" -eq 1 ] && [ -z "$resume_probe" ]; then
+    review_unchanged_since="$(unchanged_review_readback 3>&-)" || review_unchanged_since=''
+fi
+if [ -n "$review_unchanged_since" ]; then
+    printf 'repo-ops deploy: review evidence readback skipped: no comparison change since %s\n' \
+        "$review_unchanged_since"
+elif [ "$shared_service" -eq 1 ]; then
     deploy_stage='과거 리뷰어 응답 확인'
     review_readback_pending=1
     write_marker "{\"schema\": 1, \"target_sha\": \"$REPO_OPS_TARGET_SHA\", \"target_base\": \"$REPO_OPS_TARGET_BASE\", \"started_at\": $marker_started_at, \"restart_run_id\": \"${REPO_OPS_DEPLOY_RESTART_RUN_ID:-}\", \"review_evidence_instance\": \"$marker_instance_id\"}" ||
@@ -690,6 +766,8 @@ if [ "$shared_service" -eq 1 ]; then
         record_deploy_warning "비교 탭의 과거 리뷰어 증거 대조에서 오류가 났습니다(종료 코드 $review_rc)." \
             '비교 탭의 과거 리뷰어 표시가 설치한 증거와 같은지는 확인되지 않았습니다.' \
             '배포 로그의 review evidence 줄에서 원인을 확인하세요.'
+    else
+        record_review_readback 3>&-
     fi
     review_readback_pending=0
     deploy_stage='상태 확인'

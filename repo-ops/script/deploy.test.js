@@ -294,6 +294,60 @@ function interruptedReadback(env, instance) {
   );
 }
 
+// Every file whose change must bring the comparison readback back.
+const COMPARISON_FILES = [
+  'app/utils/compare-problem-criteria.js',
+  'scripts/compare-review-evidence.js',
+  'server/worker/compare-projection.js',
+  'server/worker/compare-review-evidence.js',
+  'server/worker/state-paths.js',
+  'server/ws/compare-handlers.js'
+];
+
+/**
+ * A shared deployment whose comparison already succeeded once, with the call
+ * log cleared so a test sees only the next run.
+ */
+function comparedDeployment() {
+  const { env, repo } = sharedReviewFixture();
+  const research = researchDir(env.home);
+  fs.mkdirSync(research, { recursive: true });
+  for (const name of ['audit-44.md', 'evidence-44.json', 'compare-670.json']) {
+    fs.writeFileSync(path.join(research, name), name);
+  }
+  const first = run(env, { root: repo, cwd: repo });
+  expect(first.status, first.stderr).toBe(0);
+  expect(calls(env)).toContain('review evidence readback');
+  fs.rmSync(env.log);
+  return { env, repo };
+}
+
+/**
+ * @param {string} repo
+ * @param {string} file
+ */
+function commitTo(repo, file) {
+  fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+  fs.writeFileSync(path.join(repo, file), 'changed\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', `change ${file}`);
+  return git(repo, 'rev-parse', 'HEAD');
+}
+
+/** @param {ReturnType<typeof fixture>} env */
+function readbackRecordFile(env) {
+  return path.join(
+    env.repo,
+    '.worktrees',
+    '.repo-ops-deploy.review-readback.json'
+  );
+}
+
+/** @param {ReturnType<typeof fixture>} env */
+function readbackRecord(env) {
+  return JSON.parse(fs.readFileSync(readbackRecordFile(env), 'utf8'));
+}
+
 function reviewFixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ops-research-'));
   created_roots.push(root);
@@ -761,6 +815,121 @@ describe('historical reviewer deployment', () => {
       'node resolve',
       'install health-watch http://127.0.0.1:3000/healthz'
     ]);
+  });
+
+  test('skips the comparison readback when only unrelated files changed', () => {
+    const { env, repo } = comparedDeployment();
+    const sha = commitTo(repo, 'server/app.js');
+
+    const result = run(env, { root: repo, cwd: repo, sha });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls(env)).not.toContain('review evidence readback');
+    expect(result.stdout).toContain(
+      `repo-ops deploy: review evidence readback skipped: no comparison change since ${env.sha}`
+    );
+    expect(result.stderr).not.toContain('review_readback');
+  });
+
+  test.each(COMPARISON_FILES)('compares again after %s changed', (file) => {
+    const { env, repo } = comparedDeployment();
+    const sha = commitTo(repo, file);
+
+    const result = run(env, { root: repo, cwd: repo, sha });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls(env)).toContain('review evidence readback');
+    expect(readbackRecord(env).target_sha).toBe(sha);
+  });
+
+  test('compares again after the pinned research changed', () => {
+    const { env, repo } = comparedDeployment();
+    fs.writeFileSync(
+      path.join(researchDir(env.home), 'evidence-44.json'),
+      'changed'
+    );
+
+    const result = run(env, { root: repo, cwd: repo });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls(env)).toContain('review evidence readback');
+  });
+
+  test('keeps the last successful comparison when a later one fails', () => {
+    const { env, repo } = comparedDeployment();
+    const before = readbackRecord(env);
+    const sha = commitTo(repo, COMPARISON_FILES[0]);
+    fs.writeFileSync(path.join(env.root, 'fail-evidence-readback'), '');
+
+    const result = run(env, { root: repo, cwd: repo, sha });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls(env)).toContain('review evidence readback');
+    expect(readbackRecord(env)).toEqual(before);
+  });
+
+  test('keeps the last successful comparison when a later one times out', () => {
+    const { env, repo } = comparedDeployment();
+    const before = readbackRecord(env);
+    const sha = commitTo(repo, COMPARISON_FILES[0]);
+    fs.writeFileSync(path.join(env.root, 'stalled-audit'), '');
+
+    const result = run(env, {
+      root: repo,
+      cwd: repo,
+      sha,
+      progress: {
+        REPO_OPS_DEPLOY_PROGRESS_FD: '3',
+        REPO_OPS_DEPLOY_IDLE_MS: '600000'
+      }
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain('evidence readback timed out');
+    expect(readbackRecord(env)).toEqual(before);
+  });
+
+  test.each([
+    ['cut short', () => '{"schema": 1, "target_sha"'],
+    [
+      'of another schema type',
+      (/** @type {object} */ record) =>
+        JSON.stringify({ ...record, schema: true })
+    ]
+  ])('compares again when the success record is %s', (_name, damage) => {
+    const { env, repo } = comparedDeployment();
+    fs.writeFileSync(readbackRecordFile(env), damage(readbackRecord(env)));
+
+    const result = run(env, { root: repo, cwd: repo });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls(env)).toContain('review evidence readback');
+  });
+
+  test('compares again when the last comparison is not an ancestor', () => {
+    const { env, repo } = comparedDeployment();
+    const compared = commitTo(repo, 'server/app.js');
+    fs.writeFileSync(
+      readbackRecordFile(env),
+      JSON.stringify({ ...readbackRecord(env), target_sha: compared })
+    );
+    git(repo, 'checkout', '-q', '--detach', env.sha);
+
+    const result = run(env, { root: repo, cwd: repo });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls(env)).toContain('review evidence readback');
+  });
+
+  test('resumes an interrupted readback even when no comparison file changed', () => {
+    const { env, repo } = comparedDeployment();
+    interruptedReadback(env, STUB_INSTANCE_ID);
+
+    const resumed = run(env, { root: repo, cwd: repo });
+
+    expect(resumed.status, resumed.stderr).toBe(0);
+    expect(calls(env)).not.toContain('bdui-shared restart');
+    expect(calls(env)).toContain('review evidence readback');
   });
 
   test('restarts after a different runtime takes over an interrupted readback', () => {
