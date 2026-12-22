@@ -278,11 +278,23 @@ test.skipIf(!PRIORITY).each([
       attempt_id: 'original',
       deadline_ms
     };
-    const requestfile = path.join(home, 'input.json');
-    savePrivate(requestfile, {
-      ...check,
-      turn: { ...first.token, head: git('rev-parse', 'HEAD') }
-    });
+    // The PR adapter reads the original limit from an already bound request.
+    await host.call('submit', check);
+    savePrivate(
+      path.join(host.directory, digest(check.request_id) + '.binding'),
+      {
+        owner: check.owner,
+        stage: check.stage,
+        scope: check.scope,
+        kind: check.kind,
+        worktree: check.worktree,
+        bead_id: check.bead_id,
+        turn: first.token.request_id,
+        target: check.remote,
+        branch: check.branch,
+        obligation: null
+      }
+    );
     const runner = path.resolve(
       import.meta.dirname,
       '../../scripts/run-verification.js'
@@ -291,11 +303,17 @@ test.skipIf(!PRIORITY).each([
       process.execPath,
       [runner, 'typecheck', process.execPath, '-e', 'console.log("started")'],
       {
-        cwd: repo,
+        cwd: checkout,
         env: {
           ...env,
           ...(unstarted ? { GIT_ALLOW_PROTOCOL: 'none' } : {}),
-          VERIFICATION_QUEUE_FILE: requestfile
+          VERIFICATION_PR_CONTEXT: file,
+          VERIFICATION_REQUEST_ID: id,
+          VERIFICATION_RUN_ID: id,
+          VERIFICATION_ATTEMPT_ID: check.attempt_id,
+          VERIFICATION_BEAD_ID: target.bead_id,
+          REPO_OPS_TARGET_SHA: target.head_sha,
+          REPO_OPS_TARGET_BASE: target.branch
         },
         encoding: 'utf8',
         timeout: 15000
