@@ -10,7 +10,7 @@ import {
 } from './hub-attempt.js';
 
 /** @typedef {(operation:string, payload:any)=>Promise<any>} WorkerHub */
-/** @typedef {{enter?:string, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
+/** @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
 
 /**
  * The hub compares these identities in microseconds under the pane lock.
@@ -163,6 +163,14 @@ export function createWorkerSession(deps) {
     }
     const subject = { root_dir, attempt_id: id };
     const expected = input.expected;
+    if (
+      input.handoff?.startsWith('button:') &&
+      (row.disposition === 'hold' ||
+        row.disposition === 'awaiting_answer' ||
+        attempt.worker_decision?.outcome?.action === 'ask')
+    ) {
+      return { ok: false, reason: 'not_awaiting_answer' };
+    }
     if (
       expected &&
       !['turn', 'generation', 'window_id', 'round', 'cursor'].every(
@@ -375,6 +383,12 @@ export function createWorkerSession(deps) {
         case 'enter':
           row.enter = null;
           row.slot = null;
+          if (request.reentry) {
+            row.disposition = 'awaiting_answer';
+            row.entered_question = null;
+            row.round++;
+            row.conversation_since = request.reentry.at;
+          }
           if (row.question_id) {
             row.entered_question = row.question_id;
           }
@@ -383,6 +397,7 @@ export function createWorkerSession(deps) {
           }
           break;
         case 'resume':
+          delete row.hold;
           row.disposition = row.disposition === 'takeover' ? 'takeover' : null;
           row.work_since = Date.now();
           row.resumed_turn = row.turn;
@@ -433,6 +448,7 @@ export function createWorkerSession(deps) {
     }
     const observed = await hub('observe', subject).catch(() => null);
     const current = observed?.current;
+    const held = row.hold;
     if (
       !observed?.ok ||
       !current ||
@@ -441,6 +457,16 @@ export function createWorkerSession(deps) {
       !Number.isSafeInteger(current.generation) ||
       !Array.isArray(current.owner) ||
       !current.window_id ||
+      (held &&
+        (held.generation !== current.generation ||
+          (held.window_id &&
+            (held.window_id !== current.window_id ||
+              !isDeepStrictEqual(held.owner, current.owner) ||
+              held.session_id !== row.session_id ||
+              held.pane !== row.pane ||
+              held.terminal !== row.terminal ||
+              held.socket !== row.socket ||
+              held.worktree !== row.worktree)))) ||
       (row.owner &&
         (!isDeepStrictEqual(current.owner, row.owner) ||
           (row.generation !== current.generation &&
@@ -494,6 +520,25 @@ export function createWorkerSession(deps) {
       !question
     ) {
       row.disposition = input.disposition;
+      if (input.disposition === 'hold') {
+        row.last_question_id = null;
+        row.hold = {
+          owner: row.owner,
+          window_id: row.window_id,
+          session_id: row.session_id,
+          worktree: row.worktree,
+          terminal: row.terminal,
+          socket: row.socket,
+          pane: row.pane,
+          cursor: row.cursor,
+          turn: row.turn,
+          round: row.round,
+          generation: row.generation
+        };
+        if (quiet) {
+          row.slot = null;
+        }
+      }
       row.pending_resume = null;
       row.authorized = false;
     }
@@ -529,6 +574,7 @@ export function createWorkerSession(deps) {
       save();
     }
     if (question && row.question_id !== question) {
+      row.last_question_id = question;
       row.conversation_since = Date.now();
       if (
         row.phase !== 'conversation' ||
@@ -539,7 +585,9 @@ export function createWorkerSession(deps) {
       }
       row.authorized = false;
       row.return_to = 'conversation';
-      row.disposition = null;
+      row.disposition = ['hold', 'awaiting_answer'].includes(row.disposition)
+        ? 'awaiting_answer'
+        : null;
       row.enter = null;
       row.pending_resume = null;
       if (!row.paused) {
@@ -637,6 +685,45 @@ export function createWorkerSession(deps) {
       return consume(
         await hub(operation, { ...subject, request_id }).catch(() => null)
       );
+    }
+    if (input.reenter) {
+      // An enter is a single user action. Never leave a deferred enter for an
+      // ordinary observation to deliver after a draft, pause or new turn.
+      if (
+        question ||
+        row.disposition !== 'hold' ||
+        row.paused ||
+        row.phase !== 'conversation' ||
+        row.close_reason ||
+        row.cancelled ||
+        row.decision ||
+        row.answered ||
+        row.pending_resume ||
+        !expected ||
+        !quiet ||
+        current.state !== 'idle' ||
+        latest(id)?.withdrawn ||
+        !['turn', 'generation', 'cursor', 'round'].every(
+          (key) => !row.hold || row.hold[key] === row[key]
+        )
+      ) {
+        return save();
+      }
+      const pin = latest(id).worker_decision;
+      if (pin && pin.outcome?.action !== 'ask') {
+        return save('technical_wait');
+      }
+      return perform('enter', {
+        reentry: { at: Date.now(), round: row.round + 1 },
+        text:
+          '이전 보류는 지난 회차의 결정입니다. ' +
+          workflowReferencePath(row.agent, 'worker-conversation-entry.md') +
+          ' 지침에 따라 ' +
+          row.bead_id +
+          '의 ' +
+          (pin ? '예약된 질문 ' + pin.outcome.question_id : '미결 질문') +
+          '만 한 번 다시 묻고 새 사용자 답을 기다리세요. 기존 승인 범위와 결과 형식을 유지하세요.'
+      });
     }
     if (input.pr_followup || input.recovery) {
       const recent = latest(id);
@@ -838,5 +925,23 @@ export function createWorkerSession(deps) {
     pending.set(id, next);
     return next;
   }
-  return { observe };
+  /** @param {string} id
+   * @param {any} observed
+   */
+  function stillAwaiting(id, observed) {
+    return (
+      !stopping.has(id) &&
+      !pending.has(id) &&
+      observed?.active &&
+      !observed.paused &&
+      !observed.close_reason &&
+      !observed.cancelled &&
+      observed.phase === 'conversation' &&
+      isDeepStrictEqual(
+        observed,
+        readHubRecord(hubAttemptDirectory(root_dir, id), 'control.json', id)
+      )
+    );
+  }
+  return { observe, stillAwaiting };
 }

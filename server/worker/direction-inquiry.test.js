@@ -2184,6 +2184,50 @@ test('recovers no version 1 reservation after reopening a timed-out inquiry in l
   expect(recoverConversationOpening('/ws', `${BEAD}:inquiry`)).toBeNull();
 });
 
+test('hold-reentry reserves a manual Codex reopen even with legacy results', async () => {
+  const tmux = makeHub({
+    panes_seq: [[], [], [['bdui-inquiry', '%9', BEAD, '0']]]
+  });
+  const recordInteractiveSession = vi.fn();
+  const { inquiry } = makeInquiry({
+    tmux,
+    resultRecordEnabled: false,
+    store: { recordInteractiveSession },
+    readAttempt: async () =>
+      attempt({
+        cause_detail: { conversation: { ended_by: 'hold', launched_at: 1100 } }
+      })
+  });
+
+  const opened = await inquiry.launchForClick(recoveryInput());
+
+  expect(opened).toMatchObject({
+    session: 'launched',
+    session_id: 'codex-sid'
+  });
+  const record = recordInteractiveSession.mock.calls[0][1];
+  expect(record.conversation.reentry).toMatchObject({
+    round: 1,
+    opening_id: record.opening_id
+  });
+  expect(tmux.wrapper()).toContain('개설 표식: ' + record.opening_id);
+  expect(record.exit_requested_at).toBeNull();
+});
+
+test('hold-reentry keeps an unconfirmed reopen reserved across another click', async () => {
+  const tmux = makeHub({ open_error: 'timed_out' });
+  const { inquiry } = makeInquiry({ tmux, resultRecordEnabled: false });
+
+  await inquiry.launchForClick(recoveryInput());
+  await inquiry.launchForClick(recoveryInput());
+
+  expect(tmux.names().filter((name) => name === 'open')).toHaveLength(1);
+  expect(recoverConversationOpening('/ws', `${BEAD}:inquiry`)).toMatchObject({
+    attempt_id: 'a1',
+    conversation: { reentry: { round: 1 } }
+  });
+});
+
 test('directs tool failure diagnosis below the publisher output', async () => {
   const tmux = launchingHub();
   const { inquiry } = makeInquiry({

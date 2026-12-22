@@ -83,6 +83,29 @@ beforeEach(() => {
 });
 
 describe('worker-conversation-handoff', () => {
+  test('hold-reentry refuses an old handoff action before scheduling work', async () => {
+    getWorkerRuntime().queueStore.appendAttempt(WS, {
+      expected_revision: revision(),
+      attempt: {
+        attempt_id: 'a1',
+        bead_id: BEAD,
+        status: 'running',
+        transport: 'hub',
+        hub_phase: 'live',
+        continuity: { phase: 'conversation', slot: false, disposition: 'hold' }
+      }
+    });
+
+    const reply = await click({
+      bead_id: BEAD,
+      attempt_id: 'a1',
+      expected_revision: revision()
+    });
+
+    expect(reply.payload.resumed).toBe(false);
+    expect(handoff.fn).not.toHaveBeenCalled();
+  });
+
   test('rejects a payload without an attempt id', async () => {
     const reply = await click({ bead_id: BEAD, expected_revision: 0 });
 

@@ -16,6 +16,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
 import { kvGetJson, kvSetJson, runBd, runBdJsonProjected } from '../bd.js';
 import { getConfig } from '../config.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
@@ -56,6 +57,7 @@ import { workspaceSlug, workspaceStateDir } from './state-paths.js';
 import { createTitleCache } from './title-cache.js';
 import { createTmuxLauncher } from './tmux-launcher.js';
 import { createUsageStore } from './usage-store.js';
+import { workerHub } from './worker-delivery.js';
 
 /**
  * @typedef {Object} WorkerRuntime
@@ -260,6 +262,21 @@ export function createWorkerRuntime() {
     },
     readAttempt: (workspace, attempt_id) =>
       queueStore.snapshot(workspace).attempts?.[attempt_id] ?? null,
+    async sessionEnded(session_id) {
+      const observed = await workerHub('inspect', { session_id });
+      return (
+        observed?.ok &&
+        observed.session_id === session_id &&
+        observed.alive === 'dead'
+      );
+    },
+    currentInquiry: (workspace, bead_id) => {
+      const queue = queueStore.snapshot(workspace);
+      return {
+        attempt: latestImplementationAttempts(queue.attempts).get(bead_id),
+        window: queue.interactive_sessions[bead_id + ':inquiry']
+      };
+    },
     attemptSpent: (workspace, attempt_id) =>
       Object.values(queueStore.snapshot(workspace).attempts ?? {}).some(
         (attempt) => attempt?.resumed_from === attempt_id

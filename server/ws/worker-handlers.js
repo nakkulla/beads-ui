@@ -105,6 +105,7 @@ import {
   probeProviderNow,
   readBeadTimeline,
   recheckWorkerAttemptPr,
+  reenterWorkerConversation,
   reevaluateWorkerProviderSwitches,
   refreshWorkerExternalPrs,
   refreshWorkerWaitReasons,
@@ -5131,7 +5132,22 @@ export function decorateQueue(
   public_queue.interactive_sessions = Object.fromEntries(
     Object.entries(
       /** @type {Record<string, any>} */ (overlaid.interactive_sessions || {})
-    ).map(([key, record]) => [key, { ...record, ...sessionDiscord(record) }])
+    ).map(([key, record]) => {
+      /** @type {Record<string,any>} */
+      const view = { ...record, ...sessionDiscord(record) };
+      if (record.conversation?.reentry || record.conversation?.answer_receipt) {
+        view.conversation = { ...record.conversation };
+        delete view.conversation.answer_receipt;
+        if (record.conversation.reentry) {
+          const boundary = record.conversation.reentry;
+          view.conversation.reentry =
+            boundary.opening_id || Number.isSafeInteger(boundary.cursor)
+              ? true
+              : 'unconfirmed';
+        }
+      }
+      return [key, view];
+    })
   );
   // The canonical repository the attachment operates on (UI-s582 §3). It rides
   // the declaration rather than a key of its own because every consumer that
@@ -11492,8 +11508,59 @@ export async function handleWorkerResolveInSession(ws, req) {
     () => kvGetJsonAtRoot(key, SESSION_DEFAULTS_KV_KEY)
   );
   let live_window = null;
+  const latest_attempt = Object.values(current.attempts || {})
+    .reverse()
+    .find(
+      (record) =>
+        record.bead_id === p.bead_id && isImplementationAttempt(record)
+    );
+  const retained = latest_attempt?.continuity?.phase === 'conversation';
+  const kind = retained ? 'session_lane' : 'inquiry';
+  const original = current.interactive_sessions?.[p.bead_id + ':' + kind];
+  const reenter =
+    retained ||
+    (original &&
+      original.settled_at === null &&
+      (original.conversation?.reentry ||
+        original.conversation?.result?.kind === 'hold'));
   try {
-    if (p.precheck === true) {
+    if (reenter) {
+      if (
+        original?.attempt_id &&
+        original.attempt_id === latest_attempt?.attempt_id &&
+        matchesFocus(p, kind, original)
+      ) {
+        live_window = await reenterWorkerConversation(key, {
+          bead_id: p.bead_id,
+          attempt_id: original.attempt_id,
+          kind,
+          revision: current.revision,
+          launched_at: original.launched_at,
+          beforeFocus: (pane) => review(null, 'conversation', pane)
+        }).catch((error) => {
+          if (error instanceof SessionReviewReply) {
+            throw error;
+          }
+          return null;
+        });
+      }
+      if (!live_window) {
+        ws.send(
+          JSON.stringify(
+            makeOk(req, {
+              bead_id: p.bead_id,
+              launched: false,
+              conflict: false,
+              session: 'not_launched',
+              reason: 'window_unavailable',
+              message: '원래 창과 실행을 확인한 뒤 다시 열어 주세요.',
+              queue: decorateQueue(key, queueStore().snapshot(key))
+            })
+          )
+        );
+        return;
+      }
+    } else if (p.precheck === true) {
       for (const [kind, marker] of Object.entries(CONVERSATION_PANE_MARKERS)) {
         const record =
           current.interactive_sessions?.[`${p.bead_id}:${kind}`] ||
@@ -11554,7 +11621,10 @@ export async function handleWorkerResolveInSession(ws, req) {
           tmux_session: live_window.tmux_session ?? null,
           tmux_window: live_window.tmux_window ?? null,
           row: 'conversation',
-          queue: decorateQueue(key, current)
+          queue: decorateQueue(
+            key,
+            reenter ? queueStore().snapshot(key) : current
+          )
         })
       )
     );
@@ -11576,12 +11646,6 @@ export async function handleWorkerResolveInSession(ws, req) {
   // The click's own precondition, re-read server-side: the button is only drawn
   // on a failure row, but a row can settle between render and click and a
   // session that cannot state what it is for is worse than a refusal.
-  const latest_attempt = Object.values(current.attempts || {})
-    .reverse()
-    .find(
-      (record) =>
-        record.bead_id === p.bead_id && isImplementationAttempt(record)
-    );
   const recovery =
     latest_attempt?.status === 'waiting'
       ? latest_attempt.cause_detail?.recovery
@@ -12631,10 +12695,20 @@ export async function handleWorkerConversationHandoff(ws, req) {
   /** @type {{ ok: boolean, reason: string|null, pending?: boolean }} */
   let result = { ok: false, reason: 'no_attachment' };
   try {
-    result = await conversationHandoffWorker(key, {
-      bead_id: p.bead_id,
-      attempt_id
-    });
+    const attempt = attempt_id && current.attempts?.[attempt_id];
+    const inquiry = current.interactive_sessions?.[p.bead_id + ':inquiry'];
+    result =
+      (attempt?.continuity?.phase === 'conversation' &&
+        (attempt.continuity.question ||
+          ['hold', 'awaiting_answer'].includes(
+            attempt.continuity.disposition
+          ))) ||
+      (inquiry?.conversation?.reentry && inquiry.settled_at === null)
+        ? { ok: false, reason: 'not_awaiting_answer' }
+        : await conversationHandoffWorker(key, {
+            bead_id: p.bead_id,
+            attempt_id
+          });
   } catch (err) {
     log('conversation handoff failed for %s/%s: %o', key, p.bead_id, err);
     result = { ok: false, reason: 'error' };

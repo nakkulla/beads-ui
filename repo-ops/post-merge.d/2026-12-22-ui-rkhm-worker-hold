@@ -1,0 +1,14 @@
+#!/usr/bin/env node
+/*
+# 일회성(UI-rkhm): 제거 조건 — 전환과 격리 확인의 성공 기록을 확인한 뒤
+*/
+import { rollout } from '../../server/worker/worker-hold-rollout.js';
+
+try {
+  if (!(await rollout())) {
+    process.exitCode = 1;
+  }
+} catch {
+  console.error('UI-rkhm 확인 중단');
+  process.exitCode = 1;
+}

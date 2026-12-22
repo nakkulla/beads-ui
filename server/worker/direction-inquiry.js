@@ -59,6 +59,7 @@ import { SessionReviewReply } from './session-review.js';
 import { conversationStopLabel } from './session-stall.js';
 import {
   clearConversationOpening,
+  recoverConversationOpening,
   reserveConversationOpening
 } from './tmux-launcher.js';
 // The tmux launch primitives are shared with the failure conversation
@@ -363,6 +364,8 @@ export { shellQuote };
  * @property {string} [heartbeatPath]
  * @property {{ home_dir?: string, hostname?: string, fs?: any, now?: () => number }} [sessionRefOptions]
  * @property {(workspace: string, attempt_id: string) => any|Promise<any>} [readAttempt] - Injected queue-store lookup; omission reads as unavailable rather than importing the runtime back through a cycle.
+ * @property {(workspace:string,bead_id:string)=>{attempt:any,window:any}} [currentInquiry]
+ * @property {(session_id:string)=>Promise<boolean>} [sessionEnded]
  * @property {(workspace: string, bead_id: string) => boolean} [handoffPending] - Injected queue-store judgment (`holdsHandoffReservation`): whether this Bead's inquiry record still holds an unsettled handoff reservation. Omission reads as none pending; the store's own write guard still refuses the overwrite.
  * @property {(workspace: string, attempt_id: string) => boolean} [attemptSpent] - Injected queue-store judgment: whether a child attempt already carries this one as `resumed_from`. A paused conversation (UI-6kj0 §3.3) opens only on an unspent pause; omission reads as unspent.
  * @property {(pid: number) => { ok: true, identity: { pid: number, process_started_at: number } }|{ ok: false, reason: string }} [observeProcess]
@@ -676,6 +679,31 @@ export function createDirectionInquiry(deps) {
         ? parkSentence(issue?.notes, awaiting_user)
         : recoverySentence(attempt?.cause_detail?.summary);
     const facts = { stop, sentence };
+    const previous = attempt?.cause_detail?.conversation;
+    const held =
+      previous?.ended_by === 'hold' &&
+      !attempt.cause_detail?.tool_failure &&
+      (!attempt.worker_decision ||
+        attempt.worker_decision.outcome?.action === 'ask');
+    const reentry =
+      !paused &&
+      !attempt?.cause_detail?.tool_failure &&
+      (held ||
+        (!automatic &&
+          (recovery?.reason === 'authority' ||
+            awaiting_user ||
+            attempt?.worker_decision?.outcome?.action === 'ask')));
+    if (
+      (automatic && held) ||
+      (reentry && recoverConversationOpening(workspace, bead_id + ':inquiry'))
+    ) {
+      return {
+        outcome: refusal('inquiry_in_flight', facts),
+        title: null,
+        repo,
+        stop
+      };
+    }
     if (!issue || typeof issue !== 'object') {
       return {
         outcome: refusal('bd_unavailable', facts),
@@ -724,6 +752,19 @@ export function createDirectionInquiry(deps) {
       return { outcome: refusal(UNKNOWN_RUNNER, facts), title, repo, stop };
     }
     const target = { ...chosen, runner: chosen.runner };
+    if (
+      reentry &&
+      target.session_id &&
+      deps.sessionEnded &&
+      !(await deps.sessionEnded(target.session_id).catch(() => false))
+    ) {
+      return {
+        outcome: refusal('runner_liveness_unknown', facts),
+        title,
+        repo,
+        stop
+      };
+    }
     if (target.session_id !== null || attempt.cause_detail?.tool_failure) {
       const refused = runnerLivenessRefusal(attempt);
       if (refused !== null) {
@@ -792,7 +833,8 @@ export function createDirectionInquiry(deps) {
         home_dir: deps.sessionRefOptions?.home_dir
       });
       const reason = stopConversationReason(stop);
-      const opening_id = isNoProgressStop(reason) ? randomUUID() : null;
+      const opening_id =
+        isNoProgressStop(reason) || reentry ? randomUUID() : null;
       const entry = fillConversationEntry(
         {
           ...result_format,
@@ -801,6 +843,10 @@ export function createDirectionInquiry(deps) {
           situation:
             [
               sentence,
+              reentry
+                ? (held ? '이전 보류는 지난 회차의 결정입니다. ' : '') +
+                  '원래 미결 질문만 한 번 다시 묻고 새 사용자 답을 기다리세요. 지난 결정을 다시 발행하거나 작업을 시작하지 마세요.'
+                : '',
               attempt.worker_decision?.outcome?.action === 'ask'
                 ? '서버가 예약한 질문 ' +
                   attempt.worker_decision.outcome.question_id +
@@ -861,6 +907,7 @@ export function createDirectionInquiry(deps) {
       const cwd = worktree_present ? worktree : checkout;
       const conversation = {
         ...result_format,
+        ...(reentry ? { reentry: { round: 1, opening_id } } : {}),
         stop: reason ?? ABSENT,
         wait_id: null,
         processed_message_at: null,
@@ -906,15 +953,33 @@ export function createDirectionInquiry(deps) {
                 }
               }
             : {}),
-          beforeOpen: () =>
-            reserveConversationOpening(
+          beforeOpen: () => {
+            const current = deps.currentInquiry?.(workspace, bead_id);
+            if (
+              reentry &&
+              (deps.attemptSpent?.(workspace, attempt_id) ||
+                (current &&
+                  (current.attempt?.attempt_id !== attempt_id ||
+                    current.attempt.session_id !== attempt.session_id ||
+                    current.attempt.repo !== attempt.repo ||
+                    current.attempt.status !== attempt.status ||
+                    current.attempt.withdrawn ||
+                    current.attempt.control ||
+                    current.window?.settled_at === null)) ||
+                deps.handoffPending?.(workspace, bead_id) ||
+                recoverConversationOpening(workspace, bead_id + ':inquiry'))
+            ) {
+              throw new Error('inquiry_in_flight');
+            }
+            return reserveConversationOpening(
               workspace,
               {
                 ...launch_record,
                 launched_at: opened_at
               },
               result_format.result_record_version
-            ),
+            );
+          },
           marker: PANE_MARKER,
           key: bead_id,
           tmux_session: config.tmux_session,
@@ -929,7 +994,7 @@ export function createDirectionInquiry(deps) {
         let recorded = true;
         try {
           const launched_at =
-            result_format.result_record_version === 1
+            result_format.result_record_version === 1 || reentry
               ? opened_at
               : deps.now
                 ? deps.now()

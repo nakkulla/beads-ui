@@ -6542,6 +6542,16 @@ describe('same-session conversation return (UI-nuwy)', () => {
       S1: { status: 'open', model: 'opus', effort: 'high', ...options.bead },
       ...options.beads
     };
+    const evidence = vi.fn(async (/** @type {string} */ op) =>
+      op === 'declaration'
+        ? { ok: true, protocol: 'v1', participation: 'valid' }
+        : /** @type {any} */ ({
+            ok: true,
+            session_id: 'session-original',
+            request_id: null,
+            answer_source: 'unknown'
+          })
+    );
     const env = setup({
       config,
       slots: options.slots ?? 1,
@@ -6574,11 +6584,13 @@ describe('same-session conversation return (UI-nuwy)', () => {
       ...{
         interactiveLauncher: launcher,
         readLastAssistantMessage: options.transcript_reader ?? reader,
+        workerDelivery: { hub: evidence },
         toolRepairIO: options.toolRepairIO
       }
     });
     return {
       ...env,
+      evidence,
       kind,
       provider,
       config,
@@ -8168,24 +8180,369 @@ describe('same-session conversation return (UI-nuwy)', () => {
     ).toBe('takeover');
   });
 
-  test('closes the window on a hold and keeps the attempt waiting', async () => {
+  test('hold-reentry keeps the same inquiry after a hold and later observations', async () => {
     const env = conversationEnv();
     const prior = await stopForConversation(env);
     openConversation(env, prior);
     say(env, '보류 · 내일 다시 본다');
-    await env.scheduler.reconcileInteractiveSessions(WS);
-    env.panes.rows = [];
 
     await env.scheduler.reconcileInteractiveSessions(WS);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    say(env, '인계 · 이전 답 재발행', 970);
+    await env.scheduler.reconcileInteractiveSessions(WS);
 
-    const current = attemptOf(env, prior.attempt_id);
-    expect(env.launcher.sendExit).toHaveBeenCalledOnce();
+    const store = makeQueueStore();
+    store.load(WS);
+    const after = setup({
+      store,
+      config: env.config,
+      ...{
+        interactiveLauncher: env.launcher,
+        readLastAssistantMessage: () => env.message.current
+      },
+      resolveSessionFile: () => env.transcript.location
+    });
+    await after.scheduler.reconcileInteractiveSessions(WS);
+    const restored = store.snapshot(WS);
+    const current = restored.attempts[prior.attempt_id];
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+    expect(env.launcher.killWindow).not.toHaveBeenCalled();
     expect(current.status).toBe('waiting');
-    expect(current.cause_detail.conversation.ended_by).toBe('hold');
+    expect(current.cause_detail?.conversation).toMatchObject({
+      ended_by: 'hold'
+    });
     expect(env.notify.conversationTakeover).not.toHaveBeenCalled();
     expect(children(env, prior.attempt_id)).toHaveLength(0);
-    expect(record(env)).toBeUndefined();
+    expect(restored.interactive_sessions['S1:inquiry']).toMatchObject({
+      attempt_id: prior.attempt_id,
+      session_id: 'session-original',
+      state: 'live',
+      pane_id: '%5',
+      exit_requested_at: null,
+      conversation: { result: { kind: 'hold' }, handoff: null }
+    });
   });
+
+  test('hold-reentry rejects a handoff click while a reopened inquiry needs a new decision', async () => {
+    const env = conversationEnv();
+    const prior = await stopForConversation(env);
+    openConversation(env, prior, {
+      turn_state: 'question',
+      conversation: {
+        stop: '멈춤 recovery:authority',
+        reentry: { round: 2, opening_id: 'new' }
+      }
+    });
+
+    const result = await env.scheduler.conversationHandoff(WS, {
+      bead_id: prior.bead_id,
+      attempt_id: prior.attempt_id
+    });
+
+    expect(result.ok).toBe(false);
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+  });
+
+  test.each(/** @type {const} */ (['claude', 'codex']))(
+    'hold-reentry binds a %s question response to a subsequent result only',
+    async (provider) => {
+      const env = conversationEnv({
+        provider,
+        transcript_reader: readLastAssistantMessage
+      });
+      const prior = await stopForConversation(env);
+      const session_id = 'session-original';
+      const opening_id = 'f67edbf9-df11-47d7-85aa-38c3354a0b5c';
+      openConversation(env, prior, {
+        opening_id,
+        conversation: {
+          stop: '멈춤 recovery:authority',
+          reentry: { round: 1, opening_id }
+        }
+      });
+      Object.assign(env.pane, { session_id });
+      const codex = provider === 'codex';
+      const marker = '개설 표식: ' + opening_id;
+      const text = '나중에 · 같은 답';
+      /** @param {number} at */
+      const publish = (at) => ({
+        timestamp: new Date(at).toISOString(),
+        ...(codex
+          ? {
+              type: 'event_msg',
+              payload: { type: 'agent_message', message: text }
+            }
+          : {
+              type: 'assistant',
+              sessionId: session_id,
+              message: { content: text }
+            })
+      });
+      const rows = /** @type {Record<string,any>[]} */ (
+        codex
+          ? [
+              {
+                type: 'event_msg',
+                payload: { type: 'user_message', message: marker }
+              },
+              {
+                type: 'response_item',
+                payload: {
+                  type: 'function_call',
+                  name: 'request_user_input',
+                  call_id: 'q'
+                }
+              }
+            ]
+          : [
+              {
+                type: 'user',
+                sessionId: session_id,
+                message: { content: marker }
+              },
+              {
+                type: 'assistant',
+                sessionId: session_id,
+                message: {
+                  content: [
+                    { type: 'tool_use', name: 'AskUserQuestion', id: 'q' }
+                  ]
+                }
+              }
+            ]
+      );
+      const proof = {
+        ok: true,
+        session_id,
+        request_id: 'q',
+        answer_source: 'user'
+      };
+      env.evidence.mockResolvedValue(proof);
+      rows.push(
+        publish(700),
+        codex
+          ? {
+              type: 'response_item',
+              payload: {
+                type: 'function_call_output',
+                call_id: 'q',
+                output: 'yes'
+              }
+            }
+          : {
+              type: 'user',
+              message: {
+                content: [
+                  { type: 'tool_result', tool_use_id: 'q', content: 'yes' }
+                ]
+              }
+            }
+      );
+
+      writeResultTranscript(env.transcript, rows, 701);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(record(env).conversation.result).toBeNull();
+      for (const [index, change] of [
+        { answer_source: 'unknown' },
+        { session_id: 'other' },
+        { request_id: 'old' }
+      ].entries()) {
+        env.evidence.mockResolvedValue({ ...proof, ...change });
+        rows.push(publish(710 + index));
+        writeResultTranscript(env.transcript, rows, 720 + index);
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(record(env).conversation.result).toBeNull();
+      }
+      env.evidence.mockResolvedValue(proof);
+      rows.push(publish(900));
+      writeResultTranscript(env.transcript, rows, 901);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(record(env).conversation.result?.kind).toBe('hold');
+      expect(record(env).conversation.processed_message_at).toBe(900);
+      expect(env.launcher.sendExit).not.toHaveBeenCalled();
+      expect(env.launcher.killWindow).not.toHaveBeenCalled();
+    }
+  );
+
+  test('hold-reentry pins the first readable position after a missing boundary', async () => {
+    const env = conversationEnv({
+      transcript_reader: readLastAssistantMessage
+    });
+    const prior = await stopForConversation(env);
+    openConversation(env, prior, {
+      conversation: {
+        stop: '멈춤 recovery:authority',
+        reentry: { round: 2 },
+        result: { kind: 'hold', line: '나중에 · 보류', at: 601 }
+      }
+    });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    const entries = claudeResultTurn(
+      '워커가 이어감 · 이전 결정',
+      'turn-A',
+      'session-original'
+    );
+    writeResultTranscript(env.transcript, entries);
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(record(env).conversation.reentry.cursor).toBe(
+      fs.statSync(env.transcript.location.file).size
+    );
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+    writeResultTranscript(
+      env.transcript,
+      [
+        ...entries,
+        {
+          type: 'user',
+          sessionId: 'session-original',
+          message: { content: '진행' }
+        },
+        {
+          type: 'assistant',
+          sessionId: 'session-original',
+          timestamp: new Date(980).toISOString(),
+          message: { content: '워커가 이어감 · 진행' }
+        }
+      ],
+      990
+    );
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env).conversation.handoff?.message_at).toBe(980);
+    expect(env.launcher.sendExit).toHaveBeenCalledOnce();
+  });
+
+  test('hold-reentry refuses a result if the attempt pauses while checking proof', async () => {
+    const env = conversationEnv({
+      transcript_reader: readLastAssistantMessage
+    });
+    const prior = await stopForConversation(env);
+    const opening_id = 'f67edbf9-df11-47d7-85aa-38c3354a0b5c';
+    openConversation(env, prior, {
+      opening_id,
+      conversation: {
+        stop: '멈춤 recovery:authority',
+        reentry: { round: 1, opening_id }
+      }
+    });
+    writeResultTranscript(env.transcript, [
+      { type: 'user', message: { content: '개설 표식: ' + opening_id } },
+      { type: 'user', message: { content: '진행' } },
+      {
+        type: 'assistant',
+        sessionId: 'session-original',
+        timestamp: new Date(900).toISOString(),
+        message: { content: '워커가 이어감 · 진행' }
+      }
+    ]);
+    env.evidence.mockImplementationOnce(async () => {
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch: { status: 'paused' }
+      });
+      return {
+        ok: true,
+        session_id: 'session-original',
+        request_id: null,
+        answer_source: 'unknown'
+      };
+    });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env).conversation.handoff).toBeNull();
+    expect(record(env).conversation.answer_receipt).toBeUndefined();
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+  });
+
+  test.each(['hold', 'handoff'])(
+    'hold-reentry accepts a fresh Codex %s only after a local reply',
+    async (kind) => {
+      const env = conversationEnv({
+        provider: 'codex',
+        transcript_reader: readLastAssistantMessage
+      });
+      const prior = await stopForConversation(env);
+      const session = 'session-original';
+      const opening_id = 'f67edbf9-df11-47d7-85aa-38c3354a0b5c';
+      const recorded = kind === 'handoff';
+      openConversation(env, prior, {
+        opening_id,
+        conversation: {
+          stop: '멈춤 recovery:authority',
+          result_record_version: recorded ? 1 : null,
+          result_record_row: 'UI-one',
+          reentry: { round: 1, opening_id }
+        }
+      });
+      Object.assign(env.pane, { session_id: session });
+      /** @type {Record<string,any>[]} */
+      const rows = [{ type: 'session_meta', payload: { id: session } }];
+      /** @param {number} at
+       * @param {string} input
+       * @param {string} result
+       */
+      const publish = (at, input, result) => {
+        const turn = 'turn-' + at;
+        const line =
+          result === 'handoff' ? '워커가 이어감 · 이번 결정' : '나중에 · 대기';
+        const text = recorded
+          ? line +
+            '\n' +
+            resultWire({ kind: result, target: 'UI-one', session, turn })
+          : line;
+        const timestamp = new Date(at).toISOString();
+        rows.push(
+          {
+            type: 'event_msg',
+            payload: { type: 'task_started', turn_id: turn }
+          },
+          {
+            type: 'event_msg',
+            payload: { type: 'user_message', message: input }
+          },
+          {
+            type: 'event_msg',
+            timestamp,
+            payload: { type: 'agent_message', message: text }
+          },
+          {
+            type: 'response_item',
+            timestamp,
+            payload: {
+              type: 'message',
+              role: 'assistant',
+              phase: 'final_answer',
+              content: [{ type: 'output_text', text }]
+            }
+          },
+          {
+            type: 'event_msg',
+            payload: { type: 'task_complete', turn_id: turn }
+          }
+        );
+        writeResultTranscript(env.transcript, rows, at + 1);
+      };
+
+      publish(600, '지난 답', 'hold');
+      publish(700, '개설 표식: ' + opening_id, 'hold');
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      publish(800, '[worker] conversation 원 질문', kind);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(record(env).conversation.result).toBeNull();
+      expect(env.launcher.killWindow).not.toHaveBeenCalled();
+      publish(900, kind === 'hold' ? '나중에' : '진행', kind);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(record(env).conversation.result?.kind).toBe(kind);
+      expect(env.launcher.killWindow).toHaveBeenCalledTimes(
+        kind === 'handoff' ? 1 : 0
+      );
+    }
+  );
 
   test('stamps a window that vanished without a result line as pane_gone', async () => {
     const env = conversationEnv();
