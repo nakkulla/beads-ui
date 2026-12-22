@@ -62,13 +62,18 @@ export function defaultDbProbe(root_dir) {
 }
 
 /**
+ * @param {string} phase
  * @param {HealthProbe} fn
  * @returns {Promise<boolean>}
  */
-async function runProbe(fn) {
+async function runProbe(phase, fn) {
+  const finish = startPhase(phase);
   try {
-    return !!(await fn());
+    const ok = !!(await fn());
+    finish(ok ? 'ok' : 'error');
+    return ok;
   } catch {
+    finish('error');
     return false;
   }
 }
@@ -167,23 +172,33 @@ export async function checkHealth(options = {}) {
     options.records_probe || (() => defaultRecordsProbe(root_dir));
 
   const [bd_alive, db, capability, records] = await Promise.all([
-    runProbe(bd_probe),
-    runProbe(db_probe),
+    runProbe('bd', bd_probe),
+    runProbe('db', db_probe),
     runCapabilityProbe(capability_probe, root_dir),
-    runProbe(records_probe)
+    runProbe('records', records_probe)
   ]);
 
   const finishWorker = startPhase('worker');
-  const worker = options.worker_status
-    ? options.worker_status()
-    : defaultWorkerStatus(root_dir);
-  finishWorker();
+  /** @type {WorkerStatus} */
+  let worker;
+  try {
+    worker = options.worker_status
+      ? options.worker_status()
+      : defaultWorkerStatus(root_dir);
+    finishWorker();
+  } catch (error) {
+    finishWorker('error');
+    throw error;
+  }
   const bd = bd_alive && capability.ok;
   const checks = { bd, db, records, worker };
   let runtime = null;
+  const finishRuntime = startPhase('runtime');
   try {
     runtime = options.runtime_identity ? options.runtime_identity() : null;
+    finishRuntime();
   } catch {
+    finishRuntime('error');
     runtime = null;
   }
   return {
@@ -202,14 +217,17 @@ export async function checkHealth(options = {}) {
  * @param {string} root_dir
  */
 async function runCapabilityProbe(probe, root_dir) {
+  const finish = startPhase('capability');
   try {
     const result = await probe(root_dir);
     if (result && typeof result === 'object') {
+      finish(result.ok ? 'ok' : 'error');
       return result;
     }
   } catch {
     // Fall through to the explicit red result below.
   }
+  finish('error');
   return {
     ok: false,
     diagnostics: {

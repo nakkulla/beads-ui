@@ -20,6 +20,7 @@ import {
 } from './codex-credit-store.js';
 import { getConfig } from './config.js';
 import { resolveWorkspaceDatabase } from './db.js';
+import { startHealthDiagnostics } from './health-diagnostics/index.js';
 import { installHermesCodexFollow } from './hermes-codex-follow.js';
 import {
   activeSwitchSettingsOf,
@@ -136,6 +137,8 @@ for (let i = 0; i < process.argv.length; i++) {
 const config = getConfig();
 /** @type {any|null} */
 let runtime_identity = null;
+/** @type {import('./health-diagnostics/index.js').HealthDiagnostics | undefined} */
+let health_diagnostics;
 // No auth (spec §8): the server binds to the trusted tailnet interface, and the
 // WS Origin allowlist remains the browser-CSRF boundary. No token gate.
 /** @type {import('express').Express} */
@@ -143,6 +146,7 @@ let app;
 try {
   app = createApp({
     ...config,
+    health_diagnostics: () => health_diagnostics,
     recoverCodexLimit: (limit) => codex_active_return.recoverLimit(limit),
     runtime_identity: () => runtime_identity
   });
@@ -545,6 +549,21 @@ server.listen(config.port, config.host, async () => {
     return;
   }
   runtime_identity = runtime.identity;
+  if (
+    runtime_identity.source_repo === process.env.BDUI_REPO_DIR &&
+    path.basename(runtime_identity.source_repo) === '.repo-ops-deploy' &&
+    path.basename(path.dirname(runtime_identity.source_repo)) ===
+      '.worktrees' &&
+    runtime_identity.host === process.env.BDUI_HOST &&
+    runtime_identity.port === Number(process.env.BDUI_PORT || 3000)
+  ) {
+    try {
+      health_diagnostics = startHealthDiagnostics();
+      server.once('close', health_diagnostics.stop);
+    } catch {
+      log('health diagnostics unavailable');
+    }
+  }
   printServerUrl();
   // Bring up the live worker dispatch loop: build a scheduler per active
   // workspace, reconcile the `running` attempts a prior run left behind, and

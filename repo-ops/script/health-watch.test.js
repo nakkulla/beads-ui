@@ -1,4 +1,7 @@
+import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
+import { info } from 'node:console';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,6 +10,8 @@ import path from 'node:path';
 import process from 'node:process';
 import { URL, fileURLToPath } from 'node:url';
 import { afterEach, expect, test, vi } from 'vitest';
+import { createApp } from '../../server/app.js';
+import { startHealthDiagnostics } from '../../server/health-diagnostics/index.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -23,7 +28,7 @@ afterEach(async () => {
   }
 });
 
-/** @param {{ discord_body?: string }} [options] */
+/** @param {{ discord_body?: string, handle?: http.RequestListener }} [options] */
 async function fixture(options = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ops-health-watch-'));
   const state_dir = path.join(home, 'state');
@@ -42,7 +47,14 @@ ${options.discord_body ?? ''}
   let status = 200;
   let body = '{"ok":true,"runtime":{"source_sha":"older"}}';
   let stalled = false;
+  /** @type {string[][]} */
+  const headers = [];
   const server = http.createServer((request, response) => {
+    headers.push(request.headersDistinct['x-bdui-health-id'] || []);
+    if (options.handle) {
+      options.handle(request, response);
+      return;
+    }
     if (request.url !== '/healthz') {
       response.end('{"ok":true}');
       return;
@@ -67,10 +79,20 @@ ${options.discord_body ?? ''}
     removeTempDir(home);
   });
   const url = `http://127.0.0.1:${address.port}/healthz`;
+  const journal = path.join(state_dir, 'diagnostics', 'watch.jsonl');
 
   return {
     state_dir,
     marker_dir,
+    headers,
+    journal,
+    samples() {
+      return fs
+        .readFileSync(journal, 'utf8')
+        .trim()
+        .split('\n')
+        .map((row) => JSON.parse(row));
+    },
     /**
      * @param {number} code
      * @param {string} content
@@ -176,6 +198,291 @@ test('leaves the initial healthy sample quiet regardless of the source commit', 
   expect(env.alerts()).toEqual([]);
 });
 
+test('joins one failed watch request to its actual server submission without its raw id', async () => {
+  /** @type {any[]} */
+  const rows = [];
+  const monitor = startHealthDiagnostics({
+    write: async (line) => {
+      rows.push(JSON.parse(line));
+    }
+  });
+  cleanup.push(async () => monitor.stop());
+  const env = await fixture({
+    handle: (request, response) => app(request, response)
+  });
+  const app = createApp({
+    host: '127.0.0.1',
+    port: 0,
+    app_dir: env.marker_dir,
+    root_dir: env.marker_dir,
+    frontend_mode: 'live',
+    health_diagnostics: () => monitor,
+    health_probes: {
+      bd_probe: () => true,
+      db_probe: () => false,
+      bd_capability_probe: async () => ({
+        ok: true,
+        diagnostics: { secret: 'PRIVATE' }
+      })
+    }
+  });
+
+  const result = await env.run();
+  await monitor.idle();
+
+  expect(result.status, result.stderr).toBe(0);
+  const [sample] = env.samples();
+  expect(sample).toMatchObject({ category: 'http', status: 503 });
+  expect(rows.filter((row) => row.event === 'submit')).toMatchObject([
+    { link: sample.link, result: 'error' }
+  ]);
+  expect(JSON.stringify(rows)).not.toContain(env.headers[0][0]);
+  expect(JSON.stringify(rows)).not.toContain('PRIVATE');
+});
+
+test.each([
+  ['ok', 200, '{"ok":true,"secret":"PRIVATE"}', 'parse'],
+  ['http', 503, '{"ok":true,"secret":"PRIVATE"}', 'headers'],
+  ['semantic', 200, '{"ok":1,"secret":"PRIVATE"}', 'parse'],
+  ['json', 200, '{PRIVATE', 'parse'],
+  ['encoding', 200, Buffer.from([0xff]), 'parse'],
+  ['short_body', 200, '{"ok":true}', 'body'],
+  ['disconnect', 200, '', 'headers']
+])(
+  'records one hashed probe and the %s outcome without exposing the response',
+  async (category, code, body, stage) => {
+    const env = await fixture({
+      handle(_request, response) {
+        if (category === 'disconnect') {
+          response.destroy();
+          return;
+        }
+        if (category === 'short_body') {
+          response.setHeader('Content-Length', 64);
+        }
+        response.writeHead(code);
+        response.end(body);
+      }
+    });
+
+    const result = await env.run();
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(env.headers).toEqual([[expect.stringMatching(/^[0-9a-f]{32}$/)]]);
+    const token = env.headers[0][0];
+    const samples = env.samples();
+    expect(samples).toEqual([
+      expect.objectContaining({
+        link: createHash('sha256').update(token).digest('hex'),
+        stage,
+        category,
+        ok: category === 'ok',
+        clock_changed: false,
+        elapsed_ms: expect.any(Number),
+        start_ms: expect.any(Number),
+        end_ms: expect.any(Number)
+      })
+    ]);
+    expect(JSON.stringify(samples)).not.toMatch(
+      new RegExp(`${token}|PRIVATE|127\\.0|healthz|Traceback`)
+    );
+  }
+);
+
+test('times out before headers and keeps the installer verdict under the same deadline', async () => {
+  const env = await fixture({ handle() {} });
+  fs.mkdirSync(env.state_dir, { mode: 0o700 });
+  fs.writeFileSync(
+    path.join(env.state_dir, 'check-request.json'),
+    JSON.stringify({
+      version: VERSION,
+      nonce: 'PRIVATE',
+      expires_at: Date.now() + 30_000
+    })
+  );
+
+  const result = await env.run();
+
+  expect(result.status).toBe(1);
+  const [sample] = env.samples();
+  expect(sample).toMatchObject({
+    stage: 'headers',
+    category: 'timeout',
+    ok: false
+  });
+  expect(sample.elapsed_ms).toBeGreaterThanOrEqual(4800);
+  expect(sample.elapsed_ms).toBeLessThan(15_000);
+  expect(
+    JSON.parse(
+      fs.readFileSync(path.join(env.state_dir, 'check-complete.json'), 'utf8')
+    )
+  ).toMatchObject({
+    nonce: 'PRIVATE',
+    ok: false,
+    reason: 'health request timed out'
+  });
+  expect(JSON.stringify(sample)).not.toContain('PRIVATE');
+  expect(env.alerts()).toEqual([]);
+});
+
+test('keeps one request when entropy fails and marks the missing correlation', async () => {
+  const env = await fixture();
+
+  const result = await env.run([
+    '-c',
+    `
+import os, runpy, sys
+def failing(size):
+    raise OSError("PRIVATE")
+os.urandom = failing
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+`
+  ]);
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(env.headers).toEqual([[]]);
+  expect(env.samples()).toMatchObject([{ link: null, ok: true }]);
+});
+
+test('separates a clock reversal from elapsed probe time', async () => {
+  const env = await fixture();
+
+  const result = await env.run([
+    '-c',
+    `
+import runpy, sys, time
+times = iter([50_000_000_000, 20_000_000_000])
+time.time_ns = lambda: next(times, 20_000_000_000)
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+`
+  ]);
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(env.samples()[0]).toMatchObject({ clock_changed: true, ok: true });
+});
+
+test.each(['link', 'hardlink', 'directory', 'file', 'archive'])(
+  'refuses an unsafe watch journal %s while preserving the incident',
+  async (unsafe) => {
+    const env = await fixture();
+    env.respond(503, '{}');
+    const dir = path.dirname(env.journal);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const target = path.join(env.marker_dir, 'PRIVATE');
+    fs.writeFileSync(target, 'private', { mode: 0o600 });
+    if (unsafe === 'link') {
+      fs.symlinkSync(target, env.journal);
+    } else if (unsafe === 'hardlink') {
+      fs.linkSync(target, env.journal);
+    } else if (unsafe === 'directory') {
+      fs.chmodSync(dir, 0o755);
+    } else if (unsafe === 'archive') {
+      fs.symlinkSync(target, env.journal + '.1');
+      fs.writeFileSync(env.journal, Buffer.alloc(1 << 20), { mode: 0o600 });
+    } else {
+      fs.writeFileSync(env.journal, '');
+      fs.chmodSync(env.journal, 0o644);
+    }
+    const before = fs.existsSync(env.journal) && fs.statSync(env.journal).size;
+
+    const result = await env.run();
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(env.state().failures).toBe(1);
+    expect(fs.readFileSync(target, 'utf8')).toBe('private');
+    expect(fs.existsSync(env.journal) && fs.statSync(env.journal).size).toBe(
+      before
+    );
+  }
+);
+
+test('releases the watch lock before bounded diagnostic I/O and admits the next check', async () => {
+  const env = await fixture();
+  const start = Date.now();
+
+  const result = await env.run([
+    '-c',
+    `
+import fcntl, os, pathlib, runpy, sys, time
+original = os.write
+def write(fd, data):
+    if b'"elapsed_ms"' in data:
+        state = pathlib.Path(sys.argv[1])
+        with (state / 'state.lock').open('ab') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (state / 'released').touch()
+        original(fd, b'{"partial":')
+        time.sleep(20)
+    return original(fd, data)
+os.write = write
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+`
+  ]);
+  const following = await env.run();
+
+  expect(Date.now() - start).toBeLessThan(8000);
+  expect(result.status, result.stderr).toBe(0);
+  expect(following.status, following.stderr).toBe(0);
+  expect(fs.existsSync(path.join(env.state_dir, 'released'))).toBe(true);
+  expect(env.headers).toHaveLength(2);
+  expect(env.headers[0]).not.toEqual(env.headers[1]);
+  const lines = fs.readFileSync(env.journal, 'utf8').trim().split('\n');
+  expect(lines[0]).toBe('{"partial":');
+  expect(JSON.parse(lines[1])).toMatchObject({ ok: true });
+});
+
+test('retains the watch failure sequence and flanking successes across rotation for an hour', async () => {
+  const env = await fixture();
+  await env.run();
+  const size = fs.statSync(env.journal).size;
+  const start = 1_800_000_000_000;
+  const dir = path.dirname(env.journal);
+
+  const result = await env.run([
+    '-c',
+    `
+import json, os, pathlib, runpy, sys
+watch = runpy.run_path(sys.argv[1])
+state = pathlib.Path(sys.argv[2])
+file = state / 'diagnostics' / 'watch.jsonl'
+sample = json.loads(file.read_bytes())
+file.write_bytes(b'\\n' * ((1 << 20) - 2 * file.stat().st_size))
+for i in range(245):
+    moment = ${start} + 15000 * i
+    failed = 1 <= i <= 3
+    sample.update(start_ms=moment, end_ms=moment + 10, elapsed_ms=10,
+                  ok=not failed, category="http" if failed else "ok", status=503 if failed else 200)
+    watch["append_diagnostic"](state, sample)
+`
+  ]);
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(size).toBeLessThanOrEqual(4096);
+  info('health watch bytes per 15s', size);
+  expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+  const all = [env.journal + '.1', env.journal].flatMap((file) => {
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fs.statSync(file).size).toBeLessThanOrEqual(1 << 20);
+    return fs
+      .readFileSync(file, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  });
+  expect(all).toHaveLength(245);
+  expect(all.slice(0, 5).map((sample) => sample.ok)).toEqual([
+    true,
+    false,
+    false,
+    false,
+    true
+  ]);
+  expect(all.at(-1).start_ms - all[4].start_ms).toBe(3600000);
+});
+
 test('opens one outage and reports the first recovery across process starts', async () => {
   const env = await fixture();
   env.respond(503, '{"ok":true}');
@@ -219,6 +526,9 @@ test('counts a response that stalls after sending its headers as a failure', asy
   expect(result.status, result.stderr).toBe(0);
   expect(Date.now() - started).toBeLessThan(15_000);
   expect(env.state()).toMatchObject({ failures: 1, incident: null });
+  expect(env.samples()).toMatchObject([
+    { stage: 'body', category: 'timeout', ok: false }
+  ]);
 });
 
 test('counts one failure when the deadline fires as the socket timeout is cleaned up', async () => {

@@ -4,7 +4,8 @@ import { performance } from 'node:perf_hooks';
 /**
  * @typedef {{request:number, kind:string, phase:string, offset_ms:number, duration_ms:number, result:string}} Timing
  * @typedef {(event:Timing) => unknown} Observer
- * @typedef {{request:number, kind:string, received:number, observer:Observer, closed:boolean}} Trace
+ * @typedef {(request:number, phase:string, offset_ms:number) => ((event:Timing) => void)} PhaseObserver
+ * @typedef {{request:number, kind:string, received:number, observer:Observer, observePhase?:PhaseObserver, closed:boolean}} Trace
  */
 
 const KINDS = new Set([
@@ -28,7 +29,12 @@ const PHASES = new Set([
   'list-new',
   'list-join',
   'list-cache',
-  'worker'
+  'bd',
+  'db',
+  'capability',
+  'records',
+  'worker',
+  'runtime'
 ]);
 
 /** @type {AsyncLocalStorage<Trace>} */
@@ -60,14 +66,22 @@ export function receivedAt() {
  * @param {string} kind
  * @param {number} received
  * @param {() => T} run
+ * @param {PhaseObserver} [observePhase]
  * @returns {T}
  */
-export function traceRequest(kind, received, run) {
+export function traceRequest(kind, received, run, observePhase) {
   if (!observer || !KINDS.has(kind)) {
     return run();
   }
   return traces.run(
-    { request: ++sequence, kind, received, observer, closed: false },
+    {
+      request: ++sequence,
+      kind,
+      received,
+      observer,
+      observePhase,
+      closed: false
+    },
     () => {
       startPhase('receive', received)();
       return run();
@@ -86,6 +100,14 @@ export function startPhase(phase, start) {
     return noop;
   }
   const began = start ?? performance.now();
+  const offset_ms = began - trace.received;
+  /** @type {ReturnType<PhaseObserver> | undefined} */
+  let complete;
+  try {
+    complete = trace.observePhase?.(trace.request, phase, offset_ms);
+  } catch {
+    // An optional phase observer may fail before the check even starts.
+  }
   return (result = 'ok') => {
     if (trace.closed || observer !== trace.observer) {
       return;
@@ -95,11 +117,12 @@ export function startPhase(phase, start) {
       request: trace.request,
       kind: trace.kind,
       phase,
-      offset_ms: began - trace.received,
+      offset_ms,
       duration_ms: performance.now() - began,
       result: result === 'ok' || result === 'timeout' ? result : 'error'
     };
     try {
+      complete?.(event);
       Promise.resolve(trace.observer(event)).catch(noop);
     } catch {
       // A failed observer must not affect the request or release of a bd slot.
