@@ -268,6 +268,30 @@ describe('workspace snapshot coordinator', () => {
     );
   });
 
+  test('retains the actual refresh result when a cold projection finishes late', async () => {
+    const runBdJson = createRunner([
+      ...successfulGeneration([{ id: 'A' }]),
+      ...successfulGeneration([{ id: 'B' }]),
+      { code: 2, stderr: 'list failed' },
+      { code: 0, stdoutJson: { ready: [], blocked: [] } }
+    ]);
+    const coordinator = createWorkspaceSnapshotCoordinator({
+      runBdJsonProjected: runBdJson
+    });
+    const first = coordinator.requestFirst();
+    coordinator.signalMutation();
+    await first;
+    await coordinator.waitForIdle();
+
+    const updated = await coordinator.requestAfter(1);
+    await coordinator.request('poll');
+    const failed = await coordinator.requestAfter(1);
+
+    expect(updated).toMatchObject({ fresh: true, snapshot: { generation: 2 } });
+    expect(failed).toMatchObject({ fresh: false, stale: true });
+    expect(runBdJson).toHaveBeenCalledTimes(6);
+  });
+
   test('keeps workspace generations independent', async () => {
     const first_runner = createRunner(
       successfulGeneration([{ id: 'A', dependencies: [] }])

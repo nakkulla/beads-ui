@@ -119,7 +119,7 @@ export function completedResult(row, member, task) {
 /** @typedef {import('./shared-repository.js').Locations & {read?:typeof readSharedIssue, edges?:typeof readEdges, locations?: Awaited<ReturnType<typeof repositories>>}} SharedInputs */
 
 /** @param {any} issue
- * @param {SharedInputs} [options] */
+ * @param {SharedInputs & {for_snapshot?: boolean}} [options] */
 export async function readSharedGroup(issue, options = {}) {
   const ref = reference(issue);
   const locations = options.locations || (await repositories(options));
@@ -142,7 +142,7 @@ export async function readSharedGroup(issue, options = {}) {
     'shared_spec_review'
   );
   const source = await locations.repository(pin);
-  const readDocument = documentReader(source);
+  const readDocument = documentReader(source, options.for_snapshot);
   const spec_id = original.spec_id;
   const content = await readDocument(pin.sha, spec_id);
   const design = parseDesign(content);

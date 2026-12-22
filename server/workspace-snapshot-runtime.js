@@ -15,6 +15,15 @@ export function requestWorkspaceSnapshot(root_dir, cause) {
   return coordinatorFor(root_dir).request(cause);
 }
 
+/** @param {string | undefined} root_dir */
+export function initialWorkspaceSnapshot(root_dir) {
+  const coordinator = coordinatorFor(root_dir);
+  return {
+    first: coordinator.requestFirst(),
+    requestAfter: coordinator.requestAfter
+  };
+}
+
 /**
  * Read the last successful snapshot of one workspace WITHOUT asking for a new
  * one (UI-d13v §3.5).

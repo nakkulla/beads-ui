@@ -54,89 +54,90 @@ export async function handleSubscribeList(ws, req) {
     ws.send(JSON.stringify(makeError(req, code, message, details)));
   };
 
-  if (existing_entry.cachedSnapshot !== null) {
-    const s = ensureSubs(ws);
-    const { key: attached_key } = reg.attach(spec, ws);
-    s.list_subs?.set(client_id, { key: attached_key, spec });
+  const s = ensureSubs(ws);
+  s.pending_lists ||= new Map();
+  s.pending_lists.set(client_id, req);
 
+  function current() {
+    return (
+      s.pending_lists.get(client_id) === req &&
+      ws.readyState === ws.OPEN &&
+      (getConnWorkspace(ws)?.root_dir || '') === root_dir &&
+      reg.get(key) === existing_entry
+    );
+  }
+
+  /** @param {Array<Record<string, unknown>>} items */
+  function attach(items) {
+    reg.attach(spec, ws);
+    s.list_subs?.set(client_id, { key, spec });
     try {
-      emitSubscriptionSnapshot(
-        ws,
-        client_id,
-        attached_key,
-        existing_entry.cachedSnapshot
-      );
-    } catch (err) {
-      log('cache hit snapshot send failed for %s: %o', attached_key, err);
+      emitSubscriptionSnapshot(ws, client_id, key, items);
+    } catch (error) {
       s.list_subs?.delete(client_id);
-      try {
-        reg.detach(spec, ws);
-      } catch {
-        // ignore detach errors
-      }
-      replyWithError('bd_error', 'Failed to publish cached snapshot', {
-        key
-      });
+      reg.detach(spec, ws);
+      throw error;
+    }
+  }
+
+  try {
+    if (existing_entry.cachedSnapshot !== null) {
+      attach(existing_entry.cachedSnapshot);
+      ws.send(JSON.stringify(makeOk(req, { id: client_id, key })));
+      scheduleBackgroundRefresh(root_dir, spec);
       return;
     }
-
-    ws.send(JSON.stringify(makeOk(req, { id: client_id, key: attached_key })));
-    scheduleBackgroundRefresh(root_dir, spec);
-    return;
-  }
-
-  /** @type {Awaited<ReturnType<typeof fetchListForSubscription>> | null} */
-  let initial = null;
-  try {
-    initial = await fetchListForSubscription(spec, {
-      cwd: root_dir || undefined,
-      workspace_snapshot: true,
-      snapshot_cause: 'cold-subscribe'
+    // Only the first subscriber seeds the cache. A second cold read must
+    // never overwrite a newer projection or attach before its own snapshot.
+    const failure = await reg.withKeyLock(key, async () => {
+      if (!current()) {
+        return;
+      }
+      if (existing_entry.cachedSnapshot !== null) {
+        attach(existing_entry.cachedSnapshot);
+        return;
+      }
+      const initial = await fetchListForSubscription(spec, {
+        cwd: root_dir || undefined,
+        workspace_snapshot: true,
+        snapshot_cause: 'cold-subscribe'
+      });
+      if (!current()) {
+        return;
+      }
+      if (!initial.ok) {
+        return initial.error;
+      }
+      const items = applyClosedIssuesFilter(spec, initial.items);
+      reg.applyItems(key, items);
+      setCachedSnapshot(root_dir, key, items);
+      attach(items);
+      if (initial.followUp) {
+        scheduleBackgroundRefresh(root_dir, spec, initial.followUp);
+      }
     });
+    if (failure) {
+      replyWithError(failure.code, failure.message, {
+        ...failure.details,
+        key
+      });
+    } else if (ws.readyState === ws.OPEN) {
+      ws.send(JSON.stringify(makeOk(req, { id: client_id, key })));
+    }
   } catch (err) {
     log('subscribe-list snapshot error for %s: %o', key, err);
-    const message =
-      (err && /** @type {any} */ (err).message) || 'Failed to load list';
-    replyWithError('bd_error', String(message), { key });
-    return;
-  }
-
-  if (!initial.ok) {
-    log(
-      'initial snapshot failed for %s: %s %o',
-      key,
-      initial.error.message,
-      initial.error
-    );
-    const details = { ...(initial.error.details || {}), key };
-    replyWithError(initial.error.code, initial.error.message, details);
-    return;
-  }
-
-  const s = ensureSubs(ws);
-  const { key: attached_key } = reg.attach(spec, ws);
-  s.list_subs?.set(client_id, { key: attached_key, spec });
-
-  try {
-    await reg.withKeyLock(attached_key, async () => {
-      const items = applyClosedIssuesFilter(spec, initial ? initial.items : []);
-      void reg.applyItems(attached_key, items);
-      setCachedSnapshot(root_dir, attached_key, items);
-      emitSubscriptionSnapshot(ws, client_id, attached_key, items);
-    });
-  } catch (err) {
-    log('subscribe-list snapshot error for %s: %o', attached_key, err);
-    s.list_subs?.delete(client_id);
-    try {
-      reg.detach(spec, ws);
-    } catch {
-      // ignore detach errors
+    if (ws.readyState === ws.OPEN) {
+      replyWithError(
+        'bd_error',
+        err instanceof Error ? err.message : 'Failed to load list',
+        { key }
+      );
     }
-    replyWithError('bd_error', 'Failed to publish snapshot', { key });
-    return;
+  } finally {
+    if (s.pending_lists.get(client_id) === req) {
+      s.pending_lists.delete(client_id);
+    }
   }
-
-  ws.send(JSON.stringify(makeOk(req, { id: client_id, key: attached_key })));
 }
 
 /**
@@ -158,7 +159,7 @@ export function handleUnsubscribeList(ws, req) {
   }
   const s = ensureSubs(ws);
   const sub = s.list_subs?.get(client_id) || null;
-  let removed = false;
+  let removed = s.pending_lists?.delete(client_id) || false;
   if (sub) {
     try {
       removed = registryFor(getConnWorkspace(ws)?.root_dir).detach(

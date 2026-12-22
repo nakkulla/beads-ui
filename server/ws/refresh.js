@@ -268,13 +268,17 @@ onForeignBlockerResolved((requesters) => {
  *
  * @param {string} root_dir
  * @param {{ type: string, params?: Record<string, string|number|boolean> }} spec
+ * @param {import('../list-adapters.js').FetchListResultSuccess['followUp']} [followUp]
  */
-export function scheduleBackgroundRefresh(root_dir, spec) {
-  void refreshAndPublish(root_dir, spec, 'background-subscribe').catch(
-    (err) => {
-      log('background refresh failed for %s: %o', keyOf(spec), err);
-    }
-  );
+export function scheduleBackgroundRefresh(root_dir, spec, followUp) {
+  void refreshAndPublish(
+    root_dir,
+    spec,
+    'background-subscribe',
+    followUp
+  ).catch((err) => {
+    log('background refresh failed for %s: %o', keyOf(spec), err);
+  });
 }
 
 /**
@@ -285,8 +289,15 @@ export function scheduleBackgroundRefresh(root_dir, spec) {
  *
  * @param {string} root_dir
  * @param {{ type: string, params?: Record<string, string|number|boolean> }} spec
+ * @param {string} [cause]
+ * @param {import('../list-adapters.js').FetchListResultSuccess['followUp']} [followUp]
  */
-export async function refreshAndPublish(root_dir, spec, cause = 'poll') {
+export async function refreshAndPublish(
+  root_dir,
+  spec,
+  cause = 'poll',
+  followUp
+) {
   const reg = registryFor(root_dir);
   const gen = reg.generation;
   const key = keyOf(spec);
@@ -294,14 +305,16 @@ export async function refreshAndPublish(root_dir, spec, cause = 'poll') {
     if (reg.generation !== gen) {
       return;
     }
-    /** @type {Awaited<ReturnType<typeof fetchListForSubscription>>} */
+    /** @type {Awaited<ReturnType<typeof fetchListForSubscription>> | null} */
     let res;
     try {
-      res = await fetchListForSubscription(spec, {
-        cwd: root_dir || undefined,
-        workspace_snapshot: true,
-        snapshot_cause: cause
-      });
+      res = followUp
+        ? await followUp()
+        : await fetchListForSubscription(spec, {
+            cwd: root_dir || undefined,
+            workspace_snapshot: true,
+            snapshot_cause: cause
+          });
     } catch (error) {
       log(
         'snapshot projection failed workspace=%s key=%s cause=%s: %o',
@@ -312,11 +325,16 @@ export async function refreshAndPublish(root_dir, spec, cause = 'poll') {
       );
       return;
     }
+    if (!res) {
+      return;
+    }
     if (!res.ok) {
       log('refresh failed for %s: %s %o', key, res.error.message, res.error);
       return;
     }
-    if (res.stale) {
+    // A cold follow-up only projects a generation newer than the first
+    // delivery, even if a subsequent read failed. Warm refreshes keep theirs.
+    if (res.stale && !followUp) {
       log('refresh retained stale snapshot for %s', key);
       return;
     }
@@ -328,7 +346,11 @@ export async function refreshAndPublish(root_dir, spec, cause = 'poll') {
     const delta = reg.applyItems(key, items);
     setCachedSnapshot(root_dir, key, items);
     const entry = reg.get(key);
-    if (!entry || entry.subscribers.size === 0) {
+    if (
+      !entry ||
+      entry.subscribers.size === 0 ||
+      (prev_size === 0 && items.length === 0)
+    ) {
       return;
     }
     /** @type {Map<string, any>} */
