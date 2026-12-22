@@ -3,16 +3,19 @@
 
 from contextlib import contextmanager
 import fcntl
-from http.client import HTTPException
+import hashlib
+from http.client import HTTPException, IncompleteRead, RemoteDisconnected
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+import threading
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
@@ -25,6 +28,9 @@ RESTART_GRACE_MS = 90_000
 OUTAGE_THRESHOLD = 3
 REQUEST_FILE = "check-request.json"
 COMPLETION_FILE = "check-complete.json"
+JOURNAL_LIMIT = 1 << 20
+SAMPLE_FIELDS = ("link", "stage", "status", "start_ms", "end_ms", "elapsed_ms",
+                 "ok", "category", "clock_changed")
 
 
 def now_ms():
@@ -79,41 +85,154 @@ def probe_timeout(_signal, _frame):
     raise TimeoutError(HEALTH_TIMEOUT)
 
 
-def health_probe(url):
+def health_probe(url, sample=None):
+    if sample is None:
+        sample = {}
+    try:
+        token = os.urandom(16).hex()
+        link = hashlib.sha256(token.encode("ascii")).hexdigest()
+    except Exception:
+        token = link = None
+    try:
+        sample.update(link=link, stage="headers", status=None, start_ms=now_ms())
+        started = time.monotonic_ns()
+    except Exception:
+        started = None
     # A socket timeout alone restarts on each read of a slowly streamed response.
     signal.signal(signal.SIGALRM, probe_timeout)
     try:
         signal.setitimer(signal.ITIMER_REAL, HEALTH_SECONDS)
         try:
-            return read_health(url)
+            healthy, reason, category = read_health(url, token, sample)
         finally:
             # The alarm can arrive while unwinding a socket timeout or disarming it.
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, signal.SIG_IGN)
     except TimeoutError:
-        return False, HEALTH_TIMEOUT
+        healthy, reason, category = False, HEALTH_TIMEOUT, "timeout"
+    if started is not None:
+        try:
+            elapsed = (time.monotonic_ns() - started) // 1_000_000
+            end = now_ms()
+            wall = end - sample["start_ms"]
+            sample.update(end_ms=end, elapsed_ms=elapsed, ok=healthy, category=category,
+                          clock_changed=wall < 0 or elapsed < 0 or abs(wall - elapsed) > 5)
+        except Exception:
+            pass
+    return healthy, reason
 
 
-def read_health(url):
+def read_health(url, token, sample):
     try:
         request = Request(url, headers={"Accept": "application/json"})
+        if token is not None:
+            request.add_header("X-BDUI-Health-Id", token)
         opener = build_opener(ProxyHandler({}), NoRedirect())
         with opener.open(request, timeout=HEALTH_SECONDS) as response:
+            sample["status"] = response.status
             if response.status != 200:
-                return False, f"HTTP {response.status}"
-            body = json.load(response)
+                return False, f"HTTP {response.status}", "http"
+            sample["stage"] = "body"
+            raw = response.read()
+            sample["stage"] = "parse"
+            body = json.loads(raw)
         if isinstance(body, dict) and body.get("ok") is True:
-            return True, "HTTP 200, ok=true"
-        return False, "health response did not report ok=true"
+            return True, "HTTP 200, ok=true", "ok"
+        return False, "health response did not report ok=true", "semantic"
     except HTTPError as error:
         error.close()
-        return False, f"HTTP {error.code}"
+        sample["status"] = error.code
+        return False, f"HTTP {error.code}", "http"
     except (TimeoutError, URLError) as error:
         if isinstance(error, TimeoutError) or isinstance(error.reason, TimeoutError):
-            return False, HEALTH_TIMEOUT
-        return False, "could not connect to health endpoint"
-    except (HTTPException, OSError, ValueError):
-        return False, "could not read health response"
+            return False, HEALTH_TIMEOUT, "timeout"
+        category = "disconnect" if isinstance(error.reason, ConnectionResetError) else "connect"
+        return False, "could not connect to health endpoint", category
+    except (HTTPException, OSError, ValueError) as error:
+        if isinstance(error, IncompleteRead):
+            category = "short_body"
+        elif isinstance(error, (RemoteDisconnected, ConnectionError)):
+            category = "disconnect"
+        elif isinstance(error, UnicodeError):
+            category = "encoding"
+        elif isinstance(error, json.JSONDecodeError):
+            category = "json"
+        else:
+            category = "other"
+        return False, "could not read health response", category
+
+
+def require_private(info, directory=False):
+    valid = (stat.S_ISDIR(info.st_mode) if directory else
+             stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= JOURNAL_LIMIT)
+    if (not valid or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != (0o700 if directory else 0o600)):
+        raise ValueError("unsafe diagnostic storage")
+
+
+def append_diagnostic(state_dir, sample):
+    require_private(state_dir.lstat(), directory=True)
+    directory = state_dir / "diagnostics"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        require_private(os.fstat(parent), directory=True)
+        fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        name = "watch.jsonl"
+        record = {key: sample[key] for key in SAMPLE_FIELDS}
+        line = (json.dumps(record, separators=(",", ":")) + "\n").encode()
+        if len(line) > JOURNAL_LIMIT:
+            return
+        flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CREAT
+        for attempt in range(2):
+            fd = os.open(name, flags, 0o600, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                require_private(info)
+                # Separate a torn last line from the next valid sample.
+                separator = b""
+                if info.st_size and os.pread(fd, 1, info.st_size - 1) != b"\n":
+                    separator = b"\n"
+                if info.st_size + len(separator) + len(line) <= JOURNAL_LIMIT:
+                    os.write(fd, separator + line)
+                    return
+            finally:
+                os.close(fd)
+            if attempt:
+                return
+            archive = name + ".1"
+            try:
+                require_private(os.stat(archive, dir_fd=parent, follow_symlinks=False))
+            except FileNotFoundError:
+                pass
+            os.replace(name, archive, src_dir_fd=parent, dst_dir_fd=parent)
+            flags |= os.O_EXCL
+    finally:
+        os.close(parent)
+
+
+@contextmanager
+def diagnostic(state_dir):
+    sample = {}
+
+    def save():
+        try:
+            append_diagnostic(state_dir, sample)
+        except Exception:
+            pass
+
+    try:
+        yield sample
+    finally:
+        # launchd schedules the same short-lived job again. A stalled disk
+        # must neither hold the incident lock nor keep this process alive.
+        if "ok" in sample:
+            try:
+                writer = threading.Thread(target=save, daemon=True)
+                writer.start()
+                writer.join(0.1)
+            except Exception:
+                pass
 
 
 def held(lock):
@@ -225,11 +344,11 @@ def verification_request(state_dir, version):
 def watch(state_dir, url, marker_dir, version):
     # The installer compares this timestamp across processes.
     started_ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-    with state_lock(state_dir):
+    with diagnostic(state_dir) as sample, state_lock(state_dir):
         incident_file = state_dir / "incident.json"
         state = read_incident(incident_file)
         request = verification_request(state_dir, version)
-        healthy, reason = health_probe(url)
+        healthy, reason = health_probe(url, sample)
         observed_at = now_ms()
         if request:
             notification_tool()

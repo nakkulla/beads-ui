@@ -152,7 +152,7 @@ function freshGzipSibling(app_dir, req) {
 /**
  * Create and configure the Express application.
  *
- * @param {{ host: string, port: number, app_dir: string, root_dir: string, frontend_mode: 'live' | 'static', workspace_config?: { default_workspace: string | null }, health_probes?: { bd_probe?: () => boolean | Promise<boolean>, db_probe?: () => boolean | Promise<boolean>, bd_capability_probe?: (root_dir: string) => Promise<{ ok: boolean, diagnostics: Record<string, unknown> }> }, runtime_identity?: () => any, recoverCodexLimit?: import('./codex-active-limit.js').RecoverLimit }} config - Server configuration.
+ * @param {{ host: string, port: number, app_dir: string, root_dir: string, frontend_mode: 'live' | 'static', workspace_config?: { default_workspace: string | null }, health_probes?: { bd_probe?: () => boolean | Promise<boolean>, db_probe?: () => boolean | Promise<boolean>, bd_capability_probe?: (root_dir: string) => Promise<{ ok: boolean, diagnostics: Record<string, unknown> }> }, health_diagnostics?: () => import('./health-diagnostics/index.js').HealthDiagnostics | undefined, runtime_identity?: () => any, recoverCodexLimit?: import('./codex-active-limit.js').RecoverLimit }} config - Server configuration.
  * @returns {Express} Configured Express app instance.
  */
 export function createApp(config) {
@@ -167,24 +167,36 @@ export function createApp(config) {
 
   // Health endpoint (unauthenticated readiness probe). Overall ok=false → 503.
   /**
-   * @param {Request} _req
+   * @param {Request} req
    * @param {Response} res
    */
-  app.get('/healthz', (_req, res) =>
-    traceRequest('healthz', receivedAt(), async () => {
-      const result = await checkHealth({
-        root_dir: config.root_dir,
-        bd_probe: config.health_probes?.bd_probe,
-        db_probe: config.health_probes?.db_probe,
-        bd_capability_probe: config.health_probes?.bd_capability_probe,
-        runtime_identity: config.runtime_identity
-      });
-      submitResponse(result.ok, () => {
-        res.type('application/json');
-        res.status(result.ok ? 200 : 503).send(result);
-      });
-    })
+  app.get('/healthz', (req, res) =>
+    traceRequest(
+      'healthz',
+      receivedAt(),
+      async () => {
+        const result = await checkHealth({
+          root_dir: config.root_dir,
+          bd_probe: config.health_probes?.bd_probe,
+          db_probe: config.health_probes?.db_probe,
+          bd_capability_probe: config.health_probes?.bd_capability_probe,
+          runtime_identity: config.runtime_identity
+        });
+        submitResponse(result.ok, () => {
+          res.type('application/json');
+          res.status(result.ok ? 200 : 503).send(result);
+        });
+      },
+      config.health_diagnostics?.()?.health(req, res)
+    )
   );
+
+  if (config.health_diagnostics) {
+    app.use((_req, res, next) => {
+      config.health_diagnostics?.()?.http(res);
+      next();
+    });
+  }
 
   /**
    * @param {{ type?: string }} err
