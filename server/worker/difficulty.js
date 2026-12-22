@@ -14,6 +14,7 @@ import {
 } from './exec-enums.js';
 import { provenanceMatches } from './execution-defaults.js';
 import { resolveExecSettings } from './policy.js';
+import { reviewSelections } from './review-selection.js';
 
 /** @param {string} value */
 export function digest(value) {
@@ -654,18 +655,33 @@ export function resolveAssignment(
 /** @param {any} assignment
  * @param {string} issue_id
  * @param {string} attempt_id
+ * @param {Record<string,any>|null} [issue]
  * @returns {Record<string,string>}
  */
-export function recommendationEnv(assignment, issue_id, attempt_id) {
+export function recommendationEnv(assignment, issue_id, attempt_id, issue) {
   if (!installation || !assignment?.settings) {
     return {};
   }
   const execution = installation.contract.execution;
+  // Replaying a workspace default as a recommendation changes its source,
+  // even when the model, effort or speed is identical to the pinned choice.
+  const pin =
+    assignment.reused && issue?.id === issue_id
+      ? reviewSelections(issue).find(
+          (selection) => selection.gate === 'implementation'
+        )
+      : null;
   /** @type {Record<string,string>} */
   const settings = {};
   for (const key of execution.settings) {
+    const pinned =
+      pin &&
+      Object.entries(pin.sources).some(
+        ([axis, source]) =>
+          source === 'workspace_kv' && key === 'impl_review_' + axis
+      );
     const value =
-      assignment.reused && assignment.sources?.[key] === 'workspace'
+      assignment.reused && assignment.sources?.[key] === 'workspace' && !pinned
         ? assignment.values?.[key]
         : assignment.settings[key];
     if (

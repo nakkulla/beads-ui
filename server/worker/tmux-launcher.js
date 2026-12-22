@@ -1114,6 +1114,27 @@ export function createTmuxLauncher(deps = {}) {
   }
 
   /**
+   * Headless sessions can predate hub registration. Only an explicit missing
+   * session permits a second, process-based liveness lookup.
+   *
+   * @param {string} session_id
+   */
+  async function sessionEnded(session_id) {
+    const observed = await hubChecked(['inspect', session_id]);
+    if (observed.ok) {
+      return (
+        observed.value.session_id === session_id &&
+        observed.value.alive === 'dead'
+      );
+    }
+    if (observed.error !== 'launch_failed:unknown_session') {
+      return false;
+    }
+    const live = await hubChecked(['alive', '--session-id', session_id]);
+    return live.ok && live.value.alive === 'dead';
+  }
+
+  /**
    * The location shared by the hub's open, found and locate results: its pane
    * and workspace, or null when either is missing. The tab is not required;
    * callers keep the window name they gave.
@@ -1854,6 +1875,7 @@ export function createTmuxLauncher(deps = {}) {
       !unreadable_threads.has(threads),
     launch,
     focusRunning,
+    sessionEnded,
     locateSession,
     focusSession,
     startupScreen,

@@ -1285,6 +1285,42 @@ test('hold-reentry counts only still-registered roots on the final readback', as
   expect(empty).toBe(0);
 });
 
+test('hold-reentry leaves registration unreserved for a read-only relay directory', async () => {
+  const { registerHistory } = await import('./worker-hold-rollout.js');
+  const dir = fs.realpathSync(
+    fs.mkdtempSync(path.join(String(process.env.XDG_STATE_HOME), 'owner-'))
+  );
+  const relay_dir = fs.mkdtempSync(path.join(dir, 'relay-'));
+  const options = {
+    dir,
+    relay_dir,
+    now: Date.now,
+    active: async () => [dir],
+    verify: async () => true,
+    approved: [
+      { root_dir: dir, origin: 'https://example.invalid', identity: 'id' }
+    ]
+  };
+  const access = fs.accessSync;
+  const readonly = vi
+    .spyOn(fs, 'accessSync')
+    .mockImplementation((file, mode) => {
+      if (file === relay_dir && mode === fs.constants.W_OK) {
+        throw Object.assign(new Error('read-only relay'), { code: 'EACCES' });
+      }
+      access(file, mode);
+    });
+
+  await expect(registerHistory(options)).rejects.toMatchObject({
+    code: 'EACCES'
+  });
+  readonly.mockRestore();
+
+  expect(fs.existsSync(path.join(dir, 'registration.json'))).toBe(false);
+  expect(fs.readdirSync(relay_dir)).toEqual([]);
+  expect((await registerHistory(options)).registered).toEqual(options.approved);
+});
+
 test('hold-reentry registers only approved, still visible roots once and keeps the deadline on withdrawal', async () => {
   const { registerHistory } = await import('./worker-hold-rollout.js');
   const dir = fs.mkdtempSync(

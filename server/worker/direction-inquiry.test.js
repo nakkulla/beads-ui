@@ -26,7 +26,10 @@ import {
   shellQuote,
   stopConversationReason
 } from './direction-inquiry.js';
-import { recoverConversationOpening } from './tmux-launcher.js';
+import {
+  createTmuxLauncher,
+  recoverConversationOpening
+} from './tmux-launcher.js';
 import { digest } from './verification-queue.js';
 import { loadWorkRecoveryPolicy } from './work-recovery-policy.js';
 
@@ -263,6 +266,7 @@ const INHERIT_SETTINGS = {
  *   resolveRunner?: any,
  *   currentRunner?: import('./direction-inquiry.js').DirectionInquiryDeps['currentRunner'],
  *   readAttempt?: any,
+ *   sessionEnded?: import('./direction-inquiry.js').DirectionInquiryDeps['sessionEnded'],
  *   store?: import('./direction-inquiry.js').DirectionInquiryDeps['store'],
  *   sessionRefOptions?: any,
  *   resultRecordEnabled?: boolean,
@@ -307,6 +311,7 @@ function makeInquiry(over = {}) {
     store: over.store,
     currentRunner: over.currentRunner,
     readAttempt: over.readAttempt || (async () => attempt()),
+    sessionEnded: over.sessionEnded,
     sessionRefOptions: over.sessionRefOptions || SESSION_OPTIONS,
     observeProcess: over.observeProcess,
     existsSync: over.existsSync || (() => true),
@@ -2183,6 +2188,47 @@ test('recovers no version 1 reservation after reopening a timed-out inquiry in l
   expect(args.some((arg) => arg.startsWith('WORKFLOW_RESULT_'))).toBe(false);
   expect(recoverConversationOpening('/ws', `${BEAD}:inquiry`)).toBeNull();
 });
+
+test.each([
+  ['dead', null, true],
+  ['alive', null, false],
+  ['unknown', null, false],
+  ['unknown_session', 'dead', true],
+  ['unknown_session', 'alive', false],
+  ['unknown_session', 'unknown', false],
+  ['unavailable', null, false]
+])(
+  'hold-reentry checks manual restore with inspect=%s alive=%s',
+  async (inspect, alive, allowed) => {
+    const runSessionHub = vi.fn(async (/** @type {string[]} */ args) => {
+      if (args[0] === 'inspect') {
+        return ['unknown_session', 'unavailable'].includes(String(inspect))
+          ? hubReply({ code: inspect }, 2)
+          : hubReply({ session_id: 'codex-sid', alive: inspect });
+      }
+      return hubReply({ alive });
+    });
+    const launcher = createTmuxLauncher({ runSessionHub });
+    const tmux = makeHub({
+      panes_seq: [[], [], [['bdui-inquiry', '%9', BEAD, '0']]]
+    });
+    const { inquiry } = makeInquiry({
+      tmux,
+      sessionEnded: launcher.sessionEnded
+    });
+
+    const result = await inquiry.launchForClick(recoveryInput());
+
+    expect(result.launched).toBe(allowed);
+    expect(runSessionHub.mock.calls).toEqual([
+      [['inspect', 'codex-sid']],
+      ...(alive ? [[['alive', '--session-id', 'codex-sid']]] : [])
+    ]);
+    expect(tmux.names().filter((name) => name === 'open')).toHaveLength(
+      allowed ? 1 : 0
+    );
+  }
+);
 
 test('hold-reentry reserves a manual Codex reopen even with legacy results', async () => {
   const tmux = makeHub({

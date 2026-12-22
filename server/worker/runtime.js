@@ -57,7 +57,6 @@ import { workspaceSlug, workspaceStateDir } from './state-paths.js';
 import { createTitleCache } from './title-cache.js';
 import { createTmuxLauncher } from './tmux-launcher.js';
 import { createUsageStore } from './usage-store.js';
-import { workerHub } from './worker-delivery.js';
 
 /**
  * @typedef {Object} WorkerRuntime
@@ -262,14 +261,7 @@ export function createWorkerRuntime() {
     },
     readAttempt: (workspace, attempt_id) =>
       queueStore.snapshot(workspace).attempts?.[attempt_id] ?? null,
-    async sessionEnded(session_id) {
-      const observed = await workerHub('inspect', { session_id });
-      return (
-        observed?.ok &&
-        observed.session_id === session_id &&
-        observed.alive === 'dead'
-      );
-    },
+    sessionEnded: interactiveLauncher.sessionEnded,
     currentInquiry: (workspace, bead_id) => {
       const queue = queueStore.snapshot(workspace);
       return {

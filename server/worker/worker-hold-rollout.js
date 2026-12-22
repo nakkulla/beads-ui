@@ -139,6 +139,10 @@ export async function registerHistory(options) {
       origin
     }));
     const created = !initial && !readRegistration(relay_dir);
+    if (created) {
+      fs.accessSync(relay_dir, fs.constants.W_OK);
+      privateDirectory(relay_dir);
+    }
     const at = now();
     const permission = savePrivate(
       receipt,
@@ -152,7 +156,6 @@ export async function registerHistory(options) {
       true
     );
     if (permission && created && !readRegistration(relay_dir)) {
-      fs.accessSync(relay_dir, fs.constants.W_OK);
       savePrivate(
         path.join(relay_dir, HISTORY),
         { version: 1, profile: 'dev', workspaces },

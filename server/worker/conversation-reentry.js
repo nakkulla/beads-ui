@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import { assistantText, firstLine } from './interactive-progress.js';
+import { codexResultText } from './result-record.js';
 import { createSessionRefTranscript } from './session-ref-transcript.js';
 
 /** @typedef {{round:number,opening_id?:string,cursor?:number,prefix?:string,owner?:string}} Reentry */
@@ -85,15 +87,19 @@ export async function freshAnswer(
   let matched = false;
   let request = '';
   let answered = false;
+  /** @type {any} */
+  let previous = null;
   const lines = bytes
     .subarray(prior.cursor || 0)
     .toString()
     .split('\n');
-  for (const [index, line] of lines.entries()) {
+  for (const line of lines) {
     if (!line.trim()) {
       continue;
     }
     const raw = JSON.parse(line);
+    const preceding = previous;
+    previous = raw;
     if (raw.isSidechain || raw.isMeta) {
       continue;
     }
@@ -156,7 +162,12 @@ export async function freshAnswer(
               part.type === 'tool_result' &&
               part.tool_use_id === request &&
               !part.is_error
-          )));
+          )) ||
+        (agent === 'agy' &&
+          raw.type === 'GENERIC' &&
+          preceding?.type === 'PLANNER_RESPONSE' &&
+          preceding.step_index != null &&
+          request === 'agy-step-' + preceding.step_index));
     if (response) {
       if (matched || answered) {
         return null;
@@ -164,13 +175,12 @@ export async function freshAnswer(
       answered = true;
     }
     if (typed) {
-      if (agent === 'agy' && raw.step_index != null) {
-        const previous = lines[index - 1];
-        request = previous && 'agy-step-' + JSON.parse(previous).step_index;
-        answered = !!request;
-      }
       if (matched) {
         return null;
+      }
+      if (agent === 'agy') {
+        request = '';
+        answered = false;
       }
       direct =
         /^(?:\[worker\]|이 세션은 Worker 작업이|<[^>]+>|# AGENTS\.md|개설 표식:)/.test(
@@ -178,6 +188,19 @@ export async function freshAnswer(
         )
           ? ''
           : typed;
+    }
+    if (
+      agent === 'agy' &&
+      raw.type === 'PLANNER_RESPONSE' &&
+      Array.isArray(raw.tool_calls) &&
+      raw.tool_calls.some((call) => call?.name === 'ask_question')
+    ) {
+      request =
+        raw.tool_calls.length === 1 && Number.isSafeInteger(raw.step_index)
+          ? 'agy-step-' + raw.step_index
+          : '';
+      answered = false;
+      direct = '';
     }
     if (
       raw.type === 'response_item' &&
@@ -199,17 +222,15 @@ export async function freshAnswer(
       }
     }
     const at = Date.parse(raw.timestamp || raw.created_at);
-    if (
-      at === message.at &&
-      (raw.type === 'assistant' ||
-        raw.type === 'PLANNER_RESPONSE' ||
-        payload?.role === 'assistant' ||
-        payload?.type === 'agent_message' ||
-        payload?.item?.type === 'AgentMessage')
-    ) {
-      matched = line.includes(
-        JSON.stringify(message.first_line || message.text).slice(1, -1)
-      );
+    if (at === message.at) {
+      const answer =
+        agent === 'codex' &&
+        raw.type === 'response_item' &&
+        payload?.role === 'assistant'
+          ? codexResultText(payload.content)
+          : events.map(assistantText).find((value) => value !== null);
+      matched ||=
+        !!answer && firstLine(answer) === (message.first_line || message.text);
     }
   }
   // A hub proof describes the latest reply at query time. A tool call alone
@@ -237,7 +258,7 @@ export async function freshAnswer(
       proof.session_id !== session_id ||
       proof.request_id !== null ||
       !direct ||
-      (request && agent !== 'agy')
+      request
     ) {
       return null;
     }
