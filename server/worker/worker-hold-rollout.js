@@ -476,7 +476,11 @@ async function checkTarget(item, last, status) {
     (/** @type {any} */ row) => row.root_dir === root_dir
   );
   if (!boundary || state.reason || !relay) {
-    return { ...state, reason: state.reason || 'awaiting_cutover' };
+    return {
+      ...state,
+      reason: state.reason || 'awaiting_cutover',
+      next_cursor: last?.next_cursor
+    };
   }
   // The relay uses Python json.dumps([root, 1]), with ASCII escapes.
   const root = JSON.stringify(root_dir).replace(
@@ -522,7 +526,7 @@ async function checkTarget(item, last, status) {
   return {
     ...state,
     reason: ok ? null : 'boundary',
-    next_cursor: relay.next_cursor
+    next_cursor: ok ? relay.next_cursor : last?.next_cursor
   };
 }
 
