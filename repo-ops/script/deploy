@@ -17,8 +17,9 @@ probe_failed() {
 
 # Step classes follow the repo-onboarding skill's `references/repo-ops-steps.md`.
 # Git hook installation and health-watch registration and readback are blocking.
-# Historical reviewer evidence installation and readback block the registered
-# shared service deployment.
+# Historical reviewer evidence installation blocks the registered shared service
+# deployment. Its readback only compares read-only display data on the runtime
+# this deploy already verified, so it is a warning (UI-hxh1).
 # The bd workspace probe (`bd_workspace_probe_red`) and the independently
 # installed dotfiles compatibility check are warnings. The remaining diagnostics
 # prove the newly deployed code can read what bd emits and still block, as do the source SHA,
@@ -27,6 +28,12 @@ probe_failed() {
 # warnings together. NOTIFY_SECONDS is a constant the Worker never
 # overrides; only tests and manual runs set the variable.
 NOTIFY_SECONDS="${REPO_OPS_DEPLOY_NOTIFY_SECONDS:-10}"
+# A warning step must not hold the deploy for the coordinator's whole idle window.
+REVIEW_READBACK_IDLE_MS="${REPO_OPS_REVIEW_READBACK_IDLE_MS:-90000}"
+# The reporter writes its own sequence numbers and prints the last one only on
+# success. After a failure, skip past anything it can have reported: one number
+# per fixed evidence row.
+REVIEW_READBACK_SEQ_SKIP=1000
 deploy_warning_reasons=''
 deploy_warning_impacts=''
 deploy_warning_actions=''
@@ -652,18 +659,37 @@ if [ "$shared_service" -eq 1 ]; then
     review_readback_pending=1
     write_marker "{\"schema\": 1, \"target_sha\": \"$REPO_OPS_TARGET_SHA\", \"target_base\": \"$REPO_OPS_TARGET_BASE\", \"started_at\": $marker_started_at, \"restart_run_id\": \"${REPO_OPS_DEPLOY_RESTART_RUN_ID:-}\", \"review_evidence_instance\": \"$marker_instance_id\"}" ||
         fail "cannot write the historical reviewer evidence checkpoint"
+    review_rc=0
     if [ -n "$progress_idle" ]; then
+        review_idle="$progress_idle"
+        [ "$review_idle" -le "$REVIEW_READBACK_IDLE_MS" ] || review_idle="$REVIEW_READBACK_IDLE_MS"
+        review_deadline="$(node -p 'Number(process.hrtime.bigint() / 1000000n)' 3>&-)"
+        review_deadline=$((review_deadline + review_idle))
         # Only this dedicated reporter shares fd 3. Resume its sequence after
         # the snapshot and runtime identity have both been checked.
         audit_seq="$(node "$research_step" readback "$research_dir" "$health_url" "$marker_instance_id" \
-            "$progress_idle" "$progress_deadline" "$progress_seq")" ||
-            probe_failed "$?" "historical reviewer evidence readback failed"
-        [ "$audit_seq" -gt "$progress_seq" ] || fail "invalid comparison progress"
-        progress_seq="$audit_seq"
+            "$review_idle" "$review_deadline" "$progress_seq")" || review_rc=$?
+        if [ "$review_rc" -eq 0 ]; then
+            [ "$audit_seq" -gt "$progress_seq" ] || fail "invalid comparison progress"
+            progress_seq="$audit_seq"
+        else
+            progress_seq=$((progress_seq + REVIEW_READBACK_SEQ_SKIP))
+        fi
         progress
     else
         node "$research_step" readback "$research_dir" "$health_url" "$marker_instance_id" ||
-            fail "historical reviewer evidence readback failed"
+            review_rc=$?
+    fi
+    if [ "$review_rc" -eq 124 ]; then
+        warn review_readback "historical reviewer evidence readback timed out"
+        record_deploy_warning '비교 탭의 과거 리뷰어 증거 대조가 제한 시간 안에 끝나지 않았습니다.' \
+            '비교 탭의 과거 리뷰어 표시가 설치한 증거와 같은지는 확인되지 않았습니다.' \
+            '부하가 낮을 때 배포 로그의 review evidence 줄을 확인하고 대조를 다시 실행하세요.'
+    elif [ "$review_rc" -ne 0 ]; then
+        warn review_readback "historical reviewer evidence readback exited $review_rc"
+        record_deploy_warning "비교 탭의 과거 리뷰어 증거 대조에서 오류가 났습니다(종료 코드 $review_rc)." \
+            '비교 탭의 과거 리뷰어 표시가 설치한 증거와 같은지는 확인되지 않았습니다.' \
+            '배포 로그의 review evidence 줄에서 원인을 확인하세요.'
     fi
     review_readback_pending=0
     deploy_stage='상태 확인'
