@@ -36642,6 +36642,144 @@ describe('scheduler closed-queue sweep (UI-m6bg)', () => {
     });
   });
 
+  test.each([
+    [
+      'an unmet prerequisite',
+      {
+        cause: 'prerequisite_unmet',
+        cause_detail: {
+          summary: 'EXT-9',
+          verify_blockers: true,
+          blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }],
+          bead_status: null
+        }
+      }
+    ],
+    [
+      'a proven prerequisite return',
+      {
+        cause: null,
+        cause_detail: { blockers: [], prerequisite_ready: true }
+      }
+    ]
+  ])(
+    'settles an off-lane wait on %s when its bead reads closed',
+    async (_label, wait) => {
+      const env = setup({ config: { S1: { status: 'closed', ready: false } } });
+      seedAttempt(env.store, 'S1', 'att-1', {
+        status: 'waiting',
+        ...wait,
+        repo: '/repo'
+      });
+
+      env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+
+      await vi.waitFor(() => {
+        expect(env.store.snapshot(WS).attempts['att-1']).toMatchObject({
+          status: 'stopped',
+          cause: 'bead_closed'
+        });
+        expect(
+          env.store.snapshot(WS).done.map((entry) => entry.bead_id)
+        ).toEqual(['S1']);
+      });
+      expect(env.scheduler.activeBeadIds(WS).has('S1')).toBe(false);
+      expect(env.worktree.removeIfDiscardable).not.toHaveBeenCalled();
+      expect(env.worktree.remove).not.toHaveBeenCalled();
+    }
+  );
+
+  test('retries the done move after a closed prerequisite wait final status read fails', async () => {
+    const env = setup({ config: { S1: { status: 'closed', ready: false } } });
+    seedAttempt(env.store, 'S1', 'att-1', {
+      status: 'waiting',
+      cause: 'prerequisite_unmet',
+      cause_detail: { blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }] }
+    });
+    const read_status = vi
+      .spyOn(env.bd, 'readStatus')
+      .mockResolvedValueOnce('closed')
+      .mockRejectedValueOnce(new Error('bd unavailable'))
+      .mockResolvedValue('closed');
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+    await vi.waitFor(() => expect(read_status).toHaveBeenCalledTimes(2));
+    expect(env.store.snapshot(WS).attempts['att-1'].status).toBe('stopped');
+    expect(env.store.snapshot(WS).done).toEqual([]);
+
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+
+    await vi.waitFor(() => {
+      expect(env.store.snapshot(WS).done.map((entry) => entry.bead_id)).toEqual(
+        ['S1']
+      );
+    });
+    const settled = env.store.snapshot(WS);
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+    await flush();
+    expect(env.store.snapshot(WS)).toEqual(settled);
+  });
+
+  test('preserves an off-lane prerequisite wait when its bead reads open', async () => {
+    const env = setup({ config: { S1: { status: 'open', ready: false } } });
+    seedAttempt(env.store, 'S1', 'att-1', {
+      status: 'waiting',
+      cause: 'prerequisite_unmet',
+      cause_detail: { blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }] }
+    });
+    const before = env.store.snapshot(WS);
+
+    env.scheduler.sweepClosedQueue(WS, { S1: 'open' });
+    await flush();
+
+    expect(env.store.snapshot(WS)).toEqual(before);
+  });
+
+  test('waits for a resolve conversation to exit before settling a closed prerequisite wait', async () => {
+    const env = setup({ config: { S1: { status: 'closed', ready: false } } });
+    seedAttempt(env.store, 'S1', 'att-1', {
+      status: 'waiting',
+      cause: 'prerequisite_unmet',
+      cause_detail: { blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }] },
+      repo: '/repo'
+    });
+    env.store.recordInteractiveSession(WS, {
+      bead_id: 'S1',
+      kind: 'resolve',
+      provider: 'claude',
+      pane_id: '%5',
+      tmux_session: 'bdui-resolve',
+      tmux_window: 'S1',
+      launched_at: 500,
+      last_seen_alive_at: 500,
+      state: 'live',
+      mode: 'resume',
+      attempt_id: 'att-1'
+    });
+
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+    await flush();
+
+    expect(env.store.snapshot(WS).attempts['att-1'].status).toBe('waiting');
+    expect(env.store.snapshot(WS).done).toEqual([]);
+  });
+
+  test('leaves a queued closed prerequisite wait to the lane sweep', async () => {
+    const env = setup({ config: { S1: { status: 'closed', ready: false } } });
+    seedQueue(env.store, ['S1']);
+    seedAttempt(env.store, 'S1', 'att-1', {
+      status: 'waiting',
+      cause: 'prerequisite_unmet',
+      cause_detail: { blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }] }
+    });
+
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+    await flush();
+
+    const snap = env.store.snapshot(WS);
+    expect(snap.done.map((entry) => entry.bead_id)).toEqual(['S1']);
+    expect(snap.attempts['att-1'].status).toBe('waiting');
+  });
+
   test.each(['deferred', 'resolved', 'open'])(
     'preserves a recovery wait when its bead reads %s',
     async (status) => {

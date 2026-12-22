@@ -6427,6 +6427,22 @@ export function createScheduler(deps) {
   }
 
   /**
+   * A prerequisite wait the closed sweep already stopped. The stop rewrites
+   * `cause`, so the kept `cause_detail` is what still identifies it.
+   *
+   * @param {Attempt|null|undefined} attempt
+   * @returns {boolean}
+   */
+  function isClosedPrerequisiteStop(attempt) {
+    return (
+      attempt?.status === 'stopped' &&
+      attempt.cause === 'bead_closed' &&
+      (Array.isArray(attempt.cause_detail?.blockers) ||
+        attempt.cause_detail?.prerequisite_ready === true)
+    );
+  }
+
+  /**
    * Leaf attempts that can still resume the same Bead conversation. Identity is
    * checked after the worktree observation, before any automatic reclaim.
    *
@@ -8764,6 +8780,11 @@ export function createScheduler(deps) {
           moved = result.ok || moved;
         }
       }
+      const seated = new Set(
+        [...q.queue, ...q.serial_lanes.flatMap((lane) => lane.entries)].map(
+          (entry) => entry && entry.bead_id
+        )
+      );
       for (const [bead_id, status] of Object.entries(statuses)) {
         if (status !== 'closed') {
           continue;
@@ -8771,10 +8792,19 @@ export function createScheduler(deps) {
         const attempt = latestImplementationAttempt(q, bead_id);
         const stopped_recovery =
           attempt?.status === 'stopped' && attempt.cause === 'bead_closed';
+        const recovery =
+          !!attempt?.cause_detail?.recovery &&
+          (attempt.status === 'waiting' || stopped_recovery);
+        // A seated prerequisite wait leaves through the lane sweep below; only
+        // the one with no seat and no Done row has nothing else to retire it.
+        const prerequisite =
+          !recovery &&
+          !seated.has(bead_id) &&
+          (isPrerequisiteWaitAttempt(attempt) ||
+            isClosedPrerequisiteStop(attempt));
         if (
-          !attempt?.cause_detail?.recovery ||
-          (attempt.status !== 'waiting' && !stopped_recovery) ||
-          (stopped_recovery &&
+          (!recovery && !prerequisite) ||
+          ((stopped_recovery || prerequisite) &&
             q.done.some((entry) => entry.bead_id === bead_id))
         ) {
           continue;
@@ -44030,7 +44060,7 @@ export function createScheduler(deps) {
     const recovery_wait =
       cause === 'bead_closed' &&
       rec?.status === 'waiting' &&
-      !!rec.cause_detail?.recovery &&
+      (!!rec.cause_detail?.recovery || isPrerequisiteWaitAttempt(rec)) &&
       latestImplementationAttempt(snap, rec.bead_id)?.attempt_id === attempt_id;
     if (!rec || (rec.status !== 'paused' && !recovery_wait)) {
       return false;
@@ -44067,7 +44097,8 @@ export function createScheduler(deps) {
         !current ||
         current.status !== rec.status ||
         (recovery_wait &&
-          (!current.cause_detail?.recovery ||
+          ((!current.cause_detail?.recovery &&
+            !isPrerequisiteWaitAttempt(current)) ||
             latestImplementationAttempt(settled, rec.bead_id)?.attempt_id !==
               attempt_id)) ||
         Object.values(settled.attempts).some(
