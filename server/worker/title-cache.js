@@ -455,7 +455,7 @@ export function createTitleCache(options = {}) {
         protocol_failure: isBdProtocolFailure(r),
         missing:
           error_code === 'not_found' ||
-          /\b(?:issue|bead)\b[^\n]*\bnot found\b|\bno such issue\b/i.test(
+          /\b(?:issue|bead)\b[^\n]*\bnot found\b|\bno such issue\b|\bno issues? found matching\b/i.test(
             error_message
           )
       };
@@ -534,7 +534,9 @@ export function createTitleCache(options = {}) {
         ) {
           failed.set(bead_id, now() + negative_ttl_ms);
           if (fetched.missing) {
-            missing.set(bead_id, now() + negative_ttl_ms);
+            // A confirmed absence is as durable as a confirmed record; only
+            // the unreadable answer above is retried on the short backoff.
+            missing.set(bead_id, now() + positive_ttl_ms);
           } else {
             missing.delete(bead_id);
           }

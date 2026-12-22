@@ -70,6 +70,54 @@ function fakeBd(titles, options = {}) {
   };
 }
 
+/** What bd 1.2.0 prints for an id the workspace does not hold. */
+const BD_NOT_FOUND = 'Error fetching SRC: no issue found matching "SRC"';
+
+/**
+ * A `runBdJson` stub for source ownership: `/one` holds the bead, every other
+ * workspace exits non-zero with `peer_message`.
+ *
+ * @param {string} peer_message
+ */
+function fakePeer(peer_message) {
+  /** @type {string[]} */
+  const cwds = [];
+  const runJson = vi.fn(
+    async (
+      /** @type {string} */ _family,
+      /** @type {string[]} */ args,
+      /** @type {{ cwd: string }} */ options
+    ) => {
+      cwds.push(options.cwd);
+      if (options.cwd === '/one') {
+        return {
+          ok: true,
+          protocol: { format: 'bare', schema_version: null },
+          data: { id: args[1], title: 'source' }
+        };
+      }
+      return {
+        ok: false,
+        error: { code: 'bd_exit_error', message: peer_message }
+      };
+    }
+  );
+  return {
+    runJson,
+    /**
+     * @param {string} cwd
+     */
+    runsIn(cwd) {
+      return cwds.filter((entry) => entry === cwd).length;
+    },
+    async settled() {
+      for (let i = 0; i < 20; i += 1) {
+        await Promise.resolve();
+      }
+    }
+  };
+}
+
 describe('worker title cache (UI-12k6)', () => {
   test('confirms a source owner only after every workspace is genuinely missing or present', async () => {
     const bd = fakeBd({});
@@ -85,6 +133,75 @@ describe('worker title cache (UI-12k6)', () => {
 
     expect(cache.sourceOwnerFor(['/one', '/two'], 'SRC')).toBe('/one');
     expect(onFilled).toHaveBeenCalledTimes(1);
+  });
+
+  test('confirms a source owner when a peer answers with the bd not-found message', async () => {
+    const peer = fakePeer(BD_NOT_FOUND);
+    const cache = createTitleCache({
+      runJson: /** @type {any} */ (peer.runJson)
+    });
+
+    cache.sourceOwnerFor(['/one', '/two'], 'SRC');
+    await peer.settled();
+
+    expect(cache.sourceOwnerFor(['/one', '/two'], 'SRC')).toBe('/one');
+  });
+
+  test('keeps a confirmed absence past the retry backoff', async () => {
+    let at = 0;
+    const peer = fakePeer(BD_NOT_FOUND);
+    const cache = createTitleCache({
+      runJson: /** @type {any} */ (peer.runJson),
+      now: () => at,
+      negative_ttl_ms: 60_000,
+      positive_ttl_ms: 300_000
+    });
+    cache.sourceOwnerFor(['/one', '/two'], 'SRC');
+    await peer.settled();
+
+    at = 61_000;
+    cache.sourceOwnerFor(['/one', '/two'], 'SRC');
+    await peer.settled();
+
+    expect(peer.runsIn('/two')).toBe(1);
+  });
+
+  test('asks an absent workspace again after the positive ttl', async () => {
+    let at = 0;
+    const peer = fakePeer(BD_NOT_FOUND);
+    const cache = createTitleCache({
+      runJson: /** @type {any} */ (peer.runJson),
+      now: () => at,
+      negative_ttl_ms: 60_000,
+      positive_ttl_ms: 300_000
+    });
+    cache.sourceOwnerFor(['/one', '/two'], 'SRC');
+    await peer.settled();
+
+    at = 300_001;
+    cache.sourceOwnerFor(['/one', '/two'], 'SRC');
+    await peer.settled();
+
+    expect(peer.runsIn('/two')).toBe(2);
+  });
+
+  test('asks a workspace that failed to read again after the retry backoff', async () => {
+    let at = 0;
+    const peer = fakePeer('Error fetching SRC: database is locked');
+    const cache = createTitleCache({
+      runJson: /** @type {any} */ (peer.runJson),
+      now: () => at,
+      negative_ttl_ms: 60_000,
+      positive_ttl_ms: 300_000
+    });
+    cache.sourceOwnerFor(['/one', '/two'], 'SRC');
+    await peer.settled();
+
+    at = 61_000;
+    cache.sourceOwnerFor(['/one', '/two'], 'SRC');
+    await peer.settled();
+
+    expect(peer.runsIn('/two')).toBe(2);
   });
 
   test('does not rebuild source ownership after a protocol lookup failure', async () => {
