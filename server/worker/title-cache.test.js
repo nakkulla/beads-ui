@@ -4,10 +4,11 @@ import { createTitleCache } from './title-cache.js';
 /**
  * A `runBdJson` stub that answers `bd show <id> --json` from a fixture map. An
  * id absent from the map exits non-zero, which is the "cannot read this bead"
- * failure the cache negative-caches.
+ * failure the cache negative-caches. With `unreadable` that exit carries a
+ * database error instead of bd's not-found answer.
  *
  * @param {Record<string, string | { title: string, labels?: unknown, dependencies?: unknown, spec_id?: unknown, description?: unknown, metadata?: unknown }>} titles
- * @param {{ deferred?: boolean }} [options]
+ * @param {{ deferred?: boolean, unreadable?: boolean }} [options]
  */
 function fakeBd(titles, options = {}) {
   /** @type {Array<() => void>} */
@@ -26,7 +27,12 @@ function fakeBd(titles, options = {}) {
           ) {
             resolve({
               ok: false,
-              error: { code: 'bd_exit_error', message: 'Issue not found' }
+              error: {
+                code: 'bd_exit_error',
+                message: options.unreadable
+                  ? 'database is locked'
+                  : 'Issue not found'
+              }
             });
             return;
           }
@@ -199,6 +205,83 @@ describe('worker title cache (UI-12k6)', () => {
 
     at = 61_000;
     cache.sourceOwnerFor(['/one', '/two'], 'SRC');
+    await peer.settled();
+
+    expect(peer.runsIn('/two')).toBe(2);
+  });
+
+  test('keeps a confirmed-absent bead out of title lookups past the retry backoff', async () => {
+    let at = 0;
+    const peer = fakePeer(BD_NOT_FOUND);
+    const cache = createTitleCache({
+      runJson: /** @type {any} */ (peer.runJson),
+      now: () => at,
+      negative_ttl_ms: 60_000,
+      positive_ttl_ms: 300_000
+    });
+    cache.titlesFor('/two', ['SRC']);
+    await peer.settled();
+
+    at = 61_000;
+    cache.titlesFor('/two', ['SRC']);
+    await peer.settled();
+
+    expect(peer.runsIn('/two')).toBe(1);
+  });
+
+  test('reads a confirmed-absent bead title again after the positive ttl', async () => {
+    let at = 0;
+    const peer = fakePeer(BD_NOT_FOUND);
+    const cache = createTitleCache({
+      runJson: /** @type {any} */ (peer.runJson),
+      now: () => at,
+      negative_ttl_ms: 60_000,
+      positive_ttl_ms: 300_000
+    });
+    cache.titlesFor('/two', ['SRC']);
+    await peer.settled();
+
+    at = 300_001;
+    cache.titlesFor('/two', ['SRC']);
+    await peer.settled();
+
+    expect(peer.runsIn('/two')).toBe(2);
+  });
+
+  test('reads a confirmed-absent bead title again once a write is observed', async () => {
+    let at = 0;
+    const peer = fakePeer(BD_NOT_FOUND);
+    const cache = createTitleCache({
+      runJson: /** @type {any} */ (peer.runJson),
+      now: () => at,
+      negative_ttl_ms: 60_000,
+      positive_ttl_ms: 300_000
+    });
+    cache.titlesFor('/two', ['SRC']);
+    await peer.settled();
+
+    at = 1_000;
+    cache.expire('/two', 'SRC');
+    cache.titlesFor('/two', ['SRC']);
+    await peer.settled();
+
+    expect(peer.runsIn('/two')).toBe(2);
+  });
+
+  test('reads an unreadable bead title again after the retry backoff', async () => {
+    let at = 0;
+    const peer = fakePeer('Error fetching SRC: database is locked');
+    const cache = createTitleCache({
+      runJson: /** @type {any} */ (peer.runJson),
+      now: () => at,
+      negative_ttl_ms: 60_000,
+      positive_ttl_ms: 300_000
+    });
+    cache.titlesFor('/two', ['SRC']);
+    await peer.settled();
+
+    at = 61_000;
+    cache.titlesFor('/two', ['SRC']);
     await peer.settled();
 
     expect(peer.runsIn('/two')).toBe(2);
@@ -389,7 +472,7 @@ describe('worker title cache (UI-12k6)', () => {
 
   test('suppresses re-lookup of a failed id until the negative TTL expires', async () => {
     let clock = 1000;
-    const bd = fakeBd({});
+    const bd = fakeBd({}, { unreadable: true });
     const cache = createTitleCache({
       runJson: /** @type {any} */ (bd.runJson),
       negative_ttl_ms: 500,
@@ -406,7 +489,7 @@ describe('worker title cache (UI-12k6)', () => {
 
   test('retries a failed id once the negative TTL expires', async () => {
     let clock = 1000;
-    const bd = fakeBd({});
+    const bd = fakeBd({}, { unreadable: true });
     const cache = createTitleCache({
       runJson: /** @type {any} */ (bd.runJson),
       negative_ttl_ms: 500,
@@ -658,7 +741,7 @@ describe('worker title cache — ensureTitle (UI-vb0t)', () => {
   });
 
   test('returns null without re-running bd inside the negative TTL', async () => {
-    const bd = fakeBd({});
+    const bd = fakeBd({}, { unreadable: true });
     const cache = createTitleCache({
       runJson: /** @type {any} */ (bd.runJson),
       negative_ttl_ms: 500,
@@ -674,7 +757,7 @@ describe('worker title cache — ensureTitle (UI-vb0t)', () => {
 
   test('retries once the negative TTL expires', async () => {
     let clock = 1000;
-    const bd = fakeBd({});
+    const bd = fakeBd({}, { unreadable: true });
     const cache = createTitleCache({
       runJson: /** @type {any} */ (bd.runJson),
       negative_ttl_ms: 500,

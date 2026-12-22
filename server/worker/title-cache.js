@@ -532,12 +532,13 @@ export function createTitleCache(options = {}) {
           !fetched.protocol_failure &&
           (generationsFor(workspace).get(bead_id) || 0) === generation
         ) {
-          failed.set(bead_id, now() + negative_ttl_ms);
           if (fetched.missing) {
             // A confirmed absence is as durable as a confirmed record; only
-            // the unreadable answer above is retried on the short backoff.
+            // an unreadable answer is retried on the short backoff.
+            failed.set(bead_id, now() + positive_ttl_ms);
             missing.set(bead_id, now() + positive_ttl_ms);
           } else {
+            failed.set(bead_id, now() + negative_ttl_ms);
             missing.delete(bead_id);
           }
         }
