@@ -1115,6 +1115,39 @@ describe('worker-resolve-in-session focuses a live conversation (UI-9w5l §3.5)'
     ]);
   });
 
+  test('hold-reentry refuses a held window from a superseded attempt', async () => {
+    const store = getWorkerRuntime().queueStore;
+    store.appendAttempt(WS, {
+      expected_revision: revision(),
+      attempt: {
+        attempt_id: 'new',
+        bead_id: BEAD,
+        status: 'waiting',
+        cause_detail: { recovery: { reason: 'authority' } }
+      }
+    });
+    recordLiveConversation('inquiry');
+    store.updateInteractiveSession(
+      WS,
+      BEAD + ':inquiry',
+      /** @type {any} */ ({
+        attempt_id: 'old',
+        conversation: {
+          stop: '멈춤 recovery:authority',
+          result: { kind: 'hold', at: 22, line: '보류 · 이후' }
+        }
+      })
+    );
+
+    const result = await click({
+      bead_id: BEAD,
+      expected_revision: revision()
+    });
+
+    expect(result.payload.session).toBe('not_launched');
+    expect([focuses, inquiry_launches]).toEqual([[], []]);
+  });
+
   test.each([
     ['inquiry', INQUIRY_PANE_MARKER],
     ['resolve', RESOLVE_PANE_MARKER],

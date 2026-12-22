@@ -31,18 +31,19 @@ beforeEach(() => {
 
 /** @param {string} agent
  * @param {boolean} [human]
+ * @param {string} [root_dir]
  */
-function fixture(agent, human = false) {
+function fixture(agent, human = false, root_dir = ROOT) {
   const store = createQueueStore();
-  const dir = hubAttemptDirectory(ROOT, ID);
+  const dir = hubAttemptDirectory(root_dir, ID);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const control = {
     version: 1,
     agent,
     session_id: SID,
-    worktree: ROOT + '/work',
+    worktree: root_dir + '/work',
     bead_id: BEAD,
-    root_dir: ROOT,
+    root_dir,
     attempt_id: ID,
     active: true,
     phase: 'work',
@@ -54,8 +55,8 @@ function fixture(agent, human = false) {
     authorized: true
   };
   writeHubRecord(dir, 'control.json', control);
-  store.appendAttempt(ROOT, {
-    expected_revision: store.snapshot(ROOT).revision,
+  store.appendAttempt(root_dir, {
+    expected_revision: store.snapshot(root_dir).revision,
     attempt: /** @type {any} */ ({
       attempt_id: ID,
       bead_id: BEAD,
@@ -129,9 +130,9 @@ function fixture(agent, human = false) {
   const recoveryReady = vi.fn(async () => false);
   const restore = () => {
     const reloaded = createQueueStore();
-    reloaded.load(ROOT);
+    reloaded.load(root_dir);
     return sessions.createWorkerSession({
-      root_dir: ROOT,
+      root_dir,
       store: reloaded,
       hub,
       quiescent: () => true,
@@ -187,6 +188,124 @@ test.each([true, false])(
     expect(inspect().phase).toBe('work');
   }
 );
+
+test.each(['claude', 'codex', 'agy'])(
+  'hold-reentry keeps the %s owner and asks once after an explicit click',
+  async (agent) => {
+    for (const human of [true, false]) {
+      const { restore, operations, current, inspect, draft } = fixture(
+        agent,
+        human
+      );
+      const worker = restore();
+      await worker.observe(ID, { enter: 'parked' });
+      current.turn = 'hold';
+      await worker.observe(ID, { disposition: 'hold' });
+      const expected = inspect();
+
+      await restore().observe(ID);
+      await restore().observe(ID, { handoff: 'button:hold' });
+      draft(true);
+      await worker.observe(ID, { reenter: true, expected });
+      draft(false);
+      expect(operations).toEqual(['enter']);
+      await Promise.all(
+        [1, 2].map(() => worker.observe(ID, { reenter: true, expected }))
+      );
+      await restore().observe(ID, { reenter: true, expected });
+
+      expect(operations).toEqual(['enter', 'enter']);
+      expect(inspect()).toMatchObject({
+        slot: null,
+        active: true,
+        phase: 'conversation',
+        disposition: 'awaiting_answer',
+        session_id: SID,
+        owner: [42, 77],
+        pane: 'pane',
+        window_id: 'window',
+        round: 2,
+        authorized: false
+      });
+    }
+  }
+);
+
+test.each(['window_id', 'owner', 'generation'])(
+  'hold-reentry verifies the original %s after a control record replacement',
+  async (field) => {
+    const { restore, operations, current, inspect } = fixture('codex');
+    await restore().observe(ID, { enter: 'parked' });
+    await restore().observe(ID, { disposition: 'hold' });
+    const control = inspect();
+    current[field] =
+      field === 'owner' ? [55, 99] : field === 'generation' ? 75 : 'other';
+    control[field] = current[field];
+    writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', control);
+
+    const outcome = await restore().observe(ID, { handoff: 'new-result' });
+
+    expect(outcome.ok).toBe(false);
+    expect(operations).toEqual(['enter']);
+    expect(inspect().reason).toBe('observe_only');
+  }
+);
+
+test('hold-reentry preserves an earlier local answer and an open question across a click', async () => {
+  const { restore, operations, current, inspect } = fixture('codex');
+  const worker = restore();
+  await worker.observe(ID, { enter: 'parked' });
+  await worker.observe(ID, { disposition: 'hold' });
+  const expected = inspect();
+
+  current.cursor++;
+  current.turn = 'local';
+  await worker.observe(ID, { reenter: true, expected });
+  await worker.observe(ID, { reenter: true, expected: inspect() });
+  expect(operations).toEqual(['enter']);
+  Object.assign(current, {
+    question_id: 'q2',
+    fingerprint: 'new',
+    dialog: 'ordinary'
+  });
+  await worker.observe(ID);
+  const question = inspect();
+  await restore().observe(ID, { reenter: true, expected: question });
+
+  expect(inspect().question_id).toBe('q2');
+  expect(operations).toEqual(['enter', 'enter']);
+  expect(inspect().round).toBe(question.round);
+});
+
+test('hold-reentry reconciles an interrupted enter by request id after restart', async () => {
+  const { store, hub, restore, inspect, operations } = fixture('codex');
+  const worker = restore();
+  await worker.observe(ID, { enter: 'parked' });
+  await worker.observe(ID, { disposition: 'hold' });
+  const expected = inspect();
+  const lost = sessions.createWorkerSession({
+    root_dir: ROOT,
+    store,
+    quiescent: () => true,
+    authorize: async () => true,
+    async hub(op, body) {
+      const reply = await hub(op, body);
+      if (op === 'enter') {
+        throw new Error('lost');
+      }
+      return reply;
+    }
+  });
+
+  await lost.observe(ID, { reenter: true, expected });
+  expect(inspect().request?.operation).toBe('enter');
+  const request = inspect().request.request_id;
+  await restore().observe(ID);
+  await restore().observe(ID, { reenter: true, expected });
+
+  expect(inspect().last_request.request_id).toBe(request);
+  expect(operations).toEqual(['enter', 'enter']);
+});
 
 test('decision_once gives a concurrent pause precedence over a verified technical recovery', async () => {
   const { store, restore, operations, inspect, authorize, recoveryReady } =
@@ -909,6 +1028,444 @@ test('fences legacy delivery, reconciles a lost cutover acknowledgement and supp
   expect((await service.reply(data))?.accepted).toBe(true);
   expect((await service.reply(data))?.accepted).toBe(true);
   expect(submitted).toEqual(['question']);
+});
+
+test('hold-reentry isolates the same issue across two registered roots during approval and slot recovery', async () => {
+  const { registerHistory } = await import('./worker-hold-rollout.js');
+  const dir = fs.mkdtempSync(
+    path.join(String(process.env.XDG_STATE_HOME), 'private-')
+  );
+  const relay_dir = fs.mkdtempSync(path.join(dir, 'relay-'));
+  const roots = ['first', 'second'].map((name) =>
+    fs.realpathSync(fs.mkdtempSync(path.join(dir, name)))
+  );
+  const send = vi.fn();
+  /** @type {Map<string,string>} */
+  const threads = new Map();
+  const publish = vi.fn();
+  const { registered } = await registerHistory({
+    dir,
+    relay_dir,
+    now: Date.now,
+    active: async () => roots,
+    verify: async () => true,
+    approved: roots.map((root_dir) => ({
+      root_dir,
+      origin: 'https://example.invalid',
+      identity: 'id'
+    }))
+  });
+
+  for (const [index, { root_dir }] of registered.entries()) {
+    const { store, hub, current, operations, inspect } = fixture(
+      'codex',
+      !!index,
+      root_dir
+    );
+    const feed = createHistoryFeed({ workspace_root: root_dir });
+    const owner = createNoticeOwner({
+      workspace_root: root_dir,
+      feed,
+      notifier: /** @type {any} */ ({ needsHuman: send })
+    });
+    const state = /** @type {any} */ ({
+      version: 1,
+      ok: true,
+      mode: 'legacy',
+      epoch: 'one',
+      bridge_connected: false,
+      cursor: 0
+    });
+    const transition = deliveries.createDeliveryTransition({
+      root_dir,
+      owner,
+      feed,
+      relay: async () => ({
+        version: 1,
+        pid: 3,
+        at: Date.now() / 1000,
+        workspaces: [
+          { root_dir, mode: 'legacy', epoch: 'one', at: Date.now() / 1000 }
+        ]
+      }),
+      async hub(op, input) {
+        if (op === 'cutover') {
+          Object.assign(state, input, { mode: 'discord_only' });
+        }
+        return state;
+      }
+    });
+    expect(await transition.reconcile()).toBe(false);
+    state.bridge_connected = true;
+    expect(await transition.reconcile()).toBe(true);
+    const start = () =>
+      deliveries.createWorkerDelivery({
+        root_dir,
+        owner,
+        store,
+        feed,
+        async hub(operation, input) {
+          if (operation === 'delivery-status') {
+            return { ...state, events: [] };
+          }
+          if (operation === 'ingest') {
+            for (const event of input.events) {
+              const key = event.workspace + ':' + event.bead_id;
+              if (!threads.has(key)) {
+                threads.set(key, 'thread-' + threads.size);
+              }
+              publish(
+                input.root_dir,
+                threads.get(key),
+                event.source_event_id,
+                event.kind,
+                !!event.human_action
+              );
+            }
+            const last = input.events.at(-1);
+            return {
+              ok: true,
+              version: 1,
+              next_cursor: last.seq,
+              source_event_id: last.source_event_id
+            };
+          }
+          throw new Error('unknown hub operation');
+        }
+      });
+    const receive = start();
+    /** @param {string} kind */
+    const progress = (kind) =>
+      feed.record({
+        bead_id: BEAD,
+        attempt_id: ID,
+        kind,
+        source_event_id: kind + ':same'
+      });
+    progress('dispatched');
+    await receive.refresh();
+    const canRun = vi.fn(() => false);
+    const worker = sessions.createWorkerSession({
+      root_dir,
+      store,
+      hub,
+      quiescent: () => true,
+      canRun,
+      authorize: async () => true
+    });
+    Object.assign(current, {
+      question_id: 'approval',
+      choices: ['yes'],
+      fingerprint: 'f',
+      event_id: 'question',
+      dialog: 'ordinary'
+    });
+    await worker.observe(ID);
+    await owner.notifier.needsHuman(/** @type {any} */ ({ bead_id: BEAD }));
+    await receive.refresh();
+    const before = inspect();
+    const decision = {
+      question_id: 'approval',
+      round: before.round,
+      fingerprint: 'f',
+      choice: 'yes',
+      evidence_ref: 'question:123'
+    };
+    await Promise.all([
+      worker.observe(ID, { decision }),
+      worker.observe(ID, { decision })
+    ]);
+    Object.assign(current, {
+      question_id: null,
+      dialog: 'none',
+      turn: 'verified'
+    });
+    await worker.observe(ID, { handoff: 'verified' });
+    expect(inspect().reason).toBe('slot_wait');
+    progress('waiting');
+    await start().refresh();
+    canRun.mockReturnValue(true);
+    state.bridge_connected = false;
+    await worker.observe(ID);
+    await worker.observe(ID, { handoff: 'verified' });
+    progress('queue_resume');
+    await start().refresh();
+    await start().refresh();
+
+    expect(operations).toEqual(['enter', 'answer', 'resume']);
+    expect(inspect()).toMatchObject({
+      phase: 'work',
+      attempt_id: ID,
+      session_id: SID,
+      owner: before.owner,
+      pane: before.pane,
+      window_id: before.window_id,
+      active: true
+    });
+    const history = feed.read();
+    expect(history.loss).toBe(false);
+    const sent = publish.mock.calls.filter(([root]) => root === root_dir);
+    expect(sent.map(([, , id]) => id)).toEqual(
+      history.events.map((event) => event.source_event_id)
+    );
+    expect(sent.map(([, , , kind]) => kind)).toEqual([
+      'dispatched',
+      'notice_request',
+      'notice_owner',
+      'waiting',
+      'queue_resume'
+    ]);
+    expect(
+      sent.filter(([, , , , mention]) => mention).map(([, , , kind]) => kind)
+    ).toEqual(['notice_request']);
+    expect(new Set(sent.map(([, thread]) => thread))).toEqual(
+      new Set([threads.get(state.workspace_id + ':' + BEAD)])
+    );
+  }
+  expect(send).not.toHaveBeenCalled();
+  expect(new Set(threads.values()).size).toBe(2);
+});
+
+test('hold-reentry keeps a failed checkout unconfirmed and rechecks identity immediately before registration', async () => {
+  const { registerHistory } = await import('./worker-hold-rollout.js');
+  const dir = fs.realpathSync(
+    fs.mkdtempSync(path.join(String(process.env.XDG_STATE_HOME), 'private-'))
+  );
+  const relay_dir = fs.mkdtempSync(path.join(dir, 'relay-'));
+  const approved = ['ok', 'missing', 'changed', 'hidden'].map((name) => ({
+    root_dir: fs.mkdtempSync(path.join(dir, name)),
+    origin: 'https://example.invalid',
+    identity: name
+  }));
+  let reads = 0;
+  const active = async () => {
+    reads++;
+    return [
+      approved[0].root_dir,
+      { unconfirmed: approved[1].root_dir },
+      approved[2].root_dir
+    ];
+  };
+
+  const result = await registerHistory({
+    dir,
+    relay_dir,
+    approved,
+    now: Date.now,
+    active,
+    verify: async (item) => reads === 1 || item.identity !== 'changed'
+  });
+
+  expect(result.excluded).toEqual([approved[3]]);
+  expect(result.registered).toEqual([approved[0]]);
+  const file = path.join(relay_dir, 'worker-history.json');
+  expect(JSON.parse(fs.readFileSync(file, 'utf8')).workspaces).toHaveLength(1);
+});
+
+test('hold-reentry counts only still-registered roots on the final readback', async () => {
+  const { confirmedRoots } = await import('./worker-hold-rollout.js');
+  const dir = fs.realpathSync(
+    fs.mkdtempSync(path.join(String(process.env.XDG_STATE_HOME), 'private-'))
+  );
+  const items = ['first', 'second'].map((name) => ({
+    root_dir: fs.mkdtempSync(path.join(dir, name)),
+    origin: 'https://example.invalid',
+    identity: name
+  }));
+  const results = Object.fromEntries(
+    items.map(({ root_dir }) => [root_dir, { reason: null }])
+  );
+  const file = path.join(dir, 'worker-history.json');
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ version: 1, profile: 'dev', workspaces: [items[0]] }),
+    { mode: 0o600 }
+  );
+
+  const partial = confirmedRoots(dir, items, results);
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ version: 1, profile: 'dev', workspaces: [] })
+  );
+  const empty = confirmedRoots(dir, items, results);
+
+  expect(partial).toBe(1);
+  expect(empty).toBe(0);
+});
+
+test('hold-reentry leaves registration unreserved for a read-only relay directory', async () => {
+  const { registerHistory } = await import('./worker-hold-rollout.js');
+  const dir = fs.realpathSync(
+    fs.mkdtempSync(path.join(String(process.env.XDG_STATE_HOME), 'owner-'))
+  );
+  const relay_dir = fs.mkdtempSync(path.join(dir, 'relay-'));
+  const options = {
+    dir,
+    relay_dir,
+    now: Date.now,
+    active: async () => [dir],
+    verify: async () => true,
+    approved: [
+      { root_dir: dir, origin: 'https://example.invalid', identity: 'id' }
+    ]
+  };
+  const access = fs.accessSync;
+  const readonly = vi
+    .spyOn(fs, 'accessSync')
+    .mockImplementation((file, mode) => {
+      if (file === relay_dir && mode === fs.constants.W_OK) {
+        throw Object.assign(new Error('read-only relay'), { code: 'EACCES' });
+      }
+      access(file, mode);
+    });
+
+  await expect(registerHistory(options)).rejects.toMatchObject({
+    code: 'EACCES'
+  });
+  readonly.mockRestore();
+
+  expect(fs.existsSync(path.join(dir, 'registration.json'))).toBe(false);
+  expect(fs.readdirSync(relay_dir)).toEqual([]);
+  expect((await registerHistory(options)).registered).toEqual(options.approved);
+});
+
+test('hold-reentry registers only approved, still visible roots once and keeps the deadline on withdrawal', async () => {
+  const { registerHistory } = await import('./worker-hold-rollout.js');
+  const dir = fs.mkdtempSync(
+    path.join(String(process.env.XDG_STATE_HOME), 'owner-')
+  );
+  const relay_dir = fs.mkdtempSync(path.join(dir, 'relay-'));
+  const file = path.join(relay_dir, 'worker-history.json');
+  const roots = ['one', 'two', 'hidden', 'new', 'gone'].map((name) => {
+    const root = path.join(dir, name);
+    fs.mkdirSync(root);
+    return root;
+  });
+  const origin = 'https://example.invalid';
+  const approved = [0, 1, 2, 4].map((i) => ({
+    root_dir: roots[i],
+    origin,
+    identity: 'id'
+  }));
+  const options = {
+    dir,
+    relay_dir,
+    approved,
+    now: () => 1_000,
+    active: async () => [...roots.slice(0, 2), roots[0], roots[3]],
+    verify: async () => true
+  };
+
+  const result = await registerHistory(options);
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
+    version: 1,
+    profile: 'dev',
+    workspaces: roots.slice(0, 2).map((root_dir) => ({ root_dir, origin }))
+  });
+  fs.unlinkSync(file);
+  const recovery = await registerHistory({ ...options, now: () => 10_000 });
+
+  expect(result.deadline).toBe(121_000);
+  expect(recovery.deadline).toBe(result.deadline);
+  expect(recovery.registered).toEqual([]);
+  expect(fs.existsSync(file)).toBe(false);
+});
+
+test.each(['worker-history.json', 'worker-topics.json'])(
+  'hold-reentry never replaces a concurrent %s',
+  async (name) => {
+    const { registerHistory } = await import('./worker-hold-rollout.js');
+    const dir = fs.mkdtempSync(
+      path.join(String(process.env.XDG_STATE_HOME), 'private-')
+    );
+    const relay_dir = fs.mkdtempSync(path.join(dir, 'relay-'));
+    const file = path.join(relay_dir, name);
+    const root_dir = dir;
+    const bytes = JSON.stringify({
+      version: 1,
+      profile: 'dev',
+      workspaces: []
+    });
+
+    const result = await registerHistory({
+      dir,
+      relay_dir,
+      approved: [
+        { root_dir, origin: 'https://example.invalid', identity: 'id' }
+      ],
+      now: () => 1,
+      active: async () => [root_dir],
+      verify: async () => {
+        if (!fs.existsSync(file)) {
+          fs.writeFileSync(file, bytes, { mode: 0o600 });
+        }
+        return true;
+      }
+    });
+
+    expect(result.registered).toEqual([]);
+    expect(fs.readdirSync(relay_dir)).toEqual([name]);
+    expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
+  }
+);
+
+test('hold-reentry leaves an excluded and a duplicate root untouched beside a registered root', async () => {
+  const { registerHistory } = await import('./worker-hold-rollout.js');
+  const dir = fs.realpathSync(
+    fs.mkdtempSync(path.join(String(process.env.XDG_STATE_HOME), 'private-'))
+  );
+  const relay_dir = fs.mkdtempSync(path.join(dir, 'relay-'));
+  const file = path.join(relay_dir, 'worker-history.json');
+  const approved = ['first', 'second', 'third'].map((name) => ({
+    root_dir: fs.mkdtempSync(path.join(dir, name)),
+    origin: 'https://example.invalid',
+    identity: 'id'
+  }));
+  const bytes = JSON.stringify({
+    version: 1,
+    profile: 'dev',
+    workspaces: [approved[0], approved[1], approved[1]]
+  });
+  fs.writeFileSync(file, bytes, { mode: 0o600 });
+
+  const result = await registerHistory({
+    dir,
+    relay_dir,
+    now: Date.now,
+    approved,
+    active: async () => approved.map(({ root_dir }) => root_dir),
+    verify: async () => true
+  });
+
+  expect(result.registered).toEqual([approved[0]]);
+  expect(fs.readFileSync(file, 'utf8')).toBe(bytes);
+});
+
+test('hold-reentry refuses registration if visibility cannot be rechecked', async () => {
+  const { registerHistory } = await import('./worker-hold-rollout.js');
+  const dir = fs.mkdtempSync(
+    path.join(String(process.env.XDG_STATE_HOME), 'private-')
+  );
+  const relay_dir = fs.mkdtempSync(path.join(dir, 'relay-'));
+  const active = vi
+    .fn()
+    .mockResolvedValueOnce([dir])
+    .mockRejectedValueOnce(new Error('unavailable'));
+
+  const result = registerHistory({
+    dir,
+    relay_dir,
+    now: Date.now,
+    active,
+    verify: async () => true,
+    approved: [
+      { root_dir: dir, origin: 'https://example.invalid', identity: 'id' }
+    ]
+  });
+
+  await expect(result).rejects.toThrow('unavailable');
+  expect(fs.readdirSync(relay_dir)).toEqual([]);
 });
 
 test('rechecks the hub cursor after a rejected prepare without changing the worker history boundary', async () => {

@@ -492,7 +492,7 @@ const DONE_KIND_LABELS = {
  * @property {number|null} turn_state_since
  * @property {{ text: string, at: number|null }|null} last_message
  * @property {string} [codex_limit_reason]
- * @property {{ processed_message_at: number|null, result: { kind: string }|null }|null} [conversation]
+ * @property {{ processed_message_at: number|null, result: { kind: string }|null, reentry?: true|'unconfirmed' }|null} [conversation]
  * - The server's same-session conversation state (UI-nuwy §3.3), read only
  * by the badge tail.
  * @property {import('../../../server/worker/startup-wait.js').StartupWait|null} [startup_wait]

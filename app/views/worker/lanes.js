@@ -2058,6 +2058,18 @@ function interactiveTurnWord(view) {
   }
   const conversation = view.conversation;
   if (conversation) {
+    if (conversation.reentry === 'unconfirmed') {
+      return { word: '원래 창 확인 필요', timed: false };
+    }
+    if (conversation.reentry) {
+      return {
+        word:
+          conversation.result?.kind === 'hold' && view.turn_state !== 'question'
+            ? '보류'
+            : '답 대기',
+        timed: false
+      };
+    }
     if (conversation.result?.kind === 'takeover') {
       return { word: '직접 마무리 중', timed: false };
     }

@@ -778,6 +778,8 @@
  * gone.
  *
  * @typedef {Object} ConversationState
+ * @property {import('./conversation-reentry.js').Reentry} [reentry]
+ * @property {string} [answer_receipt]
  * @property {boolean} [early_diagnosis]
  * @property {string} stop - The `대화 사유` the entry block printed.
  * @property {string|null} wait_id - The external wait an 외부 작업 완료
@@ -5268,6 +5270,16 @@ function normalizeConversation(raw) {
   const conflict_target = normalizeReverifyPair(raw.conflict_target);
   return {
     stop: raw.stop,
+    ...(isRecord(raw.reentry)
+      ? {
+          reentry: /** @type {import('./conversation-reentry.js').Reentry} */ (
+            raw.reentry
+          )
+        }
+      : {}),
+    ...(typeof raw.answer_receipt === 'string'
+      ? { answer_receipt: raw.answer_receipt }
+      : {}),
     ...(conflict_target ? { conflict_target } : {}),
     ...(raw.early_diagnosis === true ? { early_diagnosis: true } : {}),
     wait_id: stringOrNullValue(raw.wait_id),

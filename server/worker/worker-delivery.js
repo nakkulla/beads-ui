@@ -62,6 +62,15 @@ export async function workerHub(operation, payload) {
   if (operation === 'capabilities') {
     return command(executable, [operation]);
   }
+  if (operation === 'answer-evidence' || operation === 'declaration') {
+    return command(executable, [
+      ...(operation === 'declaration'
+        ? ['provenance', operation, payload.session_id]
+        : [operation, payload.session_id, '--agent', payload.agent]),
+      '--transcript',
+      payload.file
+    ]);
+  }
   if (operation === 'owner-answer') {
     return command(
       'python3',

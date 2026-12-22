@@ -778,6 +778,19 @@ export function tileResolveFields(
     item.continuity?.phase === 'conversation' &&
     item.run_state === 'running'
   ) {
+    if (
+      item.continuity.question ||
+      ['hold', 'awaiting_answer'].includes(item.continuity.disposition)
+    ) {
+      return {
+        resolve_action: true,
+        resolve_enabled: !resolve_pending,
+        resolve_title:
+          item.continuity.disposition === 'hold'
+            ? '원래 창에서 미결 질문만 다시 묻습니다'
+            : '원래 창에서 질문에 답하세요'
+      };
+    }
     return {
       handoff_action: true,
       handoff_enabled: !item.continuity.question && !handoff_pending,
@@ -859,6 +872,18 @@ export function tileResolveFields(
   }
   // A `worker-ineligible` Bead never continues headless (UI-lbm5 §4.5): its
   // failure rows carry no `[워커로 이어가기]`.
+  const original = liveConversations(item.interactive_sessions).find(
+    (view) =>
+      view.kind === 'inquiry' &&
+      (view.conversation?.reentry || view.conversation?.result?.kind === 'hold')
+  );
+  if (original) {
+    return {
+      resolve_action: true,
+      resolve_enabled: !resolve_pending,
+      resolve_title: original.conversation.stop + ' · 원래 창에서 직접 답하세요'
+    };
+  }
   const handoff = isWorkerIneligible(item.labels) ? null : handoffAction(item);
   const external = projectedAction(item, SESSION_CONTINUE_OP, 'external_job');
   const reasons = Array.isArray(item.wait_reasons) ? item.wait_reasons : [];

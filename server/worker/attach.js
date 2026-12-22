@@ -4484,6 +4484,14 @@ export async function conversationHandoffWorker(workspace_root, input) {
   return att.scheduler.conversationHandoff(keyFor(workspace_root), input);
 }
 
+/** @param {string} root
+ * @param {import('./scheduler.js').ReentryClick} input
+ */
+export async function reenterWorkerConversation(root, input) {
+  const key = keyFor(root);
+  return ATTACHMENTS.get(key)?.scheduler.reenterConversation(key, input);
+}
+
 /**
  * Pull one runner's provider recovery probes forward (`↻ 지금 프로브`, release
  * spec §3.3). `since` is a CAS on the hold the button was drawn against, but
