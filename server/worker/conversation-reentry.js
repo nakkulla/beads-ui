@@ -193,7 +193,10 @@ export async function freshAnswer(
       agent === 'agy' &&
       raw.type === 'PLANNER_RESPONSE' &&
       Array.isArray(raw.tool_calls) &&
-      raw.tool_calls.some((call) => call?.name === 'ask_question')
+      raw.tool_calls.some(
+        (/** @type {{name?:string}|null} */ call) =>
+          call?.name === 'ask_question'
+      )
     ) {
       request =
         raw.tool_calls.length === 1 && Number.isSafeInteger(raw.step_index)

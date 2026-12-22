@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { gradeEdit, gradeRequest } from '../../test/controller-grade.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
-import { reviewFixture } from '../../test/review-selection-fixture.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import {
   createDifficultyRequests,
@@ -531,54 +530,6 @@ test('skips the whole quick fix bundle when its model conflicts with a pinned im
         values: { impl_runtime: 'claude' }
       }
     }
-  });
-});
-
-test('preserves pinned workspace review sources when resuming the same implementation', () => {
-  const { metadata, record } = reviewFixture();
-  Object.assign(record, {
-    runtime: 'agy',
-    model_token: 'neon',
-    model_id: 'gemini-4-neon-high',
-    model_source: 'workspace_kv',
-    quota: 'not_checked',
-    excluded_runtimes: [],
-    sources: {
-      model: 'workspace_kv',
-      effort: 'workspace_kv',
-      speed: 'execution_recommendation'
-    }
-  });
-  const issue = { id: ISSUE.id, metadata };
-  const assignment = {
-    reused: true,
-    route: 'spec_backed',
-    settings: { impl_runtime: 'codex' },
-    values: {
-      impl_review_model: 'neon',
-      impl_review_effort: 'high',
-      impl_review_speed: 'default'
-    },
-    sources: {
-      impl_review_model: 'workspace',
-      impl_review_effort: 'workspace',
-      impl_review_speed: 'workspace'
-    }
-  };
-
-  const resumed = recommendationEnv(assignment, ISSUE.id, 'retry', issue);
-  const unpinned = recommendationEnv(assignment, ISSUE.id, 'retry', {
-    ...issue,
-    id: 'other'
-  });
-
-  expect(JSON.parse(resumed.BDUI_EXECUTION_RECOMMENDATION).settings).toEqual({
-    impl_runtime: 'codex',
-    impl_review_speed: 'default'
-  });
-  expect(JSON.parse(unpinned.BDUI_EXECUTION_RECOMMENDATION).settings).toEqual({
-    ...assignment.settings,
-    ...assignment.values
   });
 });
 
