@@ -201,6 +201,7 @@ import {
   isRetryableRefusal,
   recoveredSharedRefusal
 } from './continuation-refusal.js';
+import { freshAnswer, holdBoundary } from './conversation-reentry.js';
 import { cpuStart } from './cpu-start.js';
 import * as default_delegation_monitor from './delegation-monitor.js';
 import { difficultyBead, recommendationEnv } from './difficulty.js';
@@ -450,7 +451,11 @@ import {
   readSpecAuthoringReady,
   reserveToolRepair
 } from './spec-authoring.js';
-import { sameStaleIdentity, staleResidueIntact } from './stale-work.js';
+import {
+  sameStaleIdentity,
+  staleResidueIntact,
+  staleResidueIntactAcrossBases
+} from './stale-work.js';
 import {
   STARTUP_WAIT_LABELS,
   isStartupWaitKind,
@@ -492,7 +497,9 @@ import {
   providerWaitResumeSchedule
 } from './wait-judgment.js';
 import * as default_work_recovery_policy from './work-recovery-policy.js';
+import { workerHub } from './worker-delivery.js';
 import { createWorkerSession, sessionQuiescent } from './worker-session.js';
+/** @typedef {{bead_id:string,attempt_id:string,revision:number,kind:'session_lane'|'inquiry',launched_at:number,beforeFocus:(pane:string)=>Promise<unknown>}} ReentryClick */
 import { publishWorkspaceActivity } from './workspace-activity.js';
 import { branchForBead, readRebaseBranch } from './worktree.js';
 
@@ -717,7 +724,13 @@ const WORKFLOW_MODE_SOURCE_STAMP_COMMAND =
  * @property {boolean} can_backup_fresh
  * @property {StaleWorkIdentity} identity
  */
-/** @typedef {{wait: Attempt, failure: Attempt, identity: StaleWorkIdentity}} PrerequisiteRetry */
+/**
+ * `identities` holds one recorded identity per distinct base in the failure
+ * chain. Records from different bases cannot prove each other's content, so
+ * the dispatch must match the live worktree against every one of them.
+ *
+ * @typedef {{wait: Attempt, failure: Attempt, identities: StaleWorkIdentity[]}} PrerequisiteRetry
+ */
 /**
  * The external-wait resume a residue disposition failure happened inside
  * (UI-68r5 §3.1): its wait and resume mode, so a rerun replays that resume.
@@ -2163,6 +2176,7 @@ export function interactiveTurnState(running, attention) {
  *   reconcileInteractiveSessions: (workspace: string) => Promise<void>,
  *   observeCodexRejection: (workspace:string,attempt_id:string)=>Promise<void>,
  *   conversationHandoff: (workspace: string, input: { bead_id: string, attempt_id: string|null }) => Promise<{ ok: boolean, reason: string|null, pending?: boolean }>,
+ *   reenterConversation: (workspace:string, input:ReentryClick) => Promise<any>,
  *   sweepClosedQueue: (workspace: string, statuses: Record<string, string>) => void,
  *   activeBeadIds: (workspace: string) => Set<string>,
  *   externalProtectedBeadIds: (workspace: string) => Set<string>,
@@ -9911,6 +9925,14 @@ export function createScheduler(deps) {
       if (dispositionKindOf(workspace, attempt_id)) {
         return;
       }
+      if (
+        attempt.cause_detail?.conversation?.ended_by === 'hold' &&
+        !attempt.cause_detail?.tool_failure &&
+        (!attempt.worker_decision ||
+          attempt.worker_decision.outcome?.action === 'ask')
+      ) {
+        return;
+      }
       // A session-lane attempt that settled while its window is still open
       // already has the window a person enters (UI-lbm5 §4.4): no inquiry.
       const live_session =
@@ -16157,6 +16179,7 @@ export function createScheduler(deps) {
     if (
       !conversation ||
       record.state !== 'live' ||
+      conversation.reentry ||
       conversation.handoff ||
       conversation.result
     ) {
@@ -16889,6 +16912,264 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {Inquiry} record
+   * @param {Attempt} attempt
+   */
+  function conversationFile(record, attempt) {
+    if (!record.session_id) {
+      return '';
+    }
+    const resolver = deps.resolveSessionFile || defaultResolveSessionFile;
+    const location = resolver(
+      {
+        provider: record.provider,
+        session_id: record.session_id,
+        host: os.hostname(),
+        index: 0
+      },
+      {
+        home_dir: deps.homeDir,
+        hostname: os.hostname(),
+        ...(record.kind === SESSION_LANE_KIND
+          ? { sessions_root: sessionLaneSessionsRoot(attempt) || undefined }
+          : {})
+      }
+    );
+    return location.locality === 'local' && location.file ? location.file : '';
+  }
+
+  /**
+   * Persist the input boundary with the decision, before any later observation
+   * can see the next turn. A missing transcript keeps the guard in force.
+   *
+   * @param {Inquiry} record
+   * @param {Attempt} attempt
+   * @param {number} round
+   * @returns {import('./conversation-reentry.js').Reentry}
+   */
+  function nextBoundary(record, attempt, round) {
+    try {
+      return holdBoundary(conversationFile(record, attempt), record, round);
+    } catch {
+      return { round };
+    }
+  }
+
+  /**
+   * The unreadable interval cannot prove any reply. Establish a conservative
+   * starting point before accepting later input even if no new result arrived.
+   *
+   * @param {string} workspace
+   * @param {string} key
+   * @param {Inquiry} record
+   * @param {Attempt} attempt
+   */
+  function recoverBoundary(workspace, key, record, attempt) {
+    const prior = record.conversation.reentry;
+    if (!prior || prior.opening_id || prior.cursor !== undefined) {
+      return false;
+    }
+    const reentry = nextBoundary(record, attempt, prior.round);
+    if (reentry.cursor !== undefined) {
+      patchInteractiveRecord(workspace, key, record, {
+        conversation: { ...record.conversation, reentry }
+      });
+    }
+    return true;
+  }
+
+  /** @param {string} workspace
+   * @param {Inquiry} record
+   * @param {Attempt} attempt
+   */
+  function sameAnswerOwner(workspace, record, attempt) {
+    const queue = deps.store.snapshot(workspace);
+    const current = latestImplementationAttempt(queue, record.bead_id);
+    const original =
+      queue.interactive_sessions[record.bead_id + ':' + record.kind];
+    return (
+      current?.attempt_id === record.attempt_id &&
+      current.status === attempt.status &&
+      current.status !== 'paused' &&
+      !current.control &&
+      !current.withdrawn &&
+      !current.hub_close_intent &&
+      !discardActive(queue, current) &&
+      current.session_id === attempt.session_id &&
+      isOpenConversation(original) &&
+      original.state === 'live' &&
+      original.session_id === record.session_id &&
+      original.pane_id === record.pane_id &&
+      original.launched_at === record.launched_at &&
+      original.attempt_id === record.attempt_id &&
+      isDeepStrictEqual(original.conversation, record.conversation)
+    );
+  }
+
+  /**
+   * @param {Inquiry} record
+   * @param {Attempt} attempt
+   * @param {import('./queue-store.js').InteractiveLastMessage} message
+   * @param {string|null} [question_id]
+   */
+  async function answerFor(record, attempt, message, question_id) {
+    const prior = record.conversation.reentry;
+    if (
+      !prior ||
+      !attempt ||
+      record.attempt_id !== attempt.attempt_id ||
+      record.bead_id !== attempt.bead_id ||
+      attempt.withdrawn ||
+      attempt.control ||
+      (record.mode === 'resume' && attempt.session_id !== record.session_id)
+    ) {
+      return null;
+    }
+    try {
+      return await freshAnswer(
+        conversationFile(record, attempt),
+        record,
+        prior,
+        message,
+        delivery?.hub || workerHub,
+        question_id
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {ReentryClick} input
+   */
+  function reenterConversation(workspace, input) {
+    return withInteractiveLock(workspace, async () => {
+      const { bead_id, attempt_id, kind } = input;
+      const queue = deps.store.snapshot(workspace);
+      const attempt = latestImplementationAttempt(queue, bead_id);
+      const record = queue.interactive_sessions[bead_id + ':' + kind];
+      const retained = kind === SESSION_LANE_KIND;
+      if (
+        !deps.interactiveLauncher ||
+        queue.revision !== input.revision ||
+        !attempt ||
+        attempt.attempt_id !== attempt_id ||
+        attempt.withdrawn ||
+        attempt.control ||
+        attempt.hub_close_intent ||
+        discardActive(queue, attempt) ||
+        !isOpenConversation(record) ||
+        record.state !== 'live' ||
+        record.attempt_id !== attempt_id ||
+        !record.session_id ||
+        (record.mode === 'resume' &&
+          record.session_id !== attempt.session_id) ||
+        record.launched_at !== input.launched_at ||
+        record.conversation.handoff
+      ) {
+        return null;
+      }
+      const row = retained
+        ? readHubRecord(
+            hubAttemptDirectory(workspace, attempt_id),
+            'control.json',
+            attempt_id
+          )
+        : null;
+      if (
+        retained &&
+        (!liveSession ||
+          !row?.active ||
+          row.paused ||
+          row.close_reason ||
+          attempt.status !== 'running' ||
+          row.phase !== 'conversation' ||
+          row.session_id !== record.session_id ||
+          row.session_id !== attempt.session_id ||
+          row.pane !== record.pane_id ||
+          row.worktree !== record.cwd ||
+          row.bead_id !== bead_id ||
+          row.root_dir !== workspace)
+      ) {
+        return null;
+      }
+      if (!retained) {
+        const listed =
+          await deps.interactiveLauncher.listPanesExtended(INQUIRY_PANE_MARKER);
+        const matches = listed.ok
+          ? listed.rows.filter(
+              (pane) => pane.key === bead_id && pane.dead === '0'
+            )
+          : [];
+        const pane = matches[0];
+        if (
+          matches.length !== 1 ||
+          pane.pane !== record.pane_id ||
+          pane.session_id !== record.session_id ||
+          pane.agent_runtime !== record.provider ||
+          !pane.cwd ||
+          !record.cwd ||
+          path.resolve(pane.cwd) !== path.resolve(record.cwd)
+        ) {
+          return null;
+        }
+      }
+      const focused = await deps.interactiveLauncher.focusRunning(
+        {
+          marker: retained ? ATTEMPT_PANE_MARKER : INQUIRY_PANE_MARKER,
+          key: retained ? attempt_id : bead_id,
+          placement: 'user',
+          tmux_session: record.tmux_session,
+          window_name: record.tmux_window
+        },
+        async (pane) => {
+          if (
+            pane !== record.pane_id ||
+            deps.store.snapshot(workspace).revision !== input.revision
+          ) {
+            throw new Error('record_changed');
+          }
+          await input.beforeFocus(pane);
+        }
+      );
+      if (
+        !focused.ok ||
+        focused.outcome?.session !== 'already_running' ||
+        focused.outcome.pane_id !== record.pane_id
+      ) {
+        return null;
+      }
+      if (
+        retained &&
+        liveSession &&
+        !row.question_id &&
+        row.disposition === 'hold' &&
+        deps.store.snapshot(workspace).revision === input.revision
+      ) {
+        if (!record.conversation.reentry) {
+          const reentry = nextBoundary(record, attempt, row.round + 1);
+          if (
+            reentry.cursor === undefined ||
+            reentry.cursor !== row.cursor ||
+            !patchInteractiveRecord(workspace, bead_id + ':' + kind, record, {
+              conversation: { ...record.conversation, reentry }
+            })
+          ) {
+            return null;
+          }
+        }
+        await liveSession.observe(attempt_id, {
+          expected: row,
+          reenter: true,
+          shared: hasVerificationOffer({ [attempt_id]: attempt })
+        });
+      }
+      return focused.outcome;
+    });
+  }
+
+  /**
    * Reserve a `button` handoff on a live conversation and close its window
    * (UI-nuwy §3.6, UI-3713 §3.3 창 살아 있음): the record turns into the
    * same handoff a result line would have reserved — a failure conversation
@@ -17000,7 +17281,11 @@ export function createScheduler(deps) {
       ) {
         if (
           original.continuity.phase !== 'conversation' ||
-          original.continuity.question
+          original.continuity.question ||
+          ['hold', 'awaiting_answer'].includes(
+            original.continuity.disposition || ''
+          ) ||
+          original.worker_decision?.outcome?.action === 'ask'
         ) {
           return { ok: false, reason: 'not_awaiting_answer' };
         }
@@ -17013,6 +17298,7 @@ export function createScheduler(deps) {
           !row?.active ||
           row.request ||
           row.phase !== 'conversation' ||
+          ['hold', 'awaiting_answer'].includes(row.disposition) ||
           !row.turn ||
           row.question_id
         ) {
@@ -19473,6 +19759,21 @@ export function createScheduler(deps) {
         return;
       }
       const record = { ...original };
+      if (recoverBoundary(workspace, key, record, current)) {
+        return;
+      }
+      if (
+        !record.conversation.reentry &&
+        (row.disposition === 'hold' || row.disposition === 'awaiting_answer')
+      ) {
+        patchInteractiveRecord(workspace, key, record, {
+          conversation: {
+            ...record.conversation,
+            reentry: nextBoundary(record, current, row.round + 1)
+          }
+        });
+        return;
+      }
       const message = readSessionLaneMessage(
         {
           ...current,
@@ -19501,7 +19802,8 @@ export function createScheduler(deps) {
         return;
       }
       const conversation = record.conversation;
-      if (identity !== conversation.processed_result_identity) {
+      const fresh = identity !== conversation.processed_result_identity;
+      if (fresh) {
         if (
           answer.status === 'reused' ||
           (conversation.processed_message_at &&
@@ -19514,8 +19816,33 @@ export function createScheduler(deps) {
         if (row.result_record_version === 1 && !confirmation) {
           return;
         }
+        const prior = conversation.reentry;
+        const reply =
+          prior && message
+            ? await answerFor(record, current, message, row.last_question_id)
+            : null;
+        if (
+          prior &&
+          (!sameAnswerOwner(workspace, record, current) ||
+            !liveSession.stillAwaiting(attempt_id, row))
+        ) {
+          return;
+        }
+        if (
+          (prior ||
+            row.disposition === 'hold' ||
+            row.disposition === 'awaiting_answer') &&
+          !reply
+        ) {
+          return;
+        }
         const next = {
           ...conversation,
+          reentry:
+            answer.kind === 'hold'
+              ? nextBoundary(record, current, row.round + 1)
+              : undefined,
+          ...(reply ? { answer_receipt: reply } : {}),
           result_record_version: row.result_record_version,
           result_record_row: bead_id,
           prerequisite_handoff: row.prerequisite_handoff,
@@ -19592,7 +19919,7 @@ export function createScheduler(deps) {
         });
         return;
       }
-      if (row.disposition !== 'hold') {
+      if (fresh || row.disposition !== 'hold') {
         await liveSession.observe(attempt_id, {
           disposition: 'hold',
           expected: row
@@ -24833,12 +25160,19 @@ export function createScheduler(deps) {
           null,
           conversation.handback_allowed === true
         );
-      } else if (kind !== 'hold') {
+      } else if (kind !== 'hold' && !conversation.reentry) {
         stampConversationEnd(
           workspace,
           record.attempt_id,
           record.launched_at,
           'pane_gone'
+        );
+      } else if (conversation.reentry) {
+        stampConversationEnd(
+          workspace,
+          record.attempt_id,
+          record.launched_at,
+          'hold'
         );
       }
       ended(
@@ -24966,6 +25300,29 @@ export function createScheduler(deps) {
      */
     async function processConversationMessage(key, record, gone = false) {
       const conversation = record.conversation;
+      const attempt = record.attempt_id
+        ? deps.store.snapshot(workspace).attempts[record.attempt_id]
+        : null;
+      const human =
+        record.kind === 'inquiry' &&
+        attempt &&
+        !attempt.cause_detail?.tool_failure &&
+        (!attempt.worker_decision ||
+          attempt.worker_decision.outcome?.action === 'ask');
+      const held =
+        human && conversation.result?.kind === 'hold' && !conversation.handoff;
+      if (human && recoverBoundary(workspace, key, record, attempt)) {
+        return;
+      }
+      if (held && !conversation.reentry) {
+        patchInteractiveRecord(workspace, key, record, {
+          conversation: {
+            ...conversation,
+            reentry: nextBoundary(record, attempt, 1)
+          }
+        });
+        return;
+      }
       // The record is an open conversation already: `holdsTakeover` minus
       // that part, written out so the record type is not narrowed away.
       const reopenable =
@@ -24974,7 +25331,11 @@ export function createScheduler(deps) {
         await settleBeforeClose(key, record);
         return;
       }
-      if ((conversation.handoff || conversation.result) && !reopenable) {
+      if (
+        (conversation.handoff || conversation.result) &&
+        !reopenable &&
+        !held
+      ) {
         // A window that did not take the close is asked again.
         if (
           record.state === 'live' &&
@@ -25097,6 +25458,24 @@ export function createScheduler(deps) {
           : !recorded || outcome?.status === 'unhandled'
             ? parseConversationResult(message.first_line ?? message.text)
             : null;
+      if (read && (held || conversation.reentry)) {
+        const latest = latestImplementationAttempt(
+          deps.store.snapshot(workspace),
+          record.bead_id
+        );
+        const reply = latest && (await answerFor(record, latest, message));
+        if (!latest || !sameAnswerOwner(workspace, record, latest)) {
+          return;
+        }
+        if (!reply) {
+          patchInteractiveRecord(workspace, key, record, {
+            conversation: processed
+          });
+          return;
+        }
+        processed.answer_receipt = reply;
+        delete processed.reentry;
+      }
       if (
         record.shared_kind &&
         read &&
@@ -25290,6 +25669,13 @@ export function createScheduler(deps) {
       }
       if (parsed) {
         next.result = { kind: parsed.kind, line: parsed.line, at };
+        if (human && parsed.kind === 'hold') {
+          next.reentry = nextBoundary(
+            record,
+            attempt,
+            (conversation.reentry?.round || 0) + 1
+          );
+        }
       }
       if (parsed?.kind === 'handoff') {
         next.handback_allowed = false;
@@ -25346,6 +25732,16 @@ export function createScheduler(deps) {
           }
           return;
         }
+        if (record.kind === 'inquiry' && next.answer_receipt) {
+          appendTimeline({
+            bead_id: record.bead_id,
+            ...(record.attempt_id ? { attempt_id: record.attempt_id } : {}),
+            kind: 'interactive_session',
+            seq: 'inquiry:legacy-return:' + record.launched_at,
+            summary:
+              '구형 문의 창은 작업 권한을 전환할 수 없어 종료 확인 뒤 기존 시도의 세션과 작업 폴더에서 이어갑니다.'
+          });
+        }
         await closeConversationWindow(workspace, key, record);
       } else if (parsed?.kind === 'hold' || parsed?.kind === 'fix_wait') {
         if (record.kind === 'inquiry') {
@@ -25356,7 +25752,9 @@ export function createScheduler(deps) {
             'hold'
           );
         }
-        await closeConversationWindow(workspace, key, record);
+        if (!human || parsed.kind !== 'hold') {
+          await closeConversationWindow(workspace, key, record);
+        }
       } else if (parsed?.kind === 'takeover') {
         notifyLifecycle('conversationTakeover', { bead_id: record.bead_id });
       }
@@ -25917,7 +26315,9 @@ export function createScheduler(deps) {
         const message = reader({
           provider: record.provider,
           file: location.file,
-          ...(record.shared_kind ? { opening_id: record.opening_id } : {}),
+          ...(record.shared_kind || record.conversation?.reentry?.opening_id
+            ? { opening_id: record.opening_id }
+            : {}),
           ...(record.conversation?.result_record_version === 1 &&
           record.conversation.result_record_row
             ? {
@@ -26130,6 +26530,39 @@ export function createScheduler(deps) {
                 pane.pane === record.pane_id &&
                 muxOf(pane.mux) === muxOf(record.mux)
             ) ?? live_rows.find((row) => !row.attempt_id));
+      if (
+        record.kind === 'inquiry' &&
+        pane_row &&
+        record.settled_at === null &&
+        (record.conversation?.reentry ||
+          record.conversation?.result?.kind === 'hold')
+      ) {
+        if (
+          live_rows.length !== 1 ||
+          pane_row.pane !== record.pane_id ||
+          muxOf(pane_row.mux) !== muxOf(record.mux) ||
+          (pane_row.session_id &&
+            record.session_id &&
+            pane_row.session_id !== record.session_id) ||
+          (pane_row.agent_runtime &&
+            pane_row.agent_runtime !== record.provider) ||
+          (pane_row.cwd &&
+            record.cwd &&
+            path.resolve(pane_row.cwd) !== path.resolve(record.cwd))
+        ) {
+          continue;
+        }
+        if (
+          record.state === 'exiting' &&
+          record.conversation?.result?.kind === 'hold' &&
+          !record.conversation.handoff &&
+          record.attempt_id &&
+          !deps.store.snapshot(workspace).attempts[record.attempt_id]
+            ?.cause_detail?.tool_failure
+        ) {
+          update(key, record, { state: 'live', exit_requested_at: null });
+        }
+      }
       if (
         record.shared_kind &&
         pane_row &&
@@ -26543,6 +26976,13 @@ export function createScheduler(deps) {
             : null;
         if (
           opening === 'pending' ||
+          (opening?.conversation?.reentry &&
+            (opening.attempt_id !==
+              latestImplementationAttempt(deps.store.snapshot(workspace), row)
+                ?.attempt_id ||
+              (opening.session_id && opening.session_id !== pane.session_id) ||
+              opening.provider !== pane.agent_runtime ||
+              opening.cwd !== pane.cwd)) ||
           (active &&
             (!opening ||
               opening.opening_id !== active.opening_id ||
@@ -27806,6 +28246,7 @@ export function createScheduler(deps) {
       handoff.target?.identity === 'stale_residue:' + failure.attempt_id
         ? { ...queue, interactive_sessions: others }
         : queue;
+    const identities = [identity];
     let expected = failure.attempt_id;
     for (const row of records.reverse()) {
       if (
@@ -27818,11 +28259,15 @@ export function createScheduler(deps) {
       }
       if (!expected) {
         return requiresPrerequisites(row) && row.session_id
-          ? { wait: row, failure, identity }
+          ? { wait: row, failure, identities }
           : null;
       }
       const detail = row.cause_detail;
       const residue = /** @type {StaleResidue|undefined} */ (detail?.residue);
+      const recorded = residue?.identity;
+      const same_base = identities.find(
+        (known) => known.base_oid === recorded?.base_oid
+      );
       if (
         row.attempt_id !== expected ||
         row.status !== 'failed' ||
@@ -27835,13 +28280,20 @@ export function createScheduler(deps) {
         hasFailureResumeLaunchEvidence(evidence, row.attempt_id) ||
         !residue?.can_resume ||
         residue.state !== 'unique' ||
-        !residue.identity ||
+        !recorded ||
         !sameStaleIdentity(
-          { ...identity, base_oid: residue.identity.base_oid },
-          residue.identity
+          same_base ?? {
+            ...identity,
+            base_oid: recorded.base_oid,
+            status_digest: recorded.status_digest
+          },
+          recorded
         )
       ) {
         return null;
+      }
+      if (!same_base) {
+        identities.push(recorded);
       }
       if (detail?.summary === 'prerequisite_unmet' && row.resumed_from) {
         expected = row.resumed_from;
@@ -28511,13 +28963,18 @@ export function createScheduler(deps) {
           retry_options
         );
       }
+      /**
+       * Observe the bead's worktree at a recorded base without removing it.
+       *
+       * @param {string} base
+       */
+      const observeResidueAt = (base) =>
+        /** @type {NonNullable<typeof deps.worktree.removeIfDiscardable>} */ (
+          deps.worktree.removeIfDiscardable
+        )({ repo: snap.repo, bead_id, base, preserve: true });
       feedback.update(progress, { stage: 'worktree' });
       if (stale_context) {
-        // The base may have advanced since the card was recorded. All local
-        // identity fields, including dirty and untracked bytes, must match.
-        const expected_identity = restart_from
-          ? { ...stale_context.identity, base_oid: cut_base }
-          : stale_context.identity;
+        const expected_identity = stale_context.identity;
         if (handoff) {
           const reason = await staleWorkOwnerReason(
             workspace,
@@ -28537,20 +28994,26 @@ export function createScheduler(deps) {
         }
         /** @type {WorktreeObservation} */
         let observed;
+        let intact = false;
         try {
-          observed = await deps.worktree.removeIfDiscardable({
-            repo: snap.repo,
-            bead_id,
-            base: cut_base,
-            preserve: true
-          });
+          observed = await observeResidueAt(cut_base);
+          // Only a restart may cross a base move here. Every other caller
+          // rejudges the residue once at the new base.
+          intact = restart_from
+            ? await staleResidueIntactAcrossBases(
+                expected_identity,
+                observed,
+                cut_base,
+                observeResidueAt
+              )
+            : expected_identity.base_oid === cut_base &&
+              staleResidueIntact(expected_identity, observed);
         } catch {
           await recheckStale(null, 'git_error');
           return;
         }
         if (
-          expected_identity.base_oid !== cut_base ||
-          !staleResidueIntact(expected_identity, observed) ||
+          !intact ||
           typeof expected_identity.worktree_realpath !== 'string' ||
           typeof expected_identity.branch !== 'string'
         ) {
@@ -28591,13 +29054,19 @@ export function createScheduler(deps) {
             'observe_failed'
           );
         }
+        let recovery_intact = true;
+        for (const identity of recovery?.identities ?? []) {
+          recovery_intact &&= await staleResidueIntactAcrossBases(
+            identity,
+            residue,
+            cut_base,
+            observeResidueAt
+          ).catch(() => false);
+        }
         if (
           recovery &&
           (residue.state !== 'unique' ||
-            !staleResidueIntact(
-              { ...recovery.identity, base_oid: cut_base },
-              residue
-            ) ||
+            !recovery_intact ||
             matchingResidueAttempt(residue, bead_id, resume_candidates)
               ?.attempt_id !== recovery.wait.attempt_id)
         ) {
@@ -44268,6 +44737,7 @@ export function createScheduler(deps) {
     onConditionRecheck,
     observeQuickfixDeployWaits,
     reconcileInteractiveSessions,
+    reenterConversation,
     observeCodexRejection,
     conversationHandoff,
     sweepClosedQueue,

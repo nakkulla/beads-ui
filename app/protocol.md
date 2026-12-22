@@ -721,9 +721,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `not_paused`. A pause alone never launches a conversation automatically.
   Before choosing a row, a live `interactive_sessions` record of the Bead (any
   kind) whose window is alive is focused with that kind's pane marker and the
-  reply is `session: 'already_running'`, `row: 'conversation'` — nothing
-  launches and no record or wait state changes (UI-9w5l §3.5); a record without
-  a live window falls through to the row choice. The response adds
+  reply is `session: 'already_running'`, `row: 'conversation'`. A held Worker
+  window may receive one conversation prompt on an explicit click. A draft, open
+  question or earlier reply keeps the original input intact. A live legacy
+  inquiry receives focus only. When ownership or liveness is uncertain, the
+  server returns `window_unavailable` and leaves the window in place. A
+  confirmed exit allows the usual row choice. The response adds
   `row: 'stop'|'failure'|'external'|'takeover'|'paused'|'conversation'`; an
   `external` reply carries `mode: 'session'` and `owner_tmux`, and its `command`
   is the resume command the client copies on `owner_alive`/`owner_unverified`. A
@@ -733,7 +736,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `external_resume`) launched since UI-18a5 carry `conversation`
   (`{ stop, wait_id, processed_message_at, message_excerpt, result, handoff, takeover_notified_at }`);
   `stop` is the entry block's `대화 사유` and `wait_id` names the external wait
-  an 외부 작업 완료 conversation reopened. A record without it predates the
+  an 외부 작업 완료 conversation reopened. The optional flag
+  `conversation.reentry: true` means the server requires a fresh user answer
+  before accepting a result. The value `'unconfirmed'` indicates that the
+  original transcript position is unavailable. Once readable, the server records
+  the current position and waits for new input. The transcript boundary and
+  answer receipt stay private. A record without `conversation` predates the
   contract for its kind and keeps the old rules.
 - `conversation_refusals` is a record keyed by bead id
   (`{ reason, at, kind: 'resolve'|'external_resume' }`): why the last failure or
@@ -1611,16 +1619,18 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `POST /api/worker/notice-owner/rollback` freezes the original boundary. Local
   `POST /api/worker/notice-owner/prepare` can reactivate that same boundary once
   both services have confirmed the frozen coordinates. A live session can expose
-  `continuity.disposition` as `hold` or `takeover`. Before accepting an answer
-  the Worker compares the hub's current reservation (`reply_current`,
-  `action_key`, `reply_id`, `reply_user_id`, and the SHA-256 of the exact UTF-8
-  answer text in `reply_text_sha256`) against the original message, thread,
-  session, generation, attempt and question. Shared resolutions must also match
-  the opening's `operation`, `failure_id` and `call_id`. A legacy steerable
-  window uses the public owner connection. A dedicated window accepts a late
-  Codex choice only when the hub recovers the original `closed_unanswered` call.
-  A paused choice stays private until explicit resume. Loss of the submission
-  acknowledgement permits only a status lookup using the same operation ID.
+  `continuity.disposition` as `hold`, `awaiting_answer` or `takeover`.
+  `worker-conversation-handoff` cannot approve a held or reopened question.
+  Before accepting an answer the Worker compares the hub's current reservation
+  (`reply_current`, `action_key`, `reply_id`, `reply_user_id`, and the SHA-256
+  of the exact UTF-8 answer text in `reply_text_sha256`) against the original
+  message, thread, session, generation, attempt and question. Shared resolutions
+  must also match the opening's `operation`, `failure_id` and `call_id`. A
+  legacy steerable window uses the public owner connection. A dedicated window
+  accepts a late Codex choice only when the hub recovers the original
+  `closed_unanswered` call. A paused choice stays private until explicit resume.
+  Loss of the submission acknowledgement permits only a status lookup using the
+  same operation ID.
 - `worker-attempt-pause` payload: `{ attempt_id, require_durable? }` — pauses
   (⏸) a running attempt while preserving its resumable state. Reply
   `{ attempt_id, paused, phase, reason }` exposes the durable control phase

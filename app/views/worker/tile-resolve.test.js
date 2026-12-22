@@ -11,6 +11,24 @@ import {
 
 const DISCORD_URL = 'https://discord.com/channels/1/2';
 
+test.each(['hold', 'awaiting_answer'])(
+  'hold-reentry offers only a conversation for %s',
+  (disposition) => {
+    const item = {
+      id: 'R-1',
+      run_state: 'running',
+      attempt_id: 'a',
+      continuity: { phase: 'conversation', slot: false, disposition }
+    };
+
+    const fields = tileResolveFields(item);
+
+    expect(fields.resolve_enabled).toBe(true);
+    expect(fields.handoff_enabled).toBeFalsy();
+    expect(tileResolveFields(item, true).resolve_enabled).toBe(false);
+  }
+);
+
 /**
  * @param {'inquiry'|'resolve'|'external_resume'} kind
  * @param {Record<string, any>} [over]

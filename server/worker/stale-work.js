@@ -66,3 +66,40 @@ export function staleResidueIntact(expected, observed) {
     sameStaleIdentity(expected, observed.identity)
   );
 }
+
+/**
+ * The same question when the base branch may have moved since the record.
+ *
+ * `status_digest` hashes the `base_oid` it was observed against, so digests
+ * from two bases never match even for an untouched worktree. The recorded
+ * digest is therefore proven by observing the worktree again at the recorded
+ * base; swapping only `base_oid` in the record would refuse every moved base
+ * (UI-z9me).
+ *
+ * @param {Record<string, unknown>|null|undefined} expected - Identity as recorded, never rewritten.
+ * @param {{ state?: string, owned?: boolean, identity?: Record<string, unknown>|null }|null|undefined} observed - Observation at `current_base`.
+ * @param {string} current_base
+ * @param {(base: string) => Promise<{ state?: string, owned?: boolean, identity?: Record<string, unknown>|null }>} observeAt - Non-destructive observation at another base.
+ */
+export async function staleResidueIntactAcrossBases(
+  expected,
+  observed,
+  current_base,
+  observeAt
+) {
+  if (expected?.base_oid === current_base) {
+    return staleResidueIntact(expected, observed);
+  }
+  if (typeof expected?.base_oid !== 'string') {
+    return false;
+  }
+  const at_current_base = {
+    ...expected,
+    base_oid: current_base,
+    status_digest: observed?.identity?.status_digest
+  };
+  return (
+    staleResidueIntact(at_current_base, observed) &&
+    staleResidueIntact(expected, await observeAt(expected.base_oid))
+  );
+}

@@ -6546,6 +6546,16 @@ describe('same-session conversation return (UI-nuwy)', () => {
       S1: { status: 'open', model: 'opus', effort: 'high', ...options.bead },
       ...options.beads
     };
+    const evidence = vi.fn(async (/** @type {string} */ op) =>
+      op === 'declaration'
+        ? { ok: true, protocol: 'v1', participation: 'valid' }
+        : /** @type {any} */ ({
+            ok: true,
+            session_id: 'session-original',
+            request_id: null,
+            answer_source: 'unknown'
+          })
+    );
     const env = setup({
       config,
       slots: options.slots ?? 1,
@@ -6578,11 +6588,13 @@ describe('same-session conversation return (UI-nuwy)', () => {
       ...{
         interactiveLauncher: launcher,
         readLastAssistantMessage: options.transcript_reader ?? reader,
+        workerDelivery: { hub: evidence },
         toolRepairIO: options.toolRepairIO
       }
     });
     return {
       ...env,
+      evidence,
       kind,
       provider,
       config,
@@ -8172,24 +8184,489 @@ describe('same-session conversation return (UI-nuwy)', () => {
     ).toBe('takeover');
   });
 
-  test('closes the window on a hold and keeps the attempt waiting', async () => {
+  test('hold-reentry keeps the same inquiry after a hold and later observations', async () => {
     const env = conversationEnv();
     const prior = await stopForConversation(env);
     openConversation(env, prior);
     say(env, '보류 · 내일 다시 본다');
-    await env.scheduler.reconcileInteractiveSessions(WS);
-    env.panes.rows = [];
 
     await env.scheduler.reconcileInteractiveSessions(WS);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    say(env, '인계 · 이전 답 재발행', 970);
+    await env.scheduler.reconcileInteractiveSessions(WS);
 
-    const current = attemptOf(env, prior.attempt_id);
-    expect(env.launcher.sendExit).toHaveBeenCalledOnce();
+    const store = makeQueueStore();
+    store.load(WS);
+    const after = setup({
+      store,
+      config: env.config,
+      ...{
+        interactiveLauncher: env.launcher,
+        readLastAssistantMessage: () => env.message.current
+      },
+      resolveSessionFile: () => env.transcript.location
+    });
+    await after.scheduler.reconcileInteractiveSessions(WS);
+    const restored = store.snapshot(WS);
+    const current = restored.attempts[prior.attempt_id];
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+    expect(env.launcher.killWindow).not.toHaveBeenCalled();
     expect(current.status).toBe('waiting');
-    expect(current.cause_detail.conversation.ended_by).toBe('hold');
+    expect(current.cause_detail?.conversation).toMatchObject({
+      ended_by: 'hold'
+    });
     expect(env.notify.conversationTakeover).not.toHaveBeenCalled();
     expect(children(env, prior.attempt_id)).toHaveLength(0);
-    expect(record(env)).toBeUndefined();
+    expect(restored.interactive_sessions['S1:inquiry']).toMatchObject({
+      attempt_id: prior.attempt_id,
+      session_id: 'session-original',
+      state: 'live',
+      pane_id: '%5',
+      exit_requested_at: null,
+      conversation: { result: { kind: 'hold' }, handoff: null }
+    });
   });
+
+  test('hold-reentry rejects a handoff click while a reopened inquiry needs a new decision', async () => {
+    const env = conversationEnv();
+    const prior = await stopForConversation(env);
+    openConversation(env, prior, {
+      turn_state: 'question',
+      conversation: {
+        stop: '멈춤 recovery:authority',
+        reentry: { round: 2, opening_id: 'new' }
+      }
+    });
+
+    const result = await env.scheduler.conversationHandoff(WS, {
+      bead_id: prior.bead_id,
+      attempt_id: prior.attempt_id
+    });
+
+    expect(result.ok).toBe(false);
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+  });
+
+  test.each(/** @type {const} */ (['claude', 'codex']))(
+    'hold-reentry binds a %s question response to a subsequent result only',
+    async (provider) => {
+      const env = conversationEnv({
+        provider,
+        transcript_reader: readLastAssistantMessage
+      });
+      const prior = await stopForConversation(env);
+      const session_id = 'session-original';
+      const opening_id = 'f67edbf9-df11-47d7-85aa-38c3354a0b5c';
+      openConversation(env, prior, {
+        opening_id,
+        conversation: {
+          stop: '멈춤 recovery:authority',
+          reentry: { round: 1, opening_id }
+        }
+      });
+      Object.assign(env.pane, { session_id });
+      const codex = provider === 'codex';
+      const marker = '개설 표식: ' + opening_id;
+      const text = '나중에 · 같은 답';
+      /** @param {number} at */
+      const publish = (at) => ({
+        timestamp: new Date(at).toISOString(),
+        ...(codex
+          ? {
+              type: 'event_msg',
+              payload: { type: 'agent_message', message: text }
+            }
+          : {
+              type: 'assistant',
+              sessionId: session_id,
+              message: { content: text }
+            })
+      });
+      const rows = /** @type {Record<string,any>[]} */ (
+        codex
+          ? [
+              {
+                type: 'event_msg',
+                payload: { type: 'user_message', message: marker }
+              },
+              {
+                type: 'response_item',
+                payload: {
+                  type: 'function_call',
+                  name: 'request_user_input',
+                  call_id: 'q'
+                }
+              }
+            ]
+          : [
+              {
+                type: 'user',
+                sessionId: session_id,
+                message: { content: marker }
+              },
+              {
+                type: 'assistant',
+                sessionId: session_id,
+                message: {
+                  content: [
+                    { type: 'tool_use', name: 'AskUserQuestion', id: 'q' }
+                  ]
+                }
+              }
+            ]
+      );
+      const proof = {
+        ok: true,
+        session_id,
+        request_id: 'q',
+        answer_source: 'user'
+      };
+      env.evidence.mockResolvedValue(proof);
+      rows.push(
+        publish(700),
+        codex
+          ? {
+              type: 'response_item',
+              payload: {
+                type: 'function_call_output',
+                call_id: 'q',
+                output: 'yes'
+              }
+            }
+          : {
+              type: 'user',
+              message: {
+                content: [
+                  { type: 'tool_result', tool_use_id: 'q', content: 'yes' }
+                ]
+              }
+            }
+      );
+
+      writeResultTranscript(env.transcript, rows, 701);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(record(env).conversation.result).toBeNull();
+      for (const [index, change] of [
+        { answer_source: 'unknown' },
+        { session_id: 'other' },
+        { request_id: 'old' }
+      ].entries()) {
+        env.evidence.mockResolvedValue({ ...proof, ...change });
+        rows.push(publish(710 + index));
+        writeResultTranscript(env.transcript, rows, 720 + index);
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        expect(record(env).conversation.result).toBeNull();
+      }
+      env.evidence.mockResolvedValue(proof);
+      rows.push(publish(900));
+      writeResultTranscript(env.transcript, rows, 901);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(record(env).conversation.result?.kind).toBe('hold');
+      expect(record(env).conversation.processed_message_at).toBe(900);
+      expect(env.launcher.sendExit).not.toHaveBeenCalled();
+      expect(env.launcher.killWindow).not.toHaveBeenCalled();
+    }
+  );
+
+  test('hold-reentry recognizes only a matching agy ask_question response across blank lines', async () => {
+    const env = conversationEnv({
+      provider: 'agy',
+      transcript_reader: readLastAssistantMessage
+    });
+    const prior = await stopForConversation(env);
+    const session_id = 'session-original';
+    const opening_id = 'f67edbf9-df11-47d7-85aa-38c3354a0b5c';
+    openConversation(env, prior, {
+      opening_id,
+      conversation: {
+        stop: '멈춤 recovery:authority',
+        reentry: { round: 1, opening_id }
+      }
+    });
+    Object.assign(env.pane, { session_id });
+    const rows = /** @type {any[]} */ ([
+      {
+        type: 'USER_INPUT',
+        step_index: 1,
+        content: '개설 표식: ' + opening_id
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        step_index: 2,
+        tool_calls: [
+          {
+            name: 'ask_question',
+            args: {
+              questions: [
+                { question: '진행할까요?', options: ['나중에', '진행'] }
+              ]
+            }
+          }
+        ]
+      }
+    ]);
+    env.evidence.mockResolvedValue({
+      ok: true,
+      session_id,
+      request_id: 'agy-step-2',
+      answer_source: 'user'
+    });
+    rows.push({
+      type: 'PLANNER_RESPONSE',
+      step_index: 3,
+      created_at: new Date(701).toISOString(),
+      content: '나중에 · 미확인'
+    });
+    writeResultTranscript(env.transcript, rows, 720);
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(record(env).conversation.result).toBeNull();
+    rows.push(
+      { ...rows[1], step_index: 4 },
+      { type: 'GENERIC', step_index: 5, content: 'A1: 나중에' },
+      {
+        type: 'PLANNER_RESPONSE',
+        step_index: 6,
+        created_at: new Date(900).toISOString(),
+        content: '나중에 · 새 결정'
+      }
+    );
+    env.evidence.mockResolvedValue({
+      ok: true,
+      session_id,
+      request_id: 'agy-step-4',
+      answer_source: 'user'
+    });
+    writeResultTranscript(env.transcript, rows, 910);
+    fs.writeFileSync(
+      env.transcript.location.file,
+      rows.map((entry) => JSON.stringify(entry)).join('\n\n') + '\n'
+    );
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env).conversation.result?.kind).toBe('hold');
+    expect(env.launcher.killWindow).not.toHaveBeenCalled();
+  });
+
+  test('hold-reentry binds decoded Claude text even with another block in the same millisecond', async () => {
+    const env = conversationEnv({
+      transcript_reader: readLastAssistantMessage
+    });
+    const prior = await stopForConversation(env);
+    const opening_id = 'f67edbf9-df11-47d7-85aa-38c3354a0b5c';
+    openConversation(env, prior, {
+      opening_id,
+      conversation: {
+        stop: '멈춤 recovery:authority',
+        reentry: { round: 1, opening_id }
+      }
+    });
+    const timestamp = new Date(900).toISOString();
+    writeResultTranscript(env.transcript, [
+      { type: 'user', message: { content: '개설 표식: ' + opening_id } },
+      { type: 'user', message: { content: '진행' } },
+      {
+        type: 'assistant',
+        timestamp,
+        message: { content: [{ type: 'text', text: '워커가 이어감 · 진행' }] }
+      },
+      {
+        type: 'assistant',
+        timestamp,
+        message: { content: [{ type: 'thinking', thinking: 'extra' }] }
+      }
+    ]);
+    const file = env.transcript.location.file;
+    fs.writeFileSync(
+      file,
+      fs.readFileSync(file, 'utf8').replace('워커가', '\\uc6cc\\ucee4\\uac00')
+    );
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env).conversation.handoff?.message_at).toBe(900);
+    expect(env.launcher.sendExit).toHaveBeenCalledOnce();
+  });
+
+  test('hold-reentry pins the first readable position after a missing boundary', async () => {
+    const env = conversationEnv({
+      transcript_reader: readLastAssistantMessage
+    });
+    const prior = await stopForConversation(env);
+    openConversation(env, prior, {
+      conversation: {
+        stop: '멈춤 recovery:authority',
+        reentry: { round: 2 },
+        result: { kind: 'hold', line: '나중에 · 보류', at: 601 }
+      }
+    });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    const entries = claudeResultTurn(
+      '워커가 이어감 · 이전 결정',
+      'turn-A',
+      'session-original'
+    );
+    writeResultTranscript(env.transcript, entries);
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(record(env).conversation.reentry.cursor).toBe(
+      fs.statSync(env.transcript.location.file).size
+    );
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+    writeResultTranscript(
+      env.transcript,
+      [
+        ...entries,
+        {
+          type: 'user',
+          sessionId: 'session-original',
+          message: { content: '진행' }
+        },
+        {
+          type: 'assistant',
+          sessionId: 'session-original',
+          timestamp: new Date(980).toISOString(),
+          message: { content: '워커가 이어감 · 진행' }
+        }
+      ],
+      990
+    );
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env).conversation.handoff?.message_at).toBe(980);
+    expect(env.launcher.sendExit).toHaveBeenCalledOnce();
+  });
+
+  test('hold-reentry refuses a result if the attempt pauses while checking proof', async () => {
+    const env = conversationEnv({
+      transcript_reader: readLastAssistantMessage
+    });
+    const prior = await stopForConversation(env);
+    const opening_id = 'f67edbf9-df11-47d7-85aa-38c3354a0b5c';
+    openConversation(env, prior, {
+      opening_id,
+      conversation: {
+        stop: '멈춤 recovery:authority',
+        reentry: { round: 1, opening_id }
+      }
+    });
+    writeResultTranscript(env.transcript, [
+      { type: 'user', message: { content: '개설 표식: ' + opening_id } },
+      { type: 'user', message: { content: '진행' } },
+      {
+        type: 'assistant',
+        sessionId: 'session-original',
+        timestamp: new Date(900).toISOString(),
+        message: { content: '워커가 이어감 · 진행' }
+      }
+    ]);
+    env.evidence.mockImplementationOnce(async () => {
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch: { status: 'paused' }
+      });
+      return {
+        ok: true,
+        session_id: 'session-original',
+        request_id: null,
+        answer_source: 'unknown'
+      };
+    });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env).conversation.handoff).toBeNull();
+    expect(record(env).conversation.answer_receipt).toBeUndefined();
+    expect(env.launcher.sendExit).not.toHaveBeenCalled();
+  });
+
+  test.each(['hold', 'handoff'])(
+    'hold-reentry accepts a fresh Codex %s only after a local reply',
+    async (kind) => {
+      const env = conversationEnv({
+        provider: 'codex',
+        transcript_reader: readLastAssistantMessage
+      });
+      const prior = await stopForConversation(env);
+      const session = 'session-original';
+      const opening_id = 'f67edbf9-df11-47d7-85aa-38c3354a0b5c';
+      const recorded = kind === 'handoff';
+      openConversation(env, prior, {
+        opening_id,
+        conversation: {
+          stop: '멈춤 recovery:authority',
+          result_record_version: recorded ? 1 : null,
+          result_record_row: 'UI-one',
+          reentry: { round: 1, opening_id }
+        }
+      });
+      Object.assign(env.pane, { session_id: session });
+      /** @type {Record<string,any>[]} */
+      const rows = [{ type: 'session_meta', payload: { id: session } }];
+      /** @param {number} at
+       * @param {string} input
+       * @param {string} result
+       */
+      const publish = (at, input, result) => {
+        const turn = 'turn-' + at;
+        const line =
+          result === 'handoff' ? '워커가 이어감 · 이번 결정' : '나중에 · 대기';
+        const text = recorded
+          ? line +
+            '\n' +
+            resultWire({ kind: result, target: 'UI-one', session, turn })
+          : line;
+        const timestamp = new Date(at).toISOString();
+        rows.push(
+          {
+            type: 'event_msg',
+            payload: { type: 'task_started', turn_id: turn }
+          },
+          {
+            type: 'event_msg',
+            payload: { type: 'user_message', message: input }
+          },
+          {
+            type: 'event_msg',
+            timestamp,
+            payload: { type: 'agent_message', message: text }
+          },
+          {
+            type: 'response_item',
+            timestamp,
+            payload: {
+              type: 'message',
+              role: 'assistant',
+              phase: 'final_answer',
+              content: [{ type: 'output_text', text }]
+            }
+          },
+          {
+            type: 'event_msg',
+            payload: { type: 'task_complete', turn_id: turn }
+          }
+        );
+        writeResultTranscript(env.transcript, rows, at + 1);
+      };
+
+      publish(600, '지난 답', 'hold');
+      publish(700, '개설 표식: ' + opening_id, 'hold');
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      publish(800, '[worker] conversation 원 질문', kind);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(record(env).conversation.result).toBeNull();
+      expect(env.launcher.killWindow).not.toHaveBeenCalled();
+      publish(900, kind === 'hold' ? '나중에' : '진행', kind);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(record(env).conversation.result?.kind).toBe(kind);
+      expect(env.launcher.killWindow).toHaveBeenCalledTimes(
+        kind === 'handoff' ? 1 : 0
+      );
+    }
+  );
 
   test('stamps a window that vanished without a result line as pane_gone', async () => {
     const env = conversationEnv();
@@ -51765,6 +52242,274 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     expect(env.runner.spawnOrder).toEqual(['S1']);
   });
 
+  describe('기준 이동 뒤 잔재 (UI-z9me)', () => {
+    /**
+     * A real worktree with a commit, a dirty edit and an untracked file,
+     * whose residue is recorded before `main` moves forward.
+     *
+     * @param {Record<string, any>} [config]
+     */
+    async function movedBaseEnv(config = {}) {
+      const repo = fs.realpathSync(tmp_state);
+      const worktree = createWorktreeManager({ locks: createLockManager() });
+      const cwd = worktree.pathFor(repo, 'S1');
+      /**
+       * @param {string} dir
+       * @param {string[]} args
+       */
+      const git = (dir, ...args) =>
+        execFileSync(
+          'git',
+          [
+            '-c',
+            'user.name=Fixture',
+            '-c',
+            'user.email=test@example.invalid',
+            ...args
+          ],
+          {
+            cwd: dir,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              GIT_CONFIG_GLOBAL: '/dev/null',
+              GIT_CONFIG_SYSTEM: '/dev/null',
+              GIT_CONFIG_COUNT: '0',
+              GIT_CONFIG_PARAMETERS: ''
+            }
+          }
+        ).trim();
+      const moveBase = () => {
+        git(repo, 'commit', '-q', '--allow-empty', '-m', 'main moves');
+        return git(repo, 'rev-parse', 'main');
+      };
+      const recordResidue = async () => ({
+        ...(await worktree.removeIfDiscardable({
+          repo,
+          bead_id: 'S1',
+          base: git(repo, 'rev-parse', 'main'),
+          preserve: true
+        })),
+        can_resume: true,
+        cause: 'resume_available'
+      });
+      git(repo, 'init', '-q', '-b', 'main');
+      fs.writeFileSync(path.join(repo, 'code.md'), 'original');
+      git(repo, 'add', 'code.md');
+      git(repo, 'commit', '-qm', 'base');
+      git(repo, 'worktree', 'add', '-q', '-b', 'S1', cwd);
+      git(cwd, 'commit', '-q', '--allow-empty', '-m', 'work');
+      fs.writeFileSync(path.join(cwd, 'code.md'), 'edited');
+      fs.writeFileSync(path.join(cwd, 'new.md'), 'untracked');
+      const dependencies = [{ id: 'S9', dependency_type: 'blocks' }];
+      const env = returnEnv(
+        {
+          resolveBase: async () => ({
+            ok: true,
+            base: 'main',
+            base_oid: git(repo, 'rev-parse', 'main')
+          }),
+          worktree: { removeIfDiscardable: worktree.removeIfDiscardable }
+        },
+        { repo, dependencies, ...config }
+      );
+      Object.assign(env.bd, { listDeps: async () => dependencies });
+      const head_oid = git(cwd, 'rev-parse', 'HEAD');
+      /** @param {Record<string, any>} patch */
+      const seedFailure = (patch) =>
+        seedPrior(env, {
+          bead_id: 'S1',
+          repo,
+          target_base: 'main',
+          head_oid,
+          status: 'failed',
+          cause: 'stale_work_unresolved',
+          ...patch
+        });
+      seedPrior(env, { ...checkedWait('S1'), repo, head_oid });
+      return { env, cwd, git, moveBase, recordResidue, seedFailure };
+    }
+
+    /** @type {Array<[string, (cwd: string, git: (dir: string, ...args: string[]) => string) => void]>} */
+    const CHANGES = [
+      [
+        'HEAD',
+        (cwd, git) => {
+          git(cwd, 'commit', '-q', '--allow-empty', '-m', 'other');
+        }
+      ],
+      [
+        'branch',
+        (cwd, git) => {
+          git(cwd, 'checkout', '-q', '-b', 'other');
+        }
+      ],
+      [
+        'uncommitted content',
+        (cwd) => {
+          fs.writeFileSync(path.join(cwd, 'code.md'), 'edited again');
+        }
+      ],
+      [
+        'untracked content',
+        (cwd) => {
+          fs.writeFileSync(path.join(cwd, 'new.md'), 'untracked again');
+        }
+      ]
+    ];
+
+    test('resumes the original session when only the base moved', async () => {
+      const { env, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv();
+      seedFailure({
+        attempt_id: 'registration',
+        cause_detail: {
+          summary: 'attempt_prerecord_failed',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+
+      const result = await env.scheduler.resume(WS, 'registration');
+
+      expect(result).toMatchObject({ ok: true });
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe('session-S1');
+      expect(latestAttempt(env)).toMatchObject({
+        status: 'running',
+        resumed_from: 'wait-S1'
+      });
+    });
+
+    test('follows pre-launch failures recorded at different bases', async () => {
+      const { env, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv();
+      seedFailure({
+        attempt_id: 'registration',
+        cause_detail: {
+          summary: 'attempt_prerecord_failed',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+      seedFailure({
+        attempt_id: 'retry',
+        resumed_from: 'registration',
+        cause_detail: {
+          summary: 'prerequisite_unmet',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+
+      const result = await env.scheduler.resume(WS, 'retry');
+
+      expect(result).toMatchObject({ ok: true });
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe('session-S1');
+    });
+
+    test('refuses content changed between failures at different bases', async () => {
+      const { env, cwd, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv();
+      seedFailure({
+        attempt_id: 'registration',
+        cause_detail: {
+          summary: 'attempt_prerecord_failed',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+      fs.writeFileSync(path.join(cwd, 'code.md'), 'edited between');
+      seedFailure({
+        attempt_id: 'retry',
+        resumed_from: 'registration',
+        cause_detail: {
+          summary: 'prerequisite_unmet',
+          residue: await recordResidue()
+        }
+      });
+
+      const result = await env.scheduler.resume(WS, 'retry');
+
+      expect(result).toMatchObject({
+        ok: false,
+        reason: 'worktree_identity_changed'
+      });
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
+    test.each(CHANGES)(
+      'refuses a prerequisite return whose %s changed',
+      async (_label, change) => {
+        const { env, cwd, git, moveBase, recordResidue, seedFailure } =
+          await movedBaseEnv();
+        seedFailure({
+          attempt_id: 'registration',
+          cause_detail: {
+            summary: 'attempt_prerecord_failed',
+            residue: await recordResidue()
+          }
+        });
+        moveBase();
+        change(cwd, git);
+
+        const result = await env.scheduler.resume(WS, 'registration');
+
+        expect(result).toMatchObject({
+          ok: false,
+          reason: 'worktree_identity_changed'
+        });
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    test('restarts a runner mismatch in the same worktree when only the base moved', async () => {
+      const { env, cwd, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv({ model: 'sol' });
+      seedFailure({
+        attempt_id: 'mismatch',
+        cause_detail: {
+          summary: 'runner_mismatch',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+
+      const result = await env.scheduler.resume(WS, 'mismatch');
+
+      expect(result).toMatchObject({ ok: true });
+      expect(env.runner.cwdFor('S1')).toBe(cwd);
+      expect(latestAttempt(env)).toMatchObject({
+        status: 'running',
+        resumed_from: 'mismatch'
+      });
+    });
+
+    test.each(CHANGES)(
+      'refuses a runner mismatch restart whose %s changed',
+      async (_label, change) => {
+        const { env, cwd, git, moveBase, recordResidue, seedFailure } =
+          await movedBaseEnv({ model: 'sol' });
+        seedFailure({
+          attempt_id: 'mismatch',
+          cause_detail: {
+            summary: 'runner_mismatch',
+            residue: await recordResidue()
+          }
+        });
+        moveBase();
+        change(cwd, git);
+
+        const result = await env.scheduler.resume(WS, 'mismatch');
+
+        expect(result.ok).toBe(false);
+        expect(latestAttempt(env)?.cause_detail?.summary).toBe(
+          'worktree_identity_changed'
+        );
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+  });
+
   test.each([
     ['linked', null],
     ['other', 'owner_mismatch'],
@@ -55814,8 +56559,9 @@ describe('session lane (UI-lbm5)', () => {
   /**
    * @param {boolean} human
    * @param {boolean} [queued]
+   * @param {string} [file]
    */
-  async function continuousLane(human, queued = false) {
+  async function continuousLane(human, queued = false, file = '') {
     vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
     onTestFinished(() => {
       vi.unstubAllEnvs();
@@ -55834,6 +56580,17 @@ describe('session lane (UI-lbm5)', () => {
       choices: []
     });
     const hub = async (/** @type {string} */ op, /** @type {any} */ body) => {
+      if (op === 'answer-evidence') {
+        return {
+          ok: true,
+          session_id: body.session_id,
+          request_id: null,
+          answer_source: 'unknown'
+        };
+      }
+      if (op === 'declaration') {
+        return { ok: true, protocol: 'v1', participation: 'valid' };
+      }
       if (op === 'inspect') {
         return {
           ok: true,
@@ -55860,6 +56617,15 @@ describe('session lane (UI-lbm5)', () => {
       extra: {
         workspace: WS,
         sessionQuiescent: () => quiet,
+        ...(file
+          ? {
+              resolveSessionFile: () => ({
+                locality: 'local',
+                file,
+                last_event_at: 1500
+              })
+            }
+          : {}),
         workerDelivery: {
           ready: async () => true,
           state: () => 'active',
@@ -55946,6 +56712,94 @@ describe('session lane (UI-lbm5)', () => {
       expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
     }
   );
+
+  test('hold-reentry restores a persisted second hold before another click after restart', async () => {
+    const { env, attempt_id, dir, actions, idle } = await continuousLane(true);
+    idle();
+    const row = readHubRecord(dir, 'control.json', attempt_id);
+    writeHubRecord(dir, 'control.json', {
+      ...row,
+      phase: 'conversation',
+      slot: null,
+      round: 2,
+      authorized: false,
+      conversation_since: 1200,
+      disposition: 'awaiting_answer'
+    });
+    const conversation = env.laneRecord('S1').conversation;
+    if (!conversation) {
+      throw new Error('missing conversation');
+    }
+    env.store.updateInteractiveSession(WS, 'S1:session_lane', {
+      conversation: {
+        ...conversation,
+        processed_result_identity: 'legacy:1500',
+        processed_message_at: 1500,
+        reentry: { round: 3, cursor: 50 },
+        result: { kind: 'hold', line: '나중에 · 보류', at: 1500 }
+      }
+    });
+    env.message.value = { first_line: '나중에 · 보류', at: 1500 };
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(readHubRecord(dir, 'control.json', attempt_id)).toMatchObject({
+      disposition: 'hold',
+      hold: { round: 2, window_id: 'original', cursor: 50 }
+    });
+    expect(actions).toEqual([]);
+  });
+
+  test('hold-reentry establishes a missing retained boundary before a direct local answer', async () => {
+    const file = path.join(tmp_state, 'retained.jsonl');
+    const { env, attempt_id, dir, actions, idle, screen } =
+      await continuousLane(true, false, file);
+    idle();
+    const row = readHubRecord(dir, 'control.json', attempt_id);
+    const first =
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(1100).toISOString(),
+        message: { content: '나중에 · 지난 결정' }
+      }) + '\n';
+    fs.writeFileSync(file, first);
+    screen.cursor = Buffer.byteLength(first);
+    writeHubRecord(dir, 'control.json', {
+      ...row,
+      phase: 'conversation',
+      slot: null,
+      round: 1,
+      authorized: false,
+      conversation_since: 1000,
+      disposition: 'hold'
+    });
+    env.message.value = { first_line: '나중에 · 지난 결정', at: 1100 };
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(env.laneRecord('S1').conversation?.reentry?.cursor).toBe(
+      screen.cursor
+    );
+    const line = '나중에 · 이번 회차';
+    fs.appendFileSync(
+      file,
+      JSON.stringify({ type: 'user', message: { content: '나중에' } }) +
+        '\n' +
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(1500).toISOString(),
+          message: { content: line }
+        }) +
+        '\n'
+    );
+    screen.cursor = fs.statSync(file).size;
+    screen.turn = 'answer';
+    env.message.value = { first_line: line, at: 1500 };
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.laneRecord('S1').conversation?.result?.line).toBe(line);
+    expect(actions).toEqual([]);
+  });
 
   test('technical_wait rechecks a retained prerequisite and hands the same window back once', async () => {
     const { env, attempt_id, dir, actions, screen, idle } =

@@ -650,9 +650,8 @@ export const MESSAGE_TYPES = /** @type {const} */ ([
   // [완료로 내리기] (UI-sdcc): a person ends a merged pr_wait row whose cleanup
   // stopped. Records end only; no verification or deployment evidence.
   'worker-pr-wait-settle',
-  // [세션에서 해결] (UI-jw27 §4): the human-authorized launch of an INTERACTIVE
-  // session on a terminal failure row, forked off the bead's recorded session
-  // when one is forkable. The click is the only trigger; nothing dispatches it.
+  // [세션에서 이어가기] also returns to a held Worker question. Opening or
+  // focusing a conversation never grants authority to resume work.
   'worker-resolve-in-session',
   // Manual bead starts use precheck, then review_target and review_answers.
   'worker-spec-authoring-session',
@@ -661,6 +660,7 @@ export const MESSAGE_TYPES = /** @type {const} */ ([
   // [워커로 이어가기] (UI-nuwy §3.6): hand a conversation stop back to the
   // Worker — reserve the handoff on a live conversation waiting for its
   // answer, or continue one whose window vanished without a result line.
+  // A pending reentry requires its own fresh user answer.
   'worker-conversation-handoff',
   // `↻ 지금 프로브` (UI-o5ll §3.3): 공급자 보류의 회복 프로브를 그 러너 전체에
   // 대해 지금 발화시킨다. target을 지우지 않으므로 `since`는 낡은 화면에서 온

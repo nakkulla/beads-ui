@@ -372,8 +372,13 @@ describe('session-lane card parity between the Worker and Monitor tabs (UI-lbm5 
   /**
    * @param {string} [provider]
    * @param {import('../../../server/worker/startup-wait.js').StartupWait|null} [startup_wait]
+   * @param {boolean} [held]
    */
-  async function drawSessionLane(provider = 'claude', startup_wait = null) {
+  async function drawSessionLane(
+    provider = 'claude',
+    startup_wait = null,
+    held = false
+  ) {
     fixture.extra_rows = [
       row('L-1', { labels: ['worker-ineligible'] }),
       row('L-2', {
@@ -434,6 +439,17 @@ describe('session-lane card parity between the Worker and Monitor tabs (UI-lbm5 
           session_id: '22222222-3333-4444-8555-666666666666',
           runner: provider,
           exec: 'session',
+          ...(held
+            ? {
+                transport: 'hub',
+                hub_phase: 'live',
+                continuity: {
+                  phase: 'conversation',
+                  disposition: 'hold',
+                  slot: false
+                }
+              }
+            : {}),
           interactive: {
             pane_id: '%7',
             tmux_session: 'bdui-inquiry',
@@ -469,6 +485,22 @@ describe('session-lane card parity between the Worker and Monitor tabs (UI-lbm5 
       }
     });
   }
+
+  test('hold-reentry offers the same session action on both held cards', async () => {
+    const width = vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(375);
+    teardown.push(() => width.mockRestore());
+    const { worker, monitor } = await drawSessionLane('codex', null, true);
+
+    const cards = [worker, monitor].map((tab) => cardsByBead(tab).get('L-4'));
+
+    for (const card of cards) {
+      expect(
+        card?.querySelectorAll('.rtile__foot .op-btn.rtile__resolve:enabled')
+      ).toHaveLength(1);
+      expect(card?.querySelector('.rtile__handoff:enabled')).toBeNull();
+      expect(card?.textContent).toContain('보류');
+    }
+  });
 
   test('draws the same chips, badges and buttons on every session-lane card', async () => {
     const { worker, monitor } = await drawSessionLane();

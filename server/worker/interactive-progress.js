@@ -128,7 +128,7 @@ function isObject(value) {
  * @param {unknown} event
  * @returns {string|null}
  */
-function assistantText(event) {
+export function assistantText(event) {
   if (!isObject(event)) {
     return null;
   }
@@ -170,7 +170,7 @@ function assistantText(event) {
  * @param {string} text
  * @returns {string|null}
  */
-function firstLine(text) {
+export function firstLine(text) {
   const line = text
     .split('\n')
     .map((part) => part.trim())

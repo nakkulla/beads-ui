@@ -1904,15 +1904,23 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     deployment: '배포 결과 확인 중'
   });
   const details = [
-    control?.question
-      ? '답 대기'
-      : control?.disposition === 'takeover'
-        ? '이 대화에서 마무리'
-        : control?.phase === 'conversation'
-          ? control.disposition === 'hold'
-            ? '보류'
-            : '사용자 확인 필요'
-          : '',
+    control &&
+    tile.interactive_sessions?.some(
+      (entry) =>
+        entry.kind === 'session_lane' &&
+        entry.attempt_id === tile.attempt_id &&
+        entry.conversation?.reentry === 'unconfirmed'
+    )
+      ? '원래 창 확인 필요'
+      : control?.question || control?.disposition === 'awaiting_answer'
+        ? '답 대기'
+        : control?.disposition === 'takeover'
+          ? '이 대화에서 마무리'
+          : control?.phase === 'conversation'
+            ? control.disposition === 'hold'
+              ? '보류'
+              : '사용자 확인 필요'
+            : '',
     control?.reason ? messages[control.reason] || '조작 결과 확인 필요' : '',
     tile.discord_delivery?.state === 'failed'
       ? 'Discord 미전달'
