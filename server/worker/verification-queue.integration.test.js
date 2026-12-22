@@ -269,7 +269,7 @@ test.skipIf(!PRIORITY).each([
       ...first.token,
       owner_pid: process.pid,
       route: 'check',
-      turn: first.token,
+      turn: { ...first.token, head: git('rev-parse', 'HEAD') },
       stage: 'repo-ops-typecheck',
       attempt_limit: limit,
       request_id: id + '/typecheck',
@@ -278,11 +278,32 @@ test.skipIf(!PRIORITY).each([
       attempt_id: 'original',
       deadline_ms
     };
-    const requestfile = path.join(home, 'input.json');
-    savePrivate(requestfile, {
-      ...check,
-      turn: { ...first.token, head: git('rev-parse', 'HEAD') }
-    });
+    // Pre-admit the finite budget, then run both leases through the same PR
+    // adapter. The host binds the execution origin on the first allocation.
+    await host.call('submit', check);
+    savePrivate(
+      path.join(host.directory, digest(check.request_id) + '.binding'),
+      {
+        owner: check.owner,
+        stage: check.stage,
+        scope: check.scope,
+        kind: check.kind,
+        worktree: check.worktree,
+        bead_id: check.bead_id,
+        turn: check.turn.request_id,
+        target: check.remote,
+        branch: check.branch,
+        obligation: null
+      }
+    );
+    const operation_env = {
+      ...env,
+      VERIFICATION_REQUEST_ID: id,
+      VERIFICATION_ATTEMPT_ID: check.attempt_id,
+      VERIFICATION_BEAD_ID: target.bead_id,
+      REPO_OPS_TARGET_SHA: target.head_sha,
+      REPO_OPS_TARGET_BASE: target.branch
+    };
     const runner = path.resolve(
       import.meta.dirname,
       '../../scripts/run-verification.js'
@@ -291,11 +312,12 @@ test.skipIf(!PRIORITY).each([
       process.execPath,
       [runner, 'typecheck', process.execPath, '-e', 'console.log("started")'],
       {
-        cwd: repo,
+        cwd: checkout,
         env: {
-          ...env,
+          ...operation_env,
           ...(unstarted ? { GIT_ALLOW_PROTOCOL: 'none' } : {}),
-          VERIFICATION_QUEUE_FILE: requestfile
+          VERIFICATION_PR_CONTEXT: file,
+          VERIFICATION_RUN_ID: 'original'
         },
         encoding: 'utf8',
         timeout: 15000
@@ -354,14 +376,9 @@ test.skipIf(!PRIORITY).each([
         {
           cwd: checkout,
           env: {
-            ...env,
+            ...operation_env,
             VERIFICATION_PR_CONTEXT: reference,
-            VERIFICATION_REQUEST_ID: id,
-            VERIFICATION_RUN_ID: 'replacement',
-            VERIFICATION_ATTEMPT_ID: 'original',
-            VERIFICATION_BEAD_ID: target.bead_id,
-            REPO_OPS_TARGET_SHA: target.head_sha,
-            REPO_OPS_TARGET_BASE: target.branch
+            VERIFICATION_RUN_ID: 'replacement'
           },
           encoding: 'utf8',
           timeout: 15000
