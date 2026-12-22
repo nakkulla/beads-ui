@@ -126,6 +126,7 @@ function fixture(agent, human = false) {
     };
   };
   const authorize = vi.fn(async () => true);
+  const recoveryReady = vi.fn(async () => false);
   const restore = () => {
     const reloaded = createQueueStore();
     reloaded.load(ROOT);
@@ -134,6 +135,7 @@ function fixture(agent, human = false) {
       store: reloaded,
       hub,
       quiescent: () => true,
+      recoveryReady,
       authorize
     });
   };
@@ -144,6 +146,7 @@ function fixture(agent, human = false) {
     current,
     operations,
     authorize,
+    recoveryReady,
     inspect,
     draft(/** @type {boolean} */ value) {
       draft = value;
@@ -154,6 +157,65 @@ function fixture(agent, human = false) {
     }
   };
 }
+
+test.each([true, false])(
+  'technical_wait releases a quiet slot and resumes one verified handoff for session=%s',
+  async (human) => {
+    const { store, restore, current, operations, inspect, recoveryReady } =
+      fixture('codex', human);
+    store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: { worker_decision: { version: 1, outcome: { action: 'wait' } } }
+    });
+    const worker = restore();
+
+    await worker.observe(ID, { enter: 'recovery_wait' });
+    expect(inspect()).toMatchObject({
+      phase: 'waiting',
+      slot: null,
+      authorized: false
+    });
+    expect(operations).toEqual([]);
+    current.turn = 'recovered';
+    await worker.observe(ID, { handoff: current.turn });
+    expect(operations).toEqual([]);
+    recoveryReady.mockResolvedValue(true);
+    await restore().observe(ID, { handoff: current.turn });
+    await restore().observe(ID, { handoff: current.turn });
+
+    expect(operations).toEqual(['resume']);
+    expect(inspect().phase).toBe('work');
+  }
+);
+
+test('decision_once gives a concurrent pause precedence over a verified technical recovery', async () => {
+  const { store, restore, operations, inspect, authorize, recoveryReady } =
+    fixture('codex');
+  store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { worker_decision: { version: 1, outcome: { action: 'wait' } } }
+  });
+  const worker = restore();
+  await worker.observe(ID, { wait: 'no_progress' });
+  recoveryReady.mockResolvedValue(true);
+  /** @type {Promise<unknown>[]} */
+  const pauses = [];
+  authorize.mockImplementationOnce(async () => {
+    pauses.push(worker.observe(ID, { pause: true }));
+    return true;
+  });
+
+  await worker.observe(ID, { handoff: 'verified-recovery' });
+  await Promise.all(pauses);
+  await restore().observe(ID);
+
+  expect(operations).toEqual(['pause']);
+  expect(inspect()).toMatchObject({
+    phase: 'paused',
+    authorized: false,
+    slot: null
+  });
+});
 
 test.each(['codex', 'claude', 'agy'])(
   'keeps the %s process and consumes each handoff once across a restart',

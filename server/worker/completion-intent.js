@@ -87,6 +87,7 @@ import {
   conditionWaitState,
   isCleanupResolutionFailure
 } from './resolution-ladder.js';
+import { verificationStop } from './verification-progress.js';
 import { workRecoveryClassification } from './work-recovery-policy.js';
 import { branchForBead } from './worktree.js';
 
@@ -779,7 +780,9 @@ export function heldVerifyFailure(queue, root_bead_id, repo_id) {
     return null;
   }
   const operation = queue.repo_operations?.[hold.operation_id];
-  return retriedScriptFailureIn(operation, repo_id)
+  return retriedScriptFailureIn(operation, repo_id) ||
+    (intent.worker_decision &&
+      verificationStop(queue, root_bead_id)?.op.repo_id === repo_id)
     ? { intent, hold, operation }
     : null;
 }
@@ -1032,6 +1035,9 @@ export function decideCompletionAction(input) {
   }
   if (intent.phase === 'cleaning') {
     if (fact.state === 'cleanup_repairable') {
+      if (intent.worker_decision && fact.evidence?.verify_operation_id) {
+        return { kind: 'retry_cleanup', fact };
+      }
       // A `[deploy]` condition wait (dotfiles-rnyd9) is no failure before its
       // deadline: it waits for its recheck time, then replays the cleanup —
       // the deploy coordinator alone grants the `retry_of` successor — and
@@ -1648,6 +1654,7 @@ export function createCleanupInterruptionAnnouncer(deps) {
       const queue = deps.store.snapshot(deps.workspace);
       const record = queue.cleanup_failed[bead_id];
       if (
+        queue.completion_intents?.[bead_id]?.worker_decision ||
         !record ||
         typeof record.interruption_notified_at === 'number' ||
         foreignHandoffCauseOf(record.reason) !== null ||
@@ -2829,6 +2836,16 @@ export function createCompletionActionDriver(deps) {
       root_bead_id,
       terminal
     });
+    if (intent?.worker_decision) {
+      recordTimeline(
+        root_bead_id,
+        'merge_step',
+        'technical:' + folded,
+        '후속 단계 대기 · ' + folded + ' · 원인과 기존 권한 대조 필요'
+      );
+      notify();
+      return;
+    }
     // §5: the same folded reason the terminal and the `bd comment` carry, never
     // a second sentence for the same fact.
     recordTimeline(
@@ -2876,7 +2893,7 @@ export function createCompletionActionDriver(deps) {
    * @param {string|null} summary
    */
   function announceNeedsHuman(root_bead_id, intent, terminal, summary) {
-    if (!failure_notify && !failure_conversation) {
+    if (intent?.worker_decision || (!failure_notify && !failure_conversation)) {
       return;
     }
     // The foreign-handoff announcer owns this class's one push (UI-gsba §3.2).
@@ -3761,6 +3778,17 @@ export function createCompletionActionDriver(deps) {
     }
     followup_pass_checked.delete(root_bead_id);
     notify();
+    if (current.worker_decision) {
+      if (current.hold?.operation_id !== operation_id) {
+        recordTimeline(
+          root_bead_id,
+          'merge_step',
+          'verify:' + operation_id,
+          '검증 중단 · ' + hold.reason + ' · 원인 수정과 관련 검사 통과 대기'
+        );
+      }
+      return;
+    }
     if (written.noticed === true) {
       announceHoldExit(
         root_bead_id,
@@ -3885,6 +3913,13 @@ export function createCompletionActionDriver(deps) {
    * @returns {Promise<void>}
    */
   async function launchHoldReturn(root_bead_id) {
+    const queue = deps.store.snapshot(deps.workspace);
+    if (
+      queue.completion_intents[root_bead_id]?.worker_decision &&
+      !verificationStop(queue, root_bead_id)
+    ) {
+      return;
+    }
     if (
       typeof failure_conversation?.launchForBead !== 'function' ||
       typeof deps.store.spendCompletionHoldReturn !== 'function' ||
@@ -5315,6 +5350,18 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (action.kind === 'observe_hold_links') {
+      if (
+        intent.worker_decision &&
+        intent.hold?.operation_id &&
+        deps.store.reserveVerificationProgress(
+          deps.workspace,
+          root_bead_id,
+          intent.hold.operation_id
+        ).ok
+      ) {
+        notify();
+        return;
+      }
       await runFollowupCheck(root_bead_id, 'pass', scan);
       return;
     }
@@ -5554,6 +5601,43 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (action.kind === 'retry_cleanup') {
+      const current = deps.store.snapshot(deps.workspace);
+      const failed =
+        current.cleanup_failed?.[root_bead_id]?.verify_operation_id;
+      const grant = current.completion_intents[
+        root_bead_id
+      ]?.verification_progress?.find(
+        (/** @type {any} */ row) =>
+          row.operation_id === failed && row.stage === 'post_merge'
+      );
+      if (grant?.completion_op_id) {
+        return;
+      }
+      if (intent.worker_decision && failed && !grant) {
+        if (
+          !deps.store.reserveVerificationProgress(
+            deps.workspace,
+            root_bead_id,
+            failed
+          ).ok
+        ) {
+          if (
+            verificationStop(current, root_bead_id) &&
+            deps.store.reserveVerificationDiagnosis(
+              deps.workspace,
+              root_bead_id,
+              failed
+            ).ok
+          ) {
+            await failure_conversation?.launchForBead({
+              workspace: deps.workspace,
+              repo: deps.repo ?? null,
+              bead_id: root_bead_id
+            });
+          }
+          return;
+        }
+      }
       return startCleanupReplay(root_bead_id, fact);
     }
     if (action.kind === 'resume_metadata_check') {
@@ -5743,6 +5827,55 @@ export function createCompletionActionDriver(deps) {
       }
       queue = consumed.queue;
       intent = queue.completion_intents[root_bead_id];
+    }
+    // Fetching the gate again after yielding the turn only sees a deferred
+    // check. Preserve the exact failure that the merge driver observed.
+    if (intent.worker_decision && result?.action === 'verify_blocked') {
+      const id = result.verify_operation_id;
+      const op = id && queue.repo_operations[id];
+      if (
+        op?.kind === 'verify' &&
+        op.verify_stage === 'pre_merge' &&
+        op.source === 'automatic' &&
+        op.state === 'failed' &&
+        op.target_sha === intent.subject.head_sha &&
+        result.head_sha === op.target_sha &&
+        op.pr_verifications?.[root_bead_id]?.pr_url === intent.subject.pr_url &&
+        op.target_base === intent.target_base &&
+        !op.superseded_by
+      ) {
+        const reason = op.failure?.code || 'verify_failed';
+        await onAction(
+          root_bead_id,
+          {
+            kind: 'hold',
+            fact: {
+              state: 'verify_hold',
+              reason,
+              op_id: id,
+              failure_key: { stage: 'verify', reason },
+              evidence: { log_path: op.log_path },
+              gated: {
+                subject: intent.subject,
+                base_sha: op.effective_base_sha,
+                head_ref: result.head_ref
+              }
+            }
+          },
+          intent
+        );
+      } else {
+        writeHold(root_bead_id, {
+          head_sha: intent.subject.head_sha,
+          base_sha: intent.subject.base_sha,
+          reason: 'verify_result_unconfirmed',
+          operation_id: null,
+          log_path: null,
+          summary: null,
+          reverify_cancelled: true
+        });
+      }
+      return;
     }
     if (reverifyAuthority(queue, root_bead_id)) {
       if (merged) {

@@ -313,7 +313,7 @@ import {
   laneHoldFacts,
   providerAutoResumeCapped,
   reverifyHoldMatches,
-  sameReverifyPair,
+  sameReverifyRound,
   serialLineageId
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
@@ -2191,6 +2191,34 @@ export function createScheduler(deps) {
             !hasRunningHubChild(liveRoot, attempt) &&
             (deps.sessionQuiescent || sessionQuiescent)(current),
           changed: () => notifyChanged(liveRoot),
+          consumeDecision: (attempt) => consumeWorkerAnswer(liveRoot, attempt),
+          async recoveryReady(attempt, wait) {
+            if (
+              !attempt?.repo ||
+              !attempt.claim_actor ||
+              !deps.store.snapshot(liveRoot).auto_advance
+            ) {
+              return false;
+            }
+            if (wait === 'prerequisite') {
+              const issue = await deps.bd.readIssue?.(attempt.bead_id);
+              return (
+                !!issue &&
+                issue.id === attempt.bead_id &&
+                (await unresolvedBlockersOf(liveRoot, issue, true))?.length ===
+                  0
+              );
+            }
+            const target = await branchTip(attempt.repo, attempt.bead_id);
+            return (
+              !!target &&
+              default_work_recovery_policy.workerRecoveryReady(
+                attempt,
+                deps.homeDir,
+                target
+              )
+            );
+          },
           canAnswer(attempt) {
             const q = deps.store.snapshot(liveRoot);
             return (
@@ -8111,6 +8139,92 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Validate current ownership and the live target before consuming a
+   * provider answer. The earlier parked claim may have been released.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   */
+  async function consumeWorkerAnswer(workspace, attempt) {
+    const { attempt_id, bead_id, repo, claim_actor } = attempt;
+    const pin = attempt.worker_decision;
+    if (
+      !repo ||
+      !claim_actor ||
+      pin?.owner !== claim_actor ||
+      pin.outcome?.action !== 'ask' ||
+      !deps.store.snapshot(workspace).auto_advance ||
+      (await sessionOwnerRefusal(workspace, bead_id))
+    ) {
+      return false;
+    }
+    const location = await proveOwnedWorktree(repo, bead_id);
+    const issue = await deps.bd.readIssue?.(bead_id);
+    if (
+      !location.ok ||
+      issue?.id !== bead_id ||
+      hasDeferReason(issue.defer) ||
+      !['open', 'in_progress'].includes(issue.status) ||
+      (issue.assignee !== claim_actor &&
+        !(attempt.worker_claim === 'released' && !issue.assignee)) ||
+      (await unresolvedBlockersOf(workspace, issue, true))?.length
+    ) {
+      return false;
+    }
+    const target = await branchTip(repo, bead_id);
+    const queue = deps.store.snapshot(workspace);
+    const current = queue.attempts[attempt_id];
+    if (
+      !target ||
+      !queue.auto_advance ||
+      !current ||
+      current.status === 'paused' ||
+      current.claim_actor !== claim_actor ||
+      current.repo !== repo ||
+      discardActive(queue, current) ||
+      deps.store.humanWaitBlocked?.(workspace, bead_id) ||
+      pausing.has(attempt_id) ||
+      latestImplementationAttempt(queue, bead_id)?.attempt_id !== attempt_id ||
+      current.worker_decision?.outcome?.question_id !== pin.outcome.question_id
+    ) {
+      return false;
+    }
+    if (current.continuity) {
+      const row = readHubRecord(
+        hubAttemptDirectory(workspace, attempt_id),
+        'control.json',
+        attempt_id
+      );
+      if (
+        !row?.active ||
+        row.paused ||
+        row.cancelled ||
+        row.close_reason ||
+        row.session_id !== current.session_id ||
+        row.claim_actor !== claim_actor ||
+        row.worktree !== location.path ||
+        row.phase !== 'resuming'
+      ) {
+        return false;
+      }
+    }
+    const answer = default_work_recovery_policy.workerAnswer(
+      current,
+      deps.homeDir,
+      target
+    );
+    return (
+      !!answer &&
+      deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          worker_decision: { ...current.worker_decision, outcome: answer }
+        }
+      }).ok
+    );
+  }
+
+  /**
    * The tip of an attempt's own branch, or null when it cannot be read
    * (UI-1xcd §4.2).
    *
@@ -9600,16 +9714,81 @@ export function createScheduler(deps) {
       }
       // A session-lane attempt that settled while its window is still open
       // already has the window a person enters (UI-lbm5 §4.4): no inquiry.
-      if (
-        attempt.exec === 'session' &&
-        liveSessionLaneWindow(workspace, bead_id)
-      ) {
+      const live_session =
+        attempt.exec === 'session' && liveSessionLaneWindow(workspace, bead_id);
+      if (live_session && !attempt.worker_decision) {
         return;
       }
       const queue = deps.store.snapshot(workspace);
       const wait = queue.fix_waits[bead_id];
       const diagnosis = !!attempt.cause_detail?.tool_failure;
       const launch_key = workspace + '\0' + attempt_id;
+      let decision = null;
+      if (attempt.worker_decision) {
+        const pin = attempt.worker_decision;
+        if (
+          !['parked', 'waiting'].includes(attempt.status) ||
+          attempt.control ||
+          latestImplementationAttempt(queue, bead_id)?.attempt_id !==
+            attempt_id ||
+          (pin.outcome?.action === 'ask' &&
+            !default_work_recovery_policy.pendingWorkerConflict(
+              attempt,
+              deps.homeDir
+            ))
+        ) {
+          return;
+        }
+        decision =
+          pin.outcome?.action === 'ask'
+            ? pin.outcome
+            : default_work_recovery_policy.decideWorkerStop(
+                attempt,
+                recovery?.reason || 'parked',
+                deps.homeDir
+              );
+        const saved = deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            worker_decision: {
+              ...pin,
+              outcome: decision,
+              at: now(),
+              owner: attempt.claim_actor,
+              attempts: attempt.retry?.attempts ?? 1,
+              next_check_ms: null
+            }
+          }
+        });
+        if (
+          !saved.ok ||
+          (decision.action !== 'ask' &&
+            !(diagnosis && decision.action === 'repair'))
+        ) {
+          return;
+        }
+        if (live_session) {
+          if (
+            decision.action === 'ask' &&
+            default_work_recovery_policy.claimDecisionNotice(
+              pin,
+              decision,
+              deps.homeDir
+            )
+          ) {
+            notifyLifecycle('conversationConfirm', {
+              bead_id,
+              repo,
+              session: 'already_running',
+              worker_decision: decision,
+              stop: awaiting_user
+                ? 'awaiting_user=' + awaiting_user
+                : 'recovery:' + recovery?.reason
+            });
+          }
+          return;
+        }
+      }
       if (diagnosis) {
         if (
           diagnostic_launches.has(launch_key) ||
@@ -9653,7 +9832,9 @@ export function createScheduler(deps) {
       // later reclassification of the same attempt never repeats it.
       const confirm =
         !!deps.directionInquiry &&
-        typeof attempt.cause_detail?.confirm_notified_at !== 'number';
+        (!decision || decision.action === 'ask') &&
+        (!!decision ||
+          typeof attempt.cause_detail?.confirm_notified_at !== 'number');
       if (confirm) {
         deps.store.updateAttempt(workspace, {
           attempt_id,
@@ -10139,7 +10320,12 @@ export function createScheduler(deps) {
           }
         });
         closeRetryLineage(workspace, bead_id);
-        if (isSessionStalledRecovery(recovery, cause_detail?.blockers || [])) {
+        if (
+          isSessionStalledRecovery(recovery, cause_detail?.blockers || []) ||
+          (recovery.reason === 'condition' &&
+            deps.store.snapshot(workspace).attempts[attempt_id]
+              ?.worker_decision)
+        ) {
           fireDirectionInquiry(
             workspace,
             attempt_id,
@@ -15697,6 +15883,10 @@ export function createScheduler(deps) {
       // nothing is pushed for it.
       awaiting_answer:
         attempt.exec === 'session' &&
+        (!attempt.worker_decision ||
+          ['ask', 'approval'].includes(
+            attempt.worker_decision.outcome?.action
+          )) &&
         sessionLaneAwaitsAnswer(record.turn_state, record.last_message)
     };
     const session_patch =
@@ -16431,6 +16621,11 @@ export function createScheduler(deps) {
     if (!resumable) {
       return refuse('not_resumable');
     }
+    if (attempt.worker_decision?.outcome?.action === 'ask') {
+      if (!(await consumeWorkerAnswer(workspace, attempt).catch(() => false))) {
+        return { done: false, ok: false, reason: 'worker_decision_held' };
+      }
+    }
     if (attempt.status === 'parked') {
       if (typeof attempt.parked_resumed_at === 'number') {
         return { done: true, ok: false, reason: 'already_resumed' };
@@ -16996,6 +17191,12 @@ export function createScheduler(deps) {
         reason: 'verify_hold_changed'
       };
     }
+    if (intent.worker_decision) {
+      return {
+        ok: /** @type {const} */ (false),
+        reason: 'worker_progress_required'
+      };
+    }
     if (!opened.comparisons.includes(choice.comparison)) {
       return {
         ok: /** @type {const} */ (false),
@@ -17014,7 +17215,7 @@ export function createScheduler(deps) {
     if (
       intent.reverify_uses?.some(
         (/** @type {import('./queue-store.js').ReverifyUse} */ use) =>
-          sameReverifyPair(use, opened)
+          sameReverifyRound(use, opened)
       )
     ) {
       return { ok: /** @type {const} */ (false), reason: 'reverify_used' };
@@ -18018,6 +18219,17 @@ export function createScheduler(deps) {
             }
           }
         });
+        if (attempt.worker_decision) {
+          fireDirectionInquiry(
+            workspace,
+            wait.attempt_id,
+            bead_id,
+            workspace,
+            null,
+            { reason: 'no_progress', self_repair_exhausted: exhausted }
+          );
+          continue;
+        }
         await deps.directionInquiry?.onParkedAttempt({
           workspace,
           repo: workspace,
@@ -18892,7 +19104,7 @@ export function createScheduler(deps) {
       return;
     }
     if (row.question_id) {
-      if (attempt.leaf_limit_question_ready) {
+      if (attempt.leaf_limit_question_ready && !attempt.worker_decision) {
         await observeLeafLimitQuestion(workspace, current, pane);
       }
       return;
@@ -18979,6 +19191,73 @@ export function createScheduler(deps) {
               }
             : {}),
           expected: row
+        });
+      }
+      return;
+    }
+    if (
+      row.phase === 'waiting' &&
+      row.wait &&
+      current.worker_decision &&
+      !['pr', 'deployment', 'prerequisite'].includes(row.wait)
+    ) {
+      const pin = current.worker_decision;
+      if (
+        default_work_recovery_policy.pendingWorkerConflict(
+          current,
+          deps.homeDir
+        )
+      ) {
+        const decision = default_work_recovery_policy.decideWorkerStop(
+          current,
+          row.wait,
+          deps.homeDir
+        );
+        if (
+          decision.action === 'ask' &&
+          deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: {
+              worker_decision: {
+                ...pin,
+                outcome: decision,
+                owner: current.claim_actor
+              }
+            }
+          }).ok
+        ) {
+          if (
+            default_work_recovery_policy.claimDecisionNotice(
+              pin,
+              decision,
+              deps.homeDir
+            )
+          ) {
+            notifyLifecycle('conversationConfirm', {
+              bead_id,
+              repo: current.repo,
+              session: 'already_running',
+              stop: 'awaiting_user=' + decision.cause,
+              worker_decision: decision
+            });
+          }
+          await liveSession.observe(attempt_id, {
+            enter: 'parked',
+            expected: row
+          });
+        }
+        return;
+      }
+      if (
+        current.repo &&
+        default_work_recovery_policy.pendingWorkerRecovery(
+          current,
+          deps.homeDir
+        )
+      ) {
+        await liveSession.observe(attempt_id, {
+          expected: row,
+          handoff: 'recovery:' + current.worker_decision.at
         });
       }
       return;
@@ -19209,6 +19488,68 @@ export function createScheduler(deps) {
     const new_park =
       evidence?.kind === 'parked' && evidence.identity !== row.parked_reason;
     if (new_park || sessionLaneHoldsWindow(terminal)) {
+      if (current.worker_decision) {
+        const pin = current.worker_decision;
+        const reason = new_park
+          ? 'parked'
+          : terminal?.reason || terminal?.kind || 'unknown';
+        if (
+          terminal?.kind === 'recovery_wait' &&
+          reason === 'provider' &&
+          automaticImplementationHub(current)
+        ) {
+          await observeAutomaticResult(workspace, current, pane);
+          return;
+        }
+        const recorded = pin.turn === row.turn && pin.outcome;
+        const decision =
+          recorded ||
+          default_work_recovery_policy.decideWorkerStop(
+            current,
+            reason,
+            deps.homeDir
+          );
+        if (
+          !recorded &&
+          !deps.store.updateAttempt(workspace, {
+            attempt_id,
+            patch: {
+              worker_decision: {
+                ...pin,
+                turn: row.turn,
+                outcome: decision,
+                owner: current.claim_actor,
+                at: now(),
+                next_check_ms: null
+              }
+            }
+          }).ok
+        ) {
+          return;
+        }
+        if (decision.action !== 'ask') {
+          await liveSession.observe(attempt_id, {
+            wait: reason,
+            expected: row
+          });
+          return;
+        }
+        if (
+          default_work_recovery_policy.claimDecisionNotice(
+            pin,
+            decision,
+            deps.homeDir
+          )
+        ) {
+          notifyLifecycle('conversationConfirm', {
+            bead_id,
+            repo: current.repo,
+            session: 'already_running',
+            stop: 'awaiting_user=' + decision.cause,
+            worker_decision: decision
+          });
+        }
+      }
       await liveSession.observe(attempt_id, {
         enter: new_park ? 'parked' : terminal?.kind || 'parked',
         parked_reason: new_park ? evidence.identity : undefined,
@@ -20977,6 +21318,7 @@ export function createScheduler(deps) {
    */
   async function observeLeafLimitQuestion(workspace, attempt, row) {
     if (
+      !!attempt.worker_decision ||
       !attempt.leaf_limit_question_ready ||
       !default_work_recovery_policy.leafLimitQuestionPolicy() ||
       !(attempt.runner === 'claude' || attempt.runner === 'codex')
@@ -23340,6 +23682,162 @@ export function createScheduler(deps) {
     }
   }
 
+  /**
+   * Keep technical recovery scoped to a stopped, seated implementation.
+   * The child takes over the same seat only after the original observation
+   * has been claimed. A user's stop or a different owner invalidates both.
+   *
+   * @param {string} workspace
+   * @param {Attempt} prior
+   * @param {string} [child_id]
+   */
+  function headlessRecoveryCurrent(workspace, prior, child_id) {
+    const queue = deps.store.snapshot(workspace);
+    const { bead_id, attempt_id } = prior;
+    const current = queue.attempts[attempt_id];
+    const pin = current?.worker_decision;
+    const latest = latestImplementationAttempt(queue, bead_id);
+    return (
+      !!pin &&
+      pin.lane === 'headless' &&
+      pin.at === prior.worker_decision?.at &&
+      pin.request_id === prior.worker_decision?.request_id &&
+      current.claim_actor === prior.claim_actor &&
+      pin.owner === current.claim_actor &&
+      !!current.claim_actor &&
+      current.repo === prior.repo &&
+      current.session_id === prior.session_id &&
+      current.status === 'waiting' &&
+      !current.continuity &&
+      current.exec !== 'session' &&
+      !current.control &&
+      !current.hub_close_intent &&
+      !isWithdrawnAttempt(current) &&
+      !current.dismissed_at &&
+      !current.quickfix_landing &&
+      !current.cause_detail?.tool_failure &&
+      ['no_progress', 'condition'].includes(
+        current.cause_detail?.recovery?.reason
+      ) &&
+      !queue.provider_hold_members[attempt_id] &&
+      !hubWindowPending(current) &&
+      !pausing.has(attempt_id) &&
+      !settling.has(attempt_id) &&
+      !deps.store.humanWaitBlocked?.(workspace, bead_id) &&
+      !discardActive(queue, current) &&
+      queue.auto_advance &&
+      !!waitingEntryOf(queue, bead_id) &&
+      serialHeadOf(queue, bead_id).ok &&
+      !['waiting', 'rerunning'].includes(
+        queue.fix_waits[bead_id]?.state || ''
+      ) &&
+      !beadHoldsHandoffReservation(queue.interactive_sessions, bead_id) &&
+      !Object.values(queue.interactive_sessions).some(
+        (row) => row.bead_id === bead_id && row.settled_at === null
+      ) &&
+      (child_id
+        ? latest?.attempt_id === child_id &&
+          latest.resumed_from === attempt_id &&
+          latest.status === 'running' &&
+          latest.claim_actor === current.claim_actor &&
+          !latest.control &&
+          !latest.withdrawn &&
+          pin.recovery_consumed === pin.at
+        : latest?.attempt_id === attempt_id &&
+          pin.recovery_consumed !== pin.at &&
+          !claimed.has(bead_id) &&
+          occupiedBeadIds(queue).size < slotsOf(queue))
+    );
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} prior
+   * @param {string} [child_id]
+   */
+  async function headlessRecoveryTarget(workspace, prior, child_id) {
+    if (
+      !prior.repo ||
+      !headlessRecoveryCurrent(workspace, prior, child_id) ||
+      (!child_id && (await sessionOwnerRefusal(workspace, prior.bead_id)))
+    ) {
+      return null;
+    }
+    const owned = await proveOwnedWorktree(prior.repo, prior.bead_id);
+    const issue = await deps.bd.readIssue?.(prior.bead_id);
+    if (
+      !owned.ok ||
+      !issue ||
+      issue.id !== prior.bead_id ||
+      hasDeferReason(issue.defer) ||
+      !['open', 'in_progress'].includes(issue.status) ||
+      isWorkerIneligible(issue.labels || []) ||
+      (issue.assignee !== prior.claim_actor &&
+        !(prior.worker_claim === 'released' && !issue.assignee)) ||
+      (await unresolvedBlockersOf(workspace, issue, true))?.length
+    ) {
+      return null;
+    }
+    const target = await branchTip(prior.repo, prior.bead_id);
+    const current = deps.store.snapshot(workspace).attempts[prior.attempt_id];
+    return target &&
+      headlessRecoveryCurrent(workspace, prior, child_id) &&
+      default_work_recovery_policy.workerRecoveryReady(
+        current,
+        deps.homeDir,
+        target
+      )
+      ? target
+      : null;
+  }
+
+  /**
+   * The durable marker spends this recovery observation, not a model call
+   * or verification attempt. A refused or uncertain launch cannot poll-loop.
+   *
+   * @param {string} workspace
+   * @param {Attempt} prior
+   */
+  async function resumeHeadlessRecovery(workspace, prior) {
+    const { attempt_id, worker_decision: pin } = prior;
+    if (
+      !pin ||
+      pin.recovery_consumed === pin.at ||
+      !default_work_recovery_policy.pendingWorkerRecovery(prior, deps.homeDir)
+    ) {
+      return;
+    }
+    try {
+      const target = await headlessRecoveryTarget(workspace, prior);
+      if (!target || !headlessRecoveryCurrent(workspace, prior)) {
+        return;
+      }
+      const recorded = deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          worker_decision: { ...pin, recovery_consumed: pin.at }
+        }
+      });
+      if (!recorded.ok) {
+        return;
+      }
+      const result = await resume(workspace, attempt_id, {
+        continuation: 'prior_attempt',
+        technical_recovery: { at: pin.at, target }
+      });
+      if (!result.ok) {
+        deps.store.recordAttemptDiagnostic(workspace, {
+          attempt_id,
+          patch: {
+            resume_refused: result.reason || 'worker_recovery_unconfirmed'
+          }
+        });
+      }
+    } catch (error) {
+      log('worker recovery observation failed for %s: %o', attempt_id, error);
+    }
+  }
+
   /** @param {string} workspace */
   async function reconcileInteractivePass(workspace) {
     reconcileCoverageResumes(workspace);
@@ -23349,6 +23847,34 @@ export function createScheduler(deps) {
       tool_queue.attempts
     ).values()) {
       const detail = attempt.cause_detail;
+      if (
+        attempt.worker_decision &&
+        ['waiting', 'parked'].includes(attempt.status) &&
+        !discardActive(tool_queue, attempt) &&
+        !deps.store.humanWaitBlocked?.(workspace, attempt.bead_id) &&
+        default_work_recovery_policy.pendingWorkerConflict(
+          attempt,
+          deps.homeDir
+        )
+      ) {
+        fireDirectionInquiry(
+          workspace,
+          attempt.attempt_id,
+          attempt.bead_id,
+          attempt.repo,
+          detail?.awaiting_user || null,
+          detail?.recovery
+        );
+        continue;
+      }
+      if (
+        attempt.worker_decision &&
+        !attempt.continuity &&
+        attempt.status === 'waiting' &&
+        !detail?.tool_failure
+      ) {
+        await resumeHeadlessRecovery(workspace, attempt);
+      }
       if (!detail?.tool_failure || attempt.status !== 'waiting') {
         continue;
       }
@@ -27156,7 +27682,7 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} bead_id
    * @param {LaneLaunchLease|null} reservation
-   * @param {{ stale_work?: StaleResidue, stale_rechecked?: boolean, runner_change?: Attempt, retry_source?: any, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null } }} [options]
+   * @param {{ parked_from?:string, stale_work?: StaleResidue, stale_rechecked?: boolean, runner_change?: Attempt, retry_source?: any, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null } }} [options]
    * `retry` continues an env backoff ladder (2026-08-28 worker-failure-tiers
    * spec §3.3): the new attempt carries the lineage's origin and rung count.
    */
@@ -28100,6 +28626,10 @@ export function createScheduler(deps) {
           target_base: snap.target_base,
           base_oid: wt.base_oid,
           ...(restart_from ? { resumed_from: restart_from } : {}),
+          ...(options.parked_from &&
+          dispatch_snapshot.attempts[options.parked_from]?.worker_decision
+            ? { resumed_from: options.parked_from }
+            : {}),
           ...(requests?.length ? { prerequisite_requests: requests } : {}),
           ...(returning
             ? {
@@ -28311,6 +28841,7 @@ export function createScheduler(deps) {
         runner_name,
         attempt_facts,
         ...(fork_id ? { resume_session_id: fork_id, fork_session: true } : {}),
+        ...(options.parked_from ? { parked_from: options.parked_from } : {}),
         session_lane,
         defer_prior_window: defer_prior_window && stale_context !== null,
         model: exec.orchestration_model ?? null,
@@ -28808,6 +29339,17 @@ export function createScheduler(deps) {
       return false;
     }
     notifyChanged(workspace);
+    if (row.attempt.worker_decision) {
+      appendTimeline({
+        bead_id,
+        attempt_id: row.attempt.attempt_id,
+        kind: 'session_ended',
+        seq: 'deploy:' + row.operation_id,
+        summary: '배포 대기 · 작업 결과와 복구 조건 확인',
+        at: now()
+      });
+      return true;
+    }
     const same_cause = landingSameCause(workspace, q, row.operation);
     const failure = row.operation.failure || {};
     const repo = row.attempt.repo ?? workspace;
@@ -29420,6 +29962,7 @@ export function createScheduler(deps) {
         owned &&
         !input.stream_job &&
         !input.disposition &&
+        !settings.env?.BDUI_WORKER_DECISION &&
         question_policy &&
         work_recovery_policy.workRecoveryReady() &&
         (runner_name === 'claude' || runner_name === 'codex')
@@ -29441,6 +29984,15 @@ export function createScheduler(deps) {
         guard_env: guardHook.envFor({ workspace, attempt_id }),
         account_env: account_settings.env ?? null
       });
+      const pin =
+        deps.store.snapshot(workspace).attempts[attempt_id]?.worker_decision;
+      if (pin) {
+        Object.assign(
+          env,
+          default_work_recovery_policy.workerDecisionEnv(pin, deps.homeDir),
+          { BDUI_ATTEMPT_ID: attempt_id }
+        );
+      }
       ({ system_prompt, task_prompt } = applyPreamble(
         spawnBead && typeof spawnBead.prompt === 'string'
           ? spawnBead.prompt
@@ -29448,6 +30000,7 @@ export function createScheduler(deps) {
         {
           runtime: runner_name,
           session_lane: true,
+          worker_decision: !!pin,
           fast_track: true,
           pr_submit: input.quickfix_lane !== true,
           quickfix_lane: input.quickfix_lane === true,
@@ -29650,6 +30203,9 @@ export function createScheduler(deps) {
                 slot: attempt_id,
                 position: 'implementation',
                 decision_ref: attempt_id,
+                ...(env.BDUI_WORKER_ORIGINAL_ATTEMPT
+                  ? { original_attempt_id: env.BDUI_WORKER_ORIGINAL_ATTEMPT }
+                  : {}),
                 claim_actor:
                   deps.store.snapshot(workspace).attempts[attempt_id]
                     ?.claim_actor,
@@ -29969,6 +30525,7 @@ export function createScheduler(deps) {
    *   launch_kind?: 'dispatch'|'stale_work_continue'|'resume'|'conversation_return'|'conflict'|'disposition'|'review',
    *   launch_origin?: string,
    *   conversation_decision?: string|null,
+   *   parked_from?: string,
    *   resume_session_id?: string|null,
    *   fork_session?: boolean,
    *   verify_worktree?: boolean,
@@ -30200,6 +30757,70 @@ export function createScheduler(deps) {
         return { ok: false, reason: 'owner_mismatch' };
       }
     }
+    const attempts = deps.store.snapshot(input.workspace).attempts;
+    const parent_id =
+      input.parked_from ||
+      source?.resumed_from ||
+      source?.retry?.origin_attempt_id;
+    const previous =
+      source?.worker_decision ??
+      (parent_id ? attempts[parent_id]?.worker_decision : null);
+    if (
+      (previous && !work_recovery_policy.workRecoveryReady()) ||
+      (input.parked_from &&
+        attempts[input.parked_from]?.bead_id !== input.bead_id)
+    ) {
+      await finalizeLaunchRefusal(input, 'worker_decision_unconfirmed', false);
+      return { ok: false, reason: 'worker_decision_unconfirmed' };
+    }
+    if (
+      source &&
+      !input.disposition &&
+      input.launch_kind !== 'review' &&
+      isImplementationSource(source) &&
+      work_recovery_policy.workRecoveryReady() &&
+      (previous ||
+        (!parent_id &&
+          !input.resume_session_id &&
+          attempts[input.attempt_id]?.claim_actor))
+    ) {
+      try {
+        const support =
+          await default_work_recovery_policy.negotiateWorkerDecision({
+            repo: input.repo,
+            runner: input.runner_name,
+            attempt_id: previous?.attempt_id || input.attempt_id,
+            lane: input.session_lane ? 'session' : 'headless',
+            home: deps.homeDir
+          });
+        if (
+          previous &&
+          (!support ||
+            !default_work_recovery_policy.validWorkerDecision(previous))
+        ) {
+          throw new Error('worker_decision_unconfirmed');
+        }
+        if (
+          support &&
+          !deps.store.updateAttempt(input.workspace, {
+            attempt_id: input.attempt_id,
+            patch: {
+              worker_decision: support,
+              leaf_limit_question_ready: false
+            }
+          }).ok
+        ) {
+          throw new Error('worker_decision_unconfirmed');
+        }
+      } catch {
+        await finalizeLaunchRefusal(
+          input,
+          'worker_decision_unconfirmed',
+          false
+        );
+        return { ok: false, reason: 'worker_decision_unconfirmed' };
+      }
+    }
     if (input.session_lane === true) {
       return launchSessionLane(input);
     }
@@ -30347,7 +30968,11 @@ export function createScheduler(deps) {
     ) {
       settings.env = {
         ...settings.env,
-        ...work_recovery_policy.workRecoveryReadinessEnv()
+        ...work_recovery_policy.workRecoveryReadinessEnv(),
+        ...default_work_recovery_policy.workerDecisionEnv(
+          deps.store.snapshot(workspace).attempts[attempt_id]?.worker_decision,
+          deps.homeDir
+        )
       };
     }
     if (!settings.disposition) {
@@ -32475,7 +33100,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
+   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -32626,6 +33251,9 @@ export function createScheduler(deps) {
 
     const recovery_wait =
       prior?.status === 'waiting' && !!prior.cause_detail?.recovery;
+    if (prior?.worker_decision?.outcome?.action === 'ask') {
+      return { ok: false, reason: 'worker_answer_unconfirmed' };
+    }
     // The conversation return (UI-nuwy §3.4) is the ONLY caller that may
     // resume a `parked` attempt; its caller already proved the conversation
     // window of this same attempt is gone.
@@ -33001,7 +33629,12 @@ export function createScheduler(deps) {
         return { ok: false, reason: 'prerequisite_unmet' };
       }
     }
-    if (continuation.retry || provider_wait_resume || tool_fix_id) {
+    if (
+      continuation.retry ||
+      provider_wait_resume ||
+      tool_fix_id ||
+      continuation.technical_recovery
+    ) {
       if ((!snap.ready || snap.blocked) && snap.status !== 'in_progress') {
         if (dequeueIfClosed(workspace, bead_id, snap)) {
           return { ok: false, reason: notReadyReason(snap) };
@@ -33269,6 +33902,7 @@ export function createScheduler(deps) {
     };
     const result = await relaunchFromAttempt(workspace, prior, {
       prompt,
+      technical_recovery: continuation.technical_recovery,
       ...(agy_review ? { agy_review } : {}),
       ...(claude_review?.candidate ? { claude_review } : {}),
       ...(tool_fix_id || checked_return
@@ -35651,6 +36285,12 @@ export function createScheduler(deps) {
     // record-derived tuple rather than resolving current settings, because
     // "same settings" is the whole request.
     const prior_attempt_choice = options.continuation === 'prior_attempt';
+    const technical_resume =
+      !!options.technical_recovery &&
+      recovery_wait &&
+      !prior.continuity &&
+      options.technical_recovery.at ===
+        prior.worker_decision?.recovery_consumed;
     const codex_review_resume =
       options.agy_review?.review.codex_review === true;
     const credential_account = options.credential_account;
@@ -35728,6 +36368,7 @@ export function createScheduler(deps) {
         record.eligible ||
         ((wait_receipt ||
           provider_wait_resume ||
+          technical_resume ||
           codex_review_resume ||
           credential_recovery ||
           options.failure_resume ||
@@ -35740,6 +36381,7 @@ export function createScheduler(deps) {
         !record_usable ||
         (!provider_auto_resume &&
           !pause_settled &&
+          !technical_resume &&
           !codex_review_resume &&
           !options.failure_resume &&
           !repair_return)
@@ -35751,6 +36393,7 @@ export function createScheduler(deps) {
           account_free:
             wait_receipt ||
             ((provider_wait_resume ||
+              technical_resume ||
               codex_review_resume ||
               credential_recovery ||
               options.failure_resume ||
@@ -36181,6 +36824,7 @@ export function createScheduler(deps) {
       !options.exec_override?.model &&
       !options.exec_override?.runner &&
       (provider_auto_resume ||
+        technical_resume ||
         ladder_retry ||
         !!options.failure_resume ||
         !!options.hub_account_handoff);
@@ -37087,6 +37731,7 @@ export function createScheduler(deps) {
         ? { forked_from_session_id: prior.session_id }
         : {}),
       ...(options.retry ||
+      (options.technical_recovery && prior.retry) ||
       (worker_lineage && prior.retry) ||
       prior.retry?.origin_attempt_id ||
       (requests?.length && prior.retry)
@@ -37492,6 +38137,24 @@ export function createScheduler(deps) {
       verify_worktree: true,
       defer_prior_window: options.defer_prior_window,
       agy_review_launch,
+      ...(options.technical_recovery
+        ? {
+            before_spawn: async () => {
+              const target = await headlessRecoveryTarget(
+                workspace,
+                prior,
+                new_attempt_id
+              ).catch(() => null);
+              return target === options.technical_recovery.target
+                ? null
+                : 'worker_recovery_unconfirmed';
+            },
+            before_spawn_sync: () =>
+              headlessRecoveryCurrent(workspace, prior, new_attempt_id)
+                ? null
+                : 'worker_recovery_unconfirmed'
+          }
+        : {}),
       ...(options.repair_url
         ? {
             before_spawn: () =>
@@ -40843,6 +41506,8 @@ export function createScheduler(deps) {
     const record = deps.store.snapshot(workspace).attempts?.[attempt_id];
     if (
       !record ||
+      (record.worker_decision &&
+        record.worker_decision.outcome?.action !== 'resume') ||
       record.status !== 'parked' ||
       typeof record.parked_resumed_at === 'number' ||
       claimed.has(bead_id)
@@ -40856,7 +41521,7 @@ export function createScheduler(deps) {
         ?.attempt_id ?? null;
     claimed.add(bead_id);
     try {
-      await dispatch(workspace, bead_id);
+      await dispatch(workspace, bead_id, null, { parked_from: attempt_id });
     } catch (err) {
       claimed.delete(bead_id);
       log('parked resume dispatch failed for %s: %o', bead_id, err);

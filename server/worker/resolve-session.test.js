@@ -32,6 +32,8 @@ import {
   resolveFailureContext
 } from './resolve-session.js';
 import { manualReviewGate } from './session-review.js';
+import { digest } from './verification-queue.js';
+import { loadWorkRecoveryPolicy } from './work-recovery-policy.js';
 
 const BEAD = 'UI-jw27';
 const REPO = '/tmp/example-workspace/project-a';
@@ -959,6 +961,57 @@ describe('failureHandoffTarget (UI-18a5 §3.4)', () => {
 });
 
 describe('createResolveSession (UI-jw27 §4)', () => {
+  test.each([true, false])(
+    'technical_wait uses the diagnostic home only for a verified pin (%s)',
+    async (valid) => {
+      vi.stubEnv('HOME', codex_home);
+      const home = path.join(codex_home, 'diagnosis');
+      fs.mkdirSync(home);
+      const { resolver, tmux } = makeLauncher({ publisherHome: home });
+      const policy = loadWorkRecoveryPolicy();
+      const worker_decision = {
+        version: 1,
+        attempt_id: 'original',
+        runner: 'claude',
+        lane: 'headless',
+        request_id: digest(['worker', 'original']),
+        source_commit: policy.source_commit,
+        digest: valid ? policy.digest : null
+      };
+
+      await resolver.resolve({
+        workspace: REPO,
+        bead_id: BEAD,
+        failure: { ...FAILURE, worker_decision }
+      });
+
+      const args = tmux.calls.find((call) => call[0] === 'open') || [];
+      expect(args.length).toBeGreaterThan(0);
+      if (valid) {
+        expect(args).toContain('BDUI_ATTEMPT_ID=original');
+        expect(args).toContain(
+          'BDUI_WORKER_DECISION_FILE=' +
+            path.join(
+              home,
+              '.local',
+              'state',
+              'bdui',
+              'verification-v1',
+              'decision-' + worker_decision.request_id + '.json'
+            )
+        );
+      } else {
+        expect(
+          args.some(
+            (arg) =>
+              arg.startsWith('BDUI_ATTEMPT_ID=') ||
+              arg.startsWith('BDUI_WORKER_DECISION')
+          )
+        ).toBe(false);
+      }
+    }
+  );
+
   test('UI-qyr9 explicitly uses the checkout when the source directory is unavailable', async () => {
     const file_system = makeFs({ codex: true });
     const { resolver, tmux } = makeLauncher({
@@ -3063,6 +3116,23 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
       expect(failureSituation(updated.failure)).not.toContain(
         'same_head_reverify'
       );
+    });
+
+    test('technical_wait refuses a comparison log as evidence of recovery for a negotiated PR', async () => {
+      const queue = reverifyQueue();
+      Object.assign(queue.completion_intents[BEAD], {
+        worker_decision: { version: 1 }
+      });
+      const { auto, resolve } = makeAuto({ queue });
+
+      const result = await auto.launchForBead({
+        workspace: REPO,
+        repo: REPO,
+        bead_id: BEAD
+      });
+
+      expect(result.reason).toBe('technical_wait');
+      expect(resolve).not.toHaveBeenCalled();
     });
 
     test('lists the ten newest comparisons on unrelated Beads and heads', async () => {

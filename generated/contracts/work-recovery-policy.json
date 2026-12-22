@@ -1,6 +1,389 @@
 {
   "schema_version": 3,
   "work_recovery": {
+    "shared_spec": {
+      "version": 1,
+      "route": "spec_backed",
+      "legacy_route": "full_plan",
+      "worker": {
+        "capability": {
+          "method": "GET",
+          "path": "/api/worker/queue",
+          "field": "shared_spec_version",
+          "scope": "root_dir"
+        },
+        "placement": {
+          "paths": [
+            "/place",
+            "/place-bundle"
+          ],
+          "required": [
+            "shared_spec_version",
+            "shared_spec_revision"
+          ]
+        },
+        "bundle": "same_workspace_owner_source_revision_and_approved_order",
+        "unsupported": "hold_shared_only",
+        "authority": "none"
+      },
+      "keys": [
+        "shared_spec",
+        "shared_source",
+        "shared_registration",
+        "shared_result"
+      ],
+      "document": {
+        "format": "one HTML comment, first line <!-- shared-spec-v1, JSON object, final line -->",
+        "fields": [
+          "original",
+          "tasks",
+          "plan"
+        ],
+        "tasks": {
+          "required": [
+            "name",
+            "workspace",
+            "prefix",
+            "repo",
+            "base",
+            "scope",
+            "done",
+            "verify",
+            "needs",
+            "adr"
+          ],
+          "optional": [
+            "title",
+            "assignee",
+            "foreign",
+            "common",
+            "planned_execution"
+          ],
+          "multiple_require": "split"
+        },
+        "order": "registration_and_display",
+        "edges": "direct_consumer_blocks_provider",
+        "adr": "one_based_candidate_ordinals_exactly_one_owner",
+        "workspace": "alias_under_local_allowed_roots",
+        "repo": "exact_unique_fetch_and_push_url",
+        "foreign": [
+          "workspace",
+          "repo",
+          "base"
+        ],
+        "plan": {
+          "absent": null,
+          "present": [
+            "path",
+            "reason"
+          ],
+          "binding": "shared-plan-v1 JSON {spec: full_spec_sha}"
+        }
+      },
+      "reference": {
+        "fields": [
+          "version",
+          "owner",
+          "origin",
+          "task"
+        ],
+        "writer": "registrar_or_original_author",
+        "mutable": false,
+        "native_only": {
+          "field": "marker",
+          "pattern": "[0-9a-f]{32}",
+          "writer": "create_only",
+          "authority": "none"
+        }
+      },
+      "source": {
+        "writer": "original_author",
+        "fields": [
+          "workspace",
+          "repo",
+          "base",
+          "sha"
+        ],
+        "path": "native_spec_id",
+        "plan_only": [
+          "plan_sha",
+          "plan_path",
+          "plan_review",
+          "plan_approval_when_standard"
+        ],
+        "review": "owner_spec_review_at_sha",
+        "change": "new_published_review_and_applicable_approval"
+      },
+      "registration": {
+        "writer": "owner_registrar",
+        "rereview": {
+          "lane": "staleness",
+          "kinds": [
+            "unchanged",
+            "correction"
+          ],
+          "input": "latest_linked_publication_and_registered_results",
+          "writer": "owner_registrar",
+          "authority": "none",
+          "resume": "interrupted_stage"
+        },
+        "member_fields": [
+          "id",
+          "revision",
+          "base_sha",
+          "impact",
+          "repo",
+          "spec_id",
+          "spec_sha",
+          "source_repo",
+          "source_root",
+          "source_base",
+          "work_root",
+          "work_base",
+          "renew"
+        ],
+        "reservation_fields": [
+          "id",
+          "stable",
+          "mode",
+          "bound"
+        ],
+        "reservation": {
+          "fixed_id": [
+            "create",
+            "adopt"
+          ],
+          "new": [
+            "adopt",
+            "native"
+          ],
+          "recovery": "matching_source_scope_and_assignment",
+          "bound": "with_same_id_member_after_readback",
+          "unsupported_mode": "hold_without_create"
+        },
+        "native": {
+          "fields": [
+            "id",
+            "stable",
+            "mode",
+            "bound",
+            "marker",
+            "identity",
+            "prepared",
+            "sent"
+          ],
+          "identity_fields": [
+            "owner",
+            "origin",
+            "repo",
+            "name",
+            "owner_root",
+            "target_root",
+            "source_root",
+            "source_repo",
+            "source_base",
+            "spec_id"
+          ],
+          "dispatch_fields": [
+            "token",
+            "host",
+            "pid",
+            "started"
+          ],
+          "id": "null_then_once_after_unique_reference_and_marker_readback",
+          "prepared": "waiting_child_without_permission",
+          "sent": "append_before_permission_and_count_against_stable_key",
+          "retry": "confirmed_exit_then_no_matches_and_durable_exec_failure",
+          "unknown": "reconcile_without_resending"
+        },
+        "removal": "retain_ledger_exclude_from_active_set",
+        "release_hold": "after_member_and_edges_readback",
+        "comparisons": {
+          "storage": "optional_append_only_array",
+          "writer": "locked_owner_record_comparison_only",
+          "fields": [
+            "owner",
+            "origin",
+            "source",
+            "task",
+            "id",
+            "registered",
+            "approved",
+            "published",
+            "changes"
+          ],
+          "source_fields": [
+            "workspace",
+            "repo",
+            "base",
+            "spec_id",
+            "plan_path"
+          ],
+          "registered_fields": [
+            "id",
+            "impact",
+            "revision",
+            "spec_sha",
+            "spec_hash",
+            "plan_hash"
+          ],
+          "approved_fields": [
+            "revision",
+            "spec_sha",
+            "spec_hash",
+            "plan_hash",
+            "approval_hash"
+          ],
+          "approval_inputs": [
+            "spec_review",
+            "plan_review",
+            "plan_approval",
+            "authoring_decision_v1"
+          ],
+          "legacy_mode_at_index_3": [
+            null,
+            "standard",
+            "fast_track"
+          ],
+          "published_fields": [
+            "tip",
+            "spec_hash",
+            "plan_hash"
+          ],
+          "change_fields": [
+            "from_revision",
+            "path",
+            "before",
+            "after",
+            "sha256",
+            "judgment"
+          ],
+          "judgment_fields": [
+            "verdict",
+            "tasks",
+            "common",
+            "decisions",
+            "task",
+            "providers"
+          ],
+          "verdict": "unaffected",
+          "eligibility": "same_original_plan_procedure_and_transitive_task_definitions_edges_and_owned_adr_text",
+          "registered": "map_by_task_including_all_transitive_providers",
+          "revision": "plan_sha_else_spec_sha",
+          "document_hash": "sha256_utf8_hex_or_null_for_absent_plan",
+          "approval_hash": "sha256_v1_json_values_in_approval_inputs_order_missing_as_null",
+          "v1_json": "Python json.dumps(sort_keys=True, ensure_ascii=False), UTF-8, separators \", \" and \": \"",
+          "publication_reuse": "recorded_tip_reachable_and_both_blobs_equal_to_latest",
+          "order": "distinct_registered_revisions_sorted_to_approved_then_null_for_approved_to_published_spec_before_plan",
+          "diff": "git_diff_text_myers_no_indent_heuristic_unified_0_inter_hunk_context_0_in_patch_order",
+          "before_after": [
+            "zero_based_line_offset",
+            "line_count"
+          ],
+          "sha256": "v1_json_pair_of_removed_and_added_text_preserving_lf_and_final_newline",
+          "judgment": "nonempty_unique_tasks_from_compared_documents_and_nonblank_reasons_for_common_decisions_task_and_each_edge",
+          "providers": "map of every direct and transitive consumer>provider edge in this task closure to its reason",
+          "provider_completion": "require_closed_uncancelled_result_at_registered_revision_with_verified_landing_deployment_and_assigned_common_check",
+          "acceptance": "approved_equals_published_and_each_member_matches_or_has_own_comparison"
+        },
+        "renewed_delivery": "shared_result_matching_revision_impl_review_and_verification",
+        "identity": [
+          "owner",
+          "origin",
+          "repo",
+          "name"
+        ],
+        "stable_suffix": "sha256(json([owner, origin, repo, name]))[:12]",
+        "max_attempts": 2,
+        "attempt_key": "stable_issue_or_directed_edge",
+        "mutable": [
+          "append_member",
+          "refresh_reviewed_impact",
+          "log_unaffected_comparison",
+          "reconcile_hold",
+          "increment_attempt",
+          "append_acceptance"
+        ],
+        "missing_or_conflict": "hold_affected_and_consumers",
+        "closed": "retain_original_revision"
+      },
+      "entry": {
+        "question_line": "<workspace>/<id>@<revision>",
+        "revision": "plan_sha_else_sha",
+        "approval": "member_impl_entry"
+      },
+      "result": {
+        "writer": "closing_worker_or_direct_session",
+        "fields": [
+          "revision",
+          "verify",
+          "verified",
+          "landing",
+          "deploy",
+          "deployed"
+        ],
+        "renewed_review": {
+          "field": "review",
+          "value": "exact_impl_review",
+          "writer": "implementation_review_with_verification"
+        },
+        "common_when_assigned": true,
+        "acceptance": "owner_shared_registration_acceptance_by_approval_sha",
+        "duplicate": "exact_evidence_noop",
+        "unknown": "incomplete"
+      }
+    },
+    "account_switch": {
+      "paths": {
+        "claude": "/api/claude/switch-candidate",
+        "codex": "/api/codex/switch-candidate"
+      },
+      "required": [
+        "root_dir",
+        "provider",
+        "model",
+        "failed_account_number",
+        "tried",
+        "limit_kind"
+      ],
+      "limit_kinds": {
+        "claude": [
+          "account"
+        ],
+        "codex": [
+          "account",
+          "workspace_credits"
+        ]
+      },
+      "decisions": [
+        "switch",
+        "none"
+      ],
+      "method": "POST",
+      "codex_only": {
+        "request": "current_home",
+        "response": [
+          "codex_home",
+          "credit_mode"
+        ]
+      },
+      "switch": [
+        "account_number",
+        "reason"
+      ],
+      "disabled": [
+        "policy_wait",
+        "unconfigured"
+      ],
+      "unavailable": [
+        "lookup_failed",
+        "catalog_unavailable",
+        "home_prepare_failed",
+        "unsupported"
+      ],
+      "budget": "once_per_account_per_interrupted_call_chain",
+      "authority": "allowed_by_workspace_policy_for_this_call_only"
+    },
     "dispositions": [
       "repair",
       "wait",
@@ -183,6 +566,37 @@
       "new_toggle": "forbidden",
       "new_deployment_job": "forbidden",
       "inject_readiness_into_existing_session": "forbidden"
+    },
+    "worker_decision": {
+      "version": 1,
+      "readiness_env": "BDUI_WORKER_DECISION",
+      "readiness_value": "1",
+      "feature": "worker-progress-v1",
+      "actions": [
+        "repair",
+        "wait",
+        "reconcile",
+        "approval",
+        "hold",
+        "ask",
+        "resume"
+      ],
+      "conflicts": [
+        "intent_conflict",
+        "adr_conflict"
+      ],
+      "lanes": [
+        "headless",
+        "session"
+      ],
+      "fields": [
+        "request_id",
+        "attempt_id",
+        "stage",
+        "evidence",
+        "action",
+        "condition"
+      ]
     },
     "leaf_limit_question": {
       "readiness_env": "BDUI_LEAF_LIMIT_QUESTION",

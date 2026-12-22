@@ -21119,6 +21119,25 @@ describe('worker/queue-store red-base follow-up wait (UI-ty6k)', () => {
     });
   });
 
+  test('technical_wait preserves the original approval across a cold start and PR handoff', () => {
+    const store = storeWithIntent();
+    const worker_decision = {
+      version: 1,
+      request_id: 'r',
+      attempt_id: 'att-UI-root',
+      lane: 'session',
+      digest: 'd'.repeat(64)
+    };
+    store.updateAttempt(WS, {
+      attempt_id: 'att-UI-root',
+      patch: { worker_decision }
+    });
+
+    const restored = createQueueStore().snapshot(WS);
+
+    expect(restored.attempts['att-UI-root']).toMatchObject({ worker_decision });
+  });
+
   test('persists a reverify allowance and its cancelled outcome', () => {
     const store = storeWithIntent();
     const basis = {

@@ -55,6 +55,21 @@ function hash(bytes) {
 }
 
 /**
+ * Match receipt_store.digest(argv), including Python's ASCII escaping.
+ *
+ * @param {string[]} command
+ */
+function commandDigest(command) {
+  const argv = command.map((arg) =>
+    JSON.stringify(arg).replace(
+      /[\u007f-\uffff]/g,
+      (char) => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')
+    )
+  );
+  return hash(Buffer.from('[[' + argv.join(', ') + ']]'));
+}
+
+/**
  * Include ignored and untracked inputs, the installed dependency tree and
  * executable bytes. Never follow an unenumerated link to share a success.
  *
@@ -492,7 +507,12 @@ async function confirm(host, receipt, status, replay) {
   ) {
     return 125;
   }
-  const result = await host.call('result', request);
+  const result = await host.call(
+    'result',
+    request.worker_round
+      ? { ...request, capture_sha256: evidence.hash }
+      : request
+  );
   if (
     result.state !== 'finished' ||
     result.child_live !== false ||
@@ -630,6 +650,8 @@ async function reusableSource(host, execution) {
 async function sharedBudget(host, root, prior) {
   let attempts = prior.attempts;
   let failed = !!prior.exit;
+  /** @type {Set<number>} */
+  const counted = new Set();
   for (let i = 1; i <= prior.generation; i++) {
     const name = root + (i === 1 ? '' : '-' + i);
     const link = privateRecord(name + '.link');
@@ -656,7 +678,10 @@ async function sharedBudget(host, root, prior) {
     ) {
       throw new Error('shared attempt outcome unconfirmed');
     }
-    attempts += status.attempts;
+    if (!counted.has(status.ticket)) {
+      counted.add(status.ticket);
+      attempts += status.attempts;
+    }
     if (i === prior.generation) {
       failed = status.state !== 'finished' || status.exit !== 0;
     }
@@ -693,7 +718,9 @@ async function shareCheck(host, receipt, shared, name, status, options) {
   const { request } = receipt;
   if (
     !['waiting', 'paused'].includes(status.state) ||
-    status.attempts !== 0 ||
+    (request.worker_round
+      ? status.started_ms != null
+      : status.attempts !== 0) ||
     (status.state === 'paused' && status.reason !== 'yielded')
   ) {
     return 125;
@@ -786,11 +813,15 @@ async function shareCheck(host, receipt, shared, name, status, options) {
       if (status.state === 'paused') {
         if (
           status.reason !== 'yielded' ||
-          !isDeepStrictEqual(privateRecord(link + '.confirmed'), relation)
+          (!request.worker_round &&
+            !isDeepStrictEqual(privateRecord(link + '.confirmed'), relation))
         ) {
           return 125;
         }
         exit = await observe(host, original);
+        if (request.worker_round) {
+          await checkSharedResult(host, request, original, exit);
+        }
         return exit;
       }
       exit = await observe(host, original, request);
@@ -810,7 +841,7 @@ async function shareCheck(host, receipt, shared, name, status, options) {
     if (
       stopped.state !== 'paused' ||
       stopped.reason !== 'yielded' ||
-      stopped.attempts !== 0 ||
+      stopped.attempts !== status.attempts ||
       stopped.ticket !== status.ticket
     ) {
       exit = 125;
@@ -819,9 +850,38 @@ async function shareCheck(host, receipt, shared, name, status, options) {
     if (exit === 0) {
       savePrivate(link + '.confirmed', relation);
     }
+    if (request.worker_round) {
+      await checkSharedResult(host, request, privateRecord(source), exit);
+    }
     return exit;
   } finally {
     await handoff?.finish(exit);
+  }
+}
+
+/**
+ * @param {VerificationQueue} host
+ * @param {any} request
+ * @param {any} source
+ * @param {number} exit
+ */
+async function checkSharedResult(host, request, source, exit) {
+  const result = await host.call('result', {
+    ...request,
+    include_shared: true
+  });
+  const original = result.shared_result;
+  if (
+    !original ||
+    original.exit !== exit ||
+    original.state !== 'finished' ||
+    original.candidate !== request.candidate ||
+    original.capture_sha256 !==
+      hash(privateBytes(source.output + '.capture')) ||
+    !Number.isSafeInteger(original.confirmed_ms) ||
+    result.child_live
+  ) {
+    throw new Error('unconfirmed shared round');
   }
 }
 
@@ -993,6 +1053,35 @@ export async function managedCommand({
   }
   const dir = host.directory;
   const root = path.join(dir, digest(request.request_id));
+  const progress = request.worker_repair?.progress_version === 1;
+  const shared_command =
+    progress && request.worker_repair.command_sha256 === commandDigest(command);
+  if (
+    (request.worker_round !== undefined ||
+      request.worker_repair?.progress_version !== undefined) &&
+    (!progress ||
+      !suite ||
+      process.env.BDUI_WORKER_DECISION !== '1' ||
+      !Number.isSafeInteger(request.worker_round) ||
+      request.worker_round < 1 ||
+      !request.attempt_id ||
+      !process.env.BDUI_ATTEMPT_ID ||
+      (request.attempt_id !== process.env.BDUI_ATTEMPT_ID &&
+        request.attempt_id !== process.env.BDUI_WORKER_ORIGINAL_ATTEMPT) ||
+      request.bead_id !== process.env.WORKFLOW_BEAD_ID ||
+      (shared_command
+        ? !!request.turn
+        : supervisor ||
+          request.worker_repair.command_sha256 !==
+            commandDigest([
+              process.execPath,
+              script,
+              'managed-child',
+              ...command
+            ])))
+  ) {
+    return 125;
+  }
   const binding = {
     owner: request.owner,
     stage: request.stage,
@@ -1003,7 +1092,14 @@ export async function managedCommand({
     turn: request.turn?.request_id ?? null,
     target: request.remote ?? null,
     branch: request.branch ?? null,
-    obligation: request.obligation ?? null
+    obligation: request.obligation ?? null,
+    ...(progress
+      ? {
+          worker_repair: request.worker_repair,
+          attempt_id: request.attempt_id,
+          attempt_limit: request.attempt_limit ?? null
+        }
+      : {})
   };
   const saved = privateRecord(root + '.binding');
   if (saved && !isDeepStrictEqual(saved, binding)) {
@@ -1020,8 +1116,9 @@ export async function managedCommand({
   ) {
     throw new Error('worker_owner_unconfirmed');
   }
-  if (!(await host.supports('run'))) {
+  if (!(await host.supports(progress ? 'progress' : 'run'))) {
     if (
+      progress ||
       saved ||
       supervisor ||
       request.turn ||
@@ -1076,20 +1173,57 @@ export async function managedCommand({
     script
   ]);
   const shared =
-    automatic && inputs.shareable
+    automatic && inputs.shareable && (!progress || shared_command)
       ? path.join(
           dir,
-          'shared-' + digest([request.candidate, inputs.key, requested, script])
+          'shared-' +
+            digest([
+              request.candidate,
+              inputs.key,
+              requested,
+              script,
+              ...(progress
+                ? [
+                    request.remote,
+                    request.branch,
+                    request.base_sha,
+                    request.worker_round,
+                    ...(request.worker_round > 1 ? [request.request_id] : [])
+                  ]
+                : [])
+            ])
         )
       : null;
+  if (shared_command && !shared && !supervisor) {
+    return 125;
+  }
   const original = {
     version: 1,
     request_id: request.request_id,
     owner: request.owner
   };
   let name = root;
-  if (saved) {
-    let prior = await host.call('status', original);
+  if (saved || (progress && !supervisor)) {
+    // The workflow helper has already admitted the consumer, including any
+    // pre-start retarget. Inspect its current round before selecting a file.
+    let prior = await host.call(
+      'status',
+      progress
+        ? {
+            ...original,
+            worker_repair: request.worker_repair,
+            attempt_id: request.attempt_id,
+            worker_round: request.worker_round,
+            attempt_limit: request.attempt_limit,
+            inspect_worker: true,
+            obligation: request.obligation
+          }
+        : original
+    );
+    const successor = progress && request.worker_round === prior.generation + 1;
+    if (progress && !successor && request.worker_round !== prior.generation) {
+      return 125;
+    }
     const rebind =
       operation &&
       prior.state === 'paused' &&
@@ -1110,19 +1244,34 @@ export async function managedCommand({
       }
     }
     if (
+      successor ||
       prior.candidate !== request.candidate ||
       rebind ||
-      (request.turn && prior.state === 'paused' && prior.reason === 'turn_lost')
+      (request.turn &&
+        prior.state === 'paused' &&
+        (prior.reason === 'turn_lost' ||
+          (progress &&
+            prior.reason === 'candidate_unconfirmed' &&
+            prior.turn_fence !== request.turn.fence)))
     ) {
-      const budget =
-        request.obligation === 'automatic' && !request.turn
+      const budget = progress
+        ? {
+            attempts: prior.used_attempts,
+            failed: !!prior.exit || prior.shared_yield
+          }
+        : request.obligation === 'automatic' && !request.turn
           ? await sharedBudget(host, root, prior)
           : { attempts: prior.attempts, failed: !!prior.exit };
       if (
         request.previous_candidate !== prior.candidate ||
         prior.child_live ||
         !['paused', 'finished'].includes(prior.state) ||
-        budget.attempts >= prior.attempt_limit ||
+        (prior.attempt_limit !== null &&
+          budget.attempts >= prior.attempt_limit) ||
+        (progress &&
+          (prior.cancelled ||
+            prior.runner_active ||
+            (budget.failed && prior.repair_generation !== prior.generation))) ||
         (budget.failed && request.approved !== true)
       ) {
         return 125;
@@ -1133,7 +1282,8 @@ export async function managedCommand({
     }
     if (
       prior.state === 'paused' &&
-      ['owner_gone', 'approval'].includes(prior.reason) &&
+      (['owner_gone', 'approval'].includes(prior.reason) ||
+        (progress && prior.reason === 'candidate_unconfirmed')) &&
       !prior.child_live
     ) {
       prior = operation

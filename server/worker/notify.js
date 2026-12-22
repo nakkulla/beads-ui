@@ -273,6 +273,7 @@ export function followupLines(rows, bead_id) {
  * the automatic conversation launch was attempted.
  *
  * @typedef {Object} ConversationConfirmInput
+ * @property {Record<string,any>} [worker_decision]
  * @property {{ originals: string[] }} [spec_authoring]
  * @property {{ source_id: string, unread?: string[] }} [followup_spec_authoring]
  * @property {string} bead_id
@@ -879,6 +880,13 @@ export function createNotifier(deps) {
       return null;
     },
     conversationConfirm(input) {
+      if (
+        input.worker_decision &&
+        (input.worker_decision.action !== 'ask' ||
+          !/^[0-9a-f]{64}$/.test(input.worker_decision.question_id))
+      ) {
+        return Promise.resolve(false);
+      }
       return sendConversation('conversationConfirm', async () => {
         if (input.followup_spec_authoring) {
           const { source_id, unread } = input.followup_spec_authoring;

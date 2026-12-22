@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -115,8 +116,11 @@ const {
   path.join(os.homedir(), 'bin', 'verification-resources')
 ]);
 
-/** @param {string} [workspace] */
-async function isolated(workspace = 'beads-ui') {
+/**
+ * @param {string} [workspace]
+ * @param {string} [provider]
+ */
+async function isolated(workspace = 'beads-ui', provider = PROVIDER) {
   const { createVerificationQueue } = await import('./verification-queue.js');
   const { createLandingTurns } = await import('./verification-turns.js');
   const home = fs.realpathSync(
@@ -124,7 +128,7 @@ async function isolated(workspace = 'beads-ui') {
   );
   onTestFinished(() => removeTempDir(home));
   fs.mkdirSync(path.join(home, 'bin'));
-  fs.symlinkSync(PROVIDER, path.join(home, 'bin', 'verification-resources'));
+  fs.symlinkSync(provider, path.join(home, 'bin', 'verification-resources'));
   fs.writeFileSync(
     path.join(home, 'bin', 'vitest'),
     '#!/bin/sh\nset -e\ngit diff --exit-code\ngit rev-parse HEAD^\n',
@@ -670,6 +674,526 @@ test.skipIf(!PRIORITY).each(['dotfiles', 'beads-ui'])(
     ).rejects.toThrow();
   },
   30000
+);
+
+const INSTALLED = path.join(os.homedir(), 'bin', 'verification-resources');
+const WORKFLOW = path.join(
+  os.homedir(),
+  '.codex',
+  'skills',
+  'workflow',
+  'scripts'
+);
+const REPAIR = path.join(WORKFLOW, 'worker-repair-check.py');
+const RUNNER = path.resolve(
+  import.meta.dirname,
+  '../../scripts/run-verification.js'
+);
+const rounds_supported =
+  fs.existsSync(REPAIR) &&
+  fs.existsSync(INSTALLED) &&
+  JSON.parse(
+    execFileSync(INSTALLED, ['capabilities', '--json'], { encoding: 'utf8' })
+  ).features.includes('worker-progress-v1');
+
+test.skipIf(!rounds_supported)(
+  'worker_decision_roundtrip refreshes only the failed check on the same PR turn',
+  async () => {
+    const { createLandingTurns, operationTurn, operationContext } =
+      await import('./verification-turns.js');
+    const { privateRecord } = await import('./verification-queue.js');
+    const { home, env, git, host, repo, candidate, tip } = await isolated(
+      'beads-ui',
+      INSTALLED
+    );
+    const checkout = path.join(home, 'verification');
+    const target = candidate(1);
+    git('worktree', 'add', '--detach', checkout, target.base_sha);
+    const tree = git('write-tree');
+    const starts = path.join(home, 'starts');
+    /** @type {Set<string>} */
+    const ids = new Set();
+    /** @type {Set<string>} */
+    const originals = new Set();
+    const renew = (/** @type {number} */ index) =>
+      createLandingTurns(repo, host).acquire({
+        ...target,
+        authority_key: 'approval-' + index,
+        refresh: async () => tip(),
+        approved_head_sha: target.head_sha,
+        ...(index > 1
+          ? {
+              progress: {
+                operation_id: 'verification-' + (index - 1),
+                related_sha256: String(index).repeat(64)
+              }
+            }
+          : {})
+      });
+    for (let i = 1; i <= 3; i++) {
+      const turn = await renew(i);
+      ids.add(turn.token.request_id);
+      const operation_id = 'verification-' + i;
+      const operation = {
+        repo_id: repo,
+        deploy_worktree: checkout,
+        attempt_id: 'attempt-' + i,
+        target_sha: target.head_sha,
+        target_base: target.branch,
+        effective_base_sha: target.base_sha,
+        target_tree: tree,
+        subjects: [{ bead_id: target.bead_id, merged_sha: target.head_sha }],
+        ...(i > 1 ? { retry_of: 'verification-' + (i - 1) } : {})
+      };
+      operationTurn(
+        operation_id,
+        { token: turn.token, checkout, tree, priority_required: true },
+        host
+      );
+      const file = await operationContext(operation_id, operation, host);
+      const reference = privateRecord(String(file)).reference;
+      originals.add(reference.request_id);
+      const start = () =>
+        spawnSync(
+          process.execPath,
+          [
+            RUNNER,
+            'typecheck',
+            process.execPath,
+            '-e',
+            'const fs=require("fs");fs.appendFileSync(process.env.HOME+"/starts","run\\n");console.log(process.env.VERIFICATION_ATTEMPT_ID);process.exit(fs.readFileSync(process.env.HOME+"/starts","utf8").trim().split("\\n").length<3?1:0)'
+          ],
+          {
+            cwd: checkout,
+            env: {
+              ...env,
+              VERIFICATION_REQUEST_ID: reference.request_id,
+              VERIFICATION_RUN_ID: operation_id,
+              VERIFICATION_PR_CONTEXT: file,
+              VERIFICATION_ATTEMPT_ID: reference.attempt_id,
+              VERIFICATION_BEAD_ID: target.bead_id,
+              REPO_OPS_TARGET_SHA: target.head_sha,
+              REPO_OPS_TARGET_BASE: target.branch
+            },
+            encoding: 'utf8',
+            timeout: 15000
+          }
+        );
+      const run = start();
+      expect(run.status, run.stderr).toBe(i === 3 ? 0 : 1);
+      expect(start().status).toBe(run.status);
+      await turn.checked(
+        { operation_id },
+        {
+          operation_id,
+          head_sha: target.head_sha,
+          effective_base_sha: target.base_sha,
+          state: i === 3 ? 'succeeded' : 'failed',
+          reason: i === 3 ? null : 'script_failed'
+        }
+      );
+      await turn.release();
+      if (i < 3) {
+        await expect(renew(i + 2)).rejects.toThrow('landing_authority_changed');
+      }
+    }
+    expect(fs.readFileSync(starts, 'utf8')).toBe('run\n'.repeat(3));
+    expect(ids.size).toBe(1);
+    expect(originals.size).toBe(3);
+  },
+  60000
+);
+
+test.skipIf(!rounds_supported)(
+  'decision_once recovers a reserved conflict after diagnosis and fences reply consumption',
+  async () => {
+    const { home } = await isolated('beads-ui', INSTALLED);
+    const {
+      negotiateWorkerDecision,
+      workerDecisionEnv,
+      decideWorkerStop,
+      workerAnswer,
+      pendingWorkerConflict,
+      workerRecoveryReady,
+      claimDecisionNotice
+    } = await import('./work-recovery-policy.js');
+    const { savePrivate } = await import('./verification-queue.js');
+    const installed = path.join(home, '.codex', 'skills', 'workflow');
+    fs.mkdirSync(path.dirname(installed), { recursive: true });
+    fs.symlinkSync(path.dirname(WORKFLOW), installed);
+    const pin = await negotiateWorkerDecision({
+      home,
+      repo: path.resolve(import.meta.dirname, '../..'),
+      runner: 'codex',
+      attempt_id: 'worker-1',
+      lane: 'headless'
+    });
+    if (!pin) {
+      throw new Error('missing launch');
+    }
+    const file = workerDecisionEnv(pin, home).BDUI_WORKER_DECISION_FILE;
+    const target = 'a'.repeat(40);
+    const event = {
+      version: 1,
+      request_id: pin.request_id,
+      attempt_id: pin.attempt_id,
+      lane: pin.lane,
+      stage: 'review',
+      condition: 'decision',
+      target,
+      cause: 'intent_conflict',
+      owner_verified: true,
+      observed: true,
+      authorized: true,
+      incompatible: true,
+      loss: 'coverage',
+      evidence: ['spec', 'revision']
+    };
+    const attempt = {
+      status: 'waiting',
+      attempt_id: pin.attempt_id,
+      claim_actor: 'owner',
+      worker_decision: pin,
+      head_oid: target
+    };
+    const stop = decideWorkerStop(attempt, 'no_progress', home);
+    expect(stop.action).toBe('wait');
+    const since = Date.now() - 1;
+    const waiting = {
+      ...attempt,
+      worker_decision: { ...pin, owner: 'owner', outcome: stop, at: since }
+    };
+    expect(workerRecoveryReady(waiting, home, target)).toBe(false);
+    const command = [process.execPath, '-e', 'console.log("available")'];
+    const check = spawnSync(command[0], command.slice(1), { cwd: home });
+    const recovery = {
+      request_id: pin.request_id,
+      attempt_id: pin.attempt_id,
+      since,
+      target,
+      command,
+      stage: stop.stage,
+      evidence: stop.evidence,
+      condition: stop.condition,
+      capture: 'health',
+      exit: check.status,
+      sha256: createHash('sha256').update(check.stdout).digest('hex')
+    };
+    savePrivate(file, { recovery });
+    expect(workerRecoveryReady(waiting, home, target)).toBe(false);
+    fs.writeFileSync(file + '.probe-health', check.stdout, { mode: 0o600 });
+    expect(workerRecoveryReady(waiting, home, target)).toBe(true);
+    expect(workerRecoveryReady(waiting, home, 'b'.repeat(40))).toBe(false);
+    savePrivate(file, event);
+    expect(pendingWorkerConflict(waiting, home)).toBe(true);
+    const issued = decideWorkerStop(attempt, 'no_progress', home);
+    const recovered = decideWorkerStop(attempt, 'no_progress', home);
+    const paused = {
+      ...attempt,
+      worker_decision: { ...pin, outcome: recovered, owner: 'owner' }
+    };
+
+    expect(recovered).toMatchObject({
+      action: 'ask',
+      question_id: issued.question_id
+    });
+    expect(claimDecisionNotice(pin, recovered, home)).toBe(true);
+    expect(pendingWorkerConflict(paused, home)).toBe(false);
+    expect(claimDecisionNotice(pin, recovered, home)).toBe(false);
+    savePrivate(file, {
+      ...event,
+      answer: {
+        question_id: issued.question_id,
+        target,
+        answer_ref: 'user-message',
+        source: 'user',
+        reviewed: true
+      }
+    });
+    expect(
+      workerAnswer({ ...paused, status: 'paused' }, home, target)
+    ).toBeNull();
+    expect(
+      workerAnswer({ ...paused, claim_actor: 'new-owner' }, home, target)
+    ).toBeNull();
+    expect(workerAnswer(paused, home, 'b'.repeat(40))).toBeNull();
+    expect(workerAnswer(paused, home, target)).toMatchObject({
+      action: 'resume'
+    });
+  }
+);
+
+test.skipIf(!rounds_supported).each(['intent_conflict', 'adr_conflict'])(
+  'decision_once reserves one %s and only consumes a verified current answer',
+  async (cause) => {
+    const { home } = await isolated('beads-ui', INSTALLED);
+    const { negotiateWorkerDecision, workerDecision } =
+      await import('./work-recovery-policy.js');
+    const installed = path.join(home, '.codex', 'skills', 'workflow');
+    fs.mkdirSync(path.dirname(installed), { recursive: true });
+    fs.symlinkSync(path.dirname(WORKFLOW), installed);
+    const pin = await negotiateWorkerDecision({
+      home,
+      repo: path.resolve(import.meta.dirname, '../..'),
+      runner: 'codex',
+      attempt_id: 'attempt-1',
+      lane: 'headless'
+    });
+    const event = {
+      stage: 'review',
+      condition: 'decision',
+      target: 'head',
+      cause,
+      owner_verified: true,
+      authorized: true,
+      observed: true,
+      incompatible: true,
+      loss: 'acceptance',
+      evidence: ['request', 'spec'],
+      adr_id: 'UI-test',
+      current_adr: true
+    };
+
+    const ask = workerDecision(pin, event, home);
+    const reply = {
+      ...event,
+      answer: {
+        question_id: ask.question_id,
+        target: 'head',
+        answer_ref: 'reply',
+        source: 'user',
+        reviewed: true
+      }
+    };
+    const outcomes = [
+      ask,
+      workerDecision(pin, event, home),
+      workerDecision(pin, { ...reply, paused: true }, home),
+      workerDecision(pin, { ...reply, target: 'changed' }, home),
+      workerDecision(pin, reply, home),
+      workerDecision(pin, reply, home)
+    ];
+
+    expect(outcomes.map((item) => item.action)).toEqual([
+      'ask',
+      'hold',
+      'hold',
+      'hold',
+      'resume',
+      'hold'
+    ]);
+  }
+);
+
+test.skipIf(!rounds_supported).each(['headless', 'session'])(
+  'worker_decision_roundtrip executes each confirmed %s round once through the installed host',
+  async (lane) => {
+    const { home, repo, env, git, host, quick, tip } = await isolated(
+      'beads-ui',
+      INSTALLED
+    );
+    const shared = lane === 'headless';
+    git('checkout', '-b', 'worker');
+    fs.writeFileSync(path.join(repo, 'original'), 'preserved');
+    git('add', 'original');
+    git('commit', '-m', 'original change');
+    const request = {
+      ...quick(7),
+      route: 'check',
+      stage: 'pre-handoff',
+      attempt_id: 'attempt-' + lane,
+      bead_id: 'UI-7',
+      obligation: 'automatic'
+    };
+    const command = ['vitest', 'run'];
+    const approved = shared
+      ? command
+      : [process.execPath, RUNNER, 'managed-child', ...command];
+    const worker = {
+      ...env,
+      BDUI_ATTEMPT_ID: request.attempt_id,
+      WORKFLOW_BEAD_ID: request.bead_id,
+      BDUI_WORKER_DECISION: '1'
+    };
+    const approval = path.join(home, 'approval.json');
+    fs.writeFileSync(
+      approval,
+      JSON.stringify({
+        approval_id: 'private',
+        approved: true,
+        paths: ['checks/'],
+        progress_version: 1,
+        request,
+        command: approved
+      }),
+      { mode: 0o600 }
+    );
+    fs.writeFileSync(
+      path.join(home, 'bin', 'vitest'),
+      [
+        '#!/bin/sh',
+        'set -eu',
+        'echo start >> "$HOME/events"',
+        'n=$(grep -c start "$HOME/events")',
+        'echo "round-$n"',
+        'echo end >> "$HOME/events"',
+        'test "$n" -ge 4'
+      ].join('\n')
+    );
+    /**
+     * @param {string} [option]
+     * @param {any} [input]
+     */
+    function helper(option = '', input = null) {
+      const args = [REPAIR, '--approval', approval];
+      if (option) {
+        const file = path.join(home, option + '.json');
+        fs.writeFileSync(file, JSON.stringify(input), { mode: 0o600 });
+        args.push(option, file);
+      }
+      const result = spawnSync('python3', args, {
+        cwd: repo,
+        env: worker,
+        encoding: 'utf8',
+        timeout: 15000
+      });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      return JSON.parse(result.stdout);
+    }
+    /**
+     * @param {string} name
+     * @param {string} text
+     */
+    function capture(name, text) {
+      const file = path.join(home, name);
+      fs.writeFileSync(file, text, { mode: 0o600 });
+      return {
+        capture: file,
+        sha256: createHash('sha256').update(text).digest('hex')
+      };
+    }
+    let receipt = helper();
+    const ticket = receipt.ticket;
+    /** @type {string[]} */
+    const originals = [];
+    for (let i = 1; i <= 4; i++) {
+      expect(receipt).toMatchObject({ action: 'run', ticket, generation: i });
+      const descriptor = JSON.parse(fs.readFileSync(receipt.file, 'utf8'));
+      const launch = () =>
+        spawnSync(process.execPath, [RUNNER, 'test', ...command], {
+          cwd: repo,
+          env: { ...worker, VERIFICATION_QUEUE_FILE: receipt.file },
+          encoding: 'utf8',
+          timeout: 20000
+        });
+      const run = launch();
+      expect(run.status, run.stderr).toBe(i === 4 ? 0 : 1);
+      expect(launch().status).toBe(run.status);
+      const result = await host.call('result', {
+        ...descriptor,
+        include_shared: shared
+      });
+      expect(result).toMatchObject({
+        ticket,
+        worker_round: i,
+        attempts: shared ? 0 : i,
+        used_attempts: i,
+        attempt_limit: null
+      });
+      expect(result.previous).toHaveLength(i - 1);
+      const item = i === 2 ? 'B' : 'A';
+      const evidence = {
+        ticket,
+        generation: i,
+        candidate: descriptor.candidate,
+        command: approved,
+        exit: run.status,
+        ...capture('full-' + i, run.stdout),
+        failed_items: [item],
+        causes: { [item]: item }
+      };
+      originals.push(evidence.sha256);
+      receipt = helper('--result', evidence);
+      if (i === 4) {
+        break;
+      }
+      expect(receipt.action).toBe('failed');
+      /** @type {string[]} */
+      const paths = [];
+      if (i === 2) {
+        git('checkout', 'main');
+        fs.writeFileSync(path.join(repo, 'baseline'), 'fixed');
+        git('add', 'baseline');
+        git('commit', '-m', 'base repair');
+        git('push', 'origin', 'HEAD:main');
+        git('checkout', 'worker');
+        git('merge', '--no-edit', 'main');
+        fs.mkdirSync(path.join(repo, 'checks'));
+        paths.push('checks/cancellation');
+        fs.writeFileSync(path.join(repo, paths[0]), 'fixed');
+        git('add', paths[0]);
+        git('commit', '-m', 'repair');
+      }
+      const candidate = git('rev-parse', 'HEAD');
+      const relatedCheck = (/** @type {string[]} */ items) => {
+        const command = [
+          process.execPath,
+          '-e',
+          [
+            "const fs=require('node:fs')",
+            "if(fs.readFileSync('original','utf8')!=='preserved') process.exit(1)",
+            "if(process.argv.includes('B')&&['baseline','checks/cancellation'].some(p=>fs.readFileSync(p,'utf8')!=='fixed')) process.exit(1)",
+            "console.log(process.argv.slice(1).join(','))"
+          ].join(';'),
+          ...items
+        ];
+        const result = spawnSync(command[0], command.slice(1), {
+          cwd: repo,
+          env: worker,
+          encoding: 'utf8'
+        });
+        expect(result.status, result.stderr).toBe(0);
+        return {
+          candidate,
+          command,
+          items,
+          exit: result.status,
+          ...capture('related-' + i + '-' + items.join(''), result.stdout)
+        };
+      };
+      const related = relatedCheck([item]);
+      const proof = {
+        ticket,
+        generation: i,
+        failure_sha256: evidence.sha256,
+        cause: evidence.causes,
+        fix: 'service',
+        candidate,
+        base_sha: tip(),
+        changed_paths: paths,
+        affected_items: [item],
+        related: [related],
+        recovery: { before: evidence.sha256, after: related.sha256 }
+      };
+      if (i === 3) {
+        expect(helper('--repair', proof)).toMatchObject({
+          action: 'wait',
+          reason: 'no_progress'
+        });
+        expect(helper().action).toBe('wait');
+        proof.related = [relatedCheck(['A', 'B'])];
+        proof.recovery.after = proof.related[0].sha256;
+      }
+      receipt = helper('--repair', proof);
+    }
+
+    expect(receipt).toMatchObject({ action: 'passed', ticket, generation: 4 });
+    expect(new Set(originals).size).toBe(4);
+    expect(fs.readFileSync(path.join(home, 'events'), 'utf8')).toBe(
+      'start\nend\n'.repeat(4)
+    );
+  },
+  90000
 );
 
 test.skipIf(!fs.existsSync(PROVIDER))(

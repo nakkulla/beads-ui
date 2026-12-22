@@ -992,6 +992,7 @@ export function claudeSpec(options = {}) {
       // the resume path only — is therefore not applied.
       const recovery_env = workRecoveryReadinessEnv();
       const { system_prompt, task_prompt } = applyPreamble(promptFor(bead), {
+        worker_decision: s.env?.BDUI_WORKER_DECISION === '1',
         work_recovery_ready: Object.entries(recovery_env).some(
           ([name, value]) => s.env?.[name] === value
         ),

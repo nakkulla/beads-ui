@@ -155,6 +155,7 @@ import {
   createTmuxLauncher
 } from './tmux-launcher.js';
 import { createUsageStore } from './usage-store.js';
+import { digest, savePrivate } from './verification-queue.js';
 import { createVerifier } from './verify.js';
 import {
   conversationVerdict,
@@ -1529,6 +1530,65 @@ function recoverTarget(queue_store, workspace, key, listed = {}) {
 
 /** @type {string} */
 let tmp_state;
+
+/** @param {string} attempt_id */
+function workerPin(attempt_id) {
+  const policy = work_recovery_policy.loadWorkRecoveryPolicy();
+  return {
+    version: 1,
+    digest: policy.digest,
+    source_commit: policy.source_commit,
+    runner: 'claude',
+    lane: 'headless',
+    attempt_id,
+    request_id: digest(['worker', attempt_id])
+  };
+}
+
+/**
+ * Each probe uses the test's own HOME and checkout.
+ *
+ * @param {string} [provider]
+ */
+function workerSupport(provider) {
+  const home = path.join(tmp_state, 'worker-home');
+  const repo = path.join(tmp_state, 'beads-ui');
+  const helper = path.join(
+    home,
+    '.claude',
+    'skills',
+    'workflow',
+    'scripts',
+    'worker-decision.py'
+  );
+  const caps =
+    work_recovery_policy.loadWorkRecoveryPolicy().policy?.worker_decision;
+  const entry = path.join(repo, 'scripts', 'run-verification.js');
+  const host = path.join(home, 'bin', 'verification-resources');
+  for (const file of [entry, host, helper]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  }
+  if (provider) {
+    fs.symlinkSync(provider, helper);
+  } else {
+    fs.writeFileSync(
+      helper,
+      'print(' + JSON.stringify(JSON.stringify(caps)) + ')'
+    );
+  }
+  fs.writeFileSync(
+    host,
+    '#!' +
+      process.execPath +
+      '\nconsole.log(JSON.stringify({queue_version:1,features:["run","submit","status","cancel","result","reconcile","resume","yield","retarget","worker-progress-v1","authorize-repair"]}))',
+    { mode: 0o700 }
+  );
+  fs.writeFileSync(
+    entry,
+    'console.log(JSON.stringify({queue_version:1,features:["run","result","turn","pre-handoff","priority-v1","worker-progress-v1"]}))'
+  );
+  return { home, repo, entry };
+}
 
 beforeEach(() => {
   tmp_state = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-sched-'));
@@ -3907,6 +3967,232 @@ describe('scheduler work recovery waits', () => {
     });
   });
 
+  /** @param {string} [reason] */
+  async function stoppedWorker(reason = 'no_progress') {
+    const { repo, home, entry } = workerSupport();
+    const inquiry = vi.fn();
+    const target = 'b'.repeat(40);
+    const gitRun = vi.fn(async (/** @type {string[]} */ args) => ({
+      code: args[0] === 'rev-parse' ? 0 : 1,
+      stdout: args.includes('--abbrev-ref') ? 'S1' : target,
+      stderr: ''
+    }));
+    const env = recoveryEnv({
+      config: { S1: { repo, status: 'open', model: 'opus', effort: 'high' } },
+      homeDir: home,
+      gitRun,
+      directionInquiry: { onParkedAttempt: inquiry }
+    });
+    seedQueue(env.store, ['S1']);
+    await env.scheduler.tick(WS);
+    env.runner.eventsFor('S1').emit('session_id', 'saved-session');
+    const parent = await endSession(env, {
+      success: true,
+      summary: 'stopped',
+      terminal_result: { kind: 'recovery_wait', reason }
+    });
+    const id = parent.attempt_id;
+    const pin = workerPin(id);
+    const actor = 'worker-' + id;
+    Object.assign(env.bd, { ensureWorkerClaim: async () => true });
+    const at = 1000;
+    const outcome = {
+      ...pin,
+      action: 'wait',
+      stage: 'implementation',
+      target,
+      condition: 'recheck_' + reason,
+      evidence: ['failure'],
+      cause:
+        reason === 'condition' ? 'condition_wait' : 'two_no_progress_repeats'
+    };
+    env.store.updateAttempt(WS, {
+      attempt_id: id,
+      patch: {
+        claim_actor: actor,
+        worker_claim: 'released',
+        status: 'waiting',
+        cause_detail: { recovery: { reason } },
+        retry: {
+          cause: 'environment',
+          attempts: 1,
+          max: 2,
+          next_at: null,
+          origin_attempt_id: id
+        },
+        worker_decision: {
+          ...pin,
+          owner: actor,
+          at,
+          outcome,
+          attempts: 1,
+          turn: 'old',
+          next_check_ms: 1001
+        }
+      }
+    });
+    const file = work_recovery_policy.workerDecisionEnv(
+      pin,
+      home
+    ).BDUI_WORKER_DECISION_FILE;
+    const command = [process.execPath, '-e', 'console.log("ready")'];
+    const probe = spawnSync(command[0], command.slice(1), { cwd: home });
+    const recovery = {
+      request_id: pin.request_id,
+      attempt_id: id,
+      target,
+      stage: outcome.stage,
+      condition: outcome.condition,
+      since: at,
+      evidence: outcome.evidence,
+      command,
+      exit: probe.status,
+      capture: 'ready',
+      sha256: createHash('sha256').update(probe.stdout).digest('hex')
+    };
+    savePrivate(file, { recovery });
+    const release = () =>
+      fs.writeFileSync(file + '.probe-ready', probe.stdout, { mode: 0o600 });
+    inquiry.mockClear();
+    return { ...env, id, pin, entry, release, inquiry };
+  }
+
+  test.each(['no_progress', 'condition'])(
+    'technical_wait consumes %s evidence once on the original headless session',
+    async (reason) => {
+      const env = await stoppedWorker(reason);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+      env.release();
+
+      await Promise.all([
+        env.scheduler.reconcileInteractiveSessions(WS),
+        env.scheduler.reconcileInteractiveSessions(WS)
+      ]);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      const verdicts = Object.values(env.store.snapshot(WS).attempts).map(
+        (a) => [
+          a.status,
+          a.cause,
+          a.resume_refused,
+          a.worker_decision?.recovery_consumed
+        ]
+      );
+      expect(env.runner.spawnOrder, JSON.stringify(verdicts)).toEqual([
+        'S1',
+        'S1'
+      ]);
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+        'saved-session'
+      );
+      const child = Object.values(env.store.snapshot(WS).attempts).find(
+        (row) => row.resumed_from === env.id
+      );
+      expect(child?.worker_decision).toEqual(env.pin);
+      expect(child?.claim_actor).toBe(
+        env.store.snapshot(WS).attempts[env.id].claim_actor
+      );
+      expect(child?.retry).toMatchObject({
+        attempts: 1,
+        max: 2,
+        origin_attempt_id: env.id
+      });
+      expect(env.inquiry).not.toHaveBeenCalled();
+    }
+  );
+
+  test('decision_once carries only the original launch contract into the child', async () => {
+    const env = await stoppedWorker();
+    env.store.updateAttempt(WS, {
+      attempt_id: env.id,
+      patch: {
+        worker_decision: {
+          ...env.pin,
+          owner: 'original',
+          at: 1000,
+          turn: 'turn',
+          attempts: 2,
+          outcome: { action: 'resume' }
+        }
+      }
+    });
+
+    await env.scheduler.resume(WS, env.id);
+
+    const child = Object.values(env.store.snapshot(WS).attempts).find(
+      (row) => row.resumed_from === env.id
+    );
+    expect(child?.worker_decision).toEqual(env.pin);
+  });
+
+  test('technical_wait keeps a failed support read on the original request without another launch', async () => {
+    const env = await stoppedWorker();
+    env.release();
+    fs.writeFileSync(env.entry, 'process.exit(1)');
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.runner.spawnOrder).toEqual(['S1']);
+    expect(
+      env.store.snapshot(WS).attempts[env.id].worker_decision?.recovery_consumed
+    ).toBe(1000);
+    expect(env.inquiry).not.toHaveBeenCalled();
+  });
+
+  test.each(['paused', 'cancelled', 'owner'])(
+    'technical_wait refuses recovery through %s',
+    async (change) => {
+      const env = await stoppedWorker();
+      env.release();
+      if (change === 'paused') {
+        env.store.setAutoAdvance(WS, false);
+      } else if (change === 'cancelled') {
+        expect(
+          env.store.discardAttempt(WS, {
+            attempt_id: env.id,
+            bead_id: 'S1',
+            patch: { status: 'discarded' }
+          }).ok
+        ).toBe(true);
+      } else {
+        env.store.updateAttempt(WS, {
+          attempt_id: env.id,
+          patch: { claim_actor: 'someone-else' }
+        });
+      }
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+      expect(env.inquiry).not.toHaveBeenCalled();
+    }
+  );
+
+  test('technical_wait keeps an unconfirmed negotiated stop visible without asking or rescheduling', async () => {
+    const onParkedAttempt = vi.fn();
+    const env = recoveryEnv({ directionInquiry: { onParkedAttempt } });
+    seedQueue(env.store, ['S1']);
+    await env.scheduler.tick(WS);
+    const [id] = Object.keys(env.store.snapshot(WS).attempts);
+    env.store.updateAttempt(WS, {
+      attempt_id: id,
+      patch: { worker_decision: { version: 1, attempt_id: id } }
+    });
+
+    const attempt = await endSession(env, {
+      success: true,
+      summary: 'stalled',
+      terminal_result: { kind: 'recovery_wait', reason: 'no_progress' }
+    });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(onParkedAttempt).not.toHaveBeenCalled();
+    expect(attempt.cause_detail.recovery.reason).toBe('no_progress');
+    expect(Object.keys(env.store.snapshot(WS).attempts)).toEqual([id]);
+  });
+
   test('exhausts the same no-progress fix rerun before opening its only inquiry', async () => {
     const onParkedAttempt = vi.fn(async () => ({
       session: 'not_launched',
@@ -6206,7 +6492,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
   }
 
   /**
-   * @param {{ bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any, gitRun?:import('./scheduler.js').SchedulerDeps['gitRun'], transcript_reader?: typeof readLastAssistantMessage }} [options]
+   * @param {{ homeDir?: string, bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any, gitRun?:import('./scheduler.js').SchedulerDeps['gitRun'], transcript_reader?: typeof readLastAssistantMessage }} [options]
    */
   function conversationEnv(options = {}) {
     let at = 1000;
@@ -6259,6 +6545,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
     const env = setup({
       config,
       slots: options.slots ?? 1,
+      homeDir: options.homeDir,
       sessionLog: options.sessionLog,
       gitRun: options.gitRun,
       now: () => at,
@@ -8642,6 +8929,96 @@ describe('same-session conversation return (UI-nuwy)', () => {
     expect(prior.status).toBe('parked');
     expect(result).toEqual({ ok: false, reason: 'not_failed' });
   });
+
+  const decision_script = path.join(
+    os.homedir(),
+    '.codex',
+    'skills',
+    'workflow',
+    'scripts',
+    'worker-decision.py'
+  );
+  test.skipIf(!fs.existsSync(decision_script))(
+    'decision_once consumes a reviewed answer once when no prerequisites remain',
+    async () => {
+      const { home, repo } = workerSupport(decision_script);
+      const target = 'a'.repeat(40);
+      const env = conversationEnv({
+        homeDir: home,
+        bead: { repo },
+        beads: { S2: { status: 'open', throwOnReadStatus: true } },
+        gitRun: async (args) => ({
+          code: args[0] === 'rev-parse' ? 0 : 1,
+          stdout: args.includes('--abbrev-ref') ? 'S1' : target,
+          stderr: ''
+        })
+      });
+      const prior = await stopForConversation(env);
+      const pin = workerPin(prior.attempt_id);
+      const event = {
+        ...pin,
+        stage: 'review',
+        condition: 'decision',
+        target,
+        cause: 'intent_conflict',
+        owner_verified: true,
+        observed: true,
+        authorized: true,
+        incompatible: true,
+        loss: 'coverage',
+        evidence: ['spec', 'revision']
+      };
+      const outcome = work_recovery_policy.workerDecision(pin, event, home);
+      expect(outcome.action).toBe('ask');
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch: {
+          claim_actor: 'owner',
+          worker_claim: 'released',
+          worker_decision: { ...pin, owner: 'owner', outcome }
+        }
+      });
+      const file = work_recovery_policy.workerDecisionEnv(
+        pin,
+        home
+      ).BDUI_WORKER_DECISION_FILE;
+      savePrivate(file, {
+        ...event,
+        answer: {
+          source: 'user',
+          reviewed: true,
+          question_id: outcome.question_id,
+          target,
+          answer_ref: 'user-message'
+        }
+      });
+      openConversation(env, prior);
+      say(env, '인계 · 승인된 범위에 맞춰 수정');
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.panes.rows = [];
+      env.config.S1.dependencies = [{ id: 'S2', dependency_type: 'blocks' }];
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.config.S2.throwOnReadStatus = false;
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        attemptOf(env, prior.attempt_id).worker_decision.outcome.action
+      ).toBe('ask');
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+
+      env.config.S1.dependencies = [];
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        attemptOf(env, prior.attempt_id).worker_decision.outcome.action
+      ).toBe('resume');
+      expect(children(env, prior.attempt_id)).toHaveLength(1);
+      expect(env.runner.spawnOrder).toEqual(['S1', 'S1']);
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+        'session-original'
+      );
+    }
+  );
 
   test('resumes a park whose awaiting_user remains through the conversation return only', async () => {
     const validate = vi.fn(
@@ -46507,6 +46884,54 @@ describe('scheduler 실패 계층·큐 보류 (UI-5ym8)', () => {
     return { env, attempt_id };
   }
 
+  test.each(['current', 'legacy', 'upgraded', 'rollback'])(
+    'decision_once binds a cleared park to its %s launch contract',
+    async (mode) => {
+      const { home, repo, entry } = workerSupport();
+      const config = {
+        S1: {
+          repo,
+          metadata: /** @type {Record<string,string>} */ ({
+            awaiting_user: 'spec_review_stale:revise'
+          })
+        }
+      };
+      const { env, attempt_id } = await parkOne(config, undefined, {
+        homeDir: home
+      });
+      const pin = workerPin(attempt_id);
+      if (mode === 'current' || mode === 'rollback') {
+        env.store.updateAttempt(WS, {
+          attempt_id,
+          patch: {
+            worker_decision: { ...pin, at: 1000, outcome: { action: 'resume' } }
+          }
+        });
+      }
+      Object.assign(env.bd, { ensureWorkerClaim: async () => true });
+      if (mode === 'legacy' || mode === 'rollback') {
+        fs.writeFileSync(
+          entry,
+          'console.log(JSON.stringify({queue_version:1,features:["run","result","pre-handoff"]}))'
+        );
+      }
+      config.S1.metadata = {};
+
+      await env.scheduler.onIssuesChanged(WS);
+      await env.scheduler.onIssuesChanged(WS);
+
+      const child = Object.values(env.store.snapshot(WS).attempts).at(-1);
+      expect(env.runner.spawnOrder).toHaveLength(mode === 'rollback' ? 1 : 2);
+      if (mode === 'current') {
+        expect(child?.worker_decision).toEqual(pin);
+      } else if (mode === 'rollback') {
+        expect(child?.cause).toContain('worker_decision_unconfirmed');
+      } else {
+        expect(child?.worker_decision).toBeUndefined();
+      }
+    }
+  );
+
   test('does not resume while awaiting_user is still present', async () => {
     /** @type {any} */
     const config = {
@@ -54679,6 +55104,50 @@ describe('session lane (UI-lbm5)', () => {
       expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
     }
   );
+
+  test('technical_wait rechecks a retained prerequisite and hands the same window back once', async () => {
+    const { env, attempt_id, dir, actions, screen, idle } =
+      await continuousLane(true);
+    idle();
+    const pin = { ...workerPin(attempt_id), lane: 'session' };
+    env.store.updateAttempt(WS, {
+      attempt_id,
+      patch: { worker_decision: pin }
+    });
+    const row = readHubRecord(dir, 'control.json', attempt_id);
+    writeHubRecord(dir, 'control.json', {
+      ...row,
+      phase: 'waiting',
+      wait: 'prerequisite',
+      authorized: false,
+      slot: null
+    });
+    let blocked = true;
+    Object.assign(env.bd, {
+      readIssue: async () => ({
+        id: 'S1',
+        status: 'in_progress',
+        dependencies: [{ id: 'S2', dependency_type: 'blocks' }]
+      }),
+      readStatus: async () => (blocked ? 'open' : 'closed')
+    });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    expect(actions).toEqual([]);
+    blocked = false;
+    screen.turn = 'ready';
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(actions, JSON.stringify(env.laneAttempt('S1').continuity)).toEqual([
+      'resume'
+    ]);
+    expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+    expect(readHubRecord(dir, 'control.json', attempt_id)).toMatchObject({
+      phase: 'work',
+      slot: attempt_id
+    });
+  });
 
   test('removes the same retained session record on synchronous withdrawal', async () => {
     const { env, attempt_id, idle } = await continuousLane(true);
@@ -64701,6 +65170,25 @@ describe('scheduler quick_fix landing deploy failure (UI-1fss §4.1-4.2)', () =>
     });
     await settleAll();
   }
+
+  test('technical_wait reports a negotiated deploy failure without a human action or duplicate effect', async () => {
+    const env = landEnv({ now: () => 50000 });
+    seedLanding(env.store);
+    env.store.updateAttempt(WS, {
+      attempt_id: 'quickfix-land',
+      patch: { worker_decision: workerPin('quickfix-land') }
+    });
+
+    await rerun(env);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(env.settle).toHaveBeenCalledTimes(1);
+    expect(env.resolve).not.toHaveBeenCalled();
+    expect(env.notify.needsHuman).not.toHaveBeenCalled();
+    expect(env.store.snapshot(WS).repo_operations['dep-1'].state).toBe(
+      'failed'
+    );
+  });
 
   test('opens the landing failure conversation once in the configured session', async () => {
     const env = landEnv({ now: () => 50_000 });

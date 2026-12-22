@@ -66,6 +66,7 @@
  * @property {true} [agy_review_launch_requested] - A child launch may already have reached its runtime.
  * @property {{ session_id: string, q: string, launch: string, text: string, at: number, ready?: {account: string, generation: number, runner?: 'agy'} }|null} leaf_limit_question
  * @property {boolean} leaf_limit_question_ready
+ * @property {Record<string,any>} [worker_decision] - Original negotiated launch and last stage disposition.
  * @property {true} [verify_repair] - A finite repair judged by its PR and Worker verification.
  * @property {string} attempt_id - Stable id for this launch attempt.
  * @property {true} [attempt_failure_resume_pending] - Snapshot projection of a live failure resume reservation.
@@ -1573,6 +1574,8 @@
  */
 /**
  * @typedef {Object} CompletionIntent
+ * @property {Record<string,any>} [worker_decision]
+ * @property {Record<string,any>[]} [verification_progress]
  * @property {string} target_base
  * @property {CompletionPhase} phase
  * @property {CompletionSubject} subject
@@ -1766,10 +1769,14 @@ import {
   normalizeUsageLegs,
   readAttemptUsageReceipts
 } from './usage-receipts.js';
+import {
+  reservedProgress,
+  verificationProgress
+} from './verification-progress.js';
 import { WAIT_LIMIT_MS, pressureWait } from './verification-records.js';
 
 /**
- * @typedef {{ pr_url: string, head_sha: string }} ReverifyPair
+ * @typedef {{ pr_url: string, head_sha: string, operation_id?: string, related_sha256?:string }} ReverifyPair
  * @typedef {ReverifyPair & { operation_id: string, script_path: string, script_blob_sha: string, comparisons: string[] }} ReverifyBasis
  * @typedef {ReverifyPair & { used_at: number, line: string }} ReverifyUse
  * @typedef {ReverifyPair & { outcome: 'held'|'cancelled'|'merged', at: number }} ReverifyResult
@@ -1784,6 +1791,33 @@ export const AUTO_REVERIFY_CANCELLED = '자동 재검증 취소';
  */
 export function sameReverifyPair(left, right) {
   return left.pr_url === right.pr_url && left.head_sha === right.head_sha;
+}
+
+/**
+ * @param {ReverifyPair} item
+ * @param {ReverifyPair} basis
+ */
+export function sameReverifyRound(item, basis) {
+  return (
+    sameReverifyPair(item, basis) &&
+    (!basis.related_sha256 ||
+      (item.operation_id === basis.operation_id &&
+        item.related_sha256 === basis.related_sha256))
+  );
+}
+
+/** @param {ReverifyPair} basis */
+function reverifyKey(basis) {
+  return {
+    pr_url: basis.pr_url,
+    head_sha: basis.head_sha,
+    ...(basis.related_sha256
+      ? {
+          operation_id: basis.operation_id,
+          related_sha256: basis.related_sha256
+        }
+      : {})
+  };
 }
 
 /**
@@ -1812,6 +1846,41 @@ export function reverifyAuthority(queue, bead_id) {
   return authority?.source === AUTO_REVERIFY && authority.reverify
     ? { ...authority, reverify: authority.reverify }
     : null;
+}
+
+/**
+ * @param {Queue} queue
+ * @param {string} bead_id
+ * @param {ReverifyBasis} basis
+ * @param {string} target_base
+ * @param {number} granted_at
+ * @param {string} authority_id
+ * @param {string} [base_sha]
+ */
+function insertAutoReverify(
+  queue,
+  bead_id,
+  basis,
+  target_base,
+  granted_at,
+  authority_id,
+  base_sha
+) {
+  return insertRunnableMergeEntry(queue, {
+    bead_id,
+    resolution_rounds: 0,
+    rebase_rounds: 0,
+    resolution: null,
+    authority: {
+      id: authority_id,
+      source: AUTO_REVERIFY,
+      granted_at,
+      requested_head_sha: basis.head_sha,
+      target_base,
+      ...(base_sha ? { reverify_base_sha: base_sha } : {}),
+      reverify: basis
+    }
+  });
 }
 
 /**
@@ -1961,7 +2030,10 @@ function normalizeReverifyBasis(value) {
     typeof value.operation_id !== 'string' ||
     !value.operation_id ||
     !Array.isArray(value.comparisons) ||
-    !value.comparisons.length ||
+    (value.related_sha256 === undefined
+      ? !value.comparisons.length
+      : typeof value.related_sha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(value.related_sha256)) ||
     !value.comparisons.every((id) => typeof id === 'string' && id.length > 0)
   ) {
     return null;
@@ -1970,6 +2042,9 @@ function normalizeReverifyBasis(value) {
     pr_url: value.pr_url,
     head_sha: value.head_sha.toLowerCase(),
     operation_id: value.operation_id,
+    ...(typeof value.related_sha256 === 'string'
+      ? { related_sha256: value.related_sha256 }
+      : {}),
     script_path: value.script_path,
     script_blob_sha: value.script_blob_sha.toLowerCase(),
     comparisons: value.comparisons.slice(0, 10)
@@ -1985,7 +2060,18 @@ function normalizeReverifyPair(value) {
     typeof value.pr_url === 'string' &&
     value.pr_url &&
     isSha(value.head_sha)
-    ? { pr_url: value.pr_url, head_sha: value.head_sha.toLowerCase() }
+    ? reverifyKey({
+        pr_url: value.pr_url,
+        head_sha: value.head_sha.toLowerCase(),
+        ...(typeof value.operation_id === 'string' &&
+        typeof value.related_sha256 === 'string' &&
+        /^[a-f0-9]{64}$/.test(value.related_sha256)
+          ? {
+              operation_id: value.operation_id,
+              related_sha256: value.related_sha256
+            }
+          : {})
+      })
     : null;
 }
 
@@ -2607,6 +2693,12 @@ function normalizeCompletionIntent(root_bead_id, value) {
   }
   const normalized = {
     target_base: value.target_base,
+    ...(isRecord(value.worker_decision)
+      ? { worker_decision: value.worker_decision }
+      : {}),
+    ...(Array.isArray(value.verification_progress)
+      ? { verification_progress: value.verification_progress }
+      : {}),
     phase: /** @type {CompletionPhase} */ (phase),
     subject,
     active_op,
@@ -6290,6 +6382,9 @@ export function makeAttempt(fields) {
     claude_account:
       typeof fields.claude_account === 'string' ? fields.claude_account : null,
     leaf_limit_question_ready: fields.leaf_limit_question_ready === true,
+    ...(isRecord(fields.worker_decision)
+      ? { worker_decision: fields.worker_decision }
+      : {}),
     leaf_limit_question: isRecord(fields.leaf_limit_question)
       ? fields.leaf_limit_question
       : null,
@@ -12524,7 +12619,8 @@ export function createQueueStore(options = {}) {
           current.launched_at !== expected.launched_at ||
           current.conversation?.handoff ||
           !reverifyHoldMatches(intent, basis) ||
-          intent.reverify_uses?.some((use) => sameReverifyPair(use, basis))
+          !!intent.worker_decision ||
+          intent.reverify_uses?.some((use) => sameReverifyRound(use, basis))
         ) {
           return false;
         }
@@ -12544,6 +12640,105 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Persist a successor with its failed operation, before the queue or
+     * cleanup cursor sees it. A duplicate can only observe the first grant.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {string} operation_id
+     */
+    reserveVerificationProgress(workspace, bead_id, operation_id) {
+      return applyUnconditional(workspace, (next) => {
+        const intent = next.completion_intents[bead_id];
+        if (
+          !intent?.worker_decision ||
+          hasActiveDiscardOperation(next, bead_id) ||
+          Object.values(next.interactive_sessions).some(
+            (row) => row.bead_id === bead_id && row.state === 'live'
+          ) ||
+          next.merge_queue.some(
+            (row) => row.bead_id === bead_id && row.authority?.direct
+          ) ||
+          intent.verification_progress?.some(
+            (row) => row.operation_id === operation_id
+          )
+        ) {
+          return false;
+        }
+        const proof = verificationProgress(next, bead_id);
+        if (!proof || proof.operation_id !== operation_id) {
+          return false;
+        }
+        const at = now();
+        intent.verification_progress = [
+          ...(intent.verification_progress || []),
+          { ...proof, reserved_at: at }
+        ];
+        if (proof.stage === 'post_merge') {
+          return true;
+        }
+        if (
+          !permitsWaitReturn(next, bead_id) ||
+          next.merge_queue.some((row) => row.bead_id === bead_id)
+        ) {
+          return false;
+        }
+        const basis = {
+          pr_url: proof.pr_url,
+          head_sha: proof.head_sha,
+          operation_id,
+          script_path: proof.script_path,
+          script_blob_sha: proof.script_blob_sha,
+          related_sha256: proof.related_sha256,
+          comparisons: []
+        };
+        intent.reverify_uses = [
+          ...(intent.reverify_uses || []),
+          { ...reverifyKey(basis), used_at: at, line: 'worker-progress-v1' }
+        ];
+        delete intent.hold_return;
+        return insertAutoReverify(
+          next,
+          bead_id,
+          basis,
+          intent.target_base,
+          at,
+          randomUUID(),
+          proof.base_sha
+        );
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {string} id
+     * @param {string} operation_id
+     */
+    reserveVerificationDiagnosis(workspace, id, operation_id) {
+      return applyUnconditional(workspace, (next) => {
+        const intent = next.completion_intents[id];
+        if (
+          !intent?.worker_decision ||
+          !next.auto_merge ||
+          !next.repo_ops_auto_resolve ||
+          next.cleanup_failed[id]?.verify_operation_id !== operation_id ||
+          intent.worker_decision.diagnosis === operation_id ||
+          isMergeShelved(next, id) ||
+          hasActiveDiscardOperation(next, id) ||
+          intent.phase !== 'cleaning' ||
+          intent.active_op
+        ) {
+          return false;
+        }
+        intent.worker_decision = {
+          ...intent.worker_decision,
+          diagnosis: operation_id
+        };
+        return true;
+      });
+    },
+
+    /**
      * @param {string} workspace
      * @param {string} bead_id
      * @param {ReverifyBasis} basis
@@ -12553,32 +12748,29 @@ export function createQueueStore(options = {}) {
       return applyUnconditional(workspace, (next) => {
         const intent = next.completion_intents[bead_id];
         const use = intent?.reverify_uses?.find((item) =>
-          sameReverifyPair(item, basis)
+          sameReverifyRound(item, basis)
         );
         if (
           !intent ||
           !use ||
+          (intent.worker_decision && !reservedProgress(intent, basis)) ||
           !reverifyHoldMatches(intent, basis) ||
           !enqueueMember(next, bead_id, intent.session_pr === true) ||
           next.merge_queue.some((entry) => entry.bead_id === bead_id) ||
-          intent.reverify_results?.some((item) => sameReverifyPair(item, basis))
+          intent.reverify_results?.some((item) =>
+            sameReverifyRound(item, basis)
+          )
         ) {
           return false;
         }
-        return insertRunnableMergeEntry(next, {
+        return insertAutoReverify(
+          next,
           bead_id,
-          resolution_rounds: 0,
-          rebase_rounds: 0,
-          resolution: null,
-          authority: {
-            id: randomUUID(),
-            source: AUTO_REVERIFY,
-            granted_at: use.used_at,
-            requested_head_sha: basis.head_sha,
-            target_base,
-            reverify: basis
-          }
-        });
+          basis,
+          target_base,
+          use.used_at,
+          randomUUID()
+        );
       });
     },
 
@@ -12662,15 +12854,16 @@ export function createQueueStore(options = {}) {
           !basis ||
           !intent ||
           intent.followup_wait?.recheck ||
-          intent.reverify_results?.some((item) => sameReverifyPair(item, basis))
+          intent.reverify_results?.some((item) =>
+            sameReverifyRound(item, basis)
+          )
         ) {
           return false;
         }
         intent.reverify_results = [
           ...(intent.reverify_results || []),
           {
-            pr_url: basis.pr_url,
-            head_sha: basis.head_sha,
+            ...reverifyKey(basis),
             outcome: 'merged',
             at: now()
           }
@@ -21444,6 +21637,9 @@ export function createQueueStore(options = {}) {
         }
         source.completion_root_id = root_bead_id;
         source.completion_op_id = null;
+        if (source.worker_decision) {
+          normalized.worker_decision = source.worker_decision;
+        }
         next.completion_intents[root_bead_id] = normalized;
         if (!next.merge_queue.some((entry) => entry.bead_id === root_bead_id)) {
           insertRunnableMergeEntry(next, {
@@ -21610,6 +21806,24 @@ export function createQueueStore(options = {}) {
         }
         if (!applyCompletionPhase(intent, phase)) {
           return false;
+        }
+        if (normalized_op.kind === 'retry_cleanup' && intent.worker_decision) {
+          const failed = next.cleanup_failed[root_bead_id]?.verify_operation_id;
+          if (failed) {
+            const grant = intent.verification_progress?.find(
+              (row) => row.operation_id === failed && row.stage === 'post_merge'
+            );
+            if (
+              !grant ||
+              grant.completion_op_id ||
+              !next.auto_merge ||
+              isMergeShelved(next, root_bead_id) ||
+              hasActiveDiscardOperation(next, root_bead_id)
+            ) {
+              return false;
+            }
+            grant.completion_op_id = normalized_op.op_id;
+          }
         }
         intent.active_op = normalized_op;
         return true;
@@ -21966,14 +22180,13 @@ export function createQueueStore(options = {}) {
             basis
           ) &&
           !intent.reverify_results?.some((item) =>
-            sameReverifyPair(item, basis)
+            sameReverifyRound(item, basis)
           )
         ) {
           intent.reverify_results = [
             ...(intent.reverify_results || []),
             {
-              pr_url: basis.pr_url,
-              head_sha: basis.head_sha,
+              ...reverifyKey(basis),
               outcome: input.reverify_cancelled ? 'cancelled' : 'held',
               at: normalized.at
             }
@@ -23127,6 +23340,9 @@ export function createQueueStore(options = {}) {
             if (source) {
               source.completion_root_id = bead_id;
               source.completion_op_id = null;
+              if (source.worker_decision) {
+                normalized.worker_decision = source.worker_decision;
+              }
             }
             next.completion_intents[bead_id] = normalized;
             if (!next.merge_queue.some((item) => item.bead_id === bead_id)) {

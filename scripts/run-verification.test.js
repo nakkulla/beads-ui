@@ -339,6 +339,23 @@ test('stops observing a cancelled check that still has a live group without reco
   expect(read('command').filter((arg) => arg === 'run')).toHaveLength(1);
 }, 15000);
 
+test('worker_decision_roundtrip advertises rounds and refuses an older host for a negotiated request', () => {
+  managed({
+    obligation: 'automatic',
+    worker_round: 1,
+    worker_repair: { progress_version: 1 }
+  });
+  const probe = spawnSync(process.execPath, [RUNNER, 'capabilities', '--json']);
+
+  const result = finalTest();
+
+  expect(JSON.parse(probe.stdout.toString()).features).toContain(
+    'worker-progress-v1'
+  );
+  expect(result.status).toBe(125);
+  expect(fs.existsSync(path.join(home, 'original.json.status'))).toBe(false);
+});
+
 test('starts a managed suite after 301 seconds in the queue and recovers the same exit after a job change', () => {
   managed();
   const first = finalTest(['--maxWorkers=1']);

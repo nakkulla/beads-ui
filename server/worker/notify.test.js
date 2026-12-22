@@ -1449,6 +1449,19 @@ describe('worker/notify fail-quiet', () => {
 });
 
 describe('worker/notify conversation stages (UI-nuwy §3.7)', () => {
+  test('technical_wait does not turn a negotiated wait into a user action', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.conversationConfirm({
+      bead_id: 'UI-1',
+      stop: 'recovery:no_progress',
+      worker_decision: { action: 'wait' }
+    });
+
+    expect(spawn.calls).toHaveLength(0);
+  });
+
   test('sends the prerequisite spec headline through the confirm path', async () => {
     const spawn = makeFakeSpawn();
     const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });

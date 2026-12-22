@@ -1142,6 +1142,19 @@ describe('recovery wait judgment', () => {
     expect(ops(result)).toContain('worker-conversation-handoff');
   });
 
+  test('technical_wait keeps a stopped check visible without a decision request', () => {
+    const attempt = {
+      ...recoveryAttempt('no_progress'),
+      worker_decision: { outcome: { action: 'wait' } }
+    };
+
+    const result = run({ queue: queue({ attempts: { a: attempt } }) })
+      .wait_reasons[0];
+
+    expect(result).toMatchObject({ kind: 'recovery', verdict: 'normal' });
+    expect(ops(result)).toContain('worker-resolve-in-session');
+  });
+
   test('uses only the first session blocker sentence as the headline', () => {
     const attempt = recoveryAttempt('authority');
     attempt.cause_detail.summary =

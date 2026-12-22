@@ -538,7 +538,7 @@ export function defaultTaskPrompt(bead_id) {
  * block keeps its place.
  *
  * @param {string} base_prompt - The task prompt for the session.
- * @param {{ runtime?: 'claude'|'codex'|'agy', fast_track?: boolean, pr_submit?: boolean, verify_repair?: boolean, disposition?: boolean, quickfix_lane?: boolean, review?: boolean, work_recovery_ready?: boolean, target_base?: string|null, attempt_facts?: import('../attempt-facts.js').AttemptFacts|null, session_lane?: boolean, hub?: boolean }} [options]
+ * @param {{ runtime?: 'claude'|'codex'|'agy', fast_track?: boolean, pr_submit?: boolean, verify_repair?: boolean, disposition?: boolean, quickfix_lane?: boolean, review?: boolean, work_recovery_ready?: boolean, worker_decision?: boolean, target_base?: string|null, attempt_facts?: import('../attempt-facts.js').AttemptFacts|null, session_lane?: boolean, hub?: boolean }} [options]
  * @returns {{ system_prompt: string, task_prompt: string }}
  */
 export function applyPreamble(base_prompt, options = {}) {
@@ -610,6 +610,16 @@ export function applyPreamble(base_prompt, options = {}) {
     parts.push(guardContractDirective({ disposition, quickfix_lane }));
   }
   parts.push(FIX_NOW_DIRECTIVE);
+  if (options.worker_decision) {
+    parts.push(
+      [
+        '이 시도는 BDUI_WORKER_DECISION=1이다. 대기와 재개는 workflow의 execution-recovery.md 중 Negotiated Worker decisions, 필수 검사는 execution-dispatch.md 중 Progress after a confirmed failure를 따른다.',
+        '기술 문제나 한도는 질문하지 않는다. 방향 충돌이 남으면 서버가 worker-decision.py를 한 번 호출할 수 있도록 해당 입력 JSON만 BDUI_WORKER_DECISION_FILE에 0600으로 저장하고 기존 대기 결과로 끝낸다. request_id와 attempt_id는 BDUI_WORKER_DECISION_REQUEST와 BDUI_WORKER_ORIGINAL_ATTEMPT다. target은 현재 소유 브랜치 HEAD 전체 SHA다. 원문과 답은 저장하지 않는다.',
+        '기술 대기 중 회복을 관측하면 BDUI_WORKER_DECISION_FILE의 recovery에 원래 request_id, attempt_id, 대기 판정의 stage·condition·evidence, since(대기 기록의 at), target(현재 HEAD), command 배열·exit·capture 이름·sha256을 기록한다. 실제 검사 원본은 같은 파일명에 .probe-와 capture 이름을 붙인 0600 파일이다.',
+        'beads-ui 자동 전체 검사 승인 command는 공유 실행에서 vitest run 이하 인자 배열이며, 직접 실행에서는 node 절대 경로와 scripts/run-verification.js 절대 경로, managed-child 뒤에 같은 인자를 붙인다.'
+      ].join('\n')
+    );
+  }
   if (!session_lane) {
     parts.push(lifetime);
   }
