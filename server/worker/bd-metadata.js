@@ -58,7 +58,8 @@ import { RECEIPT_METADATA_KEYS } from './receipt-check.js';
  *   unsetMetadata: (bead_id: string, key: string) => Promise<void>,
  *   readMetadata: (bead_id: string, key: string) => Promise<string|null>,
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
- *   ensureWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<boolean>,
+ *   ensureWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean,expected?:{updated_at:string}) => Promise<{claimed:true}|{claimed:false,reason:string}>,
+ *   proveLegacyClaim: (id:string,actor:string,updated_at:string,start:number,end:number) => Promise<boolean>,
  *   releaseWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<boolean>,
  *   readStatus: (bead_id: string) => Promise<string|null>,
  *   readIssue: (bead_id: string) => Promise<Record<string, any>>,
@@ -138,46 +139,110 @@ export function createBdMetadata(deps = {}) {
   // copy of the fail-closed `bd show` handling.
   const adapter = {
     /**
+     * Older sessions left the assignee on reopening. Follow the uninterrupted
+     * assignment back to an unassigned → claimed transition during this run.
+     *
+     * @param {string} id
+     * @param {string} actor
+     * @param {string} updated_at
+     * @param {number} start
+     * @param {number} end
+     */
+    async proveLegacyClaim(id, actor, updated_at, start, end) {
+      const result = await runJson('history', ['history', id, '--json'], {
+        ...opts,
+        expected_id: id
+      });
+      if (!result.ok) {
+        throw new Error('claim history unavailable');
+      }
+      const rows = result.data;
+      if (
+        !updated_at ||
+        rows[0]?.Issue.updated_at !== updated_at ||
+        rows[0].Issue.status !== 'open'
+      ) {
+        return false;
+      }
+      let claimed_at = null;
+      for (const { Issue: issue, CommitDate: date } of rows) {
+        if (issue.status === 'open' && !issue.assignee) {
+          return (
+            claimed_at !== null && claimed_at >= start && claimed_at <= end
+          );
+        }
+        if (issue.assignee !== actor) {
+          return false;
+        }
+        if (issue.status === 'in_progress') {
+          claimed_at = Date.parse(date);
+        } else if (issue.status !== 'open' || claimed_at !== null) {
+          return false;
+        }
+      }
+      return false;
+    },
+    /**
      * The CLI claims an unassigned issue atomically. Only its own actor can
      * reuse the claim, including after an unconfirmed response.
      *
      * @param {string} bead_id
      * @param {string} actor
      * @param {()=>boolean} [current]
+     * @param {{updated_at:string}} [expected] - The exact legacy assignment that was proven.
+     * @returns {Promise<{claimed:true}|{claimed:false,reason:string}>}
      */
-    async ensureWorkerClaim(bead_id, actor, current = () => true) {
-      try {
-        const issue = await adapter.readIssue(bead_id);
-        if (issue.id !== bead_id || !actor || !current()) {
-          return false;
-        }
-        if (issue.status === 'in_progress') {
-          return issue.assignee === actor;
-        }
-        if (
-          issue.status !== 'open' ||
-          (issue.assignee && issue.assignee !== actor)
-        ) {
-          return false;
-        }
-        const result = await run(
-          ['update', bead_id, '--claim', '--actor', actor, '--json'],
-          opts,
-          current
-        );
-        if (result.code !== 0) {
-          return false;
-        }
-        const claimed = await adapter.readIssue(bead_id);
-        return (
-          claimed.id === bead_id &&
-          claimed.status === 'in_progress' &&
-          claimed.assignee === actor &&
-          current()
-        );
-      } catch {
-        return false;
+    async ensureWorkerClaim(bead_id, actor, current = () => true, expected) {
+      const issue = await adapter.readIssue(bead_id).catch(() => null);
+      if (!current()) {
+        return { claimed: false, reason: 'claim_cancelled' };
       }
+      if (!issue || issue.id !== bead_id) {
+        return { claimed: false, reason: 'claim_read_failed' };
+      }
+      if (!actor || (issue.assignee && issue.assignee !== actor)) {
+        return { claimed: false, reason: 'owner_mismatch' };
+      }
+      if (
+        expected &&
+        (issue.assignee !== actor ||
+          issue.updated_at !== expected.updated_at ||
+          issue.status !== 'open')
+      ) {
+        return { claimed: false, reason: 'claim_changed' };
+      }
+      if (issue.status === 'in_progress') {
+        return issue.assignee === actor
+          ? { claimed: true }
+          : { claimed: false, reason: 'claim_unproven' };
+      }
+      if (issue.status !== 'open') {
+        return { claimed: false, reason: 'claim_status_changed' };
+      }
+      const result = await run(
+        ['update', bead_id, '--claim', '--actor', actor, '--json'],
+        opts,
+        current
+      ).catch(() => null);
+      // A lost reply can follow a committed write. Never repeat the claim here.
+      const claimed = await adapter.readIssue(bead_id).catch(() => null);
+      if (!current()) {
+        return { claimed: false, reason: 'claim_cancelled' };
+      }
+      if (!claimed || claimed.id !== bead_id) {
+        return { claimed: false, reason: 'claim_readback_failed' };
+      }
+      if (claimed.assignee && claimed.assignee !== actor) {
+        return { claimed: false, reason: 'owner_mismatch' };
+      }
+      if (claimed.status === 'in_progress' && claimed.assignee === actor) {
+        return { claimed: true };
+      }
+      return {
+        claimed: false,
+        reason:
+          result?.code === 0 ? 'claim_readback_failed' : 'claim_write_failed'
+      };
     },
     /**
      * @param {string} bead_id

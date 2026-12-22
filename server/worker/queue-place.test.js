@@ -466,24 +466,27 @@ test.each([
   }
 );
 
-test('retries a pending follow-up after a snapshot lookup failure', async () => {
-  await interruptedRequest();
-  const issue = followupIssue();
-  const check = vi
-    .fn()
-    .mockResolvedValueOnce({ ok: false, reason: 'bd_snapshot_failed', issue })
-    .mockResolvedValueOnce({ ok: true, issue });
-  __setUnattachedAdmissionCheckForTest(check);
+test.each(['bd_snapshot_failed', 'gh_auth', 'gh_missing', 'gh_unknown'])(
+  'retries a pending follow-up after %s',
+  async (reason) => {
+    await interruptedRequest();
+    const issue = followupIssue();
+    const check = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, reason, issue })
+      .mockResolvedValueOnce({ ok: true, issue });
+    __setUnattachedAdmissionCheckForTest(check);
 
-  await recoverSubmittedPlacements(WS);
-  const first = snapshot();
-  await recoverSubmittedPlacements(WS);
+    await recoverSubmittedPlacements(WS);
+    const first = snapshot();
+    await recoverSubmittedPlacements(WS);
 
-  expect(first.followup_requests['UI-child'].state).toBe('pending');
-  expect(snapshot().serial_lanes[0].entries.map((row) => row.bead_id)).toEqual([
-    'UI-child'
-  ]);
-});
+    expect(first.followup_requests['UI-child'].state).toBe('pending');
+    expect(
+      snapshot().serial_lanes[0].entries.map((row) => row.bead_id)
+    ).toEqual(['UI-child']);
+  }
+);
 
 test.each(['screen', 'bundle', 'replan'])(
   'keeps the %s placement when the original request returns',
@@ -954,6 +957,24 @@ test('accepts a stale revision when the placement tick records grace without mov
   expect(latest.admission['UI-a']).toMatchObject({ reason: 'grace_period' });
   expect(latest.serial_lanes).toEqual(outcome.queue.serial_lanes);
   expect(next).toMatchObject({ applied: true, lane: 's1', index: 1 });
+});
+
+test('keeps one queued seat through a GitHub wait, a restart and a duplicate submission', async () => {
+  __setUnattachedAdmissionCheckForTest(async () => ({
+    ok: true,
+    github_wait: true
+  }));
+  const input = { bead_id: 'UI-a', expected_revision: 0 };
+
+  const placed = await placeBeadInQueue(WS, input);
+  __resetWorkerRuntimeForTest();
+  await placeBeadInQueue(WS, input);
+
+  expect(placed.applied).toBe(true);
+  expect(snapshot().queue.map((row) => row.bead_id)).toEqual(['UI-a']);
+  expect(snapshot().admission['UI-a']).toMatchObject({
+    reason: 'gh_transient'
+  });
 });
 
 test('clears a prior refusal when the placement is admitted', async () => {

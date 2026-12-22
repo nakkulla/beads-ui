@@ -8,6 +8,10 @@ describe('continuationRefusalClass (2026-10-01 stall-reconcile D1)', () => {
   test.each([
     ['bd_snapshot_failed', 'transient'],
     ['gh_unavailable', 'transient'],
+    ['gh_transient', 'transient'],
+    ['gh_auth', 'transient'],
+    ['gh_unknown', 'transient'],
+    ['gh_missing', 'transient'],
     ['git_error', 'transient'],
     ['attempt_prerecord_failed', 'transient'],
     ['agy_model_list_unavailable', 'transient'],

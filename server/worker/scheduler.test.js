@@ -53,6 +53,7 @@ import {
   beginAgyCredentialChange,
   endAgyCredentialChange
 } from './agy-model-list.js';
+import { createBdMetadata } from './bd-metadata.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
 import { createCompletionActionDriver } from './completion-intent.js';
@@ -3995,7 +3996,9 @@ describe('scheduler work recovery waits', () => {
     const id = parent.attempt_id;
     const pin = workerPin(id);
     const actor = 'worker-' + id;
-    Object.assign(env.bd, { ensureWorkerClaim: async () => true });
+    Object.assign(env.bd, {
+      ensureWorkerClaim: async () => ({ claimed: true })
+    });
     const at = 1000;
     const outcome = {
       ...pin,
@@ -46957,7 +46960,9 @@ describe('scheduler 실패 계층·큐 보류 (UI-5ym8)', () => {
           }
         });
       }
-      Object.assign(env.bd, { ensureWorkerClaim: async () => true });
+      Object.assign(env.bd, {
+        ensureWorkerClaim: async () => ({ claimed: true })
+      });
       if (mode === 'legacy' || mode === 'rollback') {
         fs.writeFileSync(
           entry,
@@ -51219,6 +51224,89 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     }
   );
 
+  test.each(['scan', 'resume', 'remote'])(
+    'waits through a GitHub outage at %s and launches once after restart',
+    async (step) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      let down = true;
+      let checks = 0;
+      const options = {
+        admission: {
+          validate: async () =>
+            down && (step === 'scan' || (step === 'resume' && ++checks > 1))
+              ? { ok: false, reason: 'gh_transient' }
+              : { ok: true }
+        },
+        gitRun: async (/** @type {string[]} */ args) => {
+          if (args[0] === 'ls-remote') {
+            return down && step === 'remote'
+              ? {
+                  code: 128,
+                  stdout: '',
+                  stderr: 'Could not resolve host: github.com'
+                }
+              : { code: 0, stdout: '', stderr: '' };
+          }
+          return {
+            code: 0,
+            stdout: args.includes('--abbrev-ref') ? 'S1' : HEAD,
+            stderr: ''
+          };
+        }
+      };
+      const env = returnEnv(options);
+      const retry = {
+        cause: 'session_failed',
+        attempts: 2,
+        max: 3,
+        origin_attempt_id: 'original',
+        next_at: null
+      };
+      if (step !== 'scan') {
+        seedPrior(env, waitingPrior({ retry }));
+        env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+      }
+
+      await env.scheduler.tick(WS);
+      const waiting = env.store.snapshot(WS);
+      expect(waiting.admission.S1?.reason).toBe('gh_transient');
+      expect(Object.keys(waiting.attempts)).toEqual(
+        step === 'scan' ? [] : ['prior']
+      );
+      expect(env.runner.spawnOrder).toEqual([]);
+      vi.clearAllTimers();
+      const restored = setup({
+        ...options,
+        store: env.store,
+        makeRunner: env.runner.factory,
+        config: {
+          S1: { route: 'quick_fix', status: 'open' },
+          S9: { status: 'closed' }
+        },
+        resolveBase: async () => ({ ok: true, base: 'main', base_oid: BASE }),
+        quickfixLanding: { settle: vi.fn(async () => ({ ok: true })) }
+      });
+      restored.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+      await Promise.all([
+        restored.scheduler.tick(WS),
+        restored.scheduler.tick(WS)
+      ]);
+      down = false;
+      await vi.advanceTimersByTimeAsync(BASE_FETCH_RETRY_MS * 2);
+
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+      if (step !== 'scan') {
+        expect(latestAttempt(env)).toMatchObject({
+          resumed_from: 'prior',
+          retry
+        });
+      }
+    }
+  );
+
   test('resumes sequential waits once each while the first session is still running', async () => {
     const env = checkedWaitEnv();
     await env.scheduler.tick(WS);
@@ -51538,6 +51626,180 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     expect(result.ok).toBe(true);
     expect(env.runner.spawnOrder).toEqual(['S1']);
   });
+
+  test.each([
+    ['linked', null],
+    ['other', 'owner_mismatch'],
+    ['unknown', 'claim_unproven'],
+    ['unreadable', 'claim_read_failed'],
+    ['changed', 'claim_changed'],
+    ['reassigned', 'claim_unproven'],
+    ['stopped', 'claim_cancelled'],
+    ['withdrawn', 'claim_cancelled'],
+    ['session', 'claim_unproven'],
+    ['intervening', 'claim_unproven'],
+    ['head', 'claim_unproven']
+  ])(
+    'rechecks a legacy prerequisite assignment before any write (%s)',
+    async (state, reason) => {
+      vi.stubEnv('BEADS_ACTOR', 'local');
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const env = returnEnv({
+        worktree: {
+          observeOwnedByBead: async () => ({
+            ok: true,
+            present: true,
+            path: '/wt/S1',
+            branch: 'S1',
+            head_sha: state === 'head' ? BASE : HEAD
+          })
+        }
+      });
+      seedPrior(
+        env,
+        waitingPrior({
+          attempt_id: 'first',
+          worker_claim: 'released',
+          finished_at: 50,
+          session_id: state === 'session' ? 'different' : 'session-1'
+        })
+      );
+      if (state === 'intervening') {
+        seedPrior(
+          env,
+          waitingPrior({
+            attempt_id: 'other',
+            session_id: 'someone-else',
+            status: 'failed',
+            head_oid: null,
+            finished_at: 80
+          })
+        );
+      }
+      seedPrior(
+        env,
+        waitingPrior({
+          resumed_from: 'first',
+          started_at: 100,
+          continuation_mode: 'session'
+        })
+      );
+      env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+      const issue = {
+        id: 'S1',
+        status: 'open',
+        assignee: state === 'other' ? 'other' : 'local',
+        updated_at: new Date(950).toISOString()
+      };
+      const run = vi.fn(async () => {
+        issue.status = 'in_progress';
+        return { code: 0, stdout: '', stderr: '' };
+      });
+      const runJson = async (/** @type {string} */ family) => {
+        if (family === 'show') {
+          return { ok: true, data: { ...issue } };
+        }
+        if (family !== 'history' || state === 'unreadable') {
+          throw new Error('read unavailable');
+        }
+        const newest = {
+          CommitDate: new Date(950).toISOString(),
+          Issue: { ...issue }
+        };
+        if (state === 'changed') {
+          issue.updated_at = new Date(980).toISOString();
+        }
+        if (state === 'stopped' || state === 'withdrawn') {
+          env.store.updateAttempt(WS, {
+            attempt_id: 'prior',
+            patch:
+              state === 'stopped'
+                ? {
+                    control: {
+                      kind: 'pause',
+                      phase: 'requested',
+                      requested_at: 1000,
+                      last_error: null
+                    }
+                  }
+                : {
+                    status: 'paused',
+                    withdrawn: {
+                      at: 1000,
+                      from_status: 'waiting',
+                      from_cause: 'prerequisite_unmet'
+                    }
+                  }
+          });
+        }
+        return {
+          ok: true,
+          data:
+            state === 'unknown'
+              ? [newest]
+              : [
+                  newest,
+                  {
+                    CommitDate: new Date(800).toISOString(),
+                    Issue: {
+                      ...issue,
+                      status: 'in_progress',
+                      assignee: state === 'reassigned' ? 'other' : 'local'
+                    }
+                  },
+                  {
+                    CommitDate: new Date(200).toISOString(),
+                    Issue: { ...issue, status: 'in_progress' }
+                  },
+                  {
+                    CommitDate: new Date(50).toISOString(),
+                    Issue: { id: 'S1', status: 'open' }
+                  }
+                ]
+        };
+      };
+      const bd = createBdMetadata({
+        run,
+        runJson: /** @type {any} */ (runJson),
+        requireCapability: async () => ({ ok: true })
+      });
+      Object.assign(env.bd, {
+        readIssue: bd.readIssue,
+        ensureWorkerClaim: bd.ensureWorkerClaim,
+        proveLegacyClaim: bd.proveLegacyClaim
+      });
+      const stamp = vi.spyOn(env.bd, 'setMetadata');
+
+      await env.scheduler.tick(WS);
+
+      expect(env.runner.spawnOrder).toEqual(reason ? [] : ['S1']);
+      if (reason) {
+        expect(run).not.toHaveBeenCalled();
+        expect(stamp).not.toHaveBeenCalled();
+        expect(env.store.snapshot(WS).admission.S1?.reason).toBe(reason);
+        expect(Object.keys(env.store.snapshot(WS).attempts)).toEqual([
+          'first',
+          ...(state === 'intervening' ? ['other'] : []),
+          'prior'
+        ]);
+      } else {
+        expect(run).toHaveBeenCalledExactlyOnceWith(
+          ['update', 'S1', '--claim', '--actor', 'local', '--json'],
+          undefined
+        );
+        expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+          'session-1'
+        );
+        expect(latestAttempt(env)).toMatchObject({
+          resumed_from: 'prior',
+          worker_claim: 'written',
+          claim_actor: 'local'
+        });
+      }
+    }
+  );
 
   test('resumes the waiting session on the residue whose HEAD it recorded', async () => {
     const env = returnEnv();
@@ -55468,7 +55730,7 @@ describe('session lane (UI-lbm5)', () => {
         }
       }
     });
-    const ensure = vi.fn(async () => true);
+    const ensure = vi.fn(async () => ({ claimed: true }));
     Object.assign(env.bd, {
       ensureWorkerClaim: ensure,
       readIssue: async () => ({

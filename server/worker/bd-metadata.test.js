@@ -58,6 +58,59 @@ function createBdMetadata(deps = {}) {
 }
 
 describe('worker/bd-metadata argv contract', () => {
+  test.each([
+    ['lost', null],
+    ['refused', 'claim_write_failed'],
+    ['unreadable', 'claim_readback_failed'],
+    ['unconfirmed', 'claim_readback_failed']
+  ])(
+    'settles one atomic claim by a fresh read when the reply is %s',
+    async (state, reason) => {
+      const run = vi.fn(async () => ({
+        code: state === 'refused' ? 1 : state === 'unconfirmed' ? 0 : 124,
+        stdout: '',
+        stderr: ''
+      }));
+      const runJson = vi.fn(async () => ({
+        code: run.mock.calls.length && state === 'unreadable' ? 1 : 0,
+        stdoutJson:
+          run.mock.calls.length && state === 'lost'
+            ? { id: 'UI-1', status: 'in_progress', assignee: 'worker' }
+            : { id: 'UI-1', status: 'open' }
+      }));
+      const bd = createBdMetadata({ run, runJson });
+
+      const result = await bd.ensureWorkerClaim('UI-1', 'worker');
+
+      expect(result).toEqual(
+        reason ? { claimed: false, reason } : { claimed: true }
+      );
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(runJson).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  test('honors a stop while the write gate checks capability', async () => {
+    let current = true;
+    const run = vi.fn();
+    const bd = createBdMetadata({
+      run,
+      runJson: async () => ({
+        code: 0,
+        stdoutJson: { id: 'UI-1', status: 'open' }
+      }),
+      requireCapability: async () => {
+        current = false;
+        return { ok: true };
+      }
+    });
+
+    const result = await bd.ensureWorkerClaim('UI-1', 'worker', () => current);
+
+    expect(result).toEqual({ claimed: false, reason: 'claim_cancelled' });
+    expect(run).not.toHaveBeenCalled();
+  });
+
   test('pins quick fix route and receipt in one JSON update', async () => {
     const run = vi.fn(async () => ({ code: 0, stdout: '[]', stderr: '' }));
 

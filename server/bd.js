@@ -14,6 +14,7 @@ import {
   normalizeBdConfigMap,
   normalizeBdDependencyRows,
   normalizeBdIssue,
+  normalizeBdIssueHistory,
   normalizeBdIssueList,
   normalizeBdJsonTransport,
   normalizeBdReadyExplain,
@@ -590,6 +591,7 @@ function decodeBdJson(result, args, command_family) {
  */
 const BD_PROJECTORS = {
   list: (value) => normalizeBdIssueList(value),
+  history: (value, options) => normalizeBdIssueHistory(value, options),
   show: (value, options) =>
     normalizeBdIssue(value, { expected_id: options.expected_id }),
   ready: (value) => normalizeBdReadyRows(value),

@@ -1108,6 +1108,36 @@ describe('worker/admission fail-closed validator', () => {
 });
 
 describe('worker/admission gh availability (worker-phase2 §10)', () => {
+  test.each(
+    /** @type {const} */ ([
+      ['network', 'valid', { ok: true, github_wait: true }],
+      ['rate_limit', '', { ok: false, reason: 'missing_description' }],
+      ['auth', 'valid', { ok: false, reason: 'gh_auth' }],
+      ['unknown', 'valid', { ok: false, reason: 'gh_unknown' }],
+      [null, 'valid', { ok: false, reason: 'gh_missing' }]
+    ])
+  )(
+    'checks placement authority during %s with description "%s"',
+    async (failure_class, description, expected) => {
+      /** @returns {Promise<import('./gh.js').GhResult<true>>} */
+      const ghAvailable = async () =>
+        failure_class
+          ? { state: 'error', reason: 'gh_failed', failure_class }
+          : { state: 'error', reason: 'gh_missing' };
+
+      const result = await validateAdmission({
+        gitRun: makeGitRun(),
+        ghAvailable,
+        placing: true,
+        repo: '/repo',
+        base: BASE,
+        bead: { route: 'quick_fix', description }
+      });
+
+      expect(result).toEqual(expected);
+    }
+  );
+
   test('refuses with gh_unavailable when gh cannot be used', async () => {
     const gitRun = makeGitRun();
 

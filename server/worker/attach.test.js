@@ -4447,6 +4447,35 @@ describe('worker/attach target base resolution wiring (worker-base-scope-alignme
     await expect(blocked).resolves.toMatchObject({ ok: true });
   });
 
+  test.each([
+    ['network', 'gh_transient'],
+    ['rate_limit', 'gh_transient'],
+    ['auth', 'gh_auth'],
+    ['unknown', 'gh_unknown']
+  ])('preserves %s when refusing a launch', async (failure_class, reason) => {
+    const att = attach({
+      bd: fakeBd(),
+      gh: {
+        checkAvailability: async () => ({
+          state: 'error',
+          reason: 'gh_failed',
+          failure_class
+        })
+      }
+    });
+
+    const result = await att.admission.validate(
+      /** @type {any} */ ({
+        route: 'quick_fix',
+        description: 'ready',
+        repo: '/repo',
+        target_base: 'main'
+      })
+    );
+
+    expect(result).toEqual({ ok: false, reason });
+  });
+
   test('refuses admission with the failing step when the base is unresolved', async () => {
     const att = attach({
       bd: fakeBd(),
