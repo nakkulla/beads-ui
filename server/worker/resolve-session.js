@@ -100,7 +100,10 @@ import {
   progressInstructions,
   verificationStop
 } from './verification-progress.js';
-import { workerDecisionEnv } from './work-recovery-policy.js';
+import {
+  validWorkerDecision,
+  workerDecisionEnv
+} from './work-recovery-policy.js';
 
 const default_log = debug('worker:resolve-session');
 
@@ -1596,6 +1599,19 @@ export function interactiveTmuxSessionName(getConfig, log) {
  * @param {ResolveSessionDeps} deps
  */
 export function createResolveSession(deps) {
+  /**
+   * @param {Record<string,any>|undefined} pin
+   * @returns {Record<string,string>}
+   */
+  function diagnosticEnv(pin) {
+    return pin && validWorkerDecision(pin)
+      ? {
+          ...workerDecisionEnv(pin, deps.sessionRefOptions?.home_dir),
+          BDUI_ATTEMPT_ID: pin.attempt_id
+        }
+      : {};
+  }
+
   const log = deps.log || default_log;
   const existsSync =
     deps.existsSync || ((/** @type {string} */ p) => fs.existsSync(p));
@@ -2315,10 +2331,7 @@ export function createResolveSession(deps) {
         env: {
           ...env,
           ...resultRecordEnv(format),
-          ...workerDecisionEnv(failure.worker_decision),
-          ...(failure.worker_decision
-            ? { BDUI_ATTEMPT_ID: failure.worker_decision.attempt_id }
-            : {})
+          ...diagnosticEnv(failure.worker_decision)
         },
         beforeOpen: () => {
           const fresh = store.snapshot?.(workspace);
@@ -2513,13 +2526,7 @@ export function createResolveSession(deps) {
           input.failure.worker_decision
             ? {
                 env: {
-                  ...workerDecisionEnv(input.failure.worker_decision),
-                  ...(input.failure.worker_decision
-                    ? {
-                        BDUI_ATTEMPT_ID:
-                          input.failure.worker_decision.attempt_id
-                      }
-                    : {}),
+                  ...diagnosticEnv(input.failure.worker_decision),
                   ...review_env,
                   ...resultRecordEnv(result_format)
                 }

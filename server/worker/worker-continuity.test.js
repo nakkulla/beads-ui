@@ -188,6 +188,35 @@ test.each([true, false])(
   }
 );
 
+test('decision_once gives a concurrent pause precedence over a verified technical recovery', async () => {
+  const { store, restore, operations, inspect, authorize, recoveryReady } =
+    fixture('codex');
+  store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { worker_decision: { version: 1, outcome: { action: 'wait' } } }
+  });
+  const worker = restore();
+  await worker.observe(ID, { wait: 'no_progress' });
+  recoveryReady.mockResolvedValue(true);
+  /** @type {Promise<unknown>[]} */
+  const pauses = [];
+  authorize.mockImplementationOnce(async () => {
+    pauses.push(worker.observe(ID, { pause: true }));
+    return true;
+  });
+
+  await worker.observe(ID, { handoff: 'verified-recovery' });
+  await Promise.all(pauses);
+  await restore().observe(ID);
+
+  expect(operations).toEqual(['pause']);
+  expect(inspect()).toMatchObject({
+    phase: 'paused',
+    authorized: false,
+    slot: null
+  });
+});
+
 test.each(['codex', 'claude', 'agy'])(
   'keeps the %s process and consumes each handoff once across a restart',
   async (agent) => {

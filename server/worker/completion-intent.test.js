@@ -5132,7 +5132,7 @@ describe('needs_human notification at terminalize (UI-jw27 §2)', () => {
    * which is what puts that step into the terminal's `failure_key.stage`.
    *
    * @param {string} step
-   * @param {{ notify?: any, failureConversation?: any }} [overrides]
+   * @param {{ notify?: any, failureConversation?: any, worker_decision?:Record<string,any> }} [overrides]
    * @param {string} [cleanup_reason] - The reason the cleanup record carries.
    * @param {(store: ReturnType<typeof seededCompletionStore>) => void} [beforeDrive] - Runs
    * on the recorded store before the driver first sees it.
@@ -5143,7 +5143,7 @@ describe('needs_human notification at terminalize (UI-jw27 §2)', () => {
     cleanup_reason = 'script_failed',
     beforeDrive = () => {}
   ) {
-    const store = seededCompletionStore();
+    const store = seededCompletionStore(overrides.worker_decision);
     store.recordCleanupFailure(DRIVER_WS, {
       bead_id: 'UI-root',
       step,
@@ -5197,6 +5197,36 @@ describe('needs_human notification at terminalize (UI-jw27 §2)', () => {
     await settleOnce();
     return { store, settleOnce };
   }
+
+  test.each(['repo_operations', 'branch_cleanup'])(
+    'technical_wait retains the %s failure without asking for direction',
+    async (step) => {
+      const notify = makeNotify();
+      const launchForBead = vi.fn();
+      const policy = loadWorkRecoveryPolicy();
+      const worker_decision = {
+        version: 1,
+        attempt_id: 'att-root',
+        runner: 'claude',
+        lane: 'headless',
+        request_id: digest(['worker', 'att-root']),
+        source_commit: policy.source_commit,
+        digest: policy.digest
+      };
+
+      const driven = await terminalizeCleanupStep(step, {
+        notify,
+        failureConversation: { launchForBead },
+        worker_decision
+      });
+
+      expect(
+        driven.store.snapshot(DRIVER_WS).cleanup_failed['UI-root']
+      ).toMatchObject({ step, reason: 'script_failed' });
+      expect(notify.sent).toEqual([]);
+      expect(launchForBead).not.toHaveBeenCalled();
+    }
+  );
 
   test('announces a deploy-step terminal as 배포 실패', async () => {
     const notify = makeNotify();
