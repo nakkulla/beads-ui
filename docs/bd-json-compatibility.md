@@ -34,7 +34,7 @@ parity 비교는 이 차이를 제외하고 수행한다.
 | transport + projection | `server/bd-json.js`                              | 순수 함수. envelope 해제와 command family별 최소 identity 검증. I/O 없음, 입력 mutate 없음                                                |
 | observation owner      | `server/bd.js`의 `runBdJsonProjected()`          | 유일한 관측 지점. transport 결과와 projection 결과를 모두 `{workspace_key, command_family}` observation으로 기록한 뒤에만 소비자에게 반환 |
 | capability state       | `server/bd-capability.js`                        | canonical workspace identity, dual-mode probe, bounded protocol observation store. `server/bd.js`를 import하지 않는다                     |
-| health                 | `server/health.js` → `/healthz` `diagnostics.bd` | producer 관측·consumer 지원 형식·workspace probe·active failure 집계                                                                      |
+| health                 | `server/health.js` → `/healthz` `diagnostics.bd` | producer 관측·consumer 지원 형식·workspace probe·active failure 집계·`activity`(bd 실행과 스냅샷 요청의 누적 횟수)                        |
 | effect gate            | `requireBdJsonCapability()`                      | mutation write와 Worker effect의 사전 판정. workspace별로 격리된다                                                                        |
 
 소비자는 `runBdJsonProjected(command_family, args, options)`만 호출한다. command

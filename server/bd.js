@@ -39,6 +39,67 @@ import { startPhase } from './ws/request-timing.js';
 const log = debug('bd');
 const DEFAULT_BD_CONCURRENCY = 4;
 let mutation_epoch = 0;
+// Subcommands that only read. Anything unlisted keeps counting as a mutation.
+const READ_ONLY_VERBS = new Set(['show', 'ready', 'list', 'count', 'version']);
+const READ_ONLY_SUBVERBS = new Set(['kv get', 'kv list', 'dep list']);
+const COMMAND_STATS_LIMIT = 512;
+const COMMAND_STATS_OVERFLOW = '(other)';
+const command_stats_since = Date.now();
+/** @type {Map<string, { family: string, workspace: string, runs: number, failures: number, duration_ms: number }>} */
+const command_stats = new Map();
+
+/**
+ * Whether a bd invocation can change workspace data.
+ *
+ * @param {string[]} args
+ * @returns {boolean}
+ */
+function isMutatingBdCommand(args) {
+  if (READ_ONLY_VERBS.has(args[0])) {
+    return false;
+  }
+  return !READ_ONLY_SUBVERBS.has(`${args[0]} ${args[1]}`);
+}
+
+/**
+ * Count one finished bd process. Only the command family and the workspace
+ * are kept; arguments and output never enter the record.
+ *
+ * @param {string[]} args
+ * @param {string} cwd
+ * @param {number} started_at
+ * @param {boolean} failed
+ */
+function recordBdCommand(args, cwd, started_at, failed) {
+  const family = bdCommandFamily(args);
+  let workspace = path.resolve(cwd);
+  let key = JSON.stringify([family, workspace]);
+  if (!command_stats.has(key) && command_stats.size >= COMMAND_STATS_LIMIT) {
+    workspace = COMMAND_STATS_OVERFLOW;
+    key = JSON.stringify([family, workspace]);
+  }
+  let row = command_stats.get(key);
+  if (!row) {
+    row = { family, workspace, runs: 0, failures: 0, duration_ms: 0 };
+    command_stats.set(key, row);
+  }
+  row.runs += 1;
+  row.failures += failed ? 1 : 0;
+  row.duration_ms += Math.max(0, Date.now() - started_at);
+}
+
+/**
+ * Cumulative bd process counts since this server process started. `failures`
+ * is every non-zero exit, which includes a `kv get` of an absent key.
+ *
+ * @returns {{ since_ms: number, commands: Array<{ family: string, workspace: string, runs: number, failures: number, duration_ms: number }> }}
+ */
+export function bdCommandStats() {
+  return {
+    since_ms: command_stats_since,
+    commands: [...command_stats.values()].map((row) => ({ ...row }))
+  };
+}
 
 // Unknown verbs and workspace aliases may also change the runnable set.
 export function bdMutationEpoch() {
@@ -128,7 +189,7 @@ export function runBd(args, options = {}) {
   // also change the value before the next panel read runs.
   panel_reads.clear();
   const lane_key = path.resolve(options.cwd || process.cwd());
-  const mutable = !['show', 'ready', 'list'].includes(args[0]);
+  const mutable = isMutatingBdCommand(args);
   if (mutable) {
     mutation_epoch++;
   }
@@ -176,6 +237,7 @@ function runBdUnlocked(args, options = {}) {
   const final_args = buildBdArgs(args, options);
 
   return new Promise((resolve) => {
+    const started_at = Date.now();
     const finishCommand = startPhase('command');
     const child = spawnCommand(
       bin,
@@ -247,6 +309,12 @@ function runBdUnlocked(args, options = {}) {
       }
       const exit_code = Number(code ?? (timed_out ? 124 : 1));
       finishCommand(timed_out ? 'timeout' : exit_code === 0 ? 'ok' : 'error');
+      recordBdCommand(
+        args,
+        spawn_opts.cwd,
+        started_at,
+        timed_out || exit_code !== 0
+      );
       resolve({
         code: timed_out && exit_code === 0 ? 124 : exit_code,
         stdout: out_chunks.join(''),

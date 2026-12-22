@@ -7,6 +7,8 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
+  bdCommandStats,
+  bdMutationEpoch,
   entryFor,
   getBdBin,
   getGitUserName,
@@ -223,6 +225,82 @@ describe('runBd', () => {
 
     const options = mockedSpawn.mock.calls[0][2];
     expect(options.env.BEADS_DB).toBe('/custom/workspace.db');
+  });
+});
+
+describe('bdMutationEpoch', () => {
+  test.each([
+    [['kv', 'get', 'some_key', '--json']],
+    [['kv', 'list', '--json']],
+    [['dep', 'list', 'UI-1', '--json']],
+    [['count', '--json']],
+    [['version', '--json']]
+  ])('stays put after the read %j', async (args) => {
+    mockedSpawn.mockReturnValueOnce(makeFakeProc('{}', '', 0));
+    const before = bdMutationEpoch();
+
+    await runBd(args);
+
+    expect(bdMutationEpoch()).toBe(before);
+  });
+
+  test.each([
+    [['kv', 'set', 'some_key', '{}']],
+    [['dep', 'add', 'UI-1', 'UI-2']],
+    [['update', 'UI-1', '--status', 'open']],
+    [['frobnicate']]
+  ])('advances after the write or unknown command %j', async (args) => {
+    mockedSpawn.mockReturnValueOnce(makeFakeProc('', '', 0));
+    const before = bdMutationEpoch();
+
+    await runBd(args);
+
+    expect(bdMutationEpoch()).toBeGreaterThan(before);
+  });
+});
+
+describe('bdCommandStats', () => {
+  /**
+   * @param {string} family
+   * @param {string} workspace
+   */
+  function rowFor(family, workspace) {
+    return bdCommandStats().commands.find(
+      (row) => row.family === family && row.workspace === workspace
+    );
+  }
+
+  test('counts a run under its command family and workspace', async () => {
+    const cwd = make_temp_dir();
+    mockedSpawn.mockReturnValueOnce(makeFakeProc('[]', '', 0));
+
+    await runBd(['list', '--json'], { cwd });
+
+    expect(rowFor('list', path.resolve(cwd))).toMatchObject({
+      runs: 1,
+      failures: 0
+    });
+  });
+
+  test('counts a non-zero exit as a failure', async () => {
+    const cwd = make_temp_dir();
+    mockedSpawn.mockReturnValueOnce(makeFakeProc('', 'boom', 3));
+
+    await runBd(['show', 'UI-1', '--json'], { cwd });
+
+    expect(rowFor('show', path.resolve(cwd))).toMatchObject({
+      runs: 1,
+      failures: 1
+    });
+  });
+
+  test('keeps arguments after the command family out of the report', async () => {
+    const cwd = make_temp_dir();
+    mockedSpawn.mockReturnValueOnce(makeFakeProc('{}', '', 0));
+
+    await runBd(['show', 'UI-secret-id', '--json'], { cwd });
+
+    expect(JSON.stringify(bdCommandStats())).not.toContain('UI-secret-id');
   });
 });
 
