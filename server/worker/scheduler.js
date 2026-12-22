@@ -31125,18 +31125,19 @@ export function createScheduler(deps) {
     // session's value cannot pass through. They are a HINT for finding the target;
     // no approval or review receipt is synthesized from them.
     if (repo.length > 0 && bead_id.length > 0) {
+      const assignment =
+        !settings.disposition && input.launch_kind !== 'review'
+          ? deps.store.snapshot(workspace).attempts[attempt_id]?.difficulty
+          : null;
+      const review_issue = assignment?.reused
+        ? await deps.bd.readIssue?.(bead_id).catch(() => null)
+        : null;
       settings.env = {
         ...(settings.env || {}),
         WORKFLOW_REPO_ROOT: repo,
         WORKFLOW_BEAD_ID: bead_id,
         BDUI_ATTEMPT_ID: attempt_id,
-        ...(!settings.disposition && input.launch_kind !== 'review'
-          ? recommendationEnv(
-              deps.store.snapshot(workspace).attempts[attempt_id]?.difficulty,
-              bead_id,
-              attempt_id
-            )
-          : {})
+        ...recommendationEnv(assignment, bead_id, attempt_id, review_issue)
       };
     }
     if (receipt_dir !== null || monitor_dir !== null) {

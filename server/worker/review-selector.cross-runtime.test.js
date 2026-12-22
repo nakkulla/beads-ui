@@ -12,6 +12,7 @@ import {
   mergeSessionDefaults,
   validateSessionDefaultsPatch
 } from '../session-defaults.js';
+import { recommendationEnv } from './difficulty.js';
 import {
   EXECUTION_DEFAULTS_PATH,
   reviewAutoSupport
@@ -121,16 +122,24 @@ test('round trips both profiles and all review gates with the installed selector
       .update('draft')
       .digest('hex')
       .slice(0, 12);
-    for (const [gate, prefix] of [
+    for (const [
+      gate,
+      prefix,
+      review_model = 'auto',
+      review_effort = 'auto'
+    ] of [
       ['spec', 'codex_spec'],
       ['plan', 'codex_plan'],
       ['implementation', 'impl'],
-      ['implementation', 'quick_fix_impl']
+      ['implementation', 'quick_fix_impl'],
+      ['implementation', 'impl', 'opus'],
+      ['implementation', 'quick_fix_impl', 'auto', 'high']
     ]) {
       const anchor = gate === 'plan' ? digest : head;
       const request = {
-        [prefix + '_review_model']: 'auto',
-        [prefix + '_review_effort']: 'auto'
+        [prefix + '_review_model']: review_model,
+        [prefix + '_review_effort']: review_effort,
+        [prefix + '_review_speed']: 'fast'
       };
       const validated = validateSessionDefaultsPatch(request);
       if (!validated.ok) {
@@ -179,11 +188,35 @@ test('round trips both profiles and all review gates with the installed selector
           : ['--spec-path', 'design.md']),
         ...(gate === 'plan' ? ['--draft', 'draft'] : [])
       ];
-      /** @param {string[]} flags */
-      async function invoke(flags) {
+      /** @param {string[]} flags
+       * @param {string} attempt_id */
+      async function invoke(flags, attempt_id) {
+        const recommendation =
+          gate === 'implementation'
+            ? recommendationEnv(
+                {
+                  settings: { impl_runtime: 'codex' },
+                  values: {
+                    impl_review_model: review_model,
+                    impl_review_effort: review_effort,
+                    impl_review_speed: 'fast'
+                  },
+                  sources: {
+                    impl_review_model: 'workspace',
+                    impl_review_effort: 'workspace',
+                    impl_review_speed: 'workspace'
+                  },
+                  route: metadata.route,
+                  reused: attempt_id === 'retry'
+                },
+                'fixture',
+                attempt_id,
+                { id: 'fixture', metadata }
+              )
+            : {};
         const job = promisify(execFile)('python3', [...args, ...flags], {
           cwd,
-          env,
+          env: { ...env, BDUI_ATTEMPT_ID: attempt_id, ...recommendation },
           encoding: 'utf8',
           timeout: 10000
         });
@@ -195,16 +228,17 @@ test('round trips both profiles and all review gates with the installed selector
             spec_id: 'design.md'
           })
         );
-        return JSON.parse((await job).stdout);
+        const result = await job.catch((error) => {
+          throw Error(attempt_id + ' ' + error.stdout, { cause: error });
+        });
+        return JSON.parse(result.stdout);
       }
       const before = calls;
 
-      const first = await invoke([
-        '--author-runtime',
-        'agy',
-        '--author-runtime',
-        'codex'
-      ]);
+      const first = await invoke(
+        ['--author-runtime', 'agy', '--author-runtime', 'codex'],
+        'initial'
+      );
       const step = gate === 'implementation' ? 'impl' : gate;
       metadata[step + '_review_selection'] = {
         ...first.review_selection,
@@ -212,21 +246,30 @@ test('round trips both profiles and all review gates with the installed selector
         round: 1
       };
       const projected = reviewSelections({ metadata });
-      const resumed = await invoke([]);
+      if (review_model === 'opus') {
+        metadata.review_authorship.implementation.push({
+          ...revision,
+          previous: anchor,
+          anchor: 'c'.repeat(40)
+        });
+        expect(reviewSelections({ metadata })).toEqual([]);
+      }
+      const resumed = await invoke([], 'retry');
 
       expect(first.review_selection).toMatchObject({
         gate,
         model_token: 'opus',
-        model_source: 'auto',
-        effort_source: 'auto',
-        quota: 'available'
+        model_source: review_model === 'auto' ? 'auto' : 'workspace_kv',
+        effort_source: review_effort === 'auto' ? 'auto' : 'workspace_kv',
+        quota: review_model === 'auto' ? 'available' : 'not_checked'
       });
       expect(projected).toMatchObject([
         { ...first.review_selection, anchor, round: 1 }
       ]);
       expect(JSON.stringify(projected)).not.toContain('fixture-private');
       expect(resumed.review_selection).toEqual(first.review_selection);
-      expect(calls - before).toBe(1);
+      expect(resumed.speed).toEqual(first.speed);
+      expect(calls - before).toBe(review_model === 'auto' ? 1 : 0);
     }
   } finally {
     server.close();

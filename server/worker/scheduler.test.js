@@ -17,6 +17,7 @@ import {
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
 import { gradeEdit, gradeRequest } from '../../test/controller-grade.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { reviewFixture } from '../../test/review-selection-fixture.js';
 import { hubReply } from '../../test/session-hub.js';
 import { publishComparison } from '../../test/shared-comparison.js';
 import { sharedFixture } from '../../test/shared-group.js';
@@ -27045,6 +27046,54 @@ describe('scheduler resume (spec §1)', () => {
         ...Array(Number(count)).fill('controller'),
         'implementation'
       ]);
+    }
+  );
+
+  test.each([false, true])(
+    'resumes with the pinned review source when available (lookup failure: %s)',
+    async (unavailable) => {
+      const { metadata, record, anchor, revision } = reviewFixture();
+      Object.assign(record, {
+        model_source: 'workspace_kv',
+        excluded_runtimes: [],
+        quota: 'not_checked'
+      });
+      record.sources.model = 'workspace_kv';
+      metadata.review_authorship.implementation.push({
+        ...revision,
+        anchor: 'c'.repeat(40),
+        previous: anchor
+      });
+      const env = setup({
+        config: { B1: { metadata, throwOnReadIssue: unavailable } },
+        slots: 1,
+        resolveSessionFile: () => ({ locality: 'local', file: '/transcript' })
+      });
+      const difficulty = {
+        route: 'spec_backed',
+        settings: { impl_runtime: 'codex' },
+        values: { impl_review_model: 'opus', impl_review_effort: 'auto' },
+        sources: {
+          impl_review_model: 'workspace',
+          impl_review_effort: 'workspace'
+        }
+      };
+      seedAttempt(env.store, 'r1', resumablePrior({ difficulty }));
+
+      const result = await env.scheduler.resume(WS, 'r1');
+      const launch = env.runner.settingsFor('B1');
+
+      expect(result.ok).toBe(true);
+      expect(JSON.parse(launch.env.BDUI_EXECUTION_RECOMMENDATION)).toEqual({
+        schema_version: 1,
+        issue_id: 'B1',
+        attempt_id: result.attempt_id,
+        route: difficulty.route,
+        settings: {
+          ...difficulty.settings,
+          ...(unavailable ? { impl_review_model: 'opus' } : {})
+        }
+      });
     }
   );
 
