@@ -5,6 +5,7 @@
 ## 현재 유효한 결정
 | # | 제목 | 날짜 | 요약 |
 | --- | --- | --- | --- |
+| UI-7y4p | [모니터 일괄 배치의 접수 기록과 복구](UI-7y4p-monitor-batch-placement.md) | 2026-12-22 | 모니터에서 접수한 선택은 서버가 보존하고 큐 반영과 결과를 함께 기록해 같은 요청을 한 번만 마친다 |
 | UI-s1dc | [검증을 인계한 Worker의 구현 자리와 작업 소유권](UI-s1dc-verification-handoff.md) | 2026-12-21 | 검증을 인계한 Worker는 구현 자리만 반환하고 같은 시도의 작업 소유권과 복귀 지점을 유지한다 |
 | UI-nla4 | [Worker 대기 중 창 유지와 재개 권한](UI-nla4-worker-session-continuity.md) | 2026-12-21 | Worker는 대기와 일시정지 중 창을 유지하고 완료·내리기 또는 실행을 이어갈 수 없는 경우에만 닫는다 |
 | UI-bl4f | [서버 공용 총괄 등급표의 저장과 판정](UI-bl4f-controller-grade-table.md) | 2026-12-19 | 서버 전체의 총괄 등급표를 beads-ui가 저장하고 dotfiles 선택기가 자동 판정에 적용한다 |

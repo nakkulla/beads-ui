@@ -4606,6 +4606,7 @@ export function createMonitorView(mount_element, options) {
   }
 
   if (pipelineStore && typeof pipelineStore.subscribe === 'function') {
+    let disconnected = false;
     unsubscribe_pipeline = pipelineStore.subscribe(() => {
       try {
         const rows = pipelineStore.get();
@@ -4620,6 +4621,11 @@ export function createMonitorView(mount_element, options) {
           exec_adopted.clear();
         }
         doRender();
+        const offline = !!pipelineStore.retained?.() || !Array.isArray(rows);
+        if (disconnected && !offline) {
+          placement_panel.resumeBatches();
+        }
+        disconnected = offline;
       } catch {
         // ignore
       }
@@ -4702,12 +4708,14 @@ export function createMonitorView(mount_element, options) {
         }, TICK_MS);
       }
       doRender();
+      placement_panel.resumeBatches();
     },
     closeCardHistory() {
       card_history.close();
       open_failure_detail = null;
     },
     pause() {
+      placement_panel.pauseBatches();
       placement_panel.resetRefresh();
       setMergeLiveViewActive(mount_element, false);
       card_history.close();
@@ -4735,6 +4743,7 @@ export function createMonitorView(mount_element, options) {
       }
     },
     clear() {
+      placement_panel.pauseBatches();
       operations.reset();
       stopLaunches();
       if (!options.launches) {

@@ -17,6 +17,21 @@ import { getWorkerRuntime } from './runtime.js';
 
 export { registeredPosition };
 
+/** @param {ReturnType<typeof waitingLayout>} before
+ * @param {{chosen:string[],layout:Record<string,string[]>}} proposal */
+export function replanChanges(before, proposal) {
+  const proposed_ids = new Set(Object.values(proposal.layout).flat());
+  const changed = new Set(proposal.chosen.filter((id) => proposed_ids.has(id)));
+  for (const [lane, ids] of Object.entries(before)) {
+    for (const [index, id] of ids.entries()) {
+      if (proposal.layout[lane]?.[index] !== id) {
+        changed.add(id);
+      }
+    }
+  }
+  return changed;
+}
+
 /**
  * Auto requests have no client-computed steps, moves, binds or preview that
  * could be mistaken for authority. Only the UI may explicitly change strategy.

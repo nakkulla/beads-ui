@@ -6,7 +6,7 @@
  *
  * @param {Queue} queue
  */
-function actionFacts(queue) {
+export function actionFacts(queue) {
   /** @type {Map<string,string>} */
   const facts = new Map();
   /** @param {string} name

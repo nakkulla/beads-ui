@@ -392,6 +392,34 @@ export function registeredPosition(queue, bead_id) {
 }
 
 /**
+ * Preserve the displayed group boundaries for both monitor and single sends.
+ *
+ * @param {PlannedPlacement[]} shown
+ * @param {string} [single_id]
+ */
+export function placementGroups(shown, single_id) {
+  const selected = new Set(shown.map((row) => row.id));
+  /** @type {Array<{row:PlannedPlacement,ids:string[]}>} */
+  const groups = [];
+  for (const row of shown) {
+    if (!selected.has(row.id)) {
+      continue;
+    }
+    const ids = row.bundle_steps
+      .filter((step) => step.kind === 'place' && selected.has(step.id))
+      .map((step) => step.id);
+    if (!ids.length || single_id !== undefined) {
+      ids.splice(0, ids.length, row.id);
+    }
+    for (const id of ids) {
+      selected.delete(id);
+    }
+    groups.push({ row, ids });
+  }
+  return groups;
+}
+
+/**
  * Keep the selection and revision of the original click for every independent
  * request. Read an uncertain reply back once without resending the mutation.
  *
@@ -407,7 +435,6 @@ async function registerSelection(input) {
   const placed = [];
   /** @type {SkippedPlacement[]} */
   const skipped = [];
-  const selected = new Set(shown.map((row) => row.id));
   const automatic = input.queue.auto_position === true;
   const strategy =
     plan?.placement_strategy !== plan?.saved_strategy
@@ -451,19 +478,7 @@ async function registerSelection(input) {
     }
     confirmed_revision = queue.revision;
   }
-  for (const row of shown) {
-    if (!selected.has(row.id)) {
-      continue;
-    }
-    const ids = row.bundle_steps
-      .filter((step) => step.kind === 'place' && selected.has(step.id))
-      .map((step) => step.id);
-    if (!ids.length || input.single_id !== undefined) {
-      ids.splice(0, ids.length, row.id);
-    }
-    for (const id of ids) {
-      selected.delete(id);
-    }
+  for (const { row, ids } of placementGroups(shown, input.single_id)) {
     const single = ids.length === 1;
     if (
       !automatic &&

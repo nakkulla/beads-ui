@@ -9,7 +9,16 @@ export function isReadRequest(type) {
     /^(get-|list-|subscribe-|unsubscribe-|page-|search-)/.test(type) ||
     type.endsWith('-get') ||
     type.endsWith('-preview') ||
+    type === 'worker-placement-batch-status' ||
     type === 'set-workspace'
+  );
+}
+
+/** @param {string} type */
+export function placementBatchDeadline(type) {
+  return (
+    type === 'worker-placement-batch' ||
+    type === 'worker-placement-batch-status'
   );
 }
 

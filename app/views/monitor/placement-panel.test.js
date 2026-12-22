@@ -2243,3 +2243,283 @@ test('reports each atomic replan result and keeps refresh independent from apply
   expect(text(head(mount, WS_A))).toContain('멈춤');
   expect(text(head(mount, WS_B))).toContain('재배치');
 });
+
+/** @param {string} id
+ * @param {string} root_dir */
+function batchRepo(id, root_dir) {
+  return repo(id, id, root_dir, {
+    placement_batch: 1,
+    auto_position: true,
+    placement_strategy: 'aggressive'
+  });
+}
+
+/** @param {any} body */
+function batchReply(body) {
+  const common = {
+    root_dir: body.root_dir,
+    server_time: Math.max(NOW, body.issued_at || 0),
+    version: 1
+  };
+  return body.groups
+    ? {
+        ...common,
+        batch_id: body.batch_id,
+        issued_at: body.issued_at,
+        state: 'done',
+        items: body.groups.flatMap((/** @type {any} */ group) =>
+          group.ids.map((/** @type {string} */ id) => ({ id, state: 'placed' }))
+        )
+      }
+    : { ...common, state: 'none' };
+}
+
+test('freezes the checked roots while a slow history read finishes and discovers a new root', async () => {
+  const repos = [batchRepo('A', WS_A), batchRepo('B', WS_B)];
+  /** @type {()=>void} */
+  let release = () => {};
+  const slow = new Promise((done) => {
+    release = () => done(null);
+  });
+  const { mount, send } = setup(repos, async (type, body) => {
+    if (type === 'worker-placement-batch-status' && body.root_dir === WS_B) {
+      await slow;
+    }
+    return batchReply(body);
+  });
+  click(mount, '.mon-plan__open');
+  await flush();
+  const submitted = () =>
+    send.mock.calls
+      .filter(([type]) => type === 'worker-placement-batch')
+      .map(([, body]) => body);
+
+  click(mount, '.mon-plan__apply-all');
+  click(mount, '.mon-plan__apply-all');
+  await flush();
+  const early = submitted().map((body) => body.root_dir);
+  repos[1] = batchRepo('NEW', WS_B);
+  repos.push(batchRepo('C', WS_C));
+  click(mount, '.mon-plan__conservative');
+  release();
+  await flush();
+
+  expect(early).toEqual([WS_A]);
+  expect(submitted().map((body) => body.root_dir)).toEqual([WS_A, WS_B]);
+  expect(submitted()[1]).toMatchObject({
+    batch_id: submitted()[0].batch_id,
+    groups: [{ ids: ['B-1'] }],
+    placement_strategy: 'aggressive'
+  });
+  expect(
+    send.mock.calls.filter(
+      ([type, body]) =>
+        type === 'worker-placement-batch-status' && body.root_dir === WS_C
+    )
+  ).toHaveLength(1);
+});
+
+test('keeps completed receipts accessible without masking fresh controls or counting old batches', async () => {
+  const repos = [batchRepo('A', WS_A), batchRepo('B', WS_B)];
+  /** @type {Map<string,any>} */
+  const latest = new Map();
+  /** @param {string} type
+   * @param {any} body */
+  async function transport(type, body) {
+    if (type === 'worker-queue-set-placement-strategy') {
+      return {
+        applied: true,
+        queue: {
+          ...repos[0],
+          placement_strategy: body.placement_strategy,
+          revision: 7
+        }
+      };
+    }
+    if (type === 'worker-placement-batch') {
+      latest.set(body.root_dir, batchReply(body));
+    }
+    return latest.get(body.root_dir) || batchReply(body);
+  }
+  const first = setup(repos, transport);
+  click(first.mount, '.mon-plan__open');
+  await flush();
+  click(first.mount, '.mon-plan__apply-all');
+  await flush();
+  first.view.clear();
+  repos[0] = { ...batchRepo('NEW', WS_A), revision: 6 };
+  const second = setup(repos, transport);
+  click(second.mount, '.mon-plan__open');
+  await flush();
+
+  expect(text(head(second.mount, WS_A))).toContain('A-1');
+  expect(
+    head(second.mount, WS_A).querySelector('.mon-plan__apply-repo:enabled')
+  ).not.toBeNull();
+  click(second.mount, '.mon-plan__review[data-root-dir="' + WS_A + '"]');
+  await flush();
+  second.view.clear();
+  const third = setup(repos, transport);
+  click(third.mount, '.mon-plan__open');
+  await flush();
+  expect(text(head(third.mount, WS_A))).not.toContain('A-1');
+  setTarget(third.mount, WS_B, false);
+  click(third.mount, '.mon-plan__conservative');
+  click(third.mount, '.mon-plan__save-strategy');
+  await flush();
+  click(third.mount, '.mon-plan__apply-all');
+  await flush();
+
+  expect(third.send).toHaveBeenCalledWith(
+    'worker-queue-set-placement-strategy',
+    expect.objectContaining({ root_dir: WS_A })
+  );
+  expect(third.send).toHaveBeenCalledWith(
+    'worker-placement-batch',
+    expect.objectContaining({
+      root_dir: WS_A,
+      groups: [expect.objectContaining({ ids: ['NEW-1'] })]
+    })
+  );
+  expect(text(third.mount.querySelector('.mon-plan__total'))).toContain(
+    '1개 저장소 중 1개 접수'
+  );
+});
+
+test('keeps a dismissed terminal rejection closed after reload', async () => {
+  const repos = [batchRepo('A', WS_A)];
+  /** @param {string} type
+   * @param {any} body */
+  async function transport(type, body) {
+    if (type === 'worker-placement-batch') {
+      throw Object.assign(new Error('denied'), { code: 'read_only' });
+    }
+    return {
+      ...batchReply(body),
+      ...(body.batch_id
+        ? {
+            state: 'absent',
+            batch_id: body.batch_id,
+            issued_at: body.issued_at
+          }
+        : {})
+    };
+  }
+  const first = setup(repos, transport);
+  click(first.mount, '.mon-plan__open');
+  await flush();
+  click(first.mount, '.mon-plan__apply-all');
+  await flush();
+  click(first.mount, '.mon-plan__review');
+  await flush();
+  first.view.clear();
+
+  const second = setup(repos, transport);
+  click(second.mount, '.mon-plan__open');
+  await flush();
+
+  expect(
+    second.send.mock.calls.filter(([type]) => type === 'worker-placement-batch')
+  ).toHaveLength(0);
+  expect(
+    second.mount.querySelector('.mon-plan__apply-repo:enabled')
+  ).not.toBeNull();
+});
+
+test('restores confirmed placements on a narrow screen without replaying lost replies', async () => {
+  vi.stubGlobal('innerWidth', 360);
+  const repos = [
+    repo('A', 'same', WS_A, {
+      placement_batch: 1,
+      auto_position: true,
+      placement_strategy: 'aggressive'
+    }),
+    repo('B', 'same', WS_B, {
+      placement_batch: 1,
+      auto_position: true,
+      placement_strategy: 'aggressive'
+    }),
+    repo('C', 'third', WS_C, {
+      placement_batch: 1,
+      auto_position: true,
+      placement_strategy: 'aggressive'
+    })
+  ];
+  /** @type {any[]} */
+  const writes = [];
+  /** @param {string} type
+   * @param {any} body */
+  async function transport(type, body) {
+    const common = {
+      version: 1,
+      server_time: Math.max(NOW, body.issued_at || 0),
+      root_dir: body.root_dir,
+      batch_id: body.batch_id,
+      issued_at: body.issued_at
+    };
+    if (type === 'worker-placement-batch') {
+      writes.push(body);
+      throw new Error('lost');
+    }
+    if (type !== 'worker-placement-batch-status' || !body.batch_id) {
+      return { ...common, state: 'none' };
+    }
+    if (
+      body.root_dir === WS_C ||
+      (body.root_dir === WS_A &&
+        writes.filter((w) => w.root_dir === WS_A).length === 1)
+    ) {
+      return { ...common, state: 'absent' };
+    }
+    return {
+      ...common,
+      state: 'done',
+      items:
+        body.root_dir === WS_A
+          ? [
+              {
+                id: 'A-1',
+                state: 'placed',
+                position: { lane: 'parallel', index: 1 }
+              }
+            ]
+          : [{ id: 'B-1', state: 'rejected', reason: 'shared_spec_invalid' }]
+    };
+  }
+  try {
+    const first = setup(repos, transport);
+    click(first.mount, '.mon-plan__open');
+    await flush();
+    click(first.mount, '.mon-plan__apply-all');
+    click(first.mount, '.mon-plan__apply-all');
+    await flush();
+    first.view.clear();
+    const second = setup(repos, transport);
+    click(second.mount, '.mon-plan__open');
+    await flush();
+
+    await vi.waitFor(
+      () => {
+        expect(text(head(second.mount, WS_A))).toContain('신규 등록 1');
+        expect(text(head(second.mount, WS_B))).toContain('등록 불가 1');
+        expect(text(head(second.mount, WS_C))).toContain('전송 한도 도달');
+      },
+      { timeout: 2500 }
+    );
+    expect(text(head(second.mount, WS_B))).toContain('B-1');
+    expect(text(second.mount)).not.toContain('0건 넣음');
+    const [a, b, c] = writes;
+    expect(writes.map((w) => w.root_dir).slice(0, 3)).toEqual([
+      WS_A,
+      WS_B,
+      WS_C
+    ]);
+    expect(writes.filter((w) => w.root_dir === WS_A)).toEqual([a, a]);
+    expect(writes.filter((w) => w.root_dir === WS_B)).toEqual([b]);
+    expect(writes.filter((w) => w.root_dir === WS_C)).toEqual([c, c, c]);
+    expect(writes[0].batch_id).toBe(writes[1].batch_id);
+    expect(Math.abs(writes[0].issued_at - NOW)).toBeLessThan(1000);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

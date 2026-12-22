@@ -2982,6 +2982,22 @@ export function createScheduler(deps) {
    */
   const reconciling = new Set();
 
+  /** @param {string} workspace */
+  function resumePlacementBatches(workspace) {
+    /** @type {import('./queue-placement-batch-records.js').Journal|null|undefined} */
+    const journal = deps.store.snapshot(workspace).placement_batches;
+    if (journal?.records.some((record) => !record.completed_at)) {
+      // The queue handler imports the scheduler. Only load it for pending work.
+      void import('./queue-placement-batch.js')
+        .then(({ recoverPlacementBatches }) =>
+          recoverPlacementBatches(workspace)
+        )
+        .catch((error) =>
+          log('batch recovery failed for %s: %o', workspace, error)
+        );
+    }
+  }
+
   /**
    * Notify ws subscribers of an autonomous queue transition (best-effort).
    *
@@ -14872,6 +14888,7 @@ export function createScheduler(deps) {
     }
     reconciling.add(workspace);
     try {
+      resumePlacementBatches(workspace);
       if (deps.recoverSubmittedPlacements) {
         await deps.recoverSubmittedPlacements(workspace);
       }
@@ -40900,6 +40917,7 @@ export function createScheduler(deps) {
       await reconcileVerifications(workspace);
     }
     if (targets === null) {
+      resumePlacementBatches(workspace);
       if (deps.recoverSubmittedPlacements) {
         await deps.recoverSubmittedPlacements(workspace);
       }

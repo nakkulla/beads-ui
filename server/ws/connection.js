@@ -167,6 +167,7 @@ import {
   handleWorkerMergeQueueAddAll,
   handleWorkerMergeQueueRemove,
   handleWorkerMergeShelve,
+  handleWorkerPlacementBatch,
   handleWorkerPlacementPreview,
   handleWorkerPlacementRejudge,
   handleWorkerPrDiscard,
@@ -748,6 +749,10 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-queue-place-bundle':
       await handleWorkerQueuePlaceBundle(ws, req);
+      return;
+    case 'worker-placement-batch':
+    case 'worker-placement-batch-status':
+      handleWorkerPlacementBatch(ws, req);
       return;
     case 'worker-placement-rejudge':
       await handleWorkerPlacementRejudge(ws, req);
