@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { withLoginHolds } from './claude-usage.js';
+import { displayAccounts } from './codex-plan.js';
 
 /**
  * @typedef {{ key: string, pct: number, resetsAt: string }} UsageWindow
@@ -768,7 +769,7 @@ export async function listAccountsFresh(options = {}) {
 /**
  * Create the fail-quiet Codex usage route handler.
  *
- * @param {{ runCodexAuth?: RunCodexAuth, now?: () => number, readProviderHolds?: ReadProviderHolds }} [options]
+ * @param {{ runCodexAuth?: RunCodexAuth, now?: () => number, readProviderHolds?: ReadProviderHolds, codex_root?: string }} [options]
  * @returns {RequestHandler}
  */
 export function createCodexUsageHandler(options = {}) {
@@ -782,6 +783,13 @@ export function createCodexUsageHandler(options = {}) {
   async function handler(_req, res) {
     const cached_or_fresh = await getCodexUsage(runCodexAuth, now);
     const payload = withCurrentAge(cached_or_fresh, now);
+    if (payload.accounts) {
+      const root =
+        options.codex_root ||
+        process.env.CODEX_HOME ||
+        path.join(os.homedir(), '.codex');
+      payload.accounts = await displayAccounts(payload.accounts, root, now());
+    }
     res.set('Cache-Control', 'no-store');
     res.type('application/json');
     res

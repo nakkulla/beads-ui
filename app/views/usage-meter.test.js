@@ -1007,6 +1007,63 @@ describe('usage meter account card', () => {
     meter.destroy();
   });
 
+  test('distinguishes the last dated Codex plan from an unconfirmed workspace', async () => {
+    const mount = mountMeter();
+    const lastPlan = {
+      value: 'sci_plus',
+      observedAt: '2023-11-14T22:13:20.000Z'
+    };
+    stubProviders(
+      { available: false, accounts: [] },
+      {
+        available: false,
+        accounts: [
+          { ...accountRow({ number: 1 }), key: 'u::one', lastPlan },
+          { ...accountRow({ number: 2 }), key: 'u::two' }
+        ]
+      }
+    );
+    const meter = createUsageMeter(mount);
+
+    await openCard(mount, 'Codex');
+
+    const rows = document.querySelectorAll('.usage-meter__account');
+    expect(rows[0].textContent).toContain('마지막 확인');
+    expect(rows[0].textContent).toContain('sci_plus');
+    expect(rows[0].querySelector('time')?.dateTime).toBe(lastPlan.observedAt);
+    expect(rows[1].textContent).toContain('미확인');
+    expect(rows[1].textContent).not.toContain('sci_plus');
+    meter.destroy();
+  });
+
+  test('keeps the newer dated plan when an older login reappears for the same workspace', async () => {
+    vi.useFakeTimers();
+    const mount = mountMeter();
+    const row = {
+      ...accountRow({}),
+      key: 'u::one',
+      lastPlan: { value: 'sci_plus', observedAt: '2025-02-10T12:00:00Z' }
+    };
+    stubProviders(
+      { available: false, accounts: [] },
+      { available: false, accounts: [row] }
+    );
+    const meter = createUsageMeter(mount);
+    await vi.advanceTimersByTimeAsync(1);
+    await openCard(mount, 'Codex');
+
+    row.lastPlan = { value: 'pro', observedAt: '2025-01-01T12:00:00Z' };
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(
+      document.querySelector('.usage-meter__account')?.textContent
+    ).toContain('sci_plus');
+    expect(document.querySelector('time')?.dateTime).toBe(
+      '2025-02-10T12:00:00Z'
+    );
+    meter.destroy();
+  });
+
   test('draws one bar for a row that reports a single window', async () => {
     const mount = mountMeter();
     stubProviders({
@@ -1121,6 +1178,40 @@ describe('usage meter account card', () => {
     expect(document.querySelector('.usage-meter__note')?.textContent).toBe(
       '전환은 새로 시작하는 세션부터 적용됩니다.'
     );
+    meter.destroy();
+  });
+
+  test('closes the mobile sheet and returns focus to its provider toggle', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    const mount = mountMeter();
+    stubProviders({ available: false, accounts: [accountRow({})] });
+    const meter = createUsageMeter(mount);
+    await openCard(mount);
+    const close = document.querySelector('.usage-meter__sheet-close');
+
+    expect(document.activeElement).toBe(close);
+    /** @type {HTMLButtonElement} */ (close).click();
+
+    expect(document.getElementById('usage-meter-layer')).toBeNull();
+    expect(document.activeElement).toBe(toggleButton(mount));
+    meter.destroy();
+  });
+
+  test('keeps focus inside the card when the viewport narrows to the mobile sheet', async () => {
+    const media = { matches: false };
+    vi.stubGlobal('matchMedia', () => media);
+    const mount = mountMeter();
+    stubProviders({ available: false, accounts: [accountRow({})] });
+    const meter = createUsageMeter(mount);
+    await openCard(mount);
+    const field = document.createElement('input');
+    document.querySelector('.usage-meter__content')?.append(field);
+    field.focus();
+    media.matches = true;
+
+    window.dispatchEvent(new Event('resize'));
+
+    expect(document.activeElement).toBe(field);
     meter.destroy();
   });
 
