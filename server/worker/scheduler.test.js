@@ -1545,8 +1545,12 @@ function workerPin(attempt_id) {
   };
 }
 
-/** Each probe uses the test's own HOME and checkout. */
-function workerSupport() {
+/**
+ * Each probe uses the test's own HOME and checkout.
+ *
+ * @param {string} [provider]
+ */
+function workerSupport(provider) {
   const home = path.join(tmp_state, 'worker-home');
   const repo = path.join(tmp_state, 'beads-ui');
   const helper = path.join(
@@ -1564,10 +1568,14 @@ function workerSupport() {
   for (const file of [entry, host, helper]) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
   }
-  fs.writeFileSync(
-    helper,
-    'print(' + JSON.stringify(JSON.stringify(caps)) + ')'
-  );
+  if (provider) {
+    fs.symlinkSync(provider, helper);
+  } else {
+    fs.writeFileSync(
+      helper,
+      'print(' + JSON.stringify(JSON.stringify(caps)) + ')'
+    );
+  }
   fs.writeFileSync(
     host,
     '#!' +
@@ -6484,7 +6492,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
   }
 
   /**
-   * @param {{ bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any, gitRun?:import('./scheduler.js').SchedulerDeps['gitRun'], transcript_reader?: typeof readLastAssistantMessage }} [options]
+   * @param {{ homeDir?: string, bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any, gitRun?:import('./scheduler.js').SchedulerDeps['gitRun'], transcript_reader?: typeof readLastAssistantMessage }} [options]
    */
   function conversationEnv(options = {}) {
     let at = 1000;
@@ -6537,6 +6545,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
     const env = setup({
       config,
       slots: options.slots ?? 1,
+      homeDir: options.homeDir,
       sessionLog: options.sessionLog,
       gitRun: options.gitRun,
       now: () => at,
@@ -8920,6 +8929,96 @@ describe('same-session conversation return (UI-nuwy)', () => {
     expect(prior.status).toBe('parked');
     expect(result).toEqual({ ok: false, reason: 'not_failed' });
   });
+
+  const decision_script = path.join(
+    os.homedir(),
+    '.codex',
+    'skills',
+    'workflow',
+    'scripts',
+    'worker-decision.py'
+  );
+  test.skipIf(!fs.existsSync(decision_script))(
+    'decision_once consumes a reviewed answer once when no prerequisites remain',
+    async () => {
+      const { home, repo } = workerSupport(decision_script);
+      const target = 'a'.repeat(40);
+      const env = conversationEnv({
+        homeDir: home,
+        bead: { repo },
+        beads: { S2: { status: 'open', throwOnReadStatus: true } },
+        gitRun: async (args) => ({
+          code: args[0] === 'rev-parse' ? 0 : 1,
+          stdout: args.includes('--abbrev-ref') ? 'S1' : target,
+          stderr: ''
+        })
+      });
+      const prior = await stopForConversation(env);
+      const pin = workerPin(prior.attempt_id);
+      const event = {
+        ...pin,
+        stage: 'review',
+        condition: 'decision',
+        target,
+        cause: 'intent_conflict',
+        owner_verified: true,
+        observed: true,
+        authorized: true,
+        incompatible: true,
+        loss: 'coverage',
+        evidence: ['spec', 'revision']
+      };
+      const outcome = work_recovery_policy.workerDecision(pin, event, home);
+      expect(outcome.action).toBe('ask');
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch: {
+          claim_actor: 'owner',
+          worker_claim: 'released',
+          worker_decision: { ...pin, owner: 'owner', outcome }
+        }
+      });
+      const file = work_recovery_policy.workerDecisionEnv(
+        pin,
+        home
+      ).BDUI_WORKER_DECISION_FILE;
+      savePrivate(file, {
+        ...event,
+        answer: {
+          source: 'user',
+          reviewed: true,
+          question_id: outcome.question_id,
+          target,
+          answer_ref: 'user-message'
+        }
+      });
+      openConversation(env, prior);
+      say(env, '인계 · 승인된 범위에 맞춰 수정');
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.panes.rows = [];
+      env.config.S1.dependencies = [{ id: 'S2', dependency_type: 'blocks' }];
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      env.config.S2.throwOnReadStatus = false;
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      expect(
+        attemptOf(env, prior.attempt_id).worker_decision.outcome.action
+      ).toBe('ask');
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+
+      env.config.S1.dependencies = [];
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(
+        attemptOf(env, prior.attempt_id).worker_decision.outcome.action
+      ).toBe('resume');
+      expect(children(env, prior.attempt_id)).toHaveLength(1);
+      expect(env.runner.spawnOrder).toEqual(['S1', 'S1']);
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+        'session-original'
+      );
+    }
+  );
 
   test('resumes a park whose awaiting_user remains through the conversation return only', async () => {
     const validate = vi.fn(

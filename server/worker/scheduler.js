@@ -8167,7 +8167,7 @@ export function createScheduler(deps) {
       !['open', 'in_progress'].includes(issue.status) ||
       (issue.assignee !== claim_actor &&
         !(attempt.worker_claim === 'released' && !issue.assignee)) ||
-      (await unresolvedBlockersOf(workspace, issue, true))?.length !== 0
+      (await unresolvedBlockersOf(workspace, issue, true))?.length
     ) {
       return false;
     }
