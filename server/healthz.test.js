@@ -165,7 +165,11 @@ describe('GET /healthz', () => {
     const { body } = await getHealthz({ bd: true, db: true });
 
     expect(body.diagnostics.bd.activity).toMatchObject({
-      commands: { since_ms: expect.any(Number), commands: expect.any(Array) },
+      commands: {
+        since_ms: expect.any(Number),
+        commands: expect.any(Array),
+        callers: expect.any(Array)
+      },
       snapshots: {
         since_ms: expect.any(Number),
         causes: expect.any(Array),

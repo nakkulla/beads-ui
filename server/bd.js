@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   recordBdProtocolObservation,
   resolveBdWorkspaceIdentity
@@ -47,6 +48,47 @@ const COMMAND_STATS_OVERFLOW = '(other)';
 const command_stats_since = Date.now();
 /** @type {Map<string, { family: string, workspace: string, runs: number, failures: number, duration_ms: number }>} */
 const command_stats = new Map();
+const SHOW_CALLER_LIMIT = 128;
+const SHOW_CALLER_FRAMES = 3;
+const THIS_FILE = fileURLToPath(import.meta.url);
+const REPO_ROOT = path.dirname(path.dirname(THIS_FILE));
+/** @type {Map<string, { caller: string, runs: number, duration_ms: number }>} */
+const show_callers = new Map();
+
+/**
+ * Nearest call sites outside this module, innermost first, as
+ * repository-relative `file:line` joined by ` < `. Frames outside the
+ * repository and under node_modules are skipped.
+ *
+ * @returns {string}
+ */
+function showCaller() {
+  const limit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 24;
+  const stack = new Error().stack || '';
+  Error.stackTraceLimit = limit;
+  /** @type {string[]} */
+  const sites = [];
+  for (const line of stack.split('\n').slice(1)) {
+    const match = /\(?(?:file:\/\/)?(\/[^():]+):(\d+):\d+\)?$/.exec(line);
+    if (!match) {
+      continue;
+    }
+    const file = match[1];
+    if (
+      file === THIS_FILE ||
+      !file.startsWith(REPO_ROOT + path.sep) ||
+      file.includes(`${path.sep}node_modules${path.sep}`)
+    ) {
+      continue;
+    }
+    sites.push(`${path.relative(REPO_ROOT, file)}:${match[2]}`);
+    if (sites.length === SHOW_CALLER_FRAMES) {
+      break;
+    }
+  }
+  return sites.join(' < ') || '(unknown)';
+}
 
 /**
  * Whether a bd invocation can change workspace data.
@@ -69,9 +111,24 @@ function isMutatingBdCommand(args) {
  * @param {string} cwd
  * @param {number} started_at
  * @param {boolean} failed
+ * @param {string} caller
  */
-function recordBdCommand(args, cwd, started_at, failed) {
+function recordBdCommand(args, cwd, started_at, failed, caller) {
   const family = bdCommandFamily(args);
+  const duration_ms = Math.max(0, Date.now() - started_at);
+  if (caller) {
+    let name = caller;
+    if (!show_callers.has(name) && show_callers.size >= SHOW_CALLER_LIMIT) {
+      name = COMMAND_STATS_OVERFLOW;
+    }
+    let site = show_callers.get(name);
+    if (!site) {
+      site = { caller: name, runs: 0, duration_ms: 0 };
+      show_callers.set(name, site);
+    }
+    site.runs += 1;
+    site.duration_ms += duration_ms;
+  }
   let workspace = path.resolve(cwd);
   let key = JSON.stringify([family, workspace]);
   if (!command_stats.has(key) && command_stats.size >= COMMAND_STATS_LIMIT) {
@@ -85,19 +142,21 @@ function recordBdCommand(args, cwd, started_at, failed) {
   }
   row.runs += 1;
   row.failures += failed ? 1 : 0;
-  row.duration_ms += Math.max(0, Date.now() - started_at);
+  row.duration_ms += duration_ms;
 }
 
 /**
  * Cumulative bd process counts since this server process started. `failures`
  * is every non-zero exit, which includes a `kv get` of an absent key.
+ * `callers` counts `show` runs by the code path that asked for them.
  *
- * @returns {{ since_ms: number, commands: Array<{ family: string, workspace: string, runs: number, failures: number, duration_ms: number }> }}
+ * @returns {{ since_ms: number, commands: Array<{ family: string, workspace: string, runs: number, failures: number, duration_ms: number }>, callers: Array<{ caller: string, runs: number, duration_ms: number }> }}
  */
 export function bdCommandStats() {
   return {
     since_ms: command_stats_since,
-    commands: [...command_stats.values()].map((row) => ({ ...row }))
+    commands: [...command_stats.values()].map((row) => ({ ...row })),
+    callers: [...show_callers.values()].map((row) => ({ ...row }))
   };
 }
 
@@ -193,9 +252,11 @@ export function runBd(args, options = {}) {
   if (mutable) {
     mutation_epoch++;
   }
+  // Read here: once the lane queues the run, the stack no longer names the caller.
+  const caller = args[0] === 'show' ? showCaller() : '';
   return withBdRunLane(lane_key, async () => {
     try {
-      return await runBdUnlocked(args, options);
+      return await runBdUnlocked(args, options, caller);
     } finally {
       if (mutable) {
         mutation_epoch++;
@@ -209,9 +270,10 @@ export function runBd(args, options = {}) {
  *
  * @param {string[]} args
  * @param {{ cwd?: string, env?: Record<string, string | undefined>, timeout_ms?: number, sandbox?: boolean }} [options]
+ * @param {string} [caller]
  * @returns {Promise<{ code: number, stdout: string, stderr: string, timed_out?: boolean }>}
  */
-function runBdUnlocked(args, options = {}) {
+function runBdUnlocked(args, options = {}, caller = '') {
   const bin = getBdBin();
 
   // Set BEADS_DB only when the workspace has a local SQLite DB.
@@ -313,7 +375,8 @@ function runBdUnlocked(args, options = {}) {
         args,
         spawn_opts.cwd,
         started_at,
-        timed_out || exit_code !== 0
+        timed_out || exit_code !== 0,
+        caller
       );
       resolve({
         code: timed_out && exit_code === 0 ? 124 : exit_code,

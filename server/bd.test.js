@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../test/remove-temp-dir.js';
 import {
@@ -301,6 +302,69 @@ describe('bdCommandStats', () => {
     await runBd(['show', 'UI-secret-id', '--json'], { cwd });
 
     expect(JSON.stringify(bdCommandStats())).not.toContain('UI-secret-id');
+  });
+
+  /**
+   * @param {string} prefix
+   */
+  function callersFrom(prefix) {
+    return bdCommandStats().callers.filter((row) =>
+      row.caller.startsWith(prefix)
+    );
+  }
+
+  test('counts show runs from different call sites under different callers', async () => {
+    const cwd = make_temp_dir();
+    mockedSpawn.mockImplementation(() => makeFakeProc('{}', '', 0));
+    const before = callersFrom('server/bd.test.js:').length;
+
+    await runBd(['show', 'UI-1', '--json'], { cwd });
+    await runBd(['show', 'UI-2', '--json'], { cwd });
+
+    expect(callersFrom('server/bd.test.js:').length).toBe(before + 2);
+  });
+
+  test('leaves other command families out of the callers', async () => {
+    const cwd = make_temp_dir();
+    mockedSpawn.mockImplementation(() => makeFakeProc('[]', '', 0));
+    const before = bdCommandStats().callers.reduce(
+      (sum, row) => sum + row.runs,
+      0
+    );
+
+    await runBd(['list', '--json'], { cwd });
+
+    expect(
+      bdCommandStats().callers.reduce((sum, row) => sum + row.runs, 0)
+    ).toBe(before);
+  });
+
+  test('folds call sites past the limit into one overflow caller', async () => {
+    const cwd = make_temp_dir();
+    const sites_dir = fs.mkdtempSync(
+      path.join(import.meta.dirname, '.tmp-show-callers-')
+    );
+    const sites_file = path.join(sites_dir, 'sites.mjs');
+    const lines = Array.from({ length: 140 }, () => '  (run) => run(),');
+    fs.writeFileSync(
+      sites_file,
+      `export const sites = [\n${lines.join('\n')}\n];\n`
+    );
+    mockedSpawn.mockImplementation(() => makeFakeProc('{}', '', 0));
+
+    try {
+      const { sites } = await import(pathToFileURL(sites_file).href);
+      for (const site of sites) {
+        await site(() => runBd(['show', 'UI-1', '--json'], { cwd }));
+      }
+    } finally {
+      fs.rmSync(sites_dir, { recursive: true, force: true });
+    }
+
+    expect(bdCommandStats().callers.length).toBeLessThanOrEqual(129);
+    expect(
+      bdCommandStats().callers.find((row) => row.caller === '(other)')?.runs
+    ).toBeGreaterThan(0);
   });
 });
 
