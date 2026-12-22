@@ -29,7 +29,9 @@ import {
 import { conditionWaitSchedule, scriptIdentity } from './resolution-ladder.js';
 import { createFailureConversationLauncher } from './resolve-session.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
+import { digest } from './verification-queue.js';
 import { readPressure } from './verification-records.js';
+import { operationTurn } from './verification-turns.js';
 import * as recoveryPolicy from './work-recovery-policy.js';
 
 const TARGET = 'b'.repeat(40);
@@ -10327,6 +10329,82 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     });
 
     expect(found).toEqual({ operation_id: 'retry-1', timeout_ms: 4321 });
+  });
+
+  test('keeps the failed PR check when the host pauses its turn before script retry', async () => {
+    vi.stubEnv('HOME', root);
+    try {
+      const { coordinator, marker, start, store } = retryHarness();
+      const run = await coordinator.ensureVerify(verifyCandidate());
+      const id = String(run.operation_id);
+      marker.current = { exit_code: 1, signal: null };
+      await coordinator.reconcile(root);
+      marker.current = null;
+      const pending = store.snapshot(root).repo_operations[id];
+      const candidate = digest([BASE, HEAD]);
+      operationTurn(id, {
+        token: {
+          workspace: path.basename(root),
+          worktree: root,
+          branch: 'main',
+          base_sha: BASE,
+          head_sha: HEAD,
+          candidate,
+          stage: 'landing',
+          route: 'pr',
+          owner: 'owner',
+          request_id: 'original',
+          bead_id: 'UI-1',
+          fence: 1
+        },
+        checkout: root,
+        tree: TREE
+      });
+      const status = {
+        version: 1,
+        ticket: 3,
+        generation: 1,
+        attempts: 0,
+        attempt_limit: 1,
+        state: 'paused',
+        reason: 'check_failed',
+        candidate,
+        base_sha: BASE,
+        fence: 1,
+        child_live: false,
+        accepted_ms: 1
+      };
+      fs.mkdirSync(path.join(root, 'bin'));
+      fs.writeFileSync(
+        path.join(root, 'bin', 'verification-resources'),
+        '#!/bin/sh\ncat >/dev/null\nprintf "%s\\n" \'' +
+          JSON.stringify(status) +
+          "'\n",
+        { mode: 0o700 }
+      );
+
+      await coordinator.reconcile(root);
+
+      expect(pending.state).toBe('retry_pending');
+      expect(pending.retry?.first_failure?.code).toBe('script_failed');
+      expect(coordinator.verifyReceipt(id, HEAD)).toMatchObject({
+        state: 'failed',
+        reason: 'script_failed'
+      });
+      expect(store.snapshot(root).repo_operations[id]).toMatchObject({
+        failure: {
+          fingerprint: pending.retry?.first_failure?.fingerprint,
+          code: 'script_failed'
+        },
+        retry: {
+          outcome: 'not_applicable',
+          blocked_reason: 'landing_owner_changed'
+        }
+      });
+      expect(start).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   test('records one verify successor with the stored PR head for an authorized cleanup retry', async () => {

@@ -91,7 +91,11 @@ assert queue.VERSION==1 and pathlib.Path(queue.__file__).samefile(sys.argv[2])`,
         options
       );
       if (imported.status === 0) {
-        return { program: resolved, runtime };
+        return {
+          program: resolved,
+          runtime,
+          priority: probe.features.includes('priority-v1')
+        };
       }
     } catch {
       // An incomplete checkout can still have a working installed provider.
@@ -102,12 +106,17 @@ assert queue.VERSION==1 and pathlib.Path(queue.__file__).samefile(sys.argv[2])`,
   return { program: '', runtime: '' };
 }
 
-const { program: PROVIDER, runtime: PROVIDER_RUNTIME } = verifiedProvider([
+const {
+  program: PROVIDER,
+  runtime: PROVIDER_RUNTIME,
+  priority: PRIORITY
+} = verifiedProvider([
   CHECKOUT,
   path.join(os.homedir(), 'bin', 'verification-resources')
 ]);
 
-async function isolated() {
+/** @param {string} [workspace] */
+async function isolated(workspace = 'beads-ui') {
   const { createVerificationQueue } = await import('./verification-queue.js');
   const { createLandingTurns } = await import('./verification-turns.js');
   const home = fs.realpathSync(
@@ -129,7 +138,7 @@ async function isolated() {
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_ALLOW_PROTOCOL: 'file'
   };
-  const repo = path.join(home, 'beads-ui');
+  const repo = path.join(home, workspace);
   fs.mkdirSync(repo);
   /** @param {...string} args */
   function git(...args) {
@@ -211,6 +220,457 @@ async function isolated() {
   }
   return { env, home, repo, git, host, turns, tip, candidate, quick, check };
 }
+
+test.skipIf(!PRIORITY).each([
+  { limit: 1, unstarted: false },
+  { limit: 2, unstarted: false },
+  { limit: 1, unstarted: true }
+])(
+  'keeps the original managed check limit when the operation id changes ($limit, unstarted=$unstarted)',
+  async ({ limit, unstarted }) => {
+    const {
+      createLandingTurns,
+      operationTurn,
+      operationContext,
+      LandingIssue
+    } = await import('./verification-turns.js');
+    const { savePrivate, digest } = await import('./verification-queue.js');
+    const { env, home, repo, git, host, tip, candidate } = await isolated();
+    const deadline_ms = Date.now() + 60000;
+    const target = {
+      ...candidate(1),
+      refresh: async () => tip(),
+      authority_key: 'approved',
+      deadline_ms
+    };
+    const clock = { now: Date.now, sleep: async () => {} };
+    const first = await createLandingTurns(repo, host, clock).acquire(target);
+    const checkout = path.join(home, 'checkout');
+    git('worktree', 'add', '--detach', checkout, target.base_sha);
+    const tree = git('write-tree');
+    const binding = { token: first.token, checkout, tree };
+    const operation = {
+      repo_id: repo,
+      deploy_worktree: checkout,
+      target_sha: target.head_sha,
+      effective_base_sha: target.base_sha,
+      target_base: target.branch,
+      target_tree: tree,
+      subjects: [{ bead_id: target.bead_id, merged_sha: target.head_sha }]
+    };
+    const id = 'initial';
+    operationTurn(id, binding, host);
+    const file = await operationContext(id, operation, host);
+    const check = {
+      ...first.token,
+      owner_pid: process.pid,
+      route: 'check',
+      turn: first.token,
+      stage: 'repo-ops-typecheck',
+      attempt_limit: limit,
+      request_id: id + '/typecheck',
+      kind: 'typecheck',
+      scope: 'short',
+      attempt_id: 'original',
+      deadline_ms
+    };
+    const requestfile = path.join(home, 'input.json');
+    savePrivate(requestfile, {
+      ...check,
+      turn: { ...first.token, head: git('rev-parse', 'HEAD') }
+    });
+    const runner = path.resolve(
+      import.meta.dirname,
+      '../../scripts/run-verification.js'
+    );
+    const child = spawnSync(
+      process.execPath,
+      [runner, 'typecheck', process.execPath, '-e', 'console.log("started")'],
+      {
+        cwd: repo,
+        env: {
+          ...env,
+          ...(unstarted ? { GIT_ALLOW_PROTOCOL: 'none' } : {}),
+          VERIFICATION_QUEUE_FILE: requestfile
+        },
+        encoding: 'utf8',
+        timeout: 15000
+      }
+    );
+    expect(file).toBeTruthy();
+    const before = await host.call('status', check);
+    if (unstarted) {
+      expect(child.status).not.toBe(0);
+      expect(before).toMatchObject({
+        attempts: 0,
+        state: 'paused',
+        reason: 'candidate_unconfirmed'
+      });
+    } else {
+      expect(child.status, child.stderr).toBe(0);
+      expect(before).toMatchObject({
+        attempts: 1,
+        attempt_limit: limit,
+        state: 'finished',
+        exit: 0
+      });
+      git('commit', '-qm', 'competitor', '--allow-empty');
+      git('push', 'origin', 'HEAD:main');
+      git('-C', checkout, 'checkout', '--detach', tip());
+    }
+
+    await first.recover(
+      unstarted
+        ? new LandingIssue('landing_read_failed')
+        : new LandingIssue('landing_base_moved', tip())
+    );
+    const restored = await createLandingTurns(repo, host, clock).acquire({
+      ...target,
+      base_sha: tip()
+    });
+    operationTurn('next', { ...binding, token: restored.token }, host);
+    const next = operationContext(
+      'next',
+      { ...operation, effective_base_sha: tip() },
+      host
+    );
+
+    if (limit === 1 && !unstarted) {
+      await expect(next).rejects.toMatchObject({
+        code: 'landing_check_exhausted'
+      });
+    } else {
+      const reference = await next;
+      expect(reference).toBe(
+        path.join(host.directory, 'operation-' + digest(id))
+      );
+      const resumed = spawnSync(
+        process.execPath,
+        [runner, 'typecheck', process.execPath, '-e', 'console.log("started")'],
+        {
+          cwd: checkout,
+          env: {
+            ...env,
+            VERIFICATION_PR_CONTEXT: reference,
+            VERIFICATION_REQUEST_ID: id,
+            VERIFICATION_RUN_ID: 'replacement',
+            VERIFICATION_ATTEMPT_ID: 'original',
+            VERIFICATION_BEAD_ID: target.bead_id,
+            REPO_OPS_TARGET_SHA: target.head_sha,
+            REPO_OPS_TARGET_BASE: target.branch
+          },
+          encoding: 'utf8',
+          timeout: 15000
+        }
+      );
+      expect(resumed.status, resumed.stderr).toBe(0);
+      expect(resumed.stdout).toContain('started');
+    }
+    const after = await host.call('status', {
+      version: 1,
+      request_id: check.request_id,
+      owner: check.owner
+    });
+    expect(after).toMatchObject({
+      ticket: before.ticket,
+      deadline_ms,
+      attempts: limit,
+      attempt_limit: limit,
+      state: 'finished',
+      exit: 0
+    });
+    await restored.release();
+  },
+  30000
+);
+
+test.skipIf(!PRIORITY)(
+  'rejects cancelled and withdrawn turns but accepts a separately approved head',
+  async () => {
+    const { createLandingTurns, LandingIssue } =
+      await import('./verification-turns.js');
+    const { host, repo, git, candidate, tip } = await isolated();
+    const clock = { now: Date.now, sleep: async () => {} };
+    let active = true;
+    const target = {
+      ...candidate(3),
+      authority_key: 'approved',
+      refresh: async () => tip(),
+      active: () => active
+    };
+    const first = await createLandingTurns(repo, host, clock).acquire(target);
+    await first.recover(new LandingIssue('landing_read_failed'));
+    active = false;
+
+    await expect(
+      createLandingTurns(repo, host, clock).acquire(target)
+    ).rejects.toMatchObject({ code: 'landing_authority_changed' });
+    active = true;
+    git('commit', '-qm', 'new approved head', '--allow-empty');
+    const new_head = { ...target, head_sha: git('rev-parse', 'HEAD') };
+    await expect(
+      createLandingTurns(repo, host, clock).acquire(new_head)
+    ).rejects.toMatchObject({ code: 'landing_authority_changed' });
+    const next = await createLandingTurns(repo, host, clock).acquire({
+      ...new_head,
+      authority_key: 'new-approval',
+      manual_key: 'click-2'
+    });
+    expect(next.token.request_id).not.toBe(first.token.request_id);
+    await host.call('cancel', next.token);
+    await expect(next.begin()).rejects.toMatchObject({
+      code: 'landing_owner_changed'
+    });
+    expect(await host.call('status', next.token)).toMatchObject({
+      state: 'cancelled',
+      attempts: 0
+    });
+  },
+  30000
+);
+
+test.skipIf(!PRIORITY)(
+  'accepts a newly approved automatic head without reopening the previous grant',
+  async () => {
+    const { createLandingTurns } = await import('./verification-turns.js');
+    const { repo, git, host, candidate, tip } = await isolated();
+    const grant = {
+      ...candidate(5),
+      authority_key: 'auto-1',
+      refresh: async () => tip()
+    };
+    const first = await createLandingTurns(repo, host).acquire(grant);
+    await first.release();
+    const renewed = createLandingTurns(repo, host);
+    await expect(
+      renewed.acquire({ ...grant, authority_key: 'auto-2' })
+    ).rejects.toMatchObject({ code: 'landing_authority_changed' });
+    git('commit', '-qm', 'reviewed repair', '--allow-empty');
+    const updated = { ...grant, head_sha: git('rev-parse', 'HEAD') };
+    await expect(renewed.acquire(updated)).rejects.toMatchObject({
+      code: 'landing_authority_changed'
+    });
+    await expect(
+      renewed.acquire({
+        ...updated,
+        authority_key: 'auto-2',
+        approved_head_sha: grant.head_sha
+      })
+    ).rejects.toMatchObject({ code: 'landing_authority_changed' });
+
+    const next = await renewed.acquire({
+      ...updated,
+      authority_key: 'auto-2',
+      approved_head_sha: updated.head_sha
+    });
+
+    expect(next.token.request_id).not.toBe(first.token.request_id);
+    expect(await host.call('status', first.token)).toMatchObject({
+      state: 'paused',
+      attempts: 0
+    });
+    expect(await host.call('status', next.token)).toMatchObject({
+      state: 'held',
+      attempts: 0,
+      priority: 'pr'
+    });
+    await next.release();
+  },
+  30000
+);
+
+test.skipIf(!PRIORITY).each(['retarget', 'resume'])(
+  'reconciles a lost check %s acknowledgement using its original ticket',
+  async (lost) => {
+    const {
+      createLandingTurns,
+      operationTurn,
+      operationContext,
+      LandingIssue
+    } = await import('./verification-turns.js');
+    const { repo, host, candidate, tip, git } = await isolated('dotfiles');
+    const target = {
+      ...candidate(6),
+      authority_key: 'auto-1',
+      refresh: async () => tip()
+    };
+    const clock = { now: Date.now, sleep: async () => {} };
+    const first = await createLandingTurns(repo, host, clock).acquire(target);
+    const tree = git('write-tree');
+    const operation = {
+      repo_id: repo,
+      deploy_worktree: repo,
+      target_tree: tree,
+      target_sha: target.head_sha,
+      effective_base_sha: target.base_sha,
+      target_base: 'main',
+      attempt_id: 'attempt',
+      subjects: [{ bead_id: target.bead_id, merged_sha: target.head_sha }]
+    };
+    const id = 'verify-6';
+    operationTurn(id, { token: first.token, checkout: repo, tree }, host);
+    await operationContext(id, operation, host);
+    const descriptor = {
+      ...first.token,
+      request_id: id,
+      route: 'check',
+      stage: 'required',
+      turn: first.token,
+      attempt_id: 'attempt'
+    };
+    const original = await host.call('submit', descriptor);
+    await first.recover(new LandingIssue('landing_read_failed'));
+    expect(await host.call('status', descriptor)).toMatchObject({
+      state: 'paused',
+      reason: 'turn_lost'
+    });
+    const call = host.call;
+    /** @type {string[]} */
+    const changes = [];
+    host.call = async (action, data) => {
+      const row = await call(action, data);
+      if (data.request_id === id && ['resume', 'retarget'].includes(action)) {
+        changes.push(action);
+        if (action === lost) {
+          throw new Error('response lost');
+        }
+      }
+      return row;
+    };
+    const restored = await createLandingTurns(repo, host, clock).acquire(
+      target
+    );
+    operationTurn(
+      'next',
+      { token: restored.token, checkout: repo, tree },
+      host
+    );
+
+    await operationContext('next', operation, host);
+
+    expect(changes).toEqual(['retarget', 'resume']);
+    expect(await host.call('status', descriptor)).toMatchObject({
+      ticket: original.ticket,
+      state: 'waiting',
+      attempts: 0,
+      priority: 'pr'
+    });
+    await restored.release();
+  },
+  30000
+);
+
+test.skipIf(!PRIORITY).each(['dotfiles', 'beads-ui'])(
+  'binds the priority adapter to a live %s checkout and rejects a replaced fence',
+  async (workspace) => {
+    const { operationContext } = await import('./verification-turns.js');
+    const { digest, savePrivate } = await import('./verification-queue.js');
+    const { env, home, repo, git, host, turns, candidate } =
+      await isolated(workspace);
+    const target = candidate(1);
+    const held = await turns.acquire(target);
+    const checkout = path.join(home, 'verify');
+    git('worktree', 'add', '--detach', checkout, target.base_sha);
+    const operation_id = 'verify-1';
+    const binding = { token: held.token, checkout, tree: git('write-tree') };
+    const file = path.join(host.directory, 'operation-' + digest(operation_id));
+    savePrivate(file, binding);
+    const operation = {
+      repo_id: repo,
+      deploy_worktree: checkout,
+      target_sha: target.head_sha,
+      target_base: target.branch,
+      effective_base_sha: target.base_sha,
+      target_tree: binding.tree,
+      subjects: [{ bead_id: target.bead_id, merged_sha: target.head_sha }]
+    };
+
+    const live = await operationContext(operation_id, operation, host);
+
+    expect(live).toBe(file);
+    const legacy = { ...host, supports: async () => false };
+    expect(await operationContext(operation_id, operation, legacy)).toBe(
+      workspace === 'beads-ui' ? file : undefined
+    );
+    await expect(
+      operationContext(operation_id, operation, {
+        ...host,
+        supports: async () => {
+          throw new Error('lost probe');
+        }
+      })
+    ).rejects.toThrow();
+    if (workspace === 'beads-ui') {
+      const run = spawnSync(
+        process.execPath,
+        [
+          path.resolve(
+            import.meta.dirname,
+            '../../scripts/run-verification.js'
+          ),
+          'typecheck',
+          process.execPath,
+          '-e',
+          'console.log(process.cwd())'
+        ],
+        {
+          cwd: checkout,
+          env: {
+            ...env,
+            VERIFICATION_REQUEST_ID: operation_id,
+            VERIFICATION_RUN_ID: 'a1',
+            VERIFICATION_PR_CONTEXT: live,
+            VERIFICATION_ATTEMPT_ID: 'a1',
+            VERIFICATION_BEAD_ID: target.bead_id,
+            REPO_OPS_TARGET_SHA: target.head_sha,
+            REPO_OPS_TARGET_BASE: target.branch
+          },
+          encoding: 'utf8',
+          timeout: 15000
+        }
+      );
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stdout).toContain(checkout);
+      const status = await host.call('status', {
+        version: 1,
+        owner: held.token.owner,
+        request_id: operation_id + '/typecheck'
+      });
+      expect(status).toMatchObject({ attempts: 1, state: 'finished', exit: 0 });
+      // A status lookup recomputes eligibility after the owning process exits.
+      const runs = path.join(
+        home,
+        '.local',
+        'state',
+        'verification-resources',
+        'v1',
+        'runs'
+      );
+      const applied = fs
+        .readdirSync(runs)
+        .map((name) =>
+          JSON.parse(fs.readFileSync(path.join(runs, name), 'utf8'))
+        );
+      expect(applied).toContainEqual(
+        expect.objectContaining({
+          run_id: 'a1/typecheck',
+          priority: 'pr',
+          state: 'finished'
+        })
+      );
+    }
+    savePrivate(file, { ...binding, tree: 'f'.repeat(40) });
+    await expect(
+      operationContext(operation_id, operation, host)
+    ).rejects.toThrow();
+    savePrivate(file, binding);
+    await held.release();
+    await expect(
+      operationContext(operation_id, operation, host)
+    ).rejects.toThrow();
+  },
+  30000
+);
 
 test.skipIf(!fs.existsSync(PROVIDER))(
   'admits only a new head or manual authority after a confirmed PR rejection',

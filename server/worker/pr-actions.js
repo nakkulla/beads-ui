@@ -118,9 +118,13 @@ import {
   finishSharedSpec,
   sharedLandingEvidence
 } from './shared-finish.js';
+import { digest } from './verification-queue.js';
+import { LandingIssue } from './verification-turns.js';
 import { branchForBead } from './worktree.js';
 
 const log = debug('worker:pr-actions');
+/** @type {Set<string>} */
+const active_landings = new Set();
 
 /**
  * How long to wait before re-reading a `mergeable: UNKNOWN` at click time.
@@ -1686,13 +1690,9 @@ export function createPrActions(deps) {
     );
     if (
       turn &&
-      (!(await turn.current()) ||
-        (turn.token &&
-          (turn.token.head_sha !== pr.head_sha ||
-            turn.token.base_sha !== base_sha ||
-            turn.token.branch !== target.base)))
+      (preliminary.enabled || preliminary.reason === 'mergeability_unknown')
     ) {
-      return { error: VERIFY_CANDIDATE_MOVED, pr };
+      await turn.validate?.(pr, base_sha, target.base);
     }
     const verify_deferred = !!(
       preliminary.enabled &&
@@ -1751,6 +1751,7 @@ export function createPrActions(deps) {
       return { error: GITHUB_UNREACHABLE, failure_class: verify_wait, pr };
     }
     if (!ensured.ok || typeof ensured.operation_id !== 'string') {
+      await turn?.checked?.(ensured);
       return {
         ...common,
         verdict: evaluateMergeGate(deps.observations.get(workspace, bead_id), {
@@ -1774,6 +1775,7 @@ export function createPrActions(deps) {
         timeout_ms: ensured.timeout_ms
       }
     );
+    await turn?.checked?.(ensured, receipt);
     if (receipt?.state === 'succeeded' || receipt?.state === 'failed') {
       deps.observations.recordVerify(workspace, bead_id, receipt, verify_order);
     }
@@ -1968,14 +1970,9 @@ export function createPrActions(deps) {
       }
       if (
         turn &&
-        (!(await turn.current()) ||
-          (turn.token &&
-            (turn.token.head_sha !== pr.head_sha ||
-              turn.token.base_sha !== pinned.base_oid ||
-              turn.token.branch !== pinned.base ||
-              pr.base_ref !== pinned.base)))
+        (preliminary.enabled || preliminary.reason === 'mergeability_unknown')
       ) {
-        return { error: VERIFY_CANDIDATE_MOVED, pr };
+        await turn.validate?.(pr, pinned.base_oid, pinned.base);
       }
       const verify_deferred = !!(
         preliminary.enabled &&
@@ -2053,6 +2050,7 @@ export function createPrActions(deps) {
         return cancelled(ensured.code ?? 'verify_not_run');
       }
       if (!ensured.ok || typeof ensured.operation_id !== 'string') {
+        await turn?.checked?.(ensured);
         return {
           pr,
           verdict: evaluateMergeGate(
@@ -2090,6 +2088,7 @@ export function createPrActions(deps) {
           timeout_ms: ensured.timeout_ms
         }
       );
+      await turn?.checked?.(ensured, receipt);
       if (basis) {
         const op =
           deps.store.snapshot(workspace).repo_operations[ensured.operation_id];
@@ -5020,6 +5019,10 @@ export function createPrActions(deps) {
     in_flight.add(bead_id);
     /** @type {import('./verification-turns.js').LandingTurn|null} */
     let turn = null;
+    /** @type {string|null} */
+    let landing_key = null;
+    /** @type {Pick<MergeClickResult,'head_sha'|'head_ref'|'base_ref'>} */
+    let landing_refs = {};
     try {
       const q = deps.store.snapshot(workspace);
       const authority = q.merge_queue?.find(
@@ -5238,11 +5241,37 @@ export function createPrActions(deps) {
       // cleanup, which is exactly what the guard promises — returning the
       // promise unawaited would run this `finally` before the merge even
       // issued.
+      const finish = () =>
+        doMerge(bead_id, pinned.number, first.pr.head_sha, 'merged', refs, {
+          base_sha: first.base_sha,
+          turn,
+          repo_operations: first.repo_operations === true,
+          verify_operation_id: first.verify_operation_id || null,
+          target: first.target || null,
+          reverify_authority_id: reverify?.id
+        });
       if (first.verify_deferred) {
+        landing_refs = {
+          head_sha: first.pr.head_sha,
+          head_ref: first.pr.head_ref,
+          base_ref: first.pr.base_ref
+        };
         if (!turns || !(await turns.enabled(first.pr.url))) {
           return refuse('landing_turn_unconfirmed');
         }
         const queued = q.merge_queue?.[0];
+        /** @param {MergeAuthority|undefined} grant */
+        const scope = (grant) =>
+          digest([
+            grant?.id,
+            grant?.source,
+            grant?.target_base,
+            grant?.requested_head_sha,
+            grant?.via,
+            grant?.direct,
+            grant?.reverify
+          ]);
+        const authority_key = scope(queued?.authority);
         const active = () => {
           const latest = deps.store.snapshot(workspace);
           const head = latest.merge_queue?.[0];
@@ -5251,14 +5280,73 @@ export function createPrActions(deps) {
             !latest.merge_shelved?.[bead_id] &&
             (!queued ||
               (head?.bead_id === queued.bead_id &&
-                head?.authority?.id === queued.authority?.id &&
+                scope(head?.authority) === authority_key &&
                 !head?.hold &&
                 (queued.authority?.source === 'manual' ||
-                  !q.auto_merge ||
+                  (!queued.authority && !q.auto_merge) ||
                   latest.auto_merge === true)))
           );
         };
         const bound = first.target;
+        /** @param {import('./verification-turns.js').LandingTurn|null} current */
+        const gate = async (current) => {
+          const result = target
+            ? await foreignGateNow(bead_id, pinned.number, target, current)
+            : await gateNow(bead_id, pinned.number, undefined, retry, current);
+          if (
+            'error' in result &&
+            result.failure_class &&
+            isTransientGithubFailure(result.failure_class)
+          ) {
+            throw new LandingIssue('landing_read_failed');
+          }
+          return result;
+        };
+        /** @param {boolean} [recovering] */
+        const refresh = async (recovering = false) => {
+          const renewed = await gate(null);
+          if ('error' in renewed) {
+            throw new LandingIssue(gateFailure(renewed).reason);
+          }
+          const same_candidate =
+            renewed.pr.state === 'OPEN' &&
+            renewed.pr.url === input.pr_url &&
+            renewed.pr.number === pinned.number &&
+            renewed.pr.head_sha === input.head_sha &&
+            renewed.pr.base_ref === input.branch &&
+            renewed.target_base === input.branch &&
+            (renewed.target?.path || repo) === input.repo &&
+            (renewed.target?.remote || 'origin') === input.origin &&
+            active();
+          if (same_candidate && isConflicting(renewed.pr)) {
+            throw new LandingIssue(VERIFY_CANDIDATE_MOVED);
+          }
+          if (
+            same_candidate &&
+            renewed.verdict.reason === 'mergeability_unknown'
+          ) {
+            if (
+              !recovering &&
+              turn?.token &&
+              turn.token.base_sha !== renewed.base_sha
+            ) {
+              throw new LandingIssue('landing_base_moved', renewed.base_sha);
+            }
+            throw new LandingIssue('landing_read_failed');
+          }
+          if (
+            !renewed.verdict.enabled ||
+            !renewed.verify_deferred ||
+            renewed.authority_unreadable ||
+            (recovering && renewed.receipt_state?.state === 'waived') ||
+            !same_candidate
+          ) {
+            throw new LandingIssue(
+              renewed.verdict.reason || 'landing_authority_changed'
+            );
+          }
+          return renewed.base_sha;
+        };
         const input = {
           repo: bound?.path || repo,
           manual_key: manualLandingKey(
@@ -5272,66 +5360,95 @@ export function createPrActions(deps) {
           base_sha: first.base_sha,
           branch: first.target_base,
           pr_url: first.pr.url,
+          authority_key,
+          approved_head_sha:
+            queued?.authority &&
+            queued.authority.target_base === first.target_base
+              ? queued.authority.requested_head_sha
+              : null,
+          refresh,
           active
         };
-        turn = await turns.acquire(input);
-        // The previous writer may have changed the base while we waited.
-        const base = bound
-          ? await fetchForeignBaseTip(bound, deps.gitRun)
-          : await deps.resolveBase?.({ force: true });
-        if (!base?.ok) {
-          return refuse('base_sha_unobserved');
-        }
-        const latest = 'sha' in base ? base.sha : base.base_oid;
-        if (!latest) {
-          return refuse('base_sha_unobserved');
-        }
-        if (input.base_sha !== latest) {
-          await turn.release();
-          turn = await turns.acquire({ ...input, base_sha: latest });
-        }
-        first = target
-          ? await foreignGateNow(bead_id, pinned.number, target, turn)
-          : await gateNow(bead_id, pinned.number, undefined, retry, turn);
-        if ('error' in first) {
-          return { ok: false, action: 'refused', ...gateFailure(first) };
-        }
         if (
-          !active() ||
-          first.pr.state !== 'OPEN' ||
-          first.pr.url !== input.pr_url ||
-          first.pr.head_sha !== input.head_sha ||
+          first.pr.number !== pinned.number ||
+          !input.pr_url ||
+          input.pr_url !== refs.pr_url ||
           first.pr.base_ref !== input.branch ||
-          isConflicting(first.pr)
+          !active()
         ) {
-          return refuse(VERIFY_CANDIDATE_MOVED);
+          return refuse('landing_authority_changed');
         }
-        if (!first.verdict.enabled) {
-          return {
-            ok: false,
-            action: first.verify_attempted ? 'verify_blocked' : 'refused',
-            reason: first.verdict.reason || 'gate_blocked',
-            head_sha: first.pr.head_sha
-          };
+        const key = digest([workspace, input.pr_url]);
+        if (active_landings.has(key)) {
+          return refuse('action_in_flight');
+        }
+        landing_key = key;
+        active_landings.add(key);
+        for (;;) {
+          turn = await turns.acquire(input);
+          try {
+            first = await gate(turn);
+            if ('error' in first) {
+              return {
+                ok: false,
+                action: 'refused',
+                ...landing_refs,
+                ...gateFailure(first)
+              };
+            }
+            if (!active()) {
+              return refuse('landing_authority_changed');
+            }
+            if (
+              first.pr.state !== 'OPEN' ||
+              first.pr.url !== input.pr_url ||
+              first.pr.number !== pinned.number ||
+              first.pr.head_sha !== input.head_sha ||
+              first.pr.base_ref !== input.branch ||
+              isConflicting(first.pr)
+            ) {
+              return { ...refuse(VERIFY_CANDIDATE_MOVED), ...landing_refs };
+            }
+            if (!first.verdict.enabled) {
+              if (first.verdict.reason === 'mergeability_unknown') {
+                throw new LandingIssue('landing_read_failed');
+              }
+              return {
+                ok: false,
+                action: first.verify_attempted ? 'verify_blocked' : 'refused',
+                reason: first.verdict.reason || 'gate_blocked',
+                ...landing_refs
+              };
+            }
+            return await finish();
+          } catch (error) {
+            if (!(error instanceof LandingIssue)) {
+              throw error;
+            }
+            await turn.recover(error);
+            turn = null;
+          }
         }
       }
-      return await doMerge(
-        bead_id,
-        pinned.number,
-        first.pr.head_sha,
-        'merged',
-        refs,
-        {
-          base_sha: first.base_sha,
-          turn,
-          repo_operations: first.repo_operations === true,
-          verify_operation_id: first.verify_operation_id || null,
-          target: first.target || null,
-          reverify_authority_id: reverify?.id
-        }
-      );
+      return await finish();
+    } catch (error) {
+      if (!(error instanceof LandingIssue)) {
+        throw error;
+      }
+      if (error.code === 'landing_write_unconfirmed') {
+        return {
+          ok: false,
+          action: 'merge_unconfirmed',
+          reason: 'merge_pending',
+          ...landing_refs
+        };
+      }
+      return { ...refuse(error.code), ...landing_refs };
     } finally {
       await turn?.release().catch(() => log('PR landing release unconfirmed'));
+      if (landing_key) {
+        active_landings.delete(landing_key);
+      }
       in_flight.delete(bead_id);
       clearStep(bead_id);
     }
@@ -5353,7 +5470,7 @@ export function createPrActions(deps) {
    * @param {number} number
    * @param {string} head_sha - The head the gate verified.
    * @param {string|null} base_ref - The PR base branch the gate verified.
-   * @param {{ base_sha?: string, direct?:MergeAuthority, target?: import('./foreign-target.js').BoundForeignTarget|null }} verification
+   * @param {{ base_sha?: string, direct?:MergeAuthority, target?: import('./foreign-target.js').BoundForeignTarget|null, turn?:import('./verification-turns.js').LandingTurn|null,pr_url?:string|null }} verification
    * @returns {Promise<MergeClickResult|null>}
    */
   async function recheckCandidate(number, head_sha, base_ref, verification) {
@@ -5400,6 +5517,9 @@ export function createPrActions(deps) {
       };
     }
     if (failures.length > 0) {
+      if (verification.turn) {
+        throw new LandingIssue('landing_read_failed');
+      }
       return {
         ok: false,
         action: 'refused',
@@ -5410,6 +5530,28 @@ export function createPrActions(deps) {
       };
     }
     const pr = fresh_pr.data;
+    if (verification.turn) {
+      if (
+        pr.url !== verification.pr_url ||
+        pr.number !== number ||
+        pr.head_sha !== head_sha ||
+        pr.base_ref !== base_ref ||
+        pr.state !== 'OPEN' ||
+        isConflicting(pr) ||
+        (fresh_base.base && fresh_base.base !== base_ref)
+      ) {
+        return { ...refuse(VERIFY_CANDIDATE_MOVED), head_sha };
+      }
+      if (fresh_base.base_oid !== verification.base_sha) {
+        throw new LandingIssue('landing_base_moved', fresh_base.base_oid);
+      }
+      if (pr.mergeable === 'UNKNOWN' || pr.merge_state_status === 'UNKNOWN') {
+        throw new LandingIssue('landing_read_failed');
+      }
+      if (pr.mergeable !== 'MERGEABLE' || pr.merge_state_status !== 'CLEAN') {
+        return { ...refuse(VERIFY_CANDIDATE_MOVED), head_sha };
+      }
+    }
     if (
       pr.state !== 'OPEN' ||
       pr.head_sha !== head_sha ||
@@ -5473,14 +5615,20 @@ export function createPrActions(deps) {
     let merged;
     if (verification.repo_operations) {
       const stale = await duringStage(bead_id, 'candidate_recheck', () =>
-        recheckCandidate(number, head_sha, refs.base_ref ?? null, verification)
+        recheckCandidate(number, head_sha, refs.base_ref ?? null, {
+          ...verification,
+          pr_url: refs.pr_url
+        })
       );
       if (stale) {
         return stale;
       }
     }
     // Candidate verification may outlive the approved source even when the PR head is unchanged.
-    if (!verification.direct && shared_subjects.has(bead_id)) {
+    if (
+      !verification.direct &&
+      (verification.turn || shared_subjects.has(bead_id))
+    ) {
       const probe = target
         ? createAncestryProbe({
             gitRun: deps.gitRun,
@@ -5556,7 +5704,10 @@ export function createPrActions(deps) {
     if (turn) {
       try {
         await turn.begin();
-      } catch {
+      } catch (error) {
+        if (!verification.direct && error instanceof LandingIssue) {
+          throw error;
+        }
         return refuse('landing_turn_unconfirmed');
       }
       // No remote effect has been issued. Settle this exact fence if the
@@ -5601,6 +5752,7 @@ export function createPrActions(deps) {
       return refuse('direct_merge_pending');
     }
     markStep(bead_id, 'merge_request');
+    turn?.sending?.();
     try {
       // Pinned to the head the gate approved — GitHub refuses the merge if the
       // branch moved since the last read.

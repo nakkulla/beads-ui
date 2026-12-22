@@ -26,7 +26,10 @@ import {
   privateSequence,
   savePrivate
 } from './verification-queue.js';
-import { currentOperationTurn } from './verification-turns.js';
+import {
+  currentOperationTurn,
+  transitionPrCheck
+} from './verification-turns.js';
 
 /** @param {()=>void} stop */
 export function watchModules(stop) {
@@ -410,11 +413,28 @@ export async function executeLeased(file, command, workers) {
  * @param {any} status
  */
 async function reconcileExit(host, request, status) {
-  if (
-    status.state === 'unknown' &&
-    status.reason === 'child_live' &&
-    status.child_live === false
-  ) {
+  // The host can record the leader's exit while the last member of its
+  // group is still exiting. Observe only that attempt, without a new lease.
+  const pending = () =>
+    status.state === 'unknown' && status.reason === 'child_live';
+  const until = Math.min(Date.now() + 2000, status.deadline_ms ?? Infinity);
+  for (const wait of [100, 200, 400, 800]) {
+    if (!pending() || status.child_live !== true || Date.now() + wait > until) {
+      break;
+    }
+    await delay(wait);
+    const next = await host.call('status', request);
+    if (
+      next.ticket !== status.ticket ||
+      next.generation !== status.generation ||
+      next.attempts !== status.attempts ||
+      next.started_ms !== status.started_ms
+    ) {
+      return status;
+    }
+    status = next;
+  }
+  if (pending() && status.child_live === false) {
     // A sibling can settle the same exit between status and reconcile.
     return host
       .call('reconcile', request)
@@ -432,6 +452,7 @@ async function reconcileExit(host, request, status) {
 async function confirm(host, receipt, status, replay) {
   const { request, output } = receipt;
   const admission = privateRecord(output + '.accepted');
+  const late_exit = status.state === 'unknown';
   status = await reconcileExit(host, request, status);
   if (status.state === 'expired') {
     return 124;
@@ -450,6 +471,14 @@ async function confirm(host, receipt, status, replay) {
     status.started_ms < status.accepted_ms ||
     !Number.isSafeInteger(status.finished_ms) ||
     status.finished_ms < status.started_ms
+  ) {
+    return 125;
+  }
+  if (
+    late_exit &&
+    status.exit === 0 &&
+    receipt.check_inputs &&
+    commandInputs(receipt.command, host.path).key !== receipt.environment
   ) {
     return 125;
   }
@@ -863,9 +892,18 @@ export async function managedCommand({
     const { token, checkout } = operation;
     if (
       fs.realpathSync(checkout) !== process.cwd() ||
+      !process.env.VERIFICATION_REQUEST_ID ||
+      token.workspace !== 'beads-ui' ||
+      token.route !== 'pr' ||
+      process.env.VERIFICATION_PR_CONTEXT !==
+        path.join(
+          host.directory,
+          'operation-' +
+            digest(process.env.VERIFICATION_REQUEST_ID.replace(/\/retry$/, ''))
+        ) ||
       process.env.REPO_OPS_TARGET_SHA !== token.head_sha ||
       process.env.REPO_OPS_TARGET_BASE !== token.branch ||
-      !process.env.VERIFICATION_REQUEST_ID
+      (operation.priority_required && !(await host.supports('priority')))
     ) {
       throw new Error('PR verification context mismatch');
     }
@@ -1052,8 +1090,28 @@ export async function managedCommand({
   let name = root;
   if (saved) {
     let prior = await host.call('status', original);
+    const rebind =
+      operation &&
+      prior.state === 'paused' &&
+      ['turn_lost', 'candidate_unconfirmed', 'owner_gone'].includes(
+        prior.reason
+      );
+    if (operation) {
+      if (
+        operation.reference?.tickets?.[kind] &&
+        operation.reference.tickets[kind] !== prior.ticket
+      ) {
+        return 125;
+      }
+      request.attempt_limit = prior.attempt_limit;
+      request.previous_candidate = prior.candidate;
+      if (prior.deadline_ms) {
+        request.deadline_ms = Math.min(deadline, prior.deadline_ms);
+      }
+    }
     if (
       prior.candidate !== request.candidate ||
+      rebind ||
       (request.turn && prior.state === 'paused' && prior.reason === 'turn_lost')
     ) {
       const budget =
@@ -1069,14 +1127,18 @@ export async function managedCommand({
       ) {
         return 125;
       }
-      prior = await host.call('retarget', request);
+      prior = operation
+        ? await transitionPrCheck(host, 'retarget', request, prior)
+        : await host.call('retarget', request);
     }
     if (
       prior.state === 'paused' &&
       ['owner_gone', 'approval'].includes(prior.reason) &&
       !prior.child_live
     ) {
-      prior = await host.call('resume', request);
+      prior = operation
+        ? await transitionPrCheck(host, 'resume', request, prior)
+        : await host.call('resume', request);
     }
     if (prior.generation !== 1) {
       name = root + '-' + prior.generation;

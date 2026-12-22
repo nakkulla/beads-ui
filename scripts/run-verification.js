@@ -120,7 +120,7 @@ async function launch() {
     console.log(
       JSON.stringify({
         queue_version: 1,
-        features: ['run', 'result', 'turn', 'pre-handoff']
+        features: ['run', 'result', 'turn', 'pre-handoff', 'priority-v1']
       })
     );
     return;

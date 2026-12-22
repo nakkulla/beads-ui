@@ -83,7 +83,12 @@ import {
   readPressure,
   supportsPressure
 } from './verification-records.js';
-import { currentOperationTurn, operationTurn } from './verification-turns.js';
+import {
+  LandingIssue,
+  checkNotStarted,
+  operationContext,
+  operationTurn
+} from './verification-turns.js';
 import { conditionWaitRelease } from './wait-judgment.js';
 import {
   workRecoveryClassification,
@@ -1700,6 +1705,16 @@ export function createRepoOperationCoordinator(deps) {
   ) {
     const current =
       deps.store.snapshot(workspace).repo_operations[operation_id] || operation;
+    const unstarted =
+      current.verify_turn_required &&
+      current.state === 'running' &&
+      !current.cancel_request &&
+      !current.retry &&
+      !failure.interrupted &&
+      (await checkNotStarted(operation_id).catch(() => false));
+    if (unstarted) {
+      failure = { ...failure, code: 'landing_read_failed' };
+    }
     const evidence = current.log_path
       ? logEvidence(current.log_path, failure.started_at, failure.code)
       : { digest: null, summary: null, confirmed: false };
@@ -1741,6 +1756,7 @@ export function createRepoOperationCoordinator(deps) {
     });
     if (
       !observe_only &&
+      !unstarted &&
       !condition_wait &&
       !current.cancel_request &&
       current.state === 'running' &&
@@ -1807,7 +1823,12 @@ export function createRepoOperationCoordinator(deps) {
     recordOperationFailure(current, operation_id, failure, failure_record);
     await sweepDescendantCoverage(workspace, operation_id);
     transition.reclaim(workspace, operation_id);
-    if (!observe_only) {
+    if (
+      !observe_only &&
+      !unstarted &&
+      failure.code !== 'landing_read_failed' &&
+      failure.code !== 'landing_base_moved'
+    ) {
       await recoverAfterLadder(workspace, operation_id);
     }
     return 'failed';
@@ -3204,13 +3225,11 @@ export function createRepoOperationCoordinator(deps) {
     let operation_id = manual_id ?? verifyOperationId(verify_identity);
     // A verify identity is pinned by base, tree and script, so a failed record
     // would be adopted forever. Its current state is the end of the retry
-    // chain, and only a person's authority records a successor for a failed
-    // tip: the post-merge cleanup's retry (UI-btsr §3.2), or a pre-merge
-    // `[머지]` authority granted after that tip failed (UI-6i6ws). Every other
-    // read adopts the tip. A foreign target keeps adopting exactly as before.
+    // chain. Real failures require the original retry authority. A rejected
+    // admission may resume only after a new fence on the same request.
     /** @type {string|null} */
     let retry_of = null;
-    if (!foreign && !manual_id) {
+    if ((!foreign || candidate.turn) && !manual_id) {
       const operations =
         deps.store.snapshot(deps.workspace).repo_operations || {};
       const original = operations[operation_id];
@@ -3221,18 +3240,24 @@ export function createRepoOperationCoordinator(deps) {
           (tip.state === 'failed' ||
             (tip.state === 'cancelled' &&
               candidate.automatic_retry !== true)) &&
-          ((candidate.retry_chain === true &&
-            (candidate.retry_authorized === true ||
-              (candidate.direct_merge === true &&
-                !!candidate.final_sha &&
-                tip.verify_stage === 'pre_merge' &&
-                tip.verify_head_shas.includes(candidate.head_sha) &&
-                tip.subjects.some(
-                  (subject) =>
-                    subject.bead_id === candidate.bead_id &&
-                    subject.merged_sha === candidate.head_sha
-                )))) ||
-            failedBeforeRequest(tip, candidate.retry_requested_at))
+          ((tip.state === 'failed' &&
+            tip.failure?.code === 'landing_read_failed' &&
+            tip.verify_turn_required &&
+            !tip.cancel_request &&
+            candidate.turn?.canResume(tip_id)) ||
+            (!foreign &&
+              ((candidate.retry_chain === true &&
+                (candidate.retry_authorized === true ||
+                  (candidate.direct_merge === true &&
+                    !!candidate.final_sha &&
+                    tip.verify_stage === 'pre_merge' &&
+                    tip.verify_head_shas.includes(candidate.head_sha) &&
+                    tip.subjects.some(
+                      (subject) =>
+                        subject.bead_id === candidate.bead_id &&
+                        subject.merged_sha === candidate.head_sha
+                    )))) ||
+                failedBeforeRequest(tip, candidate.retry_requested_at))))
         ) {
           retry_of = tip_id;
           operation_id = verifyOperationId({
@@ -3316,10 +3341,23 @@ export function createRepoOperationCoordinator(deps) {
       operationBlocked(deps.store.snapshot(deps.workspace), null, op_repo);
     const pre_merge =
       candidate.final_sha === undefined || candidate.base_only === true;
-    if (candidate.turn && !existing_before) {
+    const unstarted =
+      existing_before?.verify_turn_required &&
+      existing_before.state === 'queued' &&
+      existing_before.verify_wait_attempt_id === existing_before.attempt_id;
+    if (candidate.turn && (!existing_before || unstarted)) {
       const { token } = candidate.turn;
+      const previous = unstarted ? operationTurn(operation_id).record : null;
       if (
         !token ||
+        (unstarted &&
+          (!previous ||
+            previous.token.owner !== token.owner ||
+            previous.token.request_id !== token.request_id ||
+            previous.token.candidate !== token.candidate ||
+            previous.token.fence > token.fence ||
+            previous.tree !== materialized.tree_sha ||
+            previous.checkout !== existing_before?.deploy_worktree)) ||
         token.base_sha !== candidate.base_sha ||
         token.head_sha !== candidate.head_sha ||
         token.branch !== candidate.target_base ||
@@ -3334,8 +3372,9 @@ export function createRepoOperationCoordinator(deps) {
       }
       operationTurn(operation_id, {
         token,
+        ...(candidate.turn.priority ? { priority_required: true } : {}),
         tree: materialized.tree_sha,
-        checkout: materialized.path
+        checkout: previous?.checkout ?? materialized.path
       });
     }
     const prerecord = deps.store.ensureRepoOperation(deps.workspace, {
@@ -3357,6 +3396,7 @@ export function createRepoOperationCoordinator(deps) {
       target_sha: candidate.final_sha || candidate.head_sha,
       timeout_ms: declaration.timeout_ms,
       verify_stage: pre_merge ? 'pre_merge' : 'post_merge',
+      ...(candidate.turn ? { verify_turn_required: true } : {}),
       timeout_mode: declaration.timeout_mode,
       // Keep the initial launch claimable if the PR is shelved while the
       // script is being prepared, even when the repository was idle.
@@ -3637,23 +3677,26 @@ export function createRepoOperationCoordinator(deps) {
   async function spawnRecorded(workspace, operation_id, operation, input) {
     let verification_turn;
     if (operation.kind === 'verify' && operation.verify_stage === 'pre_merge') {
-      const { record, file } = operationTurn(operation_id);
-      if (record) {
-        if (
-          !(await currentOperationTurn(
-            record,
-            input.cwd,
-            input.target_sha
-          ).catch(() => false))
-        ) {
-          await settleFailure(workspace, operation, operation_id, {
-            code: 'verify_candidate_mismatch'
+      try {
+        verification_turn = await operationContext(operation_id, {
+          ...operation,
+          deploy_worktree: input.cwd,
+          target_sha: input.target_sha
+        });
+      } catch (error) {
+        const code =
+          error instanceof LandingIssue
+            ? error.code
+            : 'landing_turn_unconfirmed';
+        if (input.retry) {
+          await settleConsumedRetry(workspace, {
+            operation_id,
+            blocked_reason: code
           });
-          return { ok: false, code: 'verify_candidate_mismatch', operation_id };
+        } else {
+          await settleFailure(workspace, operation, operation_id, { code });
         }
-        if (path.basename(operation.repo_id) === 'beads-ui') {
-          verification_turn = file;
-        }
+        return { ok: false, code, operation_id };
       }
     }
     if (

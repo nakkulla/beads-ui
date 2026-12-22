@@ -10,17 +10,19 @@ import os from 'node:os';
 import path from 'node:path';
 
 const ACTIONS = ['submit', 'status', 'cancel', 'result'];
+const TURN_FEATURES = [
+  'turn',
+  'claim',
+  'yield',
+  'resume',
+  'retarget',
+  'begin-write',
+  'observe'
+];
 const FEATURES = {
+  priority: ['priority-v1', 'run', ...TURN_FEATURES],
   run: ['run', 'reconcile', 'resume', 'yield', 'retarget'],
-  turn: [
-    'turn',
-    'claim',
-    'yield',
-    'resume',
-    'retarget',
-    'begin-write',
-    'observe'
-  ]
+  turn: TURN_FEATURES
 };
 
 /** @param {unknown} value */
@@ -195,7 +197,7 @@ export function createVerificationQueue(home = os.homedir()) {
       child.stdin?.end(data ? JSON.stringify(data) : '');
     });
   }
-  /** @param {'run'|'turn'} feature */
+  /** @param {'run'|'turn'|'priority'} feature */
   async function supports(feature) {
     const reply = await exchange(['capabilities']);
     if (reply === null) {
