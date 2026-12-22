@@ -27,6 +27,9 @@ import {
 import { getConnWorkspace, setConnWorkspace } from './ws/context.js';
 import { createKeyedFrameNormalizer } from './ws/keyed-frames-fixture.js';
 import {
+  __refreshWorkerAccountCatalogForTest,
+  __setWorkerAccountCatalogForTest,
+  __setWorkspaceAccountsReaderForTest,
   decorateQueue,
   workerQueueSubscriberCount
 } from './ws/worker-handlers.js';
@@ -151,12 +154,19 @@ function queueSnapshotPayloads(sock) {
     .map((m) => m.payload);
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   bd_show_seam.statuses = {};
   tmp_state = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-wsq-'));
   process.env.XDG_STATE_HOME = tmp_state;
   __resetRegistriesForTest();
   __resetWorkerQueueForTest();
+  // 구독은 계정 조회를 기다리지 않고 시작하고 끝나면 스냅샷을 다시 보낸다. 실제
+  // 계정 사용량이 늦게 도착해 단언 사이에 끼어들지 않도록 빈 목록을 먼저 채운다.
+  __setWorkerAccountCatalogForTest({
+    listClaude: async () => ({ ok: true, accounts: [] })
+  });
+  __setWorkspaceAccountsReaderForTest(async () => null);
+  await __refreshWorkerAccountCatalogForTest();
   __setUnattachedAdmissionCheckForTest(async () => ({ ok: true }));
   __resetRepoOpsDisplayForTest();
   const absent_repo_ops = {
