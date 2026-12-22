@@ -1,0 +1,65 @@
+[dependents.claude-launch-args]
+tool = "claude-code"
+what = "Worker, hub and conversation launches pass fixed claude flags and read the stream-json events back."
+paths = ["server/worker/tool-dependents-check.js", "server/worker/runner/claude.js", "server/worker/tmux-launcher.js", "server/worker/session-lane.js", "server/worker/resolve-session.js", "server/worker/spec-authoring.js", "server/worker/direction-inquiry.js", "server/worker/session-inquiry/service.js", "server/worker/external-wait/session-resume.js", "server/worker/provider-health.js", "server/worker/scheduler.js", "server/conversation-settings.js"]
+watch = "Removed or renamed CLI flags, bypassPermissions permission mode, effort levels, disallowed tool names, resume and fork session ids, settings overrides, stream-json init and result events"
+probe = "node server/worker/tool-dependents-check.js claude-flags"
+post_probe = "node server/worker/tool-dependents-check.js claude-flags"
+
+[dependents.claude-models]
+tool = "claude-code"
+what = "The model choices pin claude-opus-4-8 and claude-opus-4-6 by number, the rest and the default opus are family names."
+paths = ["server/worker/tool-dependents-check.js", "server/worker/runner-catalog.js", "server/conversation-settings.js"]
+watch = "Retired or new model ids, the versions behind opus, sonnet, haiku and fable, default model changes, supported effort levels per model"
+probe = "node server/worker/tool-dependents-check.js claude-pinned-models"
+post_probe = "node server/worker/tool-dependents-check.js claude-pinned-models"
+
+[dependents.claude-review-models]
+tool = "claude-code"
+what = "The opus and fable reviewer presets shown before an implementation review keep the family name."
+paths = ["server/worker/attempt-facts.js", "app/utils/execution-defaults.js", "server/worker/review-selection.js", "server/worker/execution-defaults.js", "generated/contracts/execution-defaults.json"]
+watch = "opus and fable family aliases and the effort levels they accept"
+
+[dependents.codex-launch-args]
+tool = "codex"
+what = "Worker, hub and conversation launches pass fixed flags to codex, codex exec and their resume and fork commands."
+paths = ["server/worker/tool-dependents-check.js", "server/worker/runner/codex.js", "server/worker/tmux-launcher.js", "server/worker/session-lane.js", "server/worker/resolve-session.js", "server/worker/direction-inquiry.js", "server/worker/provider-health.js", "server/worker/scheduler.js", "server/worker/codex-model-list.js", "server/conversation-settings.js"]
+watch = "Removed or renamed CLI flags, the deprecated -c override, model_reasoning_effort and service_tier values, sandbox modes, resume and fork argument order, exec --json events"
+probe = "node server/worker/tool-dependents-check.js codex-flags"
+post_probe = "node server/worker/tool-dependents-check.js codex-flags"
+
+[dependents.codex-models]
+tool = "codex"
+what = "The astra, sol, terra and luna choices resolve to the newest listed v2 model of codex debug models."
+paths = ["server/worker/tool-dependents-check.js", "server/worker/codex-model-list.js", "server/worker/runner-catalog.js"]
+watch = "codex debug models output, slug naming, visibility, multi_agent_version, new or retired families, reasoning efforts and speed tiers per model"
+probe = "node server/worker/tool-dependents-check.js codex-model-list"
+post_probe = "node server/worker/tool-dependents-check.js codex-model-list"
+
+[dependents.codex-review-models]
+tool = "codex"
+what = "The astra and codex reviewer presets are resolved to a model id before an implementation review starts."
+paths = ["server/worker/tool-dependents-check.js", "server/worker/attempt-facts.js", "app/utils/execution-defaults.js", "server/worker/codex-model-list.js", "server/worker/review-selection.js", "server/worker/execution-defaults.js", "generated/contracts/execution-defaults.json"]
+watch = "Newest astra and sol versions and the reasoning efforts they accept"
+probe = "node server/worker/tool-dependents-check.js codex-review-models"
+post_probe = "node server/worker/tool-dependents-check.js codex-review-models"
+
+[dependents.agy-launch-args]
+tool = "agy"
+what = "Worker, hub and conversation launches pass fixed agy flags and read the stream-json events back."
+paths = ["server/worker/tool-dependents-check.js", "server/worker/runner/agy.js", "server/worker/tmux-launcher.js", "server/worker/session-lane.js", "server/worker/resolve-session.js", "server/worker/spec-authoring.js", "server/worker/direction-inquiry.js", "server/worker/scheduler.js", "server/worker/agy-model-list.js", "server/conversation-settings.js"]
+watch = "Removed or renamed CLI flags, the models subcommand, effort levels, conversation ids, stream-json step_update and result events"
+probe = "node server/worker/tool-dependents-check.js agy-flags"
+post_probe = "node server/worker/tool-dependents-check.js agy-flags"
+
+[dependents.agy-models]
+tool = "agy"
+what = "The choices come from agy models, and the default is pinned by number to gemini-4-neon-high."
+paths = ["server/worker/runner-catalog.js", "server/worker/agy-model-list.js", "server/worker/tmux-launcher.js"]
+watch = "agy models output, model identifiers, default model changes, the gemini-4-neon-high id and new neon versions"
+
+[dependents.agy-review-models]
+tool = "agy"
+what = "The neon reviewer preset names an agy family with its own effort before an implementation review starts."
+paths = ["server/worker/attempt-facts.js", "app/utils/execution-defaults.js", "server/worker/review-selection.js", "server/worker/execution-defaults.js", "generated/contracts/execution-defaults.json"]
+watch = "neon family identifiers and the effort suffixes agy models lists"
