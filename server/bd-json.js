@@ -265,6 +265,33 @@ export function normalizeBdIssue(value, options = {}) {
 }
 
 /**
+ * Project versions from bd history, including the identity inside each row.
+ *
+ * @param {unknown} value
+ * @param {{expected_id?: string}} [options]
+ * @returns {BdProjectionOk|BdJsonFailure}
+ */
+export function normalizeBdIssueHistory(value, options = {}) {
+  if (!Array.isArray(value)) {
+    return bdJsonFailure(BD_JSON_SHAPE_INVALID, 'bd history is not an array');
+  }
+  for (const [row_index, row] of value.entries()) {
+    if (
+      !isRecord(row) ||
+      typeof row.CommitDate !== 'string' ||
+      !Number.isFinite(Date.parse(row.CommitDate)) ||
+      !isRecord(row.Issue) ||
+      !normalizeBdIssue(row.Issue, options).ok
+    ) {
+      return bdJsonFailure(BD_JSON_SHAPE_INVALID, 'invalid bd issue version', {
+        row_index
+      });
+    }
+  }
+  return { ok: true, data: value };
+}
+
+/**
  * Project an issue list payload: an array whose rows are objects with a
  * non-empty string `id`.
  *

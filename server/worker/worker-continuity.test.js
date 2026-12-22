@@ -765,9 +765,15 @@ test('retains the window during waits and closes the original window once', asyn
   expect(operations).toEqual(['close']);
 });
 
-test.each(['race', 'other', 'unreadable', 'closed', 'ok'])(
+test.each([
+  ['race', 'owner_mismatch'],
+  ['other', 'owner_mismatch'],
+  ['unreadable', 'claim_read_failed'],
+  ['closed', 'claim_status_changed'],
+  ['ok', null]
+])(
   'requires an atomic claim and exact readback for %s',
-  async (state) => {
+  async (state, reason) => {
     const effects = /** @type {string[][]} */ ([]);
     const run = async (/** @type {string[]} */ args) => {
       effects.push(args);
@@ -797,7 +803,9 @@ test.each(['race', 'other', 'unreadable', 'closed', 'ok'])(
 
     const claimed = await bd.ensureWorkerClaim(BEAD, 'worker-id');
 
-    expect(claimed).toBe(state === 'ok');
+    expect(claimed).toEqual(
+      reason ? { claimed: false, reason } : { claimed: true }
+    );
     expect(effects).toHaveLength(['race', 'ok'].includes(state) ? 1 : 0);
     if (effects.length) {
       expect(effects[0]).toContain('--claim');

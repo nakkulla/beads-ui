@@ -986,16 +986,19 @@ export function createPresetManageSection(host, options) {
                       </option>
                       ${visible.map((choice) => {
                         const labels =
-                          key === 'impl_review_model' ||
-                          key === 'impl_review_runtime'
+                          key === 'impl_review_model'
                             ? REVIEWER_OPTION_LABELS
-                            : key === 'impl_review_effort'
+                            : key === 'impl_review_runtime'
                               ? /** @type {Record<string,string>} */ ({
-                                  auto: '자동(auto)'
+                                  auto: REVIEWER_OPTION_LABELS.auto
                                 })
-                              : key === 'impl_runtime'
-                                ? IMPL_RUNTIME_OPTION_LABELS
-                                : {};
+                              : key === 'impl_review_effort'
+                                ? /** @type {Record<string,string>} */ ({
+                                    auto: '자동(auto)'
+                                  })
+                                : key === 'impl_runtime'
+                                  ? IMPL_RUNTIME_OPTION_LABELS
+                                  : {};
                         return html`<option
                           value=${choice}
                           ?selected=${choice === selected}

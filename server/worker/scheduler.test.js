@@ -17,6 +17,7 @@ import {
 import { execLaneOf } from '../../app/utils/worker-eligibility.js';
 import { gradeEdit, gradeRequest } from '../../test/controller-grade.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { reviewFixture } from '../../test/review-selection-fixture.js';
 import { hubReply } from '../../test/session-hub.js';
 import { publishComparison } from '../../test/shared-comparison.js';
 import { sharedFixture } from '../../test/shared-group.js';
@@ -52,6 +53,7 @@ import {
   beginAgyCredentialChange,
   endAgyCredentialChange
 } from './agy-model-list.js';
+import { createBdMetadata } from './bd-metadata.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
 import { createCompletionActionDriver } from './completion-intent.js';
@@ -3994,7 +3996,9 @@ describe('scheduler work recovery waits', () => {
     const id = parent.attempt_id;
     const pin = workerPin(id);
     const actor = 'worker-' + id;
-    Object.assign(env.bd, { ensureWorkerClaim: async () => true });
+    Object.assign(env.bd, {
+      ensureWorkerClaim: async () => ({ claimed: true })
+    });
     const at = 1000;
     const outcome = {
       ...pin,
@@ -27525,6 +27529,54 @@ describe('scheduler resume (spec §1)', () => {
     }
   );
 
+  test.each([false, true])(
+    'resumes with the pinned review source when available (lookup failure: %s)',
+    async (unavailable) => {
+      const { metadata, record, anchor, revision } = reviewFixture();
+      Object.assign(record, {
+        model_source: 'workspace_kv',
+        excluded_runtimes: [],
+        quota: 'not_checked'
+      });
+      record.sources.model = 'workspace_kv';
+      metadata.review_authorship.implementation.push({
+        ...revision,
+        anchor: 'c'.repeat(40),
+        previous: anchor
+      });
+      const env = setup({
+        config: { B1: { metadata, throwOnReadIssue: unavailable } },
+        slots: 1,
+        resolveSessionFile: () => ({ locality: 'local', file: '/transcript' })
+      });
+      const difficulty = {
+        route: 'spec_backed',
+        settings: { impl_runtime: 'codex' },
+        values: { impl_review_model: 'opus', impl_review_effort: 'auto' },
+        sources: {
+          impl_review_model: 'workspace',
+          impl_review_effort: 'workspace'
+        }
+      };
+      seedAttempt(env.store, 'r1', resumablePrior({ difficulty }));
+
+      const result = await env.scheduler.resume(WS, 'r1');
+      const launch = env.runner.settingsFor('B1');
+
+      expect(result.ok).toBe(true);
+      expect(JSON.parse(launch.env.BDUI_EXECUTION_RECOMMENDATION)).toEqual({
+        schema_version: 1,
+        issue_id: 'B1',
+        attempt_id: result.attempt_id,
+        route: difficulty.route,
+        settings: {
+          ...difficulty.settings,
+          ...(unavailable ? { impl_review_model: 'opus' } : {})
+        }
+      });
+    }
+  );
+
   test('resumes a Claude session on its recorded launch account after the login changed', async () => {
     const env = setup({
       config: { B1: {} },
@@ -37065,6 +37117,144 @@ describe('scheduler closed-queue sweep (UI-m6bg)', () => {
         ['S1']
       );
     });
+  });
+
+  test.each([
+    [
+      'an unmet prerequisite',
+      {
+        cause: 'prerequisite_unmet',
+        cause_detail: {
+          summary: 'EXT-9',
+          verify_blockers: true,
+          blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }],
+          bead_status: null
+        }
+      }
+    ],
+    [
+      'a proven prerequisite return',
+      {
+        cause: null,
+        cause_detail: { blockers: [], prerequisite_ready: true }
+      }
+    ]
+  ])(
+    'settles an off-lane wait on %s when its bead reads closed',
+    async (_label, wait) => {
+      const env = setup({ config: { S1: { status: 'closed', ready: false } } });
+      seedAttempt(env.store, 'S1', 'att-1', {
+        status: 'waiting',
+        ...wait,
+        repo: '/repo'
+      });
+
+      env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+
+      await vi.waitFor(() => {
+        expect(env.store.snapshot(WS).attempts['att-1']).toMatchObject({
+          status: 'stopped',
+          cause: 'bead_closed'
+        });
+        expect(
+          env.store.snapshot(WS).done.map((entry) => entry.bead_id)
+        ).toEqual(['S1']);
+      });
+      expect(env.scheduler.activeBeadIds(WS).has('S1')).toBe(false);
+      expect(env.worktree.removeIfDiscardable).not.toHaveBeenCalled();
+      expect(env.worktree.remove).not.toHaveBeenCalled();
+    }
+  );
+
+  test('retries the done move after a closed prerequisite wait final status read fails', async () => {
+    const env = setup({ config: { S1: { status: 'closed', ready: false } } });
+    seedAttempt(env.store, 'S1', 'att-1', {
+      status: 'waiting',
+      cause: 'prerequisite_unmet',
+      cause_detail: { blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }] }
+    });
+    const read_status = vi
+      .spyOn(env.bd, 'readStatus')
+      .mockResolvedValueOnce('closed')
+      .mockRejectedValueOnce(new Error('bd unavailable'))
+      .mockResolvedValue('closed');
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+    await vi.waitFor(() => expect(read_status).toHaveBeenCalledTimes(2));
+    expect(env.store.snapshot(WS).attempts['att-1'].status).toBe('stopped');
+    expect(env.store.snapshot(WS).done).toEqual([]);
+
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+
+    await vi.waitFor(() => {
+      expect(env.store.snapshot(WS).done.map((entry) => entry.bead_id)).toEqual(
+        ['S1']
+      );
+    });
+    const settled = env.store.snapshot(WS);
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+    await flush();
+    expect(env.store.snapshot(WS)).toEqual(settled);
+  });
+
+  test('preserves an off-lane prerequisite wait when its bead reads open', async () => {
+    const env = setup({ config: { S1: { status: 'open', ready: false } } });
+    seedAttempt(env.store, 'S1', 'att-1', {
+      status: 'waiting',
+      cause: 'prerequisite_unmet',
+      cause_detail: { blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }] }
+    });
+    const before = env.store.snapshot(WS);
+
+    env.scheduler.sweepClosedQueue(WS, { S1: 'open' });
+    await flush();
+
+    expect(env.store.snapshot(WS)).toEqual(before);
+  });
+
+  test('waits for a resolve conversation to exit before settling a closed prerequisite wait', async () => {
+    const env = setup({ config: { S1: { status: 'closed', ready: false } } });
+    seedAttempt(env.store, 'S1', 'att-1', {
+      status: 'waiting',
+      cause: 'prerequisite_unmet',
+      cause_detail: { blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }] },
+      repo: '/repo'
+    });
+    env.store.recordInteractiveSession(WS, {
+      bead_id: 'S1',
+      kind: 'resolve',
+      provider: 'claude',
+      pane_id: '%5',
+      tmux_session: 'bdui-resolve',
+      tmux_window: 'S1',
+      launched_at: 500,
+      last_seen_alive_at: 500,
+      state: 'live',
+      mode: 'resume',
+      attempt_id: 'att-1'
+    });
+
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+    await flush();
+
+    expect(env.store.snapshot(WS).attempts['att-1'].status).toBe('waiting');
+    expect(env.store.snapshot(WS).done).toEqual([]);
+  });
+
+  test('leaves a queued closed prerequisite wait to the lane sweep', async () => {
+    const env = setup({ config: { S1: { status: 'closed', ready: false } } });
+    seedQueue(env.store, ['S1']);
+    seedAttempt(env.store, 'S1', 'att-1', {
+      status: 'waiting',
+      cause: 'prerequisite_unmet',
+      cause_detail: { blockers: [{ id: 'EXT-9', rig: 'ext', status: 'open' }] }
+    });
+
+    env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+    await flush();
+
+    const snap = env.store.snapshot(WS);
+    expect(snap.done.map((entry) => entry.bead_id)).toEqual(['S1']);
+    expect(snap.attempts['att-1'].status).toBe('waiting');
   });
 
   test.each(['deferred', 'resolved', 'open'])(
@@ -47385,7 +47575,9 @@ describe('scheduler 실패 계층·큐 보류 (UI-5ym8)', () => {
           }
         });
       }
-      Object.assign(env.bd, { ensureWorkerClaim: async () => true });
+      Object.assign(env.bd, {
+        ensureWorkerClaim: async () => ({ claimed: true })
+      });
       if (mode === 'legacy' || mode === 'rollback') {
         fs.writeFileSync(
           entry,
@@ -51647,6 +51839,89 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     }
   );
 
+  test.each(['scan', 'resume', 'remote'])(
+    'waits through a GitHub outage at %s and launches once after restart',
+    async (step) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      let down = true;
+      let checks = 0;
+      const options = {
+        admission: {
+          validate: async () =>
+            down && (step === 'scan' || (step === 'resume' && ++checks > 1))
+              ? { ok: false, reason: 'gh_transient' }
+              : { ok: true }
+        },
+        gitRun: async (/** @type {string[]} */ args) => {
+          if (args[0] === 'ls-remote') {
+            return down && step === 'remote'
+              ? {
+                  code: 128,
+                  stdout: '',
+                  stderr: 'Could not resolve host: github.com'
+                }
+              : { code: 0, stdout: '', stderr: '' };
+          }
+          return {
+            code: 0,
+            stdout: args.includes('--abbrev-ref') ? 'S1' : HEAD,
+            stderr: ''
+          };
+        }
+      };
+      const env = returnEnv(options);
+      const retry = {
+        cause: 'session_failed',
+        attempts: 2,
+        max: 3,
+        origin_attempt_id: 'original',
+        next_at: null
+      };
+      if (step !== 'scan') {
+        seedPrior(env, waitingPrior({ retry }));
+        env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+      }
+
+      await env.scheduler.tick(WS);
+      const waiting = env.store.snapshot(WS);
+      expect(waiting.admission.S1?.reason).toBe('gh_transient');
+      expect(Object.keys(waiting.attempts)).toEqual(
+        step === 'scan' ? [] : ['prior']
+      );
+      expect(env.runner.spawnOrder).toEqual([]);
+      vi.clearAllTimers();
+      const restored = setup({
+        ...options,
+        store: env.store,
+        makeRunner: env.runner.factory,
+        config: {
+          S1: { route: 'quick_fix', status: 'open' },
+          S9: { status: 'closed' }
+        },
+        resolveBase: async () => ({ ok: true, base: 'main', base_oid: BASE }),
+        quickfixLanding: { settle: vi.fn(async () => ({ ok: true })) }
+      });
+      restored.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+      await Promise.all([
+        restored.scheduler.tick(WS),
+        restored.scheduler.tick(WS)
+      ]);
+      down = false;
+      await vi.advanceTimersByTimeAsync(BASE_FETCH_RETRY_MS * 2);
+
+      expect(env.runner.spawnOrder).toEqual(['S1']);
+      if (step !== 'scan') {
+        expect(latestAttempt(env)).toMatchObject({
+          resumed_from: 'prior',
+          retry
+        });
+      }
+    }
+  );
+
   test('resumes sequential waits once each while the first session is still running', async () => {
     const env = checkedWaitEnv();
     await env.scheduler.tick(WS);
@@ -51966,6 +52241,448 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     expect(result.ok).toBe(true);
     expect(env.runner.spawnOrder).toEqual(['S1']);
   });
+
+  describe('기준 이동 뒤 잔재 (UI-z9me)', () => {
+    /**
+     * A real worktree with a commit, a dirty edit and an untracked file,
+     * whose residue is recorded before `main` moves forward.
+     *
+     * @param {Record<string, any>} [config]
+     */
+    async function movedBaseEnv(config = {}) {
+      const repo = fs.realpathSync(tmp_state);
+      const worktree = createWorktreeManager({ locks: createLockManager() });
+      const cwd = worktree.pathFor(repo, 'S1');
+      /**
+       * @param {string} dir
+       * @param {string[]} args
+       */
+      const git = (dir, ...args) =>
+        execFileSync(
+          'git',
+          [
+            '-c',
+            'user.name=Fixture',
+            '-c',
+            'user.email=test@example.invalid',
+            ...args
+          ],
+          {
+            cwd: dir,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              GIT_CONFIG_GLOBAL: '/dev/null',
+              GIT_CONFIG_SYSTEM: '/dev/null',
+              GIT_CONFIG_COUNT: '0',
+              GIT_CONFIG_PARAMETERS: ''
+            }
+          }
+        ).trim();
+      const moveBase = () => {
+        git(repo, 'commit', '-q', '--allow-empty', '-m', 'main moves');
+        return git(repo, 'rev-parse', 'main');
+      };
+      const recordResidue = async () => ({
+        ...(await worktree.removeIfDiscardable({
+          repo,
+          bead_id: 'S1',
+          base: git(repo, 'rev-parse', 'main'),
+          preserve: true
+        })),
+        can_resume: true,
+        cause: 'resume_available'
+      });
+      git(repo, 'init', '-q', '-b', 'main');
+      fs.writeFileSync(path.join(repo, 'code.md'), 'original');
+      git(repo, 'add', 'code.md');
+      git(repo, 'commit', '-qm', 'base');
+      git(repo, 'worktree', 'add', '-q', '-b', 'S1', cwd);
+      git(cwd, 'commit', '-q', '--allow-empty', '-m', 'work');
+      fs.writeFileSync(path.join(cwd, 'code.md'), 'edited');
+      fs.writeFileSync(path.join(cwd, 'new.md'), 'untracked');
+      const dependencies = [{ id: 'S9', dependency_type: 'blocks' }];
+      const env = returnEnv(
+        {
+          resolveBase: async () => ({
+            ok: true,
+            base: 'main',
+            base_oid: git(repo, 'rev-parse', 'main')
+          }),
+          worktree: { removeIfDiscardable: worktree.removeIfDiscardable }
+        },
+        { repo, dependencies, ...config }
+      );
+      Object.assign(env.bd, { listDeps: async () => dependencies });
+      const head_oid = git(cwd, 'rev-parse', 'HEAD');
+      /** @param {Record<string, any>} patch */
+      const seedFailure = (patch) =>
+        seedPrior(env, {
+          bead_id: 'S1',
+          repo,
+          target_base: 'main',
+          head_oid,
+          status: 'failed',
+          cause: 'stale_work_unresolved',
+          ...patch
+        });
+      seedPrior(env, { ...checkedWait('S1'), repo, head_oid });
+      return { env, cwd, git, moveBase, recordResidue, seedFailure };
+    }
+
+    /** @type {Array<[string, (cwd: string, git: (dir: string, ...args: string[]) => string) => void]>} */
+    const CHANGES = [
+      [
+        'HEAD',
+        (cwd, git) => {
+          git(cwd, 'commit', '-q', '--allow-empty', '-m', 'other');
+        }
+      ],
+      [
+        'branch',
+        (cwd, git) => {
+          git(cwd, 'checkout', '-q', '-b', 'other');
+        }
+      ],
+      [
+        'uncommitted content',
+        (cwd) => {
+          fs.writeFileSync(path.join(cwd, 'code.md'), 'edited again');
+        }
+      ],
+      [
+        'untracked content',
+        (cwd) => {
+          fs.writeFileSync(path.join(cwd, 'new.md'), 'untracked again');
+        }
+      ]
+    ];
+
+    test('resumes the original session when only the base moved', async () => {
+      const { env, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv();
+      seedFailure({
+        attempt_id: 'registration',
+        cause_detail: {
+          summary: 'attempt_prerecord_failed',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+
+      const result = await env.scheduler.resume(WS, 'registration');
+
+      expect(result).toMatchObject({ ok: true });
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe('session-S1');
+      expect(latestAttempt(env)).toMatchObject({
+        status: 'running',
+        resumed_from: 'wait-S1'
+      });
+    });
+
+    test('follows pre-launch failures recorded at different bases', async () => {
+      const { env, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv();
+      seedFailure({
+        attempt_id: 'registration',
+        cause_detail: {
+          summary: 'attempt_prerecord_failed',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+      seedFailure({
+        attempt_id: 'retry',
+        resumed_from: 'registration',
+        cause_detail: {
+          summary: 'prerequisite_unmet',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+
+      const result = await env.scheduler.resume(WS, 'retry');
+
+      expect(result).toMatchObject({ ok: true });
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe('session-S1');
+    });
+
+    test('refuses content changed between failures at different bases', async () => {
+      const { env, cwd, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv();
+      seedFailure({
+        attempt_id: 'registration',
+        cause_detail: {
+          summary: 'attempt_prerecord_failed',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+      fs.writeFileSync(path.join(cwd, 'code.md'), 'edited between');
+      seedFailure({
+        attempt_id: 'retry',
+        resumed_from: 'registration',
+        cause_detail: {
+          summary: 'prerequisite_unmet',
+          residue: await recordResidue()
+        }
+      });
+
+      const result = await env.scheduler.resume(WS, 'retry');
+
+      expect(result).toMatchObject({
+        ok: false,
+        reason: 'worktree_identity_changed'
+      });
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
+    test.each(CHANGES)(
+      'refuses a prerequisite return whose %s changed',
+      async (_label, change) => {
+        const { env, cwd, git, moveBase, recordResidue, seedFailure } =
+          await movedBaseEnv();
+        seedFailure({
+          attempt_id: 'registration',
+          cause_detail: {
+            summary: 'attempt_prerecord_failed',
+            residue: await recordResidue()
+          }
+        });
+        moveBase();
+        change(cwd, git);
+
+        const result = await env.scheduler.resume(WS, 'registration');
+
+        expect(result).toMatchObject({
+          ok: false,
+          reason: 'worktree_identity_changed'
+        });
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    test('restarts a runner mismatch in the same worktree when only the base moved', async () => {
+      const { env, cwd, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv({ model: 'sol' });
+      seedFailure({
+        attempt_id: 'mismatch',
+        cause_detail: {
+          summary: 'runner_mismatch',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+
+      const result = await env.scheduler.resume(WS, 'mismatch');
+
+      expect(result).toMatchObject({ ok: true });
+      expect(env.runner.cwdFor('S1')).toBe(cwd);
+      expect(latestAttempt(env)).toMatchObject({
+        status: 'running',
+        resumed_from: 'mismatch'
+      });
+    });
+
+    test.each(CHANGES)(
+      'refuses a runner mismatch restart whose %s changed',
+      async (_label, change) => {
+        const { env, cwd, git, moveBase, recordResidue, seedFailure } =
+          await movedBaseEnv({ model: 'sol' });
+        seedFailure({
+          attempt_id: 'mismatch',
+          cause_detail: {
+            summary: 'runner_mismatch',
+            residue: await recordResidue()
+          }
+        });
+        moveBase();
+        change(cwd, git);
+
+        const result = await env.scheduler.resume(WS, 'mismatch');
+
+        expect(result.ok).toBe(false);
+        expect(latestAttempt(env)?.cause_detail?.summary).toBe(
+          'worktree_identity_changed'
+        );
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+  });
+
+  test.each([
+    ['linked', null],
+    ['other', 'owner_mismatch'],
+    ['unknown', 'claim_unproven'],
+    ['unreadable', 'claim_read_failed'],
+    ['changed', 'claim_changed'],
+    ['reassigned', 'claim_unproven'],
+    ['stopped', 'claim_cancelled'],
+    ['withdrawn', 'claim_cancelled'],
+    ['session', 'claim_unproven'],
+    ['intervening', 'claim_unproven'],
+    ['head', 'claim_unproven']
+  ])(
+    'rechecks a legacy prerequisite assignment before any write (%s)',
+    async (state, reason) => {
+      vi.stubEnv('BEADS_ACTOR', 'local');
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const env = returnEnv({
+        worktree: {
+          observeOwnedByBead: async () => ({
+            ok: true,
+            present: true,
+            path: '/wt/S1',
+            branch: 'S1',
+            head_sha: state === 'head' ? BASE : HEAD
+          })
+        }
+      });
+      seedPrior(
+        env,
+        waitingPrior({
+          attempt_id: 'first',
+          worker_claim: 'released',
+          finished_at: 50,
+          session_id: state === 'session' ? 'different' : 'session-1'
+        })
+      );
+      if (state === 'intervening') {
+        seedPrior(
+          env,
+          waitingPrior({
+            attempt_id: 'other',
+            session_id: 'someone-else',
+            status: 'failed',
+            head_oid: null,
+            finished_at: 80
+          })
+        );
+      }
+      seedPrior(
+        env,
+        waitingPrior({
+          resumed_from: 'first',
+          started_at: 100,
+          continuation_mode: 'session'
+        })
+      );
+      env.worktree.removeIfDiscardable.mockResolvedValue(uniqueResidue());
+      const issue = {
+        id: 'S1',
+        status: 'open',
+        assignee: state === 'other' ? 'other' : 'local',
+        updated_at: new Date(950).toISOString()
+      };
+      const run = vi.fn(async () => {
+        issue.status = 'in_progress';
+        return { code: 0, stdout: '', stderr: '' };
+      });
+      const runJson = async (/** @type {string} */ family) => {
+        if (family === 'show') {
+          return { ok: true, data: { ...issue } };
+        }
+        if (family !== 'history' || state === 'unreadable') {
+          throw new Error('read unavailable');
+        }
+        const newest = {
+          CommitDate: new Date(950).toISOString(),
+          Issue: { ...issue }
+        };
+        if (state === 'changed') {
+          issue.updated_at = new Date(980).toISOString();
+        }
+        if (state === 'stopped' || state === 'withdrawn') {
+          env.store.updateAttempt(WS, {
+            attempt_id: 'prior',
+            patch:
+              state === 'stopped'
+                ? {
+                    control: {
+                      kind: 'pause',
+                      phase: 'requested',
+                      requested_at: 1000,
+                      last_error: null
+                    }
+                  }
+                : {
+                    status: 'paused',
+                    withdrawn: {
+                      at: 1000,
+                      from_status: 'waiting',
+                      from_cause: 'prerequisite_unmet'
+                    }
+                  }
+          });
+        }
+        return {
+          ok: true,
+          data:
+            state === 'unknown'
+              ? [newest]
+              : [
+                  newest,
+                  {
+                    CommitDate: new Date(800).toISOString(),
+                    Issue: {
+                      ...issue,
+                      status: 'in_progress',
+                      assignee: state === 'reassigned' ? 'other' : 'local'
+                    }
+                  },
+                  {
+                    CommitDate: new Date(200).toISOString(),
+                    Issue: { ...issue, status: 'in_progress' }
+                  },
+                  {
+                    CommitDate: new Date(50).toISOString(),
+                    Issue: { id: 'S1', status: 'open' }
+                  }
+                ]
+        };
+      };
+      const bd = createBdMetadata({
+        run,
+        runJson: /** @type {any} */ (runJson),
+        requireCapability: async () => ({ ok: true })
+      });
+      Object.assign(env.bd, {
+        readIssue: bd.readIssue,
+        ensureWorkerClaim: bd.ensureWorkerClaim,
+        proveLegacyClaim: bd.proveLegacyClaim
+      });
+      const stamp = vi.spyOn(env.bd, 'setMetadata');
+
+      await env.scheduler.tick(WS);
+
+      expect(env.runner.spawnOrder).toEqual(reason ? [] : ['S1']);
+      if (reason) {
+        expect(run).not.toHaveBeenCalled();
+        expect(stamp).not.toHaveBeenCalled();
+        expect(env.store.snapshot(WS).admission.S1?.reason).toBe(reason);
+        expect(Object.keys(env.store.snapshot(WS).attempts)).toEqual([
+          'first',
+          ...(state === 'intervening' ? ['other'] : []),
+          'prior'
+        ]);
+      } else {
+        expect(run).toHaveBeenCalledExactlyOnceWith(
+          ['update', 'S1', '--claim', '--actor', 'local', '--json'],
+          undefined
+        );
+        expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+          'session-1'
+        );
+        expect(latestAttempt(env)).toMatchObject({
+          resumed_from: 'prior',
+          worker_claim: 'written',
+          claim_actor: 'local'
+        });
+      }
+    }
+  );
 
   test('resumes the waiting session on the residue whose HEAD it recorded', async () => {
     const env = returnEnv();
@@ -55917,7 +56634,7 @@ describe('session lane (UI-lbm5)', () => {
         }
       }
     });
-    const ensure = vi.fn(async () => true);
+    const ensure = vi.fn(async () => ({ claimed: true }));
     Object.assign(env.bd, {
       ensureWorkerClaim: ensure,
       readIssue: async () => ({

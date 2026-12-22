@@ -7,6 +7,7 @@ import {
   normalizeBdConfigMap,
   normalizeBdDependencyRows,
   normalizeBdIssue,
+  normalizeBdIssueHistory,
   normalizeBdIssueList,
   normalizeBdJsonTransport,
   normalizeBdReadyExplain,
@@ -230,6 +231,31 @@ describe('normalizeBdIssue', () => {
     const result = normalizeBdIssue({ id: 'UI-1' }, { expected_id: 'UI-1' });
 
     expect(result).toEqual({ ok: true, data: { id: 'UI-1' } });
+  });
+});
+
+describe('normalizeBdIssueHistory', () => {
+  test('retains the requested issue versions in commit order', () => {
+    const versions = [
+      {
+        CommitDate: '2026-12-21T01:20:00Z',
+        Issue: { id: 'UI-1', status: 'open' }
+      }
+    ];
+
+    const result = normalizeBdIssueHistory(versions, { expected_id: 'UI-1' });
+
+    expect(result).toEqual({ ok: true, data: versions });
+  });
+
+  test.each([
+    { CommitDate: '2026-12-21T01:20:00Z', Issue: { id: 'UI-2' } },
+    { CommitDate: 'invalid', Issue: { id: 'UI-1' } },
+    { Issue: null }
+  ])('rejects an unidentifiable historical version %j', (row) => {
+    const result = normalizeBdIssueHistory([row], { expected_id: 'UI-1' });
+
+    expect(result.ok).toBe(false);
   });
 });
 

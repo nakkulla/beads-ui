@@ -602,6 +602,7 @@ a {
 }
 
 /* 스크림은 하단 시트에서만 보인다. */
+.usage-meter__sheet-head,
 .usage-meter__scrim {
   display: none;
 }
@@ -761,6 +762,8 @@ a {
 
 .usage-meter__account-tag {
   flex: 0 0 auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 0 var(--sp-5);
   border: 1px solid var(--border-chip);
   border-radius: var(--r-6);
@@ -777,6 +780,12 @@ a {
     var(--border-chip)
   );
   color: var(--accent-success);
+}
+
+.usage-meter__last-plan {
+  color: var(--text-dim);
+  font-size: var(--fs-caption);
+  overflow-wrap: anywhere;
 }
 
 .usage-meter__account-age {
@@ -926,8 +935,13 @@ a {
 
 /* 모바일: 같은 카드를 스크림 위 하단 시트로 올린다. */
 @media (max-width: 640px) {
+  html:has(body > .usage-meter__layer) {
+    overflow: hidden;
+  }
+
   .usage-meter__scrim {
     display: block;
+    touch-action: none;
     position: fixed;
     inset: 0;
     z-index: 59;
@@ -943,8 +957,32 @@ a {
     width: auto;
     max-width: none;
     max-height: 78vh;
+    max-height: 78dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 0;
     border-width: 1px 0 0;
     border-radius: var(--r-10) var(--r-10) 0 0;
+  }
+
+  .usage-meter__account-head {
+    flex-wrap: wrap;
+  }
+
+  .usage-meter__sheet-head {
+    display: flex;
+    flex: none;
+    justify-content: flex-end;
+    padding: var(--sp-8) var(--sp-10);
+    border-bottom: 1px solid var(--border-chip);
+  }
+
+  .usage-meter__content {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--sp-10);
+    padding-bottom: calc(var(--sp-10) + env(safe-area-inset-bottom));
   }
 }
 

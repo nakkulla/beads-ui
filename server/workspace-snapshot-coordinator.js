@@ -27,6 +27,67 @@ const READY_ARGS = ['ready', '--explain', '--limit', '0', '--json'];
 const DEFAULT_RETRY_BASE_MS = 1000;
 const DEFAULT_RETRY_MAX_MS = 30000;
 const log = debug('workspace-snapshot');
+const SNAPSHOT_STATS_LIMIT = 512;
+const snapshot_stats_since = Date.now();
+/** @type {Map<string, { workspace: string, cause: string, starts: number, joins: number }>} */
+const cause_stats = new Map();
+/** @type {Map<string, number>} */
+const mutation_signal_stats = new Map();
+
+/**
+ * Count the request and mutation events every coordinator already reports.
+ *
+ * @param {string} event
+ * @param {string} workspace
+ * @param {string} cause
+ */
+function recordSnapshotEvent(event, workspace, cause) {
+  if (event === 'mutation-signal') {
+    if (
+      mutation_signal_stats.has(workspace) ||
+      mutation_signal_stats.size < SNAPSHOT_STATS_LIMIT
+    ) {
+      mutation_signal_stats.set(
+        workspace,
+        (mutation_signal_stats.get(workspace) ?? 0) + 1
+      );
+    }
+    return;
+  }
+  if (event !== 'generation-start' && event !== 'generation-join') {
+    return;
+  }
+  const key = JSON.stringify([workspace, cause]);
+  let row = cause_stats.get(key);
+  if (!row) {
+    if (cause_stats.size >= SNAPSHOT_STATS_LIMIT) {
+      return;
+    }
+    row = { workspace, cause, starts: 0, joins: 0 };
+    cause_stats.set(key, row);
+  }
+  if (event === 'generation-start') {
+    row.starts += 1;
+  } else {
+    row.joins += 1;
+  }
+}
+
+/**
+ * Cumulative snapshot request counts since this server process started.
+ *
+ * @returns {{ since_ms: number, causes: Array<{ workspace: string, cause: string, starts: number, joins: number }>, mutation_signals: Array<{ workspace: string, count: number }> }}
+ */
+export function workspaceSnapshotStats() {
+  return {
+    since_ms: snapshot_stats_since,
+    causes: [...cause_stats.values()].map((row) => ({ ...row })),
+    mutation_signals: [...mutation_signal_stats].map(([workspace, count]) => ({
+      workspace,
+      count
+    }))
+  };
+}
 
 /**
  * @typedef {{ id: string, updated_at: number, closed_at: number | null } & Record<string, unknown>} NormalizedIssue
@@ -690,6 +751,7 @@ export function createWorkspaceSnapshotCoordinator(options = {}) {
       command_mode: detail.command_mode ?? null,
       command_stage: detail.command_stage ?? null
     };
+    recordSnapshotEvent(event, workspace, record.cause);
     try {
       telemetry(record);
     } catch {

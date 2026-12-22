@@ -56,6 +56,7 @@
  */
 import { parseArtifactScope, parseNameOnlyLog } from './artifact-scope.js';
 import { EXTERNAL_WAIT_KEY } from './external-wait/contract.js';
+import { isTransientGithubFailure } from './gh.js';
 import { WORKFLOW_ROUTES } from './routes.js';
 import { sharedMarked } from './shared-design.js';
 
@@ -84,7 +85,7 @@ const PLAN_REVIEW_RE = /^[A-Za-z0-9_-]{1,32}@[0-9a-f]{12}$/;
  * base there is nothing for this validator to ask git about
  * (worker-base-scope-alignment §1).
  *
- * @typedef {'worker_ineligible'|'awaiting_user'|'external_wait'|'bd_snapshot_failed'|'gh_unavailable'|'invalid_route'|'missing_description'|'spec_id_conflict'|'spec_missing'|'plan_missing'|`spec_missing_at_base:${string}`|`base_unresolved:${string}`|'receipt_missing_or_malformed'|'receipt_unreachable'|'git_error'|'authoring_verification_invalid'|`shared_spec_${string}`} AdmissionReason
+ * @typedef {'worker_ineligible'|'awaiting_user'|'external_wait'|'bd_snapshot_failed'|'gh_unavailable'|'gh_transient'|'gh_auth'|'gh_missing'|'gh_unknown'|'invalid_route'|'missing_description'|'spec_id_conflict'|'spec_missing'|'plan_missing'|`spec_missing_at_base:${string}`|`base_unresolved:${string}`|'receipt_missing_or_malformed'|'receipt_unreachable'|'git_error'|'authoring_verification_invalid'|`shared_spec_${string}`} AdmissionReason
  */
 
 /**
@@ -118,7 +119,8 @@ const PLAN_REVIEW_RE = /^[A-Za-z0-9_-]{1,32}@[0-9a-f]{12}$/;
  * @typedef {Object} AdmissionResult
  * @property {SharedAdmission} [shared]
  * @property {Record<string, any>} [issue] - Same authoritative read, requested by HTTP follow-up placement.
- * @property {boolean} ok - True when the bead may auto-run.
+ * @property {boolean} ok - True for the requested operation (placement or dispatch).
+ * @property {true} [github_wait] - A seat only. Dispatch must recheck GitHub.
  * @property {AdmissionReason} [reason]
  * @property {AdmissionStale} [stale] - Present only on an admitted result whose
  * artifact scope changed after its anchor; absent means all probes are fresh.
@@ -150,7 +152,7 @@ const PLAN_REVIEW_RE = /^[A-Za-z0-9_-]{1,32}@[0-9a-f]{12}$/;
  *
  * @param {{
  *   gitRun: (args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>,
- *   ghAvailable?: () => Promise<boolean>,
+ *   ghAvailable?: () => Promise<boolean|import('./gh.js').GhResult<true>>,
  *   repo: string,
  *   base: string,
  *   base_label?: string,
@@ -201,14 +203,30 @@ export async function validateAdmission(input) {
     return { ok: false, reason: 'external_wait' };
   }
 
+  /** @type {AdmissionResult} */
+  const admitted = { ok: true };
   if (typeof ghAvailable === 'function') {
-    let gh_ok = false;
     try {
-      gh_ok = (await ghAvailable()) === true;
+      const probe = await ghAvailable();
+      if (probe !== true && (!probe || probe.state !== 'ok')) {
+        if (!probe || probe.state !== 'error') {
+          return { ok: false, reason: 'gh_unavailable' };
+        }
+        if (probe.reason === 'gh_missing') {
+          return { ok: false, reason: 'gh_missing' };
+        }
+        if (!isTransientGithubFailure(probe.failure_class)) {
+          return {
+            ok: false,
+            reason: probe.failure_class === 'auth' ? 'gh_auth' : 'gh_unknown'
+          };
+        }
+        if (!input.placing) {
+          return { ok: false, reason: 'gh_transient' };
+        }
+        admitted.github_wait = true;
+      }
     } catch {
-      gh_ok = false;
-    }
-    if (!gh_ok) {
       return { ok: false, reason: 'gh_unavailable' };
     }
   }
@@ -227,7 +245,7 @@ export async function validateAdmission(input) {
     ) {
       return { ok: false, reason: 'missing_description' };
     }
-    return { ok: true };
+    return admitted;
   }
   if (bead && bead.spec_id_conflict === true) {
     return { ok: false, reason: 'spec_id_conflict' };
@@ -356,7 +374,7 @@ export async function validateAdmission(input) {
         return { ok: false, reason: 'git_error' };
       }
       return {
-        ok: true,
+        ...admitted,
         shared,
         ...(delta.delta_shas.length || shared.review_key
           ? {
@@ -506,11 +524,11 @@ export async function validateAdmission(input) {
     }
 
     if (Object.keys(stale).length > 0) {
-      return { ok: true, stale };
+      return { ...admitted, stale };
     }
   } catch {
     return { ok: false, reason: 'git_error' };
   }
 
-  return { ok: true };
+  return admitted;
 }

@@ -537,13 +537,31 @@ describe('worker/gh — checkAvailability', () => {
     expect(run).toHaveBeenCalledWith(['auth', 'status'], {});
   });
 
-  test('returns error when gh is unauthenticated', async () => {
-    const run = makeRun({ code: 1 });
+  test.each([
+    [124, '', 'network'],
+    [1, 'lookup api.github.com: no such host', 'network'],
+    [1, 'HTTP 502', 'network'],
+    [1, 'HTTP 403 rate limit exceeded', 'rate_limit'],
+    [1, 'HTTP 401 bad credentials', 'auth'],
+    [1, 'unexpected failure', 'unknown']
+  ])(
+    'preserves the availability failure across cache hits for %i %s',
+    async (code, stderr, failure_class) => {
+      const run = makeRun({ code, stderr });
+      const gh = createGh({ run, now: () => 1000 });
 
-    const r = await createGh({ run }).checkAvailability();
+      const first = await gh.checkAvailability();
+      const cached = await gh.checkAvailability();
 
-    expect(r).toEqual({ state: 'error', reason: 'gh_failed' });
-  });
+      expect(first).toEqual({
+        state: 'error',
+        reason: 'gh_failed',
+        failure_class
+      });
+      expect(cached).toEqual(first);
+      expect(run).toHaveBeenCalledTimes(1);
+    }
+  );
 
   test('reuses a fresh successful probe instead of spawning again', async () => {
     const run = makeRun();
@@ -569,7 +587,11 @@ describe('worker/gh — checkAvailability', () => {
     const r = await gh.checkAvailability();
 
     expect(run).toHaveBeenCalledTimes(2);
-    expect(r).toEqual({ state: 'error', reason: 'gh_failed' });
+    expect(r).toEqual({
+      state: 'error',
+      reason: 'gh_failed',
+      failure_class: 'unknown'
+    });
   });
 
   test('does not re-probe within 30s of a failure', async () => {
@@ -582,7 +604,11 @@ describe('worker/gh — checkAvailability', () => {
     const r = await gh.checkAvailability();
 
     expect(run).toHaveBeenCalledTimes(1);
-    expect(r).toEqual({ state: 'error', reason: 'gh_failed' });
+    expect(r).toEqual({
+      state: 'error',
+      reason: 'gh_failed',
+      failure_class: 'unknown'
+    });
   });
 
   test('re-probes after 30s and recovers once gh becomes usable', async () => {

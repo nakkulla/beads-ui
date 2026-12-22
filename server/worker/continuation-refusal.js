@@ -15,11 +15,25 @@
 
 /** @typedef {'transient'|'wait'|'closed'|'permanent'} RefusalClass */
 
-/** @type {ReadonlySet<string>} */
-const TRANSIENT_REASONS = new Set([
+/**
+ * Placement lookup failures keep their existing retry policy. A live
+ * gh_transient seat instead holds its badge until the scheduled GitHub probe.
+ *
+ * @type {ReadonlyArray<string>}
+ */
+export const TRANSIENT_ADMISSION_REASONS = Object.freeze([
   'bd_snapshot_failed',
   'gh_unavailable',
-  'git_error',
+  'gh_auth',
+  'gh_missing',
+  'gh_unknown',
+  'git_error'
+]);
+
+/** @type {ReadonlySet<string>} */
+const TRANSIENT_REASONS = new Set([
+  ...TRANSIENT_ADMISSION_REASONS,
+  'gh_transient',
   'receipt_unreachable',
   'shared_spec_unavailable',
   'shared_spec_changed',
@@ -59,18 +73,6 @@ const WAIT_REASONS = new Set([
  * @type {ReadonlySet<string>}
  */
 const PERMANENT_REASONS = new Set(['no_progress']);
-
-/**
- * The admission badges D4 clears on the workspace's next successful bd read:
- * the `transient` reasons an admission check records.
- *
- * @type {ReadonlyArray<string>}
- */
-export const TRANSIENT_ADMISSION_REASONS = Object.freeze([
-  'bd_snapshot_failed',
-  'gh_unavailable',
-  'git_error'
-]);
 
 /**
  * Default delay before the next automatic resume after the 1st, 2nd and 3rd

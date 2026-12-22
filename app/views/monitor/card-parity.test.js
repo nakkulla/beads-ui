@@ -197,6 +197,24 @@ test('Worker와 모니터가 같은 시작 대기 줄과 지금 시작 버튼을
   }
 });
 
+test('자동 진행이 꺼진 저장소의 대기 행에 두 탭이 같은 지금 시작 버튼을 그린다 (UI-jkn9)', async () => {
+  const { worker, monitor } = await drawBothTabs(undefined, {
+    auto_advance: false
+  });
+
+  const buttons = [worker, monitor].map((tab) => {
+    const button = cardsByBead(tab)
+      .get('Q-1')
+      ?.querySelector('[data-action="queue-start-now"]');
+    return [button?.textContent?.trim(), button?.getAttribute('title')];
+  });
+
+  expect(buttons).toEqual([
+    ['지금 시작', '자동 진행은 꺼 둔 채 이 항목만 지금 실행합니다'],
+    ['지금 시작', '자동 진행은 꺼 둔 채 이 항목만 지금 실행합니다']
+  ]);
+});
+
 /** @param {boolean} [restore] */
 async function drawDeploymentQueue(restore = false) {
   const { deploymentFixture } =

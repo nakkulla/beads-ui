@@ -15,7 +15,7 @@ import { showToast } from '../utils/toast.js';
 
 /**
  * @typedef {{ key: string, pct: number, resetsAt: string }} UsageWindow
- * @typedef {{ key: string, number: number, email: string, policy_email: string | null, alias: string | null, plan: string | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean, isolated?: boolean }} UsageAccount
+ * @typedef {{ key: string, number: number, email: string, policy_email: string | null, alias: string | null, plan: string | null, lastPlan: { value: string, observedAt: string } | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean, isolated?: boolean }} UsageAccount
  * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean, provision?: boolean }} AccountCapabilities
  * @typedef {'session'|'both'} ClaudeReloginSteps
  * @typedef {{ steps?: ClaudeReloginSteps, key?: string, active?: true, email?: string, prepare?: true, machine?: true }} LoginOptions
@@ -700,6 +700,7 @@ function normalizeAccountRow(input) {
   if (typeof row.active !== 'boolean' || !Array.isArray(row.windows)) {
     return null;
   }
+  const observed_at = utcTimestampOf(row.lastPlan?.observedAt);
   return {
     key:
       typeof row.key === 'string' && row.key.length > 0 ? row.key : row.email,
@@ -712,6 +713,10 @@ function normalizeAccountRow(input) {
     alias:
       typeof row.alias === 'string' && row.alias.length > 0 ? row.alias : null,
     plan: typeof row.plan === 'string' && row.plan.length > 0 ? row.plan : null,
+    lastPlan:
+      observed_at && typeof row.lastPlan.value === 'string'
+        ? { value: row.lastPlan.value, observedAt: observed_at }
+        : null,
     active: row.active,
     status: row.status,
     windows: normalizeWindows(row.windows),
@@ -720,20 +725,20 @@ function normalizeAccountRow(input) {
       typeof row.ageSeconds === 'number' && Number.isFinite(row.ageSeconds)
         ? row.ageSeconds
         : null,
-    loginExpiresAt: loginExpiresAtOf(row.loginExpiresAt),
+    loginExpiresAt: utcTimestampOf(row.loginExpiresAt),
     loginHeld: row.loginHeld === true,
     ...(typeof row.isolated === 'boolean' ? { isolated: row.isolated } : {})
   };
 }
 
 /**
- * A row's login expiry kept only as a UTC timestamp naming a real calendar
+ * Keep only a UTC timestamp naming a real calendar
  * instant, else null; `Date.parse` alone rolls `2026-02-29` over to March 1.
  *
  * @param {unknown} input
  * @returns {string | null}
  */
-function loginExpiresAtOf(input) {
+function utcTimestampOf(input) {
   if (typeof input !== 'string' || !UTC_TIMESTAMP_RE.test(input)) {
     return null;
   }
@@ -1042,6 +1047,7 @@ export function createUsageMeter(mount_element, options = {}) {
   let departure_refresh_pending = false;
   /** @type {HTMLElement | null} */
   let layer_element = null;
+  let sheet_open = false;
   const doc = mount_element.ownerDocument;
   /**
    * What the header last drew, as {@link headerSignature}; `''` once the empty
@@ -1123,6 +1129,10 @@ export function createUsageMeter(mount_element, options = {}) {
     for (const provider_key of [...manage_providers]) {
       endManage(provider_key);
     }
+    if (sheet_open) {
+      focusToggle();
+      sheet_open = false;
+    }
     open_provider = null;
     claude_relogin_target = null;
     document.removeEventListener('mousedown', onDocMousedown);
@@ -1180,8 +1190,21 @@ export function createUsageMeter(mount_element, options = {}) {
     renderProviders();
   }
 
-  /** Close the mobile bottom sheet from its scrim. */
-  function onScrimMousedown() {
+  /** Return without scrolling the document to the sticky header. */
+  function focusToggle() {
+    const toggle = /** @type {HTMLButtonElement|null} */ (
+      mount_element.querySelector('.usage-meter__toggle[aria-expanded="true"]')
+    );
+    toggle?.focus({ preventScroll: true });
+  }
+
+  /**
+   * Keep the scrim's mousedown from undoing focus restoration.
+   *
+   * @param {MouseEvent} event
+   */
+  function dismissSheet(event) {
+    event.preventDefault();
     closeCard();
     renderProviders();
   }
@@ -2823,7 +2846,9 @@ export function createUsageMeter(mount_element, options = {}) {
           >${name}</span
         >
         ${account.plan === null
-          ? ''
+          ? provider.key === 'codex' && !account.lastPlan
+            ? html`<span class="usage-meter__account-tag">미확인</span>`
+            : ''
           : html`<span class="usage-meter__account-tag">${account.plan}</span>`}
         ${account.active
           ? html`<span
@@ -2849,6 +2874,16 @@ export function createUsageMeter(mount_element, options = {}) {
               ${row_switching ? '전환 중…' : '전환'}
             </button>`}
       </div>
+      ${provider.key === 'codex' && !account.plan && account.lastPlan
+        ? html`<div class="usage-meter__last-plan">
+            마지막 확인 · ${account.lastPlan.value} ·
+            <time datetime=${account.lastPlan.observedAt}
+              >${new Date(account.lastPlan.observedAt).toLocaleString(
+                'ko-KR'
+              )}</time
+            >
+          </div>`
+        : ''}
       ${account.active && return_text
         ? html`<p
             class="usage-meter__account-message"
@@ -3363,14 +3398,27 @@ export function createUsageMeter(mount_element, options = {}) {
    * @param {number} now_ms
    */
   function renderCard(entry, now_ms) {
+    const note = '전환은 새로 시작하는 세션부터 적용됩니다.';
     return html`<div
       class="usage-meter__card"
       id=${CARD_ID}
       role="dialog"
       aria-label=${`${entry.provider.label} 계정 사용량`}
     >
-      ${renderSection(entry.provider, entry.snapshot, now_ms)}
-      <p class="usage-meter__note">전환은 새로 시작하는 세션부터 적용됩니다.</p>
+      <div class="usage-meter__sheet-head">
+        <button
+          type="button"
+          class="op-btn usage-meter__sheet-close"
+          aria-label="계정 창 닫기"
+          @click=${dismissSheet}
+        >
+          닫기
+        </button>
+      </div>
+      <div class="usage-meter__content">
+        ${renderSection(entry.provider, entry.snapshot, now_ms)}
+        <p class="usage-meter__note">${note}</p>
+      </div>
     </div>`;
   }
 
@@ -3449,11 +3497,29 @@ export function createUsageMeter(mount_element, options = {}) {
       html`<div
           class="usage-meter__scrim"
           aria-hidden="true"
-          @mousedown=${onScrimMousedown}
+          @mousedown=${dismissSheet}
         ></div>
         ${renderCard(entry, now_ms)}`,
       layer
     );
+    const mobile = window.matchMedia?.('(max-width: 640px)').matches === true;
+    if (mobile !== sheet_open) {
+      sheet_open = mobile;
+      const close = /** @type {HTMLButtonElement} */ (
+        layer.querySelector('.usage-meter__sheet-close')
+      );
+      if (mobile) {
+        // A width change must not pull focus out of a field the user is in.
+        if (!layer.contains(doc.activeElement)) {
+          close.focus({ preventScroll: true });
+        }
+      } else if (
+        doc.activeElement === close ||
+        doc.activeElement === doc.body
+      ) {
+        focusToggle();
+      }
+    }
   }
 
   function cancelProviderWork() {
@@ -3569,6 +3635,27 @@ export function createUsageMeter(mount_element, options = {}) {
     provider_settled.add(key);
     provider_status.delete(key);
     if (read.kind === 'ok') {
+      if (key === 'codex') {
+        const previous = provider_snapshots.get(key);
+        for (const account of read.snapshot.accounts) {
+          if (account.plan || !account.lastPlan) {
+            continue;
+          }
+          const prior = previous?.accounts.find(
+            (row) => row.key === account.key
+          )?.lastPlan;
+          if (prior) {
+            const delta =
+              Date.parse(prior.observedAt) -
+              Date.parse(account.lastPlan.observedAt);
+            if (delta > 0) {
+              account.lastPlan = prior;
+            } else if (delta === 0 && prior.value !== account.lastPlan.value) {
+              account.lastPlan = null;
+            }
+          }
+        }
+      }
       const active = read.snapshot.accounts.filter((account) => account.active);
       if (active.length === 1 && read.snapshot.active_state !== 'unknown') {
         const identity = JSON.stringify([active[0].key, active[0].email]);

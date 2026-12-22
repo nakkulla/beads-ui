@@ -73,7 +73,7 @@ const AUTH_PATTERN =
   /HTTP 40[13]\b|returned error: 40[13]\b|bad credentials|gh auth login|authentication failed|permission denied|could not read username|terminal prompts disabled|publickey|credential/i;
 
 const NETWORK_PATTERN =
-  /dial tcp|i\/o timeout|tls handshake timeout|connection (?:timed out|reset|refused)|could not resolve host|network is unreachable|operation timed out|early eof|remote end hung up unexpectedly|error connecting to|context deadline exceeded|HTTP 5\d\d\b|returned error: 5\d\d\b/i;
+  /dial tcp|i\/o timeout|tls handshake timeout|connection (?:timed out|reset|refused)|could not resolve host|no such host|temporary failure in name resolution|\b(?:EAI_AGAIN|ENOTFOUND)\b|network is unreachable|operation timed out|early eof|remote end hung up unexpectedly|error connecting to|context deadline exceeded|HTTP 5\d\d\b|returned error: 5\d\d\b/i;
 
 /**
  * Classify a failed GitHub call from its output WITHOUT retaining that output
@@ -341,7 +341,7 @@ export function createGh(deps = {}) {
    * authenticated CLI can be logged out or have its token revoked under us just
    * as an unusable one can be repaired.
    *
-   * @type {{ ok: boolean, reason: string, at: number } | null}
+   * @type {{ result: GhResult<true>, at: number } | null}
    */
   let availability = null;
 
@@ -1218,28 +1218,25 @@ export function createGh(deps = {}) {
      */
     async checkAvailability() {
       const at = now();
-      if (availability && availability.ok) {
-        if (at - availability.at < AVAILABILITY_OK_TTL_MS) {
-          return { state: 'ok', data: true };
+      if (availability) {
+        const ttl =
+          availability.result.state === 'ok'
+            ? AVAILABILITY_OK_TTL_MS
+            : AVAILABILITY_RETRY_MS;
+        if (at - availability.at < ttl) {
+          return { ...availability.result };
         }
-      } else if (availability && at - availability.at < AVAILABILITY_RETRY_MS) {
-        return { state: 'error', reason: availability.reason };
       }
-      /** @type {{ code: number, stdout: string, stderr: string }} */
-      let r;
+      /** @type {GhResult<true>} */
+      let result;
       try {
-        r = await run(['auth', 'status'], {});
+        const r = await run(['auth', 'status'], {});
+        result = r.code === 0 ? { state: 'ok', data: true } : exitError(r);
       } catch {
-        availability = { ok: false, reason: 'gh_spawn_failed', at };
-        return { state: 'error', reason: 'gh_spawn_failed' };
+        result = { state: 'error', reason: 'gh_spawn_failed' };
       }
-      if (r.code !== 0) {
-        const reason = exitReason(r.code);
-        availability = { ok: false, reason, at };
-        return { state: 'error', reason };
-      }
-      availability = { ok: true, reason: 'ok', at };
-      return { state: 'ok', data: true };
+      availability = { result, at };
+      return { ...result };
     }
   };
 }

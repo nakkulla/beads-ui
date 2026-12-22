@@ -393,6 +393,19 @@ export function createActionFeedback(currentRoot, refresh) {
           if (outcome === 'failed') {
             status.show('일시정지 실패', false);
           } else if (
+            type === 'worker-cleanup-retry' &&
+            !result?.conflict &&
+            [
+              'condition_wait',
+              'failed',
+              'unknown',
+              'pending',
+              'succeeded'
+            ].includes(result?.outcome)
+          ) {
+            // Both tabs show the detailed retry outcome in cleanup-retry.js.
+            status.complete('');
+          } else if (
             outcome === 'unconfirmed' ||
             result?.code === 'unconfirmed' ||
             result?.status === 'unconfirmed'
@@ -407,6 +420,8 @@ export function createActionFeedback(currentRoot, refresh) {
             result?.withdrawn === false ||
             result?.settled === false ||
             result?.retried === false ||
+            (type === 'worker-cleanup-retry' &&
+              result?.outcome === 'refused') ||
             result?.sent === false ||
             (result?.launched === false &&
               !body.precheck &&

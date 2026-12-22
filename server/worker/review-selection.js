@@ -273,13 +273,14 @@ function findingCounts(body) {
  * @param {ReviewSelection['gate']} gate
  * @param {any} defaults
  * @param {{impl_head?:string|null,spec_stale?:boolean}} targets
+ * @param {boolean} [resume]
  * @returns {ReviewSelection|null} */
-function selectionFor(issue, gate, defaults, targets) {
+function selectionFor(issue, gate, defaults, targets, resume = false) {
   const md = issue.metadata;
   const step = gate === 'implementation' ? 'impl' : gate;
   const key = step + '_review';
   const choice = md[key + '_selection'];
-  const revisions = md.review_authorship[gate];
+  const history = md.review_authorship[gate];
   if (
     !object(choice) ||
     Object.keys(choice).length !== SELECTION_FIELDS.length ||
@@ -288,7 +289,22 @@ function selectionFor(issue, gate, defaults, targets) {
     choice.gate !== gate ||
     !Number.isSafeInteger(choice.round) ||
     choice.round < 1 ||
-    !validHistory(gate, revisions) ||
+    !validHistory(gate, history)
+  ) {
+    return null;
+  }
+  // A repair can advance authorship before the verdict is recorded. Only
+  // resume may inspect the earlier request after validating the full chain.
+  const revisions = resume
+    ? history.slice(
+        0,
+        history.findIndex(
+          (/** @type {any} */ row) => row.anchor === choice.anchor
+        ) + 1
+      )
+    : history;
+  if (
+    !revisions.length ||
     choice.anchor !== revisions.at(-1).anchor ||
     !(gate === 'plan' ? DRAFT : COMMIT).test(choice.anchor) ||
     (gate === 'spec' && targets.spec_stale) ||
@@ -450,9 +466,10 @@ function selectionFor(issue, gate, defaults, targets) {
 }
 
 /** @param {any} issue
- * @param {{impl_head?:string|null,spec_stale?:boolean}} [targets]
+ * @param {{impl_head?:string|null,spec_stale?:boolean}} targets
+ * @param {boolean} resume
  * @returns {ReviewSelection[]} */
-export function reviewSelections(issue, targets = {}) {
+function readSelections(issue, targets, resume) {
   if (
     issue?.metadata?.review_authorship?.version !== 1 ||
     !reviewAutoSupport().selection
@@ -460,16 +477,32 @@ export function reviewSelections(issue, targets = {}) {
     return [];
   }
   return GATES.flatMap((gate) => {
+    if (resume && gate !== 'implementation') {
+      return [];
+    }
     try {
       const entry = selectionFor(
         issue,
         gate,
         loadExecutionDefaults().session,
-        targets
+        targets,
+        resume
       );
       return entry ? [entry] : [];
     } catch {
       return [];
     }
   });
+}
+
+/** @param {any} issue */
+export function implementationReviewForResume(issue) {
+  return readSelections(issue, {}, true)[0] ?? null;
+}
+
+/** @param {any} issue
+ * @param {{impl_head?:string|null,spec_stale?:boolean}} [targets]
+ * @returns {ReviewSelection[]} */
+export function reviewSelections(issue, targets = {}) {
+  return readSelections(issue, targets, false);
 }

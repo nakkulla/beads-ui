@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { gradeEdit, gradeRequest } from '../../test/controller-grade.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { reviewFixture } from '../../test/review-selection-fixture.js';
 import { createExecPresetStore } from '../exec-preset-store.js';
 import {
   createDifficultyRequests,
@@ -577,6 +578,114 @@ test('reuses recorded workspace implementation and review defaults only on resum
   });
   expect(next.exec.difficulty.values.impl_review_model).toBe('fable');
   expect(unavailable.exec.difficulty.session_read_failed).toBe(true);
+});
+
+test('keeps workspace review sources only for the matching frozen request', () => {
+  const { metadata, record } = reviewFixture();
+  Object.assign(record, {
+    model_source: 'workspace_kv',
+    excluded_runtimes: [],
+    quota: 'not_checked'
+  });
+  record.sources.model = 'workspace_kv';
+  record.sources.speed = 'workspace_kv';
+  const assignment = {
+    settings: { impl_runtime: 'codex' },
+    values: {
+      impl_review_model: 'opus',
+      impl_review_effort: 'auto',
+      impl_review_speed: 'fast'
+    },
+    sources: {
+      impl_review_model: 'workspace',
+      impl_review_effort: 'workspace',
+      impl_review_speed: 'workspace'
+    },
+    route: 'spec_backed',
+    reused: true
+  };
+  /** @param {string} id */
+  const resume = (id) =>
+    JSON.parse(
+      recommendationEnv(assignment, 'A-1', 'retry', { id, metadata })
+        .BDUI_EXECUTION_RECOMMENDATION
+    ).settings;
+
+  const pinned = resume('A-1');
+  const other = resume('A-2');
+  Object.assign(record, { model_token: 'fable', model_id: 'fable' });
+  const mismatch = resume('A-1');
+  Object.assign(record, { model_token: 'opus', model_id: 'opus' });
+  metadata.impl_review_model = 'opus';
+  const explicit = resume('A-1');
+  delete metadata.impl_review_model;
+  record.model_source = 'execution_recommendation';
+  record.sources.model = record.model_source;
+  const different_source = resume('A-1');
+
+  expect(pinned).toEqual(assignment.settings);
+  expect(other).toEqual({
+    ...assignment.settings,
+    impl_review_model: 'opus',
+    impl_review_speed: 'fast'
+  });
+  expect(mismatch).toEqual(other);
+  expect(explicit).toEqual(other);
+  expect(different_source).toEqual(other);
+});
+
+test('checks the entire writing chain when resuming a review comment before stats', () => {
+  const { metadata, record, anchor, revision } = reviewFixture();
+  record.sources.speed = 'execution_recommendation';
+  Object.assign(record, {
+    effort: 'medium',
+    effort_source: 'workspace_kv',
+    risk: []
+  });
+  const repair = { ...revision, anchor: 'c'.repeat(40), previous: anchor };
+  metadata.review_authorship.implementation.push(repair);
+  const issue = {
+    id: 'A-1',
+    metadata: { ...metadata, impl_review_model: 'auto' },
+    comments: [
+      {
+        text:
+          '## 🔎 리뷰 결과 · impl · r1\nVERDICT: REVISE\nanchor: ' +
+          anchor +
+          '\n\n1. blocking | file | problem | fix'
+      }
+    ]
+  };
+  const assignment = {
+    settings: { impl_review_speed: 'fast' },
+    values: {
+      impl_review_model: 'auto',
+      impl_review_effort: 'medium',
+      impl_review_speed: 'fast'
+    },
+    sources: {
+      impl_review_model: 'manual',
+      impl_review_effort: 'workspace',
+      impl_review_speed: 'auto'
+    },
+    route: 'spec_backed',
+    reused: true
+  };
+  const resume = () =>
+    JSON.parse(
+      recommendationEnv(assignment, issue.id, 'retry', issue)
+        .BDUI_EXECUTION_RECOMMENDATION
+    ).settings;
+
+  const original = resume();
+  repair.previous = 'f'.repeat(40);
+  const broken = resume();
+
+  expect(original).toEqual(assignment.settings);
+  expect(broken).toEqual({
+    impl_review_effort: 'medium',
+    impl_review_speed: 'fast'
+  });
 });
 
 test('reconciles a lost manual set and clear by reading back each exact patch after restart', async (context) => {

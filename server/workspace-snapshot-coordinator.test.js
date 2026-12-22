@@ -4,7 +4,10 @@ import {
   normalizeBdIssueList,
   normalizeBdReadyExplain
 } from './bd-json.js';
-import { createWorkspaceSnapshotCoordinator } from './workspace-snapshot-coordinator.js';
+import {
+  createWorkspaceSnapshotCoordinator,
+  workspaceSnapshotStats
+} from './workspace-snapshot-coordinator.js';
 
 const ALL_ARGS = [
   'list',
@@ -938,5 +941,63 @@ describe('workspace snapshot blocks indexes (UI-d13v §3.2)', () => {
       ['ROOT', [{ issue_id: 'A', type: 'discovered-from' }]],
       ['B', [{ issue_id: 'A', type: 'related' }]]
     ]);
+  });
+});
+
+describe('workspaceSnapshotStats', () => {
+  /**
+   * @param {string} workspace
+   * @param {string} cause
+   */
+  function rowFor(workspace, cause) {
+    return workspaceSnapshotStats().causes.find(
+      (row) => row.workspace === workspace && row.cause === cause
+    );
+  }
+
+  test('counts a started generation under its cause', async () => {
+    const coordinator = createWorkspaceSnapshotCoordinator({
+      cwd: '/workspace/stats-start',
+      runBdJsonProjected: createRunner(successfulGeneration([{ id: 'A' }]))
+    });
+
+    await coordinator.request('monitor-runnable');
+
+    expect(rowFor('/workspace/stats-start', 'monitor-runnable')).toMatchObject({
+      starts: 1,
+      joins: 0
+    });
+  });
+
+  test('counts a request that joins a running generation', async () => {
+    const coordinator = createWorkspaceSnapshotCoordinator({
+      cwd: '/workspace/stats-join',
+      runBdJsonProjected: createRunner(successfulGeneration([{ id: 'A' }]))
+    });
+
+    const first = coordinator.request('wait-judge');
+    const second = coordinator.request('shared-peer');
+    await Promise.all([first, second]);
+
+    expect(rowFor('/workspace/stats-join', 'shared-peer')).toMatchObject({
+      starts: 0,
+      joins: 1
+    });
+  });
+
+  test('counts mutation signals per workspace', () => {
+    const coordinator = createWorkspaceSnapshotCoordinator({
+      cwd: '/workspace/stats-signal',
+      runBdJsonProjected: createRunner([])
+    });
+
+    coordinator.signalMutation();
+    coordinator.signalMutation();
+
+    expect(
+      workspaceSnapshotStats().mutation_signals.find(
+        (row) => row.workspace === '/workspace/stats-signal'
+      )
+    ).toMatchObject({ count: 2 });
   });
 });

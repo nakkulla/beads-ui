@@ -2,11 +2,12 @@ import {
   bdHealthSnapshot,
   resolveBdWorkspaceIdentity
 } from './bd-capability.js';
-import { runBd, runBdJson } from './bd.js';
+import { bdCommandStats, runBd, runBdJson } from './bd.js';
 import { resolveWorkspaceDatabase } from './db.js';
 import { MANUAL_MERGE_CONTINUATION } from './worker/queue-store.js';
 import { recordMigrationPending } from './worker/record-retention.js';
 import { getWorkerRuntime } from './worker/runtime.js';
+import { workspaceSnapshotStats } from './workspace-snapshot-coordinator.js';
 import { startPhase } from './ws/request-timing.js';
 
 /**
@@ -205,7 +206,15 @@ export async function checkHealth(options = {}) {
     ok: bd && db && records,
     checks,
     runtime,
-    diagnostics: { bd: capability.diagnostics }
+    diagnostics: {
+      bd: {
+        ...capability.diagnostics,
+        activity: {
+          commands: bdCommandStats(),
+          snapshots: workspaceSnapshotStats()
+        }
+      }
+    }
   };
 }
 

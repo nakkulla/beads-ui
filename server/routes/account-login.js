@@ -46,6 +46,7 @@ import {
   listAccountsFresh as listClaudeAccountsFresh,
   resolveCswapPath
 } from './claude-usage.js';
+import { codexLoginOf } from './codex-plan.js';
 import {
   invalidateCache as invalidateCodexUsageCache,
   listAccountsFresh as listCodexAccountsFresh
@@ -206,7 +207,6 @@ const OUTPUT_MAX = 64 * 1024;
 const TOOL_TIMEOUT_MS = 30_000;
 const TMUX_TIMEOUT_MS = 10_000;
 const PS_TIMEOUT_MS = 5_000;
-const CODEX_AUTH_CLAIM = 'https://api.openai.com/auth';
 const TERMINAL_STATES = ['done', 'failed', 'cancelled', 'expired'];
 /** Server env values the Claude login window mirrors, or unsets when absent. */
 const MIRRORED_CLAUDE_ENV = [
@@ -409,52 +409,10 @@ export function lastJsonObjectOf(captured) {
 }
 
 /**
- * The Codex account identity of a login's `auth.json`: the `id_token`
- * payload, decoded without a signature check because it is only compared
- * against the account list. The key is `user::workspace` exactly as
- * `codex-auth list --json` prints `account_key`.
- *
  * @param {Buffer|string} bytes
- * @returns {{ key: string, email: string|null } | null}
  */
 export function codexIdentityOf(bytes) {
-  /** @type {unknown} */
-  let doc;
-  try {
-    doc = JSON.parse(String(bytes));
-  } catch {
-    return null;
-  }
-  if (!isRecord(doc) || !isRecord(doc.tokens)) {
-    return null;
-  }
-  const id_token = nonEmptyString(doc.tokens.id_token);
-  const parts = id_token ? id_token.split('.') : [];
-  if (parts.length < 2) {
-    return null;
-  }
-  /** @type {unknown} */
-  let payload;
-  try {
-    payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-  } catch {
-    return null;
-  }
-  if (!isRecord(payload)) {
-    return null;
-  }
-  const claim = isRecord(payload[CODEX_AUTH_CLAIM])
-    ? payload[CODEX_AUTH_CLAIM]
-    : {};
-  const user =
-    nonEmptyString(claim.chatgpt_user_id) ?? nonEmptyString(claim.user_id);
-  const workspace =
-    nonEmptyString(claim.chatgpt_account_id) ??
-    nonEmptyString(doc.tokens.account_id);
-  if (!user || !workspace) {
-    return null;
-  }
-  return { key: `${user}::${workspace}`, email: nonEmptyString(payload.email) };
+  return codexLoginOf(bytes)?.identity ?? null;
 }
 
 /**

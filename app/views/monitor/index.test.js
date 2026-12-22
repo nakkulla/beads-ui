@@ -2166,7 +2166,7 @@ describe('views/monitor 대기 레포 묶음의 레인 (UI-e6hw §4, UI-5cmo §3
       Array.from(ops.querySelectorAll('button')).map((button) =>
         (button.textContent || '').trim()
       )
-    ).toEqual(['✕']);
+    ).toEqual(['지금 시작', '✕']);
   });
 
   test('titles the repo lanes 병렬 and 직렬 N without the repo prefix', () => {
@@ -5873,7 +5873,7 @@ describe('레인 표면 정합 — 접기·제목·조작 (UI-5ksp)', () => {
       Array.from(ops.querySelectorAll('button')).map((b) =>
         (b.textContent || '').trim()
       )
-    ).toEqual(['↑', '↓', '✕']);
+    ).toEqual(['지금 시작', '↑', '↓', '✕']);
   });
 
   test('keeps the cross-repo mutual-wait warning under its serial lane', () => {
@@ -6481,8 +6481,8 @@ describe('views/monitor 숨김과 lifecycle (UI-hhn9 §6)', () => {
 // 막힌 대기 행의 `▶ 재개`는 두 탭이 같은 렌더러를 쓰므로 Monitor에도 선다
 // (UI-01wh §3.6). 다른 점은 어느 저장소의 큐인지를 `root_dir`이 말한다는 것뿐이다.
 
-describe('monitor 자동 진행 꺼짐 대기 행 (UI-3pu9 §4.2)', () => {
-  test('draws no gate chip, grace chip or start-now button', () => {
+describe('monitor 자동 진행 꺼짐 대기 행 (UI-3pu9 §4.2 · UI-jkn9)', () => {
+  test('draws the start-now button without a gate chip or grace chip', () => {
     const { mount, view } = setup({
       workspaces: [
         workspace({ queue: [{ bead_id: 'A-1', added_at: Date.now() }] })
@@ -6498,8 +6498,8 @@ describe('monitor 자동 진행 꺼짐 대기 행 (UI-3pu9 §4.2)', () => {
     expect([
       row.querySelector('.worker-dep--gate'),
       row.querySelector('.worker-dep--grace'),
-      row.querySelector('.worker-mini__start-now')
-    ]).toEqual([null, null, null]);
+      row.querySelector('.worker-mini__start-now')?.textContent?.trim()
+    ]).toEqual([null, null, '지금 시작']);
   });
 
   test('keeps the grace chip and start-now button when the repo auto-advances', () => {

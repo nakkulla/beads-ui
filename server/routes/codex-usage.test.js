@@ -1,8 +1,12 @@
 import express from 'express';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
 import { createServer } from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { codexAccountAuthFile } from '../worker/codex-account-home.js';
 import {
   __resetCacheForTest,
   createCodexAuthRunner,
@@ -116,15 +120,17 @@ function listSnapshot(accounts, active_account_key = 'account-1') {
  * @param {() => Promise<{ code: number, stdout: string, stderr: string }>} runCodexAuth
  * @param {() => number} [now]
  * @param {() => Record<string, { targets: { account: string, detail: string }[] }>} [readProviderHolds]
+ * @param {string} [codex_root]
  */
-async function requestUsage(runCodexAuth, now, readProviderHolds) {
+async function requestUsage(runCodexAuth, now, readProviderHolds, codex_root) {
   const app = express();
   app.get(
     '/api/codex-usage',
     createCodexUsageHandler({
       runCodexAuth,
       now: now || (() => 1_786_334_400_000),
-      readProviderHolds
+      readProviderHolds,
+      codex_root
     })
   );
   const server = createServer(app);
@@ -148,6 +154,52 @@ async function requestUsage(runCodexAuth, now, readProviderHolds) {
     await new Promise((resolve) => server.close(() => resolve(undefined)));
   }
 }
+
+test('adds only dated login evidence to the display response for an unknown plan', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'usage-plan-'));
+  const key = 'user::ws';
+  const row = accountRow({ account_key: key, plan: ' UNKNOWN ' });
+  const run = vi.fn(async () => ({
+    code: 0,
+    stdout: JSON.stringify(listSnapshot([row], key)),
+    stderr: ''
+  }));
+  const claims = {
+    iat: 1_700_000_000,
+    exp: 1_700_000_100,
+    'https://api.openai.com/auth': {
+      chatgpt_user_id: 'user',
+      chatgpt_account_id: 'ws',
+      chatgpt_plan_type: 'self_serve_business_prolite'
+    }
+  };
+  const id_token = `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`;
+  try {
+    await fs.mkdir(path.join(root, 'accounts'));
+    await fs.writeFile(
+      codexAccountAuthFile(root, key),
+      JSON.stringify({ tokens: { id_token, access_token: 'private' } })
+    );
+
+    const { body } = await requestUsage(run, undefined, () => ({}), root);
+
+    expect(body.accounts[0]).toEqual({
+      ...normalizeCodexUsage(listSnapshot([row], key), () => 1_786_334_400_000)
+        .accounts?.[0],
+      plan: null,
+      lastPlan: {
+        value: 'self_serve_business_prolite',
+        observedAt: '2023-11-14T22:13:20.000Z'
+      }
+    });
+    expect(
+      await listAccounts({ runCodexAuth: run, now: () => 1_786_334_400_000 })
+    ).toMatchObject({ accounts: [{ plan: ' UNKNOWN ' }] });
+    expect(run).toHaveBeenCalledTimes(1);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
 
 test('overlays current Codex credential holds on a cached usage response', async () => {
   const accounts = [

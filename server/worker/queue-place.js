@@ -33,6 +33,7 @@ import { checkWorkerQueueAdmission, tickWorkerQueue } from './attach.js';
 import { resolveSourceId } from './authoring-evidence.js';
 import { authoringFailure } from './authoring-placement.js';
 import { beadDeferLockKey } from './bead-defer.js';
+import { TRANSIENT_ADMISSION_REASONS } from './continuation-refusal.js';
 import { isImplementationSource } from './implementation-attempt.js';
 import { actionKeys } from './queue-actions.js';
 import {
@@ -52,9 +53,7 @@ import {
 
 const log = debug('worker:queue-place');
 export const ADMISSION_LOOKUP_FAILURES = new Set([
-  'bd_snapshot_failed',
-  'gh_unavailable',
-  'git_error',
+  ...TRANSIENT_ADMISSION_REASONS,
   'base_unresolved:git_error',
   'base_unresolved:fetch'
 ]);
@@ -528,6 +527,12 @@ function settleAdmission(
   admission,
   store = queueStore()
 ) {
+  if (admission.github_wait) {
+    return store.recordAdmission(workspace_key, {
+      bead_id,
+      reason: 'gh_transient'
+    });
+  }
   return admission.stale
     ? store.recordAdmission(workspace_key, {
         bead_id,

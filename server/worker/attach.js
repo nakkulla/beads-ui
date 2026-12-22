@@ -1184,7 +1184,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   // fail-closed `gh_unavailable` check: a workspace whose `gh` cannot observe a
   // PR can never produce a success verdict, so it must not dispatch at all.
   const gh = options.gh || runtime.gh;
-  const ghAvailable = async () => (await gh.checkAvailability()).state === 'ok';
+  const ghAvailable = () => gh.checkAvailability();
   const admission = options.admission || {
     /**
      * @param {import('./scheduler.js').BeadSnapshot} snap

@@ -541,6 +541,19 @@ describe('프리셋 값 편집 (UI-c6hsz)', () => {
     }
   );
 
+  test('names the reviewer runtime without a model', () => {
+    mount(SNAPSHOT);
+
+    button('preset-create').click();
+
+    const labels = Array.from(
+      select('impl_review_runtime').options,
+      (option) => [option.value, option.textContent?.trim()]
+    );
+    expect(labels).toContainEqual(['codex', 'codex']);
+    expect(labels).toContainEqual(['auto', '자동(auto) · 실행 도구와 모델']);
+  });
+
   test('links automatic reviewer to its filter without persisting a runtime', async () => {
     const { transport } = mount(SNAPSHOT);
     button('preset-create').click();

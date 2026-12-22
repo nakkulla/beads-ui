@@ -6,6 +6,52 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
+test.each([
+  ['condition_wait', false, ''],
+  ['failed', false, ''],
+  ['unknown', false, ''],
+  ['refused', false, '요청 거절'],
+  ['conflict', false, '다른 변경'],
+  ['pending', true, ''],
+  ['succeeded', true, '']
+])(
+  'releases cleanup retry for %s without repeating the request',
+  async (outcome, retried, message) => {
+    const feedback = createActionFeedback(
+      () => '/one',
+      () => true
+    );
+    const send = vi.fn(async () => ({
+      outcome: outcome === 'conflict' ? undefined : outcome,
+      conflict: outcome === 'conflict',
+      retried,
+      pending: outcome === 'pending',
+      reason: retried ? null : 'deploy'
+    }));
+    const submit = feedback.wrap(send);
+    const button = document.createElement('button');
+    document.body.append(button);
+    button.onclick = () => {
+      void submit('worker-cleanup-retry', {
+        bead_id: 'a',
+        expected_revision: 1
+      });
+    };
+
+    button.click();
+    button.click();
+    await Promise.resolve();
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(button.hasAttribute('aria-busy')).toBe(false);
+    if (message) {
+      expect(document.body.textContent).toContain(message);
+    } else {
+      expect(document.body.textContent).toBe('');
+    }
+  }
+);
+
 /** @param {Record<string, unknown>} reply */
 function requestPause(reply) {
   const refresh = vi.fn(() => true);

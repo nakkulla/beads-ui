@@ -161,6 +161,23 @@ describe('GET /healthz', () => {
     expect(body.diagnostics.bd.version).toBe('1.2.0-fork.1');
   });
 
+  test('reports cumulative bd activity in the additive diagnostics', async () => {
+    const { body } = await getHealthz({ bd: true, db: true });
+
+    expect(body.diagnostics.bd.activity).toMatchObject({
+      commands: {
+        since_ms: expect.any(Number),
+        commands: expect.any(Array),
+        callers: expect.any(Array)
+      },
+      snapshots: {
+        since_ms: expect.any(Number),
+        causes: expect.any(Array),
+        mutation_signals: expect.any(Array)
+      }
+    });
+  });
+
   test('reports both producer observations from the dual-mode probe', async () => {
     const { body } = await getHealthz({ bd: true, db: true });
 

@@ -8,12 +8,14 @@ import { controllerAxes, isAutomatic } from './controller-assignment.js';
 import {
   ORCHESTRATION_KEYS,
   QUICK_FIX_LANE_MAP,
+  REVIEW_SPEEDS,
   inferImplRuntime,
   validateImplPresetSettings,
   validateOrchestrationPin
 } from './exec-enums.js';
 import { provenanceMatches } from './execution-defaults.js';
 import { resolveExecSettings } from './policy.js';
+import { implementationReviewForResume } from './review-selection.js';
 
 /** @param {string} value */
 export function digest(value) {
@@ -651,21 +653,76 @@ export function resolveAssignment(
   };
 }
 
+/** Match the request, including "auto", before reusing any of its sources.
+ *
+ * @param {any} assignment
+ * @param {Record<string,any>} issue
+ */
+function matchesReviewRequest(assignment, issue) {
+  const pin = implementationReviewForResume(issue);
+  if (!pin) {
+    return false;
+  }
+  for (const [axis, source] of Object.entries(pin.sources)) {
+    const key = 'impl_review_' + axis;
+    const origin = assignment.sources?.[key];
+    const value = assignment.values?.[key];
+    const explicit = issue.metadata[key];
+    if (explicit !== undefined && (origin !== 'manual' || value !== explicit)) {
+      return false;
+    }
+    if (
+      origin === undefined &&
+      source === 'harness_default' &&
+      value === undefined
+    ) {
+      continue;
+    }
+    const matches_source =
+      (origin === 'workspace' &&
+        source === 'workspace_kv' &&
+        assignment.settings[key] === undefined) ||
+      (origin === 'auto' &&
+        source === 'execution_recommendation' &&
+        assignment.settings[key] === value) ||
+      (origin === 'manual' &&
+        ['bead_metadata', 'current_user'].includes(source));
+    if (
+      !matches_source ||
+      (axis === 'model' &&
+        value !== (pin.model_source === 'auto' ? 'auto' : pin.model_token)) ||
+      (axis === 'effort' &&
+        value !== (pin.effort_source === 'auto' ? 'auto' : pin.effort)) ||
+      (axis === 'speed' && !REVIEW_SPEEDS.includes(value))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** @param {any} assignment
  * @param {string} issue_id
  * @param {string} attempt_id
+ * @param {Record<string,any>|null} [issue]
  * @returns {Record<string,string>}
  */
-export function recommendationEnv(assignment, issue_id, attempt_id) {
+export function recommendationEnv(assignment, issue_id, attempt_id, issue) {
   if (!installation || !assignment?.settings) {
     return {};
   }
   const execution = installation.contract.execution;
+  const pinned =
+    assignment.reused &&
+    issue?.id === issue_id &&
+    matchesReviewRequest(assignment, issue);
   /** @type {Record<string,string>} */
   const settings = {};
   for (const key of execution.settings) {
     const value =
-      assignment.reused && assignment.sources?.[key] === 'workspace'
+      assignment.reused &&
+      assignment.sources?.[key] === 'workspace' &&
+      !(pinned && key.startsWith('impl_review_'))
         ? assignment.values?.[key]
         : assignment.settings[key];
     if (

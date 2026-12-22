@@ -243,6 +243,11 @@ import {
   parsePrUrlStrict,
   readForeignTarget
 } from './foreign-target.js';
+import {
+  GH_CALL_TIMEOUT_MS,
+  classifyGithubFailure,
+  isTransientGithubFailure
+} from './gh.js';
 import * as default_guard_hook from './guard-hook.js';
 import {
   ATTEMPT_PANE_MARKER,
@@ -446,7 +451,11 @@ import {
   readSpecAuthoringReady,
   reserveToolRepair
 } from './spec-authoring.js';
-import { sameStaleIdentity, staleResidueIntact } from './stale-work.js';
+import {
+  sameStaleIdentity,
+  staleResidueIntact,
+  staleResidueIntactAcrossBases
+} from './stale-work.js';
 import {
   STARTUP_WAIT_LABELS,
   isStartupWaitKind,
@@ -715,7 +724,13 @@ const WORKFLOW_MODE_SOURCE_STAMP_COMMAND =
  * @property {boolean} can_backup_fresh
  * @property {StaleWorkIdentity} identity
  */
-/** @typedef {{wait: Attempt, failure: Attempt, identity: StaleWorkIdentity}} PrerequisiteRetry */
+/**
+ * `identities` holds one recorded identity per distinct base in the failure
+ * chain. Records from different bases cannot prove each other's content, so
+ * the dispatch must match the live worktree against every one of them.
+ *
+ * @typedef {{wait: Attempt, failure: Attempt, identities: StaleWorkIdentity[]}} PrerequisiteRetry
+ */
 /**
  * The external-wait resume a residue disposition failure happened inside
  * (UI-68r5 §3.1): its wait and resume mode, so a rerun replays that resume.
@@ -1261,7 +1276,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   readMetadata: (bead_id: string, key: string) => Promise<string|null>,
  *   readMetadataKeys?: (bead_id:string, keys:readonly string[])=>Promise<Record<string,string|null>>,
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
- *   ensureWorkerClaim?: (bead_id:string,actor:string,current?:()=>boolean)=>Promise<boolean>,
+ *   ensureWorkerClaim?: ReturnType<typeof import('./bd-metadata.js').createBdMetadata>['ensureWorkerClaim'],
+ *   proveLegacyClaim?: ReturnType<typeof import('./bd-metadata.js').createBdMetadata>['proveLegacyClaim'],
  *   releaseWorkerClaim?: (bead_id:string,actor:string,current?:()=>boolean)=>Promise<boolean>,
  *   readStatus: (bead_id: string) => Promise<string|null>,
  *   comment?: (bead_id: string, text: string) => Promise<unknown>,
@@ -1433,7 +1449,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * production wiring is the module itself and a test overrides it only to drive
  * an install failure. Every attempt EXCEPT a disposition gets one: a
  * REVISE-disposition session publishes the base as its job.
- * @property {(args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>} [gitRun]
+ * @property {(args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>} [gitRun]
  * The `git` runner the DETECTION layer asks its reachability question with
  * (UI-8mvc §3, UI-1xcd §4), and the one `launchSession` reads an attempt's
  * starting branch tip with. Wired from the attachment's one runner, so the
@@ -6235,7 +6251,7 @@ export function createScheduler(deps) {
     // Armed here rather than at one call site: the scan's admission check
     // reads the same base resolution, so a retry pass can stop on a fetch
     // failure there too, and that refusal must re-arm the wake-up as well.
-    if (reason === 'base_unresolved:fetch') {
+    if (reason === 'base_unresolved:fetch' || reason === 'gh_transient') {
       armFetchRetry(workspace, bead_id);
     }
     const owner =
@@ -6420,6 +6436,22 @@ export function createScheduler(deps) {
     return (
       attempt?.status === 'waiting' &&
       (attempt.cause === 'prerequisite_unmet' ||
+        attempt.cause_detail?.prerequisite_ready === true)
+    );
+  }
+
+  /**
+   * A prerequisite wait the closed sweep already stopped. The stop rewrites
+   * `cause`, so the kept `cause_detail` is what still identifies it.
+   *
+   * @param {Attempt|null|undefined} attempt
+   * @returns {boolean}
+   */
+  function isClosedPrerequisiteStop(attempt) {
+    return (
+      attempt?.status === 'stopped' &&
+      attempt.cause === 'bead_closed' &&
+      (Array.isArray(attempt.cause_detail?.blockers) ||
         attempt.cause_detail?.prerequisite_ready === true)
     );
   }
@@ -6628,9 +6660,16 @@ export function createScheduler(deps) {
     }
     const remote = await deps.gitRun(
       ['ls-remote', '--heads', 'origin', identity.branch],
-      { cwd: repo }
+      { cwd: repo, timeout_ms: GH_CALL_TIMEOUT_MS }
     );
     if (remote.code !== 0) {
+      if (
+        isTransientGithubFailure(
+          classifyGithubFailure(remote.stderr, remote.code)
+        )
+      ) {
+        return 'gh_transient';
+      }
       return 'remote_ref_observe_failed';
     }
     if (remote.stdout.trim().length === 0) {
@@ -8755,6 +8794,11 @@ export function createScheduler(deps) {
           moved = result.ok || moved;
         }
       }
+      const seated = new Set(
+        [...q.queue, ...q.serial_lanes.flatMap((lane) => lane.entries)].map(
+          (entry) => entry && entry.bead_id
+        )
+      );
       for (const [bead_id, status] of Object.entries(statuses)) {
         if (status !== 'closed') {
           continue;
@@ -8762,10 +8806,19 @@ export function createScheduler(deps) {
         const attempt = latestImplementationAttempt(q, bead_id);
         const stopped_recovery =
           attempt?.status === 'stopped' && attempt.cause === 'bead_closed';
+        const recovery =
+          !!attempt?.cause_detail?.recovery &&
+          (attempt.status === 'waiting' || stopped_recovery);
+        // A seated prerequisite wait leaves through the lane sweep below; only
+        // the one with no seat and no Done row has nothing else to retire it.
+        const prerequisite =
+          !recovery &&
+          !seated.has(bead_id) &&
+          (isPrerequisiteWaitAttempt(attempt) ||
+            isClosedPrerequisiteStop(attempt));
         if (
-          !attempt?.cause_detail?.recovery ||
-          (attempt.status !== 'waiting' && !stopped_recovery) ||
-          (stopped_recovery &&
+          (!recovery && !prerequisite) ||
+          ((stopped_recovery || prerequisite) &&
             q.done.some((entry) => entry.bead_id === bead_id))
         ) {
           continue;
@@ -9246,6 +9299,112 @@ export function createScheduler(deps) {
     });
   }
 
+  /** @param {string} workspace */
+  async function localClaimActor(workspace) {
+    const git_user = await deps
+      .gitRun?.(['config', 'user.name'], { cwd: workspace })
+      .catch(() => null);
+    return (
+      process.env.BEADS_ACTOR ||
+      process.env.BD_ACTOR ||
+      (git_user?.code === 0 ? git_user.stdout.trim() : null) ||
+      process.env.USER
+    );
+  }
+
+  /**
+   * A pre-continuity launch could leave a local assignment without claim_actor.
+   * Only the same linked session and an independently dated claim can inherit it.
+   *
+   * @param {string} workspace
+   * @param {Attempt} child
+   * @param {Attempt} prior
+   * @param {Attempt|undefined} origin
+   * @returns {Promise<{reason:string}|{actor?:string,expected?:{updated_at:string}}>}
+   */
+  async function legacyPrerequisiteClaim(workspace, child, prior, origin) {
+    const id = child.bead_id;
+    const issue = await deps.bd.readIssue?.(id).catch(() => null);
+    if (!issue || issue.id !== id) {
+      return { reason: 'claim_read_failed' };
+    }
+    if (!issue.assignee) {
+      return {};
+    }
+    const actor = await localClaimActor(workspace);
+    if (!actor || issue.assignee !== actor) {
+      return { reason: actor ? 'owner_mismatch' : 'claim_unproven' };
+    }
+    const chain = Object.values(deps.store.snapshot(workspace).attempts).filter(
+      (row) => row.bead_id === id && isImplementationSource(row)
+    );
+    if (
+      issue.status !== 'open' ||
+      !issue.updated_at ||
+      !deps.bd.proveLegacyClaim ||
+      !origin ||
+      chain.at(-3)?.attempt_id !== origin.attempt_id ||
+      chain.at(-2)?.attempt_id !== prior.attempt_id ||
+      chain.at(-1)?.attempt_id !== child.attempt_id ||
+      !origin.finished_at ||
+      !prior.started_at ||
+      origin.finished_at > prior.started_at ||
+      origin.worker_claim !== 'released' ||
+      origin.claim_actor ||
+      !prior.session_id ||
+      !prior.runner ||
+      !prior.repo ||
+      !prior.head_oid ||
+      !prior.finished_at ||
+      child.continuation_mode !== 'session' ||
+      prior.continuation_mode !== 'session' ||
+      child.runner !== prior.runner ||
+      child.repo !== prior.repo ||
+      [prior, origin].some(
+        (row) =>
+          !isImplementationSource(row) ||
+          row.bead_id !== id ||
+          row.repo !== prior.repo ||
+          row.runner !== prior.runner ||
+          row.session_id !== prior.session_id ||
+          row.withdrawn ||
+          row.control ||
+          row.dismissed_at ||
+          row.hub_close_intent
+      )
+    ) {
+      return { reason: 'claim_unproven' };
+    }
+    const proven = await deps.bd
+      .proveLegacyClaim(
+        id,
+        actor,
+        issue.updated_at,
+        prior.started_at,
+        prior.finished_at
+      )
+      .catch(() => null);
+    if (!proven) {
+      return {
+        reason: proven === null ? 'claim_read_failed' : 'claim_unproven'
+      };
+    }
+    const owned = await deps.worktree
+      .observeOwnedByBead?.({ repo: prior.repo, bead_id: id })
+      .catch(() => null);
+    if (
+      !owned?.ok ||
+      !owned.present ||
+      !owned.path ||
+      owned.path !== deps.worktree.pathFor?.(prior.repo, id) ||
+      owned.branch !== branchForBead(id) ||
+      owned.head_sha !== prior.head_oid
+    ) {
+      return { reason: 'claim_unproven' };
+    }
+    return { actor, expected: { updated_at: issue.updated_at } };
+  }
+
   /**
    * Take the bead's `in_progress` claim for an implementation dispatch
    * (harness-reduction spec D2).
@@ -9263,7 +9422,7 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} bead_id
    * @param {string} attempt_id
-   * @returns {Promise<{ claimed: boolean, status: string|null }>} The observed
+   * @returns {Promise<{ claimed: boolean, status: string|null, reason?: string }>} The observed
    * status, so the facts card can state it without a second `bd` read.
    */
   async function claimBeadForDispatch(workspace, bead_id, attempt_id) {
@@ -9271,10 +9430,59 @@ export function createScheduler(deps) {
       const q = deps.store.snapshot(workspace);
       const attempt = q.attempts[attempt_id];
       const parent = q.attempts[attempt?.resumed_from];
+      const prerequisite = isPrerequisiteWaitAttempt(parent);
+      const origin = q.attempts[parent?.resumed_from];
+      const currentOwner = (/** @type {any} */ queue) => {
+        const row = queue.attempts[attempt_id];
+        return (
+          !!row &&
+          row.bead_id === bead_id &&
+          (latestImplementationAttempt(queue, bead_id)?.attempt_id ===
+            attempt_id ||
+            queue.attempt_failure_resumes?.[bead_id]?.reservation
+              ?.child_attempt_id === attempt_id) &&
+          !row.withdrawn &&
+          !row.control &&
+          !row.hub_close_intent &&
+          !['pausing', 'paused', 'closing', 'closed'].includes(
+            row.continuity?.phase
+          ) &&
+          (!prerequisite ||
+            (parent.bead_id === bead_id &&
+              parent.repo === row.repo &&
+              !parent.withdrawn &&
+              !parent.control &&
+              !parent.dismissed_at &&
+              row.status === 'running' &&
+              row.resumed_from === parent.attempt_id &&
+              (!q.auto_advance || queue.auto_advance) &&
+              !deps.store.humanWaitBlocked?.(workspace, bead_id) &&
+              !discardActive(queue, { bead_id }) &&
+              isDeepStrictEqual(queue.attempts[parent.attempt_id], parent) &&
+              isDeepStrictEqual(queue.attempts[parent.resumed_from], origin)))
+        );
+      };
+      if (!currentOwner(q)) {
+        return { claimed: false, status: null, reason: 'claim_cancelled' };
+      }
       let actor =
         attempt?.claim_actor ||
         (parent?.bead_id === bead_id ? parent.claim_actor : null) ||
         'bdui-' + attempt_id;
+      let expected;
+      if (prerequisite && !attempt.claim_actor && !parent.claim_actor) {
+        const legacy = await legacyPrerequisiteClaim(
+          workspace,
+          attempt,
+          parent,
+          origin
+        );
+        if ('reason' in legacy) {
+          return { claimed: false, status: null, reason: legacy.reason };
+        }
+        actor = legacy.actor ?? actor;
+        expected = legacy.expected;
+      }
       // Human handoff sets status=open but preserves the previous assignee.
       // Match bd's own configured actor and the verified session reference.
       if (
@@ -9291,32 +9499,15 @@ export function createScheduler(deps) {
           return { claimed: false, status: null };
         }
         if (issue.assignee) {
-          const git_user = await deps
-            .gitRun?.(['config', 'user.name'], { cwd: workspace })
-            .catch(() => null);
-          const local =
-            process.env.BEADS_ACTOR ||
-            process.env.BD_ACTOR ||
-            (git_user?.code === 0 ? git_user.stdout.trim() : null) ||
-            process.env.USER;
+          const local = await localClaimActor(workspace);
           if (!local || issue.assignee !== local) {
             return { claimed: false, status: issue.status };
           }
           actor = local;
         }
       }
-      const currentOwner = (/** @type {any} */ queue) =>
-        latestImplementationAttempt(queue, bead_id)?.attempt_id ===
-          attempt_id ||
-        queue.attempt_failure_resumes?.[bead_id]?.reservation
-          ?.child_attempt_id === attempt_id;
-      if (
-        !attempt ||
-        attempt.withdrawn ||
-        attempt.bead_id !== bead_id ||
-        !currentOwner(q)
-      ) {
-        return { claimed: false, status: null };
+      if (!currentOwner(deps.store.snapshot(workspace))) {
+        return { claimed: false, status: null, reason: 'claim_cancelled' };
       }
       if (
         !attempt.claim_actor &&
@@ -9327,32 +9518,25 @@ export function createScheduler(deps) {
       ) {
         return { claimed: false, status: null };
       }
-      const acquired = await deps.bd.ensureWorkerClaim(bead_id, actor, () => {
-        const live = deps.store.snapshot(workspace);
-        const current = live.attempts[attempt_id];
-        return (
-          !!current &&
-          currentOwner(live) &&
-          !current.withdrawn &&
-          !current.control &&
-          !current.hub_close_intent &&
-          current.claim_actor === actor &&
-          !['pausing', 'paused', 'closing', 'closed'].includes(
-            current.continuity?.phase
-          )
-        );
-      });
-      if (!acquired) {
-        return { claimed: false, status: null };
+      const acquired = await deps.bd.ensureWorkerClaim(
+        bead_id,
+        actor,
+        () => {
+          const live = deps.store.snapshot(workspace);
+          return (
+            currentOwner(live) &&
+            live.attempts[attempt_id].claim_actor === actor
+          );
+        },
+        expected
+      );
+      if (!acquired.claimed) {
+        return { claimed: false, status: null, reason: acquired.reason };
       }
       const live = deps.store.snapshot(workspace);
-      const current = live.attempts[attempt_id];
       if (
-        !current ||
-        current.withdrawn ||
-        current.control ||
-        current.hub_close_intent ||
         !currentOwner(live) ||
+        live.attempts[attempt_id].claim_actor !== actor ||
         !deps.store.updateAttempt(workspace, {
           attempt_id,
           patch: { worker_claim: 'written' }
@@ -28062,6 +28246,7 @@ export function createScheduler(deps) {
       handoff.target?.identity === 'stale_residue:' + failure.attempt_id
         ? { ...queue, interactive_sessions: others }
         : queue;
+    const identities = [identity];
     let expected = failure.attempt_id;
     for (const row of records.reverse()) {
       if (
@@ -28074,11 +28259,15 @@ export function createScheduler(deps) {
       }
       if (!expected) {
         return requiresPrerequisites(row) && row.session_id
-          ? { wait: row, failure, identity }
+          ? { wait: row, failure, identities }
           : null;
       }
       const detail = row.cause_detail;
       const residue = /** @type {StaleResidue|undefined} */ (detail?.residue);
+      const recorded = residue?.identity;
+      const same_base = identities.find(
+        (known) => known.base_oid === recorded?.base_oid
+      );
       if (
         row.attempt_id !== expected ||
         row.status !== 'failed' ||
@@ -28091,13 +28280,20 @@ export function createScheduler(deps) {
         hasFailureResumeLaunchEvidence(evidence, row.attempt_id) ||
         !residue?.can_resume ||
         residue.state !== 'unique' ||
-        !residue.identity ||
+        !recorded ||
         !sameStaleIdentity(
-          { ...identity, base_oid: residue.identity.base_oid },
-          residue.identity
+          same_base ?? {
+            ...identity,
+            base_oid: recorded.base_oid,
+            status_digest: recorded.status_digest
+          },
+          recorded
         )
       ) {
         return null;
+      }
+      if (!same_base) {
+        identities.push(recorded);
       }
       if (detail?.summary === 'prerequisite_unmet' && row.resumed_from) {
         expected = row.resumed_from;
@@ -28767,13 +28963,18 @@ export function createScheduler(deps) {
           retry_options
         );
       }
+      /**
+       * Observe the bead's worktree at a recorded base without removing it.
+       *
+       * @param {string} base
+       */
+      const observeResidueAt = (base) =>
+        /** @type {NonNullable<typeof deps.worktree.removeIfDiscardable>} */ (
+          deps.worktree.removeIfDiscardable
+        )({ repo: snap.repo, bead_id, base, preserve: true });
       feedback.update(progress, { stage: 'worktree' });
       if (stale_context) {
-        // The base may have advanced since the card was recorded. All local
-        // identity fields, including dirty and untracked bytes, must match.
-        const expected_identity = restart_from
-          ? { ...stale_context.identity, base_oid: cut_base }
-          : stale_context.identity;
+        const expected_identity = stale_context.identity;
         if (handoff) {
           const reason = await staleWorkOwnerReason(
             workspace,
@@ -28793,20 +28994,26 @@ export function createScheduler(deps) {
         }
         /** @type {WorktreeObservation} */
         let observed;
+        let intact = false;
         try {
-          observed = await deps.worktree.removeIfDiscardable({
-            repo: snap.repo,
-            bead_id,
-            base: cut_base,
-            preserve: true
-          });
+          observed = await observeResidueAt(cut_base);
+          // Only a restart may cross a base move here. Every other caller
+          // rejudges the residue once at the new base.
+          intact = restart_from
+            ? await staleResidueIntactAcrossBases(
+                expected_identity,
+                observed,
+                cut_base,
+                observeResidueAt
+              )
+            : expected_identity.base_oid === cut_base &&
+              staleResidueIntact(expected_identity, observed);
         } catch {
           await recheckStale(null, 'git_error');
           return;
         }
         if (
-          expected_identity.base_oid !== cut_base ||
-          !staleResidueIntact(expected_identity, observed) ||
+          !intact ||
           typeof expected_identity.worktree_realpath !== 'string' ||
           typeof expected_identity.branch !== 'string'
         ) {
@@ -28847,13 +29054,19 @@ export function createScheduler(deps) {
             'observe_failed'
           );
         }
+        let recovery_intact = true;
+        for (const identity of recovery?.identities ?? []) {
+          recovery_intact &&= await staleResidueIntactAcrossBases(
+            identity,
+            residue,
+            cut_base,
+            observeResidueAt
+          ).catch(() => false);
+        }
         if (
           recovery &&
           (residue.state !== 'unique' ||
-            !staleResidueIntact(
-              { ...recovery.identity, base_oid: cut_base },
-              residue
-            ) ||
+            !recovery_intact ||
             matchingResidueAttempt(residue, bead_id, resume_candidates)
               ?.attempt_id !== recovery.wait.attempt_id)
         ) {
@@ -29316,7 +29529,7 @@ export function createScheduler(deps) {
           attempt_id,
           patch: {
             status: 'failed',
-            cause: 'bead_claim_failed',
+            cause: claim.reason || 'bead_claim_failed',
             finished_at: now()
           }
         });
@@ -30197,6 +30410,10 @@ export function createScheduler(deps) {
       }
       /** @type {Attempt|undefined} */
       let runner_change;
+      if (owner_reason === 'gh_transient') {
+        refuseDispatch(workspace, bead_id, owner_reason);
+        return { ok: false, reason: owner_reason };
+      }
       if (owner_reason) {
         failure = owner_reason;
       } else if (residue.can_resume && resume_attempt) {
@@ -30232,6 +30449,14 @@ export function createScheduler(deps) {
           return result;
         }
         const reason = result.reason || 'resume_failed';
+        if (
+          reason === 'gh_transient' ||
+          reason.startsWith('claim_') ||
+          reason === 'owner_mismatch'
+        ) {
+          refuseDispatch(workspace, bead_id, reason);
+          return { ok: false, reason };
+        }
         if (defer_prior_window && reason === PRIOR_WINDOW_ACTIVE) {
           waitForPriorWindow(workspace, bead_id);
           return { ok: false, reason };
@@ -31372,8 +31597,9 @@ export function createScheduler(deps) {
         input.attempt_id
       );
       if (!claim.claimed) {
-        await finalizeLaunchRefusal(input, 'owner_mismatch', false);
-        return { ok: false, reason: 'owner_mismatch' };
+        const reason = claim.reason || 'bead_claim_failed';
+        await finalizeLaunchRefusal(input, reason, false);
+        return { ok: false, reason };
       }
     }
     const attempts = deps.store.snapshot(input.workspace).attempts;
@@ -31555,18 +31781,19 @@ export function createScheduler(deps) {
     // session's value cannot pass through. They are a HINT for finding the target;
     // no approval or review receipt is synthesized from them.
     if (repo.length > 0 && bead_id.length > 0) {
+      const assignment =
+        !settings.disposition && input.launch_kind !== 'review'
+          ? deps.store.snapshot(workspace).attempts[attempt_id]?.difficulty
+          : null;
+      const review_issue = assignment?.reused
+        ? await deps.bd.readIssue?.(bead_id).catch(() => null)
+        : null;
       settings.env = {
         ...(settings.env || {}),
         WORKFLOW_REPO_ROOT: repo,
         WORKFLOW_BEAD_ID: bead_id,
         BDUI_ATTEMPT_ID: attempt_id,
-        ...(!settings.disposition && input.launch_kind !== 'review'
-          ? recommendationEnv(
-              deps.store.snapshot(workspace).attempts[attempt_id]?.difficulty,
-              bead_id,
-              attempt_id
-            )
-          : {})
+        ...recommendationEnv(assignment, bead_id, attempt_id, review_issue)
       };
     }
     if (receipt_dir !== null || monitor_dir !== null) {
@@ -33651,7 +33878,7 @@ export function createScheduler(deps) {
     if (!claim.claimed || !stamped.ok) {
       const reason = claim.claimed
         ? 'workflow_mode_record_failed'
-        : 'bead_claim_failed';
+        : claim.reason || 'bead_claim_failed';
       await finalizeLaunchRefusal(launch_input, reason, true);
       return { ok: false, reason };
     }
@@ -38628,6 +38855,37 @@ export function createScheduler(deps) {
       }
     }
 
+    const prerequisite_claim =
+      deps.bd.ensureWorkerClaim &&
+      isPrerequisiteWaitAttempt(prior) &&
+      !options.disposition &&
+      !options.conflict_resolution &&
+      !failure_resume;
+    if (prerequisite_claim) {
+      const claim = await claimBeadForDispatch(
+        workspace,
+        bead_id,
+        new_attempt_id
+      );
+      if (!claim.claimed) {
+        const reason = claim.reason || 'bead_claim_failed';
+        removeGuardHook(workspace, new_attempt_id);
+        if (
+          reason === 'claim_readback_failed' ||
+          reason === 'claim_write_failed'
+        ) {
+          deps.store.updateAttempt(workspace, {
+            attempt_id: new_attempt_id,
+            patch: { status: 'failed', cause: reason, finished_at: now() }
+          });
+        } else {
+          deps.store.rollbackUnstartedAttempt(workspace, new_attempt_id);
+        }
+        claimed.delete(bead_id);
+        recordSkipReason(workspace, bead_id, reason);
+        return { ok: false, reason };
+      }
+    }
     const stamped = await stampWorkerWorkflowMode(bead_id);
     if (!failure_resume && childLaunchCancelled(workspace, new_attempt_id)) {
       if (agy_review_launch) {
@@ -38692,6 +38950,12 @@ export function createScheduler(deps) {
         cause_detail: stamped.cause_detail
       });
       await restoreRelaunchWorkflowMode();
+      if (prerequisite_claim) {
+        await releaseBeadClaim(bead_id, {
+          workspace,
+          attempt_id: new_attempt_id
+        });
+      }
       removeGuardHook(workspace, new_attempt_id);
       claimed.delete(bead_id);
       notifyChanged(workspace);
@@ -40956,7 +41220,7 @@ export function createScheduler(deps) {
   }
 
   /**
-   * Arm the one wake-up that retries a bead refused for `base_unresolved:fetch`
+   * Arm the one wake-up for a failed fetch or a transient GitHub check
    * (see {@link fetch_retry_timers}). When it fires, the fence is lifted only if
    * the bead's recorded reason is STILL that fetch refusal: an external tick in
    * between may have refused it for a reason a timer must not retry, dispatched
@@ -40980,7 +41244,7 @@ export function createScheduler(deps) {
         log('fetch retry snapshot failed for %s: %o', workspace, err);
         return;
       }
-      if (reason !== 'base_unresolved:fetch') {
+      if (reason !== 'base_unresolved:fetch' && reason !== 'gh_transient') {
         return;
       }
       dispatch_refused.delete(bead_id);
@@ -44265,7 +44529,7 @@ export function createScheduler(deps) {
     const recovery_wait =
       cause === 'bead_closed' &&
       rec?.status === 'waiting' &&
-      !!rec.cause_detail?.recovery &&
+      (!!rec.cause_detail?.recovery || isPrerequisiteWaitAttempt(rec)) &&
       latestImplementationAttempt(snap, rec.bead_id)?.attempt_id === attempt_id;
     if (!rec || (rec.status !== 'paused' && !recovery_wait)) {
       return false;
@@ -44302,7 +44566,8 @@ export function createScheduler(deps) {
         !current ||
         current.status !== rec.status ||
         (recovery_wait &&
-          (!current.cause_detail?.recovery ||
+          ((!current.cause_detail?.recovery &&
+            !isPrerequisiteWaitAttempt(current)) ||
             latestImplementationAttempt(settled, rec.bead_id)?.attempt_id !==
               attempt_id)) ||
         Object.values(settled.attempts).some(
