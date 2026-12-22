@@ -31,6 +31,51 @@ test('shares concurrent document reads only within a pinned revision', async () 
   expect(old).toBe(f.spec);
 });
 
+test('isolates snapshot documents by repository, commit and path and retries a missing object', async () => {
+  const f = sharedFixture(true);
+  const read = documentReader({ root: f.source, tip: f.revision }, true);
+  const other = documentReader({ root: f.client, tip: f.revision }, true);
+  const file = 'docs/spec.md';
+
+  expect(await read(f.revision, file)).toBe(f.spec);
+  expect(await read(f.revision, 'docs/plan.md')).toBe(f.plan);
+  await expect(other(f.revision, file)).rejects.toThrow(
+    'shared_spec_unavailable'
+  );
+  const parent = publish(f.client, f.spec);
+  publish(f.client, f.spec, parent, f.plan);
+  expect(await other(f.revision, file)).toBe(f.spec);
+  const tip = publish(f.source, 'replacement');
+  const moved = documentReader({ root: f.source, tip }, true);
+  expect(await moved(tip, file)).toBe('replacement');
+  await expect(moved(f.revision, file)).rejects.toThrow(
+    'shared_spec_unavailable'
+  );
+});
+
+test('rereads oversized documents and execution inputs from Git', async () => {
+  const f = sharedFixture();
+  const large = 'x'.repeat(128 * 1024 + 1);
+  const tip = publish(f.source, large, f.sha);
+  const source = { root: f.source, tip };
+  const file = 'docs/spec.md';
+  const trace = path.join(f.dir, 'git.trace');
+  vi.stubEnv('GIT_TRACE', trace);
+  const first = documentReader(source, true);
+  await first(tip, file);
+  await first(f.sha, file);
+  fs.writeFileSync(trace, '');
+
+  const oversized = await documentReader(source, true)(tip, file);
+  const execution = await documentReader(source)(f.sha, file);
+
+  expect(oversized.length).toBe(large.length);
+  expect(execution).toBe(f.spec);
+  const calls = fs.readFileSync(trace, 'utf8');
+  expect(calls).toContain('cat-file blob ' + tip + ':' + file);
+  expect(calls).toContain('cat-file blob ' + f.sha + ':' + file);
+});
+
 function nativeFixture() {
   const f = sharedFixture(true);
   const owner = f.rows[f.ids[0]];
@@ -167,6 +212,31 @@ test('projects the native member and its dependency on both workspace cards', as
       { id: client.id, reason: '', blocked_by: [owner.id] }
     ]);
   }
+});
+
+test('reuses verified Git documents across card projections without caching approvals', async () => {
+  const fixture = nativeFixture();
+  const { f, owner, client } = fixture;
+  const trace = path.join(f.dir, 'git.trace');
+  vi.stubEnv('GIT_TRACE', trace);
+  const commands = () =>
+    fs.readFileSync(trace, 'utf8').match(/built-in: git /gu) || [];
+  await projectCards(fixture);
+  const first = structuredClone(owner.shared_group);
+  const cold = commands().length;
+  fs.writeFileSync(trace, '');
+
+  await projectCards(fixture);
+
+  expect(owner.shared_group).toEqual(first);
+  expect(commands().length).toBeGreaterThan(0);
+  expect(commands().length).toBeLessThan(cold);
+  client.metadata.awaiting_user = 'paused';
+  await projectCards(fixture);
+  expect(owner.shared_group.members[1].reason).toBe('awaiting_user');
+  delete owner.metadata.plan_approval;
+  await projectCards(fixture);
+  expect(owner.shared_error).toBe('shared_spec_plan');
 });
 
 test('keeps an uncompared task available for self-review without granting group acceptance', async () => {

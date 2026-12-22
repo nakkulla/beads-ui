@@ -14,6 +14,11 @@ import {
 } from './shared-design.js';
 import { readDeclaredBase } from './target-base.js';
 
+const MAX_SNAPSHOT_DOCUMENTS = 128;
+const MAX_DOCUMENT_BYTES = 128 * 1024;
+/** @type {Map<string, string>} */
+const snapshot_documents = new Map();
+
 /** @param {string} root
  * @param {string[]} args */
 export async function readGit(root, args) {
@@ -47,11 +52,23 @@ export async function contained(root, ancestor, tip) {
 
 /** @param {{root:string,tip:string}} repo
  * @param {string} revision
- * @param {string} filename */
-export async function blob(repo, revision, filename) {
+ * @param {string} filename
+ * @param {boolean} [for_snapshot] */
+export async function blob(repo, revision, filename, for_snapshot = false) {
   requireShared(documentPath(filename) && SHA.test(revision));
   if (revision !== repo.tip) {
     await contained(repo.root, revision, repo.tip);
+  }
+  // Only the verified bytes at an immutable commit survive a projection.
+  // The source and reachability proof above belong to the current read.
+  const key = for_snapshot
+    ? JSON.stringify([repo.root, revision, filename])
+    : null;
+  if (key !== null) {
+    const cached = snapshot_documents.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
   }
   const entry = await readGit(repo.root, [
     'ls-tree',
@@ -79,13 +96,21 @@ export async function blob(repo, revision, filename) {
     entry.split('\t')[0].endsWith(' ' + oid),
     'shared_spec_unavailable'
   );
+  if (key !== null && Buffer.byteLength(content) <= MAX_DOCUMENT_BYTES) {
+    snapshot_documents.set(key, content);
+    if (snapshot_documents.size > MAX_SNAPSHOT_DOCUMENTS) {
+      const [oldest] = snapshot_documents.keys();
+      snapshot_documents.delete(oldest);
+    }
+  }
   return content;
 }
 
 /** One immutable source per group resolution. Never cache a failed proof.
  *
- * @param {{root:string,tip:string}} source */
-export function documentReader(source) {
+ * @param {{root:string,tip:string}} source
+ * @param {boolean} [for_snapshot] */
+export function documentReader(source, for_snapshot = false) {
   const repo = { ...source };
   /** @type {Map<string,Promise<string>>} */
   const documents = new Map();
@@ -97,10 +122,12 @@ export function documentReader(source) {
     if (pending) {
       return pending;
     }
-    const result = blob(repo, revision, filename).catch((error) => {
-      documents.delete(key);
-      throw error;
-    });
+    const result = blob(repo, revision, filename, for_snapshot).catch(
+      (error) => {
+        documents.delete(key);
+        throw error;
+      }
+    );
     documents.set(key, result);
     return result;
   };

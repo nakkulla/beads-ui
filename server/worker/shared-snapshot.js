@@ -155,7 +155,12 @@ export async function sharedSnapshot(workspace, snapshot, cause = '') {
       const key = JSON.stringify([ref.owner, ref.origin]);
       const pending =
         groups.get(key) ||
-        readSharedGroup(row, { locations, read, edges: readEdges });
+        readSharedGroup(row, {
+          locations,
+          read,
+          edges: readEdges,
+          for_snapshot: true
+        });
       groups.set(key, pending);
       const group = await pending;
       const { design, ledger, source, pin, revision, spec_id, plan_path } =

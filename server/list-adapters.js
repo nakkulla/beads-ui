@@ -15,6 +15,7 @@ import {
 } from './worker/foreign-blocker-status.js';
 import { enrichIssuesWorkflow, warmWorkflowProbes } from './workflow-enrich.js';
 import {
+  initialWorkspaceSnapshot,
   peekWorkspaceSnapshot,
   requestWorkspaceSnapshot
 } from './workspace-snapshot-runtime.js';
@@ -156,6 +157,7 @@ export function normalizeIssueList(value) {
  * @property {true} ok
  * @property {NormalizedIssue[]} items
  * @property {boolean} [stale]
+ * @property {() => Promise<FetchListResultSuccess | FetchListResultFailure | null>} [followUp]
  */
 
 /**
@@ -216,10 +218,42 @@ export async function fetchListForSubscription(spec, options = {}) {
  * @returns {Promise<FetchListResultSuccess | FetchListResultFailure>}
  */
 async function fetchWorkspaceSnapshotProjection(spec, options) {
-  const snapshot_result = await requestWorkspaceSnapshot(
-    options.cwd,
-    options.snapshot_cause || 'background-subscribe'
-  );
+  const initial =
+    options.snapshot_cause === 'cold-subscribe'
+      ? initialWorkspaceSnapshot(options.cwd)
+      : null;
+  const snapshot_result = await (initial
+    ? initial.first
+    : requestWorkspaceSnapshot(
+        options.cwd,
+        options.snapshot_cause || 'background-subscribe'
+      ));
+  const result = await projectResult(spec, options, snapshot_result);
+  if (initial && snapshot_result.ok && !snapshot_result.stale) {
+    const generation = snapshot_result.snapshot.generation;
+    const followUp = async () => {
+      const next = await initial.requestAfter(generation);
+      if (!next || (next.ok && next.snapshot.generation <= generation)) {
+        return null;
+      }
+      return projectResult(spec, options, next);
+    };
+    if (result.ok) {
+      result.followUp = followUp;
+    } else if (result.error.code === 'not_found') {
+      return (await followUp()) || result;
+    }
+  }
+  return result;
+}
+
+/**
+ * @param {{ type: string, params?: Record<string, string | number | boolean> }} spec
+ * @param {{ cwd?: string }} options
+ * @param {import('./workspace-snapshot-coordinator.js').SnapshotResult} snapshot_result
+ * @returns {Promise<FetchListResultSuccess | FetchListResultFailure>}
+ */
+async function projectResult(spec, options, snapshot_result) {
   if (!snapshot_result.ok) {
     return { ok: false, error: snapshot_result.error };
   }

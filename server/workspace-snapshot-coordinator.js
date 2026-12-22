@@ -95,6 +95,10 @@ export function createWorkspaceSnapshotCoordinator(options = {}) {
   const has_explicit_dependency_mode = options.dependency_mode !== undefined;
   /** @type {Promise<'embedded-dependencies'|'legacy-dependency-fallback'> | null} */
   let dependency_mode_promise = null;
+  // A cold list can use one complete generation while writes and refreshes
+  // still wait for the entire chain in state.in_flight.
+  /** @type {Promise<SnapshotResult> | null} */
+  let latest_generation = null;
 
   /** @type {{ generation: number, snapshot: WorkspaceSnapshot | null, in_flight: Promise<SnapshotResult> | null, pending_mutation: boolean, projection_count: number, request_epoch: number, mutation_epoch: number, last_success_at: number | null, last_failure_at: number | null, retry_attempt: number, next_retry_at: number, retry_timer: ReturnType<typeof setTimeout> | null }} */
   const state = {
@@ -143,6 +147,25 @@ export function createWorkspaceSnapshotCoordinator(options = {}) {
     // arriving after this point increments its epoch and schedules another run.
     state.pending_mutation = false;
     return startGeneration(cause);
+  }
+
+  function requestFirst() {
+    const settled = request('cold-subscribe');
+    return state.in_flight && latest_generation ? latest_generation : settled;
+  }
+
+  /**
+   * A watcher can fire before the subscription is attached, even while its
+   * projection is running. Join that work or reuse its completed generation.
+   *
+   * @param {number} generation
+   * @returns {Promise<SnapshotResult> | null}
+   */
+  function requestAfter(generation) {
+    if (state.in_flight || state.pending_mutation) {
+      return request('background-subscribe');
+    }
+    return state.generation > generation ? latest_generation : null;
   }
 
   /**
@@ -226,6 +249,7 @@ export function createWorkspaceSnapshotCoordinator(options = {}) {
         retry_attempt
       )
     );
+    latest_generation = work;
     const completion = work.then((result) => {
       if (state.in_flight !== completion) {
         return result;
@@ -735,7 +759,15 @@ export function createWorkspaceSnapshotCoordinator(options = {}) {
     state.retry_timer = null;
   }
 
-  return { request, signalMutation, getSnapshot, getState, waitForIdle };
+  return {
+    request,
+    requestFirst,
+    requestAfter,
+    signalMutation,
+    getSnapshot,
+    getState,
+    waitForIdle
+  };
 }
 
 /**

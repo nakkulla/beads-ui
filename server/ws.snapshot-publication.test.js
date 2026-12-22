@@ -4,6 +4,7 @@ import { projectedResponse } from './__fixtures__/bd-json/projected.js';
 import { runBdJsonProjected } from './bd.js';
 import {
   __resetWorkspaceSnapshotRuntimeForTest,
+  requestWorkspaceSnapshot,
   signalWorkspaceSnapshotMutation
 } from './workspace-snapshot-runtime.js';
 import {
@@ -120,6 +121,169 @@ async function subscribeList(ws, id, type) {
 }
 
 describe('workspace snapshot publication', () => {
+  test('delivers the first list during continuous refreshes', async () => {
+    const { wss } = attachWsServer(createServer(), { path: '/ws' });
+    const ws = makeSocket();
+    wss.clients.add(/** @type {any} */ (ws));
+    /** @type {Array<(version: number) => void>} */
+    const lists = [];
+    vi.mocked(runBdJsonProjected).mockImplementation(async (family) => {
+      if (family === 'list') {
+        return new Promise((resolve) => {
+          lists.push((version) =>
+            resolve(
+              projectedResponse(null, {
+                code: 0,
+                stdoutJson: [{ id: 'A', status: 'closed', updated_at: version }]
+              })
+            )
+          );
+        });
+      }
+      return projectedResponse(null, {
+        code: 0,
+        stdoutJson: { ready: [], blocked: [] }
+      });
+    });
+    const events = () => ws.sent.map((message) => JSON.parse(message));
+
+    const subscription = subscribeList(ws, 'done', 'closed-issues');
+    await vi.advanceTimersByTimeAsync(0);
+    signalWorkspaceSnapshotMutation(process.cwd());
+    const worker = vi.fn();
+    const pending = requestWorkspaceSnapshot(process.cwd(), 'mutation').then(
+      worker
+    );
+    lists[0](1);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(events()).toMatchObject([
+      {
+        type: 'snapshot',
+        payload: { revision: 1, issues: [{ id: 'A', updated_at: 1 }] }
+      },
+      { type: 'subscribe-list', ok: true }
+    ]);
+    await subscription;
+    signalWorkspaceSnapshotMutation(process.cwd());
+    lists[1](2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(worker).not.toHaveBeenCalled();
+    lists[2](3);
+    await pending;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(worker).toHaveBeenCalledWith(
+      expect.objectContaining({
+        fresh: true,
+        snapshot: expect.objectContaining({ generation: 3 })
+      })
+    );
+    expect(events().slice(2)).toMatchObject([
+      {
+        type: 'upsert',
+        payload: { revision: 2, issue: { id: 'A', updated_at: 3 } }
+      }
+    ]);
+    expect(lists).toHaveLength(3);
+  });
+
+  test('delivers the last complete change when the next refresh fails', async () => {
+    const { wss } = attachWsServer(createServer(), { path: '/ws' });
+    const ws = makeSocket();
+    wss.clients.add(/** @type {any} */ (ws));
+    let version = 0;
+    vi.mocked(runBdJsonProjected).mockImplementation(async (family) => {
+      if (family !== 'list') {
+        return projectedResponse(null, {
+          code: 0,
+          stdoutJson: { ready: [], blocked: [] }
+        });
+      }
+      version += 1;
+      if (version === 3) {
+        return projectedResponse(null, { code: 1, stderr: 'unavailable' });
+      }
+      signalWorkspaceSnapshotMutation(process.cwd());
+      return projectedResponse(null, {
+        code: 0,
+        stdoutJson: [{ id: 'A', status: 'open', updated_at: version }]
+      });
+    });
+
+    await subscribeList(ws, 'all', 'all-issues');
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(version).toBe(3);
+    expect(ws.sent.map((message) => JSON.parse(message))).toMatchObject([
+      { type: 'snapshot', payload: { issues: [{ updated_at: 1 }] } },
+      { type: 'subscribe-list', ok: true },
+      { type: 'upsert', payload: { issue: { updated_at: 2 } } }
+    ]);
+  });
+
+  test('sends one empty snapshot per subscriber when a trailing list is also empty', async () => {
+    const { wss } = attachWsServer(createServer(), { path: '/ws' });
+    const clients = [makeSocket(), makeSocket()];
+    for (const ws of clients) {
+      wss.clients.add(/** @type {any} */ (ws));
+    }
+    vi.mocked(runBdJsonProjected).mockImplementationOnce(async () => {
+      signalWorkspaceSnapshotMutation(process.cwd());
+      return projectedResponse(null, { code: 0, stdoutJson: [] });
+    });
+
+    await Promise.all(
+      clients.map((ws) => subscribeList(ws, 'done', 'closed-issues'))
+    );
+    await vi.advanceTimersByTimeAsync(0);
+
+    for (const ws of clients) {
+      expect(ws.sent.map((message) => JSON.parse(message).type)).toEqual([
+        'snapshot',
+        'subscribe-list'
+      ]);
+    }
+  });
+
+  test('does not attach a subscription cancelled during its first read', async () => {
+    const { wss } = attachWsServer(createServer(), {
+      path: '/ws',
+      refresh_debounce_ms: 0
+    });
+    const ws = makeSocket();
+    wss.clients.add(/** @type {any} */ (ws));
+    /** @type {() => void} */
+    let finish = () => {};
+    vi.mocked(runBdJsonProjected).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve(projectedResponse(null, { code: 0, stdoutJson: [] }));
+        })
+    );
+    const subscription = subscribeList(ws, 'all', 'all-issues');
+    await vi.advanceTimersByTimeAsync(0);
+
+    await handleMessage(
+      /** @type {any} */ (ws),
+      Buffer.from(
+        JSON.stringify({
+          id: 'cancel',
+          type: 'unsubscribe-list',
+          payload: { id: 'all' }
+        })
+      )
+    );
+    finish();
+    await subscription;
+    scheduleListRefresh('watcher', process.cwd());
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ws.sent.map((message) => JSON.parse(message).type)).not.toContain(
+      'snapshot'
+    );
+  });
+
   test('runs one watcher generation for multiple active specs', async () => {
     const server = createServer();
     const { wss } = attachWsServer(server, {
