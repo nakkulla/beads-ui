@@ -13,37 +13,47 @@ scope:
   - types/
 ---
 
-# Worker 보류 창을 유지하고 이어가기에서 새 답을 한 번만 받는다 (UI-rkhm)
+# Worker 보류 창을 유지하고 모든 활성 저장소에서 같은 창과 Discord 스레드로 이어간다 (UI-rkhm)
 
 ## 목표
 
 사용자가 권한 확인을 나중으로 미루면 작업은 멈추고 같은 창은 남는다. [세션에서 이어가기]를 누르면 원래 질문으로 돌아간다. 사용자가 새로 답하기 전에는 다시 보류하거나 작업을 시작하지 않는다. 새로 보류를 선택하는 것도 유효한 답이다.
 
-12월 22일 제보에서는 07시 56분 보류로 창을 닫고 07시 57분 54초 클릭 뒤 같은 Codex 대화를 복원했다. 07시 58분 새 사람 답 없이 보류가 다시 발행돼 07시 59분 종료됐다. 새로 작성한 결과라도 이전 결정을 되풀이할 수 있다.
+모니터에 활성으로 표시되는 모든 Worker 저장소에 이슈별 Discord 전달을 적용한다. 전환 뒤 시작한 작업은 질문을 거쳐도 원래 창과 대화, 같은 스레드에서 이어간다. 진행·대기·복귀에는 멘션을 붙이지 않고, 실제 사람의 조치가 필요한 미결 요청에만 한 번 붙인다.
+
+12월 22일 제보에서는 07시 56분 보류로 창을 닫고 07시 57분 54초 클릭 뒤 같은 Codex 대화를 복원했다. 07시 58분 새 사람 답 없이 보류가 다시 발행돼 07시 59분 종료됐다. 새로 작성한 결과라도 이전 결정을 되풀이할 수 있다. 10시 5분 UI-2ktf에서는 승인 답이 인계로 기록된 뒤 10시 7분에 같은 대화가 다른 작업 창에서 이어졌다. 보류와 승인 양쪽을 확인한다.
 
 비목표:
-- 원본 `dotfiles-zjvbz`는 조회 전용이다. 검사, PR, 재개, 입력, 상태 수정과 시험용 재사용을 금지한다.
-- 다른 작업공간 등록, 기존 Telegram 두 토픽 활성화(hermes-ops-efx), 외부 시험 발송과 권한 확대는 제외한다.
+- 기존 사례 `dotfiles-zjvbz`와 `UI-2ktf`는 조회만 한다. 이 작업이 대신 검사·PR·재개·입력·상태 변경을 수행하거나 시험에 재사용하지 않는다.
+- 숨긴 저장소와 대상 확정 뒤 추가된 저장소의 자동 등록, 기존 Telegram 두 토픽 활성화(hermes-ops-efx), 외부 시험 발송과 작업 권한 확대는 제외한다.
 - 기술 대기의 자동 재검증(UI-7h8k), 공용 배포·검증 해소, 공급자 보류와 일반 직접 세션의 수명은 유지한다.
 
 ## 검증된 전제
 
-- beads-ui 기준과 공유 배포 체크아웃은 `6032b9428939be07d707828a286a015e3eae14a1`로 일치했다 — `git ls-remote origin refs/heads/main`, `git -C .worktrees/.repo-ops-deploy rev-parse HEAD`
-- 허브 기능이 고정 사본과 일치하고 세 실행기가 준비됐다. dotfiles의 브리지는 연결됐지만 허브는 legacy다. 등록 주소의 Worker 조회는 HTTP 200이고 전환 기록이 없다 — `session-hub capabilities`, `session-hub worker probe`, `session-hub worker delivery-status`, `worker-url resolve`로 구한 주소의 `GET /api/worker/notice-owner/cutover`
+- 사양 수정 기준은 beads-ui `00307c5f9898188ec4ffb584b59c6bb277038014`다. UI-2ktf 실행 당시 배포된 `6032b9428939be07d707828a286a015e3eae14a1`에는 UI-nla4 구현이 포함돼 있었다 — `git rev-parse HEAD origin/main`, `git -C .worktrees/.repo-ops-deploy rev-parse HEAD`, `git merge-base --is-ancestor aa41b750 6032b942`
+- 모니터의 활성 목록은 등록된 작업공간에서 숨긴 곳을 뺀다. 서버는 시작 시 발견한 작업공간과 시작 루트에 Worker를 연결한다. 조사 당시 연결된 30곳 중 모니터 대상 11곳 모두 전환 기록이 없었다 — docs/superpowers/specs/2026-08-03-monitor-all-repos-design.md:15, server/worker/foreign-blocker-status.js:696, server/index.js:554, server/index.js:598, `discoverWorkspaces(getConfig())`와 숨김 목록, 실제 기본 체크아웃, `worker-url resolve` 및 각 `GET /api/worker/notice-owner/cutover` 대조
+- 설치된 허브 기능이 고정 사본과 일치하고 세 실행기가 준비됐다. beads-ui와 dotfiles는 브리지가 연결됐지만 허브는 `legacy`다 — `session-hub capabilities`, `session-hub worker probe`, `session-hub worker delivery-status`
 - dev 게이트웨이는 살아 있지만 원본 상태와 공개 조회 모두 작업공간 0개다. 명시 등록 및 대체 등록이 모두 없다 — dev의 `relay-watch/` 아래 `worker-history.json`, `worker-topics.json`, `worker-history-status.json` 존재·건수 조회와 `delivery.py status`
 - hermes-ops `4b7c8961521ad7a3df5e15906c1c1ad9a7607eb8`는 명시 목록이 없을 때만 기존 토픽 등록을 읽고, 승인된 루트와 실제 Worker 응답을 확인한 뒤 상태를 낸다 — hermes-ops/plugins/relay-watch/worker_topics.py:353, hermes-ops/plugins/relay-watch/worker_topics.py:399, hermes-ops/docs/operations/hermes-owner.md:28
-- Worker는 중계 등록과 최근 연결을 확인해야 전환한다. 주기 조회도 전환을 시도하므로 등록 자체가 운영에 영향을 준다. 전환 전 새 구현은 창 유지 표식 없이 출발할 수 있다 — server/worker/worker-delivery.js:203, server/worker/worker-delivery.js:217, server/worker/worker-delivery.js:534, server/worker/attach.js:2021, server/worker/scheduler.js:29312, server/worker/scheduler.js:29552
-- 창 유지 경로는 보류를 대화 상태에 남긴다. 구형 문의는 최초 보류와 다음 관찰 모두 닫기를 요청한다. 개설 시각과 결과 식별자 대조만으로는 새로 발행한 과거 결정을 구별할 수 없다 — server/worker/scheduler.js:19001, server/worker/scheduler.js:19101, server/worker/scheduler.js:24240, server/worker/scheduler.js:24282, server/worker/scheduler.js:24608
-- 멈춤 카드의 클릭은 문의 실행기로 가고 기존 대화에 진입 안내를 넣을 수 있다. 창 유지 경로는 열린 질문이 없으면 작업 인계를 요청할 수 있다 — server/ws/worker-handlers.js:11649, server/worker/direction-inquiry.js:244, server/worker/direction-inquiry.js:842, app/views/worker/tile-resolve.js:778, server/worker/scheduler.js:16587
-- dotfiles `2d32a90b6298e35f5ef87ce5093390504bbaf3f8`에는 답 출처 확인 및 작업 재개와 구분된 대화 진입이 있다 — dotfiles/docs/contracts/session-hub-v1.md:64, dotfiles/docs/contracts/session-hub-v1.md:320, dotfiles/docs/contracts/session-hub-v1.md:324
-- 공유 서비스 배포는 기존 선언이 맡는다. Worker는 병합한 트리의 일회성 작업을 파일 이름과 내용별로 기록하고 정리 전에 결과를 확인한다 — repo-ops/config.toml:24, server/worker/post-merge-job.js:2, server/worker/post-merge-job.js:31, server/worker/pr-actions.js:3117
+- Worker는 중계 등록과 최근 연결을 확인해야 전환한다. 주기 조회도 전환을 시도하므로 등록 자체가 운영에 영향을 준다. 전환 전 새 구현은 창 유지 표식 없이 출발할 수 있다 — server/worker/worker-delivery.js:203, server/worker/worker-delivery.js:217, server/worker/worker-delivery.js:534, server/worker/attach.js:2021, server/worker/scheduler.js:29329, server/worker/scheduler.js:29569
+- 창 유지 경로는 보류를 대화 상태에 남긴다. 구형 문의는 보류·인계와 다음 관찰에서 닫기를 요청한다. 새로 작성된 결과가 이전 결정을 반복한 것인지는 작성 시각만으로 알 수 없다 — server/worker/scheduler.js:19117, server/worker/scheduler.js:24252, server/worker/scheduler.js:24624, server/worker/scheduler.js:24634
+- 멈춤 카드의 클릭은 문의 실행기로 가고 기존 대화에 진입 안내를 넣을 수 있다. 창 유지 경로는 열린 질문이 없으면 작업 인계를 요청할 수 있다 — server/ws/worker-handlers.js:11780, server/worker/direction-inquiry.js:244, server/worker/direction-inquiry.js:842, app/views/worker/tile-resolve.js:778, server/worker/scheduler.js:16604
+- dotfiles `10bbd481180759fb131a33004776a4bf1213c5ce`에는 답 출처 확인 및 작업 재개와 구분된 대화 진입이 있다 — dotfiles/docs/contracts/session-hub-v1.md:64, dotfiles/docs/contracts/session-hub-v1.md:320, dotfiles/docs/contracts/session-hub-v1.md:324
+- 공유 서비스 배포는 기존 선언이 맡는다. Worker는 병합한 트리의 일회성 작업을 파일 이름과 내용별로 기록하고 정리 전에 결과를 확인한다 — repo-ops/config.toml:24, server/worker/post-merge-job.js:2, server/worker/post-merge-job.js:31, server/worker/pr-actions.js:159
 - 미확인: 사고 당시 등록 파일이 없었던 경위와 전환 뒤의 운영 결과 — 당시 설정 이력은 제보에 없고 실제 전환은 아직 수행하지 않았다.
 
 ## 처리 범위와 선택
 
-beads-ui가 로컬 Worker 구현의 멈춤 문의와 두 화면, 배정·정산을 고친다. 이슈별 Discord 전환은 설치된 허브와 dev 중계기의 현행 절차를 사용한다. 이 PR에 배포 후 격리 확인과 dotfiles 등록·전환 확인을 담당하는 일회성 작업을 포함한다. 다른 저장소의 코드, 계약, 설치본을 수정하지 않는다.
+beads-ui가 로컬 Worker 구현의 멈춤 문의와 두 화면, 배정·정산을 고친다. 같은 PR의 일회성 작업이 배포판을 격리 검증하고, 기존 허브와 dev 중계기를 통해 모든 활성 Worker 저장소의 등록과 전환을 저장소별로 확인한다. 다른 저장소의 코드, 계약, 설치본을 바꾸지 않는다.
 
 등록만 복구하면 이미 시작한 구형 대화는 여전히 닫힌다. 안내 문구만 보강하면 복원된 모델이 이전 결정을 새 결과로 써도 서버가 받는다. 따라서 보류를 마친 회차, 현재 창, 새 답을 각각 확인한다. 중계가 빠졌다고 창 유지 기능을 강제로 켜지 않는다.
+
+## 활성 저장소와 답변 후 복귀
+
+1. 구현 진입 때 공유 서버에서 모니터의 활성 목록을 한 번 확정한다. 서버가 등록한 루트에서 숨긴 곳을 제외하고 실제 기본 체크아웃별로 중복을 없앤다. 빈 대기열, 일시정지, 자동 진행 설정, 화면 검색 조건은 대상에서 제외할 근거가 아니다. 과거 큐 경로나 최근 실행 목록으로 대체하지 않는다. 등록·숨김 목록을 읽지 못하면 빈 목록으로 간주하지 않는다.
+2. 각 루트의 실제 경로와 저장소 신원, 같은 서비스로 해석되는 주소, Worker 연결을 대조한다. 경로별 전환 조회가 실패한 대상은 누락시키지 말고 미확인으로 기록한다. 한 곳의 오류가 다른 곳의 상태 조회와 이미 전환된 곳의 작업을 막지 않는다.
+3. 전환 이후의 새 로컬 구현은 자동·사람 참여 모두 같은 창에서 질문하고 답을 받는다. 승인 답은 권한·담당·자리와 원래 질문을 대조한 뒤 같은 실행에서 한 번만 처리한다. 인계·수정 대기·자리 반환만으로 닫거나 재배정하지 않는다. 창, 소유 프로세스, 대화, 시도와 이슈별 스레드를 각각 대조한다. 서로 다른 저장소에서 같은 이슈 ID를 써도 스레드는 분리한다.
+4. 전환 전부터 열린 질문은 원래 경로로만 마친다. 살아 있는 구형 문의도 보류 때 유지한다. 구형 실행에서 같은 창으로 안전하게 인계할 수 없으면 확인한 사유와 복귀 지점을 남기고 기존 복구 절차로만 교체한다. 전환이나 알림 장애를 이유로 기존 창을 닫지 않는다. 미전달과 결과 미확인을 구분하고 기존 로컬 답변과 독립 작업을 보존한다.
 
 ## 보류와 수동 이어가기
 
@@ -59,7 +69,7 @@ beads-ui가 로컬 Worker 구현의 멈춤 문의와 두 화면, 배정·정산�
 
 - 보류를 이유로 창을 닫지 않는다. 완료, 내리기, 사용자의 직접 종료와 기존 실행을 이을 수 없는 복구의 정당한 종료는 유지한다. 일시정지 중에는 답을 기록만 한다. 사용자의 미제출 입력과 수동 정지가 우선한다.
 - 보류 뒤 멈춤 문의에 새 답을 요구한다. 자동 진행, 수정 대기, 배포 종료 코드 75의 무응답 진단 등 별도 근거로 끝나는 흐름은 기존 규칙을 따른다. 검사·재시도 횟수와 기한을 늘리지 않는다.
-- 사용자에게 제시한 등록 범위는 이 공유 서비스의 dev 중계와 dotfiles 기본 체크아웃 한 곳이다. 구현 진입 시 이 범위와 병합 뒤 일회성 적용을 명시한다. 사양 검토 중에는 등록하지 않는다. 구현 담당은 사용자가 이 범위로 진행을 선택한 근거와 현재 기기·계정·등록 루트·주소를 해당 서비스의 로컬 비공개 상태에 보존한다. 일회성 작업은 이 근거가 일치할 때만 쓸 수 있다. 다른 계정·호스트·작업공간과 사후 등록 철회는 자동 적용 대상에서 제외한다. 승인되지 않은 경로를 추정하거나 전환 기록을 수기로 만들지 않는다.
+- 운영 범위는 이 공유 서비스와 같은 호스트·계정의 dev 중계, 구현 진입 때 확정한 활성 Worker 저장소 전체다. 구현 담당은 이 사양의 승인과 배치 근거, 확정한 루트별 신원·주소 및 등록 전 상태를 로컬 비공개 기록에 보존한다. 사양 검토 중에는 등록하지 않는다. 일회성 작업은 그 기록을 대조하고 이미 숨김·해제·철회됐거나 신원이 달라진 대상은 추가하지 않는다. 새로 발견한 대상과 다른 호스트를 자동으로 포함하거나 전환 기록을 수기로 만들지 않는다.
 
 ## 검증 (Test scope)
 
@@ -69,23 +79,27 @@ beads-ui가 로컬 Worker 구현의 멈춤 문의와 두 화면, 배정·정산�
 - T2 닫힌 구형 문의의 수동 복원. 기존에는 복원 직후 새로 발행한 보류를 받는다. Codex의 권한 문의를 구형 말머리와 둘째 줄 기록 각각으로 재현한다. 이전 결과 재관찰과 새 턴의 보류 재발행을 섞어도 새 사람 입력 전 결과 적용·종료·작업 시작은 0건이다. 이후 새 입력 수신과 결과 적용은 각 1건이다. 다시 보류한 경우와 진행한 경우를 나눠 확인한다.
 - T3 같은 창에서 재질문. 현재 창 유지 카드에는 질문이 없을 때 인계로 연결되는 경로가 있다. 자동·사람 참여 실행의 보류 뒤 두 화면에서 같은 조작을 제공하고 같은 창에서 한 번만 묻는다. Claude·Codex·agy 지원 경로와 구형 창 이동, 먼저 답한 경우, 입력 중인 글, 잘못된 시도 및 창 교체, 일시정지·내리기를 확인한다. 미결 권한의 우회 실행은 0건이다.
 - T4 재시작과 중복. 현재 재진입 회차에 묶인 새 답 확인이 없다. 개설·질문·답 적용 직전과 직후의 응답 유실, 연속 클릭, 늦은 옛 답과 새 답의 경쟁을 넣는다. 미확정 요청 재송신 0건, 같은 질문의 답 적용 최대 1건, 다른 회차의 동일 문구는 별도로 확인한다.
-- T5 전환과 알림 보존 검사. 미등록·만료·주소 불일치·브리지 단절·미결 발송·이력 결손이면 전환하지 않는다. 유효한 한 곳만 전환하고 경계 전후와 재시작에 같은 조치의 Discord 멘션 최대 1건, 새 Worker Telegram 자동 게시 0건, 이력 누락 0건을 확인한다. 기존 질문은 원래 경로에서만 마치고 일반 대화와 독립 작업은 유지한다.
+- T5 전환과 알림. 둘 이상 활성 저장소와 숨김·비어 있는 큐·자동 진행 꺼짐을 섞는다. 한 곳의 미등록·만료·주소 불일치·브리지 단절·미결 발송·이력 결손이 다른 곳의 전환을 막지 않아야 한다. 정상 루트마다 경계 전후와 재시작을 거쳐도 이력 누락 0건, 진행·대기·복귀 멘션 0건, 같은 조치의 멘션 최대 1건(사람 조치가 필요해 정상 전달된 요청은 1건), 새 Worker Telegram 자동 게시 0건이다. 기존 질문은 원래 경로에서만 마친다. 단일 저장소의 전환과 일반 대화는 보존 검사다.
 - T6 보존 검사. 기존 자동 처리 예외, 검증 한도, 직접 마무리, 권한 거절과 실제 종료를 확인한다. 두 화면의 카드 일치와 좁은 화면의 폭 검사를 포함한다.
-- T7 배포 뒤 한 번만 적용. 현재 이 작업이 없다. 빈 임시 홈에서 정상 등록, 이미 등록됨, 대상·권한·기존 목록 변경, 파일 생성 직후 중단, 전환 응답 유실과 재시작을 재현한다. 두 번째 쓰기와 다른 루트 추가는 0건이다. 전환을 확인하지 못한 경우 성공 기록이 없어야 한다.
+- T7 배포 뒤 일괄 등록. 현재 일회성 작업이 없다. 임시 홈에 여러 루트, 같은 루트의 별칭, 숨김과 철회, 승인 뒤 추가, 목록 조회 실패, 기존 등록·명시적 제외·중복·권한 오류·동시 변경을 넣는다. 정상 목록은 한 번만 생성하고 제외 대상 추가 및 기존 파일 덮어쓰기는 0건이다. 생성 직후 중단, 한 곳의 전환 응답 유실, 재시작, 등록 철회 후 원래 경계와 기한을 보존한다. 일부 성공을 전체 성공으로 기록하지 않는다.
+- T8 승인 후 창 유지. UI-2ktf와 같은 검사 승인 대기를 가짜 작업으로 재현한다. 현재 미전환 문의는 인계 때 창을 닫는다. 등록부터 시작한 격리 환경에서 두 저장소의 같은 이슈 ID, 자동·사람 참여, 로컬·Discord 동시 응답, 수정 대기, 자리 재확보, 중계 단절을 확인한다. 전환 후 지원되는 실행마다 원래 창·프로세스·대화·시도·스레드 유지, 추가 개설·닫기·중복 인계 0건, 유효한 답 적용과 허용한 복귀 각 1건을 확인한다. 이전 실행을 이을 수 없는 경우의 명시적 복구는 보존 검사다.
 
-T1~T4는 `server/worker/scheduler.test.js`, `direction-inquiry.test.js`, `worker-continuity.test.js`와 `server/ws/worker-handlers.resolve-session.test.js`, `worker-handlers.conversation-handoff.test.js`에서 확인한다. T5와 T7은 `server/worker/worker-continuity.test.js`의 격리 대역을 활용한다. T3과 T6의 화면 검사는 `app/views/worker/tile-resolve.test.js`, `app/views/monitor/card-parity-sessions.test.js`에 둔다.
+T1~T4는 `server/worker/scheduler.test.js`, `direction-inquiry.test.js`, `worker-continuity.test.js`와 `server/ws/worker-handlers.resolve-session.test.js`, `worker-handlers.conversation-handoff.test.js`에서 확인한다. T5·T7·T8은 `server/worker/worker-continuity.test.js`의 격리 대역을 활용한다. T3과 T6의 화면 검사는 `app/views/worker/tile-resolve.test.js`, `app/views/monitor/card-parity-sessions.test.js`에 둔다.
 
 저장소의 검증 배정 절차로 관련 검사부터 실행한다. 제출 후보에서는 Node 버전과 설치를 확인하고 변경 파일 Prettier, `npm run tsc`, `npm run lint`, `npm run build`, `npm test -- --reporter=dot`의 종료와 결과를 확인한다.
 
 ## 착지 뒤 확인
 
 1. 기존 `[deploy]`가 공유 서비스 배포와 기동을 확인한다. Worker가 병합 뒤 정리 전에 이 PR의 `repo-ops/post-merge.d/2026-12-22-ui-rkhm-worker-hold`를 실행한다. 직접 처리한 PR도 이 작업을 Worker가 추적하도록 인계하고 원장에서 결과를 확인한다. 같은 작업을 세션에서 따로 실행하지 않는다. 일회성 분류와 제거 조건은 `# 일회성(UI-rkhm): 제거 조건 — 전환과 격리 확인의 성공 기록을 확인한 뒤`로 명시한다.
-2. 일회성 작업은 배포 대상과 작업 폴더 HEAD, 공유 서비스의 실행 경로·포트·HTTP 응답·실제 커밋을 대조한다. 이 판본에서 T1~T5의 동작을 독립된 임시 홈과 가짜 창·발송처로 재확인한다. 실제 계정·운영 이력을 복사하지 않는다. 저장소 검사 진입점과 배정·시간 제한을 지키고, 종료 코드와 창 생존·새 입력·결과·전송 건수를 기록한다. 확인 실패 시 등록을 시작하지 않는다.
-3. 같은 작업이 등록 직전에 공유 서비스가 소유한 dotfiles 기본 체크아웃의 실제 루트·저장소 신원과 `worker-url resolve` 주소, 같은 호스트·사용자의 dev 게이트웨이, 허브·브리지, 미결 발송과 이력 위치를 대조한다. 이때 등록이 바로 전환을 일으킬 수 있다. hermes-ops의 `docs/operations/hermes-owner.md`에 따라 두 등록 파일이 모두 없을 때만 dev의 비공개 `worker-history.json`을 본인 소유 0600으로 원자적으로 새로 만든다. 내용은 version 1, profile dev, 검증한 루트·주소 한 쌍뿐이다. 이미 같은 유효 등록이 있으면 조회만 한다. 다른 등록, 명시적 제외, 대상·권한 불일치, 손상, 중복, 동시 변경은 덮어쓰지 않는다. 이전 시도에서 등록을 시작한 기록이 있으면 삭제된 파일도 다시 만들지 않는다.
-4. 작업은 최초 등록 또는 기존 등록 확인부터 2분 안에 갱신된 dev 게이트웨이와 해당 루트의 30초 이내 연결, 허브 세대·브리지, Worker의 전환 기록을 조회한다. Worker의 `active`, 허브의 `discord_only`, 중계기 경계의 작업공간 식별자·세대·두 순번 일치와 이력 처리 위치를 확인한다. 다른 곳의 등록이나 발송 경로가 바뀌지 않아야 한다. 운영에서는 원본 조작이나 시험 발송 없이 조회한다.
-5. 일회성 작업은 대상 커밋·단계별 판정·건수만 결과로 남긴다. Worker는 종료 0, 예상 결과, 추적 파일 무변경과 `파일명@blob SHA`별 완료 기록을 확인한다. 중단되면 원래 등록 시도와 마지막 확인 경계, 발송 예약·결과부터 대조한다. 기한과 사용한 횟수를 유지한다. 미확인은 실패 원인을 남기고 기존 작업 복구 절차로 넘긴다. 이미 넘긴 사건의 재발송, 처리 위치 삭제·임의 전진과 자동 재등록을 금지한다.
+2. 일회성 작업은 배포 대상과 작업 폴더 HEAD, 공유 서비스의 실행 경로·포트·HTTP 응답·실제 커밋을 대조한다. 이 판본에서 T1~T5와 T8의 동작을 독립된 임시 홈과 가짜 창·발송처로 재확인한다. 실제 계정·운영 이력을 복사하지 않는다. 저장소 검사 진입점과 배정·시간 제한을 지키고, 종료 코드와 창 생존·새 입력·결과·전송 건수를 기록한다. 확인 실패 시 등록을 시작하지 않는다.
+3. 일회성 작업은 등록 전에 확정 목록과 현재 활성 목록, 저장소 신원, 실제 루트별 `worker-url resolve` 주소와 Worker 응답, dev 게이트웨이·허브·브리지, 미결 발송과 이력 위치를 다시 대조한다. 등록 즉시 전환이 시작될 수 있다.
+   - `hermes-ops/docs/operations/hermes-owner.md`에 따라 두 등록 파일이 모두 없고 이번 등록을 아직 시도하지 않았을 때만 진행한다. 쓰기 직전에 대상과 파일 상태를 다시 확인하고 최초 시도와 기한을 먼저 기록한다. dev의 `worker-history.json`을 본인 소유 0600으로 원자적으로 한 번 생성한다. `version=1`, `profile=dev`, `workspaces`에 검증된 활성 루트마다 `root_dir`과 `origin` 한 쌍씩을 담는다.
+   - 목록 자체나 쓰기 권한을 확인할 수 없거나 대상이 비었으면 쓰지 않는다. 대상별 신원·주소 오류는 해당 대상을 제외하고 미확인으로 남긴다. 개별 허브의 일시적 장애는 해당 저장소의 전환만 보류한다. 등록만으로 전환 성공을 기록하지 않는다.
+   - 기존 `worker-history.json`과 대체 등록 `worker-topics.json`은 조회만 한다. 명시적 제외·손상·중복·동시 변경·삭제를 덮어쓰거나 우회하지 않는다. 기존 등록으로 확인되는 대상은 계속 검사하고 누락은 따로 보고한다.
+4. 작업은 최초 등록 또는 기존 등록 확인부터 2분 안에 각 대상의 최근 30초 이내 dev 중계 연결, 허브 세대와 브리지, Worker 전환 기록을 조회한다. 저장소마다 Worker `active`, 허브 `discord_only`, 중계기의 작업공간 식별자·세대·두 순번 일치와 이력 처리 위치를 확인한다. 한 루트의 결과를 다른 곳의 근거로 쓰지 않는다. 기존 질문과 제외된 저장소의 발송 경로가 유지돼야 한다. 운영에서는 원본 조작이나 시험 발송 없이 확인한다.
+5. 일회성 작업은 저장소별 판정과 경계를 비공개로 남기고 공개 결과에는 대상 커밋, 단계별 판정과 대상·성공·미확인·제외 건수만 남긴다. Worker는 대상 전부의 확인, 종료 0, 예상 결과, 추적 파일 무변경과 `파일명@blob SHA`별 완료 기록을 대조한다. 중단되면 원래 등록 시도와 각 루트의 마지막 확인 경계, 발송 예약·결과부터 대조한다. 기한과 사용한 횟수를 유지한다. 이미 전환된 곳은 재등록·재발송하지 않고 미확인 항목은 원인과 함께 기존 복구 절차로 넘긴다. 처리 위치 삭제·임의 전진과 자동 재등록을 금지한다.
 
-코드 수정(T1~T6), 배포판 격리 확인(2), 운영 등록과 전환(3~4)을 따로 판정한다. 현장 권한이나 대상이 달라져 등록 결정이 무효면 그 결정과 직접 의존하는 운영 기준만 `스펙 이탈`로 기록해 제외한다. 독립 검증은 계속하고 원인과 남은 운영 복구는 마무리 절차에서 후속 결함으로 추적한다. 전환을 확인하지 못했으면 운영 복구를 완료로 보고하지 않는다. 이미 시도한 작업의 결과가 불명인 경우에는 기존 원장을 보존한다.
+코드 수정(T1~T8), 배포판 격리 확인(2), 저장소별 운영 등록과 전환(3~4)을 따로 판정한다. 현장 권한이나 대상이 달라져 등록 결정이 무효면 그 결정과 직접 의존하는 운영 기준만 `스펙 이탈`로 기록해 제외한다. 독립 검증은 계속하고 원인과 남은 운영 복구는 마무리 절차에서 후속 결함으로 추적한다. 전환을 확인하지 못했으면 운영 복구를 완료로 보고하지 않는다. 이미 시도한 작업의 결과가 불명인 경우에는 기존 원장을 보존한다.
 
 ## 결정 (ADR 후보)
 
