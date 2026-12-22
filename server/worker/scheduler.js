@@ -450,7 +450,11 @@ import {
   readSpecAuthoringReady,
   reserveToolRepair
 } from './spec-authoring.js';
-import { sameStaleIdentity, staleResidueIntact } from './stale-work.js';
+import {
+  sameStaleIdentity,
+  staleResidueIntact,
+  staleResidueIntactAcrossBases
+} from './stale-work.js';
 import {
   STARTUP_WAIT_LABELS,
   isStartupWaitKind,
@@ -717,7 +721,13 @@ const WORKFLOW_MODE_SOURCE_STAMP_COMMAND =
  * @property {boolean} can_backup_fresh
  * @property {StaleWorkIdentity} identity
  */
-/** @typedef {{wait: Attempt, failure: Attempt, identity: StaleWorkIdentity}} PrerequisiteRetry */
+/**
+ * `identities` holds one recorded identity per distinct base in the failure
+ * chain. Records from different bases cannot prove each other's content, so
+ * the dispatch must match the live worktree against every one of them.
+ *
+ * @typedef {{wait: Attempt, failure: Attempt, identities: StaleWorkIdentity[]}} PrerequisiteRetry
+ */
 /**
  * The external-wait resume a residue disposition failure happened inside
  * (UI-68r5 §3.1): its wait and resume mode, so a rerun replays that resume.
@@ -27806,6 +27816,7 @@ export function createScheduler(deps) {
       handoff.target?.identity === 'stale_residue:' + failure.attempt_id
         ? { ...queue, interactive_sessions: others }
         : queue;
+    const identities = [identity];
     let expected = failure.attempt_id;
     for (const row of records.reverse()) {
       if (
@@ -27818,11 +27829,15 @@ export function createScheduler(deps) {
       }
       if (!expected) {
         return requiresPrerequisites(row) && row.session_id
-          ? { wait: row, failure, identity }
+          ? { wait: row, failure, identities }
           : null;
       }
       const detail = row.cause_detail;
       const residue = /** @type {StaleResidue|undefined} */ (detail?.residue);
+      const recorded = residue?.identity;
+      const same_base = identities.find(
+        (known) => known.base_oid === recorded?.base_oid
+      );
       if (
         row.attempt_id !== expected ||
         row.status !== 'failed' ||
@@ -27835,13 +27850,20 @@ export function createScheduler(deps) {
         hasFailureResumeLaunchEvidence(evidence, row.attempt_id) ||
         !residue?.can_resume ||
         residue.state !== 'unique' ||
-        !residue.identity ||
+        !recorded ||
         !sameStaleIdentity(
-          { ...identity, base_oid: residue.identity.base_oid },
-          residue.identity
+          same_base ?? {
+            ...identity,
+            base_oid: recorded.base_oid,
+            status_digest: recorded.status_digest
+          },
+          recorded
         )
       ) {
         return null;
+      }
+      if (!same_base) {
+        identities.push(recorded);
       }
       if (detail?.summary === 'prerequisite_unmet' && row.resumed_from) {
         expected = row.resumed_from;
@@ -28511,13 +28533,18 @@ export function createScheduler(deps) {
           retry_options
         );
       }
+      /**
+       * Observe the bead's worktree at a recorded base without removing it.
+       *
+       * @param {string} base
+       */
+      const observeResidueAt = (base) =>
+        /** @type {NonNullable<typeof deps.worktree.removeIfDiscardable>} */ (
+          deps.worktree.removeIfDiscardable
+        )({ repo: snap.repo, bead_id, base, preserve: true });
       feedback.update(progress, { stage: 'worktree' });
       if (stale_context) {
-        // The base may have advanced since the card was recorded. All local
-        // identity fields, including dirty and untracked bytes, must match.
-        const expected_identity = restart_from
-          ? { ...stale_context.identity, base_oid: cut_base }
-          : stale_context.identity;
+        const expected_identity = stale_context.identity;
         if (handoff) {
           const reason = await staleWorkOwnerReason(
             workspace,
@@ -28537,20 +28564,26 @@ export function createScheduler(deps) {
         }
         /** @type {WorktreeObservation} */
         let observed;
+        let intact = false;
         try {
-          observed = await deps.worktree.removeIfDiscardable({
-            repo: snap.repo,
-            bead_id,
-            base: cut_base,
-            preserve: true
-          });
+          observed = await observeResidueAt(cut_base);
+          // Only a restart may cross a base move here. Every other caller
+          // rejudges the residue once at the new base.
+          intact = restart_from
+            ? await staleResidueIntactAcrossBases(
+                expected_identity,
+                observed,
+                cut_base,
+                observeResidueAt
+              )
+            : expected_identity.base_oid === cut_base &&
+              staleResidueIntact(expected_identity, observed);
         } catch {
           await recheckStale(null, 'git_error');
           return;
         }
         if (
-          expected_identity.base_oid !== cut_base ||
-          !staleResidueIntact(expected_identity, observed) ||
+          !intact ||
           typeof expected_identity.worktree_realpath !== 'string' ||
           typeof expected_identity.branch !== 'string'
         ) {
@@ -28591,13 +28624,19 @@ export function createScheduler(deps) {
             'observe_failed'
           );
         }
+        let recovery_intact = true;
+        for (const identity of recovery?.identities ?? []) {
+          recovery_intact &&= await staleResidueIntactAcrossBases(
+            identity,
+            residue,
+            cut_base,
+            observeResidueAt
+          ).catch(() => false);
+        }
         if (
           recovery &&
           (residue.state !== 'unique' ||
-            !staleResidueIntact(
-              { ...recovery.identity, base_oid: cut_base },
-              residue
-            ) ||
+            !recovery_intact ||
             matchingResidueAttempt(residue, bead_id, resume_candidates)
               ?.attempt_id !== recovery.wait.attempt_id)
         ) {

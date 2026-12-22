@@ -1,5 +1,8 @@
-import { describe, expect, test } from 'vitest';
-import { staleResidueIntact } from './stale-work.js';
+import { describe, expect, test, vi } from 'vitest';
+import {
+  staleResidueIntact,
+  staleResidueIntactAcrossBases
+} from './stale-work.js';
 
 const IDENTITY = {
   worktree_realpath: '/repo/.worktrees/UI-1',
@@ -61,5 +64,82 @@ describe('staleResidueIntact', () => {
     expect(staleResidueIntact(IDENTITY, observation({ identity: null }))).toBe(
       false
     );
+  });
+});
+
+describe('staleResidueIntactAcrossBases', () => {
+  const NEXT_BASE = 'c'.repeat(40);
+  const AT_NEXT_BASE = {
+    ...IDENTITY,
+    base_oid: NEXT_BASE,
+    status_digest: 'status-1-at-next-base'
+  };
+
+  test('accepts an untouched residue after the base moved', async () => {
+    const observeAt = vi.fn(async () => observation());
+
+    const intact = await staleResidueIntactAcrossBases(
+      IDENTITY,
+      observation({ identity: AT_NEXT_BASE }),
+      NEXT_BASE,
+      observeAt
+    );
+
+    expect(intact).toBe(true);
+    expect(observeAt).toHaveBeenCalledExactlyOnceWith(IDENTITY.base_oid);
+  });
+
+  test('refuses content that differs at the recorded base', async () => {
+    const changed = { ...IDENTITY, status_digest: 'status-2' };
+
+    const intact = await staleResidueIntactAcrossBases(
+      IDENTITY,
+      observation({ identity: AT_NEXT_BASE }),
+      NEXT_BASE,
+      async () => observation({ identity: changed })
+    );
+
+    expect(intact).toBe(false);
+  });
+
+  test('refuses a moved HEAD without observing the recorded base', async () => {
+    const observeAt = vi.fn(async () => observation());
+
+    const intact = await staleResidueIntactAcrossBases(
+      IDENTITY,
+      observation({
+        identity: { ...AT_NEXT_BASE, head_sha: 'd'.repeat(40) }
+      }),
+      NEXT_BASE,
+      observeAt
+    );
+
+    expect(intact).toBe(false);
+    expect(observeAt).not.toHaveBeenCalled();
+  });
+
+  test('compares directly when the base did not move', async () => {
+    const observeAt = vi.fn(async () => observation());
+
+    const intact = await staleResidueIntactAcrossBases(
+      IDENTITY,
+      observation(),
+      IDENTITY.base_oid,
+      observeAt
+    );
+
+    expect(intact).toBe(true);
+    expect(observeAt).not.toHaveBeenCalled();
+  });
+
+  test('refuses a record that carries no base', async () => {
+    const intact = await staleResidueIntactAcrossBases(
+      { ...IDENTITY, base_oid: null },
+      observation({ identity: AT_NEXT_BASE }),
+      NEXT_BASE,
+      async () => observation()
+    );
+
+    expect(intact).toBe(false);
   });
 });

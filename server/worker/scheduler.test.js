@@ -51765,6 +51765,274 @@ describe('scheduler prerequisite wait residue resume (prerequisite-wait-residue 
     expect(env.runner.spawnOrder).toEqual(['S1']);
   });
 
+  describe('기준 이동 뒤 잔재 (UI-z9me)', () => {
+    /**
+     * A real worktree with a commit, a dirty edit and an untracked file,
+     * whose residue is recorded before `main` moves forward.
+     *
+     * @param {Record<string, any>} [config]
+     */
+    async function movedBaseEnv(config = {}) {
+      const repo = fs.realpathSync(tmp_state);
+      const worktree = createWorktreeManager({ locks: createLockManager() });
+      const cwd = worktree.pathFor(repo, 'S1');
+      /**
+       * @param {string} dir
+       * @param {string[]} args
+       */
+      const git = (dir, ...args) =>
+        execFileSync(
+          'git',
+          [
+            '-c',
+            'user.name=Fixture',
+            '-c',
+            'user.email=test@example.invalid',
+            ...args
+          ],
+          {
+            cwd: dir,
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              GIT_CONFIG_GLOBAL: '/dev/null',
+              GIT_CONFIG_SYSTEM: '/dev/null',
+              GIT_CONFIG_COUNT: '0',
+              GIT_CONFIG_PARAMETERS: ''
+            }
+          }
+        ).trim();
+      const moveBase = () => {
+        git(repo, 'commit', '-q', '--allow-empty', '-m', 'main moves');
+        return git(repo, 'rev-parse', 'main');
+      };
+      const recordResidue = async () => ({
+        ...(await worktree.removeIfDiscardable({
+          repo,
+          bead_id: 'S1',
+          base: git(repo, 'rev-parse', 'main'),
+          preserve: true
+        })),
+        can_resume: true,
+        cause: 'resume_available'
+      });
+      git(repo, 'init', '-q', '-b', 'main');
+      fs.writeFileSync(path.join(repo, 'code.md'), 'original');
+      git(repo, 'add', 'code.md');
+      git(repo, 'commit', '-qm', 'base');
+      git(repo, 'worktree', 'add', '-q', '-b', 'S1', cwd);
+      git(cwd, 'commit', '-q', '--allow-empty', '-m', 'work');
+      fs.writeFileSync(path.join(cwd, 'code.md'), 'edited');
+      fs.writeFileSync(path.join(cwd, 'new.md'), 'untracked');
+      const dependencies = [{ id: 'S9', dependency_type: 'blocks' }];
+      const env = returnEnv(
+        {
+          resolveBase: async () => ({
+            ok: true,
+            base: 'main',
+            base_oid: git(repo, 'rev-parse', 'main')
+          }),
+          worktree: { removeIfDiscardable: worktree.removeIfDiscardable }
+        },
+        { repo, dependencies, ...config }
+      );
+      Object.assign(env.bd, { listDeps: async () => dependencies });
+      const head_oid = git(cwd, 'rev-parse', 'HEAD');
+      /** @param {Record<string, any>} patch */
+      const seedFailure = (patch) =>
+        seedPrior(env, {
+          bead_id: 'S1',
+          repo,
+          target_base: 'main',
+          head_oid,
+          status: 'failed',
+          cause: 'stale_work_unresolved',
+          ...patch
+        });
+      seedPrior(env, { ...checkedWait('S1'), repo, head_oid });
+      return { env, cwd, git, moveBase, recordResidue, seedFailure };
+    }
+
+    /** @type {Array<[string, (cwd: string, git: (dir: string, ...args: string[]) => string) => void]>} */
+    const CHANGES = [
+      [
+        'HEAD',
+        (cwd, git) => {
+          git(cwd, 'commit', '-q', '--allow-empty', '-m', 'other');
+        }
+      ],
+      [
+        'branch',
+        (cwd, git) => {
+          git(cwd, 'checkout', '-q', '-b', 'other');
+        }
+      ],
+      [
+        'uncommitted content',
+        (cwd) => {
+          fs.writeFileSync(path.join(cwd, 'code.md'), 'edited again');
+        }
+      ],
+      [
+        'untracked content',
+        (cwd) => {
+          fs.writeFileSync(path.join(cwd, 'new.md'), 'untracked again');
+        }
+      ]
+    ];
+
+    test('resumes the original session when only the base moved', async () => {
+      const { env, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv();
+      seedFailure({
+        attempt_id: 'registration',
+        cause_detail: {
+          summary: 'attempt_prerecord_failed',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+
+      const result = await env.scheduler.resume(WS, 'registration');
+
+      expect(result).toMatchObject({ ok: true });
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe('session-S1');
+      expect(latestAttempt(env)).toMatchObject({
+        status: 'running',
+        resumed_from: 'wait-S1'
+      });
+    });
+
+    test('follows pre-launch failures recorded at different bases', async () => {
+      const { env, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv();
+      seedFailure({
+        attempt_id: 'registration',
+        cause_detail: {
+          summary: 'attempt_prerecord_failed',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+      seedFailure({
+        attempt_id: 'retry',
+        resumed_from: 'registration',
+        cause_detail: {
+          summary: 'prerequisite_unmet',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+
+      const result = await env.scheduler.resume(WS, 'retry');
+
+      expect(result).toMatchObject({ ok: true });
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe('session-S1');
+    });
+
+    test('refuses content changed between failures at different bases', async () => {
+      const { env, cwd, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv();
+      seedFailure({
+        attempt_id: 'registration',
+        cause_detail: {
+          summary: 'attempt_prerecord_failed',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+      fs.writeFileSync(path.join(cwd, 'code.md'), 'edited between');
+      seedFailure({
+        attempt_id: 'retry',
+        resumed_from: 'registration',
+        cause_detail: {
+          summary: 'prerequisite_unmet',
+          residue: await recordResidue()
+        }
+      });
+
+      const result = await env.scheduler.resume(WS, 'retry');
+
+      expect(result).toMatchObject({
+        ok: false,
+        reason: 'worktree_identity_changed'
+      });
+      expect(env.runner.spawnOrder).toEqual([]);
+    });
+
+    test.each(CHANGES)(
+      'refuses a prerequisite return whose %s changed',
+      async (_label, change) => {
+        const { env, cwd, git, moveBase, recordResidue, seedFailure } =
+          await movedBaseEnv();
+        seedFailure({
+          attempt_id: 'registration',
+          cause_detail: {
+            summary: 'attempt_prerecord_failed',
+            residue: await recordResidue()
+          }
+        });
+        moveBase();
+        change(cwd, git);
+
+        const result = await env.scheduler.resume(WS, 'registration');
+
+        expect(result).toMatchObject({
+          ok: false,
+          reason: 'worktree_identity_changed'
+        });
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    test('restarts a runner mismatch in the same worktree when only the base moved', async () => {
+      const { env, cwd, moveBase, recordResidue, seedFailure } =
+        await movedBaseEnv({ model: 'sol' });
+      seedFailure({
+        attempt_id: 'mismatch',
+        cause_detail: {
+          summary: 'runner_mismatch',
+          residue: await recordResidue()
+        }
+      });
+      moveBase();
+
+      const result = await env.scheduler.resume(WS, 'mismatch');
+
+      expect(result).toMatchObject({ ok: true });
+      expect(env.runner.cwdFor('S1')).toBe(cwd);
+      expect(latestAttempt(env)).toMatchObject({
+        status: 'running',
+        resumed_from: 'mismatch'
+      });
+    });
+
+    test.each(CHANGES)(
+      'refuses a runner mismatch restart whose %s changed',
+      async (_label, change) => {
+        const { env, cwd, git, moveBase, recordResidue, seedFailure } =
+          await movedBaseEnv({ model: 'sol' });
+        seedFailure({
+          attempt_id: 'mismatch',
+          cause_detail: {
+            summary: 'runner_mismatch',
+            residue: await recordResidue()
+          }
+        });
+        moveBase();
+        change(cwd, git);
+
+        const result = await env.scheduler.resume(WS, 'mismatch');
+
+        expect(result.ok).toBe(false);
+        expect(latestAttempt(env)?.cause_detail?.summary).toBe(
+          'worktree_identity_changed'
+        );
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+  });
+
   test.each([
     ['linked', null],
     ['other', 'owner_mismatch'],
