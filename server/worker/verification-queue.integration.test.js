@@ -2324,6 +2324,50 @@ test('runs the approved check of a direct session that names no Worker attempt',
   });
 }, 40000);
 
+test('reads the passed shared round of a Worker attempt again without its tool or a readable common runner', async () => {
+  const { home, repo, host, env, launch, descriptor } = await approvedCheck(
+    'attempt-round',
+    true
+  );
+  // The host confirms a shared round only from an output that is not empty.
+  planVitest(home, repo, [
+    { exit: 0, run: "process.stdout.write('passed\\n')" },
+    { exit: 0 }
+  ]);
+  const bin = path.join(home, 'bin');
+  const PATH = env.PATH.split(path.delimiter)
+    .filter((dir) => dir === bin || !fs.existsSync(path.join(dir, 'vitest')))
+    .join(path.delimiter);
+  const hook = path.join(home, 'unreadable.mjs');
+  fs.writeFileSync(
+    hook,
+    `import fs from 'node:fs';
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...options) => {
+  if (String(file).endsWith('/bin/verification-resources')) {
+    throw new Error('unreadable');
+  }
+  return read(file, ...options);
+};
+`
+  );
+  const first = launch({ PATH });
+  fs.unlinkSync(path.join(bin, 'vitest'));
+
+  const again = launch({
+    PATH,
+    NODE_OPTIONS: '--import=' + pathToFileURL(hook).href
+  });
+
+  expect([first.status, again.status], again.stderr).toEqual([0, 0]);
+  expect(runCount(home)).toBe(1);
+  expect(await host.call('status', descriptor)).toMatchObject({
+    state: 'paused',
+    reason: 'yielded',
+    used_attempts: 1
+  });
+}, 40000);
+
 test('names the direct command when the host refuses a session approval of the shared one', async () => {
   const { home, launch } = await approvedCheck(undefined, true);
 

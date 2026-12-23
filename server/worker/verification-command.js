@@ -205,17 +205,16 @@ function candidateContent(command) {
 /**
  * Only another request's success needs every input to match, down to the
  * environment and the common runner's own program. The same request is
- * recognized by its candidate alone.
+ * recognized by its candidate alone, so a missing tool only means that no run
+ * can be prepared, and an unread common runner only that nothing is shared.
  *
  * @param {string[]} command
  * @param {string} host
  */
 function commandInputs(command, host) {
   const tools = toolVersions(command);
+  const host_version = programVersion(host);
   const { content, shareable } = candidateContent(command);
-  if (Object.values(tools).includes(null)) {
-    throw new Error('verification tool missing');
-  }
   // The shell's logical PWD can differ from the physical cwd after exec
   // (notably /var versus /private/var). The physical root is already bound.
   const transient = [
@@ -239,7 +238,7 @@ function commandInputs(command, host) {
   const key = digest([
     content,
     tools,
-    programVersion(host),
+    host_version,
     process.platform,
     process.arch,
     process.versions,
@@ -248,7 +247,25 @@ function commandInputs(command, host) {
       .filter((name) => !transient.includes(name))
       .map((name) => [name, process.env[name]])
   ]);
-  return { key, content, tools, shareable };
+  return {
+    key,
+    content,
+    tools,
+    shareable: shareable && host_version !== null,
+    runnable: !Object.values(tools).includes(null)
+  };
+}
+
+/**
+ * Preparing a run needs what the run will start with. Reading the result of
+ * an admitted request does not.
+ *
+ * @param {{runnable:boolean}} inputs
+ */
+function requireRunnable({ runnable }) {
+  if (!runnable) {
+    throw new Error('verification run cannot be prepared');
+  }
 }
 
 /**
@@ -328,7 +345,16 @@ async function verificationAuthorized(file, receipt, again = false) {
         (!record.worker_control ||
           (await workerVerificationOwner(consumer, record.worker_control)))
       ) {
-        return true;
+        // The owner lookup reads the issue and takes time. A consumer that
+        // left meanwhile no longer asks for this execution.
+        const latest = await host.call('status', consumer);
+        if (
+          latest.state === 'waiting' &&
+          latest.ticket === status.ticket &&
+          latest.generation === status.generation
+        ) {
+          return true;
+        }
       }
     } catch {
       // Continue checking independent consumers of the same execution.
@@ -364,7 +390,9 @@ async function processesEnded() {
 /**
  * Read right before a second run what the first one was started on. The host
  * watches the execution only at intervals, and anything unconfirmed leaves
- * the first run without a result.
+ * the first run without a result. It never watches the process that owns a
+ * running check. It names that process for a Worker request, and any other
+ * one is in the request this run was prepared with.
  *
  * @param {string} file
  * @param {any} receipt
@@ -390,8 +418,22 @@ async function mayRunAgain(file, receipt) {
       }
     }
     const admission = privateRecord(output + '.accepted');
-    const status = await host.call('status', request);
+    // The consumers just confirmed above own a shared execution.
+    const direct = request.obligation !== 'shared-execution';
+    const inspected = direct && !!request.worker_repair;
+    if (direct && !inspected) {
+      const { owner_pid } = privateRecord(file.replace(/\.json$/, '.request'));
+      const owner = inspectProcess(owner_pid);
+      if (!owner.ok || !owner.alive) {
+        return false;
+      }
+    }
+    const status = await host.call(
+      'status',
+      inspected ? { ...request, inspect_worker: true } : request
+    );
     return (
+      (!inspected || status.owner_alive === true) &&
       status.state === 'running' &&
       !status.cancelled &&
       status.ticket === admission?.ticket &&
@@ -588,6 +630,21 @@ export async function executeLeased(file, command, workers) {
     record(process.stdout, Buffer.from(line + '\n'));
   }
   /**
+   * Whether the output file still holds every recorded byte. A write to an
+   * open file succeeds even after someone deleted or cut it.
+   */
+  function captureKept() {
+    try {
+      fs.fsyncSync(fd);
+      return (
+        hash(privateBytes(output + '.capture')) ===
+        captured.copy().digest('hex')
+      );
+    } catch {
+      return false;
+    }
+  }
+  /**
    * Run the whole command once and judge the files that failed in it.
    *
    * @param {string} base - Where this run leaves its per-file results
@@ -639,19 +696,32 @@ export async function executeLeased(file, command, workers) {
       tool_void,
       content_kept
     };
-    if (
-      !tool_void ||
-      runs > 1 ||
-      Object.values(after).includes(null) ||
-      !(await mayRunAgain(file, receipt))
-    ) {
+    if (!tool_void || runs > 1) {
       break;
     }
+    if (!captureKept()) {
+      complete = false;
+      break;
+    }
+    if (!(await mayRunAgain(file, receipt))) {
+      break;
+    }
+    // Those answers took time. The second run is judged by what is there when
+    // it starts, not by what the first one left.
+    if (!contentKept(receipt)) {
+      judged = { ...judged, tool_void: false, content_kept: false };
+      break;
+    }
+    const next = toolVersions(receipt.command);
+    if (Object.values(next).includes(null)) {
+      break;
+    }
+    changedTools(after, next).forEach((kind) => changed.add(kind));
     say(
       'verification: rerunning in full, tools changed during the run: ' +
         drift.join(',')
     );
-    tools = after;
+    tools = next;
     run = await fullRun(output + '.recheck');
   }
   fs.fsyncSync(fd);
@@ -1073,6 +1143,9 @@ async function shareCheck(host, receipt, name, status, inputs, options) {
   };
   const link = name + '.link';
   const prior = privateRecord(link);
+  if (!prior) {
+    requireRunnable(inputs);
+  }
   const { history, files, file: next } = privateSequence(shared);
   // An existing consumer always follows the first execution it attached
   // to, even after a different request has replaced the shared source.
@@ -1115,12 +1188,16 @@ async function shareCheck(host, receipt, name, status, inputs, options) {
   const subscribers = subscribe(host, execution, request);
   const handoff = offerVerification(host, request, status, name + '.json');
   let exit = 125;
-  const supervise = async () =>
-    (await managedCommand({
-      ...options,
-      file: execution_file,
-      supervisor: { subscribers, consumer: receipt, inputs }
-    })) ?? 125;
+  const supervise = async () => {
+    requireRunnable(inputs);
+    return (
+      (await managedCommand({
+        ...options,
+        file: execution_file,
+        supervisor: { subscribers, consumer: receipt, inputs }
+      })) ?? 125
+    );
+  };
   try {
     if (first) {
       exit = await supervise();
@@ -1520,7 +1597,8 @@ export async function managedCommand({
           key: digest([kind, command, requested, process.version]),
           tools: null,
           content: null,
-          shareable: false
+          shareable: false,
+          runnable: true
         });
   const identity = digest([
     request.owner,
@@ -1558,7 +1636,8 @@ export async function managedCommand({
         )
       : null;
   if (shared_command && !shared && !supervisor) {
-    return 125;
+    // The host starts this command only as a shared execution.
+    inputs.runnable = false;
   }
   const original = {
     version: 1,
@@ -1646,6 +1725,7 @@ export async function managedCommand({
       ) {
         return 125;
       }
+      requireRunnable(inputs);
       prior = operation
         ? await transitionPrCheck(host, 'retarget', request, prior)
         : await host.call('retarget', request);
@@ -1662,6 +1742,10 @@ export async function managedCommand({
         // Another candidate cannot take over this receipt. Resuming first
         // would leave its ticket waiting for a command that nobody starts.
         return 125;
+      }
+      if (!bound?.shared || !privateRecord(name + '.link')) {
+        // A linked consumer only goes on to read the execution it joined.
+        requireRunnable(inputs);
       }
       prior = operation
         ? await transitionPrCheck(host, 'resume', request, prior)
@@ -1696,6 +1780,9 @@ export async function managedCommand({
     host: host.path,
     operation
   };
+  if (!privateRecord(name + '.json')) {
+    requireRunnable(inputs);
+  }
   const fresh = savePrivate(name + '.json', record, true);
   const receipt = fresh ? record : privateRecord(name + '.json');
   if (receipt?.identity !== identity) {
@@ -1709,7 +1796,9 @@ export async function managedCommand({
       subscribe(host, current, request);
     }
   }
-  const status = await host.call('submit', request).catch(async (error) => {
+  // Reading a result again must not admit a request that nobody can run.
+  const action = inputs.runnable ? 'submit' : 'status';
+  const status = await host.call(action, request).catch(async (error) => {
     if (supervisor && session && error.cause === APPROVAL_MISSING) {
       // The host binds a session approval to the approved request itself. An
       // approval of the shared command can never cover its shared execution.
@@ -1750,6 +1839,9 @@ export async function managedCommand({
       process.kill(receipt.pid, 0);
     } catch (error) {
       live = /** @type {NodeJS.ErrnoException} */ (error).code !== 'ESRCH';
+    }
+    if (!live) {
+      requireRunnable(inputs);
     }
     if (
       live ||
