@@ -6,8 +6,10 @@
  * reason on the first stdout line, 2 cannot be checked here. Node itself exits
  * 1 on a crash, so every failure is turned into 2 explicitly.
  *
- * Only Node builtins are imported: a broken repo module must not look like CLI
- * drift. The test compares the tables below with the real launch builders.
+ * Only Node builtins are imported statically: a repo module that fails to load
+ * would exit 1 and look like CLI drift, so the Worker's codex resolver is loaded
+ * inside its check. The test compares the tables below with the real launch
+ * builders.
  */
 import child_process from 'node:child_process';
 import fs from 'node:fs';
@@ -24,11 +26,10 @@ import { promisify } from 'node:util';
  */
 
 const COMMAND_TIMEOUT_MS = 20_000;
-// The bundled codex list alone is about 1 MB, the execFile default limit.
+// A codex model list alone is about 1 MB, the execFile default limit.
 const MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 const READ_BLOCK_BYTES = 4 * 1024 * 1024;
 const EXECUTABLE_MAGICS = ['cffaedfe', 'cafebabe', '7f454c46'];
-const MODEL_LIST_COMMAND = 'codex debug models --bundled';
 
 /**
  * What beads-ui passes on each command, keyed by the command words.
@@ -273,6 +274,8 @@ async function flagDrift(tool, deps) {
 }
 
 /**
+ * The file a shell would run: the first executable regular file.
+ *
  * @param {string} binary
  * @param {NodeJS.ProcessEnv} env
  * @returns {string}
@@ -286,8 +289,10 @@ function resolveExecutable(binary, env) {
         .map((dir) => path.join(dir, binary));
   for (const candidate of candidates) {
     try {
-      fs.accessSync(candidate, fs.constants.R_OK);
-      return fs.realpathSync(candidate);
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        return fs.realpathSync(candidate);
+      }
     } catch {
       continue;
     }
@@ -355,28 +360,31 @@ async function claudePinnedModelDrift(deps) {
  * @returns {Promise<string|null>}
  */
 async function codexFamilyDrift(families, deps) {
-  const { stdout } = await runTool(
-    'codex',
-    ['debug', 'models', '--bundled'],
-    deps
-  );
+  // The Worker resolves families from the account list. A candidate runs logged
+  // out and has only its bundled list, which can differ from that list, so a
+  // family missing there is unknown rather than drift.
+  const is_candidate = Boolean(deps.env.TOOL_CANDIDATE_HOME);
+  const args = ['debug', 'models', ...(is_candidate ? ['--bundled'] : [])];
+  const command = `codex ${args.join(' ')}`;
+  const { stdout } = await runTool('codex', args, deps);
   const models = JSON.parse(stdout)?.models;
   // Readable JSON in another shape is drift: the Worker reads `models` too.
   if (!Array.isArray(models)) {
-    return `${MODEL_LIST_COMMAND} has no models array`;
+    return `${command} has no models array`;
   }
-  const missing = families.filter((family) => {
-    const slug_pattern = new RegExp(`^gpt-[0-9]+(?:\\.[0-9]+)*-${family}$`);
-    return !models.some(
-      (model) =>
-        slug_pattern.test(model?.slug) &&
-        model.visibility === 'list' &&
-        model.multi_agent_version === 'v2'
-    );
-  });
-  return missing.length > 0
-    ? `${MODEL_LIST_COMMAND} has no selectable v2 model for ${missing.join(', ')}`
-    : null;
+  const { codexNameTable } = await import('./codex-model-list.js');
+  const { errors } = codexNameTable(models, families);
+  const unresolved = families
+    .filter((family) => Object.hasOwn(errors, family))
+    .map((family) => `${family} (${errors[family]})`);
+  if (unresolved.length === 0) {
+    return null;
+  }
+  const reason = `${command} does not resolve ${unresolved.join(', ')}`;
+  if (is_candidate) {
+    throw new Error(`${reason}; the account list is checked after install`);
+  }
+  return reason;
 }
 
 /**

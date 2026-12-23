@@ -30,17 +30,17 @@ post_probe = "node server/worker/tool-dependents-check.js codex-flags"
 
 [dependents.codex-models]
 tool = "codex"
-what = "The astra, sol, terra and luna choices resolve to the newest listed v2 model of codex debug models."
+what = "The astra, sol, terra and luna choices resolve to the newest listed v2 model of the account list, codex debug models."
 paths = ["server/worker/tool-dependents-check.js", "server/worker/codex-model-list.js", "server/worker/runner-catalog.js"]
-watch = "codex debug models output, slug naming, visibility, multi_agent_version, new or retired families, reasoning efforts and speed tiers per model"
+watch = "codex debug models output, slug naming, visibility, multi_agent_version, new or retired families, reasoning efforts and speed tiers per model; probe reads only the list bundled in the candidate, so a family unresolved there is checked against the account list after install; family and version changes that appear only in the account list"
 probe = "node server/worker/tool-dependents-check.js codex-model-list"
 post_probe = "node server/worker/tool-dependents-check.js codex-model-list"
 
 [dependents.codex-review-models]
 tool = "codex"
-what = "The astra and codex reviewer presets are resolved to a model id before an implementation review starts."
+what = "The astra and codex reviewer presets are resolved to a model id of the account list, codex debug models, before an implementation review starts."
 paths = ["server/worker/tool-dependents-check.js", "server/worker/attempt-facts.js", "app/utils/execution-defaults.js", "server/worker/codex-model-list.js", "server/worker/review-selection.js", "server/worker/execution-defaults.js", "generated/contracts/execution-defaults.json"]
-watch = "Newest astra and sol versions and the reasoning efforts they accept"
+watch = "Newest astra and sol versions and the reasoning efforts they accept; probe reads only the list bundled in the candidate, so a family unresolved there is checked against the account list after install; family and version changes that appear only in the account list"
 probe = "node server/worker/tool-dependents-check.js codex-review-models"
 post_probe = "node server/worker/tool-dependents-check.js codex-review-models"
 

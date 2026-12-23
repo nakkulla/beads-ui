@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'smol-toml';
 import { afterEach, describe, expect, test } from 'vitest';
-import { codexNameTable, pinnedCodexFamilies } from './codex-model-list.js';
+import { pinnedCodexFamilies } from './codex-model-list.js';
 import {
   CODEX_FAMILIES as CATALOG_CODEX_FAMILIES,
   builtinCatalog
@@ -28,6 +28,31 @@ const REPO_ROOT = path.resolve(
 );
 const BEAD = { id: 'UI-1', prompt: 'task' };
 const MACH_O_MAGIC = Buffer.from([0xcf, 0xfa, 0xed, 0xfe]);
+const CANDIDATE_ENV = {
+  PATH: '/usr/bin',
+  TOOL_CANDIDATE_BIN: '/candidate/codex',
+  TOOL_CANDIDATE_HOME: '/candidate/home'
+};
+const EXECUTION_DEFAULTS = {
+  review: {
+    reviewers: {
+      astra: { model: 'astra' },
+      codex: { model: 'sol' },
+      opus: { model: 'opus' }
+    }
+  },
+  implementation: {
+    model_catalog: { codex: { families: ['astra', 'sol', 'terra', 'luna'] } }
+  }
+};
+
+/** @type {Array<{ name: string, models: unknown[], expect: { errors: Record<string, string> } }>} */
+const MODEL_LIST_CASES = JSON.parse(
+  fs.readFileSync(
+    new URL('./__fixtures__/codex-model-list-cases.json', import.meta.url),
+    'utf8'
+  )
+);
 
 // agy prints its help on stderr, and one flag's description names another flag.
 const AGY_HELP = `Usage of agy:
@@ -58,13 +83,14 @@ afterEach(() => {
 /**
  * @param {string} name
  * @param {string|Buffer} content
+ * @param {number} [mode]
  * @returns {string}
  */
-function tempFile(name, content) {
+function tempFile(name, content, mode = 0o644) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tool-dependents-check-'));
   temp_dirs.push(dir);
   const file = path.join(dir, name);
-  fs.writeFileSync(file, content);
+  fs.writeFileSync(file, content, { mode });
   return file;
 }
 
@@ -290,7 +316,8 @@ describe('claude-pinned-models', () => {
       Buffer.concat([
         MACH_O_MAGIC,
         Buffer.from(`\0${CLAUDE_PINNED_MODELS.join('\0')}\0`)
-      ])
+      ]),
+      0o755
     );
 
     const result = await runCheck('claude-pinned-models', {
@@ -307,7 +334,7 @@ describe('claude-pinned-models', () => {
     CLAUDE_PINNED_MODELS.forEach((id, index) => {
       content.write(id, index === 0 ? block_bytes - 5 : 100 * index);
     });
-    const file = tempFile('claude', content);
+    const file = tempFile('claude', content, 0o755);
 
     const result = await runCheck('claude-pinned-models', {
       env: { PATH: '', TOOL_CANDIDATE_BIN: file }
@@ -319,9 +346,9 @@ describe('claude-pinned-models', () => {
   test('reports a pinned model the executable no longer knows', async () => {
     const file = tempFile(
       'claude',
-      Buffer.concat([MACH_O_MAGIC, Buffer.from('claude-opus-4-8')])
+      Buffer.concat([MACH_O_MAGIC, Buffer.from('claude-opus-4-8')]),
+      0o755
     );
-    fs.chmodSync(file, 0o755);
 
     const result = await runCheck('claude-pinned-models', {
       env: { PATH: path.dirname(file) }
@@ -333,8 +360,54 @@ describe('claude-pinned-models', () => {
     );
   });
 
+  test('skips an earlier PATH file that is not executable', async () => {
+    const blocked = tempFile(
+      'claude',
+      Buffer.concat([
+        MACH_O_MAGIC,
+        Buffer.from(CLAUDE_PINNED_MODELS.join('\0'))
+      ])
+    );
+    const installed = tempFile(
+      'claude',
+      Buffer.concat([MACH_O_MAGIC, Buffer.from('claude-opus-4-8')]),
+      0o755
+    );
+
+    const result = await runCheck('claude-pinned-models', {
+      env: {
+        PATH: [blocked, installed].map(path.dirname).join(path.delimiter)
+      }
+    });
+
+    expect(result).toEqual({
+      code: 1,
+      stdout: 'the claude executable does not contain claude-opus-4-6\n'
+    });
+  });
+
+  test('reports a candidate that is not executable as unavailable', async () => {
+    const file = tempFile(
+      'claude',
+      Buffer.concat([
+        MACH_O_MAGIC,
+        Buffer.from(CLAUDE_PINNED_MODELS.join('\0'))
+      ])
+    );
+
+    const result = await runCheck('claude-pinned-models', {
+      env: { PATH: '', TOOL_CANDIDATE_BIN: file }
+    });
+
+    expect(result).toEqual({ code: 2, stdout: '' });
+  });
+
   test('reports a text wrapper as unavailable', async () => {
-    const file = tempFile('claude', '#!/bin/sh\nexec real-claude "$@"\n');
+    const file = tempFile(
+      'claude',
+      '#!/bin/sh\nexec real-claude "$@"\n',
+      0o755
+    );
 
     const result = await runCheck('claude-pinned-models', {
       env: { PATH: '', TOOL_CANDIDATE_BIN: file }
@@ -360,7 +433,31 @@ describe('codex model checks', () => {
     expect(result).toEqual({ code: 0, stdout: '' });
   });
 
-  test('reports the families whose only models are hidden or not v2', async () => {
+  test.each([
+    ['the account list of the installed copy', undefined, ['debug', 'models']],
+    [
+      'the bundled list of a candidate',
+      CANDIDATE_ENV,
+      ['debug', 'models', '--bundled']
+    ]
+  ])('reads %s', async (_name, env, expected_args) => {
+    /** @type {string[][]} */
+    const calls = [];
+    const model_list = fakeModelList({ models: ALL_FAMILIES });
+    const execFile = async (
+      /** @type {string} */ _file,
+      /** @type {string[]} */ args
+    ) => {
+      calls.push(args);
+      return model_list();
+    };
+
+    await runCheck('codex-model-list', { execFile, ...(env ? { env } : {}) });
+
+    expect(calls).toEqual([expected_args]);
+  });
+
+  test('reports the installed families whose only models are hidden or not v2', async () => {
     const execFile = fakeModelList({
       models: [
         listed('gpt-6.3-astra'),
@@ -372,39 +469,79 @@ describe('codex model checks', () => {
 
     const result = await runCheck('codex-model-list', { execFile });
 
-    expect(result.code).toBe(1);
-    expect(result.stdout).toBe(
-      'codex debug models --bundled has no selectable v2 model for terra, luna\n'
-    );
+    expect(result).toEqual({
+      code: 1,
+      stdout:
+        'codex debug models does not resolve terra (codex_family_unavailable:terra), luna (codex_family_unavailable:luna)\n'
+    });
   });
 
-  test('accepts the same families as the Worker name table', async () => {
-    const models = [
-      listed('gpt-6.3-astra'),
-      listed('gpt-6.2-sol-preview'),
-      listed('gpt-6.1-terra', { visibility: 'hide' }),
-      listed('gpt-5.6-luna', { multi_agent_version: 'v1' })
-    ];
+  test('leaves a family missing from the bundled list to the installed check', async () => {
+    const execFile = fakeModelList({ models: ALL_FAMILIES.slice(1) });
 
     const result = await runCheck('codex-model-list', {
-      execFile: fakeModelList({ models })
+      execFile,
+      env: CANDIDATE_ENV
     });
 
-    const unresolved = Object.keys(codexNameTable(models).errors);
-    expect(unresolved).toEqual(['sol', 'terra', 'luna']);
-    expect(result.stdout).toContain(`for ${unresolved.join(', ')}\n`);
+    expect(result).toEqual({ code: 2, stdout: '' });
   });
 
-  test('reports a JSON answer without a models array as drift', async () => {
-    const execFile = fakeModelList({ data: ALL_FAMILIES });
+  test.each(
+    MODEL_LIST_CASES.map((row) => /** @type {const} */ ([row.name, row]))
+  )('agrees with the Worker on the list "%s"', async (_name, row) => {
+    const execFile = fakeModelList({ models: row.models });
 
     const result = await runCheck('codex-model-list', { execFile });
 
-    expect(result.code).toBe(1);
-    expect(result.stdout).toBe(
-      'codex debug models --bundled has no models array\n'
+    const unresolved = CODEX_FAMILIES.some((family) =>
+      Object.hasOwn(row.expect.errors, family)
     );
+    expect(result.code).toBe(unresolved ? 1 : 0);
   });
+
+  test.each([
+    ['codex-model-list', 'tie between 6 and 6.0', 'sol'],
+    ['codex-model-list', 'duplicated slug', 'gpt-6-sol'],
+    ['codex-review-models', 'tie between 6 and 6.0', 'sol'],
+    ['codex-review-models', 'duplicated slug', 'gpt-6-sol']
+  ])('makes %s report the ambiguous sol of "%s"', async (id, name, subject) => {
+    const row = MODEL_LIST_CASES.find((entry) => entry.name === name);
+    const defaults_path = tempFile(
+      'defaults.json',
+      JSON.stringify(EXECUTION_DEFAULTS)
+    );
+
+    const result = await runCheck(id, {
+      execFile: fakeModelList({ models: row?.models }),
+      defaults_path
+    });
+
+    expect(result).toEqual({
+      code: 1,
+      stdout: `codex debug models does not resolve sol (codex_models_ambiguous:${subject})\n`
+    });
+  });
+
+  test.each([
+    ['installed', 'codex debug models', undefined],
+    ['candidate', 'codex debug models --bundled', CANDIDATE_ENV]
+  ])(
+    'reports %s JSON without a models array as drift',
+    async (_name, command, env) => {
+      const execFile = fakeModelList({ data: ALL_FAMILIES });
+
+      const result = await runCheck('codex-model-list', {
+        execFile,
+        ...(env ? { env } : {})
+      });
+
+      expect(result).toEqual({
+        code: 1,
+        stdout: `${command} has no models array\n`
+      });
+    }
+  );
 
   test('reports broken JSON as unavailable', async () => {
     const execFile = async () => ({ stdout: '{"models":[', stderr: '' });
@@ -416,21 +553,11 @@ describe('codex model checks', () => {
 });
 
 describe('codex-review-models', () => {
-  const DEFAULTS = {
-    review: {
-      reviewers: {
-        astra: { model: 'astra' },
-        codex: { model: 'sol' },
-        opus: { model: 'opus' }
-      }
-    },
-    implementation: {
-      model_catalog: { codex: { families: ['astra', 'sol', 'terra', 'luna'] } }
-    }
-  };
-
   test('passes when only families outside the reviewer presets are missing', async () => {
-    const defaults_path = tempFile('defaults.json', JSON.stringify(DEFAULTS));
+    const defaults_path = tempFile(
+      'defaults.json',
+      JSON.stringify(EXECUTION_DEFAULTS)
+    );
     const execFile = fakeModelList({
       models: [listed('gpt-6.3-astra'), listed('gpt-6.2-sol')]
     });
@@ -444,7 +571,10 @@ describe('codex-review-models', () => {
   });
 
   test('reports a reviewer family that no longer resolves', async () => {
-    const defaults_path = tempFile('defaults.json', JSON.stringify(DEFAULTS));
+    const defaults_path = tempFile(
+      'defaults.json',
+      JSON.stringify(EXECUTION_DEFAULTS)
+    );
     const execFile = fakeModelList({ models: [listed('gpt-6.2-sol')] });
 
     const result = await runCheck('codex-review-models', {
@@ -454,7 +584,7 @@ describe('codex-review-models', () => {
 
     expect(result.code).toBe(1);
     expect(result.stdout).toBe(
-      'codex debug models --bundled has no selectable v2 model for astra\n'
+      'codex debug models does not resolve astra (codex_family_unavailable:astra)\n'
     );
   });
 
