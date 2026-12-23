@@ -26,6 +26,15 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ADAPTER = path.join(HERE, 'verify');
 const REPO_ROOT = path.dirname(path.dirname(HERE));
 
+/** The progress channel the Worker opens for a managed verification. */
+const PROGRESS = {
+  REPO_OPS_VERIFY_PROGRESS_FD: '3',
+  REPO_OPS_VERIFY_IDLE_MS: '600000'
+};
+const RETRIED =
+  'retried: a.test.js failed in the full run and passed alone repeated=3';
+const ADVISORY = 'advisory: guard contract size — 1234 is not under 1200';
+
 /** @type {string[]} */
 const created_roots = [];
 
@@ -189,7 +198,7 @@ describe('repo-ops/script/verify', () => {
     const env = fixture({
       npm_body: `if [ "$1" = test ]; then
   for arg do
-    case "$arg" in --reporter=/*) reporter=\${arg#--reporter=} ;; esac
+    case "$arg" in --reporter=./*) reporter=$PWD/\${arg#--reporter=./} ;; esac
   done
   node --input-type=module -e '
     const {default: Reporter} = await import(process.argv[1]);
@@ -201,16 +210,43 @@ describe('repo-ops/script/verify', () => {
 fi`
     });
 
-    const result = run(env, {
-      progress: {
-        REPO_OPS_VERIFY_PROGRESS_FD: '3',
-        REPO_OPS_VERIFY_IDLE_MS: '600000'
-      }
-    });
+    const result = run(env, { progress: PROGRESS });
 
     expect(result.output[3]).toBe('1\n2\n3\n4\n5\n6\n7\n');
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('npm test failed');
+  });
+
+  test('counts a completed test module of the real Vitest', () => {
+    const vitest = path.join(REPO_ROOT, 'node_modules', 'vitest', 'vitest.mjs');
+    const env = fixture({
+      npm_body: `if [ "$1" = test ]; then
+  shift 2
+  exec node '${vitest}' run --globals "$@"
+fi`
+    });
+    fs.writeFileSync(
+      path.join(env.repo, 'a.test.js'),
+      "test('passes', () => {});\n"
+    );
+
+    const result = run(env, { progress: PROGRESS });
+
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.output[3]).toBe('1\n2\n3\n4\n5\n6\n');
+  });
+
+  test('starts every run of the suite with the same arguments', () => {
+    const env = fixture();
+    run(env, { progress: PROGRESS });
+
+    run(env, { progress: PROGRESS });
+
+    const [first, second] = calls(env).filter((line) =>
+      line.startsWith('npm test')
+    );
+    expect(first).toContain('--reporter=./');
+    expect(second).toBe(first);
   });
 
   test('reports only completed checks before a red build and isolates npm', () => {
@@ -220,12 +256,7 @@ if (printf '999\\n' >&3) 2>/dev/null; then exit 4; fi
 if [ "$2" = build ]; then exit 2; fi`
     });
 
-    const result = run(env, {
-      progress: {
-        REPO_OPS_VERIFY_PROGRESS_FD: '3',
-        REPO_OPS_VERIFY_IDLE_MS: '600000'
-      }
-    });
+    const result = run(env, { progress: PROGRESS });
 
     expect(result.output[3]).toBe('1\n2\n3\n4\n');
     expect(result.status).toBe(1);
@@ -524,8 +555,69 @@ exec "$@"
     );
   });
 
+  test.each([
+    ['without the progress channel', undefined],
+    ['over the progress channel', PROGRESS]
+  ])('notifies each warning of a passing suite %s', (_, progress) => {
+    const env = fixture({
+      npm_body: `if [ "$1" = test ]; then
+  printf 'warnings: 1 (retried=1 baseline=0 advisory=0)\\n'
+  printf 'warning: ${RETRIED}\\nwarning: ${ADVISORY}\\nwarning: ${ADVISORY}\\n'
+fi`,
+      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+    });
+
+    const result = run(env, { progress });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr.match(/^repo-ops verify: warn: .*$/gm)).toEqual([
+      'repo-ops verify: warn: test: ' + RETRIED,
+      'repo-ops verify: warn: test: ' + ADVISORY
+    ]);
+    expect(calls(env).slice(4)).toEqual([
+      'discord --channel ops',
+      '무슨 일 · ' + RETRIED,
+      '무슨 일 · ' + ADVISORY,
+      '영향 · 필수 검증을 모두 통과했습니다. 이 경고로 머지가 멈추지는 않습니다.',
+      '할 일 · 없음',
+      `대상 커밋 · ${'a'.repeat(40)}`
+    ]);
+  });
+
+  test('notifies the first ten warnings of a suite and counts the rest', () => {
+    const env = fixture({
+      npm_body: `if [ "$1" = test ]; then
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "warning: retried: $i"; done
+fi`,
+      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+    });
+
+    const result = run(env);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(
+      calls(env)
+        .filter((line) => line.startsWith('무슨 일 · '))
+        .slice(-2)
+    ).toEqual(['무슨 일 · retried: 10', '무슨 일 · 2 more in the log']);
+  });
+
+  test('keeps the output of the suite in its log', () => {
+    const env = fixture({
+      npm_body:
+        'if [ "$1" = test ]; then printf "suite out"; printf "suite err" >&2; fi'
+    });
+
+    const result = run(env);
+
+    expect(result.stdout).toContain('step 5/5: 테스트\nsuite out');
+    expect(result.stderr).toContain('suite err');
+  });
+
   test('sends no warning notification when a blocking step fails', () => {
-    const env = fixture({ npm_body: 'if [ "$1" = test ]; then exit 1; fi' });
+    const env = fixture({
+      npm_body: `if [ "$1" = test ]; then echo 'warning: ${RETRIED}'; exit 1; fi`
+    });
     writeIndexDrift(env.repo);
     commitAll(env.repo);
 

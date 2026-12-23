@@ -410,12 +410,18 @@ export function needsPrerequisiteEvidence(requests) {
         )
       );
     }
+    // A replaced prerequisite leaves other rows than the request names. The
+    // digest is what binds the rows to the request.
     return (
       !Array.isArray(evidence.items) ||
-      evidence.items.length !== request.prerequisite.items.length ||
       evidence.digest !== evidenceDigest(request, evidence.items)
     );
   });
+}
+
+/** @param {string} id */
+function droppedLine(id) {
+  return `경고 · ${id} · 현재 blocks 관계가 아니어서 요구에서 뺐다`;
 }
 
 /**
@@ -431,7 +437,7 @@ export function prerequisiteBlock(requests, attempts) {
     '아래 기록은 승인이나 사용자 답이 아니다. 원래 답 턴과 권한·사용 이력·복원 의무를 확인한다. 확인되지 않은 동작은 실행하지 않는다.'
   ];
   for (const request of requests) {
-    const { use, prerequisite } = request;
+    const { use, prerequisite, evidence } = request;
     lines.push(
       JSON.stringify(request),
       '복원 의무는 성공·실패·중단에도 남는다'
@@ -453,7 +459,14 @@ export function prerequisiteBlock(requests, attempts) {
         '이번 실행에 한 번만 예약한다. 동작 직전 원래 결정과 범위, 철회 여부를 확인하고 근거가 없으면 기존 권한 확인으로 돌린다.'
       );
     }
-    for (const item of prerequisite.items) {
+    if (evidence) {
+      for (const { id } of prerequisite.items) {
+        if (!evidence.items.some((item) => item.id === id)) {
+          lines.push(droppedLine(id));
+        }
+      }
+    }
+    for (const item of evidence?.items ?? prerequisite.items) {
       const check = checkFor(item);
       if (check?.kind === 'verify') {
         lines.push(
@@ -470,12 +483,16 @@ export function prerequisiteBlock(requests, attempts) {
 }
 
 /**
+ * Judge the return by the prerequisites that block the work now. One that
+ * replaced a requested prerequisite answers for its completion condition, and
+ * an ID left only in the records is dropped with a warning.
+ *
  * @param {SchedulerDeps} deps
  * @param {string} workspace
  * @param {string} root
  * @param {PrerequisiteRequest[]} requests
  * @param {{id:string}[]} blockers
- * @returns {Promise<{ok:true,block:string,requests:PrerequisiteRequest[]}|{ok:false,reason:string}>}
+ * @returns {Promise<{ok:true,block:string,requests:PrerequisiteRequest[],dropped:string[]}|{ok:false,reason:string}>}
  */
 export async function verifyPrerequisites(
   deps,
@@ -502,23 +519,33 @@ export async function verifyPrerequisites(
     if (!validPrerequisiteRequests(requests, root)) {
       return { ok: false, reason: '선행 인계 기록 미확인' };
     }
-    const required = new Set(blockers.map((blocker) => blocker.id));
     /** @type {Set<string>} */
-    const conditioned = new Set();
+    const required = new Set();
     for (const [id, type] of [...edges, ...confirmed]) {
       if (type === 'blocks') {
         required.add(id);
       }
     }
-    for (const request of requests) {
-      for (const item of request.prerequisite.items) {
-        required.add(item.id);
-        conditioned.add(item.id);
-      }
-    }
     if (!required.size) {
       return { ok: false, reason: '선행 기록 미확인' };
     }
+    const asked = new Set(
+      requests.flatMap((request) =>
+        request.prerequisite.items.map((item) => item.id)
+      )
+    );
+    const recorded = new Set(blockers.map((blocker) => blocker.id));
+    const dropped = [...new Set([...asked, ...recorded])].filter(
+      (id) => !required.has(id)
+    );
+    // A prerequisite the wait already recorded beside the request replaced
+    // nothing, so it keeps answering with its closure alone.
+    // Sorted, because the evidence rows of a successor follow this order and
+    // two reads of the same relations must produce the same digest.
+    const successors = dropped.some((id) => asked.has(id))
+      ? [...required].filter((id) => !asked.has(id) && !recorded.has(id)).sort()
+      : [];
+    const conditioned = new Set([...asked, ...successors]);
     /** @type {Map<string,Pick<PrerequisiteEvidence,'owner_root'|'close_reason'|'closed_at'>>} */
     const closures = new Map();
     for (const id of required) {
@@ -557,32 +584,45 @@ export async function verifyPrerequisites(
       /** @type {PrerequisiteEvidence[]} */
       const items = [];
       for (const item of request.prerequisite.items) {
-        target = item.id;
-        const closure = closures.get(target);
-        const check = checkFor(item);
-        if (!closure || !check) {
-          return { ok: false, reason: `${target} · 완료 조건 미확인` };
-        }
-        /** @type {PrerequisiteEvidence} */
-        const evidence = { ...item, ...closure };
-        if (check.kind === 'merge') {
-          const merge = await mergeEvidence(
-            deps,
-            workspace,
-            target,
-            closure.owner_root,
-            check
-          );
-          if (!merge) {
-            return {
-              ok: false,
-              reason: `${target} · ${check.branch} 커밋 포함 미확인`
-            };
+        const removed = dropped.includes(item.id);
+        const named = checkFor(item);
+        // The commit a removed prerequisite named was its own. Its successor
+        // answers with the completion commit recorded for itself.
+        const check =
+          removed && named?.kind === 'merge'
+            ? { ...named, sha: 'merge_sha' }
+            : named;
+        for (const id of removed ? successors : [item.id]) {
+          target = id;
+          const closure = closures.get(id);
+          if (!closure || !check) {
+            return { ok: false, reason: `${id} · 완료 조건 미확인` };
           }
-          evidence.merge = merge;
+          /** @type {PrerequisiteEvidence} */
+          const evidence = {
+            ...item,
+            ...(removed ? { id, check } : {}),
+            ...closure
+          };
+          if (check.kind === 'merge') {
+            const merge = await mergeEvidence(
+              deps,
+              workspace,
+              id,
+              closure.owner_root,
+              check
+            );
+            if (!merge) {
+              return {
+                ok: false,
+                reason: `${id} · ${check.branch} 커밋 포함 미확인`
+              };
+            }
+            evidence.merge = merge;
+          }
+          items.push(evidence);
+          required.delete(id);
         }
-        items.push(evidence);
-        required.delete(target);
       }
       verified.push({
         ...request,
@@ -597,7 +637,13 @@ export async function verifyPrerequisites(
         JSON.stringify({ id, evidence: 'closed', ...closures.get(id) })
       );
     }
-    return { ok: true, block: lines.join('\n'), requests: verified };
+    for (const id of dropped) {
+      // The block already names the dropped ones that a request asked for.
+      if (!asked.has(id)) {
+        lines.push(droppedLine(id));
+      }
+    }
+    return { ok: true, block: lines.join('\n'), requests: verified, dropped };
   } catch {
     return { ok: false, reason: `${target} · 선행 증거 조회 실패` };
   }

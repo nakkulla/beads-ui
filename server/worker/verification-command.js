@@ -71,8 +71,8 @@ function commandDigest(command) {
 }
 
 /**
- * Name a PR check by what it runs. Its script gives each run a reporter file
- * of its own, which decides nothing.
+ * Name a PR check by what it runs. Reporters decide nothing, and a base whose
+ * script is older gives each run a reporter file of its own.
  *
  * @param {string} kind
  * @param {string[]} command

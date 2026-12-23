@@ -2204,8 +2204,13 @@ test('settles a result recorded after its runner died', async () => {
   });
 }, 25000);
 
-/** Prepare one direct session's approved check through the workflow helper. */
-async function sessionCheck() {
+/**
+ * Prepare one approved check through the workflow helper. It belongs to a
+ * direct session unless the caller names the Worker attempt that owns it.
+ *
+ * @param {string} [attempt_id]
+ */
+async function approvedCheck(attempt_id) {
   const { home, repo, env, git, host, quick } = await isolated(
     'beads-ui',
     INSTALLED
@@ -2217,13 +2222,29 @@ async function sessionCheck() {
     route: 'check',
     stage: 'pre-handoff',
     bead_id: 'UI-1',
-    obligation: 'automatic'
+    obligation: 'automatic',
+    ...(attempt_id ? { attempt_id } : {})
   };
   // The installed runner confirms a session approval only on the approved
   // request itself, so this check starts directly instead of through a
   // shared execution.
   const approved = [process.execPath, RUNNER, 'managed-child', ...command];
-  const session = { ...env, CLAUDE_CODE_SESSION_ID: request.owner };
+  const owner_env = {
+    ...env,
+    ...(attempt_id
+      ? {
+          BDUI_ATTEMPT_ID: attempt_id,
+          WORKFLOW_BEAD_ID: request.bead_id,
+          BDUI_WORKER_DECISION: '1'
+        }
+      : { CLAUDE_CODE_SESSION_ID: request.owner })
+  };
+  const session = {
+    runtime: 'claude',
+    session_id: request.owner,
+    authority: 'impl_entry',
+    session_ref: 'claude:' + request.owner + '@fixture'
+  };
   const approval = path.join(home, 'approval.json');
   fs.writeFileSync(
     approval,
@@ -2232,12 +2253,7 @@ async function sessionCheck() {
       approved: true,
       paths: ['checks/'],
       progress_version: 1,
-      session: {
-        runtime: 'claude',
-        session_id: request.owner,
-        authority: 'impl_entry',
-        session_ref: 'claude:' + request.owner + '@fixture'
-      },
+      ...(attempt_id ? {} : { session }),
       request,
       command: approved
     }),
@@ -2245,7 +2261,7 @@ async function sessionCheck() {
   );
   const helper = spawnSync('python3', [REPAIR, '--approval', approval], {
     cwd: repo,
-    env: session,
+    env: owner_env,
     encoding: 'utf8',
     timeout: 15000
   });
@@ -2256,7 +2272,7 @@ async function sessionCheck() {
   function launch(extra = {}) {
     return spawnSync(process.execPath, [RUNNER, 'test', ...command], {
       cwd: repo,
-      env: { ...session, ...extra, VERIFICATION_QUEUE_FILE: receipt.file },
+      env: { ...owner_env, ...extra, VERIFICATION_QUEUE_FILE: receipt.file },
       encoding: 'utf8',
       timeout: 20000
     });
@@ -2266,7 +2282,7 @@ async function sessionCheck() {
 }
 
 test('runs the approved check of a direct session that names no Worker attempt', async () => {
-  const { home, host, launch, descriptor } = await sessionCheck();
+  const { home, host, launch, descriptor } = await approvedCheck();
   expect(descriptor.attempt_id).toBeUndefined();
 
   const first = launch();
@@ -2282,7 +2298,7 @@ test('runs the approved check of a direct session that names no Worker attempt',
 }, 40000);
 
 test('rejects a session approval presented from a Worker', async () => {
-  const { home, launch } = await sessionCheck();
+  const { home, launch } = await approvedCheck();
 
   const result = launch({ BDUI_ATTEMPT_ID: 'worker-1' });
 
@@ -2616,20 +2632,47 @@ test.each([
   40000
 );
 
-test('returns the attempt of a direct session check whose tool changed', async () => {
-  const { home, host, launch } = await sessionCheck();
+test.each([
+  ['direct session', undefined],
+  ['Worker attempt', 'attempt-round']
+])(
+  'returns the attempt of a %s check whose tool changed',
+  async (_, attempt_id) => {
+    const { home, host, launch } = await approvedCheck(attempt_id);
+    planVitest(home, home, [{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
+    const restore = savedTool(home);
+    const invalid = launch();
+    const returned = await executed(host);
+    restore();
+
+    const again = launch();
+
+    expect([invalid.status, again.status], again.stderr).toEqual([125, 0]);
+    expect(returned).toMatchObject({
+      state: 'paused',
+      used_attempts: 0,
+      voided: [{ cause: 'tool_version', exit: 0 }]
+    });
+    expect(await executed(host)).toMatchObject({ used_attempts: 1, exit: 0 });
+    expect(runCount(home)).toBe(2);
+  },
+  40000
+);
+
+test('leaves the returned check of a Worker attempt paused while its tool stays changed', async () => {
+  const { home, host, launch } = await approvedCheck('attempt-round');
   planVitest(home, home, [{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
-  const restore = savedTool(home);
-  const invalid = launch();
-  const returned = await executed(host);
-  restore();
+  launch();
 
   const again = launch();
 
-  expect([invalid.status, again.status], again.stderr).toEqual([125, 0]);
-  expect(returned).toMatchObject({ state: 'paused', used_attempts: 0 });
-  expect(await executed(host)).toMatchObject({ used_attempts: 1, exit: 0 });
-  expect(runCount(home)).toBe(2);
+  expect(again.status, again.stderr).toBe(125);
+  expect(runCount(home)).toBe(1);
+  expect(await executed(host)).toMatchObject({
+    state: 'paused',
+    reason: 'approval',
+    used_attempts: 0
+  });
 }, 40000);
 
 /**

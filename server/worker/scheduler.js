@@ -28386,6 +28386,12 @@ export function createScheduler(deps) {
     );
     if (!result.ok) {
       recordSkipReason(workspace, prior.bead_id, result.reason);
+    } else if (result.dropped.length) {
+      log(
+        'worker prerequisite return %s: no longer blocks, dropped %s',
+        prior.bead_id,
+        result.dropped.join(', ')
+      );
     }
     return result;
   }
