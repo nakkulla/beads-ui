@@ -631,6 +631,27 @@ if (${output === 'steady'}) {
     );
   });
 
+  /**
+   * A check whose entry point leaves a verdict before it ends.
+   *
+   * @param {Record<string, unknown>} fields
+   * @param {number} code
+   */
+  function verdictScript(fields, code) {
+    const verdict = {
+      version: 1,
+      target_sha: 'a'.repeat(40),
+      failed: ['b.test.js'],
+      ...fields
+    };
+    return `const fs = require('node:fs');
+const path = require('node:path');
+const file = process.env.VERIFICATION_VERDICT_FILE;
+fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+fs.writeFileSync(file, ${JSON.stringify(JSON.stringify(verdict))}, { mode: 0o600 });
+process.exitCode = ${code};`;
+  }
+
   test.each([
     { name: 'for the same target', target: 'a', code: 1, final: true },
     { name: 'for another target', target: 'b', code: 1, final: false },
@@ -639,20 +660,7 @@ if (${output === 'steady'}) {
     'records a final failure only from the verdict $name',
     async ({ target, code, final }) => {
       const run = await launchScript(
-        `const fs = require('node:fs');
-const path = require('node:path');
-const file = process.env.VERIFICATION_VERDICT_FILE;
-fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-fs.writeFileSync(
-  file,
-  JSON.stringify({
-    version: 1,
-    target_sha: '${target.repeat(40)}',
-    failed: ['b.test.js']
-  }),
-  { mode: 0o600 }
-);
-process.exitCode = ${code};`,
+        verdictScript({ target_sha: target.repeat(40) }, code),
         'verdict',
         undefined,
         { kind: 'verify', timeout_mode: 'total' }
@@ -661,6 +669,38 @@ process.exitCode = ${code};`,
       await eventually(() => expect(run.marker()?.exit_code).toBe(code));
 
       expect(run.marker()?.final_failure).toBe(final);
+    }
+  );
+
+  test.each([
+    { name: 'passes on', digest: 'd'.repeat(64), kept: true },
+    { name: 'drops an unreadable record of', digest: 'unknown', kept: false }
+  ])(
+    '$name how the failed files failed in both runs',
+    async ({ digest, kept }) => {
+      const run_failures = {
+        full: {
+          digest: 'c'.repeat(64),
+          files: [{ file: 'b.test.js', error: 'b fails: AssertionError: 1' }]
+        },
+        alone: {
+          digest,
+          files: [{ file: 'b.test.js', error: 'b fails: AssertionError: 2' }]
+        }
+      };
+
+      const run = await launchScript(
+        verdictScript({ run_failures }, 1),
+        'both-runs',
+        undefined,
+        { kind: 'verify', timeout_mode: 'total' }
+      );
+      await eventually(() => expect(run.marker()?.exit_code).toBe(1));
+
+      expect(run.marker()).toMatchObject({
+        final_failure: true,
+        run_failures: kept ? run_failures : null
+      });
     }
   );
 

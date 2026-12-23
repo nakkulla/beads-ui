@@ -299,13 +299,15 @@ describe('repo operation after-ladder recovery', () => {
    * @param {Record<string, any>} [patch]
    * @param {Record<string, any>} [verify]
    * @param {boolean} [alone] - The failed files also failed on their own.
+   * @param {{ file: string, error: string }[]|null} [failed_files]
    */
   function seedFailed(
     store,
     operation_id = 'op-1',
     patch = {},
     verify,
-    alone = false
+    alone = false,
+    failed_files = [{ file: 'b.test.js', error: 'b fails: AssertionError: 1' }]
   ) {
     const attempt_id = seedRunning(
       store,
@@ -321,6 +323,7 @@ describe('repo operation after-ladder recovery', () => {
       detail: 'original',
       interrupted: false,
       evidence_confirmed: true,
+      ...(alone && failed_files ? { failed_files } : {}),
       ...patch
     };
     if (!alone) {
@@ -349,8 +352,68 @@ describe('repo operation after-ladder recovery', () => {
       exit_code: 2,
       signal: null,
       failure,
-      ...(alone ? { retry_outcome: 'consumed' } : {})
+      ...(alone ? { retry_outcome: 'consumed', first_failure: failure } : {})
     });
+  }
+
+  /**
+   * How `b.test.js` failed in the whole run and on its own. Equal digits stand
+   * for the same failure.
+   *
+   * @param {string} full
+   * @param {string} alone
+   */
+  function runFailures(full, alone) {
+    /** @param {string} digit */
+    const run = (digit) => ({
+      digest: digit.repeat(64),
+      files: [{ file: 'b.test.js', error: `b fails: AssertionError: ${digit}` }]
+    });
+    return { full: run(full), alone: run(alone) };
+  }
+
+  /**
+   * A running verify whose script already ended with a failure. A new run
+   * never ends.
+   *
+   * @param {Record<string, any>} marker
+   * @param {string} [output]
+   */
+  function endedVerify(marker, output = 'npm ERR! failed\n') {
+    fs.writeFileSync(
+      path.join(root, 'operation.log'),
+      formatBoundaryLine({ event: 'start', attempt_id: 'a', at: 1 }, false) +
+        output
+    );
+    const start = vi.fn(async () => ({
+      ok: true,
+      process_identity: { pid: 2, pgid: 2, started_at: 2 },
+      log_path: path.join(root, 'operation.log')
+    }));
+    return {
+      start,
+      repairHandoff: adapter(),
+      gitRun: gitForTargetPolicy({ config: VERIFY_CONFIG }),
+      verifyCheckout: {
+        materialize: async () => ({ ok: true, path: root, tree_sha: TREE }),
+        cleanup: async () => {}
+      },
+      runner: {
+        start,
+        readMarker: () =>
+          start.mock.calls.length
+            ? null
+            : {
+                exit_code: 1,
+                signal: null,
+                started_at: 1,
+                finished_at: 2,
+                ...marker
+              },
+        readLaunchMarker: () => null,
+        processController: { probe: () => ({ state: 'owned' }) }
+      }
+    };
   }
 
   /**
@@ -360,6 +423,7 @@ describe('repo operation after-ladder recovery', () => {
    * @param {Record<string, any>} [fields]
    * @param {Record<string, any>} [failure]
    * @param {boolean} [alone] - The failed files also failed on their own.
+   * @param {{ file: string, error: string }[]|null} [failed_files]
    */
   function seedVerify(
     store,
@@ -367,7 +431,8 @@ describe('repo operation after-ladder recovery', () => {
     head,
     fields = {},
     failure = {},
-    alone = false
+    alone = false,
+    failed_files
   ) {
     const bead_id = `UI-${id}`;
     const number = head === HEAD ? 1 : 2;
@@ -399,7 +464,8 @@ describe('repo operation after-ladder recovery', () => {
             }),
         ...fields
       },
-      alone
+      alone,
+      failed_files
     );
   }
 
@@ -470,39 +536,7 @@ describe('repo operation after-ladder recovery', () => {
       starts: 1
     }
   ])('$name', async ({ final_failure, state, retry, starts }) => {
-    fs.writeFileSync(path.join(root, 'operation.log'), 'npm ERR! failed\n');
-    let settled = false;
-    const start = vi.fn(async () => {
-      settled = true;
-      return {
-        ok: true,
-        process_identity: { pid: 2, pgid: 2, started_at: 2 },
-        log_path: path.join(root, 'operation.log')
-      };
-    });
-    const overrides = {
-      repairHandoff: adapter(),
-      gitRun: gitForTargetPolicy({ config: VERIFY_CONFIG }),
-      verifyCheckout: {
-        materialize: async () => ({ ok: true, path: root, tree_sha: TREE }),
-        cleanup: async () => {}
-      },
-      runner: {
-        start,
-        readMarker: () =>
-          settled
-            ? null
-            : {
-                exit_code: 1,
-                signal: null,
-                started_at: 1,
-                finished_at: 2,
-                final_failure
-              },
-        readLaunchMarker: () => null,
-        processController: { probe: () => ({ state: 'owned' }) }
-      }
-    };
+    const { start, ...overrides } = endedVerify({ final_failure });
     const { store, coordinator } = coordinatorFor(overrides);
     seedRunning(store, 'op-1', 'verify', { target_tree: TREE });
     await coordinator.reconcile(root);
@@ -515,6 +549,77 @@ describe('repo operation after-ladder recovery', () => {
     expect(
       coordinatorFor().store.snapshot(root).repo_operations['op-1']
     ).toMatchObject({ state, retry });
+  });
+
+  test('records the file that failed alone instead of the first failure in the log', async () => {
+    const { coordinator, store } = coordinatorFor(
+      endedVerify(
+        { final_failure: true, run_failures: runFailures('c', 'c') },
+        'FAIL a.test.js > a fails\nFAIL b.test.js > b fails\n'
+      )
+    );
+    seedRunning(store, 'op-1', 'verify', { target_tree: TREE });
+
+    await coordinator.reconcile(root);
+
+    const { failure } =
+      coordinatorFor().store.snapshot(root).repo_operations['op-1'];
+    expect(failure).toMatchObject({
+      summary: expect.stringContaining('b.test.js'),
+      failed_files: runFailures('c', 'c').alone.files
+    });
+    expect(failure?.summary).not.toContain('a.test.js');
+  });
+
+  test.each([
+    {
+      name: 'repairs a failure that both runs reproduced',
+      run_failures: runFailures('c', 'c'),
+      classification: 'local_code_defect',
+      repairs: 1
+    },
+    {
+      name: 'opens no repair when the isolated run failed differently',
+      run_failures: runFailures('c', 'd'),
+      classification: 'verification_failure',
+      repairs: 0
+    },
+    {
+      name: 'opens no repair when neither run left its errors',
+      run_failures: null,
+      classification: 'verification_failure',
+      repairs: 0
+    }
+  ])('$name', async ({ run_failures, classification, repairs }) => {
+    const overrides = endedVerify({ final_failure: true, run_failures });
+    const { coordinator, store } = coordinatorFor(overrides);
+    seedRunning(store, 'op-1', 'verify', { target_tree: TREE });
+
+    await coordinator.reconcile(root);
+    for (let restart = 0; restart < 2; restart += 1) {
+      await coordinatorFor(overrides).coordinator.reconcile(root);
+    }
+
+    expect(
+      coordinatorFor().store.snapshot(root).repo_operations['op-1'].recovery
+    ).toMatchObject({ classification });
+    expect(overrides.repairHandoff.createIssue).toHaveBeenCalledTimes(repairs);
+  });
+
+  test('keeps a repeat that nothing names out of the shared repairs', async () => {
+    const repairHandoff = adapter();
+    const { coordinator, store } = coordinatorFor({ repairHandoff });
+    seedVerify(store, 'first', HEAD);
+    await coordinator.reconcile(root);
+    seedVerify(store, 'base', BASE);
+    seedVerify(store, 'second', ADVANCED_HEAD, {}, {}, true, null);
+
+    await coordinator.reconcile(root);
+
+    expect(store.snapshot(root).repo_operations.second.recovery).toMatchObject({
+      classification: 'verification_failure',
+      handoff: null
+    });
   });
 
   test('keeps the creating PR reservation across a lost creation response', async () => {
@@ -568,16 +673,17 @@ describe('repo operation after-ladder recovery', () => {
     { reason: 'different failure', failure: { fingerprint: 'b'.repeat(64) } },
     { reason: 'unconfirmed failure', failure: { evidence_confirmed: false } },
     { reason: 'unbound PR', second: { pr_verification: undefined } },
-    { reason: 'closed issue', closed: true }
+    { reason: 'closed issue', closed: true },
+    { reason: 'unnamed base repeat', unnamed: true }
   ])(
     'creates separate repairs with $reason',
-    async ({ base, failure, second, closed }) => {
+    async ({ base, failure, second, closed, unnamed }) => {
       const repairHandoff = adapter();
       const { store, coordinator } = coordinatorFor({ repairHandoff });
       seedVerify(store, 'first', HEAD);
       await coordinator.reconcile(root);
       if (base !== null) {
-        seedVerify(store, 'base', BASE, base, failure);
+        seedVerify(store, 'base', BASE, base, failure, unnamed, null);
       }
       if (closed) {
         repairHandoff.issueStatus.mockImplementation(async (id) =>

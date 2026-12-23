@@ -31,6 +31,7 @@ function operation(patch = {}) {
     },
     retry: {
       outcome: 'consumed',
+      consumed_key: ['attempt', 'a'.repeat(40), 'c'.repeat(40) + ':100755'],
       first_failure: { fingerprint: 'same', evidence_confirmed: true }
     },
     ...patch
@@ -91,6 +92,53 @@ describe('operation recovery classification', () => {
       });
     }
   );
+
+  test.each([
+    {
+      name: 'the isolated runs of the same files',
+      failed_files: [{ file: 'b.test.js', error: 'b fails: AssertionError' }],
+      classification: 'local_code_defect'
+    },
+    {
+      name: 'a record that names neither a second run nor a failed file',
+      failed_files: undefined,
+      classification: 'verification_failure'
+    },
+    {
+      name: 'isolated runs that lost their environment',
+      failed_files: [
+        { file: 'b.test.js', error: 'b fails: AssertionError' },
+        { file: 'c.test.js', error: 'c fails: Error: connect ECONNRESET' }
+      ],
+      classification: 'verification_failure'
+    }
+  ])(
+    'judges a repeat without its own run by $name',
+    ({ failed_files, classification }) => {
+      const failure = { ...operation().failure, failed_files };
+
+      const result = classify({
+        kind: 'verify',
+        failure,
+        retry: {
+          outcome: 'consumed',
+          consumed_key: null,
+          first_failure: { ...failure }
+        }
+      });
+
+      expect(result?.classification).toBe(classification);
+    }
+  );
+
+  test('leaves a final failure without a first failure to verification', () => {
+    const result = classify({
+      kind: 'verify',
+      retry: { outcome: 'consumed', consumed_key: null, first_failure: null }
+    });
+
+    expect(result?.classification).toBe('verification_failure');
+  });
 
   test('hashes execution inputs and cause independently of the operation id', () => {
     const input = operation();
@@ -319,10 +367,7 @@ describe('deploy condition wait classification (dotfiles-rnyd9)', () => {
         summary: 'live checkout has uncommitted edits; retry later',
         evidence_confirmed: true
       },
-      retry: {
-        outcome: 'consumed',
-        first_failure: { fingerprint: 'same', evidence_confirmed: true }
-      },
+      retry: operation().retry,
       ...patch
     });
   }

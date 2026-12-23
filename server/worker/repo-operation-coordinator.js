@@ -22,7 +22,7 @@ import { duplicateStillUntouched } from './completion-intent.js';
 import { queryDeployEffect } from './deploy-effect.js';
 import { createDeployExclusion } from './deploy-exclusion.js';
 import { acquireDeployLock } from './deploy-lock.js';
-import { scriptSummary } from './failure-class.js';
+import { SUMMARY_MAX_CHARS, scriptSummary } from './failure-class.js';
 import { repoOperationFacts } from './failure-incident-lines.js';
 import {
   FOREIGN_CANDIDATE_OWNER_SUFFIX,
@@ -104,6 +104,7 @@ import { createRepoOpsDeployWorktreeManager } from './worktree.js';
 
 /**
  * @typedef {import('./queue-store.js').RepoOperation} RepoOperation
+ * @typedef {import('./verification-rerun.js').RunFailure} RunFailure
  * @typedef {{ expected_revision: number, state:string, execution_hold:string|null, hold_reason:string|null }} RemovalObservation
  * @typedef {{ repo_id: string, operation_id: string, attempt_id: string, target_sha: string, confirmed: boolean, service_checked?:boolean } & Partial<RemovalObservation>} DeploymentConfirmation
  * @typedef {{ repo_id:string, operation_id:string, attempt_id?:string|null, target_sha:string|null, action:'stop_condition'|'recheck'|'cancel_wait', confirmed?:boolean, bead_ids?:string[] } & RemovalObservation} RemovalRequest
@@ -171,6 +172,23 @@ export function failureFingerprint(input) {
       ].join('\n')
     )
     .digest('hex');
+}
+
+/**
+ * Name the files that failed in one run of a judged check. Equal fingerprints
+ * then mean the same files failed the same way.
+ *
+ * @param {RunFailure} run
+ */
+function runFailureFields({ digest, files }) {
+  return {
+    fingerprint: digest,
+    summary: `FAIL ${files[0].file}: ${files[0].error}`.slice(
+      0,
+      SUMMARY_MAX_CHARS
+    ),
+    failed_files: files
+  };
 }
 
 /**
@@ -1703,7 +1721,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {any} operation
    * @param {string} operation_id
-   * @param {{ code: string, detail?: string, interrupted?: boolean, exit_code?: number|null, signal?: string|null, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?: string, final_failure?: boolean, started_at?: number, finished_at?: number }} failure
+   * @param {{ code: string, detail?: string, interrupted?: boolean, exit_code?: number|null, signal?: string|null, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?: string, final_failure?: boolean, run_failures?: { full: RunFailure, alone: RunFailure }|null, started_at?: number, finished_at?: number }} failure
    * `finished_at` is the runner marker's script exit time; the record keeps it
    * instead of the settlement time, so a settlement read late still schedules
    * a `condition_wait` recheck and deadline from the exit (dotfiles-rnyd9
@@ -1741,6 +1759,10 @@ export function createRepoOperationCoordinator(deps) {
     const condition_wait =
       failure.code === 'condition_wait' && !current.cancel_request;
     const log_digest = evidence.digest;
+    // The log of one check holds the full run and the isolated runs, so its
+    // digest and its first failure line cannot tell which failure repeated.
+    const runs = (failure.final_failure && failure.run_failures) || null;
+    const alone = runs && runFailureFields(runs.alone);
     const failure_record = {
       code: failure.code,
       ...(failure.readback_instance
@@ -1755,6 +1777,7 @@ export function createRepoOperationCoordinator(deps) {
       detail: failure.detail ?? '',
       interrupted: failure.interrupted === true,
       ...(evidence.summary === null ? {} : { summary: evidence.summary }),
+      ...alone,
       ...(evidence.confirmed ? { evidence_confirmed: true } : {}),
       ...(failure.fetch_failure === 'timeout' ||
       failure.fetch_failure === 'nonzero'
@@ -1825,6 +1848,11 @@ export function createRepoOperationCoordinator(deps) {
       failure: failure_record,
       ...(Number.isFinite(failure.finished_at)
         ? { finished_at: Number(failure.finished_at) }
+        : {}),
+      ...(retried_alone && runs
+        ? {
+            first_failure: { ...failure_record, ...runFailureFields(runs.full) }
+          }
         : {}),
       retry_outcome: retried_alone
         ? 'consumed'
@@ -2967,7 +2995,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {any} operation
    * @param {string} operation_id
-   * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean, cancelled?: boolean, cleanup_unconfirmed?: boolean, final_failure?: boolean }} marker
+   * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean, cancelled?: boolean, cleanup_unconfirmed?: boolean, final_failure?: boolean, run_failures?: { full: RunFailure, alone: RunFailure }|null }} marker
    * @param {()=>boolean} [stillSelected] - Only used to adopt an observed success. A failed readback grants no automatic retry.
    */
   async function settleFromMarker(
@@ -3118,6 +3146,7 @@ export function createRepoOperationCoordinator(deps) {
         exit_code: marker.exit_code,
         signal: marker.signal,
         final_failure: marker.final_failure,
+        run_failures: marker.run_failures,
         started_at: marker.started_at,
         finished_at: marker.finished_at
       }

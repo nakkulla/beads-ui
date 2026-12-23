@@ -104,15 +104,48 @@ function run(args) {
     console.error(error.message);
     process.exitCode = 127;
   });
-  child.once('exit', (code, signal) => {
-    if (signal) {
-      process.removeAllListeners(signal);
-      process.kill(process.pid, signal);
-    } else {
-      process.exitCode = code ?? 1;
-    }
-  });
+  child.once('exit', finish);
   return child;
+}
+
+/**
+ * @param {number|null} code
+ * @param {NodeJS.Signals|null} signal
+ */
+function finish(code, signal) {
+  if (signal) {
+    process.removeAllListeners(signal);
+    process.kill(process.pid, signal);
+  } else {
+    process.exitCode = code ?? 1;
+  }
+}
+
+/**
+ * Judge the failed files of a full run alone. A filtered run and a watch keep
+ * their own result.
+ *
+ * @param {string[]} args
+ */
+async function runTest(args) {
+  const judge = await import('../server/worker/verification-rerun.js').catch(
+    () => {
+      console.error(
+        'verification-resources: failed files keep the result of this run'
+      );
+      return null;
+    }
+  );
+  if (judge?.wholeSuite(args)) {
+    const { code, signal } = await judge.runSuite(args);
+    finish(code, signal);
+    return;
+  }
+  // Only a run judged here may name warning items or a final failure. A test
+  // that starts another check must not write into them.
+  delete env.VERIFICATION_WARNING_FILE;
+  delete env.VERIFICATION_VERDICT_FILE;
+  run(args);
 }
 
 async function launch() {
@@ -179,10 +212,7 @@ async function launch() {
     if (Number.isSafeInteger(grant) && grant > 0) {
       workers(command, grant);
     }
-    // Only this entry point may name warning items or a final failure for
-    // this run. A test that starts another check must not write into them.
-    delete env.VERIFICATION_WARNING_FILE;
-    run(command);
+    await runTest(command);
     return;
   }
   // The pinned repo-ops installer can also evaluate this script as source.
@@ -214,16 +244,22 @@ async function launch() {
       return;
     }
   }
-  // Nothing past this point judges a failure alone, so no nested check may
-  // report one for this run either.
-  delete env.VERIFICATION_VERDICT_FILE;
+  if (kind !== 'test') {
+    // Only a test run is judged alone, so no nested check may report a final
+    // failure for this one.
+    delete env.VERIFICATION_VERDICT_FILE;
+  }
   try {
     accessSync(host, constants.X_OK);
   } catch {
     console.error(
       'verification-resources: not installed, keeping original command'
     );
-    run(command);
+    if (kind === 'test') {
+      await runTest(command);
+    } else {
+      run(command);
+    }
     return;
   }
   const id = env.VERIFICATION_RUN_ID || randomUUID();

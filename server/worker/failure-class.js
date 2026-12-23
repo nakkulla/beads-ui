@@ -230,12 +230,13 @@ export function extractSummary(text) {
 }
 
 /**
- * Identify a failure by its cause and error head, independent of per-run data.
+ * The first line of an error without per-run data, so that two runs of the
+ * same failure read the same.
  *
- * @param {{ tier: 'env'|'individual', cause: string, exit?: number|null, message?: string|null }} failure
+ * @param {string|null|undefined} message
  */
-export function attemptFailureFingerprint({ tier, cause, exit, message }) {
-  const head = (message ?? '')
+export function failureHead(message) {
+  return (message ?? '')
     .trimStart()
     .split(/\r?\n/, 1)[0]
     .replace(/\b\d{4}-\d{2}-\d{2}[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?/gi, '')
@@ -252,13 +253,35 @@ export function attemptFailureFingerprint({ tier, cause, exit, message }) {
       '$1$2<id>'
     )
     .replace(/\s+/g, ' ')
-    .trim();
-  return JSON.stringify([
-    tier,
-    cause,
-    exit ?? null,
-    head.slice(0, SUMMARY_MAX_CHARS)
-  ]);
+    .trim()
+    .slice(0, SUMMARY_MAX_CHARS);
+}
+
+/**
+ * Identify a failure by its cause and error head, independent of per-run data.
+ *
+ * @param {{ tier: 'env'|'individual', cause: string, exit?: number|null, message?: string|null }} failure
+ */
+export function attemptFailureFingerprint({ tier, cause, exit, message }) {
+  return JSON.stringify([tier, cause, exit ?? null, failureHead(message)]);
+}
+
+/**
+ * Read the files a judged check found failing, with the error of each.
+ *
+ * @param {unknown} value
+ * @returns {{ file: string, error: string }[]|null} null unless every entry
+ * names its file.
+ */
+export function failedFiles(value) {
+  return Array.isArray(value) &&
+    value.length > 0 &&
+    value.every(
+      (entry) =>
+        typeof entry?.file === 'string' && typeof entry.error === 'string'
+    )
+    ? value.map(({ file, error }) => ({ file, error }))
+    : null;
 }
 
 /**

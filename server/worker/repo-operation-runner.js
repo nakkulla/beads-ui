@@ -7,6 +7,7 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { failedFiles } from './failure-class.js';
 import { createProcessController } from './process-controller.js';
 import {
   repoOperationLaunchMarkerPath,
@@ -18,6 +19,22 @@ import { privateRecord } from './verification-queue.js';
 const CHILD_PATH = fileURLToPath(
   new URL('./repo-operation-runner-child.js', import.meta.url)
 );
+
+/**
+ * Read how the files that failed alone failed in each run. Half a record
+ * cannot show that both runs failed the same way.
+ *
+ * @param {any} value
+ */
+function runFailures(value) {
+  const [full, alone] = [value?.full, value?.alone].map((run) => {
+    const files = failedFiles(run?.files);
+    return files && /^[0-9a-f]{64}$/.test(run.digest)
+      ? { digest: String(run.digest), files }
+      : null;
+  });
+  return full && alone ? { full, alone } : null;
+}
 
 /**
  * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, kill?: (pid: number, signal: NodeJS.Signals) => void, term_grace_ms?: number, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath }} [deps]
@@ -300,6 +317,7 @@ export function createRepoOperationRunner(deps = {}) {
         cleanup_unconfirmed: marker.cleanup_unconfirmed === true,
         cancelled: marker.cancelled === true,
         final_failure: marker.final_failure === true,
+        run_failures: runFailures(marker.run_failures),
         target_sha:
           typeof marker.target_sha === 'string' ? marker.target_sha : null,
         signal: typeof marker.signal === 'string' ? marker.signal : null,

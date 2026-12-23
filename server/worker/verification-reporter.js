@@ -5,12 +5,37 @@ import { createHash } from 'node:crypto';
 import { writeSync } from 'node:fs';
 import process from 'node:process';
 import { savePrivate } from './verification-queue.js';
+import { ADVISORY } from './verification-rerun.js';
+
+/**
+ * Every error of one file with the test it belongs to. A failed hook or import
+ * leaves its error on the suite or on the file instead of a test.
+ *
+ * @param {TestModule} module
+ */
+function moduleErrors(module) {
+  return [
+    { test: '', errors: module.errors() },
+    ...[...module.children.allSuites()].map((suite) => ({
+      test: suite.fullName,
+      errors: suite.errors()
+    })),
+    ...[...module.children.allTests('failed')].map((test) => ({
+      test: test.fullName,
+      errors: test.result().errors ?? []
+    }))
+  ].flatMap(({ test, errors }) =>
+    errors.map(({ message }) => ({ test, message: String(message) }))
+  );
+}
 
 /** Only the Vitest module result channel can refresh the idle timer. */
 export default class VerificationReporter {
   constructor() {
     this.file = process.env.VERIFICATION_MODULES_FILE;
     this.total = 0;
+    /** @type {Set<string>} */
+    this.advisories = new Set();
     // Test workers start later. A nested Vitest must not replace this run's
     // module results.
     delete process.env.VERIFICATION_MODULES_FILE;
@@ -25,6 +50,15 @@ export default class VerificationReporter {
   onTestModuleEnd({ id }) {
     if (typeof id === 'string' && id) {
       writeSync(3, createHash('sha256').update(id).digest('hex') + '\n');
+    }
+  }
+
+  /** @param {{content:string}} log */
+  onUserConsoleLog({ content }) {
+    for (const line of content.split('\n')) {
+      if (line.startsWith(ADVISORY)) {
+        this.advisories.add(line.trimEnd());
+      }
     }
   }
 
@@ -46,10 +80,13 @@ export default class VerificationReporter {
         reason,
         total: this.total,
         errors: errors.length,
+        advisories: [...this.advisories],
         modules: modules.map((module) => ({
           file: module.moduleId,
           project: module.project.name,
-          state: module.ok() ? module.state() : 'failed'
+          ...(module.ok()
+            ? { state: module.state() }
+            : { state: 'failed', errors: moduleErrors(module) })
         }))
       });
     } catch {

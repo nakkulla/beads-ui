@@ -27,7 +27,14 @@ import {
   privateSequence,
   savePrivate
 } from './verification-queue.js';
-import { joinOptions, rerunAlone, wholeSuite } from './verification-rerun.js';
+import {
+  discardProgress,
+  joinOptions,
+  judgeSuite,
+  reportFinalFailure,
+  reportModules,
+  wholeSuite
+} from './verification-rerun.js';
 import {
   currentOperationTurn,
   transitionPrCheck
@@ -305,12 +312,7 @@ export async function executeLeased(file, command, workers) {
   const whole =
     request.kind === 'test' && request.scope === 'full' && wholeSuite(command);
   if (progress || whole) {
-    if (!command.some((arg) => /^--reporter(?:=|$)/.test(arg))) {
-      command.push('--reporter=default');
-    }
-    command.push(
-      '--reporter=' + path.join(import.meta.dirname, 'verification-reporter.js')
-    );
+    reportModules(command);
   }
   const fd = fs.openSync(output + '.capture', 'wx', 0o600);
   const captured = createHash('sha256');
@@ -349,6 +351,7 @@ export async function executeLeased(file, command, workers) {
       }
     }
   }
+  const unwatched = whole && !progress ? discardProgress() : 'ignore';
   const base_env = { ...process.env };
   for (const key of [
     'VERIFICATION_EXECUTION',
@@ -375,7 +378,7 @@ export async function executeLeased(file, command, workers) {
       env: whole
         ? { ...base_env, VERIFICATION_MODULES_FILE: modules_file }
         : base_env,
-      stdio: ['inherit', 'pipe', 'pipe', progress ? 'pipe' : 'ignore']
+      stdio: ['inherit', 'pipe', 'pipe', progress ? 'pipe' : unwatched]
     });
     /** @type {NodeJS.Timeout|undefined} */
     let escalation;
@@ -436,24 +439,16 @@ export async function executeLeased(file, command, workers) {
     return { code, timed_out, lost };
   }
   const { code, timed_out, lost } = await phase(command, output + '.modules');
-  // Only a full run that ended by itself with failed files is judged further.
-  // Without a readable isolated result its own exit stays the result.
+  // Only a full run that ended by itself is judged further. Without a readable
+  // isolated result its own exit stays the result.
   const rerun =
-    whole && complete && !lost && !timed_out && code === 1
-      ? await rerunAlone(
-          createVerificationQueue(),
+    whole && complete && !lost && !timed_out
+      ? await judgeSuite(
+          command,
           output,
-          async (module, modules_file) => {
-            const alone = await phase(
-              [
-                command[0],
-                'run',
-                module.file,
-                ...(module.project ? ['--project=' + module.project] : []),
-                ...command.slice(2)
-              ],
-              modules_file
-            );
+          code,
+          async (argv, modules_file) => {
+            const alone = await phase(argv, modules_file);
             return complete && !alone.lost && !alone.timed_out
               ? alone.code
               : null;
@@ -476,28 +471,6 @@ export async function executeLeased(file, command, workers) {
     });
   }
   return exit;
-}
-
-/**
- * Hand a failure that the isolated runs made final to the operation that
- * asked for this check. A lost file only leaves its ordinary retry in place.
- *
- * @param {any} rerun
- */
-function reportFinalFailure(rerun) {
-  const file = process.env.VERIFICATION_VERDICT_FILE;
-  if (!file || rerun?.final !== true) {
-    return;
-  }
-  try {
-    savePrivate(file, {
-      version: 1,
-      target_sha: process.env.REPO_OPS_TARGET_SHA,
-      failed: rerun.failed
-    });
-  } catch {
-    // The exit still reports the failure.
-  }
 }
 
 /**

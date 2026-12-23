@@ -2047,6 +2047,15 @@ test.each([
       );
     }
     const request = quick(1);
+    const failure = {
+      digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+      files: [
+        {
+          file: 'd.test.js',
+          error: expect.stringContaining('expected 1 to be 2')
+        }
+      ]
+    };
 
     const result = check(request, { VITEST_MAX_WORKERS: '1' });
 
@@ -2064,7 +2073,8 @@ test.each([
           version: 1,
           failed: broken ? ['d.test.js'] : [],
           retried: ['b.test.js', 'c.test.js'],
-          final: broken
+          final: broken,
+          ...(broken ? { run_failures: { full: failure, alone: failure } } : {})
         }
       })
     ]);

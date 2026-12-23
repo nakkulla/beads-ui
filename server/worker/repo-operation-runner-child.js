@@ -177,7 +177,7 @@ function copyOutput(reader, fd, log_path, times) {
 }
 
 /**
- * Whether the entry point of this check left a final failure for this target.
+ * The final failure the entry point of this check left for this target.
  *
  * @param {string} verdict_path
  * @param {string|null} target_sha
@@ -185,15 +185,15 @@ function copyOutput(reader, fd, log_path, times) {
 function readFinalFailure(verdict_path, target_sha) {
   try {
     const verdict = privateRecord(verdict_path);
-    return (
-      verdict?.version === 1 &&
+    return verdict?.version === 1 &&
       verdict.target_sha === target_sha &&
       Array.isArray(verdict.failed) &&
       verdict.failed.length > 0
-    );
+      ? verdict
+      : null;
   } catch {
     // Without a readable verdict the failure keeps its ordinary handling.
-    return false;
+    return null;
   }
 }
 
@@ -357,16 +357,19 @@ if (typeof encoded !== 'string') {
     };
     const finished_at = Date.now();
     writeBoundary(fd, { event: 'end', attempt_id, at: finished_at, ...result });
+    const verdict =
+      input.verdict_path &&
+      exit_code &&
+      !signal &&
+      !timed_out &&
+      !cancelled &&
+      !cleanup_unconfirmed
+        ? readFinalFailure(input.verdict_path, launch.target_sha)
+        : null;
     writeMarker(input.marker_path, {
       ...result,
-      final_failure:
-        !!input.verdict_path &&
-        !!exit_code &&
-        !signal &&
-        !timed_out &&
-        !cancelled &&
-        !cleanup_unconfirmed &&
-        readFinalFailure(input.verdict_path, launch.target_sha),
+      final_failure: verdict !== null,
+      ...(verdict?.run_failures ? { run_failures: verdict.run_failures } : {}),
       target_sha: launch.target_sha,
       started_at,
       finished_at
