@@ -152,8 +152,12 @@ export function createDeliveryTransition(deps) {
   /** @type {Promise<boolean>|null} */
   let active = null;
   const status = () => hub('delivery-status', { root_dir });
-  /** @param {'check'|'freeze'|'prepare'} action */
-  async function update(action) {
+  /**
+   * @param {'check'|'freeze'|'prepare'} action
+   * @param {boolean} [recovered]
+   * @returns {Promise<boolean>}
+   */
+  async function update(action, recovered = false) {
     const prior = owner.getCutover().continuity;
     const state = await status();
     if (
@@ -233,6 +237,18 @@ export function createDeliveryTransition(deps) {
       return false;
     }
     const page = feed.read({ after: feed.lastSeq() });
+    if (
+      !recovered &&
+      'recovery_pending' in page &&
+      page.recovery_pending &&
+      !page.loss
+    ) {
+      // One read covers a few issues. Waiting a minute for each part would keep
+      // a large workspace on the old route long after every restart. The hub
+      // and relay evidence above may expire meanwhile, so judge it all again.
+      await feed.recover();
+      return update(action, true);
+    }
     if (
       page.reset ||
       page.loss ||

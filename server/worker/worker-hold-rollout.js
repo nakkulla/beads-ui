@@ -5,7 +5,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { WebSocket } from 'ws';
@@ -33,6 +32,10 @@ const TOPICS = 'worker-topics.json';
 const BEAD = 'UI-rkhm';
 const REVIEW = 'self@7d25cc1b5ee45dae520088ac243a651a15e2ece1';
 const KEYS = ['workspace_id', 'epoch', 'hub_seq', 'history_seq'];
+// Worker checks a transition once a minute, so a run sees several chances.
+const OBSERVE_MS = 240_000;
+// Leaves the last deployment read and report room under the job's 600 seconds.
+const JOB_MS = 550_000;
 
 /** @typedef {{root_dir:string,origin:string,identity:string,path?:string,cutover?:any}} Target */
 /** @typedef {string|{unconfirmed:string}} ActiveRoot */
@@ -555,12 +558,17 @@ export function isolatedHome(temp) {
   return '--import=' + pathToFileURL(setup).href;
 }
 
-/** @param {string} dir
+/**
+ * Once per deployed commit. Earlier receipts, including the first run's
+ * isolation.json, stay as they were.
+ *
+ * @param {string} dir
  * @param {string} sha
  * @param {string} attempt_id
+ * @param {typeof spawnSync} [execute]
  */
-function isolatedCheck(dir, sha, attempt_id) {
-  const file = path.join(dir, 'isolation.json');
+export function isolatedCheck(dir, sha, attempt_id, execute = spawnSync) {
+  const file = path.join(dir, `isolation-${sha}.json`);
   const previous = privateRecord(file);
   if (previous) {
     return previous.sha === sha && previous.exit === 0 && previous.passed > 0;
@@ -568,7 +576,7 @@ function isolatedCheck(dir, sha, attempt_id) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-hold-'));
   try {
     const setup = isolatedHome(temp);
-    const request = path.join(dir, 'isolation-request.json');
+    const request = path.join(dir, `isolation-request-${sha}.json`);
     const receipt = { sha, at: Date.now(), request_id: randomUUID() };
     if (!savePrivate(file, receipt, true)) {
       return false;
@@ -592,7 +600,7 @@ function isolatedCheck(dir, sha, attempt_id) {
       handoff: false
     });
     const report = path.join(temp, 'results.json');
-    const result = spawnSync(
+    const result = execute(
       'npm',
       [
         'test',
@@ -653,7 +661,85 @@ function isolatedCheck(dir, sha, attempt_id) {
   }
 }
 
+/**
+ * Work that misses the limit resolves to null and can no longer count.
+ *
+ * @template T
+ * @param {number} ms
+ * @param {Promise<T>} work
+ * @returns {Promise<T|null>}
+ */
+async function within(ms, work) {
+  /** @type {NodeJS.Timeout|undefined} */
+  let timer;
+  const limit = new Promise((resolve) => {
+    timer = setTimeout(resolve, ms, null);
+  });
+  try {
+    return await Promise.race([work.catch(() => null), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Read only. The registration deadline forbids registering again. It says
+ * nothing about the current state, so every run observes for its own window.
+ *
+ * @param {{relay_dir:string, registered:Target[], results:Record<string,any>, window_ms:number, status:()=>Promise<any>, check:(item:Target,last:any,status:any)=>Promise<any>, save:()=>void}} options
+ */
+export async function observeTargets(options) {
+  const { relay_dir, registered, results, window_ms, check, save } = options;
+  const deadline = Date.now() + window_ms;
+  const left = () => Math.max(0, deadline - Date.now());
+  let success = 0;
+  while (left() > 0 && success < registered.length) {
+    const status = await within(left(), options.status());
+    const origins = readRegistration(relay_dir);
+    if (!origins) {
+      break;
+    }
+    await Promise.all(
+      registered.map(async (item) => {
+        const key = item.root_dir;
+        const prior = results[key];
+        if (origins.get(key) !== item.origin) {
+          results[key] = { ...prior, reason: 'withdrawn' };
+          return;
+        }
+        if (status) {
+          const update = await within(left(), check(item, prior, status));
+          results[key] = update
+            ? {
+                ...update,
+                previous: prior.previous,
+                epoch: prior.epoch || update.epoch,
+                boundary: prior.boundary || update.boundary,
+                next_cursor: Math.max(
+                  prior.next_cursor || 0,
+                  update.next_cursor || 0
+                )
+              }
+            : { ...prior, reason: 'unconfirmed' };
+        }
+      })
+    );
+    save();
+    if (status) {
+      success = registered.filter(
+        (item) => !results[item.root_dir]?.reason
+      ).length;
+    }
+    if (success < registered.length && left() > 0) {
+      const pause = Math.min(3000, left());
+      await new Promise((resolve) => setTimeout(resolve, pause));
+    }
+  }
+  return success;
+}
+
 export async function rollout() {
+  const begun = Date.now();
   const dir = privateDirectory(path.join(stateHome(), 'bdui', BEAD));
   const saved = privateRecord(path.join(dir, 'targets.json'));
   const sha = String(process.env.REPO_OPS_TARGET_SHA);
@@ -729,7 +815,7 @@ export async function rollout() {
       return true;
     }
   });
-  const { registered, excluded, deadline } = registration;
+  const { registered, excluded } = registration;
   for (const item of approved) {
     const key = item.root_dir;
     if (!registered.includes(item)) {
@@ -742,50 +828,15 @@ export async function rollout() {
     }
   }
   savePrivate(journal, results);
-  let success = 0;
-  while (Date.now() < deadline && success < registered.length) {
-    const status = await relayStatus().catch(() => null);
-    const origins = readRegistration(relay_dir);
-    if (!origins) {
-      break;
-    }
-    await Promise.all(
-      registered.map(async (item) => {
-        const key = item.root_dir;
-        const prior = results[key];
-        if (origins.get(key) !== item.origin) {
-          results[key] = { ...prior, reason: 'withdrawn' };
-          return;
-        }
-        if (status) {
-          const update = await checkTarget(item, prior, status).catch(
-            () => null
-          );
-          results[key] = update
-            ? {
-                ...update,
-                previous: prior.previous,
-                epoch: prior.epoch || update.epoch,
-                boundary: prior.boundary || update.boundary,
-                next_cursor: Math.max(
-                  prior.next_cursor || 0,
-                  update.next_cursor || 0
-                )
-              }
-            : { ...prior, reason: 'unconfirmed' };
-        }
-      })
-    );
-    savePrivate(journal, results);
-    if (status && Date.now() <= deadline) {
-      success = registered.filter(
-        (item) => !results[item.root_dir]?.reason
-      ).length;
-    }
-    if (success < registered.length && Date.now() < deadline) {
-      await sleep(Math.min(3000, deadline - Date.now()));
-    }
-  }
+  let success = await observeTargets({
+    relay_dir,
+    registered,
+    results,
+    window_ms: Math.min(OBSERVE_MS, begun + JOB_MS - Date.now()),
+    status: relayStatus,
+    check: checkTarget,
+    save: () => savePrivate(journal, results)
+  });
   if (success) {
     success =
       (await deployed(origin, sha)) === instance
