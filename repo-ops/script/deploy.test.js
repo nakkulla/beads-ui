@@ -6,11 +6,12 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { URL, fileURLToPath } from 'node:url';
 import { afterAll, afterEach, describe, expect, test, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 import {
@@ -1844,5 +1845,238 @@ describe('repo-ops/script/deploy health probe', () => {
     const verdict = await runHealthProbe(null);
 
     expect(verdict).toBe('unreachable');
+  });
+});
+
+/** @type {http.Server[]} */
+const effect_servers = [];
+
+afterEach(async () => {
+  while (effect_servers.length > 0) {
+    const server = effect_servers.pop();
+    server?.closeAllConnections();
+    await new Promise((resolve) => server?.close(resolve));
+  }
+});
+
+/**
+ * One installed shared service: the deploy checkout beside the lock, a server
+ * answering for it, and a copy of the script with no sibling file.
+ *
+ * @param {{ source_repo?: string, opening_sha?: string, opening_gate?: Promise<void> }} [options]
+ */
+async function effectFixture(options = {}) {
+  const env = fixture();
+  const state_dir = path.join(env.repo, '.worktrees');
+  const deployed = path.join(state_dir, '.repo-ops-deploy');
+  fs.mkdirSync(state_dir);
+  git(env.repo, 'worktree', 'add', '-q', '--detach', deployed, env.sha);
+  const server = http.createServer(async (request, response) => {
+    const url = new URL(String(request.url), 'http://127.0.0.1');
+    /** @type {Record<string, unknown>} */
+    let body = {
+      runtime: {
+        source_sha: env.sha,
+        source_repo: options.source_repo ?? deployed,
+        instance_id: STUB_INSTANCE_ID
+      }
+    };
+    const opening = /^\/api\/worker\/(authoring|resolve)-opening$/.exec(
+      url.pathname
+    );
+    if (opening) {
+      await options.opening_gate;
+      body = {
+        version: `${opening[1]}-v1`,
+        revision: options.opening_sha ?? env.sha
+      };
+    }
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify(body));
+  });
+  effect_servers.push(server);
+  await new Promise((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve(undefined))
+  );
+  const { port } = /** @type {import('node:net').AddressInfo} */ (
+    server.address()
+  );
+  const copy_dir = path.join(env.root, 'standalone');
+  const real_bin = path.join(env.root, 'real-bin');
+  fs.mkdirSync(copy_dir);
+  fs.mkdirSync(real_bin);
+  fs.copyFileSync(ADAPTER, path.join(copy_dir, 'deploy'));
+  fs.symlinkSync(process.execPath, path.join(real_bin, 'node'));
+  return {
+    ...env,
+    state_dir,
+    deployed,
+    script: path.join(copy_dir, 'deploy'),
+    path: [real_bin, env.bin, process.env.PATH].join(path.delimiter),
+    health_url: `http://127.0.0.1:${port}/healthz`
+  };
+}
+
+/**
+ * Query as the callers do: no target, no progress channel, no sibling file.
+ *
+ * @param {Awaited<ReturnType<typeof effectFixture>>} env
+ * @param {{ health_url?: string, onLine?: (line: string) => void }} [options]
+ */
+async function queryEffect(env, options = {}) {
+  const child = spawn(env.script, ['--effect'], {
+    cwd: env.repo,
+    env: {
+      PATH: env.path,
+      HOME: env.home,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+      CALL_LOG: env.log,
+      BDUI_TEST_TOOL_ROOT: env.root,
+      BDUI_TEST_PYTHON: PYTHON,
+      REPO_OPS_REPO_ROOT: env.repo,
+      BDUI_DEPLOY_HEALTH_URL: options.health_url ?? env.health_url
+    },
+    stdio: ['ignore', 'pipe', 'ignore']
+  });
+  let stdout = '';
+  child.stdout.on('data', (chunk) => {
+    stdout += chunk;
+    if (stdout.includes('\n')) {
+      options.onLine?.(stdout.slice(0, stdout.indexOf('\n')));
+    }
+  });
+  const status = await new Promise((resolve) => child.once('close', resolve));
+  const [first, ...steps] = stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  return { status, first, steps };
+}
+
+describe('repo-ops/script/deploy --effect', () => {
+  test('declares the query version its callers look for', () => {
+    const source = fs.readFileSync(ADAPTER, 'utf8');
+
+    expect(source).toContain('repo-ops-deploy-effect-v1');
+  });
+
+  test('reports the commit the shared service runs', async () => {
+    const env = await effectFixture();
+
+    const answer = await queryEffect(env);
+
+    expect(answer).toMatchObject({
+      status: 0,
+      first: { effect: 1, commit: env.sha, source: 'runtime_health' }
+    });
+  });
+
+  test('reports only a null commit when the service does not answer', async () => {
+    const env = await effectFixture();
+
+    const answer = await queryEffect(env, {
+      health_url: 'http://127.0.0.1:1/healthz'
+    });
+
+    expect(answer).toEqual({
+      status: 0,
+      first: { effect: 1, commit: null, source: 'runtime_health' },
+      steps: []
+    });
+  });
+
+  test('reports a null commit for a service running another checkout', async () => {
+    const env = await effectFixture({ source_repo: os.tmpdir() });
+
+    const answer = await queryEffect(env);
+
+    expect(answer.first.commit).toBeNull();
+  });
+
+  test('starts no deploy step and leaves the deploy checkout alone', async () => {
+    const env = await effectFixture();
+
+    await queryEffect(env);
+
+    expect(calls(env)).toEqual([]);
+    expect(git(env.deployed, 'rev-parse', 'HEAD')).toBe(env.sha);
+    expect(git(env.deployed, 'status', '--porcelain')).toBe('');
+  });
+
+  test('never opens the deploy lock', async () => {
+    const env = await effectFixture();
+
+    await queryEffect(env);
+
+    expect(fs.readdirSync(env.state_dir)).toEqual(['.repo-ops-deploy']);
+  });
+
+  test('lists the steps nothing proves finished', async () => {
+    const env = await effectFixture();
+
+    const answer = await queryEffect(env);
+
+    expect(
+      answer.steps.map((/** @type {any} */ row) => [row.step, row.state])
+    ).toEqual([
+      ['health_readback', 'unconfirmed'],
+      ['authoring_compat', 'unconfirmed'],
+      ['health_watch', 'missing']
+    ]);
+  });
+
+  test('reports an opening readback serving another revision as missing', async () => {
+    const env = await effectFixture({ opening_sha: 'b'.repeat(40) });
+
+    const answer = await queryEffect(env);
+
+    expect(answer.steps).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          step: 'authoring_opening',
+          state: 'missing'
+        }),
+        expect.objectContaining({ step: 'resolve_opening', state: 'missing' })
+      ])
+    );
+  });
+
+  test('lists no step once the full deploy recorded this commit and instance', async () => {
+    const env = await effectFixture();
+    fs.writeFileSync(
+      path.join(env.state_dir, '.repo-ops-deploy.restart.json'),
+      JSON.stringify({
+        schema: 1,
+        target_sha: env.sha,
+        result: 'ok',
+        instance_id: STUB_INSTANCE_ID
+      })
+    );
+
+    const answer = await queryEffect(env);
+
+    expect(answer.first.commit).toBe(env.sha);
+    expect(answer.steps).toEqual([]);
+  });
+
+  test('prints the commit before the later step checks answer', async () => {
+    /** @type {(value?: undefined) => void} */
+    let open = () => {};
+    const opening_gate = new Promise((resolve) => {
+      open = resolve;
+    });
+    const env = await effectFixture({
+      opening_gate: /** @type {Promise<void>} */ (opening_gate)
+    });
+
+    // The openings answer only after the first line, so a line held back until
+    // they finish leaves them unanswered and listed.
+    const answer = await queryEffect(env, { onLine: () => open() });
+
+    expect(answer.first.commit).toBe(env.sha);
+    expect(
+      answer.steps.map((/** @type {any} */ row) => row.step)
+    ).not.toContain('authoring_opening');
   });
 });

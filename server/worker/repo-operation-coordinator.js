@@ -19,6 +19,7 @@ import {
 import { GITHUB_UNREACHABLE } from '../../app/utils/github-wait.js';
 import { debug } from '../logging.js';
 import { duplicateStillUntouched } from './completion-intent.js';
+import { queryDeployEffect } from './deploy-effect.js';
 import { createDeployExclusion } from './deploy-exclusion.js';
 import { acquireDeployLock } from './deploy-lock.js';
 import { scriptSummary } from './failure-class.js';
@@ -112,6 +113,7 @@ import { createRepoOpsDeployWorktreeManager } from './worktree.js';
 const default_log = debug('worker:repo-ops');
 
 const RECONCILE_GRACE_MS = 5000;
+const EFFECT_QUERY_INTERVAL_MS = 10 * 60_000;
 
 /**
  * Shared verifies can acquire PR bindings after their subjects freeze. A
@@ -348,7 +350,7 @@ export function quickfixDeployDisplay(operations, attempt, repo) {
 }
 
 /**
- * @param {{ workspace: string, repo: string, gh?: {prDetail:(repo:string,number:number,include_head_repository:boolean)=>Promise<any>}, readPressure?:()=>Promise<any>, schedulePressure?:(at:number)=>void, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualOperationAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { enabled?:()=>boolean, manualDeploy?: import('./manual-deploy-notifications.js').SendNotice, needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
+ * @param {{ workspace: string, repo: string, gh?: {prDetail:(repo:string,number:number,include_head_repository:boolean)=>Promise<any>}, readPressure?:()=>Promise<any>, schedulePressure?:(at:number)=>void, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualOperationAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, runDeployEffect?: Parameters<typeof queryDeployEffect>[0]['run'], transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { enabled?:()=>boolean, manualDeploy?: import('./manual-deploy-notifications.js').SendNotice, needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
   const fs = deps.fs || nodeFs;
@@ -405,6 +407,13 @@ export function createRepoOperationCoordinator(deps) {
    * @type {Set<string>}
    */
   const verify_coverage_swept = new Set();
+  /**
+   * When each ended deployment run was last asked for its effect, so polls of
+   * a held deployment do not fetch and query on every pass.
+   *
+   * @type {Map<string, number>}
+   */
+  const effect_queried_at = new Map();
 
   /**
    * Resolve an operation's historical/effective policy without publishing it
@@ -2719,6 +2728,174 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Complete a deployment whose own run ended without reporting success when
+   * the service already runs its target, or a newer base commit containing it.
+   * Every doubt returns false and leaves the caller's existing judgment.
+   *
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {{ selected?: () => boolean, lock_held?: boolean, force?: boolean }} [options] - `force` is a person's recheck, which skips the spacing of automatic queries.
+   */
+  async function settleFromEffect(operation_id, operation, options = {}) {
+    const { workspace, repo } = deps;
+    const { attempt_id, target_sha } = operation;
+    if (
+      operation.kind !== 'deploy' ||
+      operation.repo_id !== repo ||
+      operation.state !== 'running' ||
+      !target_sha ||
+      operation.superseded_by ||
+      operation.covered_by ||
+      operation.deploy_evidence_invalid ||
+      operation.cancel_request ||
+      operation.hold_reason?.startsWith('cancelled:')
+    ) {
+      return false;
+    }
+    /** @type {Awaited<ReturnType<typeof deployLock>>|null} */
+    let lock = null;
+    /** @type {import('./deploy-effect.js').DeployEffectWarning[]} */
+    let warnings = [];
+    try {
+      const evidence = invocationEvidence(operation_id, operation);
+      const { launch, marker, problem } = evidence;
+      if (problem || !launch?.log_path || marker?.cancelled) {
+        return false;
+      }
+      const timed_out = marker?.timed_out || marker?.exit_code === 124;
+      if (marker) {
+        // The script itself reported this failure, so the service cannot
+        // overrule it.
+        if (marker.exit_code && !timed_out && !marker.signal) {
+          return false;
+        }
+      } else {
+        const supervisor = runner.processController.probe(
+          operation.process_identity ?? launch
+        ).state;
+        if (
+          (supervisor !== 'gone' && supervisor !== 'recycled') ||
+          !scriptGone(launch)
+        ) {
+          return false;
+        }
+      }
+      const run_key = `${operation_id}:${launch.started_at}`;
+      const queried_at = effect_queried_at.get(run_key);
+      if (
+        !options.force &&
+        queried_at !== undefined &&
+        now() - queried_at < EFFECT_QUERY_INTERVAL_MS
+      ) {
+        return false;
+      }
+      if (!options.lock_held) {
+        lock = await deployLock({
+          repo,
+          nonblocking: true,
+          timeout_ms: operation.timeout_ms ?? DEFAULT_REPO_OPS_TIMEOUT_MS
+        });
+        if (!lock.ok) {
+          return false;
+        }
+      }
+      effect_queried_at.set(run_key, now());
+      const checkout =
+        typeof deploy_worktree.verifyCovered === 'function'
+          ? await deploy_worktree.verifyCovered({ repo, target_sha })
+          : await deploy_worktree.verifyAligned({ repo, target_sha });
+      if (!checkout.ok) {
+        return false;
+      }
+      const base = await manualTarget(true);
+      if (
+        !base?.declaration ||
+        base.target_base !== operation.target_base ||
+        !(await containsCommit(target_sha, base.target_sha))
+      ) {
+        return false;
+      }
+      const effect = await queryDeployEffect({
+        repo,
+        tip_sha: base.target_sha,
+        script_path: base.declaration.script,
+        gitRun: deps.gitRun,
+        run: deps.runDeployEffect
+      });
+      if (
+        !effect ||
+        (effect.commit !== target_sha &&
+          (!(await containsDelivery(operation, effect.commit)) ||
+            !(await containsCommit(effect.commit, base.target_sha))))
+      ) {
+        return false;
+      }
+      if (
+        options.selected?.() === false ||
+        !isDeepStrictEqual(operation, observe(operation_id)) ||
+        !isDeepStrictEqual(
+          evidence,
+          invocationEvidence(operation_id, operation)
+        )
+      ) {
+        // The answer was good but the record moved; let the next pass ask again.
+        effect_queried_at.delete(run_key);
+        return false;
+      }
+      let cause = operation.hold_reason;
+      if (!cause && !timed_out && marker?.exit_code === 0) {
+        cause = 'deployment_readback_failed';
+      } else if (!cause) {
+        cause = timed_out ? 'timeout' : 'interrupted';
+      }
+      warnings = [
+        { step: 'deploy-run', state: 'unconfirmed', detail: cause },
+        ...effect.warnings
+      ];
+      const settled = deps.store.settleRepoOperation(workspace, {
+        operation_id,
+        attempt_id,
+        exit_code: 0,
+        signal: null,
+        finished_at: marker?.finished_at ?? now(),
+        log_digest: fileSha256(launch.log_path, launch.started_at),
+        effect_evidence: {
+          effect_confirmed: true,
+          effect_commit: effect.commit,
+          source: effect.source,
+          exit_code: marker?.exit_code ?? null,
+          signal: marker?.signal ?? null,
+          warnings
+        }
+      });
+      if (!settled.ok) {
+        return false;
+      }
+      effect_queried_at.delete(run_key);
+    } catch (error) {
+      log('deploy effect query failed for %s: %o', operation_id, error);
+      return false;
+    } finally {
+      if (lock?.ok) {
+        await lock.release();
+      }
+    }
+    log('deployment %s completed by its effect: %o', operation_id, warnings);
+    recordRecoveryEvent(
+      operation,
+      'operation_recovery',
+      `${operation_id}:effect`,
+      `배포 효과 확인 — 실행 중인 서비스 커밋으로 완료 · 경고 ${warnings
+        .map((warning) => warning.step)
+        .join(', ')}`.slice(0, 200),
+      { code: 'effect_confirmed' }
+    );
+    await sweepDescendantCoverage(workspace, operation_id);
+    transition.reclaim(workspace, operation_id);
+    return true;
+  }
+
+  /**
    * The supervisor confirmed a requested cancel ended the script. A verify
    * becomes `cancelled`; a deploy may already have changed the service, so
    * it waits in the existing deployment check as a `cancelled:` hold. A group
@@ -2806,6 +2983,14 @@ export function createRepoOperationCoordinator(deps) {
     }
     const progress_deploy =
       operation.kind === 'deploy' && operation.timeout_mode === 'progress';
+    const ended_early =
+      marker.timed_out ||
+      marker.exit_code === 124 ||
+      marker.exit_code === null ||
+      marker.signal;
+    if (ended_early && (await settleFromEffect(operation_id, operation))) {
+      return;
+    }
     if (
       progress_deploy &&
       marker.exit_code === 124 &&
@@ -2826,13 +3011,7 @@ export function createRepoOperationCoordinator(deps) {
         return;
       }
     }
-    if (
-      (progress_deploy || operation.manual_request) &&
-      (marker.timed_out ||
-        marker.exit_code === 124 ||
-        marker.exit_code === null ||
-        marker.signal)
-    ) {
+    if ((progress_deploy || operation.manual_request) && ended_early) {
       await holdDeployment(
         operation_id,
         operation,
@@ -6163,6 +6342,11 @@ export function createRepoOperationCoordinator(deps) {
         return { ok: false, code: 'target_unresolved' };
       }
       if (deployment_held) {
+        if (
+          await settleFromEffect(id, op, { selected: current, force: true })
+        ) {
+          return { ok: true, applied: true };
+        }
         return op.hold_reason
           ? stale
           : { ok: false, code: 'execution_unconfirmed' };
@@ -6380,7 +6564,16 @@ export function createRepoOperationCoordinator(deps) {
             cancelled: true
           });
         }
-        if (op.kind === 'deploy' && unchanged()) {
+        if (
+          op.kind === 'deploy' &&
+          unchanged() &&
+          !(await settleFromEffect(id, op, {
+            selected: unchanged,
+            lock_held: true,
+            force: true
+          })) &&
+          unchanged()
+        ) {
           holdExecution(
             id,
             op,
@@ -7793,6 +7986,7 @@ export function createRepoOperationCoordinator(deps) {
         operation.timeout_mode !== 'progress' &&
         !operation.manual_request
       ) {
+        await settleFromEffect(operation_id, operation);
         continue;
       }
       if (
@@ -7843,6 +8037,10 @@ export function createRepoOperationCoordinator(deps) {
           operation.execution_hold
         ) {
           await observeProgressRun(workspace, operation_id, operation, launch);
+          const held = observe(operation_id);
+          if (held?.execution_hold === 'deployment_unconfirmed') {
+            await settleFromEffect(operation_id, held);
+          }
           continue;
         }
       }

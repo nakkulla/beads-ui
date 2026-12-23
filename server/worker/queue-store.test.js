@@ -17383,6 +17383,79 @@ describe('waiting attempt records (선행 대기 계층 §4.5)', () => {
   });
 });
 
+describe('worker/queue-store deploy effect evidence', () => {
+  const effect = {
+    effect_confirmed: true,
+    effect_commit: 'a'.repeat(40),
+    source: 'runtime_health',
+    exit_code: 124,
+    signal: null,
+    warnings: [
+      { step: 'deploy-run', state: 'unconfirmed', detail: 'timeout' },
+      { step: 'health_watch', state: 'missing' }
+    ]
+  };
+
+  /**
+   * Settle one deployment and read it back from the saved file.
+   *
+   * @param {Record<string, any>} settlement
+   */
+  function reload(settlement) {
+    const store = createQueueStore();
+    store.ensureRepoOperation(WS, {
+      operation_id: 'op-a',
+      repo_id: WS,
+      kind: 'deploy',
+      subjects: [{ bead_id: 'UI-source', merged_sha: 'a'.repeat(40) }],
+      effective_base_sha: 'a'.repeat(40),
+      target_base: 'main',
+      target_sha: 'a'.repeat(40),
+      script_mode: '100755',
+      script_blob_sha: 'b'.repeat(40)
+    });
+    store.settleRepoOperation(WS, {
+      operation_id: 'op-a',
+      attempt_id: store.snapshot(WS).repo_operations['op-a'].attempt_id,
+      exit_code: 0,
+      signal: null,
+      ...settlement
+    });
+    return createQueueStore().snapshot(WS).repo_operations['op-a'];
+  }
+
+  test('keeps the evidence of a completed deployment across a reload', () => {
+    const operation = reload({ effect_evidence: effect });
+
+    expect(operation.effect_evidence).toEqual(effect);
+  });
+
+  test('drops the evidence from a failed deployment', () => {
+    const operation = reload({ exit_code: 1, effect_evidence: effect });
+
+    expect(operation).not.toHaveProperty('effect_evidence');
+  });
+
+  test('drops only the warnings it cannot read', () => {
+    const operation = reload({
+      effect_evidence: {
+        ...effect,
+        warnings: [{ step: 'x', state: 'done' }, null, ...effect.warnings]
+      }
+    });
+
+    expect(operation.effect_evidence?.warnings).toEqual(effect.warnings);
+  });
+
+  test('drops evidence that names no commit', () => {
+    const operation = reload({
+      effect_evidence: { ...effect, effect_commit: 'main' }
+    });
+
+    expect(operation).not.toHaveProperty('effect_evidence');
+  });
+});
+
 describe('worker/queue-store operation recovery handoff', () => {
   const key = 'a'.repeat(64);
   const recovery = {

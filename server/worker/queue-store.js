@@ -1166,6 +1166,7 @@
  * @property {string} [pressure_reason]
  * @property {string} [covered_by] - The actual successful execution for an outstanding automatic delivery.
  * @property {NonNullable<ReturnType<typeof normalizeDeployRestart>>} [restart_evidence] - Later live service proof, separate from the original runner exit.
+ * @property {NonNullable<ReturnType<typeof normalizeDeployEffect>>} [effect_evidence] - The deploy effect query that completed this deployment after its own run did not report success.
  * @property {FixWait} [fix_wait]
  * @property {number} [early_diagnosis_at]
  * @property {Record<string, number>} [coverage_resumed] - Per subject Bead,
@@ -7241,6 +7242,43 @@ export function normalizeDeployRestart(value) {
   };
 }
 
+/** @param {unknown} value */
+function normalizeDeployEffect(value) {
+  if (
+    !isRecord(value) ||
+    value.effect_confirmed !== true ||
+    !isSha(value.effect_commit)
+  ) {
+    return null;
+  }
+  /** @type {import('./deploy-effect.js').DeployEffectWarning[]} */
+  const warnings = [];
+  for (const row of Array.isArray(value.warnings) ? value.warnings : []) {
+    if (
+      isRecord(row) &&
+      typeof row.step === 'string' &&
+      (row.state === 'missing' || row.state === 'unconfirmed')
+    ) {
+      warnings.push({
+        step: row.step,
+        state: row.state,
+        ...(typeof row.detail === 'string' ? { detail: row.detail } : {})
+      });
+    }
+  }
+  return {
+    effect_confirmed: true,
+    effect_commit: value.effect_commit,
+    source: typeof value.source === 'string' ? value.source : '',
+    // How the deployment's own run ended, null when it left no result.
+    exit_code: Number.isInteger(value.exit_code)
+      ? Number(value.exit_code)
+      : null,
+    signal: typeof value.signal === 'string' ? value.signal : null,
+    warnings
+  };
+}
+
 /** @param {Record<string,unknown>} value */
 function deployPressureFields(value) {
   const elapsed = value.pressure_wait_ms;
@@ -7314,6 +7352,10 @@ function normalizeRepoOperation(value) {
   const restart =
     value.kind === 'deploy' && value.state === 'succeeded'
       ? normalizeDeployRestart(value.restart_evidence)
+      : null;
+  const effect =
+    value.kind === 'deploy' && value.state === 'succeeded'
+      ? normalizeDeployEffect(value.effect_evidence)
       : null;
   const failure = normalizeRepoOperationFailure(value.failure);
   const retry = normalizeRepoOperationRetry(value.retry, value.state, failure);
@@ -7426,6 +7468,7 @@ function normalizeRepoOperation(value) {
       ? { covered_by: value.covered_by }
       : {}),
     ...(restart ? { restart_evidence: restart } : {}),
+    ...(effect ? { effect_evidence: effect } : {}),
     ...(Object.keys(pr_verifications).length > 0 ? { pr_verifications } : {}),
     ...(typeof value.followup_authority_id === 'string'
       ? { followup_authority_id: value.followup_authority_id }
@@ -15085,7 +15128,7 @@ export function createQueueStore(options = {}) {
      * a previously terminal record.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, attempt_id: string, exit_code: number|null, signal: string|null, failure?: RepoOperation['failure'], log_digest?: string|null, retry_outcome?: 'not_applicable'|'consumed', retry_blocked_reason?: string|null, target_sha?: string, deploy_worktree?: string, finished_at?: number, conversation_target?: boolean, restart_evidence?: RepoOperation['restart_evidence'] }} input
+     * @param {{ operation_id: string, attempt_id: string, exit_code: number|null, signal: string|null, failure?: RepoOperation['failure'], log_digest?: string|null, retry_outcome?: 'not_applicable'|'consumed', retry_blocked_reason?: string|null, target_sha?: string, deploy_worktree?: string, finished_at?: number, conversation_target?: boolean, restart_evidence?: RepoOperation['restart_evidence'], effect_evidence?: RepoOperation['effect_evidence'] }} input
      * @returns {QueueOpResult}
      */
     settleRepoOperation(workspace, input) {
@@ -15131,6 +15174,9 @@ export function createQueueStore(options = {}) {
           operation.failure = null;
           if (input.restart_evidence) {
             operation.restart_evidence = { ...input.restart_evidence };
+          }
+          if (input.effect_evidence) {
+            operation.effect_evidence = { ...input.effect_evidence };
           }
           if (
             operation.retry?.consumed_key &&

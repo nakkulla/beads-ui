@@ -117,7 +117,7 @@ function gitWithAncestry(pairs, options = {}) {
 }
 
 /**
- * @param {{ gh?: Parameters<typeof createRepoOperationCoordinator>[0]['gh'], readPressure?:()=>Promise<any>, gitRun?: (args: string[], options: object) => Promise<{ code: number, stdout: string, stderr: string }>, runner?: object, transition?: object, verifyCheckout?: object, locks?: ReturnType<typeof createLockManager>, repairHandoff?: import('./repo-operation-coordinator.js').RepairHandoffAdapter, policySupported?: () => boolean, notify?: any, failureConversation?: any, timeline?: any, deployWorktree?: object, deployLock?: (input: any) => Promise<any>, resolveBase?: (options?: { force?: boolean }) => Promise<any>, now?: () => number, storeNow?: () => number, sleep?: (ms: number) => Promise<void> }} [overrides]
+ * @param {{ gh?: Parameters<typeof createRepoOperationCoordinator>[0]['gh'], readPressure?:()=>Promise<any>, gitRun?: (args: string[], options: object) => Promise<{ code: number, stdout: string, stderr: string }>, runner?: object, transition?: object, verifyCheckout?: object, locks?: ReturnType<typeof createLockManager>, repairHandoff?: import('./repo-operation-coordinator.js').RepairHandoffAdapter, policySupported?: () => boolean, notify?: any, failureConversation?: any, timeline?: any, deployWorktree?: object, deployLock?: (input: any) => Promise<any>, resolveBase?: (options?: { force?: boolean }) => Promise<any>, now?: () => number, storeNow?: () => number, sleep?: (ms: number) => Promise<void>, runDeployEffect?: Parameters<typeof createRepoOperationCoordinator>[0]['runDeployEffect'] }} [overrides]
  */
 function coordinatorFor(overrides = {}) {
   const store = createQueueStore({
@@ -175,7 +175,8 @@ function coordinatorFor(overrides = {}) {
     failureConversation: overrides.failureConversation,
     timeline: overrides.timeline,
     now: overrides.now,
-    sleep: overrides.sleep
+    sleep: overrides.sleep,
+    runDeployEffect: overrides.runDeployEffect
   });
   return { store, coordinator };
 }
@@ -5852,6 +5853,13 @@ describe('manual deploy run', () => {
         resolveBase: async () => ({ ...RESOLVED_BASE, base_oid: state.tip }),
         gitRun: async (/** @type {string[]} */ args) => {
           if (
+            options.deploy_script &&
+            args[0] === 'show' &&
+            args[1].endsWith(':repo-ops/script/deploy')
+          ) {
+            return { code: 0, stdout: options.deploy_script, stderr: '' };
+          }
+          if (
             ['ls-tree', 'show'].includes(args[0]) &&
             args[1].startsWith(ADVANCED_HEAD)
           ) {
@@ -7970,6 +7978,482 @@ describe('manual deploy run', () => {
     expect(await coordinator.runManualDeploy()).toEqual({
       ok: false,
       reason: 'deploy_opted_out'
+    });
+  });
+
+  describe('deploy effect query', () => {
+    const QUERYABLE_SCRIPT = '#!/bin/sh\n# repo-ops-deploy-effect-v1\nexit 0\n';
+
+    /**
+     * A queue whose deploy script answers the effect query with fixed output
+     * and whose earlier deploy processes are gone.
+     *
+     * @param {{ commit?: string|null, rows?: any[], code?: number, stdout?: string }} [answer]
+     * @param {Record<string, any>} [options]
+     */
+    function effectQueue(answer = {}, options = {}) {
+      const { commit = TARGET, rows = [], code = 0 } = answer;
+      const stdout =
+        answer.stdout ??
+        [{ effect: 1, commit, source: 'runtime_health' }, ...rows]
+          .map((row) => JSON.stringify(row) + '\n')
+          .join('');
+      const queries = /** @type {any[]} */ ([]);
+      const queue = manualQueue({
+        deploy_script: QUERYABLE_SCRIPT,
+        runDeployEffect: async (
+          /** @type {string} */ bin,
+          /** @type {string[]} */ args
+        ) => {
+          queries.push([bin, ...args]);
+          return { code, stdout, stderr: '' };
+        },
+        ...options
+      });
+      queue.state.alive = false;
+      return { ...queue, queries };
+    }
+
+    /**
+     * Record one automatic deployment that already ran, optionally held.
+     *
+     * @param {ReturnType<typeof effectQueue>} queue
+     * @param {{ mode?: 'progress'|'total', exit?: Record<string, any>|null, hold?: string }} [options]
+     */
+    function endDeploy(queue, options = {}) {
+      const { mode = 'progress', exit = {}, hold } = options;
+      const { store, launches, markers } = queue;
+      const attempt_id = queueAutomatic(store, 'deploy', {
+        timeout_mode: mode
+      });
+      const identity = { pid: 501, pgid: 501, started_at: Date.now() };
+      const log_path = path.join(root, 'deploy.log');
+      launches.set('deploy', {
+        ...identity,
+        target_sha: TARGET,
+        log_path,
+        script_identity: { ...identity, pid: 502, pgid: 502 }
+      });
+      store.startRepoOperation(root, {
+        operation_id: 'deploy',
+        attempt_id,
+        process_identity: identity,
+        log_path
+      });
+      const marker = exit && {
+        exit_code: 124,
+        signal: null,
+        started_at: identity.started_at,
+        finished_at: identity.started_at + 1,
+        target_sha: TARGET,
+        ...exit
+      };
+      if (marker) {
+        markers.set('deploy', marker);
+      }
+      if (hold) {
+        store.holdRepoOperation(root, {
+          operation_id: 'deploy',
+          attempt_id,
+          hold: 'deployment_unconfirmed',
+          reason: hold,
+          exit_code: marker?.exit_code,
+          signal: marker?.signal
+        });
+      }
+    }
+
+    /** @param {ReturnType<typeof effectQueue>} queue */
+    function recheck(queue) {
+      return queue.coordinator.removeOperation({
+        ...selection(queue.store, 'deploy'),
+        action: 'recheck'
+      });
+    }
+
+    test.each(/** @type {const} */ (['progress', 'total']))(
+      'completes a held %s deployment the service already runs without deploying again',
+      async (mode) => {
+        const queue = effectQueue();
+        endDeploy(queue, { mode, hold: 'timeout:aligned' });
+
+        await queue.coordinator.reconcile(root);
+
+        expect(queue.coordinator.observe('deploy')).toMatchObject({
+          state: 'succeeded',
+          exit_code: 0,
+          effect_evidence: {
+            effect_confirmed: true,
+            effect_commit: TARGET,
+            source: 'runtime_health',
+            exit_code: 124
+          }
+        });
+        expect(queue.starts).toHaveLength(0);
+      }
+    );
+
+    test('completes a held deployment when a person rechecks it', async () => {
+      const queue = effectQueue();
+      endDeploy(queue, { hold: 'timeout:aligned' });
+
+      const result = await recheck(queue);
+
+      expect(result).toEqual({ ok: true, applied: true });
+      expect(queue.coordinator.observe('deploy')?.state).toBe('succeeded');
+    });
+
+    test('completes a held deployment whose exit was never recorded', async () => {
+      const queue = effectQueue();
+      endDeploy(queue, { exit: null, hold: 'marker_missing:aligned' });
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.coordinator.observe('deploy')?.state).toBe('succeeded');
+    });
+
+    test('completes a running deployment a person rechecks after its time limit', async () => {
+      const queue = effectQueue();
+      endDeploy(queue);
+
+      const result = await recheck(queue);
+
+      expect(result).toEqual({ ok: true, applied: true });
+      expect(queue.coordinator.observe('deploy')?.state).toBe('succeeded');
+    });
+
+    test('completes a manual deployment that reached its time limit', async () => {
+      const queue = effectQueue();
+      await queue.coordinator.requestManualDeploy({ request_id: 'manual' });
+      await queue.coordinator.reconcile(root);
+      const id = queue.starts[0].operation_id;
+      queue.finish(id, 124);
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.coordinator.observe(id)?.state).toBe('succeeded');
+      expect(queue.starts).toHaveLength(1);
+    });
+
+    test.each(
+      /** @type {const} */ ([
+        ['total', 'a time limit', { exit_code: 124 }],
+        ['total', 'a killed group', { exit_code: null, timed_out: true }],
+        ['total', 'a signal', { exit_code: null, signal: 'SIGTERM' }],
+        ['progress', 'a time limit', { exit_code: 124 }],
+        ['progress', 'a signal', { exit_code: null, signal: 'SIGTERM' }]
+      ])
+    )(
+      'completes a %s deployment ended by %s and reserves no retry',
+      async (mode, _name, exit) => {
+        const queue = effectQueue();
+        endDeploy(queue, { mode, exit });
+
+        await queue.coordinator.reconcile(root);
+
+        const settled = queue.coordinator.observe('deploy');
+        expect(settled?.state).toBe('succeeded');
+        expect(settled?.retry?.first_failure ?? null).toBeNull();
+        expect(queue.starts).toHaveLength(0);
+      }
+    );
+
+    test('keeps later steps the query did not find as warnings of a completed deployment', async () => {
+      const rows = [
+        { step: 'health_watch', state: 'missing', detail: 'not installed' },
+        { step: 'authoring_compat', state: 'unconfirmed' }
+      ];
+      const queue = effectQueue({ rows });
+      endDeploy(queue, { hold: 'timeout:aligned' });
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.coordinator.observe('deploy')).toMatchObject({
+        state: 'succeeded',
+        effect_evidence: {
+          warnings: [
+            {
+              step: 'deploy-run',
+              state: 'unconfirmed',
+              detail: 'timeout:aligned'
+            },
+            ...rows
+          ]
+        }
+      });
+    });
+
+    test('keeps the confirmation and its warnings across a Worker restart', async () => {
+      const queue = effectQueue();
+      endDeploy(queue, { hold: 'timeout:aligned' });
+      await queue.coordinator.reconcile(root);
+
+      const { store } = queue.restart();
+
+      expect(
+        store.snapshot(root).repo_operations.deploy.effect_evidence
+      ).toMatchObject({
+        effect_confirmed: true,
+        effect_commit: TARGET,
+        warnings: [{ step: 'deploy-run' }]
+      });
+    });
+
+    test('records the confirmation and its warnings on the Bead timeline', async () => {
+      const append = vi.fn();
+      const queue = effectQueue(
+        { rows: [{ step: 'health_watch', state: 'missing' }] },
+        { timeline: { append } }
+      );
+      endDeploy(queue, { hold: 'timeout:aligned' });
+
+      await queue.coordinator.reconcile(root);
+
+      expect(append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bead_id: 'UI-deploy',
+          kind: 'operation_recovery',
+          code: 'effect_confirmed',
+          summary: expect.stringContaining('health_watch')
+        })
+      );
+    });
+
+    const UNPROVEN = /** @type {const} */ ([
+      ['reports another commit', { commit: HEAD }],
+      ['reports no commit', { commit: null }],
+      ['fails', { code: 1, stdout: '' }],
+      ['runs out of time without a commit', { code: 124, stdout: '' }],
+      ['prints something else', { stdout: 'deployed\n' }]
+    ]);
+
+    test.each(UNPROVEN)(
+      'keeps the hold when the query %s',
+      async (_name, answer) => {
+        const queue = effectQueue(answer, {
+          ancestry: { [`${TARGET}->${HEAD}`]: false }
+        });
+        endDeploy(queue, { hold: 'timeout:aligned' });
+
+        await queue.coordinator.reconcile(root);
+
+        expect(queue.queries).toHaveLength(1);
+        expect(queue.coordinator.observe('deploy')).toMatchObject({
+          state: 'running',
+          execution_hold: 'deployment_unconfirmed',
+          hold_reason: 'timeout:aligned'
+        });
+        expect(queue.starts).toHaveLength(0);
+      }
+    );
+
+    test.each(UNPROVEN)(
+      'keeps the one existing retry of a time limit when the query %s',
+      async (_name, answer) => {
+        const queue = effectQueue(answer, {
+          ancestry: { [`${TARGET}->${HEAD}`]: false }
+        });
+        endDeploy(queue, { mode: 'total' });
+
+        await queue.coordinator.reconcile(root);
+
+        expect(queue.queries).toHaveLength(1);
+        expect(queue.coordinator.observe('deploy')).toMatchObject({
+          state: 'retry_pending',
+          retry: { outcome: 'pending', first_failure: { code: 'timeout' } }
+        });
+      }
+    );
+
+    test('never calls a deploy script that does not declare the query', async () => {
+      const queue = effectQueue({}, { deploy_script: '#!/bin/sh\nexit 0\n' });
+      endDeploy(queue, { hold: 'timeout:aligned' });
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.queries).toHaveLength(0);
+      expect(queue.coordinator.observe('deploy')?.hold_reason).toBe(
+        'timeout:aligned'
+      );
+    });
+
+    test('completes a deployment that a newer deployed commit of the same base contains', async () => {
+      const queue = effectQueue({ commit: ADVANCED_HEAD });
+      queue.state.tip = ADVANCED_HEAD;
+      endDeploy(queue, { hold: 'timeout:aligned' });
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.coordinator.observe('deploy')).toMatchObject({
+        state: 'succeeded',
+        target_sha: TARGET,
+        effect_evidence: { effect_commit: ADVANCED_HEAD }
+      });
+    });
+
+    test('keeps the hold when the newer deployed commit is not on the remote base', async () => {
+      const queue = effectQueue(
+        { commit: ADVANCED_HEAD },
+        { ancestry: { [`${ADVANCED_HEAD}->${TARGET}`]: false } }
+      );
+      endDeploy(queue, { hold: 'timeout:aligned' });
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.queries).toHaveLength(1);
+      expect(queue.coordinator.observe('deploy')?.hold_reason).toBe(
+        'timeout:aligned'
+      );
+    });
+
+    test.each([
+      ['fails', 1],
+      ['exceeds its limit', 124]
+    ])(
+      'keeps the confirmation when the query %s after its first line',
+      async (_name, code) => {
+        const queue = effectQueue({ code });
+        endDeploy(queue, { hold: 'timeout:aligned' });
+
+        await queue.coordinator.reconcile(root);
+
+        expect(queue.coordinator.observe('deploy')).toMatchObject({
+          state: 'succeeded',
+          effect_evidence: {
+            warnings: [
+              { step: 'deploy-run' },
+              { step: 'effect-query', state: 'unconfirmed' }
+            ]
+          }
+        });
+      }
+    );
+
+    test.each([
+      ['no exit was recorded', null],
+      ['its process group is still running', { cleanup_unconfirmed: true }]
+    ])('asks nothing about a live deployment when %s', async (_name, exit) => {
+      const queue = effectQueue();
+      endDeploy(queue, { exit, hold: 'marker_missing:aligned' });
+      queue.state.alive = true;
+
+      await queue.coordinator.reconcile(root);
+      await recheck(queue);
+
+      expect(queue.queries).toHaveLength(0);
+      expect(queue.coordinator.observe('deploy')?.state).toBe('running');
+    });
+
+    test('leaves a deployment a person stopped for that person to check', async () => {
+      const queue = effectQueue();
+      endDeploy(queue, {
+        exit: { exit_code: null, signal: 'SIGTERM', cancelled: true },
+        hold: 'cancelled:aligned'
+      });
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.queries).toHaveLength(0);
+      expect(queue.coordinator.observe('deploy')?.hold_reason).toBe(
+        'cancelled:aligned'
+      );
+    });
+
+    test('leaves a script failure to the existing failure handling', async () => {
+      const queue = effectQueue();
+      endDeploy(queue, { mode: 'total', exit: { exit_code: 1 } });
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.queries).toHaveLength(0);
+      expect(
+        queue.coordinator.observe('deploy')?.retry?.first_failure?.code
+      ).toBe('script_failed');
+    });
+
+    test('keeps the hold when the deployment folder no longer holds the target', async () => {
+      const queue = effectQueue(
+        {},
+        {
+          deployWorktree: {
+            bindTarget: async () => ({ ok: true, target_sha: TARGET }),
+            readState: async () => ({ ok: true, clean: true, head: null }),
+            ensureAligned: async () => ({ ok: true, path: root }),
+            verifyAligned: async () => ({ ok: false }),
+            verifyCovered: async () => ({ ok: false })
+          }
+        }
+      );
+      endDeploy(queue, { hold: 'timeout:aligned' });
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.coordinator.observe('deploy')?.hold_reason).toBe(
+        'timeout:aligned'
+      );
+    });
+
+    test('waits for a deployment that holds the deploy lock before asking', async () => {
+      const queue = effectQueue();
+      endDeploy(queue, { hold: 'timeout:aligned' });
+      queue.state.busy = true;
+      await queue.coordinator.reconcile(root);
+      const while_busy = queue.queries.length;
+      queue.state.busy = false;
+
+      await queue.coordinator.reconcile(root);
+
+      expect(while_busy).toBe(0);
+      expect(queue.coordinator.observe('deploy')?.state).toBe('succeeded');
+    });
+
+    test('spaces out automatic queries about the same held deployment', async () => {
+      let clock = Date.now();
+      const queue = effectQueue({ commit: null }, { now: () => clock });
+      endDeploy(queue, { hold: 'timeout:aligned' });
+      const counts = [];
+      for (const elapsed of [0, 60_000, 10 * 60_000]) {
+        clock += elapsed;
+
+        await queue.coordinator.reconcile(root);
+
+        counts.push(queue.queries.length);
+      }
+
+      expect(counts).toEqual([1, 1, 2]);
+    });
+
+    test('spaces out automatic checks while the deployment folder lacks the target', async () => {
+      const verifyCovered = vi.fn(async () => ({ ok: false }));
+      const queue = effectQueue(
+        {},
+        {
+          deployWorktree: {
+            bindTarget: async () => ({ ok: true, target_sha: TARGET }),
+            readState: async () => ({ ok: true, clean: true, head: null }),
+            ensureAligned: async () => ({ ok: true, path: root }),
+            verifyAligned: async () => ({ ok: false }),
+            verifyCovered
+          }
+        }
+      );
+      endDeploy(queue, { hold: 'timeout:aligned' });
+
+      await queue.coordinator.reconcile(root);
+      await queue.coordinator.reconcile(root);
+
+      expect(verifyCovered).toHaveBeenCalledOnce();
+    });
+
+    test('asks right away when a person rechecks between automatic queries', async () => {
+      const queue = effectQueue({ commit: null });
+      endDeploy(queue, { hold: 'timeout:aligned' });
+      await queue.coordinator.reconcile(root);
+
+      const result = await recheck(queue);
+
+      expect(queue.queries).toHaveLength(2);
+      expect(result).toEqual({ ok: false, code: 'selection_changed' });
     });
   });
 });
