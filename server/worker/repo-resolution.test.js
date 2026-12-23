@@ -645,23 +645,57 @@ test('다른 저장소의 배포 실패를 남은 실패로 세지 않는다', (
   expect(block).toBe('');
 });
 
-test('개설한 이슈의 끊긴 이전 배포를 건수 밖의 이번 실패에 싣는다', () => {
-  const older = operation('older', ['UI-1']);
-  older.failure.fingerprint = 'older';
-  const repo_operations = { older, open: operation('open', ['UI-1']) };
+test.each([['open'], [null]])(
+  '개설한 이슈의 끊긴 이전 배포를 자기 대상과 로그로 따로 센다 (개설 작업 %s)',
+  (operation_id) => {
+    const older = {
+      ...operation('older', ['UI-1']),
+      target_sha: 'd'.repeat(40),
+      finished_at: 10,
+      pr_skips: { 'UI-1': { stage: 'deploy' } }
+    };
+    const open = { ...operation('open', ['UI-1']), finished_at: 20 };
+
+    const lines = remainingDeployBlock(
+      { repo_operations: { older, open } },
+      home,
+      'UI-1',
+      operation_id
+    ).split('\n');
+
+    expect(lines.slice(0, 2)).toEqual([
+      '남은 배포 실패: 1건',
+      '- UI-1 · 대상 ddddddd · 수정 이슈 없음 · 자동 수리 가능 · 건너뜀'
+    ]);
+    expect(lines.slice(2).map((line) => line.split(' ').at(-1))).toEqual([
+      path.join(home, 'older.log')
+    ]);
+  }
+);
+
+test('요약 없는 재시도의 상세 원인이 다르면 지문이 같아도 따로 싣는다', () => {
+  const failure = { code: 'script_failed', fingerprint: 'same' };
+  const first = {
+    ...operation('first', ['UI-1']),
+    failure: { ...failure, detail: 'log missing' },
+    superseded_by: 'second'
+  };
+  const second = {
+    ...operation('second', ['UI-1']),
+    failure: { ...failure, detail: 'log unreadable' },
+    retry_of: 'first'
+  };
 
   const lines = remainingDeployBlock(
-    { repo_operations },
+    { repo_operations: { first, second } },
     home,
-    'UI-1',
-    'open'
+    'UI-other',
+    null
   ).split('\n');
 
-  expect(lines[0]).toBe('남은 배포 실패: 0건');
-  expect(lines[1]).toMatch(/ · 이번 실패$/);
   expect(lines.slice(2).map((line) => line.split(' ').at(-1))).toEqual([
-    path.join(home, 'older.log'),
-    path.join(home, 'open.log')
+    path.join(home, 'first.log'),
+    path.join(home, 'second.log')
   ]);
 });
 

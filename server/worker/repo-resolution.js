@@ -806,7 +806,8 @@ function sameFailure(left, right) {
   return (
     left.code === right.code &&
     left.fingerprint === right.fingerprint &&
-    (left.summary || '') === (right.summary || '')
+    (left.summary || left.detail || '') ===
+      (right.summary || right.detail || '')
   );
 }
 
@@ -1024,15 +1025,17 @@ function remainingDeployLines(item, mark = '') {
 /**
  * The unresolved deploy failures a deploy conversation reads beside its own
  * (dotfiles `worker-conversation-entry.md`, Remaining deployment failures).
- * It is evidence only and names no authority over another row. Every earlier
- * failure of the opening row stands under that row and outside the count.
+ * It is evidence only and names no authority over another row. Only the retry
+ * chain the opening is about stands outside the count; another chain of the
+ * same row keeps its own target and logs.
  * The full-list command prints this same block without `list_command`, which
  * lifts the cap.
  *
  * @param {any} queue - A snapshot, or the queue file as stored.
  * @param {string} repo - A resolved root.
  * @param {string} row - The opening row.
- * @param {string|null} operation_id - The deploy the opening is about.
+ * @param {string|null} operation_id - The deploy the opening is about; without
+ * one, the row's newest chain is.
  * @param {string} [list_command]
  * @returns {string} Empty when nothing remains to show.
  */
@@ -1044,27 +1047,16 @@ export function remainingDeployBlock(
   list_command
 ) {
   const remaining = remainingDeploys(queue, repo);
-  const others = remaining.filter((item) => item.row !== row);
-  const own = remaining.filter((item) => item.row === row);
-  /** @type {string[]} */
-  const lines = [];
-  if (own.length > 0) {
-    const opened = queue.repo_operations[operation_id || ''];
-    const item =
-      own.find(({ ids }) => ids.includes(operation_id || '')) || own[0];
-    const latest = opened?.failure ? opened : item.latest;
-    // Oldest first, so records of one time keep their stored order.
-    const causes = own
-      .slice()
-      .reverse()
-      .flatMap((chain) => chain.causes)
-      .sort(byTime);
-    if (causes.some((cause) => !sameFailure(cause.failure, latest.failure))) {
-      lines.push(
-        ...remainingDeployLines({ ...item, latest, causes }, ' · 이번 실패')
-      );
-    }
-  }
+  const opening = remaining.find(
+    (item) =>
+      item.row === row && (!operation_id || item.ids.includes(operation_id))
+  );
+  const others = remaining.filter((item) => item !== opening);
+  const lines = opening?.causes.some(
+    (cause) => !sameFailure(cause.failure, opening.latest.failure)
+  )
+    ? remainingDeployLines(opening, ' · 이번 실패')
+    : [];
   if (others.length === 0 && lines.length === 0) {
     return '';
   }
