@@ -14,6 +14,14 @@ watch = "Retired or new model ids, the versions behind opus, sonnet, haiku and f
 probe = "node server/worker/tool-dependents-check.js claude-pinned-models"
 post_probe = "node server/worker/tool-dependents-check.js claude-pinned-models"
 
+[dependents.claude-git-watch]
+tool = "claude-code"
+what = "A finished Claude session counts as stopped only while the Git file watcher it keeps running has the exact shell script, arguments and process shape beads-ui knows."
+paths = ["server/worker/tool-dependents-check.js", "server/worker/macos-resources.py", "server/worker/worker-session.js", "server/worker/verification-handoff.js"]
+watch = "Changes to the git file watcher script, its git options or its processes, other helpers that stay up for the whole session, the claude/versions install path"
+probe = "node server/worker/tool-dependents-check.js claude-git-watch"
+post_probe = "node server/worker/tool-dependents-check.js claude-git-watch"
+
 [dependents.claude-review-models]
 tool = "claude-code"
 what = "The opus and fable reviewer presets shown before an implementation review keep the family name."

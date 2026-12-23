@@ -15,6 +15,7 @@ import { codexSpec } from './runner/codex.js';
 import { sessionLaneCommandArgs } from './session-lane.js';
 import {
   CHECK_IDS,
+  CLAUDE_GIT_WATCH,
   CLAUDE_PINNED_MODELS,
   CLI_SURFACES,
   CODEX_FAMILIES,
@@ -721,6 +722,49 @@ describe('declared models match the Worker catalog', () => {
   test('checks the codex families the Worker resolves', () => {
     expect(CODEX_FAMILIES).toEqual([...CATALOG_CODEX_FAMILIES]);
     expect(CODEX_FAMILIES).toEqual(pinnedCodexFamilies());
+  });
+});
+
+describe('claude-git-watch', () => {
+  test('passes when the executable starts the known git watcher', async () => {
+    const file = tempFile(
+      'claude',
+      Buffer.concat([MACH_O_MAGIC, Buffer.from(`\0${CLAUDE_GIT_WATCH}\0`)]),
+      0o755
+    );
+
+    const result = await runCheck('claude-git-watch', {
+      env: { PATH: '', TOOL_CANDIDATE_BIN: file }
+    });
+
+    expect(result).toEqual({ code: 0, stdout: '' });
+  });
+
+  test('reports an executable whose git watcher changed', async () => {
+    const file = tempFile(
+      'claude',
+      Buffer.concat([MACH_O_MAGIC, Buffer.from('exec 3<&0; "$@"')]),
+      0o755
+    );
+
+    const result = await runCheck('claude-git-watch', {
+      env: { PATH: '', TOOL_CANDIDATE_BIN: file }
+    });
+
+    expect(result).toEqual({
+      code: 1,
+      stdout:
+        'the claude executable starts its git file watcher differently or not at all\n'
+    });
+  });
+
+  test('looks for the script the Worker accepts as a standing service', () => {
+    const accepted = fs.readFileSync(
+      path.join(REPO_ROOT, 'server', 'worker', 'macos-resources.py'),
+      'utf8'
+    );
+
+    expect(accepted).toContain(`'${CLAUDE_GIT_WATCH}'`);
   });
 });
 

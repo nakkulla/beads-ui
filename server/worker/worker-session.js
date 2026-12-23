@@ -13,8 +13,27 @@ import {
 /** @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
 
 /**
- * The hub compares these identities in microseconds under the pane lock.
- * Unknown or busy descendants must keep blocking pause and handoff.
+ * @param {number} pid
+ * @param {{pid:number,ppid:number}[]} rows
+ * @returns {number[]} Every process below `pid`, without `pid` itself.
+ */
+export function descendantPids(pid, rows) {
+  const found = new Set([pid]);
+  for (const parent of found) {
+    for (const row of rows) {
+      if (row.ppid === parent) {
+        found.add(row.pid);
+      }
+    }
+  }
+  found.delete(pid);
+  return [...found];
+}
+
+/**
+ * The hub compares these identities in microseconds under the pane lock, for
+ * every descendant of the runner. A service that has children is listed with
+ * all of them. Unknown or busy descendants must keep blocking pause and handoff.
  *
  * @param {number[]} owner
  * @param {{pid:number,ppid:number}[]} rows
@@ -28,12 +47,7 @@ export function sessionServices(owner, rows) {
   ) {
     return [];
   }
-  const pids = rows
-    .filter(
-      (row) =>
-        row.ppid === owner[0] && !rows.some((child) => child.ppid === row.pid)
-    )
-    .map((row) => row.pid);
+  const pids = descendantPids(owner[0], rows);
   if (!pids.length || process.platform !== 'darwin') {
     return [];
   }
@@ -99,8 +113,7 @@ export function sessionQuiescent(current) {
     current.service_children = sessionServices(current.owner, table);
     return (
       live &&
-      current.service_children.length ===
-        table.filter((row) => row.ppid === pid).length
+      current.service_children.length === descendantPids(pid, table).length
     );
   } catch {
     return false;

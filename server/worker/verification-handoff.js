@@ -23,7 +23,7 @@ import {
   privateRecord,
   savePrivate
 } from './verification-queue.js';
-import { sessionServices } from './worker-session.js';
+import { descendantPids, sessionServices } from './worker-session.js';
 
 const execute = promisify(execFile);
 
@@ -91,6 +91,41 @@ export async function workerVerificationOwner(request, control) {
 }
 
 /**
+ * A standing service counts only while it and everything below it are listed.
+ *
+ * @param {ProcessRow} row
+ * @param {ProcessRow[]} list
+ * @param {number[][]} services
+ */
+function standingService(row, list, services) {
+  const group = new Set([row.pid, ...descendantPids(row.pid, list)]);
+  return list
+    .filter((member) => group.has(member.pid))
+    .every((member) =>
+      services.some(
+        ([pid, start]) =>
+          pid === member.pid &&
+          Math.trunc(start / 1000000) * 1000 === member.started_at
+      )
+    );
+}
+
+/**
+ * @param {Identity} owner
+ * @param {Identity} wrapper
+ * @param {ProcessRow[]} list
+ * @param {number[][]} services
+ */
+export function startedNewTask(owner, wrapper, list, services) {
+  return list.some(
+    (row) =>
+      row.ppid === owner.pid &&
+      row.pid !== wrapper.pid &&
+      !standingService(row, list, services)
+  );
+}
+
+/**
  * @param {Identity} owner
  * @param {Identity} wrapper
  * @param {ProcessRow[]} list
@@ -121,13 +156,7 @@ export function exclusiveVerification(owner, wrapper, list, services = []) {
         (other) =>
           other.ppid === row.ppid &&
           other.pid !== cursor &&
-          !(
-            services.some(
-              ([pid, start]) =>
-                pid === other.pid &&
-                Math.trunc(start / 1000000) * 1000 === other.started_at
-            ) && !list.some((child) => child.ppid === other.pid)
-          )
+          !standingService(other, list, services)
       )
     ) {
       return false;
@@ -610,6 +639,8 @@ export async function inspectHandoffs(
           continue;
         }
       }
+      const listServices = () =>
+        live_control?.owner ? sessionServices(live_control.owner, table) : [];
       if (resumed) {
         if (
           !turn ||
@@ -629,7 +660,7 @@ export async function inspectHandoffs(
         }
         if (
           landing.state === 'held' &&
-          table.some((row) => row.ppid === owner.pid && row.pid !== wrapper.pid)
+          startedNewTask(owner, wrapper, table, listServices())
         ) {
           // Until the provider records the write, a new live task needs its
           // ordinary physical slot. The turn never grants permission to edit.
@@ -669,10 +700,7 @@ export async function inspectHandoffs(
         }
         continue;
       }
-      const services = live_control?.owner
-        ? sessionServices(live_control.owner, table)
-        : [];
-      if (!originalSession(offer, owner, table, services)) {
+      if (!originalSession(offer, owner, table, listServices())) {
         const wrapper_live = table.some(
           (row) =>
             row.pid === wrapper.pid &&

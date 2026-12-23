@@ -2,6 +2,7 @@
 
 import ctypes as c
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -57,8 +58,8 @@ def executable(pid):
 
 
 def runner_service(pid, runner):
-    # Never trust a process name alone. Check only the runtime's direct children,
-    # and keep command lines (including the private code-mode socket) local.
+    # Never trust a process name alone. Check only the runtime's childless direct
+    # children, and keep command lines (including the private code-mode socket) local.
     binary = executable(pid)
     if binary.name == "codex-code-mode-host" and binary.parent == runner.parent and runner.name == "codex":
         return True
@@ -73,17 +74,68 @@ def runner_service(pid, runner):
     return False
 
 
-def services(pid, start, *children):
+# Claude Code 2.1.339 and later keep this watcher of the checkout for the whole
+# session. `tool-dependents-check.js claude-git-watch` reports a changed script.
+GIT_WATCH = 'exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper'
+
+
+def arguments(pid):
+    # KERN_PROCARGS2 keeps the argument boundaries that ps joins with spaces.
+    size = c.c_size_t(1 << 20)
+    buf = c.create_string_buffer(size.value)
+    if lib.sysctl((c.c_int * 3)(1, 49, pid), 3, buf, c.byref(size), None, 0):
+        raise RuntimeError("process arguments unavailable")
+    count = int.from_bytes(buf.raw[:4], sys.byteorder)
+    _, _, rest = buf.raw[4:size.value].partition(b"\0")
+    return [os.fsdecode(arg) for arg in rest.lstrip(b"\0").split(b"\0")[:count]]
+
+
+def git_watch(shell, members, runner):
+    """The watcher shell, its git and its stopper, with nothing else among them."""
+    if runner.parts[-3:-1] != ("claude", "versions") or len(members) != 2:
+        return False
+    args = arguments(shell)
+    if args[:4] != ["/bin/sh", "-c", GIT_WATCH, "sh"] or args[-2:] != ["fsmonitor--daemon", "run"]:
+        return False
+    options = iter(args[5:-2])
+    for option in options:
+        if option != "--literal-pathspecs" and (option != "-c" or next(options, None) is None):
+            return False
+    stoppers = [pid for pid in members if arguments(pid) == args]
+    if len(stoppers) != 1:
+        return False
+    # macOS runs /bin/sh as the shell selected here.
+    shells = {Path("/bin/sh"), Path("/private/var/select/sh").resolve()}
+    if not {executable(shell), executable(stoppers[0])} <= shells:
+        return False
+    watcher = next(pid for pid in members if pid not in stoppers)
+    git = executable(watcher)
+    # /usr/bin/git hands over to the git of the selected Apple developer tools.
+    apple = (args[4] == "/usr/bin/git" and git.parts[-3:] == ("usr", "bin", "git")
+             and (git.is_relative_to("/Library/Developer/CommandLineTools")
+                  or git.parts[1] == "Applications" and git.parts[3:5] == ("Contents", "Developer")))
+    return arguments(watcher)[1:] == args[5:] and (apple or git == Path(args[4]).resolve())
+
+
+def services(pid, start, *descendants):
     parent = identity(pid)
     if not parent or parent[1] != start:
         return []
     runner = executable(pid)
+    rows = {child: identity(child) for child in descendants}
+    children = {}
+    for child, row in rows.items():
+        if row:
+            children.setdefault(row[0], []).append(child)
     found = []
-    for child in children:
-        before = identity(child)
-        if (before and before[0] == pid and runner_service(child, runner)
-                and identity(child) == before):
-            found.append([child, before[1]])
+    for child in children.get(pid, []):
+        members = children.get(child, [])
+        if any(member in children for member in members):
+            continue
+        accepted = git_watch(child, members, runner) if members else runner_service(child, runner)
+        group = [child, *members]
+        if accepted and all(identity(member) == rows[member] for member in group):
+            found += [[member, rows[member][1]] for member in group]
     return found if identity(pid) == parent else []
 
 
