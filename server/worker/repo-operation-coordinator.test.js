@@ -5923,6 +5923,8 @@ describe('manual deploy run', () => {
       busy: false,
       tip: TARGET,
       alive: true,
+      // A script group whose supervisor or leader is already gone.
+      leftover_pid: /** @type {number|null} */ (null),
       head: /** @type {string|null} */ (null)
     };
     const runner = {
@@ -5947,7 +5949,14 @@ describe('manual deploy run', () => {
       readMarker: (/** @type {string} */ _ws, /** @type {string} */ id) =>
         markers.get(id) ?? null,
       processController: {
-        probe: () => ({ state: state.alive ? 'owned' : 'gone' })
+        probe: (/** @type {{ pid: number }} */ identity) => {
+          if (state.alive) {
+            return { state: 'owned' };
+          }
+          return {
+            state: identity.pid === state.leftover_pid ? 'unknown' : 'gone'
+          };
+        }
       }
     };
     const git = gitWithAncestry(options.ancestry || {}, {
@@ -8132,7 +8141,8 @@ describe('manual deploy run', () => {
       const attempt_id = queueAutomatic(store, 'deploy', {
         timeout_mode: mode
       });
-      const identity = { pid: 501, pgid: 501, started_at: Date.now() };
+      // An exit is only evidence for a failure recorded after it.
+      const identity = { pid: 501, pgid: 501, started_at: Date.now() - 1000 };
       const log_path = path.join(root, 'deploy.log');
       launches.set('deploy', {
         ...identity,
@@ -8560,6 +8570,303 @@ describe('manual deploy run', () => {
 
       expect(queue.queries).toHaveLength(2);
       expect(result).toEqual({ ok: false, code: 'selection_changed' });
+    });
+
+    const HELD_BEFORE_RUN = /** @type {const} */ ([
+      ['queued deployment', 'queued', 'deployment_exit_missing'],
+      ['pending retry', 'retry_pending', 'deployment_exit_missing'],
+      ['rechecked pending retry', 'retry_pending', 'timeout:retry_pending']
+    ]);
+
+    /**
+     * Hold one deployment before the run it was waiting for ever started.
+     *
+     * @param {ReturnType<typeof effectQueue>} queue
+     * @param {'queued'|'retry_pending'} state
+     * @param {string} reason
+     * @param {number} [exit_code] - How the first run of a pending retry ended.
+     */
+    async function holdBeforeRun(queue, state, reason, exit_code = 124) {
+      const { store, coordinator } = queue;
+      if (state === 'queued') {
+        queueAutomatic(store, 'deploy');
+        queue.state.head = TARGET;
+        await coordinator.reconcile(root);
+      } else {
+        endDeploy(queue, { exit: { exit_code } });
+        const { attempt_id } = store.snapshot(root).repo_operations.deploy;
+        store.deferRepoOperationRetry(root, {
+          operation_id: 'deploy',
+          attempt_id,
+          exit_code,
+          signal: null,
+          failure: {
+            code: exit_code === 124 ? 'timeout' : 'script_failed',
+            fingerprint: 'first',
+            detail: '',
+            interrupted: false
+          }
+        });
+        store.holdRepoOperation(root, {
+          operation_id: 'deploy',
+          attempt_id,
+          hold: 'deployment_unconfirmed',
+          reason
+        });
+      }
+      expect(coordinator.observe('deploy')).toMatchObject({
+        state,
+        execution_hold: 'deployment_unconfirmed',
+        hold_reason: reason
+      });
+    }
+
+    test.each(HELD_BEFORE_RUN)(
+      'completes a held %s (%s, %s) the service already runs',
+      async (_name, state, reason) => {
+        const queue = effectQueue();
+        await holdBeforeRun(queue, state, reason);
+
+        await queue.coordinator.reconcile(root);
+
+        expect(queue.coordinator.observe('deploy')).toMatchObject({
+          state: 'succeeded',
+          effect_evidence: { effect_confirmed: true, effect_commit: TARGET }
+        });
+        expect(queue.starts).toHaveLength(0);
+      }
+    );
+
+    test.each(HELD_BEFORE_RUN)(
+      'completes a held %s (%s, %s) when a person rechecks it',
+      async (_name, state, reason) => {
+        const queue = effectQueue();
+        await holdBeforeRun(queue, state, reason);
+
+        const result = await recheck(queue);
+
+        expect(result).toEqual({ ok: true, applied: true });
+        expect(queue.coordinator.observe('deploy')?.state).toBe('succeeded');
+        expect(queue.starts).toHaveLength(0);
+      }
+    );
+
+    test.each(HELD_BEFORE_RUN)(
+      'keeps a held %s (%s, %s) when the service runs another commit',
+      async (_name, state, reason) => {
+        const queue = effectQueue(
+          { commit: HEAD },
+          { ancestry: { [`${TARGET}->${HEAD}`]: false } }
+        );
+        await holdBeforeRun(queue, state, reason);
+
+        await queue.coordinator.reconcile(root);
+
+        expect(queue.queries).toHaveLength(1);
+        expect(queue.coordinator.observe('deploy')).toMatchObject({
+          state,
+          execution_hold: 'deployment_unconfirmed',
+          hold_reason: reason
+        });
+        expect(queue.starts).toHaveLength(0);
+      }
+    );
+
+    test('asks nothing about a held retry whose first run reported its own failure', async () => {
+      const queue = effectQueue();
+      await holdBeforeRun(queue, 'retry_pending', 'deployment_exit_missing', 1);
+
+      await queue.coordinator.reconcile(root);
+      await recheck(queue);
+
+      expect(queue.queries).toHaveLength(0);
+      expect(queue.coordinator.observe('deploy')?.state).toBe('retry_pending');
+    });
+
+    /**
+     * Reserve the retry of a time limit whose first observation could not read
+     * the service. From then on the service answers with `commit`.
+     *
+     * @param {'busy'|'failed'} cause - The deploy lock was busy or the query failed.
+     * @param {string} [commit]
+     */
+    async function reserveRetry(cause, commit = TARGET) {
+      let readable = false;
+      const answer =
+        JSON.stringify({ effect: 1, commit, source: 'runtime_health' }) + '\n';
+      const queue = effectQueue(
+        {},
+        {
+          ancestry: { [`${TARGET}->${HEAD}`]: false },
+          runDeployEffect: async () =>
+            readable
+              ? { code: 0, stdout: answer, stderr: '' }
+              : { code: 1, stdout: '', stderr: '' }
+        }
+      );
+      endDeploy(queue, { mode: 'total' });
+      queue.state.busy = cause === 'busy';
+      await queue.coordinator.reconcile(root);
+      expect(queue.coordinator.observe('deploy')?.state).toBe('retry_pending');
+      queue.state.busy = false;
+      readable = true;
+      return queue;
+    }
+
+    test.each(
+      /** @type {const} */ ([
+        ['busy', 'the next pass'],
+        ['busy', 'a restarted Worker'],
+        ['failed', 'the next pass'],
+        ['failed', 'a restarted Worker']
+      ])
+    )(
+      'completes a reserved retry (%s) on %s when the service already runs its target',
+      async (cause, observer) => {
+        const queue = await reserveRetry(cause);
+        const { coordinator } =
+          observer === 'the next pass' ? queue : queue.restart();
+
+        await coordinator.reconcile(root);
+
+        expect(coordinator.observe('deploy')).toMatchObject({
+          state: 'succeeded',
+          effect_evidence: { effect_confirmed: true, effect_commit: TARGET }
+        });
+        expect(queue.starts).toHaveLength(0);
+      }
+    );
+
+    test('runs a reserved retry once across restarts when the service runs another commit', async () => {
+      const queue = await reserveRetry('failed', HEAD);
+      await queue.coordinator.reconcile(root);
+      queue.finish('deploy', 124);
+
+      const restored = queue.restart().coordinator;
+      await restored.reconcile(root);
+      await restored.reconcile(root);
+
+      expect(restored.observe('deploy')).toMatchObject({
+        state: 'failed',
+        retry: { outcome: 'consumed' }
+      });
+      expect(queue.starts).toHaveLength(1);
+    });
+
+    test('runs the retry of a script failure without asking', async () => {
+      const queue = effectQueue();
+      endDeploy(queue, { mode: 'total', exit: { exit_code: 1 } });
+      await queue.coordinator.reconcile(root);
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.starts).toHaveLength(1);
+      expect(queue.queries).toHaveLength(0);
+    });
+
+    /**
+     * A fixed-limit deployment whose script ended early and left part of its
+     * process group running.
+     *
+     * @param {Record<string, any>|null} exit
+     */
+    function leaveScriptGroup(exit) {
+      const queue = effectQueue();
+      queue.state.leftover_pid = 502;
+      endDeploy(queue, {
+        mode: 'total',
+        exit: exit && { ...exit, cleanup_unconfirmed: true }
+      });
+      return queue;
+    }
+
+    test.each(
+      /** @type {const} */ ([
+        ['a time limit', { exit_code: 124 }],
+        ['a killed group', { exit_code: 124, timed_out: true }],
+        ['a signal', { exit_code: null, signal: 'SIGTERM' }]
+      ])
+    )(
+      'holds a deployment ended by %s while part of its script still runs',
+      async (_name, exit) => {
+        const queue = leaveScriptGroup(exit);
+
+        await queue.coordinator.reconcile(root);
+
+        expect(queue.coordinator.observe('deploy')).toMatchObject({
+          state: 'running',
+          execution_hold: 'cleanup_unconfirmed',
+          hold_reason: 'group_exit_unconfirmed'
+        });
+        expect(queue.queries).toHaveLength(0);
+      }
+    );
+
+    test('completes a deployment without a retry once the rest of its script ends', async () => {
+      const queue = leaveScriptGroup({ exit_code: 124 });
+      await queue.coordinator.reconcile(root);
+      queue.state.leftover_pid = null;
+
+      await queue.coordinator.reconcile(root);
+
+      const settled = queue.coordinator.observe('deploy');
+      expect(settled).toMatchObject({
+        state: 'succeeded',
+        effect_evidence: { effect_confirmed: true, effect_commit: TARGET }
+      });
+      expect(settled?.retry?.first_failure ?? null).toBeNull();
+    });
+
+    test.each(/** @type {const} */ (['progress', 'total']))(
+      'asks nothing about an early end of a %s deployment whose launch named no script group',
+      async (mode) => {
+        const queue = effectQueue();
+        endDeploy(queue, { mode, hold: 'timeout:aligned' });
+        queue.launches.set('deploy', {
+          ...queue.launches.get('deploy'),
+          script_identity: null
+        });
+
+        await queue.coordinator.reconcile(root);
+
+        expect(queue.queries).toHaveLength(0);
+        expect(queue.coordinator.observe('deploy')?.hold_reason).toBe(
+          'timeout:aligned'
+        );
+      }
+    );
+
+    test('holds a running deployment that lost its supervisor while its script still runs', async () => {
+      const queue = leaveScriptGroup(null);
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.coordinator.observe('deploy')).toMatchObject({
+        state: 'running',
+        execution_hold: 'cleanup_unconfirmed',
+        hold_reason: 'supervisor_lost'
+      });
+    });
+
+    test('holds an unrecorded launch that lost its supervisor while its script still runs', async () => {
+      const queue = effectQueue();
+      const identity = { pid: 501, pgid: 501, started_at: Date.now() - 1000 };
+      queueAutomatic(queue.store, 'deploy', { timeout_mode: 'total' });
+      queue.launches.set('deploy', {
+        ...identity,
+        target_sha: TARGET,
+        log_path: path.join(root, 'deploy.log'),
+        script_identity: { ...identity, pid: 502, pgid: 502 }
+      });
+      queue.state.leftover_pid = 502;
+
+      await queue.coordinator.reconcile(root);
+
+      expect(queue.coordinator.observe('deploy')).toMatchObject({
+        state: 'queued',
+        execution_hold: 'cleanup_unconfirmed',
+        hold_reason: 'supervisor_lost'
+      });
     });
   });
 });

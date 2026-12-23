@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { acquireDeployLock } from './deploy-lock.js';
 import { createLockManager } from './locks.js';
+import { createProcessController } from './process-controller.js';
 import { createQueueStore } from './queue-store.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
 import {
@@ -580,6 +581,110 @@ console.log('before exit');`,
     await eventually(() =>
       expect(runner.readMarker(root, 'slow', 'one')?.exit_code).toBe(124)
     );
+  });
+
+  test('records the process group of a script under a fixed limit', async () => {
+    const run = await launchScript(
+      'console.log(process.pid);',
+      'group',
+      undefined,
+      { kind: 'deploy', timeout_mode: 'total' }
+    );
+
+    await eventually(() => expect(run.marker()?.exit_code).toBe(0));
+
+    const pid = Number(stripBoundaryLines(fs.readFileSync(run.log)).toString());
+    expect(run.launch()?.script_identity).toMatchObject({ pid, pgid: pid });
+  });
+
+  /**
+   * End a script while a child it started keeps running in the same group.
+   *
+   * @param {string} ending - The statement that ends the script.
+   * @param {{ kind: 'verify'|'deploy', timeout_mode: 'progress'|'total' }} options
+   */
+  async function leaveChildBehind(ending, options) {
+    const run = await launchScript(
+      `const child = require('node:child_process').spawn(process.execPath, ['-e',
+  'setTimeout(() => {}, 20000)'
+], { stdio: 'ignore' });
+console.log(process.pid);
+child.once('spawn', () => { ${ending} });`,
+      'leftover',
+      undefined,
+      { ...options, timeout_ms: SCRIPT_BUDGET_MS }
+    );
+    await eventually(() => expect(run.marker()).not.toBeNull());
+    const pgid = Number(
+      stripBoundaryLines(fs.readFileSync(run.log)).toString()
+    );
+    return { ...run, stop: () => process.kill(-pgid, 'SIGKILL') };
+  }
+
+  const SELF_SIGNAL = "process.kill(process.pid, 'SIGKILL');";
+
+  test.each(
+    /** @type {const} */ ([
+      ['progress', 'a signal', SELF_SIGNAL],
+      ['progress', 'exit 124', 'process.exit(124);'],
+      ['total', 'a signal', SELF_SIGNAL],
+      ['total', 'exit 124', 'process.exit(124);']
+    ])
+  )(
+    'reports what a %s deploy ended by %s left running',
+    async (timeout_mode, _name, ending) => {
+      const run = await leaveChildBehind(ending, {
+        kind: 'deploy',
+        timeout_mode
+      });
+      const marker = run.marker();
+      run.stop();
+
+      expect(marker?.cleanup_unconfirmed).toBe(true);
+    }
+  );
+
+  test('confirms the end of a deploy that a signal ended with nothing left', async () => {
+    const run = await launchScript(SELF_SIGNAL, 'alone', undefined, {
+      kind: 'deploy',
+      timeout_mode: 'total'
+    });
+
+    await eventually(() => expect(run.marker()?.signal).toBe('SIGKILL'));
+
+    expect(run.marker()?.cleanup_unconfirmed).toBe(false);
+  });
+
+  test('lets a later probe see when the rest of a deploy script ends', async () => {
+    const controller = createProcessController();
+    const run = await leaveChildBehind(SELF_SIGNAL, {
+      kind: 'deploy',
+      timeout_mode: 'total'
+    });
+    const identity =
+      /** @type {{ pid: number, pgid: number, started_at: number }} */ (
+        run.launch()?.script_identity
+      );
+    const before = controller.probe(identity).state;
+    run.stop();
+
+    await eventually(() =>
+      expect([before, controller.probe(identity).state]).toEqual([
+        'unknown',
+        'gone'
+      ])
+    );
+  });
+
+  test('leaves what a verify script left running to its existing handling', async () => {
+    const run = await leaveChildBehind(SELF_SIGNAL, {
+      kind: 'verify',
+      timeout_mode: 'total'
+    });
+    const marker = run.marker();
+    run.stop();
+
+    expect(marker?.cleanup_unconfirmed).toBe(false);
   });
 
   test.each([

@@ -16,7 +16,10 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { processGroupAlive } from './process-controller.js';
+import {
+  createProcessController,
+  processGroupAlive
+} from './process-controller.js';
 import {
   createLiveLogLines,
   formatBoundaryLine,
@@ -240,7 +243,7 @@ const encoded = process.argv[2];
 if (typeof encoded !== 'string') {
   process.exitCode = 64;
 } else {
-  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string, progress_kind?: 'verify'|'deploy'|null, output_is_progress?: boolean, verdict_path?: string, repo?: string, term_grace_ms?: number }} */
+  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string, progress_kind?: 'verify'|'deploy'|null, output_is_progress?: boolean, confirm_group_exit?: boolean, verdict_path?: string, repo?: string, term_grace_ms?: number }} */
   const input = JSON.parse(encoded);
   const attempt_id =
     typeof input.attempt_id === 'string' ? input.attempt_id : null;
@@ -312,6 +315,7 @@ if (typeof encoded !== 'string') {
     detached: process.platform !== 'win32',
     stdio: kind ? ['ignore', out, out, 'pipe'] : ['ignore', out, out]
   });
+  const spawned_at = Date.now();
   if (pipe) {
     closeSync(pipe.writer);
   }
@@ -328,17 +332,38 @@ if (typeof encoded !== 'string') {
   let fixed_timed_out = false;
   /** @type {ReturnType<typeof setTimeout>|undefined} */
   let timer;
+
+  /**
+   * Record which process group runs the script. The group number is always the
+   * child's own PID, so a script that ended before it could be inspected still
+   * leaves a group a later check can look for.
+   *
+   * @param {{ pid: number, pgid: number, started_at: number }|null} observed
+   */
+  function recordScriptGroup(observed) {
+    if (typeof child.pid === 'number' && input.launch_marker_path) {
+      writeMarker(input.launch_marker_path, {
+        ...launch,
+        script_identity: observed ?? {
+          pid: child.pid,
+          pgid: child.pid,
+          started_at: spawned_at
+        }
+      });
+    }
+  }
+
   /**
    * @param {number|null} exit_code
    * @param {NodeJS.Signals|null} signal
    * @param {boolean} [timed_out]
-   * @param {boolean} [cleanup_unconfirmed]
+   * @param {boolean} [abandoned] - The group outlived a forced stop.
    */
   function settle(
     exit_code,
     signal,
     timed_out = fixed_timed_out,
-    cleanup_unconfirmed = false
+    abandoned = false
   ) {
     if (settled) {
       return;
@@ -346,6 +371,16 @@ if (typeof encoded !== 'string') {
     settled = true;
     clearTimeout(timer);
     output?.beforeEnd();
+    const ended_early =
+      timed_out || signal || exit_code === null || exit_code === 124;
+    // The leader's exit does not end what it started. Such a deploy may still
+    // be changing the service, so its end stays open until the group is gone.
+    const cleanup_unconfirmed =
+      abandoned ||
+      (input.confirm_group_exit === true &&
+        !!ended_early &&
+        typeof child.pid === 'number' &&
+        processGroupAlive(child.pid) !== false);
     const result = {
       exit_code: timed_out ? 124 : exit_code,
       raw_exit_code: exit_code,
@@ -385,7 +420,7 @@ if (typeof encoded !== 'string') {
       }
     }
     if (output) {
-      output.afterEnd(cleanup_unconfirmed);
+      output.afterEnd(abandoned);
     } else {
       closeSync(fd);
     }
@@ -403,13 +438,10 @@ if (typeof encoded !== 'string') {
     });
     exited = watchdog.exited;
     requestCancel = watchdog.cancel;
-    if (input.launch_marker_path) {
-      writeMarker(input.launch_marker_path, {
-        ...launch,
-        script_identity: watchdog.script_identity
-      });
-    }
+    recordScriptGroup(watchdog.script_identity);
   } else {
+    const captured = createProcessController().capture(child.pid ?? 0);
+    recordScriptGroup(captured.ok ? captured.identity : null);
     const stop = () => {
       fixed_timed_out = true;
       try {

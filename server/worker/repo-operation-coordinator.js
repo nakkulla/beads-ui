@@ -2315,6 +2315,32 @@ export function createRepoOperationCoordinator(deps) {
     return probe.state === 'gone' || probe.state === 'recycled';
   }
 
+  /**
+   * A lost supervisor does not prove that its deploy script ended. Hold a
+   * fixed-limit deployment whose recorded script group is not known to be
+   * gone; a launch without that record keeps its existing handling.
+   *
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {ReturnType<typeof runner.readLaunchMarker>} launch
+   */
+  function holdLostDeploy(operation_id, operation, launch) {
+    if (
+      operation.kind !== 'deploy' ||
+      !launch?.script_identity ||
+      scriptGone(launch)
+    ) {
+      return false;
+    }
+    holdExecution(
+      operation_id,
+      operation,
+      'cleanup_unconfirmed',
+      'supervisor_lost'
+    );
+    return true;
+  }
+
   /** @param {string|null} target_sha */
   async function progressTargetAligned(target_sha) {
     if (target_sha) {
@@ -2762,15 +2788,21 @@ export function createRepoOperationCoordinator(deps) {
    *
    * @param {string} operation_id
    * @param {import('./queue-store.js').RepoOperation} operation
-   * @param {{ selected?: () => boolean, lock_held?: boolean, force?: boolean }} [options] - `force` is a person's recheck, which skips the spacing of automatic queries.
+   * @param {{ selected?: () => boolean, lock_held?: boolean, force?: boolean }} [options] - `force` skips the spacing of automatic queries for a person's recheck and for a retry about to run.
    */
   async function settleFromEffect(operation_id, operation, options = {}) {
     const { workspace, repo } = deps;
     const { attempt_id, target_sha } = operation;
+    const running = operation.state === 'running';
+    const held_before_run =
+      operation.execution_hold === 'deployment_unconfirmed' &&
+      (operation.state === 'queued' || operation.state === 'retry_pending');
+    const retry_reserved =
+      operation.state === 'retry_pending' && !operation.execution_hold;
     if (
       operation.kind !== 'deploy' ||
       operation.repo_id !== repo ||
-      operation.state !== 'running' ||
+      (!running && !held_before_run && !retry_reserved) ||
       !target_sha ||
       operation.superseded_by ||
       operation.covered_by ||
@@ -2787,28 +2819,42 @@ export function createRepoOperationCoordinator(deps) {
     try {
       const evidence = invocationEvidence(operation_id, operation);
       const { launch, marker, problem } = evidence;
-      if (problem || !launch?.log_path || marker?.cancelled) {
+      if (problem || marker?.cancelled) {
         return false;
       }
-      const timed_out = marker?.timed_out || marker?.exit_code === 124;
-      if (marker) {
-        // The script itself reported this failure, so the service cannot
-        // overrule it.
-        if (marker.exit_code && !timed_out && !marker.signal) {
-          return false;
-        }
-      } else {
+      // Alignment can hold a deployment before any script starts, so a waiting
+      // record needs proof that nothing runs instead of a launch.
+      if (
+        held_before_run
+          ? !deploymentEnded(operation, launch, marker)
+          : !launch?.log_path
+      ) {
+        return false;
+      }
+      // A running retry still carries the exit of the first run.
+      const exit = marker ?? (running ? null : operation);
+      const timed_out = marker?.timed_out || exit?.exit_code === 124;
+      // The script itself reported this failure, so the service cannot
+      // overrule it.
+      if (exit?.exit_code && !timed_out && !exit.signal) {
+        return false;
+      }
+      if (launch && !marker) {
         const supervisor = runner.processController.probe(
           operation.process_identity ?? launch
         ).state;
-        if (
-          (supervisor !== 'gone' && supervisor !== 'recycled') ||
-          !scriptGone(launch)
-        ) {
+        if (supervisor !== 'gone' && supervisor !== 'recycled') {
           return false;
         }
       }
-      const run_key = `${operation_id}:${launch.started_at}`;
+      // Only an exit the script reported as its own success ends its work. An
+      // exit it was forced into says nothing about the rest of its group.
+      const finished =
+        marker?.exit_code === 0 && !marker.signal && !marker.timed_out;
+      if (launch && !finished && !scriptGone(launch)) {
+        return false;
+      }
+      const run_key = `${operation_id}:${launch?.started_at ?? attempt_id}`;
       const queried_at = effect_queried_at.get(run_key);
       if (
         !options.force &&
@@ -2886,7 +2932,9 @@ export function createRepoOperationCoordinator(deps) {
         exit_code: 0,
         signal: null,
         finished_at: marker?.finished_at ?? now(),
-        log_digest: fileSha256(launch.log_path, launch.started_at),
+        log_digest: launch?.log_path
+          ? fileSha256(launch.log_path, launch.started_at)
+          : null,
         effect_evidence: {
           effect_confirmed: true,
           effect_commit: effect.commit,
@@ -3016,6 +3064,25 @@ export function createRepoOperationCoordinator(deps) {
       marker.exit_code === 124 ||
       marker.exit_code === null ||
       marker.signal;
+    // Neither the service's answer nor a retry is safe while part of the
+    // script may still be deploying.
+    if (
+      operation.kind === 'deploy' &&
+      ended_early &&
+      marker.cleanup_unconfirmed &&
+      !scriptGone(
+        runner.readLaunchMarker(workspace, operation_id, operation.attempt_id)
+      )
+    ) {
+      holdExecution(
+        operation_id,
+        operation,
+        'cleanup_unconfirmed',
+        'group_exit_unconfirmed',
+        marker
+      );
+      return;
+    }
     if (ended_early && (await settleFromEffect(operation_id, operation))) {
       return;
     }
@@ -4282,6 +4349,17 @@ export function createRepoOperationCoordinator(deps) {
     try {
       if (operationBlocked(deps.store.snapshot(workspace), operation_id)) {
         return { ok: true, queued: true, operation_id };
+      }
+      // The pass that reserved this retry may have found the lock busy or the
+      // query failing. Ask once more under this lock before running again.
+      if (
+        plan.retry === true &&
+        (await settleFromEffect(operation_id, operation, {
+          lock_held: true,
+          force: true
+        }))
+      ) {
+        return { ok: true, operation_id, terminal: true };
       }
       // A retry re-binds for real: the contract lets a target that moved while
       // the first attempt failed supersede this record (§3.2), and that verdict
@@ -7959,8 +8037,10 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (operation.state === 'retry_pending') {
         // Alignment stopped before this retry launched. Any retained marker
-        // belongs to the first failure and cannot settle the missing deploy.
+        // belongs to the first failure and cannot settle the missing deploy;
+        // only the service itself can show that the target already runs.
         if (operation.execution_hold) {
+          await settleFromEffect(operation_id, operation);
           continue;
         }
         const current_queue = deps.store.snapshot(workspace);
@@ -8115,6 +8195,19 @@ export function createRepoOperationCoordinator(deps) {
               continue;
             }
           }
+          if (
+            holdLostDeploy(
+              operation_id,
+              operation,
+              runner.readLaunchMarker(
+                workspace,
+                operation_id,
+                operation.attempt_id
+              )
+            )
+          ) {
+            continue;
+          }
           if (operation.retry?.consumed_key) {
             await settleConsumedRetry(workspace, {
               operation_id
@@ -8231,6 +8324,9 @@ export function createRepoOperationCoordinator(deps) {
               : { target_sha: launch.target_sha })
           });
         } else if (probe.state === 'gone' || probe.state === 'recycled') {
+          if (holdLostDeploy(operation_id, operation, launch)) {
+            continue;
+          }
           if (consumed_retry) {
             await settleConsumedRetry(workspace, { operation_id });
           } else {

@@ -158,6 +158,7 @@ export function createRepoOperationRunner(deps = {}) {
           // Without a progress channel, growing output is the only sign that
           // a check or deploy still works. A job keeps its total limit.
           output_is_progress: check_kind !== null && !progress_kind,
+          confirm_group_exit: input.kind === 'deploy',
           verdict_path,
           term_grace_ms: deps.term_grace_ms,
           repo: input.repo ?? input.cwd,
