@@ -91,7 +91,22 @@ async function reacquired(replies, check = {}) {
       if (!verification) {
         throw new Error('reply lost');
       }
-      return { ...turn, verification };
+      return {
+        ...turn,
+        verification: verification.usable
+          ? {
+              ticket: 2,
+              generation: 1,
+              candidate,
+              base_sha,
+              exit: 0,
+              started_ms: 1,
+              finished_ms: 1,
+              confirmed_ms: 1,
+              ...verification
+            }
+          : verification
+      };
     }
     if (request.request_id === 'one/test') {
       return finished;
@@ -145,7 +160,6 @@ async function reacquired(replies, check = {}) {
   savePrivate(root + '.binding', { stage: 'repo-ops-test' });
   savePrivate(root + '.command', {
     command_sha256: 'a'.repeat(64),
-    check: 'full',
     fence: first.token.fence
   });
   await first.recover(new LandingIssue('landing_read_failed'));
@@ -169,12 +183,30 @@ test('binds a finished check to the turn acquired again when the host calls it u
     fence: 2,
     candidate: h.candidate,
     base_sha: h.base_sha,
-    checks: { test: { check: 'full', fence: 1 } }
+    checks: { test: { command_sha256: 'a'.repeat(64), fence: 1 } }
   });
   expect(h.asked).toEqual([
     { stage: 'repo-ops-test', command_sha256: 'a'.repeat(64) }
   ]);
 });
+
+test.each([
+  ['a failure', { exit: 1 }],
+  ['another candidate', { candidate: 'b'.repeat(64) }],
+  ['another base', { base_sha: 'b'.repeat(40) }],
+  ['an unconfirmed result', { confirmed_ms: undefined }]
+])(
+  'keeps a finished check spent when the usable answer describes %s',
+  async (_, evidence) => {
+    const h = await reacquired([{ usable: true, reason: null, ...evidence }]);
+
+    const reopened = h.reopen();
+
+    await expect(reopened).rejects.toMatchObject({
+      code: 'landing_check_exhausted'
+    });
+  }
+);
 
 test.each(['missing', 'pending', 'superseded', 'unconfirmed'])(
   'keeps a finished check spent when the host answers %s',

@@ -88,21 +88,27 @@ export async function transitionPrCheck(host, action, request, previous) {
 
 /**
  * Find the finished checks that a turn acquired again can land on. The host
- * judges only the full check, so a shorter one it does not know counts by its
- * own confirmed exit. Every submitted check has to count, or none does.
+ * judges only the full check and confirms its recorded exit even when nobody
+ * read the result, so a shorter one it does not know counts by its own
+ * confirmed exit. Every submitted check has to count, or none does.
  *
  * @param {VerificationQueue} host
  * @param {any} token
  * @param {any} reference
  * @param {string[]} stages
- * @returns {Promise<Record<string,{check:string,fence:number}>|null>}
+ * @returns {Promise<Record<string,{command_sha256:string,fence:number}>|null>}
  */
 async function reusableChecks(host, token, reference, stages) {
   /** @param {string} stage */
   const root = (stage) =>
     path.join(host.directory, digest(reference.request_id + '/' + stage));
-  /** @type {Record<string,{check:string,fence:number}>} */
+  /** @type {Record<string,{command_sha256:string,fence:number}>} */
   const checks = {};
+  /** @param {any} run */
+  const passed = (run) =>
+    run.exit === 0 &&
+    run.candidate === token.candidate &&
+    run.base_sha === token.base_sha;
   try {
     if (
       !privateRecord(root('test') + '.command') ||
@@ -123,10 +129,8 @@ async function reusableChecks(host, token, reference, stages) {
       if (
         !command ||
         row.state !== 'finished' ||
-        row.exit !== 0 ||
-        !row.confirmed_ms ||
-        row.candidate !== token.candidate ||
-        row.base_sha !== token.base_sha
+        !passed(row) ||
+        (stage !== 'test' && !row.confirmed_ms)
       ) {
         return null;
       }
@@ -141,12 +145,16 @@ async function reusableChecks(host, token, reference, stages) {
         .call('adopt-result', query)
         .catch(() => host.call('adopt-result', query));
       if (
-        verification?.usable !== true &&
-        (stage === 'test' || verification?.reason !== 'missing')
+        verification?.usable === true
+          ? !passed(verification) || !verification.confirmed_ms
+          : stage === 'test' || verification?.reason !== 'missing'
       ) {
         return null;
       }
-      checks[stage] = { check: command.check, fence: command.fence };
+      checks[stage] = {
+        command_sha256: command.command_sha256,
+        fence: command.fence
+      };
     }
     return checks;
   } catch {

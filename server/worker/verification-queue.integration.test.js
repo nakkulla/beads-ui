@@ -2936,12 +2936,26 @@ test('asks the host about each finished PR check with its own command', async ()
   ]);
 }, 60000);
 
-test.each([
-  ['reuses a finished PR check under another reporter path', 'reporter', 0],
-  ['refuses a finished PR check for another command', 'maxWorkers', 125]
-])(
-  '%s',
-  async (_, option, exit) => {
+test('reuses a finished PR check that names the same reporters', async () => {
+  const reporters = [
+    '--reporter=default',
+    '--reporter=./node_modules/.repo-ops-verify/progress.mjs'
+  ];
+  const { home, take, lose } = await landing();
+  const first = await take('one');
+  first.run('test', ...reporters);
+  await lose(first.turn);
+  const second = await take('two');
+
+  const again = second.run('test', ...reporters);
+
+  expect(again).toBe(0);
+  expect(runCount(home)).toBe(1);
+}, 60000);
+
+test.each(['reporter', 'maxWorkers'])(
+  'refuses a finished PR check for a command with another --%s',
+  async (option) => {
     const { home, take, lose } = await landing();
     const first = await take('one');
     first.run('test', '--' + option + '=1');
@@ -2950,11 +2964,55 @@ test.each([
 
     const again = second.run('test', '--' + option + '=2');
 
-    expect(again).toBe(exit);
+    expect(again).toBe(125);
     expect(runCount(home)).toBe(1);
   },
   60000
 );
+
+test('reuses a finished full PR check whose result was never confirmed', async () => {
+  const { home, take, lose } = await landing();
+  frontHost(
+    home,
+    `if sys.argv[1:3] == ['queue', 'result'] and (home / 'unconfirmed').exists():
+    sys.exit(2)`
+  );
+  fs.writeFileSync(path.join(home, 'unconfirmed'), '');
+  const first = await take('one');
+  const missed = first.run('test');
+  const finished = await first.row('test');
+  fs.unlinkSync(path.join(home, 'unconfirmed'));
+  await lose(first.turn);
+
+  const second = await take('two');
+  const again = second.run('test');
+
+  expect(missed).toBe(125);
+  expect(finished).toMatchObject({ state: 'finished', exit: 0 });
+  expect(finished.confirmed_ms ?? null).toBeNull();
+  expect(again).toBe(0);
+  expect(runCount(home)).toBe(1);
+}, 60000);
+
+test('drops a finished short PR check whose result was never confirmed', async () => {
+  const { home, take, lose } = await landing();
+  frontHost(
+    home,
+    `if sys.argv[1:3] == ['queue', 'result'] and (home / 'unconfirmed').exists():
+    sys.exit(2)`
+  );
+  fs.writeFileSync(path.join(home, 'unconfirmed'), '');
+  const first = await take('one');
+  first.run('typecheck');
+  fs.unlinkSync(path.join(home, 'unconfirmed'));
+  first.run('test');
+  await lose(first.turn);
+
+  const next = take('two');
+
+  await expect(next).rejects.toMatchObject({ code: 'landing_check_exhausted' });
+  expect(runCount(home)).toBe(2);
+}, 60000);
 
 test('checks a PR again after its base moved past a finished check', async () => {
   const { home, take, moveBase, allowTwoRuns, acquire, open } = await landing();

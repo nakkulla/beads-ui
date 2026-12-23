@@ -71,20 +71,6 @@ function commandDigest(command) {
 }
 
 /**
- * Name a PR check by what it runs. Reporters decide nothing, and a base whose
- * script is older gives each run a reporter file of its own.
- *
- * @param {string} kind
- * @param {string[]} command
- */
-function checkDigest(kind, command) {
-  return digest([
-    kind,
-    joinOptions(command).filter((arg) => !arg.startsWith('--reporter='))
-  ]);
-}
-
-/**
  * Include ignored and untracked inputs, the installed dependency tree and
  * executable bytes. Never follow an unenumerated link to share a success.
  *
@@ -1153,6 +1139,7 @@ export async function managedCommand({
     throw new Error('missing or conflicting operation binding');
   }
   let request = file ? privateRecord(file) : null;
+  const leased = [process.execPath, script, 'managed-child', ...command];
   if (operation) {
     const { token, checkout } = operation;
     if (
@@ -1177,7 +1164,7 @@ export async function managedCommand({
       adopted?.fence === token.fence &&
       adopted.candidate === token.candidate &&
       adopted.base_sha === token.base_sha &&
-      adopted.checks[kind]?.check === checkDigest(kind, command)
+      adopted.checks[kind]?.command_sha256 === commandDigest(leased)
     ) {
       console.log('verification: reusing the confirmed result: ' + kind);
       return 0;
@@ -1294,13 +1281,7 @@ export async function managedCommand({
       (shared_command
         ? !!request.turn
         : supervisor ||
-          request.worker_repair.command_sha256 !==
-            commandDigest([
-              process.execPath,
-              script,
-              'managed-child',
-              ...command
-            ])))
+          request.worker_repair.command_sha256 !== commandDigest(leased)))
   ) {
     return 125;
   }
@@ -1614,12 +1595,10 @@ export async function managedCommand({
   }
   savePrivate(receipt.output + '.accepted', admission, true);
   savePrivate(name + '.request', request);
-  const leased = [process.execPath, script, 'managed-child', ...command];
   if (operation) {
     // A later turn asks the host about exactly what this one ran.
     savePrivate(root + '.command', {
       command_sha256: commandDigest(leased),
-      check: checkDigest(kind, command),
       fence: request.turn.fence
     });
   }
