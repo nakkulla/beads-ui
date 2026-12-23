@@ -9,6 +9,7 @@
 import { createHash } from 'node:crypto';
 import node_fs from 'node:fs';
 import path from 'node:path';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
 import { debug } from '../logging.js';
 import { TIMELINE_KINDS, createBeadTimeline } from './bead-timeline.js';
@@ -211,6 +212,7 @@ function createJournal(workspace_root, fs, now) {
   let torn = false;
   let loss = false;
   let high_water = 0;
+  let loads = 0;
   const maxSeq = () => events.at(-1)?.seq ?? 0;
 
   /** @param {Event} event */
@@ -227,6 +229,7 @@ function createJournal(workspace_root, fs, now) {
     }
     const raw = current ? fs.readFileSync(file, 'utf8') : '';
     const prior = maxSeq();
+    loads++;
     events.length = 0;
     by_id.clear();
     scanned.clear();
@@ -348,7 +351,7 @@ function createJournal(workspace_root, fs, now) {
       loss: loss || reset || gaps.length > 0
     };
   }
-  return { append, refresh, maxSeq, page, by_id, scanned };
+  return { append, refresh, maxSeq, page, by_id, scanned, loads: () => loads };
 }
 
 /**
@@ -398,9 +401,11 @@ function lineage(attempt) {
 function timelineFact(event, queue) {
   const { bead_id, attempt_id, kind, event_id, at } = event;
   const attempt = attempt_id ? queue?.attempts[attempt_id] : undefined;
+  // Older manual rows have no 'incident'. Their event id ends in the same id.
   let operation_id =
     kind === 'operation_failed' || kind === 'operation_recovery'
-      ? event.incident
+      ? (event.incident ??
+        /^operation_(?:failed|recovery):manual:([^:]+)$/.exec(event_id)?.[1])
       : undefined;
   if (kind === 'repair_handoff' && queue) {
     operation_id = Object.entries(queue.repo_operations).find(([, op]) => {
@@ -753,11 +758,20 @@ export function createHistoryFeed(options) {
   }
   /** @type {string[]} */
   let remaining = [];
+  // False until one full pass has recovered every older timeline fact.
+  let swept = false;
+  let swept_load = 0;
 
   // Keep a rotating work list. A large history cannot starve later beads or
   // force a poll to fsync every historical line in one turn.
   function reconcile() {
     journal.refresh();
+    if (swept_load !== journal.loads()) {
+      // A reread journal may lack facts the current pass already skipped.
+      swept_load = journal.loads();
+      remaining = [];
+      swept = false;
+    }
     for (const fact of pending.values()) {
       record(fact);
       if (pending.has(fact.source_event_id)) {
@@ -802,11 +816,13 @@ export function createHistoryFeed(options) {
         recovered++;
         if (recovered >= MAX_RECOVERED || pending.size) {
           remaining.unshift(bead_id);
+          swept = false;
           return;
         }
       }
       journal.scanned.set(bead_id, signature);
     }
+    swept ||= !remaining.length;
   }
 
   /** @param {{after?:number,limit?:number}} [query] */
@@ -819,7 +835,7 @@ export function createHistoryFeed(options) {
     const page = journal.page(after, limit);
     return {
       ...page,
-      recovery_pending: remaining.length > 0,
+      recovery_pending: !swept,
       loss: page.loss || unavailable || pending.size > 0
     };
   }
@@ -829,6 +845,20 @@ export function createHistoryFeed(options) {
     return journal.maxSeq();
   }
 
+  /**
+   * Finish the first full pass in the same small parts, letting other requests
+   * run between them. Every read moves the pass forward. Only a journal that
+   * someone else changed starts it over, so leave that to the next check.
+   */
+  async function recover() {
+    let page = read({ after: lastSeq() });
+    const load = swept_load;
+    while (!swept && !page.loss && swept_load === load) {
+      await yieldTurn();
+      page = read({ after: lastSeq() });
+    }
+  }
+
   return {
     timeline,
     withNotifier,
@@ -836,6 +866,7 @@ export function createHistoryFeed(options) {
     record,
     lastSeq,
     reconcile,
+    recover,
     read
   };
 }

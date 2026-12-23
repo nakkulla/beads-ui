@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { beforeEach, expect, test, vi } from 'vitest';
+import { beforeEach, expect, onTestFinished, test, vi } from 'vitest';
 import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
 import { createBdMetadata } from './bd-metadata.js';
 import { createHistoryFeed } from './history-feed.js';
@@ -13,6 +13,7 @@ import {
 } from './hub-attempt.js';
 import { createNoticeOwner } from './notice-owner.js';
 import { createQueueStore } from './queue-store.js';
+import { beadTimelinePath } from './state-paths.js';
 import * as deliveries from './worker-delivery.js';
 import * as sessions from './worker-session.js';
 
@@ -1466,6 +1467,303 @@ test('hold-reentry refuses registration if visibility cannot be rechecked', asyn
 
   await expect(result).rejects.toThrow('unavailable');
   expect(fs.readdirSync(relay_dir)).toEqual([]);
+});
+
+/** The rollout reads the clock and waits on its own. */
+function rolloutClock() {
+  vi.useFakeTimers({
+    now: 1_000,
+    toFake: ['Date', 'setTimeout', 'clearTimeout']
+  });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+}
+
+/** @param {string[]} names */
+function registeredRoots(names) {
+  const relay_dir = fs.realpathSync(
+    fs.mkdtempSync(path.join(String(process.env.XDG_STATE_HOME), 'relay-'))
+  );
+  const registered = names.map((name) => ({
+    root_dir: fs.mkdtempSync(path.join(relay_dir, name)),
+    origin: 'https://example.invalid',
+    identity: 'id'
+  }));
+  fs.writeFileSync(
+    path.join(relay_dir, 'worker-history.json'),
+    JSON.stringify({ version: 1, profile: 'dev', workspaces: registered }),
+    { mode: 0o600 }
+  );
+  /** @type {Record<string,any>} */
+  const results = Object.fromEntries(
+    registered.map((item) => [item.root_dir, {}])
+  );
+  return { relay_dir, registered, results, save: () => {} };
+}
+
+test('hold-reentry observes live state after the registration deadline without registering again', async () => {
+  rolloutClock();
+  const { observeTargets, registerHistory } =
+    await import('./worker-hold-rollout.js');
+  const dir = fs.realpathSync(
+    fs.mkdtempSync(path.join(String(process.env.XDG_STATE_HOME), 'private-'))
+  );
+  const relay_dir = fs.mkdtempSync(path.join(dir, 'relay-'));
+  const approved = ['first', 'second'].map((name) => ({
+    root_dir: fs.mkdtempSync(path.join(dir, name)),
+    origin: 'https://example.invalid',
+    identity: 'id'
+  }));
+  const options = {
+    dir,
+    relay_dir,
+    approved,
+    now: Date.now,
+    active: async () => approved.map(({ root_dir }) => root_dir),
+    verify: async () => true
+  };
+  const { deadline } = await registerHistory(options);
+  const files = [
+    path.join(dir, 'registration.json'),
+    path.join(relay_dir, 'worker-history.json')
+  ];
+  const bytes = files.map((file) => fs.readFileSync(file, 'utf8'));
+  vi.setSystemTime(deadline + 3_600_000);
+  let looks = 0;
+
+  const { registered } = await registerHistory(options);
+  const observed = observeTargets({
+    relay_dir,
+    registered,
+    results: Object.fromEntries(approved.map((item) => [item.root_dir, {}])),
+    window_ms: 60_000,
+    status: async () => {
+      looks++;
+      return {};
+    },
+    check: async (item) => ({
+      reason: item === approved[0] || looks > 2 ? null : 'history'
+    }),
+    save: () => {}
+  });
+  await vi.advanceTimersByTimeAsync(60_000);
+
+  expect(await observed).toBe(2);
+  expect(files.map((file) => fs.readFileSync(file, 'utf8'))).toEqual(bytes);
+});
+
+test('hold-reentry ends its own window short while one target stays on the old route', async () => {
+  rolloutClock();
+  const { observeTargets } = await import('./worker-hold-rollout.js');
+  const fixed = registeredRoots(['first', 'second']);
+  const [first, second] = fixed.registered;
+
+  const observed = observeTargets({
+    ...fixed,
+    window_ms: 10_000,
+    status: async () => ({}),
+    check: async (item) => ({
+      reason: item === first ? null : 'awaiting_cutover'
+    })
+  });
+  await vi.advanceTimersByTimeAsync(10_000);
+
+  expect(await observed).toBe(1);
+  expect(fixed.results[second.root_dir].reason).toBe('awaiting_cutover');
+});
+
+test('hold-reentry leaves an answer slower than the window unconfirmed', async () => {
+  rolloutClock();
+  const { observeTargets } = await import('./worker-hold-rollout.js');
+  const fixed = registeredRoots(['first', 'slow']);
+  const [first, slow] = fixed.registered;
+  let ended = 0;
+
+  const observed = observeTargets({
+    ...fixed,
+    window_ms: 10_000,
+    status: async () => ({}),
+    check: async (item) => {
+      if (item !== first) {
+        await new Promise((resolve) => setTimeout(resolve, 25_000));
+      }
+      return { reason: null };
+    }
+  }).then((success) => {
+    ended = Date.now();
+    return success;
+  });
+  await vi.advanceTimersByTimeAsync(40_000);
+
+  expect(await observed).toBe(1);
+  expect(ended).toBe(11_000);
+  expect(fixed.results[slow.root_dir].reason).toBe('unconfirmed');
+});
+
+test('hold-reentry isolates each deployed commit once and keeps the first receipt', async () => {
+  const { isolatedCheck } = await import('./worker-hold-rollout.js');
+  const dir = fs.mkdtempSync(
+    path.join(String(process.env.XDG_STATE_HOME), 'private-')
+  );
+  const first = path.join(dir, 'isolation.json');
+  fs.writeFileSync(first, '{"sha":"earlier"}', { mode: 0o600 });
+  const execute = vi.fn((_command, /** @type {string[]} */ args) => {
+    const report = String(
+      args.find((arg) => arg.startsWith('--outputFile='))
+    ).slice('--outputFile='.length);
+    fs.mkdirSync(path.join(path.dirname(report), 'home-1'));
+    const names = [
+      'same inquiry',
+      'fresh Codex',
+      'asks once',
+      'interrupted enter',
+      'fences legacy delivery',
+      'same issue across two',
+      'process and consumes each handoff'
+    ];
+    fs.writeFileSync(
+      report,
+      JSON.stringify({
+        success: true,
+        testResults: [
+          {
+            assertionResults: names.map((title) => ({
+              title,
+              status: 'passed'
+            }))
+          }
+        ]
+      })
+    );
+    return { status: 0 };
+  });
+  const run = (/** @type {string} */ sha) =>
+    isolatedCheck(dir, sha, ID, /** @type {any} */ (execute));
+
+  const passed = [
+    run('a'.repeat(40)),
+    run('a'.repeat(40)),
+    run('b'.repeat(40))
+  ];
+
+  expect(passed).toEqual([true, true, true]);
+  expect(execute).toHaveBeenCalledTimes(2);
+  expect(fs.readFileSync(first, 'utf8')).toBe('{"sha":"earlier"}');
+});
+
+test('switches a large workspace on the first check with recovered facts before the boundary', async () => {
+  for (const [bead_id, kind] of [
+    ...Array.from({ length: 30 }, (_, i) => ['UI-many' + i, 'dispatched']),
+    ['manual', 'operation_failed']
+  ]) {
+    const file = beadTimelinePath(ROOT, bead_id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        event_id: `${kind}:${bead_id}:op-1`,
+        at: 1,
+        bead_id,
+        kind,
+        summary: 'old'
+      })
+    );
+  }
+  const feed = createHistoryFeed({ workspace_root: ROOT });
+  const owner = createNoticeOwner({
+    workspace_root: ROOT,
+    feed,
+    notifier: /** @type {any} */ ({})
+  });
+  const status = /** @type {any} */ ({
+    version: 1,
+    ok: true,
+    mode: 'legacy',
+    epoch: 'stable',
+    cursor: 15,
+    bridge_connected: true
+  });
+  const cutovers = /** @type {number[]} */ ([]);
+  const transition = deliveries.createDeliveryTransition({
+    root_dir: ROOT,
+    owner,
+    feed,
+    relay: async () => {
+      const at = Date.now() / 1000;
+      const row = { root_dir: ROOT, mode: 'legacy', epoch: 'stable', at };
+      return { version: 1, pid: 5, at, workspaces: [row] };
+    },
+    hub: async (op, data) => {
+      if (op === 'cutover') {
+        cutovers.push(data.history_seq);
+        Object.assign(status, data, { mode: 'discord_only' });
+      }
+      return { ...status };
+    }
+  });
+
+  const switched = await transition.reconcile();
+
+  expect(switched).toBe(true);
+  expect(cutovers).toEqual([31]);
+  expect(feed.read({ after: 31 }).events).toEqual([]);
+});
+
+test('keeps the old route when the relay is gone by the end of recovery', async () => {
+  for (let i = 0; i < 30; i++) {
+    const bead_id = 'UI-many' + i;
+    const file = beadTimelinePath(ROOT, bead_id);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        event_id: `dispatched:${bead_id}:one`,
+        at: 1,
+        bead_id,
+        kind: 'dispatched',
+        summary: 'old'
+      })
+    );
+  }
+  const feed = createHistoryFeed({ workspace_root: ROOT });
+  const owner = createNoticeOwner({
+    workspace_root: ROOT,
+    feed,
+    notifier: /** @type {any} */ ({})
+  });
+  const cutover = vi.fn();
+  let connected = true;
+  const transition = deliveries.createDeliveryTransition({
+    root_dir: ROOT,
+    owner,
+    feed,
+    relay: async () => {
+      const at = Date.now() / 1000 - (connected ? 0 : 60);
+      connected = false;
+      const row = { root_dir: ROOT, mode: 'legacy', epoch: 'stable', at };
+      return { version: 1, pid: 5, at, workspaces: [row] };
+    },
+    hub: async (op) => {
+      if (op === 'cutover') {
+        cutover();
+      }
+      return {
+        version: 1,
+        ok: true,
+        mode: 'legacy',
+        epoch: 'stable',
+        cursor: 15,
+        bridge_connected: true
+      };
+    }
+  });
+
+  const switched = await transition.reconcile();
+
+  expect(switched).toBe(false);
+  expect(cutover).not.toHaveBeenCalled();
+  expect(owner.getCutover().continuity).toBeUndefined();
 });
 
 test('rechecks the hub cursor after a rejected prepare without changing the worker history boundary', async () => {

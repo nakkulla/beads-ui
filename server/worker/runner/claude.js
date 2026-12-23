@@ -126,10 +126,9 @@ export const WORKER_SEALED_SKILLS = Object.freeze([
  * exported so the argv test compares the STRUCTURE rather than re-typing the
  * JSON, which is how the two would drift.
  *
- * @type {{ autoCompactWindow: number, autoMemoryEnabled: boolean, skillOverrides: Record<string, string> }}
+ * @type {{ autoMemoryEnabled: boolean, skillOverrides: Record<string, string> }}
  */
 export const WORKER_SETTINGS_OVERRIDE = Object.freeze({
-  autoCompactWindow: 200000,
   autoMemoryEnabled: false,
   skillOverrides: Object.freeze(
     Object.fromEntries(

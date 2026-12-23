@@ -1984,7 +1984,7 @@ describe('runner/claude worker skill seal and read guard (spec D4)', () => {
       }
     });
   });
-  test('carries skill overrides and the auto-compaction window after the permission mode', () => {
+  test('carries skill overrides after the permission mode', () => {
     const spec = claudeSpec();
 
     const built = spec.buildArgv(BEAD, WS, {});
@@ -1993,9 +1993,18 @@ describe('runner/claude worker skill seal and read guard (spec D4)', () => {
     expect(built.args[mode_idx + 1]).toBe('--settings');
     expect(JSON.parse(built.args[mode_idx + 2])).toEqual({
       ...WORKER_SETTINGS_OVERRIDE,
-      autoCompactWindow: 200000,
       autoMemoryEnabled: false
     });
+  });
+
+  test('leaves the auto-compaction window to the session default', () => {
+    const built = claudeSpec().buildArgv(BEAD, WS, {});
+
+    const settings = JSON.parse(
+      built.args[built.args.indexOf('--settings') + 1]
+    );
+
+    expect(settings).not.toHaveProperty('autoCompactWindow');
   });
 
   test('seals every prose-style skill as user-invocable-only', () => {

@@ -6,7 +6,11 @@ import { createBeadTimeline } from './bead-timeline.js';
 import { createHistoryFeed } from './history-feed.js';
 import { createNotifier } from './notify.js';
 import { createQueueStore } from './queue-store.js';
-import { historyFeedPath, workspaceSlug } from './state-paths.js';
+import {
+  beadTimelinePath,
+  historyFeedPath,
+  workspaceSlug
+} from './state-paths.js';
 
 const ROOT = '/workspace/example';
 const ORIGINAL = 'UI-1';
@@ -22,6 +26,39 @@ const START = {
   summary: 'start'
 };
 const options = { workspace_root: ROOT, now: () => 100 };
+
+/**
+ * Write a timeline without the feed, as an older server left it.
+ *
+ * @param {string} bead_id
+ * @param {string} kind
+ * @param {string[]} ids
+ */
+function oldTimeline(bead_id, kind, ids) {
+  const file = beadTimelinePath(ROOT, bead_id);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const rows = ids.map((id) => ({
+    event_id: `${kind}:${bead_id}:${id}`,
+    at: 10,
+    bead_id,
+    kind,
+    summary: 'old'
+  }));
+  fs.writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n'));
+}
+
+/** @param {number} count */
+function manyBeads(count) {
+  for (let i = 0; i < count; i++) {
+    oldTimeline('UI-many' + i, 'dispatched', ['one']);
+  }
+}
+
+/** @param {ReturnType<typeof createHistoryFeed>} feed */
+function recoveryPending(feed) {
+  const page = feed.read({ limit: 500 });
+  return 'recovery_pending' in page && page.recovery_pending;
+}
 
 beforeEach(() => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'history-feed-'));
@@ -529,6 +566,92 @@ test('recovers a missed append and a late timeline fact without moving the old c
       { seq: 3, bead_id: FIX, at: 10 }
     ]
   });
+});
+
+test('keeps recovery finished after the first full pass over a large workspace', () => {
+  manyBeads(30);
+  const feed = createHistoryFeed(options);
+
+  const pending = [1, 2, 3, 4].map(() => recoveryPending(feed));
+
+  expect(pending).toEqual([true, false, false, false]);
+});
+
+test('reports unfinished recovery when a later pass stops at its limit', () => {
+  const feed = createHistoryFeed(options);
+  const before = recoveryPending(feed);
+  oldTimeline(
+    FIX,
+    'dispatched',
+    Array.from({ length: 150 }, (_, i) => 'late' + i)
+  );
+
+  const after = [recoveryPending(feed), recoveryPending(feed)];
+
+  expect([before, ...after]).toEqual([false, true, false]);
+  expect(feed.lastSeq()).toBe(150);
+});
+
+test('starts recovery over when the journal is read again', () => {
+  manyBeads(30);
+  const feed = createHistoryFeed(options);
+  recoveryPending(feed);
+  const finished = recoveryPending(feed);
+  fs.utimesSync(historyFeedPath(ROOT), 1, 1);
+
+  const reread = [recoveryPending(feed), recoveryPending(feed)];
+
+  expect([finished, ...reread]).toEqual([false, true, false]);
+});
+
+test('finishes the whole first pass in one recovery', async () => {
+  manyBeads(60);
+  const feed = createHistoryFeed(options);
+
+  await feed.recover();
+
+  expect(recoveryPending(feed)).toBe(false);
+  expect(feed.lastSeq()).toBe(60);
+});
+
+test('leaves recovery to the next check while someone else keeps changing the journal', async () => {
+  manyBeads(60);
+  const feed = createHistoryFeed(options);
+  feed.append({ source_event_id: 'own', bead_id: ORIGINAL, kind: 'waiting' });
+  let at = 1;
+  const original = fs.statSync;
+  const changing = vi
+    .spyOn(fs, 'statSync')
+    .mockImplementation((file, stat_options) => {
+      const stat = /** @type {any} */ (original(file, stat_options));
+      return file === historyFeedPath(ROOT) && stat
+        ? { ino: stat.ino, size: stat.size, mtimeMs: at++ }
+        : stat;
+    });
+
+  await feed.recover();
+  changing.mockRestore();
+
+  expect(recoveryPending(feed)).toBe(true);
+});
+
+test('recovers an older manual operation from the id in its event', () => {
+  oldTimeline('manual', 'operation_failed', ['op-1']);
+
+  const page = createHistoryFeed(options).read();
+
+  expect(page).toMatchObject({
+    loss: false,
+    events: [{ kind: 'operation_failed', bead_id: null, operation: 'op-1' }]
+  });
+});
+
+test('reports loss for a manual operation that names no usable id', () => {
+  oldTimeline('manual', 'operation_failed', ['not an id']);
+
+  const page = createHistoryFeed(options).read();
+
+  expect(page).toMatchObject({ loss: true, events: [] });
 });
 
 test('reports a missing interval and resumes on a fresh line after a torn write', () => {
