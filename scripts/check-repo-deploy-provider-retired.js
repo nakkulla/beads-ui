@@ -183,15 +183,17 @@ for (const file of DELETED) {
   }
 }
 for (const file of ['scripts/check-repo-deploy-provider-retired.js']) {
-  const mode = input
+  // Git records only the owner's execute bit, so a checkout made under a
+  // narrow umask (0700) is still executable.
+  const executable = input
     ? String(
         execFileSync('git', ['ls-tree', input.ref, file], {
           cwd: input.repo,
           encoding: 'utf8'
         })
-      ).slice(0, 6)
-    : (fs.statSync(path.join(root, file)).mode & 0o777).toString(8);
-  if (mode !== '100755' && mode !== '755') {
+      ).startsWith('100755 ')
+    : (fs.statSync(path.join(root, file)).mode & 0o100) !== 0;
+  if (!executable) {
     failures.push(`not executable: ${file}`);
   }
 }
