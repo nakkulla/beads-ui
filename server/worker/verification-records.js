@@ -13,12 +13,15 @@ import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { privateRecord } from './verification-queue.js';
 
 const WORKSPACES = ['beads-ui', 'dotfiles', 'hermes-ops'];
 const UID = process.getuid?.();
 const execute = promisify(execFile);
 const HOST = path.join(os.homedir(), 'bin', 'verification-resources');
 export const WAIT_LIMIT_MS = 120000;
+/** The host replaces the record of a waiting or running check well within this. */
+const RECORD_FRESH_MS = 15000;
 const SAMPLE_PERIOD = 5000;
 const SAMPLES_PER_FILE = 180;
 const MAX_SAMPLES = 120960;
@@ -219,7 +222,7 @@ async function record(file, now) {
 function validRun(row, name, now) {
   return (
     row &&
-    now - row.at_ms < 15000 &&
+    now - row.at_ms < RECORD_FRESH_MS &&
     WORKSPACES.includes(row.workspace) &&
     typeof row.run_id === 'string' &&
     row.run_id.length > 0 &&
@@ -248,6 +251,65 @@ function validRun(row, name, now) {
     (row.next_check_ms === null ||
       (Number.isSafeInteger(row.next_check_ms) && row.next_check_ms >= 0))
   );
+}
+
+/**
+ * How long ago the current check of an operation stopped waiting for a host
+ * seat, or 0 while it still waits. The wait is no silence of the check, so a
+ * silence limit starts here. Null leaves that limit alone: only a fresh record
+ * of this exact run and target counts, so a dead waiter extends nothing.
+ *
+ * @param {{ workspace: string, run_id: string, target_sha: string|null, clock?: () => number }} run
+ * @returns {number|null}
+ */
+export function sinceSeatWait({
+  workspace,
+  run_id,
+  target_sha,
+  clock = Date.now
+}) {
+  /** @type {number|null} */
+  let latest = null;
+  for (const suffix of ['', '/test', '/typecheck', '/install', '/build']) {
+    const name = createHash('sha256')
+      .update(workspace + '\n' + run_id + suffix)
+      .digest('hex');
+    try {
+      const row = privateRecord(
+        path.join(
+          os.homedir(),
+          '.local',
+          'state',
+          'verification-resources',
+          'v1',
+          'runs',
+          name + '.json'
+        )
+      );
+      // The host may replace the record at any time. Only a clock read after
+      // it can judge its age.
+      const now = clock();
+      if (
+        row?.version !== 1 ||
+        row.workspace !== workspace ||
+        row.run_id !== run_id + suffix ||
+        row.target_sha !== target_sha ||
+        !(row.at_ms <= now && now - row.at_ms < RECORD_FRESH_MS) ||
+        !(row.since_ms <= now)
+      ) {
+        continue;
+      }
+      if (row.state === 'waiting') {
+        return 0;
+      }
+      if (row.state === 'running') {
+        latest = Math.min(latest ?? Infinity, now - row.since_ms);
+      }
+    } catch {
+      // An unreadable record is no evidence of a wait.
+    }
+  }
+  return latest;
 }
 
 /**

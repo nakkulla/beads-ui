@@ -721,6 +721,125 @@ if (${output === 'steady'}) {
     }
   );
 
+  /**
+   * Script source that publishes the record the host runner keeps for this run.
+   * `seat(state, fields)` replaces it the way the host does.
+   */
+  const HOST_RECORD = `const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const directory = path.join(process.env.HOME, '.local', 'state', 'verification-resources', 'v1', 'runs');
+fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+function seat(state, fields = {}) {
+  const row = {
+    version: 1,
+    at_ms: Date.now(),
+    workspace: path.basename(process.cwd()),
+    run_id: process.env.VERIFICATION_RUN_ID + '/test',
+    target_sha: process.env.REPO_OPS_TARGET_SHA,
+    state,
+    since_ms: Date.now(),
+    ...fields
+  };
+  const name = createHash('sha256')
+    .update(path.basename(process.cwd()) + '\\n' + process.env.VERIFICATION_RUN_ID + '/test')
+    .digest('hex');
+  const file = path.join(directory, name + '.json');
+  fs.writeFileSync(file + '.tmp', JSON.stringify(row), { mode: 0o600 });
+  fs.renameSync(file + '.tmp', file);
+}
+`;
+  const SEAT_LIMIT_MS = 2000;
+
+  /**
+   * @param {string} code
+   * @param {'progress'|'total'} timeout_mode
+   */
+  function launchSeatScript(code, timeout_mode) {
+    vi.stubEnv('HOME', root);
+    return launchScript(HOST_RECORD + code, 'seat', undefined, {
+      kind: 'verify',
+      timeout_mode,
+      timeout_ms: SEAT_LIMIT_MS
+    });
+  }
+
+  test.each(/** @type {const} */ (['progress', 'total']))(
+    'keeps a check in %s mode while it waits for a seat past its silence limit',
+    async (timeout_mode) => {
+      const run = await launchSeatScript(
+        `seat('waiting');
+setTimeout(() => {
+  seat('running');
+  setTimeout(() => {}, 300);
+}, 3000);`,
+        timeout_mode
+      );
+
+      await eventually(() => expect(run.marker()).not.toBeNull());
+
+      expect(run.marker()).toMatchObject({ exit_code: 0, timed_out: false });
+    }
+  );
+
+  test.each(/** @type {const} */ (['progress', 'total']))(
+    'measures the silence of a check in %s mode from its start after the wait',
+    async (timeout_mode) => {
+      const seated = path.join(root, 'seated');
+      const run = await launchSeatScript(
+        `seat('waiting');
+setTimeout(() => {
+  seat('running');
+  fs.writeFileSync(${JSON.stringify(seated)}, String(Date.now()));
+  setTimeout(() => {}, 60000);
+}, 3000);`,
+        timeout_mode
+      );
+
+      await eventually(() => expect(run.marker()).not.toBeNull());
+      const ran_ms =
+        Number(run.marker()?.finished_at) -
+        Number(fs.readFileSync(seated, 'utf8'));
+
+      expect(run.marker()).toMatchObject({ exit_code: 124, timed_out: true });
+      expect(ran_ms).toBeGreaterThanOrEqual(SEAT_LIMIT_MS - 100);
+    }
+  );
+
+  test.each([
+    ['a waiter that stopped updating', '{ at_ms: Date.now() - 15000 }'],
+    ['another run', "{ run_id: 'other/test' }"],
+    ['another target', `{ target_sha: '${'b'.repeat(40)}' }`]
+  ])('keeps the silence limit beside a record of %s', async (_name, fields) => {
+    const run = await launchSeatScript(
+      `seat('waiting', ${fields});
+setTimeout(() => {}, 60000);`,
+      'progress'
+    );
+
+    await eventually(() => expect(run.marker()).not.toBeNull());
+
+    expect(run.marker()).toMatchObject({ exit_code: 124, timed_out: true });
+  });
+
+  test('cancels a check that still waits for a seat past its silence limit', async () => {
+    const run = await launchSeatScript(
+      `seat('waiting');
+setTimeout(() => fs.writeFileSync(${JSON.stringify(path.join(root, 'late'))}, ''), 3000);
+setTimeout(() => {}, 60000);`,
+      'progress'
+    );
+    await eventually(() =>
+      expect(fs.existsSync(path.join(root, 'late'))).toBe(true)
+    );
+
+    process.kill(Number(run.launch()?.pid), 'SIGUSR2');
+
+    await eventually(() =>
+      expect(run.marker()).toMatchObject({ cancelled: true, timed_out: false })
+    );
+  });
+
   test('gives a check without a progress channel a silence limit and no end time', async () => {
     const run = await launchScript(
       'console.log(process.env.VERIFICATION_IDLE_MS, process.env.VERIFICATION_DEADLINE_MS);',

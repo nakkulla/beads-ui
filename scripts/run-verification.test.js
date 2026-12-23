@@ -152,6 +152,43 @@ test('keeps serial file execution regardless of a following explicit worker coun
   });
 });
 
+test.each([
+  ['a direct run', undefined],
+  ['a server check with a silence limit', '600000']
+])('queues %s for a seat without a time limit', (_name, idle_ms) => {
+  vi.stubEnv('VERIFICATION_IDLE_MS', idle_ms);
+
+  const result = runTest(['run', 'one.test.js']);
+
+  expect(read('lease')).not.toContain('--wait-seconds');
+  expect(result.args).toEqual(['run', 'one.test.js']);
+});
+
+test('limits the wait for a seat to the time left before an explicit deadline', () => {
+  vi.stubEnv('VERIFICATION_IDLE_MS', '600000');
+  vi.stubEnv('VERIFICATION_DEADLINE_MS', String(Date.now() + 60_000));
+
+  runTest(['run', 'one.test.js']);
+
+  const lease = read('lease');
+  const wait_seconds = Number(lease[lease.indexOf('--wait-seconds') + 1]);
+  expect(wait_seconds).toBeGreaterThan(0);
+  expect(wait_seconds).toBeLessThanOrEqual(60);
+});
+
+test('asks for no seat once an explicit deadline has passed', () => {
+  vi.stubEnv('VERIFICATION_DEADLINE_MS', String(Date.now() - 1));
+
+  const result = spawnSync(
+    process.execPath,
+    [RUNNER, 'test', 'vitest', 'run', 'one.test.js'],
+    { cwd, encoding: 'utf8' }
+  );
+
+  expect(result.status).toBe(124);
+  expect(read('lease')).toEqual([]);
+});
+
 test('runs the trusted installer in the fresh beads-ui checkout with the original options and deadline', async () => {
   const manager = createWorktreeManager({ locks: createLockManager() });
 

@@ -56,6 +56,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   delete process.env.XDG_STATE_HOME;
   removeTempDir(root);
 });
@@ -2097,6 +2098,127 @@ describe('RepoOperation coordinator', () => {
 
       expect(now_ms).toBeGreaterThanOrEqual(26_000);
       expect(now_ms).toBeLessThanOrEqual(28_000);
+    }
+  );
+
+  /**
+   * Observe a check that reports nothing while the host records its seat.
+   *
+   * @param {string} kind
+   * @param {{ timeout_ms: number, poll_ms: number }} limit
+   * @param {(at_ms: number) => { state: string, since_ms: number }} seat
+   * @returns {Promise<number>} when the observer gave up.
+   */
+  async function observeSeat(kind, limit, seat) {
+    vi.stubEnv('HOME', root);
+    const runs = path.join(root, '.local/state/verification-resources/v1/runs');
+    fs.mkdirSync(runs, { recursive: true, mode: 0o700 });
+    let now_ms = 1000;
+    /** @type {{ attempt_id: string, target_sha: string, repo: string }|null} */
+    let launched = null;
+    const sleep = vi.fn(async (ms) => {
+      now_ms += ms;
+      if (!launched) {
+        return;
+      }
+      const run_id = `${launched.attempt_id}/test`;
+      const workspace = path.basename(launched.repo);
+      const name = crypto
+        .createHash('sha256')
+        .update(`${workspace}\n${run_id}`)
+        .digest('hex');
+      fs.writeFileSync(
+        path.join(runs, `${name}.json`),
+        JSON.stringify({
+          version: 1,
+          at_ms: now_ms,
+          workspace,
+          run_id,
+          target_sha: launched.target_sha,
+          ...seat(now_ms)
+        }),
+        { mode: 0o600 }
+      );
+    });
+    const { coordinator } = coordinatorFor({
+      now: () => now_ms,
+      sleep,
+      gitRun: kind === 'verify' ? gitForVerify({ verify: true }) : undefined,
+      verifyCheckout: {
+        materialize: async () => ({ ok: true, path: root, tree_sha: TREE }),
+        cleanup: async () => {}
+      },
+      runner: {
+        start: vi.fn(async (input) => {
+          launched = input;
+          return {
+            ok: true,
+            process_identity: { pid: 1, pgid: 1, started_at: 1 },
+            log_path: path.join(root, `${kind}.log`)
+          };
+        }),
+        readMarker: () => null,
+        readLaunchMarker: () => null,
+        processController: { probe: () => ({ state: 'owned' }) }
+      }
+    });
+    if (kind === 'verify') {
+      const started = await coordinator.ensureVerify(verifyCandidate());
+
+      await coordinator.waitForTerminal(String(started.operation_id), {
+        head_sha: HEAD,
+        ...limit
+      });
+    } else {
+      const started = await coordinator.ensureDeploy({
+        target_base: 'main',
+        target_sha: TARGET,
+        subjects: [{ bead_id: 'UI-1', merged_sha: HEAD }]
+      });
+
+      await coordinator.waitForDeployTerminal(started.operation_id, {
+        target_base: 'main',
+        merged_sha: HEAD,
+        ...limit
+      });
+    }
+
+    return now_ms;
+  }
+
+  test.each(['deploy', 'verify'])(
+    'waits on a %s while it waits for a seat and counts silence from its start',
+    async (kind) => {
+      const limit = { timeout_ms: 1000, poll_ms: 1000 };
+
+      // The check gets its seat at 20 seconds and then never reports back.
+      const ended_ms = await observeSeat(kind, limit, (at_ms) =>
+        at_ms < 20_000
+          ? { state: 'waiting', since_ms: 1000 }
+          : { state: 'running', since_ms: 20_000 }
+      );
+
+      expect(ended_ms).toBeGreaterThanOrEqual(26_000);
+      expect(ended_ms).toBeLessThanOrEqual(28_000);
+    }
+  );
+
+  test.each(['deploy', 'verify'])(
+    'keeps observing a %s that waited past the limit and then ran briefly',
+    async (kind) => {
+      const limit = { timeout_ms: 2000, poll_ms: 500 };
+
+      // The supervisor saw the wait at its limit. The check has ended before
+      // the grace of the observer runs out.
+      const ended_ms = await observeSeat(kind, limit, (at_ms) =>
+        at_ms < 4000
+          ? { state: 'waiting', since_ms: 1000 }
+          : at_ms < 5000
+            ? { state: 'running', since_ms: 4000 }
+            : { state: 'finished', since_ms: 5000 }
+      );
+
+      expect(ended_ms).toBeGreaterThanOrEqual(10_000);
     }
   );
 

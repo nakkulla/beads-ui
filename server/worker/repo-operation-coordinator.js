@@ -83,6 +83,7 @@ import { progressGrant } from './verification-progress.js';
 import {
   WAIT_LIMIT_MS,
   readPressure,
+  sinceSeatWait,
   supportsPressure
 } from './verification-records.js';
 import {
@@ -7153,6 +7154,32 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Move an observer limit past a wait for a host seat. The supervisor of the
+   * run looks at the end of the silence limit, before the grace this budget
+   * adds, so look from there on. A later look can miss a wait that has ended.
+   *
+   * @param {import('./queue-store.js').RepoOperation|null|undefined} operation
+   * @param {number} deadline
+   * @param {number} budget
+   */
+  function afterSeatWait(operation, deadline, budget) {
+    if (now() < deadline - RECONCILE_GRACE_MS || !operation?.attempt_id) {
+      return deadline;
+    }
+    const waited = sinceSeatWait({
+      workspace: path.basename(operation.repo_id),
+      run_id:
+        operation.attempt_id +
+        (operation.retry?.outcome === 'consumed' ? '/retry' : ''),
+      target_sha: operation.target_sha ?? null,
+      clock: now
+    });
+    return waited === null
+      ? deadline
+      : Math.max(deadline, now() - waited + budget);
+  }
+
+  /**
    * @param {string} operation_id
    * @param {{ head_sha?: string, timeout_ms?: number, poll_ms?: number, gate_bead_id?:string }} [options]
    */
@@ -7234,6 +7261,9 @@ export function createRepoOperationCoordinator(deps) {
         deadline = now() + budget;
       }
       await sleep(poll_ms);
+      if (deadline !== null) {
+        deadline = afterSeatWait(operation, deadline, budget);
+      }
     }
     return null;
   }
@@ -7797,6 +7827,13 @@ export function createRepoOperationCoordinator(deps) {
         outputGrew(observe(currentTipOf(operation_id)))
       ) {
         deadline = now() + budget;
+      }
+      if (deadline !== null) {
+        deadline = afterSeatWait(
+          observe(currentTipOf(operation_id)),
+          deadline,
+          budget
+        );
       }
       const remaining_ms = deadline === null ? poll_ms : deadline - now();
       if (remaining_ms <= 0) {
