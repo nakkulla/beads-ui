@@ -71,6 +71,20 @@ function commandDigest(command) {
 }
 
 /**
+ * Name a PR check by what it runs. Its script gives each run a reporter file
+ * of its own, which decides nothing.
+ *
+ * @param {string} kind
+ * @param {string[]} command
+ */
+function checkDigest(kind, command) {
+  return digest([
+    kind,
+    joinOptions(command).filter((arg) => !arg.startsWith('--reporter='))
+  ]);
+}
+
+/**
  * Include ignored and untracked inputs, the installed dependency tree and
  * executable bytes. Never follow an unenumerated link to share a success.
  *
@@ -126,6 +140,7 @@ function commandInputs(command, host) {
     }
   }
   visit(root);
+  const content = state.copy().digest('hex');
   const tool = command[0].includes(path.sep)
     ? path.resolve(command[0])
     : process.env.PATH?.split(path.delimiter)
@@ -192,7 +207,7 @@ function commandInputs(command, host) {
         .map((key) => [key, process.env[key]])
     ])
   );
-  return { key: state.digest('hex'), tree, shareable };
+  return { key: state.digest('hex'), tree, content, shareable };
 }
 
 /**
@@ -527,6 +542,60 @@ function withdrawn(status) {
 }
 
 /**
+ * The launcher refused this allocation before it opened the command's output,
+ * so its exit is not a result of the command.
+ *
+ * @param {any} receipt
+ * @param {any} status
+ */
+function neverStarted({ output }, status) {
+  return (
+    status.state === 'finished' &&
+    status.exit !== 0 &&
+    !fs.existsSync(output + '.capture') &&
+    !fs.existsSync(output + '.exit')
+  );
+}
+
+/**
+ * Withdraw a finished run that is unusable only because a tool outside the
+ * checkout changed under it. The host alone returns the attempt and holds a
+ * repeated fault. Without its answer the attempt stays spent as before.
+ *
+ * @param {VerificationQueue} host
+ * @param {any} receipt
+ * @param {any} status
+ * @param {ReturnType<typeof commandInputs>} current
+ */
+async function reportVoid(host, receipt, status, current) {
+  const { request, inputs, content } = receipt;
+  if (
+    !content ||
+    current.content !== content ||
+    current.tree === inputs ||
+    status.state !== 'finished' ||
+    status.child_live !== false ||
+    status.confirmed_ms ||
+    (status.exit !== 0 && !neverStarted(receipt, status))
+  ) {
+    return;
+  }
+  try {
+    if (await host.supports('void')) {
+      await host.call('void', {
+        ...request,
+        cause: 'tool_version',
+        evidence_sha256: digest([inputs, current.tree]),
+        generation: status.generation,
+        started_ms: status.started_ms
+      });
+    }
+  } catch {
+    // The run stays unusable whether or not its attempt was returned.
+  }
+}
+
+/**
  * @param {VerificationQueue} host
  * @param {any} request
  * @param {any} status
@@ -595,13 +664,12 @@ async function confirm(host, receipt, status, replay) {
   ) {
     return 125;
   }
-  if (
-    late_exit &&
-    status.exit === 0 &&
-    receipt.check_inputs &&
-    commandInputs(receipt.command, host.path).key !== receipt.environment
-  ) {
-    return 125;
+  if (late_exit && status.exit === 0 && receipt.check_inputs) {
+    const current = commandInputs(receipt.command, host.path);
+    if (current.key !== receipt.environment) {
+      await reportVoid(host, receipt, status, current);
+      return 125;
+    }
   }
   const evidence = privateRecord(output + '.exit');
   const capture = privateBytes(output + '.capture');
@@ -659,11 +727,12 @@ async function observe(host, file, consumer) {
     // Whoever prepares a returned execution again names its next output.
     const receipt = privateRecord(file);
     if (!['ready', 'running', 'waiting'].includes(status.state)) {
-      if (
-        receipt.check_inputs &&
-        commandInputs(receipt.command, host.path).key !== receipt.environment
-      ) {
-        return 125;
+      if (receipt.check_inputs) {
+        const current = commandInputs(receipt.command, host.path);
+        if (current.key !== receipt.environment) {
+          await reportVoid(host, receipt, status, current);
+          return 125;
+        }
       }
       return confirm(host, receipt, status, true);
     }
@@ -1103,6 +1172,16 @@ export async function managedCommand({
     ) {
       throw new Error('PR verification context mismatch');
     }
+    const adopted = operation.reference?.adopted;
+    if (
+      adopted?.fence === token.fence &&
+      adopted.candidate === token.candidate &&
+      adopted.base_sha === token.base_sha &&
+      adopted.checks[kind]?.check === checkDigest(kind, command)
+    ) {
+      console.log('verification: reusing the confirmed result: ' + kind);
+      return 0;
+    }
     // Queue from the stable owner worktree. The leased adapter enters the
     // detached squash only after validating the pinned tree and live fence.
     const head = execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -1301,6 +1380,7 @@ export async function managedCommand({
     : {
         key: digest([kind, command, requested, process.version]),
         tree: null,
+        content: null,
         shareable: false
       };
   const identity = digest([
@@ -1346,7 +1426,12 @@ export async function managedCommand({
     request_id: request.request_id,
     owner: request.owner
   };
-  let name = root;
+  /** @param {number} generation */
+  const receiptName = (generation) =>
+    root +
+    (generation === 1 ? '' : '-' + generation) +
+    (request.turn ? '-fence-' + request.turn.fence : '');
+  let name = receiptName(1);
   if (saved || (progress && !supervisor)) {
     // The workflow helper has already admitted the consumer, including any
     // pre-start retarget. Inspect its current round before selecting a file.
@@ -1426,12 +1511,19 @@ export async function managedCommand({
         ? await transitionPrCheck(host, 'retarget', request, prior)
         : await host.call('retarget', request);
     }
+    name = receiptName(prior.generation);
     if (
       prior.state === 'paused' &&
       (['owner_gone', 'approval'].includes(prior.reason) ||
         (progress && prior.reason === 'candidate_unconfirmed')) &&
       !prior.child_live
     ) {
+      const bound = privateRecord(name + '.json');
+      if (bound && bound.identity !== identity) {
+        // Other inputs cannot take over this receipt. Resuming first would
+        // leave its ticket waiting for a command that nobody starts.
+        return 125;
+      }
       prior = operation
         ? await transitionPrCheck(host, 'resume', request, prior)
         : supervisor
@@ -1442,12 +1534,6 @@ export async function managedCommand({
               .catch(() => host.call('status', original))
           : await host.call('resume', request);
     }
-    if (prior.generation !== 1) {
-      name = root + '-' + prior.generation;
-    }
-  }
-  if (request.turn) {
-    name += '-fence-' + request.turn.fence;
   }
   const record = {
     request,
@@ -1455,6 +1541,7 @@ export async function managedCommand({
     ...(worker_control ? { worker_control } : {}),
     command,
     inputs: inputs.tree,
+    content: inputs.content,
     environment: inputs.key,
     check_inputs: suite,
     output: name + '-' + randomUUID(),
@@ -1527,6 +1614,15 @@ export async function managedCommand({
   }
   savePrivate(receipt.output + '.accepted', admission, true);
   savePrivate(name + '.request', request);
+  const leased = [process.execPath, script, 'managed-child', ...command];
+  if (operation) {
+    // A later turn asks the host about exactly what this one ran.
+    savePrivate(root + '.command', {
+      command_sha256: commandDigest(leased),
+      check: checkDigest(kind, command),
+      fence: request.turn.fence
+    });
+  }
   const args = [
     'run',
     '--workspace',
@@ -1546,10 +1642,7 @@ export async function managedCommand({
     '--queue-file',
     name + '.request',
     '--',
-    process.execPath,
-    script,
-    'managed-child',
-    ...command
+    ...leased
   ];
   const handoff = suite
     ? offerVerification(host, request, status, name + '.json')
@@ -1584,12 +1677,12 @@ export async function managedCommand({
   let exit = 125;
   try {
     const ended = await host.call('status', request);
-    if (
-      suite &&
-      ended.exit === 0 &&
-      commandInputs(command, host.path).key !== inputs.key
-    ) {
-      return 125;
+    if (suite && (ended.exit === 0 || neverStarted(receipt, ended))) {
+      const current = commandInputs(command, host.path);
+      if (current.key !== inputs.key) {
+        await reportVoid(host, receipt, ended, current);
+        return 125;
+      }
     }
     exit = await confirm(host, receipt, ended, false);
     return exit;

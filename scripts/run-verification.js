@@ -128,7 +128,9 @@ async function launch() {
           'priority-v1',
           'worker-progress-v1',
           'session-progress-v1',
-          'warning-items-v1'
+          'warning-items-v1',
+          'attempt-refund-v1',
+          'turn-result-v1'
         ]
       })
     );

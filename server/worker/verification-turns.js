@@ -87,6 +87,75 @@ export async function transitionPrCheck(host, action, request, previous) {
 }
 
 /**
+ * Find the finished checks that a turn acquired again can land on. The host
+ * judges only the full check, so a shorter one it does not know counts by its
+ * own confirmed exit. Every submitted check has to count, or none does.
+ *
+ * @param {VerificationQueue} host
+ * @param {any} token
+ * @param {any} reference
+ * @param {string[]} stages
+ * @returns {Promise<Record<string,{check:string,fence:number}>|null>}
+ */
+async function reusableChecks(host, token, reference, stages) {
+  /** @param {string} stage */
+  const root = (stage) =>
+    path.join(host.directory, digest(reference.request_id + '/' + stage));
+  /** @type {Record<string,{check:string,fence:number}>} */
+  const checks = {};
+  try {
+    if (
+      !privateRecord(root('test') + '.command') ||
+      !(await host.supports('adopt'))
+    ) {
+      return null;
+    }
+    for (const stage of stages) {
+      if (!privateRecord(root(stage) + '.binding')) {
+        continue;
+      }
+      const command = privateRecord(root(stage) + '.command');
+      const row = await host.call('status', {
+        version: 1,
+        request_id: reference.request_id + '/' + stage,
+        owner: token.owner
+      });
+      if (
+        !command ||
+        row.state !== 'finished' ||
+        row.exit !== 0 ||
+        !row.confirmed_ms ||
+        row.candidate !== token.candidate ||
+        row.base_sha !== token.base_sha
+      ) {
+        return null;
+      }
+      const query = {
+        ...token,
+        required_check: {
+          stage: 'repo-ops-' + stage,
+          command_sha256: command.command_sha256
+        }
+      };
+      const { verification } = await host
+        .call('adopt-result', query)
+        .catch(() => host.call('adopt-result', query));
+      if (
+        verification?.usable !== true &&
+        (stage === 'test' || verification?.reason !== 'missing')
+      ) {
+        return null;
+      }
+      checks[stage] = { check: command.check, fence: command.fence };
+    }
+    return checks;
+  } catch {
+    // Without an answer the ordinary recovery decides.
+    return null;
+  }
+}
+
+/**
  * The script id changes with the squash tree. The host check belongs to
  * the first submission, even if the server died before receiving its exit.
  * Keep using that key on unknown responses, so a duplicate cannot run.
@@ -108,6 +177,14 @@ async function recoverChecks(
   const stages = dotfiles
     ? ['required', 'bd-release-guard', 'bd-release-tier']
     : ['install', 'typecheck', 'build', 'test'];
+  /** @type {Awaited<ReturnType<typeof reusableChecks>>} */
+  let reusable = null;
+  if (!completed_round) {
+    delete reference.adopted;
+    if (!dotfiles) {
+      reusable = await reusableChecks(host, token, reference, stages);
+    }
+  }
   for (const stage of stages) {
     const request_id =
       reference.request_id + (stage === 'required' ? '' : '/' + stage);
@@ -164,11 +241,14 @@ async function recoverChecks(
         throw new LandingIssue('landing_check_unconfirmed');
       }
       if (!dotfiles) {
+        // A reused check still has its receipt under the turn that ran it.
+        const fence =
+          reference.adopted?.checks[stage]?.fence ?? reference.fence;
         const key =
           digest(request_id) +
           (row.generation === 1 ? '' : '-' + row.generation) +
           '-fence-' +
-          reference.fence;
+          fence;
         const original = privateRecord(
           path.join(host.directory, key + '.json')
         )?.request;
@@ -176,7 +256,7 @@ async function recoverChecks(
           !original ||
           original.request_id !== request_id ||
           original.owner !== token.owner ||
-          original.turn?.fence !== reference.fence ||
+          original.turn?.fence !== fence ||
           original.candidate !== row.candidate
         ) {
           throw new LandingIssue('landing_check_unconfirmed');
@@ -194,6 +274,9 @@ async function recoverChecks(
           throw new LandingIssue('landing_check_exhausted');
         }
       }
+      continue;
+    }
+    if (reusable?.[stage]) {
       continue;
     }
     const linked =
@@ -252,6 +335,14 @@ async function recoverChecks(
         await transitionPrCheck(host, 'resume', request, paused);
       }
     }
+  }
+  if (reusable) {
+    reference.adopted = {
+      fence: token.fence,
+      candidate: token.candidate,
+      base_sha: token.base_sha,
+      checks: reusable
+    };
   }
 }
 

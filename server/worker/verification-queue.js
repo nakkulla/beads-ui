@@ -41,7 +41,9 @@ const FEATURES = {
     'session-progress-v1',
     'authorize-repair'
   ],
-  turn: TURN_FEATURES
+  turn: TURN_FEATURES,
+  void: ['void', 'attempt-refund-v1', 'resume'],
+  adopt: ['adopt-result', 'turn-result-v1', ...TURN_FEATURES]
 };
 
 /** @param {unknown} value */
