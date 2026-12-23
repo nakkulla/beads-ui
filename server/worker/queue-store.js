@@ -263,7 +263,7 @@
  * instead of a headless spawn. Absent means the ordinary Worker run.
  * @property {'hub'|'headless'} [transport] - Stored independently from participation policy.
  * @property {'opening'|'live'|'recovery_wait'|'closing'|'closed'|'refused'} [hub_phase]
- * @property {{phase:string,slot:boolean,reason?:string,question?:boolean,disposition?:string}} [continuity]
+ * @property {{phase:string,slot:boolean,reason?:string,refusal?:string,question?:boolean,disposition?:string}} [continuity]
  * @property {{state:string,url?:string}} [discord_delivery]
  * @property {string} [claim_actor]
  * @property {'listing_unavailable'|'owner_unconfirmed'|'pane_gone'} [hub_recovery_reason]

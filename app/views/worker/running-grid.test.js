@@ -6599,6 +6599,24 @@ describe('자리를 반납한 대기 타일 (UI-h75o)', () => {
     expect(tile.querySelector('.ui-notice')?.textContent).toBe(message);
   });
 
+  test.each([
+    ['target_changed', '보내는 순간 창이 바뀜'],
+    ['confirmation_required', 'confirmation_required']
+  ])('names why the hub refused a resume: %s', (refusal, words) => {
+    const tile = drawItem({
+      continuity: {
+        phase: 'conversation',
+        slot: false,
+        reason: 'resume_refused',
+        refusal
+      }
+    });
+
+    expect(tile.querySelector('.ui-notice')?.textContent).toContain(
+      `재개 입력이 거절됨(${words})`
+    );
+  });
+
   test('keeps every header control on a waiting tile', () => {
     const tile = drawItem();
 

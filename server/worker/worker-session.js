@@ -132,6 +132,9 @@ function projection(row) {
     slot: !!row.slot,
     ...(row.disposition ? { disposition: row.disposition } : {}),
     ...(row.reason ? { reason: row.reason } : {}),
+    ...(row.reason === 'resume_refused'
+      ? { refusal: row.resume_refusal.reason }
+      : {}),
     ...(row.question_id ? { question: true } : {})
   };
 }
@@ -156,6 +159,23 @@ function withoutPermissionDialog(current) {
         choices: []
       }
     : current;
+}
+
+const RESUME_LIMIT = 3;
+const RESUME_RETRY_MS = 30_000;
+
+/**
+ * Whether a handoff starts a new resume. This record repeats a refused one by
+ * itself, so only a person's button press may name it again.
+ *
+ * @param {any} row
+ * @param {string} handoff
+ */
+function acceptsHandoff(row, handoff) {
+  const refused = !!row.resume_refusal?.handoffs.includes(handoff);
+  return handoff.startsWith('button:')
+    ? refused || row.last_handoff !== handoff
+    : !refused && row.last_handoff !== handoff;
 }
 
 /**
@@ -289,6 +309,9 @@ export function createWorkerSession(deps) {
           : 'waiting';
       if (row.phase !== 'conversation' && !row.wait) {
         row.pending_resume = 'manual:' + row.round + ':' + row.turn;
+        if (row.resume_refusal) {
+          row.resume_refusal.count = 0;
+        }
         if (input.text) {
           row.instructions = input.text;
           row.resume_text =
@@ -355,6 +378,10 @@ export function createWorkerSession(deps) {
     ) {
       return save('observe_only');
     }
+    function endAnswerWait() {
+      delete row.hold;
+      row.disposition = row.disposition === 'takeover' ? 'takeover' : null;
+    }
     /**
      * @param {any} result
      */
@@ -389,7 +416,23 @@ export function createWorkerSession(deps) {
           row.slot = null;
           row.owner_verified = false;
           row.phase = row.paused ? 'pausing' : 'conversation';
-          row.last_handoff = row.pending_resume;
+          // The handoff itself was accepted, so the person's answer is in.
+          endAnswerWait();
+          const handoff = row.pending_resume;
+          const earlier = row.resume_refusal?.handoffs || [];
+          row.resume_refusal = {
+            // Refused since the last delivery. The last one is still owed.
+            handoffs: [
+              ...earlier.filter((/** @type {string} */ it) => it !== handoff),
+              handoff
+            ],
+            count:
+              earlier.at(-1) === handoff ? row.resume_refusal.count + 1 : 1,
+            at: Date.now(),
+            turn: row.turn,
+            reason: result.reason
+          };
+          row.last_handoff = handoff;
           row.pending_resume = null;
           row.pending_state = null;
         }
@@ -432,11 +475,11 @@ export function createWorkerSession(deps) {
           }
           break;
         case 'resume':
-          delete row.hold;
-          row.disposition = row.disposition === 'takeover' ? 'takeover' : null;
+          endAnswerWait();
           row.work_since = Date.now();
           row.resumed_turn = row.turn;
           row.last_handoff = row.pending_resume;
+          row.resume_refusal = null;
           row.pending_state = null;
           row.pending_resume = null;
           row.wait = null;
@@ -594,22 +637,58 @@ export function createWorkerSession(deps) {
       }
       return save('record_changed');
     }
+    if (!row.resume_refusal && row.refused?.operation === 'resume') {
+      // Written before `resume_refusal` existed, without the time of refusal.
+      row.resume_refusal = {
+        handoffs: [row.last_handoff],
+        count: 1,
+        at: Date.now(),
+        turn: row.refused.turn,
+        reason: row.refused.reason
+      };
+      if (row.disposition === 'awaiting_answer') {
+        endAnswerWait();
+      }
+    }
+    const refusal = row.resume_refusal;
     if (
-      input.handoff &&
+      refusal &&
+      (refusal.turn !== row.turn ||
+        question ||
+        row.paused ||
+        row.close_reason ||
+        row.disposition === 'hold')
+    ) {
+      refusal.turn = null;
+    }
+    const accepted =
+      !!input.handoff &&
       row.phase !== 'work' &&
       !row.close_reason &&
       !question &&
-      row.last_handoff !== input.handoff
+      acceptsHandoff(row, input.handoff);
+    if (accepted) {
+      row.resume_text = input.text;
+      row.instructions = input.instructions;
+      if (refusal && input.handoff?.startsWith('button:')) {
+        refusal.count = 0;
+      }
+    }
+    if (
+      accepted ||
+      (refusal?.turn &&
+        !row.pending_resume &&
+        row.phase === 'conversation' &&
+        refusal.count < RESUME_LIMIT &&
+        Date.now() - refusal.at >= RESUME_RETRY_MS)
     ) {
-      row.pending_resume = input.handoff;
+      row.pending_resume = accepted ? input.handoff : refusal.handoffs.at(-1);
       row.pending_state = {
         generation: row.generation,
         turn: row.turn,
         cursor: row.cursor,
         window_id: row.window_id
       };
-      row.resume_text = input.text;
-      row.instructions = input.instructions;
       save();
     }
     if (question && row.question_id !== question) {
@@ -701,6 +780,7 @@ export function createWorkerSession(deps) {
     async function perform(operation, fields = {}) {
       if (
         row.refused?.operation === operation &&
+        operation !== 'resume' &&
         !(operation === 'answer' && input.decision) &&
         row.refused.turn === row.turn &&
         row.refused.cursor === row.cursor &&
@@ -937,7 +1017,13 @@ export function createWorkerSession(deps) {
           '원래 시도와 승인 범위, 검증 횟수와 기한을 유지하고 남은 단계부터 이어가세요. 기존 요청의 결과를 먼저 확인하세요.'
       });
     }
-    return save(row.wait || null);
+    return save(
+      row.phase === 'conversation' &&
+        refusal?.turn &&
+        refusal.count >= RESUME_LIMIT
+        ? 'resume_refused'
+        : row.wait || null
+    );
   }
 
   /**

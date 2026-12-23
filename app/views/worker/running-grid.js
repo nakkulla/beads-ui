@@ -179,7 +179,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * session tile carries the Bead status (`in_progress` or `open`) instead.
  * @property {string} [status_label] - Recovery label shown alongside elapsed time
  * while running, or terminal status label shown instead of elapsed time.
- * @property {{phase:string,slot:boolean,reason?:string,question?:boolean,disposition?:string}} [continuity]
+ * @property {{phase:string,slot:boolean,reason?:string,refusal?:string,question?:boolean,disposition?:string}} [continuity]
  * @property {{state:string,url?:string}} [discord_delivery]
  * @property {boolean} [can_pause] - Running attempt whose session id is already
  * captured. Pausing before that would strand an unresumable attempt, so the ⏸
@@ -1747,6 +1747,23 @@ function conversationHolds(views) {
 }
 
 /**
+ * The session hub's own reason for refusing to type a resume.
+ *
+ * @param {string} [reason]
+ */
+function resumeRefusalText(reason = '') {
+  if (['target_changed', 'state_changed'].includes(reason)) {
+    return '보내는 순간 창이 바뀜';
+  }
+  if (reason === 'user_typing') {
+    return '작성 중인 입력이 있음';
+  }
+  return ['unreadable', 'unreadable_or_busy', 'timeout'].includes(reason)
+    ? '창을 읽지 못함'
+    : reason || '사유 미확인';
+}
+
+/**
  * One running-session tile. A click opens the bead detail like every other lane
  * surface (UI-k59y §3) — the live transcript is the tile's own [▤ 세션] button,
  * so the tile is not the one place on this board where the default click means
@@ -1911,6 +1928,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     awaiting_quiescence: '실행 중인 작업이 멈추기를 기다리는 중',
     awaiting_exit: '원래 창의 종료 확인 중',
     reconcile_request: '원래 조작의 처리 결과 확인 중',
+    resume_refused: `재개 입력이 거절됨(${resumeRefusalText(control?.refusal)}) · 워커로 이어가기로 다시 시도`,
     question_changed: '원래 질문과 답변이 일치하는지 확인 필요',
     question_open: '원래 창에서 질문을 닫으면 창을 정리합니다',
     leaf_limit_recovered: '한도 회복 · 원래 질문에서 답해 주세요',

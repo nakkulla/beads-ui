@@ -190,6 +190,221 @@ test.each([true, false])(
   }
 );
 
+/**
+ * A conversation whose resumes the hub answers from a script. Each entry is
+ * one reply; `lost` drops it, and an exhausted script completes.
+ *
+ * @param {('refused'|'completed'|'lost')[]} script
+ */
+function resuming(script) {
+  const base = fixture('claude', true);
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+  onTestFinished(() => now.mockRestore());
+  const requests = /** @type {string[]} */ ([]);
+  const texts = /** @type {string[]} */ ([]);
+  /** @type {any} */
+  let settled = null;
+  const worker = () =>
+    sessions.createWorkerSession({
+      root_dir: ROOT,
+      store: base.store,
+      quiescent: () => true,
+      authorize: async () => true,
+      async hub(op, body) {
+        if (op === 'status') {
+          return {
+            ok: true,
+            request_id: body.request_id,
+            operation: base.inspect().request.operation,
+            ...(settled || { outcome: 'unknown', reason: 'reconcile_request' })
+          };
+        }
+        const reply = await base.hub(op, body);
+        if (op !== 'resume') {
+          return reply;
+        }
+        requests.push(body.request_id);
+        texts.push(base.inspect().request.text);
+        const outcome = script.shift() || 'completed';
+        if (outcome === 'lost') {
+          throw new Error('lost');
+        }
+        return {
+          ...reply,
+          outcome,
+          ...(outcome === 'refused' ? { reason: 'target_changed' } : {})
+        };
+      }
+    });
+  return {
+    ...base,
+    requests,
+    texts,
+    // A new instance each time: the retry budget belongs to the record.
+    /** @param {any} input */
+    observe: (input) => worker().observe(ID, input),
+    /** @param {number} ms */
+    wait: (ms) => now.mockReturnValue(Date.now() + ms),
+    /** @param {'refused'|'completed'} outcome */
+    settle(outcome) {
+      settled = { outcome, reason: outcome === 'refused' ? 'x' : null };
+    }
+  };
+}
+
+test('sends a refused handoff again as a new request after the interval', async () => {
+  const w = resuming(['refused']);
+  await w.observe({ enter: 'parked' });
+
+  await w.observe({ handoff: 'result' });
+  expect(w.inspect()).toMatchObject({ phase: 'conversation', slot: null });
+  w.wait(29_999);
+  await w.observe({ handoff: 'result' });
+  expect(w.requests).toHaveLength(1);
+  w.wait(1);
+  await w.observe({ handoff: 'result' });
+
+  expect(w.inspect().phase).toBe('work');
+  expect(new Set(w.requests).size).toBe(2);
+  w.wait(60_000);
+  await w.observe({ enter: 'parked' });
+  await w.observe({ handoff: 'result' });
+  expect(w.requests).toHaveLength(2);
+});
+
+test('repeats a refused recovery without the caller naming it again', async () => {
+  const w = resuming(['refused']);
+  await w.observe({ wait: 'prerequisite' });
+  await w.observe({
+    handoff: 'prerequisite:t1',
+    text: 'read the prerequisite result'
+  });
+
+  w.wait(30_000);
+  await w.observe({});
+
+  expect(w.requests).toHaveLength(2);
+  expect(w.texts[1]).toBe('read the prerequisite result');
+  expect(w.inspect()).toMatchObject({ phase: 'work', wait: null });
+});
+
+test('stops after three refusals until a person hands the work back', async () => {
+  const w = resuming(['refused', 'refused', 'refused']);
+  await w.observe({ enter: 'parked' });
+
+  for (let i = 0; i < 6; i++) {
+    await w.observe({ handoff: 'result' });
+    w.wait(30_000);
+  }
+  expect(w.requests).toHaveLength(3);
+  expect(w.inspect().phase).toBe('conversation');
+  expect(w.store.snapshot(ROOT).attempts[ID].continuity).toMatchObject({
+    reason: 'resume_refused',
+    refusal: 'target_changed'
+  });
+  await w.observe({ handoff: 'button:t1:1' });
+
+  expect(w.requests).toHaveLength(4);
+  expect(w.inspect()).toMatchObject({ phase: 'work', reason: null });
+});
+
+test('counts a pressed hand-back afresh and leaves the earlier handoff to it', async () => {
+  const w = resuming(Array(9).fill('refused'));
+  await w.observe({ enter: 'parked' });
+  await w.observe({ handoff: 'result' });
+
+  await w.observe({ handoff: 'button:t1:1' });
+  expect(w.requests).toHaveLength(2);
+  await w.observe({ handoff: 'result' });
+  expect(w.requests).toHaveLength(2);
+  for (let i = 0; i < 5; i++) {
+    w.wait(30_000);
+    await w.observe({ handoff: 'result' });
+  }
+  expect(w.requests).toHaveLength(4);
+  await w.observe({ handoff: 'button:t1:1' });
+
+  expect(w.requests).toHaveLength(5);
+  expect(w.inspect()).toMatchObject({ phase: 'conversation', request: null });
+});
+
+test.each(['turn', 'question', 'pause', 'hold'])(
+  'drops the remaining retries after a new %s',
+  async (event) => {
+    const w = resuming(['refused', 'refused']);
+    await w.observe({ enter: 'parked' });
+    await w.observe({ handoff: 'recovery:7' });
+    if (event === 'turn') {
+      w.current.turn = 't2';
+    } else if (event === 'question') {
+      w.current.question_id = 'q1';
+      await w.observe({});
+      w.current.question_id = null;
+    } else if (event === 'pause') {
+      await w.observe({ pause: true });
+      await w.observe({ resume: true });
+    } else {
+      await w.observe({ disposition: 'hold' });
+      await w.observe({ disposition: undefined });
+    }
+
+    w.wait(30_000);
+    await w.observe({ handoff: 'recovery:7' });
+
+    expect(w.requests).toHaveLength(1);
+    expect(w.inspect().reason).toBeNull();
+  }
+);
+
+test('ends the answer wait of a refused handoff so a person can hand it back', async () => {
+  const w = resuming(Array(3).fill('refused'));
+  await w.observe({ enter: 'parked' });
+  writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', {
+    ...w.inspect(),
+    disposition: 'awaiting_answer'
+  });
+  await w.observe({ handoff: 'result' });
+  w.wait(30_000);
+  await w.observe({});
+  w.wait(30_000);
+  await w.observe({});
+  await w.observe({});
+  expect(w.inspect()).toMatchObject({
+    reason: 'resume_refused',
+    disposition: null
+  });
+
+  await w.observe({ handoff: 'button:t1:1' });
+
+  expect(w.inspect().phase).toBe('work');
+});
+
+test('continues a handoff that an older record marked delivered after its refusal', async () => {
+  const w = resuming(['lost', 'refused']);
+  await w.observe({ enter: 'parked' });
+  await w.observe({ handoff: 'result' });
+  await w.observe({ handoff: 'result' });
+  expect(w.requests).toHaveLength(1);
+  w.settle('refused');
+  await w.observe({ handoff: 'result' });
+  const { resume_refusal, ...older } = w.inspect();
+  expect(resume_refusal.count).toBe(1);
+  writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', older);
+
+  await w.observe({ handoff: 'result' });
+  w.wait(29_999);
+  await w.observe({ handoff: 'result' });
+  expect(w.requests).toHaveLength(1);
+  w.wait(1);
+  await w.observe({ handoff: 'result' });
+  expect(w.inspect().resume_refusal.count).toBe(2);
+  w.wait(30_000);
+  await w.observe({ handoff: 'result' });
+
+  expect(w.requests).toHaveLength(3);
+  expect(w.inspect().phase).toBe('work');
+});
+
 test.each(['claude', 'codex', 'agy'])(
   'hold-reentry keeps the %s owner and asks once after an explicit click',
   async (agent) => {

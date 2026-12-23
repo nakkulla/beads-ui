@@ -514,7 +514,7 @@ const DONE_KIND_LABELS = {
  *   deploy_pressure?: import('../../../types/worker-resources.js').ResourceWait,
  *   deployment?: import('./merge-live-progress.js').DirectDeployment,
  *   status_label?: string,
- *   continuity?: {phase:string,slot:boolean,reason?:string,question?:boolean,disposition?:string},
+ *   continuity?: {phase:string,slot:boolean,reason?:string,refusal?:string,question?:boolean,disposition?:string},
  *   discord_delivery?: {state:string,url?:string},
  *   can_pause?: boolean,
  *   can_resume?: boolean,
