@@ -682,15 +682,34 @@ function verificationPanel(device, workspaces, jump) {
     ...Object.keys(device.limits || {}),
     ...(runs || []).map((run) => run.workspace)
   ]);
-  /** @param {Observer} observer */
-  function issue(observer) {
+  /**
+   * @param {Observer} observer
+   * @param {string} [title]
+   */
+  function issue(observer, title) {
     return html`<button
       type="button"
       class="op-btn op-btn--ghost"
+      title=${ifDefined(title)}
       @click=${() => jump(observer)}
     >
       ${observer.id}
     </button>`;
+  }
+  /** @param {NonNullable<WorkerResources['verification_runs']>[number]} run */
+  function runIssue(run) {
+    if (!run.issue) {
+      return run.issue === null ? '직접 실행 · 이슈 없음' : '이슈 연결 미확인';
+    }
+    const root = workspaces.find(
+      ({ root_dir }) => root_dir?.split('/').pop() === run.workspace
+    )?.root_dir;
+    return issue(
+      { root: root || '', id: run.issue.id },
+      run.issue.source === 'folder'
+        ? '작업 폴더 이름으로 찾은 이슈'
+        : '실행 기록에 적힌 이슈'
+    );
   }
   return html`<details
     class="verification-panel"
@@ -722,15 +741,17 @@ function verificationPanel(device, workspaces, jump) {
         ?.map((run, index) => ({ run, index }))
         .sort(
           (a, b) =>
-            Number(!!observers[b.index].length) -
-            Number(!!observers[a.index].length)
+            Number(!!(observers[b.index].length || b.run.issue)) -
+            Number(!!(observers[a.index].length || a.run.issue))
         )
         .map(({ run, index }) => {
           const linked = observers[index];
           const check = linked.find((entry) => entry.check)?.check;
           return html`<div class="verification-run" data-state=${run.state}>
             <span>${run.workspace}</span>
-            ${linked.length ? linked.map(issue) : '이슈 연결 미확인'}
+            ${linked.length
+              ? linked.map((entry) => issue(entry))
+              : runIssue(run)}
             <span>${verificationProgress(run, check, run.at_ms)}</span>
             ${run.state === 'running' && run.granted != null
               ? html`<span class="resource-track" aria-hidden="true"

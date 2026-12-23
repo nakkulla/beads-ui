@@ -25,6 +25,7 @@ import { repoOperationLaunchMarkerPath } from './state-paths.js';
 import { checkBinding, checksForDisplay } from './verification-display.js';
 import {
   archivePressure,
+  createRunIssues,
   displayRun,
   readHistorySummary,
   readVerificationRecords,
@@ -576,12 +577,13 @@ function cpuSeconds(old, sample, baseline = 0) {
 }
 
 /**
- * @param {{sources:()=>Map<string,Source>,home?:string,now?:()=>number,cores?:number,bytes?:number,readProcesses?:()=>Promise<string>,readCounters?:typeof readCounters,readVmStat?:typeof readVmStat,memoryPressure?:()=>Promise<MachineResources['memory_pressure']>,publish?:()=>void,write_pressure?:boolean}} options
+ * @param {{sources:()=>Map<string,Source>,home?:string,now?:()=>number,cores?:number,bytes?:number,readProcesses?:()=>Promise<string>,readCounters?:typeof readCounters,readVmStat?:typeof readVmStat,readFolders?:(pids:number[])=>Promise<Map<number,string>>,memoryPressure?:()=>Promise<MachineResources['memory_pressure']>,publish?:()=>void,write_pressure?:boolean}} options
  */
 export function createResourceSampler(options) {
   const now = options.now || Date.now;
   const home = options.home || os.homedir();
   const instance_id = randomUUID();
+  const runIssues = createRunIssues(options.readFolders);
   cpuStart.sample(now(), null);
   const delay = monitorEventLoopDelay({ resolution: 10 });
   /** @type {PressurePoint[]} */
@@ -891,7 +893,10 @@ export function createResourceSampler(options) {
       const next = new Map();
       /** @type {typeof generations} */
       const ids = new Map();
-      const verification_runs = runs.map(displayRun);
+      const run_issues = base ? await runIssues(base, runs, table, now()) : [];
+      const verification_runs = runs.map((run, index) =>
+        displayRun(run, run_issues[index])
+      );
       for (const [key, subject] of subjects) {
         const { root, bead_id } = subject;
         const run_indexes = [...new Set(subject.run_indexes)];

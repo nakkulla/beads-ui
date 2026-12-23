@@ -10,6 +10,7 @@ import { cpuStart } from './cpu-start.js';
 import { hubAttemptDirectory } from './hub-attempt.js';
 import { createResourceSampler } from './resource-sampler.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
+import { folderIssue } from './verification-records.js';
 
 test.each([
   [270000, 14.9, false],
@@ -160,8 +161,12 @@ File-backed pages: 500.
 Pages wired down: 20.
 Pages occupied by compressor: 4.`
   );
+  /** @type {Map<number,string>} */
+  const folders = new Map();
+  const readFolders = vi.fn(async () => folders);
   const create = () =>
     createResourceSampler({
+      readFolders,
       home,
       now: () => now,
       sources: () => new Map([[root, { attempts, repo_operations }]]),
@@ -193,6 +198,8 @@ Pages occupied by compressor: 4.`
       now += ms;
     },
     tick,
+    folders,
+    readFolders,
     readProcesses,
     counters,
     readCounters,
@@ -577,6 +584,79 @@ test('projects live runs once across repositories and links only the verified at
   expect(JSON.stringify(device)).not.toMatch(
     /private-run|foreign|wrong|pgid|attempt_id/
   );
+});
+
+test.each([
+  ['beads-ui', '/r/.worktrees/UI-8w5m', 'UI-8w5m'],
+  ['beads-ui', '/r/.worktrees/UI-z23a3-spec-repair/app', 'UI-z23a3'],
+  [
+    'beads-ui',
+    '/r/.worktrees/.review/ui-ldxq-implementation-review-1',
+    'UI-ldxq'
+  ],
+  [
+    'beads-ui',
+    '/r/.worktrees/.verify/verify-UI-f17c-postmerge-eee3b74',
+    'UI-f17c'
+  ],
+  ['dotfiles', '/r/.worktrees/dotfiles-3j7gm', 'dotfiles-3j7gm'],
+  ['beads-ui', '/r/.worktrees/hermes-verification-issue-label', undefined],
+  ['beads-ui', '/r/.worktrees/.repo-ops-deploy', undefined],
+  ['beads-ui', '/r/beads-ui', undefined]
+])('names the issue of a %s folder %s', (workspace, folder, id) => {
+  expect(folderIssue(workspace, folder)?.id).toBe(id);
+});
+
+test('names direct runs for display without linking usage or slots', async () => {
+  const { dir, tick, folders, readFolders } = fixture();
+  const rows = [
+    { run_id: 'recorded', bead_id: 'UI-rec1', since_ms: START },
+    { run_id: 'worktree', pgid: 201, since_ms: START + 1 },
+    { run_id: 'main', pgid: 202, since_ms: START + 2 },
+    { run_id: 'gone', pgid: 203, since_ms: START + 3 },
+    { run_id: 'several', attempt_id: 'op', pgid: 204, since_ms: START + 4 }
+  ];
+  for (const row of rows) {
+    const key = createHash('sha256')
+      .update('beads-ui\n' + row.run_id)
+      .digest('hex');
+    fs.writeFileSync(
+      path.join(dir, 'runs', key + '.json'),
+      JSON.stringify({
+        version: 1,
+        at_ms: START + 5000,
+        workspace: 'beads-ui',
+        kind: 'test',
+        bead_id: null,
+        attempt_id: null,
+        requested: 15,
+        granted: 5,
+        state: 'running',
+        reason: null,
+        next_check_ms: null,
+        ...row
+      }),
+      { mode: 0o600 }
+    );
+  }
+  folders.set(201, '/r/.worktrees/UI-8w5m');
+  folders.set(202, '/r/beads-ui');
+  const sample = [201, 202, 204].map((pid) => ps(pid, 1, 0));
+
+  const device = await tick(sample);
+  await tick(sample);
+
+  expect(device?.verification_runs?.map((run) => run.issue)).toEqual([
+    { id: 'UI-rec1', source: 'record' },
+    { id: 'UI-8w5m', source: 'folder' },
+    null,
+    undefined,
+    undefined
+  ]);
+  expect(device?.rows['UI-8w5m']).toBeUndefined();
+  expect(device?.rows['UI-rec1']).toBeUndefined();
+  expect(JSON.stringify(device)).not.toContain('.worktrees');
+  expect(readFolders).toHaveBeenCalledTimes(1);
 });
 
 test('binds a private waiting record to a live matching launch and writes numeric pressure only', async () => {
