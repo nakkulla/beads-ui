@@ -2219,7 +2219,7 @@ test('settles a result recorded after its runner died', async () => {
  * direct session unless the caller names the Worker attempt that owns it.
  *
  * @param {string} [attempt_id]
- * @param {boolean} [shared] Approve the command as a shared execution runs it
+ * @param {boolean} [shared] - Approve the command as a shared execution runs it
  */
 async function approvedCheck(attempt_id, shared = false) {
   const { home, repo, env, git, host, quick } = await isolated(
