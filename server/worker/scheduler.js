@@ -180,6 +180,7 @@ import {
   prepareCodexAccountHome as defaultPrepareCodexAccountHome,
   prepareCodexGuardHome
 } from './codex-account-home.js';
+import { discoverCodexChildFiles } from './codex-children/reader.js';
 import { observeCodexEffort as defaultObserveCodexEffort } from './codex-effort-observer.js';
 import { resumeCodexLimit } from './codex-limit-resume.js';
 import {
@@ -4975,10 +4976,23 @@ export function createScheduler(deps) {
    * @param {string} attempt_id
    */
   function codexReviewSource(workspace, attempt_id) {
+    const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+    const sessions_root = sessionLaneSessionsRoot(attempt);
     return {
       root: deps.agyReviewOuterRoot ?? agyReviewOuterRoot(),
       attempt_id,
-      receipt_dir: usageReceiptInboxDir(workspace, attempt_id)
+      receipt_dir: usageReceiptInboxDir(workspace, attempt_id),
+      relay:
+        attempt?.session_id && sessions_root
+          ? {
+              root_thread_id: attempt.session_id,
+              sessions_root,
+              started_at: attempt.started_at,
+              ended_at: attempt.finished_at,
+              discover: discoverCodexChildFiles,
+              transcript: createSessionRefTranscript
+            }
+          : null
     };
   }
 

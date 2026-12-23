@@ -171,3 +171,71 @@ export function codexAgyReviewFixture(
     source: { root, attempt_id, receipt_dir }
   };
 }
+
+/**
+ * Codex rollout files for a root thread and its linked subagent threads.
+ *
+ * @param {string} sessions_root
+ * @param {{root: string, at: number, children: Record<string, {at?: number, parent?: string, events: any[]}>}} tree
+ */
+export function writeCodexRollouts(sessions_root, tree) {
+  const day = new Date(tree.at);
+  const dir = path.join(
+    sessions_root,
+    String(day.getFullYear()),
+    String(day.getMonth() + 1).padStart(2, '0'),
+    String(day.getDate()).padStart(2, '0')
+  );
+  fs.mkdirSync(dir, { recursive: true });
+  const threads = { [tree.root]: { events: [] }, ...tree.children };
+  for (const [thread_id, thread] of Object.entries(threads)) {
+    const {
+      at = tree.at,
+      parent = tree.root,
+      events
+    } = /** @type {{at?: number, parent?: string, events: any[]}} */ (thread);
+    const root = thread_id === tree.root;
+    const timestamp = new Date(at).toISOString();
+    const records = [
+      {
+        timestamp,
+        type: 'session_meta',
+        payload: {
+          id: thread_id,
+          ...(root
+            ? {}
+            : {
+                parent_thread_id: parent,
+                thread_source: 'subagent',
+                agent_path: '/root/relay_agy_review'
+              })
+        }
+      },
+      ...events.flatMap(({ item }, index) => [
+        {
+          timestamp,
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call',
+            name: 'exec',
+            call_id: `call-${index}`,
+            input: `const r = await tools.exec_command({cmd:${JSON.stringify(item.command)}}); text(r);`
+          }
+        },
+        {
+          timestamp,
+          type: 'response_item',
+          payload: {
+            type: 'custom_tool_call_output',
+            call_id: `call-${index}`,
+            output: item.aggregated_output
+          }
+        }
+      ])
+    ];
+    fs.writeFileSync(
+      path.join(dir, `rollout-${thread_id}.jsonl`),
+      records.map((record) => JSON.stringify(record)).join('\n') + '\n'
+    );
+  }
+}
