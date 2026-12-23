@@ -776,7 +776,9 @@ test('keeps the verdict when the warning record cannot be written', () => {
     { exit: 0, record: modules({ 'b.test.js': 'passed' }) }
   ]);
   const dir = path.join(home, 'unsafe');
-  fs.mkdirSync(dir, { mode: 0o755 });
+  fs.mkdirSync(dir);
+  // A restrictive umask would otherwise make this directory private.
+  fs.chmodSync(dir, 0o755);
   vi.stubEnv('VERIFICATION_WARNING_FILE', path.join(dir, 'items.json'));
 
   const result = finalTest();
