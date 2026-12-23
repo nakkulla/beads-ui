@@ -9958,7 +9958,9 @@ const TERMINAL_TIMELINE_KINDS = Object.freeze(
  * @returns {boolean} Whether this record is a processed terminal (§7).
  */
 function isProcessedTerminalAttempt(attempt) {
-  if (attempt.status === 'failed') {
+  // A `stopped` record waits on the board like a failure does; a person's
+  // forced `clear` is what acknowledges it (worker-force-api §3).
+  if (attempt.status === 'failed' || attempt.status === 'stopped') {
     return typeof attempt.dismissed_at === 'number';
   }
   return PROCESSED_TERMINAL_STATUSES.has(String(attempt.status));
@@ -10303,6 +10305,20 @@ export function createQueueStore(options = {}) {
         (launch) =>
           ids.includes(launch.bead_id) || ids.includes(launch.lineage_id)
       )
+    );
+  }
+  /**
+   * Whether no run of the Bead may start: a person holds it, or a closed
+   * attempt may still have a process in its work folder (worker-force-api §2).
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   * @returns {boolean}
+   */
+  function launchBlocked(workspace, bead_id) {
+    return (
+      humanWaitBlocked(workspace, bead_id) ||
+      Object.hasOwn(ensureLoaded(workspace).process_unconfirmed, bead_id)
     );
   }
   const randomUUID = options.randomUUID || (() => nodeCrypto.randomUUID());
@@ -12069,6 +12085,7 @@ export function createQueueStore(options = {}) {
         : expected_revision;
     },
     humanWaitBlocked,
+    launchBlocked,
     laneLaunches,
     followupBlocked,
 
@@ -16466,7 +16483,7 @@ export function createQueueStore(options = {}) {
           !attempt ||
           typeof attempt.attempt_id !== 'string' ||
           typeof attempt.bead_id !== 'string' ||
-          humanWaitBlocked(workspace, attempt.bead_id) ||
+          launchBlocked(workspace, attempt.bead_id) ||
           (attempt.conflict_resolution &&
             attempt.status === 'running' &&
             conflictConversationOwns(
@@ -16820,7 +16837,7 @@ export function createQueueStore(options = {}) {
           (item) => item.bead_id === queue_bead_id
         );
         if (
-          humanWaitBlocked(workspace, subject_bead_id) ||
+          launchBlocked(workspace, subject_bead_id) ||
           conflictConversationOwns(
             workspace,
             next,
@@ -19199,6 +19216,55 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Close a discard a person gave up, wherever it stands (worker-force-api
+     * §2). What it already destroyed is not brought back; the record says how
+     * far it went.
+     *
+     * @param {string} workspace
+     * @param {{ operation_id: string, resume: 'continued'|'gone'|'recycled'|null, done: string[] }} input
+     * @returns {QueueOpResult}
+     */
+    forceAbandonDiscardOperation(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const current = next.discard_operations[input.operation_id];
+        if (!current || !discardOperationActive(current)) {
+          return false;
+        }
+        const at = now();
+        next.discard_operations[input.operation_id] = {
+          ...current,
+          phase: 'abandoned',
+          abandoned_at: at,
+          abandon_resume: input.resume,
+          receipts: {
+            ...current.receipts,
+            forced_abandon: { at, phase: current.phase, done: input.done }
+          }
+        };
+        return true;
+      });
+    },
+
+    /**
+     * Say that an attempt's process could not be identified, so no run of the
+     * Bead starts until a person or a confirmed end lifts it.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, attempt_id: string, reason: string }} input
+     * @returns {QueueOpResult}
+     */
+    markProcessUnconfirmed(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        next.process_unconfirmed[input.bead_id] = {
+          attempt_id: input.attempt_id,
+          reason: input.reason,
+          at: now()
+        };
+        return true;
+      });
+    },
+
+    /**
      * Remove all server-owned lane/failure membership and release the durable
      * fence on the same final write.
      *
@@ -19256,6 +19322,293 @@ export function createQueueStore(options = {}) {
           .filter(discardOperationActive)
           .map((operation) => operation.bead_id)
       );
+    },
+
+    /**
+     * Close one attempt a person forced to an end (worker-force-api §2, §3).
+     * The scheduler has already ended or looked for its process; this writes
+     * the `stopped` record and gives back what the attempt held — the waiting
+     * seat, the serial lane, the retry ladder and every automatic
+     * continuation — in one persist. A finished attempt keeps its status.
+     *
+     * `unconfirmed` leaves the mark that keeps a new run out of the work
+     * folder; a close that proved the process gone lifts it.
+     *
+     * @param {string} workspace
+     * @param {{ attempt_id: string, unconfirmed: string|null, patch?: Partial<Attempt> }} input
+     * @returns {QueueOpResult}
+     */
+    forceCloseAttempt(workspace, input) {
+      const { attempt_id, unconfirmed } = input;
+      const prepared = terminalReceiptPatch(workspace, attempt_id, {
+        ...input.patch,
+        status: 'stopped'
+      });
+      const result = applyUnconditional(workspace, (next) => {
+        const cur = next.attempts[attempt_id];
+        if (!cur) {
+          return false;
+        }
+        const { bead_id } = cur;
+        const finished = [
+          'done',
+          'stopped',
+          'discarded',
+          'superseded'
+        ].includes(String(cur.status));
+        next.attempts[attempt_id] = makeAttempt(
+          /** @type {Partial<Attempt> & { attempt_id: string, bead_id: string }} */ ({
+            ...cur,
+            ...(finished
+              ? {}
+              : {
+                  ...prepared.patch,
+                  status: 'stopped',
+                  cause: null,
+                  finished_at: cur.finished_at ?? now(),
+                  auto_resume_refusal: null
+                }),
+            control: null,
+            ...(cur.transport === 'hub' ? { hub_phase: 'closed' } : {}),
+            attempt_id,
+            bead_id
+          })
+        );
+        if (unconfirmed !== null) {
+          next.process_unconfirmed[bead_id] = {
+            attempt_id,
+            reason: unconfirmed,
+            at: now()
+          };
+        } else if (
+          next.process_unconfirmed[bead_id]?.attempt_id === attempt_id
+        ) {
+          delete next.process_unconfirmed[bead_id];
+        }
+        delete next.provider_hold_members[attempt_id];
+        next.auto_resume_pending = next.auto_resume_pending.filter(
+          (entry) => entry.attempt_id !== attempt_id
+        );
+        for (const repair of Object.values(next.verify_repairs)) {
+          if (repair.bead_id === bead_id) {
+            repair.reservation = null;
+          }
+        }
+        if (!isImplementationAttempt(next.attempts[attempt_id])) {
+          return true;
+        }
+        next.queue = next.queue.filter((entry) => entry.bead_id !== bead_id);
+        for (const lane of next.serial_lanes) {
+          lane.entries = lane.entries.filter(
+            (entry) => entry.bead_id !== bead_id
+          );
+        }
+        settleFollowup(next, bead_id, 'cancelled');
+        clearFailureResume(next, bead_id, true);
+        delete next.admission[bead_id];
+        next.lineages = next.lineages.filter(
+          (lineage) => lineage.bead_id !== bead_id
+        );
+        if (!next.pr_wait.some((entry) => entry.bead_id === bead_id)) {
+          rebindLineageLane(next, bead_id, null);
+        }
+        return true;
+      });
+      consumeTerminalReceipts(result, prepared.files, prepared.drain);
+      return result;
+    },
+
+    /**
+     * A person took responsibility for whatever is left in the work folder.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    clearProcessUnconfirmed(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        if (!Object.hasOwn(next.process_unconfirmed, bead_id)) {
+          return false;
+        }
+        delete next.process_unconfirmed[bead_id];
+        return true;
+      });
+    },
+
+    /**
+     * Drop the holds only this workspace knows — an account it could not
+     * resolve, which no probe ever judges (worker-force-api §3) — and give
+     * every attempt that waited on one the receipt a recovery would.
+     *
+     * @param {string} workspace
+     * @param {string} runner
+     * @returns {QueueOpResult}
+     */
+    forceReleaseLocalHold(workspace, runner) {
+      return applyUnconditional(workspace, (next) => {
+        const hold = next.provider_hold[runner];
+        if (!hold) {
+          return false;
+        }
+        for (const target of hold.targets) {
+          for (const attempt_id of target.attempt_ids) {
+            if (
+              heldLimitLeaf(next, attempt_id) ||
+              (next.attempts[attempt_id]?.status === 'paused' &&
+                !next.auto_resume_pending.some(
+                  (entry) => entry.attempt_id === attempt_id
+                ))
+            ) {
+              next.auto_resume_pending.push({
+                attempt_id,
+                generation: hold.generation,
+                account: null,
+                kind: 'provider_outage'
+              });
+            }
+          }
+        }
+        delete next.provider_hold[runner];
+        for (const [bead_id, record] of Object.entries(next.admission)) {
+          if (record.reason === 'provider_gate') {
+            delete next.admission[bead_id];
+          }
+        }
+        return true;
+      });
+    },
+
+    /**
+     * Put a Bead at the front of the parallel lane, out of the serial lane
+     * that would make it wait (worker-force-api §3 `start`). One that waits
+     * nowhere only gives up the lane its lineage holds.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    forceSeatParallel(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        for (const lane of [
+          { entries: next.queue, parallel: true },
+          ...next.serial_lanes
+        ]) {
+          const index = lane.entries.findIndex(
+            (entry) => entry.bead_id === bead_id
+          );
+          if (index >= 0) {
+            const [entry] = lane.entries.splice(index, 1);
+            next.queue.unshift(entry);
+            break;
+          }
+        }
+        rebindLineageLane(next, bead_id, null);
+        return true;
+      });
+    },
+
+    /**
+     * Take one Bead off a repository operation nothing executes right now
+     * (worker-force-api §2). Every other Bead keeps its link and the operation
+     * its place. With nobody left on it a waiting operation is cancelled, and
+     * a failed one is acknowledged so it asks no one for anything.
+     *
+     * @param {string} workspace
+     * @param {{ operation_id: string, bead_id: string }} input
+     * @returns {QueueOpResult}
+     */
+    detachRepoOperation(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        const left = operation?.subjects.filter(
+          (subject) => subject.bead_id !== input.bead_id
+        );
+        if (
+          !operation ||
+          !left ||
+          operation.state === 'running' ||
+          left.length === operation.subjects.length
+        ) {
+          return false;
+        }
+        if (left.length > 0) {
+          operation.subjects = left;
+          return true;
+        }
+        if (operation.state === 'failed' && !operation.dismissed) {
+          operation.dismissed = { at: now(), by: 'force' };
+          return true;
+        }
+        if (
+          operation.state !== 'queued' &&
+          operation.state !== 'retry_pending'
+        ) {
+          return false;
+        }
+        operation.state = 'cancelled';
+        operation.cancellation_reason = 'user_request';
+        operation.finished_at = now();
+        operation.process_identity = null;
+        if (operation.retry?.outcome === 'pending') {
+          operation.retry.outcome = 'not_applicable';
+          operation.retry.blocked_reason = 'user_request';
+        }
+        delete operation.execution_hold;
+        delete operation.hold_reason;
+        delete operation.deploy_launch_requested_at;
+        delete operation.verify_wait_timeout_ms;
+        delete operation.verify_wait_attempt_id;
+        delete operation.resource_wait;
+        return true;
+      });
+    },
+
+    /**
+     * Empty every place the Worker still keeps one Bead in
+     * (worker-force-api §3 `clear`), after its attempts, conversations and
+     * repository links were ended by their owners. Its closed attempts are
+     * acknowledged so they leave `queue.json` for the Bead's own history.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    forceClearBead(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        const before = clone(next);
+        removePlacement(next, bead_id);
+        removeVerifyRepairs(next, bead_id);
+        for (const field of /** @type {const} */ ([
+          'fix_waits',
+          'completion_intents',
+          'direct_merges',
+          'conversation_refusals',
+          'resolve_placements',
+          'review_waivers',
+          'spec_authoring_launches',
+          'followup_spec_authoring_launches'
+        ])) {
+          if (next[field]) {
+            delete next[field][bead_id];
+          }
+        }
+        next.lineages = next.lineages.filter(
+          (lineage) => lineage.bead_id !== bead_id
+        );
+        for (const attempt of Object.values(next.attempts)) {
+          if (attempt.bead_id !== bead_id) {
+            continue;
+          }
+          if (attempt.status === 'stopped') {
+            attempt.dismissed_at ??= now();
+          }
+          delete next.provider_hold_members[attempt.attempt_id];
+          next.auto_resume_pending = next.auto_resume_pending.filter(
+            (entry) => entry.attempt_id !== attempt.attempt_id
+          );
+        }
+        return !isDeepStrictEqual(before, next);
+      });
     },
 
     /**

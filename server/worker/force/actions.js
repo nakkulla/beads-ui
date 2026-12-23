@@ -5,9 +5,37 @@
  *
  * @import { ForceExitWork } from './handler.js'
  */
+import { endAttempt } from './attempts.js';
+import { clearBead } from './beads.js';
 import { settleConversation } from './conversations.js';
+import {
+  abandonDiscardOperation,
+  discardAttempt,
+  finishDiscardOperation
+} from './discards.js';
+import {
+  endExternalWait,
+  releaseProviderHold,
+  removeSeat,
+  resumeAttempt,
+  resumeExternalWait,
+  skipPrerequisite,
+  startBead
+} from './waits.js';
 
 /** @type {Readonly<Record<string, ForceExitWork>>} */
 export const FORCE_ACTIONS = Object.freeze({
-  'conversation.settle': settleConversation
+  'attempt.end': endAttempt,
+  'attempt.resume': resumeAttempt,
+  'attempt.discard': discardAttempt,
+  'bead.clear': clearBead,
+  'queue_entry.remove': removeSeat,
+  'queue_entry.start': startBead,
+  'prerequisite.skip': skipPrerequisite,
+  'provider_hold.release': releaseProviderHold,
+  'discard.abandon': abandonDiscardOperation,
+  'discard.finish': finishDiscardOperation,
+  'conversation.settle': settleConversation,
+  'external_wait.resume': resumeExternalWait,
+  'external_wait.end': endExternalWait
 });

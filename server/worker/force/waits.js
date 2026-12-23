@@ -1,0 +1,380 @@
+/**
+ * Forced exits from everything that waits (worker-force-api spec §3): a seat
+ * in a lane, a prerequisite, a provider hold, an external job, and an attempt
+ * that stands on any of them.
+ *
+ * A question a person has not answered is never answered here. The wait record
+ * goes, and the person is taken back to the question (spec §3 `resume`).
+ *
+ * @import { Attempt } from '../queue-store.js'
+ * @import { ForceContext } from './handler.js'
+ * @import { ForceRun } from './run.js'
+ */
+import { isImplementationAttempt } from '../../../app/utils/active-attempts.js';
+import { endAttempts } from './attempts.js';
+import { clearDiscard } from './beads.js';
+import { clearConversations } from './conversations.js';
+import { ForceFailure } from './run.js';
+import { attemptsOf } from './targets.js';
+
+/**
+ * @param {ForceContext} ctx
+ * @param {string} method
+ */
+function schedulerOf(ctx, method) {
+  const scheduler = ctx.att?.scheduler;
+  if (typeof scheduler?.[method] !== 'function') {
+    throw new ForceFailure('worker_not_attached');
+  }
+  return scheduler;
+}
+
+/**
+ * @param {ForceContext} ctx
+ * @param {string} bead_id
+ * @returns {Attempt|null}
+ */
+function latestImplementation(ctx, bead_id) {
+  return (
+    attemptsOf(ctx.store.snapshot(ctx.workspace), bead_id)
+      .filter(isImplementationAttempt)
+      .at(-1) ?? null
+  );
+}
+
+/**
+ * What still waits for a person's word on this attempt, or null. An answer
+ * that already arrived (`awaiting_user` gone from the Bead) is no question.
+ *
+ * @param {ForceContext} ctx
+ * @param {Attempt} attempt
+ * @returns {Promise<string|null>}
+ */
+async function openQuestion(ctx, attempt) {
+  if (ctx.store.humanWaitBlocked(ctx.workspace, attempt.bead_id)) {
+    return 'human_wait';
+  }
+  if (attempt.worker_decision?.outcome?.action === 'ask') {
+    return 'worker_question';
+  }
+  if (
+    attempt.continuity?.phase === 'conversation' ||
+    attempt.continuity?.question === true
+  ) {
+    return 'conversation_question';
+  }
+  if (attempt.interactive?.awaiting_answer === true) {
+    return 'window_question';
+  }
+  const recovery = /** @type {{ reason?: string }|undefined} */ (
+    attempt.cause_detail?.recovery
+  );
+  if (attempt.status === 'waiting' && recovery) {
+    return recovery.reason === 'provider' ? null : 'recovery_question';
+  }
+  if (attempt.status !== 'parked') {
+    return null;
+  }
+  // The answer to a park is the key leaving the Bead. One that never carried
+  // the key, or cannot be read, still stands on its question.
+  if (!attempt.awaiting_user_present || !ctx.att?.bd) {
+    return 'awaiting_user';
+  }
+  try {
+    const waiting = await ctx.att.bd.readMetadata(
+      attempt.bead_id,
+      'awaiting_user'
+    );
+    return waiting === null || waiting === undefined ? null : 'awaiting_user';
+  } catch {
+    return 'awaiting_user';
+  }
+}
+
+/**
+ * Take the person back to the question an attempt stands on. The window that
+ * asked it is brought forward and takes a new answer (UI-rkhm); without one,
+ * the same-session conversation is opened. Nothing is run and nothing is
+ * answered.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {Attempt} attempt
+ * @param {string} question
+ */
+async function returnToQuestion(ctx, run, attempt, question) {
+  await run.step('returned_to_question', async () => {
+    if (question === 'human_wait') {
+      // Another session asked it and still shows it; there is no window here
+      // to open.
+      return { reason: question };
+    }
+    const { bead_id, attempt_id } = attempt;
+    const queue = ctx.store.snapshot(ctx.workspace);
+    const kind =
+      attempt.continuity?.phase === 'conversation' ? 'session_lane' : 'inquiry';
+    const record = queue.interactive_sessions[`${bead_id}:${kind}`];
+    if (record && record.settled_at === null) {
+      const focused = await schedulerOf(
+        ctx,
+        'reenterConversation'
+      ).reenterConversation(ctx.workspace, {
+        bead_id,
+        attempt_id,
+        kind,
+        revision: queue.revision,
+        launched_at: record.launched_at,
+        beforeFocus: async () => {}
+      });
+      if (focused) {
+        return { reason: question };
+      }
+    }
+    const launcher = ctx.runtime?.directionInquiry;
+    if (typeof launcher?.launchForClick !== 'function') {
+      throw new ForceFailure('question_window_unavailable');
+    }
+    const launched = await launcher.launchForClick(
+      {
+        workspace: ctx.workspace,
+        bead_id,
+        attempt_id,
+        repo: attempt.repo || ctx.workspace,
+        awaiting_user: attempt.cause_detail?.awaiting_user ?? null,
+        ...(attempt.cause_detail?.recovery
+          ? { recovery: attempt.cause_detail.recovery }
+          : {})
+      },
+      async () => {}
+    );
+    if (!launched?.launched && launched?.session !== 'already_running') {
+      throw new ForceFailure(launched?.reason || 'question_window_unavailable');
+    }
+    return { reason: question };
+  });
+}
+
+/**
+ * Continue the newest attempt of a line now, or take the person back to the
+ * question it stands on.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} attempt_id
+ * @returns {Promise<'applied'|'started'>}
+ */
+async function continueAttempt(ctx, run, attempt_id) {
+  const bead_id = /** @type {string} */ (ctx.bead_id);
+  // The attempt a person points at may already have been continued. Its newest
+  // continuation is the one there is to go on with.
+  const queue = ctx.store.snapshot(ctx.workspace);
+  let current = queue.attempts[attempt_id];
+  for (let next = current; next; ) {
+    current = next;
+    next = /** @type {Attempt} */ (
+      Object.values(queue.attempts).find(
+        (attempt) => attempt.resumed_from === current.attempt_id
+      )
+    );
+  }
+  if (!current) {
+    throw new ForceFailure('attempt_not_found');
+  }
+  const question = await openQuestion(ctx, current);
+  if (question !== null) {
+    await returnToQuestion(ctx, run, current, question);
+    return 'applied';
+  }
+  if (current.status === 'running' || current.status === 'pending') {
+    await run.step(`resume:attempt ${current.attempt_id}`, () => ({
+      result: 'skipped',
+      reason: 'already_running'
+    }));
+    return 'applied';
+  }
+  await clearDiscard(ctx, run, bead_id);
+  await clearConversations(ctx, run, bead_id);
+  await run.step(`resume:attempt ${current.attempt_id}`, async () => {
+    const resumed = await schedulerOf(ctx, 'forceResume').forceResume(
+      ctx.workspace,
+      current.attempt_id
+    );
+    if (!resumed.ok) {
+      throw new ForceFailure(resumed.reason);
+    }
+    return {
+      ...(resumed.fresh ? { reason: `started_again:${resumed.fresh}` } : {}),
+      data: { attempt_id: resumed.attempt_id }
+    };
+  });
+  return 'started';
+}
+
+/**
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ */
+export function resumeAttempt(ctx, run) {
+  return continueAttempt(ctx, run, ctx.request.target.attempt_id ?? '');
+}
+
+/**
+ * Start a Bead now. An attempt of it that still stands is continued instead of
+ * run beside: two runs of one Bead share one work folder.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @returns {Promise<'applied'|'started'>}
+ */
+export async function startBead(ctx, run) {
+  const bead_id = /** @type {string} */ (ctx.bead_id);
+  const latest = latestImplementation(ctx, bead_id);
+  if (
+    latest &&
+    [
+      'running',
+      'pending',
+      'paused',
+      'parked',
+      'waiting',
+      'retry_wait'
+    ].includes(String(latest.status))
+  ) {
+    return continueAttempt(ctx, run, latest.attempt_id);
+  }
+  await clearDiscard(ctx, run, bead_id);
+  await run.step(`start:bead ${bead_id}`, async () => {
+    const started = await schedulerOf(ctx, 'forceStart').forceStart(
+      ctx.workspace,
+      bead_id
+    );
+    if (!started.ok) {
+      throw new ForceFailure(started.reason);
+    }
+    return { data: { attempt_id: started.attempt_id } };
+  });
+  return 'started';
+}
+
+/**
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ */
+export async function removeSeat(ctx, run) {
+  const bead_id = /** @type {string} */ (ctx.bead_id);
+  await clearDiscard(ctx, run, bead_id);
+  await run.step(`remove:queue_entry ${bead_id}`, () => {
+    const removed = ctx.store.remove(ctx.workspace, {
+      bead_id,
+      expected_revision: ctx.store.snapshot(ctx.workspace).revision
+    });
+    if (!removed.ok) {
+      return { result: 'skipped', reason: removed.reason ?? 'already_removed' };
+    }
+    return undefined;
+  });
+}
+
+/**
+ * Go on although the prerequisite is not closed.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ */
+export function skipPrerequisite(ctx, run) {
+  return startBead(ctx, run);
+}
+
+/**
+ * Release a provider hold without waiting for its probe.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ */
+export async function releaseProviderHold(ctx, run) {
+  const { runner = '', target_id } = ctx.request.target;
+  await run.step(`release:provider_hold ${runner}`, async () => {
+    const local =
+      target_id === undefined &&
+      ctx.store.forceReleaseLocalHold(ctx.workspace, runner).ok;
+    const released =
+      (await ctx.att?.providerHealth?.forceRelease?.(runner, target_id))
+        ?.released ?? 0;
+    if (local) {
+      await ctx.att?.scheduler?.consumeProviderAutoResume?.(ctx.workspace);
+    }
+    return local || released > 0
+      ? undefined
+      : { result: 'skipped', reason: 'already_released' };
+  });
+}
+
+/**
+ * End an external wait and the attempt that stood on it. The remote job is
+ * left running.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ */
+export async function endExternalWait(ctx, run) {
+  const wait_id = ctx.request.target.wait_id ?? '';
+  const bead_id = /** @type {string} */ (ctx.bead_id);
+  const owner = ctx.runtime?.externalWaitStore?.get(
+    ctx.workspace,
+    wait_id
+  )?.owner;
+  await run.step(`end:external_wait ${wait_id}`, async () => {
+    const stopped = await ctx.runtime.externalWait.stop(
+      ctx.workspace,
+      wait_id,
+      bead_id
+    );
+    if (stopped?.error === 'bead_write_failed') {
+      throw new ForceFailure('bead_write_failed');
+    }
+    return stopped?.error
+      ? { result: 'skipped', reason: stopped.error }
+      : undefined;
+  });
+  if (
+    owner?.kind === 'worker' &&
+    ctx.store.snapshot(ctx.workspace).attempts[owner.attempt_id]?.status ===
+      'waiting'
+  ) {
+    await endAttempts(ctx, run, [owner.attempt_id]);
+  }
+}
+
+/**
+ * Go on without waiting for the external job.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @returns {Promise<'applied'|'started'>}
+ */
+export async function resumeExternalWait(ctx, run) {
+  const wait_id = ctx.request.target.wait_id ?? '';
+  const record = ctx.runtime?.externalWaitStore?.get(ctx.workspace, wait_id);
+  if (record?.owner?.kind === 'worker') {
+    return continueAttempt(ctx, run, record.owner.attempt_id);
+  }
+  if (record?.stage === 'completing') {
+    await run.step(`resume:external_wait ${wait_id}`, async () => {
+      const resumed = await ctx.runtime.externalWait.resume(
+        ctx.workspace,
+        wait_id,
+        'session'
+      );
+      if (!resumed?.ok) {
+        throw new ForceFailure(resumed?.error || resumed?.reason || 'error');
+      }
+      return undefined;
+    });
+    return 'started';
+  }
+  // A person's own session registered this wait and goes on by itself once
+  // the wait is gone; there is no Worker run to start.
+  await endExternalWait(ctx, run);
+  run.note('세션이 맡은 대기라 실행을 시작하지 않고 대기만 풀었습니다');
+  return 'applied';
+}
