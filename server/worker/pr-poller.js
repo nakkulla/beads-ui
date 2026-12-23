@@ -35,6 +35,7 @@ import { createPoller } from '../poller.js';
 import { onTimingSettingsChanged, timingSeconds } from '../timing-settings.js';
 import { discardOperationActive } from './discard-phase.js';
 import { failureTokenSummary } from './failure-class.js';
+import { judgeWaivedReview } from './force/review-waiver.js';
 import { foreignHandoffReason } from './foreign-handoff.js';
 import {
   bindForeignTarget,
@@ -268,7 +269,7 @@ export async function observedOriginBase(gitRun, repo, base_ref) {
  * @param {{
  *   workspace: string,
  *   repo: string,
- *   store: { snapshot: (workspace: string) => Queue, forgetDirectRejection?: (workspace:string,bead_id:string,request_id:string)=>unknown, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
+ *   store: { snapshot: (workspace: string) => Queue, expireReviewWaiver?: (workspace: string, bead_id: string, head_sha: string) => void, forgetDirectRejection?: (workspace:string,bead_id:string,request_id:string)=>unknown, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
  *   gh: { prDetail: (repo_dir: string, number: number) => Promise<import('./gh.js').GhResult<import('./gh.js').PrDetail>>, repoSlug?: (repo_dir: string) => Promise<string|null> },
  *   observations: ReturnType<typeof import('./pr-observations.js').createPrObservationStore>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
@@ -744,11 +745,12 @@ export function createPrPoller(deps) {
           pr.head_sha,
           probeAncestry
         );
-        review_receipt_state = await reviewReceiptState(
-          issue,
-          pr.head_sha,
-          probeAncestry,
-          workspace
+        review_receipt_state = judgeWaivedReview(
+          deps.store,
+          workspace,
+          bead_id,
+          { pr_number: pr.number, head_sha: pr.head_sha },
+          await reviewReceiptState(issue, pr.head_sha, probeAncestry, workspace)
         );
       } catch {
         review_receipt_state = 'undetermined';
@@ -1078,15 +1080,21 @@ export function createPrPoller(deps) {
             remote: bound.target.remote
           })
         );
-        review_receipt_state = await reviewReceiptState(
-          issue,
-          pr.head_sha,
-          createAncestryProbe({
-            gitRun: git,
-            repo: bound.target.path,
-            remote: bound.target.remote
-          }),
-          workspace
+        review_receipt_state = judgeWaivedReview(
+          deps.store,
+          workspace,
+          bead_id,
+          { pr_number: pr.number, head_sha: pr.head_sha },
+          await reviewReceiptState(
+            issue,
+            pr.head_sha,
+            createAncestryProbe({
+              gitRun: git,
+              repo: bound.target.path,
+              remote: bound.target.remote
+            }),
+            workspace
+          )
         );
       } catch {
         review_receipt_state = 'undetermined';

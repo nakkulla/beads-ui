@@ -9,6 +9,7 @@ import { discardOperationActive } from '../discard-phase.js';
 import { endAttempts } from './attempts.js';
 import { clearConversations } from './conversations.js';
 import { abandonDiscard } from './discards.js';
+import { dropPrRow, prRowOf } from './pr-rows.js';
 import { waitBehindRunning } from './repo-operations.js';
 import { attemptsOf } from './targets.js';
 
@@ -87,6 +88,10 @@ export async function clearBead(ctx, run) {
   );
   await detachOperations(ctx, run, bead_id, { ended: true });
   await run.step('clear:bead_records', () => {
+    const row = prRowOf(ctx, bead_id);
     ctx.store.forceClearBead(ctx.workspace, bead_id);
+    if (row) {
+      dropPrRow(ctx, bead_id, row);
+    }
   });
 }

@@ -5,7 +5,7 @@
  * again after a restart runs the same operation from the top, and `step`
  * answers the ones already done from the record, so only what is left runs.
  *
- * @import { ForceRequestRecord, ForceStep, ForceWaiting } from './records.js'
+ * @import { ForceFollow, ForceRequestRecord, ForceStep, ForceWaiting } from './records.js'
  */
 
 /**
@@ -51,6 +51,9 @@ export class ForceQueued extends Error {
  * @property {(line: string) => void} note - A line the response and the
  * history repeat.
  * @property {() => string[]} notes
+ * @property {(value: ForceFollow) => void} follow - What a `started` request
+ * still has to learn after it answered.
+ * @property {() => ForceFollow|null} followed
  */
 
 /**
@@ -67,6 +70,8 @@ export function createForceRun(deps) {
   );
   /** @type {string[]} */
   const notes = [...(record.notes ?? [])];
+  /** @type {ForceFollow|null} */
+  let follow = null;
 
   return {
     record,
@@ -76,6 +81,10 @@ export function createForceRun(deps) {
       }
     },
     notes: () => notes,
+    follow(value) {
+      follow = value;
+    },
+    followed: () => follow,
     async step(name, work) {
       const prior = done.get(name);
       if (prior) {

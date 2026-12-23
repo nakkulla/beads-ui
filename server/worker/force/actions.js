@@ -13,6 +13,7 @@ import {
   discardAttempt,
   finishDiscardOperation
 } from './discards.js';
+import { mergePr, releaseReviewHold, removePr, settlePr } from './pr-waits.js';
 import {
   endExternalWait,
   releaseProviderHold,
@@ -33,6 +34,10 @@ export const FORCE_ACTIONS = Object.freeze({
   'queue_entry.start': startBead,
   'prerequisite.skip': skipPrerequisite,
   'provider_hold.release': releaseProviderHold,
+  'review_hold.release': releaseReviewHold,
+  'pr_wait.merge': mergePr,
+  'pr_wait.settle': settlePr,
+  'pr_wait.remove': removePr,
   'discard.abandon': abandonDiscardOperation,
   'discard.finish': finishDiscardOperation,
   'conversation.settle': settleConversation,

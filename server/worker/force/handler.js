@@ -12,6 +12,7 @@
 import { debug } from '../../logging.js';
 import { FORCE_ACTIONS } from './actions.js';
 import { forceExit } from './exits.js';
+import { mergeVerdict } from './pr-waits.js';
 import {
   badForceRequest,
   parseForceRequest,
@@ -272,9 +273,15 @@ export function createForceHandler(deps) {
         },
         run
       );
+      const follow = run.followed();
       return finish(
         request_id,
-        { outcome: outcome ?? 'applied', failure: null, notes: run.notes() },
+        {
+          outcome: outcome ?? 'applied',
+          failure: null,
+          notes: run.notes(),
+          ...(follow ? { follow } : {})
+        },
         bead_id
       );
     } catch (error) {
@@ -379,6 +386,7 @@ export function createForceHandler(deps) {
       return parsed;
     }
     const { interrupt, ...input } = parsed.request;
+    settleFollowed();
     const known = recordOf(input.request_id);
     if (known) {
       if (known.digest !== input.digest) {
@@ -433,12 +441,33 @@ export function createForceHandler(deps) {
   }
 
   /**
+   * Read how the merges that answered `started` ended. A refusal is a failure
+   * the history has to show too.
+   */
+  function settleFollowed() {
+    const queue = store.snapshot(workspace);
+    for (const { request_id, follow } of Object.values(queue.force_requests)) {
+      const verdict = follow ? mergeVerdict(queue, follow) : null;
+      if (!follow || !verdict) {
+        continue;
+      }
+      store.settleForceFollow(workspace, request_id, verdict);
+      const record = recordOf(request_id);
+      if (record?.outcome === 'failed') {
+        writeHistory(record, follow.bead_id);
+        notifyChanged(workspace);
+      }
+    }
+  }
+
+  /**
    * Run every queued request whose turn came. Called when the queue changes
    * and once at startup, so a request saved before a restart still runs.
    *
    * @returns {Promise<void>}
    */
   async function drain() {
+    settleFollowed();
     const ready = Object.values(store.snapshot(workspace).force_requests)
       .filter(
         (record) =>

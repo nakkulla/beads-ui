@@ -30,10 +30,34 @@ import { createForceHandler } from './handler.js';
 /**
  * The state of one Bead `bd` would report.
  *
- * @typedef {{ status?: string, ready?: boolean, blocked?: boolean, metadata?: Record<string, any>, labels?: string[], route?: string|null, deps?: any[] }} FakeBead
+ * @typedef {{ status?: string, ready?: boolean, blocked?: boolean, metadata?: Record<string, any>, labels?: string[], route?: string|null, spec_id?: string, deps?: any[] }} FakeBead
  */
 
 const OK = { code: 0, stdout: '', stderr: '' };
+
+export const HEAD_SHA = '1'.repeat(40);
+export const NEXT_HEAD_SHA = '2'.repeat(40);
+export const MERGE_SHA = '3'.repeat(40);
+
+/**
+ * One PR as the `gh` adapter answers it. `number` fills the url.
+ *
+ * @param {Record<string, any> & { number: number }} fields
+ */
+export function pullRequest(fields) {
+  return {
+    url: `https://github.com/example/repo/pull/${fields.number}`,
+    state: 'OPEN',
+    mergeable: 'MERGEABLE',
+    merge_state_status: 'CLEAN',
+    head_ref: 'UI-1',
+    head_sha: HEAD_SHA,
+    base_ref: 'main',
+    merge_sha: null,
+    merged_sha: null,
+    ...fields
+  };
+}
 
 /**
  * @param {{
@@ -41,6 +65,8 @@ const OK = { code: 0, stdout: '', stderr: '' };
  *   processes?: FakeProcess[],
  *   beads?: Record<string, FakeBead>,
  *   gh?: Record<string, any>,
+ *   prs?: Record<number, Record<string, any>>,
+ *   refuseMerge?: () => string|null,
  *   git?: (args: string[], options: any) => Promise<{ code: number, stdout: string, stderr: string }|null>|{ code: number, stdout: string, stderr: string }|null,
  *   options?: (workspace: string) => Record<string, any>
  * }} [input]
@@ -48,6 +74,8 @@ const OK = { code: 0, stdout: '', stderr: '' };
 export function createAttachedForceFixture(input = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-force-att-'));
   vi.stubEnv('XDG_STATE_HOME', dir);
+  // The machine's own verification queue and logins live under HOME.
+  vi.stubEnv('HOME', path.join(dir, 'home'));
   // A Worker session runs this suite with its own control variables set.
   vi.stubEnv('BDUI_ATTEMPT_ID', undefined);
   const workspace = path.join(dir, 'workspace');
@@ -126,6 +154,7 @@ export function createAttachedForceFixture(input = {}) {
       return {
         id,
         status: bead.status,
+        ...(bead.spec_id ? { spec_id: bead.spec_id } : {}),
         labels: bead.labels ?? [],
         metadata: bead.metadata,
         dependencies: bead.deps ?? []
@@ -168,7 +197,54 @@ export function createAttachedForceFixture(input = {}) {
     listChildren: async () => [],
     async listDeps() {
       return [];
+    },
+    async scanBeads() {
+      return {
+        pr_rows: Object.entries(beads)
+          .filter(
+            ([, bead]) => bead.status === 'resolved' && bead.metadata.pr_url
+          )
+          .map(([bead_id, bead]) => ({
+            bead_id,
+            pr_url: bead.metadata.pr_url,
+            metadata: {}
+          })),
+        statuses: Object.fromEntries(
+          Object.entries(beads).map(([id, bead]) => [id, bead.status])
+        )
+      };
     }
+  };
+
+  const prs = input.prs ?? {};
+  /** @type {[number, string][]} */
+  const merges = [];
+  const gh = {
+    checkAvailability: async () => ({ state: 'ok' }),
+    repoSlug: async () => 'example/repo',
+    async prDetail(/** @type {string} */ _repo, /** @type {number} */ number) {
+      return prs[number]
+        ? { state: 'ok', data: pullRequest({ number, ...prs[number] }) }
+        : { state: 'error', reason: 'gh_failed', failure_class: 'not_found' };
+    },
+    async mergeSquash(
+      /** @type {string} */ _repo,
+      /** @type {number} */ number,
+      /** @type {string} */ head_sha
+    ) {
+      merges.push([number, head_sha]);
+      const refused = input.refuseMerge?.();
+      if (refused) {
+        return { state: 'error', reason: refused };
+      }
+      Object.assign(prs[number], {
+        state: 'MERGED',
+        merge_sha: MERGE_SHA,
+        merged_sha: MERGE_SHA
+      });
+      return { state: 'ok', data: null };
+    },
+    ...input.gh
   };
 
   const worktree = {
@@ -221,10 +297,7 @@ export function createAttachedForceFixture(input = {}) {
       bd,
       worktree,
       processController,
-      gh: {
-        checkAvailability: async () => ({ state: 'ok' }),
-        ...input.gh
-      },
+      gh,
       gitRun: async (args, options) => (await input.git?.(args, options)) ?? OK,
       verify: {
         verifyPrSubmitted: async () => ({ ok: true, reason: 'ok' })
@@ -323,6 +396,8 @@ export function createAttachedForceFixture(input = {}) {
     signals,
     beads,
     bd,
+    prs,
+    merges,
     spawns,
     ...start(),
     restart: start,

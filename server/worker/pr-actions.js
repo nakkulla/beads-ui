@@ -63,6 +63,7 @@ import { beadDeferLockKey } from './bead-defer.js';
 import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { failureTokenSummary, scriptSummary } from './failure-class.js';
+import { judgeWaivedReview } from './force/review-waiver.js';
 import { foreignHandoffReason } from './foreign-handoff.js';
 import {
   bindForeignTarget,
@@ -136,6 +137,15 @@ const active_landings = new Set();
  * @type {number}
  */
 export const DEFAULT_CLICK_REQUERY_DELAY_MS = 2000;
+
+/**
+ * How long a forced operation lets the merge or cleanup that holds the Bead's
+ * action slot run on, and how often it looks. A cleanup that waits for a
+ * script does not hold the slot this long; the caller stood behind that script
+ * already.
+ */
+const ACTION_SLOT_WAIT_MS = 30_000;
+const ACTION_SLOT_POLL_MS = 100;
 
 /**
  * Gate errors whose permanent GitHub failure names its class as the reason's
@@ -1345,18 +1355,27 @@ export function createPrActions(deps) {
       () => receiptGateStateOf(metadata, bead_id, head_sha, tracked),
       context
     );
-    const review_receipt_state = await duringStage(
+    const review_receipt_state = judgeWaivedReview(
+      deps.store,
+      workspace,
       bead_id,
-      'review_receipt',
-      () =>
-        reviewReceiptState(
-          issue,
-          head_sha,
-          tracked,
-          workspace,
-          deps.resolveShared
-        ),
-      context
+      {
+        pr_number: deps.observations.get(workspace, bead_id)?.pr?.number,
+        head_sha
+      },
+      await duringStage(
+        bead_id,
+        'review_receipt',
+        () =>
+          reviewReceiptState(
+            issue,
+            head_sha,
+            tracked,
+            workspace,
+            deps.resolveShared
+          ),
+        context
+      )
     );
     return {
       authority_unreadable: false,
@@ -4892,7 +4911,13 @@ export function createPrActions(deps) {
         };
       }
       const reason = checked.error || 'direct_target_changed';
-      deps.store.recordDirectMerge(workspace, authority, 'refused');
+      deps.store.recordDirectMerge(
+        workspace,
+        authority,
+        'refused',
+        null,
+        reason
+      );
       return refuse(reason);
     }
     const { pr, target } = checked;
@@ -5816,7 +5841,9 @@ export function createPrActions(deps) {
             verification.direct,
             merged.reason === 'base_behind' || merged.reason === 'conflict'
               ? merged.reason
-              : 'refused'
+              : 'refused',
+            null,
+            'merge_failed:' + merged.reason
           );
           return refuse('merge_failed:' + merged.reason);
         }
@@ -7562,8 +7589,257 @@ export function createPrActions(deps) {
     };
   }
 
+  /**
+   * Read the PR of one row again, whichever way the row came to be
+   * (worker-force-api §1): a forced operation decides on what GitHub says now
+   * and never on the record it is about to correct.
+   *
+   * @param {string} bead_id
+   * @returns {Promise<{ ok: true, pr: PrDetail, pr_url: string, external: boolean, foreign: import('./foreign-target.js').ForeignPrTarget|null }|{ ok: false, reason: string }>}
+   */
+  async function readRowPr(bead_id) {
+    const q = deps.store.snapshot(workspace);
+    const member = await laneMembership(q, bead_id, true);
+    if (!member.ok) {
+      return member;
+    }
+    const ref = resolvePrRef(
+      q,
+      bead_id,
+      member.external
+        ? { pr_url: member.pr_url, pr_number: parsePrNumber(member.pr_url) }
+        : null
+    );
+    if (!ref) {
+      return { ok: false, reason: 'pr_unresolved' };
+    }
+    const pinned = await foreignTargetFor(
+      bead_id,
+      member.external ? member.pr_url : ref.url || null,
+      member.external ? member.metadata : null
+    );
+    if (pinned.state === 'invalid') {
+      return { ok: false, reason: 'foreign_target_invalid' };
+    }
+    const foreign = pinned.state === 'ok' ? pinned.target : null;
+    const number = prNumberFor(foreign, ref);
+    if (!number.ok) {
+      return { ok: false, reason: 'pr_unresolved' };
+    }
+    const observed = await observeNow(bead_id, number.number, foreign);
+    if ('error' in observed) {
+      return { ok: false, reason: 'pr_read_failed' };
+    }
+    return {
+      ok: true,
+      pr: observed.pr,
+      pr_url: ref.url || observed.pr.url,
+      external: member.external === true,
+      foreign
+    };
+  }
+
+  /**
+   * Whether the PR just read is the one a person saw: the same PR at the same
+   * commit.
+   *
+   * @param {PrDetail} pr
+   * @param {{ pr_number: number, head_sha: string }} pin
+   */
+  function matchesPin(pr, pin) {
+    return (
+      pr.number === pin.pr_number && normalizeSha(pr.head_sha) === pin.head_sha
+    );
+  }
+
+  /**
+   * Whether the PR a person named is still that PR at that commit, before
+   * anything standing in the way of its merge is cleared.
+   *
+   * @param {string} bead_id
+   * @param {{ pr_number: number, head_sha: string }} pin
+   * @returns {Promise<{ ok: true, merged: boolean }|{ ok: false, reason: string }>}
+   */
+  async function confirmPin(bead_id, pin) {
+    const read = await readRowPr(bead_id);
+    if (!read.ok) {
+      return read;
+    }
+    return matchesPin(read.pr, pin)
+      ? { ok: true, merged: read.pr.state === 'MERGED' }
+      : { ok: false, reason: 'target_changed' };
+  }
+
+  /**
+   * What a forced merge would merge (worker-force-api §3 `merge`), or why
+   * GitHub or the pin does not allow it. Nothing the Worker itself holds back
+   * is judged here.
+   *
+   * @param {string} bead_id
+   * @param {{ pr_number: number, head_sha: string }} pin
+   * @returns {Promise<{ ok: true, merged: true }|{ ok: true, merged: false, direct: DirectMergePin, external: boolean }|{ ok: false, reason: string }>}
+   */
+  async function forceMergeTarget(bead_id, pin) {
+    const read = await readRowPr(bead_id);
+    if (!read.ok) {
+      return read;
+    }
+    const { pr } = read;
+    if (!matchesPin(pr, pin)) {
+      return { ok: false, reason: 'target_changed' };
+    }
+    if (pr.state === 'MERGED') {
+      return { ok: true, merged: true };
+    }
+    const direct = {
+      bead_id,
+      pr_number: pin.pr_number,
+      pr_url: read.pr_url,
+      head_sha: pin.head_sha,
+      target_base: pr.base_ref
+    };
+    const checked = await directTarget(direct);
+    if (!checked.pr) {
+      return {
+        ok: false,
+        reason:
+          !checked.error || checked.error === 'direct_target_changed'
+            ? 'target_changed'
+            : checked.error
+      };
+    }
+    return {
+      ok: true,
+      merged: false,
+      direct,
+      external: checked.external === true
+    };
+  }
+
+  /**
+   * Pass the review condition for the commit a person saw (worker-force-api §3
+   * review hold `release`), and draw the row with the verdict it now has.
+   *
+   * @param {string} bead_id
+   * @param {{ pr_number: number, head_sha: string }} pin
+   * @param {string} request_id
+   * @returns {Promise<{ ok: true }|{ ok: false, reason: string }>}
+   */
+  async function waiveReview(bead_id, pin, request_id) {
+    const read = await readRowPr(bead_id);
+    if (!read.ok) {
+      return read;
+    }
+    if (!matchesPin(read.pr, pin)) {
+      return { ok: false, reason: 'target_changed' };
+    }
+    deps.store.grantReviewWaiver(workspace, { bead_id, ...pin, request_id });
+    const { review_receipt_state } = await readGateAuthority(
+      bead_id,
+      read.pr.head_sha
+    );
+    deps.observations.record(workspace, bead_id, {
+      error: null,
+      pr: read.pr,
+      review_receipt: {
+        state: review_receipt_state,
+        head_sha: read.pr.head_sha
+      },
+      ...(read.foreign ? { foreign: foreignObservation(read.foreign) } : {})
+    });
+    notifyChanged(workspace);
+    return { ok: true };
+  }
+
+  /**
+   * Read again whether a row's PR is merged and its commit is on the remote
+   * base (worker-force-api §3 `settle`). The merge commit comes from GitHub:
+   * a row that recorded none, or another one, is corrected by this read.
+   *
+   * @param {string} bead_id
+   * @returns {Promise<{ ok: true, merge_sha: string }|{ ok: false, reason: string }>}
+   */
+  async function confirmLanding(bead_id) {
+    const read = await readRowPr(bead_id);
+    if (!read.ok) {
+      return read;
+    }
+    if (read.pr.state !== 'MERGED') {
+      return { ok: false, reason: 'pr_not_merged' };
+    }
+    const merge_sha = authoritativeMergeSha(read.pr);
+    if (!merge_sha) {
+      return { ok: false, reason: 'merge_sha_unobserved' };
+    }
+    const refusal = await settleBaseRefusal(
+      deps.store.snapshot(workspace),
+      bead_id,
+      merge_sha,
+      read.foreign
+    );
+    return refusal === null
+      ? { ok: true, merge_sha }
+      : { ok: false, reason: refusal };
+  }
+
+  /**
+   * Finish a row whose landing {@link confirmLanding} just proved: close the
+   * Bead and move the row to `done`. A cleanup holding the Bead's one action
+   * slot is let through first; it may be deleting the branch right now.
+   *
+   * @param {string} bead_id
+   * @param {string} merge_sha
+   * @returns {Promise<{ ok: true }|{ ok: false, reason: string }>}
+   */
+  async function finishLanded(bead_id, merge_sha) {
+    for (
+      let waited = 0;
+      in_flight.has(bead_id);
+      waited += ACTION_SLOT_POLL_MS
+    ) {
+      if (waited >= ACTION_SLOT_WAIT_MS) {
+        return { ok: false, reason: 'action_in_flight' };
+      }
+      await sleep(ACTION_SLOT_POLL_MS);
+    }
+    in_flight.add(bead_id);
+    try {
+      let status;
+      try {
+        status = await deps.bd.readStatus(bead_id);
+      } catch (error) {
+        log('settle bead read failed for %s: %o', bead_id, error);
+        return { ok: false, reason: 'bd_read_failed' };
+      }
+      if (status !== 'closed' && !(await closeBead(bead_id)).ok) {
+        return { ok: false, reason: 'bd_close_failed' };
+      }
+      const hold_ctx = {
+        workspace,
+        store: deps.store,
+        timeline: deps.timeline,
+        now: deps.now || Date.now,
+        log
+      };
+      const github_hold = queuedGithubHold(hold_ctx, bead_id);
+      deps.store.forceSettlePrWait(workspace, { bead_id, merge_sha });
+      endGithubHold(hold_ctx, bead_id, github_hold);
+      external?.drop?.(workspace, bead_id);
+      notifyChanged(workspace);
+      requestQueueTick();
+      return { ok: true };
+    } finally {
+      in_flight.delete(bead_id);
+    }
+  }
+
   return {
     merge,
+    confirmPin,
+    forceMergeTarget,
+    waiveReview,
+    confirmLanding,
+    finishLanded,
     settleMerged,
     directTarget,
     probeMergeability,

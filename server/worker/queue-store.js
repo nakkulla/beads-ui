@@ -1722,6 +1722,7 @@ import {
   failedFiles
 } from './failure-class.js';
 import {
+  droppedPrMatches,
   normalizeDroppedPrs,
   normalizeForcePatches,
   normalizeForceRequests,
@@ -1729,6 +1730,7 @@ import {
   normalizeReviewWaivers,
   pruneForceRequests
 } from './force/records.js';
+import { isWaivableReviewHold } from './force/review-waiver.js';
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
 import { hubWindowPending } from './hub-attempt.js';
 import { correctHubRetryHistory } from './hub-retry-history.js';
@@ -4336,7 +4338,7 @@ function resolutionDispatchIdentity(input) {
 
 /**
  * @typedef {{bead_id:string,pr_url:string,pr_number:number,target_base:string,head_sha:string}} DirectMergePin
- * @typedef {DirectMergePin & {request_id:string,state:'calling'|'merged'|'base_behind'|'conflict'|'refused',merge_sha:string|null}} DirectMergeRecord
+ * @typedef {DirectMergePin & {request_id:string,state:'calling'|'merged'|'base_behind'|'conflict'|'refused',merge_sha:string|null,reason?:string}} DirectMergeRecord
  */
 
 /**
@@ -9583,6 +9585,98 @@ function insertRunnableMergeEntry(q, entry) {
 }
 
 /**
+ * Give the merge queue a person's own authority over one PR at one commit
+ * (UI-ttvg). The caller has decided the row may take it.
+ *
+ * @param {Queue} next
+ * @param {DirectMergePin} direct
+ * @param {string} id - The authority id the merge is recorded under.
+ * @param {number} at
+ */
+function grantDirectMerge(next, direct, id, at) {
+  const { bead_id, head_sha, target_base } = direct;
+  const intent = next.completion_intents[bead_id];
+  if (intent) {
+    intent.phase = 'merging';
+    intent.subject.head_sha = head_sha;
+    intent.terminal_reason = null;
+    intent.hold = null;
+    intent.auto_resolution = null;
+    intent.paused_resolution = null;
+    delete intent.followup_wait;
+    delete intent.hold_return;
+  }
+  delete next.auto_merge_skips[bead_id];
+  if (next.direct_merges) {
+    delete next.direct_merges[bead_id];
+  }
+  const authority = {
+    source: /** @type {const} */ ('manual'),
+    id,
+    requested_head_sha: head_sha,
+    target_base,
+    granted_at: at,
+    direct
+  };
+  const entry = next.merge_queue.find((item) => item.bead_id === bead_id);
+  if (entry) {
+    entry.authority = authority;
+    delete entry.hold;
+  } else {
+    insertRunnableMergeEntry(next, {
+      bead_id,
+      authority,
+      resolution: null,
+      resolution_rounds: 0,
+      rebase_rounds: 0
+    });
+  }
+}
+
+/**
+ * Move one merged row to `done` with everything the Worker still kept for it
+ * (UI-sdcc). A row only the PR scan knows has no durable entry to carry over.
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ * @param {string} merge_sha
+ * @param {number} at
+ * @returns {boolean}
+ */
+function landPrWaitRow(next, bead_id, merge_sha, at) {
+  const row = next.pr_wait.find((entry) => entry.bead_id === bead_id);
+  const done_entry = row
+    ? normalizeEntry({ ...row, merge_sha, added_at: at })
+    : makeQueueEntry(bead_id, at);
+  if (!done_entry) {
+    return false;
+  }
+  removeFromLanes(next, bead_id);
+  removeVerifyRepairs(next, bead_id);
+  releaseLandedLineageLanes(next, new Set([bead_id]));
+  clearFailureResume(next, bead_id, true);
+  delete next.cleanup_failed[bead_id];
+  delete next.fix_waits[bead_id];
+  delete next.completion_intents[bead_id];
+  delete next.review_waivers[bead_id];
+  next.lineages = next.lineages.filter(
+    (lineage) => lineage.bead_id !== bead_id
+  );
+  for (const attempt of Object.values(next.attempts)) {
+    if (
+      attempt.bead_id === bead_id &&
+      attempt.status === 'retry_wait' &&
+      attempt.retry
+    ) {
+      attempt.retry.next_at = null;
+    }
+  }
+  done_entry.request_origin = next.request_origins[bead_id] ?? null;
+  next.done.push(done_entry);
+  return true;
+}
+
+/**
  * Settle every unsettled review session of the given beads as cancelled — the
  * shared half of [취소] and [보관] (UI-d7fy §5.6, UI-sd12 §3.2). The authority
  * those sessions were dispatched under leaves in the same write, and the
@@ -11505,6 +11599,17 @@ export function createQueueStore(options = {}) {
         }
       }
     }
+    // Every placement path writes through here: a Bead with a waiting seat was
+    // placed again after its PR row was taken down, so the PR may show again.
+    for (const id of Object.keys(next.dropped_prs)) {
+      if (
+        [next.queue, ...next.serial_lanes.map((serial) => serial.entries)].some(
+          (entries) => entries.some((entry) => entry.bead_id === id)
+        )
+      ) {
+        delete next.dropped_prs[id];
+      }
+    }
     const observe = attempt_settlement_observers.get(keyFor(workspace));
     const attempts = Object.values(next.attempts);
     const settled = attempts.filter(
@@ -13232,7 +13337,9 @@ export function createQueueStore(options = {}) {
      */
     recordForceHistory(workspace, input) {
       const { bead_id, force } = input;
-      const seq = `force:${force.request_id}`;
+      // A request that started a merge has a second line when GitHub turns
+      // that merge down.
+      const seq = `force:${force.request_id}:${force.outcome}`;
       try {
         const timeline = timelineFor(workspace);
         if (bead_id !== null) {
@@ -13321,7 +13428,7 @@ export function createQueueStore(options = {}) {
      *
      * @param {string} workspace
      * @param {string} request_id
-     * @param {Partial<Pick<import('./force/records.js').ForceRequestRecord, 'state'|'outcome'|'failure'|'waiting_for'|'history'|'notes'>>} patch
+     * @param {Partial<Pick<import('./force/records.js').ForceRequestRecord, 'state'|'outcome'|'failure'|'waiting_for'|'history'|'notes'|'follow'>>} patch
      * @returns {QueueOpResult}
      */
     updateForceRequest(workspace, request_id, patch) {
@@ -13339,6 +13446,37 @@ export function createQueueStore(options = {}) {
           record.waiting_for = null;
           record.finished_at = now();
           pruneForceRequests(next.force_requests);
+        }
+        return true;
+      });
+    },
+
+    /**
+     * Give a request that answered `started` the verdict its merge got later
+     * (worker-force-api §1). A refusal turns the step that queued the merge
+     * into the failed one, so a resend reads what really happened.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @param {{ outcome: 'applied'|'failed', reason: string|null }} verdict
+     * @returns {QueueOpResult}
+     */
+    settleForceFollow(workspace, request_id, verdict) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (!record?.follow) {
+          return false;
+        }
+        delete record.follow;
+        record.outcome = verdict.outcome;
+        if (verdict.reason !== null) {
+          const step = 'merge:pr';
+          record.failure = { step, reason: verdict.reason };
+          record.steps = record.steps.map((item) =>
+            item.step === step
+              ? { step, result: 'failed', reason: String(verdict.reason) }
+              : item
+          );
         }
         return true;
       });
@@ -19811,6 +19949,22 @@ export function createQueueStore(options = {}) {
         // brings a shelved item back.
         const shelf = next.merge_shelved[bead_id] || null;
         removeFromLanes(next, bead_id, true);
+        const dropped = next.dropped_prs[bead_id];
+        const { verify_result, started_at } = next.attempts[attempt_id];
+        const delivered = /** @type {{ pr_url?: unknown }|null} */ (
+          verify_result
+        )?.pr_url;
+        if (
+          dropped &&
+          typeof delivered === 'string' &&
+          droppedPrMatches(dropped, delivered) &&
+          (started_at ?? 0) <= dropped.at
+        ) {
+          // A person took this very PR's row down while the run was still
+          // going. Its result is recorded and the row stays down.
+          return true;
+        }
+        delete next.dropped_prs[bead_id];
         if (shelf) {
           next.merge_shelved[bead_id] = shelf;
         }
@@ -20007,42 +20161,151 @@ export function createQueueStore(options = {}) {
       /** @param {Queue} next */
       const move = (next) => {
         reason = settleMergedRefusal(next, bead_id, merge_sha);
-        const row = next.pr_wait.find((entry) => entry.bead_id === bead_id);
-        if (reason !== null || !row) {
-          return false;
-        }
-        removeFromLanes(next, bead_id);
-        removeVerifyRepairs(next, bead_id);
-        releaseLandedLineageLanes(next, new Set([bead_id]));
-        clearFailureResume(next, bead_id, true);
-        delete next.cleanup_failed[bead_id];
-        delete next.fix_waits[bead_id];
-        delete next.completion_intents[bead_id];
-        next.lineages = next.lineages.filter(
-          (lineage) => lineage.bead_id !== bead_id
+        return (
+          reason === null && landPrWaitRow(next, bead_id, merge_sha, now())
         );
-        for (const attempt of Object.values(next.attempts)) {
-          if (
-            attempt.bead_id === bead_id &&
-            attempt.status === 'retry_wait' &&
-            attempt.retry
-          ) {
-            attempt.retry.next_at = null;
-          }
-        }
-        const done_entry = normalizeEntry({ ...row, added_at: now() });
-        if (!done_entry) {
-          return false;
-        }
-        done_entry.request_origin = next.request_origins[bead_id] ?? null;
-        next.done.push(done_entry);
-        return true;
       };
       const result = applyUnconditional(workspace, move, {
         bead_id,
         settled: true
       });
       return reason === null ? result : { ...result, reason };
+    },
+
+    /**
+     * End a row whose merge and base containment were just read again
+     * (worker-force-api §3 `settle`). What stood in the way was cleared by the
+     * caller, step by step, before this write.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, merge_sha: string }} input
+     * @returns {QueueOpResult}
+     */
+    forceSettlePrWait(workspace, input) {
+      const { bead_id, merge_sha } = input;
+      return applyUnconditional(
+        workspace,
+        (next) =>
+          isSha(merge_sha) &&
+          landPrWaitRow(next, bead_id, merge_sha.toLowerCase(), now()),
+        { bead_id, settled: true }
+      );
+    },
+
+    /**
+     * Take a PR row down without finishing its Bead, and remember which PR it
+     * was (worker-force-api §3 `remove`): the PR scan reads the same Bead
+     * again and would draw the row back. The record goes when the Bead is
+     * placed again or names another PR.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, request_id: string, pr_url: string|null, pr_number: number|null }} input
+     * @returns {QueueOpResult}
+     */
+    forceDropPrWait(workspace, input) {
+      const { bead_id, request_id, pr_url, pr_number } = input;
+      return applyUnconditional(workspace, (next) => {
+        next.pr_wait = next.pr_wait.filter((e) => e.bead_id !== bead_id);
+        next.merge_queue = next.merge_queue.filter(
+          (e) => e.bead_id !== bead_id
+        );
+        for (const field of /** @type {const} */ ([
+          'auto_merge_skips',
+          'merge_shelved',
+          'cleanup_failed',
+          'completion_intents',
+          'review_waivers',
+          'fix_waits'
+        ])) {
+          delete next[field][bead_id];
+        }
+        removeVerifyRepairs(next, bead_id);
+        releaseLandedLineageLanes(next, new Set([bead_id]));
+        if (pr_url !== null || pr_number !== null) {
+          next.dropped_prs[bead_id] = {
+            pr_url,
+            pr_number,
+            request_id,
+            at: now()
+          };
+        }
+        return true;
+      });
+    },
+
+    /**
+     * Whether a person took this PR's row down and it must stay down. A Bead
+     * that names another PR has a new one, and the record ends there.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, pr_url: string }} seen
+     * @returns {boolean}
+     */
+    prStaysDropped(workspace, seen) {
+      const record = ensureLoaded(workspace).dropped_prs[seen.bead_id];
+      if (!record) {
+        return false;
+      }
+      if (droppedPrMatches(record, seen.pr_url)) {
+        return true;
+      }
+      applyUnconditional(workspace, (next) => {
+        delete next.dropped_prs[seen.bead_id];
+        return true;
+      });
+      return false;
+    },
+
+    /**
+     * Pass the review condition for one commit of one PR (worker-force-api §3
+     * review hold `release`), and give the row back to the merge queue: the
+     * hold and the exclusion a review reason wrote go with it.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, pr_number: number, head_sha: string, request_id: string }} input
+     * @returns {QueueOpResult}
+     */
+    grantReviewWaiver(workspace, input) {
+      const { bead_id, pr_number, head_sha, request_id } = input;
+      return applyUnconditional(workspace, (next) => {
+        next.review_waivers[bead_id] = {
+          pr_number,
+          head_sha: head_sha.toLowerCase(),
+          request_id,
+          at: now()
+        };
+        const entry = next.merge_queue.find((e) => e.bead_id === bead_id);
+        if (entry?.hold && isWaivableReviewHold(entry.hold.reason)) {
+          delete entry.hold;
+        }
+        if (isWaivableReviewHold(next.auto_merge_skips[bead_id]?.reason)) {
+          delete next.auto_merge_skips[bead_id];
+        }
+        return true;
+      });
+    },
+
+    /**
+     * End a review waiver when its PR shows another commit: the person passed
+     * the one they saw, and a branch moved back later is not that decision.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {string|null|undefined} head_sha - The head just observed.
+     */
+    expireReviewWaiver(workspace, bead_id, head_sha) {
+      const waiver = ensureLoaded(workspace).review_waivers[bead_id];
+      if (
+        !waiver ||
+        !isSha(head_sha) ||
+        waiver.head_sha === head_sha.toLowerCase()
+      ) {
+        return;
+      }
+      applyUnconditional(workspace, (next) => {
+        delete next.review_waivers[bead_id];
+        return true;
+      });
     },
 
     /**
@@ -20431,42 +20694,88 @@ export function createQueueStore(options = {}) {
         ) {
           return false;
         }
-        if (intent) {
-          intent.phase = 'merging';
-          intent.subject.head_sha = head_sha;
-          intent.terminal_reason = null;
-          intent.hold = null;
-          intent.auto_resolution = null;
-          intent.paused_resolution = null;
-          delete intent.followup_wait;
-          delete intent.hold_return;
-        }
-        delete next.auto_merge_skips[bead_id];
-        if (next.direct_merges) {
-          delete next.direct_merges[bead_id];
-        }
-        const authority = {
-          source: /** @type {const} */ ('manual'),
-          id: randomUUID(),
-          requested_head_sha: head_sha,
-          target_base,
-          granted_at: now(),
-          direct
-        };
-        if (entry) {
-          entry.authority = authority;
-          delete entry.hold;
-        } else {
-          insertRunnableMergeEntry(next, {
-            bead_id,
-            authority,
-            resolution: null,
-            resolution_rounds: 0,
-            rebase_rounds: 0
-          });
-        }
+        grantDirectMerge(next, direct, randomUUID(), now());
         return true;
       });
+    },
+
+    /**
+     * Queue a person's forced merge of one PR at one commit
+     * (worker-force-api §3 `merge`). Every hold this store keeps for the row —
+     * the shelf, a yielded or running resolution turn, a verification repair,
+     * a saga about something else — is taken away instead of refused. Only a
+     * merge call already sent to GitHub is left alone: nobody knows yet
+     * whether it landed.
+     *
+     * @param {string} workspace
+     * @param {DirectMergePin & { external?: boolean }} input
+     * @returns {QueueOpResult & { authority_id?: string }}
+     */
+    forceDirectMerge(workspace, input) {
+      const { bead_id, pr_number, pr_url, head_sha, target_base } = input;
+      const direct = { bead_id, pr_number, pr_url, head_sha, target_base };
+      /** @type {string|null} */
+      let reason = null;
+      /** @type {string|undefined} */
+      let authority_id;
+      const result = applyUnconditional(workspace, (next) => {
+        if (!isDirectMergePin(direct)) {
+          reason = 'target_changed';
+          return false;
+        }
+        if (!enqueueMember(next, bead_id, input.external === true)) {
+          reason = 'not_in_pr_wait';
+          return false;
+        }
+        // A request cut off by a restart finds the merge it already queued or
+        // sent, and goes on with that one.
+        const call = next.direct_merges?.[bead_id];
+        const queued = next.merge_queue.find(
+          (entry) => entry.bead_id === bead_id
+        )?.authority;
+        if (call?.state === 'calling') {
+          if (
+            call.pr_url === pr_url &&
+            call.head_sha === head_sha &&
+            call.target_base === target_base
+          ) {
+            authority_id = call.request_id;
+          } else {
+            reason = 'merge_call_unconfirmed';
+          }
+          return false;
+        }
+        if (queued?.id && isDeepStrictEqual(queued.direct, direct)) {
+          authority_id = queued.id;
+          return false;
+        }
+        delete next.merge_shelved[bead_id];
+        removeVerifyRepairs(next, bead_id);
+        next.merge_queue = next.merge_queue.filter(
+          (entry) => entry.bead_id !== bead_id
+        );
+        const intent = next.completion_intents[bead_id];
+        if (
+          intent &&
+          (intent.subject.bead_id !== bead_id ||
+            intent.target_base !== target_base ||
+            intent.subject.pr_url !== pr_url ||
+            intent.subject.merged_sha ||
+            intent.phase === 'completed')
+        ) {
+          delete next.completion_intents[bead_id];
+        } else if (intent) {
+          intent.active_op = null;
+        }
+        authority_id = randomUUID();
+        grantDirectMerge(next, direct, authority_id, now());
+        return true;
+      });
+      return {
+        ...result,
+        ...(reason === null ? {} : { reason }),
+        ...(authority_id === undefined ? {} : { authority_id })
+      };
     },
 
     /**
@@ -20496,8 +20805,9 @@ export function createQueueStore(options = {}) {
      * @param {MergeAuthority} authority
      * @param {DirectMergeRecord['state']} state
      * @param {string|null} [merge_sha]
+     * @param {string} [reason] - Why a `refused` merge did not happen.
      */
-    recordDirectMerge(workspace, authority, state, merge_sha = null) {
+    recordDirectMerge(workspace, authority, state, merge_sha = null, reason) {
       return applyUnconditional(workspace, (next) => {
         const pin = authority.direct;
         if (!pin) {
@@ -20530,7 +20840,8 @@ export function createQueueStore(options = {}) {
           ...pin,
           state,
           request_id: authority.id,
-          merge_sha
+          merge_sha,
+          ...(reason ? { reason } : {})
         };
         if (intent && state !== 'refused') {
           intent.merge_head_sha = pin.head_sha;

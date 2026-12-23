@@ -2406,11 +2406,16 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         );
       } else {
         const registered = rows.filter((row) => {
-          if (!owned_now.has(row.bead_id)) {
-            return true;
+          if (owned_now.has(row.bead_id)) {
+            excluded.push(row.bead_id);
+            return false;
           }
-          excluded.push(row.bead_id);
-          return false;
+          // A row a person took down stays down until the Bead is placed
+          // again or names another PR (worker-force-api §3 `remove`).
+          return !runtime.queueStore.prStaysDropped(
+            keyFor(workspace_root),
+            row
+          );
         });
         if (excluded.length > 0) {
           // Normal operation, not an anomaly — logged only so the lane's

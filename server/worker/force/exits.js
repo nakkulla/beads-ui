@@ -177,7 +177,11 @@ export const FORCE_EXITS = Object.freeze({
         'shared_spec',
         'execution_receipt',
         'resolution_yield',
-        'verify'
+        'verify',
+        'attempt_running',
+        'conversation_open',
+        'discard_in_progress',
+        'merge_shelved'
       ],
       pin: 'pr'
     },
@@ -422,15 +426,26 @@ export const FORCE_COVERAGE = Object.freeze({
       completed: PR_WAIT
     }
   },
+  merge_hold: {
+    target: 'pr_wait',
+    values: {
+      review_receipt_missing: PR_WAIT,
+      review_receipt_stale: PR_WAIT,
+      review_receipt_invalid: PR_WAIT,
+      review_receipt_undetermined: PR_WAIT,
+      shared_spec_unavailable: PR_WAIT,
+      shared_spec_changed: PR_WAIT
+    }
+  },
+  // `release` passes the review receipt alone. A changed shared design is
+  // another condition, which only a forced merge goes past.
   review_hold: {
     target: 'review_hold',
     values: {
       review_receipt_missing: ['release'],
       review_receipt_stale: ['release'],
       review_receipt_invalid: ['release'],
-      review_receipt_undetermined: ['release'],
-      shared_spec_unavailable: ['release'],
-      shared_spec_changed: ['release']
+      review_receipt_undetermined: ['release']
     }
   },
   discard_phase: {

@@ -34,6 +34,13 @@ import { FORCE_TARGET_FIELDS, FORCE_TARGET_IDS } from './exits.js';
  */
 
 /**
+ * A merge that was queued when its request answered `started`. The request
+ * ends `failed` when GitHub, or a commit that moved, turns it down later.
+ *
+ * @typedef {{ kind: 'merge', bead_id: string, authority_id: string, head_sha: string }} ForceFollow
+ */
+
+/**
  * There is no `refused` (spec §1). A queued request another one replaced ends
  * `failed` with the reason `superseded`.
  *
@@ -68,6 +75,7 @@ import { FORCE_TARGET_FIELDS, FORCE_TARGET_IDS } from './exits.js';
  * @property {'ok'|'failed'|null} history
  * @property {string[]} [notes] - Lines the response must repeat, such as an
  * interrupted deployment.
+ * @property {ForceFollow} [follow] - Gone once the verdict is in.
  */
 
 /**
@@ -255,6 +263,7 @@ function normalizeRequest(request_id, value) {
   }
   const waiting = isRecord(value.waiting_for) ? value.waiting_for : null;
   const notes = strings(value.notes);
+  const follow = isRecord(value.follow) ? value.follow : null;
   return {
     request_id,
     digest: value.digest,
@@ -299,7 +308,21 @@ function normalizeRequest(request_id, value) {
       value.history === 'ok' || value.history === 'failed'
         ? value.history
         : null,
-    ...(notes.length > 0 ? { notes } : {})
+    ...(notes.length > 0 ? { notes } : {}),
+    ...(follow &&
+    follow.kind === 'merge' &&
+    text(follow.bead_id) &&
+    text(follow.authority_id) &&
+    text(follow.head_sha)
+      ? {
+          follow: {
+            kind: /** @type {const} */ ('merge'),
+            bead_id: follow.bead_id,
+            authority_id: follow.authority_id,
+            head_sha: follow.head_sha
+          }
+        }
+      : {})
   };
 }
 
@@ -419,6 +442,18 @@ export function normalizeDroppedPrs(raw) {
       ? { pr_url, pr_number, request_id: value.request_id, at }
       : null;
   });
+}
+
+/**
+ * Whether `pr_url` names the PR whose row was taken down.
+ *
+ * @param {DroppedPr} record
+ * @param {string} pr_url
+ */
+export function droppedPrMatches(record, pr_url) {
+  return record.pr_url !== null
+    ? record.pr_url === pr_url
+    : pr_url.endsWith(`/pull/${record.pr_number}`);
 }
 
 /**
