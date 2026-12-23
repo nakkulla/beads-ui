@@ -2795,6 +2795,7 @@ function setup(opts) {
     workRecoveryPolicy: /** @type {any} */ (opts).workRecoveryPolicy,
     recoverConflict: opts.recoverConflict,
     toolRepairIO: /** @type {any} */ (opts).toolRepairIO,
+    runDeployEffect: /** @type {any} */ (opts).runDeployEffect,
     workspace: /** @type {any} */ (opts).workspace,
     workerDelivery: /** @type {any} */ (opts).workerDelivery,
     sessionQuiescent: /** @type {any} */ (opts).sessionQuiescent,
@@ -6169,9 +6170,36 @@ describe('same-session conversation return (UI-nuwy)', () => {
     }
   );
 
-  test.each([false, true])(
-    '진단을 남긴 뒤 다시 시작해 기존 선행과 수리 연결을 함께 되읽는다 (이미 연결됨 %s)',
-    async (already_linked) => {
+  test.each([
+    [false, 'Worker'],
+    [true, 'Worker'],
+    [true, '세션']
+  ])(
+    '진단을 남긴 뒤 다시 시작해 기존 선행과 수리 연결을 함께 되읽는다 (이미 연결됨 %s · %s 반영)',
+    async (already_linked, landed_by) => {
+      let now = 2000;
+      let on_remote = false;
+      const landed = 'c'.repeat(40);
+      // A remote `main` without a deploy declaration, for a session landing.
+      const gitRun = async (/** @type {string[]} */ args) => {
+        const command = args.join(' ');
+        const reply = (code = 0, stdout = '') => ({ code, stdout, stderr: '' });
+        if (args.includes('--abbrev-ref')) {
+          return reply(0, 'S1\n');
+        }
+        if (command === 'remote') {
+          return reply(0, 'origin\n');
+        }
+        if (command.includes('refs/remotes/origin/main')) {
+          return reply(0, landed);
+        }
+        if (args[0] === 'merge-base') {
+          return reply(on_remote ? 0 : 1);
+        }
+        return ['check-ref-format', 'fetch', 'ls-tree'].includes(args[0])
+          ? reply()
+          : reply(1);
+      };
       const operation = 'bd dep add S1 UI-other';
       const report =
         '대기 · recovery:prerequisite\nblocker: UI-other · ' +
@@ -6253,7 +6281,8 @@ describe('same-session conversation return (UI-nuwy)', () => {
         id: 'UI-fix',
         status: 'in_progress',
         description:
-          'src/guard.js checkDependency bd dep add guard invariant failed'
+          'src/guard.js checkDependency bd dep add guard invariant failed',
+        metadata: { exec_receipt: `main:quick_fix_default@${landed}` }
       };
       const createIssue = vi.fn();
       if (already_linked) {
@@ -6267,7 +6296,8 @@ describe('same-session conversation return (UI-nuwy)', () => {
           'UI-fix': fix
         },
         store: makeQueueStore(),
-        now: () => 2000,
+        now: () => now,
+        ...(landed_by === '세션' ? { gitRun } : {}),
         worktree: {
           observeOwnedByBead: async () => ({
             ok: true,
@@ -6325,7 +6355,9 @@ describe('same-session conversation return (UI-nuwy)', () => {
       expect(restarted.store.snapshot(WS).auto_advance).toBe(false);
       expect(restarted.runner.spawnOrder).toEqual([]);
       restarted.store.removeInteractiveSession(WS, 'S1:inquiry');
-      landFix(restarted.store);
+      if (landed_by === 'Worker') {
+        landFix(restarted.store);
+      }
       restarted.bd.statuses['UI-fix'] = 'closed';
       restarted.store.setAutoAdvance(WS, true);
       await restarted.scheduler.tick(WS);
@@ -6333,6 +6365,12 @@ describe('same-session conversation return (UI-nuwy)', () => {
 
       restarted.bd.statuses['UI-before'] = 'closed';
       original.ready = true;
+      if (landed_by === '세션') {
+        await restarted.scheduler.tick(WS);
+        expect(restarted.runner.spawnOrder).toEqual([]);
+        on_remote = true;
+        now += 60_000;
+      }
       await restarted.scheduler.tick(WS);
       await restarted.scheduler.tick(WS);
 
@@ -10266,7 +10304,7 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
    * extra snapshot material layered on), one `resolve` pane, a transcript the
    * test moves, and the three Worker exits as spies.
    *
-   * @param {{ patch?: () => Record<string, any>, exits?: Record<string, any>, quickfixLanding?: any, failureConversation?: any, needsHuman?: any, observeDiscoveredFrom?: any, resolveBase?: any, transcript_reader?: typeof readLastAssistantMessage }} [options]
+   * @param {{ patch?: () => Record<string, any>, gitRun?: any, runDeployEffect?: any, exits?: Record<string, any>, quickfixLanding?: any, failureConversation?: any, needsHuman?: any, observeDiscoveredFrom?: any, resolveBase?: any, transcript_reader?: typeof readLastAssistantMessage }} [options]
    */
   function failureEnv(options = {}) {
     let at = 1000;
@@ -10355,7 +10393,11 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
         ...(options.observeDiscoveredFrom
           ? { observeDiscoveredFrom: options.observeDiscoveredFrom }
           : {}),
-        ...(options.resolveBase ? { resolveBase: options.resolveBase } : {})
+        ...(options.resolveBase ? { resolveBase: options.resolveBase } : {}),
+        ...(options.gitRun ? { gitRun: options.gitRun } : {}),
+        ...(options.runDeployEffect
+          ? { runDeployEffect: options.runDeployEffect }
+          : {})
       }
     });
     return {
@@ -11390,8 +11432,9 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
   test.each([
     ['refuted: not a defect', false, '착지 없이 닫힘', true],
     ['no-delta: already fixed', false, '착지 없이 닫힘', true],
-    ['merged', false, '착지 확인 불가', false],
-    [undefined, false, '착지 확인 불가', false],
+    ['폐기: 재현되지 않음', false, '착지 없이 닫힘', true],
+    ['merged', false, '착지 확인 불가 · 반영 커밋 기록 없음', false],
+    [undefined, false, '착지 확인 불가 · 반영 커밋 기록 없음', false],
     ['merged', true, '착지 없이 닫힘', true]
   ])(
     'returns a closed fix to the human exit for %s',
@@ -11601,9 +11644,407 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
 
     expect(env.store.snapshot(WS).fix_waits.F1).toMatchObject({
       state: 'exhausted',
-      exhausted_reason: '착지 확인 불가'
+      exhausted_reason: '착지 확인 불가 · 반영 커밋 기록 없음'
     });
     expect(env.exits.retryCleanup).not.toHaveBeenCalled();
+  });
+
+  describe('세션이 직접 반영한 수정', () => {
+    /** @type {string[]} */
+    const dirs = [];
+    afterEach(() => {
+      for (const dir of dirs.splice(0)) {
+        removeTempDir(dir);
+      }
+    });
+
+    /**
+     * A clone whose remote `main` holds a landed fix and which also has one
+     * local commit that was never pushed.
+     *
+     * @param {{ deploy?: boolean }} [options]
+     */
+    function sessionRepo(options = {}) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-fix-'));
+      dirs.push(root);
+      const remote = path.join(root, 'remote.git');
+      const repo = path.join(root, 'repo');
+      /** @param {string[]} args */
+      const git = (...args) =>
+        execFileSync(
+          'git',
+          ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args],
+          { cwd: repo, encoding: 'utf8', stdio: 'pipe' }
+        ).trim();
+      fs.mkdirSync(repo);
+      git('init', '-q', '-b', 'main');
+      git('init', '-q', '--bare', '-b', 'main', remote);
+      git('remote', 'add', 'origin', remote);
+      if (options.deploy !== false) {
+        const script = path.join(repo, 'repo-ops/script/deploy');
+        fs.mkdirSync(path.dirname(script), { recursive: true });
+        fs.writeFileSync(script, '#!/bin/sh\n# repo-ops-deploy-effect-v1\n', {
+          mode: 0o755
+        });
+        fs.writeFileSync(
+          path.join(repo, 'repo-ops/config.toml'),
+          '[deploy]\nscript = "repo-ops/script/deploy"\n'
+        );
+      }
+      git('add', '-A');
+      git('commit', '-q', '--allow-empty', '-m', 'base');
+      const base = git('rev-parse', 'HEAD');
+      git('commit', '-q', '--allow-empty', '-m', 'fix');
+      const landed = git('rev-parse', 'HEAD');
+      git('push', '-q', 'origin', 'main');
+      git('commit', '-q', '--allow-empty', '-m', 'unpushed');
+      return { repo, base, landed, unpushed: git('rev-parse', 'HEAD') };
+    }
+
+    /**
+     * @param {string} repo
+     * @param {(args: string[]) => boolean} [fails]
+     */
+    function gitIn(repo, fails = () => false) {
+      return async (/** @type {string[]} */ args) => {
+        if (fails(args)) {
+          return { code: 124, stdout: '', stderr: 'timed out' };
+        }
+        const run = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+        return {
+          code: run.status ?? 1,
+          stdout: run.stdout,
+          stderr: run.stderr
+        };
+      };
+    }
+
+    /** @param {string} commit */
+    const running = (commit) => async () => ({
+      code: 0,
+      stdout: JSON.stringify({ effect: 1, commit, source: 'service' }),
+      stderr: ''
+    });
+
+    /**
+     * @param {ReturnType<typeof failureEnv>} env
+     * @param {Record<string, any>} fix
+     */
+    async function waitForClosedFix(env, fix) {
+      openFailureConversation(env);
+      say(env, '수정 대기 · UI-fix — job defect');
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const readIssue = env.bd.readIssue;
+      env.bd.readIssue = /** @type {any} */ (
+        async (/** @type {string} */ id) =>
+          id === 'UI-fix' ? { id, status: 'closed', ...fix } : readIssue(id)
+      );
+    }
+
+    /** @param {string} sha */
+    const receipt = (sha) => ({
+      metadata: { exec_receipt: `main:quick_fix_default@${sha}` }
+    });
+
+    test('세션이 직접 반영한 수정의 커밋과 배포가 확인되면 한 번 재실행한다', async () => {
+      const { repo, landed } = sessionRepo();
+      const env = failureEnv({
+        gitRun: gitIn(repo),
+        runDeployEffect: running(landed)
+      });
+      await waitForClosedFix(env, receipt(landed));
+
+      await Promise.all([
+        env.scheduler.reconcileInteractiveSessions(WS),
+        env.scheduler.reconcileInteractiveSessions(WS)
+      ]);
+      await flush();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.exits.retryCleanup).toHaveBeenCalledTimes(1);
+      expect(env.store.snapshot(WS).fix_waits.F1.state).toBe('passed');
+    });
+
+    test('재시작한 뒤에는 이미 쓴 재실행을 반복하지 않는다', async () => {
+      const { repo, landed } = sessionRepo();
+      const options = {
+        gitRun: gitIn(repo),
+        runDeployEffect: running(landed)
+      };
+      const env = failureEnv({
+        ...options,
+        exits: { retryCleanup: vi.fn(() => new Promise(() => {})) }
+      });
+      await waitForClosedFix(env, receipt(landed));
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const restarted = failureEnv(options);
+
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+
+      expect(env.exits.retryCleanup).toHaveBeenCalledTimes(1);
+      expect(restarted.exits.retryCleanup).not.toHaveBeenCalled();
+    });
+
+    test('닫는 줄의 착지 커밋을 영수증 없는 수정의 근거로 읽는다', async () => {
+      const { repo, landed } = sessionRepo();
+      const env = failureEnv({
+        gitRun: gitIn(repo),
+        runDeployEffect: running(landed)
+      });
+      await waitForClosedFix(env, {
+        close_reason: `착지 ${landed} · 배포 deployed`
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+
+      expect(env.exits.retryCleanup).toHaveBeenCalledTimes(1);
+    });
+
+    test('형식이 깨진 영수증의 커밋으로는 재실행하지 않는다', async () => {
+      const { repo, landed } = sessionRepo();
+      const env = failureEnv({
+        gitRun: gitIn(repo),
+        runDeployEffect: running(landed)
+      });
+      await waitForClosedFix(env, {
+        metadata: { exec_receipt: `invalid@${landed}` },
+        close_reason: `착지 ${landed}`
+      });
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+
+      expect(env.store.snapshot(WS).fix_waits.F1.exhausted_reason).toBe(
+        '착지 확인 불가 · 반영 커밋 기록 형식 오류'
+      );
+      expect(env.exits.retryCleanup).not.toHaveBeenCalled();
+    });
+
+    test('확인하는 동안 48시간이 지나면 재실행하지 않는다', async () => {
+      const { repo, landed } = sessionRepo();
+      /** @type {ReturnType<typeof failureEnv>} */
+      let env;
+      env = failureEnv({
+        gitRun: gitIn(repo),
+        runDeployEffect: async () => {
+          env.setTime(1000 + 48 * 3600000);
+          return running(landed)();
+        }
+      });
+      await waitForClosedFix(env, receipt(landed));
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.store.snapshot(WS).fix_waits.F1).toMatchObject({
+        state: 'exhausted',
+        exhausted_reason: '48시간 초과'
+      });
+      expect(env.exits.retryCleanup).not.toHaveBeenCalled();
+    });
+
+    test('배포를 선언하지 않은 저장소는 원격 반영만으로 재실행한다', async () => {
+      const { repo, landed } = sessionRepo({ deploy: false });
+      const env = failureEnv({ gitRun: gitIn(repo) });
+      await waitForClosedFix(env, receipt(landed));
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+
+      expect(env.exits.retryCleanup).toHaveBeenCalledTimes(1);
+    });
+
+    test('커밋을 포함한 Worker 배포 성공을 배포 근거로 읽는다', async () => {
+      const { repo, landed } = sessionRepo();
+      const env = failureEnv({
+        gitRun: gitIn(repo),
+        runDeployEffect: async () => ({ code: 1, stdout: '', stderr: '' }),
+        patch: () => ({
+          repo_operations: {
+            later: {
+              kind: 'deploy',
+              state: 'succeeded',
+              target_sha: landed,
+              log_path: '/log',
+              finished_at: 1,
+              subjects: [{ bead_id: 'UI-other', merged_sha: landed }]
+            }
+          }
+        })
+      });
+      await waitForClosedFix(env, receipt(landed));
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+
+      expect(env.exits.retryCleanup).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+      ['원격에 없는 커밋', '원격 기준 브랜치에 없는 커밋'],
+      ['이전 판본만 배포됨', '배포 미확인'],
+      ['배포 조회 실패', '배포 미확인'],
+      ['원격 조회 실패', '원격 기준 브랜치 조회 실패'],
+      ['포함 여부 조회 실패', '반영 조회 실패']
+    ])('%s이면 재실행하지 않고 단계를 남긴다', async (label, detail) => {
+      const { repo, base, landed, unpushed } = sessionRepo();
+      const env = failureEnv({
+        gitRun: gitIn(
+          repo,
+          (args) =>
+            (label === '원격 조회 실패' && args[0] === 'fetch') ||
+            (label === '포함 여부 조회 실패' && args[0] === 'merge-base')
+        ),
+        runDeployEffect:
+          label === '배포 조회 실패'
+            ? async () => ({ code: 1, stdout: '', stderr: 'down' })
+            : running(label === '이전 판본만 배포됨' ? base : landed)
+      });
+      await waitForClosedFix(
+        env,
+        receipt(label === '원격에 없는 커밋' ? unpushed : landed)
+      );
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.store.snapshot(WS).fix_waits.F1).toMatchObject({
+        state: 'exhausted',
+        exhausted_reason: `착지 확인 불가 · ${detail}`
+      });
+      expect(env.exits.retryCleanup).not.toHaveBeenCalled();
+    });
+
+    test.each(['no-delta: 이미 반영됨', '폐기: 재현되지 않음'])(
+      '반영 커밋이 있어도 %s로 닫혔으면 재실행하지 않는다',
+      async (close_reason) => {
+        const { repo, landed } = sessionRepo();
+        const env = failureEnv({
+          gitRun: gitIn(repo),
+          runDeployEffect: running(landed)
+        });
+        await waitForClosedFix(env, { ...receipt(landed), close_reason });
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await flush();
+
+        expect(env.store.snapshot(WS).fix_waits.F1.exhausted_reason).toBe(
+          '착지 없이 닫힘'
+        );
+        expect(env.exits.retryCleanup).not.toHaveBeenCalled();
+      }
+    );
+
+    test('확인하는 동안 사람이 끝낸 대기를 소진으로 덮지 않는다', async () => {
+      const { repo, unpushed } = sessionRepo();
+      /** @type {ReturnType<typeof failureEnv>} */
+      let env;
+      const git = gitIn(repo);
+      env = failureEnv({
+        gitRun: async (/** @type {string[]} */ args) => {
+          if (args[0] === 'merge-base') {
+            env.real.clearCleanupFailure(WS, BEAD);
+          }
+          return git(args);
+        }
+      });
+      await waitForClosedFix(env, receipt(unpushed));
+
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(env.store.snapshot(WS).fix_waits.F1.state).toBe('passed');
+    });
+
+    test.each([
+      ['배포됨', 1],
+      ['이전 판본만 배포됨', 0],
+      ['재조회에서 사라짐', 0],
+      ['재조회에서 다시 열림', 0]
+    ])(
+      '대기열이 없는 다른 저장소의 수정이 %s이면 %i회 재실행한다',
+      async (label, count) => {
+        const { repo: rig, base, landed } = sessionRepo();
+        let closed = false;
+        const issue = () => ({
+          id: 'dotfiles-fix',
+          status: closed ? 'closed' : 'open',
+          ...receipt(landed)
+        });
+        const listed = () =>
+          label === '재조회에서 사라짐'
+            ? []
+            : [
+                {
+                  ...issue(),
+                  ...(label === '재조회에서 다시 열림'
+                    ? { status: 'open' }
+                    : {})
+                }
+              ];
+        const env = failureEnv({
+          gitRun: gitIn(rig),
+          runDeployEffect: running(
+            label === '이전 판본만 배포됨' ? base : landed
+          )
+        });
+        const readIssue = env.bd.readIssue;
+        env.bd.readIssue = async (id) => {
+          if (id.startsWith('dotfiles-')) {
+            throw new Error('foreign id');
+          }
+          return readIssue(id);
+        };
+        fix_query_seam.roots = [WS, rig];
+        fix_query_seam.run = async (family) =>
+          family === 'config'
+            ? { ok: true, data: { issue_prefix: 'dotfiles' } }
+            : { ok: true, data: family === 'list' ? listed() : issue() };
+        openFailureConversation(env);
+        say(env, '수정 대기 · dotfiles-fix — foreign deploy defect');
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        closed = true;
+
+        await env.scheduler.reconcileInteractiveSessions(WS);
+        await flush();
+
+        expect(env.exits.retryCleanup).toHaveBeenCalledTimes(count);
+      }
+    );
+
+    test('거절된 재실행의 사유를 재시작 뒤 이력에 남긴다', async () => {
+      const { repo, landed } = sessionRepo();
+      const env = failureEnv({
+        gitRun: gitIn(repo),
+        runDeployEffect: running(landed),
+        exits: {
+          retryCleanup: vi.fn(async () => ({
+            ok: false,
+            reason: 'deploy_lock_busy'
+          }))
+        }
+      });
+      await waitForClosedFix(env, receipt(landed));
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await flush();
+      const restarted = failureEnv();
+
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(restarted.real.snapshot(WS).fix_waits.F1).toMatchObject({
+        state: 'exhausted',
+        exhausted_reason: '재실행 거절 · deploy_lock_busy'
+      });
+      expect(restarted.timeline.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          summary: '수정 대기 종료 · 재실행 거절 · deploy_lock_busy'
+        })
+      );
+    });
   });
 
   test('ends fix wait after a human retry passes without a second rerun', async () => {
@@ -67707,7 +68148,7 @@ describe('scheduler quick_fix landing deploy failure (UI-1fss §4.1-4.2)', () =>
 
       expect(env.store.snapshot(WS).fix_waits.S1).toMatchObject({
         state: 'exhausted',
-        exhausted_reason: '재실행 거절'
+        exhausted_reason: '재실행 거절 · head_mismatch'
       });
     });
 

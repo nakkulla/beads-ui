@@ -112,6 +112,7 @@ import {
   timingLadder,
   timingSeconds
 } from '../timing-settings.js';
+import { parseExecReceipt } from '../workflow-enrich.js';
 import {
   WORKSPACE_ACCOUNTS_KV_KEY,
   normalizeWorkspaceAccounts
@@ -156,6 +157,7 @@ import {
   withBalanceRunner
 } from './balance-runtime.js';
 import { observeBaseDrift } from './base-drift.js';
+import { createBdMetadata } from './bd-metadata.js';
 import {
   observeClaudeEffort as defaultObserveClaudeEffort,
   observeClaudeSubagentEffort as defaultObserveClaudeSubagentEffort
@@ -205,6 +207,7 @@ import {
 import { freshAnswer, holdBoundary } from './conversation-reentry.js';
 import { cpuStart } from './cpu-start.js';
 import * as default_delegation_monitor from './delegation-monitor.js';
+import { queryDeployEffect } from './deploy-effect.js';
 import { difficultyBead, recommendationEnv } from './difficulty.js';
 import { discardOperationActive } from './discard-phase.js';
 import { errorDetail } from './error-detail.js';
@@ -330,11 +333,13 @@ import {
   RECEIPT_METADATA_KEYS,
   blockingReceiptCodes,
   checkReceipts,
+  parseUnitReceipts,
   receiptDefaultsFrom,
   receiptLineageForAttempt,
   receiptProbeError
 } from './receipt-check.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
+import { resolveRepoOps } from './repo-ops-resolver.js';
 import {
   resolutionCompleted,
   resolutionMarker,
@@ -470,6 +475,7 @@ import {
   queueFilePath,
   usageReceiptInboxDir
 } from './state-paths.js';
+import { resolveTargetBase } from './target-base.js';
 import {
   clearConversationOpening,
   recoverConversationOpening
@@ -619,6 +625,41 @@ const PRIOR_WINDOW_DELAY_MS = 5 * 60_000;
 // and a judgment's own `bd show` wakes the bd watcher that leads to the next
 // observation, so an unthrottled retry would feed itself.
 const WAIT_RESOLVE_RETRY_MS = 60_000;
+/** How long a refused landing check of a closed fix stands before a new one. */
+const LANDING_RECHECK_MS = 60_000;
+/** Close lines of a fix that landed nothing. */
+const NO_LANDING_CLOSE = /^(refuted:|no-delta:|폐기)/;
+
+/**
+ * The commits a Bead records as landed: its `exec_receipt`, which the landing
+ * tool binds to the pushed commit, else the `착지 <sha>` of its close line. Any
+ * other hash in free text may name a base or a rejected candidate. A receipt
+ * that is not wholly well-formed proves nothing, so it answers null.
+ *
+ * @param {unknown} exec_receipt
+ * @param {unknown} close_reason
+ * @returns {string[]|null}
+ */
+function recordedLandingCommits(exec_receipt, close_reason) {
+  if (typeof exec_receipt === 'string' && exec_receipt.trim()) {
+    const receipts = parseUnitReceipts(exec_receipt)?.map(
+      (item) => item.receipt
+    ) ?? [exec_receipt];
+    /** @type {string[]} */
+    const commits = [];
+    for (const receipt of receipts) {
+      const sha = parseExecReceipt(receipt)?.sha;
+      if (!sha || !/^[0-9a-f]{40}$/.test(sha)) {
+        return null;
+      }
+      commits.push(sha);
+    }
+    return commits;
+  }
+  return [
+    ...String(close_reason ?? '').matchAll(/착지 ([0-9a-f]{40})(?![0-9a-f])/g)
+  ].map((match) => match[1]);
+}
 const RESUME_HANDOFF_MAX_CHARS = 4_000;
 /**
  * Render a `closed_at` value as ISO 8601: epoch ms or a parsable string
@@ -1288,6 +1329,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   addDep?: (from_id: string, to_id: string, type: string) => Promise<void>,
  *   readyBeadIds?: () => Promise<Set<string>>
  * }} bd
+ * @property {Parameters<typeof queryDeployEffect>[0]['run']} [runDeployEffect]
  * @property {Parameters<typeof reserveToolRepair>[3]} [toolRepairIO]
  * `comment` is OPTIONAL because a scheduler built without it — every existing
  * unit test — must settle failures identically and simply post nothing
@@ -18544,35 +18586,41 @@ export function createScheduler(deps) {
         if (!found || found.issue.status !== 'closed') {
           continue;
         }
-        exhausted = repairLandingRefusal(
+        exhausted = await repairLandingRefusal(
           workspace,
           wait.rig,
           wait.bead_id,
           found.issue
         );
+        // Git and deployment reads take time: a person may have retried or
+        // replaced this wait meanwhile, and that newer record stands.
+        const current = deps.store.snapshot(workspace);
+        const live = current.fix_waits[bead_id];
+        if (
+          live?.state !== 'waiting' ||
+          live.entered_at !== wait.entered_at ||
+          selfRepairFailureIdentity(current, bead_id, workspace) !== identity ||
+          deployInFlightFor(current.repo_operations, bead_id) ||
+          Object.values(current.attempts).some(
+            (row) => row.bead_id === bead_id && row.status === 'running'
+          )
+        ) {
+          continue;
+        }
         if (exhausted === null) {
-          const current = deps.store.snapshot(workspace);
           const manual_id = repoOperationIdOf(bead_id);
           const requests =
             /** @type {import('./queue-store.js').ManualDeployRequest[]} */ (
               current.manual_deploy_requests || []
             );
           if (
-            current.fix_waits[bead_id]?.state !== 'waiting' ||
-            current.fix_waits[bead_id]?.entered_at !== wait.entered_at ||
-            selfRepairFailureIdentity(current, bead_id, workspace) !==
-              identity ||
-            deployInFlightFor(current.repo_operations, bead_id) ||
-            (manual_id !== null &&
-              requests.some(
-                (row) =>
-                  row.repo_id === current.repo_operations[manual_id]?.repo_id &&
-                  !row.execution_id &&
-                  row.cancelled_at === undefined &&
-                  !row.failure
-              )) ||
-            Object.values(current.attempts).some(
-              (row) => row.bead_id === bead_id && row.status === 'running'
+            manual_id !== null &&
+            requests.some(
+              (row) =>
+                row.repo_id === current.repo_operations[manual_id]?.repo_id &&
+                !row.execution_id &&
+                row.cancelled_at === undefined &&
+                !row.failure
             )
           ) {
             continue;
@@ -18613,6 +18661,10 @@ export function createScheduler(deps) {
               ? { rerun_from_operation_id: rerun_from }
               : {})
           };
+          // The reads above can outlast the wait's limit; the next pass ends it.
+          if (now() - wait.entered_at >= FIX_WAIT_LIMIT_MS) {
+            continue;
+          }
           if (!deps.store.recordFixWait(workspace, bead_id, rerunning).ok) {
             continue;
           }
@@ -18665,7 +18717,7 @@ export function createScheduler(deps) {
               if (!result?.ok && !successor_ran) {
                 deps.store.recordFixWait(workspace, bead_id, {
                   ...rerunning,
-                  exhausted_reason: '재실행 거절'
+                  exhausted_reason: `재실행 거절 · ${result?.reason || '사유 미기록'}`
                 });
               } else if (repoOperationIdOf(bead_id) !== null) {
                 const operation = fixWaitManualOperation(
@@ -18680,10 +18732,10 @@ export function createScheduler(deps) {
                   });
                 }
               }
-            } catch {
+            } catch (error) {
               deps.store.recordFixWait(workspace, bead_id, {
                 ...rerunning,
-                exhausted_reason: '재실행 실패'
+                exhausted_reason: `재실행 실패 · ${errorDetail(error)}`
               });
             } finally {
               fix_wait_flights.delete(flight);
@@ -23984,12 +24036,50 @@ export function createScheduler(deps) {
   }
 
   /**
+   * When each fix was last refused for a tool-fix resume, by rig and Bead.
+   *
+   * @type {Map<string, number>}
+   */
+  const landing_refused_at = new Map();
+
+  /**
+   * The landing refusal of a tool-fix resume. That path asks on every tick, and
+   * each check fetches and may query the deployed service, so a refusal stands
+   * for {@link LANDING_RECHECK_MS}. A fix wait ends on its answer and always
+   * checks afresh instead.
+   *
    * @param {string} workspace
    * @param {string} rig
    * @param {string} repair_id
    * @param {any} issue
    */
-  function repairLandingRefusal(workspace, rig, repair_id, issue) {
+  async function toolFixUnlanded(workspace, rig, repair_id, issue) {
+    const key = `${rig}:${repair_id}`;
+    const refused_at = landing_refused_at.get(key);
+    if (refused_at !== undefined && now() - refused_at < LANDING_RECHECK_MS) {
+      return true;
+    }
+    if (await repairLandingRefusal(workspace, rig, repair_id, issue)) {
+      landing_refused_at.set(key, now());
+      return true;
+    }
+    landing_refused_at.delete(key);
+    return false;
+  }
+
+  /**
+   * Why a closed fix does not count as landed, or null when it does. The
+   * Worker's own done row and deployment are read first; a fix a session
+   * finished itself leaves neither, so its recorded commit is checked against
+   * the remote base and the deployment (UI-uxp9).
+   *
+   * @param {string} workspace
+   * @param {string} rig
+   * @param {string} repair_id
+   * @param {any} issue
+   * @returns {Promise<string|null>}
+   */
+  async function repairLandingRefusal(workspace, rig, repair_id, issue) {
     /** @type {any} */
     let fix_queue = null;
     try {
@@ -23997,8 +24087,11 @@ export function createScheduler(deps) {
         rig === workspace
           ? deps.store.snapshot(workspace)
           : JSON.parse(nodeFs.readFileSync(queueFilePath(rig), 'utf8'));
-    } catch {
-      return '착지 확인 불가';
+    } catch (error) {
+      // A rig the Worker never ran in has no queue file: an empty queue.
+      if (/** @type {any} */ (error)?.code !== 'ENOENT') {
+        return '착지 확인 불가 · 대기열 조회 실패';
+      }
     }
     const done = fix_queue?.done?.find(
       (/** @type {any} */ row) => row.bead_id === repair_id
@@ -24006,6 +24099,9 @@ export function createScheduler(deps) {
     const discarded = Object.values(fix_queue?.discard_operations || {}).some(
       (/** @type {any} */ row) => row.bead_id === repair_id
     );
+    if (NO_LANDING_CLOSE.test(issue.close_reason || '') || discarded) {
+      return '착지 없이 닫힘';
+    }
     const landed =
       !!done &&
       Object.values(fix_queue?.repo_operations || {}).some(
@@ -24020,12 +24116,131 @@ export function createScheduler(deps) {
               /^[0-9a-f]{40}$/i.test(subject.merged_sha)
           )
       );
-    if (/^(refuted:|no-delta:)/.test(issue.close_reason || '') || discarded) {
-      return '착지 없이 닫힘';
-    } else if (!landed) {
-      return '착지 확인 불가';
+    if (landed) {
+      return null;
     }
-    return null;
+    let fix = issue;
+    if (rig !== workspace) {
+      // The foreign status reader answers no metadata, so read the whole issue
+      // and judge its receipt and close line from that one answer.
+      try {
+        const bd =
+          deps.toolRepairIO?.bdFor?.(rig) ?? createBdMetadata({ cwd: rig });
+        fix = await bd.findIssue(repair_id);
+      } catch {
+        fix = null;
+      }
+      if (fix?.status !== 'closed') {
+        return '착지 확인 불가 · 이슈 조회 실패';
+      }
+      if (NO_LANDING_CLOSE.test(fix.close_reason || '')) {
+        return '착지 없이 닫힘';
+      }
+    }
+    const commits = recordedLandingCommits(
+      fix.metadata?.exec_receipt,
+      fix.close_reason
+    );
+    if (commits === null) {
+      return '착지 확인 불가 · 반영 커밋 기록 형식 오류';
+    }
+    if (commits.length === 0) {
+      return '착지 확인 불가 · 반영 커밋 기록 없음';
+    }
+    /** @type {string|null} */
+    let gap;
+    try {
+      gap = await sessionLandingGap(rig, commits, fix_queue);
+    } catch (error) {
+      log('landing check failed for %s: %o', repair_id, error);
+      gap = '반영 조회 실패';
+    }
+    return gap === null ? null : `착지 확인 불가 · ${gap}`;
+  }
+
+  /**
+   * What is missing before session-landed commits count as delivered: every
+   * commit on the remote base and, where that base declares a deployment, a
+   * successful one that contains them. A failed read throws or names its step.
+   *
+   * @param {string} rig
+   * @param {string[]} commits
+   * @param {any} fix_queue
+   * @returns {Promise<string|null>}
+   */
+  async function sessionLandingGap(rig, commits, fix_queue) {
+    const { gitRun } = deps;
+    if (typeof gitRun !== 'function') {
+      return '반영 조회 실패';
+    }
+    /**
+     * @param {string[]} ancestors
+     * @param {string} descendant
+     */
+    const contains = async (ancestors, descendant) => {
+      for (const sha of ancestors) {
+        const { code } = await gitRun(
+          ['merge-base', '--is-ancestor', sha, descendant],
+          { cwd: rig }
+        );
+        if (code !== 0) {
+          // Exit 1 is git's "no"; 128 is an unknown commit, so not landed here.
+          if (code !== 1 && code !== 128) {
+            throw new Error(`merge-base exited ${code}`);
+          }
+          return false;
+        }
+      }
+      return true;
+    };
+    const base = await resolveTargetBase({ repo: rig, gitRun });
+    if (!base.ok || base.local_only) {
+      return '원격 기준 브랜치 조회 실패';
+    }
+    if (!(await contains(commits, base.base_oid))) {
+      return '원격 기준 브랜치에 없는 커밋';
+    }
+    const policy = await resolveRepoOps({
+      repo: rig,
+      sha: base.base_oid,
+      gitRun
+    });
+    if ('ok' in policy) {
+      return '배포 선언 조회 실패';
+    }
+    if (policy.deploy === null) {
+      return null;
+    }
+    // Deployments only move forward, so the newest success covers the most.
+    const deployed = Object.values(fix_queue?.repo_operations || {})
+      .filter(
+        (/** @type {any} */ row) =>
+          row.kind === 'deploy' &&
+          row.state === 'succeeded' &&
+          !!row.log_path &&
+          !row.deploy_evidence_invalid &&
+          /^[0-9a-f]{40}$/.test(row.target_sha || '')
+      )
+      .sort(
+        (/** @type {any} */ a, /** @type {any} */ b) =>
+          (b.finished_at || 0) - (a.finished_at || 0)
+      )[0];
+    if (deployed && (await contains(commits, deployed.target_sha))) {
+      return null;
+    }
+    // A session's own deployment is in no queue; ask the service itself.
+    const effect = await queryDeployEffect({
+      repo: rig,
+      tip_sha: base.base_oid,
+      script_path: policy.deploy.script,
+      gitRun,
+      run: deps.runDeployEffect
+    });
+    return effect &&
+      (await contains(commits, effect.commit)) &&
+      (await contains([effect.commit], base.base_oid))
+      ? null
+      : '배포 미확인';
   }
 
   /**
@@ -34515,12 +34730,12 @@ export function createScheduler(deps) {
       if (
         !fix ||
         fix.issue.status !== 'closed' ||
-        repairLandingRefusal(workspace, rig, tool_fix_id, fix.issue) ||
         !issue?.dependencies?.some(
           (/** @type {any} */ edge) =>
             edge.id === tool_fix_id && edge.dependency_type === 'blocks'
         ) ||
-        (await unresolvedBlockersOf(workspace, issue))?.length !== 0
+        (await unresolvedBlockersOf(workspace, issue))?.length !== 0 ||
+        (await toolFixUnlanded(workspace, rig, tool_fix_id, fix.issue))
       ) {
         return { ok: false, reason: 'prerequisite_unmet' };
       }
