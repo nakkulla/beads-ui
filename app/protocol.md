@@ -1952,6 +1952,7 @@ Repeating an unchanged setting consumes no revision.
 | `POST /api/worker/queue/place`                   | `{ root_dir, bead_id, expected_revision, lane?, index? }` | `{ ok:true, applied:true, lane, index, revision }`                                             |
 | `POST /api/worker/queue/remove`                  | `{ root_dir, bead_id, expected_revision }`                | `{ ok:true, applied:true, revision }`                                                          |
 | `POST /api/worker/repo-operations/cancel`        | `{ root_dir, operation_id, expected_revision }`           | `{ ok:true, applied:true, revision }`                                                          |
+| `POST /api/worker/force`                         | [강제 요청](#강제-요청) 필드. `expected_revision` 없음    | `{ ok:true, outcome, steps, skipped_checks, queue, … }`                                        |
 
 `lanes`는 병렬 레인부터 직렬 레인 순으로 나열한 `{ id, entries }[]`다.
 `running`과 `pr_wait`는 `{ bead_id, serial_lane_id }[]`이며 병렬·기존 기록의
@@ -2064,6 +2065,74 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 `base_fetch_failed`, `not_in_base`, `base_check_failed`, `bd_read_failed`,
 `bd_close_failed`, `action_in_flight`, `no_attachment`, `error`. 충돌 시 새
 버전으로 자동 재전송하지 않는다.
+
+#### 강제 요청
+
+사람이 요청한 정리·재시도·확정을 한 주소로 받는다. 세션은
+`POST /api/worker/force`를, 화면 클릭은 WebSocket `worker-force`를 쓰고 같은
+처리기가 둘을 처리한다. 평소 거절 사유가 되던 조건은 먼저 치우고 진행하므로
+`refused`라는 결과는 없다. 조작 목록의 정본은 `server/worker/force/exits.js`다.
+
+요청 필드:
+
+| 필드           | 뜻                                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------- |
+| `request_id`   | 호출자가 만든 고유 값 (`[A-Za-z0-9._:-]` 8~128자). 사람의 요청 한 번이 값 하나다                        |
+| `root_dir`     | 저장소 절대 경로. WebSocket에서는 생략하면 연결된 저장소다                                              |
+| `target`       | `{ kind, … }`. 종류마다 식별자가 다르다 (아래 표)                                                       |
+| `action`       | 그 종류의 조작 이름                                                                                     |
+| `actor`        | `{ kind: "click" }`(WebSocket 전용) 또는 `{ kind: "session", session_ref }`                             |
+| `reason`       | 사람이 읽는 사유 한 줄. 세션과 `patch`는 필수                                                           |
+| `pin`          | `merge`와 리뷰 보류 `release`는 `{ pr_number, head_sha }`, `interrupt`는 `{ operation_id, generation }` |
+| `interrupt`    | `true`면 `pin`이 가리키는 실행을 끝내고 진행한다                                                        |
+| `path`·`value` | `patch` 전용. 문자열 배열 경로와 새 값                                                                  |
+
+| `target.kind`    | 식별자             | `action`                                |
+| ---------------- | ------------------ | --------------------------------------- |
+| `attempt`        | `attempt_id`       | `end`, `resume`, `discard`              |
+| `bead`           | `bead_id`          | `clear`, `pass`, `fail`, `skip`         |
+| `queue_entry`    | `bead_id`          | `remove`, `start`                       |
+| `prerequisite`   | `bead_id`          | `skip`                                  |
+| `provider_hold`  | `runner`           | `release`                               |
+| `review_hold`    | `bead_id`          | `release`                               |
+| `pr_wait`        | `bead_id`          | `merge`, `settle`, `remove`             |
+| `repo_operation` | `operation_id`     | `run`, `pass`, `fail`, `skip`, `cancel` |
+| `cleanup`        | `bead_id`          | `run`, `skip`                           |
+| `discard`        | `operation_id`     | `abandon`, `finish`                     |
+| `conversation`   | `conversation_key` | `settle`                                |
+| `external_wait`  | `wait_id`          | `resume`, `end`                         |
+| `queue`          | 없음               | `patch`                                 |
+
+`bead`의 `pass`·`fail`·`skip`은 여러 Bead가 함께 걸린 저장소 작업에서 그 Bead의
+연결에만 적용한다. 어느 작업인지 `operation_id`로 지정하고, 생략하면 그 Bead의
+가장 최근 작업이다. 작업 전체에 적용하려면 `repo_operation`을 대상으로 한다.
+
+응답:
+
+- `outcome`: `applied`(끝까지 처리), `started`(배포·검증·머지를 시작함),
+  `queued`(실행 중인 작업 뒤에 세움), `failed`(처리 중 실제 실패).
+- `steps`: `{ step, result, reason? }[]`. `result`는 `ok`, `skipped`(이미 된
+  일), `unconfirmed`(확인하지 못하고 진행), `failed`다.
+- `skipped_checks`: 이 요청이 건너뛴 평소 조건의 이름들.
+- `failure`: 실패한 단계와 사유 `{ step, reason }`, 아니면 `null`.
+- `waiting_for`: `queued`일 때 앞선 실행
+  `{ operation_id, generation, kind, bead_ids }`. 이 값을 `pin`에 담아
+  `interrupt: true`로 다시 보내면 그 실행을 끝내고 진행한다.
+- `notes`: 사람이 확인해야 하는 줄. 예: 배포를 중간에 끊은 경우.
+- `history`: 이력 기록 결과 `ok` 또는 `failed`. 조작 결과는 바꾸지 않는다.
+- `queue`: 처리 뒤 대기열. REST는 `GET /api/worker/queue`와 같은 모양이다.
+
+같은 `request_id`를 다시 보내면 새로 실행하지 않고 저장된 결과를 돌려주거나
+서버가 멈춘 단계부터 잇는다. 같은 `request_id`에 다른 내용이 오면
+`bad_request`다. 요청 자체가 잘못된 경우(모르는 대상·조작, 없는 식별자, 사유나
+`pin` 누락, 호출자 검사 불통과)만 `bad_request`이고, REST는 `code`에,
+WebSocket은 `error.details.code`에 이유 코드를 싣는다. REST로 온 `click`, 세션
+참조 없는 세션 요청, 실행 중인 무인 시도의 세션 참조가 호출자 검사에 걸린다.
+
+화면 클릭은 `expected_revision`을 함께 보낸다. 고른 대상이 그 사이 바뀌었으면
+`{ applied: false, conflict: true, reason: "selection_changed" }`로 답하고
+적용하지 않는다. 세션 호출은 판본을 대조하지 않고 최신 상태에 적용하며 `pin`만
+대조한다.
 
 #### 대기 중인 검증·배포 취소
 

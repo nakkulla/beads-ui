@@ -199,7 +199,7 @@ export function createDiscardCoordinator(deps, options = {}) {
 
   /**
    * @param {any} operation
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    * @param {any} [patch]
    */
   function advance(operation, next_phase, patch = {}) {
@@ -1747,7 +1747,7 @@ export function createDiscardCoordinator(deps, options = {}) {
    * @param {any} operation
    * @param {string} branch
    * @param {string|null} expected_sha
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    * @param {string} receipt
    */
   async function rollbackRemoveLocalRef(
@@ -1797,7 +1797,7 @@ export function createDiscardCoordinator(deps, options = {}) {
    * @param {any} operation
    * @param {string} branch
    * @param {string|null} expected_sha
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    * @param {string} receipt
    */
   async function rollbackRemoveRemoteRef(
@@ -2142,7 +2142,7 @@ export function createDiscardCoordinator(deps, options = {}) {
 
   /**
    * @param {any} operation
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    */
   async function deletePhaseChildren(operation, next_phase) {
     const snapshot = operation.source_snapshot?.phase_children;
@@ -2241,7 +2241,7 @@ export function createDiscardCoordinator(deps, options = {}) {
 
   /**
    * @param {any} operation
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    */
   async function resetParent(operation, next_phase) {
     const baseline = operation.source_snapshot?.parent_authority;

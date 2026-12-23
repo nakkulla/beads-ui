@@ -27543,8 +27543,10 @@ export function createScheduler(deps) {
         record,
         deps.store.snapshot(workspace).interactive_sessions[key]
       );
-      // A merged PR releases the resolver's ownership but leaves the conversation open.
-      if (record.settled_by === 'merged') {
+      // A merged PR releases the resolver's ownership but leaves the
+      // conversation open. A person's forced settlement does the same: it ends
+      // the record, never the window (worker-force-api §2).
+      if (record.settled_by === 'merged' || record.settled_by === 'forced') {
         continue;
       }
       if (record.state === 'exiting') {

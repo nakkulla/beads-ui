@@ -91,6 +91,8 @@ import { createDiscardCoordinator } from './discard-coordinator.js';
 import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { createOwnerLiveness } from './external-wait/session-resume.js';
+import { createForceHandler } from './force/handler.js';
+import { unattendedSessions } from './force/request.js';
 import {
   applyForeignBlockerCleanup,
   cachedIssuePrefixFor,
@@ -3933,6 +3935,13 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
   void att.scheduler.rescanWaiting(key).catch((err) => {
     log('startup waiting rescan failed for %s: %o', key, err);
   });
+  // A forced request saved behind a running script outlives the restart. The
+  // repository operations it waits on were reconciled above.
+  void forceHandlerOf(key)
+    .drain()
+    .catch((err) => {
+      log('startup force requests failed for %s: %o', key, err);
+    });
 }
 
 /**
@@ -5210,6 +5219,70 @@ export async function reviseApproveWorkerBead(workspace_root, bead_id) {
 }
 
 /**
+ * One force handler per workspace (worker-force-api §1). Unlike the actions
+ * above it also answers a workspace with no attachment: the exits that only
+ * touch the queue store work there, and one that needs a missing part fails
+ * naming the step. Rebuilt when the runtime's store is.
+ *
+ * @type {Map<string, { store: unknown, handler: import('./force/handler.js').ForceHandler, stop: () => void }>}
+ */
+const FORCE_HANDLERS = new Map();
+
+/** @param {string} key */
+function forceHandlerOf(key) {
+  const runtime = getWorkerRuntime();
+  const store = runtime.queueStore;
+  const cached = FORCE_HANDLERS.get(key);
+  if (cached?.store === store) {
+    return cached.handler;
+  }
+  cached?.stop();
+  const handler = createForceHandler({
+    workspace: key,
+    store,
+    runtime: () => runtime,
+    attachment: () => ATTACHMENTS.get(key) ?? null,
+    // A Worker run of one repository can reach any repository's address.
+    runningSessions: () =>
+      [...new Set([key, ...ATTACHMENTS.keys()])].flatMap((root) =>
+        unattendedSessions(store.snapshot(root))
+      ),
+    ports: () => ({
+      externalPr: (bead_id) => !!runtime.externalPrs.get(key, bead_id),
+      externalWait: (wait_id) => {
+        const record = runtime.externalWait.get(key, wait_id);
+        return 'bead_id' in record ? { bead_id: record.bead_id } : null;
+      }
+    }),
+    notifyChanged: emitQueueChanged
+  });
+  const drain = () => {
+    handler.drain().catch((err) => {
+      log('queued force requests failed for %s: %o', key, err);
+    });
+  };
+  const stop = onQueueChanged((changed) => {
+    if (keyFor(changed) === key) {
+      queueMicrotask(drain);
+    }
+  });
+  FORCE_HANDLERS.set(key, { store, handler, stop });
+  return handler;
+}
+
+/**
+ * Handle one forced request (worker-force-api §1).
+ *
+ * @param {string} workspace_root
+ * @param {unknown} body
+ * @param {'rest'|'ws'} channel
+ * @returns {Promise<import('./force/handler.js').ForceAnswer>}
+ */
+export function forceWorker(workspace_root, body, channel) {
+  return forceHandlerOf(keyFor(workspace_root)).request(body, channel);
+}
+
+/**
  * Test hook: register a (fake) attachment so the ws-handler wiring can be
  * exercised without a real spawn.
  *
@@ -5282,6 +5355,10 @@ export function __resetWorkerAttachmentsForTest() {
   }
   ATTACHMENTS.clear();
   ATTACHMENT_STARTUPS.clear();
+  for (const { stop } of FORCE_HANDLERS.values()) {
+    stop();
+  }
+  FORCE_HANDLERS.clear();
   __resetRecordMigrationPendingForTest();
   unattachedAdmissionCheck = checkUnattachedWorkerAdmission;
 }

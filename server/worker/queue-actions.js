@@ -206,6 +206,22 @@ export function targetKeys(id) {
  */
 export function actionKeys(queue, type, payload) {
   switch (type) {
+    case 'worker-force': {
+      // The facts of whatever the click named, so one that arrives after the
+      // target was cancelled or replaced asks for a new choice.
+      const target = payload.target ?? {};
+      const bead_id =
+        target.bead_id ??
+        queue.attempts[target.attempt_id]?.bead_id ??
+        queue.discard_operations[target.operation_id]?.bead_id ??
+        queue.interactive_sessions[target.conversation_key]?.bead_id;
+      return [
+        ...(typeof bead_id === 'string' && bead_id ? targetKeys(bead_id) : []),
+        ...(Object.hasOwn(queue.repo_operations, String(target.operation_id))
+          ? ['operation:' + target.operation_id]
+          : [])
+      ];
+    }
     case 'worker-queue-set-slots':
       return ['slots'];
     case 'worker-queue-toggle':

@@ -673,7 +673,7 @@
  * @property {number} launched_at
  * @property {number|null} last_seen_alive_at
  * @property {number|null} settled_at
- * @property {'done'|'discard'|'bd_closed'|'merged'|null} settled_by
+ * @property {'done'|'discard'|'bd_closed'|'merged'|'forced'|null} settled_by
  * @property {'live'|'exiting'} state
  * @property {number|null} exit_requested_at
  * @property {number|null} defer_since
@@ -869,6 +869,20 @@
  * @property {Record<string, import('./session-inquiry/contract.js').SessionInquiry>} session_inquiries -
  * Bead-less session-owned human-needed rows, keyed by row id (UI-gske §3.1).
  * Closed rows stay; nothing deletes them.
+ * @property {Record<string, import('./force/records.js').ForceRequestRecord>} force_requests -
+ * Forced requests by request id (worker-force-api §1): what was asked, the
+ * steps already done and the result, so a resent or restarted request goes on
+ * where it stopped. Finished ones are capped.
+ * @property {import('./force/records.js').ForcePatchEntry[]} force_patches -
+ * The ledger of direct state edits (§3 `patch`), written with each edit.
+ * @property {Record<string, import('./force/records.js').ProcessUnconfirmed>} process_unconfirmed -
+ * Beads whose closed attempt may still have a process in their work folder.
+ * No run of the Bead starts while its record stands (§2).
+ * @property {Record<string, import('./force/records.js').DroppedPr>} dropped_prs -
+ * PRs whose row a person took down, by bead. The PR list read never draws the
+ * same PR again; a new PR or an explicit placement drops the record (§3).
+ * @property {Record<string, import('./force/records.js').ReviewWaiver>} review_waivers -
+ * The review condition passed for one commit of one PR, by bead (§3).
  * @property {number} revision - CAS counter; bumped on every mutation.
  * @property {Record<string,string>} [difficulty_policy]
  * @property {boolean} auto_advance - Whether the scheduler may start sessions.
@@ -1203,7 +1217,7 @@
  * @property {string} script_mode
  * @property {string} script_blob_sha
  * @property {'queued'|'running'|'succeeded'|'failed'|'retry_pending'|'cancelled'} state
- * @property {'user_request'|'deploy_skipped'|'newer_verify'} [cancellation_reason]
+ * @property {'user_request'|'deploy_skipped'|'newer_verify'|'forced_interrupt'} [cancellation_reason] - `forced_interrupt` is a run a forced request ended to go ahead of it (worker-force-api §2); it is never retried automatically.
  * @property {{at: number, pid: number, started_at: number}} [cancel_request] - A person asked to stop this running invocation (pid, started_at bind it). It forbids the automatic script retry and survives settlement as evidence.
  * @property {true} [deploy_evidence_invalid] - Normalization lost evidence needed by deploy cards.
  * @property {import('./deploy-exclusion.js').DeployReceipt} [deploy_exclusion]
@@ -1707,6 +1721,14 @@ import {
   failedEventWords,
   failedFiles
 } from './failure-class.js';
+import {
+  normalizeDroppedPrs,
+  normalizeForcePatches,
+  normalizeForceRequests,
+  normalizeProcessUnconfirmed,
+  normalizeReviewWaivers,
+  pruneForceRequests
+} from './force/records.js';
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
 import { hubWindowPending } from './hub-attempt.js';
 import { correctHubRetryHistory } from './hub-retry-history.js';
@@ -2151,7 +2173,7 @@ export const SESSION_DEFAULTS_MIGRATION_VERSION = 1;
 export const MIN_SLOTS = 1;
 
 /** @type {CompletionPhase[]} */
-const COMPLETION_PHASES = [
+export const COMPLETION_PHASES = [
   'gating',
   'holding',
   'merging',
@@ -2229,6 +2251,48 @@ export const COMPLETION_VERIFY_SUPPRESSED_PHASES = new Set([
 
 /** @type {NonNullable<Attempt['kind']>[]} */
 const ATTEMPT_KINDS = ['implementation', 'review_session', 'retired_kind'];
+
+/*
+ * The closed vocabularies the normalizers below read. They are exported so the
+ * force exit table (`force/exits.js`) is checked against the owner's own list:
+ * a value added here without an exit there fails the suite.
+ */
+
+/** @type {ReadonlyArray<RepoOperation['kind']>} */
+export const REPO_OPERATION_KINDS = Object.freeze(['verify', 'deploy', 'job']);
+
+/** @type {ReadonlyArray<RepoOperation['state']>} */
+export const REPO_OPERATION_STATES = Object.freeze([
+  'queued',
+  'running',
+  'succeeded',
+  'failed',
+  'retry_pending',
+  'cancelled'
+]);
+
+/** @type {ReadonlyArray<NonNullable<RepoOperation['execution_hold']>>} */
+export const REPO_OPERATION_HOLDS = Object.freeze([
+  'cleanup_unconfirmed',
+  'deployment_unconfirmed'
+]);
+
+/** @type {ReadonlyArray<NonNullable<RepoOperation['cancellation_reason']>>} */
+export const REPO_OPERATION_CANCELLATIONS = Object.freeze([
+  'user_request',
+  'deploy_skipped',
+  'newer_verify',
+  'forced_interrupt'
+]);
+
+/** @type {ReadonlyArray<InteractiveSession['kind']>} */
+export const INTERACTIVE_SESSION_KINDS = Object.freeze([
+  'resolve',
+  'inquiry',
+  'external_resume',
+  'session_lane',
+  'spec_authoring'
+]);
 
 /** @type {CompletionOperation['kind'][]} */
 const COMPLETION_OP_KINDS = ['merge_subject', 'retry_cleanup'];
@@ -3321,6 +3385,14 @@ export const TERMINAL_ATTEMPT_STATUSES = new Set([
 ]);
 
 /**
+ * Statuses of an attempt that is not over: the launch has not spawned, it
+ * runs, or a person paused it.
+ *
+ * @type {ReadonlySet<string>}
+ */
+export const OPEN_ATTEMPT_STATUSES = new Set(['pending', 'running', 'paused']);
+
+/**
  * Statuses that RELEASE a serial lane (UI-04vo §2). Deliberately NARROWER than
  * {@link TERMINAL_ATTEMPT_STATUSES}: a `failed`/`orphaned` lineage keeps its
  * lane until it merges-and-cleans or is discarded, so those two are absent
@@ -3775,6 +3847,11 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'resolve_placements',
   'authoring_placements',
   'session_inquiries',
+  'force_requests',
+  'force_patches',
+  'process_unconfirmed',
+  'dropped_prs',
+  'review_waivers',
   'merge_policy',
   'drift_policy',
   'worker_runner',
@@ -3866,6 +3943,11 @@ function emptyQueue() {
     resolve_placements: {},
     authoring_placements: {},
     session_inquiries: {},
+    force_requests: {},
+    force_patches: [],
+    process_unconfirmed: {},
+    dropped_prs: {},
+    review_waivers: {},
     repo_ops_auto_resolve: false,
     repo_ops_opt_out: { verify: false, deploy: false },
     repo_operations: {},
@@ -5789,13 +5871,9 @@ function normalizeInteractiveSessions(raw) {
       !['bead_id', 'pane_id', 'tmux_session', 'tmux_window'].every(
         (key) => typeof value[key] === 'string' && value[key].trim().length > 0
       ) ||
-      ![
-        'resolve',
-        'inquiry',
-        'external_resume',
-        'session_lane',
-        'spec_authoring'
-      ].includes(/** @type {string} */ (value.kind)) ||
+      !INTERACTIVE_SESSION_KINDS.includes(
+        /** @type {InteractiveSession['kind']} */ (value.kind)
+      ) ||
       (value.provider !== 'claude' &&
         value.provider !== 'codex' &&
         value.provider !== 'agy') ||
@@ -5880,6 +5958,7 @@ function normalizeInteractiveSessions(raw) {
       settled_at: numberOrNull('settled_at'),
       settled_by:
         value.settled_by === 'merged' ||
+        value.settled_by === 'forced' ||
         value.settled_by === 'done' ||
         value.settled_by === 'discard' ||
         value.settled_by === 'bd_closed'
@@ -7334,23 +7413,19 @@ function normalizeRepoOperation(value) {
   if (
     !isRecord(value) ||
     value.schema !== 1 ||
-    (value.kind !== 'verify' &&
-      value.kind !== 'deploy' &&
-      value.kind !== 'job') ||
+    !REPO_OPERATION_KINDS.includes(
+      /** @type {RepoOperation['kind']} */ (value.kind)
+    ) ||
     typeof value.repo_id !== 'string' ||
     typeof value.effective_base_sha !== 'string' ||
     typeof value.target_base !== 'string' ||
     typeof value.script_mode !== 'string' ||
     typeof value.script_blob_sha !== 'string' ||
-    ![
-      'queued',
-      'running',
-      'succeeded',
-      'failed',
-      'repairing',
-      'cancelled',
-      'retry_pending'
-    ].includes(String(value.state)) ||
+    // `repairing` is the retired state the read below turns into `failed`.
+    (value.state !== 'repairing' &&
+      !REPO_OPERATION_STATES.includes(
+        /** @type {RepoOperation['state']} */ (value.state)
+      )) ||
     typeof value.attempt_id !== 'string'
   ) {
     return null;
@@ -7473,7 +7548,7 @@ function normalizeRepoOperation(value) {
   return {
     schema: 1,
     repo_id: value.repo_id,
-    kind: value.kind,
+    kind: /** @type {RepoOperation['kind']} */ (value.kind),
     subjects,
     ...(value.kind === 'deploy' &&
     state === 'running' &&
@@ -7524,8 +7599,11 @@ function normalizeRepoOperation(value) {
     ...((state === 'queued' ||
       state === 'running' ||
       state === 'retry_pending') &&
-    (value.execution_hold === 'cleanup_unconfirmed' ||
-      value.execution_hold === 'deployment_unconfirmed')
+    REPO_OPERATION_HOLDS.includes(
+      /** @type {NonNullable<RepoOperation['execution_hold']>} */ (
+        value.execution_hold
+      )
+    )
       ? {
           execution_hold: /** @type {RepoOperation['execution_hold']} */ (
             value.execution_hold
@@ -7581,9 +7659,11 @@ function normalizeRepoOperation(value) {
     script_blob_sha: value.script_blob_sha.toLowerCase(),
     state: /** @type {RepoOperation['state']} */ (state),
     ...(state === 'cancelled' &&
-    (value.cancellation_reason === 'user_request' ||
-      value.cancellation_reason === 'newer_verify' ||
-      value.cancellation_reason === 'deploy_skipped')
+    REPO_OPERATION_CANCELLATIONS.includes(
+      /** @type {NonNullable<RepoOperation['cancellation_reason']>} */ (
+        value.cancellation_reason
+      )
+    )
       ? {
           cancellation_reason:
             /** @type {RepoOperation['cancellation_reason']} */ (
@@ -8909,6 +8989,11 @@ function normalizeQueue(raw) {
     }
   }
   q.session_inquiries = normalizeSessionInquiries(raw.session_inquiries);
+  q.force_requests = normalizeForceRequests(raw.force_requests);
+  q.force_patches = normalizeForcePatches(raw.force_patches);
+  q.process_unconfirmed = normalizeProcessUnconfirmed(raw.process_unconfirmed);
+  q.dropped_prs = normalizeDroppedPrs(raw.dropped_prs);
+  q.review_waivers = normalizeReviewWaivers(raw.review_waivers);
   q.repo_resolutions = normalizeResolutions(raw.repo_resolutions);
   q.resolve_openings = Object.fromEntries(
     Object.entries(
@@ -10247,7 +10332,7 @@ export function createQueueStore(options = {}) {
    * Per-workspace timelines registered by that workspace's attachment.
    *
    * @typedef {{bead_id:string, attempt_id?:string, settled?:boolean}} DoneTransition
-   * @typedef {ReturnType<typeof import('./bead-timeline.js').createBeadTimeline> & {onQueueChange?:(previous:Queue, current:Queue, attempts:Attempt[], done?:DoneTransition)=>void}} WorkspaceTimeline
+   * @typedef {ReturnType<typeof import('./bead-timeline.js').createBeadTimeline> & {onQueueChange?:(previous:Queue, current:Queue, attempts:Attempt[], done?:DoneTransition)=>void, appendRepository?:(fact:{source_event_id:string, operation:string, kind:'force_request', force:import('./bead-timeline.js').TimelineForce})=>{ok:boolean}}} WorkspaceTimeline
    */
   /** @type {Map<string, WorkspaceTimeline>} */
   const timelines = new Map();
@@ -10893,6 +10978,16 @@ export function createQueueStore(options = {}) {
       enumerable: false
     });
     Object.defineProperty(out, 'codex_limit_requests', { enumerable: false });
+    // The force API's own records. The screens read a projection of them.
+    for (const field of [
+      'force_requests',
+      'force_patches',
+      'process_unconfirmed',
+      'dropped_prs',
+      'review_waivers'
+    ]) {
+      Object.defineProperty(out, field, { enumerable: false });
+    }
     for (const { reservation } of Object.values(q.attempt_failure_resumes)) {
       const failed = reservation && q.attempts[reservation.failed_attempt_id];
       if (failed && failed.status === 'failed') {
@@ -13023,6 +13118,36 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Settle conversation records a person forced aside (worker-force-api §2).
+     * The windows stay open: `forced` is read like `merged`, as a record that
+     * no longer owns anything. A shared repository conversation also gives its
+     * group back, or the group would wait for a window nobody settles.
+     *
+     * @param {string} workspace
+     * @param {string[]} keys
+     * @returns {QueueOpResult}
+     */
+    forceSettleConversations(workspace, keys) {
+      return applyUnconditional(workspace, (next) => {
+        const at = now();
+        let changed = false;
+        for (const key of keys) {
+          const record = next.interactive_sessions[key];
+          if (!record || record.settled_at !== null) {
+            continue;
+          }
+          if (record.shared_kind) {
+            finishResolution(next, record, at);
+          }
+          record.settled_at = at;
+          record.settled_by = 'forced';
+          changed = true;
+        }
+        return changed;
+      });
+    },
+
+    /**
      * Persist only active suppression keys and return newly claimed keys.
      * Unchanged judgments do not rewrite the queue or bump its revision.
      *
@@ -13076,6 +13201,130 @@ export function createQueueStore(options = {}) {
      */
     recordTimelineEvent(workspace, input) {
       appendTimeline(workspace, input);
+    },
+
+    /**
+     * Put one forced request on the history of the Bead it belongs to, or on
+     * the repository's when it has none (worker-force-api §5). Unlike
+     * {@link recordTimelineEvent} the caller learns whether the line landed:
+     * the response says so, and nothing about the result changes.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string|null, operation_id: string|null, summary: string, force: import('./bead-timeline.js').TimelineForce }} input
+     * @returns {boolean}
+     */
+    recordForceHistory(workspace, input) {
+      const { bead_id, force } = input;
+      const seq = `force:${force.request_id}`;
+      try {
+        const timeline = timelineFor(workspace);
+        if (bead_id !== null) {
+          return (
+            timeline?.append({
+              bead_id,
+              kind: 'user_action',
+              seq,
+              summary: input.summary,
+              force
+            }).ok === true
+          );
+        }
+        const repository = /** @type {WorkspaceTimeline|null} */ (timeline);
+        return (
+          repository?.appendRepository?.({
+            source_event_id: seq,
+            operation: input.operation_id ?? 'worker-queue',
+            kind: 'force_request',
+            force
+          }).ok === true
+        );
+      } catch (error) {
+        log('force history failed for %s: %s', workspace, errorDetail(error));
+        return false;
+      }
+    },
+
+    /**
+     * Open a forced request's record before anything is done for it
+     * (worker-force-api §1). Refused when the id is already known.
+     *
+     * @param {string} workspace
+     * @param {Pick<import('./force/records.js').ForceRequestRecord, 'request_id'|'digest'|'target'|'action'|'actor'|'reason'|'pin'|'interrupt'|'path'|'value'|'skipped_checks'>} input
+     * @returns {QueueOpResult}
+     */
+    openForceRequest(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        if (Object.hasOwn(next.force_requests, input.request_id)) {
+          return false;
+        }
+        next.force_requests[input.request_id] = {
+          ...input,
+          at: now(),
+          state: 'running',
+          outcome: null,
+          steps: [],
+          failure: null,
+          waiting_for: null,
+          finished_at: null,
+          history: null
+        };
+        return true;
+      });
+    },
+
+    /**
+     * Record one step of a forced request. A step run again replaces its own
+     * line, so a resumed request keeps one line per step.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @param {import('./force/records.js').ForceStep} step
+     * @returns {QueueOpResult}
+     */
+    recordForceStep(workspace, request_id, step) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (!record || record.state === 'done') {
+          return false;
+        }
+        const index = record.steps.findIndex((item) => item.step === step.step);
+        if (index >= 0) {
+          record.steps[index] = step;
+        } else {
+          record.steps.push(step);
+        }
+        return true;
+      });
+    },
+
+    /**
+     * Move a forced request on: wait behind a running execution, start again
+     * after it, or end. A finished request never changes its result; only the
+     * history mark may still be written.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @param {Partial<Pick<import('./force/records.js').ForceRequestRecord, 'state'|'outcome'|'failure'|'waiting_for'|'history'|'notes'>>} patch
+     * @returns {QueueOpResult}
+     */
+    updateForceRequest(workspace, request_id, patch) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (
+          !record ||
+          (record.state === 'done' &&
+            Object.keys(patch).some((key) => key !== 'history'))
+        ) {
+          return false;
+        }
+        Object.assign(record, patch);
+        if (patch.state === 'done') {
+          record.waiting_for = null;
+          record.finished_at = now();
+          pruneForceRequests(next.force_requests);
+        }
+        return true;
+      });
     },
 
     /**

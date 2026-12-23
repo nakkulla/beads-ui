@@ -98,6 +98,7 @@ import {
   enqueueWorkerDirectMerge,
   enqueueWorkerManualMerge,
   enrollWorkerMergeCandidates,
+  forceWorker,
   inspectWorkerExternalWaitOwner,
   kickWorkerMergeQueue,
   observeWorkerPrs,
@@ -11275,6 +11276,81 @@ export async function handleWorkerPrWaitSettle(ws, req) {
     )
   );
   fanout(key, latest);
+}
+
+/**
+ * Handle `worker-force` (worker-force-api §1): one forced request from a
+ * person's click.
+ *
+ * The click keeps the ordinary per-target change check: one that arrives after
+ * its target was cancelled or replaced answers `selection_changed` and asks
+ * for a new choice. A request id the store already knows skips the check,
+ * because the revision it was sent with moved when that very request ran.
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerForce(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  const key = targetWorkspaceOf(ws, p);
+  if (key === null) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'bad_request',
+          'payload.root_dir must be an absolute path in the available workspace list'
+        )
+      )
+    );
+    return;
+  }
+  const store = queueStore();
+  const current = store.snapshot(key);
+  if (
+    p.actor?.kind === 'click' &&
+    !Object.hasOwn(current.force_requests, String(p.request_id))
+  ) {
+    if (!Number.isInteger(p.expected_revision)) {
+      ws.send(
+        JSON.stringify(
+          makeError(req, 'bad_request', 'a click requires expected_revision')
+        )
+      );
+      return;
+    }
+    const keys = actionKeys(current, req.type, p);
+    if (
+      keys.length > 0 &&
+      !store.actionRevisionMatches(key, p.expected_revision, keys)
+    ) {
+      ws.send(
+        JSON.stringify(
+          makeOk(req, {
+            applied: false,
+            conflict: true,
+            reason: 'selection_changed',
+            queue: decorateQueue(key, current)
+          })
+        )
+      );
+      return;
+    }
+  }
+  const answer = await forceWorker(key, p, 'ws');
+  if (!answer.ok) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', answer.message, { code: answer.code })
+      )
+    );
+    return;
+  }
+  const queue = /** @type {any} */ (store.snapshot(key));
+  ws.send(
+    JSON.stringify(makeOk(req, { ...answer, queue: decorateQueue(key, queue) }))
+  );
+  fanout(key, queue);
 }
 
 /**

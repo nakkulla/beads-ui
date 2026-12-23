@@ -29,7 +29,7 @@ const MAX_RECOVERED = 100;
  * @typedef {ReturnType<typeof createBeadTimeline>} Timeline
  * @typedef {ReturnType<typeof import('./notify.js').createNotifier>} Notifier
  * @typedef {{related_bead_id?:string, pr_url?:string|null, operation_id?:string, report_ref?:string, notice_key?:string,action_id?:string,progress_id?:string,failure_id?:string,issue_ids?:string[],public_reason?:string}} References
- * @typedef {{source_event_id:string, bead_id?:string|null, operation?:string|null, attempt_id?:string|null, parent_attempt_id?:string|null, at?:number, kind:string, state?:string, reason?:string|null, refs?:References, request_origin?:RequestOrigin|null, final_notice?:boolean,window_id?:string,session_id?:string,generation?:number,call_id?:string}} Fact
+ * @typedef {{source_event_id:string, bead_id?:string|null, operation?:string|null, attempt_id?:string|null, parent_attempt_id?:string|null, at?:number, kind:string, state?:string, reason?:string|null, refs?:References, request_origin?:RequestOrigin|null, final_notice?:boolean,window_id?:string,session_id?:string,generation?:number,call_id?:string,force?:import('./bead-timeline.js').TimelineForce}} Fact
  * @typedef {ReturnType<typeof project>} Event
  */
 
@@ -64,7 +64,8 @@ const LABELS = {
   no_change: '무변경 종료',
   discarded: '폐기',
   cancelled: '취소',
-  settled: '머지 후 기록 정리'
+  settled: '머지 후 기록 정리',
+  force_request: '강제 요청'
 };
 
 /** @param {unknown} value */
@@ -84,6 +85,51 @@ function sourceId(id) {
   return token(id) && !/^(wait_notified:|.*:branch_cleanup:)/.test(id)
     ? id
     : 'sha256:' + createHash('sha256').update(id).digest('hex');
+}
+
+/**
+ * What one repository-level forced request did (worker-force-api §5). The
+ * reason is the one line its caller typed for this record, so it is kept;
+ * everything else is a code.
+ *
+ * @param {unknown} value
+ * @returns {{ force?: import('./bead-timeline.js').TimelineForce }}
+ */
+function forceFields(value) {
+  const input = /** @type {any} */ (value);
+  if (!input || !token(input.request_id) || !token(input.action)) {
+    return {};
+  }
+  const force = {
+    request_id: input.request_id,
+    action: input.action,
+    target: Object.fromEntries(
+      Object.entries(input.target ?? {}).filter(([, id]) => token(id))
+    ),
+    actor: {
+      kind: String(token(input.actor?.kind)),
+      ...(typeof input.actor?.session_ref === 'string'
+        ? { session_ref: input.actor.session_ref.slice(0, 256) }
+        : {})
+    },
+    reason:
+      typeof input.reason === 'string' ? input.reason.slice(0, 500) : null,
+    outcome: String(token(input.outcome)),
+    steps: (Array.isArray(input.steps) ? input.steps : []).map(
+      (/** @type {any} */ item) => ({
+        step: String(item?.step ?? '').slice(0, 256),
+        result: String(token(item?.result)),
+        ...(typeof item?.reason === 'string'
+          ? { reason: item.reason.slice(0, 200) }
+          : {})
+      })
+    ),
+    skipped_checks: (Array.isArray(input.skipped_checks)
+      ? input.skipped_checks
+      : []
+    ).filter(token)
+  };
+  return { force };
 }
 
 /**
@@ -162,6 +208,7 @@ function project(input, workspace, seq, at) {
                 : null,
     request_origin,
     final_notice: terminal && request_origin !== null,
+    ...(kind === 'force_request' ? forceFields(input.force) : {}),
     refs: {
       ...(related ? { related_bead_id: related } : {}),
       ...(operation_id ? { operation_id } : {}),
@@ -723,6 +770,15 @@ export function createHistoryFeed(options) {
         observe(() => record(timelineFact(result.event, snapshot?.())));
       }
       return result;
+    },
+    /**
+     * A forced request on something no single Bead owns. It goes straight to
+     * the repository history, which is the only place it is written.
+     *
+     * @param {Fact} fact
+     */
+    appendRepository(fact) {
+      return journal.append(fact);
     },
     readTimeline: original.readTimeline.bind(original)
   };

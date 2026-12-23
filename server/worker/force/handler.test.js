@@ -1,0 +1,225 @@
+import fs from 'node:fs';
+import { afterEach, describe, expect, test, vi } from 'vitest';
+import { beadTimelinePath } from '../state-paths.js';
+import {
+  CLICK,
+  SESSION,
+  WS,
+  attemptRecord,
+  conversationRecord,
+  createForceFixture
+} from './force-fixture.js';
+
+/** @type {ReturnType<typeof createForceFixture>[]} */
+const fixtures = [];
+
+/** @param {Parameters<typeof createForceFixture>[0]} [options] */
+function fixture(options) {
+  const made = createForceFixture(options);
+  fixtures.push(made);
+  vi.stubEnv('XDG_STATE_HOME', made.dir);
+  return made;
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const made of fixtures.splice(0)) {
+    made.dispose();
+  }
+});
+
+const OPEN_CONVERSATION = {
+  interactive_sessions: {
+    'UI-1:resolve': conversationRecord({ bead_id: 'UI-1' })
+  }
+};
+const CONVERSATION = {
+  kind: /** @type {const} */ ('conversation'),
+  conversation_key: 'UI-1:resolve'
+};
+
+describe('force request', () => {
+  test('answers with the outcome, the steps and the checks it skipped', async () => {
+    const { force, queue } = fixture({ queue: OPEN_CONVERSATION });
+
+    const answer = await force(CONVERSATION, 'settle');
+
+    expect(answer).toMatchObject({
+      ok: true,
+      outcome: 'applied',
+      steps: [{ step: 'settle:conversation UI-1:resolve', result: 'ok' }],
+      skipped_checks: ['conversation_open'],
+      failure: null
+    });
+    expect(queue().interactive_sessions['UI-1:resolve']).toMatchObject({
+      settled_by: 'forced'
+    });
+  });
+
+  test('gives a resent request its saved answer without doing it again', async () => {
+    const { force, queue } = fixture({ queue: OPEN_CONVERSATION });
+    const request_id = 'request-resent';
+    const first = await force(CONVERSATION, 'settle', { request_id });
+    const revision = queue().revision;
+
+    const second = await force(CONVERSATION, 'settle', { request_id });
+
+    expect(second).toEqual(first);
+    expect(queue().revision).toBe(revision);
+  });
+
+  test('keeps the saved answer across a restart', async () => {
+    const { force, restart } = fixture({ queue: OPEN_CONVERSATION });
+    const request_id = 'request-restart';
+    const first = await force(CONVERSATION, 'settle', { request_id });
+
+    const second = await restart().force(CONVERSATION, 'settle', {
+      request_id
+    });
+
+    expect(second).toEqual(first);
+  });
+
+  test('turns away one id used for two different requests', async () => {
+    const { force } = fixture({ queue: OPEN_CONVERSATION });
+    const request_id = 'request-reused';
+    await force(CONVERSATION, 'settle', { request_id });
+
+    const other = await force(CONVERSATION, 'settle', {
+      request_id,
+      reason: '다른 사유'
+    });
+
+    expect(other).toMatchObject({ ok: false, code: 'request_id_reused' });
+  });
+
+  test('replaces a request still waiting behind a running script', async () => {
+    const waiting = {
+      request_id: 'request-waiting',
+      digest: '{}',
+      target: CONVERSATION,
+      action: 'settle',
+      actor: SESSION,
+      reason: '시험',
+      at: 100,
+      state: 'queued',
+      outcome: 'queued',
+      waiting_for: { operation_id: 'op-1', generation: 'run-1' }
+    };
+    const { force, queue } = fixture({
+      queue: {
+        ...OPEN_CONVERSATION,
+        force_requests: { [waiting.request_id]: waiting }
+      }
+    });
+
+    await force(CONVERSATION, 'settle');
+
+    expect(queue().force_requests['request-waiting']).toMatchObject({
+      state: 'done',
+      outcome: 'failed',
+      failure: { reason: 'superseded' }
+    });
+  });
+});
+
+describe('force request that is itself wrong', () => {
+  test.each([
+    [
+      'an unknown target kind',
+      { target: { kind: 'planet' } },
+      'target_invalid'
+    ],
+    [
+      'a missing identifier',
+      { target: { kind: 'conversation' } },
+      'target_invalid'
+    ],
+    [
+      'an identifier nothing has',
+      { target: { kind: 'conversation', conversation_key: 'UI-9:resolve' } },
+      'target_unknown'
+    ],
+    ['an operation the table lacks', { action: 'explode' }, 'action_unknown'],
+    ['a session without a reason', { reason: '  ' }, 'reason_missing'],
+    [
+      'a session without its reference',
+      { actor: { kind: 'session' } },
+      'session_ref_missing'
+    ],
+    ['a click over REST', { actor: CLICK }, 'click_over_rest'],
+    ['an unusable request id', { request_id: 'x' }, 'request_id_invalid'],
+    ['an interrupt without its pin', { interrupt: true }, 'pin_missing'],
+    [
+      'a merge without its pin',
+      { target: { kind: 'pr_wait', bead_id: 'UI-1' }, action: 'merge' },
+      'pin_missing'
+    ]
+  ])('answers bad_request for %s', async (_name, extra, code) => {
+    const { force, queue } = fixture({ queue: OPEN_CONVERSATION });
+
+    const answer = await force(CONVERSATION, 'settle', extra);
+
+    expect(answer).toMatchObject({ ok: false, code });
+    expect(queue().force_requests).toEqual({});
+  });
+
+  test('turns away the session of a running Worker attempt', async () => {
+    const { force } = fixture({
+      queue: {
+        ...OPEN_CONVERSATION,
+        attempts: {
+          'UI-2-1': attemptRecord({
+            attempt_id: 'UI-2-1',
+            bead_id: 'UI-2',
+            session_id: 'worker-session'
+          })
+        }
+      }
+    });
+
+    const answer = await force(CONVERSATION, 'settle', {
+      actor: { kind: 'session', session_ref: 'claude:worker-session@host' }
+    });
+
+    expect(answer).toMatchObject({ ok: false, code: 'unattended_session' });
+  });
+});
+
+describe('force history', () => {
+  test('records a finished request on its Bead with caller, reason and steps', async () => {
+    const { force, history } = fixture({ queue: OPEN_CONVERSATION });
+
+    const answer = await force(CONVERSATION, 'settle', {
+      request_id: 'request-history',
+      reason: '창이 이미 닫혔다'
+    });
+
+    expect(answer.history).toBe('ok');
+    expect(history.timeline.readTimeline('UI-1')).toMatchObject([
+      {
+        kind: 'user_action',
+        force: {
+          request_id: 'request-history',
+          action: 'settle',
+          actor: SESSION,
+          reason: '창이 이미 닫혔다',
+          outcome: 'applied',
+          steps: answer.steps,
+          skipped_checks: answer.skipped_checks
+        }
+      }
+    ]);
+  });
+
+  test('keeps the result when the history line cannot be written', async () => {
+    const { force, dir } = fixture({ queue: OPEN_CONVERSATION });
+    const file = beadTimelinePath(WS, 'UI-1');
+    fs.mkdirSync(file, { recursive: true });
+
+    const answer = await force(CONVERSATION, 'settle');
+
+    expect(dir).toBe(process.env.XDG_STATE_HOME);
+    expect(answer).toMatchObject({ outcome: 'applied', history: 'failed' });
+  });
+});
