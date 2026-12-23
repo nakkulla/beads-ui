@@ -57,6 +57,10 @@ def executable(pid):
     return Path(buf.value.decode())
 
 
+def claude_code(runner):
+    return runner.parts[-3:-1] == ("claude", "versions")
+
+
 def runner_service(pid, runner):
     # Never trust a process name alone. Check only the runtime's childless direct
     # children, and keep command lines (including the private code-mode socket) local.
@@ -71,6 +75,10 @@ def runner_service(pid, runner):
         args = subprocess.check_output(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="],
                                        text=True, timeout=1).strip()
         return args == f"{binary} -B -u {Path.home() / '.codex/scripts/statusline.py'}"
+    # Claude Code keeps the Mac awake during a turn. With a command to run, or
+    # without this limit, the same program can stand for real work.
+    if binary == Path("/usr/bin/caffeinate") and claude_code(runner):
+        return arguments(pid) == ["caffeinate", "-i", "-t", "300"]
     return False
 
 
@@ -92,7 +100,7 @@ def arguments(pid):
 
 def git_watch(shell, members, runner):
     """The watcher shell, its git and its stopper, with nothing else among them."""
-    if runner.parts[-3:-1] != ("claude", "versions") or len(members) != 2:
+    if not claude_code(runner) or len(members) != 2:
         return False
     args = arguments(shell)
     if args[:4] != ["/bin/sh", "-c", GIT_WATCH, "sh"] or args[-2:] != ["fsmonitor--daemon", "run"]:

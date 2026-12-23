@@ -18,7 +18,7 @@ post_probe = "node server/worker/tool-dependents-check.js claude-pinned-models"
 tool = "claude-code"
 what = "A finished Claude session counts as stopped only while the Git file watcher it keeps running has the exact shell script, arguments and process shape beads-ui knows."
 paths = ["server/worker/tool-dependents-check.js", "server/worker/macos-resources.py", "server/worker/worker-session.js", "server/worker/verification-handoff.js"]
-watch = "Changes to the git file watcher script, its git options or its processes, other helpers that stay up for the whole session, the claude/versions install path"
+watch = "Changes to the git file watcher script, its git options or its processes, changes to the caffeinate -i -t 300 sleep guard kept during a turn, other helpers that stay up beside the work, the claude/versions install path; probe checks only the watcher script"
 probe = "node server/worker/tool-dependents-check.js claude-git-watch"
 post_probe = "node server/worker/tool-dependents-check.js claude-git-watch"
 

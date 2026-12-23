@@ -97,6 +97,27 @@ function watchedRunner(changes = {}) {
 }
 
 /**
+ * @param {Record<string, Partial<KernelRow>>} [changes]
+ * @returns {Record<string, KernelRow>}
+ */
+function sleepGuardedRunner(changes = {}) {
+  /** @type {Record<string, KernelRow>} */
+  const rows = {
+    10: { ppid: 1, start: 1000, exe: CLAUDE, args: ['claude'] },
+    40: {
+      ppid: 10,
+      start: 4000,
+      exe: '/usr/bin/caffeinate',
+      args: ['caffeinate', '-i', '-t', '300']
+    }
+  };
+  for (const [pid, change] of Object.entries(changes)) {
+    rows[pid] = { ...rows[pid], ...change };
+  }
+  return rows;
+}
+
+/**
  * A real process tree: a runner whose executable sits where Claude Code
  * installs itself and which starts the same Git watcher.
  *
@@ -291,6 +312,43 @@ describe.runIf(process.platform === 'darwin')('standing services', () => {
 
     const services = servicesOf(
       watchedRunner({ 20: { args: shell }, 22: { args: shell } })
+    );
+
+    expect(services).toEqual([]);
+  });
+
+  test('accepts the sleep guard Claude Code keeps while it works', () => {
+    const services = servicesOf(sleepGuardedRunner());
+
+    expect(services).toEqual([[40, 4000]]);
+  });
+
+  test.each([
+    [
+      'a sleep guard that runs a command',
+      { 40: { args: ['caffeinate', '-i', 'make'] } }
+    ],
+    [
+      'a sleep guard without the known time limit',
+      { 40: { args: ['caffeinate', '-i'] } }
+    ],
+    [
+      'a sleep guard from an unexpected path',
+      { 40: { exe: '/tmp/caffeinate' } }
+    ],
+    [
+      'a sleep guard of another runner',
+      { 10: { exe: '/opt/codex/codex', args: ['codex'] } }
+    ],
+    [
+      'a sleep guard with a child',
+      { 41: { ppid: 40, start: 4001, exe: '/usr/bin/make', args: ['make'] } }
+    ]
+  ])('rejects %s', (_name, changes) => {
+    const services = servicesOf(
+      sleepGuardedRunner(
+        /** @type {Record<string, Partial<KernelRow>>} */ (changes)
+      )
     );
 
     expect(services).toEqual([]);
