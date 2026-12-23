@@ -297,8 +297,15 @@ describe('repo operation after-ladder recovery', () => {
    * @param {string} [operation_id]
    * @param {Record<string, any>} [patch]
    * @param {Record<string, any>} [verify]
+   * @param {boolean} [alone] - The failed files also failed on their own.
    */
-  function seedFailed(store, operation_id = 'op-1', patch = {}, verify) {
+  function seedFailed(
+    store,
+    operation_id = 'op-1',
+    patch = {},
+    verify,
+    alone = false
+  ) {
     const attempt_id = seedRunning(
       store,
       operation_id,
@@ -315,30 +322,33 @@ describe('repo operation after-ladder recovery', () => {
       evidence_confirmed: true,
       ...patch
     };
-    store.deferRepoOperationRetry(root, {
-      operation_id,
-      attempt_id,
-      exit_code: 2,
-      signal: null,
-      failure
-    });
-    store.consumeRepoOperationRetry(root, {
-      operation_id,
-      attempt_id,
-      consumed_key: [attempt_id, op.target_sha, scriptIdentity(op)]
-    });
-    store.startRepoOperation(root, {
-      operation_id,
-      attempt_id,
-      process_identity: { pid: 2, pgid: 2, started_at: 2 },
-      log_path: path.join(root, 'operation.log')
-    });
+    if (!alone) {
+      store.deferRepoOperationRetry(root, {
+        operation_id,
+        attempt_id,
+        exit_code: 2,
+        signal: null,
+        failure
+      });
+      store.consumeRepoOperationRetry(root, {
+        operation_id,
+        attempt_id,
+        consumed_key: [attempt_id, op.target_sha, scriptIdentity(op)]
+      });
+      store.startRepoOperation(root, {
+        operation_id,
+        attempt_id,
+        process_identity: { pid: 2, pgid: 2, started_at: 2 },
+        log_path: path.join(root, 'operation.log')
+      });
+    }
     store.settleRepoOperation(root, {
       operation_id,
       attempt_id,
       exit_code: 2,
       signal: null,
-      failure
+      failure,
+      ...(alone ? { retry_outcome: 'consumed' } : {})
     });
   }
 
@@ -348,8 +358,16 @@ describe('repo operation after-ladder recovery', () => {
    * @param {string} head
    * @param {Record<string, any>} [fields]
    * @param {Record<string, any>} [failure]
+   * @param {boolean} [alone] - The failed files also failed on their own.
    */
-  function seedVerify(store, id, head, fields = {}, failure = {}) {
+  function seedVerify(
+    store,
+    id,
+    head,
+    fields = {},
+    failure = {},
+    alone = false
+  ) {
     const bead_id = `UI-${id}`;
     const number = head === HEAD ? 1 : 2;
     seedFailed(
@@ -379,49 +397,123 @@ describe('repo operation after-ladder recovery', () => {
               }
             }),
         ...fields
-      }
+      },
+      alone
     );
   }
 
-  test('reuses a repair across PRs only after the base reproduces the failure', async () => {
-    const repairHandoff = adapter();
-    const first = coordinatorFor({ repairHandoff });
-    seedVerify(first.store, 'first', HEAD);
-    await first.coordinator.reconcile(root);
-    seedVerify(first.store, 'base', BASE);
-    seedVerify(first.store, 'second', ADVANCED_HEAD);
-    const before = first.store.snapshot(root).repo_operations.second;
-    const restarted = coordinatorFor({ repairHandoff });
+  test.each([
+    { evidence: 'a second whole run', alone: false },
+    { evidence: 'runs of the failed files alone', alone: true }
+  ])(
+    'reuses a repair across PRs once the base also fails after $evidence',
+    async ({ alone }) => {
+      const repairHandoff = adapter();
+      const first = coordinatorFor({ repairHandoff });
+      seedVerify(first.store, 'first', HEAD, {}, {}, alone);
+      await first.coordinator.reconcile(root);
+      seedVerify(first.store, 'base', BASE, {}, {}, alone);
+      seedVerify(first.store, 'second', ADVANCED_HEAD, {}, {}, alone);
+      const before = first.store.snapshot(root).repo_operations.second;
+      const restarted = coordinatorFor({ repairHandoff });
 
-    await restarted.coordinator.reconcile(root);
-    await restarted.coordinator.reconcile(root);
-    const saved = restarted.store.snapshot(root);
-    const original = saved.repo_operations.first.recovery?.handoff;
-    const reused = saved.repo_operations.second.recovery?.handoff;
+      await restarted.coordinator.reconcile(root);
+      await restarted.coordinator.reconcile(root);
+      const saved = restarted.store.snapshot(root);
+      const original = saved.repo_operations.first.recovery?.handoff;
+      const reused = saved.repo_operations.second.recovery?.handoff;
 
-    expect(repairHandoff.createIssue).toHaveBeenCalledTimes(1);
-    expect(repairHandoff.addDependency).toHaveBeenCalledExactlyOnceWith(
-      'UI-repair',
-      'UI-first',
-      'discovered-from'
-    );
-    expect(saved.queue.map((entry) => entry.bead_id)).toEqual(['UI-repair']);
-    expect(original).toMatchObject({
-      state: 'bead_recorded',
-      handoff_bead_id: 'UI-repair'
+      expect(repairHandoff.createIssue).toHaveBeenCalledTimes(1);
+      expect(repairHandoff.addDependency).toHaveBeenCalledExactlyOnceWith(
+        'UI-repair',
+        'UI-first',
+        'discovered-from'
+      );
+      expect(saved.queue.map((entry) => entry.bead_id)).toEqual(['UI-repair']);
+      expect(original).toMatchObject({
+        state: 'bead_recorded',
+        handoff_bead_id: 'UI-repair'
+      });
+      expect(reused).toMatchObject({
+        state: 'reused',
+        handoff_bead_id: 'UI-repair',
+        placement: original?.placement
+      });
+      expect(reused?.key).not.toBe(original?.key);
+      expect(saved.repo_operations.second).toMatchObject({
+        failure: before.failure,
+        retry: before.retry,
+        target_sha: ADVANCED_HEAD
+      });
+      expect(saved.repo_operations.base.recovery?.handoff).toBeNull();
+    }
+  );
+
+  test.each([
+    {
+      name: 'never repeats a whole check whose failed files also failed alone',
+      final_failure: true,
+      state: 'failed',
+      retry: {
+        outcome: 'consumed',
+        consumed_key: null,
+        blocked_reason: null
+      },
+      starts: 0
+    },
+    {
+      name: 'repeats a whole check once when its failure was not judged alone',
+      final_failure: undefined,
+      state: 'running',
+      retry: { outcome: 'consumed', consumed_key: expect.any(Array) },
+      starts: 1
+    }
+  ])('$name', async ({ final_failure, state, retry, starts }) => {
+    fs.writeFileSync(path.join(root, 'operation.log'), 'npm ERR! failed\n');
+    let settled = false;
+    const start = vi.fn(async () => {
+      settled = true;
+      return {
+        ok: true,
+        process_identity: { pid: 2, pgid: 2, started_at: 2 },
+        log_path: path.join(root, 'operation.log')
+      };
     });
-    expect(reused).toMatchObject({
-      state: 'reused',
-      handoff_bead_id: 'UI-repair',
-      placement: original?.placement
-    });
-    expect(reused?.key).not.toBe(original?.key);
-    expect(saved.repo_operations.second).toMatchObject({
-      failure: before.failure,
-      retry: before.retry,
-      target_sha: ADVANCED_HEAD
-    });
-    expect(saved.repo_operations.base.recovery?.handoff).toBeNull();
+    const overrides = {
+      repairHandoff: adapter(),
+      gitRun: gitForTargetPolicy({ config: VERIFY_CONFIG }),
+      verifyCheckout: {
+        materialize: async () => ({ ok: true, path: root, tree_sha: TREE }),
+        cleanup: async () => {}
+      },
+      runner: {
+        start,
+        readMarker: () =>
+          settled
+            ? null
+            : {
+                exit_code: 1,
+                signal: null,
+                started_at: 1,
+                finished_at: 2,
+                final_failure
+              },
+        readLaunchMarker: () => null,
+        processController: { probe: () => ({ state: 'owned' }) }
+      }
+    };
+    const { store, coordinator } = coordinatorFor(overrides);
+    seedRunning(store, 'op-1', 'verify', { target_tree: TREE });
+    await coordinator.reconcile(root);
+
+    for (let restart = 0; restart < 3; restart += 1) {
+      await coordinatorFor(overrides).coordinator.reconcile(root);
+    }
+
+    expect(start).toHaveBeenCalledTimes(starts);
+    expect(
+      coordinatorFor().store.snapshot(root).repo_operations['op-1']
+    ).toMatchObject({ state, retry });
   });
 
   test('keeps the creating PR reservation across a lost creation response', async () => {
@@ -1842,6 +1934,64 @@ describe('RepoOperation coordinator', () => {
     });
     expect(sleep).toHaveBeenCalledWith(5001);
   });
+
+  test.each(['deploy', 'verify'])(
+    'waits on a %s while its output grows and stops once it falls silent',
+    async (kind) => {
+      const log_path = path.join(root, `${kind}.log`);
+      let now_ms = 0;
+      const sleep = vi.fn(async (ms) => {
+        now_ms += ms;
+        // Output keeps arriving well past the limit, then stops at 20 seconds.
+        if (now_ms <= 20_000) {
+          fs.appendFileSync(log_path, 'working\n');
+        }
+      });
+      const { coordinator } = coordinatorFor({
+        now: () => now_ms,
+        sleep,
+        gitRun: kind === 'verify' ? gitForVerify({ verify: true }) : undefined,
+        verifyCheckout: {
+          materialize: async () => ({ ok: true, path: root, tree_sha: TREE }),
+          cleanup: async () => {}
+        },
+        runner: {
+          start: vi.fn(async () => ({
+            ok: true,
+            process_identity: { pid: 1, pgid: 1, started_at: 1 },
+            log_path
+          })),
+          readMarker: () => null,
+          readLaunchMarker: () => null,
+          processController: { probe: () => ({ state: 'owned' }) }
+        }
+      });
+      const limit = { timeout_ms: 1000, poll_ms: 1000 };
+      if (kind === 'verify') {
+        const started = await coordinator.ensureVerify(verifyCandidate());
+
+        await coordinator.waitForTerminal(String(started.operation_id), {
+          head_sha: HEAD,
+          ...limit
+        });
+      } else {
+        const started = await coordinator.ensureDeploy({
+          target_base: 'main',
+          target_sha: TARGET,
+          subjects: [{ bead_id: 'UI-1', merged_sha: HEAD }]
+        });
+
+        await coordinator.waitForDeployTerminal(started.operation_id, {
+          target_base: 'main',
+          merged_sha: HEAD,
+          ...limit
+        });
+      }
+
+      expect(now_ms).toBeGreaterThanOrEqual(26_000);
+      expect(now_ms).toBeLessThanOrEqual(28_000);
+    }
+  );
 
   test('finds only the earliest exact deploy subject and restores its pinned timeout', async () => {
     let requested_at = 0;

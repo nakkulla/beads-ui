@@ -126,7 +126,9 @@ async function launch() {
           'turn',
           'pre-handoff',
           'priority-v1',
-          'worker-progress-v1'
+          'worker-progress-v1',
+          'session-progress-v1',
+          'warning-items-v1'
         ]
       })
     );
@@ -175,6 +177,9 @@ async function launch() {
     if (Number.isSafeInteger(grant) && grant > 0) {
       workers(command, grant);
     }
+    // Only this entry point may name warning items or a final failure for
+    // this run. A test that starts another check must not write into them.
+    delete env.VERIFICATION_WARNING_FILE;
     run(command);
     return;
   }
@@ -207,6 +212,9 @@ async function launch() {
       return;
     }
   }
+  // Nothing past this point judges a failure alone, so no nested check may
+  // report one for this run either.
+  delete env.VERIFICATION_VERDICT_FILE;
   try {
     accessSync(host, constants.X_OK);
   } catch {

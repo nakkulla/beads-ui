@@ -911,12 +911,6 @@ export function createLandingTurns(
             }
             reference.fence = token.fence;
           }
-          if (operation.timeout_mode === 'total' && operation.timeout_ms > 0) {
-            reference.deadline_ms = Math.min(
-              reference.deadline_ms ?? Infinity,
-              clock.now() + operation.timeout_ms
-            );
-          }
           authorized();
           checkpoint('checking');
           return reference;

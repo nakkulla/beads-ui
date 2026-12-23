@@ -31,6 +31,16 @@ const FEATURES = {
     'worker-progress-v1',
     'authorize-repair'
   ],
+  session_progress: [
+    'run',
+    'reconcile',
+    'resume',
+    'yield',
+    'retarget',
+    'worker-progress-v1',
+    'session-progress-v1',
+    'authorize-repair'
+  ],
   turn: TURN_FEATURES
 };
 
@@ -132,11 +142,13 @@ export function privateSequence(root) {
   const seen = new Set();
   /** @type {any[]} */
   const history = [];
+  /** @type {string[]} */
+  const files = [];
   let file = root;
   for (;;) {
     const record = privateRecord(file);
     if (!record) {
-      return { file, history };
+      return { file, files, history };
     }
     const id = record.request_id;
     if (typeof id !== 'string' || !id || seen.has(id)) {
@@ -144,6 +156,7 @@ export function privateSequence(root) {
     }
     seen.add(id);
     history.push(record);
+    files.push(file);
     file = root + '.after-' + digest(id);
   }
 }
@@ -168,14 +181,15 @@ export function createVerificationQueue(home = os.homedir()) {
   /**
    * @param {string[]} args
    * @param {unknown} [data]
+   * @param {number} [maxBuffer]
    * @returns {Promise<any>}
    */
-  function exchange(args, data) {
+  function exchange(args, data, maxBuffer = 65536) {
     return new Promise((resolve, reject) => {
       const child = execFile(
         program,
         [...args, '--json'],
-        { env, timeout: 7000, maxBuffer: 65536, killSignal: 'SIGKILL' },
+        { env, timeout: 7000, maxBuffer, killSignal: 'SIGKILL' },
         (error, stdout, stderr) => {
           if (error) {
             if (
@@ -205,6 +219,10 @@ export function createVerificationQueue(home = os.homedir()) {
       child.stdin?.on('error', () => {});
       child.stdin?.end(data ? JSON.stringify(data) : '');
     });
+  }
+  /** Read the runner's recorded week, which is never a queue receipt. */
+  function history() {
+    return exchange(['history'], undefined, 1048576);
   }
   /** @param {keyof typeof FEATURES} feature */
   async function supports(feature) {
@@ -271,5 +289,5 @@ export function createVerificationQueue(home = os.homedir()) {
     }
     return result;
   }
-  return { path: program, home, directory, call, supports };
+  return { path: program, home, directory, call, history, supports };
 }

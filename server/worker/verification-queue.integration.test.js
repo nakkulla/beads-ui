@@ -1941,3 +1941,430 @@ test.skipIf(!fs.existsSync(PROVIDER))(
   },
   30000
 );
+
+const VITEST = path.resolve(
+  import.meta.dirname,
+  '../../node_modules/vitest/vitest.mjs'
+);
+
+/**
+ * Replace the fake tool with one planned outcome per execution.
+ *
+ * @param {string} home
+ * @param {string} repo
+ * @param {Array<{exit?:number,states?:Record<string,string>,run?:string}>} plan
+ */
+function planVitest(home, repo, plan) {
+  fs.writeFileSync(
+    path.join(home, 'plan.json'),
+    JSON.stringify(
+      plan.map(({ states, ...step }) => ({
+        ...step,
+        record: states && {
+          version: 1,
+          reason: Object.values(states).includes('failed')
+            ? 'failed'
+            : 'passed',
+          total: Object.keys(states).length,
+          errors: 0,
+          modules: Object.entries(states).map(([file, state]) => ({
+            file: path.join(repo, file),
+            project: '',
+            state
+          }))
+        }
+      }))
+    )
+  );
+  fs.writeFileSync(
+    path.join(home, 'bin', 'vitest'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const {HOME, VERIFICATION_MODULES_FILE: file} = process.env;
+fs.appendFileSync(HOME+'/runs', 'run\\n');
+const index = fs.readFileSync(HOME+'/runs','utf8').trim().split('\\n').length - 1;
+const step = JSON.parse(fs.readFileSync(HOME+'/plan.json','utf8'))[index];
+if (step.record && file) fs.writeFileSync(file, JSON.stringify(step.record), {mode:0o600});
+process.exitCode = step.exit;
+if (step.run) new Function('fs', 'HOME', step.run)(fs, HOME);
+`,
+    { mode: 0o700 }
+  );
+}
+
+/** @param {string} home */
+function runCount(home) {
+  return fs.readFileSync(path.join(home, 'runs'), 'utf8').trim().split('\n')
+    .length;
+}
+
+/**
+ * @param {string} directory
+ * @returns {any[]}
+ */
+function exitRecords(directory) {
+  return fs
+    .readdirSync(directory)
+    .filter((name) => name.endsWith('.exit'))
+    .map((name) =>
+      JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
+    );
+}
+
+test.each([
+  ['passes', false, 0, 3],
+  ['still fails', true, 1, 4]
+])(
+  'judges a real Vitest suite that %s after each failed file ran alone',
+  async (_, broken, exit, runs) => {
+    const { home, repo, host, quick, check } = await isolated(
+      'beads-ui',
+      INSTALLED
+    );
+    fs.writeFileSync(
+      path.join(home, 'bin', 'vitest'),
+      `#!/bin/sh\necho run >> "$HOME/runs"\nexec "${process.execPath}" "${VITEST}" "$@"\n`
+    );
+    // Vitest leaves its cache below an existing dependency directory.
+    fs.mkdirSync(path.join(repo, 'node_modules'));
+    fs.writeFileSync(
+      path.join(repo, 'vitest.config.mjs'),
+      "const alone = process.argv.some((arg) => arg.endsWith('.test.js'));\n" +
+        "export default { test: { globals: true, env: { ALONE: alone ? 'yes' : 'no' } } };\n"
+    );
+    const assertion = "test('runs', () => expect(process.env.ALONE).toBe(";
+    fs.writeFileSync(
+      path.join(repo, 'a.test.js'),
+      "test('runs', () => expect(1).toBe(1));\n"
+    );
+    for (const name of ['b.test.js', 'c.test.js']) {
+      fs.writeFileSync(path.join(repo, name), assertion + "'yes'));\n");
+    }
+    if (broken) {
+      fs.writeFileSync(
+        path.join(repo, 'd.test.js'),
+        "test('runs', () => expect(1).toBe(2));\n"
+      );
+    }
+    const request = quick(1);
+
+    const result = check(request, { VITEST_MAX_WORKERS: '1' });
+
+    expect(result).toBe(exit);
+    expect(runCount(home)).toBe(runs);
+    expect(await host.call('result', request)).toMatchObject({
+      state: 'finished',
+      attempts: 1,
+      exit
+    });
+    expect(exitRecords(host.directory)).toEqual([
+      expect.objectContaining({
+        exit,
+        rerun: {
+          version: 1,
+          failed: broken ? ['d.test.js'] : [],
+          retried: ['b.test.js', 'c.test.js'],
+          final: broken
+        }
+      })
+    ]);
+  },
+  40000
+);
+
+test('keeps the full run failure when an isolated file stops reacting', async () => {
+  const { home, repo, host, quick, check } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  planVitest(home, repo, [
+    { exit: 1, states: { 'a.test.js': 'passed', 'b.test.js': 'failed' } },
+    { run: "process.on('SIGTERM',()=>{});setTimeout(()=>{},15000)" }
+  ]);
+  const clock = path.join(home, 'clock.mjs');
+  fs.writeFileSync(
+    clock,
+    'const original=globalThis.setTimeout;globalThis.setTimeout=(fn,ms,...args)=>original(fn,ms===300000?500:ms,...args);'
+  );
+  const request = quick(1);
+
+  const result = check(request, {
+    NODE_OPTIONS: '--import=' + pathToFileURL(clock).href
+  });
+
+  expect(result).toBe(1);
+  expect(runCount(home)).toBe(2);
+  expect(exitRecords(host.directory)[0].rerun).toMatchObject({ final: false });
+  expect(await host.call('result', request)).toMatchObject({
+    exit: 1,
+    attempts: 1,
+    child_live: false
+  });
+}, 25000);
+
+/**
+ * Break only the installed runner's journal connection while a marker file
+ * exists. Its real recovery then ends the check and returns the attempt.
+ *
+ * @param {string} home
+ */
+function interruptJournal(home) {
+  const installed = verifiedProvider([INSTALLED]);
+  const program = path.join(home, 'bin', 'verification-resources');
+  fs.unlinkSync(program);
+  fs.writeFileSync(
+    program,
+    `#!/usr/bin/env python3
+import os, pathlib, runpy, sqlite3, sys
+program = ${JSON.stringify(installed.program)}
+if sys.argv[1] != 'run':
+    os.execv(program, [program, *sys.argv[1:]])
+sys.path.insert(0, ${JSON.stringify(installed.runtime)})
+from shell.lib.verification_resources import queue
+queue.UNSEEN_SECONDS = 1
+broken, connect = pathlib.Path.home() / 'broken', sqlite3.connect
+def interrupted(*args, **options):
+    if broken.exists():
+        raise sqlite3.OperationalError('database is locked')
+    return connect(*args, **options)
+sqlite3.connect = interrupted
+sys.argv[0] = program
+runpy.run_path(program, run_name='__main__')
+`,
+    { mode: 0o700 }
+  );
+}
+
+const INTERRUPTED =
+  "fs.writeFileSync(HOME+'/broken','');process.on('SIGTERM',()=>{fs.unlinkSync(HOME+'/broken');process.exit(0)});setTimeout(()=>{},15000)";
+
+test.each(['independent', 'automatic'])(
+  'runs an %s check again after the runner lost it without touching the first capture',
+  async (obligation) => {
+    const { home, repo, host, quick, check } = await isolated(
+      'beads-ui',
+      INSTALLED
+    );
+    interruptJournal(home);
+    planVitest(home, repo, [{ run: INTERRUPTED }, { exit: 0 }]);
+    const request = { ...quick(1), obligation };
+    expect(check(request)).toBe(125);
+    const captures = fs
+      .readdirSync(host.directory)
+      .filter((name) => name.endsWith('.capture'));
+    fs.appendFileSync(path.join(host.directory, captures[0]), 'lost run\n');
+
+    const again = check(request);
+
+    expect(again).toBe(0);
+    expect(check(request)).toBe(0);
+    expect(runCount(home)).toBe(2);
+    expect(captures).toHaveLength(1);
+    expect(
+      fs.readFileSync(path.join(host.directory, captures[0]), 'utf8')
+    ).toBe('lost run\n');
+  },
+  40000
+);
+
+test('keeps a finished result closed to a second run of the same request', async () => {
+  const { home, repo, host, quick, check } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  planVitest(home, repo, [{ exit: 3 }, { exit: 0 }]);
+  const request = quick(1);
+  expect(check(request)).toBe(3);
+  const [record] = exitRecords(host.directory);
+
+  const again = check(request);
+
+  expect(again).toBe(3);
+  expect(runCount(home)).toBe(1);
+  expect(exitRecords(host.directory)).toEqual([record]);
+}, 25000);
+
+test('settles a result recorded after its runner died', async () => {
+  const { home, host, quick, check } = await isolated('beads-ui', INSTALLED);
+  fs.writeFileSync(
+    path.join(home, 'bin', 'vitest'),
+    '#!/bin/sh\necho run >> "$HOME/runs"\nkill -9 "$(ps -o ppid= -p "$PPID" | tr -d " ")"\nsleep 1\n'
+  );
+  const request = quick(1);
+  check(request);
+
+  const result = check(request);
+
+  expect(result).toBe(0);
+  expect(runCount(home)).toBe(1);
+  expect(await host.call('result', request)).toMatchObject({
+    state: 'finished',
+    attempts: 1,
+    exit: 0
+  });
+}, 25000);
+
+/** Prepare one direct session's approved check through the workflow helper. */
+async function sessionCheck() {
+  const { home, repo, env, git, host, quick } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  git('commit', '--allow-empty', '-m', 'session change');
+  const command = ['vitest', 'run'];
+  const request = {
+    ...quick(1),
+    route: 'check',
+    stage: 'pre-handoff',
+    bead_id: 'UI-1',
+    obligation: 'automatic'
+  };
+  // The installed runner confirms a session approval only on the approved
+  // request itself, so this check starts directly instead of through a
+  // shared execution.
+  const approved = [process.execPath, RUNNER, 'managed-child', ...command];
+  const session = { ...env, CLAUDE_CODE_SESSION_ID: request.owner };
+  const approval = path.join(home, 'approval.json');
+  fs.writeFileSync(
+    approval,
+    JSON.stringify({
+      approval_id: 'private',
+      approved: true,
+      paths: ['checks/'],
+      progress_version: 1,
+      session: {
+        runtime: 'claude',
+        session_id: request.owner,
+        authority: 'impl_entry',
+        session_ref: 'claude:' + request.owner + '@fixture'
+      },
+      request,
+      command: approved
+    }),
+    { mode: 0o600 }
+  );
+  const helper = spawnSync('python3', [REPAIR, '--approval', approval], {
+    cwd: repo,
+    env: session,
+    encoding: 'utf8',
+    timeout: 15000
+  });
+  expect(helper.status, helper.stdout + helper.stderr).toBe(0);
+  const receipt = JSON.parse(helper.stdout);
+  planVitest(home, repo, [{ exit: 0 }, { exit: 0 }]);
+  /** @param {NodeJS.ProcessEnv} [extra] */
+  function launch(extra = {}) {
+    return spawnSync(process.execPath, [RUNNER, 'test', ...command], {
+      cwd: repo,
+      env: { ...session, ...extra, VERIFICATION_QUEUE_FILE: receipt.file },
+      encoding: 'utf8',
+      timeout: 20000
+    });
+  }
+  const descriptor = JSON.parse(fs.readFileSync(receipt.file, 'utf8'));
+  return { home, host, launch, descriptor };
+}
+
+test('runs the approved check of a direct session that names no Worker attempt', async () => {
+  const { home, host, launch, descriptor } = await sessionCheck();
+  expect(descriptor.attempt_id).toBeUndefined();
+
+  const first = launch();
+  const duplicate = launch();
+
+  expect([first.status, duplicate.status], first.stderr).toEqual([0, 0]);
+  expect(runCount(home)).toBe(1);
+  expect(await host.call('result', descriptor)).toMatchObject({
+    state: 'finished',
+    worker_round: 1,
+    used_attempts: 1
+  });
+}, 40000);
+
+test('rejects a session approval presented from a Worker', async () => {
+  const { home, launch } = await sessionCheck();
+
+  const result = launch({ BDUI_ATTEMPT_ID: 'worker-1' });
+
+  expect(result.status).toBe(125);
+  expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
+}, 30000);
+
+test('hands the final failure of a PR check to its operation', async () => {
+  const { createLandingTurns, operationTurn, operationContext } =
+    await import('./verification-turns.js');
+  const { privateRecord } = await import('./verification-queue.js');
+  const { home, env, git, host, repo, candidate, tip } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  const checkout = path.join(home, 'verification');
+  const target = candidate(1);
+  git('worktree', 'add', '--detach', checkout, target.base_sha);
+  const tree = git('write-tree');
+  const turn = await createLandingTurns(repo, host).acquire({
+    ...target,
+    authority_key: 'approval',
+    refresh: async () => tip(),
+    approved_head_sha: target.head_sha
+  });
+  operationTurn(
+    'verification',
+    { token: turn.token, checkout, tree, priority_required: true },
+    host
+  );
+  const file = await operationContext(
+    'verification',
+    {
+      repo_id: repo,
+      deploy_worktree: checkout,
+      attempt_id: 'attempt',
+      target_sha: target.head_sha,
+      target_base: target.branch,
+      effective_base_sha: target.base_sha,
+      target_tree: tree,
+      subjects: [{ bead_id: target.bead_id, merged_sha: target.head_sha }]
+    },
+    host
+  );
+  const reference = privateRecord(String(file)).reference;
+  planVitest(home, checkout, [
+    { exit: 1, states: { 'a.test.js': 'passed', 'b.test.js': 'failed' } },
+    { exit: 1, states: { 'b.test.js': 'failed' } }
+  ]);
+  const verdict = path.join(home, 'verdict', 'final.json');
+  const start = () =>
+    spawnSync(
+      process.execPath,
+      [RUNNER, 'test', 'vitest', 'run', '--reporter=/fixture/progress.mjs'],
+      {
+        cwd: checkout,
+        env: {
+          ...env,
+          VERIFICATION_REQUEST_ID: reference.request_id,
+          VERIFICATION_RUN_ID: 'verification',
+          VERIFICATION_PR_CONTEXT: file,
+          VERIFICATION_ATTEMPT_ID: reference.attempt_id,
+          VERIFICATION_BEAD_ID: target.bead_id,
+          VERIFICATION_VERDICT_FILE: verdict,
+          REPO_OPS_TARGET_SHA: target.head_sha,
+          REPO_OPS_TARGET_BASE: target.branch
+        },
+        encoding: 'utf8',
+        timeout: 15000
+      }
+    );
+  expect(start().status).toBe(1);
+  fs.unlinkSync(verdict);
+
+  const replay = start();
+
+  expect(replay.status, replay.stderr).toBe(1);
+  expect(runCount(home)).toBe(2);
+  expect(privateRecord(verdict)).toEqual({
+    version: 1,
+    target_sha: target.head_sha,
+    failed: ['b.test.js']
+  });
+  await turn.release();
+}, 40000);

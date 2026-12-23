@@ -151,6 +151,16 @@ export function retriedScriptFailureIn(operation, repo_id) {
 }
 
 /**
+ * A consumed retry without a key was spent on the failed files alone, inside
+ * the first run. A whole second run always names its key.
+ *
+ * @param {any} op
+ */
+export function retriedAlone(op) {
+  return op?.retry?.outcome === 'consumed' && op.retry.consumed_key === null;
+}
+
+/**
  * Omit the candidate SHA only for grouping failures, never for verifying the
  * original handoff key or identifying a run.
  *
@@ -170,7 +180,7 @@ export function confirmedFailureKey(op, repo) {
     op.failure.interrupted ||
     op.failure.evidence_confirmed !== true ||
     !/^[a-f0-9]{64}$/.test(op.failure.fingerprint) ||
-    !op.retry.consumed_key ||
+    !(op.retry.consumed_key || retriedAlone(op)) ||
     op.retry.first_failure?.code !== 'script_failed' ||
     op.retry.first_failure.evidence_confirmed !== true ||
     op.retry.first_failure.interrupted ||
@@ -220,7 +230,8 @@ function repairGroup(op, repo, key) {
   const retry = scriptRetryConsumptionKey(op);
   if (
     !retry ||
-    !retry.every((part, i) => part === op.retry?.consumed_key?.[i])
+    (!retriedAlone(op) &&
+      !retry.every((part, i) => part === op.retry?.consumed_key?.[i]))
   ) {
     return null;
   }

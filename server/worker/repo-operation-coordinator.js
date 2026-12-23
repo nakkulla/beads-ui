@@ -1694,7 +1694,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {any} operation
    * @param {string} operation_id
-   * @param {{ code: string, detail?: string, interrupted?: boolean, exit_code?: number|null, signal?: string|null, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?: string, started_at?: number, finished_at?: number }} failure
+   * @param {{ code: string, detail?: string, interrupted?: boolean, exit_code?: number|null, signal?: string|null, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?: string, final_failure?: boolean, started_at?: number, finished_at?: number }} failure
    * `finished_at` is the runner marker's script exit time; the record keeps it
    * instead of the settlement time, so a settlement read late still schedules
    * a `condition_wait` recheck and deadline from the exit (dotfiles-rnyd9
@@ -1768,7 +1768,7 @@ export function createRepoOperationCoordinator(deps) {
         (subject) =>
           !!owners.completion_intents[subject.bead_id]?.worker_decision
       );
-    if (
+    const retry_due =
       !observe_only &&
       !unstarted &&
       !negotiated &&
@@ -1777,8 +1777,11 @@ export function createRepoOperationCoordinator(deps) {
       current.state === 'running' &&
       current.retry === null &&
       access.script_retry &&
-      scriptRetryApplicable(current)
-    ) {
+      scriptRetryApplicable(current);
+    // Running the failed files alone already was this failure's one retry. The
+    // record then says so without a second whole run to name.
+    const retried_alone = retry_due && failure.final_failure === true;
+    if (retry_due && !retried_alone) {
       deps.store.deferRepoOperationRetry(workspace, {
         operation_id,
         attempt_id: current.attempt_id,
@@ -1814,11 +1817,12 @@ export function createRepoOperationCoordinator(deps) {
       ...(Number.isFinite(failure.finished_at)
         ? { finished_at: Number(failure.finished_at) }
         : {}),
-      retry_outcome:
-        current.retry === null &&
-        (negotiated ||
-          blocked_reason !== null ||
-          !scriptRetryApplicable(current))
+      retry_outcome: retried_alone
+        ? 'consumed'
+        : current.retry === null &&
+            (negotiated ||
+              blocked_reason !== null ||
+              !scriptRetryApplicable(current))
           ? 'not_applicable'
           : undefined,
       retry_blocked_reason:
@@ -2786,7 +2790,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {any} operation
    * @param {string} operation_id
-   * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean, cancelled?: boolean, cleanup_unconfirmed?: boolean }} marker
+   * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean, cancelled?: boolean, cleanup_unconfirmed?: boolean, final_failure?: boolean }} marker
    * @param {()=>boolean} [stillSelected] - Only used to adopt an observed success. A failed readback grants no automatic retry.
    */
   async function settleFromMarker(
@@ -2934,6 +2938,7 @@ export function createRepoOperationCoordinator(deps) {
               : 'script_failed',
         exit_code: marker.exit_code,
         signal: marker.signal,
+        final_failure: marker.final_failure,
         started_at: marker.started_at,
         finished_at: marker.finished_at
       }
@@ -6820,6 +6825,34 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * A run without a progress channel gives no other sign of life, so a waiter
+   * counts its growing output. The first look only sets the starting point.
+   *
+   * @returns {(operation: any) => boolean} Whether the log grew since the last
+   * look.
+   */
+  function outputWatch() {
+    /** @type {{ path: string, size: number }|null} */
+    let seen = null;
+    return (operation) => {
+      const log_path = operation?.log_path;
+      if (typeof log_path !== 'string' || log_path.length === 0) {
+        return false;
+      }
+      let size = 0;
+      try {
+        size = fs.statSync(log_path).size;
+      } catch {
+        return false;
+      }
+      const grew =
+        seen !== null && size > (seen.path === log_path ? seen.size : 0);
+      seen = { path: log_path, size };
+      return grew;
+    };
+  }
+
+  /**
    * @param {string} operation_id
    * @param {{ head_sha?: string, timeout_ms?: number, poll_ms?: number, gate_bead_id?:string }} [options]
    */
@@ -6844,6 +6877,7 @@ export function createRepoOperationCoordinator(deps) {
         ? now() + budget
         : null;
     const poll_ms = options.poll_ms ?? 100;
+    const outputGrew = outputWatch();
     while (deadline === null || now() <= deadline) {
       await reconcile(deps.workspace);
       const receipt = verifyReceipt(operation_id, head_sha);
@@ -6890,10 +6924,12 @@ export function createRepoOperationCoordinator(deps) {
       ) {
         return receipt;
       }
+      const grew = outputGrew(operation);
       if (
         !progress &&
-        deadline === null &&
-        operation.verify_wait_timeout_ms === undefined
+        (deadline === null
+          ? operation.verify_wait_timeout_ms === undefined
+          : grew)
       ) {
         deadline = now() + budget;
       }
@@ -7408,9 +7444,9 @@ export function createRepoOperationCoordinator(deps) {
       Number.isFinite(input.poll_ms) && Number(input.poll_ms) > 0
         ? Number(input.poll_ms)
         : 100;
-    const deadline = progress
-      ? null
-      : now() + input.timeout_ms + RECONCILE_GRACE_MS;
+    const budget = input.timeout_ms + RECONCILE_GRACE_MS;
+    let deadline = progress ? null : now() + budget;
+    const outputGrew = outputWatch();
     /** @type {any} */
     let evidence = null;
     while (true) {
@@ -7455,6 +7491,12 @@ export function createRepoOperationCoordinator(deps) {
         )
       ) {
         return evidence;
+      }
+      if (
+        deadline !== null &&
+        outputGrew(observe(currentTipOf(operation_id)))
+      ) {
+        deadline = now() + budget;
       }
       const remaining_ms = deadline === null ? poll_ms : deadline - now();
       if (remaining_ms <= 0) {

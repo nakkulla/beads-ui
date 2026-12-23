@@ -27,6 +27,7 @@ import {
   TERM_GRACE_MS,
   watchProgress
 } from './repo-operation-runner-watchdog.js';
+import { privateRecord } from './verification-queue.js';
 
 /** @import { LiveLogTimes } from './repo-operation-log.js' */
 
@@ -75,6 +76,7 @@ function copyOutput(reader, fd, log_path, times) {
   let changed = false;
   let tracking = true;
   let eof = false;
+  let received = 0;
   function save() {
     try {
       writeFileSync(temp, JSON.stringify(times), { mode: 0o600 });
@@ -122,6 +124,7 @@ function copyOutput(reader, fd, log_path, times) {
         eof = true;
         break;
       }
+      received += size;
       const bytes = buffer.subarray(0, size);
       try {
         writeFileSync(fd, bytes);
@@ -164,7 +167,34 @@ function copyOutput(reader, fd, log_path, times) {
     }
   }
 
-  return { beforeEnd, afterEnd };
+  function receivedBytes() {
+    // Output still queued in the pipe also counts as received by now.
+    drain();
+    return received;
+  }
+
+  return { beforeEnd, afterEnd, receivedBytes };
+}
+
+/**
+ * Whether the entry point of this check left a final failure for this target.
+ *
+ * @param {string} verdict_path
+ * @param {string|null} target_sha
+ */
+function readFinalFailure(verdict_path, target_sha) {
+  try {
+    const verdict = privateRecord(verdict_path);
+    return (
+      verdict?.version === 1 &&
+      verdict.target_sha === target_sha &&
+      Array.isArray(verdict.failed) &&
+      verdict.failed.length > 0
+    );
+  } catch {
+    // Without a readable verdict the failure keeps its ordinary handling.
+    return false;
+  }
 }
 
 /**
@@ -210,7 +240,7 @@ const encoded = process.argv[2];
 if (typeof encoded !== 'string') {
   process.exitCode = 64;
 } else {
-  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string, progress_kind?: 'verify'|'deploy'|null, repo?: string, term_grace_ms?: number }} */
+  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string, progress_kind?: 'verify'|'deploy'|null, output_is_progress?: boolean, verdict_path?: string, repo?: string, term_grace_ms?: number }} */
   const input = JSON.parse(encoded);
   const attempt_id =
     typeof input.attempt_id === 'string' ? input.attempt_id : null;
@@ -329,10 +359,28 @@ if (typeof encoded !== 'string') {
     writeBoundary(fd, { event: 'end', attempt_id, at: finished_at, ...result });
     writeMarker(input.marker_path, {
       ...result,
+      final_failure:
+        !!input.verdict_path &&
+        !!exit_code &&
+        !signal &&
+        !timed_out &&
+        !cancelled &&
+        !cleanup_unconfirmed &&
+        readFinalFailure(input.verdict_path, launch.target_sha),
       target_sha: launch.target_sha,
       started_at,
       finished_at
     });
+    if (input.verdict_path) {
+      try {
+        rmSync(path.dirname(input.verdict_path), {
+          recursive: true,
+          force: true
+        });
+      } catch {
+        // The next run of this operation clears it before it starts.
+      }
+    }
     if (output) {
       output.afterEnd(cleanup_unconfirmed);
     } else {
@@ -359,7 +407,7 @@ if (typeof encoded !== 'string') {
       });
     }
   } else {
-    timer = setTimeout(() => {
+    const stop = () => {
       fixed_timed_out = true;
       try {
         if (typeof child.pid === 'number') {
@@ -368,7 +416,27 @@ if (typeof encoded !== 'string') {
       } catch {
         child.kill('SIGKILL');
       }
-    }, input.timeout_ms);
+    };
+    if (input.output_is_progress) {
+      const outputBytes = output?.receivedBytes ?? (() => fstatSync(fd).size);
+      let seen = outputBytes();
+      let silent_since = performance.now();
+      timer = setInterval(
+        () => {
+          const current = outputBytes();
+          if (current !== seen) {
+            seen = current;
+            silent_since = performance.now();
+          } else if (performance.now() - silent_since >= input.timeout_ms) {
+            clearInterval(timer);
+            stop();
+          }
+        },
+        Math.min(1000, Math.max(20, input.timeout_ms / 10))
+      );
+    } else {
+      timer = setTimeout(stop, input.timeout_ms);
+    }
     timer.unref();
     /** @type {{code: number|null, signal: NodeJS.Signals|null}|null} */
     let script_exit = null;
