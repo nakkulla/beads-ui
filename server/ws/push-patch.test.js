@@ -345,24 +345,76 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
     const summary = fixture();
     summary.sub.summary = true;
     const queue = historicalQueue(1, 16);
+    const pr_url = 'https://github.com/nakkulla/beads-ui/pull/9';
+    const discord_delivery = {
+      state: 'unknown',
+      url: 'https://discord.com/channels/123/456'
+    };
+    /** @type {{ bead_id: string, status: string, facts?: Record<string, any> }[]} */
     const active = [
-      ['UI-2', 'running'],
-      ['UI-3', 'paused'],
-      ['UI-4', 'failed']
+      {
+        bead_id: 'UI-2',
+        status: 'running',
+        facts: {
+          session_id: 'sid-2',
+          exec: 'session',
+          continuity: { phase: 'waiting', slot: false, reason: 'prerequisite' },
+          discord_delivery,
+          hub_handoff_accounts: ['b@example.com'],
+          session_unconfirmed: true,
+          auto_resume_kind: 'provider_wait',
+          account_switched_from: 'a@example.com',
+          claude_account: 'b@example.com',
+          difficulty: { status: 'rated', grade: 'simple', source: 'auto' }
+        }
+      },
+      {
+        bead_id: 'UI-3',
+        status: 'paused',
+        facts: {
+          session_id: 'sid-3',
+          exec: 'session',
+          continuity: { phase: 'paused', slot: false }
+        }
+      },
+      { bead_id: 'UI-4', status: 'failed' },
+      {
+        bead_id: 'UI-9',
+        status: 'running',
+        facts: {
+          runner: 'codex',
+          result_unconfirmed_notified: true,
+          verify_repair: true,
+          pr_url
+        }
+      }
     ];
     const pr_wait = [{ bead_id: 'UI-5' }, { bead_id: 'UI-6' }];
     const entries = [
-      ...active.map(([bead_id, status]) => ({ bead_id, status })),
-      ...pr_wait.map(({ bead_id }) => ({ bead_id, status: 'done' }))
+      ...active,
+      ...pr_wait.map(({ bead_id }) => ({
+        bead_id,
+        status: 'done',
+        facts: { discord_delivery }
+      }))
     ];
     const snapshot = {
       ...queue,
       queue: [{ bead_id: 'UI-7' }, { bead_id: 'UI-8' }],
       pr_wait,
+      verify_repairs: {
+        [pr_url]: {
+          bead_id: 'UI-9',
+          reservation: {
+            attempt_id: 'UI-9-impl',
+            hold: { operation_id: 'op-9', summary: '시험 2건 실패' }
+          }
+        }
+      },
       attempts: {
         ...queue.attempts,
         ...Object.fromEntries(
-          entries.map(({ bead_id, status }, i) => [
+          entries.map(({ bead_id, status, facts }, i) => [
             `${bead_id}-impl`,
             {
               attempt_id: `${bead_id}-impl`,
@@ -375,7 +427,8 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
                 input_tokens: 10 + i,
                 output_tokens: 2,
                 total_cost_usd: 1
-              }
+              },
+              ...facts
             }
           ])
         )
@@ -410,6 +463,7 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
           merge: row.merge_action,
           cancel: row.cancel_action,
           shelve: row.shelve_action,
+          discord: row.discord_delivery,
           usage_badges: providerUsageBadges(row.usage)
         })),
         done: model.done.map(laneCard),
@@ -428,11 +482,38 @@ test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
     expect(expected.running.map((card) => card.run_state).sort()).toEqual([
       'failed',
       'paused',
+      'running',
       'running'
     ]);
     expect(expected.queue.map((card) => card.id)).toEqual(['UI-7', 'UI-8']);
     expect(expected.pr_wait.map((card) => card.id)).toEqual(['UI-5', 'UI-6']);
     expect(expected.pr_wait[0].usage_badges).not.toHaveLength(0);
     expect(actual).toEqual(expected);
+  }
+);
+
+test.each(/** @type {const} */ (['worker-queue', 'monitor-pipeline']))(
+  'keeps pause failure and conflict ownership in the running %s summary',
+  (channel) => {
+    const { sub, frames } = fixture();
+    sub.summary = true;
+    const facts = {
+      control: { kind: 'pause', phase: 'failed' },
+      external_conflict: true
+    };
+
+    pushQueueFrames(
+      [sub],
+      channel,
+      bodyOf(channel, {
+        root_dir: '/repo',
+        attempts: {
+          a: { attempt_id: 'a', bead_id: 'b', status: 'running', ...facts }
+        }
+      })
+    );
+
+    const { queue, workspaces } = frames[0].payload;
+    expect((queue ?? workspaces[0]).attempts.a).toMatchObject(facts);
   }
 );

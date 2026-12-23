@@ -1214,3 +1214,39 @@ test.each([
     }
   }
 );
+
+describe('slot-released wait parity (UI-h75o)', () => {
+  test('draws the same waiting tile on both tabs', async () => {
+    const raw = rawQueue();
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      attempts: {
+        ...raw.attempts,
+        'att-r1': {
+          ...raw.attempts['att-r1'],
+          transport: 'hub',
+          hub_phase: 'live',
+          continuity: { phase: 'waiting', slot: false, reason: 'prerequisite' }
+        }
+      }
+    });
+
+    const [worker_tile, monitor_tile] = [worker, monitor].map((tab) => {
+      const card = /** @type {HTMLElement} */ (cardsByBead(tab).get('R-1'));
+      return {
+        parts: partsOf(card),
+        grey: card.classList.contains('rtile--held'),
+        clock: card.querySelector('.rtile__elapsed')?.textContent?.trim(),
+        reason: card.querySelector('.ui-notice')?.textContent?.trim(),
+        accent: card.querySelector('.rtile__accent') !== null
+      };
+    });
+
+    expect(worker_tile).toMatchObject({
+      grey: true,
+      clock: '대기 중',
+      reason: '선행 작업 대기',
+      accent: false
+    });
+    expect(monitor_tile).toEqual(worker_tile);
+  });
+});

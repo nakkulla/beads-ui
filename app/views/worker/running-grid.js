@@ -1850,12 +1850,25 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         )
       : { badge: '', body: '', actions: '', times: '' };
   const paused = !!tile.paused;
+  const control = tile.continuity;
+  // 창은 남기고 실행 자리를 반납한 대기다 (UI-h75o). 모양만 대기 타일과 같다:
+  // `held`로 올리면 대기 중에도 쓰는 일시정지·폐기·내리기가 머리줄에서 빠진다.
+  const slot_released_wait =
+    control?.phase === 'waiting' &&
+    control.slot === false &&
+    !failed &&
+    !held &&
+    !paused;
   // 대기 중인 타일에 시계를 돌리면 멈춰 있는 것이 일하는 것처럼 읽힌다.
   // held 타일의 경과/상태 라벨은 그리지 않는다 (§6.2) — 슬롯 1 배지가 이미 그
   // 종류와 판정을 말한다. 실패 타일도 같다 (UI-lx9o §4.1): `⛔ <범주>` 배지가
   // `실패`·`중단됨`을 이미 말한다.
   const clock_live =
-    !failed && !held && !paused && typeof tile.started_at === 'number';
+    !failed &&
+    !held &&
+    !paused &&
+    !slot_released_wait &&
+    typeof tile.started_at === 'number';
   const elapsed =
     failed || held
       ? held || failure_tile || failure_resume_wait
@@ -1863,7 +1876,9 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         : tile.status_label || (tile.status === 'orphaned' ? '중단됨' : '실패')
       : paused
         ? '일시정지'
-        : [tile.status_label, '—'].filter(Boolean).join(' · ');
+        : slot_released_wait
+          ? '대기 중'
+          : [tile.status_label, '—'].filter(Boolean).join(' · ');
   // 도는 시계는 `[data-ts]` 글자라 ticker가 렌더 없이 1초마다 고친다 (UI-yu2o).
   const elapsed_el = clock_live
     ? timeSpan(tile.started_at, 'clock', now, {
@@ -1883,7 +1898,6 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // (UI-i40h). Slot 3 keeps its conversation state.
   const session_lane_running =
     !session && tile.exec === 'session' && !failed && !held && !paused;
-  const control = tile.continuity;
   const stopping = control?.phase === 'pausing' || control?.phase === 'closing';
   const messages = /** @type {Record<string,string>} */ ({
     verification: '진행 중인 검사 결과 확인 중',
@@ -1974,7 +1988,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   const monitor_body = monitorTileBody(
     monitor,
     now,
-    paused,
+    paused || slot_released_wait,
     session
       ? {
           updated_at: tile.updated_at ?? null,
@@ -2353,13 +2367,13 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? condition_wait || failure_resume_wait
         ? ' rtile--held rtile--compact'
         : ' rtile--failed rtile--compact'
-      : ''}${held ? ' rtile--held rtile--compact' : ''}${parked
-      ? ' rtile--parked'
-      : ''}${retry_wait ? ' rtile--retry-wait' : ''}${waiting
-      ? ' rtile--waiting'
-      : ''}${session ? ' rtile--session' : ''}${provider_hold
-      ? ' rtile--provider-hold'
-      : ''}${external_wait
+      : ''}${held ? ' rtile--held rtile--compact' : ''}${slot_released_wait
+      ? ' rtile--held'
+      : ''}${parked ? ' rtile--parked' : ''}${retry_wait
+      ? ' rtile--retry-wait'
+      : ''}${waiting ? ' rtile--waiting' : ''}${session
+      ? ' rtile--session'
+      : ''}${provider_hold ? ' rtile--provider-hold' : ''}${external_wait
       ? ' rtile--external-wait'
       : ''}${tile.filter_match === false ? ' is-dimmed' : ''}"
     data-bead-id=${tile.bead_id}
@@ -2562,8 +2576,8 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
               ${times_el}
               <!-- 살아있음만 말하는 비의미적 액센트 (UI-58y2 데스크톱 §실행 타일).
          quick_fix landing의 실제 진행은 위의 별도 진행 줄이 소유한다.
-         일시정지된 타일은 살아있지 않으므로 액센트도 없다. -->
-              ${failed || paused
+         일시정지·대기 타일은 살아있지 않으므로 액센트도 없다. -->
+              ${failed || paused || slot_released_wait
                 ? ''
                 : html`<div class="rtile__accent" aria-hidden="true"></div>`}`}
     ${failed && !held && lane_chip

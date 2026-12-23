@@ -44,7 +44,9 @@ const ATTEMPT_FIELDS = [
   'quickfix_lane',
   'claude_account',
   'codex_account',
-  'withdrawn'
+  'withdrawn',
+  // PR 대기 행은 done attempt의 Discord 전달 상태를 읽는다.
+  'discord_delivery'
 ];
 
 const ACTIVE_FIELDS = [
@@ -70,7 +72,19 @@ const ACTIVE_FIELDS = [
   'auto_resume_refused',
   'auto_resume_refusal',
   'live_preempt_last_skip',
-  'delegation_sessions'
+  'delegation_sessions',
+  'continuity',
+  'control',
+  'hub_handoff_accounts',
+  'session_unconfirmed',
+  'result_unconfirmed_notified',
+  'verify_repair',
+  'pr_url',
+  'auto_resume_kind',
+  'account_switched_from',
+  'external_conflict',
+  // done 이력에는 싣지 않는다: 판정 근거가 커서 첫 화면 요약을 키운다.
+  'difficulty'
 ];
 
 /**

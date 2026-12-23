@@ -6531,3 +6531,115 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     }
   );
 });
+
+describe('자리를 반납한 대기 타일 (UI-h75o)', () => {
+  /**
+   * A running item through the shared tile input both tabs use.
+   *
+   * @param {Record<string, any>} [over]
+   * @returns {HTMLElement}
+   */
+  function drawItem(over = {}) {
+    const mount = document.createElement('div');
+    const item = {
+      id: 'UI-7',
+      attempt_id: 'a7',
+      title: '선행을 기다리는 작업',
+      run_state: 'running',
+      started_at: 1000,
+      can_pause: true,
+      discard: {
+        action: 'discard',
+        enabled: true,
+        title: '폐기',
+        label: '폐기'
+      },
+      last_activity: { kind: 'text', text: '선행을 기다립니다', at: 1000 },
+      continuity: { phase: 'waiting', slot: false, reason: 'prerequisite' },
+      ...over
+    };
+    render(
+      runningTile(runningTileInput(item), 5000, null, {
+        monitor: /** @type {any} */ ({ last_activity: item.last_activity })
+      }),
+      mount
+    );
+    return /** @type {HTMLElement} */ (mount.querySelector('.rtile'));
+  }
+
+  /** @param {HTMLElement} tile */
+  function signalsOf(tile) {
+    const clock = tile.querySelector('.rtile__hd-actions .rtile__elapsed');
+    return {
+      grey: tile.classList.contains('rtile--held'),
+      clock: clock?.textContent?.trim(),
+      ticking: clock?.hasAttribute('data-ts') === true,
+      accent: tile.querySelector('.rtile__accent') !== null,
+      activity_live:
+        tile.querySelector('.rtile__activity:not(.is-paused)') !== null
+    };
+  }
+
+  test.each([
+    ['prerequisite', '선행 작업 대기'],
+    ['provider', '하위 실행 한도 회복 대기'],
+    ['slot_wait', '실행 자리 대기']
+  ])('draws a %s wait without any running signal', (reason, message) => {
+    const tile = drawItem({
+      continuity: { phase: 'waiting', slot: false, reason }
+    });
+
+    expect(signalsOf(tile)).toEqual({
+      grey: true,
+      clock: '대기 중',
+      ticking: false,
+      accent: false,
+      activity_live: false
+    });
+    expect(tile.querySelector('.ui-notice')?.textContent).toBe(message);
+  });
+
+  test('keeps every header control on a waiting tile', () => {
+    const tile = drawItem();
+
+    const controls = Array.from(
+      tile.querySelectorAll('.rtile__hd-actions button:not(:disabled)')
+    ).map((button) => button.getAttribute('aria-label'));
+
+    expect(controls).toEqual([
+      '라이브 세션 열기',
+      '일시정지',
+      '폐기',
+      'Worker에서 내리기 — 작업은 보존'
+    ]);
+  });
+
+  test.each([
+    ['working', { phase: 'work', slot: true }],
+    ['still winding down', { phase: 'waiting', slot: true }],
+    ['awaiting an answer', { phase: 'conversation', slot: false }]
+  ])('keeps the running signals while the session is %s', (_, continuity) => {
+    const tile = drawItem({ continuity });
+
+    expect(signalsOf(tile)).toEqual({
+      grey: false,
+      clock: '4s',
+      ticking: true,
+      accent: true,
+      activity_live: true
+    });
+  });
+
+  test('keeps the deployment clock ahead of the wait label', () => {
+    const tile = drawItem({
+      continuity: { phase: 'waiting', slot: false, reason: 'deployment' },
+      deploy_wait: { label: '배포 중', started_at: 2000 }
+    });
+
+    const clocks = Array.from(
+      tile.querySelectorAll('.rtile__hd-actions .rtile__elapsed')
+    ).map((node) => node.textContent?.trim());
+
+    expect(clocks).toEqual(['3s']);
+  });
+});
