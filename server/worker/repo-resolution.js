@@ -454,6 +454,23 @@ export function resolutionMatches(queue, record) {
 }
 
 /**
+ * Whether the window is still this opening's own and no other failure waits
+ * in it. Only then may a window whose target moved on be closed.
+ *
+ * @param {Queue} queue
+ * @param {InteractiveSession} record
+ */
+export function resolutionAlone(queue, record) {
+  const match = matchingOpening(queue, record);
+  return (
+    !!match &&
+    !match.group.blocked &&
+    match.group.pending.length === 0 &&
+    match.active.launched_at === record.launched_at
+  );
+}
+
+/**
  * A closed Bead alone does not prove the Worker finished cleanup.
  *
  * @param {Queue} queue
@@ -461,12 +478,7 @@ export function resolutionMatches(queue, record) {
  */
 export function resolutionCompleted(queue, record) {
   const match = matchingOpening(queue, record);
-  if (
-    !match ||
-    match.group.blocked ||
-    match.group.pending.length ||
-    match.active.launched_at !== record.launched_at
-  ) {
+  if (!match || !resolutionAlone(queue, record)) {
     return false;
   }
   const done = new Set(queue.done.map((row) => row.bead_id));

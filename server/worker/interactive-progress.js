@@ -328,7 +328,8 @@ function readRecordedAnswer(provider, lines, context, first_candidate) {
           read.outcome.status === 'confirmed' && read.outcome.kind === 'hold'
             ? text.split(/\r?\n/).slice(2).join('\n').trim()
             : '',
-        missing_result_line: looksLikeResultLine(head)
+        missing_result_line: looksLikeResultLine(head),
+        ...(hidden !== text ? { record_line: true } : {})
       }
     };
   }

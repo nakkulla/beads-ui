@@ -72,6 +72,7 @@ import {
 } from './repo-resolution.js';
 import {
   conditionWaitTipFor,
+  manualVerifyOperationId,
   operationIncidentFingerprint,
   selfRepairFailureIdentity
 } from './resolution-ladder.js';
@@ -2890,17 +2891,38 @@ export function createFailureConversationLauncher(deps) {
    */
   function rowGate(queue, row_key) {
     const operation_id = repoOperationIdOf(row_key);
+    const operation =
+      operation_id !== null ? queue.repo_operations?.[operation_id] : null;
     const repair_wait =
       queue.fix_waits?.[row_key] ||
       (operation_id !== null
-        ? Object.entries(queue.fix_waits || {}).find(
-            ([key, row]) =>
+        ? Object.entries(queue.fix_waits || {}).find(([key, value]) => {
+            const row = /** @type {import('./queue-store.js').FixWait} */ (
+              value
+            );
+            const repaired =
+              queue.repo_operations?.[repoOperationIdOf(key) || ''];
+            return (
               repoOperationIdOf(key) !== null &&
-              queue.repo_operations?.[
-                /** @type {string} */ (repoOperationIdOf(key))
-              ]?.repo_id === queue.repo_operations?.[operation_id]?.repo_id &&
-              ['waiting', 'rerunning'].includes(/** @type {any} */ (row).state)
-          )?.[1]
+              repaired?.repo_id === operation?.repo_id &&
+              repaired?.kind === operation?.kind &&
+              ['waiting', 'rerunning'].includes(row.state) &&
+              // Checks fail independently: a repair speaks for its own rerun
+              // and for the same failure, never for another one.
+              (operation?.kind !== 'verify' ||
+                row.rerun_operation_id === operation_id ||
+                (!!row.rerun_request_id &&
+                  manualVerifyOperationId(
+                    operation.repo_id,
+                    row.rerun_request_id
+                  ) === operation_id) ||
+                row.failure_identity ===
+                  operationIncidentFingerprint(
+                    row.failure_repo || operation.repo_id,
+                    operation
+                  ))
+            );
+          })?.[1]
         : null);
     if (['waiting', 'rerunning'].includes(repair_wait?.state)) {
       return notLaunched('fix_wait');

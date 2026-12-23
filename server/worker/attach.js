@@ -1777,6 +1777,19 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         return result.ok
           ? { ok: true, reason: null }
           : { ok: false, reason: result.reason };
+      },
+      // A manual verify's fix wait repeats the same `[검증 실행]` entry. One
+      // request id names one run, so asking again starts nothing new. Nobody
+      // clicked it, so a verify opt-out refuses it as it does the deploy rerun.
+      rerunManualVerify: async (ws, { request_id }) => {
+        if (runtime.queueStore.snapshot(ws).repo_ops_opt_out?.verify) {
+          return { ok: false, reason: 'verify_opted_out' };
+        }
+        const result =
+          await repoOperationCoordinator.requestManualVerify(request_id);
+        return result.ok
+          ? { ok: true, reason: null }
+          : { ok: false, reason: result.reason };
       }
     },
     backupFreshResidue: (identity, input) =>

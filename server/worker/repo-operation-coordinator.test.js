@@ -26,7 +26,11 @@ import {
   __resetRepoOpsDisplayForTest,
   repoOpsDisplayFor
 } from './repo-ops-display.js';
-import { conditionWaitSchedule, scriptIdentity } from './resolution-ladder.js';
+import {
+  conditionWaitSchedule,
+  manualVerifyOperationId,
+  scriptIdentity
+} from './resolution-ladder.js';
 import { createFailureConversationLauncher } from './resolve-session.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
 import { digest } from './verification-queue.js';
@@ -13864,6 +13868,18 @@ describe('base-only verify candidate (UI-ty6k §3 결정 2)', () => {
       target_sha: BASE,
       state: 'running'
     });
+  });
+
+  test('재시작한 Worker가 요청 이름만으로 그 검증을 찾는다', async () => {
+    const { store, coordinator } = baseOnlyHarness();
+
+    await coordinator.requestManualVerify('fix-wait-first-1000');
+
+    expect(
+      store.snapshot(root).repo_operations[
+        manualVerifyOperationId(root, 'fix-wait-first-1000')
+      ]
+    ).toMatchObject({ kind: 'verify', source: 'manual', target: 'base_only' });
   });
 
   test('checks out the base alone without squashing a PR head', async () => {

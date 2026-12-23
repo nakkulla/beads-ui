@@ -341,6 +341,7 @@ import {
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import { resolveRepoOps } from './repo-ops-resolver.js';
 import {
+  resolutionAlone,
   resolutionCompleted,
   resolutionMarker,
   resolutionMatches,
@@ -350,6 +351,7 @@ import {
   FIX_WAIT_LIMIT_MS,
   conditionWaitState,
   conditionWaitTipFor,
+  manualVerifyOperationId,
   operationIncidentFingerprint,
   selfRepairFailureIdentity
 } from './resolution-ladder.js';
@@ -368,6 +370,7 @@ import {
 } from './resolve-session.js';
 import {
   RESULT_DEFER_TEXT,
+  looksLikeResultLine,
   resultRecordEnv,
   validPrerequisite
 } from './result-record.js';
@@ -568,6 +571,8 @@ export function resolveExecProfile(bead, kv) {
 }
 export const INTERACTIVE_EXIT_DEFER_MAX_MS = 1_800_000;
 const INTERACTIVE_UNREADABLE_GRACE_MS = 30_000;
+/** How long a final answer may wait on the Worker before one confirm notice. */
+const UNSETTLED_ANSWER_MS = 5 * 60_000;
 const INTERACTIVE_UNREADABLE_MESSAGE =
   '마지막 답변을 읽지 못함 — 대화 세션 창에서 확인한 뒤 답하거나 [워커로 이어가기]';
 const LEGACY_INTERACTIVE_UNREADABLE_MESSAGE =
@@ -1259,7 +1264,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * @property {(root:string)=>Promise<string>} [recoverConflict]
  * @property {string} [workspace] - Root for observing this attachment's durable attempt settlements.
  * @property {ReturnType<typeof import('./tmux-launcher.js').createTmuxLauncher>} [interactiveLauncher]
- * @property {{ retryCleanup: (workspace: string, bead_id: string, options?: { expected_target_sha?: string, automatic_retry?: boolean }) => Promise<{ ok: boolean, reason?: string|null }>, retryDiscard: (workspace: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }>, enqueueMerge: (workspace: string, bead_id: string, reverify?: import('./queue-store.js').ReverifyBasis) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualDeploy?: (workspace: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, resumeCoveredCleanup?: (workspace: string, bead_id: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }> }} [conversationExits]
+ * @property {{ retryCleanup: (workspace: string, bead_id: string, options?: { expected_target_sha?: string, automatic_retry?: boolean }) => Promise<{ ok: boolean, reason?: string|null }>, retryDiscard: (workspace: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }>, enqueueMerge: (workspace: string, bead_id: string, reverify?: import('./queue-store.js').ReverifyBasis) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualDeploy?: (workspace: string, options?: { expected_target_sha?: string }) => Promise<{ ok: boolean, reason?: string|null }>, rerunManualVerify?: (workspace: string, options: { request_id: string }) => Promise<{ ok: boolean, reason?: string|null }>, resumeCoveredCleanup?: (workspace: string, bead_id: string, operation_id: string) => Promise<{ ok: boolean, reason?: string|null }> }} [conversationExits]
  * The Worker exits a failure conversation's `인계` runs (UI-18a5 §3.4): the
  * same cleanup retry, discard retry and `[머지]` merge-queue re-enqueue the
  * row's own buttons call, and a repo-operation row's one `[배포 실행]`
@@ -2156,6 +2161,45 @@ export function interactiveTurnState(running, attention) {
     return 'limit';
   }
   return 'idle';
+}
+
+/**
+ * When the final answer of a failure conversation arrived that the Worker has
+ * not carried through, else null: a result line no pass could read or accept,
+ * or an accepted one whose window did not close. An ordinary reply, an open
+ * question and a person's own finish wait for that person instead, and the
+ * session thread already tells them.
+ *
+ * @param {import('./queue-store.js').InteractiveSession} record
+ * @returns {number|null}
+ */
+function unsettledAnswerAt(record) {
+  const { conversation, last_message: message } = record;
+  const at = message?.at ?? message?.event_at ?? null;
+  if (
+    record.kind !== 'resolve' ||
+    record.state !== 'live' ||
+    record.settled_at !== null ||
+    record.turn_state !== 'idle' ||
+    !conversation ||
+    !message ||
+    at === null ||
+    at <= record.launched_at ||
+    conversation.answer_warned_at === at ||
+    conversation.result?.kind === 'takeover'
+  ) {
+    return null;
+  }
+  const line = message.first_line ?? message.text;
+  const evidence = message.result_evidence;
+  return conversation.result ||
+    conversation.handoff ||
+    line === INTERACTIVE_UNREADABLE_MESSAGE ||
+    evidence?.record_line ||
+    looksLikeResultLine(line) ||
+    /^(수정 대기|자동 진행) ·/.test(line.trim())
+    ? at
+    : null;
 }
 
 /**
@@ -15730,7 +15774,9 @@ export function createScheduler(deps) {
   }
 
   /**
-   * Whether a deploy naming this Bead has not reached its end yet.
+   * Whether a deploy naming this Bead has not reached its end yet. A manual
+   * row asks about the manual runs of its own kind: a check never waits for a
+   * deploy, nor a deploy for a check.
    *
    * @param {Record<string, any>} operations
    * @param {string} bead_id
@@ -15738,9 +15784,11 @@ export function createScheduler(deps) {
    */
   function deployInFlightFor(operations, bead_id) {
     const manual_id = repoOperationIdOf(bead_id);
+    const kind =
+      (manual_id !== null && operations[manual_id]?.kind) || 'deploy';
     return Object.values(operations).some(
       (operation) =>
-        operation?.kind === 'deploy' &&
+        operation?.kind === kind &&
         ['queued', 'running', 'retry_pending'].includes(operation.state) &&
         (manual_id !== null
           ? operation.source === 'manual' &&
@@ -18431,6 +18479,9 @@ export function createScheduler(deps) {
 
   /** @type {Set<string>} */
   const fix_wait_flights = new Set();
+  /** When a dropped fix-wait answer was last looked at again, per answer. */
+  /** @type {Map<string, number>} */
+  const fix_wait_rechecks = new Map();
   /** Rows whose coverage resume (UI-8ufc) is running, as `workspace:bead`. */
   /** @type {Set<string>} */
   const coverage_flights = new Set();
@@ -18469,11 +18520,16 @@ export function createScheduler(deps) {
    * @returns {[string, any]|undefined}
    */
   function fixWaitManualOperation(queue, bead_id, wait) {
-    if (wait.rerun_operation_id) {
-      const operation = queue.repo_operations[wait.rerun_operation_id];
-      return operation ? [wait.rerun_operation_id, operation] : undefined;
-    }
     const origin = queue.repo_operations[repoOperationIdOf(bead_id) || ''];
+    const rerun_id =
+      wait.rerun_operation_id ||
+      (wait.rerun_request_id && origin
+        ? manualVerifyOperationId(origin.repo_id, wait.rerun_request_id)
+        : null);
+    if (rerun_id) {
+      const operation = queue.repo_operations[rerun_id];
+      return operation ? [rerun_id, operation] : undefined;
+    }
     return Object.entries(queue.repo_operations).find(
       ([, operation]) =>
         operation.kind === 'deploy' &&
@@ -18483,6 +18539,199 @@ export function createScheduler(deps) {
         typeof wait.rerun_manual_run_id === 'number' &&
         operation.manual_run_id === wait.rerun_manual_run_id
     );
+  }
+
+  /**
+   * End a fix wait whose failure is answered and hand the row back.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   * @param {import('./queue-store.js').FixWait} wait
+   */
+  function passFixWait(workspace, bead_id, wait) {
+    deps.store.recordFixWait(workspace, bead_id, { ...wait, state: 'passed' });
+    appendTimeline({
+      bead_id,
+      kind: 'interactive_session',
+      seq: `fix-wait:${wait.entered_at}:exit`,
+      summary: '수정 대기 종료 · 원래 흐름으로 이어감'
+    });
+    // A rerun that failed for another cause is a new landing deploy
+    // failure: its own conversation opens once (UI-1fss §4.2).
+    announceLandingDeployFailure(workspace, bead_id);
+  }
+
+  /**
+   * Later manual runs of the failed run's own kind that passed. Another kind,
+   * repository or base says nothing about this failure.
+   *
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {string} row_key
+   * @returns {string[]} The commits those runs passed on.
+   */
+  function laterManualPasses(queue, row_key) {
+    const failed = queue.repo_operations[repoOperationIdOf(row_key) || ''];
+    const failed_at = failed?.finished_at;
+    if (failed?.source !== 'manual' || typeof failed_at !== 'number') {
+      return [];
+    }
+    return Object.values(queue.repo_operations).flatMap((row) =>
+      row.source === 'manual' &&
+      row.state === 'succeeded' &&
+      row.kind === failed.kind &&
+      row.target === failed.target &&
+      row.repo_id === failed.repo_id &&
+      row.target_base === failed.target_base &&
+      typeof row.target_sha === 'string' &&
+      typeof row.finished_at === 'number' &&
+      row.finished_at > failed_at
+        ? [row.target_sha]
+        : []
+    );
+  }
+
+  /**
+   * Whether a failed manual run is already answered: its fix Bead closed with
+   * a landed commit, and a later run of the same kind passed on a target that
+   * holds it. The failed run itself stays failed. A closed Bead or an
+   * unrelated pass alone proves nothing.
+   *
+   * @param {string} workspace
+   * @param {string} row_key
+   * @param {{ rig: string, issue: any }} fix
+   * @returns {Promise<boolean|null>} Null when Git could not answer.
+   */
+  async function manualRepairCovered(workspace, row_key, fix) {
+    /** @type {import('./queue-store.js').Queue} */
+    const queue = deps.store.snapshot(workspace);
+    const passes = laterManualPasses(queue, row_key);
+    const { rig, issue } = fix;
+    if (
+      passes.length === 0 ||
+      rig !== workspace ||
+      issue.status !== 'closed' ||
+      NO_LANDING_CLOSE.test(issue.close_reason || '')
+    ) {
+      return false;
+    }
+    // A squashed pull request lands a commit its own receipt does not name.
+    const merged = [
+      ...queue.done
+        .filter((row) => row.bead_id === issue.id)
+        .map((row) => row.merge_sha),
+      ...Object.values(queue.repo_operations)
+        .filter((row) => row.kind === 'deploy' && row.state === 'succeeded')
+        .flatMap((row) => row.subjects)
+        .filter((subject) => subject.bead_id === issue.id)
+        .map((subject) => subject.merged_sha)
+    ].filter((sha) => typeof sha === 'string');
+    const commits = merged.length
+      ? merged
+      : recordedLandingCommits(
+          issue.metadata?.exec_receipt,
+          issue.close_reason
+        );
+    if (!commits?.length || typeof deps.gitRun !== 'function') {
+      return false;
+    }
+    try {
+      for (const target_sha of passes) {
+        // A commit Git cannot read is no proof the pass lacked the fix.
+        if (await containsCommits(workspace, commits, target_sha, [1])) {
+          return true;
+        }
+      }
+      return false;
+    } catch (error) {
+      log('repair evidence read failed for %s: %o', row_key, error);
+      return null;
+    }
+  }
+
+  /**
+   * Ask for the one base check a manual verify's fix wait reruns, outside the
+   * pass. Its request id is already durable: asking again after a restart or a
+   * lost reply finds the run it started instead of starting another.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   * @param {import('./queue-store.js').FixWait} wait
+   */
+  function requestVerifyRerun(workspace, bead_id, wait) {
+    const flight = `${workspace}:${bead_id}`;
+    fix_wait_flights.add(flight);
+    const run = async () => {
+      /** @type {string|null} */
+      let refusal = null;
+      try {
+        const result = await deps.conversationExits?.rerunManualVerify?.(
+          workspace,
+          { request_id: String(wait.rerun_request_id) }
+        );
+        if (!result?.ok) {
+          refusal = `재실행 거절 · ${result?.reason || '사유 미기록'}`;
+        }
+      } catch (error) {
+        refusal = `재실행 실패 · ${errorDetail(error)}`;
+      }
+      // A recorded run is the answer, whatever became of the reply.
+      const operation = fixWaitManualOperation(
+        deps.store.snapshot(workspace),
+        bead_id,
+        wait
+      );
+      if (operation) {
+        deps.store.recordFixWait(workspace, bead_id, {
+          ...wait,
+          rerun_operation_id: operation[0]
+        });
+      } else if (refusal !== null) {
+        deps.store.recordFixWait(workspace, bead_id, {
+          ...wait,
+          exhausted_reason: refusal
+        });
+      }
+    };
+    run()
+      .catch((error) => {
+        log('verify rerun record failed for %s: %o', bead_id, error);
+      })
+      .finally(() => {
+        fix_wait_flights.delete(flight);
+      });
+  }
+
+  /**
+   * Take up a rerun an earlier Worker reserved but no run is recorded for.
+   * Time passed since the reservation, so the evidence is read again first: a
+   * later pass that holds the fix ends the wait, and a check still under way
+   * may yet become that pass.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   * @param {import('./queue-store.js').FixWait} wait
+   */
+  async function resumeVerifyRerun(workspace, bead_id, wait) {
+    const found = await readFixBead(workspace, wait.bead_id, wait.rig);
+    const covered = found
+      ? await manualRepairCovered(workspace, bead_id, found)
+      : null;
+    const queue = deps.store.snapshot(workspace);
+    const live = queue.fix_waits[bead_id];
+    if (
+      covered === null ||
+      live?.state !== 'rerunning' ||
+      live.entered_at !== wait.entered_at ||
+      fixWaitManualOperation(queue, bead_id, live) ||
+      deployInFlightFor(queue.repo_operations, bead_id)
+    ) {
+      return;
+    }
+    if (covered) {
+      passFixWait(workspace, bead_id, live);
+    } else {
+      requestVerifyRerun(workspace, bead_id, live);
+    }
   }
 
   /**
@@ -18506,8 +18755,10 @@ export function createScheduler(deps) {
         continue;
       }
       const q = deps.store.snapshot(workspace);
-      const manual_rerun =
-        wait.state === 'rerunning' && repoOperationIdOf(bead_id) !== null;
+      const manual_id = repoOperationIdOf(bead_id);
+      const manual_verify =
+        manual_id !== null && q.repo_operations[manual_id]?.kind === 'verify';
+      const manual_rerun = wait.state === 'rerunning' && manual_id !== null;
       const manual_operation = manual_rerun
         ? fixWaitManualOperation(q, bead_id, wait)
         : undefined;
@@ -18528,7 +18779,9 @@ export function createScheduler(deps) {
         !wait.exhausted_reason &&
         (manual_rerun
           ? !manual_operation ||
-            !['succeeded', 'failed'].includes(manual_operation[1].state)
+            !['succeeded', 'failed', 'cancelled'].includes(
+              manual_operation[1].state
+            )
           : deployInFlightFor(q.repo_operations, bead_id) ||
             Object.values(q.attempts).some(
               (row) => row.bead_id === bead_id && row.status === 'running'
@@ -18551,27 +18804,37 @@ export function createScheduler(deps) {
               !running &&
               wait.state === 'rerunning')))
       ) {
-        deps.store.recordFixWait(workspace, bead_id, {
-          ...wait,
-          state: 'passed'
-        });
-        appendTimeline({
-          bead_id,
-          kind: 'interactive_session',
-          seq: `fix-wait:${wait.entered_at}:exit`,
-          summary: '수정 대기 종료 · 원래 흐름으로 이어감'
-        });
-        // A rerun that failed for another cause is a new landing deploy
-        // failure: its own conversation opens once (UI-1fss §4.2).
-        announceLandingDeployFailure(workspace, bead_id);
+        passFixWait(workspace, bead_id, wait);
+        // The standing wait refused the new failure's own conversation.
+        if (manual_operation?.[1].state === 'failed') {
+          await deps.failureConversation?.launchForRepoOperation?.({
+            workspace,
+            repo: workspace,
+            operation_id: manual_operation[0]
+          });
+        }
         continue;
       }
       if (wait.state === 'rerunning') {
-        if (running && landing_verdict === null) {
+        const unsent =
+          manual_verify &&
+          !manual_operation &&
+          !wait.exhausted_reason &&
+          !!wait.rerun_request_id;
+        if (unsent && now() - wait.entered_at < FIX_WAIT_LIMIT_MS) {
+          await resumeVerifyRerun(workspace, bead_id, wait);
+          continue;
+        }
+        if (running && landing_verdict === null && !unsent) {
           continue;
         }
         exhausted =
-          landing_verdict || wait.exhausted_reason || '같은 실패 재발';
+          landing_verdict ||
+          wait.exhausted_reason ||
+          (unsent ? '48시간 초과' : null) ||
+          (manual_operation?.[1].state === 'cancelled'
+            ? '재실행 취소'
+            : '같은 실패 재발');
       } else if (now() - wait.entered_at >= FIX_WAIT_LIMIT_MS) {
         exhausted = '48시간 초과';
       } else {
@@ -18586,12 +18849,21 @@ export function createScheduler(deps) {
         if (!found || found.issue.status !== 'closed') {
           continue;
         }
-        exhausted = await repairLandingRefusal(
-          workspace,
-          wait.rig,
-          wait.bead_id,
-          found.issue
-        );
+        const covered =
+          manual_verify &&
+          (await manualRepairCovered(workspace, bead_id, found));
+        // Unread evidence starts no run; the next pass reads it again.
+        if (covered === null) {
+          continue;
+        }
+        exhausted = covered
+          ? null
+          : await repairLandingRefusal(
+              workspace,
+              wait.rig,
+              wait.bead_id,
+              found.issue
+            );
         // Git and deployment reads take time: a person may have retried or
         // replaced this wait meanwhile, and that newer record stands.
         const current = deps.store.snapshot(workspace);
@@ -18607,14 +18879,18 @@ export function createScheduler(deps) {
         ) {
           continue;
         }
+        if (covered) {
+          passFixWait(workspace, bead_id, wait);
+          continue;
+        }
         if (exhausted === null) {
-          const manual_id = repoOperationIdOf(bead_id);
           const requests =
             /** @type {import('./queue-store.js').ManualDeployRequest[]} */ (
               current.manual_deploy_requests || []
             );
           if (
             manual_id !== null &&
+            !manual_verify &&
             requests.some(
               (row) =>
                 row.repo_id === current.repo_operations[manual_id]?.repo_id &&
@@ -18654,9 +18930,11 @@ export function createScheduler(deps) {
           const rerunning = {
             ...wait,
             state: /** @type {const} */ ('rerunning'),
-            ...(repoOperationIdOf(bead_id) !== null
-              ? { rerun_manual_run_id: current.manual_deploy_seq + 1 }
-              : {}),
+            ...(manual_verify
+              ? { rerun_request_id: `fix-wait-${manual_id}-${wait.entered_at}` }
+              : manual_id !== null
+                ? { rerun_manual_run_id: current.manual_deploy_seq + 1 }
+                : {}),
             ...(rerun_from !== null
               ? { rerun_from_operation_id: rerun_from }
               : {})
@@ -18666,6 +18944,10 @@ export function createScheduler(deps) {
             continue;
           }
           if (!deps.store.recordFixWait(workspace, bead_id, rerunning).ok) {
+            continue;
+          }
+          if (manual_verify) {
+            requestVerifyRerun(workspace, bead_id, rerunning);
             continue;
           }
           fix_wait_flights.add(flight);
@@ -18812,11 +19094,12 @@ export function createScheduler(deps) {
           recovery: { reason: 'no_progress', self_repair_exhausted: exhausted },
           confirm: true
         });
-      } else if (repoOperationIdOf(bead_id) !== null) {
-        const original =
-          q.repo_operations[/** @type {string} */ (repoOperationIdOf(bead_id))];
+      } else if (manual_id !== null) {
+        const original = q.repo_operations[manual_id];
+        /** @type {[string, any]|undefined} */
         const latest =
           manual_operation ||
+          (manual_verify ? [manual_id, original] : undefined) ||
           Object.entries(q.repo_operations)
             .filter(
               ([, row]) =>
@@ -24159,6 +24442,30 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Whether every commit is in a target's history. Any exit but 0 and the
+   * listed "no" answers is a failed read and throws.
+   *
+   * @param {string} repo
+   * @param {string[]} ancestors
+   * @param {string} descendant
+   * @param {number[]} no
+   */
+  async function containsCommits(repo, ancestors, descendant, no) {
+    for (const sha of ancestors) {
+      const { code } = await /** @type {NonNullable<typeof deps.gitRun>} */ (
+        deps.gitRun
+      )(['merge-base', '--is-ancestor', sha, descendant], { cwd: repo });
+      if (code !== 0) {
+        if (!no.includes(code)) {
+          throw new Error(`merge-base exited ${code}`);
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * What is missing before session-landed commits count as delivered: every
    * commit on the remote base and, where that base declares a deployment, a
    * successful one that contains them. A failed read throws or names its step.
@@ -24173,26 +24480,13 @@ export function createScheduler(deps) {
     if (typeof gitRun !== 'function') {
       return '반영 조회 실패';
     }
+    // Exit 1 is git's "no"; 128 is an unknown commit, so not landed here.
     /**
      * @param {string[]} ancestors
      * @param {string} descendant
      */
-    const contains = async (ancestors, descendant) => {
-      for (const sha of ancestors) {
-        const { code } = await gitRun(
-          ['merge-base', '--is-ancestor', sha, descendant],
-          { cwd: rig }
-        );
-        if (code !== 0) {
-          // Exit 1 is git's "no"; 128 is an unknown commit, so not landed here.
-          if (code !== 1 && code !== 128) {
-            throw new Error(`merge-base exited ${code}`);
-          }
-          return false;
-        }
-      }
-      return true;
-    };
+    const contains = (ancestors, descendant) =>
+      containsCommits(rig, ancestors, descendant, [1, 128]);
     const base = await resolveTargetBase({ repo: rig, gitRun });
     if (!base.ok || base.local_only) {
       return '원격 기준 브랜치 조회 실패';
@@ -25530,6 +25824,109 @@ export function createScheduler(deps) {
     }
 
     /**
+     * Whether a manual row's fix-wait answer that ended with no result is due
+     * for another look: once after a start, then once a minute. An earlier
+     * Worker dropped the answers of failed checks, and the evidence that a
+     * failure is already repaired can arrive after the answer.
+     *
+     * @param {string} key
+     * @param {Inquiry} record
+     * @param {number} message_at
+     */
+    function fixWaitRecheckDue(key, record, message_at) {
+      const { conversation, last_message: message } = record;
+      if (
+        record.kind !== 'resolve' ||
+        !record.shared_kind ||
+        repoOperationIdOf(record.bead_id) === null ||
+        record.turn_state !== 'idle' ||
+        conversation.result ||
+        conversation.handoff ||
+        parseConversationResult(message?.first_line ?? message?.text)?.kind !==
+          'fix_wait'
+      ) {
+        return false;
+      }
+      const answer = JSON.stringify([
+        workspace,
+        key,
+        record.launched_at,
+        message_at
+      ]);
+      const checked_at = fix_wait_rechecks.get(answer);
+      if (checked_at !== undefined && now() - checked_at < LANDING_RECHECK_MS) {
+        return false;
+      }
+      fix_wait_rechecks.set(answer, now());
+      return true;
+    }
+
+    /**
+     * Close a shared window whose failure needs no work any more. The result
+     * lands after the close was taken, so a missed close is asked for again.
+     *
+     * @param {string} key
+     * @param {Inquiry} record
+     * @param {boolean} gone
+     * @param {import('./queue-store.js').ConversationState} settled
+     */
+    async function closeSettledWindow(key, record, gone, settled) {
+      return (
+        (gone || (await closeConversationWindow(workspace, key, record))) &&
+        patchInteractiveRecord(workspace, key, record, {
+          conversation: settled
+        })
+      );
+    }
+
+    /**
+     * Send one confirm notice for a final answer still unsettled after
+     * {@link UNSETTLED_ANSWER_MS}. The mark lands first, so a restart or
+     * another pass never repeats it, and the window stays as it is.
+     *
+     * @param {string} key
+     * @param {import('./queue-store.js').InteractiveSession} record
+     */
+    function warnUnsettledAnswer(key, record) {
+      const live = deps.store.snapshot(workspace).interactive_sessions[key];
+      if (!isCurrent(key, record) || !isOpenConversation(live)) {
+        return;
+      }
+      const answered_at = unsettledAnswerAt(live);
+      const message = live.last_message;
+      if (
+        answered_at === null ||
+        message === null ||
+        now() - answered_at < UNSETTLED_ANSWER_MS ||
+        !patchInteractiveRecord(workspace, key, record, {
+          conversation: { ...live.conversation, answer_warned_at: answered_at }
+        })
+      ) {
+        return;
+      }
+      const sentence = `최종 답 5분 미처리 · ${message.first_line ?? message.text}`;
+      appendTimeline({
+        bead_id: live.bead_id,
+        ...(live.attempt_id ? { attempt_id: live.attempt_id } : {}),
+        kind: 'interactive_session',
+        seq: `${live.kind}:${live.launched_at}:unsettled:${answered_at}`,
+        summary: sentence
+      });
+      notifyLifecycle('conversationConfirm', {
+        bead_id: live.bead_id,
+        ...(repoOperationIdOf(live.bead_id) !== null
+          ? { title: FAILURE_HANDOFF_ROWS.repo_operation }
+          : {}),
+        stop: live.conversation.stop,
+        sentence,
+        session: 'already_running',
+        tmux_session: live.tmux_session,
+        tmux_window: live.tmux_window,
+        repo: workspace
+      });
+    }
+
+    /**
      * Process the newest assistant message of a live conversation exactly once
      * (UI-nuwy §3.3). A message is new when it came after the launch and after
      * the last processed one, and the turn is not running — which also catches
@@ -25589,7 +25986,8 @@ export function createScheduler(deps) {
           record.state === 'live' &&
           (conversation.handoff ||
             conversation.result?.kind === 'hold' ||
-            conversation.result?.kind === 'fix_wait')
+            (conversation.result?.kind === 'fix_wait' &&
+              record.turn_state === 'idle'))
         ) {
           await closeConversationWindow(workspace, key, record);
         }
@@ -25633,12 +26031,15 @@ export function createScheduler(deps) {
       if (
         message_at === null ||
         message_at <= record.launched_at ||
-        (recorded
-          ? !evidence ||
-            evidence.identity === conversation.processed_result_identity
-          : conversation.processed_message_at !== null &&
-            message_at <= conversation.processed_message_at)
+        (recorded && !evidence)
       ) {
+        return;
+      }
+      const seen = recorded
+        ? evidence?.identity === conversation.processed_result_identity
+        : conversation.processed_message_at !== null &&
+          message_at <= conversation.processed_message_at;
+      if (seen && !fixWaitRecheckDue(key, record, message_at)) {
         return;
       }
       const outcome = recorded ? evidence?.outcome : null;
@@ -25673,7 +26074,7 @@ export function createScheduler(deps) {
       ) {
         if (
           !patchInteractiveRecord(workspace, key, record, {
-            conversation: processed
+            conversation: { ...processed, answer_warned_at: message_at }
           })
         ) {
           return;
@@ -25726,10 +26127,52 @@ export function createScheduler(deps) {
       }
       if (
         record.shared_kind &&
+        read?.kind === 'fix_wait' &&
+        read.bead_id &&
+        !reopenable &&
+        repoOperationIdOf(record.bead_id) !== null
+      ) {
+        if (record.turn_state !== 'idle') {
+          return;
+        }
+        const fix = laterManualPasses(
+          deps.store.snapshot(workspace),
+          record.bead_id
+        ).length
+          ? await readFixBead(workspace, read.bead_id)
+          : null;
+        if (
+          fix &&
+          (await manualRepairCovered(workspace, record.bead_id, fix))
+        ) {
+          const queue = deps.store.snapshot(workspace);
+          if (
+            (resolutionMatches(queue, record) ||
+              resolutionAlone(queue, record)) &&
+            (await closeSettledWindow(key, record, gone, {
+              ...processed,
+              result: { kind: 'fix_wait', line: read.line, at }
+            }))
+          ) {
+            appendTimeline({
+              bead_id: record.bead_id,
+              kind: 'interactive_session',
+              seq: `${record.kind}:${record.launched_at}:repair_covered`,
+              summary: `이미 해결됨 · ${read.bead_id} 반영본의 성공 확인 · 실행 없이 창 정리`
+            });
+          }
+          return;
+        }
+      }
+      if (
+        record.shared_kind &&
         read &&
         read.kind !== 'hold' &&
         !resolutionMatches(deps.store.snapshot(workspace), record)
       ) {
+        if (seen) {
+          return;
+        }
         // Cleanup has already finished. Acknowledge this answer without
         // reserving any work for finishConversation after the pane disappears.
         if (
@@ -25739,14 +26182,10 @@ export function createScheduler(deps) {
           outcome.kind === 'handoff' &&
           resolutionCompleted(deps.store.snapshot(workspace), record)
         ) {
-          if (gone || (await closeConversationWindow(workspace, key, record))) {
-            patchInteractiveRecord(workspace, key, record, {
-              conversation: {
-                ...processed,
-                result: { kind: 'handoff', line: read.line, at }
-              }
-            });
-          }
+          await closeSettledWindow(key, record, gone, {
+            ...processed,
+            result: { kind: 'handoff', line: read.line, at }
+          });
           return;
         }
         if (
@@ -25849,8 +26288,18 @@ export function createScheduler(deps) {
           record.bead_id,
           workspace
         );
+        const own = q.fix_waits[record.bead_id];
+        // A restart can land between saving the wait and this result, and the
+        // Worker may have observed the same fix Bead first. Only this very
+        // answer, or a wait still open for this same failure, counts.
+        const standing =
+          eligible &&
+          own?.bead_id === parsed.bead_id &&
+          (own.answer_at === message_at ||
+            (['waiting', 'rerunning'].includes(own.state) &&
+              own.failure_identity === identity));
         const previous =
-          q.fix_waits[record.bead_id] ||
+          own ||
           (repoOperationIdOf(record.bead_id) !== null
             ? Object.entries(q.fix_waits).find(
                 ([key, row]) =>
@@ -25859,13 +26308,16 @@ export function createScheduler(deps) {
               )?.[1]
             : null);
         const fix =
+          !standing &&
           eligible &&
           identity &&
           !previous?.used_identities.includes(identity) &&
           parsed.bead_id
             ? await readFixBead(workspace, parsed.bead_id)
             : null;
-        if (!fix || !identity) {
+        if (standing) {
+          log('fix wait already stands for %s', record.bead_id);
+        } else if (!fix || !identity) {
           parsed = null;
         } else {
           const schedule = conditionWaitTipFor(
@@ -25890,7 +26342,8 @@ export function createScheduler(deps) {
                 : null,
             exhausted_reason: null,
             used_identities: [...(previous?.used_identities || []), identity],
-            source: /** @type {const} */ ('result_line')
+            source: /** @type {const} */ ('result_line'),
+            answer_at: message_at
           };
           if (
             !resolutionMatches(deps.store.snapshot(workspace), record) ||
@@ -25905,6 +26358,9 @@ export function createScheduler(deps) {
             summary: `수정 대기 · ${parsed.bead_id}`
           });
         }
+      }
+      if (seen && !parsed) {
+        return;
       }
       /** @type {import('./queue-store.js').ConversationState} */
       const next = { ...processed };
@@ -26117,7 +26573,10 @@ export function createScheduler(deps) {
       }
       if (
         !patchInteractiveRecord(workspace, key, record, {
-          conversation: processed
+          conversation: {
+            ...processed,
+            ...(message_at === null ? {} : { answer_warned_at: message_at })
+          }
         })
       ) {
         return;
@@ -26827,6 +27286,7 @@ export function createScheduler(deps) {
           record,
           '창의 세션과 소유 확인 필요'
         );
+        warnUnsettledAnswer(key, record);
         continue;
       }
       if (record.shared_kind && pane_row) {
@@ -27101,9 +27561,11 @@ export function createScheduler(deps) {
             record.conversation.result_record_version === 1 &&
             (!pane_row.session_id || pane_row.session_id !== record.session_id)
           ) {
+            warnUnsettledAnswer(key, record);
             continue;
           }
           await processConversationMessage(key, record);
+          warnUnsettledAnswer(key, record);
         }
         continue;
       }

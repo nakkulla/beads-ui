@@ -795,6 +795,8 @@
  * @property {{ kind: ConversationResultKind, line: string, at: number }|null} result
  * @property {ConversationHandoff|null} handoff
  * @property {number|null} takeover_notified_at
+ * @property {number} [answer_warned_at] - The time of the final answer a
+ * confirm notice already went out for, so one answer is announced once.
  * @property {boolean} [handback_allowed] - A takeover conversation with no
  * handoff may go back to the Worker: the last observed Bead status was
  * `open` (UI-3713 §3.3). Absent reads as false; only `true` is kept.
@@ -5319,6 +5321,9 @@ function normalizeConversation(raw) {
     result,
     handoff,
     takeover_notified_at: finiteOrNull(raw.takeover_notified_at),
+    ...(finiteOrNull(raw.answer_warned_at) !== null
+      ? { answer_warned_at: Number(raw.answer_warned_at) }
+      : {}),
     ...(raw.handback_allowed === true ? { handback_allowed: true } : {}),
     ...(reverify ? { reverify } : {}),
     ...(isRecord(raw.verify_hold) &&
@@ -5405,6 +5410,9 @@ function normalizeAutoProceedUsed(raw) {
  * @property {number} [exhausted_at]
  * @property {string} [rerun_operation_id]
  * @property {number} [rerun_manual_run_id]
+ * @property {string} [rerun_request_id] - The one check request a manual
+ * verify's rerun sends, so a restart or a lost reply repeats that request
+ * instead of starting another run.
  * @property {string} [rerun_from_operation_id] - The failed deploy run a
  * landing rerun re-runs (UI-1fss §4.2): its verdict is read from the run whose
  * `retry_of` names this one.
@@ -5413,6 +5421,8 @@ function normalizeAutoProceedUsed(raw) {
  * (UI-8ufc): a conversation's `수정 대기` result line, or the Worker's own
  * observation of a discovered-from fix Bead. An absent value, including a
  * record from before the field, reads as `result_line`.
+ * @property {number} [answer_at] - The time of the conversation answer this
+ * wait was taken from, so a restart recognizes its own saved wait.
  */
 
 /**
@@ -5454,6 +5464,9 @@ function normalizeFixWait(value) {
     Number(value.rerun_manual_run_id) > 0
       ? { rerun_manual_run_id: Number(value.rerun_manual_run_id) }
       : {}),
+    ...(stringOrNullValue(value.rerun_request_id)
+      ? { rerun_request_id: String(value.rerun_request_id) }
+      : {}),
     ...(stringOrNullValue(value.rerun_from_operation_id)
       ? { rerun_from_operation_id: String(value.rerun_from_operation_id) }
       : {}),
@@ -5462,6 +5475,9 @@ function normalizeFixWait(value) {
       : [String(value.failure_identity)],
     ...(value.source === 'observed' || value.source === 'result_line'
       ? { source: value.source }
+      : {}),
+    ...(finiteOrNull(value.answer_at) !== null
+      ? { answer_at: Number(value.answer_at) }
       : {})
   };
 }

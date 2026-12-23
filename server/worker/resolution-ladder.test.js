@@ -11,7 +11,8 @@ import {
   operationIncidentFingerprint,
   resolutionAccess,
   scriptIdentity,
-  scriptRetryConsumptionKey
+  scriptRetryConsumptionKey,
+  selfRepairFailureIdentity
 } from './resolution-ladder.js';
 
 describe('operation incident fingerprint', () => {
@@ -54,6 +55,55 @@ describe('operation incident fingerprint', () => {
     });
 
     expect(after).not.toBe(before);
+  });
+});
+
+describe('수동 검증 실패의 정체 (UI-naym)', () => {
+  const FAILED = {
+    kind: 'verify',
+    source: 'manual',
+    target: 'base_only',
+    repo_id: '/repo',
+    state: 'failed',
+    failure: { code: 'script_failed', summary: 'FAIL a.test.js' }
+  };
+  const ROW = 'repo-op:first';
+
+  test('다른 커밋의 나중 검증이 통과해도 원래 실패로 남는다', () => {
+    const before = selfRepairFailureIdentity(
+      { repo_operations: { first: FAILED } },
+      ROW,
+      '/repo'
+    );
+
+    const after = selfRepairFailureIdentity(
+      {
+        repo_operations: {
+          first: FAILED,
+          later: { ...FAILED, state: 'succeeded', failure: null }
+        }
+      },
+      ROW,
+      '/repo'
+    );
+
+    expect(before).toMatch(/^[0-9a-f]{12}$/);
+    expect(after).toBe(before);
+  });
+
+  test.each([
+    ['사람이 닫은 실패', { dismissed: { at: 1, by: 'user' } }],
+    ['끝나지 않은 실행', { state: 'running', failure: null }],
+    ['자동 검증', { source: 'automatic' }],
+    ['PR 후보 검증', { target: undefined }]
+  ])('수리 대상이 아닌 검증에는 정체가 없다 (%s)', (_, patch) => {
+    const identity = selfRepairFailureIdentity(
+      { repo_operations: { first: { ...FAILED, ...patch } } },
+      ROW,
+      '/repo'
+    );
+
+    expect(identity).toBeNull();
   });
 });
 

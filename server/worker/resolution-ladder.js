@@ -34,6 +34,35 @@ export function operationIncidentFingerprint(repo, operation) {
 }
 
 /**
+ * Whether a record is a person's check of the base alone.
+ *
+ * @param {any} operation
+ * @returns {boolean}
+ */
+export function manualVerifyRun(operation) {
+  return (
+    operation?.kind === 'verify' &&
+    operation.source === 'manual' &&
+    operation.target === 'base_only'
+  );
+}
+
+/**
+ * The operation one manual check request is recorded under. A repair's rerun
+ * finds its own run by this id after a restart or a lost reply.
+ *
+ * @param {string} repo
+ * @param {string} request_id
+ * @returns {string}
+ */
+export function manualVerifyOperationId(repo, request_id) {
+  return createHash('sha256')
+    .update(JSON.stringify(['manual_verify', repo, request_id]))
+    .digest('hex')
+    .slice(0, 24);
+}
+
+/**
  * The failure being repaired, independent of retry operation/attempt ids.
  *
  * @param {any} queue
@@ -44,6 +73,17 @@ export function operationIncidentFingerprint(repo, operation) {
 export function selfRepairFailureIdentity(queue, bead_id, repo) {
   if (bead_id.startsWith('repo-op:')) {
     const origin = queue.repo_operations?.[bead_id.slice('repo-op:'.length)];
+    if (origin?.kind === 'verify') {
+      // Every click checks its own base, so a later pass of another commit
+      // never answers this failure by itself.
+      return manualVerifyRun(origin) &&
+        origin.state === 'failed' &&
+        !origin.execution_hold &&
+        !origin.superseded_by &&
+        !origin.dismissed
+        ? operationIncidentFingerprint(repo, origin)
+        : null;
+    }
     const latest = Object.values(queue.repo_operations || {})
       .filter(
         (/** @type {any} */ row) =>

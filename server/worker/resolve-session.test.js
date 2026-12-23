@@ -16,6 +16,7 @@ import { hubCommand, hubReply } from '../../test/session-hub.js';
 import { conversationLaunchFlags } from '../conversation-settings.js';
 import { CONVERSATION_ENTRY_BLOCK } from './direction-inquiry.js';
 import {
+  manualVerifyOperationId,
   operationIncidentFingerprint,
   selfRepairFailureIdentity
 } from './resolution-ladder.js';
@@ -2671,6 +2672,77 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
       if (!unrelated) {
         expect(outcome.reason).toBe('disabled');
       }
+    }
+  );
+
+  test.each([
+    ['같은 배포 수리', MANUAL_OPERATION, 'not_launched'],
+    [
+      '수동 검증 수리',
+      { ...MANUAL_OPERATION, kind: 'verify', target: 'base_only' },
+      'launched'
+    ]
+  ])('배포 실패 대화를 %s 중에 여는지 가른다', async (_, repaired, session) => {
+    const { auto } = makeAuto({
+      queue: {
+        repo_ops_auto_resolve: true,
+        repo_operations: { 'op-1': MANUAL_OPERATION, 'op-0': repaired },
+        fix_waits: { 'repo-op:op-0': { state: 'waiting' } }
+      }
+    });
+
+    const outcome = await auto.launchForRepoOperation({
+      workspace: REPO,
+      operation_id: 'op-1'
+    });
+
+    expect(outcome.session).toBe(session);
+  });
+
+  test.each([
+    ['다른 실패', { failure_identity: 'other' }, 'launched'],
+    ['같은 실패', {}, 'not_launched'],
+    [
+      '이 대기가 예약한 재실행',
+      { failure_identity: 'other', rerun_request_id: 'fix-wait-first' },
+      'not_launched'
+    ]
+  ])(
+    '검증 수리 중에도 독립된 검증 실패의 대화를 연다 (%s)',
+    async (_, wait, session) => {
+      const failed = {
+        ...MANUAL_OPERATION,
+        kind: 'verify',
+        target: 'base_only',
+        repo_id: REPO
+      };
+      const operation_id = manualVerifyOperationId(REPO, 'fix-wait-first');
+      const repo_operations = { first: failed, [operation_id]: failed };
+      const { auto } = makeAuto({
+        queue: {
+          repo_ops_auto_resolve: true,
+          repo_operations,
+          fix_waits: {
+            'repo-op:first': {
+              state: 'waiting',
+              failure_repo: REPO,
+              failure_identity: selfRepairFailureIdentity(
+                { repo_operations },
+                'repo-op:first',
+                REPO
+              ),
+              ...wait
+            }
+          }
+        }
+      });
+
+      const outcome = await auto.launchForRepoOperation({
+        workspace: REPO,
+        operation_id
+      });
+
+      expect(outcome.session).toBe(session);
     }
   );
 

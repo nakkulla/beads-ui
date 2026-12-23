@@ -92,7 +92,11 @@ import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { createQuickfixLanding } from './quickfix-landing.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
 import * as operationPolicy from './repo-operation-policy.js';
-import { selfRepairFailureIdentity } from './resolution-ladder.js';
+import { resolutionItem, resolutionRoot } from './repo-resolution.js';
+import {
+  manualVerifyOperationId,
+  selfRepairFailureIdentity
+} from './resolution-ladder.js';
 import {
   createFailureConversationLauncher,
   failureHandoffTarget
@@ -12130,6 +12134,46 @@ describe('failure conversation (UI-18a5 §3.4)', () => {
     expect(record(env).conversation?.result).toBeNull();
   });
 
+  test('Worker 출구가 없는 행에서는 저장된 수정 대기가 있어도 창을 닫지 않는다', async () => {
+    const attempt = {
+      attempt_id: 'att-gate',
+      bead_id: BEAD,
+      status: 'failed',
+      cause: 'session_failed'
+    };
+    const identity = String(
+      selfRepairFailureIdentity({ attempts: { a: attempt } }, BEAD, WS)
+    );
+    const env = failureEnv({
+      patch: () => ({
+        cleanup_failed: {},
+        attempts: { 'att-gate': attempt },
+        completion_intents: {
+          [BEAD]: { phase: 'needs_human', subject: { head_sha: 'h1' } }
+        },
+        fix_waits: {
+          [BEAD]: {
+            bead_id: 'UI-fix',
+            rig: WS,
+            entered_at: 800,
+            failure_identity: identity,
+            state: 'waiting',
+            used_identities: [identity]
+          }
+        }
+      })
+    });
+    openFailureConversation(env);
+    say(env, '수정 대기 · UI-fix — job defect');
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(record(env)).toMatchObject({
+      state: 'live',
+      conversation: { result: null }
+    });
+  });
+
   test('returns the same failure on the next date after rerun to the human exit', async () => {
     const sha = 'a'.repeat(40);
     const env = failureEnv({
@@ -15279,6 +15323,930 @@ describe('repo-operation failure conversation (UI-jbl1 §3.3)', () => {
       expect(env.real.snapshot(WS).conversation_refusals[ROW]).toMatchObject({
         reason: '결과 미상'
       });
+    });
+  });
+});
+
+describe('수동 검증의 수정 대기 (UI-naym)', () => {
+  const OP = 'verify-one';
+  const ROW = `repo-op:${OP}`;
+  const KEY = `${ROW}:resolve`;
+  const BASE = 'a'.repeat(40);
+  const FIX = 'f'.repeat(40);
+  const LINE = '수정 대기 · UI-fix — 시험이 완료를 기다리지 않음';
+
+  /**
+   * @param {ReturnType<typeof makeQueueStore>} store
+   * @param {string} operation_id
+   * @param {string} sha
+   * @param {'running'|'succeeded'|'failed'} outcome
+   * @param {{ kind?: 'verify'|'deploy', summary?: string, finished_at?: number }} [options]
+   */
+  function recordRun(store, operation_id, sha, outcome, options = {}) {
+    const { kind = 'verify', summary = 'FAIL server/ws.test.js' } = options;
+    store.ensureRepoOperation(WS, {
+      operation_id,
+      repo_id: WS,
+      kind,
+      subjects: [{ bead_id: 'manual', merged_sha: sha }],
+      effective_base_sha: sha,
+      target_base: 'main',
+      target_sha: sha,
+      script_mode: '100755',
+      script_blob_sha: 'c'.repeat(40),
+      source: 'manual',
+      ...(kind === 'verify'
+        ? {
+            verify_head_sha: sha,
+            verify_stage: 'pre_merge',
+            target: 'base_only'
+          }
+        : { manual_run_id: 1 })
+    });
+    if (outcome !== 'running') {
+      settleRun(store, operation_id, outcome, summary, options.finished_at);
+    }
+  }
+
+  /**
+   * @param {ReturnType<typeof makeQueueStore>} store
+   * @param {string} operation_id
+   * @param {'succeeded'|'failed'} outcome
+   * @param {string} [summary]
+   * @param {number} [finished_at]
+   */
+  function settleRun(store, operation_id, outcome, summary, finished_at) {
+    store.settleRepoOperation(WS, {
+      operation_id,
+      attempt_id:
+        store.snapshot(WS).repo_operations[operation_id].attempt_id || '',
+      exit_code: outcome === 'succeeded' ? 0 : 1,
+      signal: null,
+      ...(finished_at === undefined ? {} : { finished_at }),
+      failure:
+        outcome === 'succeeded'
+          ? null
+          : {
+              code: 'script_failed',
+              fingerprint: 'f1',
+              summary,
+              detail: '',
+              interrupted: false
+            }
+    });
+  }
+
+  /**
+   * The queue the UI-v3eh conversation left behind, reloaded from disk by a
+   * restarted Worker: one failed manual base check, the shared conversation
+   * opened for it, and the transcript whose first turn ends with `line`.
+   *
+   * @param {{ line?: string, kind?: 'verify'|'deploy', conversation?: Record<string, any>, seed?: (store: ReturnType<typeof makeQueueStore>) => void, contains?: Record<string, string[]>, pending?: boolean, provider?: 'claude'|'codex', complete?: boolean }} [options]
+   */
+  function sharedEnv(options = {}) {
+    const {
+      line = LINE,
+      kind = 'verify',
+      contains = {},
+      provider = 'codex'
+    } = options;
+    let at = 1000;
+    const seeded = makeQueueStore({ now: () => 300 });
+    recordRun(seeded, OP, BASE, 'failed', { kind });
+    if (options.pending) {
+      recordRun(seeded, 'verify-two', BASE, 'failed', { kind });
+    }
+    const repo = resolutionRoot(WS);
+    const queue = seeded.snapshot(WS);
+    seeded.saveResolution(
+      WS,
+      {
+        repo,
+        kind,
+        pending: options.pending
+          ? [
+              /** @type {any} */ (
+                resolutionItem(queue, repo, 'repo-op:verify-two', kind)
+              )
+            ]
+          : [],
+        history: [],
+        links: [],
+        active: {
+          item: /** @type {any} */ (resolutionItem(queue, repo, ROW, kind)),
+          opening_id: 'fresh',
+          provider,
+          session_id: 'verify-session',
+          launched_at: 500,
+          recovered: false,
+          closed: []
+        }
+      },
+      queue.revision
+    );
+    seeded.recordInteractiveSession(
+      WS,
+      /** @type {any} */ ({
+        bead_id: ROW,
+        kind: 'resolve',
+        shared_kind: kind,
+        opening_id: 'fresh',
+        provider,
+        session_id: 'verify-session',
+        pane_id: '%7',
+        tmux_session: 'dev',
+        tmux_window: 'verify',
+        cwd: WS,
+        launched_at: 500,
+        state: 'live',
+        conversation: {
+          stop: '실패 수동 검증 실패 · script_failed',
+          result_record_version: 1,
+          result_record_row: ROW,
+          ...options.conversation
+        }
+      })
+    );
+    options.seed?.(seeded);
+    const real = makeQueueStore({ now: () => at });
+    const pane = {
+      key: 'repo-resolve-fresh',
+      pane: '%7',
+      dead: '0',
+      session: 'dev',
+      window: 'verify',
+      cwd: WS,
+      agent_runtime: provider,
+      agent_running: '',
+      agent_attention: '',
+      session_id: 'verify-session'
+    };
+    const panes = { rows: [pane] };
+    const launcher = {
+      paneAlive: vi.fn(async () => 'dead'),
+      listPanesExtended: vi.fn(async (/** @type {string} */ marker) => ({
+        ok: true,
+        rows: marker === RESOLVE_PANE_MARKER ? panes.rows : []
+      })),
+      capturePaneTail: vi.fn(async () => ({ ok: true, line: '❯ ' })),
+      sendExit: vi.fn(async () => ({ ok: true })),
+      killWindow: vi.fn(async () => ({ ok: true }))
+    };
+    const exits = {
+      retryCleanup: vi.fn(async () => ({ ok: true, reason: null })),
+      retryDiscard: vi.fn(async () => ({ ok: true, reason: null })),
+      enqueueMerge: vi.fn(async () => ({ ok: true, reason: null })),
+      rerunManualDeploy: vi.fn(async () => ({ ok: true, reason: null })),
+      rerunManualVerify: vi.fn(
+        async (
+          /** @type {string} */ _ws,
+          /** @type {{ request_id: string }} */ { request_id }
+        ) => {
+          recordRun(
+            real,
+            manualVerifyOperationId(WS, request_id),
+            FIX,
+            'running'
+          );
+          return { ok: true, reason: null };
+        }
+      )
+    };
+    const notify = {
+      attemptStarted: vi.fn(),
+      attemptFailed: vi.fn(),
+      prWaitEntered: vi.fn(),
+      conversationTakeover: vi.fn(),
+      conversationResumed: vi.fn(),
+      conversationConfirm: vi.fn()
+    };
+    const failureConversation = {
+      launchForRepoOperation: vi.fn(async () => ({ session: 'launched' }))
+    };
+    const timeline = { append: vi.fn() };
+    const transcript = { location: /** @type {any} */ (null) };
+    const git = vi.fn(async (/** @type {string[]} */ args) => ({
+      code: (contains[args[3]] || []).includes(args[2]) ? 0 : 1,
+      stdout: '',
+      stderr: ''
+    }));
+    const start = () => {
+      const env = setup({
+        config: {},
+        store: real,
+        timeline,
+        notify,
+        now: () => at,
+        resolveSessionFile: () => transcript.location,
+        gitRun: /** @type {any} */ (git),
+        ...{
+          interactiveLauncher: launcher,
+          readLastAssistantMessage,
+          conversationExits: exits,
+          failureConversation
+        }
+      });
+      env.bd.readIssue = /** @type {any} */ (
+        async (/** @type {string} */ id) =>
+          id === 'UI-fix' ? { id, status: 'open', ...fix.current } : null
+      );
+      return env;
+    };
+    const fix = { current: /** @type {Record<string, any>} */ ({}) };
+    const event = (
+      /** @type {string} */ type,
+      /** @type {Record<string, any>} */ payload = {}
+    ) => ({
+      type: 'event_msg',
+      payload: { type, turn_id: 'turn-A', ...payload }
+    });
+    const [prompt, answer] = claudeResultTurn(line, 'turn-A', 'verify-session');
+    writeResultTranscript(
+      transcript,
+      provider === 'claude'
+        ? [{ ...prompt, message: { content: '개설 표식: fresh' } }, answer]
+        : [
+            { type: 'session_meta', payload: { id: 'verify-session' } },
+            event('task_started'),
+            event('user_message', { message: '개설 표식: fresh' }),
+            {
+              type: 'response_item',
+              timestamp: new Date(900).toISOString(),
+              payload: {
+                type: 'message',
+                role: 'assistant',
+                phase: 'final_answer',
+                content: [{ type: 'output_text', text: line }]
+              }
+            },
+            ...(options.complete === false ? [] : [event('task_complete')])
+          ]
+    );
+    return {
+      ...start(),
+      restart: start,
+      real,
+      pane,
+      panes,
+      launcher,
+      exits,
+      notify,
+      failureConversation,
+      timeline,
+      git,
+      fix,
+      wait: () => real.snapshot(WS).fix_waits[ROW],
+      current: () => real.snapshot(WS).interactive_sessions[KEY],
+      /** @param {number} value */
+      setTime(value) {
+        at = value;
+      }
+    };
+  }
+
+  /**
+   * The Worker landed and deployed the fix Bead.
+   *
+   * @param {ReturnType<typeof sharedEnv>} env
+   */
+  function landFix(env) {
+    seedPrWait(env.real, 'UI-fix');
+    env.real.moveToDone(WS, { bead_id: 'UI-fix' });
+    env.real.ensureRepoOperation(WS, {
+      operation_id: 'fix-deploy',
+      repo_id: WS,
+      kind: 'deploy',
+      subjects: [{ bead_id: 'UI-fix', merged_sha: FIX }],
+      effective_base_sha: FIX,
+      target_base: 'main',
+      target_sha: FIX,
+      script_mode: '100755',
+      script_blob_sha: 'c'.repeat(40)
+    });
+    settleRun(env.real, 'fix-deploy', 'succeeded');
+    env.fix.current = {
+      status: 'closed',
+      close_reason: 'merged',
+      metadata: { exec_receipt: `main:quick_fix_default@${FIX}` }
+    };
+  }
+
+  test('대기를 저장한 다음 해당 창을 닫고 대화 기록을 남긴다', async () => {
+    const env = sharedEnv();
+    /** @type {any} */
+    let saved_at_close = null;
+    env.launcher.killWindow.mockImplementation(async () => {
+      saved_at_close = env.wait();
+      return { ok: true };
+    });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    env.panes.rows = [];
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(saved_at_close).toMatchObject({
+      bead_id: 'UI-fix',
+      state: 'waiting'
+    });
+    expect(env.launcher.killWindow).toHaveBeenCalledOnce();
+    expect(env.current()).toBeUndefined();
+    expect(env.real.snapshot(WS).repo_resolutions.verify).toMatchObject({
+      active: null,
+      history: [{ session_id: 'verify-session', result: 'fix_wait' }]
+    });
+  });
+
+  /**
+   * One pass and everything it started outside itself.
+   *
+   * @param {{ scheduler: ReturnType<typeof setup>['scheduler'] }} env
+   */
+  async function pass(env) {
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    await flush();
+  }
+
+  /**
+   * The conversation handed its wait over and its window ended.
+   *
+   * @param {ReturnType<typeof sharedEnv>} env
+   */
+  async function enterWait(env) {
+    await pass(env);
+    env.panes.rows = [];
+    await pass(env);
+  }
+
+  test('수정이 반영되면 배포 없이 같은 검증만 한 번 다시 요청한다', async () => {
+    const env = sharedEnv();
+    await enterWait(env);
+    landFix(env);
+
+    await Promise.all([pass(env), pass(env)]);
+    await pass(env.restart());
+
+    expect(env.exits.rerunManualVerify).toHaveBeenCalledExactlyOnceWith(WS, {
+      request_id: `fix-wait-${OP}-1000`
+    });
+    expect(env.exits.rerunManualDeploy).not.toHaveBeenCalled();
+    expect(env.wait()).toMatchObject({
+      state: 'rerunning',
+      rerun_operation_id: manualVerifyOperationId(WS, `fix-wait-${OP}-1000`)
+    });
+  });
+
+  test.each([
+    ['통과', 'succeeded', undefined, 'passed', null, 0],
+    ['같은 실패', 'failed', undefined, 'exhausted', '같은 실패 재발', 1],
+    ['다른 실패', 'failed', 'FAIL app/other.test.js', 'passed', null, 1]
+  ])(
+    '다시 돌린 검증의 결과로 대기를 끝낸다 (%s)',
+    async (_, outcome, summary, state, exhausted_reason, conversations) => {
+      const env = sharedEnv();
+      await enterWait(env);
+      landFix(env);
+      await pass(env);
+      const rerun = String(env.wait().rerun_operation_id);
+      settleRun(
+        env.real,
+        rerun,
+        /** @type {'succeeded'|'failed'} */ (outcome),
+        summary ?? 'FAIL server/ws.test.js'
+      );
+
+      await pass(env);
+      await pass(env);
+
+      expect(env.wait()).toMatchObject({ state, exhausted_reason });
+      expect(env.exits.rerunManualVerify).toHaveBeenCalledOnce();
+      expect(env.failureConversation.launchForRepoOperation.mock.calls).toEqual(
+        Array.from({ length: conversations }, () => [
+          { workspace: WS, repo: WS, operation_id: rerun }
+        ])
+      );
+      expect(env.real.snapshot(WS).repo_operations[OP]).toMatchObject({
+        state: 'failed',
+        superseded_by: null
+      });
+    }
+  );
+
+  test('사람이 다시 돌린 검증을 취소하면 대기를 끝내고 다시 요청하지 않는다', async () => {
+    const env = sharedEnv();
+    await enterWait(env);
+    landFix(env);
+    await pass(env);
+    const queue = env.real.snapshot(WS);
+    const rerun = String(env.wait().rerun_operation_id);
+    env.real.startRepoOperation(WS, {
+      operation_id: rerun,
+      attempt_id: queue.repo_operations[rerun].attempt_id || '',
+      process_identity: { pid: 1, pgid: 1, started_at: 1000 },
+      log_path: '/tmp/verify.log',
+      started_at: 1000
+    });
+    env.real.requestRepoOperationCancel(WS, {
+      operation_id: rerun,
+      attempt_id: queue.repo_operations[rerun].attempt_id || '',
+      repo_id: WS,
+      pid: 1,
+      started_at: 1000
+    });
+    env.real.settleRepoOperationCancelled(WS, {
+      operation_id: rerun,
+      attempt_id: queue.repo_operations[rerun].attempt_id || '',
+      exit_code: null,
+      signal: 'SIGTERM'
+    });
+
+    await pass(env);
+    await pass(env);
+
+    expect(env.wait()).toMatchObject({
+      state: 'exhausted',
+      exhausted_reason: '재실행 취소'
+    });
+    expect(env.exits.rerunManualVerify).toHaveBeenCalledOnce();
+  });
+
+  test('재실행 요청의 답을 잃어도 이미 시작한 검증을 이어서 본다', async () => {
+    const env = sharedEnv();
+    await enterWait(env);
+    landFix(env);
+    const accept = env.exits.rerunManualVerify.getMockImplementation();
+    env.exits.rerunManualVerify.mockImplementation(async (ws, input) => {
+      await accept?.(ws, input);
+      throw new Error('reply lost');
+    });
+
+    await pass(env);
+    await pass(env);
+
+    expect(env.wait()).toMatchObject({
+      state: 'rerunning',
+      exhausted_reason: null,
+      rerun_operation_id: manualVerifyOperationId(WS, `fix-wait-${OP}-1000`)
+    });
+    expect(env.exits.rerunManualVerify).toHaveBeenCalledOnce();
+  });
+
+  test('요청을 보내기 전에 중단되면 재시작 뒤 같은 요청을 보낸다', async () => {
+    const env = sharedEnv();
+    await enterWait(env);
+    landFix(env);
+    env.exits.rerunManualVerify.mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+    await pass(env);
+    expect(env.wait()).toMatchObject({ state: 'rerunning' });
+
+    await pass(env.restart());
+
+    expect(
+      env.exits.rerunManualVerify.mock.calls.map(
+        ([, input]) => input.request_id
+      )
+    ).toEqual([`fix-wait-${OP}-1000`, `fix-wait-${OP}-1000`]);
+    expect(
+      Object.values(env.real.snapshot(WS).repo_operations).filter(
+        (row) => row.kind === 'verify'
+      )
+    ).toHaveLength(2);
+  });
+
+  /**
+   * A Worker that stopped after reserving the rerun and before sending it.
+   *
+   * @param {ReturnType<typeof sharedEnv>} env
+   */
+  async function reserveOnly(env) {
+    await enterWait(env);
+    landFix(env);
+    env.exits.rerunManualVerify.mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+    await pass(env);
+    env.exits.rerunManualVerify.mockClear();
+  }
+
+  test('요청 전에 중단된 사이 수정본이 통과했으면 재시작 뒤 돌리지 않는다', async () => {
+    const env = sharedEnv({ contains: { [FIX]: [FIX] } });
+    await reserveOnly(env);
+    recordRun(env.real, 'later', FIX, 'succeeded');
+
+    await pass(env.restart());
+
+    expect(env.wait().state).toBe('passed');
+    expect(env.exits.rerunManualVerify).not.toHaveBeenCalled();
+  });
+
+  test('사람이 돌리는 검증이 끝나기 전에는 중단된 요청을 보내지 않는다', async () => {
+    const env = sharedEnv({ contains: { [FIX]: [FIX] } });
+    await reserveOnly(env);
+    recordRun(env.real, 'later', FIX, 'running');
+    const restarted = env.restart();
+    await pass(restarted);
+    const during = env.wait().state;
+    settleRun(env.real, 'later', 'succeeded');
+
+    await pass(restarted);
+
+    expect([during, env.wait().state]).toEqual(['rerunning', 'passed']);
+    expect(env.exits.rerunManualVerify).not.toHaveBeenCalled();
+  });
+
+  test('요청하지 못한 채 48시간이 지나면 사람에게 돌려준다', async () => {
+    const env = sharedEnv();
+    await reserveOnly(env);
+    env.setTime(1000 + 48 * 60 * 60_000);
+
+    await pass(env.restart());
+
+    expect(env.wait()).toMatchObject({
+      state: 'exhausted',
+      exhausted_reason: '48시간 초과'
+    });
+    expect(env.exits.rerunManualVerify).not.toHaveBeenCalled();
+  });
+
+  test('거절된 재실행은 되풀이하지 않고 사람에게 돌려준다', async () => {
+    const env = sharedEnv();
+    await enterWait(env);
+    landFix(env);
+    env.exits.rerunManualVerify.mockImplementation(async () => ({
+      ok: false,
+      reason: /** @type {any} */ ('target_unresolved')
+    }));
+
+    await pass(env);
+    await pass(env);
+    await pass(env);
+
+    expect(env.wait()).toMatchObject({
+      state: 'exhausted',
+      exhausted_reason: '재실행 거절 · target_unresolved'
+    });
+    expect(env.exits.rerunManualVerify).toHaveBeenCalledOnce();
+    expect(env.exits.rerunManualDeploy).not.toHaveBeenCalled();
+  });
+
+  test('대기 중에 수정본의 수동 검증이 통과하면 실행 없이 대기를 끝낸다', async () => {
+    const env = sharedEnv({ contains: { [FIX]: [FIX] } });
+    await enterWait(env);
+    landFix(env);
+    recordRun(env.real, 'later', FIX, 'succeeded');
+
+    await pass(env);
+
+    expect(env.wait().state).toBe('passed');
+    expect(env.exits.rerunManualVerify).not.toHaveBeenCalled();
+  });
+
+  test('수정이 빠진 검증의 통과는 해결로 세지 않는다', async () => {
+    const env = sharedEnv();
+    await enterWait(env);
+    landFix(env);
+    recordRun(env.real, 'later', 'e'.repeat(40), 'succeeded');
+
+    await pass(env);
+
+    expect(env.wait().state).toBe('rerunning');
+    expect(env.exits.rerunManualVerify).toHaveBeenCalledOnce();
+  });
+
+  test.each([124, 128])(
+    '포함 여부를 읽지 못하면 실행하지 않고 다음 점검에 다시 읽는다 (종료 %i)',
+    async (code) => {
+      const env = sharedEnv({ contains: { [FIX]: [FIX] } });
+      await enterWait(env);
+      landFix(env);
+      recordRun(env.real, 'later', FIX, 'succeeded');
+      env.git.mockResolvedValueOnce({ code, stdout: '', stderr: '' });
+
+      await pass(env);
+      const unread = env.wait().state;
+      await pass(env);
+
+      expect([unread, env.wait().state]).toEqual(['waiting', 'passed']);
+      expect(env.exits.rerunManualVerify).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each(/** @type {const} */ (['verify', 'deploy']))(
+    '수정본의 성공이 이미 있으면 실행과 대기 없이 창만 정리한다 (%s)',
+    async (kind) => {
+      const env = sharedEnv({
+        kind,
+        contains: { [FIX]: [FIX] },
+        seed: (store) =>
+          recordRun(store, 'later', FIX, 'succeeded', {
+            kind,
+            finished_at: 950
+          })
+      });
+      landFix(env);
+
+      await pass(env);
+      env.panes.rows = [];
+      await pass(env);
+
+      expect(env.launcher.killWindow).toHaveBeenCalledOnce();
+      expect(env.current()).toBeUndefined();
+      expect(env.wait()).toBeUndefined();
+      for (const exit of Object.values(env.exits)) {
+        expect(exit).not.toHaveBeenCalled();
+      }
+      expect(env.real.snapshot(WS).repo_operations[OP]).toMatchObject({
+        state: 'failed',
+        superseded_by: null
+      });
+    }
+  );
+
+  test.each([
+    ['유지한다', true, 'live'],
+    ['정리한다', false, 'exiting']
+  ])(
+    '대상이 바뀐 창은 남은 실패가 있는지에 따라 %s',
+    async (_, pending, state) => {
+      const env = sharedEnv({
+        pending,
+        contains: { [FIX]: [FIX] },
+        seed: (store) =>
+          recordRun(store, 'later', FIX, 'succeeded', { finished_at: 950 })
+      });
+      landFix(env);
+      env.real.dismissRepoOperation(WS, { operation_id: OP, by: 'user' });
+
+      await pass(env);
+
+      expect(env.current().state).toBe(state);
+      expect(env.exits.rerunManualVerify).not.toHaveBeenCalled();
+    }
+  );
+
+  test('넘긴 대상의 창을 닫아도 함께 기다리던 다른 실패를 남긴다', async () => {
+    const env = sharedEnv({ pending: true });
+
+    await enterWait(env);
+
+    expect(env.wait()).toMatchObject({ state: 'waiting' });
+    expect(env.real.snapshot(WS).repo_resolutions.verify).toMatchObject({
+      active: null,
+      pending: [{ row: 'repo-op:verify-two' }]
+    });
+  });
+
+  test('이전 Worker가 결과 없이 넘긴 답을 재시작 뒤 다시 판정한다', async () => {
+    const first = sharedEnv();
+    first.bd.readIssue = /** @type {any} */ (async () => null);
+    await pass(first);
+    const dropped = first.current();
+    expect(dropped).toMatchObject({
+      state: 'live',
+      conversation: { processed_message_at: 900, result: null }
+    });
+
+    await pass(first.restart());
+
+    expect(first.wait()).toMatchObject({ bead_id: 'UI-fix', state: 'waiting' });
+    expect(first.current()).toMatchObject({
+      state: 'exiting',
+      last_message: dropped.last_message
+    });
+  });
+
+  /**
+   * @param {ReturnType<typeof makeQueueStore>} store
+   * @param {Partial<import('./queue-store.js').FixWait>} patch
+   */
+  function storeWait(store, patch) {
+    const identity = String(
+      selfRepairFailureIdentity(store.snapshot(WS), ROW, WS)
+    );
+    store.recordFixWait(WS, ROW, {
+      bead_id: 'UI-fix',
+      rig: WS,
+      entered_at: 960,
+      failure_identity: identity,
+      state: 'waiting',
+      chain_head: null,
+      attempt_id: null,
+      exhausted_reason: null,
+      used_identities: [patch.failure_identity || identity],
+      ...patch
+    });
+  }
+
+  test.each([
+    [
+      '이 답에서 저장하고 끝난 대기',
+      { answer_at: 900, state: /** @type {const} */ ('passed') }
+    ],
+    ['답보다 먼저 저장된 같은 실패의 대기', { entered_at: 800 }]
+  ])('이미 저장된 대기를 그대로 두고 창을 닫는다 (%s)', async (_, patch) => {
+    const env = sharedEnv({ seed: (store) => storeWait(store, patch) });
+    const saved = env.wait();
+
+    await pass(env);
+
+    expect(env.wait()).toEqual(saved);
+    expect(env.current()).toMatchObject({
+      state: 'exiting',
+      conversation: { result: { kind: 'fix_wait' } }
+    });
+  });
+
+  test('같은 수정 이슈를 기다린 다른 실패의 대기는 접수로 세지 않는다', async () => {
+    const env = sharedEnv({
+      seed: (store) =>
+        storeWait(store, { failure_identity: 'other', state: 'exhausted' })
+    });
+
+    await pass(env);
+
+    expect(env.wait()).toMatchObject({
+      entered_at: 1000,
+      state: 'waiting',
+      failure_identity: selfRepairFailureIdentity(
+        env.real.snapshot(WS),
+        ROW,
+        WS
+      )
+    });
+  });
+
+  test('닫기에 실패한 뒤 새 입력이 시작되면 끝날 때까지 닫지 않는다', async () => {
+    const env = sharedEnv();
+    env.launcher.killWindow.mockResolvedValueOnce({ ok: false });
+    await pass(env);
+    env.pane.agent_running = '1';
+    await pass(env);
+    const during = env.launcher.killWindow.mock.calls.length;
+
+    env.pane.agent_running = '';
+    await pass(env);
+
+    expect([during, env.launcher.killWindow.mock.calls.length]).toEqual([1, 2]);
+  });
+
+  test('창 닫기에 실패하면 대기를 다시 만들지 않고 닫기만 다시 요청한다', async () => {
+    const env = sharedEnv();
+    env.launcher.killWindow.mockResolvedValueOnce({ ok: false });
+    await pass(env);
+    const saved = env.wait();
+
+    await pass(env);
+
+    expect(env.launcher.killWindow).toHaveBeenCalledTimes(2);
+    expect(env.current().state).toBe('exiting');
+    expect(env.wait()).toEqual(saved);
+  });
+
+  test.each(/** @type {const} */ (['codex', 'claude']))(
+    '질문이 열린 창은 답이 끝날 때까지 닫지 않는다 (%s)',
+    async (provider) => {
+      const env = sharedEnv({ provider });
+      env.pane.agent_attention = 'question';
+      env.setTime(900 + 10 * 60_000);
+      await pass(env);
+      const asking = {
+        state: env.current().state,
+        wait: env.wait(),
+        notices: env.notify.conversationConfirm.mock.calls.length
+      };
+
+      env.pane.agent_attention = '';
+      await pass(env);
+
+      expect(asking).toEqual({ state: 'live', wait: undefined, notices: 0 });
+      expect(env.current().state).toBe('exiting');
+      expect(env.wait()).toMatchObject({ state: 'waiting' });
+    }
+  );
+
+  describe('처리되지 않은 최종 답의 경고', () => {
+    const DUE = 900 + 5 * 60_000;
+
+    test('5분이 되면 한 번 알리고 창을 그대로 둔다', async () => {
+      const line = '수정 대기 · UI-none — 없는 이슈';
+      const env = sharedEnv({ line });
+      env.setTime(DUE - 1);
+      await pass(env);
+      const early = env.notify.conversationConfirm.mock.calls.length;
+
+      env.setTime(DUE);
+      await pass(env);
+      await pass(env);
+      env.setTime(DUE + 60 * 60_000);
+      await pass(env.restart());
+
+      expect(early).toBe(0);
+      expect(env.notify.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          bead_id: ROW,
+          session: 'already_running',
+          sentence: `최종 답 5분 미처리 · ${line}`,
+          tmux_window: 'verify'
+        })
+      );
+      expect(env.current().state).toBe('live');
+      expect(env.launcher.killWindow).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['표시 없음', ''],
+      ['다른 세션', 'other-session']
+    ])(
+      '창의 소유를 확인하지 못해 넘기지 못한 답도 알린다 (%s)',
+      async (_, session_id) => {
+        const env = sharedEnv();
+        env.pane.session_id = '';
+        await pass(env);
+        env.pane.session_id = session_id;
+        env.setTime(DUE);
+
+        await pass(env);
+        await pass(env);
+
+        expect(env.notify.conversationConfirm).toHaveBeenCalledOnce();
+        expect(env.current().state).toBe('live');
+        expect(env.wait()).toBeUndefined();
+      }
+    );
+
+    test('턴이 끝난 것으로 읽히지 않은 결과 기록도 알린다', async () => {
+      const line = '결정 · Worker에 맡김';
+      const env = sharedEnv({
+        line:
+          line +
+          '\n' +
+          resultWire({
+            kind: 'handoff',
+            target: ROW,
+            session: 'verify-session'
+          }),
+        complete: false
+      });
+      env.setTime(DUE);
+
+      await pass(env);
+      await pass(env);
+
+      expect(env.notify.conversationConfirm).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sentence: `최종 답 5분 미처리 · ${line}` })
+      );
+      expect(env.current().state).toBe('live');
+    });
+
+    test('대기를 저장했지만 창이 닫히지 않으면 알린다', async () => {
+      const env = sharedEnv();
+      env.launcher.killWindow.mockResolvedValue({ ok: false });
+      await pass(env);
+      env.setTime(DUE);
+
+      await pass(env);
+      await pass(env);
+
+      expect(env.notify.conversationConfirm).toHaveBeenCalledOnce();
+      expect(env.wait()).toMatchObject({ state: 'waiting' });
+      expect(env.current().state).toBe('live');
+    });
+
+    test('이미 확인을 요청한 답은 다시 알리지 않는다', async () => {
+      const env = sharedEnv({
+        line: '워커가 이어감 · 기록 없음\n본문'
+      });
+      await pass(env);
+      env.setTime(DUE);
+
+      await pass(env);
+
+      expect(env.notify.conversationConfirm.mock.calls).toEqual([
+        [expect.objectContaining({ sentence: '대화 결과 보류 · 기록 줄 없음' })]
+      ]);
+    });
+
+    test.each([
+      ['일반 답변', { line: '원인을 정리했습니다. 어느 쪽으로 할까요?' }],
+      [
+        '직접 마무리',
+        {
+          conversation: {
+            result: { kind: 'takeover', line: '직접 처리', at: 800 }
+          }
+        }
+      ]
+    ])('사람을 기다리는 창에는 알리지 않는다 (%s)', async (_, options) => {
+      const env = sharedEnv(options);
+      env.setTime(DUE);
+
+      await pass(env);
+      await pass(env);
+
+      expect(env.notify.conversationConfirm).not.toHaveBeenCalled();
+      expect(env.current().state).toBe('live');
+      expect(env.launcher.killWindow).not.toHaveBeenCalled();
     });
   });
 });

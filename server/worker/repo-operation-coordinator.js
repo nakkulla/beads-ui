@@ -74,6 +74,7 @@ import {
 import {
   conditionWaitSchedule,
   conditionWaitState,
+  manualVerifyOperationId,
   normalizeScriptRetry,
   resolutionAccess,
   scriptRetryApplicable,
@@ -3369,11 +3370,7 @@ export function createRepoOperationCoordinator(deps) {
     ) {
       return { ok: false, reason: 'invalid_verify_request' };
     }
-    const operation_id = crypto
-      .createHash('sha256')
-      .update(JSON.stringify(['manual_verify', deps.repo, request_id]))
-      .digest('hex')
-      .slice(0, 24);
+    const operation_id = manualVerifyOperationId(deps.repo, request_id);
     const release = await deps.locks.repoOperationLock(deps.repo);
     try {
       const existing = () =>
