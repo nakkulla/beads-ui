@@ -41,6 +41,7 @@ beforeEach(() => {
   );
   vi.stubEnv('HOME', home);
   vi.stubEnv('PATH', bin + path.delimiter + process.env.PATH);
+  vi.stubEnv('BDUI_SESSION_CONTROL', undefined);
   for (const key of Object.keys(process.env)) {
     if (key.startsWith('VERIFICATION_') || key === 'VITEST_MAX_WORKERS') {
       vi.stubEnv(key, undefined);
