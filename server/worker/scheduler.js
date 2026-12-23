@@ -39929,7 +39929,7 @@ export function createScheduler(deps) {
     const slots = verificationSlots(physicalBeadIds(q), current, slotsOf(q));
     for (const row of current) {
       if (slots.resume.includes(row.attempt_id) && active(row.attempt_id)) {
-        resumeVerification(row.file);
+        resumeVerification(row.file, row.journal);
       }
     }
     handed_off = current.filter(

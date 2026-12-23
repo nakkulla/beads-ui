@@ -46,6 +46,9 @@ const FEATURES = {
   adopt: ['adopt-result', 'turn-result-v1', ...TURN_FEATURES]
 };
 
+/** The host refuses a direct session's check with this error. */
+export const APPROVAL_MISSING = 'session approval missing';
+
 /** @param {unknown} value */
 export function digest(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -204,7 +207,13 @@ export function createVerificationQueue(home = os.homedir()) {
               resolve(null);
               return;
             }
-            reject(new Error('verification queue unavailable'));
+            reject(
+              new Error('verification queue unavailable', {
+                cause: stderr.includes(APPROVAL_MISSING)
+                  ? APPROVAL_MISSING
+                  : undefined
+              })
+            );
             return;
           }
           try {

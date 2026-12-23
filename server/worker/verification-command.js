@@ -18,6 +18,7 @@ import {
   workerVerificationOwner
 } from './verification-handoff.js';
 import {
+  APPROVAL_MISSING,
   createVerificationQueue,
   digest,
   privateBytes,
@@ -1543,7 +1544,15 @@ export async function managedCommand({
       subscribe(host, current, request);
     }
   }
-  const status = await host.call('submit', request).catch(async () => {
+  const status = await host.call('submit', request).catch(async (error) => {
+    if (supervisor && session && error.cause === APPROVAL_MISSING) {
+      // The host binds a session approval to the approved request itself. An
+      // approval of the shared command can never cover its shared execution.
+      console.error(
+        'verification-resources: approve the direct command instead: ' +
+          JSON.stringify(leased)
+      );
+    }
     // Only a lost acknowledgement of our already-bound, identical request
     // can be recovered. A mismatched submission never launches a command.
     if (!fresh) {

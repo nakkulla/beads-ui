@@ -2209,8 +2209,9 @@ test('settles a result recorded after its runner died', async () => {
  * direct session unless the caller names the Worker attempt that owns it.
  *
  * @param {string} [attempt_id]
+ * @param {boolean} [shared] Approve the command as a shared execution runs it
  */
-async function approvedCheck(attempt_id) {
+async function approvedCheck(attempt_id, shared = false) {
   const { home, repo, env, git, host, quick } = await isolated(
     'beads-ui',
     INSTALLED
@@ -2228,7 +2229,9 @@ async function approvedCheck(attempt_id) {
   // The installed runner confirms a session approval only on the approved
   // request itself, so this check starts directly instead of through a
   // shared execution.
-  const approved = [process.execPath, RUNNER, 'managed-child', ...command];
+  const approved = shared
+    ? command
+    : [process.execPath, RUNNER, 'managed-child', ...command];
   const owner_env = {
     ...env,
     ...(attempt_id
@@ -2296,6 +2299,18 @@ test('runs the approved check of a direct session that names no Worker attempt',
     used_attempts: 1
   });
 }, 40000);
+
+test('names the direct command when the host refuses a session approval of the shared one', async () => {
+  const { home, launch } = await approvedCheck(undefined, true);
+
+  const result = launch();
+
+  expect(result.status).toBe(125);
+  expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
+  expect(result.stderr).toContain(
+    JSON.stringify([process.execPath, RUNNER, 'managed-child', 'vitest', 'run'])
+  );
+}, 30000);
 
 test('rejects a session approval presented from a Worker', async () => {
   const { home, launch } = await approvedCheck();
@@ -2654,6 +2669,155 @@ test.each([
       voided: [{ cause: 'tool_version', exit: 0 }]
     });
     expect(await executed(host)).toMatchObject({ used_attempts: 1, exit: 0 });
+    expect(runCount(home)).toBe(2);
+  },
+  40000
+);
+
+/**
+ * Start one Worker command that hands its foreground check over, and asks for
+ * the same check once more after putting the planned tool back.
+ *
+ * @param {string} obligation
+ */
+async function handedOffTwice(obligation) {
+  const { env, home, repo, host, quick } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  const { inspectProcess } = await import('./process-controller.js');
+  const request = {
+    ...quick(1),
+    route: 'check',
+    stage: 'pre-handoff',
+    owner: 'worker',
+    attempt_id: 'worker',
+    bead_id: 'UI-1',
+    handoff: true,
+    obligation
+  };
+  /** @param {Array<Parameters<typeof planVitest>[2][number]>} plan */
+  function start(plan) {
+    planVitest(home, repo, plan);
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `
+    const fs=require('fs'),{HOME,VERIFICATION_QUEUE_FILE:file}=process.env;
+    const request={...JSON.parse(process.argv[1]),owner_pid:process.pid};
+    fs.writeFileSync(file,JSON.stringify(request),{mode:0o600});
+    const tool=HOME+'/bin/vitest',bytes=fs.readFileSync(tool);
+    const exits=[0,1].map(()=>{
+      fs.writeFileSync(tool,bytes);
+      return require('child_process').spawnSync(process.execPath,[process.argv[2],'test','vitest','run'],{stdio:'inherit'}).status;
+    });
+    fs.writeFileSync(HOME+'/exits',JSON.stringify(exits));
+  `,
+        JSON.stringify(request),
+        RUNNER
+      ],
+      {
+        cwd: repo,
+        detached: true,
+        stdio: 'ignore',
+        env: {
+          ...env,
+          VERIFICATION_QUEUE_FILE: path.join(home, 'request'),
+          BDUI_ATTEMPT_ID: 'worker',
+          WORKFLOW_REPO_ROOT: repo,
+          WORKFLOW_BEAD_ID: 'UI-1'
+        }
+      }
+    );
+    onTestFinished(() => {
+      if (child.exitCode === null) {
+        process.kill(-Number(child.pid), 'SIGKILL');
+      }
+    });
+    const identity = inspectProcess(Number(child.pid));
+    const attempt = {
+      repo,
+      status: 'running',
+      attempt_id: 'worker',
+      bead_id: 'UI-1',
+      process_identity: {
+        pid: child.pid,
+        pgid: identity.pgid,
+        started_at: identity.started_at
+      }
+    };
+    return { child, attempt };
+  }
+  const exits = () =>
+    JSON.parse(fs.readFileSync(path.join(home, 'exits'), 'utf8'));
+  return { home, repo, host, request, start, exits };
+}
+
+test('resumes the Worker through a new handoff after its returned check succeeds', async () => {
+  const { home, repo, host, request, start, exits } =
+    await handedOffTwice('independent');
+  const { inspectHandoffs, resumeVerification } =
+    await import('./verification-handoff.js');
+  vi.stubEnv('HOME', home);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  /** @param {number} run */
+  const held = (run) =>
+    `while(!fs.existsSync(HOME+'/accepted-${run}'))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50);`;
+  const { child, attempt } = start([
+    { exit: 0, run: held(0) + TOOL_CHANGED },
+    { exit: 0, run: held(1) }
+  ]);
+  /** @type {string[]} */
+  const phases = [];
+  const returns = () => phases.filter((phase) => phase === 'return').length;
+
+  await vi.waitFor(
+    async () => {
+      for (const row of await inspectHandoffs(
+        repo,
+        { worker: attempt },
+        async () => ({ ok: true, path: repo }),
+        () => true,
+        () => {}
+      )) {
+        if (row.phase !== phases.at(-1)) {
+          phases.push(row.phase);
+        }
+        if (row.phase === 'running') {
+          fs.writeFileSync(path.join(home, 'accepted-' + returns()), '');
+        } else if (row.phase === 'return') {
+          resumeVerification(row.file, row.journal);
+        }
+      }
+      expect(child.exitCode).not.toBeNull();
+    },
+    { timeout: 25000, interval: 200 }
+  );
+
+  expect(exits()).toEqual([125, 0]);
+  expect(returns()).toBe(2);
+  expect(await host.call('result', request)).toMatchObject({
+    state: 'finished',
+    attempts: 1,
+    exit: 0
+  });
+}, 40000);
+
+test.each(['independent', 'automatic'])(
+  'finishes a returned %s check that no scheduler took over',
+  async (obligation) => {
+    const { home, start, exits } = await handedOffTwice(obligation);
+
+    const { child } = start([{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
+    await vi.waitFor(() => expect(child.exitCode).not.toBeNull(), {
+      timeout: 25000,
+      interval: 200
+    });
+
+    expect(exits()).toEqual([125, 0]);
     expect(runCount(home)).toBe(2);
   },
   40000

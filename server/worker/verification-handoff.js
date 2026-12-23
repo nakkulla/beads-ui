@@ -8,7 +8,7 @@
  * @typedef {{bead_id:string,attempt_id:string,phase:string,at_ms:number}} Handoff
  */
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -26,6 +26,7 @@ import {
 import { sessionServices } from './worker-session.js';
 
 const execute = promisify(execFile);
+const HANDOFF_RECORDS = ['.done', '.decision', '.resume'];
 
 /**
  * Re-read the actor on the actual checkout immediately before a new
@@ -172,6 +173,16 @@ function offerPath(host, id) {
   return path.join(host.directory, 'attempt-' + digest(id));
 }
 
+/**
+ * A Worker checkout of an earlier release names no separate journal.
+ *
+ * @param {any} offer
+ * @returns {string}
+ */
+function journalOf(offer) {
+  return offer.journal ?? offer.file;
+}
+
 /** @param {Record<string,any>} attempts */
 export function hasVerificationOffer(attempts) {
   const host = createVerificationQueue();
@@ -189,7 +200,7 @@ export function hasVerificationOffer(attempts) {
         if (!offer) {
           return false;
         }
-        const resumed = privateRecord(offer.file + '.resume');
+        const resumed = privateRecord(offer.journal + '.resume');
         if (attempt.continuity && resumed?.phase === 'push') {
           const live = inspectProcess(offer.wrapper.pid);
           if (
@@ -234,7 +245,7 @@ export function offerVerification(host, request, status, file) {
   }
   const base = offerPath(host, id);
   const existing = privateRecord(base);
-  if (existing && !privateRecord(existing.file + '.resume')) {
+  if (existing && !privateRecord(journalOf(existing) + '.resume')) {
     const previous = inspectProcess(existing.wrapper.pid);
     const gone =
       previous.ok &&
@@ -251,8 +262,14 @@ export function offerVerification(host, request, status, file) {
       throw new Error('verification already handed off');
     }
   }
+  // A returned check runs again under the same receipt. The handoff of its
+  // earlier run is over and must not answer for this one.
+  const journal = HANDOFF_RECORDS.some((end) => privateRecord(file + end))
+    ? file + '.' + randomUUID()
+    : file;
   const offer = {
     file,
+    journal,
     repo,
     attempt_id: id,
     bead_id: request.bead_id,
@@ -273,16 +290,16 @@ export function offerVerification(host, request, status, file) {
     /** @param {number} exit */
     async finish(exit) {
       const done = { ticket: status.ticket, exit, at_ms: Date.now() };
-      savePrivate(file + '.done', done);
+      savePrivate(journal + '.done', done);
       // The one atomic decision also covers a scheduler racing check exit.
-      if (savePrivate(file + '.decision', { accepted: false }, true)) {
-        savePrivate(file + '.resume', done);
+      if (savePrivate(journal + '.decision', { accepted: false }, true)) {
+        savePrivate(journal + '.resume', done);
         return;
       }
-      while (!privateRecord(file + '.resume')) {
+      while (!privateRecord(journal + '.resume')) {
         await delay(500);
       }
-      const resumed = privateRecord(file + '.resume');
+      const resumed = privateRecord(journal + '.resume');
       if (
         !['implementation', 'push'].includes(resumed?.phase) ||
         resumed.ticket !== status.ticket ||
@@ -357,6 +374,7 @@ function boundOffer(host, attempt_id) {
   }
   const record = privateRecord(offer.file);
   const request = record?.request;
+  const journal = journalOf(offer);
   if (
     !request ||
     offer.file !==
@@ -377,11 +395,12 @@ function boundOffer(host, attempt_id) {
     request.kind !== 'test' ||
     request.stage !== 'pre-handoff' ||
     (request.worker_round && request.worker_round !== offer.generation) ||
-    record.pid !== offer.wrapper.pid
+    record.pid !== offer.wrapper.pid ||
+    (journal !== offer.file && !journal.startsWith(offer.file + '.'))
   ) {
     return null;
   }
-  return { ...offer, request, record };
+  return { ...offer, journal, request, record };
 }
 
 /**
@@ -478,7 +497,7 @@ export async function inspectHandoffs(
   warn
 ) {
   const host = createVerificationQueue();
-  /** @type {(Handoff & {file:string})[]} */
+  /** @type {(Handoff & {file:string,journal:string})[]} */
   const rows = [];
   if (!fs.existsSync(host.directory)) {
     return rows;
@@ -507,9 +526,9 @@ export async function inspectHandoffs(
       ) {
         continue;
       }
-      const { file, request, wrapper, bead_id } = offer;
-      const decision = privateRecord(file + '.decision');
-      const resumed = privateRecord(file + '.resume');
+      const { file, journal, request, wrapper, bead_id } = offer;
+      const decision = privateRecord(journal + '.decision');
+      const resumed = privateRecord(journal + '.resume');
       if (
         decision?.accepted === false ||
         (resumed && resumed.phase !== 'push')
@@ -543,7 +562,7 @@ export async function inspectHandoffs(
         if (turn) {
           await host.call('yield', turn).catch(() => {});
         }
-        savePrivate(file + '.resume', { phase: 'aborted' }, true);
+        savePrivate(journal + '.resume', { phase: 'aborted' }, true);
         publishCheck(workspace, bead_id, null);
       };
       if (attempt.status !== 'running' || !active(id)) {
@@ -562,11 +581,15 @@ export async function inspectHandoffs(
       ) {
         // The shared execution has its own consumers. Only disconnect this
         // wrapper after its receipt arrives, without cancelling their check.
-        if (privateRecord(file + '.done') && !resumed && decision?.accepted) {
+        if (
+          privateRecord(journal + '.done') &&
+          !resumed &&
+          decision?.accepted
+        ) {
           if (turn) {
             await host.call('yield', turn).catch(() => {});
           }
-          savePrivate(file + '.resume', { phase: 'aborted' }, true);
+          savePrivate(journal + '.resume', { phase: 'aborted' }, true);
         }
         continue;
       }
@@ -639,6 +662,7 @@ export async function inspectHandoffs(
           attempt_id: id,
           bead_id,
           file,
+          journal,
           phase: 'push',
           at_ms: resumed.at_ms
         });
@@ -655,7 +679,7 @@ export async function inspectHandoffs(
         );
         continue;
       }
-      const done = privateRecord(file + '.done');
+      const done = privateRecord(journal + '.done');
       if (
         done &&
         attempt.continuity &&
@@ -692,7 +716,7 @@ export async function inspectHandoffs(
           !['waiting', 'ready', 'running'].includes(status.state) ||
           !active(id) ||
           !savePrivate(
-            file + '.decision',
+            journal + '.decision',
             {
               accepted: true,
               owner,
@@ -745,7 +769,7 @@ export async function inspectHandoffs(
           active(id)
         ) {
           savePrivate(
-            file + '.resume',
+            journal + '.resume',
             {
               phase: 'push',
               at_ms: Date.now(),
@@ -754,14 +778,21 @@ export async function inspectHandoffs(
             },
             true
           );
-          rows.push({ attempt_id: id, bead_id, file, phase: 'push', at_ms });
+          rows.push({
+            attempt_id: id,
+            bead_id,
+            file,
+            journal,
+            phase: 'push',
+            at_ms
+          });
           continue;
         }
         if (landing.state === 'held') {
           await host.call('yield', turn);
         }
       }
-      rows.push({ attempt_id: id, bead_id, file, phase, at_ms });
+      rows.push({ attempt_id: id, bead_id, file, journal, phase, at_ms });
       publishCheck(
         workspace,
         bead_id,
@@ -792,10 +823,13 @@ export async function inspectHandoffs(
   return rows;
 }
 
-/** @param {string} file */
-export function resumeVerification(file) {
-  const decision = privateRecord(file + '.decision');
-  const done = privateRecord(file + '.done');
+/**
+ * @param {string} file
+ * @param {string} journal
+ */
+export function resumeVerification(file, journal) {
+  const decision = privateRecord(journal + '.decision');
+  const done = privateRecord(journal + '.done');
   if (
     !decision?.accepted ||
     done?.ticket !== decision.ticket ||
@@ -804,7 +838,7 @@ export function resumeVerification(file) {
     return;
   }
   savePrivate(
-    file + '.resume',
+    journal + '.resume',
     {
       phase: 'implementation',
       at_ms: Date.now(),
