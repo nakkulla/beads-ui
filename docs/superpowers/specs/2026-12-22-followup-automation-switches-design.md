@@ -58,6 +58,7 @@ Worker 작업 중에 생긴 선행·후속은 지금 세 단계로 자동 처리
 - 작업 단계의 Worker 세션은 배치 근거 판정을 통째로 건너뛴다. 출처 조건에만 스위치를 두면 가장 흔한 경로에서 효과가 없다 — dotfiles src/shared/hooks/worker_placement.py:943, dotfiles src/shared/hooks/worker_placement.py:1006, dotfiles src/shared/hooks/bd_write_guard.py:1658
 - 그 밖의 세션은 `fast_track`, 출처 조건, Worker 출처 한 단계로 통과한다 — dotfiles src/shared/hooks/worker_placement.py:1200, dotfiles src/shared/hooks/worker_placement.py:1256, dotfiles src/shared/hooks/worker_placement.py:1261
 - 해소 대화의 자가 수리는 `self_improvement_tier=auto`와 `auto_fix_for`, 정기 점검 수정은 등급(`auto`·`approved`)과 `self_improvement_from`을 가지며, 그 값은 `discovered-from` 출처와 같다. 최근 실제 이슈 7건에서 확인했다(`bd list --all --json --created-after 2026-12-10`). 등급만으로는 쓴 주체를 보장하지 못한다 — dotfiles src/shared/hooks/worker_placement.py:863, dotfiles src/shared/skills/flow/workflow/scripts/create-self-improvement-bead.py:1063
+- 배포 해소 대화가 만드는 묶음 수리는 `auto_fix_for`에 개설 행의 Bead ID나 Bead가 없는 수동 배포의 조작 ID 하나만 적고, 고치는 Bead마다 `discovered-from`을 건다. 그래서 출처가 여럿일 수 있고, 수동 배포로 열린 묶음 수리의 `auto_fix_for`는 어느 출처와도 같지 않다. 해소 개설 기록 대조는 `repo-op:` 행에서 출처 간선을 요구하지 않는다(기준: dotfiles ed9c6050dc93e7b530120ceab5e54180e135190b, 재검토에서 추가) — dotfiles src/shared/skills/flow/workflow/references/worker-conversation-entry.md:200, dotfiles src/shared/hooks/worker_placement.py:861
 - 한 요청을 저장소별로 가른 짝은 원 이슈의 진입 질문에서 `지금 세션에서 처리`를 골라도 배치된다 — dotfiles src/shared/hooks/worker_placement.py:495, dotfiles docs/contracts/workflow-state.yaml:352
 - 새 kv 키만 더하면 생성 계약 사본은 바뀌지 않는다. `quick_fix_handoff`를 고치면 사본이 바뀌고 beads-ui 시험이 바이트 단위로 대조해 실패한다 — dotfiles docs/contracts/workflow-state.yaml:1336, server/worker/quick-fix-handoff.cross-runtime.test.js:146
 - 저장소 kv를 "값 없음"과 "읽기 실패"로 구별하는 읽기가 있고, `authoring_auto_placement`가 kv 전용 bool 키의 선례다 — dotfiles src/shared/hooks/bd_write_guard.py:1504, dotfiles docs/contracts/workflow-state.yaml:687
@@ -114,6 +115,8 @@ Worker 작업 중에 생긴 선행·후속은 지금 세 단계로 자동 처리
   - Hermes가 전한 직접 지시.
 - 이 스위치는 조건을 하나 더할 뿐이다. 통과한 요청은 지금의 배치 판정을 그대로 받으며, 배치 지시만으로 출처 조건이 면제되지는 않는다.
 - 자동 수리 예외: 등급이 `auto` 또는 `approved`이고, `auto_fix_for`가 이 이슈의 실제 출처와 같거나 `self_improvement_from`이 `hygiene_kind`를 가진 실제 출처와 같을 때만 스위치를 비켜 간다. 등급만 있거나 다른 값이면 일반 후속으로 본다. 출처를 읽지 못하면 예외로 인정하지 않고 사유를 "판정 불가"로 돌려준다. 예외도 새 권한이 아니다(ADR dotfiles/dotfiles-g9xs).
+- 출처가 여러 개면 `auto_fix_for`나 `self_improvement_from`이 그 가운데 하나와 같으면 된다.
+- 결정: Bead가 없는 수동 배포의 자가 수리는 `auto_fix_for`가 조작 ID라 출처와 같을 수 없다. 이 경우에는 등급이 `auto` 또는 `approved`이고 요청이 서버 해소 개설 기록의 `repo-op:<조작 ID>` 행과 대조되어 통과할 때만 예외로 본다(ADR dotfiles/dotfiles-g9xs의 기존 대조, 사용자 결정 4). 대조되지 않으면 일반 후속이다. 조작 ID처럼 보이는 값만으로 예외를 인정하는 안은 세션이 그 값을 직접 쓸 수 있어 버렸다.
 
 | 값 | 동작 |
 |---|---|
@@ -172,6 +175,8 @@ dotfiles:
   - kv 읽기 실패에서 Worker 작업 세션: 요청 0회, 사유가 읽기 실패다. 지금 실패한다.
   - kv `false`에서 출처가 맞는 자가 수리(`auto_fix_for`)와 점검 수정(`self_improvement_from`), 출처 없는 `quick_fix`, `spec_backed` 대상, 자동 작성 창의 `quick_fix` 선행, 이미 자리가 있는 대상: 결과가 지금과 같다(보존 검사).
   - kv `false`에서 등급만 있는 후속, 모르는 등급, 출처와 다른 `auto_fix_for`, `hygiene_kind` 없는 출처: 요청 0회. 지금은 통과해 실패한다.
+  - kv `false`에서 출처가 둘이고 그 하나와 같은 `auto_fix_for`: 결과가 지금과 같다(보존 검사).
+  - kv `false`에서 수동 배포 자가 수리(`auto_fix_for`가 조작 ID이고 다른 Bead로 가는 `discovered-from`이 있음): 해소 개설 기록의 `repo-op:` 행과 대조되면 요청 1회(보존 검사), Bead `fast_track`이지만 대조되지 않으면 0회. 뒤쪽은 지금 통과해 실패한다.
   - kv `false`에서 `Worker 레인에 배치` 답, 짝 이슈의 `지금 세션에서 처리` 답, Hermes 직접 지시: 요청 1회. 짝의 `보류`: 0회(보존 검사).
   - kv `false`에서 출처 조건을 채운 같은 대상: 현재 턴의 명시적 배치 지시가 있으면 1회(보존 검사), 없으면 0회. 뒤쪽은 지금 통과해 실패한다. 출처 조건을 못 채운 대상은 지시가 있어도 지금처럼 거절한다(보존 검사).
   - 값 없음·`true`·문자열: 요청 1회, 문자열은 경고 1회. 경고는 지금 없어 실패한다.
