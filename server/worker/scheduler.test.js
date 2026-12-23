@@ -15340,7 +15340,7 @@ describe('수동 검증의 수정 대기 (UI-naym)', () => {
    * @param {string} operation_id
    * @param {string} sha
    * @param {'running'|'succeeded'|'failed'} outcome
-   * @param {{ kind?: 'verify'|'deploy', summary?: string, finished_at?: number }} [options]
+   * @param {{ kind?: 'verify'|'deploy', summary?: string, finished_at?: number, manual_run_id?: number }} [options]
    */
   function recordRun(store, operation_id, sha, outcome, options = {}) {
     const { kind = 'verify', summary = 'FAIL server/ws.test.js' } = options;
@@ -15361,7 +15361,7 @@ describe('수동 검증의 수정 대기 (UI-naym)', () => {
             verify_stage: 'pre_merge',
             target: 'base_only'
           }
-        : { manual_run_id: 1 })
+        : { manual_run_id: options.manual_run_id ?? 1 })
     });
     if (outcome !== 'running') {
       settleRun(store, operation_id, outcome, summary, options.finished_at);
@@ -15867,6 +15867,114 @@ describe('수동 검증의 수정 대기 (UI-naym)', () => {
       exhausted_reason: '48시간 초과'
     });
     expect(env.exits.rerunManualVerify).not.toHaveBeenCalled();
+  });
+
+  describe('배포 재실행 예약 뒤 중단된 대기 (UI-d21d)', () => {
+    const LIMIT = 1000 + 48 * 60 * 60_000;
+
+    /** A Worker that stopped after reserving the deploy rerun. */
+    async function reservedDeploy() {
+      const env = sharedEnv({
+        kind: 'deploy',
+        // The failed deploy took the first run number.
+        seed: (store) => store.issueManualDeployRun(WS)
+      });
+      await enterWait(env);
+      landFix(env);
+      env.exits.rerunManualDeploy.mockImplementationOnce(
+        () => new Promise(() => {})
+      );
+      await pass(env);
+      env.exits.rerunManualDeploy.mockClear();
+      env.failureConversation.launchForRepoOperation.mockClear();
+      env.notify.attemptFailed.mockClear();
+      return env;
+    }
+
+    test('상한 직전까지 배포하지 않고 대기를 유지한다', async () => {
+      const env = await reservedDeploy();
+      env.setTime(LIMIT - 1);
+
+      await pass(env.restart());
+
+      expect(env.wait()).toMatchObject({
+        state: 'rerunning',
+        exhausted_reason: null
+      });
+      expect(env.exits.rerunManualDeploy).not.toHaveBeenCalled();
+    });
+
+    test('상한에서 배포하지 않고 한 번만 소진한다', async () => {
+      const env = await reservedDeploy();
+      env.setTime(LIMIT);
+      const restarted = env.restart();
+
+      await pass(restarted);
+      await pass(restarted);
+
+      expect(env.wait()).toMatchObject({
+        state: 'exhausted',
+        exhausted_reason: '48시간 초과',
+        exhausted_at: LIMIT
+      });
+      expect(env.notify.attemptFailed).toHaveBeenCalledOnce();
+      expect(env.exits.rerunManualDeploy).not.toHaveBeenCalled();
+    });
+
+    test.each(
+      /** @type {const} */ ([
+        ['성공', 'succeeded', 'passed'],
+        ['같은 실패', 'failed', 'exhausted'],
+        ['실행 중', 'running', 'rerunning']
+      ])
+    )(
+      '상한에도 늦게 나타난 예약 번호의 배포 기록을 따른다 (%s)',
+      async (_, outcome, state) => {
+        const env = await reservedDeploy();
+        recordRun(env.real, 'late-deploy', FIX, outcome, {
+          kind: 'deploy',
+          manual_run_id: env.wait().rerun_manual_run_id
+        });
+        env.setTime(LIMIT);
+
+        await pass(env.restart());
+
+        expect(env.wait()).toMatchObject({
+          state,
+          rerun_operation_id: 'late-deploy',
+          exhausted_reason: outcome === 'failed' ? '같은 실패 재발' : null
+        });
+        expect(env.exits.rerunManualDeploy).not.toHaveBeenCalled();
+      }
+    );
+
+    test('소진을 저장한 뒤 다른 배포 실패의 대화를 연다', async () => {
+      const env = await reservedDeploy();
+      recordRun(env.real, 'other-deploy', FIX, 'failed', {
+        kind: 'deploy',
+        manual_run_id: Number(env.wait().rerun_manual_run_id) + 1
+      });
+      /** @type {string[]} */
+      const states = [];
+      env.failureConversation.launchForRepoOperation.mockImplementation(
+        async () => {
+          states.push(env.wait().state);
+          return { session: 'launched' };
+        }
+      );
+      env.setTime(LIMIT);
+
+      await pass(env.restart());
+
+      expect(states).toEqual(['exhausted']);
+      expect(
+        env.failureConversation.launchForRepoOperation
+      ).toHaveBeenCalledExactlyOnceWith({
+        workspace: WS,
+        repo: WS,
+        operation_id: 'other-deploy'
+      });
+    });
   });
 
   test('거절된 재실행은 되풀이하지 않고 사람에게 돌려준다', async () => {

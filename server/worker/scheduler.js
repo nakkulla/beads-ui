@@ -18816,22 +18816,27 @@ export function createScheduler(deps) {
         continue;
       }
       if (wait.state === 'rerunning') {
-        const unsent =
-          manual_verify &&
+        // Reserved, but no run is recorded for it. A verify names its request,
+        // so asking again is safe; a deploy has no such name and may already
+        // have run, so it only waits for its record until the limit.
+        const unrecorded =
+          manual_rerun &&
           !manual_operation &&
           !wait.exhausted_reason &&
-          !!wait.rerun_request_id;
-        if (unsent && now() - wait.entered_at < FIX_WAIT_LIMIT_MS) {
-          await resumeVerifyRerun(workspace, bead_id, wait);
+          (!manual_verify || !!wait.rerun_request_id);
+        if (unrecorded && now() - wait.entered_at < FIX_WAIT_LIMIT_MS) {
+          if (manual_verify) {
+            await resumeVerifyRerun(workspace, bead_id, wait);
+          }
           continue;
         }
-        if (running && landing_verdict === null && !unsent) {
+        if (running && landing_verdict === null && !unrecorded) {
           continue;
         }
         exhausted =
           landing_verdict ||
           wait.exhausted_reason ||
-          (unsent ? '48시간 초과' : null) ||
+          (unrecorded ? '48시간 초과' : null) ||
           (manual_operation?.[1].state === 'cancelled'
             ? '재실행 취소'
             : '같은 실패 재발');
