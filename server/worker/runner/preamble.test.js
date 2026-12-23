@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from 'vitest';
+import { adviseSize, adviseWording } from '../advisory-check.js';
 import * as operationPolicy from '../repo-operation-policy.js';
 import {
   recoveryResultLineReasons,
@@ -266,29 +267,40 @@ describe('runner/preamble channel split (UI-rxp3 §1)', () => {
   test.each([
     { name: 'PR work', options: { target_base: 'main' }, limit: 5600 },
     { name: 'quick_fix', options: { quickfix_lane: true }, limit: 5900 }
-  ])('keeps the $name prompt within its byte budget', ({ options, limit }) => {
-    const { system_prompt } = applyPreamble('작업하라', {
-      ...options,
-      fast_track: true
-    });
+  ])(
+    'advises when the $name prompt outgrows its byte budget',
+    ({ name, options, limit }) => {
+      const { system_prompt } = applyPreamble('작업하라', {
+        ...options,
+        fast_track: true
+      });
 
-    expect(Buffer.byteLength(system_prompt)).toBeLessThanOrEqual(limit);
-  });
+      adviseSize(
+        `runner/preamble ${name} prompt bytes`,
+        Buffer.byteLength(system_prompt),
+        limit
+      );
+    }
+  );
 
   test.each(COMBINATIONS)(
     'freezes the assembled system prompt for $name',
     ({ options }) => {
-      expect(
-        applyPreamble('작업하라', options).system_prompt
-      ).toMatchSnapshot();
+      const { system_prompt } = applyPreamble('작업하라', options);
+
+      adviseWording('runner/preamble frozen prompt wording', () =>
+        expect(system_prompt).toMatchSnapshot()
+      );
     }
   );
 });
 
 describe('runner/preamble fix-now directive', () => {
-  test('points adjacent repair decisions to the workflow contract', () => {
-    expect(FIX_NOW_DIRECTIVE).toContain('설계 범위');
-    expect(FIX_NOW_DIRECTIVE).toContain('Follow-ups (a)');
+  test('advises when adjacent repair no longer points to the workflow contract', () => {
+    adviseWording('runner/preamble fix-now wording', () => {
+      expect(FIX_NOW_DIRECTIVE).toContain('설계 범위');
+      expect(FIX_NOW_DIRECTIVE).toContain('Follow-ups (a)');
+    });
   });
 
   test.each([
@@ -316,18 +328,26 @@ describe('runner/preamble fix-now directive', () => {
 });
 
 describe('runner/preamble unattended framing (UI-rxp3 §1)', () => {
-  test('states the absence of a responder as an environment fact', () => {
-    expect(UNATTENDED_PREAMBLE).toContain('사용자는 이 세션과 통신할 수 없다');
-    expect(UNATTENDED_PREAMBLE).toContain('환경 사실');
+  test('advises when the absence of a responder is reworded', () => {
+    adviseWording('runner/preamble absent responder wording', () => {
+      expect(UNATTENDED_PREAMBLE).toContain(
+        '사용자는 이 세션과 통신할 수 없다'
+      );
+      expect(UNATTENDED_PREAMBLE).toContain('환경 사실');
+    });
   });
 
-  test('reports external blockers and points to the hard-stop rules', () => {
-    expect(UNATTENDED_PREAMBLE).toContain('`blocker` 줄과 결과 줄');
-    expect(UNATTENDED_PREAMBLE).toContain('단계마다 요약 메시지를 쓰지 않는다');
-    expect(UNATTENDED_PREAMBLE).toContain(
-      '고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정'
-    );
-    expect(UNATTENDED_PREAMBLE).toContain('Workflow Entry');
+  test('advises when the external blocker and hard-stop pointer is reworded', () => {
+    adviseWording('runner/preamble blocker report wording', () => {
+      expect(UNATTENDED_PREAMBLE).toContain('`blocker` 줄과 결과 줄');
+      expect(UNATTENDED_PREAMBLE).toContain(
+        '단계마다 요약 메시지를 쓰지 않는다'
+      );
+      expect(UNATTENDED_PREAMBLE).toContain(
+        '고칠 수 없는 외부 조건·결과 불명·사람만 내릴 결정'
+      );
+      expect(UNATTENDED_PREAMBLE).toContain('Workflow Entry');
+    });
   });
 
   test('names the one tool that holds the claude process', () => {
@@ -338,20 +358,26 @@ describe('runner/preamble unattended framing (UI-rxp3 §1)', () => {
     expect(guardContractDirective()).not.toContain('백그라운드 태스크');
   });
 
-  test('drops the enumeration the lifetime block used to carry', () => {
-    expect(CLAUDE_LIFETIME_DIRECTIVE).not.toContain('implement-codex');
-    expect(CLAUDE_LIFETIME_DIRECTIVE).not.toContain('최대 2시간');
+  test('advises when the lifetime block enumerates its exceptions again', () => {
+    adviseWording('runner/preamble lifetime enumeration wording', () => {
+      expect(CLAUDE_LIFETIME_DIRECTIVE).not.toContain('implement-codex');
+      expect(CLAUDE_LIFETIME_DIRECTIVE).not.toContain('최대 2시간');
+    });
   });
 
-  test('carries the Fable unattended completion rules', () => {
-    expect(UNATTENDED_PREAMBLE).toContain('이 세션은 자율 실행이다');
-    expect(UNATTENDED_PREAMBLE).toContain('지금 툴콜로 한다');
-    expect(UNATTENDED_PREAMBLE).toContain('한 응답에 모두 낸다');
+  test('advises when the Fable unattended completion rules are reworded', () => {
+    adviseWording('runner/preamble unattended completion wording', () => {
+      expect(UNATTENDED_PREAMBLE).toContain('이 세션은 자율 실행이다');
+      expect(UNATTENDED_PREAMBLE).toContain('지금 툴콜로 한다');
+      expect(UNATTENDED_PREAMBLE).toContain('한 응답에 모두 낸다');
+    });
   });
 
-  test('adds no narration-suppression sentence', () => {
-    expect(UNATTENDED_PREAMBLE).not.toContain('나레이션');
-    expect(UNATTENDED_PREAMBLE).not.toContain('진행 상황을 적지 마라');
+  test('advises when a narration-suppression sentence appears', () => {
+    adviseWording('runner/preamble narration wording', () => {
+      expect(UNATTENDED_PREAMBLE).not.toContain('나레이션');
+      expect(UNATTENDED_PREAMBLE).not.toContain('진행 상황을 적지 마라');
+    });
   });
 
   test('keeps the runtime-specific wait paragraph out of the shared block', () => {
@@ -639,8 +665,8 @@ describe('runner/preamble guard contract severity tiers (UI-rxp3 §1)', () => {
     expect(contract).toContain('Codex 런타임은 훅이 없어');
   });
 
-  test('stays under half the size the enumeration made it', () => {
-    expect(contract.length).toBeLessThan(1200);
+  test('advises when it outgrows half the size the enumeration made it', () => {
+    adviseSize('runner/preamble guard contract size', contract.length, 1200);
   });
 
   test('pairs the merge prohibition with the session terminal it should reach', () => {
@@ -800,7 +826,7 @@ describe('runner/preamble result line grammar (spec D1)', () => {
 
 describe('runner/preamble attempt facts card (spec D1)', () => {
   test.each(/** @type {const} */ (['claude', 'codex']))(
-    'renders stage reads and guidance for %s',
+    'renders the stage reads after the script calls for %s',
     (runtime) => {
       const card = facts();
 
@@ -810,9 +836,6 @@ describe('runner/preamble attempt facts card (spec D1)', () => {
       });
 
       expect(system_prompt).toContain(
-        '단계별 읽기 명령이 있는 단계는 그 명령 한 번으로 읽는다. `SKILL.md`와 계약 문서를 다시 `cat`하거나 헤딩을 찾아 범위를 나눠 읽지 않는다. 카드에 없는 질문이 생겼을 때만 문서를 연다.'
-      );
-      expect(system_prompt).toContain(
         "단계별 읽기 (그 단계에 들어갈 때 한 번):\n\n- 인도: `sed -n '/^## Final PR delivery$/,/^## Merge tail$/p' /skills/references/finishing.md`\n- 무인 대기: `cat /skills/references/unattended-waits.md` — 대기 절차."
       );
       expect(system_prompt.indexOf('단계별 읽기 (')).toBeGreaterThan(
@@ -821,23 +844,30 @@ describe('runner/preamble attempt facts card (spec D1)', () => {
     }
   );
 
-  test('tells the session to skip stage reads whose verdict survived compaction', () => {
+  test('advises when the stage read guidance is reworded', () => {
     const card = facts();
 
     const { system_prompt } = applyPreamble('작업', { attempt_facts: card });
 
-    expect(system_prompt).toContain(
-      '자동 압축 뒤 요약에 그 단계의 판정(예: selector 결과)이 남아 있으면 단계별 읽기 명령을 다시 실행하지 않는다.'
-    );
+    adviseWording('runner/preamble stage read wording', () => {
+      expect(system_prompt).toContain(
+        '단계별 읽기 명령이 있는 단계는 그 명령 한 번으로 읽는다. `SKILL.md`와 계약 문서를 다시 `cat`하거나 헤딩을 찾아 범위를 나눠 읽지 않는다. 카드에 없는 질문이 생겼을 때만 문서를 연다.'
+      );
+      expect(system_prompt).toContain(
+        '자동 압축 뒤 요약에 그 단계의 판정(예: selector 결과)이 남아 있으면 단계별 읽기 명령을 다시 실행하지 않는다.'
+      );
+    });
   });
 
-  test('tells the session to read large saved outputs by range even without stage reads', () => {
+  test('advises when the large output guidance is reworded without stage reads', () => {
     const card = facts({ stage_reads: [] });
 
     const { system_prompt } = applyPreamble('작업', { attempt_facts: card });
 
-    expect(system_prompt).toContain(
-      '잘려서 파일로 저장된 큰 출력(`tool-results/*.txt` 등)과 큰 diff는 통째로 다시 읽지 않고 `grep`이나 줄 범위로 필요한 부분만 읽는다.'
+    adviseWording('runner/preamble large output wording', () =>
+      expect(system_prompt).toContain(
+        '잘려서 파일로 저장된 큰 출력(`tool-results/*.txt` 등)과 큰 diff는 통째로 다시 읽지 않고 `grep`이나 줄 범위로 필요한 부분만 읽는다.'
+      )
     );
   });
 

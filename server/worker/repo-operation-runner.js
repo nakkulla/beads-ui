@@ -7,6 +7,7 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { failedFiles } from './failure-class.js';
 import { createProcessController } from './process-controller.js';
 import {
   repoOperationLaunchMarkerPath,
@@ -18,6 +19,22 @@ import { privateRecord } from './verification-queue.js';
 const CHILD_PATH = fileURLToPath(
   new URL('./repo-operation-runner-child.js', import.meta.url)
 );
+
+/**
+ * Read how the files that failed alone failed in each run. Half a record
+ * cannot show that both runs failed the same way.
+ *
+ * @param {any} value
+ */
+function runFailures(value) {
+  const [full, alone] = [value?.full, value?.alone].map((run) => {
+    const files = failedFiles(run?.files);
+    return files && /^[0-9a-f]{64}$/.test(run.digest)
+      ? { digest: String(run.digest), files }
+      : null;
+  });
+  return full && alone ? { full, alone } : null;
+}
 
 /**
  * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, kill?: (pid: number, signal: NodeJS.Signals) => void, term_grace_ms?: number, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath }} [deps]
@@ -59,17 +76,22 @@ export function createRepoOperationRunner(deps = {}) {
     } catch {
       // Same for the launch handshake.
     }
+    // The verify entry point leaves its final failure here for this one run.
+    const verdict_path =
+      input.kind === 'verify'
+        ? path.join(marker_path + '.verdict', 'verdict.json')
+        : undefined;
+    if (verdict_path) {
+      fs.rmSync(path.dirname(verdict_path), { recursive: true, force: true });
+    }
     // Only a consumed, explicitly authorized script retry starts another lease.
     const run_id = input.attempt_id + (input.retry ? '/retry' : '');
     const reference = input.verification_turn
       ? privateRecord(input.verification_turn)?.reference
       : null;
-    const deadline = Math.min(
-      reference?.deadline_ms ?? Infinity,
-      input.timeout_mode === 'progress'
-        ? Infinity
-        : Date.now() + input.timeout_ms
-    );
+    // Only a user or parent deadline ends a check at a fixed time. The
+    // operation's own limit measures silence.
+    const deadline = reference?.deadline_ms ?? Infinity;
     const verification_env = {
       ...(input.verification_turn
         ? {
@@ -85,12 +107,11 @@ export function createRepoOperationRunner(deps = {}) {
         (input.retry ? '/retry' : ''),
       VERIFICATION_ATTEMPT_ID: reference?.attempt_id ?? input.attempt_id,
       ...(input.bead_id ? { VERIFICATION_BEAD_ID: input.bead_id } : {}),
-      ...(input.timeout_mode === 'progress'
-        ? { VERIFICATION_IDLE_MS: String(input.timeout_ms) }
-        : {}),
+      VERIFICATION_IDLE_MS: String(input.timeout_ms),
       ...(Number.isFinite(deadline)
         ? { VERIFICATION_DEADLINE_MS: String(deadline) }
-        : {})
+        : {}),
+      ...(verdict_path ? { VERIFICATION_VERDICT_FILE: verdict_path } : {})
     };
     const protocol_env = {
       ...(input.kind === 'deploy' && input.deploy_request_id && input.repo
@@ -117,11 +138,9 @@ export function createRepoOperationRunner(deps = {}) {
         ? { BDUI_DEPLOY_READBACK_INSTANCE: input.readback_instance }
         : {})
     };
-    const progress_kind =
-      input.timeout_mode === 'progress' &&
-      (input.kind === 'verify' || input.kind === 'deploy')
-        ? input.kind
-        : null;
+    const check_kind =
+      input.kind === 'verify' || input.kind === 'deploy' ? input.kind : null;
+    const progress_kind = input.timeout_mode === 'progress' ? check_kind : null;
     const operator_name = process.env.USER || os.userInfo().username;
     const child = spawn_impl(
       process.execPath,
@@ -136,6 +155,11 @@ export function createRepoOperationRunner(deps = {}) {
           launch_marker_path,
           timeout_ms: input.timeout_ms,
           progress_kind,
+          // Without a progress channel, growing output is the only sign that
+          // a check or deploy still works. A job keeps its total limit.
+          output_is_progress: check_kind !== null && !progress_kind,
+          confirm_group_exit: input.kind === 'deploy',
+          verdict_path,
           term_grace_ms: deps.term_grace_ms,
           repo: input.repo ?? input.cwd,
           // Reference only on the log's boundary lines (UI-i8cy §5.1): an
@@ -293,6 +317,8 @@ export function createRepoOperationRunner(deps = {}) {
         timed_out: marker.timed_out === true,
         cleanup_unconfirmed: marker.cleanup_unconfirmed === true,
         cancelled: marker.cancelled === true,
+        final_failure: marker.final_failure === true,
+        run_failures: runFailures(marker.run_failures),
         target_sha:
           typeof marker.target_sha === 'string' ? marker.target_sha : null,
         signal: typeof marker.signal === 'string' ? marker.signal : null,

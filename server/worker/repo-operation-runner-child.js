@@ -16,7 +16,10 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { processGroupAlive } from './process-controller.js';
+import {
+  createProcessController,
+  processGroupAlive
+} from './process-controller.js';
 import {
   createLiveLogLines,
   formatBoundaryLine,
@@ -27,6 +30,7 @@ import {
   TERM_GRACE_MS,
   watchProgress
 } from './repo-operation-runner-watchdog.js';
+import { privateRecord } from './verification-queue.js';
 
 /** @import { LiveLogTimes } from './repo-operation-log.js' */
 
@@ -75,6 +79,7 @@ function copyOutput(reader, fd, log_path, times) {
   let changed = false;
   let tracking = true;
   let eof = false;
+  let received = 0;
   function save() {
     try {
       writeFileSync(temp, JSON.stringify(times), { mode: 0o600 });
@@ -122,6 +127,7 @@ function copyOutput(reader, fd, log_path, times) {
         eof = true;
         break;
       }
+      received += size;
       const bytes = buffer.subarray(0, size);
       try {
         writeFileSync(fd, bytes);
@@ -164,7 +170,34 @@ function copyOutput(reader, fd, log_path, times) {
     }
   }
 
-  return { beforeEnd, afterEnd };
+  function receivedBytes() {
+    // Output still queued in the pipe also counts as received by now.
+    drain();
+    return received;
+  }
+
+  return { beforeEnd, afterEnd, receivedBytes };
+}
+
+/**
+ * The final failure the entry point of this check left for this target.
+ *
+ * @param {string} verdict_path
+ * @param {string|null} target_sha
+ */
+function readFinalFailure(verdict_path, target_sha) {
+  try {
+    const verdict = privateRecord(verdict_path);
+    return verdict?.version === 1 &&
+      verdict.target_sha === target_sha &&
+      Array.isArray(verdict.failed) &&
+      verdict.failed.length > 0
+      ? verdict
+      : null;
+  } catch {
+    // Without a readable verdict the failure keeps its ordinary handling.
+    return null;
+  }
 }
 
 /**
@@ -210,7 +243,7 @@ const encoded = process.argv[2];
 if (typeof encoded !== 'string') {
   process.exitCode = 64;
 } else {
-  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string, progress_kind?: 'verify'|'deploy'|null, repo?: string, term_grace_ms?: number }} */
+  /** @type {{ script_path: string, cwd: string, env: Record<string, string>, log_path: string, marker_path: string, launch_marker_path?: string, timeout_ms: number, attempt_id?: string, progress_kind?: 'verify'|'deploy'|null, output_is_progress?: boolean, confirm_group_exit?: boolean, verdict_path?: string, repo?: string, term_grace_ms?: number }} */
   const input = JSON.parse(encoded);
   const attempt_id =
     typeof input.attempt_id === 'string' ? input.attempt_id : null;
@@ -282,6 +315,7 @@ if (typeof encoded !== 'string') {
     detached: process.platform !== 'win32',
     stdio: kind ? ['ignore', out, out, 'pipe'] : ['ignore', out, out]
   });
+  const spawned_at = Date.now();
   if (pipe) {
     closeSync(pipe.writer);
   }
@@ -298,17 +332,38 @@ if (typeof encoded !== 'string') {
   let fixed_timed_out = false;
   /** @type {ReturnType<typeof setTimeout>|undefined} */
   let timer;
+
+  /**
+   * Record which process group runs the script. The group number is always the
+   * child's own PID, so a script that ended before it could be inspected still
+   * leaves a group a later check can look for.
+   *
+   * @param {{ pid: number, pgid: number, started_at: number }|null} observed
+   */
+  function recordScriptGroup(observed) {
+    if (typeof child.pid === 'number' && input.launch_marker_path) {
+      writeMarker(input.launch_marker_path, {
+        ...launch,
+        script_identity: observed ?? {
+          pid: child.pid,
+          pgid: child.pid,
+          started_at: spawned_at
+        }
+      });
+    }
+  }
+
   /**
    * @param {number|null} exit_code
    * @param {NodeJS.Signals|null} signal
    * @param {boolean} [timed_out]
-   * @param {boolean} [cleanup_unconfirmed]
+   * @param {boolean} [abandoned] - The group outlived a forced stop.
    */
   function settle(
     exit_code,
     signal,
     timed_out = fixed_timed_out,
-    cleanup_unconfirmed = false
+    abandoned = false
   ) {
     if (settled) {
       return;
@@ -316,6 +371,16 @@ if (typeof encoded !== 'string') {
     settled = true;
     clearTimeout(timer);
     output?.beforeEnd();
+    const ended_early =
+      timed_out || signal || exit_code === null || exit_code === 124;
+    // The leader's exit does not end what it started. Such a deploy may still
+    // be changing the service, so its end stays open until the group is gone.
+    const cleanup_unconfirmed =
+      abandoned ||
+      (input.confirm_group_exit === true &&
+        !!ended_early &&
+        typeof child.pid === 'number' &&
+        processGroupAlive(child.pid) !== false);
     const result = {
       exit_code: timed_out ? 124 : exit_code,
       raw_exit_code: exit_code,
@@ -327,14 +392,35 @@ if (typeof encoded !== 'string') {
     };
     const finished_at = Date.now();
     writeBoundary(fd, { event: 'end', attempt_id, at: finished_at, ...result });
+    const verdict =
+      input.verdict_path &&
+      exit_code &&
+      !signal &&
+      !timed_out &&
+      !cancelled &&
+      !cleanup_unconfirmed
+        ? readFinalFailure(input.verdict_path, launch.target_sha)
+        : null;
     writeMarker(input.marker_path, {
       ...result,
+      final_failure: verdict !== null,
+      ...(verdict?.run_failures ? { run_failures: verdict.run_failures } : {}),
       target_sha: launch.target_sha,
       started_at,
       finished_at
     });
+    if (input.verdict_path) {
+      try {
+        rmSync(path.dirname(input.verdict_path), {
+          recursive: true,
+          force: true
+        });
+      } catch {
+        // The next run of this operation clears it before it starts.
+      }
+    }
     if (output) {
-      output.afterEnd(cleanup_unconfirmed);
+      output.afterEnd(abandoned);
     } else {
       closeSync(fd);
     }
@@ -352,14 +438,11 @@ if (typeof encoded !== 'string') {
     });
     exited = watchdog.exited;
     requestCancel = watchdog.cancel;
-    if (input.launch_marker_path) {
-      writeMarker(input.launch_marker_path, {
-        ...launch,
-        script_identity: watchdog.script_identity
-      });
-    }
+    recordScriptGroup(watchdog.script_identity);
   } else {
-    timer = setTimeout(() => {
+    const captured = createProcessController().capture(child.pid ?? 0);
+    recordScriptGroup(captured.ok ? captured.identity : null);
+    const stop = () => {
       fixed_timed_out = true;
       try {
         if (typeof child.pid === 'number') {
@@ -368,7 +451,27 @@ if (typeof encoded !== 'string') {
       } catch {
         child.kill('SIGKILL');
       }
-    }, input.timeout_ms);
+    };
+    if (input.output_is_progress) {
+      const outputBytes = output?.receivedBytes ?? (() => fstatSync(fd).size);
+      let seen = outputBytes();
+      let silent_since = performance.now();
+      timer = setInterval(
+        () => {
+          const current = outputBytes();
+          if (current !== seen) {
+            seen = current;
+            silent_since = performance.now();
+          } else if (performance.now() - silent_since >= input.timeout_ms) {
+            clearInterval(timer);
+            stop();
+          }
+        },
+        Math.min(1000, Math.max(20, input.timeout_ms / 10))
+      );
+    } else {
+      timer = setTimeout(stop, input.timeout_ms);
+    }
     timer.unref();
     /** @type {{code: number|null, signal: NodeJS.Signals|null}|null} */
     let script_exit = null;

@@ -6,6 +6,142 @@ fail() {
     exit 1
 }
 
+resolve_health_url() {
+    health_url="${BDUI_DEPLOY_HEALTH_URL:-}"
+    if [ -z "$health_url" ]; then
+        health_host="${BDUI_HOST:-}"
+        if [ -z "$health_host" ] && command -v ts-ip >/dev/null 2>&1; then
+            health_host="$(ts-ip 3>&- 2>/dev/null || true)"
+        fi
+        [ -n "$health_host" ] || health_host="127.0.0.1"
+        health_url="http://${health_host}:3000/healthz"
+    fi
+}
+
+# repo-ops-deploy-effect-v1: `--effect` is a read-only query about the running
+# service, not a deploy step, so it has no step class. It answers before the
+# target checks and the lock, and its caller runs this file alone from a
+# temporary folder. The commit line leaves first because the caller keeps it
+# even when the later checks fail or run out of time. Those lines name only
+# steps this query cannot prove finished.
+if [ "${1:-}" = --effect ]; then
+    exec </dev/null
+    resolve_health_url
+    if ! command -v node >/dev/null 2>&1; then
+        printf '{"effect":1,"commit":null,"source":"runtime_health"}\n'
+        exit 0
+    fi
+    node --input-type=module - "$health_url" "${REPO_OPS_REPO_ROOT:-}" "${HOME:-}" <<'JS'
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const [, , health, repo, home] = process.argv;
+function print(row) {
+  fs.writeSync(1, JSON.stringify(row) + '\n');
+}
+function git(cwd, ...args) {
+  return execFileSync('git', ['--no-optional-locks', '-C', cwd, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 10000
+  }).trim();
+}
+async function getJson(url) {
+  const response = await fetch(url, {
+    headers: { accept: 'application/json' },
+    signal: AbortSignal.timeout(10000)
+  });
+  return response.ok ? await response.json() : null;
+}
+function readRecord(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8')) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+let commit = null;
+let runtime = null;
+let state_dir = '';
+let checkout = '';
+try {
+  const common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir');
+  state_dir = path.join(path.dirname(common), '.worktrees');
+  checkout = fs.realpathSync(path.join(state_dir, '.repo-ops-deploy'));
+  runtime = (await getJson(health))?.runtime;
+  // Another checkout can report the same commit without being this deployment.
+  if (
+    /^[0-9a-f]{40}$/.test(runtime?.source_sha) &&
+    fs.realpathSync(runtime.source_repo) === checkout
+  ) {
+    commit = runtime.source_sha;
+  }
+} catch {
+  // Without a readable answer the running commit stays unknown.
+}
+print({ effect: 1, commit, source: 'runtime_health' });
+if (!commit) {
+  process.exit(0);
+}
+
+// Only a full deployment records `ok`, for the exact instance it certified.
+const restart = readRecord(path.join(state_dir, '.repo-ops-deploy.restart.json'));
+if (
+  restart.result === 'ok' &&
+  restart.target_sha === commit &&
+  restart.instance_id === runtime.instance_id
+) {
+  process.exit(0);
+}
+async function opening(kind, root_dir) {
+  const step = `${kind}_opening`;
+  try {
+    const probe = new URL(`/api/worker/${kind}-opening`, health);
+    if (root_dir) {
+      probe.searchParams.set('root_dir', root_dir);
+    }
+    probe.searchParams.set('session', 'repo-ops-deploy-probe');
+    const body = await getJson(probe);
+    return body?.version === `${kind}-v1` && body.revision === commit
+      ? null
+      : { step, state: 'missing', detail: 'another version or revision answered' };
+  } catch {
+    return { step, state: 'unconfirmed', detail: 'no answer' };
+  }
+}
+function worktreeReadback() {
+  const step = 'worktree_readback';
+  try {
+    const exact =
+      git(checkout, 'rev-parse', 'HEAD') === commit &&
+      git(checkout, 'status', '--porcelain', '--untracked-files=all') === '';
+    return exact ? null : { step, state: 'missing', detail: 'the deploy checkout differs' };
+  } catch {
+    return { step, state: 'unconfirmed', detail: 'git did not answer' };
+  }
+}
+const agents = path.join(home, 'Library', 'LaunchAgents');
+const reviewed = readRecord(path.join(state_dir, '.repo-ops-deploy.review-readback.json'));
+const openings = await Promise.all([opening('authoring', checkout), opening('resolve')]);
+const rows = [
+  { step: 'health_readback', state: 'unconfirmed', detail: 'the diagnostics verdict is not repeated' },
+  fs.existsSync(path.join(agents, 'com.beads-ui.server.plist')) && reviewed.target_sha !== commit
+    ? { step: 'review_readback', state: 'unconfirmed', detail: 'no readback record for this commit' }
+    : null,
+  ...openings,
+  { step: 'authoring_compat', state: 'unconfirmed', detail: 'the compatibility check is not repeated' },
+  worktreeReadback(),
+  fs.existsSync(path.join(agents, 'com.beads-ui.health-watch.plist'))
+    ? { step: 'health_watch', state: 'unconfirmed', detail: 'the installed definition is not compared' }
+    : { step: 'health_watch', state: 'missing', detail: 'not installed' }
+];
+rows.filter(Boolean).forEach(print);
+process.exit(0);
+JS
+    exit 0
+fi
+
 # The coordinator must reconcile an expired deployment before any retry.
 probe_failed() {
     if [ -n "$progress_idle" ] && [ "$1" -eq 124 ]; then
@@ -419,15 +555,7 @@ progress
 # Health identity is the whole success condition: the live process must report
 # THIS target SHA and must be running out of THIS worktree. Anything else means
 # the restart brought back a different source, which is not a deploy.
-health_url="${BDUI_DEPLOY_HEALTH_URL:-}"
-if [ -z "$health_url" ]; then
-    health_host="${BDUI_HOST:-}"
-    if [ -z "$health_host" ] && command -v ts-ip >/dev/null 2>&1; then
-        health_host="$(ts-ip 3>&- 2>/dev/null || true)"
-    fi
-    [ -n "$health_host" ] || health_host="127.0.0.1"
-    health_url="http://${health_host}:3000/healthz"
-fi
+resolve_health_url
 
 HEALTH_ATTEMPTS="${REPO_OPS_HEALTH_ATTEMPTS:-60}"
 HEALTH_POLL_SECONDS="${REPO_OPS_HEALTH_POLL_SECONDS:-1}"

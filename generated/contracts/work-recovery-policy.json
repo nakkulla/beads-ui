@@ -412,6 +412,8 @@
         "disposition": "repair",
         "next": "correct_in_session_including_fix_now",
         "external_cause": "target_rig_repair_bead_then_blocks_wait",
+        "procedure_defect": "actual_result_confirmed_then_discovered_from_followup_else_external_cause",
+        "worker_created_prerequisite_chain": "one_step",
         "unresolved": "two_no_progress_repeats"
       },
       "two_no_progress_repeats": {
@@ -551,11 +553,16 @@
     "consumer_input": "pinned_projection_with_provenance",
     "interrupted_rollout": {
       "readopt_first": [
-        "deploy_operation",
+        "runtime_identity",
         "success_marker",
-        "runtime_identity"
+        "deploy_operation"
       ],
-      "identity_match": "same_target_sha_across_available_evidence",
+      "effect_evidence": {
+        "service": "runtime_identity",
+        "no_service": "success_marker"
+      },
+      "service_without_answer": "unknown_operation_outcome",
+      "identity_match": "effect_evidence_is_target_sha",
       "outcomes": {
         "verified_install": "readopt_without_reinstall",
         "missing_success_marker": "verify_and_record_remaining_marker_only",

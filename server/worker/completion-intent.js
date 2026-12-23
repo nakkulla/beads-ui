@@ -54,6 +54,8 @@ import {
 import {
   classifyOperationRecovery,
   confirmedFailureKey,
+  failureReproduced,
+  retriedAlone,
   retriedScriptFailureIn
 } from './operation-recovery.js';
 import {
@@ -1778,6 +1780,12 @@ function retryOutcomeText(operation) {
   }
   if (retry.outcome === 'not_applicable') {
     return '재시도 대상 아님 — 스크립트 실행 전 실패';
+  }
+  if (retriedAlone(operation)) {
+    return (
+      '실패한 파일만 단독으로 1회 다시 실행 — ' +
+      (failureReproduced(operation) ? '같은 실패' : '단독에서도 실패')
+    );
   }
   return retry.outcome === 'consumed' ? '자동 재시도 1회' : '없음';
 }

@@ -424,6 +424,41 @@ describe('RepoOperation store', () => {
     );
   });
 
+  it('never fills an unknown first failure with the failure that ended the repeat', () => {
+    const workspace = mkdtempSync(
+      path.join(os.tmpdir(), 'repo-operation-store-')
+    );
+    const load = () =>
+      createQueueStore({ filePathFor: (dir) => path.join(dir, 'queue.json') });
+    const store = load();
+    prerecord(store, workspace, 'deploy-a');
+
+    store.settleRepoOperation(workspace, {
+      operation_id: 'deploy-a',
+      attempt_id:
+        store.snapshot(workspace).repo_operations['deploy-a'].attempt_id,
+      exit_code: 1,
+      signal: null,
+      failure: {
+        code: 'script_failed',
+        fingerprint: sha('e') + sha('e').slice(0, 24),
+        detail: '',
+        interrupted: false
+      },
+      retry_outcome: 'consumed'
+    });
+
+    for (const saved of [store, load()]) {
+      expect(
+        saved.snapshot(workspace).repo_operations['deploy-a'].retry
+      ).toMatchObject({
+        outcome: 'consumed',
+        first_failure: null,
+        first_fingerprint: null
+      });
+    }
+  });
+
   it('records flake absorption when the consumed retry succeeds', () => {
     const workspace = mkdtempSync(
       path.join(os.tmpdir(), 'repo-operation-store-')

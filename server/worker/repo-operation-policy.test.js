@@ -15,15 +15,16 @@ import {
  * copy without re-pinning here (or re-pinning without the approved artifact)
  * fails the contract, which is the whole point of the pin.
  */
-const APPROVED_SOURCE_COMMIT = '0b75f47718a394bc507a2b9c09833cb69af061cc';
-const APPROVED_BLOB = 'cd2270679da50d9de19c7a63f37dd01678fde2bd';
-const APPROVED_BYTES = 3702;
+const APPROVED_SOURCE_COMMIT = '9c7b472baed92cfa87fb44e6d0fba18ec15ba7d8';
+const APPROVED_BLOB = '4f44f0bf268d0d93401ab51afbe0c111bd617323';
+const APPROVED_BYTES = 4138;
 const APPROVED_DIGEST =
-  '8c877770cb7c65cf90fc40d87986fb9f311e2a5c76ae63cba3b2ae37ff657491';
+  '7dbd2920f4feccb2c5637f3528d793db1de32d84fa9a11d996214bf8148d8b5d';
 
 /**
  * The pinned artifact as the schema-4 pin read before dotfiles-rnyd9: no
- * exit-75 code, no recheck item and its own `consumer_schema_required`.
+ * exit-75 code, no recheck item, no exception and its own
+ * `consumer_schema_required`.
  *
  * @returns {Record<string, any>}
  */
@@ -34,6 +35,7 @@ function schema4Policy() {
   delete policy.after_ladder_recovery.deploy_exit_75;
   delete policy.condition_wait_deploy_recheck;
   delete policy.never_automatic_exceptions;
+  delete policy.unrelated_baseline_failure_warning;
   policy.schema_version = 4;
   policy.after_ladder_recovery.consumer_schema_required = 4;
   policy.worker_automatic = policy.worker_automatic.filter(

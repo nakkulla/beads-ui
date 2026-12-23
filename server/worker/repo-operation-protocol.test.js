@@ -278,7 +278,7 @@ describe('RepoOperation protocol projection', () => {
     const policy = /** @type {any} */ (decorated.repo_operation_policy);
 
     expect(policy.source_commit).toBe(
-      '0b75f47718a394bc507a2b9c09833cb69af061cc'
+      '9c7b472baed92cfa87fb44e6d0fba18ec15ba7d8'
     );
   });
 

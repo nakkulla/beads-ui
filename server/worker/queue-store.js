@@ -1166,6 +1166,7 @@
  * @property {string} [pressure_reason]
  * @property {string} [covered_by] - The actual successful execution for an outstanding automatic delivery.
  * @property {NonNullable<ReturnType<typeof normalizeDeployRestart>>} [restart_evidence] - Later live service proof, separate from the original runner exit.
+ * @property {NonNullable<ReturnType<typeof normalizeDeployEffect>>} [effect_evidence] - The deploy effect query that completed this deployment after its own run did not report success.
  * @property {FixWait} [fix_wait]
  * @property {number} [early_diagnosis_at]
  * @property {Record<string, number>} [coverage_resumed] - Per subject Bead,
@@ -1215,10 +1216,11 @@
  * @property {string|null} log_digest
  * @property {number|null} exit_code
  * @property {string|null} signal
- * @property {{ code: string, fingerprint: string, detail: string, interrupted: boolean, summary?: string, evidence_confirmed?: boolean, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?:string }|null} failure
+ * @property {{ code: string, fingerprint: string, detail: string, interrupted: boolean, summary?: string, evidence_confirmed?: boolean, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?:string, failed_files?: { file: string, error: string }[] }|null} failure
  * `summary` is the one line the failing script printed (2026-08-28
  * worker-record-timeline spec §6 row 2), extracted once by the coordinator;
- * absent when the run left no readable output.
+ * absent when the run left no readable output. `failed_files` names the files
+ * that also failed when a judged check ran each of them alone.
  * @property {{ first_failure: RepoOperation['failure'], first_fingerprint: string|null, first_failed_at: number|null, consumed_key: [string, string, string]|null, absorbed: { first_failure: NonNullable<RepoOperation['failure']>, first_fingerprint: string, at: number }|null, outcome: 'pending'|'consumed'|'not_applicable'|'absorbed', blocked_reason: string|null }|null} retry
  * @property {string|null} superseded_by
  * @property {string} [retry_of] - The failed record this one re-runs on a
@@ -1700,7 +1702,8 @@ import {
 } from './exec-enums.js';
 import {
   ATTEMPT_FAILURE_RESUME_MAX,
-  failedEventWords
+  failedEventWords,
+  failedFiles
 } from './failure-class.js';
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
 import { hubWindowPending } from './hub-attempt.js';
@@ -6822,6 +6825,7 @@ function normalizeRepoOperationFailure(value) {
   if (!isRecord(value) || typeof value.code !== 'string') {
     return null;
   }
+  const failed_files = failedFiles(value.failed_files);
   return {
     code: value.code,
     fingerprint: typeof value.fingerprint === 'string' ? value.fingerprint : '',
@@ -6840,14 +6844,17 @@ function normalizeRepoOperationFailure(value) {
       : {}),
     ...(Number.isFinite(value.elapsed_ms) && Number(value.elapsed_ms) >= 0
       ? { elapsed_ms: Number(value.elapsed_ms) }
-      : {})
+      : {}),
+    ...(failed_files ? { failed_files } : {})
   };
 }
 
 /**
  * Normalize optional retry evidence without changing RepoOperation schema 1.
  * A malformed object is retained only as a consumed marker so it can never
- * recreate retry eligibility after restart.
+ * recreate retry eligibility after restart. A retry spent without a second run
+ * keeps an unknown first failure unknown: the final failure in its place would
+ * read as a reproduction.
  *
  * @param {unknown} value
  * @param {unknown} state
@@ -6870,7 +6877,10 @@ function normalizeRepoOperationRetry(value, state, failure) {
     };
   }
   const first_failure =
-    normalizeRepoOperationFailure(value.first_failure) || failure;
+    normalizeRepoOperationFailure(value.first_failure) ||
+    (value.outcome === 'consumed' && (value.consumed_key ?? null) === null
+      ? null
+      : failure);
   const consumed_key =
     Array.isArray(value.consumed_key) &&
     value.consumed_key.length === 3 &&
@@ -7241,6 +7251,43 @@ export function normalizeDeployRestart(value) {
   };
 }
 
+/** @param {unknown} value */
+function normalizeDeployEffect(value) {
+  if (
+    !isRecord(value) ||
+    value.effect_confirmed !== true ||
+    !isSha(value.effect_commit)
+  ) {
+    return null;
+  }
+  /** @type {import('./deploy-effect.js').DeployEffectWarning[]} */
+  const warnings = [];
+  for (const row of Array.isArray(value.warnings) ? value.warnings : []) {
+    if (
+      isRecord(row) &&
+      typeof row.step === 'string' &&
+      (row.state === 'missing' || row.state === 'unconfirmed')
+    ) {
+      warnings.push({
+        step: row.step,
+        state: row.state,
+        ...(typeof row.detail === 'string' ? { detail: row.detail } : {})
+      });
+    }
+  }
+  return {
+    effect_confirmed: true,
+    effect_commit: value.effect_commit,
+    source: typeof value.source === 'string' ? value.source : '',
+    // How the deployment's own run ended, null when it left no result.
+    exit_code: Number.isInteger(value.exit_code)
+      ? Number(value.exit_code)
+      : null,
+    signal: typeof value.signal === 'string' ? value.signal : null,
+    warnings
+  };
+}
+
 /** @param {Record<string,unknown>} value */
 function deployPressureFields(value) {
   const elapsed = value.pressure_wait_ms;
@@ -7314,6 +7361,10 @@ function normalizeRepoOperation(value) {
   const restart =
     value.kind === 'deploy' && value.state === 'succeeded'
       ? normalizeDeployRestart(value.restart_evidence)
+      : null;
+  const effect =
+    value.kind === 'deploy' && value.state === 'succeeded'
+      ? normalizeDeployEffect(value.effect_evidence)
       : null;
   const failure = normalizeRepoOperationFailure(value.failure);
   const retry = normalizeRepoOperationRetry(value.retry, value.state, failure);
@@ -7426,6 +7477,7 @@ function normalizeRepoOperation(value) {
       ? { covered_by: value.covered_by }
       : {}),
     ...(restart ? { restart_evidence: restart } : {}),
+    ...(effect ? { effect_evidence: effect } : {}),
     ...(Object.keys(pr_verifications).length > 0 ? { pr_verifications } : {}),
     ...(typeof value.followup_authority_id === 'string'
       ? { followup_authority_id: value.followup_authority_id }
@@ -15082,10 +15134,11 @@ export function createQueueStore(options = {}) {
 
     /**
      * Idempotently settle one terminal attempt. Duplicate markers never alter
-     * a previously terminal record.
+     * a previously terminal record. `first_failure` is how the failure that a
+     * `consumed` retry repeated first looked, when that is known.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, attempt_id: string, exit_code: number|null, signal: string|null, failure?: RepoOperation['failure'], log_digest?: string|null, retry_outcome?: 'not_applicable'|'consumed', retry_blocked_reason?: string|null, target_sha?: string, deploy_worktree?: string, finished_at?: number, conversation_target?: boolean, restart_evidence?: RepoOperation['restart_evidence'] }} input
+     * @param {{ operation_id: string, attempt_id: string, exit_code: number|null, signal: string|null, failure?: RepoOperation['failure'], first_failure?: RepoOperation['failure'], log_digest?: string|null, retry_outcome?: 'not_applicable'|'consumed', retry_blocked_reason?: string|null, target_sha?: string, deploy_worktree?: string, finished_at?: number, conversation_target?: boolean, restart_evidence?: RepoOperation['restart_evidence'], effect_evidence?: RepoOperation['effect_evidence'] }} input
      * @returns {QueueOpResult}
      */
     settleRepoOperation(workspace, input) {
@@ -15132,6 +15185,9 @@ export function createQueueStore(options = {}) {
           if (input.restart_evidence) {
             operation.restart_evidence = { ...input.restart_evidence };
           }
+          if (input.effect_evidence) {
+            operation.effect_evidence = { ...input.effect_evidence };
+          }
           if (
             operation.retry?.consumed_key &&
             operation.retry.first_failure &&
@@ -15162,11 +15218,13 @@ export function createQueueStore(options = {}) {
             };
           }
           if (input.retry_outcome) {
+            const first_failure =
+              input.retry_outcome === 'consumed'
+                ? input.first_failure
+                : operation.failure;
             operation.retry = {
-              first_failure: operation.failure
-                ? { ...operation.failure }
-                : null,
-              first_fingerprint: operation.failure?.fingerprint || null,
+              first_failure: first_failure ? { ...first_failure } : null,
+              first_fingerprint: first_failure?.fingerprint || null,
               first_failed_at: null,
               consumed_key: null,
               absorbed: null,

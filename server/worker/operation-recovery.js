@@ -55,12 +55,7 @@ export function classifyOperationRecovery({
   } else if (
     ['verify', 'deploy', 'job'].includes(operation.kind) &&
     failure.code === 'script_failed' &&
-    retry?.outcome === 'consumed' &&
-    typeof failure.fingerprint === 'string' &&
-    failure.fingerprint.length > 0 &&
-    retry.first_failure?.fingerprint === failure.fingerprint &&
-    retry.first_failure.evidence_confirmed === true &&
-    failure.evidence_confirmed === true &&
+    failureReproduced(operation) &&
     scriptIdentity(operation) !== null &&
     typeof operation.target_sha === 'string' &&
     /^[0-9a-f]{40}$/.test(operation.target_sha) &&
@@ -68,7 +63,10 @@ export function classifyOperationRecovery({
   ) {
     const summary = typeof failure.summary === 'string' ? failure.summary : '';
     const detail = typeof failure.detail === 'string' ? failure.detail : '';
-    const env_or_auth = [summary, detail].some(
+    const errors = (failure.failed_files ?? []).map(
+      (/** @type {{ error: string }} */ { error }) => error
+    );
+    const env_or_auth = [summary, detail, ...errors].some(
       (text) =>
         ENV_ERROR_PATTERNS.some(({ re }) => re.test(text)) ||
         /not authenticated|login|permission denied|EACCES|401|403|credential|token expired/i.test(
@@ -84,6 +82,7 @@ export function classifyOperationRecovery({
   } else if (
     failure.code === 'script_failed' &&
     (retry?.outcome === 'not_applicable' ||
+      (retriedAlone(operation) && !failureReproduced(operation)) ||
       (retry?.first_failure &&
         (retry.first_failure.fingerprint !== failure.fingerprint ||
           retry.first_failure.evidence_confirmed !== true ||
@@ -151,6 +150,40 @@ export function retriedScriptFailureIn(operation, repo_id) {
 }
 
 /**
+ * A consumed retry without a key was spent on the failed files alone, inside
+ * the first run. A whole second run always names its key.
+ *
+ * @param {any} op
+ */
+export function retriedAlone(op) {
+  return op?.retry?.outcome === 'consumed' && op.retry.consumed_key === null;
+}
+
+/**
+ * Whether the one retry failed the way the first run did. Forbidding another
+ * whole run is no such proof: a retry without a key proves it only with the
+ * errors its files left in both runs.
+ *
+ * @param {any} op
+ */
+export function failureReproduced(op) {
+  const { failure, retry } = op ?? {};
+  const first = retry?.first_failure;
+  return (
+    retry?.outcome === 'consumed' &&
+    typeof failure?.fingerprint === 'string' &&
+    failure.fingerprint.length > 0 &&
+    first?.fingerprint === failure.fingerprint &&
+    first.evidence_confirmed === true &&
+    failure.evidence_confirmed === true &&
+    (!!retry.consumed_key ||
+      (!retry.blocked_reason &&
+        !!first.failed_files?.length &&
+        !!failure.failed_files?.length))
+  );
+}
+
+/**
  * Omit the candidate SHA only for grouping failures, never for verifying the
  * original handoff key or identifying a run.
  *
@@ -168,13 +201,10 @@ export function confirmedFailureKey(op, repo) {
     op.dismissed ||
     op.recovery?.outcome_uncertain ||
     op.failure.interrupted ||
-    op.failure.evidence_confirmed !== true ||
     !/^[a-f0-9]{64}$/.test(op.failure.fingerprint) ||
-    !op.retry.consumed_key ||
-    op.retry.first_failure?.code !== 'script_failed' ||
-    op.retry.first_failure.evidence_confirmed !== true ||
+    !failureReproduced(op) ||
+    op.retry.first_failure.code !== 'script_failed' ||
     op.retry.first_failure.interrupted ||
-    op.retry.first_failure.fingerprint !== op.failure.fingerprint ||
     op.retry.first_fingerprint !== op.failure.fingerprint ||
     !Number.isFinite(op.started_at) ||
     !Number.isFinite(op.finished_at) ||
@@ -220,7 +250,8 @@ function repairGroup(op, repo, key) {
   const retry = scriptRetryConsumptionKey(op);
   if (
     !retry ||
-    !retry.every((part, i) => part === op.retry?.consumed_key?.[i])
+    (!retriedAlone(op) &&
+      !retry.every((part, i) => part === op.retry?.consumed_key?.[i]))
   ) {
     return null;
   }

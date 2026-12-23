@@ -1,8 +1,8 @@
 {
   "source_repo": "dotfiles",
   "source_path": "generated/contracts/repo-operation-policy.json",
-  "source_commit": "0b75f47718a394bc507a2b9c09833cb69af061cc",
-  "source_blob_sha": "cd2270679da50d9de19c7a63f37dd01678fde2bd",
-  "sha256": "8c877770cb7c65cf90fc40d87986fb9f311e2a5c76ae63cba3b2ae37ff657491",
-  "bytes": 3702
+  "source_commit": "9c7b472baed92cfa87fb44e6d0fba18ec15ba7d8",
+  "source_blob_sha": "4f44f0bf268d0d93401ab51afbe0c111bd617323",
+  "sha256": "7dbd2920f4feccb2c5637f3528d793db1de32d84fa9a11d996214bf8148d8b5d",
+  "bytes": 4138
 }

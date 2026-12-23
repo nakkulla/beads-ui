@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { acquireDeployLock } from './deploy-lock.js';
 import { createLockManager } from './locks.js';
+import { createProcessController } from './process-controller.js';
 import { createQueueStore } from './queue-store.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
 import {
@@ -88,8 +89,9 @@ async function eventually(check, timeout_ms = PROCESS_WAIT_MS) {
  * @param {string|null} code
  * @param {string} [id]
  * @param {'verify'|'deploy'} [kind]
+ * @param {Partial<Parameters<ReturnType<typeof createRepoOperationRunner>['start']>[0]>} [overrides]
  */
-async function launchScript(code, id = 'live', kind) {
+async function launchScript(code, id = 'live', kind, overrides = {}) {
   const script = path.join(root, 'live.cjs');
   if (code !== null) {
     fs.writeFileSync(script, `#!${process.execPath}\n${code}\n`, {
@@ -117,7 +119,8 @@ async function launchScript(code, id = 'live', kind) {
     target_sha: 'a'.repeat(40),
     target_base: 'main',
     timeout_ms: kind ? 900 : SCRIPT_BUDGET_MS,
-    ...(kind ? { kind, timeout_mode: /** @type {const} */ ('progress') } : {})
+    ...(kind ? { kind, timeout_mode: /** @type {const} */ ('progress') } : {}),
+    ...overrides
   });
   if (!started.ok || typeof started.log_path !== 'string') {
     throw new Error('runner did not start');
@@ -578,6 +581,270 @@ console.log('before exit');`,
     await eventually(() =>
       expect(runner.readMarker(root, 'slow', 'one')?.exit_code).toBe(124)
     );
+  });
+
+  test('records the process group of a script under a fixed limit', async () => {
+    const run = await launchScript(
+      'console.log(process.pid);',
+      'group',
+      undefined,
+      { kind: 'deploy', timeout_mode: 'total' }
+    );
+
+    await eventually(() => expect(run.marker()?.exit_code).toBe(0));
+
+    const pid = Number(stripBoundaryLines(fs.readFileSync(run.log)).toString());
+    expect(run.launch()?.script_identity).toMatchObject({ pid, pgid: pid });
+  });
+
+  /**
+   * End a script while a child it started keeps running in the same group.
+   *
+   * @param {string} ending - The statement that ends the script.
+   * @param {{ kind: 'verify'|'deploy', timeout_mode: 'progress'|'total' }} options
+   */
+  async function leaveChildBehind(ending, options) {
+    const run = await launchScript(
+      `const child = require('node:child_process').spawn(process.execPath, ['-e',
+  'setTimeout(() => {}, 20000)'
+], { stdio: 'ignore' });
+console.log(process.pid);
+child.once('spawn', () => { ${ending} });`,
+      'leftover',
+      undefined,
+      { ...options, timeout_ms: SCRIPT_BUDGET_MS }
+    );
+    await eventually(() => expect(run.marker()).not.toBeNull());
+    const pgid = Number(
+      stripBoundaryLines(fs.readFileSync(run.log)).toString()
+    );
+    return { ...run, stop: () => process.kill(-pgid, 'SIGKILL') };
+  }
+
+  const SELF_SIGNAL = "process.kill(process.pid, 'SIGKILL');";
+
+  test.each(
+    /** @type {const} */ ([
+      ['progress', 'a signal', SELF_SIGNAL],
+      ['progress', 'exit 124', 'process.exit(124);'],
+      ['total', 'a signal', SELF_SIGNAL],
+      ['total', 'exit 124', 'process.exit(124);']
+    ])
+  )(
+    'reports what a %s deploy ended by %s left running',
+    async (timeout_mode, _name, ending) => {
+      const run = await leaveChildBehind(ending, {
+        kind: 'deploy',
+        timeout_mode
+      });
+      const marker = run.marker();
+      run.stop();
+
+      expect(marker?.cleanup_unconfirmed).toBe(true);
+    }
+  );
+
+  test('confirms the end of a deploy that a signal ended with nothing left', async () => {
+    const run = await launchScript(SELF_SIGNAL, 'alone', undefined, {
+      kind: 'deploy',
+      timeout_mode: 'total'
+    });
+
+    await eventually(() => expect(run.marker()?.signal).toBe('SIGKILL'));
+
+    expect(run.marker()?.cleanup_unconfirmed).toBe(false);
+  });
+
+  test('lets a later probe see when the rest of a deploy script ends', async () => {
+    const controller = createProcessController();
+    const run = await leaveChildBehind(SELF_SIGNAL, {
+      kind: 'deploy',
+      timeout_mode: 'total'
+    });
+    const identity =
+      /** @type {{ pid: number, pgid: number, started_at: number }} */ (
+        run.launch()?.script_identity
+      );
+    const before = controller.probe(identity).state;
+    run.stop();
+
+    await eventually(() =>
+      expect([before, controller.probe(identity).state]).toEqual([
+        'unknown',
+        'gone'
+      ])
+    );
+  });
+
+  test('leaves what a verify script left running to its existing handling', async () => {
+    const run = await leaveChildBehind(SELF_SIGNAL, {
+      kind: 'verify',
+      timeout_mode: 'total'
+    });
+    const marker = run.marker();
+    run.stop();
+
+    expect(marker?.cleanup_unconfirmed).toBe(false);
+  });
+
+  test.each([
+    { kind: 'verify', output: 'steady', exit_code: 0 },
+    { kind: 'deploy', output: 'steady', exit_code: 0 },
+    { kind: 'verify', output: 'stopped', exit_code: 124 },
+    { kind: 'job', output: 'steady', exit_code: 124 }
+  ])(
+    'ends a $kind without a progress channel and with $output output by exit $exit_code',
+    async ({ kind, output, exit_code }) => {
+      const run = await launchScript(
+        `console.log('working');
+if (${output === 'steady'}) {
+  const timer = setInterval(() => console.log('working'), 100);
+  setTimeout(() => clearInterval(timer), 4000);
+} else {
+  setTimeout(() => {}, 60000);
+}`,
+        'silence',
+        undefined,
+        {
+          kind: /** @type {'verify'|'deploy'|'job'} */ (kind),
+          timeout_mode: 'total',
+          timeout_ms: 2000
+        }
+      );
+
+      await eventually(() => expect(run.marker()).not.toBeNull());
+
+      expect(run.marker()).toMatchObject({
+        exit_code,
+        timed_out: exit_code === 124
+      });
+    }
+  );
+
+  test('gives a check without a progress channel a silence limit and no end time', async () => {
+    const run = await launchScript(
+      'console.log(process.env.VERIFICATION_IDLE_MS, process.env.VERIFICATION_DEADLINE_MS);',
+      'limit',
+      undefined,
+      { kind: 'verify', timeout_mode: 'total' }
+    );
+
+    await eventually(() => expect(run.marker()?.exit_code).toBe(0));
+
+    expect(stripBoundaryLines(fs.readFileSync(run.log)).toString()).toBe(
+      `${SCRIPT_BUDGET_MS} undefined\n`
+    );
+  });
+
+  /**
+   * A check whose entry point leaves a verdict before it ends.
+   *
+   * @param {Record<string, unknown>} fields
+   * @param {number} code
+   */
+  function verdictScript(fields, code) {
+    const verdict = {
+      version: 1,
+      target_sha: 'a'.repeat(40),
+      failed: ['b.test.js'],
+      ...fields
+    };
+    return `const fs = require('node:fs');
+const path = require('node:path');
+const file = process.env.VERIFICATION_VERDICT_FILE;
+fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+fs.writeFileSync(file, ${JSON.stringify(JSON.stringify(verdict))}, { mode: 0o600 });
+process.exitCode = ${code};`;
+  }
+
+  test.each([
+    { name: 'for the same target', target: 'a', code: 1, final: true },
+    { name: 'for another target', target: 'b', code: 1, final: false },
+    { name: 'of a script that passed', target: 'a', code: 0, final: false }
+  ])(
+    'records a final failure only from the verdict $name',
+    async ({ target, code, final }) => {
+      const run = await launchScript(
+        verdictScript({ target_sha: target.repeat(40) }, code),
+        'verdict',
+        undefined,
+        { kind: 'verify', timeout_mode: 'total' }
+      );
+
+      await eventually(() => expect(run.marker()?.exit_code).toBe(code));
+
+      expect(run.marker()?.final_failure).toBe(final);
+    }
+  );
+
+  test.each([
+    { name: 'passes on', digest: 'd'.repeat(64), kept: true },
+    { name: 'drops an unreadable record of', digest: 'unknown', kept: false }
+  ])(
+    '$name how the failed files failed in both runs',
+    async ({ digest, kept }) => {
+      const run_failures = {
+        full: {
+          digest: 'c'.repeat(64),
+          files: [{ file: 'b.test.js', error: 'b fails: AssertionError: 1' }]
+        },
+        alone: {
+          digest,
+          files: [{ file: 'b.test.js', error: 'b fails: AssertionError: 2' }]
+        }
+      };
+
+      const run = await launchScript(
+        verdictScript({ run_failures }, 1),
+        'both-runs',
+        undefined,
+        { kind: 'verify', timeout_mode: 'total' }
+      );
+      await eventually(() => expect(run.marker()?.exit_code).toBe(1));
+
+      expect(run.marker()).toMatchObject({
+        final_failure: true,
+        run_failures: kept ? run_failures : null
+      });
+    }
+  );
+
+  test('does not reuse the verdict of an earlier run of the same operation', async () => {
+    const options = {
+      kind: /** @type {const} */ ('verify'),
+      timeout_mode: /** @type {const} */ ('total')
+    };
+    const first = await launchScript(
+      'console.log(process.env.VERIFICATION_VERDICT_FILE);',
+      'again',
+      undefined,
+      options
+    );
+    await eventually(() => expect(first.marker()?.exit_code).toBe(0));
+    const file = stripBoundaryLines(fs.readFileSync(first.log))
+      .toString()
+      .trim();
+    expect(path.isAbsolute(file)).toBe(true);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        target_sha: 'a'.repeat(40),
+        failed: ['b.test.js']
+      }),
+      { mode: 0o600 }
+    );
+
+    const second = await launchScript(
+      'process.exitCode = 1;',
+      'again',
+      undefined,
+      options
+    );
+    await eventually(() => expect(second.marker()?.exit_code).toBe(1));
+
+    expect(second.marker()?.final_failure).toBe(false);
   });
 
   test('keeps the operation process alive after its launching parent dies', async () => {

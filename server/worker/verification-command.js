@@ -18,6 +18,7 @@ import {
   workerVerificationOwner
 } from './verification-handoff.js';
 import {
+  APPROVAL_MISSING,
   createVerificationQueue,
   digest,
   privateBytes,
@@ -26,6 +27,14 @@ import {
   privateSequence,
   savePrivate
 } from './verification-queue.js';
+import {
+  discardProgress,
+  joinOptions,
+  judgeSuite,
+  reportFinalFailure,
+  reportModules,
+  wholeSuite
+} from './verification-rerun.js';
 import {
   currentOperationTurn,
   transitionPrCheck
@@ -125,6 +134,7 @@ function commandInputs(command, host) {
     }
   }
   visit(root);
+  const content = state.copy().digest('hex');
   const tool = command[0].includes(path.sep)
     ? path.resolve(command[0])
     : process.env.PATH?.split(path.delimiter)
@@ -145,7 +155,8 @@ function commandInputs(command, host) {
     tool,
     host,
     import.meta.filename,
-    path.join(import.meta.dirname, 'verification-reporter.js')
+    path.join(import.meta.dirname, 'verification-reporter.js'),
+    path.join(import.meta.dirname, 'verification-rerun.js')
   ]) {
     const real = fs.realpathSync(file);
     state.update(
@@ -170,6 +181,9 @@ function commandInputs(command, host) {
     'VERIFICATION_BEAD_ID',
     'VERIFICATION_DEADLINE_MS',
     'VERIFICATION_PARENT',
+    'VERIFICATION_WARNING_FILE',
+    'VERIFICATION_VERDICT_FILE',
+    'VERIFICATION_MODULES_FILE',
     '_',
     'SHLVL',
     'PWD'
@@ -187,7 +201,7 @@ function commandInputs(command, host) {
         .map((key) => [key, process.env[key]])
     ])
   );
-  return { key: state.digest('hex'), tree, shareable };
+  return { key: state.digest('hex'), tree, content, shareable };
 }
 
 /**
@@ -295,34 +309,29 @@ export async function executeLeased(file, command, workers) {
     request.stage === 'pre-handoff' &&
     request.kind === 'test' &&
     request.scope === 'full';
-  if (progress) {
-    if (!command.some((arg) => /^--reporter(?:=|$)/.test(arg))) {
-      command.push('--reporter=default');
-    }
-    command.push(
-      '--reporter=' + path.join(import.meta.dirname, 'verification-reporter.js')
-    );
+  const whole =
+    request.kind === 'test' && request.scope === 'full' && wholeSuite(command);
+  if (progress || whole) {
+    reportModules(command);
   }
   const fd = fs.openSync(output + '.capture', 'wx', 0o600);
-  let timed_out = false;
+  const captured = createHash('sha256');
   let complete = true;
-  const env = { ...process.env };
-  for (const key of [
-    'VERIFICATION_EXECUTION',
-    'VERIFICATION_QUEUE_FILE',
-    'VERIFICATION_PR_CONTEXT',
-    'VERIFICATION_PR_ADAPTER'
-  ]) {
-    delete env[key];
+  /**
+   * @param {NodeJS.WriteStream} stream
+   * @param {Buffer} bytes
+   */
+  function record(stream, bytes) {
+    stream.write(bytes);
+    try {
+      if (fs.writeSync(fd, bytes) !== bytes.length) {
+        complete = false;
+      }
+      captured.update(bytes);
+    } catch {
+      complete = false;
+    }
   }
-  const child = spawn(command[0], command.slice(1), {
-    env,
-    stdio: ['inherit', 'pipe', 'pipe', progress ? 'pipe' : 'ignore']
-  });
-  /** @type {NodeJS.Timeout|undefined} */
-  let escalation;
-  /** @type {NodeJS.Timeout|undefined} */
-  let cleanup;
   // Keep the launcher in the host's recorded group and alive to persist
   // the timeout. A late, reused PID cannot authorize a KILL.
   function stopMembers() {
@@ -342,84 +351,208 @@ export async function executeLeased(file, command, workers) {
       }
     }
   }
-  /** @type {()=>void} */
-  let abandon;
-  /** @type {Promise<number|null>} */
-  const closed = new Promise((resolve) => {
-    abandon = () => {
-      complete = false;
-      for (const stream of child.stdio) {
-        stream?.destroy();
-      }
-      child.unref();
-      resolve(null);
-    };
-    child.once('error', () => {
-      complete = false;
+  const unwatched = whole && !progress ? discardProgress() : 'ignore';
+  const base_env = { ...process.env };
+  for (const key of [
+    'VERIFICATION_EXECUTION',
+    'VERIFICATION_QUEUE_FILE',
+    'VERIFICATION_PR_CONTEXT',
+    'VERIFICATION_PR_ADAPTER',
+    'VERIFICATION_WARNING_FILE',
+    'VERIFICATION_VERDICT_FILE',
+    'VERIFICATION_MODULES_FILE'
+  ]) {
+    delete base_env[key];
+  }
+  /**
+   * Run one process of this check to its end. The full run and every isolated
+   * run after it have the same inactivity limit of their own.
+   *
+   * @param {string[]} argv
+   * @param {string} modules_file
+   */
+  async function phase(argv, modules_file) {
+    let timed_out = false;
+    let lost = false;
+    const child = spawn(argv[0], argv.slice(1), {
+      env: whole
+        ? { ...base_env, VERIFICATION_MODULES_FILE: modules_file }
+        : base_env,
+      stdio: ['inherit', 'pipe', 'pipe', progress ? 'pipe' : unwatched]
     });
-    child.once('close', resolve);
-  });
-  const watch = progress
-    ? watchModules(() => {
-        timed_out = true;
-        try {
-          process.once('SIGTERM', () => {});
-          process.kill(-process.pid, 'SIGTERM');
-        } catch {
-          child.kill('SIGTERM');
+    /** @type {NodeJS.Timeout|undefined} */
+    let escalation;
+    /** @type {NodeJS.Timeout|undefined} */
+    let cleanup;
+    /** @type {()=>void} */
+    let abandon;
+    /** @type {Promise<number|null>} */
+    const closed = new Promise((resolve) => {
+      abandon = () => {
+        lost = true;
+        for (const stream of child.stdio) {
+          stream?.destroy();
         }
-        escalation = setTimeout(() => {
-          stopMembers();
-          child.kill('SIGKILL');
-          cleanup = setTimeout(abandon, 2000);
-        }, 2000);
-      })
-    : null;
-  if (watch) {
-    const stream = /** @type {import('node:stream').Readable} */ (
-      child.stdio[3]
-    );
-    createInterface({ input: stream }).on('line', (line) => {
-      if (/^[0-9a-f]{64}$/.test(line)) {
-        watch.complete(line);
-      }
+        child.unref();
+        resolve(null);
+      };
+      child.once('error', () => {
+        lost = true;
+      });
+      child.once('close', resolve);
     });
-  }
-  const captured = createHash('sha256');
-  for (const [input, stream] of /** @type {const} */ ([
-    [child.stdout, process.stdout],
-    [child.stderr, process.stderr]
-  ])) {
-    input?.on('data', (bytes) => {
-      stream.write(bytes);
-      try {
-        if (fs.writeSync(fd, bytes) !== bytes.length) {
-          complete = false;
+    const watch = progress
+      ? watchModules(() => {
+          timed_out = true;
+          try {
+            process.once('SIGTERM', () => {});
+            process.kill(-process.pid, 'SIGTERM');
+          } catch {
+            child.kill('SIGTERM');
+          }
+          escalation = setTimeout(() => {
+            stopMembers();
+            child.kill('SIGKILL');
+            cleanup = setTimeout(abandon, 2000);
+          }, 2000);
+        })
+      : null;
+    if (watch) {
+      const stream = /** @type {import('node:stream').Readable} */ (
+        child.stdio[3]
+      );
+      createInterface({ input: stream }).on('line', (line) => {
+        if (/^[0-9a-f]{64}$/.test(line)) {
+          watch.complete(line);
         }
-        captured.update(bytes);
-      } catch {
-        complete = false;
-      }
-    });
+      });
+    }
+    child.stdout?.on('data', (bytes) => record(process.stdout, bytes));
+    child.stderr?.on('data', (bytes) => record(process.stderr, bytes));
+    const code = await closed;
+    clearTimeout(escalation);
+    clearTimeout(cleanup);
+    if (timed_out) {
+      stopMembers();
+    }
+    watch?.close();
+    return { code, timed_out, lost };
   }
-  const code = await closed;
-  clearTimeout(escalation);
-  clearTimeout(cleanup);
-  if (timed_out) {
-    stopMembers();
-  }
-  watch?.close();
+  const { code, timed_out, lost } = await phase(command, output + '.modules');
+  // Only a full run that ended by itself is judged further. Without a readable
+  // isolated result its own exit stays the result.
+  const rerun =
+    whole && complete && !lost && !timed_out
+      ? await judgeSuite(
+          command,
+          output,
+          code,
+          async (argv, modules_file) => {
+            const alone = await phase(argv, modules_file);
+            return complete && !alone.lost && !alone.timed_out
+              ? alone.code
+              : null;
+          },
+          (line) => record(process.stdout, Buffer.from(line + '\n'))
+        ).catch(() => null)
+      : null;
   fs.fsyncSync(fd);
   fs.closeSync(fd);
-  const exit = !complete ? 125 : timed_out ? 124 : (code ?? 125);
-  if (complete && (code !== null || timed_out)) {
+  if (!complete || lost) {
+    return 125;
+  }
+  const exit = timed_out ? 124 : rerun?.passed ? 0 : (code ?? 125);
+  if (code !== null || timed_out) {
     savePrivate(output + '.exit', {
       binding: digest(receipt),
       exit,
-      hash: captured.digest('hex')
+      hash: captured.digest('hex'),
+      ...(rerun ? { rerun: rerun.record } : {})
     });
   }
   return exit;
+}
+
+/**
+ * The host returned an execution of this round because it never held. Its
+ * output says nothing about the round and must not block the next one.
+ *
+ * @param {any} status
+ */
+function returned(status) {
+  return !!status.voided?.some(
+    (/** @type {any} */ run) => run.generation === status.generation
+  );
+}
+
+/**
+ * The shared execution can be prepared again under its own ticket. A repeated
+ * fault stays held until the host has new evidence.
+ *
+ * @param {any} status
+ */
+function withdrawn(status) {
+  return (
+    status.state === 'paused' &&
+    ['approval', 'owner_gone'].includes(status.reason) &&
+    status.child_live === false &&
+    !status.void_hold &&
+    returned(status)
+  );
+}
+
+/**
+ * The launcher refused this allocation before it opened the command's output,
+ * so its exit is not a result of the command.
+ *
+ * @param {any} receipt
+ * @param {any} status
+ */
+function neverStarted({ output }, status) {
+  return (
+    status.state === 'finished' &&
+    status.exit !== 0 &&
+    !fs.existsSync(output + '.capture') &&
+    !fs.existsSync(output + '.exit')
+  );
+}
+
+/**
+ * Withdraw a finished run that is unusable only because a tool outside the
+ * checkout changed under it. The host alone returns the attempt and holds a
+ * repeated fault. Without its answer the attempt stays spent as before.
+ *
+ * @param {VerificationQueue} host
+ * @param {any} receipt
+ * @param {any} status
+ * @param {ReturnType<typeof commandInputs>} current
+ */
+async function reportVoid(host, receipt, status, current) {
+  const { request, inputs, content } = receipt;
+  if (
+    !content ||
+    current.content !== content ||
+    current.tree === inputs ||
+    status.state !== 'finished' ||
+    status.child_live !== false ||
+    status.confirmed_ms ||
+    (status.exit !== 0 && !neverStarted(receipt, status))
+  ) {
+    return;
+  }
+  try {
+    if (await host.supports('void')) {
+      await host.call('void', {
+        ...request,
+        cause: 'tool_version',
+        evidence_sha256: digest([inputs, current.tree]),
+        generation: status.generation,
+        started_ms: status.started_ms
+      });
+    }
+  } catch {
+    // The run stays unusable whether or not its attempt was returned.
+  }
 }
 
 /**
@@ -429,9 +562,11 @@ export async function executeLeased(file, command, workers) {
  */
 async function reconcileExit(host, request, status) {
   // The host can record the leader's exit while the last member of its
-  // group is still exiting. Observe only that attempt, without a new lease.
+  // group is still exiting, or lose its own runner before that exit. Observe
+  // only that attempt, without a new lease.
   const pending = () =>
-    status.state === 'unknown' && status.reason === 'child_live';
+    status.state === 'unknown' &&
+    ['child_live', 'exit_missing'].includes(status.reason);
   const until = Math.min(Date.now() + 2000, status.deadline_ms ?? Infinity);
   for (const wait of [100, 200, 400, 800]) {
     if (!pending() || status.child_live !== true || Date.now() + wait > until) {
@@ -489,13 +624,12 @@ async function confirm(host, receipt, status, replay) {
   ) {
     return 125;
   }
-  if (
-    late_exit &&
-    status.exit === 0 &&
-    receipt.check_inputs &&
-    commandInputs(receipt.command, host.path).key !== receipt.environment
-  ) {
-    return 125;
+  if (late_exit && status.exit === 0 && receipt.check_inputs) {
+    const current = commandInputs(receipt.command, host.path);
+    if (current.key !== receipt.environment) {
+      await reportVoid(host, receipt, status, current);
+      return 125;
+    }
   }
   const evidence = privateRecord(output + '.exit');
   const capture = privateBytes(output + '.capture');
@@ -529,6 +663,9 @@ async function confirm(host, receipt, status, replay) {
   if (replay) {
     process.stdout.write(capture);
   }
+  if (result.exit !== 0) {
+    reportFinalFailure(evidence.rerun);
+  }
   return result.exit;
 }
 
@@ -537,21 +674,25 @@ async function confirm(host, receipt, status, replay) {
  * supervisor so cancelling even the first waiter cannot cancel a sibling.
  *
  * @param {VerificationQueue} host
- * @param {any} receipt
+ * @param {string} file
  * @param {any} [consumer]
  */
-async function observe(host, receipt, consumer) {
+async function observe(host, file, consumer) {
+  const { request } = privateRecord(file);
   for (;;) {
-    const status = await host.call('status', receipt.request);
+    const status = await host.call('status', request);
     if (consumer && (await host.call('status', consumer)).state !== 'waiting') {
       return 125;
     }
+    // Whoever prepares a returned execution again names its next output.
+    const receipt = privateRecord(file);
     if (!['ready', 'running', 'waiting'].includes(status.state)) {
-      if (
-        receipt.check_inputs &&
-        commandInputs(receipt.command, host.path).key !== receipt.environment
-      ) {
-        return 125;
+      if (receipt.check_inputs) {
+        const current = commandInputs(receipt.command, host.path);
+        if (current.key !== receipt.environment) {
+          await reportVoid(host, receipt, status, current);
+          return 125;
+        }
       }
       return confirm(host, receipt, status, true);
     }
@@ -628,6 +769,20 @@ async function reusableSource(host, execution) {
       throw error;
     }
   }
+  if (withdrawn(status)) {
+    // The host starts a round's execution only for the consumer that reserved
+    // it. Without that consumer nobody can prepare this one again.
+    return (
+      !execution.worker_round ||
+      (
+        await host.call('status', {
+          version: 1,
+          request_id: execution.worker_repair.request_id,
+          owner: execution.owner
+        })
+      ).state === 'waiting'
+    );
+  }
   if (
     ['cancelled', 'expired'].includes(status.state) ||
     (status.state === 'paused' &&
@@ -672,9 +827,11 @@ async function sharedBudget(host, root, prior) {
       throw new Error('shared attempt binding missing');
     }
     const status = await host.call('status', original.request);
+    const refunded = withdrawn(status);
     if (
       status.child_live !== false ||
-      !['finished', 'cancelled', 'expired'].includes(status.state)
+      (!refunded &&
+        !['finished', 'cancelled', 'expired'].includes(status.state))
     ) {
       throw new Error('shared attempt outcome unconfirmed');
     }
@@ -683,7 +840,7 @@ async function sharedBudget(host, root, prior) {
       attempts += status.attempts;
     }
     if (i === prior.generation) {
-      failed = status.state !== 'finished' || status.exit !== 0;
+      failed = !refunded && (status.state !== 'finished' || status.exit !== 0);
     }
   }
   return { attempts, failed };
@@ -734,14 +891,14 @@ async function shareCheck(host, receipt, shared, name, status, options) {
   };
   const link = name + '.link';
   const prior = privateRecord(link);
-  const { history, file: next } = privateSequence(shared);
+  const { history, files, file: next } = privateSequence(shared);
   // An existing consumer always follows the first execution it attached
   // to, even after a different request has replaced the shared source.
   let execution = prior
     ? history.find((item) => digest(item) === prior.execution)
     : history.at(-1);
   let first = false;
-  let execution_file = shared;
+  let execution_file = files[history.indexOf(execution)] ?? next;
   if (!prior && (!execution || !(await reusableSource(host, execution)))) {
     execution_file = next;
     first = savePrivate(next, proposed, true);
@@ -776,17 +933,15 @@ async function shareCheck(host, receipt, shared, name, status, options) {
   const subscribers = subscribe(host, execution, request);
   const handoff = offerVerification(host, request, status, name + '.json');
   let exit = 125;
+  const supervise = async () =>
+    (await managedCommand({
+      ...options,
+      file: execution_file,
+      supervisor: { subscribers, consumer: request }
+    })) ?? 125;
   try {
     if (first) {
-      const actual = await managedCommand({
-        ...options,
-        file: execution_file,
-        supervisor: { subscribers, consumer: request }
-      });
-      if (actual === null) {
-        return 125;
-      }
-      exit = actual;
+      exit = await supervise();
     } else {
       let original = privateRecord(source);
       while (!original || !privateRecord(original.output + '.accepted')) {
@@ -818,13 +973,23 @@ async function shareCheck(host, receipt, shared, name, status, options) {
         ) {
           return 125;
         }
-        exit = await observe(host, original);
+        exit = await observe(host, source);
         if (request.worker_round) {
           await checkSharedResult(host, request, original, exit);
         }
         return exit;
       }
-      exit = await observe(host, original, request);
+      exit = withdrawn(await host.call('status', execution))
+        ? await supervise()
+        : await observe(host, source, request);
+    }
+    if (exit === 125) {
+      const ended = await host.call('status', execution).catch(() => null);
+      if (ended?.state === 'paused' && returned(ended)) {
+        // The host returned the execution to its consumers. A yield would
+        // bind this one to a result that does not exist.
+        return exit;
+      }
     }
     const consumer = await host.call('status', request);
     if (
@@ -948,6 +1113,7 @@ export async function managedCommand({
     throw new Error('missing or conflicting operation binding');
   }
   let request = file ? privateRecord(file) : null;
+  const leased = [process.execPath, script, 'managed-child', ...command];
   if (operation) {
     const { token, checkout } = operation;
     if (
@@ -966,6 +1132,16 @@ export async function managedCommand({
       (operation.priority_required && !(await host.supports('priority')))
     ) {
       throw new Error('PR verification context mismatch');
+    }
+    const adopted = operation.reference?.adopted;
+    if (
+      adopted?.fence === token.fence &&
+      adopted.candidate === token.candidate &&
+      adopted.base_sha === token.base_sha &&
+      adopted.checks[kind]?.command_sha256 === commandDigest(leased)
+    ) {
+      console.log('verification: reusing the confirmed result: ' + kind);
+      return 0;
     }
     // Queue from the stable owner worktree. The leased adapter enters the
     // detached squash only after validating the pinned tree and live fence.
@@ -1032,12 +1208,7 @@ export async function managedCommand({
     kind === 'test' &&
     request.scope === 'full' &&
     request.stage === 'pre-handoff';
-  const options = command.slice(2);
-  for (let i = 0; i < options.length; i++) {
-    if (/^--(?:maxWorkers|max-workers|reporter)$/.test(options[i])) {
-      options[i] += '=' + options.splice(i + 1, 1)[0];
-    }
-  }
+  const options = joinOptions(command.slice(2));
   if (
     suite &&
     (command[0] !== 'vitest' ||
@@ -1056,29 +1227,35 @@ export async function managedCommand({
   const progress = request.worker_repair?.progress_version === 1;
   const shared_command =
     progress && request.worker_repair.command_sha256 === commandDigest(command);
+  // A direct session names no Worker attempt. Its private approval, which the
+  // host reads at the first submission, is what shows who owns the check.
+  const session =
+    progress &&
+    request.worker_repair.authority === 'session' &&
+    request.attempt_id === undefined;
+  const owned = session
+    ? !process.env.BDUI_ATTEMPT_ID &&
+      !process.env.BDUI_WORKER_DECISION &&
+      /^[0-9a-f]{64}$/.test(request.worker_repair.approval)
+    : request.worker_repair?.authority === undefined &&
+      process.env.BDUI_WORKER_DECISION === '1' &&
+      !!request.attempt_id &&
+      !!process.env.BDUI_ATTEMPT_ID &&
+      (request.attempt_id === process.env.BDUI_ATTEMPT_ID ||
+        request.attempt_id === process.env.BDUI_WORKER_ORIGINAL_ATTEMPT) &&
+      request.bead_id === process.env.WORKFLOW_BEAD_ID;
   if (
     (request.worker_round !== undefined ||
       request.worker_repair?.progress_version !== undefined) &&
     (!progress ||
       !suite ||
-      process.env.BDUI_WORKER_DECISION !== '1' ||
+      !owned ||
       !Number.isSafeInteger(request.worker_round) ||
       request.worker_round < 1 ||
-      !request.attempt_id ||
-      !process.env.BDUI_ATTEMPT_ID ||
-      (request.attempt_id !== process.env.BDUI_ATTEMPT_ID &&
-        request.attempt_id !== process.env.BDUI_WORKER_ORIGINAL_ATTEMPT) ||
-      request.bead_id !== process.env.WORKFLOW_BEAD_ID ||
       (shared_command
         ? !!request.turn
         : supervisor ||
-          request.worker_repair.command_sha256 !==
-            commandDigest([
-              process.execPath,
-              script,
-              'managed-child',
-              ...command
-            ])))
+          request.worker_repair.command_sha256 !== commandDigest(leased)))
   ) {
     return 125;
   }
@@ -1096,7 +1273,7 @@ export async function managedCommand({
     ...(progress
       ? {
           worker_repair: request.worker_repair,
-          attempt_id: request.attempt_id,
+          attempt_id: request.attempt_id ?? null,
           attempt_limit: request.attempt_limit ?? null
         }
       : {})
@@ -1116,7 +1293,8 @@ export async function managedCommand({
   ) {
     throw new Error('worker_owner_unconfirmed');
   }
-  if (!(await host.supports(progress ? 'progress' : 'run'))) {
+  const needed = session ? 'session_progress' : progress ? 'progress' : 'run';
+  if (!(await host.supports(needed))) {
     if (
       progress ||
       saved ||
@@ -1157,6 +1335,7 @@ export async function managedCommand({
     : {
         key: digest([kind, command, requested, process.version]),
         tree: null,
+        content: null,
         shareable: false
       };
   const identity = digest([
@@ -1202,13 +1381,20 @@ export async function managedCommand({
     request_id: request.request_id,
     owner: request.owner
   };
-  let name = root;
+  /** @param {number} generation */
+  const receiptName = (generation) =>
+    root +
+    (generation === 1 ? '' : '-' + generation) +
+    (request.turn ? '-fence-' + request.turn.fence : '');
+  let name = receiptName(1);
   if (saved || (progress && !supervisor)) {
     // The workflow helper has already admitted the consumer, including any
     // pre-start retarget. Inspect its current round before selecting a file.
+    // A shared execution has one round of its own and never a successor.
+    const rounds = progress && !supervisor;
     let prior = await host.call(
       'status',
-      progress
+      rounds
         ? {
             ...original,
             worker_repair: request.worker_repair,
@@ -1220,8 +1406,8 @@ export async function managedCommand({
           }
         : original
     );
-    const successor = progress && request.worker_round === prior.generation + 1;
-    if (progress && !successor && request.worker_round !== prior.generation) {
+    const successor = rounds && request.worker_round === prior.generation + 1;
+    if (rounds && !successor && request.worker_round !== prior.generation) {
       return 125;
     }
     const rebind =
@@ -1280,22 +1466,29 @@ export async function managedCommand({
         ? await transitionPrCheck(host, 'retarget', request, prior)
         : await host.call('retarget', request);
     }
+    name = receiptName(prior.generation);
     if (
       prior.state === 'paused' &&
       (['owner_gone', 'approval'].includes(prior.reason) ||
         (progress && prior.reason === 'candidate_unconfirmed')) &&
       !prior.child_live
     ) {
+      const bound = privateRecord(name + '.json');
+      if (bound && bound.identity !== identity) {
+        // Other inputs cannot take over this receipt. Resuming first would
+        // leave its ticket waiting for a command that nobody starts.
+        return 125;
+      }
       prior = operation
         ? await transitionPrCheck(host, 'resume', request, prior)
-        : await host.call('resume', request);
+        : supervisor
+          ? // Only this call names the new supervisor. Its consumers are bound
+            // to the request as recorded, and one of them may resume it first.
+            await host
+              .call('resume', { ...request, owner_pid: process.pid })
+              .catch(() => host.call('status', original))
+          : await host.call('resume', request);
     }
-    if (prior.generation !== 1) {
-      name = root + '-' + prior.generation;
-    }
-  }
-  if (request.turn) {
-    name += '-fence-' + request.turn.fence;
   }
   const record = {
     request,
@@ -1303,6 +1496,7 @@ export async function managedCommand({
     ...(worker_control ? { worker_control } : {}),
     command,
     inputs: inputs.tree,
+    content: inputs.content,
     environment: inputs.key,
     check_inputs: suite,
     output: name + '-' + randomUUID(),
@@ -1323,7 +1517,15 @@ export async function managedCommand({
       subscribe(host, current, request);
     }
   }
-  const status = await host.call('submit', request).catch(async () => {
+  const status = await host.call('submit', request).catch(async (error) => {
+    if (supervisor && session && error.cause === APPROVAL_MISSING) {
+      // The host binds a session approval to the approved request itself. An
+      // approval of the shared command can never cover its shared execution.
+      console.error(
+        'verification-resources: approve the direct command instead: ' +
+          JSON.stringify(leased)
+      );
+    }
     // Only a lost acknowledgement of our already-bound, identical request
     // can be recovered. A mismatched submission never launches a command.
     if (!fresh) {
@@ -1342,6 +1544,12 @@ export async function managedCommand({
       requested
     });
   }
+  const admission = {
+    ticket: status.ticket,
+    generation: status.generation,
+    attempts: status.attempts,
+    accepted_ms: status.accepted_ms
+  };
   if (!fresh && status.state === 'waiting' && !status.child_live) {
     let live = true;
     try {
@@ -1353,25 +1561,29 @@ export async function managedCommand({
       live ||
       !savePrivate(name + '.resume-' + receipt.pid, { pid: process.pid }, true)
     ) {
-      return observe(host, receipt);
+      return observe(host, name + '.json');
     }
     receipt.pid = process.pid;
+    if (returned(status)) {
+      // Keep what the lost run left. Its files belong to no result, and this
+      // run writes beside them.
+      receipt.output = name + '-' + randomUUID();
+      savePrivate(receipt.output + '.accepted', admission, true);
+    }
     savePrivate(name + '.json', receipt);
   }
   if (status.state !== 'waiting') {
-    return observe(host, receipt);
+    return observe(host, name + '.json');
   }
-  savePrivate(
-    receipt.output + '.accepted',
-    {
-      ticket: status.ticket,
-      generation: status.generation,
-      attempts: status.attempts,
-      accepted_ms: status.accepted_ms
-    },
-    true
-  );
+  savePrivate(receipt.output + '.accepted', admission, true);
   savePrivate(name + '.request', request);
+  if (operation) {
+    // A later turn asks the host about exactly what this one ran.
+    savePrivate(root + '.command', {
+      command_sha256: commandDigest(leased),
+      fence: request.turn.fence
+    });
+  }
   const args = [
     'run',
     '--workspace',
@@ -1391,10 +1603,7 @@ export async function managedCommand({
     '--queue-file',
     name + '.request',
     '--',
-    process.execPath,
-    script,
-    'managed-child',
-    ...command
+    ...leased
   ];
   const handoff = suite
     ? offerVerification(host, request, status, name + '.json')
@@ -1429,12 +1638,12 @@ export async function managedCommand({
   let exit = 125;
   try {
     const ended = await host.call('status', request);
-    if (
-      suite &&
-      ended.exit === 0 &&
-      commandInputs(command, host.path).key !== inputs.key
-    ) {
-      return 125;
+    if (suite && (ended.exit === 0 || neverStarted(receipt, ended))) {
+      const current = commandInputs(command, host.path);
+      if (current.key !== inputs.key) {
+        await reportVoid(host, receipt, ended, current);
+        return 125;
+      }
     }
     exit = await confirm(host, receipt, ended, false);
     return exit;

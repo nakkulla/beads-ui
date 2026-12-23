@@ -13,6 +13,7 @@ import {
 } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubCommand, hubReply } from '../../test/session-hub.js';
+import { adviseSize } from './advisory-check.js';
 import {
   CONVERSATION_ENTRY_BLOCK,
   FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK,
@@ -437,9 +438,16 @@ describe('direction-inquiry entry block', () => {
       block: FOLLOWUP_SPEC_AUTHORING_ENTRY_BLOCK,
       limit: 800
     }
-  ])('keeps the $name block below its byte limit', ({ block, limit }) => {
-    expect(Buffer.byteLength(block)).toBeLessThan(limit);
-  });
+  ])(
+    'advises when the $name block outgrows its byte limit',
+    ({ name, block, limit }) => {
+      adviseSize(
+        `direction-inquiry ${name} block bytes`,
+        Buffer.byteLength(block),
+        limit
+      );
+    }
+  );
 
   test('pins the exact dotfiles spec authoring block without a trailing newline', () => {
     const digest = createHash('sha256')

@@ -103,6 +103,17 @@
     "history_rewrite"
   ],
   "never_automatic_exceptions": {
-    "bounded_single_script_retry_exceeded": "condition_wait_deploy_recheck"
+    "bounded_single_script_retry_exceeded": "condition_wait_deploy_recheck",
+    "baseline_failure_ignore": "unrelated_baseline_failure_warning"
+  },
+  "unrelated_baseline_failure_warning": {
+    "requires_all": [
+      "check_declares_its_inputs",
+      "changed_paths_touch_none_of_those_inputs",
+      "same_failure_confirmed_alone_at_previous_base_in_same_environment"
+    ],
+    "disposition": "warning_does_not_block_landing",
+    "report": "baseline_failure_at_top_of_summary",
+    "otherwise": "failure"
   }
 }

@@ -18,11 +18,11 @@ import {
   workRecoveryReady
 } from './work-recovery-policy.js';
 
-const APPROVED_SOURCE_COMMIT = '10bbd481180759fb131a33004776a4bf1213c5ce';
-const APPROVED_BLOB = '9c6e7bd616493ae7eda08c52eb46d5dcef809fb8';
+const APPROVED_SOURCE_COMMIT = '9c7b472baed92cfa87fb44e6d0fba18ec15ba7d8';
+const APPROVED_BLOB = '3f2b0fd3637c651fb0923ad71bd4ebe36492b232';
 const APPROVED_DIGEST =
-  '1100204f836ace26cffe80f078094ecc799038cc65650e6e73eaeec7a32e8bc3';
-const APPROVED_BYTES = 17615;
+  '0e5b2760d0ca4630f9dce8f32cd2353505ba6b052fa4cf00f6356b2cd8fbd12e';
+const APPROVED_BYTES = 17940;
 
 /**
  * @param {Record<string, any>} [artifact_patch]

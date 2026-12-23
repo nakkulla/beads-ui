@@ -1,14 +1,18 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { createLockManager } from '../server/worker/locks.js';
 import { createWorktreeManager } from '../server/worker/worktree.js';
 import { removeTempDir } from '../test/remove-temp-dir.js';
 
 const RUNNER = fileURLToPath(new URL('./run-verification.js', import.meta.url));
+const VITEST = fileURLToPath(
+  new URL('../node_modules/vitest/vitest.mjs', import.meta.url)
+);
 const CORES = os.availableParallelism();
 /** @type {string} */
 let home;
@@ -45,6 +49,7 @@ beforeEach(() => {
   fs.writeFileSync(
     path.join(bin, 'verification-resources'),
     `#!/bin/sh
+if [ "$1" != run ]; then exit 2; fi
 printf "%s\\n" "$@" > "$HOME/lease"
 while [ "$1" != -- ]; do
   if [ "$1" = --requested ]; then requested=$2; fi
@@ -122,11 +127,11 @@ test.each(['fixed', 'auto'])(
     vi.stubEnv('FAKE_MODE', mode);
     vi.stubEnv('FAKE_GRANT', '2');
 
-    const result = runTest(['run', '--max-workers', '8']);
+    const result = runTest(['run', '--max-workers', '8', 'one.test.js']);
 
     expect(result).toEqual({
       requested: 8,
-      args: ['run', '--max-workers', '2']
+      args: ['run', '--max-workers', '2', 'one.test.js']
     });
   }
 );
@@ -134,11 +139,16 @@ test.each(['fixed', 'auto'])(
 test('keeps serial file execution regardless of a following explicit worker count', () => {
   vi.stubEnv('FAKE_MODE', 'auto');
 
-  const result = runTest(['run', '--no-file-parallelism', '--maxWorkers=8']);
+  const result = runTest([
+    'run',
+    '--no-file-parallelism',
+    '--maxWorkers=8',
+    'one.test.js'
+  ]);
 
   expect(result).toEqual({
     requested: 1,
-    args: ['run', '--no-file-parallelism', '--maxWorkers=1']
+    args: ['run', '--no-file-parallelism', '--maxWorkers=1', 'one.test.js']
   });
 });
 
@@ -253,6 +263,12 @@ if (argv[0] === 'capabilities') {
   }
   if (argv[1]==='reconcile') {
     fs.appendFileSync(home+'/reconcile',request.request_id+'\\n');
+    if(status.reason==='exit_missing' && status.recorded!==null) {
+      Object.assign(status,{state:'finished',reason:null,finished_ms:Date.now(),exit:status.recorded});
+      fs.writeFileSync(file,JSON.stringify(status));
+      write(status);
+      process.exit(0);
+    }
     if(status.child_live || status.reason!=='child_live') process.exit(125);
     Object.assign(status,{state:'cancelled',reason:null,finished_ms:Date.now(),exit:0});
     fs.writeFileSync(file,JSON.stringify(status));
@@ -271,6 +287,9 @@ if (argv[0] === 'capabilities') {
     fs.writeFileSync(file,JSON.stringify(status));
   }
   write(status);
+} else if (argv[0] === 'history') {
+  if (!fs.existsSync(home+'/history.json')) process.exit(2);
+  console.log(fs.readFileSync(home+'/history.json','utf8'));
 } else {
   fs.writeFileSync(home+'/lease',argv.join('\\n'));
   const file = home+'/'+argv[argv.indexOf('--request-id')+1]+'.json.status';
@@ -285,6 +304,12 @@ if (argv[0] === 'capabilities') {
     const release_after=Number(fs.readFileSync(home+'/pending-group','utf8'));
     fs.writeFileSync(file,JSON.stringify({...status,state:'unknown',reason:'child_live',child_live:true,
       cancelled:true,attempts:1,started_ms,reads:0,release_after}));
+    process.exit(125);
+  }
+  if(fs.existsSync(home+'/lost-exit')) {
+    const recorded=JSON.parse(fs.readFileSync(home+'/lost-exit','utf8'));
+    fs.writeFileSync(file,JSON.stringify({...status,state:'unknown',reason:'exit_missing',child_live:false,
+      attempts:1,started_ms,reads:0,recorded}));
     process.exit(125);
   }
   fs.writeFileSync(file,JSON.stringify({...status,state:'finished',attempts:1,started_ms,finished_ms:Date.now(),exit:result.status,granted:2}));
@@ -505,4 +530,631 @@ test('renews the 300 second idle timer only on first completion of each module',
   } finally {
     vi.useRealTimers();
   }
+});
+
+/**
+ * Replace the fake tool with one planned outcome per execution.
+ *
+ * @param {Array<{exit?:number,signal?:string,record?:unknown,output?:string}>} plan
+ */
+function planVitest(plan) {
+  fs.writeFileSync(path.join(home, 'plan.json'), JSON.stringify(plan));
+  fs.writeFileSync(
+    path.join(home, 'bin', 'vitest'),
+    `#!/usr/bin/env node
+const fs = require('node:fs');
+const {HOME, VERIFICATION_MODULES_FILE: file} = process.env;
+const index = fs.existsSync(HOME+'/runs') ? fs.readFileSync(HOME+'/runs','utf8').trim().split('\\n').length : 0;
+const names = Object.keys(process.env).filter((name) => name.startsWith('VERIFICATION_'));
+fs.appendFileSync(HOME+'/runs', JSON.stringify({args:process.argv.slice(2),names})+'\\n');
+const step = JSON.parse(fs.readFileSync(HOME+'/plan.json','utf8'))[index];
+if (step.record && file) fs.writeFileSync(file, JSON.stringify(step.record), {mode:0o600});
+fs.writeSync(1, (step.output ?? 'run '+index)+'\\n');
+if (step.signal) process.kill(process.pid, step.signal);
+else process.exitCode = step.exit;
+`
+  );
+}
+
+/** @returns {Array<{args:string[],names:string[]}>} */
+function vitestRuns() {
+  return read('runs').map((line) => JSON.parse(line));
+}
+
+/**
+ * @param {Record<string,string>} states
+ * @param {Record<string,unknown>} [extra]
+ */
+function modules(states, extra = {}) {
+  const results = Object.entries(states).map(([file, state]) => ({
+    file: path.join(fs.realpathSync(cwd), file),
+    project: 'node',
+    state
+  }));
+  return {
+    version: 1,
+    reason: Object.values(states).includes('failed') ? 'failed' : 'passed',
+    total: results.length,
+    errors: 0,
+    modules: results,
+    ...extra
+  };
+}
+
+/** @returns {any} */
+function exitRecord() {
+  const dir = path.join(home, '.local', 'state', 'bdui', 'verification-v1');
+  const files = fs.readdirSync(dir).filter((name) => name.endsWith('.exit'));
+  expect(files).toHaveLength(1);
+  return JSON.parse(fs.readFileSync(path.join(dir, files[0]), 'utf8'));
+}
+
+const PARTIAL = { 'a.test.js': 'passed', 'b.test.js': 'failed' };
+
+test('passes the same request when its only failed file passes alone', () => {
+  managed();
+  planVitest([
+    { exit: 1, record: modules(PARTIAL) },
+    { exit: 0, record: modules({ 'b.test.js': 'passed' }) }
+  ]);
+
+  const first = finalTest(['--maxWorkers=1', '--reporter=dot']);
+  const duplicate = finalTest(['--maxWorkers=1', '--reporter=dot']);
+
+  expect([first.status, duplicate.status], first.stderr).toEqual([0, 0]);
+  expect(vitestRuns()).toHaveLength(2);
+  expect(vitestRuns()[1].args.slice(0, 5)).toEqual([
+    'run',
+    path.join(fs.realpathSync(cwd), 'b.test.js'),
+    '--project=node',
+    '--maxWorkers=1',
+    '--reporter=dot'
+  ]);
+  expect(JSON.parse(read('original.json.status')[0])).toMatchObject({
+    state: 'finished',
+    attempts: 1,
+    exit: 0
+  });
+  expect(duplicate.stdout).toContain(
+    'warning: retried: b.test.js failed in the full run and passed alone\n'
+  );
+});
+
+test('keeps a file that also fails alone as the final failure with its file list', () => {
+  managed();
+  planVitest([
+    { exit: 1, record: modules({ ...PARTIAL, 'c.test.js': 'failed' }) },
+    { exit: 0, record: modules({ 'b.test.js': 'passed' }) },
+    { exit: 1, record: modules({ 'c.test.js': 'failed' }) }
+  ]);
+
+  const first = finalTest();
+  const duplicate = finalTest();
+
+  expect([first.status, duplicate.status], first.stderr).toEqual([1, 1]);
+  expect(vitestRuns()).toHaveLength(3);
+  expect(first.stdout).toContain('verification: failed alone: c.test.js\n');
+  expect(exitRecord()).toMatchObject({
+    exit: 1,
+    rerun: {
+      version: 1,
+      failed: ['c.test.js'],
+      retried: ['b.test.js'],
+      final: true
+    }
+  });
+});
+
+test.each([
+  ['no file record', { exit: 1, record: () => null }, 1],
+  [
+    'an unhandled error',
+    { exit: 1, record: () => modules(PARTIAL, { errors: 1 }) },
+    1
+  ],
+  [
+    'an interrupted run',
+    { exit: 1, record: () => modules(PARTIAL, { reason: 'interrupted' }) },
+    1
+  ],
+  [
+    'a file that never started',
+    { exit: 1, record: () => modules({ ...PARTIAL, 'c.test.js': 'pending' }) },
+    1
+  ],
+  [
+    'a missing file result',
+    { exit: 1, record: () => modules(PARTIAL, { total: 3 }) },
+    1
+  ],
+  [
+    'failure of every file',
+    { exit: 1, record: () => modules({ 'b.test.js': 'failed' }) },
+    1
+  ],
+  ['a timeout exit', { exit: 124, record: () => modules(PARTIAL) }, 124],
+  ['an incomplete exit', { exit: 125, record: () => modules(PARTIAL) }, 125],
+  ['a signal', { signal: 'SIGKILL', record: () => modules(PARTIAL) }, 125]
+])('keeps the original exit of %s without another run', (_, step, exit) => {
+  managed();
+  planVitest([{ ...step, record: step.record() }]);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(exit);
+  expect(vitestRuns()).toHaveLength(1);
+  expect(result.stdout).toBe('run 0\n');
+});
+
+test('keeps the original failure open when an isolated run gives no result', () => {
+  managed();
+  planVitest([
+    { exit: 1, record: modules({ ...PARTIAL, 'c.test.js': 'failed' }) },
+    { signal: 'SIGKILL' }
+  ]);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(1);
+  expect(vitestRuns()).toHaveLength(2);
+  expect(exitRecord().rerun).toMatchObject({ failed: [], final: false });
+});
+
+test.each([
+  [
+    'an unhandled error beside a passed file',
+    { 'b.test.js': 'passed' },
+    { reason: 'failed', errors: 1 }
+  ],
+  [
+    'an unhandled error beside a failed file',
+    { 'b.test.js': 'failed' },
+    { errors: 1 }
+  ],
+  ['no failed file', { 'b.test.js': 'passed' }, { reason: 'failed' }]
+])(
+  'leaves the failure open when the isolated run ends with %s',
+  (_, states, extra) => {
+    managed();
+    planVitest([
+      { exit: 1, record: modules(PARTIAL) },
+      { exit: 1, record: modules(states, extra) }
+    ]);
+
+    const result = finalTest();
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(exitRecord().rerun).toMatchObject({ failed: [], final: false });
+  }
+);
+
+test('records each file that passed alone as one retried item for the common runner', () => {
+  managed();
+  planVitest([
+    { exit: 1, record: modules({ ...PARTIAL, 'c.test.js': 'failed' }) },
+    { exit: 0, record: modules({ 'b.test.js': 'passed' }) },
+    { exit: 1, record: modules({ 'c.test.js': 'failed' }) }
+  ]);
+  const file = path.join(home, 'warnings', 'items.json');
+  vi.stubEnv('VERIFICATION_WARNING_FILE', file);
+
+  finalTest();
+
+  const item = createHash('sha256').update('beads-ui:node:b.test.js');
+  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
+    version: 1,
+    items: { [item.digest('hex')]: 'retried' }
+  });
+});
+
+test('marks a retried file seen three times in the recorded week', () => {
+  managed();
+  planVitest([
+    { exit: 1, record: modules(PARTIAL) },
+    { exit: 0, record: modules({ 'b.test.js': 'passed' }) }
+  ]);
+  const item = createHash('sha256').update('beads-ui:node:b.test.js');
+  fs.writeFileSync(
+    path.join(home, 'history.json'),
+    JSON.stringify({
+      version: 1,
+      warning_items: {
+        [item.digest('hex')]: { total: 4, retried: 1, baseline: 1, advisory: 2 }
+      }
+    })
+  );
+
+  const result = finalTest();
+
+  expect(result.stdout).toContain('passed alone repeated=3\n');
+});
+
+test('keeps the verdict when the warning record cannot be written', () => {
+  managed();
+  planVitest([
+    { exit: 1, record: modules(PARTIAL) },
+    { exit: 0, record: modules({ 'b.test.js': 'passed' }) }
+  ]);
+  const dir = path.join(home, 'unsafe');
+  fs.mkdirSync(dir);
+  // A restrictive umask would otherwise make this directory private.
+  fs.chmodSync(dir, 0o755);
+  vi.stubEnv('VERIFICATION_WARNING_FILE', path.join(dir, 'items.json'));
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(fs.readdirSync(dir)).toEqual([]);
+  expect(result.stdout).toContain(
+    'verification: warn: warning items unavailable\n'
+  );
+});
+
+test('shares an automatic result across private warning and verdict paths', () => {
+  managed({ obligation: 'automatic' });
+  planVitest([{ exit: 0 }]);
+  vi.stubEnv('VERIFICATION_WARNING_FILE', path.join(home, 'one', 'items'));
+  vi.stubEnv('VERIFICATION_VERDICT_FILE', path.join(home, 'one', 'verdict'));
+  const first = finalTest();
+  managed({ obligation: 'automatic', request_id: 'second' });
+  vi.stubEnv('VERIFICATION_WARNING_FILE', path.join(home, 'two', 'items'));
+  vi.stubEnv('VERIFICATION_VERDICT_FILE', path.join(home, 'two', 'verdict'));
+
+  const second = finalTest();
+
+  expect([first.status, second.status], second.stderr).toEqual([0, 0]);
+  expect(vitestRuns()).toHaveLength(1);
+  expect(vitestRuns()[0].names).not.toContain('VERIFICATION_WARNING_FILE');
+  expect(vitestRuns()[0].names).not.toContain('VERIFICATION_VERDICT_FILE');
+});
+
+test.each([
+  ['a final failure', 'failed', true],
+  ['a failure without an isolated result', '', false]
+])('hands %s to the caller only when it is final', (_, state, written) => {
+  managed();
+  planVitest([
+    { exit: 1, record: modules(PARTIAL) },
+    { exit: 1, record: state ? modules({ 'b.test.js': state }) : null }
+  ]);
+  const file = path.join(home, 'verdict', 'final.json');
+  vi.stubEnv('VERIFICATION_VERDICT_FILE', file);
+  vi.stubEnv('REPO_OPS_TARGET_SHA', 'c'.repeat(40));
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(1);
+  expect(
+    fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null
+  ).toEqual(
+    written
+      ? { version: 1, target_sha: 'c'.repeat(40), failed: ['b.test.js'] }
+      : null
+  );
+});
+
+/**
+ * @param {Record<string,string>} states
+ * @param {Record<string,[string,string][]>} errors - The test and message of
+ * each error of a file.
+ */
+function erring(states, errors) {
+  const record = modules(states);
+  return {
+    ...record,
+    modules: record.modules.map((module) => ({
+      ...module,
+      errors: (errors[path.basename(module.file)] ?? []).map(
+        ([test, message]) => ({ test, message })
+      )
+    }))
+  };
+}
+
+test.each([
+  ['the same error', [['adds', 'expected 1 to be 2']], true],
+  [
+    'the same error at another time and temporary path',
+    [['adds', 'expected 1 to be 2']],
+    true,
+    ' in /tmp/one/log at 10:00:01',
+    ' in /tmp/two/log at 11:30:59'
+  ],
+  ['another error of the same test', [['adds', 'timed out']], false],
+  ['another test of the same file', [['parses', 'expected 1 to be 2']], false],
+  [
+    'one more failed test',
+    [
+      ['adds', 'expected 1 to be 2'],
+      ['parses', 'broken']
+    ],
+    false
+  ]
+])(
+  'hands over how the files that failed alone failed in both runs for %s',
+  (_, alone, same, full_end = '', alone_end = '') => {
+    managed();
+    planVitest([
+      {
+        exit: 1,
+        record: erring(
+          { ...PARTIAL, 'c.test.js': 'failed' },
+          {
+            'b.test.js': [['loads', 'only in the full run']],
+            'c.test.js': [
+              ['adds', 'expected 1 to be 2' + full_end],
+              ['cleans up', 'only beside other files']
+            ]
+          }
+        )
+      },
+      { exit: 0, record: modules({ 'b.test.js': 'passed' }) },
+      {
+        exit: 1,
+        record: erring(
+          { 'c.test.js': 'failed' },
+          {
+            'c.test.js': alone.map(([test, message]) => [
+              test,
+              message + alone_end
+            ])
+          }
+        )
+      }
+    ]);
+    const file = path.join(home, 'verdict', 'final.json');
+    vi.stubEnv('VERIFICATION_VERDICT_FILE', file);
+
+    finalTest();
+    const verdict = JSON.parse(fs.readFileSync(file, 'utf8'));
+
+    expect(verdict.failed).toEqual(['c.test.js']);
+    expect(verdict.run_failures.alone.files).toEqual([
+      {
+        file: 'c.test.js',
+        error: expect.stringContaining(alone[0].join(': '))
+      }
+    ]);
+    expect(JSON.stringify(verdict)).not.toContain('only ');
+    expect(
+      verdict.run_failures.full.digest === verdict.run_failures.alone.digest
+    ).toBe(same);
+  }
+);
+
+/** @param {string} route */
+function chooseRoute(route) {
+  if (route === 'without a host') {
+    fs.rmSync(path.join(home, 'bin', 'verification-resources'));
+  }
+}
+
+describe.each(['under a host lease', 'without a host'])(
+  'an ordinary full run %s',
+  (route) => {
+    test('passes when its only failed file passes alone', () => {
+      chooseRoute(route);
+      planVitest([
+        { exit: 1, record: modules(PARTIAL) },
+        { exit: 0, record: modules({ 'b.test.js': 'passed' }) }
+      ]);
+
+      const result = finalTest(['--maxWorkers=1', '--reporter=dot']);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(vitestRuns().map(({ args }) => args.slice(0, 5))).toEqual([
+        ['run', '--maxWorkers=1', '--reporter=dot', expect.any(String)],
+        [
+          'run',
+          path.join(fs.realpathSync(cwd), 'b.test.js'),
+          '--project=node',
+          '--maxWorkers=1',
+          '--reporter=dot'
+        ]
+      ]);
+      expect(result.stdout).toContain(
+        'warning: retried: b.test.js failed in the full run and passed alone\n'
+      );
+    });
+
+    test('hands a file that also fails alone to the caller as the final failure', () => {
+      chooseRoute(route);
+      planVitest([
+        { exit: 1, record: modules(PARTIAL) },
+        { exit: 1, record: modules({ 'b.test.js': 'failed' }) }
+      ]);
+      const file = path.join(home, 'verdict', 'final.json');
+      vi.stubEnv('VERIFICATION_VERDICT_FILE', file);
+      vi.stubEnv('REPO_OPS_TARGET_SHA', 'c'.repeat(40));
+
+      const result = finalTest();
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(vitestRuns()).toHaveLength(2);
+      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
+        version: 1,
+        target_sha: 'c'.repeat(40),
+        failed: ['b.test.js']
+      });
+      expect(vitestRuns()[0].names).not.toContain('VERIFICATION_VERDICT_FILE');
+    });
+
+    test('keeps the failure of a filtered run without another run', () => {
+      chooseRoute(route);
+      planVitest([{ exit: 1, record: modules(PARTIAL) }]);
+      vi.stubEnv('VERIFICATION_VERDICT_FILE', path.join(home, 'verdict.json'));
+
+      const result = finalTest(['b.test.js']);
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(vitestRuns()).toEqual([
+        { args: ['run', 'b.test.js'], names: expect.any(Array) }
+      ]);
+      expect(vitestRuns()[0].names).not.toContain('VERIFICATION_VERDICT_FILE');
+      expect(fs.existsSync(path.join(home, 'verdict.json'))).toBe(false);
+    });
+
+    test('ends by the signal that ended its suite without another run', () => {
+      chooseRoute(route);
+      planVitest([{ signal: 'SIGKILL', record: modules(PARTIAL) }]);
+
+      const result = finalTest();
+
+      expect(result.signal, result.stderr).toBe('SIGKILL');
+      expect(vitestRuns()).toHaveLength(1);
+    });
+  }
+);
+
+const ADVISORY = 'warning: advisory: guide size — 1234 is not under 1200';
+
+/**
+ * @param {string} item
+ */
+function itemKey(item) {
+  return createHash('sha256')
+    .update('beads-ui:' + item)
+    .digest('hex');
+}
+
+test('records the advisories of a passing run for the common runner', () => {
+  managed();
+  planVitest([
+    {
+      exit: 0,
+      record: modules({ 'a.test.js': 'passed' }, { advisories: [ADVISORY] })
+    }
+  ]);
+  const file = path.join(home, 'warnings', 'items.json');
+  vi.stubEnv('VERIFICATION_WARNING_FILE', file);
+
+  const result = finalTest();
+
+  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({
+    version: 1,
+    items: { [itemKey('advisory:guide size')]: 'advisory' }
+  });
+  expect(result.stdout).toContain(
+    'warnings: 1 (retried=0 baseline=0 advisory=1)\n' + ADVISORY + '\n'
+  );
+});
+
+/** Run the installed Vitest over the test files of this fixture. */
+function realVitest() {
+  fs.writeFileSync(
+    path.join(home, 'bin', 'vitest'),
+    `#!/bin/sh\nexec "${process.execPath}" "${VITEST}" "$@"\n`
+  );
+  // Vitest leaves its cache below an existing dependency directory.
+  fs.mkdirSync(path.join(cwd, 'node_modules'));
+  fs.writeFileSync(
+    path.join(cwd, 'vitest.config.mjs'),
+    "const alone = process.argv.some((arg) => arg.endsWith('.test.js'));\n" +
+      "export default { test: { globals: true, env: { ALONE: alone ? 'yes' : 'no' } } };\n"
+  );
+}
+
+test('reads the errors of failed tests, hooks and files from a real Vitest suite', () => {
+  managed();
+  realVitest();
+  for (const [name, body] of [
+    ['a', "test('runs', () => {});"],
+    ['b', "describe('sum', () => test('adds', () => expect(1).toBe(2)));"],
+    [
+      'c',
+      "describe('hook', () => { beforeAll(() => { throw new Error('no fixture'); }); test('runs', () => {}); });"
+    ],
+    ['d', "throw new Error('no module');"]
+  ]) {
+    fs.writeFileSync(path.join(cwd, `${name}.test.js`), body + '\n');
+  }
+  const file = path.join(home, 'verdict', 'final.json');
+  vi.stubEnv('VERIFICATION_VERDICT_FILE', file);
+
+  const result = finalTest();
+  const { full, alone } = JSON.parse(
+    fs.readFileSync(file, 'utf8')
+  ).run_failures;
+
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(alone.files).toEqual([
+    {
+      file: 'b.test.js',
+      error: expect.stringMatching(/^sum > adds: expected 1 to be 2/)
+    },
+    { file: 'c.test.js', error: 'hook: no fixture' },
+    { file: 'd.test.js', error: 'no module' }
+  ]);
+  expect(full).toEqual(alone);
+}, 20000);
+
+test.each([
+  ['an ordinary run', () => {}],
+  ['a managed run before handoff', () => managed()],
+  ['a managed run of another stage', () => managed({ stage: 'review' })]
+])(
+  'writes retried files and advisories of a real Vitest suite in one record for %s',
+  (_, prepare) => {
+    prepare();
+    realVitest();
+    fs.writeFileSync(
+      path.join(cwd, 'a.test.js'),
+      `test('runs', () => console.log(${JSON.stringify(ADVISORY)}));\n`
+    );
+    fs.writeFileSync(
+      path.join(cwd, 'b.test.js'),
+      "test('runs', () => expect(process.env.ALONE).toBe('yes'));\n"
+    );
+    const file = path.join(home, 'warnings', 'items.json');
+    vi.stubEnv('VERIFICATION_WARNING_FILE', file);
+
+    const result = finalTest();
+
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).items).toEqual({
+      [itemKey(':b.test.js')]: 'retried',
+      [itemKey('advisory:guide size')]: 'advisory'
+    });
+    expect(result.stdout).toContain(
+      'warnings: 2 (retried=1 baseline=0 advisory=1)\n'
+    );
+  },
+  15000
+);
+
+test.each([
+  ['settles', 0, 0],
+  ['keeps unconfirmed', null, 125]
+])(
+  '%s a check whose runner lost the exit without rerunning it',
+  (_, recorded, exit) => {
+    managed();
+    fs.writeFileSync(path.join(home, 'lost-exit'), JSON.stringify(recorded));
+
+    const result = finalTest();
+
+    expect(result.status, result.stderr).toBe(exit);
+    expect(read('reconcile')).toEqual(['original']);
+    expect(read('command').filter((arg) => arg === 'run')).toHaveLength(1);
+  }
+);
+
+test('advertises only the protocols this entry point implements', () => {
+  const probe = spawnSync(process.execPath, [RUNNER, 'capabilities', '--json']);
+
+  expect(JSON.parse(probe.stdout.toString())).toEqual({
+    queue_version: 1,
+    features: [
+      'run',
+      'result',
+      'turn',
+      'pre-handoff',
+      'priority-v1',
+      'worker-progress-v1',
+      'session-progress-v1',
+      'warning-items-v1',
+      'attempt-refund-v1',
+      'turn-result-v1'
+    ]
+  });
 });

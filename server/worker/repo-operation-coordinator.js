@@ -19,9 +19,10 @@ import {
 import { GITHUB_UNREACHABLE } from '../../app/utils/github-wait.js';
 import { debug } from '../logging.js';
 import { duplicateStillUntouched } from './completion-intent.js';
+import { queryDeployEffect } from './deploy-effect.js';
 import { createDeployExclusion } from './deploy-exclusion.js';
 import { acquireDeployLock } from './deploy-lock.js';
-import { scriptSummary } from './failure-class.js';
+import { SUMMARY_MAX_CHARS, scriptSummary } from './failure-class.js';
 import { repoOperationFacts } from './failure-incident-lines.js';
 import {
   FOREIGN_CANDIDATE_OWNER_SUFFIX,
@@ -103,6 +104,7 @@ import { createRepoOpsDeployWorktreeManager } from './worktree.js';
 
 /**
  * @typedef {import('./queue-store.js').RepoOperation} RepoOperation
+ * @typedef {import('./verification-rerun.js').RunFailure} RunFailure
  * @typedef {{ expected_revision: number, state:string, execution_hold:string|null, hold_reason:string|null }} RemovalObservation
  * @typedef {{ repo_id: string, operation_id: string, attempt_id: string, target_sha: string, confirmed: boolean, service_checked?:boolean } & Partial<RemovalObservation>} DeploymentConfirmation
  * @typedef {{ repo_id:string, operation_id:string, attempt_id?:string|null, target_sha:string|null, action:'stop_condition'|'recheck'|'cancel_wait', confirmed?:boolean, bead_ids?:string[] } & RemovalObservation} RemovalRequest
@@ -112,6 +114,7 @@ import { createRepoOpsDeployWorktreeManager } from './worktree.js';
 const default_log = debug('worker:repo-ops');
 
 const RECONCILE_GRACE_MS = 5000;
+const EFFECT_QUERY_INTERVAL_MS = 10 * 60_000;
 
 /**
  * Shared verifies can acquire PR bindings after their subjects freeze. A
@@ -169,6 +172,23 @@ export function failureFingerprint(input) {
       ].join('\n')
     )
     .digest('hex');
+}
+
+/**
+ * Name the files that failed in one run of a judged check. Equal fingerprints
+ * then mean the same files failed the same way.
+ *
+ * @param {RunFailure} run
+ */
+function runFailureFields({ digest, files }) {
+  return {
+    fingerprint: digest,
+    summary: `FAIL ${files[0].file}: ${files[0].error}`.slice(
+      0,
+      SUMMARY_MAX_CHARS
+    ),
+    failed_files: files
+  };
 }
 
 /**
@@ -348,7 +368,7 @@ export function quickfixDeployDisplay(operations, attempt, repo) {
 }
 
 /**
- * @param {{ workspace: string, repo: string, gh?: {prDetail:(repo:string,number:number,include_head_repository:boolean)=>Promise<any>}, readPressure?:()=>Promise<any>, schedulePressure?:(at:number)=>void, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualOperationAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { enabled?:()=>boolean, manualDeploy?: import('./manual-deploy-notifications.js').SendNotice, needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
+ * @param {{ workspace: string, repo: string, gh?: {prDetail:(repo:string,number:number,include_head_repository:boolean)=>Promise<any>}, readPressure?:()=>Promise<any>, schedulePressure?:(at:number)=>void, readDeployIssue?: (bead_id:string)=>Promise<Record<string,any>>, store: ReturnType<typeof import('./queue-store.js').createQueueStore>, locks: ReturnType<typeof import('./locks.js').createLockManager>, manualOperationAllowed?: () => boolean, resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>, gitRun: (args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>, fs?: typeof import('node:fs'), timeline?: { append: (input: any) => unknown }, runner?: ReturnType<typeof createRepoOperationRunner>, deployWorktree?: ReturnType<typeof createRepoOpsDeployWorktreeManager>, deployLock?: typeof acquireDeployLock, runDeployEffect?: Parameters<typeof queryDeployEffect>[0]['run'], transition?: ReturnType<typeof createRepoOperationTransitionLauncher>, verifyCheckout?: { materialize: (input: any) => Promise<any>, verify: (input: any) => Promise<{ ok: boolean }>, cleanup: (input: any) => Promise<void>, relocate?: (input: { repo: string, from: string, to: string, owner?: string }) => Promise<{ ok: boolean, path?: string }> }, runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null, repairHandoff?: RepairHandoffAdapter, policySupported?: () => boolean, conditionWaitPolicy?: () => import('./resolution-ladder.js').ConditionWaitPolicy|null, notify?: { enabled?:()=>boolean, manualDeploy?: import('./manual-deploy-notifications.js').SendNotice, needsHuman: (input: any) => Promise<void>, conditionWaitEntered?: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void> }|null, comment?: (bead_id: string, text: string) => Promise<void>, failureSelfRepairEnabled?: () => boolean, failureConversation?: { autoLaunchEnabled?: () => boolean, launchForBead?: (input: { workspace: string, repo: string, bead_id: string, early_diagnosis?: string }) => Promise<any>, launchForRepoOperation: (input: { workspace: string, repo: string, operation_id: string, early_diagnosis?: boolean }) => Promise<any> }|null, log?: (...args: any[]) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} deps
  */
 export function createRepoOperationCoordinator(deps) {
   const fs = deps.fs || nodeFs;
@@ -405,6 +425,13 @@ export function createRepoOperationCoordinator(deps) {
    * @type {Set<string>}
    */
   const verify_coverage_swept = new Set();
+  /**
+   * When each ended deployment run was last asked for its effect, so polls of
+   * a held deployment do not fetch and query on every pass.
+   *
+   * @type {Map<string, number>}
+   */
+  const effect_queried_at = new Map();
 
   /**
    * Resolve an operation's historical/effective policy without publishing it
@@ -1694,7 +1721,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {any} operation
    * @param {string} operation_id
-   * @param {{ code: string, detail?: string, interrupted?: boolean, exit_code?: number|null, signal?: string|null, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?: string, started_at?: number, finished_at?: number }} failure
+   * @param {{ code: string, detail?: string, interrupted?: boolean, exit_code?: number|null, signal?: string|null, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number, readback_instance?: string, final_failure?: boolean, run_failures?: { full: RunFailure, alone: RunFailure }|null, started_at?: number, finished_at?: number }} failure
    * `finished_at` is the runner marker's script exit time; the record keeps it
    * instead of the settlement time, so a settlement read late still schedules
    * a `condition_wait` recheck and deadline from the exit (dotfiles-rnyd9
@@ -1732,6 +1759,10 @@ export function createRepoOperationCoordinator(deps) {
     const condition_wait =
       failure.code === 'condition_wait' && !current.cancel_request;
     const log_digest = evidence.digest;
+    // The log of one check holds the full run and the isolated runs, so its
+    // digest and its first failure line cannot tell which failure repeated.
+    const runs = (failure.final_failure && failure.run_failures) || null;
+    const alone = runs && runFailureFields(runs.alone);
     const failure_record = {
       code: failure.code,
       ...(failure.readback_instance
@@ -1746,6 +1777,7 @@ export function createRepoOperationCoordinator(deps) {
       detail: failure.detail ?? '',
       interrupted: failure.interrupted === true,
       ...(evidence.summary === null ? {} : { summary: evidence.summary }),
+      ...alone,
       ...(evidence.confirmed ? { evidence_confirmed: true } : {}),
       ...(failure.fetch_failure === 'timeout' ||
       failure.fetch_failure === 'nonzero'
@@ -1768,7 +1800,7 @@ export function createRepoOperationCoordinator(deps) {
         (subject) =>
           !!owners.completion_intents[subject.bead_id]?.worker_decision
       );
-    if (
+    const retry_due =
       !observe_only &&
       !unstarted &&
       !negotiated &&
@@ -1777,8 +1809,11 @@ export function createRepoOperationCoordinator(deps) {
       current.state === 'running' &&
       current.retry === null &&
       access.script_retry &&
-      scriptRetryApplicable(current)
-    ) {
+      scriptRetryApplicable(current);
+    // Running the failed files alone already was this failure's one retry. The
+    // record then says so without a second whole run to name.
+    const retried_alone = retry_due && failure.final_failure === true;
+    if (retry_due && !retried_alone) {
       deps.store.deferRepoOperationRetry(workspace, {
         operation_id,
         attempt_id: current.attempt_id,
@@ -1814,11 +1849,17 @@ export function createRepoOperationCoordinator(deps) {
       ...(Number.isFinite(failure.finished_at)
         ? { finished_at: Number(failure.finished_at) }
         : {}),
-      retry_outcome:
-        current.retry === null &&
-        (negotiated ||
-          blocked_reason !== null ||
-          !scriptRetryApplicable(current))
+      ...(retried_alone && runs
+        ? {
+            first_failure: { ...failure_record, ...runFailureFields(runs.full) }
+          }
+        : {}),
+      retry_outcome: retried_alone
+        ? 'consumed'
+        : current.retry === null &&
+            (negotiated ||
+              blocked_reason !== null ||
+              !scriptRetryApplicable(current))
           ? 'not_applicable'
           : undefined,
       retry_blocked_reason:
@@ -2274,6 +2315,32 @@ export function createRepoOperationCoordinator(deps) {
     return probe.state === 'gone' || probe.state === 'recycled';
   }
 
+  /**
+   * A lost supervisor does not prove that its deploy script ended. Hold a
+   * fixed-limit deployment whose recorded script group is not known to be
+   * gone; a launch without that record keeps its existing handling.
+   *
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {ReturnType<typeof runner.readLaunchMarker>} launch
+   */
+  function holdLostDeploy(operation_id, operation, launch) {
+    if (
+      operation.kind !== 'deploy' ||
+      !launch?.script_identity ||
+      scriptGone(launch)
+    ) {
+      return false;
+    }
+    holdExecution(
+      operation_id,
+      operation,
+      'cleanup_unconfirmed',
+      'supervisor_lost'
+    );
+    return true;
+  }
+
   /** @param {string|null} target_sha */
   async function progressTargetAligned(target_sha) {
     if (target_sha) {
@@ -2715,6 +2782,196 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Complete a deployment whose own run ended without reporting success when
+   * the service already runs its target, or a newer base commit containing it.
+   * Every doubt returns false and leaves the caller's existing judgment.
+   *
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {{ selected?: () => boolean, lock_held?: boolean, force?: boolean }} [options] - `force` skips the spacing of automatic queries for a person's recheck and for a retry about to run.
+   */
+  async function settleFromEffect(operation_id, operation, options = {}) {
+    const { workspace, repo } = deps;
+    const { attempt_id, target_sha } = operation;
+    const running = operation.state === 'running';
+    const held_before_run =
+      operation.execution_hold === 'deployment_unconfirmed' &&
+      (operation.state === 'queued' || operation.state === 'retry_pending');
+    const retry_reserved =
+      operation.state === 'retry_pending' && !operation.execution_hold;
+    if (
+      operation.kind !== 'deploy' ||
+      operation.repo_id !== repo ||
+      (!running && !held_before_run && !retry_reserved) ||
+      !target_sha ||
+      operation.superseded_by ||
+      operation.covered_by ||
+      operation.deploy_evidence_invalid ||
+      operation.cancel_request ||
+      operation.hold_reason?.startsWith('cancelled:')
+    ) {
+      return false;
+    }
+    /** @type {Awaited<ReturnType<typeof deployLock>>|null} */
+    let lock = null;
+    /** @type {import('./deploy-effect.js').DeployEffectWarning[]} */
+    let warnings = [];
+    try {
+      const evidence = invocationEvidence(operation_id, operation);
+      const { launch, marker, problem } = evidence;
+      if (problem || marker?.cancelled) {
+        return false;
+      }
+      // Alignment can hold a deployment before any script starts, so a waiting
+      // record needs proof that nothing runs instead of a launch.
+      if (
+        held_before_run
+          ? !deploymentEnded(operation, launch, marker)
+          : !launch?.log_path
+      ) {
+        return false;
+      }
+      // A running retry still carries the exit of the first run.
+      const exit = marker ?? (running ? null : operation);
+      const timed_out = marker?.timed_out || exit?.exit_code === 124;
+      // The script itself reported this failure, so the service cannot
+      // overrule it.
+      if (exit?.exit_code && !timed_out && !exit.signal) {
+        return false;
+      }
+      if (launch && !marker) {
+        const supervisor = runner.processController.probe(
+          operation.process_identity ?? launch
+        ).state;
+        if (supervisor !== 'gone' && supervisor !== 'recycled') {
+          return false;
+        }
+      }
+      // Only an exit the script reported as its own success ends its work. An
+      // exit it was forced into says nothing about the rest of its group.
+      const finished =
+        marker?.exit_code === 0 && !marker.signal && !marker.timed_out;
+      if (launch && !finished && !scriptGone(launch)) {
+        return false;
+      }
+      const run_key = `${operation_id}:${launch?.started_at ?? attempt_id}`;
+      const queried_at = effect_queried_at.get(run_key);
+      if (
+        !options.force &&
+        queried_at !== undefined &&
+        now() - queried_at < EFFECT_QUERY_INTERVAL_MS
+      ) {
+        return false;
+      }
+      if (!options.lock_held) {
+        lock = await deployLock({
+          repo,
+          nonblocking: true,
+          timeout_ms: operation.timeout_ms ?? DEFAULT_REPO_OPS_TIMEOUT_MS
+        });
+        if (!lock.ok) {
+          return false;
+        }
+      }
+      effect_queried_at.set(run_key, now());
+      const checkout =
+        typeof deploy_worktree.verifyCovered === 'function'
+          ? await deploy_worktree.verifyCovered({ repo, target_sha })
+          : await deploy_worktree.verifyAligned({ repo, target_sha });
+      if (!checkout.ok) {
+        return false;
+      }
+      const base = await manualTarget(true);
+      if (
+        !base?.declaration ||
+        base.target_base !== operation.target_base ||
+        !(await containsCommit(target_sha, base.target_sha))
+      ) {
+        return false;
+      }
+      const effect = await queryDeployEffect({
+        repo,
+        tip_sha: base.target_sha,
+        script_path: base.declaration.script,
+        gitRun: deps.gitRun,
+        run: deps.runDeployEffect
+      });
+      if (
+        !effect ||
+        (effect.commit !== target_sha &&
+          (!(await containsDelivery(operation, effect.commit)) ||
+            !(await containsCommit(effect.commit, base.target_sha))))
+      ) {
+        return false;
+      }
+      if (
+        options.selected?.() === false ||
+        !isDeepStrictEqual(operation, observe(operation_id)) ||
+        !isDeepStrictEqual(
+          evidence,
+          invocationEvidence(operation_id, operation)
+        )
+      ) {
+        // The answer was good but the record moved; let the next pass ask again.
+        effect_queried_at.delete(run_key);
+        return false;
+      }
+      let cause = operation.hold_reason;
+      if (!cause && !timed_out && marker?.exit_code === 0) {
+        cause = 'deployment_readback_failed';
+      } else if (!cause) {
+        cause = timed_out ? 'timeout' : 'interrupted';
+      }
+      warnings = [
+        { step: 'deploy-run', state: 'unconfirmed', detail: cause },
+        ...effect.warnings
+      ];
+      const settled = deps.store.settleRepoOperation(workspace, {
+        operation_id,
+        attempt_id,
+        exit_code: 0,
+        signal: null,
+        finished_at: marker?.finished_at ?? now(),
+        log_digest: launch?.log_path
+          ? fileSha256(launch.log_path, launch.started_at)
+          : null,
+        effect_evidence: {
+          effect_confirmed: true,
+          effect_commit: effect.commit,
+          source: effect.source,
+          exit_code: marker?.exit_code ?? null,
+          signal: marker?.signal ?? null,
+          warnings
+        }
+      });
+      if (!settled.ok) {
+        return false;
+      }
+      effect_queried_at.delete(run_key);
+    } catch (error) {
+      log('deploy effect query failed for %s: %o', operation_id, error);
+      return false;
+    } finally {
+      if (lock?.ok) {
+        await lock.release();
+      }
+    }
+    log('deployment %s completed by its effect: %o', operation_id, warnings);
+    recordRecoveryEvent(
+      operation,
+      'operation_recovery',
+      `${operation_id}:effect`,
+      `배포 효과 확인 — 실행 중인 서비스 커밋으로 완료 · 경고 ${warnings
+        .map((warning) => warning.step)
+        .join(', ')}`.slice(0, 200),
+      { code: 'effect_confirmed' }
+    );
+    await sweepDescendantCoverage(workspace, operation_id);
+    transition.reclaim(workspace, operation_id);
+    return true;
+  }
+
+  /**
    * The supervisor confirmed a requested cancel ended the script. A verify
    * becomes `cancelled`; a deploy may already have changed the service, so
    * it waits in the existing deployment check as a `cancelled:` hold. A group
@@ -2786,7 +3043,7 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} workspace
    * @param {any} operation
    * @param {string} operation_id
-   * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean, cancelled?: boolean, cleanup_unconfirmed?: boolean }} marker
+   * @param {{ exit_code: number|null, raw_exit_code?:number|null, signal: string|null, started_at: number, finished_at: number, timed_out?: boolean, cancelled?: boolean, cleanup_unconfirmed?: boolean, final_failure?: boolean, run_failures?: { full: RunFailure, alone: RunFailure }|null }} marker
    * @param {()=>boolean} [stillSelected] - Only used to adopt an observed success. A failed readback grants no automatic retry.
    */
   async function settleFromMarker(
@@ -2802,6 +3059,33 @@ export function createRepoOperationCoordinator(deps) {
     }
     const progress_deploy =
       operation.kind === 'deploy' && operation.timeout_mode === 'progress';
+    const ended_early =
+      marker.timed_out ||
+      marker.exit_code === 124 ||
+      marker.exit_code === null ||
+      marker.signal;
+    // Neither the service's answer nor a retry is safe while part of the
+    // script may still be deploying.
+    if (
+      operation.kind === 'deploy' &&
+      ended_early &&
+      marker.cleanup_unconfirmed &&
+      !scriptGone(
+        runner.readLaunchMarker(workspace, operation_id, operation.attempt_id)
+      )
+    ) {
+      holdExecution(
+        operation_id,
+        operation,
+        'cleanup_unconfirmed',
+        'group_exit_unconfirmed',
+        marker
+      );
+      return;
+    }
+    if (ended_early && (await settleFromEffect(operation_id, operation))) {
+      return;
+    }
     if (
       progress_deploy &&
       marker.exit_code === 124 &&
@@ -2822,13 +3106,7 @@ export function createRepoOperationCoordinator(deps) {
         return;
       }
     }
-    if (
-      (progress_deploy || operation.manual_request) &&
-      (marker.timed_out ||
-        marker.exit_code === 124 ||
-        marker.exit_code === null ||
-        marker.signal)
-    ) {
+    if ((progress_deploy || operation.manual_request) && ended_early) {
       await holdDeployment(
         operation_id,
         operation,
@@ -2934,6 +3212,8 @@ export function createRepoOperationCoordinator(deps) {
               : 'script_failed',
         exit_code: marker.exit_code,
         signal: marker.signal,
+        final_failure: marker.final_failure,
+        run_failures: marker.run_failures,
         started_at: marker.started_at,
         finished_at: marker.finished_at
       }
@@ -4069,6 +4349,17 @@ export function createRepoOperationCoordinator(deps) {
     try {
       if (operationBlocked(deps.store.snapshot(workspace), operation_id)) {
         return { ok: true, queued: true, operation_id };
+      }
+      // The pass that reserved this retry may have found the lock busy or the
+      // query failing. Ask once more under this lock before running again.
+      if (
+        plan.retry === true &&
+        (await settleFromEffect(operation_id, operation, {
+          lock_held: true,
+          force: true
+        }))
+      ) {
+        return { ok: true, operation_id, terminal: true };
       }
       // A retry re-binds for real: the contract lets a target that moved while
       // the first attempt failed supersede this record (§3.2), and that verdict
@@ -6158,6 +6449,11 @@ export function createRepoOperationCoordinator(deps) {
         return { ok: false, code: 'target_unresolved' };
       }
       if (deployment_held) {
+        if (
+          await settleFromEffect(id, op, { selected: current, force: true })
+        ) {
+          return { ok: true, applied: true };
+        }
         return op.hold_reason
           ? stale
           : { ok: false, code: 'execution_unconfirmed' };
@@ -6375,7 +6671,16 @@ export function createRepoOperationCoordinator(deps) {
             cancelled: true
           });
         }
-        if (op.kind === 'deploy' && unchanged()) {
+        if (
+          op.kind === 'deploy' &&
+          unchanged() &&
+          !(await settleFromEffect(id, op, {
+            selected: unchanged,
+            lock_held: true,
+            force: true
+          })) &&
+          unchanged()
+        ) {
           holdExecution(
             id,
             op,
@@ -6820,6 +7125,34 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * A run without a progress channel gives no other sign of life, so a waiter
+   * counts its growing output. The first look only sets the starting point.
+   *
+   * @returns {(operation: any) => boolean} Whether the log grew since the last
+   * look.
+   */
+  function outputWatch() {
+    /** @type {{ path: string, size: number }|null} */
+    let seen = null;
+    return (operation) => {
+      const log_path = operation?.log_path;
+      if (typeof log_path !== 'string' || log_path.length === 0) {
+        return false;
+      }
+      let size = 0;
+      try {
+        size = fs.statSync(log_path).size;
+      } catch {
+        return false;
+      }
+      const grew =
+        seen !== null && size > (seen.path === log_path ? seen.size : 0);
+      seen = { path: log_path, size };
+      return grew;
+    };
+  }
+
+  /**
    * @param {string} operation_id
    * @param {{ head_sha?: string, timeout_ms?: number, poll_ms?: number, gate_bead_id?:string }} [options]
    */
@@ -6844,6 +7177,7 @@ export function createRepoOperationCoordinator(deps) {
         ? now() + budget
         : null;
     const poll_ms = options.poll_ms ?? 100;
+    const outputGrew = outputWatch();
     while (deadline === null || now() <= deadline) {
       await reconcile(deps.workspace);
       const receipt = verifyReceipt(operation_id, head_sha);
@@ -6890,10 +7224,12 @@ export function createRepoOperationCoordinator(deps) {
       ) {
         return receipt;
       }
+      const grew = outputGrew(operation);
       if (
         !progress &&
-        deadline === null &&
-        operation.verify_wait_timeout_ms === undefined
+        (deadline === null
+          ? operation.verify_wait_timeout_ms === undefined
+          : grew)
       ) {
         deadline = now() + budget;
       }
@@ -7408,9 +7744,9 @@ export function createRepoOperationCoordinator(deps) {
       Number.isFinite(input.poll_ms) && Number(input.poll_ms) > 0
         ? Number(input.poll_ms)
         : 100;
-    const deadline = progress
-      ? null
-      : now() + input.timeout_ms + RECONCILE_GRACE_MS;
+    const budget = input.timeout_ms + RECONCILE_GRACE_MS;
+    let deadline = progress ? null : now() + budget;
+    const outputGrew = outputWatch();
     /** @type {any} */
     let evidence = null;
     while (true) {
@@ -7455,6 +7791,12 @@ export function createRepoOperationCoordinator(deps) {
         )
       ) {
         return evidence;
+      }
+      if (
+        deadline !== null &&
+        outputGrew(observe(currentTipOf(operation_id)))
+      ) {
+        deadline = now() + budget;
       }
       const remaining_ms = deadline === null ? poll_ms : deadline - now();
       if (remaining_ms <= 0) {
@@ -7695,8 +8037,10 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (operation.state === 'retry_pending') {
         // Alignment stopped before this retry launched. Any retained marker
-        // belongs to the first failure and cannot settle the missing deploy.
+        // belongs to the first failure and cannot settle the missing deploy;
+        // only the service itself can show that the target already runs.
         if (operation.execution_hold) {
+          await settleFromEffect(operation_id, operation);
           continue;
         }
         const current_queue = deps.store.snapshot(workspace);
@@ -7751,6 +8095,7 @@ export function createRepoOperationCoordinator(deps) {
         operation.timeout_mode !== 'progress' &&
         !operation.manual_request
       ) {
+        await settleFromEffect(operation_id, operation);
         continue;
       }
       if (
@@ -7801,6 +8146,10 @@ export function createRepoOperationCoordinator(deps) {
           operation.execution_hold
         ) {
           await observeProgressRun(workspace, operation_id, operation, launch);
+          const held = observe(operation_id);
+          if (held?.execution_hold === 'deployment_unconfirmed') {
+            await settleFromEffect(operation_id, held);
+          }
           continue;
         }
       }
@@ -7845,6 +8194,19 @@ export function createRepoOperationCoordinator(deps) {
               );
               continue;
             }
+          }
+          if (
+            holdLostDeploy(
+              operation_id,
+              operation,
+              runner.readLaunchMarker(
+                workspace,
+                operation_id,
+                operation.attempt_id
+              )
+            )
+          ) {
+            continue;
           }
           if (operation.retry?.consumed_key) {
             await settleConsumedRetry(workspace, {
@@ -7962,6 +8324,9 @@ export function createRepoOperationCoordinator(deps) {
               : { target_sha: launch.target_sha })
           });
         } else if (probe.state === 'gone' || probe.state === 'recycled') {
+          if (holdLostDeploy(operation_id, operation, launch)) {
+            continue;
+          }
           if (consumed_retry) {
             await settleConsumedRetry(workspace, { operation_id });
           } else {

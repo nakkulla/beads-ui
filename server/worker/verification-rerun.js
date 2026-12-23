@@ -1,0 +1,451 @@
+/**
+ * Judge the files that failed in one normally finished full Vitest run by
+ * running each of them alone, once, inside the same execution.
+ *
+ * @import { ChildProcess } from 'node:child_process'
+ * @typedef {{file:string,project:string,state:string,errors?:{test:string,message:string}[]}} ModuleResult
+ * @typedef {{digest:string,files:{file:string,error:string}[]}} RunFailure
+ * @typedef {{version:number,failed:string[],retried:string[],final:boolean,run_failures?:{full:RunFailure,alone:RunFailure}}} RerunRecord
+ */
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { failureHead } from './failure-class.js';
+import {
+  createVerificationQueue,
+  privateDirectory,
+  privateRecord,
+  savePrivate
+} from './verification-queue.js';
+
+// The common runner marks an item it saw this often in its recorded week.
+const REPEATED = 3;
+export const ADVISORY = 'warning: advisory: ';
+
+/**
+ * Join an option with its separate value so one rule reads both forms.
+ *
+ * @param {string[]} options
+ */
+export function joinOptions(options) {
+  const joined = [...options];
+  for (let i = 0; i < joined.length; i++) {
+    if (/^--(?:maxWorkers|max-workers|reporter)$/.test(joined[i])) {
+      joined[i] += '=' + joined.splice(i + 1, 1)[0];
+    }
+  }
+  return joined;
+}
+
+/**
+ * Only a run without a file or name filter reports on every file.
+ *
+ * @param {string[]} command
+ */
+export function wholeSuite(command) {
+  return (
+    command[0] === 'vitest' &&
+    command[1] === 'run' &&
+    joinOptions(command.slice(2)).every((arg) =>
+      /^--(?:reporter=.+|max(?:Workers|-workers)=[1-9]\d*%?|no-file-parallelism)$/.test(
+        arg
+      )
+    )
+  );
+}
+
+/**
+ * Add the reporter that leaves the result of each file, beside the caller's
+ * own reporters.
+ *
+ * @param {string[]} command
+ */
+export function reportModules(command) {
+  if (!command.some((arg) => /^--reporter(?:=|$)/.test(arg))) {
+    command.push('--reporter=default');
+  }
+  command.push(
+    '--reporter=' + path.join(import.meta.dirname, 'verification-reporter.js')
+  );
+}
+
+/**
+ * Open a progress channel nobody reads. Node leaves an ignored descriptor
+ * above stderr closed, so the reporter would write into an unrelated one.
+ */
+export function discardProgress() {
+  return fs.openSync(os.devNull, 'w');
+}
+
+/**
+ * Read what the reporter left at the end of one run. A file without its own
+ * result makes the whole record unusable.
+ *
+ * @param {string} file
+ * @returns {{reason:string,errors:number,modules:ModuleResult[],advisories?:string[]}|null}
+ */
+function runRecord(file) {
+  try {
+    const record = privateRecord(file);
+    if (
+      record?.version !== 1 ||
+      !Array.isArray(record.modules) ||
+      record.modules.length !== record.total ||
+      !record.modules.every(
+        (/** @type {any} */ module) =>
+          typeof module?.file === 'string' &&
+          path.isAbsolute(module.file) &&
+          typeof module.project === 'string' &&
+          ['passed', 'skipped', 'failed'].includes(module.state)
+      )
+    ) {
+      return null;
+    }
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+/** @param {ReturnType<typeof runRecord>} record */
+function failedModules(record) {
+  if (record?.reason !== 'failed' || record.errors !== 0) {
+    return [];
+  }
+  const failed = record.modules.filter(({ state }) => state === 'failed');
+  return failed.length < record.modules.length
+    ? failed.sort((a, b) => (a.file < b.file ? -1 : 1))
+    : [];
+}
+
+/** @param {ReturnType<typeof runRecord>} record */
+function advisoryLines(record) {
+  return Array.isArray(record?.advisories)
+    ? record.advisories.filter(
+        (line) => typeof line === 'string' && line.startsWith(ADVISORY)
+      )
+    : [];
+}
+
+/**
+ * The result of one file from its isolated run, or null when that run cannot
+ * tell.
+ *
+ * @param {string} file
+ * @param {ModuleResult} module
+ * @param {number|null} code
+ */
+function aloneResult(file, module, code) {
+  const record = runRecord(file);
+  const [only] = record?.modules ?? [];
+  // An error outside the tests says nothing about the file itself.
+  if (
+    record?.modules.length !== 1 ||
+    record.errors !== 0 ||
+    only.file !== module.file ||
+    only.project !== module.project
+  ) {
+    return null;
+  }
+  const expected = code === 0 ? 'passed' : code === 1 ? 'failed' : null;
+  return record.reason === expected && only.state === expected ? only : null;
+}
+
+/** @param {ModuleResult} module */
+function label({ file }) {
+  return path.relative(process.cwd(), file).replace(/[\r\n]+/g, ' ');
+}
+
+/** @param {ModuleResult} module */
+function namedErrors({ errors }) {
+  return Array.isArray(errors)
+    ? errors
+        .filter(
+          (error) =>
+            typeof error?.test === 'string' && typeof error.message === 'string'
+        )
+        .map(({ test, message }) => ({
+          test,
+          line: (test ? test + ': ' : '') + failureHead(message)
+        }))
+    : [];
+}
+
+/**
+ * Describe how the files that failed alone failed in each run, so that equal
+ * digests mean the same failure happened twice. A test that failed only beside
+ * other files says nothing about the isolated failure.
+ *
+ * @param {{full:ModuleResult,alone:ModuleResult}[]} failed
+ * @returns {{full:RunFailure,alone:RunFailure}|undefined} undefined when a file
+ * left no error of its own.
+ */
+function runFailures(failed) {
+  const files = failed.map(({ full, alone }) => {
+    const errors = namedErrors(alone);
+    const tests = new Set(errors.map(({ test }) => test));
+    return {
+      file: label(alone),
+      project: alone.project,
+      full: namedErrors(full)
+        .filter(({ test }) => tests.has(test))
+        .map(({ line }) => line)
+        .sort(),
+      alone: errors.map(({ line }) => line).sort()
+    };
+  });
+  if (!files.length || files.some(({ alone }) => !alone.length)) {
+    return undefined;
+  }
+  /** @param {'full'|'alone'} run */
+  function runFailure(run) {
+    return {
+      digest: createHash('sha256')
+        .update(
+          JSON.stringify(
+            files.map((entry) => [entry.file, entry.project, entry[run]])
+          )
+        )
+        .digest('hex'),
+      files: files.map((entry) => ({
+        file: entry.file,
+        error: entry[run][0] ?? ''
+      }))
+    };
+  }
+  return { full: runFailure('full'), alone: runFailure('alone') };
+}
+
+/** @param {string[]} parts */
+function itemKey(...parts) {
+  return createHash('sha256')
+    .update(['beads-ui', ...parts].join(':'))
+    .digest('hex');
+}
+
+/**
+ * Leave the warnings of one run to the common runner in a single record and
+ * show each on its own line. Neither step can change the verdict.
+ *
+ * @param {ModuleResult[]} retried
+ * @param {string[]} advisories
+ * @param {(line:string)=>void} say
+ */
+async function warn(retried, advisories, say) {
+  const items = retried.map((module) => ({
+    file: label(module),
+    key: itemKey(module.project, label(module))
+  }));
+  // The measured size moves with ordinary edits, so only the name before it
+  // identifies an advisory.
+  const limits = new Map(
+    advisories.map((line) => [
+      itemKey('advisory', line.slice(ADVISORY.length).split(' — ')[0]),
+      line
+    ])
+  );
+  if (!items.length && !limits.size) {
+    return;
+  }
+  let available = true;
+  /** @type {any} */
+  let seen = {};
+  try {
+    const file = process.env.VERIFICATION_WARNING_FILE;
+    if (!file) {
+      throw new Error('warning record not offered');
+    }
+    savePrivate(file, {
+      version: 1,
+      items: Object.fromEntries([
+        ...items.map(({ key }) => [key, 'retried']),
+        ...[...limits.keys()].map((key) => [key, 'advisory'])
+      ])
+    });
+  } catch {
+    available = false;
+  }
+  try {
+    if (items.length) {
+      seen = (await createVerificationQueue().history()).warning_items ?? {};
+    }
+  } catch {
+    available = false;
+  }
+  say(
+    `warnings: ${items.length + limits.size} (retried=${items.length} baseline=0 advisory=${limits.size})`
+  );
+  for (const { file, key } of items) {
+    const count =
+      1 +
+      (Number(seen[key]?.retried) || 0) +
+      (Number(seen[key]?.baseline) || 0);
+    say(
+      `warning: retried: ${file} failed in the full run and passed alone` +
+        (count >= REPEATED ? ` repeated=${count}` : '')
+    );
+  }
+  for (const line of limits.values()) {
+    say(line);
+  }
+  if (!available) {
+    say('verification: warn: warning items unavailable');
+  }
+}
+
+/**
+ * Judge a full run that ended by itself. An isolated run without a readable
+ * result leaves the full run's failure open. Only a file that also failed
+ * alone makes that failure final.
+ *
+ * @param {string[]} command
+ * @param {string} output
+ * @param {number|null} code
+ * @param {(argv:string[],modules_file:string)=>Promise<number|null>} isolate
+ * @param {(line:string)=>void} say
+ * @returns {Promise<{passed:boolean,record:RerunRecord}|null>}
+ */
+export async function judgeSuite(command, output, code, isolate, say) {
+  if (code !== 0 && code !== 1) {
+    return null;
+  }
+  const record = runRecord(output + '.modules');
+  const modules = code === 1 ? failedModules(record) : [];
+  /** @type {{full:ModuleResult,alone:ModuleResult}[]} */
+  const failures = [];
+  /** @type {ModuleResult[]} */
+  const retried = [];
+  for (const [index, module] of modules.entries()) {
+    const file = output + '.modules-' + (index + 1);
+    say('verification: rerunning alone: ' + label(module));
+    const argv = [
+      command[0],
+      'run',
+      module.file,
+      ...(module.project ? ['--project=' + module.project] : []),
+      ...command.slice(2)
+    ];
+    const alone = aloneResult(file, module, await isolate(argv, file));
+    if (!alone) {
+      break;
+    }
+    if (alone.state === 'passed') {
+      retried.push(module);
+    } else {
+      failures.push({ full: module, alone });
+    }
+  }
+  await warn(retried, advisoryLines(record), say);
+  const failed = failures.map(({ alone }) => label(alone));
+  if (failed.length) {
+    say('verification: failed alone: ' + failed.join(','));
+  }
+  if (!modules.length) {
+    return null;
+  }
+  const run_failures = runFailures(failures);
+  return {
+    passed: retried.length === modules.length,
+    record: {
+      version: 1,
+      failed,
+      retried: retried.map(label),
+      final:
+        failed.length > 0 && failed.length + retried.length === modules.length,
+      ...(run_failures ? { run_failures } : {})
+    }
+  };
+}
+
+/**
+ * Hand a failure that the isolated runs made final to the operation that
+ * asked for this check. A lost file only leaves its ordinary retry in place.
+ *
+ * @param {RerunRecord|undefined} record
+ */
+export function reportFinalFailure(record) {
+  const file = process.env.VERIFICATION_VERDICT_FILE;
+  if (!file || record?.final !== true) {
+    return;
+  }
+  try {
+    savePrivate(file, {
+      version: 1,
+      target_sha: process.env.REPO_OPS_TARGET_SHA,
+      failed: record.failed,
+      ...(record.run_failures ? { run_failures: record.run_failures } : {})
+    });
+  } catch {
+    // The exit still reports the failure.
+  }
+}
+
+/**
+ * Run a full suite nobody manages and judge it like a managed one, inside the
+ * caller's own host lease and deadline.
+ *
+ * @param {string[]} command
+ * @returns {Promise<{code:number|null,signal:NodeJS.Signals|null}>}
+ */
+export async function runSuite(command) {
+  const dir = path.join(os.tmpdir(), 'verification-' + randomUUID());
+  const output = path.join(dir, 'run');
+  // Only this run may name warning items or a final failure. A test that
+  // starts another check must not write into them.
+  const env = { ...process.env };
+  delete env.VERIFICATION_WARNING_FILE;
+  delete env.VERIFICATION_VERDICT_FILE;
+  try {
+    privateDirectory(dir);
+  } catch {
+    // Without the per-file results only the exit decides.
+  }
+  const progress = discardProgress();
+  /** @type {ChildProcess|undefined} */
+  let child;
+  let stopped = false;
+  for (const signal of /** @type {const} */ (['SIGINT', 'SIGTERM', 'SIGHUP'])) {
+    process.once(signal, () => {
+      stopped = true;
+      child?.kill(signal);
+    });
+  }
+  /**
+   * @param {string[]} argv
+   * @param {string} modules_file
+   * @returns {Promise<{code:number|null,signal:NodeJS.Signals|null}>}
+   */
+  function phase(argv, modules_file) {
+    return new Promise((resolve) => {
+      child = spawn(argv[0], argv.slice(1), {
+        env: { ...env, VERIFICATION_MODULES_FILE: modules_file },
+        stdio: ['inherit', 'inherit', 'inherit', progress]
+      });
+      child.once('error', (error) => {
+        console.error(error.message);
+        resolve({ code: 127, signal: null });
+      });
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+  }
+  try {
+    const argv = [...command];
+    reportModules(argv);
+    const end = await phase(argv, output + '.modules');
+    const judged = await judgeSuite(
+      argv,
+      output,
+      end.code,
+      async (alone, modules_file) =>
+        stopped ? null : (await phase(alone, modules_file)).code,
+      (line) => process.stdout.write(line + '\n')
+    ).catch(() => null);
+    reportFinalFailure(judged?.record);
+    return judged?.passed ? { code: 0, signal: null } : end;
+  } finally {
+    fs.closeSync(progress);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
