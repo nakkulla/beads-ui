@@ -79,13 +79,77 @@ function commandDigest(command) {
 }
 
 /**
- * Include ignored and untracked inputs, the installed dependency tree and
- * executable bytes. Never follow an unenumerated link to share a success.
+ * Identify one program file, or give null when it cannot be read.
+ *
+ * @param {string|undefined} file
+ */
+function programVersion(file) {
+  try {
+    const real = fs.realpathSync(String(file));
+    return digest([
+      file,
+      real,
+      fs.statSync(real).mode,
+      hash(fs.readFileSync(real))
+    ]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Identify the programs that run a check. One that lies inside the checkout
+ * is part of the candidate too, and there its change counts first.
  *
  * @param {string[]} command
- * @param {string} host
+ * @returns {Record<string,string|null>}
  */
-function commandInputs(command, host) {
+function toolVersions(command) {
+  const program = command[0].includes(path.sep)
+    ? path.resolve(command[0])
+    : process.env.PATH?.split(path.delimiter)
+        .map((dir) => path.resolve(dir, command[0]))
+        .find((file) => {
+          try {
+            fs.accessSync(file, fs.constants.X_OK);
+            return fs.statSync(file).isFile();
+          } catch {
+            return false;
+          }
+        });
+  const checkers = [
+    import.meta.filename,
+    path.join(import.meta.dirname, 'verification-reporter.js'),
+    path.join(import.meta.dirname, 'verification-rerun.js')
+  ].map(programVersion);
+  return {
+    node: programVersion(process.execPath),
+    command: programVersion(program),
+    checker: checkers.includes(null) ? null : digest(checkers)
+  };
+}
+
+/**
+ * A tool that can no longer be read counts as changed.
+ *
+ * @param {Record<string,string|null>} before
+ * @param {Record<string,string|null>} after
+ */
+function changedTools(before, after) {
+  return Object.keys(before).filter(
+    (kind) => after[kind] === null || after[kind] !== before[kind]
+  );
+}
+
+/**
+ * Identify the candidate by its commit, every file of its checkout and the
+ * command that checks it. Include ignored and untracked files and the
+ * installed dependency tree. Never follow an unenumerated link to share a
+ * success.
+ *
+ * @param {string[]} command
+ */
+function candidateContent(command) {
   const root = process.cwd();
   const state = createHash('sha256');
   if (fs.existsSync(path.join(root, '.git'))) {
@@ -134,39 +198,23 @@ function commandInputs(command, host) {
     }
   }
   visit(root);
-  const content = state.copy().digest('hex');
-  const tool = command[0].includes(path.sep)
-    ? path.resolve(command[0])
-    : process.env.PATH?.split(path.delimiter)
-        .map((dir) => path.resolve(dir, command[0]))
-        .find((file) => {
-          try {
-            fs.accessSync(file, fs.constants.X_OK);
-            return fs.statSync(file).isFile();
-          } catch {
-            return false;
-          }
-        });
-  if (!tool) {
+  state.update(JSON.stringify(command));
+  return { content: state.digest('hex'), shareable };
+}
+
+/**
+ * Only another request's success needs every input to match, down to the
+ * environment and the common runner's own program. The same request is
+ * recognized by its candidate alone.
+ *
+ * @param {string[]} command
+ * @param {string} host
+ */
+function commandInputs(command, host) {
+  const tools = toolVersions(command);
+  const { content, shareable } = candidateContent(command);
+  if (Object.values(tools).includes(null)) {
     throw new Error('verification tool missing');
-  }
-  for (const file of [
-    process.execPath,
-    tool,
-    host,
-    import.meta.filename,
-    path.join(import.meta.dirname, 'verification-reporter.js'),
-    path.join(import.meta.dirname, 'verification-rerun.js')
-  ]) {
-    const real = fs.realpathSync(file);
-    state.update(
-      JSON.stringify([
-        file,
-        real,
-        fs.statSync(real).mode,
-        hash(fs.readFileSync(real))
-      ])
-    );
   }
   // The shell's logical PWD can differ from the physical cwd after exec
   // (notably /var versus /private/var). The physical root is already bound.
@@ -188,42 +236,72 @@ function commandInputs(command, host) {
     'SHLVL',
     'PWD'
   ];
-  const tree = state.copy().digest('hex');
-  state.update(
-    JSON.stringify([
-      command,
-      process.platform,
-      process.arch,
-      process.versions,
-      Object.keys(process.env)
-        .sort()
-        .filter((key) => !transient.includes(key))
-        .map((key) => [key, process.env[key]])
-    ])
-  );
-  return { key: state.digest('hex'), tree, content, shareable };
+  const key = digest([
+    content,
+    tools,
+    programVersion(host),
+    process.platform,
+    process.arch,
+    process.versions,
+    Object.keys(process.env)
+      .sort()
+      .filter((name) => !transient.includes(name))
+      .map((name) => [name, process.env[name]])
+  ]);
+  return { key, content, tools, shareable };
+}
+
+/**
+ * A checkout that cannot be read is not the admitted candidate either.
+ *
+ * @param {any} receipt
+ */
+function contentKept(receipt) {
+  try {
+    return candidateContent(receipt.command).content === receipt.content;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A written limit can be the user's own, so it allows no second run.
+ *
+ * @param {any} request
+ */
+function repeatable({ obligation, attempt_limit }) {
+  return obligation === 'automatic' && (attempt_limit ?? null) === null;
 }
 
 /**
  * A shared execution needs a live consumer even when the first Worker
- * has paused. Only a confirmed link to these exact inputs counts.
+ * has paused. Only a confirmed link to these exact inputs counts. A second
+ * run also needs an owner whose own request allows one.
  *
  * @param {string} file
  * @param {any} receipt
+ * @param {boolean} [again]
  */
-async function verificationAuthorized(file, receipt) {
-  if (!receipt.worker_control) {
-    return true;
-  }
-  const { request } = receipt;
+async function verificationAuthorized(file, receipt, again = false) {
+  const { request, worker_control } = receipt;
   if (request.obligation !== 'shared-execution') {
-    return workerVerificationOwner(request, receipt.worker_control);
+    return (
+      (!again || repeatable(request)) &&
+      (!worker_control || workerVerificationOwner(request, worker_control))
+    );
+  }
+  if (!again && !worker_control) {
+    return true;
   }
   const host = createVerificationQueue();
   for (const name of fs.readdirSync(file + '.consumers')) {
     try {
       const consumer = privateRecord(path.join(file + '.consumers', name));
-      if (!consumer || digest(consumer.request_id) !== name) {
+      if (
+        !consumer ||
+        digest(consumer.request_id) !== name ||
+        (again && !repeatable(consumer))
+      ) {
         continue;
       }
       const status = await host.call('status', consumer);
@@ -260,6 +338,73 @@ async function verificationAuthorized(file, receipt) {
 }
 
 /**
+ * Whether every process an ended run started is gone. One may still be
+ * exiting, so give it a moment.
+ */
+async function processesEnded() {
+  for (const wait of [0, 100, 200, 400, 800]) {
+    await delay(wait);
+    const members = groupMembers(process.pid);
+    if (!members.length) {
+      // The listing itself runs in this group. Without it nothing was seen.
+      return false;
+    }
+    if (
+      members.every(({ pid, started_at }) => {
+        const seen = inspectProcess(pid);
+        return seen.ok && (!seen.alive || seen.started_at !== started_at);
+      })
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Read right before a second run what the first one was started on. The host
+ * watches the execution only at intervals, and anything unconfirmed leaves
+ * the first run without a result.
+ *
+ * @param {string} file
+ * @param {any} receipt
+ */
+async function mayRunAgain(file, receipt) {
+  const { request, output } = receipt;
+  if (process.env.HERMES_CRON_SESSION || !(await processesEnded())) {
+    return false;
+  }
+  try {
+    if (!(await verificationAuthorized(file, receipt, true))) {
+      return false;
+    }
+    const host = createVerificationQueue();
+    if (request.turn) {
+      const turn = await host.call('status', request.turn);
+      if (
+        turn.state !== 'held' ||
+        turn.cancelled ||
+        turn.fence !== request.turn.fence
+      ) {
+        return false;
+      }
+    }
+    const admission = privateRecord(output + '.accepted');
+    const status = await host.call('status', request);
+    return (
+      status.state === 'running' &&
+      !status.cancelled &&
+      status.ticket === admission?.ticket &&
+      status.generation === admission.generation &&
+      status.attempts === admission.attempts + 1 &&
+      (status.deadline_ms ?? Infinity) > Date.now()
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * @param {string} file
  * @param {string[]} command
  * @param {(argv:string[],grant:number)=>number} workers
@@ -269,7 +414,7 @@ export async function executeLeased(file, command, workers) {
   if (!receipt || !isDeepStrictEqual(command, receipt.command)) {
     throw new Error('verification command changed');
   }
-  const { request, inputs, output } = receipt;
+  const { request, output } = receipt;
   if (!(await verificationAuthorized(file, receipt))) {
     throw new Error('worker_owner_unconfirmed');
   }
@@ -293,10 +438,10 @@ export async function executeLeased(file, command, workers) {
       throw new Error('PR verification checkout changed');
     }
   }
-  if (
-    receipt.check_inputs &&
-    commandInputs(command, receipt.host).tree !== inputs
-  ) {
+  // The tools may differ from the admitted ones. The run is then judged by
+  // those it starts with.
+  let tools = receipt.check_inputs ? toolVersions(receipt.command) : null;
+  if (tools && (Object.values(tools).includes(null) || !contentKept(receipt))) {
     throw new Error('verification inputs changed before start');
   }
   if (request.kind === 'test') {
@@ -365,8 +510,8 @@ export async function executeLeased(file, command, workers) {
     delete base_env[key];
   }
   /**
-   * Run one process of this check to its end. The full run and every isolated
-   * run after it have the same inactivity limit of their own.
+   * Run one process of this check to its end. Every full run and every
+   * isolated run after it have the same inactivity limit of their own.
    *
    * @param {string[]} argv
    * @param {string} modules_file
@@ -438,39 +583,90 @@ export async function executeLeased(file, command, workers) {
     watch?.close();
     return { code, timed_out, lost };
   }
-  const { code, timed_out, lost } = await phase(command, output + '.modules');
-  // Only a full run that ended by itself is judged further. Without a readable
-  // isolated result its own exit stays the result.
-  const rerun =
-    whole && complete && !lost && !timed_out
-      ? await judgeSuite(
-          command,
-          output,
-          code,
-          async (argv, modules_file) => {
-            const alone = await phase(argv, modules_file);
-            return complete && !alone.lost && !alone.timed_out
-              ? alone.code
-              : null;
-          },
-          (line) => record(process.stdout, Buffer.from(line + '\n'))
-        ).catch(() => null)
-      : null;
+  /** @param {string} line */
+  function say(line) {
+    record(process.stdout, Buffer.from(line + '\n'));
+  }
+  /**
+   * Run the whole command once and judge the files that failed in it.
+   *
+   * @param {string} base - Where this run leaves its per-file results
+   */
+  async function fullRun(base) {
+    const { code, timed_out, lost } = await phase(command, base + '.modules');
+    // Only a full run that ended by itself is judged further. Without a
+    // readable isolated result its own exit stays the result.
+    const rerun =
+      whole && complete && !lost && !timed_out
+        ? await judgeSuite(
+            command,
+            base,
+            code,
+            async (argv, modules_file) => {
+              const alone = await phase(argv, modules_file);
+              return complete && !alone.lost && !alone.timed_out
+                ? alone.code
+                : null;
+            },
+            say
+          ).catch(() => null)
+        : null;
+    return {
+      ended: !lost && (code !== null || timed_out),
+      exit: timed_out ? 124 : rerun?.passed ? 0 : (code ?? 125),
+      rerun
+    };
+  }
+  /** @type {Set<string>} */
+  const changed = new Set(tools ? changedTools(receipt.tools, tools) : []);
+  let run = await fullRun(output);
+  // Every later reader takes the state of the tools from this record. The exit
+  // stays the command's own, so the host and the record keep agreeing on it.
+  /** @type {Record<string,unknown>} */
+  let judged = {};
+  for (let runs = 1; tools; runs++) {
+    const after = toolVersions(receipt.command);
+    const drift = changedTools(tools, after);
+    drift.forEach((kind) => changed.add(kind));
+    const passed = complete && run.ended && run.exit === 0;
+    const content_kept = contentKept(receipt);
+    const tool_void = passed && content_kept && drift.length > 0;
+    judged = {
+      runs,
+      changed_tools: [...changed].sort(),
+      admitted_tools:
+        passed && !drift.length && !changedTools(receipt.tools, tools).length,
+      tool_void,
+      content_kept
+    };
+    if (
+      !tool_void ||
+      runs > 1 ||
+      Object.values(after).includes(null) ||
+      !(await mayRunAgain(file, receipt))
+    ) {
+      break;
+    }
+    say(
+      'verification: rerunning in full, tools changed during the run: ' +
+        drift.join(',')
+    );
+    tools = after;
+    run = await fullRun(output + '.recheck');
+  }
   fs.fsyncSync(fd);
   fs.closeSync(fd);
-  if (!complete || lost) {
+  if (!complete || !run.ended) {
     return 125;
   }
-  const exit = timed_out ? 124 : rerun?.passed ? 0 : (code ?? 125);
-  if (code !== null || timed_out) {
-    savePrivate(output + '.exit', {
-      binding: digest(receipt),
-      exit,
-      hash: captured.digest('hex'),
-      ...(rerun ? { rerun: rerun.record } : {})
-    });
-  }
-  return exit;
+  savePrivate(output + '.exit', {
+    binding: digest(receipt),
+    exit: run.exit,
+    hash: captured.digest('hex'),
+    ...(run.rerun ? { rerun: run.rerun.record } : {}),
+    ...judged
+  });
+  return run.exit;
 }
 
 /**
@@ -502,42 +698,17 @@ function withdrawn(status) {
 }
 
 /**
- * The launcher refused this allocation before it opened the command's output,
- * so its exit is not a result of the command.
- *
- * @param {any} receipt
- * @param {any} status
- */
-function neverStarted({ output }, status) {
-  return (
-    status.state === 'finished' &&
-    status.exit !== 0 &&
-    !fs.existsSync(output + '.capture') &&
-    !fs.existsSync(output + '.exit')
-  );
-}
-
-/**
- * Withdraw a finished run that is unusable only because a tool outside the
- * checkout changed under it. The host alone returns the attempt and holds a
- * repeated fault. Without its answer the attempt stays spent as before.
+ * Withdraw a finished run whose own record says that only its tools changed
+ * under it. The host alone returns the attempt and holds a repeated fault.
+ * Without its answer the attempt stays spent as before.
  *
  * @param {VerificationQueue} host
- * @param {any} receipt
+ * @param {any} request
  * @param {any} status
- * @param {ReturnType<typeof commandInputs>} current
+ * @param {any} evidence
  */
-async function reportVoid(host, receipt, status, current) {
-  const { request, inputs, content } = receipt;
-  if (
-    !content ||
-    current.content !== content ||
-    current.tree === inputs ||
-    status.state !== 'finished' ||
-    status.child_live !== false ||
-    status.confirmed_ms ||
-    (status.exit !== 0 && !neverStarted(receipt, status))
-  ) {
+async function reportVoid(host, request, status, evidence) {
+  if (status.confirmed_ms) {
     return;
   }
   try {
@@ -545,7 +716,7 @@ async function reportVoid(host, receipt, status, current) {
       await host.call('void', {
         ...request,
         cause: 'tool_version',
-        evidence_sha256: digest([inputs, current.tree]),
+        evidence_sha256: digest(evidence),
         generation: status.generation,
         started_ms: status.started_ms
       });
@@ -594,6 +765,10 @@ async function reconcileExit(host, request, status) {
 }
 
 /**
+ * Only the candidate is compared with what it is now. Whether the tools of a
+ * run held is in the record that run left, so a reader with other tools or
+ * another environment recovers the same result.
+ *
  * @param {VerificationQueue} host
  * @param {any} receipt
  * @param {any} status
@@ -602,7 +777,6 @@ async function reconcileExit(host, request, status) {
 async function confirm(host, receipt, status, replay) {
   const { request, output } = receipt;
   const admission = privateRecord(output + '.accepted');
-  const late_exit = status.state === 'unknown';
   status = await reconcileExit(host, request, status);
   if (status.state === 'expired') {
     return 124;
@@ -624,12 +798,8 @@ async function confirm(host, receipt, status, replay) {
   ) {
     return 125;
   }
-  if (late_exit && status.exit === 0 && receipt.check_inputs) {
-    const current = commandInputs(receipt.command, host.path);
-    if (current.key !== receipt.environment) {
-      await reportVoid(host, receipt, status, current);
-      return 125;
-    }
+  if (status.exit === 0 && receipt.check_inputs && !contentKept(receipt)) {
+    return 125;
   }
   const evidence = privateRecord(output + '.exit');
   const capture = privateBytes(output + '.capture');
@@ -638,6 +808,16 @@ async function confirm(host, receipt, status, replay) {
     evidence.binding !== digest(receipt) ||
     evidence.exit !== status.exit ||
     evidence.hash !== hash(capture)
+  ) {
+    return 125;
+  }
+  if (evidence.tool_void) {
+    await reportVoid(host, request, status, evidence);
+    return 125;
+  }
+  if (
+    evidence.content_kept === false &&
+    (status.exit === 0 || request.obligation === 'shared-execution')
   ) {
     return 125;
   }
@@ -687,12 +867,8 @@ async function observe(host, file, consumer) {
     // Whoever prepares a returned execution again names its next output.
     const receipt = privateRecord(file);
     if (!['ready', 'running', 'waiting'].includes(status.state)) {
-      if (receipt.check_inputs) {
-        const current = commandInputs(receipt.command, host.path);
-        if (current.key !== receipt.environment) {
-          await reportVoid(host, receipt, status, current);
-          return 125;
-        }
+      if (receipt.check_inputs && status.exit !== 0 && !contentKept(receipt)) {
+        return 125;
       }
       return confirm(host, receipt, status, true);
     }
@@ -737,6 +913,8 @@ async function reusableSource(host, execution) {
   if (digest(record.request) !== digest(execution)) {
     throw new Error('shared source mismatch');
   }
+  // A new request takes over only what ran with everything it asks for.
+  const same_environment = record.run_environment === record.environment;
   let status = await host.call('status', execution);
   if (status.cancelled && status.state === 'running') {
     // Cancellation is asynchronous. Until the old group has settled it
@@ -751,13 +929,17 @@ async function reusableSource(host, execution) {
     !status.cancelled &&
     ['waiting', 'ready', 'running'].includes(status.state)
   ) {
-    return true;
+    return same_environment;
   }
   if (status.child_live !== false) {
     throw new Error('shared child unconfirmed');
   }
   if (status.state === 'finished') {
-    if (status.exit !== 0) {
+    if (
+      status.exit !== 0 ||
+      !same_environment ||
+      !privateRecord(record.output + '.exit')?.admitted_tools
+    ) {
       return false;
     }
     try {
@@ -866,13 +1048,13 @@ function subscribe(host, execution, request) {
 /**
  * @param {VerificationQueue} host
  * @param {any} receipt
- * @param {string} shared
  * @param {string} name
  * @param {any} status
+ * @param {any} inputs - What this process reads now
  * @param {{script:string,kind:string,command:string[],requested:number}} options
  */
-async function shareCheck(host, receipt, shared, name, status, options) {
-  const { request } = receipt;
+async function shareCheck(host, receipt, name, status, inputs, options) {
+  const { request, shared } = receipt;
   if (
     !['waiting', 'paused'].includes(status.state) ||
     (request.worker_round
@@ -937,7 +1119,7 @@ async function shareCheck(host, receipt, shared, name, status, options) {
     (await managedCommand({
       ...options,
       file: execution_file,
-      supervisor: { subscribers, consumer: request }
+      supervisor: { subscribers, consumer: receipt, inputs }
     })) ?? 125;
   try {
     if (first) {
@@ -966,16 +1148,16 @@ async function shareCheck(host, receipt, shared, name, status, options) {
         return 125;
       }
       if (status.state === 'paused') {
-        if (
-          status.reason !== 'yielded' ||
-          (!request.worker_round &&
-            !isDeepStrictEqual(privateRecord(link + '.confirmed'), relation))
-        ) {
-          return 125;
-        }
         exit = await observe(host, source);
         if (request.worker_round) {
           await checkSharedResult(host, request, original, exit);
+        } else if (
+          exit === 0 &&
+          !isDeepStrictEqual(privateRecord(link + '.confirmed'), relation)
+        ) {
+          // Only a success needs the mark its consumer left. A failure is the
+          // original one however often this request reads it.
+          exit = 125;
         }
         return exit;
       }
@@ -995,7 +1177,7 @@ async function shareCheck(host, receipt, shared, name, status, options) {
     if (
       consumer.state !== 'waiting' ||
       consumer.ticket !== status.ticket ||
-      commandInputs(receipt.command, host.path).key !== receipt.environment
+      !contentKept(receipt)
     ) {
       exit = 125;
       return exit;
@@ -1091,7 +1273,7 @@ function monitorConsumers(host, subscribers, execution) {
 }
 
 /**
- * @param {{script:string,kind:string,command:string[],requested:number,file:string,supervisor?:{subscribers:string,consumer:any}}} input
+ * @param {{script:string,kind:string,command:string[],requested:number,file:string,supervisor?:{subscribers:string,consumer:any,inputs:any}}} input
  * @returns {Promise<number|null>}
  */
 export async function managedCommand({
@@ -1330,14 +1512,16 @@ export async function managedCommand({
     request.obligation === 'automatic' &&
     !request.turn &&
     !process.env.HERMES_CRON_SESSION;
-  const inputs = suite
-    ? commandInputs(command, host.path)
-    : {
-        key: digest([kind, command, requested, process.version]),
-        tree: null,
-        content: null,
-        shareable: false
-      };
+  const inputs =
+    supervisor?.inputs ??
+    (suite
+      ? commandInputs(command, host.path)
+      : {
+          key: digest([kind, command, requested, process.version]),
+          tools: null,
+          content: null,
+          shareable: false
+        });
   const identity = digest([
     request.owner,
     request.candidate,
@@ -1347,7 +1531,7 @@ export async function managedCommand({
     request.worktree,
     request.obligation,
     request.turn,
-    inputs.key,
+    inputs.content ?? inputs.key,
     requested,
     script
   ]);
@@ -1475,8 +1659,8 @@ export async function managedCommand({
     ) {
       const bound = privateRecord(name + '.json');
       if (bound && bound.identity !== identity) {
-        // Other inputs cannot take over this receipt. Resuming first would
-        // leave its ticket waiting for a command that nobody starts.
+        // Another candidate cannot take over this receipt. Resuming first
+        // would leave its ticket waiting for a command that nobody starts.
         return 125;
       }
       prior = operation
@@ -1490,14 +1674,22 @@ export async function managedCommand({
           : await host.call('resume', request);
     }
   }
+  // A shared execution is admitted with what its first consumer read, so that
+  // both receipts name the same inputs even if a tool changed in between.
+  const { content, tools, environment } = supervisor?.consumer ?? {
+    ...inputs,
+    environment: inputs.key
+  };
   const record = {
     request,
     identity,
     ...(worker_control ? { worker_control } : {}),
     command,
-    inputs: inputs.tree,
-    content: inputs.content,
-    environment: inputs.key,
+    content,
+    tools,
+    environment,
+    run_environment: inputs.key,
+    shared,
     check_inputs: suite,
     output: name + '-' + randomUUID(),
     pid: process.pid,
@@ -1536,8 +1728,10 @@ export async function managedCommand({
   if (status.state === 'expired' || deadline <= Date.now()) {
     return 124;
   }
-  if (shared) {
-    return shareCheck(host, receipt, shared, name, status, {
+  if (receipt.shared) {
+    // A process that reads this request again can have other tools or another
+    // environment. It still follows the sequence the request first joined.
+    return shareCheck(host, receipt, name, status, inputs, {
       script,
       kind,
       command,
@@ -1564,6 +1758,7 @@ export async function managedCommand({
       return observe(host, name + '.json');
     }
     receipt.pid = process.pid;
+    receipt.run_environment = inputs.key;
     if (returned(status)) {
       // Keep what the lost run left. Its files belong to no result, and this
       // run writes beside them.
@@ -1621,11 +1816,13 @@ export async function managedCommand({
     : null;
   for (const signal of /** @type {const} */ (['SIGINT', 'SIGHUP', 'SIGTERM'])) {
     process.once(signal, () => {
-      void host.call('cancel', supervisor?.consumer || request).catch(() => {
-        if (!supervisor) {
-          child.kill(signal);
-        }
-      });
+      void host
+        .call('cancel', supervisor?.consumer.request ?? request)
+        .catch(() => {
+          if (!supervisor) {
+            child.kill(signal);
+          }
+        });
     });
   }
   await new Promise((resolve) => {
@@ -1637,15 +1834,12 @@ export async function managedCommand({
   }
   let exit = 125;
   try {
-    const ended = await host.call('status', request);
-    if (suite && (ended.exit === 0 || neverStarted(receipt, ended))) {
-      const current = commandInputs(command, host.path);
-      if (current.key !== inputs.key) {
-        await reportVoid(host, receipt, ended, current);
-        return 125;
-      }
-    }
-    exit = await confirm(host, receipt, ended, false);
+    exit = await confirm(
+      host,
+      receipt,
+      await host.call('status', request),
+      false
+    );
     return exit;
   } finally {
     await handoff?.finish(exit);
