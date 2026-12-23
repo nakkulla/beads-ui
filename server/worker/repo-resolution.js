@@ -17,6 +17,7 @@ import path from 'node:path';
 import { isDiscordThread, isResolveWindow } from '../../app/protocol.js';
 import { authoringId } from './authoring-evidence.js';
 import { sanitizeOutput } from './output-sanitize.js';
+import { operationIncidentFingerprint } from './resolution-ladder.js';
 
 /** @param {string} repo */
 export function resolutionRoot(repo) {
@@ -747,4 +748,323 @@ export function bridgeProjection(launcher) {
     };
   }
   return { threads, sessionDiscord };
+}
+
+/** How many other rows the opening shows before pointing at the full list. */
+const REMAINING_DEPLOY_LIMIT = 5;
+
+/**
+ * @typedef {{ failure: any, at: number|null, log_path: unknown }} DeployCause
+ * @typedef {{ row: string, ids: string[], latest: any, causes: DeployCause[], fix: string|null, wait: string|null, exhausted: boolean, skipped: boolean }} RemainingDeploy
+ */
+
+/**
+ * The record at the end of one deploy's replacements, or null once a success
+ * covers `row`. A covering success can replace a record before its retry
+ * settles, so `superseded_by` is read before `retry_of`.
+ *
+ * @param {Record<string, any>} operations
+ * @param {string} operation_id
+ * @param {string} row
+ * @returns {string|null}
+ */
+function unresolvedTip(operations, operation_id, row) {
+  /** @type {Set<string>} */
+  const seen = new Set();
+  let tip = operation_id;
+  while (true) {
+    const operation = operations[tip];
+    if (
+      operation.state === 'succeeded' ||
+      operation.subject_coverage?.[row] ||
+      operation.coverage_resumed?.[row]
+    ) {
+      return null;
+    }
+    seen.add(tip);
+    const next = operations[operation.superseded_by]
+      ? operation.superseded_by
+      : Object.keys(operations)
+          .filter((id) => operations[id]?.retry_of === tip)
+          .sort(
+            (left, right) =>
+              (operations[left].requested_at || 0) -
+              (operations[right].requested_at || 0)
+          )[0];
+    if (!next || seen.has(next)) {
+      return tip;
+    }
+    tip = next;
+  }
+}
+
+/**
+ * @param {any} left
+ * @param {any} right
+ */
+function sameFailure(left, right) {
+  return (
+    left.code === right.code &&
+    left.fingerprint === right.fingerprint &&
+    (left.summary || left.detail || '') ===
+      (right.summary || right.detail || '')
+  );
+}
+
+/**
+ * The failures one record holds: its own, after the first one its script
+ * retry replaced when the two differ.
+ *
+ * @param {any} operation
+ * @returns {DeployCause[]}
+ */
+function deployCauses(operation) {
+  const { failure, retry, finished_at, log_path } = operation;
+  const first = retry?.first_failure;
+  return [
+    ...(first && !sameFailure(first, failure)
+      ? [{ failure: first, at: retry.first_failed_at ?? finished_at, log_path }]
+      : []),
+    { failure, at: finished_at, log_path }
+  ];
+}
+
+/**
+ * @param {DeployCause} left
+ * @param {DeployCause} right
+ */
+function byTime(left, right) {
+  return (left.at || 0) - (right.at || 0);
+}
+
+/**
+ * The fix wait of one row, and every wait whose spent repair counts for it. A
+ * Bead-less deploy looks only at waits of this repository's deploys, because
+ * a manual check waits under the same key form.
+ *
+ * @param {any} queue
+ * @param {string} repo
+ * @param {string} row
+ * @param {string[]} chain - Every record of the row's retry chain.
+ * @returns {{ own: any, spent: any[] }}
+ */
+function rowFixWaits(queue, repo, row, chain) {
+  const operations = queue.repo_operations;
+  if (!row.startsWith('repo-op:')) {
+    const own = queue.fix_waits?.[row] ?? null;
+    return { own, spent: own ? [own] : [] };
+  }
+  const waits = Object.entries(queue.fix_waits || {}).filter(([key]) => {
+    const origin = key.startsWith('repo-op:')
+      ? operations[key.slice('repo-op:'.length)]
+      : null;
+    return (
+      origin?.kind === 'deploy' &&
+      typeof origin.repo_id === 'string' &&
+      resolutionRoot(origin.repo_id) === repo
+    );
+  });
+  const own = waits
+    .filter(
+      ([key, wait]) =>
+        chain.includes(key.slice('repo-op:'.length)) ||
+        chain.includes(wait.rerun_operation_id) ||
+        (Number.isInteger(wait.rerun_manual_run_id) &&
+          chain.some(
+            (id) => operations[id].manual_run_id === wait.rerun_manual_run_id
+          ))
+    )
+    .map(([, wait]) => wait)
+    .sort((left, right) => (left.entered_at || 0) - (right.entered_at || 0))
+    .at(-1);
+  return { own: own ?? null, spent: waits.map(([, wait]) => wait) };
+}
+
+/**
+ * The unresolved deploy failures of one repository, one entry per row and
+ * retry chain, newest first. Equal messages or fingerprints never join two
+ * entries: one message has come from separate causes.
+ *
+ * @param {any} queue
+ * @param {string} repo - A resolved root.
+ * @returns {RemainingDeploy[]}
+ */
+function remainingDeploys(queue, repo) {
+  /** @type {Record<string, any>} */
+  const operations = queue.repo_operations || {};
+  /** @type {Map<string, { bead: string|null, tip: string, ids: string[] }>} */
+  const groups = new Map();
+  for (const [id, operation] of Object.entries(operations)) {
+    if (
+      operation?.kind !== 'deploy' ||
+      operation.state !== 'failed' ||
+      !operation.failure ||
+      operation.dismissed ||
+      typeof operation.repo_id !== 'string' ||
+      resolutionRoot(operation.repo_id) !== repo
+    ) {
+      continue;
+    }
+    const beads =
+      operation.source === 'manual'
+        ? []
+        : (operation.subjects || []).map(
+            (/** @type {any} */ subject) => subject.bead_id
+          );
+    for (const bead of beads.length > 0 ? beads : [null]) {
+      const tip = unresolvedTip(operations, id, bead ?? '');
+      if (tip === null || operations[tip].dismissed) {
+        continue;
+      }
+      const key = JSON.stringify([tip, bead]);
+      const group = groups.get(key);
+      if (group) {
+        group.ids.push(id);
+      } else {
+        groups.set(key, { bead, tip, ids: [id] });
+      }
+    }
+  }
+  return [...groups.values()]
+    .map(({ bead, tip, ids }) => {
+      const failed = ids
+        .slice()
+        .sort(
+          (left, right) =>
+            (operations[left].finished_at || 0) -
+            (operations[right].finished_at || 0)
+        );
+      const latest_id = failed[failed.length - 1];
+      const latest = operations[latest_id];
+      const row = bead ?? 'repo-op:' + latest_id;
+      const { own, spent } = rowFixWaits(queue, repo, row, [...ids, tip]);
+      // Only a record of one Bead alone can say whose wait it carries.
+      const wait =
+        own ??
+        failed
+          .map((id) => operations[id])
+          .filter(
+            (operation) =>
+              operation.fix_wait && operation.subjects?.length === 1
+          )
+          .at(-1)?.fix_wait;
+      return {
+        row,
+        ids,
+        latest,
+        causes: failed
+          .flatMap((id) => deployCauses(operations[id]))
+          .sort(byTime)
+          // Rechecks repeat one failure; its latest record stands for the run.
+          .filter(
+            ({ failure }, index, all) =>
+              !all[index + 1] || !sameFailure(failure, all[index + 1].failure)
+          ),
+        fix: wait?.bead_id || latest.recovery?.handoff?.handoff_bead_id || null,
+        wait: wait?.state || null,
+        exhausted: [...spent, ...(own || !wait ? [] : [wait])].some((entry) => {
+          const identity = operationIncidentFingerprint(
+            entry.failure_repo || latest.repo_id,
+            latest
+          );
+          return (
+            // The Worker refuses a second wait for any identity used before.
+            (entry.used_identities || []).includes(identity) ||
+            (entry.state === 'exhausted' && entry.failure_identity === identity)
+          );
+        }),
+        skipped: failed.some((id) => operations[id].pr_skips?.[row])
+      };
+    })
+    .reverse()
+    .sort((left, right) =>
+      byTime(
+        right.causes[right.causes.length - 1],
+        left.causes[left.causes.length - 1]
+      )
+    );
+}
+
+/**
+ * @param {unknown} value
+ */
+function flat(value) {
+  return sanitizeOutput(value).replace(/\s+/g, ' ').trim();
+}
+
+/** @param {number|null} at */
+function clock(at) {
+  if (typeof at !== 'number') {
+    return '시각 미상';
+  }
+  const date = new Date(at);
+  /** @param {number} value */
+  const two = (value) => String(value).padStart(2, '0');
+  return `${two(date.getMonth() + 1)}-${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
+}
+
+/**
+ * @param {RemainingDeploy} item
+ * @param {string} [mark]
+ * @returns {string[]}
+ */
+function remainingDeployLines(item, mark = '') {
+  return [
+    `- ${flat(item.row)} · 대상 ${flat(item.latest.target_sha).slice(0, 7) || '미상'} · 수정 이슈 ${flat(item.fix) || '없음'}` +
+      (item.wait ? ` · 수정 대기 ${flat(item.wait)}` : '') +
+      ` · 자동 수리 ${item.exhausted ? '소진' : '가능'}` +
+      (item.skipped ? ' · 건너뜀' : '') +
+      mark,
+    ...item.causes.map(
+      (cause) =>
+        `  - ${flat(cause.failure.code) || '원인 미상'} ${clock(cause.at)} ${flat(cause.log_path) || '로그 없음'}`
+    )
+  ];
+}
+
+/**
+ * The unresolved deploy failures a deploy conversation reads beside its own
+ * (dotfiles `worker-conversation-entry.md`, Remaining deployment failures).
+ * It is evidence only and names no authority over another row. Only the retry
+ * chain the opening is about stands outside the count; another chain of the
+ * same row keeps its own target and logs.
+ * The full-list command prints this same block without `list_command`, which
+ * lifts the cap.
+ *
+ * @param {any} queue - A snapshot, or the queue file as stored.
+ * @param {string} repo - A resolved root.
+ * @param {string} row - The opening row.
+ * @param {string|null} operation_id - The deploy the opening is about; without
+ * one, the row's newest chain is.
+ * @param {string} [list_command]
+ * @returns {string} Empty when nothing remains to show.
+ */
+export function remainingDeployBlock(
+  queue,
+  repo,
+  row,
+  operation_id,
+  list_command
+) {
+  const remaining = remainingDeploys(queue, repo);
+  const opening = remaining.find(
+    (item) =>
+      item.row === row && (!operation_id || item.ids.includes(operation_id))
+  );
+  const others = remaining.filter((item) => item !== opening);
+  const lines = opening?.causes.some(
+    (cause) => !sameFailure(cause.failure, opening.latest.failure)
+  )
+    ? remainingDeployLines(opening, ' · 이번 실패')
+    : [];
+  if (others.length === 0 && lines.length === 0) {
+    return '';
+  }
+  const shown = list_command ? others.slice(0, REMAINING_DEPLOY_LIMIT) : others;
+  return [
+    `남은 배포 실패: ${others.length}건`,
+    ...lines,
+    ...shown.flatMap((item) => remainingDeployLines(item)),
+    ...(shown.length < others.length ? [`전체 목록: ${list_command}`] : [])
+  ].join('\n');
 }

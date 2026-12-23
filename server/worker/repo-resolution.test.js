@@ -8,6 +8,8 @@ import { readLastAssistantMessage } from './interactive-progress.js';
 import { createLockManager } from './locks.js';
 import { createQueueStore } from './queue-store.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
+import { remainingDeployBlock } from './repo-resolution.js';
+import { operationIncidentFingerprint } from './resolution-ladder.js';
 import {
   createFailureConversationLauncher,
   createResolveSession,
@@ -616,4 +618,107 @@ test('닫힌 이슈 한 건과 늦은 Discord 연결을 창과 분리해서 기�
       at: expect.any(Number)
     });
   }
+});
+
+test('배포 한 건이 막은 이슈마다 남은 실패를 한 행씩 싣는다', () => {
+  seed();
+  const queue = JSON.parse(fs.readFileSync(queueFilePath(home), 'utf8'));
+
+  const block = remainingDeployBlock(queue, home, 'repo-op:manual', 'manual');
+
+  expect(
+    block
+      .split('\n')
+      .filter((line) => !line.startsWith('  '))
+      .map((line) => line.split(' · ')[0])
+  ).toEqual(['남은 배포 실패: 4건', '- UI-4', '- UI-3', '- UI-2', '- UI-1']);
+});
+
+test('다른 저장소의 배포 실패를 남은 실패로 세지 않는다', () => {
+  const repo_operations = {
+    open: operation('open', ['UI-1']),
+    foreign: { ...operation('foreign', ['UI-2']), repo_id: '/other/repo' }
+  };
+
+  const block = remainingDeployBlock({ repo_operations }, home, 'UI-1', 'open');
+
+  expect(block).toBe('');
+});
+
+test.each([['open'], [null]])(
+  '개설한 이슈의 끊긴 이전 배포를 자기 대상과 로그로 따로 센다 (개설 작업 %s)',
+  (operation_id) => {
+    const older = {
+      ...operation('older', ['UI-1']),
+      target_sha: 'd'.repeat(40),
+      finished_at: 10,
+      pr_skips: { 'UI-1': { stage: 'deploy' } }
+    };
+    const open = { ...operation('open', ['UI-1']), finished_at: 20 };
+
+    const lines = remainingDeployBlock(
+      { repo_operations: { older, open } },
+      home,
+      'UI-1',
+      operation_id
+    ).split('\n');
+
+    expect(lines.slice(0, 2)).toEqual([
+      '남은 배포 실패: 1건',
+      '- UI-1 · 대상 ddddddd · 수정 이슈 없음 · 자동 수리 가능 · 건너뜀'
+    ]);
+    expect(lines.slice(2).map((line) => line.split(' ').at(-1))).toEqual([
+      path.join(home, 'older.log')
+    ]);
+  }
+);
+
+test('요약 없는 재시도의 상세 원인이 다르면 지문이 같아도 따로 싣는다', () => {
+  const failure = { code: 'script_failed', fingerprint: 'same' };
+  const first = {
+    ...operation('first', ['UI-1']),
+    failure: { ...failure, detail: 'log missing' },
+    superseded_by: 'second'
+  };
+  const second = {
+    ...operation('second', ['UI-1']),
+    failure: { ...failure, detail: 'log unreadable' },
+    retry_of: 'first'
+  };
+
+  const lines = remainingDeployBlock(
+    { repo_operations: { first, second } },
+    home,
+    'UI-other',
+    null
+  ).split('\n');
+
+  expect(lines.slice(2).map((line) => line.split(' ').at(-1))).toEqual([
+    path.join(home, 'first.log'),
+    path.join(home, 'second.log')
+  ]);
+});
+
+test.each([
+  ['deploy', '수정 이슈 UI-fix · 수정 대기 exhausted · 자동 수리 소진'],
+  ['verify', '수정 이슈 없음 · 자동 수리 가능']
+])('수동 배포 행에는 배포의 수정 대기만 쓴다 (%s)', (kind, expected) => {
+  const run = operation('run', ['manual']);
+  const wait = {
+    bead_id: 'UI-fix',
+    state: 'exhausted',
+    rerun_operation_id: 'run',
+    failure_repo: home,
+    failure_identity: operationIncidentFingerprint(home, run)
+  };
+  const queue = {
+    repo_operations: { run, origin: operation('origin', ['manual'], kind) },
+    fix_waits: { 'repo-op:origin': wait }
+  };
+
+  const line = remainingDeployBlock(queue, home, 'repo-op:origin', 'origin')
+    .split('\n')
+    .find((text) => text.startsWith('- repo-op:run '));
+
+  expect(line).toBe(`- repo-op:run · 대상 bbbbbbb · ${expected}`);
 });
