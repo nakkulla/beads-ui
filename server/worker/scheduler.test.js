@@ -250,6 +250,63 @@ test('keeps the implementation slot until an exclusive foreground check has a ma
   ).toBe(false);
 });
 
+function sessionWithStandingGroup() {
+  const owner = { pid: 10, pgid: 10, started_at: 2000 };
+  const wrapper = { pid: 12, pgid: 12, started_at: 3000 };
+  return {
+    owner,
+    wrapper,
+    processes: [
+      { ...owner, ppid: 1 },
+      { ...wrapper, ppid: 10 },
+      { pid: 20, ppid: 10, pgid: 20, started_at: 2000 },
+      { pid: 21, ppid: 20, pgid: 20, started_at: 2000 }
+    ],
+    services: [
+      [20, 2000100],
+      [21, 2000200]
+    ]
+  };
+}
+
+test('hands off a foreground check beside a fully listed standing group', async () => {
+  const { exclusiveVerification } = await import('./verification-handoff.js');
+  const { owner, wrapper, processes, services } = sessionWithStandingGroup();
+
+  const exclusive = exclusiveVerification(owner, wrapper, processes, services);
+
+  expect(exclusive).toBe(true);
+});
+
+test('refuses a handoff while an unlisted process runs inside a standing group', async () => {
+  const { exclusiveVerification } = await import('./verification-handoff.js');
+  const { owner, wrapper, processes, services } = sessionWithStandingGroup();
+  processes.push({ pid: 22, ppid: 21, pgid: 20, started_at: 2000 });
+
+  const exclusive = exclusiveVerification(owner, wrapper, processes, services);
+
+  expect(exclusive).toBe(false);
+});
+
+test('keeps a landing turn free of a slot beside a standing group', async () => {
+  const { startedNewTask } = await import('./verification-handoff.js');
+  const { owner, wrapper, processes, services } = sessionWithStandingGroup();
+
+  const working = startedNewTask(owner, wrapper, processes, services);
+
+  expect(working).toBe(false);
+});
+
+test('requires a slot again when a landing session starts a new task', async () => {
+  const { startedNewTask } = await import('./verification-handoff.js');
+  const { owner, wrapper, processes, services } = sessionWithStandingGroup();
+  processes.push({ pid: 30, ppid: 10, pgid: 30, started_at: 4000 });
+
+  const working = startedNewTask(owner, wrapper, processes, services);
+
+  expect(working).toBe(true);
+});
+
 test('reserves the first released slot for the original attempt and separates the handoff backlog', async () => {
   const { verificationSlots } = await import('./verification-handoff.js');
   const handoffs = [

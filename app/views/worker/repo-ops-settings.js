@@ -13,6 +13,7 @@ import { html } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
 import { live } from 'lit-html/directives/live.js';
 import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
+import { formatTimestampLocal } from '../../utils/relative-time.js';
 import { showToast } from '../../utils/toast.js';
 import {
   hasRevision,
@@ -693,6 +694,29 @@ export function createRepoOpsSettings(options) {
       },
       options.getWorkspacePath?.()
     );
+  }
+
+  /** @param {any} row */
+  function operationTimes(row) {
+    if (!row.terminal) {
+      return '';
+    }
+    const start = formatTimestampLocal(row.op?.started_at);
+    const end = formatTimestampLocal(
+      row.op?.finished_at ?? row.request?.finished_at
+    );
+    const requested = formatTimestampLocal(row.requested_at);
+    const text = [
+      start ? '시작 ' + start : requested && '요청 ' + requested,
+      end && '완료 ' + end
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    return text
+      ? html`<div class="worker-repo-ops__reason" data-operation-times>
+          ${text}
+        </div>`
+      : '';
   }
 
   /** @param {any} op
@@ -1431,7 +1455,7 @@ export function createRepoOpsSettings(options) {
         >
         ${manual ? resolveButton(op) : ''} ${removal.button}
       </div>
-      ${removal.confirm}
+      ${operationTimes(row)} ${removal.confirm}
       ${notice
         ? html`<div class="ui-notice--warn">
             ${notice}

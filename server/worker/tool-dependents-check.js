@@ -138,6 +138,13 @@ export const CLI_SURFACES = {
 /** Claude choices that name a version; the others are family aliases. */
 export const CLAUDE_PINNED_MODELS = ['claude-opus-4-8', 'claude-opus-4-6'];
 
+/**
+ * The shell script Claude Code keeps its Git file watcher under. The same text
+ * in `macos-resources.py` tells the watcher from work that is still running.
+ */
+export const CLAUDE_GIT_WATCH =
+  'exec 3<&0; "$@" & watcher=$!; (read -r _ <&3; kill 0) & stopper=$!; wait $watcher; kill $stopper';
+
 export const CODEX_FAMILIES = ['astra', 'sol', 'terra', 'luna'];
 
 /**
@@ -355,6 +362,17 @@ async function claudePinnedModelDrift(deps) {
 }
 
 /**
+ * @param {CheckDeps} deps
+ * @returns {Promise<string|null>}
+ */
+async function claudeGitWatchDrift(deps) {
+  const file = resolveExecutable(toolBinary('claude', deps.env), deps.env);
+  return missingStrings(file, [CLAUDE_GIT_WATCH]).length > 0
+    ? 'the claude executable starts its git file watcher differently or not at all'
+    : null;
+}
+
+/**
  * @param {string[]} families
  * @param {CheckDeps} deps
  * @returns {Promise<string|null>}
@@ -415,6 +433,7 @@ const CHECKS = {
   'codex-flags': (deps) => flagDrift('codex', deps),
   'agy-flags': (deps) => flagDrift('agy', deps),
   'claude-pinned-models': claudePinnedModelDrift,
+  'claude-git-watch': claudeGitWatchDrift,
   'codex-model-list': (deps) => codexFamilyDrift(CODEX_FAMILIES, deps),
   'codex-review-models': async (deps) =>
     codexFamilyDrift(reviewerFamilies(deps.defaults_path), deps)

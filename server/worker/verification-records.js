@@ -1,7 +1,7 @@
 /**
  * Only the local Worker can establish ownership. Host diagnostics grant none.
  *
- * @import { VerificationResource, MachineResources, ResourceWait, HistorySummary } from '../../types/worker-resources.js'
+ * @import { VerificationResource, MachineResources, ResourceWait, RunIssue, HistorySummary } from '../../types/worker-resources.js'
  * @typedef {{instance_id:string,seq:number,at_ms:number,cpu_idle_pct:number|null,loop_delay_ms:number|null,memory_pressure:MachineResources['memory_pressure']}} PressurePoint
  * @typedef {VerificationResource & {workspace:string,run_id:string,bead_id:string|null,attempt_id:string|null,target_sha?:string,pgid?:number,at_ms:number}} Run
  * @typedef {Pick<MachineResources,'target'|'mode'|'recommended'|'reason'|'limits'>} Policy
@@ -395,8 +395,151 @@ export async function readVerificationRecords(home, now) {
   return { base, policy, runs, available: true };
 }
 
-/** @param {Run} run */
-export function displayRun(run) {
+/** @type {Record<string,string>} */
+const ISSUE_PREFIXES = {
+  'beads-ui': 'UI',
+  dotfiles: 'dotfiles',
+  'hermes-ops': 'hermes-ops'
+};
+
+/**
+ * Only a folder below `.worktrees` can name an issue. Review and verification
+ * folders sit one level deeper and may use lowercase or a leading word.
+ *
+ * @param {string} workspace
+ * @param {string} directory
+ * @returns {RunIssue|null}
+ */
+export function folderIssue(workspace, directory) {
+  const parts = directory.split(path.sep);
+  const start = parts.lastIndexOf('.worktrees') + 1;
+  const prefix = ISSUE_PREFIXES[workspace];
+  if (!start || !prefix) {
+    return null;
+  }
+  const nested = parts[start]?.startsWith('.');
+  const name = parts[nested ? start + 1 : start] ?? '';
+  const id = '-([0-9a-z]{3,5}(?:\\.\\d+)*)(?=-|$)';
+  const match = nested
+    ? new RegExp('(?:^|-)' + prefix + id, 'i').exec(name)
+    : new RegExp('^' + prefix + id).exec(name);
+  return match
+    ? { id: prefix + '-' + match[1].toLowerCase(), source: 'folder' }
+    : null;
+}
+
+/**
+ * Read the working folders of several processes in one call.
+ *
+ * @param {number[]} pids
+ * @returns {Promise<Map<number,string>>}
+ */
+async function readFolders(pids) {
+  // lsof exits 1 when any one process is gone but still prints the others.
+  const { stdout } = await execute(
+    '/usr/sbin/lsof',
+    ['-a', '-p', pids.join(','), '-d', 'cwd', '-Fpn'],
+    { timeout: 1000, killSignal: 'SIGKILL' }
+  ).catch((error) => ({ stdout: String(error.stdout ?? '') }));
+  /** @type {Map<number,string>} */
+  const folders = new Map();
+  let pid = 0;
+  for (const line of stdout.split('\n')) {
+    if (line.startsWith('p')) {
+      pid = Number(line.slice(1));
+    } else if (line.startsWith('n/')) {
+      folders.set(pid, line.slice(1));
+    }
+  }
+  return folders;
+}
+
+/**
+ * Name the issue of each run for display. This never establishes ownership:
+ * usage and slots still follow the verified process tree only.
+ *
+ * @param {(pids:number[])=>Promise<Map<number,string>>} [read]
+ */
+export function createRunIssues(read = readFolders) {
+  /** @type {Map<string,RunIssue|null>} */
+  let known = new Map();
+  /**
+   * @param {string} base
+   * @param {Run[]} runs
+   * @param {Map<number,{pgid:number,started_at:number}>} table
+   * @param {number} now
+   * @returns {Promise<(RunIssue|null|undefined)[]>}
+   */
+  return async function resolve(base, runs, table, now) {
+    /** @type {typeof known} */
+    const next = new Map();
+    /** @type {Map<string,number>} */
+    const pending = new Map();
+    const keys = runs.map((run) =>
+      createHash('sha256')
+        .update(run.workspace + '\n' + run.run_id)
+        .digest('hex')
+    );
+    /** @type {any[]|undefined} */
+    let queue;
+    for (const [index, run] of runs.entries()) {
+      const key = keys[index];
+      if (run.bead_id && run.bead_id !== 'manual') {
+        if (/^[A-Za-z][\w.-]{0,63}$/.test(run.bead_id)) {
+          next.set(key, { id: run.bead_id, source: 'record' });
+        }
+        continue;
+      }
+      // An operation that covers several issues has an attempt but no issue.
+      if (run.attempt_id) {
+        continue;
+      }
+      const saved = known.get(key);
+      if (saved !== undefined) {
+        next.set(key, saved);
+        continue;
+      }
+      if (!queue) {
+        const data = await record(path.join(base, 'queue.json'), now).catch(
+          () => null
+        );
+        queue = Object.values(data?.rows ?? {});
+      }
+      const runner = queue.find((row) => row?.run_key === key)?.runner_pid;
+      const parent = table.get(runner);
+      const leader = run.pgid ? table.get(run.pgid) : undefined;
+      if (parent && parent.started_at <= run.since_ms + 1000) {
+        pending.set(key, runner);
+      } else if (
+        run.pgid &&
+        leader?.pgid === run.pgid &&
+        leader.started_at >= run.since_ms - 1000 &&
+        leader.started_at <= run.at_ms
+      ) {
+        pending.set(key, run.pgid);
+      }
+    }
+    if (pending.size) {
+      const folders = await read([...new Set(pending.values())]).catch(
+        () => new Map()
+      );
+      for (const [index, run] of runs.entries()) {
+        const folder = folders.get(pending.get(keys[index]) ?? 0);
+        if (folder) {
+          next.set(keys[index], folderIssue(run.workspace, folder));
+        }
+      }
+    }
+    known = next;
+    return keys.map((key) => next.get(key));
+  };
+}
+
+/**
+ * @param {Run} run
+ * @param {RunIssue|null} [issue]
+ */
+export function displayRun(run, issue) {
   const {
     workspace,
     at_ms,
@@ -427,7 +570,8 @@ export function displayRun(run) {
     requested,
     ...(pressure
       ? { wait_kind: /** @type {const} */ ('resource_wait'), ...pressure }
-      : {})
+      : {}),
+    ...(issue === undefined ? {} : { issue })
   };
 }
 

@@ -204,6 +204,40 @@ test('counts a shared execution once and keeps its observers and other waits acr
   ).toEqual(['UI-a', 'UI-b', 'dot-c']);
 });
 
+test('names the issue of a run that no card observes', () => {
+  const mount = document.createElement('div');
+  const value = device();
+  const run = /** @type {const} */ ({
+    workspace: 'beads-ui',
+    kind: 'test',
+    state: 'running',
+    at_ms: 5000,
+    since_ms: 1000,
+    next_check_ms: null,
+    granted: 5,
+    requested: 15,
+    reason: null
+  });
+  value.verification_runs = [
+    { ...run },
+    { ...run, issue: null },
+    { ...run, issue: { id: 'UI-8w5m', source: 'folder' } }
+  ];
+
+  render(
+    createResourceView(mount).workspaceHeader([
+      { root_dir: '/beads-ui', resources: value }
+    ]),
+    mount
+  );
+
+  const rows = Array.from(mount.querySelectorAll('.verification-run'));
+  expect(rows[0].querySelector('button')?.textContent?.trim()).toBe('UI-8w5m');
+  expect(rows[0].querySelector('button')?.title).toContain('작업 폴더');
+  expect(rows[1].textContent).toContain('이슈 연결 미확인');
+  expect(rows[2].textContent).toContain('직접 실행 · 이슈 없음');
+});
+
 test('직접 전환한 자동 정책의 사유를 직접 전환으로 표시한다', () => {
   const mount = document.createElement('div');
 

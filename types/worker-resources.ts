@@ -63,10 +63,17 @@ export interface QueueCheck {
   base_changed?: boolean;
 }
 
+export interface RunIssue {
+  id: string;
+  source: 'record' | 'folder';
+}
+
 export interface MachineResources {
   verification_runs?: (VerificationResource & {
     workspace: string;
     at_ms: number;
+    /** Display only. Null is a direct run without an issue, absent is unknown. */
+    issue?: RunIssue | null;
   })[];
   limits?: Record<string, number>;
   history_summary?: HistorySummary;

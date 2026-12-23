@@ -178,6 +178,43 @@ function openTimeline(mount) {
   );
 }
 
+describe('완료 이력 시각', () => {
+  test('shows when a finished deployment started and ended', () => {
+    const { mount } = mountWorker({
+      workspace_info: { repo_ops: repoOps() },
+      repo_operations: [
+        operationCard({
+          state: 'succeeded',
+          failure: null,
+          requested_at: new Date(2026, 11, 23, 9, 58).getTime(),
+          started_at: new Date(2026, 11, 23, 10, 0).getTime(),
+          finished_at: new Date(2026, 11, 23, 10, 3).getTime()
+        })
+      ]
+    });
+
+    expect(
+      mount
+        .querySelector('[data-deploy-status] [data-operation-times]')
+        ?.textContent?.trim()
+    ).toBe('시작 2026-12-23 10:00 · 완료 2026-12-23 10:03');
+  });
+
+  test('leaves a running deployment to its live progress line', () => {
+    const { mount } = mountWorker({
+      workspace_info: { repo_ops: repoOps() },
+      repo_operations: [
+        operationCard({ state: 'running', failure: null, finished_at: null })
+      ]
+    });
+
+    expect(
+      mount.querySelector('[data-deploy-status] [data-operation-id]')
+    ).not.toBeNull();
+    expect(mount.querySelector('[data-operation-times]')).toBeNull();
+  });
+});
+
 describe('저장소 작업 상태 스트립 (UI-q0uy §4.1)', () => {
   test('renders nothing when the workspace has no operations', () => {
     const { mount } = mountWorker();
