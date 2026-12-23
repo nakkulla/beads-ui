@@ -1519,8 +1519,8 @@ export async function managedCommand({
   }
   const status = await host.call('submit', request).catch(async (error) => {
     if (supervisor && session && error.cause === APPROVAL_MISSING) {
-      // The host binds a session approval to the approved request itself. An
-      // approval of the shared command can never cover its shared execution.
+      // This host does not carry the session approval over to the shared
+      // execution. The direct command is the approved request itself.
       console.error(
         'verification-resources: approve the direct command instead: ' +
           JSON.stringify(leased)
