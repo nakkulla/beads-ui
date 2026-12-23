@@ -10593,6 +10593,9 @@ export function createScheduler(deps) {
               ? { verify_blockers: true }
               : {}),
             blockers,
+            ...(Array.isArray(cause_detail?.waited_on)
+              ? { waited_on: cause_detail.waited_on }
+              : {}),
             bead_status: options.bead_status ?? null,
             ...(classification.cause === 'external_job' ? cause_detail : {}),
             ...(base_moved
@@ -12324,7 +12327,10 @@ export function createScheduler(deps) {
           bead_id,
           prior,
           'prerequisite_unmet',
-          { blockers: hub_evidence.blockers },
+          {
+            blockers: hub_evidence.blockers,
+            waited_on: hub_evidence.waited_on
+          },
           { verdict, tier_hint: 'waiting', ...(head_oid ? { head_oid } : {}) }
         );
         notifyChanged(workspace);
@@ -12845,6 +12851,20 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Every outgoing `blocks` ID, closed ones included. The return needs them to
+   * tell a prerequisite that joined during the wait from one that was already
+   * closed when the wait began; `blockers` lists only the unresolved ones.
+   *
+   * @param {Record<string, any>} issue - The `bd show --json` payload.
+   * @returns {string[]}
+   */
+  function blocksIdsOf(issue) {
+    return (issue.dependencies ?? [])
+      .filter((/** @type {any} */ edge) => edge?.dependency_type === 'blocks')
+      .map((/** @type {any} */ edge) => edge.id);
+  }
+
+  /**
    * The unmet `blocks` prerequisites of a queued bead the pass just refused
    * (UI-d3i1 §5.2), or null when the refusal is not a dependency wait or the
    * dependency graph could not be observed.
@@ -12990,7 +13010,7 @@ export function createScheduler(deps) {
    * @param {string} attempt_id
    * @param {string} bead_id
    * @param {RunnerVerdict} verdict
-   * @returns {Promise<{ blockers: PrerequisiteBlocker[], bead_status: string|null }|null>}
+   * @returns {Promise<{ blockers: PrerequisiteBlocker[], waited_on: string[], bead_status: string|null }|null>}
    */
   async function provePrerequisiteWait(
     workspace,
@@ -13088,7 +13108,7 @@ export function createScheduler(deps) {
     if (hasDeferReason(issue.defer) || snap.status !== 'open') {
       return null;
     }
-    return { blockers, bead_status };
+    return { blockers, waited_on: blocksIdsOf(issue), bead_status };
   }
 
   /**
@@ -13287,7 +13307,7 @@ export function createScheduler(deps) {
       bead_id,
       prior,
       'prerequisite_unmet',
-      { blockers: proven.blockers },
+      { blockers: proven.blockers, waited_on: proven.waited_on },
       {
         verdict,
         bead_status: proven.bead_status,
@@ -16748,6 +16768,7 @@ export function createScheduler(deps) {
             original_detail: attempt.cause_detail,
             prerequisite_identity: identity,
             blockers: proven.blockers,
+            waited_on: proven.waited_on,
             ...(ready ? { prerequisite_ready: true } : {}),
             summary: ready ? '선행 완료 조건 확인' : '선행 대기'
           }
@@ -20866,11 +20887,7 @@ export function createScheduler(deps) {
               typeof issue.metadata?.awaiting_user === 'string'
                 ? issue.metadata.awaiting_user.trim()
                 : null,
-            blockers: (issue.dependencies ?? [])
-              .filter(
-                (/** @type {any} */ edge) => edge?.dependency_type === 'blocks'
-              )
-              .map((/** @type {any} */ edge) => edge.id)
+            blockers: blocksIdsOf(issue)
           }
         };
       }
@@ -20984,7 +21001,8 @@ export function createScheduler(deps) {
                 .map((b) => b.id)
                 .sort()
                 .join(','),
-              blockers
+              blockers,
+              waited_on: blocksIdsOf(issue)
             };
           }
         }
@@ -24165,6 +24183,7 @@ export function createScheduler(deps) {
             original_cause: attempt.cause,
             tool_fix_id: repair,
             blockers,
+            waited_on: blocksIdsOf(confirmed),
             authoring_pending: true
           }
         }
@@ -28367,6 +28386,9 @@ export function createScheduler(deps) {
    */
   async function checkPrerequisiteReturn(workspace, prior) {
     const blockers = prior.cause_detail?.blockers;
+    // A wait recorded before `waited_on` existed is still judged by its
+    // blockers alone: the missing record never refuses the return by itself.
+    const waited_on = prior.cause_detail?.waited_on;
     if (
       prior.cause_detail?.prerequisite_identity !== undefined &&
       (!Array.isArray(prior.prerequisite_requests) ||
@@ -28382,7 +28404,10 @@ export function createScheduler(deps) {
       workspace,
       prior.bead_id,
       prior.prerequisite_requests ?? [],
-      Array.isArray(blockers) ? blockers : []
+      [
+        ...(Array.isArray(blockers) ? blockers.map((row) => row.id) : []),
+        ...(Array.isArray(waited_on) ? waited_on : [])
+      ]
     );
     if (!result.ok) {
       recordSkipReason(workspace, prior.bead_id, result.reason);

@@ -7627,14 +7627,10 @@ describe('same-session conversation return (UI-nuwy)', () => {
      * Put `next` where the recorded prerequisites were while the attempt waits.
      *
      * @param {Awaited<ReturnType<typeof prepare>>} env
-     * @param {{status?:string,close_reason?:string,landed?:boolean}} [facts]
+     * @param {{status?:string,close_reason:string|undefined,landed?:string}} facts - `landed` is the commit its completion record names.
      */
-    async function replacePrerequisites(env, facts = {}) {
-      const {
-        status = 'closed',
-        close_reason = '완료',
-        landed = false
-      } = facts;
+    async function replacePrerequisites(env, facts) {
+      const { status = 'closed', close_reason, landed } = facts;
       await env.reconcile();
       env.panes.rows = [];
       await env.reconcile();
@@ -7644,11 +7640,115 @@ describe('same-session conversation return (UI-nuwy)', () => {
       if (landed) {
         env.store.promoteMergedExternal(WS, {
           bead_id: next,
-          merge_sha: commit
+          merge_sha: landed
         });
         env.store.moveToDone(WS, { bead_id: next });
       }
     }
+
+    test.each([
+      ['요청한 커밋이 브랜치에 있으면', commit, true],
+      ['교체된 선행의 커밋만 브랜치에 있으면', 'c'.repeat(40), false]
+    ])(
+      '교체된 선행도 원래 요청이 지정한 커밋을 따른다 · %s',
+      async (_, included, resumes) => {
+        const evidence = gitEvidence();
+        const gitRun = vi.fn(
+          async (
+            /** @type {string[]} */ args,
+            /** @type {{cwd?:string}} */ options
+          ) =>
+            args[0] === 'merge-base'
+              ? { code: args[2] === included ? 0 : 1, stdout: '', stderr: '' }
+              : evidence(args, options)
+        );
+        const env = await prepare(
+          'user',
+          '주 브랜치 반영',
+          false,
+          gitRun,
+          undefined,
+          { kind: 'merge', branch, sha: commit }
+        );
+        await replacePrerequisites(env, {
+          close_reason: '완료',
+          landed: 'c'.repeat(40)
+        });
+
+        await env.complete();
+
+        expect(env.runner.spawnOrder).toEqual(resumes ? [id, id] : [id]);
+      }
+    );
+
+    test.each([
+      ['없으면', undefined],
+      ['공백이면', '  \n']
+    ])(
+      '교체된 선행의 종료 사유가 %s 복귀를 거절한다',
+      async (_, close_reason) => {
+        const env = await prepare();
+        await replacePrerequisites(env, { close_reason });
+
+        await env.complete();
+
+        expect(env.runner.spawnOrder).toEqual([id]);
+        expect(env.store.snapshot(WS).admission[id]?.reason).toBe(
+          `${next} · 완료 사유 미확인`
+        );
+      }
+    );
+
+    test('대기할 때 이미 닫혀 있던 선행에는 빠진 선행의 조건을 요구하지 않는다', async () => {
+      const prior = 'UI-prior';
+      const settled = { id: prior, dependency_type: 'blocks' };
+      const env = await prepare(
+        'user',
+        '주 브랜치 반영',
+        false,
+        gitEvidence(),
+        undefined,
+        { kind: 'merge', branch, sha: 'merge_sha' }
+      );
+      env.config[prior] = { status: 'closed', close_reason: '완료' };
+      env.bd.statuses[prior] = 'closed';
+      env.root.dependencies.push(settled);
+      await replacePrerequisites(env, { close_reason: '완료', landed: commit });
+      env.root.dependencies.push(settled);
+
+      await env.complete();
+
+      expect(env.runner.spawnOrder).toEqual([id, id]);
+      const [child] = children(env, env.attempt().attempt_id);
+      expect(
+        child.prerequisite_requests?.[0].evidence?.items.map(
+          (/** @type {{id:string}} */ item) => item.id
+        )
+      ).toEqual([next]);
+    });
+
+    test('전체 관계를 남기지 않은 옛 대기도 교체된 선행이 조건을 채우면 복귀한다', async () => {
+      const env = await prepare(
+        'user',
+        '주 브랜치 반영',
+        false,
+        gitEvidence(),
+        undefined,
+        { kind: 'merge', branch, sha: 'merge_sha' }
+      );
+      await replacePrerequisites(env, { close_reason: '완료', landed: commit });
+      const { attempt_id, cause_detail } = env.attempt();
+      const { waited_on, ...before } = cause_detail;
+      env.store.updateAttempt(WS, {
+        attempt_id,
+        patch: { cause_detail: before }
+      });
+
+      await env.complete();
+
+      expect(waited_on).toEqual([target]);
+      expect(env.runner.spawnOrder).toEqual([id, id]);
+    });
 
     test.each([commit, 'merge_sha'])(
       '교체된 선행이 빠진 선행의 완료 조건을 채우면 복귀한다 · %s',
@@ -7661,7 +7761,10 @@ describe('same-session conversation return (UI-nuwy)', () => {
           undefined,
           { kind: 'merge', branch, sha }
         );
-        await replacePrerequisites(env, { landed: true });
+        await replacePrerequisites(env, {
+          close_reason: '완료',
+          landed: commit
+        });
 
         await env.complete();
 
@@ -7679,8 +7782,8 @@ describe('same-session conversation return (UI-nuwy)', () => {
     );
 
     test.each([
-      ['반영 기록이 없으면', false, 0],
-      ['지정 브랜치에 없으면', true, 1]
+      ['반영 기록이 없으면', undefined, 0],
+      ['지정 브랜치에 없으면', commit, 1]
     ])('교체된 선행이 닫혀도 %s 복귀를 거절한다', async (_, landed, exit) => {
       const env = await prepare(
         'user',
@@ -7690,7 +7793,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
         undefined,
         { kind: 'merge', branch, sha: 'merge_sha' }
       );
-      await replacePrerequisites(env, { landed });
+      await replacePrerequisites(env, { close_reason: '완료', landed });
 
       await env.complete();
 
@@ -7701,7 +7804,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
     });
 
     test.each([
-      ['아직 열려 있으면', { status: 'open' }],
+      ['아직 열려 있으면', { status: 'open', close_reason: undefined }],
       ['변경 없이 닫히면', { close_reason: 'no-delta: 설치본 검증 통과' }]
     ])('교체된 선행이 %s 복귀를 거절한다', async (_, facts) => {
       const env = await prepare();
@@ -7733,7 +7836,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
         undefined,
         { kind: 'closed' }
       );
-      await replacePrerequisites(env);
+      await replacePrerequisites(env, { close_reason: '완료' });
 
       await env.complete();
 
@@ -7752,7 +7855,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
         undefined,
         { kind: 'merge', branch, sha: 'merge_sha' }
       );
-      await replacePrerequisites(env, { landed: true });
+      await replacePrerequisites(env, { close_reason: '완료', landed: commit });
       await env.complete();
       const [child] = children(env, env.attempt().attempt_id);
       env.store.updateAttempt(WS, {
@@ -7842,7 +7945,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
       env.config[prior] = { status: 'open' };
       env.bd.statuses[prior] = 'open';
       env.root.dependencies.push(waited);
-      await replacePrerequisites(env, { landed: true });
+      await replacePrerequisites(env, { close_reason: '완료', landed: commit });
       env.root.dependencies.push(waited);
       env.config[prior] = { status: 'closed', close_reason: '완료' };
       env.bd.statuses[prior] = 'closed';
@@ -7862,7 +7965,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
       '%s 한쪽에서만 blocks인 선행이 있으면 복귀를 거절한다',
       async (source) => {
         const env = await prepare();
-        await replacePrerequisites(env);
+        await replacePrerequisites(env, { close_reason: '완료' });
         const kept = { id: target, dependency_type: 'blocks' };
         const added = { id: next, dependency_type: 'blocks' };
         env.root.dependencies = source === '작업 조회' ? [kept, added] : [kept];
@@ -7882,7 +7985,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
 
     test('현재 선행이 하나도 없으면 복귀를 거절한다', async () => {
       const env = await prepare();
-      await replacePrerequisites(env);
+      await replacePrerequisites(env, { close_reason: '완료' });
       env.root.dependencies = [];
 
       await env.complete();

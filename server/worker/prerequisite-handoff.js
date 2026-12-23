@@ -491,7 +491,7 @@ export function prerequisiteBlock(requests, attempts) {
  * @param {string} workspace
  * @param {string} root
  * @param {PrerequisiteRequest[]} requests
- * @param {{id:string}[]} blockers
+ * @param {string[]} waited - Every prerequisite recorded when the wait began.
  * @returns {Promise<{ok:true,block:string,requests:PrerequisiteRequest[],dropped:string[]}|{ok:false,reason:string}>}
  */
 export async function verifyPrerequisites(
@@ -499,7 +499,7 @@ export async function verifyPrerequisites(
   workspace,
   root,
   requests,
-  blockers
+  waited
 ) {
   let target = root;
   try {
@@ -534,7 +534,7 @@ export async function verifyPrerequisites(
         request.prerequisite.items.map((item) => item.id)
       )
     );
-    const recorded = new Set(blockers.map((blocker) => blocker.id));
+    const recorded = new Set(waited);
     const dropped = [...new Set([...asked, ...recorded])].filter(
       (id) => !required.has(id)
     );
@@ -561,6 +561,7 @@ export async function verifyPrerequisites(
       const reason = facts.close_reason?.trim() ?? '';
       if (
         facts.status !== 'closed' ||
+        (!reason && successors.includes(id)) ||
         reason.startsWith('refuted:') ||
         (/^no-delta\b/iu.test(reason) &&
           (conditioned.has(id) ||
@@ -585,13 +586,9 @@ export async function verifyPrerequisites(
       const items = [];
       for (const item of request.prerequisite.items) {
         const removed = dropped.includes(item.id);
-        const named = checkFor(item);
-        // The commit a removed prerequisite named was its own. Its successor
-        // answers with the completion commit recorded for itself.
-        const check =
-          removed && named?.kind === 'merge'
-            ? { ...named, sha: 'merge_sha' }
-            : named;
+        // A successor inherits the condition as written: a named commit stays
+        // that commit, and only `merge_sha` means the successor's own merge.
+        const check = checkFor(item);
         for (const id of removed ? successors : [item.id]) {
           target = id;
           const closure = closures.get(id);
