@@ -137,6 +137,28 @@ function projection(row) {
 }
 
 /**
+ * A tool permission dialog belongs to the running turn, not to the user: the
+ * blocked command ends denied and the same turn goes on. Read as a question or
+ * as an idle turn, it would take the work authority from a session that needs
+ * no answer. Any other or missing dialog kind stays a question.
+ *
+ * @param {any} current
+ */
+function withoutPermissionDialog(current) {
+  return current?.dialog === 'permission'
+    ? {
+        ...current,
+        state: 'running',
+        question_id: null,
+        question_state: null,
+        fingerprint: null,
+        event_id: null,
+        choices: []
+      }
+    : current;
+}
+
+/**
  * A hub request is persisted before the call. On restart or lost response
  * only status with that same request id may advance the state.
  *
@@ -441,7 +463,7 @@ export function createWorkerSession(deps) {
       );
       if (
         row.request.operation === 'pause' &&
-        receipt?.current?.state === 'idle' &&
+        withoutPermissionDialog(receipt?.current)?.state === 'idle' &&
         ['in_progress', 'unknown'].includes(receipt.outcome) &&
         !input.shared &&
         isDeepStrictEqual(row.owner, receipt.current.owner) &&
@@ -460,7 +482,7 @@ export function createWorkerSession(deps) {
       }
     }
     const observed = await hub('observe', subject).catch(() => null);
-    const current = observed?.current;
+    const current = withoutPermissionDialog(observed?.current);
     const held = row.hold;
     if (
       !observed?.ok ||
@@ -524,7 +546,11 @@ export function createWorkerSession(deps) {
       children_stopped: quiet,
       edits_stopped: quiet,
       shared_operation: !!input.shared,
-      interruptible: !input.shared && current.state === 'running'
+      // The hub refuses an interrupt while any dialog is open.
+      interruptible:
+        !input.shared &&
+        current.state === 'running' &&
+        current.dialog !== 'permission'
     });
     if (
       input.disposition &&

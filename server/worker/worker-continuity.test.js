@@ -432,6 +432,94 @@ test('never resumes an unresolved question or supplies an answer for another gen
   expect(operations.filter((action) => action === 'answer')).toHaveLength(1);
 });
 
+/** A tool permission dialog as the hub reports it: the blocked call's id. */
+const PERMISSION_DIALOG = {
+  question_id: 'toolu_blocked',
+  question_state: 'open',
+  event_id: 'permission-event',
+  fingerprint: 'permission-fp',
+  choices: ['Yes', 'No'],
+  dialog: 'permission'
+};
+const NO_DIALOG = {
+  question_id: null,
+  question_state: null,
+  event_id: null,
+  fingerprint: null,
+  choices: [],
+  dialog: 'none'
+};
+
+test.each(['claude', 'codex', 'agy'])(
+  'keeps %s work authority while a permission dialog opens and closes',
+  async (agent) => {
+    const { restore, current, operations, inspect } = fixture(agent);
+    const working = {
+      phase: 'work',
+      authorized: true,
+      owner_verified: true,
+      slot: ID,
+      decision_ref: ID,
+      round: 0,
+      question_id: null
+    };
+    Object.assign(current, PERMISSION_DIALOG);
+
+    await restore().observe(ID);
+    const open = inspect();
+    Object.assign(current, NO_DIALOG, { state: 'running', cursor: 81 });
+    await restore().observe(ID);
+
+    expect(open).toMatchObject({
+      ...working,
+      // An idle row would let the scheduler settle the unfinished turn.
+      state: 'running',
+      commands_stopped: false
+    });
+    expect(inspect()).toMatchObject(working);
+    expect(operations).toEqual([]);
+  }
+);
+
+test('stops for a user question that follows a permission dialog', async () => {
+  const { restore, current, operations, inspect } = fixture('claude');
+  const worker = restore();
+  Object.assign(current, PERMISSION_DIALOG);
+  await worker.observe(ID);
+
+  Object.assign(current, PERMISSION_DIALOG, {
+    question_id: 'toolu_question',
+    dialog: 'ordinary'
+  });
+  await worker.observe(ID);
+
+  expect(operations).toEqual(['enter']);
+  expect(inspect()).toMatchObject({
+    phase: 'conversation',
+    question_id: 'toolu_question',
+    authorized: false,
+    round: 1
+  });
+});
+
+test('confirms a pause after the permission dialog closes and resumes the work', async () => {
+  const { restore, current, operations, inspect } = fixture('claude');
+  const worker = restore();
+  Object.assign(current, PERMISSION_DIALOG);
+
+  await worker.observe(ID, { pause: true });
+  const waiting = inspect();
+  Object.assign(current, NO_DIALOG, { cursor: 81 });
+  await worker.observe(ID);
+  const paused = inspect();
+  await worker.observe(ID, { resume: true });
+
+  expect(waiting).toMatchObject({ phase: 'pausing', authorized: false });
+  expect(paused.phase).toBe('paused');
+  expect(operations).toEqual(['pause', 'resume']);
+  expect(inspect()).toMatchObject({ phase: 'work', authorized: true });
+});
+
 test.each(['codex', 'claude', 'agy'])(
   'removes an unanswered %s question through the original conditional close once',
   async (agent) => {

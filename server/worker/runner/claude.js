@@ -166,6 +166,12 @@ export function workerSettingsOverride(settings) {
               ? {
                   PreToolUse: [
                     preToolHookGroup(settings.guard_hook_path, 'claude')
+                  ],
+                  // bypassPermissions still asks before a removal Claude Code
+                  // cannot bound. `Bash` only: AskUserQuestion and
+                  // ExitPlanMode raise this event too and stay with the user.
+                  PermissionRequest: [
+                    preToolHookGroup(settings.guard_hook_path, 'claude')
                   ]
                 }
               : {}),

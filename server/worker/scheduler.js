@@ -30898,6 +30898,9 @@ export function createScheduler(deps) {
         speed,
         session_id,
         resume_session_id,
+        permission_hook_path: continuous
+          ? default_guard_hook.preToolHookPath(workspace, attempt_id)
+          : null,
         system_prompt,
         task_prompt,
         catalog

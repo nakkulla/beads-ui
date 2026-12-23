@@ -57149,6 +57149,51 @@ describe('session lane (UI-lbm5)', () => {
     }
   );
 
+  test.each([false, true])(
+    'hands the attempt permission hook to a continuous claude window (human %s)',
+    async (human) => {
+      const { env, attempt_id } = await continuousLane(human);
+
+      const args = env.launchInput().commandArgs;
+
+      const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+      expect(settings.hooks.PermissionRequest).toEqual([
+        {
+          matcher: 'Bash',
+          hooks: [
+            expect.objectContaining({
+              command: expect.stringContaining(`/${attempt_id}/pre-tool-use'`)
+            })
+          ]
+        }
+      ]);
+    }
+  );
+
+  test('keeps an unfinished turn running while its permission dialog is open', async () => {
+    const { env, attempt_id, dir, actions, screen, idle } =
+      await continuousLane(true);
+    idle();
+    env.message.value = { first_line: '보류 · 선택 필요', at: 1500 };
+    Object.assign(screen, {
+      state: 'idle',
+      dialog: 'permission',
+      question_id: 'toolu_blocked'
+    });
+
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(actions).toEqual([]);
+    expect(env.laneAttempt('S1')).toMatchObject({
+      status: 'running',
+      continuity: { phase: 'work', slot: true }
+    });
+    expect(readHubRecord(dir, 'control.json', attempt_id)).toMatchObject({
+      phase: 'work',
+      authorized: true
+    });
+  });
+
   test('hold-reentry restores a persisted second hold before another click after restart', async () => {
     const { env, attempt_id, dir, actions, idle } = await continuousLane(true);
     idle();
