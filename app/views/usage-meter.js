@@ -15,7 +15,8 @@ import { showToast } from '../utils/toast.js';
 
 /**
  * @typedef {{ key: string, pct: number, resetsAt: string }} UsageWindow
- * @typedef {{ key: string, number: number, email: string, policy_email: string | null, alias: string | null, plan: string | null, lastPlan: { value: string, observedAt: string } | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean, isolated?: boolean }} UsageAccount
+ * @typedef {{ holds: { kind: unknown, model: string, resets_at: string | null, next_probe_at: string | null }[], pinned_runs: number }} AccountWorker
+ * @typedef {{ key: string, number: number, email: string, policy_email: string | null, alias: string | null, plan: string | null, lastPlan: { value: string, observedAt: string } | null, active: boolean, status: string, windows: UsageWindow[], fetchedAt: string | null, ageSeconds: number | null, loginExpiresAt: string | null, loginHeld: boolean, isolated?: boolean, worker: AccountWorker }} UsageAccount
  * @typedef {{ save: boolean, switch: boolean, remove: boolean, restore: boolean, isolated_login?: boolean, provision?: boolean }} AccountCapabilities
  * @typedef {'session'|'both'} ClaudeReloginSteps
  * @typedef {{ steps?: ClaudeReloginSteps, key?: string, active?: true, email?: string, prepare?: true, machine?: true }} LoginOptions
@@ -648,6 +649,19 @@ function canReloginAgy(snapshot, account) {
 }
 
 /**
+ * Whether Worker runs pin their own agy account here, so the active slot is
+ * only the machine login.
+ *
+ * @param {ProviderDescriptor} provider
+ * @param {ProviderSnapshot} snapshot
+ */
+function isolatedAgy(provider, snapshot) {
+  return (
+    provider.key === 'agy' && snapshot.capabilities?.isolated_login === true
+  );
+}
+
+/**
  * Keep only the windows the meter can actually draw.
  *
  * @param {unknown[]} input
@@ -727,8 +741,82 @@ function normalizeAccountRow(input) {
         : null,
     loginExpiresAt: utcTimestampOf(row.loginExpiresAt),
     loginHeld: row.loginHeld === true,
-    ...(typeof row.isolated === 'boolean' ? { isolated: row.isolated } : {})
+    ...(typeof row.isolated === 'boolean' ? { isolated: row.isolated } : {}),
+    worker: normalizeWorker(row.worker)
   };
+}
+
+/**
+ * What the Worker holds and runs on an agy account (UI-3drb §5). An answer
+ * without it, or a malformed one, has nothing to draw.
+ *
+ * @param {any} input
+ * @returns {AccountWorker}
+ */
+function normalizeWorker(input) {
+  const holds = Array.isArray(input?.holds) ? input.holds : [];
+  return {
+    holds: holds
+      .filter(
+        (/** @type {any} */ hold) =>
+          typeof hold?.model === 'string' && hold.model.length > 0
+      )
+      .map((/** @type {any} */ hold) => ({
+        kind: hold.kind,
+        model: hold.model,
+        resets_at: timestampOfMs(hold.resets_at),
+        next_probe_at: timestampOfMs(hold.next_probe_at)
+      })),
+    pinned_runs:
+      Number.isInteger(input?.pinned_runs) && input.pinned_runs > 0
+        ? input.pinned_runs
+        : 0
+  };
+}
+
+/**
+ * The timestamp text the clocks format, from the epoch milliseconds a Worker
+ * record keeps.
+ *
+ * @param {unknown} ms
+ * @returns {string | null}
+ */
+function timestampOfMs(ms) {
+  if (typeof ms !== 'number') {
+    return null;
+  }
+  const at = new Date(ms);
+  return Number.isFinite(at.getTime()) ? at.toISOString() : null;
+}
+
+/**
+ * The status lines of one agy account's Worker state: a line per hold, then
+ * the runs pinned to the account.
+ *
+ * @param {AccountWorker} worker
+ * @param {number} now_ms
+ * @returns {string[]}
+ */
+function workerLines(worker, now_ms) {
+  const lines = worker.holds.map((hold) => {
+    const kind =
+      hold.kind === 'outage'
+        ? '(장애)'
+        : hold.kind === 'credential'
+          ? '(로그인)'
+          : '';
+    const at =
+      hold.resets_at !== null && Date.parse(hold.resets_at) > now_ms
+        ? hold.resets_at
+        : hold.next_probe_at;
+    const next =
+      at === null ? '확인 대기' : `${formatResetClock(at, now_ms)} 이후 확인`;
+    return `Worker 보류${kind} · ${hold.model} · ${next}`;
+  });
+  if (worker.pinned_runs > 0) {
+    lines.push(`Worker 실행 ${worker.pinned_runs}건이 이 계정 사용 중`);
+  }
+  return lines;
 }
 
 /**
@@ -2853,7 +2941,9 @@ export function createUsageMeter(mount_element, options = {}) {
         ${account.active
           ? html`<span
               class="usage-meter__account-tag usage-meter__account-tag--active"
-              >active</span
+              >${isolatedAgy(provider, snapshot)
+                ? '머신 로그인'
+                : 'active'}</span
             >`
           : ''}
         ${account.ageSeconds === null
@@ -2891,6 +2981,11 @@ export function createUsageMeter(mount_element, options = {}) {
           >
             ${return_text}
           </p>`
+        : ''}
+      ${agy
+        ? workerLines(account.worker, now_ms).map(
+            (line) => html`<p class="usage-meter__account-message">${line}</p>`
+          )
         : ''}
       ${managed_relogin || remove || ready_required
         ? html`<div class="usage-meter__account-ops">
@@ -3398,7 +3493,9 @@ export function createUsageMeter(mount_element, options = {}) {
    * @param {number} now_ms
    */
   function renderCard(entry, now_ms) {
-    const note = '전환은 새로 시작하는 세션부터 적용됩니다.';
+    const note = isolatedAgy(entry.provider, entry.snapshot)
+      ? '전환은 머신 로그인만 바꿉니다. 저장소에서 계정을 지정한 Worker 실행은 그 계정에 고정됩니다.'
+      : '전환은 새로 시작하는 세션부터 적용됩니다.';
     return html`<div
       class="usage-meter__card"
       id=${CARD_ID}

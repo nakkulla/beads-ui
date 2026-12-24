@@ -1331,6 +1331,43 @@ describe('recovery wait judgment', () => {
       expect(result.wait_reasons).toEqual([]);
     }
   );
+
+  test.each([
+    {
+      ended: 'a later attempt took it over',
+      successor: {
+        next: {
+          attempt_id: 'next',
+          bead_id: 'UI-consumer',
+          status: 'done',
+          resumed_from: 'a',
+          started_at: NOW - MINUTE,
+          finished_at: NOW
+        }
+      }
+    },
+    {
+      ended: 'its Bead closed',
+      successor: {},
+      blocker_facts: { 'UI-consumer': { status: 'closed' } }
+    }
+  ])(
+    'omits the agy review wait of a released hold once $ended',
+    ({ successor, blocker_facts }) => {
+      const stale = providerWait({ started_at: NOW - 60 * MINUTE });
+      stale.cause_detail.agy_review = {
+        state: 'unconfirmed',
+        reason: 'slot_hold_unavailable'
+      };
+
+      const result = run({
+        queue: queue({ attempts: { a: stale, ...successor } }),
+        blocker_facts
+      });
+
+      expect(result.wait_reasons).toEqual([]);
+    }
+  );
 });
 
 describe('wait judgment external work', () => {

@@ -23,6 +23,7 @@ import path from 'node:path';
 import { accountDisplayName } from '../../app/utils/account-display-name.js';
 import { codexCreditStore } from '../codex-credit-store.js';
 import { normalizeProviderLimitPolicyEntry } from '../limit-policy-settings.js';
+import { getAvailableWorkspaces } from '../registry-watcher.js';
 import { agyAccountIsolation, listAgyAccounts } from '../routes/agy-usage.js';
 import { resolveCswapPath as defaultResolveCswapPath } from '../routes/claude-usage.js';
 import { listAccountsFresh } from '../routes/codex-usage.js';
@@ -280,7 +281,8 @@ function decodeCodexProbe(stdout) {
  * `store` is the queue store; the global holds are its `providerHolds` unless
  * `holds` is given. `notify`, `timeline`, `repo`, `onPending`, `onSwitchReady`
  * and `tick` are the collaborators of a workspace that never called
- * {@link register} — the single-workspace shorthand.
+ * {@link register} — the single-workspace shorthand. `registeredWorkspaces`
+ * names every workspace this server may start, and throws when it cannot tell.
  *
  * @param {{
  *   store: any,
@@ -306,6 +308,7 @@ function decodeCodexProbe(stdout) {
  *   confirmAgyModel?: (model:string)=>Promise<boolean>,
  *   probeAgyReview?: typeof agyActiveAccount.probeReview,
  *   runAgyAuth?: import('../routes/agy-usage.js').RunAgyAuth,
+ *   registeredWorkspaces?: () => string[],
  *   agyQuota?: () => Promise<AgyQuota>,
  *   now?: () => number,
  *   setTimeoutImpl?: (fn: () => void, delay: number) => any,
@@ -326,6 +329,12 @@ export function createProviderHealth(deps) {
   const clearTimeoutImpl = deps.clearTimeoutImpl || clearTimeout;
   const holds = deps.holds || deps.store.providerHolds;
   const stateDir = deps.stateDir || stateRootDir;
+  const registeredWorkspaces =
+    deps.registeredWorkspaces ||
+    (() =>
+      getAvailableWorkspaces({ strict: true }).map((entry) =>
+        path.resolve(entry.path)
+      ));
   /** @type {Map<string, { timer: any, failures: number, next_probe_at: number, explicit_deadline: boolean }> } */
   const timers = new Map();
   // Switch timers stay per workspace: the switch state is that workspace's
@@ -1964,6 +1973,8 @@ export function createProviderHealth(deps) {
       if (!machine) {
         return;
       }
+    } else if (await probeUnattachedAgyHold(source)) {
+      return;
     }
     const busy = () => {
       for (const [workspace] of workspaces) {
@@ -2137,6 +2148,107 @@ export function createProviderHealth(deps) {
     } catch (err) {
       log('agy review probe failed: %o', err);
     }
+  }
+
+  /**
+   * Whether an attempt waits on this agy hold in any workspace. A registered
+   * workspace counts before its own start finishes: its members would find the
+   * hold gone and skip the account choice they wait for. `agyReviewMembers`
+   * reads an unreadable queue as empty, so each queue is read strictly first.
+   *
+   * @param {ProviderTargetLocation} source
+   * @returns {'attached'|'none'|'unknown'} `unknown` when the registry cannot
+   * be read, or when a queue cannot and no readable one has a member.
+   */
+  function agyHoldMembership(source) {
+    /** @type {string[]} */
+    let registered;
+    try {
+      registered = registeredWorkspaces();
+    } catch (err) {
+      log('agy hold membership needs the workspace registry: %o', err);
+      return 'unknown';
+    }
+    let unread = false;
+    for (const workspace of new Set([
+      ...active_workspaces.keys(),
+      ...registered
+    ])) {
+      try {
+        deps.store.snapshot(workspace, { strict: true });
+      } catch (err) {
+        log('agy hold membership unread for %s: %o', workspace, err);
+        unread = true;
+        continue;
+      }
+      if (deps.store.agyReviewMembers(workspace, source).length > 0) {
+        return 'attached';
+      }
+    }
+    return unread ? 'unknown' : 'none';
+  }
+
+  /**
+   * Judge a usage hold no attempt is attached to by its own account's isolated
+   * queries, whatever the machine login is or runs (UI-3drb §4). An unknown
+   * reset is queried here; a hold with attempts keeps its own rule.
+   *
+   * @param {ProviderTargetLocation} source
+   * @returns {Promise<boolean>} False leaves the hold to the machine login
+   * probe: an attempt is attached, or the account cannot be queried apart.
+   * True ends this turn: the hold was released, or a failed read or a limit
+   * still in force keeps it for the next check.
+   */
+  async function probeUnattachedAgyHold(source) {
+    const { target } = source;
+    if (
+      !target.account ||
+      [...active_workspaces.keys()].some(
+        (workspace) => deps.store.agyReviewMembers(workspace, source).length > 0
+      ) ||
+      !(await agyAccountIsolation(deps.runAgyAuth))
+    ) {
+      return false;
+    }
+    const matches = matchingAgySlots(
+      await listAgyAccounts({ run: deps.runAgyAuth }),
+      target.account
+    );
+    if (matches === null) {
+      return true;
+    }
+    if (matches.length !== 1 || matches[0].isolated !== true) {
+      return false;
+    }
+    const membership = agyHoldMembership(source);
+    if (membership !== 'none') {
+      return membership === 'unknown';
+    }
+    if (
+      target.limit_kind === 'gemini-individual' &&
+      target.resets_at !== null &&
+      target.resets_at > now()
+    ) {
+      return true;
+    }
+    const { state } = await observeIsolatedAgy(
+      matches[0],
+      target.model,
+      normalizeProviderLimitPolicyEntry(null),
+      deps.runAgyAuth
+    );
+    // An attempt that joined during the queries may have met this limit after
+    // they were answered, so the next probe judges it as an attached hold.
+    if (state === 'ready' && agyHoldMembership(source) === 'none') {
+      await releaseTarget(
+        'agy',
+        source.generation,
+        source.since,
+        target,
+        'recovered'
+      );
+    }
+    return true;
   }
 
   /**

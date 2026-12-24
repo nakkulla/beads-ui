@@ -415,7 +415,8 @@ export function createLimitPolicyEditor(deps) {
    * One runner's rows: mode (unless `mode_label` is null), allow list,
    * preemptive threshold. `기다림` only dims the two lower rows — the values
    * stay editable because the mode gates the decision, not the setting.
-   * `dim` dims every drawn row (still editable).
+   * `dim` dims every drawn row (still editable). A period in effect without a
+   * threshold says when it switches instead; a dimmed one switches nothing.
    *
    * @param {R} runner
    * @param {string} label - The runner's display name (`Claude`, `Codex`).
@@ -495,6 +496,11 @@ export function createLimitPolicyEditor(deps) {
                   )}
               />
               <span class="settings-dialog__hint">% 이상이면 미리 전환</span>
+              ${policy[field] === null && dim === ''
+                ? html`<span class="settings-dialog__hint"
+                    >끄면 한도에 닿은 뒤에 전환</span
+                  >`
+                : ''}
             </span>
           </div>`
       )}
