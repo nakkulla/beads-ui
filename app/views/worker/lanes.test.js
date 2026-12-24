@@ -6760,9 +6760,11 @@ describe('miniRow row actions (UI-5ksp §4.6)', () => {
       mount
     );
 
-    expect(mount.querySelector(selector)?.lastElementChild?.className).toBe(
-      'worker-mini__rowops'
-    );
+    expect(
+      mount
+        .querySelector(selector)
+        ?.lastElementChild?.classList.contains('worker-mini__rowops')
+    ).toBe(true);
   });
 
   test.each(['mini', 'candidate'])(
@@ -8318,6 +8320,17 @@ describe('queueRowOps (UI-6g3t §4)', () => {
     expect(glyphs).toEqual(['지금 시작', '↑', '↓', '✕', '⋯']);
   });
 
+  test.each([
+    ['a row with every operation', {}],
+    ['a row that cannot be dragged', { draggable: false }]
+  ])('wraps the group inside a narrow column on %s', (_name, fields) => {
+    const ops = renderOps(fields, { nudgeable: true });
+
+    // The one class whose rule wraps a row's buttons and caps the group at the
+    // card. The isolated overflow probe measures the result.
+    expect(ops?.classList.contains('worker-mini__actions')).toBe(true);
+  });
+
   test('keeps ✕ and ⋯ last so their place does not move with the width', () => {
     const ops = renderOps({}, { nudgeable: true });
 
@@ -9260,7 +9273,7 @@ describe('대기 카드 표면 정리 2차 (UI-0bvr)', () => {
       row.querySelector('.worker-mini__head')
     );
 
-    expect(head.lastElementChild?.className).toBe('worker-mini__rowops');
+    expect(head.lastElementChild?.classList).toContain('worker-mini__rowops');
     expect(head.querySelector('.worker-mini__reason')).toBeNull();
     expect(head.nextElementSibling?.className).toBe('worker-mini__reason-line');
     expect(head.nextElementSibling?.textContent).toContain(

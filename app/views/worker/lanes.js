@@ -4555,7 +4555,9 @@ export function queueRowOps(item, options = {}) {
   }
   const force_button = forceButton({ kind: 'bead', bead_id: item.id });
   if (item.draggable !== true || item.done === true) {
-    return html`<span class="worker-mini__rowops">${force_button}</span>`;
+    return html`<span class="worker-mini__actions worker-mini__rowops"
+      >${force_button}</span
+    >`;
   }
   /** @type {Set<string>} */
   const action_keys = new Set();
@@ -4587,7 +4589,9 @@ export function queueRowOps(item, options = {}) {
         ).actions
     );
   // 순서는 넓은 것(큐 전체) → 좁은 것(이 행) → 자리 조작 → 빼기다 (UI-01wh §3.3).
-  return html`<span class="worker-mini__rowops">
+  // foot 묶음의 `worker-mini__actions`를 함께 달아, 터치 크기의 버튼 다섯이 좁은
+  // 레인보다 넓으면 카드를 넘지 않고 묶음 안에서 줄을 넘긴다.
+  return html`<span class="worker-mini__actions worker-mini__rowops">
     ${startNowButtonTemplate(item)}${wait_actions}${options.nudgeable === true
       ? html`<button
             type="button"

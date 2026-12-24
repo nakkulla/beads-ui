@@ -200,9 +200,10 @@ export function createLaunchRequests(refresh) {
       if (ok === false) {
         window.clearTimeout(row.timer);
         row.notice = {
-          label: action + ' 못 함',
-          // A forced retry says which step failed; every other refusal is a
+          // The force handler refuses nothing: its answer is a step that
+          // failed. Any other reply is the scheduler's own refusal, over a
           // condition the queue still holds.
+          label: action + (result.force ? ' 못 함' : ' 거절'),
           detail:
             result.force?.line ||
             REASONS[result.reason] ||
@@ -230,7 +231,7 @@ export function createLaunchRequests(refresh) {
       } else {
         window.clearTimeout(row.timer);
         row.notice = {
-          label: action + ' 못 함',
+          label: action + ' 거절',
           detail: '연결과 실행 권한을 확인하세요',
           busy: false
         };
