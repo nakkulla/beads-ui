@@ -1692,6 +1692,98 @@ describe('verify-failure hold conversation (UI-gske §3.5)', () => {
     }
   );
 
+  test.each([
+    {
+      held: 'a draft',
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      leave: async (store) => {
+        const drafted = actionDriver(store, {
+          prActions: {
+            completionGate: async () =>
+              redGate({
+                verdict: { enabled: false, tier: 'pr_hold', reason: 'pr_draft' }
+              })
+          }
+        });
+        await driveOnce(store, drafted);
+      },
+      release: () => {}
+    },
+    {
+      held: 'the merge decision of the user',
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      leave: async (store) => {
+        store.shelveForMergeDecision(DRIVER_WS, {
+          bead_id: 'UI-root',
+          pr_url: String(intent().subject.pr_url)
+        });
+      },
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      release: (store) =>
+        store.setMergeShelved(DRIVER_WS, {
+          expected_revision: store.snapshot(DRIVER_WS).revision,
+          bead_id: 'UI-root',
+          on: false,
+          released_pr_url: String(intent().subject.pr_url)
+        })
+    }
+  ])(
+    'brings back the commit it was verifying again after $held and verifies it no third time (UI-yvny §1)',
+    async ({ leave, release }) => {
+      const { store, driver } = holdHarness();
+      await driveOnce(store, driver);
+      const { restarted, basis } = storeWithReverifyUse(store);
+      restarted.enqueueAutoReverify(DRIVER_WS, 'UI-root', basis, 'main');
+      const [queued] = restarted.snapshot(DRIVER_WS).merge_queue;
+      await leave(restarted);
+      const left = restarted.snapshot(DRIVER_WS);
+      release(restarted);
+
+      restarted.enqueueMergeAuto(DRIVER_WS, {
+        entries: [
+          {
+            bead_id: 'UI-root',
+            head_sha: basis.head_sha,
+            completion: {
+              source_attempt_id: 'att-root',
+              target_base: 'main',
+              subject: intent().subject
+            }
+          }
+        ]
+      });
+
+      const back = restarted.snapshot(DRIVER_WS).merge_queue;
+      await driveOnce(
+        restarted,
+        actionDriver(restarted, {
+          prActions: { completionGate: async () => holdGate() },
+          bd: { comment: commentSpy() }
+        })
+      );
+      const third = restarted.enqueueAutoReverify(
+        DRIVER_WS,
+        'UI-root',
+        basis,
+        'main'
+      );
+
+      expect(left).toMatchObject({
+        merge_queue: [],
+        completion_intents: {
+          'UI-root': {
+            phase: 'gating',
+            reverify_uses: [{ head_sha: basis.head_sha, used_at: 90 }]
+          }
+        }
+      });
+      expect(back).toMatchObject([
+        { bead_id: 'UI-root', authority: { id: queued.authority?.id } }
+      ]);
+      expect(third.ok).toBe(false);
+    }
+  );
+
   test('keeps a manual rehold quiet after the reverify allowance was used without enrolment', async () => {
     const conversation = makeConversation();
     const { store, driver, hold, comment, append } = holdHarness({
@@ -11071,6 +11163,35 @@ describe('worker/completion-intent — the end of merge retries (UI-yvny §4)', 
     expect(h.root()).toMatchObject({
       phase: 'needs_human',
       terminal_reason: { reason: 'retry_exhausted:landing_owner_changed' }
+    });
+  });
+
+  test('ends a root whose deadline passed while the server was down before it starts another round', async () => {
+    const h = refusals();
+    await h.refuse('gate_blocked');
+    h.at(31);
+    h.restart();
+
+    await h.reconcile();
+
+    expect(h.kickMerge).not.toHaveBeenCalled();
+    expect(h.root()).toMatchObject({
+      phase: 'needs_human',
+      terminal_reason: {
+        reason: 'retry_exhausted:gate_blocked',
+        stage: 'merge_subject'
+      }
+    });
+  });
+
+  test('ends a root whose deadline ran out right before its send', async () => {
+    const h = refusals();
+
+    await h.refuse('retry_exhausted:gate_blocked');
+
+    expect(h.root()).toMatchObject({
+      phase: 'needs_human',
+      terminal_reason: { reason: 'retry_exhausted:gate_blocked' }
     });
   });
 

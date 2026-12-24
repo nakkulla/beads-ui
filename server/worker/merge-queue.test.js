@@ -7824,4 +7824,151 @@ describe('worker/merge-queue — sent merges and refused rounds (UI-yvny §4)', 
       terminal_reason: null
     });
   });
+
+  /**
+   * Merge a PR whose conflict comes and goes between two reads of one commit,
+   * ahead of `UI-2`. The probe and the read that follows it never agree.
+   *
+   * @param {ReturnType<typeof seed>} store
+   * @param {string} bead_id
+   * @param {any} [deps]
+   */
+  function flickering(store, bead_id, deps = {}) {
+    /** @type {string[]} */
+    const turns = [];
+    let dirty = false;
+    const mq = driver(store, {
+      merge: async (/** @type {string} */ merged) => {
+        turns.push(`merge ${merged}`);
+        if (merged !== bead_id) {
+          landMerge(store, merged);
+          return { ok: true, action: 'merged', reason: null };
+        }
+        if (turns.length > 20) {
+          mq.stop();
+        }
+        return {
+          ok: false,
+          action: 'refused',
+          reason: 'conflict_resolution_required',
+          head_sha: HEAD
+        };
+      },
+      probeMergeability: async (/** @type {string} */ probed) => {
+        dirty = probed === bead_id && !dirty;
+        return { ...CLEAN, kind: dirty ? 'dirty' : 'clean' };
+      },
+      dispatchConflict: async (/** @type {string} */ dispatched) => {
+        turns.push(`resolve ${dispatched}`);
+        return { ok: false, action: 'refused', reason: 'mergeability_changed' };
+      },
+      ...deps
+    });
+    return { mq, turns };
+  }
+
+  test('hands a root whose conflict keeps changing back after three reads and merges the next item', async () => {
+    const { store, completion } = rootAhead();
+    const { mq, turns } = flickering(store, 'UI-root', {
+      onCompletionResult: completion.onMergeResult
+    });
+
+    await mq.kick();
+
+    expect(turns).toEqual([
+      'resolve UI-root',
+      'merge UI-root',
+      'resolve UI-root',
+      'merge UI-2'
+    ]);
+    expect(store.snapshot(WS).completion_intents['UI-root']).toMatchObject({
+      phase: 'gating',
+      merge_retry: { head_sha: HEAD, reason: 'mergeability_changed' }
+    });
+  });
+
+  test('excludes the commit of an item whose conflict keeps changing', async () => {
+    const store = seed(['UI-1', 'UI-2']);
+    const { mq, turns } = flickering(store, 'UI-1');
+
+    await mq.kick();
+
+    expect(turns).toHaveLength(4);
+    expect(turns.at(-1)).toBe('merge UI-2');
+    expect(store.snapshot(WS).auto_merge_skips['UI-1']).toMatchObject({
+      head_sha: HEAD,
+      reason: 'mergeability_changed'
+    });
+  });
+
+  describe('when a new [머지] replaces a send whose answer is overdue', () => {
+    /**
+     * The merge of `bead_id` never answers. While its last observation runs, a
+     * person asks for the same commit again.
+     *
+     * @param {ReturnType<typeof seed>} store
+     * @param {string} bead_id
+     * @param {any} [deps]
+     */
+    async function replaced(store, bead_id, deps = {}) {
+      store.recordMergeSend(WS, send(bead_id));
+      const clock = fakeClock();
+      /** @type {Array<string|undefined>} */
+      const authorities = [];
+      /** @type {string|undefined} */
+      let authority_id;
+      const mq = driver(store, {
+        now: clock.now,
+        setTimer: clock.setTimer,
+        merge: async () => {
+          const { authority } = store.snapshot(WS).merge_queue[0];
+          authorities.push(authority?.id);
+          return authority?.direct
+            ? { ok: true, action: 'cleanup_pending', reason: null }
+            : {
+                ok: false,
+                action: 'merge_unconfirmed',
+                reason: 'merge_pending',
+                confirm_deadline_at: 30
+              };
+        },
+        observePr: async () => {
+          if (clock.now() >= 30) {
+            ({ authority_id } = store.forceDirectMerge(WS, {
+              bead_id,
+              pr_url: PR_URL,
+              pr_number: 1,
+              head_sha: HEAD,
+              target_base: 'main'
+            }));
+          }
+          return { state: 'OPEN', error: null };
+        },
+        ...deps
+      });
+      await mq.kick();
+      return { authorities, authority_id };
+    }
+
+    test('leaves the new row of an item to its own turn', async () => {
+      const store = seed(['UI-1']);
+
+      const { authorities, authority_id } = await replaced(store, 'UI-1');
+
+      expect(authorities.at(-1)).toBe(authority_id);
+      expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+    });
+
+    test('refuses nothing in the new request of a completion root', async () => {
+      const { store, completion } = rootAhead();
+      store.dequeueMerge(WS, 'UI-2');
+
+      const { authorities, authority_id } = await replaced(store, 'UI-root', {
+        onCompletionResult: completion.onMergeResult
+      });
+
+      expect(authorities.at(-1)).toBe(authority_id);
+      expect(store.snapshot(WS).direct_merges?.['UI-root']).toBeUndefined();
+    });
+  });
 });

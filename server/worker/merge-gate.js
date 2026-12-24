@@ -570,6 +570,18 @@ export function prHoldVerdict(hold) {
 }
 
 /**
+ * The gate verdict of an open PR whose issue could not be read (UI-yvny §1):
+ * the user may decide its merge, so it waits for the next read before its
+ * conflict or its base starts any work. The badges stay empty as in
+ * {@link prHoldVerdict} and for an undetermined receipt.
+ *
+ * @returns {MergeGateVerdict}
+ */
+export function unreadIssueVerdict() {
+  return verdict(false, 'review', '', '', 'review_receipt_undetermined');
+}
+
+/**
  * @param {PrObservationEntry|null} entry
  * @param {MergeGateInput} input
  * @returns {MergeGateVerdict}

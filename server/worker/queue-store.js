@@ -1039,6 +1039,11 @@
  * issues a person left to automatic merge with [보관 해제], by bead_id. It goes
  * with the row by the rule of {@link Queue.merge_shelved}; a closed bead without
  * a row loses it in {@link dropClosedRecords}.
+ * @property {Record<string, Array<MergeAuthority|null>>} [merge_returns] - The
+ * authorities a draft or a merge decision took out of the queue, by bead_id and
+ * oldest first (UI-yvny §2). Nothing had been sent under them, so the commit
+ * comes back to the landing turn one of them took. It goes like
+ * {@link Queue.merge_released}. A server that predates it refuses that turn.
  * @property {Record<string, CompletionIntent>} completion_intents - Durable
  * root-scoped completion sagas. Missing on legacy queue files and normalized
  * to an empty map; execution lives in `completion-intent.js`.
@@ -4031,6 +4036,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'merge_sends',
   'merge_shelved',
   'merge_released',
+  'merge_returns',
   'completion_intents',
   'discard_operations',
   'interactive_sessions',
@@ -4472,6 +4478,74 @@ function shelveMerge(next, bead_id, shelf) {
 }
 
 /**
+ * How many authorities {@link Queue.merge_returns} keeps for a bead. The turn
+ * takes over the newest one on every return, so only a PR held this often
+ * without reaching its turn once would need an older one.
+ */
+const MERGE_RETURNS_KEPT = 20;
+
+/**
+ * Take the row of a held PR out of line (UI-yvny §1). Nothing ends with it: no
+ * exclusion, hold or terminal is written, so enrollment brings the same commit
+ * back, and the authority of the row is kept for the landing turn it may have
+ * taken.
+ *
+ * A red-base return does end: its one-time authority leaves with the row, and a
+ * claim left without that authority could only stop the root for a person. The
+ * ordinary gate verifies the moved base on the way back.
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ */
+function standAside(next, bead_id) {
+  const row = next.merge_queue.find((entry) => entry.bead_id === bead_id);
+  const intent = next.completion_intents[bead_id];
+  next.merge_queue = next.merge_queue.filter((entry) => entry !== row);
+  if (intent?.followup_wait?.recheck) {
+    delete intent.followup_wait;
+    return;
+  }
+  if (!row || row.authority?.direct) {
+    return;
+  }
+  // A commit verified again comes from its hold, and enrollment passes over a
+  // held commit.
+  if (intent?.phase === 'holding') {
+    intent.phase = 'gating';
+  }
+  const { authority = null } = row;
+  next.merge_returns ??= {};
+  next.merge_returns[bead_id] = [
+    ...(next.merge_returns[bead_id] ?? []).filter(
+      (earlier) => earlier?.id !== authority?.id
+    ),
+    authority
+  ].slice(-MERGE_RETURNS_KEPT);
+}
+
+/**
+ * The grant to verify one commit again that a hold interrupted (UI-yvny §1), or
+ * null once that had a result. It is given once, so the commit goes on under
+ * the same grant rather than under a new authority.
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ * @param {string} head_sha - The commit coming back.
+ * @returns {MergeAuthority|null}
+ */
+function interruptedReverify(next, bead_id, head_sha) {
+  const authority = next.merge_returns?.[bead_id]?.at(-1);
+  const intent = next.completion_intents[bead_id];
+  const basis = authority?.reverify;
+  return basis &&
+    basis.head_sha === head_sha.toLowerCase() &&
+    basis.pr_url === intent?.subject.pr_url &&
+    !intent.reverify_results?.some((item) => sameReverifyRound(item, basis))
+    ? authority
+    : null;
+}
+
+/**
  * @param {unknown} value
  * @returns {ResolutionWait|InvalidResolutionWait|null}
  */
@@ -4708,6 +4782,26 @@ export const MERGE_RETRY_ROUND_MS = 60 * 1000;
 
 /** How long merges refused before their send are retried for one commit. */
 export const MERGE_RETRY_LIMIT_MS = 30 * 60 * 1000;
+
+/**
+ * The last refusal of a root whose deadline for one commit is over
+ * (UI-yvny §4), or null while the commit may go on. The stored time counts
+ * with the stretch that runs now, so a deadline that passed while the server
+ * was down is over as well.
+ *
+ * @param {Pick<CompletionIntent, 'merge_retry'>|null|undefined} intent
+ * @param {string|null|undefined} head_sha - The commit about to be merged.
+ * @param {number} at
+ * @returns {string|null}
+ */
+export function exhaustedMergeRetry(intent, head_sha, at) {
+  const retry = intent?.merge_retry;
+  if (!retry || retry.head_sha !== head_sha) {
+    return null;
+  }
+  const running = retry.since === null ? 0 : Math.max(0, at - retry.since);
+  return retry.spent_ms + running >= MERGE_RETRY_LIMIT_MS ? retry.reason : null;
+}
 
 /**
  * Whether a merge command this PR was sent has no known outcome yet, so there
@@ -9492,6 +9586,18 @@ function normalizeQueue(raw) {
       }
     }
   }
+  if (isRecord(raw.merge_returns)) {
+    q.merge_returns = {};
+    for (const [id, authorities] of Object.entries(raw.merge_returns)) {
+      if (id && Array.isArray(authorities)) {
+        // An unreadable authority names no turn, unlike a row that had none.
+        q.merge_returns[id] = authorities.flatMap((item) => {
+          const authority = normalizeMergeAuthority(item);
+          return item === null || authority ? [authority] : [];
+        });
+      }
+    }
+  }
   if (isRecord(raw.direct_merges)) {
     q.direct_merges = {};
     for (const [id, item] of Object.entries(raw.direct_merges)) {
@@ -10035,11 +10141,13 @@ function removeFromLanes(q, bead_id, preserve_authoring = false) {
   // bead that merged, was discarded, or was dragged back out of the lane carries
   // no exclusion into whatever happens to it next.
   delete q.auto_merge_skips[bead_id];
-  // The shelf goes with every lane exit too (UI-sd12 §3.1), and so does the
-  // release from it (UI-yvny §3). The ONE caller that must keep them — a
-  // `pr_wait` re-entry — restores them itself (`moveToPrWait`).
+  // The shelf goes with every lane exit too (UI-sd12 §3.1), and so do the
+  // release from it and the authorities a hold took out (UI-yvny §2, §3). The
+  // ONE caller that must keep them — a `pr_wait` re-entry — restores them
+  // itself (`moveToPrWait`).
   delete q.merge_shelved[bead_id];
   delete q.merge_released?.[bead_id];
+  delete q.merge_returns?.[bead_id];
   if (!preserve_authoring) {
     delete q.authoring_placements[bead_id];
   }
@@ -21045,6 +21153,7 @@ export function createQueueStore(options = {}) {
         // brings a shelved item back.
         const shelf = next.merge_shelved[bead_id] || null;
         const released = next.merge_released?.[bead_id];
+        const returns = next.merge_returns?.[bead_id];
         removeFromLanes(next, bead_id, true);
         const dropped = next.dropped_prs[bead_id];
         const { verify_result, started_at } = next.attempts[attempt_id];
@@ -21067,6 +21176,9 @@ export function createQueueStore(options = {}) {
         }
         if (released && next.merge_released) {
           next.merge_released[bead_id] = released;
+        }
+        if (returns && next.merge_returns) {
+          next.merge_returns[bead_id] = returns;
         }
         if (queued) {
           // Its ORIGINAL position, not the head: a waiting item whose own
@@ -21348,6 +21460,7 @@ export function createQueueStore(options = {}) {
           delete next[field][bead_id];
         }
         delete next.merge_released?.[bead_id];
+        delete next.merge_returns?.[bead_id];
         removeVerifyRepairs(next, bead_id);
         releaseLandedLineageLanes(next, new Set([bead_id]));
         if (pr_url !== null || pr_number !== null) {
@@ -22010,8 +22123,9 @@ export function createQueueStore(options = {}) {
      * finds that here, whoever confirmed the merge.
      *
      * @param {string} workspace
-     * @param {{ pr_url: string, request_id: string, head_sha: string, reason: string }} input
-     * - `head_sha` is the commit the PR is at now.
+     * @param {{ pr_url: string, request_id: string, head_sha: string|null, reason: string }} input
+     * - `head_sha` is the commit the PR is at now, and null for a closed PR: its
+     * bead may already wait on the next one, so only the request ends.
      * @returns {QueueOpResult}
      */
     settleUnlandedMerge(workspace, input) {
@@ -22097,10 +22211,14 @@ export function createQueueStore(options = {}) {
         }
         const prior =
           intent.merge_retry?.head_sha === head_sha ? intent.merge_retry : null;
-        const spent_ms = prior?.spent_ms ?? 0;
-        const since = prior?.since ?? at;
-        exhausted = spent_ms + at - since >= MERGE_RETRY_LIMIT_MS;
-        intent.merge_retry = { head_sha, reason, spent_ms, since, next_at };
+        intent.merge_retry = {
+          head_sha,
+          reason,
+          spent_ms: prior?.spent_ms ?? 0,
+          since: prior?.since ?? at,
+          next_at
+        };
+        exhausted = exhaustedMergeRetry(intent, head_sha, at) !== null;
         moveBehindRunnable(next, root_bead_id);
         return true;
       });
@@ -25436,6 +25554,16 @@ export function createQueueStore(options = {}) {
           const review_enrollment = review_hold
             ? { review_enrolled_head_sha: entry.head_sha.toLowerCase() }
             : {};
+          // A merge confirmed not landed ended this commit (UI-yvny §4), and
+          // the completion root it gets or gets back now must not reopen it.
+          const ended = next.auto_merge_skips[bead_id];
+          if (
+            ended?.reason.startsWith('retry_exhausted:') &&
+            ended.head_sha === entry.head_sha &&
+            !entry.completion?.subject.merged_sha
+          ) {
+            continue;
+          }
           if (entry.completion) {
             const session_pr = entry.external === true;
             if (
@@ -25487,6 +25615,9 @@ export function createQueueStore(options = {}) {
                 delete next.auto_merge_skips[bead_id];
                 changed += 1;
               }
+              const reverify = review_hold
+                ? null
+                : interruptedReverify(next, bead_id, entry.head_sha);
               if (existing_intent.phase === 'paused') {
                 const enrollment = review_hold
                   ? {
@@ -25496,7 +25627,9 @@ export function createQueueStore(options = {}) {
                       ),
                       ...review_enrollment
                     }
-                  : {};
+                  : reverify
+                    ? { authority: reverify }
+                    : {};
                 if (!resumeCompletionIntentRecord(next, bead_id, enrollment)) {
                   continue;
                 }
@@ -25518,12 +25651,14 @@ export function createQueueStore(options = {}) {
                   rebase_rounds: 0,
                   resolution: null,
                   ...review_enrollment,
-                  ...(revived || session_pr || review_hold
-                    ? automaticAuthorityFields(
-                        entry.head_sha,
-                        entry.completion.target_base
-                      )
-                    : {})
+                  ...(reverify
+                    ? { authority: reverify }
+                    : revived || session_pr || review_hold
+                      ? automaticAuthorityFields(
+                          entry.head_sha,
+                          entry.completion.target_base
+                        )
+                      : {})
                 });
                 changed += 1;
               }
@@ -25926,30 +26061,19 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Give up a completion root's place while its PR takes no merge work
-     * (UI-yvny §1). No exclusion, hold or terminal is written, so enrollment
-     * brings the same commit back.
-     *
-     * A red-base return ends with it: its one-time authority leaves with the
-     * row, and a claim left without that authority could only stop the root
-     * for a person. The ordinary gate verifies the moved base on the way back.
+     * Give up a row's place while its PR takes no merge work (UI-yvny §1), by
+     * the rules of {@link standAside}.
      *
      * @param {string} workspace
-     * @param {string} root_bead_id
+     * @param {string} bead_id
      * @returns {QueueOpResult}
      */
-    leaveMergeQueue(workspace, root_bead_id) {
+    leaveMergeQueue(workspace, bead_id) {
       return applyUnconditional(workspace, (next) => {
-        if (!next.merge_queue.some((e) => e.bead_id === root_bead_id)) {
+        if (!next.merge_queue.some((e) => e.bead_id === bead_id)) {
           return false;
         }
-        next.merge_queue = next.merge_queue.filter(
-          (e) => e.bead_id !== root_bead_id
-        );
-        const intent = next.completion_intents[root_bead_id];
-        if (intent?.followup_wait?.recheck) {
-          delete intent.followup_wait;
-        }
+        standAside(next, bead_id);
         return true;
       });
     },
@@ -26154,8 +26278,8 @@ export function createQueueStore(options = {}) {
      * the bead is over. A completion root in the middle of its merge turn is
      * left to the check right before the send, which reads the issue again.
      *
-     * The root stays `gating`, and a red-base return ends with its place as in
-     * {@link leaveMergeQueue}.
+     * A queued row leaves by the rules of {@link standAside}, so its commit
+     * comes back once the person left the PR to automatic merge.
      *
      * @param {string} workspace
      * @param {{ bead_id: string, pr_url: string, overlay?: boolean }} input
@@ -26180,9 +26304,7 @@ export function createQueueStore(options = {}) {
           return false;
         }
         delete next.merge_released?.[bead_id];
-        if (intent?.followup_wait?.recheck) {
-          delete intent.followup_wait;
-        }
+        standAside(next, bead_id);
         cancelled_attempt_ids = shelveMerge(next, bead_id, {
           at: now(),
           source: 'merge_decision'
@@ -26304,9 +26426,9 @@ export function createQueueStore(options = {}) {
     /**
      * Drop idle verify repair records, admission and legacy merge-click deploy
      * records (`reconcile`) of beads bd reads as `closed` (UI-26du), and the
-     * open merge sends and merge releases of those no longer waiting on a PR. A
-     * bead absent from `statuses` keeps its records. No revision bump when
-     * nothing matched. Scheduler-owned (no CAS).
+     * open merge sends, merge releases and merge returns of those no longer
+     * waiting on a PR. A bead absent from `statuses` keeps its records. No
+     * revision bump when nothing matched. Scheduler-owned (no CAS).
      *
      * @param {string} workspace
      * @param {Record<string, string>} statuses - Bead id → bd status, from ONE
@@ -26355,13 +26477,15 @@ export function createQueueStore(options = {}) {
             dropped = dropMergeSends(next, bead_id) || dropped;
           }
         }
-        for (const bead_id of Object.keys(next.merge_released ?? {})) {
-          if (
-            statuses[bead_id] === 'closed' &&
-            !next.pr_wait.some((entry) => entry.bead_id === bead_id)
-          ) {
-            delete next.merge_released?.[bead_id];
-            dropped = true;
+        for (const records of [next.merge_released, next.merge_returns]) {
+          for (const bead_id of Object.keys(records ?? {})) {
+            if (
+              statuses[bead_id] === 'closed' &&
+              !next.pr_wait.some((entry) => entry.bead_id === bead_id)
+            ) {
+              delete records?.[bead_id];
+              dropped = true;
+            }
           }
         }
         return dropped;

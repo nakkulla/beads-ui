@@ -23436,14 +23436,56 @@ describe('the merge decision of the user in the queue (UI-yvny §3)', () => {
     });
   });
 
-  test('records no release for an ordinary [보관 해제]', () => {
+  test('records no release for an ordinary [보관 해제], so the PR waits for the user again', () => {
     const store = waiting();
     click(store, true);
+    const lifted = click(store, false);
 
-    const result = click(store, false);
+    const result = ask(store);
 
-    expect(result.ok).toBe(true);
-    expect(result.queue.merge_released?.['UI-1']).toBeUndefined();
+    expect(lifted.ok).toBe(true);
+    expect(lifted.queue.merge_released?.['UI-1']).toBeUndefined();
+    expect(result.queue.merge_shelved['UI-1']).toEqual({
+      at: 500,
+      source: 'merge_decision'
+    });
+  });
+
+  test.each([
+    {
+      name: 'a draft',
+      hold: (/** @type {ReturnType<typeof createQueueStore>} */ store) =>
+        store.leaveMergeQueue(WS, 'UI-1')
+    },
+    { name: 'the decision of the user', hold: ask }
+  ])(
+    'remembers across a restart under which authority $name took a queued PR out',
+    ({ hold }) => {
+      const store = waiting();
+      store.enqueueMergeAuto(WS, {
+        entries: [{ bead_id: 'UI-1', head_sha: HEAD, target_base: 'main' }]
+      });
+      const { authority } = store.snapshot(WS).merge_queue[0];
+
+      hold(store);
+
+      const restarted = open().snapshot(WS);
+      expect(restarted.merge_queue).toEqual([]);
+      expect(restarted.merge_returns).toEqual({ 'UI-1': [authority] });
+    }
+  );
+
+  test('forgets that authority once the row is finished', () => {
+    const store = waiting();
+    store.enqueueMergeAuto(WS, {
+      entries: [{ bead_id: 'UI-1', head_sha: HEAD, target_base: 'main' }]
+    });
+    const held = store.leaveMergeQueue(WS, 'UI-1').queue.merge_returns;
+
+    const { queue } = store.moveToDone(WS, { bead_id: 'UI-1' });
+
+    expect(held).toHaveProperty('UI-1');
+    expect(queue.merge_returns).toEqual({});
   });
 
   test('takes a release back when a person shelves the PR again', () => {

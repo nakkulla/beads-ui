@@ -2563,6 +2563,13 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         runtime.externalPrs.replace(keyFor(workspace_root), registered, {
           origin_slug
         });
+        // A registration emits nothing, and without demand no pass follows it
+        // (UI-yvny §3).
+        void prPoller
+          .settleEntries()
+          .catch((err) =>
+            log('merge decision of a session PR not settled: %o', err)
+          );
       }
     }
     try {

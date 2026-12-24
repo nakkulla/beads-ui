@@ -263,6 +263,65 @@ test.each([
   expect(h.asked).toEqual([]);
 });
 
+test('goes on under the next approval of a commit a hold took off its turn, with what is left of its limit (UI-yvny §2)', async () => {
+  const { repo, base_sha } = repository();
+  const row = {
+    state: 'waiting',
+    ticket: 7,
+    fence: 0,
+    generation: 1,
+    attempts: 0,
+    attempt_limit: 1,
+    child_live: false,
+    candidate: digest([base_sha, '9'.repeat(40)]),
+    base_sha
+  };
+  const host = createVerificationQueue(home);
+  host.supports = async () => true;
+  host.call = async (action) => {
+    if (action === 'claim') {
+      row.state = 'held';
+      row.fence++;
+    } else if (action === 'yield') {
+      row.state = 'paused';
+    } else if (action === 'resume') {
+      row.state = 'waiting';
+    }
+    return { ...row };
+  };
+  /**
+   * @param {string} authority_key
+   * @param {string[]} [held_keys]
+   */
+  const acquire = (authority_key, held_keys) =>
+    createLandingTurns(repo, host).acquire({
+      repo,
+      origin: 'origin',
+      branch: 'main',
+      base_sha,
+      head_sha: '9'.repeat(40),
+      pr_url: 'https://github.com/fixture/beads-ui/pull/1',
+      bead_id: 'UI-1',
+      active: () => true,
+      authority_key,
+      held_keys,
+      refresh: async () => base_sha
+    });
+  const first = await acquire('approval-1');
+  await first.release();
+  const unheld = await acquire('approval-2').catch((error) => error);
+
+  const next = await acquire('approval-3', ['approval-1']);
+
+  expect(unheld).toMatchObject({ code: 'landing_authority_changed' });
+  expect(next.token.request_id).toBe(first.token.request_id);
+  expect(row).toMatchObject({ ticket: 7, attempts: 0, attempt_limit: 1 });
+  await next.release();
+  await expect(acquire('approval-1')).rejects.toMatchObject({
+    code: 'landing_authority_changed'
+  });
+});
+
 describe('a merge command whose outcome is unknown (UI-yvny §4)', () => {
   const HEAD = '9'.repeat(40);
   const PR_URL = 'https://github.com/fixture/beads-ui/pull/1';
@@ -541,6 +600,17 @@ describe('a merge command whose outcome is unknown (UI-yvny §4)', () => {
       wait: 'pr_closed',
       exit: { reason: 'merge_failed:unknown' }
     });
+  });
+
+  test('closes the send of a closed PR after a session settled its turn as not landed', async () => {
+    const h = await sent();
+    Object.assign(h.world.pr, { state: 'CLOSED' });
+    Object.assign(h.row, { state: 'paused', reason: 'not_landed' });
+
+    const outcome = await h.observe();
+
+    expect(outcome.state).toBe('not_open');
+    expect(h.sendOf()).toBeUndefined();
   });
 
   test('closes the send after a session settled its turn as not landed', async () => {

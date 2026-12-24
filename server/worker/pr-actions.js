@@ -93,7 +93,8 @@ import {
   mergeDecisionOf,
   prHoldOf,
   prHoldVerdict,
-  reviewReceiptState
+  reviewReceiptState,
+  unreadIssueVerdict
 } from './merge-gate.js';
 import {
   endGithubHold,
@@ -111,6 +112,7 @@ import { observeProcessIdentity } from './process-controller.js';
 import {
   AUTO_REVERIFY_CANCELLED,
   deployCoversRow,
+  exhaustedMergeRetry,
   reverifyAuthority
 } from './queue-store.js';
 import {
@@ -928,12 +930,16 @@ export function createPrActions(deps) {
    * Read only the remote facts. completionGate may start verification, so
    * it is only safe once the queue has durably accepted the new input.
    *
+   * An open PR whose issue could not be read answers null like one GitHub did
+   * not answer for (UI-yvny §1): nothing is recovered on it.
+   *
    * @param {string} bead_id
    * @param {string} pr_url
    * @param {string} dispatch_head
    */
   async function observeConflict(bead_id, pr_url, dispatch_head) {
-    return (await readRepairTarget(bead_id, pr_url, dispatch_head)).pr;
+    const { pr } = await readRepairTarget(bead_id, pr_url, dispatch_head);
+    return pr?.state === 'OPEN' && !pr.merge_decision ? null : pr;
   }
 
   /**
@@ -1725,6 +1731,16 @@ export function createPrActions(deps) {
       state: review_receipt_state,
       head_sha: pr.head_sha
     };
+    // The user may decide this merge, so no cause of a handoff is told yet.
+    if (authority_unreadable) {
+      return {
+        pr,
+        verdict: unreadIssueVerdict(),
+        target,
+        authority_unreadable,
+        receipt_state
+      };
+    }
     const judgment = await judgeForeignPreMerge({
       target: bound.target,
       pr,
@@ -2046,6 +2062,21 @@ export function createPrActions(deps) {
         verification_base_sha: pinned.base_oid,
         review_observed: !authority_unreadable
       });
+      // The user may decide this merge, so neither its conflict nor its base
+      // is anyone's to work on yet.
+      if (authority_unreadable) {
+        return {
+          pr,
+          verdict: unreadIssueVerdict(),
+          target_base: pinned.base,
+          base_sha: pinned.base_oid,
+          repo_operations: true,
+          verify_operation_id: null,
+          verify_attempted: false,
+          authority_unreadable,
+          receipt_state
+        };
+      }
       const ancestry_wait = ancestryFetchWait(authority);
       if (ancestry_wait !== null) {
         return { error: GITHUB_UNREACHABLE, failure_class: ancestry_wait, pr };
@@ -2481,7 +2512,7 @@ export function createPrActions(deps) {
       gated.pr.state === 'OPEN' && typeof gated.base_sha === 'string'
         ? gated.base_sha
         : null;
-    if (gated.pr.state !== 'OPEN' || gated.hold) {
+    if (base_sha === null) {
       const bound = await bindForeignTarget(target, deps.gitRun);
       if (!bound.ok) {
         return { ok: false, reason: bound.reason };
@@ -5025,6 +5056,14 @@ export function createPrActions(deps) {
         reason: 'pr_closed_unmerged'
       };
     }
+    if (observed.authority_unreadable) {
+      return {
+        ok: false,
+        kind: 'blocked',
+        ...common,
+        reason: observed.verdict.reason
+      };
+    }
     const rejected = q.direct_merges?.[bead_id];
     const rejection =
       rejected?.head_sha === observed.pr.head_sha &&
@@ -5809,6 +5848,12 @@ export function createPrActions(deps) {
       if (first.pr.state === 'CLOSED') {
         return refuse('pr_closed_unmerged');
       }
+      if (first.authority_unreadable) {
+        return {
+          ...refuse(first.verdict.reason),
+          head_sha: first.pr.head_sha
+        };
+      }
       // DIRTY comes BEFORE the gate: a conflicting PR needs resolving whatever
       // its cached eligibility says, and resolving is not merging.
       if (isConflicting(first.pr)) {
@@ -5883,7 +5928,7 @@ export function createPrActions(deps) {
           return refuse('landing_turn_unconfirmed');
         }
         const queued = q.merge_queue?.[0];
-        /** @param {MergeAuthority|undefined} grant */
+        /** @param {MergeAuthority|null|undefined} grant */
         const scope = (grant) =>
           digest([
             grant?.id,
@@ -6002,6 +6047,7 @@ export function createPrActions(deps) {
           branch: first.target_base,
           pr_url: first.pr.url,
           authority_key,
+          held_keys: (q.merge_returns?.[bead_id] ?? []).map(scope),
           ...(progress ? { progress } : {}),
           approved_head_sha:
             queued?.authority &&
@@ -6305,11 +6351,19 @@ export function createPrActions(deps) {
             remote: target.remote
           })
         : probeAncestry;
+      // The last read of the issue has the last word on whose merge it is: the
+      // mark can come after the recheck above (UI-yvny §3).
+      const issue_read = await readGateIssue(bead_id);
+      const decided_pr = verification.pr_url ?? refs.pr_url ?? '';
+      if (mergeDecisionFor(bead_id, issue_read, decided_pr)?.pending) {
+        return { ...refuse('merge_decision_pending'), head_sha };
+      }
       const current = await readGateAuthority(
         bead_id,
         head_sha,
         probe,
-        'final'
+        'final',
+        issue_read
       );
       if (
         current.authority_unreadable ||
@@ -6346,10 +6400,16 @@ export function createPrActions(deps) {
         `${AUTO_REVERIFY_CANCELLED} · auto_merge_disabled_or_authority_changed`
       );
     }
-    if (
-      !verification.direct &&
-      deps.store.snapshot(workspace).completion_intents?.[bead_id]
-    ) {
+    const intent = verification.direct
+      ? null
+      : deps.store.snapshot(workspace).completion_intents?.[bead_id];
+    // The round may have started in time and be over now (UI-yvny §4). Judged
+    // before the turn starts its write, which could not be given back.
+    const exhausted = exhaustedMergeRetry(intent, head_sha, now());
+    if (exhausted !== null) {
+      return { ...refuse(`retry_exhausted:${exhausted}`), head_sha };
+    }
+    if (intent) {
       const recorded = deps.store.recordCompletionMergeHead(workspace, {
         root_bead_id: bead_id,
         head_sha
@@ -6487,7 +6547,24 @@ export function createPrActions(deps) {
           );
           return refuse('merge_failed:' + merged.reason);
         }
-        closeSend(send.pr_url);
+        // A conflict, an outdated base and the rate limit each have a recovery
+        // that takes this commit up again. Any other refusal is the end of a
+        // command that was sent, unlike one that came before a send
+        // (UI-yvny §4): the gate would let the same commit out once more.
+        if (
+          ['base_behind', 'conflict'].includes(merged.reason) ||
+          isTransientGithubFailure(merged.failure_class)
+        ) {
+          closeSend(send.pr_url);
+        } else {
+          deps.store.settleUnlandedMerge(workspace, {
+            pr_url: send.pr_url,
+            request_id: send.request_id,
+            head_sha,
+            reason: refusal
+          });
+          return { ...refuse(`retry_exhausted:${refusal}`), head_sha };
+        }
       } else {
         // GitHub merges no draft, so a PR that turned into one between the
         // last check and the command answers at once.

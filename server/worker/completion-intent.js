@@ -74,6 +74,7 @@ import {
   completionReviewWaitReason,
   conflictConversationOwns,
   conflictRetryValid,
+  exhaustedMergeRetry,
   followupRecheckPassed,
   mergeOutcomeOpen,
   mergeTurnDeferred,
@@ -866,7 +867,7 @@ function decideFollowupWait(intent, fact) {
  * `receipt_unbacked`/`review_receipt_missing` are exactly how the surviving
  * metadata-watch and automatic-review lanes are entered.
  *
- * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'cancel_reverify'|'pause'|'needs_human'|'announce_end'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
+ * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'cancel_reverify'|'pause'|'needs_human'|'announce_end'|'end_retries'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
  */
 
 /**
@@ -1100,7 +1101,16 @@ export function decideCompletionAction(input) {
     return { kind: 'enter_cleanup' };
   }
   if (fact.state === 'green' || fact.state === 'conflict') {
-    return { kind: 'merge_subject' };
+    // The refusals of this commit can have used up its deadline while the
+    // server was down (UI-yvny §4), and then no round starts for it.
+    const exhausted = exhaustedMergeRetry(
+      intent,
+      (fact.gated?.subject ?? intent.subject)?.head_sha,
+      typeof input.now === 'number' ? input.now : 0
+    );
+    return exhausted === null
+      ? { kind: 'merge_subject' }
+      : { kind: 'end_retries', reason: `retry_exhausted:${exhausted}` };
   }
   if (fact.state === 'verify_hold') {
     // A held head is observed again only when a row for it is back in the
@@ -3895,7 +3905,8 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
-   * Take the root of a held PR out of the queue (UI-yvny §1).
+   * Take the root of a held PR out of the queue (UI-yvny §1), in a phase
+   * enrollment brings back.
    *
    * @param {string} root_bead_id
    */
@@ -5398,6 +5409,14 @@ export function createCompletionActionDriver(deps) {
       leaveQueue(root_bead_id);
       return;
     }
+    if (action.kind === 'end_retries') {
+      terminalize(
+        root_bead_id,
+        action.reason ?? 'retry_exhausted',
+        'merge_subject'
+      );
+      return;
+    }
     // A gate verdict that reached GitHub ends the connection wait (UI-aui8
     // §3.7). A moved candidate is re-gated first, the way the merge queue
     // re-gates one within its turn, so it does not.
@@ -6022,6 +6041,11 @@ export function createCompletionActionDriver(deps) {
     }
     if (isPrHoldReason(result?.reason)) {
       leaveQueue(root_bead_id);
+      return;
+    }
+    // The deadline of the commit ran out in this round, before its send.
+    if (String(result?.reason).startsWith('retry_exhausted:')) {
+      terminalize(root_bead_id, result.reason, 'merge_subject', null, result);
       return;
     }
     // Fetching the gate again after yielding the turn only sees a deferred

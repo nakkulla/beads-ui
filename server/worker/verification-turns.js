@@ -5,7 +5,9 @@
  * @typedef {ReturnType<typeof createLandingTurns>} LandingTurns
  * @typedef {Awaited<ReturnType<LandingTurns['acquire']>>} LandingTurn
  * @typedef {ReturnType<typeof createSendConfirmation>} SendConfirmation
- * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,manual_key?:string|null,active:()=>boolean,authority_key?:string,approved_head_sha?:string|null,refresh?:(recovering?:boolean)=>Promise<string>,deadline_ms?:number,progress?:{operation_id:string,related_sha256:string}}} Target
+ * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,manual_key?:string|null,active:()=>boolean,authority_key?:string,held_keys?:string[],approved_head_sha?:string|null,refresh?:(recovering?:boolean)=>Promise<string>,deadline_ms?:number,progress?:{operation_id:string,related_sha256:string}}} Target
+ * `held_keys` are the authorities a hold of the PR ended before anything was
+ * sent (UI-yvny §2).
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -835,6 +837,21 @@ export function createLandingTurns(
       journal.progress = grant;
       original.authority_key = target.authority_key;
     }
+    // A hold took the authority away, not the approval of this commit, and
+    // nothing was sent under it. The same turn goes on, with its checks and
+    // what is left of its limits.
+    if (
+      managed &&
+      !grant &&
+      !journal.progress &&
+      prior.authority_key &&
+      target.held_keys?.includes(prior.authority_key) &&
+      prior.head_sha === head_sha &&
+      !status.attempts &&
+      !status.child_live
+    ) {
+      original.authority_key = target.authority_key;
+    }
     if (
       managed &&
       (recovery || prior.authority_key) &&
@@ -1630,6 +1647,69 @@ export function createSendConfirmation(deps) {
   }
 
   /**
+   * End the request of a merge once a session settled its turn as not landed,
+   * whatever became of the PR. Nothing else ends it here: a PR that is closed
+   * or left behind says nothing about the merge it was sent.
+   *
+   * @param {string} bead_id
+   * @param {string} pr_url
+   * @returns {Promise<boolean>} Whether the request ended.
+   */
+  async function settleReleased(bead_id, pr_url) {
+    // With neither a record nor a call, no request waits for this answer.
+    if (
+      !store.snapshot(workspace).merge_sends?.[pr_url] &&
+      !callOf(bead_id, pr_url)
+    ) {
+      return false;
+    }
+    const send = await openSend(bead_id, pr_url);
+    const turn = send?.turn_id
+      ? await turns
+          ?.writeOf(pr_url, send.turn_id, send.head_sha)
+          .catch(() => null)
+      : null;
+    if (!send || turn?.state !== 'not_landed') {
+      return false;
+    }
+    const ended = store.settleUnlandedMerge?.(workspace, {
+      pr_url,
+      request_id: send.request_id,
+      head_sha: null,
+      reason: send.exit?.reason ?? 'merge_not_landed'
+    });
+    return ended?.ok === true;
+  }
+
+  /**
+   * End the requests a bead left on PRs it no longer waits on, by the rule of
+   * {@link settleReleased}. Nobody observes such a PR again, and its request
+   * would refuse every [머지] of the PR that followed it.
+   *
+   * @param {string} bead_id
+   * @param {string} pr_url - The PR the bead waits on now.
+   * @returns {Promise<boolean>} Whether a request ended.
+   */
+  async function settleLeft(bead_id, pr_url) {
+    const { merge_sends, direct_merges } = store.snapshot(workspace);
+    const left = new Set(
+      Object.values(merge_sends ?? {})
+        .filter((send) => send.bead_id === bead_id)
+        .map((send) => send.pr_url)
+    );
+    const call = direct_merges?.[bead_id];
+    if (call?.state === 'calling') {
+      left.add(call.pr_url);
+    }
+    left.delete(pr_url);
+    let ended = false;
+    for (const url of left) {
+      ended = (await settleReleased(bead_id, url)) || ended;
+    }
+    return ended;
+  }
+
+  /**
    * Look at the sent merge of one PR and settle it when the PR is open and the
    * merge is known not to have landed.
    *
@@ -1639,9 +1719,14 @@ export function createSendConfirmation(deps) {
    */
   async function confirm({ bead_id, pr: seen, number, read_at, gh }) {
     if (seen.state !== 'OPEN') {
-      const kept = store.snapshot(workspace).merge_sends?.[seen.url];
-      if (kept && seen.state === 'CLOSED') {
-        noteWait(kept, 'pr_closed');
+      if (
+        seen.state === 'CLOSED' &&
+        !(await settleReleased(bead_id, seen.url))
+      ) {
+        const kept = store.snapshot(workspace).merge_sends?.[seen.url];
+        if (kept) {
+          noteWait(kept, 'pr_closed');
+        }
       }
       return { state: 'not_open' };
     }
@@ -1760,7 +1845,7 @@ export function createSendConfirmation(deps) {
       : ends();
   }
 
-  return { pending, confirm };
+  return { pending, confirm, settleLeft };
 }
 
 /**

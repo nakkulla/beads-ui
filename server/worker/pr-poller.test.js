@@ -1,7 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetTimingSettingsForTest,
@@ -13,7 +21,7 @@ import { createLockManager } from './locks.js';
 import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
 import { createPrObservationStore } from './pr-observations.js';
 import { createPrPoller, resolvePrRef } from './pr-poller.js';
-import { __resetQueueEventsForTest } from './queue-events.js';
+import { __resetQueueEventsForTest, emitQueueChanged } from './queue-events.js';
 import { createQueueStore } from './queue-store.js';
 import {
   __resetRepoOpsDisplayForTest,
@@ -862,6 +870,24 @@ describe('worker/pr-poller — optional verification binding (§5)', () => {
     expect(observations.get('/ws', 'UI-1')).toMatchObject({
       error: null,
       pr: { is_draft: true }
+    });
+  });
+
+  test('starts no verification while the issue cannot be read (UI-yvny §1)', async () => {
+    const operations = repoOperations();
+    const { poller, observations } = makePoller({
+      readIssue: async () => {
+        throw new Error('bd down');
+      },
+      repoOperations: operations
+    });
+
+    await poller.tick();
+
+    expect(operations.ensureVerify).not.toHaveBeenCalled();
+    expect(observations.get('/ws', 'UI-1')).toMatchObject({
+      error: null,
+      review_receipt: { state: 'undetermined' }
     });
   });
 
@@ -1922,7 +1948,7 @@ describe('pr-poller — pinned foreign PR target (UI-k467 §3.3)', () => {
   }
 
   /**
-   * @param {{ judgment?: () => any, detail?: Partial<import('./gh.js').PrDetail>, deploy?: boolean, verify?: boolean, post_merge_jobs?: boolean, repoOperations?: any, external?: any, queue?: any, metadata?: Record<string, unknown> }} [input]
+   * @param {{ judgment?: () => any, detail?: Partial<import('./gh.js').PrDetail>, deploy?: boolean, verify?: boolean, post_merge_jobs?: boolean, repoOperations?: any, external?: any, queue?: any, metadata?: Record<string, unknown>, readIssue?: () => Promise<any> }} [input]
    */
   function makeForeignPoller(input = {}) {
     const shelve = vi.fn(() => ({ ok: true, cancelled_attempt_ids: [] }));
@@ -1952,9 +1978,11 @@ describe('pr-poller — pinned foreign PR target (UI-k467 §3.3)', () => {
       },
       gh: /** @type {any} */ ({ prDetail, forSlug }),
       observations,
-      readIssue: async () => ({
-        metadata: { route: 'quick_fix', ...input.metadata }
-      }),
+      readIssue:
+        input.readIssue ??
+        (async () => ({
+          metadata: { route: 'quick_fix', ...input.metadata }
+        })),
       gitRun,
       getSubscriberCount: () => 1,
       resolveBase: /** @type {any} */ (
@@ -2070,6 +2098,33 @@ describe('pr-poller — pinned foreign PR target (UI-k467 §3.3)', () => {
       merge_decision: { pending: true }
     });
   });
+
+  test.each([
+    { state: 'conflicting', detail: { mergeable: 'CONFLICTING' } },
+    { state: 'clean', detail: {} }
+  ])(
+    'neither verifies nor hands over a $state PR whose issue cannot be read (UI-yvny §1)',
+    async ({ detail }) => {
+      const operations = repoOperations();
+      const { poller, observations, announce } = makeForeignPoller({
+        detail,
+        verify: true,
+        repoOperations: operations,
+        readIssue: async () => {
+          throw new Error('bd down');
+        }
+      });
+
+      await poller.tick();
+
+      expect(operations.ensureVerify).not.toHaveBeenCalled();
+      expect(announce).not.toHaveBeenCalled();
+      expect(observations.get('/ws', 'UI-1')).toMatchObject({
+        error: null,
+        review_receipt: { state: 'undetermined' }
+      });
+    }
+  );
 
   test('keeps pr_repo_foreign for a pin-less external row of another repository', async () => {
     const external = externalOf([{ bead_id: 'UI-ext', pr_number: 1 }]);
@@ -2333,36 +2388,51 @@ describe('worker/pr-poller — merges sent without a known outcome (UI-yvny §4)
    * A poller over a real queue file with one PR in `pr_wait`, whose forced
    * merge was called and never answered.
    *
-   * @param {{ exit?: { at: number, reason: string|null }|null, recorded?: boolean, subscribers?: number }} [options]
+   * @param {{ exit?: { at: number, reason: string|null }|null, recorded?: boolean, subscribers?: number, turn_id?: string|null }} [options]
+   * - `turn_id` is the shared landing turn the merge was written on.
    */
   function forced({
     exit = { at: SENT_AT, reason: 'merge_failed:unknown' },
     recorded = true,
-    subscribers = 1
+    subscribers = 1,
+    turn_id = null
   } = {}) {
     let now = SENT_AT;
     const store = createQueueStore({
       filePathFor: () => path.join(dir, 'queue.json'),
       now: () => now
     });
-    store.appendAttempt('/ws', {
-      expected_revision: store.snapshot('/ws').revision,
-      attempt: { attempt_id: 'att-1', bead_id: 'UI-1', target_base: 'main' }
-    });
-    store.moveToPrWait('/ws', {
-      bead_id: 'UI-1',
-      attempt_id: 'att-1',
-      patch: {
-        status: 'done',
-        finished_at: 1,
-        verify_result: /** @type {any} */ ({
-          ok: true,
-          reason: 'ok',
-          pr_url: PR_URL,
-          pr_number: 304
-        })
-      }
-    });
+    let runs = 0;
+    /**
+     * One run that delivers a PR of the same bead.
+     *
+     * @param {string} pr_url
+     * @param {number} pr_number
+     */
+    const deliver = (pr_url, pr_number) => {
+      runs += 1;
+      const attempt_id = `att-${runs}`;
+      store.appendAttempt('/ws', {
+        expected_revision: store.snapshot('/ws').revision,
+        attempt: { attempt_id, bead_id: 'UI-1', target_base: 'main' }
+      });
+      store.moveToPrWait('/ws', {
+        bead_id: 'UI-1',
+        attempt_id,
+        patch: {
+          status: 'done',
+          finished_at: runs,
+          verify_result: /** @type {any} */ ({
+            ok: true,
+            reason: 'ok',
+            pr_url,
+            pr_number
+          })
+        }
+      });
+    };
+    deliver(PR_URL, 304);
+    const turn = { state: 'writing' };
     const { authority_id } = store.forceDirectMerge('/ws', {
       bead_id: 'UI-1',
       pr_url: PR_URL,
@@ -2382,7 +2452,7 @@ describe('worker/pr-poller — merges sent without a known outcome (UI-yvny §4)
           pr_url: PR_URL,
           head_sha: SHA,
           target_base: 'main',
-          turn_id: null,
+          turn_id,
           sent_at: SENT_AT,
           deadline_at: SENT_AT + 30 * MINUTE,
           process: null,
@@ -2407,6 +2477,12 @@ describe('worker/pr-poller — merges sent without a known outcome (UI-yvny §4)
       observations: createPrObservationStore(),
       readIssue: async () => ({ metadata: { route: 'quick_fix' } }),
       getSubscriberCount: () => subscribers,
+      landingTurns: /** @type {any} */ ({
+        included: async () => {},
+        unsettled: () => null,
+        writeOf: async () =>
+          turn_id === null ? null : { request_id: turn_id, state: turn.state }
+      }),
       intervalSeconds: 0,
       sleep: async () => {},
       now: () => now
@@ -2415,6 +2491,8 @@ describe('worker/pr-poller — merges sent without a known outcome (UI-yvny §4)
       store,
       poller,
       prDetail,
+      turn,
+      deliver,
       queue: () => store.snapshot('/ws'),
       /** @param {number} minutes */
       at(minutes) {
@@ -2464,6 +2542,38 @@ describe('worker/pr-poller — merges sent without a known outcome (UI-yvny §4)
     expect(h.queue()).toMatchObject({ merge_sends: {} });
   });
 
+  test('frees the next PR of the bead once a session ended the turn of the closed one', async () => {
+    const next_url = 'https://github.com/o/r/pull/305';
+    const h = forced({ turn_id: 'turn-1' });
+    const click = () =>
+      h.store.forceDirectMerge('/ws', {
+        bead_id: 'UI-1',
+        pr_url: next_url,
+        pr_number: 305,
+        head_sha: NEW_SHA,
+        target_base: 'main'
+      });
+    h.see({ state: 'CLOSED' });
+    await h.poller.tick();
+    h.store.dequeueMerge('/ws', 'UI-1');
+    h.deliver(next_url, 305);
+    h.see({ number: 305, url: next_url, head_sha: NEW_SHA });
+    await h.poller.tick();
+    const while_open = click();
+    h.turn.state = 'not_landed';
+
+    await h.poller.tick();
+
+    const ended = h.queue();
+    expect(while_open.reason).toBe('merge_call_unconfirmed');
+    expect(ended).toMatchObject({
+      merge_sends: {},
+      auto_merge_skips: {},
+      direct_merges: { 'UI-1': { state: 'refused', pr_url: PR_URL } }
+    });
+    expect(click().authority_id).toBeDefined();
+  });
+
   test('observes with no subscriber while a send can still be settled', async () => {
     const h = forced({ subscribers: 0 });
     h.store.dequeueMerge('/ws', 'UI-1');
@@ -2497,18 +2607,27 @@ describe('worker/pr-poller — the merge decision of the user (UI-yvny §3)', ()
   /**
    * A poller over a real queue file with the one open PR of a marked issue.
    *
-   * @param {{ owner?: 'Worker'|'session', metadata?: Record<string, unknown>, repoOperations?: any }} [options]
+   * @param {{ owner?: 'Worker'|'session', metadata?: Record<string, unknown>, repoOperations?: any, subscribers?: number, waiting?: boolean }} [options]
+   * - `waiting: false` leaves the PR out of PR wait until `enter`.
    */
   function marked({
     owner = 'Worker',
     metadata = { merge_decision: 'user' },
-    repoOperations
+    repoOperations,
+    subscribers = 1,
+    waiting = true
   } = {}) {
     const file = path.join(dir, 'queue.json');
     const openStore = () =>
       createQueueStore({ filePathFor: () => file, now: () => 500 });
     const store = openStore();
-    if (owner === 'Worker') {
+    let registered = false;
+    /** Put the PR in PR wait: the Worker's own, or the row of a session. */
+    const enter = () => {
+      if (owner === 'session') {
+        registered = true;
+        return;
+      }
       store.appendAttempt('/ws', {
         expected_revision: store.snapshot('/ws').revision,
         attempt: { attempt_id: 'att-1', bead_id: 'UI-1', target_base: 'main' }
@@ -2527,6 +2646,9 @@ describe('worker/pr-poller — the merge decision of the user (UI-yvny §3)', ()
           })
         }
       });
+    };
+    if (waiting) {
+      enter();
     }
     const seen = {
       pr: detailOf({ is_draft: false }),
@@ -2541,6 +2663,16 @@ describe('worker/pr-poller — the merge decision of the user (UI-yvny §3)', ()
     };
     const locks = createLockManager();
     const announce = vi.fn();
+    const prDetail = vi.fn(async () => ({
+      state: /** @type {const} */ ('ok'),
+      data: seen.pr
+    }));
+    const readIssue = vi.fn(async () => {
+      if (seen.unreadable) {
+        throw new Error('bd down');
+      }
+      return structuredClone(seen.issue);
+    });
     /** @type {string[]} */
     const stopped = [];
     /** @param {ReturnType<typeof createQueueStore>} on */
@@ -2550,20 +2682,10 @@ describe('worker/pr-poller — the merge decision of the user (UI-yvny §3)', ()
         workspace: '/ws',
         repo: '/repo',
         store: on,
-        gh: {
-          prDetail: async () => ({
-            state: /** @type {const} */ ('ok'),
-            data: seen.pr
-          })
-        },
+        gh: { prDetail },
         observations,
-        readIssue: async () => {
-          if (seen.unreadable) {
-            throw new Error('bd down');
-          }
-          return structuredClone(seen.issue);
-        },
-        getSubscriberCount: () => 1,
+        readIssue,
+        getSubscriberCount: () => subscribers,
         resolveBase: /** @type {any} */ (
           async () => ({ ok: true, base: 'main', base_oid: BASE_SHA })
         ),
@@ -2571,7 +2693,7 @@ describe('worker/pr-poller — the merge decision of the user (UI-yvny §3)', ()
         external: {
           refresh: async () => {},
           list: () =>
-            owner === 'session'
+            registered
               ? /** @type {any} */ ([
                   {
                     bead_id: 'UI-1',
@@ -2602,9 +2724,12 @@ describe('worker/pr-poller — the merge decision of the user (UI-yvny §3)', ()
     return {
       ...start(store),
       restart: () => start(openStore()),
+      enter,
       seen,
       locks,
       announce,
+      prDetail,
+      readIssue,
       stopped
     };
   }
@@ -2640,6 +2765,58 @@ describe('worker/pr-poller — the merge decision of the user (UI-yvny §3)', ()
       expect(sources).toEqual(['merge_decision']);
     }
   );
+
+  test.each(/** @type {const} */ (['Worker', 'session']))(
+    'shelves a %s PR that enters PR wait while nobody needs an observation, without asking GitHub',
+    async (owner) => {
+      const h = marked({ owner, subscribers: 0, waiting: false });
+      h.poller.start();
+      onTestFinished(() => h.poller.stop());
+      h.enter();
+
+      emitQueueChanged('/ws');
+
+      await vi.waitFor(() => expect(h.source()).toBe('merge_decision'));
+      expect(h.prDetail).not.toHaveBeenCalled();
+    }
+  );
+
+  test('shelves a PR its last server left waiting when it starts with nobody watching', async () => {
+    const h = marked({ subscribers: 0 });
+    onTestFinished(() => h.poller.stop());
+
+    h.poller.start();
+
+    await vi.waitFor(() => expect(h.source()).toBe('merge_decision'));
+    expect(h.prDetail).not.toHaveBeenCalled();
+  });
+
+  test('reads the issue of an entered PR until it answered once', async () => {
+    const h = marked({ subscribers: 0 });
+    h.seen.unreadable = true;
+    await h.poller.settleEntries();
+    const unread = h.source();
+    h.seen.unreadable = false;
+
+    await h.poller.settleEntries();
+    await h.poller.settleEntries();
+
+    expect([unread, h.source()]).toEqual([undefined, 'merge_decision']);
+    expect(h.readIssue).toHaveBeenCalledTimes(2);
+  });
+
+  test('leaves the merged row of a marked issue to its cleanup', async () => {
+    const h = marked({ subscribers: 0 });
+    h.store.recordCleanupFailure('/ws', {
+      bead_id: 'UI-1',
+      step: 'repo_operations',
+      reason: 'deploy_failed'
+    });
+
+    await h.poller.settleEntries();
+
+    expect(h.source()).toBeUndefined();
+  });
 
   test('reads an unknown value as a decision still to be made', async () => {
     const h = marked({ metadata: { merge_decision: 'later' } });
@@ -2798,16 +2975,23 @@ describe('worker/pr-poller — the merge decision of the user (UI-yvny §3)', ()
     expect([shelved, h.queue().merge_shelved]).toEqual(['merge_decision', {}]);
   });
 
-  test('keeps the shelf of a person when the key is gone', async () => {
-    const h = marked({ metadata: {} });
+  test('keeps the shelf of a person while the key comes and goes', async () => {
+    const h = marked();
     h.store.setMergeShelved('/ws', {
       expected_revision: h.queue().revision,
       bead_id: 'UI-1',
       on: true
     });
+    await h.poller.tick();
+    const asked = h.observed()?.merge_decision;
+    delete h.seen.issue.metadata.merge_decision;
 
     await h.poller.tick();
 
+    expect([asked, h.observed()?.merge_decision]).toEqual([
+      { pending: true, reason: null },
+      { pending: false, reason: null }
+    ]);
     expect(h.queue().merge_shelved).toEqual({ 'UI-1': { at: 500 } });
   });
 
@@ -2881,13 +3065,17 @@ describe('worker/pr-poller — the merge decision of the user (UI-yvny §3)', ()
     ]);
   });
 
-  test('announces nothing for a draft', async () => {
+  test('holds a draft without announcing it', async () => {
     const h = marked({ metadata: {} });
     h.seen.pr = detailOf({ is_draft: true });
 
     await h.poller.tick();
 
-    expect(h.observed()?.pr?.is_draft).toBe(true);
+    const gate = evaluateMergeGate(h.observed(), {
+      review_receipt_state: 'current',
+      verify_receipt_state: { declaration_state: 'absent', receipt: null }
+    });
+    expect(gate.reason).toBe('pr_draft');
     expect(h.announce).not.toHaveBeenCalled();
   });
 });

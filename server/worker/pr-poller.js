@@ -357,8 +357,16 @@ export function createPrPoller(deps) {
    * @param {import('./verification-turns.js').PrReader} gh
    */
   async function settleSend(bead_id, pr, number, read_at, gh) {
+    if (deps.actionInFlight?.(bead_id)) {
+      return;
+    }
+    await sends
+      .settleLeft(bead_id, pr.url)
+      .catch((err) =>
+        log('merge outcome of an earlier PR of %s stays open: %o', bead_id, err)
+      );
     try {
-      if (deps.actionInFlight?.(bead_id) || !sends.pending(bead_id, pr.url)) {
+      if (!sends.pending(bead_id, pr.url)) {
         return;
       }
       if (pr.state === 'MERGED') {
@@ -391,15 +399,15 @@ export function createPrPoller(deps) {
    * judgment itself holds the gate.
    *
    * @param {string} bead_id
-   * @param {import('./gh.js').PrDetail} pr
+   * @param {string} pr_url
    * @param {Record<string, any>|null} issue - Null when it could not be read.
    * @param {boolean} overlay - The row comes from the external registry alone.
    * @returns {Promise<import('./merge-gate.js').MergeDecision|null>}
    */
-  async function settleMergeDecision(bead_id, pr, issue, overlay) {
+  async function settleMergeDecision(bead_id, pr_url, issue, overlay) {
     const decision = mergeDecisionOf(
       issue,
-      pr.url,
+      pr_url,
       deps.store.snapshot(workspace).merge_released?.[bead_id]
     );
     if (!decision) {
@@ -407,7 +415,7 @@ export function createPrPoller(deps) {
     }
     try {
       if (!decision.pending) {
-        await liftDecisionShelf(bead_id, pr.url);
+        await liftDecisionShelf(bead_id, pr_url);
         return decision;
       }
       // The item the driver is on stays in line; the check right before its
@@ -415,14 +423,14 @@ export function createPrPoller(deps) {
       if (!deps.mergeActive?.(bead_id)) {
         const shelved = deps.store.shelveForMergeDecision?.(workspace, {
           bead_id,
-          pr_url: pr.url,
+          pr_url,
           overlay
         });
         if (shelved?.ok) {
           deps.stopReviewSessions?.(shelved.cancelled_attempt_ids);
         }
       }
-      const wait = `${bead_id}\u0000${pr.url}`;
+      const wait = `${bead_id}\u0000${pr_url}`;
       if (
         deps.store.snapshot(workspace).merge_shelved?.[bead_id] &&
         !announced_waits.has(wait)
@@ -430,7 +438,7 @@ export function createPrPoller(deps) {
         announced_waits.add(wait);
         deps.announceMergeDecision?.({
           bead_id,
-          pr_url: pr.url,
+          pr_url,
           reason: decision.reason
         });
       }
@@ -760,9 +768,24 @@ export function createPrPoller(deps) {
       pr.state === 'OPEN' &&
       !repair?.reservation &&
       !queue.merge_shelved?.[bead_id];
+    // A root a hold took out of the queue comes back through enrollment, which
+    // needs its base (UI-yvny §2). A restart lost the one observed before, and
+    // a commit pushed during the hold never had one.
+    const returning =
+      intent?.session_pr === true &&
+      ['gating', 'paused'].includes(intent.phase) &&
+      intent.subject.pr_url === pr.url &&
+      (intent.subject.head_sha === pr.head_sha ||
+        queue.merge_returns?.[bead_id] !== undefined) &&
+      pr.state !== 'CLOSED' &&
+      !queue.merge_queue?.some((row) => row.bead_id === bead_id);
     /** @type {string|null|undefined} */
     let session_base_sha;
-    if (session_row && queue.auto_merge && (!intent || replacement)) {
+    if (
+      session_row &&
+      queue.auto_merge &&
+      (!intent || replacement || returning)
+    ) {
       const prior = deps.observations.get(workspace, bead_id);
       // A deferred verification has a target before it has a receipt.
       const verification_base =
@@ -929,7 +952,7 @@ export function createPrPoller(deps) {
     }
     const merge_decision = await settleMergeDecision(
       bead_id,
-      pr,
+      pr.url,
       issue,
       external_row !== null
     );
@@ -945,7 +968,10 @@ export function createPrPoller(deps) {
       }
     });
 
+    // Without a decision the issue is unread, and the user may decide this
+    // merge: the PR waits for the next read instead of being verified.
     if (
+      !merge_decision ||
       prHoldOf(pr, merge_decision) ||
       !repo_operations ||
       typeof deps.resolveBase !== 'function'
@@ -1294,12 +1320,13 @@ export function createPrPoller(deps) {
     };
     const merge_decision = await settleMergeDecision(
       bead_id,
-      pr,
+      pr.url,
       issue,
       external_row !== null
     );
-    // Ahead of the handoff causes: a held PR is nobody's to fix yet.
-    if (prHoldOf(pr, merge_decision)) {
+    // Ahead of the handoff causes: a held PR is nobody's to fix yet, and
+    // neither is one whose unread issue may leave its merge to the user.
+    if (!merge_decision || prHoldOf(pr, merge_decision)) {
       deps.observations.record(workspace, bead_id, {
         error: null,
         pr,
@@ -1804,6 +1831,79 @@ export function createPrPoller(deps) {
     }
   }
 
+  /**
+   * Rows whose issue already told whether the user decides the merge, by the
+   * entry into PR wait it was asked for.
+   *
+   * @type {Set<string>}
+   */
+  const asked_entries = new Set();
+
+  /**
+   * Shelve the PRs the user decides about as they enter PR wait, while nothing
+   * needs this workspace observed (UI-yvny §3). Without demand no pass runs, so
+   * the shelf, and the serial lane it frees, would wait for the next person to
+   * look. The issue and the PR the row names say enough: GitHub is not asked.
+   *
+   * An observed row was judged by the pass that observed it, and one whose
+   * merge landed belongs to its cleanup. An issue that could not be read is
+   * asked again on the next call.
+   *
+   * @returns {Promise<void>}
+   */
+  async function settleEntries() {
+    if (pollDemand() || !deps.readIssue) {
+      return;
+    }
+    const queue = deps.store.snapshot(workspace);
+    const external_rows = external?.list() ?? [];
+    const waiting = new Set([
+      ...queue.pr_wait.map((row) => row.bead_id),
+      ...external_rows.map((row) => row.bead_id)
+    ]);
+    for (const bead_id of waiting) {
+      const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
+      const external_row = row
+        ? null
+        : (external_rows.find((entry) => entry.bead_id === bead_id) ?? null);
+      const pr_url = resolvePrRef(queue, bead_id, external_row)?.url;
+      const entered = `${bead_id}\u0000${pr_url}\u0000${(row ?? external_row)?.added_at}`;
+      if (
+        !pr_url ||
+        asked_entries.has(entered) ||
+        deps.observations.get(workspace, bead_id) ||
+        row?.merge_sha ||
+        queue.cleanup_failed?.[bead_id] ||
+        queue.completion_intents?.[bead_id]?.subject.merged_sha ||
+        Object.values(queue.discard_operations || {}).some(
+          (operation) =>
+            operation.bead_id === bead_id && discardOperationActive(operation)
+        )
+      ) {
+        continue;
+      }
+      asked_entries.add(entered);
+      const issue = await deps.readIssue(bead_id).catch((err) => {
+        log('merge decision of %s unread: %o', bead_id, err);
+        return null;
+      });
+      if (
+        !(await settleMergeDecision(
+          bead_id,
+          pr_url,
+          issue,
+          external_row !== null
+        ))
+      ) {
+        asked_entries.delete(entered);
+      }
+    }
+    // Told only about a change: this fanout comes back here.
+    if (deps.store.snapshot(workspace).revision !== queue.revision) {
+      notifyChanged(workspace);
+    }
+  }
+
   const fixed_interval = typeof deps.intervalSeconds === 'number';
   /** @type {(() => void) | null} */
   let off_timing_changed = null;
@@ -1820,15 +1920,25 @@ export function createPrPoller(deps) {
     }
   });
 
+  /** Settle the entered rows without anyone waiting for it. */
+  function settleEntriesSoon() {
+    void settleEntries().catch((err) =>
+      log('pr entry decision failed: %o', err)
+    );
+  }
+
   return {
     tick,
+    settleEntries,
 
     /**
      * Arm the interval AND a queue-changed hook that observes a bead as soon as
      * it ENTERS `pr_wait` (spec §5's "pr_wait 진입 시" trigger) instead of
      * waiting up to a full interval. The hook fires a pass only when the lane
      * holds a bead with no observation yet, so ordinary queue mutations do not
-     * turn into `gh` traffic.
+     * turn into `gh` traffic. Without demand it only settles whose merge it is
+     * ({@link settleEntries}), and so does the start, for a row the last server
+     * did not get to.
      */
     start() {
       if (!fixed_interval) {
@@ -1836,6 +1946,7 @@ export function createPrPoller(deps) {
         poller.setIntervalSeconds(timingSeconds('pr_poll_interval_seconds'));
       }
       poller.start();
+      settleEntriesSoon();
       if (!fixed_interval && !off_timing_changed) {
         // A settings change re-arms the running interval at once (UI-ny0h §3.3).
         off_timing_changed = onTimingSettingsChanged((snapshot) => {
@@ -1868,6 +1979,7 @@ export function createPrPoller(deps) {
         }
         if (unobserved) {
           void tick().catch((err) => log('pr entry tick failed: %o', err));
+          settleEntriesSoon();
         }
       });
     },
