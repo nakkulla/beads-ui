@@ -26034,6 +26034,11 @@ export function createScheduler(deps) {
             label,
             tmux_session: record.tmux_session,
             tmux_window: record.tmux_window,
+            // What tells this window's own thread question from another's.
+            pane_id: record.pane_id,
+            session_id: record.session_id,
+            attempt_id:
+              record.kind === SESSION_LANE_KIND ? record.attempt_id : null,
             repo: workspace
           });
         }
@@ -26578,6 +26583,7 @@ export function createScheduler(deps) {
         stop: live.conversation.stop,
         sentence,
         session: 'already_running',
+        answer_unsettled: true,
         tmux_session: live.tmux_session,
         tmux_window: live.tmux_window,
         repo: workspace
@@ -26753,6 +26759,9 @@ export function createScheduler(deps) {
           stop: conversation.stop,
           sentence: summary,
           session: 'already_running',
+          // This notice spends the answer's one `answer_warned_at` mark, so it
+          // stands in for the five-minute one.
+          answer_unsettled: true,
           tmux_session: record.tmux_session,
           tmux_window: record.tmux_window,
           repo: workspace
@@ -27255,6 +27264,7 @@ export function createScheduler(deps) {
         stop: conversation.stop,
         sentence: line,
         session: 'already_running',
+        answer_unsettled: true,
         tmux_session: record.tmux_session ?? null,
         tmux_window: record.tmux_window ?? null,
         repo: workspace
@@ -32697,6 +32707,7 @@ export function createScheduler(deps) {
     ) {
       notifyLifecycle('attemptStarted', {
         bead_id,
+        attempt_id,
         title: input.title ?? null,
         ...(input.hygiene === true ? { hygiene: true } : {}),
         runner: runner_name,
@@ -33638,6 +33649,7 @@ export function createScheduler(deps) {
     ) {
       notifyLifecycle('attemptStarted', {
         bead_id,
+        attempt_id,
         title: input.title ?? null,
         ...(input.hygiene === true ? { hygiene: true } : {}),
         runner: runner_name,

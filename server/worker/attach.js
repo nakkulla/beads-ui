@@ -30,6 +30,7 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  isImplementationAttempt,
   latestImplementationAttempts,
   sessionGuardedAttempt
 } from '../../app/utils/active-attempts.js';
@@ -144,6 +145,7 @@ import {
   repoOpsDisplayFor,
   repoOpsVerifyReceiptState
 } from './repo-ops-display.js';
+import { windowKey } from './repo-resolution.js';
 import { interactiveTmuxSessionName } from './resolve-session.js';
 import { createRevertBuilder } from './revert-builder.js';
 import {
@@ -155,6 +157,7 @@ import { createRunner } from './runner/index.js';
 import { getWorkerRuntime } from './runtime.js';
 import { createScheduler } from './scheduler.js';
 import { createSessionInquiryRuntime } from './session-inquiry/service.js';
+import { SESSION_LANE_KIND } from './session-lane.js';
 import { createSessionMonitors } from './session-monitor.js';
 import { sharedMarked } from './shared-design.js';
 import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
@@ -164,7 +167,10 @@ import { createLandingTurns } from './verification-turns.js';
 import { runVerifyAtSha } from './verify-cmd.js';
 import { createVerifier } from './verify.js';
 import { judgeWaitReasons } from './wait-judgment.js';
-import { createWorkerDelivery } from './worker-delivery.js';
+import {
+  createThreadQuestions,
+  createWorkerDelivery
+} from './worker-delivery.js';
 import {
   onWorkspaceActivity,
   publishWorkspaceActivity
@@ -1362,7 +1368,27 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     options.notify ||
     createNotifier({
       getConfig,
-      discordOnly: () => !!noticeOwner.getCutover().continuity,
+      // An issue thread asks its own questions, so the notifier repeats none of
+      // them. A spec-authoring push can name another repository's root.
+      discordOnly: (root) =>
+        !!((root && getNoticeOwner(root)) || noticeOwner).getCutover()
+          .continuity,
+      notices: runtime.channelNotices,
+      issueOf: (bead_id) => {
+        // Merge and landing announce after the attempt left the queue for its
+        // own record file, so both places are read.
+        const attempts = runtime.queueStore
+          .readAttemptsForBead(workspace_root, bead_id)
+          .reverse();
+        return {
+          attempt_id:
+            attempts.find(isImplementationAttempt)?.attempt_id ?? null,
+          thread_url:
+            attempts.find((attempt) => attempt.discord_delivery?.url)
+              ?.discord_delivery?.url ?? null
+        };
+      },
+      windowAsked: (record) => threadQuestions.window(record),
       // The snapshot title cache doubles as the push's title source (UI-vb0t
       // §3.3): a notification naming only a bead id is one the notification
       // centre cannot place, and the cache already knows how to read — and not
@@ -1383,8 +1409,48 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             })
         }).listByMetadataField(key, value)
     });
+  /** @param {string} tmux_window */
+  const openConversation = (tmux_window) =>
+    Object.values(
+      runtime.queueStore.snapshot(workspace_root).interactive_sessions
+    ).find(
+      (row) => row.settled_at === null && row.tmux_window === tmux_window
+    ) ?? null;
+  const threadQuestions = createThreadQuestions({
+    root_dir: workspace_root,
+    windowSubject: (tmux_window) => {
+      const record = openConversation(tmux_window);
+      return record ? windowKey(record) : null;
+    },
+    windowRecord: (tmux_window) => {
+      const record = openConversation(tmux_window);
+      return record
+        ? {
+            ...record,
+            attempt_id:
+              record.kind === SESSION_LANE_KIND ? record.attempt_id : null
+          }
+        : null;
+    }
+  });
   const noticeOwner = createNoticeOwner({
     workspace_root,
+    questions: threadQuestions,
+    progress: (bead_id) => {
+      const queue = runtime.queueStore.snapshot(workspace_root);
+      return {
+        attempt_id:
+          latestImplementationAttempts(queue.attempts).get(bead_id)
+            ?.attempt_id ?? null,
+        running: Object.values(queue.attempts)
+          .filter(
+            (attempt) =>
+              attempt.bead_id === bead_id && attempt.status === 'running'
+          )
+          .map((attempt) => attempt.attempt_id),
+        done: queue.done.some((entry) => entry.bead_id === bead_id)
+      };
+    },
     attempt: (id) =>
       latestImplementationAttempts(
         runtime.queueStore.snapshot(workspace_root).attempts

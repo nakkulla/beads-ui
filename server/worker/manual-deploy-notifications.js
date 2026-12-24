@@ -130,6 +130,7 @@ export function createManualDeployNotifications(deps) {
                 // Preserve the failure conversation and the existing notice owner.
                 await deps.notify?.needsHuman({
                   bead_id: 'manual',
+                  incident: id,
                   failure_class: '수동 배포 실패',
                   repo,
                   title: failure_title,

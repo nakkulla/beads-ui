@@ -7,6 +7,19 @@ const run = promisify(execFile);
 export function discordId(value) {
   return typeof value === 'string' && /^[1-9]\d{16,19}$/.test(value);
 }
+/**
+ * Keep a mention written inside a post from ringing anyone. A title or a cause
+ * can carry `@everyone` or `<@id>`, and the `discord` command without a mention
+ * of its own lets Discord parse them, so the text itself is defused.
+ *
+ * @param {string} text
+ */
+export function muteMentions(text) {
+  return text
+    .replace(/@(?=everyone|here)/gi, '@\u200b')
+    .replace(/<(?=@)/g, '<\u200b');
+}
+
 const LIMITS = {
   timeout: 3000,
   maxBuffer: 4096,
@@ -44,10 +57,13 @@ export function createDiscordProgress({
    * @param {string} text
    * @param {MessageRef|null} edit
    * @param {()=>boolean} enabled
+   * @param {boolean} [mention] - Whether a new post rings the configured user.
+   * An edit never does.
    * @returns {Promise<MessageRef|null>}
    */
-  return async function deliver(text, edit, enabled) {
+  return async function deliver(text, edit, enabled, mention = true) {
     try {
+      const content = muteMentions(text);
       const { channel, user } = await config();
       if (
         !discordId(channel) ||
@@ -72,10 +88,10 @@ export function createDiscordProgress({
           'User-Agent': 'DiscordBot (https://github.com/nakkulla/beads-ui, 1.0)'
         },
         body: JSON.stringify(
-          edit
-            ? { content: text, allowed_mentions: { parse: [] } }
+          edit || !mention
+            ? { content, allowed_mentions: { parse: [] } }
             : {
-                content: text + '\n<@' + user + '>',
+                content: content + '\n<@' + user + '>',
                 allowed_mentions: { users: [user] }
               }
         )

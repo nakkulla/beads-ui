@@ -1,0 +1,265 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { createChannelNotices, noticeName } from './channel-notices.js';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MESSAGE = { channel: '111111111111111111', id: '333333333333333333' };
+
+/** @type {string} */
+let file;
+
+beforeEach(() => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'channel-notices-'));
+  file = path.join(root, 'bdui', 'channel-notices.json');
+  vi.useFakeTimers({ now: Date.parse('2026-12-24T12:00:00Z') });
+  return () => {
+    vi.useRealTimers();
+    removeTempDir(root);
+  };
+});
+
+/** @param {Partial<Parameters<typeof createChannelNotices>[0]>} [options] */
+function open(options = {}) {
+  return createChannelNotices({
+    filePath: () => file,
+    log: () => {},
+    ...options
+  });
+}
+
+describe('channel notices sending', () => {
+  test('sends one name once across a restart', async () => {
+    const deliver = vi.fn(async () => MESSAGE);
+
+    const first = await open().once('pr', deliver);
+    const second = await open().once('pr', deliver);
+
+    expect([first, second]).toEqual([true, false]);
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  test('sends one name once when two callers race', async () => {
+    const notices = open();
+    const deliver = vi.fn(async () => MESSAGE);
+
+    await Promise.all([
+      notices.once('pr', deliver),
+      notices.once('pr', deliver)
+    ]);
+
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  test('records the name privately before the post leaves', async () => {
+    /** @type {string[]} */
+    const during = [];
+
+    await open().once('pr', async () => {
+      during.push(JSON.parse(fs.readFileSync(file, 'utf8')).notices.pr.state);
+      return MESSAGE;
+    });
+
+    expect(during).toEqual(['sending']);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  test.each([
+    ['a lost answer', async () => null],
+    [
+      'a rejected transport',
+      async () => {
+        throw new Error('socket closed');
+      }
+    ]
+  ])('never resends after %s', async (_name, lose) => {
+    const deliver = vi.fn(lose);
+
+    await open().once('pr', deliver);
+    await open().once('pr', deliver);
+
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(open().get('pr')).toMatchObject({ state: 'unknown' });
+  });
+
+  test('sends nothing when the name cannot be saved', async () => {
+    const deliver = vi.fn(async () => MESSAGE);
+    const renameSync = vi.fn(() => {
+      throw new Error('disk full');
+    });
+
+    const sent = await open({ fs: { ...fs, renameSync } }).once('pr', deliver);
+
+    expect(sent).toBe(false);
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  test('sends nothing for a name only recorded as seen', async () => {
+    const deliver = vi.fn(async () => MESSAGE);
+    open().see('pr');
+
+    await open().once('pr', deliver);
+
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  test('sets a damaged file aside and keeps sending', async () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{"version":1,"notices":');
+
+    const sent = await open().once('pr', async () => MESSAGE);
+
+    expect(sent).toBe(true);
+    expect(
+      fs
+        .readdirSync(path.dirname(file))
+        .some((name) => name.startsWith('channel-notices.json.corrupt-'))
+    ).toBe(true);
+  });
+});
+
+describe('channel notices editing', () => {
+  test('rewrites the saved message after a restart', async () => {
+    await open().once('group', async () => MESSAGE);
+    const edit = vi.fn(async () => MESSAGE);
+
+    const edited = await open().revise('group', '두 건', edit);
+
+    expect(edited).toBe(true);
+    expect(edit).toHaveBeenCalledExactlyOnceWith('두 건', MESSAGE);
+  });
+
+  test('retries a failed edit twice, one minute apart', async () => {
+    const notices = open();
+    await notices.once('group', async () => MESSAGE);
+    const edit = vi.fn(async () => null);
+
+    const edited = notices.revise('group', '두 건', edit);
+    await vi.advanceTimersByTimeAsync(59_999);
+    const before_minute = edit.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+    expect(before_minute).toBe(1);
+    expect(edit).toHaveBeenCalledTimes(3);
+    expect(await edited).toBe(false);
+  });
+
+  test('drops the retry of an edit that a newer one replaced', async () => {
+    const notices = open();
+    await notices.once('group', async () => MESSAGE);
+    /** @type {string[]} */
+    const written = [];
+    let online = false;
+    const edit = async (/** @type {string} */ content) => {
+      if (!online) {
+        return null;
+      }
+      written.push(content);
+      return MESSAGE;
+    };
+
+    void notices.revise('group', '두 건', edit);
+    await vi.advanceTimersByTimeAsync(1000);
+    online = true;
+    await notices.revise('group', '세 건', edit);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+    expect(written).toEqual(['세 건']);
+  });
+
+  test('edits only after the first post has its message number', async () => {
+    const notices = open();
+    /** @type {(value: typeof MESSAGE) => void} */
+    let answer = () => {};
+    const sending = notices.once(
+      'group',
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        })
+    );
+    const edit = vi.fn(async () => MESSAGE);
+
+    const edited = notices.revise('group', '두 건', edit);
+    await vi.advanceTimersByTimeAsync(0);
+    const early = edit.mock.calls.length;
+    answer(MESSAGE);
+    await sending;
+
+    expect(early).toBe(0);
+    expect(await edited).toBe(true);
+  });
+
+  test('refuses an edit when the first post has no message number', async () => {
+    const notices = open();
+    await notices.once('group', async () => null);
+    const edit = vi.fn(async () => MESSAGE);
+
+    const edited = await notices.revise('group', '두 건', edit);
+
+    expect(edited).toBe(false);
+    expect(edit).not.toHaveBeenCalled();
+  });
+});
+
+describe('channel notices retention', () => {
+  test('keeps a listed name past thirty days and across a restart', async () => {
+    const deliver = vi.fn(async () => MESSAGE);
+    const notices = open();
+    await notices.once('pr', deliver);
+    notices.retain('/repo', ['pr']);
+
+    vi.advanceTimersByTime(31 * DAY_MS);
+    const restarted = open();
+    await restarted.once('other', deliver);
+    await restarted.once('pr', deliver);
+
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(restarted.get('pr')).toMatchObject({ used_by: '/repo' });
+  });
+
+  test('forgets a name thirty days after it left its list', async () => {
+    const notices = open();
+    notices.see('pr');
+    notices.retain('/repo', ['pr']);
+    vi.advanceTimersByTime(31 * DAY_MS);
+    notices.retain('/repo', []);
+
+    vi.advanceTimersByTime(29 * DAY_MS);
+    notices.see('first');
+    const kept = notices.get('pr');
+    vi.advanceTimersByTime(2 * DAY_MS);
+    notices.see('second');
+
+    expect(kept).not.toBeNull();
+    expect(notices.get('pr')).toBeNull();
+  });
+
+  test('leaves the names of another list alone', () => {
+    const notices = open();
+    notices.see('pr');
+    notices.retain('/repo', ['pr']);
+
+    notices.retain('/other', []);
+
+    expect(notices.get('pr')).toMatchObject({ used_by: '/repo' });
+  });
+});
+
+describe('channel notice names', () => {
+  test('gives one PR one name however its address is written', () => {
+    expect(noticeName.prSubmitted('https://github.com/O/r/pull/7/')).toBe(
+      noticeName.prSubmitted('https://github.com/o/R/pull/7')
+    );
+  });
+
+  test('separates a PR that newly waits for a merge decision', () => {
+    const url = 'https://github.com/o/r/pull/7';
+
+    expect(noticeName.prSubmitted(url, true)).not.toBe(
+      noticeName.prSubmitted(url)
+    );
+  });
+});

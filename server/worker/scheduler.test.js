@@ -43723,6 +43723,7 @@ describe('scheduler attempt-lifecycle notifications (UI-2yoq)', () => {
     expect(notify.attemptStarted).toHaveBeenCalledTimes(1);
     expect(notify.attemptStarted.mock.calls[0][0]).toEqual({
       bead_id: 'S1',
+      attempt_id: Object.keys(env.store.snapshot(WS).attempts)[0],
       title: '워커 알림',
       runner: 'claude',
       model: 'opus',
@@ -69419,6 +69420,9 @@ console.log(JSON.stringify(record));
             label: '훅 확인',
             tmux_session: 's',
             tmux_window: 'C1',
+            pane_id: '%8',
+            session_id: null,
+            attempt_id: 'cx',
             repo: WS
           }
         ]
@@ -72567,6 +72571,9 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
           label: '로그인',
           tmux_session: 's',
           tmux_window: 'W1',
+          pane_id: env.record().pane_id,
+          session_id: env.record().session_id,
+          attempt_id: null,
           repo: WS
         }
       ]

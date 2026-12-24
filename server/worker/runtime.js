@@ -23,6 +23,7 @@ import { createExecPresetStore } from '../exec-preset-store.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
 import { createActivityStore } from './activity-store.js';
 import { createBdMetadata } from './bd-metadata.js';
+import { createChannelNotices } from './channel-notices.js';
 import { createDelegationStore } from './delegation-store.js';
 import { recordDeployment } from './deployment-history.js';
 import { createDirectionInquiry } from './direction-inquiry.js';
@@ -37,6 +38,7 @@ import {
 import { createGh } from './gh.js';
 import { createHumanWaitStore } from './human-wait-store.js';
 import { createLockManager } from './locks.js';
+import { usesThreads } from './notice-owner.js';
 import { createNotifier } from './notify.js';
 import { createPrObservationStore } from './pr-observations.js';
 import { createProviderHoldStore } from './provider-holds.js';
@@ -65,6 +67,8 @@ import { createUsageStore } from './usage-store.js';
  * @property {ReturnType<typeof createProviderHoldStore>} providerHolds - The
  * server-global provider holds (UI-3v1h §5.1), the same instance the queue
  * store projects from.
+ * @property {import('./channel-notices.js').ChannelNotices} channelNotices -
+ * The server-global record of channel notices already sent (UI-r7q6).
  * @property {ReturnType<typeof createExecPresetCoordinator>} execPresetCoordinator
  * @property {ReturnType<typeof createLockManager>} locks
  * @property {ReturnType<typeof createGh>} gh
@@ -168,6 +172,10 @@ export function createWorkerRuntime() {
   // workspace's queue snapshot projects its effective hold from it, so it is
   // handed to the one queue store rather than built per workspace.
   const providerHolds = createProviderHoldStore();
+  // The ONE record of the Discord channel notices already sent (UI-r7q6).
+  // Every workspace's notifier shares it: a second instance over the same file
+  // would overwrite what the first just recorded.
+  const channelNotices = createChannelNotices();
   const humanWaitStore = createHumanWaitStore();
   const queueStore = createQueueStore({
     recordDeployment,
@@ -289,7 +297,7 @@ export function createWorkerRuntime() {
         return result.ok === true ? result.data : null;
       }
     },
-    notifier: createNotifier({ getConfig })
+    notifier: createNotifier({ getConfig, discordOnly: usesThreads })
   });
   // Process-wide `[세션에서 해결]` launcher (UI-jw27 §4). Process-wide for the
   // same reason as the trigger above — its duplicate guard is a tmux pane
@@ -412,6 +420,7 @@ export function createWorkerRuntime() {
     queueStore,
     humanWaitStore,
     providerHolds,
+    channelNotices,
     execPresetCoordinator,
     locks,
     gh,

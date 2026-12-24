@@ -280,6 +280,17 @@ export function providerHoldsFilePath() {
 }
 
 /**
+ * Absolute path to the SERVER-GLOBAL channel-notice record (UI-r7q6): the names
+ * of every Discord channel post already sent or seen, shared by all workspaces
+ * so one PR or commit is announced once.
+ *
+ * @returns {string} `$XDG_STATE_HOME/bdui/channel-notices.json`.
+ */
+export function channelNoticesFilePath() {
+  return path.join(stateRootDir(), 'channel-notices.json');
+}
+
+/**
  * Absolute account-isolated Codex HOME for one durable account key.
  *
  * @param {string} key

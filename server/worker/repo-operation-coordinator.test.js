@@ -6437,6 +6437,42 @@ describe('manual deploy run', () => {
     );
   });
 
+  test('posts and edits manual progress in a repository with issue threads', async () => {
+    let time = 1000;
+    const message = { channel: '111111111111111111', id: '222222222222222222' };
+    /** @type {Array<{ text: string, edit: any }>} */
+    const posts = [];
+    const { coordinator, starts } = manualQueue({
+      notify: createNotifier({
+        getConfig: () => ({
+          worker_notify: {
+            enabled: true,
+            cmd: ['discord', '--channel', 'worker']
+          }
+        }),
+        discordOnly: () => true,
+        discordProgress: async (text, edit) => {
+          posts.push({ text, edit });
+          return message;
+        }
+      }),
+      now: () => time,
+      storeNow: () => time
+    });
+
+    await coordinator.requestManualDeploy();
+    await coordinator.reconcile(root);
+    time += 31000;
+    await coordinator.reconcile(root);
+
+    expect(starts).toHaveLength(1);
+    expect(posts).toEqual([
+      { text: expect.stringContaining('접수'), edit: null },
+      { text: expect.stringContaining('시작'), edit: null },
+      { text: expect.stringContaining('경과 31초'), edit: message }
+    ]);
+  });
+
   test('announces each five-minute delay once across restored queues even without step data', async () => {
     let time = 1000;
     const manualDeploy = vi.fn(

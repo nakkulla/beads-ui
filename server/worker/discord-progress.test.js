@@ -48,3 +48,41 @@ test('pins silent edits to the channel and message returned by the start push', 
     ]
   ]);
 });
+
+test('sends a quiet post that rings nobody and edits it by its number', async () => {
+  const channel = '111111111111111111';
+  const message = { channel, id: '333333333333333333' };
+  const request = vi.fn(
+    /** @type {(url:string,options:RequestInit)=>Promise<Response>} */ (
+      async () => Response.json({ channel_id: channel, id: message.id })
+    )
+  );
+  const deliver = createDiscordProgress({
+    config: async () => ({ channel, user: '222222222222222222' }),
+    lookup: async () => 'fake-token',
+    request
+  });
+
+  const target = await deliver('공급자 대기', null, () => true, false);
+  await deliver('공급자 대기 · 두 건', target, () => true, false);
+
+  expect(target).toEqual(message);
+  expect(
+    request.mock.calls.map(([url, options]) => [
+      options.method,
+      url.endsWith('/' + message.id),
+      JSON.parse(String(options.body))
+    ])
+  ).toEqual([
+    [
+      'POST',
+      false,
+      { content: '공급자 대기', allowed_mentions: { parse: [] } }
+    ],
+    [
+      'PATCH',
+      true,
+      { content: '공급자 대기 · 두 건', allowed_mentions: { parse: [] } }
+    ]
+  ]);
+});

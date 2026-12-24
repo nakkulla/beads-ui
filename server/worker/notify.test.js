@@ -2,9 +2,11 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createBeadTimeline } from './bead-timeline.js';
+import { createChannelNotices } from './channel-notices.js';
+import { createDiscordProgress } from './discord-progress.js';
 import { createHumanWaitStore } from './human-wait-store.js';
 import { createHumanWaitService, parseHumanWait } from './human-wait.js';
 import { createLockManager } from './locks.js';
@@ -16,6 +18,7 @@ import {
 } from './notify.js';
 import { createQueueStore } from './queue-store.js';
 import { judgeWaitReasons } from './wait-judgment.js';
+import { createThreadQuestions } from './worker-delivery.js';
 
 test('routes only the exact Worker command to the bot and never replays an uncertain push', async () => {
   const section = { enabled: true, cmd: ['discord', '--channel', 'worker'] };
@@ -1822,7 +1825,7 @@ describe('worker/notify needs_human transition', () => {
       [
         '🤖 ⏸️ 머지 보류 — UI-1 검증 보류',
         '클래스: 머지 전 검증 실패',
-        '사유: script_failed — build failed',
+        '사유: 스크립트가 0이 아닌 코드로 끝났습니다. (script_failed) — build failed',
         '다음: 수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
         'https://github.com/o/r/pull/7',
         '리포: beads-ui'
@@ -1848,7 +1851,7 @@ describe('worker/notify needs_human transition', () => {
       [
         '🤖 🙋 확인 필요 · 배포 실패 — UI-1 워커 알림',
         '클래스: 배포 실패',
-        '사유: cleanup_failed:script_failed — deploy exited 2',
+        '사유: 스크립트가 0이 아닌 코드로 끝났습니다. (cleanup_failed:script_failed) — deploy exited 2',
         '다음: [세션에서 이어가기] 또는 [정리 재시도]',
         '대화를 열지 못함 — [세션에서 이어가기]',
         'https://github.com/o/r/pull/7',
@@ -1967,7 +1970,7 @@ describe('worker/notify needs_human transition', () => {
     });
 
     expect(messageOf(spawn.last())).toBe(
-      '🤖 ⏸️ 머지 보류 — UI-9\n클래스: 머지 전 검증 실패\n사유: script_failed'
+      '🤖 ⏸️ 머지 보류 — UI-9\n클래스: 머지 전 검증 실패\n사유: 스크립트가 0이 아닌 코드로 끝났습니다. (script_failed)'
     );
   });
 
@@ -1983,7 +1986,7 @@ describe('worker/notify needs_human transition', () => {
     });
 
     expect(messageOf(spawn.last())).toContain(
-      '사유: verify_cmd_failed — FAIL server/x.test.js'
+      '(verify_cmd_failed) — FAIL server/x.test.js'
     );
     expect(messageOf(spawn.last())).not.toContain('received 2');
   });
@@ -2038,7 +2041,7 @@ describe('worker/notify provider transitions', () => {
       detail: 'usage_limit',
       summary: 'session limit reached',
       account: 'held@example.com',
-      resets_at: Date.parse('2026-09-03T09:00:00Z'),
+      resets_at: new Date(2026, 8, 3, 18, 0).getTime(),
       repo: '/r/proj'
     });
 
@@ -2046,7 +2049,7 @@ describe('worker/notify provider transitions', () => {
       '공급자: claude / usage_limit / usage_limit'
     );
     expect(messageOf(spawn.last())).toContain('계정: held@example.com');
-    expect(messageOf(spawn.last())).toContain('리셋: 2026-09-03T09:00:00.000Z');
+    expect(messageOf(spawn.last())).toContain('리셋: 9월 3일 18:00');
   });
 
   // RED 20 (spec §5)
@@ -2272,8 +2275,9 @@ describe('worker/notify deploy condition wait (dotfiles-rnyd9)', () => {
 
     expect(messageOf(spawn.last()).split('\n')).toEqual([
       '🤖 ⏳ 배포 조건 대기 — UI-1',
-      '사유: live checkout has uncommitted edits',
-      '다음: 다음 자동 재확인 12:20 · 기한 09/16 11:50 — 지금 다시 돌리려면 [정리 재시도]',
+      '무슨 일 · 배포 스크립트가 외부 조건이 맞지 않아 배포를 멈췄습니다. live checkout has uncommitted edits',
+      '영향 · 이 이슈의 배포가 조건이 맞을 때까지 미뤄집니다.',
+      '할 일 · 없음 — 다음 자동 재확인 12:20 · 기한 09/16 11:50 — 지금 다시 돌리려면 [정리 재시도]',
       '리포: proj'
     ]);
   });
@@ -2318,7 +2322,7 @@ describe('worker/notify GitHub hold (UI-aui8 §3.6, §3.8)', () => {
     await notifier.githubHold({
       bead_id: 'UI-1',
       reason: 'github_unreachable',
-      since: Date.parse('2026-11-25T09:00:00Z'),
+      since: new Date(2026, 10, 25, 18, 5).getTime(),
       wait_point: 'verify_recheck',
       failure_class: 'rate_limit',
       pr_url: 'https://github.com/o/r/pull/7',
@@ -2327,8 +2331,11 @@ describe('worker/notify GitHub hold (UI-aui8 §3.6, §3.8)', () => {
 
     expect(messageOf(spawn.last()).split('\n')).toEqual([
       '🤖 ⏳ GitHub 연결 대기 — UI-1',
+      '무슨 일 · GitHub에 연결하지 못했습니다.',
+      '영향 · 이 PR의 병합이 연결이 돌아올 때까지 미뤄집니다.',
+      '할 일 · 없음 — 연결되면 자동으로 이어집니다',
       'https://github.com/o/r/pull/7',
-      '대기 시작: 2026-11-25T09:00:00.000Z',
+      '대기 시작: 11월 25일 18:05',
       '마지막 실패 지점: 머지 직전 재확인',
       '분류: 호출 한도 (rate_limit)',
       '리포: proj'
@@ -2342,7 +2349,7 @@ describe('worker/notify GitHub hold (UI-aui8 §3.6, §3.8)', () => {
     await notifier.githubHold({
       bead_id: 'UI-1',
       reason: 'github_head_unreadable',
-      since: Date.parse('2026-11-25T09:00:00Z'),
+      since: new Date(2026, 10, 25, 9, 0).getTime(),
       wait_point: 'gate_read',
       failure_class: 'auth'
     });
@@ -2350,7 +2357,7 @@ describe('worker/notify GitHub hold (UI-aui8 §3.6, §3.8)', () => {
     expect(messageOf(spawn.last()).split('\n')).toEqual([
       '🤖 ⏸️ GitHub 확인 실패 보류 — UI-1',
       '사유: GitHub 인증 실패',
-      '보류 시작: 2026-11-25T09:00:00.000Z',
+      '보류 시작: 11월 25일 09:00',
       '마지막 실패 지점: 게이트 읽기',
       '분류: 인증 (auth)'
     ]);
@@ -2582,5 +2589,625 @@ describe('worker/notify follow-up line bound (UI-kd1x)', () => {
     const lines = followupLines(rows, 'UI-1');
 
     expect(lines[1]).toBe(`UI-f1 — ${'가'.repeat(60)}…`);
+  });
+});
+
+const WORKER_BOT = { enabled: true, cmd: ['discord', '--channel', 'worker'] };
+const BOT_MESSAGE = {
+  channel: '111111111111111111',
+  id: '333333333333333333'
+};
+
+/**
+ * A notifier of a repository whose questions go to issue threads, with every
+ * post read back as the channel it reached and whether it rings.
+ *
+ * @param {Partial<Parameters<typeof createNotifier>[0]>} [deps]
+ */
+function threadedNotifier(deps = {}) {
+  /** @type {Array<{ to: string, mention: boolean, text: string }>} */
+  const posts = [];
+  const notifier = createNotifier({
+    getConfig: () => ({ worker_notify: WORKER_BOT }),
+    discordOnly: () => true,
+    discordProgress: async (text, _edit, _enabled, mention = true) => {
+      posts.push({ to: 'worker', mention, text });
+      return BOT_MESSAGE;
+    },
+    spawnImpl: (_command, args) => {
+      const flags = args.slice(0, -1);
+      const to = String(flags[flags.lastIndexOf('--channel') + 1]);
+      posts.push({
+        to,
+        mention: to === 'worker' && !flags.includes('-q'),
+        text: String(args.at(-1))
+      });
+      return { on() {}, unref() {} };
+    },
+    log: () => {},
+    ...deps
+  });
+  return { notifier, posts };
+}
+
+describe('worker/notify channel routes with issue threads (UI-r7q6)', () => {
+  const RINGS = { to: 'worker', mention: true };
+  const QUIET = { to: 'worker', mention: false };
+  const OPS = { to: 'ops', mention: false };
+  const LOG = { to: 'log', mention: false };
+  const HOLD = { bead_id: 'UI-1', since: 1, repo: '/r/proj' };
+
+  /** @type {Array<[string, (notifier: any) => Promise<unknown>, { to: string, mention: boolean }]>} */
+  const ROUTED = [
+    ['a start', (n) => n.attemptStarted({ bead_id: 'UI-1' }), RINGS],
+    [
+      'a resume',
+      (n) => n.attemptStarted({ bead_id: 'UI-1', kind: 'resume' }),
+      RINGS
+    ],
+    [
+      'a conflict start',
+      (n) => n.attemptStarted({ bead_id: 'UI-1', kind: 'conflict' }),
+      RINGS
+    ],
+    ['a submitted PR', (n) => n.prWaitEntered({ bead_id: 'UI-1' }), RINGS],
+    ['a merge', (n) => n.mergeCompleted({ bead_id: 'UI-1' }), RINGS],
+    [
+      'a landing',
+      (n) => n.quickfixLanded({ bead_id: 'UI-1', head_sha: 'abc' }),
+      RINGS
+    ],
+    [
+      'a failed attempt',
+      (n) => n.attemptFailed({ bead_id: 'UI-1', cause: 'x' }),
+      RINGS
+    ],
+    [
+      'a failure the thread does not ask about',
+      (n) => n.needsHuman({ bead_id: 'UI-1', failure_class: '배포 실패' }),
+      RINGS
+    ],
+    [
+      'a failure the thread asks about',
+      (n) =>
+        n.needsHuman(
+          { bead_id: 'UI-1', failure_class: '배포 실패' },
+          { mention: false }
+        ),
+      QUIET
+    ],
+    [
+      'an unconfirmed result',
+      (n) => n.resultUnconfirmed({ bead_id: 'UI-1' }),
+      RINGS
+    ],
+    [
+      'a held startup screen',
+      (n) => n.startupWait({ bead_id: 'UI-1', label: '폴더 신뢰' }),
+      RINGS
+    ],
+    [
+      'a window still being cleared',
+      (n) =>
+        n.priorWindowDelay({ bead_id: 'UI-1', window: { cause: 'closing' } }),
+      RINGS
+    ],
+    [
+      'a base-sync question',
+      (n) =>
+        n.sessionInquiryCreated({ repo: '/r/p', ref_tail: 'a', summary: 'b' }),
+      RINGS
+    ],
+    [
+      'a conversation that did not open',
+      (n) =>
+        n.conversationConfirm({ bead_id: 'UI-1', session: 'not_launched' }),
+      RINGS
+    ],
+    [
+      'a spec session that did not open',
+      (n) =>
+        n.conversationConfirm({
+          bead_id: 'UI-1',
+          session: 'not_launched',
+          followup_spec_authoring: { source_id: 'UI-0' }
+        }),
+      RINGS
+    ],
+    [
+      'a final answer nothing processed',
+      (n) =>
+        n.conversationConfirm({
+          bead_id: 'UI-1',
+          session: 'already_running',
+          answer_unsettled: true
+        }),
+      RINGS
+    ],
+    [
+      'an unreadable PR',
+      (n) => n.githubHold({ ...HOLD, reason: 'github_head_unreadable' }),
+      RINGS
+    ],
+    [
+      'a GitHub connection wait',
+      (n) => n.githubHold({ ...HOLD, reason: 'github_unreachable' }),
+      OPS
+    ],
+    [
+      'a deploy condition wait',
+      (n) => n.conditionWaitEntered({ bead_id: 'UI-1', release: '곧' }),
+      OPS
+    ],
+    [
+      'a refused login a person must fix',
+      (n) =>
+        n.accountRefused({
+          bead_id: 'UI-1',
+          attempt_id: 'a',
+          outcome: 'claude_account_unavailable'
+        }),
+      RINGS
+    ],
+    ...['hub_window_closing', 'worktree_still_owned', 'provider_gate'].map(
+      (outcome) =>
+        /** @type {[string, (notifier: any) => Promise<unknown>, any]} */ ([
+          `a refused login waiting on ${outcome}`,
+          (n) =>
+            n.accountRefused({ bead_id: 'UI-1', attempt_id: 'a', outcome }),
+          OPS
+        ])
+    ),
+    [
+      'a finished external job of the Worker',
+      (n) => n.externalWaitCompleted({ bead_id: 'UI-1', headline: 'ok' }),
+      LOG
+    ],
+    [
+      'a finished external job of a session',
+      (n) =>
+        n.externalWaitCompleted({
+          bead_id: 'UI-1',
+          headline: 'ok',
+          session: { label: 'claude 1', resume_command: 'claude --resume 1' }
+        }),
+      RINGS
+    ],
+    [
+      'an answered startup screen',
+      (n) =>
+        n.startupAutoAdvance({ bead_id: 'UI-1', heading: '', choice: '1' }),
+      LOG
+    ],
+    [
+      'a handed-back conversation',
+      (n) => n.conversationResumed({ bead_id: 'UI-1' }),
+      LOG
+    ],
+    ['a takeover', (n) => n.conversationTakeover({ bead_id: 'UI-1' }), LOG],
+    [
+      'a disarmed auto resume',
+      (n) =>
+        n.providerAutoResumeDisarmed({
+          bead_id: 'UI-1',
+          runner: 'claude',
+          reason: 'auto_resume_cap'
+        }),
+      RINGS
+    ],
+    [
+      'a provider hold',
+      (n) => n.providerHoldEntered({ bead_id: 'UI-1', runner: 'claude' }),
+      QUIET
+    ],
+    [
+      'a provider recovery',
+      (n) => n.providerRecovered({ bead_id: 'UI-1', duration_ms: 1 }),
+      QUIET
+    ],
+    [
+      'an account switch',
+      (n) => n.providerLivePreempt({ bead_id: 'UI-1' }),
+      QUIET
+    ]
+  ];
+
+  test.each(ROUTED)('sends %s to its channel', async (_name, push, route) => {
+    const { notifier, posts } = threadedNotifier();
+
+    await push(notifier);
+
+    expect(posts.map(({ to, mention }) => ({ to, mention }))).toEqual([route]);
+  });
+
+  /** @type {Array<[string, (notifier: any) => Promise<unknown>]>} */
+  const THREAD_ONLY = [
+    [
+      'an opened conversation',
+      (n) => n.conversationConfirm({ bead_id: 'UI-1', session: 'launched' })
+    ],
+    [
+      'a conversation already open',
+      (n) =>
+        n.conversationConfirm({ bead_id: 'UI-1', session: 'already_running' })
+    ],
+    [
+      'an opened spec session',
+      (n) =>
+        n.conversationConfirm({
+          bead_id: 'UI-1',
+          session: 'launched',
+          spec_authoring: { originals: ['UI-0'] }
+        })
+    ],
+    [
+      'a leaf limit question',
+      (n) => n.leafLimitQuestion({ bead_id: 'UI-1', text: '계정?' })
+    ]
+  ];
+
+  test.each(THREAD_ONLY)('leaves %s to the thread', async (_name, push) => {
+    const { notifier, posts } = threadedNotifier();
+
+    await push(notifier);
+
+    expect(posts).toEqual([]);
+  });
+
+  test.each(THREAD_ONLY)(
+    'still rings for %s without issue threads',
+    async (_name, push) => {
+      const { notifier, posts } = threadedNotifier({
+        discordOnly: () => false
+      });
+
+      await push(notifier);
+
+      expect(posts.map(({ to, mention }) => ({ to, mention }))).toEqual([
+        RINGS
+      ]);
+    }
+  );
+
+  test('passes the quiet flag to a command that is not the bot channel', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.needsHuman(
+      { bead_id: 'UI-1', failure_class: '배포 실패' },
+      { mention: false }
+    );
+
+    expect(spawn.last().args[0]).toBe('-q');
+  });
+
+  test('posts and edits manual deploy progress', async () => {
+    const discordProgress = vi.fn(async () => BOT_MESSAGE);
+    const { notifier } = threadedNotifier({ discordProgress });
+
+    const enabled = notifier.enabled();
+    const target = await notifier.manualDeploy('시작');
+    await notifier.manualDeploy('2/4', target);
+
+    expect(enabled).toBe(true);
+    expect(
+      discordProgress.mock.calls.map((/** @type {any[]} */ [text, edit]) => [
+        text,
+        edit
+      ])
+    ).toEqual([
+      ['시작', null],
+      ['2/4', BOT_MESSAGE]
+    ]);
+  });
+});
+
+describe('worker/notify post form (UI-r7q6)', () => {
+  test('ends with the saved thread of the issue', async () => {
+    const { notifier, posts } = threadedNotifier({
+      issueOf: () => ({
+        attempt_id: 'UI-1-1',
+        thread_url: 'https://discord.com/channels/1/2'
+      })
+    });
+
+    await notifier.mergeCompleted({ bead_id: 'UI-1', repo: '/r/proj' });
+
+    expect(posts[0].text.split('\n').slice(-2)).toEqual([
+      '리포: proj',
+      '스레드: https://discord.com/channels/1/2'
+    ]);
+  });
+
+  test('drops the thread line without a saved thread', async () => {
+    const { notifier, posts } = threadedNotifier({
+      issueOf: () => ({ attempt_id: 'UI-1-1', thread_url: null })
+    });
+
+    await notifier.mergeCompleted({ bead_id: 'UI-1', repo: '/r/proj' });
+
+    expect(posts[0].text).not.toContain('스레드');
+  });
+
+  test('says a failure the way its card does and keeps the code', async () => {
+    const { notifier, posts } = threadedNotifier();
+
+    await notifier.attemptFailed({
+      bead_id: 'UI-1',
+      cause: 'verify_failed:gh_observation_failed'
+    });
+
+    expect(posts[0].text).toContain(
+      '사유: GitHub에서 PR 상태를 읽지 못했습니다. (verify_failed:gh_observation_failed)'
+    );
+  });
+
+  test.each([
+    '/Users/me/GitHub/dotfiles',
+    '/Users/me/Library/Mobile Documents/iCloud~md/Documents/dotfiles'
+  ])('cuts the local path %s out of a failure', async (local_path) => {
+    const { notifier, posts } = threadedNotifier();
+
+    await notifier.needsHuman({
+      bead_id: 'UI-1',
+      failure_class: '외부 저장소',
+      reason: 'foreign_handoff:base_moved',
+      reason_detail: `대상 저장소: ${local_path}`
+    });
+
+    expect(posts[0].text).toMatch(/— 대상 저장소: dotfiles$/m);
+  });
+
+  const USER = '222222222222222222';
+  const HOSTILE =
+    '고침 @everyone @here <@444444444444444444> <@&555555555555555555>';
+
+  test.each([
+    ['a ringing command post', 'worker', true],
+    ['a quiet command post', 'other', false],
+    ['a quiet bot post', 'worker', false],
+    ['a ringing bot post', 'manual', true]
+  ])('defuses mentions in the title of %s', async (_name, via, mention) => {
+    /** @type {string[]} */
+    const sent = [];
+    const notifier = createNotifier({
+      getConfig: () => ({
+        worker_notify: via === 'other' ? ENABLED : WORKER_BOT
+      }),
+      spawnImpl: (_command, args) => {
+        sent.push(String(args.at(-1)));
+        return { on() {}, unref() {} };
+      },
+      discordProgress: createDiscordProgress({
+        config: async () => ({ channel: BOT_MESSAGE.channel, user: USER }),
+        lookup: async () => 'fake-token',
+        request: async (_url, options) => {
+          sent.push(JSON.parse(String(options.body)).content);
+          return Response.json({
+            channel_id: BOT_MESSAGE.channel,
+            id: BOT_MESSAGE.id
+          });
+        }
+      }),
+      log: () => {}
+    });
+
+    if (via === 'manual') {
+      await notifier.manualDeploy(HOSTILE);
+    } else {
+      await notifier.needsHuman(
+        { bead_id: 'UI-1', title: HOSTILE, failure_class: '배포 실패' },
+        { mention }
+      );
+    }
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain('고침 @\u200beveryone');
+    expect(sent[0].replace(`\n<@${USER}>`, '')).not.toMatch(
+      /@everyone|@here|<@/
+    );
+  });
+});
+
+describe('worker/notify startup screen the thread asks about (UI-r7q6)', () => {
+  const OPENED = {
+    id: 'e1',
+    kind: 'opened',
+    delivery_mode: 'discord_only',
+    answer: null,
+    window_id: 'own-window',
+    attempt_id: 'UI-1-1'
+  };
+  const TRUST = {
+    id: 'e2',
+    kind: 'trust',
+    delivery_mode: 'discord_only',
+    answer: 'waiting',
+    discord: 'sent',
+    window_id: 'own-window',
+    attempt_id: 'UI-1-1'
+  };
+  const SCREEN = {
+    bead_id: 'UI-1',
+    label: '폴더 신뢰',
+    pane_id: 'w1:p1',
+    session_id: null,
+    attempt_id: 'UI-1-1',
+    repo: '/r/proj'
+  };
+
+  /** @param {(operation: string, payload: any) => Promise<any>} hub */
+  function screenNotifier(hub) {
+    const questions = createThreadQuestions({ root_dir: '/r/proj', hub });
+    return threadedNotifier({
+      windowAsked: (window) => questions.window(window)
+    });
+  }
+
+  test('stays quiet when the thread waits on the same window', async () => {
+    const { notifier, posts } = screenNotifier(async () => ({
+      ok: true,
+      events: [TRUST, OPENED]
+    }));
+
+    await notifier.startupWait(SCREEN);
+
+    expect(posts).toMatchObject([{ to: 'worker', mention: false }]);
+  });
+
+  test('matches a started session through its own terminal', async () => {
+    const { notifier, posts } = screenNotifier(async (operation) =>
+      operation === 'inspect'
+        ? { ok: true, pane_id: 'w1:p1', socket: 's', terminal: 't' }
+        : operation === 'find'
+          ? { ok: true, window_id: 'own-window' }
+          : { ok: true, events: [{ ...TRUST, attempt_id: null }] }
+    );
+
+    await notifier.startupWait({ ...SCREEN, session_id: 'sid' });
+
+    expect(posts).toMatchObject([{ mention: false }]);
+  });
+
+  test.each([
+    ['another window asks', [{ ...TRUST, window_id: 'other-window' }, OPENED]],
+    ['the question is answered', [{ ...TRUST, answer: 'answered' }, OPENED]],
+    ['its window cannot be matched', [TRUST]]
+  ])('rings when %s', async (_name, events) => {
+    const { notifier, posts } = screenNotifier(async () => ({
+      ok: true,
+      events
+    }));
+
+    await notifier.startupWait(SCREEN);
+
+    expect(posts).toMatchObject([{ to: 'worker', mention: true }]);
+  });
+
+  test('rings after two seconds of a stuck lookup', async () => {
+    vi.useFakeTimers();
+    try {
+      const { notifier, posts } = screenNotifier(() => new Promise(() => {}));
+
+      const sending = notifier.startupWait(SCREEN);
+      await vi.advanceTimersByTimeAsync(1999);
+      const early = posts.length;
+      await vi.advanceTimersByTimeAsync(1);
+      await sending;
+
+      expect(early).toBe(0);
+      expect(posts).toMatchObject([{ to: 'worker', mention: true }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('worker/notify once per event (UI-r7q6)', () => {
+  const PR = 'https://github.com/o/r/pull/7';
+  /** @type {string} */
+  let root;
+  /** @type {any} */
+  let section;
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-once-'));
+    section = WORKER_BOT;
+    return () => removeTempDir(root);
+  });
+
+  /** Each call reads the record from disk, as a restarted server does. */
+  function restarted() {
+    return threadedNotifier({
+      getConfig: () => ({ worker_notify: section }),
+      issueOf: () => ({ attempt_id: 'UI-1-1', thread_url: null }),
+      notices: createChannelNotices({
+        filePath: () => path.join(root, 'channel-notices.json'),
+        log: () => {}
+      })
+    });
+  }
+
+  /** @type {Array<[string, (notifier: any) => Promise<unknown>]>} */
+  const EVENTS = [
+    [
+      'start',
+      (n) => n.attemptStarted({ bead_id: 'UI-1', attempt_id: 'UI-1-1' })
+    ],
+    ['submitted PR', (n) => n.prWaitEntered({ bead_id: 'UI-1', pr_url: PR })],
+    ['merge', (n) => n.mergeCompleted({ bead_id: 'UI-1', pr_url: PR })],
+    [
+      'landing',
+      (n) => n.quickfixLanded({ bead_id: 'UI-1', head_sha: 'abc1234' })
+    ],
+    [
+      'close without a change',
+      (n) => n.quickfixLanded({ bead_id: 'UI-1', close_kind: 'no-delta' })
+    ],
+    [
+      'failure',
+      (n) =>
+        n.needsHuman({
+          bead_id: 'UI-1',
+          failure_class: '배포 실패',
+          reason: 'script_failed'
+        })
+    ]
+  ];
+
+  test.each(EVENTS)('sends one %s across a restart', async (_name, push) => {
+    const first = restarted();
+    await push(first.notifier);
+
+    const second = restarted();
+    await push(second.notifier);
+
+    expect([first.posts.length, second.posts.length]).toEqual([1, 0]);
+  });
+
+  test('sends a repaired PR again only when it newly waits for a merge decision', async () => {
+    const { notifier, posts } = restarted();
+    await notifier.prWaitEntered({ bead_id: 'UI-1', pr_url: PR });
+
+    await notifier.prWaitEntered({ bead_id: 'UI-1', pr_url: PR });
+    const repaired = posts.length;
+    await notifier.prWaitEntered({
+      bead_id: 'UI-1',
+      pr_url: PR,
+      merge_decision_wait: true
+    });
+
+    expect([repaired, posts.length]).toEqual([1, 2]);
+  });
+
+  test('tells two manual operations with one cause apart', async () => {
+    const failure = {
+      bead_id: 'manual',
+      failure_class: '수동 배포 실패',
+      reason: 'script_failed'
+    };
+    const { notifier, posts } = threadedNotifier({
+      issueOf: () => ({ attempt_id: null, thread_url: null }),
+      notices: createChannelNotices({
+        filePath: () => path.join(root, 'channel-notices.json')
+      })
+    });
+
+    await notifier.needsHuman({ ...failure, incident: 'op-1' });
+    await notifier.needsHuman({ ...failure, incident: 'op-2' });
+
+    expect(posts).toHaveLength(2);
+  });
+
+  test('never sends an event that happened while notifications were off', async () => {
+    section = { ...WORKER_BOT, enabled: false };
+    const off = restarted();
+    await off.notifier.prWaitEntered({ bead_id: 'UI-1', pr_url: PR });
+
+    section = WORKER_BOT;
+    const on = restarted();
+    await on.notifier.prWaitEntered({ bead_id: 'UI-1', pr_url: PR });
+
+    expect([off.posts, on.posts]).toEqual([[], []]);
   });
 });
