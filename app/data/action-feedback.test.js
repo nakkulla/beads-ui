@@ -166,18 +166,24 @@ test('drops the waiting line once the server no longer holds the request', async
   expect(lineOf(host)).toBe('');
 });
 
-test('offers nothing to end when a request waits for its own run', async () => {
-  const { host } = requestCleanup({
-    outcome: 'queued',
-    line: '차례가 오면 실행',
-    waiting_for: { ...RUNNING, own: true }
-  });
+test.each([
+  { line: '차례가 오면 실행', waits: { own: true } },
+  { line: '앞선 작업의 종료가 확인되면 실행', waits: { unconfirmed: true } }
+])(
+  'offers nothing to end beside "$line", where no script is known to run',
+  async ({ line, waits }) => {
+    const { host } = requestCleanup({
+      outcome: 'queued',
+      line,
+      waiting_for: { ...RUNNING, ...waits }
+    });
 
-  await Promise.resolve();
+    await Promise.resolve();
 
-  expect(lineOf(host)).toBe('차례가 오면 실행');
-  expect(host.querySelector('.action-feedback .op-btn')).toBeNull();
-});
+    expect(lineOf(host)).toBe(line);
+    expect(host.querySelector('.action-feedback .op-btn')).toBeNull();
+  }
+);
 
 test('asks for a new choice when the target changed under the click', async () => {
   const { host } = requestCleanup({}, { force: undefined, conflict: true });

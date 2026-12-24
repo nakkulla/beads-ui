@@ -50,6 +50,32 @@ export function operationLive(att, queue, operation_id) {
 }
 
 /**
+ * The held operations of a repository whose script nobody can say has ended.
+ * A forced deployment goes past one on the deploy lock; a verification and a
+ * job have nothing that would tell them the script is over, so they wait.
+ *
+ * @param {any} att
+ * @param {Queue} queue
+ * @param {string} repo_id
+ * @returns {import('./records.js').ForceWaiting[]}
+ */
+export function unconfirmedExecutions(att, queue, repo_id) {
+  const { executionState } = att?.repoOperationCoordinator ?? {};
+  return typeof executionState === 'function'
+    ? Object.entries(queue.repo_operations)
+        .filter(
+          ([operation_id, operation]) =>
+            operation.repo_id === repo_id &&
+            executionState(operation_id) === 'unknown'
+        )
+        .map(([operation_id, operation]) => ({
+          ...executionOf(operation_id, operation),
+          unconfirmed: /** @type {const} */ (true)
+        }))
+    : [];
+}
+
+/**
  * @param {string} operation_id
  * @param {RepoOperation} operation
  * @returns {import('./records.js').ForceWaiting}

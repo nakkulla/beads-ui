@@ -11,7 +11,7 @@
  */
 import { debug } from '../../logging.js';
 import { FORCE_ACTIONS } from './actions.js';
-import { operationLive } from './executions.js';
+import { operationLive, unconfirmedExecutions } from './executions.js';
 import { forceExit } from './exits.js';
 import { mergeVerdict } from './pr-waits.js';
 import {
@@ -464,7 +464,11 @@ export function createForceHandler(deps) {
     return (
       !operation ||
       executionGeneration(operation) !== waiting.generation ||
-      !operationLive(attachment(), queue, waiting.operation_id)
+      (waiting.unconfirmed
+        ? !unconfirmedExecutions(attachment(), queue, operation.repo_id).some(
+            (item) => item.operation_id === waiting.operation_id
+          )
+        : !operationLive(attachment(), queue, waiting.operation_id))
     );
   }
 

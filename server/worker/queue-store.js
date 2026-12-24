@@ -7856,7 +7856,8 @@ function postMergeJobIdentity(key, operation, repo_id) {
  */
 function exactPostMergeJobSuccess(operation) {
   return (
-    operation?.state === 'succeeded' &&
+    !!operation &&
+    provenSuccess(operation) &&
     operation.exit_code === 0 &&
     operation.signal === null &&
     operation.failure === null &&
@@ -16423,7 +16424,13 @@ export function createQueueStore(options = {}) {
     applyPostMergeJob(workspace, input) {
       return applyUnconditional(workspace, (next) => {
         const existing = next.post_merge_jobs[input.key];
-        if (!existing || existing.operation_id !== input.operation_id) {
+        if (
+          !existing ||
+          existing.operation_id !== input.operation_id ||
+          // The key is closed for every Bead, so a success a person wrote into
+          // the record does not close it.
+          next.repo_operations[input.operation_id]?.patched
+        ) {
           return false;
         }
         if (existing.state === 'applied') {

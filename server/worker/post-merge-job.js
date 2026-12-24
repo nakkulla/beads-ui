@@ -22,7 +22,7 @@
  * the coordinator's exact alignment inside the deploy lock stays the authority,
  * and the worktree is never rewound to M.
  */
-import { forcedPast } from './force/forced-links.js';
+import { forcedPast, provenSuccess } from './force/forced-links.js';
 
 /**
  * Where the post-merge job files live in a tree (UI-i60a §2). The directory's
@@ -199,7 +199,7 @@ export function postMergeJobOperationMatches(
       operation.script_mode === '100755') &&
     /^[0-9a-f]{40}$/.test(operation.target_sha) &&
     (!success ||
-      (operation.state === 'succeeded' &&
+      (provenSuccess(operation) &&
         operation.exit_code === 0 &&
         operation.signal === null &&
         operation.failure === null &&

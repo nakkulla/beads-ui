@@ -31,9 +31,11 @@ import { resultLine } from './result-line.js';
 
 /**
  * The execution a `queued` request stands behind. `own` is the request's own
- * run, which has its place in line and starts by itself.
+ * run, which has its place in line and starts by itself. `unconfirmed` is one
+ * nobody can say has ended: the request waits until its record says so or a
+ * person settles it.
  *
- * @typedef {{ operation_id: string, generation: string, kind: string, bead_ids: string[], own?: true }} ForceWaiting
+ * @typedef {{ operation_id: string, generation: string, kind: string, bead_ids: string[], own?: true, unconfirmed?: true }} ForceWaiting
  */
 
 /**
@@ -347,6 +349,9 @@ function normalizeRequest(request_id, value) {
             bead_ids: strings(waiting.bead_ids),
             ...(waiting.own === true
               ? { own: /** @type {const} */ (true) }
+              : {}),
+            ...(waiting.unconfirmed === true
+              ? { unconfirmed: /** @type {const} */ (true) }
               : {})
           }
         : null,

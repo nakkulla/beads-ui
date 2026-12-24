@@ -17,6 +17,7 @@ import {
   coordinatorOf,
   liveExecutions,
   noteCutDeployment,
+  unconfirmedExecutions,
   waitForTurn
 } from './executions.js';
 import { prActionsOf, requireLanding } from './pr-rows.js';
@@ -470,9 +471,15 @@ export async function runAgain(ctx, run, operation_id) {
     });
     const queue = ctx.store.snapshot(ctx.workspace);
     if (!started.ok) {
-      const [blocking] = liveExecutions(ctx.att, queue, {
-        repo_id: queue.repo_operations[operation_id]?.repo_id ?? ctx.att.repo
-      });
+      const repo_id =
+        queue.repo_operations[operation_id]?.repo_id ?? ctx.att.repo;
+      const blocked = ['repo_operation_running', 'repo_operation_busy'];
+      const [blocking] = [
+        ...liveExecutions(ctx.att, queue, { repo_id }),
+        ...(blocked.includes(started.code)
+          ? unconfirmedExecutions(ctx.att, queue, repo_id)
+          : [])
+      ];
       throw blocking
         ? new ForceQueued(blocking)
         : new ForceFailure(started.code);

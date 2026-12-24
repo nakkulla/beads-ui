@@ -4,9 +4,9 @@
  *
  * Part of the coordinator: every write happens under its repository lock with
  * the record read again inside, so a script that starts meanwhile is never
- * settled over. A run asked for here goes ahead of an unconfirmed predecessor
- * and of a hold, never of a script that is alive: the deploy lock stays what
- * keeps two deployments apart.
+ * settled over. A run asked for here goes ahead of a hold, never of a script
+ * that is alive. Past one that may still run goes only a deployment, once it
+ * holds the lock every deploy script takes: no two scripts ever overlap.
  *
  * @import { RepoOperation } from './queue-store.js'
  * @import { ForcedResult } from './force/records.js'
@@ -40,7 +40,7 @@ const TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled']);
  *   now: () => number,
  *   sleep: (ms: number) => Promise<void>,
  *   observe: (operation_id: string) => RepoOperation|null,
- *   executionLive: (operation_id: string) => boolean,
+ *   executionState: (operation_id: string) => 'live'|'ended'|'unknown',
  *   currentTip: (operation_id: string) => string,
  *   logDigest: (file: string, started_at?: number) => string|null,
  *   manualTarget: (force: boolean) => Promise<any>,
@@ -56,7 +56,9 @@ const TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled']);
  */
 export function createForcedOperations(deps, own) {
   const { workspace, repo, store } = deps;
-  const { runner, observe, executionLive } = own;
+  const { runner, observe, executionState } = own;
+  const executionLive = (/** @type {string} */ operation_id) =>
+    executionState(operation_id) === 'live';
 
   /**
    * @template T
@@ -379,8 +381,29 @@ export function createForcedOperations(deps, own) {
   }
 
   /**
+   * Whether a job record was written and its script demonstrably never ran: a
+   * restart came before the spawn, and nothing launches a queued job later
+   * (UI-i60a §3). Any trace of a start makes the outcome unknown instead, and
+   * an unknown outcome is not run again.
+   *
+   * @param {string} operation_id
+   * @param {RepoOperation} operation
+   */
+  function jobNeverStarted(operation_id, operation) {
+    return (
+      operation.kind === 'job' &&
+      operation.state === 'failed' &&
+      typeof operation.started_at !== 'number' &&
+      !operation.process_identity &&
+      !runner.readLaunchMarker(workspace, operation_id, operation.attempt_id) &&
+      !runner.readMarker(workspace, operation_id, operation.attempt_id)
+    );
+  }
+
+  /**
    * The run a forced request already has, or null. Sending the request again
-   * finds it here instead of starting another.
+   * finds it here instead of starting another. A job record nothing ever ran
+   * is no run: the request goes on from there and makes one.
    *
    * @param {string} request_id
    * @returns {ForcedRun|null}
@@ -389,8 +412,9 @@ export function createForcedOperations(deps, own) {
     const { repo_operations, manual_deploy_requests } =
       store.snapshot(workspace);
     const started = Object.entries(repo_operations).find(
-      ([, row]) =>
-        /** @type {RepoOperation} */ (row).force_request === request_id
+      ([operation_id, row]) =>
+        /** @type {RepoOperation} */ (row).force_request === request_id &&
+        !jobNeverStarted(operation_id, /** @type {RepoOperation} */ (row))
     );
     if (started) {
       return runState(started[0]);
@@ -491,8 +515,17 @@ export function createForcedOperations(deps, own) {
     return underLock(async () => {
       const name = (operation.script_path ?? '').split('/').at(-1);
       const key = `${name}@${operation.script_blob_sha}`;
-      const ledger = store.snapshot(workspace).post_merge_jobs[key];
-      if (ledger?.operation_id !== operation_id) {
+      const { post_merge_jobs, repo_operations } = store.snapshot(workspace);
+      const named = post_merge_jobs[key]?.operation_id ?? '';
+      const holder = repo_operations[named];
+      // The key may already name the record an earlier pass of this very
+      // request wrote and nothing ever ran.
+      if (
+        named !== operation_id &&
+        !(
+          holder?.force_request === request_id && jobNeverStarted(named, holder)
+        )
+      ) {
         return { ok: false, code: 'post_merge_job_replaced' };
       }
       const merged_sha = operation.subjects[0].merged_sha;
@@ -527,7 +560,7 @@ export function createForcedOperations(deps, own) {
         !store.forcePostMergeJobRun(workspace, {
           key,
           operation_id: prepared.operation_id,
-          from_operation_id: operation_id
+          from_operation_id: named
         }).ok
       ) {
         return { ok: false, code: 'post_merge_job_ledger_write_failed' };
@@ -584,6 +617,10 @@ export function createForcedOperations(deps, own) {
         if (!TERMINAL_STATES.has(observe(operation_id)?.state ?? '')) {
           return runState(operation_id);
         }
+      } else if (executionState(operation_id) === 'unknown') {
+        // Only a person who ends or settles the held record can say it is
+        // over. Until then the run waits.
+        return { ok: false, code: 'repo_operation_running' };
       } else {
         await forceEnd({ operation_id, reason: 'user_request' });
       }
@@ -600,6 +637,7 @@ export function createForcedOperations(deps, own) {
     forceDetach,
     forceRun,
     forcedRun,
-    executionLive
+    executionLive,
+    executionState
   };
 }

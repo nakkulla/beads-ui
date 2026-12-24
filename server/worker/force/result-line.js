@@ -52,7 +52,9 @@ export function resultLine(record) {
   if (record.outcome === 'queued') {
     return record.waiting_for?.own
       ? '차례가 오면 실행'
-      : '앞선 작업이 끝나면 실행';
+      : record.waiting_for?.unconfirmed
+        ? '앞선 작업의 종료가 확인되면 실행'
+        : '앞선 작업이 끝나면 실행';
   }
   if (record.outcome === 'failed') {
     const { step, reason } = record.failure ?? {

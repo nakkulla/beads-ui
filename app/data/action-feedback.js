@@ -26,7 +26,7 @@ let activation = null;
  * @property {string} action
  * @property {Record<string,unknown>|null} [pin]
  * @property {string|null} [reason]
- * @property {{operation_id:string,generation:string,own?:boolean}|null} [waiting_for]
+ * @property {{operation_id:string,generation:string,own?:boolean,unconfirmed?:boolean}|null} [waiting_for]
  */
 
 /** @param {Event} event */
@@ -418,7 +418,10 @@ export function createActionFeedback(currentRoot, refresh) {
       failed: outcome === 'failed',
       stay: outcome === 'failed' || outcome === 'queued',
       offer:
-        outcome === 'queued' && waiting_for && !waiting_for.own
+        outcome === 'queued' &&
+        waiting_for &&
+        !waiting_for.own &&
+        !waiting_for.unconfirmed
           ? {
               label: '끝내고 지금 진행',
               run: () => void interrupt(status, force, context)

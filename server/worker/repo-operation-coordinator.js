@@ -959,49 +959,90 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
-   * Whether a script of this operation may be running right now. A held record
-   * says only that nobody confirmed an end, so there the recorded processes
-   * decide; a record without a hold is running until its exit is read.
+   * What is known about a script of this operation right now. `live`: it runs,
+   * or may start any moment. `ended`: nothing of it runs. `unknown`: a held
+   * record whose own evidence says neither, so nothing may be started on the
+   * assumption that it is over.
+   *
+   * A held record says only that nobody confirmed an end, so there the recorded
+   * processes decide; a record without a hold is running until its exit is
+   * read.
    *
    * @param {string} operation_id
    * @param {import('./queue-store.js').RepoOperation|null} [operation]
-   * @returns {boolean}
+   * @returns {'live'|'ended'|'unknown'}
    */
-  function executionLive(operation_id, operation = observe(operation_id)) {
+  function executionState(operation_id, operation = observe(operation_id)) {
     if (
       !operation ||
       !['queued', 'retry_pending', 'running'].includes(operation.state)
     ) {
-      return false;
+      return 'ended';
     }
+    const { attempt_id, execution_hold } = operation;
     const launch = runner.readLaunchMarker(
       deps.workspace,
       operation_id,
-      operation.attempt_id
+      attempt_id
     );
-    const states = [
+    const probes = [
       operation.process_identity ?? launch,
       launch?.script_identity
     ]
       .filter((identity) => !!identity)
-      .map((identity) => runner.processController.probe(identity).state);
-    if (states.includes('owned')) {
-      return true;
+      .map((identity) => runner.processController.probe(identity));
+    const gone = probes.every(
+      (probe) => probe.state === 'gone' || probe.state === 'recycled'
+    );
+    if (execution_hold) {
+      // The exit this very launch wrote says its script group is over, also
+      // while the supervisor still drains a service's output.
+      const marker = runner.readMarker(
+        deps.workspace,
+        operation_id,
+        attempt_id
+      );
+      if (
+        endedHold(operation_id, operation) ||
+        (gone && scriptGone(launch)) ||
+        (marker &&
+          !marker.cleanup_unconfirmed &&
+          marker.started_at === launch?.started_at)
+      ) {
+        return 'ended';
+      }
     }
-    if (operation.execution_hold) {
-      return false;
+    if (
+      probes.some(
+        (probe) =>
+          // The group outlives its leader while a child of it still works.
+          probe.state === 'owned' || probe.reason === 'leader_gone_group_alive'
+      )
+    ) {
+      return 'live';
+    }
+    if (execution_hold) {
+      return 'unknown';
     }
     if (operation.state === 'running') {
-      return (
-        states.length === 0 ||
-        states.some((state) => state !== 'gone' && state !== 'recycled')
-      );
+      return probes.length === 0 || !gone ? 'live' : 'ended';
     }
-    // Claimed, and the process has not written its own record yet.
-    return (
+    if (
       operation.deploy_launch_requested_at !== undefined &&
       now() - operation.deploy_launch_requested_at < RECONCILE_GRACE_MS
-    );
+    ) {
+      // Claimed, and the process has not written its own record yet.
+      return 'live';
+    }
+    return gone ? 'ended' : 'unknown';
+  }
+
+  /**
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation|null} [operation]
+   */
+  function executionLive(operation_id, operation) {
+    return executionState(operation_id, operation) === 'live';
   }
 
   /**
@@ -1020,9 +1061,9 @@ export function createRepoOperationCoordinator(deps) {
     const candidate =
       except_operation_id === null ? null : operations[except_operation_id];
     const repo = new_verify_repo ?? candidate?.repo_id ?? deps.repo;
-    // A run a person forced stands behind a script that is alive, never behind
-    // a record: a hold, a reserved retry, or a predecessor whose end nobody
-    // confirmed (worker-force-api §3 `run`).
+    // A run a person forced stands behind a script that may be alive, never
+    // behind a record alone: a hold or a reserved retry nothing runs for
+    // (worker-force-api §3 `run`).
     const forced =
       forced_run ||
       Boolean(candidate?.force_request) ||
@@ -1050,14 +1091,27 @@ export function createRepoOperationCoordinator(deps) {
       if (operation_id === except_operation_id || operation.repo_id !== repo) {
         continue;
       }
-      if (forced && !executionLive(operation_id, operation)) {
+      const run =
+        forced || explicit ? executionState(operation_id, operation) : null;
+      if (forced && run === 'ended') {
+        continue;
+      }
+      // A deployment a person asked for goes past an earlier one whose end
+      // nobody can say (ADR UI-lwxx-3). It launches only once it held the
+      // deploy lock every deploy script takes, so the two never overlap. That
+      // lock says nothing about a verification or a job.
+      if (
+        explicit &&
+        run !== 'live' &&
+        operation.kind === 'deploy' &&
+        (forced || operation.execution_hold === 'deployment_unconfirmed')
+      ) {
         continue;
       }
       if (
         operation.execution_hold === 'deployment_unconfirmed' &&
-        (new_verify_repo ||
-          candidate?.kind === 'verify' ||
-          (explicit && endedHold(operation_id, operation)))
+        (new_verify_repo || candidate?.kind === 'verify') &&
+        !(forced && run === 'live')
       ) {
         continue;
       }
@@ -5564,6 +5618,16 @@ export function createRepoOperationCoordinator(deps) {
     const settled_by_hand =
       operation.state === 'cancelled' || operation.forced?.action === 'fail';
     const started = typeof operation.started_at === 'number' || settled_by_hand;
+    if (operation.state === 'succeeded' && !provenSuccess(operation)) {
+      // A `patch` wrote this success. What the script did is not known, and
+      // the ledger closes the key for every Bead, so it may not count on it.
+      return {
+        state: /** @type {const} */ ('unknown'),
+        operation_id,
+        started,
+        code: 'repo_operation_patched'
+      };
+    }
     if (operation.state === 'succeeded') {
       return {
         state: /** @type {const} */ ('succeeded'),
@@ -8234,8 +8298,9 @@ export function createRepoOperationCoordinator(deps) {
     }
     const { repo_operations: operations, manual_deploy_requests } =
       deps.store.snapshot(workspace);
-    // A forced deployment took the deploy lock while the earlier end was
-    // unknown, which is the proof that nothing of it still deploys.
+    // A deployment a person asked for took the deploy lock while the earlier
+    // end was unknown, which is the proof that nothing of it still deploys. One
+    // asked for in the settings goes past the deployment hold alone.
     const forced = manual_deploy_requests.some(
       (request) => request.forced === true && request.execution_id === id
     );
@@ -8248,7 +8313,10 @@ export function createRepoOperationCoordinator(deps) {
         !['queued', 'retry_pending', 'running'].includes(prior.state) ||
         (prior.execution_hold
           ? !endedHold(prior_id, prior) &&
-            !(forced && !executionLive(prior_id, prior))
+            !(
+              (forced || prior.execution_hold === 'deployment_unconfirmed') &&
+              !executionLive(prior_id, prior)
+            )
           : prior.state === 'running' ||
             prior.retry?.consumed_key ||
             prior.process_identity ||
@@ -9191,7 +9259,7 @@ export function createRepoOperationCoordinator(deps) {
       now,
       sleep,
       observe,
-      executionLive,
+      executionState,
       currentTip: currentTipOf,
       logDigest: fileSha256,
       manualTarget,

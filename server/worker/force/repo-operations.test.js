@@ -19,6 +19,7 @@ import {
   VERIFY_BLOB,
   createRepoForceFixture
 } from './force-repo-fixture.js';
+import { parseForceRequest } from './request.js';
 
 const MERGED_PR = {
   state: 'MERGED',
@@ -822,6 +823,330 @@ describe('forced run', () => {
       runs[0].operation_id
     );
   });
+});
+
+describe('a run whose end is not confirmed', () => {
+  /** Held, its supervisor gone and a child of its script group still there. */
+  const GROUP_ALIVE = {
+    state: 'running',
+    started_at: 100,
+    process_identity: { pid: 600, pgid: 600, started_at: 100 },
+    execution_hold: 'cleanup_unconfirmed',
+    hold_reason: 'supervisor_lost'
+  };
+  /** Held, its supervisor gone and nothing that says what became of its script. */
+  const NOBODY_KNOWS = {
+    ...GROUP_ALIVE,
+    timeout_mode: 'progress',
+    timeout_ms: 1_000
+  };
+
+  test.each([
+    { about: 'a deployment', target: 'dep' },
+    { about: 'the held verification itself', target: 'ver' }
+  ])(
+    'keeps $about waiting while a child of the held script lives',
+    async ({ target }) => {
+      const { force, runs } = mergedRows({
+        declares: ['verify', 'deploy'],
+        processes: [{ pid: 601, pgid: 600, started_at: 100 }],
+        operations: (repo_id) => ({
+          dep: deployment(repo_id, FAILED),
+          ver: verification(repo_id, GROUP_ALIVE)
+        })
+      });
+
+      const answer = await force(onOperation(target), 'run');
+
+      expect(answer).toMatchObject({
+        outcome: 'queued',
+        waiting_for: { operation_id: 'ver' }
+      });
+      expect(runs).toEqual([]);
+    }
+  );
+
+  test('keeps a verification waiting behind a held deployment whose child lives', async () => {
+    const { force, runs } = mergedRows({
+      declares: ['verify', 'deploy'],
+      processes: [{ pid: 601, pgid: 600, started_at: 100 }],
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, {
+          ...GROUP_ALIVE,
+          execution_hold: 'deployment_unconfirmed'
+        }),
+        ver: verification(repo_id, FAILED)
+      })
+    });
+
+    const answer = await force(onOperation('ver'), 'run');
+
+    expect(answer).toMatchObject({
+      outcome: 'queued',
+      waiting_for: { operation_id: 'dep' }
+    });
+    expect(runs).toEqual([]);
+  });
+
+  test('keeps a verification waiting for its own end until a person settles it', async () => {
+    const { force, handler, queue, runs } = mergedRows({
+      declares: ['verify', 'deploy'],
+      operations: (repo_id) => ({ ver: verification(repo_id, NOBODY_KNOWS) })
+    });
+
+    const answer = await force(onOperation('ver'), 'run', {
+      request_id: 'waits-for-an-end'
+    });
+    await handler.drain();
+    const before = runs.length;
+    const held = queue().repo_operations.ver.execution_hold;
+    // Taking the only Bead off the record ends it.
+    await force({ kind: 'bead', bead_id: 'UI-9' }, 'clear');
+    await handler.drain();
+
+    expect(answer).toMatchObject({
+      outcome: 'queued',
+      line: '앞선 작업의 종료가 확인되면 실행',
+      waiting_for: { operation_id: 'ver', unconfirmed: true }
+    });
+    expect([before, held]).toEqual([0, 'cleanup_unconfirmed']);
+    expect(runs.map((run) => run.kind)).toEqual(['verify']);
+    expect(queue().force_requests['waits-for-an-end'].outcome).toBe('started');
+  });
+
+  test('starts no job beside a deployment that may still run', async () => {
+    const { force, runs } = mergedRows({
+      jobs: ['move-data.sh'],
+      queue: (repo_id) => {
+        const { repo_operations, post_merge_jobs } = jobQueue(FAILED)(repo_id);
+        return {
+          repo_operations: {
+            ...repo_operations,
+            dep: deployment(repo_id, {
+              ...TIMED_OUT,
+              subjects: [{ bead_id: 'UI-9', merged_sha: MERGE_SHA }]
+            })
+          },
+          post_merge_jobs
+        };
+      }
+    });
+
+    const answer = await force(onOperation('job'), 'run');
+
+    expect(answer).toMatchObject({
+      outcome: 'queued',
+      waiting_for: { operation_id: 'dep', unconfirmed: true }
+    });
+    expect(runs).toEqual([]);
+  });
+
+  test('keeps a deployment behind a verification the deploy lock says nothing about', async () => {
+    const { force, runs } = mergedRows({
+      declares: ['verify', 'deploy'],
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, FAILED),
+        ver: verification(repo_id, NOBODY_KNOWS)
+      })
+    });
+
+    const answer = await force(onOperation('dep'), 'run');
+
+    expect(answer).toMatchObject({
+      outcome: 'queued',
+      waiting_for: { own: true }
+    });
+    expect(runs).toEqual([]);
+  });
+});
+
+describe('a deployment asked for in the settings', () => {
+  /** @param {any} made */
+  async function askInSettings(made) {
+    const { repoOperationCoordinator } = made.att;
+    const asked = await repoOperationCoordinator.requestManualDeploy({
+      placement: 'normal',
+      request_id: 'settings-request-1'
+    });
+    await repoOperationCoordinator.reconcile(made.workspace);
+    return asked;
+  }
+
+  test('deploys past a deployment whose end nobody could confirm', async () => {
+    const made = mergedRows({
+      operations: (repo_id) => ({ dep: deployment(repo_id, TIMED_OUT) })
+    });
+
+    const asked = await askInSettings(made);
+    const launched = made.runs.map((run) => run.kind);
+    await made.exit(0);
+
+    expect(asked.ok).toBe(true);
+    expect(launched).toEqual(['deploy']);
+    expect(made.queue().repo_operations.dep.covered_by).toBe(
+      made.runs[0].operation_id
+    );
+  });
+
+  test('waits for the deploy lock before it does', async () => {
+    const made = mergedRows({
+      operations: (repo_id) => ({ dep: deployment(repo_id, TIMED_OUT) })
+    });
+    made.repo.lock_held = true;
+
+    await askInSettings(made);
+
+    expect(made.runs).toEqual([]);
+  });
+
+  test('waits while a child of the held deployment lives', async () => {
+    const made = mergedRows({
+      processes: [{ pid: 601, pgid: 600, started_at: 100 }],
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, {
+          ...TIMED_OUT,
+          process_identity: { pid: 600, pgid: 600, started_at: 100 }
+        })
+      })
+    });
+
+    await askInSettings(made);
+
+    expect(made.runs).toEqual([]);
+  });
+
+  test('changes nothing for a deployment that starts by itself', async () => {
+    const made = mergedRows({
+      operations: (repo_id) => ({ dep: deployment(repo_id, TIMED_OUT) })
+    });
+    made.repo.tip = LATER_SHA;
+
+    await made.att.repoOperationCoordinator.ensureDeploy({
+      target_base: 'main',
+      target_sha: LATER_SHA,
+      subjects: [{ bead_id: 'UI-2', merged_sha: LATER_SHA }]
+    });
+    await made.att.repoOperationCoordinator.reconcile(made.workspace);
+
+    expect(made.runs).toEqual([]);
+  });
+});
+
+describe('a job run a restart cut off', () => {
+  const REQUEST = {
+    request_id: 'job-run-cut-off',
+    target: onOperation('job'),
+    action: 'run',
+    actor: SESSION,
+    reason: '시험'
+  };
+
+  /**
+   * The failed job, the record a forced run made for it, and the request that
+   * was still open when the server stopped.
+   *
+   * @param {{ linked: boolean, started?: boolean }} at - Whether the ledger
+   * already names the new record, and whether its script had started.
+   */
+  function cutOff({ linked, started = false }) {
+    const parsed = /** @type {any} */ (
+      parseForceRequest(REQUEST, 'rest', { runningSessions: () => [] })
+    );
+    return mergedRows({
+      cursor: 'post_merge_jobs',
+      jobs: ['move-data.sh'],
+      queue: (repo_id) => {
+        const { repo_operations, post_merge_jobs } = jobQueue(
+          linked ? { ...FAILED, superseded_by: 'again' } : FAILED
+        )(repo_id);
+        return {
+          repo_operations: {
+            ...repo_operations,
+            again: {
+              ...repo_operations.job,
+              superseded_by: null,
+              attempt_id: 'operation-attempt-2',
+              force_request: REQUEST.request_id,
+              ...(started
+                ? { ...FAILED, started_at: 300 }
+                : {
+                    state: 'queued',
+                    started_at: null,
+                    finished_at: null,
+                    exit_code: null,
+                    failure: null
+                  })
+            }
+          },
+          post_merge_jobs: {
+            [JOB_KEY]: {
+              ...post_merge_jobs[JOB_KEY],
+              operation_id: linked ? 'again' : 'job'
+            }
+          },
+          force_requests: {
+            [REQUEST.request_id]: {
+              ...parsed.request,
+              bead_id: null,
+              at: 100,
+              state: 'running',
+              steps: [],
+              skipped_checks: []
+            }
+          }
+        };
+      }
+    });
+  }
+
+  test.each([
+    { linked: false, when: 'before the ledger named it' },
+    { linked: true, when: 'before its script started' }
+  ])('goes on when it was cut $when', async ({ linked }) => {
+    const made = cutOff({ linked });
+    await made.att.repoOperationCoordinator.reconcile(made.workspace);
+
+    const answer = await made.force(REQUEST.target, 'run', {
+      request_id: REQUEST.request_id
+    });
+
+    expect(answer.outcome).toBe('started');
+    expect(made.runs.map((run) => run.kind)).toEqual(['job']);
+    expect(made.queue().post_merge_jobs[JOB_KEY]).toMatchObject({
+      state: 'intent',
+      operation_id: made.runs[0].operation_id
+    });
+  });
+
+  test('does not run again a job that had started', async () => {
+    const made = cutOff({ linked: true, started: true });
+
+    const answer = await made.force(REQUEST.target, 'run', {
+      request_id: REQUEST.request_id
+    });
+
+    expect(answer.outcome).toBe('started');
+    expect(made.runs).toEqual([]);
+  });
+});
+
+test('closes no job for the next Bead on a success a patch wrote', async () => {
+  const made = mergedRows({
+    rows: ['UI-2'],
+    cursor: 'post_merge_jobs',
+    jobs: ['move-data.sh'],
+    queue: jobQueue(FAILED)
+  });
+  await made.force({ kind: 'queue' }, 'patch', {
+    path: ['repo_operations', 'job', 'state'],
+    value: 'succeeded'
+  });
+
+  const answer = await made.force(onCleanup('UI-2'), 'run');
+
+  expect(answer.failure?.reason).toContain('post_merge_job_outcome_unknown');
+  expect(made.queue().post_merge_jobs[JOB_KEY].state).toBe('intent');
+  expect(made.queue().done).toEqual([]);
 });
 
 describe('a forced cleanup without a confirmed landing', () => {
