@@ -14,6 +14,7 @@ import {
 import { createNoticeOwner } from './notice-owner.js';
 import { createQueueStore } from './queue-store.js';
 import { beadTimelinePath } from './state-paths.js';
+import { humanResumeOf } from './wait-judgment.js';
 import * as deliveries from './worker-delivery.js';
 import * as sessions from './worker-session.js';
 
@@ -951,6 +952,719 @@ test.each(['late', 'enter', 'pause', 'observe'])(
     expect(boot().service.replyStatus(data)?.accepted).toBe(true);
   }
 );
+
+/**
+ * A question of a paused window with a Telegram answer the hub reserved for
+ * it. The hub model follows the deployed one: it reads the window, then asks
+ * for the receipt of an undecided answer, and a failure to ask changes nothing
+ * about what it read. It types only an answer it knows as accepted, and only
+ * into a conversation. `wait` is a stop the question interrupted.
+ *
+ * @param {{ phase?: 'paused'|'pausing'|'conversation', agent?: string, wait?: string }} [options]
+ */
+async function telegramAnswer({
+  phase = 'paused',
+  agent = 'claude',
+  wait
+} = {}) {
+  const base = fixture(agent);
+  const { store, current, inspect, operations } = base;
+  const feed = createHistoryFeed({ workspace_root: ROOT });
+  const owner = createNoticeOwner({
+    workspace_root: ROOT,
+    feed,
+    notifier: /** @type {any} */ ({})
+  });
+  const boundary = {
+    version: 1,
+    root_dir: ROOT,
+    workspace_id: 'repo-1',
+    epoch: 'one',
+    history_seq: 0,
+    hub_seq: 1,
+    relay_connected: true,
+    reconciled: true,
+    state: 'active'
+  };
+  owner.setBoundary(boundary);
+  // Only a Discord answer is bound to this person.
+  vi.stubEnv('DISCORD_USER_ID', '48');
+  const data = /** @type {any} */ ({
+    root_dir: ROOT,
+    channel: 'telegram',
+    receipt: 'callback-7',
+    text: 'yes',
+    event_id: 'a'.repeat(64),
+    action_key: 'action',
+    key: 'question',
+    bead_id: BEAD,
+    attempt_id: ID,
+    window_id: current.window_id,
+    session_id: SID,
+    generation: current.generation,
+    question_state: 'open'
+  });
+  const { event_id, receipt } = data;
+  const reserved = {
+    id: event_id,
+    kind: 'question',
+    key: data.key,
+    delivery_mode: 'discord_only',
+    answer: 'waiting',
+    discord: 'pending',
+    discord_id: null,
+    window_id: data.window_id,
+    session_id: SID,
+    generation: data.generation,
+    question_state: 'open',
+    reply: 'unknown',
+    reply_channel: 'telegram',
+    reply_receipt: receipt,
+    reply_text_sha256: createHash('sha256').update(data.text).digest('hex')
+  };
+  /** The event as `worker delivery-status` lists it. */
+  const event = /** @type {any} */ ({
+    ...reserved,
+    action_key: data.action_key,
+    attempt_id: ID,
+    bead_id: BEAD,
+    reply_id: null,
+    reply_user_id: null,
+    reply_current: true
+  });
+  /** The same event in the hub's own journal. */
+  const journal = /** @type {any} */ ({
+    ...reserved,
+    worker_fingerprint: 'fp',
+    source: { continuity: true, agent },
+    worker: {
+      root_dir: ROOT,
+      attempt_id: ID,
+      bead_id: BEAD,
+      action_key: data.action_key
+    }
+  });
+  const status = { root_dir: ROOT, event_id, channel: 'telegram', receipt };
+  /** What the hub was told each time it asked for this receipt. */
+  const told = /** @type {any[]} */ ([]);
+  const requested = /** @type {string[]} */ ([]);
+  /** What the hub cannot reach right now. */
+  const down = { window: false, receipt: false, journal: false };
+  /** @param {Record<string, any>} patch */
+  function reserve(patch) {
+    Object.assign(event, patch);
+    Object.assign(journal, patch);
+  }
+  /** @param {any} reply */
+  function settle(reply) {
+    if (event.reply === 'unknown' && typeof reply?.accepted === 'boolean') {
+      reserve(
+        reply.accepted
+          ? { reply: 'accepted', answer: 'answered' }
+          : { reply: 'refused' }
+      );
+    }
+  }
+  /** @type {import('./worker-session.js').WorkerHub} */
+  const adapter = async (op, input) => {
+    if (op === 'delivery-status') {
+      if (down.journal) {
+        throw new Error('hub is busy');
+      }
+      return { ...boundary, mode: 'discord_only', ok: true, events: [event] };
+    }
+    if (op === 'get') {
+      return { ok: true, event: journal };
+    }
+    if (['observe', 'status'].includes(op)) {
+      if (down.window) {
+        return { ok: true, outcome: 'unknown', reason: 'unreadable_or_busy' };
+      }
+      const read = await base.hub(op, input);
+      if (event.reply === 'unknown' && !down.receipt) {
+        const reply = service.replyStatus(status);
+        told.push(reply);
+        settle(reply);
+      }
+      return read;
+    }
+    if (op === 'answer') {
+      const { request, phase: at } = inspect();
+      requested.push(request.evidence_ref);
+      if (
+        at !== 'conversation' ||
+        event.reply !== 'accepted' ||
+        current.question_state !== 'open' ||
+        request.evidence_ref !== 'telegram:' + receipt ||
+        request.source !== 'user'
+      ) {
+        return {
+          ok: true,
+          operation: op,
+          request_id: input.request_id,
+          outcome: 'refused',
+          reason: 'conflict'
+        };
+      }
+    }
+    return base.hub(op, input);
+  };
+  function start() {
+    const service = deliveries.createWorkerDelivery({
+      root_dir: ROOT,
+      owner,
+      store,
+      feed,
+      hub: adapter
+    });
+    const worker = sessions.createWorkerSession({
+      root_dir: ROOT,
+      store,
+      hub: adapter,
+      quiescent: () => true,
+      authorize: async () => true,
+      reservation: service.reservation
+    });
+    service.connect(worker.observe);
+    return { service, worker };
+  }
+  let { service, worker } = start();
+  if (wait) {
+    await worker.observe(ID, { wait, linked: [] });
+    current.turn = 'asked';
+  }
+  Object.assign(current, {
+    question_id: data.key,
+    event_id,
+    choices: ['yes', 'no'],
+    fingerprint: 'fp',
+    dialog: 'ordinary',
+    question_state: 'open'
+  });
+  reserve({ reply: 'none' });
+  await worker.observe(ID);
+  if (phase !== 'conversation') {
+    down.window = phase === 'pausing';
+    await worker.observe(ID, { pause: true });
+    down.window = false;
+  }
+  reserve({ reply: 'unknown' });
+  journal.turn = current.turn;
+  expect(inspect().phase).toBe(phase);
+  return {
+    ...base,
+    data,
+    event,
+    journal,
+    told,
+    down,
+    reserve,
+    /** The evidence of every answer the Worker asked the hub to send. */
+    requested,
+    boot() {
+      ({ service, worker } = start());
+    },
+    /** Answers sent into the window. */
+    answers: () => operations.filter((op) => op === 'answer'),
+    /** @param {any} [patch] */
+    send: (patch) => service.reply({ ...data, ...patch }),
+    /** The hub's own handling of the reply to its request. */
+    async post() {
+      const reply = await service.reply(data);
+      settle(reply);
+      return reply;
+    },
+    status: () => service.replyStatus(status),
+    /** @param {any} [input] */
+    observe: (input) => worker.observe(ID, input),
+    /** The dialog is gone from the screen. */
+    endQuestion() {
+      Object.assign(current, NO_DIALOG);
+    },
+    /** @param {Record<string, any>} row */
+    rewrite(row) {
+      writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', row);
+    }
+  };
+}
+
+test.each([
+  ['the hub reads the reply', 'paused'],
+  ['the pause is still being confirmed', 'pausing'],
+  ['the reply is lost', 'paused'],
+  ['the server stops before it writes the receipt', 'paused'],
+  ['the window cannot be read until it resumes and the reply is lost', 'paused']
+])(
+  'stores a Telegram answer while paused and delivers it once after resume (%s)',
+  async (how, phase) => {
+    const s = await telegramAnswer({
+      phase: /** @type {'paused'|'pausing'} */ (phase)
+    });
+    const confirmed = {
+      event_id: s.data.event_id,
+      channel: 'telegram',
+      receipt: 'callback-7',
+      accepted: true
+    };
+    s.down.window = how.startsWith('the window');
+
+    const reply = await (how === 'the hub reads the reply'
+      ? s.post()
+      : s.send());
+    const stored = s.inspect();
+    const before = [...s.requested];
+    s.down.window = false;
+    if (how.startsWith('the server')) {
+      const dir = path.join(
+        path.dirname(path.dirname(hubAttemptDirectory(ROOT, ID))),
+        'worker-replies'
+      );
+      const [file] = fs.readdirSync(dir).map((name) => path.join(dir, name));
+      const { binding } = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const { event_id, channel, receipt } = confirmed;
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ event_id, channel, receipt, attempt_id: ID, binding })
+      );
+    }
+    s.boot();
+    await s.observe({ resume: true });
+    await s.observe();
+    await s.observe();
+
+    expect(reply).toEqual(
+      how.startsWith('the window')
+        ? {
+            event_id: s.data.event_id,
+            channel: 'telegram',
+            receipt: 'callback-7'
+          }
+        : confirmed
+    );
+    expect((stored.decision || stored.queued_decision).choice).toBe('yes');
+    expect(before).toEqual([]);
+    expect(s.answers()).toHaveLength(1);
+    expect(s.inspect().last_request).toMatchObject({
+      operation: 'answer',
+      outcome: 'completed',
+      evidence_ref: 'telegram:callback-7',
+      source: 'user',
+      choice: 'yes',
+      round: 1,
+      question_id: 'question',
+      fingerprint: 'fp'
+    });
+    // The hub asked while the answer was being stored and was told nothing yet.
+    expect(s.told.find((told) => told !== null)?.accepted).toBeUndefined();
+    expect(s.status()).toEqual(confirmed);
+    expect(await s.send()).toEqual(confirmed);
+    // The Worker asks once, for an answer the hub already knows as accepted.
+    expect(s.requested).toEqual(['telegram:callback-7']);
+  }
+);
+
+test.each([
+  ['the hub cannot ask for the receipt', { receipt: true }],
+  ['the hub journal cannot be read', { journal: true }]
+])(
+  'keeps a Telegram answer until its reservation is confirmed when %s',
+  async (_label, down) => {
+    const s = await telegramAnswer();
+    await s.send();
+    Object.assign(s.down, down);
+
+    await s.observe({ resume: true });
+    await s.observe();
+    const held = s.inspect().decision?.choice;
+    const early = [...s.requested];
+    Object.assign(s.down, { receipt: false, journal: false });
+    await s.observe();
+    await s.observe();
+
+    expect(held).toBe('yes');
+    expect(early).toEqual([]);
+    expect(s.requested).toEqual(['telegram:callback-7']);
+    expect(s.inspect().last_request).toMatchObject({
+      operation: 'answer',
+      outcome: 'completed'
+    });
+  }
+);
+
+test.each([
+  ['was refused', { reply: 'refused' }],
+  ['was superseded', { reply: 'superseded', answer: 'superseded' }],
+  [
+    'went to another answer',
+    { reply_channel: 'discord', reply_receipt: '45', reply: 'accepted' }
+  ]
+])(
+  'drops a Telegram answer whose reservation %s and says so',
+  async (_label, ended) => {
+    const s = await telegramAnswer();
+    await s.send();
+    const before = s.status()?.accepted;
+    s.reserve(ended);
+
+    await s.observe({ resume: true });
+    await s.observe();
+
+    expect(before).toBe(true);
+    expect(s.requested).toEqual([]);
+    expect(s.inspect()).toMatchObject({
+      decision: null,
+      question_id: 'question'
+    });
+    expect(s.status()).toEqual({
+      event_id: s.data.event_id,
+      channel: 'telegram',
+      receipt: 'callback-7',
+      accepted: false
+    });
+  }
+);
+
+test('delivers a Telegram answer to a question that interrupted a stop and returns to that stop', async () => {
+  const s = await telegramAnswer({ wait: 'authority' });
+  const { stop_id } = s.inspect();
+  const reply = await s.post();
+
+  await s.observe({ resume: true, person: true });
+  await s.observe();
+  const during = s.inspect();
+  s.endQuestion();
+  await s.observe();
+  const attempt = createQueueStore().load(ROOT).attempts[ID];
+
+  expect(reply?.accepted).toBe(true);
+  expect(s.answers()).toHaveLength(1);
+  expect(during).toMatchObject({ phase: 'conversation', wait: 'authority' });
+  expect(attempt.continuity).toEqual({
+    phase: 'waiting',
+    slot: false,
+    reason: 'authority',
+    wait: 'authority',
+    stop_id
+  });
+  expect(humanResumeOf(attempt)).toMatchObject({
+    reason: 'authority',
+    window: 'open',
+    stop_id
+  });
+});
+
+test('returns to the stop when its question ended during the pause', async () => {
+  const s = await telegramAnswer({ wait: 'authority' });
+  s.endQuestion();
+
+  await s.observe({ resume: true });
+
+  expect(s.requested).toEqual([]);
+  expect(s.inspect()).toMatchObject({ phase: 'waiting', wait: 'authority' });
+});
+
+test.each(['while it is stored', 'after it was stored'])(
+  'never sends a Telegram answer as a late one when the Codex question closes %s',
+  async (when) => {
+    const s = await telegramAnswer({ agent: 'codex' });
+    const closed = { question_state: 'closed_unanswered', dialog: 'none' };
+    if (when === 'while it is stored') {
+      Object.assign(s.current, closed);
+    }
+
+    const reply = await s.post();
+    Object.assign(s.current, closed);
+    await s.observe({ resume: true });
+    await s.observe();
+
+    expect(reply?.accepted).toBe(when === 'after it was stored');
+    expect(s.inspect().decision ?? null).toBeNull();
+    expect(s.requested).toEqual([]);
+  }
+);
+
+test.each(['before it is stored', 'after it was stored'])(
+  'never sends a Telegram answer to another round of the question asked %s',
+  async (when) => {
+    const s = await telegramAnswer();
+    const row = s.inspect();
+    const later = { ...row, round: row.round + 1 };
+    const { event_id, receipt, text: choice } = s.data;
+    let stored = null;
+    if (when === 'before it is stored') {
+      s.rewrite(later);
+      stored = await s.observe({
+        decision: {
+          channel: 'telegram',
+          receipt,
+          event_id,
+          choice,
+          question_id: 'question',
+          question_state: 'open',
+          round: row.round,
+          fingerprint: 'fp',
+          evidence_ref: 'telegram:' + receipt
+        }
+      });
+    } else {
+      await s.post();
+      const { decision } = s.inspect();
+      s.rewrite({ ...later, decision });
+    }
+
+    await s.observe({ resume: true });
+    await s.observe();
+
+    expect(stored?.reason ?? 'question_changed').toBe('question_changed');
+    expect(s.inspect().decision ?? null).toBeNull();
+    expect(s.requested).toEqual([]);
+  }
+);
+
+test.each([
+  ['another generation of the window', { generation: 72 }, {}, {}],
+  ['a choice the question does not offer', { text: 'maybe' }, {}, {}],
+  [
+    'a question that already closed',
+    { question_state: 'closed_unanswered' },
+    {},
+    {}
+  ],
+  ['a receipt the hub did not reserve', { receipt: 'callback-8' }, {}, {}],
+  [
+    'another receipt in the reservation',
+    {},
+    { reply_receipt: 'callback-8' },
+    {}
+  ],
+  [
+    'another text in the reservation',
+    {},
+    { reply_text_sha256: 'b'.repeat(64) },
+    {}
+  ],
+  ['a reservation that ended', {}, { reply_current: false }, {}],
+  ['a reservation Discord holds', {}, { reply_channel: 'discord' }, {}],
+  ['a reservation already settled', {}, { reply: 'accepted' }, {}],
+  ['a later turn', {}, {}, { turn: 't2' }],
+  ['a stored decision', {}, {}, { decision: { evidence_ref: 'x:1' } }],
+  [
+    'a decision being checked',
+    {},
+    {},
+    { queued_decision: { evidence_ref: 'x:1' } }
+  ],
+  ['an answer already sent', {}, {}, { answered: 'question' }],
+  ['a window being taken down', {}, {}, { close_reason: 'removed' }],
+  ['work that is not paused', {}, {}, { phase: 'conversation', paused: false }]
+])(
+  'refuses a Telegram answer with %s and still takes the right one',
+  async (_label, sent, reservation, control) => {
+    const s = await telegramAnswer();
+    const row = s.inspect();
+    const event = { ...s.event };
+    const journal = { ...s.journal };
+    if ('text' in sent) {
+      reservation = {
+        reply_text_sha256: createHash('sha256')
+          .update(String(sent.text))
+          .digest('hex')
+      };
+    }
+    Object.assign(s.event, reservation);
+    Object.assign(s.journal, reservation);
+    s.rewrite({ ...row, ...control });
+
+    const refused = await s.send(sent);
+    const answers = s.answers().length;
+    s.rewrite(row);
+    Object.assign(s.event, event);
+    Object.assign(s.journal, journal);
+    const accepted = await s.send();
+
+    expect(refused).toEqual({
+      event_id: s.data.event_id,
+      channel: 'telegram',
+      receipt: 'callback-7',
+      ...('receipt' in sent ? sent : {}),
+      accepted: false
+    });
+    expect(answers).toBe(0);
+    expect(accepted?.accepted).toBe(true);
+  }
+);
+
+test('refuses a Telegram answer that reaches a window resumed meanwhile', async () => {
+  const s = await telegramAnswer();
+  const resumed = s.observe({ resume: true });
+
+  const reply = await s.send();
+  await resumed;
+
+  expect(reply?.accepted).toBe(false);
+  expect(s.inspect().decision ?? null).toBeNull();
+  expect(s.answers()).toEqual([]);
+});
+
+test('refuses a Discord reply to the question Telegram answered first', async () => {
+  const s = await telegramAnswer();
+  await s.post();
+  const reserved = {
+    reply: 'unknown',
+    reply_channel: 'discord',
+    reply_id: '45',
+    reply_receipt: '45',
+    reply_user_id: '48',
+    discord: 'sent',
+    discord_id: '47',
+    thread_id: '46'
+  };
+  Object.assign(s.event, reserved);
+  Object.assign(s.journal, reserved);
+
+  const reply = await s.send({
+    channel: undefined,
+    receipt: undefined,
+    reply_id: '45',
+    user_id: '48',
+    message_id: '47',
+    thread_id: '46'
+  });
+
+  expect(reply).toEqual({
+    event_id: s.data.event_id,
+    reply_id: '45',
+    accepted: false
+  });
+  expect(s.inspect().decision.evidence_ref).toBe('telegram:callback-7');
+});
+
+test('knows nothing of a Telegram receipt it never got', async () => {
+  const s = await telegramAnswer();
+
+  expect(s.status()).toBeNull();
+});
+
+test('keeps an accepted Telegram answer accepted when its question ends unanswered', async () => {
+  const s = await telegramAnswer();
+  await s.post();
+  s.endQuestion();
+
+  await s.observe({ resume: true });
+
+  expect(s.requested).toEqual([]);
+  expect(s.status()?.accepted).toBe(true);
+});
+
+test.each(['a turn under way when the close was reserved', 'a later turn'])(
+  'does not interrupt a person turn after completion (%s)',
+  async (when) => {
+    const { store, restore, current, inspect, operations } = fixture('claude');
+    const worker = restore();
+    await worker.observe(ID, { wait: 'pr' });
+    store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: { status: 'done', finished_at: 2000 }
+    });
+    Object.assign(current, { state: 'running', turn: 'person', cursor: 90 });
+    if (when === 'a later turn') {
+      // What a close the hub refused leaves behind, as measured.
+      writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', {
+        ...inspect(),
+        phase: 'closing',
+        close_reason: 'completed',
+        paused: true,
+        request: null,
+        refused: {
+          operation: 'close',
+          turn: 't1',
+          cursor: 80,
+          reason: 'target_changed'
+        },
+        reason: 'target_changed'
+      });
+      await restore().observe(ID);
+    } else {
+      await restore().observe(ID, { close: 'completed' });
+    }
+    await restore().observe(ID);
+
+    expect(operations).toEqual([]);
+    expect(inspect()).toMatchObject({
+      active: true,
+      phase: 'closing',
+      close_reason: 'completed',
+      slot: null
+    });
+  }
+);
+
+test('leaves a question a person was asked after completion alone', async () => {
+  const { restore, current, inspect, operations } = fixture('claude');
+  const worker = restore();
+  await worker.observe(ID, { wait: 'pr' });
+  Object.assign(current, {
+    question_id: 'q',
+    event_id: 'asked',
+    fingerprint: 'fp',
+    choices: ['yes'],
+    dialog: 'ordinary',
+    question_state: 'open',
+    turn: 'person'
+  });
+
+  await worker.observe(ID, { close: 'completed' });
+  await restore().observe(ID);
+
+  expect(operations).toEqual([]);
+  expect(inspect()).toMatchObject({
+    phase: 'closing',
+    reason: 'question_open'
+  });
+});
+
+test.each([
+  ['a withdrawal', { close: 'removed' }],
+  ['a pause', { pause: true }]
+])('interrupts a running turn for %s', async (_label, input) => {
+  const { restore, current, inspect, operations } = fixture('claude');
+  current.state = 'running';
+
+  await restore().observe(ID, input);
+
+  expect(operations).toEqual(['pause']);
+  expect(inspect().phase).toBe('pausing');
+});
+
+test('parks a window that closed while its resume was being prepared, without sending it', async () => {
+  const { restore, inspect, operations, authorize } = fixture('claude');
+  const worker = restore();
+  await worker.observe(ID, { enter: 'parked' });
+  /** @type {Promise<unknown>[]} */
+  const closes = [];
+  authorize.mockImplementationOnce(async () => {
+    closes.push(worker.observe(ID, { gone: 'paused' }));
+    return true;
+  });
+
+  await worker.observe(ID, { handoff: 'result' });
+  await Promise.all(closes);
+
+  expect(operations).toEqual(['enter']);
+  expect(inspect()).toMatchObject({
+    active: true,
+    phase: 'paused',
+    paused: true,
+    slot: null,
+    authorized: false,
+    request: null,
+    pending_resume: null
+  });
+  expect(createQueueStore().load(ROOT).attempts[ID]).toMatchObject({
+    status: 'paused',
+    continuity: { phase: 'paused', slot: false }
+  });
+});
 
 test.each(['active', 'prepared'])(
   'refreshes the latest PR implementation with only Claude ready (%s)',

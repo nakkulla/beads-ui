@@ -2799,7 +2799,8 @@ function setup(opts) {
       }
       return { code: 1, stdout: '', stderr: '' };
     });
-  const scheduler = createScheduler({
+  /** @type {Parameters<typeof createScheduler>[0]} */
+  const dependencies = {
     workRecoveryPolicy: /** @type {any} */ (opts).workRecoveryPolicy,
     recoverConflict: opts.recoverConflict,
     toolRepairIO: /** @type {any} */ (opts).toolRepairIO,
@@ -2918,14 +2919,17 @@ function setup(opts) {
     sleep: /** @type {any} */ (opts).sleep,
     interactiveTmuxSession: /** @type {any} */ (opts).interactiveTmuxSession,
     conditionWaitPolicy: /** @type {any} */ (opts).conditionWaitPolicy
-  });
+  };
+  /** A server that starts over with the same store, windows and issues. */
+  const restart = () => createScheduler(dependencies);
+  const scheduler = restart();
   // The concurrency cap lives in the STORE now (worker-phase2 §3), not in a
   // constructor dep, so a test sets it exactly the way the UI does.
   store.setSlots(WS, {
     expected_revision: store.snapshot(WS).revision,
     slots: opts.slots ?? 2
   });
-  return { store, runner, bd, verify, worktree, scheduler, usage };
+  return { store, runner, bd, verify, worktree, scheduler, restart, usage };
 }
 
 /** A finite runner that records the exit independently from its pane. */
@@ -2996,6 +3000,10 @@ function retainedTransport(outcome = 'lost') {
   const hub = async (/** @type {string} */ op, /** @type {any} */ body) => {
     if (op === 'observe') {
       return { ok: true, current: { ...screen } };
+    }
+    if (op === 'status' && !body.request_id) {
+      // A window the hub cannot read, and no person's close on record.
+      return { ok: true, outcome: 'unknown', reason: 'ended' };
     }
     const row = readHubRecord(
       hubAttemptDirectory(WS, body.attempt_id),
@@ -59426,6 +59434,19 @@ describe('session lane (UI-lbm5)', () => {
     });
     let quiet = false;
     const actions = /** @type {string[]} */ ([]);
+    /**
+     * The hub once it cannot read the window: how often it was asked who
+     * closed it, what it says about that, and the requests that came too late.
+     *
+     * @type {{ window: boolean, down: boolean, closed_by: string|null, asked: number, late: string[] }}
+     */
+    const lost = {
+      window: false,
+      down: false,
+      closed_by: null,
+      asked: 0,
+      late: []
+    };
     const screen = /** @type {any} */ ({
       owner: [42, 77000000],
       generation: 8,
@@ -59449,6 +59470,27 @@ describe('session lane (UI-lbm5)', () => {
       if (op === 'declaration') {
         return { ok: true, protocol: 'v1', participation: 'valid' };
       }
+      if (lost.window) {
+        lost.asked += op === 'status' ? 1 : 0;
+        if (lost.down) {
+          throw new Error('hub is down');
+        }
+        const acts = !['inspect', 'status', 'observe'].includes(op);
+        if (acts) {
+          lost.late.push(op);
+        }
+        return {
+          ok: true,
+          version: 1,
+          request_id: body.request_id ?? null,
+          outcome: acts ? 'refused' : 'unknown',
+          reason: 'ended',
+          ...(acts ? { operation: op } : {}),
+          ...(op === 'status' && lost.closed_by
+            ? { closed_by: lost.closed_by }
+            : {})
+        };
+      }
       if (op === 'inspect') {
         return {
           ok: true,
@@ -59470,6 +59512,7 @@ describe('session lane (UI-lbm5)', () => {
         outcome: 'completed'
       };
     };
+    const reservation = vi.fn(async () => 'unknown');
     const env = laneEnv({
       config: { S1: human ? { labels: ['worker-ineligible'] } : {}, S2: {} },
       extra: {
@@ -59489,6 +59532,7 @@ describe('session lane (UI-lbm5)', () => {
           ready: async () => true,
           state: () => 'active',
           hub,
+          reservation,
           connect: () => {}
         }
       }
@@ -59529,12 +59573,54 @@ describe('session lane (UI-lbm5)', () => {
       dir,
       actions,
       screen,
+      lost,
       ensure,
+      reservation,
       idle() {
         quiet = true;
       }
     };
   }
+
+  test('asks the workspace delivery before it sends a stored Telegram answer', async () => {
+    const { env, attempt_id, dir, actions, screen, reservation, idle } =
+      await continuousLane(false);
+    idle();
+    Object.assign(screen, {
+      question_id: 'q',
+      event_id: 'asked',
+      fingerprint: 'fp',
+      choices: ['yes'],
+      dialog: 'ordinary',
+      question_state: 'open'
+    });
+    const pass = () => env.scheduler.reconcileInteractiveSessions(WS);
+    await pass();
+    await env.scheduler.pause(WS, attempt_id);
+    const row = readHubRecord(dir, 'control.json', attempt_id);
+    const decision = {
+      channel: 'telegram',
+      receipt: 'callback-7',
+      event_id: 'asked',
+      question_id: 'q',
+      question_state: 'open',
+      round: row.round,
+      fingerprint: 'fp',
+      choice: 'yes',
+      evidence_ref: 'telegram:callback-7'
+    };
+    writeHubRecord(dir, 'control.json', { ...row, decision });
+
+    await env.scheduler.resume(WS, attempt_id);
+    const early = [...actions];
+    reservation.mockResolvedValue('accepted');
+    await pass();
+    await pass();
+
+    expect(early).toEqual(['enter', 'pause']);
+    expect(actions).toEqual(['enter', 'pause', 'answer']);
+    expect(reservation).toHaveBeenCalledWith(decision);
+  });
 
   test.each([false, true])(
     'keeps the scheduler slot until children stop and resumes the same bound lane with a new manifest generation (human %s)',
@@ -61262,6 +61348,1140 @@ else:
         });
         expect(readHubRecord(dir, 'gone.json', attempt_id)).toBeNull();
       });
+    });
+
+    describe('closed from outside', () => {
+      /** @typedef {Awaited<ReturnType<typeof stopped>>} Stopped */
+
+      /**
+       * The window goes away and the hub says who closed it. A receipt leaves
+       * its bootstrap alive in the group until it is released.
+       *
+       * @param {Pick<Stopped, 'env'|'dir'|'lost'|'attempt_id'>} s
+       * @param {{ closed_by?: string|null, receipt?: Record<string, any> }} [how]
+       */
+      function closeWindow(s, { closed_by = null, receipt } = {}) {
+        const owner = readHubRecord(s.dir, 'owner.json', s.attempt_id);
+        const seen = windowGone(s.env);
+        s.lost.window = true;
+        s.lost.closed_by = closed_by;
+        if (receipt) {
+          writeHubRecord(s.dir, 'exit.json', {
+            ...owner,
+            at: 1000,
+            ...receipt
+          });
+        }
+        return {
+          ...seen,
+          /** The bootstrap outlives its runner and waits for the release. */
+          waiting() {
+            const members = vi
+              .spyOn(watchdog, 'groupMembers')
+              .mockReturnValue([]);
+            onTestFinished(() => members.mockRestore());
+            seen.group.mockReturnValue(true);
+            seen.inspect.mockReturnValue({
+              ok: true,
+              alive: true,
+              started_at: owner.bootstrap_started_at
+            });
+          },
+          released() {
+            seen.group.mockReturnValue(false);
+            seen.inspect.mockReturnValue({ ok: true, alive: false });
+          }
+        };
+      }
+
+      /**
+       * A finished issue whose window still stands, with `control` over the
+       * record of its delivery wait.
+       *
+       * @param {'pr'|'deployment'} wait
+       * @param {Record<string, any>} [control]
+       */
+      async function delivered(wait, control = {}) {
+        const s = await stopped();
+        const patch = { status: 'done', finished_at: 2000 };
+        const target = { bead_id: 'S1', attempt_id: s.attempt_id };
+        if (control.close_reason === 'completed') {
+          s.env.store.moveToDone(WS, { ...target, patch });
+        } else if (wait === 'pr') {
+          s.env.store.moveToPrWait(WS, { ...target, patch });
+        } else {
+          s.env.store.updateAttempt(WS, {
+            attempt_id: s.attempt_id,
+            patch: {
+              status: 'waiting',
+              cause: 'landing_deploy_wait',
+              quickfix_lane: true
+            }
+          });
+        }
+        s.rewrite((row) => {
+          delete row.fixes;
+          Object.assign(row, { wait, position: wait, reason: wait }, control);
+        });
+        const { phase, reason } = s.control();
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { continuity: { phase, slot: false, reason, wait } }
+        });
+        return s;
+      }
+
+      /** What a close the hub refused leaves behind, as measured. */
+      const REFUSED_CLOSE = {
+        phase: 'closing',
+        close_reason: 'completed',
+        paused: true,
+        slot: null,
+        authorized: false,
+        request: null,
+        last_request: { operation: 'close', outcome: 'refused' },
+        refused: {
+          operation: 'close',
+          turn: 'first',
+          cursor: 50,
+          reason: 'target_changed'
+        },
+        reason: 'target_changed'
+      };
+      const RECEIPT = { code: 0, signal: null };
+
+      test.each([
+        ['pr', undefined],
+        ['deployment', undefined],
+        ['pr', RECEIPT]
+      ])(
+        'settles a finished window closed outside as closed (%s, receipt %j)',
+        async (wait, receipt) => {
+          const s = await delivered(
+            /** @type {'pr'|'deployment'} */ (wait),
+            REFUSED_CLOSE
+          );
+          closeWindow(s, { receipt });
+
+          await s.pass();
+
+          expect(s.control()).toMatchObject({
+            active: false,
+            phase: 'closed',
+            slot: null
+          });
+          expect(s.attempt()).toMatchObject({
+            status: 'done',
+            hub_phase: 'closed',
+            continuity: { phase: 'closed', wait }
+          });
+          expect(s.env.laneRecord('S1')).toBeUndefined();
+          expect(s.lost.asked).toBe(0);
+          expect(s.env.launcher.launch).toHaveBeenCalledTimes(1);
+        }
+      );
+
+      test('releases the bootstrap a finished window left before it settles as closed', async () => {
+        const s = await delivered('pr', REFUSED_CLOSE);
+        const left = closeWindow(s, { receipt: RECEIPT });
+        left.waiting();
+
+        await s.pass();
+        const during = [s.control().phase, s.attempt().hub_phase];
+        const release = readHubRecord(s.dir, 'release.json', s.attempt_id);
+        left.released();
+        await s.pass();
+
+        expect(during).toEqual(['closing', 'live']);
+        expect(release).not.toBeNull();
+        expect(s.control().phase).toBe('closed');
+        expect(s.attempt().hub_phase).toBe('closed');
+      });
+
+      test('settles a finished window whose reserved close was still pausing', async () => {
+        const s = await delivered('pr', { ...REFUSED_CLOSE, phase: 'pausing' });
+        closeWindow(s);
+
+        await s.pass();
+
+        expect(s.control()).toMatchObject({ active: false, phase: 'closed' });
+        expect(s.attempt().hub_phase).toBe('closed');
+      });
+
+      /**
+       * One fact the proof of a gone window cannot do without.
+       *
+       * @param {Pick<Stopped, 'env'>} s
+       * @param {ReturnType<typeof closeWindow>} seen
+       * @param {string} left
+       */
+      function leave(s, seen, left) {
+        if (left === 'a live process group') {
+          seen.group.mockReturnValue(true);
+        } else if (left === 'an unreadable bootstrap') {
+          seen.inspect.mockReturnValue({ ok: false, reason: 'ps_failed' });
+        } else if (left === 'an unreadable pane') {
+          s.env.launcher.paneAlive.mockResolvedValue(
+            /** @type {any} */ ('unknown')
+          );
+        } else {
+          s.env.panes.ok = false;
+        }
+      }
+      const LEFT = [
+        'a live process group',
+        'an unreadable bootstrap',
+        'an unreadable pane',
+        'an unreadable listing'
+      ];
+
+      test.each(LEFT)('keeps a finished window with %s', async (left) => {
+        const s = await delivered('pr', REFUSED_CLOSE);
+        leave(s, closeWindow(s), left);
+
+        await s.pass();
+        await s.pass();
+
+        expect(s.control()).toMatchObject({ active: true, phase: 'closing' });
+        expect(s.attempt()).toMatchObject({
+          status: 'done',
+          hub_phase: 'live'
+        });
+      });
+
+      test.each(
+        /** @type {const} */ ([
+          ['pr', 'waiting'],
+          ['pr', 'conversation'],
+          ['deployment', 'waiting']
+        ])
+      )(
+        'keeps the PR wait while settling its closed window (%s, %s)',
+        async (wait, phase) => {
+          const s = await delivered(wait, { phase });
+          const before = s.attempt();
+          closeWindow(s);
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: before.status,
+            cause: before.cause,
+            hub_phase: 'closed',
+            continuity: { phase, wait }
+          });
+          expect(
+            s.env.store.snapshot(WS).pr_wait.map((row) => row.bead_id)
+          ).toEqual(wait === 'pr' ? ['S1'] : []);
+          expect(s.lost.asked).toBe(0);
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      test.each(LEFT)('keeps the window of a PR wait with %s', async (left) => {
+        const s = await delivered('pr');
+        leave(s, closeWindow(s), left);
+
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'done',
+          hub_phase: 'live'
+        });
+        expect(readHubRecord(s.dir, 'gone.json', s.attempt_id)).toBeNull();
+      });
+
+      test.each([
+        ['nobody closed in its delivery wait', 'waiting', 'deployment', null],
+        ['the user closed at work', 'work', null, 'user']
+      ])(
+        'settles the finished issue of a running window %s as finished',
+        async (_label, phase, wait, closed_by) => {
+          /** @type {any} */
+          let env = null;
+          const settle = vi.fn(async (/** @type {any} */ input) => {
+            env.store.moveToDone(WS, {
+              ...input,
+              patch: { status: 'done', finished_at: 3000 }
+            });
+            return { ok: true };
+          });
+          const s = await stopped({ seams: { quickfixLanding: { settle } } });
+          env = s.env;
+          s.rewrite((row) => {
+            delete row.fixes;
+            Object.assign(row, { phase, wait });
+          });
+          const read = env.bd.readIssue;
+          env.bd.readIssue = async (/** @type {string} */ id) => ({
+            ...(await read(id)),
+            status: 'closed',
+            close_reason: 'refuted: 이미 고쳐짐'
+          });
+          closeWindow(s, { closed_by });
+
+          await s.pass();
+
+          expect(settle).toHaveBeenCalledOnce();
+          expect(s.attempt()).toMatchObject({
+            status: 'done',
+            hub_phase: 'closed'
+          });
+        }
+      );
+
+      test.each(['no delivery', 'an unreadable issue'])(
+        'keeps a running delivery wait with %s in recovery',
+        async (found) => {
+          const s = await stopped();
+          s.rewrite((row) => {
+            delete row.fixes;
+            row.wait = 'deployment';
+          });
+          if (found === 'an unreadable issue') {
+            s.env.bd.readIssue = async () => {
+              throw new Error('bd is down');
+            };
+          }
+          closeWindow(s);
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait'
+          });
+          expect(readHubRecord(s.dir, 'gone.json', s.attempt_id)).toBeNull();
+        }
+      );
+
+      /** The record of each phase in which a window should not go away. */
+      const WORKING = {
+        work: {},
+        conversation: {
+          phase: 'conversation',
+          slot: null,
+          authorized: false,
+          return_to: 'conversation',
+          round: 1,
+          question_id: 'q',
+          question_state: 'open',
+          event_id: 'asked',
+          fingerprint: 'fp',
+          choices: ['yes', 'no']
+        },
+        pausing: { phase: 'pausing', paused: true, authorized: false },
+        resuming: {
+          phase: 'resuming',
+          authorized: true,
+          owner_verified: true,
+          pending_resume: 'result',
+          request: { operation: 'resume', request_id: 'r1', text: '이어가기' }
+        }
+      };
+      const PHASES = /** @type {(keyof typeof WORKING)[]} */ (
+        Object.keys(WORKING)
+      );
+
+      /**
+       * An attempt in the middle of `phase`, beside an issue queued for the
+       * only slot. The record is all a restarted server has of it.
+       *
+       * @param {keyof typeof WORKING} phase
+       * @param {Record<string, any>} [control]
+       * @param {boolean} [human]
+       */
+      async function working(phase, control = {}, human = false) {
+        const lane = await continuousLane(human, true);
+        const { env, attempt_id, dir } = lane;
+        const row = {
+          ...readHubRecord(dir, 'control.json', attempt_id),
+          ...lane.screen,
+          pane: 'w1:p7',
+          socket: 'socket',
+          terminal: 'original',
+          ...WORKING[phase],
+          ...control
+        };
+        writeHubRecord(dir, 'control.json', row);
+        env.store.updateAttempt(WS, {
+          attempt_id,
+          patch: {
+            continuity: {
+              phase: row.phase,
+              slot: !!row.slot,
+              ...(row.question_id ? { question: true } : {})
+            }
+          }
+        });
+        return {
+          ...lane,
+          control: () => readHubRecord(dir, 'control.json', attempt_id),
+          attempt: () => env.store.snapshot(WS).attempts[attempt_id],
+          pass: () => env.scheduler.reconcileInteractiveSessions(WS),
+          children: () =>
+            Object.values(env.store.snapshot(WS).attempts).filter(
+              (attempt) => attempt.resumed_from === attempt_id
+            )
+        };
+      }
+
+      /** @param {Awaited<ReturnType<typeof working>>} s */
+      function expectParked(s) {
+        expect(s.control()).toMatchObject({
+          phase: 'paused',
+          slot: null,
+          authorized: false,
+          request: null,
+          pending_resume: null,
+          question_id: null
+        });
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          cause: null,
+          hub_phase: 'closed',
+          finished_at: expect.any(Number),
+          continuity: { phase: 'paused', slot: false }
+        });
+        expect(s.attempt().retry ?? null).toBeNull();
+        expect(s.children()).toEqual([]);
+        expect([s.actions, s.lost.late]).toEqual([[], []]);
+      }
+
+      test.each(
+        PHASES.flatMap((phase) => [
+          { phase, human: false, receipt: undefined },
+          { phase, human: true, receipt: undefined },
+          { phase, human: false, receipt: { code: null, signal: 'SIGHUP' } }
+        ])
+      )(
+        'parks an attempt whose window the user closed ($phase, human $human, receipt $receipt)',
+        async ({ phase, human, receipt }) => {
+          const s = await working(phase, {}, human);
+          closeWindow(s, { closed_by: 'user', receipt });
+
+          await s.pass();
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          expectParked(s);
+          expect(s.env.laneAttempt('S2')?.status).toBe('running');
+          expect(s.env.worktree.remove).not.toHaveBeenCalled();
+          s.env.store.setSlots(WS, {
+            slots: 2,
+            expected_revision: s.env.store.snapshot(WS).revision
+          });
+          const result = await s.env.scheduler.resume(WS, s.attempt_id, person);
+          expect(result.ok).toBe(true);
+          expect(s.children()).toMatchObject([
+            { session_id: s.attempt().session_id }
+          ]);
+        }
+      );
+
+      test('parks a window the user closed once the bootstrap it left is released', async () => {
+        const s = await working('work');
+        const left = closeWindow(s, { closed_by: 'user', receipt: RECEIPT });
+        left.waiting();
+
+        await s.pass();
+        const during = s.attempt().status;
+        left.released();
+        await s.pass();
+
+        expect(during).toBe('paused');
+        expectParked(s);
+      });
+
+      test('keeps an attempt the user closed until its issue can be read', async () => {
+        const s = await working('work');
+        const read = s.env.bd.readIssue;
+        s.env.bd.readIssue = async () => {
+          throw new Error('bd is down');
+        };
+        closeWindow(s, { closed_by: 'user' });
+
+        await s.pass();
+        const held = s.attempt();
+        const receipt = readHubRecord(s.dir, 'gone.json', s.attempt_id);
+        s.env.bd.readIssue = read;
+        await s.pass();
+
+        expect(held).toMatchObject({
+          status: 'running',
+          hub_phase: 'recovery_wait'
+        });
+        expect(receipt).toBeNull();
+        expectParked(s);
+      });
+
+      test('ends the limit question of an attempt the user closed, so no quota reset continues it', async () => {
+        const s = await working('conversation');
+        const question = {
+          session_id: s.attempt().session_id || '',
+          q: '0abc1234',
+          launch: 'review-1',
+          text: '한도',
+          at: 1000
+        };
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { leaf_limit_question: question }
+        });
+        closeWindow(s, { closed_by: 'user' });
+
+        await s.pass();
+
+        expectParked(s);
+        expect(s.attempt().leaf_limit_question).toBeNull();
+      });
+
+      test.each(
+        PHASES.flatMap((phase) => [
+          [phase, 'an unconfirmed close', undefined],
+          [phase, 'a failed lookup', undefined],
+          [phase, 'an unconfirmed close', RECEIPT],
+          [phase, 'a failed lookup', RECEIPT]
+        ])
+      )(
+        'protects an attempt in %s with %s until the close is confirmed (receipt %j)',
+        async (phase, answer, receipt) => {
+          const s = await working(/** @type {keyof typeof WORKING} */ (phase));
+          closeWindow(s, {
+            closed_by: 'unconfirmed',
+            receipt: /** @type {any} */ (receipt)
+          });
+          s.lost.down = answer === 'a failed lookup';
+
+          await s.pass();
+          await s.pass();
+          const held = s.attempt();
+          const launched = s.env.launcher.launch.mock.calls.length;
+          Object.assign(s.lost, { down: false, closed_by: 'user' });
+          await s.pass();
+
+          expect(held).toMatchObject({
+            status: 'running',
+            finished_at: null,
+            hub_phase: 'recovery_wait'
+          });
+          expect(launched).toBe(1);
+          expectParked(s);
+        }
+      );
+
+      test.each(LEFT)(
+        'protects an attempt the user closed with %s',
+        async (left) => {
+          const s = await working('work');
+          leave(s, closeWindow(s, { closed_by: 'user' }), left);
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait',
+            continuity: { phase: 'work', slot: true }
+          });
+          expect(s.env.laneAttempt('S2')).toBeUndefined();
+          // An unreadable listing does not say the window is gone.
+          expect(s.lost.asked).toBe(left === 'an unreadable listing' ? 0 : 2);
+        }
+      );
+
+      test("still carries a person's resume to a new window when nobody closed the first", async () => {
+        const s = await stopped();
+        s.ensure.mockImplementationOnce(async () => {
+          closeWindow(s);
+          return { claimed: true };
+        });
+        await s.env.scheduler.resume(WS, s.attempt_id, {
+          ...person,
+          stop_id: s.stop_id
+        });
+
+        await s.pass();
+        await s.env.scheduler.tick(WS);
+
+        expect(s.lost.late).toEqual(['resume']);
+        expect(s.children()).toHaveLength(1);
+      });
+
+      test.each(PHASES)(
+        'leaves a %s window nobody closed in its own recovery',
+        async (phase) => {
+          const s = await working(phase);
+          closeWindow(s);
+          const { phase: before } = s.control();
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait',
+            hub_recovery_reason: 'pane_gone'
+          });
+          expect(s.control().phase).toBe(before);
+        }
+      );
+
+      test.each(PHASES)(
+        'retries a %s attempt nobody closed as before',
+        async (phase) => {
+          const s = await working(phase);
+          closeWindow(s, { receipt: { code: 1, signal: null } });
+
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'retry_wait',
+            hub_phase: 'closed'
+          });
+        }
+      );
+
+      test.each(['a handoff', "a person's resume"])(
+        'drops %s that found the window already closed by the user',
+        async (kind) => {
+          const s = await stopped();
+          s.ensure.mockImplementationOnce(async () => {
+            closeWindow(s, { closed_by: 'user' });
+            return { claimed: true };
+          });
+          if (kind === 'a handoff') {
+            s.links.set('S9', 'closed');
+            await s.pass();
+          } else {
+            await s.env.scheduler.resume(WS, s.attempt_id, {
+              ...person,
+              stop_id: s.stop_id
+            });
+          }
+          const late = [...s.lost.late];
+
+          await s.pass();
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          expect(late).toEqual(['resume']);
+          expect(s.lost.late).toEqual(late);
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            hub_phase: 'closed',
+            continuity: { phase: 'paused', slot: false }
+          });
+          expect(s.attempt().resume_reserved ?? null).toBeNull();
+          expect(s.children()).toEqual([]);
+          expect(s.env.launcher.launch).toHaveBeenCalledTimes(1);
+        }
+      );
+
+      test.each([
+        ['closing', null],
+        ['pausing', 'user']
+      ])(
+        'withdraws an attempt being taken down in %s when its window closes',
+        async (phase, closed_by) => {
+          const s = await working('pausing', {
+            phase,
+            close_reason: 'removed'
+          });
+          closeWindow(s, { closed_by });
+
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            withdrawn: { from_status: expect.any(String) },
+            hub_phase: 'closed'
+          });
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      /**
+       * A window the server asked to end on `evidence` when it goes away.
+       *
+       * @param {Record<string, any>} stop
+       */
+      async function stopping(stop) {
+        const s = await working('work');
+        writeHubRecord(s.dir, 'stop.json', {
+          ...readHubRecord(s.dir, 'owner.json', s.attempt_id),
+          ...stop
+        });
+        return s;
+      }
+      const REJECTED = {
+        evidence: {
+          kind: 'provider_rejection',
+          reason: 'is_error',
+          summary: 'Usage limit reached',
+          outage: {
+            detail: 'usage_limit',
+            message: 'Usage limit reached',
+            scope: 'account',
+            resets_at: null
+          }
+        }
+      };
+
+      test.each([
+        ['a provider rejection', REJECTED],
+        [
+          'a provider wait',
+          {
+            evidence: { kind: 'result_line', line: '대기 · recovery:provider' }
+          }
+        ],
+        [
+          'an account handover',
+          {
+            evidence: { kind: 'claude_continuation' },
+            continuation: { kind: 'account_refusal', at: 1000 }
+          }
+        ],
+        [
+          'an account a person picked',
+          {
+            evidence: { kind: 'claude_continuation' },
+            continuation: { kind: 'manual', account: 'other@example.com' }
+          }
+        ]
+      ])(
+        'parks a window the user closed while the server was ending it for %s',
+        async (_label, stop) => {
+          const s = await stopping(stop);
+          closeWindow(s, { closed_by: 'user' });
+
+          await s.pass();
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          expectParked(s);
+          expect(
+            s.env.store.snapshot(WS).provider_hold.claude?.targets ?? []
+          ).toEqual([]);
+          s.env.store.setSlots(WS, {
+            slots: 2,
+            expected_revision: s.env.store.snapshot(WS).revision
+          });
+          await s.env.scheduler.resume(WS, s.attempt_id, person);
+          expect(s.children()).toMatchObject([
+            { session_id: s.attempt().session_id }
+          ]);
+        }
+      );
+
+      test.each(['unconfirmed', 'down'])(
+        'protects a window the server was ending for a provider rejection while the close is %s',
+        async (answer) => {
+          const s = await stopping(REJECTED);
+          closeWindow(s, { closed_by: 'unconfirmed', receipt: RECEIPT });
+          s.lost.down = answer === 'down';
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait'
+          });
+        }
+      );
+
+      test('holds the provider as before when nobody closed the window the server was ending', async () => {
+        const s = await stopping(REJECTED);
+        closeWindow(s);
+
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          cause: 'provider_outage:usage_limit',
+          hub_phase: 'closed'
+        });
+      });
+
+      test('settles a result line the server was ending the window for although the user closed it', async () => {
+        const s = await stopping({
+          evidence: { kind: 'result_line', line: '대기 · recovery:authority' }
+        });
+        closeWindow(s, { closed_by: 'user' });
+
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'waiting',
+          hub_phase: 'closed',
+          cause_detail: { recovery: { reason: 'authority' } }
+        });
+      });
+
+      /**
+       * A person's resume that waited for a slot. `tried` also prepared it once
+       * the slot freed, and the claim was refused as the window closed.
+       *
+       * @param {boolean} tried
+       * @param {string|null} closed_by
+       */
+      async function reservedResume(tried, closed_by) {
+        const s = await stopped();
+        busySlot(s.env);
+        await s.env.scheduler.resume(WS, s.attempt_id, {
+          ...person,
+          stop_id: s.stop_id,
+          grant: '비밀 허락'
+        });
+        if (tried) {
+          s.ensure.mockImplementationOnce(async () => {
+            closeWindow(s, { closed_by });
+            return { claimed: false };
+          });
+        } else {
+          closeWindow(s, { closed_by });
+        }
+        freeSlot(s.env);
+        // This offers the slot before the pass finds the window gone.
+        await s.env.scheduler.tick(WS);
+        return s;
+      }
+
+      test('drops a reserved resume whose preparation failed as the user closed the window', async () => {
+        const s = await reservedResume(true, 'user');
+        const prepared = s.control();
+
+        await s.pass();
+        await s.pass();
+        await s.env.scheduler.tick(WS);
+
+        expect(prepared).toMatchObject({
+          phase: 'waiting',
+          pending_resume: 'person:' + s.stop_id
+        });
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          hub_phase: 'closed',
+          continuity: { phase: 'paused', slot: false }
+        });
+        expect(s.control().grant).toBeUndefined();
+        expect(s.attempt().resume_reserved ?? null).toBeNull();
+        expect(s.children()).toEqual([]);
+        expect(savedResumes(s.dir)).toEqual([]);
+      });
+
+      test('protects a reserved resume whose preparation failed until the close is confirmed', async () => {
+        const s = await reservedResume(true, 'unconfirmed');
+
+        await s.pass();
+        await s.env.scheduler.tick(WS);
+
+        expect(s.attempt()).toMatchObject({
+          status: 'running',
+          hub_phase: 'recovery_wait'
+        });
+        expect(s.children()).toEqual([]);
+      });
+
+      test.each([
+        ['only waited for a slot when the user closed it', false, 'user'],
+        ['was prepared once when nobody closed it', true, null]
+      ])(
+        'still moves a reserved resume that %s to a new window',
+        async (_label, tried, closed_by) => {
+          const s = await reservedResume(tried, closed_by);
+          const { phase, reason } = s.control();
+
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          // Neither still says that only the slot was missing.
+          expect([phase, reason]).toEqual([
+            'waiting',
+            tried ? 'owner_mismatch' : 'ended'
+          ]);
+          expect(s.attempt().status).toBe('waiting');
+          expect(s.children()).toHaveLength(1);
+        }
+      );
+
+      test('drops a prerequisite return whose preparation failed as the user closed the window', async () => {
+        const s = await stopped({
+          reason: 'prerequisite',
+          linked: { S9: 'open' }
+        });
+        place(s.env, 'S1');
+        s.links.set('S9', 'closed');
+        s.ensure.mockImplementationOnce(async () => {
+          closeWindow(s, { closed_by: 'user' });
+          return { claimed: false };
+        });
+        await s.pass();
+
+        await s.pass();
+        await s.env.scheduler.rescanWaiting(WS);
+        await s.env.scheduler.tick(WS);
+
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          hub_phase: 'closed'
+        });
+        expect(s.children()).toEqual([]);
+      });
+
+      /**
+       * A pause asked of a stop that still names what it waits for.
+       *
+       * @param {string} wait
+       */
+      async function pausingStop(wait) {
+        const s = await stopped();
+        s.rewrite((row) => {
+          if (wait !== 'authority') {
+            delete row.fixes;
+          }
+          Object.assign(row, {
+            wait,
+            position: wait,
+            phase: 'pausing',
+            paused: true
+          });
+        });
+        return s;
+      }
+      const PAUSED_STOPS = ['authority', 'pr', 'deployment'].flatMap((wait) => [
+        { wait, receipt: undefined },
+        { wait, receipt: { code: 1, signal: null } }
+      ]);
+
+      test.each(PAUSED_STOPS)(
+        'protects a pausing stop until its close is confirmed and keeps what it waited for (%j)',
+        async ({ wait, receipt }) => {
+          const s = await pausingStop(wait);
+          closeWindow(s, { closed_by: 'unconfirmed', receipt });
+
+          await s.pass();
+          s.lost.down = true;
+          await s.pass();
+          const held = s.attempt();
+          Object.assign(s.lost, { down: false, closed_by: 'user' });
+          await s.pass();
+
+          expect(held).toMatchObject({
+            status: 'running',
+            finished_at: null,
+            hub_phase: 'recovery_wait'
+          });
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            cause: null,
+            hub_phase: 'closed',
+            continuity: {
+              phase: 'paused',
+              slot: false,
+              wait,
+              stop_id: s.stop_id
+            }
+          });
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      test.each(PAUSED_STOPS)(
+        'pauses a pausing stop whose window nobody closed (%j)',
+        async ({ wait, receipt }) => {
+          const s = await pausingStop(wait);
+          closeWindow(s, { receipt });
+
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            cause: null,
+            hub_phase: 'closed',
+            finished_at: expect.any(Number),
+            continuity: { wait, stop_id: s.stop_id }
+          });
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      test.each([
+        [null, 'waiting', undefined],
+        [null, 'waiting', { code: 1, signal: null }],
+        ['user', 'paused', undefined]
+      ])(
+        'keeps the stop behind a question resumed after a pause (closed by %s: %s, receipt %j)',
+        async (closed_by, status, receipt) => {
+          const s = await stopped();
+          Object.assign(s.screen, {
+            question_id: 'q',
+            event_id: 'asked',
+            fingerprint: 'fp',
+            choices: ['yes'],
+            dialog: 'ordinary',
+            question_state: 'open'
+          });
+          await s.pass();
+          await s.env.scheduler.pause(WS, s.attempt_id);
+          await s.env.scheduler.resume(WS, s.attempt_id, person);
+          const { phase, stop_id } = s.control();
+          closeWindow(s, { closed_by, receipt });
+
+          await s.pass();
+
+          expect(phase).toBe('conversation');
+          expect(s.attempt()).toMatchObject({
+            status,
+            retry: null,
+            hub_phase: 'closed',
+            continuity: { wait: 'authority', stop_id }
+          });
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      /**
+       * Stop the server at the first store write that matches: `applied` keeps
+       * that write, otherwise it is lost.
+       *
+       * @param {Pick<Stopped, 'env'|'pass'>} s
+       * @param {(patch: any) => boolean} matches
+       * @param {boolean} applied
+       */
+      async function crashAt(s, matches, applied) {
+        const { store } = s.env;
+        const write = store.updateAttempt.bind(store);
+        let stopped = false;
+        const spy = vi
+          .spyOn(store, 'updateAttempt')
+          .mockImplementation((workspace, input) => {
+            if (!stopped && matches(input.patch)) {
+              stopped = true;
+              if (applied) {
+                write(workspace, input);
+              }
+            }
+            if (stopped) {
+              throw new Error('server stopped');
+            }
+            return write(workspace, input);
+          });
+        await s.pass().catch(() => {});
+        spy.mockRestore();
+        expect(stopped).toBe(true);
+        return s.env.restart();
+      }
+
+      test.each([
+        [
+          'the window was recorded as closed',
+          (/** @type {any} */ patch) =>
+            patch.hub_phase === 'closed' && !patch.continuity,
+          true
+        ],
+        [
+          'the control record was closed',
+          (/** @type {any} */ patch) => patch.continuity?.phase === 'closed',
+          false
+        ]
+      ])(
+        'finishes the close of a finished window after a restart once %s',
+        async (_label, matches, applied) => {
+          const s = await delivered('pr', REFUSED_CLOSE);
+          closeWindow(s);
+          const restarted = await crashAt(s, matches, applied);
+          const left = s.attempt();
+
+          await restarted.reconcileInteractiveSessions(WS);
+          const { revision } = s.env.store.snapshot(WS);
+          await restarted.reconcileInteractiveSessions(WS);
+
+          expect(left).toMatchObject({
+            hub_phase: 'closed',
+            continuity: { phase: 'closing' }
+          });
+          expect(s.control()).toMatchObject({ active: false, phase: 'closed' });
+          expect(s.attempt()).toMatchObject({
+            status: 'done',
+            hub_phase: 'closed',
+            continuity: { phase: 'closed' }
+          });
+          expect(s.env.store.snapshot(WS).revision).toBe(revision);
+        }
+      );
+
+      test('finishes a withdrawal after a restart between the closed window and its record', async () => {
+        const s = await working('pausing', {
+          phase: 'closing',
+          close_reason: 'removed'
+        });
+        closeWindow(s);
+        const restarted = await crashAt(
+          s,
+          (patch) => patch.hub_phase === 'closed',
+          true
+        );
+
+        await restarted.reconcileInteractiveSessions(WS);
+
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          withdrawn: { from_status: expect.any(String) },
+          continuity: { phase: 'closed' }
+        });
+      });
+
+      test('leaves a PR wait whose window closed alone after a restart', async () => {
+        const s = await delivered('pr');
+        closeWindow(s);
+        await s.pass();
+        const restarted = s.env.restart();
+        const { revision } = s.env.store.snapshot(WS);
+        const look = vi.spyOn(s.env.launcher, 'paneAlive');
+        look.mockClear();
+
+        await restarted.reconcileInteractiveSessions(WS);
+
+        expect(s.env.store.snapshot(WS).revision).toBe(revision);
+        expect(look).not.toHaveBeenCalled();
+        expect(s.control()).toMatchObject({ active: true, phase: 'waiting' });
+      });
+
+      test.each([
+        ['work', undefined],
+        ['resuming', undefined],
+        ['work', REJECTED]
+      ])(
+        'gives the queue the same pause as the record after a restart between the two (%s, stop %j)',
+        async (phase, stop) => {
+          const s = await working(/** @type {keyof typeof WORKING} */ (phase));
+          if (stop) {
+            writeHubRecord(s.dir, 'stop.json', {
+              ...readHubRecord(s.dir, 'owner.json', s.attempt_id),
+              ...stop
+            });
+          }
+          closeWindow(s, { closed_by: 'user' });
+          const restarted = await crashAt(
+            s,
+            (patch) => patch.continuity?.phase === 'paused',
+            false
+          );
+          const between = [s.control().phase, s.attempt().continuity];
+
+          await restarted.reconcileInteractiveSessions(WS);
+          await restarted.tick(WS);
+
+          expect(between).toMatchObject(['paused', { phase, slot: true }]);
+          expectParked(s);
+          expect(s.env.laneAttempt('S2')?.status).toBe('running');
+        }
+      );
     });
 
     describe('a person reserved to continue', () => {
