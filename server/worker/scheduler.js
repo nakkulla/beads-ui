@@ -515,6 +515,7 @@ import {
   providerWaitResumeSchedule
 } from './wait-judgment.js';
 import * as default_work_recovery_policy from './work-recovery-policy.js';
+import { owesClaimRelease } from './worker-claim.js';
 import { workerHub } from './worker-delivery.js';
 import {
   createWorkerSession,
@@ -1356,7 +1357,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
  *   ensureWorkerClaim?: ReturnType<typeof import('./bd-metadata.js').createBdMetadata>['ensureWorkerClaim'],
  *   proveLegacyClaim?: ReturnType<typeof import('./bd-metadata.js').createBdMetadata>['proveLegacyClaim'],
- *   releaseWorkerClaim?: (bead_id:string,actor:string,current?:()=>boolean)=>Promise<boolean>,
+ *   releaseWorkerClaim?: (bead_id:string,actor:string,current?:()=>boolean)=>Promise<'released'|'not_held'|'unknown'>,
  *   readStatus: (bead_id: string) => Promise<string|null>,
  *   comment?: (bead_id: string, text: string) => Promise<unknown>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
@@ -2487,13 +2488,27 @@ export function createScheduler(deps) {
             if (!admitted.ok) {
               return admitted.reason || false;
             }
-            return (
-              await claimBeadForDispatch(
-                liveRoot,
-                attempt.bead_id,
-                attempt.attempt_id
-              )
-            ).claimed;
+            const { attempt_id, bead_id } = attempt;
+            const { claimed: owned } = await claimBeadForDispatch(
+              liveRoot,
+              bead_id,
+              attempt_id
+            );
+            // The periodic pass never touches a bead with an open window, so
+            // a claim this refusal left unconfirmed is settled here. One the
+            // window already held stays with it.
+            const record = deps.store.snapshot(liveRoot).attempts[attempt_id];
+            if (
+              !owned &&
+              record?.worker_claim === 'pending' &&
+              owesClaimRelease(record)
+            ) {
+              await releaseBeadClaim(bead_id, {
+                workspace: liveRoot,
+                attempt_id
+              });
+            }
+            return owned;
           }
         })
       : null;
@@ -9723,9 +9738,15 @@ export function createScheduler(deps) {
       if (!currentOwner(q)) {
         return { claimed: false, status: null, reason: 'claim_cancelled' };
       }
+      // A reserved child names the failure it resumes only on its reservation.
+      const reservation = q.attempt_failure_resumes?.[bead_id]?.reservation;
+      const source =
+        reservation?.child_attempt_id === attempt_id
+          ? q.attempts[reservation.failed_attempt_id]
+          : parent;
       let actor =
         attempt?.claim_actor ||
-        (parent?.bead_id === bead_id ? parent.claim_actor : null) ||
+        (source?.bead_id === bead_id ? source.claim_actor : null) ||
         'bdui-' + attempt_id;
       let expected;
       if (prerequisite && !attempt.claim_actor && !parent.claim_actor) {
@@ -9764,14 +9785,22 @@ export function createScheduler(deps) {
           actor = local;
         }
       }
-      if (!currentOwner(deps.store.snapshot(workspace))) {
+      const ready = deps.store.snapshot(workspace);
+      if (!currentOwner(ready)) {
         return { claimed: false, status: null, reason: 'claim_cancelled' };
       }
+      // From here bd may hold this claim whatever happens to the server, so the
+      // record says so first (UI-rh8q). That includes a bead already claimed
+      // under this name, which needs no write.
+      const recorded = ready.attempts[attempt_id];
+      const worker_claim =
+        recorded.worker_claim === 'written' ? 'written' : 'pending';
       if (
-        !attempt.claim_actor &&
+        (recorded.claim_actor !== actor ||
+          recorded.worker_claim !== worker_claim) &&
         !deps.store.updateAttempt(workspace, {
           attempt_id,
-          patch: { claim_actor: actor }
+          patch: { claim_actor: actor, worker_claim }
         }).ok
       ) {
         return { claimed: false, status: null };
@@ -9872,29 +9901,31 @@ export function createScheduler(deps) {
     }
     try {
       if (deps.bd.releaseWorkerClaim) {
-        const actor =
+        const record =
           attempt &&
-          deps.store.snapshot(attempt.workspace).attempts[attempt.attempt_id]
-            ?.claim_actor;
-        if (
-          actor &&
-          attempt &&
-          (await deps.bd.releaseWorkerClaim(bead_id, actor, () => {
-            const live = deps.store.snapshot(attempt.workspace);
-            const current = latestImplementationAttempt(live, bead_id);
-            return (
-              current?.attempt_id === attempt.attempt_id &&
-              current.worker_claim === 'written' &&
-              current.claim_actor === actor &&
-              !(
-                current.continuity &&
-                ['paused', 'pausing'].includes(current.continuity.phase)
-              )
-            );
-          }))
-        ) {
-          markWorkerClaimReleased(attempt);
+          deps.store.snapshot(attempt.workspace).attempts[attempt.attempt_id];
+        const actor = record?.claim_actor;
+        if (!attempt || !actor || !owesClaimRelease(record)) {
+          return;
         }
+        const verdict = await deps.bd.releaseWorkerClaim(bead_id, actor, () => {
+          const live = deps.store.snapshot(attempt.workspace);
+          const current = latestImplementationAttempt(live, bead_id);
+          return (
+            current?.attempt_id === attempt.attempt_id &&
+            owesClaimRelease(current) &&
+            current.claim_actor === actor &&
+            !(
+              current.continuity &&
+              ['paused', 'pausing'].includes(current.continuity.phase)
+            )
+          );
+        });
+        if (verdict === 'unknown') {
+          log('bead claim release unconfirmed for %s', bead_id);
+          return;
+        }
+        markWorkerClaimReleased(attempt);
         return;
       }
       if ((await deps.bd.readStatus(bead_id)) !== 'in_progress') {
@@ -9917,10 +9948,10 @@ export function createScheduler(deps) {
   }
 
   /**
-   * Move a `written` worker claim to `released` on the attempt that took it
-   * (spec D2). A record that never carried the Worker's own claim is left
-   * alone: the field says who wrote the `in_progress`, and a session's own
-   * claim is not this engine's to describe.
+   * Move an owed worker claim to `released` on the attempt that took it (spec
+   * D2) once bd no longer shows it. A record that never carried the Worker's
+   * own claim is left alone: the field says who wrote the `in_progress`, and a
+   * session's own claim is not this engine's to describe.
    *
    * @param {{ workspace: string, attempt_id: string }|null|undefined} attempt
    */
@@ -9931,7 +9962,7 @@ export function createScheduler(deps) {
     const record = deps.store.snapshot(attempt.workspace).attempts?.[
       attempt.attempt_id
     ];
-    if (!record || record.worker_claim !== 'written') {
+    if (!owesClaimRelease(record)) {
       return;
     }
     deps.store.updateAttempt(attempt.workspace, {
@@ -14418,18 +14449,19 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} attempt_id
    * @param {any} attempt
+   * @param {boolean} [unopened_lane] - {@link sessionLaneOpened} proved that no
+   * window of this session-lane attempt ever opened.
    */
-  async function disposeDeadAttempt(workspace, attempt_id, attempt) {
+  async function disposeDeadAttempt(
+    workspace,
+    attempt_id,
+    attempt,
+    unopened_lane = false
+  ) {
     const unstarted = attempt.started_at == null && attempt.pid == null;
     const interrupted_dispatch =
-      unstarted &&
-      !attempt.agy_review_launch_id &&
-      !attempt.session_id &&
-      isImplementationSource(attempt) &&
-      attempt.exec !== 'session' &&
-      attempt.transport !== 'hub' &&
-      !attempt.disposition &&
-      !attempt.external_conflict;
+      isInterruptedDispatch(attempt) &&
+      (attempt.exec !== 'session' || unopened_lane);
     const bead_id = attempt.bead_id;
     // The hook assets come down AFTER the disposition, never before it
     // (UI-1xcd §4). They now carry the push record the settlement below reads,
@@ -14482,19 +14514,10 @@ export function createScheduler(deps) {
         }
       }
       if (interrupted_dispatch) {
-        if (attempt.worker_claim === 'written') {
+        if (owesClaimRelease(attempt)) {
           await releaseBeadClaim(bead_id, { workspace, attempt_id });
         }
-        // The queue entry and worktree still belong to the next dispatch.
-        deps.store.updateAttempt(workspace, {
-          attempt_id,
-          patch: {
-            status: 'superseded',
-            cause: 'dispatch_interrupted',
-            finished_at: now(),
-            serial_lane_id: null
-          }
-        });
+        closeInterruptedDispatch(workspace, attempt_id);
       } else {
         handback_parent_id = await disposeDeadAttemptSettlement(
           workspace,
@@ -14522,6 +14545,84 @@ export function createScheduler(deps) {
     if (typeof handback_parent_id === 'string') {
       await continueHandedBackPark(workspace, bead_id, handback_parent_id);
     }
+  }
+
+  /**
+   * Whether a dead attempt's record stops short of any launch.
+   *
+   * @param {any} attempt
+   */
+  function isInterruptedDispatch(attempt) {
+    return (
+      attempt.started_at == null &&
+      attempt.pid == null &&
+      !attempt.agy_review_launch_id &&
+      !attempt.session_id &&
+      isImplementationSource(attempt) &&
+      attempt.transport !== 'hub' &&
+      !attempt.disposition &&
+      !attempt.external_conflict
+    );
+  }
+
+  /**
+   * End a start that reached no process or window. Its queue entry and worktree
+   * still belong to the next dispatch. A claim it still owes keeps the record in
+   * the queue, where {@link settleStaleWorkerClaims} finds it.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   */
+  function closeInterruptedDispatch(workspace, attempt_id) {
+    deps.store.updateAttempt(workspace, {
+      attempt_id,
+      patch: {
+        status: 'superseded',
+        cause: 'dispatch_interrupted',
+        finished_at: now(),
+        serial_lane_id: null
+      }
+    });
+  }
+
+  /**
+   * Whether a session-lane attempt the listing found gone ever had a window
+   * (UI-rh8q). Only the hub transport records an opening before it opens, so
+   * only there does a missing record say that nothing opened.
+   *
+   * @param {string} workspace
+   * @param {any} attempt
+   * @returns {Promise<boolean|null>} Null while a window of the bead is open or
+   * the windows cannot be listed, so nothing may start over it yet.
+   */
+  async function sessionLaneOpened(workspace, attempt) {
+    const q = deps.store.snapshot(workspace);
+    const { attempt_id, bead_id, interactive } = attempt;
+    if (
+      process.env.BDUI_LOCAL_WORKER_TRANSPORT !== 'hub' ||
+      !isInterruptedDispatch(attempt) ||
+      attempt.transport ||
+      attempt.process_identity ||
+      interactive?.pane_id ||
+      interactive?.tmux_window ||
+      Object.values(q.interactive_sessions).some(
+        (record) => record.attempt_id === attempt_id
+      )
+    ) {
+      return true;
+    }
+    const listed = await deps.interactiveLauncher
+      ?.listPanesExtended(SESSION_LANE_PANE_MARKER, true)
+      .catch(() => null);
+    return !listed?.ok ||
+      listed.rows.some(
+        (row) =>
+          row.dead === '0' &&
+          (row.key === bead_id ||
+            q.attempts[row.attempt_id ?? '']?.bead_id === bead_id)
+      )
+      ? null
+      : false;
   }
 
   /** @param {Attempt} attempt */
@@ -15701,7 +15802,23 @@ export function createScheduler(deps) {
         } else if (current.kind === 'review_session') {
           await disposeDeadReviewSession(workspace, d.attempt_id, current);
         } else if (current.exec === 'session') {
-          await disposeDeadSessionLane(workspace, d.attempt_id, current);
+          const opened = await sessionLaneOpened(workspace, current);
+          if (
+            opened === null ||
+            claimed.has(current.bead_id) ||
+            pausing.has(d.attempt_id) ||
+            !isDeepStrictEqual(
+              deps.store.snapshot(workspace).attempts[d.attempt_id],
+              current
+            )
+          ) {
+            continue;
+          }
+          if (opened) {
+            await disposeDeadSessionLane(workspace, d.attempt_id, current);
+          } else {
+            await disposeDeadAttempt(workspace, d.attempt_id, current, true);
+          }
         } else {
           await disposeDeadAttempt(workspace, d.attempt_id, current);
         }
@@ -29696,8 +29813,16 @@ export function createScheduler(deps) {
   const STALE_CLAIM_SETTLE_MAX = 20;
 
   /**
-   * Attempt statuses whose session is over and whose Worker-written claim is
-   * therefore owed back (spec D2). Everything except a live `running`
+   * The first owed claim a full pass had no room for, per workspace. The next
+   * pass starts there, so claims it cannot release never starve those behind.
+   *
+   * @type {Map<string, string>}
+   */
+  const stale_claim_cursor = new Map();
+
+  /**
+   * Attempt statuses whose session is over and whose Worker claim is therefore
+   * owed back (spec D2). Everything except a live `running`
    * session, an unspawned `pending`, and `done` — a delivered attempt's bead is
    * `resolved` or beyond, and its status is the delivery's business.
    *
@@ -29720,17 +29845,20 @@ export function createScheduler(deps) {
    * (harness-reduction spec D2).
    *
    * The claim's ordinary release rides {@link releaseBeadClaim} on the
-   * termination path. That path can be skipped exactly once: the process dies
-   * between the claim write and the spawn, or `bd` is unreachable at the moment
-   * the attempt ends. Either leaves a bead invisible to `bd ready` with nothing
-   * on screen saying why, which is the failure mode the field exists to close.
+   * termination path. That path can be skipped: the process dies between the
+   * claim write and the spawn, or `bd` is unreachable at the moment the attempt
+   * ends. Either leaves a bead invisible to `bd ready` with nothing on screen
+   * saying why, which is the failure mode the field exists to close.
    *
    * NARROW BY CONSTRUCTION — five conditions, all of them evidence rather than
-   * inference: this attempt wrote the claim, it is terminal, no live sibling of
+   * inference: this attempt owes the claim, it is terminal, no live sibling of
    * the same bead could still own it, the bead is STILL `in_progress`, and it
    * carries no `pr_url` (a delivered bead's status is the delivery's business,
    * not this pass's). A bead with no attempt record is never scanned — there
    * would be no ownership evidence to stand on.
+   *
+   * A settled bead that reads `open` gets one ordinary pass here. Its reopening
+   * may be older than this pass, with no bd change left to raise one (UI-rh8q).
    *
    * @param {string} workspace
    */
@@ -29752,16 +29880,23 @@ export function createScheduler(deps) {
         live_beads.add(a.bead_id);
       }
     }
+    const cursor = stale_claim_cursor.get(workspace);
+    stale_claim_cursor.delete(workspace);
+    const start = Math.max(
+      0,
+      attempts.findIndex(([attempt_id]) => attempt_id === cursor)
+    );
     let settled = 0;
-    for (const [attempt_id, attempt] of attempts) {
-      if (settled >= STALE_CLAIM_SETTLE_MAX) {
-        return;
-      }
+    let reopened = false;
+    for (const [attempt_id, attempt] of [
+      ...attempts.slice(start),
+      ...attempts.slice(0, start)
+    ]) {
       const a = /** @type {any} */ (attempt);
-      if (!a || a.worker_claim !== 'written') {
-        continue;
-      }
-      if (!WORKER_CLAIM_RECLAIMABLE_STATUSES.has(a.status)) {
+      if (
+        !owesClaimRelease(a) ||
+        !WORKER_CLAIM_RECLAIMABLE_STATUSES.has(a.status)
+      ) {
         continue;
       }
       if (
@@ -29773,57 +29908,69 @@ export function createScheduler(deps) {
       ) {
         continue;
       }
+      if (settled >= STALE_CLAIM_SETTLE_MAX) {
+        stale_claim_cursor.set(workspace, attempt_id);
+        break;
+      }
       settled += 1;
       try {
-        if ((await deps.bd.readStatus(a.bead_id)) !== 'in_progress') {
-          // Somebody already moved it; the record is simply stale.
-          markWorkerClaimReleased({ workspace, attempt_id });
-          continue;
-        }
-        if (typeof deps.bd.readMetadata === 'function') {
-          const pr_url = await deps.bd.readMetadata(a.bead_id, 'pr_url');
-          if (typeof pr_url === 'string' && pr_url.length > 0) {
-            continue;
+        let status = await deps.bd.readStatus(a.bead_id);
+        if (status === 'in_progress') {
+          if (typeof deps.bd.readMetadata === 'function') {
+            const pr_url = await deps.bd.readMetadata(a.bead_id, 'pr_url');
+            if (typeof pr_url === 'string' && pr_url.length > 0) {
+              continue;
+            }
           }
-        }
-        if (deps.bd.releaseWorkerClaim) {
-          if (
-            !a.claim_actor ||
-            a.continuity?.phase === 'paused' ||
-            !(await deps.bd.releaseWorkerClaim(a.bead_id, a.claim_actor, () => {
-              const latest = latestImplementationAttempt(
-                deps.store.snapshot(workspace),
-                a.bead_id
+          if (deps.bd.releaseWorkerClaim) {
+            if (!a.claim_actor || a.continuity?.phase === 'paused') {
+              continue;
+            }
+            const verdict = await deps.bd.releaseWorkerClaim(
+              a.bead_id,
+              a.claim_actor,
+              () => {
+                const latest = latestImplementationAttempt(
+                  deps.store.snapshot(workspace),
+                  a.bead_id
+                );
+                return (
+                  latest?.attempt_id === attempt_id &&
+                  latest.claim_actor === a.claim_actor &&
+                  owesClaimRelease(latest) &&
+                  latest.status === a.status &&
+                  !claimed.has(a.bead_id) &&
+                  !hubWindowPending(latest)
+                );
+              }
+            );
+            if (verdict === 'unknown') {
+              log('stale worker claim release unconfirmed for %s', a.bead_id);
+              continue;
+            }
+            status = await deps.bd.readStatus(a.bead_id);
+          } else {
+            await deps.bd.setStatus(a.bead_id, 'open');
+            status = await deps.bd.readStatus(a.bead_id);
+            if (status !== 'open') {
+              log(
+                'stale worker claim release readback mismatch for %s: got %o',
+                a.bead_id,
+                status
               );
-              return (
-                latest?.attempt_id === attempt_id &&
-                latest.claim_actor === a.claim_actor &&
-                latest.worker_claim === 'written' &&
-                latest.status === a.status &&
-                !claimed.has(a.bead_id) &&
-                !hubWindowPending(latest)
-              );
-            }))
-          ) {
-            continue;
+              continue;
+            }
           }
-        } else {
-          await deps.bd.setStatus(a.bead_id, 'open');
-        }
-        const readback = await deps.bd.readStatus(a.bead_id);
-        if (readback !== 'open') {
-          log(
-            'stale worker claim release readback mismatch for %s: got %o',
-            a.bead_id,
-            readback
-          );
-          continue;
         }
         markWorkerClaimReleased({ workspace, attempt_id });
         notifyChanged(workspace);
+        reopened ||= status === 'open';
       } catch (err) {
         log('stale worker claim release failed for %s: %o', a.bead_id, err);
       }
+    }
+    if (reopened) {
+      await tick(workspace);
     }
   }
 
@@ -31136,9 +31283,8 @@ export function createScheduler(deps) {
           exec_restore_values,
           spec_review_stale: !!adm.stale,
           quickfix_lane,
-          // The claim transition starts at `pending` (spec D2): the write is
-          // attempted only AFTER this record lands, so the release duty exists
-          // from the record's birth even if the process dies between the two.
+          // The claim transition starts at `pending` (spec D2). It owes nothing
+          // yet: the claim itself adds the name the release duty stands on.
           worker_claim: 'pending',
           ...(worktree_setup !== null ? { worktree_setup } : {}),
           serial_lane_id,
@@ -31203,7 +31349,7 @@ export function createScheduler(deps) {
             finished_at: now()
           }
         });
-        if (current.worker_claim === 'written') {
+        if (owesClaimRelease(current)) {
           await releaseBeadClaim(bead_id, { workspace, attempt_id });
         }
         removeGuardHook(workspace, attempt_id);
@@ -34333,7 +34479,7 @@ export function createScheduler(deps) {
     const refused = deps.store.snapshot(input.workspace).attempts?.[
       input.attempt_id
     ];
-    if (refused && refused.worker_claim === 'written') {
+    if (owesClaimRelease(refused)) {
       await releaseBeadClaim(input.bead_id, {
         workspace: input.workspace,
         attempt_id: input.attempt_id
@@ -41325,16 +41471,28 @@ export function createScheduler(deps) {
       if (!claim.claimed) {
         const reason = claim.reason || 'bead_claim_failed';
         removeGuardHook(workspace, new_attempt_id);
-        if (
-          reason === 'claim_readback_failed' ||
-          reason === 'claim_write_failed'
-        ) {
+        const failed =
+          reason === 'claim_readback_failed' || reason === 'claim_write_failed';
+        if (failed) {
           deps.store.updateAttempt(workspace, {
             attempt_id: new_attempt_id,
             patch: { status: 'failed', cause: reason, finished_at: now() }
           });
-        } else {
+        }
+        const child = () =>
+          deps.store.snapshot(workspace).attempts[new_attempt_id];
+        if (owesClaimRelease(child())) {
+          await releaseBeadClaim(bead_id, {
+            workspace,
+            attempt_id: new_attempt_id
+          });
+        }
+        if (!failed) {
           deps.store.rollbackUnstartedAttempt(workspace, new_attempt_id);
+          const kept = child();
+          if (kept?.status === 'running' && owesClaimRelease(kept)) {
+            closeInterruptedDispatch(workspace, new_attempt_id);
+          }
         }
         claimed.delete(bead_id);
         recordSkipReason(workspace, bead_id, reason);

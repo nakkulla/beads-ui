@@ -7085,6 +7085,37 @@ describe('same-session conversation return (UI-nuwy)', () => {
       }
     );
 
+    test('창을 연 채 선점을 풀고 선행을 기다린다', async () => {
+      const env = await prepare();
+      const { attempt_id } = env.attempt();
+      const claim_actor = 'bdui-' + attempt_id;
+      const live = liveIssues({
+        [id]: {
+          status: 'in_progress',
+          assignee: claim_actor,
+          dependencies: env.root.dependencies
+        },
+        [target]: { status: 'in_progress' }
+      });
+      live.attach(env.bd);
+      env.store.updateAttempt(WS, {
+        attempt_id,
+        patch: { claim_actor, worker_claim: 'written' }
+      });
+
+      await env.reconcile();
+
+      expect(env.panes.rows).toHaveLength(1);
+      expect(live.writes).toEqual([
+        { kind: 'release', id, actor: claim_actor }
+      ]);
+      expect(env.attempt()).toMatchObject({
+        status: 'waiting',
+        cause: 'prerequisite_unmet',
+        worker_claim: 'released'
+      });
+    });
+
     test.each([true, false])(
       '인계 중단 뒤 확인한 관계부터 잇는다 · check %s',
       async (checked) => {
@@ -59896,6 +59927,48 @@ describe('session lane (UI-lbm5)', () => {
     }
   );
 
+  test.each([
+    ['gives back a claim it could not confirm', 'released', 'open'],
+    ['keeps the claim it already held', 'written', 'in_progress']
+  ])(
+    'refusing to continue an open window %s',
+    async (_name, worker_claim, status) => {
+      const { env, attempt_id, screen, idle } = await continuousLane(false);
+      const actor = env.laneAttempt('S1').claim_actor;
+      const live = liveIssues({
+        S1: { status, assignee: status === 'open' ? '' : actor }
+      });
+      live.attach(env.bd);
+      env.store.updateAttempt(WS, {
+        attempt_id,
+        patch: { worker_claim: /** @type {any} */ (worker_claim) }
+      });
+      await env.scheduler.pause(WS, attempt_id);
+      idle();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      screen.generation++;
+      screen.turn = 'second';
+      if (status === 'open') {
+        live.faults.lose_claim_readback = true;
+      } else {
+        Object.assign(env.bd, {
+          ensureWorkerClaim: async () => ({
+            claimed: false,
+            reason: 'claim_read_failed'
+          })
+        });
+      }
+
+      await env.scheduler.resume(WS, attempt_id);
+
+      expect(env.laneAttempt('S1').worker_claim).toBe(worker_claim);
+      expect(live.issues.S1.status).toBe(status);
+      expect(live.writes.map(({ kind }) => kind)).toEqual(
+        status === 'open' ? ['claim', 'release'] : []
+      );
+    }
+  );
+
   test.each([false, true])(
     'hands the attempt permission hook to a continuous claude window (human %s)',
     async (human) => {
@@ -74438,5 +74511,947 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
 
     expect(env.record()).not.toHaveProperty('startup_wait');
     expect(env.record()).not.toHaveProperty('startup_advance_count');
+  });
+});
+
+/**
+ * Issues as consecutive servers share them: the real claim adapter over a bd
+ * that outlives a restart. A test cuts the server off inside one claim write,
+ * or bends one release, and reads what reached bd in `writes`.
+ *
+ * @param {Record<string, Record<string, any> & { status: string, assignee?: string }>} seed
+ */
+function liveIssues(seed) {
+  /** @type {Record<string, { id: string, status: string, assignee: string, dependencies: any[], metadata: Record<string, string> }>} */
+  const issues = {};
+  /** @type {Record<string, any>} */
+  const config = {};
+  /** @type {Array<{ kind: 'claim'|'release', id: string, actor: string }>} */
+  const writes = [];
+  const faults = {
+    down: false,
+    refuse_release: false,
+    down_after_release: false,
+    lose_claim_readback: false
+  };
+  /** @type {{ claiming: null|(() => any), claimed: null|(() => any) }} */
+  const hooks = { claiming: null, claimed: null };
+  let lost_reads = 0;
+  for (const [id, { status, assignee = '', ...rest }] of Object.entries(seed)) {
+    issues[id] = {
+      id,
+      status,
+      assignee,
+      dependencies: rest.dependencies ?? [],
+      metadata: { route: 'quick_fix', ...rest.metadata }
+    };
+    config[id] = Object.defineProperties(
+      { ...rest },
+      {
+        status: { enumerable: true, get: () => issues[id].status },
+        ready: {
+          enumerable: true,
+          get: () => {
+            if (faults.down) {
+              throw new Error('bd is down');
+            }
+            return issues[id].status === 'open';
+          }
+        }
+      }
+    );
+  }
+  const refused = { code: 1, stdout: '', stderr: 'refused' };
+  const adapter = createBdMetadata({
+    requireCapability: async () => ({ ok: true }),
+    run: async (args) => {
+      const id = args[1];
+      const issue = issues[id];
+      const actor = args[args.indexOf('--actor') + 1];
+      const kind = args.includes('--assignee') ? 'release' : 'claim';
+      if (faults.down) {
+        return refused;
+      }
+      if (kind === 'claim') {
+        await hooks.claiming?.();
+      }
+      writes.push({ kind, id, actor });
+      if (
+        (kind === 'release' && faults.refuse_release) ||
+        (issue.assignee && issue.assignee !== actor)
+      ) {
+        return refused;
+      }
+      if (kind === 'release') {
+        Object.assign(issue, { status: 'open', assignee: '' });
+        faults.down = faults.down_after_release;
+      } else {
+        Object.assign(issue, { status: 'in_progress', assignee: actor });
+        lost_reads = faults.lose_claim_readback ? 1 : 0;
+        await hooks.claimed?.();
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+    runJson: /** @type {any} */ (
+      async (/** @type {string} */ _family, /** @type {string[]} */ args) => {
+        if (faults.down || lost_reads > 0) {
+          lost_reads = 0;
+          throw new Error('bd did not answer');
+        }
+        return { ok: true, data: { ...issues[args[1]] } };
+      }
+    )
+  });
+  return {
+    issues,
+    config,
+    writes,
+    faults,
+    hooks,
+    /** @param {any} bd */
+    attach(bd) {
+      Object.assign(bd, {
+        readIssue: adapter.readIssue,
+        readStatus: adapter.readStatus,
+        ensureWorkerClaim: adapter.ensureWorkerClaim,
+        releaseWorkerClaim: adapter.releaseWorkerClaim
+      });
+    },
+    /**
+     * Resolves when the server dies inside the next claim write, right before
+     * or right after bd applied it.
+     *
+     * @param {'claiming'|'claimed'} point
+     * @returns {Promise<void>}
+     */
+    cutAt(point) {
+      return new Promise((resolve) => {
+        hooks[point] = () => {
+          hooks[point] = null;
+          resolve();
+          return new Promise(() => {});
+        };
+      });
+    }
+  };
+}
+
+describe('claims an interrupted start leaves behind (UI-rh8q)', () => {
+  const BEAD = 'UI-1';
+  const CUT = 'UI-1-1798128000000-2';
+  const PRIOR = 'UI-1-1798128000000-1';
+  const HEAD = 'a'.repeat(40);
+  const BASE = 'b'.repeat(40);
+
+  /**
+   * A server over live issues whose restart keeps the queue, the history and
+   * bd, and forgets everything else.
+   *
+   * @param {ReturnType<typeof liveIssues>} live
+   * @param {Record<string, any>} [extra]
+   */
+  function claimEnv(live, extra = {}) {
+    let at = 1798129000000;
+    const env = setup({
+      config: live.config,
+      store: makeQueueStore({
+        timeline: createBeadTimeline({ workspace_root: WS })
+      }),
+      probePid: () => ({ alive: false, started_at: null }),
+      now: () => at,
+      ...extra
+    });
+    live.attach(env.bd);
+    return {
+      ...env,
+      restart() {
+        at += 60_000;
+        return env.restart();
+      },
+      /** @param {string} attempt_id */
+      record(attempt_id) {
+        return env.store.readAttempt(
+          WS,
+          attempt_id.replace(/-\d+-\d+$/, ''),
+          attempt_id
+        );
+      }
+    };
+  }
+
+  /**
+   * The durable record of a start the previous server never finished.
+   *
+   * @param {any} store
+   * @param {Record<string, any>} [patch]
+   */
+  function seedStart(store, patch = {}) {
+    const attempt_id = patch.attempt_id ?? CUT;
+    const appended = store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: {
+        attempt_id,
+        bead_id: attempt_id.replace(/-\d+-\d+$/, ''),
+        repo: '/repo',
+        status: 'running',
+        started_at: null,
+        pid: null,
+        claim_actor: 'bdui-' + attempt_id,
+        worker_claim: 'pending',
+        ...patch
+      }
+    });
+    expect(appended.ok).toBe(true);
+  }
+
+  /** An earlier session of the bead that stopped with its claim given back. */
+  const stopped_session = {
+    attempt_id: PRIOR,
+    runner: 'claude',
+    model: 'opus',
+    effort: 'high',
+    claude_account: 'active@example.com',
+    session_id: 'session-1',
+    target_base: 'main',
+    base_oid: BASE,
+    head_oid: HEAD,
+    started_at: 500,
+    finished_at: 900,
+    worker_claim: 'released'
+  };
+  const failed_session = {
+    ...stopped_session,
+    status: 'failed',
+    cause: 'session_failed:is_error'
+  };
+  const waiting_session = {
+    ...stopped_session,
+    status: 'waiting',
+    cause: 'prerequisite_unmet',
+    cause_detail: {
+      summary: '대기 · blocks:UI-9',
+      blockers: [{ id: 'UI-9', rig: null, status: 'open' }],
+      bead_status: 'in_progress'
+    }
+  };
+
+  /**
+   * A bead whose waiting session returns on the next pass: its prerequisite
+   * is closed and its worktree still holds the recorded HEAD.
+   *
+   * @param {ReturnType<typeof liveIssues>} live
+   */
+  function returningEnv(live) {
+    const env = claimEnv(live, {
+      resolveBase: async () => ({ ok: true, base: 'main', base_oid: BASE })
+    });
+    env.worktree.removeIfDiscardable.mockResolvedValue({
+      ok: false,
+      state: 'unique',
+      reason: null,
+      removed: false,
+      cause: 'dirty_unique',
+      owned: true,
+      identity: {
+        worktree_realpath: '/wt/UI-1',
+        branch: BEAD,
+        head_sha: HEAD,
+        base_oid: BASE,
+        status_digest: 'c'.repeat(64)
+      },
+      summary: {
+        staged_count: 1,
+        unstaged_count: 1,
+        untracked_count: 0,
+        branch_ahead: 0,
+        head_ahead: 0
+      }
+    });
+    seedStart(env.store, waiting_session);
+    seedQueue(env.store, [BEAD]);
+    return env;
+  }
+
+  /** @param {any} env */
+  function attemptIds(env) {
+    return Object.keys(env.store.snapshot(WS).attempts);
+  }
+
+  test.each(/** @type {const} */ (['claiming', 'claimed']))(
+    'starts the bead once more after the server dies at %s',
+    async (point) => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const env = claimEnv(live);
+      seedQueue(env.store, [BEAD]);
+      const dead = live.cutAt(point);
+      void env.scheduler.tick(WS);
+      await dead;
+      const [cut] = attemptIds(env);
+      const restarted = env.restart();
+
+      await restarted.reconcile(WS);
+      await restarted.reconcile(WS);
+
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+      expect(env.record(cut)).toMatchObject({
+        status: 'superseded',
+        cause: 'dispatch_interrupted',
+        worker_claim: 'released'
+      });
+      expect(live.issues[BEAD].assignee).not.toBe('bdui-' + cut);
+    }
+  );
+
+  test('starts the bead once more after the server dies past the written claim', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    const setMetadata = env.bd.setMetadata.bind(env.bd);
+    const dead = new Promise((resolve) => {
+      vi.spyOn(env.bd, 'setMetadata').mockImplementationOnce(() => {
+        resolve(undefined);
+        env.bd.setMetadata = setMetadata;
+        return new Promise(() => {});
+      });
+    });
+    void env.scheduler.tick(WS);
+    await dead;
+    const [cut] = attemptIds(env);
+    const claim = env.record(cut)?.worker_claim;
+    const restarted = env.restart();
+
+    await restarted.reconcile(WS);
+    await restarted.reconcile(WS);
+
+    expect(claim).toBe('written');
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test.each(/** @type {const} */ (['pending', 'written', 'released']))(
+    'starts the bead once more after a release cut off with its record %s',
+    async (worker_claim) => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const env = claimEnv(live);
+      seedQueue(env.store, [BEAD]);
+      seedStart(env.store, { worker_claim });
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+      expect(env.record(CUT)).toMatchObject({
+        status: 'superseded',
+        worker_claim: 'released'
+      });
+    }
+  );
+
+  test.each(/** @type {const} */ (['pending', 'written']))(
+    'releases a %s claim on the pass after a refused release',
+    async (worker_claim) => {
+      const live = liveIssues({
+        [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+      });
+      const env = claimEnv(live);
+      seedQueue(env.store, [BEAD]);
+      seedStart(env.store, { worker_claim });
+      live.faults.refuse_release = true;
+
+      await env.scheduler.reconcile(WS);
+      const held = env.store.snapshot(WS).attempts[CUT];
+      const early = [...env.runner.spawnOrder];
+      live.faults.refuse_release = false;
+      await env.scheduler.reconcile(WS);
+
+      expect(held).toMatchObject({ status: 'superseded', worker_claim });
+      expect(early).toEqual([]);
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+    }
+  );
+
+  test('starts the bead on the pass that confirms an earlier release', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    seedStart(env.store);
+    live.faults.down_after_release = true;
+
+    await env.scheduler.reconcile(WS);
+    const early = [...env.runner.spawnOrder];
+    live.faults.down = false;
+    live.faults.down_after_release = false;
+    await env.scheduler.reconcile(WS);
+
+    expect(early).toEqual([]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('reaches a serial head behind twenty claims it cannot release', async () => {
+    const blocked = Array.from({ length: 20 }, (_row, index) => `PR-${index}`);
+    const live = liveIssues({
+      ...Object.fromEntries(
+        blocked.map((id) => [
+          id,
+          {
+            status: 'in_progress',
+            assignee: `bdui-${id}-1798128000000-1`,
+            metadata: { pr_url: 'https://github.com/o/r/pull/1' }
+          }
+        ])
+      ),
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live);
+    seedLanes(env.store, { s1: [BEAD] });
+    for (const id of blocked) {
+      seedStart(env.store, {
+        attempt_id: `${id}-1798128000000-1`,
+        status: 'failed',
+        worker_claim: 'written'
+      });
+    }
+    seedStart(env.store, { status: 'superseded' });
+
+    await env.scheduler.reconcile(WS);
+    await env.scheduler.reconcile(WS);
+
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('restarts a serial head before the bead behind it', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT },
+      'UI-2': { status: 'open' }
+    });
+    const env = claimEnv(live);
+    seedLanes(env.store, { s1: [BEAD, 'UI-2'] });
+    seedStart(env.store, { serial_lane_id: 's1' });
+    await env.scheduler.reconcile(WS);
+    await env.scheduler.tick(WS);
+    const early = [...env.runner.spawnOrder];
+    env.runner.finish(BEAD, { success: true });
+    await flush();
+    await flush();
+    live.issues[BEAD].status = 'closed';
+
+    env.store.forceSettlePrWait(WS, { bead_id: BEAD, merge_sha: HEAD });
+    await env.scheduler.tick(WS);
+
+    expect(early).toEqual([BEAD]);
+    expect(env.runner.spawnOrder).toEqual([BEAD, 'UI-2']);
+  });
+
+  test('gives back a claim whose readback a live server lost', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    live.faults.lose_claim_readback = true;
+
+    await env.scheduler.tick(WS);
+    live.faults.lose_claim_readback = false;
+    const [failed] = attemptIds(env);
+    const record = env.record(failed);
+    const { status, assignee } = live.issues[BEAD];
+    const resumed = await env.scheduler.resume(WS, failed, {
+      continuation: 'fresh_current',
+      job_retry_authorized: true
+    });
+
+    expect(record).toMatchObject({
+      status: 'failed',
+      cause: 'claim_readback_failed',
+      worker_claim: 'released'
+    });
+    expect({ status, assignee }).toEqual({ status: 'open', assignee: '' });
+    expect(resumed).toMatchObject({ ok: true });
+  });
+
+  test('records an unconfirmed claim before a failed attempt resumes in bd', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedStart(env.store, failed_session);
+    seedQueue(env.store, [BEAD]);
+    /** @type {any} */
+    let recorded = null;
+    live.hooks.claiming = () => {
+      recorded = Object.values(env.store.snapshot(WS).attempts).at(-1);
+    };
+
+    await env.scheduler.resume(WS, PRIOR, { job_retry_authorized: true });
+
+    expect(recorded).toMatchObject({
+      resumed_from: PRIOR,
+      claim_actor: 'bdui-' + PRIOR,
+      worker_claim: 'pending'
+    });
+  });
+
+  test('keeps a claim unwritten when its record cannot be saved', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    const updateAttempt = env.store.updateAttempt.bind(env.store);
+    vi.spyOn(env.store, 'updateAttempt').mockImplementation(
+      (workspace, input) =>
+        input.patch.worker_claim === 'pending'
+          ? {
+              ok: false,
+              conflict: false,
+              queue: env.store.snapshot(workspace)
+            }
+          : updateAttempt(workspace, input)
+    );
+
+    await env.scheduler.tick(WS);
+
+    expect(live.writes).toEqual([]);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('starts the bead once more after a failed attempt resume is cut off', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedStart(env.store, failed_session);
+    seedQueue(env.store, [BEAD]);
+    const dead = live.cutAt('claimed');
+    void env.scheduler.resume(WS, PRIOR, { job_retry_authorized: true });
+    await dead;
+    const restarted = env.restart();
+
+    await restarted.reconcile(WS);
+    await restarted.reconcile(WS);
+
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+    expect(env.record(PRIOR)).toMatchObject({ status: 'failed' });
+  });
+
+  test('starts the bead once more after a waiting attempt return is cut off', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'open' },
+      'UI-9': { status: 'closed' }
+    });
+    const env = returningEnv(live);
+    /** @type {any} */
+    let recorded = null;
+    live.hooks.claiming = () => {
+      recorded ??= Object.values(env.store.snapshot(WS).attempts).at(-1);
+    };
+    const dead = live.cutAt('claimed');
+    void env.scheduler.tick(WS);
+    await dead;
+    const restarted = env.restart();
+
+    await restarted.reconcile(WS);
+    await restarted.reconcile(WS);
+
+    expect(recorded).toMatchObject({
+      resumed_from: PRIOR,
+      claim_actor: 'bdui-' + PRIOR,
+      worker_claim: 'pending'
+    });
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('gives back the claim of a return cancelled while it was written', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'open' },
+      'UI-9': { status: 'closed' }
+    });
+    const env = returningEnv(live);
+    live.hooks.claimed = () => {
+      env.store.setAutoAdvance(WS, false);
+    };
+
+    await env.scheduler.tick(WS);
+
+    expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+    expect(attemptIds(env)).toEqual([PRIOR]);
+    expect(env.record(PRIOR)).toMatchObject(waiting_session);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('keeps a cancelled return until its claim is given back', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'open' },
+      'UI-9': { status: 'closed' }
+    });
+    const env = returningEnv(live);
+    live.hooks.claimed = () => {
+      env.store.setAutoAdvance(WS, false);
+      live.faults.refuse_release = true;
+    };
+
+    await env.scheduler.tick(WS);
+    const held = Object.values(env.store.snapshot(WS).attempts).at(-1);
+    const before = live.issues[BEAD].status;
+    live.faults.refuse_release = false;
+    await env.scheduler.reconcile(WS);
+
+    expect(held).toMatchObject({
+      resumed_from: PRIOR,
+      status: 'superseded',
+      worker_claim: 'pending'
+    });
+    expect(before).toBe('in_progress');
+    expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+    expect(env.record(PRIOR)).toMatchObject(waiting_session);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  describe('a reserved resume of a failed attempt', () => {
+    /**
+     * A session that failed on its own, and the server that died right after
+     * its reserved child claimed the bead.
+     *
+     * @param {ReturnType<typeof liveIssues>} live
+     * @param {(env: any, failed_id: string) => void} [arrange]
+     */
+    async function cutResume(live, arrange) {
+      const env = claimEnv(live, {
+        verifyOk: false,
+        workRecoveryPolicy: {
+          ...work_recovery_policy,
+          workRecoveryReady: () => false
+        }
+      });
+      seedQueue(env.store, [BEAD]);
+      await env.scheduler.tick(WS);
+      const [failed_id] = attemptIds(env);
+      env.runner.eventsFor(BEAD).emit('session_id', 'session-1');
+      arrange?.(env, failed_id);
+      const dead = live.cutAt('claimed');
+      env.runner.finish(BEAD, {
+        success: false,
+        reason: 'is_error',
+        exit: 23,
+        summary: 'implementation error'
+      });
+      await dead;
+      const [, child_id] = attemptIds(env);
+      return { env, failed_id, child_id };
+    }
+
+    test('returns its claim to the failed attempt when the reservation ends', async () => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const { env, failed_id, child_id } = await cutResume(live);
+      const child = env.record(child_id);
+      const { fingerprints } =
+        env.store.snapshot(WS).attempt_failure_resumes[BEAD];
+      const failed = env.record(failed_id);
+      const restarted = env.restart();
+
+      env.store.clearAttemptFailureResume(WS, {
+        bead_id: BEAD,
+        child_attempt_id: child_id
+      });
+      await restarted.reconcile(WS);
+      await restarted.tick(WS);
+
+      expect(child).toMatchObject({
+        claim_actor: 'bdui-' + failed_id,
+        worker_claim: 'pending'
+      });
+      expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+      expect(attemptIds(env)).toEqual([failed_id]);
+      expect(env.record(failed_id)).toEqual({
+        ...failed,
+        status: 'failed',
+        claim_actor: 'bdui-' + failed_id,
+        worker_claim: 'released'
+      });
+      expect(env.store.snapshot(WS).attempt_failure_resumes[BEAD]).toEqual({
+        fingerprints,
+        reservation: null
+      });
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+    });
+
+    test('continues under its owed claim after a restart', async () => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const { env, failed_id, child_id } = await cutResume(live);
+      const append = vi.spyOn(env.store, 'appendAttempt');
+      const restarted = env.restart();
+
+      await restarted.reconcile(WS);
+      await restarted.tick(WS);
+
+      const again = append.mock.results[0]?.value.queue.attempts[child_id];
+      expect(again).toMatchObject({
+        claim_actor: 'bdui-' + failed_id,
+        worker_claim: 'pending'
+      });
+      expect(env.runner.spawnOrder).toEqual([BEAD, BEAD]);
+      expect(env.record(child_id)).toMatchObject({
+        status: 'running',
+        resumed_from: failed_id,
+        worker_claim: 'written'
+      });
+    });
+
+    test('claims under its own name after a failure that recorded none', async () => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const { env, failed_id, child_id } = await cutResume(
+        live,
+        (server, attempt_id) => {
+          server.store.updateAttempt(WS, {
+            attempt_id,
+            patch: { claim_actor: undefined, worker_claim: null }
+          });
+          Object.assign(live.issues[BEAD], { status: 'open', assignee: '' });
+        }
+      );
+      const restarted = env.restart();
+
+      env.store.clearAttemptFailureResume(WS, { bead_id: BEAD });
+      const returned = env.record(failed_id);
+      await restarted.reconcile(WS);
+
+      expect(returned).toMatchObject({
+        claim_actor: 'bdui-' + child_id,
+        worker_claim: 'pending'
+      });
+      expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+    });
+  });
+
+  describe('a session lane cut off before its window', () => {
+    /**
+     * @param {{ transport?: string, attempt?: Record<string, any>, rows?: any[] }} [input]
+     */
+    function laneEnv(input = {}) {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', input.transport ?? 'hub');
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const panes = { ok: true, rows: input.rows ?? [] };
+      const launcher = {
+        listPanesExtended: vi.fn(async (/** @type {string} */ marker) =>
+          marker !== SESSION_LANE_PANE_MARKER
+            ? { ok: true, rows: [] }
+            : panes.ok
+              ? { ok: true, rows: [...panes.rows] }
+              : { ok: false, error: 'hub is down' }
+        ),
+        paneAlive: vi.fn(async () => 'dead'),
+        launch: vi.fn(async (/** @type {any} */ launch) => {
+          const row = {
+            key: BEAD,
+            attempt_id: launch.attempt_id,
+            pane: 'w1:p7',
+            dead: '0',
+            mux: 'herdr',
+            session: 'hub',
+            window: BEAD,
+            cwd: launch.cwd,
+            agent_running: '1',
+            agent_attention: ''
+          };
+          panes.rows.push(row);
+          return {
+            session: 'launched',
+            placement: 'inquiry',
+            tmux_session: 'hub',
+            tmux_window: BEAD,
+            mux: 'herdr',
+            pane_id: row.pane
+          };
+        }),
+        killWindow: vi.fn(async () => ({ ok: true }))
+      };
+      const live = liveIssues({
+        [BEAD]: {
+          status: 'in_progress',
+          assignee: 'bdui-' + CUT,
+          labels: ['worker-ineligible']
+        }
+      });
+      const env = claimEnv(live, { interactiveLauncher: launcher });
+      seedQueue(env.store, [BEAD]);
+      seedStart(env.store, { exec: 'session', ...input.attempt });
+      return { ...env, live, launcher, panes };
+    }
+
+    test('opens its window once on a server that records every opening', async () => {
+      const env = laneEnv();
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+      expect(env.record(CUT)).toMatchObject({
+        status: 'superseded',
+        cause: 'dispatch_interrupted',
+        worker_claim: 'released'
+      });
+    });
+
+    test.each([
+      [
+        'a window number',
+        {
+          attempt: {
+            interactive: {
+              pane_id: '%5',
+              tmux_session: 'hub',
+              tmux_window: BEAD
+            }
+          }
+        }
+      ],
+      ['a session id', { attempt: { session_id: 'session-1' } }],
+      ['a start time', { attempt: { started_at: 500 } }],
+      ['another way of opening windows', { transport: 'tmux' }]
+    ])('leaves the attempt to a person after %s', async (_name, input) => {
+      const env = laneEnv(input);
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(env.launcher.launch).not.toHaveBeenCalled();
+      expect(env.record(CUT)).toMatchObject({
+        status: 'failed',
+        cause: 'session_exited',
+        worker_claim: 'released'
+      });
+      expect(env.live.issues[BEAD].status).toBe('open');
+    });
+
+    test('waits while the window list cannot be read', async () => {
+      const env = laneEnv();
+      await env.scheduler.reconcile(WS);
+      env.panes.ok = false;
+
+      await env.scheduler.reconcile(WS);
+
+      expect(env.launcher.launch).not.toHaveBeenCalled();
+      expect(env.record(CUT)).toMatchObject({
+        status: 'running',
+        worker_claim: 'pending'
+      });
+    });
+
+    test('waits while a window of the bead is open', async () => {
+      const env = laneEnv();
+      await env.scheduler.reconcile(WS);
+      env.panes.rows.push({
+        key: BEAD,
+        pane: '%9',
+        dead: '0',
+        mux: 'tmux',
+        session: 'hub',
+        window: BEAD,
+        cwd: '/wt/UI-1'
+      });
+
+      await env.scheduler.reconcile(WS);
+
+      expect(env.launcher.launch).not.toHaveBeenCalled();
+      expect(env.record(CUT)?.status).toBe('running');
+    });
+  });
+
+  test("gives back an unconfirmed claim under a parent attempt's name", async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + PRIOR }
+    });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    seedStart(env.store, { claim_actor: 'bdui-' + PRIOR });
+
+    await env.scheduler.reconcile(WS);
+
+    expect(live.writes[0]).toEqual({
+      kind: 'release',
+      id: BEAD,
+      actor: 'bdui-' + PRIOR
+    });
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test.each([
+    'person',
+    'bdui-operator',
+    'bdui-UI-1-review',
+    'bdui-UI-12-1798128000000-1'
+  ])(
+    'leaves an unconfirmed claim under the name %s to its person',
+    async (claim_actor) => {
+      const live = liveIssues({
+        [BEAD]: { status: 'in_progress', assignee: claim_actor }
+      });
+      const env = claimEnv(live);
+      seedQueue(env.store, [BEAD]);
+      seedStart(env.store, { claim_actor });
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(live.writes).toEqual([]);
+      expect(live.issues[BEAD]).toMatchObject({
+        status: 'in_progress',
+        assignee: claim_actor
+      });
+      expect(env.runner.spawnOrder).toEqual([]);
+    }
+  );
+
+  test('closes the record alone when someone else holds the bead', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'person' }
+    });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    seedStart(env.store);
+
+    await env.scheduler.reconcile(WS);
+
+    expect(live.writes).toEqual([]);
+    expect(env.record(CUT)?.worker_claim).toBe('released');
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test.each([
+    [
+      'a live attempt',
+      /** @param {any} env */ (env) =>
+        seedStart(env.store, {
+          attempt_id: 'UI-1-1798128000000-9',
+          pid: 4242,
+          started_at: 1000
+        }),
+      true
+    ],
+    [
+      'an open window',
+      /** @param {any} env */ (env) =>
+        env.store.updateAttempt(WS, {
+          attempt_id: CUT,
+          patch: { transport: 'hub', hub_phase: 'live' }
+        }),
+      false
+    ],
+    [
+      'a discard',
+      /** @param {any} env */ (env) => seedActiveDiscard(env.store, BEAD, CUT),
+      false
+    ]
+  ])('writes nothing to bd beside %s', async (_name, arrange, alive) => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live, {
+      probePid: () => ({ alive, started_at: 1000 })
+    });
+    seedStart(env.store, { status: 'failed' });
+    arrange(env);
+
+    await env.scheduler.reconcile(WS);
+
+    expect(live.writes).toEqual([]);
+    expect(env.record(CUT)?.worker_claim).toBe('pending');
   });
 });

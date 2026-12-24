@@ -6397,6 +6397,20 @@ describe('lane model candidate eligibility (UI-4tud §4.2)', () => {
     expect(lanes.runnable[0].reason).toBe('🔒 blocked · ⛔ not_ready (A-9)');
   });
 
+  test('says another owner is at work instead of the claimed status code', () => {
+    const lanes = buildLanes(
+      [
+        workspace({
+          queue: [{ bead_id: 'A-1' }],
+          admission: { 'A-1': { reason: 'not_ready:in_progress', at: 1 } }
+        })
+      ],
+      [state()]
+    );
+
+    expect(lanes.queue[0].reason).toBe('⛔ 다른 담당이 진행 중');
+  });
+
   test('keeps the admission badge alone when the row carries no reason', () => {
     const lanes = buildLanes(
       [

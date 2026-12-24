@@ -174,3 +174,26 @@ test.each([
 
   expect(shown).toEqual({ label: '시작 요청 접수', detail, busy: true });
 });
+
+test('says another owner is at work while a start waits for it', () => {
+  const requests = createLaunchRequests();
+  const queue = {
+    ...waiting,
+    launch_feedback: {
+      B: {
+        operation: 'start',
+        feedback_id: 'first',
+        stage: 'waiting',
+        reason: 'not_ready:in_progress'
+      }
+    }
+  };
+
+  const shown = notice(requests, queue);
+
+  expect(shown).toEqual({
+    label: '시작 대기',
+    detail: '다른 담당이 진행 중',
+    busy: false
+  });
+});

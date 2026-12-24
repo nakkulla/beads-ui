@@ -90,7 +90,7 @@ const DELIVERY_METADATA_KEYS = Object.freeze([
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
  *   ensureWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean,expected?:{updated_at:string}) => Promise<{claimed:true}|{claimed:false,reason:string}>,
  *   proveLegacyClaim: (id:string,actor:string,updated_at:string,start:number,end:number) => Promise<boolean>,
- *   releaseWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<boolean>,
+ *   releaseWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<'released'|'not_held'|'unknown'>,
  *   readStatus: (bead_id: string) => Promise<string|null>,
  *   readIssue: (bead_id: string) => Promise<Record<string, any>>,
  *   findIssue: (bead_id: string) => Promise<Record<string, any>|null>,
@@ -275,22 +275,32 @@ export function createBdMetadata(deps = {}) {
       };
     },
     /**
+     * Give one claim back and say what bd shows afterwards. The write runs at
+     * most once here; its own answer decides nothing, because a lost or failed
+     * reply can follow a committed write.
+     *
      * @param {string} bead_id
      * @param {string} actor
      * @param {()=>boolean} [current]
+     * @returns {Promise<'released'|'not_held'|'unknown'>} `not_held` when this
+     * actor holds no claim, `unknown` when bd could not be read, the claim
+     * still stands, or the caller stopped being the owner.
      */
     async releaseWorkerClaim(bead_id, actor, current = () => true) {
-      const issue = await adapter.readIssue(bead_id);
-      if (
-        issue.id !== bead_id ||
-        !actor ||
-        issue.status !== 'in_progress' ||
-        issue.assignee !== actor ||
-        !current()
-      ) {
-        return false;
+      const readHeld = async () => {
+        const issue = await adapter.readIssue(bead_id).catch(() => null);
+        return issue?.id === bead_id
+          ? issue.status === 'in_progress' && issue.assignee === actor
+          : null;
+      };
+      const held = await readHeld();
+      if (held === false) {
+        return 'not_held';
       }
-      const result = await run(
+      if (held === null || !actor || !current()) {
+        return 'unknown';
+      }
+      await run(
         [
           'update',
           bead_id,
@@ -307,16 +317,8 @@ export function createBdMetadata(deps = {}) {
         ],
         opts,
         current
-      );
-      if (result.code !== 0) {
-        return false;
-      }
-      const released = await adapter.readIssue(bead_id);
-      return (
-        released.id === bead_id &&
-        released.status === 'open' &&
-        !released.assignee
-      );
+      ).catch(() => null);
+      return (await readHeld()) === false ? 'released' : 'unknown';
     },
     /**
      * A non-zero bd exit MUST surface as a throw — callers (workflow_mode
