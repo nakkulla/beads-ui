@@ -73,10 +73,7 @@ function setup(spawnImpl, overrides = {}) {
   const health = createProviderHealth({
     store,
     accountCatalog: {},
-    notify: {
-      providerRecovered: vi.fn(),
-      providerAutoResumeDisarmed: vi.fn()
-    },
+    notify: { providerChanged: vi.fn() },
     onPending: vi.fn(async () => ({ resumed_beads: [], refusals: [] })),
     tick: vi.fn(async () => {}),
     repo: '/repo',

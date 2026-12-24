@@ -84,6 +84,7 @@ import { createLockManager } from './locks.js';
 import { resolveExecSettings } from './policy.js';
 import * as processController from './process-controller.js';
 import { createProviderHealth } from './provider-health.js';
+import { createFakeChannel } from './provider-notices-fixture.js';
 import { RETRY_DELAYS_MS } from './queue-hold.js';
 import {
   TERMINAL_ATTEMPT_STATUSES,
@@ -2206,7 +2207,12 @@ describe('scheduler retired cleanup diagnosis compatibility (UI-ckgr)', () => {
   });
 });
 
-afterEach(() => {
+/** The channels one test opened, so its last post lands before the teardown. */
+/** @type {Array<ReturnType<typeof createFakeChannel>>} */
+const open_channels = [];
+
+afterEach(async () => {
+  await Promise.all(open_channels.splice(0).map((channel) => channel.idle()));
   delete process.env.XDG_STATE_HOME;
   try {
     removeTempDir(tmp_state);
@@ -2930,6 +2936,32 @@ function setup(opts) {
     slots: opts.slots ?? 2
   });
   return { store, runner, bd, verify, worktree, scheduler, restart, usage };
+}
+
+/**
+ * The real notifier of one store, posting to a fake `#beads-worker` (UI-r7q6).
+ * It starts with whatever the store already holds, as a server start does.
+ *
+ * @param {any} store
+ * @param {Parameters<typeof createFakeChannel>[0]} [options]
+ */
+function providerChannel(store, options = {}) {
+  const channel = createFakeChannel({ now: () => 1000, ...options });
+  open_channels.push(channel);
+  return {
+    ...channel,
+    notify: channel.start().join(WS, store),
+    /** @param {any} next_store */
+    restart: (next_store) => channel.start().join(WS, next_store),
+    /** The kind and the mention of every post, oldest first. */
+    async kinds() {
+      await channel.idle();
+      return channel.posts.map((post) => [
+        post.text.split(' ')[1],
+        post.mention
+      ]);
+    }
+  };
 }
 
 /** A finite runner that records the exit independently from its pane. */
@@ -17953,14 +17985,16 @@ describe('scheduler provider hold and recovery', () => {
   });
 
   test('keeps a live disabled-access failure on its account while other accounts dispatch', async () => {
-    const notify = { providerHoldEntered: vi.fn() };
+    const store = makeQueueStore();
+    const channel = providerChannel(store);
     const env = setup({
+      store,
       config: {
         B1: { claude_account: 'held@example.com' },
         B2: { claude_account: 'healthy@example.com' }
       },
       slots: 1,
-      notify,
+      notify: channel.notify,
       ...accountDeps({
         accountCatalog: {
           ...accountDeps().accountCatalog,
@@ -18009,41 +18043,31 @@ describe('scheduler provider hold and recovery', () => {
     expect(queue.auto_resume_pending).toEqual([]);
     expect(queue.admission.B2).toBeUndefined();
     expect(env.runner.spawnOrder).toEqual(['B1', 'B2']);
-    expect(notify.providerHoldEntered).toHaveBeenCalledWith(
-      expect.objectContaining({
-        kind: 'usage_limit',
-        detail: 'access_disabled',
-        account: 'held@example.com'
-      })
-    );
+    expect((await channel.kinds()).filter(([, mention]) => mention)).toEqual([
+      ['🚀', true],
+      ['🚨', true],
+      ['🚀', true]
+    ]);
   });
 
-  test('names the held account by email and alias in the hold notice', async () => {
-    const notify = { providerHoldEntered: vi.fn() };
+  test('posts a wait for the account whose limit stopped a run', async () => {
+    const store = makeQueueStore();
+    const channel = providerChannel(store, {
+      accounts: [
+        {
+          key: 'held@example.com',
+          number: 1,
+          email: 'held@example.com',
+          alias: 'work'
+        }
+      ]
+    });
     const env = setup({
       config: { B1: { claude_account: 'held@example.com' } },
       slots: 1,
-      notify,
-      ...accountDeps({
-        accountCatalog: {
-          ...accountDeps().accountCatalog,
-          listClaude: vi.fn(async () => ({
-            ok: true,
-            accounts: [
-              {
-                key: 'held@example.com',
-                number: 1,
-                email: 'held@example.com',
-                alias: 'work'
-              }
-            ]
-          })),
-          readClaude: vi.fn(async (email) => ({
-            ok: true,
-            account: { email, status: 'ok', windows: [] }
-          }))
-        }
-      })
+      store,
+      notify: channel.notify,
+      ...accountDeps()
     });
     seedQueue(env.store, ['B1']);
     await env.scheduler.tick(WS);
@@ -18055,22 +18079,27 @@ describe('scheduler provider hold and recovery', () => {
         {
           type: 'result',
           is_error: true,
-          api_error_status: 403,
-          result:
-            'Your organization has disabled Claude subscription access for Claude Code'
+          api_error_status: 429,
+          result: "You've hit your session limit"
         }
       ]
     });
     await flush();
 
-    expect(notify.providerHoldEntered).toHaveBeenCalledWith(
-      expect.objectContaining({ account: 'held@example.com (work)' })
-    );
+    expect(await channel.kinds()).toEqual([
+      ['🚀', true],
+      ['⏳', false]
+    ]);
+    expect(channel.posts[1].text.split('\n')).toEqual([
+      '🤖 ⏳ 공급자 대기 — Claude · held@example.com (work) 사용량 한도',
+      '· repo · B1'
+    ]);
   });
 
   test('switches a usage-limited attempt to the first eligible account in allow list order', async () => {
     const append = vi.fn();
-    const providerRecovered = vi.fn();
+    const store = makeQueueStore();
+    const channel = providerChannel(store);
     const rows = [
       {
         key: 'old@example.com',
@@ -18146,7 +18175,8 @@ describe('scheduler provider hold and recovery', () => {
       accountCatalog,
       resolveCswapPath: () => '/bin/cswap',
       timeline: { append },
-      notify: { providerRecovered }
+      store,
+      notify: channel.notify
     });
     allowSwitchAccounts(env.store, 'claude', [
       'old@example.com',
@@ -18198,12 +18228,22 @@ describe('scheduler provider hold and recovery', () => {
         (target) => target.account === 'old@example.com'
       )
     ).toBeDefined();
-    expect(providerRecovered).toHaveBeenCalledWith(
-      expect.objectContaining({
-        switched_from: 'old@example.com',
-        switched_to: 'candidate-one@example.com'
-      })
-    );
+    await channel.idle();
+    expect(
+      channel.posts
+        .map((post) => post.text.split('\n'))
+        .filter((lines) => lines.join().includes('B1'))
+    ).toEqual([
+      [
+        expect.stringContaining('🚀 시작'),
+        '리포: repo',
+        '실행: claude opus / high / default'
+      ],
+      [
+        '🤖 🔀 계정 전환 — Claude · old@example.com → candidate-one@example.com',
+        '· repo · B1 · 사용량 한도'
+      ]
+    ]);
     expect(append).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: 'provider_recovered',
@@ -19603,6 +19643,38 @@ describe('scheduler provider hold and recovery', () => {
     expect(cold.store.snapshot(WS).auto_resume_pending).toEqual([]);
   });
 
+  test.each([
+    ['a person clicked', '🚀', { job_retry_authorized: true }],
+    ['the Worker resumed by itself', '✅', null]
+  ])(
+    'posts a Claude review that %s as %s (UI-r7q6)',
+    async (_name, kind, click) => {
+      const env = claudeReviewFixture();
+      env.health.register(WS, {
+        canResumeClaudeReview: env.scheduler.canResumeClaudeReview
+      });
+      await env.hold();
+      env.health.stop(WS);
+      const store = makeQueueStore();
+      const channel = providerChannel(store);
+      const { scheduler } = setup({
+        ...env.options,
+        store,
+        providerHealth: undefined,
+        notify: channel.notify
+      });
+      store.setAutoAdvance(WS, true);
+
+      if (click) {
+        await scheduler.resume(WS, env.attempt_id, click);
+      } else {
+        await scheduler.consumeProviderAutoResume(WS);
+      }
+
+      expect((await channel.kinds()).at(-1)).toEqual([kind, kind === '🚀']);
+    }
+  );
+
   test.each(['consume', 'before spawn'])(
     'restores the Claude review hold when the candidate fills at %s and recovers on reset',
     async (stage) => {
@@ -20232,6 +20304,34 @@ describe('scheduler provider hold and recovery', () => {
     }
   );
 
+  test.each([
+    ['a person clicked', '🚀', { job_retry_authorized: true }],
+    ['the Worker resumed by itself', '✅', null]
+  ])(
+    'posts a Codex Agy review that %s as %s (UI-r7q6)',
+    async (_name, kind, click) => {
+      const env = codexReviewRecoveryFixture();
+      await env.scheduler.reconcile(WS);
+      settleCodexReviewCandidate(env);
+      const store = makeQueueStore();
+      const channel = providerChannel(store);
+      const { scheduler } = setup({
+        ...env.options,
+        store,
+        notify: channel.notify
+      });
+      store.setAutoAdvance(WS, true);
+
+      if (click) {
+        await scheduler.resume(WS, env.attempt_id, click);
+      } else {
+        await scheduler.consumeProviderAutoResume(WS);
+      }
+
+      expect((await channel.kinds()).at(-1)).toEqual([kind, kind === '🚀']);
+    }
+  );
+
   test.each([false, true])(
     'recovers a consuming Codex Agy reservation only before an execution request (%s)',
     async (requested) => {
@@ -20392,17 +20492,10 @@ describe('scheduler provider hold and recovery', () => {
   /**
    * @param {'failed'|'reported'|'dead'|'historical'} source
    * @param {'valid'|'missing'|'duplicate'|'wrong'|'unreadable'} slot_match
-   * @param {{providerHoldEntered: ReturnType<typeof vi.fn>}} [notify]
    * @param {'unmatched'|'implement'|'codex'} [leaf_mode]
    * @param {any[]} [recorded]
    */
-  async function agyRecoveryFixture(
-    source,
-    slot_match,
-    notify,
-    leaf_mode,
-    recorded
-  ) {
+  async function agyRecoveryFixture(source, slot_match, leaf_mode, recorded) {
     const slot = {
       name: 'first',
       account: 'FIRST@example.test',
@@ -20477,7 +20570,6 @@ describe('scheduler provider hold and recovery', () => {
             : { claude_account: 'parent@example.test' })
         }
       },
-      notify,
       now: () => clock.now,
       sessionLog: createSessionLog(),
       probePid: () => ({ alive: false, started_at: null }),
@@ -20616,13 +20708,7 @@ describe('scheduler provider hold and recovery', () => {
         );
       onTestFinished(() => matching.mockRestore());
 
-      const env = await agyRecoveryFixture(
-        'reported',
-        'valid',
-        undefined,
-        undefined,
-        raw
-      );
+      const env = await agyRecoveryFixture('reported', 'valid', undefined, raw);
 
       const hold = env.store.snapshot(WS).provider_hold;
       expect(hold.agy?.targets[0]).toMatchObject({
@@ -20630,28 +20716,6 @@ describe('scheduler provider hold and recovery', () => {
         attempt_ids: [env.id]
       });
       expect(hold.claude).toBeUndefined();
-    }
-  );
-
-  test.each([
-    [true, ['spare@example.test'], true],
-    [false, ['spare@example.test'], undefined],
-    [true, [], undefined]
-  ])(
-    'announces agy review candidate probing with auto-switch=%s and accounts=%j',
-    async (auto_switch, accounts, expected) => {
-      const providerHoldEntered = vi.fn();
-      __setLimitPolicySettingsForTest({ agy: { auto_switch, accounts } });
-      onTestFinished(__resetLimitPolicySettingsForTest);
-
-      await agyRecoveryFixture('reported', 'valid', { providerHoldEntered });
-
-      expect(providerHoldEntered).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ runner: 'agy', cross_runner: true })
-      );
-      expect(providerHoldEntered.mock.calls[0][0].cross_candidate_probe).toBe(
-        expected
-      );
     }
   );
 
@@ -20703,12 +20767,7 @@ describe('scheduler provider hold and recovery', () => {
   test.each(/** @type {const} */ (['unmatched', 'implement', 'codex']))(
     'resumes the parent session once after agy recovery (%s)',
     async (mode) => {
-      const env = await agyRecoveryFixture(
-        'reported',
-        'valid',
-        undefined,
-        mode
-      );
+      const env = await agyRecoveryFixture('reported', 'valid', mode);
       const source = env.store.providerHolds.findBy({
         runner: 'agy',
         kind: 'usage_limit',
@@ -21334,55 +21393,6 @@ describe('scheduler provider hold and recovery', () => {
       })
     );
   });
-
-  test.each([
-    { runner: 'claude', switching: true },
-    { runner: 'claude', switching: false },
-    { runner: 'codex', switching: true },
-    { runner: 'codex', switching: false }
-  ])(
-    'announces candidate probing according to the $runner leaf switch policy ($switching)',
-    async ({ runner, switching }) => {
-      const notify = { providerHoldEntered: vi.fn() };
-      const env = setup({
-        config: { B1: {} },
-        slots: 1,
-        notify,
-        ...accountDeps()
-      });
-      seedProviderAttempt(env.store, 'leaf-held', 'B1', {
-        runner: runner === 'claude' ? 'codex' : 'claude'
-      });
-      const account = runner === 'claude' ? 'leaf@example.com' : 'codex-two';
-      env.store.setProviderLimitPolicy(WS, {
-        expected_revision: env.store.snapshot(WS).revision,
-        runner,
-        patch: {
-          mode: switching ? 'switch' : 'wait',
-          accounts: [runner === 'claude' ? 'spare@example.com' : 'codex-three']
-        }
-      });
-
-      const leaf_limit = {
-        ...LEAF_LIMIT,
-        account,
-        target: { runner, model: runner === 'claude' ? 'opus' : 'astra' }
-      };
-
-      await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, leaf_limit);
-
-      expect(notify.providerHoldEntered).toHaveBeenCalledWith(
-        expect.objectContaining({
-          runner,
-          account,
-          cross_runner: true
-        })
-      );
-      expect(
-        notify.providerHoldEntered.mock.calls[0][0].cross_candidate_probe
-      ).toBe(switching ? true : undefined);
-    }
-  );
 
   /**
    * Hold one claude session on its Codex leaf's account and release that
@@ -22745,15 +22755,18 @@ describe('scheduler provider hold and recovery', () => {
       }),
       probe: vi.fn(() => ({ state: 'gone' }))
     };
-    const notify = {
-      providerLivePreempt: vi.fn(),
-      providerRecovered: vi.fn(),
-      attemptStarted: vi.fn()
-    };
+    const store = makeQueueStore();
+    const channel = providerChannel(store);
     const append = vi.fn();
     env = preemptEnv(
       { B1: { claude_account: 'hot@example.com' } },
-      { processController, notify, timeline: { append }, ...extra },
+      {
+        processController,
+        store,
+        notify: channel.notify,
+        timeline: { append },
+        ...extra
+      },
       null,
       pct
     );
@@ -22764,9 +22777,8 @@ describe('scheduler provider hold and recovery', () => {
     allowSwitchAccounts(env.store, 'claude', ['cool@example.com'], {
       preempt_pct: 80
     });
-    notify.attemptStarted.mockClear();
     append.mockClear();
-    return { ...env, processController, notify, append, attempt_id };
+    return { ...env, processController, channel, append, attempt_id };
   }
 
   test('keeps an attempt running at the preemptive threshold without scheduling a resume', async () => {
@@ -22783,7 +22795,7 @@ describe('scheduler provider hold and recovery', () => {
     expect(queue.auto_resume_pending).toEqual([]);
   });
 
-  test('resumes an observed exhausted session with one notification', async () => {
+  test('resumes an observed exhausted session with one 🔀', async () => {
     const env = await livePreemptEnv({}, 100);
 
     await Promise.all([
@@ -22812,9 +22824,14 @@ describe('scheduler provider hold and recovery', () => {
       auto_resume_kind: 'account_switch'
     });
     expect(env.runner.settingsFor('B1').resume_session_id).toBe('sid-live');
-    expect(env.notify.providerLivePreempt).toHaveBeenCalledTimes(1);
-    expect(env.notify.providerRecovered).not.toHaveBeenCalled();
-    expect(env.notify.attemptStarted).not.toHaveBeenCalled();
+    expect(await env.channel.kinds()).toEqual([
+      ['🚀', true],
+      ['🔀', false]
+    ]);
+    expect(env.channel.posts[1].text.split('\n')).toEqual([
+      '🤖 🔀 계정 전환 — Claude · hot@example.com → cool@example.com',
+      '· repo · B1 · 5시간 사용량 100%'
+    ]);
     expect(
       env.append.mock.calls.filter(
         (/** @type {any[]} */ [event]) => event.kind === 'account_live_preempt'
@@ -23810,7 +23827,7 @@ describe('scheduler provider hold and recovery', () => {
   );
 
   test('makes a repeated provider hold a no-op without notifications or receipt writes', async () => {
-    const notify = { providerHoldEntered: vi.fn() };
+    const notify = { providerChanged: vi.fn() };
     const append = vi.fn();
     const env = setup({ config: { B1: {} }, notify, timeline: { append } });
     seedProviderAttempt(env.store, 'held', 'B1');
@@ -23830,7 +23847,7 @@ describe('scheduler provider hold and recovery', () => {
     await env.scheduler.holdAttempt(WS, 'held', 'B1', null, classified);
 
     expect(env.store.snapshot(WS).revision).toBe(revision);
-    expect(notify.providerHoldEntered).toHaveBeenCalledTimes(1);
+    expect(notify.providerChanged).toHaveBeenCalledTimes(1);
     expect(append).toHaveBeenCalledTimes(1);
     expect(consume).not.toHaveBeenCalled();
   });
@@ -24134,11 +24151,12 @@ describe('scheduler provider hold and recovery', () => {
   /**
    * @param {string} stderr
    */
-  async function credentialRecoveryFixture(stderr) {
+  async function credentialRecoveryFixture(stderr, extra = {}) {
     const config = {
       B1: { claude_account: 'held@example.com', model: 'opus' }
     };
     const env = setup({
+      ...extra,
       config,
       ...accountDeps({
         accountCatalog: {
@@ -24465,6 +24483,261 @@ describe('scheduler provider hold and recovery', () => {
       { attempt_id }
     ]);
     expect(env.runner.spawnOrder).toEqual(['B1']);
+  });
+
+  describe('posts of an automatic resume (UI-r7q6)', () => {
+    /**
+     * One run its account's limit stopped, with the switch to another account
+     * reserved in the same write, as `holdAttempt` saves it.
+     *
+     * @param {Record<string, any>} [patch] - Of the stopped attempt.
+     * @param {string|null} [candidate] - Null leaves it waiting.
+     * @param {Partial<Parameters<typeof setup>[0]>} [extra]
+     */
+    function stoppedEnv(patch = {}, candidate = 'new@example.com', extra = {}) {
+      const store = makeQueueStore();
+      const channel = providerChannel(
+        store,
+        extra.now ? { now: extra.now } : {}
+      );
+      const options = {
+        config: { B1: /** @type {Record<string, any>} */ ({}) },
+        slots: 1,
+        gitRun: vi.fn(async (/** @type {string[]} */ args) =>
+          args.includes('--abbrev-ref')
+            ? { code: 0, stdout: 'B1\n', stderr: '' }
+            : { code: 1, stdout: '', stderr: '' }
+        ),
+        ...accountDeps()
+      };
+      const env = setup({
+        ...options,
+        ...extra,
+        store,
+        notify: channel.notify,
+        // As the attachment wires it.
+        notifyQueueChanged: () => channel.notify.providerChanged()
+      });
+      allowSwitchAccounts(store, 'claude', ['new@example.com']);
+      seedProviderAttempt(store, 'held', 'B1', {
+        session_id: 'sid-held',
+        effort: 'high',
+        speed: 'default',
+        base_oid: 'base-B1',
+        target_base: 'main',
+        started_at: 900,
+        requested_model_id: null,
+        claude_account: 'old@example.com',
+        exec_values: resumableExecValues(),
+        ...patch
+      });
+      store.holdProviderAttempt(WS, {
+        attempt_id: 'held',
+        runner: 'claude',
+        patch: {
+          status: 'paused',
+          cause: 'provider_outage:usage_limit',
+          finished_at: 1000
+        },
+        target: {
+          kind: 'usage_limit',
+          model: 'opus',
+          account: 'old@example.com',
+          detail: 'usage_limit',
+          last_error: '',
+          resets_at: null,
+          rearm_count: 0,
+          attempt_ids: []
+        },
+        auto_switch: { candidate_account: candidate }
+      });
+      channel.notify.providerChanged();
+      return { ...env, options, channel };
+    }
+
+    test('posts one 🔀 across a restart between the reservation and the start', async () => {
+      const env = stoppedEnv();
+      await env.channel.idle();
+      const before = env.channel.posts.length;
+      const store = createQueueStore();
+      const restarted = setup({
+        ...env.options,
+        store,
+        notify: env.channel.restart(store)
+      });
+
+      await restarted.scheduler.consumeProviderAutoResume(WS);
+
+      expect(before).toBe(0);
+      expect(restarted.runner.spawnOrder).toEqual(['B1']);
+      expect(await env.channel.kinds()).toEqual([['🔀', false]]);
+    });
+
+    test.each([
+      [
+        'a refusal the Worker tries again',
+        'bd_snapshot_failed',
+        {},
+        (/** @type {ReturnType<typeof stoppedEnv>} */ env) => {
+          env.options.config.B1.throwOnSnapshotAt = 'all';
+        },
+        ['⏳', false]
+      ],
+      [
+        'a refusal for good',
+        'worktree_missing',
+        {},
+        (/** @type {ReturnType<typeof stoppedEnv>} */ env) => {
+          env.worktree.exists.mockReturnValue(false);
+        },
+        ['🚨', true]
+      ],
+      [
+        'a model request it cannot confirm',
+        'retry_model_request_unconfirmed',
+        { requested_model_id: undefined },
+        () => {},
+        ['🚨', true]
+      ],
+      [
+        'a run that failed after it was created',
+        'workflow_mode_record_failed',
+        {},
+        (/** @type {ReturnType<typeof stoppedEnv>} */ env) => {
+          env.options.config.B1.throwOnSet = true;
+        },
+        ['🚨', true]
+      ]
+    ])(
+      'posts one notice for a reserved switch that ends in %s',
+      async (_label, reason, patch, arrange, post) => {
+        const env = stoppedEnv(patch);
+        arrange(env);
+
+        await env.scheduler.consumeProviderAutoResume(WS);
+
+        expect(await env.channel.kinds()).toEqual([post]);
+        expect(env.channel.posts[0].text).toContain(reason);
+      }
+    );
+
+    test('leaves the start of a resume a person asked for to its own post', async () => {
+      const env = stoppedEnv({}, null);
+
+      const resumed = await env.scheduler.resume(WS, 'held', {
+        job_retry_authorized: true,
+        exec_override: { claude_account: 'new@example.com' }
+      });
+
+      expect(resumed).toMatchObject({ ok: true });
+
+      expect(await env.channel.kinds()).toEqual([
+        ['⏳', false],
+        ['🚀', true]
+      ]);
+      expect(env.channel.posts[0].text).toContain('기다리는 이슈 없음');
+    });
+
+    test('tells the fresh dispatch that retries a resume which never started', async () => {
+      const clock = { now: 1000 };
+      const runner = makeFakeRunner();
+      let broken = true;
+      const { store, scheduler, channel } = stoppedEnv({}, undefined, {
+        now: () => clock.now,
+        makeRunner: (name) => {
+          /** @type {any} */
+          const made = runner.factory(name);
+          return {
+            ...made,
+            spawn: (/** @type {any[]} */ ...args) => {
+              if (broken) {
+                throw new Error('spawn failed');
+              }
+              return made.spawn(...args);
+            }
+          };
+        }
+      });
+
+      await scheduler.consumeProviderAutoResume(WS);
+      const waiting = Object.values(store.snapshot(WS).attempts).at(-1);
+      broken = false;
+      clock.now += 60 * 60_000;
+      await scheduler.retryNow(WS, 'B1');
+      await flush();
+
+      const retried = Object.values(store.snapshot(WS).attempts).at(-1);
+      expect(waiting).toMatchObject({
+        status: 'retry_wait',
+        resumed_from: 'held'
+      });
+      expect(retried).toMatchObject({
+        resumed_from: null,
+        retry: { origin_attempt_id: waiting?.attempt_id }
+      });
+      expect(await channel.kinds()).toEqual([
+        ['⏳', false],
+        ['✅', false]
+      ]);
+    });
+
+    test('writes a recovered login without a free slot as a slot wait until it starts', async () => {
+      const store = makeQueueStore();
+      const channel = providerChannel(store);
+      const { env } = await credentialRecoveryFixture(cswap_login_error, {
+        store,
+        slots: 1,
+        notify: channel.notify
+      });
+      seedProviderAttempt(store, 'busy', 'B9');
+      await env.scheduler.consumeProviderAutoResume(WS);
+      await channel.idle();
+      const waiting = channel.posts.at(-1)?.text;
+
+      store.updateAttempt(WS, {
+        attempt_id: 'busy',
+        patch: { status: 'done' }
+      });
+      await env.scheduler.consumeProviderAutoResume(WS);
+
+      expect(waiting).toContain('자리 대기: repo · B1');
+      expect(await channel.kinds()).toEqual([
+        ['🚀', true],
+        ['🚨', true],
+        ['✅', false]
+      ]);
+      expect(channel.posts.at(-1)?.text).toContain('다시 시작: repo · B1');
+    });
+
+    test('tells a lost conversation once its substitute is refused, not before', async () => {
+      const env = stoppedEnv();
+      await env.scheduler.consumeProviderAutoResume(WS);
+      const [run] = Object.values(env.store.snapshot(WS).attempts).filter(
+        (attempt) => attempt.resumed_from === 'held'
+      );
+      const log_path = path.join(tmp_state, `${run.attempt_id}.jsonl`);
+      env.store.updateAttempt(WS, {
+        attempt_id: run.attempt_id,
+        patch: { log_path }
+      });
+      fs.writeFileSync(
+        stderrPathOf(log_path),
+        'No session found for session sid-held'
+      );
+      env.worktree.exists.mockReturnValue(false);
+
+      env.runner.finish('B1', { success: false, reason: 'no_result' });
+      await flush();
+
+      expect(env.store.snapshot(WS).attempts[run.attempt_id].cause).toBe(
+        'resume_failed:transcript_missing'
+      );
+      expect(await env.channel.kinds()).toEqual([
+        ['🔀', false],
+        ['🚨', true]
+      ]);
+      expect(env.channel.posts[1].text).toContain('(worktree_missing)');
+    });
   });
 
   // RED 14 (spec §5)
@@ -24984,47 +25257,23 @@ describe('scheduler provider hold and recovery', () => {
       );
     });
 
-    test('announces a target two workspaces enter only once', async () => {
-      const notify = { providerHoldEntered: vi.fn() };
-      const env = setup({ config: { B1: {}, O1: {} }, notify });
-      seedProviderAttempt(env.store, 'held', 'B1');
-      env.store.appendAttempt(OTHER, {
-        expected_revision: env.store.snapshot(OTHER).revision,
-        attempt: { attempt_id: 'other-held', bead_id: 'O1' }
-      });
-      env.store.updateAttempt(OTHER, {
-        attempt_id: 'other-held',
-        patch: { runner: 'claude', model: 'opus', status: 'running' }
-      });
-      const classified = {
-        account: 'held@example.com',
-        outage: {
-          detail: 'usage_limit',
-          message: "You've hit your limit",
-          scope: /** @type {const} */ ('account'),
-          resets_at: null
-        }
-      };
-
-      await env.scheduler.holdAttempt(WS, 'held', 'B1', null, classified);
-      await env.scheduler.holdAttempt(
-        OTHER,
-        'other-held',
-        'O1',
-        null,
-        classified
-      );
-
-      expect(notify.providerHoldEntered).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ account: 'held@example.com', repo: WS })
-      );
-    });
-
-    test('announces each switched attempt of two workspaces once', async () => {
-      const notify = { providerRecovered: vi.fn() };
+    test('writes the switched attempts of two workspaces into one post', async () => {
+      const store = makeQueueStore();
+      const channel = createFakeChannel({ now: () => 1000 });
+      const server = channel.start();
+      const own = server.join(WS, store);
+      const other = server.join(OTHER, store);
       const env = setup({
         config: { B1: {}, O1: {} },
-        notify,
+        store,
+        // One scheduler drives both here; a server has one for each.
+        notify: {
+          ...own,
+          providerChanged: (/** @type {any} */ change) => {
+            own.providerChanged(change);
+            other.providerChanged(change);
+          }
+        },
         ...accountDeps()
       });
       for (const [workspace, attempt_id, bead_id] of [
@@ -25077,15 +25326,13 @@ describe('scheduler provider hold and recovery', () => {
       await env.scheduler.consumeProviderAutoResume(WS);
       await env.scheduler.consumeProviderAutoResume(OTHER);
 
-      expect(
-        notify.providerRecovered.mock.calls.map(([input]) => [
-          input.bead_id,
-          input.switched_from,
-          input.switched_to
-        ])
-      ).toEqual([
-        ['B1', 'old@example.com', 'new@example.com'],
-        ['O1', 'old@example.com', 'new@example.com']
+      await channel.idle();
+      expect(channel.posts.map((post) => post.text.split('\n'))).toEqual([
+        [
+          '🤖 🔀 계정 전환 — Claude · old@example.com → new@example.com',
+          '· repo · B1 · 사용량 한도',
+          '· repo · O1 · 사용량 한도'
+        ]
       ]);
     });
   });
@@ -25137,10 +25384,14 @@ describe('scheduler provider hold and recovery', () => {
         active: options.active === undefined ? held_on : options.active
       };
       const clock = { now: 1000 };
-      const notify = {
-        providerRecovered: vi.fn(),
-        providerAutoResumeDisarmed: vi.fn()
-      };
+      const store = makeQueueStore();
+      const channel = providerChannel(store, {
+        now: () => clock.now,
+        accounts: [
+          { key: 'codex-hot', email: 'hot@example.com' },
+          { key: 'codex-cool', email: 'cool@example.com' }
+        ]
+      });
       const timeline = { append: vi.fn() };
       const deps = accountDeps();
       const activeClaude = vi.fn(async () =>
@@ -25166,7 +25417,8 @@ describe('scheduler provider hold and recovery', () => {
           B1: { ...(runner === 'codex' ? { model } : {}), ...options.bead }
         },
         slots: 1,
-        notify,
+        store,
+        notify: channel.notify,
         timeline,
         kvGet: options.kvGet,
         now: () => clock.now,
@@ -25190,11 +25442,12 @@ describe('scheduler provider hold and recovery', () => {
         ...options.attempt
       });
       holdOn(env.store, 'held', held_on, runner);
+      channel.notify.providerChanged();
       return {
         ...env,
         login,
         clock,
-        notify,
+        channel,
         timeline,
         activeClaude,
         listCodex,
@@ -25321,12 +25574,12 @@ describe('scheduler provider hold and recovery', () => {
 
         await env.scheduler.reevaluateProviderSwitches(WS);
 
-        expect(env.notify.providerRecovered).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({
-            bead_id: 'B1',
-            switched_from: HANMAIL,
-            switched_to: expected
-          })
+        expect(await env.channel.kinds()).toEqual([
+          ['⏳', false],
+          ['✅', false]
+        ]);
+        expect(env.channel.posts[1].text).toContain(
+          `다시 시작: repo · B1 · ${HANMAIL} → ${expected}`
         );
       }
     );
@@ -25591,17 +25844,13 @@ describe('scheduler provider hold and recovery', () => {
           account: HANMAIL
         })
       ]);
-      expect(env.notify.providerRecovered).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          bead_id: 'B1',
-          runner: 'claude',
-          resumed_beads: ['B1'],
-          refusal: null
-        })
+      expect(await env.channel.kinds()).toEqual([
+        ['⏳', false],
+        ['✅', false]
+      ]);
+      expect(env.channel.posts[1].text.split('\n').at(-1)).toBe(
+        '다시 시작: repo · B1'
       );
-      expect(
-        env.notify.providerRecovered.mock.calls[0][0].switched_from
-      ).toBeUndefined();
     });
 
     test('records a deferred wait receipt that meets the cap as one capped release', async () => {
@@ -25620,16 +25869,10 @@ describe('scheduler provider hold and recovery', () => {
             'claude 보류 해제 · 자동 재개 안 함 — 진척 없는 자동 재개 2회 연속'
         })
       ]);
-      expect(
-        env.notify.providerAutoResumeDisarmed
-      ).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          bead_id: 'B1',
-          runner: 'claude',
-          reason: 'auto_resume_cap'
-        })
-      );
-      expect(env.notify.providerRecovered).not.toHaveBeenCalled();
+      expect(await env.channel.kinds()).toEqual([
+        ['⏳', false],
+        ['🚨', true]
+      ]);
     });
 
     test('records nothing for a deferred wait receipt that settles in a rebind', async () => {
@@ -25642,8 +25885,10 @@ describe('scheduler provider hold and recovery', () => {
       expect(outcome.rebound_attempt_ids).toEqual(['held']);
       expect(timelineOf(env, 'provider_recovered')).toEqual([]);
       expect(timelineOf(env, 'provider_hold_released')).toEqual([]);
-      expect(env.notify.providerRecovered).not.toHaveBeenCalled();
-      expect(env.notify.providerAutoResumeDisarmed).not.toHaveBeenCalled();
+      expect(await env.channel.kinds()).toEqual([
+        ['⏳', false],
+        ['⏳', false]
+      ]);
     });
 
     test('leaves the recovery record of a same-account wait resume judged at once to its release', async () => {
@@ -25656,7 +25901,6 @@ describe('scheduler provider hold and recovery', () => {
         auto_resume_kind: 'provider_outage'
       });
       expect(timelineOf(env, 'provider_recovered')).toEqual([]);
-      expect(env.notify.providerRecovered).not.toHaveBeenCalled();
     });
 
     test('codex follow pass uses active_key', async () => {
@@ -25669,12 +25913,9 @@ describe('scheduler provider hold and recovery', () => {
       await env.scheduler.reevaluateProviderSwitches(WS);
 
       expect(env.listCodex).toHaveBeenCalled();
-      expect(env.notify.providerRecovered).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          runner: 'codex',
-          switched_from: 'codex-hot',
-          switched_to: 'codex-cool'
-        })
+      await env.channel.idle();
+      expect(env.channel.posts[1].text).toContain(
+        '다시 시작: repo · B1 · hot@example.com → cool@example.com'
       );
       expect(childOfHeld(env)).toMatchObject({
         auto_resume_kind: 'account_switch',
@@ -42093,21 +42334,16 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
       runner: 'claude',
       patch: { mode: 'switch', accounts: [source, target] }
     });
-    const accountRefused = vi.fn(() => {
-      expect(store.snapshot(WS).attempts['att-1']).toMatchObject({
-        status: 'paused',
-        cause: 'stored_login_refused',
-        cause_detail: { at: 2000 }
-      });
-    });
+    const restarted_store = createQueueStore();
+    const channel = providerChannel(restarted_store, { now: () => 2000 });
     const env = reconcileEnv(
       { alive: false, started_at: null },
       { 'UI-1': {} },
       {
-        store: createQueueStore(),
+        store: restarted_store,
         now: () => 2000,
         sessionLog: createSessionLog(),
-        notify: { accountRefused },
+        notify: channel.notify,
         accountCatalog: { listClaude: async () => ({ ok: true, accounts }) }
       }
     );
@@ -42123,8 +42359,9 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
       resume_refused: null,
       worker_claim: null
     });
-    expect(accountRefused).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ outcome: 'switched' })
+    expect(await channel.kinds()).toEqual([['🔀', false]]);
+    expect(channel.posts[0].text).toContain(
+      `${source} → ${target}\n· repo · UI-1 · 로그인 거부`
     );
     expect(
       Object.values(queue.attempts).filter(
@@ -43731,6 +43968,7 @@ describe('scheduler attempt-lifecycle notifications (UI-2yoq)', () => {
     expect(notify.attemptStarted).toHaveBeenCalledTimes(1);
     expect(notify.attemptStarted.mock.calls[0][0]).toEqual({
       bead_id: 'S1',
+      attempt_id: Object.keys(env.store.snapshot(WS).attempts)[0],
       title: '워커 알림',
       runner: 'claude',
       model: 'opus',
@@ -65525,7 +65763,11 @@ console.log(JSON.stringify(record));
      * @param {string} [policy]
      * @param {boolean} [persisted_log]
      */
-    async function graceWindow(policy = 'switch', persisted_log = false) {
+    async function graceWindow(
+      policy = 'switch',
+      persisted_log = false,
+      /** @type {((store: any) => any)|undefined} */ notifierOf = undefined
+    ) {
       const group = vi
         .spyOn(processController, 'processGroupAlive')
         .mockReturnValue(false);
@@ -65599,7 +65841,14 @@ console.log(JSON.stringify(record));
           }
         });
       }
-      const env = await automaticWindow({ config, extra: { ...extra, store } });
+      const env = await automaticWindow({
+        config,
+        extra: {
+          ...extra,
+          store,
+          ...(notifierOf ? { notify: notifierOf(store) } : {})
+        }
+      });
       env.store.setProviderLimitPolicy(WS, {
         expected_revision: env.store.snapshot(WS).revision,
         runner: 'claude',
@@ -66889,7 +67138,12 @@ console.log(JSON.stringify(record));
     );
 
     test('switches an idle Claude after the same work turn declares provider wait during grace', async () => {
-      const env = await graceWindow();
+      /** @type {ReturnType<typeof providerChannel>|undefined} */
+      let channel;
+      const env = await graceWindow('switch', false, (store) => {
+        channel = providerChannel(store);
+        return channel.notify;
+      });
       env.answer('백그라운드 작업을 기다립니다');
       env.tool('prepare');
       env.grace();
@@ -66929,6 +67183,13 @@ console.log(JSON.stringify(record));
         cwd: env.worktree_path
       });
       expect(env.worktree.add).toHaveBeenCalledTimes(1);
+      expect(await channel?.kinds()).toEqual([
+        ['🚀', true],
+        ['🔀', false]
+      ]);
+      expect(channel?.posts[1].text).toContain(
+        `${GRACE_SOURCE} → ${GRACE_TARGET}`
+      );
     });
 
     test.each([
@@ -66977,15 +67238,20 @@ console.log(JSON.stringify(record));
         }
         expect(
           restarted.pushes.filter(([event]) => event === 'accountRefused')
-        ).toEqual([
-          [
-            'accountRefused',
-            expect.objectContaining({
-              bead_id: 'S1',
-              outcome: waiting_reason ?? 'switched'
-            })
-          ]
-        ]);
+        ).toEqual(
+          // A switch is told by the provider posts, as a 🔀.
+          waiting_reason
+            ? [
+                [
+                  'accountRefused',
+                  expect.objectContaining({
+                    bead_id: 'S1',
+                    outcome: waiting_reason
+                  })
+                ]
+              ]
+            : []
+        );
       }
     );
 
@@ -67059,13 +67325,17 @@ console.log(JSON.stringify(record));
         restarted.store.snapshot(WS).attempts[env.attempt_id]
       ).toMatchObject({ status: 'paused', cause: 'stored_login_refused' });
       expect(
-        restarted.pushes.filter(([event]) => event === 'accountRefused')
-      ).toEqual([
-        ['accountRefused', expect.objectContaining({ outcome: 'switched' })]
-      ]);
+        restarted.store.snapshot(WS).attempts[env.attempt_id]
+          .claude_refusal_notified
+      ).toBe(true);
+      expect(
+        restarted.pushes.filter(([event]) =>
+          ['accountRefused', 'attemptStarted'].includes(event)
+        )
+      ).toEqual([]);
     });
 
-    test('records a prolonged worktree wait and sends the switch outcome after restart', async () => {
+    test('records a prolonged worktree wait and leaves the switch to the provider posts after restart', async () => {
       const env = await graceWindow();
       env.append({
         type: 'assistant',
@@ -67107,8 +67377,7 @@ console.log(JSON.stringify(record));
         [
           'accountRefused',
           expect.objectContaining({ outcome: 'worktree_still_owned' })
-        ],
-        ['accountRefused', expect.objectContaining({ outcome: 'switched' })]
+        ]
       ]);
     });
 
@@ -67149,9 +67418,10 @@ console.log(JSON.stringify(record));
       expect(env.launcher.launch).toHaveBeenCalledTimes(2);
       expect(
         env.pushes.filter(([event]) => event === 'accountRefused')
-      ).toEqual([
-        ['accountRefused', expect.objectContaining({ outcome: 'switched' })]
-      ]);
+      ).toEqual([]);
+      expect(
+        env.store.snapshot(WS).attempts[env.attempt_id].claude_refusal_notified
+      ).toBe(true);
     });
 
     test.each([
@@ -70639,6 +70909,9 @@ console.log(JSON.stringify(record));
             label: '훅 확인',
             tmux_session: 's',
             tmux_window: 'C1',
+            pane_id: '%8',
+            session_id: null,
+            attempt_id: 'cx',
             repo: WS
           }
         ]
@@ -73787,6 +74060,9 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
           label: '로그인',
           tmux_session: 's',
           tmux_window: 'W1',
+          pane_id: env.record().pane_id,
+          session_id: env.record().session_id,
+          attempt_id: null,
           repo: WS
         }
       ]

@@ -307,6 +307,7 @@ import {
 import { inspectProcess, processGroupAlive } from './process-controller.js';
 import { NO_PROGRESS_RELEASE_SUFFIX } from './provider-health.js';
 import { isAgyReviewTarget, providerTargetScope } from './provider-holds.js';
+import { providerResumeOf } from './provider-stops.js';
 import { dueRetries, earliestRetryAt } from './queue-hold.js';
 import { discoverQueueStates } from './queue-state-discovery.js';
 import {
@@ -1499,11 +1500,8 @@ export function withQuickFixSelfReview(base_prompt, block) {
  *   conversationTakeover?: (i: any) => void,
  *   conversationResumed?: (i: any) => void,
  *   conversationConfirm?: (i: import('./notify.js').ConversationConfirmInput) => Promise<boolean>,
- *   providerHoldEntered?: (i: any) => void,
+ *   providerChanged?: (i: import('./provider-stops.js').ProviderChange) => void,
  *   accountRefused?: (i: { bead_id: string, attempt_id: string, outcome: string, repo?: string|null }) => void|Promise<void>,
- *   providerRecovered?: (i: any) => void,
- *   providerAutoResumeDisarmed?: (i: any) => void,
- *   providerLivePreempt?: (i: any) => void,
  *   leafLimitQuestion?: (i: any) => void,
  *   resultUnconfirmed?: (i: any) => void,
  *   startupWait?: (i: any) => void,
@@ -2305,7 +2303,7 @@ function unsettledAnswerAt(record) {
  *   resumeExternalWait: (workspace: string, wait_id: string, options: { mode: 'fork'|'fresh'|'session', automatic?: boolean, refused?: 'resume_reserved' }) => Promise<{ ok: true, attempt_id: string }|import('./external-wait/session-resume.js').SessionResumeResult|{ ok: false, reason: string }>,
  *   settleExternalWaitReservations: (workspace: string) => Promise<void>,
  *   inspectExternalWaitOwner: (workspace: string, wait_id: string, input: { bead_id: string, version: number, action: 'recheck'|'focus' }) => Promise<{ ok: boolean, reason: string, focus_error?: string|null }>,
- *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, stop_id?: string, grant?: string, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, pending?: true|'slot_wait'|'delivery', reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
+ *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, stop_id?: string, grant?: string, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, pending?: true|'slot_wait'|'delivery', reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
  *   consumeProviderAutoResume: (workspace: string) => Promise<ProviderAutoResumeOutcome>,
  *   reevaluateProviderSwitches: (workspace: string, catalog_accounts?: import('./account-catalog.js').Account[]) => Promise<void>,
  *   livePreemptPass: (workspace: string) => Promise<void>,
@@ -2315,7 +2313,7 @@ function unsettledAnswerAt(record) {
  *   resolveConflict: (workspace: string, bead_id: string, resolution_wait?: { queue_bead_id: string, wait_ms: number, manual_authority?: boolean, dispatch_head_sha?: string, base_ref?: string, head_ref?: string }|null, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any }, head_ref?: string|null) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any }>,
  *   dispatchExternalConflict: (workspace: string, bead_id: string, target_base?: string, resolution_wait?: { queue_bead_id: string, wait_ms: number, manual_authority?: boolean, dispatch_head_sha?: string, base_ref?: string, head_ref?: string }|null, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any }, head_ref?: string|null) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any }>,
  *   queueConflictBlocked: (workspace: string, queue_bead_id: string, subject_bead_id: string) => boolean,
- *   dispatchReviseFix: (workspace: string, input: { bead_id: string, attempt_id: string, prompt: string, prior_receipt?: string|null, resume?: boolean, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string } }) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any }>,
+ *   dispatchReviseFix: (workspace: string, input: { bead_id: string, attempt_id: string, prompt: string, prior_receipt?: string|null, resume?: boolean, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string } }) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any }>,
  *   dispatchReviewSession: (workspace: string, input: { bead_id: string, attempt_id: string, prompt: string, resume_session_id?: string|null, resume_runner?: 'claude'|'codex'|null, head_ref?: string|null }) => Promise<{ ok: boolean, reason?: string, attempt_id?: string }>,
  *   canDiscardAttempt: (attempt_id: string|null|undefined) => boolean,
  *   fenceDiscardAttempt: (attempt_id: string|null|undefined) => boolean,
@@ -3223,7 +3221,7 @@ export function createScheduler(deps) {
    * contract; this guard exists so a broken injected fake still cannot turn a
    * notification into a queue-transition failure.
    *
-   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerHoldEntered'|'accountRefused'|'providerRecovered'|'providerAutoResumeDisarmed'|'providerLivePreempt'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'|'leafLimitQuestion'|'priorWindowDelay'} event
+   * @param {'attemptStarted'|'attemptFailed'|'attemptParked'|'awaitingUser'|'conversationConfirm'|'conversationTakeover'|'conversationResumed'|'prWaitEntered'|'providerChanged'|'accountRefused'|'startupWait'|'startupAutoAdvance'|'resultUnconfirmed'|'leafLimitQuestion'|'priorWindowDelay'} event
    * @param {any} input
    */
   function notifyLifecycle(event, input) {
@@ -3240,6 +3238,52 @@ export function createScheduler(deps) {
       });
     } catch (err) {
       log('worker notify %s failed: %o', event, err);
+    }
+  }
+
+  /**
+   * Say that a provider hold, its receipt or its resume was just saved. What it
+   * means for the provider posts is judged from the queue (UI-r7q6); `change`
+   * only adds what the queue does not hold.
+   *
+   * @param {import('./provider-stops.js').ProviderChange} [change]
+   */
+  function notifyProviderChanged(change = {}) {
+    notifyLifecycle('providerChanged', change);
+  }
+
+  /**
+   * Post one start. A run the Worker resumed after a provider stop has none of
+   * its own: the ✅ or 🔀 of its issue tells it.
+   *
+   * @param {string} workspace
+   * @param {{ attempt_id: string } & Record<string, any>} input
+   */
+  function notifyAttemptStarted(workspace, input) {
+    const { attempts } = deps.store.snapshot(workspace);
+    if (providerResumeOf(attempts, attempts[input.attempt_id])) {
+      notifyProviderChanged();
+    } else {
+      notifyLifecycle('attemptStarted', input);
+    }
+  }
+
+  /**
+   * Post one failed run. An automatic provider resume that never started is no
+   * run of its own: the 🚨 of the stopped issue tells it once, whichever step
+   * failed.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {Record<string, any>} input
+   */
+  function notifyAttemptFailed(workspace, attempt_id, input) {
+    const { attempts } = deps.store.snapshot(workspace);
+    const attempt = attempts[attempt_id];
+    if (attempt?.started_at === null && providerResumeOf(attempts, attempt)) {
+      notifyProviderChanged();
+    } else {
+      notifyLifecycle('attemptFailed', input);
     }
   }
 
@@ -10610,7 +10654,7 @@ export function createScheduler(deps) {
    * @param {string} bead_id
    * @param {import('./failure-class.js').FailureClassification} classification
    * @param {any} cause_detail
-   * @param {{ moot?: boolean, bead_status?: string|null, awaiting_user?: string|null, repo?: string|null, at?: number, head_oid?: string, condition_wait?: boolean, needs_human?: boolean, incident?: string, ended_by_pane_closure?: boolean, recorded_reason?: boolean, allow_failure_resume?: boolean, failure_route?: string|null, failure_message?: string|null, exit?: number|null }} [options]
+   * @param {{ moot?: boolean, bead_status?: string|null, awaiting_user?: string|null, repo?: string|null, at?: number, head_oid?: string, condition_wait?: boolean, needs_human?: boolean, told_later?: boolean, incident?: string, ended_by_pane_closure?: boolean, recorded_reason?: boolean, allow_failure_resume?: boolean, failure_route?: string|null, failure_message?: string|null, exit?: number|null }} [options]
    * `head_oid` is the owned worktree HEAD a proven prerequisite wait observed
    * (prerequisite-wait-residue D3); the residue resume matches identity on it.
    * `condition_wait` marks a quick_fix landing stopped on a `[deploy]`
@@ -10932,7 +10976,7 @@ export function createScheduler(deps) {
           options
         )
       ) {
-        notifyLifecycle('attemptFailed', {
+        notifyAttemptFailed(workspace, attempt_id, {
           bead_id,
           cause: classification.cause,
           repo,
@@ -10996,6 +11040,7 @@ export function createScheduler(deps) {
           repo,
           at,
           needs_human: options.needs_human === true,
+          told_later: options.told_later === true,
           incident: options.incident ?? null
         }
       );
@@ -11015,9 +11060,10 @@ export function createScheduler(deps) {
    * @param {string} bead_id
    * @param {import('./failure-class.js').FailureClassification} classification
    * @param {any} cause_detail
-   * @param {{ moot: boolean, repo: string|null|undefined, at: number, needs_human?: boolean, incident?: string|null, history_recorded?: boolean }} options
-   * `needs_human` leaves the push to the `확인 필요` announcement; `incident`
-   * is the failure incident the history line joins (UI-lx9o §4.2).
+   * @param {{ moot: boolean, repo: string|null|undefined, at: number, needs_human?: boolean, told_later?: boolean, incident?: string|null, history_recorded?: boolean }} options
+   * `needs_human` leaves the push to the `확인 필요` announcement and
+   * `told_later` to the provider posts; `incident` is the failure incident the
+   * history line joins (UI-lx9o §4.2).
    */
   function announceAttemptFailure(
     workspace,
@@ -11028,8 +11074,8 @@ export function createScheduler(deps) {
     options
   ) {
     const { repo, at } = options;
-    if (options.needs_human !== true) {
-      notifyLifecycle('attemptFailed', {
+    if (options.needs_human !== true && options.told_later !== true) {
+      notifyAttemptFailed(workspace, attempt_id, {
         bead_id,
         cause: classification.cause,
         repo,
@@ -11075,8 +11121,8 @@ export function createScheduler(deps) {
    * @param {{ moot?: boolean, verdict?: any, bead_status?: string|null,
    *   pr_url?: string|null, awaiting_user?: string|null,
    *   tier_hint?: 'waiting', head_oid?: string,
-   *   condition_wait?: boolean, needs_human?: boolean, ended_by_pane_closure?: boolean,
-   *   quickfix_landing?: boolean, incident?: string }} [options]
+   *   condition_wait?: boolean, needs_human?: boolean, told_later?: boolean,
+   *   ended_by_pane_closure?: boolean, quickfix_landing?: boolean, incident?: string }} [options]
    * `verdict`/`bead_status`/`pr_url`/`awaiting_user` are the classifier's
    * inputs (§3.1): without them a successful-but-undelivered ending cannot be
    * told apart from a park, so only the paths that HAVE them pass them.
@@ -11343,6 +11389,7 @@ export function createScheduler(deps) {
           : {}),
         ...(options.condition_wait === true ? { condition_wait: true } : {}),
         ...(options.needs_human === true ? { needs_human: true } : {}),
+        ...(options.told_later === true ? { told_later: true } : {}),
         ...(typeof options.incident === 'string' && options.incident.length > 0
           ? { incident: options.incident }
           : {})
@@ -11614,54 +11661,7 @@ export function createScheduler(deps) {
       summary: `${target_runner} ${outage.detail} 보류${cross_runner ? ' (리프)' : ''}`,
       at: now()
     });
-    // `entered` is true only for the write that CREATED the target — for a
-    // global target, once across every workspace (UI-3v1h §5.2) — and the
-    // label is the workspace that first observed it.
-    if (saved.entered) {
-      // The stored reason, not the pre-write guess: the store also decides
-      // `cap` and "the candidate is itself held", which this side cannot see.
-      // A cross-runner member has no switch verdict of its own (§3.3).
-      const stored_switch = cross_runner
-        ? null
-        : saved.queue?.provider_hold?.[target_runner]?.targets?.find(
-            (/** @type {any} */ candidate) =>
-              candidate.kind === target_kind &&
-              candidate.account === classified.account
-          )?.auto_switch;
-      const leaf_policy =
-        target_runner === 'codex' || target_runner === 'claude'
-          ? normalizeProviderLimitPolicyEntry(
-              saved.queue?.provider_limit_policy?.[target_runner]
-            )
-          : null;
-      const agy_settings =
-        target_runner === 'agy' ? activeSwitchSettingsOf('agy') : null;
-      const cross_candidate_probe =
-        (cross_runner ||
-          (target_runner === 'agy' &&
-            classified.account !== AGY_HOLD_ACCOUNT)) &&
-        usage_limit &&
-        typeof saved.target_id === 'string' &&
-        ((leaf_policy?.mode === 'switch' && leaf_policy.accounts.length > 0) ||
-          (agy_settings?.auto_switch === true &&
-            agy_settings.accounts.length > 0));
-      const [account_name] = await accountNamesFor(target_runner, [
-        classified.account
-      ]);
-      notifyLifecycle('providerHoldEntered', {
-        bead_id,
-        runner: target_runner,
-        kind: target_kind,
-        detail: outage.detail,
-        summary,
-        account: account_name,
-        resets_at: outage.resets_at,
-        ...(stored_switch ? { auto_switch: stored_switch } : {}),
-        ...(cross_runner ? { cross_runner: true } : {}),
-        ...(cross_candidate_probe ? { cross_candidate_probe } : {}),
-        repo: saved.origin ?? attempt.repo
-      });
-    }
+    notifyProviderChanged();
     if (options.settled !== true && attempt.kind !== 'review_session') {
       try {
         await revertWorkflowMode(
@@ -12339,30 +12339,13 @@ export function createScheduler(deps) {
           );
           const strict_preserved =
             baseMovedLineage(workspace, failed_record) !== null;
-          await failAttempt(
-            workspace,
-            attempt_id,
-            bead_id,
-            prior,
-            'resume_failed:transcript_missing'
-          );
+          const conflict_retry =
+            failed_record.conflict_resolution && !failed_record.verify_repair;
           // §5.3: a `prior_attempt` child records the failure and stops. The
           // fresh substitute below is the ORDINARY resume's promise, and this
           // child was launched on the opposite one.
-          if (
-            failed_record.conflict_resolution &&
-            !failed_record.verify_repair
-          ) {
-            await dispatchExternalConflict(
-              workspace,
-              bead_id,
-              failed_record.target_base,
-              null,
-              {},
-              null,
-              { source: failed_record, retry: true }
-            );
-          } else if (
+          const substituted =
+            !conflict_retry &&
             !fallback_used &&
             !strict_preserved &&
             !(
@@ -12374,14 +12357,40 @@ export function createScheduler(deps) {
             !failed_record.original_conversation &&
             (!failed_record.auto_resume_kind ||
               source?.cause !== 'provider_outage:credential') &&
-            source_session_id &&
-            failed_record.continuation_choice !== 'prior_attempt'
-          ) {
-            await resume(workspace, attempt_id, {
+            !!source_session_id &&
+            failed_record.continuation_choice !== 'prior_attempt';
+          await failAttempt(
+            workspace,
+            attempt_id,
+            bead_id,
+            prior,
+            'resume_failed:transcript_missing',
+            undefined,
+            // The provider posts tell how the substitute ended (UI-r7q6).
+            {
+              told_later:
+                substituted &&
+                !!failed_record.auto_resume_kind &&
+                !failed_record.resumed_by_hand
+            }
+          );
+          if (conflict_retry) {
+            await dispatchExternalConflict(
+              workspace,
+              bead_id,
+              failed_record.target_base,
+              null,
+              {},
+              null,
+              { source: failed_record, retry: true }
+            );
+          } else if (substituted) {
+            const substitute = await resume(workspace, attempt_id, {
               continuation: 'fresh_current',
               decision_token: {},
               provider_auto_resume: true,
               auto_resume_kind: failed_record.auto_resume_kind ?? undefined,
+              resumed_by_hand: failed_record.resumed_by_hand,
               account_switched_from:
                 failed_record.account_switched_from ?? undefined,
               resume_fallback: {
@@ -12389,6 +12398,14 @@ export function createScheduler(deps) {
                 session_id: source_session_id
               }
             });
+            if (!substitute.ok) {
+              notifyProviderChanged({
+                refused: {
+                  attempt_id,
+                  reason: substitute.reason ?? 'resume_refused'
+                }
+              });
+            }
           }
           notifyChanged(workspace);
           await tick(workspace);
@@ -20913,6 +20930,7 @@ export function createScheduler(deps) {
             session_id: sid
           }
         });
+        notifyProviderChanged();
         if (codex && sid) {
           notifyChanged(workspace);
         }
@@ -23193,6 +23211,7 @@ export function createScheduler(deps) {
         : deps.store.updateAttempt(workspace, { attempt_id, patch });
     if (saved_question.ok) {
       deps.providerHealth?.sync(workspace);
+      notifyProviderChanged();
       notifyLifecycle('leafLimitQuestion', {
         bead_id,
         repo: latest.repo,
@@ -23993,12 +24012,15 @@ export function createScheduler(deps) {
     ) {
       return;
     }
-    notifyLifecycle('accountRefused', {
-      bead_id: current.bead_id,
-      attempt_id: current.attempt_id,
-      outcome,
-      repo: current.repo
-    });
+    // The run that took over already told the switch.
+    if (outcome !== 'switched') {
+      notifyLifecycle('accountRefused', {
+        bead_id: current.bead_id,
+        attempt_id: current.attempt_id,
+        outcome,
+        repo: current.repo
+      });
+    }
   }
 
   /**
@@ -26262,6 +26284,11 @@ export function createScheduler(deps) {
             label,
             tmux_session: record.tmux_session,
             tmux_window: record.tmux_window,
+            // What tells this window's own thread question from another's.
+            pane_id: record.pane_id,
+            session_id: record.session_id,
+            attempt_id:
+              record.kind === SESSION_LANE_KIND ? record.attempt_id : null,
             repo: workspace
           });
         }
@@ -26806,6 +26833,7 @@ export function createScheduler(deps) {
         stop: live.conversation.stop,
         sentence,
         session: 'already_running',
+        answer_unsettled: true,
         tmux_session: live.tmux_session,
         tmux_window: live.tmux_window,
         repo: workspace
@@ -26981,6 +27009,9 @@ export function createScheduler(deps) {
           stop: conversation.stop,
           sentence: summary,
           session: 'already_running',
+          // This notice spends the answer's one `answer_warned_at` mark, so it
+          // stands in for the five-minute one.
+          answer_unsettled: true,
           tmux_session: record.tmux_session,
           tmux_window: record.tmux_window,
           repo: workspace
@@ -27483,6 +27514,7 @@ export function createScheduler(deps) {
         stop: conversation.stop,
         sentence: line,
         session: 'already_running',
+        answer_unsettled: true,
         tmux_session: record.tmux_session ?? null,
         tmux_window: record.tmux_window ?? null,
         repo: workspace
@@ -29382,6 +29414,7 @@ export function createScheduler(deps) {
         provider_auto_resume: !manual,
         provider_receipt_resume: true,
         auto_resume_kind: 'provider_outage',
+        resumed_by_hand: manual,
         agy_review: { review, generation }
       });
     } catch (err) {
@@ -32919,30 +32952,26 @@ export function createScheduler(deps) {
       window.tmux_session,
       window.tmux_window
     );
-    if (
-      input.auto_resume_origin !== 'live_preempt' &&
-      !input.provider_wait_resume
-    ) {
-      notifyLifecycle('attemptStarted', {
-        bead_id,
-        title: input.title ?? null,
-        ...(input.hygiene === true ? { hygiene: true } : {}),
-        runner: runner_name,
-        model,
-        effort,
-        speed,
-        repo,
-        kind: input.launch_kind ?? 'dispatch',
-        ...(automatic
-          ? {}
-          : {
-              session_lane: {
-                tmux_session: window.tmux_session,
-                tmux_window: window.tmux_window
-              }
-            })
-      });
-    }
+    notifyAttemptStarted(workspace, {
+      bead_id,
+      attempt_id,
+      title: input.title ?? null,
+      ...(input.hygiene === true ? { hygiene: true } : {}),
+      runner: runner_name,
+      model,
+      effort,
+      speed,
+      repo,
+      kind: input.launch_kind ?? 'dispatch',
+      ...(automatic
+        ? {}
+        : {
+            session_lane: {
+              tmux_session: window.tmux_session,
+              tmux_window: window.tmux_window
+            }
+          })
+    });
     appendTimeline({
       bead_id,
       attempt_id,
@@ -33860,25 +33889,21 @@ export function createScheduler(deps) {
       speed
     );
 
-    if (
-      input.auto_resume_origin !== 'live_preempt' &&
-      !input.provider_wait_resume
-    ) {
-      notifyLifecycle('attemptStarted', {
-        bead_id,
-        title: input.title ?? null,
-        ...(input.hygiene === true ? { hygiene: true } : {}),
-        runner: runner_name,
-        model,
-        effort,
-        speed,
-        repo,
-        kind: input.launch_kind ?? 'dispatch',
-        ...(input.launch_kind === 'conversation_return'
-          ? { decision: input.conversation_decision ?? null }
-          : {})
-      });
-    }
+    notifyAttemptStarted(workspace, {
+      bead_id,
+      attempt_id,
+      title: input.title ?? null,
+      ...(input.hygiene === true ? { hygiene: true } : {}),
+      runner: runner_name,
+      model,
+      effort,
+      speed,
+      repo,
+      kind: input.launch_kind ?? 'dispatch',
+      ...(input.launch_kind === 'conversation_return'
+        ? { decision: input.conversation_decision ?? null }
+        : {})
+    });
 
     // The bead's permanent history (record-timeline-retention §5). Recorded at
     // the ONE point every launch shape passes through — first dispatch, stale
@@ -35593,7 +35618,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, force_request?: string, agy_review?: { review: AgyReviewRecovery, generation: number }, stop_id?: string, grant?: string, closed_wait?: { grant: import('./worker-session.js').ResumeGrant|null, refusal: () => string|null } }} [continuation]
+   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, force_request?: string, agy_review?: { review: AgyReviewRecovery, generation: number }, stop_id?: string, grant?: string, closed_wait?: { grant: import('./worker-session.js').ResumeGrant|null, refusal: () => string|null } }} [continuation]
    * `closed_wait` is a person's resume of a closed wait, set by
    * {@link resumeClosedWait}: it continues the original conversation or
    * nothing, and `refusal` judges the stop again right before the child is
@@ -36520,6 +36545,7 @@ export function createScheduler(deps) {
       preferred_agy: continuation.preferred_agy,
       resolve_provider_account: continuation.resolve_provider_account === true,
       auto_resume_kind: continuation.auto_resume_kind,
+      resumed_by_hand: continuation.resumed_by_hand,
       auto_resume_origin: continuation.auto_resume_origin,
       worker_override,
       exec_override: worker_override ? undefined : continuation.exec_override,
@@ -36578,12 +36604,7 @@ export function createScheduler(deps) {
           }
         });
         if (changed.ok) {
-          notifyLifecycle('attemptFailed', {
-            bead_id,
-            cause: result.reason,
-            repo,
-            cause_detail: details
-          });
+          notifyProviderChanged();
           notifyChanged(workspace);
         }
       }
@@ -37849,6 +37870,16 @@ export function createScheduler(deps) {
     const switched_attempt_ids = [];
     /** @type {string[]} */
     const deferred_attempt_ids = [];
+    /**
+     * Leave one receipt for a later pass, and tell why.
+     *
+     * @param {string} attempt_id
+     * @param {string} reason
+     */
+    const defer = (attempt_id, reason) => {
+      deferred_attempt_ids.push(attempt_id);
+      notifyProviderChanged({ deferred: { attempt_id, reason } });
+    };
     /** @type {{ layer?: Promise<import('../workspace-accounts.js').WorkspaceAccountsLayer>, logins?: Map<string, Promise<string|null>> }} */
     const wait_reads = {};
     let consumed = resumed_beads.length > 0;
@@ -37862,7 +37893,7 @@ export function createScheduler(deps) {
         prior?.cause_detail?.claude_review?.candidate &&
         !current.auto_advance
       ) {
-        deferred_attempt_ids.push(pending.attempt_id);
+        defer(pending.attempt_id, 'automatic_resume_disabled');
         continue;
       }
       if (
@@ -37920,7 +37951,7 @@ export function createScheduler(deps) {
           typeof unresolved_at === 'number' &&
           now() - unresolved_at < WAIT_RESOLVE_RETRY_MS
         ) {
-          deferred_attempt_ids.push(pending.attempt_id);
+          defer(pending.attempt_id, 'account_unresolved');
           armWaitResolveRetry(workspace);
           continue;
         }
@@ -37931,7 +37962,7 @@ export function createScheduler(deps) {
           const marks = unresolved || new Map();
           marks.set(pending.attempt_id, now());
           wait_unresolved_at.set(workspace, marks);
-          deferred_attempt_ids.push(pending.attempt_id);
+          defer(pending.attempt_id, 'account_unresolved');
           armWaitResolveRetry(workspace);
           continue;
         }
@@ -37973,12 +38004,6 @@ export function createScheduler(deps) {
               kind: 'provider_hold_released',
               seq: pending.generation,
               summary: `${runner} 보류 해제${NO_PROGRESS_RELEASE_SUFFIX}`
-            });
-            notifyLifecycle('providerAutoResumeDisarmed', {
-              bead_id: prior.bead_id,
-              runner,
-              reason: 'auto_resume_cap',
-              repo: prior.repo
             });
           }
           continue;
@@ -38042,6 +38067,7 @@ export function createScheduler(deps) {
             !keep_claude_account &&
             pending.account === null,
           auto_resume_kind: resume_kind,
+          resumed_by_hand: only_attempt !== undefined,
           auto_resume_origin:
             wait || pending.origin === 'live_preempt'
               ? pending.origin
@@ -38124,7 +38150,7 @@ export function createScheduler(deps) {
                 'provider_gate'
               ].includes(result.reason || '')))
         ) {
-          deferred_attempt_ids.push(pending.attempt_id);
+          defer(pending.attempt_id, result.reason ?? '');
           continue;
         }
         if (
@@ -38160,19 +38186,6 @@ export function createScheduler(deps) {
               seq: 'live_preempt',
               summary: `${prior.runner} 실행 중 선제 전환 ${switched_from} → ${pending.account} (${intent.window} ${intent.pct}%)`
             });
-            const [from_name, to_name] = await accountNamesFor(prior.runner, [
-              switched_from,
-              pending.account
-            ]);
-            notifyLifecycle('providerLivePreempt', {
-              bead_id: prior.bead_id,
-              runner: prior.runner,
-              from: from_name,
-              to: to_name,
-              window: intent.window,
-              pct: intent.pct,
-              repo: prior.repo
-            });
           } else if (wait?.verdict === 'changed') {
             // Recorded once here, from the account it waited on to the one it
             // actually launched on; the hold release leaves it out of its own
@@ -38192,20 +38205,11 @@ export function createScheduler(deps) {
                 account: launched
               })
             );
-            const [from_name, to_name] = await accountNamesFor(
-              prior.runner || 'claude',
-              [switched_from, launched]
-            );
-            notifyLifecycle('providerRecovered', {
-              bead_id: prior.bead_id,
-              runner: prior.runner || 'claude',
-              duration_ms: Math.max(0, now() - (hold?.since || now())),
-              resumed_beads: [prior.bead_id],
-              refusal: null,
-              switched_from: from_name,
-              switched_to: to_name,
-              repo: prior.repo
-            });
+            if (result.attempt_id) {
+              notifyProviderChanged({
+                moved: { attempt_id: result.attempt_id, account: launched }
+              });
+            }
           } else if (settles_deferred) {
             // The release-shaped recovery the deferring release left out.
             const runner = prior.runner || 'claude';
@@ -38217,14 +38221,6 @@ export function createScheduler(deps) {
               seq: pending.generation,
               summary: `${runner} 공급자 회복`,
               ...(recovered_account ? { account: recovered_account } : {})
-            });
-            notifyLifecycle('providerRecovered', {
-              bead_id: prior.bead_id,
-              runner,
-              duration_ms: Math.max(0, now() - (hold?.since || now())),
-              resumed_beads: [prior.bead_id],
-              refusal: null,
-              repo: prior.repo
             });
           } else if (
             pending.kind === 'account_switch' &&
@@ -38241,20 +38237,6 @@ export function createScheduler(deps) {
                 account: pending.account
               })
             );
-            const [from_name, to_name] = await accountNamesFor(
-              prior.runner || 'claude',
-              [switched_from, pending.account]
-            );
-            notifyLifecycle('providerRecovered', {
-              bead_id: prior.bead_id,
-              runner: prior.runner || 'claude',
-              duration_ms: Math.max(0, now() - (hold?.since || now())),
-              resumed_beads: [prior.bead_id],
-              refusal: null,
-              switched_from: from_name,
-              switched_to: to_name,
-              repo: prior.repo
-            });
           }
         } else if (prior) {
           const reason = result.reason || 'resume_refused';
@@ -38279,6 +38261,8 @@ export function createScheduler(deps) {
         }
       } finally {
         resume_in_flight.delete(pending.attempt_id);
+        // A refusal, a cap and a new hold are all in the queue by now.
+        notifyProviderChanged();
       }
     }
     const marks = wait_unresolved_at.get(workspace);
@@ -41117,6 +41101,7 @@ export function createScheduler(deps) {
         ? { retry: { ...(options.retry || prior.retry), next_at: null } }
         : {}),
       auto_resume_kind: options.auto_resume_kind ?? null,
+      ...(options.resumed_by_hand ? { resumed_by_hand: true } : {}),
       continuation_mode,
       // The user's resume MEANING, carried onto the child (UI-qce9 §5.3) so the
       // post-run failure path and the automatic continuation obey the same
@@ -41275,7 +41260,7 @@ export function createScheduler(deps) {
       const classification = classifyFailure({
         cause: 'base_landing_detected'
       });
-      notifyLifecycle('attemptFailed', {
+      notifyAttemptFailed(workspace, new_attempt_id, {
         bead_id,
         cause: classification.cause,
         repo
@@ -41413,7 +41398,7 @@ export function createScheduler(deps) {
           finished_at: now()
         }
       });
-      notifyLifecycle('attemptFailed', {
+      notifyAttemptFailed(workspace, new_attempt_id, {
         bead_id,
         cause: 'workflow_mode_record_failed',
         repo,
@@ -42462,7 +42447,7 @@ export function createScheduler(deps) {
    * Cap-exempt like every other human-click dispatch.
    *
    * @param {string} workspace
-   * @param {{ bead_id: string, attempt_id: string, prompt: string, prior_receipt?: string|null, resume?: boolean, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string } }} input
+   * @param {{ bead_id: string, attempt_id: string, prompt: string, prior_receipt?: string|null, resume?: boolean, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', resumed_by_hand?: boolean, auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string } }} input
    * @returns {Promise<{ ok: boolean, reason?: string, attempt_id?: string }>}
    */
   async function dispatchReviseFix(workspace, input) {
@@ -44218,7 +44203,7 @@ export function createScheduler(deps) {
     // 확인 필요 push, never `attemptFailed`.
     const stale = latest.cause === 'stale_work_unresolved';
     if (!stale) {
-      notifyLifecycle('attemptFailed', {
+      notifyAttemptFailed(workspace, latest.attempt_id, {
         bead_id,
         cause: latest.cause,
         repo: latest.repo,

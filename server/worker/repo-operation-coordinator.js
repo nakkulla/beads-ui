@@ -1854,6 +1854,7 @@ export function createRepoOperationCoordinator(deps) {
       }
       await notify?.needsHuman({
         bead_id: 'manual',
+        incident: operation_id,
         title: null,
         failure_class:
           operation.kind === 'verify' ? '수동 검증 실패' : '수동 배포 실패',
@@ -9076,6 +9077,7 @@ export function createRepoOperationCoordinator(deps) {
     ) {
       await notify?.needsHuman({
         bead_id: operation.subjects[0]?.bead_id || 'manual',
+        incident: operation_id,
         failure_class: '배포 결과 미확인',
         reason: operation.hold_reason,
         next_action: '저장소 작업 타임라인에서 배포 기록과 서비스 상태 확인',

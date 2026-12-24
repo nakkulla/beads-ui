@@ -8,8 +8,12 @@
  * point where the queue is waiting on a human's [머지] click), and the merge
  * that CLOSES the bead (UI-9rrk).
  *
- * Two properties are load-bearing:
+ * Three properties are load-bearing:
  *
+ *   - ONE ROUTE TABLE. {@link ROUTES} names the channel of every event and
+ *     whether it rings (UI-r7q6). A question that already sits in the issue's
+ *     Discord thread is not repeated here; everything else is posted whether or
+ *     not the repository uses issue threads.
  *   - FIRE-AND-FORGET. The child is spawned detached with `stdio: 'ignore'` and
  *     immediately unref'd; nothing waits on its exit code. A missing `discord`
  *     CLI (ENOENT) surfaces as an async `error` event, which is logged and
@@ -32,7 +36,12 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { externalJobIdentity } from '../../app/protocol.js';
-import { priorWindowDelayLines } from '../../app/utils/failure-sentences.js';
+import {
+  UNKNOWN_FAILURE_TEXT,
+  failureCauseSentence,
+  priorWindowDelayLines,
+  reportedFailureSummary
+} from '../../app/utils/failure-sentences.js';
 import {
   GITHUB_FAILURE_CLASS_LABELS,
   GITHUB_FAILURE_PHRASES,
@@ -40,10 +49,13 @@ import {
   GITHUB_WAIT_POINT_LABELS
 } from '../../app/utils/github-wait.js';
 import { debug } from '../logging.js';
-import { createDiscordProgress } from './discord-progress.js';
+import { noticeName } from './channel-notices.js';
+import { createDiscordProgress, muteMentions } from './discord-progress.js';
 import { humanWaitReason } from './human-wait-store.js';
 import { sanitizeOutput } from './output-sanitize.js';
 import { parseSessionRef, sessionResumeCommand } from './session-ref.js';
+
+/** @import {MessageRef} from './discord-progress.js' */
 
 const default_log = debug('worker:notify');
 
@@ -55,7 +67,7 @@ const default_log = debug('worker:notify');
  * distinguishes it at a glance now that the embed colour is gone (UI-vb0t
  * §3.1).
  */
-const SENDER = '🤖';
+export const SENDER = '🤖';
 
 const TITLE = {
   started: `${SENDER} 🚀 시작`,
@@ -66,18 +78,71 @@ const TITLE = {
   merged: `${SENDER} ✅ 머지 완료`,
   landed: `${SENDER} ✅ 착지 완료`,
   awaiting_user: `${SENDER} ⏸️ 파킹`,
-  provider_hold: `${SENDER} ⏳ 공급자 보류`,
   condition_wait: `${SENDER} ⏳ 배포 조건 대기`,
-  provider_recovered: `${SENDER} ✅ 공급자 회복`,
-  provider_live_preempt: `${SENDER} 🔀 실행 중 계정 전환`,
   startup_wait: `${SENDER} ⏳ 시작 화면 대기`,
   prior_window_delay: `${SENDER} ⏳ 이전 창 정리 대기`,
   startup_advance: `${SENDER} ⏩ 시작 화면 자동 진행`,
-  provider_disarmed: `${SENDER} 🚨 자동 재개 중단`,
   hold: `${SENDER} ⏸️ 머지 보류`,
   github_wait: `${SENDER} ⏳ GitHub 연결 대기`,
   github_head_unreadable: `${SENDER} ⏸️ GitHub 확인 실패 보류`
 };
+
+/**
+ * @typedef {Object} Route
+ * @property {'worker'|'ops'|'log'} to - `worker` is `#beads-worker`. `ops`
+ * holds waits that end by themselves and `log` what is already over; neither
+ * ever rings.
+ * @property {boolean} mention
+ */
+/** @type {Route} */
+const RING = { to: 'worker', mention: true };
+/** @type {Route} */
+const QUIET = { to: 'worker', mention: false };
+/** @type {Route} */
+const UPKEEP = { to: 'ops', mention: false };
+/** @type {Route} */
+const HISTORY = { to: 'log', mention: false };
+
+/** Where each event goes and whether it rings (UI-r7q6 "알림이 가는 곳"). */
+const ROUTES = Object.freeze({
+  attempt_started: RING,
+  pr_submitted: RING,
+  merged: RING,
+  landed: RING,
+  attempt_failed: RING,
+  // Rings unless the caller found the question in the issue's thread.
+  failure: RING,
+  notice: QUIET,
+  // Stops only a person can end. No thread post stands for them.
+  startup_wait: RING,
+  result_unconfirmed: RING,
+  answer_unsettled: RING,
+  conversation_unopened: RING,
+  account_refused: RING,
+  github_unreadable: RING,
+  prior_window_delay: RING,
+  session_inquiry: RING,
+  github_wait: UPKEEP,
+  condition_wait: UPKEEP,
+  account_waiting: UPKEEP,
+  external_done: HISTORY,
+  startup_advanced: HISTORY,
+  conversation_resumed: HISTORY,
+  conversation_takeover: HISTORY,
+  // Posted only by a repository without issue threads.
+  conversation_opened: RING,
+  leaf_limit_question: RING
+});
+
+/** Refused-login outcomes that end without a person. */
+const CLAUDE_REFUSAL_PASSING = new Set([
+  'hub_window_closing',
+  'worktree_still_owned',
+  'provider_gate'
+]);
+
+/** How long a startup-screen push may wait for the thread lookup. */
+const THREAD_LOOKUP_MS = 2000;
 
 const CLAUDE_REFUSAL_WAIT = new Map([
   ['automatic_switch_disabled', '자동 계정 전환이 꺼져 있습니다.'],
@@ -190,17 +255,45 @@ const HYGIENE_IDLE_CLOSE_PREFIX = 'no-delta: 자동 마감 — 실행 항목 없
  * @property {{ session?: string|null, reason?: string|null, tmux_session?: string|null, tmux_window?: string|null, startup?: { state: 'confirmed'|'unconfirmed', reason: string|null } }|null} [conversation] -
  * The automatic failure conversation's launch outcome (UI-jbl1 §3.1). Absent
  * or not launched prints the fallback line; only the `needsHuman` push reads it.
+ * @property {string|null} [incident] - What names this failure when its row has
+ * no attempt: the manual operation it belongs to.
+ */
+/**
+ * What the notice owner settled before a failure push leaves (UI-r7q6).
+ *
+ * @typedef {Object} FailurePushOptions
+ * @property {boolean} [mention] - False when the thread already asks.
+ * @property {string|null} [attempt_id] - The issue's last attempt when the
+ * failure happened. Without one the current last attempt is read.
+ * @property {string} [key] - Names the failure when nothing else does.
  */
 
 /**
  * @typedef {Object} NotifierDeps
- * @property {()=>boolean} [discordOnly]
+ * @property {(repo?: string|null) => boolean} [discordOnly] - Whether this repository asks its questions in issue threads. It gates only the pushes that would repeat such a question; every other push goes out either way.
+ * @property {Pick<import('./channel-notices.js').ChannelNotices, 'get'|'see'|'once'|'revise'>} [notices] - The server-global once record. A notifier built without one repeats a repeated event.
+ * @property {(bead_id: string) => { attempt_id: string|null, thread_url: string|null }} [issueOf] - The issue's last attempt and saved Discord thread, from the execution records. Never a lookup outside this machine.
+ * @property {(window: StartupWaitInput) => Promise<boolean>} [windowAsked] - Whether the issue's thread already waits for an answer to this window.
  * @property {ReturnType<typeof createDiscordProgress>} [discordProgress]
  * @property {() => any} getConfig - Runtime config accessor (server/config.js).
  * @property {(command: string, args: string[], options: any) => any} [spawnImpl]
  * @property {(...args: any[]) => void} [log]
  * @property {(bead_id: string) => Promise<string|null>} [resolveTitle] - Bead title source for the headline. Optional: a notifier built without one sends id-only headlines rather than failing.
  * @property {(key: string, value: string) => Promise<unknown[]>} [listByMetadataField] - Same-rig bd rows carrying one metadata key=value, the source of the follow-up lines (UI-kd1x). Optional: a notifier built without one sends no follow-up lines.
+ */
+
+/**
+ * @typedef {Object} StartupWaitInput
+ * @property {string} bead_id
+ * @property {string|null} [title]
+ * @property {string} label
+ * @property {string|null} [tmux_session]
+ * @property {string|null} [tmux_window]
+ * @property {string|null} [pane_id]
+ * @property {string|null} [session_id]
+ * @property {string|null} [attempt_id] - The attempt this window runs; null for
+ * a conversation window, which only talks about one.
+ * @property {string|null} [repo]
  */
 
 /**
@@ -245,7 +338,7 @@ export function followupLines(rows, bead_id) {
     ) {
       continue;
     }
-    const title = text(
+    const title = publicText(
       typeof issue.title === 'string'
         ? issue.title.replace(/[\r\n]+/g, ' ')
         : null
@@ -285,6 +378,9 @@ export function followupLines(rows, bead_id) {
  * @property {string|null} [tmux_session]
  * @property {string|null} [tmux_window]
  * @property {string|null} [repo]
+ * @property {boolean} [answer_unsettled] - The open window holds a final answer
+ * nothing will process. No question stands for it in the thread, so it is
+ * pushed although the window is open.
  */
 
 /**
@@ -343,7 +439,9 @@ export async function notifyExternalWaitCompleted(input) {
       bead_id: record.bead_id,
       headline,
       repo: input.repo,
-      session: ownerSession(record)
+      session: ownerSession(record),
+      // A session with no usable resume command still owns its own wait.
+      ...(record.owner?.kind === 'session' ? { session_owned: true } : {})
     })
   ) {
     store.recordTimelineEvent(workspace, {
@@ -391,7 +489,7 @@ function ownerSession(record) {
  * @param {unknown} repo
  * @returns {string|null}
  */
-function repoLabel(repo) {
+export function repoLabel(repo) {
   if (typeof repo !== 'string' || repo.length === 0) {
     return null;
   }
@@ -426,6 +524,114 @@ function text(value) {
 function firstLine(value) {
   const trimmed = text(value);
   return trimmed === null ? null : (text(trimmed.split('\n')[0]) ?? null);
+}
+
+/**
+ * An absolute path on this machine, not the path of a URL. iCloud keeps a space
+ * in `Mobile Documents`, and a registered repository lives under it.
+ */
+const LOCAL_PATH =
+  /(?<![\w:/.~])(?:~|\/(?:Users|home|private|tmp|var|opt|Volumes))\/(?:[^\s'"`)\],]|(?<=\/Mobile) (?=Documents\/))+/g;
+
+/**
+ * Free text as a post may carry it: no credentials, and a local path cut to its
+ * last name.
+ *
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+export function publicText(value) {
+  const raw = text(value);
+  return raw === null
+    ? null
+    : sanitizeOutput(raw).replace(LOCAL_PATH, (found) => path.basename(found));
+}
+
+/** @param {unknown} value */
+export function publicLine(value) {
+  return publicText(firstLine(value));
+}
+
+/**
+ * A failure cause the way the issue card says it, with the code behind it. A
+ * code without a sentence stays as it is.
+ *
+ * @param {unknown} code
+ * @returns {string|null}
+ */
+export function reasonText(code) {
+  const raw = publicLine(code);
+  if (raw === null) {
+    return null;
+  }
+  const sentence = failureCauseSentence(raw);
+  return sentence === '' || sentence === UNKNOWN_FAILURE_TEXT
+    ? raw
+    : `${sentence} (${raw})`;
+}
+
+/**
+ * A moment on the server's own clock, such as `12월 24일 23:00`.
+ *
+ * @param {number} at
+ */
+export function localTime(at) {
+  const date = new Date(at);
+  const clock = [date.getHours(), date.getMinutes()]
+    .map((part) => String(part).padStart(2, '0'))
+    .join(':');
+  return `${date.getMonth() + 1}월 ${date.getDate()}일 ${clock}`;
+}
+
+/**
+ * The body form of the maintenance channel (`discord --help` "유지보수 본문
+ * 규약").
+ *
+ * @param {string} happened
+ * @param {string} impact
+ * @param {string} todo - `없음` when nobody has to act.
+ */
+function upkeepLines(happened, impact, todo) {
+  return [`무슨 일 · ${happened}`, `영향 · ${impact}`, `할 일 · ${todo}`];
+}
+
+/** @param {unknown} session */
+function windowOpened(session) {
+  return session === 'launched' || session === 'already_running';
+}
+
+/**
+ * Whether this command posts to `#beads-worker` as the bot, the one transport
+ * that returns a message number.
+ *
+ * @param {string[]|null} cmd
+ */
+function isWorkerBot(cmd) {
+  return (
+    cmd?.length === 3 &&
+    cmd[0] === 'discord' &&
+    cmd[1] === '--channel' &&
+    cmd[2] === 'worker'
+  );
+}
+
+/**
+ * Set on a push about work a session outside the Worker delivered (UI-r7q6).
+ *
+ * @typedef {{ provider: string|null, followups: { id: string, title: string|null }[] }} DirectSession -
+ * Its follow-ups come from the scan that found the delivery, not from a lookup.
+ */
+
+/**
+ * The `실행:` line of a direct session. No record holds its model.
+ *
+ * @param {DirectSession|undefined} session
+ */
+function directSessionLines(session) {
+  if (!session) {
+    return [];
+  }
+  return [`실행: 직접 세션${session.provider ? ` (${session.provider})` : ''}`];
 }
 
 /** How many protected paths a landing notice names before `외 <k>개`. */
@@ -488,18 +694,17 @@ export function selfImprovementLines(self_improvement) {
  * @param {string|null} bead_title
  * @returns {string}
  */
-function headline(transition, bead_id, bead_title) {
+export function headline(transition, bead_id, bead_title) {
   const id = String(bead_id);
-  if (!bead_title) {
+  const shown = publicText(bead_title);
+  if (!shown) {
     return `${transition} — ${id}`;
   }
   // Counted in code POINTS, not UTF-16 units: slicing a title mid-surrogate
   // would put a broken character in the preview.
-  const chars = Array.from(bead_title);
+  const chars = Array.from(shown);
   const title =
-    chars.length > TITLE_MAX
-      ? `${chars.slice(0, TITLE_MAX).join('')}…`
-      : bead_title;
+    chars.length > TITLE_MAX ? `${chars.slice(0, TITLE_MAX).join('')}…` : shown;
   return `${transition} — ${id} ${title}`;
 }
 
@@ -535,34 +740,33 @@ function failureConversationLine(conversation) {
  * @param {NotifierDeps} deps
  * @returns {{
  *   manualDeploy: import('./manual-deploy-notifications.js').SendNotice,
- *   attemptStarted: (input: { bead_id: string, title?: string|null, runner?: string|null, model?: string|null, effort?: string|null, speed?: string|null, repo?: string|null, kind?: string|null, decision?: string|null, session_lane?: { tmux_session?: string|null, tmux_window?: string|null }|null, hygiene?: boolean }) => Promise<void>,
+ *   attemptStarted: (input: { bead_id: string, title?: string|null, runner?: string|null, model?: string|null, effort?: string|null, speed?: string|null, repo?: string|null, kind?: string|null, decision?: string|null, session_lane?: { tmux_session?: string|null, tmux_window?: string|null }|null, hygiene?: boolean, attempt_id?: string|null }) => Promise<void>,
  *   conversationConfirm: (input: ConversationConfirmInput) => Promise<boolean>,
  *   conversationTakeover: (input: { bead_id: string }) => Promise<boolean>,
  *   conversationResumed: (input: { bead_id: string, title?: string|null, decision?: string|null, action?: string|null, repo?: string|null, auto_proceed?: boolean }) => Promise<boolean>,
  *   attemptFailed: (input: { bead_id: string, cause: string, repo?: string|null, cause_detail?: { reason: string, command: string|null }|null }) => Promise<void>,
- *   prWaitEntered: (input: { bead_id: string, pr_url?: string|null, repo?: string|null }) => Promise<void>,
- *   mergeCompleted: (input: { bead_id: string, pr_url?: string|null, repo?: string|null }) => Promise<void>,
- *   quickfixLanded: (input: { bead_id: string, title?: string|null, head_sha?: string|null, close_kind?: string|null, close_reason?: string|null, hygiene?: boolean, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
- *   awaitingUser: (input: { bead_id: string, title?: string|null, awaiting_user?: string|null, stale_kind?: string|null, branch?: string|null, session?: string|null, reason?: string|null, mode?: string|null, fallback_reason?: string|null, session_id?: string|null, tmux_session?: string|null, tmux_window?: string|null, redispatch_refusal?: string|null, bridge_active?: boolean, repo?: string|null }) => Promise<void>,
- *   providerHoldEntered: (input: { bead_id: string, runner: string, kind: string, detail: string, summary: string, account?: string|null, resets_at?: number|null, auto_switch?: 'none'|'cap'|'unconfigured'|'disabled'|null, cross_runner?: boolean, cross_candidate_probe?: boolean, repo?: string|null }) => Promise<void>,
+ *   prWaitEntered: (input: { bead_id: string, title?: string|null, pr_url?: string|null, merge_decision_wait?: boolean, repo?: string|null, direct_session?: DirectSession }) => Promise<void>,
+ *   mergeCompleted: (input: { bead_id: string, title?: string|null, pr_url?: string|null, repo?: string|null, direct_session?: DirectSession }) => Promise<void>,
+ *   quickfixLanded: (input: { bead_id: string, direct_session?: DirectSession, title?: string|null, head_sha?: string|null, close_kind?: string|null, close_reason?: string|null, hygiene?: boolean, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
+ *   awaitingUser: (input: { bead_id: string, title?: string|null, awaiting_user?: string|null, stale_kind?: string|null, branch?: string|null, session?: string|null, reason?: string|null, mode?: string|null, fallback_reason?: string|null, session_id?: string|null, tmux_session?: string|null, tmux_window?: string|null, redispatch_refusal?: string|null, bridge_active?: boolean, repo?: string|null }, options?: FailurePushOptions) => Promise<void>,
  *   accountRefused: (input: { bead_id: string, attempt_id: string, outcome: string, repo?: string|null }) => Promise<void>,
  *   conditionWaitEntered: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void>,
  *   githubHold: (input: { bead_id: string, reason: string, since: number, wait_point?: string|null, failure_class?: string|null, pr_url?: string|null, repo?: string|null }) => Promise<void>,
- *   providerRecovered: (input: { bead_id: string, runner: string, duration_ms: number, resumed_beads?: string[], refusal?: string|null, switched_from?: string|null, switched_to?: string|null, candidate_accounts?: string[], repo?: string|null }) => Promise<void>,
- *   providerAutoResumeDisarmed: (input: { bead_id: string, runner: string, reason: string, repo?: string|null }) => Promise<void>,
- *   providerLivePreempt: (input: { bead_id: string, runner: string, from: string, to: string, window: string, pct: number, repo?: string|null }) => Promise<void>,
  *   enabled: () => boolean,
- *   startupWait: (input: { bead_id: string, title?: string|null, label: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
+ *   startupWait: (input: StartupWaitInput) => Promise<void>,
  *   priorWindowDelay: (input: { bead_id: string, window: Parameters<typeof priorWindowDelayLines>[0], repo?: string|null }) => Promise<void>,
  *   leafLimitQuestion: (input: { bead_id: string, repo?: string|null, text: string }) => Promise<boolean>,
  *   resultUnconfirmed: (input: { bead_id: string, repo?: string|null, first_line?: string|null, terminal_kind?: NonNullable<import('./runner/session.js').RunnerVerdict['terminal_result']>['kind']|null }) => Promise<boolean>,
  *   startupAutoAdvance: (input: { bead_id: string, title?: string|null, heading: string, choice: string, tmux_session?: string|null, tmux_window?: string|null, repo?: string|null }) => Promise<void>,
- *   needsHuman: (input: NeedsHumanInput) => Promise<void>,
- *   hold: (input: NeedsHumanInput) => Promise<void>,
+ *   needsHuman: (input: NeedsHumanInput, options?: FailurePushOptions) => Promise<void>,
+ *   hold: (input: NeedsHumanInput, options?: FailurePushOptions) => Promise<void>,
  *   factWaitConfirmed: (row: import('./human-wait-store.js').HumanWaitRecord) => Promise<boolean>,
- *   externalWaitCompleted: (input: { bead_id: string, headline: string, repo: string, session?: { label: string, resume_command: string }|null }) => Promise<boolean>,
+ *   externalWaitCompleted: (input: { bead_id: string, headline: string, repo: string, session?: { label: string, resume_command: string }|null, session_owned?: boolean }) => Promise<boolean>,
  *   sessionInquiryCreated: (input: SessionInquiryCreatedInput) => Promise<boolean>,
- *   codexCreditNotice: (input: { channel: 'ops'|'alert', message: string }) => boolean
+ *   codexCreditNotice: (input: { channel: 'ops'|'alert', message: string }) => boolean,
+ *   postNotice: (input: { name: string, text: string, mention?: boolean, bead_id?: string }) => Promise<boolean>,
+ *   canRevise: () => boolean,
+ *   reviseNotice: (name: string, text: string) => Promise<boolean>
  * }}
  */
 export function createNotifier(deps) {
@@ -581,13 +785,9 @@ export function createNotifier(deps) {
    * throws counts as off — a broken config must not push, and must not throw
    * into the scheduler either.
    *
-   * @param {boolean} [worker]
    * @returns {string[]|null}
    */
-  function resolveCmd(worker = true) {
-    if (worker && deps.discordOnly?.()) {
-      return null;
-    }
+  function resolveCmd() {
     /** @type {any} */
     let section;
     try {
@@ -615,43 +815,40 @@ export function createNotifier(deps) {
   /**
    * Spawn the notification command without a shell and forget it.
    *
-   * The message is the ONLY argument: no title flag (which would make the CLI
-   * build an embed the push preview drops), no colour flag (embed-only), and no
-   * quiet flag — a message with no mention does not reach the notification
-   * centre at all under a mention-only channel setting (UI-vb0t §3.1).
-   *
-   * The argv is passed IN, not resolved here: the caller has to know whether
-   * notifications are on before it does any work, so it reads the config first
-   * and hands the result down.
+   * The message is the last argument, with no title flag (which would make the
+   * CLI build an embed the push preview drops) and no colour flag (embed-only).
+   * Mentions written inside it are defused here, the one place every command
+   * push passes.
    *
    * @param {string[]} cmd
    * @param {string} message
-   * @param {boolean} [log_exit]
    */
-  function send(cmd, message, log_exit = false) {
+  function send(cmd, message) {
     try {
-      const child = spawnImpl(cmd[0], [...cmd.slice(1), message], {
-        stdio: 'ignore',
-        detached: true
-      });
+      const child = spawnImpl(
+        cmd[0],
+        [...cmd.slice(1), muteMentions(message)],
+        {
+          stdio: 'ignore',
+          detached: true
+        }
+      );
       if (child && typeof child.on === 'function') {
         // ENOENT (no `discord` on PATH) arrives here, not as a spawn throw.
         child.on('error', (/** @type {any} */ err) => {
           log('notify spawn error: %o', err);
         });
-        if (log_exit) {
-          child.on(
-            'exit',
-            (
-              /** @type {number|null} */ code,
-              /** @type {string|null} */ signal
-            ) => {
-              if (code !== 0) {
-                log('notify exited unsuccessfully: %s %s', code, signal);
-              }
+        child.on(
+          'exit',
+          (
+            /** @type {number|null} */ code,
+            /** @type {string|null} */ signal
+          ) => {
+            if (code !== 0) {
+              log('notify exited unsuccessfully: %s %s', code, signal);
             }
-          );
-        }
+          }
+        );
       }
       if (child && typeof child.unref === 'function') {
         child.unref();
@@ -661,6 +858,141 @@ export function createNotifier(deps) {
       log('notify spawn failed: %o', err);
       return false;
     }
+  }
+
+  /**
+   * Post to one channel. A quiet `#beads-worker` post goes through the bot,
+   * which returns the number a later edit needs; any other configured command
+   * takes `-q` instead and returns none.
+   *
+   * @param {Route['to']} to
+   * @param {string} message
+   * @param {boolean} mention
+   * @returns {Promise<MessageRef|boolean|null>} Falsy when the outcome is
+   * unknown.
+   */
+  async function deliver(to, message, mention) {
+    const cmd = resolveCmd();
+    if (!cmd) {
+      return null;
+    }
+    if (to !== 'worker') {
+      return send([...cmd, '--channel', to], message);
+    }
+    if (mention) {
+      return send(cmd, message);
+    }
+    if (!isWorkerBot(cmd)) {
+      return send([...cmd, '-q'], message);
+    }
+    const posted = await discordProgress(
+      message,
+      null,
+      () => isWorkerBot(resolveCmd()),
+      false
+    );
+    if (!posted) {
+      log('quiet Discord post unconfirmed');
+    }
+    return posted;
+  }
+
+  /**
+   * The issue's last attempt and saved thread. A failed read costs the thread
+   * line and the once record of a failure, never the push.
+   *
+   * @param {string|null} bead_id
+   */
+  function issueFacts(bead_id) {
+    if (bead_id !== null && typeof deps.issueOf === 'function') {
+      try {
+        return deps.issueOf(bead_id);
+      } catch (err) {
+        log('issue record read failed: %o', err);
+      }
+    }
+    return { attempt_id: null, thread_url: null };
+  }
+
+  /**
+   * Send one event where {@link ROUTES} says. With a name it is sent once for
+   * good, and an event that happens while notifications are off is recorded as
+   * seen so that turning them on replays nothing. Config is read FIRST, before
+   * any lookup: off has to stay a no-op, not a `bd show` thrown away.
+   *
+   * @param {keyof typeof ROUTES} event
+   * @param {{ bead_id?: string|null, name?: string|null, mention?: boolean }} post
+   * @param {() => Promise<string[]>|string[]} build
+   * @returns {Promise<boolean>} Whether this call sent it.
+   */
+  async function announce(event, post, build) {
+    const { bead_id = null, name = null } = post;
+    const { to, mention } = ROUTES[event];
+    try {
+      if (resolveCmd() === null) {
+        if (name !== null) {
+          deps.notices?.see(name);
+        }
+        return false;
+      }
+      if (name !== null && deps.notices?.get(name)) {
+        return false;
+      }
+      const lines = await build();
+      const { thread_url } = issueFacts(bead_id);
+      const message = [
+        ...lines,
+        ...(thread_url ? [`스레드: ${thread_url}`] : [])
+      ].join('\n');
+      const leave = () => deliver(to, message, post.mention ?? mention);
+      return name !== null && deps.notices
+        ? await deps.notices.once(name, leave)
+        : !!(await leave());
+    } catch (err) {
+      log('%s notification failed: %o', event, err);
+      return false;
+    }
+  }
+
+  /**
+   * @param {unknown} repo
+   */
+  function usesThreads(repo) {
+    try {
+      return (
+        deps.discordOnly?.(typeof repo === 'string' ? repo : null) === true
+      );
+    } catch (err) {
+      log('thread mode read failed: %o', err);
+      return false;
+    }
+  }
+
+  /**
+   * The once name of a failure: the issue's last attempt, the failure kind and
+   * the cause. A row without any attempt is told apart by its operation or PR;
+   * one with neither by the key the notice owner saved it under.
+   *
+   * @param {{ bead_id: string, incident?: string|null, pr_url?: string|null }} input
+   * @param {string} kind
+   * @param {unknown} reason
+   * @param {FailurePushOptions} [options]
+   */
+  function failureName(input, kind, reason, options = {}) {
+    const attempt_id =
+      options.attempt_id ??
+      issueFacts(input.bead_id).attempt_id ??
+      text(input.incident) ??
+      text(input.pr_url) ??
+      text(options.key);
+    return attempt_id === null
+      ? null
+      : noticeName.failed({
+          bead_id: String(input.bead_id),
+          attempt_id,
+          kind,
+          reason: text(reason)
+        });
   }
 
   /**
@@ -688,14 +1020,23 @@ export function createNotifier(deps) {
    * are fail-quiet: the push goes out without the lines rather than waiting on
    * or failing over them, because the landing path awaits this push.
    *
-   * @param {unknown} bead_id
+   * @param {{ bead_id: string, direct_session?: DirectSession }} input
    * @returns {Promise<string[]>}
    */
-  async function lookupFollowupLines(bead_id) {
+  async function lookupFollowupLines({ bead_id, direct_session }) {
+    const id = String(bead_id);
+    if (direct_session) {
+      return followupLines(
+        direct_session.followups.map((row) => ({
+          ...row,
+          metadata: { worker_created_from: id }
+        })),
+        id
+      );
+    }
     if (typeof deps.listByMetadataField !== 'function') {
       return [];
     }
-    const id = String(bead_id);
     /** @type {ReturnType<typeof setTimeout>|undefined} */
     let timer;
     try {
@@ -724,12 +1065,12 @@ export function createNotifier(deps) {
    * dropped when absent rather than printed empty.
    *
    * @param {string} transition
-   * @param {{ bead_id: string, pr_url?: string|null, repo?: string|null }} input
-   * @param {string|null} bead_title
+   * @param {{ bead_id: string, title?: string|null, pr_url?: string|null, repo?: string|null, direct_session?: DirectSession }} input
    */
-  function prBody(transition, input, bead_title) {
+  async function prBody(transition, input) {
+    const bead_title = text(input.title) ?? (await lookupTitle(input.bead_id));
     const lines = [headline(transition, input.bead_id, bead_title)];
-    const pr_url = text(input.pr_url);
+    const pr_url = publicLine(input.pr_url);
     if (pr_url) {
       lines.push(pr_url);
     }
@@ -737,7 +1078,8 @@ export function createNotifier(deps) {
     if (repo) {
       lines.push(`리포: ${repo}`);
     }
-    return lines.join('\n');
+    lines.push(...directSessionLines(input.direct_session));
+    return lines;
   }
 
   /**
@@ -758,26 +1100,6 @@ export function createNotifier(deps) {
       return CONVERSATION_TITLE.resumed;
     }
     return TITLE.started;
-  }
-
-  /**
-   * One conversation-stage push; the caller builds the lines.
-   *
-   * @param {string} label
-   * @param {() => Promise<string[]>} build
-   * @returns {Promise<boolean>}
-   */
-  async function sendConversation(label, build) {
-    try {
-      const cmd = resolveCmd();
-      if (!cmd) {
-        return false;
-      }
-      return send(cmd, (await build()).join('\n'));
-    } catch (err) {
-      log('%s notification failed: %o', label, err);
-      return false;
-    }
   }
 
   /**
@@ -811,61 +1133,90 @@ export function createNotifier(deps) {
    *
    * @param {NeedsHumanInput} input
    * @param {'needs_human'|'hold'} kind
+   * @param {FailurePushOptions} [options]
    */
-  async function sendFailure(input, kind) {
+  async function sendFailure(input, kind, options) {
+    const failure_class = text(input.failure_class);
+    await announce(
+      'failure',
+      {
+        bead_id: input.bead_id,
+        name: failureName(input, failure_class ?? kind, input.reason, options),
+        mention: options?.mention
+      },
+      async () => {
+        const bead_title =
+          text(input.title) ?? (await lookupTitle(input.bead_id));
+        const title =
+          kind === 'hold' ? TITLE.hold : confirmFailureTitle(failure_class);
+        const lines = [headline(title, input.bead_id, bead_title)];
+        if (failure_class) {
+          lines.push(`클래스: ${failure_class}`);
+        }
+        const reason = reasonText(input.reason);
+        if (reason) {
+          // The card drops a detail that only repeats the code; so does this.
+          const detail = publicLine(
+            reportedFailureSummary(input.reason_detail, input.reason)
+          );
+          lines.push(`사유: ${reason}${detail ? ` — ${detail}` : ''}`);
+        }
+        const next_action = text(input.next_action);
+        if (next_action) {
+          lines.push(`다음: ${next_action}`);
+        }
+        if (kind === 'needs_human') {
+          lines.push(failureConversationLine(input.conversation));
+        }
+        const pr_url = publicLine(input.pr_url);
+        if (pr_url) {
+          lines.push(pr_url);
+        }
+        const repo = repoLabel(input.repo);
+        if (repo) {
+          lines.push(`리포: ${repo}`);
+        }
+        return lines;
+      }
+    );
+  }
+
+  /**
+   * Whether the issue's thread already waits for an answer to this startup
+   * screen. A window that cannot be matched, a failed read and one slower than
+   * two seconds all answer no, so the push rings.
+   *
+   * @param {StartupWaitInput} input
+   */
+  async function askedInThread(input) {
+    if (typeof deps.windowAsked !== 'function' || !usesThreads(input.repo)) {
+      return false;
+    }
+    /** @type {ReturnType<typeof setTimeout>|undefined} */
+    let timer;
     try {
-      const cmd = resolveCmd();
-      if (!cmd) {
-        return;
-      }
-      const bead_title =
-        text(input.title) ?? (await lookupTitle(input.bead_id));
-      const failure_class = text(input.failure_class);
-      const title =
-        kind === 'hold' ? TITLE.hold : confirmFailureTitle(failure_class);
-      const lines = [headline(title, input.bead_id, bead_title)];
-      if (failure_class) {
-        lines.push(`클래스: ${failure_class}`);
-      }
-      const reason = text(input.reason);
-      if (reason) {
-        const detail = firstLine(input.reason_detail);
-        lines.push(`사유: ${reason}${detail ? ` — ${detail}` : ''}`);
-      }
-      const next_action = text(input.next_action);
-      if (next_action) {
-        lines.push(`다음: ${next_action}`);
-      }
-      if (kind === 'needs_human') {
-        lines.push(failureConversationLine(input.conversation));
-      }
-      const pr_url = text(input.pr_url);
-      if (pr_url) {
-        lines.push(pr_url);
-      }
-      const repo = repoLabel(input.repo);
-      if (repo) {
-        lines.push(`리포: ${repo}`);
-      }
-      send(cmd, lines.join('\n'));
+      return await Promise.race([
+        deps.windowAsked(input),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(false), THREAD_LOOKUP_MS);
+          timer.unref?.();
+        })
+      ]);
     } catch (err) {
-      log('failure notification failed: %o', err);
+      log('startup question lookup failed: %o', err);
+      return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
   return {
     async manualDeploy(message, edit = null) {
-      const cmd = resolveCmd(false);
-      /** @param {string[]|null} args */
-      const workerBot = (args) =>
-        args?.length === 3 &&
-        args[0] === 'discord' &&
-        args[1] === '--channel' &&
-        args[2] === 'worker';
-      if (workerBot(cmd)) {
+      const cmd = resolveCmd();
+      if (isWorkerBot(cmd)) {
         try {
           const result = await discordProgress(message, edit, () =>
-            workerBot(resolveCmd(false))
+            isWorkerBot(resolveCmd())
           );
           if (result) {
             return result;
@@ -875,9 +1226,45 @@ export function createNotifier(deps) {
         }
         log('manual deployment Discord delivery unconfirmed');
       } else if (cmd && !edit) {
-        send(cmd, message, true);
+        send(cmd, message);
       }
       return null;
+    },
+    /**
+     * Post one named `#beads-worker` notice of the caller's own text, quiet
+     * unless asked. {@link reviseNotice} rewrites it later. A notice about one
+     * issue names it, and its saved thread is linked.
+     *
+     * @param {{ name: string, text: string, mention?: boolean, bead_id?: string }} input
+     */
+    postNotice(input) {
+      return announce(
+        'notice',
+        { bead_id: input.bead_id, name: input.name, mention: input.mention },
+        () => [input.text]
+      );
+    },
+    /**
+     * Whether a posted notice can be rewritten at all: only the bot's own posts
+     * can, and only while it is the configured command.
+     */
+    canRevise() {
+      return !!deps.notices && isWorkerBot(resolveCmd());
+    },
+    /**
+     * Rewrite a named notice in full. False when it cannot be edited: no
+     * message number, another command, or notifications off.
+     *
+     * @param {string} name
+     * @param {string} content
+     */
+    async reviseNotice(name, content) {
+      if (!deps.notices || !isWorkerBot(resolveCmd())) {
+        return false;
+      }
+      return deps.notices.revise(name, content, (body, message) =>
+        discordProgress(body, message, () => isWorkerBot(resolveCmd()))
+      );
     },
     conversationConfirm(input) {
       if (
@@ -887,13 +1274,29 @@ export function createNotifier(deps) {
       ) {
         return Promise.resolve(false);
       }
-      return sendConversation('conversationConfirm', async () => {
+      const opened = windowOpened(input.session);
+      const unsettled = opened && input.answer_unsettled === true;
+      // An open window asks in the issue's thread itself.
+      if (opened && !unsettled && usesThreads(input.repo)) {
+        return Promise.resolve(false);
+      }
+      /** @type {keyof typeof ROUTES} */
+      const event = unsettled
+        ? 'answer_unsettled'
+        : opened
+          ? 'conversation_opened'
+          : 'conversation_unopened';
+      return announce(event, { bead_id: input.bead_id }, async () => {
         if (input.followup_spec_authoring) {
           const { source_id, unread } = input.followup_spec_authoring;
           if (unread) {
             return [
               `후속 스펙 작성 대상 조회 실패 — 출처 ${source_id}`,
-              ...unread
+              // Each entry leads with a repository root; its name is enough.
+              ...unread.map((entry) => {
+                const [root, ...rest] = entry.split(' · ');
+                return [path.basename(root), ...rest].join(' · ');
+              })
             ];
           }
           return [
@@ -922,14 +1325,11 @@ export function createNotifier(deps) {
         if (reason) {
           lines.push(`이유: ${reason}`);
         }
-        const sentence = firstLine(input.sentence);
+        const sentence = publicLine(input.sentence);
         if (sentence) {
           lines.push(`세션: ${sentence}`);
         }
-        if (
-          input.session === 'launched' ||
-          input.session === 'already_running'
-        ) {
+        if (opened) {
           const place = [text(input.tmux_session), text(input.tmux_window)]
             .filter(Boolean)
             .join(':');
@@ -947,10 +1347,14 @@ export function createNotifier(deps) {
       });
     },
     conversationTakeover(input) {
-      return sendConversation('conversationTakeover', async () => [
-        `${CONVERSATION_TITLE.takeover} — ${input.bead_id}`,
-        'Worker는 정산만 관찰'
-      ]);
+      return announce(
+        'conversation_takeover',
+        { bead_id: input.bead_id },
+        () => [
+          `${CONVERSATION_TITLE.takeover} — ${input.bead_id}`,
+          'Worker는 정산만 관찰'
+        ]
+      );
     },
     // The `↪ 인계` push of a handoff that runs a row's exit rather
     // than resuming an attempt (UI-18a5 §3.4): headline, decision, then what
@@ -958,32 +1362,36 @@ export function createNotifier(deps) {
     // once, when the exit started. A `자동 진행` exit (UI-19sj §3.6) has its
     // own title and the same body.
     conversationResumed(input) {
-      return sendConversation('conversationResumed', async () => {
-        const bead_title =
-          text(input.title) ?? (await lookupTitle(input.bead_id));
-        const lines = [
-          headline(
-            input.auto_proceed === true
-              ? CONVERSATION_TITLE.auto_proceed
-              : CONVERSATION_TITLE.resumed,
-            input.bead_id,
-            bead_title
-          )
-        ];
-        const decision = firstLine(input.decision);
-        if (decision) {
-          lines.push(`결정: ${decision}`);
+      return announce(
+        'conversation_resumed',
+        { bead_id: input.bead_id },
+        async () => {
+          const bead_title =
+            text(input.title) ?? (await lookupTitle(input.bead_id));
+          const lines = [
+            headline(
+              input.auto_proceed === true
+                ? CONVERSATION_TITLE.auto_proceed
+                : CONVERSATION_TITLE.resumed,
+              input.bead_id,
+              bead_title
+            )
+          ];
+          const decision = publicLine(input.decision);
+          if (decision) {
+            lines.push(`결정: ${decision}`);
+          }
+          const action = text(input.action);
+          if (action) {
+            lines.push(`실행: ${action}`);
+          }
+          const repo = repoLabel(input.repo);
+          if (repo) {
+            lines.push(`리포: ${repo}`);
+          }
+          return lines;
         }
-        const action = text(input.action);
-        if (action) {
-          lines.push(`실행: ${action}`);
-        }
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        return lines;
-      });
+      );
     },
     async factWaitConfirmed(row) {
       const cmd = resolveCmd();
@@ -1001,7 +1409,8 @@ export function createNotifier(deps) {
         .join('\n');
       try {
         return await new Promise((resolve) => {
-          const child = spawnImpl(cmd[0], [...cmd.slice(1), message], {
+          const args = [...cmd.slice(1), muteMentions(message)];
+          const child = spawnImpl(cmd[0], args, {
             stdio: 'ignore',
             timeout: 15_000,
             killSignal: 'SIGKILL'
@@ -1020,427 +1429,303 @@ export function createNotifier(deps) {
       }
     },
     async externalWaitCompleted(input) {
-      try {
-        const cmd = resolveCmd(!input.session);
-        if (!cmd) {
-          return false;
-        }
-        const summary =
-          `✅ 외부 작업 완료 · ${input.bead_id} · ${input.headline}${
-            input.session ? ` · 세션 ${input.session.label}` : ''
-          }`
-            .replace(/\s+/g, ' ')
-            .trim();
-        return send(
-          cmd,
-          input.session
-            ? `${summary}\n${input.session.resume_command}`
-            : summary
-        );
-      } catch (err) {
-        log('external wait completion notification failed: %o', err);
-        return false;
+      const { session } = input;
+      const summary =
+        `✅ 외부 작업 완료 · ${input.bead_id} · ${input.headline}${
+          session ? ` · 세션 ${session.label}` : ''
+        }`
+          .replace(/\s+/g, ' ')
+          .trim();
+      if (!session && input.session_owned !== true) {
+        return announce('external_done', { bead_id: input.bead_id }, () => [
+          summary
+        ]);
       }
+      const cmd = resolveCmd();
+      return cmd
+        ? send(cmd, session ? `${summary}\n${session.resume_command}` : summary)
+        : false;
     },
     async attemptStarted(input) {
-      try {
-        if (input.hygiene === true) {
-          return;
-        }
-        // Config FIRST, before any lookup: notifications being off has to stay
-        // a pure no-op, not a `bd show` whose result is thrown away.
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        // The dispatch snapshot already carries the title; only the resumed and
-        // conflict launches have to go and read it.
-        const bead_title =
-          text(input.title) ?? (await lookupTitle(input.bead_id));
-        const kind = String(input.kind ?? '');
-        const lines = [headline(startedTitle(kind), input.bead_id, bead_title)];
-        // The session-lane variant (UI-lbm5 §4.4): the one line that says
-        // where the window opened, sent once at launch. Its later answer
-        // waits are never pushed from here.
-        const lane = input.session_lane;
-        if (lane) {
-          const place = [text(lane.tmux_session), text(lane.tmux_window)]
-            .filter(Boolean)
-            .join(':');
-          lines.push(
-            place ? `${SESSION_LANE_STARTED} · ${place}` : SESSION_LANE_STARTED
-          );
-        }
-        const repo = repoLabel(input.repo);
-        // `<runner> <model> / <effort> / <speed>`: the runner leads because a model name
-        // alone no longer says which CLI ran (`sol` is codex, `opus` claude),
-        // and it is the only part that is always resolved. Every piece is
-        // omitted when absent, so a legacy caller still reads `model / effort`.
-        const exec = [
-          [text(input.runner), text(input.model)].filter(Boolean).join(' '),
-          text(input.effort),
-          text(input.speed)
-        ]
-          .filter(Boolean)
-          .join(' / ');
-        if (kind === 'conversation_return') {
-          // UI-nuwy §3.7 fixes this push's order: headline, decision, exec.
-          const decision = firstLine(input.decision);
-          if (decision) {
-            lines.push(`결정: ${decision}`);
+      if (input.hygiene === true) {
+        return;
+      }
+      const attempt_id = text(input.attempt_id);
+      await announce(
+        'attempt_started',
+        {
+          bead_id: input.bead_id,
+          name: attempt_id === null ? null : noticeName.started(attempt_id)
+        },
+        async () => {
+          // The dispatch snapshot already carries the title; only the resumed
+          // and conflict launches have to go and read it.
+          const bead_title =
+            text(input.title) ?? (await lookupTitle(input.bead_id));
+          const kind = String(input.kind ?? '');
+          const lines = [
+            headline(startedTitle(kind), input.bead_id, bead_title)
+          ];
+          // The session-lane variant (UI-lbm5 §4.4): the one line that says
+          // where the window opened, sent once at launch. Its later answer
+          // waits are never pushed from here.
+          const lane = input.session_lane;
+          if (lane) {
+            const place = [text(lane.tmux_session), text(lane.tmux_window)]
+              .filter(Boolean)
+              .join(':');
+            lines.push(
+              place
+                ? `${SESSION_LANE_STARTED} · ${place}`
+                : SESSION_LANE_STARTED
+            );
           }
-          if (exec.length > 0) {
-            lines.push(`실행: ${exec}`);
+          const repo = repoLabel(input.repo);
+          // `<runner> <model> / <effort> / <speed>`: the runner leads because a model name
+          // alone no longer says which CLI ran (`sol` is codex, `opus` claude),
+          // and it is the only part that is always resolved. Every piece is
+          // omitted when absent, so a legacy caller still reads `model / effort`.
+          const exec = [
+            [text(input.runner), text(input.model)].filter(Boolean).join(' '),
+            text(input.effort),
+            text(input.speed)
+          ]
+            .filter(Boolean)
+            .join(' / ');
+          if (kind === 'conversation_return') {
+            // UI-nuwy §3.7 fixes this push's order: headline, decision, exec.
+            const decision = publicLine(input.decision);
+            if (decision) {
+              lines.push(`결정: ${decision}`);
+            }
+            if (exec.length > 0) {
+              lines.push(`실행: ${exec}`);
+            }
+            if (repo) {
+              lines.push(`리포: ${repo}`);
+            }
+            return lines;
           }
           if (repo) {
             lines.push(`리포: ${repo}`);
           }
-          send(cmd, lines.join('\n'));
-          return;
+          if (exec.length > 0) {
+            lines.push(`실행: ${exec}`);
+          }
+          return lines;
         }
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        if (exec.length > 0) {
-          lines.push(`실행: ${exec}`);
-        }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('attemptStarted failed: %o', err);
-      }
+      );
     },
 
     async attemptFailed(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title = await lookupTitle(input.bead_id);
-        const lines = [headline(TITLE.failed, input.bead_id, bead_title)];
-        const cause = text(input.cause);
-        lines.push(`사유: ${cause ?? 'unknown'}`);
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        // The blocker path's evidence (UI-2o4z): the guard that fired and the
-        // command it matched, so the push says what the banner says.
-        const detail = input.cause_detail;
-        if (detail) {
-          const reason = text(detail.reason);
-          if (reason) {
-            lines.push(`가드: ${reason}`);
+      await announce(
+        'attempt_failed',
+        {
+          bead_id: input.bead_id,
+          name: failureName(input, 'attempt', input.cause)
+        },
+        async () => {
+          const bead_title = await lookupTitle(input.bead_id);
+          const lines = [headline(TITLE.failed, input.bead_id, bead_title)];
+          lines.push(`사유: ${reasonText(input.cause) ?? 'unknown'}`);
+          const repo = repoLabel(input.repo);
+          if (repo) {
+            lines.push(`리포: ${repo}`);
           }
-          const command = text(detail.command);
-          if (command) {
-            lines.push(`명령: ${command}`);
+          // The blocker path's evidence (UI-2o4z): the guard that fired and the
+          // command it matched, so the push says what the banner says.
+          const detail = input.cause_detail;
+          if (detail) {
+            const reason = publicText(detail.reason);
+            if (reason) {
+              lines.push(`가드: ${reason}`);
+            }
+            const command = publicText(detail.command);
+            if (command) {
+              lines.push(`명령: ${command}`);
+            }
           }
+          return lines;
         }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('attemptFailed failed: %o', err);
-      }
+      );
     },
 
     async prWaitEntered(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title = await lookupTitle(input.bead_id);
-        send(
-          cmd,
-          [
-            prBody(TITLE.pr_wait, input, bead_title),
-            ...(await lookupFollowupLines(input.bead_id))
-          ].join('\n')
-        );
-      } catch (err) {
-        log('prWaitEntered failed: %o', err);
-      }
+      const pr_url = text(input.pr_url);
+      await announce(
+        'pr_submitted',
+        {
+          bead_id: input.bead_id,
+          name:
+            pr_url === null
+              ? null
+              : noticeName.prSubmitted(pr_url, input.merge_decision_wait)
+        },
+        async () => [
+          ...(await prBody(TITLE.pr_wait, input)),
+          ...(await lookupFollowupLines(input))
+        ]
+      );
     },
 
     // The park itself is announced whether or not an inquiry session came up
     // (UI-7uid §3.5): a `worker_notify` that is on says the bead stopped and
     // what is waiting on the user, and the session line is one of its fields —
     // never its precondition.
-    async awaitingUser(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        // The trigger already read the bead to fill the prompt, so the title
-        // rides the input; the lookup is only the fallback.
-        const bead_title =
-          text(input.title) ?? (await lookupTitle(input.bead_id));
-        const lines = [
-          headline(TITLE.awaiting_user, input.bead_id, bead_title)
-        ];
-        const stale_kind = text(input.stale_kind);
-        lines.push(
-          `파킹: ${text(input.awaiting_user) ?? 'unknown'}${
-            stale_kind ? ` (${stale_kind})` : ''
-          }`
-        );
-        lines.push(
-          `문의 세션: ${text(input.branch) ?? 'generic'} · ${inquirySessionLine(input)}`
-        );
-        const redispatch_refusal = text(input.redispatch_refusal);
-        if (redispatch_refusal) {
-          lines.push(`재디스패치 거부 · ${redispatch_refusal}`);
-        }
-        if (
-          input.session !== 'launched' &&
-          input.session !== 'already_running'
-        ) {
-          // The manual escape hatch stays the answer whenever no session came
-          // up, so the push names it instead of leaving a dead end.
-          lines.push('처분: Worker 탭 [세션에서 이어가기] · [폐기]');
-        }
-        lines.push(
-          `브리지: ${
-            input.bridge_active === true
-              ? '활성'
-              : '비활성 — 질문은 대화 세션 창에서 직접 답'
-          }`
-        );
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        lines.push(...(await lookupFollowupLines(input.bead_id)));
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('awaitingUser failed: %o', err);
-      }
-    },
-
-    async providerHoldEntered(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title = await lookupTitle(input.bead_id);
-        const lines = [
-          headline(TITLE.provider_hold, input.bead_id, bead_title),
-          `공급자: ${input.runner} / ${input.kind} / ${input.detail}`,
-          `요약: ${input.summary}`
-        ];
-        if (input.kind === 'usage_limit') {
-          lines.push(`계정: ${text(input.account) ?? 'unknown'}`);
-          if (typeof input.resets_at === 'number') {
-            lines.push(`리셋: ${new Date(input.resets_at).toISOString()}`);
+    async awaitingUser(input, options) {
+      const name = failureName(
+        input,
+        'awaiting_user',
+        text(input.redispatch_refusal) ?? input.awaiting_user,
+        options
+      );
+      const { bead_id } = input;
+      await announce(
+        'failure',
+        { bead_id, name, mention: options?.mention },
+        async () => {
+          // The trigger already read the bead to fill the prompt, so the title
+          // rides the input; the lookup is only the fallback.
+          const bead_title = text(input.title) ?? (await lookupTitle(bead_id));
+          const lines = [headline(TITLE.awaiting_user, bead_id, bead_title)];
+          const stale_kind = text(input.stale_kind);
+          lines.push(
+            `파킹: ${text(input.awaiting_user) ?? 'unknown'}${
+              stale_kind ? ` (${stale_kind})` : ''
+            }`
+          );
+          lines.push(
+            `문의 세션: ${text(input.branch) ?? 'generic'} · ${inquirySessionLine(input)}`
+          );
+          const redispatch_refusal = reasonText(input.redispatch_refusal);
+          if (redispatch_refusal) {
+            lines.push(`재디스패치 거부 · ${redispatch_refusal}`);
           }
-          // Why the limit stayed on this account (§8.3). `cap` is omitted: the
-          // disarmed notification already owns that sentence.
-          if (input.cross_runner === true) {
-            lines.push(
-              input.cross_candidate_probe === true
-                ? '계정 전환: 세션 리프 한도 — 전환 가능한 계정이 확인되면 같은 세션 재개'
-                : '계정 전환: 안 함 — 세션 리프 한도, 회복 때 같은 세션 재개'
-            );
-          } else if (input.runner === 'agy') {
-            lines.push(
-              input.cross_candidate_probe
-                ? '계정 전환: 허용 계정에서 원래 모델을 확인하면 재개'
-                : '계정 전환: 안 함 — 활성 계정 회복 뒤 재개'
-            );
-          } else if (input.auto_switch === 'none') {
-            lines.push('계정 전환: 안 함 — 허용 계정 중 사용 가능한 계정 없음');
-          } else if (input.auto_switch === 'unconfigured') {
-            lines.push('계정 전환: 안 함 — 전환 허용 계정 미지정');
-          } else if (input.auto_switch === 'disabled') {
-            lines.push('계정 전환: 안 함 — 기다림 모드');
+          if (!windowOpened(input.session)) {
+            // The manual escape hatch stays the answer whenever no session came
+            // up, so the push names it instead of leaving a dead end.
+            lines.push('처분: Worker 탭 [세션에서 이어가기] · [폐기]');
           }
+          lines.push(
+            `브리지: ${
+              input.bridge_active === true
+                ? '활성'
+                : '비활성 — 질문은 대화 세션 창에서 직접 답'
+            }`
+          );
+          const repo = repoLabel(input.repo);
+          if (repo) {
+            lines.push(`리포: ${repo}`);
+          }
+          lines.push(...(await lookupFollowupLines(input)));
+          return lines;
         }
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('providerHoldEntered failed: %o', err);
-      }
+      );
     },
 
     async accountRefused(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const lines = [
-          headline(`${SENDER} ⏸️ Claude 로그인 거부`, input.bead_id, null),
+      const { bead_id, outcome } = input;
+      const title = headline(`${SENDER} ⏸️ Claude 로그인 거부`, bead_id, null);
+      const repo = repoLabel(input.repo);
+      const tail = repo ? [`리포: ${repo}`] : [];
+      if (CLAUDE_REFUSAL_PASSING.has(outcome)) {
+        await announce('account_waiting', { bead_id }, () => [
+          title,
+          ...upkeepLines(
+            `Claude 로그인이 거부됐습니다. ${CLAUDE_REFUSAL_WAIT.get(outcome)}`,
+            '다른 계정으로 잇는 일이 그때까지 미뤄집니다.',
+            '없음'
+          ),
           `시도: ${input.attempt_id}`,
-          input.outcome === 'switched'
-            ? '계정 전환 뒤 같은 작업 사본에서 새 세션을 시작했습니다.'
-            : (CLAUDE_REFUSAL_WAIT.get(input.outcome) ??
-              '자동 전환이 중단됐습니다. Worker에서 시도 상태를 확인해 주세요.')
-        ];
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        send(cmd, lines.join('\n'), true);
-      } catch (err) {
-        log('accountRefused failed: %o', err);
+          ...tail
+        ]);
+        return;
       }
+      await announce('account_refused', { bead_id }, () => [
+        title,
+        `시도: ${input.attempt_id}`,
+        CLAUDE_REFUSAL_WAIT.get(outcome) ??
+          '자동 전환이 중단됐습니다. Worker에서 시도 상태를 확인해 주세요.',
+        ...tail
+      ]);
     },
 
     // A `[deploy]` exit 75 (dotfiles-rnyd9): the script refused on an outside
-    // condition and the Worker reruns it on the contract interval. A wait, not
-    // a failure, so it rides the plain channel like the provider hold; the
-    // caller claims it once per chain and builds the release sentence.
+    // condition and the Worker reruns it on the contract interval. A wait that
+    // ends by itself, so it goes to maintenance; the caller claims it once per
+    // chain and builds the release sentence.
     async conditionWaitEntered(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title = await lookupTitle(input.bead_id);
-        const lines = [
-          headline(TITLE.condition_wait, input.bead_id, bead_title)
-        ];
-        const summary = firstLine(input.summary);
-        if (summary) {
-          lines.push(`사유: ${summary}`);
-        }
+      const { bead_id } = input;
+      await announce('condition_wait', { bead_id }, async () => {
+        const bead_title = await lookupTitle(bead_id);
+        const summary = publicLine(input.summary);
         const release = text(input.release);
-        if (release) {
-          lines.push(`다음: ${release}`);
-        }
         const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('conditionWaitEntered failed: %o', err);
-      }
+        return [
+          headline(TITLE.condition_wait, bead_id, bead_title),
+          ...upkeepLines(
+            `배포 스크립트가 외부 조건이 맞지 않아 배포를 멈췄습니다.${summary ? ` ${summary}` : ''}`,
+            '이 이슈의 배포가 조건이 맞을 때까지 미뤄집니다.',
+            `없음${release ? ` — ${release}` : ''}`
+          ),
+          ...(repo ? [`리포: ${repo}`] : [])
+        ];
+      });
     },
 
     // A merge-queue GitHub hold (UI-aui8 §3.6, §3.8): the connection wait once
     // it outlasts its notify setting, or a hold whose PR head was never read.
-    // A system wait like the provider hold, so it rides the plain channel; the
-    // caller marks the hold before it calls, once per hold.
+    // The first ends by itself and goes to maintenance; the second needs a
+    // person. The caller marks the hold before it calls, once per hold.
     async githubHold(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
+      const { bead_id } = input;
+      const waiting = input.reason === GITHUB_UNREACHABLE;
+      await announce(
+        waiting ? 'github_wait' : 'github_unreadable',
+        { bead_id },
+        async () => {
+          const bead_title = await lookupTitle(bead_id);
+          const failure_class = text(input.failure_class);
+          const lines = waiting
+            ? [
+                headline(TITLE.github_wait, bead_id, bead_title),
+                ...upkeepLines(
+                  'GitHub에 연결하지 못했습니다.',
+                  '이 PR의 병합이 연결이 돌아올 때까지 미뤄집니다.',
+                  '없음 — 연결되면 자동으로 이어집니다'
+                )
+              ]
+            : [
+                headline(TITLE.github_head_unreadable, bead_id, bead_title),
+                `사유: ${GITHUB_FAILURE_PHRASES[String(failure_class)] ?? GITHUB_FAILURE_PHRASES.unknown}`
+              ];
+          const pr_url = publicLine(input.pr_url);
+          if (pr_url) {
+            lines.push(pr_url);
+          }
+          if (typeof input.since === 'number' && Number.isFinite(input.since)) {
+            lines.push(
+              `${waiting ? '대기' : '보류'} 시작: ${localTime(input.since)}`
+            );
+          }
+          const wait_point = text(input.wait_point);
+          if (wait_point) {
+            lines.push(
+              `마지막 실패 지점: ${GITHUB_WAIT_POINT_LABELS[wait_point] ?? wait_point}`
+            );
+          }
+          if (failure_class) {
+            lines.push(
+              `분류: ${GITHUB_FAILURE_CLASS_LABELS[failure_class] ?? failure_class} (${failure_class})`
+            );
+          }
+          const repo = repoLabel(input.repo);
+          if (repo) {
+            lines.push(`리포: ${repo}`);
+          }
+          return lines;
         }
-        const waiting = input.reason === GITHUB_UNREACHABLE;
-        const bead_title = await lookupTitle(input.bead_id);
-        const lines = [
-          headline(
-            waiting ? TITLE.github_wait : TITLE.github_head_unreadable,
-            input.bead_id,
-            bead_title
-          )
-        ];
-        const failure_class = text(input.failure_class);
-        if (!waiting) {
-          lines.push(
-            `사유: ${GITHUB_FAILURE_PHRASES[String(failure_class)] ?? GITHUB_FAILURE_PHRASES.unknown}`
-          );
-        }
-        const pr_url = text(input.pr_url);
-        if (pr_url) {
-          lines.push(pr_url);
-        }
-        if (typeof input.since === 'number' && Number.isFinite(input.since)) {
-          lines.push(
-            `${waiting ? '대기' : '보류'} 시작: ${new Date(input.since).toISOString()}`
-          );
-        }
-        const wait_point = text(input.wait_point);
-        if (wait_point) {
-          lines.push(
-            `마지막 실패 지점: ${GITHUB_WAIT_POINT_LABELS[wait_point] ?? wait_point}`
-          );
-        }
-        if (failure_class) {
-          lines.push(
-            `분류: ${GITHUB_FAILURE_CLASS_LABELS[failure_class] ?? failure_class} (${failure_class})`
-          );
-        }
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('githubHold failed: %o', err);
-      }
-    },
-
-    async providerRecovered(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title = await lookupTitle(input.bead_id);
-        const lines = [
-          headline(TITLE.provider_recovered, input.bead_id, bead_title),
-          `공급자: ${input.runner}`,
-          `보류: ${Math.max(0, Math.round(input.duration_ms / 1000))}초`
-        ];
-        const resumed = Array.isArray(input.resumed_beads)
-          ? input.resumed_beads.filter((value) => typeof value === 'string')
-          : [];
-        if (resumed.length > 0) {
-          lines.push(`자동 재개: ${resumed.join(', ')}`);
-        }
-        const refusal = text(input.refusal);
-        if (refusal) {
-          lines.push(`재개 거부: ${refusal}`);
-        }
-        if (text(input.switched_from) && text(input.switched_to)) {
-          lines.push(
-            `계정 전환: ${text(input.switched_from)} → ${text(input.switched_to)}`
-          );
-        }
-        if (input.candidate_accounts?.length) {
-          lines.push(
-            `전환 후보 프로브 통과: ${input.candidate_accounts.join(', ')}`
-          );
-        }
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('providerRecovered failed: %o', err);
-      }
-    },
-
-    async providerLivePreempt(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title = await lookupTitle(input.bead_id);
-        const lines = [
-          headline(TITLE.provider_live_preempt, input.bead_id, bead_title),
-          `공급자: ${input.runner}`,
-          `계정 전환: ${input.from} → ${input.to}`,
-          `사용량: ${input.window} ${input.pct}%`
-        ];
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('providerLivePreempt failed: %o', err);
-      }
+      );
     },
 
     // Whether a push would go out now; a caller that stamps a once-only
@@ -1450,7 +1735,12 @@ export function createNotifier(deps) {
     },
 
     leafLimitQuestion(input) {
-      return sendConversation('leafLimitQuestion', async () => {
+      // The window's own question sits in the issue's thread.
+      if (usesThreads(input.repo)) {
+        return Promise.resolve(false);
+      }
+      const { bead_id } = input;
+      return announce('leaf_limit_question', { bead_id }, async () => {
         const title = await lookupTitle(input.bead_id);
         const lines = [headline('하위 한도 질문', input.bead_id, title)];
         if (input.text !== '하위 한도 질문') {
@@ -1465,14 +1755,15 @@ export function createNotifier(deps) {
     },
 
     resultUnconfirmed(input) {
-      return sendConversation('resultUnconfirmed', async () => {
+      const { bead_id } = input;
+      return announce('result_unconfirmed', { bead_id }, async () => {
         const title = await lookupTitle(input.bead_id);
         const lines = [
           headline('결과 미확인', input.bead_id, title),
           '자동 구현 창이 5분 동안 유휴 상태입니다. 실행 창과 작업 결과를 확인해 주세요.'
         ];
-        const first_line = firstLine(
-          sanitizeOutput(stripVTControlCharacters(input.first_line ?? ''))
+        const first_line = publicLine(
+          stripVTControlCharacters(input.first_line ?? '')
         );
         if (first_line) {
           if (input.terminal_kind === 'success') {
@@ -1496,39 +1787,35 @@ export function createNotifier(deps) {
     },
 
     async priorWindowDelay(input) {
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
+      await announce(
+        'prior_window_delay',
+        { bead_id: input.bead_id },
+        async () => {
+          const bead_title = await lookupTitle(input.bead_id);
+          const lines = [
+            headline(TITLE.prior_window_delay, input.bead_id, bead_title),
+            ...priorWindowDelayLines(input.window)
+          ];
+          const repo = repoLabel(input.repo);
+          if (repo) {
+            lines.push(`리포: ${repo}`);
+          }
+          return lines;
         }
-        const bead_title = await lookupTitle(input.bead_id);
-        const lines = [
-          headline(TITLE.prior_window_delay, input.bead_id, bead_title),
-          ...priorWindowDelayLines(input.window)
-        ];
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('priorWindowDelay failed: %o', err);
-      }
+      );
     },
 
     async startupWait(input) {
       // UI-ahzh §3.5, every interactive window since UI-e5cq §3.6: one push
       // per startup-screen fingerprint that outlived five minutes. It only
-      // says where to choose.
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title =
-          text(input.title) ?? (await lookupTitle(input.bead_id));
+      // says where to choose. The thread can hold the same screen's question
+      // already, and then this push does not ring a second time.
+      const mention = resolveCmd() === null || !(await askedInThread(input));
+      const { bead_id } = input;
+      await announce('startup_wait', { bead_id, mention }, async () => {
+        const bead_title = text(input.title) ?? (await lookupTitle(bead_id));
         const lines = [
-          headline(TITLE.startup_wait, input.bead_id, bead_title),
+          headline(TITLE.startup_wait, bead_id, bead_title),
           `시작 화면 대기 · ${input.label}`
         ];
         const place = [text(input.tmux_session), text(input.tmux_window)]
@@ -1542,72 +1829,42 @@ export function createNotifier(deps) {
         if (repo) {
           lines.push(`리포: ${repo}`);
         }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('startupWait failed: %o', err);
-      }
+        return lines;
+      });
     },
 
+    // UI-e5cq §3.6: only an unclassified screen the hub answered with its
+    // preselected row is pushed, once per fingerprint, so a person can check
+    // what was chosen and add the screen to the hub's table.
     async startupAutoAdvance(input) {
-      // UI-e5cq §3.6: only an unclassified screen the hub answered with its
-      // preselected row is pushed, once per fingerprint, so a person can check
-      // what was chosen and add the screen to the hub's table.
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
+      await announce(
+        'startup_advanced',
+        { bead_id: input.bead_id },
+        async () => {
+          const bead_title =
+            text(input.title) ?? (await lookupTitle(input.bead_id));
+          const lines = [
+            headline(TITLE.startup_advance, input.bead_id, bead_title),
+            '시작 화면 자동 진행'
+          ];
+          const heading = publicLine(input.heading);
+          if (heading) {
+            lines.push(`화면: ${heading}`);
+          }
+          lines.push(`고른 행: ${input.choice}`);
+          const place = [text(input.tmux_session), text(input.tmux_window)]
+            .filter(Boolean)
+            .join(':');
+          if (place) {
+            lines.push(`대화 세션 창 ${place}`);
+          }
+          const repo = repoLabel(input.repo);
+          if (repo) {
+            lines.push(`리포: ${repo}`);
+          }
+          return lines;
         }
-        const bead_title =
-          text(input.title) ?? (await lookupTitle(input.bead_id));
-        const lines = [
-          headline(TITLE.startup_advance, input.bead_id, bead_title),
-          '시작 화면 자동 진행'
-        ];
-        const heading = text(input.heading);
-        if (heading) {
-          lines.push(`화면: ${heading}`);
-        }
-        lines.push(`고른 행: ${input.choice}`);
-        const place = [text(input.tmux_session), text(input.tmux_window)]
-          .filter(Boolean)
-          .join(':');
-        if (place) {
-          lines.push(`대화 세션 창 ${place}`);
-        }
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('startupAutoAdvance failed: %o', err);
-      }
-    },
-
-    async providerAutoResumeDisarmed(input) {
-      if (input.reason !== 'auto_resume_cap') {
-        return;
-      }
-      try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title = await lookupTitle(input.bead_id);
-        const lines = [
-          headline(TITLE.provider_disarmed, input.bead_id, bead_title),
-          `공급자: ${input.runner}`,
-          '사유: 진척 없는 자동 재개 2회 연속(커밋 없음)',
-          '다음: ↻ 이어하기로 수동 재개'
-        ];
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('providerAutoResumeDisarmed failed: %o', err);
-      }
+      );
     },
 
     // Deploy state is deliberately NOT reported: `runCleanup` returns success
@@ -1617,39 +1874,40 @@ export function createNotifier(deps) {
     // The caller AWAITS this one — the detached deploy may restart the process,
     // and the spawn has to have happened by then (UI-vb0t §3.4).
     async mergeCompleted(input) {
-      try {
-        // Config first here above all: this is the one path a caller awaits, so
-        // a disabled notifier must not make the cleanup wait on a `bd show`.
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title = await lookupTitle(input.bead_id);
-        send(cmd, prBody(TITLE.merged, input, bead_title));
-      } catch (err) {
-        log('mergeCompleted failed: %o', err);
-      }
+      const pr_url = text(input.pr_url);
+      await announce(
+        'merged',
+        {
+          bead_id: input.bead_id,
+          name: pr_url === null ? null : noticeName.merged(pr_url)
+        },
+        () => prBody(TITLE.merged, input)
+      );
     },
 
     // A quick_fix lands directly on the base without a PR, so the merge
     // transition above never fires for its terminal success.
     async quickfixLanded(input) {
-      try {
-        if (
-          input.hygiene === true &&
-          typeof input.close_reason === 'string' &&
-          input.close_reason.startsWith(HYGIENE_IDLE_CLOSE_PREFIX)
-        ) {
-          return;
-        }
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return;
-        }
-        const bead_title =
-          text(input.title) ?? (await lookupTitle(input.bead_id));
-        const lines = [headline(TITLE.landed, input.bead_id, bead_title)];
-        const head_sha = text(input.head_sha);
+      if (
+        input.hygiene === true &&
+        typeof input.close_reason === 'string' &&
+        input.close_reason.startsWith(HYGIENE_IDLE_CLOSE_PREFIX)
+      ) {
+        return;
+      }
+      const { bead_id } = input;
+      const head_sha = text(input.head_sha);
+      const attempt_id =
+        head_sha === null ? issueFacts(bead_id).attempt_id : null;
+      const name =
+        head_sha !== null
+          ? noticeName.landed(head_sha)
+          : attempt_id !== null
+            ? noticeName.closedUnchanged(attempt_id)
+            : null;
+      await announce('landed', { bead_id, name }, async () => {
+        const bead_title = text(input.title) ?? (await lookupTitle(bead_id));
+        const lines = [headline(TITLE.landed, bead_id, bead_title)];
         const close_kind = text(input.close_kind);
         if (head_sha) {
           lines.push(`착지: ${head_sha}`);
@@ -1660,23 +1918,22 @@ export function createNotifier(deps) {
         if (repo) {
           lines.push(`리포: ${repo}`);
         }
+        lines.push(...directSessionLines(input.direct_session));
         lines.push(...selfImprovementLines(input.self_improvement));
-        lines.push(...(await lookupFollowupLines(input.bead_id)));
-        send(cmd, lines.join('\n'));
-      } catch (err) {
-        log('quickfixLanded failed: %o', err);
-      }
+        lines.push(...(await lookupFollowupLines(input)));
+        return lines;
+      });
     },
 
     // Every user-initiated terminal failure (UI-jw27 §1·§2, UI-jbl1 §3.2). The
     // call sites are the durable terminal WRITES, so a re-observation pass that
     // finds an existing record sends nothing and a restart cannot produce a
     // burst.
-    async needsHuman(input) {
-      await sendFailure(input, 'needs_human');
+    async needsHuman(input, options) {
+      await sendFailure(input, 'needs_human', options);
     },
     sessionInquiryCreated(input) {
-      return sendConversation('sessionInquiryCreated', async () => {
+      return announce('session_inquiry', {}, () => {
         const lines = [`${SESSION_INQUIRY_TITLE}`];
         const repo = repoLabel(input.repo);
         if (repo) {
@@ -1686,7 +1943,7 @@ export function createNotifier(deps) {
         if (ref_tail) {
           lines.push(`보관: ${ref_tail}`);
         }
-        const summary = firstLine(input.summary);
+        const summary = publicLine(input.summary);
         if (summary) {
           lines.push(`질문: ${summary}`);
         }
@@ -1697,8 +1954,8 @@ export function createNotifier(deps) {
         return lines;
       });
     },
-    async hold(input) {
-      await sendFailure(input, 'hold');
+    async hold(input, options) {
+      await sendFailure(input, 'hold', options);
     },
     // Codex credit notices (UI-9y1k §4.1): the first consumption of an
     // account-day goes to `ops` (maintenance, no mention) and the daily cap to
@@ -1706,7 +1963,7 @@ export function createNotifier(deps) {
     // last argument like every other push.
     codexCreditNotice(input) {
       try {
-        const cmd = resolveCmd(false);
+        const cmd = resolveCmd();
         if (!cmd) {
           return false;
         }

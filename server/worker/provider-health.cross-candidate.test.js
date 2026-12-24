@@ -318,7 +318,7 @@ function setup(response, rows = [row(FIRST), row(SECOND)]) {
   const probe_accounts = [];
   /** @type {Map<{ fn: () => void }, number>} */
   const timers = new Map();
-  const notify = { providerRecovered: vi.fn() };
+  const notify = { providerChanged: vi.fn() };
   const timeline = { append: vi.fn() };
   const onPending = vi.fn(async () => ({}));
   const codexCredit = {
@@ -600,13 +600,6 @@ test.each([FIRST, SECOND])(
     ]);
     expect(env.store.snapshot(WS).provider_hold_members).toEqual({});
     expect(env.store.snapshot(OTHER).provider_hold_members).toEqual({});
-    expect(env.notify.providerRecovered).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        candidate_accounts: [...new Set([FIRST, other_candidate])].map(
-          (key) => row(key).email
-        )
-      })
-    );
   }
 );
 
@@ -691,7 +684,6 @@ test.each([
   await flush();
 
   expect(env.store.snapshot(WS).provider_hold_members).toHaveProperty('cross');
-  expect(env.notify.providerRecovered).not.toHaveBeenCalled();
 });
 
 test('caps the next turn after rejection and sees a candidate that becomes available', async () => {
@@ -862,5 +854,4 @@ test('retries a failed partial-release save on the next probe turn', async () =>
   expect(after_failure.provider_hold_members).toHaveProperty('cross');
   expect(after_failure.auto_resume_pending).toEqual([]);
   expect(env.store.snapshot(WS).provider_hold_members).toEqual({});
-  expect(env.notify.providerRecovered).toHaveBeenCalledTimes(1);
 });

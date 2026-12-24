@@ -28,6 +28,7 @@ import { queryForeignBlockerStatus } from './foreign-blocker-status.js';
 import { createHumanWaitStore } from './human-wait-store.js';
 import { latestImplementationSources } from './implementation-attempt.js';
 import { createLockManager } from './locks.js';
+import { usesThreads } from './notice-owner.js';
 import { createNotifier } from './notify.js';
 import { emitQueueChanged } from './queue-events.js';
 import { agyConversationArgs } from './runner/agy.js';
@@ -719,7 +720,8 @@ async function readFollowupCandidates(root, started_at) {
  */
 export function createSpecAuthoring(deps) {
   const launcher = deps.launcher || createTmuxLauncher();
-  const notifier = deps.notifier || createNotifier({ getConfig });
+  const notifier =
+    deps.notifier || createNotifier({ getConfig, discordOnly: usesThreads });
   const issueOf = deps.readIssue || readSpecAuthoringIssue;
   const readyOf = deps.readReady || readSpecAuthoringReady;
   const planCompletion = deps.readPlanCompletion || readPlanCompletion;

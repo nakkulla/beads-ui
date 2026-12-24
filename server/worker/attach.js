@@ -30,6 +30,7 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  isImplementationAttempt,
   latestImplementationAttempts,
   sessionGuardedAttempt
 } from '../../app/utils/active-attempts.js';
@@ -87,6 +88,7 @@ import {
 } from './completion-intent.js';
 import { exclusionHistory } from './deploy-exclusion.js';
 import { difficultyBead } from './difficulty.js';
+import { createDirectSessionNotices } from './direct-session-notices.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { createOwnerLiveness } from './external-wait/session-resume.js';
@@ -110,7 +112,11 @@ import {
 } from './merge-candidates.js';
 import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';
-import { createNoticeOwner } from './notice-owner.js';
+import {
+  createNoticeOwner,
+  issueProgress,
+  returnWindowOf
+} from './notice-owner.js';
 import {
   FOLLOWUP_LOOKUP_TIMEOUT_MS,
   createNotifier,
@@ -144,6 +150,7 @@ import {
   repoOpsDisplayFor,
   repoOpsVerifyReceiptState
 } from './repo-ops-display.js';
+import { windowKey } from './repo-resolution.js';
 import { interactiveTmuxSessionName } from './resolve-session.js';
 import { createRevertBuilder } from './revert-builder.js';
 import {
@@ -155,6 +162,7 @@ import { createRunner } from './runner/index.js';
 import { getWorkerRuntime } from './runtime.js';
 import { createScheduler } from './scheduler.js';
 import { createSessionInquiryRuntime } from './session-inquiry/service.js';
+import { SESSION_LANE_KIND } from './session-lane.js';
 import { createSessionMonitors } from './session-monitor.js';
 import { sharedMarked } from './shared-design.js';
 import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
@@ -164,7 +172,10 @@ import { createLandingTurns } from './verification-turns.js';
 import { runVerifyAtSha } from './verify-cmd.js';
 import { createVerifier } from './verify.js';
 import { judgeWaitReasons } from './wait-judgment.js';
-import { createWorkerDelivery } from './worker-delivery.js';
+import {
+  createThreadQuestions,
+  createWorkerDelivery
+} from './worker-delivery.js';
 import {
   onWorkspaceActivity,
   publishWorkspaceActivity
@@ -1362,7 +1373,27 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     options.notify ||
     createNotifier({
       getConfig,
-      discordOnly: () => !!noticeOwner.getCutover().continuity,
+      // An issue thread asks its own questions, so the notifier repeats none of
+      // them. A spec-authoring push can name another repository's root.
+      discordOnly: (root) =>
+        !!((root && getNoticeOwner(root)) || noticeOwner).getCutover()
+          .continuity,
+      notices: runtime.channelNotices,
+      issueOf: (bead_id) => {
+        // Merge and landing announce after the attempt left the queue for its
+        // own record file, so both places are read.
+        const attempts = runtime.queueStore
+          .readAttemptsForBead(workspace_root, bead_id)
+          .reverse();
+        return {
+          attempt_id:
+            attempts.find(isImplementationAttempt)?.attempt_id ?? null,
+          thread_url:
+            attempts.find((attempt) => attempt.discord_delivery?.url)
+              ?.discord_delivery?.url ?? null
+        };
+      },
+      windowAsked: (record) => threadQuestions.window(record),
       // The snapshot title cache doubles as the push's title source (UI-vb0t
       // §3.3): a notification naming only a bead id is one the notification
       // centre cannot place, and the cache already knows how to read — and not
@@ -1383,8 +1414,41 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             })
         }).listByMetadataField(key, value)
     });
+  /** @param {string} tmux_window */
+  const openConversation = (tmux_window) =>
+    Object.values(
+      runtime.queueStore.snapshot(workspace_root).interactive_sessions
+    ).find(
+      (row) => row.settled_at === null && row.tmux_window === tmux_window
+    ) ?? null;
+  const threadQuestions = createThreadQuestions({
+    root_dir: workspace_root,
+    windowSubject: (tmux_window) => {
+      const record = openConversation(tmux_window);
+      return record ? windowKey(record) : null;
+    },
+    windowRecord: (tmux_window) => {
+      const record = openConversation(tmux_window);
+      return record
+        ? {
+            ...record,
+            attempt_id:
+              record.kind === SESSION_LANE_KIND ? record.attempt_id : null
+          }
+        : null;
+    }
+  });
   const noticeOwner = createNoticeOwner({
     workspace_root,
+    questions: threadQuestions,
+    progress: (bead_id) =>
+      issueProgress(runtime.queueStore.snapshot(workspace_root), bead_id),
+    returnWindow: (bead_id, since) =>
+      returnWindowOf(
+        runtime.queueStore.snapshot(workspace_root),
+        bead_id,
+        since
+      ),
     attempt: (id) =>
       latestImplementationAttempts(
         runtime.queueStore.snapshot(workspace_root).attempts
@@ -1392,7 +1456,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     notifier: historyFeed.withNotifier(notifier),
     feed: historyFeed
   });
-  const notify = noticeOwner.notifier;
+  const notify = {
+    ...noticeOwner.notifier,
+    providerChanged: (
+      /** @type {import('./provider-stops.js').ProviderChange} */ change
+    ) => runtime.providerNotices.changed(keyFor(workspace_root), change)
+  };
   const workerDelivery = createWorkerDelivery({
     root_dir: workspace_root,
     changed: () => emitQueueChanged(keyFor(workspace_root)),
@@ -1889,6 +1958,51 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     }
   );
 
+  /** @type {(() => void)|null} */
+  let leaveProviderNotices = null;
+  function stopProviderNotices() {
+    leaveProviderNotices?.();
+    leaveProviderNotices = null;
+  }
+  /**
+   * Let the provider posts follow this workspace (UI-r7q6). They read its queue,
+   * so this comes after the record migration. The scheduler and the prober tell
+   * them of each hold and resume; the queue event covers what a person does.
+   */
+  function startProviderNotices() {
+    stopProviderNotices();
+    const key = keyFor(workspace_root);
+    const leave = runtime.providerNotices.register(key, {
+      queue: () => runtime.queueStore.snapshot(workspace_root),
+      notifier: notify,
+      title: (bead_id) =>
+        runtime.titleCache.ensureTitle(workspace_root, bead_id),
+      accounts: async (runner) => {
+        const listed =
+          runner === 'claude'
+            ? await accountCatalog.listClaude()
+            : runner === 'codex'
+              ? await accountCatalog.listCodex()
+              : null;
+        return listed?.ok ? listed.accounts : null;
+      },
+      // Only a repository with issue threads puts a question there.
+      asked: async (bead_id) =>
+        noticeOwner.getCutover().continuity
+          ? threadQuestions.ofIssue(bead_id)
+          : null
+    });
+    const unsubscribe = onQueueChanged((changed) => {
+      if (keyFor(changed) === key) {
+        runtime.providerNotices.changed(key);
+      }
+    });
+    leaveProviderNotices = () => {
+      unsubscribe();
+      leave();
+    };
+  }
+
   const discardCoordinator =
     options.discardCoordinator ||
     createDiscardCoordinator(
@@ -2313,8 +2427,14 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     }
     const generation = ++external_scan_generation;
     const started_at = Date.now();
-    const { pr_rows, deferred_pr_rows, closed_pr_rows, statuses, fresh } =
-      await bd.scanBeads();
+    const {
+      pr_rows,
+      deferred_pr_rows,
+      closed_pr_rows,
+      delivery_rows,
+      statuses,
+      fresh
+    } = await bd.scanBeads();
     if (generation !== external_scan_generation) {
       return;
     }
@@ -2437,7 +2557,23 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     } catch (err) {
       log('closed-queue sweep failed for %s: %o', keyFor(workspace_root), err);
     }
+    // Past every generation fence, and not awaited: this pass waits for neither
+    // the notices' lookups nor their posts.
+    if (delivery_rows) {
+      void directSessionNotices.observe(delivery_rows);
+    }
   }
+
+  const directSessionNotices = createDirectSessionNotices({
+    workspace: keyFor(workspace_root),
+    repo,
+    store: runtime.queueStore,
+    notices: runtime.channelNotices,
+    notify,
+    gh,
+    gitRun,
+    mergeInFlight: (bead_id) => prActions?.isInFlight(bead_id) === true
+  });
 
   // The PR-wait actions (worker-phase2 §6): the authoritative [머지] click, the
   // single post-merge cleanup, and [폐기]. Built with the SAME gh adapter,
@@ -3140,6 +3276,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     recordRetentionPoller,
     providerHealth,
     stopProviderHoldFanout,
+    startProviderNotices,
+    stopProviderNotices,
     historyFeed,
     noticeOwner,
     workerDelivery,
@@ -3821,6 +3959,8 @@ async function startMigratedAttachment(att, key, start_pr_poller) {
   } catch (err) {
     log('prompt migration failed for %s: %o', key, err);
   }
+  // Before anything below can hold or resume an attempt.
+  att.startProviderNotices?.();
   await retireRepairLanes(att, key);
   await retireKindAttempts(att, key);
   try {
@@ -5345,6 +5485,7 @@ export function __resetWorkerAttachmentsForTest() {
       /* ignore */
     }
     att.stopProviderHoldFanout?.();
+    att.stopProviderNotices?.();
   }
   ATTACHMENTS.clear();
   ATTACHMENT_STARTUPS.clear();

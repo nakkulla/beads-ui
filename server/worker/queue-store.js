@@ -304,6 +304,8 @@
  * What they wrote stays in the attempt's private hub directory, in the file
  * `id` names. `spent_at` is set right before its one start, so a restart never
  * repeats that start.
+ * @property {true} [resumed_by_hand] - A person clicked the resume that carries
+ * `auto_resume_kind`, so its posts are those of any other start (UI-r7q6).
  * @property {true} [original_conversation] - A person continued a closed wait
  * with this attempt, so a missing transcript ends it instead of starting a
  * substitute conversation.
@@ -6866,6 +6868,9 @@ export function makeAttempt(fields) {
               : {})
           }
         }
+      : {}),
+    ...(fields.resumed_by_hand === true
+      ? { resumed_by_hand: /** @type {const} */ (true) }
       : {}),
     ...(fields.original_conversation === true
       ? { original_conversation: /** @type {const} */ (true) }

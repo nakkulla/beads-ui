@@ -20,7 +20,6 @@ import { spawn } from 'node:child_process';
 import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { accountDisplayName } from '../../app/utils/account-display-name.js';
 import { codexCreditStore } from '../codex-credit-store.js';
 import { normalizeProviderLimitPolicyEntry } from '../limit-policy-settings.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
@@ -1126,10 +1125,13 @@ export function createProviderHealth(deps) {
     for (const runner of runners) {
       listed[runner] = await listedKeys(runner);
     }
-    return deps.store.settleProviderMembers(workspace, {
+    const settled = deps.store.settleProviderMembers(workspace, {
       listed,
       runners: released_runners
     });
+    // The no-progress cap may have stopped one here (UI-r7q6).
+    hooksFor(workspace).notify?.providerChanged?.({});
+    return settled;
   }
 
   /**
@@ -1192,19 +1194,16 @@ export function createProviderHealth(deps) {
   /**
    * Release one global target (UI-3v1h §5.4): delete it once, settle every
    * attached workspace's memberships, run each workspace's own auto-resume and
-   * switch reevaluation, report ONE recovery when any attempt became eligible
-   * anywhere, and tick every workspace. A failed delete leaves the target
-   * standing for the next probe; a workspace whose settlement fails retries
-   * it by itself ({@link scheduleSettleRetry}).
+   * switch reevaluation, and tick every workspace. A failed delete leaves the
+   * target standing for the next probe; a workspace whose settlement fails
+   * retries it by itself ({@link scheduleSettleRetry}). The provider posts read
+   * what became of each attempt from the queue (UI-r7q6).
    *
    * Only a receipted attempt is a recovery (UI-87gn §3.4): one the no-progress
-   * cap disarmed gets `provider_hold_released` history and its disarm
-   * notification instead, and a release that receipted nothing sends no
-   * recovery notification.
+   * cap disarmed gets `provider_hold_released` history instead.
    *
    * A release because the account left the catalog is not a recovery: as
-   * before, it writes `provider_hold_released` history for each attempt and
-   * sends no recovery or disarm notification.
+   * before, it writes `provider_hold_released` history for each attempt.
    *
    * A wait receipt's outcome is known only after its consumption (UI-np4t
    * §4.3): a rebind is no recovery, a consume-time cap is a disarmed release,
@@ -1213,13 +1212,12 @@ export function createProviderHealth(deps) {
    *
    * @param {string} runner
    * @param {number} generation
-   * @param {number} since
    * @param {GlobalProviderTarget} live_target
    * @param {'recovered'|'account_absent'|'forced'} reason - `forced` is a
    * person's release (worker-force-api §3): like an absent account it is
    * history, never a recovery anybody observed.
    */
-  async function releaseTarget(runner, generation, since, live_target, reason) {
+  async function releaseTarget(runner, generation, live_target, reason) {
     /** @type {ReturnType<typeof holds.remove>} */
     let removed = null;
     try {
@@ -1245,12 +1243,6 @@ export function createProviderHealth(deps) {
         scheduleSettleRetry(workspace, [runner], 1);
       }
     }
-    /** @type {string[]} */
-    const resumed_beads = [];
-    /** @type {string[]} */
-    const refusals = [];
-    /** @type {{ workspace: string, bead_id: string }|null} */
-    let first = null;
     for (const { workspace, settled } of settlements) {
       const hooks = hooksFor(workspace);
       // Receipted and disarmed are disjoint (UI-87gn §3.4): a disarmed attempt
@@ -1267,12 +1259,6 @@ export function createProviderHealth(deps) {
               kind: 'provider_hold_released',
               seq: generation,
               summary: `${runner} 보류 해제${NO_PROGRESS_RELEASE_SUFFIX}`
-            });
-            void hooks.notify?.providerAutoResumeDisarmed?.({
-              bead_id: attempt.bead_id,
-              runner,
-              reason: 'auto_resume_cap',
-              repo: hooks.repo
             });
           }
         }
@@ -1310,17 +1296,6 @@ export function createProviderHealth(deps) {
         ...(outcome?.deferred_attempt_ids || []),
         ...consume_disarmed
       ]);
-      const not_recovered_beads = new Set(
-        [...not_recovered]
-          .map((attempt_id) => settled.queue.attempts[attempt_id]?.bead_id)
-          .filter((bead_id) => typeof bead_id === 'string')
-      );
-      resumed_beads.push(
-        ...(outcome?.resumed_beads || []).filter(
-          (/** @type {string} */ bead_id) => !not_recovered_beads.has(bead_id)
-        )
-      );
-      refusals.push(...(outcome?.refusals || []));
       await reevaluateSwitches(workspace);
       if (reason !== 'recovered') {
         continue;
@@ -1337,15 +1312,8 @@ export function createProviderHealth(deps) {
           seq: generation,
           summary: `${runner} 보류 해제${NO_PROGRESS_RELEASE_SUFFIX}`
         });
-        void hooks.notify?.providerAutoResumeDisarmed?.({
-          bead_id: attempt.bead_id,
-          runner,
-          reason: 'auto_resume_cap',
-          repo: hooks.repo
-        });
       }
-      // Every receipted attempt records its recovery (UI-87gn §3.4); the
-      // notification below stays one per release.
+      // Every receipted attempt records its recovery (UI-87gn §3.4).
       for (const attempt_id of recovered_ids) {
         const recovered_attempt = settled.queue.attempts[attempt_id];
         if (!recovered_attempt || not_recovered.has(attempt_id)) {
@@ -1375,20 +1343,7 @@ export function createProviderHealth(deps) {
           summary: `${runner} 공급자 회복${leaf_member ? ' (리프)' : ''}`,
           ...(recovered_account ? { account: recovered_account } : {})
         });
-        if (!first) {
-          first = { workspace, bead_id: recovered_attempt.bead_id };
-        }
       }
-    }
-    if (first) {
-      void hooksFor(first.workspace).notify?.providerRecovered?.({
-        bead_id: first.bead_id,
-        runner,
-        duration_ms: Math.max(0, now() - since),
-        resumed_beads,
-        refusal: refusals.join(', ') || null,
-        repo: live_target.origin
-      });
     }
     for (const workspace of workspaces) {
       await hooksFor(workspace).tick?.(workspace);
@@ -1463,14 +1418,14 @@ export function createProviderHealth(deps) {
       log('cross candidate account list unavailable: %o', err);
       return;
     }
-    const { target, generation, since } = source;
+    const { target, generation } = source;
     const credit =
       runner === 'codex' ? (deps.codexCredit ?? codexCreditStore()) : null;
     /** @type {Map<string, 'pass'|'usage_limit'|'failure'>} */
     const probed = new Map();
     /** @type {Set<string>} */
     const rejected = new Set();
-    /** @type {Array<{ workspace: string, attachment: symbol, hooks: WorkspaceHooks, settled: ReturnType<ReturnType<typeof import('./queue-store.js').createQueueStore>['settleProviderMembers']>, passed: PassedCrossCandidate[] }>} */
+    /** @type {Array<{ workspace: string, attachment: symbol, hooks: WorkspaceHooks, settled: ReturnType<ReturnType<typeof import('./queue-store.js').createQueueStore>['settleProviderMembers']> }>} */
     const settlements = [];
     for (const [workspace, attachment] of workspaces) {
       if (active_workspaces.get(workspace) !== attachment) {
@@ -1605,8 +1560,7 @@ export function createProviderHealth(deps) {
               workspace,
               attachment,
               hooks: hooksFor(workspace),
-              settled,
-              passed
+              settled
             });
           }
         }
@@ -1615,22 +1569,8 @@ export function createProviderHealth(deps) {
       }
     }
 
-    /** @type {{ hooks: WorkspaceHooks, bead_id: string }|null} */
-    let first = null;
-    /** @type {Set<string>} */
-    const passing_accounts = new Set();
-    /** @type {string[]} */
-    const resumed_beads = [];
-    /** @type {string[]} */
-    const refusals = [];
     const summary = runner + ' 보류 해제 · 전환 후보 프로브 통과';
-    for (const {
-      workspace,
-      attachment,
-      hooks,
-      settled,
-      passed
-    } of settlements) {
+    for (const { workspace, attachment, hooks, settled } of settlements) {
       const { recovered_attempt_ids, disarmed_attempt_ids, queue } = settled;
       for (const attempt_id of recovered_attempt_ids) {
         const { bead_id } = queue.attempts[attempt_id];
@@ -1641,14 +1581,6 @@ export function createProviderHealth(deps) {
           seq: generation,
           summary
         });
-        first ??= { hooks, bead_id };
-      }
-      for (const { account, group } of passed) {
-        if (
-          group.attempt_ids.some((id) => recovered_attempt_ids.includes(id))
-        ) {
-          passing_accounts.add(account);
-        }
       }
       for (const attempt_id of disarmed_attempt_ids) {
         const { bead_id } = queue.attempts[attempt_id];
@@ -1659,18 +1591,11 @@ export function createProviderHealth(deps) {
           seq: generation,
           summary: summary + NO_PROGRESS_RELEASE_SUFFIX
         });
-        void hooks.notify?.providerAutoResumeDisarmed?.({
-          bead_id,
-          runner,
-          reason: 'auto_resume_cap',
-          repo: hooks.repo
-        });
       }
+      hooks.notify?.providerChanged?.({});
       if (active_workspaces.get(workspace) === attachment) {
         try {
-          const outcome = await hooks.onPending?.(workspace);
-          resumed_beads.push(...(outcome?.resumed_beads || []));
-          refusals.push(...(outcome?.refusals || []));
+          await hooks.onPending?.(workspace);
           await hooks.tick?.(workspace);
         } catch (err) {
           log(
@@ -1680,19 +1605,6 @@ export function createProviderHealth(deps) {
           );
         }
       }
-    }
-    if (first) {
-      void first.hooks.notify?.providerRecovered?.({
-        bead_id: first.bead_id,
-        runner,
-        duration_ms: Math.max(0, now() - since),
-        resumed_beads,
-        refusal: refusals.join(', ') || null,
-        repo: first.hooks.repo,
-        candidate_accounts: [...passing_accounts].map((key) =>
-          accountDisplayName(accounts, key)
-        )
-      });
     }
   }
 
@@ -1770,13 +1682,7 @@ export function createProviderHealth(deps) {
         return;
       }
       if (await accountAbsent(runner, live_target.account)) {
-        await releaseTarget(
-          runner,
-          generation,
-          since,
-          live_target,
-          'account_absent'
-        );
+        await releaseTarget(runner, generation, live_target, 'account_absent');
         return;
       }
       result = await probeTarget(probeCwd(live_target), runner, live_target);
@@ -1852,7 +1758,7 @@ export function createProviderHealth(deps) {
       }
     }
     if (result.ok) {
-      await releaseTarget(runner, generation, since, live_target, 'recovered');
+      await releaseTarget(runner, generation, live_target, 'recovered');
       return;
     }
     // A provider-wide failure widens the gate to the whole runner whatever the
@@ -2135,7 +2041,6 @@ export function createProviderHealth(deps) {
           await releaseTarget(
             'agy',
             source.generation,
-            source.since,
             target,
             account === null ? 'account_absent' : 'recovered'
           );
@@ -2240,13 +2145,7 @@ export function createProviderHealth(deps) {
     // An attempt that joined during the queries may have met this limit after
     // they were answered, so the next probe judges it as an attached hold.
     if (state === 'ready' && agyHoldMembership(source) === 'none') {
-      await releaseTarget(
-        'agy',
-        source.generation,
-        source.since,
-        target,
-        'recovered'
-      );
+      await releaseTarget('agy', source.generation, target, 'recovered');
     }
     return true;
   }
@@ -2361,7 +2260,6 @@ export function createProviderHealth(deps) {
       await releaseTarget(
         'agy',
         source.generation,
-        source.since,
         target,
         recovered ? 'recovered' : 'account_absent'
       );
@@ -2445,13 +2343,7 @@ export function createProviderHealth(deps) {
         clearTimeoutImpl(entry.timer);
         timers.delete(key);
       }
-      await releaseTarget(
-        runner,
-        hold.generation,
-        hold.since,
-        target,
-        'forced'
-      );
+      await releaseTarget(runner, hold.generation, target, 'forced');
     }
     return { released: targets.length };
   }

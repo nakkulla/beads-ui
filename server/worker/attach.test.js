@@ -37,11 +37,13 @@ import {
 } from './attach.js';
 import * as attachModule from './attach.js';
 import { readAttemptPrompts } from './attempt-prompts.js';
+import { createBdMetadata } from './bd-metadata.js';
 import { prefixOfBeadId } from './foreign-blocker-status.js';
 import {
   pushLogPath as guardPushLogPath,
   install as installGuardHook
 } from './guard-hook.js';
+import { createNotifier } from './notify.js';
 import { emitQueueChanged, onQueueChanged } from './queue-events.js';
 import { createQueueStore } from './queue-store.js';
 import { recordRepoOpsDisplay } from './repo-ops-display.js';
@@ -5470,6 +5472,101 @@ describe('worker/attach closed-queue sweep trigger (UI-m6bg)', () => {
     const snap = runtime.queueStore.snapshot(WS);
     expect(snap.queue.map((e) => e.bead_id)).toEqual(['S1']);
     expect(snap.done).toEqual([]);
+  });
+});
+
+describe('worker/attach direct session notices (UI-r7q6)', () => {
+  test('posts what sessions delivered between two bead scans', async () => {
+    const runtime = createWorkerRuntime();
+    const pr_url = 'https://github.com/o/r/pull/9';
+    const sha = 'c'.repeat(40);
+    /** @type {string[]} */
+    const posts = [];
+    /** @type {Record<string, any>[]} */
+    let rows = [];
+    const att = createWorkerAttachment(WS, {
+      runtime,
+      bd: {
+        ...fakeBd(),
+        scanBeads: createBdMetadata({
+          runJson: async () => ({
+            ok: true,
+            data: rows,
+            protocol: { format: 'bare', schema_version: null }
+          })
+        }).scanBeads
+      },
+      notify: createNotifier({
+        getConfig: () => ({
+          worker_notify: { enabled: true, cmd: ['discord'] }
+        }),
+        notices: runtime.channelNotices,
+        spawnImpl: (_command, args) => {
+          posts.push(String(args.at(-1)));
+          return { on() {}, unref() {} };
+        }
+      }),
+      worktree: fakeWorktree,
+      verify: okVerify,
+      spawn_impl: makeFixtureSpawn({ lines: [] }),
+      gitRun: async (/** @type {string[]} */ args) => ({
+        code: 0,
+        stdout:
+          args[0] === 'for-each-ref'
+            ? 'refs/heads/main refs/remotes/origin/main\n'
+            : args[0] === 'log'
+              ? `${sha} 1 고친다 (S2)\n`
+              : '',
+        stderr: ''
+      })
+    });
+    // The Worker's own review of the session's PR is running.
+    runtime.queueStore.appendAttempt(WS, {
+      expected_revision: runtime.queueStore.snapshot(WS).revision,
+      attempt: { attempt_id: 'review-1', bead_id: 'S1', kind: 'review_session' }
+    });
+    runtime.queueStore.updateAttempt(WS, {
+      attempt_id: 'review-1',
+      patch: { status: 'running' }
+    });
+    await att.refreshExternalPrs();
+    await waitFor(
+      () => runtime.channelNotices.get(`direct_scan_start:${WS}`) !== null
+    );
+    rows = [
+      {
+        id: 'S1',
+        title: '세션이 낸 PR',
+        status: 'resolved',
+        metadata: { pr_url }
+      },
+      {
+        id: 'S2',
+        title: '세션이 반영한 수정',
+        status: 'closed',
+        created_at: '2026-12-01T00:00:00Z',
+        closed_at: new Date(Date.now() + 60_000).toISOString(),
+        metadata: { route: 'quick_fix', session_ref: 'codex:s-1@host' }
+      }
+    ];
+
+    await att.refreshExternalPrs();
+    await waitFor(() => posts.length === 2);
+
+    expect(posts).toEqual([
+      [
+        '🤖 📬 PR 제출 — S1 세션이 낸 PR',
+        pr_url,
+        '리포: workspace',
+        '실행: 직접 세션'
+      ].join('\n'),
+      [
+        '🤖 ✅ 착지 완료 — S2 세션이 반영한 수정',
+        `착지: ${sha}`,
+        '리포: workspace',
+        '실행: 직접 세션 (codex)'
+      ].join('\n')
+    ]);
   });
 });
 

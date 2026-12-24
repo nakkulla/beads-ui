@@ -340,6 +340,194 @@ export function discordDelivery(events) {
   return { state, ...(url ? { url } : {}) };
 }
 
+/** The hub's event kinds that put a question in front of a person. */
+const DIALOGS = ['question', 'permission', 'plan', 'trust'];
+
+/** @typedef {ReturnType<typeof createThreadQuestions>} ThreadQuestions */
+/** @typedef {{bead_id:string,tmux_window?:string|null,pane_id?:string|null,session_id?:string|null,attempt_id?:string|null}} ThreadWindow */
+/**
+ * Question events, still open or already ended, and whether one waits now.
+ *
+ * @typedef {{questions:string[],waiting:boolean}} Asked
+ */
+/** @typedef {{id:string,subject:string|null}} HubWindow */
+
+/**
+ * What the issue threads already ask (UI-r7q6 "스레드에 질문 글이 있는지
+ * 가리는 법"). Read-only, and every method rejects when the hub gives no usable
+ * answer: a caller must not read that as "no question".
+ *
+ * @param {{root_dir:string,hub?:WorkerHub,windowSubject?:(tmux_window:string)=>string|null,windowRecord?:(tmux_window:string)=>ThreadWindow|null}} deps
+ * `windowSubject` names what the hub files a conversation window under: a
+ * shared repository failure's window belongs to no single issue.
+ * `windowRecord` is the open conversation window of that name.
+ */
+export function createThreadQuestions({
+  root_dir,
+  hub = workerHub,
+  windowSubject,
+  windowRecord
+}) {
+  /**
+   * @param {any} query
+   * @returns {Promise<any[]>}
+   */
+  async function events(query) {
+    const result = await hub('delivery-status', { root_dir, ...query });
+    if (result?.ok !== true || !Array.isArray(result.events)) {
+      throw new Error('delivery_status_unavailable');
+    }
+    return result.events.filter(
+      (/** @type {any} */ event) => event.delivery_mode === 'discord_only'
+    );
+  }
+
+  /** @param {string|null} [tmux_window] */
+  const subjectOf = (tmux_window) =>
+    (tmux_window && windowSubject?.(tmux_window)) || null;
+
+  /**
+   * Every event of one issue and of the subject its window is filed under.
+   *
+   * @param {string} bead_id
+   * @param {string|null} [subject]
+   */
+  async function eventsOf(bead_id, subject) {
+    const listed = await Promise.all(
+      [...new Set([bead_id, subject ?? bead_id])].map((id) =>
+        events({ bead_id: id })
+      )
+    );
+    return listed.flat();
+  }
+
+  /**
+   * @param {any[]} listed
+   * @returns {Asked}
+   */
+  function questionsIn(listed) {
+    const asked = listed.filter(
+      (event) => DIALOGS.includes(event.kind) || event.answer === 'waiting'
+    );
+    return {
+      questions: asked.map((event) => event.id),
+      waiting: asked.some((event) => event.answer === 'waiting')
+    };
+  }
+
+  /**
+   * The hub window a conversation record stands for, or null. A started
+   * session is matched through its own terminal. A window still on its startup
+   * screen has no session yet, so it is matched as the issue's only open window
+   * whose opening names the same attempt, or none for a conversation window.
+   *
+   * @param {ThreadWindow} record
+   * @param {any[]} listed
+   * @returns {Promise<string|null>}
+   */
+  async function windowIdOf(record, listed) {
+    if (record.session_id) {
+      const bound = await hub('inspect', {
+        session_id: record.session_id
+      }).catch(() => null);
+      if (bound?.ok) {
+        const { pane_id, socket, terminal } = bound;
+        if (pane_id !== record.pane_id || !socket || !terminal) {
+          return null;
+        }
+        const found = await hub('find', { socket, terminal });
+        return (found?.ok && found.window_id) || null;
+      }
+    }
+    const closed = new Set(
+      listed
+        .filter((event) => event.kind === 'closed')
+        .map((event) => event.window_id)
+    );
+    const open = listed.filter(
+      (event) =>
+        event.kind === 'opened' &&
+        !closed.has(event.window_id) &&
+        (event.attempt_id ?? null) === (record.attempt_id ?? null)
+    );
+    return open.length === 1 ? open[0].window_id : null;
+  }
+
+  return {
+    /**
+     * Whether a notice without a window became a question. Null while the hub
+     * has not taken the notice in yet; false once it did and found nothing to
+     * ask.
+     *
+     * @param {string} key
+     * @returns {Promise<boolean|null>}
+     */
+    async notice(key) {
+      const [event] = await events({
+        source_event_id: 'notice_request:' + key
+      });
+      if (!event || event.answer === undefined) {
+        return null;
+      }
+      return event.answer !== null;
+    },
+    /**
+     * Every question of one issue, whichever window asked it.
+     *
+     * @param {string} bead_id
+     * @returns {Promise<Asked>}
+     */
+    async ofIssue(bead_id) {
+      return questionsIn(await eventsOf(bead_id));
+    },
+    /**
+     * The questions of the conversation window with this name. `known` is the
+     * window an earlier look found: its hub id still finds a question that was
+     * answered before the window closed.
+     *
+     * @param {string} bead_id
+     * @param {string|null} tmux_window
+     * @param {HubWindow|null} [known]
+     * @returns {Promise<(Asked & {window:HubWindow})|null>} Null while the hub
+     * shows no such window.
+     */
+    async ofWindow(bead_id, tmux_window, known = null) {
+      const subject = known?.subject ?? subjectOf(tmux_window);
+      const listed = await eventsOf(bead_id, subject);
+      const record = tmux_window ? windowRecord?.(tmux_window) : null;
+      const id = known?.id ?? (record && (await windowIdOf(record, listed)));
+      return id
+        ? {
+            window: { id, subject },
+            ...questionsIn(listed.filter((event) => event.window_id === id))
+          }
+        : null;
+    },
+    /**
+     * Whether the thread is waiting for an answer to a question of this very
+     * window.
+     *
+     * @param {ThreadWindow} record
+     * @returns {Promise<boolean>}
+     */
+    async window(record) {
+      const listed = await eventsOf(
+        record.bead_id,
+        subjectOf(record.tmux_window)
+      );
+      const waiting = listed.filter((event) => event.answer === 'waiting');
+      if (waiting.length === 0) {
+        return false;
+      }
+      const window_id = await windowIdOf(record, listed);
+      return (
+        window_id !== null &&
+        waiting.some((event) => event.window_id === window_id)
+      );
+    }
+  };
+}
+
 /**
  * @param {{root_dir:string,store:QueueStore,feed:ReturnType<typeof import('./history-feed.js').createHistoryFeed>,owner:ReturnType<typeof import('./notice-owner.js').createNoticeOwner>,hub?:WorkerHub,changed?:()=>void}} deps
  */
