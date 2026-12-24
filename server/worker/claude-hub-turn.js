@@ -66,7 +66,7 @@ export function claudeStreamAccountRefusal(
  *   launches:Map<string,string>, tasks:Map<string,string|null>, shells:Set<string>, completed:Set<string>, queued:Map<string,number>,
  *   background_since:number|null, pending:number, tip:string|null, tip_message:{id:string|null, uuids:Set<string>}, last_final_end:number, evidence_end:number,
  *   foreign_notification:boolean, resumed_at_offset:number|null,
- *   original_provider_error:string|null, initial_turn_ended:boolean, queued_inputs:({text:string}|{anonymous:true,delivering:boolean})[], accepts_duration:boolean,
+ *   original_provider_error:string|null, initial_turn_ended:boolean, queued_inputs:{text:string|null, delivering:boolean}[], accepts_duration:boolean,
  *   grace_offset:number|null, limit:ReturnType<typeof hubProviderLimit>,
  *   rejection:{outage:NonNullable<ReturnType<typeof claudeUsageRejection>>,end:number}|null}} TurnState
  * @typedef {{attempt_id:string,session_id:string,end:number|null,offset:number,digest:string,at:number,ids:string[]}} StopSnapshot
@@ -103,6 +103,59 @@ function markBackgroundWait(state, pending, at, end) {
     state.pending = Math.max(state.pending, pending);
     state.evidence_end = end;
     state.background_since = Math.min(state.background_since ?? at, at);
+  }
+}
+
+/**
+ * Keeps the inputs that no turn has received yet. Claude Code takes one out by
+ * folding it into the running turn (remove), starting a turn with it (dequeue),
+ * or handing the queue back to the prompt (popAll). Several kinds are queued
+ * without their text, such as agent messages and scheduled wakeups.
+ *
+ * @param {TurnState} state
+ * @param {any} record
+ * @param {string} text
+ * @param {boolean} has_tool_result
+ */
+function trackQueuedInput(state, record, text, has_tool_result) {
+  const inputs = state.queued_inputs;
+  let received = -1;
+  if (record.type === 'queue-operation') {
+    const queued_text =
+      record.content === undefined ? null : contentText(record.content);
+    if (record.operation === 'enqueue' && state.anchored) {
+      inputs.push({ text: queued_text, delivering: false });
+    } else if (record.operation === 'dequeue') {
+      // The turn before it can still write its answer, its interruption or a
+      // note after this record, so the input stays until its own arrives.
+      const next = inputs.find((input) => !input.delivering);
+      if (next) {
+        next.delivering = true;
+      }
+    } else if (record.operation === 'popAll') {
+      inputs.length = 0;
+    } else if (record.operation === 'remove') {
+      received = inputs.findIndex((input) => input.text === queued_text);
+      if (received < 0) {
+        received = inputs.findIndex((input) => input.text === null);
+      }
+    }
+  } else if (
+    record.type === 'user' &&
+    !has_tool_result &&
+    !record.isCompactSummary &&
+    !INTERRUPTION.test(text.trim()) &&
+    // Notes such as hook feedback and usage limits start no turn of their own.
+    (!record.isMeta || record.origin || record.promptSource)
+  ) {
+    received = inputs.findIndex((input) => input.delivering);
+    if (received < 0) {
+      received = inputs.findIndex((input) => input.text === text);
+    }
+  }
+  if (received >= 0) {
+    inputs.splice(received, 1);
+    state.answer = null;
   }
 }
 
@@ -394,34 +447,11 @@ export function readClaudeTurn(file, binding) {
       const text = contentText(content);
       const attachment = record.attachment;
       const rejection = claudeUsageRejection(record);
-      if (
-        state.anchored &&
-        record.type === 'queue-operation' &&
-        record.operation === 'enqueue' &&
-        !notice
-      ) {
-        state.queued_inputs.push(
-          record.content === undefined
-            ? { anonymous: true, delivering: false }
-            : { text: contentText(record.content) }
-        );
-      } else if (
-        state.queued_inputs[0] &&
-        'anonymous' in state.queued_inputs[0] &&
-        record.type === 'queue-operation' &&
-        record.operation === 'dequeue'
-      ) {
-        state.queued_inputs[0].delivering = true;
-      } else if (
-        state.queued_inputs[0] &&
-        'anonymous' in state.queued_inputs[0] &&
-        state.queued_inputs[0].delivering &&
-        record.type === 'user' &&
-        record.isMeta &&
-        record.origin?.kind === 'auto-continuation'
-      ) {
-        state.queued_inputs.shift();
-        state.answer = null;
+      const has_tool_result =
+        Array.isArray(content) &&
+        content.some((block) => block?.type === 'tool_result');
+      if (!notice) {
+        trackQueuedInput(state, record, text, has_tool_result);
       }
       if (notice && state.active) {
         const launch_id = state.tasks.get(notice.task_id);
@@ -468,10 +498,7 @@ export function readClaudeTurn(file, binding) {
       if (
         state.foreign_notification &&
         !rejection &&
-        (record.type !== 'user' ||
-          record.isMeta ||
-          (Array.isArray(content) &&
-            content.some((block) => block.type === 'tool_result')))
+        (record.type !== 'user' || record.isMeta || has_tool_result)
       ) {
         return;
       }
@@ -588,18 +615,6 @@ export function readClaudeTurn(file, binding) {
           state.resumed_at_offset = end;
           state.active = true;
           state.foreign_notification = false;
-          const queued = state.queued_inputs.findIndex(
-            (input) => 'text' in input && input.text === text
-          );
-          if (queued >= 0) {
-            state.queued_inputs.splice(queued, 1);
-          } else if (
-            state.queued_inputs[0] &&
-            'anonymous' in state.queued_inputs[0] &&
-            state.queued_inputs[0].delivering
-          ) {
-            state.queued_inputs.shift();
-          }
           state.activity_at = Math.max(state.activity_at, at);
           state.ancestors.clear();
           state.tip_message = { id: null, uuids: new Set() };
