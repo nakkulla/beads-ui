@@ -1,4 +1,5 @@
 import { html } from 'lit-html';
+import { waitReasonText } from './resource-usage.js';
 
 /**
  * @typedef {import('../../protocol.js').LaunchFeedback} LaunchFeedback
@@ -50,6 +51,26 @@ const REASONS = {
 };
 
 /**
+ * Say only what the server confirmed about this installation. Without that it
+ * may be waiting or running, so the words cover both.
+ *
+ * @param {LaunchFeedback['install']} install
+ */
+function installText(install) {
+  if (install?.state === 'running') {
+    return '의존성 설치 중';
+  }
+  if (install?.state === 'waiting') {
+    const reason =
+      install.reason === 'sampling'
+        ? '기기 부하 회복 확인 중'
+        : waitReasonText(install.reason);
+    return reason ? '설치 대기 · ' + reason : '설치 대기 중';
+  }
+  return STAGES.install;
+}
+
+/**
  * @param {LaunchFeedback} state
  * @returns {LaunchNotice|undefined}
  */
@@ -84,7 +105,10 @@ function describe(state) {
   }
   return {
     label: action + ' 요청 접수',
-    detail: STAGES[state.stage] || STAGES.checking,
+    detail:
+      state.stage === 'install'
+        ? installText(state.install)
+        : STAGES[state.stage] || STAGES.checking,
     busy: true
   };
 }

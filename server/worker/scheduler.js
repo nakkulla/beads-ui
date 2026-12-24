@@ -1349,7 +1349,7 @@ export function withQuickFixSelfReview(base_prompt, block) {
  * `readyBeadIds` is optional for the same compatibility reason. Without the
  * workspace-wide ready reader, waiting return scans fail quiet and ordinary
  * scheduler behavior stays unchanged.
- * @property {{ add: (i: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>, remove: (i: { repo: string, bead_id: string }) => Promise<any>, removeIfDiscardable?: (i: { repo: string, bead_id: string, base: string, preserve?: boolean }) => Promise<WorktreeObservation>, observeOwnedByBead?: (i: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean, path: string|null, branch: string|null, head_sha: string|null, reason: string|null }>, installDependencies?: (i: { path: string }) => Promise<string>, addDetached?: (i: { repo: string, name: string, sha: string }) => Promise<{ path: string }>, removeDetached?: (i: { repo: string, name: string }) => Promise<any>, withTopologyLock?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>, pathFor?: (repo: string, bead_id: string) => string, exists?: (repo: string, bead_id: string) => boolean, checkPrHead?: (i: { repo: string, bead_id: string, head_ref: string, head_sha: string }) => Promise<string|null>, restore?: (i: { repo: string, bead_id: string, head_ref: string, remote?: string, expected_head_sha?: string }) => Promise<{ ok: boolean, reason?: string }> }} worktree
+ * @property {{ add: (i: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>, remove: (i: { repo: string, bead_id: string }) => Promise<any>, removeIfDiscardable?: (i: { repo: string, bead_id: string, base: string, preserve?: boolean }) => Promise<WorktreeObservation>, observeOwnedByBead?: (i: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean, path: string|null, branch: string|null, head_sha: string|null, reason: string|null }>, installDependencies?: (i: { path: string, observe?: import('./worktree.js').InstallObserver }) => Promise<string>, addDetached?: (i: { repo: string, name: string, sha: string }) => Promise<{ path: string }>, removeDetached?: (i: { repo: string, name: string }) => Promise<any>, withTopologyLock?: <T>(repo: string, fn: () => Promise<T>) => Promise<T>, pathFor?: (repo: string, bead_id: string) => string, exists?: (repo: string, bead_id: string) => boolean, checkPrHead?: (i: { repo: string, bead_id: string, head_ref: string, head_sha: string }) => Promise<string|null>, restore?: (i: { repo: string, bead_id: string, head_ref: string, remote?: string, expected_head_sha?: string }) => Promise<{ ok: boolean, reason?: string }> }} worktree
  * @property {{ observePushedPr?: NonNullable<ReturnType<typeof import('./verify.js').createVerifier>['observePushedPr']>, verifyPrSubmitted: (i: Parameters<ReturnType<typeof import('./verify.js').createVerifier>['verifyPrSubmitted']>[0]) => Promise<{ ok: boolean, reason: string, pr_url?: string|null, already_finished?: boolean, bead_status?: string|null, awaiting_user?: string|null }> }} verify
  * Server-observation completion verdict (worker-phase2 §1): an open PR for the
  * attempt's branch, plus the worker's `pr_url`/`resolved` back-fill.
@@ -29963,7 +29963,8 @@ export function createScheduler(deps) {
           feedback.update(progress, { stage: 'install' });
           try {
             worktree_setup = await deps.worktree.installDependencies({
-              path: wt.path
+              path: wt.path,
+              observe: (seen) => feedback.install(progress, seen)
             });
           } catch (err) {
             log('worktree dependency install threw for %s: %o', bead_id, err);

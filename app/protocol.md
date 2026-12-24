@@ -1726,9 +1726,13 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `install`, `rechecking`, `session`, `waiting`, `failed` or `launched`).
   Optional `source_attempt_id` identifies the retry tile, `attempt_id` the
   handoff. Only public reason codes and runner names travel with a wait.
-  `next_check_at` is an optional confirmed recheck time in epoch ms. These
-  observations live only on the current scheduler. A missing entry never proves
-  that the operation ran.
+  `next_check_at` is an optional confirmed recheck time in epoch ms. In the
+  `install` stage an optional `install` tells what the host recorded about this
+  one installation: `state` (`waiting` or `running`) and, for a wait whose cause
+  is known, `reason` (`repo_limit`, `capacity`, `reserved`, `cpu_delay`,
+  `critical_memory` or `sampling`). It is absent when nothing current is known
+  and in every other stage. These observations live only on the current
+  scheduler. A missing entry never proves that the operation ran.
 - `worker-attempt-retry-now` payload: `{ bead_id, root_dir?, feedback_id? }` —
   [지금 재시도] (D9): pulls that bead's retry rung to now and runs the due
   retries; the rung is still spent by the attempt that launches, and no other

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 /**
  * @typedef {import('../../app/protocol.js').LaunchFeedback} LaunchFeedback
@@ -79,7 +80,28 @@ export function createLaunchFeedback(notify) {
       return;
     }
     row.value = { ...row.value, ...change };
+    // The installation is described in its own stage only.
+    if (row.value.stage !== 'install' || !row.value.install) {
+      delete row.value.install;
+    }
     notify(row.workspace);
+  }
+
+  /**
+   * Say what the installation of this launch is doing. One seen after the
+   * launch moved on or was replaced describes nothing that is shown.
+   *
+   * @param {Observation|undefined} row
+   * @param {LaunchFeedback['install']|null} seen
+   */
+  function install(row, seen) {
+    const next = seen ?? undefined;
+    if (
+      row?.value.stage === 'install' &&
+      !isDeepStrictEqual(row.value.install, next)
+    ) {
+      update(row, { install: next });
+    }
   }
 
   /**
@@ -221,5 +243,5 @@ export function createLaunchFeedback(notify) {
     );
   }
 
-  return { begin, claim, current, wait, update, snapshot };
+  return { begin, claim, current, wait, update, install, snapshot };
 }

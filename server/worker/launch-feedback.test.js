@@ -1,0 +1,78 @@
+import { expect, test, vi } from 'vitest';
+import { createLaunchFeedback } from './launch-feedback.js';
+
+const WS = '/one';
+
+function installing() {
+  const notify = vi.fn();
+  const feedback = createLaunchFeedback(notify);
+  const row = feedback.begin(WS, 'B', 'start', 'first');
+  feedback.update(row, { stage: 'install' });
+  notify.mockClear();
+  return { feedback, notify, row };
+}
+
+/** @param {ReturnType<typeof createLaunchFeedback>} feedback */
+function shown(feedback) {
+  return feedback.current(WS, 'B')?.value;
+}
+
+test('describes the wait and then the run of the current installation', () => {
+  const { feedback, row } = installing();
+
+  feedback.install(row, { state: 'waiting', reason: 'repo_limit' });
+  const waiting = shown(feedback)?.install;
+  feedback.install(row, { state: 'running' });
+  const running = shown(feedback)?.install;
+
+  expect(waiting).toEqual({ state: 'waiting', reason: 'repo_limit' });
+  expect(running).toEqual({ state: 'running' });
+});
+
+test('withdraws the description once nothing current is known', () => {
+  const { feedback, row } = installing();
+  feedback.install(row, { state: 'waiting', reason: 'capacity' });
+
+  feedback.install(row, null);
+
+  expect(shown(feedback)).not.toHaveProperty('install');
+});
+
+test('announces an observation only when it changes what is shown', () => {
+  const { feedback, notify, row } = installing();
+
+  feedback.install(row, null);
+  feedback.install(row, { state: 'waiting', reason: 'capacity' });
+  feedback.install(row, { state: 'waiting', reason: 'capacity' });
+
+  expect(notify.mock.calls).toEqual([[WS]]);
+});
+
+test('leaves the installation behind when the launch moves on', () => {
+  const { feedback, row } = installing();
+  feedback.install(row, { state: 'running' });
+
+  feedback.update(row, { stage: 'rechecking' });
+  feedback.install(row, { state: 'waiting', reason: 'reserved' });
+
+  expect(shown(feedback)).toEqual({
+    operation: 'start',
+    feedback_id: 'first',
+    stage: 'rechecking'
+  });
+});
+
+test('ignores the installation of a launch that another one replaced', () => {
+  const { feedback, row } = installing();
+  feedback.snapshot(WS, /** @type {any} */ ({ queue: [], attempts: {} }));
+  const next = feedback.begin(WS, 'B', 'start', 'second');
+  feedback.update(next, { stage: 'install' });
+
+  feedback.install(row, { state: 'waiting', reason: 'capacity' });
+
+  expect(shown(feedback)).toEqual({
+    operation: 'start',
+    feedback_id: 'second',
+    stage: 'install'
+  });
+});

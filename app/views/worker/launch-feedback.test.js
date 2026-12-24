@@ -141,3 +141,36 @@ test('feedback lifetime replaces a local refusal with a new preparation from ano
 
   expect(notice(requests, queue).detail).toContain('설치 준비');
 });
+
+test.each([
+  [undefined, '설치 준비 중'],
+  [{ state: 'waiting' }, '설치 대기 중'],
+  [{ state: 'waiting', reason: 'later' }, '설치 대기 중'],
+  [
+    { state: 'waiting', reason: 'repo_limit' },
+    '설치 대기 · 저장소 검증 한도에 도달'
+  ],
+  [{ state: 'waiting', reason: 'capacity' }, '설치 대기 · 기기 검증 자리 부족'],
+  [
+    { state: 'waiting', reason: 'reserved' },
+    '설치 대기 · Worker 전용 자리만 남음'
+  ],
+  [
+    { state: 'waiting', reason: 'cpu_delay' },
+    '설치 대기 · CPU 여유 부족 · 서버 응답 지연'
+  ],
+  [{ state: 'waiting', reason: 'critical_memory' }, '설치 대기 · 메모리 압박'],
+  [
+    { state: 'waiting', reason: 'sampling' },
+    '설치 대기 · 기기 부하 회복 확인 중'
+  ],
+  [{ state: 'running' }, '의존성 설치 중']
+])('tells an installation observed as %j apart', (install, detail) => {
+  const requests = createLaunchRequests();
+  const queue = frame('one', 'install');
+  Object.assign(queue.launch_feedback.B, { install });
+
+  const shown = notice(requests, queue);
+
+  expect(shown).toEqual({ label: '시작 요청 접수', detail, busy: true });
+});

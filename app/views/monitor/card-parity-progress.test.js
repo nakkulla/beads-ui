@@ -79,23 +79,38 @@ test('links the observed return to the same card and result in both tabs', async
   }
 });
 
-test('async feedback projects the same installation stage beside the waiting row in both tabs', async () => {
-  const launch_feedback = {
-    'Q-1': { feedback_id: 'one', operation: 'start', stage: 'install' }
-  };
+test.each([
+  [undefined, '설치 준비 중'],
+  [
+    { state: 'waiting', reason: 'repo_limit' },
+    '설치 대기 · 저장소 검증 한도에 도달'
+  ],
+  [{ state: 'running' }, '의존성 설치 중']
+])(
+  'async feedback projects the same installation observed as %j beside the waiting row in both tabs',
+  async (install, detail) => {
+    const launch_feedback = {
+      'Q-1': {
+        feedback_id: 'one',
+        operation: 'start',
+        stage: 'install',
+        install
+      }
+    };
 
-  const { worker, monitor } = await drawBothTabs(undefined, {
-    launch_feedback
-  });
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      launch_feedback
+    });
 
-  for (const view of [worker, monitor]) {
-    const card = cardsByBead(view).get('Q-1');
-    expect(card?.querySelector('[role="status"]')?.textContent).toContain(
-      '설치 준비 중'
-    );
-    expect(card?.textContent).not.toContain('실행 성공');
+    for (const view of [worker, monitor]) {
+      const card = cardsByBead(view).get('Q-1');
+      expect(card?.querySelector('[role="status"]')?.textContent?.trim()).toBe(
+        detail
+      );
+      expect(card?.textContent).not.toContain('실행 성공');
+    }
   }
-});
+);
 
 test.each(['claude', 'codex', 'agy'])(
   'projects the same unconfirmed %s hub continuation in both tabs',

@@ -53254,6 +53254,36 @@ describe('worker 하네스 축소 (2026-09-09 spec D1·D2·D3·D5b)', () => {
       ).toEqual({});
     });
 
+    test('feedback shows what the installation of this launch waits for only while it installs', async () => {
+      const env = setup({ config: { S1: { status: 'open' } }, slots: 1 });
+      seedQueue(env.store, ['S1']);
+      /** @type {Record<string,any>[]} */
+      const shown = [];
+      /** @type {(seen:any)=>void} */
+      let late = () => {};
+      /** @type {any} */ (env.worktree).installDependencies = async (
+        /** @type {any} */ { observe }
+      ) => {
+        late = observe;
+        observe({ state: 'waiting', reason: 'repo_limit' });
+        shown.push(env.scheduler.launchFeedback(WS).S1);
+        return 'ok';
+      };
+
+      await env.scheduler.tick(WS);
+      late({ state: 'running' });
+
+      expect(shown).toMatchObject([
+        {
+          stage: 'install',
+          install: { state: 'waiting', reason: 'repo_limit' }
+        }
+      ]);
+      const after = env.scheduler.launchFeedback(WS).S1;
+      expect(after.stage).toBe('launched');
+      expect(after).not.toHaveProperty('install');
+    });
+
     test('installs into the fresh worktree and records ok', async () => {
       const env = setup({ config: { S1: { status: 'open' } }, slots: 1 });
       const installDependencies = vi.fn(async () => 'ok');
@@ -53263,7 +53293,9 @@ describe('worker 하네스 축소 (2026-09-09 spec D1·D2·D3·D5b)', () => {
 
       await env.scheduler.tick(WS);
 
-      expect(installDependencies).toHaveBeenCalledWith({ path: '/wt/S1' });
+      expect(installDependencies).toHaveBeenCalledWith(
+        expect.objectContaining({ path: '/wt/S1' })
+      );
       expect(newestAttempt(env.store, 'S1').worktree_setup).toBe('ok');
     });
 

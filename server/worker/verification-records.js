@@ -2,6 +2,7 @@
  * Only the local Worker can establish ownership. Host diagnostics grant none.
  *
  * @import { VerificationResource, MachineResources, ResourceWait, RunIssue, HistorySummary } from '../../types/worker-resources.js'
+ * @import { InstallProgress } from '../../app/protocol.js'
  * @typedef {{instance_id:string,seq:number,at_ms:number,cpu_idle_pct:number|null,loop_delay_ms:number|null,memory_pressure:MachineResources['memory_pressure']}} PressurePoint
  * @typedef {VerificationResource & {workspace:string,run_id:string,bead_id:string|null,attempt_id:string|null,target_sha?:string,pgid?:number,at_ms:number}} Run
  * @typedef {Pick<MachineResources,'target'|'mode'|'recommended'|'reason'|'limits'>} Policy
@@ -254,6 +255,31 @@ function validRun(row, name, now) {
 }
 
 /**
+ * The host's record of one run, read by its exact name.
+ *
+ * @param {string} workspace
+ * @param {string} run_id
+ */
+function readRun(workspace, run_id) {
+  const name =
+    createHash('sha256')
+      .update(workspace + '\n' + run_id)
+      .digest('hex') + '.json';
+  const row = privateRecord(
+    path.join(
+      os.homedir(),
+      '.local',
+      'state',
+      'verification-resources',
+      'v1',
+      'runs',
+      name
+    )
+  );
+  return { name, row };
+}
+
+/**
  * How long ago the current check of an operation stopped waiting for a host
  * seat, or 0 while it still waits. The wait is no silence of the check, so a
  * silence limit starts here. Null leaves that limit alone: only a fresh record
@@ -271,21 +297,8 @@ export function sinceSeatWait({
   /** @type {number|null} */
   let latest = null;
   for (const suffix of ['', '/test', '/typecheck', '/install', '/build']) {
-    const name = createHash('sha256')
-      .update(workspace + '\n' + run_id + suffix)
-      .digest('hex');
     try {
-      const row = privateRecord(
-        path.join(
-          os.homedir(),
-          '.local',
-          'state',
-          'verification-resources',
-          'v1',
-          'runs',
-          name + '.json'
-        )
-      );
+      const { row } = readRun(workspace, run_id + suffix);
       // The host may replace the record at any time. Only a clock read after
       // it can judge its age.
       const now = clock();
@@ -310,6 +323,44 @@ export function sinceSeatWait({
     }
   }
   return latest;
+}
+
+/**
+ * What the host last recorded about one installation of this repository. The
+ * run id is made for that installation alone, so no other issue's wait can be
+ * taken for it. Null means that nothing current is known.
+ *
+ * @param {string} run_id
+ * @param {() => number} [clock]
+ * @returns {InstallProgress|null}
+ */
+export function readInstall(run_id, clock = Date.now) {
+  try {
+    const { name, row } = readRun('beads-ui', run_id);
+    // As in sinceSeatWait, only a clock read after the record can judge it.
+    const now = clock();
+    if (
+      row?.version !== 1 ||
+      row.kind !== 'install' ||
+      !(row.at_ms <= now) ||
+      !validRun(row, name, now)
+    ) {
+      return null;
+    }
+    if (row.state === 'running') {
+      return { state: 'running' };
+    }
+    const shown = displayRun(/** @type {Run} */ (row));
+    // A load wait is recorded as a lack of seats too. Without its own cause it
+    // is only a wait.
+    const reason = row.wait_kind ? shown.wait_reason : shown.reason;
+    return reason && reason !== 'unknown'
+      ? { state: 'waiting', reason }
+      : { state: 'waiting' };
+  } catch {
+    // An unreadable record leaves the installation undescribed.
+    return null;
+  }
 }
 
 /**
