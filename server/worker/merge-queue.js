@@ -53,6 +53,7 @@ import { timingSeconds } from '../timing-settings.js';
 import { failureTokenSummary } from './failure-class.js';
 import { foreignHandoffCauseOf } from './foreign-handoff.js';
 import { isTransientGithubFailure } from './gh.js';
+import { isPrHoldReason } from './merge-gate.js';
 import {
   AUTO_REVERIFY,
   AUTO_REVERIFY_CANCELLED,
@@ -1843,7 +1844,10 @@ export function createMergeQueue(deps) {
     }
     try {
       const probe = await deps.probeMergeability(subject_bead_id);
-      return dispatchIdentity(probe.ok ? probe : {});
+      // A held PR was still read whole, and the resolver already runs.
+      return dispatchIdentity(
+        probe.ok || isPrHoldReason(probe.reason) ? probe : {}
+      );
     } catch (err) {
       log(
         'merge queue resolution identity probe failed for %s: %o',
@@ -2728,6 +2732,17 @@ export function createMergeQueue(deps) {
         ready_attempt_id ? 'resolution' : (probe.wait_point ?? 'gate_read')
       );
     }
+    // A held PR ends the turn before a ready resolution is charged to anyone.
+    if (!probe.ok && isPrHoldReason(probe.reason)) {
+      return {
+        ok: false,
+        action: 'refused',
+        reason: probe.reason,
+        head_sha: probe.head_sha || null,
+        base_ref: probe.base_ref || null,
+        head_ref: probe.head_ref || null
+      };
+    }
     const before = queuedEntry(queue_bead_id);
     const charge = ready_attempt_id
       ? await resolutionCharge(probe, before?.resolution, subject_bead_id)
@@ -3490,6 +3505,17 @@ export function createMergeQueue(deps) {
         return;
       }
       moved_streak = 0;
+
+      // A held PR (UI-yvny §1) is not a failure: the item leaves without an
+      // exclusion, which would keep this same commit out once the hold is over.
+      if (action === 'refused' && isPrHoldReason(result.reason)) {
+        if (!settleGithub()) {
+          return;
+        }
+        log('merge queue: %s left the queue (%s)', bead_id, result.reason);
+        dequeue(bead_id);
+        return;
+      }
 
       // The gate's review verdicts HOLD (UI-d7fy §3.3): authority stays, the
       // item keeps its slot, nothing is dequeued or terminalized, and the rest

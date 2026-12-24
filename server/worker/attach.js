@@ -110,7 +110,11 @@ import {
   observationVerifyPolicy,
   observedHeadSha
 } from './merge-candidates.js';
-import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
+import {
+  evaluateMergeGate,
+  isPrHoldReason,
+  observedReviewReceiptState
+} from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';
 import {
   createNoticeOwner,
@@ -4996,6 +5000,16 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
       ok: false,
       conflict: false,
       ...unreadableIdentityRefusal(probe),
+      queue: store.snapshot(key)
+    };
+  }
+  // No click passes this hold (UI-yvny §2), so queuing would only undo a shelf
+  // or an exclusion for a merge that cannot run.
+  if (isPrHoldReason(probe.reason)) {
+    return {
+      ok: false,
+      conflict: false,
+      reason: probe.reason,
       queue: store.snapshot(key)
     };
   }

@@ -916,3 +916,58 @@ describe('worker/merge-candidates — 보관 행 제외 (UI-sd12 §3.3)', () => 
     expect(result).toEqual([{ bead_id: 'UI-ext-open', external: true }]);
   });
 });
+
+describe('worker/merge-candidates — draft PRs (UI-yvny §1)', () => {
+  test.each([
+    {
+      name: 'clean',
+      mergeable: 'MERGEABLE',
+      merge_state_status: 'CLEAN',
+      state: 'current'
+    },
+    {
+      name: 'conflicting',
+      mergeable: 'CONFLICTING',
+      merge_state_status: 'DIRTY',
+      state: 'current'
+    },
+    {
+      name: 'unreviewed',
+      mergeable: 'MERGEABLE',
+      merge_state_status: 'CLEAN',
+      state: 'missing'
+    }
+  ])('leaves a $name draft out of the candidates', (input) => {
+    const head_sha = 'a'.repeat(40);
+    for (const bead_id of ['UI-draft', 'UI-ready']) {
+      getWorkerRuntime().prObservations.record(WS, bead_id, {
+        pr: {
+          number: 1,
+          url: 'https://github.com/o/r/pull/1',
+          state: 'OPEN',
+          mergeable: input.mergeable,
+          merge_state_status: input.merge_state_status,
+          head_ref: bead_id,
+          head_sha,
+          base_ref: 'main',
+          is_draft: bead_id === 'UI-draft'
+        },
+        review_receipt: {
+          state: /** @type {import('./merge-gate.js').CurrentState} */ (
+            input.state
+          ),
+          head_sha
+        }
+      });
+    }
+
+    const candidates = mergeQueueCandidates(
+      WS,
+      { pr_wait: [{ bead_id: 'UI-draft' }, { bead_id: 'UI-ready' }] },
+      verifyPolicy('absent'),
+      { include_review_holds: true }
+    );
+
+    expect(candidates.map((row) => row.bead_id)).toEqual(['UI-ready']);
+  });
+});

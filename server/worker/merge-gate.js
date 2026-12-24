@@ -96,7 +96,7 @@ import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
 /**
  * @typedef {Object} MergeGateVerdict
  * @property {boolean} enabled
- * @property {'eligible'|'mergeability'|'review'|'receipt'|'verify'|'undecidable'|'unobserved'|'merged'|'closed_unmerged'} tier
+ * @property {'eligible'|'pr_hold'|'mergeability'|'review'|'receipt'|'verify'|'undecidable'|'unobserved'|'merged'|'closed_unmerged'} tier
  * @property {string} gate_badge
  * @property {string} base_badge
  * @property {string|null} reason
@@ -110,6 +110,7 @@ export const GATE_BADGES = {
   verify_fail: '검증 실패',
   verify_pending: '검증 대기',
   blocked: '머지 불가',
+  pr_draft: '초안 PR',
   spec_id: '스펙 ID 누락',
   error: '관측 오류',
   unobserved: '관측 대기',
@@ -440,6 +441,53 @@ function mergeabilityReason(pr) {
 }
 
 /**
+ * Why an open PR takes no merge work at all (UI-yvny §1), and whether it is a
+ * draft. It is a wait and not a failure: whoever meets it lets the PR go
+ * without an exclusion, and the next observation judges the PR afresh.
+ *
+ * @typedef {Object} PrHold
+ * @property {'pr_draft'} reason
+ * @property {boolean} draft
+ */
+
+/** @type {ReadonlySet<string>} */
+const PR_HOLD_REASONS = new Set(['pr_draft']);
+
+/**
+ * The one judgment of {@link PrHold}. Every consumer asks it ahead of the PR's
+ * mergeability, so a held PR that conflicts reaches no conflict resolution.
+ *
+ * @param {import('./gh.js').PrDetail|null|undefined} pr
+ * @returns {PrHold|null}
+ */
+export function prHoldOf(pr) {
+  return pr?.state === 'OPEN' && pr.is_draft === true
+    ? { reason: 'pr_draft', draft: true }
+    : null;
+}
+
+/**
+ * Whether a refusal or a gate verdict stands on a {@link PrHold}.
+ *
+ * @param {unknown} reason
+ * @returns {boolean}
+ */
+export function isPrHoldReason(reason) {
+  return typeof reason === 'string' && PR_HOLD_REASONS.has(reason);
+}
+
+/**
+ * The gate verdict of a held PR. The base badge stays empty because consumers
+ * route on its conflict value.
+ *
+ * @param {PrHold} hold
+ * @returns {MergeGateVerdict}
+ */
+export function prHoldVerdict(hold) {
+  return verdict(false, 'pr_hold', GATE_BADGES[hold.reason], '', hold.reason);
+}
+
+/**
  * @param {PrObservationEntry|null} entry
  * @param {MergeGateInput} input
  * @returns {MergeGateVerdict}
@@ -484,6 +532,11 @@ export function evaluateMergeGate(entry, input) {
       GATE_BADGES.closed,
       'pr_closed_unmerged'
     );
+  }
+
+  const hold = prHoldOf(pr);
+  if (hold) {
+    return prHoldVerdict(hold);
   }
 
   const base_badge = baseBadge(pr);

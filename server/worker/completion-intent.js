@@ -40,6 +40,7 @@ import {
 import { FOREIGN_HANDOFF_CLASS } from './foreign-target.js';
 import { GH_CALL_TIMEOUT_MS } from './gh.js';
 import { hubWindowPending } from './hub-attempt.js';
+import { isPrHoldReason, prHoldOf } from './merge-gate.js';
 import { VERIFY_REPAIR_CAP } from './merge-queue.js';
 import {
   MOVED_CANDIDATE_LIMIT,
@@ -843,7 +844,7 @@ function decideFollowupWait(intent, fact) {
  * `github_wait` is a completion gate that could not reach GitHub (UI-aui8
  * §3.7): not a verdict, so it keeps the phase and the execution record.
  *
- * @typedef {'green'|'conflict'|'verify_hold'|'cleanup_repairable'|'cleanup_pending'|'completed'|'stale'|'undecidable'|'waiting'|'github_wait'} CompletionFactState
+ * @typedef {'green'|'conflict'|'pr_hold'|'verify_hold'|'cleanup_repairable'|'cleanup_pending'|'completed'|'stale'|'undecidable'|'waiting'|'github_wait'} CompletionFactState
  */
 /**
  * @typedef {{ state: CompletionFactState, reason?: string }} CompletionFact
@@ -862,7 +863,7 @@ function decideFollowupWait(intent, fact) {
  * `receipt_unbacked`/`review_receipt_missing` are exactly how the surviving
  * metadata-watch and automatic-review lanes are entered.
  *
- * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'cancel_reverify'|'pause'|'needs_human'|'complete'|'github_wait', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
+ * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'cancel_reverify'|'pause'|'needs_human'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
  */
 
 /**
@@ -1025,6 +1026,11 @@ export function decideCompletionAction(input) {
   // row waits on its connection, and the next observation judges again.
   if (fact.state === 'github_wait') {
     return { kind: 'github_wait', fact };
+  }
+  // A held PR (UI-yvny §1) is not a failure: the root keeps its phase and only
+  // gives up its place until enrollment finds the PR eligible again.
+  if (fact.state === 'pr_hold') {
+    return { kind: 'leave_queue', fact };
   }
   if (fact.state === 'undecidable') {
     return needsHuman(
@@ -2402,6 +2408,9 @@ export function createCompletionActionDriver(deps) {
           ? 'resolution_history_replaced'
           : 'wait';
       }
+      if (prHoldOf(pr)) {
+        return 'wait';
+      }
       const dirty =
         pr.mergeable === 'CONFLICTING' || pr.merge_state_status === 'DIRTY';
       if (!merged && !dirty && pr.mergeable !== 'MERGEABLE') {
@@ -3194,10 +3203,13 @@ export function createCompletionActionDriver(deps) {
     if (verdict.enabled === true) {
       return { state: 'green', gated };
     }
+    const reason = verdict.reason;
+    if (isPrHoldReason(reason)) {
+      return { state: 'pr_hold', reason, gated };
+    }
     if (verdict.base_badge === '충돌') {
       return { state: 'conflict', gated };
     }
-    const reason = verdict.reason;
     if (
       reason === 'verify_cmd_failed' ||
       VERIFY_ENV_REASONS.has(reason) ||
@@ -3858,6 +3870,18 @@ export function createCompletionActionDriver(deps) {
       : intent?.hold;
     if (hold && reverifyAuthority(queue, root_bead_id)) {
       writeHold(root_bead_id, { ...hold, reason, reverify_cancelled: true });
+    }
+  }
+
+  /**
+   * Take the root of a held PR out of the queue (UI-yvny §1).
+   *
+   * @param {string} root_bead_id
+   */
+  function leaveQueue(root_bead_id) {
+    endGithubWait(root_bead_id);
+    if (deps.store.leaveMergeQueue(deps.workspace, root_bead_id).ok) {
+      notify();
     }
   }
 
@@ -5338,6 +5362,10 @@ export function createCompletionActionDriver(deps) {
       holdRootOnGithub(root_bead_id, fact, intent?.subject?.head_sha);
       return;
     }
+    if (action.kind === 'leave_queue') {
+      leaveQueue(root_bead_id);
+      return;
+    }
     // A gate verdict that reached GitHub ends the connection wait (UI-aui8
     // §3.7). A moved candidate is re-gated first, the way the merge queue
     // re-gates one within its turn, so it does not.
@@ -5835,6 +5863,10 @@ export function createCompletionActionDriver(deps) {
       }
       queue = consumed.queue;
       intent = queue.completion_intents[root_bead_id];
+    }
+    if (isPrHoldReason(result?.reason)) {
+      leaveQueue(root_bead_id);
+      return;
     }
     // Fetching the gate again after yielding the turn only sees a deferred
     // check. Preserve the exact failure that the merge driver observed.

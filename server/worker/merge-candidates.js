@@ -16,7 +16,11 @@
  * @import { Queue } from './queue-store.js'
  */
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
-import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
+import {
+  evaluateMergeGate,
+  observedReviewReceiptState,
+  prHoldOf
+} from './merge-gate.js';
 import { AUTO_REVIEW_HOLD_REASONS } from './queue-store.js';
 import { repoOpsVerifyReceiptState } from './repo-ops-display.js';
 import { isCleanupResolutionFailure } from './resolution-ladder.js';
@@ -264,6 +268,9 @@ export function mergeQueueCandidates(
     }
     const external = entry.external === true;
     const record = observed[bead_id] || null;
+    if (prHoldOf(record?.pr)) {
+      continue;
+    }
     const gate = evaluateMergeGate(record, {
       review_receipt_state: observedReviewReceiptState(record),
       verify_receipt_state: repoOpsVerifyReceiptState(

@@ -14,6 +14,7 @@ import { createActivityStore } from './activity-store.js';
 import { createAutoMerge } from './auto-merge.js';
 import {
   createCompletionActionDriver,
+  createCompletionFailureKey,
   createCompletionIntentCoordinator
 } from './completion-intent.js';
 import { observedHeadSha } from './merge-candidates.js';
@@ -7496,4 +7497,141 @@ test('revokes a direct click when cancelled before its turn', () => {
   const spent = store.recordDirectMerge(WS, authority, 'calling');
 
   expect(spent.ok).toBe(false);
+});
+
+describe('worker/merge-queue — a queued PR that turned draft (UI-yvny §1)', () => {
+  const HEAD = 'a'.repeat(40);
+  const DRAFT = {
+    ok: false,
+    kind: /** @type {const} */ ('blocked'),
+    reason: 'pr_draft',
+    head_sha: HEAD,
+    base_ref: 'main',
+    head_ref: 'UI-1',
+    external: false
+  };
+  const CLEAN = { ...DRAFT, ok: true, kind: 'clean', reason: null };
+
+  /** @param {ReturnType<typeof seed>} store */
+  function landing(store) {
+    return vi.fn(async (/** @type {string} */ bead_id) => {
+      landMerge(store, bead_id);
+      return { ok: true, action: 'merged', reason: null };
+    });
+  }
+
+  test('leaves without a merge command, an exclusion or a failure while the next item merges', async () => {
+    const store = seed(['UI-1', 'UI-2']);
+    const merge = landing(store);
+    const mq = driver(store, {
+      merge,
+      probeMergeability: async (/** @type {string} */ bead_id) =>
+        bead_id === 'UI-1' ? DRAFT : CLEAN
+    });
+
+    await mq.kick();
+
+    expect(merge.mock.calls).toEqual([['UI-2']]);
+    expect(store.snapshot(WS).merge_queue).toEqual([]);
+    expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+    expect(mq.state().failures).toEqual({});
+  });
+
+  test('leaves without an exclusion when only the pre-send check saw the draft', async () => {
+    const store = seed(['UI-1']);
+    const mq = driver(store, {
+      probeMergeability: async () => CLEAN,
+      merge: async () => ({
+        ok: false,
+        action: 'refused',
+        reason: 'pr_draft',
+        head_sha: HEAD
+      })
+    });
+
+    await mq.kick();
+
+    expect(store.snapshot(WS).merge_queue).toEqual([]);
+    expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+  });
+
+  test('opens no resolution session after a conflicting PR turned draft before the dispatch', async () => {
+    const store = seed(['UI-1']);
+    const mq = driver(store, {
+      merge: vi.fn(),
+      probeMergeability: async () => ({ ...CLEAN, kind: 'dirty' }),
+      dispatchConflict: async () => ({
+        ok: false,
+        action: 'refused',
+        reason: 'pr_draft'
+      })
+    });
+
+    await mq.kick();
+
+    expect(store.snapshot(WS).merge_queue).toEqual([]);
+    expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+  });
+
+  test('puts a completion root back to gating and lets the next item merge', async () => {
+    const store = seed(['UI-root', 'UI-2']);
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    const subject = {
+      role: /** @type {const} */ ('root'),
+      bead_id: 'UI-root',
+      pr_url: 'https://github.com/o/r/pull/1',
+      head_sha: HEAD,
+      base_sha: 'b'.repeat(40),
+      merged_sha: null
+    };
+    store.enqueueCompletionIntent(WS, {
+      root_bead_id: 'UI-root',
+      source_attempt_id: 'att-UI-root',
+      target_base: 'main',
+      subject
+    });
+    store.prepareCompletionOp(WS, {
+      root_bead_id: 'UI-root',
+      phase: 'merging',
+      op: {
+        op_id: 'merge-op',
+        kind: 'merge_subject',
+        failure_key: createCompletionFailureKey({
+          stage: 'merge_subject',
+          reason: 'merge_ready',
+          subject_sha: HEAD,
+          base_sha: subject.base_sha,
+          evidence: {}
+        }),
+        attempt_id: null,
+        status: 'prepared'
+      }
+    });
+    const merge = landing(store);
+    const completion = createCompletionActionDriver({
+      workspace: WS,
+      store,
+      prActions: { completionGate: async () => ({ ok: false, reason: 'x' }) }
+    });
+    const mq = driver(store, {
+      merge,
+      probeMergeability: async (/** @type {string} */ bead_id) =>
+        bead_id === 'UI-root' ? DRAFT : CLEAN,
+      onCompletionResult: completion.onMergeResult
+    });
+
+    await mq.kick();
+
+    expect(merge.mock.calls).toEqual([['UI-2']]);
+    expect(store.snapshot(WS)).toMatchObject({
+      merge_queue: [],
+      auto_merge_skips: {},
+      completion_intents: {
+        'UI-root': { phase: 'gating', terminal_reason: null }
+      }
+    });
+  });
 });

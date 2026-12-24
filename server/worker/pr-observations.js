@@ -19,6 +19,7 @@
  * @import { PrDetail } from './gh.js'
  */
 import path from 'node:path';
+import { prHoldOf } from './merge-gate.js';
 
 /**
  * A local `verify_cmd` run result, bound to the head SHA it ran against.
@@ -236,6 +237,7 @@ export function createPrObservationStore(options = {}) {
         review.state !== 'undetermined';
       const review_action =
         pr?.state !== 'OPEN' ||
+        prHoldOf(pr) ||
         pr.merge_state_status !== 'CLEAN' ||
         pr.mergeable !== 'MERGEABLE'
           ? null

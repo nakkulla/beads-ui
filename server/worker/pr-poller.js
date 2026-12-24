@@ -47,6 +47,7 @@ import { GH_CALL_TIMEOUT_MS } from './gh.js';
 import {
   createAncestryProbe,
   implementationReviewState,
+  prHoldOf,
   reviewReceiptState
 } from './merge-gate.js';
 import { onQueueChanged } from './queue-events.js';
@@ -767,7 +768,11 @@ export function createPrPoller(deps) {
       }
     });
 
-    if (!repo_operations || typeof deps.resolveBase !== 'function') {
+    if (
+      prHoldOf(pr) ||
+      !repo_operations ||
+      typeof deps.resolveBase !== 'function'
+    ) {
       return { verify: null };
     }
     const operations = repo_operations;
@@ -1104,6 +1109,17 @@ export function createPrPoller(deps) {
       state: review_receipt_state,
       head_sha: pr.head_sha
     };
+    // Ahead of the handoff causes: a held PR is nobody's to fix yet.
+    if (prHoldOf(pr)) {
+      deps.observations.record(workspace, bead_id, {
+        error: null,
+        pr,
+        review_receipt,
+        implementation_review,
+        foreign
+      });
+      return { verify: null };
+    }
     const judgment = await judgeForeignPreMerge({
       target: bound.target,
       pr,

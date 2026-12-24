@@ -842,6 +842,22 @@ describe('worker/pr-poller — optional verification binding (§5)', () => {
     });
   });
 
+  test('starts no verification for a draft PR (UI-yvny §1)', async () => {
+    const operations = repoOperations();
+    const { poller, observations } = makePoller({
+      detail: { state: 'ok', data: detailOf({ is_draft: true }) },
+      repoOperations: operations
+    });
+
+    await poller.tick();
+
+    expect(operations.ensureVerify).not.toHaveBeenCalled();
+    expect(observations.get('/ws', 'UI-1')).toMatchObject({
+      error: null,
+      pr: { is_draft: true }
+    });
+  });
+
   test('publishes a late deferred verification to subscribers and retains it only on the same open PR', async () => {
     let allow = () => {};
     const probe = new Promise((resolve) => {
@@ -2001,6 +2017,25 @@ describe('pr-poller — pinned foreign PR target (UI-k467 §3.3)', () => {
       repo_name: 'research-repo-template',
       handoff: null,
       base_sha: TIP
+    });
+  });
+
+  test('observes a conflicting draft without handing it to a person (UI-yvny §1)', async () => {
+    const { poller, observations, announce } = makeForeignPoller({
+      detail: {
+        mergeable: 'CONFLICTING',
+        merge_state_status: 'DIRTY',
+        is_draft: true
+      }
+    });
+
+    await poller.tick();
+
+    expect(announce).not.toHaveBeenCalled();
+    expect(observations.get('/ws', 'UI-1')).toMatchObject({
+      error: null,
+      pr: { is_draft: true },
+      foreign: { handoff: null }
     });
   });
 

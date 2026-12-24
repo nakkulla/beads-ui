@@ -1277,6 +1277,29 @@ describe('a conflict that stopped on retry_wait', () => {
     });
   });
 
+  test.each([
+    { mergeable: 'MERGEABLE' },
+    { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' }
+  ])(
+    'neither recovers nor retries the conflict of a $mergeable draft',
+    async (mergeability) => {
+      const { store } = interrupted(true);
+      const driver = actionDriver(store, {
+        prActions: {
+          observeConflict: async () => ({
+            ...successor,
+            ...mergeability,
+            is_draft: true
+          })
+        }
+      });
+
+      const verdict = await driver.recoverConflict('UI-root');
+
+      expect(verdict).toBe('wait');
+    }
+  );
+
   test('rechecks the successor once after a Hub correction and keeps its new failure across restarts', async () => {
     const { open } = interrupted(false, true);
     const observeConflict = vi.fn(async () => successor);
@@ -7790,6 +7813,71 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     }
   );
 
+  describe('whose PR turned draft before the re-verify (UI-yvny §1)', () => {
+    /** @param {Record<string, unknown>} verdict */
+    const movedGate = (verdict) =>
+      redGate({
+        base_sha: MOVED_BASE,
+        subject: { ...intent().subject, base_sha: MOVED_BASE },
+        verdict,
+        evidence: {}
+      });
+
+    async function draftedReturn() {
+      const h = waitHarness();
+      await driveOnce(h.store, h.driver);
+      h.issues['UI-fix1'] = { id: 'UI-fix1', status: 'closed' };
+      h.resolveBase.mockResolvedValue({
+        ok: true,
+        base: 'main',
+        base_oid: MOVED_BASE
+      });
+      await h.driver.onIssuesChanged();
+      h.completionGate.mockResolvedValue(
+        movedGate({ enabled: false, tier: 'pr_hold', reason: 'pr_draft' })
+      );
+      await driveOnce(h.store, h.driver);
+      return h;
+    }
+
+    test('leaves the queue at gating and tells nobody', async () => {
+      const h = await draftedReturn();
+      await settle();
+
+      expect(rootIntent(h)).toMatchObject({
+        phase: 'gating',
+        terminal_reason: null
+      });
+      expect(h.store.snapshot(DRIVER_WS).merge_queue).toEqual([]);
+      expect(h.hold).not.toHaveBeenCalled();
+      expect(h.conversation.launchForBead).not.toHaveBeenCalled();
+    });
+
+    test('merges the same commit once enrollment brings it back', async () => {
+      const h = await draftedReturn();
+      h.completionGate.mockResolvedValue(
+        movedGate({ enabled: true, tier: 'eligible' })
+      );
+      h.store.enqueueMergeAuto(DRIVER_WS, {
+        entries: [
+          {
+            bead_id: 'UI-root',
+            head_sha: RED_HEAD,
+            completion: {
+              source_attempt_id: 'att-root',
+              target_base: 'main',
+              subject: intent().subject
+            }
+          }
+        ]
+      });
+
+      const { action } = await driveOnce(h.store, h.driver);
+
+      expect(action).toEqual({ kind: 'merge_subject' });
+    });
+  });
+
   test('merges after the one re-verify on the moved base passes', async () => {
     const h = waitHarness();
     await driveOnce(h.store, h.driver);
@@ -10730,5 +10818,98 @@ describe('worker/completion-intent — GitHub connection wait (UI-aui8 §3.7)', 
     await driveOnce(store, driver);
 
     expect(announce).not.toHaveBeenCalled();
+  });
+});
+
+describe('worker/completion-intent — a root whose PR is a draft (UI-yvny §1)', () => {
+  /** @param {Record<string, unknown>} [patch] */
+  const draftGate = (patch = {}) =>
+    redGate({
+      verdict: {
+        enabled: false,
+        tier: 'pr_hold',
+        gate_badge: '초안 PR',
+        base_badge: '',
+        reason: 'pr_draft'
+      },
+      evidence: {},
+      ...patch
+    });
+
+  test('leaves the queue at gating without an exclusion when the gate reads a draft', async () => {
+    const store = seededCompletionStore();
+    const needsHuman = vi.fn(async () => {});
+    const driver = actionDriver(store, {
+      prActions: { completionGate: async () => draftGate() },
+      notify: { needsHuman }
+    });
+
+    await driveOnce(store, driver);
+
+    expect(store.snapshot(DRIVER_WS)).toMatchObject({
+      merge_queue: [],
+      auto_merge_skips: {},
+      completion_intents: {
+        'UI-root': { phase: 'gating', active_op: null, terminal_reason: null }
+      }
+    });
+    expect(needsHuman).not.toHaveBeenCalled();
+  });
+
+  test('returns a merge turn that met a draft to gating and leaves the queue', async () => {
+    const store = seededCompletionStore();
+    startMergeTurn(store);
+    const driver = actionDriver(store);
+
+    await driver.onMergeResult('UI-root', 'UI-root', {
+      ok: false,
+      action: 'refused',
+      reason: 'pr_draft',
+      head_sha: 'a'.repeat(40)
+    });
+
+    expect(store.snapshot(DRIVER_WS)).toMatchObject({
+      merge_queue: [],
+      auto_merge_skips: {},
+      completion_intents: {
+        'UI-root': { phase: 'gating', active_op: null, terminal_reason: null }
+      }
+    });
+  });
+
+  test('judges the root behind a draft on the next pass', async () => {
+    const root = intent();
+    const later = intent({
+      subject: { ...intent().subject, bead_id: 'UI-later' }
+    });
+    let merge_queue = [{ bead_id: 'UI-root' }, { bead_id: 'UI-later' }];
+    /** @type {any[]} */
+    const actions = [];
+    const coordinator = createCompletionIntentCoordinator({
+      workspace: '/repo',
+      store: {
+        snapshot: () => ({
+          auto_merge: true,
+          merge_queue,
+          completion_intents: { 'UI-root': root, 'UI-later': later }
+        })
+      },
+      observe: async (bead_id) =>
+        bead_id === 'UI-root'
+          ? { state: 'pr_hold', reason: 'pr_draft' }
+          : { state: 'green' },
+      onAction: async (bead_id, action) => {
+        actions.push([bead_id, action.kind]);
+        merge_queue = merge_queue.filter((row) => row.bead_id !== bead_id);
+      }
+    });
+
+    await coordinator.reconcile();
+    await coordinator.reconcile();
+
+    expect(actions).toEqual([
+      ['UI-root', 'leave_queue'],
+      ['UI-later', 'merge_subject']
+    ]);
   });
 });

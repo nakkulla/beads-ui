@@ -102,6 +102,27 @@ describe('worker/merge-gate — no-CI eligibility', () => {
     });
   });
 
+  test.each([
+    { mergeable: 'MERGEABLE', merge_state_status: 'CLEAN' },
+    { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' },
+    { mergeable: 'UNKNOWN', merge_state_status: 'UNKNOWN' }
+  ])(
+    'holds a draft PR ahead of its $merge_state_status mergeability',
+    (observed) => {
+      const entry = entryOf({ pr: prOf({ ...observed, is_draft: true }) });
+
+      const gate = evaluateMergeGate(entry, inputOf());
+
+      expect(gate).toEqual({
+        enabled: false,
+        tier: 'pr_hold',
+        gate_badge: '초안 PR',
+        base_badge: '',
+        reason: 'pr_draft'
+      });
+    }
+  );
+
   test('rejects a behind PR', () => {
     const entry = entryOf({ pr: prOf({ merge_state_status: 'BEHIND' }) });
 

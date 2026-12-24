@@ -2037,6 +2037,106 @@ describe('merge click — driver-approved latest probe (UI-yup9)', () => {
     expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
   });
 
+  describe('of a draft PR (UI-yvny §1)', () => {
+    const DRAFT = prOf({
+      mergeable: 'CONFLICTING',
+      merge_state_status: 'DIRTY',
+      is_draft: true
+    });
+
+    test('blocks a conflicting draft as pr_draft', async () => {
+      const h = makeActions({ details: [DRAFT] });
+
+      const result = await h.actions.probeMergeability(BEAD);
+
+      expect(result).toMatchObject({
+        ok: false,
+        kind: 'blocked',
+        reason: 'pr_draft',
+        head_sha: 'sha-aaa',
+        base_ref: 'main'
+      });
+    });
+
+    test('refuses a merge of a conflicting draft without a resolver', async () => {
+      const h = makeActions({ details: [DRAFT] });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        ok: false,
+        action: 'refused',
+        reason: 'pr_draft'
+      });
+      expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+    });
+
+    test('starts no resolver when the approved conflict turned draft', async () => {
+      const h = makeActions({ details: [DRAFT] });
+
+      const result = await h.actions.dispatchConflict(BEAD, {
+        head_sha: 'sha-aaa',
+        base_ref: 'main',
+        head_ref: BEAD
+      });
+
+      expect(result).toMatchObject({ ok: false, reason: 'pr_draft' });
+      expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
+    });
+
+    test('starts no verification', async () => {
+      const repoOperations = failedVerifyOperations();
+      const h = makeActions({
+        details: [prOf({ is_draft: true })],
+        repoOperations
+      });
+
+      await h.actions.probeMergeability(BEAD);
+
+      expect(repoOperations.ensureVerify).not.toHaveBeenCalled();
+    });
+
+    test('sends no merge command when the PR turned draft after the gate', async () => {
+      const h = makeActions({ details: [prOf(), prOf({ is_draft: true })] });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({ action: 'refused', reason: 'pr_draft' });
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+    });
+
+    test('gives the landing turn back when the PR turned draft while waiting for it', async () => {
+      const release = vi.fn(async () => {});
+      const pr = prOf({ head_sha: '9'.repeat(40) });
+      const h = makeActions({
+        details: [pr, { ...DRAFT, head_sha: pr.head_sha }],
+        landingTurns: /** @type {any} */ ({
+          enabled: async () => true,
+          acquire: async () => ({
+            current: async () => true,
+            begin: async () => {},
+            observe: async () => {},
+            release
+          })
+        }),
+        repoOperations: {
+          hasConfig: async () => ({
+            ok: true,
+            present: false,
+            verify_script_path: null
+          })
+        }
+      });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({ action: 'refused', reason: 'pr_draft' });
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+      expect(release).toHaveBeenCalled();
+    });
+  });
+
   test('blocks latest BEHIND without an effect', async () => {
     const h = makeActions({
       details: [prOf({ merge_state_status: 'BEHIND' })]
@@ -5871,6 +5971,25 @@ describe('worker/pr-actions completion gate evidence', () => {
     expect(repoOperations.ensureVerify).toHaveBeenCalled();
   });
 
+  test('gates a draft on the pinned base without verifying it', async () => {
+    const { pr, options } = sessionGate();
+    const repoOperations = failedVerifyOperations();
+    const env = makeActions({
+      ...options,
+      details: [{ ...pr, is_draft: true }],
+      repoOperations
+    });
+
+    const result = await env.actions.completionGate(BEAD);
+
+    expect(result).toMatchObject({
+      ok: true,
+      subject: { head_sha: pr.head_sha, base_sha: 'a'.repeat(40) },
+      verdict: { enabled: false, reason: 'pr_draft' }
+    });
+    expect(repoOperations.ensureVerify).not.toHaveBeenCalled();
+  });
+
   test('rejects a session PR whose repository differs from origin', async () => {
     const { pr, options } = sessionGate('o/another');
     const env = makeActions({ ...options, details: [pr] });
@@ -8779,6 +8898,38 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
       kind: 'blocked',
       reason: 'foreign_handoff:foreign_conflict_needs_human',
       head_sha: HEAD
+    });
+  });
+
+  test('blocks a conflicting draft as pr_draft without a handoff', async () => {
+    const h = makeForeign({
+      pr: {
+        mergeable: 'CONFLICTING',
+        merge_state_status: 'DIRTY',
+        is_draft: true
+      }
+    });
+
+    const probe = await h.actions.probeMergeability(BEAD);
+
+    expect(probe).toMatchObject({
+      ok: false,
+      kind: 'blocked',
+      reason: 'pr_draft',
+      head_sha: HEAD
+    });
+    expect(h.announce).not.toHaveBeenCalled();
+  });
+
+  test('gates the completion of a draft on the fetched foreign_base tip', async () => {
+    const h = makeForeign({ pr: { is_draft: true } });
+
+    const result = await h.actions.completionGate(BEAD);
+
+    expect(result).toMatchObject({
+      ok: true,
+      base_sha: TIP,
+      verdict: { enabled: false, reason: 'pr_draft' }
     });
   });
 

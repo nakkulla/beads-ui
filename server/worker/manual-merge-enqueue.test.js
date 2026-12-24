@@ -153,6 +153,32 @@ describe('worker/attach — enqueueWorkerManualMerge (UI-58w8 §1)', () => {
     expect(store.snapshot(WS).merge_queue).toEqual([]);
   });
 
+  test('refuses a draft PR and keeps its shelf (UI-yvny §2)', async () => {
+    const store = seedLane();
+    store.setMergeShelved(WS, {
+      bead_id: 'UI-1',
+      on: true,
+      expected_revision: store.snapshot(WS).revision
+    });
+    registerAttachment({
+      ok: false,
+      kind: 'blocked',
+      reason: 'pr_draft',
+      head_sha: HEAD,
+      base_ref: 'main',
+      external: false
+    });
+    const before = store.snapshot(WS);
+
+    const result = await enqueueWorkerManualMerge(WS, {
+      bead_id: 'UI-1',
+      expected_revision: before.revision
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'pr_draft' });
+    expect(store.snapshot(WS)).toEqual(before);
+  });
+
   test('makes no queue effect when the PR identity is unreadable', async () => {
     const store = seedLane();
     registerAttachment({

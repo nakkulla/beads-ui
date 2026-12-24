@@ -142,6 +142,8 @@ export function isTransientGithubFailure(failure_class) {
  * @property {string} merge_state_status - CLEAN|BEHIND|BLOCKED|DIRTY|UNKNOWN…
  * @property {string} head_ref - Head branch name.
  * @property {string} head_sha - Head commit sha; every gate verdict binds here.
+ * @property {boolean} [is_draft] - Whether the PR is a draft. `prDetail` always
+ * sets it: a flag it cannot read fails the whole observation.
  * @property {boolean} [is_cross_repository] - Whether the head and base repositories differ.
  * @property {string|null} [merge_sha] - Canonical authoritative merge commit
  * SHA; null while no merge commit exists.
@@ -213,7 +215,7 @@ const PR_JSON_FIELDS = 'number,url,headRefName,headRefOid,baseRefName,state';
  * @type {string}
  */
 const PR_DETAIL_FIELDS =
-  'number,url,state,mergeable,mergeStateStatus,headRefName,headRefOid,baseRefName,mergeCommit';
+  'number,url,state,mergeable,mergeStateStatus,headRefName,headRefOid,baseRefName,mergeCommit,isDraft';
 
 /** The immutable original-PR evidence required before building a revert. */
 const REVERT_SOURCE_FIELDS =
@@ -789,6 +791,7 @@ export function createGh(deps = {}) {
           url.length === 0 ||
           state.length === 0 ||
           head_sha.length === 0 ||
+          typeof rec.isDraft !== 'boolean' ||
           (state === 'MERGED' && merged_sha === null)
         ) {
           return { state: 'error', reason: 'gh_bad_json' };
@@ -809,6 +812,7 @@ export function createGh(deps = {}) {
             base_ref:
               typeof rec.baseRefName === 'string' ? rec.baseRefName : '',
             head_sha,
+            is_draft: rec.isDraft,
             ...(typeof rec.isCrossRepository === 'boolean'
               ? { is_cross_repository: rec.isCrossRepository }
               : {}),

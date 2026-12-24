@@ -12,6 +12,11 @@ import {
 } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createAutoMerge } from './auto-merge.js';
+import {
+  createCompletionActionDriver,
+  createCompletionIntentCoordinator
+} from './completion-intent.js';
+import { evaluateMergeGate } from './merge-gate.js';
 import { createPrPoller } from './pr-poller.js';
 import { createQueueStore } from './queue-store.js';
 import { getWorkerRuntime } from './runtime.js';
@@ -1393,5 +1398,105 @@ describe('worker/auto-merge — 외부 PR 사람 처리 필요 재등록 (UI-gsb
     expect(store.snapshot(WS).completion_intents['UI-1'].phase).toBe(
       'needs_human'
     );
+  });
+});
+
+describe('worker/auto-merge — draft PRs (UI-yvny §1, §2)', () => {
+  const bead_id = 'UI-draft';
+
+  afterEach(() => {
+    getWorkerRuntime().prObservations.clear();
+  });
+
+  /**
+   * An enroller over the real eligibility judgment, for one Worker PR whose
+   * draft flag and mergeability the test sets.
+   */
+  function draftable() {
+    const store = park(createQueueStore(), [bead_id]);
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    const auto = createAutoMerge({
+      workspace: WS,
+      store,
+      lane: () => [{ bead_id, external: false }],
+      verifyState: () => verifyPolicy('absent')
+    });
+    /** @param {Partial<import('./gh.js').PrDetail>} [pr] */
+    const observe = (pr = {}) =>
+      getWorkerRuntime().prObservations.record(WS, bead_id, {
+        pr: {
+          number: 1,
+          url: 'https://github.com/o/r/pull/1',
+          state: 'OPEN',
+          mergeable: 'MERGEABLE',
+          merge_state_status: 'CLEAN',
+          head_ref: bead_id,
+          head_sha: HEAD,
+          base_ref: 'main',
+          is_draft: false,
+          ...pr
+        },
+        review_receipt: { state: 'current', head_sha: HEAD }
+      });
+    return { store, auto, observe };
+  }
+
+  test.each([
+    { mergeable: 'MERGEABLE', merge_state_status: 'CLEAN' },
+    { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' }
+  ])('enrolls no $merge_state_status draft', (mergeability) => {
+    const { auto, observe } = draftable();
+    observe({ ...mergeability, is_draft: true });
+
+    const result = auto.enroll();
+
+    expect(result.queued).toBe(0);
+  });
+
+  test('enrolls the same commit again once a queued PR is no longer a draft', async () => {
+    const { store, auto, observe } = draftable();
+    observe();
+    auto.enroll();
+    const entry = observe({ is_draft: true });
+    const driver = createCompletionActionDriver({
+      workspace: WS,
+      store,
+      prActions: {
+        completionGate: async () => ({
+          ok: true,
+          target_base: 'main',
+          base_sha: 'b'.repeat(40),
+          subject: store.snapshot(WS).completion_intents[bead_id].subject,
+          verdict: evaluateMergeGate(entry, {
+            review_receipt_state: 'current',
+            verify_receipt_state: { declaration_state: 'absent', receipt: null }
+          }),
+          evidence: {}
+        })
+      }
+    });
+    await createCompletionIntentCoordinator({
+      workspace: WS,
+      store,
+      observe: driver.observe,
+      onAction: driver.onAction
+    }).reconcile();
+    const while_draft = [
+      store.snapshot(WS).merge_queue.length,
+      auto.enroll().queued
+    ];
+    observe();
+
+    const back = auto.enroll();
+
+    expect(while_draft).toEqual([0, 0]);
+    expect(back.queued).toBe(1);
+    expect(back.queue.completion_intents[bead_id]).toMatchObject({
+      phase: 'gating',
+      subject: { head_sha: HEAD }
+    });
   });
 });

@@ -87,6 +87,9 @@ import { sessionCompletionSeed } from './merge-candidates.js';
 import {
   createAncestryProbe,
   evaluateMergeGate,
+  isPrHoldReason,
+  prHoldOf,
+  prHoldVerdict,
   reviewReceiptState
 } from './merge-gate.js';
 import { endGithubHold, queuedGithubHold } from './merge-queue.js';
@@ -1618,6 +1621,12 @@ export function createPrActions(deps) {
         target
       };
     }
+    // Ahead of the handoff causes and the target `[verify]`: a held PR starts
+    // neither.
+    const hold = prHoldOf(pr);
+    if (hold) {
+      return { pr, verdict: prHoldVerdict(hold), target };
+    }
     if (!repo_operations) {
       return { error: 'repo_operations_unavailable' };
     }
@@ -1899,6 +1908,17 @@ export function createPrActions(deps) {
       if (pr.state === 'CLOSED') {
         return cancelled('pr_closed_unmerged');
       }
+    }
+    const hold = prHoldOf(pr);
+    if (hold) {
+      return {
+        pr,
+        verdict: prHoldVerdict(hold),
+        // A completion gate pinned its base before this read and still needs it.
+        ...(base_pin?.ok
+          ? { target_base: base_pin.base, base_sha: base_pin.base_oid }
+          : {})
+      };
     }
     if (pr.state === 'OPEN') {
       if (!repo_operations) {
@@ -2317,9 +2337,11 @@ export function createPrActions(deps) {
     if ('error' in gated) {
       return { ok: false, ...gateFailure(gated) };
     }
-    const base_ok = await baseGate(q, bead_id, gated.pr.base_ref, expected);
-    if (!base_ok.ok) {
-      return { ok: false, reason: base_ok.reason };
+    if (!prHoldOf(gated.pr)) {
+      const base_ok = await baseGate(q, bead_id, gated.pr.base_ref, expected);
+      if (!base_ok.ok) {
+        return { ok: false, reason: base_ok.reason };
+      }
     }
     if (!mergedShaObserved(gated.pr)) {
       return { ok: false, reason: 'merge_sha_unobserved' };
@@ -2348,8 +2370,9 @@ export function createPrActions(deps) {
   /**
    * The completion gate's authority for a pinned foreign PR (UI-k467 §3.4):
    * `foreign_base` is the expected base, and its tip is the one fetched from
-   * the bound remote — by the foreign gate for an OPEN PR, by a fresh fetch
-   * otherwise. The number comes from the same `pr_url` parse as the slug.
+   * the bound remote — by the foreign gate for an OPEN PR it judged, by a
+   * fresh fetch otherwise. The number comes from the same `pr_url` parse as
+   * the slug.
    *
    * @param {string} bead_id
    * @param {import('./foreign-target.js').ForeignPrTarget} target
@@ -2373,7 +2396,7 @@ export function createPrActions(deps) {
       gated.pr.state === 'OPEN' && typeof gated.base_sha === 'string'
         ? gated.base_sha
         : null;
-    if (gated.pr.state !== 'OPEN') {
+    if (gated.pr.state !== 'OPEN' || prHoldOf(gated.pr)) {
       const bound = await bindForeignTarget(target, deps.gitRun);
       if (!bound.ok) {
         return { ok: false, reason: bound.reason };
@@ -4869,6 +4892,18 @@ export function createPrActions(deps) {
         external: is_external
       };
     }
+    const hold = prHoldOf(observed.pr);
+    if (hold) {
+      return {
+        ok: false,
+        kind: 'blocked',
+        reason: hold.reason,
+        head_sha: observed.pr.head_sha,
+        base_ref: observed.pr.base_ref || null,
+        head_ref: observed.pr.head_ref || null,
+        external: is_external
+      };
+    }
     // A pinned foreign PR's base was judged against `foreign_base` above
     // (`foreign_pr_base_mismatch`); the workspace declaration never applies.
     const base_ok = target
@@ -5093,6 +5128,10 @@ export function createPrActions(deps) {
     if (pr.state === 'CLOSED') {
       return { error: 'pr_closed_unmerged' };
     }
+    const hold = prHoldOf(pr);
+    if (hold) {
+      return { error: hold.reason };
+    }
     if (pr.state === 'OPEN' && isConflicting(pr)) {
       return { error: 'conflict_resolution_required' };
     }
@@ -5136,6 +5175,17 @@ export function createPrActions(deps) {
    */
   async function mergeDirect(authority, pin) {
     const { bead_id, head_sha, pr_number } = pin;
+    /** @param {string} reason */
+    const refuseDirect = (reason) => {
+      deps.store.recordDirectMerge(
+        workspace,
+        authority,
+        'refused',
+        null,
+        reason
+      );
+      return refuse(reason);
+    };
     const checked = await directTarget(pin);
     if (!checked.pr) {
       if (
@@ -5149,15 +5199,7 @@ export function createPrActions(deps) {
           head_sha
         };
       }
-      const reason = checked.error || 'direct_target_changed';
-      deps.store.recordDirectMerge(
-        workspace,
-        authority,
-        'refused',
-        null,
-        reason
-      );
-      return refuse(reason);
+      return refuseDirect(checked.error || 'direct_target_changed');
     }
     const { pr, target } = checked;
     const q = deps.store.snapshot(workspace);
@@ -5212,6 +5254,9 @@ export function createPrActions(deps) {
             active
           });
           const fresh = await directTarget(pin);
+          if (fresh.error && isPrHoldReason(fresh.error)) {
+            return refuseDirect(fresh.error);
+          }
           if (!fresh.pr || fresh.pr.state !== 'OPEN' || !active()) {
             return refuse('direct_target_changed');
           }
@@ -5368,6 +5413,10 @@ export function createPrActions(deps) {
       }
       if (session_intent && first.pr.url !== session_intent.subject.pr_url) {
         return refuse('completion_pr_changed');
+      }
+      const hold = prHoldOf(first.pr);
+      if (hold) {
+        return { ...refuse(hold.reason), head_sha: first.pr.head_sha };
       }
       // Base comparison BEFORE every branch below (§5) — fail-closed, external
       // PRs included, no auto-retarget. A foreign PR's base was compared with
@@ -5603,6 +5652,10 @@ export function createPrActions(deps) {
             (renewed.target?.path || repo) === input.repo &&
             (renewed.target?.remote || 'origin') === input.origin &&
             active();
+          const renewed_hold = prHoldOf(renewed.pr);
+          if (renewed_hold) {
+            throw new LandingIssue(renewed_hold.reason);
+          }
           if (same_candidate && isConflicting(renewed.pr)) {
             throw new LandingIssue(VERIFY_CANDIDATE_MOVED);
           }
@@ -5682,6 +5735,10 @@ export function createPrActions(deps) {
                 ...gateFailure(first)
               };
             }
+            const turn_hold = prHoldOf(first.pr);
+            if (turn_hold) {
+              return { ...refuse(turn_hold.reason), ...landing_refs };
+            }
             if (!active()) {
               return refuse('landing_authority_changed');
             }
@@ -5752,10 +5809,11 @@ export function createPrActions(deps) {
    *      with its class, pinned to the gate's head (§3.6);
    *   2. a transient failure on either read is the connection wait, whatever
    *      the other read showed — the rejudge runs the gate again anyway;
-   *   3. a PR no longer OPEN, or a head, base tip or PR base branch name that
+   *   3. an open PR that is held now is refused with that hold (UI-yvny §1);
+   *   4. a PR no longer OPEN, or a head, base tip or PR base branch name that
    *      differs from what the gate verified, is `verify_candidate_moved`,
    *      carrying the head this recheck saw (§3.4);
-   *   4. otherwise `null`: the merge command may run.
+   *   5. otherwise `null`: the merge command may run.
    *
    * @param {number} number
    * @param {string} head_sha - The head the gate verified.
@@ -5820,6 +5878,10 @@ export function createPrActions(deps) {
       };
     }
     const pr = fresh_pr.data;
+    const hold = prHoldOf(pr);
+    if (hold) {
+      return { ...refuse(hold.reason), head_sha };
+    }
     if (verification.turn) {
       if (
         pr.url !== verification.pr_url ||
@@ -7549,8 +7611,8 @@ export function createPrActions(deps) {
   }
 
   /**
-   * Whether the PR a person named is still that PR at that commit, before
-   * anything standing in the way of its merge is cleared.
+   * Whether the PR a person named is still that PR at that commit and GitHub
+   * would take its merge, before anything standing in the way is cleared.
    *
    * @param {string} bead_id
    * @param {{ pr_number: number, head_sha: string }} pin
@@ -7561,9 +7623,13 @@ export function createPrActions(deps) {
     if (!read.ok) {
       return read;
     }
-    return matchesPin(read.pr, pin)
-      ? { ok: true, merged: read.pr.state === 'MERGED' }
-      : { ok: false, reason: 'target_changed' };
+    if (!matchesPin(read.pr, pin)) {
+      return { ok: false, reason: 'target_changed' };
+    }
+    const hold = prHoldOf(read.pr);
+    return hold
+      ? { ok: false, reason: hold.reason }
+      : { ok: true, merged: read.pr.state === 'MERGED' };
   }
 
   /**

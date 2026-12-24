@@ -25353,6 +25353,35 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Give up a completion root's place while its PR takes no merge work
+     * (UI-yvny §1). No exclusion, hold or terminal is written, so enrollment
+     * brings the same commit back.
+     *
+     * A red-base return ends with it: its one-time authority leaves with the
+     * row, and a claim left without that authority could only stop the root
+     * for a person. The ordinary gate verifies the moved base on the way back.
+     *
+     * @param {string} workspace
+     * @param {string} root_bead_id
+     * @returns {QueueOpResult}
+     */
+    leaveMergeQueue(workspace, root_bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        if (!next.merge_queue.some((e) => e.bead_id === root_bead_id)) {
+          return false;
+        }
+        next.merge_queue = next.merge_queue.filter(
+          (e) => e.bead_id !== root_bead_id
+        );
+        const intent = next.completion_intents[root_bead_id];
+        if (intent?.followup_wait?.recheck) {
+          delete intent.followup_wait;
+        }
+        return true;
+      });
+    },
+
+    /**
      * Cancel WAITING merge-queue items — one [취소] click, or the lane's
      * [일괄 머지 중단] emptying everything but the item being merged. Both are
      * ONE CAS-guarded write: cancelling item by item would let the active item

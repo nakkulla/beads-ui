@@ -637,7 +637,8 @@ describe('worker/gh — prDetail (worker-phase2 §4)', () => {
     headRefName: 'UI-1',
     headRefOid: 'b'.repeat(40),
     baseRefName: 'main',
-    mergeCommit: null
+    mergeCommit: null,
+    isDraft: false
   };
 
   test('returns ok with the PR detail normalized', async () => {
@@ -656,6 +657,7 @@ describe('worker/gh — prDetail (worker-phase2 §4)', () => {
         head_ref: 'UI-1',
         base_ref: 'main',
         head_sha: DETAIL.headRefOid,
+        is_draft: false,
         merge_sha: null,
         merged_sha: null
       }
@@ -673,13 +675,34 @@ describe('worker/gh — prDetail (worker-phase2 §4)', () => {
         'view',
         '304',
         '--json',
-        'number,url,state,mergeable,mergeStateStatus,headRefName,headRefOid,baseRefName,mergeCommit',
+        'number,url,state,mergeable,mergeStateStatus,headRefName,headRefOid,baseRefName,mergeCommit,isDraft',
         '--repo',
         'o/r'
       ],
       { cwd: '/repo' }
     );
   });
+
+  test('reports a draft PR as a draft', async () => {
+    const run = makeRun({
+      stdout: JSON.stringify({ ...DETAIL, isDraft: true })
+    });
+
+    const r = await makeGh(run).prDetail('/repo', 304);
+
+    expect(r).toMatchObject({ state: 'ok', data: { is_draft: true } });
+  });
+
+  test.each([undefined, null, 'false'])(
+    'returns error when the draft flag reads %s',
+    async (isDraft) => {
+      const run = makeRun({ stdout: JSON.stringify({ ...DETAIL, isDraft }) });
+
+      const r = await makeGh(run).prDetail('/repo', 304);
+
+      expect(r).toEqual({ state: 'error', reason: 'gh_bad_json' });
+    }
+  );
 
   test('passes an UNKNOWN mergeable through verbatim', async () => {
     const run = makeRun({
@@ -1254,7 +1277,7 @@ describe('worker/gh — explicit slug entry (UI-k467)', () => {
         'view',
         '4',
         '--json',
-        'number,url,state,mergeable,mergeStateStatus,headRefName,headRefOid,baseRefName,mergeCommit',
+        'number,url,state,mergeable,mergeStateStatus,headRefName,headRefOid,baseRefName,mergeCommit,isDraft',
         '--repo',
         'acme/research-repo-template'
       ],

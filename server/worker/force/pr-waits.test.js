@@ -215,6 +215,79 @@ describe('forced merge', () => {
     expect(queue().attempts['UI-1-2'].status).toBe('paused');
   });
 
+  test('ends a draft at its first check and leaves every record alone', async () => {
+    const { force, merges, queue } = waitingRow({
+      prs: { 7: { is_draft: true } },
+      queue: {
+        merge_shelved: { 'UI-1': { at: 5 } },
+        attempts: {
+          'UI-1-2': attemptRecord({
+            attempt_id: 'UI-1-2',
+            bead_id: 'UI-1',
+            status: 'paused'
+          })
+        },
+        interactive_sessions: {
+          'UI-1:resolve': conversationRecord({ bead_id: 'UI-1' })
+        },
+        discard_operations: {
+          'discard-1': discardRecord({
+            phase: 'requested',
+            last_error: 'archive_failed'
+          })
+        }
+      }
+    });
+    const records = () => {
+      const {
+        merge_shelved,
+        attempts,
+        interactive_sessions,
+        discard_operations,
+        merge_queue,
+        direct_merges
+      } = queue();
+      return {
+        merge_shelved,
+        attempts,
+        interactive_sessions,
+        discard_operations,
+        merge_queue,
+        direct_merges
+      };
+    };
+    const before = records();
+
+    const answer = await force(ROW, 'merge', { pin: PIN });
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { step: 'check:pr', reason: 'pr_draft' }
+    });
+    expect(merges).toEqual([]);
+    expect(records()).toEqual(before);
+  });
+
+  test('sends nothing and excludes nothing when the PR turned draft after it was queued', async () => {
+    const made = waitingRow();
+    vi.spyOn(made.store, 'forceDirectMerge').mockImplementationOnce(
+      (workspace, input) => {
+        made.prs[7].is_draft = true;
+        vi.mocked(made.store.forceDirectMerge).mockRestore();
+        return made.store.forceDirectMerge(workspace, input);
+      }
+    );
+
+    const answer = await made.force(ROW, 'merge', { pin: PIN });
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { step: 'merge:pr', reason: 'pr_draft' }
+    });
+    expect(made.merges).toEqual([]);
+    expect(made.queue().auto_merge_skips).toEqual({});
+  });
+
   test('does not merge a commit pushed after the request was queued', async () => {
     const made = waitingRow();
     vi.spyOn(made.store, 'forceDirectMerge').mockImplementationOnce(
