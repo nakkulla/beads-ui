@@ -738,4 +738,210 @@ describe('[배포 없이 정리]와 [배포 재시도]', () => {
       again: expect.any(String)
     });
   });
+
+  /** A failed deployment and the retry of it that failed too. */
+  const retried = {
+    ...stopped,
+    repo_operations: {
+      dep: failedDeploy(),
+      'dep-2': failedDeploy({ retry_of: 'dep', requested_at: 300 })
+    }
+  };
+  /** @param {string} operation_id */
+  const deployRetry = (operation_id) => ({
+    step: 'repo_operations',
+    operation_id,
+    target_base: 'main',
+    target_sha: MERGED,
+    merge_sha: MERGED
+  });
+
+  test('takes the retry the card follows although the stop names the first run', async () => {
+    const made = parts();
+    const store = workspace(retried, made);
+
+    const reply = await press(
+      'worker-cleanup-retry',
+      handlers.handleWorkerCleanupRetry,
+      {
+        bead_id: 'UI-1',
+        deploy_retry: deployRetry('dep-2'),
+        expected_revision: store.snapshot(WS).revision
+      }
+    );
+
+    expect(reply).toMatchObject({ retried: true, conflict: false });
+    expect(made.prActions.forceCleanup).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ['was retried since', retried],
+    [
+      'was cancelled',
+      {
+        ...stopped,
+        repo_operations: {
+          dep: failedDeploy({
+            state: 'cancelled',
+            cancellation_reason: 'user_request',
+            failure: null
+          })
+        }
+      }
+    ]
+  ])(
+    'asks for a new choice when the deployment the retry names %s',
+    async (_name, queue) => {
+      const made = parts();
+      const store = workspace(queue, made);
+
+      const reply = await press(
+        'worker-cleanup-retry',
+        handlers.handleWorkerCleanupRetry,
+        {
+          bead_id: 'UI-1',
+          deploy_retry: deployRetry('dep'),
+          expected_revision: store.snapshot(WS).revision
+        }
+      );
+
+      expect(reply).toMatchObject({
+        conflict: true,
+        reason: 'selection_changed'
+      });
+      expect(made.prActions.forceCleanup).not.toHaveBeenCalled();
+    }
+  );
+});
+
+describe('배포를 지목하지 않은 [정리 재시도]', () => {
+  /**
+   * Press [정리 재시도] on a cleanup that stopped at `repo_operations`, as a
+   * card with no deployment to name sends it.
+   *
+   * @param {{ stop?: Record<string, unknown>, deploy?: Record<string, unknown>, evidence?: (store: ReturnType<typeof workspace>) => any }} input -
+   * `evidence` is what the coordinator says of the stopped deployment.
+   */
+  async function pressUnnamed({ stop, deploy, evidence }) {
+    const forceCleanup = vi.fn(async () => ({
+      ok: true,
+      step: null,
+      reason: null
+    }));
+    const deploymentEvidence = vi.fn(async () => evidence?.(store));
+    const store = workspace(
+      {
+        pr_wait: [ROW],
+        cleanup_failed: {
+          'UI-1': {
+            step: 'repo_operations',
+            reason: 'script_failed',
+            at: 10,
+            deploy_operation_id: 'dep',
+            ...stop
+          }
+        },
+        repo_operations: { dep: failedDeploy(deploy) }
+      },
+      {
+        prActions: {
+          confirmLanding: async () => ({ ok: true, merge_sha: MERGED }),
+          forceCleanup
+        },
+        repoOperationCoordinator: {
+          deploymentEvidence,
+          executionLive: () => false,
+          forcedRun: () => null,
+          deployCards: () => ({}),
+          operationWaits: () => new Map()
+        }
+      }
+    );
+    const reply = await press(
+      'worker-cleanup-retry',
+      handlers.handleWorkerCleanupRetry,
+      { bead_id: 'UI-1', expected_revision: store.snapshot(WS).revision }
+    );
+    return { reply, forceCleanup, deploymentEvidence };
+  }
+
+  test('goes on with the cleanup once the stopped deployment has succeeded', async () => {
+    const { reply, forceCleanup, deploymentEvidence } = await pressUnnamed({
+      evidence: () => ({ state: 'succeeded', operation_id: 'dep-2' })
+    });
+
+    expect(reply).toMatchObject({ retried: true, conflict: false });
+    expect(forceCleanup).toHaveBeenCalledTimes(1);
+    expect(deploymentEvidence).toHaveBeenCalledWith('dep', {
+      bead_id: 'UI-1',
+      target_base: 'main',
+      merged_sha: MERGED
+    });
+  });
+
+  test.each([
+    ['still failed', () => ({ state: 'failed', operation_id: 'dep' })],
+    ['is running again', () => ({ state: 'running', operation_id: 'dep-2' })],
+    ['has no confirmed end', () => ({ state: 'unknown', operation_id: 'dep' })],
+    [
+      'cannot be judged',
+      () => {
+        throw new Error('repo_operation_ancestry_unobservable');
+      }
+    ],
+    [
+      'succeeded while the queue moved on',
+      (/** @type {ReturnType<typeof workspace>} */ store) => {
+        store.setAutoAdvance(WS, true);
+        return { state: 'succeeded', operation_id: 'dep' };
+      }
+    ]
+  ])(
+    'asks for a new choice when the stopped deployment %s',
+    async (_name, evidence) => {
+      const { reply, forceCleanup } = await pressUnnamed({ evidence });
+
+      expect(reply).toMatchObject({
+        retried: false,
+        conflict: true,
+        reason: 'selection_changed'
+      });
+      expect(forceCleanup).not.toHaveBeenCalled();
+    }
+  );
+
+  test('asks for a new choice on a condition wait that names no deployment', async () => {
+    const { reply, forceCleanup } = await pressUnnamed({
+      stop: { reason: 'condition_wait', deploy_operation_id: undefined }
+    });
+
+    expect(reply).toMatchObject({
+      conflict: true,
+      reason: 'selection_changed'
+    });
+    expect(forceCleanup).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['a verification', { stop: { deploy_operation_id: undefined } }],
+    [
+      'a deployment a person cancelled',
+      {
+        stop: { reason: 'repo_operation_cancelled' },
+        deploy: {
+          state: 'cancelled',
+          cancellation_reason: 'user_request',
+          failure: null
+        }
+      }
+    ],
+    ['a later step', { stop: { step: 'branch_cleanup' } }]
+  ])('runs the cleanup that stopped at %s again', async (_name, input) => {
+    const { reply, forceCleanup, deploymentEvidence } =
+      await pressUnnamed(input);
+
+    expect(reply).toMatchObject({ retried: true, conflict: false });
+    expect(forceCleanup).toHaveBeenCalledTimes(1);
+    expect(deploymentEvidence).not.toHaveBeenCalled();
+  });
 });

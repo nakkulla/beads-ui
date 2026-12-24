@@ -573,6 +573,30 @@ describe('forced run', () => {
     expect(runs).toHaveLength(2);
   });
 
+  test('starts nothing for a cleanup whose stopped deployment succeeded since', async () => {
+    const { force, queue, runs, exit, att } = mergedRows();
+    await force(onCleanup('UI-1'), 'run');
+    await exit(1);
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    await exit(1);
+    await vi.waitFor(() =>
+      expect(queue().cleanup_failed['UI-1']).toBeDefined()
+    );
+    await att.repoOperationCoordinator.ensureDeploy({
+      target_base: 'main',
+      target_sha: MERGE_SHA,
+      subjects: [{ bead_id: 'UI-1', merged_sha: MERGE_SHA }],
+      retry_authorized: true
+    });
+    await exit(0);
+
+    const answer = await force(onCleanup('UI-1'), 'run');
+
+    expect(answer.outcome).toBe('applied');
+    expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
+    expect(runs).toHaveLength(3);
+  });
+
   test('runs a job whose outcome is unknown and finishes the row', async () => {
     const { force, queue, runs, exit } = mergedRows({
       cursor: 'post_merge_jobs',

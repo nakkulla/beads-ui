@@ -235,7 +235,8 @@ import {
 import { summarizeReceiptCheck } from '../worker/receipt-check.js';
 import {
   operationImpact,
-  quickfixDeployDisplay
+  quickfixDeployDisplay,
+  retryTipOf
 } from '../worker/repo-operation-coordinator.js';
 import { stripBoundaryLines } from '../worker/repo-operation-log.js';
 import {
@@ -11551,8 +11552,11 @@ export async function handleWorkerCleanupRetry(ws, req) {
   if (key === null) {
     return;
   }
+  const seen = queueStore().snapshot(key);
+  const shown =
+    revisionOf(p) === seen.revision && (await showsStop(seen, key, p));
   const current = queueStore().snapshot(key);
-  if (revisionOf(p) !== current.revision || !showsStop(current, key, p)) {
+  if (!shown || current.revision !== seen.revision) {
     ws.send(
       JSON.stringify(
         makeOk(req, {
@@ -11596,14 +11600,20 @@ export async function handleWorkerCleanupRetry(ws, req) {
 }
 
 /**
- * Whether the stopped operation a cleanup click names is still the one this
- * row stands on. A click that names none is bound by the revision alone.
+ * Whether the stop a cleanup click was made on is still what it showed.
+ *
+ * [배포 재시도] names the failed deployment, by the end of its retry chain: the
+ * card follows retries that the stop recorded before them does not. A click
+ * that names none may not start a deployment, so on a stopped deployment it
+ * holds only once that one has succeeded and the rest of the cleanup is what is
+ * left (UI-8cmu). Every other stop is bound by the revision alone.
  *
  * @param {Queue} queue
  * @param {string} key
  * @param {any} payload
+ * @returns {Promise<boolean>}
  */
-function showsStop(queue, key, payload) {
+async function showsStop(queue, key, payload) {
   const { bead_id, skip_failure, deploy_retry } = payload;
   if (skip_failure !== undefined) {
     return (
@@ -11615,22 +11625,62 @@ function showsStop(queue, key, payload) {
       )
     );
   }
+  const stop = queue.cleanup_failed[bead_id];
+  const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
+  const stopped_id = stop?.deploy_operation_id ?? '';
   if (deploy_retry === undefined) {
-    return true;
+    return (
+      stop?.step !== 'repo_operations' ||
+      (stop.reason !== 'condition_wait' &&
+        (!stopped_id ||
+          queue.repo_operations[stopped_id]?.state === 'cancelled')) ||
+      (await deployedSince(queue, key, stopped_id, row))
+    );
   }
   const { operation_id, step, target_base, target_sha, merge_sha } =
     deploy_retry ?? {};
-  const stop = queue.cleanup_failed[bead_id];
   const operation = queue.repo_operations[operation_id];
   return (
     stop?.step === step &&
-    stop.deploy_operation_id === operation_id &&
-    operation?.target_base === target_base &&
+    retryTipOf(queue.repo_operations, stopped_id) === operation_id &&
+    operation?.state === 'failed' &&
+    operation.target_base === target_base &&
     operation.target_sha === target_sha &&
-    queue.pr_wait.some(
-      (row) => row.bead_id === bead_id && row.merge_sha === merge_sha
-    )
+    row?.merge_sha === merge_sha
   );
+}
+
+/**
+ * Whether the deployment a row's cleanup stopped at has succeeded since, by the
+ * coordinator's own evidence. One that cannot be judged has not. With no Worker
+ * attached there is nobody to ask, and the click fails on that instead.
+ *
+ * @param {Queue} queue
+ * @param {string} key
+ * @param {string} operation_id
+ * @param {Queue['pr_wait'][number]|undefined} row
+ * @returns {Promise<boolean>}
+ */
+async function deployedSince(queue, key, operation_id, row) {
+  const coordinator = workerRepoOperationCoordinator(key);
+  if (!coordinator) {
+    return true;
+  }
+  const operation = queue.repo_operations[operation_id];
+  if (!operation || !row?.merge_sha) {
+    return false;
+  }
+  try {
+    const evidence = await coordinator.deploymentEvidence(operation_id, {
+      bead_id: row.bead_id,
+      target_base: operation.target_base,
+      merged_sha: row.merge_sha
+    });
+    return evidence.state === 'succeeded';
+  } catch (err) {
+    log('deployment evidence unreadable for %s/%s: %o', key, operation_id, err);
+    return false;
+  }
 }
 
 /**
