@@ -212,6 +212,16 @@ const SUCCEEDED = {
   exit_code: 0
 };
 
+/** A verification of UI-1's head before its PR was merged. */
+const BEFORE_MERGE = {
+  ...FAILED,
+  subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }],
+  target_sha: HEAD_SHA,
+  verify_head_sha: HEAD_SHA,
+  verify_head_shas: [HEAD_SHA],
+  verify_stage: 'pre_merge'
+};
+
 /** What a script that outlived its time limit leaves behind (UI-6kvo). */
 const TIMED_OUT = {
   state: 'running',
@@ -227,6 +237,9 @@ const runningAs = (pid) => ({
   started_at: 100,
   process_identity: { pid, pgid: pid, started_at: 100 }
 });
+
+/** Long enough for a cleanup to start what it would start. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -588,6 +601,52 @@ describe('forced skip', () => {
     expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
     expect(queue().repo_operations.dep.state).toBe('failed');
     expect(runs).toEqual([]);
+  });
+});
+
+describe('a pass of the verification before the merge', () => {
+  test('leaves the merged row its own verification', async () => {
+    const { force, queue, runs } = mergedRows({
+      declares: ['verify', 'deploy'],
+      operations: (repo_id) => ({ pre: verification(repo_id, BEFORE_MERGE) })
+    });
+
+    await force({ kind: 'bead', bead_id: 'UI-1', operation_id: 'pre' }, 'pass');
+
+    expect(runs.map((run) => run.kind)).toEqual(['verify']);
+    expect(queue().repo_operations.pre.forced_subjects?.['UI-1']).toMatchObject(
+      { action: 'pass' }
+    );
+    expect(
+      queue().repo_operations.pre.forced_subjects?.['UI-1'].merged_sha
+    ).toBeUndefined();
+  });
+
+  test('answers no merged row, whatever commit its mark names', async () => {
+    const { att, runs } = mergedRows({
+      declares: ['verify', 'deploy'],
+      operations: (repo_id) => ({
+        pre: verification(repo_id, {
+          ...BEFORE_MERGE,
+          forced_subjects: {
+            'UI-1': {
+              request_id: 'forced-before-the-merge',
+              action: 'pass',
+              actor: SESSION,
+              reason: '시험',
+              skipped_checks: [],
+              at: 300,
+              merged_sha: MERGE_SHA
+            }
+          }
+        })
+      })
+    });
+
+    void att.prActions.resumeRepoOperations();
+    await settle();
+
+    expect(runs.map((run) => run.kind)).toEqual(['verify']);
   });
 });
 
@@ -2152,9 +2211,6 @@ async function failedDeployment(made, target_sha) {
   return operation_id;
 }
 
-/** Long enough for a cleanup to start what it would start. */
-const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
-
 describe('a result forced for a row that recorded another merge commit', () => {
   test.each(
     /** @type {const} */ (['pass', 'skip']).flatMap((action) => [
@@ -2224,6 +2280,65 @@ describe('a result forced for a row that recorded another merge commit', () => {
       expect(answer.outcome).toBe('started');
     }
   );
+
+  test.each(['pass', 'skip'])(
+    'closes on the real success of a deployment that holds the merge after a %s, although the base moved on',
+    async (action) => {
+      const made = mergedRows({ queue: () => RECORDED_WRONG });
+      const { operation_id } =
+        await made.att.repoOperationCoordinator.ensureDeploy({
+          target_base: 'main',
+          target_sha: MERGE_SHA,
+          subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }]
+        });
+      await made.exit(0);
+      made.repo.tip = LATER_SHA;
+
+      const answer = await made.force(onOperation(operation_id), action);
+
+      expect(made.runs).toHaveLength(1);
+      expect(answer.outcome).toBe('applied');
+      expect(made.beads['UI-1'].status).toBe('closed');
+      // A real success needs no mark, which would keep a shared acceptance open.
+      expect(
+        made.queue().repo_operations[operation_id].forced_subjects
+      ).toBeUndefined();
+    }
+  );
+
+  test('goes on with the cleanup when nobody can say that the deployment holds the merge', async () => {
+    const made = mergedRows({
+      queue: (repo_id) => ({
+        ...RECORDED_WRONG,
+        repo_operations: {
+          dep: deployment(repo_id, {
+            ...SUCCEEDED,
+            subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }]
+          })
+        }
+      }),
+      prs: {
+        7: {
+          state: 'MERGED',
+          merge_sha: HEAD_SHA,
+          merged_sha: HEAD_SHA,
+          head_ref: 'UI-1'
+        }
+      },
+      git: (args) =>
+        args[0] === 'merge-base' &&
+        args.at(-2) === HEAD_SHA &&
+        args.at(-1) === MERGE_SHA
+          ? { code: 128, stdout: '', stderr: 'bad object' }
+          : null
+    });
+    made.repo.tip = LATER_SHA;
+
+    const answer = await made.force(onOperation('dep'), 'pass');
+
+    expect(answer.outcome).toBe('started');
+    expect(made.runs.map((run) => run.target_sha)).toEqual([LATER_SHA]);
+  });
 
   test('records no other deployment when it is cut off before the result is written', async () => {
     const made = mergedRows({
@@ -2338,6 +2453,39 @@ describe('a result forced for an earlier PR of the Bead', () => {
     }
   };
 
+  /**
+   * The Bead is taken up again and delivers PR #8, merged as `merge_sha`, whose
+   * cleanup stands at `cursor` when the server starts again.
+   *
+   * @param {ReturnType<typeof mergedRows>} made
+   * @param {{ merge_sha: string, cursor?: string }} next
+   */
+  function deliverAgain(made, { merge_sha, cursor = 'repo_operations' }) {
+    const pr_url = 'https://github.com/example/repo/pull/8';
+    Object.assign(made.beads['UI-1'], {
+      status: 'resolved',
+      metadata: { pr_url }
+    });
+    const file = queueFilePath(made.workspace);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        ...saved,
+        done: [],
+        pr_wait: [
+          {
+            ...RECORDED_WRONG.pr_wait[0],
+            pr_url,
+            merge_sha,
+            cleanup_cursor: cursor
+          }
+        ]
+      })
+    );
+    return made.restart();
+  }
+
   test('does not let the next PR pass on the deployment both use', async () => {
     const made = mergedRows({
       queue: () => RECORDED_WRONG,
@@ -2354,31 +2502,9 @@ describe('a result forced for an earlier PR of the Bead', () => {
     const operation_id = await failedDeployment(made, MERGE_SHA);
     await made.force(onOperation(operation_id), 'pass');
     const first = made.beads['UI-1'].status;
-    // The Bead is taken up again and delivers a second PR.
-    const second = 'https://github.com/example/repo/pull/8';
-    Object.assign(made.beads['UI-1'], {
-      status: 'resolved',
-      metadata: { pr_url: second }
-    });
-    const file = queueFilePath(made.workspace);
-    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        ...saved,
-        done: [],
-        pr_wait: [
-          {
-            ...RECORDED_WRONG.pr_wait[0],
-            pr_url: second,
-            merge_sha: MERGE_SHA
-          }
-        ]
-      })
-    );
     const before = made.runs.length;
 
-    const after = made.restart();
+    const after = deliverAgain(made, { merge_sha: MERGE_SHA });
     await after.att.prActions.resumeRepoOperations();
     const stopped = after.queue().cleanup_failed['UI-1'];
     const status = made.beads['UI-1'].status;
@@ -2455,6 +2581,157 @@ describe('a result forced for an earlier PR of the Bead', () => {
     expect(made.queue().cleanup_failed['UI-1'].reason).toBe(
       `post_merge_job_outcome_unknown:${JOB_KEY}`
     );
+  });
+
+  describe('on a job whose ledger that result closed', () => {
+    const NEXT = { merge_sha: LATER_SHA, cursor: 'post_merge_jobs' };
+
+    /**
+     * A failed job a person let the first PR pass, by a real request, and the
+     * next PR of the Bead whose tree carries the same file.
+     *
+     * @param {Record<string, unknown>} [job]
+     */
+    async function passedBefore(job = FAILED) {
+      const made = mergedRows({
+        cursor: 'post_merge_jobs',
+        jobs: ['move-data.sh'],
+        failed: { reason: `post_merge_job_outcome_unknown:${JOB_KEY}` },
+        prs: {
+          7: { ...MERGED_PR, head_ref: 'UI-1' },
+          8: {
+            state: 'MERGED',
+            merge_sha: LATER_SHA,
+            merged_sha: LATER_SHA,
+            head_ref: 'UI-1'
+          }
+        },
+        queue: jobQueue(job)
+      });
+      await made.force(onOperation('job'), 'pass');
+      const passed = {
+        status: made.beads['UI-1'].status,
+        ledger: made.queue().post_merge_jobs[JOB_KEY]
+      };
+      made.repo.tip = LATER_SHA;
+      return { made, passed, after: deliverAgain(made, NEXT) };
+    }
+
+    test('stops the next PR on what the job really did', async () => {
+      const { made, passed, after } = await passedBefore();
+
+      await after.att.prActions.resumeRepoOperations();
+
+      expect(passed).toMatchObject({
+        status: 'closed',
+        ledger: { state: 'applied', forced: 'pass' }
+      });
+      expect(made.beads['UI-1'].status).toBe('resolved');
+      expect(after.queue().cleanup_failed['UI-1']).toMatchObject({
+        step: 'post_merge_jobs',
+        reason: `post_merge_job_outcome_unknown:${JOB_KEY}`
+      });
+      expect(made.runs).toEqual([]);
+    });
+
+    test.each(['pass', 'skip'])(
+      'lets the next PR go on with a %s of its own',
+      async (action) => {
+        const { made, after } = await passedBefore();
+        await after.att.prActions.resumeRepoOperations();
+
+        const answer = await after.force(onOperation('job'), action);
+
+        expect(answer.outcome).toBe('applied');
+        expect(made.beads['UI-1'].status).toBe('closed');
+        expect(made.runs).toEqual([]);
+      }
+    );
+
+    test.each([
+      { what: 'the job', target: onOperation('job') },
+      { what: 'the cleanup', target: onCleanup('UI-1') }
+    ])(
+      'runs the job for the next PR when $what is asked to run again',
+      async ({ target }) => {
+        const { made, after } = await passedBefore();
+        await after.att.prActions.resumeRepoOperations();
+
+        const answer = await after.force(target, 'run');
+        made.leaveExit(0);
+
+        expect(answer.outcome).toBe('started');
+        expect(made.runs.map((run) => run.kind)).toEqual(['job']);
+        await vi.waitFor(() =>
+          expect(made.beads['UI-1'].status).toBe('closed')
+        );
+        const ledger = after.queue().post_merge_jobs[JOB_KEY];
+        expect(ledger).toMatchObject({
+          state: 'applied',
+          operation_id: made.runs[0].operation_id
+        });
+        expect(ledger.forced).toBeUndefined();
+      }
+    );
+
+    test('runs a job for the next PR that never ran', async () => {
+      const { made, after } = await passedBefore({
+        ...FAILED,
+        started_at: null
+      });
+
+      void after.att.prActions.resumeRepoOperations();
+
+      await vi.waitFor(() =>
+        expect(made.runs.map((run) => run.kind)).toEqual(['job'])
+      );
+    });
+
+    test.each([
+      {
+        what: 'a job that really succeeded',
+        bead_id: 'UI-1',
+        job: SUCCEEDED,
+        ledger: {}
+      },
+      {
+        what: 'a result that names no merge',
+        bead_id: 'UI-1',
+        job: {
+          ...FAILED,
+          forced_subjects: {
+            'UI-1': { ...FORCED_BEFORE['UI-1'], merged_sha: undefined }
+          }
+        },
+        ledger: { forced: 'pass' }
+      },
+      {
+        what: 'a result forced for another Bead',
+        bead_id: 'UI-2',
+        job: { ...FAILED, forced_subjects: FORCED_BEFORE },
+        ledger: { forced: 'pass' }
+      }
+    ])('stays applied after $what', async ({ bead_id, job, ledger }) => {
+      const made = mergedRows({
+        rows: [bead_id],
+        cursor: 'post_merge_jobs',
+        jobs: ['move-data.sh'],
+        queue: (repo_id) => {
+          const seeded = jobQueue(job, 'applied')(repo_id);
+          return {
+            ...seeded,
+            post_merge_jobs: {
+              [JOB_KEY]: { ...seeded.post_merge_jobs[JOB_KEY], ...ledger }
+            }
+          };
+        }
+      });
+
+      await made.att.prActions.resumeRepoOperations();
+
+      expect(made.beads[bead_id].status).toBe('closed');
+      expect(made.runs).toEqual([]);
+    });
   });
 
   test('closes the next PR on no shared acceptance left open', async () => {

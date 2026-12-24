@@ -12,7 +12,12 @@
  * @import { ForceRun } from './run.js'
  */
 import { endStandingAttempts } from './attempts.js';
-import { clearDiscard, clearTheWay } from './beads.js';
+import {
+  LINK_KEPT,
+  clearDiscard,
+  clearTheWay,
+  openOperations
+} from './beads.js';
 import { clearConversations } from './conversations.js';
 import { waitForTurn } from './executions.js';
 import {
@@ -266,6 +271,13 @@ async function finishRow(ctx, run, bead_id, merge_sha) {
   }
   try {
     await clearTheWay(ctx, run, bead_id);
+    if (openOperations(ctx, bead_id).length > 0) {
+      // Linked while the last ones were taken off. It would deploy or verify
+      // once more for a finished row. One that runs is stood behind.
+      await waitForTurn(ctx, run);
+      throw new ForceFailure(LINK_KEPT);
+    }
+    // Nothing is awaited between that look and the write.
     const landed = actions.settleLanded(bead_id, merge_sha);
     if (!landed.ok) {
       throw new ForceFailure(landed.reason);

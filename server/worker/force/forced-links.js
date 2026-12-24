@@ -94,10 +94,26 @@ export function forcedPast(operation, bead_id, merged_sha) {
 }
 
 /**
+ * Whether what a person forced on `bead_id` here was for another merge of the
+ * Bead than `merged_sha`. A mark that names no merge was for none in particular.
+ *
+ * @param {RepoOperation|null|undefined} operation
+ * @param {string} bead_id
+ * @param {string|null|undefined} merged_sha
+ */
+export function forcedForAnotherMerge(operation, bead_id, merged_sha) {
+  return (
+    !!operation?.forced_subjects?.[bead_id]?.merged_sha &&
+    forcedLink(operation, bead_id, merged_sha) === null
+  );
+}
+
+/**
  * Whether a person let the row of `bead_id` go on past its verification or
  * deployment for this very merge. Then the step is over whatever commit that
  * operation ran on and wherever the base stands now: the person decided about
- * the Bead's step, not about one run.
+ * the Bead's step, not about one run. A verification before the merge is
+ * another step.
  *
  * @param {Record<string, RepoOperation>} operations
  * @param {'verify'|'deploy'} kind
@@ -108,6 +124,7 @@ export function forcedPastStep(operations, kind, bead_id, merged_sha) {
   return Object.values(operations).some(
     (operation) =>
       operation.kind === kind &&
+      operation.verify_stage !== 'pre_merge' &&
       forcedPast(operation, bead_id, merged_sha) &&
       !!operation.forced_subjects?.[bead_id].merged_sha
   );

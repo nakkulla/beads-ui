@@ -1743,7 +1743,7 @@ import {
   failedEventWords,
   failedFiles
 } from './failure-class.js';
-import { provenSuccess } from './force/forced-links.js';
+import { forcedForAnotherMerge, provenSuccess } from './force/forced-links.js';
 import { applyForcePatch } from './force/patch.js';
 import {
   droppedPrMatches,
@@ -16410,7 +16410,9 @@ export function createQueueStore(options = {}) {
      *   keeps the entry an intent, so no window exists in which the ledger
      *   names an operation nobody is running.
      *
-     * An `applied` key is never reopened by either shape.
+     * An `applied` key is never reopened by either shape. One a forced result
+     * closed was not applied by any run: `reopen_for` opens it again for a merge
+     * of the Bead that result was not for (worker-force-api §3).
      *
      * `supersede_operation_id` folds §3 branch ③'s audit lineage into this one
      * mutation: the superseded operation and the pointer that replaced it are
@@ -16418,7 +16420,7 @@ export function createQueueStore(options = {}) {
      * naming an operation the ledger never adopted.
      *
      * @param {string} workspace
-     * @param {{ key: string, operation_id: string, repo_id: string, expect_operation_id?: string, supersede_operation_id?: string, replaces?: { key: string, operation_id: string } }} input
+     * @param {{ key: string, operation_id: string, repo_id: string, expect_operation_id?: string, supersede_operation_id?: string, replaces?: { key: string, operation_id: string }, reopen_for?: { bead_id: string, merged_sha: string } }} input
      * @returns {QueueOpResult}
      */
     recordPostMergeJobIntent(workspace, input) {
@@ -16434,7 +16436,18 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const existing = next.post_merge_jobs[input.key];
-        if (existing && existing.state === 'applied') {
+        if (
+          existing?.state === 'applied' &&
+          !(
+            existing.forced &&
+            input.reopen_for &&
+            forcedForAnotherMerge(
+              next.repo_operations[existing.operation_id],
+              input.reopen_for.bead_id,
+              input.reopen_for.merged_sha
+            )
+          )
+        ) {
           return false;
         }
         if (input.expect_operation_id === undefined) {
@@ -19903,7 +19916,8 @@ export function createQueueStore(options = {}) {
      * no other Bead can read a success here. Without `bead_ids` the whole
      * operation is settled too, and nothing starts it again by itself. A Bead
      * in `except_bead_ids` gets no mark: it stays on what the script did. The
-     * mark of a Bead in `merged_shas` is good for that merge alone.
+     * mark of a Bead in `merged_shas` is good for that merge alone; one on a
+     * verification before the merge names none.
      *
      * @param {string} workspace
      * @param {{ operation_id: string, forced: Omit<import('./force/records.js').ForcedResult, 'at'|'replaced'|'merged_sha'>, bead_ids?: string[], except_bead_ids?: string[], merged_shas?: Record<string, string> }} input
@@ -19918,7 +19932,12 @@ export function createQueueStore(options = {}) {
         }
         const at = now();
         const { action, request_id } = input.forced;
-        const { except_bead_ids = [], merged_shas = {} } = input;
+        const { except_bead_ids = [] } = input;
+        // What ran before the merge was forced for no merge.
+        const merged_shas =
+          operation.verify_stage === 'pre_merge'
+            ? {}
+            : (input.merged_shas ?? {});
         /** @type {import('./force/records.js').ForcedResult} */
         const forced = {
           ...input.forced,

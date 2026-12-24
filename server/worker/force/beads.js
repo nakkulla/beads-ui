@@ -41,7 +41,7 @@ export async function clearDiscard(ctx, run, bead_id) {
  * @param {ForceContext} ctx
  * @param {string} bead_id
  */
-function openOperations(ctx, bead_id) {
+export function openOperations(ctx, bead_id) {
   return Object.entries(
     ctx.store.snapshot(ctx.workspace).repo_operations
   ).filter(
@@ -52,7 +52,7 @@ function openOperations(ctx, bead_id) {
 }
 
 /** Why a step that takes the Bead off an operation fails when it is still on. */
-const LINK_KEPT = 'repo_operation_link_kept';
+export const LINK_KEPT = 'repo_operation_link_kept';
 
 /**
  * Take the Bead off every repository operation nothing runs for it any more:

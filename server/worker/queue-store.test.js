@@ -17811,6 +17811,97 @@ describe('worker/queue-store — post-merge job ledger (UI-i60a §3)', () => {
     });
   });
 
+  describe('on a key a forced result applied', () => {
+    const PASSED = 'a'.repeat(40);
+    const OTHER = 'b'.repeat(40);
+
+    /**
+     * Ask for a new run of the key after `job-1`, for the merge `reopen_for`
+     * names.
+     *
+     * @param {{ bead_id: string, merged_sha: string }} [reopen_for]
+     * @param {{ exit_code?: number }} [first] - How `job-1` really ended.
+     */
+    function askAgain(reopen_for, { exit_code = 1 } = {}) {
+      const store = createQueueStore();
+      prerecordJob(store, 'job-1');
+      store.recordPostMergeJobIntent(WS, {
+        key: JOB_KEY,
+        operation_id: 'job-1',
+        repo_id: WS
+      });
+      store.settleRepoOperation(WS, {
+        operation_id: 'job-1',
+        attempt_id: store.snapshot(WS).repo_operations['job-1'].attempt_id,
+        exit_code,
+        signal: null
+      });
+      if (exit_code === 0) {
+        store.applyPostMergeJob(WS, { key: JOB_KEY, operation_id: 'job-1' });
+      }
+      store.forceRepoOperationResult(WS, {
+        operation_id: 'job-1',
+        forced: {
+          request_id: 'pass-the-job',
+          action: 'pass',
+          actor: { kind: 'click' },
+          reason: null,
+          skipped_checks: []
+        },
+        merged_shas: { 'UI-1': PASSED }
+      });
+      const applied = store.snapshot(WS).post_merge_jobs[JOB_KEY].state;
+      prerecordJob(store, 'job-2');
+      const { ok } = store.recordPostMergeJobIntent(WS, {
+        key: JOB_KEY,
+        operation_id: 'job-2',
+        repo_id: WS,
+        expect_operation_id: 'job-1',
+        supersede_operation_id: 'job-1',
+        ...(reopen_for ? { reopen_for } : {})
+      });
+      return {
+        applied,
+        ok,
+        ledger: createQueueStore().load(WS).post_merge_jobs[JOB_KEY]
+      };
+    }
+
+    test('records a new intent for another merge of the Bead', () => {
+      const { applied, ok, ledger } = askAgain({
+        bead_id: 'UI-1',
+        merged_sha: OTHER
+      });
+
+      expect(applied).toBe('applied');
+      expect(ok).toBe(true);
+      expect(ledger).toMatchObject({ state: 'intent', operation_id: 'job-2' });
+      expect(ledger.forced).toBeUndefined();
+    });
+
+    test.each([
+      { what: 'nobody named a merge', reopen_for: undefined },
+      {
+        what: 'the merge is the one that passed',
+        reopen_for: { bead_id: 'UI-1', merged_sha: PASSED }
+      },
+      {
+        what: 'another Bead asks',
+        reopen_for: { bead_id: 'UI-2', merged_sha: OTHER }
+      },
+      {
+        what: 'the job really succeeded',
+        reopen_for: { bead_id: 'UI-1', merged_sha: OTHER },
+        first: { exit_code: 0 }
+      }
+    ])('stays applied when $what', ({ reopen_for, first }) => {
+      const { ok, ledger } = askAgain(reopen_for, first);
+
+      expect(ok).toBe(false);
+      expect(ledger).toMatchObject({ state: 'applied', operation_id: 'job-1' });
+    });
+  });
+
   test('settles an intent as applied for the operation it names', () => {
     const store = createQueueStore();
     store.recordPostMergeJobIntent(WS, {

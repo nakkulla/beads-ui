@@ -7660,6 +7660,47 @@ export function createPrActions(deps) {
   }
 
   /**
+   * Whether a deployment linked to this very merge of the Bead really delivered
+   * it. Where nobody can say so the answer is no, and the cleanup goes on.
+   *
+   * @param {Queue} queue
+   * @param {string} bead_id
+   * @param {string} merge_sha
+   * @returns {Promise<boolean>}
+   */
+  async function deliveredFor(queue, bead_id, merge_sha) {
+    for (const [operation_id, operation] of Object.entries(
+      queue.repo_operations
+    )) {
+      if (
+        operation.kind !== 'deploy' ||
+        !operation.subjects.some(
+          (subject) =>
+            subject.bead_id === bead_id && subject.merged_sha === merge_sha
+        )
+      ) {
+        continue;
+      }
+      try {
+        const evidence = await repo_operations?.deploymentEvidence(
+          operation_id,
+          {
+            bead_id,
+            target_base: operation.target_base,
+            merged_sha: merge_sha
+          }
+        );
+        if (evidence?.state === 'succeeded') {
+          return true;
+        }
+      } catch (error) {
+        log('deployment evidence unavailable for %s: %o', operation_id, error);
+      }
+    }
+    return false;
+  }
+
+  /**
    * Run a merged row's cleanup from where a forced operation left it
    * (worker-force-api §3). `again` names the forced request that asked for the
    * stopped step itself once more, whatever stopped it; without it the row
@@ -7767,7 +7808,7 @@ export function createPrActions(deps) {
                 subject.merged_sha === row.merge_sha
             )
         );
-      if (deployed) {
+      if (deployed || (await deliveredFor(queue, bead_id, row.merge_sha))) {
         return await closeCoveredRow(bead_id);
       }
       deps.store.clearCleanupFailure(workspace, bead_id);

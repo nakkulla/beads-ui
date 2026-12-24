@@ -125,9 +125,9 @@ export function createForceHandler(deps) {
   /**
    * Requests whose Bead is being put back outside a run of their own.
    *
-   * @type {Set<string>}
+   * @type {Map<string, Promise<void>>}
    */
-  const reopening = new Set();
+  const reopening = new Map();
 
   /**
    * The end of the server's start, whatever came of it. The cleanups it goes on
@@ -347,8 +347,13 @@ export function createForceHandler(deps) {
       await putBack(request_id);
     }
     const request = recordOf(request_id);
+    if (request?.state === 'done' && request.history === null) {
+      // It ended on a Bead that could not be put back. The answer says whether
+      // its line was written.
+      writeHistory(request);
+    }
     if (!request || request.state === 'done') {
-      return responseOf(request ?? missingRecord(request_id));
+      return responseOf(recordOf(request_id) ?? missingRecord(request_id));
     }
     if (request.closing) {
       // Without an attachment nobody can look at the Bead. The request keeps
@@ -468,6 +473,21 @@ export function createForceHandler(deps) {
           'request_id already names a different request'
         );
       }
+      if (
+        known.state === 'queued' &&
+        known.closing &&
+        !in_flight.has(known.request_id)
+      ) {
+        // It waits, and its Bead is still to be put back. What becomes of that
+        // may end it.
+        void goOn(known).catch((error) => {
+          log('force request %s did not go on: %o', known.request_id, error);
+        });
+        await reopen(known);
+        return responseOf(
+          recordOf(known.request_id) ?? missingRecord(known.request_id)
+        );
+      }
       // Finished: the saved answer. Waiting: still waiting. Cut off by a
       // restart: go on from the steps the record holds.
       return known.state === 'running' ? drive(known) : responseOf(known);
@@ -564,20 +584,47 @@ export function createForceHandler(deps) {
   /**
    * Put the Bead back that a request had closed when the server stopped, in the
    * request's own turn. What it asked for is left to a resend, or to its turn
-   * when it still waits.
+   * when it still waits. Whoever asks while this is under way joins it.
+   *
+   * @param {ForceRequestRecord} record
+   * @returns {Promise<void>}
+   */
+  function reopen(record) {
+    const { request_id } = record;
+    const under_way = reopening.get(request_id);
+    if (under_way) {
+      return under_way;
+    }
+    const done = started()
+      .then(() => inLine(lineOf(record), () => putBack(request_id)))
+      .catch((error) => {
+        log('force request %s left its Bead closed: %o', request_id, error);
+      })
+      .finally(() => {
+        reopening.delete(request_id);
+      });
+    reopening.set(request_id, done);
+    return done;
+  }
+
+  /**
+   * Take one unfinished request further: put its Bead back when a restart cut
+   * it off, and run it when it waits and its turn came.
    *
    * @param {ForceRequestRecord} record
    */
-  async function reopen(record) {
-    const { request_id } = record;
-    reopening.add(request_id);
-    try {
-      await started();
-      await inLine(lineOf(record), () => putBack(request_id));
-    } catch (error) {
-      log('force request %s left its Bead closed: %o', request_id, error);
-    } finally {
-      reopening.delete(request_id);
+  async function goOn(record) {
+    if (record.closing) {
+      await reopen(record);
+    }
+    const now_is = recordOf(record.request_id);
+    if (
+      now_is?.state === 'queued' &&
+      !now_is.closing &&
+      !in_flight.has(now_is.request_id) &&
+      turnCame(now_is)
+    ) {
+      await drive(now_is);
     }
   }
 
@@ -616,22 +663,7 @@ export function createForceHandler(deps) {
    */
   async function drain() {
     settleFollowed();
-    await Promise.all(
-      idleRequests().map(async (record) => {
-        if (record.closing) {
-          await reopen(record);
-        }
-        const now_is = recordOf(record.request_id);
-        if (
-          now_is?.state === 'queued' &&
-          !now_is.closing &&
-          !in_flight.has(now_is.request_id) &&
-          turnCame(now_is)
-        ) {
-          await drive(now_is);
-        }
-      })
-    );
+    await Promise.all(idleRequests().map(goOn));
   }
 
   return { request, drain, reopenCutOffs };

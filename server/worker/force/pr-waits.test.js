@@ -11,6 +11,7 @@ import {
   initWorkerRuntime
 } from '../attach.js';
 import { evaluateMergeGate } from '../merge-gate.js';
+import { emitQueueChanged } from '../queue-events.js';
 import { __resetWorkerRuntimeForTest, getWorkerRuntime } from '../runtime.js';
 import {
   HEAD_SHA,
@@ -577,20 +578,26 @@ describe('forced review release', () => {
   });
 });
 
-/** @param {Pick<ReturnType<typeof waitingRow>, 'store'> & { workspace: string }} made */
-function queueDeployment({ store, workspace }) {
+/**
+ * @param {Pick<ReturnType<typeof waitingRow>, 'store'> & { workspace: string }} made
+ * @param {string} [operation_id]
+ */
+function queueDeployment({ store, workspace }, operation_id = 'deploy-1') {
   store.ensureRepoOperation(
     workspace,
-    /** @type {any} */ ({ ...operationRecord(), operation_id: 'deploy-1' })
+    /** @type {any} */ ({ ...operationRecord(), operation_id })
   );
-  return store.snapshot(workspace).repo_operations['deploy-1'].attempt_id;
+  return store.snapshot(workspace).repo_operations[operation_id].attempt_id;
 }
 
-/** @param {Pick<ReturnType<typeof waitingRow>, 'store'> & { workspace: string }} made */
-function startDeployment(made) {
+/**
+ * @param {Pick<ReturnType<typeof waitingRow>, 'store'> & { workspace: string }} made
+ * @param {string} [operation_id]
+ */
+function startDeployment(made, operation_id = 'deploy-1') {
   made.store.startRepoOperation(made.workspace, {
-    operation_id: 'deploy-1',
-    attempt_id: queueDeployment(made),
+    operation_id,
+    attempt_id: queueDeployment(made, operation_id),
     process_identity: { pid: 500, pgid: 500, started_at: 100 },
     log_path: '/tmp/example/deploy.log',
     target_sha: MERGE_SHA
@@ -1001,6 +1008,52 @@ describe('forced settle', () => {
     ]);
   });
 
+  test.each([
+    {
+      what: 'waits',
+      start: false,
+      ended: {
+        outcome: 'failed',
+        failure: { step: 'settle:pr_wait', reason: 'repo_operation_link_kept' }
+      }
+    },
+    {
+      what: 'runs',
+      start: true,
+      ended: { outcome: 'queued', waiting_for: { operation_id: 'deploy-2' } }
+    }
+  ])(
+    'finishes no row that got a deployment that $what while the last one was taken off',
+    async ({ start, ended }) => {
+      const made = waitingRow({
+        prs: MERGED_PR,
+        processes: [{ pid: 500, started_at: 100 }]
+      });
+      const close = made.bd.setStatus;
+      vi.spyOn(made.bd, 'setStatus').mockImplementationOnce(
+        async (bead_id, status) => {
+          await close(bead_id, status);
+          queueDeployment(made);
+        }
+      );
+      const { repoOperationCoordinator } = made.att;
+      const detach = repoOperationCoordinator.forceDetach;
+      vi.spyOn(repoOperationCoordinator, 'forceDetach').mockImplementationOnce(
+        async (/** @type {any} */ input) => {
+          const detached = await detach(input);
+          (start ? startDeployment : queueDeployment)(made, 'deploy-2');
+          return detached;
+        }
+      );
+
+      const answer = await made.force(ROW, 'settle');
+
+      expect(answer).toMatchObject(ended);
+      expect(made.queue().pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
+      expect(made.beads['UI-1'].status).toBe('resolved');
+    }
+  );
+
   test('names the clearing step that failed and leaves the Bead open', async () => {
     const made = waitingRow({
       prs: MERGED_PR,
@@ -1253,6 +1306,33 @@ describe('a settle a restart cut off after it closed the Bead', () => {
       );
 
   /**
+   * Let `bd` close Beads and put none back.
+   *
+   * @param {Pick<ReturnType<typeof waitingRow>, 'bd'>} made
+   */
+  function refuseReopen({ bd }) {
+    const write = bd.setStatus;
+    return vi
+      .spyOn(bd, 'setStatus')
+      .mockImplementation(async (bead_id, status) => {
+        if (status !== 'closed') {
+          throw new Error('bd down');
+        }
+        await write(bead_id, status);
+      });
+  }
+
+  /** What a request says that ended on a Bead it could not put back. */
+  const NOT_REOPENED = {
+    outcome: 'failed',
+    failure: { step: 'restore:bead UI-1', reason: 'bd_restore_failed' }
+  };
+
+  /** @param {{ att: any }} server */
+  const lastLine = ({ att }) =>
+    att.historyFeed.timeline.readTimeline('UI-1').at(-1);
+
+  /**
    * A settle cut off on its close, and the server started again.
    *
    * @param {Parameters<typeof waitingRow>[0]} [input]
@@ -1334,15 +1414,7 @@ describe('a settle a restart cut off after it closed the Bead', () => {
     await made.force(other, 'settle', { request_id: 'other-settle' });
     await closedThenCut(made, () => made.force(ROW, 'settle', REQUEST));
     made.processes.delete(500);
-    const write = made.bd.setStatus;
-    const down = vi
-      .spyOn(made.bd, 'setStatus')
-      .mockImplementation(async (bead_id, status) => {
-        if (status !== 'closed') {
-          throw new Error('bd down');
-        }
-        await write(bead_id, status);
-      });
+    const down = refuseReopen(made);
 
     const after = made.restart();
     await after.handler.drain();
@@ -1365,6 +1437,19 @@ describe('a settle a restart cut off after it closed the Bead', () => {
     expect(line.summary).toContain('Bead를 원래 상태로 되돌리지 못했습니다');
     expect(made.beads['UI-1'].status).toBe('closed');
     expect(after.queue().done.map((row) => row.bead_id)).toEqual(['UI-2']);
+  });
+
+  test('writes a Bead it cannot put back to the history before it answers a resend', async () => {
+    const { made, after } = await cutOff();
+    refuseReopen(made);
+
+    const answer = await after.force(ROW, 'settle', REQUEST);
+
+    expect(answer).toMatchObject({ ...NOT_REOPENED, history: 'ok' });
+    expect(lastLine(after).force).toMatchObject({
+      request_id: 'cut-off-close',
+      outcome: 'failed'
+    });
   });
 
   test('closes no Bead whose status before it could not be kept', async () => {
@@ -1404,24 +1489,35 @@ describe('a settle a restart cut off after it closed the Bead', () => {
   });
 
   describe('that stays closed', () => {
-    test('because its row was finished before the request ended', async () => {
-      const made = waitingRow({ prs: MERGED_PR });
-      // What the stopped server would still have written never gets there.
-      const save = made.store.forceSettlePrWait;
-      vi.spyOn(made.store, 'forceSettlePrWait').mockImplementationOnce(
+    /**
+     * Stop the server at the write that moves the row, once `save` answered it.
+     * What it would still have written to the request never gets there.
+     *
+     * @param {ReturnType<typeof waitingRow>} made
+     * @param {(workspace: string, input: any) => any} save
+     */
+    function stopAtRowSave({ store }, save) {
+      vi.spyOn(store, 'forceSettlePrWait').mockImplementationOnce(
         (workspace, input) => {
           const saved = save(workspace, input);
           for (const lost of /** @type {const} */ ([
             'recordForceStep',
+            'settleForceClosing',
             'updateForceRequest'
           ])) {
-            vi.spyOn(made.store, lost).mockReturnValue(
+            vi.spyOn(store, lost).mockReturnValue(
               /** @type {any} */ ({ ok: false, conflict: false })
             );
           }
           return saved;
         }
       );
+    }
+
+    test('because its row was finished before the request ended', async () => {
+      const made = waitingRow({ prs: MERGED_PR });
+      const save = made.store.forceSettlePrWait;
+      stopAtRowSave(made, save);
       await made.force(ROW, 'settle', REQUEST);
 
       const after = made.restart();
@@ -1475,12 +1571,23 @@ describe('a settle a restart cut off after it closed the Bead', () => {
     });
 
     test('because it was closed before the request', async () => {
-      const { made, after } = await cutOff({
+      const made = waitingRow({
+        prs: MERGED_PR,
         beads: { 'UI-1': { status: 'closed' } }
       });
+      stopAtRowSave(made, () => ({ ok: false, conflict: false }));
+      await made.force(ROW, 'settle', REQUEST);
 
+      const after = made.restart();
+      const cut = after.queue().force_requests['cut-off-close'];
       await after.handler.drain();
 
+      expect(cut.state).toBe('running');
+      expect(cut.closing).toBeUndefined();
+      expect(after.queue().force_requests['cut-off-close'].steps).toEqual([
+        expect.objectContaining({ step: 'confirm:landing' })
+      ]);
+      expect(after.queue().pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
       expect(made.beads['UI-1'].status).toBe('closed');
     });
   });
@@ -1539,8 +1646,9 @@ describe('a settle a restart cut off after it closed the Bead', () => {
      * as `resume` says.
      *
      * @param {() => Promise<any>} resume
+     * @param {(att: any) => void} [prepare] - What else is wrong with it.
      */
-    async function startAgain(resume) {
+    async function startAgain(resume, prepare) {
       let stopped = false;
       const made = waitingRow({
         prs: MERGED_PR,
@@ -1553,6 +1661,7 @@ describe('a settle a restart cut off after it closed the Bead', () => {
       vi.spyOn(att.prActions, 'resumeRepoOperations').mockImplementation(
         resume
       );
+      prepare?.(att);
       __registerWorkerAttachmentForTest(made.workspace, att);
       initWorkerRuntime({ workspaces: [made.workspace] });
       return { made, att };
@@ -1604,14 +1713,98 @@ describe('a settle a restart cut off after it closed the Bead', () => {
         expect(made.beads['UI-1'].status).toBe('resolved')
       );
     });
+
+    const down = async () => {
+      throw new Error('down');
+    };
+
+    test.each([
+      ['discardCoordinator', 'recoverFences'],
+      ['scheduler', 'recoverControls'],
+      ['discardCoordinator', 'recover'],
+      ['scheduler', 'reconcile'],
+      ['providerHealth', 'start']
+    ])(
+      'puts the Bead back also when %s.%s ends the start',
+      async (part, name) => {
+        const { made, att } = await startAgain(
+          async () => [],
+          (found) => {
+            vi.spyOn(found[part], name).mockImplementation(down);
+          }
+        );
+
+        await vi.waitFor(() =>
+          expect(made.beads['UI-1'].status).toBe('resolved')
+        );
+        expect(att.prActions.resumeRepoOperations).not.toHaveBeenCalled();
+      }
+    );
+
+    test('runs no waiting request after a start that ended early', async () => {
+      const { made, att } = await startAgain(
+        async () => [],
+        (found) => {
+          const store = found.runtime.queueStore;
+          store.openForceRequest(found.workspace, {
+            request_id: 'waits-for-its-turn',
+            digest: 'digest',
+            target: { kind: 'pr_wait', bead_id: 'UI-1' },
+            bead_id: 'UI-1',
+            action: 'remove',
+            actor: SESSION,
+            reason: '시험',
+            pin: null,
+            skipped_checks: []
+          });
+          store.updateForceRequest(found.workspace, 'waits-for-its-turn', {
+            state: 'queued',
+            outcome: 'queued'
+          });
+          vi.spyOn(found.scheduler, 'reconcile').mockImplementation(down);
+        }
+      );
+
+      await vi.waitFor(() =>
+        expect(made.beads['UI-1'].status).toBe('resolved')
+      );
+      emitQueueChanged(made.workspace);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const queue = att.runtime.queueStore.snapshot(made.workspace);
+      expect(queue.force_requests['waits-for-its-turn'].state).toBe('queued');
+      expect(queue.pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
+    });
+
+    test('reads nothing when the records could not be migrated', async () => {
+      const { made, att } = await startAgain(
+        async () => [],
+        (found) => {
+          vi.spyOn(found.recordRetention, 'migrate').mockReturnValue(
+            /** @type {any} */ ({ ok: false })
+          );
+        }
+      );
+      const read = vi.spyOn(att.runtime.queueStore, 'snapshot');
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(read).not.toHaveBeenCalled();
+      expect(made.beads['UI-1'].status).toBe('closed');
+    });
   });
 
   describe('that had waited behind a deployment', () => {
     /** A settle that waited, ran, and was cut off on its close. */
     async function waitedThenCut() {
+      let ended = () => {};
+      const startup = new Promise((resolve) => {
+        ended = () => resolve(undefined);
+      });
       const made = waitingRow({
         prs: MERGED_PR,
-        processes: [{ pid: 500, started_at: 100 }]
+        processes: [{ pid: 500, started_at: 100 }],
+        startup: () => startup
       });
       startDeployment(made);
       await made.force(ROW, 'settle', REQUEST);
@@ -1623,11 +1816,12 @@ describe('a settle a restart cut off after it closed the Bead', () => {
       });
       await closedThenCut(made, () => made.handler.drain());
       const after = made.restart();
-      return { made, after };
+      return { made, after, ended };
     }
 
     test('goes on by itself once the Bead is back', async () => {
-      const { made, after } = await waitedThenCut();
+      const { made, after, ended } = await waitedThenCut();
+      ended();
 
       await after.handler.drain();
 
@@ -1642,7 +1836,8 @@ describe('a settle a restart cut off after it closed the Bead', () => {
     });
 
     test('keeps the Bead as it was when that run cannot save the row', async () => {
-      const { made, after } = await waitedThenCut();
+      const { made, after, ended } = await waitedThenCut();
+      ended();
       refuseSave(after);
 
       await after.handler.drain();
@@ -1651,6 +1846,50 @@ describe('a settle a restart cut off after it closed the Bead', () => {
         'failed'
       );
       expect(made.beads['UI-1'].status).toBe('resolved');
+    });
+
+    test('writes a Bead it cannot put back to the history when a new request takes its place', async () => {
+      const { made, after } = await waitedThenCut();
+      refuseReopen(made);
+
+      const answer = await after.force(ROW, 'settle');
+
+      expect(answer).toMatchObject({ ...NOT_REOPENED, history: 'ok' });
+      expect(lastLine(after).force).toMatchObject({
+        request_id: answer.request_id,
+        outcome: 'failed'
+      });
+    });
+
+    test('answers a resend with what became of the Bead', async () => {
+      const { made, after, ended } = await waitedThenCut();
+      refuseReopen(made);
+
+      const sent = after.force(ROW, 'settle', REQUEST);
+      const drained = after.handler.drain();
+      ended();
+      const [answer] = await Promise.all([sent, drained]);
+
+      expect(answer).toMatchObject(NOT_REOPENED);
+    });
+
+    test('runs once when it is sent again while the server starts', async () => {
+      const { made, after, ended } = await waitedThenCut();
+      const save = vi.spyOn(after.store, 'forceSettlePrWait');
+
+      const sent = after.force(ROW, 'settle', REQUEST);
+      const drained = after.handler.drain();
+      ended();
+      const [answer] = await Promise.all([sent, drained]);
+      await vi.waitFor(() =>
+        expect(after.queue().force_requests['cut-off-close'].outcome).toBe(
+          'applied'
+        )
+      );
+
+      expect(stepsOf(answer)).toContain('restore:bead UI-1 → ok');
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(made.beads['UI-1'].status).toBe('closed');
     });
 
     test('keeps the Bead as it was when a new request takes its place and cannot save the row', async () => {

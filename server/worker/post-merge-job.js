@@ -22,7 +22,11 @@
  * the coordinator's exact alignment inside the deploy lock stays the authority,
  * and the worktree is never rewound to M.
  */
-import { forcedPast, provenSuccess } from './force/forced-links.js';
+import {
+  forcedForAnotherMerge,
+  forcedPast,
+  provenSuccess
+} from './force/forced-links.js';
 
 /**
  * Where the post-merge job files live in a tree (UI-i60a §2). The directory's
@@ -512,6 +516,17 @@ export function createPostMergeJobRunner(deps) {
       // A person let this row go on past the job (worker-force-api §3).
       return null;
     }
+    // A key closed because a person let an earlier merge of this Bead pass, not
+    // because the file was applied, is still open for this merge: what the job
+    // really did decides, as for a key nobody closed.
+    const reopens =
+      ledger?.state === 'applied' &&
+      !!ledger.forced &&
+      forcedForAnotherMerge(
+        snapshot.repo_operations?.[ledger.operation_id],
+        bead_id,
+        ctx.merge_sha
+      );
     /** @type {string|null} */
     let supersedes = null;
     if (ledger?.state === 'superseded') {
@@ -586,7 +601,7 @@ export function createPostMergeJobRunner(deps) {
     /** @type {{ log_path?: string }|null} */
     let unauthorized = null;
     if (ledger) {
-      if (ledger.state === 'applied') {
+      if (ledger.state === 'applied' && !reopens) {
         return null;
       }
       // A terminal RepoOperation never reopens, so the record the intent names
@@ -686,7 +701,8 @@ export function createPostMergeJobRunner(deps) {
       ...(supersedes === null ? {} : { expect_operation_id: supersedes }),
       ...(supersedes === null || supersedes === prepared.operation_id
         ? {}
-        : { supersede_operation_id: supersedes })
+        : { supersede_operation_id: supersedes }),
+      ...(reopens ? { reopen_for: { bead_id, merged_sha: ctx.merge_sha } } : {})
     });
     const intent =
       deps.store.snapshot(workspace).post_merge_jobs?.[run_entry.key] || null;
