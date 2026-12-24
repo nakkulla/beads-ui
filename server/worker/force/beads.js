@@ -55,39 +55,64 @@ export async function detachOperations(ctx, run, bead_id, options = {}) {
         : operation.state !== 'succeeded' &&
           !operationLive(ctx.att, queue, operation_id))
   );
-  const coordinator = ctx.att?.repoOperationCoordinator;
-  for (const [operation_id, operation] of operations) {
-    await run.step(
-      `detach:repo_operation ${operation_id}`,
-      async () => {
-        const others = operation.subjects.some(
-          (subject) => subject.bead_id !== bead_id
-        );
-        if (typeof coordinator?.forceDetach === 'function') {
-          const detached = await coordinator.forceDetach({
-            operation_id,
-            bead_id
-          });
-          if (!detached.ok) {
-            // Its script started between the check and the lock.
-            await waitBehindRunning(ctx, run, { operation_id });
-            throw new ForceFailure(detached.code);
-          }
-        } else {
-          ctx.store.detachRepoOperation(ctx.workspace, {
-            operation_id,
-            bead_id
-          });
-        }
-        return others
-          ? undefined
-          : { reason: `operation_${operation.kind}_ended` };
-      },
-      // An ended operation keeps its Bead, so it is found again without having
-      // come back; a waiting one is only found when it was linked again.
-      { repeats: options.ended !== true }
-    );
+  for (const [operation_id] of operations) {
+    // An ended operation keeps its Bead, so it is found again without having
+    // come back; a waiting one is only found when it was linked again.
+    await detachOperation(ctx, run, bead_id, operation_id, {
+      repeats: options.ended !== true
+    });
   }
+}
+
+/**
+ * Take the Bead off one repository operation. The operation is cancelled only
+ * when no other Bead is on it.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ * @param {string} operation_id
+ * @param {{ repeats: boolean }} options
+ */
+export async function detachOperation(
+  ctx,
+  run,
+  bead_id,
+  operation_id,
+  { repeats }
+) {
+  const coordinator = ctx.att?.repoOperationCoordinator;
+  await run.step(
+    `detach:repo_operation ${operation_id}`,
+    async () => {
+      const operation = ctx.store.snapshot(ctx.workspace).repo_operations[
+        operation_id
+      ];
+      const others = operation.subjects.some(
+        (subject) => subject.bead_id !== bead_id
+      );
+      if (typeof coordinator?.forceDetach === 'function') {
+        const detached = await coordinator.forceDetach({
+          operation_id,
+          bead_id
+        });
+        if (!detached.ok) {
+          // Its script started between the check and the lock.
+          await waitBehindRunning(ctx, run, { operation_id });
+          throw new ForceFailure(detached.code);
+        }
+      } else {
+        ctx.store.detachRepoOperation(ctx.workspace, {
+          operation_id,
+          bead_id
+        });
+      }
+      return others
+        ? undefined
+        : { reason: `operation_${operation.kind}_ended` };
+    },
+    { repeats }
+  );
 }
 
 /**

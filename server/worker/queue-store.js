@@ -19764,10 +19764,11 @@ export function createQueueStore(options = {}) {
      * (worker-force-api §3 `pass`·`fail`·`skip`). A pass or a skip is written
      * on those Beads' links only: `state` keeps saying what the script did, so
      * no other Bead can read a success here. Without `bead_ids` the whole
-     * operation is settled too, and nothing starts it again by itself.
+     * operation is settled too, and nothing starts it again by itself. A Bead
+     * in `except_bead_ids` gets no mark: it stays on what the script did.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, forced: Omit<import('./force/records.js').ForcedResult, 'at'|'replaced'>, bead_ids?: string[] }} input
+     * @param {{ operation_id: string, forced: Omit<import('./force/records.js').ForcedResult, 'at'|'replaced'>, bead_ids?: string[], except_bead_ids?: string[] }} input
      * @returns {QueueOpResult}
      */
     forceRepoOperationResult(workspace, input) {
@@ -19778,19 +19779,26 @@ export function createQueueStore(options = {}) {
           return false;
         }
         const at = now();
-        const { action } = input.forced;
+        const { action, request_id } = input.forced;
+        const { except_bead_ids = [] } = input;
         /** @type {import('./force/records.js').ForcedResult} */
         const forced = {
           ...input.forced,
           at,
-          replaced: {
-            state: operation.state,
-            code: operation.failure?.code ?? operation.hold_reason ?? null
-          }
+          // A request that goes on after a restart finds its own result.
+          replaced:
+            operation.forced?.request_id === request_id
+              ? operation.forced.replaced
+              : {
+                  state: operation.state,
+                  code: operation.failure?.code ?? operation.hold_reason ?? null
+                }
         };
         const bead_ids =
           input.bead_ids ??
-          operation.subjects.map((subject) => subject.bead_id);
+          operation.subjects
+            .map((subject) => subject.bead_id)
+            .filter((id) => !except_bead_ids.includes(id));
         for (const bead_id of action === 'skip' ? bead_ids : []) {
           // A settled failure keeps the skip it always had, which the cleanup
           // and the coverage of its other Beads read. The forced mark beside
@@ -19836,7 +19844,11 @@ export function createQueueStore(options = {}) {
           delete operation.cancellation_reason;
         }
         if (operation.state === 'failed') {
-          operation.dismissed = action === 'fail' ? null : { at, by: 'force' };
+          // A Bead left on the failure still has to be asked about it.
+          operation.dismissed =
+            action === 'fail' || except_bead_ids.length > 0
+              ? null
+              : { at, by: 'force' };
         }
         if (operation.kind === 'job' && action !== 'fail') {
           for (const entry of Object.values(next.post_merge_jobs)) {

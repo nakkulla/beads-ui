@@ -2,9 +2,12 @@
  * Forced exits of verifications, deployments, post-merge jobs and cleanups
  * (worker-force-api §2, §3).
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { cleanupSkip } from '../pr-failure-skip.js';
 import * as sharedFinish from '../shared-finish.js';
+import { repoOperationLaunchMarkerPath } from '../state-paths.js';
 import { HEAD_SHA, MERGE_SHA, stepsOf } from './force-attached-fixture.js';
 import {
   SESSION,
@@ -363,6 +366,93 @@ describe('forced pass', () => {
     expect(queue().done).toHaveLength(2);
   });
 
+  describe('of an operation several Beads share', () => {
+    /** @param {Omit<Parameters<typeof mergedRows>[0], 'rows'|'operations'>} [input] */
+    const shared = (input) =>
+      mergedRows({
+        ...input,
+        rows: ['UI-1', 'UI-2'],
+        operations: (repo_id) => ({
+          dep: deployment(repo_id, {
+            ...TIMED_OUT,
+            subjects: [
+              { bead_id: 'UI-1', merged_sha: MERGE_SHA },
+              { bead_id: 'UI-2', merged_sha: MERGE_SHA }
+            ]
+          })
+        })
+      });
+    const ONE_OPEN = {
+      7: { head_ref: 'UI-1' },
+      8: { ...MERGED_PR, head_ref: 'UI-2' }
+    };
+
+    test('finishes the Bead whose merge is confirmed beside one whose is not', async () => {
+      const { force, queue } = shared({ prs: ONE_OPEN });
+
+      const answer = await force(onOperation('dep'), 'pass');
+
+      expect(stepsOf(answer)).toEqual([
+        'confirm:landing UI-1 → failed',
+        'confirm:landing UI-2 → ok',
+        'pass:repo_operation dep → ok',
+        'pass:bead UI-2 → ok',
+        'continue:cleanup UI-2 → ok'
+      ]);
+      expect(answer).toMatchObject({
+        outcome: 'failed',
+        failure: { step: 'confirm:landing UI-1', reason: 'pr_not_merged' },
+        notes: expect.arrayContaining(['나머지 Bead는 처리했습니다: UI-2'])
+      });
+      expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-2']);
+    });
+
+    test('cleans nothing up later for the Bead whose merge was not confirmed', async () => {
+      const made = shared({ prs: ONE_OPEN });
+      await made.force(onOperation('dep'), 'pass');
+
+      const after = made.restart();
+      const remove = vi.spyOn(after.att.worktree, 'removeCompleted');
+      await after.att.repoOperationCoordinator.reconcile(made.workspace);
+      await after.att.prActions.resumeRepoOperations();
+
+      const { dep } = after.queue().repo_operations;
+      expect(Object.keys(dep.forced_subjects ?? {})).toEqual(['UI-2']);
+      expect(dep).toMatchObject({ state: 'failed', dismissed: null });
+      expect(remove).not.toHaveBeenCalled();
+      expect(after.queue().pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
+      expect(made.beads['UI-1'].status).toBe('resolved');
+    });
+
+    test('finishes the second Bead when the cleanup of the first one fails', async () => {
+      const { force, queue } = shared({
+        worktree: {
+          removeCompleted: async (
+            /** @type {{ branch: string }} */ { branch }
+          ) =>
+            branch === 'UI-1'
+              ? { ok: false, removed: false, reason: 'worktree_dirty' }
+              : {
+                  ok: true,
+                  removed: false,
+                  reason: null,
+                  worktree_removed: false,
+                  branch_removed: false
+                }
+        }
+      });
+
+      const answer = await force(onOperation('dep'), 'pass');
+
+      expect(answer).toMatchObject({
+        outcome: 'failed',
+        failure: { step: 'continue:cleanup UI-1' }
+      });
+      expect(stepsOf(answer)).toContain('continue:cleanup UI-2 → ok');
+      expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-2']);
+    });
+  });
+
   test.each([
     { action: 'pass', left: TIMED_OUT },
     { action: 'skip', left: FAILED }
@@ -619,6 +709,90 @@ describe('forced run', () => {
     expect(second).toEqual(first);
     expect(third.outcome).toBe('started');
     expect(runs).toHaveLength(2);
+  });
+
+  /**
+   * A verification after the merge that nobody confirmed the end of, although
+   * its script group is gone.
+   *
+   * @param {string[]} rows
+   */
+  const heldVerification = (rows) =>
+    mergedRows({
+      rows,
+      declares: ['verify', 'deploy'],
+      operations: (repo_id) => ({
+        ver: verification(repo_id, {
+          state: 'running',
+          started_at: 5_000,
+          execution_hold: 'cleanup_unconfirmed',
+          hold_reason: 'supervisor_lost',
+          subjects: rows.map((bead_id) => ({ bead_id, merged_sha: MERGE_SHA })),
+          target_sha: MERGE_SHA,
+          verify_head_sha: HEAD_SHA,
+          verify_head_shas: [HEAD_SHA],
+          verify_stage: 'post_merge'
+        })
+      })
+    });
+
+  /**
+   * Leave the launch record whose supervisor and script group are both gone.
+   *
+   * @param {ReturnType<typeof heldVerification>} made
+   */
+  function confirmEnd(made) {
+    const file = repoOperationLaunchMarkerPath(
+      made.workspace,
+      'ver',
+      made.queue().repo_operations.ver.attempt_id
+    );
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        pid: 610,
+        pgid: 610,
+        started_at: 5_000,
+        log_path: '/tmp/ver.log',
+        target_sha: MERGE_SHA,
+        script_identity: { pid: 611, pgid: 611, started_at: 5_000 }
+      })
+    );
+  }
+
+  test('takes only its own Bead off a held verification when the cleanup runs again', async () => {
+    const made = heldVerification(['UI-1', 'UI-2']);
+    confirmEnd(made);
+
+    const answer = await made.force(onCleanup('UI-1'), 'run');
+
+    expect(stepsOf(answer)).toContain('detach:repo_operation ver → ok');
+    const { ver } = made.queue().repo_operations;
+    expect(ver.subjects.map((subject) => subject.bead_id)).toEqual(['UI-2']);
+    expect(ver.state).not.toBe('cancelled');
+  });
+
+  test('cancels a held verification no other Bead is on when the cleanup runs again', async () => {
+    const made = heldVerification(['UI-1']);
+    confirmEnd(made);
+
+    await made.force(onCleanup('UI-1'), 'run');
+
+    expect(made.queue().repo_operations.ver.state).toBe('cancelled');
+    expect(made.runs.map((run) => run.kind)).toEqual(['verify']);
+  });
+
+  test('waits when nobody can say the held verification of a cleanup is over', async () => {
+    const made = heldVerification(['UI-1']);
+
+    const answer = await made.force(onCleanup('UI-1'), 'run');
+
+    expect(answer).toMatchObject({
+      outcome: 'queued',
+      waiting_for: { operation_id: 'ver', unconfirmed: true }
+    });
+    expect(made.runs).toEqual([]);
   });
 
   test('runs a named deployment although the workspace turned deployment off', async () => {

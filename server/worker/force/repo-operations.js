@@ -233,6 +233,11 @@ async function stopOn(ctx, bead_id, operation_id) {
  * Fix the result of one operation, for one Bead or for everyone on it, and
  * let each Bead go on from there.
  *
+ * Each Bead stands for itself. One whose merge cannot be confirmed keeps its
+ * link to the real result and is not cleaned up, and one whose cleanup fails
+ * holds nobody else back. The request then ends with the first of these
+ * failures; the steps name every Bead.
+ *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
  * @param {string} operation_id
@@ -250,18 +255,36 @@ async function fixResult(ctx, run, operation_id, only) {
     // The Bead went on to another operation while the request waited.
     throw new ForceFailure('action_unknown');
   }
-  const shared =
-    only !== null &&
-    operation.subjects.some((subject) => subject.bead_id !== only);
+  const affected = operation.subjects
+    .map((subject) => subject.bead_id)
+    .filter((bead_id) => only === null || bead_id === only);
+  const shared = only !== null && operation.subjects.length > affected.length;
+  /** @type {Map<string, unknown>} */
+  const failures = new Map();
+  /**
+   * @param {string} bead_id
+   * @param {() => Promise<unknown>} work
+   */
+  const apart = async (bead_id, work) => {
+    try {
+      await work();
+    } catch (error) {
+      failures.set(bead_id, error);
+    }
+  };
   if (action !== 'fail') {
     // Before the result is written, not only before the cleanup: the Worker
     // reads a fixed result by itself, after a restart too, and would clean up
     // on it.
-    for (const { bead_id } of operation.subjects) {
-      if ((only === null || bead_id === only) && inCleanup(queue, bead_id)) {
-        await requireLanding(ctx, run, bead_id);
+    for (const bead_id of affected) {
+      if (inCleanup(queue, bead_id)) {
+        await apart(bead_id, () => requireLanding(ctx, run, bead_id));
       }
     }
+  }
+  const left_out = [...failures.keys()];
+  if (left_out.length > 0 && left_out.length === affected.length) {
+    throw failures.get(left_out[0]);
   }
   const fixed = await run.step(
     `${action}:repo_operation ${operation_id}`,
@@ -269,7 +292,8 @@ async function fixResult(ctx, run, operation_id, only) {
       const result = await coordinatorOf(ctx).forceResult({
         operation_id,
         forced: { request_id, action, actor, reason, skipped_checks },
-        ...(shared ? { bead_ids: [only] } : {})
+        ...(shared ? { bead_ids: [only] } : {}),
+        except_bead_ids: left_out
       });
       if (!result.ok) {
         const [started] = liveExecutions(
@@ -293,6 +317,17 @@ async function fixResult(ctx, run, operation_id, only) {
             data: { ...data, observed_sha: result.observed_sha ?? null }
           }
         : { data };
+    },
+    {
+      // A Bead confirmed only after a restart still needs its mark.
+      stands: (prior) =>
+        affected.every(
+          (bead_id) =>
+            left_out.includes(bead_id) ||
+            /** @type {string[]} */ (prior.data?.bead_ids ?? []).includes(
+              bead_id
+            )
+        )
     }
   );
   if ('observed_sha' in fixed.data) {
@@ -300,15 +335,29 @@ async function fixResult(ctx, run, operation_id, only) {
   }
   /** @type {'applied'|'started'} */
   let outcome = 'applied';
-  for (const bead_id of /** @type {string[]} */ (fixed.data.bead_ids)) {
-    await run.step(`${action}:bead ${bead_id}`, async () => {
-      if (action === 'fail') {
-        await stopOn(ctx, bead_id, operation_id);
+  const marked = /** @type {string[]} */ (fixed.data.bead_ids);
+  for (const bead_id of marked) {
+    await apart(bead_id, async () => {
+      await run.step(`${action}:bead ${bead_id}`, async () => {
+        if (action === 'fail') {
+          await stopOn(ctx, bead_id, operation_id);
+        }
+      });
+      if (action !== 'fail' && (await goOn(ctx, run, bead_id)) === 'started') {
+        outcome = 'started';
       }
     });
-    if (action !== 'fail' && (await goOn(ctx, run, bead_id)) === 'started') {
-      outcome = 'started';
+  }
+  const [failed] = failures.values();
+  if (failures.size > 0) {
+    const handled = marked.filter((bead_id) => !failures.has(bead_id));
+    if (handled.length > 0) {
+      run.note(`나머지 Bead는 처리했습니다: ${handled.join(', ')}`);
     }
+    throw (
+      [...failures.values()].find((error) => error instanceof ForceQueued) ??
+      failed
+    );
   }
   return outcome;
 }

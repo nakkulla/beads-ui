@@ -5,18 +5,18 @@
  * @import { ForceContext } from './handler.js'
  * @import { ForceRun } from './run.js'
  */
-import { clearDiscard } from './beads.js';
+import { clearDiscard, detachOperation } from './beads.js';
 import { clearConversations } from './conversations.js';
 import {
   cleanupStepOf,
-  coordinatorOf,
   operationLive,
+  unconfirmedExecutions,
   waitForTurn
 } from './executions.js';
 import { requireLanding } from './pr-rows.js';
 import { settlePr } from './pr-waits.js';
 import { continueCleanup, runAgain } from './repo-operations.js';
-import { ForceFailure } from './run.js';
+import { ForceQueued } from './run.js';
 
 /**
  * Run the cleanup again from the step it stopped at, past a condition wait
@@ -42,20 +42,22 @@ export async function runCleanupAgain(ctx, run) {
   });
   // A request that cannot go on leaves the discard and the conversation alone.
   await requireLanding(ctx, run, bead_id);
+  const held = heldOperations(ctx, bead_id);
+  const queue = ctx.store.snapshot(ctx.workspace);
+  for (const [operation_id, operation] of held) {
+    const unconfirmed = unconfirmedExecutions(
+      ctx.att,
+      queue,
+      operation.repo_id
+    ).find((item) => item.operation_id === operation_id);
+    if (operation.kind !== 'deploy' && unconfirmed) {
+      // The cleanup would run the same script again beside this one.
+      throw new ForceQueued(unconfirmed);
+    }
+  }
   await clearDiscard(ctx, run, bead_id);
   await clearConversations(ctx, run, bead_id);
-  const queue = ctx.store.snapshot(ctx.workspace);
-  for (const [operation_id, operation] of Object.entries(
-    queue.repo_operations
-  )) {
-    if (
-      !operation.execution_hold ||
-      operation.superseded_by ||
-      operationLive(ctx.att, queue, operation_id) ||
-      !operation.subjects.some((subject) => subject.bead_id === bead_id)
-    ) {
-      continue;
-    }
+  for (const [operation_id, operation] of held) {
     if (operation.kind === 'deploy' && undeployed) {
       // Nothing delivers past the held record, so it stays as it is.
       continue;
@@ -65,17 +67,27 @@ export async function runCleanupAgain(ctx, run) {
       // delivers this row's commit, and the row goes on when it succeeded.
       return runAgain(ctx, run, operation_id);
     }
-    await run.step(`cancel:repo_operation ${operation_id}`, async () => {
-      const ended = await coordinatorOf(ctx).forceEnd({
-        operation_id,
-        reason: 'user_request'
-      });
-      if (!ended.ok) {
-        throw new ForceFailure(ended.code);
-      }
-    });
+    // Another Bead may wait on the same record, which stays theirs.
+    await detachOperation(ctx, run, bead_id, operation_id, { repeats: true });
   }
   return continueCleanup(ctx, run, bead_id, { again: true });
+}
+
+/**
+ * The held operations of a Bead whose script does not run.
+ *
+ * @param {ForceContext} ctx
+ * @param {string} bead_id
+ */
+function heldOperations(ctx, bead_id) {
+  const queue = ctx.store.snapshot(ctx.workspace);
+  return Object.entries(queue.repo_operations).filter(
+    ([operation_id, operation]) =>
+      operation.execution_hold &&
+      !operation.superseded_by &&
+      !operationLive(ctx.att, queue, operation_id) &&
+      operation.subjects.some((subject) => subject.bead_id === bead_id)
+  );
 }
 
 /**

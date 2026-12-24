@@ -144,15 +144,15 @@ export function createForcedOperations(deps, own) {
 
   /**
    * Fix the result of an operation nothing runs any more, for the named Beads
-   * or for all of them.
+   * or for all of them but the ones `except_bead_ids` leaves where they are.
    *
-   * @param {{ operation_id: string, forced: Omit<ForcedResult, 'at'|'replaced'>, bead_ids?: string[] }} input
+   * @param {{ operation_id: string, forced: Omit<ForcedResult, 'at'|'replaced'>, bead_ids?: string[], except_bead_ids?: string[] }} input
    * @returns {Promise<ForcedRefusal|{ ok: true, already: boolean, kind: RepoOperation['kind'], bead_ids: string[], observed_sha?: string|null }>}
    */
   async function forceResult(input) {
     await readExit(input.operation_id);
     return underLock(async () => {
-      const { operation_id, bead_ids } = input;
+      const { operation_id, bead_ids, except_bead_ids = [] } = input;
       const operation = observe(operation_id);
       if (!operation) {
         return { ok: false, code: 'repo_operation_missing' };
@@ -168,7 +168,9 @@ export function createForcedOperations(deps, own) {
         ok: /** @type {const} */ (true),
         already: false,
         kind: operation.kind,
-        bead_ids: bead_ids ?? subjects
+        bead_ids: (bead_ids ?? subjects).filter(
+          (id) => !except_bead_ids.includes(id)
+        )
       };
       if (operation.state === 'succeeded' && input.forced.action !== 'fail') {
         // The script really succeeded; there is nothing to force.
@@ -184,7 +186,8 @@ export function createForcedOperations(deps, own) {
           ...input.forced,
           ...(observed_sha === undefined ? {} : { observed_sha })
         },
-        ...(bead_ids ? { bead_ids } : {})
+        ...(bead_ids ? { bead_ids } : {}),
+        except_bead_ids
       });
       if (!bead_ids && !TERMINAL_STATES.has(operation.state)) {
         await reclaim(operation_id, operation);
