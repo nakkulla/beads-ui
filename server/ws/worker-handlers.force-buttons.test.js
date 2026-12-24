@@ -473,7 +473,11 @@ describe('[지금 재시도]', () => {
       { bead_id: 'UI-1' }
     );
 
-    expect(forceResume).toHaveBeenCalledExactlyOnceWith(WS, 'UI-1-1');
+    expect(forceResume).toHaveBeenCalledExactlyOnceWith(
+      WS,
+      'UI-1-1',
+      reply.force.request_id
+    );
     expect(reply).toMatchObject({
       retried: true,
       reason: null,

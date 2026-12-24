@@ -149,6 +149,9 @@
  * @property {string|null} target_base - Merge target base at dispatch.
  * @property {number|null} finished_at - Epoch ms the attempt terminated.
  * @property {string|null} cause - Failure cause shown by the decision tile.
+ * @property {string} [force_request] - The forced request that started this
+ * attempt (worker-force-api §1). Written with the attempt itself, so the same
+ * request sent again after a restart finds it and starts nothing.
  * @property {PrerequisiteRequest[]} [prerequisite_requests]
  * @property {'provider_outage'|'account_switch'|'provider_wait'|null} auto_resume_kind - Marks
  * how an attempt was continued after a provider hold: `provider_outage` is the
@@ -6602,6 +6605,9 @@ export function makeAttempt(fields) {
         : null,
     ...(auto_resume_refusal ? { auto_resume_refusal } : {}),
     ...(withdrawn ? { withdrawn } : {}),
+    ...(typeof fields.force_request === 'string'
+      ? { force_request: fields.force_request }
+      : {}),
     ...(fields.prerequisite_requests !== undefined
       ? { prerequisite_requests: fields.prerequisite_requests }
       : {}),

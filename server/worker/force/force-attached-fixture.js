@@ -61,6 +61,16 @@ export function pullRequest(fields) {
 }
 
 /**
+ * The Claude account of a fixture. Launches of one account are spaced
+ * process-wide, so every fixture has its own.
+ *
+ * @param {string} workspace
+ */
+export function accountOf(workspace) {
+  return `${path.basename(path.dirname(workspace))}@example.test`;
+}
+
+/**
  * @param {{
  *   queue?: Record<string, any>|((workspace: string) => Record<string, any>),
  *   processes?: FakeProcess[],
@@ -69,7 +79,8 @@ export function pullRequest(fields) {
  *   prs?: Record<number, Record<string, any>>,
  *   refuseMerge?: () => string|null,
  *   answer_wait_ms?: number,
- *   git?: (args: string[], options: any) => Promise<{ code: number, stdout: string, stderr: string }|null>|{ code: number, stdout: string, stderr: string }|null,
+ *   worktree?: Record<string, any>,
+ *   git?:(args: string[], options: any) => Promise<{ code: number, stdout: string, stderr: string }|null>|{ code: number, stdout: string, stderr: string }|null,
  *   options?: (workspace: string, parts: { processes: Map<number, FakeProcess>, processController: ReturnType<typeof createProcessController> }) => Record<string, any>
  * }} [input]
  */
@@ -82,9 +93,7 @@ export function createAttachedForceFixture(input = {}) {
   vi.stubEnv('BDUI_ATTEMPT_ID', undefined);
   const workspace = path.join(dir, 'workspace');
   fs.mkdirSync(workspace, { recursive: true });
-  // Claude launches of one account are spaced process-wide, so every fixture
-  // is its own account.
-  const account = `${path.basename(dir)}@example.test`;
+  const account = accountOf(workspace);
 
   /** @type {Map<number, FakeProcess>} */
   const processes = new Map(
@@ -148,7 +157,10 @@ export function createAttachedForceFixture(input = {}) {
         route: bead.route ?? null,
         status: bead.status,
         labels: bead.labels ?? [],
-        deps: bead.deps ?? []
+        deps: bead.deps ?? [],
+        ...(bead.metadata.awaiting_user === undefined
+          ? {}
+          : { awaiting_user: bead.metadata.awaiting_user })
       };
     },
     async readIssue(/** @type {string} */ id) {
@@ -270,7 +282,8 @@ export function createAttachedForceFixture(input = {}) {
     withTopologyLock: async (
       /** @type {string} */ _repo,
       /** @type {() => Promise<any>} */ work
-    ) => work()
+    ) => work(),
+    ...input.worktree
   };
 
   /** @type {{ bead: any, settings: any }[]} */

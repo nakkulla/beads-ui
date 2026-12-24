@@ -59,6 +59,21 @@ export function waitingSeat(queue, bead_id) {
 }
 
 /**
+ * Whether a Bead can be started by hand: it waits in a lane, or its last run
+ * left a process nobody could confirm gone and gave the seat up. Then a start
+ * is what allows the next run (worker-force-api §2).
+ *
+ * @param {Queue} queue
+ * @param {string} bead_id
+ */
+export function startable(queue, bead_id) {
+  return (
+    waitingSeat(queue, bead_id) !== null ||
+    Object.hasOwn(queue.process_unconfirmed, bead_id)
+  );
+}
+
+/**
  * Every attempt of one Bead, in insertion order.
  *
  * @param {Queue} queue
@@ -121,7 +136,7 @@ export function locateTarget(queue, target, ports = {}) {
         ? missing
         : at(bead_id, target.operation_id ?? null);
     case 'queue_entry':
-      return waitingSeat(queue, bead_id) ? at(bead_id) : missing;
+      return startable(queue, bead_id) ? at(bead_id) : missing;
     case 'prerequisite':
       return waitingSeat(queue, bead_id) || attemptsOf(queue, bead_id).length
         ? at(bead_id)

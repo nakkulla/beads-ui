@@ -2,8 +2,12 @@
  * Forced exits from everything that waits (worker-force-api §3): seats,
  * prerequisites, provider holds, external jobs and unanswered questions.
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { queueFilePath } from '../state-paths.js';
 import {
+  accountOf,
   createAttachedForceFixture,
   stepsOf
 } from './force-attached-fixture.js';
@@ -158,6 +162,176 @@ describe('forced prerequisite skip', () => {
     expect(answer.outcome).toBe('started');
     expect(spawns.map((spawn) => spawn.bead.id)).toEqual(['UI-1']);
   });
+
+  /**
+   * What a run that found its prerequisite open leaves behind: its session,
+   * its work folder, and the promise to check the blockers again.
+   */
+  const LEFT_WAITING = {
+    beads: {
+      'UI-1': {
+        status: 'open',
+        ready: false,
+        blocked: true,
+        labels: ['has:spec']
+      }
+    },
+    worktree: { exists: () => true },
+    git: (/** @type {string[]} */ args) =>
+      args.includes('--abbrev-ref')
+        ? { code: 0, stdout: 'UI-1\n', stderr: '' }
+        : null,
+    queue: (/** @type {string} */ workspace) => ({
+      queue: [{ bead_id: 'UI-1', added_at: 1 }],
+      attempts: {
+        'UI-1-1': attemptRecord({
+          attempt_id: 'UI-1-1',
+          bead_id: 'UI-1',
+          status: 'waiting',
+          cause: 'prerequisite_unmet',
+          cause_detail: {
+            summary: 'UI-7',
+            verify_blockers: true,
+            blockers: [{ id: 'UI-7', rig: 'beads-ui', status: 'open' }],
+            bead_status: null
+          },
+          session_id: 'session-of-the-wait',
+          claude_account: accountOf(workspace),
+          target_base: 'main',
+          model: 'opus',
+          effort: 'high',
+          finished_at: 200
+        })
+      }
+    })
+  };
+
+  /** @param {ReturnType<typeof fixture>} made */
+  function leaveSession(made) {
+    fs.mkdirSync(path.join(made.dir, 'worktrees', 'UI-1'), { recursive: true });
+    const dir = path.join(made.dir, 'home', '.claude', 'projects', 'one');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'session-of-the-wait.jsonl'), '{}\n');
+  }
+
+  test('continues the very session that found the prerequisite open', async () => {
+    const made = fixture(LEFT_WAITING);
+    leaveSession(made);
+    const { force, spawns } = made;
+
+    const answer = await force(
+      { kind: 'prerequisite', bead_id: 'UI-1' },
+      'skip'
+    );
+
+    expect(answer.failure).toBeNull();
+    expect(answer.outcome).toBe('started');
+    expect(answer.steps.at(-1)).toEqual({
+      step: 'resume:attempt UI-1-1',
+      result: 'ok'
+    });
+    expect(spawns.map((spawn) => spawn.settings.resume_session_id)).toEqual([
+      'session-of-the-wait'
+    ]);
+    expect(spawns[0].bead.prompt).toContain('그 선행을 기다리지 말고');
+  });
+
+  test('stands on a question the Bead still carries', async () => {
+    const made = fixture({
+      ...LEFT_WAITING,
+      beads: {
+        'UI-1': {
+          ...LEFT_WAITING.beads['UI-1'],
+          metadata: { awaiting_user: '어느 쪽으로 할까요?' }
+        }
+      }
+    });
+    leaveSession(made);
+
+    const answer = await made.force(
+      { kind: 'prerequisite', bead_id: 'UI-1' },
+      'skip'
+    );
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { reason: 'awaiting_user' }
+    });
+    expect(made.spawns).toEqual([]);
+  });
+});
+
+describe('a work folder whose process nobody could confirm gone', () => {
+  const MARK = {
+    'UI-1': { attempt_id: 'UI-1-1', reason: 'identity_unknown', at: 5 }
+  };
+
+  /** @param {Record<string, unknown>} attempt */
+  function marked(attempt) {
+    return fixture({
+      queue: {
+        queue: [{ bead_id: 'UI-1', added_at: 1 }],
+        attempts: {
+          'UI-1-1': attemptRecord({
+            attempt_id: 'UI-1-1',
+            bead_id: 'UI-1',
+            process_identity: null,
+            finished_at: 200,
+            ...attempt
+          })
+        },
+        process_unconfirmed: MARK
+      }
+    });
+  }
+
+  test.each([
+    {
+      name: 'a resume',
+      attempt: { status: 'paused' },
+      target: { kind: 'attempt', attempt_id: 'UI-1-1' },
+      action: 'resume'
+    },
+    {
+      name: 'a skipped prerequisite',
+      attempt: { status: 'waiting', cause: 'prerequisite_unmet' },
+      target: { kind: 'prerequisite', bead_id: 'UI-1' },
+      action: 'skip'
+    },
+    {
+      name: 'a skipped prerequisite with no attempt left standing',
+      attempt: { status: 'stopped' },
+      target: { kind: 'prerequisite', bead_id: 'UI-1' },
+      action: 'skip'
+    }
+  ])('takes no new run from $name', async ({ attempt, target, action }) => {
+    const { force, queue, spawns } = marked(attempt);
+
+    const answer = await force(/** @type {any} */ (target), action);
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { reason: 'process_unconfirmed' }
+    });
+    expect(spawns).toEqual([]);
+    expect(queue().process_unconfirmed).toEqual(MARK);
+  });
+
+  test('takes one from a start, also when nothing waits in a lane', async () => {
+    const { force, queue, spawns, store, workspace } = marked({
+      status: 'stopped'
+    });
+    store.remove(workspace, {
+      bead_id: 'UI-1',
+      expected_revision: queue().revision
+    });
+
+    const answer = await force(SEAT, 'start');
+
+    expect(answer.failure).toBeNull();
+    expect(spawns).toHaveLength(1);
+    expect(queue().process_unconfirmed).toEqual({});
+  });
 });
 
 describe('forced resume', () => {
@@ -221,6 +395,83 @@ describe('forced resume', () => {
     expect(answer.outcome).toBe('started');
     expect(spawns).toHaveLength(1);
   });
+});
+
+describe('a start a restart cut off', () => {
+  const PAUSED = {
+    queue: {
+      queue: [{ bead_id: 'UI-1', added_at: 1 }],
+      attempts: {
+        'UI-1-1': attemptRecord({
+          attempt_id: 'UI-1-1',
+          bead_id: 'UI-1',
+          status: 'paused',
+          process_identity: null,
+          finished_at: 200
+        })
+      }
+    }
+  };
+
+  /**
+   * Bring the queue file back to the moment the attempt was registered and
+   * nothing after it was written, with that attempt failed since.
+   *
+   * @param {ReturnType<typeof fixture>} made
+   * @param {string} request_id
+   * @param {boolean} step_kept - Whether the step was recorded too.
+   */
+  function cutOff(made, request_id, step_kept) {
+    const file = queueFilePath(made.workspace);
+    const queue = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const record = queue.force_requests[request_id];
+    Object.assign(record, {
+      state: 'running',
+      outcome: null,
+      finished_at: null,
+      history: null,
+      ...(step_kept ? {} : { steps: [] })
+    });
+    for (const attempt of Object.values(queue.attempts)) {
+      if (attempt.status === 'running') {
+        Object.assign(attempt, {
+          status: 'failed',
+          finished_at: 300,
+          resumed_from: 'UI-1-1'
+        });
+      }
+    }
+    fs.writeFileSync(file, JSON.stringify(queue));
+    return made.restart();
+  }
+
+  test.each([
+    { name: 'resume', step_kept: true },
+    { name: 'resume', step_kept: false },
+    { name: 'start', step_kept: false }
+  ])(
+    'is not started again by a resent $name (step kept: $step_kept)',
+    async ({ name, step_kept }) => {
+      const made = fixture(PAUSED);
+      const request_id = 'request-cut-off';
+      const target =
+        name === 'start'
+          ? SEAT
+          : {
+              kind: /** @type {const} */ ('attempt'),
+              attempt_id: 'UI-1-1'
+            };
+      await made.force(target, name, { request_id });
+      const later = cutOff(made, request_id, step_kept);
+
+      const again = await later.force(target, name, { request_id });
+
+      expect(again.outcome).toBe('started');
+      expect(again.steps).toHaveLength(1);
+      expect(made.spawns).toHaveLength(1);
+      expect(Object.keys(later.queue().attempts)).toHaveLength(2);
+    }
+  );
 });
 
 describe('forced provider release', () => {
@@ -295,6 +546,50 @@ describe('forced external wait exits', () => {
     expect(answer.outcome).toBe('applied');
     expect(stop).toHaveBeenCalled();
     expect(queue().attempts['UI-1-1']).toMatchObject({ status: 'stopped' });
+  });
+
+  test.each([
+    { target: { kind: 'external_wait', wait_id: WAIT_ID }, action: 'end' },
+    { target: { kind: 'external_wait', wait_id: WAIT_ID }, action: 'resume' },
+    { target: { kind: 'attempt', attempt_id: 'UI-1-1' }, action: 'end' },
+    { target: { kind: 'attempt', attempt_id: 'UI-1-1' }, action: 'resume' }
+  ])(
+    'fails $target.kind $action when the key stays on the Bead',
+    async ({ target, action }) => {
+      const { force, queue, spawns, stop } = waitingFixture();
+      stop.mockResolvedValue(
+        /** @type {any} */ ({ status: 500, error: 'bead_write_failed' })
+      );
+
+      const answer = await force(/** @type {any} */ (target), action);
+
+      expect(answer).toMatchObject({
+        outcome: 'failed',
+        failure: {
+          step: `end:external_wait ${WAIT_ID}`,
+          reason: 'bead_write_failed'
+        }
+      });
+      expect(queue().attempts['UI-1-1'].status).toBe('waiting');
+      expect(spawns).toEqual([]);
+    }
+  );
+
+  test('ends an attempt whose wait was already released', async () => {
+    const { force, stop } = waitingFixture();
+    stop.mockResolvedValue(
+      /** @type {any} */ ({ status: 409, error: 'invalid_stage' })
+    );
+
+    const answer = await force(
+      { kind: 'attempt', attempt_id: 'UI-1-1' },
+      'end'
+    );
+
+    expect(stepsOf(answer)).toEqual([
+      `end:external_wait ${WAIT_ID} → skipped`,
+      'end:attempt UI-1-1 → ok'
+    ]);
   });
 
   test('goes on without waiting for the job', async () => {

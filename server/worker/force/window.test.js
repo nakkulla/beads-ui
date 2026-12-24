@@ -123,6 +123,59 @@ describe('operations of one Bead', () => {
     ).toEqual(['end']);
   });
 
+  /** What an `end` leaves that found no process it could identify. */
+  const unconfirmedFixture = () =>
+    keep(
+      createAttachedForceFixture({
+        queue: {
+          attempts: {
+            'UI-1-1': running({
+              status: 'stopped',
+              process_identity: null,
+              started_at: null,
+              finished_at: 200
+            })
+          },
+          process_unconfirmed: {
+            'UI-1': { attempt_id: 'UI-1-1', reason: 'identity_unknown', at: 5 }
+          }
+        }
+      })
+    );
+
+  test('offers to look again and to start after an end nobody could confirm', () => {
+    const made = unconfirmedFixture();
+
+    const names = namesOf(windowOf(made, BEAD));
+
+    expect(names).toContain('attempt.end');
+    expect(names).toContain('queue_entry.start');
+    expect(names).not.toContain('queue_entry.remove');
+  });
+
+  test('takes both of them from the row it lists as a leftover', async () => {
+    const outcomes = [];
+    for (const wanted of ['end', 'start']) {
+      const made = unconfirmedFixture();
+      const [{ subject }] = windowOf(made, null).leftovers;
+      const option = windowOf(made, subject).options.find(
+        ({ action }) => action === wanted
+      );
+
+      const answer = await made.force(
+        /** @type {any} */ (option).target,
+        wanted
+      );
+
+      outcomes.push([wanted, answer.outcome, made.spawns.length]);
+    }
+
+    expect(outcomes).toEqual([
+      ['end', 'applied', 0],
+      ['start', 'started', 1]
+    ]);
+  });
+
   test('names the PR and commit it saw for a merge', () => {
     const made = keep(
       createAttachedForceFixture({

@@ -11,7 +11,11 @@
  * @import { ForceRun } from './run.js'
  */
 import { isImplementationAttempt } from '../../../app/utils/active-attempts.js';
-import { endAttempts } from './attempts.js';
+import {
+  endAttempts,
+  releaseExternalWait,
+  stopExternalWait
+} from './attempts.js';
 import { clearDiscard } from './beads.js';
 import { clearConversations } from './conversations.js';
 import { ForceFailure } from './run.js';
@@ -155,6 +159,39 @@ async function returnToQuestion(ctx, run, attempt, question) {
 }
 
 /**
+ * Whether this very request already started an attempt, before a restart cut
+ * off its answer. The attempt names the request from its first write, so it is
+ * found also when the step that started it was never recorded. How that attempt
+ * went since is not this request's to repeat.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @returns {Promise<boolean>}
+ */
+async function startedBefore(ctx, run) {
+  const recorded = run.record.steps.some(
+    (step) => step.result === 'ok' && typeof step.data?.attempt_id === 'string'
+  );
+  if (recorded) {
+    return true;
+  }
+  const attempt = attemptsOf(
+    ctx.store.snapshot(ctx.workspace),
+    /** @type {string} */ (ctx.bead_id)
+  ).find((item) => item.force_request === ctx.request.request_id);
+  if (!attempt) {
+    return false;
+  }
+  await run.step(
+    attempt.resumed_from
+      ? `resume:attempt ${attempt.resumed_from}`
+      : `start:bead ${attempt.bead_id}`,
+    () => ({ data: { attempt_id: attempt.attempt_id } })
+  );
+  return true;
+}
+
+/**
  * Continue the newest attempt of a line now, or take the person back to the
  * question it stands on.
  *
@@ -164,6 +201,9 @@ async function returnToQuestion(ctx, run, attempt, question) {
  * @returns {Promise<'applied'|'started'>}
  */
 async function continueAttempt(ctx, run, attempt_id) {
+  if (await startedBefore(ctx, run)) {
+    return 'started';
+  }
   const bead_id = /** @type {string} */ (ctx.bead_id);
   // The attempt a person points at may already have been continued. Its newest
   // continuation is the one there is to go on with.
@@ -196,10 +236,12 @@ async function continueAttempt(ctx, run, attempt_id) {
   }
   await clearDiscard(ctx, run, bead_id);
   await clearConversations(ctx, run, bead_id);
+  await releaseExternalWait(ctx, run, current);
   await run.step(`resume:attempt ${current.attempt_id}`, async () => {
     const resumed = await schedulerOf(ctx, 'forceResume').forceResume(
       ctx.workspace,
-      current.attempt_id
+      current.attempt_id,
+      ctx.request.request_id
     );
     if (!resumed.ok) {
       throw new ForceFailure(resumed.reason);
@@ -221,15 +263,40 @@ export function resumeAttempt(ctx, run) {
 }
 
 /**
- * Start a Bead now. An attempt of it that still stands is continued instead of
- * run beside: two runs of one Bead share one work folder.
+ * `start`: run a Bead now. Asking for this by name is also what lifts the mark
+ * a closed attempt left when nobody could say whether its process is gone
+ * (worker-force-api §2). No other way on lifts it: they start nothing in that
+ * work folder until this one, or an `end` that confirmed the end.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
  * @returns {Promise<'applied'|'started'>}
  */
-export async function startBead(ctx, run) {
+export function startSeat(ctx, run) {
+  return startBead(ctx, run, { lifts: true });
+}
+
+/**
+ * Start a Bead. An attempt of it that still stands is continued instead of run
+ * beside: two runs of one Bead share one work folder.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {{ lifts?: boolean }} [options] - `lifts` when the request may take
+ * the unconfirmed process mark away.
+ * @returns {Promise<'applied'|'started'>}
+ */
+async function startBead(ctx, run, { lifts = false } = {}) {
+  if (await startedBefore(ctx, run)) {
+    return 'started';
+  }
   const bead_id = /** @type {string} */ (ctx.bead_id);
+  const marks = ctx.store.snapshot(ctx.workspace).process_unconfirmed;
+  if (lifts && Object.hasOwn(marks, bead_id)) {
+    await run.step(`lift:process_unconfirmed ${bead_id}`, () => {
+      ctx.store.clearProcessUnconfirmed(ctx.workspace, bead_id);
+    });
+  }
   const latest = latestImplementation(ctx, bead_id);
   if (
     latest &&
@@ -248,7 +315,8 @@ export async function startBead(ctx, run) {
   await run.step(`start:bead ${bead_id}`, async () => {
     const started = await schedulerOf(ctx, 'forceStart').forceStart(
       ctx.workspace,
-      bead_id
+      bead_id,
+      ctx.request.request_id
     );
     if (!started.ok) {
       throw new ForceFailure(started.reason);
@@ -325,19 +393,7 @@ export async function endExternalWait(ctx, run) {
     ctx.workspace,
     wait_id
   )?.owner;
-  await run.step(`end:external_wait ${wait_id}`, async () => {
-    const stopped = await ctx.runtime.externalWait.stop(
-      ctx.workspace,
-      wait_id,
-      bead_id
-    );
-    if (stopped?.error === 'bead_write_failed') {
-      throw new ForceFailure('bead_write_failed');
-    }
-    return stopped?.error
-      ? { result: 'skipped', reason: stopped.error }
-      : undefined;
-  });
+  await stopExternalWait(ctx, run, bead_id, wait_id);
   if (
     owner?.kind === 'worker' &&
     ctx.store.snapshot(ctx.workspace).attempts[owner.attempt_id]?.status ===

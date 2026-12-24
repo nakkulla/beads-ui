@@ -28,7 +28,7 @@ import {
   resumeAttempt,
   resumeExternalWait,
   skipPrerequisite,
-  startBead
+  startSeat
 } from './waits.js';
 
 /** @type {Readonly<Record<string, ForceExitWork>>} */
@@ -41,7 +41,7 @@ export const FORCE_ACTIONS = Object.freeze({
   'bead.fail': fixForBead,
   'bead.skip': fixForBead,
   'queue_entry.remove': removeSeat,
-  'queue_entry.start': startBead,
+  'queue_entry.start': startSeat,
   'prerequisite.skip': skipPrerequisite,
   'provider_hold.release': releaseProviderHold,
   'review_hold.release': releaseReviewHold,

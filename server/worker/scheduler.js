@@ -2265,8 +2265,8 @@ function unsettledAnswerAt(record) {
  *   disposeStaleResidue: (workspace: string, bead_id: string, observation: WorktreeObservation, resume_attempt: Attempt|null, cut_base: string) => Promise<any>,
  *   stop: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   forceEnd: (workspace: string, attempt_id: string) => Promise<{ ok: true, state: 'closed'|'ended'|'gone'|'unconfirmed', reason?: string }|{ ok: false, reason: string }>,
- *   forceStart: (workspace: string, bead_id: string) => Promise<{ ok: true, attempt_id: string }|{ ok: false, reason: string }>,
- *   forceResume: (workspace: string, attempt_id: string) => Promise<{ ok: true, attempt_id: string|null, fresh?: string }|{ ok: false, reason: string }>,
+ *   forceStart: (workspace: string, bead_id: string, force_request?: string) =>Promise<{ ok: true, attempt_id: string }|{ ok: false, reason: string }>,
+ *   forceResume: (workspace: string, attempt_id: string, force_request?: string) =>Promise<{ ok: true, attempt_id: string|null, fresh?: string }|{ ok: false, reason: string }>,
  *   provenIdentityOf: (workspace: string, attempt: any) => { identity: { pid: number, pgid: number, started_at: number }, exact: boolean }|null,
  *   stopReviewSessionProcess: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   pause: (workspace: string, attempt_id: string, options?: { require_durable?: boolean }) => Promise<{ ok: boolean, reason?: string }>,
@@ -29217,11 +29217,12 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} bead_id
    * @param {LaneLaunchLease|null} reservation
-   * @param {{ parked_from?:string, stale_work?: StaleResidue, stale_rechecked?: boolean, runner_change?: Attempt, prerequisite_retry?: PrerequisiteRetry, retry_source?: any, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null }, force?: boolean }} [options]
+   * @param {{ parked_from?:string, stale_work?: StaleResidue, stale_rechecked?: boolean, runner_change?: Attempt, prerequisite_retry?: PrerequisiteRetry, retry_source?: any, retry?: { cause: string, attempts: number, max?: number, origin_attempt_id?: string|null }, force?: boolean, force_request?: string }} [options]
    * `retry` continues an env backoff ladder (2026-08-28 worker-failure-tiers
    * spec §3.3): the new attempt carries the lineage's origin and rung count.
    * `force` is a person's forced start (worker-force-api §3): prerequisites, a
-   * repair wait and a provider hold do not turn it away.
+   * repair wait and a provider hold do not turn it away. `force_request` names
+   * that request on the attempt it makes.
    */
   async function dispatch(
     workspace,
@@ -30225,6 +30226,9 @@ export function createScheduler(deps) {
           repo: snap.repo,
           target_base: snap.target_base,
           base_oid: wt.base_oid,
+          ...(options.force_request
+            ? { force_request: options.force_request }
+            : {}),
           ...(restart_from ? { resumed_from: restart_from } : {}),
           ...(options.parked_from &&
           dispatch_snapshot.attempts[options.parked_from]?.worker_decision
@@ -33521,7 +33525,9 @@ export function createScheduler(deps) {
           ? `이전 무인 세션이 대기 · recovery:provider로 끝났고 예약된 대기 시간이 지났다(bead ${bead_id}). 공급자·사용량 조건이 풀렸는지 먼저 확인하라. 여전히 막혀 있으면 같은 결과 줄 대기 · recovery:provider로 끝내라.`
           : prior_status === 'prerequisite_return'
             ? `이전 무인 세션이 선행 대기(blocks)로 끝났고 그 선행이 닫혔다(bead ${bead_id}).`
-            : `이전 무인 세션이 완료 전에 중단되어 attempt가 실패로 남았다(bead ${bead_id}).`;
+            : prior_status === 'prerequisite_skipped'
+              ? `이전 무인 세션이 선행 대기(blocks)로 끝났고, 사용자가 그 선행을 기다리지 말고 이어서 진행하라고 요청했다(bead ${bead_id}). 선행은 아직 닫히지 않았을 수 있다. 같은 선행 때문에 다시 대기로 끝내지 마라.`
+              : `이전 무인 세션이 완료 전에 중단되어 attempt가 실패로 남았다(bead ${bead_id}).`;
     const ancestor = facts
       ? [
           `이전 attempt ${facts.prior_attempt_id}는 ${facts.cause}로 끝났다(exec_receipt=${facts.exec_receipt ?? '없음'}, impl_review=${facts.impl_review ?? '없음'}).`,
@@ -34740,7 +34746,7 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
+   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, force_request?: string, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -35549,7 +35555,9 @@ export function createScheduler(deps) {
         continuation.auto_resume_kind === 'provider_wait'
           ? 'provider_wait'
           : prerequisite_return
-            ? 'prerequisite_return'
+            ? forced
+              ? 'prerequisite_skipped'
+              : 'prerequisite_return'
             : (prior.status ?? null),
         ancestor_facts && resolved.handoff_instructions
           ? { ...ancestor_facts, prior_final_message: null }
@@ -35574,6 +35582,8 @@ export function createScheduler(deps) {
     };
     const result = await relaunchFromAttempt(workspace, prior, {
       prompt,
+      force: forced,
+      force_request: continuation.force_request,
       technical_recovery: continuation.technical_recovery,
       prerequisite_retry: continuation.prerequisite_retry,
       before_registration_retry: checked_return
@@ -38126,18 +38136,29 @@ export function createScheduler(deps) {
     }
     if (
       isPrerequisiteWaitAttempt(prior) &&
-      (prior.cause_detail?.tool_fix_id || requiresPrerequisites(prior)) &&
-      (!bead_snapshot.ready ||
-        bead_snapshot.blocked ||
+      (prior.cause_detail?.tool_fix_id || requiresPrerequisites(prior))
+    ) {
+      // A forced resume passes the prerequisite and nothing else of what this
+      // return needs (worker-force-api §3 `skip`).
+      if (
+        (options.force !== true &&
+          (!bead_snapshot.ready || bead_snapshot.blocked)) ||
         bead_snapshot.status !== 'open' ||
-        Object.hasOwn(bead_snapshot, 'awaiting_user') ||
         prerequisiteSource(
           deps.store.snapshot(workspace),
           bead_id,
           options.prerequisite_retry
-        )?.attempt_id !== prior.attempt_id)
-    ) {
-      return { ok: false, reason: 'prerequisite_unmet' };
+        )?.attempt_id !== prior.attempt_id
+      ) {
+        return { ok: false, reason: 'prerequisite_unmet' };
+      }
+      if (Object.hasOwn(bead_snapshot, 'awaiting_user')) {
+        return {
+          ok: false,
+          reason:
+            options.force === true ? 'awaiting_user' : 'prerequisite_unmet'
+        };
+      }
     }
     const lane_mismatch = provider_wait_resume
       ? laneMismatchOf(prior, bead_snapshot)
@@ -39243,7 +39264,10 @@ export function createScheduler(deps) {
       serial_lease.release();
       return { ok: false, reason: '선행 인계 기록 미확인' };
     }
-    const checked = await launchPrerequisites(workspace, saved_child ?? prior);
+    const checked =
+      options.force === true
+        ? null
+        : await launchPrerequisites(workspace, saved_child ?? prior);
     if (checked && !checked.ok) {
       serial_lease.release();
       return checked;
@@ -39423,6 +39447,9 @@ export function createScheduler(deps) {
       serial_lane_id: final_lane_id,
       quickfix_lane,
       resumed_from: failure_resume ? null : attempt_id,
+      ...(options.force_request
+        ? { force_request: options.force_request }
+        : {}),
       ...(requests?.length ? { prerequisite_requests: requests } : {}),
       ...(options.agy_review?.review.codex_review
         ? {
@@ -45528,11 +45555,6 @@ export function createScheduler(deps) {
       notifyChanged(workspace);
       return { ok: false, reason: process_state.reason };
     }
-    if (attempt.status === 'waiting' && attempt.cause === 'external_job') {
-      // Only the key that would refuse the Bead's next admission; the remote
-      // job is left running and a stale record never keeps the attempt open.
-      await stopExternalWaitOf(workspace, attempt);
-    }
     const entry = running.get(attempt_id);
     if (entry) {
       stopped.add(attempt_id);
@@ -45602,20 +45624,25 @@ export function createScheduler(deps) {
    * Start a run of a Bead now because a person asked (worker-force-api §3
    * `start`). Prerequisites, provider holds, lane order and the slot count do
    * not hold it back; admission, the claim and the worktree are checked as for
-   * any launch, and a Bead that is already closed is not started.
+   * any launch, and a Bead that is already closed is not started. Neither is
+   * one whose work folder may still have a process: only the caller knows
+   * whether the person took that on.
    *
    * @param {string} workspace
    * @param {string} bead_id
+   * @param {string} [force_request] - The request, named on the new attempt.
    * @returns {Promise<{ ok: true, attempt_id: string }|{ ok: false, reason: string }>}
    */
-  async function forceStart(workspace, bead_id) {
+  async function forceStart(workspace, bead_id, force_request) {
     if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
       return { ok: false, reason: 'human_wait' };
+    }
+    if (deps.store.launchBlocked?.(workspace, bead_id)) {
+      return { ok: false, reason: PROCESS_UNCONFIRMED };
     }
     if (claimed.has(bead_id)) {
       return { ok: false, reason: 'bead_running' };
     }
-    deps.store.clearProcessUnconfirmed(workspace, bead_id);
     deps.store.clearAdmission(workspace, bead_id);
     forceFreeLane(workspace, bead_id);
     const before = deps.store.snapshot(workspace).attempts;
@@ -45624,7 +45651,7 @@ export function createScheduler(deps) {
     /** @type {string|null} */
     let skipped;
     try {
-      await dispatch(workspace, bead_id, null, { force: true });
+      await dispatch(workspace, bead_id, null, { force: true, force_request });
     } finally {
       skipped = retry_skip_watch.get(bead_id) ?? null;
       retry_skip_watch.delete(bead_id);
@@ -45651,27 +45678,33 @@ export function createScheduler(deps) {
   /**
    * Continue an attempt now because a person asked (worker-force-api §3
    * `resume`). The caller already settled that no unanswered question stands
-   * on it. An attempt whose session cannot be continued starts the Bead again.
+   * on it, and ended the external wait it stood on. An attempt whose session
+   * cannot be continued starts the Bead again.
    *
    * @param {string} workspace
    * @param {string} attempt_id
+   * @param {string} [force_request] - The request, named on the new attempt.
    * @returns {Promise<{ ok: true, attempt_id: string|null, fresh?: string }|{ ok: false, reason: string }>}
    */
-  async function forceResume(workspace, attempt_id) {
+  async function forceResume(workspace, attempt_id, force_request) {
     const attempt = deps.store.snapshot(workspace).attempts?.[attempt_id];
     if (!attempt) {
       return { ok: false, reason: 'attempt_not_found' };
     }
     const { bead_id } = attempt;
-    deps.store.clearProcessUnconfirmed(workspace, bead_id);
-    forceFreeLane(workspace, bead_id);
-    if (attempt.status === 'waiting' && attempt.cause === 'external_job') {
-      await stopExternalWaitOf(workspace, attempt);
+    // Before the seat is moved: a request turned away here starts nothing.
+    if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
+      return { ok: false, reason: 'human_wait' };
     }
+    if (deps.store.launchBlocked?.(workspace, bead_id)) {
+      return { ok: false, reason: PROCESS_UNCONFIRMED };
+    }
+    forceFreeLane(workspace, bead_id);
     const resumed = await resume(workspace, attempt_id, {
       continuation: 'auto',
       job_retry_authorized: true,
-      force: true
+      force: true,
+      force_request
     });
     if (resumed.ok) {
       return { ok: true, attempt_id: resumed.attempt_id ?? null };
@@ -45680,7 +45713,7 @@ export function createScheduler(deps) {
     if (!FORCE_FRESH_REASONS.has(reason)) {
       return { ok: false, reason };
     }
-    const started = await forceStart(workspace, bead_id);
+    const started = await forceStart(workspace, bead_id, force_request);
     return started.ok ? { ...started, fresh: reason } : started;
   }
 

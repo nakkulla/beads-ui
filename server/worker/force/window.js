@@ -19,7 +19,7 @@ import { isBeadlessRowKey, repoOperationRowKey } from '../resolve-session.js';
 import { cleanupStepOf, executionScope, liveExecutions } from './executions.js';
 import { coveredActions, forceExit } from './exits.js';
 import { currentOperation } from './repo-operations.js';
-import { attemptsOf, waitingSeat } from './targets.js';
+import { attemptsOf, startable, waitingSeat } from './targets.js';
 
 /**
  * What a row, or a line of the leftovers, stands for.
@@ -268,6 +268,8 @@ function beadOptions(facts, bead_id) {
   const attempts = openAttempts(queue, bead_id);
   const seat = waitingSeat(queue, bead_id);
   const own = new Set(attempts.map(({ attempt }) => attempt.attempt_id));
+  const mark = queue.process_unconfirmed[bead_id];
+  const unconfirmed = mark && queue.attempts[mark.attempt_id] ? mark : null;
   const options = [
     ...attempts.flatMap(({ attempt, leaf }) =>
       offer(
@@ -276,16 +278,31 @@ function beadOptions(facts, bead_id) {
         { kind: 'attempt', attempt_id: attempt.attempt_id },
         leaf
           ? (coveredActions('attempt_status', attempt.status) ?? []).filter(
-              (action) => action !== 'end' || attempt.status !== 'stopped'
+              (action) =>
+                action !== 'end' ||
+                attempt.status !== 'stopped' ||
+                unconfirmed?.attempt_id === attempt.attempt_id
             )
           : ['end']
       )
     ),
-    ...(seat
-      ? offer(facts, '대기 자리', { kind: 'queue_entry', bead_id }, [
-          'start',
-          'remove'
-        ])
+    // A closed attempt whose process nobody could confirm gone: look again, or
+    // take it on and start.
+    ...(unconfirmed && !own.has(unconfirmed.attempt_id)
+      ? offer(
+          facts,
+          `시도 ${unconfirmed.attempt_id} · 종료 미확인`,
+          { kind: 'attempt', attempt_id: unconfirmed.attempt_id },
+          ['end']
+        )
+      : []),
+    ...(startable(queue, bead_id)
+      ? offer(
+          facts,
+          seat ? '대기 자리' : '종료 미확인으로 막힌 실행',
+          { kind: 'queue_entry', bead_id },
+          seat ? ['start', 'remove'] : ['start']
+        )
       : []),
     ...((seat && queue.admission[bead_id]?.reason === 'prerequisite_unmet') ||
     attempts.some(

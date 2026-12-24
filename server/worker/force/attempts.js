@@ -52,6 +52,54 @@ export function attemptStanding(attempt) {
 }
 
 /**
+ * Stop observing one external job and take its key off the Bead. The key is
+ * what refuses the Bead's next admission, so one that could not be read or
+ * written fails the request. The remote job is left running.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ * @param {string} wait_id
+ */
+export async function stopExternalWait(ctx, run, bead_id, wait_id) {
+  await run.step(`end:external_wait ${wait_id}`, async () => {
+    const service = ctx.runtime?.externalWait;
+    if (typeof service?.stop !== 'function') {
+      throw new ForceFailure('worker_not_attached');
+    }
+    const stopped = await service.stop(ctx.workspace, wait_id, bead_id);
+    if (['bead_write_failed', 'not_found'].includes(stopped?.error)) {
+      throw new ForceFailure(stopped.error);
+    }
+    // Any other answer says the key is gone or names another wait.
+    return stopped?.error
+      ? { result: 'skipped', reason: 'already_released' }
+      : undefined;
+  });
+}
+
+/**
+ * End the external wait an attempt stands on, before the attempt itself is
+ * ended or continued. An attempt closed first would leave nobody to ask again
+ * for a wait that could not be released.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {Attempt} attempt
+ */
+export async function releaseExternalWait(ctx, run, attempt) {
+  if (attempt.status !== 'waiting' || attempt.cause !== 'external_job') {
+    return;
+  }
+  const wait_id =
+    ctx.runtime?.externalWaitStore?.findByBead?.(ctx.workspace, attempt.bead_id)
+      ?.wait_id ?? /** @type {any} */ (attempt.cause_detail)?.wait_id;
+  if (typeof wait_id === 'string') {
+    await stopExternalWait(ctx, run, attempt.bead_id, wait_id);
+  }
+}
+
+/**
  * End one attempt: its process first, by the identity its own records prove,
  * then the record.
  *
@@ -60,14 +108,27 @@ export function attemptStanding(attempt) {
  * @param {string} attempt_id
  */
 async function endOne(ctx, run, attempt_id) {
+  const standing = ctx.store.snapshot(ctx.workspace).attempts[attempt_id];
+  if (standing) {
+    await releaseExternalWait(ctx, run, standing);
+  }
   await run.step(`end:attempt ${attempt_id}`, async () => {
     const scheduler = ctx.att?.scheduler;
     if (typeof scheduler?.forceEnd !== 'function') {
-      const attempt = ctx.store.snapshot(ctx.workspace).attempts[attempt_id];
-      if (!attempt || CLOSED_STATUSES.has(String(attempt.status))) {
+      const queue = ctx.store.snapshot(ctx.workspace);
+      const attempt = queue.attempts[attempt_id];
+      const unconfirmed =
+        queue.process_unconfirmed[attempt?.bead_id]?.attempt_id === attempt_id;
+      if (
+        !unconfirmed &&
+        (!attempt || CLOSED_STATUSES.has(String(attempt.status)))
+      ) {
         return { result: 'skipped', reason: 'already_closed' };
       }
-      if (attemptStanding(attempt) && attempt.status !== 'paused') {
+      if (
+        unconfirmed ||
+        (attemptStanding(attempt) && attempt.status !== 'paused')
+      ) {
         // Nothing here can look at the process, so nothing here may say it
         // is over.
         throw new ForceFailure('worker_not_attached');
