@@ -1660,16 +1660,21 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   deployment wait keeps its place and `continuity`, and only `hub_phase` becomes
   `closed`. For `work`, `conversation`, `pausing` and `resuming` the server asks
   the hub's `worker status` who closed the window, and only once the pane is
-  gone or the runner left a receipt. `closed_by: 'user'` ends the attempt as a
-  pause with a closed window (`status: 'paused'`, no `cause`): the slot returns,
-  a resume being prepared is dropped, and nothing but a person's resume
-  continues it. A delivery the issue already proves still settles as that
-  delivery. `closed_by: 'unconfirmed'` or a failed lookup keeps
-  `hub_phase: 'recovery_wait'` without a retry. Without the field, as from an
-  older hub, the ordinary recovery and retry apply. The worktree, branch and
-  transcript are kept in every case. A turn or question that a person starts in
-  a finished window is left alone while its close stays reserved; only a pause
-  and a withdrawal interrupt a turn.
+  gone or the runner left a receipt. It asks the same for a wait that a failed
+  resume fell back to, and before it goes on by itself after a stop it had asked
+  for (a provider refusal or an account change). `closed_by: 'user'` ends the
+  attempt as a pause with a closed window (`status: 'paused'`, no `cause`): the
+  slot returns, `wait` and `stop_id` stay, a resume being prepared is dropped
+  with its permission, and nothing but a person's resume continues it. A
+  delivery the issue already proves, or a result line the window was being ended
+  for, still settles as that. `closed_by: 'unconfirmed'` or a failed lookup
+  keeps `hub_phase: 'recovery_wait'` without a retry. Without the field, as from
+  an older hub, the ordinary recovery and retry apply and a pause asked of a
+  wait becomes a pause. A resume that only waited for its slot still moves to
+  the closed wait. A restart between the two records of a close or a pause
+  finishes both. The worktree, branch and transcript are kept in every case. A
+  turn or question that a person starts in a finished window is left alone while
+  its close stays reserved; only a pause and a withdrawal interrupt a turn.
 - `discord_delivery` has a `state` of `pending`, `sent`, `failed` or `unknown`
   and an optional confirmed thread `url`. The GET response from
   `/api/worker/notice-owner/cutover` preserves the legacy fields and adds
@@ -1706,10 +1711,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `reply_text_sha256` and `reply_current`, and the window must be `paused` or
   `pausing` on that question, turn and choice with no earlier answer. The answer
   is stored as a decision and delivered once after the resume with
-  `evidence_ref: 'telegram:<receipt>'`. `GET /api/worker/session-reply/status`
-  with `root_dir`, `event_id`, `channel=telegram` and `receipt` reads the same
-  reply again and answers 404 for a receipt it never stored. An accepted answer
-  stays `accepted: true` after the resume.
+  `evidence_ref: 'telegram:<receipt>'`, once `worker delivery-status` lists this
+  reservation as `accepted`. While that is `unknown` or cannot be read, the
+  decision is kept and not sent. It is never sent as the late answer of a
+  `closed_unanswered` question. A question that interrupted a stop is answered
+  in `conversation`, and the stop with its `wait` and `stop_id` stands again
+  once the question is gone. `GET /api/worker/session-reply/status` with
+  `root_dir`, `event_id`, `channel=telegram` and `receipt` reads the same reply
+  again and answers 404 for a receipt it never stored. An accepted answer stays
+  `accepted: true` after the resume, unless the hub ended the reservation before
+  it was sent.
 - `worker-attempt-pause` payload: `{ attempt_id, require_durable? }` — pauses
   (⏸) a running attempt while preserving its resumable state. On a closed wait
   whose reserved resume has not started, a plain pause ends the reservation with

@@ -286,6 +286,20 @@ export function owedPersonResume(row) {
 }
 
 /**
+ * Whether a stop still waits only because the resume of it failed. Preparing a
+ * resume clears `owner_verified` and only a verified one sets it again, so a
+ * reservation that just waited for its slot never counts, whatever `reason`
+ * said last.
+ *
+ * @param {any} row
+ */
+export function resumeFellBack(row) {
+  return (
+    row.phase === 'waiting' && row.owner_verified === false && !!owedResume(row)
+  );
+}
+
+/**
  * What a stop is about, whatever its record waits for right now.
  *
  * @param {any} row
@@ -426,9 +440,10 @@ function acceptsHandoff(row, handoff) {
  * only status with that same request id may advance the state. `authorize`
  * answers true, or false or the token that says what it could not confirm.
  * `onlyCompacted` says whether the session did nothing but compact itself
- * between two cursors.
+ * between two cursors. `reservation` says what became of the hub's reservation
+ * for a stored Telegram answer.
  *
- * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,reservation?:(decision:any)=>Promise<'accepted'|'ended'|'unknown'>,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
  */
 export function createWorkerSession(deps) {
   const { root_dir, store, hub } = deps;
@@ -743,9 +758,14 @@ export function createWorkerSession(deps) {
     if (input.resume && row.phase === 'paused' && !row.close_reason) {
       row.paused = false;
       row.phase =
-        !row.wait && (row.question_id || row.return_to === 'conversation')
+        row.question_id || (!row.wait && row.return_to === 'conversation')
           ? 'conversation'
           : 'waiting';
+      if (row.question_id && row.wait) {
+        // The hub answers only in a conversation. The stop that this question
+        // interrupted stands again once the question is gone.
+        row.return_to = 'waiting';
+      }
       if (row.phase !== 'conversation' && !row.wait) {
         // This resume names no permission, so an earlier one has lapsed.
         delete row.grant;
@@ -1218,6 +1238,14 @@ export function createWorkerSession(deps) {
       event_id: current.event_id,
       choices: current.choices
     });
+    if (
+      !question &&
+      row.phase === 'conversation' &&
+      row.return_to === 'waiting'
+    ) {
+      row.phase = 'waiting';
+      row.return_to = 'conversation';
+    }
     if (input.bind_question) {
       return save();
     }
@@ -1234,7 +1262,9 @@ export function createWorkerSession(deps) {
         ) &&
         (decision.question_state === undefined ||
           decision.question_state === row.question_state ||
-          (row.agent === 'codex' &&
+          // The hub types a late answer only for Discord.
+          (decision.channel !== 'telegram' &&
+            row.agent === 'codex' &&
             decision.event_id === row.event_id &&
             decision.question_state === 'open' &&
             row.question_state === 'closed_unanswered')) &&
@@ -1264,11 +1294,6 @@ export function createWorkerSession(deps) {
       row.decision = decision;
       row.refused = null;
       save();
-      if (decision.channel === 'telegram' && !row.paused) {
-        // The hub sends only an answer it knows as accepted, and it learns of
-        // this one when it next reads the window.
-        return answer(null);
-      }
     }
     /**
      * @param {string} operation
@@ -1430,6 +1455,22 @@ export function createWorkerSession(deps) {
       if (row.decision && !row.answered) {
         if (deps.canAnswer?.(latest(id)) === false) {
           return save('observe_only');
+        }
+        if (row.decision.channel === 'telegram') {
+          // The hub types only an answer it knows as accepted and refuses any
+          // other for good. It learns of this one when it reads the window,
+          // and that lookup can fail while the read succeeds.
+          const held =
+            (await deps.reservation?.(row.decision).catch(() => null)) ||
+            'unknown';
+          if (held === 'ended') {
+            row.refused_answer_ref = row.decision.evidence_ref;
+            row.decision = null;
+            return save('question_changed');
+          }
+          if (held !== 'accepted') {
+            return save('unconfirmed');
+          }
         }
         return perform('answer', { ...row.decision, source: 'user' });
       }

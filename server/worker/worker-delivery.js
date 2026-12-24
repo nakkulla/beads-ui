@@ -737,6 +737,39 @@ export function createWorkerDelivery(deps) {
     };
   }
   /**
+   * What became of the hub's reservation for a stored Telegram answer. One
+   * that ended can no longer be sent, and its receipt says so from then on.
+   *
+   * @param {any} decision
+   * @returns {Promise<'accepted'|'ended'|'unknown'>}
+   */
+  async function reservation(decision) {
+    const { event_id } = decision;
+    const result = await delivery({ id: event_id }).catch(() => null);
+    const event = result?.ok
+      ? result.events?.find((/** @type {any} */ item) => item.id === event_id)
+      : null;
+    if (!event) {
+      return 'unknown';
+    }
+    const held =
+      event.reply_channel === decision.channel &&
+      event.reply_receipt === decision.receipt;
+    if (held && ['accepted', 'unknown'].includes(event.reply)) {
+      return event.reply;
+    }
+    const file = replyFile(decision);
+    const receipt = privateRecord(file);
+    if (receipt) {
+      savePrivate(file, {
+        ...replyName(decision),
+        accepted: false,
+        binding: receipt.binding
+      });
+    }
+    return 'ended';
+  }
+  /**
    * @param {any} data
    * @param {any} event
    */
@@ -1015,7 +1048,7 @@ export function createWorkerDelivery(deps) {
         question_state: data.question_state,
         event_id,
         ...(telegram
-          ? { channel: data.channel }
+          ? { channel: data.channel, receipt }
           : {
               reply_id,
               user_id: data.user_id,
@@ -1046,6 +1079,7 @@ export function createWorkerDelivery(deps) {
     question,
     reply,
     replyStatus,
+    reservation,
     freeze: transition.freeze,
     prepare: transition.prepare,
     /** @param {(id:string,input:import('./worker-session.js').Intent)=>Promise<{ok:boolean,reason?:string}>} handler */

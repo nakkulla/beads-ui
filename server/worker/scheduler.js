@@ -522,6 +522,7 @@ import {
   linkedFixes,
   originalWait,
   owedPersonResume,
+  resumeFellBack,
   resumeGrant,
   sessionQuiescent
 } from './worker-session.js';
@@ -2427,6 +2428,7 @@ export function createScheduler(deps) {
               delivery.state() === 'active'
             );
           },
+          reservation: delivery.reservation,
           canRun: openWaitHasRoom,
           async authorize(attempt) {
             if (
@@ -20960,6 +20962,10 @@ export function createScheduler(deps) {
       }
     }
     const seen = { dir, owner, rows, row, exit };
+    if (closeUnfinished(attempt)) {
+      await settleGoneClose(workspace, attempt_id, seen);
+      return;
+    }
     if (
       liveSession &&
       attempt.continuity &&
@@ -21585,24 +21591,58 @@ export function createScheduler(deps) {
 
   /**
    * Whether the window went away during work, a conversation or a change
-   * between them, where only the hub knows if a person closed it. A resume the
-   * hub refused is such a change, though a person's goes back to its wait.
+   * between them, where the hub is asked first if a person closed it. A resume
+   * that failed goes back to its wait, and it is still such a change.
    *
    * @param {any} control
    */
   function unsettledStop(control) {
-    return control.phase === 'waiting'
-      ? !control.pending_resume && !!owedPersonResume(control)
-      : ['work', 'conversation', 'pausing', 'resuming'].includes(
-          control.phase
-        ) && !pausedStop(control);
+    return (
+      ['work', 'conversation', 'pausing', 'resuming'].includes(control.phase) ||
+      resumeFellBack(control)
+    );
+  }
+
+  /**
+   * Whether the server goes on by itself once a stop it asked for has ended the
+   * window. A person who closed that window first is heard before it does. Any
+   * other evidence says how the work ended, and that stands.
+   *
+   * @param {any} stop
+   */
+  function resumesAfterStop(stop) {
+    const { kind, line } = stop?.evidence || {};
+    return (
+      [
+        'provider_rejection',
+        'claude_continuation',
+        'leaf_limit_recovered'
+      ].includes(kind) ||
+      (kind === 'result_line' && terminalResultOf(line)?.reason === 'provider')
+    );
+  }
+
+  /**
+   * Whether a stop of the server left a close half recorded: the queue has the
+   * window as closed and the attempt as still closing. A wait whose window
+   * closed keeps its own phase and is none of these.
+   *
+   * @param {Attempt} attempt
+   */
+  function closeUnfinished(attempt) {
+    return (
+      attempt.hub_phase === 'closed' &&
+      attempt.continuity?.phase === 'closing' &&
+      !attempt.withdrawn
+    );
   }
 
   /**
    * Finish the close a record still owes once its window has ended. The hub
    * refuses to close a window whose screen moved, and a person may close it
    * then. The window ends here only with its pane and every process proven
-   * gone; a bootstrap that waits for its release is released first.
+   * gone; a bootstrap that waits for its release is released first. A window
+   * the queue already has as closed was proven gone before a restart.
    *
    * @param {string} workspace
    * @param {string} attempt_id
@@ -21617,18 +21657,32 @@ export function createScheduler(deps) {
       !liveSession ||
       !attempt?.continuity ||
       attempt.withdrawn ||
-      control?.bead_id !== attempt.bead_id ||
-      !control.active ||
-      control.request ||
-      !(control.phase === 'closing' || control.close_reason === 'completed') ||
-      (seen.exit && !matchesHubBootstrap(seen.exit, owner))
+      control?.bead_id !== attempt.bead_id
+    ) {
+      return false;
+    }
+    const unfinished = closeUnfinished(attempt);
+    if (
+      !unfinished &&
+      (!control.active ||
+        control.request ||
+        !(
+          control.phase === 'closing' || control.close_reason === 'completed'
+        ) ||
+        (seen.exit && !matchesHubBootstrap(seen.exit, owner)))
     ) {
       return false;
     }
     if (
-      (await provenExit(attempt, seen)) &&
-      (await closeOwnedHubWindow(workspace, attempt)).ok &&
-      (await liveSession.observe(attempt_id, { gone: 'closed' })).closed
+      (unfinished ||
+        ((await provenExit(attempt, seen)) &&
+          (await closeOwnedHubWindow(workspace, attempt)).ok)) &&
+      (await liveSession.observe(attempt_id, { gone: 'closed' })).closed &&
+      // One a person ended for good meanwhile has nothing left to take down.
+      !(
+        control.close_reason === 'removed' &&
+        WITHDRAW_SETTLED_STATUSES.has(attempt.status || '')
+      )
     ) {
       await finishClosedWindow(
         workspace,
@@ -21663,8 +21717,8 @@ export function createScheduler(deps) {
     const { attempt_id, bead_id } = attempt;
     const { dir, owner, rows, row } = seen;
     let control = readHubRecord(dir, 'control.json', attempt_id);
+    const stop = readHubRecord(dir, 'stop.json', attempt_id);
     const unsettled = !!control && unsettledStop(control);
-    const delivery = !unsettled && ['pr', 'deployment'].includes(control?.wait);
     if (
       !liveSession ||
       !attempt.continuity ||
@@ -21674,13 +21728,12 @@ export function createScheduler(deps) {
       attempt.withdrawn ||
       control?.bead_id !== bead_id ||
       !control.active ||
-      !(control.phase === 'waiting' || pausedStop(control) || unsettled) ||
-      (delivery &&
-        !(control.phase === 'waiting' && attempt.status === 'running')) ||
+      !(['waiting', 'paused'].includes(control.phase) || unsettled) ||
       seen.exit?.verdict?.blocked ||
       (seen.exit && !matchesHubBootstrap(seen.exit, owner)) ||
       // The server asked for this exit itself and knows what follows it.
-      readHubRecord(dir, 'stop.json', attempt_id)?.evidence
+      (stop?.evidence &&
+        !(resumesAfterStop(stop) && (unsettled || control.phase === 'paused')))
     ) {
       return false;
     }
@@ -21688,7 +21741,22 @@ export function createScheduler(deps) {
       unsettled && (seen.exit || (rows && !row))
         ? await liveSession.closedBy(attempt_id)
         : null;
-    if (unsettled && !closed_by && control.phase !== 'waiting') {
+    // A question that interrupted a stop leaves the stop standing behind it.
+    const waits =
+      control.phase === 'waiting' ||
+      (control.phase === 'conversation' && control.return_to === 'waiting');
+    if (
+      !closed_by &&
+      unsettled &&
+      (stop?.evidence || !(waits || pausedStop(control)))
+    ) {
+      return false;
+    }
+    // Nobody is known to have closed this wait for a PR or deployment. One that
+    // was settled keeps waiting, and only its window closes.
+    const delivery =
+      !closed_by && waits && ['pr', 'deployment'].includes(control.wait);
+    if (delivery && attempt.status !== 'running') {
       return false;
     }
     const lookup = () =>
@@ -21736,14 +21804,20 @@ export function createScheduler(deps) {
     }
     agy_hub_idle.delete(attempt_id);
     deps.sessionMonitors?.stop(workspace, attempt_id);
-    if (closed_by && !read.evidence) {
-      if (automaticImplementationHub(live) && live.leaf_limit_question) {
+    if (pausedStop(control) || (closed_by && !read.evidence)) {
+      if (
+        closed_by &&
+        automaticImplementationHub(live) &&
+        live.leaf_limit_question
+      ) {
         deps.store.finishLeafLimitQuestion(
           workspace,
           attempt_id,
           live.leaf_limit_question
         );
       }
+      // The record is written before the queue. Repeating it brings the queue
+      // to the same pause after a restart between the two.
       await liveSession.observe(attempt_id, { gone: 'paused' });
       control = readHubRecord(dir, 'control.json', attempt_id);
       if (control?.phase !== 'paused') {
@@ -21774,7 +21848,7 @@ export function createScheduler(deps) {
         !['none', 'compaction'].includes(
           stoppedSessionActivity(live, control.cursor) ?? ''
         );
-      const stop = closed_by
+      const settled_stop = closed_by
         ? {
             ...control,
             wait: read.evidence?.kind === 'pr' ? 'pr' : 'deployment',
@@ -21786,9 +21860,9 @@ export function createScheduler(deps) {
           ? structuredClone(control)
           : control;
       if (over) {
-        endStop(stop);
+        endStop(settled_stop);
       }
-      await settleGoneWait(workspace, live, stop, exit, read.evidence);
+      await settleGoneWait(workspace, live, settled_stop, exit, read.evidence);
       if (over && owedPersonResume(control)) {
         deps.store.updateAttempt(workspace, {
           attempt_id,
@@ -25860,6 +25934,7 @@ export function createScheduler(deps) {
     const hub_targets = Object.values(hub_queue.attempts).filter(
       (attempt) =>
         hubWindowPending(attempt) ||
+        closeUnfinished(attempt) ||
         (automaticImplementationHub(attempt) &&
           attempt.hub_phase === 'closed' &&
           attempt.status === 'running') ||
