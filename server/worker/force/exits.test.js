@@ -14,6 +14,7 @@ import {
   REPO_OPERATION_STATES,
   TERMINAL_ATTEMPT_STATUSES
 } from '../queue-store.js';
+import { FORCE_ACTIONS } from './actions.js';
 import {
   FORCE_COVERAGE,
   FORCE_EXITS,
@@ -67,6 +68,14 @@ describe('force exit table', () => {
     );
 
     expect(undeclared).toEqual([]);
+  });
+
+  test('has work behind every operation and no operation beside the table', () => {
+    const declared = Object.entries(FORCE_EXITS).flatMap(([kind, actions]) =>
+      Object.keys(actions).map((action) => `${kind}.${action}`)
+    );
+
+    expect(Object.keys(FORCE_ACTIONS).sort()).toEqual(declared.sort());
   });
 
   test('declares an identifier for every target kind', () => {

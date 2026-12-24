@@ -1,7 +1,6 @@
 /**
  * The work behind each exit of the table (`exits.js`), keyed
- * `<target kind>.<action>`. An exit with no entry here answers `failed` with
- * the step `<target kind>.<action>`, never a refusal.
+ * `<target kind>.<action>`. `exits.test.js` holds the two together.
  *
  * @import { ForceExitWork } from './handler.js'
  */
@@ -14,6 +13,7 @@ import {
   discardAttempt,
   finishDiscardOperation
 } from './discards.js';
+import { patchQueue } from './patch.js';
 import { mergePr, releaseReviewHold, removePr, settlePr } from './pr-waits.js';
 import {
   endOperation,
@@ -59,5 +59,6 @@ export const FORCE_ACTIONS = Object.freeze({
   'discard.finish': finishDiscardOperation,
   'conversation.settle': settleConversation,
   'external_wait.resume': resumeExternalWait,
-  'external_wait.end': endExternalWait
+  'external_wait.end': endExternalWait,
+  'queue.patch': patchQueue
 });

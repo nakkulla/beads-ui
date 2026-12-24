@@ -24,7 +24,12 @@ import { createDeployExclusion } from './deploy-exclusion.js';
 import { acquireDeployLock } from './deploy-lock.js';
 import { SUMMARY_MAX_CHARS, scriptSummary } from './failure-class.js';
 import { repoOperationFacts } from './failure-incident-lines.js';
-import { forcedLinkOf, forcedPast } from './force/forced-links.js';
+import {
+  borrowsPatchedSuccess,
+  forcedLinkOf,
+  forcedPast,
+  provenSuccess
+} from './force/forced-links.js';
 import { createForcedOperations } from './forced-operations.js';
 import {
   FOREIGN_CANDIDATE_OWNER_SUFFIX,
@@ -1301,7 +1306,7 @@ export function createRepoOperationCoordinator(deps) {
       if (
         succeeded.kind !== 'verify' ||
         succeeded.repo_id !== settled.repo_id ||
-        succeeded.state !== 'succeeded' ||
+        !provenSuccess(succeeded) ||
         !(await verifyCovers(settled, succeeded))
       ) {
         continue;
@@ -1356,10 +1361,7 @@ export function createRepoOperationCoordinator(deps) {
     try {
       const queue = deps.store.snapshot(workspace);
       const settled = queue.repo_operations[operation_id];
-      if (
-        !settled ||
-        (settled.state !== 'succeeded' && settled.state !== 'failed')
-      ) {
+      if (!settled || (!provenSuccess(settled) && settled.state !== 'failed')) {
         return;
       }
       if (settled.kind === 'verify') {
@@ -1424,7 +1426,7 @@ export function createRepoOperationCoordinator(deps) {
           succeeded.repo_id !== settled.repo_id ||
           succeeded.target_base !== settled.target_base ||
           succeeded.covered_by ||
-          succeeded.state !== 'succeeded' ||
+          !provenSuccess(succeeded) ||
           typeof succeeded.target_sha !== 'string'
         ) {
           continue;
@@ -3668,7 +3670,11 @@ export function createRepoOperationCoordinator(deps) {
       const operations =
         deps.store.snapshot(deps.workspace).repo_operations || {};
       const original = operations[operation_id];
-      if (original?.state === 'failed' || original?.state === 'cancelled') {
+      if (
+        original?.state === 'failed' ||
+        original?.state === 'cancelled' ||
+        borrowsPatchedSuccess(original, candidate.bead_id)
+      ) {
         const tip_id = retryTipOf(operations, operation_id);
         const tip = operations[tip_id];
         const stage = candidate.final_sha ? 'post_merge' : 'pre_merge';
@@ -3684,30 +3690,31 @@ export function createRepoOperationCoordinator(deps) {
           (entry) => entry.bead_id === candidate.bead_id
         )?.authority?.reverify?.related_sha256;
         if (
-          !forcedPast(tip, candidate.bead_id) &&
-          (tip.state === 'failed' ||
-            (tip.state === 'cancelled' &&
-              candidate.automatic_retry !== true)) &&
-          ((tip.state === 'failed' &&
-            tip.failure?.code === 'landing_read_failed' &&
-            tip.verify_turn_required &&
-            !tip.cancel_request &&
-            candidate.turn?.canResume(tip_id)) ||
-            (!foreign &&
-              ((candidate.retry_chain === true &&
-                (candidate.retry_authorized === true ||
-                  (candidate.direct_merge === true &&
-                    !!candidate.final_sha &&
-                    tip.verify_stage === 'pre_merge' &&
-                    tip.verify_head_shas.includes(candidate.head_sha) &&
-                    tip.subjects.some(
-                      (subject) =>
-                        subject.bead_id === candidate.bead_id &&
-                        subject.merged_sha === candidate.head_sha
-                    )))) ||
-                reserved ||
-                (!progress_basis &&
-                  failedBeforeRequest(tip, candidate.retry_requested_at)))))
+          borrowsPatchedSuccess(tip, candidate.bead_id) ||
+          (!forcedPast(tip, candidate.bead_id) &&
+            (tip.state === 'failed' ||
+              (tip.state === 'cancelled' &&
+                candidate.automatic_retry !== true)) &&
+            ((tip.state === 'failed' &&
+              tip.failure?.code === 'landing_read_failed' &&
+              tip.verify_turn_required &&
+              !tip.cancel_request &&
+              candidate.turn?.canResume(tip_id)) ||
+              (!foreign &&
+                ((candidate.retry_chain === true &&
+                  (candidate.retry_authorized === true ||
+                    (candidate.direct_merge === true &&
+                      !!candidate.final_sha &&
+                      tip.verify_stage === 'pre_merge' &&
+                      tip.verify_head_shas.includes(candidate.head_sha) &&
+                      tip.subjects.some(
+                        (subject) =>
+                          subject.bead_id === candidate.bead_id &&
+                          subject.merged_sha === candidate.head_sha
+                      )))) ||
+                  reserved ||
+                  (!progress_basis &&
+                    failedBeforeRequest(tip, candidate.retry_requested_at))))))
         ) {
           retry_of = tip_id;
           operation_id = verifyOperationId({
@@ -3768,7 +3775,7 @@ export function createRepoOperationCoordinator(deps) {
       !queue.completion_intents[candidate.bead_id]?.worker_decision &&
       inherited.kind === 'verify' &&
       inherited.source !== 'manual' &&
-      inherited.state === 'succeeded' &&
+      provenSuccess(inherited) &&
       inherited.effective_base_sha === candidate.base_sha.toLowerCase() &&
       inherited.verify_head_shas.includes(candidate.head_sha.toLowerCase()) &&
       inherited.target_tree === materialized.tree_sha.toLowerCase() &&
@@ -4603,7 +4610,7 @@ export function createRepoOperationCoordinator(deps) {
                 prior.repo_id === operation.repo_id &&
                 prior.target_base === operation.target_base &&
                 prior.target_sha === state.head &&
-                prior.state === 'succeeded' &&
+                provenSuccess(prior) &&
                 !prior.covered_by &&
                 prior.exit_code === 0 &&
                 !prior.signal &&
@@ -4952,7 +4959,9 @@ export function createRepoOperationCoordinator(deps) {
         : null;
     if (
       (!manual &&
-        (existing?.state === 'failed' || existing?.state === 'cancelled')) ||
+        (existing?.state === 'failed' ||
+          existing?.state === 'cancelled' ||
+          borrowsPatchedSuccess(existing, subjects[0].bead_id))) ||
       old_rule_failure
     ) {
       // A failed automatic identity is never reopened (UI-btsr §3.2): its
@@ -4978,13 +4987,14 @@ export function createRepoOperationCoordinator(deps) {
       // Repair and auto-proceed share the normal cleanup retry path. Neither
       // can grant a new run after a person cancelled the previous one.
       if (
-        !forcedPast(tip, subjects[0].bead_id) &&
-        ((tip.state === 'failed' &&
-          (subject.retry_authorized === true || recheck_due)) ||
-          (tip.state === 'cancelled' &&
-            tip.cancellation_reason !== 'deploy_skipped' &&
-            subject.retry_authorized === true &&
-            subject.automatic_retry !== true))
+        borrowsPatchedSuccess(tip, subjects[0].bead_id) ||
+        (!forcedPast(tip, subjects[0].bead_id) &&
+          ((tip.state === 'failed' &&
+            (subject.retry_authorized === true || recheck_due)) ||
+            (tip.state === 'cancelled' &&
+              tip.cancellation_reason !== 'deploy_skipped' &&
+              subject.retry_authorized === true &&
+              subject.automatic_retry !== true)))
       ) {
         retry_of = tip_id;
         operation_id = operationId({ ...identity, retry_of: tip_id });
@@ -7027,7 +7037,7 @@ export function createRepoOperationCoordinator(deps) {
       (next) =>
         next.kind === 'verify' &&
         next.source === 'automatic' &&
-        next.state === 'succeeded' &&
+        provenSuccess(next) &&
         !next.execution_hold &&
         !next.superseded_by &&
         next.target !== 'base_only' &&
@@ -7850,10 +7860,22 @@ export function createRepoOperationCoordinator(deps) {
         target_sha: operation.target_sha
       };
     }
-    if (operation.state === 'succeeded') {
+    // A patched success finishes the Bead it was written for, no other work.
+    const asks_for = subject.bead_id ?? subject.link_bead_id;
+    if (
+      provenSuccess(operation) ||
+      (operation.state === 'succeeded' &&
+        !subject.proven_only &&
+        asks_for !== undefined &&
+        !borrowsPatchedSuccess(operation, asks_for))
+    ) {
       return { state: 'succeeded', operation_id };
     }
-    if (operation.timeout_mode === 'progress' && operation.state !== 'failed') {
+    if (
+      operation.timeout_mode === 'progress' &&
+      operation.state !== 'failed' &&
+      !operation.patched
+    ) {
       return {
         state: operation.state,
         operation_id,
@@ -7877,7 +7899,7 @@ export function createRepoOperationCoordinator(deps) {
             !request.subjects.some(
               (entry) => entry.merged_sha === subject.merged_sha.toLowerCase()
             ))) ||
-        candidate.state !== 'succeeded' ||
+        !provenSuccess(candidate) ||
         typeof candidate.target_sha !== 'string'
       ) {
         continue;
@@ -7905,11 +7927,15 @@ export function createRepoOperationCoordinator(deps) {
         throw new Error('repo_operation_ancestry_unobservable');
       }
     }
-    return operation.state === 'failed'
+    return operation.state === 'failed' || operation.state === 'succeeded'
       ? {
           state: 'failed',
           operation_id,
-          code: failure?.code || 'repo_operation_failed',
+          code:
+            failure?.code ||
+            (operation.patched
+              ? 'repo_operation_patched'
+              : 'repo_operation_failed'),
           ...(failure?.fetch_failure
             ? { fetch_failure: failure.fetch_failure }
             : {}),
@@ -8169,7 +8195,7 @@ export function createRepoOperationCoordinator(deps) {
       operation.target_base !== success.target_base ||
       !operation.subjects.length ||
       success.kind !== 'deploy' ||
-      success.state !== 'succeeded' ||
+      !provenSuccess(success) ||
       success.covered_by ||
       success.execution_hold ||
       !success.target_sha ||

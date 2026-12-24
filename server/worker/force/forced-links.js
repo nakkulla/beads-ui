@@ -38,6 +38,31 @@ export function forcedLinkOf(operations, operation_ids, bead_id) {
 }
 
 /**
+ * Whether a script of this operation really succeeded, so that other work may
+ * count on it. A success a `patch` wrote says nothing about what ran.
+ *
+ * @param {Pick<RepoOperation, 'state'|'patched'>|null|undefined} operation
+ */
+export function provenSuccess(operation) {
+  return operation?.state === 'succeeded' && !operation.patched;
+}
+
+/**
+ * Whether `bead_id` would stand on another Bead's patched success here, and so
+ * needs a run of its own.
+ *
+ * @param {RepoOperation|null|undefined} operation
+ * @param {string} bead_id
+ */
+export function borrowsPatchedSuccess(operation, bead_id) {
+  return (
+    operation?.state === 'succeeded' &&
+    !!operation.patched &&
+    !operation.subjects.some((subject) => subject.bead_id === bead_id)
+  );
+}
+
+/**
  * Whether a person let `bead_id` go on past this operation.
  *
  * @param {RepoOperation|null|undefined} operation

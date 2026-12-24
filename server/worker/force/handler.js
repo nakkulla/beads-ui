@@ -263,16 +263,8 @@ export function createForceHandler(deps) {
       }
     });
     const name = `${request.target.kind}.${request.action}`;
-    const work = /** @type {Record<string, ForceExitWork>} */ (FORCE_ACTIONS)[
-      name
-    ];
     try {
-      if (!work) {
-        await run.step(name, () => {
-          throw new ForceFailure('not_implemented');
-        });
-      }
-      const outcome = await work(
+      const outcome = await FORCE_ACTIONS[name](
         {
           workspace,
           store,

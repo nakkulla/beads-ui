@@ -1204,6 +1204,9 @@
  * reads it (`force/forced-links.js`).
  * @property {string} [force_request] - The forced `run` that created this
  * record, so a resent request finds it instead of running again.
+ * @property {{ request_id: string, at: number }} [patched] - A `patch` changed
+ * this record (worker-force-api §3). Until a real run ends on it, no other
+ * work reads its success (`provenSuccess`).
  * @property {number} schema
  * @property {string} repo_id
  * @property {'verify'|'deploy'|'job'} kind
@@ -1735,6 +1738,8 @@ import {
   failedEventWords,
   failedFiles
 } from './failure-class.js';
+import { provenSuccess } from './force/forced-links.js';
+import { applyForcePatch } from './force/patch.js';
 import {
   droppedPrMatches,
   normalizeDroppedPrs,
@@ -7183,7 +7188,7 @@ export function validSubjectDelivery(prior, success) {
     !!prior.target_sha &&
     prior.subjects.length > 1 &&
     success.kind === 'deploy' &&
-    success.state === 'succeeded' &&
+    provenSuccess(success) &&
     !success.cancel_request &&
     !!success.target_sha &&
     success.repo_id === prior.repo_id &&
@@ -7259,7 +7264,7 @@ export function deployCoversRow(queue, operation_id, bead_id) {
   if (successor?.retry_of !== operation_id) {
     return (
       successor?.kind === 'deploy' &&
-      successor.state === 'succeeded' &&
+      provenSuccess(successor) &&
       !successor.execution_hold &&
       successor.repo_id === operation.repo_id &&
       successor.target_base === operation.target_base
@@ -7309,7 +7314,7 @@ export function deployCoversRow(queue, operation_id, bead_id) {
       return false;
     }
     if (retry.state !== 'failed') {
-      return retry.state === 'succeeded';
+      return provenSuccess(retry);
     }
     seen.add(next_id);
     id = next_id;
@@ -7747,6 +7752,16 @@ function normalizeRepoOperation(value) {
     ...(Object.keys(forced_subjects).length > 0 ? { forced_subjects } : {}),
     ...(typeof value.force_request === 'string'
       ? { force_request: value.force_request }
+      : {}),
+    ...(isRecord(value.patched) &&
+    typeof value.patched.request_id === 'string' &&
+    typeof value.patched.at === 'number'
+      ? {
+          patched: {
+            request_id: value.patched.request_id,
+            at: value.patched.at
+          }
+        }
       : {}),
     ...(isRecord(value.subject_coverage)
       ? {
@@ -15655,6 +15670,8 @@ export function createQueueStore(options = {}) {
         }
         if (operation.state === 'succeeded' || operation.state === 'failed')
           return true;
+        // A real end answers for whatever a patch had put here.
+        delete operation.patched;
         delete operation.deploy_launch_requested_at;
         delete operation.verify_wait_attempt_id;
         operation.exit_code = Number.isInteger(input.exit_code)
@@ -16206,7 +16223,7 @@ export function createQueueStore(options = {}) {
           success?.kind !== 'deploy' ||
           success.repo_id !== row.repo_id ||
           success.target_base !== row.target_base ||
-          success.state !== 'succeeded' ||
+          !provenSuccess(success) ||
           success.covered_by ||
           success.exit_code !== 0 ||
           success.signal ||
@@ -19939,6 +19956,32 @@ export function createQueueStore(options = {}) {
         };
         return true;
       });
+    },
+
+    /**
+     * Put a new value at one path of the queue because a person asked for it
+     * (worker-force-api §3 `patch`). The change and its ledger entry are one
+     * write; a value the normalizer would not keep is not written at all.
+     *
+     * @param {string} workspace
+     * @param {{ request_id: string, actor: import('./force/records.js').ForceActor, reason: string, path: string[], value: unknown }} input
+     * @returns {{ ok: true }|{ ok: false, reason: string }}
+     */
+    forcePatchQueue(workspace, input) {
+      const { force_patches } = ensureLoaded(workspace);
+      if (force_patches.some((row) => row.request_id === input.request_id)) {
+        return { ok: true };
+      }
+      /** @type {ReturnType<typeof applyForcePatch>} */
+      let applied = { ok: false, reason: 'patch_not_written' };
+      applyUnconditional(workspace, (next) => {
+        applied = applyForcePatch(next, normalizeQueue, {
+          ...input,
+          at: now()
+        });
+        return applied.ok;
+      });
+      return applied;
     },
 
     /**

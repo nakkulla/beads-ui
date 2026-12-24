@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { requireBdJsonCapabilityForWorkspace } from '../bd-effect-gate.js';
 import { runBd } from '../bd.js';
 import { acquireDeployLock } from './deploy-lock.js';
+import { provenSuccess } from './force/forced-links.js';
 import { isFailureSkip, stopped } from './pr-failure-skip.js';
 import { APPROVAL_INPUTS } from './shared-comparison.js';
 import { SHA, nonempty, requireShared } from './shared-design.js';
@@ -123,7 +124,7 @@ export async function sharedLandingEvidence(input) {
     const verified = Object.entries(queue.repo_operations).find(
       ([, op]) =>
         op.kind === 'verify' &&
-        op.state === 'succeeded' &&
+        provenSuccess(op) &&
         matches(op, before.verify) &&
         op.effective_base_sha === parent &&
         op.target_tree === tree &&
@@ -147,7 +148,7 @@ export async function sharedLandingEvidence(input) {
     for (const [operation_id, op] of Object.entries(queue.repo_operations)) {
       if (
         op.kind === 'verify' &&
-        op.state === 'succeeded' &&
+        provenSuccess(op) &&
         op.target_sha &&
         (op.verify_stage === 'post_merge' || op.target === 'base_only') &&
         (await contains(op.target_sha)) &&

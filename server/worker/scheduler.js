@@ -237,6 +237,7 @@ import {
   guardKillMessage
 } from './failure-class.js';
 import { attemptFailureComment } from './failure-comment.js';
+import { provenSuccess } from './force/forced-links.js';
 import {
   prefixOfBeadId,
   queryForeignBlockerStatus
@@ -18616,7 +18617,7 @@ export function createScheduler(deps) {
     }
     return Object.values(queue.repo_operations).flatMap((row) =>
       row.source === 'manual' &&
-      row.state === 'succeeded' &&
+      provenSuccess(row) &&
       row.kind === failed.kind &&
       row.target === failed.target &&
       row.repo_id === failed.repo_id &&
@@ -18659,7 +18660,7 @@ export function createScheduler(deps) {
         .filter((row) => row.bead_id === issue.id)
         .map((row) => row.merge_sha),
       ...Object.values(queue.repo_operations)
-        .filter((row) => row.kind === 'deploy' && row.state === 'succeeded')
+        .filter((row) => row.kind === 'deploy' && provenSuccess(row))
         .flatMap((row) => row.subjects)
         .filter((subject) => subject.bead_id === issue.id)
         .map((subject) => subject.merged_sha)
@@ -19322,7 +19323,7 @@ export function createScheduler(deps) {
       (tip.state === 'failed' || !!tip.covered_by) &&
       !tip.dismissed &&
       typeof tip.coverage_resumed?.[bead_id] !== 'number' &&
-      successor?.state === 'succeeded' &&
+      provenSuccess(successor) &&
       successor.retry_of !== cursor
       ? cursor
       : null;
@@ -24434,7 +24435,7 @@ export function createScheduler(deps) {
       Object.values(fix_queue?.repo_operations || {}).some(
         (/** @type {any} */ row) =>
           row.kind === 'deploy' &&
-          row.state === 'succeeded' &&
+          provenSuccess(row) &&
           Array.isArray(row.subjects) &&
           row.subjects.some(
             (/** @type {any} */ subject) =>
@@ -24554,7 +24555,7 @@ export function createScheduler(deps) {
       .filter(
         (/** @type {any} */ row) =>
           row.kind === 'deploy' &&
-          row.state === 'succeeded' &&
+          provenSuccess(row) &&
           !!row.log_path &&
           !row.deploy_evidence_invalid &&
           /^[0-9a-f]{40}$/.test(row.target_sha || '')

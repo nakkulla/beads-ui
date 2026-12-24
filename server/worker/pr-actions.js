@@ -63,7 +63,7 @@ import { beadDeferLockKey } from './bead-defer.js';
 import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { failureTokenSummary, scriptSummary } from './failure-class.js';
-import { forcedPast } from './force/forced-links.js';
+import { forcedPast, provenSuccess } from './force/forced-links.js';
 import { judgeWaivedReview } from './force/review-waiver.js';
 import { foreignHandoffReason } from './foreign-handoff.js';
 import {
@@ -3723,7 +3723,7 @@ export function createPrActions(deps) {
                 ? Object.entries(q.repo_operations).find(
                     ([, op]) =>
                       op.kind === 'verify' &&
-                      op.state === 'succeeded' &&
+                      provenSuccess(op) &&
                       op.repo_id === repo &&
                       op.target_base === target_base &&
                       op.effective_base_sha ===
@@ -4611,7 +4611,7 @@ export function createPrActions(deps) {
     }
     const newest = Math.max(
       ...Object.values(queue.repo_operations)
-        .filter((operation) => operation.state === 'succeeded')
+        .filter(provenSuccess)
         .map((operation) => operation.finished_at ?? 0)
     );
     rejudging_acceptances = true;
