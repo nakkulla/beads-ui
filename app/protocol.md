@@ -2052,7 +2052,9 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 배포를 꺼 둔 저장소에서는 `cleanup.run`도 배포 스크립트를 실행하지 않고 정리만
 잇는다. 이때 `steps`에 `run:deploy <bead_id>`가 `skipped`,
 `deploy_opted_out`으로 남고 `skipped_checks`에도 `deploy_opted_out`이 들어가며,
-`line`이 배포하지 않았다고 말한다.
+`line`이 배포하지 않았다고 말한다. 앞선 검증이 길어 `started`로 먼저 답할 때는
+아직 배포 차례가 오지 않았으므로 단계와 조건은 남기지 않고, `line`에 배포 없이
+정리한다고만 적는다.
 
 #### 정리가 멈춘 머지된 PR 대기 행 완료로 내리기
 

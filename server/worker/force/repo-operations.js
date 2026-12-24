@@ -110,20 +110,35 @@ async function continueLanding(ctx, run, attempt) {
 }
 
 /**
- * Say that a retry went on without a deployment, because this workspace turned
+ * Say that a retry goes on without a deployment, because this workspace turned
  * deployment off. The setting holds for a forced request too, so a person who
- * pressed [배포 재시도] must not read the finished cleanup as a deployment.
+ * asked for a retry must not read the cleanup as a deployment.
  *
+ * Only a cleanup that came past its deployment says it did not deploy. One that
+ * still runs behind the answer may fail before that or find the setting
+ * changed, so there only what the setting asks for now is said.
+ *
+ * @param {ForceContext} ctx
  * @param {ForceRun} run
  * @param {string} bead_id
+ * @param {{ deploy_opted_out?: boolean }|null} result - Null while it runs.
+ * @param {string|null} from - The step it went on from.
  */
-async function sayUndeployed(run, bead_id) {
-  await run.step(`run:deploy ${bead_id}`, () => ({
-    result: 'skipped',
-    reason: 'deploy_opted_out'
-  }));
-  run.skip('deploy_opted_out');
-  run.note('배포를 꺼 둔 저장소라 배포하지 않았습니다');
+async function sayUndeployed(ctx, run, bead_id, result, from) {
+  if (result?.deploy_opted_out) {
+    await run.step(`run:deploy ${bead_id}`, () => ({
+      result: 'skipped',
+      reason: 'deploy_opted_out'
+    }));
+    run.skip('deploy_opted_out');
+    run.note('배포를 꺼 둔 저장소라 배포하지 않았습니다');
+  } else if (
+    result === null &&
+    UP_TO_DEPLOY.has(from) &&
+    ctx.store.snapshot(ctx.workspace).repo_ops_opt_out.deploy
+  ) {
+    run.note('배포를 꺼 둔 저장소라 배포 없이 정리합니다');
+  }
 }
 
 /**
@@ -137,7 +152,7 @@ async function sayUndeployed(run, bead_id) {
  * @returns {Promise<'applied'|'started'>}
  */
 export async function continueCleanup(ctx, run, bead_id, options = {}) {
-  const queue = ctx.store.snapshot(ctx.workspace);
+  const from = cleanupStepOf(ctx.store.snapshot(ctx.workspace), bead_id);
   const cleaned = await run.step(
     `${options.again ? 'run' : 'continue'}:cleanup ${bead_id}`,
     async () => {
@@ -148,13 +163,8 @@ export async function continueCleanup(ctx, run, bead_id, options = {}) {
         ),
         ctx.answer_wait_ms
       );
-      // One that goes on past this answer reads the same setting on its way.
-      const undeployed = result
-        ? result.deploy_opted_out === true
-        : queue.repo_ops_opt_out.deploy &&
-          UP_TO_DEPLOY.has(cleanupStepOf(queue, bead_id));
-      if (options.again && undeployed) {
-        await sayUndeployed(run, bead_id);
+      if (options.again) {
+        await sayUndeployed(ctx, run, bead_id, result, from);
       }
       if (result && !result.ok) {
         throw new ForceFailure(

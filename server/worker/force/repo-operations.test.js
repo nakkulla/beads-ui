@@ -705,7 +705,7 @@ describe('forced cleanup where deployment is turned off', () => {
     );
   });
 
-  test('says so already while the verification before it still runs', async () => {
+  test('says only what the setting will do while the verification before it still runs', async () => {
     const { force, runs } = mergedRows({
       declares: ['verify', 'deploy'],
       queue: OPTED_OUT
@@ -715,9 +715,10 @@ describe('forced cleanup where deployment is turned off', () => {
 
     expect(runs.map((run) => run.kind)).toEqual(['verify']);
     expect(answer.outcome).toBe('started');
-    expect(answer.steps).toContainEqual(UNDEPLOYED);
+    expect(stepsOf(answer)).toEqual(['run:cleanup UI-1 → ok']);
+    expect(answer.skipped_checks).not.toContain('deploy_opted_out');
     expect(answer.line).toBe(
-      '시작했습니다 · 배포를 꺼 둔 저장소라 배포하지 않았습니다'
+      '시작했습니다 · 배포를 꺼 둔 저장소라 배포 없이 정리합니다'
     );
   });
 
