@@ -25555,7 +25555,7 @@ export function createScheduler(deps) {
   async function reconcileInteractivePass(workspace) {
     reconcileCoverageResumes(workspace);
     await reconcileFixWaits(workspace, await observeFixBeads(workspace));
-    await resumeReservedSlots(workspace);
+    await resumeReservedSlots(workspace, reservedSlots(workspace));
     await resumeReservedWaits(workspace);
     const tool_queue = deps.store.snapshot(workspace);
     for (const attempt of latestImplementationSources(
@@ -37015,6 +37015,40 @@ export function createScheduler(deps) {
   }
 
   /**
+   * The resumes people reserved that wait for nothing but room, oldest first.
+   *
+   * @param {string} workspace
+   */
+  function reservedSlots(workspace) {
+    const queue = deps.store.snapshot(workspace);
+    return Object.values(queue.attempts)
+      .flatMap((attempt) => {
+        const { resume_reserved, continuity } = attempt;
+        const offer =
+          resume_reserved || continuity?.reserved
+            ? humanResumeOf(attempt, queue)
+            : null;
+        return offer?.pending === 'slot_wait'
+          ? [
+              {
+                id: attempt.attempt_id,
+                open: offer.window === 'open',
+                at:
+                  (offer.window === 'open'
+                    ? readHubRecord(
+                        hubAttemptDirectory(workspace, attempt.attempt_id),
+                        'control.json',
+                        attempt.attempt_id
+                      )?.reserved_at
+                    : resume_reserved?.at) ?? 0
+              }
+            ]
+          : [];
+      })
+      .sort((a, b) => a.at - b.at);
+  }
+
+  /**
    * Offer a free slot to the resumes people reserved, the oldest first, before
    * ordinary dispatch takes it. Without this a reservation read only by the
    * periodic pass would lose every slot to the queue.
@@ -37024,33 +37058,10 @@ export function createScheduler(deps) {
    * pass, so a stop nobody can clear does not stand in front of the queue.
    *
    * @param {string} workspace
+   * @param {ReturnType<typeof reservedSlots>} reserved
    */
-  async function resumeReservedSlots(workspace) {
-    const queue = deps.store.snapshot(workspace);
-    const reserved = Object.values(queue.attempts).flatMap((attempt) => {
-      const { resume_reserved, continuity } = attempt;
-      const offer =
-        resume_reserved || continuity?.reserved
-          ? humanResumeOf(attempt, queue)
-          : null;
-      return offer?.pending === 'slot_wait'
-        ? [
-            {
-              id: attempt.attempt_id,
-              open: offer.window === 'open',
-              at:
-                (offer.window === 'open'
-                  ? readHubRecord(
-                      hubAttemptDirectory(workspace, attempt.attempt_id),
-                      'control.json',
-                      attempt.attempt_id
-                    )?.reserved_at
-                  : resume_reserved?.at) ?? 0
-            }
-          ]
-        : [];
-    });
-    for (const { id, open } of reserved.sort((a, b) => a.at - b.at)) {
+  async function resumeReservedSlots(workspace, reserved) {
+    for (const { id, open } of reserved) {
       const attempt = deps.store.snapshot(workspace).attempts[id];
       if (!attempt) {
         continue;
@@ -44768,7 +44779,12 @@ export function createScheduler(deps) {
     ) {
       await reconcileVerifications(workspace);
     }
-    await resumeReservedSlots(workspace);
+    // Awaited only for a reservation: a pass without one records its grace and
+    // refusals before the placement that asked for it is answered.
+    const reserved = reservedSlots(workspace);
+    if (reserved.length > 0) {
+      await resumeReservedSlots(workspace, reserved);
+    }
     if (targets === null) {
       resumePlacementBatches(workspace);
       if (deps.recoverSubmittedPlacements) {
