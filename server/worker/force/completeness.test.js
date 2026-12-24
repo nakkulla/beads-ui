@@ -25,7 +25,8 @@ import {
   DEPLOY_BLOB,
   JOB_BLOB,
   VERIFY_BLOB,
-  createRepoForceFixture
+  createRepoForceFixture,
+  showEnd
 } from './force-repo-fixture.js';
 
 // The inverse patch itself is `revert-builder.test.js`'s, on a real repository.
@@ -265,14 +266,19 @@ const SUBJECTS = {
   },
   repo_operation_hold: {
     target: OPERATION,
-    make: (value) =>
-      mergedRow({
+    make(value) {
+      const made = mergedRow({
         kind: value === 'cleanup_unconfirmed' ? 'verify' : 'deploy',
         state: 'running',
         started_at: 100,
         execution_hold: value,
         hold_reason: 'group_exit_unconfirmed'
-      })
+      });
+      // A cancel ends only what is known to be over. Without a trace of that it
+      // really fails (`repo-operations.test.js`).
+      showEnd(made, 'op');
+      return made;
+    }
   },
   repo_operation_cancellation: {
     target: OPERATION,

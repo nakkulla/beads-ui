@@ -16,6 +16,7 @@ import {
 import { discardOperationActive } from '../discard-phase.js';
 import { observedReviewReceiptState } from '../merge-gate.js';
 import { forceTargetSeen } from '../queue-actions.js';
+import { heldWithoutBead } from '../queue-store.js';
 import { isBeadlessRowKey, repoOperationRowKey } from '../resolve-session.js';
 import { cleanupStepOf, executionScope, liveExecutions } from './executions.js';
 import { coveredActions, forceExit, operationTakes } from './exits.js';
@@ -569,8 +570,8 @@ function drawnBeads(facts) {
 
 /**
  * The targets no row is drawn for: Beads that left only records behind,
- * provider holds no run is attached to, and forced requests that still wait
- * for their turn.
+ * provider holds no run is attached to, held runs no Bead is on any more, and
+ * forced requests that still wait for their turn.
  *
  * @param {ForceWindowFacts} facts
  * @returns {ForceLeftover[]}
@@ -650,6 +651,18 @@ function leftoversOf(facts) {
           detail: holdName(runner, target)
         }))
     ),
+    // Its card shows no Bead and goes with the older ones, and until a person
+    // or the process itself ends it nothing else runs here.
+    ...Object.entries(queue.repo_operations)
+      .filter(([, operation]) => heldWithoutBead(operation))
+      .map(([operation_id, operation]) => ({
+        subject: /** @type {ForceSubject} */ ({
+          kind: 'repo_operation',
+          operation_id
+        }),
+        title: operationName(operation_id, operation),
+        detail: '종료 미확인 · 뒤의 실행을 막습니다'
+      })),
     ...queuedRequests(queue)
   ];
 }

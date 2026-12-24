@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRepoOperationRunner } from '../repo-operation-runner.js';
+import { repoOperationLaunchMarkerPath } from '../state-paths.js';
 import {
   HEAD_SHA,
   MERGE_SHA,
@@ -271,4 +272,33 @@ export function createRepoForceFixture(input) {
       await made.att.repoOperationCoordinator.reconcile(made.workspace);
     }
   };
+}
+
+/**
+ * Leave the launch record of a held operation whose supervisor and script
+ * group are both gone, which is what shows that its script is over.
+ *
+ * @param {{ workspace: string, queue: () => import('../queue-store.js').Queue }} made
+ * @param {string} operation_id
+ */
+export function showEnd(made, operation_id) {
+  const { attempt_id, started_at, target_sha } =
+    made.queue().repo_operations[operation_id];
+  const file = repoOperationLaunchMarkerPath(
+    made.workspace,
+    operation_id,
+    attempt_id
+  );
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      pid: 610,
+      pgid: 610,
+      started_at,
+      log_path: `/tmp/${operation_id}.log`,
+      target_sha,
+      script_identity: { pid: 611, pgid: 611, started_at }
+    })
+  );
 }

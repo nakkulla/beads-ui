@@ -176,6 +176,39 @@ describe('operations of one Bead', () => {
     ]);
   });
 
+  test('lists a held run whose last Bead was cleared, to be settled from there', async () => {
+    const made = keep(
+      createRepoForceFixture({
+        queue: (repo_id) => ({
+          repo_operations: {
+            ver: operationRecord({
+              repo_id,
+              kind: 'verify',
+              state: 'running',
+              execution_hold: 'cleanup_unconfirmed',
+              hold_reason: 'supervisor_lost'
+            })
+          }
+        })
+      })
+    );
+    await made.force(BEAD, 'clear');
+
+    const { leftovers } = windowOf(made, null);
+    const offered = windowOf(made, leftovers[0]?.subject ?? BEAD);
+
+    expect(leftovers).toEqual([
+      {
+        subject: { kind: 'repo_operation', operation_id: 'ver' },
+        title: '검증 ver · 실행 중',
+        detail: '종료 미확인 · 뒤의 실행을 막습니다'
+      }
+    ]);
+    expect(namesOf(offered)).toEqual(
+      expect.arrayContaining(['repo_operation.cancel', 'repo_operation.fail'])
+    );
+  });
+
   test('names the PR and commit it saw for a merge', () => {
     const made = keep(
       createAttachedForceFixture({

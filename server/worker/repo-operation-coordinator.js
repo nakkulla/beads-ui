@@ -54,6 +54,7 @@ import { describePrVerification } from './pr-verification-display.js';
 import { DEFAULT_START_TOLERANCE_MS } from './process-controller.js';
 import {
   activeFollowupRecheck,
+  heldWithoutBead,
   nextExplicitManualRun,
   normalizeDeployRestart,
   validSubjectDelivery
@@ -8366,6 +8367,12 @@ export function createRepoOperationCoordinator(deps) {
         await recoverAfterLadder(workspace, operation_id);
         continue;
       }
+      if (heldWithoutBead(operation)) {
+        // Nobody waits for its result, so nothing here settles or retries it.
+        // It only holds back what comes next until its end is known.
+        await forced_operations.endDetached(operation_id, operation);
+        continue;
+      }
       if (operation.state === 'retry_pending') {
         // Alignment stopped before this retry launched. Any retained marker
         // belongs to the first failure and cannot settle the missing deploy;
@@ -9239,6 +9246,29 @@ export function createRepoOperationCoordinator(deps) {
     }
   }
 
+  const forced_operations = createForcedOperations(deps, {
+    runner,
+    deployLock,
+    transition,
+    verifyCheckout: verify_checkout,
+    log,
+    now,
+    sleep,
+    observe,
+    executionState,
+    currentTip: currentTipOf,
+    logDigest: fileSha256,
+    manualTarget,
+    requestManualDeploy,
+    requestManualVerify,
+    ensureVerifyLocked,
+    eligibleJobHead,
+    prepareJobLocked,
+    launchRecordedJob,
+    reconcile,
+    refreshNotices
+  });
+
   return {
     ...createDeployExclusion(deps, {
       runner,
@@ -9250,28 +9280,7 @@ export function createRepoOperationCoordinator(deps) {
       contains: async (sha, tip) =>
         sha === tip || (await ancestryStatus(sha, tip)) === 'ancestor'
     }),
-    ...createForcedOperations(deps, {
-      runner,
-      deployLock,
-      transition,
-      verifyCheckout: verify_checkout,
-      log,
-      now,
-      sleep,
-      observe,
-      executionState,
-      currentTip: currentTipOf,
-      logDigest: fileSha256,
-      manualTarget,
-      requestManualDeploy,
-      requestManualVerify,
-      ensureVerifyLocked,
-      eligibleJobHead,
-      prepareJobLocked,
-      launchRecordedJob,
-      reconcile,
-      refreshNotices
-    }),
+    ...forced_operations,
     ensureDeploy,
     operationWaits,
     refreshNotices,

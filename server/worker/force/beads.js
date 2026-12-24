@@ -6,6 +6,7 @@
  * @import { ForceRun } from './run.js'
  */
 import { discardOperationActive } from '../discard-phase.js';
+import { heldWithoutBead } from '../queue-store.js';
 import { endAttempts, endStandingAttempts } from './attempts.js';
 import { clearConversations } from './conversations.js';
 import { abandonDiscard } from './discards.js';
@@ -66,7 +67,8 @@ export async function detachOperations(ctx, run, bead_id, options = {}) {
 
 /**
  * Take the Bead off one repository operation. The operation is cancelled only
- * when no other Bead is on it.
+ * when no other Bead is on it and its script is known to be over: one that may
+ * still run stays in the way of the next, and the answer says so.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
@@ -107,9 +109,19 @@ export async function detachOperation(
           bead_id
         });
       }
-      return others
-        ? undefined
-        : { reason: `operation_${operation.kind}_ended` };
+      if (others) {
+        return undefined;
+      }
+      const kept = ctx.store.snapshot(ctx.workspace).repo_operations[
+        operation_id
+      ];
+      if (heldWithoutBead(kept)) {
+        run.note(
+          '종료를 확인하지 못한 작업의 기록은 남아 뒤의 실행을 막습니다'
+        );
+        return { reason: `operation_${operation.kind}_unconfirmed` };
+      }
+      return { reason: `operation_${operation.kind}_ended` };
     },
     { repeats }
   );

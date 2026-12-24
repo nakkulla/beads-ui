@@ -19921,6 +19921,57 @@ describe('worker/queue-store condition-wait notification mark (dotfiles-rnyd9)',
   });
 });
 
+describe('worker/queue-store held operation without a Bead (worker-force-api §2)', () => {
+  test.each(['queued', 'running'])(
+    'gives a %s one back to the Bead that asks for it again',
+    (state) => {
+      const store = createQueueStore();
+      const operation = {
+        operation_id: 'deploy-1',
+        attempt_id: 'deploy-1:1',
+        repo_id: WS,
+        kind: /** @type {const} */ ('deploy'),
+        effective_base_sha: 'b'.repeat(40),
+        target_base: 'main',
+        script_mode: '100755',
+        script_blob_sha: 'e'.repeat(40)
+      };
+      const subject = { bead_id: 'UI-1', merged_sha: 'a'.repeat(40) };
+      store.ensureRepoOperation(WS, { ...operation, subjects: [subject] });
+      if (state === 'running') {
+        store.startRepoOperation(WS, {
+          operation_id: 'deploy-1',
+          attempt_id: 'deploy-1:1',
+          process_identity: { pid: 1, pgid: 1, started_at: 1 },
+          log_path: '/tmp/deploy-1.log'
+        });
+      }
+      store.holdRepoOperation(WS, {
+        operation_id: 'deploy-1',
+        attempt_id: 'deploy-1:1',
+        hold: 'deployment_unconfirmed',
+        reason: 'deployment_exit_missing'
+      });
+      store.detachRepoOperation(WS, {
+        operation_id: 'deploy-1',
+        bead_id: 'UI-1',
+        unconfirmed: true
+      });
+      const cleared = store.snapshot(WS).repo_operations['deploy-1'];
+
+      store.ensureRepoOperation(WS, { ...operation, subjects: [subject] });
+
+      expect(cleared.dismissed).not.toBeNull();
+      expect(store.snapshot(WS).repo_operations['deploy-1']).toMatchObject({
+        state,
+        subjects: [subject],
+        execution_hold: 'deployment_unconfirmed',
+        dismissed: null
+      });
+    }
+  );
+});
+
 describe('worker/queue-store manual deploy conversation mark (UI-jbl1 §3.1)', () => {
   /**
    * @param {any} store - A queue store from `createQueueStore()`.

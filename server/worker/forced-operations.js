@@ -205,7 +205,9 @@ export function createForcedOperations(deps, own) {
    *
    * @param {string} operation_id
    * @param {RepoOperation} operation
-   * @returns {Promise<boolean>} Whether nothing of it is left.
+   * @returns {Promise<boolean>} Whether nothing of it is known to be left. A
+   * group nobody could look at, or a script whose group was never recorded, is
+   * not over because its supervisor is.
    */
   async function endScript(operation_id, operation) {
     const launch = runner.readLaunchMarker(
@@ -231,16 +233,48 @@ export function createForcedOperations(deps, own) {
       }
     }
     for (const target of [launch?.script_identity, identity]) {
-      if (target && executionLive(operation_id)) {
+      if (target && executionState(operation_id) !== 'ended') {
         await runner.processController.terminate(target);
       }
     }
-    return !executionLive(operation_id);
+    return executionState(operation_id) === 'ended';
   }
 
   /**
-   * End one operation and record it as cancelled. `generation` names the one
-   * run the caller saw: any other run is left alone.
+   * Record an operation whose end is known as cancelled, with the exit its
+   * script reported when there is one.
+   *
+   * @param {string} operation_id
+   * @param {RepoOperation} operation
+   * @param {'user_request'|'forced_interrupt'} reason
+   */
+  async function recordCancelled(operation_id, operation, reason) {
+    const marker = runner.readMarker(
+      workspace,
+      operation_id,
+      operation.attempt_id
+    );
+    store.forceCancelRepoOperation(workspace, {
+      operation_id,
+      reason,
+      ...(marker
+        ? {
+            exit_code: marker.exit_code,
+            signal: marker.signal,
+            finished_at: marker.finished_at,
+            log_digest: operation.log_path
+              ? own.logDigest(operation.log_path, marker.started_at)
+              : null
+          }
+        : {})
+    });
+    await reclaim(operation_id, operation);
+  }
+
+  /**
+   * End one operation and record it as cancelled, once nothing of it is known
+   * to be left: until then it goes on holding back what comes after it.
+   * `generation` names the one run the caller saw: any other run is left alone.
    *
    * @param {{ operation_id: string, reason: 'user_request'|'forced_interrupt', generation?: string }} input
    * @returns {Promise<ForcedRefusal|{ ok: true, state: 'ended'|'stopped_waiting'|'already_ended'|'replaced', kind: string, bead_ids: string[] }>}
@@ -286,11 +320,16 @@ export function createForcedOperations(deps, own) {
       if (generation && executionGeneration(operation) !== generation) {
         return { ...answer, state: 'replaced' };
       }
-      const live = executionLive(operation_id);
-      if (live && !(await endScript(operation_id, operation))) {
-        return { ok: false, code: 'still_alive_after_kill' };
+      const open = executionState(operation_id) !== 'ended';
+      if (open && !(await endScript(operation_id, operation))) {
+        return {
+          ok: false,
+          code: executionLive(operation_id)
+            ? 'still_alive_after_kill'
+            : 'process_unconfirmed'
+        };
       }
-      if (live && operation.kind !== 'verify') {
+      if (open && operation.kind !== 'verify') {
         // The script held the deploy lock. Whoever goes next needs it back.
         const lock = await own.deployLock({
           repo,
@@ -301,46 +340,44 @@ export function createForcedOperations(deps, own) {
         }
         await lock.release();
       }
-      const marker = runner.readMarker(
-        workspace,
-        operation_id,
-        operation.attempt_id
-      );
-      store.forceCancelRepoOperation(workspace, {
-        operation_id,
-        reason,
-        ...(marker
-          ? {
-              exit_code: marker.exit_code,
-              signal: marker.signal,
-              finished_at: marker.finished_at,
-              log_digest: operation.log_path
-                ? own.logDigest(operation.log_path, marker.started_at)
-                : null
-            }
-          : {})
-      });
-      await reclaim(operation_id, operation);
-      return { ...answer, state: live ? 'ended' : 'stopped_waiting' };
+      await recordCancelled(operation_id, operation, reason);
+      return { ...answer, state: open ? 'ended' : 'stopped_waiting' };
     });
   }
 
   /**
    * Take one Bead off an operation, leaving the operation and every other
-   * Bead on it alone.
+   * Bead on it alone. With nobody left on it the operation is cancelled, or
+   * kept as it is held while nobody can say its script is over.
    *
    * @param {{ operation_id: string, bead_id: string }} input
-   * @returns {Promise<ForcedRefusal|{ ok: true, ended: boolean }>}
+   * @returns {Promise<ForcedRefusal|{ ok: true }>}
    */
   function forceDetach(input) {
     return underLock(async () => {
-      if (executionLive(input.operation_id)) {
+      const state = executionState(input.operation_id);
+      if (state === 'live') {
         return { ok: false, code: 'repo_operation_running' };
       }
-      store.detachRepoOperation(workspace, input);
-      const operation = observe(input.operation_id);
-      return { ok: true, ended: operation?.state === 'cancelled' };
+      store.detachRepoOperation(workspace, {
+        ...input,
+        unconfirmed: state === 'unknown'
+      });
+      return { ok: true };
     });
+  }
+
+  /**
+   * Cancel a held operation no Bead is on any more, once its end is known. The
+   * caller holds the repository lock.
+   *
+   * @param {string} operation_id
+   * @param {RepoOperation} operation
+   */
+  async function endDetached(operation_id, operation) {
+    if (executionState(operation_id) === 'ended') {
+      await recordCancelled(operation_id, operation, 'user_request');
+    }
   }
 
   /**
@@ -621,11 +658,13 @@ export function createForcedOperations(deps, own) {
           return runState(operation_id);
         }
       } else if (executionState(operation_id) === 'unknown') {
-        // Only a person who ends or settles the held record can say it is
-        // over. Until then the run waits.
+        // Until its end shows or a person settles the held record, the run
+        // waits.
         return { ok: false, code: 'repo_operation_running' };
-      } else {
-        await forceEnd({ operation_id, reason: 'user_request' });
+      } else if (
+        !(await forceEnd({ operation_id, reason: 'user_request' })).ok
+      ) {
+        return { ok: false, code: 'repo_operation_running' };
       }
     }
     const current = /** @type {RepoOperation} */ (observe(operation_id));
@@ -638,6 +677,7 @@ export function createForcedOperations(deps, own) {
     forceResult,
     forceEnd,
     forceDetach,
+    endDetached,
     forceRun,
     forcedRun,
     executionLive,

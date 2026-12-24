@@ -2,12 +2,9 @@
  * Forced exits of verifications, deployments, post-merge jobs and cleanups
  * (worker-force-api §2, §3).
  */
-import fs from 'node:fs';
-import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { cleanupSkip } from '../pr-failure-skip.js';
 import * as sharedFinish from '../shared-finish.js';
-import { repoOperationLaunchMarkerPath } from '../state-paths.js';
 import { HEAD_SHA, MERGE_SHA, stepsOf } from './force-attached-fixture.js';
 import {
   SESSION,
@@ -20,7 +17,8 @@ import {
   JOB_BLOB,
   LATER_SHA,
   VERIFY_BLOB,
-  createRepoForceFixture
+  createRepoForceFixture,
+  showEnd
 } from './force-repo-fixture.js';
 import { parseForceRequest } from './request.js';
 
@@ -736,34 +734,9 @@ describe('forced run', () => {
       })
     });
 
-  /**
-   * Leave the launch record whose supervisor and script group are both gone.
-   *
-   * @param {ReturnType<typeof heldVerification>} made
-   */
-  function confirmEnd(made) {
-    const file = repoOperationLaunchMarkerPath(
-      made.workspace,
-      'ver',
-      made.queue().repo_operations.ver.attempt_id
-    );
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        pid: 610,
-        pgid: 610,
-        started_at: 5_000,
-        log_path: '/tmp/ver.log',
-        target_sha: MERGE_SHA,
-        script_identity: { pid: 611, pgid: 611, started_at: 5_000 }
-      })
-    );
-  }
-
   test('takes only its own Bead off a held verification when the cleanup runs again', async () => {
     const made = heldVerification(['UI-1', 'UI-2']);
-    confirmEnd(made);
+    showEnd(made, 'ver');
 
     const answer = await made.force(onCleanup('UI-1'), 'run');
 
@@ -775,7 +748,7 @@ describe('forced run', () => {
 
   test('cancels a held verification no other Bead is on when the cleanup runs again', async () => {
     const made = heldVerification(['UI-1']);
-    confirmEnd(made);
+    showEnd(made, 'ver');
 
     await made.force(onCleanup('UI-1'), 'run');
 
@@ -1114,8 +1087,7 @@ describe('a run whose end is not confirmed', () => {
     await handler.drain();
     const before = runs.length;
     const held = queue().repo_operations.ver.execution_hold;
-    // Taking the only Bead off the record ends it.
-    await force({ kind: 'bead', bead_id: 'UI-9' }, 'clear');
+    await force({ kind: 'bead', bead_id: 'UI-9', operation_id: 'ver' }, 'fail');
     await handler.drain();
 
     expect(answer).toMatchObject({
@@ -1171,6 +1143,149 @@ describe('a run whose end is not confirmed', () => {
       waiting_for: { own: true }
     });
     expect(runs).toEqual([]);
+  });
+
+  test.each([
+    { about: 'nothing says what became of its script', processes: [] },
+    {
+      about: 'only its supervisor could be ended',
+      processes: [{ pid: 600, started_at: 100 }]
+    }
+  ])(
+    'cancels no held run when $about, and keeps the next one behind it',
+    async ({ processes }) => {
+      const { force, queue, runs } = mergedRows({
+        declares: ['verify', 'deploy'],
+        processes,
+        operations: (repo_id) => ({
+          dep: deployment(repo_id, FAILED),
+          ver: verification(repo_id, NOBODY_KNOWS)
+        })
+      });
+
+      const cancelled = await force(onOperation('ver'), 'cancel');
+      const next = await force(onOperation('dep'), 'run');
+
+      expect(cancelled).toMatchObject({
+        outcome: 'failed',
+        failure: {
+          step: 'cancel:repo_operation ver',
+          reason: 'process_unconfirmed'
+        }
+      });
+      expect(queue().repo_operations.ver).toMatchObject({
+        state: 'running',
+        execution_hold: 'cleanup_unconfirmed'
+      });
+      expect(next.outcome).toBe('queued');
+      expect(runs).toEqual([]);
+    }
+  );
+
+  test('cancels a held run whose script group is known to be gone', async () => {
+    const made = mergedRows({
+      operations: (repo_id) => ({ ver: verification(repo_id, NOBODY_KNOWS) })
+    });
+    showEnd(made, 'ver');
+
+    const answer = await made.force(onOperation('ver'), 'cancel');
+
+    expect(answer.outcome).toBe('applied');
+    expect(made.queue().repo_operations.ver.state).toBe('cancelled');
+  });
+
+  /** A held verification of UI-9, with a failed deployment to run after it. */
+  const clearable = () =>
+    mergedRows({
+      declares: ['verify', 'deploy'],
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, FAILED),
+        ver: verification(repo_id, NOBODY_KNOWS)
+      })
+    });
+  const UI_9 = { kind: /** @type {const} */ ('bead'), bead_id: 'UI-9' };
+
+  test('keeps the next run behind a held one after its last Bead was cleared, across a restart', async () => {
+    const made = clearable();
+
+    const cleared = await made.force(UI_9, 'clear');
+    const later = made.restart();
+    const next = await later.force(onOperation('dep'), 'run');
+    await later.att.repoOperationCoordinator.reconcile(made.workspace);
+
+    expect(cleared.outcome).toBe('applied');
+    expect(cleared.steps).toContainEqual(
+      expect.objectContaining({
+        step: 'detach:repo_operation ver',
+        reason: 'operation_verify_unconfirmed'
+      })
+    );
+    expect(cleared.notes).toEqual([
+      '종료를 확인하지 못한 작업의 기록은 남아 뒤의 실행을 막습니다'
+    ]);
+    const { ver } = later.queue().repo_operations;
+    expect(ver.subjects.map((subject) => subject.bead_id)).not.toContain(
+      'UI-9'
+    );
+    expect(ver.execution_hold).toBe('cleanup_unconfirmed');
+    expect(next.outcome).toBe('queued');
+    expect(made.runs).toEqual([]);
+  });
+
+  test('cancels a held run without a Bead once its end shows, and starts the next', async () => {
+    const made = clearable();
+    await made.force(UI_9, 'clear');
+    await made.force(onOperation('dep'), 'run');
+
+    showEnd(made, 'ver');
+    await made.att.repoOperationCoordinator.reconcile(made.workspace);
+
+    expect(made.queue().repo_operations.ver.state).toBe('cancelled');
+    expect(made.runs.map((run) => run.kind)).toEqual(['deploy']);
+  });
+
+  test('lets the next run go when a person settles the held one without a Bead', async () => {
+    const made = clearable();
+    await made.force(UI_9, 'clear');
+    await made.force(onOperation('dep'), 'run');
+
+    const settled = await made.force(onOperation('ver'), 'fail');
+    await made.att.repoOperationCoordinator.reconcile(made.workspace);
+
+    expect(settled.outcome).toBe('applied');
+    expect(made.runs.map((run) => run.kind)).toEqual(['deploy']);
+  });
+
+  test('deploys past a held deployment whose last Bead was cleared', async () => {
+    const { force, queue, runs, exit } = mergedRows({
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, FAILED),
+        old: deployment(repo_id, {
+          ...TIMED_OUT,
+          subjects: [{ bead_id: 'UI-9', merged_sha: MERGE_SHA }]
+        })
+      })
+    });
+    await force(UI_9, 'clear');
+    const kept = queue().repo_operations.old.execution_hold;
+
+    const answer = await force(onOperation('dep'), 'run');
+    await exit(0);
+
+    expect(kept).toBe('deployment_unconfirmed');
+    expect(answer.outcome).toBe('started');
+    expect(queue().repo_operations.old.covered_by).toBe(runs[0].operation_id);
+  });
+
+  test('cancels a held run with its last Bead when its end is known', async () => {
+    const made = clearable();
+    showEnd(made, 'ver');
+
+    const answer = await made.force(UI_9, 'clear');
+
+    expect(answer.outcome).toBe('applied');
+    expect(answer.notes ?? []).toEqual([]);
+    expect(made.queue().repo_operations.ver.state).toBe('cancelled');
   });
 });
 

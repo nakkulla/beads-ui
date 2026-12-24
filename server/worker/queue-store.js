@@ -1278,7 +1278,8 @@
  * other record.
  * @property {{ at: number, by: string }|null} dismissed - A human acknowledged
  * this failed row (UI-q0uy §4.6-2). NOT a state transition: the row stays
- * `failed` and auditable, and only the 해결 필요 tally leaves it out.
+ * `failed` and auditable, and only the 해결 필요 tally leaves it out. On a held
+ * row it says a person cleared the last Bead on it ({@link heldWithoutBead}).
  * @property {{ target_at: number, consumed_at: number|null }} [failure_notice] -
  * The once-per-failure conversation mark of a manual operation (UI-jbl1 §3.1):
  * `target_at` is written in the same write that makes the record `failed`,
@@ -9765,6 +9766,16 @@ function withdrawManualDeploy(request, at) {
 }
 
 /**
+ * Whether a held operation has no Bead any more: a person cleared the last one
+ * while nobody could say its script was over (worker-force-api §2).
+ *
+ * @param {RepoOperation} operation
+ */
+export function heldWithoutBead(operation) {
+  return !!operation.execution_hold && !!operation.dismissed;
+}
+
+/**
  * End a repository operation a person settled by hand (worker-force-api §2,
  * §3), together with everything that would start it again by itself: the
  * reserved retry, the launch claim and hold, and the repair wait that reruns
@@ -15015,6 +15026,12 @@ export function createQueueStore(options = {}) {
               };
             }
           }
+          if (uncovered.length > 0 && heldWithoutBead(existing)) {
+            // Somebody waits for its result again.
+            existing.subjects = uncovered;
+            existing.dismissed = null;
+            return true;
+          }
           if (existing.state !== 'queued') {
             return true;
           }
@@ -19726,8 +19743,12 @@ export function createQueueStore(options = {}) {
      * holds the repository's launch lock and has checked the script itself; a
      * record that may be starting one is refused here too.
      *
+     * `unconfirmed` says nobody knows whether the script is over, which a hold
+     * alone says where nobody could look. Such a record loses the Bead and
+     * stays, held, in the way of whatever would run beside it.
+     *
      * @param {string} workspace
-     * @param {{ operation_id: string, bead_id: string }} input
+     * @param {{ operation_id: string, bead_id: string, unconfirmed?: boolean }} input
      * @returns {QueueOpResult}
      */
     detachRepoOperation(workspace, input) {
@@ -19736,11 +19757,13 @@ export function createQueueStore(options = {}) {
         const left = operation?.subjects.filter(
           (subject) => subject.bead_id !== input.bead_id
         );
+        const unconfirmed = input.unconfirmed ?? !!operation?.execution_hold;
         if (
           !operation ||
           !left ||
           left.length === operation.subjects.length ||
           (!operation.execution_hold &&
+            !unconfirmed &&
             (operation.state === 'running' ||
               operation.deploy_launch_requested_at !== undefined))
         ) {
@@ -19751,6 +19774,19 @@ export function createQueueStore(options = {}) {
           return true;
         }
         if (['queued', 'retry_pending', 'running'].includes(operation.state)) {
+          if (unconfirmed) {
+            // The name of an operation without a Bead, as a manual one has it.
+            operation.subjects = [
+              {
+                bead_id: 'manual',
+                merged_sha: operation.subjects[0].merged_sha
+              }
+            ];
+            operation.execution_hold ??= 'cleanup_unconfirmed';
+            operation.hold_reason ??= 'supervisor_lost';
+            operation.dismissed = { at: now(), by: 'force' };
+            return true;
+          }
           endRepoOperation(next, input.operation_id, 'cancelled', now());
           operation.cancellation_reason = 'user_request';
           return true;
