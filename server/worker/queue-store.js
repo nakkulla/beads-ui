@@ -20375,6 +20375,26 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Correct the merge commit a merged row recorded, or recorded none of, with
+     * the one GitHub names (worker-force-api §2). Where its cleanup stands does
+     * not change.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, merge_sha: string }} input
+     * @returns {QueueOpResult}
+     */
+    forceMergeCommit(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const row = next.pr_wait.find((e) => e.bead_id === input.bead_id);
+        if (!row || !isSha(input.merge_sha)) {
+          return false;
+        }
+        row.merge_sha = input.merge_sha.toLowerCase();
+        return true;
+      });
+    },
+
+    /**
      * Take a PR row down without finishing its Bead, and remember which PR it
      * was (worker-force-api §3 `remove`): the PR scan reads the same Bead
      * again and would draw the row back. The record goes when the Bead is

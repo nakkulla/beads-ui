@@ -23,11 +23,36 @@ export function prActionsOf(ctx) {
 }
 
 /**
- * Read again that a row's PR is merged as the commit the row recorded and that
- * the commit is on the remote base, before a cleanup is started for it
- * (UI-ttvg-2). A cleanup deletes the worktree and the branch, so a landing that
- * cannot be confirmed ends the request: nothing is cleaned up and the Bead
- * stays open.
+ * Correct the merge commit of a Bead's row when it recorded none, or another
+ * one than GitHub names (spec §2 `merge_sha_missing`, `merge_sha_changed`). A
+ * PR that has no row of its own in the queue has nothing to correct.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ * @param {string} merge_sha
+ */
+export async function correctMergeCommit(ctx, run, bead_id, merge_sha) {
+  const row = ctx.store
+    .snapshot(ctx.workspace)
+    .pr_wait.find((entry) => entry.bead_id === bead_id);
+  if (!row || row.merge_sha === merge_sha) {
+    return;
+  }
+  await run.step(`update:merge_sha ${bead_id}`, () => {
+    if (!ctx.store.forceMergeCommit(ctx.workspace, { bead_id, merge_sha }).ok) {
+      throw new ForceFailure('merge_sha_not_saved');
+    }
+    return { reason: merge_sha };
+  });
+}
+
+/**
+ * Read again that a row's PR is merged and its merge commit is on the remote
+ * base, before a cleanup is started for it (UI-ttvg-2). A cleanup deletes the
+ * worktree and the branch, so a landing that cannot be confirmed ends the
+ * request: nothing is cleaned up and the Bead stays open. A row that only
+ * recorded the commit wrong is corrected and goes on.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
@@ -35,15 +60,13 @@ export function prActionsOf(ctx) {
  */
 export async function requireLanding(ctx, run, bead_id) {
   await run.step(`confirm:landing ${bead_id}`, async () => {
-    const found = await prActionsOf(ctx).confirmLanding(bead_id);
+    const found = await prActionsOf(ctx).confirmLanding(
+      bead_id,
+      (/** @type {string} */ merge_sha) =>
+        correctMergeCommit(ctx, run, bead_id, merge_sha)
+    );
     if (!found.ok) {
       throw new ForceFailure(found.reason);
-    }
-    const recorded = ctx.store
-      .snapshot(ctx.workspace)
-      .pr_wait.find((row) => row.bead_id === bead_id)?.merge_sha;
-    if (recorded && recorded !== found.merge_sha) {
-      throw new ForceFailure('merge_commit_mismatch');
     }
   });
 }

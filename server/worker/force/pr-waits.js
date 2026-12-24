@@ -15,7 +15,12 @@ import { endStandingAttempts } from './attempts.js';
 import { clearDiscard, clearTheWay } from './beads.js';
 import { clearConversations } from './conversations.js';
 import { waitForTurn } from './executions.js';
-import { dropPrRow, prActionsOf, prRowOf } from './pr-rows.js';
+import {
+  correctMergeCommit,
+  dropPrRow,
+  prActionsOf,
+  prRowOf
+} from './pr-rows.js';
 import { ForceFailure, within } from './run.js';
 
 /**
@@ -173,7 +178,13 @@ export async function settlePr(ctx, run, { landed_only = false } = {}) {
   const landing = await run.step(
     'confirm:landing',
     async () => {
-      const found = await actions.confirmLanding(bead_id);
+      const found = await actions.confirmLanding(
+        bead_id,
+        landed_only
+          ? (/** @type {string} */ merge_sha) =>
+              correctMergeCommit(ctx, run, bead_id, merge_sha)
+          : undefined
+      );
       if (!found.ok && landed_only) {
         throw new ForceFailure(found.reason);
       }

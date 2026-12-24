@@ -975,31 +975,142 @@ describe('a forced cleanup without a confirmed landing', () => {
     expect(remove).not.toHaveBeenCalled();
   });
 
-  test('cleans nothing up when GitHub names another merge commit than the row', async () => {
-    const { force, remove } = observed({
-      queue: () => ({
-        pr_wait: [
-          {
-            bead_id: 'UI-1',
-            added_at: 1,
-            pr_url: 'https://github.com/example/repo/pull/7',
-            head_ref: 'UI-1',
-            merge_sha: HEAD_SHA,
-            cleanup_cursor: 'branch_cleanup',
-            cleanup_target_sha: MERGE_SHA,
-            cleanup_head_sha: HEAD_SHA
-          }
-        ]
-      })
+  /**
+   * The merged row of `failedDeploy` or a later step, recording `merge_sha`
+   * instead of the commit GitHub names.
+   *
+   * @param {string|undefined} merge_sha
+   * @param {string} [cleanup_cursor]
+   */
+  const recording =
+    (merge_sha, cleanup_cursor = 'repo_operations') =>
+    () => ({
+      pr_wait: [
+        {
+          bead_id: 'UI-1',
+          added_at: 1,
+          pr_url: 'https://github.com/example/repo/pull/7',
+          head_ref: 'UI-1',
+          merge_sha,
+          cleanup_cursor,
+          cleanup_target_sha: MERGE_SHA,
+          cleanup_head_sha: HEAD_SHA
+        }
+      ]
     });
+  const atBranches = {
+    cursor: 'branch_cleanup',
+    failed: { reason: 'script_failed' }
+  };
+  const UPDATED = {
+    step: 'update:merge_sha UI-1',
+    result: 'ok',
+    reason: MERGE_SHA
+  };
 
-    const answer = await force(onCleanup('UI-1'), 'run');
+  test.each(
+    [
+      ['no merge commit', undefined],
+      ['another merge commit', HEAD_SHA]
+    ].flatMap(([recorded, merge_sha]) => [
+      [
+        recorded,
+        '[배포 없이 정리]',
+        merge_sha,
+        failedDeploy,
+        ONLY_UI_1,
+        'skip'
+      ],
+      [
+        recorded,
+        'a passed deployment',
+        merge_sha,
+        failedDeploy,
+        onOperation('dep'),
+        'pass'
+      ],
+      [
+        recorded,
+        'a cleanup run again',
+        merge_sha,
+        atBranches,
+        onCleanup('UI-1'),
+        'run'
+      ],
+      [
+        recorded,
+        'a cleanup left out',
+        merge_sha,
+        atBranches,
+        onCleanup('UI-1'),
+        'skip'
+      ]
+    ])
+  )(
+    'corrects a row that recorded %s and finishes %s',
+    async (_recorded, _what, merge_sha, input, target, action) => {
+      const { force, queue, beads, runs } = observed({
+        .../** @type {typeof failedDeploy} */ (input),
+        queue: recording(
+          /** @type {string|undefined} */ (merge_sha),
+          input === atBranches ? 'branch_cleanup' : 'repo_operations'
+        )
+      });
 
-    expect(answer.failure).toEqual({
-      step: 'confirm:landing UI-1',
-      reason: 'merge_commit_mismatch'
+      const answer = await force(
+        /** @type {typeof ONLY_UI_1} */ (target),
+        /** @type {string} */ (action)
+      );
+
+      expect(answer.outcome).toBe('applied');
+      expect(answer.steps[0]).toEqual(UPDATED);
+      expect(answer.steps[1]).toMatchObject({
+        step: expect.stringMatching(/^confirm:landing/),
+        result: 'ok'
+      });
+      expect(queue().done[0]).toMatchObject({
+        bead_id: 'UI-1',
+        merge_sha: MERGE_SHA
+      });
+      expect(beads['UI-1'].status).toBe('closed');
+      expect(runs).toEqual([]);
+    }
+  );
+
+  test('cleans nothing up when the corrected merge commit is not on the remote base', async () => {
+    const { force, queue, repo, remove } = observed({
+      ...failedDeploy,
+      queue: recording(undefined)
     });
+    repo.tip = HEAD_SHA;
+
+    const answer = await force(ONLY_UI_1, 'skip');
+
+    expect(answer.steps).toEqual([
+      UPDATED,
+      {
+        step: 'confirm:landing UI-1',
+        result: 'failed',
+        reason: 'not_in_base'
+      }
+    ]);
+    expect(answer.outcome).toBe('failed');
     expect(remove).not.toHaveBeenCalled();
+    expect(queue().pr_wait.map((row) => row.merge_sha)).toEqual([MERGE_SHA]);
+  });
+
+  test('corrects nothing while GitHub does not call the PR merged', async () => {
+    const { force, queue, remove } = observed({
+      ...failedDeploy,
+      queue: recording(HEAD_SHA),
+      prs: { 7: { head_ref: 'UI-1' } }
+    });
+
+    const answer = await force(ONLY_UI_1, 'skip');
+
+    expect(stepsOf(answer)).toEqual(['confirm:landing UI-1 → failed']);
+    expect(remove).not.toHaveBeenCalled();
+    expect(queue().pr_wait.map((row) => row.merge_sha)).toEqual([HEAD_SHA]);
   });
 });
 

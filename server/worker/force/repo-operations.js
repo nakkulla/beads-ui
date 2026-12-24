@@ -181,16 +181,15 @@ export async function continueCleanup(ctx, run, bead_id, options = {}) {
 
 /**
  * Whether a Bead's merged row is being cleaned up, so that a pass or a skip
- * lets that cleanup go on.
+ * lets that cleanup go on. Only a merged row has a cleanup to stand in, also
+ * when it recorded no merge commit.
  *
  * @param {Queue} queue
  * @param {string} bead_id
  */
 function inCleanup(queue, bead_id) {
   const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
-  return (
-    !!row?.merge_sha && !!(row.cleanup_cursor || queue.cleanup_failed[bead_id])
-  );
+  return !!row && !!(row.cleanup_cursor || queue.cleanup_failed[bead_id]);
 }
 
 /**

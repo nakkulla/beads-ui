@@ -7549,9 +7549,11 @@ export function createPrActions(deps) {
    * a row that recorded none, or another one, is corrected by this read.
    *
    * @param {string} bead_id
+   * @param {(merge_sha: string) => Promise<void>} [onMergeCommit] - Given the
+   * commit GitHub names for a merged PR, before the base is asked for it.
    * @returns {Promise<{ ok: true, merge_sha: string }|{ ok: false, reason: string }>}
    */
-  async function confirmLanding(bead_id) {
+  async function confirmLanding(bead_id, onMergeCommit) {
     const read = await readRowPr(bead_id);
     if (!read.ok) {
       return read;
@@ -7563,6 +7565,7 @@ export function createPrActions(deps) {
     if (!merge_sha) {
       return { ok: false, reason: 'merge_sha_unobserved' };
     }
+    await onMergeCommit?.(merge_sha);
     const refusal = await settleBaseRefusal(
       deps.store.snapshot(workspace),
       bead_id,
