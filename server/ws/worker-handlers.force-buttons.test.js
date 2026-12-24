@@ -621,7 +621,7 @@ describe('[지금 시작]', () => {
         ...input.payload
       }
     );
-    return { reply, forceStart, tick };
+    return { reply, forceStart, tick, store };
   }
 
   test.each(['session', 'failed', 'launched'])(
@@ -636,22 +636,55 @@ describe('[지금 시작]', () => {
     }
   );
 
-  test.each(['prerequisite_unmet', 'provider_gate', 'admission'])(
-    'starts a Bead the ordinary path left waiting (%s)',
+  test.each([
+    'slots_full',
+    'serial_lane_occupied',
+    'serial_lane_not_head',
+    'cpu_wait',
+    'prior_window_active',
+    'stop_cleanup_pending',
+    'interactive_session_active',
+    'base_unresolved:fetch',
+    'not_ready:open',
+    'bead_running',
+    'admission',
+    'a_reason_nobody_listed'
+  ])(
+    'leaves a Bead that only waits for its turn waiting (%s)',
     async (reason) => {
-      const { reply, forceStart } = await pressStart({ reason });
+      const { reply, forceStart, store } = await pressStart({ reason });
 
-      expect(forceStart).toHaveBeenCalledExactlyOnceWith(
-        WS,
-        'UI-1',
-        reply.force.request_id
-      );
-      expect(reply).toMatchObject({
-        ok: true,
-        force: { outcome: 'started', action: 'start' }
+      expect(reply.ok).toBe(true);
+      expect(reply.force).toBeUndefined();
+      expect(reply.queue.launch_feedback['UI-1']).toMatchObject({
+        stage: 'waiting',
+        reason
       });
+      expect(store.snapshot(WS).force_requests).toEqual({});
+      expect(forceStart).not.toHaveBeenCalled();
     }
   );
+
+  test.each([
+    'prerequisite_unmet',
+    'not_ready:blocked',
+    'usage_limit',
+    'outage',
+    'provider_gate',
+    'process_unconfirmed'
+  ])('starts a Bead the ordinary path cannot start (%s)', async (reason) => {
+    const { reply, forceStart } = await pressStart({ reason });
+
+    expect(forceStart).toHaveBeenCalledExactlyOnceWith(
+      WS,
+      'UI-1',
+      reply.force.request_id
+    );
+    expect(reply).toMatchObject({
+      ok: true,
+      force: { outcome: 'started', action: 'start' }
+    });
+  });
 
   test('gives the step and the reason when the start really fails', async () => {
     const { reply } = await pressStart({

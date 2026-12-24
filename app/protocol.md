@@ -1707,11 +1707,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `{ bead_id, root_dir?, feedback_id?, expected_revision? }`. The reply
   `{ ok, reason?, conflict?, force?, queue }` comes after the ordinary start
   ended. A Bead that waits in no lane answers `not_waiting`. One the ordinary
-  start left waiting (a prerequisite, a hold, a full lane,
-  `process_unconfirmed`, …) goes on as the forced request `queue_entry.start`
+  start cannot start goes on as the forced request `queue_entry.start`
   ([`force`](#기존-버튼의-강제-결과)), unless the Bead changed since
   `expected_revision` (`conflict: true`, `selection_changed`) or the click
-  carries none. Both launch operations accept a client correlation token of 32
+  carries none. The reasons are a prerequisite (`prerequisite_unmet`,
+  `not_ready:blocked`), a provider hold (`provider_gate`, `usage_limit`,
+  `outage`) and `process_unconfirmed`, listed once as `FORCED_START_REASONS` in
+  `server/worker/launch-feedback.js`. Any other wait (a slot, the lane order,
+  CPU, a window about to close, an unlisted reason) stays the accepted request
+  waiting its turn: `ok: true` without `force`, and `launch_feedback` says what
+  it waits for. Both launch operations accept a client correlation token of 32
   lowercase hexadecimal digits. It has no authority over a start or retry. An
   absent token gets a server-generated identity. The worker queue and each
   monitor workspace may include `launch_feedback[bead_id]` on snapshots and
@@ -2258,8 +2263,9 @@ Bead마다 따로 처리한다. 병합을 확인하지 못한 Bead에는 강제 
 `force: { request_id, target, action, pin, outcome, line, steps, failure, waiting_for }`가
 실린다. ✕ 내리기, [지금 시작], [지금 재시도], ▶ 이어하기, 실행 중인 검증·배포의
 `취소`는 평소 경로가 먼저 처리하고, 평소 경로가 받지 않는 상태일 때만 `force`를
-싣는다. [폐기]의 `attempt_id`가 그 `bead_id`의 시도가 아니면
-`selection_changed`로 답한다.
+싣는다. [지금 시작]이 자리나 레인 순서를 기다리는 것은 받지 않은 상태가 아니다.
+그것을 넘는 시작은 강제 조작 창의 `queue_entry.start`에만 있다. [폐기]의
+`attempt_id`가 그 `bead_id`의 시도가 아니면 `selection_changed`로 답한다.
 
 카드의 결과 줄은 `line`을 그대로 보인다. `failed`와 `queued`는 다음 클릭까지
 남는다. `queued`이고 `waiting_for`에 `own`도 `unconfirmed`도 없으면

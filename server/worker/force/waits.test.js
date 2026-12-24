@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { requestStartNow } from '../scheduler.js';
 import { queueFilePath } from '../state-paths.js';
 import {
   accountOf,
@@ -315,6 +316,22 @@ describe('a work folder whose process nobody could confirm gone', () => {
     });
     expect(spawns).toEqual([]);
     expect(queue().process_unconfirmed).toEqual(MARK);
+  });
+
+  test('is what an ordinary start says it stopped on', async () => {
+    const { att, workspace, spawns } = marked({ status: 'stopped' });
+    requestStartNow(workspace, 'UI-1', Date.now());
+
+    await att.scheduler.tick(workspace, {
+      bead_id: 'UI-1',
+      feedback_id: 'f'.repeat(32)
+    });
+
+    expect(att.scheduler.launchFeedback(workspace)['UI-1']).toMatchObject({
+      stage: 'waiting',
+      reason: 'process_unconfirmed'
+    });
+    expect(spawns).toEqual([]);
   });
 
   test('takes one from a start, also when nothing waits in a lane', async () => {

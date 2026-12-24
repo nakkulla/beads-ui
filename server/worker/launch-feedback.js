@@ -18,9 +18,25 @@ const WAIT_REASONS = new Set([
   'bead_running',
   'stop_cleanup_pending',
   'interactive_session_active',
+  'process_unconfirmed',
   'not_ready:blocked',
   'not_ready:open',
   'base_unresolved:fetch'
+]);
+/**
+ * The waits [지금 시작] goes on past with a forced start (worker-force-api §4):
+ * the ordinary start says it cannot start this Bead. Every other wait, a new
+ * one included, is the accepted request waiting for a slot, its lane or
+ * something about to be ready. Going past those is left to the 강제 조작 창,
+ * which says what it skips.
+ */
+export const FORCED_START_REASONS = new Set([
+  'prerequisite_unmet',
+  'not_ready:blocked',
+  'provider_gate',
+  'usage_limit',
+  'outage',
+  'process_unconfirmed'
 ]);
 const FAILURE_REASONS = new Set([
   'worktree_add_failed',

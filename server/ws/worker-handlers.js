@@ -183,6 +183,7 @@ import {
   isImplementationSource,
   latestImplementationSources
 } from '../worker/implementation-attempt.js';
+import { FORCED_START_REASONS } from '../worker/launch-feedback.js';
 import { observationVerifyPolicy } from '../worker/merge-candidates.js';
 import {
   evaluateMergeGate,
@@ -8203,10 +8204,11 @@ export function handleWorkerQueueReorder(ws, req) {
  * 대기 레인에 없는 bead는 이유를 돌려준다. 유예는 대기 항목만 갖는 상태이므로
  * 그 클릭을 조용히 버리면 `▶ 진행` 세 자리 결함과 같은 모양이 된다.
  *
- * 이 경로가 그 행을 시작하지 못하고 대기로 남기면(선행, 보류, 자리,
- * `process_unconfirmed` 등) 강제 처리기의 `queue_entry.start`가 이어받는다
- * (worker-force-api §4). 그 사이 대상이 바뀐 클릭과 본 판본이 없는 클릭은
- * 넘기지 않는다.
+ * 이 경로가 그 행을 시작하지 못한다고 답하면(선행, 공급자 보류,
+ * `process_unconfirmed`) 강제 처리기의 `queue_entry.start`가 이어받는다
+ * (worker-force-api §4). 자리·레인 순서·준비를 기다리는 행은 평소 대기로 둔다.
+ * 넘기는 사유는 `FORCED_START_REASONS`에만 있다. 그 사이 대상이 바뀐 클릭과 본
+ * 판본이 없는 클릭은 넘기지 않는다.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -8247,8 +8249,8 @@ export async function handleWorkerQueueStartNow(ws, req) {
     } catch (err) {
       log('worker tick after start-now failed for %s: %o', key, err);
     }
-    const left = startLeftWaiting(key, p.bead_id, feedback_id);
-    if (left && Number.isSafeInteger(p.expected_revision)) {
+    const stopped = startCannotGoOn(key, p.bead_id, feedback_id);
+    if (stopped && Number.isSafeInteger(p.expected_revision)) {
       const store = queueStore();
       const keys = actionKeys(store.snapshot(key), req.type, p);
       if (store.actionRevisionMatches(key, p.expected_revision, keys)) {
@@ -8280,20 +8282,20 @@ export async function handleWorkerQueueStartNow(ws, req) {
 }
 
 /**
- * Whether the ordinary start this click asked for ended with the Bead still
- * waiting. A launch under way, one that really failed and one another pass
- * owns are not that: a second start beside them would only collide.
+ * Whether the ordinary start this click asked for ended on a wait it cannot
+ * end itself ({@link FORCED_START_REASONS}). A launch under way and one that
+ * really failed are not that: a second start beside them would only collide.
  *
  * @param {string} key
  * @param {string} bead_id
  * @param {string|undefined} feedback_id
  */
-function startLeftWaiting(key, bead_id, feedback_id) {
+function startCannotGoOn(key, bead_id, feedback_id) {
   const row = workerLaunchFeedback(key, queueStore().snapshot(key))?.[bead_id];
   return (
     row?.operation === 'start' &&
     row.stage === 'waiting' &&
-    row.reason !== 'bead_running' &&
+    FORCED_START_REASONS.has(row.reason ?? '') &&
     (feedback_id === undefined || row.feedback_id === feedback_id)
   );
 }
