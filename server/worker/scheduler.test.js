@@ -75576,6 +75576,28 @@ describe('claims an interrupted start leaves behind (UI-rh8q)', () => {
     }
   );
 
+  test('gives back the claim of a launch whose window was refused', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live);
+    seedStart(env.store, { worker_claim: 'written' });
+    env.store.updateAttempt(WS, {
+      attempt_id: CUT,
+      patch: {
+        status: 'failed',
+        transport: 'hub',
+        hub_phase: 'refused',
+        continuity: { phase: 'work', slot: true }
+      }
+    });
+
+    await env.scheduler.reconcile(WS);
+
+    expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+    expect(env.record(CUT)?.worker_claim).toBe('released');
+  });
+
   test('closes the record alone when someone else holds the bead', async () => {
     const live = liveIssues({
       [BEAD]: { status: 'in_progress', assignee: 'person' }

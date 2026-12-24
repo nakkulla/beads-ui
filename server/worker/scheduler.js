@@ -29873,10 +29873,11 @@ export function createScheduler(deps) {
       // Only a RUNNING attempt can still own the bead. A `retry_wait` rung has
       // no session and waits for a new dispatch, which `bd ready` admits only
       // once the bead is `open` again — so it is a release candidate, never a
-      // live owner.
+      // live owner. A refused opening keeps its `continuity`, but no window.
       if (
         a &&
-        (a.status === 'running' || (a.continuity && a.hub_phase !== 'closed'))
+        (a.status === 'running' ||
+          (a.continuity && !['closed', 'refused'].includes(a.hub_phase)))
       ) {
         live_beads.add(a.bead_id);
       }
