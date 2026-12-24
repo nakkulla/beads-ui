@@ -3644,6 +3644,36 @@ describe('worker discard coordinator abandonment', () => {
     ).toMatchObject({ phase: 'abandoned', abandon_resume });
   });
 
+  test('lets the step under way finish and starts no further one', async () => {
+    const env = setup();
+    let finishArchive = () => {};
+    const archived = env.archive.create();
+    env.archive.create.mockClear();
+    env.archive.create.mockReturnValueOnce(
+      /** @type {any} */ (
+        new Promise((resolve) => {
+          finishArchive = () => resolve(archived);
+        })
+      )
+    );
+    const discarding = env.coordinator.discard({
+      bead_id: 'UI-1',
+      attempt_id: 'att-1',
+      expected_revision: env.store.snapshot(workspace).revision
+    });
+    await vi.waitFor(() => expect(env.archive.create).toHaveBeenCalled());
+
+    const abandoned = env.coordinator.forceAbandon('discard-1');
+    finishArchive();
+    await discarding;
+
+    expect(await abandoned).toMatchObject({ ok: true });
+    expect(
+      env.store.snapshot(workspace).discard_operations['discard-1']
+    ).toMatchObject({ phase: 'abandoned' });
+    expect(env.gh.closePr).not.toHaveBeenCalled();
+  });
+
   test('skips abandoned work during recovery', async () => {
     const env = setup();
     seedFailedOperation(env);

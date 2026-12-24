@@ -11510,14 +11510,21 @@ describe('[완료로 내리기] — a merged row ends on a person’s confirmati
     ]);
   });
 
-  test('closes the bead and leaves the worktree and branch untouched', async () => {
+  test('closes a bead that is still open', async () => {
     const h = makeSettle();
     h.bd.readStatus.mockResolvedValueOnce('resolved');
+
+    await h.actions.finishLanded(BEAD, MERGED);
+
+    expect(h.calls).toContain(`bd:setStatus:${BEAD}:closed`);
+  });
+
+  test('leaves the worktree and branch untouched', async () => {
+    const h = makeSettle();
 
     const result = await h.actions.finishLanded(BEAD, MERGED);
 
     expect(result).toEqual({ ok: true });
-    expect(h.calls).toContain(`bd:setStatus:${BEAD}:closed`);
     expect(
       h.calls.filter((call) => call.startsWith('wt:') || call === 'git:push')
     ).toEqual([]);

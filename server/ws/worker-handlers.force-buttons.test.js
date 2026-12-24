@@ -664,6 +664,44 @@ describe('[배포 없이 정리]와 [배포 재시도]', () => {
     expect(made.repoOperationCoordinator.forceResult).not.toHaveBeenCalled();
   });
 
+  test.each([
+    { step: 'branch_cleanup' },
+    { operation_id: 'dep-earlier' },
+    { target_base: 'other' },
+    { target_sha: HEAD },
+    { merge_sha: HEAD }
+  ])(
+    'asks for a new choice when the retry names another deployment %j',
+    async (patch) => {
+      const made = parts();
+      const store = workspace(stopped, made);
+
+      const reply = await press(
+        'worker-cleanup-retry',
+        handlers.handleWorkerCleanupRetry,
+        {
+          bead_id: 'UI-1',
+          deploy_retry: {
+            step: 'repo_operations',
+            operation_id: 'dep',
+            target_base: 'main',
+            target_sha: MERGED,
+            merge_sha: MERGED,
+            ...patch
+          },
+          expected_revision: store.snapshot(WS).revision
+        }
+      );
+
+      expect(reply).toMatchObject({
+        retried: false,
+        conflict: true,
+        reason: 'selection_changed'
+      });
+      expect(made.prActions.forceCleanup).not.toHaveBeenCalled();
+    }
+  );
+
   test('runs the stopped cleanup again for the deployment it names', async () => {
     const made = parts();
     const store = workspace(stopped, made);
