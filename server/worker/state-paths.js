@@ -17,9 +17,23 @@ import os from 'node:os';
 import path from 'node:path';
 
 /**
+ * The state home used when `$XDG_STATE_HOME` gives none: `~/.local/state` per
+ * the XDG Base Directory Specification. Under Vitest it is a temp path instead,
+ * because a write that lands after a test cleared the variable would otherwise
+ * reach the operator's real state.
+ *
+ * @returns {string} Absolute path to the default state home root.
+ */
+export function defaultStateHome() {
+  if (process.env.VITEST === 'true') {
+    return path.join(os.tmpdir(), 'bdui-test-no-state');
+  }
+  return path.join(os.homedir(), '.local', 'state');
+}
+
+/**
  * Resolve the XDG state home directory. Uses `$XDG_STATE_HOME` when set to a
- * non-empty value; otherwise falls back to `~/.local/state` per the XDG Base
- * Directory Specification.
+ * non-empty value; otherwise falls back to `defaultStateHome()`.
  *
  * @returns {string} Absolute path to the state home root.
  */
@@ -28,7 +42,7 @@ export function stateHome() {
   if (typeof xdg === 'string' && xdg.trim().length > 0) {
     return xdg;
   }
-  return path.join(os.homedir(), '.local', 'state');
+  return defaultStateHome();
 }
 
 /**
