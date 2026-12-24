@@ -582,7 +582,9 @@ export function createHistoryFeed(options) {
     for (const [operation_id, op] of Object.entries(current.repo_operations)) {
       if (
         previous.repo_operations[operation_id]?.state === op.state ||
-        !['succeeded', 'failed', 'cancelled'].includes(op.state)
+        !['succeeded', 'failed', 'cancelled'].includes(op.state) ||
+        // The forced request writes its own line; the script reported nothing.
+        (op.forced && !previous.repo_operations[operation_id]?.forced)
       ) {
         continue;
       }

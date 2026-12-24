@@ -4162,6 +4162,7 @@ describe('worker/pr-actions — RepoOperation cleanup lane', () => {
     expect(operations.waitForDeployTerminal).toHaveBeenCalledWith('deploy-1', {
       target_base: 'main',
       merged_sha: 'c'.repeat(40),
+      link_bead_id: BEAD,
       timeout_ms: 321
     });
     expect(completed).toMatchObject({ ok: true, reason: null });
@@ -4396,6 +4397,7 @@ describe('post-merge cleanup — verify absent builds no verify stage (§7.2/§8
     expect(operations.waitForDeployTerminal).toHaveBeenCalledWith('deploy-1', {
       target_base: 'main',
       merged_sha: 'c'.repeat(40),
+      link_bead_id: BEAD,
       timeout_ms: 4321
     });
     expect(env.git_argv.some((args) => args[0] === 'fetch')).toBe(false);

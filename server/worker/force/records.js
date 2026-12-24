@@ -28,9 +28,10 @@ import { FORCE_TARGET_FIELDS, FORCE_TARGET_IDS } from './exits.js';
  */
 
 /**
- * The execution a `queued` request stands behind.
+ * The execution a `queued` request stands behind. `own` is the request's own
+ * run, which has its place in line and starts by itself.
  *
- * @typedef {{ operation_id: string, generation: string, kind: string, bead_ids: string[] }} ForceWaiting
+ * @typedef {{ operation_id: string, generation: string, kind: string, bead_ids: string[], own?: true }} ForceWaiting
  */
 
 /**
@@ -105,8 +106,19 @@ import { FORCE_TARGET_FIELDS, FORCE_TARGET_IDS } from './exits.js';
 
 /**
  * Who forced a repository operation's result and what was not checked.
+ * `replaced` is what the record really said before; the exit code and the log
+ * stay on the operation itself. `observed_sha` is the commit the service
+ * answered with, or null when nobody could ask it.
  *
- * @typedef {{ request_id: string, action: 'pass'|'fail'|'skip', actor: ForceActor, reason: string|null, skipped_checks: string[], at: number, observed_sha?: string|null, observation?: string }} ForcedResult
+ * @typedef {{ request_id: string, action: 'pass'|'fail'|'skip', actor: ForceActor, reason: string|null, skipped_checks: string[], at: number, replaced?: { state: string, code: string|null }, observed_sha?: string|null }} ForcedResult
+ */
+
+/**
+ * A landing of a shared design whose verification or deployment a person
+ * forced (worker-force-api §3): the Bead is finished, the shared acceptance is
+ * not. It is judged again from real runs only.
+ *
+ * @typedef {{ landing: string, pr_url: string|null, target_sha: string|null, head_sha: string|null, at: number }} UnconfirmedAcceptance
  */
 
 /** Finished requests kept for replay answers, oldest dropped first. */
@@ -300,7 +312,10 @@ function normalizeRequest(request_id, value) {
             operation_id: waiting.operation_id,
             generation: waiting.generation,
             kind: String(waiting.kind ?? ''),
-            bead_ids: strings(waiting.bead_ids)
+            bead_ids: strings(waiting.bead_ids),
+            ...(waiting.own === true
+              ? { own: /** @type {const} */ (true) }
+              : {})
           }
         : null,
     finished_at: finite(value.finished_at),
@@ -490,6 +505,7 @@ export function normalizeForcedResult(value) {
   ) {
     return null;
   }
+  const replaced = isRecord(value.replaced) ? value.replaced : null;
   return {
     request_id: value.request_id,
     action: /** @type {ForcedResult['action']} */ (value.action),
@@ -497,10 +513,49 @@ export function normalizeForcedResult(value) {
     reason: text(value.reason) ? value.reason : null,
     skipped_checks: strings(value.skipped_checks),
     at,
+    ...(replaced && text(replaced.state)
+      ? {
+          replaced: {
+            state: replaced.state,
+            code: text(replaced.code) ? replaced.code : null
+          }
+        }
+      : {}),
     ...(value.observed_sha === null ||
     (typeof value.observed_sha === 'string' && SHA_RE.test(value.observed_sha))
       ? { observed_sha: value.observed_sha }
-      : {}),
-    ...(text(value.observation) ? { observation: value.observation } : {})
+      : {})
   };
+}
+
+/**
+ * The forced result each Bead of a repository operation carries.
+ *
+ * @param {unknown} raw
+ * @returns {Record<string, ForcedResult>}
+ */
+export function normalizeForcedSubjects(raw) {
+  return perBead(raw, normalizeForcedResult);
+}
+
+/**
+ * @param {unknown} raw
+ * @returns {Record<string, UnconfirmedAcceptance>}
+ */
+export function normalizeUnconfirmedAcceptances(raw) {
+  /** @param {unknown} value */
+  const sha = (value) =>
+    typeof value === 'string' && SHA_RE.test(value) ? value : null;
+  return perBead(raw, (value, at) => {
+    const landing = sha(value.landing);
+    return landing
+      ? {
+          landing,
+          pr_url: text(value.pr_url) ? value.pr_url : null,
+          target_sha: sha(value.target_sha),
+          head_sha: sha(value.head_sha),
+          at
+        }
+      : null;
+  });
 }

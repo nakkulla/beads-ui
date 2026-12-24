@@ -44,7 +44,12 @@ export function completedSharedEvidence(metadata, landing) {
  * A reused verification can name the pre-merge head. Its tree and script
  * must still be the exact ones selected by the merge's first parent.
  *
- * @param {{work:string,base:string,landing:string,bead_id:string,foreign:boolean,pr_url?:string|null,target_sha?:string|null,head_sha?:string|null,queue:import('./queue-store.js').Queue,gitRun:Function,resolveRepoOps:Function,operations:any}} input
+ * Only real runs count: a result a person forced finishes the Bead, never the
+ * shared acceptance (worker-force-api §3). `covering` judges a landing that
+ * was finished on such a result again, and there a later verification of a
+ * commit containing the landing speaks for it too.
+ *
+ * @param {{work:string,base:string,landing:string,bead_id:string,foreign:boolean,pr_url?:string|null,target_sha?:string|null,head_sha?:string|null,queue:import('./queue-store.js').Queue,gitRun:Function,resolveRepoOps:Function,operations:any,covering?:boolean}} input
  * @returns {Promise<LandingEvidence>}
  */
 export async function sharedLandingEvidence(input) {
@@ -130,12 +135,45 @@ export async function sharedLandingEvidence(input) {
               (head && subject.merged_sha === head))
         )
     );
-    if (!verified) {
+    const proof =
+      verified?.[0] ?? (input.covering ? await coveringVerify() : null);
+    if (!proof) {
       throw new Error('shared_spec_result');
     }
-    verify = 'repo-op:' + verified[0];
+    verify = 'repo-op:' + proof;
   }
-  const subject = { target_base: base, merged_sha: landing, bead_id };
+  /** A verification of the base itself that ran on a tree holding the landing. */
+  async function coveringVerify() {
+    for (const [operation_id, op] of Object.entries(queue.repo_operations)) {
+      if (
+        op.kind === 'verify' &&
+        op.state === 'succeeded' &&
+        op.target_sha &&
+        (op.verify_stage === 'post_merge' || op.target === 'base_only') &&
+        (await contains(op.target_sha)) &&
+        matches(op, (await declaration(op.effective_base_sha)).verify)
+      ) {
+        return operation_id;
+      }
+    }
+    return null;
+  }
+  /** @param {string} target_sha */
+  async function contains(target_sha) {
+    return (
+      (
+        await gitRun(['merge-base', '--is-ancestor', landing, target_sha], {
+          cwd: work
+        })
+      ).code === 0
+    );
+  }
+  const subject = {
+    target_base: base,
+    merged_sha: landing,
+    bead_id,
+    proven_only: true
+  };
   const exact =
     !foreign && operations
       ? await operations.findExactDeployOperation(subject)

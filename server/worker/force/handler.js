@@ -11,6 +11,7 @@
  */
 import { debug } from '../../logging.js';
 import { FORCE_ACTIONS } from './actions.js';
+import { operationLive } from './executions.js';
 import { forceExit } from './exits.js';
 import { mergeVerdict } from './pr-waits.js';
 import {
@@ -18,7 +19,12 @@ import {
   parseForceRequest,
   unattendedSessions
 } from './request.js';
-import { ForceFailure, ForceQueued, createForceRun } from './run.js';
+import {
+  ForceFailure,
+  ForceQueued,
+  createForceRun,
+  failureReason
+} from './run.js';
 import { executionGeneration, locateTarget } from './targets.js';
 
 const log = debug('worker:force');
@@ -36,6 +42,8 @@ const log = debug('worker:force');
  * @property {any} runtime - The process-wide Worker runtime, or null.
  * @property {string|null} bead_id - The Bead the target belongs to.
  * @property {() => number} now
+ * @property {number} answer_wait_ms - How long an answer waits for work that
+ * may take minutes. What takes longer answers `started` and goes on.
  */
 
 /**
@@ -90,10 +98,10 @@ const OUTCOME_WORDS = Object.freeze({
 });
 
 /**
- * @param {{ workspace: string, store: ReturnType<typeof import('../queue-store.js').createQueueStore>, attachment?: () => any, runtime?: () => any, runningSessions?: () => string[], ports?: () => import('./targets.js').ForceTargetPorts, notifyChanged?: (workspace: string) => void, now?: () => number }} deps
+ * @param {{ workspace: string, store: ReturnType<typeof import('../queue-store.js').createQueueStore>, attachment?: () => any, runtime?: () => any, runningSessions?: () => string[], ports?: () => import('./targets.js').ForceTargetPorts, notifyChanged?: (workspace: string) => void, now?: () => number, answer_wait_ms?: number }} deps
  */
 export function createForceHandler(deps) {
-  const { workspace, store } = deps;
+  const { workspace, store, answer_wait_ms = 5_000 } = deps;
   const now = deps.now ?? (() => Date.now());
   const attachment = deps.attachment ?? (() => null);
   const notifyChanged = deps.notifyChanged ?? (() => {});
@@ -167,11 +175,14 @@ export function createForceHandler(deps) {
     const landed = store.recordForceHistory(workspace, {
       bead_id: record.target.kind === 'repo_operation' ? null : bead_id,
       operation_id: record.target.operation_id ?? null,
-      summary: `강제 조작 [${label}] · ${OUTCOME_WORDS[outcome]}${
-        record.failure
-          ? ` — ${record.failure.step} · ${record.failure.reason}`
-          : ''
-      }`,
+      summary: [
+        `강제 조작 [${label}] · ${OUTCOME_WORDS[outcome]}${
+          record.failure
+            ? ` — ${record.failure.step} · ${record.failure.reason}`
+            : ''
+        }`,
+        ...(record.notes ?? [])
+      ].join(' · '),
       force: {
         request_id: record.request_id,
         action: record.action,
@@ -269,7 +280,8 @@ export function createForceHandler(deps) {
           att: attachment(),
           runtime: deps.runtime?.() ?? null,
           bead_id,
-          now
+          now,
+          answer_wait_ms
         },
         run
       );
@@ -307,8 +319,7 @@ export function createForceHandler(deps) {
           outcome: 'failed',
           failure: {
             step: failed?.step ?? name,
-            reason:
-              error instanceof ForceFailure ? error.reason : 'internal_error'
+            reason: failureReason(error)
           },
           notes: run.notes()
         },
@@ -423,20 +434,34 @@ export function createForceHandler(deps) {
   }
 
   /**
-   * Whether the execution a queued request stands behind is over.
+   * Whether the execution a queued request stands behind is over, or its own
+   * run began. Judged by the same question that made it wait, so a request
+   * woken here never goes straight back to the same place.
    *
    * @param {ForceRequestRecord} record
    */
   function turnCame(record) {
     const waiting = record.waiting_for;
-    const operation = waiting
-      ? store.snapshot(workspace).repo_operations[waiting.operation_id]
-      : null;
+    if (!waiting) {
+      return true;
+    }
+    const queue = store.snapshot(workspace);
+    const operation = queue.repo_operations[waiting.operation_id];
+    if (waiting.own) {
+      const request = queue.manual_deploy_requests.find(
+        (row) => row.operation_id === waiting.operation_id
+      );
+      return operation
+        ? !['queued', 'retry_pending'].includes(operation.state)
+        : !request ||
+            !!request.execution_id ||
+            !!request.failure ||
+            request.cancelled_at !== undefined;
+    }
     return (
-      !waiting ||
       !operation ||
-      operation.state !== 'running' ||
-      executionGeneration(operation) !== waiting.generation
+      executionGeneration(operation) !== waiting.generation ||
+      !operationLive(attachment(), queue, waiting.operation_id)
     );
   }
 

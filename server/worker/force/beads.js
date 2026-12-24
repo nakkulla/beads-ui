@@ -9,8 +9,9 @@ import { discardOperationActive } from '../discard-phase.js';
 import { endAttempts } from './attempts.js';
 import { clearConversations } from './conversations.js';
 import { abandonDiscard } from './discards.js';
+import { operationLive, waitBehindRunning } from './executions.js';
 import { dropPrRow, prRowOf } from './pr-rows.js';
-import { waitBehindRunning } from './repo-operations.js';
+import { ForceFailure } from './run.js';
 import { attemptsOf } from './targets.js';
 
 /** Statuses `clear` does not have to end before it takes the record away. */
@@ -34,8 +35,9 @@ export async function clearDiscard(ctx, run, bead_id) {
 }
 
 /**
- * Take the Bead off every repository operation that has not run yet. Another
- * Bead waiting on the same operation keeps it.
+ * Take the Bead off every repository operation nothing runs for it any more:
+ * a waiting one, and one held because nobody confirmed its end. Another Bead
+ * on the same operation keeps it.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
@@ -44,22 +46,34 @@ export async function clearDiscard(ctx, run, bead_id) {
  * already finished, which `clear` takes away and `settle` leaves as history.
  */
 export async function detachOperations(ctx, run, bead_id, options = {}) {
-  const operations = Object.entries(
-    ctx.store.snapshot(ctx.workspace).repo_operations
-  ).filter(
-    ([, operation]) =>
+  const queue = ctx.store.snapshot(ctx.workspace);
+  const operations = Object.entries(queue.repo_operations).filter(
+    ([operation_id, operation]) =>
       operation.subjects.some((subject) => subject.bead_id === bead_id) &&
-      (operation.state === 'queued' ||
-        operation.state === 'retry_pending' ||
-        (options.ended === true &&
-          (operation.state === 'failed' || operation.state === 'cancelled')))
+      (operation.state === 'failed' || operation.state === 'cancelled'
+        ? options.ended === true
+        : operation.state !== 'succeeded' &&
+          !operationLive(ctx.att, queue, operation_id))
   );
+  const coordinator = ctx.att?.repoOperationCoordinator;
   for (const [operation_id, operation] of operations) {
-    await run.step(`detach:repo_operation ${operation_id}`, () => {
+    await run.step(`detach:repo_operation ${operation_id}`, async () => {
       const others = operation.subjects.some(
         (subject) => subject.bead_id !== bead_id
       );
-      ctx.store.detachRepoOperation(ctx.workspace, { operation_id, bead_id });
+      if (typeof coordinator?.forceDetach === 'function') {
+        const detached = await coordinator.forceDetach({
+          operation_id,
+          bead_id
+        });
+        if (!detached.ok) {
+          // Its script started between the check and the lock.
+          await waitBehindRunning(ctx, run, { operation_id });
+          throw new ForceFailure(detached.code);
+        }
+      } else {
+        ctx.store.detachRepoOperation(ctx.workspace, { operation_id, bead_id });
+      }
       return others
         ? undefined
         : { reason: `operation_${operation.kind}_ended` };

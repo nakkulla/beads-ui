@@ -2104,8 +2104,10 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 | `queue`          | 없음               | `patch`                                 |
 
 `bead`의 `pass`·`fail`·`skip`은 여러 Bead가 함께 걸린 저장소 작업에서 그 Bead의
-연결에만 적용한다. 어느 작업인지 `operation_id`로 지정하고, 생략하면 그 Bead의
-가장 최근 작업이다. 작업 전체에 적용하려면 `repo_operation`을 대상으로 한다.
+연결에만 적용한다. 어느 작업인지 `operation_id`로 지정하고, 생략하면 그 Bead가
+기다리거나 멈춘 작업, 없으면 가장 최근 작업이다. 작업 전체에 적용하려면
+`repo_operation`을 대상으로 한다. 강제로 통과시킨 결과는 그 Bead의 정리와
+닫기에만 쓰이고 다른 Bead의 성공 근거가 되지 않는다.
 
 응답:
 
@@ -2117,7 +2119,8 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 - `failure`: 실패한 단계와 사유 `{ step, reason }`, 아니면 `null`.
 - `waiting_for`: `queued`일 때 앞선 실행
   `{ operation_id, generation, kind, bead_ids }`. 이 값을 `pin`에 담아
-  `interrupt: true`로 다시 보내면 그 실행을 끝내고 진행한다.
+  `interrupt: true`로 다시 보내면 그 실행을 끝내고 진행한다. `own: true`면 이
+  요청이 만든 실행이 차례를 기다리는 것이고, 끝낼 앞선 실행은 없다.
 - `notes`: 사람이 확인해야 하는 줄. 예: 배포를 중간에 끊은 경우.
 - `history`: 이력 기록 결과 `ok` 또는 `failed`. 조작 결과는 바꾸지 않는다.
 - `queue`: 처리 뒤 대기열. REST는 `GET /api/worker/queue`와 같은 모양이다.

@@ -24,6 +24,21 @@ export class ForceFailure extends Error {
 }
 
 /**
+ * Why something failed. The Worker's own errors are named by a token, which
+ * says more than the fact that something threw.
+ *
+ * @param {unknown} error
+ * @returns {string}
+ */
+export function failureReason(error) {
+  if (error instanceof ForceFailure) {
+    return error.reason;
+  }
+  const message = error instanceof Error ? error.message : '';
+  return /^[a-z][a-z0-9_:]{2,120}$/.test(message) ? message : 'internal_error';
+}
+
+/**
  * The request has to stand behind a script that is running now.
  */
 export class ForceQueued extends Error {
@@ -34,6 +49,32 @@ export class ForceQueued extends Error {
     super(`waiting for ${waiting_for.operation_id}`);
     this.name = 'ForceQueued';
     this.waiting_for = waiting_for;
+  }
+}
+
+/**
+ * What work that may take minutes answered in time, or null while it goes on.
+ * It is never cut off; an error it ends with later is its owner's to report.
+ *
+ * @template T
+ * @param {Promise<T>|T} work
+ * @param {number} timeout_ms
+ * @returns {Promise<T|null>}
+ */
+export async function within(work, timeout_ms) {
+  /** @type {ReturnType<typeof setTimeout>|undefined} */
+  let timer;
+  const running = Promise.resolve(work);
+  running.catch(() => {});
+  try {
+    return await Promise.race([
+      running,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), timeout_ms);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -102,8 +143,7 @@ export function createForceRun(deps) {
           deps.persist({
             step: name,
             result: 'failed',
-            reason:
-              error instanceof ForceFailure ? error.reason : 'internal_error'
+            reason: failureReason(error)
           });
           if (error instanceof ForceFailure) {
             throw Object.assign(error, { step: name });

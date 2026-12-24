@@ -14,26 +14,9 @@
 import { endStandingAttempts } from './attempts.js';
 import { clearDiscard, detachOperations } from './beads.js';
 import { clearConversations } from './conversations.js';
-import { dropPrRow, prRowOf } from './pr-rows.js';
-import { waitBehindRunning } from './repo-operations.js';
-import { ForceFailure } from './run.js';
-
-/**
- * How long the answer waits for GitHub's word on a merge that got its turn at
- * once. A merge behind others answers `started` and learns it later.
- */
-const MERGE_VERDICT_WAIT_MS = 5_000;
-
-/**
- * @param {ForceContext} ctx
- */
-function prActionsOf(ctx) {
-  const actions = ctx.att?.prActions;
-  if (typeof actions?.confirmLanding !== 'function') {
-    throw new ForceFailure('worker_not_attached');
-  }
-  return actions;
-}
+import { waitBehindRunning } from './executions.js';
+import { dropPrRow, prActionsOf, prRowOf } from './pr-rows.js';
+import { ForceFailure, within } from './run.js';
 
 /**
  * The PR and commit the caller saw. The request was refused without them.
@@ -130,15 +113,9 @@ export async function mergePr(ctx, run) {
       authority_id: queued.authority_id,
       head_sha: pin.head_sha
     };
-    /** @type {ReturnType<typeof setTimeout>|undefined} */
-    let timer;
-    await Promise.race([
-      ctx.att.mergeQueue?.kick(),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, MERGE_VERDICT_WAIT_MS);
-      })
-    ]);
-    clearTimeout(timer);
+    // A merge that got its turn at once has GitHub's word soon. One behind
+    // others answers `started` and learns it later.
+    await within(ctx.att.mergeQueue?.kick(), ctx.answer_wait_ms);
     const verdict = mergeVerdict(ctx.store.snapshot(ctx.workspace), follow);
     if (verdict?.outcome === 'failed') {
       throw new ForceFailure(verdict.reason);

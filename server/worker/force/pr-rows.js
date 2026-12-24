@@ -6,6 +6,20 @@
  * @import { ForceContext } from './handler.js'
  */
 import { resolvePrRef } from '../pr-poller.js';
+import { ForceFailure } from './run.js';
+
+/**
+ * The PR actions of this workspace's attachment.
+ *
+ * @param {ForceContext} ctx
+ */
+export function prActionsOf(ctx) {
+  const actions = ctx.att?.prActions;
+  if (typeof actions?.confirmLanding !== 'function') {
+    throw new ForceFailure('worker_not_attached');
+  }
+  return actions;
+}
 
 /**
  * Which PR a Bead's row stands for, or null when no row is drawn for it.

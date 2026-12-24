@@ -1039,6 +1039,7 @@ export function defaultProbePid(pid) {
  *   repoOperationArchive?: ReturnType<typeof createRepoOperationArchive>,
  *   providerHealth?: ReturnType<typeof createProviderHealth>,
  *   repoOperationMigration?: { run: () => Promise<any> },
+ *   repoOperationDeps?: Partial<Parameters<typeof createRepoOperationCoordinator>[0]>,
  *   runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null,
  *   getSubscriberCount?: () => number,
  *   runJson?: typeof runBdJsonProjected,
@@ -1488,7 +1489,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       : {}),
     // The automatic failure conversation of a manual deploy (UI-jbl1 §3.1).
     failureConversation: runtime.failureConversation,
-    runtime_identity: options.runtime_identity
+    runtime_identity: options.runtime_identity,
+    ...options.repoOperationDeps
   });
   const quickfixLanding =
     options.quickfixLanding ||

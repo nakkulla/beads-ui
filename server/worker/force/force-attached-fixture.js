@@ -15,6 +15,7 @@ import { removeTempDir } from '../../../test/remove-temp-dir.js';
 import { createAccountCatalog } from '../account-catalog.js';
 import { createWorkerAttachment } from '../attach.js';
 import { createProcessController } from '../process-controller.js';
+import { createRepoOperationRunner } from '../repo-operation-runner.js';
 import { createWorkerRuntime } from '../runtime.js';
 import { queueFilePath } from '../state-paths.js';
 import { SESSION } from './force-fixture.js';
@@ -61,14 +62,15 @@ export function pullRequest(fields) {
 
 /**
  * @param {{
- *   queue?: Record<string, any>,
+ *   queue?: Record<string, any>|((workspace: string) => Record<string, any>),
  *   processes?: FakeProcess[],
  *   beads?: Record<string, FakeBead>,
  *   gh?: Record<string, any>,
  *   prs?: Record<number, Record<string, any>>,
  *   refuseMerge?: () => string|null,
+ *   answer_wait_ms?: number,
  *   git?: (args: string[], options: any) => Promise<{ code: number, stdout: string, stderr: string }|null>|{ code: number, stdout: string, stderr: string }|null,
- *   options?: (workspace: string) => Record<string, any>
+ *   options?: (workspace: string, parts: { processes: Map<number, FakeProcess>, processController: ReturnType<typeof createProcessController> }) => Record<string, any>
  * }} [input]
  */
 export function createAttachedForceFixture(input = {}) {
@@ -280,7 +282,12 @@ export function createAttachedForceFixture(input = {}) {
   if (input.queue) {
     const file = queueFilePath(workspace);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(input.queue));
+    fs.writeFileSync(
+      file,
+      JSON.stringify(
+        typeof input.queue === 'function' ? input.queue(workspace) : input.queue
+      )
+    );
   }
 
   function start() {
@@ -344,13 +351,18 @@ export function createAttachedForceFixture(input = {}) {
           };
         }
       }),
-      ...input.options?.(workspace)
+      // A seeded pid is one of this table, never one of the machine's.
+      repoOperationDeps: {
+        runner: createRepoOperationRunner({ processController })
+      },
+      ...input.options?.(workspace, { processes, processController })
     });
     attachments.push(att);
     const store = runtime.queueStore;
     const handler = createForceHandler({
       workspace,
       store,
+      answer_wait_ms: input.answer_wait_ms,
       attachment: () => att,
       runtime: () => runtime,
       ports: () => ({

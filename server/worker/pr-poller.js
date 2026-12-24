@@ -1446,6 +1446,7 @@ export function createPrPoller(deps) {
         ensured.operation_id,
         {
           head_sha,
+          bead_id,
           timeout_ms: ensured.timeout_ms
         }
       );

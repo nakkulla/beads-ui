@@ -310,6 +310,13 @@ const PR_WAIT = Object.freeze(['merge', 'settle', 'remove']);
 const CLEANUP = Object.freeze(['run', 'skip']);
 /** @type {ReadonlyArray<ForceAction>} */
 const DISCARD = Object.freeze(['abandon', 'finish']);
+/**
+ * Phases no discard reaches any more. Their records name none of the children
+ * the rest would delete, so there is nothing to finish them by.
+ *
+ * @type {ReadonlyArray<ForceAction>}
+ */
+const RETIRED_DISCARD = Object.freeze(['abandon']);
 
 /**
  * Which operations stand for each value a Worker record can hold. The keys
@@ -462,8 +469,8 @@ export const FORCE_COVERAGE = Object.freeze({
       remote_ref_removed: DISCARD,
       phase_children_deleted: DISCARD,
       parent_reset: DISCARD,
-      bead_opened: DISCARD,
-      bead_pr_url_cleared: DISCARD,
+      bead_opened: RETIRED_DISCARD,
+      bead_pr_url_cleared: RETIRED_DISCARD,
       merged_revert: DISCARD,
       revert_source_observed: DISCARD,
       revert_local_prepared: DISCARD,
@@ -481,8 +488,8 @@ export const FORCE_COVERAGE = Object.freeze({
       rollback_source_remote_removed: DISCARD,
       rollback_revert_local_removed: DISCARD,
       rollback_revert_remote_removed: DISCARD,
-      rollback_bead_opened: DISCARD,
-      rollback_pr_url_cleared: DISCARD,
+      rollback_bead_opened: RETIRED_DISCARD,
+      rollback_pr_url_cleared: RETIRED_DISCARD,
       rollback_finalized: DISCARD,
       rollback_phase_children_deleting: DISCARD,
       rollback_phase_children_deleted: DISCARD,

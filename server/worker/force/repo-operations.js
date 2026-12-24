@@ -1,53 +1,471 @@
 /**
- * Forced exits of repository operations (worker-force-api spec §2, §3).
+ * Forced exits of repository operations (worker-force-api spec §2, §3): run
+ * one again, fix its result, let a Bead go on without it, or end it.
  *
- * @import { RepoOperation } from '../queue-store.js'
+ * The coordinator owns the records and the scripts. This module decides which
+ * operation is meant, whose result it is, and what goes on afterwards: a PR
+ * row's cleanup, a quick_fix landing, or the merge queue.
+ *
+ * @import { Attempt, Queue, RepoOperation } from '../queue-store.js'
  * @import { ForceContext } from './handler.js'
  * @import { ForceRun } from './run.js'
  */
-import { ForceQueued } from './run.js';
-import { executionGeneration } from './targets.js';
+import { isImplementationAttempt } from '../../../app/utils/active-attempts.js';
+import { retryTipOf } from '../repo-operation-coordinator.js';
+import {
+  coordinatorOf,
+  liveExecutions,
+  noteCutDeployment,
+  waitBehindRunning
+} from './executions.js';
+import { prActionsOf } from './pr-rows.js';
+import { ForceFailure, ForceQueued, within } from './run.js';
+import { attemptsOf, executionGeneration } from './targets.js';
+
+const ENDED_STATES = new Set(['succeeded', 'failed', 'cancelled']);
+
+/** @type {Readonly<Record<RepoOperation['kind'], string>>} */
+const CLEANUP_STEP_OF = Object.freeze({
+  verify: 'repo_operations',
+  deploy: 'repo_operations',
+  job: 'post_merge_jobs'
+});
 
 /**
- * Whether a script of this operation may be running right now.
+ * The record an identifier stands for now: the run a manual request launched,
+ * and the end of a retry chain. A request nothing launched has none.
  *
- * @param {RepoOperation} operation
+ * @param {Queue} queue
+ * @param {string} operation_id
+ * @returns {string|null}
  */
-export function executing(operation) {
+function currentOperation(queue, operation_id) {
+  const id = queue.repo_operations[operation_id]
+    ? operation_id
+    : queue.manual_deploy_requests.find(
+        (request) => request.operation_id === operation_id
+      )?.execution_id;
+  return id && queue.repo_operations[id]
+    ? retryTipOf(queue.repo_operations, id)
+    : null;
+}
+
+/**
+ * The attempt whose quick_fix landing stopped at a repository operation, or
+ * waits on one.
+ *
+ * @param {Queue} queue
+ * @param {string} bead_id
+ * @returns {Attempt|null}
+ */
+function stoppedLanding(queue, bead_id) {
+  const attempt = attemptsOf(queue, bead_id)
+    .filter(isImplementationAttempt)
+    .at(-1);
+  return attempt &&
+    ['repo_operations', 'post_merge_jobs'].includes(
+      String(attempt.quickfix_landing?.cursor)
+    ) &&
+    (attempt.status === 'failed' || attempt.status === 'waiting')
+    ? attempt
+    : null;
+}
+
+/**
+ * Run a stopped landing again from the step it stopped at.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {Attempt} attempt
+ * @returns {Promise<'applied'|'started'>}
+ */
+async function continueLanding(ctx, run, attempt) {
+  const { attempt_id, bead_id } = attempt;
+  const landed = await run.step(`continue:landing ${bead_id}`, async () => {
+    const scheduler = ctx.att?.scheduler;
+    if (typeof scheduler?.resume !== 'function') {
+      throw new ForceFailure('worker_not_attached');
+    }
+    if (attempt.status === 'waiting') {
+      // The landing reads the result by itself; this only makes it look now.
+      scheduler.observeQuickfixDeployWaits(ctx.workspace);
+      return { data: { running: true } };
+    }
+    const resumed = await within(
+      scheduler.resume(ctx.workspace, attempt_id, {
+        job_retry_authorized: true
+      }),
+      ctx.answer_wait_ms
+    );
+    if (resumed && !resumed.ok) {
+      throw new ForceFailure(resumed.reason || 'resume_failed');
+    }
+    return { data: { running: !resumed || !!resumed.pending } };
+  });
+  return landed.data.running ? 'started' : 'applied';
+}
+
+/**
+ * Run a merged row's cleanup: past the step whose result was just forced, or
+ * the stopped step itself once more when `again`.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ * @param {{ again?: boolean }} [options]
+ * @returns {Promise<'applied'|'started'>}
+ */
+export async function continueCleanup(ctx, run, bead_id, options = {}) {
+  const cleaned = await run.step(
+    `${options.again ? 'run' : 'continue'}:cleanup ${bead_id}`,
+    async () => {
+      const result = await within(
+        prActionsOf(ctx).forceCleanup(
+          bead_id,
+          options.again ? { again: ctx.request.request_id } : {}
+        ),
+        ctx.answer_wait_ms
+      );
+      if (result && !result.ok) {
+        throw new ForceFailure(
+          [result.step, result.reason].filter(Boolean).join(':') ||
+            'cleanup_failed'
+        );
+      }
+      return { data: { running: !result || result.pending === true } };
+    }
+  );
+  return cleaned.data.running ? 'started' : 'applied';
+}
+
+/**
+ * Let a Bead go on after a pass or a skip, wherever it stood on the result.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ * @returns {Promise<'applied'|'started'>}
+ */
+async function goOn(ctx, run, bead_id) {
+  const queue = ctx.store.snapshot(ctx.workspace);
+  const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
+  if (row?.merge_sha && (row.cleanup_cursor || queue.cleanup_failed[bead_id])) {
+    return continueCleanup(ctx, run, bead_id);
+  }
+  const landing = stoppedLanding(queue, bead_id);
+  if (landing) {
+    return continueLanding(ctx, run, landing);
+  }
+  // Before the merge the gate reads the result on the queue's next pass.
+  void ctx.att?.mergeQueue?.kick?.()?.catch(() => {});
+  return 'applied';
+}
+
+/**
+ * Stop a Bead on a result a person called failed, as on any settled failure.
+ *
+ * @param {ForceContext} ctx
+ * @param {string} bead_id
+ * @param {string} operation_id
+ */
+async function stopOn(ctx, bead_id, operation_id) {
+  await ctx.att?.prActions?.stopOnForcedFailure?.(bead_id, operation_id);
+  ctx.att?.scheduler?.observeQuickfixDeployWaits?.(ctx.workspace);
+}
+
+/**
+ * Fix the result of one operation, for one Bead or for everyone on it, and
+ * let each Bead go on from there.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} operation_id
+ * @param {string|null} only - The Bead a Bead-scoped request names.
+ * @returns {Promise<'applied'|'started'>}
+ */
+async function fixResult(ctx, run, operation_id, only) {
+  const { action, request_id, actor, reason, skipped_checks } = ctx.request;
+  await waitBehindRunning(ctx, run, { operation_id });
+  const operation = /** @type {RepoOperation} */ (
+    ctx.store.snapshot(ctx.workspace).repo_operations[operation_id]
+  );
+  const shared =
+    only !== null &&
+    operation.subjects.some((subject) => subject.bead_id !== only);
+  const fixed = await run.step(
+    `${action}:repo_operation ${operation_id}`,
+    async () => {
+      const result = await coordinatorOf(ctx).forceResult({
+        operation_id,
+        forced: { request_id, action, actor, reason, skipped_checks },
+        ...(shared ? { bead_ids: [only] } : {})
+      });
+      if (!result.ok) {
+        const [started] = liveExecutions(
+          ctx.att,
+          ctx.store.snapshot(ctx.workspace),
+          { operation_id }
+        );
+        throw started
+          ? new ForceQueued(started)
+          : new ForceFailure(result.code);
+      }
+      const data = { bead_ids: result.bead_ids };
+      if (result.already) {
+        return { result: 'skipped', reason: 'already_succeeded', data };
+      }
+      return 'observed_sha' in result
+        ? {
+            reason: result.observed_sha
+              ? `service_commit:${result.observed_sha}`
+              : 'service_commit_unconfirmed',
+            data: { ...data, observed_sha: result.observed_sha ?? null }
+          }
+        : { data };
+    }
+  );
+  if ('observed_sha' in fixed.data) {
+    run.note(`서버가 답한 커밋: ${fixed.data.observed_sha || '확인 못 함'}`);
+  }
+  /** @type {'applied'|'started'} */
+  let outcome = 'applied';
+  for (const bead_id of /** @type {string[]} */ (fixed.data.bead_ids)) {
+    await run.step(`${action}:bead ${bead_id}`, async () => {
+      if (action === 'fail') {
+        await stopOn(ctx, bead_id, operation_id);
+      }
+    });
+    if (action !== 'fail' && (await goOn(ctx, run, bead_id)) === 'started') {
+      outcome = 'started';
+    }
+  }
+  return outcome;
+}
+
+/**
+ * `pass`, `fail` and `skip` of a whole operation: every Bead on it is listed
+ * in the steps.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ */
+export async function fixOperation(ctx, run) {
+  const { operation_id = '' } = ctx.request.target;
+  const current = currentOperation(
+    ctx.store.snapshot(ctx.workspace),
+    operation_id
+  );
+  if (current === null) {
+    // A deployment asked for and never launched has no result to fix. Taking
+    // the request back is all any of the three can mean.
+    return endOperation(ctx, run);
+  }
+  return fixResult(ctx, run, current, null);
+}
+
+/**
+ * The operation a Bead-scoped request means: the one it names, the one the
+ * Bead waits on or stopped at, or its newest.
+ *
+ * @param {ForceContext} ctx
+ * @param {string} bead_id
+ * @returns {string|null}
+ */
+function operationOfBead(ctx, bead_id) {
+  const queue = ctx.store.snapshot(ctx.workspace);
+  const { operation_id } = ctx.request.target;
+  if (operation_id) {
+    return currentOperation(queue, operation_id);
+  }
+  const stop = queue.cleanup_failed[bead_id];
+  const linked = Object.entries(queue.repo_operations)
+    .filter(
+      ([, operation]) =>
+        !operation.superseded_by &&
+        operation.subjects.some((subject) => subject.bead_id === bead_id)
+    )
+    .sort(([, a], [, b]) => b.requested_at - a.requested_at)
+    .map(([id]) => id);
+  const standing = linked.find(
+    (id) => !ENDED_STATES.has(queue.repo_operations[id].state)
+  );
+  const stopped = [stop?.deploy_operation_id, stop?.verify_operation_id].find(
+    (id) => id && queue.repo_operations[id]
+  );
   return (
-    (operation.state === 'running' &&
-      operation.execution_hold !== 'deployment_unconfirmed') ||
-    (operation.state === 'queued' &&
-      operation.deploy_launch_requested_at !== undefined)
+    standing ??
+    (stopped ? retryTipOf(queue.repo_operations, stopped) : linked[0]) ??
+    null
   );
 }
 
 /**
- * Stand behind a verification or deployment script that runs for this Bead.
- *
- * Waiting is the default: two deployments that overlap, or one cut off
- * half-way, can leave the shared server broken. A person who wants it ended
- * says so and names the run (`interrupt` with its `pin`).
+ * `pass`, `fail` and `skip` of one Bead alone. An operation other Beads share
+ * keeps its state and their links.
  *
  * @param {ForceContext} ctx
- * @param {ForceRun} _run
- * @param {{ bead_id: string }} scope
+ * @param {ForceRun} run
  */
-export async function waitBehindRunning(ctx, _run, scope) {
-  const found = Object.entries(
-    ctx.store.snapshot(ctx.workspace).repo_operations
-  ).find(
-    ([, operation]) =>
-      executing(operation) &&
-      operation.subjects.some((subject) => subject.bead_id === scope.bead_id)
-  );
-  if (found) {
-    const [operation_id, operation] = found;
-    throw new ForceQueued({
-      operation_id,
-      generation: executionGeneration(operation),
-      kind: operation.kind,
-      bead_ids: operation.subjects.map((subject) => subject.bead_id)
-    });
+export async function fixForBead(ctx, run) {
+  const bead_id = /** @type {string} */ (ctx.bead_id);
+  const { action } = ctx.request;
+  const operation_id = operationOfBead(ctx, bead_id);
+  if (operation_id !== null) {
+    return fixResult(ctx, run, operation_id, bead_id);
   }
+  await run.step(`${action}:bead ${bead_id}`, () => ({
+    result: 'skipped',
+    reason: 'no_repo_operation'
+  }));
+  return action === 'fail' ? 'applied' : goOn(ctx, run, bead_id);
+}
+
+/**
+ * End an operation: a waiting one leaves the queue, a running one is ended
+ * and its end confirmed.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @returns {Promise<'applied'>}
+ */
+export async function endOperation(ctx, run) {
+  const { operation_id: named = '' } = ctx.request.target;
+  const operation_id =
+    currentOperation(ctx.store.snapshot(ctx.workspace), named) ?? named;
+  const { pin } = ctx.request;
+  const ended = await run.step(
+    `cancel:repo_operation ${operation_id}`,
+    async () => {
+      const result = await coordinatorOf(ctx).forceEnd({
+        operation_id,
+        reason: 'user_request',
+        ...(pin?.operation_id === named && pin.generation
+          ? { generation: pin.generation }
+          : {})
+      });
+      if (!result.ok) {
+        throw new ForceFailure(result.code);
+      }
+      if (result.state === 'replaced') {
+        throw new ForceFailure('target_changed');
+      }
+      if (result.state === 'already_ended') {
+        return { result: 'skipped', reason: 'already_ended' };
+      }
+      return {
+        reason: [result.kind, result.bead_ids.join(', ')]
+          .filter(Boolean)
+          .join(' · '),
+        data: { cut: result.state === 'ended' ? result.kind : null }
+      };
+    }
+  );
+  noteCutDeployment(run, String(ended.data.cut ?? ''));
+  ctx.att?.scheduler?.observeQuickfixDeployWaits?.(ctx.workspace);
+  return 'applied';
+}
+
+/**
+ * The Bead whose stopped cleanup is what a run of this operation answers, or
+ * null when nothing stands on it.
+ *
+ * @param {Queue} queue
+ * @param {RepoOperation} operation
+ * @returns {string|null}
+ */
+function cleanupStoppedOn(queue, operation) {
+  if (
+    operation.kind === 'deploy' ||
+    (operation.state !== 'failed' && operation.state !== 'cancelled') ||
+    operation.verify_stage === 'pre_merge'
+  ) {
+    return null;
+  }
+  return (
+    operation.subjects.find(
+      ({ bead_id }) =>
+        !operation.forced_subjects?.[bead_id] &&
+        queue.cleanup_failed[bead_id]?.step === CLEANUP_STEP_OF[operation.kind]
+    )?.bead_id ?? null
+  );
+}
+
+/**
+ * Start one run of an operation and wait only for its turn.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} operation_id
+ * @returns {Promise<'started'>}
+ */
+export async function runAgain(ctx, run, operation_id) {
+  await run.step(`run:repo_operation ${operation_id}`, async () => {
+    const started = await coordinatorOf(ctx).forceRun({
+      operation_id,
+      request_id: ctx.request.request_id
+    });
+    const queue = ctx.store.snapshot(ctx.workspace);
+    if (!started.ok) {
+      const [blocking] = liveExecutions(ctx.att, queue, {
+        repo_id: queue.repo_operations[operation_id]?.repo_id ?? ctx.att.repo
+      });
+      throw blocking
+        ? new ForceQueued(blocking)
+        : new ForceFailure(started.code);
+    }
+    if (started.state === 'waiting') {
+      // It has its place and starts by itself. The request follows it only to
+      // say when it did.
+      const own = queue.repo_operations[started.operation_id];
+      throw new ForceQueued({
+        operation_id: started.operation_id,
+        generation: own ? executionGeneration(own) : 'requested',
+        kind: own?.kind ?? 'deploy',
+        bead_ids: own?.subjects.map((subject) => subject.bead_id) ?? [],
+        own: true
+      });
+    }
+    return {
+      reason: `started:${started.operation_id}`,
+      data: { operation_id: started.operation_id }
+    };
+  });
+  return 'started';
+}
+
+/**
+ * `run` of a repository operation, whatever its record says.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @returns {Promise<'applied'|'started'>}
+ */
+export async function runOperation(ctx, run) {
+  const { operation_id: named = '' } = ctx.request.target;
+  if (coordinatorOf(ctx).forcedRun(ctx.request.request_id)) {
+    // A restart or a wait came between. The run is already there, and may be
+    // the very script that is running now.
+    return runAgain(ctx, run, named);
+  }
+  const queue = ctx.store.snapshot(ctx.workspace);
+  const operation_id = currentOperation(queue, named) ?? named;
+  const operation = queue.repo_operations[operation_id];
+  await waitBehindRunning(
+    ctx,
+    run,
+    { repo_id: operation?.repo_id ?? ctx.att?.repo ?? ctx.workspace },
+    { deploys: (operation?.kind ?? 'deploy') === 'deploy' }
+  );
+  const stopped = operation ? cleanupStoppedOn(queue, operation) : null;
+  if (stopped !== null) {
+    return continueCleanup(ctx, run, stopped, { again: true });
+  }
+  const landing =
+    operation?.kind === 'job' && operation.state !== 'succeeded'
+      ? stoppedLanding(queue, operation.subjects[0].bead_id)
+      : null;
+  if (landing?.quickfix_landing?.cursor === 'post_merge_jobs') {
+    return continueLanding(ctx, run, landing);
+  }
+  return runAgain(ctx, run, operation_id);
 }
