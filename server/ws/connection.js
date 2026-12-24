@@ -139,6 +139,7 @@ import {
   handleGetBeadTimeline,
   handleGetSessionRefs,
   handleGetWorkerSystemPrompt,
+  handleListWorkerForceTargets,
   handleSessionWorkerHandoff,
   handleSubscribeSessionLog,
   handleSubscribeWorkerQueue,
@@ -850,6 +851,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-force':
       await handleWorkerForce(ws, req);
+      return;
+    case 'list-worker-force-targets':
+      handleListWorkerForceTargets(ws, req);
       return;
     case 'worker-resolve-in-session':
       await handleWorkerResolveInSession(ws, req);

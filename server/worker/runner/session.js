@@ -29,6 +29,7 @@ import { EventEmitter } from 'node:events';
 import nodeFs from 'node:fs';
 import path from 'node:path';
 import { guardKillMessage } from '../failure-class.js';
+import { FORCE_CALLER_ENV } from '../force/caller.js';
 import { parsePrUrlStrict } from '../foreign-target.js';
 import { findMergeViolation, guardWarningMessage } from './command-guard.js';
 import { resolveGuardPending } from './guard-mirror.js';
@@ -567,6 +568,7 @@ export function inheritedEnv() {
   for (const [key, value] of Object.entries(process.env)) {
     if (
       !WORKFLOW_ENV_RE.test(key) &&
+      key !== FORCE_CALLER_ENV &&
       key !== 'BDUI_EXECUTION_RECOMMENDATION' &&
       !key.startsWith('BDUI_WORKER_DECISION') &&
       key !== 'BDUI_WORKER_ORIGINAL_ATTEMPT'

@@ -147,6 +147,25 @@ test('ends the run a queued request stands behind and goes on', async () => {
   expect(lineOf(host)).toBe('실행 중이던 배포를 끝내고 시작했습니다');
 });
 
+test('drops the waiting line once the server no longer holds the request', async () => {
+  const { feedback, host } = requestCleanup({
+    request_id: 'request-1',
+    outcome: 'queued',
+    line: '앞선 작업이 끝나면 실행',
+    waiting_for: RUNNING
+  });
+  await Promise.resolve();
+
+  // A snapshot older than the reply knows nothing of the request yet.
+  feedback.snapshot('/one', { revision: 6 });
+  feedback.snapshot('/one', { revision: 8, force_waiting: ['request-1'] });
+  const waiting = lineOf(host);
+  feedback.snapshot('/one', { revision: 9 });
+
+  expect(waiting).toContain('앞선 작업이 끝나면 실행');
+  expect(lineOf(host)).toBe('');
+});
+
 test('offers nothing to end when a request waits for its own run', async () => {
   const { host } = requestCleanup({
     outcome: 'queued',

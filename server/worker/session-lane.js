@@ -6,6 +6,7 @@
  * verdict, and judges liveness and the answer wait from observed facts. No I/O.
  */
 import { conversationLaunchFlags } from '../conversation-settings.js';
+import { FORCE_CALLER_ENV } from './force/caller.js';
 import { preToolHookGroup } from './guard-hook.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { terminalResultOf } from './runner/session.js';
@@ -29,6 +30,7 @@ export const SESSION_LANE_STOP = '세션 레인';
  */
 export const SESSION_LANE_FORBIDDEN_ENV = new Set([
   'BDUI_ATTEMPT_ID',
+  FORCE_CALLER_ENV,
   'CLAUDE_HOOK_SUPPRESS',
   'CODEX_SILENT',
   'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'

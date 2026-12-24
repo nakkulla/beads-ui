@@ -92,6 +92,7 @@ import { loadExecutionDefaults } from './execution-defaults.js';
 import { createOwnerLiveness } from './external-wait/session-resume.js';
 import { createForceHandler } from './force/handler.js';
 import { unattendedSessions } from './force/request.js';
+import { forceWindow } from './force/window.js';
 import {
   applyForeignBlockerCleanup,
   cachedIssuePrefixFor,
@@ -5212,6 +5213,25 @@ function forceHandlerOf(key) {
  */
 export function forceWorker(workspace_root, body, channel) {
   return forceHandlerOf(keyFor(workspace_root)).request(body, channel);
+}
+
+/**
+ * What the 강제 조작 창 shows of one workspace (worker-force-api §4): the
+ * operations of one row, or the targets no row is drawn for.
+ *
+ * @param {string} workspace_root
+ * @param {import('./force/window.js').ForceSubject|null} subject
+ */
+export function forceWindowOf(workspace_root, subject) {
+  const workspace = keyFor(workspace_root);
+  return forceWindow(
+    {
+      workspace,
+      runtime: getWorkerRuntime(),
+      att: ATTACHMENTS.get(workspace) ?? null
+    },
+    subject
+  );
 }
 
 /**

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { spawnClaude } from './claude.js';
 import { makeFixtureSpawn } from './fixture-spawn.js';
 import { createRunner } from './index.js';
@@ -79,6 +79,20 @@ describe('runner/session spawn env inheritance (F2)', () => {
     const env = spawn_impl.captured.calls[0].options.env;
     expect(env.WORKFLOW_REPO_ROOT).toBeUndefined();
     expect(env.WORKFLOW_BEAD_ID).toBeUndefined();
+  });
+
+  test('never hands an unattended run the mark of a watched conversation', async () => {
+    // A server restarted from a conversation window carries that window's mark.
+    vi.stubEnv('BDUI_FORCE_CALLER', 'conversation');
+    const spawn_impl = makeFixtureSpawn({ lines: [resultLine()] });
+    const runner = createRunner('claude', { spawn_impl });
+
+    await runner.spawn({ id: 'UI-6' }, WS, {}).done;
+    vi.unstubAllEnvs();
+
+    const env = spawn_impl.captured.calls[0].options.env;
+    expect(env.PATH).toBe(process.env.PATH);
+    expect(env).not.toHaveProperty('BDUI_FORCE_CALLER');
   });
 
   test('carries the attempt locator pair over the inherited one', async () => {

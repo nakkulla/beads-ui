@@ -137,6 +137,7 @@ describe('sessionLaneEnv (UI-lbm5 §4.3)', () => {
       account_env: {
         CODEX_HOME: '/codex/acct',
         BDUI_ATTEMPT_ID: 'leak',
+        BDUI_FORCE_CALLER: 'conversation',
         CLAUDE_HOOK_SUPPRESS: '1'
       }
     });

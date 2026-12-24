@@ -98,6 +98,7 @@ import {
   dismissWorkerRepoOperation,
   enqueueWorkerManualMerge,
   enrollWorkerMergeCandidates,
+  forceWindowOf,
   forceWorker,
   inspectWorkerExternalWaitOwner,
   kickWorkerMergeQueue,
@@ -164,6 +165,7 @@ import { projectExecutionDefaults } from '../worker/execution-defaults.js';
 import { createOwnerLiveness } from '../worker/external-wait/session-resume.js';
 import { failureIncidentLines } from '../worker/failure-incident-lines.js';
 import { executionGeneration } from '../worker/force/targets.js';
+import { parseForceSubject } from '../worker/force/window.js';
 import {
   applyForeignBlockerCleanup,
   onForeignBlockerResolved,
@@ -414,6 +416,7 @@ function recordUserAction(workspace, bead_id, action, summary) {
  * script it stands behind (worker-force-api §4).
  *
  * @typedef {Object} ButtonForce
+ * @property {string} request_id
  * @property {Record<string, string>} target
  * @property {string} action
  * @property {Record<string, unknown>|null} pin
@@ -436,13 +439,14 @@ function recordUserAction(workspace, bead_id, action, summary) {
  */
 async function forceFromButton(key, request) {
   const { target, action, pin } = request;
+  const request_id = randomUUID();
   /** @type {Awaited<ReturnType<typeof forceWorker>>} */
   let answer;
   try {
     answer = await forceWorker(
       key,
       {
-        request_id: randomUUID(),
+        request_id,
         target,
         action,
         actor: { kind: 'click' },
@@ -454,7 +458,7 @@ async function forceFromButton(key, request) {
     log('forced click %s.%s failed: %o', target.kind, action, err);
     answer = { ok: false, code: 'internal_error', message: '' };
   }
-  const about = { target, action, pin: pin ?? null };
+  const about = { request_id, target, action, pin: pin ?? null };
   if (!answer.ok) {
     return {
       ...about,
@@ -5093,6 +5097,12 @@ export function decorateQueue(
   const launch_feedback = workerLaunchFeedback(workspace_key, raw_queue);
   if (launch_feedback) {
     public_queue.launch_feedback = launch_feedback;
+  }
+  const force_waiting = Object.values(source.force_requests ?? {})
+    .filter((record) => record.state === 'queued')
+    .map((record) => record.request_id);
+  if (force_waiting.length > 0) {
+    public_queue.force_waiting = force_waiting;
   }
   try {
     Object.assign(
@@ -11411,6 +11421,34 @@ export async function handleWorkerPrWaitSettle(ws, req) {
     )
   );
   fanout(key, latest);
+}
+
+/**
+ * Handle `list-worker-force-targets` (worker-force-api §4). Payload
+ * `{ subject?, root_dir? }`. The window sends back the `revision` it was drawn
+ * from, which is what its request's change check compares.
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export function handleListWorkerForceTargets(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  const key = targetWorkspaceOf(ws, p);
+  const subject =
+    p.subject === undefined ? undefined : parseForceSubject(p.subject);
+  if (key === null || subject === null) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'bad_request',
+          'payload takes { subject?: { kind, … }, root_dir? } of an available workspace'
+        )
+      )
+    );
+    return;
+  }
+  ws.send(JSON.stringify(makeOk(req, forceWindowOf(key, subject ?? null))));
 }
 
 /**

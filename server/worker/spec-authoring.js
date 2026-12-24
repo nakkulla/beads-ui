@@ -23,6 +23,7 @@ import {
   fillFollowupSpecAuthoringEntry,
   fillSpecAuthoringEntry
 } from './direction-inquiry.js';
+import { CONVERSATION_FORCE_ENV } from './force/caller.js';
 import { queryForeignBlockerStatus } from './foreign-blocker-status.js';
 import { createHumanWaitStore } from './human-wait-store.js';
 import { latestImplementationSources } from './implementation-attempt.js';
@@ -911,7 +912,7 @@ export function createSpecAuthoring(deps) {
       DEFAULT_INQUIRY_TMUX_SESSION;
     const outcome = await launchOnActiveLogin(runner, () =>
       launcher.launch({
-        ...(review_env ? { env: review_env } : {}),
+        env: { ...CONVERSATION_FORCE_ENV, ...review_env },
         marker: SPEC_AUTHORING_PANE_MARKER,
         key: bead_id,
         tmux_session,

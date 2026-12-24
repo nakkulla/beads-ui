@@ -387,6 +387,13 @@ export function createActionFeedback(currentRoot, refresh) {
   const checks = new Set();
   /** @type {Map<string,number>} */
   const revisions = new Map();
+  /**
+   * Lines of requests the server still holds behind a running script. The
+   * snapshots name them, so a line leaves when its request has run.
+   *
+   * @type {Set<{root:string, request_id:string, revision:number, status:ReturnType<typeof showAction>}>}
+   */
+  const waiting = new Set();
 
   /**
    * Show a forced request's line, and let one that stands behind a running
@@ -397,7 +404,16 @@ export function createActionFeedback(currentRoot, refresh) {
    * @param {{root:string, root_dir?:string, revision?:number, send:(type:string,payload?:unknown)=>Promise<any>}} context
    */
   function settleForce(status, force, context) {
-    const { outcome, line, waiting_for } = force;
+    const { outcome, line, waiting_for, request_id } = force;
+    for (const row of waiting) {
+      if (row.status === status) {
+        waiting.delete(row);
+      }
+    }
+    if (outcome === 'queued' && request_id) {
+      const { root, revision = 0 } = context;
+      waiting.add({ root, request_id, revision, status });
+    }
     status.settle(line, {
       failed: outcome === 'failed',
       stay: outcome === 'failed' || outcome === 'queued',
@@ -660,6 +676,16 @@ export function createActionFeedback(currentRoot, refresh) {
     snapshot(root, queue, patch = false) {
       if (typeof queue?.revision === 'number') {
         revisions.set(root, queue.revision);
+        for (const row of waiting) {
+          if (
+            row.root === root &&
+            queue.revision >= row.revision &&
+            !queue.force_waiting?.includes(row.request_id)
+          ) {
+            waiting.delete(row);
+            row.status.complete('');
+          }
+        }
       }
       for (const check of checks) {
         if (root === check.root) {

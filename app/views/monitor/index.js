@@ -76,6 +76,7 @@ import {
   sessionResumeToast,
   sessionWindowText
 } from '../worker/external-wait-action.js';
+import { bindForceWindow, forceButton } from '../worker/force-window.js';
 import {
   refreshHumanWaitChecks,
   runHumanWaitAction
@@ -2849,7 +2850,7 @@ export function createMonitorView(mount_element, options) {
             difficulty_filter,
             lanes.runnable
           )
-        : ''}`;
+        : ''}${forceButton(null)}`;
     }
     return '';
   }
@@ -4560,6 +4561,33 @@ export function createMonitorView(mount_element, options) {
     doRender();
   }
 
+  bindForceWindow(mount_element, {
+    send: async (type, payload, root_dir) => {
+      const res = await send(type, payload, root_dir);
+      if (res?.queue) {
+        adoptResponse(root_dir, res.queue);
+        doRender();
+      }
+      return res;
+    },
+    roots: () => {
+      /** @type {Map<string, import('../worker/force-window.js').ForceRoot>} */
+      const by_root = new Map();
+      for (const row of [
+        ...(pipelineStore?.getWorkspacesState?.() || []),
+        ...(adoptedWorkspaces() || [])
+      ]) {
+        const { root_dir, name } = row;
+        by_root.set(root_dir, { root_dir, name: name || root_dir });
+      }
+      return [...by_root.values()].sort((a, b) => a.name.localeCompare(b.name));
+    },
+    rootOf: (button) =>
+      /** @type {HTMLElement|null} */ (button.closest('[data-root-dir]'))
+        ?.dataset.rootDir ||
+      repo_ops_root ||
+      ''
+  });
   mount_element.addEventListener('click', onClick);
   mount_element.addEventListener('change', onChange);
   document.addEventListener('click', onDocumentClick);

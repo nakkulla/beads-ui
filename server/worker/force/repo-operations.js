@@ -16,7 +16,7 @@ import {
   coordinatorOf,
   liveExecutions,
   noteCutDeployment,
-  waitBehindRunning
+  waitForTurn
 } from './executions.js';
 import { prActionsOf } from './pr-rows.js';
 import { ForceFailure, ForceQueued, within } from './run.js';
@@ -39,7 +39,7 @@ const CLEANUP_STEP_OF = Object.freeze({
  * @param {string} operation_id
  * @returns {string|null}
  */
-function currentOperation(queue, operation_id) {
+export function currentOperation(queue, operation_id) {
   const id = queue.repo_operations[operation_id]
     ? operation_id
     : queue.manual_deploy_requests.find(
@@ -185,7 +185,7 @@ async function stopOn(ctx, bead_id, operation_id) {
  */
 async function fixResult(ctx, run, operation_id, only) {
   const { action, request_id, actor, reason, skipped_checks } = ctx.request;
-  await waitBehindRunning(ctx, run, { operation_id });
+  await waitForTurn(ctx, run, { operation_id });
   const operation = /** @type {RepoOperation} */ (
     ctx.store.snapshot(ctx.workspace).repo_operations[operation_id]
   );
@@ -450,12 +450,10 @@ export async function runOperation(ctx, run) {
   const queue = ctx.store.snapshot(ctx.workspace);
   const operation_id = currentOperation(queue, named) ?? named;
   const operation = queue.repo_operations[operation_id];
-  await waitBehindRunning(
-    ctx,
-    run,
-    { repo_id: operation?.repo_id ?? ctx.att?.repo ?? ctx.workspace },
-    { deploys: (operation?.kind ?? 'deploy') === 'deploy' }
-  );
+  await waitForTurn(ctx, run, {
+    operation_id,
+    deploys: (operation?.kind ?? 'deploy') === 'deploy'
+  });
   const stopped = operation ? cleanupStoppedOn(queue, operation) : null;
   if (stopped !== null) {
     return continueCleanup(ctx, run, stopped, { again: true });

@@ -2141,12 +2141,35 @@ WebSocket은 `error.details.code`에 이유 코드를 싣는다. REST로 온 `cl
 적용하지 않는다. 세션 호출은 판본을 대조하지 않고 최신 상태에 적용하며 `pin`만
 대조한다.
 
+##### 강제 조작 창의 목록
+
+`list-worker-force-targets`는 읽기 요청이다. 입력은
+`{ subject?, root_dir? }`이고 `subject`는 `{ kind: "bead", bead_id }`,
+`{ kind: "repo_operation", operation_id }`,
+`{ kind: "provider_hold", runner, target_id? }` 중 하나다. 응답은
+`{ revision, options, leftovers }`다.
+
+- `options`: `subject`에 지금 쓸 수 있는 조작
+  `{ target, action, label, description, about, pin?, live }[]`.
+  `target`·`action`· `pin`을 그대로 `worker-force`에 싣고 `revision`을
+  `expected_revision`으로 보낸다. `live`는 그 조작이 뒤에 설 실행 중인 작업이다.
+  비어 있지 않을 때만 끝내기 선택을 보이고, 고르면 첫 항목의 `operation_id`와
+  `generation`을 `pin`에 더해 `interrupt: true`로 보낸다. `patch`는 나오지
+  않는다.
+- `leftovers`: `subject`를 생략했을 때 카드로 그려지지 않는 대상
+  `{ subject, title, detail }[]`. 대기열 밖에 기록만 남은 Bead, 붙은 실행이 없는
+  공급자 보류, 뒤에 세워 둔 강제 요청이다.
+
+뒤에 세워 둔 요청이 있는 동안 대기열 스냅샷에 그 `request_id` 배열
+`force_waiting`이 실린다. 없으면 키를 생략한다. 화면은 이 값에서 사라진 요청의
+대기 줄을 지운다.
+
 ##### 기존 버튼의 강제 결과
 
 [완료로 내리기], [정리 재시도]·[배포 재시도]·[배포 없이 정리], [머지], ✕ 내리기,
 [폐기], [폐기 포기], [지금 재시도], ▶ 이어하기는 메시지 이름과 변경 대조를
 그대로 두고 같은 처리기로 넘긴다. 강제 처리기가 맡은 응답에는
-`force: { target, action, pin, outcome, line, steps, failure, waiting_for }`가
+`force: { request_id, target, action, pin, outcome, line, steps, failure, waiting_for }`가
 실린다. ✕ 내리기, [지금 재시도], ▶ 이어하기, 실행 중인 검증·배포의 `취소`는 평소
 경로가 먼저 처리하고, 평소 경로가 받지 않는 상태일 때만 `force`를 싣는다.
 

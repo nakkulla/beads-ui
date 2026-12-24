@@ -14,7 +14,7 @@
 import { endStandingAttempts } from './attempts.js';
 import { clearDiscard, detachOperations } from './beads.js';
 import { clearConversations } from './conversations.js';
-import { waitBehindRunning } from './executions.js';
+import { waitForTurn } from './executions.js';
 import { dropPrRow, prActionsOf, prRowOf } from './pr-rows.js';
 import { ForceFailure, within } from './run.js';
 
@@ -161,7 +161,7 @@ export async function removePr(ctx, run) {
 export async function settlePr(ctx, run) {
   const bead_id = /** @type {string} */ (ctx.bead_id);
   const actions = prActionsOf(ctx);
-  await waitBehindRunning(ctx, run, { bead_id });
+  await waitForTurn(ctx, run);
   await clearDiscard(ctx, run, bead_id);
   await clearConversations(ctx, run, bead_id);
   await endStandingAttempts(ctx, run, bead_id);

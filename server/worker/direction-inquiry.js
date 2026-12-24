@@ -45,6 +45,7 @@ import {
 } from './attempt-facts.js';
 import { workflowReferencePath } from './attempt-facts.js';
 import { isNoProgressStop } from './authoring-evidence.js';
+import { CONVERSATION_FORCE_ENV } from './force/caller.js';
 import { isImplementationSource } from './implementation-attempt.js';
 import {
   DEFAULT_START_TOLERANCE_MS,
@@ -936,23 +937,18 @@ export function createDirectionInquiry(deps) {
       // (UI-1fss §4.4).
       const launched = await launchOnActiveLogin(target.runner, () =>
         launcher.launch({
-          ...(review_env ||
-          result_format.result_record_version === 1 ||
-          attempt.worker_decision
-            ? {
-                env: {
-                  ...workerDecisionEnv(
-                    attempt.worker_decision,
-                    deps.sessionRefOptions?.home_dir
-                  ),
-                  ...(validWorkerDecision(attempt.worker_decision)
-                    ? { BDUI_ATTEMPT_ID: attempt.worker_decision.attempt_id }
-                    : {}),
-                  ...review_env,
-                  ...resultRecordEnv(result_format)
-                }
-              }
-            : {}),
+          env: {
+            ...CONVERSATION_FORCE_ENV,
+            ...workerDecisionEnv(
+              attempt.worker_decision,
+              deps.sessionRefOptions?.home_dir
+            ),
+            ...(validWorkerDecision(attempt.worker_decision)
+              ? { BDUI_ATTEMPT_ID: attempt.worker_decision.attempt_id }
+              : {}),
+            ...review_env,
+            ...resultRecordEnv(result_format)
+          },
           beforeOpen: () => {
             const current = deps.currentInquiry?.(workspace, bead_id);
             if (

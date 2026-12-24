@@ -7,16 +7,14 @@
  */
 import { clearDiscard } from './beads.js';
 import {
+  cleanupStepOf,
   coordinatorOf,
   operationLive,
-  waitBehindRunning
+  waitForTurn
 } from './executions.js';
 import { settlePr } from './pr-waits.js';
 import { continueCleanup, runAgain } from './repo-operations.js';
 import { ForceFailure } from './run.js';
-
-/** Cleanup steps that run a script and so need the repository to be free. */
-const SCRIPT_STEPS = new Set(['repo_operations', 'post_merge_jobs']);
 
 /**
  * Run the cleanup again from the step it stopped at, past a condition wait
@@ -35,16 +33,9 @@ export async function runCleanupAgain(ctx, run) {
   }
   await clearDiscard(ctx, run, bead_id);
   const queue = ctx.store.snapshot(ctx.workspace);
-  const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
-  const step = queue.cleanup_failed[bead_id]?.step ?? row?.cleanup_cursor;
-  await waitBehindRunning(
-    ctx,
-    run,
-    SCRIPT_STEPS.has(String(step))
-      ? { repo_id: ctx.att?.repo ?? ctx.workspace }
-      : { bead_id },
-    { deploys: step === 'repo_operations' }
-  );
+  await waitForTurn(ctx, run, {
+    deploys: cleanupStepOf(queue, bead_id) === 'repo_operations'
+  });
   for (const [operation_id, operation] of Object.entries(
     queue.repo_operations
   )) {

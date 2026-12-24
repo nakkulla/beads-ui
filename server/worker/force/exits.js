@@ -15,6 +15,10 @@
  * @property {ReadonlyArray<string>} skips - The ordinary conditions skipped,
  * echoed in the response as `skipped_checks`.
  * @property {'pr'} [pin] - The caller must name the PR and commit it saw.
+ * @property {'bead'|'operation'|'repository'|'cleanup'} [waits_for] - Whose
+ * running verify, deploy or job the request stands behind (spec §2): this
+ * Bead's, this operation, the repository's one execution slot, or whichever of
+ * those the stopped cleanup step needs. Absent when it waits for none.
  * @property {'always'} [reason] - A reason is required from every caller, not
  * only from a session.
  * @property {false} [ui] - Never offered in the window.
@@ -103,24 +107,28 @@ export const FORCE_EXITS = Object.freeze({
         'discard_in_progress',
         'conversation_open',
         'cleanup_not_stopped'
-      ]
+      ],
+      waits_for: 'bead'
     },
     pass: {
       label: '이 Bead만 통과 처리',
       description:
         '저장소 작업의 실제 결과와 무관하게 이 Bead만 통과로 확정하고 정리로 넘깁니다.',
-      skips: REPO_RESULT_SKIPS
+      skips: REPO_RESULT_SKIPS,
+      waits_for: 'operation'
     },
     fail: {
       label: '이 Bead만 실패 처리',
       description:
         '저장소 작업의 실제 결과와 무관하게 이 Bead만 실패로 확정합니다.',
-      skips: REPO_RESULT_SKIPS
+      skips: REPO_RESULT_SKIPS,
+      waits_for: 'operation'
     },
     skip: {
       label: '이 Bead만 건너뛰기',
       description: '이 저장소 작업 없이 이 Bead의 정리를 이어 갑니다.',
-      skips: REPO_RESULT_SKIPS
+      skips: REPO_RESULT_SKIPS,
+      waits_for: 'operation'
     }
   },
   queue_entry: {
@@ -197,7 +205,8 @@ export const FORCE_EXITS = Object.freeze({
         'cleanup_not_stopped',
         'merge_sha_missing',
         'merge_sha_changed'
-      ]
+      ],
+      waits_for: 'bead'
     },
     remove: {
       label: '행만 빼기',
@@ -210,24 +219,28 @@ export const FORCE_EXITS = Object.freeze({
       label: '지금 다시 실행',
       description:
         '앞선 결과와 무관하게 지금 다시 실행합니다. 다른 검증·배포가 돌고 있으면 끝난 뒤 실행합니다.',
-      skips: ['condition_wait', 'execution_unconfirmed', 'deploy_retry_stale']
+      skips: ['condition_wait', 'execution_unconfirmed', 'deploy_retry_stale'],
+      waits_for: 'repository'
     },
     pass: {
       label: '통과로 확정',
       description:
         '스크립트 결과와 무관하게 통과로 확정하고 다음 단계로 넘깁니다. 다른 작업의 성공 근거로는 쓰이지 않습니다.',
-      skips: REPO_RESULT_SKIPS
+      skips: REPO_RESULT_SKIPS,
+      waits_for: 'operation'
     },
     fail: {
       label: '실패로 확정',
       description:
         '스크립트 결과와 무관하게 실패로 확정하고 예약된 재시도를 취소합니다.',
-      skips: REPO_RESULT_SKIPS
+      skips: REPO_RESULT_SKIPS,
+      waits_for: 'operation'
     },
     skip: {
       label: '건너뛰기',
       description: '이 작업 없이 정리를 이어 갑니다.',
-      skips: REPO_RESULT_SKIPS
+      skips: REPO_RESULT_SKIPS,
+      waits_for: 'operation'
     },
     cancel: {
       label: '끝내기',
@@ -240,12 +253,14 @@ export const FORCE_EXITS = Object.freeze({
     run: {
       label: '정리 다시 실행',
       description: '멈춘 단계부터 정리를 다시 실행합니다.',
-      skips: ['condition_wait', 'cleanup_not_stopped']
+      skips: ['condition_wait', 'cleanup_not_stopped'],
+      waits_for: 'cleanup'
     },
     skip: {
       label: '정리 건너뛰기',
       description: '남은 정리를 건너뛰고 완료로 넘깁니다.',
-      skips: ['cleanup_not_stopped', 'condition_wait']
+      skips: ['cleanup_not_stopped', 'condition_wait'],
+      waits_for: 'bead'
     }
   },
   discard: {

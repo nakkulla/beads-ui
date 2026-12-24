@@ -52,6 +52,7 @@ import {
   failureText,
   isConditionWait
 } from './failure-labels.js';
+import { forceButton } from './force-window.js';
 import { autoResumeRefusalBadge, autoSwitchText } from './gate-labels.js';
 import { humanWaitProgress } from './human-wait.js';
 import {
@@ -2499,7 +2500,10 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                     >
                       ⏸
                     </button>`}
-                ${discard_slot1}`}${withdraw_button}
+                ${discard_slot1}`}${withdraw_button}${forceButton({
+          kind: 'bead',
+          bead_id: tile.bead_id
+        })}
       </div>
       ${head_popover}
     </div>

@@ -47,6 +47,7 @@ import { stepperTemplate } from '../stepper.js';
 import { timeSpan } from '../time-text.js';
 import { exclusionButton, exclusionProgress } from './deploy-exclusion.js';
 import { assignmentChip, difficultyChip } from './difficulty.js';
+import { forceButton } from './force-window.js';
 import {
   autoResumeRefusalBadge,
   autoResumeText,
@@ -4548,8 +4549,13 @@ export function expandWaitSubject(model, collapse, root_dir, bead_id) {
  * @returns {import('lit-html').TemplateResult|undefined}
  */
 export function queueRowOps(item, options = {}) {
-  if (item.draggable !== true || item.done === true) {
+  if (item.ghost === true) {
+    // 점유 ghost 행은 자리가 아니라 실행 타일의 그림자다 — 조작은 그 타일에 있다.
     return undefined;
+  }
+  const force_button = forceButton({ kind: 'bead', bead_id: item.id });
+  if (item.draggable !== true || item.done === true) {
+    return html`<span class="worker-mini__rowops">${force_button}</span>`;
   }
   /** @type {Set<string>} */
   const action_keys = new Set();
@@ -4612,6 +4618,7 @@ export function queueRowOps(item, options = {}) {
     >
       ✕
     </button>
+    ${force_button}
   </span>`;
 }
 
@@ -5123,7 +5130,14 @@ export function miniRow(item, options = {}) {
       ? ''
       : external.actions;
   const spec_authoring_launches = specAuthoringActionsTemplate(item);
+  // PR 대기 행의 `⋯`는 foot 조작 묶음 맨 끝이다 (UI-lwxx). 대기 행의 것은
+  // `queueRowOps`가 자리 조작 끝에 세운다.
+  const force_el =
+    item.lane === 'pr_wait'
+      ? forceButton({ kind: 'bead', bead_id: item.id })
+      : '';
   const has_foot = !!(
+    force_el ||
     spec_authoring_launches ||
     external_foot_el ||
     merge_step_el ||
@@ -5283,7 +5297,7 @@ export function miniRow(item, options = {}) {
                     'external'
                   )}${external_foot_el}${session_before(
                     'merge'
-                  )}${merge_el}${skip_el}${settle_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}</span
+                  )}${merge_el}${skip_el}${settle_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}${force_el}</span
                 >
                 ${discardReceiptTemplate(item)}
               </div>`

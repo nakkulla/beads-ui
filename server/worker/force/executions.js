@@ -6,6 +6,7 @@
  * @import { ForceContext } from './handler.js'
  * @import { ForceRun } from './run.js'
  */
+import { forceExit } from './exits.js';
 import { ForceFailure, ForceQueued } from './run.js';
 import { executionGeneration } from './targets.js';
 
@@ -92,6 +93,59 @@ export function liveExecutions(att, queue, scope) {
     .map(([operation_id, operation]) => executionOf(operation_id, operation));
 }
 
+/** Cleanup steps that run a script and so need the repository to be free. */
+const SCRIPT_STEPS = new Set(['repo_operations', 'post_merge_jobs']);
+
+/**
+ * The step a Bead's cleanup stopped at, or goes on from.
+ *
+ * @param {Queue} queue
+ * @param {string} bead_id
+ * @returns {string|null}
+ */
+export function cleanupStepOf(queue, bead_id) {
+  return (
+    queue.cleanup_failed[bead_id]?.step ??
+    queue.pr_wait.find((row) => row.bead_id === bead_id)?.cleanup_cursor ??
+    null
+  );
+}
+
+/**
+ * What an exit of the table stands behind here, or null when it waits for
+ * nothing. The exit itself and the 강제 조작 창 both read it, so the window
+ * offers to end exactly the run the request would wait for.
+ *
+ * @param {{ att: any, workspace: string, queue: Queue }} where
+ * @param {{ kind: string, action: string, bead_id?: string|null, operation_id?: string|null }} about
+ * @returns {ExecutionScope|null}
+ */
+export function executionScope(where, about) {
+  const { att, workspace, queue } = where;
+  const { kind, action, bead_id, operation_id } = about;
+  const bead = { bead_id: bead_id ?? '' };
+  const repository = {
+    repo_id:
+      queue.repo_operations[operation_id ?? '']?.repo_id ??
+      att?.repo ??
+      workspace
+  };
+  switch (forceExit(kind, action)?.waits_for) {
+    case 'bead':
+      return bead;
+    case 'operation':
+      return { operation_id: operation_id ?? '' };
+    case 'repository':
+      return repository;
+    case 'cleanup':
+      return SCRIPT_STEPS.has(String(cleanupStepOf(queue, bead.bead_id)))
+        ? repository
+        : bead;
+    default:
+      return null;
+  }
+}
+
 /**
  * Stand behind the script that runs in this scope, or end it when the caller
  * asked for that and named the run.
@@ -146,6 +200,33 @@ export async function waitBehindRunning(ctx, run, scope, options = {}) {
   const [blocking] = live();
   if (blocking) {
     throw new ForceQueued(blocking);
+  }
+}
+
+/**
+ * Stand behind whatever the table says this very request waits for.
+ * `operation_id` names the operation the request turned out to mean.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {{ operation_id?: string, deploys?: boolean }} [options]
+ */
+export async function waitForTurn(ctx, run, { operation_id, deploys } = {}) {
+  const scope = executionScope(
+    {
+      att: ctx.att,
+      workspace: ctx.workspace,
+      queue: ctx.store.snapshot(ctx.workspace)
+    },
+    {
+      kind: ctx.request.target.kind,
+      action: ctx.request.action,
+      bead_id: ctx.bead_id,
+      operation_id
+    }
+  );
+  if (scope) {
+    await waitBehindRunning(ctx, run, scope, { deploys });
   }
 }
 

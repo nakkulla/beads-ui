@@ -2166,7 +2166,7 @@ describe('views/monitor 대기 레포 묶음의 레인 (UI-e6hw §4, UI-5cmo §3
       Array.from(ops.querySelectorAll('button')).map((button) =>
         (button.textContent || '').trim()
       )
-    ).toEqual(['지금 시작', '✕']);
+    ).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('titles the repo lanes 병렬 and 직렬 N without the repo prefix', () => {
@@ -5876,7 +5876,7 @@ describe('레인 표면 정합 — 접기·제목·조작 (UI-5ksp)', () => {
       Array.from(ops.querySelectorAll('button')).map((b) =>
         (b.textContent || '').trim()
       )
-    ).toEqual(['지금 시작', '↑', '↓', '✕']);
+    ).toEqual(['지금 시작', '↑', '↓', '✕', '⋯']);
   });
 
   test('keeps the cross-repo mutual-wait warning under its serial lane', () => {
@@ -7674,7 +7674,7 @@ describe('monitor 내리기·지금 재시도·내려옴 (stall-reconcile D7~D9)
     session_id: 's'
   };
 
-  test('draws ✕ at the right end of the running tile header', () => {
+  test('ends the running tile header with ✕ and ⋯', () => {
     const { mount, view } = withAttempt(RUNNING);
 
     view.load();
@@ -7683,12 +7683,17 @@ describe('monitor 내리기·지금 재시도·내려옴 (stall-reconcile D7~D9)
       mount,
       '#monitor-running .rtile[data-attempt-id="t1"] .rtile__hd-actions'
     );
-    const last = /** @type {HTMLElement} */ (actions.lastElementChild);
-    expect([
-      last.classList.contains('rtile__withdraw'),
-      last.classList.contains('op-btn--ghost'),
-      last.getAttribute('title')
-    ]).toEqual([true, true, 'Worker에서 내리기 — 작업은 보존']);
+    expect(
+      Array.from(actions.children)
+        .slice(-2)
+        .map((button) => [button.className, button.getAttribute('title')])
+    ).toEqual([
+      [
+        'op-btn op-btn--icon op-btn--ghost rtile__withdraw',
+        'Worker에서 내리기 — 작업은 보존'
+      ],
+      ['op-btn op-btn--icon worker-force__open', '강제 조작']
+    ]);
   });
 
   test('omits ✕ on a conflict-resolution running tile', () => {

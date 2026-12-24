@@ -49,6 +49,7 @@ import {
   fillConversationEntry
 } from './direction-inquiry.js';
 import { discardOperationActive } from './discard-phase.js';
+import { CONVERSATION_FORCE_ENV } from './force/caller.js';
 import {
   FOREIGN_HANDOFF_NOTIFY_LABEL,
   foreignHandoffCauseOf,
@@ -2401,6 +2402,7 @@ export function createResolveSession(deps) {
         cwd: repo,
         commandArgs: args,
         env: {
+          ...CONVERSATION_FORCE_ENV,
           ...env,
           ...resultRecordEnv(format),
           ...diagnosticEnv(failure.worker_decision)
@@ -2597,17 +2599,12 @@ export function createResolveSession(deps) {
       };
       const outcome = await launchOnActiveLogin(runner, () =>
         launcher.launch({
-          ...(review_env ||
-          result_format.result_record_version === 1 ||
-          input.failure.worker_decision
-            ? {
-                env: {
-                  ...diagnosticEnv(input.failure.worker_decision),
-                  ...review_env,
-                  ...resultRecordEnv(result_format)
-                }
-              }
-            : {}),
+          env: {
+            ...CONVERSATION_FORCE_ENV,
+            ...diagnosticEnv(input.failure.worker_decision),
+            ...review_env,
+            ...resultRecordEnv(result_format)
+          },
           beforeOpen: () => {
             const opening = {
               ...launch_record,
@@ -2796,9 +2793,10 @@ export function createResolveSession(deps) {
       };
       const outcome = await launchOnActiveLogin(runner, () =>
         launcher.launch({
-          ...(result_format.result_record_version === 1
-            ? { env: resultRecordEnv(result_format) }
-            : {}),
+          env: {
+            ...CONVERSATION_FORCE_ENV,
+            ...resultRecordEnv(result_format)
+          },
           beforeOpen: () =>
             reserveConversationOpening(
               input.workspace,

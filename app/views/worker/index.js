@@ -93,6 +93,7 @@ import {
   sessionResumeToast,
   sessionWindowText
 } from './external-wait-action.js';
+import { bindForceWindow, forceButton } from './force-window.js';
 import { refreshHumanWaitChecks, runHumanWaitAction } from './human-wait.js';
 import { createIssueSearch } from './issue-search.js';
 import { createLaneCollapse } from './lane-collapse.js';
@@ -3308,7 +3309,7 @@ export function createWorkerView(mount_element, options = {}) {
           difficulty_filter,
           current_lanes.runnable
         )
-      : ''}`;
+      : ''}${forceButton(null)}`;
   }
   function doRender() {
     if (mount_element.hidden) {
@@ -4710,6 +4711,15 @@ export function createWorkerView(mount_element, options = {}) {
   if (!options.preview) {
     lane_drag.attach(mount_element);
   }
+  bindForceWindow(mount_element, {
+    send: async (type, payload) => {
+      const res = transport ? await transport(type, payload) : null;
+      adopt(res);
+      return res;
+    },
+    roots: () => [{ root_dir: rootDir(), name: '' }],
+    rootOf: rootDir
+  });
   mount_element.addEventListener('click', /** @type {any} */ (onClick));
   mount_element.addEventListener('change', /** @type {any} */ (onChange));
 

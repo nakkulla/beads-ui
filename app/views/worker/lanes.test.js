@@ -3743,7 +3743,7 @@ describe('discard receipts', () => {
     expect(abandon_title).toBe(
       '실패한 폐기 작업을 포기합니다 — 백업·폐기는 수행되지 않았고 bead는 폐기 이전 상태로 돌아갑니다'
     );
-    expect(normal_labels).toEqual(['세션에서 이어가기', '폐기']);
+    expect(normal_labels).toEqual(['세션에서 이어가기', '폐기', '⋯']);
   });
 });
 
@@ -4466,7 +4466,7 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
 
   test('draws no foot on a card row whose only foot material was usage', () => {
     const row = renderRow({
-      lane: 'pr_wait',
+      lane: 'queue',
       done: false,
       draggable: false,
       usage: USAGE
@@ -4474,6 +4474,33 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
 
     expect(row.querySelector('.worker-mini__foot')).toBeNull();
     expect(row.querySelector('.worker-chips .worker-usage')).not.toBeNull();
+  });
+
+  test('ends the foot of every PR 대기 row with ⋯, with no other action too', () => {
+    const row = renderRow({
+      id: 'UI-p1',
+      lane: 'pr_wait',
+      done: false,
+      draggable: false
+    });
+
+    const button = /** @type {HTMLElement} */ (
+      row.querySelector('.worker-mini__actions')?.lastElementChild
+    );
+
+    expect([
+      button.className,
+      button.getAttribute('title'),
+      button.getAttribute('aria-label'),
+      button.dataset.forceKind,
+      button.dataset.forceId
+    ]).toEqual([
+      'op-btn op-btn--icon worker-force__open',
+      '강제 조작',
+      '강제 조작',
+      'bead',
+      'UI-p1'
+    ]);
   });
 
   test('draws the dependency chips before the coordinate row', () => {
@@ -8271,32 +8298,35 @@ describe('queueRowOps (UI-6g3t §4)', () => {
     return mount.querySelector('.worker-mini__rowops');
   }
 
-  test('renders only 지금 시작 and ✕ without nudgeable', () => {
+  test('renders only 지금 시작, ✕ and ⋯ without nudgeable', () => {
     const ops = renderOps({});
 
     const glyphs = Array.from(
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(glyphs).toEqual(['지금 시작', '✕']);
+    expect(glyphs).toEqual(['지금 시작', '✕', '⋯']);
   });
 
-  test('renders 지금 시작 ↑ ↓ ✕ in that order when nudgeable', () => {
+  test('renders 지금 시작 ↑ ↓ ✕ ⋯ in that order when nudgeable', () => {
     const ops = renderOps({}, { nudgeable: true });
 
     const glyphs = Array.from(
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(glyphs).toEqual(['지금 시작', '↑', '↓', '✕']);
+    expect(glyphs).toEqual(['지금 시작', '↑', '↓', '✕', '⋯']);
   });
 
-  test('keeps ✕ last so its place does not move with the width', () => {
+  test('keeps ✕ and ⋯ last so their place does not move with the width', () => {
     const ops = renderOps({}, { nudgeable: true });
 
-    const last = /** @type {HTMLElement} */ (ops).lastElementChild;
+    const last = Array.from(/** @type {HTMLElement} */ (ops).children).slice(
+      -2
+    );
 
-    expect(last?.className).toContain('worker-mini__rowops-remove');
+    expect(last[0].className).toContain('worker-mini__rowops-remove');
+    expect(last[1].className).toContain('worker-force__open');
   });
 
   test('carries the queue-remove action and the icon token on ✕', () => {
@@ -8328,14 +8358,17 @@ describe('queueRowOps (UI-6g3t §4)', () => {
     expect(named).toBe(true);
   });
 
-  test('renders nothing for a departed row', () => {
-    const ops = renderOps({ done: true });
+  test.each([
+    ['a departed row', { done: true }],
+    ['a row that cannot be dragged', { draggable: false }]
+  ])('leaves only ⋯ on %s', (_name, fields) => {
+    const ops = renderOps(fields);
 
-    expect(ops).toBeNull();
+    expect(ops?.textContent?.trim()).toBe('⋯');
   });
 
-  test('renders nothing for a row that cannot be dragged', () => {
-    const ops = renderOps({ draggable: false });
+  test('renders nothing for the shadow of a running tile', () => {
+    const ops = renderOps({ draggable: false, ghost: true });
 
     expect(ops).toBeNull();
   });
@@ -8431,7 +8464,7 @@ describe('대기 진입 유예 (UI-q1tg §3.3)', () => {
     ).toContain('지금 시작');
   });
 
-  test('keeps ✕ at the end of the 조작 group', () => {
+  test('keeps ✕ and ⋯ at the end of the 조작 group', () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
 
     const row = renderWaitingRow({ added_at: NOW - 5_000 });
@@ -8439,7 +8472,7 @@ describe('대기 진입 유예 (UI-q1tg §3.3)', () => {
     const glyphs = Array.from(
       row.querySelectorAll('.worker-mini__rowops button')
     ).map((button) => button.textContent?.trim());
-    expect(glyphs).toEqual(['지금 시작', '✕']);
+    expect(glyphs).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('keeps only the start-now button once the grace has run out (UI-jq61)', () => {
@@ -8693,7 +8726,7 @@ describe('waiting row gate chip and operations (UI-01wh §3.2·§3.3)', () => {
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['지금 시작', '✕']);
+    expect(labels).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('draws 지금 시작 but no ▶ 재개 on a provider gate outside the grace', () => {
@@ -8705,7 +8738,7 @@ describe('waiting row gate chip and operations (UI-01wh §3.2·§3.3)', () => {
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['지금 시작', '✕']);
+    expect(labels).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   // 서버 기록으로 선 게이트도 같은 `item.gate` 재료다 (UI-1l3a §3.3). `↻ 지금
@@ -8721,7 +8754,7 @@ describe('waiting row gate chip and operations (UI-01wh §3.2·§3.3)', () => {
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['지금 시작', '✕']);
+    expect(labels).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('puts ↻ 지금 프로브 in the exit line of the gate chip popup', () => {
@@ -8758,7 +8791,7 @@ describe('waiting row gate chip and operations (UI-01wh §3.2·§3.3)', () => {
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['지금 시작', '✕']);
+    expect(labels).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('makes the gate popup content from the gate lines', () => {

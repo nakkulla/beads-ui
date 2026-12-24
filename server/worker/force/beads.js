@@ -9,7 +9,7 @@ import { discardOperationActive } from '../discard-phase.js';
 import { endAttempts } from './attempts.js';
 import { clearConversations } from './conversations.js';
 import { abandonDiscard } from './discards.js';
-import { operationLive, waitBehindRunning } from './executions.js';
+import { operationLive, waitBehindRunning, waitForTurn } from './executions.js';
 import { dropPrRow, prRowOf } from './pr-rows.js';
 import { ForceFailure } from './run.js';
 import { attemptsOf } from './targets.js';
@@ -90,7 +90,7 @@ export async function detachOperations(ctx, run, bead_id, options = {}) {
  */
 export async function clearBead(ctx, run) {
   const bead_id = /** @type {string} */ (ctx.bead_id);
-  await waitBehindRunning(ctx, run, { bead_id });
+  await waitForTurn(ctx, run);
   await clearDiscard(ctx, run, bead_id);
   await clearConversations(ctx, run, bead_id);
   await endAttempts(
