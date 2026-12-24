@@ -6,20 +6,21 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { removeTempDir } from '../../../test/remove-temp-dir.js';
 
 const WS = path.join(os.tmpdir(), 'bdui-force-route-ws');
 
-vi.mock('../registry-watcher.js', async (importOriginal) => ({
+vi.mock('../../registry-watcher.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
   getAvailableWorkspaces: () => [{ path: WS }]
 }));
 
-const { createApp } = await import('../app.js');
-const { __resetWorkerAttachmentsForTest } = await import('../worker/attach.js');
+const { createApp } = await import('../../app.js');
+const { __resetWorkerAttachmentsForTest } = await import('../attach.js');
 const { __resetWorkerRuntimeForTest, getWorkerRuntime } =
-  await import('../worker/runtime.js');
-const { __resetWorkerQueueForTest } = await import('../ws/worker-handlers.js');
+  await import('../runtime.js');
+const { __resetWorkerQueueForTest } =
+  await import('../../ws/worker-handlers.js');
 
 /** @type {string} */
 let tmp_state;
