@@ -4850,7 +4850,6 @@ export function createRepoOperationCoordinator(deps) {
    */
   async function ensureDeployLocked(subject) {
     const workspace = deps.workspace;
-    const pinned_retry = subject.expected_operation_id !== undefined;
     /** @type {{ ok: boolean, code?: string, target_sha?: string, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number }} */
     let bound;
     if (subject.target_sha === undefined) {
@@ -4884,17 +4883,11 @@ export function createRepoOperationCoordinator(deps) {
       return policy;
     }
     if (optOutOf().deploy) {
-      if (pinned_retry) {
-        return { ok: false, code: 'deploy_opted_out' };
-      }
       return { ok: true, inert: true, opted_out: true };
     }
     /** @type {any} */
     const declaration = policy.policy.deploy;
     if (!declaration) {
-      if (pinned_retry) {
-        return { ok: false, code: 'deploy_retry_stale' };
-      }
       return { ok: true, inert: true };
     }
     const forced_id = forcedRunOf(
@@ -4923,9 +4916,6 @@ export function createRepoOperationCoordinator(deps) {
     // containment 검사는 await다 — verify와 같은 이유로, 사전기록 직전 값이 판정을
     // 소유한다.
     if (optOutOf().deploy) {
-      if (pinned_retry) {
-        return { ok: false, code: 'deploy_opted_out' };
-      }
       return { ok: true, inert: true, opted_out: true };
     }
     // The one SHA every later reader takes this record's declaration from, so a
@@ -5018,28 +5008,6 @@ export function createRepoOperationCoordinator(deps) {
       );
       if (pinned_refusal !== null) {
         return { ok: false, code: pinned_refusal };
-      }
-    }
-    // A click authorizes only the failed tip it displayed. Recheck the row
-    // after the last await, under the same lock as successor creation.
-    if (pinned_retry) {
-      const queue = deps.store.snapshot(workspace);
-      const tip = retry_of && queue.repo_operations[retry_of];
-      if (
-        !retry_of ||
-        retry_of !== subject.expected_operation_id ||
-        !tip ||
-        tip.state !== 'failed' ||
-        tip.superseded_by ||
-        tip.execution_hold ||
-        tip.source === 'manual' ||
-        tip.kind !== 'deploy' ||
-        tip.repo_id !== deps.repo ||
-        tip.target_sha !== target_sha ||
-        tip.target_base !== subject.target_base ||
-        subject.retryStillCurrent?.(queue) !== true
-      ) {
-        return { ok: false, code: 'deploy_retry_stale' };
       }
     }
     if (manual && pendingRequests(deps.store.snapshot(workspace)).length) {

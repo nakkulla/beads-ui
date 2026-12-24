@@ -45,11 +45,9 @@
  * @import { GithubFailureClass, PrDetail } from './gh.js'
  * @import { GithubWaitPoint } from '../../app/utils/github-wait.js'
  * @import { BaseSyncOutcome } from './base-sync.js'
- * @typedef {{ step: string, operation_id: string, merge_sha: string, target_sha: string, target_base: string }} DeployRetry
- * @typedef {{ expected_target_sha?: string, automatic_retry?: boolean, expected_revision?: number, deploy_retry?: DeployRetry, skip_failure?: import('./pr-failure-skip.js').FailureSkip }} CleanupRetryOptions
+ * @typedef {{ expected_target_sha?: string, automatic_retry?: boolean }} CleanupRetryOptions
  */
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { FOREIGN_HANDOFF_SENTENCES } from '../../app/utils/failure-sentences.js';
 import {
@@ -89,7 +87,7 @@ import {
 } from './merge-gate.js';
 import { endGithubHold, queuedGithubHold } from './merge-queue.js';
 import { createPostMergeJobRunner } from './post-merge-job.js';
-import { cleanupSkip, stopped } from './pr-failure-skip.js';
+import { stopped } from './pr-failure-skip.js';
 import {
   observedOriginBase,
   prMatchesOrigin,
@@ -98,8 +96,7 @@ import {
 import {
   AUTO_REVERIFY_CANCELLED,
   deployCoversRow,
-  reverifyAuthority,
-  settleMergedRefusal
+  reverifyAuthority
 } from './queue-store.js';
 import {
   checkReceipts,
@@ -3829,7 +3826,6 @@ export function createPrActions(deps) {
         // that tip's `retry_of` successor in the same chain even after the
         // base moved on (dotfiles-rnyd9 `condition_wait_deploy_recheck`); a
         // newer base SHA would start a separate record and a fresh deadline.
-        // A card retry of a recorded deployment has its own pinned entry.
         const wait_target = retry_authorized
           ? null
           : conditionWaitTargetOf(bead_id, target_base);
@@ -6798,124 +6794,6 @@ export function createPrActions(deps) {
   }
 
   /**
-   * A deployment click grants no verify or job retry. Only a recorded deploy
-   * at this cursor proves that the earlier cleanup gates have already passed.
-   *
-   * @param {string} bead_id
-   * @param {DeployRetry|undefined} pin
-   * @param {number|undefined} revision
-   */
-  async function retryStoppedDeploy(bead_id, pin, revision) {
-    /** @param {string} reason */
-    const refuseRetry = (reason) => ({ ok: false, step: null, reason });
-    /** @type {Queue} */
-    const queue = deps.store.snapshot(workspace);
-    const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
-    const stop = queue.cleanup_failed[bead_id];
-    const origin = stop.deploy_operation_id;
-    if (
-      !repo_operations ||
-      !origin ||
-      stop.step !== 'repo_operations' ||
-      queue.revision !== revision ||
-      row?.cleanup_cursor !== stop.step ||
-      !row.merge_sha ||
-      Object.values(queue.interactive_sessions || {}).some(
-        (session) =>
-          session.bead_id === bead_id &&
-          session.settled_at === null &&
-          (session.conversation?.handoff ||
-            session.conversation?.result?.kind === 'takeover')
-      )
-    ) {
-      return refuseRetry('deploy_retry_stale');
-    }
-    if (pin && queue.repo_ops_opt_out?.deploy) {
-      return refuseRetry('deploy_opted_out');
-    }
-    const expected = await expectedBaseFor(queue, bead_id);
-    if (
-      !expected.ok ||
-      (await foreignTargetFor(bead_id, row.pr_url || null)).state !== 'none'
-    ) {
-      return refuseRetry('deploy_retry_stale');
-    }
-    // The public row follows successors even if a restart left the durable
-    // stop on their predecessor. Check the same chain and its original subject.
-    const evidence = await repo_operations.deploymentEvidence(origin, {
-      bead_id,
-      target_base: expected.base,
-      merged_sha: row.merge_sha
-    });
-    /** @param {Queue} current */
-    const retryStillCurrent = (current) =>
-      current.revision === revision &&
-      current.cleanup_failed[bead_id]?.deploy_operation_id === origin &&
-      current.cleanup_failed[bead_id].step === stop.step &&
-      !discardActive(current, bead_id);
-    if (!pin) {
-      return evidence.state === 'succeeded' &&
-        retryStillCurrent(deps.store.snapshot(workspace))
-        ? closeCoveredRow(bead_id, true, false, { state: 'none' })
-        : refuseRetry('deploy_retry_stale');
-    }
-    if (
-      pin.step !== stop.step ||
-      pin.target_base !== expected.base ||
-      pin.merge_sha !== row.merge_sha ||
-      evidence.state !== 'failed' ||
-      evidence.operation_id !== pin.operation_id ||
-      queue.repo_operations[pin.operation_id]?.target_sha !== pin.target_sha ||
-      (row.cleanup_target_sha && row.cleanup_target_sha !== pin.target_sha)
-    ) {
-      return refuseRetry('deploy_retry_stale');
-    }
-    const synced = await syncBase(expected.base);
-    if (!synced.ok || synced.sha !== pin.target_sha) {
-      return refuseRetry(synced.ok ? 'target_moved' : synced.reason);
-    }
-    let started = false;
-    const deployed = await repo_operations.ensureDeploy({
-      target_base: pin.target_base,
-      target_sha: pin.target_sha,
-      subjects: [{ bead_id, merged_sha: pin.merge_sha }],
-      retry_authorized: true,
-      expected_operation_id: pin.operation_id,
-      retryStillCurrent,
-      on_retry_recorded: () => {
-        started = true;
-        resumeRetriedRow(bead_id);
-      }
-    });
-    if (!started) {
-      return refuseRetry(deployed.code || 'deploy_retry_stale');
-    }
-    if (!deployed.ok) {
-      return failCleanup(
-        bead_id,
-        'repo_operations',
-        deployed.code || 'deploy_failed',
-        synced.outcome,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        {
-          ...repoOpsFailureEvidence(deployed),
-          deploy_operation_id: deployed.operation_id
-        }
-      );
-    }
-    return finishDeployment(
-      bead_id,
-      deployed,
-      pin.target_base,
-      pin.merge_sha,
-      synced.outcome
-    );
-  }
-
-  /**
    * Run the manual [정리] replay while the caller owns the bead action lock.
    *
    * @param {string} bead_id
@@ -6939,98 +6817,6 @@ export function createPrActions(deps) {
     const cleanup_failure = q.cleanup_failed?.[bead_id];
     if (!cleanup_failure) {
       return { ok: false, step: null, reason: 'cleanup_failed_missing' };
-    }
-    if (options.skip_failure !== undefined) {
-      const pin = options.skip_failure;
-      const stale = { ok: false, step: null, reason: 'skip_failure_stale' };
-      if (
-        !repo_operations ||
-        options.deploy_retry ||
-        options.automatic_retry ||
-        options.expected_target_sha ||
-        !pin ||
-        q.revision !== options.expected_revision ||
-        !isDeepStrictEqual(cleanupSkip(q, bead_id, repo), pin)
-      ) {
-        return stale;
-      }
-      const expected = await expectedBaseFor(q, bead_id);
-      if (
-        !expected.ok ||
-        expected.base !== pin.target_base ||
-        (await foreignTargetFor(bead_id, pin.pr_url)).state !== 'none'
-      ) {
-        return stale;
-      }
-      const number = parsePrNumber(pin.pr_url);
-      if (!number) {
-        return stale;
-      }
-      const observed = await observeNow(bead_id, number);
-      if (
-        'error' in observed ||
-        observed.pr.state !== 'MERGED' ||
-        observed.pr.url !== pin.pr_url ||
-        observed.pr.head_sha !== pin.head_sha ||
-        observed.pr.base_ref !== pin.target_base ||
-        authoritativeMergeSha(observed.pr) !== pin.merge_sha
-      ) {
-        return stale;
-      }
-      if (pin.stage === 'deploy' && pin.merge_sha) {
-        const evidence = await repo_operations.deploymentEvidence(
-          pin.operation_id,
-          {
-            bead_id,
-            target_base: pin.target_base,
-            merged_sha: pin.merge_sha
-          }
-        );
-        if (
-          evidence.state !== 'failed' ||
-          evidence.operation_id !== pin.operation_id
-        ) {
-          return stale;
-        }
-      }
-      const synced = await syncBase(expected.base);
-      if (
-        !synced.ok ||
-        synced.sha !== pin.target_sha ||
-        !pin.merge_sha ||
-        (
-          await deps.gitRun(
-            ['merge-base', '--is-ancestor', pin.merge_sha, synced.sha],
-            { cwd: repo }
-          )
-        ).code !== 0 ||
-        !deps.store.skipPrFailure(workspace, q.revision, repo, pin).ok
-      ) {
-        return stale;
-      }
-      if (pin.stage === 'post_merge') {
-        return runCleanup(bead_id, {
-          merge_sha: pin.merge_sha,
-          pr_url: pin.pr_url,
-          verified_head_sha: pin.head_sha
-        });
-      }
-      return closeCoveredRow(bead_id, false, false, { state: 'none' });
-    }
-    if (
-      options.deploy_retry ||
-      (options.expected_revision !== undefined &&
-        cleanup_failure.step === 'repo_operations' &&
-        (cleanup_failure.reason === 'condition_wait' ||
-          (cleanup_failure.deploy_operation_id &&
-            q.repo_operations[cleanup_failure.deploy_operation_id]?.state !==
-              'cancelled')))
-    ) {
-      return retryStoppedDeploy(
-        bead_id,
-        options.deploy_retry,
-        options.expected_revision
-      );
     }
     const pinned = typeof options.expected_target_sha === 'string';
     const closure = CLOSURE_STEPS.includes(cleanup_failure.step);
@@ -7511,27 +7297,6 @@ export function createPrActions(deps) {
   }
 
   /**
-   * End a merged `pr_wait` row whose cleanup stopped ([완료로 내리기],
-   * UI-sdcc), after re-confirming the merge on GitHub and the remote base. Only
-   * the Worker records end — no verification, deployment, or shared spec
-   * result is written, and the worktree and branch are left as they are.
-   *
-   * @param {string} bead_id
-   * @returns {Promise<{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }>}
-   */
-  async function settleMerged(bead_id) {
-    if (in_flight.has(bead_id)) {
-      return { ok: false, reason: 'action_in_flight' };
-    }
-    in_flight.add(bead_id);
-    try {
-      return await settleMergedLocked(bead_id);
-    } finally {
-      in_flight.delete(bead_id);
-    }
-  }
-
-  /**
    * The refusal reason when `merge_sha` is not on the remote base tip fetched
    * now, else null. The explicit refspec makes the tracking ref name exactly
    * the fetched tip, whatever the remote's configured refspec maps.
@@ -7586,137 +7351,6 @@ export function createPrActions(deps) {
       }
       return covers.code === 0 ? null : 'base_check_failed';
     });
-  }
-
-  /**
-   * Put a bead back to `status` with a confirming readback.
-   *
-   * @param {string} id
-   * @param {string} status
-   * @returns {Promise<boolean>}
-   */
-  async function restoreStatus(id, status) {
-    try {
-      await deps.bd.setStatus(id, status);
-      return (await deps.bd.readStatus(id)) === status;
-    } catch (err) {
-      log('bd restore failed for %s: %o', id, err);
-      return false;
-    }
-  }
-
-  /**
-   * @param {string} bead_id
-   * @returns {Promise<{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }>}
-   */
-  async function settleMergedLocked(bead_id) {
-    const q = deps.store.snapshot(workspace);
-    const row = q.pr_wait.find(
-      (/** @type {import('./queue-store.js').QueueEntry} */ entry) =>
-        entry.bead_id === bead_id
-    );
-    const merge_sha = typeof row?.merge_sha === 'string' ? row.merge_sha : '';
-    const early = settleMergedRefusal(q, bead_id, merge_sha);
-    if (early !== null) {
-      return { ok: false, reason: early };
-    }
-    const failure = q.cleanup_failed[bead_id];
-    const ref = resolvePrRef(q, bead_id, null);
-    if (!ref) {
-      return { ok: false, reason: 'pr_unresolved' };
-    }
-    // A PR pinned to another repository is re-read and contained in that
-    // repository, the same target its post-merge cleanup closes through.
-    const pinned = await foreignTargetFor(bead_id, ref.url || null);
-    if (pinned.state === 'invalid') {
-      return { ok: false, reason: 'foreign_target_invalid' };
-    }
-    const foreign = pinned.state === 'ok' ? pinned.target : null;
-    const number = prNumberFor(foreign, ref);
-    if (!number.ok) {
-      return { ok: false, reason: 'pr_unresolved' };
-    }
-    const observed = await observeNow(bead_id, number.number, foreign);
-    if (!('pr' in observed) || 'error' in observed) {
-      return { ok: false, reason: 'pr_read_failed' };
-    }
-    if (observed.pr.state !== 'MERGED') {
-      return { ok: false, reason: 'pr_not_merged' };
-    }
-    if (authoritativeMergeSha(observed.pr) !== merge_sha) {
-      return { ok: false, reason: 'merge_commit_mismatch' };
-    }
-    const contained = await settleBaseRefusal(q, bead_id, merge_sha, foreign);
-    if (contained !== null) {
-      return { ok: false, reason: contained };
-    }
-    let issue;
-    try {
-      issue = await deps.bd.readIssue?.(bead_id);
-    } catch (error) {
-      log('settle bead read failed for %s: %o', bead_id, error);
-      return { ok: false, reason: 'bd_read_failed' };
-    }
-    // The GitHub and git reads above yield; a conversation, attempt, or repo
-    // operation that started meanwhile refuses before the bead is touched.
-    const late = settleMergedRefusal(
-      deps.store.snapshot(workspace),
-      bead_id,
-      merge_sha
-    );
-    if (late !== null) {
-      return { ok: false, reason: late };
-    }
-    const prior_status =
-      typeof issue?.status === 'string' ? issue.status : null;
-    const closed_here = prior_status !== 'closed';
-    if (closed_here) {
-      const closed = await closeBead(bead_id);
-      if (!closed.ok) {
-        return { ok: false, reason: 'bd_close_failed' };
-      }
-    }
-    const hold_ctx = {
-      workspace,
-      store: deps.store,
-      timeline: deps.timeline,
-      now: deps.now || Date.now,
-      log
-    };
-    const github_hold = queuedGithubHold(hold_ctx, bead_id);
-    const settled = deps.store.settleMergedPrWait(workspace, {
-      bead_id,
-      merge_sha
-    });
-    if (!settled.ok) {
-      const reason = settled.reason || 'settle_refused';
-      // A refusal leaves the row in place, so the bead goes back to what it
-      // was rather than reading as finished beside an unfinished row.
-      if (closed_here) {
-        const restored =
-          prior_status !== null && (await restoreStatus(bead_id, prior_status));
-        if (!restored) {
-          log('settle bead restore failed for %s after %s', bead_id, reason);
-          return { ok: false, reason: 'bd_restore_failed' };
-        }
-      }
-      return { ok: false, reason };
-    }
-    endGithubHold(hold_ctx, bead_id, github_hold);
-    if (external && typeof external.drop === 'function') {
-      try {
-        external.drop(workspace, bead_id);
-      } catch (err) {
-        log('external row drop failed for %s: %o', bead_id, err);
-      }
-    }
-    notifyChanged(workspace);
-    requestQueueTick();
-    return {
-      ok: true,
-      reason: null,
-      stopped: failure ? { step: failure.step, reason: failure.reason } : null
-    };
   }
 
   /**
@@ -8108,7 +7742,6 @@ export function createPrActions(deps) {
     forceCleanup,
     stopOnForcedFailure,
     rejudgeAcceptances,
-    settleMerged,
     directTarget,
     probeMergeability,
     observeReviewReceipt,

@@ -52117,9 +52117,10 @@ describe('scheduler abandoned discard release', () => {
       expected_phase: 'requested',
       reason: 'archive_failed'
     });
-    env.store.abandonDiscardOperation(WS, {
+    env.store.forceAbandonDiscardOperation(WS, {
       operation_id: 'discard-abandoned',
-      resume: null
+      resume: null,
+      done: []
     });
   }
 

@@ -3184,73 +3184,6 @@ export function createDiscardCoordinator(deps, options = {}) {
   }
 
   /**
-   * Resume a quiesced runner, persist terminal abandonment, then release fence.
-   *
-   * @param {string} operation_id
-   */
-  async function abandon(operation_id) {
-    const operation = operationOf(operation_id);
-    if (!operation) {
-      return { ok: false, reason: 'operation_not_found' };
-    }
-    if (operation.phase !== 'requested') {
-      return { ok: false, reason: 'phase_not_abandonable' };
-    }
-    if (typeof operation.last_error !== 'string') {
-      return { ok: false, reason: 'operation_not_failed' };
-    }
-
-    /** @type {'continued'|'gone'|'recycled'|null} */
-    let resume = null;
-    const identity = operation.process_identity;
-    if (identity) {
-      if (!deps.processController) {
-        return { ok: false, reason: 'process_controller_missing' };
-      }
-      const observed = deps.processController.probe(identity);
-      if (observed.state === 'unknown') {
-        return {
-          ok: false,
-          reason: `identity_unknown:${observed.reason || 'unknown'}`
-        };
-      }
-      if (observed.state === 'owned') {
-        const continued = deps.processController.signal(identity, 'SIGCONT');
-        if (!continued.ok) {
-          return {
-            ok: false,
-            reason: continued.reason || `identity_${continued.state}`
-          };
-        }
-        resume = 'continued';
-      } else if (observed.state === 'gone' || observed.state === 'recycled') {
-        resume = observed.state;
-      } else {
-        return {
-          ok: false,
-          reason: `identity_unknown:${observed.reason || observed.state}`
-        };
-      }
-    }
-
-    const written = deps.store.abandonDiscardOperation(deps.workspace, {
-      operation_id,
-      resume
-    });
-    if (!written.ok) {
-      return { ok: false, reason: written.reason };
-    }
-    deps.scheduler.unfenceDiscardAttempt?.(operation.attempt_id);
-    notifyChanged(deps.workspace);
-    return {
-      ok: true,
-      operation_id,
-      phase: 'abandoned',
-      resume
-    };
-  }
-
-  /**
    * Wait for a person's forced discard to be allowed to start: a merge or a
    * cleanup acting on the Bead, or an attempt still writing its ending, owns
    * it for a moment (worker-force-api §2).
@@ -3385,12 +3318,12 @@ export function createDiscardCoordinator(deps, options = {}) {
       let resume = null;
       const identity = operation.process_identity;
       if (identity && deps.processController) {
-        const observed = deps.processController.probe(identity);
-        if (observed.state === 'owned') {
-          deps.processController.signal(identity, 'SIGCONT');
-          resume = 'continued';
-        } else if (observed.state !== 'unknown') {
-          resume = observed.state;
+        // `signal` reads the owner itself and sends nothing to another one.
+        const continued = deps.processController.signal(identity, 'SIGCONT');
+        if (continued.state === 'owned') {
+          resume = continued.ok ? 'continued' : null;
+        } else if (continued.state !== 'unknown') {
+          resume = continued.state;
         }
       }
       const done = Object.entries(operation.receipts ?? {})
@@ -3427,7 +3360,6 @@ export function createDiscardCoordinator(deps, options = {}) {
     recover,
     stop,
     retry,
-    abandon,
     drive,
     observeBead
   };

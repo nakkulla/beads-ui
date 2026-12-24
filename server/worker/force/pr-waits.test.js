@@ -11,6 +11,7 @@ import {
   createAttachedForceFixture,
   stepsOf
 } from './force-attached-fixture.js';
+import { discardRecord } from './force-discard-fixture.js';
 import {
   attemptRecord,
   conversationRecord,
@@ -491,6 +492,45 @@ describe('forced settle', () => {
     });
     expect(queue().pr_wait).toEqual([]);
     expect(beads['UI-1'].status).toBe('resolved');
+  });
+
+  test('cancels a deployment still waiting for its turn', async () => {
+    const { force, queue } = waitingRow({
+      prs: MERGED_PR,
+      queue: { repo_operations: { 'deploy-1': operationRecord() } }
+    });
+
+    const answer = await force(ROW, 'settle');
+
+    expect(stepsOf(answer)).toEqual([
+      'detach:repo_operation deploy-1 → ok',
+      'confirm:landing → ok',
+      'settle:pr_wait → ok'
+    ]);
+    expect(queue().repo_operations['deploy-1'].state).toBe('cancelled');
+  });
+
+  test('gives up a discard under way before it finishes the row', async () => {
+    const { force, queue } = waitingRow({
+      prs: MERGED_PR,
+      queue: {
+        discard_operations: {
+          'discard-1': discardRecord({
+            phase: 'requested',
+            last_error: 'archive_failed'
+          })
+        }
+      }
+    });
+
+    const answer = await force(ROW, 'settle');
+
+    expect(stepsOf(answer)).toEqual([
+      'abandon:discard discard-1 → ok',
+      'confirm:landing → ok',
+      'settle:pr_wait → ok'
+    ]);
+    expect(queue().discard_operations['discard-1'].phase).toBe('abandoned');
   });
 
   test('stands behind the deployment that is running for the row', async () => {

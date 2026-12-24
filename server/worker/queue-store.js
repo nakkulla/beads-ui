@@ -10009,67 +10009,6 @@ function completionSourceForAnchor(
 }
 
 /**
- * Why a person's [완료로 내리기] may not end this `pr_wait` row now, or null
- * when it may (UI-sdcc). The action reads it before its GitHub checks and the
- * store write reads it again on the clone it lands on.
- *
- * @param {Queue} q
- * @param {string} bead_id
- * @param {string} merge_sha - The merge commit the caller re-confirmed.
- * @returns {string|null}
- */
-export function settleMergedRefusal(q, bead_id, merge_sha) {
-  const row = q.pr_wait.find((entry) => entry.bead_id === bead_id);
-  if (!row || row.external) {
-    return 'not_in_pr_wait';
-  }
-  if (!isSha(row.merge_sha)) {
-    return 'merge_sha_missing';
-  }
-  if (!isSha(merge_sha) || row.merge_sha !== merge_sha.toLowerCase()) {
-    return 'merge_sha_changed';
-  }
-  if (!q.cleanup_failed[bead_id]) {
-    return 'cleanup_not_stopped';
-  }
-  if (
-    Object.values(q.attempts).some(
-      (attempt) =>
-        attempt.bead_id === bead_id &&
-        (!TERMINAL_ATTEMPT_STATUSES.has(String(attempt.status)) ||
-          hubWindowPending(attempt))
-    )
-  ) {
-    return 'attempt_running';
-  }
-  if (
-    Object.values(q.repo_operations).some(
-      (operation) =>
-        (operation.state === 'queued' || operation.state === 'running') &&
-        operation.subjects.some((subject) => subject.bead_id === bead_id)
-    )
-  ) {
-    return 'repo_operation_active';
-  }
-  if (
-    Object.values(q.discard_operations).some(
-      (operation) =>
-        operation.bead_id === bead_id && discardOperationActive(operation)
-    )
-  ) {
-    return 'discard_in_progress';
-  }
-  if (
-    Object.values(q.interactive_sessions).some(
-      (record) => record.bead_id === bead_id && record.settled_at === null
-    )
-  ) {
-    return 'conversation_open';
-  }
-  return null;
-}
-
-/**
  * The root's Done transition is also the saga's durable completion receipt.
  * Repair children are not keys in this map, so their own cleanup cannot close
  * the root by accident.
@@ -19420,42 +19359,6 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Preserve a failed requested discard as terminal without changing lanes.
-     *
-     * @param {string} workspace
-     * @param {{ operation_id: string, resume: 'continued'|'gone'|'recycled'|null }} input
-     * @returns {QueueOpResult & { reason?: string }}
-     */
-    abandonDiscardOperation(workspace, input) {
-      const { operation_id, resume } = input;
-      /** @type {string|null} */
-      let reason = null;
-      const result = applyUnconditional(workspace, (next) => {
-        const current = next.discard_operations[operation_id];
-        if (!current) {
-          reason = 'operation_not_found';
-          return false;
-        }
-        if (current.phase !== 'requested') {
-          reason = 'phase_not_abandonable';
-          return false;
-        }
-        if (typeof current.last_error !== 'string') {
-          reason = 'operation_not_failed';
-          return false;
-        }
-        next.discard_operations[operation_id] = {
-          ...current,
-          phase: 'abandoned',
-          abandoned_at: now(),
-          abandon_resume: resume
-        };
-        return true;
-      });
-      return reason === null ? result : { ...result, reason };
-    },
-
-    /**
      * Close a discard a person gave up, wherever it stands (worker-force-api
      * §2). What it already destroyed is not brought back; the record says how
      * far it went.
@@ -20445,40 +20348,12 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * End a merged `pr_wait` row whose cleanup stopped, on a person's
-     * confirmation (UI-sdcc). The caller has already re-confirmed the merge on
-     * GitHub and the remote base; this write re-checks every local refusal on
-     * the clone it lands on so nothing in progress is cut off in between.
-     *
-     * Only the Worker records end here: no verification, deployment, or shared
-     * spec result is written, and the worktree and branch stay untouched.
-     *
-     * @param {string} workspace
-     * @param {{ bead_id: string, merge_sha: string }} input
-     * @returns {QueueOpResult}
-     */
-    settleMergedPrWait(workspace, input) {
-      const { bead_id, merge_sha } = input;
-      /** @type {string|null} */
-      let reason = null;
-      /** @param {Queue} next */
-      const move = (next) => {
-        reason = settleMergedRefusal(next, bead_id, merge_sha);
-        return (
-          reason === null && landPrWaitRow(next, bead_id, merge_sha, now())
-        );
-      };
-      const result = applyUnconditional(workspace, move, {
-        bead_id,
-        settled: true
-      });
-      return reason === null ? result : { ...result, reason };
-    },
-
-    /**
      * End a row whose merge and base containment were just read again
      * (worker-force-api §3 `settle`). What stood in the way was cleared by the
      * caller, step by step, before this write.
+     *
+     * Only the Worker records end here: no verification, deployment, or shared
+     * spec result is written, and the worktree and branch stay untouched.
      *
      * @param {string} workspace
      * @param {{ bead_id: string, merge_sha: string }} input
@@ -21111,37 +20986,6 @@ export function createQueueStore(options = {}) {
         }
         record.state = 'merged';
         record.merge_sha = observed.merge_sha.toLowerCase();
-        return true;
-      });
-    },
-
-    /**
-     * Spend the click and advance the restart cursor in the same queue write.
-     *
-     * @param {string} workspace
-     * @param {number} revision
-     * @param {string} repo
-     * @param {import('./pr-failure-skip.js').FailureSkip} pin
-     */
-    skipPrFailure(workspace, revision, repo, pin) {
-      return applyMutation(workspace, revision, (next) => {
-        const id = pin.bead_id;
-        const op = next.repo_operations[pin.operation_id];
-        if (!op) {
-          return false;
-        }
-        if (!isDeepStrictEqual(cleanupSkip(next, id, repo), pin)) {
-          return false;
-        }
-        const row = next.pr_wait.find((entry) => entry.bead_id === id);
-        if (!row) {
-          return false;
-        }
-        delete next.cleanup_failed[id];
-        if (pin.stage === 'deploy') {
-          row.cleanup_cursor = 'post_merge_jobs';
-        }
-        op.pr_skips = { ...op.pr_skips, [id]: { ...pin, at: now() } };
         return true;
       });
     },
