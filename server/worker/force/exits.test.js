@@ -21,7 +21,10 @@ import {
   FORCE_TARGET_IDS,
   coveredActions
 } from './exits.js';
-import { isWaivableReviewHold } from './review-waiver.js';
+import {
+  WAIVABLE_REVIEW_HOLDS,
+  isWaivableReviewHold
+} from './review-waiver.js';
 
 /**
  * Each vocabulary comes from the module that writes or reads the value, so a
@@ -39,7 +42,13 @@ const OWNED_VOCABULARIES = [
   ['cleanup_step', CLEANUP_STEPS],
   ['completion_phase', COMPLETION_PHASES],
   ['merge_hold', REVIEW_HOLD_REASONS],
-  ['review_hold', [...REVIEW_HOLD_REASONS].filter(isWaivableReviewHold)],
+  [
+    'review_hold',
+    [
+      ...[...REVIEW_HOLD_REASONS].filter(isWaivableReviewHold),
+      ...WAIVABLE_REVIEW_HOLDS
+    ]
+  ],
   ['discard_phase', DISCARD_PHASES],
   ['conversation_kind', INTERACTIVE_SESSION_KINDS],
   ['external_wait_stage', RECORD_STAGES]

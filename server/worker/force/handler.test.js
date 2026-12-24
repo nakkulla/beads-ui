@@ -98,6 +98,7 @@ describe('force request', () => {
       request_id: 'request-waiting',
       digest: '{}',
       target: CONVERSATION,
+      bead_id: 'UI-1',
       action: 'settle',
       actor: SESSION,
       reason: '시험',
@@ -145,6 +146,11 @@ describe('force request that is itself wrong', () => {
     [
       'a session without its reference',
       { actor: { kind: 'session' } },
+      'session_ref_missing'
+    ],
+    [
+      'a session whose reference is blank',
+      { actor: { kind: 'session', session_ref: ' \t ' } },
       'session_ref_missing'
     ],
     ['a click over REST', { actor: CLICK }, 'click_over_rest'],
@@ -221,5 +227,59 @@ describe('force history', () => {
 
     expect(dir).toBe(process.env.XDG_STATE_HOME);
     expect(answer).toMatchObject({ outcome: 'applied', history: 'failed' });
+  });
+
+  /** A request a restart cut off between its result and its history line. */
+  const UNWRITTEN = {
+    request_id: 'request-unwritten',
+    digest: 'd',
+    target: CONVERSATION,
+    action: 'settle',
+    actor: SESSION,
+    reason: '시험',
+    bead_id: 'UI-1',
+    at: 100,
+    state: 'done',
+    outcome: 'applied',
+    steps: [{ step: 'settle:conversation UI-1:resolve', result: 'ok' }],
+    finished_at: 101,
+    history: null
+  };
+
+  /** @param {ReturnType<typeof createForceFixture>} made */
+  const linesOf = (made) =>
+    made.history.timeline
+      .readTimeline('UI-1')
+      .map((/** @type {any} */ line) => line.force?.request_id);
+
+  test('writes the line a restart cut off, once', async () => {
+    const made = fixture({
+      queue: { force_requests: { [UNWRITTEN.request_id]: UNWRITTEN } }
+    });
+
+    await made.handler.drain();
+    await made.handler.drain();
+
+    expect(linesOf(made)).toEqual(['request-unwritten']);
+    expect(made.queue().force_requests['request-unwritten'].history).toBe('ok');
+  });
+
+  test('writes a line that was cut off when the request is sent again', async () => {
+    const made = fixture({ queue: OPEN_CONVERSATION });
+    const request_id = 'request-cut-off';
+    const write = vi
+      .spyOn(made.store, 'recordForceHistory')
+      .mockImplementation(() => {
+        throw new Error('the server stopped here');
+      });
+    await made
+      .force(CONVERSATION, 'settle', { request_id })
+      .catch(() => undefined);
+    write.mockRestore();
+
+    const answer = await made.force(CONVERSATION, 'settle', { request_id });
+
+    expect(answer).toMatchObject({ outcome: 'applied', history: 'ok' });
+    expect(linesOf(made)).toEqual([request_id]);
   });
 });

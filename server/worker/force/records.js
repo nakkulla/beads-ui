@@ -58,6 +58,8 @@ import { FORCE_TARGET_FIELDS, FORCE_TARGET_IDS } from './exits.js';
  * @property {string} digest - What was asked, so the same id with other
  * content is told apart.
  * @property {ForceTarget} target
+ * @property {string|null} bead_id - The Bead the target belonged to when it was
+ * opened. What the request did may have taken the target away since.
  * @property {ForceAction} action
  * @property {ForceActor} actor
  * @property {string|null} reason
@@ -161,8 +163,9 @@ export function normalizeForceActor(value) {
   if (value.kind === 'click') {
     return { kind: 'click' };
   }
-  return value.kind === 'session' && text(value.session_ref)
-    ? { kind: 'session', session_ref: value.session_ref }
+  const session_ref = text(value.session_ref) ? value.session_ref.trim() : '';
+  return value.kind === 'session' && session_ref
+    ? { kind: 'session', session_ref }
     : null;
 }
 
@@ -280,6 +283,7 @@ function normalizeRequest(request_id, value) {
     request_id,
     digest: value.digest,
     target,
+    bead_id: text(value.bead_id) ? value.bead_id : (target.bead_id ?? null),
     action: /** @type {ForceAction} */ (value.action),
     actor,
     reason: text(value.reason) ? value.reason : null,

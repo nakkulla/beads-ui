@@ -518,6 +518,41 @@ describe('[폐기]', () => {
       force: { outcome: 'applied', line: '폐기했습니다' }
     });
   });
+
+  test('asks for a new choice when the attempt is another Bead’s', async () => {
+    const forceDiscard = vi.fn(async () => ({ ok: true }));
+    const store = workspace(
+      {
+        attempts: {
+          'UI-1-1': attempt({ attempt_id: 'UI-1-1', status: 'running' }),
+          'UI-2-1': attempt({
+            attempt_id: 'UI-2-1',
+            bead_id: 'UI-2',
+            status: 'running'
+          })
+        }
+      },
+      {
+        discardCoordinator: {
+          forceDiscard,
+          forceAbandon: async () => ({ ok: true })
+        }
+      }
+    );
+
+    const reply = await press('worker-discard', handlers.handleWorkerDiscard, {
+      bead_id: 'UI-1',
+      attempt_id: 'UI-2-1',
+      expected_revision: store.snapshot(WS).revision
+    });
+
+    expect(reply).toMatchObject({
+      conflict: true,
+      reason: 'selection_changed'
+    });
+    expect(forceDiscard).not.toHaveBeenCalled();
+    expect(store.snapshot(WS).attempts['UI-2-1'].status).toBe('running');
+  });
 });
 
 describe('실행 중인 검증·배포의 [취소]', () => {

@@ -135,10 +135,12 @@ export function createForceHandler(deps) {
   }
 
   /**
-   * @param {ForceTarget} target
-   * @param {string|null} bead_id
+   * Which requests take turns with this one: everything about one Bead, or one
+   * repository-level thing.
+   *
+   * @param {Pick<ForceRequestRecord, 'target'|'bead_id'>} about
    */
-  function lineOf(target, bead_id) {
+  function lineOf({ target, bead_id }) {
     return bead_id !== null && target.kind !== 'repo_operation'
       ? `bead:${bead_id}`
       : `${target.kind}:${target.operation_id ?? target.runner ?? ''}`;
@@ -168,15 +170,15 @@ export function createForceHandler(deps) {
    * nothing about the result; the response only says so.
    *
    * @param {ForceRequestRecord} record
-   * @param {string|null} bead_id
    */
-  function writeHistory(record, bead_id) {
+  function writeHistory(record) {
     const { label } = forceExit(record.target.kind, record.action) ?? {
       label: record.action
     };
     const outcome = record.outcome ?? 'failed';
+    const notes = record.notes ?? [];
     const landed = store.recordForceHistory(workspace, {
-      bead_id: record.target.kind === 'repo_operation' ? null : bead_id,
+      bead_id: record.target.kind === 'repo_operation' ? null : record.bead_id,
       operation_id: record.target.operation_id ?? null,
       summary: [
         `강제 조작 [${label}] · ${OUTCOME_WORDS[outcome]}${
@@ -184,7 +186,7 @@ export function createForceHandler(deps) {
             ? ` — ${record.failure.step} · ${record.failure.reason}`
             : ''
         }`,
-        ...(record.notes ?? [])
+        ...notes
       ].join(' · '),
       force: {
         request_id: record.request_id,
@@ -194,7 +196,8 @@ export function createForceHandler(deps) {
         reason: record.reason,
         outcome,
         steps: responseOf(record).steps,
-        skipped_checks: record.skipped_checks
+        skipped_checks: record.skipped_checks,
+        ...(notes.length > 0 ? { notes } : {})
       }
     });
     store.updateForceRequest(workspace, record.request_id, {
@@ -203,19 +206,37 @@ export function createForceHandler(deps) {
   }
 
   /**
+   * Write the history lines a restart cut off between a request's result and
+   * its line. The line's id is the request's own, so one that did land is not
+   * written twice.
+   */
+  function writeMissedHistory() {
+    for (const record of Object.values(
+      store.snapshot(workspace).force_requests
+    )) {
+      if (
+        record.state === 'done' &&
+        record.history === null &&
+        !in_flight.has(record.request_id)
+      ) {
+        writeHistory(record);
+      }
+    }
+  }
+
+  /**
    * @param {string} request_id
    * @param {Parameters<typeof store.updateForceRequest>[2]} patch
-   * @param {string|null} bead_id
    * @returns {ForceResponse}
    */
-  function finish(request_id, patch, bead_id) {
+  function finish(request_id, patch) {
     store.updateForceRequest(workspace, request_id, {
       ...patch,
       state: 'done'
     });
     const record = recordOf(request_id);
     if (record) {
-      writeHistory(record, bead_id);
+      writeHistory(record);
     }
     notifyChanged(workspace);
     return responseOf(recordOf(request_id) ?? missingRecord(request_id));
@@ -233,6 +254,7 @@ export function createForceHandler(deps) {
       request_id,
       digest: '',
       target: { kind: 'queue' },
+      bead_id: null,
       action: 'patch',
       actor: { kind: 'click' },
       reason: null,
@@ -251,10 +273,9 @@ export function createForceHandler(deps) {
 
   /**
    * @param {string} request_id
-   * @param {string|null} bead_id
    * @returns {Promise<ForceResponse>}
    */
-  async function execute(request_id, bead_id) {
+  async function execute(request_id) {
     const request = recordOf(request_id);
     if (!request || request.state === 'done') {
       return responseOf(request ?? missingRecord(request_id));
@@ -274,24 +295,20 @@ export function createForceHandler(deps) {
           request,
           att: attachment(),
           runtime: deps.runtime?.() ?? null,
-          bead_id,
+          bead_id: request.bead_id,
           now,
           answer_wait_ms
         },
         run
       );
       const follow = run.followed();
-      return finish(
-        request_id,
-        {
-          outcome: outcome ?? 'applied',
-          failure: null,
-          notes: run.notes(),
-          skipped_checks: run.skippedChecks(),
-          ...(follow ? { follow } : {})
-        },
-        bead_id
-      );
+      return finish(request_id, {
+        outcome: outcome ?? 'applied',
+        failure: null,
+        notes: run.notes(),
+        skipped_checks: run.skippedChecks(),
+        ...(follow ? { follow } : {})
+      });
     } catch (error) {
       if (error instanceof ForceQueued) {
         store.updateForceRequest(workspace, request_id, {
@@ -306,19 +323,15 @@ export function createForceHandler(deps) {
       if (!(error instanceof ForceFailure)) {
         log('force %s failed for %s: %o', name, workspace, error);
       }
-      return finish(
-        request_id,
-        {
-          outcome: 'failed',
-          failure: {
-            step: run.failedAt(error) ?? name,
-            reason: failureReason(error)
-          },
-          notes: run.notes(),
-          skipped_checks: run.skippedChecks()
+      return finish(request_id, {
+        outcome: 'failed',
+        failure: {
+          step: run.failedAt(error) ?? name,
+          reason: failureReason(error)
         },
-        bead_id
-      );
+        notes: run.notes(),
+        skipped_checks: run.skippedChecks()
+      });
     }
   }
 
@@ -333,12 +346,8 @@ export function createForceHandler(deps) {
     if (running) {
       return running.done;
     }
-    const located = locate(record.target);
-    const bead_id = located.found
-      ? located.bead_id
-      : (record.target.bead_id ?? null);
-    const done = inLine(lineOf(record.target, bead_id), () =>
-      execute(record.request_id, bead_id)
+    const done = inLine(lineOf(record), () =>
+      execute(record.request_id)
     ).finally(() => {
       in_flight.delete(record.request_id);
     });
@@ -359,19 +368,11 @@ export function createForceHandler(deps) {
       if (record.state !== 'queued' || in_flight.has(record.request_id)) {
         continue;
       }
-      const located = locate(record.target);
-      const bead_id = located.found
-        ? located.bead_id
-        : (record.target.bead_id ?? null);
-      if (lineOf(record.target, bead_id) === line) {
-        finish(
-          record.request_id,
-          {
-            outcome: 'failed',
-            failure: { step: 'queue:wait', reason: 'superseded' }
-          },
-          bead_id
-        );
+      if (lineOf(record) === line) {
+        finish(record.request_id, {
+          outcome: 'failed',
+          failure: { step: 'queue:wait', reason: 'superseded' }
+        });
       }
     }
   }
@@ -415,9 +416,11 @@ export function createForceHandler(deps) {
         `no ${input.target.kind} with that identifier`
       );
     }
-    supersedeQueued(lineOf(input.target, located.bead_id));
+    const { bead_id } = located;
+    supersedeQueued(lineOf({ target: input.target, bead_id }));
     const opened = store.openForceRequest(workspace, {
       ...input,
+      bead_id,
       ...(interrupt ? { interrupt: /** @type {const} */ (true) } : {}),
       skipped_checks: [
         ...(forceExit(input.target.kind, input.action)?.skips ?? [])
@@ -467,16 +470,12 @@ export function createForceHandler(deps) {
     const queue = store.snapshot(workspace);
     for (const { request_id, follow } of Object.values(queue.force_requests)) {
       const verdict = follow ? mergeVerdict(queue, follow) : null;
-      if (!follow || !verdict) {
-        continue;
-      }
-      store.settleForceFollow(workspace, request_id, verdict);
-      const record = recordOf(request_id);
-      if (record?.outcome === 'failed') {
-        writeHistory(record, follow.bead_id);
+      if (verdict) {
+        store.settleForceFollow(workspace, request_id, verdict);
         notifyChanged(workspace);
       }
     }
+    writeMissedHistory();
   }
 
   /**

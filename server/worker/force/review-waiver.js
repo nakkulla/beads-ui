@@ -24,17 +24,23 @@ const WAIVABLE_STATES = new Set([
 ]);
 
 /**
+ * Every reason a merge hold on the review receipt alone is written with. The
+ * exit table offers `release` for exactly these.
+ *
+ * @type {ReadonlyArray<string>}
+ */
+export const WAIVABLE_REVIEW_HOLDS = Object.freeze([
+  'spec_id_missing',
+  ...[...WAIVABLE_STATES].map((state) => `review_receipt_${state}`)
+]);
+
+/**
  * Whether a merge hold stands on the review receipt alone.
  *
  * @param {unknown} reason
  */
 export function isWaivableReviewHold(reason) {
-  return (
-    reason === 'spec_id_missing' ||
-    (typeof reason === 'string' &&
-      reason.startsWith('review_receipt_') &&
-      WAIVABLE_STATES.has(reason.slice('review_receipt_'.length)))
-  );
+  return WAIVABLE_REVIEW_HOLDS.includes(String(reason));
 }
 
 /**

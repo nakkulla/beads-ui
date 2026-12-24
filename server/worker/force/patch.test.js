@@ -38,6 +38,17 @@ const FORCED = {
   at: 100
 };
 
+/** A deployment asked for in the settings, still waiting its turn. */
+const ASKED = {
+  repo_id: '/repo',
+  request_id: 'settings-request-1',
+  operation_id: 'manual-1',
+  placement: 'normal',
+  order: 1,
+  requested_at: 100,
+  execution_id: null
+};
+
 describe('forced patch', () => {
   test('changes one path and keeps the earlier value in the same write', async () => {
     const { force, restart } = fixture({
@@ -96,13 +107,26 @@ describe('forced patch', () => {
       path: ['repo_operations', 'dep'],
       value: operationRecord({ state: 'failed' }),
       reason: 'patch_path_protected'
+    },
+    {
+      name: 'the forced mark of a deployment asked for by hand',
+      path: ['manual_deploy_requests', '0', 'forced'],
+      value: true,
+      reason: 'patch_path_protected'
+    },
+    {
+      name: 'a list of requests that says one was forced',
+      path: ['manual_deploy_requests'],
+      value: [{ ...ASKED, forced: true }],
+      reason: 'patch_path_protected'
     }
   ])('writes nothing for $name', async ({ path, value, reason }) => {
     const { force, queue } = fixture({
       queue: {
         repo_operations: {
           dep: operationRecord({ state: 'failed', forced: FORCED })
-        }
+        },
+        manual_deploy_requests: [ASKED]
       }
     });
     const before = queue();
@@ -112,6 +136,9 @@ describe('forced patch', () => {
     expect(answer).toMatchObject({ outcome: 'failed', failure: { reason } });
     expect(queue().merge_shelved).toEqual(before.merge_shelved);
     expect(queue().repo_operations).toEqual(before.repo_operations);
+    expect(queue().manual_deploy_requests).toEqual(
+      before.manual_deploy_requests
+    );
     expect(queue().force_patches).toEqual([]);
   });
 

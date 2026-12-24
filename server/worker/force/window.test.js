@@ -147,6 +147,26 @@ describe('operations of one Bead', () => {
     expect(namesOf(shown)).toContain('review_hold.release');
   });
 
+  test('offers to pass the review of a PR whose Bead names no spec', () => {
+    const made = keep(
+      createAttachedForceFixture({
+        queue: {
+          pr_wait: [{ bead_id: 'UI-1', added_at: 1, pr_url: PR_URL }]
+        }
+      })
+    );
+    vi.spyOn(made.runtime.prObservations, 'get').mockReturnValue(
+      /** @type {any} */ ({
+        pr: { number: 7, state: 'OPEN', head_sha: HEAD_SHA },
+        review_receipt: { head_sha: HEAD_SHA, state: 'spec_id_missing' }
+      })
+    );
+
+    const shown = windowOf(made, BEAD);
+
+    expect(namesOf(shown)).toContain('review_hold.release');
+  });
+
   test('says nothing of a Bead the Worker has no record of', () => {
     const made = keep(createAttachedForceFixture({}));
 

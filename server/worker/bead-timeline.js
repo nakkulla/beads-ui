@@ -131,6 +131,8 @@ const SUMMARY_MAX = 200;
  * @property {string} outcome
  * @property {{ step: string, result: string, reason?: string }[]} steps
  * @property {string[]} skipped_checks
+ * @property {string[]} [notes] - What the caller was told beside the steps,
+ * such as a deployment that was cut.
  */
 
 /**

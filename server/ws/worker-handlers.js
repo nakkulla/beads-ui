@@ -11072,10 +11072,14 @@ export async function handleWorkerDiscard(ws, req) {
   let result;
   /** @type {ButtonForce|null} */
   let force = null;
+  // The Bead alone decides which attempt is discarded, so a click that names
+  // another Bead's attempt was made on something else than it says.
   if (
     p.expected_revision !== current.revision ||
-    (p.operation_id != null &&
-      current.discard_operations[p.operation_id]?.bead_id !== p.bead_id)
+    (p.operation_id != null
+      ? current.discard_operations[p.operation_id]?.bead_id !== p.bead_id
+      : p.attempt_id != null &&
+        current.attempts[p.attempt_id]?.bead_id !== p.bead_id)
   ) {
     result = { ok: false, conflict: true, reason: 'selection_changed' };
   } else if (p.operation_id != null || attempt_id) {

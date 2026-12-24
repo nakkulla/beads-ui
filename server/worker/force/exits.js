@@ -7,6 +7,7 @@
  * @typedef {'attempt'|'bead'|'queue_entry'|'prerequisite'|'provider_hold'|'review_hold'|'pr_wait'|'repo_operation'|'cleanup'|'discard'|'conversation'|'external_wait'|'queue'} ForceTargetKind
  * @typedef {'end'|'resume'|'discard'|'clear'|'remove'|'start'|'skip'|'release'|'merge'|'settle'|'run'|'pass'|'fail'|'cancel'|'abandon'|'finish'|'patch'} ForceAction
  */
+import { WAIVABLE_REVIEW_HOLDS } from './review-waiver.js';
 
 /**
  * @typedef {Object} ForceExit
@@ -463,12 +464,12 @@ export const FORCE_COVERAGE = Object.freeze({
   // another condition, which only a forced merge goes past.
   review_hold: {
     target: 'review_hold',
-    values: {
-      review_receipt_missing: ['release'],
-      review_receipt_stale: ['release'],
-      review_receipt_invalid: ['release'],
-      review_receipt_undetermined: ['release']
-    }
+    values: Object.fromEntries(
+      WAIVABLE_REVIEW_HOLDS.map((reason) => [
+        reason,
+        /** @type {ForceAction[]} */ (['release'])
+      ])
+    )
   },
   discard_phase: {
     target: 'discard',

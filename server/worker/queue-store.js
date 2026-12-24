@@ -13410,7 +13410,7 @@ export function createQueueStore(options = {}) {
      * (worker-force-api §1). Refused when the id is already known.
      *
      * @param {string} workspace
-     * @param {Pick<import('./force/records.js').ForceRequestRecord, 'request_id'|'digest'|'target'|'action'|'actor'|'reason'|'pin'|'interrupt'|'path'|'value'|'skipped_checks'>} input
+     * @param {Pick<import('./force/records.js').ForceRequestRecord, 'request_id'|'digest'|'target'|'bead_id'|'action'|'actor'|'reason'|'pin'|'interrupt'|'path'|'value'|'skipped_checks'>} input
      * @returns {QueueOpResult}
      */
     openForceRequest(workspace, input) {
@@ -13509,6 +13509,8 @@ export function createQueueStore(options = {}) {
         if (verdict.reason !== null) {
           const step = 'merge:pr';
           record.failure = { step, reason: verdict.reason };
+          // The history has the line of the start. This end gets its own.
+          record.history = null;
           record.steps = record.steps.map((item) =>
             item.step === step
               ? { step, result: 'failed', reason: String(verdict.reason) }

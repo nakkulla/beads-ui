@@ -89,8 +89,9 @@ function sourceId(id) {
 
 /**
  * What one repository-level forced request did (worker-force-api §5). The
- * reason is the one line its caller typed for this record, so it is kept;
- * everything else is a code.
+ * reason is the one line its caller typed for this record, and the notes are
+ * the lines the force handler itself wrote, so both are kept; everything else
+ * is a code.
  *
  * @param {unknown} value
  * @returns {{ force?: import('./bead-timeline.js').TimelineForce }}
@@ -100,6 +101,9 @@ function forceFields(value) {
   if (!input || !token(input.request_id) || !token(input.action)) {
     return {};
   }
+  const notes = (Array.isArray(input.notes) ? input.notes : []).map(
+    (/** @type {unknown} */ line) => String(line).slice(0, 200)
+  );
   const force = {
     request_id: input.request_id,
     action: input.action,
@@ -127,7 +131,8 @@ function forceFields(value) {
     skipped_checks: (Array.isArray(input.skipped_checks)
       ? input.skipped_checks
       : []
-    ).filter(token)
+    ).filter(token),
+    ...(notes.length > 0 ? { notes } : {})
   };
   return { force };
 }

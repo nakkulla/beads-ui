@@ -35,7 +35,10 @@ function forcedMarks(queue) {
       .map(([id, item]) => [id, item.forced, item.forced_subjects]),
     ...Object.entries(queue.post_merge_jobs)
       .filter(([, item]) => item.forced)
-      .map(([key, item]) => [key, item.forced])
+      .map(([key, item]) => [key, item.forced]),
+    ...queue.manual_deploy_requests
+      .filter((item) => item.forced)
+      .map((item) => [item.operation_id, item.forced])
   ];
 }
 

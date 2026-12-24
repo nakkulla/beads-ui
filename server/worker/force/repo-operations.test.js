@@ -1341,6 +1341,33 @@ describe('a request behind a running script', () => {
     expect(runs).toEqual([]);
   });
 
+  test('keeps the warning of a cut deployment in the history of the repository', async () => {
+    const { force, att } = mergedRows({
+      declares: ['verify', 'deploy'],
+      processes: [{ pid: 600, started_at: 100 }],
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, runningAs(600)),
+        ver: verification(repo_id, FAILED)
+      })
+    });
+    const waited = await force(onOperation('ver'), 'run');
+    const { operation_id, generation } = waited.waiting_for;
+
+    await force(onOperation('ver'), 'run', {
+      request_id: 'request-cuts-deploy',
+      interrupt: true,
+      pin: { operation_id, generation }
+    });
+
+    const kept = att.historyFeed
+      .read({ limit: 200 })
+      .events.map((/** @type {any} */ event) => event.force)
+      .find(
+        (/** @type {any} */ line) => line?.request_id === 'request-cuts-deploy'
+      );
+    expect(kept?.notes).toEqual(['배포 중단됨, 서버 상태 확인 필요']);
+  });
+
   test('records that a deployment was cut when nothing deploys after it', async () => {
     const { force, att } = mergedRows({
       processes: [{ pid: 600, started_at: 100 }],
