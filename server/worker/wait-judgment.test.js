@@ -11,6 +11,8 @@ import {
   WAIT_THRESHOLDS,
   conversationVerdict,
   externalJobHeadline,
+  humanResumeOf,
+  judgeHumanResume,
   judgeWaitReasons,
   providerWaitResumeCandidate,
   providerWaitResumeSchedule
@@ -799,6 +801,7 @@ describe('recovery wait judgment', () => {
     });
     expect(result.actions.map((/** @type {any} */ a) => a.op)).toEqual([
       'worker-resolve-in-session',
+      'worker-attempt-resume',
       'worker-discard'
     ]);
   });
@@ -1037,9 +1040,13 @@ describe('recovery wait judgment', () => {
     ]);
   });
 
-  test.each(['hold', 'handoff', 'takeover'])(
+  test.each([
+    ['hold', []],
+    ['handoff', ['worker-attempt-resume']],
+    ['takeover', []]
+  ])(
     'withholds the handoff button after a conversation ended by %s',
-    (ended_by) => {
+    (ended_by, resume) => {
       const attempt = recoveryAttempt('authority');
       attempt.cause_detail.conversation = {
         launched_at: NOW - 10 * MINUTE,
@@ -1053,6 +1060,7 @@ describe('recovery wait judgment', () => {
 
       expect(ops(result)).toEqual([
         'worker-resolve-in-session',
+        ...resume,
         'worker-discard'
       ]);
     }
@@ -1178,7 +1186,7 @@ describe('recovery wait judgment', () => {
   });
 
   test.each(['saved-session', '', null, undefined])(
-    'offers session resolution and discard without a resume action for session %s',
+    'offers session resolution, Worker resume and discard for session %s',
     (session_id) => {
       const result = run({
         queue: queue({
@@ -1193,6 +1201,12 @@ describe('recovery wait judgment', () => {
           payload: { root_dir: ROOT, bead_id: 'UI-consumer', attempt_id: 'a' }
         },
         {
+          op: 'worker-attempt-resume',
+          label: '[워커로 이어가기]',
+          title: '보존된 작업 공간에서 Worker가 같은 세션을 이어갑니다',
+          payload: { root_dir: ROOT, bead_id: 'UI-consumer', attempt_id: 'a' }
+        },
+        {
           op: 'worker-discard',
           label: '폐기',
           payload: { root_dir: ROOT, bead_id: 'UI-consumer', attempt_id: 'a' }
@@ -1200,6 +1214,55 @@ describe('recovery wait judgment', () => {
       ]);
     }
   );
+
+  test.each(['approval', 'reconcile'])(
+    'offers one Worker resume on an authority wait recorded as %s',
+    (action) => {
+      const attempt = {
+        ...recoveryAttempt('authority'),
+        worker_decision: { outcome: { action } }
+      };
+
+      const result = run({ queue: queue({ attempts: { a: attempt } }) })
+        .wait_reasons[0];
+
+      expect(
+        ops(result).filter(
+          (/** @type {string} */ op) => op === 'worker-attempt-resume'
+        )
+      ).toHaveLength(1);
+    }
+  );
+
+  test('asks a person to release an authority wait recorded as an approval', () => {
+    const attempt = {
+      ...recoveryAttempt('authority'),
+      worker_decision: { outcome: { action: 'approval' } }
+    };
+
+    const result = run({ queue: queue({ attempts: { a: attempt } }) })
+      .wait_reasons[0];
+
+    expect(result).toMatchObject({
+      kind: 'recovery',
+      verdict: 'action_required'
+    });
+  });
+
+  test('withholds the Worker resume while a conversation is open', () => {
+    const attempt = {
+      ...recoveryAttempt('no_progress'),
+      worker_decision: { outcome: { action: 'wait' } }
+    };
+    const material = queue({
+      attempts: { a: attempt },
+      interactive_sessions: liveInquiry({ turn_state: 'question' })
+    });
+
+    const result = run({ queue: material }).wait_reasons[0];
+
+    expect(ops(result)).not.toContain('worker-attempt-resume');
+  });
 
   test('uses prerequisite reasons when recovery carries actual blockers', () => {
     const attempt = recoveryAttempt('prerequisite');
@@ -1238,24 +1301,24 @@ describe('recovery wait judgment', () => {
   });
 
   test.each([
-    'authority',
-    'credential',
-    'no_progress',
-    'verification',
-    'reconcile',
-    'unclassified',
-    'prerequisite'
-  ])('omits direct Worker resume for %s recovery', (token) => {
+    ['authority', true],
+    ['credential', true],
+    ['no_progress', true],
+    ['verification', true],
+    ['reconcile', true],
+    ['unclassified', true],
+    ['prerequisite', false]
+  ])('decides direct Worker resume for %s recovery as %s', (token, offered) => {
     const result = run({
       queue: queue({ attempts: { a: recoveryAttempt(token) } })
     }).wait_reasons[0];
 
     expect(
       result.actions.some((action) => action.op === 'worker-attempt-resume')
-    ).toBe(false);
+    ).toBe(offered);
   });
 
-  test('requires a session conversation for credential recovery', () => {
+  test('requires a person for credential recovery', () => {
     const material = queue({ attempts: { a: recoveryAttempt('credential') } });
 
     const result = run({ queue: material }).wait_reasons[0];
@@ -1264,7 +1327,8 @@ describe('recovery wait judgment', () => {
       kind: 'recovery',
       verdict: 'action_required',
       verdict_reason: { code: 'decision' },
-      resolution: '[세션에서 이어가기]로 같은 세션과 대화해 답한다'
+      resolution:
+        '[워커로 이어가기]로 막힌 곳부터 다시 확인하게 하거나, [세션에서 이어가기]로 대화해 정한다'
     });
     expect(result.actions).toContainEqual(
       expect.objectContaining({
@@ -3436,5 +3500,314 @@ describe('paused row conversation handoff (UI-6kj0 §3.2)', () => {
         (/** @type {any} */ reason) => reason.kind === 'awaiting_user'
       )
     ).toEqual([]);
+  });
+});
+
+describe('a person resuming a stopped Worker', () => {
+  /** @param {Record<string, any>} [patch] */
+  function open(patch = {}) {
+    return {
+      attempt_id: 'a',
+      bead_id: 'UI-1',
+      status: 'running',
+      transport: 'hub',
+      hub_phase: 'live',
+      started_at: NOW,
+      continuity: {
+        phase: 'waiting',
+        slot: false,
+        reason: 'authority',
+        stop_id: 'stop-1',
+        wait: 'authority'
+      },
+      ...patch
+    };
+  }
+
+  /**
+   * @param {string} reason
+   * @param {Record<string, any>} [patch]
+   */
+  function closed(reason, patch = {}) {
+    return {
+      attempt_id: 'a',
+      bead_id: 'UI-1',
+      status: 'waiting',
+      started_at: NOW,
+      cause: 'session_recovery_wait',
+      cause_detail: { recovery: { reason } },
+      ...patch
+    };
+  }
+
+  /** @param {any} attempt */
+  const offer = (attempt) =>
+    humanResumeOf(attempt, { attempts: { a: attempt } });
+
+  /** @param {Record<string, any>} [patch] */
+  function closedAuthority(patch = {}) {
+    const attempt = closed('authority', {
+      worker_decision: { outcome: { action: 'approval' } },
+      ...patch
+    });
+    return run({ queue: { queue: [], attempts: { a: attempt } } })
+      .wait_reasons[0];
+  }
+
+  test('names both exits of a closed stop that needs a person', () => {
+    const result = closedAuthority();
+
+    expect(result.verdict).toBe('action_required');
+    expect(result.resolution).toContain('[워커로 이어가기]');
+    expect(result.resolution).toContain('[세션에서 이어가기]');
+  });
+
+  /**
+   * A window closed on a bare `실패`/`환경` line, and its one wait reason.
+   *
+   * @param {string} classification
+   * @param {Record<string, any>} [queue]
+   */
+  function closedOnLine(classification, queue = {}) {
+    const attempt = closed('unclassified', {
+      cause_detail: {
+        summary: '실패 · 권한 없음',
+        recovery: {
+          classification,
+          disposition: 'wait',
+          reason: 'unclassified'
+        }
+      }
+    });
+    return run({ queue: { queue: [], attempts: { a: attempt }, ...queue } })
+      .wait_reasons[0];
+  }
+
+  /** @param {any} result */
+  const ops = (result) =>
+    result.actions.map((/** @type {any} */ action) => action.op);
+
+  test.each(['past_failure_line', 'environment_line'])(
+    'offers the Worker resume of a window closed on %s once',
+    (classification) => {
+      const result = closedOnLine(classification);
+
+      expect(ops(result)).toEqual([
+        'worker-resolve-in-session',
+        'worker-attempt-resume',
+        'worker-discard'
+      ]);
+    }
+  );
+
+  test('withholds that resume while a conversation is open on the stop', () => {
+    const result = closedOnLine('past_failure_line', {
+      interactive_sessions: {
+        'UI-1:inquiry': {
+          bead_id: 'UI-1',
+          kind: 'inquiry',
+          state: 'live',
+          settled_at: null,
+          launched_at: 1
+        }
+      }
+    });
+
+    expect(ops(result)).not.toContain('worker-attempt-resume');
+  });
+
+  test('asks nothing more of a person whose resume waits for a slot', () => {
+    const result = closedAuthority({
+      resume_reserved: { stop_id: 'a', at: NOW }
+    });
+
+    expect(result.verdict).toBe('normal');
+    expect(result.resolution).toBeUndefined();
+    expect(result.release).toContain('자리가 나면');
+  });
+
+  test('keeps asking while something else holds a reserved resume up', () => {
+    const result = closedAuthority({
+      resume_reserved: { stop_id: 'a', at: NOW },
+      resume_refused: 'owner_mismatch'
+    });
+
+    expect(result.verdict).toBe('action_required');
+    expect(result.resolution).toContain('예약');
+  });
+
+  test.each([
+    ['refuses while the issue that fixes the stop is open', false, null],
+    [
+      'offers the original stop once that issue is closed',
+      true,
+      { stop_id: 'stop-1', reason: 'authority', window: 'open', grant: true }
+    ]
+  ])('%s', (_label, fixed, expected) => {
+    const attempt = open({
+      continuity: {
+        phase: 'waiting',
+        slot: false,
+        reason: 'prerequisite',
+        wait: 'prerequisite',
+        stop_id: 'stop-1',
+        original_wait: 'authority',
+        fix_ids: ['UI-9'],
+        ...(fixed ? { fixed: true } : {})
+      }
+    });
+
+    expect(offer(attempt)).toEqual(expected);
+  });
+
+  test.each([
+    'authority',
+    'credential',
+    'no_progress',
+    'unclassified',
+    'verification',
+    'reconcile',
+    'failure',
+    'environment'
+  ])('offers an open window waiting on %s', (wait) => {
+    const attempt = open({
+      continuity: { ...open().continuity, reason: wait, wait }
+    });
+
+    const result = offer(attempt);
+
+    expect(result).toEqual({
+      stop_id: 'stop-1',
+      reason: wait,
+      window: 'open',
+      grant: wait === 'authority'
+    });
+  });
+
+  test('offers a paused window that still carries its wait', () => {
+    const attempt = open({
+      status: 'paused',
+      continuity: {
+        phase: 'paused',
+        slot: false,
+        stop_id: 'stop-1',
+        wait: 'authority'
+      }
+    });
+
+    const result = offer(attempt);
+
+    expect(result).toMatchObject({ stop_id: 'stop-1', window: 'open' });
+  });
+
+  test.each([
+    ['a prerequisite', { continuity: { wait: 'prerequisite' } }],
+    ['a provider limit', { continuity: { wait: 'provider' } }],
+    ['a PR', { continuity: { wait: 'pr' } }],
+    ['a deployment', { continuity: { wait: 'deployment' } }],
+    ['an open question', { continuity: { question: true } }],
+    ['a held question', { continuity: { disposition: 'hold' } }],
+    ['work in progress', { continuity: { phase: 'work', wait: undefined } }],
+    [
+      'a reserved question',
+      { worker_decision: { outcome: { action: 'ask' } } }
+    ],
+    ['a withdrawn attempt', { withdrawn: { at: 1 }, status: 'paused' }]
+  ])('withholds the offer from %s', (_label, patch) => {
+    const attempt = open({
+      ...patch,
+      continuity: {
+        ...open().continuity,
+        .../** @type {any} */ (patch).continuity
+      }
+    });
+
+    const result = offer(attempt);
+
+    expect(result).toBeNull();
+  });
+
+  test('inherits the stop of the window that closed', () => {
+    const attempt = closed('authority', { continuity: open().continuity });
+
+    const result = offer(attempt);
+
+    expect(result).toEqual({
+      stop_id: 'stop-1',
+      reason: 'authority',
+      window: 'closed',
+      grant: true
+    });
+  });
+
+  test.each([
+    [{ reason: 'slot_wait' }, 'slot_wait'],
+    [{ reason: 'owner_mismatch' }, 'delivery'],
+    [{ phase: 'resuming', reason: undefined }, 'delivery']
+  ])('reads the reserved resume of an open window at %o', (patch, pending) => {
+    const attempt = open({
+      continuity: { ...open().continuity, reserved: true, ...patch }
+    });
+
+    const result = offer(attempt);
+
+    expect(result?.pending).toBe(pending);
+  });
+
+  test.each([
+    [{}, 'slot_wait'],
+    [{ resume_refused: 'prerequisite_unmet' }, 'delivery'],
+    [{ resume_reserved: { stop_id: 'a', at: 1, spent_at: 2 } }, 'delivery']
+  ])('reads the reserved resume of a closed wait with %o', (patch, pending) => {
+    const attempt = closed('authority', {
+      resume_reserved: { stop_id: 'a', at: 1 },
+      ...patch
+    });
+
+    const result = offer(attempt);
+
+    expect(result?.pending).toBe(pending);
+  });
+
+  test('names a closed stop after its attempt when none was recorded', () => {
+    const result = offer(closed('no_progress'));
+
+    expect(result).toEqual({
+      stop_id: 'a',
+      reason: 'no_progress',
+      window: 'closed',
+      grant: false
+    });
+  });
+
+  test.each([
+    ['prerequisite', { cause_detail: { blockers: [{ id: 'UI-2' }] } }],
+    ['provider', {}],
+    ['condition', {}],
+    ['authority', { worker_decision: { outcome: { action: 'ask' } } }],
+    ['authority', { cause_detail: { conversation: { ended_by: 'hold' } } }]
+  ])('withholds the offer from a closed %s stop with %o', (reason, patch) => {
+    const attempt = closed(reason, {
+      ...patch,
+      cause_detail: {
+        recovery: { reason },
+        .../** @type {any} */ (patch).cause_detail
+      }
+    });
+
+    const result = offer(attempt);
+
+    expect(result).toBeNull();
+  });
+
+  test('refuses a stop a child already continued', () => {
+    const attempt = closed('authority');
+    const child = open({ attempt_id: 'b', resumed_from: 'a' });
+
+    const result = judgeHumanResume(attempt, {
+      attempts: { a: attempt, b: child }
+    });
+
+    expect(result).toBe('already_resumed');
   });
 });

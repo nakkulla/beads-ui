@@ -388,6 +388,166 @@ describe('forced resume', () => {
     expect(queue().attempts['UI-1-1'].parked_resumed_at).toBeNull();
   });
 
+  /**
+   * A closed stop a person may continue (UI-npf7), and what its resume answers.
+   *
+   * @param {Record<string, any>} [resumed]
+   * @param {Record<string, any>} [queue]
+   */
+  function stopped(resumed = { attempt_id: 'UI-1-2' }, queue = {}) {
+    const made = fixture({
+      queue: {
+        attempts: {
+          'UI-1-1': {
+            ...attemptRecord({
+              attempt_id: 'UI-1-1',
+              bead_id: 'UI-1',
+              status: 'waiting',
+              session_id: 'session-1',
+              finished_at: 200
+            }),
+            cause_detail: { recovery: { reason: 'authority' } }
+          }
+        },
+        ...queue
+      }
+    });
+    return {
+      resume: () =>
+        made.force({ kind: 'attempt', attempt_id: 'UI-1-1' }, 'resume'),
+      forceResume: vi
+        .spyOn(made.att.scheduler, 'forceResume')
+        .mockResolvedValue(/** @type {any} */ ({ ok: true, ...resumed })),
+      launch: vi
+        .spyOn(made.runtime.directionInquiry, 'launchForClick')
+        .mockResolvedValue(
+          /** @type {any} */ ({ launched: true, session: 'launched' })
+        )
+    };
+  }
+
+  test('continues a stop a person may continue instead of asking about it', async () => {
+    const { resume, launch } = stopped();
+
+    const answer = await resume();
+
+    expect(answer.outcome).toBe('started');
+    expect(stepsOf(answer)).toEqual([
+      'stop:attempt UI-1-1 → ok',
+      'resume:attempt UI-1-1 → ok'
+    ]);
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  test('says a stop that already went on was continued', async () => {
+    const { resume } = stopped({ attempt_id: 'UI-1-2', already: true });
+
+    const answer = await resume();
+
+    expect(answer.outcome).toBe('applied');
+    expect(stepsOf(answer)).toEqual([
+      'stop:attempt UI-1-1 → ok',
+      'resume:attempt UI-1-1 → skipped'
+    ]);
+    expect(answer.line).toContain('이미 이어');
+  });
+
+  test('asks for the stop it first saw when a restart cut the request off', async () => {
+    const made = fixture({
+      queue: {
+        attempts: {
+          'UI-1-1': {
+            ...attemptRecord({
+              attempt_id: 'UI-1-1',
+              bead_id: 'UI-1',
+              status: 'waiting',
+              session_id: 'session-1',
+              finished_at: 200
+            }),
+            transport: 'hub',
+            hub_phase: 'closed',
+            cause_detail: { recovery: { reason: 'authority' } },
+            continuity: { phase: 'waiting', slot: false, stop_id: 'first' }
+          }
+        }
+      }
+    });
+    const target = {
+      kind: /** @type {const} */ ('attempt'),
+      attempt_id: 'UI-1-1'
+    };
+    const request_id = 'request-cut-off';
+    const spy = (/** @type {any} */ scheduler) =>
+      vi
+        .spyOn(scheduler, 'forceResume')
+        .mockResolvedValue({ ok: false, reason: 'stop_changed' });
+    const before = spy(made.att.scheduler);
+    await made.force(target, 'resume', { request_id });
+    // The server stopped after the resume and before it wrote that step. The
+    // same attempt has stopped on something else since.
+    const file = queueFilePath(made.workspace);
+    const queue = JSON.parse(fs.readFileSync(file, 'utf8'));
+    Object.assign(queue.force_requests[request_id], {
+      state: 'running',
+      outcome: null,
+      failure: null,
+      finished_at: null,
+      history: null,
+      steps: queue.force_requests[request_id].steps.slice(0, 1)
+    });
+    queue.attempts['UI-1-1'].continuity.stop_id = 'second';
+    fs.writeFileSync(file, JSON.stringify(queue));
+    const later = made.restart();
+    const after = spy(later.att.scheduler);
+
+    const answer = await later.force(target, 'resume', { request_id });
+
+    const asked = ['UI-1-1', request_id, 'first'];
+    expect(before.mock.calls[0].slice(1)).toEqual(asked);
+    expect(after.mock.calls[0].slice(1)).toEqual(asked);
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { reason: 'stop_changed' }
+    });
+  });
+
+  test('says that a resume reserved for want of a slot goes on later', async () => {
+    const { resume } = stopped({
+      attempt_id: 'UI-1-1',
+      pending: 'slot_wait'
+    });
+
+    const answer = await resume();
+
+    expect(answer.outcome).toBe('applied');
+    expect(answer.line).toContain('자리가 나면');
+  });
+
+  test('goes back to the conversation already open on such a stop', async () => {
+    const { resume, forceResume, launch } = stopped(undefined, {
+      interactive_sessions: {
+        'UI-1:inquiry': {
+          kind: 'inquiry',
+          bead_id: 'UI-1',
+          attempt_id: 'UI-1-1',
+          provider: 'claude',
+          pane_id: '%7',
+          tmux_session: 'bdui-inquiry',
+          tmux_window: 'UI-1',
+          state: 'live',
+          launched_at: 300,
+          settled_at: null
+        }
+      }
+    });
+
+    const answer = await resume();
+
+    expect(stepsOf(answer)).toEqual(['returned_to_question → ok']);
+    expect(forceResume).not.toHaveBeenCalled();
+    expect(launch).toHaveBeenCalledOnce();
+  });
+
   test('continues an answered one at once', async () => {
     const { force, spawns } = fixture({
       queue: {

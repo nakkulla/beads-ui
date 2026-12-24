@@ -407,8 +407,9 @@ export function createDirectionInquiry(deps) {
   // Reserve a bead synchronously before either public entry reaches its first
   // `await`. Otherwise two calls in one tick both observe no owner and launch
   // duplicate panes before either can publish its marker. A paused attempt's
-  // resume takes this SAME reservation (UI-6kj0 §3.3) through `reserve`, so a
-  // launch and a resume of one Bead can never both proceed.
+  // resume and a closed wait's resume take this SAME reservation (UI-6kj0
+  // §3.3) through `reserve`, so a launch and a resume of one Bead can never
+  // both proceed.
   /** @type {Set<string>} */
   const in_flight = new Set();
 
@@ -726,6 +727,29 @@ export function createDirectionInquiry(deps) {
         stop
       };
     }
+    // The same reading for a stop `[워커로 이어가기]` may continue: one session
+    // never gets both a conversation and a Worker.
+    const stopped =
+      !paused &&
+      attempt.status === 'waiting' &&
+      !!recovery &&
+      recovery.reason !== 'provider';
+    function continued() {
+      if (!stopped) {
+        return null;
+      }
+      const latest = deps.currentInquiry?.(workspace, bead_id)?.attempt;
+      return deps.attemptSpent?.(workspace, attempt_id) === true ||
+        (!!latest && latest.attempt_id !== attempt_id)
+        ? 'already_resumed'
+        : (latest ?? attempt).resume_reserved
+          ? 'resume_reserved'
+          : null;
+    }
+    const taken = continued();
+    if (taken) {
+      return { outcome: refusal(taken, facts), title, repo, stop };
+    }
     // Read under the reservation: a resume that minted its child before this
     // click reserved has spent the pause, and a resume racing it now is
     // refused by that same reservation (UI-6kj0 §3.3).
@@ -795,6 +819,10 @@ export function createDirectionInquiry(deps) {
       }
       if (paused && deps.attemptSpent?.(workspace, attempt_id) === true) {
         return { outcome: refusal('not_paused', facts), title, repo, stop };
+      }
+      const taken = continued();
+      if (taken) {
+        return { outcome: refusal(taken, facts), title, repo, stop };
       }
       in_flight.add(bead_id);
     }
@@ -1030,10 +1058,11 @@ export function createDirectionInquiry(deps) {
           recorded = false;
           log('interactive session record failed for %s: %o', bead_id, err);
         }
-        if (paused && !recorded) {
-          // Once the reservation is released only this record refuses a paused
-          // resume, so a window without one would share its session with that
-          // resume (UI-6kj0 §3.3): close it and report the click refused.
+        if ((paused || stopped) && !recorded) {
+          // Once the reservation is released only this record refuses a
+          // Worker resume, so a window without one would share its session
+          // with that resume (UI-6kj0 §3.3): close it and report the click
+          // refused.
           try {
             await launcher.killWindow(
               launched.tmux_session,
@@ -1042,7 +1071,7 @@ export function createDirectionInquiry(deps) {
             );
           } catch (err) {
             log(
-              'unrecorded paused window close failed for %s: %o',
+              'unrecorded conversation window close failed for %s: %o',
               bead_id,
               err
             );
@@ -1261,10 +1290,10 @@ export function createDirectionInquiry(deps) {
     },
 
     /**
-     * Take this Bead's reservation synchronously for a paused attempt's
-     * resume or residue settlement (UI-6kj0 §3.3). False when a launch or
-     * another holder has it;
-     * the caller must `release` exactly what it took.
+     * Take this Bead's reservation synchronously for a paused attempt's or a
+     * closed wait's resume, or a residue settlement (UI-6kj0 §3.3). False when
+     * a launch or another holder has it; the caller must `release` exactly
+     * what it took.
      *
      * @param {string} bead_id
      */

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
-import { readClaudeTurn } from './claude-hub-turn.js';
+import { readClaudeTurn, sessionActivity } from './claude-hub-turn.js';
 import { writeHubRecord } from './hub-attempt.js';
 
 let dir = '';
@@ -310,6 +310,168 @@ test('keeps the window while a second queued human input awaits delivery', () =>
   expect(turn()?.resumed?.idle_key).toEqual(expect.any(String));
 });
 
+/** Leaves a person's resumed turn waiting on a tool, with no background work. */
+function resumeWithTool() {
+  append({
+    type: 'system',
+    subtype: 'task_notification',
+    task_id: task.id,
+    status: 'completed'
+  });
+  answer(waiting);
+  resume('작업을 이어갑니다');
+  append({
+    type: 'assistant',
+    message: {
+      stop_reason: 'tool_use',
+      content: [{ type: 'tool_use', name: 'Read', id: 'read-one' }]
+    }
+  });
+}
+
+function finishTool() {
+  append({
+    type: 'user',
+    message: { content: [{ type: 'tool_result', tool_use_id: 'read-one' }] }
+  });
+}
+
+/**
+ * @param {'enqueue'|'dequeue'|'remove'|'popAll'} operation
+ * @param {string} [content]
+ */
+function queue(operation, content) {
+  append({ type: 'queue-operation', operation, content });
+}
+
+test.each([
+  [
+    'an agent message',
+    undefined,
+    '<agent-message from="leaf">\n보고\n</agent-message>'
+  ],
+  ['a typed message', '이것도 봐 주세요', '이것도 봐 주세요']
+])(
+  'releases the window after %s joins the running turn',
+  (_name, queued, delivered) => {
+    resumeWithTool();
+    queue('enqueue', queued);
+    finishTool();
+    queue('remove', delivered);
+    append({
+      type: 'attachment',
+      attachment: {
+        type: 'queued_command',
+        commandMode: 'prompt',
+        prompt: delivered
+      }
+    });
+
+    answer('성공 · PR #1');
+
+    expect(turn()).toMatchObject({
+      pr_idle_key: expect.any(String),
+      resumed: { idle_key: expect.any(String) }
+    });
+  }
+);
+
+test('keeps the window for the message left behind when another joins the turn', () => {
+  resumeWithTool();
+  queue('enqueue', '첫 요청');
+  queue('enqueue', '둘째 요청');
+  finishTool();
+  queue('remove', '첫 요청');
+
+  answer('첫 답');
+
+  expect(turn()?.pr_idle_key).toBeNull();
+});
+
+test('waits for the answer of a turn that a scheduled wakeup starts', () => {
+  resumeWithTool();
+  finishTool();
+  answer('첫 답');
+  queue('enqueue');
+  queue('dequeue');
+  append({
+    type: 'user',
+    isMeta: true,
+    promptSource: 'system',
+    message: { content: '# Autonomous loop check' }
+  });
+
+  expect(turn()?.resumed?.idle_key).toBeNull();
+  answer('성공 · PR #1');
+  expect(turn()?.resumed?.idle_key).toEqual(expect.any(String));
+});
+
+test('keeps the window until a dequeued message arrives after the late answer before it', () => {
+  resumeWithTool();
+  finishTool();
+  queue('enqueue', '한 번 더 확인해 주세요');
+  queue('dequeue');
+
+  answer('앞 턴의 답');
+
+  expect(turn()).toMatchObject({
+    pr_idle_key: null,
+    resumed: { idle_key: null }
+  });
+});
+
+test('keeps the window until a dequeued message arrives after the interruption before it', () => {
+  resumeWithTool();
+  queue('enqueue', '방향을 바꿔 주세요');
+  queue('dequeue');
+  finishTool();
+  resume('[Request interrupted by user for tool use]');
+  answer('알림에 대한 답');
+
+  const before = turn();
+  resume('방향을 바꿔 주세요');
+  answer('성공 · PR #1');
+
+  expect(before?.pr_idle_key).toBeNull();
+  expect(turn()?.pr_idle_key).toEqual(expect.any(String));
+});
+
+test.each([
+  [
+    'a usage limit note',
+    { turnCompanion: true, usageLimitNote: 'wrap_up' },
+    '[Usage limit reached]'
+  ],
+  ['hook feedback', { rowSource: 'hook' }, 'Stop hook feedback:\n이어서 하세요']
+])(
+  'keeps the window until a dequeued message arrives after %s',
+  (_name, marks, content) => {
+    resumeWithTool();
+    finishTool();
+    queue('enqueue', '한 번 더 확인해 주세요');
+    queue('dequeue');
+    append({ type: 'user', isMeta: true, ...marks, message: { content } });
+
+    answer('앞 턴의 답');
+
+    expect(turn()).toMatchObject({
+      pr_idle_key: null,
+      resumed: { idle_key: null }
+    });
+  }
+);
+
+test('releases the window after the person pulls the queue back into the prompt', () => {
+  resumeWithTool();
+  queue('enqueue', '취소할 요청');
+  queue('popAll', '취소할 요청');
+  finishTool();
+
+  answer('성공 · PR #1');
+
+  expect(turn()?.pr_idle_key).toEqual(expect.any(String));
+});
+
 test('keeps a resumed turn active when its Stop hook reports an untracked background task', () => {
   append({
     type: 'system',
@@ -552,4 +714,73 @@ test('clears the background wait when an advisor call shared the message of a fo
   });
 
   expect(turn()?.background_since).toBeNull();
+});
+
+/** What an idle Claude session writes when it compacts itself (UI-f4a5). */
+function compact() {
+  append({ type: 'system', subtype: 'compact_boundary' });
+  append({
+    type: 'user',
+    isCompactSummary: true,
+    isVisibleInTranscriptOnly: true,
+    message: { role: 'user', content: 'This session is being continued' }
+  });
+  append({ type: 'attachment', attachment: { type: 'invoked_skills' } });
+}
+
+/** @param {string} content */
+const say = (content) =>
+  append({ type: 'user', message: { role: 'user', content } });
+
+test.each([
+  ['nothing', () => {}, 'none'],
+  ['bookkeeping', () => append({ type: 'ai-title' }), 'none'],
+  [
+    'closing the window',
+    () => say('<command-name>/exit</command-name>'),
+    'none'
+  ],
+  ['an automatic compaction', compact, 'compaction'],
+  [
+    'a compaction someone asked for',
+    () => {
+      compact();
+      append({ type: 'user', isMeta: true, message: { content: 'caveat' } });
+      say('<command-name>/compact</command-name>');
+      say('<local-command-stdout>Compacted</local-command-stdout>');
+    },
+    'compaction'
+  ],
+  ['a prompt', () => say('계속해 줘'), 'work'],
+  [
+    'a prompt before a compaction',
+    () => {
+      say('계속해 줘');
+      compact();
+    },
+    'work'
+  ],
+  [
+    'work that went on after a compaction',
+    () => {
+      compact();
+      answer('이어서 진행했습니다');
+    },
+    'work'
+  ]
+])('reads %s in an idle session', (_label, happen, expected) => {
+  answer('대기 · recovery:authority');
+  const from = fs.statSync(file).size;
+
+  happen();
+
+  expect(sessionActivity(file, session_id, from)).toBe(expected);
+});
+
+test('refuses to judge a session whose transcript was cut or is half written', () => {
+  const size = fs.statSync(file).size;
+  fs.appendFileSync(file, '{"type":"user"');
+
+  expect(() => sessionActivity(file, session_id, size)).toThrow();
+  expect(() => sessionActivity(file, session_id, size + 1000)).toThrow();
 });

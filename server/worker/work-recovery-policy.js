@@ -671,6 +671,7 @@ export function decideWorkerStop(attempt, reason, home = os.homedir()) {
       return { action: 'reconcile' };
     }
     const causes = /** @type {Record<string,string>} */ ({
+      authority: 'authority_required',
       no_progress: 'two_no_progress_repeats',
       credential: 'credential_missing',
       provider: 'usage_limit',

@@ -806,3 +806,67 @@ test.each(['attachment', 'compacted'])(
     });
   }
 );
+
+describe('the permission of a resumed Worker (UI-npf7)', () => {
+  const grant = {
+    id: 'grant-1',
+    stop: 'stop-1',
+    source: 'ui',
+    text: 'main에 push해도 된다.',
+    at: 1
+  };
+  const prompt = '첫 지시\n' + JSON.stringify(grant);
+  const control = JSON.stringify({ version: 1, grant });
+  /** @param {Record<string, any>} payload */
+  const codexItem = (payload) => ({ type: 'response_item', payload });
+
+  test.each([
+    [
+      'claude',
+      [
+        { type: 'user', message: { role: 'user', content: prompt } },
+        {
+          type: 'user',
+          toolUseResult: { stdout: control },
+          message: {
+            content: [
+              { type: 'tool_result', tool_use_id: 'a', content: control }
+            ]
+          }
+        }
+      ]
+    ],
+    [
+      'codex',
+      [
+        {
+          type: 'event_msg',
+          payload: { type: 'user_message', message: prompt }
+        },
+        codexItem({
+          type: 'function_call',
+          call_id: 'a',
+          name: 'exec_command',
+          arguments: '{"cmd":"cat control.json"}'
+        }),
+        codexItem({
+          type: 'function_call_output',
+          call_id: 'a',
+          output: JSON.stringify({ output: control })
+        })
+      ]
+    ],
+    ['agy', [{ type: 'USER_INPUT', content: prompt }]]
+  ])('shows its id but not its text in a %s session', (provider, records) => {
+    const adapter = createSessionRefTranscript(
+      /** @type {'claude'|'codex'|'agy'} */ (provider)
+    );
+
+    const shown = JSON.stringify(
+      records.flatMap((record) => adapter.project(JSON.stringify(record)))
+    );
+
+    expect(shown).toContain('grant-1');
+    expect(shown).not.toContain('push해도');
+  });
+});

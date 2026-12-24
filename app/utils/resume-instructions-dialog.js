@@ -9,9 +9,11 @@
  *
  * `context` names WHAT is being resumed (UI-6g3t §5.2): the title, the target
  * line under it, and the button labels all read from it. A missing target is
- * left out rather than rendered empty (fail-quiet).
+ * left out rather than rendered empty (fail-quiet). `grant` says the text will
+ * be a permission for this one stop (UI-npf7), so the dialog says so before
+ * anything is typed.
  *
- * @param {{ bead_id?: string, kind?: 'session'|'settlement', tuple?: string }} [context]
+ * @param {{ bead_id?: string, kind?: 'session'|'settlement', tuple?: string, grant?: boolean }} [context]
  * @param {Document} [doc]
  * @returns {Promise<string|null>}
  */
@@ -27,7 +29,9 @@ export function requestResumeInstructions(context, doc = document) {
     : {
         title: '세션 이어하기',
         immediate: '▶ 바로 이어하기',
-        instruct: '✎ 지시 입력 후 이어하기',
+        instruct: context?.grant
+          ? '✎ 허락 적고 이어하기'
+          : '✎ 지시 입력 후 이어하기',
         confirm: '이어하기'
       };
   const dialog = doc.createElement('dialog');
@@ -44,6 +48,13 @@ export function requestResumeInstructions(context, doc = document) {
     target.className = 'resume-instructions-dialog__target';
     target.textContent = target_text;
     dialog.append(target);
+  }
+  if (context?.grant) {
+    const notice = doc.createElement('p');
+    notice.className = 'ui-notice';
+    notice.textContent =
+      '적은 글은 이번 멈춤에서 그 행동을 허락한 것으로 봅니다. 무엇을 허락하는지 분명히 적어 주세요';
+    dialog.append(notice);
   }
 
   const choices = doc.createElement('div');
@@ -66,7 +77,9 @@ export function requestResumeInstructions(context, doc = document) {
   dialog.append(choices);
 
   const textarea = doc.createElement('textarea');
-  textarea.placeholder = '이번 재개에 전달할 지침';
+  textarea.placeholder = context?.grant
+    ? '허락할 행동과 대상'
+    : '이번 재개에 전달할 지침';
   textarea.maxLength = 4000;
   const actions = doc.createElement('div');
   actions.className = 'op-dialog__actions resume-instructions-dialog__actions';
@@ -100,13 +113,13 @@ export function requestResumeInstructions(context, doc = document) {
     const syncConfirm = () => {
       confirm.disabled = textarea.value.trim().length === 0;
     };
-    /** Submit the trimmed textarea value if there is one. */
+    /** Submit what was typed: a permission as written, an instruction trimmed. */
     const submit = () => {
       const value = textarea.value.trim();
       if (value.length === 0) {
         return;
       }
-      finish(value);
+      finish(context?.grant ? textarea.value : value);
     };
     /** Replace the choice row with the input state (state B). */
     const openInput = () => {

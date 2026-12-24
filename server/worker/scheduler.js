@@ -175,7 +175,8 @@ import {
 import {
   claudeStreamAccountRefusal,
   contentText,
-  isHumanInput
+  isHumanInput,
+  sessionActivity
 } from './claude-hub-turn.js';
 import {
   codexAccountAuthFile,
@@ -253,6 +254,7 @@ import {
   classifyGithubFailure,
   isTransientGithubFailure
 } from './gh.js';
+import { withoutGrantText } from './grant-text.js';
 import * as default_guard_hook from './guard-hook.js';
 import {
   ATTEMPT_PANE_MARKER,
@@ -340,6 +342,7 @@ import {
   receiptProbeError
 } from './receipt-check.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
+import { groupMembers } from './repo-operation-runner-watchdog.js';
 import { resolveRepoOps } from './repo-ops-resolver.js';
 import {
   resolutionAlone,
@@ -504,12 +507,24 @@ import {
   verificationSlots
 } from './verification-handoff.js';
 import {
+  humanResumeOf,
+  judgeHumanResume,
+  personResumesWait,
   providerWaitResumeCandidate,
   providerWaitResumeSchedule
 } from './wait-judgment.js';
 import * as default_work_recovery_policy from './work-recovery-policy.js';
 import { workerHub } from './worker-delivery.js';
-import { createWorkerSession, sessionQuiescent } from './worker-session.js';
+import {
+  createWorkerSession,
+  endStop,
+  grantBlock,
+  linkedFixes,
+  originalWait,
+  owedPersonResume,
+  resumeGrant,
+  sessionQuiescent
+} from './worker-session.js';
 /** @typedef {{bead_id:string,attempt_id:string,revision:number,kind:'session_lane'|'inquiry',launched_at:number,beforeFocus:(pane:string)=>Promise<unknown>}} ReentryClick */
 import { publishWorkspaceActivity } from './workspace-activity.js';
 import { branchForBead, readRebaseBranch } from './worktree.js';
@@ -705,6 +720,19 @@ const PREREQUISITE_RESUME_REFUSALS = new Set([
   'already_resumed',
   'no_progress'
 ]);
+
+/**
+ * What a person wrote for a reserved resume of a closed wait, kept beside the
+ * attempt's control record and never in the queue. Each reservation has a file
+ * of its own, named by the id the queue holds, so only a text the queue
+ * confirmed is ever read. `at` is when they pressed, known only for one that
+ * moved here from a window that has since gone.
+ *
+ * @typedef {{ id?: string, stop_id: string, at?: number, grant: import('./worker-session.js').ResumeGrant|null, instructions?: string, exec_override?: any, continuation?: any }} ClosedResume
+ */
+const CLOSED_RESUME_PREFIX = 'resume-';
+/** @param {string} id */
+const closedResumeFile = (id) => `${CLOSED_RESUME_PREFIX}${id}.json`;
 
 const RESUME_FINAL_MESSAGE_MAX_CHARS = 3_000;
 const STALE_PARK_REASONS = new Set([
@@ -2266,7 +2294,7 @@ function unsettledAnswerAt(record) {
  *   stop: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   forceEnd: (workspace: string, attempt_id: string) => Promise<{ ok: true, state: 'closed'|'ended'|'gone'|'unconfirmed', reason?: string }|{ ok: false, reason: string }>,
  *   forceStart: (workspace: string, bead_id: string, force_request?: string) =>Promise<{ ok: true, attempt_id: string }|{ ok: false, reason: string }>,
- *   forceResume: (workspace: string, attempt_id: string, force_request?: string) =>Promise<{ ok: true, attempt_id: string|null, fresh?: string }|{ ok: false, reason: string }>,
+ *   forceResume: (workspace: string, attempt_id: string, force_request?: string, stop_id?: string) =>Promise<{ ok: true, attempt_id: string|null, fresh?: string, pending?: 'slot_wait'|'delivery', already?: true }|{ ok: false, reason: string }>,
  *   provenIdentityOf: (workspace: string, attempt: any) => { identity: { pid: number, pgid: number, started_at: number }, exact: boolean }|null,
  *   stopReviewSessionProcess: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   pause: (workspace: string, attempt_id: string, options?: { require_durable?: boolean }) => Promise<{ ok: boolean, reason?: string }>,
@@ -2276,7 +2304,7 @@ function unsettledAnswerAt(record) {
  *   resumeExternalWait: (workspace: string, wait_id: string, options: { mode: 'fork'|'fresh'|'session', automatic?: boolean, refused?: 'resume_reserved' }) => Promise<{ ok: true, attempt_id: string }|import('./external-wait/session-resume.js').SessionResumeResult|{ ok: false, reason: string }>,
  *   settleExternalWaitReservations: (workspace: string) => Promise<void>,
  *   inspectExternalWaitOwner: (workspace: string, wait_id: string, input: { bead_id: string, version: number, action: 'recheck'|'focus' }) => Promise<{ ok: boolean, reason: string, focus_error?: string|null }>,
- *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
+ *   resume: (workspace: string, attempt_id: string, continuation?: { continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, preclaimed?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, stop_id?: string, grant?: string, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, hub_account_handoff?: boolean }) => Promise<{ ok: boolean, pending?: true|'slot_wait'|'delivery', reason?: string, attempt_id?: string, continuation_mismatch?: any, fallback?: string|null }>,
  *   consumeProviderAutoResume: (workspace: string) => Promise<ProviderAutoResumeOutcome>,
  *   reevaluateProviderSwitches: (workspace: string, catalog_accounts?: import('./account-catalog.js').Account[]) => Promise<void>,
  *   livePreemptPass: (workspace: string) => Promise<void>,
@@ -2339,6 +2367,8 @@ export function createScheduler(deps) {
             !hasRunningHubChild(liveRoot, attempt) &&
             (deps.sessionQuiescent || sessionQuiescent)(current),
           changed: () => notifyChanged(liveRoot),
+          onlyCompacted: (attempt, from, to) =>
+            stoppedSessionActivity(attempt, from, to) === 'compaction',
           consumeDecision: (attempt) => consumeWorkerAnswer(liveRoot, attempt),
           async recoveryReady(attempt, wait) {
             if (
@@ -2350,9 +2380,25 @@ export function createScheduler(deps) {
             }
             if (wait === 'prerequisite') {
               const issue = await deps.bd.readIssue?.(attempt.bead_id);
+              const fixes = readHubRecord(
+                hubAttemptDirectory(liveRoot, attempt.attempt_id),
+                'control.json',
+                attempt.attempt_id
+              )?.fixes;
+              // An unlinked fix is not a closed one, though what is still
+              // linked may all be closed. A conflict the session recorded
+              // meanwhile is a question, which no closed fix answers.
               return (
                 !!issue &&
                 issue.id === attempt.bead_id &&
+                (!fixes?.wait ||
+                  (fixes.ids.every((/** @type {string} */ id) =>
+                    blocksIdsOf(issue).includes(id)
+                  ) &&
+                    !default_work_recovery_policy.pendingWorkerConflict(
+                      attempt,
+                      deps.homeDir
+                    ))) &&
                 (await unresolvedBlockersOf(liveRoot, issue, true))?.length ===
                   0
               );
@@ -2381,34 +2427,7 @@ export function createScheduler(deps) {
               delivery.state() === 'active'
             );
           },
-          canRun(attempt) {
-            const q = deps.store.snapshot(liveRoot);
-            if (
-              !attempt ||
-              attempt.withdrawn ||
-              attempt.hub_close_intent ||
-              attempt.control ||
-              latestImplementationAttempt(q, attempt.bead_id)?.attempt_id !==
-                attempt.attempt_id ||
-              discardActive(q, attempt) ||
-              deps.store.humanWaitBlocked?.(liveRoot, attempt.bead_id) ||
-              !['running', 'paused'].includes(attempt.status) ||
-              delivery.state() !== 'active'
-            ) {
-              return false;
-            }
-            const busy = occupiedBeadIds(q);
-            busy.delete(attempt.bead_id);
-            return (
-              busy.size < slotsOf(q) &&
-              (!attempt.serial_lane_id ||
-                !laneOccupiedByOther(
-                  activeLaneLineages(q),
-                  attempt.serial_lane_id,
-                  serialLineageId(attempt) || attempt.bead_id
-                ))
-            );
-          },
+          canRun: openWaitHasRoom,
           async authorize(attempt) {
             if (
               !deps.bd.ensureWorkerClaim ||
@@ -2423,8 +2442,10 @@ export function createScheduler(deps) {
               'control.json',
               attempt.attempt_id
             );
+            if (!wt.ok) {
+              return wt.reason;
+            }
             if (
-              !wt.ok ||
               wt.path !== row?.worktree ||
               row?.claim_actor !== attempt.claim_actor ||
               !row.active ||
@@ -2444,23 +2465,27 @@ export function createScheduler(deps) {
             ) {
               return false;
             }
-            if ((await unresolvedBlockersOf(liveRoot, issue, true))?.length) {
-              return false;
+            const blocked = await prerequisiteRefusal(liveRoot, issue);
+            if (blocked) {
+              return blocked;
             }
             const snap = await deps.bd.snapshotBead(attempt.bead_id);
-            if (
-              snap.repo !== attempt.repo ||
-              !(
-                await checkAdmission(snap, attempt.base_oid ?? undefined, {
-                  allow_conversation_return:
-                    !!row.pending_resume &&
-                    row.return_to === 'conversation' &&
-                    !!row.parked_reason &&
-                    row.parked_reason === snap.awaiting_user
-                })
-              ).ok
-            ) {
+            if (snap.repo !== attempt.repo) {
               return false;
+            }
+            const admitted = await checkAdmission(
+              snap,
+              attempt.base_oid ?? undefined,
+              {
+                allow_conversation_return:
+                  !!row.pending_resume &&
+                  row.return_to === 'conversation' &&
+                  !!row.parked_reason &&
+                  row.parked_reason === snap.awaiting_user
+              }
+            );
+            if (!admitted.ok) {
+              return admitted.reason || false;
             }
             return (
               await claimBeadForDispatch(
@@ -2507,6 +2532,8 @@ export function createScheduler(deps) {
     deps.makeAttemptId || ((bead_id) => `${bead_id}-${now()}-${++attempt_seq}`);
   /** @type {Set<string>} */
   const external_wait_resumes = new Set();
+  /** @type {Map<string, Promise<any>>} */
+  const closed_wait_turns = new Map();
   /** @type {Set<string>} */
   const diagnostic_launches = new Set();
   /** @type {Map<string, { promise: Promise<void>, rerun: boolean, refresh_catalog: boolean, all_runners: boolean, follow: boolean, catalog_accounts: import('./account-catalog.js').Account[]|null, catalog_signature: string|null }>} */
@@ -4583,6 +4610,43 @@ export function createScheduler(deps) {
         }
       );
     } catch {
+      return null;
+    }
+  }
+
+  /**
+   * What the session of a stop did after `from`, a cursor of the hub. Only a
+   * Claude transcript tells a compaction from work; of another runner's, that
+   * nothing was added is all there is to know. Null when something was added
+   * and cannot be judged. A transcript that is gone holds nothing, and no
+   * resume starts without one.
+   *
+   * @param {any} attempt
+   * @param {number} from
+   * @param {number} [to]
+   * @returns {ReturnType<typeof sessionActivity>|null}
+   */
+  function stoppedSessionActivity(attempt, from, to) {
+    const { runner, session_id } = attempt;
+    const found = recordedTranscript(runner, session_id, attempt);
+    if (
+      found?.locality !== 'local' ||
+      !found.file ||
+      !nodeFs.existsSync(found.file)
+    ) {
+      return 'none';
+    }
+    if (!Number.isSafeInteger(from)) {
+      return null;
+    }
+    try {
+      return runner === 'claude'
+        ? sessionActivity(found.file, session_id, from, to)
+        : (to ?? nodeFs.statSync(found.file).size) === from
+          ? 'none'
+          : null;
+    } catch (err) {
+      log('stopped session unreadable for %s: %o', attempt.attempt_id, err);
       return null;
     }
   }
@@ -8920,6 +8984,14 @@ export function createScheduler(deps) {
     // `cleanup_pending` fence — see that function for why the two differ.
     const active = activeBeadIdsFrom(q, { leaf_paused: false });
     let moved = false;
+    for (const attempt of Object.values(q.attempts)) {
+      if (
+        attempt.resume_reserved &&
+        ['closed', 'deferred'].includes(statuses[attempt.bead_id])
+      ) {
+        dropClosedResume(workspace, attempt.attempt_id);
+      }
+    }
     try {
       for (const record of Object.values(q.interactive_sessions || {})) {
         if (
@@ -10536,7 +10608,7 @@ export function createScheduler(deps) {
    * @param {string} bead_id
    * @param {import('./failure-class.js').FailureClassification} classification
    * @param {any} cause_detail
-   * @param {{ moot?: boolean, bead_status?: string|null, awaiting_user?: string|null, repo?: string|null, at?: number, head_oid?: string, condition_wait?: boolean, needs_human?: boolean, incident?: string, ended_by_pane_closure?: boolean, allow_failure_resume?: boolean, failure_route?: string|null, failure_message?: string|null, exit?: number|null }} [options]
+   * @param {{ moot?: boolean, bead_status?: string|null, awaiting_user?: string|null, repo?: string|null, at?: number, head_oid?: string, condition_wait?: boolean, needs_human?: boolean, incident?: string, ended_by_pane_closure?: boolean, recorded_reason?: boolean, allow_failure_resume?: boolean, failure_route?: string|null, failure_message?: string|null, exit?: number|null }} [options]
    * `head_oid` is the owned worktree HEAD a proven prerequisite wait observed
    * (prerequisite-wait-residue D3); the residue resume matches identity on it.
    * `condition_wait` marks a quick_fix landing stopped on a `[deploy]`
@@ -10667,6 +10739,10 @@ export function createScheduler(deps) {
       }
       if (classification.recovery) {
         const recovery = recoveryDetail(workspace, attempt_id, classification);
+        if (options.recorded_reason) {
+          // Repeating the same stop does not change what it is waiting for.
+          Object.assign(recovery, classification.recovery);
+        }
         deps.store.updateAttempt(workspace, {
           attempt_id,
           patch: {
@@ -11072,6 +11148,12 @@ export function createScheduler(deps) {
               : {}),
             ...(options.tier_hint ? { tier_hint: options.tier_hint } : {})
           });
+    if (options.verdict?.recorded_recovery) {
+      classification.tier = 'waiting';
+      classification.retry = null;
+      classification.env_group = null;
+      classification.recovery = options.verdict.recorded_recovery;
+    }
     const result = options.verdict?.terminal_result;
     let registration = options.verdict?.prerequisite_blocker;
     const failed_call =
@@ -11245,6 +11327,7 @@ export function createScheduler(deps) {
         allow_failure_resume,
         failure_route,
         ended_by_pane_closure: options.ended_by_pane_closure,
+        recorded_reason: !!options.verdict?.recorded_recovery,
         failure_message:
           options.verdict?.summary ??
           cause_detail?.message ??
@@ -12286,6 +12369,7 @@ export function createScheduler(deps) {
               isProviderUsageLimitCause(source?.cause)
             ) &&
             !failed_record.forked_from_session_id &&
+            !failed_record.original_conversation &&
             (!failed_record.auto_resume_kind ||
               source?.cause !== 'provider_outage:credential') &&
             source_session_id &&
@@ -19937,6 +20021,141 @@ export function createScheduler(deps) {
   }
 
   /**
+   * @param {string} bead_id
+   * @returns {Promise<string[]|null>} Null when the issue cannot be read.
+   */
+  async function linkedPrerequisites(bead_id) {
+    try {
+      const issue = await deps.bd.readIssue?.(bead_id);
+      return issue?.id === bead_id ? blocksIdsOf(issue) : null;
+    } catch (err) {
+      log('prerequisites unreadable for %s: %o', bead_id, err);
+      return null;
+    }
+  }
+
+  /**
+   * A prerequisite linked after a stop is the issue that fixes what stopped it:
+   * linking it is how a session or a person says so. While one is open the
+   * stop waits as an ordinary prerequisite wait does. Once every one of them
+   * reads `closed` the same window continues once, through the handoff an
+   * ordinary prerequisite wait uses. It is once per stop, because the resume
+   * ends the stop and the next stop starts a new base that holds these issues.
+   *
+   * An empty list is no evidence: an unlinked issue was not closed.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {any} row - The control record.
+   * @returns {Promise<boolean>} Whether fixes decide this observation.
+   */
+  async function observeFixes(workspace, attempt, row) {
+    const { attempt_id, bead_id } = attempt;
+    const waiting = !!row.fixes?.wait;
+    if (!liveSession || attempt.continuity?.reserved || !row.stop_id) {
+      return waiting;
+    }
+    try {
+      const issue = await deps.bd.readIssue?.(bead_id);
+      if (issue?.id !== bead_id) {
+        return waiting;
+      }
+      const { base, ids } = linkedFixes(
+        row,
+        blocksIdsOf(issue),
+        attempt.hub_initial_wait?.blockers
+      );
+      const open = ids.length
+        ? (await unresolvedBlockersOf(workspace, issue, true)) || []
+        : [];
+      const ready = ids.length > 0 && open.length === 0;
+      const go = ready && deps.store.snapshot(workspace).auto_advance;
+      const waits =
+        go ||
+        (ids.length > 0 &&
+          (waiting || open.some((blocker) => ids.includes(blocker.id))));
+      const reading = { stop: row.stop_id, base, ids };
+      if (
+        go ||
+        waits !== waiting ||
+        (waiting && ready !== !!row.fixes.ready) ||
+        !isDeepStrictEqual(reading, {
+          stop: row.fixes?.stop,
+          base: row.fixes?.base,
+          ids: row.fixes?.ids
+        })
+      ) {
+        await liveSession.observe(attempt_id, {
+          expected: row,
+          fixes: { ...reading, waits, ready },
+          ...(go ? { handoff: 'prerequisite:' + row.turn } : {})
+        });
+      }
+      return waits || waiting;
+    } catch (err) {
+      log('fixes unreadable for %s: %o', attempt_id, err);
+      return waiting;
+    }
+  }
+
+  /**
+   * Turn a wait into the question the session's own conflict record asks for.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {any} row - The control record.
+   * @returns {Promise<boolean>} Whether a conflict decides this observation.
+   */
+  async function askPendingConflict(workspace, attempt, row) {
+    if (
+      !liveSession ||
+      !default_work_recovery_policy.pendingWorkerConflict(attempt, deps.homeDir)
+    ) {
+      return false;
+    }
+    const { attempt_id, bead_id, worker_decision: pin } = attempt;
+    const decision = default_work_recovery_policy.decideWorkerStop(
+      attempt,
+      originalWait(row) || 'unclassified',
+      deps.homeDir
+    );
+    if (
+      decision.action === 'ask' &&
+      deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          worker_decision: {
+            ...pin,
+            outcome: decision,
+            owner: attempt.claim_actor
+          }
+        }
+      }).ok
+    ) {
+      if (
+        default_work_recovery_policy.claimDecisionNotice(
+          pin,
+          decision,
+          deps.homeDir
+        )
+      ) {
+        notifyLifecycle('conversationConfirm', {
+          bead_id,
+          repo: attempt.repo,
+          session: 'already_running',
+          stop: 'awaiting_user=' + decision.cause,
+          worker_decision: decision
+        });
+      }
+      await liveSession.observe(attempt_id, {
+        enter: 'parked',
+        expected: row
+      });
+    }
+    return true;
+  }
+
+  /**
    * A waiting PR or deployment keeps its original pane after settlement.
    *
    * @param {string} workspace
@@ -20056,6 +20275,23 @@ export function createScheduler(deps) {
       }
       await observeLeafLimitQuestion(workspace, current, pane);
     }
+    // Asked before anything may continue this wait by itself.
+    if (
+      row.phase === 'waiting' &&
+      row.wait &&
+      (row.fixes?.wait ||
+        !['pr', 'deployment', 'prerequisite'].includes(row.wait)) &&
+      (await askPendingConflict(workspace, current, row))
+    ) {
+      return;
+    }
+    if (
+      row.phase === 'waiting' &&
+      (row.fixes?.wait || personResumesWait(row.wait)) &&
+      (await observeFixes(workspace, current, row))
+    ) {
+      return;
+    }
     if (row.wait === 'prerequisite') {
       let instructions;
       if (current.prerequisite_requests?.length) {
@@ -20101,53 +20337,6 @@ export function createScheduler(deps) {
       current.worker_decision &&
       !['pr', 'deployment', 'prerequisite'].includes(row.wait)
     ) {
-      const pin = current.worker_decision;
-      if (
-        default_work_recovery_policy.pendingWorkerConflict(
-          current,
-          deps.homeDir
-        )
-      ) {
-        const decision = default_work_recovery_policy.decideWorkerStop(
-          current,
-          row.wait,
-          deps.homeDir
-        );
-        if (
-          decision.action === 'ask' &&
-          deps.store.updateAttempt(workspace, {
-            attempt_id,
-            patch: {
-              worker_decision: {
-                ...pin,
-                outcome: decision,
-                owner: current.claim_actor
-              }
-            }
-          }).ok
-        ) {
-          if (
-            default_work_recovery_policy.claimDecisionNotice(
-              pin,
-              decision,
-              deps.homeDir
-            )
-          ) {
-            notifyLifecycle('conversationConfirm', {
-              bead_id,
-              repo: current.repo,
-              session: 'already_running',
-              stop: 'awaiting_user=' + decision.cause,
-              worker_decision: decision
-            });
-          }
-          await liveSession.observe(attempt_id, {
-            enter: 'parked',
-            expected: row
-          });
-        }
-        return;
-      }
       if (
         current.repo &&
         default_work_recovery_policy.pendingWorkerRecovery(
@@ -20471,6 +20660,9 @@ export function createScheduler(deps) {
         if (decision.action !== 'ask') {
           await liveSession.observe(attempt_id, {
             wait: reason,
+            ...(personResumesWait(reason)
+              ? { linked: await linkedPrerequisites(bead_id) }
+              : {}),
             expected: row
           });
           return;
@@ -20771,6 +20963,11 @@ export function createScheduler(deps) {
         return;
       }
     }
+    if (
+      await settleGoneStop(workspace, attempt, { dir, owner, rows, row, exit })
+    ) {
+      return;
+    }
     if (attempt.status === 'running' && attempt.hub_close_intent) {
       if (attempt.hub_close_intent === 'stop') {
         await stopSessionLane(workspace, attempt);
@@ -20831,29 +21028,9 @@ export function createScheduler(deps) {
           (requested?.recovered_pr && matchesHubBootstrap(requested, owner)) ||
           reservation ||
           turn?.background_since != null ||
-          attempt.background_wait_since != null) &&
-        Number.isInteger(owner.bootstrap_pid) &&
-        Number.isInteger(owner.pane_group) &&
-        owner.bootstrap_started_at &&
-        (await deps.interactiveLauncher?.paneAlive(
-          owner.pane_id,
-          null,
-          true
-        )) === 'dead'
+          attempt.background_wait_since != null)
       ) {
-        const process = inspectProcess(owner.bootstrap_pid);
-        if (
-          process.ok &&
-          (!process.alive ||
-            process.started_at !== owner.bootstrap_started_at) &&
-          processGroupAlive(owner.pane_group) === false
-        ) {
-          exit = readHubRecord(dir, 'exit.json', attempt_id);
-          if (!exit) {
-            exit = { ...owner, code: null, at: now() };
-            writeHubRecord(dir, 'gone.json', exit);
-          }
-        }
+        exit = await goneHubExit(dir, owner);
         const latest = deps.store.snapshot(workspace).attempts[attempt_id];
         if (
           !latest ||
@@ -21228,27 +21405,7 @@ export function createScheduler(deps) {
         current.hub_phase !== 'closing' &&
         !exit
       ) {
-        const pane = current.interactive?.pane_id;
-        const gone =
-          rows &&
-          pane &&
-          (await deps.interactiveLauncher?.paneAlive(pane, null, true)) ===
-            'dead';
-        const reason = !rows
-          ? 'listing_unavailable'
-          : gone
-            ? 'pane_gone'
-            : 'owner_unconfirmed';
-        if (
-          current.hub_phase === 'recovery_wait' &&
-          current.hub_recovery_reason === reason
-        ) {
-          return;
-        }
-        deps.store.updateAttempt(workspace, {
-          attempt_id,
-          patch: { hub_phase: 'recovery_wait', hub_recovery_reason: reason }
-        });
+        await holdHubOwner(workspace, current, rows);
       }
       return;
     }
@@ -21256,6 +21413,362 @@ export function createScheduler(deps) {
     if (closed.ok) {
       await tick(workspace);
     }
+  }
+
+  /**
+   * Keep a running attempt whose window cannot be read, with the reason.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {import('./tmux-launcher.js').PaneRow[]|null} rows
+   */
+  async function holdHubOwner(workspace, attempt, rows) {
+    const pane = attempt.interactive?.pane_id;
+    const gone =
+      rows &&
+      pane &&
+      (await deps.interactiveLauncher?.paneAlive(pane, null, true)) === 'dead';
+    const reason = !rows
+      ? 'listing_unavailable'
+      : gone
+        ? 'pane_gone'
+        : 'owner_unconfirmed';
+    if (
+      attempt.hub_phase === 'recovery_wait' &&
+      attempt.hub_recovery_reason === reason
+    ) {
+      return;
+    }
+    deps.store.updateAttempt(workspace, {
+      attempt_id: attempt.attempt_id,
+      patch: { hub_phase: 'recovery_wait', hub_recovery_reason: reason }
+    });
+  }
+
+  /**
+   * The exit of a hub window nothing runs behind any more: its pane is dead,
+   * its bootstrap ended or its pid names another process now, and its process
+   * group is empty. Null while any of that is unknown. The receipt written here
+   * stands for the one a runner that died with its window never wrote.
+   *
+   * @param {string} dir
+   * @param {Record<string, any>} owner
+   * @returns {Promise<any>}
+   */
+  async function goneHubExit(dir, owner) {
+    if (
+      !Number.isInteger(owner.bootstrap_pid) ||
+      !Number.isInteger(owner.pane_group) ||
+      !owner.bootstrap_started_at ||
+      (await deps.interactiveLauncher?.paneAlive(owner.pane_id, null, true)) !==
+        'dead' ||
+      originalHubProcessHold(owner) !== null
+    ) {
+      return null;
+    }
+    const exit = readHubRecord(dir, 'exit.json', owner.attempt_id);
+    if (exit) {
+      return exit;
+    }
+    const gone = { ...owner, code: null, at: now() };
+    writeHubRecord(dir, 'gone.json', gone);
+    return gone;
+  }
+
+  /**
+   * Whether a receipt proves that the runner of a stop ended. The bootstrap
+   * writes one and then waits alive for its release, so it alone does not keep
+   * the wait from settling; anything else left in its group does. A receipt of
+   * the bootstrap's own error names no end of the child, which may still run.
+   *
+   * @param {any} exit
+   * @param {Record<string, any>} owner
+   */
+  function runnerEnded(exit, owner) {
+    if (exit.error && exit.code == null && exit.signal == null) {
+      return false;
+    }
+    if (!Number.isInteger(owner.pane_group)) {
+      return true;
+    }
+    const group = processGroupAlive(owner.pane_group);
+    if (group !== true) {
+      return group === false;
+    }
+    // The bootstrap leads the group, so it is the one member not listed. When
+    // it is not the one keeping the group alive, the list missed who is.
+    const bootstrap = inspectProcess(owner.bootstrap_pid);
+    try {
+      return (
+        bootstrap.ok &&
+        bootstrap.alive === true &&
+        groupMembers(owner.pane_group, true).length === 0
+      );
+    } catch (err) {
+      log('children of group %s unreadable: %o', owner.pane_group, err);
+      return false;
+    }
+  }
+
+  /**
+   * Whether a person paused this stop. A pause asked of a window that had
+   * already gone never completes, so on a recorded wait asking is enough. A
+   * pause asked in the middle of work is left alone: edits may be unfinished.
+   *
+   * @param {any} control
+   */
+  function pausedStop(control) {
+    return (
+      control.phase === 'paused' ||
+      (control.phase === 'pausing' && !!control.wait)
+    );
+  }
+
+  /**
+   * Settle an attempt that was waiting or paused when its window went away, by
+   * the wait its control record kept. The transcript is not asked: compacting
+   * an idle session can remove its last answer. Everything here is judged from
+   * durable records, so a restart in the middle settles it the same way.
+   *
+   * A window closed on a delivery still settles as that delivery, because the
+   * person may have finished the work in it by hand.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {{ dir: string, owner: any, rows: import('./tmux-launcher.js').PaneRow[]|null, row: import('./tmux-launcher.js').PaneRow|null, exit: any }} seen
+   * @returns {Promise<boolean>} Whether the attempt is such a stop, settled or
+   * still unconfirmed, and this observation has nothing more to do.
+   */
+  async function settleGoneStop(workspace, attempt, seen) {
+    const { attempt_id, bead_id } = attempt;
+    const { dir, owner, rows, row } = seen;
+    const control = readHubRecord(dir, 'control.json', attempt_id);
+    if (
+      !liveSession ||
+      !attempt.continuity ||
+      !['running', 'paused'].includes(attempt.status || '') ||
+      attempt.control ||
+      attempt.hub_close_intent ||
+      attempt.withdrawn ||
+      control?.bead_id !== bead_id ||
+      !control.active ||
+      !(control.phase === 'waiting' || pausedStop(control)) ||
+      ['pr', 'deployment'].includes(control.wait) ||
+      seen.exit?.verdict?.blocked ||
+      (seen.exit && !matchesHubBootstrap(seen.exit, owner)) ||
+      // The server asked for this exit itself and knows what follows it.
+      readHubRecord(dir, 'stop.json', attempt_id)?.evidence
+    ) {
+      return false;
+    }
+    const exit =
+      (seen.exit && runnerEnded(seen.exit, owner) ? seen.exit : null) ||
+      (owner?.bead_id === bead_id &&
+      owner.pane_id === attempt.interactive?.pane_id &&
+      rows &&
+      !row &&
+      !rows.some(
+        (pane) =>
+          pane.dead === '0' &&
+          (pane.attempt_id === attempt_id || pane.pane === owner.pane_id)
+      )
+        ? await goneHubExit(dir, owner)
+        : null);
+    /** @type {{ evidence: Awaited<ReturnType<typeof stopEvidence>> }|null} */
+    const read =
+      exit &&
+      (await stopEvidence(workspace, attempt, control)
+        .then((evidence) => ({ evidence }))
+        .catch((err) => {
+          log('gone stop unreadable for %s: %o', attempt_id, err);
+          return null;
+        }));
+    if (!read) {
+      // A window still listed is a live one to the next observation.
+      if (attempt.status === 'running' && !row) {
+        await holdHubOwner(workspace, attempt, rows);
+      }
+      return true;
+    }
+    const queue = deps.store.snapshot(workspace);
+    const live = queue.attempts[attempt_id];
+    if (
+      live?.status !== attempt.status ||
+      live.withdrawn ||
+      live.control ||
+      live.hub_close_intent ||
+      settling.has(attempt_id) ||
+      discardActive(queue, live) ||
+      deps.store.humanWaitBlocked?.(workspace, bead_id) ||
+      latestImplementationAttempt(queue, bead_id)?.attempt_id !== attempt_id ||
+      !isDeepStrictEqual(
+        readHubRecord(dir, 'control.json', attempt_id),
+        control
+      )
+    ) {
+      return true;
+    }
+    agy_hub_idle.delete(attempt_id);
+    deps.sessionMonitors?.stop(workspace, attempt_id);
+    if (pausedStop(control)) {
+      if (live.finished_at === null) {
+        await revertStamps(workspace, attempt_id, {
+          bead_id,
+          prior: live.workflow_mode_prior ?? null
+        });
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: {
+            status: 'paused',
+            cause: null,
+            finished_at: now(),
+            ...usagePatch(workspace, attempt_id)
+          }
+        });
+      }
+    } else {
+      // The window may have been used after its last observation.
+      const over =
+        !!control.stop_id &&
+        !['none', 'compaction'].includes(
+          stoppedSessionActivity(live, control.cursor) ?? ''
+        );
+      const stop = over ? structuredClone(control) : control;
+      if (over) {
+        endStop(stop);
+      }
+      await settleGoneWait(workspace, live, stop, exit, read.evidence);
+      if (over && owedPersonResume(control)) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: { resume_refused: 'stop_changed' }
+        });
+      }
+    }
+    const settled = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (!settled || settled.status === 'running') {
+      return true;
+    }
+    const closed = await closeOwnedHubWindow(workspace, settled);
+    if (closed.ok) {
+      notifyChanged(workspace);
+      if (control.close_reason === 'removed') {
+        await finishRetainedWithdrawal(workspace, settled);
+      }
+      await tick(workspace);
+    }
+    return true;
+  }
+
+  /**
+   * What the issue proves about a wait whose window is gone: a delivery, the
+   * decision a park asked for, or the prerequisites a prerequisite wait returns
+   * on. Null when the recorded wait alone decides.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {any} control
+   * @returns {Promise<Awaited<ReturnType<typeof readHubEvidence>>>}
+   */
+  async function stopEvidence(workspace, attempt, control) {
+    if (pausedStop(control)) {
+      return null;
+    }
+    const evidence = await readHubEvidence(workspace, attempt, false, true);
+    const wait = originalWait(control);
+    if (
+      evidence &&
+      [
+        'pr',
+        'push',
+        'no_change',
+        ...(wait === 'parked' ? [wait] : [])
+      ].includes(evidence.kind)
+    ) {
+      return evidence;
+    }
+    if (wait !== 'prerequisite') {
+      return null;
+    }
+    const issue = await deps.bd.readIssue?.(attempt.bead_id);
+    if (issue?.id !== attempt.bead_id) {
+      throw new Error('hub_bead_unconfirmed');
+    }
+    const open = await unresolvedBlockersOf(workspace, issue, true);
+    if (open === null) {
+      return null;
+    }
+    const waited_on = blocksIdsOf(issue);
+    return {
+      kind: 'blocks',
+      identity: waited_on.join(','),
+      // With every prerequisite closed the wait still returns by itself, and
+      // the return checks these ids again.
+      blockers: open.length
+        ? open
+        : issue.dependencies
+            .filter((/** @type {any} */ edge) => waited_on.includes(edge.id))
+            .map((/** @type {any} */ edge) => ({
+              id: edge.id,
+              rig: edge.external ? prefixOfBeadId(edge.id) : null,
+              status: 'closed'
+            })),
+      waited_on
+    };
+  }
+
+  /**
+   * Move a waiting attempt to the closed wait of its original reason. A stop
+   * that waited for the issues that fix it goes back to what it stopped on:
+   * with its window gone, only a person continues it.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {any} control
+   * @param {any} exit
+   * @param {Awaited<ReturnType<typeof stopEvidence>>} evidence
+   */
+  async function settleGoneWait(workspace, attempt, control, exit, evidence) {
+    const { attempt_id } = attempt;
+    const wait = originalWait(control) || 'unclassified';
+    if (automaticImplementationHub(attempt) && attempt.leaf_limit_question) {
+      deps.store.finishLeafLimitQuestion(
+        workspace,
+        attempt_id,
+        attempt.leaf_limit_question
+      );
+    }
+    deps.store.updateAttempt(workspace, {
+      attempt_id,
+      patch: {
+        continuity: {
+          phase: 'waiting',
+          slot: false,
+          reason: wait,
+          wait,
+          ...(control.stop_id ? { stop_id: control.stop_id } : {})
+        }
+      }
+    });
+    // A person already asked for this stop to continue. What they wrote moves
+    // with it before the attempt settles, so a restart cannot lose it.
+    const owed = owedPersonResume(control);
+    if (owed && !attempt.resume_reserved) {
+      reserveClosedResume(workspace, attempt, owed);
+    }
+    await settleSessionLaneVerdict(
+      workspace,
+      attempt_id,
+      attempt,
+      /** @type {any} */ ({
+        ...(hubEvidenceVerdict(evidence) ??
+          goneStopVerdict(wait, goneSessionLaneVerdict(attempt))),
+        raw: persistedSessionRaw(workspace, attempt_id, attempt) ?? [],
+        exit: exit.code ?? null
+      }),
+      evidence === null,
+      evidence ?? undefined
+    );
   }
 
   /**
@@ -23745,6 +24258,39 @@ export function createScheduler(deps) {
     };
   }
 
+  /**
+   * The ending a gone window's recorded wait stands for. An open window can
+   * wait on more than the result lines of the contract name, so a wait a person
+   * continues brings its own recovery instead of one read off its line.
+   *
+   * @param {string} wait
+   * @param {RunnerVerdict|null} said - What the transcript still says.
+   */
+  function goneStopVerdict(wait, said) {
+    const reported = wait === 'failure' || wait === 'environment';
+    const line = !reported
+      ? '대기 · recovery:' + wait
+      : said?.terminal_result?.kind === wait && said.summary
+        ? said.summary
+        : (wait === 'failure' ? '실패' : '환경') + ' · 원래 창이 닫힘';
+    return {
+      ...sessionLaneVerdict({ first_line: line }),
+      ...(personResumesWait(wait)
+        ? {
+            recorded_recovery: {
+              classification: !reported
+                ? 'session_recovery_wait'
+                : wait === 'failure'
+                  ? 'past_failure_line'
+                  : 'environment_line',
+              disposition: wait === 'reconcile' ? 'reconcile' : 'wait',
+              reason: reported ? 'unclassified' : wait
+            }
+          }
+        : {})
+    };
+  }
+
   /** @param {import('./queue-store.js').HubCloseHold} hold */
   function priorWindowDetails(hold) {
     const { reason, pane_id, window_name, missing } = hold;
@@ -24865,6 +25411,72 @@ export function createScheduler(deps) {
 
   /**
    * @param {string} workspace
+   * @param {Record<string, any>} issue
+   * @returns {Promise<string|null>}
+   */
+  async function prerequisiteRefusal(workspace, issue) {
+    try {
+      return (await unresolvedBlockersOf(workspace, issue, true))?.length
+        ? 'prerequisite_unmet'
+        : null;
+    } catch (err) {
+      log('prerequisites unreadable for %s: %o', issue.id, err);
+      return 'hub_blocker_unconfirmed';
+    }
+  }
+
+  /**
+   * What must hold before any stopped, windowless attempt goes on, whether
+   * recovery evidence or a person continues it: its worktree, its issue and
+   * owner, and no open prerequisite.
+   *
+   * {@link headlessRecoveryCurrent} already turned away every session-lane or
+   * ownerless attempt, so those two cases below are a person's only.
+   *
+   * @param {string} workspace
+   * @param {Attempt} prior
+   * @param {boolean} [person]
+   * @returns {Promise<string|null>} The refusal, or null when all hold.
+   */
+  async function stoppedAttemptRefusal(workspace, prior, person = false) {
+    const owned = await proveOwnedWorktree(prior.repo || '', prior.bead_id);
+    if (!owned.ok) {
+      return owned.reason;
+    }
+    const issue = await deps.bd.readIssue?.(prior.bead_id).catch(() => null);
+    if (!issue || issue.id !== prior.bead_id) {
+      return 'bd_snapshot_failed';
+    }
+    if (
+      hasDeferReason(issue.defer) ||
+      !['open', 'in_progress'].includes(issue.status)
+    ) {
+      return `not_ready:${issue.status}`;
+    }
+    if (prior.exec !== 'session' && isWorkerIneligible(issue.labels || [])) {
+      return 'worker_ineligible';
+    }
+    if (
+      (issue.assignee || undefined) !== prior.claim_actor &&
+      !(prior.worker_claim === 'released' && !issue.assignee)
+    ) {
+      return 'owner_mismatch';
+    }
+    // The Worker can claim an unowned open issue, but not prove a claim on one
+    // already in progress: that launch would spend the attempt and stop.
+    if (
+      person &&
+      !issue.assignee &&
+      issue.status === 'in_progress' &&
+      deps.bd.ensureWorkerClaim
+    ) {
+      return 'owner_mismatch';
+    }
+    return prerequisiteRefusal(workspace, issue);
+  }
+
+  /**
+   * @param {string} workspace
    * @param {Attempt} prior
    * @param {string} [child_id]
    */
@@ -24876,19 +25488,7 @@ export function createScheduler(deps) {
     ) {
       return null;
     }
-    const owned = await proveOwnedWorktree(prior.repo, prior.bead_id);
-    const issue = await deps.bd.readIssue?.(prior.bead_id);
-    if (
-      !owned.ok ||
-      !issue ||
-      issue.id !== prior.bead_id ||
-      hasDeferReason(issue.defer) ||
-      !['open', 'in_progress'].includes(issue.status) ||
-      isWorkerIneligible(issue.labels || []) ||
-      (issue.assignee !== prior.claim_actor &&
-        !(prior.worker_claim === 'released' && !issue.assignee)) ||
-      (await unresolvedBlockersOf(workspace, issue, true))?.length
-    ) {
+    if (await stoppedAttemptRefusal(workspace, prior)) {
       return null;
     }
     const target = await branchTip(prior.repo, prior.bead_id);
@@ -24955,6 +25555,8 @@ export function createScheduler(deps) {
   async function reconcileInteractivePass(workspace) {
     reconcileCoverageResumes(workspace);
     await reconcileFixWaits(workspace, await observeFixBeads(workspace));
+    await resumeReservedSlots(workspace, reservedSlots(workspace));
+    await resumeReservedWaits(workspace);
     const tool_queue = deps.store.snapshot(workspace);
     for (const attempt of latestImplementationSources(
       tool_queue.attempts
@@ -24984,7 +25586,9 @@ export function createScheduler(deps) {
         attempt.worker_decision &&
         !attempt.continuity &&
         attempt.status === 'waiting' &&
-        !detail?.tool_failure
+        !detail?.tool_failure &&
+        // A person's reserved resume carries text that evidence would lose.
+        !attempt.resume_reserved
       ) {
         await resumeHeadlessRecovery(workspace, attempt);
       }
@@ -25203,14 +25807,23 @@ export function createScheduler(deps) {
         ) {
           await resumeManualHubHandoff(workspace, attempt);
         } else {
-          await forAttempt(workspace, attempt.bead_id, attempt.attempt_id, () =>
-            observeHubAttempt(
+          try {
+            await forAttempt(
               workspace,
-              attempt,
-              session_lane_panes.ok ? session_lane_panes.rows : null,
-              records[attempt.bead_id + ':' + SESSION_LANE_KIND]
-            )
-          );
+              attempt.bead_id,
+              attempt.attempt_id,
+              () =>
+                observeHubAttempt(
+                  workspace,
+                  attempt,
+                  session_lane_panes.ok ? session_lane_panes.rows : null,
+                  records[attempt.bead_id + ':' + SESSION_LANE_KIND]
+                )
+            );
+          } catch (err) {
+            // One unreadable attempt never costs the others their observation.
+            log('hub observation failed for %s: %o', attempt.attempt_id, err);
+          }
         }
       }
     }
@@ -31511,7 +32124,11 @@ export function createScheduler(deps) {
     const continuous = !!(
       implementation && (await deps.workerDelivery?.ready(runner_name))
     );
-    if (implementation && !continuous && deps.workerDelivery?.state()) {
+    // A permission is read from the control record, so it needs one.
+    if (
+      !continuous &&
+      (input.grant || (implementation && deps.workerDelivery?.state()))
+    ) {
       return refuse('worker_continuity_unconfirmed');
     }
     const result_format = continuous
@@ -31854,6 +32471,7 @@ export function createScheduler(deps) {
                     ?.claim_actor,
                 authorized: true,
                 owner_verified: true,
+                ...(input.grant ? { grant: input.grant } : {}),
                 ...result_format
               }
             }
@@ -32064,7 +32682,7 @@ export function createScheduler(deps) {
       attempt_id,
       started_at,
       system_prompt,
-      task_prompt
+      task_prompt: withoutGrantText(task_prompt)
     });
     log(
       'attempt %s session lane opened: %s %s:%s',
@@ -34747,7 +35365,11 @@ export function createScheduler(deps) {
    *
    * @param {string} workspace
    * @param {string} attempt_id - The prior (paused/failed/orphaned) attempt.
-   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, force_request?: string, agy_review?: { review: AgyReviewRecovery, generation: number } }} [continuation]
+   * @param {{ technical_recovery?: { at:number, target:string }, continuation?: 'auto'|'prior_session'|'fresh_current'|'prior_attempt', decision_token?: any, instructions?: string, prerequisite_retry?: PrerequisiteRetry, before_registration_retry?: () => Promise<boolean>, preclaimed?: boolean, defer_prior_window?: boolean, retry?: import('./queue-store.js').Attempt['retry'], provider_auto_resume?: boolean, provider_receipt_resume?: boolean, credential_account?: string, preferred_agy?: string, resolve_provider_account?: boolean, auto_resume_kind?: 'provider_outage'|'account_switch'|'provider_wait', auto_resume_origin?: import('./queue-store.js').AutoResumeOrigin, exec_override?: { exec?: string, runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }, account_switched_from?: string, resume_fallback?: { reason: 'transcript_missing', session_id: string }, conversation_return?: { line: string, source: 'result_line'|'button' }, job_retry_authorized?: boolean, self_repair_retry?: boolean, auto_proceed_retry?: boolean, coverage_resume?: boolean, failure_resume?: import('./queue-store.js').AttemptFailureResumeReservation, hub_account_handoff?: boolean, hub_account_refusal?: boolean, relaunch_child_id?: string, force?: boolean, force_request?: string, agy_review?: { review: AgyReviewRecovery, generation: number }, stop_id?: string, grant?: string, closed_wait?: { grant: import('./worker-session.js').ResumeGrant|null, refusal: () => string|null } }} [continuation]
+   * `closed_wait` is a person's resume of a closed wait, set by
+   * {@link resumeClosedWait}: it continues the original conversation or
+   * nothing, and `refusal` judges the stop again right before the child is
+   * recorded. `stop_id` and `grant` are that request's own fields.
    * `conversation_return` is the UI-nuwy §3.4 handoff: it alone admits a
    * `parked` prior, skips only admission's `awaiting_user` presence refusal,
    * and puts the `## 대화 결과` block at the head of the resume prompt.
@@ -34764,7 +35386,7 @@ export function createScheduler(deps) {
    * deploy a later success covered (UI-8ufc): it only passes a standing fix
    * wait and carries no job-retry authority, so the settlement adopts that
    * success instead of starting a new deploy run.
-   * @returns {Promise<{ ok: boolean, pending?: true, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }>}
+   * @returns {Promise<{ ok: boolean, pending?: true|'slot_wait'|'delivery', reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }>}
    */
   async function resumeAttempt(workspace, attempt_id, continuation = {}) {
     const initial = deps.store.snapshot(workspace);
@@ -35500,6 +36122,7 @@ export function createScheduler(deps) {
       prerequisite_return && !checked_return && !forced
         ? await prerequisiteReturnBlock(workspace, prior)
         : null;
+    const { closed_wait } = continuation;
     /**
      * Render after continuation resolution so prior prose enters only once.
      *
@@ -35507,6 +36130,16 @@ export function createScheduler(deps) {
      * @param {any} resolved
      */
     const prompt = (_attempt_id, resolved) => {
+      const text = instructionsFor(_attempt_id, resolved);
+      return closed_wait?.grant
+        ? `${text}\n\n${grantBlock(closed_wait.grant, resolved.runner_name)}`
+        : text;
+    };
+    /**
+     * @param {string} _attempt_id
+     * @param {any} resolved
+     */
+    const instructionsFor = (_attempt_id, resolved) => {
       if (repair && repair_url) {
         return verifyRepairPrompt(repair_url, repair);
       }
@@ -35592,9 +36225,19 @@ export function createScheduler(deps) {
         : undefined,
       ...(agy_review ? { agy_review } : {}),
       ...(claude_review?.candidate ? { claude_review } : {}),
-      ...(tool_fix_id || checked_return
+      ...(closed_wait
+        ? { grant: closed_wait.grant, original_conversation: true }
+        : {}),
+      ...(tool_fix_id || checked_return || closed_wait
         ? {
             before_launch: () => {
+              const refusal = closed_wait?.refusal();
+              if (refusal) {
+                return { ok: false, reason: refusal };
+              }
+              if (!tool_fix_id && !checked_return) {
+                return { ok: true };
+              }
               const queue = deps.store.snapshot(workspace);
               const owned =
                 (!checked_return ||
@@ -35721,6 +36364,755 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Whether an inquiry on this Bead's stop is open, opening, or handing back.
+   * One session id must never have two writers. The attempt's own window record
+   * is not asked: it keeps the handoff of an earlier in-window conversation.
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   */
+  function conversationHoldsStop(workspace, bead_id) {
+    const key = `${bead_id}:inquiry`;
+    const record = deps.store.snapshot(workspace).interactive_sessions?.[key];
+    return (
+      (!!record && record.settled_at === null) ||
+      recoverConversationOpening(workspace, key) !== null ||
+      deps.directionInquiry?.isInFlight?.(bead_id) === true
+    );
+  }
+
+  /**
+   * History keeps only that a permission was given and its id. A lost line
+   * never changes what the resume did.
+   *
+   * @param {Attempt} attempt
+   * @param {{ id: string }|null|undefined} grant
+   */
+  function recordGrant({ bead_id, attempt_id }, grant) {
+    if (!grant) {
+      return;
+    }
+    try {
+      appendTimeline({
+        bead_id,
+        attempt_id,
+        kind: 'user_action',
+        seq: 'resume_grant:' + grant.id,
+        summary: `재개 창의 허락 · ${grant.id}`,
+        at: now()
+      });
+    } catch (err) {
+      log('resume grant history failed for %s: %o', attempt_id, err);
+    }
+  }
+
+  /**
+   * Continue an attempt in its own open window. `createWorkerSession` judges
+   * the stop against the control record; only facts outside that record are
+   * judged here. Without a person's click only a pause may be lifted.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {NonNullable<Parameters<typeof resumeAttempt>[2]>} continuation
+   * @returns {ReturnType<typeof resumeAttempt>}
+   */
+  async function resumeOpenWindow(workspace, attempt, continuation) {
+    const { attempt_id, bead_id } = attempt;
+    const person = continuation.job_retry_authorized === true;
+    if (
+      !liveSession ||
+      attempt.withdrawn ||
+      continuation.exec_override ||
+      continuation.provider_auto_resume ||
+      (!person && attempt.continuity?.phase !== 'paused')
+    ) {
+      return { ok: false, reason: 'not_resumable' };
+    }
+    const queue = deps.store.snapshot(workspace);
+    const offer = judgeHumanResume(attempt, queue);
+    const refusal = !person
+      ? null
+      : typeof offer === 'string'
+        ? ['already_resumed', 'continuation_source_stale'].includes(offer)
+          ? offer
+          : null
+        : offer.window === 'closed'
+          ? 'hub_window_closing'
+          : attempt.hub_phase === 'recovery_wait'
+            ? 'hub_owner_unconfirmed'
+            : attempt.control || attempt.hub_close_intent
+              ? 'other_operation'
+              : discardActive(queue, attempt)
+                ? 'discard_in_progress'
+                : deps.store.humanWaitBlocked?.(workspace, bead_id)
+                  ? 'human_wait'
+                  : conversationHoldsStop(workspace, bead_id)
+                    ? 'conversation_live'
+                    : null;
+    const text = continuation.grant || continuation.instructions;
+    if (
+      refusal &&
+      typeof offer !== 'string' &&
+      offer.pending &&
+      ['hub_owner_unconfirmed', 'human_wait', 'conversation_live'].includes(
+        refusal
+      ) &&
+      (!continuation.stop_id || continuation.stop_id === offer.stop_id) &&
+      (!continuation.grant || offer.grant)
+    ) {
+      // The earlier reservation outlives this, so the click is not refused.
+      return {
+        ok: true,
+        pending: 'delivery',
+        ...(text ? { reason: 'resume_reserved' } : {}),
+        attempt_id
+      };
+    }
+    if (refusal) {
+      return { ok: false, reason: refusal, attempt_id };
+    }
+    const result = await liveSession.observe(attempt_id, {
+      resume: true,
+      person,
+      text: continuation.instructions,
+      stop_id: continuation.stop_id,
+      grant: continuation.grant
+    });
+    if (continuation.grant) {
+      const saved = readHubRecord(
+        hubAttemptDirectory(workspace, attempt_id),
+        'control.json',
+        attempt_id
+      )?.grant;
+      recordGrant(attempt, saved?.text === continuation.grant ? saved : null);
+    }
+    // What holds a reservation up is shown on the card, not as a refusal.
+    return result.pending
+      ? {
+          ok: true,
+          pending: result.pending,
+          ...(result.reason === 'resume_reserved'
+            ? { reason: result.reason }
+            : {}),
+          attempt_id
+        }
+      : { ok: result.ok, reason: result.reason, attempt_id };
+  }
+
+  /**
+   * Continue a wait whose window is closed in a new window of the same
+   * conversation, or reserve it until a slot and its lane are free. Clicks and
+   * the pass that starts a reservation take turns per attempt, so a second
+   * press sees what the first one did.
+   *
+   * @param {string} workspace
+   * @param {Attempt} prior
+   * @param {NonNullable<Parameters<typeof resumeAttempt>[2]>} continuation
+   * @returns {ReturnType<typeof resumeAttempt>}
+   */
+  async function resumeClosedWait(workspace, prior, continuation) {
+    const { attempt_id } = prior;
+    const { stop_id, grant } = continuation;
+    if (continuation.exec_override?.exec !== undefined) {
+      return { ok: false, reason: 'exec_override_refused' };
+    }
+    const recovery = /** @type {any} */ (prior.cause_detail?.recovery);
+    if (grant && recovery?.reason !== 'authority') {
+      return { ok: false, reason: 'grant_not_accepted' };
+    }
+    return inClosedWaitTurn(attempt_id, async () => {
+      const queue = deps.store.snapshot(workspace);
+      const current = queue.attempts[attempt_id];
+      const offer = judgeHumanResume(current, queue);
+      if (typeof offer === 'string') {
+        return { ok: false, reason: offer };
+      }
+      if (stop_id && stop_id !== offer.stop_id) {
+        return { ok: false, reason: 'stop_changed' };
+      }
+      const saved = savedClosedResume(workspace, current, offer.stop_id);
+      return continueClosedWait(workspace, current, false, {
+        stop_id: offer.stop_id,
+        // New text replaces what waits; a press without any keeps it.
+        grant:
+          grant && grant !== saved?.grant?.text
+            ? resumeGrant(offer.stop_id, grant, now())
+            : (saved?.grant ?? null),
+        instructions: continuation.instructions ?? saved?.instructions,
+        exec_override: continuation.exec_override ?? saved?.exec_override,
+        continuation: continuation.continuation ?? saved?.continuation,
+        decision_token: continuation.decision_token,
+        force: continuation.force,
+        force_request: continuation.force_request
+      });
+    });
+  }
+
+  /**
+   * Run `work` after the earlier work on this closed wait, at once when there
+   * is none.
+   *
+   * @template T
+   * @param {string} attempt_id
+   * @param {() => Promise<T>} work
+   * @returns {Promise<T>}
+   */
+  function inClosedWaitTurn(attempt_id, work) {
+    const earlier = closed_wait_turns.get(attempt_id);
+    const turn = earlier ? earlier.catch(() => {}).then(work) : work();
+    closed_wait_turns.set(attempt_id, turn);
+    const done = () => {
+      if (closed_wait_turns.get(attempt_id) === turn) {
+        closed_wait_turns.delete(attempt_id);
+      }
+    };
+    turn.then(done, done);
+    return turn;
+  }
+
+  /**
+   * One try at a person's resume of a closed wait. The conversation
+   * reservation is taken before the first await and the stop is judged again
+   * under it, so of `[세션에서 이어가기]` and `[워커로 이어가기]` only one ever
+   * opens the session. `held` is the pass trying a saved reservation. What can
+   * still lift keeps an existing reservation and is shown; everything else ends
+   * it, and a click that is refused has reserved nothing.
+   *
+   * @param {string} workspace
+   * @param {Attempt} prior
+   * @param {boolean} held
+   * @param {ClosedResume & { decision_token?: any, force?: boolean, force_request?: string }} request
+   * @returns {ReturnType<typeof resumeAttempt>}
+   */
+  async function continueClosedWait(workspace, prior, held, request) {
+    const { attempt_id, bead_id } = prior;
+    const { stop_id, grant } = request;
+    const reservation = prior.resume_reserved?.id;
+    let spent = false;
+    // A forced request passes the slot count, as every forced start does.
+    const hasRoom = () =>
+      request.force === true || closedWaitHasRoom(workspace, prior);
+    /**
+     * Whether the stop or the reservation this began with is gone. A pause, a
+     * withdrawal and a discard each end the reservation of the same stop.
+     *
+     * @returns {string|null}
+     */
+    const changed = () => {
+      const queue = deps.store.snapshot(workspace);
+      const current = queue.attempts[attempt_id];
+      const offer = judgeHumanResume(current, queue);
+      return typeof offer === 'string'
+        ? offer
+        : offer.stop_id !== stop_id
+          ? 'stop_changed'
+          : reservation &&
+              (current.resume_reserved?.id !== reservation ||
+                (spent && !current.resume_reserved?.spent_at))
+            ? 'claim_cancelled'
+            : null;
+    };
+    /**
+     * @param {string} reason
+     * @param {boolean} [lifts] - Whether the refusal can end by itself.
+     * @returns {{ ok: boolean, reason?: string, pending?: 'slot_wait'|'delivery' }}
+     */
+    const refuse = (reason, lifts = false) => {
+      if (!lifts || !prior.resume_reserved) {
+        dropClosedResume(workspace, attempt_id, held ? reason : undefined);
+        return { ok: false, reason };
+      }
+      const kept = held ? { ok: true } : reserve();
+      if (!kept.ok) {
+        return kept;
+      }
+      noteClosedResume(workspace, attempt_id, reason);
+      return { ...kept, pending: 'delivery' };
+    };
+    /**
+     * The checks awaited, so a withdrawal or a discard may have ended the stop.
+     *
+     * @returns {{ ok: boolean, reason?: string, pending?: 'slot_wait'|'delivery' }}
+     */
+    const reserve = () => {
+      const moved = changed();
+      return moved
+        ? refuse(moved)
+        : reserveClosedResume(workspace, prior, request);
+    };
+    const waitForRoom = () => {
+      if (held) {
+        noteClosedResume(workspace, attempt_id, null);
+        return { ok: false, reason: 'slot_wait' };
+      }
+      return reserve();
+    };
+    const moved = changed();
+    if (moved) {
+      return refuse(moved);
+    }
+    if (held && !hasRoom()) {
+      return waitForRoom();
+    }
+    const inquiry = deps.directionInquiry;
+    if (
+      conversationHoldsStop(workspace, bead_id) ||
+      inquiry?.reserve?.(bead_id) === false
+    ) {
+      return refuse('conversation_live', true);
+    }
+    try {
+      const blocked =
+        (hubWindowPending(prior) ? 'hub_window_closing' : null) ??
+        (deps.store.humanWaitBlocked?.(workspace, bead_id)
+          ? 'human_wait'
+          : null) ??
+        (await stoppedAttemptRefusal(workspace, prior, true));
+      if (blocked) {
+        return refuse(blocked, !blocked.startsWith('not_ready:'));
+      }
+      if (
+        !prior.session_id ||
+        !transcriptPresent(
+          /** @type {any} */ (prior.runner),
+          prior.session_id,
+          prior
+        )
+      ) {
+        return refuse('original_conversation_missing');
+      }
+      if (!(await controlRecordable(prior, !!grant))) {
+        return refuse('worker_continuity_unconfirmed', true);
+      }
+      if (!hasRoom()) {
+        return waitForRoom();
+      }
+      // Spent before the start: neither a failed start nor a restart in the
+      // middle of one may start it again without a person.
+      if (held) {
+        if (!spendClosedResume(workspace, attempt_id)) {
+          return refuse('reservation_failed', true);
+        }
+        spent = true;
+      }
+      const result = await resumeAttempt(workspace, attempt_id, {
+        job_retry_authorized: true,
+        continuation: request.continuation,
+        decision_token: request.decision_token,
+        instructions: request.instructions,
+        exec_override: request.exec_override,
+        force: request.force,
+        force_request: request.force_request,
+        closed_wait: {
+          grant,
+          refusal: () => changed() ?? (hasRoom() ? null : 'slot_wait')
+        }
+      });
+      if (result.ok) {
+        dropClosedResume(workspace, attempt_id);
+        recordGrant(prior, grant);
+        return result;
+      }
+      const { reason = 'not_resumable' } = result;
+      // The room went to another launch before any child was recorded.
+      if (reason === 'slot_wait' || reason === 'serial_lane_occupied') {
+        return waitForRoom();
+      }
+      // The mismatch dialog offers a new conversation, which this is not.
+      return refuse(reason);
+    } catch (err) {
+      dropClosedResume(workspace, attempt_id, held ? 'error' : undefined);
+      throw err;
+    } finally {
+      inquiry?.release?.(bead_id);
+    }
+  }
+
+  /**
+   * The question of {@link closedWaitHasRoom} for an attempt that kept its
+   * window.
+   *
+   * @param {Attempt} attempt
+   */
+  function openWaitHasRoom(attempt) {
+    const q = deps.store.snapshot(liveRoot || '');
+    if (
+      !attempt ||
+      attempt.withdrawn ||
+      attempt.hub_close_intent ||
+      attempt.control ||
+      latestImplementationAttempt(q, attempt.bead_id)?.attempt_id !==
+        attempt.attempt_id ||
+      discardActive(q, attempt) ||
+      deps.store.humanWaitBlocked?.(liveRoot, attempt.bead_id) ||
+      !['running', 'paused'].includes(attempt.status || '') ||
+      delivery?.state() !== 'active'
+    ) {
+      return false;
+    }
+    const busy = occupiedBeadIds(q);
+    busy.delete(attempt.bead_id);
+    return (
+      busy.size < slotsOf(q) &&
+      (!attempt.serial_lane_id ||
+        !laneOccupiedByOther(
+          activeLaneLineages(q),
+          attempt.serial_lane_id,
+          serialLineageId(attempt) || attempt.bead_id
+        ))
+    );
+  }
+
+  /**
+   * Whether a slot is free and this wait's serial lane would take it: the
+   * checks an automatic continuation passes, which the cap exemption of other
+   * resume clicks does not lift here.
+   *
+   * @param {string} workspace
+   * @param {Attempt} prior
+   */
+  function closedWaitHasRoom(workspace, prior) {
+    const queue = deps.store.snapshot(workspace);
+    const { bead_id } = prior;
+    const busy = occupiedBeadIds(queue);
+    busy.delete(bead_id);
+    return (
+      busy.size < slotsOf(queue) &&
+      serialHeadOf(queue, bead_id).ok &&
+      laneLaunchRefusal(workspace, {
+        bead_id,
+        lineage_id: serialLineageId(prior) || bead_id,
+        serial_lane_id: resumeSerialLane(queue, prior),
+        continuation: true
+      }) !== 'serial_lane_occupied'
+    );
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {string} stop_id
+   * @returns {ClosedResume|null} The text of the reservation the queue holds.
+   */
+  function savedClosedResume(
+    workspace,
+    { attempt_id, resume_reserved },
+    stop_id
+  ) {
+    if (!resume_reserved) {
+      return null;
+    }
+    const { id } = resume_reserved;
+    const saved = readHubRecord(
+      hubAttemptDirectory(workspace, attempt_id),
+      closedResumeFile(id),
+      attempt_id
+    );
+    return saved?.id === id && saved.stop_id === stop_id ? saved : null;
+  }
+
+  /**
+   * Remove every saved text but the one named. A crash or a refused queue
+   * write leaves a text no reservation will ever read.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {string} [keep] - The id of the reservation that stands.
+   * @returns {boolean} Whether none is left beside it.
+   */
+  function clearClosedResumes(workspace, attempt_id, keep) {
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    const kept = keep && closedResumeFile(keep);
+    try {
+      for (const name of nodeFs.readdirSync(dir)) {
+        if (name.startsWith(CLOSED_RESUME_PREFIX) && name !== kept) {
+          nodeFs.rmSync(path.join(dir, name), { force: true });
+        }
+      }
+      return true;
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') {
+        return true;
+      }
+      log('reserved resume text kept for %s: %o', attempt_id, err);
+      return false;
+    }
+  }
+
+  /**
+   * The text is durable before the queue names the reservation, so a crash
+   * between the two leaves no reservation that lost its text. Until the queue
+   * confirms the new one, an earlier reservation still names its own text.
+   *
+   * @param {string} workspace
+   * @param {Attempt} prior
+   * @param {ClosedResume} request
+   * @returns {{ ok: boolean, reason?: string, pending?: 'slot_wait' }}
+   */
+  function reserveClosedResume(workspace, prior, request) {
+    const { attempt_id } = prior;
+    const { stop_id, grant, instructions, exec_override, continuation } =
+      request;
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    const id = randomUUID();
+    try {
+      nodeFs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeHubRecord(dir, closedResumeFile(id), {
+        attempt_id,
+        id,
+        stop_id,
+        grant,
+        instructions,
+        exec_override,
+        continuation
+      });
+      const at = prior.resume_reserved?.at ?? request.at ?? now();
+      if (
+        !deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: { resume_reserved: { id, stop_id, at }, resume_refused: null }
+        }).ok
+      ) {
+        throw new Error('queue write refused');
+      }
+    } catch (err) {
+      log('resume reservation failed for %s: %o', attempt_id, err);
+      if (prior.resume_reserved) {
+        clearClosedResumes(workspace, attempt_id, prior.resume_reserved.id);
+        return { ok: true, pending: 'slot_wait', reason: 'resume_reserved' };
+      }
+      dropClosedResume(workspace, attempt_id);
+      return { ok: false, reason: 'reservation_failed' };
+    }
+    clearClosedResumes(workspace, attempt_id, id);
+    recordGrant(prior, grant);
+    notifyChanged(workspace);
+    return { ok: true, pending: 'slot_wait' };
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @returns {boolean} Whether the one start is durably spent.
+   */
+  function spendClosedResume(workspace, attempt_id) {
+    const resume_reserved =
+      deps.store.snapshot(workspace).attempts[attempt_id]?.resume_reserved;
+    return (
+      !!resume_reserved &&
+      deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: { resume_reserved: { ...resume_reserved, spent_at: now() } }
+      }).ok
+    );
+  }
+
+  /**
+   * Keep a reservation and show what holds it up, or nothing while it only
+   * waits for room. Written once per change, not once per pass.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {string|null} reason
+   */
+  function noteClosedResume(workspace, attempt_id, reason) {
+    const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+    if (
+      !attempt?.resume_reserved ||
+      (attempt.resume_refused === reason && !attempt.resume_reserved.spent_at)
+    ) {
+      return;
+    }
+    const { id, stop_id, at } = attempt.resume_reserved;
+    deps.store.updateAttempt(workspace, {
+      attempt_id,
+      patch: { resume_reserved: { id, stop_id, at }, resume_refused: reason }
+    });
+    notifyChanged(workspace);
+  }
+
+  /**
+   * End a reservation with its text. A text that cannot be removed keeps the
+   * spent marker, so the next pass tries again without starting anything.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {string} [refused] - Why it ended without a resume.
+   */
+  function dropClosedResume(workspace, attempt_id, refused) {
+    const held =
+      deps.store.snapshot(workspace).attempts[attempt_id]?.resume_reserved;
+    const removed = clearClosedResumes(workspace, attempt_id);
+    if (!held) {
+      return;
+    }
+    deps.store.updateAttempt(workspace, {
+      attempt_id,
+      patch: {
+        resume_reserved: removed
+          ? undefined
+          : { ...held, spent_at: held.spent_at ?? now() },
+        ...(refused === undefined ? {} : { resume_refused: refused })
+      }
+    });
+    notifyChanged(workspace);
+  }
+
+  /**
+   * Start what a person reserved, wherever automatic advance stands. Runs in
+   * the periodic pass that also reads recovery evidence, one try per pass.
+   *
+   * @param {string} workspace
+   */
+  async function resumeReservedWaits(workspace) {
+    const attempts = Object.values(deps.store.snapshot(workspace).attempts);
+    // Before the first await, so no press can replace a reservation meanwhile.
+    for (const { attempt_id, status, resume_reserved } of attempts) {
+      if (status === 'waiting' || resume_reserved) {
+        clearClosedResumes(workspace, attempt_id, resume_reserved?.id);
+      }
+    }
+    for (const { attempt_id, resume_reserved } of attempts) {
+      if (!resume_reserved) {
+        continue;
+      }
+      try {
+        await continueReservedWait(workspace, attempt_id);
+      } catch (err) {
+        log('reserved resume failed for %s: %o', attempt_id, err);
+      }
+    }
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   */
+  function continueReservedWait(workspace, attempt_id) {
+    return inClosedWaitTurn(attempt_id, async () => {
+      const { attempts } = deps.store.snapshot(workspace);
+      const prior = attempts[attempt_id];
+      const held = prior?.resume_reserved;
+      if (!held) {
+        return;
+      }
+      const saved = savedClosedResume(workspace, prior, held.stop_id);
+      if (held.spent_at || !saved) {
+        // No one saw how that start ended. Its child, if any, tells.
+        dropClosedResume(
+          workspace,
+          attempt_id,
+          Object.values(attempts).some(
+            (child) => child.resumed_from === attempt_id
+          )
+            ? undefined
+            : 'resume_unconfirmed'
+        );
+        return;
+      }
+      await continueClosedWait(workspace, prior, true, saved);
+    });
+  }
+
+  /**
+   * The resumes people reserved that wait for nothing but room, oldest first.
+   *
+   * @param {string} workspace
+   */
+  function reservedSlots(workspace) {
+    const queue = deps.store.snapshot(workspace);
+    return Object.values(queue.attempts)
+      .flatMap((attempt) => {
+        const { resume_reserved, continuity } = attempt;
+        const offer =
+          resume_reserved || continuity?.reserved
+            ? humanResumeOf(attempt, queue)
+            : null;
+        return offer?.pending === 'slot_wait'
+          ? [
+              {
+                id: attempt.attempt_id,
+                open: offer.window === 'open',
+                at:
+                  (offer.window === 'open'
+                    ? readHubRecord(
+                        hubAttemptDirectory(workspace, attempt.attempt_id),
+                        'control.json',
+                        attempt.attempt_id
+                      )?.reserved_at
+                    : resume_reserved?.at) ?? 0
+              }
+            ]
+          : [];
+      })
+      .sort((a, b) => a.at - b.at);
+  }
+
+  /**
+   * Offer a free slot to the resumes people reserved, the oldest first, before
+   * ordinary dispatch takes it. Without this a reservation read only by the
+   * periodic pass would lose every slot to the queue.
+   *
+   * No slot is ever kept back: a reservation goes on here or lets the queue
+   * have the slot. One held up by anything but room is left to the periodic
+   * pass, so a stop nobody can clear does not stand in front of the queue.
+   *
+   * @param {string} workspace
+   * @param {ReturnType<typeof reservedSlots>} reserved
+   */
+  async function resumeReservedSlots(workspace, reserved) {
+    for (const { id, open } of reserved) {
+      const attempt = deps.store.snapshot(workspace).attempts[id];
+      if (!attempt) {
+        continue;
+      }
+      try {
+        if (!open) {
+          if (
+            !hubWindowPending(attempt) &&
+            closedWaitHasRoom(workspace, attempt)
+          ) {
+            await continueReservedWait(workspace, id);
+          }
+        } else if (
+          liveSession &&
+          attempt.hub_phase === 'live' &&
+          openWaitHasRoom(attempt)
+        ) {
+          await liveSession.observe(id, {
+            shared: hasVerificationOffer({ [id]: attempt })
+          });
+        }
+      } catch (err) {
+        log('reserved resume failed for %s: %o', id, err);
+      }
+    }
+  }
+
+  /**
+   * Whether the new window will have the control record this resume needs. A
+   * permission cannot be kept or read without one, and a relay still starting
+   * would refuse the launch after the original attempt was already spent.
+   *
+   * @param {Attempt} prior
+   * @param {boolean} grant
+   */
+  async function controlRecordable(prior, grant) {
+    if (
+      process.env.BDUI_LOCAL_WORKER_TRANSPORT !== 'hub' ||
+      prior.exec_origin === 'handoff'
+    ) {
+      return !grant;
+    }
+    return (
+      (await deps.workerDelivery?.ready?.(
+        /** @type {any} */ (prior.runner)
+      )) === true ||
+      (!grant && !deps.workerDelivery?.state?.())
+    );
+  }
+
+  /**
    * `resumeAttempt` behind the paused-conversation guard (UI-6kj0 §3.3). A
    * person's own pause (`isUserPausedAttempt`) may be reopened as a
    * same-session conversation, and one session id must never have two
@@ -35735,6 +37127,9 @@ export function createScheduler(deps) {
    * launched meanwhile never shares its session. Resumes of every other
    * status are untouched.
    *
+   * A person's resume of a stop goes to {@link resumeOpenWindow} or
+   * {@link resumeClosedWait} by whether its window is still open.
+   *
    * @param {string} workspace
    * @param {string} attempt_id
    * @param {Parameters<typeof resumeAttempt>[2]} [continuation]
@@ -35747,19 +37142,23 @@ export function createScheduler(deps) {
       original?.continuity &&
       original.hub_phase !== 'closed'
     ) {
-      if (
-        original.continuity.phase !== 'paused' ||
-        original.withdrawn ||
-        continuation.exec_override ||
-        continuation.provider_auto_resume
-      ) {
-        return { ok: false, reason: 'not_resumable' };
+      return resumeOpenWindow(workspace, original, continuation);
+    }
+    if (
+      continuation.job_retry_authorized === true &&
+      continuation.hub_account_handoff !== true
+    ) {
+      const recovery =
+        original?.status === 'waiting' && original.cause_detail?.recovery;
+      if (recovery && recovery.reason !== 'provider') {
+        return resumeClosedWait(workspace, original, continuation);
       }
-      const result = await liveSession.observe(attempt_id, {
-        resume: true,
-        text: continuation.instructions
-      });
-      return { ok: result.ok, reason: result.reason, attempt_id };
+      if (continuation.grant) {
+        return { ok: false, reason: 'grant_not_accepted' };
+      }
+      if (continuation.stop_id) {
+        return { ok: false, reason: 'stop_changed' };
+      }
     }
     if (continuation.exec_override?.exec !== undefined) {
       const queue = deps.store.snapshot(workspace);
@@ -38756,6 +40155,17 @@ export function createScheduler(deps) {
       restart_before_session
         ? 'fresh'
         : 'session';
+    if (
+      options.original_conversation &&
+      (continuation_mode === 'fresh' ||
+        !transcriptPresent(
+          /** @type {any} */ (runner_name),
+          prior.session_id,
+          prior
+        ))
+    ) {
+      return { ok: false, reason: 'original_conversation_missing' };
+    }
     /** @type {{ reason: 'transcript_missing', session_id: string }|null} */
     let resume_fallback =
       options.resume_fallback?.reason === 'transcript_missing' &&
@@ -39470,6 +40880,7 @@ export function createScheduler(deps) {
       ...(options.fork_session === true
         ? { forked_from_session_id: prior.session_id }
         : {}),
+      ...(options.original_conversation ? { original_conversation: true } : {}),
       ...(options.retry ||
       (options.technical_recovery && prior.retry) ||
       (worker_lineage && prior.retry) ||
@@ -40055,6 +41466,7 @@ export function createScheduler(deps) {
             : {}),
       resume_session_id,
       ...(options.fork_session === true ? { fork_session: true } : {}),
+      ...(options.grant ? { grant: options.grant } : {}),
       disposition: options.disposition ?? null,
       quickfix_lane,
       session_lane
@@ -43367,6 +44779,12 @@ export function createScheduler(deps) {
     ) {
       await reconcileVerifications(workspace);
     }
+    // Awaited only for a reservation: a pass without one records its grace and
+    // refusals before the placement that asked for it is answered.
+    const reserved = reservedSlots(workspace);
+    if (reserved.length > 0) {
+      await resumeReservedSlots(workspace, reserved);
+    }
     if (targets === null) {
       resumePlacementBatches(workspace);
       if (deps.recoverSubmittedPlacements) {
@@ -43948,6 +45366,17 @@ export function createScheduler(deps) {
     const require_durable = options?.require_durable === true;
     const snapshot = deps.store.snapshot(workspace);
     const attempt = snapshot.attempts?.[attempt_id];
+    // Nothing runs in a closed wait, so what a pause stops is the resume a
+    // person reserved, up to the moment it is spent on a start.
+    if (
+      !require_durable &&
+      attempt?.status === 'waiting' &&
+      attempt.resume_reserved &&
+      !attempt.resume_reserved.spent_at
+    ) {
+      dropClosedResume(workspace, attempt_id);
+      return { ok: true };
+    }
     if (liveSession && attempt?.continuity && attempt.hub_phase !== 'closed') {
       if (
         attempt.withdrawn ||
@@ -44906,6 +46335,10 @@ export function createScheduler(deps) {
     }
     const refusal = withdrawRefusal(q, attempt);
     if (refusal !== null) {
+      // A closed wait cannot be taken down, but its reserved resume ends.
+      if (attempt.resume_reserved) {
+        dropClosedResume(workspace, attempt_id);
+      }
       return { ok: false, reason: refusal };
     }
     if (liveSession && attempt.continuity && attempt.hub_phase !== 'closed') {
@@ -45248,6 +46681,7 @@ export function createScheduler(deps) {
     if (!updated.ok) {
       return { ok: false, reason: 'attempt_persist_failed' };
     }
+    dropClosedResume(workspace, attempt_id);
     claimRedispatchNotification(workspace, attempt.bead_id, null);
     // 2026-08-29 worker-held-tile-discard spec §4.2 (D2 사다리 포기): 폐기는
     // env 사다리의 비-env 결말 중 하나이므로 그 bead의 lineage를 닫는다.
@@ -45677,22 +47111,62 @@ export function createScheduler(deps) {
   }
 
   /**
+   * The attempt that went on from a stop, when one did: the window's own
+   * record names the last stop it continued, and a closed stop has a child.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt - The attempt that had stopped.
+   * @param {string} stop_id
+   * @returns {{ ok: true, attempt_id: string, already: true }|null}
+   */
+  function continuedStop(workspace, { attempt_id, continuity }, stop_id) {
+    const child = Object.values(deps.store.snapshot(workspace).attempts).find(
+      (row) => row.resumed_from === attempt_id
+    );
+    if (child && (continuity?.stop_id || attempt_id) === stop_id) {
+      return { ok: true, attempt_id: child.attempt_id, already: true };
+    }
+    const control = readHubRecord(
+      hubAttemptDirectory(workspace, attempt_id),
+      'control.json',
+      attempt_id
+    );
+    return control?.resumed_stop === stop_id
+      ? { ok: true, attempt_id, already: true }
+      : null;
+  }
+
+  /**
    * Continue an attempt now because a person asked (worker-force-api §3
    * `resume`). The caller already settled that no unanswered question stands
    * on it, and ended the external wait it stood on. An attempt whose session
-   * cannot be continued starts the Bead again.
+   * cannot be continued starts the Bead again, except a stop a person may
+   * continue (UI-npf7 §8): a new conversation would not know what stopped it
+   * and would use up the original attempt.
    *
    * @param {string} workspace
    * @param {string} attempt_id
    * @param {string} [force_request] - The request, named on the new attempt.
-   * @returns {Promise<{ ok: true, attempt_id: string|null, fresh?: string }|{ ok: false, reason: string }>}
+   * @param {string} [stop_id] - The stop the request was made on. Only that one
+   * is continued, and `already` says it went on before.
+   * @returns {Promise<{ ok: true, attempt_id: string|null, fresh?: string, pending?: 'slot_wait'|'delivery', already?: true }|{ ok: false, reason: string }>}
    */
-  async function forceResume(workspace, attempt_id, force_request) {
-    const attempt = deps.store.snapshot(workspace).attempts?.[attempt_id];
+  async function forceResume(workspace, attempt_id, force_request, stop_id) {
+    const queue = deps.store.snapshot(workspace);
+    const attempt = queue.attempts?.[attempt_id];
     if (!attempt) {
       return { ok: false, reason: 'attempt_not_found' };
     }
     const { bead_id } = attempt;
+    const stop = humanResumeOf(attempt, queue);
+    if (stop_id && stop?.stop_id !== stop_id) {
+      return (
+        continuedStop(workspace, attempt, stop_id) ?? {
+          ok: false,
+          reason: 'stop_changed'
+        }
+      );
+    }
     // Before the seat is moved: a request turned away here starts nothing.
     if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
       return { ok: false, reason: 'human_wait' };
@@ -45705,12 +47179,26 @@ export function createScheduler(deps) {
       continuation: 'auto',
       job_retry_authorized: true,
       force: true,
-      force_request
+      force_request,
+      ...(stop ? { stop_id: stop.stop_id } : {})
     });
     if (resumed.ok) {
-      return { ok: true, attempt_id: resumed.attempt_id ?? null };
+      const { pending } = resumed;
+      return {
+        ok: true,
+        attempt_id: resumed.attempt_id ?? (pending ? attempt_id : null),
+        ...(pending === 'slot_wait' || pending === 'delivery'
+          ? { pending }
+          : {})
+      };
     }
     const reason = resumed.reason || 'resume_failed';
+    if (stop) {
+      // Another click may have continued the same stop first.
+      return (
+        continuedStop(workspace, attempt, stop.stop_id) ?? { ok: false, reason }
+      );
+    }
     if (!FORCE_FRESH_REASONS.has(reason)) {
       return { ok: false, reason };
     }

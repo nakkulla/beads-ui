@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 import {
   FAILURE_NEXT_ACTIONS,
   FAILURE_SENTENCES,
   RECOVERY_WAIT_SENTENCES,
+  RESUME_REFUSALS,
   UNKNOWN_FAILURE_TEXT,
   failureCauseSentence,
   failureCodeWords,
@@ -15,6 +16,7 @@ import {
   providerWaitResumeSentence,
   recoveryWords,
   reportedFailureSummary,
+  resumeRefusalSentence,
   scriptExitSentence
 } from './failure-sentences.js';
 
@@ -230,4 +232,82 @@ test('reports the script output a failure record carries', () => {
   );
 
   expect(summary).toBe('Error: deploy target missing');
+});
+
+describe('resumeRefusalSentence (UI-npf7)', () => {
+  test.each([
+    'stop_changed',
+    'grant_not_accepted',
+    'already_resumed',
+    'continuation_source_stale',
+    'conversation_live',
+    'owner_mismatch',
+    'prerequisite_unmet',
+    'hub_blocker_unconfirmed',
+    'hub_window_closing',
+    'discard_in_progress',
+    'human_wait',
+    'worktree_missing',
+    'worktree_unowned',
+    'worktree_branch_unreadable',
+    'worktree_branch_mismatch',
+    'resume_reserved',
+    'reservation_failed',
+    'no_attachment',
+    'error',
+    'awaiting_user',
+    'external_wait',
+    'worker_ineligible',
+    'git_error',
+    'not_resumable',
+    'hub_owner_unconfirmed',
+    'other_operation',
+    'observe_only',
+    'session_unconfirmed',
+    'awaiting_quiescence',
+    'user_typing',
+    'record_changed',
+    'unconfirmed',
+    'reconcile_request',
+    'refused',
+    'target_changed',
+    'recovery_requires_inquiry',
+    'original_conversation_missing',
+    'worker_continuity_unconfirmed',
+    'resume_unconfirmed',
+    'exec_override_refused',
+    'withdrawn',
+    'bd_snapshot_failed',
+    'not_ready:closed',
+    'session_owned',
+    'session_owner_unobservable',
+    'bead_running',
+    'serial_lane_invalid',
+    'landing_deploy_wait',
+    'prior_claude_account_unrecorded',
+    'prior_session_unavailable',
+    'continuation_settings_changed',
+    'continuation_decision_stale',
+    'worker_decision_unconfirmed',
+    'provider_gate',
+    'claim_cancelled',
+    'bead_claim_failed',
+    'session_launch_failed:new_session'
+  ])('says %s in words of its own', (reason) => {
+    const sentence = resumeRefusalSentence(reason, '이어하기');
+
+    expect(Object.hasOwn(RESUME_REFUSALS, reason.split(':')[0])).toBe(true);
+    expect(sentence).not.toMatch(/[a-z]+_[a-z]+|이어하기 거부/);
+    for (const part of reason.split(':')) {
+      expect(sentence).not.toContain(part);
+    }
+  });
+
+  test('adds what to do next to a refusal it has no words for', () => {
+    const sentence = resumeRefusalSentence('no_session_id', '이어하기');
+
+    expect(sentence).toBe(
+      '이어하기 거부: no_session_id — 다시 시도하거나 세션에서 이어가 주세요'
+    );
+  });
 });
