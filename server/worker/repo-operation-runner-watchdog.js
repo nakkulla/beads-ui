@@ -15,8 +15,10 @@ export const KILL_GRACE_MS = 5_000;
  * the script leader exits. A bare group number cannot authorize KILL.
  *
  * @param {number} pgid
+ * @param {boolean} [strict] - Throw when the processes cannot be listed, for a
+ * caller to whom an empty list proves that nothing is left.
  */
-export function groupMembers(pgid) {
+export function groupMembers(pgid, strict = false) {
   /** @type {Array<{pid: number, started_at: number}>} */
   const members = [];
   try {
@@ -43,7 +45,10 @@ export function groupMembers(pgid) {
         });
       }
     }
-  } catch {
+  } catch (err) {
+    if (strict) {
+      throw err;
+    }
     // No additional witness. The leader can still authorize signals.
   }
   return members;

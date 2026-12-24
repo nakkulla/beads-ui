@@ -21498,11 +21498,16 @@ export function createScheduler(deps) {
     // The bootstrap leads the group, so it is the one member not listed. When
     // it is not the one keeping the group alive, the list missed who is.
     const bootstrap = inspectProcess(owner.bootstrap_pid);
-    return (
-      bootstrap.ok &&
-      bootstrap.alive === true &&
-      groupMembers(owner.pane_group).length === 0
-    );
+    try {
+      return (
+        bootstrap.ok &&
+        bootstrap.alive === true &&
+        groupMembers(owner.pane_group, true).length === 0
+      );
+    } catch (err) {
+      log('children of group %s unreadable: %o', owner.pane_group, err);
+      return false;
+    }
   }
 
   /**

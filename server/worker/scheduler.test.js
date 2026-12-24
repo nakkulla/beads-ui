@@ -61096,7 +61096,8 @@ else:
        *
        * @param {Awaited<ReturnType<typeof stopped>>} s
        * @param {Record<string, any>} receipt
-       * @param {{ bootstrap?: boolean, group?: boolean|null, others?: number[] }} left
+       * @param {{ bootstrap?: boolean, group?: boolean|null, others?: number[]|null }} left -
+       * `others` is null when the list of children cannot be read.
        */
       function receipted(s, receipt, { bootstrap, group, others = [] }) {
         const owner = readHubRecord(s.dir, 'owner.json', s.attempt_id);
@@ -61110,7 +61111,15 @@ else:
         seen.group.mockReturnValue(group ?? null);
         const members = vi
           .spyOn(watchdog, 'groupMembers')
-          .mockReturnValue(others.map((pid) => ({ pid, started_at: 1000 })));
+          .mockImplementation((_pgid, strict) => {
+            if (!others) {
+              if (strict) {
+                throw new Error('ps failed');
+              }
+              return [];
+            }
+            return others.map((pid) => ({ pid, started_at: 1000 }));
+          });
         onTestFinished(() => members.mockRestore());
       }
 
@@ -61132,6 +61141,11 @@ else:
           'an ended runner that left a child',
           ENDED,
           { bootstrap: true, group: true, others: [790] }
+        ],
+        [
+          'an ended runner whose children cannot be read',
+          ENDED,
+          { bootstrap: true, group: true, others: null }
         ],
         ['an ended runner beside an unreadable group', ENDED, { group: null }],
         [
