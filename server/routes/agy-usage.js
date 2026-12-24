@@ -46,7 +46,9 @@ import { hubPane } from '../worker/tmux-launcher.js';
  * @typedef {AgyAuthSlots | { ok: false }} AgyAuthList
  * @typedef {(AgyAuthSlots & { checkpoint: AgyAuthCheckpoint|null }) | { ok: false }} AgyAuthListWithCheckpoint
  * @typedef {{ quota: AgyQuota, groups: unknown, read_at: number, identity?:string|null }} AgyUsageRead
- * @typedef {{ key: string, number: number, email: string, policy_email?:string, isolated?:boolean, alias: string|null, plan: null, active: boolean, status: string, windows: AgyUsageWindow[], fetchedAt: string|null, ageSeconds: number|null }} AgyUsageAccount
+ * @typedef {{ kind: 'usage_limit'|'outage'|'credential', model: string, resets_at: number|null, next_probe_at: number|null }} AgyWorkerHold
+ * @typedef {{ holds: AgyWorkerHold[], pinned_runs: number }} AgyWorkerState
+ * @typedef {{ key: string, number: number, email: string, policy_email?:string, isolated?:boolean, alias: string|null, plan: null, active: boolean, status: string, windows: AgyUsageWindow[], fetchedAt: string|null, ageSeconds: number|null, worker?: AgyWorkerState }} AgyUsageAccount
  * @typedef {{ active_state:AgyActiveState, list_available:boolean, capabilities: AgyCapabilities, accounts: AgyUsageAccount[] } & (
  *   { available: false } | { available: true, provider: 'agy', windows: AgyUsageWindow[], fetchedAt: string, ageSeconds: number })} AgyUsagePayload
  * @typedef {(args: string[], options?: { timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>} RunAgyAuth
@@ -83,6 +85,10 @@ let observed_slots = null;
 /** @type {string|null} */
 let cache_identity = null;
 let catalog_signature = '';
+// The slot list each payload was built from. A row carries no slot identity,
+// and only the Worker overlay needs one.
+/** @type {WeakMap<AgyUsagePayload, AgyAuthList>} */
+const payload_lists = new WeakMap();
 
 /** @type {Set<symbol>} */
 const pending_machine_launches = new Set();
@@ -423,16 +429,26 @@ export function normalizeAgyUsage(usage, list, now) {
     capabilities: list.ok ? list.capabilities : { ...NO_CAPABILITIES },
     accounts
   };
-  if (!live) {
-    return { available: false, ...details };
-  }
-  return {
-    available: true,
-    provider: 'agy',
-    ...details,
-    windows: live.windows,
-    fetchedAt: live.fetchedAt,
-    ageSeconds: snapshotAge(live.fetchedAt, now)
+  /** @type {AgyUsagePayload} */
+  const payload = live
+    ? {
+        available: true,
+        provider: 'agy',
+        ...details,
+        windows: live.windows,
+        fetchedAt: live.fetchedAt,
+        ageSeconds: snapshotAge(live.fetchedAt, now)
+      }
+    : { available: false, ...details };
+  payload_lists.set(payload, list);
+  return payload;
+}
+
+/** @param {AgyUsagePayload} payload */
+function markIsolatedLogin(payload) {
+  payload.capabilities = {
+    ...(payload.capabilities ?? NO_CAPABILITIES),
+    isolated_login: true
   };
 }
 
@@ -525,10 +541,7 @@ async function getAgyUsage(readUsage, listAccounts, now, isolated = false) {
       now
     );
     if (isolated) {
-      payload.capabilities = {
-        ...(payload.capabilities ?? NO_CAPABILITIES),
-        isolated_login: true
-      };
+      markIsolatedLogin(payload);
     }
     if (!verified_usage) {
       invalidateCache();
@@ -571,6 +584,84 @@ function withCurrentAge(payload, now) {
   };
 }
 
+/**
+ * The agy holds and every attempt the Worker keeps for the registered
+ * workspaces. An unreadable registry or queue throws, so a partial run count
+ * is never shown as the whole.
+ *
+ * @returns {{ targets: import('../worker/provider-holds.js').GlobalProviderTarget[], attempts: import('../worker/queue-store.js').Attempt[] }}
+ */
+export function readAgyWorker() {
+  const { queueStore } = getWorkerRuntime();
+  const workspaces = new Set(
+    getAvailableWorkspaces({ strict: true }).map((entry) =>
+      path.resolve(entry.path)
+    )
+  );
+  return {
+    targets: queueStore.providerHolds.holds().agy?.targets ?? [],
+    attempts: [...workspaces].flatMap((workspace) =>
+      Object.values(queueStore.snapshot(workspace, { strict: true }).attempts)
+    )
+  };
+}
+
+/**
+ * Overlay the live Worker state on the saved slots' rows without putting it in
+ * the usage cache (UI-3drb §5). A failed read leaves the answer as it was.
+ *
+ * @param {AgyUsagePayload} payload
+ * @param {AgyAuthList|undefined} list - What `payload` was built from.
+ * @param {typeof readAgyWorker} readWorker
+ * @returns {Promise<AgyUsagePayload>}
+ */
+async function withWorkerState(payload, list, readWorker) {
+  if (!list?.ok) {
+    return payload;
+  }
+  try {
+    // The account policy module itself imports this route.
+    const { agySlotDigest } = await import('../worker/agy-active-account.js');
+    const { targets, attempts } = readWorker();
+    const digests = list.slots.map(agySlotDigest);
+    /** @type {AgyWorkerState[]} */
+    const states = list.slots.map(({ account }) => ({
+      holds: [],
+      pinned_runs: attempts.filter(
+        (attempt) =>
+          attempt.status === 'running' &&
+          attempt.agy_isolated === true &&
+          attempt.agy_account === agyEmail(account)
+      ).length
+    }));
+    for (const target of targets) {
+      const index = digests.indexOf(target.account);
+      if (
+        target.account === null ||
+        index < 0 ||
+        index !== digests.lastIndexOf(target.account)
+      ) {
+        continue;
+      }
+      states[index].holds.push({
+        kind: target.detail === 'credential' ? 'credential' : target.kind,
+        model: target.model,
+        resets_at: target.resets_at,
+        next_probe_at: target.next_probe_at
+      });
+    }
+    return {
+      ...payload,
+      // The slots' rows come first, in list order; an unsaved login follows.
+      accounts: payload.accounts.map((row, index) =>
+        states[index] ? { ...row, worker: states[index] } : row
+      )
+    };
+  } catch {
+    return payload;
+  }
+}
+
 /** Drop the cached answer and disown any read in flight. */
 export function invalidateCache() {
   cache_generation += 1;
@@ -583,7 +674,10 @@ export function invalidateCache() {
 /**
  * Create the fail-quiet agy usage route handler.
  *
- * @param {{ readUsage?: () => Promise<AgyUsageRead|null>, listAccounts?: () => Promise<AgyAuthList>, now?: () => number, isolation?: () => Promise<boolean> }} [options]
+ * A caller that names its own account list also names the isolation and Worker
+ * reads that belong to it; neither falls back to this machine's.
+ *
+ * @param {{ readUsage?: () => Promise<AgyUsageRead|null>, listAccounts?: () => Promise<AgyAuthList>, now?: () => number, isolation?: () => Promise<boolean>, readWorker?: typeof readAgyWorker }} [options]
  * @returns {RequestHandler}
  */
 export function createAgyUsageHandler(options = {}) {
@@ -593,6 +687,8 @@ export function createAgyUsageHandler(options = {}) {
   const isolation =
     options.isolation ??
     (options.listAccounts ? async () => false : agyAccountIsolation);
+  const readWorker =
+    options.readWorker ?? (options.listAccounts ? null : readAgyWorker);
 
   /**
    * @param {Request} req
@@ -603,20 +699,33 @@ export function createAgyUsageHandler(options = {}) {
     let data;
     if (req.query?.fresh === '1') {
       const generation = cache_generation;
-      const list = await listAccounts().catch(
-        () => /** @type {const} */ ({ ok: false })
-      );
+      const [list, isolated] = await Promise.all([
+        listAccounts().catch(() => /** @type {const} */ ({ ok: false })),
+        isolation()
+      ]);
       data = normalizeAgyUsage(
         null,
         generation === cache_generation ? list : { ok: false },
         now
       );
+      // The card's machine login tag and note must not flip back between a
+      // list check and the next poll.
+      if (isolated) {
+        markIsolatedLogin(data);
+      }
     } else {
       data = await getAgyUsage(readUsage, listAccounts, now, await isolation());
     }
+    const current = withCurrentAge(data, now);
     res.set('Cache-Control', 'no-store');
     res.type('application/json');
-    res.status(200).send(withCurrentAge(data, now));
+    res
+      .status(200)
+      .send(
+        readWorker
+          ? await withWorkerState(current, payload_lists.get(data), readWorker)
+          : current
+      );
   }
 
   return handler;

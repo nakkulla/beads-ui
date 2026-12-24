@@ -688,6 +688,7 @@ describe('declared surfaces match the Worker argv', () => {
   test.each([
     ['claude', 'claude', {}],
     ['claude', 'claude', { resume_session_id: 's' }],
+    ['claude', 'claude', { permission_hook_path: '/hooks/pre-tool-use' }],
     ['codex', 'codex', { speed: 'fast' }],
     ['codex', 'codex resume', { resume_session_id: 't' }]
   ])(

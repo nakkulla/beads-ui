@@ -2318,6 +2318,41 @@ test('keeps the first target reserved after placing it', async () => {
   expect(store.snapshot(workspace)).toEqual(before);
 });
 
+test('seats a repair linked to two failed rows once and refuses another target', async () => {
+  const store = openResolve(workspace);
+  __setUnattachedAdmissionCheckForTest(async (_root, id) => ({
+    ok: true,
+    issue: {
+      id,
+      status: 'open',
+      metadata: { route: 'quick_fix', auto_fix_for: 'UI-failed' },
+      dependencies: [
+        { id: 'UI-failed', dependency_type: 'discovered-from' },
+        { id: 'UI-other', dependency_type: 'discovered-from' }
+      ]
+    }
+  }));
+
+  const first = await postResolve();
+  const repeated = await postResolve();
+  const other = await postResolve({
+    bead_id: 'UI-fix2',
+    resolve_verification: { ...RESOLVE_PROOF, target: 'UI-fix2' }
+  });
+
+  expect([first, repeated].map((result) => result.body.applied)).toEqual([
+    true,
+    true
+  ]);
+  expect(other.body).toMatchObject({
+    applied: false,
+    reason: 'resolve_verification_invalid'
+  });
+  expect(store.snapshot(workspace).queue.map((entry) => entry.bead_id)).toEqual(
+    ['UI-fix']
+  );
+});
+
 test('releases the reservation when the queue write rejects a stale revision', async () => {
   openResolve(workspace);
   allowResolveTarget();

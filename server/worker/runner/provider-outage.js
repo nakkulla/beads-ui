@@ -7,6 +7,7 @@
  * in that result's turn: a `rejected` account-window verdict makes a
  * structured 429 an account usage limit whatever the result wording says.
  */
+import fs from 'node:fs';
 import { errorDetail } from '../error-detail.js';
 import { AGY_RUN_ID, readAgyOuterReview } from './agy-review-source.js';
 import { claudeTaskNotification } from './claude-task-notification.js';
@@ -982,6 +983,7 @@ function codexCommandOutput(item, require_success = false) {
 const AGY_START = /(?:^|[\s/])outer_lifecycle\.py["']? start --request-file\s+/;
 const AGY_OBSERVE =
   /(?:^|[\s/])outer_lifecycle\.py["']? (?:status|wait) --run-id ["']?([\w-]+)["']?(?:\s|$)/;
+const IMPLEMENTATION_REVIEW = /-(?:impl|implementation)-review-/;
 const REVIEW_CHECKOUT =
   /(?:^|[\s/])review-worktree\.py["']? create --repo (?:"[^"]+"|'[^']+'|[^\s;&|]+) --launch-id ["']?([\w.:-]+)["']? --sha ["']?([a-f0-9]{40})["']?(?:\s|['"]?$)/;
 const WRAPPED_REVIEW_CHECKOUT =
@@ -1005,13 +1007,62 @@ function reviewCheckoutArgs(command) {
 }
 
 /**
+ * Where the attempt's own relay subagents left their transcripts, and the
+ * readers for them. The caller supplies the readers because the Claude Stop
+ * hook imports this module and they load `node:sqlite`, which warns on stderr.
+ *
+ * @typedef {{root_thread_id: string, sessions_root: string, started_at: number|null, ended_at: number|null, discover: typeof import('../codex-children/reader.js').discoverCodexChildFiles, transcript: typeof import('../session-ref-transcript.js').createSessionRefTranscript}} AgyRelayWindow
+ */
+/** @typedef {import('./agy-review-source.js').AgyReviewSource & {relay?: AgyRelayWindow|null}} CodexReviewSource */
+
+/**
+ * Commands the attempt's relay subagents ran, oldest first. One root thread
+ * serves several attempts, so a record outside this attempt's own time is
+ * another attempt's work.
+ *
+ * @param {AgyRelayWindow} relay
+ * @returns {any[]}
+ */
+function relayedCodexCommands(relay) {
+  const { started_at, ended_at } = relay;
+  if (started_at === null) {
+    return [];
+  }
+  /** @type {{at: number, event: any}[]} */
+  const commands = [];
+  for (const { file } of relay.discover(relay).linked) {
+    /** @type {string} */
+    let text;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    const transcript = relay.transcript('codex');
+    for (const line of text.split('\n')) {
+      const events = transcript.project(line).filter(codexCommandResult);
+      if (events.length === 0) {
+        continue;
+      }
+      const at = Date.parse(JSON.parse(line).timestamp);
+      if (at >= started_at && at <= (ended_at ?? Infinity)) {
+        commands.push(...events.map((event) => ({ at, event })));
+      }
+    }
+  }
+  return commands
+    .sort((left, right) => left.at - right.at)
+    .map(({ event }) => event);
+}
+
+/**
+ * The last implementation review one event stream started and observed.
+ *
  * @param {any[]} raw
- * @param {import('./agy-review-source.js').AgyReviewSource} source
+ * @param {Map<string, {cwd: string, head: string}>} checkouts
  * @param {string} [retry_launch]
  */
-export function codexAgyReviewEvidence(raw, source, retry_launch) {
-  /** @type {Map<string, {cwd: string, head: string}>} */
-  const checkouts = new Map();
+function scanAgyReview(raw, checkouts, retry_launch) {
   /** @type {{ envelope: any, checkout?: { cwd: string, head: string } }|null} */
   let start = null;
   let uncertain_start_at = -1;
@@ -1078,11 +1129,62 @@ export function codexAgyReviewEvidence(raw, source, retry_launch) {
       }
     }
   }
-  const launch_id = start?.envelope.launch_id;
+  return { start, uncertain_start_at, last_observed_at, embedded };
+}
+
+/**
+ * The parent transcript wins. Only when it started no implementation review are
+ * the relay subagents read, together with what the parent itself observed of
+ * their run; indexes then point before the parent's first event, because no
+ * parent event marks where the relayed review started.
+ *
+ * @param {any[]} raw
+ * @param {CodexReviewSource} source
+ * @param {string} [retry_launch]
+ */
+export function codexAgyReviewEvidence(raw, source, retry_launch) {
+  /** @type {Map<string, {cwd: string, head: string}>} */
+  const checkouts = new Map();
+  const own = scanAgyReview(raw, checkouts, retry_launch);
   if (
-    uncertain_start_at >= 0 &&
-    /-(?:impl|implementation)-review-/.test(launch_id)
+    !source.relay ||
+    IMPLEMENTATION_REVIEW.test(own.start?.envelope.launch_id ?? '')
   ) {
+    return agyReviewEvidence(own, source, retry_launch);
+  }
+  const observed = raw.filter(
+    (event) => !AGY_START.test(codexCommandResult(event)?.command ?? '')
+  );
+  const evidence = agyReviewEvidence(
+    scanAgyReview(
+      [...relayedCodexCommands(source.relay), ...observed],
+      checkouts,
+      retry_launch
+    ),
+    source,
+    retry_launch
+  );
+  if (evidence.state === 'none') {
+    return evidence;
+  }
+  if (evidence.state !== 'ready') {
+    return { ...evidence, uncertain_start_at: -1 };
+  }
+  return retry_launch === undefined &&
+    evidence.manifest.error_code !== 'usage_limit'
+    ? /** @type {const} */ ({ state: 'none' })
+    : { ...evidence, last_observed_at: -1 };
+}
+
+/**
+ * @param {ReturnType<typeof scanAgyReview>} scan
+ * @param {CodexReviewSource} source
+ * @param {string} [retry_launch]
+ */
+function agyReviewEvidence(scan, source, retry_launch) {
+  const { start, uncertain_start_at, last_observed_at, embedded } = scan;
+  const launch_id = start?.envelope.launch_id;
+  if (uncertain_start_at >= 0 && IMPLEMENTATION_REVIEW.test(launch_id)) {
     return {
       state: /** @type {const} */ ('invalid'),
       launch_id,
@@ -1092,7 +1194,7 @@ export function codexAgyReviewEvidence(raw, source, retry_launch) {
   if (
     !start ||
     (last_observed_at < 0 && retry_launch === undefined) ||
-    !/-(?:impl|implementation)-review-/.test(launch_id) ||
+    !IMPLEMENTATION_REVIEW.test(launch_id) ||
     (embedded && embedded.mode !== 'review') ||
     (embedded?.error_code === null && retry_launch === undefined)
   ) {
@@ -1142,7 +1244,7 @@ export function codexAgyReviewEvidence(raw, source, retry_launch) {
  * @param {any[]} raw
  * @param {string} launch_id
  * @param {string} model
- * @param {import('./agy-review-source.js').AgyReviewSource} [agy_review_source]
+ * @param {CodexReviewSource} [agy_review_source]
  * @param {string} [account]
  */
 export function agyReviewRetryOutcome(
@@ -1443,7 +1545,7 @@ function codexBridgeEvents(raw) {
   });
 }
 
-/** @param {{raw: any[], agy_review_source?: import('./agy-review-source.js').AgyReviewSource, agy_review_evidence?: ReturnType<typeof codexAgyReviewEvidence>}} ctx */
+/** @param {{raw: any[], agy_review_source?: CodexReviewSource, agy_review_evidence?: ReturnType<typeof codexAgyReviewEvidence>}} ctx */
 export function classifyCodexProviderRecoveryOutage({
   raw,
   agy_review_source,
@@ -1461,7 +1563,7 @@ export function classifyCodexProviderRecoveryOutage({
   const after =
     evidence?.state === 'ready' && evidence.manifest.error_code === null
       ? evidence.last_observed_at
-      : evidence?.state === 'invalid'
+      : evidence?.state === 'invalid' || evidence?.state === 'pending'
         ? evidence.uncertain_start_at
         : undefined;
   if (evidence && evidence.state !== 'none' && after === undefined) {

@@ -106,6 +106,7 @@ const SUMMARY_MAX = 200;
  * one 경위 line (UI-lx9o §4.2): the repo operation id, or a per-settlement id.
  * @property {TimelineOperation} [operation] - The repo operation facts of an
  * `operation_failed` line (UI-lx9o §4.3).
+ * @property {TimelineForce} [force] - What a forced request was and did.
  */
 
 /**
@@ -115,6 +116,23 @@ const SUMMARY_MAX = 200;
  * @property {string} [summary]
  * @property {boolean} [retry_exhausted]
  * @property {boolean} [retry_same_error]
+ */
+
+/**
+ * What one forced request was and did (worker-force-api §5): who asked, why,
+ * the steps in order and the ordinary checks it passed over.
+ *
+ * @typedef {Object} TimelineForce
+ * @property {string} request_id
+ * @property {string} action
+ * @property {Record<string, string>} target
+ * @property {{ kind: string, session_ref?: string }} actor
+ * @property {string|null} reason
+ * @property {string} outcome
+ * @property {{ step: string, result: string, reason?: string }[]} steps
+ * @property {string[]} skipped_checks
+ * @property {string[]} [notes] - What the caller was told beside the steps,
+ * such as a deployment that was cut.
  */
 
 /**
@@ -139,6 +157,7 @@ const SUMMARY_MAX = 200;
  * @property {string} [code]
  * @property {string} [incident]
  * @property {TimelineOperation} [operation]
+ * @property {TimelineForce} [force] - Kept on a `user_action` line only.
  * @property {number} [at] - Epoch ms; defaults to the injected clock.
  */
 
@@ -215,6 +234,9 @@ function buildEvent(input, now) {
   const operation = timelineOperation(input?.operation);
   if (operation !== null) {
     event.operation = operation;
+  }
+  if (kind === 'user_action' && input.force) {
+    event.force = input.force;
   }
   if (
     kind === 'guard_denied' ||

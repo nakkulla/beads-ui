@@ -436,14 +436,14 @@ describe('저장소 작업 타임라인 (UI-q0uy §4.2)', () => {
     ).toContain('1분 30초');
   });
 
-  test('leaves 기록 닫기 as the only action on a failed card', () => {
+  test('leaves 기록 닫기 and ⋯ as the only actions on a failed card', () => {
     const { mount } = mountWorker({ repo_operations: [operationCard()] });
 
     const labels = Array.from(
       openTimeline(mount).querySelectorAll('.worker-ev__acts button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['기록 닫기']);
+    expect(labels).toEqual(['기록 닫기', '⋯']);
     expect(
       openTimeline(mount).querySelector('.worker-repo-op__resolve')
     ).toBeNull();

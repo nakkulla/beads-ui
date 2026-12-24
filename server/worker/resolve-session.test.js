@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +16,9 @@ import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubCommand, hubReply } from '../../test/session-hub.js';
 import { conversationLaunchFlags } from '../conversation-settings.js';
 import { CONVERSATION_ENTRY_BLOCK } from './direction-inquiry.js';
+import { createQueueStore } from './queue-store.js';
 import {
+  manualVerifyOperationId,
   operationIncidentFingerprint,
   selfRepairFailureIdentity
 } from './resolution-ladder.js';
@@ -32,6 +35,7 @@ import {
   resolveFailureContext
 } from './resolve-session.js';
 import { manualReviewGate } from './session-review.js';
+import { queueFilePath } from './state-paths.js';
 import { digest } from './verification-queue.js';
 import { loadWorkRecoveryPolicy } from './work-recovery-policy.js';
 
@@ -987,6 +991,8 @@ describe('createResolveSession (UI-jw27 §4)', () => {
 
       const args = tmux.calls.find((call) => call[0] === 'open') || [];
       expect(args.length).toBeGreaterThan(0);
+      // With the attempt's id in it, only this mark tells it from the run.
+      expect(args).toContain('BDUI_FORCE_CALLER=conversation');
       if (valid) {
         expect(args).toContain('BDUI_ATTEMPT_ID=original');
         expect(args).toContain(
@@ -2041,9 +2047,10 @@ describe('resolution session launch settings (UI-jbl1 §3.4)', () => {
 
     expect(review).toHaveBeenCalledWith('claude', 'fresh', null);
     const argv = tmux.calls.find((call) => call[0] === 'open') || [];
-    expect(
-      argv.slice(argv.indexOf('--env'), argv.indexOf('--env') + 2)
-    ).toEqual(['--env', 'WORKFLOW_SESSION_REVIEW=' + value]);
+    expect(argv.filter((_arg, index) => argv[index - 1] === '--env')).toEqual([
+      'BDUI_FORCE_CALLER=conversation',
+      'WORKFLOW_SESSION_REVIEW=' + value
+    ]);
   });
 
   test('opens a fresh session on the configured runtime with its flags', async () => {
@@ -2131,6 +2138,9 @@ describe('resolution session launch settings (UI-jbl1 §3.4)', () => {
     });
 
     expect([outcome.launched, outcome.runner]).toEqual([true, 'agy']);
+    expect(tmux.calls.find((call) => call[0] === 'open')).toContain(
+      'BDUI_FORCE_CALLER=conversation'
+    );
     expect(launchedWrapper(tmux)).toContain(
       "exec '/home/.local/bin/agy' '--model' 'gemini-4-neon-high' '--dangerously-skip-permissions' '-i' '이 세션은"
     );
@@ -2671,6 +2681,77 @@ describe('automatic failure conversation (UI-jbl1 §3.1)', () => {
       if (!unrelated) {
         expect(outcome.reason).toBe('disabled');
       }
+    }
+  );
+
+  test.each([
+    ['같은 배포 수리', MANUAL_OPERATION, 'not_launched'],
+    [
+      '수동 검증 수리',
+      { ...MANUAL_OPERATION, kind: 'verify', target: 'base_only' },
+      'launched'
+    ]
+  ])('배포 실패 대화를 %s 중에 여는지 가른다', async (_, repaired, session) => {
+    const { auto } = makeAuto({
+      queue: {
+        repo_ops_auto_resolve: true,
+        repo_operations: { 'op-1': MANUAL_OPERATION, 'op-0': repaired },
+        fix_waits: { 'repo-op:op-0': { state: 'waiting' } }
+      }
+    });
+
+    const outcome = await auto.launchForRepoOperation({
+      workspace: REPO,
+      operation_id: 'op-1'
+    });
+
+    expect(outcome.session).toBe(session);
+  });
+
+  test.each([
+    ['다른 실패', { failure_identity: 'other' }, 'launched'],
+    ['같은 실패', {}, 'not_launched'],
+    [
+      '이 대기가 예약한 재실행',
+      { failure_identity: 'other', rerun_request_id: 'fix-wait-first' },
+      'not_launched'
+    ]
+  ])(
+    '검증 수리 중에도 독립된 검증 실패의 대화를 연다 (%s)',
+    async (_, wait, session) => {
+      const failed = {
+        ...MANUAL_OPERATION,
+        kind: 'verify',
+        target: 'base_only',
+        repo_id: REPO
+      };
+      const operation_id = manualVerifyOperationId(REPO, 'fix-wait-first');
+      const repo_operations = { first: failed, [operation_id]: failed };
+      const { auto } = makeAuto({
+        queue: {
+          repo_ops_auto_resolve: true,
+          repo_operations,
+          fix_waits: {
+            'repo-op:first': {
+              state: 'waiting',
+              failure_repo: REPO,
+              failure_identity: selfRepairFailureIdentity(
+                { repo_operations },
+                'repo-op:first',
+                REPO
+              ),
+              ...wait
+            }
+          }
+        }
+      });
+
+      const outcome = await auto.launchForRepoOperation({
+        workspace: REPO,
+        operation_id
+      });
+
+      expect(outcome.session).toBe(session);
     }
   );
 
@@ -3307,4 +3388,522 @@ test('references a published handoff in the landing failure instruction', () => 
     'handoff를 발행하면 Worker가 실패한 착지 단계(배포)부터 한 번 다시 실행한다'
   );
   expect(entry).not.toContain(LANDING_FAILURE_EXIT_LINE);
+});
+
+describe('remaining deployment failures in the situation (UI-43ls)', () => {
+  const SHA = {
+    base: 'a'.repeat(40),
+    target: '4b7c896' + '0'.repeat(33),
+    blob: 'c'.repeat(40)
+  };
+
+  /** @param {number} minute */
+  const at = (minute) => new Date(2026, 11, 22, 5, minute).getTime();
+
+  /**
+   * @param {string} code
+   * @param {string} [fingerprint]
+   * @param {string} [summary]
+   */
+  const cause = (code, fingerprint = code, summary = code) => ({
+    code,
+    fingerprint,
+    detail: '',
+    interrupted: false,
+    summary
+  });
+
+  /**
+   * One failed automatic deploy of `bead`, as the queue stores it.
+   *
+   * @param {string} name
+   * @param {string} bead
+   * @param {number} finished_at
+   * @param {Record<string, any>} [patch]
+   * @returns {Record<string, any>}
+   */
+  function deploy(name, bead, finished_at, patch = {}) {
+    return {
+      schema: 1,
+      kind: 'deploy',
+      repo_id: fs.realpathSync(codex_home),
+      attempt_id: 'attempt-' + name,
+      state: 'failed',
+      source: 'automatic',
+      subjects: [{ bead_id: bead, merged_sha: SHA.target }],
+      effective_base_sha: SHA.target,
+      target_base: 'main',
+      target_sha: SHA.target,
+      script_mode: '100755',
+      script_path: 'repo-ops/script/deploy',
+      script_blob_sha: SHA.blob,
+      requested_at: finished_at - 1000,
+      started_at: finished_at - 500,
+      finished_at,
+      log_path: '/logs/' + name + '.log',
+      failure: cause('script_failed'),
+      ...patch
+    };
+  }
+
+  /**
+   * Open the conversation of UI-open's failed deploy beside other records.
+   *
+   * @param {Record<string, any>} [operations]
+   * @param {Record<string, any>} [patch] - Other queue fields.
+   * @param {(store: any, root: string) => any} [adapt]
+   */
+  async function open(operations = {}, patch = {}, adapt = (store) => store) {
+    const root = fs.realpathSync(codex_home);
+    const file = queueFilePath(root);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        repo_operations: {
+          open: deploy('open', 'UI-open', at(59)),
+          ...operations
+        },
+        cleanup_failed: {
+          'UI-open': {
+            step: 'repo_operations',
+            reason: 'script_failed',
+            at: at(59),
+            deploy_operation_id: 'open'
+          }
+        },
+        ...patch
+      })
+    );
+    const store = createQueueStore();
+    const { resolver, tmux } = makeLauncher({ store: adapt(store, root) });
+    const outcome = await resolver.resolve({
+      workspace: root,
+      repo: root,
+      bead_id: 'UI-open',
+      failure: /** @type {any} */ (
+        resolveFailureContext(store.snapshot(root), 'UI-open', null, root)
+      )
+    });
+    return { root, store, outcome, ...opened(tmux) };
+  }
+
+  /**
+   * The situation a launch opened with, and its remaining-failure block.
+   *
+   * @param {ReturnType<typeof makeHub>} tmux
+   */
+  function opened(tmux) {
+    const prompt =
+      (tmux.calls.find((call) => call[0] === 'open') || []).find((arg) =>
+        arg.includes('- 상황: ')
+      ) || '';
+    const situation = prompt.slice(
+      prompt.indexOf('- 상황: ') + '- 상황: '.length,
+      prompt.indexOf('\n- 구현 워크트리: ')
+    );
+    const start = situation.indexOf('\n남은 배포 실패:');
+    return {
+      situation: start < 0 ? situation : situation.slice(0, start),
+      block: start < 0 ? null : situation.slice(start + 1)
+    };
+  }
+
+  test('prints the installed document example verbatim', async () => {
+    const retried = new Date(2026, 11, 22, 10, 26).getTime();
+
+    const { block } = await open({
+      first: deploy('first', 'hermes-ops-x7e', at(46), {
+        superseded_by: 'second'
+      }),
+      second: deploy('second', 'hermes-ops-x7e', retried, {
+        retry_of: 'first',
+        failure: cause('condition_wait')
+      })
+    });
+
+    expect(block).toBe(
+      [
+        '남은 배포 실패: 1건',
+        '- hermes-ops-x7e · 대상 4b7c896 · 수정 이슈 없음 · 자동 수리 가능',
+        '  - script_failed 12-22 05:46 /logs/first.log',
+        '  - condition_wait 12-22 10:26 /logs/second.log'
+      ].join('\n')
+    );
+  });
+
+  test('lists the first failure a script retry replaced', async () => {
+    const { block } = await open({
+      one: deploy('one', 'UI-1', at(20), {
+        failure: cause('script_failed', 'final'),
+        retry: {
+          first_failure: cause('script_failed', 'first'),
+          first_fingerprint: 'first',
+          first_failed_at: at(10),
+          consumed_key: ['attempt-one', SHA.target, 'script'],
+          absorbed: null,
+          outcome: 'consumed',
+          blocked_reason: null
+        }
+      })
+    });
+
+    expect(block?.split('\n').slice(2)).toEqual([
+      '  - script_failed 12-22 05:10 /logs/one.log',
+      '  - script_failed 12-22 05:20 /logs/one.log'
+    ]);
+  });
+
+  test.each([
+    [
+      'joins consecutive rechecks of one failure at the latest',
+      ['condition_wait', 'condition_wait', 'condition_wait'],
+      ['  - condition_wait 12-22 05:03 /logs/op3.log']
+    ],
+    [
+      'keeps a failure apart when another came between',
+      ['condition_wait', 'script_failed', 'condition_wait'],
+      [
+        '  - condition_wait 12-22 05:01 /logs/op1.log',
+        '  - script_failed 12-22 05:02 /logs/op2.log',
+        '  - condition_wait 12-22 05:03 /logs/op3.log'
+      ]
+    ]
+  ])('%s', async (_, codes, expected) => {
+    const chain = codes.map((code, i) => [
+      'op' + (i + 1),
+      deploy('op' + (i + 1), 'UI-1', at(i + 1), {
+        failure: cause(code),
+        ...(i > 0 ? { retry_of: 'op' + i } : {}),
+        ...(i < codes.length - 1 ? { superseded_by: 'op' + (i + 2) } : {})
+      })
+    ]);
+
+    const { block } = await open(Object.fromEntries(chain));
+
+    expect(block?.split('\n').slice(2)).toEqual(expected);
+  });
+
+  test('marks a deploy skipped after it failed', async () => {
+    const { block } = await open({
+      one: deploy('one', 'UI-1', at(10), {
+        pr_skips: {
+          'UI-1': {
+            stage: 'deploy',
+            bead_id: 'UI-1',
+            pr_url: 'https://example.test/pull/1',
+            operation_id: 'one',
+            target_base: 'main',
+            target_sha: SHA.target,
+            merge_sha: SHA.target,
+            base_sha: SHA.base,
+            head_sha: SHA.base,
+            at: at(11)
+          }
+        }
+      })
+    });
+
+    expect(block?.split('\n')[1]).toBe(
+      '- UI-1 · 대상 4b7c896 · 수정 이슈 없음 · 자동 수리 가능 · 건너뜀'
+    );
+  });
+
+  test('keeps failures of two rows apart when their fingerprints match', async () => {
+    const { block } = await open({
+      one: deploy('one', 'UI-1', at(10)),
+      two: deploy('two', 'UI-2', at(20))
+    });
+
+    expect(block).toBe(
+      [
+        '남은 배포 실패: 2건',
+        '- UI-2 · 대상 4b7c896 · 수정 이슈 없음 · 자동 수리 가능',
+        '  - script_failed 12-22 05:20 /logs/two.log',
+        '- UI-1 · 대상 4b7c896 · 수정 이슈 없음 · 자동 수리 가능',
+        '  - script_failed 12-22 05:10 /logs/one.log'
+      ].join('\n')
+    );
+  });
+
+  test.each([
+    ['같은 실패', 'script_failed', '소진'],
+    ['다른 실패', 'other', '가능']
+  ])(
+    'judges a spent repair by its own failure (%s)',
+    async (_, summary, verdict) => {
+      const one = deploy('one', 'UI-1', at(10));
+      const spent = { ...one, failure: cause('script_failed', 'f', summary) };
+
+      const { block } = await open(
+        { one },
+        {
+          fix_waits: {
+            'UI-1': {
+              bead_id: 'UI-fix',
+              rig: one.repo_id,
+              entered_at: at(11),
+              failure_identity: operationIncidentFingerprint(
+                one.repo_id,
+                spent
+              ),
+              failure_repo: one.repo_id,
+              state: 'exhausted',
+              used_identities: []
+            }
+          }
+        }
+      );
+
+      expect(block?.split('\n')[1]).toBe(
+        `- UI-1 · 대상 4b7c896 · 수정 이슈 UI-fix · 수정 대기 exhausted · 자동 수리 ${verdict}`
+      );
+    }
+  );
+
+  test('marks a repair spent when a passed wait already used this failure', async () => {
+    const one = deploy('one', 'UI-1', at(10));
+    const identity = operationIncidentFingerprint(one.repo_id, one);
+
+    const { block } = await open(
+      { one },
+      {
+        fix_waits: {
+          'UI-1': {
+            bead_id: 'UI-fix',
+            rig: one.repo_id,
+            entered_at: at(11),
+            failure_identity: 'newer',
+            failure_repo: one.repo_id,
+            state: 'passed',
+            used_identities: [identity, 'newer']
+          }
+        }
+      }
+    );
+
+    expect(block?.split('\n')[1]).toBe(
+      '- UI-1 · 대상 4b7c896 · 수정 이슈 UI-fix · 수정 대기 passed · 자동 수리 소진'
+    );
+  });
+
+  test.each([
+    [
+      'covered by a later success',
+      { superseded_by: 'next' },
+      { state: 'succeeded', failure: null, exit_code: 0 }
+    ],
+    [
+      'delivered by a success for this subject',
+      {
+        subject_coverage: {
+          'UI-1': {
+            operation_id: 'next',
+            attempt_id: 'attempt-next',
+            target_sha: SHA.target,
+            merged_sha: SHA.target
+          }
+        }
+      },
+      { state: 'succeeded', failure: null, exit_code: 0 }
+    ],
+    ['dismissed', { dismissed: { at: at(12), by: 'user' } }, null],
+    [
+      'dismissed after its retry',
+      { superseded_by: 'next' },
+      { retry_of: 'one', dismissed: { at: at(12), by: 'user' } }
+    ],
+    [
+      'cancelled before it started',
+      {
+        state: 'cancelled',
+        cancellation_reason: 'user_request',
+        failure: null,
+        started_at: null,
+        log_path: null
+      },
+      null
+    ]
+  ])('leaves out a deploy %s', async (_, patch, next) => {
+    const { block, outcome } = await open({
+      one: deploy('one', 'UI-1', at(10), patch),
+      ...(next ? { next: deploy('next', 'UI-1', at(11), next) } : {})
+    });
+
+    expect(outcome.launched).toBe(true);
+    expect(block).toBeNull();
+  });
+
+  test('shows a different earlier cause of the opening row outside the count', async () => {
+    const { block } = await open({
+      earlier: deploy('earlier', 'UI-open', at(10), {
+        superseded_by: 'open',
+        failure: cause('condition_wait')
+      }),
+      open: deploy('open', 'UI-open', at(59), { retry_of: 'earlier' })
+    });
+
+    expect(block).toBe(
+      [
+        '남은 배포 실패: 0건',
+        '- UI-open · 대상 4b7c896 · 수정 이슈 없음 · 자동 수리 가능 · 이번 실패',
+        '  - condition_wait 12-22 05:10 /logs/earlier.log',
+        '  - script_failed 12-22 05:59 /logs/open.log'
+      ].join('\n')
+    );
+  });
+
+  test('prints the sixth failure through the full-list command', async () => {
+    const { block } = await open(
+      Object.fromEntries(
+        [1, 2, 3, 4, 5, 6].map((n) => [
+          'op' + n,
+          deploy('op' + n, 'UI-' + n, at(n))
+        ])
+      )
+    );
+    const lines = (block || '').split('\n');
+
+    const full = execFileSync(
+      'sh',
+      ['-c', String(lines.at(-1)).slice('전체 목록: '.length)],
+      { encoding: 'utf8' }
+    );
+
+    expect(lines[0]).toBe('남은 배포 실패: 6건');
+    expect(lines.filter((line) => line.startsWith('- '))).toHaveLength(5);
+    expect(block).not.toContain('- UI-1 ·');
+    expect(full.split('\n').filter((line) => line.startsWith('- '))).toEqual([
+      ...lines.filter((line) => line.startsWith('- ')),
+      '- UI-1 · 대상 4b7c896 · 수정 이슈 없음 · 자동 수리 가능'
+    ]);
+  });
+
+  test('adds no line when nothing else remains', async () => {
+    const { block, outcome, root, store, situation } = await open();
+
+    expect(outcome.launched).toBe(true);
+    expect(block).toBeNull();
+    expect(situation).toBe(
+      failureSituation(
+        /** @type {any} */ (
+          resolveFailureContext(store.snapshot(root), 'UI-open', null, root)
+        )
+      )
+    );
+  });
+
+  test('opens with 확인 불가 when the list cannot be read', async () => {
+    const { block, outcome, situation } = await open({}, {}, (store, root) => ({
+      ...store,
+      snapshot: () => {
+        const queue = store.snapshot(root);
+        return {
+          ...queue,
+          repo_operations: {
+            ...queue.repo_operations,
+            broken: {
+              kind: 'deploy',
+              get state() {
+                throw new Error('unreadable');
+              }
+            }
+          }
+        };
+      }
+    }));
+
+    expect(outcome.launched).toBe(true);
+    expect(block).toBe('남은 배포 실패: 확인 불가');
+    expect(situation).toContain('원인 코드 script_failed');
+  });
+
+  test('keeps placement authority on the opening row', async () => {
+    const { block, root, store } = await open({
+      one: deploy('one', 'UI-1', at(10))
+    });
+    const record = store.snapshot(root).interactive_sessions['UI-open:resolve'];
+    const opening = /** @type {any} */ (
+      store.resolveOpening(root, String(record.session_id))
+    );
+
+    const other = store.reserveResolvePlacement(
+      { ...opening, row: 'UI-1' },
+      root,
+      'UI-fix'
+    );
+    const own = store.reserveResolvePlacement(opening, root, 'UI-fix');
+
+    expect(block).toContain('- UI-1 ·');
+    expect(opening.row).toBe('UI-open');
+    expect(JSON.stringify(record)).not.toContain('UI-1');
+    expect([other, own]).toEqual([false, true]);
+  });
+
+  test.each([
+    ['deploy', '남은 배포 실패: 1건'],
+    ['verify', undefined]
+  ])(
+    'reads the kind of a manual %s failure before listing',
+    async (kind, first_line) => {
+      const root = fs.realpathSync(codex_home);
+      const queue = {
+        repo_operations: {
+          one: deploy('one', 'UI-1', at(10)),
+          run: deploy('run', 'manual', at(20), {
+            kind,
+            source: 'manual',
+            ...(kind === 'verify' ? { target: 'base_only' } : {})
+          })
+        }
+      };
+      const { resolver, tmux } = makeLauncher({
+        store: /** @type {any} */ ({
+          snapshot: () => queue,
+          recordInteractiveSession: () => ({ ok: true })
+        })
+      });
+
+      await resolver.resolveRepoOperation({
+        workspace: root,
+        repo: root,
+        operation_id: 'run',
+        failure: /** @type {any} */ (repoOperationFailureContext(queue, 'run'))
+      });
+
+      expect(opened(tmux).block?.split('\n')[0]).toBe(first_line);
+    }
+  );
+
+  test('adds no list to a foreign handoff stopped at the same cleanup step', async () => {
+    const { block, outcome } = await open(
+      { one: deploy('one', 'UI-1', at(10)) },
+      {
+        cleanup_failed: {
+          'UI-open': {
+            step: 'repo_operations',
+            reason: 'foreign_handoff:foreign_deploy_unsupported',
+            at: at(59),
+            deploy_operation_id: 'open'
+          }
+        }
+      }
+    );
+
+    expect(outcome.launched).toBe(true);
+    expect(block).toBeNull();
+  });
+
+  test('lists remaining failures on a Bead conversation without the shared reservation', async () => {
+    const { block } = await open(
+      { one: deploy('one', 'UI-1', at(10)) },
+      {},
+      ({ snapshot, recordInteractiveSession }) => ({
+        snapshot,
+        recordInteractiveSession
+      })
+    );
+
+    expect(block?.split('\n')[0]).toBe('남은 배포 실패: 1건');
+  });
 });

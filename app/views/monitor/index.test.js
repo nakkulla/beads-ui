@@ -2166,7 +2166,7 @@ describe('views/monitor 대기 레포 묶음의 레인 (UI-e6hw §4, UI-5cmo §3
       Array.from(ops.querySelectorAll('button')).map((button) =>
         (button.textContent || '').trim()
       )
-    ).toEqual(['지금 시작', '✕']);
+    ).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('titles the repo lanes 병렬 and 직렬 N without the repo prefix', () => {
@@ -2924,7 +2924,7 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
     );
 
     expect(document.querySelector('.toast')?.textContent).toBe(
-      '이어하기 거부: no_session_id'
+      '이어하기 거부: no_session_id — 다시 시도하거나 세션에서 이어가 주세요'
     );
   });
 
@@ -3033,7 +3033,12 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
         calls += 1;
         return calls === 1
           ? { conflict: true, queue: { revision: 7 } }
-          : { abandoned: true, conflict: false, queue: { revision: 8 } };
+          : {
+              abandoned: true,
+              conflict: false,
+              force: { outcome: 'applied', line: '폐기를 포기했습니다' },
+              queue: { revision: 8 }
+            };
       }
     });
     view.load();
@@ -3064,9 +3069,7 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
         }
       }
     ]);
-    expect(document.querySelector('.toast')?.textContent).toContain(
-      '폐기 포기됨 · 폐기는 수행되지 않았습니다 (원인: archive_failed)'
-    );
+    expect(document.querySelector('.toast')).toBeNull();
   });
 
   test('abandons a failed archive-step discard from the failed tile', () => {
@@ -5873,7 +5876,7 @@ describe('레인 표면 정합 — 접기·제목·조작 (UI-5ksp)', () => {
       Array.from(ops.querySelectorAll('button')).map((b) =>
         (b.textContent || '').trim()
       )
-    ).toEqual(['지금 시작', '↑', '↓', '✕']);
+    ).toEqual(['지금 시작', '↑', '↓', '✕', '⋯']);
   });
 
   test('keeps the cross-repo mutual-wait warning under its serial lane', () => {
@@ -7671,7 +7674,7 @@ describe('monitor 내리기·지금 재시도·내려옴 (stall-reconcile D7~D9)
     session_id: 's'
   };
 
-  test('draws ✕ at the right end of the running tile header', () => {
+  test('ends the running tile header with ✕ and ⋯', () => {
     const { mount, view } = withAttempt(RUNNING);
 
     view.load();
@@ -7680,12 +7683,17 @@ describe('monitor 내리기·지금 재시도·내려옴 (stall-reconcile D7~D9)
       mount,
       '#monitor-running .rtile[data-attempt-id="t1"] .rtile__hd-actions'
     );
-    const last = /** @type {HTMLElement} */ (actions.lastElementChild);
-    expect([
-      last.classList.contains('rtile__withdraw'),
-      last.classList.contains('op-btn--ghost'),
-      last.getAttribute('title')
-    ]).toEqual([true, true, 'Worker에서 내리기 — 작업은 보존']);
+    expect(
+      Array.from(actions.children)
+        .slice(-2)
+        .map((button) => [button.className, button.getAttribute('title')])
+    ).toEqual([
+      [
+        'op-btn op-btn--icon op-btn--ghost rtile__withdraw',
+        'Worker에서 내리기 — 작업은 보존'
+      ],
+      ['op-btn op-btn--icon worker-force__open', '강제 조작']
+    ]);
   });
 
   test('omits ✕ on a conflict-resolution running tile', () => {

@@ -2238,9 +2238,8 @@ async function approvedCheck(attempt_id, shared = false, overrides = {}) {
     ...(attempt_id ? { attempt_id } : {}),
     ...overrides
   };
-  // The installed runner confirms a session approval only on the approved
-  // request itself, so this check starts directly instead of through a
-  // shared execution.
+  // Some runners do not carry a session approval over to a shared execution,
+  // so this check starts directly unless the caller asks for the shared form.
   const approved = shared
     ? command
     : [process.execPath, RUNNER, 'managed-child', ...command];
@@ -2370,10 +2369,22 @@ fs.readFileSync = (file, ...options) => {
 
 test('names the direct command when the host refuses a session approval of the shared one', async () => {
   const { home, launch } = await approvedCheck(undefined, true);
+  frontHost(
+    home,
+    `if sys.argv[1:3] == ['queue', 'submit']:
+    data = sys.stdin.buffer.read()
+    if json.loads(data)['obligation'] == 'shared-execution':
+        with open(home / 'refused', 'a') as log:
+            log.write('refused\\n')
+        print('session approval missing', file=sys.stderr)
+        sys.exit(125)
+    sys.exit(subprocess.run([program, *sys.argv[1:]], input=data).returncode)`
+  );
 
   const result = launch();
 
   expect(result.status).toBe(125);
+  expect(fs.readFileSync(path.join(home, 'refused'), 'utf8')).toBe('refused\n');
   expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
   expect(result.stderr).toContain(
     JSON.stringify([process.execPath, RUNNER, 'managed-child', 'vitest', 'run'])

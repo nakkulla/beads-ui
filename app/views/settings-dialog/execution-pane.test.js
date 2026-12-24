@@ -2328,6 +2328,35 @@ describe('createExecutionPane exec accounts (UI-d3cb §6.1)', () => {
     ]);
   });
 
+  test('explains an unused threshold only where the repo switches', async () => {
+    const { root, pane } = mount({
+      section: 'account',
+      queue: queueRow({
+        provider_limit_policy: {
+          claude: {
+            mode: 'switch',
+            accounts: [],
+            preempt_5h_pct: 80,
+            preempt_weekly_pct: null
+          },
+          codex: { mode: 'wait', accounts: [], preempt_pct: null },
+          agy: { mode: 'switch', accounts: [], preempt_pct: null }
+        }
+      })
+    });
+
+    await pane.load();
+
+    const explained = Array.from(
+      /** @type {NodeListOf<HTMLElement>} */ (
+        root.querySelectorAll('[data-limit-preempt-row]')
+      )
+    )
+      .filter((row) => row.textContent?.includes('끄면 한도에 닿은 뒤에 전환'))
+      .map((row) => `${row.dataset.limitPreemptRow} ${row.dataset.period}`);
+    expect(explained).toEqual(['claude weekly', 'agy 5h', 'agy weekly']);
+  });
+
   // 모니터는 1초마다 pane을 다시 그린다 — 입력 중인 값이 저장값으로 되돌아가면 안 된다.
   test('explains start and resume switching beside the preemptive thresholds', async () => {
     const { root, pane } = mount({ section: 'account' });

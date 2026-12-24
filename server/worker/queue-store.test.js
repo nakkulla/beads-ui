@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { activeAttemptStates } from '../../app/utils/active-attempts.js';
 import { computePlacement } from '../../app/utils/placement/compute.js';
+import { activeByBead } from '../../app/views/worker/lane-model.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetLimitPolicySettingsForTest,
@@ -14,6 +15,7 @@ import { createUnhandledFailurePredicate } from './attempt-failure.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { ensureDelegationMonitorDir } from './delegation-monitor.js';
 import { createProviderHoldStore } from './provider-holds.js';
+import { actionKeys } from './queue-actions.js';
 import { dueRetries } from './queue-hold.js';
 import {
   COMPLETION_VERIFY_SUPPRESSED_PHASES,
@@ -44,6 +46,7 @@ import {
   workspaceStateDir
 } from './state-paths.js';
 import { ensureUsageReceiptInbox } from './usage-receipts.js';
+import { humanResumeOf, judgeWaitReasons } from './wait-judgment.js';
 
 /** @type {string} */
 let tmp_state;
@@ -60,6 +63,180 @@ test('keeps the revision for an unchanged slot limit', () => {
 
   expect(result.ok).toBe(true);
   expect(result.queue.revision).toBe(initial.revision);
+});
+
+test('expires a click once its window stopped on something else', () => {
+  const store = createQueueStore();
+  const stop = (/** @type {string|undefined} */ stop_id) =>
+    store.updateAttempt(WS, {
+      attempt_id: 'a',
+      patch: {
+        continuity: {
+          phase: stop_id ? 'waiting' : 'work',
+          slot: !stop_id,
+          ...(stop_id ? { stop_id } : {})
+        }
+      }
+    });
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: /** @type {any} */ ({
+      attempt_id: 'a',
+      bead_id: 'A',
+      status: 'running',
+      transport: 'hub',
+      hub_phase: 'live',
+      continuity: { phase: 'waiting', slot: false, stop_id: 'first' }
+    })
+  });
+  const clicked = store.snapshot(WS).revision;
+  const keys = actionKeys(store.snapshot(WS), 'worker-attempt-resume', {
+    attempt_id: 'a'
+  });
+  store.setAutoAdvance(WS, true);
+  const before = store.actionRevisionMatches(WS, clicked, keys);
+  stop(undefined);
+  stop('second');
+
+  const after = store.actionRevisionMatches(WS, clicked, keys);
+
+  expect([before, after]).toEqual([true, false]);
+});
+
+test.each([
+  [
+    { id: 'r1', stop_id: 'stop', at: 1, spent_at: 2 },
+    { id: 'r1', stop_id: 'stop', at: 1, spent_at: 2 }
+  ],
+  [
+    { id: 'r1', stop_id: 'stop', at: 1, grant: 'text' },
+    { id: 'r1', stop_id: 'stop', at: 1 }
+  ],
+  [{ id: 'r1', stop_id: '', at: 1 }, undefined],
+  [{ id: 'r1', stop_id: 'stop', at: 'soon' }, undefined],
+  [{ id: '../control', stop_id: 'stop', at: 1 }, undefined],
+  [{ stop_id: 'stop', at: 1 }, undefined],
+  [{ id: 'r1', at: 1 }, undefined],
+  ['stop', undefined]
+])('reloads the reserved resume %o as %o', (stored, expected) => {
+  const store = createQueueStore();
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: /** @type {any} */ ({
+      attempt_id: 'a',
+      bead_id: 'A',
+      status: 'waiting',
+      resume_reserved: stored
+    })
+  });
+
+  const reloaded = createQueueStore().load(WS);
+
+  expect(reloaded.attempts.a.resume_reserved).toEqual(expected);
+});
+
+/**
+ * A stop settled on a bare `실패`/`환경` line, reloaded from disk.
+ *
+ * @param {string} classification
+ * @param {Record<string, any>} [patch]
+ */
+function reloadedStop(classification, patch = {}) {
+  const store = createQueueStore();
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: /** @type {any} */ ({
+      attempt_id: 'a',
+      bead_id: 'A',
+      status: 'waiting',
+      transport: 'hub',
+      hub_phase: 'closed',
+      cause: 'session_recovery_wait',
+      cause_detail: {
+        recovery: {
+          classification,
+          disposition: 'wait',
+          reason: 'unclassified',
+          no_progress: { count: 2, key: 'k' }
+        }
+      },
+      ...patch
+    })
+  });
+  return createQueueStore().load(WS).attempts.a;
+}
+
+test.each([
+  ['past_failure_line', 'failure'],
+  ['environment_line', 'environment']
+])(
+  'keeps a window settled on %s waiting for a person across a restart',
+  (classification, wait) => {
+    const retry = {
+      cause: 'provider_outage',
+      attempts: 2,
+      max: 3,
+      next_at: null,
+      origin_attempt_id: 'first'
+    };
+    const patch = {
+      retry,
+      resume_reserved: { id: 'r1', stop_id: 'stop', at: 1 },
+      continuity: {
+        phase: 'waiting',
+        slot: false,
+        reason: wait,
+        wait,
+        stop_id: 'stop'
+      }
+    };
+
+    const reloaded = reloadedStop(classification, patch);
+
+    expect(reloaded).toMatchObject({
+      ...patch,
+      status: 'waiting',
+      cause_detail: {
+        recovery: {
+          classification,
+          reason: 'unclassified',
+          no_progress: { count: 2 }
+        }
+      }
+    });
+    expect(humanResumeOf(reloaded)).toMatchObject({
+      stop_id: 'stop',
+      pending: 'slot_wait'
+    });
+  }
+);
+
+test('still converts a wait an earlier version recorded for a kept window', () => {
+  const reloaded = reloadedStop('past_failure_line', {
+    continuity: { phase: 'waiting', slot: false, reason: 'failure' }
+  });
+
+  expect(reloaded).toMatchObject({
+    status: 'failed',
+    retry: { migrated: 'unclassified_wait', attempts: 0 }
+  });
+});
+
+test('keeps the original-conversation requirement across a cold reload', () => {
+  const store = createQueueStore();
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: /** @type {any} */ ({
+      attempt_id: 'a',
+      bead_id: 'A',
+      status: 'running',
+      original_conversation: true
+    })
+  });
+
+  const reloaded = createQueueStore().load(WS);
+
+  expect(reloaded.attempts.a.original_conversation).toBe(true);
 });
 
 test('refuses a replan that would move the waiting row of a running review', () => {
@@ -18462,14 +18639,13 @@ describe('worker/queue-store — post-merge job ledger (UI-i60a §3)', () => {
 
 describe('worker/queue-store discard abandonment', () => {
   /**
-   * Create one requested operation and optionally give it a durable failure.
+   * Create one requested operation that failed.
    *
    * @param {ReturnType<typeof createQueueStore>} store
-   * @param {{ operation_id?: string, bead_id?: string, failed?: boolean }} [input]
    */
-  function seedOperation(store, input = {}) {
-    const operation_id = input.operation_id || 'discard-abandon';
-    const bead_id = input.bead_id || 'UI-abandon';
+  function seedOperation(store) {
+    const operation_id = 'discard-abandon';
+    const bead_id = 'UI-abandon';
     store.createDiscardOperation(WS, {
       expected_revision: store.snapshot(WS).revision,
       operation: {
@@ -18479,60 +18655,13 @@ describe('worker/queue-store discard abandonment', () => {
         source_snapshot: { repo: '/repo', branch: bead_id }
       }
     });
-    if (input.failed !== false) {
-      store.failDiscardOperation(WS, {
-        operation_id,
-        expected_phase: 'requested',
-        reason: 'archive_failed'
-      });
-    }
-    return { operation_id, bead_id };
-  }
-
-  test('rejects an unknown operation', () => {
-    const store = createQueueStore();
-
-    const result = store.abandonDiscardOperation(WS, {
-      operation_id: 'missing',
-      resume: null
-    });
-
-    expect(result.reason).toBe('operation_not_found');
-  });
-
-  test('rejects a phase outside requested', () => {
-    const store = createQueueStore();
-    const { operation_id } = seedOperation(store, { failed: false });
-    store.advanceDiscardOperation(WS, {
-      operation_id,
-      expected_phase: 'requested',
-      next_phase: 'archiving'
-    });
     store.failDiscardOperation(WS, {
       operation_id,
-      expected_phase: 'archiving',
+      expected_phase: 'requested',
       reason: 'archive_failed'
     });
-
-    const result = store.abandonDiscardOperation(WS, {
-      operation_id,
-      resume: null
-    });
-
-    expect(result.reason).toBe('phase_not_abandonable');
-  });
-
-  test('rejects an operation without a failure', () => {
-    const store = createQueueStore();
-    const { operation_id } = seedOperation(store, { failed: false });
-
-    const result = store.abandonDiscardOperation(WS, {
-      operation_id,
-      resume: null
-    });
-
-    expect(result.reason).toBe('operation_not_failed');
-  });
+    return { operation_id, bead_id };
+  }
 
   test('preserves failure and lane state on success', () => {
     const store = createQueueStore({ now: () => 500 });
@@ -18564,9 +18693,10 @@ describe('worker/queue-store discard abandonment', () => {
     const { operation_id } = seedOperation(store);
     const before = store.snapshot(WS);
 
-    const result = store.abandonDiscardOperation(WS, {
+    const result = store.forceAbandonDiscardOperation(WS, {
       operation_id,
-      resume: 'continued'
+      resume: 'continued',
+      done: []
     });
 
     expect(result.queue.discard_operations[operation_id]).toMatchObject({
@@ -18584,9 +18714,10 @@ describe('worker/queue-store discard abandonment', () => {
   test('normalizes abandonment fields after restart', () => {
     const store = createQueueStore({ now: () => 700 });
     const { operation_id } = seedOperation(store);
-    store.abandonDiscardOperation(WS, {
+    store.forceAbandonDiscardOperation(WS, {
       operation_id,
-      resume: 'gone'
+      resume: 'gone',
+      done: ['pr_closed']
     });
 
     const restarted = createQueueStore().snapshot(WS);
@@ -18595,7 +18726,10 @@ describe('worker/queue-store discard abandonment', () => {
       phase: 'abandoned',
       last_error: 'archive_failed',
       abandoned_at: 700,
-      abandon_resume: 'gone'
+      abandon_resume: 'gone',
+      receipts: {
+        forced_abandon: { at: 700, phase: 'requested', done: ['pr_closed'] }
+      }
     });
   });
 
@@ -18607,7 +18741,11 @@ describe('worker/queue-store discard abandonment', () => {
       lane: 's1'
     });
     const { operation_id, bead_id } = seedOperation(store);
-    store.abandonDiscardOperation(WS, { operation_id, resume: null });
+    store.forceAbandonDiscardOperation(WS, {
+      operation_id,
+      resume: null,
+      done: []
+    });
 
     const moved = store.place(WS, {
       expected_revision: store.snapshot(WS).revision,
@@ -18646,9 +18784,10 @@ describe('worker/queue-store discard abandonment', () => {
       (attempt) => attempt.attempt_id
     );
 
-    store.abandonDiscardOperation(WS, {
+    store.forceAbandonDiscardOperation(WS, {
       operation_id: 'discard-abandon',
-      resume: null
+      resume: null,
+      done: []
     });
 
     expect(held_while_failed).toEqual([]);
@@ -18670,9 +18809,10 @@ describe('worker/queue-store discard abandonment', () => {
       ordered_bead_ids: ['UI-abandon', 'UI-other']
     });
 
-    store.abandonDiscardOperation(WS, {
+    store.forceAbandonDiscardOperation(WS, {
       operation_id: 'discard-abandon',
-      resume: null
+      resume: null,
+      done: []
     });
     const grouped = store.applySerialGroup(WS, {
       expected_revision: store.snapshot(WS).revision,
@@ -19958,6 +20098,57 @@ describe('worker/queue-store condition-wait notification mark (dotfiles-rnyd9)',
   });
 });
 
+describe('worker/queue-store held operation without a Bead (worker-force-api §2)', () => {
+  test.each(['queued', 'running'])(
+    'gives a %s one back to the Bead that asks for it again',
+    (state) => {
+      const store = createQueueStore();
+      const operation = {
+        operation_id: 'deploy-1',
+        attempt_id: 'deploy-1:1',
+        repo_id: WS,
+        kind: /** @type {const} */ ('deploy'),
+        effective_base_sha: 'b'.repeat(40),
+        target_base: 'main',
+        script_mode: '100755',
+        script_blob_sha: 'e'.repeat(40)
+      };
+      const subject = { bead_id: 'UI-1', merged_sha: 'a'.repeat(40) };
+      store.ensureRepoOperation(WS, { ...operation, subjects: [subject] });
+      if (state === 'running') {
+        store.startRepoOperation(WS, {
+          operation_id: 'deploy-1',
+          attempt_id: 'deploy-1:1',
+          process_identity: { pid: 1, pgid: 1, started_at: 1 },
+          log_path: '/tmp/deploy-1.log'
+        });
+      }
+      store.holdRepoOperation(WS, {
+        operation_id: 'deploy-1',
+        attempt_id: 'deploy-1:1',
+        hold: 'deployment_unconfirmed',
+        reason: 'deployment_exit_missing'
+      });
+      store.detachRepoOperation(WS, {
+        operation_id: 'deploy-1',
+        bead_id: 'UI-1',
+        unconfirmed: true
+      });
+      const cleared = store.snapshot(WS).repo_operations['deploy-1'];
+
+      store.ensureRepoOperation(WS, { ...operation, subjects: [subject] });
+
+      expect(cleared.dismissed).not.toBeNull();
+      expect(store.snapshot(WS).repo_operations['deploy-1']).toMatchObject({
+        state,
+        subjects: [subject],
+        execution_hold: 'deployment_unconfirmed',
+        dismissed: null
+      });
+    }
+  );
+});
+
 describe('worker/queue-store manual deploy conversation mark (UI-jbl1 §3.1)', () => {
   /**
    * @param {any} store - A queue store from `createQueueStore()`.
@@ -20544,6 +20735,93 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
     expect(createQueueStore().snapshot(WS).attempts.parent).toMatchObject({
       status: 'running',
       leaf_limit_question: { q: 'aaaabbbb', ready: { account: spare } }
+    });
+  });
+
+  /**
+   * End a held agy review parent, then release the hold its record still names.
+   *
+   * @param {'superseded'|'withdrawn'|'stopped'} ending
+   */
+  function releaseEndedAgyParent(ending) {
+    const { store, source } = agyRecoveryMember(false);
+    const bead_id = 'B-parent';
+    if (ending === 'superseded') {
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: { attempt_id: 'child', bead_id, resumed_from: 'parent' }
+      });
+      store.updateAttempt(WS, {
+        attempt_id: 'child',
+        patch: {
+          runner: 'claude',
+          status: 'done',
+          started_at: 2000,
+          finished_at: 3000
+        }
+      });
+    } else if (ending === 'withdrawn') {
+      store.withdrawAttempt(WS, {
+        attempt_id: 'parent',
+        from_status: 'paused',
+        at: 2000
+      });
+    } else {
+      store.discardAttempt(WS, {
+        attempt_id: 'parent',
+        bead_id,
+        patch: { status: 'stopped', cause: 'bead_closed', finished_at: 2000 }
+      });
+    }
+    store.providerHolds.remove(source.target.target_id);
+    store.settleProviderMembers(WS, { runners: ['agy'] });
+    return store.snapshot(WS);
+  }
+
+  test.each(
+    /** @type {const} */ ([
+      ['superseded', 'paused'],
+      ['withdrawn', 'paused'],
+      ['stopped', 'stopped']
+    ])
+  )(
+    'leaves a %s agy review parent %s when its hold is released',
+    (ending, status) => {
+      const queue = releaseEndedAgyParent(ending);
+
+      expect(queue.provider_hold_members).toEqual({});
+      expect(queue.attempts.parent.status).toBe(status);
+      expect(queue.auto_resume_pending).toEqual([]);
+    }
+  );
+
+  test.each(/** @type {const} */ (['superseded', 'withdrawn', 'stopped']))(
+    'draws no wait row or tile for a %s agy review parent after its hold is released',
+    (ending) => {
+      const queue = releaseEndedAgyParent(ending);
+
+      const { wait_reasons } = judgeWaitReasons({
+        root_dir: WS,
+        queue,
+        now: 4000
+      });
+      const tiles = activeByBead(queue.attempts, new Map());
+
+      expect(wait_reasons).toEqual([]);
+      expect([...tiles.keys()]).toEqual([]);
+    }
+  );
+
+  test('keeps the wait of an attached agy review parent when its hold is released', () => {
+    const { store, source } = agyRecoveryMember(false);
+    store.providerHolds.remove(source.target.target_id);
+
+    store.settleProviderMembers(WS, { runners: ['agy'] });
+
+    expect(store.snapshot(WS).attempts.parent).toMatchObject({
+      status: 'waiting',
+      cause: 'session_recovery_wait',
+      cause_detail: { agy_review: { state: 'unconfirmed' } }
     });
   });
 
@@ -22153,10 +22431,7 @@ describe('strict queue snapshot (UI-xm29 §4.4 remove)', () => {
 describe('worker/queue-store settle merged pr_wait (UI-sdcc)', () => {
   const MERGED = 'c'.repeat(40);
 
-  /**
-   * @param {(raw: Record<string, any>) => void} [patch]
-   */
-  function seedStoppedMergedRows(patch) {
+  function seedStoppedMergedRows() {
     const store = createQueueStore();
     for (const bead_id of ['UI-a', 'UI-b']) {
       store.appendAttempt(WS, {
@@ -22233,7 +22508,6 @@ describe('worker/queue-store settle merged pr_wait (UI-sdcc)', () => {
       next_at: 5000,
       attempts: 1
     }));
-    patch?.(raw);
     fs.writeFileSync(queueFilePath(WS), JSON.stringify(raw));
     return createQueueStore();
   }
@@ -22241,7 +22515,7 @@ describe('worker/queue-store settle merged pr_wait (UI-sdcc)', () => {
   test('moves the stopped merged row to done', () => {
     const store = seedStoppedMergedRows();
 
-    const result = store.settleMergedPrWait(WS, {
+    const result = store.forceSettlePrWait(WS, {
       bead_id: 'UI-a',
       merge_sha: MERGED
     });
@@ -22256,7 +22530,7 @@ describe('worker/queue-store settle merged pr_wait (UI-sdcc)', () => {
   test('clears the settled bead records and keeps the other bead records', () => {
     const store = seedStoppedMergedRows();
 
-    const result = store.settleMergedPrWait(WS, {
+    const result = store.forceSettlePrWait(WS, {
       bead_id: 'UI-a',
       merge_sha: MERGED
     });
@@ -22273,7 +22547,7 @@ describe('worker/queue-store settle merged pr_wait (UI-sdcc)', () => {
 
   test('keeps the settled bead off the retry ladder after a reload', () => {
     const store = seedStoppedMergedRows();
-    store.settleMergedPrWait(WS, { bead_id: 'UI-a', merge_sha: MERGED });
+    store.forceSettlePrWait(WS, { bead_id: 'UI-a', merge_sha: MERGED });
 
     const reloaded = createQueueStore().load(WS);
 
@@ -22281,118 +22555,5 @@ describe('worker/queue-store settle merged pr_wait (UI-sdcc)', () => {
       'UI-b'
     ]);
     expect(reloaded.done.map((entry) => entry.bead_id)).toEqual(['UI-a']);
-  });
-
-  test.each([
-    ['not_in_pr_wait', 'UI-x', MERGED, undefined],
-    [
-      'merge_sha_missing',
-      'UI-a',
-      MERGED,
-      (/** @type {Record<string, any>} */ raw) => {
-        raw.pr_wait[0].merge_sha = null;
-      }
-    ],
-    ['merge_sha_changed', 'UI-a', 'd'.repeat(40), undefined],
-    [
-      'cleanup_not_stopped',
-      'UI-a',
-      MERGED,
-      (/** @type {Record<string, any>} */ raw) => {
-        delete raw.cleanup_failed['UI-a'];
-      }
-    ],
-    [
-      'attempt_running',
-      'UI-a',
-      MERGED,
-      (/** @type {Record<string, any>} */ raw) => {
-        raw.attempts['live-UI-a'] = {
-          attempt_id: 'live-UI-a',
-          bead_id: 'UI-a',
-          status: 'running',
-          started_at: 4
-        };
-      }
-    ],
-    [
-      'conversation_open',
-      'UI-a',
-      MERGED,
-      (/** @type {Record<string, any>} */ raw) => {
-        raw.interactive_sessions['UI-a:resolve'] = {
-          bead_id: 'UI-a',
-          kind: 'resolve',
-          provider: 'claude',
-          session_id: null,
-          tmux_session: 'bdui',
-          tmux_window: 'w',
-          pane_id: '%1',
-          launched_at: 1,
-          settled_at: null,
-          state: 'live'
-        };
-      }
-    ]
-  ])(
-    'refuses with %s and leaves the queue unchanged',
-    (code, bead_id, sha, patch) => {
-      const store = seedStoppedMergedRows(patch);
-      const before = store.snapshot(WS);
-
-      const result = store.settleMergedPrWait(WS, { bead_id, merge_sha: sha });
-
-      expect(result).toMatchObject({ ok: false, reason: code });
-      expect(store.snapshot(WS)).toEqual(before);
-    }
-  );
-
-  test('refuses with repo_operation_active while a queued deploy names the bead', () => {
-    const store = seedStoppedMergedRows();
-    store.ensureRepoOperation(WS, {
-      operation_id: 'deploy-UI-a',
-      repo_id: WS,
-      kind: 'deploy',
-      subjects: [{ bead_id: 'UI-a', merged_sha: MERGED }],
-      effective_base_sha: 'b'.repeat(40),
-      target_base: 'main',
-      script_mode: '100755',
-      script_blob_sha: 'e'.repeat(40)
-    });
-    const before = store.snapshot(WS);
-
-    const result = store.settleMergedPrWait(WS, {
-      bead_id: 'UI-a',
-      merge_sha: MERGED
-    });
-
-    expect(result).toMatchObject({
-      ok: false,
-      reason: 'repo_operation_active'
-    });
-    expect(store.snapshot(WS)).toEqual(before);
-  });
-
-  test('refuses with discard_in_progress while a discard runs for the bead', () => {
-    const store = seedStoppedMergedRows();
-    store.createDiscardOperation(WS, {
-      expected_revision: store.snapshot(WS).revision,
-      operation: {
-        operation_id: 'discard-UI-a',
-        bead_id: 'UI-a',
-        attempt_id: null,
-        process_identity: null,
-        source_snapshot: { repo: '/repo' }
-      }
-    });
-    const before = store.snapshot(WS);
-
-    const result = store.settleMergedPrWait(WS, {
-      bead_id: 'UI-a',
-      merge_sha: MERGED
-    });
-
-    expect(result).toMatchObject({ ok: false, reason: 'discard_in_progress' });
-    expect(store.snapshot(WS)).toEqual(before);
   });
 });

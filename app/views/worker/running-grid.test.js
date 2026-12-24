@@ -10,6 +10,12 @@ import {
   runningTile,
   runningTileInput
 } from './running-grid.js';
+import {
+  STOP_NOW,
+  closedStop,
+  openStop,
+  stoppedItem
+} from './stopped-attempt-fixture.js';
 import { tileResolveFields } from './tile-resolve.js';
 
 describe('worker failed running tile template', () => {
@@ -1023,7 +1029,7 @@ describe('running tile is unchanged without the monitor overlay (UI-eey2 §7)', 
     expect(tile).not.toContain('rtile__legs');
     expect(tile).not.toContain('stepper');
     expect(tile).toMatchInlineSnapshot(
-      `"<div class="rtile" data-attempt-id="a1" data-bead-id="UI-t1"> <div class="rtile__hd"> <div class="rtile__hd-main"> <span aria-hidden="true" class="rtile__dot"></span>  <span class="rtile__id" title="클릭하면 ID 복사">UI-t1</span>  </div> <div class="rtile__hd-actions">  <span class="rtile__elapsed" data-ts-fmt="clock" data-ts="1000">4s</span> <button aria-label="라이브 세션 열기" class="op-btn rtile__session" title="라이브 세션 열기" type="button"> ▤ 세션 </button> <button aria-label="일시정지" class="op-btn rtile__pause" title="일시정지 (같은 세션으로 재개 가능)" type="button"> ⏸ </button> <button aria-label="Worker에서 내리기 — 작업은 보존" class="op-btn op-btn--icon op-btn--ghost rtile__withdraw" title="Worker에서 내리기 — 작업은 보존" type="button"> ✕ </button> </div>  </div> <div class="rtile__title">실행 중</div>        <div aria-hidden="true" class="rtile__accent"></div>  </div>"`
+      `"<div class="rtile" data-attempt-id="a1" data-bead-id="UI-t1"> <div class="rtile__hd"> <div class="rtile__hd-main"> <span aria-hidden="true" class="rtile__dot"></span>  <span class="rtile__id" title="클릭하면 ID 복사">UI-t1</span>  </div> <div class="rtile__hd-actions">  <span class="rtile__elapsed" data-ts-fmt="clock" data-ts="1000">4s</span> <button aria-label="라이브 세션 열기" class="op-btn rtile__session" title="라이브 세션 열기" type="button"> ▤ 세션 </button> <button aria-label="일시정지" class="op-btn rtile__pause" title="일시정지 (같은 세션으로 재개 가능)" type="button"> ⏸ </button> <button aria-label="Worker에서 내리기 — 작업은 보존" class="op-btn op-btn--icon op-btn--ghost rtile__withdraw" title="Worker에서 내리기 — 작업은 보존" type="button"> ✕ </button><button aria-label="강제 조작" class="op-btn op-btn--icon worker-force__open" data-force-id="UI-t1" data-force-kind="bead" title="강제 조작" type="button"> ⋯ </button> </div>  </div> <div class="rtile__title">실행 중</div>        <div aria-hidden="true" class="rtile__accent"></div>  </div>"`
     );
   });
 
@@ -2058,7 +2064,11 @@ describe('세션 타일의 session_ref (UI-4xzk §6.4)', () => {
     );
     const order = Array.from(actions.children).map((el) => el.className);
 
-    expect(order).toEqual(['rtile__elapsed', 'op-btn rtile__session']);
+    expect(order).toEqual([
+      'rtile__elapsed',
+      'op-btn rtile__session',
+      'op-btn op-btn--icon worker-force__open'
+    ]);
     expect(
       tile.querySelectorAll('.rtile__hd-main > .rtile__session-badge')
     ).toHaveLength(1);
@@ -4733,9 +4743,8 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
     expect([
       button.dataset.operationId,
       button.dataset.operationKind,
-      button.dataset.lastError,
       button.textContent?.trim()
-    ]).toEqual(['op-1', 'discard', 'dirty_submodule', '폐기 포기']);
+    ]).toEqual(['op-1', 'discard', '폐기 포기']);
   });
 
   test('draws no abandon button while the discard is still running', () => {
@@ -4964,16 +4973,16 @@ describe('실행 중 칸의 ✕ 내리기 (stall-reconcile D7)', () => {
   }
 
   test.each(Object.keys(WITHDRAWABLE))(
-    'puts ✕ at the right end of slot 1 on a %s tile',
+    'ends slot 1 of a %s tile with ✕ and ⋯',
     (kind) => {
       const tile = renderTile(WITHDRAWABLE[kind]);
 
-      const actions = /** @type {HTMLElement} */ (
-        tile.querySelector('.rtile__hd-actions')
-      );
-      expect(
-        actions.lastElementChild?.classList.contains('rtile__withdraw')
-      ).toBe(true);
+      const [withdraw, force] = Array.from(
+        /** @type {HTMLElement} */ (tile.querySelector('.rtile__hd-actions'))
+          .children
+      ).slice(-2);
+      expect(withdraw.classList.contains('rtile__withdraw')).toBe(true);
+      expect(force.classList.contains('worker-force__open')).toBe(true);
     }
   );
 
@@ -5971,7 +5980,8 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     expect(ops).toEqual([
       '이어하기',
       '폐기',
-      'Worker에서 내리기 — 작업은 보존'
+      'Worker에서 내리기 — 작업은 보존',
+      '강제 조작'
     ]);
   });
 
@@ -6599,6 +6609,24 @@ describe('자리를 반납한 대기 타일 (UI-h75o)', () => {
     expect(tile.querySelector('.ui-notice')?.textContent).toBe(message);
   });
 
+  test.each([
+    ['target_changed', '보내는 순간 창이 바뀜'],
+    ['confirmation_required', 'confirmation_required']
+  ])('names why the hub refused a resume: %s', (refusal, words) => {
+    const tile = drawItem({
+      continuity: {
+        phase: 'conversation',
+        slot: false,
+        reason: 'resume_refused',
+        refusal
+      }
+    });
+
+    expect(tile.querySelector('.ui-notice')?.textContent).toContain(
+      `재개 입력이 거절됨(${words})`
+    );
+  });
+
   test('keeps every header control on a waiting tile', () => {
     const tile = drawItem();
 
@@ -6610,7 +6638,8 @@ describe('자리를 반납한 대기 타일 (UI-h75o)', () => {
       '라이브 세션 열기',
       '일시정지',
       '폐기',
-      'Worker에서 내리기 — 작업은 보존'
+      'Worker에서 내리기 — 작업은 보존',
+      '강제 조작'
     ]);
   });
 
@@ -6641,5 +6670,216 @@ describe('자리를 반납한 대기 타일 (UI-h75o)', () => {
     ).map((node) => node.textContent?.trim());
 
     expect(clocks).toEqual(['3s']);
+  });
+});
+
+describe('a stop a person may continue (UI-npf7)', () => {
+  /**
+   * @param {Record<string, any>} attempt
+   * @param {Record<string, any>} [queue_patch]
+   * @returns {HTMLElement}
+   */
+  function drawStop(attempt, queue_patch) {
+    const mount = document.createElement('div');
+    render(
+      runningTile(
+        runningTileInput(stoppedItem(attempt, queue_patch)),
+        STOP_NOW
+      ),
+      mount
+    );
+    return /** @type {HTMLElement} */ (mount.querySelector('.rtile'));
+  }
+
+  /** @param {HTMLElement} tile */
+  const notice = (tile) =>
+    tile.querySelector('.ui-notice')?.textContent?.trim() ?? null;
+
+  /** @param {HTMLElement} tile */
+  const body = (tile) =>
+    tile.querySelector('.wait-reason__headline')?.textContent?.trim() ?? null;
+
+  /** @type {Array<[string, string]>} */
+  const CAUSES = [
+    ['authority', '승인 범위 밖의 허락이 필요해 멈춤'],
+    ['credential', '로그인이나 접근 권한이 필요해 멈춤'],
+    ['no_progress', '같은 문제가 되풀이되어 멈춤'],
+    ['unclassified', '멈춘 원인을 정하지 못함'],
+    ['verification', '검사 문제로 멈춤'],
+    ['reconcile', '이전 조작의 결과를 확인하지 못해 멈춤']
+  ];
+
+  test('puts ▶ 재개 between ▤ 세션 and ⏸ on an open window', () => {
+    const tile = drawStop(openStop('authority'));
+
+    const controls = Array.from(
+      tile.querySelectorAll('.rtile__hd-actions button:not(:disabled)')
+    ).map((button) => button.getAttribute('aria-label'));
+
+    expect(controls.slice(0, 3)).toEqual([
+      '라이브 세션 열기',
+      '재개',
+      '일시정지'
+    ]);
+  });
+
+  test('keeps one ▶ 재개 and no ⏸ on a pause that still carries its wait', () => {
+    const tile = drawStop(
+      openStop('authority', {
+        status: 'paused',
+        continuity: { phase: 'paused', reason: undefined }
+      })
+    );
+
+    expect(tile.querySelectorAll('.rtile__resume')).toHaveLength(1);
+    expect(tile.querySelector('.rtile__pause')).toBeNull();
+    expect(notice(tile)).toBe(
+      '승인 범위 밖의 허락이 필요해 멈춤 · 재개하면 막힌 곳부터 다시 확인'
+    );
+  });
+
+  test.each([
+    ...CAUSES,
+    ['failure', '실패를 알리고 멈춤'],
+    ['environment', '실행 환경 문제로 멈춤']
+  ])('says why an open window stopped on %s', (wait, cause) => {
+    const tile = drawStop(openStop(wait));
+
+    expect(notice(tile)).toBe(`${cause} · 재개하면 막힌 곳부터 다시 확인`);
+  });
+
+  test('names the stop without a resume when a question is reserved for it', () => {
+    const tile = drawStop(
+      openStop('authority', { worker_decision: { outcome: { action: 'ask' } } })
+    );
+
+    expect(notice(tile)).toBe('승인 범위 밖의 허락이 필요해 멈춤');
+  });
+
+  test.each(CAUSES)(
+    'says why a closed window stopped on %s, once and without its token',
+    (reason, cause) => {
+      const tile = drawStop(closedStop(reason));
+
+      expect(body(tile)).toBe(`${cause} · 재개하면 막힌 곳부터 다시 확인`);
+      expect(notice(tile)).toBeNull();
+      expect(tile.textContent).not.toContain(`recovery:${reason}`);
+    }
+  );
+
+  test.each(['approval', 'wait'])(
+    'says why a closed authority stop recorded as %s waits when the session left no line',
+    (action) => {
+      const tile = drawStop(
+        closedStop('authority', {
+          worker_decision: { outcome: { action } },
+          cause_detail: { summary: null }
+        })
+      );
+
+      expect(body(tile)).toBe(
+        '승인 범위 밖의 허락이 필요해 멈춤 · 재개하면 막힌 곳부터 다시 확인'
+      );
+    }
+  );
+
+  test('keeps what the session wrote about its blocker', () => {
+    const tile = drawStop(
+      closedStop('authority', {
+        cause_detail: {
+          summary: '대기 · recovery:authority blocker: 배포 권한이 필요합니다'
+        }
+      })
+    );
+
+    expect(body(tile)).toBe('배포 권한이 필요합니다');
+  });
+
+  test.each([
+    ['slot_wait', '재개 예약됨 · 자리가 나면 이어짐'],
+    ['owner_mismatch', '재개 예약됨 · 이슈 담당 확인 필요 · 확인되면 이어짐'],
+    [
+      'prerequisite_unmet',
+      '재개 예약됨 · 선행 이슈가 아직 열려 있음 · 확인되면 이어짐'
+    ],
+    ['authority', '재개 예약됨 · 확인되면 이어짐']
+  ])('says an open window has a reserved resume at %s', (reason, message) => {
+    const tile = drawStop(
+      openStop('authority', { continuity: { reserved: true, reason } })
+    );
+
+    expect(notice(tile)).toBe(message);
+    expect(tile.querySelectorAll('.rtile__resume:enabled')).toHaveLength(1);
+  });
+
+  test.each([
+    [undefined, '재개 예약됨 · 자리가 나면 이어짐'],
+    [
+      'prerequisite_unmet',
+      '재개 예약됨 · 선행 이슈가 아직 열려 있음 · 확인되면 이어짐'
+    ]
+  ])(
+    'says a closed window has a reserved resume held up by %s',
+    (resume_refused, message) => {
+      const tile = drawStop(
+        closedStop('authority', {
+          resume_reserved: { stop_id: 'stop-1', at: 1 },
+          ...(resume_refused ? { resume_refused } : {})
+        })
+      );
+
+      expect(notice(tile)).toBe(message);
+      expect(tile.querySelectorAll('.rtile__handoff:enabled')).toHaveLength(1);
+      expect(tile.querySelectorAll('.rtile__resolve:disabled')).toHaveLength(1);
+    }
+  );
+
+  test('says why a reserved resume of a closed window ended without starting', () => {
+    const tile = drawStop(
+      closedStop('authority', { resume_refused: 'resume_unconfirmed' })
+    );
+
+    expect(notice(tile)).toContain('재개하지 못함 · ');
+    expect(notice(tile)).not.toContain('resume_unconfirmed');
+  });
+
+  test('points a refused open resume back at its own button', () => {
+    const tile = drawStop(
+      openStop('authority', {
+        continuity: { reason: 'resume_refused', refusal: 'user_typing' }
+      })
+    );
+
+    expect(notice(tile)).toBe(
+      '재개 입력이 거절됨(작성 중인 입력이 있음) · ▶ 재개로 다시 시도'
+    );
+  });
+
+  test('names the issues whose closing continues the work', () => {
+    const tile = drawStop(
+      openStop('prerequisite', {
+        continuity: { original_wait: 'authority', fix_ids: ['UI-8', 'UI-9'] }
+      }),
+      { bead_blocked_by: { 'UI-1': ['UI-9'] } }
+    );
+
+    expect(notice(tile)).toBe('고치는 이슈(UI-8, UI-9)가 모두 닫히면 이어짐');
+    expect(tile.querySelector('.rtile__resume')).toBeNull();
+  });
+
+  test('says a person may continue once every fix is closed', () => {
+    const tile = drawStop(
+      openStop('prerequisite', {
+        continuity: {
+          original_wait: 'authority',
+          fix_ids: ['UI-8'],
+          fixed: true
+        }
+      })
+    );
+
+    expect(notice(tile)).toBe(
+      '고치는 이슈가 모두 닫힘 · 재개하면 막힌 곳부터 다시 확인'
+    );
   });
 });

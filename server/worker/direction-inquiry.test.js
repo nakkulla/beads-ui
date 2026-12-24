@@ -2028,6 +2028,94 @@ describe('direction-inquiry paused conversation (UI-6kj0)', () => {
     expect(inquiry.isInFlight(BEAD)).toBe(true);
   });
 
+  const stoppedAttempt = async () =>
+    attempt({
+      bead_id: BEAD,
+      status: 'waiting',
+      cause_detail: { recovery: { reason: 'authority' } }
+    });
+
+  test.each(['click', 'automatic'])(
+    'refuses the %s conversation of a stop the Worker already continued',
+    async (path) => {
+      const tmux = clickHub();
+      const { inquiry } = makeInquiry({
+        tmux,
+        readAttempt: stoppedAttempt,
+        attemptSpent: () => true
+      });
+
+      const outcome =
+        path === 'click'
+          ? await inquiry.launchForClick(recoveryInput())
+          : await inquiry.onParkedAttempt(recoveryInput());
+
+      expect(outcome).toMatchObject({
+        session: 'not_launched',
+        reason: 'already_resumed'
+      });
+      expect(tmux.names()).not.toContain('open');
+    }
+  );
+
+  test('refuses the conversation of a stop whose Worker resume is reserved', async () => {
+    const tmux = clickHub();
+    const { inquiry } = makeInquiry({
+      tmux,
+      readAttempt: async () => ({
+        ...(await stoppedAttempt()),
+        resume_reserved: { stop_id: 'a1', at: 1 }
+      })
+    });
+
+    const outcome = await inquiry.launchForClick(recoveryInput());
+
+    expect(outcome).toMatchObject({
+      session: 'not_launched',
+      reason: 'resume_reserved'
+    });
+    expect(tmux.names()).not.toContain('open');
+  });
+
+  test('refuses a reviewed click when the Worker continued the stop meanwhile', async () => {
+    const tmux = clickHub();
+    let spent = false;
+    const { inquiry } = makeInquiry({
+      tmux,
+      readAttempt: stoppedAttempt,
+      attemptSpent: () => spent
+    });
+
+    const outcome = await inquiry.launchForClick(
+      recoveryInput(),
+      /** @type {any} */ (
+        async () => {
+          spent = true;
+          return null;
+        }
+      )
+    );
+
+    expect(outcome.reason).toBe('already_resumed');
+    expect(tmux.names()).not.toContain('open');
+  });
+
+  test('closes an unrecorded conversation of a stop and refuses the click', async () => {
+    const tmux = clickHub();
+    const { inquiry } = makeInquiry({
+      tmux,
+      readAttempt: stoppedAttempt,
+      store: { recordInteractiveSession: () => ({ ok: false }) }
+    });
+
+    const outcome = await inquiry.launchForClick(recoveryInput());
+
+    expect(outcome).toMatchObject({
+      session: 'not_launched',
+      reason: 'record_failed'
+    });
+  });
+
   test('frees the bead when the reservation is released', () => {
     const { inquiry } = makeInquiry();
     inquiry.reserve(BEAD);
@@ -2107,6 +2195,7 @@ test.each([true, false])(
       tmux.calls
         .find((call) => call[0] === 'open')
         ?.filter((_arg, index, args) => args[index - 1] === '--env') ?? [];
+    expect(env).toContain('BDUI_FORCE_CALLER=conversation');
     expect(env.includes('WORKFLOW_PREREQUISITE_HANDOFF=1')).toBe(enabled);
     expect(env.includes('WORKFLOW_PREREQUISITE_CHECK=1')).toBe(enabled);
     expect(env.filter((arg) => arg.startsWith('WORKFLOW_RESULT_'))).toEqual(

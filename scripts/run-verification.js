@@ -285,12 +285,11 @@ async function launch() {
       env.VERIFICATION_ATTEMPT_ID
     );
   }
+  // Only an explicit deadline limits the wait for a seat. A silence limit
+  // starts with the command, so VERIFICATION_IDLE_MS does not count here.
   const remaining = env.VERIFICATION_DEADLINE_MS
     ? Number(env.VERIFICATION_DEADLINE_MS) - Date.now()
-    : Number(
-        env.VERIFICATION_IDLE_MS ??
-          (kind === 'test' && command[1] === 'run' ? 300000 : undefined)
-      );
+    : NaN;
   if (Number.isFinite(remaining)) {
     if (remaining <= 0) {
       console.error(

@@ -36,10 +36,53 @@ function record(event) {
   }
 }
 
+/**
+ * What Claude reads instead of a dialog nobody would answer. Like the built-in
+ * refusal, it closes the detour for a removal and leaves the rest of the work.
+ */
+const PERMISSION_DENIAL =
+  'Nobody answers a permission dialog in this Worker attempt, so it was ' +
+  'denied at once and the command was NOT run. This is not a user decision. ' +
+  'Do not run the same removal through another command, script, tool or ' +
+  'shell. If the command removes nothing, rewrite it without the expansion ' +
+  'the safety check cannot resolve, for example `while IFS= read -r f` ' +
+  'instead of `for f in ${(f)files}`. Otherwise leave the removal out, finish ' +
+  'the remaining work and name the skipped removal in the final report.';
+
+/**
+ * Whether the Worker itself is driving this session. In a conversation or
+ * after a takeover a person is at the window and keeps the dialog, and so does
+ * a session without a control record.
+ */
+function workerDrives() {
+  const file = process.env.BDUI_SESSION_CONTROL;
+  if (!file) {
+    return false;
+  }
+  const control = JSON.parse(fs.readFileSync(file, 'utf8'));
+  return control.phase === 'work' && control.disposition !== 'takeover';
+}
+
 try {
   const input = JSON.parse(fs.readFileSync(0, 'utf8'));
   const command = input?.tool_input?.command;
-  if (typeof command === 'string') {
+  if (input?.hook_event_name === 'PermissionRequest') {
+    if (workerDrives()) {
+      record({
+        kind: 'guard_denied',
+        reason: 'permission_prompt',
+        command: typeof command === 'string' ? command : null
+      });
+      process.stdout.write(
+        `${JSON.stringify({
+          hookSpecificOutput: {
+            hookEventName: 'PermissionRequest',
+            decision: { behavior: 'deny', message: PERMISSION_DENIAL }
+          }
+        })}\n`
+      );
+    }
+  } else if (typeof command === 'string') {
     const { findMergeViolation } = await import('./command-guard.js');
     const { guardKillMessage } = await import('../failure-class.js');
     const violation = findMergeViolation(command, {

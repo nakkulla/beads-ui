@@ -49,6 +49,7 @@ import {
   fillConversationEntry
 } from './direction-inquiry.js';
 import { discardOperationActive } from './discard-phase.js';
+import { CONVERSATION_FORCE_ENV } from './force/caller.js';
 import {
   FOREIGN_HANDOFF_NOTIFY_LABEL,
   foreignHandoffCauseOf,
@@ -65,6 +66,7 @@ import { conditionWaitPolicy } from './repo-operation-policy.js';
 import {
   bridgeProjection,
   currentResolutionItem,
+  remainingDeployBlock,
   resolutionItem,
   resolutionMarker,
   resolutionRoot,
@@ -72,6 +74,7 @@ import {
 } from './repo-resolution.js';
 import {
   conditionWaitTipFor,
+  manualVerifyOperationId,
   operationIncidentFingerprint,
   selfRepairFailureIdentity
 } from './resolution-ladder.js';
@@ -797,6 +800,9 @@ function repairFailureContext(queue, row_key, failure, repo = null) {
  * (UI-19sj §3.2).
  * @property {boolean} [auto_proceed_exhausted] - That fingerprint already
  * used its `자동 진행` (UI-19sj §3.4); the `상황` carries the marker.
+ * @property {string} [remaining_deploys] - The repository's other unresolved
+ * deploy failures, printed last in the `상황` as evidence only (UI-43ls). It is
+ * set for the first input alone and never recorded on the conversation.
  */
 
 /**
@@ -1289,7 +1295,8 @@ export function failureSituation(failure) {
     failure.auto_proceed_exhausted ? '자동 진행: 소진 — 같은 실패 재발' : '',
     failure.reverify ? REVERIFY_MARKER : '',
     ...(failure.reverify_logs ?? []),
-    failure.pre_merge_wait ? '대기 가능: pre_merge_wait' : ''
+    failure.pre_merge_wait ? '대기 가능: pre_merge_wait' : '',
+    failure.remaining_deploys
   ]
     .filter(Boolean)
     .join('\n');
@@ -1667,6 +1674,69 @@ export function createResolveSession(deps) {
       log('conversation settings read failed: %o', err);
       return inherited;
     }
+  }
+
+  /**
+   * Add the repository's remaining deploy failures to a deploy failure's first
+   * input (UI-43ls). The recorded operation says whether the opening is a
+   * failed deploy, because a post-merge check stops at the same cleanup stage.
+   * The class decides only when no operation is on record. An unreadable list
+   * is said so and never stops the launch.
+   *
+   * @param {ResolveFailureContext} failure
+   * @param {{ workspace: string, repo: string, row: string, operation_id?: string|null }} opening
+   * @returns {ResolveFailureContext}
+   */
+  function withRemainingDeploys(failure, opening) {
+    if (
+      !deps.store?.snapshot ||
+      failure.failure_class === FOREIGN_HANDOFF_NOTIFY_LABEL
+    ) {
+      return failure;
+    }
+    const { workspace, row } = opening;
+    let deploy = [
+      COMPLETION_STAGE_CLASSES.repo_operations,
+      LANDING_FAILURE_CLASS,
+      MANUAL_DEPLOY_FAILURE_CLASS
+    ].includes(failure.failure_class);
+    let block = '남은 배포 실패: 확인 불가';
+    try {
+      const queue = deps.store.snapshot(workspace);
+      const repo = resolutionRoot(opening.repo);
+      const operation_id =
+        opening.operation_id ??
+        resolutionItem(queue, repo, row, failure.stage || '')?.operation_id ??
+        null;
+      const operation = queue.repo_operations?.[operation_id || ''];
+      if (operation) {
+        deploy = operation.kind === 'deploy' && operation.state === 'failed';
+      }
+      if (deploy) {
+        block = remainingDeployBlock(
+          queue,
+          repo,
+          row,
+          operation_id,
+          [
+            'node --input-type=module -e',
+            shellQuote(
+              'const [m,f,...a]=process.argv.slice(1); const {remainingDeployBlock:b}=await import(m); const {readFileSync:r}=await import("node:fs"); console.log(b(JSON.parse(r(f,"utf8")),...a)||"남은 배포 실패: 0건")'
+            ),
+            ...[
+              new URL('./repo-resolution.js', import.meta.url).href,
+              queueFilePath(workspace),
+              repo,
+              row,
+              operation_id || ''
+            ].map(shellQuote)
+          ].join(' ')
+        );
+      }
+    } catch (err) {
+      log('remaining deploy failures unavailable for %s: %o', row, err);
+    }
+    return deploy && block ? { ...failure, remaining_deploys: block } : failure;
   }
 
   /**
@@ -2255,11 +2325,14 @@ export function createResolveSession(deps) {
       ...format,
       runtime: runner,
       home_dir: deps.sessionRefOptions?.home_dir,
-      failure: {
-        ...failure,
-        reason: sanitizeOutput(failure.reason),
-        detail: sanitizeOutput(failure.detail).slice(0, 600)
-      },
+      failure: withRemainingDeploys(
+        {
+          ...failure,
+          reason: sanitizeOutput(failure.reason),
+          detail: sanitizeOutput(failure.detail).slice(0, 600)
+        },
+        { workspace, repo, row, operation_id: item.operation_id }
+      ),
       worktree: null,
       checkout: repo
     });
@@ -2329,6 +2402,7 @@ export function createResolveSession(deps) {
         cwd: repo,
         commandArgs: args,
         env: {
+          ...CONVERSATION_FORCE_ENV,
           ...env,
           ...resultRecordEnv(format),
           ...diagnosticEnv(failure.worker_decision)
@@ -2474,7 +2548,11 @@ export function createResolveSession(deps) {
         ...result_format,
         home_dir: deps.sessionRefOptions?.home_dir,
         runtime: runner,
-        failure: input.failure,
+        failure: withRemainingDeploys(input.failure, {
+          workspace: input.workspace,
+          repo: checkout,
+          row: input.bead_id
+        }),
         worktree: Object.hasOwn(input.failure, 'worktree')
           ? (input.failure.worktree ?? null)
           : existsSync(row_worktree)
@@ -2521,17 +2599,12 @@ export function createResolveSession(deps) {
       };
       const outcome = await launchOnActiveLogin(runner, () =>
         launcher.launch({
-          ...(review_env ||
-          result_format.result_record_version === 1 ||
-          input.failure.worker_decision
-            ? {
-                env: {
-                  ...diagnosticEnv(input.failure.worker_decision),
-                  ...review_env,
-                  ...resultRecordEnv(result_format)
-                }
-              }
-            : {}),
+          env: {
+            ...CONVERSATION_FORCE_ENV,
+            ...diagnosticEnv(input.failure.worker_decision),
+            ...review_env,
+            ...resultRecordEnv(result_format)
+          },
           beforeOpen: () => {
             const opening = {
               ...launch_record,
@@ -2692,7 +2765,12 @@ export function createResolveSession(deps) {
         ...result_format,
         home_dir: deps.sessionRefOptions?.home_dir,
         runtime: runner,
-        failure: input.failure,
+        failure: withRemainingDeploys(input.failure, {
+          workspace: input.workspace,
+          repo: checkout,
+          row: row_key,
+          operation_id: input.operation_id
+        }),
         worktree: null,
         checkout
       });
@@ -2715,9 +2793,10 @@ export function createResolveSession(deps) {
       };
       const outcome = await launchOnActiveLogin(runner, () =>
         launcher.launch({
-          ...(result_format.result_record_version === 1
-            ? { env: resultRecordEnv(result_format) }
-            : {}),
+          env: {
+            ...CONVERSATION_FORCE_ENV,
+            ...resultRecordEnv(result_format)
+          },
           beforeOpen: () =>
             reserveConversationOpening(
               input.workspace,
@@ -2890,17 +2969,38 @@ export function createFailureConversationLauncher(deps) {
    */
   function rowGate(queue, row_key) {
     const operation_id = repoOperationIdOf(row_key);
+    const operation =
+      operation_id !== null ? queue.repo_operations?.[operation_id] : null;
     const repair_wait =
       queue.fix_waits?.[row_key] ||
       (operation_id !== null
-        ? Object.entries(queue.fix_waits || {}).find(
-            ([key, row]) =>
+        ? Object.entries(queue.fix_waits || {}).find(([key, value]) => {
+            const row = /** @type {import('./queue-store.js').FixWait} */ (
+              value
+            );
+            const repaired =
+              queue.repo_operations?.[repoOperationIdOf(key) || ''];
+            return (
               repoOperationIdOf(key) !== null &&
-              queue.repo_operations?.[
-                /** @type {string} */ (repoOperationIdOf(key))
-              ]?.repo_id === queue.repo_operations?.[operation_id]?.repo_id &&
-              ['waiting', 'rerunning'].includes(/** @type {any} */ (row).state)
-          )?.[1]
+              repaired?.repo_id === operation?.repo_id &&
+              repaired?.kind === operation?.kind &&
+              ['waiting', 'rerunning'].includes(row.state) &&
+              // Checks fail independently: a repair speaks for its own rerun
+              // and for the same failure, never for another one.
+              (operation?.kind !== 'verify' ||
+                row.rerun_operation_id === operation_id ||
+                (!!row.rerun_request_id &&
+                  manualVerifyOperationId(
+                    operation.repo_id,
+                    row.rerun_request_id
+                  ) === operation_id) ||
+                row.failure_identity ===
+                  operationIncidentFingerprint(
+                    row.failure_repo || operation.repo_id,
+                    operation
+                  ))
+            );
+          })?.[1]
         : null);
     if (['waiting', 'rerunning'].includes(repair_wait?.state)) {
       return notLaunched('fix_wait');

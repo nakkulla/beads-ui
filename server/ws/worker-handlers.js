@@ -22,12 +22,14 @@
  * mutation (no auth special-casing).
  *
  * @import { PlacementRefreshCounts, RequestEnvelope } from '../../app/protocol.js'
+ * @import { Queue } from '../worker/queue-store.js'
  * @import { KeyedSubscriber } from './push-patch.js'
  */
 import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { WebSocket } from 'ws';
 import { canonicalJson } from '../../app/data/keyed-patch.js';
 import { isResolveWindow, makeError, makeOk } from '../../app/protocol.js';
@@ -88,16 +90,16 @@ import { listAccounts as listCodexAccounts } from '../routes/codex-usage.js';
 import { SESSION_DEFAULTS_KV_KEY } from '../session-defaults.js';
 import { createAccountCatalog } from '../worker/account-catalog.js';
 import {
-  abandonWorkerDiscard,
   checkWorkerQueueAdmission,
   clickWorkerSessionInquiry,
   confirmWorkerDeployment,
   conversationHandoffWorker,
   discardWorkerBead,
   dismissWorkerRepoOperation,
-  enqueueWorkerDirectMerge,
   enqueueWorkerManualMerge,
   enrollWorkerMergeCandidates,
+  forceWindowOf,
+  forceWorker,
   inspectWorkerExternalWaitOwner,
   kickWorkerMergeQueue,
   observeWorkerPrs,
@@ -111,10 +113,8 @@ import {
   refreshWorkerWaitReasons,
   resumeWorkerAttempt,
   retryWorkerBeadNow,
-  retryWorkerCleanup,
   reviseApproveWorkerBead,
   reviseFixWorkerBead,
-  settleWorkerPrWait,
   startWorkerRepoOperationRun,
   stopWorkerReviewSessionProcess,
   tickWorkerQueue,
@@ -164,6 +164,9 @@ import { APPLIES_TO_VALUES } from '../worker/exec-enums.js';
 import { projectExecutionDefaults } from '../worker/execution-defaults.js';
 import { createOwnerLiveness } from '../worker/external-wait/session-resume.js';
 import { failureIncidentLines } from '../worker/failure-incident-lines.js';
+import { normalizeForceTarget } from '../worker/force/records.js';
+import { executionGeneration } from '../worker/force/targets.js';
+import { parseForceSubject } from '../worker/force/window.js';
 import {
   applyForeignBlockerCleanup,
   onForeignBlockerResolved,
@@ -180,6 +183,7 @@ import {
   isImplementationSource,
   latestImplementationSources
 } from '../worker/implementation-attempt.js';
+import { FORCED_START_REASONS } from '../worker/launch-feedback.js';
 import { observationVerifyPolicy } from '../worker/merge-candidates.js';
 import {
   evaluateMergeGate,
@@ -198,7 +202,11 @@ import {
   usageResetGraceMs,
   usageUnknownResetMs
 } from '../worker/provider-health.js';
-import { actionKeys } from '../worker/queue-actions.js';
+import {
+  actionKeys,
+  forceTargetSeen,
+  targetKeys
+} from '../worker/queue-actions.js';
 import { onQueueChanged } from '../worker/queue-events.js';
 import {
   placeBundleInQueue,
@@ -233,7 +241,8 @@ import {
 import { summarizeReceiptCheck } from '../worker/receipt-check.js';
 import {
   operationImpact,
-  quickfixDeployDisplay
+  quickfixDeployDisplay,
+  retryTipOf
 } from '../worker/repo-operation-coordinator.js';
 import { stripBoundaryLines } from '../worker/repo-operation-log.js';
 import {
@@ -315,7 +324,10 @@ import {
   normalizeUsageLegs,
   readAttemptUsageReceipts
 } from '../worker/usage-receipts.js';
-import { unresolvedTakeoverJob } from '../worker/wait-judgment.js';
+import {
+  judgeHumanResume,
+  unresolvedTakeoverJob
+} from '../worker/wait-judgment.js';
 import { branchForBead, createWorktreeManager } from '../worker/worktree.js';
 import {
   WORKSPACE_ACCOUNTS_KV_KEY,
@@ -407,6 +419,70 @@ function recordUserAction(workspace, bead_id, action, summary) {
   } catch (err) {
     log('user-action timeline record failed for %s: %o', bead_id, err);
   }
+}
+
+/**
+ * What a card needs to show a forced request and to send it again past the
+ * script it stands behind (worker-force-api §4).
+ *
+ * @typedef {Object} ButtonForce
+ * @property {string} request_id
+ * @property {Record<string, string>} target
+ * @property {string} action
+ * @property {Record<string, unknown>|null} pin
+ * @property {'applied'|'started'|'queued'|'failed'} outcome
+ * @property {string} line
+ * @property {{ step: string, result: string, reason?: string }[]} steps
+ * @property {{ step: string, reason: string }|null} failure
+ * @property {import('../worker/force/records.js').ForceWaiting|null} waiting_for
+ */
+
+/**
+ * Send one existing button's click through the force handler
+ * (worker-force-api §4). The caller has made the button's own change check, so
+ * what is left can only be worked on, never refused. An exit that compares the
+ * click again before it writes needs its `expected_revision`. The handler
+ * writes the history line.
+ *
+ * @param {string} key
+ * @param {{ target: Record<string, string>, action: string, pin?: Record<string, unknown>, expected_revision?: number }} request
+ * @returns {Promise<ButtonForce>}
+ */
+async function forceFromButton(key, request) {
+  const { target, action, pin, expected_revision } = request;
+  const request_id = randomUUID();
+  /** @type {Awaited<ReturnType<typeof forceWorker>>} */
+  let answer;
+  try {
+    answer = await forceWorker(
+      key,
+      {
+        request_id,
+        target,
+        action,
+        actor: { kind: 'click' },
+        ...(pin ? { pin } : {}),
+        ...(expected_revision === undefined ? {} : { expected_revision })
+      },
+      'ws'
+    );
+  } catch (err) {
+    log('forced click %s.%s failed: %o', target.kind, action, err);
+    answer = { ok: false, code: 'internal_error', message: '' };
+  }
+  const about = { request_id, target, action, pin: pin ?? null };
+  if (!answer.ok) {
+    return {
+      ...about,
+      outcome: 'failed',
+      line: `실패 · ${answer.code}`,
+      steps: [],
+      failure: { step: 'request', reason: answer.code },
+      waiting_for: null
+    };
+  }
+  const { outcome, line, steps, failure, waiting_for } = answer;
+  return { ...about, outcome, line, steps, failure, waiting_for };
 }
 
 /**
@@ -5034,6 +5110,12 @@ export function decorateQueue(
   if (launch_feedback) {
     public_queue.launch_feedback = launch_feedback;
   }
+  const force_waiting = Object.values(source.force_requests ?? {})
+    .filter((record) => record.state === 'queued')
+    .map((record) => record.request_id);
+  if (force_waiting.length > 0) {
+    public_queue.force_waiting = force_waiting;
+  }
   try {
     Object.assign(
       public_queue,
@@ -8119,16 +8201,22 @@ export function handleWorkerQueueReorder(ws, req) {
  * dispatch 루프를 민다.
  *
  * `added_at`은 과거로 내리지 않는다: 그러면 이 기능이 durable 필드를 조작하게
- * 되고, 그 값을 읽는 다른 소비자에게 거짓 진입 시각을 남긴다. 그래서 이 op은
- * 큐를 전혀 쓰지 않고 CAS도 없다 — 되돌릴 durable 변경이 없다.
+ * 되고, 그 값을 읽는 다른 소비자에게 거짓 진입 시각을 남긴다. 유예를 걷는
+ * 일은 큐를 쓰지 않는다.
  *
  * 대기 레인에 없는 bead는 이유를 돌려준다. 유예는 대기 항목만 갖는 상태이므로
  * 그 클릭을 조용히 버리면 `▶ 진행` 세 자리 결함과 같은 모양이 된다.
  *
+ * 이 경로가 그 행을 시작하지 못한다고 답하면(선행, 공급자 보류,
+ * `process_unconfirmed`) 강제 처리기의 `queue_entry.start`가 이어받는다
+ * (worker-force-api §4). 자리·레인 순서·준비를 기다리는 행은 평소 대기로 둔다.
+ * 넘기는 사유는 `FORCED_START_REASONS`에만 있다. 그 사이 대상이 바뀐 클릭과 본
+ * 판본이 없는 클릭은 넘기지 않는다.
+ *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
-export function handleWorkerQueueStartNow(ws, req) {
+export async function handleWorkerQueueStartNow(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
   if (typeof p.bead_id !== 'string' || p.bead_id.length === 0) {
     ws.send(
@@ -8152,27 +8240,67 @@ export function handleWorkerQueueStartNow(ws, req) {
   ].some((/** @type {{ bead_id: string }} */ entry) => {
     return entry.bead_id === p.bead_id;
   });
+  /** @type {ButtonForce|null} */
+  let force = null;
+  /** @type {string|undefined} */
+  let reason = waiting ? undefined : 'not_waiting';
+  if (waiting) {
+    const feedback_id = launchFeedbackId(p.feedback_id);
+    requestStartNow(key, p.bead_id, Date.now());
+    try {
+      await tickWorkerQueue(key, { bead_id: p.bead_id, feedback_id });
+    } catch (err) {
+      log('worker tick after start-now failed for %s: %o', key, err);
+    }
+    const stopped = startCannotGoOn(key, p.bead_id, feedback_id);
+    if (stopped && Number.isSafeInteger(p.expected_revision)) {
+      const store = queueStore();
+      const keys = actionKeys(store.snapshot(key), req.type, p);
+      if (store.actionRevisionMatches(key, p.expected_revision, keys)) {
+        force = await forceFromButton(key, {
+          target: { kind: 'queue_entry', bead_id: p.bead_id },
+          action: 'start'
+        });
+        reason = force.failure?.reason;
+      } else {
+        reason = 'selection_changed';
+      }
+    }
+  }
+  const latest = queueStore().snapshot(key);
   ws.send(
     JSON.stringify(
       makeOk(req, {
-        ok: waiting,
-        reason: waiting ? undefined : 'not_waiting',
-        queue: decorateQueue(key, snapshot)
+        ok: reason === undefined,
+        reason,
+        ...(reason === 'selection_changed' ? { conflict: true } : {}),
+        ...(force ? { force } : {}),
+        queue: decorateQueue(key, latest)
       })
     )
   );
-  if (!waiting) {
-    return;
+  if (force) {
+    fanout(key, latest);
   }
-  requestStartNow(key, p.bead_id, Date.now());
-  Promise.resolve(
-    tickWorkerQueue(key, {
-      bead_id: p.bead_id,
-      feedback_id: launchFeedbackId(p.feedback_id)
-    })
-  ).catch((err) => {
-    log('worker tick after start-now failed for %s: %o', key, err);
-  });
+}
+
+/**
+ * Whether the ordinary start this click asked for ended on a wait it cannot
+ * end itself ({@link FORCED_START_REASONS}). A launch under way and one that
+ * really failed are not that: a second start beside them would only collide.
+ *
+ * @param {string} key
+ * @param {string} bead_id
+ * @param {string|undefined} feedback_id
+ */
+function startCannotGoOn(key, bead_id, feedback_id) {
+  const row = workerLaunchFeedback(key, queueStore().snapshot(key))?.[bead_id];
+  return (
+    row?.operation === 'start' &&
+    row.stage === 'waiting' &&
+    FORCED_START_REASONS.has(row.reason ?? '') &&
+    (feedback_id === undefined || row.feedback_id === feedback_id)
+  );
 }
 
 /**
@@ -8539,12 +8667,36 @@ export async function handleWorkerRepoOperationCancelRunning(ws, req) {
       result = { ok: false, code: 'repo_operation_cancel_failed' };
     }
   }
+  // The coordinator has matched the run by now. What it still turns away is a
+  // record it cannot end the ordinary way.
+  /** @type {ButtonForce|null} */
+  let force = null;
+  const operation = queueStore().snapshot(key).repo_operations[p.operation_id];
+  if (
+    operation?.attempt_id === p.attempt_id &&
+    (result.code === 'repo_operation_held' ||
+      result.code === 'repo_operation_cancel_unsupported')
+  ) {
+    force = await forceFromButton(key, {
+      target: { kind: 'repo_operation', operation_id: p.operation_id },
+      action: 'cancel',
+      pin: {
+        operation_id: p.operation_id,
+        generation: executionGeneration(operation)
+      }
+    });
+    result =
+      force.outcome === 'failed'
+        ? { ok: false, code: force.failure?.reason }
+        : { ok: true };
+  }
   const queue = queueStore().snapshot(key);
   ws.send(
     JSON.stringify(
       makeOk(req, {
         ok: result.ok,
         reason: result.code,
+        ...(force ? { force } : {}),
         ...(result.already_requested ? { already_requested: true } : {}),
         queue: decorateQueue(key, queue)
       })
@@ -9215,9 +9367,13 @@ export async function handleWorkerAttemptRecheckPr(ws, req) {
  * settles it `paused` with a `withdrawn` stamp, takes the bead out of the
  * waiting lanes and gives its claim back — keeping the worktree, branch and
  * session. No CAS: like ⏸ it targets one attempt, and the scheduler re-reads
- * the record it acts on. Reply `{ attempt_id, withdrawn, already_settled,
- * reason }`; an attempt that was already over answers `withdrawn: true,
- * already_settled: true`.
+ * the record it acts on.
+ *
+ * An attempt the withdrawal does not take — parked, waiting for a recovery or
+ * a prerequisite, already continued — is ended by the force handler instead
+ * (worker-force-api §2). The ordinary path goes first because only it leaves
+ * the ⏏ mark the candidate card continues from. Reply `{ attempt_id,
+ * withdrawn, already_settled, reason, force? }`.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -9247,22 +9403,28 @@ export async function handleWorkerAttemptWithdraw(ws, req) {
     log('worker-attempt-withdraw failed for %s/%s: %o', key, p.attempt_id, err);
     result = { ok: false, reason: 'error' };
   }
+  /** @type {ButtonForce|null} */
+  let force = null;
   if (result.ok && typeof bead_id === 'string') {
     recordUserAction(key, bead_id, 'withdraw', '✕ Worker에서 내리기');
+  } else if (!result.ok) {
+    force = await forceFromButton(key, {
+      target: { kind: 'attempt', attempt_id: p.attempt_id },
+      action: 'end'
+    });
   }
   ws.send(
     JSON.stringify(
       makeOk(req, {
         attempt_id: p.attempt_id,
-        withdrawn: result.ok === true,
+        withdrawn: force ? force.outcome !== 'failed' : true,
         already_settled: result.already_settled === true,
-        reason: result.ok ? null : result.reason || null
+        reason: force?.failure?.reason ?? null,
+        ...(force ? { force } : {})
       })
     )
   );
-  if (result.ok) {
-    fanout(key, queueStore().snapshot(key));
-  }
+  fanout(key, queueStore().snapshot(key));
 }
 
 /**
@@ -9270,9 +9432,9 @@ export async function handleWorkerAttemptWithdraw(ws, req) {
  * optional `root_dir`). [지금 재시도] on a `retry_wait` tile (2026-10-01
  * stall-reconcile D9): pulls THIS bead's retry rung to now and runs the due
  * retries; the rung is still spent by the attempt that launches. It is not
- * the retired queue-wide retry-now (ADR UI-a5l2) — no other bead moves.
- * Reply `{ bead_id, retried, reason }`; `no_retry_lineage` when the bead has
- * no rung to pull.
+ * the retired queue-wide retry-now (ADR UI-a5l2) — no other bead moves. A Bead
+ * with no rung left to pull is continued by the force handler
+ * (worker-force-api §3 `resume`). Reply `{ bead_id, retried, reason, force? }`.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -9303,19 +9465,35 @@ export async function handleWorkerAttemptRetryNow(ws, req) {
     log('worker-attempt-retry-now failed for %s/%s: %o', key, p.bead_id, err);
     result = { ok: false, reason: 'error' };
   }
+  const latest_attempt = result.ok
+    ? null
+    : latestImplementationAttempts(queueStore().snapshot(key).attempts).get(
+        p.bead_id
+      );
+  /** @type {ButtonForce|null} */
+  let force = null;
   if (result.ok) {
     recordUserAction(key, p.bead_id, 'retry_now', '[지금 재시도]');
+  } else if (latest_attempt) {
+    force = await forceFromButton(key, {
+      target: { kind: 'attempt', attempt_id: latest_attempt.attempt_id },
+      action: 'resume'
+    });
   }
+  const retried = result.ok || (!!force && force.outcome !== 'failed');
   ws.send(
     JSON.stringify(
       makeOk(req, {
         bead_id: p.bead_id,
-        retried: result.ok === true,
-        reason: result.ok ? null : result.reason || null
+        retried,
+        reason: retried
+          ? null
+          : force?.failure?.reason || result.reason || null,
+        ...(force ? { force } : {})
       })
     )
   );
-  if (result.ok) {
+  if (retried) {
     fanout(key, queueStore().snapshot(key));
   }
 }
@@ -9341,7 +9519,11 @@ export async function handleWorkerAttemptStop(ws, req) {
 
 /**
  * Handle `worker-attempt-resume`. Payload:
- * `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override?, restart? }`.
+ * `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, stop_id?, grant?, exec_override?, restart? }`.
+ * `stop_id` names the stop the click was made on and `grant` is the permission
+ * written for it; both are judged by the scheduler. While a resume is reserved
+ * the reply is `resumed:true` with `pending`: `slot_wait` for a slot or lane,
+ * else `delivery`. A `reason` beside it says what the click did not add.
  * Manually resumes (↻ / paused tile ▶) a paused, failed, or orphaned attempt in
  * its existing worktree (spec §1) under the SAME CAS revision contract as the
  * queue mutations: a stale `expected_revision` replies `conflict:true` with the
@@ -9430,6 +9612,20 @@ export async function handleWorkerAttemptResume(ws, req) {
     typeof p.instructions === 'string' && p.instructions.trim().length > 0
       ? p.instructions.trim()
       : undefined;
+  // A permission is kept as written (UI-npf7 §3); only blanks alone are none.
+  const grant =
+    typeof p.grant === 'string' && p.grant.trim() ? p.grant : undefined;
+  if (
+    (p.stop_id !== undefined &&
+      (typeof p.stop_id !== 'string' || p.stop_id.length === 0)) ||
+    (p.grant !== undefined &&
+      (!grant || grant.length > 4000 || p.stop_id === undefined))
+  ) {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'invalid stop_id or grant'))
+    );
+    return;
+  }
   /** @type {{ exec?:string,runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }|undefined} */
   let exec_override;
   if (p.exec_override !== undefined) {
@@ -9498,7 +9694,7 @@ export async function handleWorkerAttemptResume(ws, req) {
     );
     return;
   }
-  /** @type {{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }} */
+  /** @type {{ ok: boolean, pending?: unknown, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }} */
   let result = { ok: false, reason: 'no_attachment' };
   if (
     p.hub_account_handoff !== undefined &&
@@ -9516,6 +9712,12 @@ export async function handleWorkerAttemptResume(ws, req) {
   }
   try {
     const attempt = current.attempts?.[p.attempt_id];
+    const offer =
+      attempt?.status === 'waiting' &&
+      attempt.cause_detail?.recovery &&
+      attempt.cause_detail.recovery.reason !== 'provider'
+        ? judgeHumanResume(attempt, current)
+        : null;
     result =
       exec_override?.exec !== undefined &&
       (attempt?.status !== 'failed' ||
@@ -9525,38 +9727,72 @@ export async function handleWorkerAttemptResume(ws, req) {
         : p.restart === true &&
             (attempt?.status !== 'failed' || !isRunnerMismatchFailure(attempt))
           ? { ok: false, reason: 'continuation_source_stale' }
-          : attempt?.status === 'waiting' &&
-              attempt.cause_detail?.recovery &&
-              attempt.cause_detail.recovery.reason !== 'provider'
-            ? { ok: false, reason: 'recovery_requires_inquiry' }
-            : await resumeWorkerAttempt(key, p.attempt_id, {
-                continuation: p.continuation,
-                decision_token: p.decision_token,
-                instructions,
-                exec_override,
-                ...(p.hub_account_handoff === true
-                  ? { hub_account_handoff: true }
-                  : {})
-              });
+          : typeof offer === 'string'
+            ? { ok: false, reason: offer }
+            : await resumeWorkerAttempt(
+                key,
+                p.attempt_id,
+                /** @type {any} */ ({
+                  continuation: p.continuation,
+                  decision_token: p.decision_token,
+                  instructions,
+                  exec_override,
+                  ...(p.stop_id ? { stop_id: p.stop_id } : {}),
+                  ...(grant ? { grant } : {}),
+                  ...(p.hub_account_handoff === true
+                    ? { hub_account_handoff: true }
+                    : {})
+                })
+              );
   } catch (err) {
     log('worker-attempt-resume failed for %s/%s: %o', key, p.attempt_id, err);
     result = { ok: false, reason: 'error' };
   }
+  // A plain ▶ the record's state turned away goes on through the force handler
+  // (worker-force-api §3 `resume`). One that carries a choice of its own — an
+  // instruction, another runner, a way to continue, the stop it was made on —
+  // is answered as asked, because going on without the choice is not what was
+  // clicked: a stop that changed since is another one to look at (UI-npf7 §8).
+  const plain =
+    (p.continuation == null || p.continuation === 'auto') &&
+    instructions === undefined &&
+    exec_override === undefined &&
+    p.stop_id === undefined &&
+    p.restart !== true &&
+    p.hub_account_handoff === undefined;
+  const force =
+    !result.ok && !result.continuation_mismatch && plain
+      ? await forceFromButton(key, {
+          target: { kind: 'attempt', attempt_id: p.attempt_id },
+          action: 'resume'
+        })
+      : null;
+  const resumed = !!result.ok || (!!force && force.outcome !== 'failed');
+  const pending =
+    result.ok &&
+    (result.pending === 'slot_wait' || result.pending === 'delivery')
+      ? result.pending
+      : null;
   ws.send(
     JSON.stringify(
       makeOk(req, {
         attempt_id: p.attempt_id,
-        resumed: !!result.ok,
+        resumed,
         conflict: false,
         new_attempt_id: result.attempt_id || null,
-        reason: result.ok ? null : result.reason || null,
+        // A reservation can stand while the text of this click did not join it.
+        reason: resumed
+          ? (pending && result.reason) || null
+          : force?.failure?.reason || result.reason || null,
+        ...(pending ? { pending } : {}),
         continuation_mismatch: result.continuation_mismatch || null,
         ...(result.route_change ? { route_change: result.route_change } : {}),
-        fallback: result.fallback || null
+        fallback: result.fallback || null,
+        ...(force ? { force } : {})
       })
     )
   );
-  if (result.ok) {
+  if (resumed) {
     // Push a fresh snapshot so the new running tile appears immediately.
     fanout(key, /** @type {any} */ (queueStore().snapshot(key)));
   }
@@ -9596,6 +9832,10 @@ function replyMergeQueue(ws, req, workspace_key, result, extra = {}) {
 }
 
 /**
+ * Handle `worker-merge-direct`: [머지] on the PR and commit the card shows. The
+ * force handler merges past the Worker's own holds; the merge queue is still
+ * the only caller of GitHub.
+ *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
@@ -9630,26 +9870,43 @@ export async function handleWorkerMergeDirect(ws, req) {
   if (key === null) {
     return;
   }
-  const before = queueStore().snapshot(key).merge_queue?.length || 0;
-  const result = await enqueueWorkerDirectMerge(key, {
-    ...p,
+  const store = queueStore();
+  if (!store.actionRevisionMatches(key, revisionOf(p), targetKeys(p.bead_id))) {
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          bead_id: p.bead_id,
+          applied: false,
+          conflict: true,
+          reason: 'selection_changed',
+          queue: decorateQueue(key, store.snapshot(key))
+        })
+      )
+    );
+    return;
+  }
+  const force = await forceFromButton(key, {
+    target: { kind: 'pr_wait', bead_id: p.bead_id },
+    action: 'merge',
+    pin: { pr_number: p.pr_number, head_sha: p.head_sha },
     expected_revision: revisionOf(p)
   });
-  if (result.ok) {
-    recordUserAction(
-      key,
-      p.bead_id,
-      'merge_queue_add',
-      '[머지] 클릭 · 리뷰·머지 전 검증 생략'
-    );
-  }
-  replyMergeQueue(ws, req, key, result, {
-    bead_id: p.bead_id,
-    reason: result.reason,
-    queued: result.ok
-      ? Math.max(0, result.queue.merge_queue.length - before)
-      : 0
-  });
+  const latest = /** @type {any} */ (store.snapshot(key));
+  // Cancelled or shelved while GitHub was read: a new choice, not a failure.
+  const conflict = force.failure?.reason === 'selection_changed';
+  ws.send(
+    JSON.stringify(
+      makeOk(req, {
+        bead_id: p.bead_id,
+        applied: force.outcome !== 'failed',
+        conflict,
+        reason: force.failure?.reason ?? null,
+        ...(conflict ? {} : { force }),
+        queue: decorateQueue(key, latest)
+      })
+    )
+  );
+  fanout(key, latest);
 }
 
 /**
@@ -10904,42 +11161,71 @@ export async function handleWorkerDiscard(ws, req) {
   if (key === null) {
     return;
   }
-  // A failed Bead discard's retry is that row's `[워커로 이어가기]`
-  // (UI-18a5 §3.2); a stale-work backup keeps its own words.
-  const retried = /** @type {any} */ (
-    p.operation_id == null
-      ? null
-      : queueStore().snapshot(key).discard_operations?.[p.operation_id]
-  );
+  const current = queueStore().snapshot(key);
+  const attempt_id =
+    p.attempt_id ??
+    latestImplementationAttempts(current.attempts).get(p.bead_id)?.attempt_id;
   /** @type {any} */
   let result;
-  try {
-    result = await discardWorkerBead(key, {
-      bead_id: p.bead_id,
-      ...(p.attempt_id == null ? {} : { attempt_id: p.attempt_id }),
-      ...(p.operation_id == null ? {} : { operation_id: p.operation_id }),
-      expected_revision: p.expected_revision
-    });
-  } catch (err) {
-    log('worker-discard failed for %s/%s: %o', key, p.bead_id, err);
-    result = { ok: false, reason: 'error' };
+  /** @type {ButtonForce|null} */
+  let force = null;
+  // The Bead alone decides which attempt is discarded, so a click that names
+  // another Bead's attempt was made on something else than it says.
+  if (
+    p.expected_revision !== current.revision ||
+    (p.operation_id != null
+      ? current.discard_operations[p.operation_id]?.bead_id !== p.bead_id
+      : p.attempt_id != null &&
+        current.attempts[p.attempt_id]?.bead_id !== p.bead_id)
+  ) {
+    result = { ok: false, conflict: true, reason: 'selection_changed' };
+  } else if (p.operation_id != null || attempt_id) {
+    force = await forceFromButton(
+      key,
+      p.operation_id != null
+        ? {
+            target: { kind: 'discard', operation_id: p.operation_id },
+            action: 'finish'
+          }
+        : { target: { kind: 'attempt', attempt_id }, action: 'discard' }
+    );
+    result = {
+      ok: force.outcome !== 'failed',
+      operation_id:
+        p.operation_id ??
+        Object.values(queueStore().snapshot(key).discard_operations)
+          .filter(
+            (item) =>
+              item.bead_id === p.bead_id &&
+              !Object.hasOwn(current.discard_operations, item.operation_id)
+          )
+          .at(-1)?.operation_id,
+      // What a discard that is not over waits for is its last step's reason.
+      pending:
+        force.outcome === 'started' ? force.steps.at(-1)?.reason : undefined,
+      reason: force.failure?.reason ?? null
+    };
+  } else {
+    // A PR nobody ran an attempt for has no record to force; the coordinator
+    // discards the row itself.
+    try {
+      result = await discardWorkerBead(key, {
+        bead_id: p.bead_id,
+        expected_revision: p.expected_revision
+      });
+    } catch (err) {
+      log('worker-discard failed for %s/%s: %o', key, p.bead_id, err);
+      result = { ok: false, reason: 'error' };
+    }
+    recordUserAction(
+      key,
+      p.bead_id,
+      'discard',
+      result.ok === false
+        ? `[폐기] 클릭 · 실패: ${result.reason || 'unknown'}`
+        : '[폐기] 클릭'
+    );
   }
-  const failure = result.ok === false ? result.reason || 'unknown' : null;
-  if (failure) {
-    log('worker-discard refused for %s/%s: %s', key, p.bead_id, failure);
-  }
-  const action_label =
-    retried &&
-    typeof retried.last_error === 'string' &&
-    retried.kind !== 'stale_work_backup_fresh'
-      ? '[워커로 이어가기] 클릭'
-      : '[폐기] 클릭';
-  recordUserAction(
-    key,
-    p.bead_id,
-    'discard',
-    failure ? `${action_label} · 거부: ${failure}` : action_label
-  );
   const queue = /** @type {any} */ (queueStore().snapshot(key));
   const accepted = typeof result.operation_id === 'string';
   const operation = accepted
@@ -10971,11 +11257,12 @@ export async function handleWorkerDiscard(ws, req) {
         phase,
         reason: result.reason || null,
         receipt,
+        ...(force ? { force } : {}),
         queue: decorateQueue(key, queue)
       })
     )
   );
-  if (accepted) {
+  if (accepted || force) {
     fanout(key, queue);
   }
 }
@@ -11010,14 +11297,11 @@ export async function handleWorkerDiscardAbandon(ws, req) {
   if (key === null) {
     return;
   }
-  const current = /** @type {any} */ (queueStore().snapshot(key));
-  const operation = current.discard_operations?.[p.operation_id];
-  const last_error =
-    operation?.bead_id === p.bead_id && typeof operation.last_error === 'string'
-      ? operation.last_error
-      : null;
-  recordUserAction(key, p.bead_id, 'discard_abandon', '[폐기 포기] 클릭');
-  if (revisionOf(p) !== current.revision) {
+  const current = queueStore().snapshot(key);
+  if (
+    revisionOf(p) !== current.revision ||
+    current.discard_operations[p.operation_id]?.bead_id !== p.bead_id
+  ) {
     ws.send(
       JSON.stringify(
         makeOk(req, {
@@ -11025,7 +11309,7 @@ export async function handleWorkerDiscardAbandon(ws, req) {
           operation_id: p.operation_id,
           abandoned: false,
           conflict: true,
-          reason: null,
+          reason: 'selection_changed',
           resume: null,
           queue: decorateQueue(key, current)
         })
@@ -11033,43 +11317,21 @@ export async function handleWorkerDiscardAbandon(ws, req) {
     );
     return;
   }
-  /** @type {{ ok: boolean, reason?: string|null, resume?: 'continued'|'gone'|'recycled'|null }} */
-  let result = { ok: false, reason: 'no_attachment' };
-  try {
-    result = await abandonWorkerDiscard(key, {
-      bead_id: p.bead_id,
-      operation_id: p.operation_id
-    });
-  } catch (err) {
-    log('worker discard abandon failed for %s/%s: %o', key, p.bead_id, err);
-    result = { ok: false, reason: 'error' };
-  }
+  const force = await forceFromButton(key, {
+    target: { kind: 'discard', operation_id: p.operation_id },
+    action: 'abandon'
+  });
   const latest = /** @type {any} */ (queueStore().snapshot(key));
-  if (result.ok === true) {
-    try {
-      queueStore().recordTimelineEvent(key, {
-        bead_id: p.bead_id,
-        kind: 'user_action',
-        seq: `discard_abandoned:${latest.revision}`,
-        summary: `폐기 포기 — 폐기 미수행 (원인: ${last_error})`
-      });
-    } catch (err) {
-      log(
-        'discard-abandoned timeline record failed for %s: %o',
-        p.bead_id,
-        err
-      );
-    }
-  }
   ws.send(
     JSON.stringify(
       makeOk(req, {
         bead_id: p.bead_id,
         operation_id: p.operation_id,
-        abandoned: result.ok === true,
+        abandoned: force.outcome === 'applied',
         conflict: false,
-        reason: result.ok ? null : result.reason || null,
-        resume: result.resume ?? null,
+        reason: force.failure?.reason ?? null,
+        resume: latest.discard_operations[p.operation_id]?.abandon_resume,
+        force,
         queue: decorateQueue(key, latest)
       })
     )
@@ -11207,9 +11469,9 @@ export async function handleWorkerReviseApprove(ws, req) {
 /**
  * Handle `worker-pr-wait-settle`. Payload: `{ bead_id, expected_revision }`.
  *
- * [완료로 내리기] (UI-sdcc): a stale click is refused before any GitHub read;
- * the PR actions owner re-confirms the merge and every local refusal. A
- * settled row records one `user_action` naming the stop it ended.
+ * [완료로 내리기] (UI-sdcc): a stale click asks for a new choice before any
+ * GitHub read. The force handler clears what stands in the way and confirms
+ * the merge again (worker-force-api §3 `settle`).
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -11243,33 +11505,19 @@ export async function handleWorkerPrWaitSettle(ws, req) {
     );
     return;
   }
-  /** @type {{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }} */
-  let result = { ok: false, reason: 'no_attachment' };
-  try {
-    result = await settleWorkerPrWait(key, p.bead_id);
-  } catch (err) {
-    log('worker pr-wait settle failed for %s/%s: %o', key, p.bead_id, err);
-    result = { ok: false, reason: 'error' };
-  }
-  if (result.ok) {
-    const stopped = result.stopped
-      ? ` — 멈췄던 정리: ${result.stopped.step} · ${result.stopped.reason}`
-      : '';
-    recordUserAction(
-      key,
-      p.bead_id,
-      'pr_wait_settle',
-      `[완료로 내리기] 클릭${stopped}`
-    );
-  }
+  const force = await forceFromButton(key, {
+    target: { kind: 'pr_wait', bead_id: p.bead_id },
+    action: 'settle'
+  });
   const latest = /** @type {any} */ (queueStore().snapshot(key));
   ws.send(
     JSON.stringify(
       makeOk(req, {
         bead_id: p.bead_id,
-        settled: result.ok === true,
+        settled: force.outcome === 'applied',
         conflict: false,
-        reason: result.ok ? null : result.reason || null,
+        reason: force.failure?.reason ?? null,
+        force,
         queue: decorateQueue(key, latest)
       })
     )
@@ -11278,10 +11526,149 @@ export async function handleWorkerPrWaitSettle(ws, req) {
 }
 
 /**
+ * Handle `list-worker-force-targets` (worker-force-api §4). Payload
+ * `{ subject?, root_dir? }`. The window sends back the `revision` it was drawn
+ * from, which is what its request's change check compares.
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export function handleListWorkerForceTargets(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  const key = targetWorkspaceOf(ws, p);
+  const subject =
+    p.subject === undefined ? undefined : parseForceSubject(p.subject);
+  if (key === null || subject === null) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'bad_request',
+          'payload takes { subject?: { kind, … }, root_dir? } of an available workspace'
+        )
+      )
+    );
+    return;
+  }
+  ws.send(JSON.stringify(makeOk(req, forceWindowOf(key, subject ?? null))));
+}
+
+/**
+ * Whether the record a forced click was made on is still the one its window
+ * showed: by the queue's own change history, and for the records that history
+ * does not follow by the identity the option carried. A click that can be
+ * compared with neither does not stand. A target that names nothing is the
+ * request's own fault, answered as such.
+ *
+ * @param {string} key
+ * @param {Queue} queue
+ * @param {any} p
+ */
+function forcedClickStands(key, queue, p) {
+  const target = normalizeForceTarget(p.target);
+  if (target === null) {
+    return true;
+  }
+  const seen = forceTargetSeen(
+    queue,
+    target,
+    getWorkerRuntime().externalWaitStore.get(key, target.wait_id ?? '')
+  );
+  const keys = actionKeys(queue, 'worker-force', p);
+  return (
+    (seen !== null || keys.length > 0) &&
+    (seen === null || p.seen === seen) &&
+    (keys.length === 0 ||
+      queueStore().actionRevisionMatches(key, p.expected_revision, keys))
+  );
+}
+
+/**
+ * Handle `worker-force` (worker-force-api §1): one forced request from a
+ * person's click.
+ *
+ * The click keeps the ordinary per-target change check: one that arrives after
+ * its target was cancelled or replaced answers `selection_changed` and asks
+ * for a new choice, and so does one taken back while it was being worked on.
+ * A request id the store already knows skips the check, because the revision
+ * it was sent with moved when that very request ran.
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export async function handleWorkerForce(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  const key = targetWorkspaceOf(ws, p);
+  if (key === null) {
+    ws.send(
+      JSON.stringify(
+        makeError(
+          req,
+          'bad_request',
+          'payload.root_dir must be an absolute path in the available workspace list'
+        )
+      )
+    );
+    return;
+  }
+  const store = queueStore();
+  const current = store.snapshot(key);
+  const askAgain = () => {
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          applied: false,
+          conflict: true,
+          reason: 'selection_changed',
+          queue: decorateQueue(key, store.snapshot(key))
+        })
+      )
+    );
+  };
+  if (
+    p.actor?.kind === 'click' &&
+    !Object.hasOwn(current.force_requests, String(p.request_id))
+  ) {
+    if (!Number.isInteger(p.expected_revision)) {
+      ws.send(
+        JSON.stringify(
+          makeError(req, 'bad_request', 'a click requires expected_revision')
+        )
+      );
+      return;
+    }
+    if (!forcedClickStands(key, current, p)) {
+      askAgain();
+      return;
+    }
+  }
+  const answer = await forceWorker(key, p, 'ws');
+  if (!answer.ok) {
+    ws.send(
+      JSON.stringify(
+        makeError(req, 'bad_request', answer.message, { code: answer.code })
+      )
+    );
+    return;
+  }
+  if (answer.failure?.reason === 'selection_changed') {
+    askAgain();
+    return;
+  }
+  const queue = /** @type {any} */ (store.snapshot(key));
+  ws.send(
+    JSON.stringify(makeOk(req, { ...answer, queue: decorateQueue(key, queue) }))
+  );
+  fanout(key, queue);
+}
+
+/**
  * Handle `worker-cleanup-retry`. Payload: `{ bead_id, expected_revision, deploy_retry? }`.
- * The queue revision is checked before attachment lookup so a stale click has
- * no action-side effects. The attachment remains a thin route to the canonical
- * `prActions.retryCleanup()` owner.
+ * The queue revision and the operation the card showed are checked before
+ * anything runs, so a stale click has no action-side effects. [배포 재시도] and
+ * [정리 재시도] run the cleanup again, [배포 없이 정리] and [검증 없이 정리] skip
+ * the operation they name, both through the force handler (worker-force-api
+ * §4).
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -11300,108 +11687,135 @@ export async function handleWorkerCleanupRetry(ws, req) {
   if (key === null) {
     return;
   }
-  const current = /** @type {any} */ (queueStore().snapshot(key));
-  if (revisionOf(p) !== current.revision) {
+  const seen = queueStore().snapshot(key);
+  const shown =
+    revisionOf(p) === seen.revision && (await showsStop(seen, key, p));
+  const current = queueStore().snapshot(key);
+  if (!shown || current.revision !== seen.revision) {
     ws.send(
       JSON.stringify(
         makeOk(req, {
           bead_id: p.bead_id,
           retried: false,
           conflict: true,
-          pending: false,
-          cleanup_step: null,
-          reason: null,
+          reason: 'selection_changed',
           queue: decorateQueue(key, current)
         })
       )
     );
     return;
   }
-  /** @type {{ ok: boolean, pending?: boolean, step?: string|null, reason?: string|null }} */
-  let result = { ok: false, reason: 'no_attachment' };
-  try {
-    const stop = current.cleanup_failed?.[p.bead_id];
-    if (p.skip_failure !== undefined) {
-      const pin = p.skip_failure;
-      result =
-        !isFailureSkip(pin) ||
-        pin.bead_id !== p.bead_id ||
-        p.deploy_retry !== undefined
-          ? { ok: false, reason: 'skip_failure_stale' }
-          : await retryWorkerCleanup(key, p.bead_id, {
-              expected_revision: current.revision,
-              skip_failure: pin
-            });
-    } else if (p.deploy_retry !== undefined) {
-      const pin = p.deploy_retry;
-      if (
-        pin?.step !== 'repo_operations' ||
-        ![pin.operation_id, pin.target_base].every(
-          (value) => typeof value === 'string' && value.length > 0
-        ) ||
-        ![pin.merge_sha, pin.target_sha].every(
-          (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)
-        )
-      ) {
-        result = { ok: false, reason: 'deploy_retry_stale' };
-      } else {
-        result = await retryWorkerCleanup(key, p.bead_id, {
-          expected_revision: current.revision,
-          deploy_retry: pin
-        });
-      }
-    } else if (
-      stop?.step === 'repo_operations' &&
-      (stop.deploy_operation_id || stop.reason === 'condition_wait')
-    ) {
-      result = await retryWorkerCleanup(key, p.bead_id, {
-        expected_revision: current.revision
-      });
-    } else {
-      result = await retryWorkerCleanup(key, p.bead_id);
-    }
-  } catch (err) {
-    log('worker cleanup retry failed for %s/%s: %o', key, p.bead_id, err);
-    result = { ok: false, reason: 'error' };
-  }
-  recordUserAction(
+  const force = await forceFromButton(
     key,
-    p.bead_id,
-    'cleanup_retry',
     p.skip_failure
-      ? p.skip_failure.stage === 'deploy'
-        ? '[배포 없이 정리] 클릭'
-        : '[검증 없이 정리] 클릭'
-      : p.deploy_retry
-        ? '[배포 재시도] 클릭'
-        : '[정리 재시도] 클릭'
+      ? {
+          target: {
+            kind: 'bead',
+            bead_id: p.bead_id,
+            operation_id: p.skip_failure.operation_id
+          },
+          action: 'skip'
+        }
+      : { target: { kind: 'cleanup', bead_id: p.bead_id }, action: 'run' }
   );
   const latest = /** @type {any} */ (queueStore().snapshot(key));
   ws.send(
     JSON.stringify(
       makeOk(req, {
         bead_id: p.bead_id,
-        retried: result.ok === true,
-        outcome: result.ok
-          ? result.pending
-            ? 'pending'
-            : 'succeeded'
-          : result.reason === 'condition_wait'
-            ? 'condition_wait'
-            : result.reason === 'error'
-              ? 'unknown'
-              : result.step
-                ? 'failed'
-                : 'refused',
+        retried: force.outcome !== 'failed',
         conflict: false,
-        pending: result.pending === true,
-        cleanup_step: result.step || null,
-        reason: result.ok ? null : result.reason || null,
+        reason: force.failure?.reason ?? null,
+        force,
         queue: decorateQueue(key, latest)
       })
     )
   );
   fanout(key, latest);
+}
+
+/**
+ * Whether the stop a cleanup click was made on is still what it showed.
+ *
+ * [배포 재시도] names the failed deployment, by the end of its retry chain: the
+ * card follows retries that the stop recorded before them does not. A click
+ * that names none may not start a deployment, so on a stopped deployment it
+ * holds only once that one has succeeded and the rest of the cleanup is what is
+ * left (UI-8cmu). Every other stop is bound by the revision alone.
+ *
+ * @param {Queue} queue
+ * @param {string} key
+ * @param {any} payload
+ * @returns {Promise<boolean>}
+ */
+async function showsStop(queue, key, payload) {
+  const { bead_id, skip_failure, deploy_retry } = payload;
+  if (skip_failure !== undefined) {
+    return (
+      deploy_retry === undefined &&
+      isFailureSkip(skip_failure) &&
+      isDeepStrictEqual(
+        cleanupSkip(queue, bead_id, workerRepoId(key) ?? key),
+        skip_failure
+      )
+    );
+  }
+  const stop = queue.cleanup_failed[bead_id];
+  const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
+  const stopped_id = stop?.deploy_operation_id ?? '';
+  if (deploy_retry === undefined) {
+    return (
+      stop?.step !== 'repo_operations' ||
+      (stop.reason !== 'condition_wait' &&
+        (!stopped_id ||
+          queue.repo_operations[stopped_id]?.state === 'cancelled')) ||
+      (await deployedSince(queue, key, stopped_id, row))
+    );
+  }
+  const { operation_id, step, target_base, target_sha, merge_sha } =
+    deploy_retry ?? {};
+  const operation = queue.repo_operations[operation_id];
+  return (
+    stop?.step === step &&
+    retryTipOf(queue.repo_operations, stopped_id) === operation_id &&
+    operation?.state === 'failed' &&
+    operation.target_base === target_base &&
+    operation.target_sha === target_sha &&
+    row?.merge_sha === merge_sha
+  );
+}
+
+/**
+ * Whether the deployment a row's cleanup stopped at has succeeded since, by the
+ * coordinator's own evidence. One that cannot be judged has not. With no Worker
+ * attached there is nobody to ask, and the click fails on that instead.
+ *
+ * @param {Queue} queue
+ * @param {string} key
+ * @param {string} operation_id
+ * @param {Queue['pr_wait'][number]|undefined} row
+ * @returns {Promise<boolean>}
+ */
+async function deployedSince(queue, key, operation_id, row) {
+  const coordinator = workerRepoOperationCoordinator(key);
+  if (!coordinator) {
+    return true;
+  }
+  const operation = queue.repo_operations[operation_id];
+  if (!operation || !row?.merge_sha) {
+    return false;
+  }
+  try {
+    const evidence = await coordinator.deploymentEvidence(operation_id, {
+      bead_id: row.bead_id,
+      target_base: operation.target_base,
+      merged_sha: row.merge_sha
+    });
+    return evidence.state === 'succeeded';
+  } catch (err) {
+    log('deployment evidence unreadable for %s/%s: %o', key, operation_id, err);
+    return false;
+  }
 }
 
 /**

@@ -15,8 +15,10 @@ export const KILL_GRACE_MS = 5_000;
  * the script leader exits. A bare group number cannot authorize KILL.
  *
  * @param {number} pgid
+ * @param {boolean} [strict] - Throw when the processes cannot be listed, for a
+ * caller to whom an empty list proves that nothing is left.
  */
-export function groupMembers(pgid) {
+export function groupMembers(pgid, strict = false) {
   /** @type {Array<{pid: number, started_at: number}>} */
   const members = [];
   try {
@@ -43,14 +45,17 @@ export function groupMembers(pgid) {
         });
       }
     }
-  } catch {
+  } catch (err) {
+    if (strict) {
+      throw err;
+    }
     // No additional witness. The leader can still authorize signals.
   }
   return members;
 }
 
 /**
- * @param {{child: import('node:child_process').ChildProcess, kind: 'verify'|'deploy', script_start: number, timeout_ms: number, repo: string, term_grace_ms?: number, settle: (code: number|null, signal: NodeJS.Signals|null, timed_out: boolean, cleanup_unconfirmed: boolean) => void}} input
+ * @param {{child: import('node:child_process').ChildProcess, kind: 'verify'|'deploy', script_start: number, timeout_ms: number, repo: string, term_grace_ms?: number, sinceSeatWait?: () => number|null, settle: (code: number|null, signal: NodeJS.Signals|null, timed_out: boolean, cleanup_unconfirmed: boolean) => void}} input
  */
 export function watchProgress(input) {
   const { child, timeout_ms, settle } = input;
@@ -201,16 +206,35 @@ export function watchProgress(input) {
     return true;
   }
 
+  /**
+   * Waiting for a host seat is neither progress nor silence. Look for it only
+   * once the limit has passed, then count from the start of the check.
+   */
+  function silent() {
+    const now = performance.now();
+    if (now < deadline) {
+      return false;
+    }
+    const waited = input.sinceSeatWait?.() ?? null;
+    if (waited !== null) {
+      deadline = Math.max(deadline, now - waited + timeout_ms);
+    }
+    return now >= deadline;
+  }
+
   function arm() {
     clearTimeout(timer);
     if (settled || paused || timed_out || cancelled) {
       return;
     }
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) {
+    if (silent()) {
       expire();
     } else {
-      timer = setTimeout(arm, Math.min(2_147_483_647, Math.ceil(remaining)));
+      const remaining = deadline - performance.now();
+      timer = setTimeout(
+        arm,
+        Math.min(2_147_483_647, Math.max(0, Math.ceil(remaining)))
+      );
     }
   }
 
@@ -219,8 +243,7 @@ export function watchProgress(input) {
     if (settled || timed_out || cancelled || result) {
       return;
     }
-    const now = performance.now();
-    if (!paused && now >= deadline) {
+    if (!paused && silent()) {
       expire();
       return;
     }
@@ -254,7 +277,7 @@ export function watchProgress(input) {
     }
     sequence = next;
     releaseObserver();
-    deadline = now + timeout_ms;
+    deadline = performance.now() + timeout_ms;
     arm();
   }
 
@@ -280,7 +303,7 @@ export function watchProgress(input) {
     result = { code, signal };
     // The timer can run after an exit callback for an already expired budget.
     // Only expiration requires the entire group to disappear.
-    if (!timed_out && !cancelled && !paused && performance.now() >= deadline) {
+    if (!timed_out && !cancelled && !paused && silent()) {
       expire();
     } else if ((!timed_out && !cancelled) || gone()) {
       finish(false);

@@ -11,13 +11,17 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, onTestFinished, test } from 'vitest';
+import { discoverCodexChildFiles } from '../codex-children/reader.js';
+import { createSessionRefTranscript } from '../session-ref-transcript.js';
 import {
+  REVIEW_HEAD,
   REVIEW_KEY,
   REVIEW_LAUNCH,
   REVIEW_MODEL,
   REVIEW_RUN,
   codexAgyReviewFixture,
-  codexCommand
+  codexCommand,
+  writeCodexRollouts
 } from './fixture-codex-agy-review.js';
 import {
   agyReviewRetryOutcome,
@@ -283,6 +287,247 @@ test('discards the outer limit when a structured wait reports the same run succe
   });
 
   expect(outage).toBeNull();
+});
+
+const RELAY_AT = Date.UTC(2026, 11, 1, 3);
+
+/**
+ * A review whose start and wait commands exist only in relay subagent threads.
+ *
+ * @param {{result?: Record<string, unknown>, children?: (events: any[]) => Record<string, {at?: number, parent?: string, events: any[]}>}} [options]
+ */
+function relayedCodexReview(options = {}) {
+  const fixture = boundCodexReview();
+  const { raw, run_dir, manifest } = fixture;
+  if (options.result) {
+    writeFileSync(
+      path.join(run_dir, 'result.json'),
+      JSON.stringify({ ...manifest, ...options.result })
+    );
+  }
+  const relayed = raw.splice(1, 3);
+  const sessions_root = path.join(path.dirname(run_dir), 'sessions');
+  writeCodexRollouts(sessions_root, {
+    root: 'root-thread',
+    at: RELAY_AT,
+    children: options.children?.(relayed) ?? { relay: { events: relayed } }
+  });
+  return {
+    ...fixture,
+    relayed,
+    source: {
+      ...fixture.source,
+      relay: {
+        root_thread_id: 'root-thread',
+        sessions_root,
+        started_at: RELAY_AT - 60_000,
+        ended_at: RELAY_AT + 60_000,
+        discover: discoverCodexChildFiles,
+        transcript: createSessionRefTranscript
+      }
+    }
+  };
+}
+
+/** @returns {any} */
+function parentCodexLimit() {
+  return codexCommand('poll codex-bridge', {
+    terminal: true,
+    live: false,
+    bridge_result: {
+      transport: 'codex_runner_bridge',
+      error_code: 'usage_limit',
+      limit_kind: 'workspace_credits',
+      account_number: 2,
+      requested_model: 'gpt-6-astra'
+    }
+  });
+}
+
+test('finds the account limit of a review a relay subagent started', () => {
+  const { raw, source } = relayedCodexReview();
+
+  const outage = classifyCodexProviderRecoveryOutage({
+    raw,
+    agy_review_source: source
+  });
+
+  expect(outage?.leaf).toMatchObject({
+    runner: 'agy',
+    account_key: REVIEW_KEY,
+    requested_model: REVIEW_MODEL,
+    limit_kind: 'gemini-individual',
+    request: { launch_id: REVIEW_LAUNCH, checkout_head: REVIEW_HEAD }
+  });
+});
+
+test('follows one relayed review across a replacement relay subagent', () => {
+  const { raw, source } = relayedCodexReview({
+    children: ([start, ...waits]) => ({
+      'a-resume': { at: RELAY_AT + 1000, events: waits },
+      relay: { events: [start] }
+    })
+  });
+
+  const evidence = codexAgyReviewEvidence(raw, source);
+
+  expect(evidence.state).toBe('ready');
+});
+
+test.each([
+  ['before this attempt', { at: RELAY_AT - 120_000 }],
+  ['after this attempt', { at: RELAY_AT + 120_000 }],
+  ['under another root thread', { parent: 'another-root' }]
+])('ignores a relay subagent that ran %s', (_name, child) => {
+  const { raw, source } = relayedCodexReview({
+    children: (events) => ({ relay: { ...child, events } })
+  });
+
+  const evidence = codexAgyReviewEvidence(raw, source);
+
+  expect(evidence.state).toBe('none');
+});
+
+test.each(['attempt', 'launch'])(
+  'rejects a relayed outer review bound to another %s',
+  (change) => {
+    const { raw, source, run_dir, request } = relayedCodexReview(
+      change === 'launch' ? { result: { launch_id: 'other' } } : {}
+    );
+    if (change === 'attempt') {
+      writeFileSync(
+        path.join(run_dir, 'request.json'),
+        JSON.stringify({
+          ...request,
+          receipt_binding: {
+            ...request.receipt_binding,
+            attempt_id: 'another-attempt'
+          }
+        })
+      );
+    }
+
+    const evidence = codexAgyReviewEvidence(raw, source);
+
+    expect(evidence).toEqual({
+      state: 'invalid',
+      launch_id: REVIEW_LAUNCH,
+      uncertain_start_at: -1
+    });
+  }
+);
+
+test('prefers a review the parent started over a relayed one', () => {
+  const { raw, relayed, envelope, source } = relayedCodexReview({
+    children: ([start, wait]) => ({
+      relay: {
+        events: [
+          codexCommand(start.item.command, {
+            ...JSON.parse(start.item.aggregated_output.split('\n').at(-1)),
+            launch_id: 'B1-impl-review-r2',
+            run_id: '6a97fce4-12df-44a1-bf6a-9a7fb1b8593e'
+          }),
+          wait
+        ]
+      }
+    })
+  });
+  raw.splice(1, 0, ...relayed);
+
+  const evidence = codexAgyReviewEvidence(raw, source);
+
+  expect(evidence).toMatchObject({
+    state: 'ready',
+    launch_id: envelope.launch_id,
+    last_observed_at: 2
+  });
+});
+
+test('finds a relayed review after the parent started an Agy run of another kind', () => {
+  const { raw, relayed, envelope, source } = relayedCodexReview();
+  raw.splice(
+    1,
+    0,
+    codexCommand(relayed[0].item.command, {
+      ...envelope,
+      launch_id: 'B1-implement-unit-01',
+      run_id: '6a97fce4-12df-44a1-bf6a-9a7fb1b8593e'
+    })
+  );
+
+  const evidence = codexAgyReviewEvidence(raw, source);
+
+  expect(evidence).toMatchObject({ state: 'ready', launch_id: REVIEW_LAUNCH });
+});
+
+test('discards a relayed limit when the parent observes the same run succeeded', () => {
+  const { raw, source, manifest, envelope } = relayedCodexReview();
+  raw.splice(
+    1,
+    0,
+    codexCommand(
+      `python3 /tools/outer_lifecycle.py status --run-id ${REVIEW_RUN}`,
+      {
+        ...envelope,
+        state: 'result_ready',
+        terminal: true,
+        live: false,
+        bridge_result: {
+          ...manifest,
+          error_code: null,
+          actual_model: REVIEW_MODEL
+        }
+      }
+    )
+  );
+
+  const outage = classifyCodexProviderRecoveryOutage({
+    raw,
+    agy_review_source: source
+  });
+
+  expect(outage).toBeNull();
+});
+
+test.each([
+  ['succeeded', { error_code: null }],
+  ['cannot be attributed', { launch_id: 'other' }],
+  ['has no result yet', null]
+])(
+  'keeps a structured Codex limit of the parent when a relayed review %s',
+  (_name, result) => {
+    const { raw, run_dir, source } = relayedCodexReview({
+      result: result ?? {}
+    });
+    if (!result) {
+      rmSync(path.join(run_dir, 'result.json'));
+      rmSync(path.join(run_dir, 'exit.json'), { force: true });
+    }
+    raw.splice(1, 0, parentCodexLimit());
+
+    const outage = classifyCodexProviderRecoveryOutage({
+      raw,
+      agy_review_source: source
+    });
+
+    expect(outage?.leaf).toMatchObject({ runner: 'codex', account_number: 2 });
+  }
+);
+
+test('records the relayed result for the reserved retry launch', () => {
+  const { raw, source } = relayedCodexReview({
+    result: {
+      error_code: null,
+      actual_model: REVIEW_MODEL,
+      structured_output: { verdict: 'APPROVE' }
+    }
+  });
+
+  const outcomes = [REVIEW_LAUNCH, 'B1-impl-review-r2'].map((launch) =>
+    agyReviewRetryOutcome(raw, launch, REVIEW_MODEL, source, REVIEW_KEY)
+  );
+
+  expect(outcomes).toEqual(['completed', 'unknown']);
 });
 
 /**

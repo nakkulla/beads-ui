@@ -25,6 +25,13 @@ import { acquireDeployLock } from './deploy-lock.js';
 import { SUMMARY_MAX_CHARS, scriptSummary } from './failure-class.js';
 import { repoOperationFacts } from './failure-incident-lines.js';
 import {
+  borrowsPatchedSuccess,
+  forcedLinkOf,
+  forcedPast,
+  provenSuccess
+} from './force/forced-links.js';
+import { createForcedOperations } from './forced-operations.js';
+import {
   FOREIGN_CANDIDATE_OWNER_SUFFIX,
   foreignCandidateCommonDir,
   foreignCandidateOwnerPath,
@@ -47,6 +54,7 @@ import { describePrVerification } from './pr-verification-display.js';
 import { DEFAULT_START_TOLERANCE_MS } from './process-controller.js';
 import {
   activeFollowupRecheck,
+  heldWithoutBead,
   nextExplicitManualRun,
   normalizeDeployRestart,
   validSubjectDelivery
@@ -74,6 +82,7 @@ import {
 import {
   conditionWaitSchedule,
   conditionWaitState,
+  manualVerifyOperationId,
   normalizeScriptRetry,
   resolutionAccess,
   scriptRetryApplicable,
@@ -83,6 +92,7 @@ import { progressGrant } from './verification-progress.js';
 import {
   WAIT_LIMIT_MS,
   readPressure,
+  sinceSeatWait,
   supportsPressure
 } from './verification-records.js';
 import {
@@ -256,7 +266,7 @@ function retrySuccessorOf(operations, operation_id) {
  * @param {string} operation_id
  * @returns {string}
  */
-function retryTipOf(operations, operation_id) {
+export function retryTipOf(operations, operation_id) {
   const seen = new Set([operation_id]);
   let tip = operation_id;
   while (true) {
@@ -753,7 +763,7 @@ export function createRepoOperationCoordinator(deps) {
         row.retry?.consumed_key ||
         (row.state === 'queued' &&
           runner.readLaunchMarker(deps.workspace, id, row.attempt_id)) ||
-        (held && !row.manual_request)
+        (held && !row.manual_request && !row.force_request)
       ) {
         continue;
       }
@@ -911,23 +921,159 @@ export function createRepoOperationCoordinator(deps) {
    * @param {import('./queue-store.js').Queue} queue
    * @param {string|null} except_operation_id
    * @param {string} [new_verify_repo] - Target before the initial prerecord.
+   * @param {boolean} [forced_run]
    */
-  function operationBlocked(queue, except_operation_id, new_verify_repo) {
+  function operationBlocked(
+    queue,
+    except_operation_id,
+    new_verify_repo,
+    forced_run
+  ) {
     return (
-      operationBlockReason(queue, except_operation_id, new_verify_repo) !== null
+      operationBlockReason(
+        queue,
+        except_operation_id,
+        new_verify_repo,
+        forced_run
+      ) !== null
     );
+  }
+
+  /**
+   * The run a forced request already created, so sending it again finds that
+   * run instead of starting another (worker-force-api §1).
+   *
+   * @param {import('./queue-store.js').Queue} queue
+   * @param {string|undefined} force_request
+   * @param {'verify'|'deploy'|'job'} kind
+   * @returns {string|null}
+   */
+  function forcedRunOf(queue, force_request, kind) {
+    return (
+      (force_request &&
+        Object.entries(queue.repo_operations).find(
+          ([, operation]) =>
+            operation.kind === kind && operation.force_request === force_request
+        )?.[0]) ||
+      null
+    );
+  }
+
+  /**
+   * What is known about a script of this operation right now. `live`: it runs,
+   * or may start any moment. `ended`: nothing of it runs. `unknown`: a held
+   * record whose own evidence says neither, so nothing may be started on the
+   * assumption that it is over.
+   *
+   * A held record says only that nobody confirmed an end, so there the recorded
+   * processes decide; a record without a hold is running until its exit is
+   * read.
+   *
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation|null} [operation]
+   * @returns {'live'|'ended'|'unknown'}
+   */
+  function executionState(operation_id, operation = observe(operation_id)) {
+    if (
+      !operation ||
+      !['queued', 'retry_pending', 'running'].includes(operation.state)
+    ) {
+      return 'ended';
+    }
+    const { attempt_id, execution_hold } = operation;
+    const launch = runner.readLaunchMarker(
+      deps.workspace,
+      operation_id,
+      attempt_id
+    );
+    const probes = [
+      operation.process_identity ?? launch,
+      launch?.script_identity
+    ]
+      .filter((identity) => !!identity)
+      .map((identity) => runner.processController.probe(identity));
+    const gone = probes.every(
+      (probe) => probe.state === 'gone' || probe.state === 'recycled'
+    );
+    if (execution_hold) {
+      // The exit this very launch wrote says its script group is over, also
+      // while the supervisor still drains a service's output.
+      const marker = runner.readMarker(
+        deps.workspace,
+        operation_id,
+        attempt_id
+      );
+      if (
+        endedHold(operation_id, operation) ||
+        (gone && scriptGone(launch)) ||
+        (marker &&
+          !marker.cleanup_unconfirmed &&
+          marker.started_at === launch?.started_at)
+      ) {
+        return 'ended';
+      }
+    }
+    if (
+      probes.some(
+        (probe) =>
+          // The group outlives its leader while a child of it still works.
+          probe.state === 'owned' || probe.reason === 'leader_gone_group_alive'
+      )
+    ) {
+      return 'live';
+    }
+    if (execution_hold) {
+      return 'unknown';
+    }
+    if (operation.state === 'running') {
+      return probes.length === 0 || !gone ? 'live' : 'ended';
+    }
+    if (
+      operation.deploy_launch_requested_at !== undefined &&
+      now() - operation.deploy_launch_requested_at < RECONCILE_GRACE_MS
+    ) {
+      // Claimed, and the process has not written its own record yet.
+      return 'live';
+    }
+    return gone ? 'ended' : 'unknown';
+  }
+
+  /**
+   * @param {string} operation_id
+   * @param {import('./queue-store.js').RepoOperation|null} [operation]
+   */
+  function executionLive(operation_id, operation) {
+    return executionState(operation_id, operation) === 'live';
   }
 
   /**
    * @param {import('./queue-store.js').Queue} queue
    * @param {string|null} except_operation_id
    * @param {string} [new_verify_repo]
+   * @param {boolean} [forced_run] - A forced run with no record of its own yet.
    */
-  function operationBlockReason(queue, except_operation_id, new_verify_repo) {
+  function operationBlockReason(
+    queue,
+    except_operation_id,
+    new_verify_repo,
+    forced_run = false
+  ) {
     const operations = queue.repo_operations;
     const candidate =
       except_operation_id === null ? null : operations[except_operation_id];
     const repo = new_verify_repo ?? candidate?.repo_id ?? deps.repo;
+    // A run a person forced stands behind a script that may be alive, never
+    // behind a record alone: a hold or a reserved retry nothing runs for
+    // (worker-force-api §3 `run`).
+    const forced =
+      forced_run ||
+      Boolean(candidate?.force_request) ||
+      queue.manual_deploy_requests.some(
+        (request) =>
+          request.forced === true &&
+          request.operation_id ===
+            (candidate?.manual_request ?? except_operation_id)
+      );
     const explicit =
       Boolean(candidate?.manual_request) ||
       (!candidate &&
@@ -946,11 +1092,27 @@ export function createRepoOperationCoordinator(deps) {
       if (operation_id === except_operation_id || operation.repo_id !== repo) {
         continue;
       }
+      const run =
+        forced || explicit ? executionState(operation_id, operation) : null;
+      if (forced && run === 'ended') {
+        continue;
+      }
+      // A deployment a person asked for goes past an earlier one whose end
+      // nobody can say (ADR UI-lwxx-3). It launches only once it held the
+      // deploy lock every deploy script takes, so the two never overlap. That
+      // lock says nothing about a verification or a job.
+      if (
+        explicit &&
+        run !== 'live' &&
+        operation.kind === 'deploy' &&
+        (forced || operation.execution_hold === 'deployment_unconfirmed')
+      ) {
+        continue;
+      }
       if (
         operation.execution_hold === 'deployment_unconfirmed' &&
-        (new_verify_repo ||
-          candidate?.kind === 'verify' ||
-          (explicit && endedHold(operation_id, operation)))
+        (new_verify_repo || candidate?.kind === 'verify') &&
+        !(forced && run === 'live')
       ) {
         continue;
       }
@@ -1199,7 +1361,7 @@ export function createRepoOperationCoordinator(deps) {
       if (
         succeeded.kind !== 'verify' ||
         succeeded.repo_id !== settled.repo_id ||
-        succeeded.state !== 'succeeded' ||
+        !provenSuccess(succeeded) ||
         !(await verifyCovers(settled, succeeded))
       ) {
         continue;
@@ -1254,10 +1416,7 @@ export function createRepoOperationCoordinator(deps) {
     try {
       const queue = deps.store.snapshot(workspace);
       const settled = queue.repo_operations[operation_id];
-      if (
-        !settled ||
-        (settled.state !== 'succeeded' && settled.state !== 'failed')
-      ) {
+      if (!settled || (!provenSuccess(settled) && settled.state !== 'failed')) {
         return;
       }
       if (settled.kind === 'verify') {
@@ -1322,7 +1481,7 @@ export function createRepoOperationCoordinator(deps) {
           succeeded.repo_id !== settled.repo_id ||
           succeeded.target_base !== settled.target_base ||
           succeeded.covered_by ||
-          succeeded.state !== 'succeeded' ||
+          !provenSuccess(succeeded) ||
           typeof succeeded.target_sha !== 'string'
         ) {
           continue;
@@ -1990,7 +2149,13 @@ export function createRepoOperationCoordinator(deps) {
   async function recoverAfterLadder(workspace, operation_id) {
     // The same failed row is visited on every restart. A settings observation
     // never authorizes a repair or a new conversation on those later passes.
-    if (observe(operation_id)?.retry?.blocked_reason === 'removal_recheck') {
+    const settled = observe(operation_id);
+    if (
+      settled?.retry?.blocked_reason === 'removal_recheck' ||
+      // A person fixed this result; no repair, conversation or notice of the
+      // Worker's own follows it (worker-force-api §8).
+      settled?.forced
+    ) {
       return;
     }
     announceManualFailure(workspace, operation_id);
@@ -3359,20 +3524,17 @@ export function createRepoOperationCoordinator(deps) {
    * binding even if the remote tip has since moved.
    *
    * @param {string} request_id
+   * @param {string} [force_request] - The forced request it answers.
    * @returns {Promise<{ok:boolean,operation_id?:string,reason?:string}>}
    */
-  async function requestManualVerify(request_id) {
+  async function requestManualVerify(request_id, force_request) {
     if (
       typeof request_id !== 'string' ||
       !/^[a-zA-Z0-9_-]{1,128}$/.test(request_id)
     ) {
       return { ok: false, reason: 'invalid_verify_request' };
     }
-    const operation_id = crypto
-      .createHash('sha256')
-      .update(JSON.stringify(['manual_verify', deps.repo, request_id]))
-      .digest('hex')
-      .slice(0, 24);
+    const operation_id = manualVerifyOperationId(deps.repo, request_id);
     const release = await deps.locks.repoOperationLock(deps.repo);
     try {
       const existing = () =>
@@ -3399,7 +3561,8 @@ export function createRepoOperationCoordinator(deps) {
           head_sha: sha,
           final_sha: sha,
           base_only: true,
-          bead_id: 'manual'
+          bead_id: 'manual',
+          force_request
         },
         operation_id
       );
@@ -3432,8 +3595,10 @@ export function createRepoOperationCoordinator(deps) {
       return policy;
     }
     // The workspace opt-out speaks for this workspace's own `[verify]`; a
-    // foreign target's declaration is the target's (UI-k467 §3.5).
-    if (!manual_id && !foreign && optOutOf().verify) {
+    // foreign target's declaration is the target's (UI-k467 §3.5). It stops
+    // what starts by itself, not a run a person asked for.
+    const asked_for = !!manual_id || !!candidate.forced_run;
+    if (!asked_for && !foreign && optOutOf().verify) {
       return { ok: true, inert: true, opted_out: true };
     }
     const declaration = policy.policy.verify;
@@ -3489,6 +3654,7 @@ export function createRepoOperationCoordinator(deps) {
     // 진입 시점이 아니라 생성 직전 값이 소유한다. 이미 만든 checkout은 되돌린다.
     const queue = deps.store.snapshot(deps.workspace);
     const stopped =
+      !candidate.forced_run &&
       candidate.final_sha === undefined &&
       ((candidate.followup_authority_id &&
         activeFollowupRecheck(queue, candidate.bead_id, now())?.authority.id !==
@@ -3499,7 +3665,7 @@ export function createRepoOperationCoordinator(deps) {
       stopped ||
       (manual_id
         ? deps.manualOperationAllowed?.() === false
-        : !foreign && optOutOf().verify)
+        : !asked_for && !foreign && optOutOf().verify)
     ) {
       await verify_checkout.cleanup({
         repo: deps.repo,
@@ -3529,17 +3695,41 @@ export function createRepoOperationCoordinator(deps) {
       base_only: candidate.base_only === true
     };
     let operation_id = manual_id ?? verifyOperationId(verify_identity);
+    const forced_run = candidate.forced_run ?? null;
+    const force_request = forced_run?.request_id ?? candidate.force_request;
+    const forced_id = forcedRunOf(queue, force_request, 'verify');
+    if (forced_id) {
+      await verify_checkout.cleanup({
+        repo: op_repo,
+        path: materialized.path
+      });
+      return {
+        ok: true,
+        operation_id: forced_id,
+        adopted: true,
+        timeout_ms: declaration.timeout_ms
+      };
+    }
     // A verify identity is pinned by base, tree and script, so a failed record
     // would be adopted forever. Its current state is the end of the retry
     // chain. Real failures require the original retry authority. A rejected
     // admission may resume only after a new fence on the same request.
     /** @type {string|null} */
     let retry_of = null;
-    if ((!foreign || candidate.turn) && !manual_id) {
+    if (forced_run) {
+      // A person asked for one more run of this candidate, whatever the last
+      // one said.
+      retry_of = currentTipOf(forced_run.from_operation_id);
+      operation_id = verifyOperationId({ ...verify_identity, retry_of });
+    } else if ((!foreign || candidate.turn) && !manual_id) {
       const operations =
         deps.store.snapshot(deps.workspace).repo_operations || {};
       const original = operations[operation_id];
-      if (original?.state === 'failed' || original?.state === 'cancelled') {
+      if (
+        original?.state === 'failed' ||
+        original?.state === 'cancelled' ||
+        borrowsPatchedSuccess(original, candidate.bead_id)
+      ) {
         const tip_id = retryTipOf(operations, operation_id);
         const tip = operations[tip_id];
         const stage = candidate.final_sha ? 'post_merge' : 'pre_merge';
@@ -3555,29 +3745,31 @@ export function createRepoOperationCoordinator(deps) {
           (entry) => entry.bead_id === candidate.bead_id
         )?.authority?.reverify?.related_sha256;
         if (
-          (tip.state === 'failed' ||
-            (tip.state === 'cancelled' &&
-              candidate.automatic_retry !== true)) &&
-          ((tip.state === 'failed' &&
-            tip.failure?.code === 'landing_read_failed' &&
-            tip.verify_turn_required &&
-            !tip.cancel_request &&
-            candidate.turn?.canResume(tip_id)) ||
-            (!foreign &&
-              ((candidate.retry_chain === true &&
-                (candidate.retry_authorized === true ||
-                  (candidate.direct_merge === true &&
-                    !!candidate.final_sha &&
-                    tip.verify_stage === 'pre_merge' &&
-                    tip.verify_head_shas.includes(candidate.head_sha) &&
-                    tip.subjects.some(
-                      (subject) =>
-                        subject.bead_id === candidate.bead_id &&
-                        subject.merged_sha === candidate.head_sha
-                    )))) ||
-                reserved ||
-                (!progress_basis &&
-                  failedBeforeRequest(tip, candidate.retry_requested_at)))))
+          borrowsPatchedSuccess(tip, candidate.bead_id) ||
+          (!forcedPast(tip, candidate.bead_id) &&
+            (tip.state === 'failed' ||
+              (tip.state === 'cancelled' &&
+                candidate.automatic_retry !== true)) &&
+            ((tip.state === 'failed' &&
+              tip.failure?.code === 'landing_read_failed' &&
+              tip.verify_turn_required &&
+              !tip.cancel_request &&
+              candidate.turn?.canResume(tip_id)) ||
+              (!foreign &&
+                ((candidate.retry_chain === true &&
+                  (candidate.retry_authorized === true ||
+                    (candidate.direct_merge === true &&
+                      !!candidate.final_sha &&
+                      tip.verify_stage === 'pre_merge' &&
+                      tip.verify_head_shas.includes(candidate.head_sha) &&
+                      tip.subjects.some(
+                        (subject) =>
+                          subject.bead_id === candidate.bead_id &&
+                          subject.merged_sha === candidate.head_sha
+                      )))) ||
+                  reserved ||
+                  (!progress_basis &&
+                    failedBeforeRequest(tip, candidate.retry_requested_at))))))
         ) {
           retry_of = tip_id;
           operation_id = verifyOperationId({
@@ -3638,7 +3830,7 @@ export function createRepoOperationCoordinator(deps) {
       !queue.completion_intents[candidate.bead_id]?.worker_decision &&
       inherited.kind === 'verify' &&
       inherited.source !== 'manual' &&
-      inherited.state === 'succeeded' &&
+      provenSuccess(inherited) &&
       inherited.effective_base_sha === candidate.base_sha.toLowerCase() &&
       inherited.verify_head_shas.includes(candidate.head_sha.toLowerCase()) &&
       inherited.target_tree === materialized.tree_sha.toLowerCase() &&
@@ -3659,7 +3851,12 @@ export function createRepoOperationCoordinator(deps) {
     }
     const waiting =
       !existing_before &&
-      operationBlocked(deps.store.snapshot(deps.workspace), null, op_repo);
+      operationBlocked(
+        deps.store.snapshot(deps.workspace),
+        null,
+        op_repo,
+        force_request !== undefined
+      );
     const pre_merge =
       candidate.final_sha === undefined || candidate.base_only === true;
     const unstarted =
@@ -3740,6 +3937,7 @@ export function createRepoOperationCoordinator(deps) {
           }
         : {}),
       ...(retry_of !== null ? { retry_of } : {}),
+      ...(force_request ? { force_request } : {}),
       ...(candidate.base_only === true
         ? { target: /** @type {const} */ ('base_only') }
         : {})
@@ -4467,7 +4665,7 @@ export function createRepoOperationCoordinator(deps) {
                 prior.repo_id === operation.repo_id &&
                 prior.target_base === operation.target_base &&
                 prior.target_sha === state.head &&
-                prior.state === 'succeeded' &&
+                provenSuccess(prior) &&
                 !prior.covered_by &&
                 prior.exit_code === 0 &&
                 !prior.signal &&
@@ -4707,7 +4905,6 @@ export function createRepoOperationCoordinator(deps) {
    */
   async function ensureDeployLocked(subject) {
     const workspace = deps.workspace;
-    const pinned_retry = subject.expected_operation_id !== undefined;
     /** @type {{ ok: boolean, code?: string, target_sha?: string, fetch_failure?: 'timeout'|'nonzero', elapsed_ms?: number }} */
     let bound;
     if (subject.target_sha === undefined) {
@@ -4741,18 +4938,25 @@ export function createRepoOperationCoordinator(deps) {
       return policy;
     }
     if (optOutOf().deploy) {
-      if (pinned_retry) {
-        return { ok: false, code: 'deploy_opted_out' };
-      }
       return { ok: true, inert: true, opted_out: true };
     }
     /** @type {any} */
     const declaration = policy.policy.deploy;
     if (!declaration) {
-      if (pinned_retry) {
-        return { ok: false, code: 'deploy_retry_stale' };
-      }
       return { ok: true, inert: true };
+    }
+    const forced_id = forcedRunOf(
+      deps.store.snapshot(workspace),
+      subject.force_request,
+      'deploy'
+    );
+    if (forced_id) {
+      return {
+        ok: true,
+        operation_id: forced_id,
+        adopted: true,
+        timeout_ms: declaration.timeout_ms
+      };
     }
     const subjects = subject.subjects;
     for (const entry of subjects) {
@@ -4767,9 +4971,6 @@ export function createRepoOperationCoordinator(deps) {
     // containment 검사는 await다 — verify와 같은 이유로, 사전기록 직전 값이 판정을
     // 소유한다.
     if (optOutOf().deploy) {
-      if (pinned_retry) {
-        return { ok: false, code: 'deploy_opted_out' };
-      }
       return { ok: true, inert: true, opted_out: true };
     }
     // The one SHA every later reader takes this record's declaration from, so a
@@ -4803,7 +5004,9 @@ export function createRepoOperationCoordinator(deps) {
         : null;
     if (
       (!manual &&
-        (existing?.state === 'failed' || existing?.state === 'cancelled')) ||
+        (existing?.state === 'failed' ||
+          existing?.state === 'cancelled' ||
+          borrowsPatchedSuccess(existing, subjects[0].bead_id))) ||
       old_rule_failure
     ) {
       // A failed automatic identity is never reopened (UI-btsr §3.2): its
@@ -4829,12 +5032,14 @@ export function createRepoOperationCoordinator(deps) {
       // Repair and auto-proceed share the normal cleanup retry path. Neither
       // can grant a new run after a person cancelled the previous one.
       if (
-        (tip.state === 'failed' &&
-          (subject.retry_authorized === true || recheck_due)) ||
-        (tip.state === 'cancelled' &&
-          tip.cancellation_reason !== 'deploy_skipped' &&
-          subject.retry_authorized === true &&
-          subject.automatic_retry !== true)
+        borrowsPatchedSuccess(tip, subjects[0].bead_id) ||
+        (!forcedPast(tip, subjects[0].bead_id) &&
+          ((tip.state === 'failed' &&
+            (subject.retry_authorized === true || recheck_due)) ||
+            (tip.state === 'cancelled' &&
+              tip.cancellation_reason !== 'deploy_skipped' &&
+              subject.retry_authorized === true &&
+              subject.automatic_retry !== true)))
       ) {
         retry_of = tip_id;
         operation_id = operationId({ ...identity, retry_of: tip_id });
@@ -4858,28 +5063,6 @@ export function createRepoOperationCoordinator(deps) {
       );
       if (pinned_refusal !== null) {
         return { ok: false, code: pinned_refusal };
-      }
-    }
-    // A click authorizes only the failed tip it displayed. Recheck the row
-    // after the last await, under the same lock as successor creation.
-    if (pinned_retry) {
-      const queue = deps.store.snapshot(workspace);
-      const tip = retry_of && queue.repo_operations[retry_of];
-      if (
-        !retry_of ||
-        retry_of !== subject.expected_operation_id ||
-        !tip ||
-        tip.state !== 'failed' ||
-        tip.superseded_by ||
-        tip.execution_hold ||
-        tip.source === 'manual' ||
-        tip.kind !== 'deploy' ||
-        tip.repo_id !== deps.repo ||
-        tip.target_sha !== target_sha ||
-        tip.target_base !== subject.target_base ||
-        subject.retryStillCurrent?.(queue) !== true
-      ) {
-        return { ok: false, code: 'deploy_retry_stale' };
       }
     }
     if (manual && pendingRequests(deps.store.snapshot(workspace)).length) {
@@ -4911,6 +5094,9 @@ export function createRepoOperationCoordinator(deps) {
           }
         : {}),
       ...(retry_of !== null ? { retry_of } : {}),
+      ...(subject.force_request
+        ? { force_request: subject.force_request }
+        : {}),
       ...(typeof subject.expected_target_sha === 'string'
         ? { auto_proceed: true }
         : {})
@@ -5233,7 +5419,7 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
-   * @param {{ target_base: string, target_sha: string, bead_id: string, script_path: string, script_mode: string, script_blob_sha: string }} input
+   * @param {{ target_base: string, target_sha: string, bead_id: string, script_path: string, script_mode: string, script_blob_sha: string, force_request?: string }} input
    */
   async function prepareJobLocked(input) {
     const workspace = deps.workspace;
@@ -5269,7 +5455,14 @@ export function createRepoOperationCoordinator(deps) {
     // Durable per-repo serialization, refused BEFORE any record exists: a job
     // that queued behind another operation would have nothing to launch it,
     // because a queued job is never auto-launched (see the reconcile).
-    if (operationBlocked(queue, null)) {
+    if (
+      operationBlocked(
+        queue,
+        null,
+        undefined,
+        input.force_request !== undefined
+      )
+    ) {
       return { ok: false, code: 'repo_operation_busy' };
     }
     const aligned = await alignJobWorktree(target_sha, timeout_ms);
@@ -5300,7 +5493,8 @@ export function createRepoOperationCoordinator(deps) {
       deploy_worktree: aligned.path,
       script_path: input.script_path,
       script_mode: input.script_mode,
-      script_blob_sha
+      script_blob_sha,
+      ...(input.force_request ? { force_request: input.force_request } : {})
     });
     if (!prerecord.ok) {
       return { ok: false, code: 'repo_operation_prerecord_failed' };
@@ -5420,7 +5614,21 @@ export function createRepoOperationCoordinator(deps) {
         started: false
       };
     }
-    const started = typeof operation.started_at === 'number';
+    // A job a person ended or called failed is never the "nothing ran" case
+    // that starts again by itself (worker-force-api §3).
+    const settled_by_hand =
+      operation.state === 'cancelled' || operation.forced?.action === 'fail';
+    const started = typeof operation.started_at === 'number' || settled_by_hand;
+    if (operation.state === 'succeeded' && !provenSuccess(operation)) {
+      // A `patch` wrote this success. What the script did is not known, and
+      // the ledger closes the key for every Bead, so it may not count on it.
+      return {
+        state: /** @type {const} */ ('unknown'),
+        operation_id,
+        started,
+        code: 'repo_operation_patched'
+      };
+    }
     if (operation.state === 'succeeded') {
       return {
         state: /** @type {const} */ ('succeeded'),
@@ -5428,12 +5636,16 @@ export function createRepoOperationCoordinator(deps) {
         started
       };
     }
-    if (operation.state === 'failed') {
+    if (operation.state === 'failed' || operation.state === 'cancelled') {
       return {
         state: /** @type {const} */ ('failed'),
         operation_id,
         started,
-        code: operation.failure?.code || 'repo_operation_failed',
+        code:
+          operation.failure?.code ||
+          (operation.state === 'cancelled'
+            ? 'repo_operation_cancelled'
+            : 'repo_operation_failed'),
         ...(typeof operation.log_path === 'string' && operation.log_path
           ? { log_path: operation.log_path }
           : {})
@@ -5533,7 +5745,9 @@ export function createRepoOperationCoordinator(deps) {
    * Explicit settings confirmations only. The queue store is a synchronous
    * writer, so the final duplicate check and the durable insert need no lock.
    *
-   * @param {{placement?:'front'|'normal',request_id?:string}} [input]
+   * @param {{placement?:'front'|'normal',request_id?:string,forced?:boolean,failed_target_sha?:string}} [input]
+   * - `forced` goes past an unconfirmed predecessor (worker-force-api §3), and
+   * `failed_target_sha` is the commit that one tried to deploy.
    * @returns {Promise<{ok:boolean, operation_id?:string, reason?:string}>}
    */
   async function requestManualDeploy(input = {}) {
@@ -5587,7 +5801,11 @@ export function createRepoOperationCoordinator(deps) {
           repo_id: repo,
           operation_id,
           request_id,
-          placement
+          placement,
+          ...(input.forced ? { forced: /** @type {const} */ (true) } : {}),
+          ...(input.failed_target_sha
+            ? { failed_target_sha: input.failed_target_sha }
+            : {})
         }).ok
       ) {
         refreshNotices();
@@ -5614,6 +5832,7 @@ export function createRepoOperationCoordinator(deps) {
     };
     if (
       has_pressure &&
+      !request.forced &&
       deps.manualOperationAllowed?.() !== false &&
       ((await deferDeployment(id, request)) ||
         operationBlocked(store.snapshot(workspace), id))
@@ -5650,6 +5869,21 @@ export function createRepoOperationCoordinator(deps) {
       const ancestry = await manualAncestryVerdict(target_sha);
       if (ancestry !== 'allowed') {
         return fail(ancestry);
+      }
+      if (request.failed_target_sha) {
+        // A base taken back, or replaced by another line, no longer contains
+        // the commit whose deployment is run again.
+        const covers = await ancestryStatus(
+          request.failed_target_sha,
+          target_sha
+        );
+        if (covers !== 'ancestor') {
+          return fail(
+            covers === 'unknown'
+              ? 'target_unresolved'
+              : 'deployment_target_not_covering_failed'
+          );
+        }
       }
       if (operationBlocked(store.snapshot(workspace), id)) {
         return;
@@ -6855,7 +7089,7 @@ export function createRepoOperationCoordinator(deps) {
       (next) =>
         next.kind === 'verify' &&
         next.source === 'automatic' &&
-        next.state === 'succeeded' &&
+        provenSuccess(next) &&
         !next.execution_hold &&
         !next.superseded_by &&
         next.target !== 'base_only' &&
@@ -7083,10 +7317,17 @@ export function createRepoOperationCoordinator(deps) {
    * @param {string} requested_id - Resolved to its retry chain's tip; the
    * receipt names the record it actually read.
    * @param {string} head_sha
+   * @param {string} [bead_id] - Whose receipt it is. A result a person forced
+   * for this Bead answers here (worker-force-api §3); nobody else reads it.
    */
-  function verifyReceipt(requested_id, head_sha) {
+  function verifyReceipt(requested_id, head_sha, bead_id) {
     const operation_id = currentTipOf(requested_id);
     const operation = observe(operation_id);
+    const forced = forcedLinkOf(
+      deps.store.snapshot(deps.workspace).repo_operations,
+      [requested_id, operation_id],
+      bead_id
+    );
     const bound_head_sha =
       typeof head_sha === 'string' && /^[0-9a-f]{40}$/i.test(head_sha)
         ? head_sha.toLowerCase()
@@ -7120,6 +7361,14 @@ export function createRepoOperationCoordinator(deps) {
       state: operation.state === 'cancelled' ? 'failed' : operation.state,
       ...(typeof operation.log_path === 'string'
         ? { log_path: operation.log_path }
+        : {}),
+      ...(forced
+        ? {
+            ok: forced.action !== 'fail',
+            state: forced.action === 'fail' ? 'failed' : 'succeeded',
+            reason: `forced_${forced.action}`,
+            forced: /** @type {const} */ (true)
+          }
         : {})
     };
   }
@@ -7153,17 +7402,45 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Move an observer limit past a wait for a host seat. The supervisor of the
+   * run looks at the end of the silence limit, before the grace this budget
+   * adds, so look from there on. A later look can miss a wait that has ended.
+   *
+   * @param {import('./queue-store.js').RepoOperation|null|undefined} operation
+   * @param {number} deadline
+   * @param {number} budget
+   */
+  function afterSeatWait(operation, deadline, budget) {
+    if (now() < deadline - RECONCILE_GRACE_MS || !operation?.attempt_id) {
+      return deadline;
+    }
+    const waited = sinceSeatWait({
+      workspace: path.basename(operation.repo_id),
+      run_id:
+        operation.attempt_id +
+        (operation.retry?.outcome === 'consumed' ? '/retry' : ''),
+      target_sha: operation.target_sha ?? null,
+      clock: now
+    });
+    return waited === null
+      ? deadline
+      : Math.max(deadline, now() - waited + budget);
+  }
+
+  /**
    * @param {string} operation_id
-   * @param {{ head_sha?: string, timeout_ms?: number, poll_ms?: number, gate_bead_id?:string }} [options]
+   * @param {{ head_sha?: string, timeout_ms?: number, poll_ms?: number, gate_bead_id?:string, bead_id?: string }} [options]
+   * - `bead_id` is whose result the caller waits for, as in {@link verifyReceipt}.
    */
   async function waitForTerminal(operation_id, options = {}) {
     const head_sha = options.head_sha;
     if (typeof head_sha !== 'string') {
       return null;
     }
-    const initial = verifyReceipt(operation_id, head_sha);
-    if (initial === null) {
-      return null;
+    const bead_id = options.bead_id ?? options.gate_bead_id;
+    const initial = verifyReceipt(operation_id, head_sha, bead_id);
+    if (initial === null || initial.forced) {
+      return initial;
     }
     const pending = observe(initial.operation_id);
     const progress = pending?.timeout_mode === 'progress';
@@ -7180,7 +7457,10 @@ export function createRepoOperationCoordinator(deps) {
     const outputGrew = outputWatch();
     while (deadline === null || now() <= deadline) {
       await reconcile(deps.workspace);
-      const receipt = verifyReceipt(operation_id, head_sha);
+      const receipt = verifyReceipt(operation_id, head_sha, bead_id);
+      if (receipt?.forced) {
+        return receipt;
+      }
       const queue = deps.store.snapshot(deps.workspace);
       // Release the old gate waiter without cancelling the shared execution.
       if (
@@ -7234,6 +7514,9 @@ export function createRepoOperationCoordinator(deps) {
         deadline = now() + budget;
       }
       await sleep(poll_ms);
+      if (deadline !== null) {
+        deadline = afterSeatWait(operation, deadline, budget);
+      }
     }
     return null;
   }
@@ -7522,7 +7805,10 @@ export function createRepoOperationCoordinator(deps) {
   /**
    * @param {string} requested_id - Resolved to its retry chain's tip
    * (UI-btsr §3.3); the evidence names the record it actually read.
-   * @param {{ target_base: string, merged_sha: string, bead_id?: string }} subject
+   * @param {{ target_base: string, merged_sha: string, bead_id?: string, link_bead_id?: string, proven_only?: boolean }} subject
+   * - `link_bead_id` names whose cleanup asks where `bead_id` would also bind
+   * the subject. `proven_only` reads real runs alone, past a result a person
+   * forced for this Bead (worker-force-api §3).
    */
   async function deploymentEvidence(requested_id, subject) {
     const operations = deps.store.snapshot(deps.workspace).repo_operations;
@@ -7531,6 +7817,18 @@ export function createRepoOperationCoordinator(deps) {
     const request = operations[requested_id];
     if (!operation || (subject.bead_id !== undefined && !request)) {
       return { state: 'failed', code: 'repo_operation_missing' };
+    }
+    const forced = subject.proven_only
+      ? null
+      : forcedLinkOf(
+          operations,
+          [requested_id, operation_id],
+          subject.bead_id ?? subject.link_bead_id
+        );
+    if (forced) {
+      return forced.action === 'fail'
+        ? { state: 'failed', operation_id, code: 'forced_fail' }
+        : { state: 'succeeded', operation_id, forced: true };
     }
     const cancelled = {
       state: 'failed',
@@ -7614,10 +7912,22 @@ export function createRepoOperationCoordinator(deps) {
         target_sha: operation.target_sha
       };
     }
-    if (operation.state === 'succeeded') {
+    // A patched success finishes the Bead it was written for, no other work.
+    const asks_for = subject.bead_id ?? subject.link_bead_id;
+    if (
+      provenSuccess(operation) ||
+      (operation.state === 'succeeded' &&
+        !subject.proven_only &&
+        asks_for !== undefined &&
+        !borrowsPatchedSuccess(operation, asks_for))
+    ) {
       return { state: 'succeeded', operation_id };
     }
-    if (operation.timeout_mode === 'progress' && operation.state !== 'failed') {
+    if (
+      operation.timeout_mode === 'progress' &&
+      operation.state !== 'failed' &&
+      !operation.patched
+    ) {
       return {
         state: operation.state,
         operation_id,
@@ -7641,7 +7951,7 @@ export function createRepoOperationCoordinator(deps) {
             !request.subjects.some(
               (entry) => entry.merged_sha === subject.merged_sha.toLowerCase()
             ))) ||
-        candidate.state !== 'succeeded' ||
+        !provenSuccess(candidate) ||
         typeof candidate.target_sha !== 'string'
       ) {
         continue;
@@ -7669,11 +7979,15 @@ export function createRepoOperationCoordinator(deps) {
         throw new Error('repo_operation_ancestry_unobservable');
       }
     }
-    return operation.state === 'failed'
+    return operation.state === 'failed' || operation.state === 'succeeded'
       ? {
           state: 'failed',
           operation_id,
-          code: failure?.code || 'repo_operation_failed',
+          code:
+            failure?.code ||
+            (operation.patched
+              ? 'repo_operation_patched'
+              : 'repo_operation_failed'),
           ...(failure?.fetch_failure
             ? { fetch_failure: failure.fetch_failure }
             : {}),
@@ -7723,7 +8037,7 @@ export function createRepoOperationCoordinator(deps) {
 
   /**
    * @param {string} operation_id
-   * @param {{ target_base: string, merged_sha: string, timeout_ms: number, poll_ms?: number }} input
+   * @param {{ target_base: string, merged_sha: string, timeout_ms: number, poll_ms?: number, link_bead_id?: string }} input
    */
   async function waitForDeployTerminal(operation_id, input) {
     const initial = observe(currentTipOf(operation_id));
@@ -7797,6 +8111,13 @@ export function createRepoOperationCoordinator(deps) {
         outputGrew(observe(currentTipOf(operation_id)))
       ) {
         deadline = now() + budget;
+      }
+      if (deadline !== null) {
+        deadline = afterSeatWait(
+          observe(currentTipOf(operation_id)),
+          deadline,
+          budget
+        );
       }
       const remaining_ms = deadline === null ? poll_ms : deadline - now();
       if (remaining_ms <= 0) {
@@ -7926,7 +8247,7 @@ export function createRepoOperationCoordinator(deps) {
       operation.target_base !== success.target_base ||
       !operation.subjects.length ||
       success.kind !== 'deploy' ||
-      success.state !== 'succeeded' ||
+      !provenSuccess(success) ||
       success.covered_by ||
       success.execution_hold ||
       !success.target_sha ||
@@ -7976,7 +8297,14 @@ export function createRepoOperationCoordinator(deps) {
     if (!success.manual_request || success.state !== 'succeeded') {
       return;
     }
-    const operations = deps.store.snapshot(workspace).repo_operations;
+    const { repo_operations: operations, manual_deploy_requests } =
+      deps.store.snapshot(workspace);
+    // A deployment a person asked for took the deploy lock while the earlier
+    // end was unknown, which is the proof that nothing of it still deploys. One
+    // asked for in the settings goes past the deployment hold alone.
+    const forced = manual_deploy_requests.some(
+      (request) => request.forced === true && request.execution_id === id
+    );
     for (const [prior_id, prior] of Object.entries(operations)) {
       if (
         prior.kind !== 'deploy' ||
@@ -7985,7 +8313,11 @@ export function createRepoOperationCoordinator(deps) {
         prior.deploy_launch_requested_at !== undefined ||
         !['queued', 'retry_pending', 'running'].includes(prior.state) ||
         (prior.execution_hold
-          ? !endedHold(prior_id, prior)
+          ? !endedHold(prior_id, prior) &&
+            !(
+              (forced || prior.execution_hold === 'deployment_unconfirmed') &&
+              !executionLive(prior_id, prior)
+            )
           : prior.state === 'running' ||
             prior.retry?.consumed_key ||
             prior.process_identity ||
@@ -7999,7 +8331,7 @@ export function createRepoOperationCoordinator(deps) {
       ) {
         continue;
       }
-      deps.store.coverPendingDeploy(workspace, prior_id, id);
+      deps.store.coverPendingDeploy(workspace, prior_id, id, forced);
     }
   }
 
@@ -8033,6 +8365,12 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (operation.state === 'failed') {
         await recoverAfterLadder(workspace, operation_id);
+        continue;
+      }
+      if (heldWithoutBead(operation)) {
+        // Nobody waits for its result, so nothing here settles or retries it.
+        // It only holds back what comes next until its end is known.
+        await forced_operations.endDetached(operation_id, operation);
         continue;
       }
       if (operation.state === 'retry_pending') {
@@ -8908,6 +9246,29 @@ export function createRepoOperationCoordinator(deps) {
     }
   }
 
+  const forced_operations = createForcedOperations(deps, {
+    runner,
+    deployLock,
+    transition,
+    verifyCheckout: verify_checkout,
+    log,
+    now,
+    sleep,
+    observe,
+    executionState,
+    currentTip: currentTipOf,
+    logDigest: fileSha256,
+    manualTarget,
+    requestManualDeploy,
+    requestManualVerify,
+    ensureVerifyLocked,
+    eligibleJobHead,
+    prepareJobLocked,
+    launchRecordedJob,
+    reconcile,
+    refreshNotices
+  });
+
   return {
     ...createDeployExclusion(deps, {
       runner,
@@ -8919,6 +9280,7 @@ export function createRepoOperationCoordinator(deps) {
       contains: async (sha, tip) =>
         sha === tip || (await ancestryStatus(sha, tip)) === 'ancestor'
     }),
+    ...forced_operations,
     ensureDeploy,
     operationWaits,
     refreshNotices,

@@ -55,15 +55,34 @@ const AGY_A = 'a'.repeat(64);
 const AGY_B = 'b'.repeat(64);
 const AGY_REVIEW_MODEL = 'gemini-4-neon-high';
 
+/** @type {import('../routes/agy-usage.js').RunAgyAuth} */
+async function noIsolatedAgy() {
+  return {
+    code: 0,
+    stderr: '',
+    stdout: JSON.stringify({ ok: true, isolation: 'shared' })
+  };
+}
+
 /**
+ * No per-account agy run and no registered workspace is the default, so a
+ * probe never reads this machine's `agy-auth` or workspace registry.
+ *
  * @param {typeof import('./agy-active-account.js').agyActiveAccount.probeReview} probeAgyReview
  * @param {boolean} [codex_review]
+ * @param {{ account?: string, runAgyAuth?: import('../routes/agy-usage.js').RunAgyAuth }} [held]
  */
-async function agyHealth(probeAgyReview, codex_review = false) {
+async function agyHealth(
+  probeAgyReview,
+  codex_review = false,
+  { account = AGY_A, runAgyAuth = noIsolatedAgy } = {}
+) {
   const store = createQueueStore({ now: () => NOW });
   const health = createProviderHealth({
     store,
     probeAgyReview,
+    runAgyAuth,
+    registeredWorkspaces: () => [],
     accountCatalog: {},
     now: () => NOW,
     setTimeoutImpl: () => ({ unref() {} }),
@@ -83,7 +102,7 @@ async function agyHealth(probeAgyReview, codex_review = false) {
       runner: 'agy',
       cross_runner: true,
       target: {
-        account: AGY_A,
+        account,
         kind: 'usage_limit',
         model: AGY_REVIEW_MODEL,
         last_error: 'usage_limit',
@@ -101,7 +120,7 @@ async function agyHealth(probeAgyReview, codex_review = false) {
             stage: 'implementation_review',
             ...(codex_review ? { codex_review: true } : {}),
             reason: null,
-            account_key: AGY_A,
+            account_key: account,
             session_id: 'session-' + attempt_id,
             model: AGY_REVIEW_MODEL,
             resets_at: NOW,
@@ -215,6 +234,40 @@ test.each(/** @type {const} */ (['absent', 'waiting', 'ambiguous']))(
     );
   }
 );
+
+test('leaves attached reviews to the machine login even when their account answers with room', async () => {
+  const slot = {
+    name: 'held',
+    account: 'held@example.test',
+    active: false,
+    isolated: true,
+    saved_at: '2026-12-01T00:00:00Z',
+    usage: [{ group: 'Gemini Models', window: '5h', remaining_fraction: 0.75 }],
+    usage_at: '2026-12-01T23:00:00Z'
+  };
+  /** @type {Record<string, unknown>} */
+  const answers = {
+    state: { ok: true, isolation: 'per_account' },
+    list: { ok: true, active: null, slots: [slot], capabilities: {} },
+    models: { ok: true, models: [AGY_REVIEW_MODEL] },
+    usage: { ok: true, slot }
+  };
+  const env = await agyHealth(async () => ({ state: 'waiting' }), false, {
+    account: String(agySlotDigest(slot)),
+    runAgyAuth: async ([command]) => ({
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify(answers[command])
+    })
+  });
+
+  env.health.probeNow('agy');
+  await new Promise(setImmediate);
+
+  expect(env.store.snapshot(WS).provider_hold.agy.targets).toMatchObject([
+    { attempt_ids: ['one', 'two'] }
+  ]);
+});
 
 /** @param {number|null} [resets_at] */
 function usageLimit(resets_at = null) {

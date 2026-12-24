@@ -311,3 +311,61 @@ test('marks and allows an input without a command', () => {
     fs.readFileSync(guardEventLogPath(root, input.attempt_id), 'utf8')
   ).toBe('');
 });
+
+/**
+ * Run the hook as Claude does right before a permission dialog would open.
+ *
+ * @param {string} command
+ * @param {Record<string, unknown>|null} control
+ */
+function requestPermission(command, control) {
+  const file = path.join(root, 'control.json');
+  if (control) {
+    fs.writeFileSync(file, JSON.stringify(control));
+  }
+  return spawnSync(
+    '/bin/sh',
+    [preToolHookPath(root, input.attempt_id), 'claude'],
+    {
+      input: JSON.stringify({
+        hook_event_name: 'PermissionRequest',
+        tool_name: 'Bash',
+        tool_input: { command }
+      }),
+      encoding: 'utf8',
+      env: { ...process.env, BDUI_SESSION_CONTROL: control ? file : '' }
+    }
+  );
+}
+
+test('denies a permission dialog at once while the Worker drives the session', () => {
+  const command = 'for f in ${(f)files}; do cat $f; done';
+
+  const result = requestPermission(command, { phase: 'work' });
+
+  expect(result.status).toBe(0);
+  expect(JSON.parse(result.stdout).hookSpecificOutput).toMatchObject({
+    hookEventName: 'PermissionRequest',
+    decision: { behavior: 'deny' }
+  });
+  expect(
+    JSON.parse(
+      fs.readFileSync(guardEventLogPath(root, input.attempt_id), 'utf8')
+    )
+  ).toMatchObject({
+    kind: 'guard_denied',
+    reason: 'permission_prompt',
+    command
+  });
+});
+
+test.each([
+  ['a conversation', { phase: 'conversation' }],
+  ['a user takeover', { phase: 'work', disposition: 'takeover' }],
+  ['a session without a control record', null]
+])('leaves the permission dialog to %s', (_name, control) => {
+  const result = requestPermission('rm -rf "$DIR"/*', control);
+
+  expect(result.status).toBe(0);
+  expect(result.stdout).toBe('');
+});

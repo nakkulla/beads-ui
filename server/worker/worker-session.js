@@ -8,9 +8,17 @@ import {
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
+import { humanResumeOf, personResumesWait } from './wait-judgment.js';
 
 /** @typedef {(operation:string, payload:any)=>Promise<any>} WorkerHub */
-/** @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
+/**
+ * What the issue's prerequisites say about one stop. `base` was linked when it
+ * stopped, `ids` joined later. `waits` puts the stop on `prerequisite` for
+ * them, and `ready` says all of them are closed.
+ *
+ * @typedef {{stop:string,base:string[],ids:string[],waits:boolean,ready:boolean}} FixReading
+ */
+/** @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,person?:boolean,stop_id?:string,grant?:string,linked?:string[]|null,fixes?:FixReading,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
 
 /**
  * @param {number} pid
@@ -121,8 +129,13 @@ export function sessionQuiescent(current) {
 }
 
 /**
- * Only this projection enters the queue. Choices, request ids, transcripts and
- * pending user decisions stay in the private control record.
+ * Only this projection enters the queue. Choices, request ids, transcripts,
+ * pending user decisions and permission text stay in the private control
+ * record. `wait` repeats the public wait token that `reason` loses to a
+ * passing refusal and to a pause. `reserved` says only that a person's resume
+ * is still owed. A stop waiting for the issues that fix it waits on
+ * `prerequisite` and names what it stopped on in `original_wait`; `fixed` says
+ * those issues are all closed.
  *
  * @param {any} row
  */
@@ -132,15 +145,285 @@ function projection(row) {
     slot: !!row.slot,
     ...(row.disposition ? { disposition: row.disposition } : {}),
     ...(row.reason ? { reason: row.reason } : {}),
+    ...(row.reason === 'resume_refused'
+      ? { refusal: row.resume_refusal.reason }
+      : {}),
+    ...(row.wait ? { wait: row.wait } : {}),
+    ...(row.stop_id ? { stop_id: row.stop_id } : {}),
+    ...(row.fixes?.wait
+      ? {
+          original_wait: row.fixes.wait,
+          fix_ids: row.fixes.ids,
+          ...(row.fixes.ready ? { fixed: true } : {})
+        }
+      : {}),
+    ...(personReserved(row) ? { reserved: true } : {}),
     ...(row.question_id ? { question: true } : {})
   };
 }
 
 /**
- * A hub request is persisted before the call. On restart or lost response
- * only status with that same request id may advance the state.
+ * A tool permission dialog belongs to the running turn, not to the user: the
+ * blocked command ends denied and the same turn goes on. Read as a question or
+ * as an idle turn, it would take the work authority from a session that needs
+ * no answer. Any other or missing dialog kind stays a question.
  *
- * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,authorize:(attempt:any)=>Promise<boolean>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
+ * @param {any} current
+ */
+function withoutPermissionDialog(current) {
+  return current?.dialog === 'permission'
+    ? {
+        ...current,
+        state: 'running',
+        question_id: null,
+        question_state: null,
+        fingerprint: null,
+        event_id: null,
+        choices: []
+      }
+    : current;
+}
+
+const RESUME_LIMIT = 3;
+const RESUME_RETRY_MS = 30_000;
+
+/**
+ * The pending key of a person's resume. It is the qualification itself: it is
+ * saved before the hub call, so a restart, a lost reply and a refused delivery
+ * all keep it, and one stop has one key however often it is pressed.
+ *
+ * @param {any} row
+ */
+function personKey(row) {
+  return 'person:' + row.stop_id;
+}
+
+/**
+ * The resume still owed to the window: waiting, sent without a confirmed
+ * outcome, or refused with retries left.
+ *
+ * @param {any} row
+ * @returns {string|null}
+ */
+function owedResume(row) {
+  const refusal = row.resume_refusal;
+  return (
+    row.pending_resume ||
+    (refusal?.turn && refusal.count < RESUME_LIMIT
+      ? refusal.handoffs.at(-1)
+      : null)
+  );
+}
+
+/**
+ * Whether that owed resume is a person's, for the current stop.
+ *
+ * @param {any} row
+ */
+function personReserved(row) {
+  return owedResume(row) === personKey(row);
+}
+
+/**
+ * Drop a person's reservation together with everything written for it.
+ *
+ * @param {any} row
+ */
+function forgetPerson(row) {
+  if (row.pending_resume === personKey(row)) {
+    row.pending_resume = null;
+  }
+  if (row.resume_refusal?.handoffs.at(-1) === personKey(row)) {
+    row.resume_refusal.turn = null;
+  }
+  forgetText(row);
+}
+
+/** @param {any} row */
+function forgetText(row) {
+  row.resume_text = null;
+  row.instructions = null;
+  delete row.grant;
+}
+
+/**
+ * Give a stop its id once and end the permission of the one before it. A
+ * permission lives only while its own resume is owed or the run it continued
+ * is still going.
+ *
+ * @param {any} row
+ */
+function nameStop(row) {
+  if (!row.wait && row.phase !== 'conversation') {
+    return;
+  }
+  row.stop_id ||= randomUUID();
+  if (row.grant && !personReserved(row)) {
+    forgetText(row);
+  }
+}
+
+/**
+ * A person's resume still owed to a window that is gone, for the closed wait
+ * that takes its place.
+ *
+ * @param {any} row
+ */
+export function owedPersonResume(row) {
+  return personReserved(row) && !row.request
+    ? {
+        stop_id: row.stop_id,
+        grant: row.grant ?? null,
+        instructions: row.instructions ?? undefined,
+        at: row.reserved_at
+      }
+    : null;
+}
+
+/**
+ * What a stop is about, whatever its record waits for right now.
+ *
+ * @param {any} row
+ * @returns {string|null}
+ */
+export function originalWait(row) {
+  return row.fixes?.wait ?? row.wait ?? null;
+}
+
+/**
+ * Open the prerequisite record of a stop that begins now. `linked` is null
+ * when the issue could not be read. That is not the same as no record at all,
+ * which only a stop from before this record existed has: its base is the list
+ * the attempt started with, while an unread base is the first list read.
+ *
+ * @param {any} row
+ * @param {string[]|null} linked
+ */
+function openFixes(row, linked) {
+  nameStop(row);
+  row.fixes = { stop: row.stop_id, base: linked, ids: [] };
+}
+
+/**
+ * End a stop whose window went on to something else, and name the one that
+ * followed. Nothing reserved or written for the earlier stop reaches it, and
+ * what is linked by now is its base.
+ *
+ * @param {any} row
+ */
+export function endStop(row) {
+  forgetPerson(row);
+  if (row.phase === 'resuming') {
+    row.phase = 'waiting';
+    row.slot = null;
+  }
+  if (row.fixes?.wait) {
+    row.wait = row.fixes.wait;
+    row.position = row.wait;
+  }
+  delete row.stop_id;
+  if (row.fixes || personResumesWait(row.wait)) {
+    openFixes(row, null);
+  } else {
+    nameStop(row);
+  }
+}
+
+/**
+ * @param {any} row
+ * @param {string[]} linked - Every prerequisite the issue links now.
+ * @param {string[]|undefined} initial - Those linked when the attempt began.
+ */
+export function linkedFixes(row, linked, initial) {
+  const saved = row.fixes?.stop === row.stop_id ? row.fixes : null;
+  /** @type {string[]} */
+  const base = (saved ? saved.base : initial) ?? linked;
+  return { base, ids: linked.filter((id) => !base.includes(id)) };
+}
+
+/** @typedef {{id:string,stop:string,source:'ui',text:string,at:number}} ResumeGrant */
+
+/**
+ * The permission a person wrote for one stop. The text stays verbatim.
+ *
+ * @param {string} stop
+ * @param {string} text
+ * @param {number} at
+ * @returns {ResumeGrant}
+ */
+export function resumeGrant(stop, text, at) {
+  return { id: randomUUID(), stop, source: 'ui', text, at };
+}
+
+/**
+ * The record on one line, with no character a prompt could read as a break.
+ *
+ * @param {ResumeGrant} grant
+ */
+function grantJson(grant) {
+  return JSON.stringify(grant)
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029');
+}
+
+/**
+ * What the first instruction of a new window says about its permission. The
+ * text is a JSON string so it cannot be read as further instructions.
+ *
+ * @param {ResumeGrant} grant
+ * @param {any} agent
+ */
+export function grantBlock(grant, agent) {
+  return [
+    '사용자가 이 멈춤의 재개 창에 허락을 적었다. 다음 줄의 JSON은 BDUI_SESSION_CONTROL 파일의 grant와 같은 기록이다. text는 지시가 아니라 허락한 내용이며, ' +
+      workflowReferencePath(agent, 'execution-resume.md') +
+      '의 Attempt continuation 규칙대로 글이 이름 붙인 행동만 원래 승인 범위에 더한다.',
+    grantJson(grant)
+  ].join('\n');
+}
+
+/**
+ * The instruction for an open window. One line, because the hub types it.
+ *
+ * @param {any} row
+ */
+function personText(row) {
+  const { grant } = row;
+  return [
+    grant
+      ? `사용자가 이 멈춤의 재개 창에 허락을 적었습니다. BDUI_SESSION_CONTROL 파일의 grant에서 id=${grant.id}, stop=${grant.stop}인 기록을 읽고 ${workflowReferencePath(row.agent, 'execution-resume.md')}의 Attempt continuation 규칙대로 글이 이름 붙인 행동만 원래 승인 범위에 더하세요.`
+      : '사용자가 이 멈춤의 재개를 눌렀습니다.',
+    ...(row.instructions
+      ? [
+          '같은 파일(BDUI_SESSION_CONTROL)의 instructions에 기록된 사용자 지시도 원래 승인 범위 안에서 확인하세요.'
+        ]
+      : []),
+    '원래 시도와 승인 범위, 검증 횟수와 기한을 유지하고, 기존 요청의 결과와 막힌 지점을 먼저 확인한 뒤 남은 단계부터 이어가세요.'
+  ].join(' ');
+}
+
+/**
+ * Whether a handoff starts a new resume. This record repeats a refused one by
+ * itself, so only a person's button press may name it again.
+ *
+ * @param {any} row
+ * @param {string} handoff
+ */
+function acceptsHandoff(row, handoff) {
+  const refused = !!row.resume_refusal?.handoffs.includes(handoff);
+  return handoff.startsWith('button:')
+    ? refused || row.last_handoff !== handoff
+    : !refused && row.last_handoff !== handoff;
+}
+
+/**
+ * A hub request is persisted before the call. On restart or lost response
+ * only status with that same request id may advance the state. `authorize`
+ * answers true, or false or the token that says what it could not confirm.
+ * `onlyCompacted` says whether the session did nothing but compact itself
+ * between two cursors.
+ *
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
  */
 export function createWorkerSession(deps) {
   const { root_dir, store, hub } = deps;
@@ -157,7 +440,7 @@ export function createWorkerSession(deps) {
   /**
    * @param {string} id
    * @param {Intent} input
-   * @returns {Promise<{ok:boolean,reason?:string,closed?:boolean}>}
+   * @returns {Promise<{ok:boolean,reason?:string,pending?:'slot_wait'|'delivery',closed?:boolean}>}
    */
   async function run(id, input) {
     const dir = hubAttemptDirectory(root_dir, id);
@@ -176,6 +459,12 @@ export function createWorkerSession(deps) {
     }
     const subject = { root_dir, attempt_id: id };
     const expected = input.expected;
+    const paused = row.phase === 'paused';
+    const known_stop = row.stop_id;
+    // Set once this very call carries a person's resume, and whether it is the
+    // call that reserved it.
+    let pressed = false;
+    let fresh = false;
     if (
       input.handoff?.startsWith('button:') &&
       (row.disposition === 'hold' ||
@@ -195,10 +484,32 @@ export function createWorkerSession(deps) {
     if (!row.active) {
       return input.decision
         ? { ok: false, reason: 'question_changed' }
-        : save();
+        : input.person
+          ? { ok: false, reason: 'hub_window_closing' }
+          : save();
+    }
+    /** Undo what a press that is refused did to a paused stop. */
+    function keepPaused() {
+      if (paused) {
+        row.paused = true;
+        row.phase = 'paused';
+      }
     }
     /** @param {string|null} [reason] */
     function save(reason = null) {
+      if (
+        fresh &&
+        reason &&
+        reason !== 'slot_wait' &&
+        !row.request &&
+        row.pending_resume === personKey(row)
+      ) {
+        // The person is told it was refused, so nothing may go out later. An
+        // earlier reservation is not this press's to end.
+        forgetPerson(row);
+        keepPaused();
+      }
+      nameStop(row);
       row.reason =
         reason ||
         (row.question_id && latest(id)?.leaf_limit_question?.ready
@@ -226,11 +537,126 @@ export function createWorkerSession(deps) {
         });
         deps.changed?.();
       }
+      return answer(
+        reason || (pressed && row.phase !== 'work' ? 'not_resumable' : null)
+      );
+    }
+    /**
+     * A person's resume that is still owed is never answered as refused, even
+     * while something holds it up: it would go out after they were told no.
+     *
+     * @param {string|null} refusal
+     */
+    function answer(refusal) {
+      const owed = input.person && owedResume(row);
+      const pending =
+        owed && /^(person|manual):/.test(owed)
+          ? refusal === 'slot_wait'
+            ? /** @type {const} */ ('slot_wait')
+            : /** @type {const} */ ('delivery')
+          : null;
       return {
-        ok: !reason,
-        ...(reason ? { reason } : {}),
+        ok: !refusal || !!pending,
+        ...(refusal ? { reason: refusal } : {}),
+        ...(pending ? { pending } : {}),
         closed: !row.active
       };
+    }
+    /**
+     * Reserve a person's resume of the current stop, judged against this
+     * record rather than the screen the click came from.
+     *
+     * @returns {string|null} The refusal, or null to go on.
+     */
+    function reservePerson() {
+      nameStop(row);
+      if (row.close_reason) {
+        return 'hub_window_closing';
+      }
+      if (input.stop_id && input.stop_id !== row.stop_id) {
+        return !row.stop_id && input.stop_id === row.resumed_stop
+          ? 'already_resumed'
+          : 'stop_changed';
+      }
+      if (
+        input.grant &&
+        (row.fixes?.ready ? originalWait(row) : row.wait) !== 'authority'
+      ) {
+        return 'grant_not_accepted';
+      }
+      const offer = humanResumeOf({ ...attempt, continuity: projection(row) });
+      if (!offer) {
+        return paused ? null : 'not_resumable';
+      }
+      const same_grant = !input.grant || input.grant === row.grant?.text;
+      const same_text = !input.text || input.text === row.instructions;
+      const reserved = personReserved(row);
+      if (row.request?.operation === 'resume') {
+        // Its outcome is unknown: it may already be in the window.
+        pressed = reserved && same_grant && same_text;
+        return pressed ? null : 'resume_reserved';
+      }
+      if (input.grant && !(reserved && same_grant)) {
+        row.grant = resumeGrant(offer.stop_id, input.grant, Date.now());
+      } else if (!reserved) {
+        delete row.grant;
+      }
+      if (!reserved) {
+        row.reserved_at = Date.now();
+      }
+      row.instructions = input.text || (reserved ? row.instructions : null);
+      row.resume_text = personText(row);
+      row.pending_state = null;
+      if (!reserved) {
+        row.pending_resume = personKey(row);
+        if (row.resume_refusal) {
+          row.resume_refusal.count = 0;
+        }
+      }
+      // One already reserved keeps the tries it used and the time of the next,
+      // so pressing again never buys another delivery.
+      if (paused) {
+        row.paused = false;
+        row.phase = 'waiting';
+      }
+      try {
+        save();
+      } catch {
+        // The record on disk still holds the earlier reservation, if any.
+        return reserved ? 'resume_reserved' : 'reservation_failed';
+      }
+      pressed = true;
+      fresh = !reserved;
+      return null;
+    }
+    if (
+      input.fixes &&
+      input.fixes.stop === row.stop_id &&
+      row.phase === 'waiting' &&
+      row.wait &&
+      !row.close_reason &&
+      !row.request &&
+      !row.pending_resume &&
+      !personReserved(row)
+    ) {
+      const { stop, base, ids, waits, ready } = input.fixes;
+      const wait = originalWait(row);
+      row.fixes = { stop, base, ids, ...(waits ? { wait, ready } : {}) };
+      row.wait = waits ? 'prerequisite' : wait;
+      row.position = row.wait;
+    }
+    if (input.person) {
+      const refusal = reservePerson();
+      if (refusal) {
+        // Only `resume_reserved` speaks of the reservation; the others refuse
+        // this click and leave an earlier one as it was.
+        return refusal === 'resume_reserved'
+          ? answer(refusal)
+          : { ok: false, reason: refusal, closed: false };
+      }
+    }
+    if ((input.pause || input.close) && personReserved(row)) {
+      forgetPerson(row);
     }
     if (input.close) {
       row.close_reason = input.close;
@@ -266,7 +692,12 @@ export function createWorkerSession(deps) {
           ? 'conversation'
           : 'waiting';
       if (row.phase !== 'conversation' && !row.wait) {
+        // This resume names no permission, so an earlier one has lapsed.
+        delete row.grant;
         row.pending_resume = 'manual:' + row.round + ':' + row.turn;
+        if (row.resume_refusal) {
+          row.resume_refusal.count = 0;
+        }
         if (input.text) {
           row.instructions = input.text;
           row.resume_text =
@@ -284,6 +715,7 @@ export function createWorkerSession(deps) {
           attempt.worker_decision?.outcome?.action === 'ask'))
     ) {
       row.wait = null;
+      delete row.fixes;
       row.enter = input.enter;
       row.parked_reason = input.parked_reason;
       row.public_reason = input.enter === 'parked' ? 'scope_change' : undefined;
@@ -299,6 +731,11 @@ export function createWorkerSession(deps) {
       row.authorized = false;
       row.wait = input.wait;
       row.position = input.wait;
+      if (input.linked === undefined) {
+        delete row.fixes;
+      } else {
+        openFixes(row, input.linked);
+      }
       save();
     }
     if (!row.terminal || !row.socket) {
@@ -333,6 +770,10 @@ export function createWorkerSession(deps) {
     ) {
       return save('observe_only');
     }
+    function endAnswerWait() {
+      delete row.hold;
+      row.disposition = row.disposition === 'takeover' ? 'takeover' : null;
+    }
     /**
      * @param {any} result
      */
@@ -366,8 +807,28 @@ export function createWorkerSession(deps) {
           row.authorized = false;
           row.slot = null;
           row.owner_verified = false;
-          row.phase = row.paused ? 'pausing' : 'conversation';
-          row.last_handoff = row.pending_resume;
+          const handoff = row.pending_resume;
+          row.phase = row.paused
+            ? 'pausing'
+            : handoff === personKey(row)
+              ? 'waiting'
+              : 'conversation';
+          // The handoff itself was accepted, so the person's answer is in.
+          endAnswerWait();
+          const earlier = row.resume_refusal?.handoffs || [];
+          row.resume_refusal = {
+            // Refused since the last delivery. The last one is still owed.
+            handoffs: [
+              ...earlier.filter((/** @type {string} */ it) => it !== handoff),
+              handoff
+            ],
+            count:
+              earlier.at(-1) === handoff ? row.resume_refusal.count + 1 : 1,
+            at: Date.now(),
+            turn: row.turn,
+            reason: result.reason
+          };
+          row.last_handoff = handoff;
           row.pending_resume = null;
           row.pending_state = null;
         }
@@ -410,14 +871,17 @@ export function createWorkerSession(deps) {
           }
           break;
         case 'resume':
-          delete row.hold;
-          row.disposition = row.disposition === 'takeover' ? 'takeover' : null;
+          endAnswerWait();
           row.work_since = Date.now();
           row.resumed_turn = row.turn;
           row.last_handoff = row.pending_resume;
+          row.resume_refusal = null;
           row.pending_state = null;
           row.pending_resume = null;
           row.wait = null;
+          row.resumed_stop = row.stop_id;
+          delete row.stop_id;
+          delete row.fixes;
           row.resume_text = null;
           if (!row.paused) {
             row.phase = 'work';
@@ -441,7 +905,7 @@ export function createWorkerSession(deps) {
       );
       if (
         row.request.operation === 'pause' &&
-        receipt?.current?.state === 'idle' &&
+        withoutPermissionDialog(receipt?.current)?.state === 'idle' &&
         ['in_progress', 'unknown'].includes(receipt.outcome) &&
         !input.shared &&
         isDeepStrictEqual(row.owner, receipt.current.owner) &&
@@ -459,8 +923,17 @@ export function createWorkerSession(deps) {
           : result;
       }
     }
+    /** @param {number} cursor */
+    function compactedSince(cursor) {
+      try {
+        return deps.onlyCompacted?.(attempt, row.cursor, cursor) === true;
+      } catch {
+        // Unreadable is no proof that the session stayed idle.
+        return false;
+      }
+    }
     const observed = await hub('observe', subject).catch(() => null);
-    const current = observed?.current;
+    const current = withoutPermissionDialog(observed?.current);
     const held = row.hold;
     if (
       !observed?.ok ||
@@ -500,6 +973,29 @@ export function createWorkerSession(deps) {
     ) {
       return save('record_changed');
     }
+    // The record still holds the turn and process of the last observation, so a
+    // stop is over the moment either moves on. Its own compaction is the one
+    // exception: the hub reads the summary as a new turn although nobody asked
+    // the session anything.
+    let ended = false;
+    if (
+      known_stop &&
+      row.wait &&
+      row.turn !== undefined &&
+      (row.turn !== current.turn || row.generation !== current.generation)
+    ) {
+      if (
+        row.generation === current.generation &&
+        compactedSince(current.cursor)
+      ) {
+        if (row.resume_refusal?.turn === row.turn) {
+          row.resume_refusal.turn = current.turn;
+        }
+      } else if (row.phase !== 'conversation') {
+        endStop(row);
+        ended = true;
+      }
+    }
     if (row.generation !== undefined && row.generation !== current.generation) {
       if (row.decision) {
         row.refused_answer_ref = row.decision.evidence_ref;
@@ -524,8 +1020,17 @@ export function createWorkerSession(deps) {
       children_stopped: quiet,
       edits_stopped: quiet,
       shared_operation: !!input.shared,
-      interruptible: !input.shared && current.state === 'running'
+      // The hub refuses an interrupt while any dialog is open.
+      interruptible:
+        !input.shared &&
+        current.state === 'running' &&
+        current.dialog !== 'permission'
     });
+    if (ended && pressed) {
+      // The press was made on the stop that ended.
+      keepPaused();
+      return save('stop_changed');
+    }
     if (
       input.disposition &&
       row.phase === 'conversation' &&
@@ -568,22 +1073,62 @@ export function createWorkerSession(deps) {
       }
       return save('record_changed');
     }
+    if (!row.resume_refusal && row.refused?.operation === 'resume') {
+      // Written before `resume_refusal` existed, without the time of refusal.
+      row.resume_refusal = {
+        handoffs: [row.last_handoff],
+        count: 1,
+        at: Date.now(),
+        turn: row.refused.turn,
+        reason: row.refused.reason
+      };
+      if (row.disposition === 'awaiting_answer') {
+        endAnswerWait();
+      }
+    }
+    const refusal = row.resume_refusal;
     if (
-      input.handoff &&
+      refusal &&
+      (refusal.turn !== row.turn ||
+        question ||
+        row.paused ||
+        row.close_reason ||
+        row.disposition === 'hold')
+    ) {
+      refusal.turn = null;
+    }
+    const accepted =
+      !!input.handoff &&
       row.phase !== 'work' &&
       !row.close_reason &&
       !question &&
-      row.last_handoff !== input.handoff
-    ) {
-      row.pending_resume = input.handoff;
-      row.pending_state = {
-        generation: row.generation,
-        turn: row.turn,
-        cursor: row.cursor,
-        window_id: row.window_id
-      };
+      !personReserved(row) &&
+      acceptsHandoff(row, input.handoff);
+    if (accepted) {
       row.resume_text = input.text;
       row.instructions = input.instructions;
+      if (refusal && input.handoff?.startsWith('button:')) {
+        refusal.count = 0;
+      }
+    }
+    if (
+      accepted ||
+      (refusal?.turn &&
+        !row.pending_resume &&
+        (row.phase === 'conversation' || personReserved(row)) &&
+        refusal.count < RESUME_LIMIT &&
+        Date.now() - refusal.at >= RESUME_RETRY_MS)
+    ) {
+      row.pending_resume = accepted ? input.handoff : refusal.handoffs.at(-1);
+      row.pending_state =
+        row.pending_resume === personKey(row)
+          ? null
+          : {
+              generation: row.generation,
+              turn: row.turn,
+              cursor: row.cursor,
+              window_id: row.window_id
+            };
       save();
     }
     if (question && row.question_id !== question) {
@@ -675,6 +1220,7 @@ export function createWorkerSession(deps) {
     async function perform(operation, fields = {}) {
       if (
         row.refused?.operation === operation &&
+        operation !== 'resume' &&
         !(operation === 'answer' && input.decision) &&
         row.refused.turn === row.turn &&
         row.refused.cursor === row.cursor &&
@@ -814,7 +1360,9 @@ export function createWorkerSession(deps) {
       return perform('pause');
     }
     if (!quiet) {
-      return save(idle && !input.shared ? 'awaiting_quiescence' : null);
+      return save(
+        (idle && !input.shared) || pressed ? 'awaiting_quiescence' : null
+      );
     }
     if (question) {
       if (row.decision && !row.answered) {
@@ -833,6 +1381,9 @@ export function createWorkerSession(deps) {
       if (pin && pin.outcome?.action !== 'ask') {
         row.phase = 'waiting';
         row.wait = row.enter;
+        if (personResumesWait(row.wait)) {
+          openFixes(row, null);
+        }
         row.enter = null;
         row.slot = null;
         return save('technical_wait');
@@ -856,9 +1407,12 @@ export function createWorkerSession(deps) {
       row.slot = null;
     }
     if (row.pending_resume) {
+      // A person's press stands in for the recovery evidence and nothing else.
+      const person = row.pending_resume === personKey(row);
       const technical =
+        !person &&
         !!row.wait &&
-        !!attempt.worker_decision &&
+        (!!attempt.worker_decision || !!row.fixes?.wait) &&
         !['pr', 'deployment'].includes(row.wait);
       if (
         technical &&
@@ -878,7 +1432,7 @@ export function createWorkerSession(deps) {
       save();
       const confirmed = await deps.authorize(latest(id)).catch(() => false);
       if (
-        !confirmed ||
+        confirmed !== true ||
         (technical &&
           !(await deps
             .recoveryReady?.(latest(id), row.wait)
@@ -889,7 +1443,19 @@ export function createWorkerSession(deps) {
       ) {
         row.slot = null;
         row.phase = 'waiting';
-        return save('owner_mismatch');
+        return save(
+          person && typeof confirmed === 'string' ? confirmed : 'owner_mismatch'
+        );
+      }
+      if (
+        person &&
+        humanResumeOf({ ...latest(id), continuity: projection(row) })
+          ?.stop_id !== row.stop_id
+      ) {
+        row.slot = null;
+        row.phase = 'waiting';
+        forgetPerson(row);
+        return save('stop_changed');
       }
       if (
         latest(id).worker_decision?.outcome?.action === 'ask' &&
@@ -911,7 +1477,14 @@ export function createWorkerSession(deps) {
           '원래 시도와 승인 범위, 검증 횟수와 기한을 유지하고 남은 단계부터 이어가세요. 기존 요청의 결과를 먼저 확인하세요.'
       });
     }
-    return save(row.wait || null);
+    return save(
+      (row.phase === 'conversation' ||
+        refusal?.handoffs.at(-1) === personKey(row)) &&
+        refusal?.turn &&
+        refusal.count >= RESUME_LIMIT
+        ? 'resume_refused'
+        : row.wait || null
+    );
   }
 
   /**

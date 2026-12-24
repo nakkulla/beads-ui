@@ -87,7 +87,8 @@ export function queueActionTransport(send, queueOf, report) {
 
 /**
  * The shared resume dialog supports legacy conflict retries. Keep its
- * terminal answer for the duration of this click.
+ * terminal answer for the duration of this click. A forced resume already has
+ * its result line, so the dialog is not given a reason to repeat.
  *
  * @param {(payload:Record<string,unknown>)=>Promise<any>} send
  */
@@ -100,6 +101,6 @@ export function resumeSelection(send) {
     if (result?.guarded) {
       stopped = result;
     }
-    return result;
+    return result?.force ? { ...result, reason: null } : result;
   };
 }

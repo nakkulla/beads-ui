@@ -389,7 +389,7 @@ test.each([true, false])(
       reason: 'stopped'
     });
 
-    store.settleMergedPrWait(ROOT, { bead_id, merge_sha: SHA });
+    store.forceSettlePrWait(ROOT, { bead_id, merge_sha: SHA });
     const restarted = createQueueStore();
     const origin = direct ? { ...DIRECT, at: 101 } : null;
 

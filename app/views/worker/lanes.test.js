@@ -15,7 +15,6 @@ import {
   blockedSummary,
   blockedSummaryTemplate,
   candidateCard,
-  discardAbandonCompletionMessage,
   discardAbandonConfirmationMessage,
   discardCompletionMessage,
   discardConfirmationMessage,
@@ -3325,29 +3324,17 @@ describe('discard receipts', () => {
   test.each([
     [
       {},
-      'UI-x1: 실패한 폐기 작업을 포기합니다. 백업과 폐기는 수행되지 않았고 bead는 폐기 이전 상태로 돌아갑니다. 계속할까요?',
-      '폐기 포기됨 · 폐기는 수행되지 않았습니다 (원인: archive_failed)'
+      'UI-x1: 실패한 폐기 작업을 포기합니다. 백업과 폐기는 수행되지 않았고 bead는 폐기 이전 상태로 돌아갑니다. 계속할까요?'
     ],
     [
       { kind: 'stale_work_backup_fresh' },
-      'UI-x1: 실패한 백업 작업을 포기합니다. 백업은 만들어지지 않았고 기존 작업은 그대로 남습니다. 계속할까요?',
-      '백업 포기됨 · 기존 작업은 그대로 남습니다 (원인: archive_failed)'
+      'UI-x1: 실패한 백업 작업을 포기합니다. 백업은 만들어지지 않았고 기존 작업은 그대로 남습니다. 계속할까요?'
     ]
-  ])(
-    'shares exact abandon confirmation and completion wording',
-    (operation, confirmation, completion) => {
-      const input = { ...operation, last_error: 'archive_failed' };
+  ])('shares exact abandon confirmation wording', (operation, confirmation) => {
+    const message = discardAbandonConfirmationMessage('UI-x1', operation);
 
-      const confirmation_message = discardAbandonConfirmationMessage(
-        'UI-x1',
-        input
-      );
-      const completion_message = discardAbandonCompletionMessage(input);
-
-      expect(confirmation_message).toBe(confirmation);
-      expect(completion_message).toBe(completion);
-    }
-  );
+    expect(message).toBe(confirmation);
+  });
 
   test('uses the shared state-specific confirmation wording', () => {
     expect(discardConfirmationMessage('UI-x1', 'unmerged')).toContain(
@@ -3756,7 +3743,7 @@ describe('discard receipts', () => {
     expect(abandon_title).toBe(
       '실패한 폐기 작업을 포기합니다 — 백업·폐기는 수행되지 않았고 bead는 폐기 이전 상태로 돌아갑니다'
     );
-    expect(normal_labels).toEqual(['세션에서 이어가기', '폐기']);
+    expect(normal_labels).toEqual(['세션에서 이어가기', '폐기', '⋯']);
   });
 });
 
@@ -4479,7 +4466,7 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
 
   test('draws no foot on a card row whose only foot material was usage', () => {
     const row = renderRow({
-      lane: 'pr_wait',
+      lane: 'queue',
       done: false,
       draggable: false,
       usage: USAGE
@@ -4487,6 +4474,33 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
 
     expect(row.querySelector('.worker-mini__foot')).toBeNull();
     expect(row.querySelector('.worker-chips .worker-usage')).not.toBeNull();
+  });
+
+  test('ends the foot of every PR 대기 row with ⋯, with no other action too', () => {
+    const row = renderRow({
+      id: 'UI-p1',
+      lane: 'pr_wait',
+      done: false,
+      draggable: false
+    });
+
+    const button = /** @type {HTMLElement} */ (
+      row.querySelector('.worker-mini__actions')?.lastElementChild
+    );
+
+    expect([
+      button.className,
+      button.getAttribute('title'),
+      button.getAttribute('aria-label'),
+      button.dataset.forceKind,
+      button.dataset.forceId
+    ]).toEqual([
+      'op-btn op-btn--icon worker-force__open',
+      '강제 조작',
+      '강제 조작',
+      'bead',
+      'UI-p1'
+    ]);
   });
 
   test('draws the dependency chips before the coordinate row', () => {
@@ -6746,9 +6760,11 @@ describe('miniRow row actions (UI-5ksp §4.6)', () => {
       mount
     );
 
-    expect(mount.querySelector(selector)?.lastElementChild?.className).toBe(
-      'worker-mini__rowops'
-    );
+    expect(
+      mount
+        .querySelector(selector)
+        ?.lastElementChild?.classList.contains('worker-mini__rowops')
+    ).toBe(true);
   });
 
   test.each(['mini', 'candidate'])(
@@ -8284,32 +8300,46 @@ describe('queueRowOps (UI-6g3t §4)', () => {
     return mount.querySelector('.worker-mini__rowops');
   }
 
-  test('renders only 지금 시작 and ✕ without nudgeable', () => {
+  test('renders only 지금 시작, ✕ and ⋯ without nudgeable', () => {
     const ops = renderOps({});
 
     const glyphs = Array.from(
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(glyphs).toEqual(['지금 시작', '✕']);
+    expect(glyphs).toEqual(['지금 시작', '✕', '⋯']);
   });
 
-  test('renders 지금 시작 ↑ ↓ ✕ in that order when nudgeable', () => {
+  test('renders 지금 시작 ↑ ↓ ✕ ⋯ in that order when nudgeable', () => {
     const ops = renderOps({}, { nudgeable: true });
 
     const glyphs = Array.from(
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(glyphs).toEqual(['지금 시작', '↑', '↓', '✕']);
+    expect(glyphs).toEqual(['지금 시작', '↑', '↓', '✕', '⋯']);
   });
 
-  test('keeps ✕ last so its place does not move with the width', () => {
+  test.each([
+    ['a row with every operation', {}],
+    ['a row that cannot be dragged', { draggable: false }]
+  ])('wraps the group inside a narrow column on %s', (_name, fields) => {
+    const ops = renderOps(fields, { nudgeable: true });
+
+    // The one class whose rule wraps a row's buttons and caps the group at the
+    // card. The isolated overflow probe measures the result.
+    expect(ops?.classList.contains('worker-mini__actions')).toBe(true);
+  });
+
+  test('keeps ✕ and ⋯ last so their place does not move with the width', () => {
     const ops = renderOps({}, { nudgeable: true });
 
-    const last = /** @type {HTMLElement} */ (ops).lastElementChild;
+    const last = Array.from(/** @type {HTMLElement} */ (ops).children).slice(
+      -2
+    );
 
-    expect(last?.className).toContain('worker-mini__rowops-remove');
+    expect(last[0].className).toContain('worker-mini__rowops-remove');
+    expect(last[1].className).toContain('worker-force__open');
   });
 
   test('carries the queue-remove action and the icon token on ✕', () => {
@@ -8341,14 +8371,17 @@ describe('queueRowOps (UI-6g3t §4)', () => {
     expect(named).toBe(true);
   });
 
-  test('renders nothing for a departed row', () => {
-    const ops = renderOps({ done: true });
+  test.each([
+    ['a departed row', { done: true }],
+    ['a row that cannot be dragged', { draggable: false }]
+  ])('leaves only ⋯ on %s', (_name, fields) => {
+    const ops = renderOps(fields);
 
-    expect(ops).toBeNull();
+    expect(ops?.textContent?.trim()).toBe('⋯');
   });
 
-  test('renders nothing for a row that cannot be dragged', () => {
-    const ops = renderOps({ draggable: false });
+  test('renders nothing for the shadow of a running tile', () => {
+    const ops = renderOps({ draggable: false, ghost: true });
 
     expect(ops).toBeNull();
   });
@@ -8444,7 +8477,7 @@ describe('대기 진입 유예 (UI-q1tg §3.3)', () => {
     ).toContain('지금 시작');
   });
 
-  test('keeps ✕ at the end of the 조작 group', () => {
+  test('keeps ✕ and ⋯ at the end of the 조작 group', () => {
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
 
     const row = renderWaitingRow({ added_at: NOW - 5_000 });
@@ -8452,7 +8485,7 @@ describe('대기 진입 유예 (UI-q1tg §3.3)', () => {
     const glyphs = Array.from(
       row.querySelectorAll('.worker-mini__rowops button')
     ).map((button) => button.textContent?.trim());
-    expect(glyphs).toEqual(['지금 시작', '✕']);
+    expect(glyphs).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('keeps only the start-now button once the grace has run out (UI-jq61)', () => {
@@ -8706,7 +8739,7 @@ describe('waiting row gate chip and operations (UI-01wh §3.2·§3.3)', () => {
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['지금 시작', '✕']);
+    expect(labels).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('draws 지금 시작 but no ▶ 재개 on a provider gate outside the grace', () => {
@@ -8718,7 +8751,7 @@ describe('waiting row gate chip and operations (UI-01wh §3.2·§3.3)', () => {
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['지금 시작', '✕']);
+    expect(labels).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   // 서버 기록으로 선 게이트도 같은 `item.gate` 재료다 (UI-1l3a §3.3). `↻ 지금
@@ -8734,7 +8767,7 @@ describe('waiting row gate chip and operations (UI-01wh §3.2·§3.3)', () => {
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['지금 시작', '✕']);
+    expect(labels).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('puts ↻ 지금 프로브 in the exit line of the gate chip popup', () => {
@@ -8771,7 +8804,7 @@ describe('waiting row gate chip and operations (UI-01wh §3.2·§3.3)', () => {
       /** @type {HTMLElement} */ (ops).querySelectorAll('button')
     ).map((button) => button.textContent?.trim());
 
-    expect(labels).toEqual(['지금 시작', '✕']);
+    expect(labels).toEqual(['지금 시작', '✕', '⋯']);
   });
 
   test('makes the gate popup content from the gate lines', () => {
@@ -9002,6 +9035,29 @@ describe('대기 카드 표면 정리 2차 (UI-0bvr)', () => {
 
     expect(mount.querySelector('.wait-summary__item')?.textContent).toContain(
       '선행 A-2'
+    );
+  });
+
+  test('says a stop in words in the summary item line', () => {
+    render(
+      blockedSummaryTemplate([
+        {
+          root_dir: '/repo',
+          wait_reasons: [
+            {
+              .../** @type {any} */ (prerequisiteOf('A-1', [])),
+              kind: 'recovery',
+              headline: '대기 · recovery:authority',
+              verdict: 'action_required'
+            }
+          ]
+        }
+      ]),
+      mount
+    );
+
+    expect(mount.querySelector('.wait-summary__item')?.textContent).toContain(
+      '승인 범위 밖의 허락이 필요해 멈춤'
     );
   });
 
@@ -9240,7 +9296,7 @@ describe('대기 카드 표면 정리 2차 (UI-0bvr)', () => {
       row.querySelector('.worker-mini__head')
     );
 
-    expect(head.lastElementChild?.className).toBe('worker-mini__rowops');
+    expect(head.lastElementChild?.classList).toContain('worker-mini__rowops');
     expect(head.querySelector('.worker-mini__reason')).toBeNull();
     expect(head.nextElementSibling?.className).toBe('worker-mini__reason-line');
     expect(head.nextElementSibling?.textContent).toContain(

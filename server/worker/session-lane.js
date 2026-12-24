@@ -6,6 +6,8 @@
  * verdict, and judges liveness and the answer wait from observed facts. No I/O.
  */
 import { conversationLaunchFlags } from '../conversation-settings.js';
+import { FORCE_CALLER_ENV } from './force/caller.js';
+import { preToolHookGroup } from './guard-hook.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { terminalResultOf } from './runner/session.js';
 
@@ -28,6 +30,7 @@ export const SESSION_LANE_STOP = '세션 레인';
  */
 export const SESSION_LANE_FORBIDDEN_ENV = new Set([
   'BDUI_ATTEMPT_ID',
+  FORCE_CALLER_ENV,
   'CLAUDE_HOOK_SUPPRESS',
   'CODEX_SILENT',
   'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS'
@@ -77,7 +80,10 @@ export function sessionLaneEnv(input) {
  * the effort, so no effort flag is added. Neither codex nor agy can pick its
  * session id up front; the scheduler reads it after the window opens.
  *
- * @param {{ runner: 'claude'|'codex'|'agy', model?: string|null, effort?: string|null, speed?: string|null, session_id?: string|null, resume_session_id?: string|null, system_prompt: string, task_prompt: string, catalog?: any }} input
+ * `permission_hook_path` is the attempt's tool hook, given to a claude window
+ * the Worker drives, so its work phase never waits on a permission dialog.
+ *
+ * @param {{ runner: 'claude'|'codex'|'agy', model?: string|null, effort?: string|null, speed?: string|null, session_id?: string|null, resume_session_id?: string|null, permission_hook_path?: string|null, system_prompt: string, task_prompt: string, catalog?: any }} input
  * @returns {string[]}
  */
 export function sessionLaneCommandArgs(input) {
@@ -121,6 +127,18 @@ export function sessionLaneCommandArgs(input) {
         ? ['--session-id', input.session_id]
         : []),
     ...flags,
+    ...(input.permission_hook_path
+      ? [
+          '--settings',
+          JSON.stringify({
+            hooks: {
+              PermissionRequest: [
+                preToolHookGroup(input.permission_hook_path, 'claude')
+              ]
+            }
+          })
+        ]
+      : []),
     '--append-system-prompt',
     input.system_prompt,
     input.task_prompt

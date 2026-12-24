@@ -37,7 +37,16 @@ vi.mock('../worker/attach.js', () => ({
   reconcileWorkerRepoOperations: () => Promise.resolve(),
   refreshWorkerExternalPrs: () => Promise.resolve(false),
   resumeWorkerAttempt: vi.fn(() => Promise.resolve({ ok: true })),
-  retryWorkerCleanup: () => Promise.resolve({ ok: true }),
+  forceWorker: vi.fn(() =>
+    Promise.resolve({
+      ok: true,
+      outcome: 'applied',
+      line: '답하지 않은 질문으로 돌아갔습니다',
+      steps: [{ step: 'returned_to_question', result: 'ok' }],
+      failure: null,
+      waiting_for: null
+    })
+  ),
   reviseApproveWorkerBead: () => Promise.resolve({ ok: true }),
   reviseFixWorkerBead: () => Promise.resolve({ ok: true }),
   startWorkerRepoOperationRun: () => Promise.resolve({ ok: true }),
@@ -54,8 +63,10 @@ vi.mock('../worker/attach.js', () => ({
 
 const { setConnWorkspace } = await import('./context.js');
 const { getWorkerRuntime } = await import('../worker/runtime.js');
-const { resumeWorkerAttempt } = await import('../worker/attach.js');
+const { forceWorker, resumeWorkerAttempt } =
+  await import('../worker/attach.js');
 const handlers = await import('./worker-handlers.js');
+const { summarizeQueue } = await import('./queue-summary.js');
 
 const WS = '/tmp/example/queue-hold-ws';
 
@@ -229,40 +240,201 @@ describe('parked tile resolution (UI-gjp2 §3.3)', () => {
     expect(inquiry_calls).toEqual([]);
   });
 
+  /**
+   * @param {string} reason
+   * @param {Record<string, any>} [payload]
+   * @param {Record<string, any>} [patch]
+   */
+  async function resumeWait(reason, payload = {}, patch = {}) {
+    const store = getWorkerRuntime().queueStore;
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: /** @type {any} */ ({
+        attempt_id: 'recovery',
+        bead_id: 'UI-1',
+        status: 'waiting',
+        repo: '/repo',
+        cause_detail: { recovery: { reason } },
+        ...patch
+      })
+    });
+    const { reply } = await dispatch(
+      handlers.handleWorkerAttemptResume,
+      'worker-attempt-resume',
+      {
+        attempt_id: 'recovery',
+        expected_revision: store.snapshot(WS).revision,
+        ...payload
+      }
+    );
+    return reply;
+  }
+
   test.each([
     'authority',
     'credential',
     'no_progress',
     'verification',
     'reconcile',
-    'unclassified',
-    'prerequisite',
-    'unknown'
-  ])('refuses Worker resume requests for %s recovery', async (reason) => {
-    const store = getWorkerRuntime().queueStore;
-    store.appendAttempt(WS, {
-      expected_revision: store.snapshot(WS).revision,
-      attempt: {
-        attempt_id: 'recovery',
-        bead_id: 'UI-1',
-        status: 'waiting',
-        repo: '/repo',
-        cause_detail: { recovery: { reason } }
-      }
+    'unclassified'
+  ])('resumes the Worker on a person click for %s recovery', async (reason) => {
+    const reply = await resumeWait(reason);
+
+    expect(resumeWorkerAttempt).toHaveBeenCalledOnce();
+    expect(reply.payload).toMatchObject({ resumed: true, reason: null });
+  });
+
+  test.each([
+    ['prerequisite', {}, 'recovery_requires_inquiry'],
+    ['unknown', {}, 'recovery_requires_inquiry'],
+    [
+      'prerequisite',
+      {
+        cause_detail: {
+          recovery: { reason: 'prerequisite' },
+          blockers: [{ id: 'UI-2' }]
+        }
+      },
+      'prerequisite_unmet'
+    ],
+    [
+      'authority',
+      { worker_decision: { outcome: { action: 'ask' } } },
+      'recovery_requires_inquiry'
+    ],
+    [
+      'authority',
+      {
+        cause_detail: {
+          recovery: { reason: 'authority' },
+          conversation: { ended_by: 'hold' }
+        }
+      },
+      'recovery_requires_inquiry'
+    ]
+  ])(
+    'refuses a resume made on a seen stop of %s recovery with %o',
+    async (reason, patch, refusal) => {
+      const forced = vi.mocked(forceWorker).mock.calls.length;
+
+      const reply = await resumeWait(reason, { stop_id: 'recovery' }, patch);
+
+      expect(reply.payload).toMatchObject({ resumed: false, reason: refusal });
+      expect(vi.mocked(forceWorker).mock.calls).toHaveLength(forced);
+      expect(resumeWorkerAttempt).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each([
+    ['prerequisite', {}],
+    ['unknown', {}],
+    ['authority', { worker_decision: { outcome: { action: 'ask' } } }]
+  ])(
+    'takes a plain resume of a %s recovery with %o back to its question',
+    async (reason, patch) => {
+      const reply = await resumeWait(reason, {}, patch);
+
+      expect(vi.mocked(forceWorker).mock.calls.at(-1)?.[1]).toMatchObject({
+        target: { kind: 'attempt', attempt_id: 'recovery' },
+        action: 'resume'
+      });
+      expect(reply.payload).toMatchObject({
+        resumed: true,
+        reason: null,
+        force: { line: '답하지 않은 질문으로 돌아갔습니다' }
+      });
+      expect(resumeWorkerAttempt).not.toHaveBeenCalled();
+    }
+  );
+
+  test('passes the stop and the permission as written apart from instructions', async () => {
+    await resumeWait('authority', {
+      stop_id: 'recovery',
+      grant: '  push 해도 된다\n한 번만  ',
+      instructions: '검사부터'
     });
 
-    const { reply } = await dispatch(
-      handlers.handleWorkerAttemptResume,
-      'worker-attempt-resume',
-      { attempt_id: 'recovery', expected_revision: store.snapshot(WS).revision }
+    expect(resumeWorkerAttempt).toHaveBeenCalledExactlyOnceWith(
+      WS,
+      'recovery',
+      {
+        stop_id: 'recovery',
+        grant: '  push 해도 된다\n한 번만  ',
+        instructions: '검사부터'
+      }
+    );
+  });
+
+  test.each([
+    ['a permission without its stop', { grant: 'push' }],
+    ['a blank permission', { stop_id: 'recovery', grant: '  ' }],
+    ['a long permission', { stop_id: 'recovery', grant: 'x'.repeat(4001) }],
+    [
+      'a permission long only by its blanks',
+      { stop_id: 'recovery', grant: 'x' + ' '.repeat(4000) }
+    ],
+    ['a permission that is no text', { stop_id: 'recovery', grant: 1 }],
+    ['a stop that is no text', { stop_id: 1 }],
+    ['an empty stop', { stop_id: '' }]
+  ])('rejects %s', async (_label, payload) => {
+    const reply = await resumeWait('authority', payload);
+
+    expect(reply).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+    expect(resumeWorkerAttempt).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    [{ pending: 'slot_wait' }, { reason: null, pending: 'slot_wait' }],
+    [{ pending: 'delivery' }, { reason: null, pending: 'delivery' }],
+    [
+      { pending: 'delivery', reason: 'resume_reserved' },
+      { reason: 'resume_reserved', pending: 'delivery' }
+    ]
+  ])('answers a reserved resume %o as resumed', async (result, expected) => {
+    vi.mocked(resumeWorkerAttempt).mockResolvedValueOnce(
+      /** @type {any} */ ({ ok: true, ...result })
     );
 
+    const reply = await resumeWait('authority');
+
+    expect(reply.payload).toMatchObject({ resumed: true, ...expected });
+  });
+
+  test('reports the refusal of a changed stop', async () => {
+    vi.mocked(resumeWorkerAttempt).mockResolvedValueOnce({
+      ok: false,
+      reason: 'stop_changed'
+    });
+
+    const forced = vi.mocked(forceWorker).mock.calls.length;
+    const reply = await resumeWait('authority', { stop_id: 'earlier' });
+
+    expect(vi.mocked(forceWorker).mock.calls).toHaveLength(forced);
     expect(reply.payload).toMatchObject({
       resumed: false,
-      reason: 'recovery_requires_inquiry'
+      reason: 'stop_changed'
     });
-    expect(inquiry_calls).toEqual([]);
-    expect(resumeWorkerAttempt).not.toHaveBeenCalled();
+  });
+
+  test('projects what a person may continue onto the attempt summary', () => {
+    const stop = (/** @type {string} */ reason) => ({
+      attempt_id: reason,
+      bead_id: 'UI-' + reason,
+      status: 'waiting',
+      cause_detail: { recovery: { reason } }
+    });
+
+    const { attempts } = summarizeQueue({
+      attempts: { authority: stop('authority'), provider: stop('provider') }
+    });
+
+    expect(attempts.authority.human_resume).toEqual({
+      stop_id: 'authority',
+      reason: 'authority',
+      window: 'closed',
+      grant: true
+    });
+    expect(attempts.provider.human_resume).toBeNull();
   });
   test('routes the parked tile click to worker-resolve-in-session', async () => {
     const store = getWorkerRuntime().queueStore;

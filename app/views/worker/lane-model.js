@@ -116,7 +116,7 @@ import {
   specAuthoringFields,
   tileResolveFields
 } from './tile-resolve.js';
-import { waitKindRow } from './wait-vocabulary.js';
+import { waitHeadline, waitKindRow } from './wait-vocabulary.js';
 
 export { latestTerminalAttempt, resolvesConflict };
 
@@ -514,7 +514,9 @@ const DONE_KIND_LABELS = {
  *   deploy_pressure?: import('../../../types/worker-resources.js').ResourceWait,
  *   deployment?: import('./merge-live-progress.js').DirectDeployment,
  *   status_label?: string,
- *   continuity?: {phase:string,slot:boolean,reason?:string,question?:boolean,disposition?:string},
+ *   continuity?: import('./running-grid.js').WindowState,
+ *   human_resume?: import('./running-grid.js').HumanResume,
+ *   resume_refused?: string,
  *   discord_delivery?: {state:string,url?:string},
  *   can_pause?: boolean,
  *   can_resume?: boolean,
@@ -1103,6 +1105,7 @@ function liveAttemptFields(
     attempt_id: typeof a.attempt_id === 'string' ? a.attempt_id : '',
     run_state,
     ...(a.continuity ? { continuity: a.continuity } : {}),
+    ...humanResumeFields(a),
     ...(a.discord_delivery ? { discord_delivery: a.discord_delivery } : {}),
     last_event_at: typeof a.last_event_at === 'number' ? a.last_event_at : null,
     hub_handoff_accounts: a.hub_handoff_accounts,
@@ -1136,6 +1139,25 @@ function liveAttemptFields(
       ? attempt_summary[a.bead_id].usage
       : sumAttemptUsage(attempts, a.bead_id, runner_catalog)
   };
+}
+
+/**
+ * What the server offers a person to continue (UI-npf7), passed on unjudged.
+ * Only a closed stop keeps why its resume did not start on the attempt; an
+ * open one says it in `continuity.reason`.
+ *
+ * @param {any} source - An attempt summary, or a live row made from one.
+ * @returns {{ human_resume?: import('./running-grid.js').HumanResume, resume_refused?: string }}
+ */
+function humanResumeFields({ human_resume, resume_refused }) {
+  return human_resume
+    ? {
+        human_resume,
+        ...(human_resume.window === 'closed' && resume_refused
+          ? { resume_refused }
+          : {})
+      }
+    : {};
 }
 
 /**
@@ -4241,9 +4263,18 @@ export function buildLanes(workspaces, workspaces_state, options) {
           landing = prWaitProgress({ ...landing_input, repo_operations: [] });
         }
       }
+      // The issues that fix an open stop are its prerequisites (UI-npf7): the
+      // closed ones read as released, and an undecorated snapshot still names
+      // them all.
       const blocker_fields = deploy_wait
         ? {}
-        : blockedByFields(bead_id, live.wait);
+        : blockedByFields(
+            bead_id,
+            live.wait,
+            (live.continuity?.fix_ids || []).map(
+              (/** @type {string} */ id) => ({ id })
+            )
+          );
       running.push({
         ...base(bead_id),
         lane: 'running',
@@ -4280,6 +4311,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
         can_pause: live.can_pause,
         can_resume: live.can_resume,
         ...(live.continuity ? { continuity: live.continuity } : {}),
+        ...humanResumeFields(live),
         ...(live.discord_delivery
           ? { discord_delivery: live.discord_delivery }
           : {}),
@@ -5949,7 +5981,7 @@ export function buildLanes(workspaces, workspaces_state, options) {
         (reason) => reason.kind === 'recovery'
       );
       if (item.wait?.recovery && recovery_reason) {
-        item.wait.recovery.sentence = recovery_reason.headline;
+        item.wait.recovery.sentence = waitHeadline(recovery_reason);
         const row = waitKindRow(recovery_reason);
         if (row && recovery_reason.provider_wait) {
           item.wait.recovery.label = row.label;

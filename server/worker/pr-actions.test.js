@@ -19,14 +19,17 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createActivityStore } from './activity-store.js';
-import {
-  __registerWorkerAttachmentForTest,
-  __resetWorkerAttachmentsForTest,
-  enqueueWorkerDirectMerge
-} from './attach.js';
 import { workflowScriptDir } from './attempt-facts.js';
 import { beadDeferLockKey } from './bead-defer.js';
 import { createCleanupInterruptionAnnouncer } from './completion-intent.js';
@@ -43,7 +46,6 @@ import { createPrPoller } from './pr-poller.js';
 import { createQueueStore } from './queue-store.js';
 import * as receiptCheck from './receipt-check.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
-import { __resetWorkerRuntimeForTest, getWorkerRuntime } from './runtime.js';
 import * as sharedFinish from './shared-finish.js';
 import { queueFilePath } from './state-paths.js';
 import { createVerificationQueue } from './verification-queue.js';
@@ -58,43 +60,6 @@ const WS = '/tmp/example-workspace/project-p5';
 const REPO = '/tmp/example-workspace/project-p5';
 const BEAD = 'UI-1';
 const BASE_SHA = 'd'.repeat(40);
-
-test('checks the same PR across unrelated writes before and during the direct lookup', async () => {
-  const store = seedStore();
-  const revision = store.snapshot(WS).revision;
-  getWorkerRuntime().queueStore = store;
-  const pr = prOf({ head_sha: 'a'.repeat(40) });
-  __registerWorkerAttachmentForTest(
-    WS,
-    /** @type {any} */ ({
-      prActions: {
-        directTarget: async () => {
-          store.recordAdmission(WS, { bead_id: 'UI-b', reason: 'not_ready' });
-          return { pr, external: false };
-        }
-      }
-    })
-  );
-  try {
-    store.recordAdmission(WS, { bead_id: 'UI-a', reason: 'not_ready' });
-
-    const result = await enqueueWorkerDirectMerge(WS, {
-      bead_id: BEAD,
-      pr_number: 304,
-      pr_url: pr.url,
-      head_sha: pr.head_sha,
-      target_base: 'main',
-      expected_revision: revision
-    });
-
-    expect(result.queue.merge_queue[0]?.authority?.direct).toMatchObject({
-      head_sha: pr.head_sha
-    });
-  } finally {
-    __resetWorkerAttachmentsForTest();
-    __resetWorkerRuntimeForTest();
-  }
-});
 
 /** @type {string} */
 let tmp_state;
@@ -1443,9 +1408,10 @@ describe('merge click — the three branches (worker-phase2 §6)', () => {
       expected_phase: 'requested',
       reason: 'archive_failed'
     });
-    h.store.abandonDiscardOperation(WS, {
+    h.store.forceAbandonDiscardOperation(WS, {
       operation_id: 'discard-1',
-      resume: null
+      resume: null,
+      done: []
     });
 
     const result = await h.actions.merge(BEAD);
@@ -2395,9 +2361,10 @@ describe('post-merge cleanup — the pr-finish contract ORDER (§6)', () => {
       expected_phase: 'requested',
       reason: 'archive_failed'
     });
-    h.store.abandonDiscardOperation(WS, {
+    h.store.forceAbandonDiscardOperation(WS, {
       operation_id: 'discard-1',
-      resume: null
+      resume: null,
+      done: []
     });
 
     const result = await h.actions.retryCleanup(BEAD);
@@ -4162,6 +4129,7 @@ describe('worker/pr-actions — RepoOperation cleanup lane', () => {
     expect(operations.waitForDeployTerminal).toHaveBeenCalledWith('deploy-1', {
       target_base: 'main',
       merged_sha: 'c'.repeat(40),
+      link_bead_id: BEAD,
       timeout_ms: 321
     });
     expect(completed).toMatchObject({ ok: true, reason: null });
@@ -4396,6 +4364,7 @@ describe('post-merge cleanup — verify absent builds no verify stage (§7.2/§8
     expect(operations.waitForDeployTerminal).toHaveBeenCalledWith('deploy-1', {
       target_base: 'main',
       merged_sha: 'c'.repeat(40),
+      link_bead_id: BEAD,
       timeout_ms: 4321
     });
     expect(env.git_argv.some((args) => args[0] === 'fetch')).toBe(false);
@@ -8811,26 +8780,16 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
     });
   });
 
-  test('settles a stopped merged row against its pinned target (UI-sdcc)', async () => {
+  test('confirms a landing against the pinned target (UI-sdcc)', async () => {
     const h = makeForeign();
-    h.store.setCleanupCursor(WS, {
-      bead_id: BEAD,
-      cursor: 'base_containment',
-      merge_sha: MERGE
-    });
-    h.store.recordCleanupFailure(WS, {
-      bead_id: BEAD,
-      step: 'base_containment',
-      reason: 'script_failed'
-    });
     h.foreign.prDetail.mockImplementation(async () => ({
       state: 'ok',
       data: foreignPr({ state: 'MERGED', merged_sha: MERGE, merge_sha: MERGE })
     }));
 
-    const result = await h.actions.settleMerged(BEAD);
+    const result = await h.actions.confirmLanding(BEAD);
 
-    expect(result).toMatchObject({ ok: true, reason: null });
+    expect(result).toEqual({ ok: true, merge_sha: MERGE });
     expect(h.calls).toContain(
       `git:${TARGET_PATH}:merge-base --is-ancestor ${MERGE} ${TIP}`
     );
@@ -9617,19 +9576,15 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
   /**
    * A row whose cleanup stopped at a deploy that failed after its alignment
    * left the deploy worktree HEAD at the target.
-   *
-   * @param {boolean} [standalone] - Without a prior covering deployment.
    */
-  async function deployFailedRow(standalone = false) {
+  async function deployFailedRow() {
     const world = processWorld();
     const store = seedStore({
       cleanup_failed: {
         [BEAD]: { step: 'repo_operations', reason: 'script_failed' }
       }
     });
-    if (!standalone) {
-      seedPreviousDeploy(store, REPO);
-    }
+    seedPreviousDeploy(store, REPO);
     const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
     world.start.mockReturnValueOnce(
       /** @type {any} */ ({ ok: false, code: 'repo_operation_spawn_failed' })
@@ -9780,41 +9735,46 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     expect(world.start).toHaveBeenCalledTimes(1);
   });
 
-  test('skips only the stopped deployment once and retains its failed run across restart', async () => {
+  /**
+   * Let the row go on without `operation_id`, the way a forced `skip` does:
+   * the skip is recorded first, then the cleanup continues past it.
+   *
+   * @param {ReturnType<typeof cleanupRig>} rig
+   * @param {ReturnType<typeof createQueueStore>} store
+   * @param {string} operation_id
+   */
+  async function skipStoppedRun(rig, store, operation_id) {
+    store.forceRepoOperationResult(WS, {
+      operation_id,
+      forced: {
+        request_id: 'skip-0001',
+        action: 'skip',
+        actor: { kind: 'click' },
+        reason: null,
+        skipped_checks: []
+      }
+    });
+    return rig.env.actions.forceCleanup(BEAD);
+  }
+
+  test('skips only the stopped deployment and retains its failed run across restart', async () => {
     const world = processWorld();
     const store = seedStore();
     const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
     world.marker.current = { exit_code: 1, signal: null };
     await rig.env.actions.merge(BEAD);
-    const queue = store.snapshot(WS);
-    const operation_id = queue.cleanup_failed[BEAD].deploy_operation_id;
+    const operation_id =
+      store.snapshot(WS).cleanup_failed[BEAD].deploy_operation_id;
     if (!operation_id) {
       throw new Error('missing failed deploy');
     }
     const runs = world.start.mock.calls.length;
-    const click = {
-      expected_revision: queue.revision,
-      skip_failure: {
-        stage: /** @type {const} */ ('deploy'),
-        bead_id: BEAD,
-        pr_url: prOf().url,
-        operation_id,
-        target_base: 'main',
-        target_sha: BASE_SHA,
-        merge_sha: MERGED,
-        base_sha: queue.repo_operations[operation_id].effective_base_sha,
-        head_sha: PR_HEAD
-      }
-    };
 
-    const [first, duplicate] = await Promise.all([
-      rig.env.actions.retryCleanup(BEAD, click),
-      rig.env.actions.retryCleanup(BEAD, click)
-    ]);
+    const skipped = await skipStoppedRun(rig, store, operation_id);
     const restored = createQueueStore().snapshot(WS);
 
-    expect(first).toMatchObject({ ok: true });
-    expect(duplicate.ok).toBe(false);
+    expect(skipped).toMatchObject({ ok: true });
+    expect(restored.done.map((row) => row.bead_id)).toEqual([BEAD]);
     expect(restored.repo_operations[operation_id]).toMatchObject({
       state: 'failed',
       pr_skips: { [BEAD]: { stage: 'deploy', merge_sha: MERGED } }
@@ -9822,57 +9782,89 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     expect(world.start).toHaveBeenCalledTimes(runs);
   });
 
-  test('resumes shared acceptance for a closed PR after a deployment skip and restart', async () => {
+  /**
+   * A shared-spec row whose Bead is closed and whose deployment failed, with
+   * the deployment evidence the shared acceptance is given.
+   */
+  async function sharedDeployFailedRow() {
     const world = processWorld();
     const store = seedStore();
-    const { env } = cleanupRig({ store, config: DEPLOY_ONLY, world });
+    const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
     world.marker.current = { exit_code: 1, signal: null };
-    await env.actions.merge(BEAD);
-    const queue = store.snapshot(WS);
-    const pin = cleanupSkip(queue, BEAD, REPO);
+    await rig.env.actions.merge(BEAD);
+    const pin = cleanupSkip(store.snapshot(WS), BEAD, REPO);
     if (!pin) {
       throw new Error('missing deployment skip');
     }
-    const runs = world.start.mock.calls.length;
-    const issue = {
-      ...(await env.bd.readIssue(BEAD)),
-      status: 'closed',
-      metadata: { route: 'spec_backed', shared_spec: { version: 1 } }
-    };
-    env.bd.readIssue.mockResolvedValue(issue);
-    const finish = vi.spyOn(sharedFinish, 'finishSharedSpec');
-    try {
-      finish.mockRejectedValueOnce(new Error('shared_spec_write'));
-      await env.actions.retryCleanup(BEAD, {
-        expected_revision: queue.revision,
-        skip_failure: pin
-      });
-      const restored = createQueueStore();
-      expect(restored.snapshot(WS).cleanup_failed[BEAD]).toMatchObject({
-        step: 'parent_close',
-        reason: 'shared_spec_result'
-      });
-      const retry = cleanupRig({ store: restored, config: DEPLOY_ONLY, world });
-      retry.env.bd.readIssue.mockResolvedValue(issue);
-      let deploy;
-      finish.mockImplementationOnce(async (root, row, source) => {
+    /** @param {ReturnType<typeof cleanupRig>} on */
+    const closeShared = (on) =>
+      on.env.bd.readIssue.mockResolvedValue(
+        /** @type {any} */ ({
+          id: BEAD,
+          status: 'closed',
+          metadata: { route: 'spec_backed', shared_spec: { version: 1 } }
+        })
+      );
+    closeShared(rig);
+    /** @type {unknown[]} */
+    const accepted = [];
+    const finish = vi
+      .spyOn(sharedFinish, 'finishSharedSpec')
+      .mockImplementation(async (root, row, source) => {
         const proof =
           typeof source === 'function'
             ? await source(root, 'main', false)
             : source;
-        deploy = proof.deploy;
+        accepted.push(proof.deploy);
         return true;
       });
+    onTestFinished(() => finish.mockRestore());
+    return { world, store, rig, pin, closeShared, accepted };
+  }
 
-      const result = await retry.env.actions.retryCleanup(BEAD);
+  test('finishes the row on a forced skip and leaves its shared acceptance unconfirmed', async () => {
+    const { world, store, rig, pin, accepted } = await sharedDeployFailedRow();
+    const runs = world.start.mock.calls.length;
 
-      expect(result.ok).toBe(true);
-      expect(deploy).toBe('pr-skip:deploy:' + pin.operation_id);
-      expect(retry.env.bd.setStatus).not.toHaveBeenCalled();
-      expect(world.start).toHaveBeenCalledTimes(runs);
-    } finally {
-      finish.mockRestore();
-    }
+    const result = await skipStoppedRun(rig, store, pin.operation_id);
+
+    const queue = store.snapshot(WS);
+    expect(result.ok).toBe(true);
+    expect(queue.done.map((row) => row.bead_id)).toEqual([BEAD]);
+    expect(accepted).toEqual([]);
+    expect(queue.unconfirmed_acceptances).toMatchObject({
+      [BEAD]: { landing: MERGED }
+    });
+    expect(world.start).toHaveBeenCalledTimes(runs);
+  });
+
+  test('resumes the shared acceptance of a row an earlier version skipped a deployment for', async () => {
+    const { world, pin, closeShared, accepted } = await sharedDeployFailedRow();
+    const runs = world.start.mock.calls.length;
+    const raw = JSON.parse(fs.readFileSync(queueFilePath(WS), 'utf8'));
+    raw.repo_operations[pin.operation_id].pr_skips = {
+      [BEAD]: { ...pin, at: 1 }
+    };
+    raw.pr_wait[0].cleanup_cursor = 'parent_close';
+    raw.cleanup_failed[BEAD] = {
+      step: 'parent_close',
+      reason: 'shared_spec_result',
+      at: 1
+    };
+    fs.writeFileSync(queueFilePath(WS), JSON.stringify(raw));
+    const retry = cleanupRig({
+      store: createQueueStore(),
+      config: DEPLOY_ONLY,
+      world
+    });
+    closeShared(retry);
+
+    const result = await retry.env.actions.retryCleanup(BEAD);
+
+    expect(result.ok).toBe(true);
+    expect(accepted).toEqual(['pr-skip:deploy:' + pin.operation_id]);
+    expect(retry.env.bd.setStatus).not.toHaveBeenCalled();
+    expect(world.start).toHaveBeenCalledTimes(runs);
   });
 
   test('stops on a separate deploy failure after skipping a failed cleanup verification', async () => {
@@ -9891,10 +9883,7 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
       verify_operation_id: pin.operation_id
     });
 
-    const result = await rig.env.actions.retryCleanup(BEAD, {
-      expected_revision: queue.revision,
-      skip_failure: pin
-    });
+    const result = await skipStoppedRun(rig, store, pin.operation_id);
     const restored = createQueueStore().snapshot(WS);
 
     expect(result.ok).toBe(false);
@@ -9930,17 +9919,13 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     fs.writeFileSync(queueFilePath(WS), JSON.stringify(raw));
     const store = createQueueStore();
     const next = cleanupRig({ store, config, world, repo: tmp_state });
-    const queue = store.snapshot(WS);
-    const pin = cleanupSkip(queue, BEAD, tmp_state);
+    const pin = cleanupSkip(store.snapshot(WS), BEAD, tmp_state);
     if (!pin) {
       throw new Error('missing skip');
     }
     world.marker.current = { exit_code: 0, signal: null };
 
-    await next.env.actions.retryCleanup(BEAD, {
-      expected_revision: queue.revision,
-      skip_failure: pin
-    });
+    await skipStoppedRun(next, store, pin.operation_id);
 
     expect(
       Object.values(store.snapshot(WS).repo_operations)
@@ -9972,8 +9957,7 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     const queue = store.snapshot(WS);
     const operation_id = Object.keys(queue.repo_operations)[0];
     const runs = world.start.mock.calls.length;
-    store.enqueueDirectMerge(WS, {
-      expected_revision: queue.revision,
+    store.forceDirectMerge(WS, {
       bead_id: BEAD,
       pr_url: pr.url,
       pr_number: 304,
@@ -10136,39 +10120,6 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     );
   });
 
-  test.each([
-    { stage: 'post_merge' },
-    { operation_id: 'other' },
-    { target_sha: PREVIOUS },
-    { bead_id: 'UI-other' },
-    { merge_sha: PREVIOUS },
-    { pr_url: 'https://github.com/o/r/pull/305' }
-  ])(
-    'rejects a stale cleanup skip %j without another execution',
-    async (patch) => {
-      const world = processWorld();
-      const store = seedStore();
-      const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
-      world.marker.current = { exit_code: 1, signal: null };
-      await rig.env.actions.merge(BEAD);
-      const q = store.snapshot(WS);
-      const pin = cleanupSkip(q, BEAD, REPO);
-      if (!pin) {
-        throw new Error('missing failed deploy');
-      }
-      const runs = world.start.mock.calls.length;
-
-      const result = await rig.env.actions.retryCleanup(BEAD, {
-        expected_revision: q.revision,
-        skip_failure: Object.assign(pin, patch)
-      });
-
-      expect(result.reason).toBe('skip_failure_stale');
-      expect(world.start).toHaveBeenCalledTimes(runs);
-      expect(store.snapshot(WS).cleanup_failed).toEqual(q.cleanup_failed);
-    }
-  );
-
   test('keeps a shared failed deployment available to the other PR only', async () => {
     const world = processWorld();
     const store = seedStore();
@@ -10241,75 +10192,15 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     expect(pin).toBeNull();
   });
 
-  async function waitingDeployment() {
+  test('resumes only cleanup when a newer deployment already succeeded', async () => {
     const world = processWorld();
     const store = seedStore();
     const rig = cleanupRig({ store, config: DEPLOY_ONLY, world });
     world.marker.current = { exit_code: 75, signal: null };
     await rig.env.actions.merge(BEAD);
-    const queue = store.snapshot(WS);
-    const operation_id = queue.cleanup_failed[BEAD].deploy_operation_id;
-    if (!operation_id) {
-      throw new Error('missing failed deploy');
-    }
-    const click = {
-      expected_revision: queue.revision,
-      deploy_retry: {
-        step: 'repo_operations',
-        operation_id,
-        merge_sha: MERGED,
-        target_base: 'main',
-        target_sha: BASE_SHA
-      }
-    };
-    return { store, world, rig, click };
-  }
-
-  test.each([
-    { step: 'branch_cleanup' },
-    { operation_id: 'other' },
-    { target_sha: PREVIOUS },
-    { merge_sha: PREVIOUS },
-    { target_base: 'other' }
-  ])(
-    'refuses a mismatched deployment click %j before launching',
-    async (patch) => {
-      const { world, rig, click } = await waitingDeployment();
-      Object.assign(click.deploy_retry, patch);
-
-      const result = await rig.env.actions.retryCleanup(BEAD, click);
-
-      expect(result).toMatchObject({ ok: false, reason: 'deploy_retry_stale' });
-      expect(world.start).toHaveBeenCalledTimes(1);
-    }
-  );
-
-  test('starts one successor for a double click and rejects replay after a restart', async () => {
-    const { world, rig, click } = await waitingDeployment();
-
-    const [first, duplicate] = await Promise.all([
-      rig.env.actions.retryCleanup(BEAD, click),
-      rig.env.actions.retryCleanup(BEAD, click)
-    ]);
-    const restored = createQueueStore();
-    const restarted = cleanupRig({
-      store: restored,
-      config: DEPLOY_ONLY,
-      world
-    });
-    const stale = await restarted.env.actions.retryCleanup(BEAD, {
-      ...click,
-      expected_revision: restored.snapshot(WS).revision
-    });
-
-    expect(first.reason).toBe('condition_wait');
-    expect(duplicate.reason).toBe('action_in_flight');
-    expect(stale.reason).toBe('deploy_retry_stale');
-    expect(world.start).toHaveBeenCalledTimes(2);
-  });
-
-  test('resumes only cleanup when a newer deployment already succeeded', async () => {
-    const { store, world, rig, click } = await waitingDeployment();
+    const operation_id = String(
+      store.snapshot(WS).cleanup_failed[BEAD].deploy_operation_id
+    );
     world.marker.current = { exit_code: 0, signal: null };
     await rig.coordinator.ensureDeploy({
       target_base: 'main',
@@ -10319,67 +10210,15 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     });
     await rig.coordinator.reconcile(WS);
 
-    const result = await rig.env.actions.retryCleanup(BEAD, {
-      expected_revision: store.snapshot(WS).revision
-    });
+    const result = await rig.env.actions.retryCleanup(BEAD);
 
     expect(result.ok).toBe(true);
     expect(store.snapshot(WS).done).toContainEqual(
       expect.objectContaining({ bead_id: BEAD })
     );
     expect(world.start).toHaveBeenCalledTimes(2);
-    expect(
-      store.snapshot(WS).repo_operations[click.deploy_retry.operation_id].state
-    ).toBe('failed');
-  });
-
-  test('rejects an unpinned cleanup click on a deployment failure', async () => {
-    const { world, rig, click } = await waitingDeployment();
-
-    const result = await rig.env.actions.retryCleanup(BEAD, {
-      expected_revision: click.expected_revision
-    });
-
-    expect(result.reason).toBe('deploy_retry_stale');
-    expect(world.start).toHaveBeenCalledTimes(1);
-  });
-
-  test('keeps the failed deployment when the workspace opts out', async () => {
-    const { store, world, rig, click } = await waitingDeployment();
-    store.setRepoOpsOptOut(WS, {
-      kind: 'deploy',
-      opted_out: true,
-      expected_revision: click.expected_revision
-    });
-    click.expected_revision = store.snapshot(WS).revision;
-
-    const result = await rig.env.actions.retryCleanup(BEAD, click);
-
-    expect(result).toMatchObject({ ok: false, reason: 'deploy_opted_out' });
-    expect(store.snapshot(WS).cleanup_failed[BEAD]).toBeDefined();
-    expect(world.start).toHaveBeenCalledTimes(1);
-  });
-
-  test('pins a deploy that failed before spawn and closes only after its successor succeeds', async () => {
-    const { world, store, rig } = await deployFailedRow(true);
-    const queue = store.snapshot(WS);
-    world.marker.current = { exit_code: 0, signal: null };
-
-    const result = await rig.env.actions.retryCleanup(BEAD, {
-      expected_revision: queue.revision,
-      deploy_retry: {
-        step: 'repo_operations',
-        operation_id: queue.cleanup_failed[BEAD].deploy_operation_id || '',
-        target_base: 'main',
-        target_sha: BASE_SHA,
-        merge_sha: MERGED
-      }
-    });
-
-    expect(result).toMatchObject({ ok: true, step: null });
-    expect(world.start).toHaveBeenCalledTimes(2);
-    expect(store.snapshot(WS).done).toContainEqual(
-      expect.objectContaining({ bead_id: BEAD })
+    expect(store.snapshot(WS).repo_operations[operation_id].state).toBe(
+      'failed'
     );
   });
 
@@ -10394,6 +10233,20 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     expect(store.snapshot(WS).done).toContainEqual(
       expect.objectContaining({ bead_id: BEAD })
     );
+  });
+
+  test('reruns the failed deploy once when two retries meet on the row', async () => {
+    const { world, rig } = await deployFailedRow();
+    world.marker.current = { exit_code: 0, signal: null };
+
+    const [first, duplicate] = await Promise.all([
+      rig.env.actions.retryCleanup(BEAD),
+      rig.env.actions.retryCleanup(BEAD)
+    ]);
+
+    expect(first.ok).toBe(true);
+    expect(duplicate.reason).toBe('action_in_flight');
+    expect(world.start).toHaveBeenCalledTimes(2);
   });
 
   test('clears the cleanup failure and keeps the cursor at repo_operations once the retry is prerecorded', async () => {
@@ -11634,122 +11487,24 @@ describe('merge queue — GitHub unreachable while merging (UI-aui8)', () => {
   });
 });
 
-describe('[완료로 내리기] — a stopped merged row ends on a person’s confirmation (UI-sdcc)', () => {
+describe('[완료로 내리기] — a merged row ends on a person’s confirmation (UI-sdcc)', () => {
   const MERGED = 'c'.repeat(40);
 
-  function seedStopped() {
-    seedStore({
-      cleanup_failed: {
-        [BEAD]: { step: 'branch_cleanup', reason: 'script_failed' }
-      }
-    });
-    const raw = JSON.parse(fs.readFileSync(queueFilePath(WS), 'utf8'));
-    raw.pr_wait[0].merge_sha = MERGED;
-    fs.writeFileSync(queueFilePath(WS), JSON.stringify(raw));
-    return createQueueStore();
-  }
-
-  /**
-   * The harness with the remote base tip the settle fetch reads back.
-   *
-   * @param {any} options
-   */
-  function makeSettle(options) {
+  function makeSettle() {
     return makeActions({
+      details: [prOf({ state: 'MERGED', merged_sha: MERGED })],
       gitStdout: (/** @type {string[]} */ args) =>
         args[0] === 'rev-parse' &&
         args[1] === 'refs/remotes/origin/main^{commit}'
           ? `${BASE_SHA}\n`
-          : undefined,
-      ...options
+          : undefined
     });
   }
 
-  test('moves the merged contained row to done', async () => {
-    const h = makeSettle({
-      store: seedStopped(),
-      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
-    });
-
-    const result = await h.actions.settleMerged(BEAD);
-
-    expect(result).toMatchObject({ ok: true, reason: null });
-    expect(h.store.snapshot(WS).pr_wait).toEqual([]);
-    expect(
-      h.store.snapshot(WS).done.map((/** @type {any} */ e) => e.bead_id)
-    ).toEqual([BEAD]);
-  });
-
-  test('closes a bead that is still open', async () => {
-    const h = makeSettle({
-      store: seedStopped(),
-      bdStatus: { [BEAD]: 'resolved' },
-      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
-    });
-
-    await h.actions.settleMerged(BEAD);
-
-    expect(h.calls).toContain(`bd:setStatus:${BEAD}:closed`);
-  });
-
-  test('leaves the worktree and branch untouched', async () => {
-    const h = makeSettle({
-      store: seedStopped(),
-      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
-    });
-
-    await h.actions.settleMerged(BEAD);
-
-    expect(
-      h.calls.filter((call) => call.startsWith('wt:') || call === 'git:push')
-    ).toEqual([]);
-  });
-
-  test.each([
-    ['pr_not_merged', { details: [prOf({ state: 'OPEN' })] }],
-    [
-      'merge_commit_mismatch',
-      { details: [prOf({ state: 'MERGED', merged_sha: 'e'.repeat(40) })] }
-    ],
-    [
-      'not_in_base',
-      {
-        details: [prOf({ state: 'MERGED', merged_sha: MERGED })],
-        gitResult: (/** @type {string[]} */ args) =>
-          args[0] === 'merge-base' ? 1 : null
-      }
-    ]
-  ])(
-    'refuses with %s and leaves the queue unchanged',
-    async (code, options) => {
-      const store = seedStopped();
-      const before = store.snapshot(WS);
-      const h = makeSettle({ store, ...options });
-
-      const result = await h.actions.settleMerged(BEAD);
-
-      expect(result).toMatchObject({ ok: false, reason: code });
-      expect(h.store.snapshot(WS)).toEqual(before);
-      expect(h.calls).not.toContain(`bd:setStatus:${BEAD}:closed`);
-    }
-  );
-
-  test('refuses an unknown bead before reading GitHub', async () => {
-    const h = makeSettle({ store: seedStopped() });
-
-    const result = await h.actions.settleMerged('UI-none');
-
-    expect(result).toMatchObject({ ok: false, reason: 'not_in_pr_wait' });
-    expect(h.calls).not.toContain('gh:prDetail');
-  });
-
   test('fetches the base through an explicit refspec', async () => {
-    const h = makeSettle({
-      store: seedStopped(),
-      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
-    });
+    const h = makeSettle();
 
-    await h.actions.settleMerged(BEAD);
+    await h.actions.confirmLanding(BEAD);
 
     expect(h.git_argv).toContainEqual([
       'fetch',
@@ -11759,56 +11514,28 @@ describe('[완료로 내리기] — a stopped merged row ends on a person’s co
     ]);
   });
 
-  test('refuses a conversation opened during the GitHub read before closing the bead', async () => {
-    const h = makeSettle({
-      store: seedStopped(),
-      bdStatus: { [BEAD]: 'resolved' }
-    });
-    h.gh.prDetail.mockImplementationOnce(async () => {
-      h.store.recordInteractiveSession(WS, {
-        bead_id: BEAD,
-        kind: 'resolve',
-        provider: 'claude',
-        pane_id: '%1',
-        tmux_session: 'interactive',
-        tmux_window: 'resolve',
-        launched_at: 10,
-        state: 'live'
-      });
-      return {
-        state: 'ok',
-        data: prOf({ state: 'MERGED', merged_sha: MERGED })
-      };
-    });
+  test('closes a bead that is still open', async () => {
+    const h = makeSettle();
+    h.bd.readStatus.mockResolvedValueOnce('resolved');
 
-    const result = await h.actions.settleMerged(BEAD);
+    const closed = await h.actions.closeLanded(BEAD);
 
-    expect(result).toMatchObject({ ok: false, reason: 'conversation_open' });
-    expect(h.calls).not.toContain(`bd:setStatus:${BEAD}:closed`);
+    expect(closed).toEqual({
+      ok: true,
+      wrote: true,
+      prior_status: 'resolved'
+    });
+    expect(h.calls).toContain(`bd:setStatus:${BEAD}:closed`);
   });
 
-  test('puts the bead back when the queue refuses after the close', async () => {
-    const h = makeSettle({
-      store: seedStopped(),
-      bdStatus: { [BEAD]: 'resolved' },
-      details: [prOf({ state: 'MERGED', merged_sha: MERGED })]
-    });
-    h.bd.setStatus.mockImplementation(
-      async (/** @type {string} */ id, /** @type {string} */ s) => {
-        h.calls.push(`bd:setStatus:${id}:${s}`);
-        h.bd_status.set(id, s);
-      }
-    );
-    vi.spyOn(h.store, 'settleMergedPrWait').mockReturnValue({
-      ok: false,
-      reason: 'conversation_open'
-    });
+  test('leaves the worktree and branch untouched', async () => {
+    const h = makeSettle();
 
-    const result = await h.actions.settleMerged(BEAD);
+    const result = h.actions.settleLanded(BEAD, MERGED);
 
-    expect(result).toMatchObject({ ok: false, reason: 'conversation_open' });
+    expect(result).toEqual({ ok: true });
     expect(
-      h.calls.filter((call) => call.startsWith(`bd:setStatus:${BEAD}:`))
-    ).toEqual([`bd:setStatus:${BEAD}:closed`, `bd:setStatus:${BEAD}:resolved`]);
+      h.calls.filter((call) => call.startsWith('wt:') || call === 'git:push')
+    ).toEqual([]);
   });
 });

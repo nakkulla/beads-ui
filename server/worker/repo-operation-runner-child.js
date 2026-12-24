@@ -31,6 +31,7 @@ import {
   watchProgress
 } from './repo-operation-runner-watchdog.js';
 import { privateRecord } from './verification-queue.js';
+import { sinceSeatWait } from './verification-records.js';
 
 /** @import { LiveLogTimes } from './repo-operation-log.js' */
 
@@ -425,6 +426,12 @@ if (typeof encoded !== 'string') {
       closeSync(fd);
     }
   }
+  const seatWait = () =>
+    sinceSeatWait({
+      workspace: path.basename(input.repo ?? input.cwd),
+      run_id: input.env.VERIFICATION_RUN_ID,
+      target_sha: launch.target_sha
+    });
   let exited = settle;
   if (kind) {
     const watchdog = watchProgress({
@@ -434,6 +441,7 @@ if (typeof encoded !== 'string') {
       timeout_ms: input.timeout_ms,
       term_grace_ms: input.term_grace_ms,
       repo: input.repo ?? input.cwd,
+      sinceSeatWait: seatWait,
       settle
     });
     exited = watchdog.exited;
@@ -462,7 +470,17 @@ if (typeof encoded !== 'string') {
           if (current !== seen) {
             seen = current;
             silent_since = performance.now();
-          } else if (performance.now() - silent_since >= input.timeout_ms) {
+            return;
+          }
+          const now = performance.now();
+          if (now - silent_since < input.timeout_ms) {
+            return;
+          }
+          const waited = seatWait();
+          if (waited !== null) {
+            silent_since = Math.max(silent_since, now - waited);
+          }
+          if (now - silent_since >= input.timeout_ms) {
             clearInterval(timer);
             stop();
           }

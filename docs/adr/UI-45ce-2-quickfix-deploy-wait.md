@@ -20,7 +20,7 @@ UI-45ce가 UI-qihr-2의 검증·배포 대화 조항을 바꾸면서 기존 배�
 
 직접 반영한 커밋의 배포가 아직 끝나지 않았으면 `server/worker/quickfix-landing.js`가 같은 시도에 대상과 배포 기록을 연결해 대기로 저장한다. `server/worker/repo-operation-coordinator.js`는 실제 실행의 시작 시각과 결과를 확인한다. `server/worker/scheduler.js`는 조건 대기 설정과 무관하게 재시작 뒤에도 결과를 확인하고, 대상이 포함된 배포가 성공하면 같은 시도의 후속 잡과 정리를 한 번만 잇는다. 관찰만으로 재실행 권한이 생기지 않는다.
 
-[UI-83wd의 승계 조항](history/UI-mpuol-session-pr-intent-and-verify-repair.md#decision) 중 직접 반영 뒤 진행 중인 배포와 후속 잡을 똑같이 처리하던 조항만 바꾼다. 작업 쌍의 경로 겹침과 선호를 해석하는 기준은 [UI-jkxc](UI-jkxc-placement-strategy.md)가 정한다. 카드별 추천 범위와 최신 대기열에서 배치안을 적용하는 기준은 [UI-xa8m](UI-xa8m-placement-fallback.md)이 정한다. 직접 세션 인계와 `session_exited` 재개 선택지는 [UI-qihr](UI-qihr-closed-session-worker-handoff.md)가 정한다. 검증·배포 실패의 대화와 개설별 실행 권한은 [UI-45ce](UI-45ce-repo-shared-resolution-sessions.md)가 정한다. 후속 잡의 `repo_operation_pending` 처리와 그 밖의 승계 조항은 유지한다. 자동 구현 창의 종료 근거는 [UI-nla4](UI-nla4-worker-session-continuity.md)에 보존한다.
+[UI-83wd의 승계 조항](history/UI-mpuol-session-pr-intent-and-verify-repair.md#decision) 중 직접 반영 뒤 진행 중인 배포와 후속 잡을 똑같이 처리하던 조항만 바꾼다. 작업 쌍의 경로 겹침과 선호를 해석하는 기준은 [UI-jkxc](UI-jkxc-placement-strategy.md)가 정한다. 카드별 추천 범위와 최신 대기열에서 배치안을 적용하는 기준은 [UI-xa8m](UI-xa8m-placement-fallback.md)이 정한다. 직접 세션 인계와 `session_exited` 재개 선택지는 [UI-qihr](UI-qihr-closed-session-worker-handoff.md)가 정한다. 검증·배포 실패의 대화와 개설별 실행 권한은 [UI-45ce](UI-45ce-repo-shared-resolution-sessions.md)가 정한다. 후속 잡의 `repo_operation_pending` 처리와 그 밖의 승계 조항은 유지한다. 자동 구현 창의 종료 근거는 [UI-nla4](UI-nla4-worker-session-continuity.md)에 보존한다. 복구 대기를 사람의 재개로 잇는 기준과 재개 창에 적은 글의 효력은 [UI-npf7](UI-npf7-authority-stop-resume-grant.md)이 정한다.
 
 ## Consequences
 

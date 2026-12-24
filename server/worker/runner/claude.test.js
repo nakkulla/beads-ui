@@ -1957,7 +1957,7 @@ describe('runner/claude guard seam (guard-hook-bypass-result-judgment §2/§3)',
 });
 
 describe('runner/claude worker skill seal and read guard (spec D4)', () => {
-  test('carries the attempt PreToolUse hook alongside skill overrides', () => {
+  test('carries the attempt tool and permission hooks alongside skill overrides', () => {
     const built = claudeSpec().buildArgv(BEAD, WS, {
       guard_hook_path: '/attempt/pre-tool-use'
     });
@@ -1970,6 +1970,18 @@ describe('runner/claude worker skill seal and read guard (spec D4)', () => {
       ...WORKER_SETTINGS_OVERRIDE,
       hooks: {
         PreToolUse: [
+          {
+            matcher: 'Bash',
+            hooks: [
+              {
+                type: 'command',
+                command: "'/attempt/pre-tool-use' claude",
+                timeout: 10
+              }
+            ]
+          }
+        ],
+        PermissionRequest: [
           {
             matcher: 'Bash',
             hooks: [

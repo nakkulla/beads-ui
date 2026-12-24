@@ -65,11 +65,12 @@
   체크아웃의 `node_modules` 차용·심링크 금지 — 소스맵이 경로 독립적이어야 한다).
 - `npm run tsc`, `npm run lint`, `npx prettier --write <변경 파일>`,
   `npm test -- --reporter=dot`을 지킨다. 개발 중에는 관련 검사로 재현하고 제출할
-  후보에서 전체 검사를 한다. 일반 실행의 300초 기한은 유지한다. 관리되는 인계 전
-  전체 검사만 실제 시작 또는 새 파일의 첫 완료 뒤 300초 무진전으로 중단한다.
-  배정 대기는 여기에 넣지 않는다. 명시한 전체 기한과 상위 작업 기한은 대기에도
-  적용한다. 종료 근거와 남은 실행 승인을 확인한다. `| tail`로 진행을 가리지
-  않는다.
+  후보에서 전체 검사를 한다. 자리 대기에는 기본 기한이 없고 명시한 전체 기한,
+  상위 작업 기한과 취소만 적용한다. 관리되는 인계 전 전체 검사만 실제 시작 또는
+  새 파일의 첫 완료 뒤 300초 무진전으로 중단하며 배정 대기는 여기에 넣지 않는다.
+  대기가 셸 도구의 전경 한도를 넘길 수 있으면 직접 세션은 백그라운드로 실행해
+  완료 알림을 받고, 무인 세션은 workflow의 `unattended-waits.md`를 따른다. 종료
+  근거와 남은 실행 승인을 확인한다. `| tail`로 진행을 가리지 않는다.
 - 직접·야간·Worker의 설치·타입 검사·빌드·Vitest는 위 npm 스크립트와
   `npm run build`, `npm run test:watch`로 실행한다. 단일 파일과 `--maxWorkers`도
   `npm test --` 뒤에 넘긴다. 기기 공통 실행기가 없으면 사유를 남기고 같은 명령을
@@ -129,7 +130,7 @@
 ## GitHub Actions
 
 - `.github/workflows/`는 비어 있고 재추가하면 테스트가 실패한다. 머지 자격은
-  checks를 보지 않는다(ADR UI-ttvg) — `gh pr checks`를 호출하지 않는다.
+  checks를 보지 않는다(ADR UI-lwxx) — `gh pr checks`를 호출하지 않는다.
 - 머지 전 검증은 Pre-Handoff Validation이 맡고,
   `[verify]`(`repo-ops/script/verify`)는 머지 직전 candidate에서 도는 별개
   안전망이다.

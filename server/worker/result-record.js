@@ -38,7 +38,7 @@ export const RESULT_DEFER_TEXT = {
 /** @typedef {{session: string|null, turn: string|null, row: string|null, prerequisite_handoff?:boolean, prerequisite_check?:boolean}} ResultBinding */
 /** @typedef {{result_record_version: number|null, result_record_row: string, prerequisite_handoff?:boolean, prerequisite_check?:boolean}} ResultFormat */
 /** @typedef {{event_id: string, digest: string, kind: ResultKind, display: string, prerequisite?:Prerequisite, prerequisite_check?:boolean, prerequisite_digest?:string}} ConfirmedRecord */
-/** @typedef {{outcome: ResultRead, identity: string, body: string, missing_result_line: boolean, confirmation?: {binding: string, record: ConfirmedRecord}}} ResultEvidence */
+/** @typedef {{outcome: ResultRead, identity: string, body: string, missing_result_line: boolean, record_line?: boolean, confirmation?: {binding: string, record: ConfirmedRecord}}} ResultEvidence */
 
 /**
  * @param {{result_record_version: number|null, guard_versions?: number[], row: string|null}} context

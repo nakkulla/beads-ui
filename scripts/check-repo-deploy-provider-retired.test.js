@@ -52,10 +52,11 @@ function createTree(name, source) {
 
 /**
  * @param {string[]} args
+ * @param {string} [root]
  */
-function runChecker(args) {
+function runChecker(args, root = process.cwd()) {
   return spawnSync('node', [`scripts/${CHECKER_NAME}`, ...args], {
-    cwd: process.cwd(),
+    cwd: root,
     encoding: 'utf8'
   });
 }
@@ -71,6 +72,41 @@ test('checks a pinned repository tree reference', () => {
   const result = runChecker(['--repo', repo, '--ref', 'HEAD']);
 
   expect(result.status).toBe(0);
+});
+
+test('accepts a checker only its owner can execute', () => {
+  const repo = createTree('owner-only', 'export const value = 1;\n');
+  fs.chmodSync(path.join(repo, 'scripts', CHECKER_NAME), 0o700);
+
+  const result = runChecker([], repo);
+
+  expect(result.stderr).toBe('');
+  expect(result.status).toBe(0);
+});
+
+test('rejects a checker file without execute permission', () => {
+  const repo = createTree('non-executable', 'export const value = 1;\n');
+  fs.chmodSync(path.join(repo, 'scripts', CHECKER_NAME), 0o644);
+
+  const result = runChecker([], repo);
+
+  expect(result.status).toBe(1);
+  expect(result.stderr).toBe(`not executable: scripts/${CHECKER_NAME}\n`);
+});
+
+test('rejects a checker recorded as non-executable in a pinned tree', () => {
+  const repo = createTree('recorded-mode', 'export const value = 1;\n');
+  execFileSync(
+    'git',
+    ['update-index', '--chmod=-x', `scripts/${CHECKER_NAME}`],
+    { cwd: repo }
+  );
+  execFileSync('git', ['commit', '--quiet', '-m', 'drop mode'], { cwd: repo });
+
+  const result = runChecker(['--repo', repo, '--ref', 'HEAD']);
+
+  expect(result.status).toBe(1);
+  expect(result.stderr).toBe(`not executable: scripts/${CHECKER_NAME}\n`);
 });
 
 test.each([

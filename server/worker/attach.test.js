@@ -30,7 +30,6 @@ import {
   initWorkerRuntime,
   reevaluateWorkerProviderSwitches,
   resumeWorkerAttempt,
-  retryWorkerCleanup,
   startWorkerRepoOperationRun,
   stopWorkerAttempt,
   tickWorkerQueue,
@@ -1731,7 +1730,7 @@ describe('worker/attach construction + live loop (F1)', () => {
     });
     __registerWorkerAttachmentForTest(WS, att);
 
-    const result = await retryWorkerCleanup(WS, 'UI-root');
+    const result = await att.prActions.retryCleanup('UI-root');
 
     expect(result).toMatchObject({ ok: true, step: null, reason: null });
     expect(store.snapshot(WS)).toMatchObject({
@@ -3120,6 +3119,81 @@ describe('worker/attach construction + live loop (F1)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test.each([
+    ['다시 돌린다', false],
+    ['자동 검증을 끈 저장소에서는 거절한다', true]
+  ])('수정된 수동 검증은 배포 없이 %s', async (_, opted_out) => {
+    const runtime = createWorkerRuntime();
+    const store = runtime.queueStore;
+    const att = createWorkerAttachment(WS, {
+      runtime,
+      bd: {
+        ...fakeBd(),
+        readIssue: async (/** @type {string} */ id) => ({
+          id,
+          status: 'closed'
+        })
+      },
+      worktree: fakeWorktree,
+      verify: okVerify,
+      spawn_impl: makeFixtureSpawn({ lines: [] })
+    });
+    const sha = 'a'.repeat(40);
+    store.ensureRepoOperation(WS, {
+      operation_id: 'verify-one',
+      attempt_id: 'verify-one:1',
+      repo_id: WS,
+      kind: 'verify',
+      subjects: [{ bead_id: 'manual', merged_sha: sha }],
+      effective_base_sha: sha,
+      target_base: 'main',
+      target_sha: sha,
+      script_mode: '100755',
+      script_blob_sha: sha,
+      source: 'manual',
+      target: 'base_only'
+    });
+    store.settleRepoOperation(WS, {
+      operation_id: 'verify-one',
+      attempt_id: 'verify-one:1',
+      exit_code: 1,
+      signal: null
+    });
+    store.recordFixWait(WS, 'repo-op:verify-one', {
+      bead_id: 'UI-fix',
+      rig: WS,
+      entered_at: Date.now(),
+      failure_identity: 'ident',
+      state: 'rerunning',
+      chain_head: null,
+      attempt_id: null,
+      exhausted_reason: null,
+      rerun_request_id: 'fix-wait-verify-one-1000',
+      used_identities: ['ident']
+    });
+    const verify = vi
+      .spyOn(att.repoOperationCoordinator, 'requestManualVerify')
+      .mockResolvedValue({ ok: true, operation_id: 'verify-two' });
+    const deploy = vi.spyOn(att.repoOperationCoordinator, 'runManualDeploy');
+
+    store.setRepoOpsOptOut(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      kind: 'verify',
+      opted_out
+    });
+
+    await att.scheduler.reconcileInteractiveSessions(WS);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(verify.mock.calls).toEqual(
+      opted_out ? [] : [['fix-wait-verify-one-1000']]
+    );
+    expect(
+      store.snapshot(WS).fix_waits['repo-op:verify-one'].exhausted_reason
+    ).toBe(opted_out ? '재실행 거절 · verify_opted_out' : null);
+    expect(deploy).not.toHaveBeenCalled();
   });
 
   test('reconciles interactive panes every thirty seconds without subscribers', async () => {
