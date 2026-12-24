@@ -1,6 +1,7 @@
 /** @import {Relocation} from '../../app/utils/placement/relocation.js' */
 import { relocationPlacements } from '../../app/utils/placement/relocation.js';
 import { debug } from '../logging.js';
+import { writePrerequisites } from '../placement/prerequisites.js';
 import { fanout, laneBlocksEdges } from '../ws/worker-handlers.js';
 import { tickWorkerQueue } from './attach.js';
 import { beadDeferLockKey } from './bead-defer.js';
@@ -214,9 +215,17 @@ async function relocateLocked(workspace, input) {
     return refuse('shared_spec_version');
   }
   let result;
+  const prerequisites = writePrerequisites(workspace, ids, input.lane);
+  let waits = prerequisites.now();
+  while (waits === null && (await prerequisites.read())) {
+    waits = prerequisites.now();
+  }
   const current = store.snapshot(workspace);
   if (!store.actionRevisionMatches(workspace, input.expected_revision, keys)) {
     return refuse('revision_changed');
+  }
+  if (waits === null) {
+    return { ...refuse('revision_changed'), conflict: true };
   }
   edges.push(...laneBlocksEdges(workspace, current, input.lane, ids));
   try {
@@ -224,7 +233,8 @@ async function relocateLocked(workspace, input) {
       workspace,
       { ...input, expected_revision: current.revision },
       edges,
-      stale
+      stale,
+      waits
     );
   } catch (err) {
     log('relocation failed for %s: %o', workspace, err);

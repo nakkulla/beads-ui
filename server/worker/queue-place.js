@@ -17,6 +17,7 @@ import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { isWorkerIneligible } from '../../app/utils/worker-eligibility.js';
 import { planGroupForPath } from '../list-adapters.js';
 import { debug } from '../logging.js';
+import { writePrerequisites } from '../placement/prerequisites.js';
 import { resolveSpecEvidence } from '../spec-id.js';
 import { parseImplEntry } from '../workflow-enrich.js';
 import { requestWorkspaceSnapshot } from '../workspace-snapshot-runtime.js';
@@ -67,7 +68,8 @@ export const ADMISSION_LOOKUP_FAILURES = new Set([
  * queue is unchanged apart from the persisted refusal record.
  * @property {string} [reason] - `'rejected'` when the store refused the write
  * for a non-CAS cause (unknown lane, slot beyond the configured count, discard
- * in flight).
+ * in flight); `'dependency_conflict'` when the seat would make beads wait on
+ * each other.
  * @property {string} [lane] - The lane the bead actually landed in, after the
  * `blocks` reordering pass; `'parallel'` or `'s1'`..`'s5'`.
  * @property {number} [index] - Its index within that lane.
@@ -354,6 +356,14 @@ async function finishFollowup(
   if (prerequisite_state === 'unknown') {
     return followupOutcome(workspace, request, store);
   }
+  const prerequisites = writePrerequisites(workspace, [bead_id], lane);
+  let waits = prerequisites.now();
+  while (waits === null && (await prerequisites.read())) {
+    waits = prerequisites.now();
+  }
+  if (waits === null) {
+    return followupOutcome(workspace, request, store);
+  }
   const queue = store.snapshot(workspace);
   if (
     waitingSeatOf(queue, bead_id) ||
@@ -376,8 +386,14 @@ async function finishFollowup(
       bead_id,
       evidence.blockers,
       issue.dependents
-    )
+    ),
+    waits
   });
+  if (result.reason === 'dependency_conflict') {
+    // The accepted seat cannot hold now. Trying it again on every pass would
+    // never end, so the submission closes as any other changed premise does.
+    return { ...end('changed'), conflict: false, reason: result.reason };
+  }
   if (result.ok) {
     if (result.queue.followup_requests[bead_id]?.state === 'consumed') {
       settleAdmission(workspace, bead_id, admission, store);
@@ -644,6 +660,15 @@ export async function placeBeadInQueue(
       !!input.handoff ||
       !!input.auto_position
   );
+  const read_lane = input.auto_position ? input.lane : input.lane || 'parallel';
+  const prerequisites = writePrerequisites(
+    workspace_key,
+    [bead_id],
+    admission.ok ? read_lane : 'parallel'
+  );
+  while (prerequisites.now() === null && (await prerequisites.read())) {
+    // Ask again: a bead may have joined a chain meanwhile.
+  }
   if (input.handoff && admission.ok) {
     const queue = queueStore().snapshot(workspace_key);
     const record = queue.session_handoffs[bead_id];
@@ -717,6 +742,15 @@ export async function placeBeadInQueue(
   if (simultaneous) {
     return simultaneous;
   }
+  // Nothing below waits before the queue write.
+  const waits = prerequisites.now();
+  if (waits === null) {
+    return {
+      applied: false,
+      conflict: true,
+      queue: queueStore().snapshot(workspace_key)
+    };
+  }
   if (input.auto_position && admission.ok) {
     const queue = queueStore().snapshot(workspace_key);
     const existing = registeredPosition(queue, bead_id);
@@ -738,7 +772,10 @@ export async function placeBeadInQueue(
     if (refusal) {
       return { applied: false, conflict: false, reason: refusal, queue };
     }
-    const choice = registrationSeats(workspace_key, queue, [bead_id], input);
+    const choice = registrationSeats(workspace_key, queue, [bead_id], {
+      ...input,
+      waits
+    });
     if ('error' in choice) {
       return {
         applied: false,
@@ -942,7 +979,8 @@ export async function placeBeadInQueue(
       blocks_edges: [
         ...laneBlocksEdges(workspace_key, before, place_lane, bead_id),
         ...registrationEdges(bead_id, admission)
-      ]
+      ],
+      waits
     });
   } finally {
     if (resolve && !result?.ok) {
@@ -953,7 +991,7 @@ export async function placeBeadInQueue(
     return {
       applied: false,
       conflict: result.conflict,
-      ...(result.conflict ? {} : { reason: 'rejected' }),
+      ...(result.conflict ? {} : { reason: result.reason || 'rejected' }),
       queue: resolve ? store.snapshot(workspace_key) : result.queue
     };
   }
@@ -1098,7 +1136,25 @@ export async function placePlanInQueue(workspace_key, input) {
     };
   }
   const ordered_bead_ids = eligible.map((entry) => entry.id);
+  const prerequisites = writePrerequisites(
+    workspace_key,
+    ordered_bead_ids,
+    lane
+  );
+  let waits = prerequisites.now();
+  while (waits === null && (await prerequisites.read())) {
+    waits = prerequisites.now();
+  }
   const lane_snapshot = queueStore().snapshot(workspace_key);
+  if (waits === null) {
+    return {
+      applied: false,
+      conflict: true,
+      placed: [],
+      skipped,
+      queue: lane_snapshot
+    };
+  }
   const blocks_edges = laneBlocksEdges(
     workspace_key,
     lane_snapshot,
@@ -1137,7 +1193,8 @@ export async function placePlanInQueue(workspace_key, input) {
     expected_revision,
     lane,
     ordered_bead_ids,
-    blocks_edges
+    blocks_edges,
+    waits
   });
   if (!result.ok) {
     return {

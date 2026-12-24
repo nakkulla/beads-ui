@@ -9,10 +9,14 @@ import {
   movablePositions,
   waitingLayout
 } from '../../app/utils/placement/compute.js';
-import { orderLaneByBlocks } from '../../app/utils/placement/lane-order.js';
+import {
+  orderLaneByBlocks,
+  settleSeats
+} from '../../app/utils/placement/lane-order.js';
 import { isPlacementStrategy } from '../placement/wire.js';
 import { automaticPlan } from './placement-recommend.js';
 import { targetKeys } from './queue-actions.js';
+import { serialSeats } from './queue-store.js';
 import { getWorkerRuntime } from './runtime.js';
 
 export { registeredPosition };
@@ -116,10 +120,37 @@ export function registrationEdges(id, admission) {
 }
 
 /**
+ * Whether the serial lane the recommendation chose still takes the chosen beads
+ * in their approved order, with the prerequisites just read. Otherwise they go
+ * to the parallel tail instead of being refused (UI-ua50).
+ *
+ * @param {Queue} queue
+ * @param {string} lane
+ * @param {string[]} ids
+ * @param {{blocker:string,blockee:string}[]} waits
+ */
+function canSeat(queue, lane, ids, waits) {
+  if (lane === 'parallel') {
+    return true;
+  }
+  const seats = serialSeats(queue);
+  const { holders, rows } = seats[lane] || { holders: [], rows: [] };
+  const settled = settleSeats(
+    seats,
+    { ...seats, [lane]: { holders, rows: [...rows, ...ids] } },
+    ids,
+    waits
+  );
+  return !!settled?.[lane].rows
+    .filter((id) => ids.includes(id))
+    .every((id, at) => id === ids[at]);
+}
+
+/**
  * @param {string} workspace
  * @param {Queue} queue
  * @param {string[]} ids
- * @param {{lane?:string,index?:number,expected_revision:number,placement_strategy?:PlacementStrategy}} input
+ * @param {{lane?:string,index?:number,expected_revision:number,placement_strategy?:PlacementStrategy,waits?:{blocker:string,blockee:string}[]}} input
  * @returns {{error:string,conflict:boolean}|{lane:string,index:number,positions:Position[]}}
  */
 export function registrationSeats(workspace, queue, ids, input) {
@@ -158,7 +189,11 @@ export function registrationSeats(workspace, queue, ids, input) {
     );
   const lane =
     input.lane ||
-    (input.index === undefined && usable ? first.lane : 'parallel');
+    (input.index === undefined &&
+    usable &&
+    canSeat(queue, first.lane, ids, input.waits || [])
+      ? first.lane
+      : 'parallel');
   const entries =
     lane === 'parallel'
       ? queue.queue
@@ -294,8 +329,10 @@ export function validReplanSelection(queue, payload) {
  * @param {import('../../app/utils/placement/compute.js').PlacementPlan} plan
  * @param {Record<string,string[]>} proposed
  * @param {{blocker:string, blockee:string}[]} edges
+ * @param {{blocker:string, blockee:string}[]} [waits] - Prerequisites read
+ * just now. Only the new beads move to follow them.
  */
-export function finalizeReplan(queue, plan, proposed, edges) {
+export function finalizeReplan(queue, plan, proposed, edges, waits = []) {
   const before = waitingLayout(queue);
   const old = new Set(Object.values(before).flat());
   const layout = /** @type {Record<string,string[]>} */ (plan.layout);
@@ -305,19 +342,41 @@ export function finalizeReplan(queue, plan, proposed, edges) {
   ) {
     return false;
   }
+  const pins = plan.pins || {};
   for (const [lane, ids] of Object.entries(layout)) {
-    const relevant =
-      lane === 'parallel'
-        ? edges.filter(
-            (edge) => !old.has(edge.blocker) && !old.has(edge.blockee)
-          )
-        : edges;
+    // Two pinned rows stand where they stood, so this change orders neither.
+    const relevant = edges.filter(
+      (edge) =>
+        !(pins[edge.blocker] && pins[edge.blockee]) &&
+        (lane !== 'parallel' ||
+          (!old.has(edge.blocker) && !old.has(edge.blockee)))
+    );
     const ordered = orderLaneByBlocks(ids, relevant);
     if (ordered.cycle) {
       return false;
     }
     layout[lane] = ordered.order;
-    for (const [index, id] of ordered.order.entries()) {
+  }
+  const seats = serialSeats(queue);
+  const settled = settleSeats(
+    seats,
+    Object.fromEntries(
+      Object.entries(seats).map(([lane, { holders }]) => [
+        lane,
+        { holders, rows: layout[lane] || [] }
+      ])
+    ),
+    plan.added || [],
+    waits
+  );
+  // The store refuses what no order of the new beads can settle.
+  for (const [lane, { rows }] of Object.entries(settled || {})) {
+    if (layout[lane]) {
+      layout[lane] = rows;
+    }
+  }
+  for (const [lane, ids] of Object.entries(layout)) {
+    for (const [index, id] of ids.entries()) {
       if (
         old.has(id) &&
         proposed[lane]?.[index] !== id &&
@@ -333,7 +392,7 @@ export function finalizeReplan(queue, plan, proposed, edges) {
   }
   return (
     (plan.selected || []).every((id) => plan.added?.includes(id)) &&
-    Object.entries(plan.pins || {}).every(
+    Object.entries(pins).every(
       ([id, pin]) => layout[pin.lane]?.[pin.index] === id
     )
   );

@@ -46,6 +46,9 @@ const FOREIGN_STATUS_TTL_MS = 5 * 60_000;
 const FOREIGN_STATUS_RETRY_MS = 60_000;
 const FOREIGN_STATUS_ACTIVITY_MIN_MS = 10_000;
 
+/** A rig that has not answered a prerequisite read by then reads as unknown. */
+const OPEN_BLOCKERS_TIMEOUT_MS = 10_000;
+
 /**
  * Process-local config projection per workspace. Successes stay cached; a
  * failed or malformed lookup remains null but becomes retryable after a short
@@ -67,7 +70,10 @@ const issue_prefix_cache = new Map();
  * the moment a bead over here was released (UI-d13v §3.4); it stays null for
  * every other answer.
  *
- * @type {Map<string, { bead_id: string, owner_root: string, status: string|null, closed_at: number|null, until: number, asked_at: number, in_flight: boolean, requesters: Set<string> }>}
+ * `blockers` are the prerequisites the owning rig records on that blocker,
+ * because no other rig lists them (UI-ua50); null until a read answers.
+ *
+ * @type {Map<string, { bead_id: string, owner_root: string, status: string|null, blockers: string[]|null, closed_at: number|null, until: number, asked_at: number, in_flight: boolean, requesters: Set<string> }>}
  */
 const foreign_blocker_status_cache = new Map();
 
@@ -258,6 +264,7 @@ function startLookup(key, bead_id, owner_root) {
     bead_id,
     owner_root,
     status: hit?.status ?? null,
+    blockers: hit?.blockers ?? null,
     closed_at: hit?.closed_at ?? null,
     until: hit?.until ?? 0,
     asked_at,
@@ -277,10 +284,15 @@ function startLookup(key, bead_id, owner_root) {
           : null;
       const current = foreign_blocker_status_cache.get(key);
       const requesters = withRequester(current?.requesters, undefined);
+      const blockers =
+        status === null
+          ? null
+          : openBlockerIds(/** @type {any} */ (result).data.dependencies);
       foreign_blocker_status_cache.set(key, {
         bead_id,
         owner_root,
         status,
+        blockers,
         closed_at: closedAtOfShow(result),
         until:
           Date.now() +
@@ -291,7 +303,13 @@ function startLookup(key, bead_id, owner_root) {
         // answer leaves them for the attempt that eventually reads `closed`.
         requesters: status === 'closed' ? new Set() : requesters
       });
-      if (status === 'closed') {
+      // The order an open blocker's own prerequisites decide also changes the
+      // snapshot. Its requesters stay on the entry, still waiting for `closed`.
+      if (
+        status === 'closed' ||
+        (blockers !== null &&
+          blockers.join() !== (current?.blockers || []).join())
+      ) {
         notifyResolved(requesters);
       }
     })
@@ -301,6 +319,7 @@ function startLookup(key, bead_id, owner_root) {
         bead_id,
         owner_root,
         status: current?.status ?? null,
+        blockers: null,
         closed_at: current?.closed_at ?? null,
         until: Date.now() + FOREIGN_STATUS_RETRY_MS,
         asked_at: current?.asked_at ?? asked_at,
@@ -365,6 +384,7 @@ export function foreignBlockerStatusFor(bead_id, owner_root, requester_root) {
     bead_id,
     owner_root: resolved_owner_root,
     status: hit?.status ?? null,
+    blockers: hit?.blockers ?? null,
     closed_at: hit?.closed_at ?? null,
     until: hit?.until ?? 0,
     asked_at: hit?.asked_at ?? 0,
@@ -373,6 +393,101 @@ export function foreignBlockerStatusFor(bead_id, owner_root, requester_root) {
   });
   startLookup(key, bead_id, resolved_owner_root);
   return hit?.status ?? null;
+}
+
+/**
+ * Unfinished `blocks` prerequisites in a `bd show` or `bd list` dependency
+ * list. An edge into another rig carries no status there and stays listed.
+ *
+ * @param {unknown} dependencies
+ * @returns {string[]}
+ */
+export function openBlockerIds(dependencies) {
+  /** @type {string[]} */
+  const ids = [];
+  for (const edge of Array.isArray(dependencies) ? dependencies : []) {
+    const id = edge?.depends_on_id || edge?.id;
+    if (
+      (edge?.dependency_type || edge?.type) === 'blocks' &&
+      edge.status !== 'closed' &&
+      typeof id === 'string' &&
+      id.length > 0 &&
+      !ids.includes(id)
+    ) {
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Ask one rig now, in one command, whether its beads are finished and what they
+ * still wait for. A bead the rig did not answer for is left out, so silence is
+ * never read as finished. The status cache takes no part.
+ *
+ * @param {string[]} bead_ids
+ * @param {string} owner_root
+ * @returns {Promise<Map<string, { closed: boolean, blockers: string[] }>>}
+ */
+export async function queryOpenBlockers(bead_ids, owner_root) {
+  /** @type {Map<string, { closed: boolean, blockers: string[] }>} */
+  const answers = new Map();
+  /** @type {any} */
+  let listed = null;
+  try {
+    listed = await runBdJsonProjected(
+      'list',
+      ['list', '--id', bead_ids.join(','), '--all', '--json', '--limit', '0'],
+      { cwd: owner_root, timeout_ms: OPEN_BLOCKERS_TIMEOUT_MS }
+    );
+  } catch (err) {
+    log('prerequisite read failed in %s: %o', owner_root, err);
+  }
+  if (listed?.ok !== true || !Array.isArray(listed.data)) {
+    return answers;
+  }
+  for (const row of listed.data) {
+    if (bead_ids.includes(row?.id) && typeof row.status === 'string') {
+      answers.set(row.id, {
+        closed: row.status === 'closed',
+        blockers: openBlockerIds(row.dependencies)
+      });
+    }
+  }
+  return answers;
+}
+
+/**
+ * What the cache knows of beads other rigs own, on the same lookup schedule as
+ * {@link foreignBlockerStatusFor}. An owner may be hidden: visibility does not
+ * change who a bead waits for. An unknown owner, a cold entry and a failed read
+ * all answer null fields, never `closed`. The registry is read once, on the
+ * first foreign bead, so a snapshot without one costs nothing.
+ *
+ * @param {string} requester_root
+ * @returns {(bead_id: string) => { owner_root: string|null, status: string|null, blockers: string[]|null }}
+ */
+export function foreignFactsReader(requester_root) {
+  const requester = path.resolve(requester_root);
+  /** @type {string[]|null} */
+  let roots = null;
+  return (bead_id) => {
+    roots ??= registeredWorkspaceRoots().filter((root) => root !== requester);
+    const prefix = prefixOfBeadId(bead_id);
+    const owner_root =
+      roots.find((root) => cachedIssuePrefixFor(root) === prefix) || null;
+    if (owner_root === null) {
+      for (const root of roots) {
+        prewarmIssuePrefix(root, requester);
+      }
+      return { owner_root, status: null, blockers: null };
+    }
+    const status = foreignBlockerStatusFor(bead_id, owner_root, requester);
+    const hit = foreign_blocker_status_cache.get(
+      foreignStatusKey(bead_id, owner_root)
+    );
+    return { owner_root, status, blockers: hit?.blockers ?? null };
+  };
 }
 
 /**
@@ -399,6 +514,65 @@ export function foreignBlockerClosedAtFor(bead_id, owner_root, requester_root) {
     foreignStatusKey(bead_id, owner_root)
   )?.closed_at;
   return typeof closed_at === 'number' ? closed_at : null;
+}
+
+/**
+ * The registered rig, hidden ones included, whose prefix owns a foreign bead.
+ * A cold prefix is read here rather than waited for.
+ *
+ * @param {string} bead_id
+ * @param {string} requester_root
+ * @param {{
+ *   listRoots?: () => string[],
+ *   issuePrefixFor?: (root_dir: string) => string|null,
+ *   runJson?: typeof runBdJsonProjected
+ * }} [options] - Test seams; each defaults to the live source.
+ * @returns {Promise<string|null>}
+ */
+export async function foreignOwnerRoot(bead_id, requester_root, options = {}) {
+  const runJson = options.runJson || runBdJsonProjected;
+  const listRoots = options.listRoots || registeredWorkspaceRoots;
+  const issuePrefixFor = options.issuePrefixFor || cachedIssuePrefixFor;
+  const requester = path.resolve(String(requester_root || ''));
+  const prefix = prefixOfBeadId(bead_id);
+  /** @type {string[]} */
+  let roots;
+  try {
+    roots = listRoots();
+  } catch (err) {
+    log('registered roots unreadable while resolving %s: %o', bead_id, err);
+    return null;
+  }
+  for (const root of roots) {
+    if (root === requester) {
+      continue;
+    }
+    /** @type {string|null} */
+    let owner_prefix = null;
+    try {
+      owner_prefix = issuePrefixFor(root);
+    } catch {
+      owner_prefix = null;
+    }
+    if (owner_prefix === null) {
+      try {
+        const config = await runJson('config', ['config', 'list', '--json'], {
+          cwd: root
+        });
+        owner_prefix =
+          config && config.ok === true
+            ? issuePrefixFromConfig(config.data)
+            : null;
+      } catch (err) {
+        log('issue prefix read failed for %s: %o', root, err);
+        owner_prefix = null;
+      }
+    }
+    if (owner_prefix !== null && owner_prefix === prefix) {
+      return root;
+    }
+  }
+  return null;
 }
 
 /**
@@ -445,50 +619,7 @@ export async function queryForeignBlockerStatus(
   options = {}
 ) {
   const runJson = options.runJson || runBdJsonProjected;
-  const listRoots = options.listRoots || registeredWorkspaceRoots;
-  const issuePrefixFor = options.issuePrefixFor || cachedIssuePrefixFor;
-  const requester = path.resolve(String(requester_root || ''));
-  const prefix = prefixOfBeadId(bead_id);
-  /** @type {string[]} */
-  let roots;
-  try {
-    roots = listRoots();
-  } catch (err) {
-    log('registered roots unreadable while resolving %s: %o', bead_id, err);
-    return { ok: false, reason: 'no_rig' };
-  }
-  /** @type {string|null} */
-  let owner_root = null;
-  for (const root of roots) {
-    if (root === requester) {
-      continue;
-    }
-    /** @type {string|null} */
-    let owner_prefix = null;
-    try {
-      owner_prefix = issuePrefixFor(root);
-    } catch {
-      owner_prefix = null;
-    }
-    if (owner_prefix === null) {
-      try {
-        const config = await runJson('config', ['config', 'list', '--json'], {
-          cwd: root
-        });
-        owner_prefix =
-          config && config.ok === true
-            ? issuePrefixFromConfig(config.data)
-            : null;
-      } catch (err) {
-        log('issue prefix read failed for %s: %o', root, err);
-        owner_prefix = null;
-      }
-    }
-    if (owner_prefix !== null && owner_prefix === prefix) {
-      owner_root = root;
-      break;
-    }
-  }
+  const owner_root = await foreignOwnerRoot(bead_id, requester_root, options);
   if (owner_root === null) {
     return { ok: false, reason: 'no_rig' };
   }

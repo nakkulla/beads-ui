@@ -42,6 +42,13 @@ vi.mock('../ws/worker-handlers.js', () => ({
   }
 }));
 
+const bd = vi.hoisted(() => ({ run: vi.fn() }));
+// The prerequisite read of a serial seat. Nothing is known unless a test says.
+vi.mock('../bd.js', async (importOriginal) => ({
+  .../** @type {any} */ (await importOriginal()),
+  runBdJsonProjected: bd.run
+}));
+
 const {
   __registerWorkerAttachmentForTest,
   __resetWorkerAttachmentsForTest,
@@ -66,6 +73,7 @@ beforeEach(() => {
   process.env.XDG_STATE_HOME = tmp_state;
   state.fanout_calls = [];
   state.lane_edge_calls = [];
+  bd.run.mockReset().mockResolvedValue({ ok: false });
   __setUnattachedAdmissionCheckForTest(async () => ({ ok: true }));
   __resetWorkerRuntimeForTest();
 });
@@ -1232,5 +1240,89 @@ test('opens the lane of a pending automatic follow-up only when it is seated aft
     serial_lane_count: 2,
     serial_lanes: [{ entries: [] }, { entries: [{ bead_id: 'UI-child' }] }],
     followup_requests: { 'UI-child': { state: 'consumed' } }
+  });
+});
+
+/**
+ * Hold `s1` with a running bead that waits for `blocker`.
+ *
+ * @param {string} blocker
+ */
+function holdSerialLane(blocker) {
+  getWorkerRuntime().queueStore.appendAttempt(WS, {
+    expected_revision: snapshot().revision,
+    attempt: {
+      bead_id: 'UI-held',
+      attempt_id: 'held',
+      status: 'running',
+      serial_lane_id: 's1'
+    }
+  });
+  bd.run.mockImplementation(async (family) =>
+    family === 'list'
+      ? {
+          ok: true,
+          data: [
+            {
+              id: 'UI-held',
+              status: 'open',
+              dependencies: [{ type: 'blocks', depends_on_id: blocker }]
+            },
+            { id: blocker, status: 'open' }
+          ]
+        }
+      : { ok: false }
+  );
+}
+
+test('names the wait that refused a single seat', async () => {
+  holdSerialLane('UI-a');
+  const before = snapshot();
+
+  const outcome = await placeBeadInQueue(WS, {
+    bead_id: 'UI-a',
+    lane: 's1',
+    expected_revision: before.revision
+  });
+
+  expect(outcome).toMatchObject({
+    applied: false,
+    conflict: false,
+    reason: 'dependency_conflict'
+  });
+  expect(snapshot()).toEqual(before);
+});
+
+test('names the wait that refused a bundle', async () => {
+  holdSerialLane('UI-a');
+  const before = snapshot();
+
+  const outcome = await placeBundleInQueue(WS, {
+    lane: 's1',
+    binds: [],
+    steps: [
+      { bead_id: 'UI-a', index: 0 },
+      { bead_id: 'UI-b', index: 1 }
+    ],
+    expected_revision: before.revision
+  });
+
+  expect(outcome).toMatchObject({
+    applied: false,
+    reason: 'dependency_conflict'
+  });
+  expect(snapshot()).toEqual(before);
+});
+
+test('closes a submitted follow-up whose lane now waits for it', async () => {
+  await interruptedRequest();
+  admitFollowup();
+  holdSerialLane('UI-child');
+
+  await recoverSubmittedPlacements(WS);
+
+  expect(snapshot()).toMatchObject({
+    serial_lanes: [{ entries: [] }],
+    followup_requests: { 'UI-child': { state: 'changed' } }
   });
 });

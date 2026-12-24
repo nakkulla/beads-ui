@@ -118,6 +118,7 @@ export function scopeDirectoryTest(root) {
  * @property {string[]} [waiting] - Movable waiting rows.
  * @property {string[]} members - Waiting entries and lane-occupying lineages.
  * @property {Record<string, string[]>} blocked_by
+ * @property {import('./relations.js').RelationsInput['waits']} [waits]
  * @property {Record<string, string[]>} scopes
  * @property {{ blocker: string, blockee: string }[]} lane_edges
  * @property {Map<string, Record<string, unknown>>|null} rows - The workspace
@@ -757,6 +758,7 @@ export function createPlacementService(options) {
         candidates: [...new Set([...input.candidates, ...waiting])],
         members: input.members,
         blocked_by,
+        waits: input.waits,
         scopes,
         lane_edges: input.lane_edges,
         digests,

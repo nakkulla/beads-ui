@@ -9,6 +9,7 @@
 import { canonicalJson } from '../../app/data/keyed-patch.js';
 import { waitingLayout } from '../../app/utils/placement/compute.js';
 import { debug } from '../logging.js';
+import { writePrerequisites } from '../placement/prerequisites.js';
 import {
   checkedBatchReplan,
   fanout,
@@ -335,8 +336,9 @@ async function inspect(turn, ids) {
  * @param {Queue} queue
  * @param {Selection} input
  * @param {string[]} ids
- * @param {AdmissionResult[]} admissions */
-function commit(turn, queue, input, ids, admissions) {
+ * @param {AdmissionResult[]} admissions
+ * @param {{blocker:string,blockee:string}[]} waits */
+function commit(turn, queue, input, ids, admissions, waits) {
   const { root, store } = turn;
   if (
     input.mode === 'append' &&
@@ -427,7 +429,8 @@ function commit(turn, queue, input, ids, admissions) {
     // shared_request requires all members to share a specification.
     const seat = registrationSeats(root, queue, ids, {
       expected_revision,
-      placement_strategy
+      placement_strategy,
+      waits
     });
     if ('error' in seat) {
       reject(turn, seat.error);
@@ -440,6 +443,7 @@ function commit(turn, queue, input, ids, admissions) {
       auto_position: true,
       placement_strategy,
       blocks_edges: [...laneBlocksEdges(root, queue, lane, ids), ...edges],
+      waits,
       finishBatch: (/** @type {Queue} */ next) =>
         finish(next, actualPositions(next, positions))
     };
@@ -457,7 +461,14 @@ function commit(turn, queue, input, ids, admissions) {
             steps: ids.map((bead_id, i) => ({ bead_id, index: index + i }))
           });
   } else {
-    const plan = checkedBatchReplan(root, queue, input, edges, admissions);
+    const plan = checkedBatchReplan(
+      root,
+      queue,
+      input,
+      edges,
+      admissions,
+      waits
+    );
     if (!plan) {
       reject(turn, 'layout_changed');
       return;
@@ -494,6 +505,7 @@ function commit(turn, queue, input, ids, admissions) {
         pins: plan.pins || {},
         added: plan.added || [],
         stale,
+        waits,
         finishBatch
       });
     }
@@ -572,6 +584,14 @@ async function runUnit(turn, record, unit, prior) {
         await getWorkerRuntime().locks.acquire(beadDeferLockKey(root, id))
       );
     }
+    const prerequisites = writePrerequisites(
+      root,
+      input.mode === 'replan' ? Object.values(input.layout).flat() : unit.ids,
+      null
+    );
+    while (prerequisites.now() === null && (await prerequisites.read())) {
+      // Ask again: a bead may have joined a chain meanwhile.
+    }
     const queue = store.snapshot(root, { strict: true });
     if (!current(turn, queue.placement_batches)) {
       return;
@@ -591,7 +611,12 @@ async function runUnit(turn, record, unit, prior) {
       reject(turn, 'workspace_unavailable');
       return;
     }
-    commit(turn, queue, input, unit.ids, admissions);
+    const waits = prerequisites.now();
+    if (waits === null) {
+      reject(turn, 'selection_changed');
+      return;
+    }
+    commit(turn, queue, input, unit.ids, admissions, waits);
   } finally {
     releases.reverse().forEach((release) => release());
   }

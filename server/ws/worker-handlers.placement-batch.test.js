@@ -13,6 +13,12 @@ import {
 import { handleMessage } from './connection.js';
 import * as context from './context.js';
 
+// Each unit reads its prerequisites before it writes. Nothing is known here.
+vi.mock('../bd.js', async (importOriginal) => ({
+  .../** @type {any} */ (await importOriginal()),
+  runBdJsonProjected: async () => ({ ok: false })
+}));
+
 const SUBMIT = 'worker-placement-batch';
 const STATUS = SUBMIT + '-status';
 /** @type {string} */

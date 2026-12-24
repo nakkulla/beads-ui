@@ -50,7 +50,9 @@ vi.mock('./workspace-snapshot-runtime.js', () => ({
 }));
 
 // [보관 해제] reads the bead's status with a fresh `bd show` (UI-0d9i §3.3).
-// A test names the statuses it answers; every other bd read passes through.
+// A test names the statuses it answers; every other bd read passes through,
+// except the prerequisite read of a lane write (UI-ua50): it answers nothing
+// known, so no test waits behind another repository's reads.
 const bd_show_seam = vi.hoisted(() => ({
   /** @type {Record<string, string>} */
   statuses: {}
@@ -72,6 +74,9 @@ vi.mock('./bd.js', async (importOriginal) => {
           protocol: { format: 'bare', schema_version: null },
           data: { id: args[1], status: bd_show_seam.statuses[args[1]] }
         };
+      }
+      if (args[0] === 'list' && args.includes('--id')) {
+        return { ok: true, data: [] };
       }
       return actual.runBdJsonProjected(family, args, options);
     }

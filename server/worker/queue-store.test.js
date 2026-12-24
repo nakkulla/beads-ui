@@ -22833,3 +22833,121 @@ describe('worker/queue-store settle merged pr_wait (UI-sdcc)', () => {
     expect(reloaded.done.map((entry) => entry.bead_id)).toEqual(['UI-a']);
   });
 });
+
+describe('waits across serial lanes (UI-ua50)', () => {
+  // UI-a waits for UI-d. UI-c, ahead of UI-d in s2, waits for UI-b elsewhere.
+  const waits = [
+    { blocker: 'UI-d', blockee: 'UI-a' },
+    { blocker: 'OPS-1', blockee: 'UI-c' },
+    { blocker: 'UI-b', blockee: 'OPS-1' }
+  ];
+
+  /** @param {{ s1?: string[], s2?: string[], parallel?: string[] }} lanes */
+  function seated({ s1 = [], s2 = [], parallel = [] }) {
+    const store = createQueueStore();
+    store.setSerialLaneCount(WS, { expected_revision: 0, count: 2 });
+    for (const [lane, ids] of Object.entries({ s1, s2, parallel })) {
+      for (const bead_id of ids) {
+        store.place(WS, {
+          bead_id,
+          lane,
+          expected_revision: store.snapshot(WS).revision
+        });
+      }
+    }
+    return store;
+  }
+
+  /** @param {ReturnType<typeof createQueueStore>} store */
+  function lanesOf(store) {
+    return store
+      .snapshot(WS)
+      .serial_lanes.map((lane) => lane.entries.map((row) => row.bead_id));
+  }
+
+  test('moves the added group ahead without reordering the other rows', () => {
+    const store = seated({ s1: ['UI-x', 'UI-a'], s2: ['UI-c', 'UI-d'] });
+
+    store.placeSerialGroup(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      lane: 's1',
+      ordered_bead_ids: ['UI-b', 'UI-y'],
+      waits
+    });
+
+    expect(lanesOf(store)[0]).toEqual(['UI-x', 'UI-b', 'UI-a', 'UI-y']);
+  });
+
+  test('refuses a replan that leaves two lanes waiting on each other', () => {
+    const store = seated({ s1: ['UI-a'], s2: ['UI-c', 'UI-d'] });
+    const before = store.snapshot(WS);
+
+    const result = store.replan(WS, {
+      expected_revision: before.revision,
+      layout: { parallel: [], s1: ['UI-a', 'UI-b'], s2: ['UI-c', 'UI-d'] },
+      pins: {},
+      added: ['UI-b'],
+      waits
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'dependency_conflict' });
+    expect(store.snapshot(WS)).toEqual(before);
+  });
+
+  test('refuses a relocation that leaves two lanes waiting on each other', () => {
+    const store = seated({
+      s1: ['UI-a'],
+      s2: ['UI-c', 'UI-d'],
+      parallel: ['UI-b']
+    });
+    const before = store.snapshot(WS);
+
+    const result = store.relocate(
+      WS,
+      {
+        root_dir: WS,
+        expected_revision: before.revision,
+        lane: 's1',
+        index: 1,
+        members: [
+          { bead_id: 'UI-b', from: 'waiting', lane: 'parallel', index: 0 }
+        ]
+      },
+      [],
+      new Set(),
+      waits
+    );
+
+    expect(result).toMatchObject({ ok: false, reason: 'dependency_conflict' });
+    expect(store.snapshot(WS)).toEqual(before);
+  });
+
+  test('accepts unrelated work while two lanes already wait on each other', () => {
+    const store = seated({ s1: ['UI-a', 'UI-b'], s2: ['UI-c', 'UI-d'] });
+
+    const result = store.place(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id: 'UI-x',
+      lane: 's1',
+      waits
+    });
+
+    expect(result.ok).toBe(true);
+    expect(lanesOf(store)[0]).toEqual(['UI-a', 'UI-b', 'UI-x']);
+  });
+
+  test('accepts the reorder that frees two lanes waiting on each other', () => {
+    const store = seated({ s1: ['UI-a', 'UI-b'], s2: ['UI-c', 'UI-d'] });
+
+    const result = store.reorder(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id: 'UI-b',
+      lane: 's1',
+      to_index: 0,
+      waits
+    });
+
+    expect(result.ok).toBe(true);
+    expect(lanesOf(store)[0]).toEqual(['UI-b', 'UI-a']);
+  });
+});

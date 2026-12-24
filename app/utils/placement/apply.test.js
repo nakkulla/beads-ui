@@ -1498,7 +1498,8 @@ describe('sendPlacementBatch over the real computation (UI-ey6v §3.4)', () => {
       [
         fixed('C-1', 'S-1', 'blocks'),
         fixed('C-2', 'C-1', 'blocks'),
-        fixed('C-2', 'S-1', 'file')
+        // The server follows C-2 → C-1 → S-1, so this pair is an order too.
+        fixed('C-2', 'S-1', 'blocks')
       ]
     );
 
@@ -1508,7 +1509,7 @@ describe('sendPlacementBatch over the real computation (UI-ey6v §3.4)', () => {
       s1: latest.serial_lanes[0].entries.map(
         (/** @type {any} */ e) => e.bead_id
       )
-    }).toEqual({ parallel: ['C-1'], s1: ['S-1', 'C-2'] });
+    }).toEqual({ parallel: ['C-2', 'C-1'], s1: ['S-1'] });
   });
 });
 

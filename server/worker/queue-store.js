@@ -1787,7 +1787,7 @@ import {
   isImplementationSource,
   latestImplementationSources
 } from './implementation-attempt.js';
-import { orderLaneByBlocks } from './lane-order.js';
+import { mutualWait, orderLaneByBlocks, settleSeats } from './lane-order.js';
 import { normalizeNotices } from './manual-deploy-notifications.js';
 import { matchingRepairHandoffs } from './operation-recovery.js';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
@@ -3708,6 +3708,35 @@ export function activeLaneLineages(q) {
     lanes.set(entry.lane_id, set);
   }
   return lanes;
+}
+
+/**
+ * Every serial lane's holders and waiting rows (UI-ua50), the shape the shared
+ * wait rules judge. A holder counts under its bead and its lineage, because a
+ * `blocks` edge can name either. An occupied lane beyond the configured count
+ * has no rows.
+ *
+ * @param {Parameters<typeof laneHolds>[0] & { serial_lanes?: Array<{ id: string, entries: Array<{ bead_id: string }> }> }} q
+ * @returns {import('../../app/utils/placement/lane-order.js').SerialSeats}
+ */
+export function serialSeats(q) {
+  /** @type {import('../../app/utils/placement/lane-order.js').SerialSeats} */
+  const seats = {};
+  for (const lane of q.serial_lanes || []) {
+    seats[lane.id] = {
+      holders: [],
+      rows: lane.entries.map((entry) => entry.bead_id)
+    };
+  }
+  for (const { lane_id, bead_id, lineage_id } of laneHolds(q)) {
+    const { holders } = (seats[lane_id] ||= { holders: [], rows: [] });
+    for (const id of [bead_id, lineage_id]) {
+      if (!holders.includes(id)) {
+        holders.push(id);
+      }
+    }
+  }
+  return seats;
 }
 
 /**
@@ -9519,6 +9548,38 @@ function applyLaneBlocksOrder(q, lane, blocks_edges) {
 }
 
 /**
+ * Move the selected rows of the written lane behind everything they wait for,
+ * in any lane or repository, and report whether nobody new is left waiting on
+ * each other (UI-ua50). A write without `waits` keeps the direct correction
+ * alone, and the parallel lane orders nobody.
+ *
+ * @param {import('../../app/utils/placement/lane-order.js').SerialSeats} before
+ * @param {Queue} next
+ * @param {unknown} lane
+ * @param {string[]} selected
+ * @param {import('../../app/utils/placement/lane-order.js').Wait[]|undefined} waits
+ * @returns {boolean}
+ */
+function settleLaneWaits(before, next, lane, selected, waits) {
+  const index = serialLaneIndex(lane);
+  if (!waits || index === null) {
+    return true;
+  }
+  const target = next.serial_lanes[index];
+  const order = settleSeats(before, serialSeats(next), selected, waits)?.[
+    target.id
+  ].rows;
+  if (!order) {
+    return false;
+  }
+  const by_id = new Map(target.entries.map((entry) => [entry.bead_id, entry]));
+  target.entries = order.map(
+    (bead_id) => /** @type {QueueEntry} */ (by_id.get(bead_id))
+  );
+  return true;
+}
+
+/**
  * The beads that are doing work right now: an active attempt, a PR wait, or a
  * discard in flight. Resume leaves the parent `paused` as history, so only a
  * non-withdrawn leaf pause still counts.
@@ -13998,12 +14059,15 @@ export function createQueueStore(options = {}) {
      * missing lanes up to the one it names, in the same write as the seat.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, handoff?:string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string,finishBatch?:(next:Queue)=>boolean }} input
+     * @param {{ expected_revision: number, bead_id: string, handoff?:string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], waits?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string,finishBatch?:(next:Queue)=>boolean }} input
      * @returns {QueueOpResult}
      */
     place(workspace, input) {
       const { expected_revision, bead_id, lane, index } = input;
-      return applyPlacement(workspace, expected_revision, (next) => {
+      /** @type {string|null} */
+      let reason = null;
+      const result = applyPlacement(workspace, expected_revision, (next) => {
+        const seats = serialSeats(next);
         const request = Object.hasOwn(next.followup_requests, bead_id)
           ? next.followup_requests[bead_id]
           : null;
@@ -14110,6 +14174,10 @@ export function createQueueStore(options = {}) {
           serialLaneIndex(lane) === null ? null : String(lane)
         );
         applyLaneBlocksOrder(next, lane, input.blocks_edges);
+        if (!settleLaneWaits(seats, next, lane, [bead_id], input.waits)) {
+          reason = 'dependency_conflict';
+          return false;
+        }
         if (
           expected &&
           waitingLaneEntries(next, lane)?.some(
@@ -14138,6 +14206,7 @@ export function createQueueStore(options = {}) {
         recordRequestOrigin(next, bead_id, input.request_origin, added_at);
         return input.finishBatch?.(next) ?? true;
       });
+      return reason === null ? result : { ...result, reason };
     },
 
     /**
@@ -14148,8 +14217,10 @@ export function createQueueStore(options = {}) {
      * @param {import('../../app/utils/placement/relocation.js').Relocation} input
      * @param {{blocker:string,blockee:string}[]} edges
      * @param {Set<string>} stale
+     * @param {{blocker:string,blockee:string}[]} [waits] - Waits outside this
+     * queue's serial lanes.
      */
-    relocate(workspace, input, edges, stale) {
+    relocate(workspace, input, edges, stale, waits = []) {
       const { members, lane, expected_revision } = input;
       const ids = members.map((m) => m.bead_id);
       const selected = new Set(ids);
@@ -14166,6 +14237,7 @@ export function createQueueStore(options = {}) {
         return false;
       }
       const result = applyMutation(workspace, expected_revision, (next) => {
+        const seats = serialSeats(next);
         const target = waitingLaneEntries(next, lane);
         if (!target || selected.size !== members.length) {
           return reject('lane_invalid');
@@ -14364,6 +14436,11 @@ export function createQueueStore(options = {}) {
             ]);
           }
         }
+        // The user named every seat, so there is no order left to correct.
+        const stuck = mutualWait(seats, serialSeats(next), waits);
+        if (stuck) {
+          return reject('dependency_conflict', [stuck.blocker, stuck.blockee]);
+        }
         return true;
       });
       return {
@@ -14377,10 +14454,14 @@ export function createQueueStore(options = {}) {
      * Replace the waiting lanes in one exact-revision write.
      *
      * @param {string} workspace
-     * @param {{expected_revision:number,layout:Record<string,string[]>,pins:Record<string,{lane:string,index:number}>,added:string[], stale?:string[],placement_strategy?:PlacementStrategy,finishBatch?:(next:Queue)=>boolean}} input
+     * @param {{expected_revision:number,layout:Record<string,string[]>,pins:Record<string,{lane:string,index:number}>,added:string[], stale?:string[],placement_strategy?:PlacementStrategy,waits?:{blocker:string,blockee:string}[],finishBatch?:(next:Queue)=>boolean}} input
      */
     replan(workspace, input) {
-      return applyMutation(workspace, input.expected_revision, (next) => {
+      const { expected_revision } = input;
+      /** @type {string|null} */
+      let reason = null;
+      const result = applyMutation(workspace, expected_revision, (next) => {
+        const seats = serialSeats(next);
         if (!applyPreviewStrategy(next, input.placement_strategy, true)) {
           return false;
         }
@@ -14482,8 +14563,13 @@ export function createQueueStore(options = {}) {
             next.serial_lanes[Number(lane.slice(1)) - 1].entries = entries;
           }
         }
+        if (mutualWait(seats, serialSeats(next), input.waits || [])) {
+          reason = 'dependency_conflict';
+          return false;
+        }
         return input.finishBatch?.(next) ?? true;
       });
+      return reason === null ? result : { ...result, reason };
     },
 
     /**
@@ -14491,12 +14577,15 @@ export function createQueueStore(options = {}) {
      * the named lane is REJECTED — cross-lane moves go through {@link place}.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, lane?: string, to_index: number, blocks_edges?: { blocker: string, blockee: string }[] }} input
+     * @param {{ expected_revision: number, bead_id: string, lane?: string, to_index: number, blocks_edges?: { blocker: string, blockee: string }[], waits?: { blocker: string, blockee: string }[] }} input
      * @returns {QueueOpResult}
      */
     reorder(workspace, input) {
       const { expected_revision, bead_id, lane, to_index } = input;
-      return applyPlacement(workspace, expected_revision, (next) => {
+      /** @type {string|null} */
+      let reason = null;
+      const result = applyPlacement(workspace, expected_revision, (next) => {
+        const seats = serialSeats(next);
         if (hasActiveDiscardOperation(next, bead_id)) {
           return false;
         }
@@ -14511,8 +14600,13 @@ export function createQueueStore(options = {}) {
         const [entry] = arr.splice(from, 1);
         arr.splice(clampIndex(to_index, arr.length), 0, entry);
         applyLaneBlocksOrder(next, lane, input.blocks_edges);
+        if (!settleLaneWaits(seats, next, lane, [bead_id], input.waits)) {
+          reason = 'dependency_conflict';
+          return false;
+        }
         return true;
       });
+      return reason === null ? result : { ...result, reason };
     },
 
     /**
@@ -14624,7 +14718,7 @@ export function createQueueStore(options = {}) {
      * `done` lane is re-queued exactly as a single {@link place} would.
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, lane: string, ordered_bead_ids: string[], blocks_edges?: { blocker: string, blockee: string }[] }} input
+     * @param {{ expected_revision: number, lane: string, ordered_bead_ids: string[], blocks_edges?: { blocker: string, blockee: string }[], waits?: { blocker: string, blockee: string }[] }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     placeSerialGroup(workspace, input) {
@@ -14632,6 +14726,7 @@ export function createQueueStore(options = {}) {
       /** @type {string|null} */
       let reason = null;
       const result = applyPlacement(workspace, expected_revision, (next) => {
+        const seats = serialSeats(next);
         const index = serialLaneIndex(lane);
         if (index === null || index >= next.serial_lane_count) {
           reason = 'lane_invalid';
@@ -14668,6 +14763,12 @@ export function createQueueStore(options = {}) {
           rebindLineageLane(next, bead_id, String(lane));
         }
         applyLaneBlocksOrder(next, lane, input.blocks_edges);
+        if (
+          !settleLaneWaits(seats, next, lane, ordered_bead_ids, input.waits)
+        ) {
+          reason = 'dependency_conflict';
+          return false;
+        }
         return true;
       });
       return reason === null ? result : { ...result, reason };
@@ -14700,7 +14801,9 @@ export function createQueueStore(options = {}) {
      *   - `member_occupant`: a step bead has an implementation attempt that
      *     holds — or, stamped with the lane, would hold — a serial lane (a
      *     latest failed, `retry_wait` or `parked` record): seating it would add
-     *     a second holder.
+     *     a second holder;
+     *   - `dependency_conflict`: the seating would make beads wait on each
+     *     other whatever order the steps take (UI-ua50).
      *
      * Writes: the bind lineage's non-releasing implementation attempts and its
      * `pr_wait` entry take the lane; each step leaves every other array and is
@@ -14712,7 +14815,7 @@ export function createQueueStore(options = {}) {
      * (the {@link rebindLineageLane} invariant: seat and occupancy agree).
      *
      * @param {string} workspace
-     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, requested_step?: RequestedStep, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, shared_placement_id?:string,finishBatch?:(next:Queue)=>boolean }} input
+     * @param {{ expected_revision: number, lane: string, binds: string[], steps: Array<{ bead_id: string, index: number }>, requested_step?: RequestedStep, blocks_edges?: { blocker: string, blockee: string }[], waits?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, shared_placement_id?:string,finishBatch?:(next:Queue)=>boolean }} input
      * @returns {QueueOpResult & { reason?: string }}
      */
     placeBundle(workspace, input) {
@@ -14720,6 +14823,7 @@ export function createQueueStore(options = {}) {
       /** @type {string|null} */
       let reason = null;
       const result = applyPlacement(workspace, expected_revision, (next) => {
+        const seats = serialSeats(next);
         const parallel = lane === 'parallel' && !!input.auto_position;
         if (input.auto_position) {
           openRequestedLane(next, lane);
@@ -14917,6 +15021,18 @@ export function createQueueStore(options = {}) {
           }
         }
         applyLaneBlocksOrder(next, lane, input.blocks_edges);
+        if (
+          !settleLaneWaits(
+            seats,
+            next,
+            lane,
+            steps.map((step) => step.bead_id),
+            input.waits
+          )
+        ) {
+          reason = 'dependency_conflict';
+          return false;
+        }
         const target = /** @type {QueueEntry[]} */ (
           waitingLaneEntries(next, lane)
         );

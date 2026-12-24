@@ -76,6 +76,7 @@ import {
   openDependentsWithOwners,
   planGroupIndexFor
 } from '../list-adapters.js';
+import { cachedWaits, writePrerequisites } from '../placement/prerequisites.js';
 import {
   isPlaceableCandidate,
   placementService
@@ -2371,7 +2372,8 @@ function placementServiceHandle() {
  * relations between each placeable 후보 and the other placeable 후보 plus the
  * waiting and lane-occupying beads, from the facts this decoration already
  * holds — the cleaned `bead_blocked_by` and the 후보 rows' own `blocked_by`
- * for `blocks`, `bead_scope` for the declared-scope overlap, the serial lanes'
+ * for `blocks`, followed through other beads and repositories by `cachedWaits`
+ * (UI-ua50), `bead_scope` for the declared-scope overlap, the serial lanes'
  * `laneBlocksEdges` for the in-lane edges — plus the cached jev answers.
  *
  * A workspace schedules jev calls (`observe`) when a Worker tab is subscribed
@@ -2467,6 +2469,7 @@ function placementFor(
         placement_strategy: placementStrategy(queue.placement_strategy),
         waiting: Object.keys(movablePositions(queue)),
         blocked_by,
+        waits: cachedWaits(workspace_key, blocked_by),
         scopes,
         lane_edges,
         rows: snapshot ? snapshot.id_index : null
@@ -7911,6 +7914,7 @@ export async function handleWorkerQueueReplan(ws, req) {
     !strings(p.unchecked) ||
     !strings(p.display_order) ||
     !p.layout ||
+    !Object.values(p.layout).every(strings) ||
     !p.pins ||
     Object.values(p.pins).some(
       (pin) =>
@@ -7985,6 +7989,19 @@ export async function handleWorkerQueueReplan(ws, req) {
       edges.push(...registrationEdges(id, admission));
     }
   }
+  const prerequisites = writePrerequisites(
+    key,
+    Object.values(p.layout).flat(),
+    null
+  );
+  let waits = prerequisites.now();
+  while (waits === null && (await prerequisites.read())) {
+    waits = prerequisites.now();
+  }
+  if (waits === null) {
+    refuse();
+    return;
+  }
   const queue = /** @type {any} */ (decorateQueue(key, snapshot()));
   const strategy = p.placement_strategy ?? queue.placement_strategy;
   const statuses = projectStatuses(queue.placement_status, strategy);
@@ -8046,7 +8063,15 @@ export async function handleWorkerQueueReplan(ws, req) {
     plan.blocked ||
     (!automatic && canonicalJson(plan.layout) !== canonicalJson(p.layout)) ||
     (automatic &&
-      !validateAutomaticLayout(key, queue, plan, p.layout, edges, changed))
+      !validateAutomaticLayout(
+        key,
+        queue,
+        plan,
+        p.layout,
+        edges,
+        changed,
+        waits
+      ))
   ) {
     refuse();
     return;
@@ -8079,7 +8104,8 @@ export async function handleWorkerQueueReplan(ws, req) {
     layout,
     pins: plan.pins || {},
     added: plan.added || [],
-    stale
+    stale,
+    waits
   });
   replyMutation(
     ws,
@@ -8099,14 +8125,23 @@ export async function handleWorkerQueueReplan(ws, req) {
  * @param {import('../../app/utils/placement/compute.js').PlacementPlan} plan
  * @param {Record<string,string[]>} proposed
  * @param {{blocker:string,blockee:string}[]} edges
- * @param {Set<string>} changed */
-function validateAutomaticLayout(key, queue, plan, proposed, edges, changed) {
+ * @param {Set<string>} changed
+ * @param {{blocker:string,blockee:string}[]} waits */
+function validateAutomaticLayout(
+  key,
+  queue,
+  plan,
+  proposed,
+  edges,
+  changed,
+  waits
+) {
   const layout = /** @type {Record<string,string[]>} */ (plan.layout);
   for (const lane of Object.keys(layout)) {
     edges.push(...laneBlocksEdges(key, queue, lane, layout[lane]));
   }
   return (
-    finalizeReplan(queue, plan, proposed, edges) &&
+    finalizeReplan(queue, plan, proposed, edges, waits) &&
     !Object.entries(waitingLayout(queue)).some(([lane, ids]) =>
       ids.some((id, index) => layout[lane]?.[index] !== id && !changed.has(id))
     )
@@ -8117,8 +8152,16 @@ function validateAutomaticLayout(key, queue, plan, proposed, edges, changed) {
  * @param {import('../worker/queue-store.js').Queue} snapshot
  * @param {Extract<import('../worker/queue-placement-batch-records.js').Selection,{mode:'replan'}>} input
  * @param {{blocker:string,blockee:string}[]} edges
- * @param {import('../worker/admission.js').AdmissionResult[]} admissions */
-export function checkedBatchReplan(key, snapshot, input, edges, admissions) {
+ * @param {import('../worker/admission.js').AdmissionResult[]} admissions
+ * @param {{blocker:string,blockee:string}[]} [waits] */
+export function checkedBatchReplan(
+  key,
+  snapshot,
+  input,
+  edges,
+  admissions,
+  waits = []
+) {
   if (!validReplanSelection(snapshot, input)) {
     return null;
   }
@@ -8150,7 +8193,15 @@ export function checkedBatchReplan(key, snapshot, input, edges, admissions) {
     priority: placementPriority(key, queue),
     pins: /** @type {any} */ (input.pins)
   });
-  return validateAutomaticLayout(key, queue, plan, input.layout, edges, changed)
+  return validateAutomaticLayout(
+    key,
+    queue,
+    plan,
+    input.layout,
+    edges,
+    changed,
+    waits
+  )
     ? plan
     : null;
 }
@@ -8158,12 +8209,13 @@ export function checkedBatchReplan(key, snapshot, input, edges, admissions) {
 /**
  * Handle `worker-queue-reorder`. Payload:
  * `{ bead_id, lane?: 'parallel'|'s1'..'s5', to_index, expected_revision }`
- * (UI-04vo §5). An absent lane keeps the legacy parallel-lane meaning.
+ * (UI-04vo §5). An absent lane keeps the legacy parallel-lane meaning. A serial
+ * lane reads the prerequisites again first; the parallel lane answers at once.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
-export function handleWorkerQueueReorder(ws, req) {
+export async function handleWorkerQueueReorder(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
   if (typeof p.bead_id !== 'string' || typeof p.to_index !== 'number') {
     ws.send(
@@ -8179,11 +8231,29 @@ export function handleWorkerQueueReorder(ws, req) {
   }
   const reorder_lane =
     typeof p.lane === 'string' && /^s[1-5]$/.test(p.lane) ? p.lane : undefined;
+  const prerequisites = writePrerequisites(
+    key,
+    [p.bead_id],
+    reorder_lane ?? 'parallel'
+  );
+  let waits = prerequisites.now();
+  while (waits === null && (await prerequisites.read())) {
+    waits = prerequisites.now();
+  }
+  if (waits === null) {
+    replyMutation(ws, req, key, {
+      ok: false,
+      conflict: true,
+      queue: queueStore().snapshot(key)
+    });
+    return;
+  }
   const result = queueStore().reorder(key, {
     expected_revision: revisionOf(p),
     bead_id: p.bead_id,
     lane: reorder_lane,
     to_index: p.to_index,
+    waits,
     blocks_edges: laneBlocksEdges(
       key,
       queueStore().snapshot(key),

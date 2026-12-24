@@ -1860,3 +1860,66 @@ describe('queue placement modes', () => {
     }
   );
 });
+
+describe('lanes that would wait on each other (UI-ua50)', () => {
+  // S-1 waits for S-4, S-4 waits in s2 behind S-3, and S-3 waits for W. So W
+  // behind S-1 would leave all four waiting on each other.
+  const crossed = {
+    mode: /** @type {const} */ ('replan'),
+    queue: queueOf({
+      queue: entries(['W']),
+      serial_lanes: [
+        { id: 's1', entries: entries(['S-1']) },
+        { id: 's2', entries: entries(['S-3', 'S-4']) }
+      ]
+    }),
+    chosen: [],
+    pins: {
+      'S-1': { lane: /** @type {const} */ ('s1'), index: 0 },
+      'S-3': { lane: /** @type {const} */ ('s2'), index: 0 },
+      'S-4': { lane: /** @type {const} */ ('s2'), index: 1 }
+    },
+    pairs: [
+      memberBlocks('S-4', 'S-1'),
+      memberBlocks('W', 'S-3'),
+      rel('W', 'S-1', 'conflict')
+    ]
+  };
+
+  test('keeps a waiting row out of the lane that would close the wait', () => {
+    const result = plan(crossed);
+
+    expect(result).toMatchObject({
+      blocked: false,
+      layout: { parallel: ['W'], s1: ['S-1'], s2: ['S-3', 'S-4'] }
+    });
+  });
+
+  test('leaves the row where it is in an automatic plan that must serialize it', () => {
+    const result = plan({ ...crossed, policy: 'automatic' });
+
+    expect(result.layout.parallel).toEqual(['W']);
+    expect(result.retained).toMatchObject([
+      { id: 'W', reason: '서로 끝나기를 기다리는 배치가 됩니다' }
+    ]);
+  });
+
+  test('replans unrelated work around two pinned rows already in the wrong order', () => {
+    const result = plan({
+      mode: 'replan',
+      queue: queueOf({
+        serial_lanes: [{ id: 's1', entries: entries(['S-1', 'S-2']) }]
+      }),
+      pins: {
+        'S-1': { lane: 's1', index: 0 },
+        'S-2': { lane: 's1', index: 1 }
+      },
+      pairs: [memberBlocks('S-2', 'S-1')]
+    });
+
+    expect(result).toMatchObject({
+      blocked: false,
+      layout: { s1: ['S-1', 'S-2'], parallel: ['C-1'] }
+    });
+  });
+});

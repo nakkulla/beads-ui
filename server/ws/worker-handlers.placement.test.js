@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { runBdJsonProjected } from '../bd.js';
 import {
   createJevClient,
   createJevKeySource
@@ -13,8 +14,14 @@ import {
   __setPlacementServiceForTest,
   createPlacementService
 } from '../placement/service.js';
+import { registerWorkspace } from '../registry-watcher.js';
 import * as workerAttach from '../worker/attach.js';
+import {
+  __resetForeignBlockerCachesForTest,
+  foreignBlockerStatusFor
+} from '../worker/foreign-blocker-status.js';
 import { placeBundleInQueue } from '../worker/queue-place-bundle.js';
+import { finalizeReplan } from '../worker/queue-registration.js';
 import { createQueueStore } from '../worker/queue-store.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
 import {
@@ -25,9 +32,11 @@ import {
 import { setConnWorkspace } from './context.js';
 import {
   decorateQueue,
+  handleWorkerPlacementBatch,
   handleWorkerPlacementRejudge,
   handleWorkerQueuePlace,
   handleWorkerQueuePlaceBundle,
+  handleWorkerQueueReorder,
   handleWorkerQueueReplan
 } from './worker-handlers.js';
 
@@ -967,3 +976,417 @@ test.each([
     ).toEqual([['S'], applied ? ['A', 'B'] : []]);
   }
 );
+
+describe('prerequisites through another repository (UI-ua50)', () => {
+  const OPS = '/tmp/example-workspace/project-ops';
+  /** @type {Record<string, Record<string, { status?: string, blocks?: string[] }>>} */
+  let rigs;
+  /** @type {string|undefined} */
+  let original_home;
+
+  beforeEach(() => {
+    original_home = process.env.HOME;
+    process.env.HOME = dir;
+    __resetForeignBlockerCachesForTest();
+    registerWorkspace({ path: WS, database: path.join(WS, '.beads/db') });
+    registerWorkspace({ path: OPS, database: path.join(OPS, '.beads/db') });
+    /** @type {Record<string, string>} */
+    const prefixes = { [WS]: 'UI', [OPS]: 'hermes-ops' };
+    vi.mocked(runBdJsonProjected).mockImplementation(
+      /** @type {any} */ (
+        async (
+          /** @type {string} */ family,
+          /** @type {string[]} */ args,
+          /** @type {{ cwd: string }} */ { cwd }
+        ) => {
+          if (family === 'config') {
+            return { ok: true, data: { issue_prefix: prefixes[cwd] } };
+          }
+          /** @param {string} id */
+          const row = (id) => ({
+            id,
+            title: id,
+            status: rigs[cwd][id].status || 'open',
+            dependencies: (rigs[cwd][id].blocks || []).map((depends_on_id) => ({
+              issue_id: id,
+              depends_on_id,
+              id: depends_on_id,
+              type: 'blocks',
+              dependency_type: 'blocks'
+            }))
+          });
+          if (args[0] === 'show') {
+            return rigs[cwd]?.[args[1]]
+              ? { ok: true, data: row(args[1]) }
+              : { ok: false, error: { code: 'not_found' } };
+          }
+          const ids = args[args.indexOf('--id') + 1].split(',');
+          return {
+            ok: true,
+            data: ids.filter((id) => rigs[cwd]?.[id]).map(row)
+          };
+        }
+      )
+    );
+  });
+
+  afterEach(() => {
+    __resetForeignBlockerCachesForTest();
+    vi.mocked(runBdJsonProjected).mockReset();
+    process.env.HOME = original_home;
+  });
+
+  /**
+   * Seat `lanes` in a real store and fill the caches the screen reads from.
+   *
+   * @param {string[][]} lanes
+   * @param {string[]} [held] - Beads whose PR holds `s1`.
+   * @param {'independent'|'conflict'} [judged] - How every pair was judged.
+   */
+  function seat(lanes, held = [], judged = 'independent') {
+    const ids = Object.keys(rigs[WS]);
+    installService(
+      ids.flatMap((a) =>
+        ids
+          .filter((b) => a < b)
+          .map(
+            (b) =>
+              /** @type {[string, string, 'independent'|'conflict']} */ ([
+                a,
+                b,
+                judged
+              ])
+          )
+      )
+    );
+    seedSnapshot(ids);
+    for (const id of ids) {
+      getWorkerRuntime().titleCache.refreshFromIssue(WS, {
+        id,
+        title: id,
+        dependencies: (rigs[WS][id].blocks || []).map((blocker) => ({
+          id: blocker,
+          dependency_type: 'blocks'
+        }))
+      });
+    }
+    const runtime = getWorkerRuntime();
+    original_store = runtime.queueStore;
+    const queue_file = path.join(dir, 'queue.json');
+    fs.writeFileSync(
+      queue_file,
+      JSON.stringify({
+        ...queueWith([]),
+        serial_lane_count: lanes.length,
+        serial_lanes: lanes.map((entries, index) => ({
+          id: `s${index + 1}`,
+          entries: entries.map((bead_id) => ({ bead_id, added_at: 1 }))
+        })),
+        pr_wait: held.map((bead_id) => ({
+          bead_id,
+          added_at: 1,
+          serial_lane_id: 's1'
+        }))
+      })
+    );
+    const store = createQueueStore({
+      filePathFor: (root) =>
+        root === WS ? queue_file : path.join(dir, 'other.json')
+    });
+    runtime.queueStore = store;
+    const seated = new Set([...lanes.flat(), ...held]);
+    mockCandidates(
+      ids
+        .filter((id) => !seated.has(id))
+        .map((id) =>
+          candidateRow(id, { blocked_by: rigs[WS][id].blocks || [] })
+        )
+    );
+    vi.spyOn(workerAttach, 'tickWorkerQueue').mockImplementation(
+      async () => {}
+    );
+    vi.spyOn(workerAttach, 'checkWorkerQueueAdmission').mockImplementation(
+      async (_root, id) => ({ ok: true, issue: issueRow(id) })
+    );
+    return store;
+  }
+
+  /**
+   * Record a prerequisite in the other repository after the recommendation's
+   * caches have learned that there was none.
+   *
+   * @param {string} id
+   * @param {string} blocker
+   */
+  async function recordLate(id, blocker) {
+    await vi.waitFor(() =>
+      expect(foreignBlockerStatusFor(id, OPS, WS)).toBe('open')
+    );
+    rigs[OPS][id].blocks = [blocker];
+  }
+
+  /** @param {ReturnType<typeof createQueueStore>} store */
+  function lanesOf(store) {
+    return store
+      .snapshot(WS)
+      .serial_lanes.map((lane) => lane.entries.map((row) => row.bead_id));
+  }
+
+  /**
+   * @param {(ws: any, req: any) => unknown} handler
+   * @param {string} type
+   * @param {Record<string, unknown>} payload
+   */
+  async function send(handler, type, payload) {
+    const socket = /** @type {any} */ ({ send: vi.fn() });
+    setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+    await handler(socket, { id: 'm', type, payload });
+    return JSON.parse(socket.send.mock.calls[0][0]).payload;
+  }
+
+  test('recommends the far end of a chain first while the chips stay direct', async () => {
+    rigs = {
+      [WS]: { 'UI-early': {}, 'UI-late': { blocks: ['hermes-ops-1'] } },
+      [OPS]: { 'hermes-ops-1': { blocks: ['UI-early'] } }
+    };
+    const store = seat([['UI-late']]);
+
+    await vi.waitFor(() => {
+      const out = /** @type {any} */ (decorateQueue(WS, store.snapshot(WS)));
+      expect(out.placement_relations['UI-early|UI-late']).toMatchObject({
+        relation: 'a_first',
+        source: 'fixed',
+        basis: 'blocks'
+      });
+      expect(out.bead_blocked_by['UI-late']).toEqual(['hermes-ops-1']);
+    });
+  });
+
+  test('keeps a dragged bead behind a prerequisite recorded just before the drop', async () => {
+    rigs = {
+      [WS]: { 'UI-early': {}, 'UI-late': { blocks: ['hermes-ops-1'] } },
+      [OPS]: { 'hermes-ops-1': {} }
+    };
+    const store = seat([['UI-early', 'UI-late']]);
+    decorateQueue(WS, store.snapshot(WS));
+    await recordLate('hermes-ops-1', 'UI-early');
+
+    await send(handleWorkerQueueReorder, 'worker-queue-reorder', {
+      bead_id: 'UI-late',
+      lane: 's1',
+      to_index: 0,
+      expected_revision: store.snapshot(WS).revision
+    });
+
+    expect(lanesOf(store)).toEqual([['UI-early', 'UI-late']]);
+  });
+
+  test('seats a bead ahead when two lanes would otherwise wait on each other', async () => {
+    rigs = {
+      [WS]: {
+        'UI-a': { blocks: ['UI-d'] },
+        'UI-b': {},
+        'UI-c': { blocks: ['hermes-ops-1'] },
+        'UI-d': {}
+      },
+      [OPS]: { 'hermes-ops-1': { blocks: ['UI-b'] } }
+    };
+    const store = seat([['UI-a'], ['UI-c', 'UI-d']]);
+
+    await send(handleWorkerQueuePlace, 'worker-queue-place', {
+      bead_id: 'UI-b',
+      lane: 's1',
+      index: 1,
+      expected_revision: store.snapshot(WS).revision
+    });
+
+    expect(lanesOf(store)).toEqual([
+      ['UI-b', 'UI-a'],
+      ['UI-c', 'UI-d']
+    ]);
+  });
+
+  test.each([
+    { lane: 's1', applied: false },
+    { lane: 's2', applied: true },
+    { lane: 'parallel', applied: true }
+  ])(
+    'answers applied=$applied for a prerequisite of the bead holding s1 placed in $lane',
+    async ({ lane, applied }) => {
+      rigs = {
+        [WS]: { 'UI-held': { blocks: ['hermes-ops-1'] }, 'UI-need': {} },
+        [OPS]: { 'hermes-ops-1': { blocks: ['UI-need'] } }
+      };
+      const store = seat([[], []], ['UI-held']);
+      const before = store.snapshot(WS);
+
+      const reply = await send(handleWorkerQueuePlace, 'worker-queue-place', {
+        bead_id: 'UI-need',
+        lane,
+        expected_revision: before.revision
+      });
+
+      expect(reply.applied).toBe(applied);
+      expect(store.snapshot(WS).revision === before.revision).toBe(!applied);
+    }
+  );
+
+  test('registers an automatic bundle in parallel when its lane would reverse the chosen order', async () => {
+    rigs = {
+      [WS]: { 'UI-held': {}, 'UI-a': { blocks: ['hermes-ops-1'] }, 'UI-b': {} },
+      [OPS]: { 'hermes-ops-1': {} }
+    };
+    const store = seat([[], []], ['UI-held'], 'conflict');
+    decorateQueue(WS, store.snapshot(WS));
+    await recordLate('hermes-ops-1', 'UI-b');
+
+    const reply = await send(
+      handleWorkerQueuePlaceBundle,
+      'worker-queue-place-bundle',
+      {
+        auto_position: true,
+        bead_ids: ['UI-a', 'UI-b'],
+        expected_revision: store.snapshot(WS).revision
+      }
+    );
+
+    expect(reply.applied).toBe(true);
+    expect(store.snapshot(WS).queue.map((row) => row.bead_id)).toEqual([
+      'UI-a',
+      'UI-b'
+    ]);
+  });
+
+  describe('when the holder of the recommended lane starts waiting for the new bead', () => {
+    /** @type {ReturnType<typeof createQueueStore>} */
+    let store;
+
+    beforeEach(async () => {
+      rigs = {
+        [WS]: { 'UI-held': { blocks: ['hermes-ops-1'] }, 'UI-need': {} },
+        [OPS]: { 'hermes-ops-1': {} }
+      };
+      store = seat([[], []], ['UI-held'], 'conflict');
+      decorateQueue(WS, store.snapshot(WS));
+      await recordLate('hermes-ops-1', 'UI-need');
+    });
+
+    test('registers an automatic placement in the parallel lane', async () => {
+      const reply = await send(handleWorkerQueuePlace, 'worker-queue-place', {
+        bead_id: 'UI-need',
+        auto_position: true,
+        expected_revision: store.snapshot(WS).revision
+      });
+
+      expect(reply).toMatchObject({
+        applied: true,
+        positions: [{ bead_id: 'UI-need', lane: 'parallel' }]
+      });
+    });
+
+    test('registers a monitor batch in the parallel lane', async () => {
+      const { revision, placement_strategy } = store.snapshot(WS);
+
+      await send(handleWorkerPlacementBatch, 'worker-placement-batch', {
+        version: 1,
+        root_dir: WS,
+        batch_id: crypto.randomUUID(),
+        issued_at: Date.now(),
+        expected_revision: revision,
+        mode: 'append',
+        placement_strategy,
+        saved_strategy: placement_strategy,
+        groups: [{ ids: ['UI-need'], preview_lane: 's1' }]
+      });
+
+      await vi.waitFor(() =>
+        expect(store.snapshot(WS).queue.map((row) => row.bead_id)).toEqual([
+          'UI-need'
+        ])
+      );
+    });
+  });
+});
+
+describe('finalizeReplan', () => {
+  /** @param {string[][]} lanes */
+  function twoLanes(lanes) {
+    return /** @type {any} */ ({
+      ...queueWith([]),
+      serial_lane_count: 2,
+      serial_lanes: lanes.map((ids, index) => ({
+        id: `s${index + 1}`,
+        entries: ids.map((bead_id) => ({ bead_id, added_at: 1 }))
+      }))
+    });
+  }
+
+  test('corrects two lanes whose new beads are both in the wrong order', () => {
+    const plan = /** @type {any} */ ({
+      layout: { parallel: [], s1: ['A', 'B'], s2: ['C', 'D'] },
+      added: ['A', 'B', 'C', 'D'],
+      selected: ['A', 'B', 'C', 'D'],
+      pins: {}
+    });
+
+    const valid = finalizeReplan(
+      twoLanes([[], []]),
+      plan,
+      plan.layout,
+      [],
+      [
+        { blocker: 'B', blockee: 'A' },
+        { blocker: 'D', blockee: 'C' }
+      ]
+    );
+
+    expect(valid).toBe(true);
+    expect(plan.layout).toEqual({
+      parallel: [],
+      s1: ['B', 'A'],
+      s2: ['D', 'C']
+    });
+  });
+
+  test('keeps two pinned rows already in the wrong order', () => {
+    const plan = /** @type {any} */ ({
+      layout: { parallel: ['X'], s1: ['A', 'B'], s2: [] },
+      added: ['X'],
+      selected: ['X'],
+      pins: { A: { lane: 's1', index: 0 }, B: { lane: 's1', index: 1 } }
+    });
+
+    const valid = finalizeReplan(
+      twoLanes([['A', 'B'], []]),
+      plan,
+      plan.layout,
+      [{ blocker: 'B', blockee: 'A' }]
+    );
+
+    expect(valid).toBe(true);
+    expect(plan.layout.s1).toEqual(['A', 'B']);
+  });
+});
+
+test('answers bad_request to a replan whose layout does not name beads', async () => {
+  const store = conflictQueue('append');
+  const socket = /** @type {any} */ ({ send: vi.fn() });
+  setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+
+  await handleWorkerQueueReplan(socket, {
+    id: 'malformed',
+    type: 'worker-queue-replan',
+    payload: {
+      expected_revision: store.snapshot(WS).revision,
+      chosen: ['A'],
+      unchecked: [],
+      display_order: ['A'],
+      pins: {},
+      layout: { parallel: ['A'], s1: ['S', 7], s2: [] }
+    }
+  });
+
+  expect(JSON.parse(socket.send.mock.calls[0][0]).error.code).toBe(
+    'bad_request'
+  );
+});

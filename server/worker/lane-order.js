@@ -3,4 +3,9 @@
  * in `app/utils/placement/lane-order.js` (UI-izba §4.6) so the browser preview
  * and the store run one definition.
  */
-export { orderLaneByBlocks } from '../../app/utils/placement/lane-order.js';
+export {
+  mutualWait,
+  orderLaneByBlocks,
+  settleSeats,
+  waitReader
+} from '../../app/utils/placement/lane-order.js';

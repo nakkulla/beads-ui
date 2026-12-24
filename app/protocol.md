@@ -2115,8 +2115,14 @@ Repeating an unchanged setting consumes no revision.
 | 필수 필드 누락·형식 오류·미등록 `root_dir` | 400       | `{ ok:false, error:'bad_request' }`                              |
 | 큐 버전 불일치                             | 200       | `{ ok:true, applied:false, conflict:true, revision }`            |
 | 활성 폐기 작업 등으로 변경 거부            | 200       | `{ ok:true, applied:false, conflict:false, reason:'rejected' }`  |
+| 배치하면 작업끼리 서로 끝나기를 기다림     | 200       | `{ ok:true, applied:false, conflict:false, reason }`             |
 | 제거할 Bead가 어느 레인에도 없음           | 200       | `{ ok:true, applied:false, conflict:false, reason:'not_found' }` |
 | 배치의 실행 자격 검사 거부                 | 200       | `{ ok:true, applied:false, conflict:false, admission_reason }`   |
+
+직렬 레인에 넣을 때는 다른 저장소와 중간 작업을 거친 선행까지 다시 읽는다. 넣는
+작업만 옮겨 순서를 맞출 수 있으면 맞춘 자리에 넣고, 그래도 새로 서로 기다리게
+되면 `reason:'dependency_conflict'`로 거절하며 큐를 바꾸지 않는다. 레인을
+지정하지 않은 자동 위치는 거절하지 않고 병렬 끝에 넣는다.
 
 없는 항목의 제거는 큐 버전을 바꾸지 않는다. 적용된 배치·제거는 웹소켓 구독자에게
 갱신된 스냅샷을 알리고 다음 대기 항목의 실행 판단을 요청한다.
