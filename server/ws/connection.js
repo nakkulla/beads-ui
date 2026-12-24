@@ -772,7 +772,7 @@ export async function handleMessage(ws, data) {
       handleWorkerQueueReorder(ws, req);
       return;
     case 'worker-queue-start-now':
-      handleWorkerQueueStartNow(ws, req);
+      await handleWorkerQueueStartNow(ws, req);
       return;
     case 'worker-queue-toggle':
       handleWorkerQueueToggle(ws, req);

@@ -573,6 +573,134 @@ describe('[지금 재시도]', () => {
   });
 });
 
+describe('[지금 시작]', () => {
+  const FEEDBACK = 'f'.repeat(32);
+
+  /**
+   * Press the button on a Bead that waits in a lane. `stage` and `reason` are
+   * how the ordinary start ended.
+   *
+   * @param {{ stage?: string, reason?: string, meanwhile?: (store: any) => void, started?: Record<string, unknown>, payload?: Record<string, unknown> }} [input]
+   */
+  async function pressStart(input = {}) {
+    const {
+      stage = 'waiting',
+      reason = 'prerequisite_unmet',
+      meanwhile = () => {},
+      started = { ok: true, attempt_id: 'UI-1-1' }
+    } = input;
+    const forceStart = vi.fn(async () => started);
+    /** @type {any} */
+    let store = null;
+    const tick = vi.fn(async () => meanwhile(store));
+    store = workspace(
+      { queue: [{ bead_id: 'UI-1', added_at: 1 }] },
+      {
+        scheduler: {
+          tick,
+          forceStart,
+          launchFeedback: () => ({
+            'UI-1': {
+              operation: 'start',
+              feedback_id: FEEDBACK,
+              stage,
+              reason
+            }
+          })
+        }
+      }
+    );
+    const reply = await press(
+      'worker-queue-start-now',
+      handlers.handleWorkerQueueStartNow,
+      {
+        bead_id: 'UI-1',
+        feedback_id: FEEDBACK,
+        expected_revision: store.snapshot(WS).revision,
+        queue_actions: 1,
+        ...input.payload
+      }
+    );
+    return { reply, forceStart, tick };
+  }
+
+  test.each(['session', 'failed', 'launched'])(
+    'leaves a start the ordinary path took alone (%s)',
+    async (stage) => {
+      const { reply, forceStart, tick } = await pressStart({ stage });
+
+      expect(tick).toHaveBeenCalledOnce();
+      expect(reply).toMatchObject({ ok: true });
+      expect(reply.force).toBeUndefined();
+      expect(forceStart).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each(['prerequisite_unmet', 'provider_gate', 'admission'])(
+    'starts a Bead the ordinary path left waiting (%s)',
+    async (reason) => {
+      const { reply, forceStart } = await pressStart({ reason });
+
+      expect(forceStart).toHaveBeenCalledExactlyOnceWith(
+        WS,
+        'UI-1',
+        reply.force.request_id
+      );
+      expect(reply).toMatchObject({
+        ok: true,
+        force: { outcome: 'started', action: 'start' }
+      });
+    }
+  );
+
+  test('gives the step and the reason when the start really fails', async () => {
+    const { reply } = await pressStart({
+      started: { ok: false, reason: 'bead_closed' }
+    });
+
+    expect(reply).toMatchObject({
+      ok: false,
+      reason: 'bead_closed',
+      force: { line: '실패 · start:bead UI-1 · bead_closed' }
+    });
+  });
+
+  test('asks for a new choice when the Bead was taken out meanwhile', async () => {
+    const { reply, forceStart } = await pressStart({
+      meanwhile: (store) =>
+        store.remove(WS, {
+          bead_id: 'UI-1',
+          expected_revision: store.snapshot(WS).revision
+        })
+    });
+
+    expect(reply).toMatchObject({
+      ok: false,
+      conflict: true,
+      reason: 'selection_changed'
+    });
+    expect(forceStart).not.toHaveBeenCalled();
+  });
+
+  test('forces nothing for a click that cannot be compared', async () => {
+    const { reply, forceStart } = await pressStart({
+      payload: { expected_revision: undefined, queue_actions: undefined }
+    });
+
+    expect(reply).toMatchObject({ ok: true });
+    expect(forceStart).not.toHaveBeenCalled();
+  });
+
+  test('turns away a Bead that waits nowhere', async () => {
+    const { reply, tick } = await pressStart({
+      payload: { bead_id: 'UI-9' }
+    });
+
+    expect(reply).toMatchObject({ ok: false, reason: 'not_waiting' });
+    expect(tick).not.toHaveBeenCalled();
+  });
+});
+
 describe('[폐기]', () => {
   test('hands an attempt without a process identity to the forced discard', async () => {
     const forceDiscard = vi.fn(async () => ({

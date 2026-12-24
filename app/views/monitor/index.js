@@ -3404,8 +3404,9 @@ export function createMonitorView(mount_element, options) {
 
   /**
    * `[지금 시작]` (UI-q1tg §3.3): 이 행 하나의 대기 진입 유예를 걷고 `▶ 진행`과
-   * 같은 명시적 실행 경로를 민다. CAS가 없다 — 서버가 `added_at`을 비롯한 큐를
-   * 전혀 쓰지 않으므로 되돌릴 durable 변경도, 경합할 revision도 없다.
+   * 같은 명시적 실행 경로를 민다. 그 경로가 행을 대기로 남기면 서버가 강제
+   * `start`로 이어받는다(worker-force-api §4). 이때 쓰는 변경 대조는 공용
+   * 전송이 싣는 `expected_revision`이다.
    *
    * @param {string} bead_id
    * @param {string} root_dir

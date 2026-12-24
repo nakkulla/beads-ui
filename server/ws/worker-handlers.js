@@ -8197,16 +8197,21 @@ export function handleWorkerQueueReorder(ws, req) {
  * dispatch 루프를 민다.
  *
  * `added_at`은 과거로 내리지 않는다: 그러면 이 기능이 durable 필드를 조작하게
- * 되고, 그 값을 읽는 다른 소비자에게 거짓 진입 시각을 남긴다. 그래서 이 op은
- * 큐를 전혀 쓰지 않고 CAS도 없다 — 되돌릴 durable 변경이 없다.
+ * 되고, 그 값을 읽는 다른 소비자에게 거짓 진입 시각을 남긴다. 유예를 걷는
+ * 일은 큐를 쓰지 않는다.
  *
  * 대기 레인에 없는 bead는 이유를 돌려준다. 유예는 대기 항목만 갖는 상태이므로
  * 그 클릭을 조용히 버리면 `▶ 진행` 세 자리 결함과 같은 모양이 된다.
  *
+ * 이 경로가 그 행을 시작하지 못하고 대기로 남기면(선행, 보류, 자리,
+ * `process_unconfirmed` 등) 강제 처리기의 `queue_entry.start`가 이어받는다
+ * (worker-force-api §4). 그 사이 대상이 바뀐 클릭과 본 판본이 없는 클릭은
+ * 넘기지 않는다.
+ *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
  */
-export function handleWorkerQueueStartNow(ws, req) {
+export async function handleWorkerQueueStartNow(ws, req) {
   const p = /** @type {any} */ (req.payload || {});
   if (typeof p.bead_id !== 'string' || p.bead_id.length === 0) {
     ws.send(
@@ -8230,27 +8235,67 @@ export function handleWorkerQueueStartNow(ws, req) {
   ].some((/** @type {{ bead_id: string }} */ entry) => {
     return entry.bead_id === p.bead_id;
   });
+  /** @type {ButtonForce|null} */
+  let force = null;
+  /** @type {string|undefined} */
+  let reason = waiting ? undefined : 'not_waiting';
+  if (waiting) {
+    const feedback_id = launchFeedbackId(p.feedback_id);
+    requestStartNow(key, p.bead_id, Date.now());
+    try {
+      await tickWorkerQueue(key, { bead_id: p.bead_id, feedback_id });
+    } catch (err) {
+      log('worker tick after start-now failed for %s: %o', key, err);
+    }
+    const left = startLeftWaiting(key, p.bead_id, feedback_id);
+    if (left && Number.isSafeInteger(p.expected_revision)) {
+      const store = queueStore();
+      const keys = actionKeys(store.snapshot(key), req.type, p);
+      if (store.actionRevisionMatches(key, p.expected_revision, keys)) {
+        force = await forceFromButton(key, {
+          target: { kind: 'queue_entry', bead_id: p.bead_id },
+          action: 'start'
+        });
+        reason = force.failure?.reason;
+      } else {
+        reason = 'selection_changed';
+      }
+    }
+  }
+  const latest = queueStore().snapshot(key);
   ws.send(
     JSON.stringify(
       makeOk(req, {
-        ok: waiting,
-        reason: waiting ? undefined : 'not_waiting',
-        queue: decorateQueue(key, snapshot)
+        ok: reason === undefined,
+        reason,
+        ...(reason === 'selection_changed' ? { conflict: true } : {}),
+        ...(force ? { force } : {}),
+        queue: decorateQueue(key, latest)
       })
     )
   );
-  if (!waiting) {
-    return;
+  if (force) {
+    fanout(key, latest);
   }
-  requestStartNow(key, p.bead_id, Date.now());
-  Promise.resolve(
-    tickWorkerQueue(key, {
-      bead_id: p.bead_id,
-      feedback_id: launchFeedbackId(p.feedback_id)
-    })
-  ).catch((err) => {
-    log('worker tick after start-now failed for %s: %o', key, err);
-  });
+}
+
+/**
+ * Whether the ordinary start this click asked for ended with the Bead still
+ * waiting. A launch under way, one that really failed and one another pass
+ * owns are not that: a second start beside them would only collide.
+ *
+ * @param {string} key
+ * @param {string} bead_id
+ * @param {string|undefined} feedback_id
+ */
+function startLeftWaiting(key, bead_id, feedback_id) {
+  const row = workerLaunchFeedback(key, queueStore().snapshot(key))?.[bead_id];
+  return (
+    row?.operation === 'start' &&
+    row.stage === 'waiting' &&
+    row.reason !== 'bead_running' &&
+    (feedback_id === undefined || row.feedback_id === feedback_id)
+  );
 }
 
 /**

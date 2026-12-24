@@ -100,6 +100,35 @@ test.each([
   expect(current).toMatchObject(shown);
 });
 
+test('shows how the forced start ended although the ordinary wait was drawn first', async () => {
+  const requests = createLaunchRequests();
+  /** @type {(value:unknown)=>void} */
+  let finish = () => {};
+  const send = vi.fn().mockReturnValue(
+    new Promise((resolve) => {
+      finish = resolve;
+    })
+  );
+  const pressed = requests.run(root, 'B', 'start', send);
+  const queue = frame(send.mock.calls[0][0], 'waiting');
+  requests.snapshot(root, queue);
+
+  finish({ ok: false, force: { line: '실패 · start:bead B · bead_closed' } });
+  await pressed;
+  requests.snapshot(root, queue);
+  const shown = notice(requests, queue);
+  requests.snapshot(root, { ...waiting, queue: [] });
+  const gone = notice(requests, { ...waiting, queue: [] });
+  requests.clear();
+
+  expect(shown).toEqual({
+    label: '시작 못 함',
+    detail: '실패 · start:bead B · bead_closed',
+    busy: false
+  });
+  expect(gone).toBeUndefined();
+});
+
 test('feedback lifetime replaces a local refusal with a new preparation from another tab', async () => {
   const requests = createLaunchRequests();
   await requests.run(root, 'B', 'start', async () => ({
