@@ -36,9 +36,29 @@ export async function clearDiscard(ctx, run, bead_id) {
 }
 
 /**
+ * The operations that are not over yet and still have the Bead on them.
+ *
+ * @param {ForceContext} ctx
+ * @param {string} bead_id
+ */
+function openOperations(ctx, bead_id) {
+  return Object.entries(
+    ctx.store.snapshot(ctx.workspace).repo_operations
+  ).filter(
+    ([, operation]) =>
+      !['succeeded', 'failed', 'cancelled'].includes(operation.state) &&
+      operation.subjects.some((subject) => subject.bead_id === bead_id)
+  );
+}
+
+/** Why a step that takes the Bead off an operation fails when it is still on. */
+const LINK_KEPT = 'repo_operation_link_kept';
+
+/**
  * Take the Bead off every repository operation nothing runs for it any more:
- * a waiting one, and one held because nobody confirmed its end. Another Bead
- * on the same operation keeps it.
+ * a waiting one, one whose run is over, and one held because nobody confirmed
+ * its end. Another Bead on the same operation keeps it. A script that started
+ * since the request took its turn is stood behind once more.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
@@ -47,6 +67,7 @@ export async function clearDiscard(ctx, run, bead_id) {
  * already finished, which `clear` takes away and `settle` leaves as history.
  */
 export async function detachOperations(ctx, run, bead_id, options = {}) {
+  await waitForTurn(ctx, run);
   const queue = ctx.store.snapshot(ctx.workspace);
   const operations = Object.entries(queue.repo_operations).filter(
     ([operation_id, operation]) =>
@@ -66,9 +87,10 @@ export async function detachOperations(ctx, run, bead_id, options = {}) {
 }
 
 /**
- * Take the Bead off one repository operation. The operation is cancelled only
- * when no other Bead is on it and its script is known to be over: one that may
- * still run stays in the way of the next, and the answer says so.
+ * Take the Bead off one repository operation. The operation is ended only when
+ * no other Bead is on it and its script is known to be over: one that may still
+ * run stays in the way of the next, and the answer says so. The step goes by
+ * what is stored afterwards, so a link that stays fails it.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
@@ -109,6 +131,9 @@ export async function detachOperation(
           bead_id
         });
       }
+      if (openOperations(ctx, bead_id).some(([id]) => id === operation_id)) {
+        throw new ForceFailure(LINK_KEPT);
+      }
       if (others) {
         return undefined;
       }
@@ -121,7 +146,11 @@ export async function detachOperation(
         );
         return { reason: `operation_${operation.kind}_unconfirmed` };
       }
-      return { reason: `operation_${operation.kind}_ended` };
+      return {
+        reason: `operation_${operation.kind}_${
+          kept.state === 'succeeded' ? 'succeeded' : 'ended'
+        }`
+      };
     },
     { repeats }
   );
@@ -165,6 +194,10 @@ export async function clearBead(ctx, run) {
   );
   await detachOperations(ctx, run, bead_id, { ended: true });
   await run.step('clear:bead_records', () => {
+    if (openOperations(ctx, bead_id).length > 0) {
+      // Linked again while the others were taken off.
+      throw new ForceFailure(LINK_KEPT);
+    }
     const row = prRowOf(ctx, bead_id);
     ctx.store.forceClearBead(ctx.workspace, bead_id);
     if (row) {

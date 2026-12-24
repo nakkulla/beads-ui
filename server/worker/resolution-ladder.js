@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { discardOperationActive } from './discard-phase.js';
+import { forcedLink } from './force/forced-links.js';
 
 export const FIX_WAIT_LIMIT_MS = 48 * 60 * 60 * 1000;
 
@@ -354,7 +355,15 @@ export function cleanupConditionWait(queue, bead_id, policy) {
   ) {
     return null;
   }
-  return conditionWaitTipFor(queue?.repo_operations || {}, bead_id, policy);
+  const row = queue?.pr_wait?.find(
+    (/** @type {any} */ entry) => entry.bead_id === bead_id
+  );
+  return conditionWaitTipFor(
+    queue?.repo_operations || {},
+    bead_id,
+    policy,
+    row?.merge_sha
+  );
 }
 
 /**
@@ -567,9 +576,11 @@ export function conditionWaitSchedule(operations, tip_id, policy) {
  * @param {Record<string, any>} operations
  * @param {string} bead_id
  * @param {ConditionWaitPolicy|null} policy
+ * @param {string|null} [merged_sha] - The merge of the row that asks. Without
+ * it a person's answer for any merge of the Bead counts.
  * @returns {ConditionWaitSchedule|null}
  */
-export function conditionWaitTipFor(operations, bead_id, policy) {
+export function conditionWaitTipFor(operations, bead_id, policy, merged_sha) {
   /** @type {ConditionWaitSchedule|null} */
   let found = null;
   for (const [operation_id, operation] of Object.entries(operations || {})) {
@@ -580,7 +591,9 @@ export function conditionWaitTipFor(operations, bead_id, policy) {
       ) ||
       // A person already answered for this Bead's deployment
       // (worker-force-api §3); nothing rechecks it by itself any more.
-      operation.forced_subjects?.[bead_id]
+      (merged_sha === undefined
+        ? operation.forced_subjects?.[bead_id]
+        : forcedLink(operation, bead_id, merged_sha))
     ) {
       continue;
     }

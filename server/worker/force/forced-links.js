@@ -13,6 +13,27 @@
  */
 
 /**
+ * The mark a person's forced result left on `bead_id` here, as far as it speaks
+ * for a row merged as `merged_sha`, or null.
+ *
+ * A mark that names a merge speaks for that merge alone. A later PR of the same
+ * Bead may use the very same operation, and nobody looked at its merge. A mark
+ * without one speaks for the Bead, within the reader's own conditions.
+ *
+ * @param {RepoOperation|null|undefined} operation
+ * @param {string|null|undefined} bead_id
+ * @param {string|null|undefined} merged_sha - Null where nothing is merged yet.
+ * @returns {ForcedResult|null}
+ */
+export function forcedLink(operation, bead_id, merged_sha) {
+  const link = bead_id ? operation?.forced_subjects?.[bead_id] : undefined;
+  return link &&
+    (!link.merged_sha || link.merged_sha === merged_sha?.toLowerCase())
+    ? link
+    : null;
+}
+
+/**
  * The forced result that still speaks for `bead_id`, or null. A record a
  * person's later retry replaced keeps its mark, but the newer run answers.
  *
@@ -20,16 +41,14 @@
  * @param {string[]} operation_ids - The records of one request, the newest
  * last: the one asked about and the end of its retry chain.
  * @param {string|null|undefined} bead_id
+ * @param {string|null|undefined} merged_sha - As in {@link forcedLink}.
  * @returns {ForcedResult|null}
  */
-export function forcedLinkOf(operations, operation_ids, bead_id) {
-  if (!bead_id) {
-    return null;
-  }
+export function forcedLinkOf(operations, operation_ids, bead_id, merged_sha) {
   const newest = operations[operation_ids.at(-1) ?? ''];
   for (const operation_id of [...operation_ids].reverse()) {
     const operation = operations[operation_id];
-    const link = operation?.forced_subjects?.[bead_id];
+    const link = forcedLink(operation, bead_id, merged_sha);
     if (link && (operation === newest || link.at >= newest.requested_at)) {
       return link;
     }
@@ -67,8 +86,29 @@ export function borrowsPatchedSuccess(operation, bead_id) {
  *
  * @param {RepoOperation|null|undefined} operation
  * @param {string} bead_id
+ * @param {string|null|undefined} merged_sha - As in {@link forcedLink}.
  */
-export function forcedPast(operation, bead_id) {
-  const link = operation?.forced_subjects?.[bead_id];
+export function forcedPast(operation, bead_id, merged_sha) {
+  const link = forcedLink(operation, bead_id, merged_sha);
   return !!link && link.action !== 'fail';
+}
+
+/**
+ * Whether a person let the row of `bead_id` go on past its verification or
+ * deployment for this very merge. Then the step is over whatever commit that
+ * operation ran on and wherever the base stands now: the person decided about
+ * the Bead's step, not about one run.
+ *
+ * @param {Record<string, RepoOperation>} operations
+ * @param {'verify'|'deploy'} kind
+ * @param {string} bead_id
+ * @param {string|null|undefined} merged_sha
+ */
+export function forcedPastStep(operations, kind, bead_id, merged_sha) {
+  return Object.values(operations).some(
+    (operation) =>
+      operation.kind === kind &&
+      forcedPast(operation, bead_id, merged_sha) &&
+      !!operation.forced_subjects?.[bead_id].merged_sha
+  );
 }

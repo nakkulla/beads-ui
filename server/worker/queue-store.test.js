@@ -19974,6 +19974,130 @@ describe('worker/queue-store held operation without a Bead (worker-force-api §2
   );
 });
 
+describe('worker/queue-store forced request across a restart (UI-ppym)', () => {
+  const RECORDED = 'a'.repeat(40);
+  const NAMED = 'c'.repeat(40);
+  const ACTOR = { kind: 'session', session_ref: 'claude:person@host' };
+
+  /** @param {Record<string, unknown>} fields */
+  const operation = (fields) => ({
+    schema: 1,
+    repo_id: WS,
+    kind: 'deploy',
+    subjects: [{ bead_id: 'UI-1', merged_sha: RECORDED }],
+    effective_base_sha: NAMED,
+    target_base: 'main',
+    target_sha: NAMED,
+    script_mode: '100755',
+    script_blob_sha: 'e'.repeat(40),
+    state: 'failed',
+    attempt_id: 'run-1',
+    requested_at: 1,
+    ...fields
+  });
+
+  /** @param {Record<string, unknown>} queue */
+  function stored(queue) {
+    fs.mkdirSync(workspaceStateDir(WS), { recursive: true });
+    fs.writeFileSync(queueFilePath(WS), JSON.stringify(queue));
+    return createQueueStore();
+  }
+
+  test('corrects the merge commit of the row, the named deployment and the completion record in one write', () => {
+    const shared = [
+      { bead_id: 'UI-1', merged_sha: RECORDED },
+      { bead_id: 'UI-2', merged_sha: RECORDED }
+    ];
+    const store = stored({
+      pr_wait: [{ bead_id: 'UI-1', added_at: 1, merge_sha: RECORDED }],
+      repo_operations: {
+        holds: operation({ subjects: shared }),
+        unproven: operation({}),
+        verified: operation({ kind: 'verify' })
+      },
+      completion_intents: {
+        'UI-1': {
+          target_base: 'main',
+          phase: 'cleaning',
+          subject: {
+            role: 'root',
+            bead_id: 'UI-1',
+            pr_url: 'https://github.com/o/r/pull/1',
+            head_sha: 'd'.repeat(40),
+            base_sha: 'b'.repeat(40),
+            merged_sha: RECORDED
+          },
+          active_op: null,
+          terminal_reason: null
+        }
+      }
+    });
+    const { revision } = store.snapshot(WS);
+
+    store.forceMergeCommit(WS, {
+      bead_id: 'UI-1',
+      merge_sha: NAMED,
+      deploy_ids: ['holds', 'verified']
+    });
+
+    const { pr_wait, repo_operations, completion_intents, ...queue } =
+      createQueueStore().load(WS);
+    expect(queue.revision).toBe(revision + 1);
+    expect(pr_wait[0].merge_sha).toBe(NAMED);
+    expect(repo_operations.holds.subjects).toEqual([
+      { bead_id: 'UI-1', merged_sha: NAMED },
+      { bead_id: 'UI-2', merged_sha: RECORDED }
+    ]);
+    expect(completion_intents['UI-1'].subject.merged_sha).toBe(NAMED);
+    expect(repo_operations.unproven.subjects[0].merged_sha).toBe(RECORDED);
+    expect(repo_operations.verified.subjects[0].merged_sha).toBe(RECORDED);
+  });
+
+  test('keeps the mark of a Bead a request is closing', () => {
+    const closing = { bead_id: 'UI-1', status: 'resolved' };
+    const store = stored({
+      force_requests: {
+        'request-1': {
+          digest: 'digest',
+          target: { kind: 'pr_wait', bead_id: 'UI-1' },
+          bead_id: 'UI-1',
+          action: 'settle',
+          actor: ACTOR,
+          at: 1,
+          state: 'running',
+          closing
+        }
+      }
+    });
+
+    expect(store.load(WS).force_requests['request-1'].closing).toEqual(closing);
+  });
+
+  test('keeps the merge commit a forced result was confirmed for', () => {
+    const store = stored({
+      repo_operations: {
+        dep: operation({
+          forced_subjects: {
+            'UI-1': {
+              request_id: 'request-1',
+              action: 'pass',
+              actor: ACTOR,
+              reason: null,
+              skipped_checks: [],
+              at: 1,
+              merged_sha: NAMED
+            }
+          }
+        })
+      }
+    });
+
+    expect(
+      store.load(WS).repo_operations.dep.forced_subjects?.['UI-1'].merged_sha
+    ).toBe(NAMED);
+  });
+});
+
 describe('worker/queue-store manual deploy conversation mark (UI-jbl1 §3.1)', () => {
   /**
    * @param {any} store - A queue store from `createQueueStore()`.

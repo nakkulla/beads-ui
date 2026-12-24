@@ -9702,6 +9702,37 @@ function grantDirectMerge(next, direct, id, at) {
 }
 
 /**
+ * Drop the closing marks the forced requests left on this Bead: its row is
+ * finished, so the Bead stays closed whoever finished it.
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ */
+function forgetForceClosing(next, bead_id) {
+  for (const record of Object.values(next.force_requests)) {
+    if (record.closing?.bead_id === bead_id) {
+      delete record.closing;
+    }
+  }
+}
+
+/**
+ * Put one step on a forced request's record. A step run again replaces its own
+ * line, so a resumed request keeps one line per step.
+ *
+ * @param {import('./force/records.js').ForceRequestRecord} record
+ * @param {import('./force/records.js').ForceStep} step
+ */
+function putForceStep(record, step) {
+  const index = record.steps.findIndex((item) => item.step === step.step);
+  if (index >= 0) {
+    record.steps[index] = step;
+  } else {
+    record.steps.push(step);
+  }
+}
+
+/**
  * Move one merged row to `done` with everything the Worker still kept for it
  * (UI-sdcc). A row only the PR scan knows has no durable entry to carry over.
  *
@@ -9727,6 +9758,7 @@ function landPrWaitRow(next, bead_id, merge_sha, at) {
   delete next.fix_waits[bead_id];
   delete next.completion_intents[bead_id];
   delete next.review_waivers[bead_id];
+  forgetForceClosing(next, bead_id);
   next.lineages = next.lineages.filter(
     (lineage) => lineage.bead_id !== bead_id
   );
@@ -13478,8 +13510,7 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Record one step of a forced request. A step run again replaces its own
-     * line, so a resumed request keeps one line per step.
+     * Record one step of a forced request.
      *
      * @param {string} workspace
      * @param {string} request_id
@@ -13492,11 +13523,64 @@ export function createQueueStore(options = {}) {
         if (!record || record.state === 'done') {
           return false;
         }
-        const index = record.steps.findIndex((item) => item.step === step.step);
-        if (index >= 0) {
-          record.steps[index] = step;
-        } else {
-          record.steps.push(step);
+        putForceStep(record, step);
+        return true;
+      });
+    },
+
+    /**
+     * Mark which Bead a forced request closes next and what it was, before it
+     * closes it. Without this a restart could not tell the close from a
+     * person's own and would leave the Bead closed beside its unfinished row.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @param {import('./force/records.js').ForceClosing} closing
+     * @returns {QueueOpResult}
+     */
+    markForceClosing(workspace, request_id, closing) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (!record || record.state === 'done') {
+          return false;
+        }
+        record.closing = closing;
+        return true;
+      });
+    },
+
+    /**
+     * Take the mark of {@link markForceClosing} away together with the step
+     * that says what became of the Bead; none when it was not closed after all.
+     * `ends` closes the request on that step too, so a Bead a restart could not
+     * put back is reported once and never tried again.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @param {{ step?: import('./force/records.js').ForceStep, ends?: boolean, notes?: string[] }} input
+     * @returns {QueueOpResult}
+     */
+    settleForceClosing(workspace, request_id, input) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (!record || record.state === 'done') {
+          return false;
+        }
+        delete record.closing;
+        const { step } = input;
+        if (step) {
+          putForceStep(record, step);
+        }
+        if (step && input.ends) {
+          Object.assign(record, {
+            state: 'done',
+            outcome: 'failed',
+            failure: { step: step.step, reason: step.reason ?? 'unknown' },
+            waiting_for: null,
+            finished_at: now(),
+            ...(input.notes ? { notes: input.notes } : {})
+          });
+          pruneForceRequests(next.force_requests);
         }
         return true;
       });
@@ -13524,6 +13608,7 @@ export function createQueueStore(options = {}) {
         }
         Object.assign(record, patch);
         if (patch.state === 'done') {
+          delete record.closing;
           record.waiting_for = null;
           record.finished_at = now();
           pruneForceRequests(next.force_requests);
@@ -13535,17 +13620,25 @@ export function createQueueStore(options = {}) {
     /**
      * End a waiting forced request because a newer one on the same target took
      * its place (worker-force-api §8). The deployment it asked for and nothing
-     * launched yet goes in the same write, or both would deploy.
+     * launched yet goes in the same write, or both would deploy. A Bead it had
+     * closed when the server stopped goes over to the newer request, which has
+     * to put it back.
      *
      * @param {string} workspace
      * @param {string} request_id
+     * @param {string} by - The newer request.
      * @returns {QueueOpResult}
      */
-    supersedeForceRequest(workspace, request_id) {
+    supersedeForceRequest(workspace, request_id, by) {
       return applyUnconditional(workspace, (next) => {
         const record = next.force_requests[request_id];
-        if (record?.state !== 'queued') {
+        const successor = next.force_requests[by];
+        if (record?.state !== 'queued' || !successor) {
           return false;
+        }
+        if (record.closing) {
+          successor.closing ??= record.closing;
+          delete record.closing;
         }
         const at = now();
         const run_id = forcedRunId(request_id);
@@ -19743,14 +19836,15 @@ export function createQueueStore(options = {}) {
      * its place. With nobody left on it a waiting operation is cancelled, and
      * a failed one is acknowledged so it asks no one for anything. The caller
      * holds the repository's launch lock and has checked the script itself; a
-     * record that may be starting one is refused here too.
+     * record that may be starting one is refused here too, unless the caller
+     * found that nothing of it runs (`ended`).
      *
      * `unconfirmed` says nobody knows whether the script is over, which a hold
      * alone says where nobody could look. Such a record loses the Bead and
      * stays, held, in the way of whatever would run beside it.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, bead_id: string, unconfirmed?: boolean }} input
+     * @param {{ operation_id: string, bead_id: string, unconfirmed?: boolean, ended?: boolean }} input
      * @returns {QueueOpResult}
      */
     detachRepoOperation(workspace, input) {
@@ -19766,6 +19860,7 @@ export function createQueueStore(options = {}) {
           left.length === operation.subjects.length ||
           (!operation.execution_hold &&
             !unconfirmed &&
+            !input.ended &&
             (operation.state === 'running' ||
               operation.deploy_launch_requested_at !== undefined))
         ) {
@@ -19807,10 +19902,11 @@ export function createQueueStore(options = {}) {
      * on those Beads' links only: `state` keeps saying what the script did, so
      * no other Bead can read a success here. Without `bead_ids` the whole
      * operation is settled too, and nothing starts it again by itself. A Bead
-     * in `except_bead_ids` gets no mark: it stays on what the script did.
+     * in `except_bead_ids` gets no mark: it stays on what the script did. The
+     * mark of a Bead in `merged_shas` is good for that merge alone.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, forced: Omit<import('./force/records.js').ForcedResult, 'at'|'replaced'>, bead_ids?: string[], except_bead_ids?: string[] }} input
+     * @param {{ operation_id: string, forced: Omit<import('./force/records.js').ForcedResult, 'at'|'replaced'|'merged_sha'>, bead_ids?: string[], except_bead_ids?: string[], merged_shas?: Record<string, string> }} input
      * @returns {QueueOpResult}
      */
     forceRepoOperationResult(workspace, input) {
@@ -19822,7 +19918,7 @@ export function createQueueStore(options = {}) {
         }
         const at = now();
         const { action, request_id } = input.forced;
-        const { except_bead_ids = [] } = input;
+        const { except_bead_ids = [], merged_shas = {} } = input;
         /** @type {import('./force/records.js').ForcedResult} */
         const forced = {
           ...input.forced,
@@ -19855,7 +19951,14 @@ export function createQueueStore(options = {}) {
         }
         operation.forced_subjects = {
           ...operation.forced_subjects,
-          ...Object.fromEntries(bead_ids.map((id) => [id, forced]))
+          ...Object.fromEntries(
+            bead_ids.map((id) => [
+              id,
+              merged_shas[id]
+                ? { ...forced, merged_sha: merged_shas[id].toLowerCase() }
+                : forced
+            ])
+          )
         };
         if (input.bead_ids) {
           return true;
@@ -20456,6 +20559,7 @@ export function createQueueStore(options = {}) {
           next.request_origins[bead_id] ?? done_entry.request_origin ?? null;
         next.done.push(done_entry);
         completeIntentForDone(next, bead_id);
+        forgetForceClosing(next, bead_id);
         return true;
       };
       const result = applyUnconditional(workspace, move, {
@@ -20494,17 +20598,51 @@ export function createQueueStore(options = {}) {
      * the one GitHub names (worker-force-api §2). Where its cleanup stands does
      * not change.
      *
+     * The Bead's completion record and its link to each deployment of
+     * `deploy_ids` follow from the old commit to the new one, or a restart
+     * right after this would find no deployment for the row and start another.
+     * The caller has checked that these deployments hold the new commit. No
+     * other Bead's link moves, and no verification's: that ran on its own
+     * commit.
+     *
      * @param {string} workspace
-     * @param {{ bead_id: string, merge_sha: string }} input
+     * @param {{ bead_id: string, merge_sha: string, deploy_ids?: string[] }} input
      * @returns {QueueOpResult}
      */
     forceMergeCommit(workspace, input) {
+      const { bead_id, deploy_ids = [] } = input;
       return applyUnconditional(workspace, (next) => {
-        const row = next.pr_wait.find((e) => e.bead_id === input.bead_id);
+        const row = next.pr_wait.find((e) => e.bead_id === bead_id);
         if (!row || !isSha(input.merge_sha)) {
           return false;
         }
-        row.merge_sha = input.merge_sha.toLowerCase();
+        const from = row.merge_sha?.toLowerCase();
+        const merged_sha = input.merge_sha.toLowerCase();
+        row.merge_sha = merged_sha;
+        if (!from) {
+          return true;
+        }
+        for (const operation_id of deploy_ids) {
+          const operation = next.repo_operations[operation_id];
+          if (operation?.kind !== 'deploy') {
+            continue;
+          }
+          const linked = operation.subjects.some(
+            (subject) =>
+              subject.bead_id === bead_id && subject.merged_sha === merged_sha
+          );
+          operation.subjects = operation.subjects.flatMap((subject) =>
+            subject.bead_id !== bead_id || subject.merged_sha !== from
+              ? [subject]
+              : linked
+                ? []
+                : [{ bead_id, merged_sha }]
+          );
+        }
+        const intent = next.completion_intents[bead_id];
+        if (intent?.subject.merged_sha === from) {
+          intent.subject.merged_sha = merged_sha;
+        }
         return true;
       });
     },

@@ -46,6 +46,15 @@ import { resultLine } from './result-line.js';
  */
 
 /**
+ * The Bead a request is about to close and what it was before. It stands from
+ * the moment before the close until the row is finished, the Bead was put back
+ * or the request ended, so one a restart finds says: closed here, maybe, with
+ * its row unfinished and nothing put back yet.
+ *
+ * @typedef {{ bead_id: string, status: string }} ForceClosing
+ */
+
+/**
  * There is no `refused` (spec §1). A queued request another one replaced ends
  * `failed` with the reason `superseded`.
  *
@@ -85,6 +94,7 @@ import { resultLine } from './result-line.js';
  * @property {string[]} [notes] - Lines the response must repeat, such as an
  * interrupted deployment.
  * @property {ForceFollow} [follow] - Gone once the verdict is in.
+ * @property {ForceClosing} [closing]
  * @property {string} [line] - The result line, once the steps it is made of
  * are no longer kept.
  */
@@ -118,9 +128,11 @@ import { resultLine } from './result-line.js';
  * Who forced a repository operation's result and what was not checked.
  * `replaced` is what the record really said before; the exit code and the log
  * stay on the operation itself. `observed_sha` is the commit the service
- * answered with, or null when nobody could ask it.
+ * answered with, or null when nobody could ask it. `merged_sha`, on a Bead's
+ * own mark, is the merge the request confirmed: the mark is good for that merge
+ * alone. Without one nothing was merged yet, or an earlier version wrote it.
  *
- * @typedef {{ request_id: string, action: 'pass'|'fail'|'skip', actor: ForceActor, reason: string|null, skipped_checks: string[], at: number, replaced?: { state: string, code: string|null }, observed_sha?: string|null }} ForcedResult
+ * @typedef {{ request_id: string, action: 'pass'|'fail'|'skip', actor: ForceActor, reason: string|null, skipped_checks: string[], at: number, replaced?: { state: string, code: string|null }, observed_sha?: string|null, merged_sha?: string }} ForcedResult
  */
 
 /**
@@ -311,6 +323,7 @@ function normalizeRequest(request_id, value) {
   const waiting = isRecord(value.waiting_for) ? value.waiting_for : null;
   const notes = strings(value.notes);
   const follow = isRecord(value.follow) ? value.follow : null;
+  const closing = isRecord(value.closing) ? value.closing : null;
   return {
     request_id,
     digest: value.digest,
@@ -367,6 +380,9 @@ function normalizeRequest(request_id, value) {
         : null,
     ...(notes.length > 0 ? { notes } : {}),
     ...(text(value.line) ? { line: value.line } : {}),
+    ...(closing && text(closing.bead_id) && text(closing.status)
+      ? { closing: { bead_id: closing.bead_id, status: closing.status } }
+      : {}),
     ...(follow &&
     follow.kind === 'merge' &&
     text(follow.bead_id) &&
@@ -581,6 +597,9 @@ export function normalizeForcedResult(value) {
     ...(value.observed_sha === null ||
     (typeof value.observed_sha === 'string' && SHA_RE.test(value.observed_sha))
       ? { observed_sha: value.observed_sha }
+      : {}),
+    ...(typeof value.merged_sha === 'string' && SHA_RE.test(value.merged_sha)
+      ? { merged_sha: value.merged_sha }
       : {})
   };
 }

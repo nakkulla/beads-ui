@@ -22,6 +22,7 @@ import {
   waitForTurn
 } from './executions.js';
 import { operationTakes } from './exits.js';
+import { forcedLink } from './forced-links.js';
 import { prActionsOf, requireLanding } from './pr-rows.js';
 import { ForceFailure, ForceQueued, within } from './run.js';
 import { attemptsOf, executionGeneration } from './targets.js';
@@ -272,13 +273,20 @@ async function fixResult(ctx, run, operation_id, only) {
       failures.set(bead_id, error);
     }
   };
+  /** @type {Record<string, string>} */
+  const merged_shas = {};
   if (action !== 'fail') {
     // Before the result is written, not only before the cleanup: the Worker
     // reads a fixed result by itself, after a restart too, and would clean up
     // on it.
     for (const bead_id of affected) {
       if (inCleanup(queue, bead_id)) {
-        await apart(bead_id, () => requireLanding(ctx, run, bead_id));
+        await apart(bead_id, async () => {
+          const merged_sha = await requireLanding(ctx, run, bead_id);
+          if (merged_sha) {
+            merged_shas[bead_id] = merged_sha;
+          }
+        });
       }
     }
   }
@@ -293,7 +301,8 @@ async function fixResult(ctx, run, operation_id, only) {
         operation_id,
         forced: { request_id, action, actor, reason, skipped_checks },
         ...(shared ? { bead_ids: [only] } : {}),
-        except_bead_ids: left_out
+        except_bead_ids: left_out,
+        merged_shas
       });
       if (!result.ok) {
         const [started] = liveExecutions(
@@ -511,7 +520,11 @@ function cleanupStoppedOn(queue, operation) {
   return (
     operation.subjects.find(
       ({ bead_id }) =>
-        !operation.forced_subjects?.[bead_id] &&
+        !forcedLink(
+          operation,
+          bead_id,
+          queue.pr_wait.find((row) => row.bead_id === bead_id)?.merge_sha
+        ) &&
         queue.cleanup_failed[bead_id]?.step === CLEANUP_STEP_OF[operation.kind]
     )?.bead_id ?? null
   );

@@ -506,7 +506,7 @@ export function createPostMergeJobRunner(deps) {
       : null;
     if (
       [ledger?.operation_id, ledger?.repair?.operation_id].some((id) =>
-        forcedPast(snapshot.repo_operations?.[id], bead_id)
+        forcedPast(snapshot.repo_operations?.[id], bead_id, ctx.merge_sha)
       )
     ) {
       // A person let this row go on past the job (worker-force-api §3).

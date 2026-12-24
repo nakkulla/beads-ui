@@ -78,6 +78,7 @@ export function accountOf(workspace) {
  *   prs?: Record<number, Record<string, any>>,
  *   refuseMerge?: () => string|null,
  *   answer_wait_ms?: number,
+ *   startup?: () => Promise<unknown>|undefined,
  *   worktree?: Record<string, any>,
  *   git?:(args: string[], options: any) => Promise<{ code: number, stdout: string, stderr: string }|null>|{ code: number, stdout: string, stderr: string }|null,
  *   options?: (workspace: string, parts: { processes: Map<number, FakeProcess>, processController: ReturnType<typeof createProcessController> }) => Record<string, any>
@@ -375,6 +376,7 @@ export function createAttachedForceFixture(input = {}) {
       workspace,
       store,
       answer_wait_ms: input.answer_wait_ms,
+      startup: input.startup,
       attachment: () => att,
       runtime: () => runtime,
       ports: () => ({

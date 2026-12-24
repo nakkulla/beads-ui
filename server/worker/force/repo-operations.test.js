@@ -2,9 +2,16 @@
  * Forced exits of verifications, deployments, post-merge jobs and cleanups
  * (worker-force-api §2, §3).
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { cleanupSkip } from '../pr-failure-skip.js';
 import * as sharedFinish from '../shared-finish.js';
+import {
+  queueFilePath,
+  repoOperationLaunchMarkerPath,
+  repoOperationMarkerPath
+} from '../state-paths.js';
 import { HEAD_SHA, MERGE_SHA, stepsOf } from './force-attached-fixture.js';
 import {
   SESSION,
@@ -196,6 +203,13 @@ const FAILED = {
     detail: '',
     interrupted: false
   }
+};
+
+const SUCCEEDED = {
+  state: 'succeeded',
+  started_at: 100,
+  finished_at: 200,
+  exit_code: 0
 };
 
 /** What a script that outlived its time limit leaves behind (UI-6kvo). */
@@ -1289,6 +1303,338 @@ describe('a run whose end is not confirmed', () => {
   });
 });
 
+describe('a Bead taken off a run that is over', () => {
+  const UI_1 = { kind: /** @type {const} */ ('bead'), bead_id: 'UI-1' };
+
+  /** Its process is gone, and nothing says how it ended. */
+  const LOST = {
+    ...runningAs(600),
+    log_path: '/tmp/example/run.log',
+    deploy_worktree: '/tmp/example/checkout'
+  };
+  /** Claimed for a launch long ago, and nothing ever ran. */
+  const CLAIMED = { state: 'queued', deploy_launch_requested_at: 100 };
+  const OVER = [
+    {
+      what: 'a verification whose process is gone',
+      kind: 'verify',
+      left: LOST
+    },
+    { what: 'a deployment whose process is gone', kind: 'deploy', left: LOST },
+    {
+      what: 'a deployment claimed and never run',
+      kind: 'deploy',
+      left: CLAIMED
+    }
+  ];
+
+  /**
+   * One operation on these Beads that is over and that nobody settled.
+   *
+   * @param {string} kind
+   * @param {Record<string, unknown>} left
+   * @param {string[]} [bead_ids]
+   */
+  const unsettled = (kind, left, bead_ids = ['UI-1']) =>
+    mergedRows({
+      declares: ['verify', 'deploy'],
+      operations: (repo_id) => ({
+        op: (kind === 'verify' ? verification : deployment)(repo_id, {
+          ...left,
+          subjects: bead_ids.map((bead_id) => ({
+            bead_id,
+            merged_sha: MERGE_SHA
+          })),
+          target_sha: MERGE_SHA
+        })
+      })
+    });
+
+  /** @param {ReturnType<typeof mergedRows>} made */
+  async function reconcileTwice(made) {
+    await made.att.repoOperationCoordinator.reconcile(made.workspace);
+    await made.att.repoOperationCoordinator.reconcile(made.workspace);
+  }
+
+  test.each(OVER)(
+    'cancels $what with its last Bead',
+    async ({ kind, left }) => {
+      const made = unsettled(kind, left);
+
+      const answer = await made.force(UI_1, 'clear');
+      await reconcileTwice(made);
+
+      expect(made.queue().repo_operations.op).toMatchObject({
+        state: 'cancelled',
+        cancellation_reason: 'user_request'
+      });
+      expect(made.runs).toEqual([]);
+      expect(answer.steps).toContainEqual({
+        step: 'detach:repo_operation op',
+        result: 'ok',
+        reason: `operation_${kind}_ended`
+      });
+    }
+  );
+
+  test.each(OVER)(
+    'keeps $what for the other Bead on it',
+    async ({ kind, left }) => {
+      const made = unsettled(kind, left, ['UI-1', 'UI-9']);
+
+      await made.force(UI_1, 'clear');
+      const { op } = made.queue().repo_operations;
+      await reconcileTwice(made);
+
+      expect(op.subjects.map((subject) => subject.bead_id)).toEqual(['UI-9']);
+      expect(op.state).toBe(left.state);
+      // Only a script that ran has a retry to give the other Bead.
+      expect(made.runs.map((run) => run.kind)).toEqual(
+        left === LOST ? [kind] : []
+      );
+    }
+  );
+
+  /**
+   * A running deployment of UI-1 at {@link MERGE_SHA}. Its launch record also
+   * names the script group, as a supervisor's does, unless `names_group` says
+   * it was never written.
+   *
+   * @param {Parameters<typeof mergedRows>[0] & { names_group?: boolean }} [input]
+   */
+  async function deploying({ names_group = true, ...input } = {}) {
+    const made = mergedRows(input);
+    const { operation_id } =
+      await made.att.repoOperationCoordinator.ensureDeploy({
+        target_base: 'main',
+        target_sha: MERGE_SHA,
+        subjects: [{ bead_id: 'UI-1', merged_sha: MERGE_SHA }]
+      });
+    const file = repoOperationLaunchMarkerPath(
+      made.workspace,
+      operation_id,
+      made.queue().repo_operations[operation_id].attempt_id
+    );
+    if (names_group) {
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          ...JSON.parse(fs.readFileSync(file, 'utf8')),
+          script_identity: { pid: 90_000, pgid: 90_000, started_at: 5_000 }
+        })
+      );
+    }
+    return { made, operation_id };
+  }
+
+  test.each([
+    {
+      what: 'keeps the success of a script nobody had read yet',
+      exit_code: 0,
+      ended: { state: 'succeeded', exit_code: 0 }
+    },
+    {
+      what: 'cancels a script that failed, without the retry it would get',
+      exit_code: 3,
+      ended: { state: 'cancelled', exit_code: 3, retry: null }
+    },
+    {
+      what: 'keeps the success of a script cut at its time limit when the service runs its commit',
+      exit_code: 124,
+      marker: { timed_out: true },
+      service_commit: MERGE_SHA,
+      ended: { state: 'succeeded' }
+    },
+    {
+      what: 'cancels a script cut at its time limit when the service runs another commit',
+      exit_code: 124,
+      marker: { timed_out: true },
+      service_commit: HEAD_SHA,
+      ended: { state: 'cancelled', exit_code: 124 }
+    },
+    {
+      what: 'counts no exit 0 as a success when the checkout is not at its commit',
+      exit_code: 0,
+      aligned: false,
+      ended: { state: 'cancelled', exit_code: 0 }
+    }
+  ])('$what', async ({ exit_code, marker, service_commit, aligned, ended }) => {
+    const { made, operation_id } = await deploying({ service_commit });
+    made.leaveExit(exit_code, marker);
+    made.repo.aligned = aligned ?? true;
+
+    const answer = await made.force(UI_1, 'clear');
+    const cleared = made.queue().repo_operations[operation_id];
+    await reconcileTwice(made);
+
+    expect(cleared).toMatchObject(ended);
+    expect(answer.outcome).toBe('applied');
+    expect(made.runs).toHaveLength(1);
+  });
+
+  test.each([
+    {
+      what: 'its Worker died before it recorded the start',
+      left: { state: 'queued' }
+    },
+    {
+      what: 'it reports its progress',
+      left: {
+        ...LOST,
+        timeout_mode: 'progress',
+        timeout_ms: 1_000,
+        log_path: '/tmp/example/op.log'
+      }
+    }
+  ])('keeps an unread success also when $what', async ({ left }) => {
+    const made = unsettled('deploy', left);
+    const { attempt_id } = made.queue().repo_operations.op;
+    const ran = { target_sha: MERGE_SHA, started_at: 100 };
+    const files = {
+      [repoOperationLaunchMarkerPath(made.workspace, 'op', attempt_id)]: {
+        ...ran,
+        pid: 600,
+        pgid: 600,
+        log_path: '/tmp/example/op.log'
+      },
+      [repoOperationMarkerPath(made.workspace, 'op', attempt_id)]: {
+        ...ran,
+        exit_code: 0,
+        signal: null,
+        finished_at: 200
+      }
+    };
+    for (const [file, content] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(content));
+    }
+
+    const answer = await made.force(UI_1, 'clear');
+
+    expect(made.queue().repo_operations.op.state).toBe('succeeded');
+    expect(answer.steps).toContainEqual({
+      step: 'detach:repo_operation op',
+      result: 'ok',
+      reason: 'operation_deploy_succeeded'
+    });
+  });
+
+  test('holds a script whose group nobody saw end in the way of the next', async () => {
+    const { made, operation_id } = await deploying({ names_group: false });
+    made.leaveExit(124, { timed_out: true, cleanup_unconfirmed: true });
+
+    const answer = await made.force(UI_1, 'clear');
+
+    expect(made.queue().repo_operations[operation_id]).toMatchObject({
+      state: 'running',
+      execution_hold: 'cleanup_unconfirmed',
+      subjects: [{ bead_id: 'manual' }]
+    });
+    expect(answer.notes).toEqual([
+      '종료를 확인하지 못한 작업의 기록은 남아 뒤의 실행을 막습니다'
+    ]);
+  });
+
+  test('deploys nothing again for a row that was finished meanwhile', async () => {
+    const made = unsettled('deploy', LOST);
+
+    const answer = await made.force(
+      { kind: 'pr_wait', bead_id: 'UI-1' },
+      'settle'
+    );
+    await reconcileTwice(made);
+
+    expect(made.runs).toEqual([]);
+    expect(answer.outcome).toBe('applied');
+    expect(made.queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
+    expect(made.queue().repo_operations.op.state).toBe('cancelled');
+  });
+
+  test('fails on a link that stays', async () => {
+    const made = unsettled('deploy', LOST, ['UI-1', 'UI-9']);
+    vi.spyOn(made.store, 'detachRepoOperation').mockReturnValue(
+      /** @type {any} */ ({ ok: false, conflict: false })
+    );
+
+    const answer = await made.force(UI_1, 'clear');
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: {
+        step: 'detach:repo_operation op',
+        reason: 'repo_operation_link_kept'
+      }
+    });
+    expect(stepsOf(answer)).toEqual(['detach:repo_operation op → failed']);
+  });
+
+  test('fails on a link that came back while the Bead was cleared', async () => {
+    const made = unsettled('deploy', LOST);
+    const { repoOperationCoordinator } = made.att;
+    const detach = repoOperationCoordinator.forceDetach;
+    vi.spyOn(repoOperationCoordinator, 'forceDetach').mockImplementationOnce(
+      async (/** @type {any} */ input) => {
+        const detached = await detach(input);
+        made.store.ensureRepoOperation(made.workspace, {
+          .../** @type {any} */ (deployment(made.workspace)),
+          operation_id: 'again'
+        });
+        return detached;
+      }
+    );
+
+    const answer = await made.force(UI_1, 'clear');
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: {
+        step: 'clear:bead_records',
+        reason: 'repo_operation_link_kept'
+      }
+    });
+  });
+
+  test('stands behind a deployment that started while the Bead was cleared', async () => {
+    const made = mergedRows({
+      processes: [{ pid: 600, started_at: 100 }],
+      operations: (repo_id) => ({
+        op: deployment(repo_id, { deploy_launch_requested_at: undefined })
+      }),
+      queue: () => ({
+        attempts: {
+          'UI-1-1': attemptRecord({
+            attempt_id: 'UI-1-1',
+            bead_id: 'UI-1',
+            status: 'paused'
+          })
+        }
+      })
+    });
+    const { scheduler } = made.att;
+    const end = scheduler.forceEnd;
+    vi.spyOn(scheduler, 'forceEnd').mockImplementationOnce(
+      async (/** @type {string} */ workspace, /** @type {string} */ id) => {
+        const ended = await end(workspace, id);
+        made.store.startRepoOperation(workspace, {
+          operation_id: 'op',
+          attempt_id: made.queue().repo_operations.op.attempt_id,
+          process_identity: { pid: 600, pgid: 600, started_at: 100 },
+          log_path: '/tmp/example/run.log'
+        });
+        return ended;
+      }
+    );
+
+    const answer = await made.force(UI_1, 'clear');
+
+    expect(answer).toMatchObject({
+      outcome: 'queued',
+      waiting_for: { operation_id: 'op' }
+    });
+    expect(made.queue().pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
+  });
+});
+
 describe('a deployment asked for in the settings', () => {
   /** @param {any} made */
   async function askInSettings(made) {
@@ -1765,6 +2111,375 @@ describe('a forced cleanup without a confirmed landing', () => {
     expect(stepsOf(answer)).toEqual(['confirm:landing UI-1 → failed']);
     expect(remove).not.toHaveBeenCalled();
     expect(queue().pr_wait.map((row) => row.merge_sha)).toEqual([HEAD_SHA]);
+  });
+});
+
+/** One merged row that recorded {@link HEAD_SHA}; GitHub names another. */
+const RECORDED_WRONG = {
+  pr_wait: [
+    {
+      bead_id: 'UI-1',
+      added_at: 1,
+      pr_url: 'https://github.com/example/repo/pull/7',
+      head_ref: 'UI-1',
+      merge_sha: HEAD_SHA,
+      cleanup_cursor: 'repo_operations',
+      cleanup_target_sha: MERGE_SHA,
+      cleanup_head_sha: HEAD_SHA
+    }
+  ]
+};
+
+/**
+ * Let a deployment of `target_sha` linked to UI-1 by {@link HEAD_SHA} run and
+ * fail for good, so its id is the one the coordinator gives it.
+ *
+ * @param {ReturnType<typeof mergedRows>} made
+ * @param {string} target_sha
+ * @returns {Promise<string>}
+ */
+async function failedDeployment(made, target_sha) {
+  const { ensureDeploy, reconcile } = made.att.repoOperationCoordinator;
+  const { operation_id } = await ensureDeploy({
+    target_base: 'main',
+    target_sha,
+    subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }]
+  });
+  await made.exit(1);
+  await reconcile(made.workspace);
+  await made.exit(1);
+  expect(made.queue().repo_operations[operation_id].state).toBe('failed');
+  return operation_id;
+}
+
+/** Long enough for a cleanup to start what it would start. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+describe('a result forced for a row that recorded another merge commit', () => {
+  test.each(
+    /** @type {const} */ (['pass', 'skip']).flatMap((action) => [
+      {
+        action,
+        what: 'the base moved on',
+        target_sha: MERGE_SHA,
+        tip: LATER_SHA
+      },
+      {
+        action,
+        what: 'the deployment does not hold the merge',
+        target_sha: HEAD_SHA,
+        tip: MERGE_SHA
+      },
+      {
+        action,
+        what: 'the base stands where it was',
+        target_sha: MERGE_SHA,
+        tip: MERGE_SHA
+      }
+    ])
+  )(
+    'deploys nothing after a $action when $what',
+    async ({ action, target_sha, tip }) => {
+      const made = mergedRows({ queue: () => RECORDED_WRONG });
+      made.repo.tip = target_sha;
+      const operation_id = await failedDeployment(made, target_sha);
+      made.repo.tip = tip;
+      const before = made.runs.length;
+
+      const answer = await made.force(onOperation(operation_id), action);
+
+      expect(made.runs).toHaveLength(before);
+      expect(answer.outcome).toBe('applied');
+      expect(made.beads['UI-1'].status).toBe('closed');
+    }
+  );
+
+  test.each([
+    { action: 'pass', left: FAILED, how: 'failed' },
+    { action: 'skip', left: FAILED, how: 'failed' },
+    { action: 'pass', left: SUCCEEDED, how: 'succeeded' }
+  ])(
+    'goes on to the deployment, not to another verification, after a $action of one that $how',
+    async ({ action, left }) => {
+      const { force, runs } = mergedRows({
+        declares: ['verify', 'deploy'],
+        queue: (repo_id) => ({
+          ...RECORDED_WRONG,
+          repo_operations: {
+            ver: verification(repo_id, {
+              ...left,
+              subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }],
+              target_sha: HEAD_SHA,
+              verify_head_sha: HEAD_SHA,
+              verify_head_shas: [HEAD_SHA],
+              verify_stage: 'post_merge'
+            })
+          }
+        })
+      });
+
+      const answer = await force(onOperation('ver'), action);
+
+      expect(runs.map((run) => run.kind)).toEqual(['deploy']);
+      expect(answer.outcome).toBe('started');
+    }
+  );
+
+  test('records no other deployment when it is cut off before the result is written', async () => {
+    const made = mergedRows({
+      queue: (repo_id) => ({
+        ...RECORDED_WRONG,
+        repo_operations: {
+          dep: deployment(repo_id, {
+            ...TIMED_OUT,
+            subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }]
+          })
+        }
+      })
+    });
+    made.repo.tip = LATER_SHA;
+    const write = vi
+      .spyOn(made.att.repoOperationCoordinator, 'forceResult')
+      .mockReturnValue(new Promise(() => {}));
+    void made.force(onOperation('dep'), 'pass');
+    await vi.waitFor(() => expect(write).toHaveBeenCalled());
+
+    const after = made.restart();
+    void after.att.prActions.resumeRepoOperations();
+    await settle();
+
+    expect(Object.keys(after.queue().repo_operations)).toEqual(['dep']);
+    expect(after.queue().pr_wait[0].merge_sha).toBe(MERGE_SHA);
+    expect(made.runs).toEqual([]);
+  });
+
+  test.each([
+    { what: 'holds the merge', target_sha: MERGE_SHA, tip: LATER_SHA },
+    { what: 'does not hold the merge', target_sha: HEAD_SHA, tip: MERGE_SHA }
+  ])(
+    'deploys nothing when it is cut off after the result of a deployment that $what',
+    async ({ target_sha, tip }) => {
+      const made = mergedRows({ queue: () => RECORDED_WRONG });
+      made.repo.tip = target_sha;
+      const operation_id = await failedDeployment(made, target_sha);
+      made.repo.tip = tip;
+      const before = made.runs.length;
+      const clean = vi
+        .spyOn(made.att.prActions, 'forceCleanup')
+        .mockReturnValue(new Promise(() => {}));
+      void made.force(onOperation(operation_id), 'pass');
+      await vi.waitFor(() => expect(clean).toHaveBeenCalled());
+
+      const after = made.restart();
+      void after.att.prActions.resumeRepoOperations();
+      await settle();
+
+      expect(made.runs).toHaveLength(before);
+      expect(after.queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
+      expect(made.beads['UI-1'].status).toBe('closed');
+    }
+  );
+
+  test('counts on no success of a deployment that does not hold the merge', async () => {
+    const both = ['UI-1', 'UI-2'].map((bead_id) => ({
+      bead_id,
+      merged_sha: HEAD_SHA
+    }));
+    const made = mergedRows({
+      queue: (repo_id) => ({
+        ...RECORDED_WRONG,
+        repo_operations: {
+          dep: deployment(repo_id, {
+            ...TIMED_OUT,
+            subjects: both,
+            effective_base_sha: HEAD_SHA,
+            target_sha: HEAD_SHA
+          })
+        }
+      })
+    });
+    const write = vi
+      .spyOn(made.att.repoOperationCoordinator, 'forceResult')
+      .mockReturnValue(new Promise(() => {}));
+    void made.force(onOperation('dep'), 'pass');
+    await vi.waitFor(() => expect(write).toHaveBeenCalled());
+
+    const after = made.restart();
+    after.store.settleRepoOperation(made.workspace, {
+      operation_id: 'dep',
+      attempt_id: after.queue().repo_operations.dep.attempt_id,
+      exit_code: 0,
+      signal: null
+    });
+    void after.att.prActions.resumeRepoOperations();
+    await settle();
+
+    expect(after.queue().pr_wait[0].merge_sha).toBe(MERGE_SHA);
+    expect(after.queue().repo_operations.dep).toMatchObject({
+      state: 'succeeded',
+      subjects: both
+    });
+    expect(made.runs.map((run) => run.target_sha)).toEqual([MERGE_SHA]);
+    expect(after.queue().done).toEqual([]);
+  });
+});
+
+describe('a result forced for an earlier PR of the Bead', () => {
+  /** What a person let the Bead's first PR, merged as {@link HEAD_SHA}, pass. */
+  const FORCED_BEFORE = {
+    'UI-1': {
+      request_id: 'forced-for-the-first-pr',
+      action: 'pass',
+      actor: SESSION,
+      reason: '시험',
+      skipped_checks: [],
+      at: 300,
+      merged_sha: HEAD_SHA
+    }
+  };
+
+  test('does not let the next PR pass on the deployment both use', async () => {
+    const made = mergedRows({
+      queue: () => RECORDED_WRONG,
+      prs: {
+        7: {
+          state: 'MERGED',
+          merge_sha: HEAD_SHA,
+          merged_sha: HEAD_SHA,
+          head_ref: 'UI-1'
+        },
+        8: { ...MERGED_PR, head_ref: 'UI-1' }
+      }
+    });
+    const operation_id = await failedDeployment(made, MERGE_SHA);
+    await made.force(onOperation(operation_id), 'pass');
+    const first = made.beads['UI-1'].status;
+    // The Bead is taken up again and delivers a second PR.
+    const second = 'https://github.com/example/repo/pull/8';
+    Object.assign(made.beads['UI-1'], {
+      status: 'resolved',
+      metadata: { pr_url: second }
+    });
+    const file = queueFilePath(made.workspace);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        ...saved,
+        done: [],
+        pr_wait: [
+          {
+            ...RECORDED_WRONG.pr_wait[0],
+            pr_url: second,
+            merge_sha: MERGE_SHA
+          }
+        ]
+      })
+    );
+    const before = made.runs.length;
+
+    const after = made.restart();
+    await after.att.prActions.resumeRepoOperations();
+    const stopped = after.queue().cleanup_failed['UI-1'];
+    const status = made.beads['UI-1'].status;
+    const started = made.runs.length;
+    const again = await after.force(onCleanup('UI-1'), 'run');
+
+    expect(first).toBe('closed');
+    expect(status).toBe('resolved');
+    expect(stopped).toMatchObject({
+      step: 'repo_operations',
+      reason: 'script_failed',
+      deploy_operation_id: operation_id
+    });
+    expect(started).toBe(before);
+    expect(again.outcome).toBe('started');
+    expect(made.runs).toHaveLength(before + 1);
+  });
+
+  test('leaves the next PR a deployment of its own', async () => {
+    const made = mergedRows({
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, {
+          ...FAILED,
+          subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }],
+          target_sha: HEAD_SHA,
+          forced_subjects: FORCED_BEFORE
+        })
+      })
+    });
+
+    void made.att.prActions.resumeRepoOperations();
+    await settle();
+
+    expect(made.runs.map((run) => run.target_sha)).toEqual([MERGE_SHA]);
+    expect(made.beads['UI-1'].status).toBe('resolved');
+  });
+
+  test('ends no recheck of a deployment the next PR waits on', async () => {
+    const made = mergedRows({
+      failed: { reason: 'condition_wait', deploy_operation_id: 'dep' },
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, {
+          ...FAILED,
+          subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }],
+          finished_at: Date.now() - 60 * 60 * 1000,
+          exit_code: 75,
+          failure: { ...FAILED.failure, code: 'condition_wait' },
+          forced_subjects: FORCED_BEFORE
+        })
+      })
+    });
+
+    await made.att.scheduler.reconcile(made.workspace);
+
+    await vi.waitFor(() =>
+      expect(made.runs.map((run) => run.kind)).toEqual(['deploy'])
+    );
+  });
+
+  test('goes past no job of the next PR', async () => {
+    const made = mergedRows({
+      cursor: 'post_merge_jobs',
+      jobs: ['move-data.sh'],
+      queue: jobQueue({
+        ...FAILED,
+        subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }],
+        forced_subjects: FORCED_BEFORE
+      })
+    });
+
+    await made.att.prActions.resumeRepoOperations();
+
+    expect(made.beads['UI-1'].status).toBe('resolved');
+    expect(made.queue().cleanup_failed['UI-1'].reason).toBe(
+      `post_merge_job_outcome_unknown:${JOB_KEY}`
+    );
+  });
+
+  test('closes the next PR on no shared acceptance left open', async () => {
+    vi.spyOn(sharedFinish, 'finishSharedSpec').mockRejectedValue(
+      new Error('shared_spec_result')
+    );
+    const made = mergedRows({
+      cursor: 'parent_close',
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, {
+          ...FAILED,
+          subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }],
+          forced_subjects: FORCED_BEFORE
+        })
+      })
+    });
+    made.beads['UI-1'].metadata.shared_spec = { version: 1 };
+
+    await made.att.prActions.resumeRepoOperations();
+
+    expect(made.queue().unconfirmed_acceptances).toEqual({});
+    expect(made.queue().cleanup_failed['UI-1']).toMatchObject({
+      step: 'parent_close',
+      reason: 'shared_spec_result'
+    });
   });
 });
 

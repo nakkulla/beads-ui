@@ -3874,6 +3874,9 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
     await att.prActions.resumeRepoOperations?.();
   } catch (err) {
     log('repo-operation cleanup resume failed for %s: %o', key, err);
+    // No cleanup of this start finishes the row of a Bead a stopped request
+    // closed, so the Bead goes back to it all the same.
+    void forceHandlerOf(key).reopenCutOffs();
     return;
   }
   if (repo_reconciled) {
@@ -5187,6 +5190,7 @@ function forceHandlerOf(key) {
         return 'bead_id' in record ? { bead_id: record.bead_id } : null;
       }
     }),
+    startup: () => ATTACHMENT_STARTUPS.get(key),
     notifyChanged: emitQueueChanged
   });
   const drain = () => {

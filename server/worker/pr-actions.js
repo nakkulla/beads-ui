@@ -61,7 +61,11 @@ import { beadDeferLockKey } from './bead-defer.js';
 import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { failureTokenSummary, scriptSummary } from './failure-class.js';
-import { forcedPast, provenSuccess } from './force/forced-links.js';
+import {
+  forcedPast,
+  forcedPastStep,
+  provenSuccess
+} from './force/forced-links.js';
 import { judgeWaivedReview } from './force/review-waiver.js';
 import { foreignHandoffReason } from './foreign-handoff.js';
 import {
@@ -367,7 +371,7 @@ function authoritativeMergeSha(pr) {
  *   resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>,
  *   resolveVerify?: (pin?: { sha?: string|null, force?: boolean }) => Promise<any>,
  *   runVerify?: (input: any) => Promise<{ ok: boolean, reason: string, exit: number|null, attempts?: { reason: string, log_path?: string }[] }>,
- *   repoOperations?: { ensureVerify: (candidate: any) => Promise<any>, ensureDeploy: (subject: any) => Promise<any>, waitForTerminal: (operation_id: string, options?: any) => Promise<any>, waitForDeployTerminal: (operation_id: string, input: any) => Promise<any>, verifyReceipt: (operation_id: string, head_sha: string, bead_id?: string) => any, hasConfig: (sha: string, options?: { current_target_base?: boolean }) => Promise<any>, findExactDeployOperation: (subject: any) => Promise<any>, findCleanupVerifyOperation?: (subject: { target_base: string, bead_id: string, merged_sha: string }) => Promise<{ operation_id: string, head_sha: string|null, state: string, timeout_ms: number|null }|null>, deploymentEvidence: (operation_id: string, subject: any) => Promise<any>, eligibleJobHead?: (input: { target_base: string, merge_sha: string }) => Promise<string|null>, prepareJob?: (input: any) => Promise<any>, launchJob?: (input: { operation_id: string }) => Promise<any>, reconcileJob?: (operation_id: string) => Promise<any>, waitForJobTerminal?: (operation_id: string, input?: any) => Promise<any> },
+ *   repoOperations?: { ensureVerify: (candidate: any) => Promise<any>, ensureDeploy: (subject: any) => Promise<any>, waitForTerminal: (operation_id: string, options?: any) => Promise<any>, waitForDeployTerminal: (operation_id: string, input: any) => Promise<any>, verifyReceipt: (operation_id: string, head_sha: string, bead_id?: string, merged_sha?: string|null) => any, hasConfig: (sha: string, options?: { current_target_base?: boolean }) => Promise<any>, findExactDeployOperation: (subject: any) => Promise<any>, findCleanupVerifyOperation?: (subject: { target_base: string, bead_id: string, merged_sha: string }) => Promise<{ operation_id: string, head_sha: string|null, state: string, timeout_ms: number|null }|null>, deploymentEvidence: (operation_id: string, subject: any) => Promise<any>, eligibleJobHead?: (input: { target_base: string, merge_sha: string }) => Promise<string|null>, prepareJob?: (input: any) => Promise<any>, launchJob?: (input: { operation_id: string }) => Promise<any>, reconcileJob?: (operation_id: string) => Promise<any>, waitForJobTerminal?: (operation_id: string, input?: any) => Promise<any> },
  *   notifyChanged?: (workspace: string) => void,
  *   notify?: { mergeCompleted: (input: { bead_id: string, pr_url?: string|null, repo?: string|null }) => Promise<void>, needsHuman?: (input: any) => Promise<void> },
  *   requeryDelayMs?: number,
@@ -3292,7 +3296,7 @@ export function createPrActions(deps) {
         if (
           Object.values(
             deps.store.snapshot(workspace).repo_operations || {}
-          ).some((operation) => forcedPast(operation, bead_id))
+          ).some((operation) => forcedPast(operation, bead_id, row.merge_sha))
         ) {
           // A person finished this landing on a result no script gave
           // (worker-force-api §3). The Bead closes; the shared acceptance
@@ -3658,13 +3662,15 @@ export function createPrActions(deps) {
           (/** @type {import('./queue-store.js').QueueEntry} */ entry) =>
             entry.bead_id === bead_id
         );
-        const skip_verify = Object.entries(q.repo_operations || {}).some(
-          ([id, op]) => {
+        const operations_now = q.repo_operations || {};
+        const skip_verify =
+          forcedPastStep(operations_now, 'verify', bead_id, merge_sha) ||
+          Object.entries(operations_now).some(([id, op]) => {
             if (
               op.kind === 'verify' &&
               op.verify_stage !== 'pre_merge' &&
               op.target_sha === merge_sha &&
-              forcedPast(op, bead_id)
+              forcedPast(op, bead_id, merge_sha)
             ) {
               // A person let this Bead go on past its verification
               // (worker-force-api §3).
@@ -3690,8 +3696,7 @@ export function createPrActions(deps) {
               pin.merge_sha === merge_sha &&
               pin.target_sha === synced.sha
             );
-          }
-        );
+          });
         if (
           !skip_verify &&
           typeof verify_policy.verify_script_path === 'string'
@@ -3734,7 +3739,8 @@ export function createPrActions(deps) {
               ? repo_operations.verifyReceipt(
                   options.settled_verify,
                   verified_head_sha,
-                  bead_id
+                  bead_id,
+                  merge_sha
                 )
               : null;
           if (
@@ -3810,13 +3816,15 @@ export function createPrActions(deps) {
                     {
                       head_sha: verified_head_sha,
                       bead_id,
+                      merged_sha: merge_sha,
                       timeout_ms: verified.timeout_ms
                     }
                   )) ||
                   repo_operations.verifyReceipt(
                     verified.operation_id,
                     verified_head_sha,
-                    bead_id
+                    bead_id,
+                    merge_sha
                   );
                 if (!receipt || receipt.state !== 'succeeded') {
                   if (
@@ -3847,6 +3855,21 @@ export function createPrActions(deps) {
               break;
             }
           }
+        }
+        if (
+          forcedPastStep(
+            deps.store.snapshot(workspace).repo_operations,
+            'deploy',
+            bead_id,
+            merge_sha
+          )
+        ) {
+          // A person let this merge go on past its deployment
+          // (worker-force-api §3). The base may have moved since.
+          return {
+            ...(await closeCoveredRow(bead_id, false, false, foreign)),
+            base_sync
+          };
         }
         // An automatic replay of a cleanup waiting on a `[deploy]` condition
         // deploys the waiting tip's own target, so the coordinator records
@@ -4140,7 +4163,10 @@ export function createPrActions(deps) {
       announceHandoff(bead_id, judged.handoff, merge_sha, target, pr_url);
       return stopped;
     }
-    if (judged.verify_script_path !== null) {
+    if (
+      judged.verify_script_path !== null &&
+      !forcedPastStep(q.repo_operations, 'verify', bead_id, merge_sha)
+    ) {
       if (!repo_operations) {
         return failCleanup(
           bead_id,
@@ -4194,12 +4220,14 @@ export function createPrActions(deps) {
           (await repo_operations.waitForTerminal(verified.operation_id, {
             head_sha: verified_head_sha,
             bead_id,
+            merged_sha: merge_sha,
             timeout_ms: verified.timeout_ms
           })) ||
           repo_operations.verifyReceipt(
             verified.operation_id,
             verified_head_sha,
-            bead_id
+            bead_id,
+            merge_sha
           );
         if (!receipt || receipt.state !== 'succeeded') {
           return failCleanup(
@@ -4484,6 +4512,16 @@ export function createPrActions(deps) {
   }
 
   /**
+   * The merge commit a Bead's row records, or undefined.
+   *
+   * @param {Queue} q
+   * @param {string} bead_id
+   */
+  function rowMergeSha(q, bead_id) {
+    return q.pr_wait.find((row) => row.bead_id === bead_id)?.merge_sha;
+  }
+
+  /**
    * Whether a `repo_operations` stop on a `[deploy]` condition wait stays
    * unannounced (dotfiles-rnyd9 `condition_wait_chain`): always inside its
    * deadline, and past it unless THIS call spends the chain head's once-mark
@@ -4495,10 +4533,12 @@ export function createPrActions(deps) {
    * @returns {boolean}
    */
   function conditionWaitQuiet(bead_id) {
+    const q = deps.store.snapshot(workspace);
     const schedule = conditionWaitTipFor(
-      deps.store.snapshot(workspace).repo_operations || {},
+      q.repo_operations || {},
       bead_id,
-      conditionWait()
+      conditionWait(),
+      rowMergeSha(q, bead_id)
     );
     if (schedule === null) {
       return false;
@@ -4525,8 +4565,14 @@ export function createPrActions(deps) {
    * @returns {string|null}
    */
   function conditionWaitTargetOf(bead_id, target_base) {
-    const operations = deps.store.snapshot(workspace).repo_operations || {};
-    const schedule = conditionWaitTipFor(operations, bead_id, conditionWait());
+    const q = deps.store.snapshot(workspace);
+    const operations = q.repo_operations || {};
+    const schedule = conditionWaitTipFor(
+      operations,
+      bead_id,
+      conditionWait(),
+      rowMergeSha(q, bead_id)
+    );
     if (
       schedule === null ||
       conditionWaitState(schedule, (deps.now || Date.now)()) === 'expired'
@@ -4578,7 +4624,8 @@ export function createPrActions(deps) {
       const schedule = conditionWaitTipFor(
         q.repo_operations || {},
         bead_id,
-        policy
+        policy,
+        row.merge_sha
       );
       if (schedule === null) {
         continue;
@@ -6657,6 +6704,17 @@ export function createPrActions(deps) {
           continue;
         }
         if (row.cleanup_cursor === 'repo_operations') {
+          if (
+            forcedPastStep(
+              queue.repo_operations,
+              'deploy',
+              row.bead_id,
+              row.merge_sha
+            )
+          ) {
+            await closeCoveredRow(row.bead_id);
+            continue;
+          }
           const expected = await expectedBaseFor(queue, row.bead_id);
           if (expected.ok) {
             const exact = await operations.findExactDeployOperation({
@@ -6746,6 +6804,7 @@ export function createPrActions(deps) {
                 (await operations.waitForTerminal(verify.operation_id, {
                   head_sha: verify.head_sha,
                   bead_id: row.bead_id,
+                  merged_sha: row.merge_sha,
                   ...(verify.timeout_ms !== null
                     ? { timeout_ms: verify.timeout_ms }
                     : {})
@@ -6753,7 +6812,8 @@ export function createPrActions(deps) {
                 operations.verifyReceipt(
                   verify.operation_id,
                   verify.head_sha,
-                  row.bead_id
+                  row.bead_id,
+                  row.merge_sha
                 );
               if (receipt?.state === 'failed') {
                 const direct = queue.direct_merges?.[row.bead_id];
@@ -7690,16 +7750,23 @@ export function createPrActions(deps) {
         // result when it gets there.
         return { ok: true, pending: true, step, reason: null };
       }
-      const deployed = Object.values(queue.repo_operations).some(
-        (operation) =>
-          operation.kind === 'deploy' &&
-          forcedPast(operation, bead_id) &&
-          operation.subjects.some(
-            (subject) =>
-              subject.bead_id === bead_id &&
-              subject.merged_sha === row.merge_sha
-          )
-      );
+      const deployed =
+        forcedPastStep(
+          queue.repo_operations,
+          'deploy',
+          bead_id,
+          row.merge_sha
+        ) ||
+        Object.values(queue.repo_operations).some(
+          (operation) =>
+            operation.kind === 'deploy' &&
+            forcedPast(operation, bead_id, row.merge_sha) &&
+            operation.subjects.some(
+              (subject) =>
+                subject.bead_id === bead_id &&
+                subject.merged_sha === row.merge_sha
+            )
+        );
       if (deployed) {
         return await closeCoveredRow(bead_id);
       }
@@ -7775,10 +7842,14 @@ export function createPrActions(deps) {
    * says whether this call closed it, and `prior_status` what it was, for
    * {@link restoreStatus} when its row then stays.
    *
+   * A close nobody could take back is not made: the status before it has to be
+   * known, and `beforeClose` has to have kept it where a restart finds it.
+   *
    * @param {string} bead_id
-   * @returns {Promise<{ ok: true, wrote: boolean, prior_status: string|null }|{ ok: false, reason: string }>}
+   * @param {(prior_status: string) => boolean} [beforeClose]
+   * @returns {Promise<{ ok: true, wrote: boolean, prior_status: string }|{ ok: false, reason: string }>}
    */
-  async function closeLanded(bead_id) {
+  async function closeLanded(bead_id, beforeClose = () => true) {
     /** @type {string|null} */
     let prior_status;
     try {
@@ -7787,8 +7858,14 @@ export function createPrActions(deps) {
       log('settle bead read failed for %s: %o', bead_id, error);
       return { ok: false, reason: 'bd_read_failed' };
     }
+    if (prior_status === null) {
+      return { ok: false, reason: 'bd_read_failed' };
+    }
     if (prior_status === 'closed') {
       return { ok: true, wrote: false, prior_status };
+    }
+    if (!beforeClose(prior_status)) {
+      return { ok: false, reason: 'close_mark_not_saved' };
     }
     return (await closeBead(bead_id)).ok
       ? { ok: true, wrote: true, prior_status }
@@ -7799,13 +7876,10 @@ export function createPrActions(deps) {
    * Put a Bead back to `status`, with a confirming readback.
    *
    * @param {string} bead_id
-   * @param {string|null} status - Null when it could not be read before.
+   * @param {string} status
    * @returns {Promise<boolean>}
    */
   async function restoreStatus(bead_id, status) {
-    if (status === null) {
-      return false;
-    }
     try {
       await deps.bd.setStatus(bead_id, status);
       return (await deps.bd.readStatus(bead_id)) === status;
@@ -7813,6 +7887,30 @@ export function createPrActions(deps) {
       log('bd restore failed for %s: %o', bead_id, error);
       return false;
     }
+  }
+
+  /**
+   * Put a Bead back that a forced request may have closed before the server
+   * stopped. One that is not closed needs nothing.
+   *
+   * @param {string} bead_id
+   * @param {string} status - What it was before the close.
+   * @returns {Promise<'restored'|'not_closed'|'failed'>}
+   */
+  async function reopenClosed(bead_id, status) {
+    /** @type {string|null} */
+    let found = null;
+    try {
+      found = (await deps.bd.readStatus(bead_id)) ?? null;
+    } catch (error) {
+      log('cut-off close read failed for %s: %o', bead_id, error);
+    }
+    if (found !== null && found !== 'closed') {
+      return 'not_closed';
+    }
+    return found !== null && (await restoreStatus(bead_id, status))
+      ? 'restored'
+      : 'failed';
   }
 
   /**
@@ -7858,6 +7956,7 @@ export function createPrActions(deps) {
     withActionSlot,
     closeLanded,
     restoreStatus,
+    reopenClosed,
     settleLanded,
     forceCleanup,
     stopOnForcedFailure,

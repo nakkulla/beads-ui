@@ -93,6 +93,8 @@ export async function within(work, timeout_ms) {
  * own.
  * @property {(prior: ForceStep) => boolean} [stands] - Whether the recorded
  * answer still holds. One that does not is replaced.
+ * @property {boolean} [reopens] - The step puts back the Bead the request
+ * closed. Its result, either way, takes the closing mark away.
  */
 
 /**
@@ -115,7 +117,22 @@ export async function within(work, timeout_ms) {
  */
 
 /**
- * @param {{ record: ForceRequestRecord, persist: (step: ForceStep) => void }} deps
+ * The name the line of a step gets when the same step was already taken: every
+ * pass has a line of its own.
+ *
+ * @param {string} base_name
+ * @param {(name: string) => boolean} taken
+ */
+export function freeStepName(base_name, taken) {
+  let name = base_name;
+  for (let pass = 2; taken(name); pass += 1) {
+    name = `${base_name} (${pass})`;
+  }
+  return name;
+}
+
+/**
+ * @param {{ record: ForceRequestRecord, persist: (step: ForceStep, options: { reopens: boolean }) => void }} deps
  * @returns {ForceRun}
  */
 export function createForceRun(deps) {
@@ -151,11 +168,14 @@ export function createForceRun(deps) {
       follow = value;
     },
     followed: () => follow,
-    async step(base_name, work, { repeats = false, stands } = {}) {
-      let name = base_name;
-      for (let pass = 2; repeats && done.has(name); pass += 1) {
-        name = `${base_name} (${pass})`;
-      }
+    async step(
+      base_name,
+      work,
+      { repeats = false, stands, reopens = false } = {}
+    ) {
+      const name = repeats
+        ? freeStepName(base_name, (taken) => done.has(taken))
+        : base_name;
       const prior = done.get(name);
       if (prior && (stands?.(prior) ?? true)) {
         return {
@@ -170,11 +190,10 @@ export function createForceRun(deps) {
       } catch (error) {
         if (!(error instanceof ForceQueued) && !failed_at.has(error)) {
           failed_at.set(error, name);
-          deps.persist({
-            step: name,
-            result: 'failed',
-            reason: failureReason(error)
-          });
+          deps.persist(
+            { step: name, result: 'failed', reason: failureReason(error) },
+            { reopens }
+          );
         }
         throw error;
       }
@@ -185,7 +204,7 @@ export function createForceRun(deps) {
         ...(answer?.reason ? { reason: answer.reason } : {}),
         ...(answer?.data ? { data: answer.data } : {})
       };
-      deps.persist(step);
+      deps.persist(step, { reopens });
       done.set(name, step);
       return {
         result: step.result,

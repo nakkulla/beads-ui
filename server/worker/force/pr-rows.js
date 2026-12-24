@@ -25,7 +25,9 @@ export function prActionsOf(ctx) {
 /**
  * Correct the merge commit of a Bead's row when it recorded none, or another
  * one than GitHub names (spec §2 `merge_sha_missing`, `merge_sha_changed`). A
- * PR that has no row of its own in the queue has nothing to correct.
+ * PR that has no row of its own in the queue has nothing to correct. The
+ * deployments that hold the named commit follow in the same write; whether they
+ * do has to be asked of git before it.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
@@ -39,8 +41,21 @@ export async function correctMergeCommit(ctx, run, bead_id, merge_sha) {
   if (!row || row.merge_sha === merge_sha) {
     return;
   }
-  await run.step(`update:merge_sha ${bead_id}`, () => {
-    if (!ctx.store.forceMergeCommit(ctx.workspace, { bead_id, merge_sha }).ok) {
+  await run.step(`update:merge_sha ${bead_id}`, async () => {
+    const deploy_ids = row.merge_sha
+      ? await ctx.att?.repoOperationCoordinator?.deploysHolding?.({
+          bead_id,
+          from: row.merge_sha,
+          to: merge_sha
+        })
+      : [];
+    if (
+      !ctx.store.forceMergeCommit(ctx.workspace, {
+        bead_id,
+        merge_sha,
+        deploy_ids
+      }).ok
+    ) {
       throw new ForceFailure('merge_sha_not_saved');
     }
     return { reason: merge_sha };
@@ -57,9 +72,11 @@ export async function correctMergeCommit(ctx, run, bead_id, merge_sha) {
  * @param {ForceContext} ctx
  * @param {ForceRun} run
  * @param {string} bead_id
+ * @returns {Promise<string|undefined>} The merge commit it confirmed. A request
+ * an earlier version confirmed has none.
  */
 export async function requireLanding(ctx, run, bead_id) {
-  await run.step(`confirm:landing ${bead_id}`, async () => {
+  const landing = await run.step(`confirm:landing ${bead_id}`, async () => {
     const found = await prActionsOf(ctx).confirmLanding(
       bead_id,
       (/** @type {string} */ merge_sha) =>
@@ -68,7 +85,10 @@ export async function requireLanding(ctx, run, bead_id) {
     if (!found.ok) {
       throw new ForceFailure(found.reason);
     }
+    return { data: { merge_sha: found.merge_sha } };
   });
+  const { merge_sha } = landing.data;
+  return typeof merge_sha === 'string' ? merge_sha : undefined;
 }
 
 /**

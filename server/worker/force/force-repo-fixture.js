@@ -53,7 +53,8 @@ export function createRepoForceFixture(input) {
     ...rest
   } = input;
   const commits = [BASE_SHA, HEAD_SHA, MERGE_SHA, LATER_SHA];
-  const repo = { tip: MERGE_SHA, lock_held: false };
+  // `aligned` is whether the deployed checkout stands at what a script claims.
+  const repo = { tip: MERGE_SHA, lock_held: false, aligned: true };
   /** @type {ScriptRun[]} */
   const runs = [];
   /** @type {Map<number, FakeProcess>|null} */
@@ -229,8 +230,8 @@ export function createRepoForceFixture(input) {
               path: checkout,
               target_sha: request.target_sha ?? repo.tip
             }),
-            verifyCovered: async () => ({ ok: true }),
-            verifyAligned: async () => ({ ok: true })
+            verifyCovered: async () => ({ ok: repo.aligned }),
+            verifyAligned: async () => ({ ok: repo.aligned })
           },
           verifyCheckout: {
             materialize: async () => ({
@@ -270,6 +271,15 @@ export function createRepoForceFixture(input) {
     async exit(exit_code) {
       endScript(/** @type {ScriptRun} */ (runs.at(-1)), exit_code);
       await made.att.repoOperationCoordinator.reconcile(made.workspace);
+    },
+    /**
+     * End the newest running script and leave its exit for whoever reads it.
+     *
+     * @param {number} exit_code
+     * @param {Record<string, unknown>} [marker]
+     */
+    leaveExit(exit_code, marker) {
+      endScript(/** @type {ScriptRun} */ (runs.at(-1)), exit_code, marker);
     }
   };
 }
