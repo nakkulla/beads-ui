@@ -14,32 +14,53 @@ import { ForceFailure } from './run.js';
 
 /**
  * What no patch may touch: the ledger and the request records that tell a
- * resent request from a new one, and the write counter the store owns.
+ * resent request from a new one, the review conditions a person passed, and
+ * the write counter the store owns.
  */
-const PROTECTED_FIELDS = new Set([
+export const PROTECTED_FIELDS = new Set([
   'force_patches',
   'force_requests',
+  'review_waivers',
   'revision'
 ]);
 
 /**
- * Every mark a forced result left. A patch may change anything around them,
- * never one of them.
+ * Every mark on a record that only the force handler writes, and that takes
+ * the record past a hold or a condition or says who fixed its result. A name
+ * that is read anywhere in the Worker stands here (`patch.test.js`).
  *
- * @param {Queue} queue
+ * @type {Readonly<Record<string, ReadonlyArray<string>>>}
+ */
+export const FORCED_MARKS = Object.freeze({
+  attempts: ['force_request'],
+  discard_operations: ['source_snapshot.forced', 'receipts.forced_finish'],
+  manual_deploy_requests: ['forced'],
+  post_merge_jobs: ['forced'],
+  // `pr_skips` is what a forced skip leaves where the cleanup and the shared
+  // acceptance read it.
+  repo_operations: ['force_request', 'forced', 'forced_subjects', 'pr_skips']
+});
+
+/**
+ * The marks every record of the queue carries. A patch may change anything
+ * around them, never one of them: not by its own path and not with the record
+ * or the list that holds it.
+ *
+ * @param {any} queue - Also one a patch put a value of the wrong shape in.
  */
 function forcedMarks(queue) {
-  return [
-    ...Object.entries(queue.repo_operations)
-      .filter(([, item]) => item.forced || item.forced_subjects)
-      .map(([id, item]) => [id, item.forced, item.forced_subjects]),
-    ...Object.entries(queue.post_merge_jobs)
-      .filter(([, item]) => item.forced)
-      .map(([key, item]) => [key, item.forced]),
-    ...queue.manual_deploy_requests
-      .filter((item) => item.forced)
-      .map((item) => [item.operation_id, item.forced])
-  ];
+  return Object.fromEntries(
+    Object.entries(FORCED_MARKS).flatMap(([field, marks]) =>
+      Object.entries(queue[field] ?? {}).flatMap(([key, record]) => {
+        // A request keeps its mark wherever it stands in the list.
+        const id = Array.isArray(queue[field]) ? record?.operation_id : key;
+        const values = marks.map((mark) =>
+          mark.split('.').reduce((node, name) => node?.[name], record)
+        );
+        return values.some(Boolean) ? [[`${field}/${id}`, values]] : [];
+      })
+    )
+  );
 }
 
 /**
