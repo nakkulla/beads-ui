@@ -3369,9 +3369,11 @@ export function createPrActions(deps) {
    * @param {{ base_ref?: string|null, head_ref?: string|null, pr_url?: string|null, merge_sha?: string|null, target_base?: string|null, verify_operation_id?: string|null, verified_base_sha?: string, verified_head_sha?: string }} [refs]
    * - What the click-time gate observed on GitHub (UI-7agi §3). Load-bearing
    * for an external PR, which has no attempt to read a target base from.
-   * @param {{ retry_authorized?: boolean, automatic_retry?: boolean, settled_verify?: string, expected_target_sha?: string, force_request?: string }} [options]
+   * @param {{ retry_authorized?: boolean, automatic_retry?: boolean, settled_verify?: string, expected_target_sha?: string, force_request?: string, failed_target_sha?: string|null }} [options]
    * - `force_request`: the forced request this run answers, written on every
-   * operation it creates (worker-force-api §3).
+   * operation it creates (worker-force-api §3). `failed_target_sha`: the commit
+   * of the deployment it runs again; a base that no longer contains it was
+   * taken back or replaced, and is not deployed.
    * `retry_authorized`: a person's cleanup retry of a `repo_operations` stop
    * (UI-btsr §3.1). Only {@link retryCleanupLocked} passes it; it lets that
    * step's verify and deploy record one new run of a failed operation instead
@@ -3549,6 +3551,29 @@ export function createPrActions(deps) {
           reason: 'target_moved',
           base_sync
         };
+      }
+      if (options.failed_target_sha) {
+        const covers_failed = await deps.gitRun(
+          [
+            'merge-base',
+            '--is-ancestor',
+            options.failed_target_sha,
+            synced.sha
+          ],
+          { cwd: repo }
+        );
+        if (covers_failed.code !== 0) {
+          // Nothing started; the failure it would rerun stays the row's record.
+          return {
+            ok: false,
+            step: 'repo_operations',
+            reason:
+              covers_failed.code === 1
+                ? 'deployment_target_not_covering_failed'
+                : 'deployment_candidate_ancestry_check_failed',
+            base_sync
+          };
+        }
       }
       const covers_merge = await deps.gitRun(
         ['merge-base', '--is-ancestor', merge_sha, synced.sha],
@@ -7395,7 +7420,7 @@ export function createPrActions(deps) {
     }
     const observed = await observeNow(bead_id, number.number, foreign);
     if ('error' in observed) {
-      return { ok: false, reason: 'pr_read_failed' };
+      return { ok: false, reason: `pr_read_failed:${observed.error}` };
     }
     return {
       ok: true,
@@ -7619,12 +7644,37 @@ export function createPrActions(deps) {
         if (!landing.ok) {
           return { ok: false, step: null, reason: landing.reason };
         }
+        const stopped_id =
+          step === 'repo_operations'
+            ? queue.cleanup_failed[bead_id]?.deploy_operation_id
+            : undefined;
+        const stopped = stopped_id
+          ? queue.repo_operations[stopped_id]
+          : undefined;
+        if (stopped_id && stopped && repo_operations) {
+          const evidence = await repo_operations.deploymentEvidence(
+            stopped_id,
+            {
+              bead_id,
+              target_base: stopped.target_base,
+              merged_sha: landing.merge_sha
+            }
+          );
+          if (evidence.state === 'succeeded') {
+            // It was delivered since. Only the rest of the cleanup is left, and
+            // a base that moved on is no reason to deploy for this row again.
+            return await closeCoveredRow(bead_id, true);
+          }
+        }
         return await runCleanup(
           bead_id,
           { ...refs, merge_sha: landing.merge_sha },
           {
             retry_authorized: step === 'repo_operations',
-            force_request: again
+            force_request: again,
+            ...(stopped && !queue.repo_ops_opt_out.deploy
+              ? { failed_target_sha: stopped.target_sha }
+              : {})
           }
         );
       }

@@ -2102,7 +2102,13 @@ describe('ws worker cleanup retry', () => {
       /** @type {any} */ ({
         repo: process.cwd(),
         scheduler: { tick: vi.fn(), stop: vi.fn() },
-        prActions: { confirmLanding: vi.fn(), forceCleanup }
+        prActions: {
+          confirmLanding: async () => ({
+            ok: true,
+            merge_sha: 'c'.repeat(40)
+          }),
+          forceCleanup
+        }
       })
     );
   }
@@ -2343,6 +2349,27 @@ describe('ws worker cleanup retry', () => {
           pr_url: 'https://github.com/o/r/pull/1'
         })
       },
+      gh: /** @type {any} */ ({
+        repoSlug: async () => 'o/r',
+        prDetail: async () => ({
+          state: 'ok',
+          data: {
+            number: 1,
+            url: 'https://github.com/o/r/pull/1',
+            state: 'MERGED',
+            head_ref: 'UI-root',
+            head_sha: 'a'.repeat(40),
+            base_ref: 'main',
+            merge_sha: 'c'.repeat(40),
+            merged_sha: 'c'.repeat(40)
+          }
+        })
+      }),
+      gitRun: async (/** @type {string[]} */ args) => ({
+        code: 0,
+        stdout: args[0] === 'rev-parse' ? `${'d'.repeat(40)}\n` : '',
+        stderr: ''
+      }),
       spawn_impl: vi.fn()
     });
     const store = runtime.queueStore;
@@ -2359,7 +2386,13 @@ describe('ws worker cleanup retry', () => {
     store.moveToPrWait('', {
       bead_id: 'UI-root',
       attempt_id: 'att-root',
-      patch: { status: 'done' }
+      patch: {
+        status: 'done',
+        verify_result: /** @type {any} */ ({
+          pr_number: 1,
+          pr_url: 'https://github.com/o/r/pull/1'
+        })
+      }
     });
     store.enqueueCompletionIntent('', {
       root_bead_id: 'UI-root',

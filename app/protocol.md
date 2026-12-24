@@ -2049,6 +2049,19 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 응답은 `{ bead_id, retried, conflict, reason, force, queue }`이고 결과는
 [`force`](#기존-버튼의-강제-결과)에 있다. `queue`가 최신 상태다.
 
+정리는 작업 폴더와 브랜치를 지우므로, 정리로 이어지는 강제 조작(`cleanup.run`·
+`cleanup.skip`, 머지된 행의 `pass`·`skip`)은 먼저 GitHub PR이 행에 적힌 머지
+커밋으로 MERGED이고 그 커밋이 원격 base에 있는지 다시 읽는다. 결과는 단계
+`confirm:landing`에 남는다. 확인되지 않으면 결과 확정, 정리, Bead 닫기를 하지
+않고 `failed`와 사유(`pr_not_merged`, `not_in_base`, `merge_commit_mismatch`,
+`pr_read_failed:<원인>` 등)로 답한다.
+
+`cleanup.run`은 그 Bead의 열린 대화 기록을 정산한 뒤 정리를 잇는다. 멈춘 배포가
+그 뒤 성공했으면 base가 더 나아갔어도 배포하지 않고 남은 정리만 한다. 새로
+배포할 때는 지금 base 끝이 실패한 배포의 커밋을 포함해야 하고, 아니면
+`deployment_target_not_covering_failed`로 실패한다. 배포 작업을 지목한
+`repo_operation.run`도 같다.
+
 배포를 꺼 둔 저장소에서는 `cleanup.run`도 배포 스크립트를 실행하지 않고 정리만
 잇는다. 이때 `steps`에 `run:deploy <bead_id>`가 `skipped`,
 `deploy_opted_out`으로 남고 `skipped_checks`에도 `deploy_opted_out`이 들어가며,

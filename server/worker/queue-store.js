@@ -1174,9 +1174,10 @@
  */
 /**
  * @import {ResourceWait} from '../../types/worker-resources.js'
- * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', notices?:import('./manual-deploy-notifications.js').Notices, order:number, requested_at:number, execution_id:string|null, cancelled_at?:number, failure?:string,resource_wait?:ResourceWait,pressure_wait_ms?:number,pressure_reason?:string, forced?:true}} ManualDeployRequest
+ * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', notices?:import('./manual-deploy-notifications.js').Notices, order:number, requested_at:number, execution_id:string|null, cancelled_at?:number, failure?:string,resource_wait?:ResourceWait,pressure_wait_ms?:number,pressure_reason?:string, forced?:true, failed_target_sha?:string}} ManualDeployRequest
  * - `forced` goes ahead of a deployment whose end nobody confirmed, once the
- * deploy lock is free (worker-force-api §3 `run`).
+ * deploy lock is free (worker-force-api §3 `run`). `failed_target_sha` is the
+ * commit of the deployment it runs again; a base without it is not deployed.
  */
 /**
  * @typedef {Object} RepoOperation
@@ -9213,6 +9214,9 @@ function normalizeQueue(raw) {
           ...(row.failure ? { failure: row.failure } : {}),
           ...(row.forced === true
             ? { forced: /** @type {const} */ (true) }
+            : {}),
+          ...(isSha(row.failed_target_sha)
+            ? { failed_target_sha: String(row.failed_target_sha).toLowerCase() }
             : {})
         });
       }
@@ -16039,7 +16043,7 @@ export function createQueueStore(options = {}) {
      * Admission has no asynchronous gap and never takes either execution lock.
      *
      * @param {string} workspace
-     * @param {Pick<ManualDeployRequest,'repo_id'|'request_id'|'operation_id'|'placement'|'forced'>} input
+     * @param {Pick<ManualDeployRequest,'repo_id'|'request_id'|'operation_id'|'placement'|'forced'|'failed_target_sha'>} input
      */
     admitManualDeploy(workspace, input) {
       return applyUnconditional(workspace, (next) => {

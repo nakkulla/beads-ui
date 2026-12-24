@@ -19,7 +19,7 @@ import {
   noteCutDeployment,
   waitForTurn
 } from './executions.js';
-import { prActionsOf } from './pr-rows.js';
+import { prActionsOf, requireLanding } from './pr-rows.js';
 import { ForceFailure, ForceQueued, within } from './run.js';
 import { attemptsOf, executionGeneration } from './targets.js';
 
@@ -152,6 +152,7 @@ async function sayUndeployed(ctx, run, bead_id, result, from) {
  * @returns {Promise<'applied'|'started'>}
  */
 export async function continueCleanup(ctx, run, bead_id, options = {}) {
+  await requireLanding(ctx, run, bead_id);
   const from = cleanupStepOf(ctx.store.snapshot(ctx.workspace), bead_id);
   const cleaned = await run.step(
     `${options.again ? 'run' : 'continue'}:cleanup ${bead_id}`,
@@ -179,6 +180,20 @@ export async function continueCleanup(ctx, run, bead_id, options = {}) {
 }
 
 /**
+ * Whether a Bead's merged row is being cleaned up, so that a pass or a skip
+ * lets that cleanup go on.
+ *
+ * @param {Queue} queue
+ * @param {string} bead_id
+ */
+function inCleanup(queue, bead_id) {
+  const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
+  return (
+    !!row?.merge_sha && !!(row.cleanup_cursor || queue.cleanup_failed[bead_id])
+  );
+}
+
+/**
  * Let a Bead go on after a pass or a skip, wherever it stood on the result.
  *
  * @param {ForceContext} ctx
@@ -188,8 +203,7 @@ export async function continueCleanup(ctx, run, bead_id, options = {}) {
  */
 async function goOn(ctx, run, bead_id) {
   const queue = ctx.store.snapshot(ctx.workspace);
-  const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
-  if (row?.merge_sha && (row.cleanup_cursor || queue.cleanup_failed[bead_id])) {
+  if (inCleanup(queue, bead_id)) {
     return continueCleanup(ctx, run, bead_id);
   }
   const landing = stoppedLanding(queue, bead_id);
@@ -226,12 +240,23 @@ async function stopOn(ctx, bead_id, operation_id) {
 async function fixResult(ctx, run, operation_id, only) {
   const { action, request_id, actor, reason, skipped_checks } = ctx.request;
   await waitForTurn(ctx, run, { operation_id });
+  const queue = ctx.store.snapshot(ctx.workspace);
   const operation = /** @type {RepoOperation} */ (
-    ctx.store.snapshot(ctx.workspace).repo_operations[operation_id]
+    queue.repo_operations[operation_id]
   );
   const shared =
     only !== null &&
     operation.subjects.some((subject) => subject.bead_id !== only);
+  if (action !== 'fail') {
+    // Before the result is written, not only before the cleanup: the Worker
+    // reads a fixed result by itself, after a restart too, and would clean up
+    // on it.
+    for (const { bead_id } of operation.subjects) {
+      if ((only === null || bead_id === only) && inCleanup(queue, bead_id)) {
+        await requireLanding(ctx, run, bead_id);
+      }
+    }
+  }
   const fixed = await run.step(
     `${action}:repo_operation ${operation_id}`,
     async () => {

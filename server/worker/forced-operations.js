@@ -421,13 +421,17 @@ export function createForcedOperations(deps, own) {
    * same proof as a deployment asked for in the settings.
    *
    * @param {string} request_id
+   * @param {string|null} [failed_target_sha] - The commit of the deployment it
+   * runs again. The target is picked at the launch, which may come later, so it
+   * is checked against this there.
    * @returns {Promise<ForcedRun>}
    */
-  async function runDeploy(request_id) {
+  async function runDeploy(request_id, failed_target_sha = null) {
     const admitted = await own.requestManualDeploy({
       placement: 'front',
       request_id: forcedRunId(request_id),
-      forced: true
+      forced: true,
+      ...(failed_target_sha ? { failed_target_sha } : {})
     });
     if (!admitted.ok) {
       return { ok: false, code: admitted.reason };
@@ -583,7 +587,10 @@ export function createForcedOperations(deps, own) {
       return { ok: false, code: 'repo_operation_running' };
     }
     if (operation.kind === 'deploy') {
-      return runDeploy(request_id);
+      return runDeploy(
+        request_id,
+        operation.state === 'succeeded' ? null : operation.target_sha
+      );
     }
     if (!TERMINAL_STATES.has(operation.state)) {
       if (!operation.execution_hold) {

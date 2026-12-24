@@ -156,8 +156,10 @@ export async function removePr(ctx, run) {
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
+ * @param {{ landed_only?: boolean }} [options] - `landed_only` fails on what
+ * could not be confirmed and leaves the row where it is.
  */
-export async function settlePr(ctx, run) {
+export async function settlePr(ctx, run, { landed_only = false } = {}) {
   const bead_id = /** @type {string} */ (ctx.bead_id);
   const actions = prActionsOf(ctx);
   await clearTheWay(ctx, run, bead_id);
@@ -165,6 +167,9 @@ export async function settlePr(ctx, run) {
     'confirm:landing',
     async () => {
       const found = await actions.confirmLanding(bead_id);
+      if (!found.ok && landed_only) {
+        throw new ForceFailure(found.reason);
+      }
       return found.ok
         ? { data: { merge_sha: found.merge_sha } }
         : { result: 'unconfirmed', reason: found.reason };

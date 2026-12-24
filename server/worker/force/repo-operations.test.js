@@ -6,7 +6,12 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { cleanupSkip } from '../pr-failure-skip.js';
 import * as sharedFinish from '../shared-finish.js';
 import { HEAD_SHA, MERGE_SHA, stepsOf } from './force-attached-fixture.js';
-import { SESSION, attemptRecord, operationRecord } from './force-fixture.js';
+import {
+  SESSION,
+  attemptRecord,
+  conversationRecord,
+  operationRecord
+} from './force-fixture.js';
 import {
   DEPLOY_BLOB,
   JOB_BLOB,
@@ -249,7 +254,7 @@ describe('forced pass', () => {
     const answer = await force(onOperation('dep'), 'pass');
 
     expect(answer.outcome).toBe('applied');
-    expect(answer.steps[0]).toEqual({
+    expect(answer.steps).toContainEqual({
       step: 'pass:repo_operation dep',
       result: 'ok',
       reason: 'service_commit_unconfirmed'
@@ -346,6 +351,8 @@ describe('forced pass', () => {
     const answer = await force(onOperation('dep'), 'pass');
 
     expect(stepsOf(answer)).toEqual([
+      'confirm:landing UI-1 → ok',
+      'confirm:landing UI-2 → ok',
       'pass:repo_operation dep → ok',
       'pass:bead UI-1 → ok',
       'continue:cleanup UI-1 → ok',
@@ -573,29 +580,175 @@ describe('forced run', () => {
     expect(runs).toHaveLength(2);
   });
 
-  test('starts nothing for a cleanup whose stopped deployment succeeded since', async () => {
-    const { force, queue, runs, exit, att } = mergedRows();
-    await force(onCleanup('UI-1'), 'run');
-    await exit(1);
-    await vi.waitFor(() => expect(runs).toHaveLength(2));
-    await exit(1);
-    await vi.waitFor(() =>
-      expect(queue().cleanup_failed['UI-1']).toBeDefined()
-    );
-    await att.repoOperationCoordinator.ensureDeploy({
-      target_base: 'main',
-      target_sha: MERGE_SHA,
-      subjects: [{ bead_id: 'UI-1', merged_sha: MERGE_SHA }],
-      retry_authorized: true
+  test('runs a named deployment although the workspace turned deployment off', async () => {
+    const { force, runs } = mergedRows({
+      operations: (repo_id) => ({ dep: deployment(repo_id, FAILED) }),
+      queue: () => ({ repo_ops_opt_out: { verify: false, deploy: true } })
     });
-    await exit(0);
+
+    const answer = await force(onOperation('dep'), 'run');
+
+    expect(answer.outcome).toBe('started');
+    expect(runs.map((run) => run.kind)).toEqual(['deploy']);
+  });
+
+  test('deploys for a cleanup whose deployment has no confirmed end', async () => {
+    const { force, runs } = mergedRows({
+      operations: (repo_id) => ({ dep: deployment(repo_id, TIMED_OUT) })
+    });
 
     const answer = await force(onCleanup('UI-1'), 'run');
 
-    expect(answer.outcome).toBe('applied');
-    expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
-    expect(runs).toHaveLength(3);
+    expect(answer.outcome).toBe('started');
+    expect(runs.map((run) => run.kind)).toEqual(['deploy']);
   });
+
+  test.each([
+    [
+      'took the row over',
+      { result: { kind: 'takeover', line: '제가 이어 하겠습니다', at: 100 } }
+    ],
+    [
+      'reserved it for the Worker',
+      {
+        handoff: {
+          line: 'Worker가 이어 갑니다',
+          source: 'button',
+          reserved_at: 100,
+          target: { kind: 'cleanup', identity: 'UI-1' }
+        }
+      }
+    ]
+  ])(
+    'settles a conversation that %s before it runs the cleanup again',
+    async (_name, conversation) => {
+      const { force, queue } = mergedRows({
+        failed: { reason: 'script_failed', deploy_operation_id: 'dep' },
+        operations: (repo_id) => ({ dep: deployment(repo_id, FAILED) }),
+        queue: () => ({
+          interactive_sessions: {
+            'UI-1:resolve': conversationRecord({
+              bead_id: 'UI-1',
+              conversation: { stop: 'cleanup_failed', ...conversation }
+            })
+          }
+        })
+      });
+      const [open] = Object.values(queue().interactive_sessions);
+
+      const answer = await force(onCleanup('UI-1'), 'run');
+
+      expect(open.conversation).toMatchObject(conversation);
+      expect(stepsOf(answer)).toEqual([
+        'confirm:landing UI-1 → ok',
+        'clear:conversation_record → ok',
+        'run:cleanup UI-1 → ok'
+      ]);
+      expect(
+        queue().interactive_sessions['UI-1:resolve'].settled_at
+      ).not.toBeNull();
+    }
+  );
+
+  test.each([
+    ['a cleanup', onCleanup('UI-1'), FAILED, 'run:cleanup UI-1'],
+    ['a cleanup', onCleanup('UI-1'), TIMED_OUT, 'run:repo_operation dep'],
+    ['a deployment', onOperation('dep'), FAILED, 'run:repo_operation dep']
+  ])(
+    'does not deploy for %s when the base lost the commit that failed',
+    async (_name, target, fields, step) => {
+      const { force, queue, runs } = mergedRows({
+        failed: { reason: 'script_failed', deploy_operation_id: 'dep' },
+        operations: (repo_id) => ({
+          dep: deployment(repo_id, { ...fields, target_sha: LATER_SHA })
+        })
+      });
+      const stopped = queue().cleanup_failed['UI-1'];
+
+      const answer = await force(target, 'run');
+
+      expect(answer).toMatchObject({
+        outcome: 'failed',
+        failure: {
+          step,
+          reason: expect.stringContaining(
+            'deployment_target_not_covering_failed'
+          )
+        }
+      });
+      expect(runs).toEqual([]);
+      expect(queue().cleanup_failed['UI-1']).toEqual(stopped);
+    }
+  );
+
+  test('does not deploy when the base lost that commit while the request waited, across a restart', async () => {
+    const made = mergedRows({
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, { ...FAILED, target_sha: LATER_SHA })
+      })
+    });
+    made.repo.tip = LATER_SHA;
+    made.repo.lock_held = true;
+    const request_id = 'waits-for-the-lock';
+    const waited = await made.force(onOperation('dep'), 'run', { request_id });
+    const after = made.restart();
+    made.repo.tip = MERGE_SHA;
+    made.repo.lock_held = false;
+
+    await after.att.repoOperationCoordinator.reconcile(made.workspace);
+    await after.handler.drain();
+
+    expect(waited.outcome).toBe('queued');
+    expect(made.runs).toEqual([]);
+    expect(after.queue().force_requests[request_id]).toMatchObject({
+      outcome: 'failed',
+      failure: { reason: 'deployment_target_not_covering_failed' }
+    });
+  });
+
+  test('deploys the new end of the base when it contains the commit that failed', async () => {
+    const { force, runs, repo } = mergedRows({
+      failed: { reason: 'script_failed', deploy_operation_id: 'dep' },
+      operations: (repo_id) => ({ dep: deployment(repo_id, FAILED) })
+    });
+    repo.tip = LATER_SHA;
+
+    const answer = await force(onCleanup('UI-1'), 'run');
+
+    expect(answer.outcome).toBe('started');
+    expect(runs.map((run) => run.target_sha)).toEqual([LATER_SHA]);
+  });
+
+  test.each([
+    ['', MERGE_SHA],
+    [' and the base moved on', LATER_SHA]
+  ])(
+    'starts nothing for a cleanup whose stopped deployment succeeded since%s',
+    async (_name, tip) => {
+      const { force, queue, runs, exit, att, repo } = mergedRows();
+      await force(onCleanup('UI-1'), 'run');
+      await exit(1);
+      await vi.waitFor(() => expect(runs).toHaveLength(2));
+      await exit(1);
+      await vi.waitFor(() =>
+        expect(queue().cleanup_failed['UI-1']).toBeDefined()
+      );
+      await att.repoOperationCoordinator.ensureDeploy({
+        target_base: 'main',
+        target_sha: MERGE_SHA,
+        subjects: [{ bead_id: 'UI-1', merged_sha: MERGE_SHA }],
+        retry_authorized: true
+      });
+      await exit(0);
+      repo.tip = tip;
+
+      const answer = await force(onCleanup('UI-1'), 'run');
+
+      expect(answer.outcome).toBe('applied');
+      expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
+      expect(runs).toHaveLength(3);
+    }
+  );
 
   test('runs a job whose outcome is unknown and finishes the row', async () => {
     const { force, queue, runs, exit } = mergedRows({
@@ -648,6 +801,155 @@ describe('forced run', () => {
   });
 });
 
+describe('a forced cleanup without a confirmed landing', () => {
+  const failedDeploy = {
+    failed: { reason: 'script_failed', deploy_operation_id: 'dep' },
+    operations: (/** @type {string} */ repo_id) => ({
+      dep: deployment(repo_id, FAILED)
+    })
+  };
+  const failedVerify = {
+    declares: /** @type {('verify'|'deploy')[]} */ (['verify', 'deploy']),
+    failed: { reason: 'script_failed', verify_operation_id: 'ver' },
+    operations: (/** @type {string} */ repo_id) => ({
+      ver: verification(repo_id, {
+        ...FAILED,
+        subjects: [{ bead_id: 'UI-1', merged_sha: MERGE_SHA }],
+        target_sha: MERGE_SHA,
+        verify_head_sha: HEAD_SHA,
+        verify_head_shas: [HEAD_SHA],
+        verify_stage: 'post_merge'
+      })
+    })
+  };
+  const failedJob = {
+    cursor: 'post_merge_jobs',
+    jobs: ['move-data.sh'],
+    failed: { reason: 'script_failed' },
+    queue: jobQueue(FAILED)
+  };
+  const ONLY_UI_1 = {
+    kind: /** @type {const} */ ('bead'),
+    bead_id: 'UI-1',
+    operation_id: 'dep'
+  };
+
+  /** @param {Parameters<typeof mergedRows>[0]} input */
+  function observed(input) {
+    const made = mergedRows(input);
+    return {
+      ...made,
+      remove: vi.spyOn(made.att.worktree, 'removeCompleted')
+    };
+  }
+
+  test.each([
+    ['[배포 없이 정리]', failedDeploy, ONLY_UI_1, 'skip'],
+    ['a passed deployment', failedDeploy, onOperation('dep'), 'pass'],
+    ['a passed verification', failedVerify, onOperation('ver'), 'pass'],
+    ['a skipped job', failedJob, onOperation('job'), 'skip'],
+    ['a cleanup run again', failedDeploy, onCleanup('UI-1'), 'run'],
+    [
+      'a branch cleanup run again',
+      { cursor: 'branch_cleanup', failed: { reason: 'script_failed' } },
+      onCleanup('UI-1'),
+      'run'
+    ],
+    ['a cleanup left out', failedDeploy, onCleanup('UI-1'), 'skip']
+  ])(
+    'cleans nothing up after %s while the PR is open',
+    async (_name, input, target, action) => {
+      const { force, queue, beads, runs, remove } = observed({
+        ...input,
+        prs: { 7: { head_ref: 'UI-1' } }
+      });
+
+      const answer = await force(target, action);
+
+      expect(answer).toMatchObject({
+        outcome: 'failed',
+        failure: {
+          step: expect.stringMatching(/^confirm:landing/),
+          reason: 'pr_not_merged'
+        }
+      });
+      expect(remove).not.toHaveBeenCalled();
+      expect(runs).toEqual([]);
+      expect(beads['UI-1'].status).toBe('resolved');
+      expect(queue().pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
+    }
+  );
+
+  test('leaves no result behind that would clean up after a restart', async () => {
+    const made = mergedRows({
+      operations: (repo_id) => ({ dep: deployment(repo_id, TIMED_OUT) }),
+      prs: { 7: { head_ref: 'UI-1' } }
+    });
+
+    const answer = await made.force(onOperation('dep'), 'pass');
+    const after = made.restart();
+    const remove = vi.spyOn(after.att.worktree, 'removeCompleted');
+    await after.att.prActions.resumeRepoOperations();
+
+    expect(stepsOf(answer)).toEqual(['confirm:landing UI-1 → failed']);
+    expect(after.queue().repo_operations.dep.forced_subjects).toBeUndefined();
+    expect(remove).not.toHaveBeenCalled();
+    expect(after.queue().pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
+  });
+
+  test('says the merge commit is not on the remote base', async () => {
+    const { force, repo, remove } = observed(failedDeploy);
+    repo.tip = HEAD_SHA;
+
+    const answer = await force(ONLY_UI_1, 'skip');
+
+    expect(answer.failure).toEqual({
+      step: 'confirm:landing UI-1',
+      reason: 'not_in_base'
+    });
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  test('says why GitHub could not be read', async () => {
+    const { force, remove } = observed({ ...failedDeploy, prs: {} });
+
+    const answer = await force(ONLY_UI_1, 'skip');
+
+    expect(answer.failure).toEqual({
+      step: 'confirm:landing UI-1',
+      reason: 'pr_read_failed:gh_failed'
+    });
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  test('cleans nothing up when GitHub names another merge commit than the row', async () => {
+    const { force, remove } = observed({
+      queue: () => ({
+        pr_wait: [
+          {
+            bead_id: 'UI-1',
+            added_at: 1,
+            pr_url: 'https://github.com/example/repo/pull/7',
+            head_ref: 'UI-1',
+            merge_sha: HEAD_SHA,
+            cleanup_cursor: 'branch_cleanup',
+            cleanup_target_sha: MERGE_SHA,
+            cleanup_head_sha: HEAD_SHA
+          }
+        ]
+      })
+    });
+
+    const answer = await force(onCleanup('UI-1'), 'run');
+
+    expect(answer.failure).toEqual({
+      step: 'confirm:landing UI-1',
+      reason: 'merge_commit_mismatch'
+    });
+    expect(remove).not.toHaveBeenCalled();
+  });
+});
+
 describe('forced cleanup where deployment is turned off', () => {
   const OPTED_OUT = () => ({
     repo_ops_opt_out: { verify: false, deploy: true }
@@ -675,6 +977,7 @@ describe('forced cleanup where deployment is turned off', () => {
       expect(runs).toEqual([]);
       expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
       expect(answer.steps).toEqual([
+        { step: 'confirm:landing UI-1', result: 'ok' },
         UNDEPLOYED,
         { step: 'run:cleanup UI-1', result: 'ok' }
       ]);
@@ -715,7 +1018,10 @@ describe('forced cleanup where deployment is turned off', () => {
 
     expect(runs.map((run) => run.kind)).toEqual(['verify']);
     expect(answer.outcome).toBe('started');
-    expect(stepsOf(answer)).toEqual(['run:cleanup UI-1 → ok']);
+    expect(stepsOf(answer)).toEqual([
+      'confirm:landing UI-1 → ok',
+      'run:cleanup UI-1 → ok'
+    ]);
     expect(answer.skipped_checks).not.toContain('deploy_opted_out');
     expect(answer.line).toBe(
       '시작했습니다 · 배포를 꺼 둔 저장소라 배포 없이 정리합니다'
@@ -753,7 +1059,10 @@ describe('forced cleanup where deployment is turned off', () => {
     const answer = await force(onCleanup('UI-1'), 'run');
 
     expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
-    expect(stepsOf(answer)).toEqual(['run:cleanup UI-1 → ok']);
+    expect(stepsOf(answer)).toEqual([
+      'confirm:landing UI-1 → ok',
+      'run:cleanup UI-1 → ok'
+    ]);
     expect(answer.skipped_checks).not.toContain('deploy_opted_out');
   });
 });

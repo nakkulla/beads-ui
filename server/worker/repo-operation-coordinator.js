@@ -5680,8 +5680,9 @@ export function createRepoOperationCoordinator(deps) {
    * Explicit settings confirmations only. The queue store is a synchronous
    * writer, so the final duplicate check and the durable insert need no lock.
    *
-   * @param {{placement?:'front'|'normal',request_id?:string,forced?:boolean}} [input]
-   * - `forced` goes past an unconfirmed predecessor (worker-force-api §3).
+   * @param {{placement?:'front'|'normal',request_id?:string,forced?:boolean,failed_target_sha?:string}} [input]
+   * - `forced` goes past an unconfirmed predecessor (worker-force-api §3), and
+   * `failed_target_sha` is the commit that one tried to deploy.
    * @returns {Promise<{ok:boolean, operation_id?:string, reason?:string}>}
    */
   async function requestManualDeploy(input = {}) {
@@ -5736,7 +5737,10 @@ export function createRepoOperationCoordinator(deps) {
           operation_id,
           request_id,
           placement,
-          ...(input.forced ? { forced: /** @type {const} */ (true) } : {})
+          ...(input.forced ? { forced: /** @type {const} */ (true) } : {}),
+          ...(input.failed_target_sha
+            ? { failed_target_sha: input.failed_target_sha }
+            : {})
         }).ok
       ) {
         refreshNotices();
@@ -5800,6 +5804,21 @@ export function createRepoOperationCoordinator(deps) {
       const ancestry = await manualAncestryVerdict(target_sha);
       if (ancestry !== 'allowed') {
         return fail(ancestry);
+      }
+      if (request.failed_target_sha) {
+        // A base taken back, or replaced by another line, no longer contains
+        // the commit whose deployment is run again.
+        const covers = await ancestryStatus(
+          request.failed_target_sha,
+          target_sha
+        );
+        if (covers !== 'ancestor') {
+          return fail(
+            covers === 'unknown'
+              ? 'target_unresolved'
+              : 'deployment_target_not_covering_failed'
+          );
+        }
       }
       if (operationBlocked(store.snapshot(workspace), id)) {
         return;

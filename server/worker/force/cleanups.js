@@ -6,12 +6,14 @@
  * @import { ForceRun } from './run.js'
  */
 import { clearDiscard } from './beads.js';
+import { clearConversations } from './conversations.js';
 import {
   cleanupStepOf,
   coordinatorOf,
   operationLive,
   waitForTurn
 } from './executions.js';
+import { requireLanding } from './pr-rows.js';
 import { settlePr } from './pr-waits.js';
 import { continueCleanup, runAgain } from './repo-operations.js';
 import { ForceFailure } from './run.js';
@@ -31,14 +33,18 @@ export async function runCleanupAgain(ctx, run) {
     // A restart or a wait came between; the run this request made is there.
     return runAgain(ctx, run, bead_id);
   }
-  await clearDiscard(ctx, run, bead_id);
-  const queue = ctx.store.snapshot(ctx.workspace);
+  const before = ctx.store.snapshot(ctx.workspace);
   // This workspace may have turned deployment off, which holds here too: the
   // cleanup goes on without one and says so.
-  const undeployed = queue.repo_ops_opt_out.deploy;
+  const undeployed = before.repo_ops_opt_out.deploy;
   await waitForTurn(ctx, run, {
-    deploys: !undeployed && cleanupStepOf(queue, bead_id) === 'repo_operations'
+    deploys: !undeployed && cleanupStepOf(before, bead_id) === 'repo_operations'
   });
+  // A request that cannot go on leaves the discard and the conversation alone.
+  await requireLanding(ctx, run, bead_id);
+  await clearDiscard(ctx, run, bead_id);
+  await clearConversations(ctx, run, bead_id);
+  const queue = ctx.store.snapshot(ctx.workspace);
   for (const [operation_id, operation] of Object.entries(
     queue.repo_operations
   )) {
@@ -74,11 +80,12 @@ export async function runCleanupAgain(ctx, run) {
 
 /**
  * Leave out what is left of the cleanup and finish the row, on the same
- * confirmation as [완료로 내리기].
+ * confirmation as [완료로 내리기]. Without it the request fails instead of
+ * taking the row down: what was asked is to finish the cleanup.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
  */
 export function skipCleanup(ctx, run) {
-  return settlePr(ctx, run);
+  return settlePr(ctx, run, { landed_only: true });
 }

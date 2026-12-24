@@ -4,6 +4,7 @@
  * next PR scan from drawing it back.
  *
  * @import { ForceContext } from './handler.js'
+ * @import { ForceRun } from './run.js'
  */
 import { resolvePrRef } from '../pr-poller.js';
 import { ForceFailure } from './run.js';
@@ -19,6 +20,32 @@ export function prActionsOf(ctx) {
     throw new ForceFailure('worker_not_attached');
   }
   return actions;
+}
+
+/**
+ * Read again that a row's PR is merged as the commit the row recorded and that
+ * the commit is on the remote base, before a cleanup is started for it
+ * (UI-ttvg-2). A cleanup deletes the worktree and the branch, so a landing that
+ * cannot be confirmed ends the request: nothing is cleaned up and the Bead
+ * stays open.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ */
+export async function requireLanding(ctx, run, bead_id) {
+  await run.step(`confirm:landing ${bead_id}`, async () => {
+    const found = await prActionsOf(ctx).confirmLanding(bead_id);
+    if (!found.ok) {
+      throw new ForceFailure(found.reason);
+    }
+    const recorded = ctx.store
+      .snapshot(ctx.workspace)
+      .pr_wait.find((row) => row.bead_id === bead_id)?.merge_sha;
+    if (recorded && recorded !== found.merge_sha) {
+      throw new ForceFailure('merge_commit_mismatch');
+    }
+  });
 }
 
 /**
