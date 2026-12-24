@@ -1,10 +1,22 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { registerWorkspace } from '../registry-watcher.js';
+import { agySlotDigest } from '../worker/agy-active-account.js';
+import {
+  __resetWorkerRuntimeForTest,
+  getWorkerRuntime
+} from '../worker/runtime.js';
+import { queueFilePath } from '../worker/state-paths.js';
 import {
   __resetCacheForTest,
   agyConversationOpen,
   createAgyUsageHandler,
   invalidateCache,
   parseAgyAuthList,
+  readAgyWorker,
   runAgyCredentialChange
 } from './agy-usage.js';
 
@@ -139,7 +151,7 @@ function fakeResponse() {
 }
 
 /**
- * @param {{ usage?: any, list?: any, now?: () => number, read_at?: () => number }} [options]
+ * @param {{ usage?: any, list?: any, now?: () => number, read_at?: () => number, isolation?: () => Promise<boolean>, readWorker?: typeof readAgyWorker }} [options]
  */
 function usageHarness(options = {}) {
   const readUsage = vi.fn(async () =>
@@ -159,11 +171,14 @@ function usageHarness(options = {}) {
   const handler = createAgyUsageHandler({
     readUsage,
     listAccounts,
-    now: options.now || (() => NOW)
+    now: options.now || (() => NOW),
+    isolation: options.isolation,
+    readWorker: options.readWorker
   });
-  async function get() {
+  /** @param {Record<string, string>} [query] */
+  async function get(query = {}) {
     const res = fakeResponse();
-    await handler(/** @type {any} */ ({}), res, () => {});
+    await handler(/** @type {any} */ ({ query }), res, () => {});
     return res;
   }
   return { get, readUsage, listAccounts };
@@ -586,6 +601,167 @@ describe('GET /api/agy-usage', () => {
     const res = await h.get();
 
     expect(res.body.ageSeconds).toBe(90);
+  });
+
+  test('reports isolated logins on a fresh list answer too', async () => {
+    const h = usageHarness({ isolation: async () => true });
+
+    const res = await h.get({ fresh: '1' });
+
+    expect(res.body.capabilities.isolated_login).toBe(true);
+  });
+});
+
+describe('Worker state on the agy usage rows (UI-3drb)', () => {
+  const ONE = '/tmp/example-workspace/agy-usage-one';
+  const TWO = '/tmp/example-workspace/agy-usage-two';
+  const MODEL = 'gemini-4-neon-high';
+  const RESETS_AT = NOW + 3_600_000;
+  const SPARE = agySlotDigest(authList().slots[1]);
+  let home = '';
+
+  beforeEach(() => {
+    home = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-agy-usage-'));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('XDG_STATE_HOME', path.join(home, 'state'));
+    __resetWorkerRuntimeForTest();
+    registerWorkspace({ path: ONE, database: '' });
+    registerWorkspace({ path: TWO, database: '' });
+  });
+
+  afterEach(() => {
+    __resetWorkerRuntimeForTest();
+    vi.unstubAllEnvs();
+    removeTempDir(home);
+  });
+
+  /**
+   * @param {Partial<import('../worker/provider-holds.js').GlobalProviderTarget>} [patch]
+   */
+  function enterHold(patch = {}) {
+    getWorkerRuntime().queueStore.providerHolds.enter({
+      runner: 'agy',
+      origin: ONE,
+      target: {
+        kind: 'usage_limit',
+        model: MODEL,
+        account: SPARE,
+        detail: 'usage_limit',
+        resets_at: RESETS_AT,
+        ...patch
+      }
+    });
+  }
+
+  /**
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {Partial<import('../worker/queue-store.js').Attempt>} [patch]
+   */
+  function addAttempt(workspace, attempt_id, patch = {}) {
+    const store = getWorkerRuntime().queueStore;
+    store.appendAttempt(workspace, {
+      expected_revision: store.snapshot(workspace).revision,
+      attempt: { attempt_id, bead_id: `B-${attempt_id}` }
+    });
+    store.updateAttempt(workspace, {
+      attempt_id,
+      patch: {
+        status: 'running',
+        runner: 'claude',
+        agy_account: 'spare@gmail.test',
+        agy_isolated: true,
+        ...patch
+      }
+    });
+  }
+
+  /** @param {any} res */
+  function workerOf(res) {
+    return res.body.accounts.map((/** @type {any} */ row) => row.worker);
+  }
+
+  test('carries the holds and pinned runs of each slot account', async () => {
+    enterHold();
+    addAttempt(ONE, 'parent');
+    addAttempt(TWO, 'leaf', { runner: 'agy' });
+    addAttempt(TWO, 'ended', { status: 'done' });
+    addAttempt(TWO, 'shared', { runner: 'agy', agy_isolated: false });
+    const h = usageHarness({ readWorker: readAgyWorker });
+
+    const res = await h.get();
+
+    expect(workerOf(res)).toEqual([
+      { holds: [], pinned_runs: 0 },
+      {
+        holds: [
+          {
+            kind: 'usage_limit',
+            model: MODEL,
+            resets_at: RESETS_AT,
+            next_probe_at: null
+          }
+        ],
+        pinned_runs: 2
+      }
+    ]);
+  });
+
+  test('tells a login hold from an outage', async () => {
+    enterHold({ kind: 'outage', detail: 'credential' });
+    enterHold({ kind: 'outage', detail: 'overloaded', model: 'gemini-4-pro' });
+    const h = usageHarness({ readWorker: readAgyWorker });
+
+    const res = await h.get();
+
+    expect(
+      workerOf(res)[1].holds.map((/** @type {any} */ hold) => hold.kind)
+    ).toEqual(['credential', 'outage']);
+  });
+
+  test('leaves out a hold that names no single saved slot', async () => {
+    enterHold({ kind: 'outage', detail: 'overloaded', account: null });
+    enterHold({ account: 'agy:active' });
+    enterHold({ account: 'c'.repeat(64) });
+    const h = usageHarness({ readWorker: readAgyWorker });
+
+    const res = await h.get();
+
+    expect(
+      workerOf(res).map((/** @type {any} */ worker) => worker.holds)
+    ).toEqual([[], []]);
+  });
+
+  test('answers as before when a registered queue cannot be read', async () => {
+    enterHold();
+    fs.mkdirSync(path.dirname(queueFilePath(TWO)), { recursive: true });
+    fs.writeFileSync(queueFilePath(TWO), '{');
+    const plain = await usageHarness().get();
+    __resetCacheForTest();
+
+    const res = await usageHarness({ readWorker: readAgyWorker }).get();
+
+    expect(res.body).toEqual(plain.body);
+  });
+
+  test('reads the Worker state again while the usage answer is cached', async () => {
+    const h = usageHarness({ readWorker: readAgyWorker });
+    await h.get();
+    enterHold();
+
+    const res = await h.get();
+
+    expect(h.readUsage).toHaveBeenCalledTimes(1);
+    expect(workerOf(res)[1].holds).toHaveLength(1);
+  });
+
+  test('carries the Worker state on a fresh list answer', async () => {
+    enterHold();
+    const h = usageHarness({ readWorker: readAgyWorker });
+
+    const res = await h.get({ fresh: '1' });
+
+    expect(workerOf(res)[1].holds).toHaveLength(1);
   });
 });
 

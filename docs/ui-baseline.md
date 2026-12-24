@@ -272,10 +272,24 @@ B04의 완료 카드에는 제목 아래에 선행과 열린 후속을 표시한
 
 ### 설정과 계정
 
+E14의 agy 계정 줄에는 상태 글 자리에 Worker 보류의 모델과 다음 확인 시각, 그
+계정에 고정된 실행 수를 글로 표시한다. 좁은 폭에서는 줄을 넘기고, 읽지 못했거나
+없는 줄은 그리지 않는다. 계정별 실행을 쓸 수 있으면 활성 자리의 표지는 ‘머신
+로그인’이고 창 아래 안내도 그에 맞춘다. 사용량 창을 닫으면 원래 화면으로
+돌아간다. `app/views/usage-meter.test.js`의
+`draws each Worker hold of an agy account with its next check`,
+`draws how many Worker runs use an agy account`로 확인한다. Claude·Codex 창의
+표지와 안내는 그대로다.
+
+E02의 전환 기준은 방식이 전환이고 「기준 사용」이 꺼진 구간에만 끈 뜻을 그 칸
+옆에 적는다. 좁은 폭에서는 칸 아래로 줄을 바꾼다.
+`app/views/settings-dialog/execution-pane.test.js`의
+`explains an unused threshold only where the repo switches`로 확인한다.
+
 | ID  | 진입 주소와 기능   | 대상                      | 표시 조건과 권한                                   | 성공                          | 실패·제한                                      | 새 위치 (작업)           | 복귀 | 보존 검사                                                                                                                  |
 | --- | ------------------ | ------------------------- | -------------------------------------------------- | ----------------------------- | ---------------------------------------------- | ------------------------ | ---- | -------------------------------------------------------------------------------------------------------------------------- |
 | E01 | S 실행             | 대상 저장소               | 총괄·위임 구현과 리뷰어·추론 강도의 auto           | 바뀐 값만 전송                | 거절 시 초안과 사유 유지                       | 빠른 프리셋·실행 세부    | S    | `app/views/settings-dialog/index.test.js` sends only the changed key when a session default is edited                      |
-| E02 | S 계정             | 대상 저장소               | 계정과 한도 정책 조회 후 변경                      | 기본 계정 저장                | 쓸 수 없는 계정은 실행 차단 표시               | 빠른 기본 계정·계정 세부 | S    | `app/views/settings-dialog/execution-pane.test.js` banners an unusable layer as a blocked dispatch                         |
+| E02 | S 계정             | 대상 저장소               | 계정과 한도 정책 조회 후 변경                      | 기본 계정 저장·기준 안내      | 쓸 수 없는 계정은 실행 차단 표시               | 빠른 기본 계정·계정 세부 | S    | `app/views/settings-dialog/execution-pane.test.js` banners an unusable layer as a blocked dispatch                         |
 | E03 | S 저장소           | 대상 저장소               | 동시 실행 수·직렬 레인 수, 선언이 있으면 검증·배포 | 자동 해소 세션 선택·수동 열기 | 선언 없으면 관련 조작 숨김                     | 타임라인·저장소 세부     | S    | `app/views/settings-dialog/index.test.js` refreshes the selected repository on automatic resolution conflict               |
 | E04 | S 표시             | 연결 저장소               | 현재 연결된 대상에서만                             | 칩과 라벨 정책 변경           | 다른 대상은 연결 위치 안내                     | 저장소 표시              | S    | `app/views/settings-dialog/index.test.js` names the connected repository for any other target                              |
 | E05 | S 활성 계정        | 서버 전체                 | 기기 로그인 상태 확인                              | 서비스별 전환 정책 표시       | 읽기 실패는 미확인                             | 전체 설정 활성 계정      | S    | `app/views/settings-dialog/index.test.js` draws one active-login auto-switch group per runner on 활성 계정                 |
@@ -287,7 +301,7 @@ B04의 완료 카드에는 제목 아래에 선행과 열린 후속을 표시한
 | E11 | S 자동 후보        | 러너별 일반·심층·최고난도 | 확인된 역할과 범위만                               | 편집한 러너의 후보 저장       | 숨긴 후보의 기존 저장값 유지                   | 모델 자동 후보·제외      | S    | `app/views/settings-dialog/auto-pool-section.test.js` hides hidden models but keeps a stored one                           |
 | E12 | S 대상 변경        | 한 저장소에서 다른 곳     | 저장하지 않은 편집 존재                            | 기존판은 미저장 입력을 버림   | 늦은 응답이 새 대상에 섞이지 않음              | 대상 변경 전 입력 확인   | S    | `app/views/settings-dialog/index.test.js` drops unsaved input when the target changes                                      |
 | E13 | I 실행 지정        | 개별 이슈                 | 공개된 설정 키만                                   | 이슈 고정값을 단계별로 전송   | 지원하지 않는 저장값은 비호환 표시             | 상세 실행 지정           | I    | `app/views/detail-panel/exec-settings.test.js` each editable key emits its own mutation                                    |
-| E14 | G 사용량·로그인    | 기기 계정                 | 전환 직전 대상 확인                                | 로그인과 사용량 표시          | 계정이 바뀌면 이전 전환 확인 취소              | 전체 설정 계정·비용      | G    | `app/views/usage-meter.test.js` drops the switch confirm when a refresh puts another account at its number                 |
+| E14 | G 사용량·로그인    | 기기 계정                 | 전환 직전 대상 확인                                | 로그인·사용량·Worker 상태     | 계정이 바뀌면 이전 전환 확인 취소              | 전체 설정 계정·비용      | G    | `app/views/usage-meter.test.js` drops the switch confirm when a refresh puts another account at its number                 |
 | E15 | S 공통 Worker 주소 | 서버 전체                 | 읽은 판본을 바탕으로 저장                          | 공통 주소 저장                | 충돌 시 입력 보존                              | 운영 세부 설정           | S    | `app/views/settings-dialog/worker-url-section.test.js` saves a typed origin under the revision it read                     |
 | E16 | S 크레딧 사용      | 서버 전체                 | 사용 가능한 계정 설정                              | 전체 저장소에 적용            | 개별 저장소 전용으로 오인하지 않도록 범위 표시 | 전체 계정 비용 안내      | S    | `app/views/settings-dialog/bulk-pane.test.js` labels the credit section as applying to every repository                    |
 

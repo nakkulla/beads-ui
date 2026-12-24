@@ -346,6 +346,18 @@ describe('createLimitPolicySection (UI-giog §4.5, UI-32oq §4.1)', () => {
     ).toBe(false);
   });
 
+  test('explains an unused threshold only for a runner whose auto switch is on', async () => {
+    const { host } = await mount({ claude: entry(true), codex: entry(false) });
+
+    const explained = ['claude', 'codex'].filter((runner) =>
+      el(host, `[data-limit-preempt-row="${runner}"]`).textContent?.includes(
+        '끄면 한도에 닿은 뒤에 전환'
+      )
+    );
+
+    expect(explained).toEqual(['claude']);
+  });
+
   test('sends the auto switch click as a per-runner patch against the revision', async () => {
     const { host, calls } = await mount();
 

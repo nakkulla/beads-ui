@@ -18610,7 +18610,9 @@ export function createQueueStore(options = {}) {
             continue;
           }
           if (member.runner === 'agy' && member.cross_runner && review) {
-            if (review.codex_review && !heldLimitLeaf(next, attempt_id)) {
+            // A parent a successor, ✕ or a stop already ended only loses its
+            // record: a wait written here would stand on the board again.
+            if (!heldLimitLeaf(next, attempt_id)) {
               continue;
             }
             next.attempts[attempt_id] = makeAttempt({
