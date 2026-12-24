@@ -3265,6 +3265,16 @@ describe('views/worker', () => {
     expect(message).toBe('이미 열려 있습니다 · dev:resolve-X1');
   });
 
+  test.each(['resume_reserved', 'already_resumed'])(
+    'says in words why a conversation lost to a Worker resume: %s',
+    (reason) => {
+      const message = resolveSessionToast({ launched: false, reason });
+
+      expect(message).not.toContain(reason);
+      expect(message).toMatch(/재개|이어/);
+    }
+  );
+
   test('resumes a provider recovery from its Worker exit without a conversation handoff', async () => {
     const transport = vi.fn().mockResolvedValue({ resumed: true });
     const mount = mountAttemptTiles(

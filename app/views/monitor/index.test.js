@@ -2924,7 +2924,7 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
     );
 
     expect(document.querySelector('.toast')?.textContent).toBe(
-      '이어하기 거부: no_session_id'
+      '이어하기 거부: no_session_id — 다시 시도하거나 세션에서 이어가 주세요'
     );
   });
 

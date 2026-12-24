@@ -11,6 +11,7 @@
  * @import { ForceRun } from './run.js'
  */
 import { isImplementationAttempt } from '../../../app/utils/active-attempts.js';
+import { humanResumeOf } from '../wait-judgment.js';
 import {
   endAttempts,
   releaseExternalWait,
@@ -192,6 +193,23 @@ async function startedBefore(ctx, run) {
 }
 
 /**
+ * The stop this request was first judged on, from its own record. A request
+ * run again after a restart answers for that stop alone: the same attempt can
+ * have gone on and stopped on something else since.
+ *
+ * @param {ForceRun} run
+ * @returns {{ stop_id: string, stopped: string }|null}
+ */
+function pinnedStop(run) {
+  const data = run.record.steps.find(
+    (step) => typeof step.data?.stop_id === 'string'
+  )?.data;
+  return data
+    ? { stop_id: String(data.stop_id), stopped: String(data.stopped) }
+    : null;
+}
+
+/**
  * Continue the newest attempt of a line now, or take the person back to the
  * question it stands on.
  *
@@ -205,9 +223,17 @@ async function continueAttempt(ctx, run, attempt_id) {
     return 'started';
   }
   const bead_id = /** @type {string} */ (ctx.bead_id);
+  const queue = ctx.store.snapshot(ctx.workspace);
+  const pinned = pinnedStop(run);
+  if (pinned) {
+    if (!queue.attempts[pinned.stopped]) {
+      throw new ForceFailure('attempt_not_found');
+    }
+    await clearDiscard(ctx, run, bead_id);
+    return resumeNow(ctx, run, queue.attempts[pinned.stopped], pinned.stop_id);
+  }
   // The attempt a person points at may already have been continued. Its newest
   // continuation is the one there is to go on with.
-  const queue = ctx.store.snapshot(ctx.workspace);
   let current = queue.attempts[attempt_id];
   for (let next = current; next; ) {
     current = next;
@@ -219,6 +245,24 @@ async function continueAttempt(ctx, run, attempt_id) {
   }
   if (!current) {
     throw new ForceFailure('attempt_not_found');
+  }
+  // A stop a person may continue asks nothing (UI-npf7 §8): it goes on by the
+  // resume its own button calls, which still checks the owner, the work folder,
+  // the prerequisites and the original conversation. A conversation already
+  // open on it holds the session, so the person is taken there.
+  const stop =
+    !ctx.store.humanWaitBlocked(ctx.workspace, bead_id) &&
+    !(queue.interactive_sessions[`${bead_id}:inquiry`]?.settled_at === null) &&
+    humanResumeOf(current, queue);
+  if (stop) {
+    const { stop_id } = stop;
+    // Named before anything is awaited, so what happens meanwhile, a restart
+    // included, never turns this request on to another stop.
+    await run.step(`stop:attempt ${current.attempt_id}`, () => ({
+      data: { stop_id, stopped: current.attempt_id }
+    }));
+    await clearDiscard(ctx, run, bead_id);
+    return resumeNow(ctx, run, current, stop_id);
   }
   const question = await openQuestion(ctx, current);
   if (question !== null) {
@@ -237,21 +281,53 @@ async function continueAttempt(ctx, run, attempt_id) {
   await clearDiscard(ctx, run, bead_id);
   await clearConversations(ctx, run, bead_id);
   await releaseExternalWait(ctx, run, current);
+  return resumeNow(ctx, run, current);
+}
+
+/**
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {Attempt} current
+ * @param {string} [stop_id] - The stop a person may continue it from.
+ * @returns {Promise<'applied'|'started'>}
+ */
+async function resumeNow(ctx, run, current, stop_id) {
+  /** @type {string|undefined} */
+  let pending;
+  let already = false;
   await run.step(`resume:attempt ${current.attempt_id}`, async () => {
     const resumed = await schedulerOf(ctx, 'forceResume').forceResume(
       ctx.workspace,
       current.attempt_id,
-      ctx.request.request_id
+      ctx.request.request_id,
+      ...(stop_id ? [stop_id] : [])
     );
     if (!resumed.ok) {
       throw new ForceFailure(resumed.reason);
     }
+    if (resumed.already) {
+      already = true;
+      return { result: 'skipped', reason: 'already_resumed' };
+    }
+    pending = resumed.pending;
     return {
       ...(resumed.fresh ? { reason: `started_again:${resumed.fresh}` } : {}),
       data: { attempt_id: resumed.attempt_id }
     };
   });
-  return 'started';
+  if (already) {
+    run.note('이미 이어진 작업입니다');
+    return 'applied';
+  }
+  if (!pending) {
+    return 'started';
+  }
+  run.note(
+    pending === 'slot_wait'
+      ? '재개를 예약했습니다 · 자리가 나면 이어집니다'
+      : '재개를 예약했습니다 · 확인되면 이어집니다'
+  );
+  return 'applied';
 }
 
 /**

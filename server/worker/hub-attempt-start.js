@@ -6,6 +6,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { runShell } from '../bd.js';
+import { withoutGrantText } from './grant-text.js';
 import {
   ATTEMPT_PANE_MARKER,
   hubRecordAbsent,
@@ -372,7 +373,7 @@ function interactiveSource(file, offset, onLine) {
           }
           records =
             spec.runner === 'agy'
-              ? agyTranscriptEvents(raw)
+              ? agyTranscriptEvents(raw).map(withoutGrantText)
               : adapter.project(line);
         } catch {
           return;

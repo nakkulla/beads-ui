@@ -11,10 +11,15 @@
  * `custom_tool_call` may sit below the snapshot boundary while its output
  * arrives as a live append, and only shared pairing state can still name the
  * command that produced it.
+ *
+ * No event shows the text of a permission a person gave a stopped Worker
+ * (UI-npf7): the run log and the drawer are both made here. Whoever judges a
+ * turn by its prompt reads the session file itself.
  */
 import { isDelegationMonitorSchema } from '../../app/utils/transcript-lines.js';
 import { toolIntent } from '../../app/views/worker/activity-label.js';
 import { debug } from '../logging.js';
+import { withoutGrantText } from './grant-text.js';
 import { claudeTaskNotification } from './runner/claude-task-notification.js';
 
 const log = debug('worker:session-ref-transcript');
@@ -412,10 +417,10 @@ export function createSessionRefTranscript(provider, options = {}) {
   const seen_messages = new Set();
 
   /**
-   * @param {string} line - One raw JSONL line of the session file.
-   * @returns {unknown[]} Zero or more runner-shaped events.
+   * @param {string} line
+   * @returns {unknown[]}
    */
-  function project(line) {
+  function eventsOf(line) {
     if (typeof line !== 'string' || line.trim().length === 0) {
       return [];
     }
@@ -486,7 +491,13 @@ export function createSessionRefTranscript(provider, options = {}) {
     return [];
   }
 
-  return { project };
+  return {
+    /**
+     * @param {string} line - One raw JSONL line of the session file.
+     * @returns {unknown[]} Zero or more runner-shaped events.
+     */
+    project: (line) => eventsOf(line).map(withoutGrantText)
+  };
 }
 
 /**

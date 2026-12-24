@@ -9038,6 +9038,29 @@ describe('대기 카드 표면 정리 2차 (UI-0bvr)', () => {
     );
   });
 
+  test('says a stop in words in the summary item line', () => {
+    render(
+      blockedSummaryTemplate([
+        {
+          root_dir: '/repo',
+          wait_reasons: [
+            {
+              .../** @type {any} */ (prerequisiteOf('A-1', [])),
+              kind: 'recovery',
+              headline: '대기 · recovery:authority',
+              verdict: 'action_required'
+            }
+          ]
+        }
+      ]),
+      mount
+    );
+
+    expect(mount.querySelector('.wait-summary__item')?.textContent).toContain(
+      '승인 범위 밖의 허락이 필요해 멈춤'
+    );
+  });
+
   test('counts the prerequisites after the first in the item line', () => {
     render(
       blockedSummaryTemplate([

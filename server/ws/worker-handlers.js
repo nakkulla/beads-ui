@@ -324,7 +324,10 @@ import {
   normalizeUsageLegs,
   readAttemptUsageReceipts
 } from '../worker/usage-receipts.js';
-import { unresolvedTakeoverJob } from '../worker/wait-judgment.js';
+import {
+  judgeHumanResume,
+  unresolvedTakeoverJob
+} from '../worker/wait-judgment.js';
 import { branchForBead, createWorktreeManager } from '../worker/worktree.js';
 import {
   WORKSPACE_ACCOUNTS_KV_KEY,
@@ -9516,7 +9519,11 @@ export async function handleWorkerAttemptStop(ws, req) {
 
 /**
  * Handle `worker-attempt-resume`. Payload:
- * `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override?, restart? }`.
+ * `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, stop_id?, grant?, exec_override?, restart? }`.
+ * `stop_id` names the stop the click was made on and `grant` is the permission
+ * written for it; both are judged by the scheduler. While a resume is reserved
+ * the reply is `resumed:true` with `pending`: `slot_wait` for a slot or lane,
+ * else `delivery`. A `reason` beside it says what the click did not add.
  * Manually resumes (↻ / paused tile ▶) a paused, failed, or orphaned attempt in
  * its existing worktree (spec §1) under the SAME CAS revision contract as the
  * queue mutations: a stale `expected_revision` replies `conflict:true` with the
@@ -9605,6 +9612,20 @@ export async function handleWorkerAttemptResume(ws, req) {
     typeof p.instructions === 'string' && p.instructions.trim().length > 0
       ? p.instructions.trim()
       : undefined;
+  // A permission is kept as written (UI-npf7 §3); only blanks alone are none.
+  const grant =
+    typeof p.grant === 'string' && p.grant.trim() ? p.grant : undefined;
+  if (
+    (p.stop_id !== undefined &&
+      (typeof p.stop_id !== 'string' || p.stop_id.length === 0)) ||
+    (p.grant !== undefined &&
+      (!grant || grant.length > 4000 || p.stop_id === undefined))
+  ) {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'invalid stop_id or grant'))
+    );
+    return;
+  }
   /** @type {{ exec?:string,runner?: string, model?: string, effort?: string, claude_account?: string, codex_account?: string }|undefined} */
   let exec_override;
   if (p.exec_override !== undefined) {
@@ -9673,7 +9694,7 @@ export async function handleWorkerAttemptResume(ws, req) {
     );
     return;
   }
-  /** @type {{ ok: boolean, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }} */
+  /** @type {{ ok: boolean, pending?: unknown, reason?: string, attempt_id?: string, continuation_mismatch?: any, route_change?: { prior_lane: string, current_route: string|null }, fallback?: string|null }} */
   let result = { ok: false, reason: 'no_attachment' };
   if (
     p.hub_account_handoff !== undefined &&
@@ -9691,6 +9712,12 @@ export async function handleWorkerAttemptResume(ws, req) {
   }
   try {
     const attempt = current.attempts?.[p.attempt_id];
+    const offer =
+      attempt?.status === 'waiting' &&
+      attempt.cause_detail?.recovery &&
+      attempt.cause_detail.recovery.reason !== 'provider'
+        ? judgeHumanResume(attempt, current)
+        : null;
     result =
       exec_override?.exec !== undefined &&
       (attempt?.status !== 'failed' ||
@@ -9700,31 +9727,37 @@ export async function handleWorkerAttemptResume(ws, req) {
         : p.restart === true &&
             (attempt?.status !== 'failed' || !isRunnerMismatchFailure(attempt))
           ? { ok: false, reason: 'continuation_source_stale' }
-          : attempt?.status === 'waiting' &&
-              attempt.cause_detail?.recovery &&
-              attempt.cause_detail.recovery.reason !== 'provider'
-            ? { ok: false, reason: 'recovery_requires_inquiry' }
-            : await resumeWorkerAttempt(key, p.attempt_id, {
-                continuation: p.continuation,
-                decision_token: p.decision_token,
-                instructions,
-                exec_override,
-                ...(p.hub_account_handoff === true
-                  ? { hub_account_handoff: true }
-                  : {})
-              });
+          : typeof offer === 'string'
+            ? { ok: false, reason: offer }
+            : await resumeWorkerAttempt(
+                key,
+                p.attempt_id,
+                /** @type {any} */ ({
+                  continuation: p.continuation,
+                  decision_token: p.decision_token,
+                  instructions,
+                  exec_override,
+                  ...(p.stop_id ? { stop_id: p.stop_id } : {}),
+                  ...(grant ? { grant } : {}),
+                  ...(p.hub_account_handoff === true
+                    ? { hub_account_handoff: true }
+                    : {})
+                })
+              );
   } catch (err) {
     log('worker-attempt-resume failed for %s/%s: %o', key, p.attempt_id, err);
     result = { ok: false, reason: 'error' };
   }
   // A plain ▶ the record's state turned away goes on through the force handler
   // (worker-force-api §3 `resume`). One that carries a choice of its own — an
-  // instruction, another runner, a way to continue — is answered as asked,
-  // because going on without the choice is not what was clicked.
+  // instruction, another runner, a way to continue, the stop it was made on —
+  // is answered as asked, because going on without the choice is not what was
+  // clicked: a stop that changed since is another one to look at (UI-npf7 §8).
   const plain =
     (p.continuation == null || p.continuation === 'auto') &&
     instructions === undefined &&
     exec_override === undefined &&
+    p.stop_id === undefined &&
     p.restart !== true &&
     p.hub_account_handoff === undefined;
   const force =
@@ -9735,6 +9768,11 @@ export async function handleWorkerAttemptResume(ws, req) {
         })
       : null;
   const resumed = !!result.ok || (!!force && force.outcome !== 'failed');
+  const pending =
+    result.ok &&
+    (result.pending === 'slot_wait' || result.pending === 'delivery')
+      ? result.pending
+      : null;
   ws.send(
     JSON.stringify(
       makeOk(req, {
@@ -9742,9 +9780,11 @@ export async function handleWorkerAttemptResume(ws, req) {
         resumed,
         conflict: false,
         new_attempt_id: result.attempt_id || null,
+        // A reservation can stand while the text of this click did not join it.
         reason: resumed
-          ? null
+          ? (pending && result.reason) || null
           : force?.failure?.reason || result.reason || null,
+        ...(pending ? { pending } : {}),
         continuation_mismatch: result.continuation_mismatch || null,
         ...(result.route_change ? { route_change: result.route_change } : {}),
         fallback: result.fallback || null,

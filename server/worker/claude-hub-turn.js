@@ -252,6 +252,51 @@ export function scanLines(file, offset, limit, consume, after_boundary) {
 }
 
 /**
+ * What a session that had stopped did between two offsets of its transcript.
+ * The hub names a turn after the last user record that carries text, and a
+ * compaction writes such a record by itself: that is no new turn of work.
+ * Neither are bookkeeping and the window's own commands, `/exit` among them.
+ * Throws when the range cannot be read whole.
+ *
+ * @param {string} file
+ * @param {string} session_id
+ * @param {number} from
+ * @param {number} [to]
+ * @returns {'none'|'compaction'|'work'}
+ */
+export function sessionActivity(
+  file,
+  session_id,
+  from,
+  to = fs.statSync(file).size
+) {
+  let compacted = false;
+  let worked = false;
+  scanLines(file, from, to, (record) => {
+    if (
+      record.isSidechain ||
+      (record.sessionId && record.sessionId !== session_id)
+    ) {
+      return;
+    }
+    if (record.isCompactSummary) {
+      compacted = true;
+      return;
+    }
+    const content = record.message?.content;
+    const results = Array.isArray(content)
+      ? content.filter((block) => block?.type === 'tool_result')
+      : [];
+    worked ||=
+      record.type === 'assistant' ||
+      (record.type === 'user' &&
+        (results.length > 0 ||
+          isHumanInput(record, contentText(content), results)));
+  });
+  return worked ? 'work' : compacted ? 'compaction' : 'none';
+}
+
+/**
  * @param {string} file
  * @param {{dir: string, attempt_id: string, session_id: string, claude_account?: string|null}} binding
  */

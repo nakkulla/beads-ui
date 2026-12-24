@@ -77,6 +77,7 @@ const {
   __refreshWorkerAccountCatalogForTest,
   __resetWorkerQueueForTest
 } = await import('../../../server/ws/worker-handlers.js');
+const { summarizeQueue } = await import('../../../server/ws/queue-summary.js');
 const { SESSION_FINISH_SENT } =
   await import('../../../server/ws/worker-handlers.session-finish.js');
 const { createMonitorPipelineStore } =
@@ -777,7 +778,7 @@ async function mountWorker(mount, queue_snapshot, execPresetStore) {
     });
   }
   const queueStore = createWorkerQueueStore();
-  queueStore.set(overTheWire(queue_snapshot));
+  queueStore.set(overTheWire(summarizeQueue(queue_snapshot)));
   const view = createWorkerView(mount, {
     issueStores: stores,
     queueStore,
@@ -813,7 +814,14 @@ function mountMonitor(mount, raw_queue, execPresetStore) {
     workspaceAccountsFor: () => null
   });
   const pipelineStore = createMonitorPipelineStore();
-  pipelineStore.set(overTheWire(workspaces), overTheWire(workspaces_state));
+  pipelineStore.set(
+    overTheWire(
+      workspaces.map((/** @type {any} */ workspace) =>
+        summarizeQueue(workspace)
+      )
+    ),
+    overTheWire(workspaces_state)
+  );
   const view = createMonitorView(mount, {
     gotoIssue: () => {},
     transport: monitorTransport,

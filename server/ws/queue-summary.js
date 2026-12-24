@@ -12,6 +12,7 @@ import {
   sumAttemptUsage,
   summarizeUsage
 } from '../../app/utils/token-usage.js';
+import { humanResumeOf } from '../worker/wait-judgment.js';
 
 const ATTEMPT_FIELDS = [
   'attempt_id',
@@ -185,6 +186,9 @@ export function summarizeQueue(queue, catalog = queue.runner_catalog ?? null) {
         .filter((field) => Object.hasOwn(attempt, field))
         .map((field) => [field, attempt[field]])
     );
+    if (active) {
+      projected[id].human_resume = humanResumeOf(attempt, queue);
+    }
     const detail = attempt.cause_detail;
     if (active && detail) {
       projected[id].cause_detail = detail;

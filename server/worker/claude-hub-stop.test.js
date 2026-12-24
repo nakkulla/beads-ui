@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
-import { readClaudeTurn } from './claude-hub-turn.js';
+import { readClaudeTurn, sessionActivity } from './claude-hub-turn.js';
 import { writeHubRecord } from './hub-attempt.js';
 
 let dir = '';
@@ -714,4 +714,73 @@ test('clears the background wait when an advisor call shared the message of a fo
   });
 
   expect(turn()?.background_since).toBeNull();
+});
+
+/** What an idle Claude session writes when it compacts itself (UI-f4a5). */
+function compact() {
+  append({ type: 'system', subtype: 'compact_boundary' });
+  append({
+    type: 'user',
+    isCompactSummary: true,
+    isVisibleInTranscriptOnly: true,
+    message: { role: 'user', content: 'This session is being continued' }
+  });
+  append({ type: 'attachment', attachment: { type: 'invoked_skills' } });
+}
+
+/** @param {string} content */
+const say = (content) =>
+  append({ type: 'user', message: { role: 'user', content } });
+
+test.each([
+  ['nothing', () => {}, 'none'],
+  ['bookkeeping', () => append({ type: 'ai-title' }), 'none'],
+  [
+    'closing the window',
+    () => say('<command-name>/exit</command-name>'),
+    'none'
+  ],
+  ['an automatic compaction', compact, 'compaction'],
+  [
+    'a compaction someone asked for',
+    () => {
+      compact();
+      append({ type: 'user', isMeta: true, message: { content: 'caveat' } });
+      say('<command-name>/compact</command-name>');
+      say('<local-command-stdout>Compacted</local-command-stdout>');
+    },
+    'compaction'
+  ],
+  ['a prompt', () => say('계속해 줘'), 'work'],
+  [
+    'a prompt before a compaction',
+    () => {
+      say('계속해 줘');
+      compact();
+    },
+    'work'
+  ],
+  [
+    'work that went on after a compaction',
+    () => {
+      compact();
+      answer('이어서 진행했습니다');
+    },
+    'work'
+  ]
+])('reads %s in an idle session', (_label, happen, expected) => {
+  answer('대기 · recovery:authority');
+  const from = fs.statSync(file).size;
+
+  happen();
+
+  expect(sessionActivity(file, session_id, from)).toBe(expected);
+});
+
+test('refuses to judge a session whose transcript was cut or is half written', () => {
+  const size = fs.statSync(file).size;
+  fs.appendFileSync(file, '{"type":"user"');
+
+  expect(() => sessionActivity(file, session_id, size)).toThrow();
+  expect(() => sessionActivity(file, session_id, size + 1000)).toThrow();
 });

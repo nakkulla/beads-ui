@@ -89,6 +89,7 @@ import {
   externalWaitFeedbackText,
   representativeWaitReason,
   waitBadgeText,
+  waitHeadline,
   waitKindRow,
   waitScopeOf
 } from './wait-vocabulary.js';
@@ -3370,7 +3371,7 @@ function otherReasonLines(others) {
       if (!other_row) {
         return '';
       }
-      return `${[other_row.glyph, other_row.label].filter(Boolean).join(' ')} — ${entry.headline}`;
+      return `${[other_row.glyph, other_row.label].filter(Boolean).join(' ')} — ${waitHeadline(entry)}`;
     })
     .filter(Boolean);
 }
@@ -3871,7 +3872,7 @@ export function waitReasonLines(reason, options = {}) {
                         record.completion?.completed_at,
                         now_ms
                       )}`
-                    : reason.headline}
+                    : waitHeadline(reason)}
                 </div>`
               : ''}
             ${external && resolution_line
@@ -4295,7 +4296,7 @@ function openWaitInquiry(event, root_dir, inquiry_id, open_inquiry) {
  */
 function waitSummaryItemLine(reason) {
   if (reason.headline) {
-    return reason.headline;
+    return waitHeadline(reason);
   }
   const targets = (reason.targets || []).filter(
     (target) => target.kind === 'issue'

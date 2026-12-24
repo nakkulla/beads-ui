@@ -1250,3 +1250,220 @@ describe('slot-released wait parity (UI-h75o)', () => {
     expect(monitor_tile).toEqual(worker_tile);
   });
 });
+
+describe('stopped Worker parity (UI-npf7)', () => {
+  /**
+   * Both tabs with R-1 stopped in its open window and K-1 in a closed one.
+   *
+   * @param {Record<string, any>} [open]
+   * @param {Record<string, any>} [closed]
+   */
+  function drawStops(open = {}, closed = {}) {
+    const raw = rawQueue();
+    return drawBothTabs(
+      undefined,
+      {
+        attempts: {
+          ...raw.attempts,
+          'att-r1': {
+            ...raw.attempts['att-r1'],
+            transport: 'hub',
+            hub_phase: 'live',
+            continuity: {
+              phase: 'waiting',
+              slot: false,
+              reason: 'authority',
+              wait: 'authority',
+              stop_id: 'stop-open',
+              ...open
+            }
+          },
+          'att-k1': makeAttempt({
+            attempt_id: 'att-k1',
+            bead_id: 'K-1',
+            status: 'waiting',
+            session_id: 'sid-k1',
+            started_at: NOW - 3 * HOUR,
+            finished_at: NOW - 2 * HOUR,
+            cause: 'session_recovery_wait',
+            cause_detail: {
+              summary: '대기 · recovery:authority',
+              recovery: {
+                classification: 'session_recovery_wait',
+                disposition: 'wait',
+                reason: 'authority'
+              }
+            },
+            ...closed
+          })
+        }
+      },
+      undefined,
+      ['K-1']
+    );
+  }
+
+  /**
+   * @param {HTMLElement} tab
+   * @param {string} id
+   */
+  function card(tab, id) {
+    return /** @type {HTMLElement} */ (cardsByBead(tab).get(id));
+  }
+
+  test('draws the same open and closed stops on both tabs', async () => {
+    const { worker, monitor } = await drawStops();
+
+    const [worker_cards, monitor_cards] = [worker, monitor].map((tab) => ({
+      parts: partsByBead(cardsByBead(tab), ['R-1', 'K-1']),
+      open: card(tab, 'R-1').querySelector('.ui-notice')?.textContent,
+      closed: card(tab, 'K-1').querySelector('.wait-reason__headline')
+        ?.textContent
+    }));
+
+    expect(worker_cards).toEqual(monitor_cards);
+    expect(worker_cards.open).toBe(
+      '승인 범위 밖의 허락이 필요해 멈춤 · 재개하면 막힌 곳부터 다시 확인'
+    );
+    expect(worker_cards.closed?.trim()).toBe(worker_cards.open);
+  });
+
+  test('gives each stop one Worker exit on both tabs', async () => {
+    const { worker, monitor } = await drawStops();
+
+    const exits = [worker, monitor].map((tab) =>
+      ['R-1', 'K-1'].map((id) =>
+        Array.from(
+          card(tab, id).querySelectorAll(
+            '.rtile__resume:enabled, .rtile__handoff:enabled'
+          )
+        ).map((button) => button.textContent?.trim())
+      )
+    );
+
+    expect(exits).toEqual([
+      [['▶ 재개'], ['워커로 이어가기']],
+      [['▶ 재개'], ['워커로 이어가기']]
+    ]);
+  });
+
+  test.each([
+    ['past_failure_line', '실패 · 권한 없음'],
+    ['environment_line', '환경 · command not found']
+  ])(
+    'gives a window closed on %s its Worker exit on both tabs',
+    async (classification, summary) => {
+      const { worker, monitor } = await drawStops(
+        {},
+        {
+          cause_detail: {
+            summary,
+            recovery: {
+              classification,
+              disposition: 'wait',
+              reason: 'unclassified'
+            }
+          }
+        }
+      );
+
+      const exits = [worker, monitor].map((tab) =>
+        card(tab, 'K-1').querySelector('.rtile__handoff:enabled')
+      );
+
+      expect(exits.map((exit) => exit?.textContent?.trim())).toEqual([
+        '워커로 이어가기',
+        '워커로 이어가기'
+      ]);
+    }
+  );
+
+  /**
+   * Press one exit, write `text` in the dialog, and read what was sent.
+   *
+   * @param {HTMLElement} tab
+   * @param {typeof workerTransport} transport
+   * @param {string} id
+   * @param {string} text
+   */
+  async function resume(tab, transport, id, text) {
+    /** @type {HTMLButtonElement} */ (
+      card(tab, id).querySelector('.rtile__resume, .rtile__handoff')
+    ).click();
+    const dialog = /** @type {HTMLElement} */ (
+      document.querySelector('.resume-instructions-dialog')
+    );
+    const notice = dialog.textContent || '';
+    dialog.querySelectorAll('button')[1].click();
+    const input = /** @type {HTMLTextAreaElement} */ (
+      dialog.querySelector('textarea')
+    );
+    input.value = text;
+    input.dispatchEvent(new Event('input'));
+    /** @type {HTMLButtonElement} */ (
+      dialog.querySelector('.op-btn--primary')
+    ).click();
+    const calls = () =>
+      /** @type {any[][]} */ (transport.mock.calls).filter(
+        ([type]) => type === 'worker-attempt-resume'
+      );
+    await vi.waitFor(() => expect(calls()).toHaveLength(1));
+    return { notice, payload: calls()[0][1] };
+  }
+
+  test.each([
+    ['R-1', 'att-r1', 'stop-open'],
+    ['K-1', 'att-k1', 'att-k1']
+  ])(
+    'sends the text written for the authority stop of %s as its permission from both tabs',
+    async (id, attempt_id, stop_id) => {
+      const { worker, monitor } = await drawStops();
+
+      const sent = [
+        await resume(worker, workerTransport, id, 'push 해도 됩니다'),
+        await resume(
+          monitor,
+          /** @type {any} */ (monitorTransport),
+          id,
+          'push 해도 됩니다'
+        )
+      ];
+
+      for (const { notice, payload } of sent) {
+        expect(notice).toContain('허락한 것으로 봅니다');
+        expect(payload).toMatchObject({
+          attempt_id,
+          stop_id,
+          grant: 'push 해도 됩니다'
+        });
+        expect(payload).not.toHaveProperty('instructions');
+      }
+    }
+  );
+
+  test('sends the text of another stop as an instruction from both tabs', async () => {
+    const { worker, monitor } = await drawStops({
+      reason: 'credential',
+      wait: 'credential'
+    });
+
+    const sent = [
+      await resume(worker, workerTransport, 'R-1', '다시 로그인했습니다'),
+      await resume(
+        monitor,
+        /** @type {any} */ (monitorTransport),
+        'R-1',
+        '다시 로그인했습니다'
+      )
+    ];
+
+    for (const { notice, payload } of sent) {
+      expect(notice).not.toContain('허락');
+      expect(payload).toMatchObject({
+        stop_id: 'stop-open',
+        instructions: '다시 로그인했습니다'
+      });
+      expect(payload).not.toHaveProperty('grant');
+    }
+  });
+});

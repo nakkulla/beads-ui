@@ -252,3 +252,85 @@ describe('requestResumeInstructions 대상 줄', () => {
     ).toBeNull();
   });
 });
+
+describe('requestResumeInstructions 허락 안내 (UI-npf7)', () => {
+  const NOTICE =
+    '적은 글은 이번 멈춤에서 그 행동을 허락한 것으로 봅니다. 무엇을 허락하는지 분명히 적어 주세요';
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  test('says the text is a permission on an authority stop, also while typing', () => {
+    requestResumeInstructions({
+      bead_id: 'UI-1',
+      kind: 'session',
+      grant: true
+    });
+
+    const before = document.querySelector('.resume-instructions-dialog');
+    expect(before?.textContent).toContain(NOTICE);
+    openInput();
+
+    expect(
+      document.querySelector('.resume-instructions-dialog')?.textContent
+    ).toContain(NOTICE);
+  });
+
+  test.each([undefined, false])(
+    'says nothing about a permission with grant %s',
+    (grant) => {
+      requestResumeInstructions({ bead_id: 'UI-1', kind: 'session', grant });
+
+      openInput();
+
+      expect(
+        document.querySelector('.resume-instructions-dialog')?.textContent
+      ).not.toContain('허락');
+    }
+  );
+
+  test.each([
+    [true, '\n  main에 push\n    한 번만  \n'],
+    [false, 'main에 push\n    한 번만']
+  ])('returns the text as written only with grant %s', async (grant, sent) => {
+    const written = requestResumeInstructions({
+      bead_id: 'UI-1',
+      kind: 'session',
+      grant
+    });
+    openInput();
+    const textarea = /** @type {HTMLTextAreaElement} */ (
+      document.querySelector('.resume-instructions-dialog textarea')
+    );
+    textarea.value = '\n  main에 push\n    한 번만  \n';
+    textarea.dispatchEvent(new Event('input'));
+
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('.resume-instructions-dialog .op-btn--primary')
+    ).click();
+
+    await expect(written).resolves.toBe(sent);
+  });
+
+  test('sends no permission of blanks alone', () => {
+    requestResumeInstructions({
+      bead_id: 'UI-1',
+      kind: 'session',
+      grant: true
+    });
+    openInput();
+    const textarea = /** @type {HTMLTextAreaElement} */ (
+      document.querySelector('.resume-instructions-dialog textarea')
+    );
+
+    textarea.value = ' \n ';
+    textarea.dispatchEvent(new Event('input'));
+
+    expect(
+      /** @type {HTMLButtonElement} */ (
+        document.querySelector('.resume-instructions-dialog .op-btn--primary')
+      ).disabled
+    ).toBe(true);
+  });
+});
