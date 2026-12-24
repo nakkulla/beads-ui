@@ -133,6 +133,7 @@ import {
 } from '../worker/plan-place.js';
 import { createPrShelf } from '../worker/pr-locations.js';
 import {
+  bulkMergeRows,
   mergeQueueRefusalText,
   mergeRequest,
   pendingKey,
@@ -1631,11 +1632,13 @@ export function createMonitorView(mount_element, options) {
    * @param {boolean} on
    * @param {string} root_dir
    * @param {number} revision
+   * @param {string} [pr_url] - The PR of the clicked card, where the server
+   * asks for it (UI-yvny §3).
    */
-  async function shelveMerge(bead_id, on, root_dir, revision) {
+  async function shelveMerge(bead_id, on, root_dir, revision, pr_url) {
     const res = await sendCas(
       'worker-merge-shelve',
-      { bead_id, on },
+      { bead_id, on, ...(!on && pr_url ? { pr_url } : {}) },
       root_dir,
       revision
     );
@@ -1691,8 +1694,8 @@ export function createMonitorView(mount_element, options) {
   async function mergeQueueAddAll() {
     /** @type {Map<string, {revision:number, ids:string[]}>} */
     const targets = new Map();
-    // 보관 행만 남은 레포에는 보낼 것이 없다 (UI-sd12 §3.3).
-    for (const item of pr_rows.filter((row) => !row.shelved)) {
+    // 보관·초안·병합 결정 대기 행만 남은 레포에는 보낼 것이 없다 (UI-sd12 §3.3).
+    for (const item of bulkMergeRows(pr_rows)) {
       if (!targets.has(item.root_dir)) {
         targets.set(item.root_dir, {
           revision: item.expected_revision,
@@ -2587,7 +2590,12 @@ export function createMonitorView(mount_element, options) {
           meta.lane === 'runnable' && sort_chain_open
             ? candidateSortChainTemplate(candidate_sort)
             : undefined,
-        header_control: laneHeaderControl(meta.lane, display_count)
+        header_control: laneHeaderControl(
+          meta.lane,
+          meta.lane === 'pr_wait'
+            ? bulkMergeRows(pr_rows).length
+            : display_count
+        )
       });
     };
     if (is_mobile) {
@@ -3986,7 +3994,8 @@ export function createMonitorView(mount_element, options) {
         bead_id,
         button.dataset.shelve === 'on',
         root_dir,
-        revision
+        revision,
+        button.dataset.prUrl
       );
       return;
     }

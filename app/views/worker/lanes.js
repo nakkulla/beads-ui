@@ -31,6 +31,7 @@ import {
   complexReasonSentences,
   complexTooltip
 } from '../../utils/complex-judgement.js';
+import { SHELF_TARGET_CHANGED_SENTENCE } from '../../utils/failure-sentences.js';
 import {
   formatClockLocal,
   formatElapsedSince,
@@ -2699,6 +2700,14 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {string} [cancel_title] - Tooltip for [취소].
  * @property {boolean} [shelved] - The row is a shelved local PR 대기 row
  * (UI-sd12 §3.4): the lane draws it in the `보관 N` bundle, not its body.
+ * @property {boolean} [auto_held] - A draft PR or one waiting for the user's
+ * merge decision (UI-yvny §6): it stays in the lane body and out of the
+ * automatic and bulk merge counts.
+ * @property {string[]} [progress_lines] - Slot-3 lines of a PR 대기 row, one
+ * fact each: what a held PR waits for, or why its merge needs a person
+ * (UI-yvny §6).
+ * @property {string} [shelve_pr_url] - The PR [보관 해제] leaves to automatic
+ * merge; the server refuses the click when the row moved to another one.
  * @property {'shelve'|'unshelve'|null} [shelve_action] - Render [보관] or
  * [보관 해제] in the slot-6 foot right after [머지]/[취소]; absent on external
  * rows and on rows whose merge was already observed.
@@ -4971,6 +4980,7 @@ export function miniRow(item, options = {}) {
         class="op-btn worker-mini__shelve"
         data-bead-id=${item.id}
         data-shelve=${item.shelve_action === 'shelve' ? 'on' : 'off'}
+        data-pr-url=${ifDefined(item.shelve_pr_url)}
         ?disabled=${item.shelve_enabled === false}
         title=${item.shelve_title || ''}
       >
@@ -5261,7 +5271,11 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}${item.merge_track ? mergeTrackTemplate(item.merge_track) : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${item.discord_delivery?.state === 'failed' ||
+          ${item.progress_lines?.length
+            ? html`<div class="worker-mini__reason-line">
+                ${item.progress_lines.map((line) => html`<div>${line}</div>`)}
+              </div>`
+            : ''}${item.discord_delivery?.state === 'failed' ||
           item.discord_delivery?.state === 'unknown'
             ? html`<div class="ui-notice">
                 ${item.discord_delivery.state === 'failed'
@@ -6779,6 +6793,12 @@ export function shelveReplyToast(res, bead_id, on) {
   if (res.reason === 'merge_active') {
     return {
       text: `머지 큐가 이 PR을 처리 중이라 지금은 ${on ? '보관할' : '보관을 풀'} 수 없습니다 — 처리가 끝나거나 차례를 넘긴 뒤 다시 누르세요`,
+      type: 'error'
+    };
+  }
+  if (res.reason === 'target_changed') {
+    return {
+      text: `${bead_id} · ${SHELF_TARGET_CHANGED_SENTENCE}`,
       type: 'error'
     };
   }

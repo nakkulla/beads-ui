@@ -13,12 +13,16 @@ import {
   completionMetadataWaitReason,
   completionReviewWaitReason
 } from '../../../server/worker/completion-wait-reason.js';
+import { shelvedByPerson } from '../../data/pr-counts.js';
 import {
   isImplementationAttempt,
   latestImplementationAttempts
 } from '../../utils/active-attempts.js';
 import {
+  DRAFT_WAIT_SENTENCE,
   FOREIGN_HANDOFF_SENTENCES,
+  MERGE_SEND_SENTENCES,
+  mergeRefusalSentence,
   reportedFailureSummary
 } from '../../utils/failure-sentences.js';
 import {
@@ -205,7 +209,7 @@ export function mergeFailureText(reason) {
     case 'spec_id_missing':
       return '스펙 ID 기록 없음';
     default:
-      return reason;
+      return mergeRefusalSentence(reason) ?? reason;
   }
 }
 
@@ -235,6 +239,10 @@ export function mergeQueueRefusalText(reason, failure_class = null) {
   if (reason === GITHUB_UNREACHABLE) {
     return 'GitHub에 연결되지 않아 머지 큐에 넣지 못했습니다 — 연결이 돌아오면 다시 눌러 주세요';
   }
+  const refusal = mergeRefusalSentence(reason);
+  if (refusal !== null) {
+    return refusal;
+  }
   const github = githubFailurePhrase(reason, failure_class);
   if (github !== null) {
     return `머지 큐에 넣지 못했습니다 — ${github} (${String(reason)})`;
@@ -243,6 +251,100 @@ export function mergeQueueRefusalText(reason, failure_class = null) {
   return typeof reason === 'string' && reason.length > 0
     ? `${base}: ${reason}`
     : base;
+}
+
+/** The slot-1 word of each {@link prWaitRow} merge hold (UI-yvny §6). */
+const MERGE_HOLD_LABELS = /** @type {const} */ ({
+  draft: '초안 PR',
+  decision: '병합 결정 대기'
+});
+
+/** What is left for a draft that does not come back by itself. */
+const DRAFT_MERGE_NEXT = '초안을 푼 뒤 [머지]를 누르세요';
+
+/** What [머지] and [보관 해제] do on a PR waiting for the decision. */
+const DECISION_MERGE_TITLE =
+  '보관을 풀고 이 커밋을 바로 병합합니다. 다른 카드의 [머지]처럼 리뷰 보류와 머지 전 검증을 넘습니다. 평소 검사를 거쳐 병합하려면 [보관 해제]를 누르세요';
+
+/**
+ * How a merge a person asked for ended, for the reasons only that request has.
+ *
+ * @type {Readonly<Record<string, string>>}
+ */
+const MERGE_REQUEST_ENDS = Object.freeze({
+  'merge_failed:conflict': 'base와 충돌합니다',
+  'merge_failed:base_behind': '최신 base를 먼저 반영해야 합니다',
+  'merge_failed:refused': 'GitHub이 병합을 거절했습니다',
+  merge_withdrawn: '병합 요청이 취소됐습니다',
+  target_changed: '병합하려던 PR이나 커밋이 바뀌었습니다',
+  selection_changed: '누른 뒤 대기열이나 설정이 바뀌었습니다'
+});
+
+/**
+ * Whether a reason ended the merges of one commit for good (UI-yvny §4): only
+ * a new [머지] takes that commit again.
+ *
+ * @param {unknown} reason
+ * @returns {reason is string}
+ */
+function endedMerge(reason) {
+  return typeof reason === 'string' && reason.startsWith('retry_exhausted:');
+}
+
+/**
+ * Why a merge ended, in words and without a closing period. An unknown reason
+ * travels through verbatim, as in {@link mergeFailureText}.
+ *
+ * @param {string} reason
+ * @returns {string}
+ */
+function mergeEndText(reason) {
+  const token = reason.replace(/^retry_exhausted:/, '');
+  const text =
+    githubFailurePhrase(token) ??
+    (Object.hasOwn(MERGE_REQUEST_ENDS, token)
+      ? MERGE_REQUEST_ENDS[token]
+      : (failureSentence(token) ?? mergeFailureText(token)));
+  return text.replace(/\.$/, '');
+}
+
+/**
+ * The slot-3 line of a commit whose merges ended.
+ *
+ * @param {string} reason
+ * @returns {string}
+ */
+function endedMergeLine(reason) {
+  const next =
+    reason === 'retry_exhausted:pr_draft'
+      ? DRAFT_MERGE_NEXT
+      : '[머지]를 누르면 다시 시도합니다';
+  return `${mergeEndText(reason)} — 이 커밋은 자동으로 다시 병합하지 않습니다. ${next}`;
+}
+
+/**
+ * The slot-3 line of a sent merge that needs a person (UI-yvny §4), or '' for
+ * one that settles by itself. A command written on a shared turn is released
+ * by a session that settles the turn; one without a turn has a deadline.
+ *
+ * @param {Record<string, any>|null|undefined} send - A `merge_sends` record.
+ * @returns {string}
+ */
+function mergeSendLine(send) {
+  if (!send || !Object.hasOwn(MERGE_SEND_SENTENCES, send.wait)) {
+    return '';
+  }
+  const deadline = formatTimestampLocal(send.deadline_at);
+  const due = deadline
+    ? `확인 기한(${deadline})이 지나면`
+    : '확인 기한이 지나면';
+  const next =
+    typeof send.turn_id === 'string'
+      ? '세션에 요청해 병합 차례를 정리하면 다시 병합할 수 있습니다'
+      : send.wait === 'commit_changed'
+        ? `${due} Worker가 이전 명령을 정리합니다`
+        : `${due} [머지]로 다시 병합할 수 있습니다`;
+  return `${MERGE_SEND_SENTENCES[send.wait]} ${next}`;
 }
 
 /**
@@ -837,6 +939,25 @@ export function prStatusBadge(input) {
         .join(' · ')
     });
   }
+  // A sent merge nobody can settle but a person (UI-yvny §4): the queue may
+  // still call it under way, which is exactly what it no longer is.
+  if (input.merge_send_stuck) {
+    return badge('조치 필요', { alert: true });
+  }
+  // A held PR is a wait, never a failure (UI-yvny §6), and nothing below it is
+  // judged or started while it lasts. Only work already running and a base that
+  // keeps [머지] itself disabled say more.
+  if (
+    input.merge_hold &&
+    !input.base_exception &&
+    !(input.conflict_badge && input.conflict_live)
+  ) {
+    return badge(
+      MERGE_HOLD_LABELS[
+        /** @type {keyof typeof MERGE_HOLD_LABELS} */ (input.merge_hold)
+      ]
+    );
+  }
   if (input.conflict_badge) {
     return badge(input.conflict_badge, {
       live: input.conflict_live === true
@@ -1094,10 +1215,23 @@ export function prStatusBadge(input) {
         alert: true
       });
     }
-    return badge(`머지 실패 — ${mergeFailureText(input.queue_failure)}`, {
-      title: exclusionTitle(input.queue_failure),
-      alert: true
-    });
+    // The slot-3 line of an ended merge says why, in a sentence too long here.
+    const ended =
+      endedMerge(input.queue_failure) &&
+      mergeRefusalSentence(input.queue_failure) !== null;
+    return badge(
+      ended
+        ? '머지 실패'
+        : `머지 실패 — ${mergeFailureText(input.queue_failure)}`,
+      {
+        title: exclusionTitle(input.queue_failure),
+        ...(ended ? { detail: '' } : {}),
+        alert: true
+      }
+    );
+  }
+  if (endedMerge(input.auto_skip)) {
+    return badge('조치 필요', { alert: true });
   }
   if (input.auto_skip && !review_cancelled) {
     return badge('자동 머지 제외', {
@@ -1184,6 +1318,10 @@ export function prStatusBadge(input) {
     input.gate?.reason === 'review_receipt_undetermined'
   ) {
     return badge('PR 상태 확인 대기');
+  }
+  // The gate keeps judging the hold a person's [머지] already passed.
+  if (input.gate.tier === 'pr_hold') {
+    return badge('머지 진행 중');
   }
   return input.gate?.gate_badge
     ? badge(input.gate.gate_badge, {
@@ -1283,9 +1421,13 @@ const PR_STAGE_LABELS = {
  * (UI-k467): that row is observed, merged and closed by this Worker, so its
  * label names the target and its handoff badge stands; the observation's own
  * `foreign` record wins over the registry's when both exist.
- * @param {boolean} [shelved] - 이 행이 `merge_shelved`에 있는지 (UI-sd12
- * §3.4, 외부 행 포함 UI-8d8y). true면 [머지] 대신 [보관 해제]를 싣고 레인은
- * `보관 N` 묶음에 그린다.
+ * @param {{ shelved: boolean, decision: boolean }} [shelf] - 이 행의
+ * `merge_shelved` 기록 (외부 행 포함 UI-8d8y). `shelved`는 사람의 보관이다
+ * (UI-sd12 §3.4): [머지] 대신 [보관 해제]를 싣고 레인은 `보관 N` 묶음에
+ * 그린다. `decision`은 병합 결정을 기다리는 PR에 Worker가 쓴 보관이고 행은
+ * 레인에 남는다 (UI-yvny §6).
+ * @param {Record<string, any>|null} [merge_send] - The `merge_sends` record of
+ * this row's PR: a merge command without a known outcome (UI-yvny §4).
  * @returns {any}
  */
 function prWaitRow(
@@ -1308,8 +1450,10 @@ function prWaitRow(
   dependency_chips = null,
   review_session = { active: false, failure: null, origin: null },
   external_pr = {},
-  shelved = false
+  shelf = { shelved: false, decision: false },
+  merge_send = null
 ) {
+  const { shelved } = shelf;
   const queued = !!merge_queue && merge_queue.position > 0;
   const continuation_required =
     !!merge_queue?.continuation_action &&
@@ -1445,12 +1589,24 @@ function prWaitRow(
     queued && pr?.state === 'OPEN' && matchesPr(authority?.direct);
   const last = merge_queue?.direct_result;
   const result = matchesPr(last) ? last.state : null;
+  // Whether the PR waits for the user's merge decision (UI-yvny §3). The server
+  // says so per card; its own shelf says so before the first observation.
+  const decision_wait =
+    !!obs?.merge_decision || (shelf.decision && (!pr || pr.state === 'OPEN'));
+  const releasable = decision_wait || shelf.decision;
+  // The server lifts a written shelf only, and only for the PR the click names.
+  const can_release = shelf.decision && !!pr?.url;
+  // A draft or a PR waiting for the decision takes no automatic merge work, not
+  // even conflict resolution: its [머지] always names the shown commit.
+  const auto_held = decision_wait || gate?.tier === 'pr_hold';
+  const send_line = pr?.state === 'OPEN' ? mergeSendLine(merge_send) : '';
   const conflicting =
-    gate?.base_badge === '충돌' ||
-    pr?.mergeable === 'CONFLICTING' ||
-    pr?.merge_state_status === 'DIRTY' ||
-    result === 'conflict';
-  const update_base = !conflicting && result === 'base_behind';
+    !auto_held &&
+    (gate?.base_badge === '충돌' ||
+      pr?.mergeable === 'CONFLICTING' ||
+      pr?.merge_state_status === 'DIRTY' ||
+      result === 'conflict');
+  const update_base = !auto_held && !conflicting && result === 'base_behind';
   const enabled = !!gate && gate.enabled === true;
   // A merge in flight owns the row: both buttons go quiet until it settles, so
   // a second click cannot land on an action the server would refuse anyway.
@@ -1613,15 +1769,18 @@ function prWaitRow(
     (enabled ||
       review_hold ||
       gate?.reason === 'base_behind' ||
-      ['verify', 'review', 'receipt'].includes(gate?.tier) ||
+      ['verify', 'review', 'receipt', 'pr_hold'].includes(gate?.tier) ||
+      !!send_line ||
       auto_resolution_phase);
   const busy =
-    !!authority?.direct ||
     active?.stage === 'merge_request' ||
-    active?.stage === 'merge_confirmation' ||
-    result === 'calling' ||
     active?.stage === 'base_update' ||
-    !!resolution;
+    !!resolution ||
+    // A send only a person can settle keeps these set for good.
+    (!send_line &&
+      (!!authority?.direct ||
+        active?.stage === 'merge_confirmation' ||
+        result === 'calling'));
   // An external conflict WITHOUT a worktree has nowhere to run: the dispatch
   // never recreates one (UI-w0hi 제외), so the button would refuse every time.
   // The badge reports the conflict; the user resolves it in their own session.
@@ -1674,7 +1833,61 @@ function prWaitRow(
     (completion?.subject_bead_id === bead_id &&
       (!pr?.head_sha || completion.head_sha === pr.head_sha) &&
       isMergeSha(completion.merged_sha));
+  const merge_under_way =
+    merged ||
+    !!queueing ||
+    !!merge_step ||
+    (!send_line &&
+      (direct_queued ||
+        result === 'calling' ||
+        active?.stage === 'merge_request' ||
+        active?.stage === 'merge_confirmation'));
+  /** @type {'draft'|'decision'|null} */
+  const merge_hold =
+    merge_under_way || shelved
+      ? null
+      : decision_wait
+        ? 'decision'
+        : gate?.reason === 'pr_draft'
+          ? 'draft'
+          : null;
+  // Why the merges of this commit ended for good (UI-yvny §4): the completion
+  // root's own end, the driver's last failure, or the commit-bound exclusion.
+  const ended_reason =
+    [
+      completion?.phase === 'needs_human' &&
+      (!pr?.head_sha ||
+        !completion.head_sha ||
+        completion.head_sha === pr.head_sha)
+        ? completion.terminal_reason
+        : null,
+      queue_failure,
+      auto_skip
+    ].find(endedMerge) ?? null;
+  /** @type {string[]} */
+  let progress_lines = [];
+  if (merge_under_way || shelved || pr?.state === 'CLOSED') {
+    progress_lines = [];
+  } else if (send_line) {
+    progress_lines = [send_line];
+  } else if (merge_hold === 'decision') {
+    const { reason, last_failure } = obs?.merge_decision ?? {};
+    const failure = last_failure || ended_reason;
+    progress_lines = [
+      reason ? `사유: ${reason}` : '',
+      pr?.is_draft === true
+        ? '초안 PR — GitHub에서 초안을 풀어야 병합할 수 있습니다'
+        : '',
+      failure ? `마지막 병합 실패: ${mergeEndText(failure)}` : ''
+    ].filter(Boolean);
+  } else if (ended_reason) {
+    progress_lines = [endedMergeLine(ended_reason)];
+  } else if (merge_hold === 'draft') {
+    progress_lines = [DRAFT_WAIT_SENTENCE];
+  }
   const status_badge = prStatusBadge({
+    merge_hold,
+    merge_send_stuck: !merged && !merge_step && !!send_line,
     merged,
     direct_queued,
     direct_calling: result === 'calling' && pr?.state === 'OPEN',
@@ -1726,7 +1939,8 @@ function prWaitRow(
     stage: active?.stage || null
   });
   const merge_track =
-    status_badge?.track || (direct_queued && !merged && !merge_step)
+    status_badge?.track ||
+    (direct_queued && !merged && !merge_step && !send_line)
       ? mergeTrackView({
           gate,
           stage: active?.stage || null,
@@ -1756,8 +1970,10 @@ function prWaitRow(
     reason: [
       deployment_retry?.disabled_reason ||
         (cleanup_stopped || merge_track ? '' : status_badge?.detail || ''),
-      !merged && review_text,
+      // No review is judged for a held PR, so it would read 확인 중 for good.
+      !merged && !auto_held && review_text,
       !merged &&
+        !auto_held &&
         obs?.shared_review &&
         gate?.reason !== obs.shared_review &&
         (obs.shared_review === 'shared_spec_changed'
@@ -1768,6 +1984,8 @@ function prWaitRow(
       .join(' · '),
     direct,
     ...(merge_track ? { merge_track } : {}),
+    ...(progress_lines.length > 0 ? { progress_lines } : {}),
+    ...(auto_held ? { auto_held } : {}),
     cleanup_stopped,
     draggable: false,
     done: true,
@@ -1825,6 +2043,7 @@ function prWaitRow(
             retry_wait ||
             needs_reclick ||
             review_hold ||
+            !!send_line ||
             (direct_available &&
               !github_hold &&
               (authority?.source === 'automatic' ||
@@ -1846,11 +2065,18 @@ function prWaitRow(
             (typeof progress_input.merge_sha === 'string' &&
               progress_input.merge_sha.length > 0)
           ? null
-          : 'shelve',
+          : releasable
+            ? 'unshelve'
+            : 'shelve',
+    // The PR an unshelving leaves to automatic merge (UI-yvny §3). The server
+    // needs it wherever the issue asks for a decision, a person's shelf too.
+    ...(pr?.url && (releasable || gate?.reason === 'merge_decision_pending')
+      ? { shelve_pr_url: pr.url }
+      : {}),
     // [⏸ 보류로 전환] (UI-0d9i §3.1): only on a shelved row, and only where
     // [보관] itself would stand — not once the merge is observed or cleaning.
     defer_action:
-      shelved &&
+      (shelved || shelf.decision) &&
       !foreign_pr &&
       gate?.tier !== 'merged' &&
       !cleanup_failed &&
@@ -1860,10 +2086,14 @@ function prWaitRow(
       ),
     defer_enabled: !queued && !queue_active && merge_step?.active !== true,
     shelve_enabled:
-      merge_step?.active !== true && (shelved || !queue_item_locked),
-    shelve_title: shelved
-      ? '보관을 풉니다 — 자동 머지가 켜져 있으면 다음 관측에서 다시 머지 대상이 됩니다'
-      : '자동 머지·일괄 머지에서 이 PR을 빼고 [보관 해제]까지 둡니다 (머지 큐에 있으면 빠집니다)',
+      merge_step?.active !== true &&
+      (shelved || (releasable ? can_release : !queue_item_locked)),
+    shelve_title:
+      releasable && !can_release
+        ? '보관 기록이나 PR을 아직 확인하지 못했습니다 — 다음 관측 뒤 누르세요'
+        : shelved || releasable
+          ? '보관을 풉니다 — 자동 머지가 켜져 있으면 다음 관측에서 다시 머지 대상이 됩니다'
+          : '자동 머지·일괄 머지에서 이 PR을 빼고 [보관 해제]까지 둡니다 (머지 큐에 있으면 빠집니다)',
     // 잠겨야 하는 것은 되돌릴 수 없는 머지 효과뿐이다 (UI-d7fy §5.6). A
     // completion root held on GitHub has yielded its turn, so no merge request
     // of its is running and [취소] stays its one control (UI-aui8 §3.9).
@@ -1976,19 +2206,35 @@ function prWaitRow(
                             ? '충돌 — 큐에 넣으면 해소 세션을 띄우고 완료 후 자동으로 재머지합니다'
                             : update_base
                               ? 'base를 자동 갱신한 뒤 머지합니다'
-                              : direct_available
+                              : direct_available && merge_hold
                                 ? [
-                                    '리뷰·머지 전 검증 없이 바로 병합',
-                                    review_session.active && '리뷰 실행 중',
-                                    gate?.reason
+                                    pr?.is_draft === true
+                                      ? `초안 PR이라 병합하지 않습니다. ${
+                                          merge_hold === 'decision' ||
+                                          ended_reason
+                                            ? DRAFT_MERGE_NEXT
+                                            : DRAFT_WAIT_SENTENCE
+                                        }`
+                                      : '',
+                                    merge_hold === 'decision'
+                                      ? DECISION_MERGE_TITLE
+                                      : ''
                                   ]
                                     .filter(Boolean)
-                                    .join(' · ')
-                                : gate && gate.tier === 'merged'
-                                  ? // Already merged with no cleanup failure recorded: the cleanup
-                                    // is running, so "머지 불가: 관측 대기" would be a lie about why.
-                                    '머지됨 — 머지 후 정리 진행 중'
-                                  : `머지 불가: ${(gate && gate.reason) || '관측 대기'}`
+                                    .join('. ')
+                                : direct_available
+                                  ? [
+                                      '리뷰·머지 전 검증 없이 바로 병합',
+                                      review_session.active && '리뷰 실행 중',
+                                      gate?.reason
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')
+                                  : gate && gate.tier === 'merged'
+                                    ? // Already merged with no cleanup failure recorded: the cleanup
+                                      // is running, so "머지 불가: 관측 대기" would be a lie about why.
+                                      '머지됨 — 머지 후 정리 진행 중'
+                                    : `머지 불가: ${(gate && gate.reason) || '관측 대기'}`
   };
   if (
     status_text &&
@@ -2301,7 +2547,9 @@ export function prWaitRowsOf(input) {
         // Also overlay-only (UI-w0hi §3): a durable row has no field here and
         // must keep the pre-existing behaviour, so absence reads as present.
         e.wt_present !== false,
-        q.auto_merge === true || skip_reason === 'review_hold_cancelled'
+        q.auto_merge === true ||
+          skip_reason === 'review_hold_cancelled' ||
+          endedMerge(skip_reason)
           ? skip_reason
           : null,
         baseException(
@@ -2337,7 +2585,11 @@ export function prWaitRowsOf(input) {
             : {})
         },
         // 세션이 배달한 외부 행도 보관된다 (UI-8d8y) — 기록이 곧 판정이다.
-        Object.hasOwn(merge_shelved, e.bead_id)
+        {
+          shelved: shelvedByPerson(q, e.bead_id),
+          decision: merge_shelved[e.bead_id]?.source === 'merge_decision'
+        },
+        objectOf(q.merge_sends)[pr_obs[e.bead_id]?.pr?.url] || null
       );
       // 세션·워커 이어가기 짝은 `tileResolveFields` 하나가 정한다 (UI-18a5
       // §3.2): 이 행의 실패 재료와 Bead의 대화형 세션·거절 기록을 그 함수에
@@ -2352,7 +2604,11 @@ export function prWaitRowsOf(input) {
       }
       if (pr_row.direct) {
         const pr = pr_obs[e.bead_id]?.pr;
-        if (q.workspace_info?.repo_ops?.deploy && !q.repo_ops_opt_out?.deploy) {
+        if (
+          q.workspace_info?.repo_ops?.deploy &&
+          !q.repo_ops_opt_out?.deploy &&
+          pr?.is_draft !== true
+        ) {
           pr_row.merge_title += ' · 검증하지 않은 코드가 배포될 수 있음';
         }
         pr_row.direct_request = {
@@ -2538,6 +2794,19 @@ export function prWaitRowsOf(input) {
       };
     }
   );
+}
+
+/**
+ * The rows automatic and bulk merge may take (UI-sd12 §3.3, UI-yvny §6): not a
+ * shelved one, not a draft, and none that waits for the user's decision. Both
+ * tabs count and send their bulk merge from here.
+ *
+ * @template {Record<string, any>} T
+ * @param {T[]} rows - {@link prWaitRowsOf} rows.
+ * @returns {T[]}
+ */
+export function bulkMergeRows(rows) {
+  return rows.filter((row) => !row.shelved && !row.auto_held);
 }
 
 /**

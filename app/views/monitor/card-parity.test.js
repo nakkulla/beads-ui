@@ -16,6 +16,7 @@ import {
   drawBothTabs,
   drawDirectDeploy,
   fixture,
+  getWorkerRuntime,
   hubAttemptDirectory,
   makeAttempt,
   monitorTransport,
@@ -467,6 +468,242 @@ test('releases only the confirmed deployment from the matching workspace in both
       })
     );
   }
+});
+
+describe('초안과 병합 결정 대기 rows on both tabs (UI-yvny §6)', () => {
+  const PR_URL = 'https://github.com/example/repo/pull/';
+
+  /**
+   * Draw both tabs with a draft (W-21), a PR waiting for the merge decision
+   * whose last merge failed (W-22) and a shelf a person made (W-7), all through
+   * the server's own projection.
+   *
+   * @param {Record<string, any>} [patch]
+   */
+  async function drawHeldRows(patch = {}) {
+    fixture.extra_rows = ['W-21', 'W-22'].map((id) =>
+      row(id, { status: 'resolved' })
+    );
+    for (const number of [21, 22]) {
+      getWorkerRuntime().prObservations.record(WS, `W-${number}`, {
+        pr: /** @type {any} */ ({
+          number,
+          url: PR_URL + number,
+          state: 'OPEN',
+          mergeable: 'MERGEABLE',
+          merge_state_status: 'CLEAN',
+          head_ref: `bead/${number}`,
+          head_sha: String(number).repeat(20),
+          base_ref: 'main',
+          is_draft: number === 21
+        }),
+        merge_decision:
+          number === 22
+            ? { pending: true, reason: '배포 창을 먼저 확인' }
+            : { pending: false, reason: null }
+      });
+    }
+    return drawBothTabs(undefined, {
+      pr_wait: ['W-7', 'W-21', 'W-22'].map((bead_id) => ({
+        bead_id,
+        added_at: NOW - HOUR
+      })),
+      merge_shelved: {
+        'W-7': { at: NOW - HOUR },
+        'W-22': { at: NOW - HOUR, source: 'merge_decision' }
+      },
+      cleanup_failed: {},
+      force_requests: {
+        'request-1': {
+          request_id: 'request-1',
+          bead_id: 'W-22',
+          target: { kind: 'pr_wait', bead_id: 'W-22' },
+          action: 'merge',
+          pin: { pr_number: 22 },
+          at: NOW - HOUR,
+          state: 'done',
+          outcome: 'failed',
+          failure: { step: 'merge:pr', reason: 'merge_not_landed' }
+        }
+      },
+      ...patch
+    });
+  }
+
+  /**
+   * @param {HTMLElement} mount
+   * @param {string} id
+   */
+  function wordsOf(mount, id) {
+    const card = /** @type {HTMLElement} */ (cardsByBead(mount).get(id));
+    return {
+      badge: card.querySelector('.worker-mini__badge')?.textContent?.trim(),
+      alert: card.querySelector('.worker-mini__badge--alert') !== null,
+      lines: Array.from(
+        card.querySelectorAll('.worker-mini__reason-line > *'),
+        (line) => line.textContent?.trim()
+      ),
+      foot: Array.from(
+        card.querySelectorAll(
+          '.worker-mini__merge, .worker-mini__shelve, .worker-mini__defer'
+        ),
+        (button) => button.textContent?.trim()
+      )
+    };
+  }
+
+  test('draws the same words, lines and buttons for both states', async () => {
+    const { worker, monitor } = await drawHeldRows();
+
+    const states = [worker, monitor].map((mount) => [
+      wordsOf(mount, 'W-21'),
+      wordsOf(mount, 'W-22')
+    ]);
+
+    const expected = [
+      {
+        badge: '초안 PR',
+        alert: false,
+        lines: ['GitHub에서 초안을 풀면 다시 병합 대상이 됩니다'],
+        foot: ['머지', '보관']
+      },
+      {
+        badge: '병합 결정 대기',
+        alert: false,
+        lines: [
+          '사유: 배포 창을 먼저 확인',
+          '마지막 병합 실패: 보낸 병합 명령이 반영되지 않았습니다'
+        ],
+        foot: ['머지', '보관 해제', '⏸ 보류로 전환']
+      }
+    ];
+    expect(states).toEqual([expected, expected]);
+    const ids = ['W-21', 'W-22'];
+    expect(partsByBead(cardsByBead(monitor), ids)).toEqual(
+      partsByBead(cardsByBead(worker), ids)
+    );
+  });
+
+  test('leaves only the shelf of a person in 보관 N and in its count', async () => {
+    const { worker, monitor } = await drawHeldRows();
+
+    const shelves = [worker, monitor].map((mount) => ({
+      ids: Array.from(
+        mount.querySelectorAll('.worker-shelved .worker-mini'),
+        (card) => card.getAttribute('data-bead-id')
+      ),
+      summary: mount
+        .querySelector('.worker-shelved__summary')
+        ?.textContent?.trim(),
+      counts: mount
+        .querySelector('.worker-kpi__chip--pr')
+        ?.textContent?.replace(/\s+/g, ' ')
+        .trim()
+    }));
+
+    // W-6 is the session-registered row every fixture draws.
+    const expected = {
+      ids: ['W-7'],
+      summary: '보관 1',
+      counts: 'PR 4 · 대기 3 · 보관 1'
+    };
+    expect(shelves).toEqual([expected, expected]);
+  });
+
+  test('leaves both states out of 자동 머지 N and 일괄 머지', async () => {
+    const { worker, monitor } = await drawHeldRows();
+    monitorTransport.mockClear();
+
+    /** @type {HTMLButtonElement} */ (
+      monitor.querySelector('.mon-merge-all')
+    ).click();
+
+    expect(worker.querySelector('.worker-merge-all')?.textContent?.trim()).toBe(
+      '▶ 자동 머지 1'
+    );
+    expect(monitorTransport).toHaveBeenCalledWith(
+      'worker-merge-queue-add-all',
+      expect.objectContaining({ targets: ['W-6'] })
+    );
+  });
+
+  test('sends the PR of the card with [보관 해제] and says a changed PR in words', async () => {
+    const { worker, monitor } = await drawHeldRows();
+    const answer = {
+      applied: false,
+      conflict: false,
+      reason: 'target_changed'
+    };
+    const sent = [];
+
+    for (const [mount, transport] of /** @type {Array<[HTMLElement, any]>} */ ([
+      [worker, workerTransport],
+      [monitor, monitorTransport]
+    ])) {
+      transport.mockClear();
+      transport.mockResolvedValueOnce(answer);
+      const button = /** @type {HTMLButtonElement|null|undefined} */ (
+        cardsByBead(mount).get('W-22')?.querySelector('.worker-mini__shelve')
+      );
+      button?.click();
+      await vi.waitFor(() =>
+        expect(document.querySelector('.toast')).not.toBeNull()
+      );
+      sent.push([
+        transport.mock.calls[0],
+        document.querySelector('.toast')?.textContent
+      ]);
+      document.querySelector('.toast')?.remove();
+    }
+
+    const expected = [
+      [
+        'worker-merge-shelve',
+        expect.objectContaining({
+          bead_id: 'W-22',
+          on: false,
+          pr_url: `${PR_URL}22`
+        })
+      ],
+      'W-22 · PR이 바뀌어 보관을 풀지 않았습니다. 카드의 PR을 확인한 뒤 다시 누르세요.'
+    ];
+    expect(sent).toEqual([expected, expected]);
+  });
+
+  test('says on both tabs why a sent merge needs a person', async () => {
+    const { worker, monitor } = await drawHeldRows({
+      merge_shelved: { 'W-7': { at: NOW - HOUR } },
+      merge_sends: {
+        [`${PR_URL}22`]: {
+          request_id: 'send-1',
+          bead_id: 'W-22',
+          pr_url: `${PR_URL}22`,
+          head_sha: '22'.repeat(20),
+          target_base: 'main',
+          turn_id: 'turn-1',
+          sent_at: NOW - HOUR,
+          deadline_at: NOW,
+          process: null,
+          exit: null,
+          wait: 'evidence_missing'
+        }
+      }
+    });
+
+    const states = [worker, monitor].map((mount) => {
+      const { badge, lines, foot } = wordsOf(mount, 'W-22');
+      return { badge, lines, merge: foot[0] };
+    });
+
+    const expected = {
+      badge: '조치 필요',
+      lines: [
+        '보낸 병합 명령이 끝났는지 확인할 기록이 없습니다. 세션에 요청해 병합 차례를 정리하면 다시 병합할 수 있습니다'
+      ],
+      merge: '머지'
+    };
+    expect(states).toEqual([expected, expected]);
+  });
 });
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
