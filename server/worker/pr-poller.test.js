@@ -1,4 +1,8 @@
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
@@ -8,6 +12,7 @@ import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
 import { createPrObservationStore } from './pr-observations.js';
 import { createPrPoller, resolvePrRef } from './pr-poller.js';
 import { __resetQueueEventsForTest } from './queue-events.js';
+import { createQueueStore } from './queue-store.js';
 import {
   __resetRepoOpsDisplayForTest,
   recordRepoOpsDisplay,
@@ -2280,5 +2285,164 @@ describe('worker/pr-poller — closed bead seats (UI-26du)', () => {
     await poller.tick();
 
     expect(retire).not.toHaveBeenCalled();
+  });
+});
+
+describe('worker/pr-poller — merges sent without a known outcome (UI-yvny §4)', () => {
+  const MINUTE = 60_000;
+  const SENT_AT = 1000;
+  /** @type {string} */
+  let dir;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-poller-'));
+  });
+
+  afterEach(() => {
+    removeTempDir(dir);
+  });
+
+  /**
+   * A poller over a real queue file with one PR in `pr_wait`, whose forced
+   * merge was called and never answered.
+   *
+   * @param {{ exit?: { at: number, reason: string|null }|null, recorded?: boolean, subscribers?: number }} [options]
+   */
+  function forced({
+    exit = { at: SENT_AT, reason: 'merge_failed:unknown' },
+    recorded = true,
+    subscribers = 1
+  } = {}) {
+    let now = SENT_AT;
+    const store = createQueueStore({
+      filePathFor: () => path.join(dir, 'queue.json'),
+      now: () => now
+    });
+    store.appendAttempt('/ws', {
+      expected_revision: store.snapshot('/ws').revision,
+      attempt: { attempt_id: 'att-1', bead_id: 'UI-1', target_base: 'main' }
+    });
+    store.moveToPrWait('/ws', {
+      bead_id: 'UI-1',
+      attempt_id: 'att-1',
+      patch: {
+        status: 'done',
+        finished_at: 1,
+        verify_result: /** @type {any} */ ({
+          ok: true,
+          reason: 'ok',
+          pr_url: PR_URL,
+          pr_number: 304
+        })
+      }
+    });
+    const { authority_id } = store.forceDirectMerge('/ws', {
+      bead_id: 'UI-1',
+      pr_url: PR_URL,
+      pr_number: 304,
+      head_sha: SHA,
+      target_base: 'main'
+    });
+    const authority = /** @type {any} */ (
+      store.snapshot('/ws').merge_queue[0].authority
+    );
+    if (recorded) {
+      store.recordMergeSend(
+        '/ws',
+        {
+          request_id: String(authority_id),
+          bead_id: 'UI-1',
+          pr_url: PR_URL,
+          head_sha: SHA,
+          target_base: 'main',
+          turn_id: null,
+          sent_at: SENT_AT,
+          deadline_at: SENT_AT + 30 * MINUTE,
+          process: null,
+          exit
+        },
+        authority
+      );
+    } else {
+      store.recordDirectMerge('/ws', authority, 'calling');
+    }
+    /** @type {import('./gh.js').PrDetail} */
+    let pr = detailOf({ is_draft: false });
+    const prDetail = vi.fn(async () => ({
+      state: /** @type {const} */ ('ok'),
+      data: pr
+    }));
+    const poller = createPrPoller({
+      workspace: '/ws',
+      repo: '/repo',
+      store,
+      gh: { prDetail },
+      observations: createPrObservationStore(),
+      readIssue: async () => ({ metadata: { route: 'quick_fix' } }),
+      getSubscriberCount: () => subscribers,
+      intervalSeconds: 0,
+      sleep: async () => {},
+      now: () => now
+    });
+    return {
+      store,
+      poller,
+      prDetail,
+      queue: () => store.snapshot('/ws'),
+      /** @param {number} minutes */
+      at(minutes) {
+        now = SENT_AT + minutes * MINUTE;
+      },
+      /** @param {Partial<import('./gh.js').PrDetail>} patch */
+      see(patch) {
+        pr = detailOf(patch);
+      }
+    };
+  }
+
+  test('ends a forced merge whose PR reads draft after its command ended', async () => {
+    const h = forced();
+    h.see({ is_draft: true });
+
+    await h.poller.tick();
+
+    expect(h.queue()).toMatchObject({
+      merge_queue: [],
+      merge_sends: {},
+      direct_merges: { 'UI-1': { state: 'refused', reason: 'pr_draft' } }
+    });
+  });
+
+  test('says why a call of an earlier version stays and leaves it to a person', async () => {
+    const h = forced({ recorded: false });
+    h.see({ is_draft: true });
+    await h.poller.tick();
+    h.at(60);
+
+    await h.poller.tick();
+
+    expect(h.queue().direct_merges?.['UI-1'].state).toBe('calling');
+    expect(h.queue().merge_sends?.[PR_URL]).toMatchObject({
+      wait: 'evidence_missing',
+      deadline_at: SENT_AT + 30 * MINUTE
+    });
+  });
+
+  test('closes the send of a PR it observes merged', async () => {
+    const h = forced();
+    h.see({ state: 'MERGED', merge_sha: NEW_SHA, merged_sha: NEW_SHA });
+
+    await h.poller.tick();
+
+    expect(h.queue()).toMatchObject({ merge_sends: {} });
+  });
+
+  test('observes with no subscriber while a send can still be settled', async () => {
+    const h = forced({ subscribers: 0 });
+    h.store.dequeueMerge('/ws', 'UI-1');
+
+    await h.poller.tick();
+
+    expect(h.prDetail).toHaveBeenCalled();
   });
 });

@@ -1317,6 +1317,95 @@ describe('worker/gh — explicit slug entry (UI-k467)', () => {
   });
 });
 
+describe('worker/gh — what a sent merge left on GitHub (UI-yvny §4)', () => {
+  /** @param {Record<string, unknown>} [patch] */
+  const answer = (patch = {}) =>
+    JSON.stringify({
+      data: {
+        repository: {
+          pullRequest: {
+            url: 'https://github.com/o/r/pull/59',
+            state: 'OPEN',
+            headRefOid: 'a'.repeat(40),
+            isInMergeQueue: false,
+            autoMergeRequest: null,
+            ...patch
+          }
+        }
+      }
+    });
+
+  test('reads an open PR nothing will merge later', async () => {
+    const run = makeRun({ stdout: answer() });
+
+    const result = await makeGh(run).mergeReservation('/repo', 59);
+
+    expect(result).toEqual({
+      state: 'ok',
+      data: {
+        url: 'https://github.com/o/r/pull/59',
+        state: 'OPEN',
+        head_sha: 'a'.repeat(40),
+        in_merge_queue: false,
+        auto_merge: false
+      }
+    });
+    expect(run).toHaveBeenCalledWith(
+      expect.arrayContaining(['owner=o', 'name=r', 'number=59']),
+      { cwd: '/repo' }
+    );
+  });
+
+  test('reads a merge queue entry and an auto-merge request', async () => {
+    const run = makeRun({
+      stdout: answer({
+        isInMergeQueue: true,
+        autoMergeRequest: { enabledAt: '2026-12-24T00:00:00Z' }
+      })
+    });
+
+    const result = await makeGh(run).mergeReservation('/repo', 59);
+
+    expect(result).toMatchObject({
+      data: { in_merge_queue: true, auto_merge: true }
+    });
+  });
+
+  test.each([
+    { isInMergeQueue: null },
+    { autoMergeRequest: undefined },
+    { headRefOid: '' }
+  ])('reports an answer with %o as unreadable', async (patch) => {
+    const run = makeRun({ stdout: answer(patch) });
+
+    const result = await makeGh(run).mergeReservation('/repo', 59);
+
+    expect(result).toEqual({ state: 'error', reason: 'gh_bad_json' });
+  });
+
+  test('reports the process of a merge command through either adapter', async () => {
+    const run = vi.fn(
+      async (
+        /** @type {string[]} */ _args,
+        /** @type {{ cwd?: string, on_spawn?: (pid: number) => void }} */ options
+      ) => {
+        options.on_spawn?.(4242);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+    );
+    const gh = makeGh(run);
+    const report = vi.fn();
+
+    await gh.withSpawnReport(report).mergeSquash('/repo', 7, 'a'.repeat(40));
+    await gh
+      .forSlug('acme/repo')
+      .withSpawnReport(report)
+      .mergeSquash('/repo', 7, 'a'.repeat(40));
+
+    expect(report.mock.calls).toEqual([[4242], [4242]]);
+  });
+});
+
 describe('worker/gh — GitHub failure classification (UI-aui8 §3.1)', () => {
   test.each([
     {

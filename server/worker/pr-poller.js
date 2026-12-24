@@ -50,12 +50,15 @@ import {
   prHoldOf,
   reviewReceiptState
 } from './merge-gate.js';
+import { unconfirmedWaitSettingMs } from './merge-queue.js';
 import { onQueueChanged } from './queue-events.js';
 import {
   COMPLETION_VERIFY_SUPPRESSED_PHASES,
-  followupWaitStands
+  followupWaitStands,
+  mergeOutcomeOpen
 } from './queue-store.js';
 import { resolveRepoOps as defaultResolveRepoOps } from './repo-ops-resolver.js';
+import { createSendConfirmation } from './verification-turns.js';
 
 const log = debug('worker:pr-poller');
 
@@ -270,7 +273,7 @@ export async function observedOriginBase(gitRun, repo, base_ref) {
  * @param {{
  *   workspace: string,
  *   repo: string,
- *   store: { snapshot: (workspace: string) => Queue, expireReviewWaiver?: (workspace: string, bead_id: string, head_sha: string) => void, forgetDirectRejection?: (workspace:string,bead_id:string,request_id:string)=>unknown, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
+ *   store: { snapshot: (workspace: string) => Queue, expireReviewWaiver?: (workspace: string, bead_id: string, head_sha: string) => void, forgetDirectRejection?: (workspace:string,bead_id:string,request_id:string)=>unknown, closeMergeSend?: (workspace: string, input: { pr_url: string }) => unknown, reconcileExternalPrWait?: (workspace: string, input: { bead_id: string, pr_url: string, head_ref: string }) => { ok: boolean }, promoteMergedExternal?: (workspace: string, input: any) => { ok: boolean }, recordCleanupFailure?: (workspace: string, input: any) => unknown, retireClosedPrWait?: (workspace: string, bead_id: string) => { ok: boolean }, dropClosedVerifyRepair?: (workspace: string, input: { bead_id: string, pr_url: string }) => { ok: boolean } },
  *   gh: { prDetail: (repo_dir: string, number: number) => Promise<import('./gh.js').GhResult<import('./gh.js').PrDetail>>, repoSlug?: (repo_dir: string) => Promise<string|null> },
  *   observations: ReturnType<typeof import('./pr-observations.js').createPrObservationStore>,
  *   readIssue?: (bead_id: string) => Promise<Record<string, any>>,
@@ -320,6 +323,51 @@ export function createPrPoller(deps) {
   const activity = deps.activity || null;
   const external = deps.external || null;
   const resolveRepoOps = deps.resolveRepoOps || defaultResolveRepoOps;
+  const now = deps.now || Date.now;
+  const sends = createSendConfirmation({
+    workspace,
+    repo,
+    store: deps.store,
+    turns: deps.landingTurns,
+    now,
+    waitMs: unconfirmedWaitSettingMs
+  });
+
+  /**
+   * Ask what became of a merge command this PR was sent (UI-yvny §4), the
+   * counterpart of the `included` a merged PR settles its landing turn with.
+   * It has to happen here: a PR its gate now refuses never takes that turn
+   * again. A merge in flight is left to its own click.
+   *
+   * @param {string} bead_id
+   * @param {import('./gh.js').PrDetail} pr
+   * @param {number} number
+   * @param {number} read_at - When the first read of this pass began.
+   * @param {import('./verification-turns.js').PrReader} gh
+   */
+  async function settleSend(bead_id, pr, number, read_at, gh) {
+    try {
+      if (deps.actionInFlight?.(bead_id) || !sends.pending(bead_id, pr.url)) {
+        return;
+      }
+      if (pr.state === 'MERGED') {
+        deps.store.closeMergeSend?.(workspace, { pr_url: pr.url });
+        return;
+      }
+      const { state } = await sends.confirm({
+        bead_id,
+        pr,
+        number,
+        read_at,
+        gh
+      });
+      if (state === 'not_landed' || state === 'superseded') {
+        notifyChanged(workspace);
+      }
+    } catch (err) {
+      log('merge outcome of %s stays open: %o', bead_id, err);
+    }
+  }
 
   /**
    * Whether anything still NEEDS this workspace observed (UI-yk55 §4.4).
@@ -340,6 +388,9 @@ export function createPrPoller(deps) {
    * The `auto_merge` flag cannot stand in for it: a manual [머지] click fills
    * the queue with the toggle off.
    *
+   * A merge command without a known outcome is demand too (UI-yvny §4): its
+   * item may have left the queue, and this poller is what settles it.
+   *
    * With none of these present the old rule stands: no subscribers, no `gh`
    * traffic.
    *
@@ -354,6 +405,12 @@ export function createPrPoller(deps) {
       return (
         q.auto_merge === true ||
         (Array.isArray(q.merge_queue) && q.merge_queue.length > 0) ||
+        // One without evidence, or on a closed PR, waits for a person.
+        Object.values(q.merge_sends || {}).some(
+          (send) =>
+            (send.exit !== null || send.process !== null) &&
+            mergeOutcomeOpen(q, send.pr_url)
+        ) ||
         Object.values(q.discard_operations || {}).some(
           (operation) =>
             /** @type {any} */ (operation)?.phase === 'revert_pr_wait'
@@ -519,6 +576,7 @@ export function createPrPoller(deps) {
 
     /** @type {import('./gh.js').GhResult<import('./gh.js').PrDetail>} */
     let detail;
+    const read_at = now();
     const first_read = deps.observations.beginPrRead();
     try {
       markActivity('beginChecking', bead_id);
@@ -660,6 +718,7 @@ export function createPrPoller(deps) {
           ?.included(pr.url, pr.head_sha, pr.base_ref)
           .catch(() => log('PR landing confirmation unavailable'));
       }
+      await settleSend(bead_id, pr, ref.number, read_at, deps.gh);
       deps.observations.record(workspace, bead_id, {
         error: null,
         pr,
@@ -698,6 +757,7 @@ export function createPrPoller(deps) {
       }
       return { verify: null };
     }
+    await settleSend(bead_id, pr, ref.number, read_at, deps.gh);
     const rejection = queue.direct_merges?.[bead_id];
     if (
       rejection &&
@@ -917,6 +977,7 @@ export function createPrPoller(deps) {
     }
     /** @type {import('./gh.js').GhResult<import('./gh.js').PrDetail>} */
     let detail;
+    const read_at = now();
     const first_read = deps.observations.beginPrRead();
     try {
       markActivity('beginChecking', bead_id);
@@ -1001,6 +1062,7 @@ export function createPrPoller(deps) {
           ?.included(pr.url, pr.head_sha, pr.base_ref)
           .catch(() => log('foreign landing confirmation unavailable'));
       }
+      await settleSend(bead_id, pr, number, read_at, foreign_gh);
       deps.observations.record(workspace, bead_id, {
         error: null,
         pr,
@@ -1035,6 +1097,7 @@ export function createPrPoller(deps) {
       }
       return { verify: null };
     }
+    await settleSend(bead_id, pr, number, read_at, foreign_gh);
     if (closed_before && retireClosedRow(bead_id)) {
       return { verify: null };
     }

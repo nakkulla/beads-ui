@@ -3,7 +3,7 @@
  * take down, and the review hold.
  */
 import fs from 'node:fs';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, onTestFinished, test, vi } from 'vitest';
 import {
   __registerWorkerAttachmentForTest,
   __resetWorkerAttachmentsForTest,
@@ -565,6 +565,72 @@ describe('forced merge', () => {
       outcome: 'failed',
       failure: { step: 'merge:pr', reason: 'merge_failed:protected_branch' },
       history: 'ok'
+    });
+  });
+
+  describe('whose command GitHub refused without a known reason (UI-yvny §4)', () => {
+    /** A forced merge that answered `started` because its refusal says nothing. */
+    async function unanswered() {
+      /** @type {string|null} */
+      let refusal = 'gh_failed';
+      const made = waitingRow({
+        refuseMerge: () => refusal,
+        answer_wait_ms: 50
+      });
+      onTestFinished(() => made.att.mergeQueue.stop());
+      const started = await made.force(ROW, 'merge', {
+        pin: PIN,
+        request_id: 'unanswered-merge'
+      });
+      await vi.waitFor(() => {
+        expect(made.merges).toHaveLength(1);
+        expect(made.att.prActions.isInFlight('UI-1')).toBe(false);
+      });
+      // From here the driver hears of queue changes, as it does in a server.
+      made.att.mergeQueue.start();
+      return {
+        made,
+        started,
+        accept() {
+          refusal = null;
+        }
+      };
+    }
+
+    test('sends no second command while the outcome is unknown', async () => {
+      const { made, started } = await unanswered();
+
+      const again = await made.force(ROW, 'merge', { pin: PIN });
+
+      expect([started.outcome, again.outcome]).toEqual(['started', 'started']);
+      expect(made.merges).toEqual([[7, HEAD_SHA]]);
+    });
+
+    test('fails once the merge is confirmed not landed and lets a new request merge', async () => {
+      const { made, accept } = await unanswered();
+      made.prs[7].is_draft = true;
+      await made.att.prPoller.tick();
+      await made.handler.drain();
+      const ended = made.queue().force_requests['unanswered-merge'];
+      made.prs[7].is_draft = false;
+      accept();
+
+      await made.force(ROW, 'merge', { pin: PIN, request_id: 'next-merge' });
+
+      expect(ended).toMatchObject({
+        outcome: 'failed',
+        failure: { step: 'merge:pr', reason: 'pr_draft' }
+      });
+      await vi.waitFor(
+        async () => {
+          await made.handler.drain();
+          expect(made.queue().force_requests['next-merge'].outcome).toBe(
+            'applied'
+          );
+        },
+        { timeout: 5000 }
+      );
+      expect(made.merges).toHaveLength(2);
     });
   });
 });

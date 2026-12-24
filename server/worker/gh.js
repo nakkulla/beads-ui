@@ -13,6 +13,9 @@
  * not (it retries and records `gh_observation_failed`). Collapsing the two would
  * misdiagnose a `gh` outage as "the session never opened a PR".
  *
+ * `withSpawnReport` names the process of each call as it starts, for the one
+ * caller whose command may outlive this server (UI-yvny §4).
+ *
  * The spawn is injected (`deps.run`), so every test drives this adapter with a
  * fake runner — no test ever reaches a real `gh` binary or the network. The
  * WRITE operations (`mergeSquash` / `updateBranch` / `closePr`, worker-phase2
@@ -156,6 +159,20 @@ export function isTransientGithubFailure(failure_class) {
  */
 
 /**
+ * What GitHub would still do with a pull request by itself, as observed by
+ * `mergeReservation` (UI-yvny §4). One answer carries the PR's state and commit
+ * with it, so a merge that lands between two reads cannot look like none was
+ * reserved.
+ *
+ * @typedef {Object} MergeReservation
+ * @property {string} url
+ * @property {string} state - OPEN | CLOSED | MERGED.
+ * @property {string} head_sha
+ * @property {boolean} in_merge_queue
+ * @property {boolean} auto_merge - Whether an auto-merge request stands.
+ */
+
+/**
  * One merged pull request that a COMMIT belongs to, as observed by
  * `mergedPrsForCommit` (UI-43bh §per-SHA PR 프로버넌스).
  *
@@ -224,6 +241,26 @@ const REVERT_SOURCE_FIELDS =
 /** The mutation response is the authoritative base-update result identity. */
 const UPDATE_BRANCH_MUTATION =
   'mutation UpdateBranch($pullRequestId: ID!, $expectedHeadOid: GitObjectID!) { updatePullRequestBranch(input: { pullRequestId: $pullRequestId, expectedHeadOid: $expectedHeadOid, updateMethod: MERGE }) { pullRequest { headRefOid } } }';
+
+/** `gh pr view` cannot name a merge-queue entry, so this read is GraphQL. */
+const MERGE_RESERVATION_QUERY =
+  'query MergeReservation($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { url state headRefOid isInMergeQueue autoMergeRequest { enabledAt } } } }';
+
+/**
+ * The GraphQL address of a `--repo` value, which names its host only when it
+ * is not github.com.
+ *
+ * @param {string} repo
+ */
+function graphqlTarget(repo) {
+  const parts = repo.split('/');
+  const [owner, name] = parts.slice(-2);
+  return {
+    hostname: parts.length === 3 ? parts[0] : 'github.com',
+    owner,
+    name
+  };
+}
 
 /**
  * Derive gh's `--repo` value from a git remote URL. Handles the three forms
@@ -322,7 +359,7 @@ function exitError(r) {
  * injected runner owns its own ceiling.
  *
  * @param {{
- *   run?: (args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>,
+ *   run?: (args: string[], options: { cwd?: string, on_spawn?: (pid: number) => void }) => Promise<{ code: number, stdout: string, stderr: string }>,
  *   git_run?: (args: string[], options: { cwd?: string }) => Promise<{ code: number, stdout: string, stderr: string }>,
  *   now?: () => number
  * }} [deps]
@@ -427,13 +464,14 @@ export function createGh(deps = {}) {
    *
    * @param {string[]} args
    * @param {string} cwd
+   * @param {(pid: number) => void} [on_spawn]
    * @returns {Promise<GhResult<true>>}
    */
-  async function runVoid(args, cwd) {
+  async function runVoid(args, cwd, on_spawn) {
     /** @type {{ code: number, stdout: string, stderr: string }} */
     let r;
     try {
-      r = await run(args, { cwd });
+      r = await run(args, { cwd, ...(on_spawn ? { on_spawn } : {}) });
     } catch {
       return { state: 'error', reason: 'gh_spawn_failed' };
     }
@@ -553,9 +591,23 @@ export function createGh(deps = {}) {
    * checkout's `origin` (2026-10-11 foreign-pr-worker-merge spec §3.1).
    *
    * @param {(repo_dir: string) => Promise<string|null>} resolveRepo
+   * @param {(pid: number) => void} [on_spawn] - Told the process of each merge
+   * command as it starts.
    */
-  function prOperations(resolveRepo) {
+  function prOperations(resolveRepo, on_spawn) {
     return {
+      /**
+       * The same operations, naming the process of each merge command as it
+       * starts (UI-yvny §4). The command may outlive this server, and its
+       * process is then the only way to tell that it ended.
+       *
+       * @param {(pid: number) => void} report
+       * @returns {any}
+       */
+      withSpawnReport(report) {
+        return prOperations(resolveRepo, report);
+      },
+
       /**
        * The `--repo` value this adapter resolves for a repo dir — the same
        * memoized origin parse every PR query passes (UI-b8n8 §접근 B).
@@ -1087,8 +1139,70 @@ export function createGh(deps = {}) {
             '--repo',
             repo
           ],
+          repo_dir,
+          on_spawn
+        );
+      },
+
+      /**
+       * Whether GitHub will still merge a PR by itself: an entry in its merge
+       * queue, or an auto-merge request (UI-yvny §4). A merge command that
+       * ended can leave either behind, so an open PR alone does not say the
+       * merge failed. An answer missing any of it is an error, never "none".
+       *
+       * @param {string} repo_dir - Repo root the query runs in (`cwd`).
+       * @param {number} number
+       * @returns {Promise<GhResult<MergeReservation>>}
+       */
+      async mergeReservation(repo_dir, number) {
+        const repo = await resolveRepo(repo_dir);
+        if (repo === null) {
+          return { state: 'error', reason: 'origin_unresolvable' };
+        }
+        const { hostname, owner, name } = graphqlTarget(repo);
+        const r = await runJson(
+          [
+            'api',
+            'graphql',
+            '--hostname',
+            hostname,
+            '-f',
+            `query=${MERGE_RESERVATION_QUERY}`,
+            '-f',
+            `owner=${owner}`,
+            '-f',
+            `name=${name}`,
+            '-F',
+            `number=${number}`
+          ],
           repo_dir
         );
+        if (r.state === 'error') {
+          return r;
+        }
+        const pr = /** @type {any} */ (r.data)?.data?.repository?.pullRequest;
+        if (
+          typeof pr?.url !== 'string' ||
+          !pr.url ||
+          typeof pr.state !== 'string' ||
+          !pr.state ||
+          typeof pr.headRefOid !== 'string' ||
+          !pr.headRefOid ||
+          typeof pr.isInMergeQueue !== 'boolean' ||
+          typeof pr.autoMergeRequest !== 'object'
+        ) {
+          return { state: 'error', reason: 'gh_bad_json' };
+        }
+        return {
+          state: 'ok',
+          data: {
+            url: pr.url,
+            state: pr.state,
+            head_sha: pr.headRefOid,
+            in_merge_queue: pr.isInMergeQueue,
+            auto_merge: pr.autoMergeRequest !== null
+          }
+        };
       },
 
       /**
@@ -1143,8 +1257,7 @@ export function createGh(deps = {}) {
         ) {
           return { state: 'error', reason: 'gh_bad_json' };
         }
-        const repo_parts = repo.split('/');
-        const hostname = repo_parts.length === 3 ? repo_parts[0] : 'github.com';
+        const { hostname } = graphqlTarget(repo);
         const mutation = await runJson(
           [
             'api',

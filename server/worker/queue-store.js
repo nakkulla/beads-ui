@@ -994,6 +994,10 @@
  * (`docs/contracts/workflow.md`) and beads-ui only consumes it; this is
  * server-owned queue state about a lane member, exactly like {@link admission}.
  * @property {Record<string,DirectMergeRecord>} [direct_merges]
+ * @property {Record<string, MergeSend>} [merge_sends] - Merge commands whose
+ * outcome is not known yet, by PR URL (UI-yvny §4). A PR with one takes no
+ * other merge command. A field of its own, so a server that predates it keeps
+ * it as opaque data and still reads every direct merge.
  * @property {MergeQueueEntry[]} merge_queue - The sequential merge queue
  * (UI-5v7d §1), FIFO. DURABLE because a `pr_wait` merge deploys, and a beads-ui
  * deploy restarts this very server: a queue that lived in memory would be lost
@@ -1673,6 +1677,21 @@
  * pause never refunds the retry budget.
  * @property {CompletionResumedTerminal} [resumed_terminal]
  * @property {ConflictRecovery[]} [conflict_recoveries]
+ * @property {MergeRetry} [merge_retry] - Absent until a merge of this root was
+ * refused before its command was sent.
+ */
+/**
+ * The one deadline of the merge refusals a root met before any command was
+ * sent (UI-yvny §4). It belongs to one commit, starts at the first refusal and
+ * outlives a restart. `spent_ms` holds what earlier stretches used up; `since`
+ * is null while the root waits by a rule of its own.
+ *
+ * @typedef {Object} MergeRetry
+ * @property {string} head_sha
+ * @property {string} reason - The last refusal.
+ * @property {number} spent_ms
+ * @property {number|null} since
+ * @property {number} next_at - When the next round may start.
  */
 /**
  * @typedef {{origin_attempt_id:string, head_sha:string, base_sha:string, at:number, hold:CompletionHold|null, op:CompletionOperation|null}} ConflictRecovery
@@ -2779,6 +2798,7 @@ function normalizeCompletionIntent(root_bead_id, value) {
   const cleanup_failure = normalizeCompletionCleanupFailure(
     value.cleanup_failure
   );
+  const merge_retry = normalizeMergeRetry(value.merge_retry);
   /** @type {ConflictRecovery[]} */
   const recoveries = [];
   for (const item of Array.isArray(value.conflict_recoveries)
@@ -2849,6 +2869,7 @@ function normalizeCompletionIntent(root_bead_id, value) {
     ...(hold_return ? { hold_return } : {}),
     ...(cleanup_failure ? { cleanup_failure } : {}),
     ...(recoveries.length ? { conflict_recoveries: recoveries } : {}),
+    ...(merge_retry ? { merge_retry } : {}),
     ...(value.session_pr === true
       ? { session_pr: /** @type {const} */ (true) }
       : {}),
@@ -3038,6 +3059,29 @@ function normalizeCompletionCleanupFailure(value) {
         ? value.detail
         : null,
     at: value.at
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {MergeRetry|null}
+ */
+function normalizeMergeRetry(value) {
+  if (
+    !isRecord(value) ||
+    typeof value.head_sha !== 'string' ||
+    typeof value.reason !== 'string' ||
+    finiteOrNull(value.spent_ms) === null ||
+    finiteOrNull(value.next_at) === null
+  ) {
+    return null;
+  }
+  return {
+    head_sha: value.head_sha,
+    reason: value.reason,
+    spent_ms: Number(value.spent_ms),
+    since: finiteOrNull(value.since),
+    next_at: Number(value.next_at)
   };
 }
 
@@ -3966,6 +4010,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'attempt_failure_resumes',
   'codex_limit_requests',
   'direct_merges',
+  'merge_sends',
   'merge_shelved',
   'completion_intents',
   'discard_operations',
@@ -4506,6 +4551,249 @@ function resolutionDispatchIdentity(input) {
  * @typedef {{bead_id:string,pr_url:string,pr_number:number,target_base:string,head_sha:string}} DirectMergePin
  * @typedef {DirectMergePin & {request_id:string,state:'calling'|'merged'|'base_behind'|'conflict'|'refused',merge_sha:string|null,reason?:string}} DirectMergeRecord
  */
+/**
+ * One merge command handed to GitHub, saved before it is sent (UI-yvny §4) and
+ * dropped once the merge is known to have landed or not. It holds the evidence
+ * that decides which: when the command ended, and since when an answer is
+ * overdue.
+ *
+ * @typedef {Object} MergeSend
+ * @property {string} request_id - The merge request the command belongs to.
+ * @property {string} bead_id
+ * @property {string} pr_url
+ * @property {string} head_sha - The commit the command was pinned to.
+ * @property {string} target_base
+ * @property {string|null} turn_id - The shared landing turn the command was
+ * written on; null when it used none.
+ * @property {number} sent_at
+ * @property {number} deadline_at - Set once and never counted again.
+ * @property {{ pid: number, started_at: number }|null} process - The command's
+ * process, so an ended one is told from one that outlived this server.
+ * @property {{ at: number, reason: string|null }|null} exit - When the command
+ * was known to have ended and what it refused with; `reason` is null for a
+ * success and for an exit nobody read.
+ * @property {MergeSendWait} [wait] - Why the last observation left it open.
+ */
+/**
+ * `confirming` waits for the deadline, `command_running` for the process and
+ * `merge_reserved` for the merge GitHub still means to do. `evidence_unreadable`
+ * is asked again. `commit_changed` and `evidence_missing` (a record of an
+ * earlier version, or a server that stopped while sending) take a person.
+ * `pr_closed` keeps the evidence in case the PR is opened again; until then
+ * the closed PR decides what happens to its root.
+ *
+ * @typedef {'confirming'|'command_running'|'merge_reserved'|'evidence_unreadable'|'commit_changed'|'evidence_missing'|'pr_closed'} MergeSendWait
+ */
+
+/** @type {ReadonlySet<unknown>} */
+const MERGE_SEND_WAITS = new Set([
+  'confirming',
+  'command_running',
+  'merge_reserved',
+  'evidence_unreadable',
+  'commit_changed',
+  'evidence_missing',
+  'pr_closed'
+]);
+
+/**
+ * A record that lost its evidence keeps its place without it: dropping it
+ * would let the same merge be sent again.
+ *
+ * @param {unknown} value
+ * @returns {MergeSend|null} Null when it does not say which command it is.
+ */
+function normalizeMergeSend(value) {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const { request_id, bead_id, pr_url, head_sha, target_base } = value;
+  if (
+    [request_id, bead_id, pr_url, head_sha, target_base].some(
+      (part) => typeof part !== 'string' || part.length === 0
+    )
+  ) {
+    return null;
+  }
+  const command = isRecord(value.process) ? value.process : {};
+  const exit = isRecord(value.exit) ? value.exit : {};
+  const pid = finiteOrNull(command.pid);
+  const started_at = finiteOrNull(command.started_at);
+  const exit_at = finiteOrNull(exit.at);
+  return {
+    request_id: String(request_id),
+    bead_id: String(bead_id),
+    pr_url: String(pr_url),
+    head_sha: String(head_sha),
+    target_base: String(target_base),
+    turn_id: stringOrNullValue(value.turn_id),
+    sent_at: finiteOrNull(value.sent_at) ?? 0,
+    deadline_at: finiteOrNull(value.deadline_at) ?? 0,
+    process: pid !== null && started_at !== null ? { pid, started_at } : null,
+    exit:
+      exit_at === null
+        ? null
+        : { at: exit_at, reason: stringOrNullValue(exit.reason) },
+    ...(MERGE_SEND_WAITS.has(value.wait)
+      ? { wait: /** @type {MergeSendWait} */ (value.wait) }
+      : {})
+  };
+}
+
+/**
+ * Forget the sends of a Bead whose row is finished.
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ * @returns {boolean} Whether there was one.
+ */
+function dropMergeSends(next, bead_id) {
+  let dropped = false;
+  for (const [pr_url, send] of Object.entries(next.merge_sends ?? {})) {
+    if (send.bead_id === bead_id) {
+      delete next.merge_sends?.[pr_url];
+      dropped = true;
+    }
+  }
+  return dropped;
+}
+
+/**
+ * How long a refused root waits before its next merge round (UI-yvny §4). A
+ * round reads GitHub a dozen times, so rounds back to back for the whole
+ * deadline would spend the workspace's call budget on one PR.
+ */
+export const MERGE_RETRY_ROUND_MS = 60 * 1000;
+
+/** How long merges refused before their send are retried for one commit. */
+export const MERGE_RETRY_LIMIT_MS = 30 * 60 * 1000;
+
+/**
+ * Whether a merge command this PR was sent has no known outcome yet, so there
+ * is nothing to do for the PR but ask for it.
+ *
+ * @param {Partial<Queue>|null|undefined} queue
+ * @param {string|null|undefined} pr_url
+ */
+export function mergeOutcomeOpen(queue, pr_url) {
+  const send = pr_url ? queue?.merge_sends?.[pr_url] : null;
+  return !!send && send.wait !== 'pr_closed';
+}
+
+/**
+ * Whether a gating root has nothing to do in the merge queue now: the outcome
+ * of its sent merge is still open, or its next round after a refusal is not
+ * due. Either way the items behind it go on.
+ *
+ * @param {Partial<Queue>|null|undefined} queue
+ * @param {string} root_bead_id
+ * @param {number} at
+ */
+export function mergeTurnDeferred(queue, root_bead_id, at) {
+  const intent = queue?.completion_intents?.[root_bead_id];
+  if (intent?.phase !== 'gating') {
+    return false;
+  }
+  const { pr_url, head_sha } = intent.subject;
+  return (
+    mergeOutcomeOpen(queue, pr_url) ||
+    (intent.merge_retry?.head_sha === head_sha &&
+      at < intent.merge_retry.next_at)
+  );
+}
+
+/**
+ * Run each root's refusal deadline only while the root stands in the merge
+ * queue on its own turn (UI-yvny §4). The GitHub connection, a review, the
+ * shared spec and a held PR each have a wait of their own, and time spent
+ * there does not count. Every write passes here, so no transition into or out
+ * of such a wait has to remember the clock.
+ *
+ * @param {Queue} next
+ * @param {number} at
+ */
+function syncMergeRetryClocks(next, at) {
+  for (const [root, intent] of Object.entries(next.completion_intents)) {
+    const retry = intent.merge_retry;
+    if (!retry) {
+      continue;
+    }
+    const entry = next.merge_queue.find((row) => row.bead_id === root);
+    const runs =
+      !!entry &&
+      intent.phase !== 'waiting_metadata' &&
+      !isGithubHold(entry.hold) &&
+      !REVIEW_HOLD_REASONS.has(entry.hold?.reason ?? '');
+    if (runs && retry.since === null) {
+      retry.since = at;
+    } else if (!runs && retry.since !== null) {
+      retry.spent_ms += Math.max(0, at - retry.since);
+      retry.since = null;
+    }
+  }
+}
+
+/**
+ * The write behind {@link DirectMergeRecord}: only the authority that queued
+ * the merge can open or settle its record.
+ *
+ * @param {Queue} next
+ * @param {MergeAuthority} authority
+ * @param {DirectMergeRecord['state']} state
+ * @param {string|null} merge_sha
+ * @param {string} [reason] - Why a `refused` merge did not happen.
+ * @returns {boolean}
+ */
+function applyDirectMerge(next, authority, state, merge_sha, reason) {
+  const pin = authority.direct;
+  if (!pin) {
+    return false;
+  }
+  const id = pin.bead_id;
+  const entry = next.merge_queue.find((item) => item.bead_id === id);
+  const intent = next.completion_intents[id];
+  const prior = next.direct_merges?.[id];
+  if (
+    !entry ||
+    !isDeepStrictEqual(entry.authority, authority) ||
+    entry.resolution ||
+    next.verify_repairs[pin.pr_url]?.reservation ||
+    hasActiveDiscardOperation(next, id) ||
+    isMergeShelved(next, id) ||
+    (intent &&
+      (intent.subject.pr_url !== pin.pr_url ||
+        intent.subject.head_sha !== pin.head_sha ||
+        intent.phase !== 'merging')) ||
+    (prior &&
+      (prior.request_id !== authority.id ||
+        prior.state !== 'calling' ||
+        state === 'calling'))
+  ) {
+    return false;
+  }
+  next.direct_merges ??= {};
+  next.direct_merges[id] = {
+    ...pin,
+    state,
+    request_id: authority.id,
+    merge_sha,
+    ...(reason ? { reason } : {})
+  };
+  if (state !== 'calling') {
+    delete next.merge_sends?.[pin.pr_url];
+  }
+  if (intent && state !== 'refused') {
+    intent.merge_head_sha = pin.head_sha;
+  }
+  if (state === 'base_behind' || state === 'conflict' || state === 'refused') {
+    next.merge_queue = next.merge_queue.filter((item) => item.bead_id !== id);
+    if (intent) {
+      intent.phase = 'paused';
+      intent.active_op = null;
+    }
+  }
+  return true;
+}
 
 /**
  * @param {any} pin
@@ -9143,6 +9431,15 @@ function normalizeQueue(raw) {
       }
     }
   }
+  if (isRecord(raw.merge_sends)) {
+    q.merge_sends = {};
+    for (const [pr_url, item] of Object.entries(raw.merge_sends)) {
+      const send = normalizeMergeSend(item);
+      if (send?.pr_url === pr_url) {
+        q.merge_sends[pr_url] = send;
+      }
+    }
+  }
   q.completion_intents = normalizeCompletionIntents(raw.completion_intents);
   recoverLegacyCompletionAnchors(q);
   q.discard_operations = normalizeDiscardOperations(raw.discard_operations);
@@ -9842,6 +10139,25 @@ function insertRunnableMergeEntry(q, entry) {
 }
 
 /**
+ * Put a queued entry behind the other runnable ones. The entry a merge turn is
+ * judged by is the first one, so a root that waits must not stay there.
+ *
+ * @param {Queue} q
+ * @param {string} bead_id
+ * @returns {boolean} Whether the order changed.
+ */
+function moveBehindRunnable(q, bead_id) {
+  const before = q.merge_queue;
+  const entry = before.find((item) => item.bead_id === bead_id);
+  if (!entry) {
+    return false;
+  }
+  q.merge_queue = before.filter((item) => item !== entry);
+  insertRunnableMergeEntry(q, entry);
+  return q.merge_queue.some((item, index) => item !== before[index]);
+}
+
+/**
  * Give the merge queue a person's own authority over one PR at one commit
  * (UI-ttvg). The caller has decided the row may take it.
  *
@@ -9862,6 +10178,7 @@ function grantDirectMerge(next, direct, id, at) {
     intent.paused_resolution = null;
     delete intent.followup_wait;
     delete intent.hold_return;
+    delete intent.merge_retry;
   }
   delete next.auto_merge_skips[bead_id];
   if (next.direct_merges) {
@@ -9941,6 +10258,7 @@ function landPrWaitRow(next, bead_id, merge_sha, at) {
   }
   removeFromLanes(next, bead_id);
   removeVerifyRepairs(next, bead_id);
+  dropMergeSends(next, bead_id);
   releaseLandedLineageLanes(next, new Set([bead_id]));
   clearFailureResume(next, bead_id, true);
   delete next.cleanup_failed[bead_id];
@@ -11936,6 +12254,7 @@ export function createQueueStore(options = {}) {
     if (next.auto_advance === true) {
       delete next.auto_advance_restart_pending;
     }
+    syncMergeRetryClocks(next, now());
     transferProcessedAttempts(workspace, next);
     pruneRequestOrigins(next);
     // Even an unchanged setting can retire processed attempts on this pass.
@@ -20812,6 +21131,7 @@ export function createQueueStore(options = {}) {
         }
         removeFromLanes(next, bead_id);
         removeVerifyRepairs(next, bead_id);
+        dropMergeSends(next, bead_id);
         // The lane move alone does not free the lane: occupancy lives on the
         // attempt record, so a lineage that landed with a `failed` leaf would
         // hold its serial lane forever (UI-4jcn).
@@ -21409,7 +21729,20 @@ export function createQueueStore(options = {}) {
         const queued = next.merge_queue.find(
           (entry) => entry.bead_id === bead_id
         )?.authority;
-        if (call?.state === 'calling') {
+        // A command sent on no shared turn has nobody else to release it, so
+        // once its answer is overdue a person's click stands in for it. The
+        // same PR at the same commit cannot merge twice (UI-yvny §4).
+        const send = next.merge_sends?.[pr_url];
+        const replaces =
+          !!send &&
+          send.turn_id === null &&
+          send.head_sha === head_sha &&
+          now() >= send.deadline_at;
+        if (send && !replaces && call?.state !== 'calling') {
+          reason = 'merge_call_unconfirmed';
+          return false;
+        }
+        if (call?.state === 'calling' && !replaces) {
           if (
             call.pr_url === pr_url &&
             call.head_sha === head_sha &&
@@ -21421,7 +21754,11 @@ export function createQueueStore(options = {}) {
           }
           return false;
         }
-        if (queued?.id && isDeepStrictEqual(queued.direct, direct)) {
+        if (
+          !replaces &&
+          queued?.id &&
+          isDeepStrictEqual(queued.direct, direct)
+        ) {
           authority_id = queued.id;
           return false;
         }
@@ -21436,6 +21773,7 @@ export function createQueueStore(options = {}) {
           reason = 'selection_changed';
           return false;
         }
+        delete next.merge_sends?.[pr_url];
         delete next.merge_shelved[bead_id];
         removeVerifyRepairs(next, bead_id);
         next.merge_queue = next.merge_queue.filter(
@@ -21495,59 +21833,207 @@ export function createQueueStore(options = {}) {
      * @param {string} [reason] - Why a `refused` merge did not happen.
      */
     recordDirectMerge(workspace, authority, state, merge_sha = null, reason) {
+      return applyUnconditional(workspace, (next) =>
+        applyDirectMerge(next, authority, state, merge_sha, reason)
+      );
+    },
+
+    /**
+     * Save one merge command before it is sent (UI-yvny §4), a forced merge's
+     * `calling` in the same write. A caller whose write did not stick sends
+     * nothing. A PR whose last command has no known outcome takes no other.
+     *
+     * @param {string} workspace
+     * @param {MergeSend} send
+     * @param {MergeAuthority|null} [authority] - The forced merge it is for.
+     * @returns {QueueOpResult}
+     */
+    recordMergeSend(workspace, send, authority = null) {
       return applyUnconditional(workspace, (next) => {
-        const pin = authority.direct;
-        if (!pin) {
-          return false;
-        }
-        const id = pin.bead_id;
-        const entry = next.merge_queue.find((item) => item.bead_id === id);
-        const intent = next.completion_intents[id];
-        const prior = next.direct_merges?.[id];
+        const record = normalizeMergeSend(send);
         if (
-          !entry ||
-          !isDeepStrictEqual(entry.authority, authority) ||
-          entry.resolution ||
-          next.verify_repairs[pin.pr_url]?.reservation ||
-          hasActiveDiscardOperation(next, id) ||
-          isMergeShelved(next, id) ||
-          (intent &&
-            (intent.subject.pr_url !== pin.pr_url ||
-              intent.subject.head_sha !== pin.head_sha ||
-              intent.phase !== 'merging')) ||
-          (prior &&
-            (prior.request_id !== authority.id ||
-              prior.state !== 'calling' ||
-              state === 'calling'))
+          !record ||
+          next.merge_sends?.[record.pr_url] ||
+          (authority && !applyDirectMerge(next, authority, 'calling', null))
         ) {
           return false;
         }
-        next.direct_merges ??= {};
-        next.direct_merges[id] = {
-          ...pin,
-          state,
-          request_id: authority.id,
-          merge_sha,
-          ...(reason ? { reason } : {})
-        };
-        if (intent && state !== 'refused') {
-          intent.merge_head_sha = pin.head_sha;
+        next.merge_sends ??= {};
+        next.merge_sends[record.pr_url] = record;
+        return true;
+      });
+    },
+
+    /**
+     * Add what became known about an open send. Nothing changes the send
+     * itself, its deadline least of all.
+     *
+     * @param {string} workspace
+     * @param {{ pr_url: string, request_id: string, process?: MergeSend['process'], exit?: MergeSend['exit'], wait?: MergeSendWait }} input
+     * @returns {QueueOpResult}
+     */
+    noteMergeSend(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const send = next.merge_sends?.[input.pr_url];
+        if (!send || send.request_id !== input.request_id) {
+          return false;
         }
-        if (
-          state === 'base_behind' ||
-          state === 'conflict' ||
-          state === 'refused'
-        ) {
-          next.merge_queue = next.merge_queue.filter(
-            (item) => item.bead_id !== id
-          );
-          if (intent) {
+        const noted = normalizeMergeSend({
+          ...send,
+          ...(input.process ? { process: input.process } : {}),
+          ...(input.exit ? { exit: input.exit } : {}),
+          ...(input.wait ? { wait: input.wait } : {})
+        });
+        if (!noted || isDeepStrictEqual(noted, send)) {
+          return false;
+        }
+        Object.assign(send, noted);
+        return true;
+      });
+    },
+
+    /**
+     * Drop a send whose outcome GitHub named: it refused the merge for a known
+     * reason, or the PR is merged.
+     *
+     * @param {string} workspace
+     * @param {{ pr_url: string }} input
+     * @returns {QueueOpResult}
+     */
+    closeMergeSend(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        if (!next.merge_sends?.[input.pr_url]) {
+          return false;
+        }
+        delete next.merge_sends[input.pr_url];
+        return true;
+      });
+    },
+
+    /**
+     * End the request of a merge confirmed not landed (UI-yvny §4), in the one
+     * write that also closes its send and fails a forced merge's `calling`: a
+     * restart in between must not find a request without its send, which would
+     * be sent again.
+     *
+     * The commit is not enrolled again. A completion root stops for a person
+     * and an item without one leaves its commit-bound exclusion; only a new
+     * [머지] takes either. A PR that moved to another commit meanwhile loses
+     * nothing but the send, because the end belongs to the commit.
+     *
+     * `comment_at` stays null: the completion driver owes the announcement and
+     * finds that here, whoever confirmed the merge.
+     *
+     * @param {string} workspace
+     * @param {{ pr_url: string, request_id: string, head_sha: string, reason: string }} input
+     * - `head_sha` is the commit the PR is at now.
+     * @returns {QueueOpResult}
+     */
+    settleUnlandedMerge(workspace, input) {
+      const { pr_url, request_id, reason } = input;
+      return applyUnconditional(workspace, (next) => {
+        const send = next.merge_sends?.[pr_url];
+        if (!next.merge_sends || send?.request_id !== request_id) {
+          return false;
+        }
+        delete next.merge_sends[pr_url];
+        const { bead_id, head_sha } = send;
+        const call = next.direct_merges?.[bead_id];
+        if (call?.state === 'calling' && call.request_id === request_id) {
+          call.state = 'refused';
+          call.reason = reason;
+        }
+        const intent = next.completion_intents[bead_id];
+        const moved = input.head_sha !== head_sha;
+        const row = next.merge_queue.find((entry) => entry.bead_id === bead_id);
+        const forced = !!row?.authority?.direct;
+        if (!moved || (forced && row?.authority?.id === request_id)) {
+          next.merge_queue = next.merge_queue.filter((entry) => entry !== row);
+        }
+        if (moved) {
+          if (forced && intent?.phase === 'merging') {
             intent.phase = 'paused';
             intent.active_op = null;
           }
+          return true;
+        }
+        const at = now();
+        const ended = `retry_exhausted:${reason}`;
+        if (!intent) {
+          next.auto_merge_skips[bead_id] = { head_sha, reason: ended, at };
+        } else if (
+          intent.phase !== 'completed' &&
+          (intent.subject.pr_url === null || intent.subject.pr_url === pr_url)
+        ) {
+          intent.phase = 'needs_human';
+          intent.active_op = null;
+          intent.auto_resolution = null;
+          intent.paused_resolution = null;
+          delete intent.merge_retry;
+          intent.terminal_reason = {
+            reason: ended,
+            stage: 'merge_subject',
+            failure_key: null,
+            evidence: null,
+            log_path: null,
+            op_id: null,
+            comment_at: null,
+            at
+          };
         }
         return true;
       });
+    },
+
+    /**
+     * Count one merge refused before its command was sent against the root's
+     * deadline for its commit, and let the items behind take the turn
+     * (UI-yvny §4). The first refusal starts the deadline; a later one keeps it
+     * whatever its reason.
+     *
+     * @param {string} workspace
+     * @param {{ root_bead_id: string, reason: string, next_at: number }} input
+     * @returns {QueueOpResult & { exhausted: boolean }}
+     */
+    noteMergeRefusal(workspace, input) {
+      const { root_bead_id, reason, next_at } = input;
+      const at = now();
+      let exhausted = false;
+      const result = applyUnconditional(workspace, (next) => {
+        const intent = next.completion_intents[root_bead_id];
+        const head_sha = intent?.subject.head_sha;
+        if (
+          !intent ||
+          !head_sha ||
+          intent.phase === 'needs_human' ||
+          intent.phase === 'completed'
+        ) {
+          return false;
+        }
+        const prior =
+          intent.merge_retry?.head_sha === head_sha ? intent.merge_retry : null;
+        const spent_ms = prior?.spent_ms ?? 0;
+        const since = prior?.since ?? at;
+        exhausted = spent_ms + at - since >= MERGE_RETRY_LIMIT_MS;
+        intent.merge_retry = { head_sha, reason, spent_ms, since, next_at };
+        moveBehindRunnable(next, root_bead_id);
+        return true;
+      });
+      return { ...result, exhausted };
+    },
+
+    /**
+     * Let the items behind a root take the merge turn while the outcome of its
+     * sent merge is still open.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    yieldMergeTurn(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) =>
+        moveBehindRunnable(next, bead_id)
+      );
     },
 
     /**
@@ -21571,6 +22057,7 @@ export function createQueueStore(options = {}) {
         }
         record.state = 'merged';
         record.merge_sha = observed.merge_sha.toLowerCase();
+        delete next.merge_sends?.[record.pr_url];
         return true;
       });
     },
@@ -24527,6 +25014,7 @@ export function createQueueStore(options = {}) {
         intent.phase = 'needs_human';
         intent.auto_resolution = null;
         intent.paused_resolution = null;
+        delete intent.merge_retry;
         intent.terminal_reason = normalized_terminal;
         next.merge_queue = next.merge_queue.filter(
           (entry) => entry.bead_id !== root_bead_id
@@ -25657,9 +26145,10 @@ export function createQueueStore(options = {}) {
 
     /**
      * Drop idle verify repair records, admission and legacy merge-click deploy
-     * records (`reconcile`) of beads bd reads as `closed` (UI-26du). A bead
-     * absent from `statuses` keeps its records. No revision bump when nothing
-     * matched. Scheduler-owned (no CAS).
+     * records (`reconcile`) of beads bd reads as `closed` (UI-26du), and the
+     * open merge sends of those no longer waiting on a PR. A bead absent from
+     * `statuses` keeps its records. No revision bump when nothing matched.
+     * Scheduler-owned (no CAS).
      *
      * @param {string} workspace
      * @param {Record<string, string>} statuses - Bead id → bd status, from ONE
@@ -25698,6 +26187,14 @@ export function createQueueStore(options = {}) {
           if (statuses[bead_id] === 'closed') {
             clearFailureResume(next, bead_id, true);
             dropped = true;
+          }
+        }
+        for (const { bead_id } of Object.values(next.merge_sends ?? {})) {
+          if (
+            statuses[bead_id] === 'closed' &&
+            !next.pr_wait.some((entry) => entry.bead_id === bead_id)
+          ) {
+            dropped = dropMergeSends(next, bead_id) || dropped;
           }
         }
         return dropped;

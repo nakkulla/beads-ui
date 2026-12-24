@@ -10913,3 +10913,384 @@ describe('worker/completion-intent — a root whose PR is a draft (UI-yvny §1)'
     ]);
   });
 });
+
+describe('worker/completion-intent — the end of merge retries (UI-yvny §4)', () => {
+  const HEAD = 'a'.repeat(40);
+  const NEXT_HEAD = 'c'.repeat(40);
+  const MINUTE = 60_000;
+  const START = 1_000_000;
+
+  /**
+   * A queued completion root whose gate always passes, over a clock the store
+   * and the driver share. `restart` loads the queue file again.
+   */
+  function refusals() {
+    seededCompletionStore();
+    const file = path.join(String(tmp_dirs.at(-1)), 'queue.json');
+    let now = START;
+    let head_sha = HEAD;
+    const load = () =>
+      createQueueStore({ filePathFor: () => file, now: () => now });
+    let store = load();
+    const comment = vi.fn(commentSpy());
+    const kickMerge = vi.fn();
+    const drive = () =>
+      actionDriver(store, {
+        prActions: {
+          completionGate: async () =>
+            redGate({
+              subject: { ...intent().subject, head_sha },
+              verdict: { enabled: true, tier: 'eligible' },
+              evidence: {}
+            })
+        },
+        bd: { comment },
+        kickMerge,
+        now: () => now
+      });
+    const h = {
+      comment,
+      kickMerge,
+      store: () => store,
+      root: () => store.snapshot(DRIVER_WS).completion_intents['UI-root'],
+      /** @param {number} minutes */
+      at(minutes) {
+        now = START + minutes * MINUTE;
+      },
+      restart() {
+        store = load();
+      },
+      /** @param {string} next */
+      push(next) {
+        head_sha = next;
+        store.setCompletionSubject(DRIVER_WS, {
+          root_bead_id: 'UI-root',
+          phase: 'gating',
+          subject: { ...h.root().subject, head_sha: next }
+        });
+      },
+      /** @param {string} reason */
+      async refuse(reason) {
+        startMergeTurn(store);
+        await h.answer(reason);
+      },
+      /** @param {string} reason */
+      async answer(reason) {
+        const driver = drive();
+        await driver.onMergeResult('UI-root', 'UI-root', {
+          ok: false,
+          action: 'refused',
+          reason,
+          head_sha
+        });
+        await driver.commentsIdle();
+      },
+      async reconcile() {
+        const driver = drive();
+        await createCompletionIntentCoordinator({
+          workspace: DRIVER_WS,
+          store,
+          observe: driver.observe,
+          onAction: driver.onAction,
+          now: () => now
+        }).reconcile();
+        await driver.commentsIdle();
+      }
+    };
+    return h;
+  }
+
+  test('ends a root at once when its landing turn has no write left', async () => {
+    const h = refusals();
+
+    await h.refuse('landing_write_exhausted');
+
+    expect(h.root()).toMatchObject({
+      phase: 'needs_human',
+      terminal_reason: { reason: 'retry_exhausted:landing_write_exhausted' }
+    });
+    expect(h.store().snapshot(DRIVER_WS).merge_queue).toEqual([]);
+  });
+
+  test('announces the end of a merge confirmed not landed once', async () => {
+    const h = refusals();
+    h.store().recordMergeSend(DRIVER_WS, {
+      request_id: 'request-1',
+      bead_id: 'UI-root',
+      pr_url: String(intent().subject.pr_url),
+      head_sha: HEAD,
+      target_base: 'main',
+      turn_id: null,
+      sent_at: START,
+      deadline_at: START + 30 * MINUTE,
+      process: null,
+      exit: null
+    });
+    h.store().settleUnlandedMerge(DRIVER_WS, {
+      pr_url: String(intent().subject.pr_url),
+      request_id: 'request-1',
+      head_sha: HEAD,
+      reason: 'pr_draft'
+    });
+
+    await h.reconcile();
+    h.restart();
+    await h.reconcile();
+
+    expect(h.comment).toHaveBeenCalledTimes(1);
+    expect(h.comment.mock.calls[0]).toEqual([
+      'UI-root',
+      expect.stringContaining('retry_exhausted:pr_draft')
+    ]);
+  });
+
+  test('ends refusals before a send thirty minutes after the first, whatever their reasons', async () => {
+    const h = refusals();
+    await h.refuse('gate_blocked');
+    h.at(10);
+    h.restart();
+    await h.refuse('landing_owner_changed');
+    h.at(29);
+    await h.refuse('gate_blocked');
+    const before = h.root().phase;
+    h.at(30);
+
+    await h.refuse('landing_owner_changed');
+
+    expect(before).toBe('gating');
+    expect(h.root()).toMatchObject({
+      phase: 'needs_human',
+      terminal_reason: { reason: 'retry_exhausted:landing_owner_changed' }
+    });
+  });
+
+  test.each([
+    {
+      wait: 'GitHub',
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      enter: (store) =>
+        store.setMergeHold(DRIVER_WS, {
+          bead_id: 'UI-root',
+          hold: { reason: 'github_unreachable', head_sha: HEAD },
+          at: START + 10 * MINUTE
+        }),
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      leave: (store) =>
+        store.setMergeHold(DRIVER_WS, {
+          bead_id: 'UI-root',
+          hold: null,
+          at: START + 100 * MINUTE
+        })
+    },
+    {
+      wait: 'a review',
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      enter: (store) =>
+        store.startCompletionAutoResolution(DRIVER_WS, {
+          root_bead_id: 'UI-root',
+          resolution: /** @type {any} */ ({
+            class: 'metadata_watch',
+            origin_reason: 'review_receipt_missing',
+            origin_stage: 'merge_subject',
+            return_phase: 'gating',
+            attempts: 0,
+            next_at: null,
+            last_error: null,
+            op: {}
+          })
+        }),
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      leave: (store) =>
+        store.clearCompletionAutoResolution(DRIVER_WS, {
+          root_bead_id: 'UI-root',
+          phase: 'gating'
+        })
+    },
+    {
+      wait: 'the shared spec',
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      enter: (store) =>
+        store.setMergeHold(DRIVER_WS, {
+          bead_id: 'UI-root',
+          hold: { reason: 'shared_spec_changed', head_sha: HEAD },
+          at: START + 10 * MINUTE
+        }),
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      leave: (store) =>
+        store.setMergeHold(DRIVER_WS, {
+          bead_id: 'UI-root',
+          hold: null,
+          at: START + 100 * MINUTE
+        })
+    },
+    {
+      wait: 'a draft',
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      enter: (store) => store.leaveMergeQueue(DRIVER_WS, 'UI-root'),
+      /** @param {ReturnType<typeof createQueueStore>} store */
+      leave: (store) =>
+        store.enqueueMergeAuto(DRIVER_WS, {
+          entries: [
+            {
+              bead_id: 'UI-root',
+              head_sha: HEAD,
+              completion: {
+                source_attempt_id: 'att-root',
+                target_base: 'main',
+                subject: intent().subject
+              }
+            }
+          ]
+        })
+    }
+  ])(
+    'leaves the time spent waiting for $wait out of that deadline',
+    async ({ enter, leave }) => {
+      const h = refusals();
+      await h.refuse('gate_blocked');
+      h.at(10);
+      const entered = enter(h.store());
+      h.at(100);
+      h.restart();
+      const left = leave(h.store());
+      h.at(119);
+      await h.refuse('gate_blocked');
+      const before = h.root().phase;
+      h.at(120);
+
+      await h.refuse('gate_blocked');
+
+      expect([entered.ok, left.ok]).toEqual([true, true]);
+      expect([before, h.root().phase]).toEqual(['gating', 'needs_human']);
+    }
+  );
+
+  test('ends a refusal for a shared spec wait the gate never finds', async () => {
+    const h = refusals();
+    await h.refuse('shared_spec_unavailable');
+    h.at(29);
+    await h.refuse('shared_spec_unavailable');
+    const before = h.root().phase;
+    h.at(30);
+
+    await h.refuse('shared_spec_unavailable');
+
+    expect(before).toBe('gating');
+    expect(h.root()).toMatchObject({
+      phase: 'needs_human',
+      terminal_reason: { reason: 'retry_exhausted:shared_spec_unavailable' }
+    });
+  });
+
+  test('counts a new commit from its own first refusal', async () => {
+    const h = refusals();
+    await h.refuse('gate_blocked');
+    h.at(29);
+    h.push(NEXT_HEAD);
+    h.at(31);
+
+    await h.refuse('gate_blocked');
+
+    expect(h.root()).toMatchObject({
+      phase: 'gating',
+      subject: { head_sha: NEXT_HEAD }
+    });
+  });
+
+  test('starts the next round a minute after a refusal', async () => {
+    const h = refusals();
+    await h.refuse('gate_blocked');
+
+    await h.reconcile();
+    const at_once = h.kickMerge.mock.calls.length;
+    h.at(1);
+    await h.reconcile();
+
+    expect(at_once).toBe(0);
+    expect(h.kickMerge).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    { pr: 'an open PR', wait: /** @type {const} */ ('confirming'), gated: 0 },
+    { pr: 'a closed PR', wait: /** @type {const} */ ('pr_closed'), gated: 1 }
+  ])(
+    'gates a root whose sent merge has no known outcome $gated times on $pr',
+    async ({ wait, gated }) => {
+      const h = refusals();
+      h.store().recordMergeSend(DRIVER_WS, {
+        request_id: 'request-1',
+        bead_id: 'UI-root',
+        pr_url: String(intent().subject.pr_url),
+        head_sha: HEAD,
+        target_base: 'main',
+        turn_id: null,
+        sent_at: START,
+        deadline_at: START + 30 * MINUTE,
+        process: null,
+        exit: null,
+        wait
+      });
+
+      await h.reconcile();
+
+      expect(h.kickMerge).toHaveBeenCalledTimes(gated);
+    }
+  );
+
+  /** The same root once a person forced its merge, and the merge's authority. */
+  function forced() {
+    const h = refusals();
+    h.store().forceDirectMerge(DRIVER_WS, {
+      bead_id: 'UI-root',
+      pr_url: String(intent().subject.pr_url),
+      pr_number: 1,
+      head_sha: HEAD,
+      target_base: 'main'
+    });
+    return {
+      h,
+      queue: () => h.store().snapshot(DRIVER_WS),
+      authority: /** @type {any} */ (
+        h.store().snapshot(DRIVER_WS).merge_queue[0].authority
+      )
+    };
+  }
+
+  test('ends a forced merge with the refusal that came before its command', async () => {
+    const { h, queue } = forced();
+
+    await h.answer('landing_turn_unconfirmed');
+
+    expect(queue().merge_queue).toEqual([]);
+    expect(queue().direct_merges?.['UI-root']).toMatchObject({
+      state: 'refused',
+      reason: 'landing_turn_unconfirmed'
+    });
+  });
+
+  test('frees the queue from a forced merge whose outcome stays unknown', async () => {
+    const { h, queue, authority } = forced();
+    h.store().recordMergeSend(
+      DRIVER_WS,
+      {
+        request_id: authority.id,
+        bead_id: 'UI-root',
+        pr_url: String(intent().subject.pr_url),
+        head_sha: HEAD,
+        target_base: 'main',
+        turn_id: null,
+        sent_at: START,
+        deadline_at: START + 30 * MINUTE,
+        process: null,
+        exit: null
+      },
+      authority
+    );
+
+    await h.answer('merge_unconfirmed_timeout');
+
+    expect(queue().merge_queue).toEqual([]);
+    expect(queue().direct_merges?.['UI-root'].state).toBe('calling');
+    expect(h.root()).toMatchObject({ phase: 'gating', terminal_reason: null });
+  });
+});

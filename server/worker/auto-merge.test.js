@@ -1499,4 +1499,53 @@ describe('worker/auto-merge — draft PRs (UI-yvny §1, §2)', () => {
       subject: { head_sha: HEAD }
     });
   });
+
+  test('leaves a commit whose sent merge a draft kept from landing to a new [머지] (UI-yvny §4)', () => {
+    const { store, auto, observe } = draftable();
+    const pr_url = 'https://github.com/o/r/pull/1';
+    observe();
+    auto.enroll();
+    store.recordMergeSend(WS, {
+      request_id: 'request-1',
+      bead_id,
+      pr_url,
+      head_sha: HEAD,
+      target_base: 'main',
+      turn_id: null,
+      sent_at: 1,
+      deadline_at: 2,
+      process: null,
+      exit: null
+    });
+    store.settleUnlandedMerge(WS, {
+      pr_url,
+      request_id: 'request-1',
+      head_sha: HEAD,
+      reason: 'pr_draft'
+    });
+    observe({ is_draft: false });
+    const restarted = createQueueStore();
+
+    const queued = [store, restarted].map(
+      (from) =>
+        createAutoMerge({
+          workspace: WS,
+          store: from,
+          lane: () => [{ bead_id, external: false }],
+          verifyState: () => verifyPolicy('absent')
+        }).enroll().queued
+    );
+    const clicked = restarted.forceDirectMerge(WS, {
+      bead_id,
+      pr_url,
+      pr_number: 1,
+      head_sha: HEAD,
+      target_base: 'main'
+    });
+
+    expect(queued).toEqual([0, 0]);
+    expect(clicked.queue.merge_queue.map((entry) => entry.bead_id)).toEqual([
+      bead_id
+    ]);
+  });
 });

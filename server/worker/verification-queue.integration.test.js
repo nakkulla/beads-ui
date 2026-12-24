@@ -1913,6 +1913,64 @@ test.skipIf(!fs.existsSync(PROVIDER))(
   30000
 );
 
+test.skipIf(!fs.existsSync(PROVIDER)).each([
+  { command: 'whose exit was recorded', exit: { at: 1, reason: null } },
+  { command: 'that ended after its server stopped', exit: null }
+])(
+  'gives the branch to another PR after a restart once a draft kept a command $command from landing (UI-yvny §4)',
+  async ({ exit }) => {
+    const { home, repo, host, turns, candidate } = await isolated();
+    const { createLandingTurns, createSendConfirmation } =
+      await import('./verification-turns.js');
+    const { createQueueStore } = await import('./queue-store.js');
+    const open = () =>
+      createQueueStore({ filePathFor: () => path.join(home, 'queue.json') });
+    const first = candidate(1);
+    const turn = await turns.acquire(first);
+    await turn.begin();
+    open().recordMergeSend(repo, {
+      request_id: 'request-1',
+      bead_id: first.bead_id,
+      pr_url: first.pr_url,
+      head_sha: first.head_sha,
+      target_base: 'main',
+      turn_id: turn.token.request_id,
+      sent_at: Date.now(),
+      deadline_at: Date.now() + 60000,
+      process: { pid: Number(spawnSync('true').pid), started_at: 1 },
+      exit
+    });
+    turn.sending();
+    await turn.observe('unknown');
+    await turn.release();
+    const pr = /** @type {any} */ ({
+      number: 1,
+      url: first.pr_url,
+      state: 'OPEN',
+      head_sha: first.head_sha,
+      base_ref: 'main',
+      is_draft: true
+    });
+    const restarted = createLandingTurns(repo, host);
+
+    await createSendConfirmation({
+      workspace: repo,
+      store: open(),
+      turns: restarted
+    }).confirm({
+      bead_id: first.bead_id,
+      pr,
+      number: 1,
+      read_at: Date.now(),
+      gh: { prDetail: async () => ({ state: 'ok', data: pr }) }
+    });
+
+    const second = await restarted.acquire(candidate(2));
+    expect(await second.current()).toBe(true);
+  },
+  30000
+);
+
 test.skipIf(!fs.existsSync(PROVIDER))(
   'keeps a moved base and a confirmed rejection separate from a lost write',
   async () => {

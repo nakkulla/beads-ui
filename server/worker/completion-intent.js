@@ -68,12 +68,15 @@ import {
   AUTO_REVERIFY_CANCELLED,
   COMPLETION_AUTO_RESOLUTION_PHASE,
   COMPLETION_RETRY_MAX,
+  MERGE_RETRY_ROUND_MS,
   activeFollowupRecheck,
   completionHoldReturnState,
   completionReviewWaitReason,
   conflictConversationOwns,
   conflictRetryValid,
   followupRecheckPassed,
+  mergeOutcomeOpen,
+  mergeTurnDeferred,
   reverifyAuthority,
   untouchedFollowup
 } from './queue-store.js';
@@ -863,7 +866,7 @@ function decideFollowupWait(intent, fact) {
  * `receipt_unbacked`/`review_receipt_missing` are exactly how the surviving
  * metadata-watch and automatic-review lanes are entered.
  *
- * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'cancel_reverify'|'pause'|'needs_human'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
+ * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'cancel_reverify'|'pause'|'needs_human'|'announce_end'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
  */
 
 /**
@@ -1224,6 +1227,20 @@ export function createCompletionIntentCoordinator(deps) {
       queue.completion_intents && typeof queue.completion_intents === 'object'
         ? queue.completion_intents
         : {};
+    // A merge confirmed not landed ended its root in the queue's own write
+    // (UI-yvny §4), whoever confirmed it and whether merging is on or off. What
+    // is still owed is the announcement.
+    for (const [root_bead_id, intent] of Object.entries(intents)) {
+      const end =
+        intent?.phase === 'needs_human' ? intent.terminal_reason : null;
+      if (
+        end?.comment_at === null &&
+        end.stage === 'merge_subject' &&
+        String(end.reason).startsWith('retry_exhausted:')
+      ) {
+        await onAction(root_bead_id, { kind: 'announce_end' }, intent);
+      }
+    }
     if (deps.recoverConflict) {
       const candidates = new Set(
         (queue.merge_queue || [])
@@ -1343,6 +1360,10 @@ export function createCompletionIntentCoordinator(deps) {
           continue;
         }
         return;
+      }
+      // The merge drain goes past such a root as well (UI-yvny §4).
+      if (mergeTurnDeferred(queue, root_bead_id, now())) {
+        continue;
       }
       if (head.authority?.direct) {
         return;
@@ -5343,6 +5364,17 @@ export function createCompletionActionDriver(deps) {
       }
       intent = current;
     }
+    if (action.kind === 'announce_end') {
+      const end = intent.terminal_reason;
+      terminalize(
+        root_bead_id,
+        end.reason,
+        end.stage,
+        end.failure_key,
+        end.evidence
+      );
+      return;
+    }
     if (
       deps.store
         .snapshot(deps.workspace)
@@ -5785,6 +5817,99 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
+   * @param {any} queue
+   * @param {string} root_bead_id
+   * @returns {import('./queue-store.js').MergeAuthority|null}
+   */
+  function queuedAuthority(queue, root_bead_id) {
+    return (
+      queue.merge_queue?.find(
+        (/** @type {any} */ entry) => entry.bead_id === root_bead_id
+      )?.authority ?? null
+    );
+  }
+
+  /**
+   * Count one refused round against the root's deadline for its commit, and
+   * end the root once that is over (UI-yvny §4). The gate a refused root goes
+   * back to can pass every time, so the end cannot come from there.
+   *
+   * @param {string} root_bead_id
+   * @param {any} result
+   * @param {boolean} moved - The candidate moved under the merge, which is
+   * gated again at once and has its own limit.
+   * @returns {boolean} Whether the root ended.
+   */
+  function endedByRefusal(root_bead_id, result, moved) {
+    const reason = result?.reason || 'completion_merge_failed';
+    const { exhausted } = deps.store.noteMergeRefusal(deps.workspace, {
+      root_bead_id,
+      reason,
+      next_at: moved ? now() : now() + MERGE_RETRY_ROUND_MS
+    });
+    if (exhausted) {
+      terminalize(
+        root_bead_id,
+        `retry_exhausted:${reason}`,
+        'merge_subject',
+        null,
+        result
+      );
+    }
+    return exhausted;
+  }
+
+  /**
+   * Settle a merge no further round can help: one the shared turn has no write
+   * left for, and one already sent whose outcome is still open.
+   *
+   * @param {string} root_bead_id
+   * @param {any} intent - The root as the merge turn left it.
+   * @param {any} result
+   * @returns {boolean} Whether nothing is left to judge for this result.
+   */
+  function settledWithoutRound(root_bead_id, intent, result) {
+    const reason = result?.reason;
+    // The shared turn has no write left for this commit, so every further
+    // round would end the same way.
+    if (reason === 'landing_write_exhausted') {
+      terminalize(
+        root_bead_id,
+        `retry_exhausted:${reason}`,
+        'merge_subject',
+        null,
+        result
+      );
+      return true;
+    }
+    // Whoever confirms the outcome settles the root, so nothing is judged
+    // before that. A closed PR has its own end, below.
+    const queue = deps.store.snapshot(deps.workspace);
+    if (
+      reason !== 'pr_closed_unmerged' &&
+      mergeOutcomeOpen(queue, intent.subject.pr_url)
+    ) {
+      if (intent.phase !== 'gating') {
+        deps.store.setCompletionSubject(deps.workspace, {
+          root_bead_id,
+          phase: 'gating',
+          subject: intent.subject
+        });
+      }
+      // A person's merge had its one turn; its request stays open with the
+      // send. Any other row keeps its place, behind those that can go on.
+      if (queuedAuthority(queue, root_bead_id)?.direct) {
+        deps.store.leaveMergeQueue(deps.workspace, root_bead_id);
+      } else {
+        deps.store.yieldMergeTurn(deps.workspace, root_bead_id);
+      }
+      notify();
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * @param {string} root_bead_id
    * @param {string} subject_bead_id
    * @param {any} result
@@ -5799,6 +5924,15 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (result?.reason === 'resolution_timeout') {
+      return;
+    }
+    // The confirmation that the merge did not land already ended this root in
+    // the queue (UI-yvny §4); the reconciliation this wakes announces it.
+    if (
+      intent.phase === 'needs_human' &&
+      String(result?.reason).startsWith('retry_exhausted:')
+    ) {
+      notify();
       return;
     }
     // A merge turn that could not reach GitHub settles nothing (UI-aui8
@@ -5819,6 +5953,28 @@ export function createCompletionActionDriver(deps) {
         result
       );
       return;
+    }
+    // A person's merge refused before its command was sent ends with that
+    // refusal (UI-yvny §4). Its row would otherwise stay queued under a root
+    // that is back in `gating`, where nothing takes it up again.
+    const authority = queuedAuthority(queue, root_bead_id);
+    if (
+      authority?.direct &&
+      result?.action === 'refused' &&
+      !queue.merge_sends?.[authority.direct.pr_url] &&
+      queue.direct_merges?.[root_bead_id]?.state !== 'calling'
+    ) {
+      const ended = deps.store.recordDirectMerge(
+        deps.workspace,
+        authority,
+        'refused',
+        null,
+        result.reason ?? 'refused'
+      );
+      if (ended.ok) {
+        queue = ended.queue;
+        intent = queue.completion_intents[root_bead_id];
+      }
     }
     const merged =
       result &&
@@ -6020,6 +6176,17 @@ export function createCompletionActionDriver(deps) {
       settleFailure(root_bead_id, result.reason, 'conflict_resolution');
       return;
     }
+    if (settledWithoutRound(root_bead_id, intent, result)) {
+      return;
+    }
+    // A failed verification, a review and the shared spec each have a wait of
+    // their own, which the gate finds.
+    const waits =
+      result?.action !== 'refused' ||
+      classifyCompletionFailure(result.reason).class === 'metadata_watch';
+    if (!waits && endedByRefusal(root_bead_id, result, moved)) {
+      return;
+    }
     let gated;
     try {
       gated = await deps.prActions.completionGate(subject_bead_id, 'root');
@@ -6027,6 +6194,15 @@ export function createCompletionActionDriver(deps) {
       gated = null;
     }
     if (gated?.ok === true) {
+      // It found none, so the next round starts from the same place and this
+      // refusal counts like any other.
+      if (
+        waits &&
+        gated.verdict?.enabled === true &&
+        endedByRefusal(root_bead_id, result, moved)
+      ) {
+        return;
+      }
       deps.store.setCompletionSubject(deps.workspace, {
         root_bead_id,
         phase: 'gating',

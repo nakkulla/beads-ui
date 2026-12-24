@@ -2401,6 +2401,198 @@ describe('merge click — a zero exit is not a merge (§6)', () => {
   });
 });
 
+describe('merge click — the send record (UI-yvny §4)', () => {
+  const MINUTE = 60_000;
+  const DEADLINE = 1000 + 30 * MINUTE;
+  const LOST = /** @type {any} */ ({
+    state: 'error',
+    reason: 'gh_failed',
+    failure_class: 'network'
+  });
+
+  /** @param {{ snapshot: (workspace: string) => any }} store */
+  const sendOf = (store) => store.snapshot(WS).merge_sends?.[prOf().url];
+
+  test('saves the send before the command leaves', async () => {
+    const h = makeActions();
+    /** @type {any} */
+    let on_disk;
+    h.gh.mergeSquash.mockImplementationOnce(async () => {
+      on_disk = sendOf(createQueueStore());
+      return LOST;
+    });
+
+    await h.actions.merge(BEAD);
+
+    expect(on_disk).toMatchObject({
+      bead_id: BEAD,
+      pr_url: prOf().url,
+      head_sha: 'sha-aaa',
+      target_base: 'main',
+      turn_id: null,
+      sent_at: 1000,
+      deadline_at: DEADLINE,
+      process: null,
+      exit: null
+    });
+  });
+
+  test('adds the process and the exit of the command as each becomes known', async () => {
+    const h = makeActions();
+    /** @type {any} */
+    let running;
+    /** @type {any} */ (h.gh).withSpawnReport = (
+      /** @type {(pid: number) => void} */ report
+    ) => ({
+      mergeSquash: async () => {
+        report(process.pid);
+        running = sendOf(h.store);
+        return LOST;
+      }
+    });
+
+    await h.actions.merge(BEAD);
+
+    expect(running).toMatchObject({
+      process: { pid: process.pid, started_at: expect.any(Number) },
+      exit: null
+    });
+    expect(sendOf(h.store).exit).toEqual({
+      at: 1000,
+      reason: 'merge_failed:network'
+    });
+  });
+
+  test('sends nothing when the send cannot be saved', async () => {
+    const h = makeActions();
+    vi.spyOn(h.store, 'recordMergeSend').mockImplementation(() => {
+      throw new Error('disk full');
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result).toMatchObject({ ok: false, action: 'refused' });
+    expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+  });
+
+  test('sends one command for one request across a lost reply and a restart', async () => {
+    const first = makeActions();
+    first.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await first.actions.merge(BEAD);
+    const next = makeActions({
+      store: createQueueStore(),
+      now: () => 1000 + 5 * MINUTE
+    });
+
+    const result = await next.actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      action: 'merge_unconfirmed',
+      confirm_deadline_at: DEADLINE
+    });
+    expect(first.gh.mergeSquash).toHaveBeenCalledTimes(1);
+    expect(next.gh.mergeSquash).not.toHaveBeenCalled();
+  });
+
+  test('asks for the outcome of an open send before gating the PR', async () => {
+    const first = makeActions();
+    first.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await first.actions.merge(BEAD);
+    const repoOperations = failedVerifyOperations();
+    const next = makeActions({ store: createQueueStore(), repoOperations });
+
+    const result = await next.actions.merge(BEAD);
+
+    expect(result.action).toBe('merge_unconfirmed');
+    expect(repoOperations.ensureVerify).not.toHaveBeenCalled();
+  });
+
+  test('sends nothing for a merge another look settled during the read', async () => {
+    const h = makeActions();
+    h.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await h.actions.merge(BEAD);
+    h.gh.prDetail.mockImplementationOnce(async () => {
+      h.store.settleUnlandedMerge(WS, {
+        ...sendOf(h.store),
+        reason: 'merge_not_landed'
+      });
+      return { state: 'ok', data: prOf() };
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      action: 'refused',
+      reason: 'retry_exhausted:merge_not_landed'
+    });
+    expect(h.gh.mergeSquash).toHaveBeenCalledTimes(1);
+  });
+
+  test('waits for GitHub while the outcome of an open send cannot be read', async () => {
+    const first = makeActions();
+    first.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await first.actions.merge(BEAD);
+    const next = makeActions({ store: createQueueStore(), details: [LOST] });
+
+    const result = await next.actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      reason: 'github_unreachable',
+      failure_class: 'network',
+      wait_point: 'merge_confirm'
+    });
+    expect(sendOf(next.store)).toBeDefined();
+  });
+
+  test('ends a refused merge whose PR reads draft right after the refusal', async () => {
+    const h = makeActions({
+      mergeFails: true,
+      details: [prOf(), prOf(), prOf({ is_draft: true })]
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      ok: false,
+      action: 'refused',
+      reason: 'retry_exhausted:pr_draft'
+    });
+    expect(sendOf(h.store)).toBeUndefined();
+    expect(h.store.snapshot(WS).auto_merge_skips[BEAD]).toMatchObject({
+      head_sha: 'sha-aaa',
+      reason: 'retry_exhausted:pr_draft'
+    });
+  });
+
+  test('closes the send when GitHub names why it refused', async () => {
+    const h = makeActions();
+    h.gh.mergeSquash.mockResolvedValueOnce(
+      /** @type {any} */ ({ state: 'error', reason: 'protected_branch' })
+    );
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result.reason).toBe('merge_failed:protected_branch');
+    expect(h.gh.mergeSquash).toHaveBeenCalledTimes(1);
+    expect(h.store.snapshot(WS)).toMatchObject({ merge_sends: {} });
+  });
+
+  test('closes the send once the PR is observed merged', async () => {
+    const first = makeActions();
+    first.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await first.actions.merge(BEAD);
+    const next = makeActions({
+      store: createQueueStore(),
+      details: [prOf({ state: 'MERGED', merged_sha: 'c'.repeat(40) })]
+    });
+
+    const result = await next.actions.merge(BEAD);
+
+    expect(result.action).toBe('already_merged');
+    expect(next.store.snapshot(WS)).toMatchObject({ merge_sends: {} });
+  });
+});
+
 describe('post-merge cleanup — the pr-finish contract ORDER (§6)', () => {
   test('clears a base containment failure after a successful cleanup retry', async () => {
     let fail_fetch = true;

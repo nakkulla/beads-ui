@@ -61,7 +61,9 @@ import {
   REVIEW_HOLD_REASONS,
   completionReviewWaitReason,
   conflictConversationOwns,
-  conflictRetryValid
+  conflictRetryValid,
+  mergeOutcomeOpen,
+  mergeTurnDeferred
 } from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import { cleanupRetryParked } from './resolution-ladder.js';
@@ -2657,6 +2659,19 @@ export function createMergeQueue(deps) {
   }
 
   /**
+   * Whether a merge command of this Bead's PR has no known outcome yet.
+   *
+   * @param {string} bead_id
+   * @returns {boolean}
+   */
+  function mergeSent(bead_id) {
+    const queue = snapshot();
+    return Object.values(queue?.merge_sends ?? {}).some(
+      (send) => send.bead_id === bead_id && mergeOutcomeOpen(queue, send.pr_url)
+    );
+  }
+
+  /**
    * Re-probe before every effect. A ready resolution is charged exactly once
    * after the probe and before the selected merge/update/resolver action.
    *
@@ -2682,6 +2697,11 @@ export function createMergeQueue(deps) {
       queuedEntry(queue_bead_id)?.authority?.direct ||
       queuedEntry(queue_bead_id)?.authority?.source === AUTO_REVERIFY
     ) {
+      return runMerge(subject_bead_id, queue_bead_id);
+    }
+    // What the PR looks like now decides nothing while a merge it was already
+    // sent has no known outcome (UI-yvny §4); the merge asks for that first.
+    if (mergeSent(subject_bead_id)) {
       return runMerge(subject_bead_id, queue_bead_id);
     }
     const initial_authority = queuedEntry(queue_bead_id)?.authority?.id;
@@ -2941,7 +2961,10 @@ export function createMergeQueue(deps) {
       // gating root on a GitHub hold does (UI-aui8 §3.3, §3.7).
       if (completionReviewWaitReason(intent)) {
         await holdCompletionReview(root_bead_id, intent);
-      } else if (keptGithubWait(root_bead_id)) {
+      } else if (
+        keptGithubWait(root_bead_id) ||
+        mergeTurnDeferred(snapshot(), root_bead_id, now())
+      ) {
         held_this_pass.add(root_bead_id);
       } else {
         halted = true;
@@ -3017,8 +3040,13 @@ export function createMergeQueue(deps) {
     if (intent.phase !== 'merging') {
       // A root whose observation stands on a GitHub hold keeps its slot and
       // yields this pass (UI-aui8 §3.3, §3.7): the completion intent's next
-      // observation judges it, and the items behind it keep merging.
-      if (githubHoldOf(root_bead_id)) {
+      // observation judges it, and the items behind it keep merging. So does
+      // one whose sent merge has no outcome yet, or whose next round after a
+      // refusal is not due (UI-yvny §4).
+      if (
+        githubHoldOf(root_bead_id) ||
+        mergeTurnDeferred(snapshot(), root_bead_id, now())
+      ) {
         held_this_pass.add(root_bead_id);
         return;
       }
@@ -3216,11 +3244,20 @@ export function createMergeQueue(deps) {
         }
         continue;
       }
-      if (action === 'merge_unconfirmed') {
+      // A command refused for a reason nobody classified may still land, so it
+      // waits for its outcome like an accepted one (UI-yvny §4).
+      if (
+        action === 'merge_unconfirmed' ||
+        result.confirm_deadline_at !== undefined
+      ) {
         if (unconfirmed_deadline === null) {
-          unconfirmed_deadline = now() + unconfirmedWaitMs();
+          unconfirmed_deadline =
+            result.confirm_deadline_at ?? now() + unconfirmedWaitMs();
         }
-        if (confirm.first_transient_at === null) {
+        if (
+          action === 'merge_unconfirmed' &&
+          confirm.first_transient_at === null
+        ) {
           noteUnconfirmedObservation(confirm, result.failure_class);
         }
         const verdict = await watchUnconfirmed(
@@ -3673,7 +3710,8 @@ export function createMergeQueue(deps) {
 
       if (action === 'merge_unconfirmed') {
         if (unconfirmed_deadline === null) {
-          unconfirmed_deadline = now() + unconfirmedWaitMs();
+          unconfirmed_deadline =
+            result.confirm_deadline_at ?? now() + unconfirmedWaitMs();
         }
         if (confirm.first_transient_at === null) {
           // The command's own post-merge read may already have failed.
