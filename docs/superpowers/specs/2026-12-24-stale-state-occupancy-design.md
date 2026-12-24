@@ -3,6 +3,7 @@ scope:
   - server/worker/balance-runtime
   - server/worker/state-paths
   - server/worker/verification-progress
+  - app/state-home.test.js
 ---
 
 # 끝난 실행의 낡은 기록을 점유로 세지 않고, 시험이 실제 상태 폴더에 쓰지 못하게 한다 (UI-smw3)
@@ -49,10 +50,11 @@ scope:
 
 등록되지 않은 상태 폴더의 기록에만 규칙 하나를 더한다. 기록된 시작 시각이 이 기기의 마지막 부팅보다 앞서면 그 실행은 끝난 것으로 보고 세지 않는다. 재부팅을 넘겨 사는 프로세스는 없으므로 이것은 추정이 아니라 종료의 증거다.
 
-- 대상은 시도 기록(`started_at`)과 대화 창 기록(`launched_at`)이다. 시도를 빼면 그 시도에 딸린 위임 실행도 함께 뺀다.
-- 시작 시각이 없거나 숫자가 아니면 지금처럼 사용 중으로 센다. 부팅 시각을 구하지 못하면 아무 기록도 빼지 않는다.
+- 대상은 시도 기록(`started_at`), 대화 창 기록(`launched_at`), 위임 실행 기록(`started_at`)이다. 기록마다 자기 시작 시각으로 판정한다.
+- 부팅 전 시도라도 거기에 딸린 위임 실행은 따로 본다. 큐에 저장된 위임 실행과 별도 감시 기록 모두, 위임 실행이 부팅 뒤에 시작했으면 지금처럼 사용 중으로 센다.
+- 시작 시각이 없거나 숫자가 아니면 지금처럼 사용 중으로 센다. 위임 실행도 같다. 부팅 시각을 구하지 못하면 아무 기록도 빼지 않는다.
 - 부팅 뒤에 시작한 기록은 러너 이름이 없어도 지금처럼 센다.
-- 등록된 저장소, 읽지 못하는 큐 파일, 종료 기록, 계정 보류를 다루는 방식은 바꾸지 않는다.
+- 등록된 저장소, 읽지 못하는 큐 파일과 위임 감시 기록, 종료 기록, 계정 보류를 다루는 방식은 바꾸지 않는다.
 
 - 결정: 기준은 부팅 시각 하나로 한다. "러너 이름이 없음"이나 "등록되지 않음"으로 거르면 살아 있을 수 있는 실행까지 놓친다. 저장소 경로가 `/repo`인지 보는 방법은 시험 자료의 모양에 기댄다.
 - 결정: 등록된 저장소에는 이 규칙을 쓰지 않는다. 그 기록은 Worker의 기존 정산이 생존을 직접 확인한다.
@@ -63,20 +65,20 @@ scope:
 
 | 읽는 곳 | 쓰는 값 | 이 변경의 영향 |
 | --- | --- | --- |
-| agy 보류의 머신 로그인 확인 — server/worker/provider-health.js:2002 | 사용 중 | 잔여 때문에 늘 미루던 확인이 진행된다 |
-| 머신 로그인 방식 agy 리뷰의 재개 — server/worker/scheduler.js:28580 | 사용 중 | 잔여 때문에 늘 거절되던 재개가 진행된다 |
+| agy 보류의 머신 로그인 확인 — server/worker/provider-health.js:2002 | 사용 중 | 잔여 때문에 걸리던 점유 조건이 풀린다 |
+| 머신 로그인 방식 agy 리뷰의 재개 — server/worker/scheduler.js:28580 | 사용 중. 큐의 agy 실행 기록도 직접 읽음 | 잔여 때문에 걸리던 점유 조건이 풀린다. 직접 읽는 검사는 그대로다 |
 | Claude·Codex 로그인 균형 — server/index.js:425 | 사용 중, 보류 | 균형 모드를 켜면 쉬는 때에 전환된다. 지금은 꺼져 있다 |
-| agy 로그인 균형 — server/worker/agy-active-account.js:944 | 사용 중, 보류 | 위와 같다 |
-| 새 실행의 계정 선택 — server/worker/scheduler.js:7808 | 보류만 | 없음 |
+| agy 로그인 균형과 계정이 고정되지 않은 agy 새 실행 — server/worker/agy-active-account.js:944, server/worker/scheduler.js:29543 | 사용 중, 보류 | 위와 같다. 새 실행도 균형 모드를 켰을 때만 이 판정을 거친다 |
+| Claude·Codex 새 실행의 계정 선택 — server/worker/scheduler.js:7808 | 보류만 | 없음 |
 | agy 사용량 확인의 자체 검사 — server/worker/scheduler.js:7536 | 러너가 agy인 기록만 직접 읽음 | 없음. 잔여에 해당 기록이 없다 |
-| 프리셋 삭제의 참조 검사 — server/worker/exec-preset-coordinator.js:148 | 큐 전체 | 없음 |
+| 옛 프리셋·실행 기본값의 이전 — server/worker/exec-preset-coordinator.js:669 | 해당 저장소의 큐 원본 | 없음. 큐를 찾는 방식은 바꾸지 않는다 |
 
 ## 4. 시험의 상태 폴더 격리
 
 상태 폴더 경로를 정하는 함수 한 곳에서 막는다. Vitest가 도는 프로세스에서 `XDG_STATE_HOME`이 비어 있으면 실제 홈 대신 시스템 임시 폴더 아래의 시험용 경로를 돌려준다. 시험 묶음이 무엇이든, 정리 순서가 어떻든 결과가 같다.
 
 - `XDG_STATE_HOME`에 값이 있으면 지금처럼 그 값을 쓴다. Vitest 밖에서는 규칙이 바뀌지 않는다.
-- 검증 진행 파일도 이 함수로 경로를 정한다.
+- 검증 진행 파일은 `XDG_STATE_HOME`이 빈 문자열이거나 없을 때 쓰는 기본 경로만 이 함수에서 받는다. 값이 있을 때의 해석은 그대로 둔다. 공백만 있는 값도 지금처럼 그대로 써서, Vitest 밖에서 기존 복구 증거를 찾는 위치가 달라지지 않는다.
 - 환경 변수를 새로 짜서 띄운 자식 프로세스에는 `VITEST` 표시가 없다. 그런 시험은 지금처럼 자기 상태 폴더를 직접 넘긴다.
 
 - 결정: 경로 함수에서 막는다. 시험 파일의 정리 코드를 하나씩 고치면 수십 곳을 바꿔야 하고 새 시험이 같은 틈을 다시 만든다. 시험 전체의 `HOME`을 바꾸면 git 신원처럼 홈에 기대는 시험까지 흔든다.
@@ -94,12 +96,14 @@ scope:
 | 수용 기준 | 확인 |
 | --- | --- |
 | 미등록 폴더에 부팅 전에 시작한 "실행 중" 기록만 있으면, 러너 이름이 없어도 세 러너 모두 쉬는 것으로 나온다 | `server/worker/balance-runtime.test.js` (사용 중으로 나옴) |
-| 미등록 폴더의 부팅 전 대화 창 기록과, 부팅 전 시도에 딸린 위임 실행도 세지 않는다 | `server/worker/balance-runtime.test.js` (사용 중으로 나옴) |
+| 미등록 폴더의 부팅 전 대화 창 기록과 부팅 전 위임 실행도 세지 않는다 | `server/worker/balance-runtime.test.js` (사용 중으로 나옴) |
+| 부팅 전 시도에 딸린 위임 실행이 부팅 뒤에 시작했거나 시작 시각이 없으면 사용 중이다. 큐에 저장된 기록과 별도 감시 기록에서 각각 확인한다 | `server/worker/balance-runtime.test.js` 보존 |
 | 부팅 뒤에 시작한 미등록 기록, 시작 시각이 없는 기록, 부팅 시각을 구하지 못한 경우는 사용 중이다 | `server/worker/balance-runtime.test.js` 보존 |
 | 등록된 저장소의 부팅 전 기록, 읽지 못하는 큐 파일은 사용 중이고 미등록 폴더의 계정 보류는 그대로 읽힌다 | `server/worker/balance-runtime.test.js` 보존 |
 | 서버 쪽 시험 묶음에서 시험 도중 `XDG_STATE_HOME`을 지워도 상태 폴더가 실제 홈 아래가 아니다 | `server/worker/state-paths.test.js` (실제 홈이 나옴) |
-| 화면 쪽 시험 묶음에서 아무 설정 없이도 상태 폴더가 실제 홈 아래가 아니다 | `app/` 아래 새 시험 1건 (실제 홈이 나옴) |
-| 검증 진행 파일의 경로도 같은 규칙을 따른다 | `server/worker/state-paths.test.js` 또는 이웃 시험 (실제 홈이 나옴) |
+| 화면 쪽 시험 묶음에서 아무 설정 없이도 상태 폴더가 실제 홈 아래가 아니다 | `app/state-home.test.js` 새 파일 (실제 홈이 나옴) |
+| `XDG_STATE_HOME`이 비면 검증 진행 파일의 경로도 실제 홈 아래가 아니다 | `server/worker/verification-progress.test.js` 새 파일 (실제 홈이 나옴) |
+| `VITEST` 표시가 없으면 검증 진행 파일의 경로는 값이 없을 때, 값이 있을 때, 공백만 있을 때 모두 지금과 같다 | `server/worker/verification-progress.test.js` 보존 |
 | `VITEST` 표시가 없으면 기본 경로는 `$HOME/.local/state`이고, `XDG_STATE_HOME`이 있으면 그 값이다 | `server/worker/state-paths.test.js` 보존. 기본 경로 시험은 표시를 지우고 확인하도록 고친다 |
 | 전체 시험을 돌린 뒤 실제 상태 폴더에 새 폴더가 생기지 않는다 | 전체 `npm test` 앞뒤로 `ls "$HOME/.local/state/bdui"` 목록 비교 |
 
