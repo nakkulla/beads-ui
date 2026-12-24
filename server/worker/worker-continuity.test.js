@@ -2627,3 +2627,92 @@ test('refuses a resume whose reservation cannot be saved', async () => {
   expect(result).toMatchObject({ ok: false, reason: 'reservation_failed' });
   expect(w.requests).toHaveLength(0);
 });
+
+/**
+ * What an observation of the issue says about the current stop.
+ *
+ * @param {Awaited<ReturnType<typeof stopped>>} w
+ * @param {{ ids: string[], waits: boolean, ready?: boolean }} reading
+ */
+const fixes = (w, { ids, waits, ready = false }) => ({
+  stop: w.stop(),
+  base: ['UI-old'],
+  ids,
+  waits,
+  ready
+});
+
+test('keeps what it stopped on while it waits for the issue that fixes it', async () => {
+  const w = await stopped('authority');
+  const stop_id = w.stop();
+
+  await w.observe({ fixes: fixes(w, { ids: ['UI-9'], waits: true }) });
+  const { continuity } = w.store.snapshot(ROOT).attempts[ID];
+  await w.observe({ fixes: fixes(w, { ids: [], waits: false }) });
+
+  expect(continuity).toMatchObject({
+    reason: 'prerequisite',
+    wait: 'prerequisite',
+    stop_id,
+    original_wait: 'authority',
+    fix_ids: ['UI-9']
+  });
+  expect(w.store.snapshot(ROOT).attempts[ID].continuity).toEqual({
+    phase: 'waiting',
+    slot: false,
+    reason: 'authority',
+    wait: 'authority',
+    stop_id
+  });
+});
+
+test('ignores what was read for an earlier stop', async () => {
+  const w = await stopped('authority');
+  const earlier = fixes(w, { ids: ['UI-9'], waits: true });
+  await w.press();
+  await w.stopAgain('t2');
+
+  await w.observe({ fixes: earlier });
+
+  expect(w.inspect()).toMatchObject({ wait: 'authority' });
+  expect(w.inspect().fixes).toBeUndefined();
+});
+
+test('leaves a reserved resume on the stop a person pressed', async () => {
+  let room = false;
+  const w = await stopped('authority', [], { canRun: () => room });
+  await w.press({ grant: GRANT });
+
+  await w.observe({ fixes: fixes(w, { ids: ['UI-9'], waits: true }) });
+  room = true;
+  await w.observe({});
+
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect()).toMatchObject({ phase: 'work', grant: { text: GRANT } });
+});
+
+test('takes a permission for the original stop once its fixes are closed', async () => {
+  const w = await stopped('authority');
+  await w.observe({ fixes: fixes(w, { ids: ['UI-9'], waits: true }) });
+  const early = await w.press({ grant: GRANT });
+  await w.observe({
+    fixes: fixes(w, { ids: ['UI-9'], waits: true, ready: true })
+  });
+
+  const result = await w.press({ grant: GRANT });
+
+  expect(early.ok).toBe(false);
+  expect(result.ok).toBe(true);
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect().grant.text).toBe(GRANT);
+});
+
+test('keeps the place of a reserved resume across later presses', async () => {
+  const w = await stopped('authority', [], { canRun: () => false });
+  await w.press();
+
+  w.wait(5000);
+  await w.press({ text: '나중 지시' });
+
+  expect(w.inspect().reserved_at).toBe(1_000_000);
+});

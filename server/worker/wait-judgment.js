@@ -196,6 +196,15 @@ const HUMAN_RESUME_REASONS = new Set([
 const OPEN_ONLY_RESUME_REASONS = new Set(['failure', 'environment']);
 
 /**
+ * Whether an open window stopped on `wait` is one a person may continue.
+ *
+ * @param {any} wait
+ */
+export function personResumesWait(wait) {
+  return HUMAN_RESUME_REASONS.has(wait) || OPEN_ONLY_RESUME_REASONS.has(wait);
+}
+
+/**
  * @typedef {{ stop_id: string, reason: string, window: 'open'|'closed', grant: boolean, pending?: 'slot_wait'|'delivery' }} HumanResume
  * `grant` says whether text written for this stop is a permission. `pending`
  * stands while a person's resume of it is reserved: `slot_wait` until a slot
@@ -223,7 +232,13 @@ export function judgeHumanResume(attempt, queue) {
   const control = attempt.continuity;
   const recovery = attempt.cause_detail?.recovery;
   const closed = attempt.status === 'waiting' && !!recovery;
-  const reason = closed ? recovery.reason : control?.wait;
+  // Once every issue that fixes an open stop is closed, nothing is left to
+  // wait for but the stop itself.
+  const reason = closed
+    ? recovery.reason
+    : control?.fixed
+      ? control.original_wait
+      : control?.wait;
   const ended = closed ? attempt.cause_detail.conversation : null;
   if (
     !closed &&
@@ -241,10 +256,7 @@ export function judgeHumanResume(attempt, queue) {
     return 'prerequisite_unmet';
   }
   if (
-    !(
-      HUMAN_RESUME_REASONS.has(reason) ||
-      (!closed && OPEN_ONLY_RESUME_REASONS.has(reason))
-    ) ||
+    !(closed ? HUMAN_RESUME_REASONS.has(reason) : personResumesWait(reason)) ||
     attempt.worker_decision?.outcome?.action === 'ask' ||
     ended?.ended_by === 'hold' ||
     // The person said they would finish it themselves.

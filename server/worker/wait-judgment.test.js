@@ -3507,6 +3507,30 @@ describe('a person resuming a stopped Worker', () => {
     humanResumeOf(attempt, { attempts: { a: attempt } });
 
   test.each([
+    ['refuses while the issue that fixes the stop is open', false, null],
+    [
+      'offers the original stop once that issue is closed',
+      true,
+      { stop_id: 'stop-1', reason: 'authority', window: 'open', grant: true }
+    ]
+  ])('%s', (_label, fixed, expected) => {
+    const attempt = open({
+      continuity: {
+        phase: 'waiting',
+        slot: false,
+        reason: 'prerequisite',
+        wait: 'prerequisite',
+        stop_id: 'stop-1',
+        original_wait: 'authority',
+        fix_ids: ['UI-9'],
+        ...(fixed ? { fixed: true } : {})
+      }
+    });
+
+    expect(offer(attempt)).toEqual(expected);
+  });
+
+  test.each([
     'authority',
     'credential',
     'no_progress',

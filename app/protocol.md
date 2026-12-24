@@ -1627,6 +1627,23 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   replaces. `reserved` is true while a person's resume is still owed to it. The
   session identity, draft, decisions, permission text and operation requests
   remain private. A direct user session retains its existing controls.
+- A `blocks` prerequisite linked after a window stopped on a reason that
+  `human_resume` covers is the issue that fixes the stop (UI-npf7). While one is
+  open, `wait` is `prerequisite` and the serial lane is free, as for any
+  prerequisite wait; `original_wait` keeps the reason of the stop and `fix_ids`
+  the linked issues. When every one of them reads `closed` and `auto_advance` is
+  on, the same window continues once, without a permission. `fixed: true` says
+  they are all closed while `auto_advance` is off, and `human_resume` then
+  offers the original reason again. An unlinked issue leaves the list, and an
+  empty list returns the stop to `original_wait`. Prerequisites linked before
+  the stop never count, nor do any for a closed window.
+- A window that was waiting or paused when it went away is settled once its
+  pane, its bootstrap process and its process group are all confirmed gone; any
+  one unknown keeps `hub_phase: 'recovery_wait'`. The attempt becomes the closed
+  wait of the reason the window recorded, with the same `stop_id`: a stop that
+  waited for its fix returns to `original_wait` and only a person continues it.
+  A pause becomes a pause with a closed window. A resume a person had reserved
+  moves to the closed wait with its text.
 - `discord_delivery` has a `state` of `pending`, `sent`, `failed` or `unknown`
   and an optional confirmed thread `url`. The GET response from
   `/api/worker/notice-owner/cutover` preserves the legacy fields and adds
@@ -1787,12 +1804,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
 - A closed wait continues only its original conversation in a new attempt, which
   inherits the original attempt number, and takes the same reservation as
   `worker-resolve-in-session`; that click is refused `resume_reserved` while a
-  resume is reserved. A reserved closed wait survives a restart, starts from the
-  periodic interactive pass, and is started once: a start that fails is not
-  repeated and leaves its `resume_refused`. Refusals include `stop_changed`,
-  `grant_not_accepted`, `original_conversation_missing`, `already_resumed`,
-  `conversation_live`, `owner_mismatch`, `prerequisite_unmet`,
-  `reservation_failed` and the existing launch refusals.
+  resume is reserved. A reserved closed wait survives a restart and is started
+  once: a start that fails is not repeated and leaves its `resume_refused`.
+  Refusals include `stop_changed`, `grant_not_accepted`,
+  `original_conversation_missing`, `already_resumed`, `conversation_live`,
+  `owner_mismatch`, `prerequisite_unmet`, `reservation_failed` and the existing
+  launch refusals.
+- A resume reserved with `slot_wait`, for an open window or a closed wait, takes
+  the next free slot before the queue does, in the order people asked. One whose
+  lane is taken, or held up as `delivery`, leaves the slot to the queue. The
+  automatic continuation has no such priority.
 - `pr_observations[bead_id].resolution_status` is optional. It carries
   `{ state, live, history, next_at, allowed, reason }` for a PR repair or
   conflict resolver. `state` is `running`, `paused`, `waiting`, `retry_wait` or

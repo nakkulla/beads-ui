@@ -8,10 +8,17 @@ import {
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
-import { humanResumeOf } from './wait-judgment.js';
+import { humanResumeOf, personResumesWait } from './wait-judgment.js';
 
 /** @typedef {(operation:string, payload:any)=>Promise<any>} WorkerHub */
-/** @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,person?:boolean,stop_id?:string,grant?:string,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
+/**
+ * What the issue's prerequisites say about one stop. `base` was linked when it
+ * stopped, `ids` joined later. `waits` puts the stop on `prerequisite` for
+ * them, and `ready` says all of them are closed.
+ *
+ * @typedef {{stop:string,base:string[],ids:string[],waits:boolean,ready:boolean}} FixReading
+ */
+/** @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,person?:boolean,stop_id?:string,grant?:string,linked?:string[]|null,fixes?:FixReading,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
 
 /**
  * @param {number} pid
@@ -126,7 +133,9 @@ export function sessionQuiescent(current) {
  * pending user decisions and permission text stay in the private control
  * record. `wait` repeats the public wait token that `reason` loses to a
  * passing refusal and to a pause. `reserved` says only that a person's resume
- * is still owed.
+ * is still owed. A stop waiting for the issues that fix it waits on
+ * `prerequisite` and names what it stopped on in `original_wait`; `fixed` says
+ * those issues are all closed.
  *
  * @param {any} row
  */
@@ -141,6 +150,13 @@ function projection(row) {
       : {}),
     ...(row.wait ? { wait: row.wait } : {}),
     ...(row.stop_id ? { stop_id: row.stop_id } : {}),
+    ...(row.fixes?.wait
+      ? {
+          original_wait: row.fixes.wait,
+          fix_ids: row.fixes.ids,
+          ...(row.fixes.ready ? { fixed: true } : {})
+        }
+      : {}),
     ...(personReserved(row) ? { reserved: true } : {}),
     ...(row.question_id ? { question: true } : {})
   };
@@ -245,6 +261,59 @@ function nameStop(row) {
   if (row.grant && !personReserved(row)) {
     forgetText(row);
   }
+}
+
+/**
+ * A person's resume still owed to a window that is gone, for the closed wait
+ * that takes its place.
+ *
+ * @param {any} row
+ */
+export function owedPersonResume(row) {
+  return personReserved(row) && !row.request
+    ? {
+        stop_id: row.stop_id,
+        grant: row.grant ?? null,
+        instructions: row.instructions ?? undefined,
+        at: row.reserved_at
+      }
+    : null;
+}
+
+/**
+ * What a stop is about, whatever its record waits for right now.
+ *
+ * @param {any} row
+ * @returns {string|null}
+ */
+export function originalWait(row) {
+  return row.fixes?.wait ?? row.wait ?? null;
+}
+
+/**
+ * Open the prerequisite record of a stop that begins now. `linked` is null
+ * when the issue could not be read. That is not the same as no record at all,
+ * which only a stop from before this record existed has: its base is the list
+ * the attempt started with, while an unread base is the first list read.
+ *
+ * @param {any} row
+ * @param {string[]|null} linked
+ */
+function openFixes(row, linked) {
+  nameStop(row);
+  row.fixes = { stop: row.stop_id, base: linked, ids: [] };
+}
+
+/**
+ * @param {any} row
+ * @param {string[]} linked - Every prerequisite the issue links now.
+ * @param {string[]|undefined} initial - Those linked when the attempt began.
+ */
+export function linkedFixes(row, linked, initial) {
+  const saved = row.fixes?.stop === row.stop_id ? row.fixes : null;
+  /** @type {string[]} */
+  const base = (saved ? saved.base : initial) ?? linked;
+  return { base, ids: linked.filter((id) => !base.includes(id)) };
 }
 
 /** @typedef {{id:string,stop:string,source:'ui',text:string,at:number}} ResumeGrant */
@@ -489,7 +558,10 @@ export function createWorkerSession(deps) {
           ? 'already_resumed'
           : 'stop_changed';
       }
-      if (input.grant && row.wait !== 'authority') {
+      if (
+        input.grant &&
+        (row.fixes?.ready ? originalWait(row) : row.wait) !== 'authority'
+      ) {
         return 'grant_not_accepted';
       }
       const offer = humanResumeOf({ ...attempt, continuity: projection(row) });
@@ -508,6 +580,9 @@ export function createWorkerSession(deps) {
         row.grant = resumeGrant(offer.stop_id, input.grant, Date.now());
       } else if (!reserved) {
         delete row.grant;
+      }
+      if (!reserved) {
+        row.reserved_at = Date.now();
       }
       row.instructions = input.text || (reserved ? row.instructions : null);
       row.resume_text = personText(row);
@@ -529,6 +604,22 @@ export function createWorkerSession(deps) {
       pressed = true;
       fresh = !reserved;
       return null;
+    }
+    if (
+      input.fixes &&
+      input.fixes.stop === row.stop_id &&
+      row.phase === 'waiting' &&
+      row.wait &&
+      !row.close_reason &&
+      !row.request &&
+      !row.pending_resume &&
+      !personReserved(row)
+    ) {
+      const { stop, base, ids, waits, ready } = input.fixes;
+      const wait = originalWait(row);
+      row.fixes = { stop, base, ids, ...(waits ? { wait, ready } : {}) };
+      row.wait = waits ? 'prerequisite' : wait;
+      row.position = row.wait;
     }
     if (input.person) {
       const refusal = reservePerson();
@@ -600,6 +691,7 @@ export function createWorkerSession(deps) {
           attempt.worker_decision?.outcome?.action === 'ask'))
     ) {
       row.wait = null;
+      delete row.fixes;
       row.enter = input.enter;
       row.parked_reason = input.parked_reason;
       row.public_reason = input.enter === 'parked' ? 'scope_change' : undefined;
@@ -615,6 +707,11 @@ export function createWorkerSession(deps) {
       row.authorized = false;
       row.wait = input.wait;
       row.position = input.wait;
+      if (input.linked === undefined) {
+        delete row.fixes;
+      } else {
+        openFixes(row, input.linked);
+      }
       save();
     }
     if (!row.terminal || !row.socket) {
@@ -760,6 +857,7 @@ export function createWorkerSession(deps) {
           row.wait = null;
           row.resumed_stop = row.stop_id;
           delete row.stop_id;
+          delete row.fixes;
           row.resume_text = null;
           if (!row.paused) {
             row.phase = 'work';
@@ -1222,6 +1320,9 @@ export function createWorkerSession(deps) {
       if (pin && pin.outcome?.action !== 'ask') {
         row.phase = 'waiting';
         row.wait = row.enter;
+        if (personResumesWait(row.wait)) {
+          openFixes(row, null);
+        }
         row.enter = null;
         row.slot = null;
         return save('technical_wait');
@@ -1250,7 +1351,7 @@ export function createWorkerSession(deps) {
       const technical =
         !person &&
         !!row.wait &&
-        !!attempt.worker_decision &&
+        (!!attempt.worker_decision || !!row.fixes?.wait) &&
         !['pr', 'deployment'].includes(row.wait);
       if (
         technical &&
