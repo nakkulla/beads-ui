@@ -29,6 +29,7 @@ import {
   vi
 } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
+import { sharedFixture } from '../../test/shared-group.js';
 import { createActivityStore } from './activity-store.js';
 import { workflowScriptDir } from './attempt-facts.js';
 import { beadDeferLockKey } from './bead-defer.js';
@@ -201,6 +202,7 @@ function seedStore(options = {}) {
  *   failureConversation?: { launchForBead: (input: any) => Promise<any> },
  *   timeline?: { append: (input: any) => unknown },
  *   now?: () => number,
+ *   sleep?: (ms: number) => Promise<void>,
  *   conditionWaitPolicy?: () => any
  * }} [options]
  */
@@ -645,7 +647,7 @@ function makeActions(options = {}) {
       hasConfig: async () => ({ ok: true, present: false })
     },
     requeryDelayMs: 0,
-    sleep: async () => {},
+    sleep: options.sleep || (async () => {}),
     now: options.now || (() => 1000),
     ...(options.conditionWaitPolicy
       ? { conditionWaitPolicy: options.conditionWaitPolicy }
@@ -11577,5 +11579,314 @@ describe('[완료로 내리기] — a merged row ends on a person’s confirmati
     expect(
       h.calls.filter((call) => call.startsWith('wt:') || call === 'git:push')
     ).toEqual([]);
+  });
+});
+
+describe('shared acceptance failures at the parent close (UI-laef)', () => {
+  const MERGED = 'c'.repeat(40);
+  const HEAD = 'a'.repeat(40);
+  const RETRY_WAIT_MS = 5000;
+
+  /**
+   * A merged row whose shared Bead is closed, in the lane its delivery uses:
+   * `lane` from a Worker attempt, `external` from a session's own PR.
+   *
+   * @param {'lane'|'external'} kind
+   * @param {Array<Error|(() => Promise<boolean>)>} outcomes - What each shared
+   * acceptance does.
+   */
+  function sharedRow(kind, outcomes) {
+    const external = kind === 'external';
+    const pr = prOf({ state: 'MERGED', head_sha: HEAD, merged_sha: MERGED });
+    const subject = {
+      role: /** @type {const} */ ('root'),
+      bead_id: BEAD,
+      pr_url: pr.url,
+      head_sha: HEAD,
+      base_sha: 'b'.repeat(40),
+      merged_sha: null
+    };
+    const store = external ? createQueueStore() : seedStore();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    if (external) {
+      store.enqueueMergeAuto(WS, {
+        entries: [
+          {
+            bead_id: BEAD,
+            external: true,
+            head_sha: HEAD,
+            completion: {
+              source_attempt_id: null,
+              target_base: 'main',
+              subject
+            }
+          }
+        ]
+      });
+      store.promoteMergedExternal(WS, {
+        bead_id: BEAD,
+        merge_sha: MERGED,
+        head_ref: BEAD,
+        pr_url: pr.url,
+        link_completion: true
+      });
+    } else {
+      store.enqueueCompletionIntent(WS, {
+        root_bead_id: BEAD,
+        source_attempt_id: 'a1',
+        target_base: 'main',
+        subject
+      });
+    }
+    store.setCompletionSubject(WS, {
+      root_bead_id: BEAD,
+      phase: 'cleaning',
+      subject: { ...subject, merged_sha: MERGED }
+    });
+    /** @type {number[]} */
+    const waits = [];
+    const env = makeActions({
+      ...ON_BASE,
+      store,
+      details: [pr],
+      originSlug: 'o/r',
+      bdPrUrl: pr.url,
+      bdMetadata: { route: 'spec_backed', shared_spec: { version: 1 } },
+      sleep: async (ms) => {
+        waits.push(ms);
+      }
+    });
+    env.bd_status.set(BEAD, 'resolved');
+    env.bd.setStatus.mockImplementation(async (id, status) => {
+      env.bd_status.set(id, status);
+    });
+    const finish = vi.spyOn(sharedFinish, 'finishSharedSpec');
+    for (const outcome of outcomes) {
+      if (outcome instanceof Error) {
+        finish.mockRejectedValueOnce(outcome);
+      } else {
+        finish.mockImplementationOnce(outcome);
+      }
+    }
+    finish.mockRejectedValue(new Error('unexpected shared acceptance'));
+    onTestFinished(() => finish.mockRestore());
+    const driver = createCompletionActionDriver({
+      workspace: WS,
+      store,
+      prActions: env.actions
+    });
+    /** One coordinator pass: judge the row, then run what it decided. */
+    async function pass() {
+      const queue = store.snapshot(WS);
+      const intent = queue.completion_intents[BEAD];
+      const action = decideCompletionAction({
+        auto_merge: true,
+        intent,
+        fact: await driver.observe(BEAD, intent),
+        now: 1000
+      });
+      if (action) {
+        await driver.onAction(BEAD, action, intent);
+      }
+      return action?.kind ?? null;
+    }
+    return { store, env, finish, waits, pass };
+  }
+
+  /**
+   * The real acceptance over a real shared design whose first `fault` fails,
+   * as a busy owner or an unanswered Bead read makes it.
+   *
+   * @param {'write'|'read'} fault
+   */
+  function sharedDesign(fault) {
+    const accept = sharedFinish.finishSharedSpec;
+    const design = sharedFixture();
+    const issue = design.rows[design.ids[0]];
+    issue.status = 'closed';
+    let faults = 1;
+    /** @param {string} name */
+    const failOnce = (name) => {
+      if (name === fault && faults > 0) {
+        faults -= 1;
+        throw new Error('shared_spec_unavailable');
+      }
+    };
+    return {
+      result: () => issue.metadata.shared_result,
+      landing: design.members.provider.base_sha,
+      accept: () =>
+        accept(
+          design.owner,
+          issue,
+          {
+            landing: design.members.provider.base_sha,
+            verify: 'verify-a',
+            deploy: 'deploy-a'
+          },
+          {
+            ...design.options,
+            read: async (root, id) => {
+              failOnce('read');
+              return design.options.read(root, id);
+            },
+            write: async (_root, id, key, value) => {
+              failOnce('write');
+              design.rows[id].metadata[key] = structuredClone(value);
+            }
+          }
+        )
+    };
+  }
+
+  test.each(
+    /** @type {const} */ ([
+      ['lane', 'write'],
+      ['external', 'write'],
+      ['external', 'read']
+    ])
+  )(
+    'records the shared result of the %s row in the same cleanup after one failed %s',
+    async (kind, fault) => {
+      const design = sharedDesign(fault);
+      const row = sharedRow(kind, [design.accept, design.accept]);
+
+      await row.pass();
+
+      const queue = row.store.snapshot(WS);
+      expect(design.result()).toMatchObject({
+        landing: design.landing,
+        verified: true,
+        deployed: true
+      });
+      expect(queue.done.map((entry) => entry.bead_id)).toEqual([BEAD]);
+      expect(queue.cleanup_failed).toEqual({});
+      expect(row.waits).toEqual([RETRY_WAIT_MS]);
+    }
+  );
+
+  test.each(/** @type {const} */ (['lane', 'external']))(
+    'records the last error on the %s row after both acceptances fail',
+    async (kind) => {
+      const row = sharedRow(kind, [
+        new Error('shared_spec_unavailable'),
+        new Error('shared_spec_write')
+      ]);
+
+      await row.pass();
+
+      // A second store reads the file again, as a restart would.
+      const queue = createQueueStore().snapshot(WS);
+      expect(queue.completion_intents[BEAD].cleanup_failure).toEqual({
+        step: 'parent_close',
+        reason: 'shared_spec_result',
+        detail: 'shared_spec_write',
+        at: expect.any(Number)
+      });
+      expect(queue.cleanup_failed[BEAD].detail).toBe('shared_spec_write');
+      expect(row.finish).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  test.each(/** @type {const} */ (['lane', 'external']))(
+    'leaves the %s row to the existing judgment after both acceptances fail',
+    async (kind) => {
+      const row = sharedRow(kind, [
+        new Error('shared_spec_write'),
+        new Error('shared_spec_write')
+      ]);
+      await row.pass();
+
+      const next = await row.pass();
+
+      expect(next).toBe('needs_human');
+      expect(row.waits).toEqual([RETRY_WAIT_MS]);
+      expect(row.finish).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  test('keeps the last failure on the intent after a later cleanup finishes', async () => {
+    const row = sharedRow('external', [
+      new Error('shared_spec_write'),
+      new Error('shared_spec_write'),
+      async () => true
+    ]);
+    await row.pass();
+
+    await row.env.actions.retryCleanup(BEAD);
+
+    const queue = row.store.snapshot(WS);
+    expect(queue.done.map((entry) => entry.bead_id)).toEqual([BEAD]);
+    expect(queue.completion_intents[BEAD]).toMatchObject({
+      phase: 'completed',
+      cleanup_failure: { step: 'parent_close', detail: 'shared_spec_write' }
+    });
+  });
+
+  test.each(['shared_spec_result', 'Cannot read properties of undefined'])(
+    'does not repeat an acceptance that ended on "%s"',
+    async (message) => {
+      const row = sharedRow('lane', [new Error(message)]);
+
+      await row.pass();
+
+      expect(row.finish).toHaveBeenCalledTimes(1);
+      expect(row.waits).toEqual([]);
+      expect(row.store.snapshot(WS).cleanup_failed[BEAD].detail).toBe(message);
+    }
+  );
+
+  test('records a stop of an external PR the lane does not hold on its intent', async () => {
+    const pr = prOf({ state: 'MERGED', head_sha: HEAD, merged_sha: MERGED });
+    const store = createQueueStore();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    store.enqueueMergeAuto(WS, {
+      entries: [
+        {
+          bead_id: BEAD,
+          external: true,
+          head_sha: HEAD,
+          completion: {
+            source_attempt_id: null,
+            target_base: 'main',
+            subject: {
+              role: 'root',
+              bead_id: BEAD,
+              pr_url: pr.url,
+              head_sha: HEAD,
+              base_sha: 'b'.repeat(40),
+              merged_sha: null
+            }
+          }
+        }
+      ]
+    });
+    const env = makeActions({
+      ...ON_BASE,
+      store,
+      details: [pr],
+      bdPrUrl: pr.url,
+      bdStatus: { [BEAD]: 'resolved' },
+      external: {
+        [BEAD]: { bead_id: BEAD, pr_url: pr.url, pr_number: 304, added_at: 1 }
+      },
+      resolveBase: async () => ({ ok: false, reason: 'base_undeclared' })
+    });
+
+    const stopped = await env.actions.cleanupObservedMerge(BEAD, MERGED);
+
+    const queue = store.snapshot(WS);
+    expect(stopped.ok).toBe(false);
+    expect(queue.cleanup_failed).toEqual({});
+    expect(queue.completion_intents[BEAD].cleanup_failure).toMatchObject({
+      step: stopped.step,
+      reason: stopped.reason
+    });
   });
 });

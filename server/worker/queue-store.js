@@ -1623,6 +1623,17 @@
  * @property {true} [entry] - First conversation for this held PR/head.
  */
 /**
+ * The last post-merge cleanup stop of this root. `cleanup_failed` is dropped
+ * when the row lands and never covers an external PR the lane does not hold;
+ * this record outlives both, so a late landing can still be explained.
+ *
+ * @typedef {Object} CompletionCleanupFailure
+ * @property {string} step
+ * @property {string} reason
+ * @property {string|null} detail - The error text behind `reason`.
+ * @property {number} at
+ */
+/**
  * @typedef {Object} CompletionIntent
  * @property {Record<string,any>} [worker_decision]
  * @property {Record<string,any>[]} [verification_progress]
@@ -1651,6 +1662,8 @@
  * @property {CompletionHoldReturn} [hold_return] - The return conversation
  * still owed; absent when none is pending.
  * @property {true} [session_pr] - Root delivered by a session without a source attempt.
+ * @property {CompletionCleanupFailure} [cleanup_failure] - Absent until a
+ * cleanup of this root stops; evidence only, no decision reads it.
  * @property {CompletionTerminal|null} terminal_reason
  * @property {CompletionAutoResolution|null} auto_resolution
  * @property {CompletionAutoResolution|null} paused_resolution - The resolution
@@ -2761,6 +2774,9 @@ function normalizeCompletionIntent(root_bead_id, value) {
     value.hold_exit_notices
   );
   const hold_return = normalizeCompletionHoldReturn(value.hold_return);
+  const cleanup_failure = normalizeCompletionCleanupFailure(
+    value.cleanup_failure
+  );
   /** @type {ConflictRecovery[]} */
   const recoveries = [];
   for (const item of Array.isArray(value.conflict_recoveries)
@@ -2829,6 +2845,7 @@ function normalizeCompletionIntent(root_bead_id, value) {
     ...(followup_waits.length > 0 ? { followup_waits } : {}),
     ...(hold_exit_notices.length > 0 ? { hold_exit_notices } : {}),
     ...(hold_return ? { hold_return } : {}),
+    ...(cleanup_failure ? { cleanup_failure } : {}),
     ...(recoveries.length ? { conflict_recoveries: recoveries } : {}),
     ...(value.session_pr === true
       ? { session_pr: /** @type {const} */ (true) }
@@ -2994,6 +3011,51 @@ function normalizeCompletionHoldReturn(value) {
     requested_at: value.requested_at,
     ...(value.entry === true ? { entry: /** @type {const} */ (true) } : {})
   };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {CompletionCleanupFailure|null}
+ */
+function normalizeCompletionCleanupFailure(value) {
+  if (
+    !isRecord(value) ||
+    typeof value.step !== 'string' ||
+    typeof value.reason !== 'string' ||
+    value.reason.length === 0 ||
+    typeof value.at !== 'number' ||
+    !Number.isFinite(value.at)
+  ) {
+    return null;
+  }
+  return {
+    step: value.step,
+    reason: value.reason,
+    detail:
+      typeof value.detail === 'string' && value.detail.length > 0
+        ? value.detail
+        : null,
+    at: value.at
+  };
+}
+
+/**
+ * Keep the last cleanup stop on the root's own completion intent, when it has
+ * one that is still open.
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ * @param {unknown} failure
+ * @returns {boolean}
+ */
+function noteIntentCleanupFailure(next, bead_id, failure) {
+  const intent = next.completion_intents[bead_id];
+  const cleanup_failure = normalizeCompletionCleanupFailure(failure);
+  if (!intent || intent.phase === 'completed' || !cleanup_failure) {
+    return false;
+  }
+  intent.cleanup_failure = cleanup_failure;
+  return true;
 }
 
 /**
@@ -21123,8 +21185,30 @@ export function createQueueStore(options = {}) {
         if (diagnosis) {
           next.cleanup_failed[bead_id].diagnosis = diagnosis;
         }
+        noteIntentCleanupFailure(next, bead_id, next.cleanup_failed[bead_id]);
         return true;
       });
+    },
+
+    /**
+     * Record a cleanup stop of an external PR the lane does not hold: only its
+     * completion intent can carry it, because `cleanup_failed` describes a
+     * lane row. No-op without an open intent.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, step: string, reason: string, detail?: string|null }} input
+     * @returns {QueueOpResult}
+     */
+    recordCompletionCleanupFailure(workspace, input) {
+      const { bead_id, step, reason, detail } = input;
+      return applyUnconditional(workspace, (next) =>
+        noteIntentCleanupFailure(next, bead_id, {
+          step,
+          reason,
+          detail,
+          at: now()
+        })
+      );
     },
 
     /**

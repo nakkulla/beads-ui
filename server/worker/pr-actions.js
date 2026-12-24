@@ -127,6 +127,19 @@ import { LandingIssue } from './verification-turns.js';
 import { branchForBead } from './worktree.js';
 
 const log = debug('worker:pr-actions');
+
+/**
+ * Shared acceptance failures one more try can clear: a lock or write another
+ * process held up, and a Bead or repository read that did not answer.
+ *
+ * @type {ReadonlySet<string>}
+ */
+const SHARED_RESULT_RETRY_REASONS = new Set([
+  'shared_spec_write',
+  'shared_spec_unavailable'
+]);
+const SHARED_RESULT_RETRY_MS = 5000;
+const SHARED_RESULT_DETAIL_MAX_CHARS = 2000;
 /** @type {Set<string>} */
 const active_landings = new Set();
 
@@ -3240,9 +3253,11 @@ export function createPrActions(deps) {
       );
     }
     if (shared) {
-      try {
+      /** @type {string|undefined} */
+      let review_key;
+      const accept = async () => {
+        review_key = undefined;
         const queue = /** @type {Queue} */ (deps.store.snapshot(workspace));
-        let review_key;
         await finishSharedSpec(
           workspace,
           issue,
@@ -3273,6 +3288,23 @@ export function createPrActions(deps) {
               }
             : {}
         );
+      };
+      try {
+        try {
+          await accept();
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !SHARED_RESULT_RETRY_REASONS.has(error.message)
+          ) {
+            throw error;
+          }
+          // The Bead is already closed: waiting for the next cleanup replay
+          // would leave it without its shared result for minutes.
+          log('shared acceptance retries for %s: %o', bead_id, error);
+          await sleep(SHARED_RESULT_RETRY_MS);
+          await accept();
+        }
         if (review_key && deps.reviewSharedCompletion) {
           const result = await deps.reviewSharedCompletion(
             bead_id,
@@ -3315,7 +3347,11 @@ export function createPrActions(deps) {
           'parent_close',
           'shared_spec_result',
           null,
-          false
+          false,
+          (error instanceof Error ? error.message : String(error)).slice(
+            0,
+            SHARED_RESULT_DETAIL_MAX_CHARS
+          )
         );
       }
     }
@@ -4424,9 +4460,10 @@ export function createPrActions(deps) {
       detail
     );
     // Same rule as the success path: `cleanup_failed` is durable lane state, so
-    // it is written only for a bead the lane holds. An external row's failure
-    // stays in the log and in its unchanged 머지됨 · 정리 affordance — the [정리]
-    // click IS the retry, and nothing automatic ever touches it.
+    // it is written only for a bead the lane holds. An external row outside the
+    // lane keeps its unchanged 머지됨 · 정리 affordance — the [정리] click IS the
+    // retry — and its last failure goes to its completion intent, when it has
+    // one (UI-laef).
     // The one line the card and the timeline quote (2026-08-28
     // worker-record-timeline spec §6): the failing command's own output when
     // this step ran one, its diagnostic text when it did not, and the token's
@@ -4485,6 +4522,13 @@ export function createPrActions(deps) {
           log('cleanup interruption announce failed for %s: %o', bead_id, err);
         }
       }
+    } else {
+      deps.store.recordCompletionCleanupFailure?.(workspace, {
+        bead_id,
+        step,
+        reason,
+        detail
+      });
     }
     notifyChanged(workspace);
     return { ok: false, step, reason, base_sync };
