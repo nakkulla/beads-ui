@@ -42,6 +42,7 @@ import { usesThreads } from './notice-owner.js';
 import { createNotifier } from './notify.js';
 import { createPrObservationStore } from './pr-observations.js';
 import { createProviderHoldStore } from './provider-holds.js';
+import { createProviderNotices } from './provider-notices.js';
 import {
   MANUAL_MERGE_CONTINUATION,
   createQueueStore,
@@ -69,6 +70,8 @@ import { createUsageStore } from './usage-store.js';
  * store projects from.
  * @property {import('./channel-notices.js').ChannelNotices} channelNotices -
  * The server-global record of channel notices already sent (UI-r7q6).
+ * @property {import('./provider-notices.js').ProviderNotices} providerNotices -
+ * The provider posts, which group the issues of every workspace (UI-r7q6).
  * @property {ReturnType<typeof createExecPresetCoordinator>} execPresetCoordinator
  * @property {ReturnType<typeof createLockManager>} locks
  * @property {ReturnType<typeof createGh>} gh
@@ -176,6 +179,7 @@ export function createWorkerRuntime() {
   // Every workspace's notifier shares it: a second instance over the same file
   // would overwrite what the first just recorded.
   const channelNotices = createChannelNotices();
+  const providerNotices = createProviderNotices({ notices: channelNotices });
   const humanWaitStore = createHumanWaitStore();
   const queueStore = createQueueStore({
     recordDeployment,
@@ -421,6 +425,7 @@ export function createWorkerRuntime() {
     humanWaitStore,
     providerHolds,
     channelNotices,
+    providerNotices,
     execPresetCoordinator,
     locks,
     gh,

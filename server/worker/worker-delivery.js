@@ -483,6 +483,17 @@ export function createThreadQuestions({
         )
         .map((event) => event.id);
     },
+    /**
+     * Whether any question of one issue waits for an answer now.
+     *
+     * @param {string} bead_id
+     * @returns {Promise<boolean>}
+     */
+    async waiting(bead_id) {
+      return (await eventsOf(bead_id)).some(
+        (event) => event.answer === 'waiting'
+      );
+    },
     window: windowAsks,
     /**
      * Whether the conversation window of this name already waits for an answer.

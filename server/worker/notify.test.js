@@ -2029,205 +2029,6 @@ describe('worker/notify needs_human transition', () => {
   });
 });
 
-describe('worker/notify provider transitions', () => {
-  test('sends provider hold details and reset time', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerHoldEntered({
-      bead_id: 'UI-1',
-      runner: 'claude',
-      kind: 'usage_limit',
-      detail: 'usage_limit',
-      summary: 'session limit reached',
-      account: 'held@example.com',
-      resets_at: new Date(2026, 8, 3, 18, 0).getTime(),
-      repo: '/r/proj'
-    });
-
-    expect(messageOf(spawn.last())).toContain(
-      '공급자: claude / usage_limit / usage_limit'
-    );
-    expect(messageOf(spawn.last())).toContain('계정: held@example.com');
-    expect(messageOf(spawn.last())).toContain('리셋: 9월 3일 18:00');
-  });
-
-  // RED 20 (spec §5)
-  test('names the wait mode as why a limit hold stayed put', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerHoldEntered({
-      bead_id: 'UI-1',
-      runner: 'claude',
-      kind: 'usage_limit',
-      detail: 'usage_limit',
-      summary: 'session limit reached',
-      account: 'held@example.com',
-      auto_switch: 'disabled'
-    });
-
-    expect(messageOf(spawn.last())).toContain('계정 전환: 안 함 — 기다림 모드');
-  });
-
-  test('names the session leaf limit as why a cross-runner hold stays put', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerHoldEntered({
-      bead_id: 'UI-1',
-      runner: 'codex',
-      kind: 'usage_limit',
-      detail: 'usage_limit',
-      summary: 'codex_runner_bridge usage_limit',
-      account: 'codex-two',
-      cross_runner: true
-    });
-
-    expect(messageOf(spawn.last())).toContain(
-      '계정 전환: 안 함 — 세션 리프 한도, 회복 때 같은 세션 재개'
-    );
-  });
-
-  test('announces candidate probing for a switching cross-runner hold', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerHoldEntered({
-      bead_id: 'UI-1',
-      runner: 'codex',
-      kind: 'usage_limit',
-      detail: 'usage_limit',
-      summary: 'codex_runner_bridge usage_limit',
-      cross_runner: true,
-      cross_candidate_probe: true
-    });
-
-    expect(messageOf(spawn.last())).toContain(
-      '계정 전환: 세션 리프 한도 — 전환 가능한 계정이 확인되면 같은 세션 재개'
-    );
-  });
-
-  // RED 20 (spec §5)
-  test('names an empty allowed set as why a limit hold stayed put', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerHoldEntered({
-      bead_id: 'UI-1',
-      runner: 'claude',
-      kind: 'usage_limit',
-      detail: 'usage_limit',
-      summary: 'session limit reached',
-      account: 'held@example.com',
-      auto_switch: 'unconfigured'
-    });
-
-    expect(messageOf(spawn.last())).toContain(
-      '계정 전환: 안 함 — 전환 허용 계정 미지정'
-    );
-  });
-
-  test('omits the switch reason when the cap already reports it', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerHoldEntered({
-      bead_id: 'UI-1',
-      runner: 'claude',
-      kind: 'usage_limit',
-      detail: 'usage_limit',
-      summary: 'session limit reached',
-      account: 'held@example.com',
-      auto_switch: 'cap'
-    });
-
-    expect(messageOf(spawn.last())).not.toContain('계정 전환:');
-  });
-
-  test('sends recovered beads and a resume refusal', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerRecovered({
-      bead_id: 'UI-1',
-      runner: 'claude',
-      duration_ms: 61_000,
-      resumed_beads: ['UI-1'],
-      refusal: 'UI-2:worktree_missing'
-    });
-
-    expect(messageOf(spawn.last())).toContain('보류: 61초');
-    expect(messageOf(spawn.last())).toContain('자동 재개: UI-1');
-    expect(messageOf(spawn.last())).toContain(
-      '재개 거부: UI-2:worktree_missing'
-    );
-  });
-
-  test('names the candidate that passed a recovery probe', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerRecovered({
-      bead_id: 'UI-1',
-      runner: 'codex',
-      duration_ms: 1000,
-      candidate_accounts: ['candidate@example.test']
-    });
-
-    expect(messageOf(spawn.last())).toContain(
-      '전환 후보 프로브 통과: candidate@example.test'
-    );
-  });
-
-  test('reports a live account switch with its window and percentage', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerLivePreempt({
-      bead_id: 'UI-1',
-      runner: 'claude',
-      from: 'old',
-      to: 'new',
-      window: '5h',
-      pct: 90,
-      repo: '/r/proj'
-    });
-
-    expect(messageOf(spawn.last())).toContain('🔀 실행 중 계정 전환');
-    expect(messageOf(spawn.last())).toContain('계정 전환: old → new');
-    expect(messageOf(spawn.last())).toContain('사용량: 5h 90%');
-  });
-
-  test('explains a disarmed provider hold as two resumes without progress', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerAutoResumeDisarmed({
-      bead_id: 'UI-1',
-      runner: 'claude',
-      reason: 'auto_resume_cap'
-    });
-
-    expect(messageOf(spawn.last())).toContain(
-      '사유: 진척 없는 자동 재개 2회 연속(커밋 없음)'
-    );
-  });
-
-  test('points a disarmed provider hold at the manual resume button', async () => {
-    const spawn = makeFakeSpawn();
-    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-
-    await notifier.providerAutoResumeDisarmed({
-      bead_id: 'UI-1',
-      runner: 'claude',
-      reason: 'auto_resume_cap'
-    });
-
-    expect(messageOf(spawn.last())).toContain('다음: ↻ 이어하기로 수동 재개');
-  });
-});
-
 describe('session-inquiry creation push (UI-gske §3.3)', () => {
   test('sends the base-sync headline with the repo, ref tail, question and link', async () => {
     const spawn = makeFakeSpawn();
@@ -2786,29 +2587,20 @@ describe('worker/notify channel routes with issue threads (UI-r7q6)', () => {
     ],
     ['a takeover', (n) => n.conversationTakeover({ bead_id: 'UI-1' }), LOG],
     [
-      'a disarmed auto resume',
+      'a provider group',
+      (n) => n.postNotice({ name: 'provider_wait:1', text: '⏳' }),
+      QUIET
+    ],
+    [
+      'a stopped provider resume',
       (n) =>
-        n.providerAutoResumeDisarmed({
-          bead_id: 'UI-1',
-          runner: 'claude',
-          reason: 'auto_resume_cap'
+        n.postNotice({
+          name: 'provider_stop:1',
+          text: '🚨',
+          mention: true,
+          bead_id: 'UI-1'
         }),
       RINGS
-    ],
-    [
-      'a provider hold',
-      (n) => n.providerHoldEntered({ bead_id: 'UI-1', runner: 'claude' }),
-      QUIET
-    ],
-    [
-      'a provider recovery',
-      (n) => n.providerRecovered({ bead_id: 'UI-1', duration_ms: 1 }),
-      QUIET
-    ],
-    [
-      'an account switch',
-      (n) => n.providerLivePreempt({ bead_id: 'UI-1' }),
-      QUIET
     ]
   ];
 

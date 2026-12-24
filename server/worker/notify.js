@@ -67,7 +67,7 @@ const default_log = debug('worker:notify');
  * distinguishes it at a glance now that the embed colour is gone (UI-vb0t
  * §3.1).
  */
-const SENDER = '🤖';
+export const SENDER = '🤖';
 
 const TITLE = {
   started: `${SENDER} 🚀 시작`,
@@ -78,14 +78,10 @@ const TITLE = {
   merged: `${SENDER} ✅ 머지 완료`,
   landed: `${SENDER} ✅ 착지 완료`,
   awaiting_user: `${SENDER} ⏸️ 파킹`,
-  provider_hold: `${SENDER} ⏳ 공급자 보류`,
   condition_wait: `${SENDER} ⏳ 배포 조건 대기`,
-  provider_recovered: `${SENDER} ✅ 공급자 회복`,
-  provider_live_preempt: `${SENDER} 🔀 실행 중 계정 전환`,
   startup_wait: `${SENDER} ⏳ 시작 화면 대기`,
   prior_window_delay: `${SENDER} ⏳ 이전 창 정리 대기`,
   startup_advance: `${SENDER} ⏩ 시작 화면 자동 진행`,
-  provider_disarmed: `${SENDER} 🚨 자동 재개 중단`,
   hold: `${SENDER} ⏸️ 머지 보류`,
   github_wait: `${SENDER} ⏳ GitHub 연결 대기`,
   github_head_unreadable: `${SENDER} ⏸️ GitHub 확인 실패 보류`
@@ -116,11 +112,7 @@ const ROUTES = Object.freeze({
   attempt_failed: RING,
   // Rings unless the caller found the question in the issue's thread.
   failure: RING,
-  provider_hold: QUIET,
-  provider_recovered: QUIET,
-  account_switched: QUIET,
   notice: QUIET,
-  provider_disarmed: RING,
   // Stops only a person can end. No thread post stands for them.
   startup_wait: RING,
   result_unconfirmed: RING,
@@ -496,7 +488,7 @@ function ownerSession(record) {
  * @param {unknown} repo
  * @returns {string|null}
  */
-function repoLabel(repo) {
+export function repoLabel(repo) {
   if (typeof repo !== 'string' || repo.length === 0) {
     return null;
   }
@@ -555,7 +547,7 @@ function publicText(value) {
 }
 
 /** @param {unknown} value */
-function publicLine(value) {
+export function publicLine(value) {
   return publicText(firstLine(value));
 }
 
@@ -566,7 +558,7 @@ function publicLine(value) {
  * @param {unknown} code
  * @returns {string|null}
  */
-function reasonText(code) {
+export function reasonText(code) {
   const raw = publicLine(code);
   if (raw === null) {
     return null;
@@ -582,7 +574,7 @@ function reasonText(code) {
  *
  * @param {number} at
  */
-function localTime(at) {
+export function localTime(at) {
   const date = new Date(at);
   const clock = [date.getHours(), date.getMinutes()]
     .map((part) => String(part).padStart(2, '0'))
@@ -700,7 +692,7 @@ export function selfImprovementLines(self_improvement) {
  * @param {string|null} bead_title
  * @returns {string}
  */
-function headline(transition, bead_id, bead_title) {
+export function headline(transition, bead_id, bead_title) {
   const id = String(bead_id);
   if (!bead_title) {
     return `${transition} — ${id}`;
@@ -756,13 +748,9 @@ function failureConversationLine(conversation) {
  *   mergeCompleted: (input: { bead_id: string, title?: string|null, pr_url?: string|null, repo?: string|null, direct_session?: DirectSession }) => Promise<void>,
  *   quickfixLanded: (input: { bead_id: string, direct_session?: DirectSession, title?: string|null, head_sha?: string|null, close_kind?: string|null, close_reason?: string|null, hygiene?: boolean, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
  *   awaitingUser: (input: { bead_id: string, title?: string|null, awaiting_user?: string|null, stale_kind?: string|null, branch?: string|null, session?: string|null, reason?: string|null, mode?: string|null, fallback_reason?: string|null, session_id?: string|null, tmux_session?: string|null, tmux_window?: string|null, redispatch_refusal?: string|null, bridge_active?: boolean, repo?: string|null }, options?: FailurePushOptions) => Promise<void>,
- *   providerHoldEntered: (input: { bead_id: string, runner: string, kind: string, detail: string, summary: string, account?: string|null, resets_at?: number|null, auto_switch?: 'none'|'cap'|'unconfigured'|'disabled'|null, cross_runner?: boolean, cross_candidate_probe?: boolean, repo?: string|null }) => Promise<void>,
  *   accountRefused: (input: { bead_id: string, attempt_id: string, outcome: string, repo?: string|null }) => Promise<void>,
  *   conditionWaitEntered: (input: { bead_id: string, summary?: string|null, release: string, repo?: string|null }) => Promise<void>,
  *   githubHold: (input: { bead_id: string, reason: string, since: number, wait_point?: string|null, failure_class?: string|null, pr_url?: string|null, repo?: string|null }) => Promise<void>,
- *   providerRecovered: (input: { bead_id: string, runner: string, duration_ms: number, resumed_beads?: string[], refusal?: string|null, switched_from?: string|null, switched_to?: string|null, candidate_accounts?: string[], repo?: string|null }) => Promise<void>,
- *   providerAutoResumeDisarmed: (input: { bead_id: string, runner: string, reason: string, repo?: string|null }) => Promise<void>,
- *   providerLivePreempt: (input: { bead_id: string, runner: string, from: string, to: string, window: string, pct: number, repo?: string|null }) => Promise<void>,
  *   enabled: () => boolean,
  *   startupWait: (input: StartupWaitInput) => Promise<void>,
  *   priorWindowDelay: (input: { bead_id: string, window: Parameters<typeof priorWindowDelayLines>[0], repo?: string|null }) => Promise<void>,
@@ -775,7 +763,8 @@ function failureConversationLine(conversation) {
  *   externalWaitCompleted: (input: { bead_id: string, headline: string, repo: string, session?: { label: string, resume_command: string }|null, session_owned?: boolean }) => Promise<boolean>,
  *   sessionInquiryCreated: (input: SessionInquiryCreatedInput) => Promise<boolean>,
  *   codexCreditNotice: (input: { channel: 'ops'|'alert', message: string }) => boolean,
- *   postNotice: (input: { name: string, text: string, mention?: boolean }) => Promise<boolean>,
+ *   postNotice: (input: { name: string, text: string, mention?: boolean, bead_id?: string }) => Promise<boolean>,
+ *   canRevise: () => boolean,
  *   reviseNotice: (name: string, text: string) => Promise<boolean>
  * }}
  */
@@ -1232,16 +1221,24 @@ export function createNotifier(deps) {
     },
     /**
      * Post one named `#beads-worker` notice of the caller's own text, quiet
-     * unless asked. {@link reviseNotice} rewrites it later.
+     * unless asked. {@link reviseNotice} rewrites it later. A notice about one
+     * issue names it, and its saved thread is linked.
      *
-     * @param {{ name: string, text: string, mention?: boolean }} input
+     * @param {{ name: string, text: string, mention?: boolean, bead_id?: string }} input
      */
     postNotice(input) {
       return announce(
         'notice',
-        { name: input.name, mention: input.mention },
+        { bead_id: input.bead_id, name: input.name, mention: input.mention },
         () => [input.text]
       );
+    },
+    /**
+     * Whether a posted notice can be rewritten at all: only the bot's own posts
+     * can, and only while it is the configured command.
+     */
+    canRevise() {
+      return !!deps.notices && isWorkerBot(resolveCmd());
     },
     /**
      * Rewrite a named notice in full. False when it cannot be edited: no
@@ -1615,49 +1612,6 @@ export function createNotifier(deps) {
       );
     },
 
-    async providerHoldEntered(input) {
-      await announce('provider_hold', { bead_id: input.bead_id }, async () => {
-        const bead_title = await lookupTitle(input.bead_id);
-        const lines = [
-          headline(TITLE.provider_hold, input.bead_id, bead_title),
-          `공급자: ${input.runner} / ${input.kind} / ${input.detail}`,
-          `요약: ${input.summary}`
-        ];
-        if (input.kind === 'usage_limit') {
-          lines.push(`계정: ${text(input.account) ?? 'unknown'}`);
-          if (typeof input.resets_at === 'number') {
-            lines.push(`리셋: ${localTime(input.resets_at)}`);
-          }
-          // Why the limit stayed on this account (§8.3). `cap` is omitted: the
-          // disarmed notification already owns that sentence.
-          if (input.cross_runner === true) {
-            lines.push(
-              input.cross_candidate_probe === true
-                ? '계정 전환: 세션 리프 한도 — 전환 가능한 계정이 확인되면 같은 세션 재개'
-                : '계정 전환: 안 함 — 세션 리프 한도, 회복 때 같은 세션 재개'
-            );
-          } else if (input.runner === 'agy') {
-            lines.push(
-              input.cross_candidate_probe
-                ? '계정 전환: 허용 계정에서 원래 모델을 확인하면 재개'
-                : '계정 전환: 안 함 — 활성 계정 회복 뒤 재개'
-            );
-          } else if (input.auto_switch === 'none') {
-            lines.push('계정 전환: 안 함 — 허용 계정 중 사용 가능한 계정 없음');
-          } else if (input.auto_switch === 'unconfigured') {
-            lines.push('계정 전환: 안 함 — 전환 허용 계정 미지정');
-          } else if (input.auto_switch === 'disabled') {
-            lines.push('계정 전환: 안 함 — 기다림 모드');
-          }
-        }
-        const repo = repoLabel(input.repo);
-        if (repo) {
-          lines.push(`리포: ${repo}`);
-        }
-        return lines;
-      });
-    },
-
     async accountRefused(input) {
       const { bead_id, outcome } = input;
       const title = headline(`${SENDER} ⏸️ Claude 로그인 거부`, bead_id, null);
@@ -1676,20 +1630,13 @@ export function createNotifier(deps) {
         ]);
         return;
       }
-      const switched = outcome === 'switched';
-      await announce(
-        switched ? 'account_switched' : 'account_refused',
-        { bead_id },
-        () => [
-          title,
-          `시도: ${input.attempt_id}`,
-          switched
-            ? '계정 전환 뒤 같은 작업 사본에서 새 세션을 시작했습니다.'
-            : (CLAUDE_REFUSAL_WAIT.get(outcome) ??
-              '자동 전환이 중단됐습니다. Worker에서 시도 상태를 확인해 주세요.'),
-          ...tail
-        ]
-      );
+      await announce('account_refused', { bead_id }, () => [
+        title,
+        `시도: ${input.attempt_id}`,
+        CLAUDE_REFUSAL_WAIT.get(outcome) ??
+          '자동 전환이 중단됐습니다. Worker에서 시도 상태를 확인해 주세요.',
+        ...tail
+      ]);
     },
 
     // A `[deploy]` exit 75 (dotfiles-rnyd9): the script refused on an outside
@@ -1761,67 +1708,6 @@ export function createNotifier(deps) {
               `분류: ${GITHUB_FAILURE_CLASS_LABELS[failure_class] ?? failure_class} (${failure_class})`
             );
           }
-          const repo = repoLabel(input.repo);
-          if (repo) {
-            lines.push(`리포: ${repo}`);
-          }
-          return lines;
-        }
-      );
-    },
-
-    async providerRecovered(input) {
-      await announce(
-        'provider_recovered',
-        { bead_id: input.bead_id },
-        async () => {
-          const bead_title = await lookupTitle(input.bead_id);
-          const lines = [
-            headline(TITLE.provider_recovered, input.bead_id, bead_title),
-            `공급자: ${input.runner}`,
-            `보류: ${Math.max(0, Math.round(input.duration_ms / 1000))}초`
-          ];
-          const resumed = Array.isArray(input.resumed_beads)
-            ? input.resumed_beads.filter((value) => typeof value === 'string')
-            : [];
-          if (resumed.length > 0) {
-            lines.push(`자동 재개: ${resumed.join(', ')}`);
-          }
-          const refusal = text(input.refusal);
-          if (refusal) {
-            lines.push(`재개 거부: ${refusal}`);
-          }
-          if (text(input.switched_from) && text(input.switched_to)) {
-            lines.push(
-              `계정 전환: ${text(input.switched_from)} → ${text(input.switched_to)}`
-            );
-          }
-          if (input.candidate_accounts?.length) {
-            lines.push(
-              `전환 후보 프로브 통과: ${input.candidate_accounts.join(', ')}`
-            );
-          }
-          const repo = repoLabel(input.repo);
-          if (repo) {
-            lines.push(`리포: ${repo}`);
-          }
-          return lines;
-        }
-      );
-    },
-
-    async providerLivePreempt(input) {
-      await announce(
-        'account_switched',
-        { bead_id: input.bead_id },
-        async () => {
-          const bead_title = await lookupTitle(input.bead_id);
-          const lines = [
-            headline(TITLE.provider_live_preempt, input.bead_id, bead_title),
-            `공급자: ${input.runner}`,
-            `계정 전환: ${input.from} → ${input.to}`,
-            `사용량: ${input.window} ${input.pct}%`
-          ];
           const repo = repoLabel(input.repo);
           if (repo) {
             lines.push(`리포: ${repo}`);
@@ -1968,24 +1854,6 @@ export function createNotifier(deps) {
           return lines;
         }
       );
-    },
-
-    async providerAutoResumeDisarmed(input) {
-      if (input.reason !== 'auto_resume_cap') {
-        return;
-      }
-      const { bead_id } = input;
-      await announce('provider_disarmed', { bead_id }, async () => {
-        const bead_title = await lookupTitle(bead_id);
-        const repo = repoLabel(input.repo);
-        return [
-          headline(TITLE.provider_disarmed, bead_id, bead_title),
-          `공급자: ${input.runner}`,
-          '사유: 진척 없는 자동 재개 2회 연속(커밋 없음)',
-          '다음: ↻ 이어하기로 수동 재개',
-          ...(repo ? [`리포: ${repo}`] : [])
-        ];
-      });
     },
 
     // Deploy state is deliberately NOT reported: `runCleanup` returns success

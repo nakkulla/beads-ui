@@ -46,6 +46,7 @@ const EDIT_RETRIES = 2;
  * named it. Only such a post can be edited.
  * @property {string} [used_by] - The list still using this name
  * ({@link createChannelNotices} `retain`); it is never cleaned up meanwhile.
+ * @property {any} [data] - What a caller keeps here with `keep`; never posted.
  */
 /** @typedef {ReturnType<typeof createChannelNotices>} ChannelNotices */
 
@@ -284,6 +285,25 @@ export function createChannelNotices(options = {}) {
   }
 
   /**
+   * Keep a caller's own data in this file, so that it is saved with the names it
+   * decides about. The name it is kept under is never posted.
+   *
+   * @param {string} name
+   * @param {any} data - Plain JSON. The record holds the value itself, so the
+   * caller must not change it afterwards.
+   * @returns {boolean} Whether the data is on record now.
+   */
+  function keep(name, data) {
+    try {
+      put(name, { state: 'seen', data });
+      return true;
+    } catch (err) {
+      log('data not recorded: %o', err);
+      return false;
+    }
+  }
+
+  /**
    * Drop a name from the record.
    *
    * @param {string} name
@@ -430,5 +450,5 @@ export function createChannelNotices(options = {}) {
     }
   }
 
-  return { get, see, forget, once, revise, retain, serial };
+  return { get, see, keep, forget, once, revise, retain, serial };
 }

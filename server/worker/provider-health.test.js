@@ -15,6 +15,11 @@ import { createAccountCatalog } from './account-catalog.js';
 import { agySlotDigest, createAgyActiveAccount } from './agy-active-account.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { OUTAGE_BACKOFF_MS, createProviderHealth } from './provider-health.js';
+import {
+  createFakeChannel,
+  startReserved,
+  stopAttempt
+} from './provider-notices-fixture.js';
 import { createQueueStore } from './queue-store.js';
 import { queueFilePath } from './state-paths.js';
 
@@ -207,10 +212,7 @@ function capWithoutProgress(store, attempt_id) {
  * @param {Record<string, any>} [overrides]
  */
 function setup(store, timers, spawnImpl, overrides = {}) {
-  const notify = {
-    providerRecovered: vi.fn(),
-    providerAutoResumeDisarmed: vi.fn()
-  };
+  const notify = { providerChanged: vi.fn() };
   const onPending = vi.fn(async () => ({
     resumed_beads: ['B1'],
     refusals: []
@@ -555,7 +557,7 @@ describe('wait-mode account follow triggers (UI-np4t)', () => {
     health.stop(WS);
   });
 
-  test('release that ends in a rebind sends no recovery notification', async () => {
+  test('release that ends in a rebind records no recovery', async () => {
     const store = createQueueStore({ now: () => NOW });
     seedWaitHold(store);
     const timers = makeTimers();
@@ -583,7 +585,6 @@ describe('wait-mode account follow triggers (UI-np4t)', () => {
 
     expect(store.snapshot(WS).provider_hold).toEqual({});
     expect(onPending).toHaveBeenCalled();
-    expect(env.notify.providerRecovered).not.toHaveBeenCalled();
     expect(timeline.append).not.toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'provider_recovered' })
     );
@@ -616,13 +617,7 @@ describe('wait-mode account follow triggers (UI-np4t)', () => {
     /** @type {NonNullable<typeof probe>} */ (probe).fn();
     await flush();
 
-    expect(env.notify.providerRecovered).not.toHaveBeenCalled();
-    expect(
-      env.notify.providerAutoResumeDisarmed
-    ).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ bead_id: 'B1', reason: 'auto_resume_cap' })
-    );
-    expect(timeline.append).toHaveBeenCalledWith(
+    expect(timeline.append).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         attempt_id: 'att-1',
         kind: 'provider_hold_released'
@@ -658,8 +653,6 @@ describe('wait-mode account follow triggers (UI-np4t)', () => {
     await flush();
 
     expect(store.snapshot(WS).provider_hold).toEqual({});
-    expect(env.notify.providerRecovered).not.toHaveBeenCalled();
-    expect(env.notify.providerAutoResumeDisarmed).not.toHaveBeenCalled();
     expect(timeline.append).not.toHaveBeenCalledWith(
       expect.objectContaining({ kind: 'provider_recovered' })
     );
@@ -951,7 +944,6 @@ describe('catalog-driven usage probes', () => {
     await flush();
 
     expect(env.store.snapshot(WS).provider_hold).toEqual({});
-    expect(env.notify.providerRecovered).toHaveBeenCalledOnce();
   });
 });
 
@@ -982,7 +974,7 @@ describe('provider health probe', () => {
   });
 
   test.each(['claude', 'codex'])(
-    'releases an absent %s account without spawning a probe or notifying',
+    'releases an absent %s account without spawning a probe',
     async (runner) => {
       const store = createQueueStore({ now: () => NOW });
       const timers = makeTimers();
@@ -1013,8 +1005,6 @@ describe('provider health probe', () => {
       ]);
       expect(env.onPending).toHaveBeenCalledOnce();
       expect(env.tick).toHaveBeenCalledWith(WS);
-      expect(env.notify.providerRecovered).not.toHaveBeenCalled();
-      expect(env.notify.providerAutoResumeDisarmed).not.toHaveBeenCalled();
       expect(timers.next()).toBeUndefined();
     }
   );
@@ -1103,7 +1093,7 @@ describe('provider health probe', () => {
     env.health.stop(WS);
   });
 
-  test('retains the no-progress auto resume cap notification after a successful probe', async () => {
+  test('keeps an attempt the no-progress cap stopped from resuming after a successful probe', async () => {
     const store = createQueueStore({ now: () => NOW });
     const timers = makeTimers();
     const env = setup(
@@ -1118,8 +1108,8 @@ describe('provider health probe', () => {
     timers.fireNext();
     await flush();
 
-    expect(env.notify.providerAutoResumeDisarmed).toHaveBeenCalledWith(
-      expect.objectContaining({ reason: 'auto_resume_cap' })
+    expect(store.snapshot(WS).attempts['att-1'].auto_resume_refused).toBe(
+      'no_progress'
     );
     expect(store.snapshot(WS).auto_resume_pending).toEqual([]);
     expect(store.snapshot(WS).provider_hold).toEqual({});
@@ -1142,23 +1132,17 @@ describe('provider health probe', () => {
     timers.fireNext();
     await flush();
 
-    expect([
-      timeline.readTimeline('B1').map((entry) => [entry.kind, entry.summary]),
-      env.notify.providerRecovered.mock.calls.length,
-      env.notify.providerAutoResumeDisarmed.mock.calls.length
-    ]).toEqual([
+    expect(
+      timeline.readTimeline('B1').map((entry) => [entry.kind, entry.summary])
+    ).toEqual([
       [
-        [
-          'provider_hold_released',
-          'claude 보류 해제 · 자동 재개 안 함 — 진척 없는 자동 재개 2회 연속'
-        ]
-      ],
-      0,
-      1
+        'provider_hold_released',
+        'claude 보류 해제 · 자동 재개 안 함 — 진척 없는 자동 재개 2회 연속'
+      ]
     ]);
   });
 
-  test('sends one recovery notification for a release mixing a receipt and a disarm', async () => {
+  test('records a recovery beside the release of a disarmed attempt', async () => {
     const store = createQueueStore({ now: () => NOW });
     const timers = makeTimers();
     const timeline = createBeadTimeline({ workspace_root: WS });
@@ -1180,10 +1164,9 @@ describe('provider health probe', () => {
     await flush();
 
     expect([
-      env.notify.providerRecovered.mock.calls.length,
       timeline.readTimeline('B2').map((entry) => entry.kind),
       timeline.readTimeline('B1').map((entry) => entry.kind)
-    ]).toEqual([1, ['provider_recovered'], ['provider_hold_released']]);
+    ]).toEqual([['provider_recovered'], ['provider_hold_released']]);
   });
 
   test('records a recovery for every receipted attempt in one workspace', async () => {
@@ -1208,9 +1191,8 @@ describe('provider health probe', () => {
 
     expect([
       timeline.readTimeline('B1').map((entry) => entry.kind),
-      timeline.readTimeline('B2').map((entry) => entry.kind),
-      env.notify.providerRecovered.mock.calls.length
-    ]).toEqual([['provider_recovered'], ['provider_recovered'], 1]);
+      timeline.readTimeline('B2').map((entry) => entry.kind)
+    ]).toEqual([['provider_recovered'], ['provider_recovered']]);
   });
 
   test('records a leaf-held session recovery without the codex account (UI-gggh)', async () => {
@@ -1303,12 +1285,10 @@ describe('provider health probe', () => {
         .map((entry) => [entry.kind, entry.summary, entry.account ?? null]),
       timeline
         .readTimeline('B2')
-        .map((entry) => [entry.kind, entry.summary, entry.account ?? null]),
-      env.notify.providerRecovered.mock.calls.length
+        .map((entry) => [entry.kind, entry.summary, entry.account ?? null])
     ]).toEqual([
       [['provider_recovered', 'codex 공급자 회복 (리프)', null]],
-      [['provider_recovered', 'codex 공급자 회복', 'codex-two']],
-      1
+      [['provider_recovered', 'codex 공급자 회복', 'codex-two']]
     ]);
   });
 
@@ -1331,9 +1311,7 @@ describe('provider health probe', () => {
 
     expect([
       timeline.readTimeline('B1').map((entry) => [entry.kind, entry.summary]),
-      timeline.readTimeline('B2').map((entry) => [entry.kind, entry.summary]),
-      env.notify.providerRecovered.mock.calls.length,
-      env.notify.providerAutoResumeDisarmed.mock.calls.length
+      timeline.readTimeline('B2').map((entry) => [entry.kind, entry.summary])
     ]).toEqual([
       [
         [
@@ -1341,9 +1319,7 @@ describe('provider health probe', () => {
           'claude 보류 해제 · account_absent · 자동 재개 안 함 — 진척 없는 자동 재개 2회 연속'
         ]
       ],
-      [['provider_hold_released', 'claude 보류 해제 · account_absent']],
-      0,
-      0
+      [['provider_hold_released', 'claude 보류 해제 · account_absent']]
     ]);
   });
 
@@ -1431,10 +1407,7 @@ describe('provider health probe', () => {
         }
         return { resumed_beads: ['B1'], refusals: [] };
       },
-      notify: {
-        providerRecovered: () => order.push('notify'),
-        providerAutoResumeDisarmed: vi.fn()
-      },
+      notify: { providerChanged: () => order.push('notify') },
       tick: async () => {
         order.push('tick');
       }
@@ -1446,7 +1419,7 @@ describe('provider health probe', () => {
     timers.fireNext();
     await flush();
 
-    expect(order).toEqual(['persist', 'consume', 'notify', 'tick']);
+    expect(order).toEqual(['persist', 'notify', 'consume', 'tick']);
     expect(store.snapshot(WS).auto_resume_pending[0]).toMatchObject({
       attempt_id: 'att-1',
       account: null,
@@ -1624,7 +1597,7 @@ describe('provider health probe', () => {
     });
   });
 
-  test('rearms usage targets beyond three resets without a disarmed notification', async () => {
+  test('rearms usage targets beyond three resets', async () => {
     const store = createQueueStore({ now: () => NOW });
     const timers = makeTimers();
     const spawnImpl = makeSpawn(
@@ -1649,7 +1622,6 @@ describe('provider health probe', () => {
     expect(store.snapshot(WS).provider_hold.claude.targets[0].rearm_count).toBe(
       4
     );
-    expect(env.notify.providerAutoResumeDisarmed).not.toHaveBeenCalled();
   });
 
   test('restores usage probing across a cold restart without disarming', async () => {
@@ -1678,9 +1650,8 @@ describe('provider health probe', () => {
     await flush();
 
     expect(
-      first.notify.providerAutoResumeDisarmed.mock.calls.length +
-        restarted.notify.providerAutoResumeDisarmed.mock.calls.length
-    ).toBe(0);
+      restarted_store.snapshot(WS).attempts['att-1'].auto_resume_refused
+    ).toBeNull();
     expect(restarted_spawn).not.toHaveBeenCalled();
     expect(restarted_timers.next()?.delay).toBe(900_000);
   });
@@ -1697,7 +1668,6 @@ describe('provider health probe', () => {
     await flush();
 
     expect(store.snapshot(WS).provider_hold).toEqual({});
-    expect(env.notify.providerRecovered).toHaveBeenCalledTimes(1);
   });
 
   // RED 1 (spec §5)
@@ -1717,7 +1687,6 @@ describe('provider health probe', () => {
     await flush();
 
     expect(timers.next()).toBeDefined();
-    expect(env.notify.providerAutoResumeDisarmed).not.toHaveBeenCalled();
     expect(store.snapshot(WS).provider_hold.claude.targets).toHaveLength(1);
   });
 
@@ -1737,7 +1706,6 @@ describe('provider health probe', () => {
 
     expect(timers.next()?.delay).toBe(3_660_000);
     expect(spawnImpl).not.toHaveBeenCalled();
-    expect(env.notify.providerAutoResumeDisarmed).not.toHaveBeenCalled();
   });
 
   test('arms an outage target at the first rung of the backoff setting', async () => {
@@ -1856,7 +1824,6 @@ describe('provider health probe', () => {
     await flush();
 
     expect(timers.next()).toBeDefined();
-    expect(env.notify.providerAutoResumeDisarmed).not.toHaveBeenCalled();
   });
 
   test('does not probe or recover an unscoped usage-limit target', async () => {
@@ -2326,31 +2293,6 @@ describe('server-global probes and releases (UI-3v1h §5.4)', () => {
     expect(spawnImpl).toHaveBeenCalledOnce();
   });
 
-  test('sends one recovery naming the beads both workspaces resumed', async () => {
-    const store = createQueueStore({ now: () => NOW });
-    const timers = makeTimers();
-    const env = setup(
-      store,
-      timers,
-      makeSpawn({ is_error: false, result: 'ok' }, 0)
-    );
-    registerOther(env);
-    holdIn(store, WS, 'a1');
-    holdIn(store, OTHER, 'b1');
-    await env.health.start(WS);
-    await env.health.start(OTHER);
-
-    timers.fireNext();
-    await flush();
-
-    expect(env.notify.providerRecovered).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        resumed_beads: ['B1', 'B-b1'],
-        repo: WS
-      })
-    );
-  });
-
   test('writes a receipt in both workspaces and ticks both', async () => {
     const store = createQueueStore({ now: () => NOW });
     const timers = makeTimers();
@@ -2386,7 +2328,7 @@ describe('server-global probes and releases (UI-3v1h §5.4)', () => {
     expect(other.tick).toHaveBeenCalledWith(OTHER);
   });
 
-  test('sends no recovery once both workspaces switched their attempts away', async () => {
+  test('drops a target both workspaces switched their attempts away from', async () => {
     const store = createQueueStore({ now: () => NOW });
     const timers = makeTimers();
     const env = setup(
@@ -2419,7 +2361,6 @@ describe('server-global probes and releases (UI-3v1h §5.4)', () => {
     await flush();
 
     expect(store.providerHolds.holds()).toEqual({});
-    expect(env.notify.providerRecovered).not.toHaveBeenCalled();
   });
 
   test('reproduces a release a restart interrupted with exactly one receipt', async () => {
@@ -2446,22 +2387,6 @@ describe('server-global probes and releases (UI-3v1h §5.4)', () => {
         kind: 'provider_outage'
       })
     ]);
-  });
-
-  test('sends no recovery for a release a restart interrupted', async () => {
-    const store = createQueueStore({ now: () => NOW });
-    holdIn(store, WS, 'a1');
-    const target = store.snapshot(WS).provider_hold.claude.targets[0];
-    store.providerHolds.remove(String(target.target_id));
-    const env = setup(
-      createQueueStore({ now: () => NOW }),
-      makeTimers(),
-      makeHangingSpawn()
-    );
-
-    await env.health.start(WS);
-
-    expect(env.notify.providerRecovered).not.toHaveBeenCalled();
   });
 
   test('consumes a released receipt while another workspace holds the runner anew', async () => {
@@ -3458,4 +3383,331 @@ describe('an agy hold no attempt is attached to (UI-3drb)', () => {
       ]);
     }
   );
+});
+
+describe('provider posts (UI-r7q6)', () => {
+  const OTHER = '/tmp/example-workspace/project-b';
+  const HELD = 'held@example.com';
+  const NEXT = 'next@example.com';
+  const MINUTE = 60_000;
+
+  /**
+   * The prober over two workspaces, posting to one channel. `resumeAll` stands
+   * for each workspace's scheduler: it starts every reserved resume, except the
+   * ones `deferred` names a reason for.
+   */
+  function posting() {
+    let clock = NOW;
+    const now = () => clock;
+    const store = createQueueStore({ now });
+    const channel = createFakeChannel({ now });
+    /** @type {Record<string, string>} */
+    const deferred = {};
+    /** @type {Record<string, any>} */
+    let notifiers = {};
+
+    /**
+     * @param {string} workspace
+     * @param {string} [only] - One attempt, when they do not start together.
+     */
+    async function resumeAll(workspace, only) {
+      /** @type {string[]} */
+      const deferred_attempt_ids = [];
+      for (const { attempt_id } of store.snapshot(workspace)
+        .auto_resume_pending) {
+        if (only && attempt_id !== only) {
+          continue;
+        }
+        const reason = deferred[attempt_id];
+        if (reason) {
+          deferred_attempt_ids.push(attempt_id);
+          notifiers[workspace].providerChanged({
+            deferred: { attempt_id, reason }
+          });
+        } else {
+          startReserved(store, workspace, attempt_id, clock);
+          notifiers[workspace].providerChanged({});
+        }
+      }
+      return { resumed_beads: [], refusals: [], deferred_attempt_ids };
+    }
+
+    /** Start the server side; the store and the channel outlive it. */
+    function boot() {
+      const server = channel.start();
+      notifiers = {
+        [WS]: server.join(WS, store),
+        [OTHER]: server.join(OTHER, store)
+      };
+      const timers = makeTimers();
+      const { health } = setup(
+        store,
+        timers,
+        makeSpawn({ is_error: false, result: 'ok' }, 0),
+        { now }
+      );
+      for (const workspace of [WS, OTHER]) {
+        health.register(workspace, {
+          notify: notifiers[workspace],
+          onPending: (workspace_root) => resumeAll(workspace_root)
+        });
+      }
+      return { health, timers };
+    }
+
+    /**
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {Partial<Parameters<typeof stopAttempt>[3]>} [stop]
+     */
+    async function hold(workspace, bead_id, stop = {}) {
+      const attempt_id = stopAttempt(store, workspace, bead_id, {
+        at: clock,
+        account: HELD,
+        resets_at: NOW + MINUTE,
+        ...stop
+      });
+      notifiers[workspace].providerChanged({});
+      await channel.idle();
+      return attempt_id;
+    }
+
+    /** Let every probe armed now succeed. */
+    async function recover(
+      /** @type {ReturnType<typeof makeTimers>} */ timers
+    ) {
+      for (let next = timers.next(); next; next = timers.next()) {
+        timers.fireNext();
+        await flush();
+      }
+      await channel.idle();
+    }
+
+    return {
+      store,
+      channel,
+      deferred,
+      boot,
+      hold,
+      recover,
+      resumeAll,
+      wait: (/** @type {number} */ ms) => {
+        clock += ms;
+      }
+    };
+  }
+
+  /** @param {{ text: string }} post */
+  const kindOf = (post) => post.text.split(' ')[1];
+  /** @param {{ text: string }} post */
+  const issuesOf = (post) => post.text.match(/B-?\d/g) ?? [];
+
+  test('writes three issues of one account into one ⏳, then into one ✅', async () => {
+    const env = posting();
+    const { health, timers } = env.boot();
+    await env.hold(WS, 'B1', { model: 'opus' });
+    await env.hold(OTHER, 'B2', { model: 'sonnet' });
+    await env.hold(WS, 'B3', { model: 'sonnet' });
+    const waiting = env.channel.posts.map((post) => ({ ...post }));
+    env.wait(30 * MINUTE);
+
+    await health.start(WS);
+    await health.start(OTHER);
+    await env.recover(timers);
+
+    expect(waiting).toEqual([
+      expect.objectContaining({ edits: 2, mention: false })
+    ]);
+    expect(issuesOf(waiting[0])).toEqual(['B1', 'B2', 'B3']);
+    expect(env.channel.posts.map(kindOf)).toEqual(['⏳', '✅']);
+    expect(env.channel.posts[0].text).toContain('기다리는 이슈 없음');
+    expect(issuesOf(env.channel.posts[1]).sort()).toEqual(['B1', 'B2', 'B3']);
+    expect(env.channel.posts[1].text).toContain('기다린 시간: 30분');
+  });
+
+  test('turns the slot wait of a recovered issue into its start in the same post', async () => {
+    const env = posting();
+    const { health, timers } = env.boot();
+    await env.hold(WS, 'B1');
+    const attempt_id = await env.hold(WS, 'B2');
+    env.deferred[attempt_id] = 'slots_full';
+    await health.start(WS);
+    await env.recover(timers);
+    const before = env.channel.posts[1].text.split('\n').slice(2);
+    env.wait(25 * MINUTE);
+
+    delete env.deferred[attempt_id];
+    await env.resumeAll(WS);
+    await env.channel.idle();
+
+    expect(before).toEqual([
+      '다시 시작: project-a · B1',
+      '자리 대기: project-a · B2'
+    ]);
+    expect(env.channel.posts.map(kindOf)).toEqual(['⏳', '✅']);
+    expect(env.channel.posts[1].text.split('\n').slice(2)).toEqual([
+      '다시 시작: project-a · B1',
+      '다시 시작: project-a · B2'
+    ]);
+  });
+
+  test.each([
+    ['automatic_resume_disabled', '자동 진행이 꺼져 있음'],
+    ['provider_gate', '다른 공급자 보류에 걸림'],
+    ['account_unresolved', '이어갈 계정 확인 중']
+  ])(
+    'keeps an issue deferred for %s in its ⏳ until it really starts',
+    async (reason, words) => {
+      const env = posting();
+      const first = env.boot();
+      const attempt_id = await env.hold(WS, 'B1');
+      env.deferred[attempt_id] = reason;
+      await first.health.start(WS);
+      await env.recover(first.timers);
+      const waiting = env.channel.posts.map((post) => post.text);
+      first.health.stop(WS);
+
+      delete env.deferred[attempt_id];
+      const second = env.boot();
+      await second.health.start(WS);
+      await env.channel.idle();
+
+      expect(waiting).toEqual([
+        expect.stringContaining(`project-a · B1 · ${words}`)
+      ]);
+      expect(env.channel.posts.map(kindOf)).toEqual(['⏳', '✅']);
+      expect(issuesOf(env.channel.posts[1])).toEqual(['B1']);
+    }
+  );
+
+  /** Let both workspaces switch from the held account. */
+  function allowSwitch(/** @type {ReturnType<typeof posting>} */ env) {
+    for (const workspace of [WS, OTHER]) {
+      env.store.setProviderLimitPolicy(workspace, {
+        expected_revision: env.store.snapshot(workspace).revision,
+        runner: 'claude',
+        patch: { mode: 'switch', accounts: [HELD, NEXT] }
+      });
+    }
+  }
+
+  // The stops of 2026-12-23 09:29:49, 09:30:38 and 09:31:27, each with its switch
+  // reserved in the same write, and their starts at 09:31:20, 09:31:57, 09:32:25.
+  test('writes three reserved switches into one 🔀 and no ⏳ or ✅', async () => {
+    const env = posting();
+    env.boot();
+    allowSwitch(env);
+
+    await env.hold(WS, 'B1', {
+      detail: 'early_provider_wait',
+      switch_to: NEXT
+    });
+    env.wait(49_000);
+    const second = await env.hold(OTHER, 'B2', {
+      model: 'sonnet',
+      detail: 'early_provider_wait',
+      switch_to: NEXT
+    });
+    env.wait(42_000);
+    await env.resumeAll(WS);
+    env.wait(7_000);
+    await env.hold(OTHER, 'B3', { model: 'sonnet', switch_to: NEXT });
+    env.wait(30_000);
+    await env.resumeAll(OTHER, second);
+    env.wait(28_000);
+    await env.resumeAll(OTHER);
+    await env.channel.idle();
+
+    expect(env.channel.posts).toEqual([
+      expect.objectContaining({ mention: false })
+    ]);
+    expect(env.channel.posts[0].text.split('\n')).toEqual([
+      `🤖 🔀 계정 전환 — Claude · ${HELD} → ${NEXT}`,
+      '· project-a · B1 · 사용량 한도',
+      '· project-b · B2 · 사용량 한도',
+      '· project-b · B3 · 사용량 한도'
+    ]);
+  });
+
+  test('opens a new 🔀 for a switch eleven minutes later', async () => {
+    const env = posting();
+    env.boot();
+    allowSwitch(env);
+    await env.hold(WS, 'B1', { switch_to: NEXT });
+    await env.resumeAll(WS);
+    await env.channel.idle();
+    env.wait(11 * MINUTE);
+
+    await env.hold(WS, 'B2', { switch_to: NEXT });
+    await env.resumeAll(WS);
+    await env.channel.idle();
+
+    expect(env.channel.posts.map(issuesOf)).toEqual([['B1'], ['B2']]);
+  });
+
+  test.each([
+    [
+      'a limit of an unknown account',
+      { account: null },
+      '할 일: 계정별 사용량'
+    ],
+    ['an expired login', { detail: 'credential' }, '할 일: 그 계정으로 다시'],
+    ['a disabled access', { detail: 'access_disabled' }, '할 일: 계정의 구독']
+  ])('rings once for %s and posts no ⏳', async (_label, stop, todo) => {
+    const env = posting();
+    const { health } = env.boot();
+
+    await env.hold(WS, 'B1', stop);
+    await health.start(WS);
+    await env.channel.idle();
+
+    expect(env.channel.posts).toEqual([
+      expect.objectContaining({
+        text: expect.stringContaining(todo),
+        mention: true
+      })
+    ]);
+    expect(kindOf(env.channel.posts[0])).toBe('🚨');
+  });
+
+  test('tells the recovery of an issue it had rung for', async () => {
+    const env = posting();
+    const { health, timers } = env.boot();
+    await env.hold(WS, 'B1', { detail: 'credential' });
+
+    await health.start(WS);
+    await env.recover(timers);
+
+    expect(env.channel.posts.map(kindOf)).toEqual(['🚨', '✅']);
+  });
+
+  test('tells a disabled access as a switch when its receipt reserved one', async () => {
+    const env = posting();
+    env.boot();
+    allowSwitch(env);
+
+    await env.hold(WS, 'B1', { detail: 'access_disabled', switch_to: NEXT });
+    await env.resumeAll(WS);
+    await env.channel.idle();
+
+    expect(env.channel.posts.map(kindOf)).toEqual(['🔀']);
+  });
+
+  test('rings once for a release the no-progress cap stopped', async () => {
+    const env = posting();
+    const { health, timers } = env.boot();
+    const attempt_id = await env.hold(WS, 'B1');
+    capWithoutProgress(env.store, attempt_id);
+
+    await health.start(WS);
+    await env.recover(timers);
+
+    expect(
+      env.channel.posts.map((post) => [kindOf(post), post.mention])
+    ).toEqual([
+      ['⏳', false],
+      ['🚨', true]
+    ]);
+    expect(env.channel.posts[1].text).toContain('(no_progress)');
+  });
 });

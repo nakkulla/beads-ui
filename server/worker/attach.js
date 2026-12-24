@@ -1459,7 +1459,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     notifier: historyFeed.withNotifier(notifier),
     feed: historyFeed
   });
-  const notify = noticeOwner.notifier;
+  const notify = {
+    ...noticeOwner.notifier,
+    providerChanged: (
+      /** @type {import('./provider-stops.js').ProviderChange} */ change
+    ) => runtime.providerNotices.changed(keyFor(workspace_root), change)
+  };
   const workerDelivery = createWorkerDelivery({
     root_dir: workspace_root,
     changed: () => emitQueueChanged(keyFor(workspace_root)),
@@ -1955,6 +1960,50 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       queueMicrotask(() => emitQueueChanged(keyFor(workspace_root)));
     }
   );
+
+  /** @type {(() => void)|null} */
+  let leaveProviderNotices = null;
+  function stopProviderNotices() {
+    leaveProviderNotices?.();
+    leaveProviderNotices = null;
+  }
+  /**
+   * Let the provider posts follow this workspace (UI-r7q6). They read its queue,
+   * so this comes after the record migration. The scheduler and the prober tell
+   * them of each hold and resume; the queue event covers what a person does.
+   */
+  function startProviderNotices() {
+    stopProviderNotices();
+    const key = keyFor(workspace_root);
+    const leave = runtime.providerNotices.register(key, {
+      queue: () => runtime.queueStore.snapshot(workspace_root),
+      notifier: notify,
+      title: (bead_id) =>
+        runtime.titleCache.ensureTitle(workspace_root, bead_id),
+      accounts: async (runner) => {
+        const listed =
+          runner === 'claude'
+            ? await accountCatalog.listClaude()
+            : runner === 'codex'
+              ? await accountCatalog.listCodex()
+              : null;
+        return listed?.ok ? listed.accounts : null;
+      },
+      // Only a repository with issue threads puts a question there.
+      asked: async (bead_id) =>
+        !!noticeOwner.getCutover().continuity &&
+        threadQuestions.waiting(bead_id)
+    });
+    const unsubscribe = onQueueChanged((changed) => {
+      if (keyFor(changed) === key) {
+        runtime.providerNotices.changed(key);
+      }
+    });
+    leaveProviderNotices = () => {
+      unsubscribe();
+      leave();
+    };
+  }
 
   const discardCoordinator =
     options.discardCoordinator ||
@@ -3229,6 +3278,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     recordRetentionPoller,
     providerHealth,
     stopProviderHoldFanout,
+    startProviderNotices,
+    stopProviderNotices,
     historyFeed,
     noticeOwner,
     workerDelivery,
@@ -3910,6 +3961,8 @@ async function startMigratedAttachment(att, key, start_pr_poller) {
   } catch (err) {
     log('prompt migration failed for %s: %o', key, err);
   }
+  // Before anything below can hold or resume an attempt.
+  att.startProviderNotices?.();
   await retireRepairLanes(att, key);
   await retireKindAttempts(att, key);
   try {
@@ -5434,6 +5487,7 @@ export function __resetWorkerAttachmentsForTest() {
       /* ignore */
     }
     att.stopProviderHoldFanout?.();
+    att.stopProviderNotices?.();
   }
   ATTACHMENTS.clear();
   ATTACHMENT_STARTUPS.clear();
