@@ -122,28 +122,28 @@ export function actionFacts(queue) {
     if (!attempts.has(a.bead_id)) {
       attempts.set(a.bead_id, []);
     }
-    attempts
-      .get(a.bead_id)
-      ?.push([
-        a.attempt_id,
-        a.kind,
-        a.status,
-        a.withdrawn,
-        a.dismissed_at,
-        a.cause,
-        a.retry,
-        a.control,
-        a.session_id,
-        a.resumed_from,
-        a.parked_resumed_at,
-        a.awaiting_user_present,
-        a.serial_lane_id,
-        a.repo,
-        a.target_base,
-        a.head_oid,
-        a.pr_url,
-        a.conflict_resolution
-      ]);
+    attempts.get(a.bead_id)?.push([
+      a.attempt_id,
+      a.kind,
+      a.status,
+      a.withdrawn,
+      a.dismissed_at,
+      a.cause,
+      a.retry,
+      a.control,
+      a.session_id,
+      a.resumed_from,
+      a.parked_resumed_at,
+      a.awaiting_user_present,
+      a.serial_lane_id,
+      a.repo,
+      a.target_base,
+      a.head_oid,
+      a.pr_url,
+      a.conflict_resolution,
+      // One attempt stops more than once, so the stop is part of the target.
+      a.continuity?.stop_id
+    ]);
   }
   for (const [id, values] of attempts) {
     add('attempts:' + id, values);

@@ -181,6 +181,127 @@ export function providerWaitResumeCandidate(q, attempt, runtime = {}) {
 }
 
 /**
+ * The stops a person may continue inside the original authorization. A live
+ * window also stops on the bare `실패`/`환경` result lines; a closed one
+ * settles those as failures, which keep their own resume.
+ */
+const HUMAN_RESUME_REASONS = new Set([
+  'authority',
+  'credential',
+  'no_progress',
+  'unclassified',
+  'verification',
+  'reconcile'
+]);
+const OPEN_ONLY_RESUME_REASONS = new Set(['failure', 'environment']);
+
+/**
+ * @typedef {{ stop_id: string, reason: string, window: 'open'|'closed', grant: boolean, pending?: 'slot_wait'|'delivery' }} HumanResume
+ * `grant` says whether text written for this stop is a permission. `pending`
+ * stands while a person's resume of it is reserved: `slot_wait` until a slot
+ * and its lane are free, `delivery` for everything after or beside that.
+ */
+
+/**
+ * The one judgment of whether a person may continue this stop now: the offer,
+ * or the token that refuses it. The queue summary, the request handler and
+ * the scheduler all read it. The recorded wait reason decides, never the
+ * negotiated action, so an authority wait stored as `reconcile` still counts.
+ *
+ * @param {any} attempt
+ * @param {{ attempts?: Record<string, any> }} [queue] - Omitted where the
+ * caller already knows this is the live attempt.
+ * @returns {HumanResume|string}
+ */
+export function judgeHumanResume(attempt, queue) {
+  if (!attempt || !isImplementationAttempt(attempt)) {
+    return 'not_resumable';
+  }
+  if (attempt.withdrawn || attempt.dismissed_at != null) {
+    return 'withdrawn';
+  }
+  const control = attempt.continuity;
+  const recovery = attempt.cause_detail?.recovery;
+  const closed = attempt.status === 'waiting' && !!recovery;
+  const reason = closed ? recovery.reason : control?.wait;
+  const ended = closed ? attempt.cause_detail.conversation : null;
+  if (
+    !closed &&
+    (!control?.stop_id ||
+      !['running', 'paused'].includes(attempt.status) ||
+      attempt.hub_phase === 'closed' ||
+      !['waiting', 'resuming', 'paused'].includes(control.phase))
+  ) {
+    return 'not_resumable';
+  }
+  if (
+    reason === 'prerequisite' &&
+    (!closed || attempt.cause_detail.blockers?.length)
+  ) {
+    return 'prerequisite_unmet';
+  }
+  if (
+    !(
+      HUMAN_RESUME_REASONS.has(reason) ||
+      (!closed && OPEN_ONLY_RESUME_REASONS.has(reason))
+    ) ||
+    attempt.worker_decision?.outcome?.action === 'ask' ||
+    ended?.ended_by === 'hold' ||
+    // The person said they would finish it themselves.
+    (ended?.ended_by === 'takeover' && ended.handback_allowed !== true) ||
+    (!closed &&
+      (control.question ||
+        ['hold', 'awaiting_answer'].includes(control.disposition)))
+  ) {
+    return closed ? 'recovery_requires_inquiry' : 'not_resumable';
+  }
+  const attempts = queue?.attempts;
+  if (
+    attempts &&
+    Object.values(attempts).some(
+      (row) => row?.resumed_from === attempt.attempt_id
+    )
+  ) {
+    return 'already_resumed';
+  }
+  if (
+    attempts &&
+    latestImplementationSources(attempts).get(attempt.bead_id)?.attempt_id !==
+      attempt.attempt_id
+  ) {
+    return 'continuation_source_stale';
+  }
+  // A window that stopped before stops had ids has only its attempt to name.
+  const stop_id = control?.stop_id || attempt.attempt_id;
+  const reserved = closed
+    ? attempt.resume_reserved?.stop_id === stop_id
+    : control.reserved === true;
+  const room = closed
+    ? !attempt.resume_reserved?.spent_at && !attempt.resume_refused
+    : control.reason === 'slot_wait';
+  return {
+    stop_id,
+    reason,
+    window: closed ? 'closed' : 'open',
+    grant: reason === 'authority',
+    ...(reserved ? { pending: room ? 'slot_wait' : 'delivery' } : {})
+  };
+}
+
+/**
+ * The offer of {@link judgeHumanResume}, or null for readers that need no
+ * refusal token.
+ *
+ * @param {any} attempt
+ * @param {{ attempts?: Record<string, any> }} [queue]
+ * @returns {HumanResume|null}
+ */
+export function humanResumeOf(attempt, queue) {
+  const judged = judgeHumanResume(attempt, queue);
+  return typeof judged === 'string' ? null : judged;
+}
+
+/**
  * Derive a provider wait's next continuation from its existing ending only.
  * Read the ladder on each judgment so settings changes reach saved waits.
  *
@@ -286,6 +407,22 @@ function recoveryHeadline(summary, token) {
 
 /** The one click that opens a Worker session conversation (UI-18a5 §3.2). */
 export const SESSION_CONTINUE_OP = 'worker-resolve-in-session';
+
+/**
+ * The `[워커로 이어가기]` that continues the preserved session unattended.
+ *
+ * @param {WaitReason} result
+ * @param {string|undefined} attempt_id
+ * @returns {WaitAction}
+ */
+function workerResumeAction(result, attempt_id) {
+  return {
+    op: 'worker-attempt-resume',
+    label: '[워커로 이어가기]',
+    title: '보존된 작업 공간에서 Worker가 같은 세션을 이어갑니다',
+    payload: { ...result.subject, attempt_id }
+  };
+}
 
 /**
  * The same interactive exits serve parked and recovery sessions.
@@ -528,6 +665,8 @@ function judgeStalledSession(result, queue, bead_id, attempt) {
       (ended?.ended_by === 'takeover' && ended.handback_allowed === true)
     ) {
       handoffAction(result, attempt_id);
+    } else if (humanResumeOf(attempt, queue)?.window === 'closed') {
+      result.actions.push(workerResumeAction(result, attempt_id));
     }
     discardAction(result, attempt_id);
     return;
@@ -1008,17 +1147,27 @@ export function judgeWaitReasons(input) {
           result.headline = '복구 대기 · ' + token;
         }
         sessionActions(result, attempt.attempt_id);
+        const inquiry = queue.interactive_sessions?.[`${bead_id}:inquiry`];
+        if (
+          humanResumeOf(attempt, queue) &&
+          (!inquiry || inquiry.settled_at !== null)
+        ) {
+          result.actions.splice(
+            1,
+            0,
+            workerResumeAction(result, attempt.attempt_id)
+          );
+        }
       } else if (isSessionStalledRecovery(recovery, recovery_blockers)) {
         judgeStalledSession(result, queue, bead_id, attempt);
       } else {
         sessionActions(result, attempt.attempt_id);
         if (token === 'provider') {
-          result.actions.splice(1, 0, {
-            op: 'worker-attempt-resume',
-            label: '[워커로 이어가기]',
-            title: '보존된 작업 공간에서 Worker가 같은 세션을 이어갑니다',
-            payload: { ...result.subject, attempt_id: attempt.attempt_id }
-          });
+          result.actions.splice(
+            1,
+            0,
+            workerResumeAction(result, attempt.attempt_id)
+          );
         }
       }
       wait_reasons.push(result);

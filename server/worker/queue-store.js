@@ -263,7 +263,7 @@
  * instead of a headless spawn. Absent means the ordinary Worker run.
  * @property {'hub'|'headless'} [transport] - Stored independently from participation policy.
  * @property {'opening'|'live'|'recovery_wait'|'closing'|'closed'|'refused'} [hub_phase]
- * @property {{phase:string,slot:boolean,reason?:string,refusal?:string,question?:boolean,disposition?:string}} [continuity]
+ * @property {{phase:string,slot:boolean,reason?:string,refusal?:string,question?:boolean,disposition?:string,wait?:string,stop_id?:string,reserved?:boolean}} [continuity]
  * @property {{state:string,url?:string}} [discord_delivery]
  * @property {string} [claim_actor]
  * @property {'listing_unavailable'|'owner_unconfirmed'|'pane_gone'} [hub_recovery_reason]
@@ -296,6 +296,13 @@
  * context from, and without this field the relationship is unrecoverable from
  * the record. Distinct from `resumed_from`, which names a prior ATTEMPT rather
  * than a session and implies the same transcript continued.
+ * @property {{ stop_id: string, at: number, spent_at?: number }} [resume_reserved] -
+ * A person's resume of this closed wait that no slot or lane could take yet.
+ * What they wrote stays in the attempt's private hub directory. `spent_at` is
+ * set right before its one start, so a restart never repeats that start.
+ * @property {true} [original_conversation] - A person continued a closed wait
+ * with this attempt, so a missing transcript ends it instead of starting a
+ * substitute conversation.
  * @property {{ line: string, source: 'result_line'|'button' }|null} conversation_return -
  * Set only on the child a conversation handoff resumed (UI-nuwy §3.4): the
  * result line it was handed and where that line came from. It is the durable
@@ -6603,6 +6610,23 @@ export function makeAttempt(fields) {
       fields.forked_from_session_id.length > 0
         ? fields.forked_from_session_id
         : null,
+    ...(isRecord(fields.resume_reserved) &&
+    typeof fields.resume_reserved.stop_id === 'string' &&
+    fields.resume_reserved.stop_id.length > 0 &&
+    finiteOrNull(fields.resume_reserved.at) !== null
+      ? {
+          resume_reserved: {
+            stop_id: fields.resume_reserved.stop_id,
+            at: Number(fields.resume_reserved.at),
+            ...(finiteOrNull(fields.resume_reserved.spent_at) !== null
+              ? { spent_at: Number(fields.resume_reserved.spent_at) }
+              : {})
+          }
+        }
+      : {}),
+    ...(fields.original_conversation === true
+      ? { original_conversation: /** @type {const} */ (true) }
+      : {}),
     ...(typeof fields.bead_session_ref === 'string'
       ? { bead_session_ref: fields.bead_session_ref }
       : {}),

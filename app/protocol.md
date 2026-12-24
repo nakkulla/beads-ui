@@ -1094,11 +1094,25 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   discard actions stay available. Provider recovery also projects
   `[워커로 이어가기]` using `worker-attempt-resume` with the preserved attempt
   ID; both tabs carry that operation through `tileResolveFields` to the shared
-  continuation flow. Other recovery reasons gain no direct resume action.
+  continuation flow.
 - Recovery waits requiring a decision use `worker-resolve-in-session` to select
   the live inquiry pane or fork the recorded session; discard remains available.
-  `worker-attempt-resume` refuses recovery waits whose reason is not `provider`
-  with `reason: 'recovery_requires_inquiry'`.
+- A person may also continue a stop of `authority`, `credential`, `no_progress`,
+  `unclassified` or the legacy `verification` and `reconcile` inside the
+  original authorization (UI-npf7). An active attempt in the queue summary
+  carries `human_resume`: null, or
+  `{ stop_id, reason, window: 'open'|'closed', grant, pending? }`.
+  `window: 'open'` is a window still waiting or paused with its wait, where
+  `reason` may also be `failure` or `environment`. `grant` is true only for
+  `authority`. `pending` stands only while a person's resume of this stop is
+  reserved: `slot_wait` until a slot and its lane are free, else `delivery`.
+  What holds a `delivery` up is in `continuity.reason` for an open window and in
+  `resume_refused` for a closed one. The closed waits also project
+  `[워커로 이어가기]` with `worker-attempt-resume`, unless a conversation is
+  open or ended with its own hand-back. A reserved question, a held question, a
+  takeover, a prerequisite and every other reason offer nothing:
+  `worker-attempt-resume` refuses them with `prerequisite_unmet` or
+  `recovery_requires_inquiry`.
 - Automatic inquiries use the parking launch gate and one-pane-per-Bead guard.
   The shared predicate selects `authority`, `verification`, `no_progress`,
   `reconcile`, session-declared `unclassified` (classification
@@ -1607,9 +1621,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `resuming`, `closing` and `closed`. Only a confirmed stop releases the slot. A
   pause in progress replies with `pending: true` and `paused: false`. Explicit
   resume returns to the original question if still open. Withdrawal keeps the
-  worktree and ends automatic return. The session identity, draft, decisions and
-  operation requests remain private. A direct user session retains its existing
-  controls.
+  worktree and ends automatic return. A stopped window also carries `wait`, the
+  recorded wait token that `reason` can lose to a passing refusal or a pause,
+  and `stop_id`, an opaque id that a pause and a restart keep and the next stop
+  replaces. `reserved` is true while a person's resume is still owed to it. The
+  session identity, draft, decisions, permission text and operation requests
+  remain private. A direct user session retains its existing controls.
 - `discord_delivery` has a `state` of `pending`, `sent`, `failed` or `unknown`
   and an optional confirmed thread `url`. The GET response from
   `/api/worker/notice-owner/cutover` preserves the legacy fields and adds
@@ -1725,7 +1742,7 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   bead moves (this is not the queue-wide retry-now ADR UI-a5l2 retired). Reply
   `{ bead_id, retried, reason }`; `no_retry_lineage` when the bead has no rung.
 - `worker-attempt-resume` payload:
-  `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override? }`
+  `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, stop_id?, grant?, exec_override? }`
   — `exec_override` accepts the closed-session `exec` override above alone, or
   `runner`, `model`, `effort`, `claude_account` and `codex_account`; each
   account key is validated against its own catalog and is only accepted for its
@@ -1745,6 +1762,37 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   the resume takes that same reservation until the child attempt exists, so a
   concurrent conversation launch is refused `inquiry_in_flight`. Only the
   conversation handoff's own settlement resume passes through.
+- `worker-attempt-resume` on a stop that `human_resume` offers (UI-npf7) skips
+  the recovery evidence alone. Owner, worktree, issue, prerequisites, admission,
+  slot and serial lane are checked as in an automatic continuation, for an open
+  window and a closed wait alike, and `auto_advance` is not read. Other resume
+  clicks stay cap-exempt. `stop_id` is the `human_resume.stop_id` the click was
+  made on; the server compares it when it reserves the resume and again before
+  it delivers. `grant` (1..4000 characters after trimming, `stop_id` required)
+  is the permission a person wrote for that one `authority` stop. It is stored
+  verbatim in the attempt's private hub directory with its id, stop, `source`
+  and time; the queue, history and notifications carry the id at most.
+  `instructions` stays an instruction and is never a permission. A malformed
+  field or a `grant` without `stop_id` is `bad_request`.
+- One stop is delivered once however often it is pressed. While its resume is
+  reserved the reply is `resumed: true` with `pending`, never a refusal:
+  `slot_wait` when no slot or lane is free, `delivery` when the hub has not
+  confirmed it, will be asked again, or something that can still lift holds it
+  up. New text replaces text not yet sent; once it may have been sent the reply
+  adds `reason: 'resume_reserved'` to say the new text was not. `resumed: false`
+  with a `reason` means this click reserved nothing. A `stop_changed` or
+  `grant_not_accepted` click leaves an earlier reservation as it was. Pausing,
+  withdrawing, discarding, closing or deferring ends a reservation with its
+  text.
+- A closed wait continues only its original conversation in a new attempt, which
+  inherits the original attempt number, and takes the same reservation as
+  `worker-resolve-in-session`; that click is refused `resume_reserved` while a
+  resume is reserved. A reserved closed wait survives a restart, starts from the
+  periodic interactive pass, and is started once: a start that fails is not
+  repeated and leaves its `resume_refused`. Refusals include `stop_changed`,
+  `grant_not_accepted`, `original_conversation_missing`, `already_resumed`,
+  `conversation_live`, `owner_mismatch`, `prerequisite_unmet`,
+  `reservation_failed` and the existing launch refusals.
 - `pr_observations[bead_id].resolution_status` is optional. It carries
   `{ state, live, history, next_at, allowed, reason }` for a PR repair or
   conflict resolver. `state` is `running`, `paused`, `waiting`, `retry_wait` or

@@ -1,10 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { describe, expect, test, vi } from 'vitest';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, onTestFinished, test, vi } from 'vitest';
 import * as operationPolicy from './repo-operation-policy.js';
+import { digest } from './verification-queue.js';
 import {
   WORK_RECOVERY_POLICY_PATH,
   WORK_RECOVERY_POLICY_PROVENANCE_PATH,
+  decideWorkerStop,
   hasTaggedLeafLimitQuestion,
   leafLimitQuestionPolicy,
   leafLimitResumeLine,
@@ -354,3 +358,52 @@ test.each([
     expect(found).toBe(tagged);
   }
 );
+
+test('records an authority stop as an approval of authority_required', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-stop-'));
+  onTestFinished(() => fs.rmSync(home, { recursive: true, force: true }));
+  const scripts = path.join(home, '.claude/skills/workflow/scripts');
+  fs.mkdirSync(scripts, { recursive: true });
+  const loaded = loadWorkRecoveryPolicy();
+  // The installed helper's contract, reduced to the two causes at stake: it
+  // answers `approval` to `authority_required` and `reconcile` otherwise.
+  fs.writeFileSync(
+    path.join(scripts, 'worker-decision.py'),
+    `import json, sys
+if '--capabilities' in sys.argv:
+    print(json.dumps(json.loads(${JSON.stringify(JSON.stringify(loaded.policy?.worker_decision))})))
+else:
+    e = json.load(sys.stdin)
+    out = {k: e[k] for k in ('request_id', 'attempt_id', 'stage', 'condition')}
+    out.update(version=1, evidence=sorted(e['evidence']),
+               action='approval' if e['cause'] == 'authority_required' else 'reconcile')
+    print(json.dumps(out))
+`
+  );
+  const pin = {
+    version: 1,
+    digest: loaded.digest,
+    source_commit: loaded.source_commit,
+    runner: 'claude',
+    lane: 'headless',
+    attempt_id: 'worker-1',
+    request_id: digest(['worker', 'worker-1'])
+  };
+
+  const stop = decideWorkerStop(
+    {
+      attempt_id: 'worker-1',
+      status: 'running',
+      claim_actor: 'owner',
+      head_oid: 'a'.repeat(40),
+      worker_decision: pin
+    },
+    'authority',
+    home
+  );
+
+  expect(stop).toMatchObject({
+    action: 'approval',
+    cause: 'authority_required'
+  });
+});

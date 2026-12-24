@@ -53,6 +53,7 @@ import {
   beginAgyCredentialChange,
   endAgyCredentialChange
 } from './agy-model-list.js';
+import { readAttemptPrompts } from './attempt-prompts.js';
 import { createBdMetadata } from './bd-metadata.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { selectCodexSwitchCandidate } from './codex-switch-candidate.js';
@@ -166,6 +167,7 @@ import { digest, savePrivate } from './verification-queue.js';
 import { createVerifier } from './verify.js';
 import {
   conversationVerdict,
+  humanResumeOf,
   judgeWaitReasons,
   providerWaitResumeSchedule
 } from './wait-judgment.js';
@@ -4193,6 +4195,20 @@ describe('scheduler work recovery waits', () => {
     expect(child?.worker_decision).toEqual(env.pin);
   });
 
+  test('human_resume carries the original request into the child', async () => {
+    const env = await stoppedWorker('authority');
+
+    const result = await env.scheduler.resume(WS, env.id, {
+      job_retry_authorized: true
+    });
+
+    const child = env.store.snapshot(WS).attempts[result.attempt_id || ''];
+    expect(child).toMatchObject({
+      resumed_from: env.id,
+      worker_decision: env.pin
+    });
+  });
+
   test('technical_wait keeps a failed support read on the original request without another launch', async () => {
     const env = await stoppedWorker();
     env.release();
@@ -4208,12 +4224,32 @@ describe('scheduler work recovery waits', () => {
     expect(env.inquiry).not.toHaveBeenCalled();
   });
 
-  test.each(['paused', 'cancelled', 'owner'])(
+  test.each(['paused', 'cancelled', 'owner', 'session lane', 'no owner'])(
     'technical_wait refuses recovery through %s',
     async (change) => {
       const env = await stoppedWorker();
       env.release();
-      if (change === 'paused') {
+      if (change === 'session lane') {
+        env.store.updateAttempt(WS, {
+          attempt_id: env.id,
+          patch: { exec: 'session' }
+        });
+        const read = env.bd.readIssue;
+        env.bd.readIssue = async (/** @type {string} */ id) => ({
+          ...(await read(id)),
+          labels: ['worker-ineligible']
+        });
+      } else if (change === 'no owner') {
+        const { worker_decision } = env.store.snapshot(WS).attempts[env.id];
+        env.store.updateAttempt(WS, {
+          attempt_id: env.id,
+          patch: {
+            claim_actor: undefined,
+            worker_claim: undefined,
+            worker_decision: { ...worker_decision, owner: undefined }
+          }
+        });
+      } else if (change === 'paused') {
         env.store.setAutoAdvance(WS, false);
       } else if (change === 'cancelled') {
         expect(
@@ -4258,6 +4294,55 @@ describe('scheduler work recovery waits', () => {
     expect(onParkedAttempt).not.toHaveBeenCalled();
     expect(attempt.cause_detail.recovery.reason).toBe('no_progress');
     expect(Object.keys(env.store.snapshot(WS).attempts)).toEqual([id]);
+  });
+
+  test('technical_wait opens nothing for an authority stop recorded as an approval', async () => {
+    const { repo, home } = workerSupport();
+    fs.writeFileSync(
+      path.join(home, '.claude/skills/workflow/scripts/worker-decision.py'),
+      `import json, sys
+if '--capabilities' in sys.argv:
+    print(${JSON.stringify(
+      JSON.stringify(
+        work_recovery_policy.loadWorkRecoveryPolicy().policy?.worker_decision
+      )
+    )})
+else:
+    e = json.load(sys.stdin)
+    print(json.dumps(dict({k: e[k] for k in ('request_id', 'attempt_id', 'stage', 'condition')},
+        version=1, evidence=e['evidence'],
+        action='approval' if e['cause'] == 'authority_required' else 'reconcile')))
+`
+    );
+    const onParkedAttempt = vi.fn();
+    const conversationConfirm = vi.fn();
+    const env = recoveryEnv({
+      homeDir: home,
+      config: { S1: { repo, status: 'open', model: 'opus', effort: 'high' } },
+      directionInquiry: { onParkedAttempt },
+      notify: { attemptFailed: vi.fn(), conversationConfirm }
+    });
+    seedQueue(env.store, ['S1']);
+    await env.scheduler.tick(WS);
+    const [id] = Object.keys(env.store.snapshot(WS).attempts);
+    env.store.updateAttempt(WS, {
+      attempt_id: id,
+      patch: { worker_decision: workerPin(id), claim_actor: 'worker-S1' }
+    });
+
+    const attempt = await endSession(env, {
+      success: true,
+      summary: 'blocker: 범위 밖 파일',
+      terminal_result: { kind: 'recovery_wait', reason: 'authority' }
+    });
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(attempt.worker_decision.outcome).toMatchObject({
+      action: 'approval',
+      cause: 'authority_required'
+    });
+    expect(onParkedAttempt).not.toHaveBeenCalled();
+    expect(conversationConfirm).not.toHaveBeenCalled();
   });
 
   test('exhausts the same no-progress fix rerun before opening its only inquiry', async () => {
@@ -6596,7 +6681,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
   }
 
   /**
-   * @param {{ homeDir?: string, bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any, gitRun?:import('./scheduler.js').SchedulerDeps['gitRun'], transcript_reader?: typeof readLastAssistantMessage }} [options]
+   * @param {{ store?: any, homeDir?: string, bead?: Record<string, any>, beads?: Record<string, any>, slots?: number, sessionLog?: import('./scheduler.js').SchedulerDeps['sessionLog'], toolRepairIO?: import('./scheduler.js').SchedulerDeps['toolRepairIO'], park?: string|null, admission?: any, timeline?: any, kind?: 'inquiry'|'resolve'|'external_resume', provider?: 'claude'|'codex'|'agy', directionInquiry?: any, gitRun?:import('./scheduler.js').SchedulerDeps['gitRun'], transcript_reader?: typeof readLastAssistantMessage }} [options]
    */
   function conversationEnv(options = {}) {
     let at = 1000;
@@ -6658,6 +6743,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
     );
     const env = setup({
       config,
+      store: options.store,
       slots: options.slots ?? 1,
       homeDir: options.homeDir,
       sessionLog: options.sessionLog,
@@ -9749,6 +9835,77 @@ describe('same-session conversation return (UI-nuwy)', () => {
         paused: true
       });
 
+      /** @param {any} prior */
+      const stoppedClick = (prior) => ({
+        ...pausedClick(prior),
+        paused: false,
+        recovery: { reason: 'authority' }
+      });
+
+      test('human_resume opens no conversation on a stop the Worker is continuing', async () => {
+        const { env, inquiry, open_gate } = racingEnv();
+        const prior = await stopForConversation(env);
+        open_gate();
+
+        const resuming = env.scheduler.resume(WS, prior.attempt_id, {
+          job_retry_authorized: true
+        });
+        const outcome = await inquiry.launchForClick(stoppedClick(prior));
+        const result = await resuming;
+        const late = await inquiry.launchForClick(stoppedClick(prior));
+
+        expect(result.ok).toBe(true);
+        expect(outcome.reason).toBe('inquiry_in_flight');
+        expect(late).toMatchObject({
+          session: 'not_launched',
+          reason: 'already_resumed'
+        });
+        expect(children(env, prior.attempt_id)).toHaveLength(1);
+      });
+
+      test('human_resume opens no conversation on a stop whose resume waits for a slot', async () => {
+        const { env, inquiry, open_gate } = racingEnv();
+        const prior = await stopForConversation(env);
+        open_gate();
+        busySlot(env);
+        await env.scheduler.resume(WS, prior.attempt_id, {
+          job_retry_authorized: true
+        });
+
+        const outcome = await inquiry.launchForClick(stoppedClick(prior));
+
+        expect(outcome).toMatchObject({
+          session: 'not_launched',
+          reason: 'resume_reserved'
+        });
+        expect(record(env)).toBeUndefined();
+      });
+
+      test('human_resume starts no Worker while a conversation opens on the stop', async () => {
+        const { env, inquiry, open_gate } = racingEnv();
+        const prior = await stopForConversation(env);
+
+        const clicking = inquiry.launchForClick(stoppedClick(prior));
+        await vi.waitFor(() => {
+          expect(inquiry.isInFlight('S1')).toBe(true);
+        });
+        const during = await env.scheduler.resume(WS, prior.attempt_id, {
+          job_retry_authorized: true
+        });
+        open_gate();
+        const outcome = await clicking;
+        const after = await env.scheduler.resume(WS, prior.attempt_id, {
+          job_retry_authorized: true
+        });
+
+        expect(outcome.session).toBe('launched');
+        expect([during.reason, after.reason]).toEqual([
+          'conversation_live',
+          'conversation_live'
+        ]);
+        expect(children(env, prior.attempt_id)).toHaveLength(0);
+      });
+
       test('refuses the paused click while a resume holds the bead', async () => {
         const { env, inquiry, open_gate } = racingEnv();
         const prior = await pauseForConversation(env);
@@ -9816,6 +9973,489 @@ describe('same-session conversation return (UI-nuwy)', () => {
         expect(env.store.snapshot(WS).done).toHaveLength(0);
         expect(attemptOf(env, prior.attempt_id).status).toBe('paused');
       });
+    });
+  });
+
+  describe('human_resume of a closed wait', () => {
+    const person = { job_retry_authorized: true };
+
+    test('continues the original session once', async () => {
+      const env = conversationEnv();
+      const prior = await stopForConversation(env);
+
+      const results = await Promise.all([
+        env.scheduler.resume(WS, prior.attempt_id, person),
+        env.scheduler.resume(WS, prior.attempt_id, person)
+      ]);
+      const again = await env.scheduler.resume(WS, prior.attempt_id, person);
+
+      expect(results.filter((result) => result.ok)).toHaveLength(1);
+      expect(again).toMatchObject({ ok: false, reason: 'already_resumed' });
+      expect(children(env, prior.attempt_id)).toHaveLength(1);
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+        'session-original'
+      );
+    });
+
+    /** @param {string} attempt_id */
+    const saved = (attempt_id) =>
+      path.join(hubAttemptDirectory(WS, attempt_id), 'resume.json');
+
+    /**
+     * A person's resume that found every slot busy.
+     *
+     * @param {Record<string, any>} [options]
+     */
+    async function reserved(options = {}) {
+      const env = conversationEnv(options);
+      env.panes.rows = [];
+      const prior = await stopForConversation(env);
+      busySlot(env);
+      const id = prior.attempt_id;
+      const result = await env.scheduler.resume(WS, id, {
+        ...person,
+        instructions: '비밀 지시'
+      });
+      return {
+        env,
+        id,
+        result,
+        pass: () => env.scheduler.reconcileInteractiveSessions(WS)
+      };
+    }
+
+    test('reserves one resume instead of an attempt when no slot is free', async () => {
+      const { env, id, result, pass } = await reserved();
+
+      await pass();
+
+      expect(result).toEqual({ ok: true, pending: 'slot_wait' });
+      expect(children(env, id)).toHaveLength(0);
+      expect(attemptOf(env, id)).toMatchObject({
+        status: 'waiting',
+        resume_reserved: { stop_id: id, at: 1000 }
+      });
+      expect(humanResumeOf(attemptOf(env, id))).toMatchObject({
+        pending: 'slot_wait'
+      });
+    });
+
+    test('keeps the text of a reserved resume private', async () => {
+      const { env, id } = await reserved();
+
+      const mode = fs.statSync(saved(id)).mode & 0o777;
+
+      expect(mode).toBe(0o600);
+      expect(fs.readFileSync(saved(id), 'utf8')).toContain('비밀 지시');
+      expect(JSON.stringify(env.store.snapshot(WS))).not.toContain('비밀 지시');
+    });
+
+    test('continues a reserved resume once when a slot frees with automatic advance off', async () => {
+      const { env, id, pass } = await reserved();
+      env.store.setAutoAdvance(WS, false);
+      freeSlot(env);
+
+      await pass();
+      await pass();
+
+      expect(children(env, id)).toHaveLength(1);
+      expect(env.runner.settingsFor('S1').resume_session_id).toBe(
+        'session-original'
+      );
+      expect(String(env.runner.spawnedBead('S1').prompt)).toContain(
+        '비밀 지시'
+      );
+      expect(attemptOf(env, id).resume_reserved).toBeUndefined();
+      expect(fs.existsSync(saved(id))).toBe(false);
+    });
+
+    test('continues a reserved resume once after a restart', async () => {
+      const { env, id } = await reserved();
+      freeSlot(env);
+      const store = createQueueStore();
+      store.load(WS);
+      const restarted = conversationEnv({ store });
+      restarted.panes.rows = [];
+
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+      await restarted.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(children(restarted, id)).toHaveLength(1);
+      expect(fs.existsSync(saved(id))).toBe(false);
+    });
+
+    test('waits for its serial lane and continues once the lane is free', async () => {
+      const env = conversationEnv({ slots: 3 });
+      env.panes.rows = [];
+      const prior = await stopForConversation(env);
+      const id = prior.attempt_id;
+      env.store.place(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        bead_id: 'S1',
+        lane: 's1',
+        index: 0
+      });
+      busySlot(env, { serial_lane_id: 's1' });
+
+      const result = await env.scheduler.resume(WS, id, person);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      const waiting = children(env, id).length;
+      freeSlot(env);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(result).toEqual({ ok: true, pending: 'slot_wait' });
+      expect(waiting).toBe(0);
+      expect(children(env, id)).toHaveLength(1);
+    });
+
+    test.each([
+      [
+        'withdrawal',
+        async (/** @type {any} */ env, /** @type {string} */ id) =>
+          env.scheduler.withdraw(WS, id)
+      ],
+      [
+        'discard',
+        async (/** @type {any} */ env, /** @type {string} */ id) =>
+          env.scheduler.finalizeDiscardAttempt(WS, id)
+      ],
+      [
+        'closing the issue',
+        async (/** @type {any} */ env) => {
+          await env.bd.setStatus('S1', 'closed');
+          env.scheduler.sweepClosedQueue(WS, { S1: 'closed' });
+        }
+      ],
+      [
+        'deferring the issue',
+        async (/** @type {any} */ env) =>
+          env.scheduler.sweepClosedQueue(WS, { S1: 'deferred' })
+      ]
+    ])(
+      'drops a reserved resume and its text on %s',
+      async (_label, release) => {
+        const { env, id, pass } = await reserved();
+
+        await release(env, id);
+        const left = fs.existsSync(saved(id));
+        freeSlot(env);
+        await flush();
+        await pass();
+
+        expect(left).toBe(false);
+        expect(children(env, id)).toHaveLength(0);
+        expect(attemptOf(env, id)?.resume_reserved).toBeUndefined();
+      }
+    );
+
+    test('holds a reserved resume behind a new prerequisite and continues once it closes', async () => {
+      const { env, id, pass } = await reserved({
+        beads: { S9: { status: 'open' } }
+      });
+      const read = env.bd.readIssue;
+      env.bd.readIssue = async (/** @type {string} */ bead_id) => ({
+        ...(await read(bead_id)),
+        dependencies: [{ id: 'S9', dependency_type: 'blocks' }]
+      });
+      freeSlot(env);
+
+      await pass();
+      const blocked = attemptOf(env, id);
+      const pressed = await env.scheduler.resume(WS, id, person);
+      const started = children(env, id).length;
+      await env.bd.setStatus('S9', 'closed');
+      await pass();
+      await pass();
+
+      expect(started).toBe(0);
+      expect(blocked).toMatchObject({
+        resume_reserved: { stop_id: id },
+        resume_refused: 'prerequisite_unmet'
+      });
+      expect(humanResumeOf(blocked)?.pending).toBe('delivery');
+      expect(pressed).toEqual({ ok: true, pending: 'delivery' });
+      expect(children(env, id)).toHaveLength(1);
+    });
+
+    test('never repeats a reserved resume whose start failed', async () => {
+      const { env, id, pass } = await reserved();
+      freeSlot(env);
+      const read = env.bd.snapshotBead;
+      env.bd.snapshotBead = async () => {
+        throw new Error('bd is down');
+      };
+
+      await pass();
+      env.bd.snapshotBead = read;
+      await pass();
+
+      expect(children(env, id)).toHaveLength(0);
+      expect(attemptOf(env, id)).toMatchObject({
+        status: 'waiting',
+        resume_refused: 'bd_snapshot_failed'
+      });
+      expect(attemptOf(env, id).resume_reserved).toBeUndefined();
+      expect(fs.existsSync(saved(id))).toBe(false);
+    });
+
+    test('drops a reserved resume the server left while starting it', async () => {
+      const { env, id, pass } = await reserved();
+      env.store.updateAttempt(WS, {
+        attempt_id: id,
+        patch: { resume_reserved: { stop_id: id, at: 1000, spent_at: 1001 } }
+      });
+      freeSlot(env);
+
+      await pass();
+      await pass();
+
+      expect(children(env, id)).toHaveLength(0);
+      expect(attemptOf(env, id).resume_refused).toBe('resume_unconfirmed');
+      expect(fs.existsSync(saved(id))).toBe(false);
+    });
+
+    test('replaces the text of its one reservation on another press', async () => {
+      const { env, id, pass } = await reserved();
+
+      const again = await env.scheduler.resume(WS, id, {
+        ...person,
+        instructions: '나중 지시'
+      });
+      const silent = await env.scheduler.resume(WS, id, person);
+      freeSlot(env);
+      await pass();
+
+      expect([again, silent]).toEqual([
+        { ok: true, pending: 'slot_wait' },
+        { ok: true, pending: 'slot_wait' }
+      ]);
+      const prompt = String(env.runner.spawnedBead('S1').prompt);
+      expect(children(env, id)).toHaveLength(1);
+      expect(prompt).toContain('나중 지시');
+      expect(prompt).not.toContain('비밀 지시');
+    });
+
+    test('keeps the earlier reservation when its new text cannot be saved', async () => {
+      const { env, id, pass } = await reserved();
+      const dir = hubAttemptDirectory(WS, id);
+      fs.chmodSync(dir, 0o500);
+
+      const result = await env.scheduler
+        .resume(WS, id, { ...person, instructions: '나중 지시' })
+        .finally(() => fs.chmodSync(dir, 0o700));
+      freeSlot(env);
+      await pass();
+
+      expect(result).toEqual({
+        ok: true,
+        pending: 'slot_wait',
+        reason: 'resume_reserved'
+      });
+      expect(String(env.runner.spawnedBead('S1').prompt)).toContain(
+        '비밀 지시'
+      );
+    });
+
+    test('refuses a resume whose reservation cannot be saved', async () => {
+      const env = conversationEnv();
+      const prior = await stopForConversation(env);
+      const id = prior.attempt_id;
+      busySlot(env);
+      const dir = hubAttemptDirectory(WS, id);
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(path.dirname(dir), { recursive: true });
+      fs.writeFileSync(dir, 'not a directory');
+
+      const result = await env.scheduler.resume(WS, id, person);
+
+      expect(result).toEqual({ ok: false, reason: 'reservation_failed' });
+      expect(attemptOf(env, id).resume_reserved).toBeUndefined();
+    });
+
+    test.each([
+      ['open', true],
+      ['in_progress', false]
+    ])(
+      'decides an ownerless %s issue by what the Worker can claim',
+      async (status, ok) => {
+        const env = conversationEnv();
+        const prior = await stopForConversation(env);
+        Object.assign(env.bd, {
+          ensureWorkerClaim: async () => ({ claimed: true })
+        });
+        await env.bd.setStatus('S1', status);
+
+        const result = await env.scheduler.resume(WS, prior.attempt_id, person);
+
+        expect(result.ok).toBe(ok);
+        expect(children(env, prior.attempt_id)).toHaveLength(ok ? 1 : 0);
+      }
+    );
+
+    test('continues while automatic advance is off', async () => {
+      const env = conversationEnv();
+      const prior = await stopForConversation(env);
+      env.store.setAutoAdvance(WS, false);
+
+      const result = await env.scheduler.resume(WS, prior.attempt_id, person);
+
+      expect(result.ok).toBe(true);
+    });
+
+    test('mints no attempt when the original transcript is gone', async () => {
+      const env = conversationEnv();
+      const prior = await stopForConversation(env);
+      env.transcript.location = /** @type {any} */ (null);
+
+      const result = await env.scheduler.resume(WS, prior.attempt_id, person);
+
+      expect(result).toEqual({
+        ok: false,
+        reason: 'original_conversation_missing'
+      });
+      expect(children(env, prior.attempt_id)).toHaveLength(0);
+      expect(attemptOf(env, prior.attempt_id).status).toBe('waiting');
+    });
+
+    test('starts no other conversation when the runner cannot find the original', async () => {
+      const stderr = path.join(tmp_state, 'stderr.log');
+      const env = conversationEnv({
+        sessionLog: { attach: vi.fn(), stderrPathFor: () => stderr }
+      });
+      const prior = await stopForConversation(env);
+      await env.scheduler.resume(WS, prior.attempt_id, person);
+      const [child] = children(env, prior.attempt_id);
+      fs.writeFileSync(
+        stderr,
+        'No conversation found with session ID session-original'
+      );
+      const launches = env.runner.spawnOrder.length;
+
+      env.runner.finish('S1', {
+        success: false,
+        reason: 'no_result',
+        raw: [],
+        exit: 1
+      });
+      await flush();
+      await flush();
+
+      expect(attemptOf(env, child.attempt_id).cause).toBe(
+        'resume_failed:transcript_missing'
+      );
+      expect(env.runner.spawnOrder).toHaveLength(launches);
+      expect(children(env, child.attempt_id)).toHaveLength(0);
+    });
+
+    test.each([
+      [
+        'an open prerequisite',
+        { dependencies: [{ id: 'S9', dependency_type: 'blocks' }] },
+        'prerequisite_unmet'
+      ],
+      ['another owner', { assignee: 'someone-else' }, 'owner_mismatch'],
+      ['a closed issue', { status: 'closed' }, 'not_ready:closed']
+    ])('refuses %s without an attempt', async (_label, issue, reason) => {
+      const env = conversationEnv({ beads: { S9: { status: 'open' } } });
+      const prior = await stopForConversation(env);
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch: { claim_actor: 'worker-S1' }
+      });
+      const read = env.bd.readIssue;
+      env.bd.readIssue = async (/** @type {string} */ id) => ({
+        ...(await read(id)),
+        assignee: 'worker-S1',
+        ...issue
+      });
+
+      const result = await env.scheduler.resume(WS, prior.attempt_id, person);
+
+      expect(result).toMatchObject({ ok: false, reason });
+      expect(children(env, prior.attempt_id)).toHaveLength(0);
+    });
+
+    test('refuses a click made on another stop', async () => {
+      const env = conversationEnv();
+      const prior = await stopForConversation(env);
+
+      const result = await env.scheduler.resume(WS, prior.attempt_id, {
+        ...person,
+        stop_id: 'earlier'
+      });
+
+      expect(result).toEqual({ ok: false, reason: 'stop_changed' });
+      expect(children(env, prior.attempt_id)).toHaveLength(0);
+    });
+
+    test.each(['no_progress', 'provider'])(
+      'refuses a permission written for a %s wait',
+      async (reason) => {
+        const env = conversationEnv();
+        const prior = await stopForConversation(env);
+        env.store.updateAttempt(WS, {
+          attempt_id: prior.attempt_id,
+          patch: { cause_detail: { recovery: { reason } } }
+        });
+
+        const result = await env.scheduler.resume(WS, prior.attempt_id, {
+          ...person,
+          stop_id: prior.attempt_id,
+          grant: 'push 해도 된다'
+        });
+
+        expect(result).toEqual({ ok: false, reason: 'grant_not_accepted' });
+        expect(children(env, prior.attempt_id)).toHaveLength(0);
+      }
+    );
+
+    test.each([
+      [
+        'a held question',
+        {
+          cause_detail: {
+            recovery: { reason: 'authority' },
+            conversation: { ended_by: 'hold' }
+          }
+        }
+      ],
+      [
+        'a reserved question',
+        { worker_decision: { outcome: { action: 'ask' } } }
+      ]
+    ])('keeps %s for its conversation', async (_label, patch) => {
+      const env = conversationEnv();
+      const prior = await stopForConversation(env);
+      env.store.updateAttempt(WS, {
+        attempt_id: prior.attempt_id,
+        patch
+      });
+
+      const result = await env.scheduler.resume(WS, prior.attempt_id, person);
+
+      expect(result).toEqual({
+        ok: false,
+        reason: 'recovery_requires_inquiry'
+      });
+      expect(children(env, prior.attempt_id)).toHaveLength(0);
+    });
+
+    test('refuses a permission no control record can hold', async () => {
+      const env = conversationEnv();
+      const prior = await stopForConversation(env);
+
+      const result = await env.scheduler.resume(WS, prior.attempt_id, {
+        ...person,
+        stop_id: prior.attempt_id,
+        grant: 'push 해도 된다'
+      });
+
+      expect(result).toEqual({
+        ok: false,
+        reason: 'worker_continuity_unconfirmed'
+      });
+      expect(children(env, prior.attempt_id)).toHaveLength(0);
     });
   });
 
@@ -24877,6 +25517,30 @@ function seedQueue(store, ids) {
     }).queue.revision;
   }
   store.setAutoAdvance(WS, true);
+}
+
+/**
+ * Another Bead's live attempt takes a slot, and its lane when it names one.
+ *
+ * @param {{ store: any }} env
+ * @param {Record<string, any>} [patch]
+ */
+function busySlot({ store }, patch = {}) {
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: {
+      attempt_id: 'busy',
+      bead_id: 'S2',
+      status: 'running',
+      repo: WS,
+      ...patch
+    }
+  });
+}
+
+/** @param {{ store: any }} env */
+function freeSlot({ store }) {
+  store.updateAttempt(WS, { attempt_id: 'busy', patch: { status: 'stopped' } });
 }
 
 /**
@@ -58532,8 +59196,9 @@ describe('session lane (UI-lbm5)', () => {
    * @param {boolean} human
    * @param {boolean} [queued]
    * @param {string} [file]
+   * @param {Record<string, any>} [seams]
    */
-  async function continuousLane(human, queued = false, file = '') {
+  async function continuousLane(human, queued = false, file = '', seams = {}) {
     vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', 'hub');
     onTestFinished(() => {
       vi.unstubAllEnvs();
@@ -58589,6 +59254,7 @@ describe('session lane (UI-lbm5)', () => {
       extra: {
         workspace: WS,
         sessionQuiescent: () => quiet,
+        ...seams,
         ...(file
           ? {
               resolveSessionFile: () => ({
@@ -58816,6 +59482,285 @@ describe('session lane (UI-lbm5)', () => {
 
     expect(env.laneRecord('S1').conversation?.result?.line).toBe(line);
     expect(actions).toEqual([]);
+  });
+
+  /**
+   * Stop the live window on `대기 · recovery:<reason>`.
+   *
+   * @param {string} [reason]
+   * @param {Record<string, any>} [decision]
+   */
+  async function stoppedLane(reason = 'authority', decision = {}) {
+    const timeline = { append: vi.fn() };
+    const lane = await continuousLane(false, false, '', { timeline });
+    const { env, attempt_id, idle } = lane;
+    idle();
+    env.store.updateAttempt(WS, {
+      attempt_id,
+      patch: { worker_decision: { ...workerPin(attempt_id), ...decision } }
+    });
+    env.message.value = {
+      first_line: '대기 · recovery:' + reason,
+      at: Date.now() + 1000
+    };
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    const { continuity } = env.laneAttempt('S1');
+    return { ...lane, timeline, stop_id: continuity.stop_id };
+  }
+
+  describe('human_resume of an open window', () => {
+    const person = { job_retry_authorized: true };
+
+    test('continues the same window without recovery evidence or automatic advance', async () => {
+      const { env, attempt_id, actions, stop_id } = await stoppedLane();
+      env.store.setAutoAdvance(WS, false);
+
+      const result = await env.scheduler.resume(WS, attempt_id, {
+        ...person,
+        stop_id
+      });
+
+      expect(result).toMatchObject({ ok: true, attempt_id });
+      expect(actions).toEqual(['resume']);
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+    });
+
+    test('names the stop and its wait in the queue', async () => {
+      const { env, stop_id } = await stoppedLane();
+
+      const { continuity } = env.laneAttempt('S1');
+
+      expect(stop_id).toEqual(expect.any(String));
+      expect(continuity).toMatchObject({
+        phase: 'waiting',
+        reason: 'authority',
+        wait: 'authority'
+      });
+    });
+
+    test('asks nobody about an authority stop recorded as an approval', async () => {
+      const { env } = await stoppedLane('authority', {
+        turn: 'first',
+        outcome: { action: 'approval', cause: 'authority_required' }
+      });
+
+      expect(env.laneAttempt('S1').continuity).toMatchObject({
+        phase: 'waiting',
+        wait: 'authority'
+      });
+      expect(env.pushes.map(([kind]) => kind)).not.toContain(
+        'conversationConfirm'
+      );
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+    });
+
+    test('leaves the wait to a person when an automatic caller resumes it', async () => {
+      const { env, attempt_id, actions } = await stoppedLane();
+
+      const result = await env.scheduler.resume(WS, attempt_id);
+
+      expect(result).toMatchObject({ ok: false, reason: 'not_resumable' });
+      expect(actions).toEqual([]);
+    });
+
+    test('reserves the resume until a slot frees', async () => {
+      const { env, attempt_id, actions, stop_id } = await stoppedLane();
+      busySlot(env);
+
+      const result = await env.scheduler.resume(WS, attempt_id, {
+        ...person,
+        stop_id
+      });
+      freeSlot(env);
+      expect(actions).toEqual([]);
+      await env.scheduler.reconcileInteractiveSessions(WS);
+
+      expect(result).toEqual({ ok: true, pending: 'slot_wait', attempt_id });
+      expect(actions).toEqual(['resume']);
+    });
+
+    test('continues a stop after an earlier conversation in the same window', async () => {
+      const { env, attempt_id, actions, stop_id } = await stoppedLane();
+      const record = env.laneRecord('S1');
+      env.store.updateInteractiveSession(WS, 'S1:session_lane', {
+        conversation: /** @type {any} */ ({
+          ...record.conversation,
+          handoff: {
+            line: '워커가 이어감 · 승인',
+            source: 'result_line',
+            reserved_at: 1,
+            message_at: 1,
+            target: null,
+            started_at: null
+          }
+        })
+      });
+
+      const result = await env.scheduler.resume(WS, attempt_id, {
+        ...person,
+        stop_id
+      });
+
+      expect(result.ok).toBe(true);
+      expect(actions).toEqual(['resume']);
+    });
+
+    test('refuses an open prerequisite without a delivery', async () => {
+      const { env, attempt_id, actions, stop_id } = await stoppedLane();
+      Object.assign(env.bd, {
+        readIssue: async () => ({
+          id: 'S1',
+          status: 'in_progress',
+          dependencies: [{ id: 'S2', dependency_type: 'blocks' }]
+        }),
+        readStatus: async () => 'open'
+      });
+
+      const result = await env.scheduler.resume(WS, attempt_id, {
+        ...person,
+        stop_id
+      });
+
+      expect(result).toMatchObject({ ok: false, reason: 'prerequisite_unmet' });
+      expect(actions).toEqual([]);
+    });
+
+    test('says the original window is still being confirmed', async () => {
+      const { env, attempt_id, actions, stop_id } = await stoppedLane();
+      env.store.updateAttempt(WS, {
+        attempt_id,
+        patch: { hub_phase: 'recovery_wait' }
+      });
+
+      const result = await env.scheduler.resume(WS, attempt_id, {
+        ...person,
+        stop_id
+      });
+
+      expect(result).toMatchObject({
+        ok: false,
+        reason: 'hub_owner_unconfirmed'
+      });
+      expect(actions).toEqual([]);
+    });
+
+    test('records a permission in history and notices by its id only', async () => {
+      const { env, attempt_id, dir, timeline, stop_id } = await stoppedLane();
+
+      await env.scheduler.resume(WS, attempt_id, {
+        ...person,
+        stop_id,
+        grant: '비밀 허락'
+      });
+
+      const { grant } = readHubRecord(dir, 'control.json', attempt_id);
+      const history = JSON.stringify(timeline.append.mock.calls);
+      expect(grant).toMatchObject({ stop: stop_id, text: '비밀 허락' });
+      expect(history).toContain(grant.id);
+      expect(history + JSON.stringify(env.pushes)).not.toContain('비밀 허락');
+    });
+
+    test('delivers the resume when its history line cannot be written', async () => {
+      const { env, attempt_id, actions, timeline, stop_id } =
+        await stoppedLane();
+      timeline.append.mockImplementation(() => {
+        throw new Error('disk full');
+      });
+
+      const result = await env.scheduler.resume(WS, attempt_id, {
+        ...person,
+        stop_id,
+        grant: '비밀 허락'
+      });
+
+      expect(result.ok).toBe(true);
+      expect(actions).toEqual(['resume']);
+    });
+  });
+
+  /** An authority stop whose hub window has closed. */
+  async function closedLane() {
+    const lane = await stoppedLane();
+    lane.env.store.updateAttempt(WS, {
+      attempt_id: lane.attempt_id,
+      patch: {
+        status: 'waiting',
+        hub_phase: 'closed',
+        cause: 'session_recovery_wait',
+        cause_detail: { recovery: { reason: 'authority' } },
+        worker_claim: 'released',
+        worker_decision: undefined
+      }
+    });
+    // Releasing the claim reopened the issue.
+    Object.assign(lane.env.bd, {
+      readIssue: async () => ({ id: 'S1', status: 'open', dependencies: [] })
+    });
+    return lane;
+  }
+
+  test('human_resume delivers a reserved permission with the id it was given', async () => {
+    const { env, attempt_id, stop_id, timeline } = await closedLane();
+    const text = 'main에 push해도 된다.\n"S1" 하나만.';
+    busySlot(env);
+
+    const result = await env.scheduler.resume(WS, attempt_id, {
+      job_retry_authorized: true,
+      stop_id,
+      grant: text
+    });
+    const file = path.join(hubAttemptDirectory(WS, attempt_id), 'resume.json');
+    const { grant } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const launched = env.launcher.launch.mock.calls.length;
+    freeSlot(env);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+    await env.scheduler.reconcileInteractiveSessions(WS);
+
+    expect(result).toEqual({ ok: true, pending: 'slot_wait' });
+    expect(launched).toBe(1);
+    expect(env.launcher.launch).toHaveBeenCalledTimes(2);
+    const [, [launch]] = /** @type {any} */ (env.launcher.launch.mock.calls);
+    expect(grant).toMatchObject({ stop: stop_id, source: 'ui', text });
+    expect(launch.worker_control.grant).toEqual(grant);
+    expect(launch.commandArgs.at(-1).split('\n')).toContain(
+      JSON.stringify(grant)
+    );
+    const history = JSON.stringify(timeline.append.mock.calls);
+    expect(history).toContain(grant.id);
+    expect(
+      history + JSON.stringify([env.pushes, env.store.snapshot(WS)])
+    ).not.toContain('하나만');
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  test('human_resume copies the permission into the new window of a closed wait', async () => {
+    const { env, attempt_id, stop_id } = await closedLane();
+    const text = 'main에 push해도 된다.\n"S1" 하나만.';
+
+    const result = await env.scheduler.resume(WS, attempt_id, {
+      job_retry_authorized: true,
+      stop_id,
+      grant: text
+    });
+
+    expect(result).toMatchObject({ ok: true });
+    const [, [launch]] = /** @type {any} */ (env.launcher.launch.mock.calls);
+    const { grant } = launch.worker_control;
+    expect(grant).toEqual({
+      id: expect.any(String),
+      stop: stop_id,
+      source: 'ui',
+      text,
+      at: expect.any(Number)
+    });
+    const prompt = launch.commandArgs.at(-1);
+    expect(prompt.split('\n')).toContain(JSON.stringify(grant));
+    const child = result.attempt_id || '';
+    const stored = readAttemptPrompts(WS, 'S1', child);
+    expect(stored?.task_prompt).toContain(grant.id);
+    expect(JSON.stringify([stored, env.store.snapshot(WS)])).not.toContain(
+      '하나만'
+    );
   });
 
   test('technical_wait rechecks a retained prerequisite and hands the same window back once', async () => {

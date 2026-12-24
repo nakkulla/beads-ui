@@ -14,6 +14,7 @@ import { createUnhandledFailurePredicate } from './attempt-failure.js';
 import { createBeadTimeline } from './bead-timeline.js';
 import { ensureDelegationMonitorDir } from './delegation-monitor.js';
 import { createProviderHoldStore } from './provider-holds.js';
+import { actionKeys } from './queue-actions.js';
 import { dueRetries } from './queue-hold.js';
 import {
   COMPLETION_VERIFY_SUPPRESSED_PHASES,
@@ -60,6 +61,91 @@ test('keeps the revision for an unchanged slot limit', () => {
 
   expect(result.ok).toBe(true);
   expect(result.queue.revision).toBe(initial.revision);
+});
+
+test('expires a click once its window stopped on something else', () => {
+  const store = createQueueStore();
+  const stop = (/** @type {string|undefined} */ stop_id) =>
+    store.updateAttempt(WS, {
+      attempt_id: 'a',
+      patch: {
+        continuity: {
+          phase: stop_id ? 'waiting' : 'work',
+          slot: !stop_id,
+          ...(stop_id ? { stop_id } : {})
+        }
+      }
+    });
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: /** @type {any} */ ({
+      attempt_id: 'a',
+      bead_id: 'A',
+      status: 'running',
+      transport: 'hub',
+      hub_phase: 'live',
+      continuity: { phase: 'waiting', slot: false, stop_id: 'first' }
+    })
+  });
+  const clicked = store.snapshot(WS).revision;
+  const keys = actionKeys(store.snapshot(WS), 'worker-attempt-resume', {
+    attempt_id: 'a'
+  });
+  store.setAutoAdvance(WS, true);
+  const before = store.actionRevisionMatches(WS, clicked, keys);
+  stop(undefined);
+  stop('second');
+
+  const after = store.actionRevisionMatches(WS, clicked, keys);
+
+  expect([before, after]).toEqual([true, false]);
+});
+
+test.each([
+  [
+    { stop_id: 'stop', at: 1, spent_at: 2 },
+    { stop_id: 'stop', at: 1, spent_at: 2 }
+  ],
+  [
+    { stop_id: 'stop', at: 1, grant: 'text' },
+    { stop_id: 'stop', at: 1 }
+  ],
+  [{ stop_id: '', at: 1 }, undefined],
+  [{ stop_id: 'stop', at: 'soon' }, undefined],
+  [{ at: 1 }, undefined],
+  ['stop', undefined]
+])('reloads the reserved resume %o as %o', (stored, expected) => {
+  const store = createQueueStore();
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: /** @type {any} */ ({
+      attempt_id: 'a',
+      bead_id: 'A',
+      status: 'waiting',
+      resume_reserved: stored
+    })
+  });
+
+  const reloaded = createQueueStore().load(WS);
+
+  expect(reloaded.attempts.a.resume_reserved).toEqual(expected);
+});
+
+test('keeps the original-conversation requirement across a cold reload', () => {
+  const store = createQueueStore();
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: /** @type {any} */ ({
+      attempt_id: 'a',
+      bead_id: 'A',
+      status: 'running',
+      original_conversation: true
+    })
+  });
+
+  const reloaded = createQueueStore().load(WS);
+
+  expect(reloaded.attempts.a.original_conversation).toBe(true);
 });
 
 test('refuses a replan that would move the waiting row of a running review', () => {

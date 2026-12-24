@@ -195,8 +195,9 @@ test.each([true, false])(
  * one reply; `lost` drops it, and an exhausted script completes.
  *
  * @param {('refused'|'completed'|'lost')[]} script
+ * @param {Partial<Parameters<typeof sessions.createWorkerSession>[0]>} [seams]
  */
-function resuming(script) {
+function resuming(script, seams = {}) {
   const base = fixture('claude', true);
   const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
   onTestFinished(() => now.mockRestore());
@@ -210,6 +211,7 @@ function resuming(script) {
       store: base.store,
       quiescent: () => true,
       authorize: async () => true,
+      ...seams,
       async hub(op, body) {
         if (op === 'status') {
           return {
@@ -238,6 +240,7 @@ function resuming(script) {
     });
   return {
     ...base,
+    worker,
     requests,
     texts,
     // A new instance each time: the retry budget belongs to the record.
@@ -2125,4 +2128,502 @@ test('rechecks the hub cursor after a rejected prepare without changing the work
     hub_seq: 17,
     state: 'active'
   });
+});
+
+/**
+ * A Worker stopped on `wait` whose recovery evidence never appears, so only a
+ * person can continue it.
+ *
+ * @param {string} wait
+ * @param {Parameters<typeof resuming>[0]} [script]
+ * @param {Parameters<typeof resuming>[1]} [seams]
+ */
+async function stopped(wait, script = [], seams = {}) {
+  const w = resuming(script, { recoveryReady: async () => false, ...seams });
+  w.store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: {
+      worker_decision: { version: 1, outcome: { action: 'reconcile' } }
+    }
+  });
+  await w.observe({ wait });
+  return {
+    ...w,
+    stop: () => w.inspect().stop_id,
+    /** @param {any} [input] */
+    press: (input) =>
+      w.observe({
+        resume: true,
+        person: true,
+        stop_id: w.inspect().stop_id,
+        ...input
+      }),
+    /** @param {string} turn
+     * @param {string} [reason] */
+    async stopAgain(turn, reason = wait) {
+      w.current.turn = turn;
+      await w.observe({ wait: reason });
+    }
+  };
+}
+
+const GRANT = 'main에 push해도 된다.\n대상은 "UI-1" 하나다.';
+
+test.each([
+  'authority',
+  'credential',
+  'no_progress',
+  'unclassified',
+  'verification',
+  'reconcile',
+  'failure',
+  'environment'
+])('human_resume continues an open %s wait once', async (wait) => {
+  const w = await stopped(wait);
+
+  const result = await w.press();
+
+  expect(result).toMatchObject({ ok: true });
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect()).toMatchObject({ phase: 'work', authorized: true });
+});
+
+test('human_resume sends one request for presses from two screens', async () => {
+  const w = await stopped('authority');
+  const worker = w.worker();
+  const press = { resume: true, person: true, stop_id: w.stop() };
+
+  const results = await Promise.all([
+    worker.observe(ID, press),
+    worker.observe(ID, press)
+  ]);
+
+  expect(w.requests).toHaveLength(1);
+  expect(results[1]).toMatchObject({ ok: false, reason: 'already_resumed' });
+});
+
+test('human_resume confirms a lost reply after a restart without sending again', async () => {
+  const w = await stopped('authority', ['lost']);
+  await w.press({ grant: GRANT });
+  await w.observe({});
+  w.settle('completed');
+
+  await w.press({ grant: GRANT });
+  await w.observe({});
+
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect()).toMatchObject({ phase: 'work', grant: { text: GRANT } });
+});
+
+test('human_resume delivers a reservation the server saved before it restarted', async () => {
+  let reachable = false;
+  const w = await stopped('authority');
+  const crashed = sessions.createWorkerSession({
+    root_dir: ROOT,
+    store: w.store,
+    quiescent: () => true,
+    authorize: async () => true,
+    recoveryReady: async () => false,
+    hub: () => {
+      reachable = true;
+      return new Promise(() => {});
+    }
+  });
+  void crashed.observe(ID, {
+    resume: true,
+    person: true,
+    stop_id: w.stop(),
+    grant: GRANT
+  });
+  await vi.waitFor(() => expect(reachable).toBe(true));
+
+  await w.observe({});
+
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect().grant.text).toBe(GRANT);
+});
+
+test.each(['refused', 'lost'])(
+  'human_resume answers a %s delivery as still pending',
+  async (outcome) => {
+    const w = await stopped(
+      'authority',
+      /** @type {('refused'|'lost')[]} */ ([outcome])
+    );
+
+    const result = await w.press();
+
+    expect(result).toMatchObject({ ok: true, pending: 'delivery' });
+    expect(w.store.snapshot(ROOT).attempts[ID].continuity).toMatchObject({
+      reserved: true
+    });
+  }
+);
+
+test('answers the resume of a plain pause as pending while its delivery repeats', async () => {
+  const w = resuming(['refused']);
+  await w.observe({ pause: true });
+
+  const result = await w.observe({ resume: true, person: true });
+  w.wait(30_000);
+  await w.observe({});
+
+  expect(result).toMatchObject({ ok: true, pending: 'delivery' });
+  expect(w.inspect().phase).toBe('work');
+});
+
+test('human_resume keeps the permission through a refused delivery and its retry', async () => {
+  const w = await stopped('authority', ['refused']);
+  await w.press({ grant: GRANT });
+  const { grant } = w.inspect();
+
+  w.wait(30_000);
+  await w.observe({});
+
+  expect(new Set(w.requests).size).toBe(2);
+  expect(w.texts[1]).toBe(w.texts[0]);
+  expect(w.inspect()).toMatchObject({ phase: 'work', grant });
+});
+
+test('human_resume forgets the permission once the hub used up its retries', async () => {
+  const w = await stopped('authority', Array(3).fill('refused'));
+  await w.press({ grant: GRANT });
+  for (let i = 0; i < 4; i++) {
+    w.wait(30_000);
+    await w.observe({});
+  }
+
+  expect(w.requests).toHaveLength(3);
+  expect(
+    w.store.snapshot(ROOT).attempts[ID].continuity?.reserved
+  ).toBeUndefined();
+  expect(w.inspect()).toMatchObject({
+    phase: 'waiting',
+    wait: 'authority',
+    reason: 'resume_refused'
+  });
+  expect(w.inspect().grant).toBeUndefined();
+});
+
+test.each([
+  [false, 'owner_mismatch'],
+  ['prerequisite_unmet', 'prerequisite_unmet']
+])(
+  'human_resume leaves nothing behind when the owner check answers %s',
+  async (answer, reason) => {
+    const authorize = vi.fn(async () => /** @type {any} */ (answer));
+    const w = await stopped('authority', [], { authorize });
+
+    const result = await w.press({ grant: GRANT });
+    authorize.mockResolvedValue(true);
+    await w.observe({});
+
+    expect(result).toEqual({ ok: false, reason, closed: false });
+    expect(w.requests).toHaveLength(0);
+    expect(w.inspect()).toMatchObject({ phase: 'waiting', slot: null });
+    expect(w.inspect().grant).toBeUndefined();
+  }
+);
+
+test('human_resume waits for a slot and then delivers the same permission', async () => {
+  let free = false;
+  const w = await stopped('authority', [], { canRun: () => free });
+
+  const result = await w.press({ grant: GRANT });
+  await w.observe({});
+  expect(w.requests).toHaveLength(0);
+  free = true;
+  await w.observe({});
+
+  expect(result).toMatchObject({ ok: true, pending: 'slot_wait' });
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect().grant.text).toBe(GRANT);
+});
+
+test('keeps an earlier reservation when a second press meets another owner', async () => {
+  let free = false;
+  const authorize = vi.fn(async () => true);
+  const w = await stopped('authority', [], { canRun: () => free, authorize });
+  await w.press({ grant: GRANT });
+  free = true;
+  authorize.mockResolvedValueOnce(false);
+
+  const result = await w.press();
+  await w.observe({});
+
+  expect(result).toMatchObject({ ok: true, pending: 'delivery' });
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect().grant.text).toBe(GRANT);
+});
+
+test('human_resume continues a paused authority wait once', async () => {
+  const w = await stopped('authority');
+  const stop = w.stop();
+  await w.observe({ pause: true });
+  expect(w.inspect()).toMatchObject({ phase: 'paused', stop_id: stop });
+
+  await w.press();
+  await w.observe({});
+
+  expect(w.requests).toHaveLength(1);
+  expect(w.store.snapshot(ROOT).attempts[ID]).toMatchObject({
+    status: 'running',
+    continuity: { phase: 'work' }
+  });
+});
+
+test('returns a paused prerequisite wait to waiting without a resume', async () => {
+  const w = await stopped('prerequisite');
+  await w.observe({ pause: true });
+
+  await w.press();
+
+  expect(w.requests).toHaveLength(0);
+  expect(w.inspect()).toMatchObject({ phase: 'waiting', wait: 'prerequisite' });
+});
+
+test('keeps a paused wait paused when its resume is refused', async () => {
+  const w = await stopped('authority', [], { authorize: async () => false });
+  await w.observe({ pause: true });
+
+  const result = await w.press();
+
+  expect(result).toMatchObject({ ok: false, reason: 'owner_mismatch' });
+  expect(w.inspect()).toMatchObject({ phase: 'paused', paused: true });
+  expect(w.store.snapshot(ROOT).attempts[ID].status).toBe('paused');
+});
+
+test.each([
+  ['pause', { pause: true }],
+  ['withdrawal', { close: 'removed' }]
+])(
+  'human_resume drops a waiting reservation and its permission on %s',
+  async (_label, input) => {
+    let free = false;
+    const w = await stopped('authority', [], { canRun: () => free });
+    await w.press({ grant: GRANT });
+
+    await w.observe(input);
+    free = true;
+    await w.observe({});
+
+    expect(w.requests).toHaveLength(0);
+    expect(w.inspect().grant).toBeUndefined();
+    expect(w.inspect().pending_resume).toBeNull();
+  }
+);
+
+test('replaces an undelivered permission with the latest text', async () => {
+  let free = false;
+  const w = await stopped('authority', [], { canRun: () => free });
+  await w.press({ grant: 'push만' });
+  const { grant } = w.inspect();
+
+  await w.press({ grant: GRANT });
+  await w.press();
+  free = true;
+  await w.observe({});
+
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect().grant.text).toBe(GRANT);
+  expect(w.inspect().grant.id).not.toBe(grant.id);
+});
+
+test('says another permission was not added while the first may already be delivered', async () => {
+  const w = await stopped('authority', ['lost']);
+  await w.press({ grant: 'push만' });
+
+  const result = await w.press({ grant: GRANT });
+
+  expect(result).toMatchObject({
+    ok: true,
+    pending: 'delivery',
+    reason: 'resume_reserved'
+  });
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect().grant.text).toBe('push만');
+});
+
+test('leaves an automatic resume in flight alone', async () => {
+  const w = await stopped('authority', ['lost'], {
+    recoveryReady: async () => true
+  });
+  await w.observe({ handoff: 'recovery:7' });
+
+  const result = await w.press({ grant: GRANT });
+
+  expect(result).toMatchObject({ ok: false, reason: 'resume_reserved' });
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect().grant).toBeUndefined();
+});
+
+test('withholds a reserved resume once its stop became a question', async () => {
+  let free = false;
+  const w = await stopped('authority', [], { canRun: () => free });
+  await w.press({ grant: GRANT });
+  w.store.updateAttempt(ROOT, {
+    attempt_id: ID,
+    patch: { worker_decision: { version: 1, outcome: { action: 'ask' } } }
+  });
+  free = true;
+
+  const result = await w.observe({});
+
+  expect(result).toMatchObject({ ok: false, reason: 'stop_changed' });
+  expect(w.requests).toHaveLength(0);
+  expect(w.inspect().grant).toBeUndefined();
+});
+
+test('ends the permission when a person pauses and resumes the continued run', async () => {
+  const w = await stopped('authority');
+  await w.press({ grant: GRANT });
+  await w.observe({ pause: true });
+
+  await w.observe({ resume: true, person: true });
+
+  expect(w.inspect().phase).toBe('work');
+  expect(w.inspect().grant).toBeUndefined();
+});
+
+test('records the permission verbatim beside a one-line instruction', async () => {
+  const w = await stopped('authority');
+  const stop = w.stop();
+
+  await w.press({ grant: GRANT });
+
+  const { grant } = w.inspect();
+  expect(grant).toEqual({
+    id: expect.any(String),
+    stop,
+    source: 'ui',
+    text: GRANT,
+    at: expect.any(Number)
+  });
+  expect(w.texts[0]).not.toContain('\n');
+  expect(w.texts[0]).toContain(grant.id);
+  expect(w.texts[0]).toContain(stop);
+  expect(w.texts[0]).toContain('execution-resume.md');
+  expect(w.texts[0]).not.toContain('push');
+});
+
+test('publishes the stop but never the permission text', async () => {
+  const w = await stopped('authority', [], { canRun: () => false });
+  await w.press({ grant: GRANT });
+
+  const queue = w.store.snapshot(ROOT);
+
+  expect(queue.attempts[ID].continuity).toEqual({
+    phase: 'waiting',
+    slot: false,
+    reason: 'slot_wait',
+    wait: 'authority',
+    stop_id: w.stop(),
+    reserved: true
+  });
+  expect(JSON.stringify(queue)).not.toContain('push');
+});
+
+test('refuses a permission written for an earlier stop of the same attempt', async () => {
+  const w = await stopped('authority');
+  const seen = w.stop();
+  await w.press();
+  await w.stopAgain('t2');
+  expect(w.stop()).not.toBe(seen);
+
+  const first = await w.press({ stop_id: seen, grant: GRANT });
+  const resent = await w.press({ stop_id: seen, grant: GRANT });
+
+  expect([first.reason, resent.reason]).toEqual([
+    'stop_changed',
+    'stop_changed'
+  ]);
+  expect(w.requests).toHaveLength(1);
+  expect(w.inspect().grant).toBeUndefined();
+});
+
+test('ends the permission at the next stop', async () => {
+  const w = await stopped('authority');
+  await w.press({ grant: GRANT });
+  expect(w.inspect().grant.text).toBe(GRANT);
+
+  await w.stopAgain('t2');
+  expect(w.inspect().grant).toBeUndefined();
+  await w.press();
+
+  expect(w.requests).toHaveLength(2);
+  expect(w.inspect().grant).toBeUndefined();
+});
+
+test('gives an automatic continuation no permission', async () => {
+  const w = await stopped('authority', [], { recoveryReady: async () => true });
+  await w.press({ grant: GRANT });
+  await w.stopAgain('t2', 'prerequisite');
+
+  await w.observe({ handoff: 'prerequisite:t2' });
+
+  expect(w.requests).toHaveLength(2);
+  expect(w.inspect().grant).toBeUndefined();
+});
+
+test('refuses a permission on a wait that asks for none', async () => {
+  const w = await stopped('credential');
+
+  const result = await w.press({ grant: GRANT });
+
+  expect(result).toMatchObject({ ok: false, reason: 'grant_not_accepted' });
+  expect(w.requests).toHaveLength(0);
+});
+
+test('keeps instructions on an authority wait an instruction', async () => {
+  const w = await stopped('authority');
+
+  await w.press({ text: '먼저 검사부터' });
+
+  expect(w.inspect()).toMatchObject({
+    phase: 'work',
+    instructions: '먼저 검사부터'
+  });
+  expect(w.inspect().grant).toBeUndefined();
+});
+
+test('names a stop recorded before stops had ids on its first observation', async () => {
+  const w = await stopped('authority');
+  const { stop_id, ...older } = w.inspect();
+  expect(stop_id).toEqual(expect.any(String));
+  writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', older);
+
+  await w.observe({});
+  const named = w.stop();
+  await w.observe({});
+
+  expect(named).toEqual(expect.any(String));
+  expect(w.stop()).toBe(named);
+});
+
+test('keeps the earlier reservation when its new permission cannot be saved', async () => {
+  const w = await stopped('authority', [], { canRun: () => false });
+  await w.press({ grant: GRANT });
+  const dir = hubAttemptDirectory(ROOT, ID);
+  fs.chmodSync(dir, 0o500);
+
+  const result = await w
+    .press({ grant: 'push만' })
+    .finally(() => fs.chmodSync(dir, 0o700));
+
+  expect(result).toMatchObject({ ok: true, reason: 'resume_reserved' });
+  expect(w.inspect().grant.text).toBe(GRANT);
+});
+
+test('refuses a resume whose reservation cannot be saved', async () => {
+  const w = await stopped('authority');
+  const stop_id = w.stop();
+  const dir = hubAttemptDirectory(ROOT, ID);
+  fs.chmodSync(dir, 0o500);
+
+  const result = await w
+    .press({ stop_id, grant: GRANT })
+    .finally(() => fs.chmodSync(dir, 0o700));
+
+  expect(result).toMatchObject({ ok: false, reason: 'reservation_failed' });
+  expect(w.requests).toHaveLength(0);
 });

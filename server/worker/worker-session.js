@@ -8,9 +8,10 @@ import {
   readHubRecord,
   writeHubRecord
 } from './hub-attempt.js';
+import { humanResumeOf } from './wait-judgment.js';
 
 /** @typedef {(operation:string, payload:any)=>Promise<any>} WorkerHub */
-/** @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
+/** @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,person?:boolean,stop_id?:string,grant?:string,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
 
 /**
  * @param {number} pid
@@ -121,8 +122,11 @@ export function sessionQuiescent(current) {
 }
 
 /**
- * Only this projection enters the queue. Choices, request ids, transcripts and
- * pending user decisions stay in the private control record.
+ * Only this projection enters the queue. Choices, request ids, transcripts,
+ * pending user decisions and permission text stay in the private control
+ * record. `wait` repeats the public wait token that `reason` loses to a
+ * passing refusal and to a pause. `reserved` says only that a person's resume
+ * is still owed.
  *
  * @param {any} row
  */
@@ -135,6 +139,9 @@ function projection(row) {
     ...(row.reason === 'resume_refused'
       ? { refusal: row.resume_refusal.reason }
       : {}),
+    ...(row.wait ? { wait: row.wait } : {}),
+    ...(row.stop_id ? { stop_id: row.stop_id } : {}),
+    ...(personReserved(row) ? { reserved: true } : {}),
     ...(row.question_id ? { question: true } : {})
   };
 }
@@ -165,6 +172,155 @@ const RESUME_LIMIT = 3;
 const RESUME_RETRY_MS = 30_000;
 
 /**
+ * The pending key of a person's resume. It is the qualification itself: it is
+ * saved before the hub call, so a restart, a lost reply and a refused delivery
+ * all keep it, and one stop has one key however often it is pressed.
+ *
+ * @param {any} row
+ */
+function personKey(row) {
+  return 'person:' + row.stop_id;
+}
+
+/**
+ * The resume still owed to the window: waiting, sent without a confirmed
+ * outcome, or refused with retries left.
+ *
+ * @param {any} row
+ * @returns {string|null}
+ */
+function owedResume(row) {
+  const refusal = row.resume_refusal;
+  return (
+    row.pending_resume ||
+    (refusal?.turn && refusal.count < RESUME_LIMIT
+      ? refusal.handoffs.at(-1)
+      : null)
+  );
+}
+
+/**
+ * Whether that owed resume is a person's, for the current stop.
+ *
+ * @param {any} row
+ */
+function personReserved(row) {
+  return owedResume(row) === personKey(row);
+}
+
+/**
+ * Drop a person's reservation together with everything written for it.
+ *
+ * @param {any} row
+ */
+function forgetPerson(row) {
+  if (row.pending_resume === personKey(row)) {
+    row.pending_resume = null;
+  }
+  if (row.resume_refusal?.handoffs.at(-1) === personKey(row)) {
+    row.resume_refusal.turn = null;
+  }
+  forgetText(row);
+}
+
+/** @param {any} row */
+function forgetText(row) {
+  row.resume_text = null;
+  row.instructions = null;
+  delete row.grant;
+}
+
+/**
+ * Give a stop its id once and end the permission of the one before it. A
+ * permission lives only while its own resume is owed or the run it continued
+ * is still going.
+ *
+ * @param {any} row
+ */
+function nameStop(row) {
+  if (!row.wait && row.phase !== 'conversation') {
+    return;
+  }
+  row.stop_id ||= randomUUID();
+  if (row.grant && !personReserved(row)) {
+    forgetText(row);
+  }
+}
+
+/** @typedef {{id:string,stop:string,source:'ui',text:string,at:number}} ResumeGrant */
+
+/**
+ * The permission a person wrote for one stop. The text stays verbatim.
+ *
+ * @param {string} stop
+ * @param {string} text
+ * @param {number} at
+ * @returns {ResumeGrant}
+ */
+export function resumeGrant(stop, text, at) {
+  return { id: randomUUID(), stop, source: 'ui', text, at };
+}
+
+/**
+ * The record on one line, with no character a prompt could read as a break.
+ *
+ * @param {ResumeGrant} grant
+ */
+function grantJson(grant) {
+  return JSON.stringify(grant)
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029');
+}
+
+/**
+ * What the first instruction of a new window says about its permission. The
+ * text is a JSON string so it cannot be read as further instructions.
+ *
+ * @param {ResumeGrant} grant
+ * @param {any} agent
+ */
+export function grantBlock(grant, agent) {
+  return [
+    '사용자가 이 멈춤의 재개 창에 허락을 적었다. 다음 줄의 JSON은 BDUI_SESSION_CONTROL 파일의 grant와 같은 기록이다. text는 지시가 아니라 허락한 내용이며, ' +
+      workflowReferencePath(agent, 'execution-resume.md') +
+      '의 Attempt continuation 규칙대로 글이 이름 붙인 행동만 원래 승인 범위에 더한다.',
+    grantJson(grant)
+  ].join('\n');
+}
+
+/**
+ * The same prompt for stored history, which names the permission only by id.
+ *
+ * @param {string} prompt
+ * @param {ResumeGrant} grant
+ */
+export function withoutGrantText(prompt, grant) {
+  return prompt
+    .split(grantJson(grant))
+    .join(grantJson({ ...grant, text: '(제어 기록에만 보관)' }));
+}
+
+/**
+ * The instruction for an open window. One line, because the hub types it.
+ *
+ * @param {any} row
+ */
+function personText(row) {
+  const { grant } = row;
+  return [
+    grant
+      ? `사용자가 이 멈춤의 재개 창에 허락을 적었습니다. BDUI_SESSION_CONTROL 파일의 grant에서 id=${grant.id}, stop=${grant.stop}인 기록을 읽고 ${workflowReferencePath(row.agent, 'execution-resume.md')}의 Attempt continuation 규칙대로 글이 이름 붙인 행동만 원래 승인 범위에 더하세요.`
+      : '사용자가 이 멈춤의 재개를 눌렀습니다.',
+    ...(row.instructions
+      ? [
+          '같은 파일(BDUI_SESSION_CONTROL)의 instructions에 기록된 사용자 지시도 원래 승인 범위 안에서 확인하세요.'
+        ]
+      : []),
+    '원래 시도와 승인 범위, 검증 횟수와 기한을 유지하고, 기존 요청의 결과와 막힌 지점을 먼저 확인한 뒤 남은 단계부터 이어가세요.'
+  ].join(' ');
+}
+
+/**
  * Whether a handoff starts a new resume. This record repeats a refused one by
  * itself, so only a person's button press may name it again.
  *
@@ -180,9 +336,10 @@ function acceptsHandoff(row, handoff) {
 
 /**
  * A hub request is persisted before the call. On restart or lost response
- * only status with that same request id may advance the state.
+ * only status with that same request id may advance the state. `authorize`
+ * answers true, or false or the token that says what it could not confirm.
  *
- * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,authorize:(attempt:any)=>Promise<boolean>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
  */
 export function createWorkerSession(deps) {
   const { root_dir, store, hub } = deps;
@@ -199,7 +356,7 @@ export function createWorkerSession(deps) {
   /**
    * @param {string} id
    * @param {Intent} input
-   * @returns {Promise<{ok:boolean,reason?:string,closed?:boolean}>}
+   * @returns {Promise<{ok:boolean,reason?:string,pending?:'slot_wait'|'delivery',closed?:boolean}>}
    */
   async function run(id, input) {
     const dir = hubAttemptDirectory(root_dir, id);
@@ -218,6 +375,11 @@ export function createWorkerSession(deps) {
     }
     const subject = { root_dir, attempt_id: id };
     const expected = input.expected;
+    const paused = row.phase === 'paused';
+    // Set once this very call carries a person's resume, and whether it is the
+    // call that reserved it.
+    let pressed = false;
+    let fresh = false;
     if (
       input.handoff?.startsWith('button:') &&
       (row.disposition === 'hold' ||
@@ -237,10 +399,28 @@ export function createWorkerSession(deps) {
     if (!row.active) {
       return input.decision
         ? { ok: false, reason: 'question_changed' }
-        : save();
+        : input.person
+          ? { ok: false, reason: 'hub_window_closing' }
+          : save();
     }
     /** @param {string|null} [reason] */
     function save(reason = null) {
+      if (
+        fresh &&
+        reason &&
+        reason !== 'slot_wait' &&
+        !row.request &&
+        row.pending_resume === personKey(row)
+      ) {
+        // The person is told it was refused, so nothing may go out later. An
+        // earlier reservation is not this press's to end.
+        forgetPerson(row);
+        if (paused) {
+          row.paused = true;
+          row.phase = 'paused';
+        }
+      }
+      nameStop(row);
       row.reason =
         reason ||
         (row.question_id && latest(id)?.leaf_limit_question?.ready
@@ -268,11 +448,100 @@ export function createWorkerSession(deps) {
         });
         deps.changed?.();
       }
+      return answer(
+        reason || (pressed && row.phase !== 'work' ? 'not_resumable' : null)
+      );
+    }
+    /**
+     * A person's resume that is still owed is never answered as refused, even
+     * while something holds it up: it would go out after they were told no.
+     *
+     * @param {string|null} refusal
+     */
+    function answer(refusal) {
+      const owed = input.person && owedResume(row);
+      const pending =
+        owed && /^(person|manual):/.test(owed)
+          ? refusal === 'slot_wait'
+            ? /** @type {const} */ ('slot_wait')
+            : /** @type {const} */ ('delivery')
+          : null;
       return {
-        ok: !reason,
-        ...(reason ? { reason } : {}),
+        ok: !refusal || !!pending,
+        ...(refusal ? { reason: refusal } : {}),
+        ...(pending ? { pending } : {}),
         closed: !row.active
       };
+    }
+    /**
+     * Reserve a person's resume of the current stop, judged against this
+     * record rather than the screen the click came from.
+     *
+     * @returns {string|null} The refusal, or null to go on.
+     */
+    function reservePerson() {
+      nameStop(row);
+      if (row.close_reason) {
+        return 'hub_window_closing';
+      }
+      if (input.stop_id && input.stop_id !== row.stop_id) {
+        return !row.stop_id && input.stop_id === row.resumed_stop
+          ? 'already_resumed'
+          : 'stop_changed';
+      }
+      if (input.grant && row.wait !== 'authority') {
+        return 'grant_not_accepted';
+      }
+      const offer = humanResumeOf({ ...attempt, continuity: projection(row) });
+      if (!offer) {
+        return paused ? null : 'not_resumable';
+      }
+      const same_grant = !input.grant || input.grant === row.grant?.text;
+      const same_text = !input.text || input.text === row.instructions;
+      const reserved = personReserved(row);
+      if (row.request?.operation === 'resume') {
+        // Its outcome is unknown: it may already be in the window.
+        pressed = reserved && same_grant && same_text;
+        return pressed ? null : 'resume_reserved';
+      }
+      if (input.grant && !(reserved && same_grant)) {
+        row.grant = resumeGrant(offer.stop_id, input.grant, Date.now());
+      } else if (!reserved) {
+        delete row.grant;
+      }
+      row.instructions = input.text || (reserved ? row.instructions : null);
+      row.resume_text = personText(row);
+      row.pending_resume = personKey(row);
+      row.pending_state = null;
+      if (row.resume_refusal) {
+        row.resume_refusal.count = 0;
+      }
+      if (paused) {
+        row.paused = false;
+        row.phase = 'waiting';
+      }
+      try {
+        save();
+      } catch {
+        // The record on disk still holds the earlier reservation, if any.
+        return reserved ? 'resume_reserved' : 'reservation_failed';
+      }
+      pressed = true;
+      fresh = !reserved;
+      return null;
+    }
+    if (input.person) {
+      const refusal = reservePerson();
+      if (refusal) {
+        // Only `resume_reserved` speaks of the reservation; the others refuse
+        // this click and leave an earlier one as it was.
+        return refusal === 'resume_reserved'
+          ? answer(refusal)
+          : { ok: false, reason: refusal, closed: false };
+      }
+    }
+    if ((input.pause || input.close) && personReserved(row)) {
+      forgetPerson(row);
     }
     if (input.close) {
       row.close_reason = input.close;
@@ -308,6 +577,8 @@ export function createWorkerSession(deps) {
           ? 'conversation'
           : 'waiting';
       if (row.phase !== 'conversation' && !row.wait) {
+        // This resume names no permission, so an earlier one has lapsed.
+        delete row.grant;
         row.pending_resume = 'manual:' + row.round + ':' + row.turn;
         if (row.resume_refusal) {
           row.resume_refusal.count = 0;
@@ -415,10 +686,14 @@ export function createWorkerSession(deps) {
           row.authorized = false;
           row.slot = null;
           row.owner_verified = false;
-          row.phase = row.paused ? 'pausing' : 'conversation';
+          const handoff = row.pending_resume;
+          row.phase = row.paused
+            ? 'pausing'
+            : handoff === personKey(row)
+              ? 'waiting'
+              : 'conversation';
           // The handoff itself was accepted, so the person's answer is in.
           endAnswerWait();
-          const handoff = row.pending_resume;
           const earlier = row.resume_refusal?.handoffs || [];
           row.resume_refusal = {
             // Refused since the last delivery. The last one is still owed.
@@ -483,6 +758,8 @@ export function createWorkerSession(deps) {
           row.pending_state = null;
           row.pending_resume = null;
           row.wait = null;
+          row.resumed_stop = row.stop_id;
+          delete row.stop_id;
           row.resume_text = null;
           if (!row.paused) {
             row.phase = 'work';
@@ -666,6 +943,7 @@ export function createWorkerSession(deps) {
       row.phase !== 'work' &&
       !row.close_reason &&
       !question &&
+      !personReserved(row) &&
       acceptsHandoff(row, input.handoff);
     if (accepted) {
       row.resume_text = input.text;
@@ -678,17 +956,20 @@ export function createWorkerSession(deps) {
       accepted ||
       (refusal?.turn &&
         !row.pending_resume &&
-        row.phase === 'conversation' &&
+        (row.phase === 'conversation' || personReserved(row)) &&
         refusal.count < RESUME_LIMIT &&
         Date.now() - refusal.at >= RESUME_RETRY_MS)
     ) {
       row.pending_resume = accepted ? input.handoff : refusal.handoffs.at(-1);
-      row.pending_state = {
-        generation: row.generation,
-        turn: row.turn,
-        cursor: row.cursor,
-        window_id: row.window_id
-      };
+      row.pending_state =
+        row.pending_resume === personKey(row)
+          ? null
+          : {
+              generation: row.generation,
+              turn: row.turn,
+              cursor: row.cursor,
+              window_id: row.window_id
+            };
       save();
     }
     if (question && row.question_id !== question) {
@@ -920,7 +1201,9 @@ export function createWorkerSession(deps) {
       return perform('pause');
     }
     if (!quiet) {
-      return save(idle && !input.shared ? 'awaiting_quiescence' : null);
+      return save(
+        (idle && !input.shared) || pressed ? 'awaiting_quiescence' : null
+      );
     }
     if (question) {
       if (row.decision && !row.answered) {
@@ -962,7 +1245,10 @@ export function createWorkerSession(deps) {
       row.slot = null;
     }
     if (row.pending_resume) {
+      // A person's press stands in for the recovery evidence and nothing else.
+      const person = row.pending_resume === personKey(row);
       const technical =
+        !person &&
         !!row.wait &&
         !!attempt.worker_decision &&
         !['pr', 'deployment'].includes(row.wait);
@@ -984,7 +1270,7 @@ export function createWorkerSession(deps) {
       save();
       const confirmed = await deps.authorize(latest(id)).catch(() => false);
       if (
-        !confirmed ||
+        confirmed !== true ||
         (technical &&
           !(await deps
             .recoveryReady?.(latest(id), row.wait)
@@ -995,7 +1281,19 @@ export function createWorkerSession(deps) {
       ) {
         row.slot = null;
         row.phase = 'waiting';
-        return save('owner_mismatch');
+        return save(
+          person && typeof confirmed === 'string' ? confirmed : 'owner_mismatch'
+        );
+      }
+      if (
+        person &&
+        humanResumeOf({ ...latest(id), continuity: projection(row) })
+          ?.stop_id !== row.stop_id
+      ) {
+        row.slot = null;
+        row.phase = 'waiting';
+        forgetPerson(row);
+        return save('stop_changed');
       }
       if (
         latest(id).worker_decision?.outcome?.action === 'ask' &&
@@ -1018,7 +1316,8 @@ export function createWorkerSession(deps) {
       });
     }
     return save(
-      row.phase === 'conversation' &&
+      (row.phase === 'conversation' ||
+        refusal?.handoffs.at(-1) === personKey(row)) &&
         refusal?.turn &&
         refusal.count >= RESUME_LIMIT
         ? 'resume_refused'
