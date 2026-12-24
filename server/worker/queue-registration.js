@@ -162,7 +162,9 @@ export function registrationSeats(workspace, queue, ids, input) {
   const entries =
     lane === 'parallel'
       ? queue.queue
-      : queue.serial_lanes.find((l) => l.id === lane)?.entries;
+      : (queue.serial_lanes.find((l) => l.id === lane)?.entries ??
+        // The store opens a requested lane in the same write that seats it.
+        (input.lane && /^s[1-5]$/.test(input.lane) ? [] : undefined));
   if (!entries || (input.index !== undefined && input.index > entries.length)) {
     return { error: 'lane_invalid', conflict: false };
   }

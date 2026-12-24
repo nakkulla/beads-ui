@@ -1321,11 +1321,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `bead_id` and the original `expected_revision`. For an atomic
   `worker-queue-place-bundle` use ordered `bead_ids` instead of `bead_id`.
   Include `root_dir` when targeting a specific workspace. Optional `lane` and
-  zero-based `index` are explicit constraints. The UI can include a deliberate
-  `placement_strategy` change. Never mix these requests with `append_preview`,
-  `binds` or `steps`. The automatic response includes `revision`, `applied`,
-  `conflict`, the latest `queue` and, on success, `positions` as described under
-  the HTTP API.
+  zero-based `index` are explicit constraints. A named serial lane that is not
+  active yet is opened with every lane before it, up to `s5`, in the same write
+  as the seat. The UI can include a deliberate `placement_strategy` change.
+  Never mix these requests with `append_preview`, `binds` or `steps`. The
+  automatic response includes `revision`, `applied`, `conflict`, the latest
+  `queue` and, on success, `positions` as described under the HTTP API.
 - Legacy UI requests for `worker-queue-place` and `worker-queue-place-bundle`
   can include
   `append_preview: { chosen, display_order, placement_strategy?, policy? }`. The
@@ -2085,6 +2086,10 @@ Repeating an unchanged setting consumes no revision.
 `index`를 지정할 수 있다. 위치만 자동으로 정한다. 기존 작성 승인 증빙, 공유 설계
 판본, 후속 요청과 출처 검사는 그대로 적용한다. HTTP에서 배치 전략을 변경할 수
 없다.
+
+지정한 직렬 레인이 아직 없으면 `s1`부터 그 번호까지 최대 5개로 늘리고 작업을
+같은 저장에 넣는다. 새 레인은 비어 있으므로 `index`는 생략하거나 0이어야 한다.
+배치가 거절되면 레인 수도 그대로다. `lane`을 생략한 요청은 레인을 늘리지 않는다.
 
 서버는 저장 직전에 추천 자료가 없거나 선택 밖의 작업을 옮겨야 하면 병렬 끝, 지정
 레인이 있으면 그 끝을 쓴다. 선행 관계에 따라 최종 위치가 바뀔 수 있다. 성공

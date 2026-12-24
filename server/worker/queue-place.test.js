@@ -1055,3 +1055,182 @@ test('reports rejected when the store refuses a lane beyond the configured count
   expect(snapshot().request_origins).toEqual({});
   expect(state.fanout_calls).toEqual([]);
 });
+
+test('opens the requested serial lane for a single automatic placement', async () => {
+  const outcome = await placeBeadInQueue(WS, {
+    bead_id: 'UI-a',
+    auto_position: true,
+    lane: 's2',
+    index: 0,
+    expected_revision: 0
+  });
+
+  expect(outcome).toMatchObject({
+    applied: true,
+    lane: 's2',
+    index: 0,
+    positions: [{ bead_id: 'UI-a', lane: 's2', index: 0, source: 'specified' }],
+    queue: { revision: 1, serial_lane_count: 2 }
+  });
+});
+
+test('opens the requested serial lane for an automatic bundle at its first seat', async () => {
+  const outcome = await placeBundleInQueue(WS, {
+    auto_position: true,
+    lane: 's2',
+    index: 0,
+    expected_revision: 0,
+    binds: [],
+    steps: ['UI-b', 'UI-a'].map((bead_id, index) => ({ bead_id, index }))
+  });
+
+  expect(outcome).toMatchObject({
+    applied: true,
+    positions: [
+      { bead_id: 'UI-b', lane: 's2', index: 0 },
+      { bead_id: 'UI-a', lane: 's2', index: 1 }
+    ],
+    queue: { revision: 1, serial_lane_count: 2 }
+  });
+});
+
+test('opens every serial lane up to s5 for an automatic bundle', async () => {
+  const outcome = await placeBundleInQueue(WS, {
+    auto_position: true,
+    lane: 's5',
+    expected_revision: 0,
+    binds: [],
+    steps: ['UI-b', 'UI-a'].map((bead_id, index) => ({ bead_id, index }))
+  });
+  __resetWorkerRuntimeForTest();
+
+  expect(outcome).toMatchObject({ applied: true, queue: { revision: 1 } });
+  expect(snapshot()).toMatchObject({
+    serial_lane_count: 5,
+    serial_lanes: [
+      { id: 's1', entries: [] },
+      { id: 's2', entries: [] },
+      { id: 's3', entries: [] },
+      { id: 's4', entries: [] },
+      { id: 's5', entries: [{ bead_id: 'UI-b' }, { bead_id: 'UI-a' }] }
+    ]
+  });
+});
+
+test.each([
+  { lane: 's6', index: 0 },
+  { lane: 's2', index: 1 }
+])(
+  'refuses an automatic placement at $lane index $index without opening a lane',
+  async ({ lane, index }) => {
+    const request = { auto_position: true, lane, index, expected_revision: 0 };
+
+    const single = await placeBeadInQueue(WS, { ...request, bead_id: 'UI-a' });
+    const bundle = await placeBundleInQueue(WS, {
+      ...request,
+      binds: [],
+      steps: [{ bead_id: 'UI-a', index: 0 }]
+    });
+
+    expect([single, bundle]).toEqual(
+      Array(2).fill(
+        expect.objectContaining({ applied: false, reason: 'lane_invalid' })
+      )
+    );
+    expect(snapshot()).toMatchObject({ revision: 0, serial_lane_count: 1 });
+  }
+);
+
+test('returns the existing seat when an automatic lane request is sent again', async () => {
+  const request = {
+    bead_id: 'UI-a',
+    auto_position: true,
+    lane: 's2',
+    index: 0,
+    expected_revision: 0
+  };
+  await placeBeadInQueue(WS, request);
+
+  const repeated = await placeBeadInQueue(WS, request);
+
+  expect(repeated).toMatchObject({
+    applied: true,
+    positions: [{ lane: 's2', index: 0, source: 'reused' }],
+    queue: { revision: 1, serial_lane_count: 2 }
+  });
+});
+
+test('rejects the second of two automatic requests that open the same lane', async () => {
+  const request = {
+    auto_position: true,
+    lane: 's2',
+    index: 0,
+    expected_revision: 0
+  };
+
+  const [first, second] = await Promise.all(
+    ['UI-a', 'UI-b'].map((bead_id) =>
+      placeBeadInQueue(WS, { ...request, bead_id })
+    )
+  );
+
+  expect(first.applied).toBe(true);
+  expect(second).toMatchObject({
+    applied: false,
+    conflict: true,
+    reason: 'selection_changed'
+  });
+  expect(snapshot().serial_lanes[1].entries.map((row) => row.bead_id)).toEqual([
+    'UI-a'
+  ]);
+});
+
+test('opens the requested serial lane for an automatic follow-up', async () => {
+  const request = {
+    ...parentAndRequest(),
+    auto_position: true,
+    lane: 's2',
+    index: 0
+  };
+  admitFollowup();
+
+  const outcome = await placeBeadInQueue(WS, request, true);
+
+  expect(outcome).toMatchObject({
+    applied: true,
+    lane: 's2',
+    index: 0,
+    queue: { serial_lane_count: 2 }
+  });
+});
+
+test('opens the lane of a pending automatic follow-up only when it is seated after a restart', async () => {
+  const request = {
+    ...parentAndRequest(),
+    auto_position: true,
+    lane: 's2',
+    index: 0
+  };
+  __setUnattachedAdmissionCheckForTest(
+    vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, issue: followupIssue() })
+      .mockResolvedValue({ ok: false, reason: 'bd_snapshot_failed' })
+  );
+  await placeBeadInQueue(WS, request, true);
+  const pending = snapshot();
+  __resetWorkerRuntimeForTest();
+  admitFollowup();
+
+  await recoverSubmittedPlacements(WS);
+
+  expect(pending).toMatchObject({
+    serial_lane_count: 1,
+    followup_requests: { 'UI-child': { state: 'pending' } }
+  });
+  expect(snapshot()).toMatchObject({
+    serial_lane_count: 2,
+    serial_lanes: [{ entries: [] }, { entries: [{ bead_id: 'UI-child' }] }],
+    followup_requests: { 'UI-child': { state: 'consumed' } }
+  });
+});

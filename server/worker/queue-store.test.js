@@ -13661,6 +13661,67 @@ describe('worker/queue-store — 배치안 묶음 단일 CAS (UI-blx2 §3.4)', (
     expect(store.snapshot(WS)).toEqual(before);
   });
 
+  test('opens missing lanes for an automatic bundle and keeps the standing rows', () => {
+    const store = createQueueStore();
+    seedWaiting(store, 'P');
+    seedWaiting(store, 'S', 's1');
+    const before = store.snapshot(WS);
+
+    const r = submitBundle(store, {
+      auto_position: true,
+      lane: 's3',
+      steps: [
+        { bead_id: 'B', index: 0 },
+        { bead_id: 'A', index: 1 }
+      ]
+    });
+
+    expect(r).toMatchObject({
+      ok: true,
+      queue: { revision: before.revision + 1, serial_lane_count: 3 }
+    });
+    expect(r.queue.queue).toEqual(before.queue);
+    expect(r.queue.serial_lanes[0]).toEqual(before.serial_lanes[0]);
+    expect([1, 2].map((index) => laneIds(r.queue, index))).toEqual([
+      [],
+      ['B', 'A']
+    ]);
+  });
+
+  test('keeps the lane count when an automatic bundle fails after opening its lane', () => {
+    const store = createQueueStore();
+    seedAttempt(store, 'X');
+    const before = store.snapshot(WS);
+
+    const r = submitBundle(store, {
+      auto_position: true,
+      lane: 's3',
+      steps: [
+        { bead_id: 'C', index: 0 },
+        { bead_id: 'X', index: 1 }
+      ]
+    });
+
+    expect(r).toMatchObject({ ok: false, reason: 'member_active' });
+    expect(store.snapshot(WS)).toEqual(before);
+  });
+
+  test('keeps the lane count when the write of an automatic placement fails', () => {
+    const store = createQueueStore();
+    const before = store.snapshot(WS);
+
+    const r = store.place(WS, {
+      expected_revision: before.revision,
+      bead_id: 'C',
+      lane: 's2',
+      auto_position: true,
+      finishBatch: () => false
+    });
+
+    expect(r.ok).toBe(false);
+    expect(store.snapshot(WS)).toEqual(before);
+  });
+
   test('refuses a stale revision as a conflict and writes nothing', () => {
     const store = createQueueStore();
     seedWaiting(store, 'X');

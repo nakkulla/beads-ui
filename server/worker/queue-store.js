@@ -3989,6 +3989,37 @@ function emptySerialLanes(count) {
 }
 
 /**
+ * Append empty serial lanes until `count` of them are active. Never removes a
+ * lane, so standing entries and their order stay as they are.
+ *
+ * @param {Queue} q
+ * @param {number} count
+ */
+function growSerialLanes(q, count) {
+  while (q.serial_lanes.length < count) {
+    q.serial_lanes.push({
+      id: `s${q.serial_lanes.length + 1}`,
+      entries: []
+    });
+  }
+  q.serial_lane_count = Math.max(q.serial_lane_count, count);
+}
+
+/**
+ * Open the serial lane an automatic placement asked for, with every lane
+ * before it. An active, parallel or unknown lane changes nothing.
+ *
+ * @param {Queue} q
+ * @param {unknown} lane
+ */
+function openRequestedLane(q, lane) {
+  const index = serialLaneIndex(lane);
+  if (index !== null) {
+    growSerialLanes(q, index + 1);
+  }
+}
+
+/**
  * @returns {Queue}
  */
 function emptyQueue() {
@@ -12406,7 +12437,12 @@ export function createQueueStore(options = {}) {
     acceptFollowup(workspace, input) {
       return applyPlacement(workspace, input.expected_revision, (q) => {
         const { bead_id, source_id, digest, lane, blockers } = input;
-        const entries = waitingLaneEntries(q, lane);
+        // A lane an automatic request still has to open counts as empty here;
+        // `place` opens it together with the seat, so a request that never
+        // gets seated leaves the lane count alone.
+        const entries =
+          waitingLaneEntries(q, lane) ??
+          (input.auto_selection && serialLaneIndex(lane) !== null ? [] : null);
         if (
           humanWaitBlocked(workspace, bead_id) ||
           !entries ||
@@ -13957,7 +13993,9 @@ export function createQueueStore(options = {}) {
      * other lane (single-membership invariant). CAS-guarded. `lane` names the
      * parallel lane (`'parallel'`, or absent for stale clients) or an active
      * serial lane (`'s1'`..); an unknown lane or a slot beyond the configured
-     * count is REJECTED without a write.
+     * count is REJECTED without a write. An automatic placement
+     * (`auto_position`, or a follow-up accepted from one) instead opens the
+     * missing lanes up to the one it names, in the same write as the seat.
      *
      * @param {string} workspace
      * @param {{ expected_revision: number, bead_id: string, handoff?:string, lane?: string, index?: number, request_origin?: RequestEvidence, followup_generation?:number, blocks_edges?: { blocker: string, blockee: string }[], append_only?: boolean, auto_position?: boolean, placement_strategy?: PlacementStrategy, authoring?: AuthoringVerification, resolve_opening_id?: string,finishBatch?:(next:Queue)=>boolean }} input
@@ -13998,6 +14036,12 @@ export function createQueueStore(options = {}) {
           hasActiveDiscardOperation(next, bead_id)
         ) {
           return false;
+        }
+        if (
+          input.auto_position ||
+          (input.followup_generation !== undefined && request?.auto_selection)
+        ) {
+          openRequestedLane(next, lane);
         }
         const previous = waitingLaneEntries(next, lane);
         if (
@@ -14421,13 +14465,7 @@ export function createQueueStore(options = {}) {
             delete next.admission[id];
           }
         }
-        while (next.serial_lanes.length < count) {
-          next.serial_lanes.push({
-            id: 's' + (next.serial_lanes.length + 1),
-            entries: []
-          });
-        }
-        next.serial_lane_count = count;
+        growSerialLanes(next, count);
         for (const [lane, order] of Object.entries(layout)) {
           const entries = order.map(
             (id) => existing.get(id) || makeQueueEntry(id, now())
@@ -14501,12 +14539,7 @@ export function createQueueStore(options = {}) {
             next.queue.push(...lane.entries);
           }
         }
-        while (next.serial_lanes.length < value) {
-          next.serial_lanes.push({
-            id: `s${next.serial_lanes.length + 1}`,
-            entries: []
-          });
-        }
+        growSerialLanes(next, value);
         next.serial_lane_count = value;
         return true;
       });
@@ -14650,7 +14683,8 @@ export function createQueueStore(options = {}) {
      * {@link applySerialGroup}: one failed check rejects the whole mutation
      * without a revision bump and names it in `reason`:
      *
-     *   - `lane_invalid`: not an active serial lane;
+     *   - `lane_invalid`: not an active serial lane (with `auto_position` the
+     *     missing lanes up to `s5` are opened in this same write instead);
      *   - `malformed`: `binds`/`steps` are not the documented arrays;
      *   - `group_size`: no step; `binds_size`: more than one bind;
      *   - `duplicate_member`: an id named twice across binds and steps;
@@ -14687,6 +14721,9 @@ export function createQueueStore(options = {}) {
       let reason = null;
       const result = applyPlacement(workspace, expected_revision, (next) => {
         const parallel = lane === 'parallel' && !!input.auto_position;
+        if (input.auto_position) {
+          openRequestedLane(next, lane);
+        }
         const previous = waitingLaneEntries(next, lane);
         if (!previous || (!parallel && serialLaneIndex(lane) === null)) {
           reason = 'lane_invalid';
