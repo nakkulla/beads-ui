@@ -7,8 +7,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { createMonitorPipelineStore } from '../../app/data/monitor-pipeline-store.js';
+import { createWorkerQueueStore } from '../../app/data/worker-queue-store.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { queueFilePath } from '../worker/state-paths.js';
+import { pushQueueFrames } from './push-patch.js';
 
 const WS = '/tmp/example/force-buttons';
 const PR_URL = 'https://github.com/o/r/pull/7';
@@ -26,6 +29,7 @@ const { __resetWorkerRuntimeForTest, getWorkerRuntime } =
 const { __registerWorkerAttachmentForTest, __resetWorkerAttachmentsForTest } =
   await import('../worker/attach.js');
 const handlers = await import('./worker-handlers.js');
+const { buildMonitorPipeline } = await import('./monitor-handlers.js');
 
 /** @type {string} */
 let tmp_state;
@@ -216,6 +220,91 @@ describe('[완료로 내리기]', () => {
       }
     });
   });
+
+  test.each(['worker-queue', 'monitor-pipeline'])(
+    'keeps the waiting request in every %s frame until it has run',
+    async (channel) => {
+      const store = workspace(
+        {
+          pr_wait: [ROW],
+          repo_operations: {
+            dep: failedDeploy({
+              state: 'running',
+              finished_at: null,
+              exit_code: null,
+              failure: null
+            })
+          }
+        },
+        { prActions: landed }
+      );
+      const client =
+        channel === 'worker-queue'
+          ? createWorkerQueueStore()
+          : createMonitorPipelineStore();
+      const subscriber = /** @type {any} */ ({
+        client_id: 'screen',
+        summary: true,
+        ws: {
+          readyState: 1,
+          OPEN: 1,
+          send: (/** @type {string} */ raw) => {
+            const { type, payload } = JSON.parse(raw);
+            if (type.endsWith('-patch')) {
+              client.applyPatch(payload);
+            } else if ('setSnapshot' in client) {
+              client.setSnapshot(payload);
+            } else {
+              client.set(
+                payload.workspaces,
+                payload.workspaces_state,
+                payload.seq
+              );
+            }
+          }
+        }
+      });
+      // What the screen holds after the server pushed its present queue.
+      const shown = () => {
+        const queue = handlers.decorateQueue(WS, store.snapshot(WS));
+        pushQueueFrames(
+          [subscriber],
+          /** @type {'worker-queue'} */ (channel),
+          channel === 'worker-queue'
+            ? { root_dir: WS, queue }
+            : {
+                workspaces: buildMonitorPipeline({
+                  listWorkspaces: () => [{ path: WS }],
+                  listHidden: () => [],
+                  snapshotFor: () => queue,
+                  runnableFor: () => [],
+                  sessionActiveFor: () => [],
+                  deferredFor: () => []
+                }),
+                workspaces_state: []
+              }
+        );
+        const held = /** @type {any} */ (client.get());
+        return (Array.isArray(held) ? held[0] : held)?.force_waiting;
+      };
+      const before = shown();
+
+      const { force } = await press(
+        'worker-pr-wait-settle',
+        handlers.handleWorkerPrWaitSettle,
+        { bead_id: 'UI-1', expected_revision: store.snapshot(WS).revision }
+      );
+      const waiting = shown();
+      store.updateForceRequest(WS, force.request_id, {
+        state: 'done',
+        outcome: 'applied'
+      });
+
+      expect(before).toBeUndefined();
+      expect(waiting).toEqual([force.request_id]);
+      expect(shown()).toBeUndefined();
+    }
+  );
 
   test('gives the step and the reason when it really fails', async () => {
     const store = workspace(
