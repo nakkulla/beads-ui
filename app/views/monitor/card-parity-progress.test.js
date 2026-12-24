@@ -636,8 +636,10 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
   /**
    * @param {string} code
    * @param {boolean} opted_out
+   * @param {Record<string, unknown>} [fields] - What the deployment holds
+   * instead of a settled failure.
    */
-  function drawStoppedDeploy(code, opted_out) {
+  function drawStoppedDeploy(code, opted_out, fields = {}) {
     const merge_sha = 'c'.repeat(40);
     const width = vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(375);
     teardown.push(() => width.mockRestore());
@@ -672,11 +674,41 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
           attempt_id: 'run-1',
           subjects: [{ bead_id: 'W-2', merged_sha: merge_sha }],
           finished_at: NOW,
-          failure: { code }
+          failure: { code },
+          ...fields
         }
       }
     });
   }
+
+  test.each([
+    [
+      'has no confirmed end',
+      {
+        state: 'running',
+        exit_code: 124,
+        execution_hold: 'deployment_unconfirmed',
+        hold_reason: 'timeout_exit_124'
+      }
+    ],
+    ['runs', { state: 'running' }],
+    ['waits for its turn', { state: 'queued' }]
+  ])(
+    'offers no retry that names nothing on both cards while the deployment %s',
+    async (_name, fields) => {
+      const { worker, monitor } = await drawStoppedDeploy(
+        'deployment_unconfirmed',
+        false,
+        { finished_at: null, failure: null, ...fields }
+      );
+
+      for (const mount of [worker, monitor]) {
+        const card = cardsByBead(mount).get('W-2');
+        expect(card?.querySelector('.worker-mini__merge')).toBeNull();
+        expect(card?.querySelector('[aria-label="강제 조작"]')).not.toBeNull();
+      }
+    }
+  );
 
   test.each(['condition_wait', 'script_failed'])(
     'retries only the displayed %s deployment from both mobile cards',
