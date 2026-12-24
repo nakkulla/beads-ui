@@ -55,7 +55,19 @@ const AGY_A = 'a'.repeat(64);
 const AGY_B = 'b'.repeat(64);
 const AGY_REVIEW_MODEL = 'gemini-4-neon-high';
 
+/** @type {import('../routes/agy-usage.js').RunAgyAuth} */
+async function noIsolatedAgy() {
+  return {
+    code: 0,
+    stderr: '',
+    stdout: JSON.stringify({ ok: true, isolation: 'shared' })
+  };
+}
+
 /**
+ * No per-account agy run and no registered workspace is the default, so a
+ * probe never reads this machine's `agy-auth` or workspace registry.
+ *
  * @param {typeof import('./agy-active-account.js').agyActiveAccount.probeReview} probeAgyReview
  * @param {boolean} [codex_review]
  * @param {{ account?: string, runAgyAuth?: import('../routes/agy-usage.js').RunAgyAuth }} [held]
@@ -63,13 +75,14 @@ const AGY_REVIEW_MODEL = 'gemini-4-neon-high';
 async function agyHealth(
   probeAgyReview,
   codex_review = false,
-  { account = AGY_A, runAgyAuth } = {}
+  { account = AGY_A, runAgyAuth = noIsolatedAgy } = {}
 ) {
   const store = createQueueStore({ now: () => NOW });
   const health = createProviderHealth({
     store,
     probeAgyReview,
     runAgyAuth,
+    registeredWorkspaces: () => [],
     accountCatalog: {},
     now: () => NOW,
     setTimeoutImpl: () => ({ unref() {} }),

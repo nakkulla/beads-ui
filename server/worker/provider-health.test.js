@@ -198,6 +198,8 @@ function capWithoutProgress(store, attempt_id) {
 
 /**
  * Build the controller with deterministic catalog, timers, and collaborators.
+ * No per-account agy run and no registered workspace is the default, so a
+ * probe never reads this machine's `agy-auth` or workspace registry.
  *
  * @param {ReturnType<typeof createQueueStore>} store
  * @param {ReturnType<typeof makeTimers>} timers
@@ -246,6 +248,12 @@ function setup(store, timers, spawnImpl, overrides = {}) {
         }
       }
     },
+    runAgyAuth: async () => ({
+      code: 0,
+      stderr: '',
+      stdout: JSON.stringify({ ok: true, isolation: 'shared' })
+    }),
+    registeredWorkspaces: () => [],
     now: () => NOW,
     setTimeoutImpl: timers.setTimeoutImpl,
     clearTimeoutImpl: timers.clearTimeoutImpl,
@@ -3011,6 +3019,7 @@ test('resumes a machine-login agy member that shares an isolated target', async 
 describe('an agy hold no attempt is attached to (UI-3drb)', () => {
   const MODEL = 'gemini-4-neon-high';
   const HOUR = 3_600_000;
+  const UNSTARTED = WS + '-unstarted';
 
   /**
    * @param {string} name
@@ -3045,12 +3054,15 @@ describe('an agy hold no attempt is attached to (UI-3drb)', () => {
    *   target?: Partial<import('./provider-holds.js').GlobalProviderTarget>,
    *   isolation?: string,
    *   listed?: boolean,
+   *   failed_lists?: number,
    *   models?: string[],
-   *   usage_code?: number
+   *   usage_code?: number,
+   *   registered?: () => string[]
    * }} [options]
    */
   function agyHold(options = {}) {
     const store = createQueueStore({ now: () => NOW });
+    let failed_lists = options.failed_lists ?? 0;
     const held = agySlot('held', options.slot);
     const machine = agySlot('machine', { active: !held.active });
     const account = String(agySlotDigest(held));
@@ -3060,6 +3072,10 @@ describe('an agy hold no attempt is attached to (UI-3drb)', () => {
       const [command, name] = args;
       if (command === 'usage') {
         during.usage?.();
+      }
+      if (command === 'list' && failed_lists > 0) {
+        failed_lists -= 1;
+        return { code: 1, stderr: '', stdout: '' };
       }
       /** @type {Record<string, unknown>} */
       const answers = {
@@ -3097,6 +3113,7 @@ describe('an agy hold no attempt is attached to (UI-3drb)', () => {
     const timers = makeTimers();
     const { health } = setup(store, timers, makeSpawn({}, 0), {
       runAgyAuth,
+      registeredWorkspaces: options.registered ?? (() => [WS]),
       probeAgyReview: createAgyActiveAccount({
         settings: () => ({
           auto_switch: false,
@@ -3122,11 +3139,12 @@ describe('an agy hold no attempt is attached to (UI-3drb)', () => {
      *
      * @param {string} attempt_id
      * @param {'isolated'|'machine-login'|'review'} kind
+     * @param {string} [workspace]
      */
-    function attach(attempt_id, kind) {
+    function attach(attempt_id, kind, workspace = WS) {
       const review = kind === 'review';
-      store.appendAttempt(WS, {
-        expected_revision: store.snapshot(WS).revision,
+      store.appendAttempt(workspace, {
+        expected_revision: store.snapshot(workspace).revision,
         attempt: {
           attempt_id,
           bead_id: `B-${attempt_id}`,
@@ -3138,7 +3156,7 @@ describe('an agy hold no attempt is attached to (UI-3drb)', () => {
             : {})
         }
       });
-      store.holdProviderAttempt(WS, {
+      store.holdProviderAttempt(workspace, {
         attempt_id,
         runner: 'agy',
         ...(review ? { cross_runner: true } : {}),
@@ -3279,6 +3297,70 @@ describe('an agy hold no attempt is attached to (UI-3drb)', () => {
       expect(env.store.snapshot(WS).auto_resume_pending).toEqual([]);
     }
   );
+
+  test('keeps the hold of an attempt in a registered workspace that has not started', async () => {
+    const env = agyHold({ registered: () => [WS, UNSTARTED] });
+    env.attach('waiting', 'isolated', UNSTARTED);
+
+    await env.probe();
+
+    expect(
+      env.store.snapshot(UNSTARTED).provider_hold.agy?.targets
+    ).toMatchObject([{ account: env.account, attempt_ids: ['waiting'] }]);
+  });
+
+  test('keeps the hold for an attempt that joined an unstarted workspace during the query', async () => {
+    const env = agyHold({ registered: () => [WS, UNSTARTED] });
+    env.during.usage = () => {
+      env.during.usage = null;
+      env.attach('late', 'isolated', UNSTARTED);
+    };
+
+    await env.probe();
+
+    expect(env.queried()).toHaveLength(1);
+    expect(
+      env.store.snapshot(UNSTARTED).provider_hold.agy?.targets
+    ).toMatchObject([{ account: env.account, attempt_ids: ['late'] }]);
+  });
+
+  // The machine login is the held account here, so handing any of these cases
+  // to the machine login probe would release the hold in the same turn.
+  test.each([
+    [
+      'the workspace registry',
+      () => {
+        throw new Error('registry unreadable');
+      }
+    ],
+    [
+      'a registered queue',
+      () => {
+        fs.mkdirSync(path.dirname(queueFilePath(UNSTARTED)), {
+          recursive: true
+        });
+        fs.writeFileSync(queueFilePath(UNSTARTED), '{');
+        return [WS, UNSTARTED];
+      }
+    ]
+  ])(
+    'keeps the hold for the next check when %s cannot be read',
+    async (_, registered) => {
+      const env = agyHold({ slot: { active: true }, registered });
+
+      await env.probe();
+
+      expect(env.target()?.next_probe_at).toBeGreaterThan(NOW);
+    }
+  );
+
+  test('keeps the hold for the next check when the first account list read fails', async () => {
+    const env = agyHold({ slot: { active: true }, failed_lists: 1 });
+
+    await env.probe();
+
+    expect(env.target()?.next_probe_at).toBeGreaterThan(NOW);
+  });
 
   test('releases a hold only a resumed review parent still names and drops that record', async () => {
     const env = agyHold();
