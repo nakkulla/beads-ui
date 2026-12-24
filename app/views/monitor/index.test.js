@@ -3033,7 +3033,12 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
         calls += 1;
         return calls === 1
           ? { conflict: true, queue: { revision: 7 } }
-          : { abandoned: true, conflict: false, queue: { revision: 8 } };
+          : {
+              abandoned: true,
+              conflict: false,
+              force: { outcome: 'applied', line: '폐기를 포기했습니다' },
+              queue: { revision: 8 }
+            };
       }
     });
     view.load();
@@ -3064,9 +3069,7 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
         }
       }
     ]);
-    expect(document.querySelector('.toast')?.textContent).toContain(
-      '폐기 포기됨 · 폐기는 수행되지 않았습니다 (원인: archive_failed)'
-    );
+    expect(document.querySelector('.toast')).toBeNull();
   });
 
   test('abandons a failed archive-step discard from the failed tile', () => {

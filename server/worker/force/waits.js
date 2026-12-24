@@ -183,9 +183,11 @@ async function continueAttempt(ctx, run, attempt_id) {
   const question = await openQuestion(ctx, current);
   if (question !== null) {
     await returnToQuestion(ctx, run, current, question);
+    run.note('답하지 않은 질문으로 돌아갔습니다');
     return 'applied';
   }
   if (current.status === 'running' || current.status === 'pending') {
+    run.note('이미 실행 중입니다');
     await run.step(`resume:attempt ${current.attempt_id}`, () => ({
       result: 'skipped',
       reason: 'already_running'

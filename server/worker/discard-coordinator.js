@@ -3411,7 +3411,7 @@ export function createDiscardCoordinator(deps, options = {}) {
       }
       deps.scheduler.unfenceDiscardAttempt?.(operation.attempt_id);
       notifyChanged(deps.workspace);
-      return { ok: true, operation_id, phase: operation.phase, resume };
+      return { ok: true, operation_id, phase: operation.phase, resume, done };
     } finally {
       abandoning.delete(operation_id);
     }

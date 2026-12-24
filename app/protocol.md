@@ -1663,13 +1663,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   and cause `withdrawn`, and the bead leaves the waiting lanes with its
   serial-lane hold, Worker claim and stamps released. The worktree, branch and
   session record are kept. Reply
-  `{ attempt_id, withdrawn, already_settled, reason }`: an attempt already over
-  answers `withdrawn: true, already_settled: true`; refusals include
-  `discard_in_progress`, `parked`, `recovery_wait`,
-  `interactive_session_active`, `pr_wait`, `already_resumed`,
-  `not_withdrawable`, `launch_in_flight`, `attempt_settling`, `control_exists`,
-  `identity_unknown`, `external_wait_stop_failed`, `attempt_not_found`,
-  `no_attachment`. The snapshot projects
+  `{ attempt_id, withdrawn, already_settled, reason, force? }`: an attempt
+  already over answers `withdrawn: true, already_settled: true`. What the
+  withdrawal itself does not take (`parked`, `recovery_wait`, `already_resumed`,
+  `not_withdrawable`, `identity_unknown`, …) goes on as the forced request
+  `attempt.end`, whose result is in [`force`](#기존-버튼의-강제-결과). The
+  snapshot projects
   `withdrawn_beads[bead_id] = { attempt_id, at, from_status, from_cause, worktree_path, worktree_present, branch, has_session }`
   for every bead whose latest implementation attempt was withdrawn (absent key ⇒
   none).
@@ -1723,7 +1722,8 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   [지금 재시도] (D9): pulls that bead's retry rung to now and runs the due
   retries; the rung is still spent by the attempt that launches, and no other
   bead moves (this is not the queue-wide retry-now ADR UI-a5l2 retired). Reply
-  `{ bead_id, retried, reason }`; `no_retry_lineage` when the bead has no rung.
+  `{ bead_id, retried, reason, force? }`. A bead with no rung left is resumed by
+  the forced request `attempt.resume` ([`force`](#기존-버튼의-강제-결과)).
 - `worker-attempt-resume` payload:
   `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override? }`
   — `exec_override` accepts the closed-session `exec` override above alone, or
@@ -1761,17 +1761,17 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   check. Never fall back to legacy enrollment. The authenticated click pins one
   PR and commit, bypasses internal holds and pre-merge verification, and keeps
   the existing queue position and retry history. The reply carries
-  `{ applied, conflict, queued, queue, bead_id, reason? }`. Mixed fields or a
-  bad pin yield `bad_request`. The server checks the pinned row and its
-  authorization before and after GitHub lookup. An intervening cancellation,
-  replacement or changed commit invalidates the click. `direct_target_changed`,
-  `direct_target_unreadable` and `resolution_owner_busy` refuse the action. The
-  manual authority carries `direct` until removed. `direct_merges[bead_id]`
-  records the request ID, PR identity and state (`calling`, `merged`,
-  `base_behind`, `conflict`, `refused`). A pending call requires observation
-  before any further action. Only a confirmed merge SHA starts cleanup. A
-  rejection belongs to its head. The observation exposes `implementation_review`
-  independently of `shared_review`.
+  `{ applied, conflict, queue, bead_id, reason?, force? }`. Mixed fields or a
+  bad pin yield `bad_request`. A click after a cancellation or a replacement of
+  its row answers `conflict: true`. The rest is the forced request
+  `pr_wait.merge` ([`force`](#기존-버튼의-강제-결과)): it ends what holds the
+  row, checks the pinned commit before and after GitHub lookup, and fails with
+  `target_changed` when the commit moved. The manual authority carries `direct`
+  until removed. `direct_merges[bead_id]` records the request ID, PR identity
+  and state (`calling`, `merged`, `base_behind`, `conflict`, `refused`). A
+  pending call requires observation before any further action. Only a confirmed
+  merge SHA starts cleanup. A rejection belongs to its head. The observation
+  exposes `implementation_review` independently of `shared_review`.
 - `worker-merge-queue-add` payload
   `{ bead_id, expected_revision, continuation?, decision_token? }` keeps the
   legacy eligibility and verification path including the checks against the
@@ -1921,12 +1921,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   leaf attempt or worker-owned PR row, archives the exact source before
   destructive effects, fences dispatch/merge, and advances by authoritative
   readback. Reply:
-  `{ bead_id, operation_id, accepted, discarded, pending, reused, conflict, phase, reason, receipt, queue }`;
+  `{ bead_id, operation_id, accepted, discarded, pending, reused, conflict, phase, reason, receipt, force?, queue }`;
   `pending:'merged_revert'` means the PR was merged during observation and the
-  operation is waiting for the revert lifecycle. A displayed `operation_id`
-  retries that exact failed durable operation. Terminal `receipt` preserves the
-  archive path plus UI-safe original/revert PR links in the success toast after
-  the completed operation leaves active snapshots.
+  operation is waiting for the revert lifecycle. A row with an attempt goes
+  through the forced request `attempt.discard`, and a displayed `operation_id`
+  through `discard.finish`, which continues that exact durable operation
+  ([`force`](#기존-버튼의-강제-결과)). Its line names the archive path and the
+  original and revert PR after the completed operation leaves active snapshots.
+  A row nobody ran an attempt for is discarded by the coordinator directly and
+  carries no `force`. `worker-discard-abandon` payload
+  `{ bead_id, operation_id, expected_revision }` is `discard.abandon`.
 - `worker-pr-discard` and `worker-attempt-stop` are retired protocol names. The
   server replies `{ ok:false, error:{ code:'action_retired' } }` and never
   mutates state; active clients use `worker-discard` exclusively.
@@ -2030,14 +2034,15 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 `worker-cleanup-retry`는 카드의 `bead_id`와 `expected_revision`을 받는다.
 모니터는 해당 저장소의 `root_dir`도 보낸다. 배포 조건 대기와 실패에는
 `deploy_retry: { step: 'repo_operations', operation_id, merge_sha, target_base, target_sha }`를
-함께 보낸다. 서버는 저장소 잠금 안에서 해당 실패와 버전을 다시 확인한다. 배포
-제외, 대상 변경, 이미 이어진 실행은 거절하며 새 버전으로 자동 재전송하지 않는다.
-검증과 나머지 정리 재시도에는 이 필드를 보내지 않는다.
+함께 보내고, [배포 없이 정리]와 [검증 없이 정리]는 `skip_failure`를 보낸다.
+서버는 카드가 보여 준 실패가 지금 멈춘 실패와 같은지 먼저 대조한다. 다르면
+`conflict: true`, `reason: "selection_changed"`로 답하고 적용하지 않으며 새
+버전으로 자동 재전송하지 않는다. 검증과 나머지 정리 재시도에는 이 필드를 보내지
+않는다.
 
-응답의 `queue`가 최신 상태다. `conflict: true`면 적용되지 않았다. 그 외에는
-`outcome`이 `refused`(거절), `pending`(진행 중), `condition_wait`(조건 재대기),
-`failed`(실행 실패), `succeeded`(정리 완료), `unknown`(결과 미확인) 중 하나다.
-`reason`과 `cleanup_step`은 멈춘 이유와 단계를 나타낸다.
+같으면 재시도는 강제 요청 `cleanup.run`, 건너뛰기는 `bead.skip`으로 처리한다.
+응답은 `{ bead_id, retried, conflict, reason, force, queue }`이고 결과는
+[`force`](#기존-버튼의-강제-결과)에 있다. `queue`가 최신 상태다.
 
 #### 정리가 멈춘 머지된 PR 대기 행 완료로 내리기
 
@@ -2045,26 +2050,19 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 모니터는 해당 저장소의 `root_dir`도 보낸다. [완료로 내리기]는 `cleanup_failed`
 기록이 있고 행에 `merge_sha`가 있는 PR 대기 행에만 나온다.
 
-서버는 요청 시점에 다시 확인한다. GitHub PR이 MERGED이고 머지 커밋이 행의
-`merge_sha`와 같으며, 그 커밋이 원격 base 끝의 조상이어야 한다. 그 Bead의 실행
-중이거나 창을 기다리는 시도, queued·running 저장소 작업, 진행 중인 폐기, 열린
-대화·해결 창이 있으면 거절한다. 다른 저장소 대상 PR도 거절한다.
+강제 요청 `pr_wait.settle`이 처리한다. 그 Bead의 실행 중이거나 창을 기다리는
+시도, 대기 중인 저장소 작업, 진행 중인 폐기, 열린 대화 기록을 먼저 정리한다.
+검증·배포 스크립트가 실제로 돌고 있으면 그 뒤에 선다(`queued`).
 
-받아들이면 행을 `done`으로 옮기고 그 Bead의 머지 큐 항목·재시도 사다리·
-`cleanup_failed`·`fix_waits`·completion intent를 지운다. `retry_wait` 시도의
-`retry.next_at`은 null이 된다. Bead가 닫히지 않았으면 닫고, 타임라인에
-`user_action` 한 줄을 남긴다. 검증·배포 성공 증거와 공유 스펙 결과는 만들지
-않는다. 워크트리와 브랜치는 그대로 남는다.
+그다음 GitHub PR이 같은 머지 커밋으로 MERGED이고 그 커밋이 원격 base 끝의
+조상인지 요청 시점에 다시 확인한다. 확인되면 행을 `done`으로 옮기고 Bead를
+닫는다. 확인되지 않으면 행만 내리고 Bead는 닫지 않으며 `notes`에 그 사실을
+적는다. 검증·배포 성공 증거와 공유 스펙 결과는 만들지 않는다. 워크트리와
+브랜치는 그대로 남는다.
 
-응답의 `queue`가 최신 상태다. `conflict: true`면 적용되지 않았다. 그 외에는
-`settled`가 결과이고, 거절이면 `reason`이 이유 코드다: `not_in_pr_wait`,
-`merge_sha_missing`, `merge_sha_changed`, `cleanup_not_stopped`,
-`attempt_running`, `repo_operation_active`, `discard_in_progress`,
-`conversation_open`, `foreign_target`, `pr_unresolved`, `pr_read_failed`,
-`pr_not_merged`, `merge_commit_mismatch`, `base_unresolved`,
-`base_fetch_failed`, `not_in_base`, `base_check_failed`, `bd_read_failed`,
-`bd_close_failed`, `action_in_flight`, `no_attachment`, `error`. 충돌 시 새
-버전으로 자동 재전송하지 않는다.
+응답은 `{ bead_id, settled, conflict, reason, force, queue }`다.
+`conflict: true`면 적용되지 않았고 새 버전으로 자동 재전송하지 않는다. 그 외의
+결과는 [`force`](#기존-버튼의-강제-결과)에 있다.
 
 #### 강제 요청
 
@@ -2127,6 +2125,7 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
   `interrupt: true`로 다시 보내면 그 실행을 끝내고 진행한다. `own: true`면 이
   요청이 만든 실행이 차례를 기다리는 것이고, 끝낼 앞선 실행은 없다.
 - `notes`: 사람이 확인해야 하는 줄. 예: 배포를 중간에 끊은 경우.
+- `line`: 카드의 결과 줄에 그대로 보이는 한 문장. `notes`를 포함한다.
 - `history`: 이력 기록 결과 `ok` 또는 `failed`. 조작 결과는 바꾸지 않는다.
 - `queue`: 처리 뒤 대기열. REST는 `GET /api/worker/queue`와 같은 모양이다.
 
@@ -2141,6 +2140,20 @@ WebSocket은 `error.details.code`에 이유 코드를 싣는다. REST로 온 `cl
 `{ applied: false, conflict: true, reason: "selection_changed" }`로 답하고
 적용하지 않는다. 세션 호출은 판본을 대조하지 않고 최신 상태에 적용하며 `pin`만
 대조한다.
+
+##### 기존 버튼의 강제 결과
+
+[완료로 내리기], [정리 재시도]·[배포 재시도]·[배포 없이 정리], [머지], ✕ 내리기,
+[폐기], [폐기 포기], [지금 재시도], ▶ 이어하기는 메시지 이름과 변경 대조를
+그대로 두고 같은 처리기로 넘긴다. 강제 처리기가 맡은 응답에는
+`force: { target, action, pin, outcome, line, steps, failure, waiting_for }`가
+실린다. ✕ 내리기, [지금 재시도], ▶ 이어하기, 실행 중인 검증·배포의 `취소`는 평소
+경로가 먼저 처리하고, 평소 경로가 받지 않는 상태일 때만 `force`를 싣는다.
+
+카드의 결과 줄은 `line`을 그대로 보인다. `failed`와 `queued`는 다음 클릭까지
+남는다. `queued`이고 `waiting_for.own`이 아니면 `끝내고 지금 진행`이 붙고,
+누르면 `waiting_for`를 `pin`에 담은 `interrupt: true` 요청을 `worker-force`로
+보낸다.
 
 #### 대기 중인 검증·배포 취소
 
@@ -2259,10 +2272,10 @@ Worker 화면과 모니터 저장소 설정 창의 검증·배포 행은 실행 
   `repo_operation_cancel_stale`(다른 attempt·시작 시각·프로세스 번호·요청),
   `repo_operation_not_running`(대기 중 — 위 대기 취소를 쓴다),
   `repo_operation_finished`, `repo_operation_finishing`(종료 처리 중),
-  `repo_operation_held`, `repo_operation_cancel_unsupported`(취소 신호를 모르는
-  이전 감독 프로세스), `repo_operation_cancel_failed`(서버 내부 오류),
-  `no_attachment` 중 하나다. 확인 플래그나 실행 식별이 빠진 요청은 `bad_request`
-  오류다.
+  `repo_operation_cancel_failed`(서버 내부 오류), `no_attachment` 중 하나다.
+  결과 확인을 보류한 실행과 취소 신호를 모르는 이전 감독 프로세스는 강제 요청
+  `repo_operation.cancel`로 끝내고 결과를 `force`에 싣는다. 확인 플래그나 실행
+  식별이 빠진 요청은 `bad_request` 오류다.
 
 ### 카드의 단일 배포 취소와 생략
 

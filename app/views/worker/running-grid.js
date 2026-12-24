@@ -2297,7 +2297,6 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
           class="op-btn rtile__discard-abandon"
           data-operation-id=${tile.discard.operation?.operation_id || ''}
           data-operation-kind=${tile.discard.operation?.kind || ''}
-          data-last-error=${tile.discard.error || ''}
           title=${tile.discard.abandon.title}
           aria-label=${tile.discard.abandon.label}
         >

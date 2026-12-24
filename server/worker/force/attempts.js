@@ -85,12 +85,13 @@ async function endOne(ctx, run, attempt_id) {
     if (ended.state === 'closed') {
       return { result: 'skipped', reason: 'already_closed' };
     }
-    if (ended.state === 'ended') {
-      run.note('실행 중이던 시도를 끝냈습니다');
+    if (ended.state === 'unconfirmed') {
+      run.note(
+        '프로세스 종료를 확인하지 못해 이 작업 폴더의 새 실행을 막아 두었습니다'
+      );
+      return { result: 'unconfirmed', reason: ended.reason };
     }
-    return ended.state === 'unconfirmed'
-      ? { result: 'unconfirmed', reason: ended.reason }
-      : undefined;
+    return ended.state === 'ended' ? { data: { ended: true } } : undefined;
   });
 }
 

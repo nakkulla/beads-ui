@@ -19,6 +19,7 @@ import {
   parseForceRequest,
   unattendedSessions
 } from './request.js';
+import { resultLine } from './result-line.js';
 import {
   ForceFailure,
   ForceQueued,
@@ -60,6 +61,7 @@ const log = debug('worker:force');
  * @property {{ step: string, reason: string }|null} failure
  * @property {import('./records.js').ForceWaiting|null} waiting_for
  * @property {string[]} notes
+ * @property {string} line - What a card shows, notes included.
  * @property {'ok'|'failed'|null} history
  */
 
@@ -85,6 +87,7 @@ function responseOf(record) {
     failure: record.failure,
     waiting_for: record.waiting_for,
     notes: record.notes ?? [],
+    line: resultLine(record),
     history: record.history
   };
 }

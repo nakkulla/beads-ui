@@ -73,12 +73,14 @@ vi.mock('../worker/attach.js', () => {
     workerLaunchFeedback: () => undefined,
     checkWorkerQueueAdmission: rec(() => Promise.resolve({ ok: true })),
     discardWorkerPr: rec(() => Promise.resolve({ ok: true })),
-    enqueueWorkerDirectMerge: rec(() =>
+    forceWorker: rec(() =>
       Promise.resolve({
-        ok: false,
-        conflict: false,
-        reason: 'direct_target_changed',
-        queue: { revision: 0, merge_queue: [] }
+        ok: true,
+        outcome: 'failed',
+        line: '실패 · check:pr · target_changed',
+        steps: [],
+        failure: { step: 'check:pr', reason: 'target_changed' },
+        waiting_for: null
       })
     ),
     enqueueWorkerManualMerge: rec(() =>

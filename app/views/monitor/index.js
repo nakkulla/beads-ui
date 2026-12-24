@@ -60,7 +60,7 @@ import { createCardHistory } from '../worker/card-history.js';
 import {
   deploymentRetryOf,
   settleMergedPrWait,
-  showCleanupResult,
+  showUnsettled,
   skipFailedOperation
 } from '../worker/cleanup-retry.js';
 import { openDeferDialog } from '../worker/defer-dialog.js';
@@ -100,7 +100,6 @@ import {
 import {
   SERIAL_LANE_LABEL,
   candidateCard,
-  discardAbandonCompletionMessage,
   discardAbandonConfirmationMessage,
   discardCompletionMessage,
   discardConfirmationMessage,
@@ -1174,6 +1173,9 @@ export function createMonitorView(mount_element, options) {
    */
   async function discardBead(payload, root_dir, revision) {
     const res = await sendCas('worker-discard', payload, root_dir, revision);
+    if (res?.force) {
+      return;
+    }
     if (res && res.discarded === true) {
       showToast(discardCompletionMessage(res), 'success', 5000);
       return;
@@ -1187,7 +1189,7 @@ export function createMonitorView(mount_element, options) {
       return;
     }
     if (res && !res.conflict) {
-      showToast('폐기 거부: unknown', 'error');
+      showToast('폐기 결과를 확인하지 못했습니다', 'error');
     }
   }
 
@@ -1197,26 +1199,15 @@ export function createMonitorView(mount_element, options) {
    * @param {Record<string, unknown>} payload
    * @param {string} root_dir
    * @param {number} revision
-   * @param {{ kind?: string, last_error: string }} operation
    */
-  async function abandonDiscard(payload, root_dir, revision, operation) {
+  async function abandonDiscard(payload, root_dir, revision) {
     const res = await sendCas(
       'worker-discard-abandon',
       payload,
       root_dir,
       revision
     );
-    if (res && res.abandoned === true) {
-      showToast(discardAbandonCompletionMessage(operation), 'success', 5000);
-      return;
-    }
-    if (res && res.reason) {
-      showToast(`폐기 포기 거부: ${res.reason}`, 'error');
-      return;
-    }
-    if (res && !res.conflict) {
-      showToast('폐기 포기 거부: unknown', 'error');
-    }
+    showUnsettled(res, '폐기 포기');
   }
 
   /**
@@ -1237,8 +1228,8 @@ export function createMonitorView(mount_element, options) {
   /**
    * Take one attempt off the Worker — ✕ Worker에서 내리기 (2026-10-01
    * stall-reconcile D7), the Monitor twin of the Worker tab's click: one
-   * attempt, no confirmation, no CAS, carrying the tile's own repo. A refusal
-   * surfaces its reason.
+   * attempt, no confirmation, no CAS, carrying the tile's own repo. The shared
+   * result line says what happened (worker-force-api §4).
    *
    * @param {string} attempt_id
    * @param {string} root_dir
@@ -1247,12 +1238,7 @@ export function createMonitorView(mount_element, options) {
     if (!attempt_id) {
       return;
     }
-    const res = /** @type {any} */ (
-      await send('worker-attempt-withdraw', { attempt_id }, root_dir)
-    );
-    if (res && res.withdrawn === false && res.reason) {
-      showToast(`내리기 거부: ${res.reason}`, 'error', 2400);
-    }
+    await send('worker-attempt-withdraw', { attempt_id }, root_dir);
   }
 
   /**
@@ -1407,7 +1393,7 @@ export function createMonitorView(mount_element, options) {
         'error',
         3200
       );
-    } else if (res && !res.applied && !res.conflict) {
+    } else if (res && !res.applied && !res.conflict && !res.force) {
       showToast(
         mergeQueueRefusalText(res.reason, res.failure_class),
         'error',
@@ -1446,9 +1432,9 @@ export function createMonitorView(mount_element, options) {
         retry?.expected_revision ?? revision,
         false
       );
-      showCleanupResult(res, !!retry);
+      showUnsettled(res, retry ? '배포 재시도' : '정리 재시도');
     } catch {
-      showCleanupResult(null, !!retry);
+      showUnsettled(null, retry ? '배포 재시도' : '정리 재시도');
     } finally {
       cleanup_pending.delete(key);
       doRender();
@@ -3914,10 +3900,7 @@ export function createMonitorView(mount_element, options) {
       return;
     }
     if (cls.contains('rtile__discard-abandon')) {
-      const operation = {
-        kind: button.dataset.operationKind || '',
-        last_error: button.dataset.lastError || ''
-      };
+      const operation = { kind: button.dataset.operationKind || '' };
       if (!confirmFn(discardAbandonConfirmationMessage(bead_id, operation))) {
         return;
       }
@@ -3927,8 +3910,7 @@ export function createMonitorView(mount_element, options) {
           operation_id: button.dataset.operationId || ''
         },
         root_dir,
-        revision,
-        operation
+        revision
       );
       return;
     }
@@ -4008,10 +3990,7 @@ export function createMonitorView(mount_element, options) {
       return;
     }
     if (cls.contains('worker-mini__discard-abandon')) {
-      const operation = {
-        kind: button.dataset.operationKind || '',
-        last_error: button.dataset.lastError || ''
-      };
+      const operation = { kind: button.dataset.operationKind || '' };
       if (!confirmFn(discardAbandonConfirmationMessage(bead_id, operation))) {
         return;
       }
@@ -4021,8 +4000,7 @@ export function createMonitorView(mount_element, options) {
           operation_id: button.dataset.operationId || ''
         },
         root_dir,
-        revision,
-        operation
+        revision
       );
       return;
     }

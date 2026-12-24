@@ -22,11 +22,6 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createActivityStore } from './activity-store.js';
-import {
-  __registerWorkerAttachmentForTest,
-  __resetWorkerAttachmentsForTest,
-  enqueueWorkerDirectMerge
-} from './attach.js';
 import { workflowScriptDir } from './attempt-facts.js';
 import { beadDeferLockKey } from './bead-defer.js';
 import { createCleanupInterruptionAnnouncer } from './completion-intent.js';
@@ -43,7 +38,6 @@ import { createPrPoller } from './pr-poller.js';
 import { createQueueStore } from './queue-store.js';
 import * as receiptCheck from './receipt-check.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
-import { __resetWorkerRuntimeForTest, getWorkerRuntime } from './runtime.js';
 import * as sharedFinish from './shared-finish.js';
 import { queueFilePath } from './state-paths.js';
 import { createVerificationQueue } from './verification-queue.js';
@@ -58,43 +52,6 @@ const WS = '/tmp/example-workspace/project-p5';
 const REPO = '/tmp/example-workspace/project-p5';
 const BEAD = 'UI-1';
 const BASE_SHA = 'd'.repeat(40);
-
-test('checks the same PR across unrelated writes before and during the direct lookup', async () => {
-  const store = seedStore();
-  const revision = store.snapshot(WS).revision;
-  getWorkerRuntime().queueStore = store;
-  const pr = prOf({ head_sha: 'a'.repeat(40) });
-  __registerWorkerAttachmentForTest(
-    WS,
-    /** @type {any} */ ({
-      prActions: {
-        directTarget: async () => {
-          store.recordAdmission(WS, { bead_id: 'UI-b', reason: 'not_ready' });
-          return { pr, external: false };
-        }
-      }
-    })
-  );
-  try {
-    store.recordAdmission(WS, { bead_id: 'UI-a', reason: 'not_ready' });
-
-    const result = await enqueueWorkerDirectMerge(WS, {
-      bead_id: BEAD,
-      pr_number: 304,
-      pr_url: pr.url,
-      head_sha: pr.head_sha,
-      target_base: 'main',
-      expected_revision: revision
-    });
-
-    expect(result.queue.merge_queue[0]?.authority?.direct).toMatchObject({
-      head_sha: pr.head_sha
-    });
-  } finally {
-    __resetWorkerAttachmentsForTest();
-    __resetWorkerRuntimeForTest();
-  }
-});
 
 /** @type {string} */
 let tmp_state;
@@ -9974,8 +9931,7 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     const queue = store.snapshot(WS);
     const operation_id = Object.keys(queue.repo_operations)[0];
     const runs = world.start.mock.calls.length;
-    store.enqueueDirectMerge(WS, {
-      expected_revision: queue.revision,
+    store.forceDirectMerge(WS, {
       bead_id: BEAD,
       pr_url: pr.url,
       pr_number: 304,

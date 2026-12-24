@@ -97,9 +97,9 @@ async function submit(card, trigger) {
       response.status === 400 ||
       response.status === 403
     ) {
-      notice.show('요청 거절 · 최신 배포 상태를 확인하세요', false);
+      notice.show('처리하지 못했습니다 · 최신 배포 상태를 확인하세요', false);
       showToast(
-        '요청이 거절됐습니다. 목록을 다시 확인하세요. (' +
+        '처리하지 못했습니다. 목록을 다시 확인하세요. (' +
           (result.reason || result.error || '대상 변경') +
           ')',
         'warning',

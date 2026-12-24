@@ -27,7 +27,7 @@ let tmp_state;
 /** @type {any} */
 let store;
 /** @type {ReturnType<typeof vi.fn>} */
-let abandon;
+let forceAbandon;
 
 /**
  * @returns {any}
@@ -81,18 +81,17 @@ beforeEach(() => {
   handlers.__resetWorkerQueueForTest();
   __resetWorkerAttachmentsForTest();
   store = getWorkerRuntime().queueStore;
-  abandon = vi.fn(async (operation_id) => {
-    const written = store.abandonDiscardOperation(WS, {
+  forceAbandon = vi.fn(async (operation_id) => {
+    store.forceAbandonDiscardOperation(WS, {
       operation_id,
-      resume: null
+      resume: 'gone',
+      done: []
     });
-    return written.ok
-      ? { ok: true, operation_id, phase: 'abandoned', resume: null }
-      : { ok: false, reason: written.reason };
+    return { ok: true, operation_id, phase: 'requested', resume: 'gone' };
   });
   __registerWorkerAttachmentForTest(
     WS,
-    /** @type {any} */ ({ discardCoordinator: { abandon } })
+    /** @type {any} */ ({ discardCoordinator: { forceAbandon } })
   );
 });
 
@@ -109,40 +108,38 @@ describe('worker-discard-abandon', () => {
     const reply = await click({ bead_id: BEAD, expected_revision: 0 });
 
     expect(reply).toMatchObject({ ok: false, error: { code: 'bad_request' } });
-    expect(abandon).not.toHaveBeenCalled();
+    expect(forceAbandon).not.toHaveBeenCalled();
   });
 
-  test('returns the current queue on revision conflict', async () => {
+  test.each([
+    ['an earlier revision', { expected_revision: 0 }],
+    ['another Bead', { bead_id: 'UI-other' }]
+  ])('asks for a new choice for %s', async (_name, stale) => {
     seedFailedOperation();
-    const timeline = vi.spyOn(store, 'recordTimelineEvent');
 
     const reply = await click({
       bead_id: BEAD,
       operation_id: OPERATION,
-      expected_revision: 0
+      expected_revision: store.snapshot(WS).revision,
+      ...stale
     });
 
     expect(reply.payload).toMatchObject({
-      bead_id: BEAD,
-      operation_id: OPERATION,
       abandoned: false,
       conflict: true,
-      reason: null,
+      reason: 'selection_changed',
       resume: null
     });
-    expect(abandon).not.toHaveBeenCalled();
-    expect(timeline).toHaveBeenCalledTimes(1);
+    expect(forceAbandon).not.toHaveBeenCalled();
   });
 
   test('returns abandonment and excludes it from public projection', async () => {
     seedFailedOperation();
-    const timeline = vi.spyOn(store, 'recordTimelineEvent');
-    const expected_revision = store.snapshot(WS).revision;
 
     const reply = await click({
       bead_id: BEAD,
       operation_id: OPERATION,
-      expected_revision
+      expected_revision: store.snapshot(WS).revision
     });
 
     expect(reply.payload).toMatchObject({
@@ -151,30 +148,18 @@ describe('worker-discard-abandon', () => {
       abandoned: true,
       conflict: false,
       reason: null,
-      resume: null,
+      resume: 'gone',
+      force: { outcome: 'applied', line: '폐기를 포기했습니다' },
       queue: { discard_operations: {} }
     });
-    expect(timeline.mock.calls.map((call) => call[1])).toEqual([
-      expect.objectContaining({
-        kind: 'user_action',
-        seq: `discard_abandon:${expected_revision}`,
-        summary: '[폐기 포기] 클릭'
-      }),
-      expect.objectContaining({
-        kind: 'user_action',
-        seq: `discard_abandoned:${expected_revision + 1}`,
-        summary: '폐기 포기 — 폐기 미수행 (원인: archive_failed)'
-      })
-    ]);
   });
 
-  test('records only the click when abandonment is refused', async () => {
+  test('carries the step and the reason of an abandonment that failed', async () => {
     seedFailedOperation();
-    abandon.mockResolvedValueOnce({
+    forceAbandon.mockResolvedValueOnce({
       ok: false,
-      reason: 'phase_not_abandonable'
+      reason: 'abandon_persist_failed'
     });
-    const timeline = vi.spyOn(store, 'recordTimelineEvent');
 
     const reply = await click({
       bead_id: BEAD,
@@ -185,28 +170,13 @@ describe('worker-discard-abandon', () => {
     expect(reply.payload).toMatchObject({
       abandoned: false,
       conflict: false,
-      reason: 'phase_not_abandonable'
+      reason: 'abandon_persist_failed',
+      force: {
+        failure: {
+          step: `abandon:discard ${OPERATION}`,
+          reason: 'abandon_persist_failed'
+        }
+      }
     });
-    expect(timeline).toHaveBeenCalledTimes(1);
-    expect(timeline.mock.calls[0][1]).toMatchObject({
-      seq: expect.stringMatching(/^discard_abandon:/),
-      summary: '[폐기 포기] 클릭'
-    });
-  });
-
-  test('hides operation existence when the bead binding differs', async () => {
-    seedFailedOperation();
-
-    const reply = await click({
-      bead_id: 'UI-other',
-      operation_id: OPERATION,
-      expected_revision: store.snapshot(WS).revision
-    });
-
-    expect(reply.payload).toMatchObject({
-      abandoned: false,
-      reason: 'operation_not_found'
-    });
-    expect(abandon).not.toHaveBeenCalled();
   });
 });

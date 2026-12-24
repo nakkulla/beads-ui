@@ -1,6 +1,7 @@
 /** @vitest-environment node */
 import path from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
+import { createActionFeedback } from '../../data/action-feedback.js';
 import {
   HOUR,
   NOW,
@@ -719,33 +720,43 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
   );
 
   test.each([
+    ['started', '시작했습니다', '시작했습니다'],
     [
-      { outcome: 'refused', reason: 'target_moved' },
-      '대상 브랜치의 커밋이 바뀌었습니다'
+      'failed',
+      '실패 · run:cleanup W-2 · branch_cleanup_failed',
+      '실패 · run:cleanup W-2 · branch_cleanup_failed'
     ],
-    [{ outcome: 'condition_wait', reason: 'condition_wait' }, '아직 대기 중'],
     [
-      { outcome: 'pending', retried: true, pending: true },
-      '배포 재시도 진행 중'
-    ],
-    [{ outcome: 'succeeded', retried: true }, '배포와 정리를 마쳤습니다'],
-    [
-      {
-        outcome: 'failed',
-        cleanup_step: 'branch_cleanup',
-        reason: 'branch_cleanup_failed'
-      },
-      '배포 성공 · 정리 실패'
+      'queued',
+      '앞선 작업이 끝나면 실행',
+      '앞선 작업이 끝나면 실행 끝내고 지금 진행'
     ]
   ])(
-    'reports the deployment response %j on both cards',
-    async (response, text) => {
+    'shows the same line on both cards for a deployment retry that ended %s',
+    async (outcome, line, text) => {
       const { worker, monitor } = await drawStoppedDeploy(
         'condition_wait',
         false
       );
-      workerTransport.mockResolvedValueOnce(/** @type {any} */ (response));
-      monitorTransport.mockResolvedValueOnce(/** @type {any} */ (response));
+      const feedback = createActionFeedback(
+        () => WS,
+        () => true
+      );
+      const reply = feedback.wrap(async () => ({
+        retried: outcome !== 'failed',
+        force: {
+          target: { kind: 'cleanup', bead_id: 'W-2' },
+          action: 'run',
+          outcome,
+          line,
+          waiting_for:
+            outcome === 'queued'
+              ? { operation_id: 'deploy-9', generation: 1 }
+              : null
+        }
+      }));
+      workerTransport.mockImplementationOnce(/** @type {any} */ (reply));
+      monitorTransport.mockImplementationOnce(/** @type {any} */ (reply));
 
       for (const view of [worker, monitor]) {
         cardsByBead(view)
@@ -753,15 +764,17 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
           ?.querySelector('button.worker-mini__merge')
           ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       }
+
       await vi.waitFor(() => {
-        const messages = Array.from(
-          document.querySelectorAll('.toast'),
-          (toast) => toast.textContent
-        );
         expect(
-          messages.filter((message) => message?.includes(text))
-        ).toHaveLength(2);
+          [worker, monitor].map(
+            (view) =>
+              cardsByBead(view).get('W-2')?.querySelector('.action-feedback')
+                ?.textContent
+          )
+        ).toEqual([text, text]);
       });
+      expect(document.querySelector('.toast')).toBeNull();
     }
   );
 

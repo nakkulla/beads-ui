@@ -77,7 +77,7 @@ import { createCardHistory } from './card-history.js';
 import {
   deploymentRetryOf,
   settleMergedPrWait,
-  showCleanupResult,
+  showUnsettled,
   skipFailedOperation
 } from './cleanup-retry.js';
 import { openDeferDialog } from './defer-dialog.js';
@@ -112,7 +112,6 @@ import {
 } from './lane-model.js';
 import {
   SERIAL_LANE_LABEL,
-  discardAbandonCompletionMessage,
   discardAbandonConfirmationMessage,
   discardCompletionMessage,
   discardConfirmationMessage,
@@ -1159,7 +1158,8 @@ export function createWorkerView(mount_element, options = {}) {
    * stall-reconcile D7). Like ⏸ it targets one attempt with no confirmation
    * and no CAS. The server ends the runner, keeps the worktree, branch and
    * session, and returns the bead to the candidates; the fanout push redraws.
-   * A refusal surfaces its reason.
+   * What it cannot take off that way it forces, and the shared result line
+   * says what happened (worker-force-api §4).
    *
    * @param {string} attempt_id
    */
@@ -1167,12 +1167,7 @@ export function createWorkerView(mount_element, options = {}) {
     if (!transport || !attempt_id) {
       return;
     }
-    const res = /** @type {any} */ (
-      await transport('worker-attempt-withdraw', { attempt_id })
-    );
-    if (res && res.withdrawn === false && res.reason) {
-      showToast(`내리기 거부: ${res.reason}`, 'error', 2400);
-    }
+    await transport('worker-attempt-withdraw', { attempt_id });
   }
 
   /**
@@ -1326,7 +1321,7 @@ export function createWorkerView(mount_element, options = {}) {
       merge_pending.delete(bead_id);
       doRender();
     }
-    if (!res || res.applied) {
+    if (!res || res.applied || res.force) {
       return;
     }
     if (res.conflict) {
@@ -1376,9 +1371,9 @@ export function createWorkerView(mount_element, options = {}) {
         })
       );
       adopt(res);
-      showCleanupResult(res, !!retry);
+      showUnsettled(res, retry ? '배포 재시도' : '정리 재시도');
     } catch {
-      showCleanupResult(null, !!retry);
+      showUnsettled(null, retry ? '배포 재시도' : '정리 재시도');
     } finally {
       cleanup_pending.delete(bead_id);
       doRender();
@@ -1752,6 +1747,9 @@ export function createWorkerView(mount_element, options = {}) {
       );
       adopt(res);
     }
+    if (res?.force) {
+      return;
+    }
     if (res && res.discarded === true) {
       showToast(discardCompletionMessage(res), 'success', 5000);
       return;
@@ -1765,7 +1763,7 @@ export function createWorkerView(mount_element, options = {}) {
       return;
     }
     if (res && !res.conflict) {
-      showToast('폐기 거부: unknown', 'error', 2800);
+      showToast('폐기 결과를 확인하지 못했습니다', 'error', 2800);
     }
   }
 
@@ -1775,7 +1773,7 @@ export function createWorkerView(mount_element, options = {}) {
    *
    * @param {string} bead_id
    * @param {string} operation_id
-   * @param {{ kind?: string, last_error: string }} operation
+   * @param {{ kind?: string }} operation
    */
   async function abandonDiscard(bead_id, operation_id, operation) {
     if (!transport || !bead_id || !operation_id) {
@@ -1805,17 +1803,7 @@ export function createWorkerView(mount_element, options = {}) {
       );
       adopt(res);
     }
-    if (res && res.abandoned === true) {
-      showToast(discardAbandonCompletionMessage(operation), 'success', 5000);
-      return;
-    }
-    if (res && res.reason) {
-      showToast(`폐기 포기 거부: ${res.reason}`, 'error', 2800);
-      return;
-    }
-    if (res && !res.conflict) {
-      showToast('폐기 포기 거부: unknown', 'error', 2800);
-    }
+    showUnsettled(res, '폐기 포기');
   }
 
   /**
@@ -4414,10 +4402,7 @@ export function createWorkerView(mount_element, options = {}) {
       void abandonDiscard(
         discardAbandonBtn.dataset.beadId || '',
         discardAbandonBtn.dataset.operationId || '',
-        {
-          kind: discardAbandonBtn.dataset.operationKind || '',
-          last_error: discardAbandonBtn.dataset.lastError || ''
-        }
+        { kind: discardAbandonBtn.dataset.operationKind || '' }
       );
       return;
     }
@@ -4497,10 +4482,7 @@ export function createWorkerView(mount_element, options = {}) {
         void abandonDiscard(
           bead_id,
           tile_discard_abandon.dataset.operationId || '',
-          {
-            kind: tile_discard_abandon.dataset.operationKind || '',
-            last_error: tile_discard_abandon.dataset.lastError || ''
-          }
+          { kind: tile_discard_abandon.dataset.operationKind || '' }
         );
       }
       return;

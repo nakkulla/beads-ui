@@ -23,6 +23,8 @@ const REASONS = {
   slots_full: '실행 자리 대기 중',
   serial_lane_occupied: '직렬 레인 실행 자리 대기 중',
   serial_lane_not_head: '직렬 레인 순서 대기 중',
+  process_unconfirmed:
+    '이 작업 폴더를 쓰던 프로세스의 종료가 확인되지 않음 · 강제 조작의 지금 시작으로 풀립니다',
   cpu_wait: 'CPU 여유 대기 중',
   prerequisite_unmet: '선행 작업 대기 중',
   prior_window_active: '이전 창 종료 대기 중',
@@ -198,15 +200,20 @@ export function createLaunchRequests(refresh) {
       if (ok === false) {
         window.clearTimeout(row.timer);
         row.notice = {
-          label: action + ' 거절',
-          detail: REASONS[result.reason] || '대기열과 실행 조건을 확인하세요',
+          label: action + ' 못 함',
+          // A forced retry says which step failed; every other refusal is a
+          // condition the queue still holds.
+          detail:
+            result.force?.line ||
+            REASONS[result.reason] ||
+            '대기열과 실행 조건을 확인하세요',
           busy: false
         };
       } else if (ok === true && !row.checked) {
         window.clearTimeout(row.timer);
         row.notice = {
           label: action + ' 요청 접수',
-          detail: STAGES.checking,
+          detail: result.force?.line || STAGES.checking,
           busy: false
         };
         row.timer = window.setTimeout(() => check(row), 30000);
@@ -223,7 +230,7 @@ export function createLaunchRequests(refresh) {
       } else {
         window.clearTimeout(row.timer);
         row.notice = {
-          label: action + ' 거절',
+          label: action + ' 못 함',
           detail: '연결과 실행 권한을 확인하세요',
           busy: false
         };

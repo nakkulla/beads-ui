@@ -1,56 +1,193 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import { createActionFeedback } from './action-feedback.js';
+import { actingAs, createActionFeedback } from './action-feedback.js';
 
 afterEach(() => {
   vi.useRealTimers();
   document.body.replaceChildren();
 });
 
-test.each([
-  ['condition_wait', false, ''],
-  ['failed', false, ''],
-  ['unknown', false, ''],
-  ['refused', false, '요청 거절'],
-  ['conflict', false, '다른 변경'],
-  ['pending', true, ''],
-  ['succeeded', true, '']
-])(
-  'releases cleanup retry for %s without repeating the request',
-  async (outcome, retried, message) => {
-    const feedback = createActionFeedback(
-      () => '/one',
-      () => true
-    );
-    const send = vi.fn(async () => ({
-      outcome: outcome === 'conflict' ? undefined : outcome,
-      conflict: outcome === 'conflict',
-      retried,
-      pending: outcome === 'pending',
-      reason: retried ? null : 'deploy'
-    }));
-    const submit = feedback.wrap(send);
-    const button = document.createElement('button');
-    document.body.append(button);
-    button.onclick = () => {
-      void submit('worker-cleanup-retry', {
-        bead_id: 'a',
-        expected_revision: 1
-      });
-    };
+/** The operation a queued request stands behind. */
+const RUNNING = { operation_id: 'op-1', generation: 'run-2', kind: 'deploy' };
 
-    button.click();
-    button.click();
+/**
+ * Click one existing button whose reply carries this forced result.
+ *
+ * @param {Record<string, any>} result
+ * @param {Record<string, any>} [reply]
+ */
+function requestCleanup(result, reply = {}) {
+  const feedback = createActionFeedback(
+    () => '/one',
+    () => true
+  );
+  /** @type {import('vitest').Mock<(type: string, body?: any) => Promise<any>>} */
+  const send = vi.fn(async () => ({
+    queue: { revision: 7 },
+    force: {
+      target: { kind: 'cleanup', bead_id: 'a' },
+      action: 'run',
+      pin: null,
+      waiting_for: null,
+      ...result
+    },
+    ...reply
+  }));
+  const submit = feedback.wrap(send);
+  const host = document.createElement('section');
+  host.id = 'worker-root';
+  host.innerHTML =
+    '<div class="worker-mini" data-bead-id="a"><div class="worker-mini__body"></div><button class="worker-mini__retry">정리 재시도</button></div>';
+  document.body.append(host);
+  const button = /** @type {HTMLButtonElement} */ (
+    host.querySelector('button')
+  );
+  button.onclick = () => {
+    void submit('worker-cleanup-retry', {
+      bead_id: 'a',
+      expected_revision: 1
+    });
+  };
+  button.click();
+  return { feedback, host, button, send };
+}
+
+/** @param {HTMLElement} host */
+function lineOf(host) {
+  return host.querySelector('[role=status]')?.textContent ?? '';
+}
+
+test.each([
+  ['applied', '실행 중이던 시도 1개를 끝내고 완료로 내렸습니다'],
+  ['started', '시작했습니다'],
+  ['failed', '실패 · read:pr · gh_unavailable']
+])(
+  'shows the server line of a request that ended %s',
+  async (outcome, line) => {
+    const { host, button } = requestCleanup({ outcome, line });
+
     await Promise.resolve();
 
-    expect(send).toHaveBeenCalledTimes(1);
+    expect(lineOf(host)).toBe(line);
     expect(button.hasAttribute('aria-busy')).toBe(false);
-    if (message) {
-      expect(document.body.textContent).toContain(message);
-    } else {
-      expect(document.body.textContent).toBe('');
-    }
   }
 );
+
+test('keeps the failed step and reason until the next click', async () => {
+  vi.useFakeTimers();
+  const { host } = requestCleanup({
+    outcome: 'failed',
+    line: '실패 · read:pr · gh_unavailable'
+  });
+  await Promise.resolve();
+
+  vi.advanceTimersByTime(60_000);
+
+  expect(lineOf(host)).toBe('실패 · read:pr · gh_unavailable');
+});
+
+test('takes an applied line away once it was readable', async () => {
+  vi.useFakeTimers();
+  const { host } = requestCleanup({
+    outcome: 'applied',
+    line: '정리를 마쳤습니다'
+  });
+  await Promise.resolve();
+
+  vi.advanceTimersByTime(5_000);
+
+  expect(lineOf(host)).toBe('');
+});
+
+test('puts the line on the screen when the request took its own card away', async () => {
+  const { host } = requestCleanup({
+    outcome: 'applied',
+    line: '완료로 내렸습니다'
+  });
+  await Promise.resolve();
+
+  host.replaceChildren();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  expect(document.querySelector('.toast')?.textContent).toBe(
+    '완료로 내렸습니다'
+  );
+});
+
+test('ends the run a queued request stands behind and goes on', async () => {
+  const { feedback, host, send } = requestCleanup({
+    outcome: 'queued',
+    line: '앞선 작업이 끝나면 실행',
+    waiting_for: RUNNING
+  });
+  await Promise.resolve();
+  feedback.snapshot('/one', { revision: 9 });
+  const waiting = lineOf(host);
+  send.mockResolvedValueOnce({
+    outcome: 'started',
+    line: '실행 중이던 배포를 끝내고 시작했습니다',
+    queue: { revision: 11 }
+  });
+
+  /** @type {HTMLButtonElement} */ (
+    host.querySelector('.action-feedback .op-btn')
+  ).click();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(waiting).toBe('앞선 작업이 끝나면 실행 끝내고 지금 진행');
+  expect(send).toHaveBeenLastCalledWith('worker-force', {
+    request_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+    target: { kind: 'cleanup', bead_id: 'a' },
+    action: 'run',
+    actor: { kind: 'click' },
+    interrupt: true,
+    pin: { operation_id: 'op-1', generation: 'run-2' },
+    expected_revision: 9
+  });
+  expect(lineOf(host)).toBe('실행 중이던 배포를 끝내고 시작했습니다');
+});
+
+test('offers nothing to end when a request waits for its own run', async () => {
+  const { host } = requestCleanup({
+    outcome: 'queued',
+    line: '차례가 오면 실행',
+    waiting_for: { ...RUNNING, own: true }
+  });
+
+  await Promise.resolve();
+
+  expect(lineOf(host)).toBe('차례가 오면 실행');
+  expect(host.querySelector('.action-feedback .op-btn')).toBeNull();
+});
+
+test('asks for a new choice when the target changed under the click', async () => {
+  const { host } = requestCleanup({}, { force: undefined, conflict: true });
+
+  await Promise.resolve();
+
+  expect(lineOf(host)).toContain('다른 변경');
+});
+
+test('writes a dialog result beside the control that opened the dialog', async () => {
+  const feedback = createActionFeedback(
+    () => '/one',
+    () => true
+  );
+  const submit = feedback.wrap(async () => ({
+    outcome: 'applied',
+    line: 'Worker 기록을 모두 치웠습니다'
+  }));
+  const opener = document.createElement('button');
+  document.body.append(opener);
+
+  await actingAs(opener, () =>
+    submit('worker-force', { target: { kind: 'bead', bead_id: 'a' } })
+  );
+
+  expect(opener.nextElementSibling?.textContent).toBe(
+    'Worker 기록을 모두 치웠습니다'
+  );
+});
 
 /** @param {Record<string, unknown>} reply */
 function requestPause(reply) {
@@ -124,7 +261,7 @@ test.each([
 test.each([
   ['failed', 'signal_failed', '일시정지 실패'],
   ['signaled', 'hub_window_unconfirmed', '결과를 확인하지 못했습니다'],
-  ['signaled', 'no_session_id', '요청 거절']
+  ['signaled', 'no_session_id', '처리하지 못했습니다 · no_session_id']
 ])(
   'reports the pause outcome for %s / %s without leaving the button busy',
   async (phase, reason, message) => {
@@ -182,7 +319,7 @@ test('feedback lifetime confirms a disconnected pause with the first matching re
   expect(send).toHaveBeenCalledTimes(1);
 });
 
-test('feedback lifetime follows the same attempt across a replacement and keeps explicit refusal visible', async () => {
+test('feedback lifetime follows the same attempt across a replacement and keeps what did not happen visible', async () => {
   const feedback = createActionFeedback(
     () => '/one',
     () => false
@@ -218,9 +355,9 @@ test('feedback lifetime follows the same attempt across a replacement and keeps 
   finish({ paused: false, reason: null });
   await Promise.resolve();
 
-  expect(host.firstElementChild?.textContent).not.toMatch(/요청 중|거절/);
+  expect(host.firstElementChild?.textContent).not.toMatch(/요청 중|못했습니다/);
   expect(busy).toBe('true');
-  expect(host.lastElementChild?.textContent).toContain('거절');
+  expect(host.lastElementChild?.textContent).toContain('처리하지 못했습니다');
 });
 
 test('coalesces the same edit while allowing another value and an independent repository', async () => {
@@ -259,7 +396,7 @@ test('coalesces the same edit while allowing another value and an independent re
   expect(send).toHaveBeenCalledTimes(3);
   expect(input.getAttribute('aria-busy')).not.toBe('true');
   expect(document.body.textContent).toContain('저장됨');
-  expect(document.body.textContent).not.toContain('거절');
+  expect(document.body.textContent).not.toContain('못했습니다');
 });
 
 test('reads once after a missing acknowledgment and accepts a late reply without replaying the write', async () => {

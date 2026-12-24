@@ -478,19 +478,6 @@ export function discardAbandonConfirmationMessage(bead_id, operation) {
 }
 
 /**
- * Preserve why a failed discard was abandoned after its active projection
- * disappears from the card.
- *
- * @param {{ kind?: string, last_error: string }} operation
- * @returns {string}
- */
-export function discardAbandonCompletionMessage(operation) {
-  return operation.kind === 'stale_work_backup_fresh'
-    ? `백업 포기됨 · 기존 작업은 그대로 남습니다 (원인: ${operation.last_error})`
-    : `폐기 포기됨 · 폐기는 수행되지 않았습니다 (원인: ${operation.last_error})`;
-}
-
-/**
  * Preserve the terminal recovery receipt in the success toast after the
  * completed operation leaves every queue lane and active snapshot projection.
  *
@@ -785,7 +772,6 @@ function discardActionsTemplate(item, resolve_el = '') {
         data-bead-id=${item.id}
         data-operation-id=${discard.operation.operation_id}
         data-operation-kind=${discard.operation.kind || ''}
-        data-last-error=${discard.error || ''}
         title=${discard.abandon.title}
       >
         ${discard.abandon.label}

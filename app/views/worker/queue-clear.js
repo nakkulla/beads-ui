@@ -69,7 +69,7 @@ export function queueClearButton(
           continue;
         }
         results.push(
-          `${name} · 실패 (${res?.conflict ? '대기열 변경' : res ? '요청 거절' : '연결 실패'})`
+          `${name} · 실패 (${res?.conflict ? '대기열 변경' : res ? '처리하지 못함' : '연결 실패'})`
         );
       } catch {
         results.push(`${name} · 연결 실패 (결과 미확인)`);

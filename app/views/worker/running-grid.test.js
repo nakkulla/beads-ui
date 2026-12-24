@@ -4733,9 +4733,8 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
     expect([
       button.dataset.operationId,
       button.dataset.operationKind,
-      button.dataset.lastError,
       button.textContent?.trim()
-    ]).toEqual(['op-1', 'discard', 'dirty_submodule', '폐기 포기']);
+    ]).toEqual(['op-1', 'discard', '폐기 포기']);
   });
 
   test('draws no abandon button while the discard is still running', () => {

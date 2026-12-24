@@ -94,6 +94,19 @@ describe('forced discard', () => {
     expect(processes.size).toBe(0);
   });
 
+  test('names the backup in the line, because the row is gone by then', async () => {
+    const { force } = discardFixture({ queue: RUNNING_WITHOUT_IDENTITY });
+
+    const answer = await force(
+      { kind: 'attempt', attempt_id: 'UI-1-1' },
+      'discard'
+    );
+
+    expect(answer.line).toContain('폐기했습니다');
+    expect(answer.line).toContain('백업 /archive/UI-1');
+    expect(answer.line).toContain(`원본 PR ${DISCARD_PR_URL}`);
+  });
+
   test('discards an attempt that left no worktree or branch behind', async () => {
     const { force, beads } = discardFixture({
       present: false,
@@ -157,6 +170,9 @@ describe('forced abandon and finish of a discard', () => {
     const answer = await force(DISCARD, 'abandon');
 
     expect(answer.outcome).toBe('applied');
+    expect(answer.line).toBe(
+      '폐기를 포기했습니다 · 끝난 단계는 되돌리지 않았습니다: pr_closed'
+    );
     expect(stepsOf(answer)).toEqual(['abandon:discard discard-1 → ok']);
     expect(queue().discard_operations['discard-1']).toMatchObject({
       phase: 'abandoned',

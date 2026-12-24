@@ -15,7 +15,6 @@ import {
   blockedSummary,
   blockedSummaryTemplate,
   candidateCard,
-  discardAbandonCompletionMessage,
   discardAbandonConfirmationMessage,
   discardCompletionMessage,
   discardConfirmationMessage,
@@ -3325,29 +3324,17 @@ describe('discard receipts', () => {
   test.each([
     [
       {},
-      'UI-x1: 실패한 폐기 작업을 포기합니다. 백업과 폐기는 수행되지 않았고 bead는 폐기 이전 상태로 돌아갑니다. 계속할까요?',
-      '폐기 포기됨 · 폐기는 수행되지 않았습니다 (원인: archive_failed)'
+      'UI-x1: 실패한 폐기 작업을 포기합니다. 백업과 폐기는 수행되지 않았고 bead는 폐기 이전 상태로 돌아갑니다. 계속할까요?'
     ],
     [
       { kind: 'stale_work_backup_fresh' },
-      'UI-x1: 실패한 백업 작업을 포기합니다. 백업은 만들어지지 않았고 기존 작업은 그대로 남습니다. 계속할까요?',
-      '백업 포기됨 · 기존 작업은 그대로 남습니다 (원인: archive_failed)'
+      'UI-x1: 실패한 백업 작업을 포기합니다. 백업은 만들어지지 않았고 기존 작업은 그대로 남습니다. 계속할까요?'
     ]
-  ])(
-    'shares exact abandon confirmation and completion wording',
-    (operation, confirmation, completion) => {
-      const input = { ...operation, last_error: 'archive_failed' };
+  ])('shares exact abandon confirmation wording', (operation, confirmation) => {
+    const message = discardAbandonConfirmationMessage('UI-x1', operation);
 
-      const confirmation_message = discardAbandonConfirmationMessage(
-        'UI-x1',
-        input
-      );
-      const completion_message = discardAbandonCompletionMessage(input);
-
-      expect(confirmation_message).toBe(confirmation);
-      expect(completion_message).toBe(completion);
-    }
-  );
+    expect(message).toBe(confirmation);
+  });
 
   test('uses the shared state-specific confirmation wording', () => {
     expect(discardConfirmationMessage('UI-x1', 'unmerged')).toContain(

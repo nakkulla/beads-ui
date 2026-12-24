@@ -1046,7 +1046,13 @@ describe('worker attempt route refusal', () => {
       await handleWorkerAttemptResume(socket, {
         id: 'resume-route',
         type: 'worker-attempt-resume',
-        payload: { attempt_id: 'route-prior', expected_revision: revision }
+        // A click with a choice of its own is answered as asked; a plain one
+        // goes on through the force handler.
+        payload: {
+          attempt_id: 'route-prior',
+          expected_revision: revision,
+          instructions: '이어서 진행'
+        }
       });
 
       const payload = JSON.parse(socket.send.mock.calls[0][0]).payload;
@@ -1517,7 +1523,7 @@ describe('decorateQueue persisted blocker owners (UI-yue8 §6.2)', () => {
 });
 
 describe('✕ withdrawal and [지금 재시도] ops (2026-10-01 stall-reconcile)', () => {
-  test('records a discard refusal before any operation exists', async () => {
+  test('records the discard of a row without an attempt that did not begin', async () => {
     const socket = /** @type {any} */ ({ send: vi.fn() });
     setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
     const store = getWorkerRuntime().queueStore;
@@ -1534,7 +1540,10 @@ describe('✕ withdrawal and [지금 재시도] ops (2026-10-01 stall-reconcile)
     await handleWorkerDiscard(socket, {
       id: 'discard-withdrawn',
       type: 'worker-discard',
-      payload: { bead_id: 'UI-9', attempt_id: 'w1', expected_revision: 0 }
+      payload: {
+        bead_id: 'UI-9',
+        expected_revision: store.snapshot(WS).revision
+      }
     });
 
     expect(replyOf(socket).payload).toMatchObject({
@@ -1547,7 +1556,7 @@ describe('✕ withdrawal and [지금 재시도] ops (2026-10-01 stall-reconcile)
       expect.objectContaining({
         bead_id: 'UI-9',
         kind: 'user_action',
-        summary: '[폐기] 클릭 · 거부: attempt_settling'
+        summary: '[폐기] 클릭 · 실패: attempt_settling'
       })
     );
   });
@@ -1588,9 +1597,9 @@ describe('✕ withdrawal and [지금 재시도] ops (2026-10-01 stall-reconcile)
     });
   });
 
-  test('carries a withdrawal refusal reason back to the client', async () => {
+  test('carries the reason back when nothing could end the attempt', async () => {
     const socket = attachedSocket({
-      withdraw: vi.fn(async () => ({ ok: false, reason: 'parked' }))
+      withdraw: vi.fn(async () => ({ ok: false, reason: 'attempt_not_found' }))
     });
 
     await handleWorkerAttemptWithdraw(socket, {
@@ -1601,7 +1610,8 @@ describe('✕ withdrawal and [지금 재시도] ops (2026-10-01 stall-reconcile)
 
     expect(replyOf(socket).payload).toMatchObject({
       withdrawn: false,
-      reason: 'parked'
+      reason: 'target_unknown',
+      force: { outcome: 'failed' }
     });
   });
 

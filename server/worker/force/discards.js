@@ -39,20 +39,57 @@ function driven(result) {
   };
 }
 
+/** @type {Readonly<Record<string, string>>} */
+const PENDING_WORDS = Object.freeze({
+  merged_revert: '되돌리는 PR의 병합을 기다립니다',
+  hub_close_wait: '세션 창이 닫히기를 기다립니다'
+});
+
+/**
+ * Add what is left of a discard to the result line. The row a person clicked
+ * is gone by then, so the line is the one place that still names the backup.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {Record<string, unknown>} data
+ * @returns {'applied'|'started'}
+ */
+function reportDiscard(ctx, run, data) {
+  if (data.pending) {
+    run.note(PENDING_WORDS[String(data.pending)] ?? String(data.pending));
+    return 'started';
+  }
+  const operation = /** @type {any} */ (
+    ctx.store.snapshot(ctx.workspace).discard_operations[
+      String(data.operation_id ?? ctx.request.target.operation_id)
+    ]
+  );
+  for (const [name, value] of [
+    ['백업', operation?.backup?.path],
+    ['원본 PR', operation?.original_pr?.url],
+    ['되돌리는 PR', operation?.revert_pr?.url]
+  ]) {
+    if (typeof value === 'string' && value) {
+      run.note(`${name} ${value}`);
+    }
+  }
+  return 'applied';
+}
+
 /**
  * @param {ForceContext} ctx
  * @param {ForceRun} run
  * @param {string} operation_id
  */
 export async function abandonDiscard(ctx, run, operation_id) {
-  await run.step(`abandon:discard ${operation_id}`, async () => {
+  return await run.step(`abandon:discard ${operation_id}`, async () => {
     const result = await coordinatorOf(ctx).forceAbandon(operation_id);
     if (!result.ok) {
       throw new ForceFailure(result.reason ?? 'abandon_failed');
     }
     return result.already
       ? { result: 'skipped', reason: 'already_ended' }
-      : undefined;
+      : { data: { done: result.done } };
   });
 }
 
@@ -61,7 +98,15 @@ export async function abandonDiscard(ctx, run, operation_id) {
  * @param {ForceRun} run
  */
 export async function abandonDiscardOperation(ctx, run) {
-  await abandonDiscard(ctx, run, ctx.request.target.operation_id ?? '');
+  const { data } = await abandonDiscard(
+    ctx,
+    run,
+    ctx.request.target.operation_id ?? ''
+  );
+  const done = /** @type {string[]|undefined} */ (data.done) ?? [];
+  if (done.length > 0) {
+    run.note(`끝난 단계는 되돌리지 않았습니다: ${done.join(', ')}`);
+  }
 }
 
 /**
@@ -79,7 +124,7 @@ export async function finishDiscardOperation(ctx, run) {
         : driven(result);
     }
   );
-  return data.pending ? 'started' : 'applied';
+  return reportDiscard(ctx, run, data);
 }
 
 /**
@@ -111,5 +156,5 @@ export async function discardAttempt(ctx, run) {
       await coordinatorOf(ctx).forceDiscard({ bead_id, attempt_id: source })
     )
   );
-  return data.pending ? 'started' : 'applied';
+  return reportDiscard(ctx, run, data);
 }
