@@ -17,7 +17,7 @@ import { discardOperationActive } from '../discard-phase.js';
 import { observedReviewReceiptState } from '../merge-gate.js';
 import { isBeadlessRowKey, repoOperationRowKey } from '../resolve-session.js';
 import { cleanupStepOf, executionScope, liveExecutions } from './executions.js';
-import { coveredActions, forceExit } from './exits.js';
+import { coveredActions, forceExit, operationTakes } from './exits.js';
 import { currentOperation } from './repo-operations.js';
 import { attemptsOf, startable, waitingSeat } from './targets.js';
 
@@ -424,7 +424,9 @@ function conversationOptions(facts, row) {
  */
 function operationOptions(facts, operation_id, operation, bead_id) {
   const about = operationName(operation_id, operation);
-  const actions = coveredActions('repo_operation_state', operation.state) ?? [];
+  const actions = (
+    coveredActions('repo_operation_state', operation.state) ?? []
+  ).filter((action) => operationTakes(operation, action));
   const results = new Set(['pass', 'fail', 'skip']);
   return bead_id === null
     ? offer(facts, about, { kind: 'repo_operation', operation_id }, actions)

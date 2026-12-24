@@ -16,10 +16,11 @@ import { WAIVABLE_REVIEW_HOLDS } from './review-waiver.js';
  * @property {ReadonlyArray<string>} skips - The ordinary conditions skipped,
  * echoed in the response as `skipped_checks`.
  * @property {'pr'} [pin] - The caller must name the PR and commit it saw.
- * @property {'bead'|'operation'|'repository'|'cleanup'} [waits_for] - Whose
- * running verify, deploy or job the request stands behind (spec §2): this
- * Bead's, this operation, the repository's one execution slot, or whichever of
- * those the stopped cleanup step needs. Absent when it waits for none.
+ * @property {'bead'|'operation'|'repository'|'cleanup'|'pre_merge_verify'} [waits_for] -
+ * Whose running verify, deploy or job the request stands behind (spec §2): this
+ * Bead's, this operation, the repository's one execution slot, whichever of
+ * those the stopped cleanup step needs, or the verification of the Bead's open
+ * PR. Absent when it waits for none.
  * @property {'always'} [reason] - A reason is required from every caller, not
  * only from a session.
  * @property {false} [ui] - Never offered in the window.
@@ -180,7 +181,7 @@ export const FORCE_EXITS = Object.freeze({
     merge: {
       label: '머지',
       description:
-        '리뷰·공유 스펙·실행 기록 보류와 머지 전 검증을 건너뛰고 병합합니다. GitHub가 거절하면 병합하지 않습니다.',
+        '리뷰·공유 스펙·실행 기록 보류와 머지 전 검증 결과를 건너뛰고 병합합니다. 이 PR의 검증이 돌고 있으면 끝난 뒤 병합합니다. GitHub가 거절하면 병합하지 않습니다.',
       skips: [
         'review_receipt',
         'shared_spec',
@@ -192,7 +193,8 @@ export const FORCE_EXITS = Object.freeze({
         'discard_in_progress',
         'merge_shelved'
       ],
-      pin: 'pr'
+      pin: 'pr',
+      waits_for: 'pre_merge_verify'
     },
     settle: {
       label: '완료로 내리기',
@@ -407,6 +409,15 @@ export const FORCE_COVERAGE = Object.freeze({
       cancelled: ENDED_OPERATION
     }
   },
+  // A verification before the merge cannot be left out: [머지] goes past it
+  // instead (ADR UI-lwxx-2). Its result can still be fixed.
+  verify_stage: {
+    target: 'repo_operation',
+    values: {
+      pre_merge: ['run', 'pass', 'fail', 'cancel'],
+      post_merge: LIVE_OPERATION
+    }
+  },
   repo_operation_hold: {
     target: 'repo_operation',
     values: {
@@ -559,6 +570,26 @@ export function forceExit(kind, action) {
   return actions && Object.hasOwn(actions, String(action))
     ? actions[String(action)]
     : null;
+}
+
+/**
+ * Whether a repository operation takes an action whatever its state. An action
+ * on something else than the operation is not its to refuse. The request, the
+ * exit itself and the 강제 조작 창 all ask here.
+ *
+ * @param {{ kind: string, verify_stage?: string }} operation
+ * @param {ForceAction} action
+ */
+export function operationTakes(operation, action) {
+  const staged =
+    operation.kind === 'verify'
+      ? coveredActions('verify_stage', operation.verify_stage)
+      : null;
+  return (
+    staged === null ||
+    !LIVE_OPERATION.includes(action) ||
+    staged.includes(action)
+  );
 }
 
 /**

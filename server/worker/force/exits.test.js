@@ -37,6 +37,7 @@ const OWNED_VOCABULARIES = [
   ['attempt_cause', CLASSIFIED_ATTEMPT_CAUSES],
   ['repo_operation_kind', REPO_OPERATION_KINDS],
   ['repo_operation_state', REPO_OPERATION_STATES],
+  ['verify_stage', ['pre_merge', 'post_merge']],
   ['repo_operation_hold', REPO_OPERATION_HOLDS],
   ['repo_operation_cancellation', REPO_OPERATION_CANCELLATIONS],
   ['cleanup_step', CLEANUP_STEPS],

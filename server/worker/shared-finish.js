@@ -232,10 +232,13 @@ export async function sharedLandingEvidence(input) {
     if (evidence.state === 'succeeded' && op.state === 'succeeded') {
       deploy = 'repo-op:' + evidence.operation_id;
     } else {
-      // A covering run can prove success, but a skip belongs only to its PR and run.
+      // A covering run can prove success, but a skip belongs only to its PR and
+      // run. One a person forced proves nothing to the shared design: its
+      // acceptance waits for a real run (ADR UI-lwxx-2).
       const pin = op.pr_skips?.[bead_id];
       requireShared(
-        evidence.state === 'failed' &&
+        !op.forced_subjects?.[bead_id] &&
+          evidence.state === 'failed' &&
           evidence.operation_id === exact.operation_id &&
           stopped(op) &&
           isFailureSkip(pin) &&

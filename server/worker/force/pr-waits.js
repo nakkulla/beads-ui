@@ -67,11 +67,13 @@ export function mergeVerdict(queue, follow) {
 
 /**
  * Merge the PR the caller named, past every hold of the Worker itself. The
- * pin is read before anything is cleared, right before the merge is queued,
- * and by the queue again before it calls GitHub.
+ * pin is read before anything is cleared and again after every wait, right
+ * before the merge is queued, and by the queue once more before it calls
+ * GitHub.
  *
- * A verification running for this row is neither waited for nor ended: the
- * merge does not use its result.
+ * A verification running for this PR is waited for, or ended when the caller
+ * named that run (spec §2). What it answers is passed over: the merge does not
+ * use its result.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
@@ -81,21 +83,34 @@ export async function mergePr(ctx, run) {
   const bead_id = /** @type {string} */ (ctx.bead_id);
   const actions = prActionsOf(ctx);
   const pin = pinOf(ctx);
-  const seen = await run.step('check:pr', async () => {
-    const found = await actions.confirmPin(bead_id, pin);
-    if (!found.ok) {
-      throw new ForceFailure(found.reason);
-    }
-    return found.merged
-      ? { reason: 'already_merged', data: { merged: true } }
-      : undefined;
-  });
+  const seen = await run.step(
+    'check:pr',
+    async () => {
+      const found = await actions.confirmPin(bead_id, pin);
+      if (!found.ok) {
+        throw new ForceFailure(found.reason);
+      }
+      return found.merged
+        ? { reason: 'already_merged', data: { merged: true } }
+        : undefined;
+    },
+    // The commit may have moved while the request waited.
+    { stands: () => false }
+  );
   if (seen.data.merged === true) {
     return 'applied';
   }
-  await clearDiscard(ctx, run, bead_id);
-  await clearConversations(ctx, run, bead_id);
-  await endStandingAttempts(ctx, run, bead_id);
+  const queued_before = run.record.steps.some(
+    (step) => step.step === 'merge:pr' && step.result === 'ok'
+  );
+  if (!queued_before) {
+    await waitForTurn(ctx, run);
+    await clearDiscard(ctx, run, bead_id);
+    await clearConversations(ctx, run, bead_id);
+    await endStandingAttempts(ctx, run, bead_id);
+    // The merge gate may have started one meanwhile.
+    await waitForTurn(ctx, run);
+  }
   const merged = await run.step('merge:pr', async () => {
     const target = await actions.forceMergeTarget(bead_id, pin);
     if (!target.ok) {

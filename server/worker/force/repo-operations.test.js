@@ -363,35 +363,42 @@ describe('forced pass', () => {
     expect(queue().done).toHaveLength(2);
   });
 
-  test('keeps the shared acceptance open until a real run covers the commit', async () => {
-    /** @type {any[]} */
-    const accepted = [];
-    vi.spyOn(sharedFinish, 'finishSharedSpec').mockImplementation(
-      async (root, _issue, source) => {
-        accepted.push(
-          typeof source === 'function'
-            ? await source(root, 'main', false)
-            : source
-        );
-        return true;
-      }
-    );
-    const { force, queue, att, beads, exit, workspace } = mergedRows({
-      operations: (repo_id) => ({ dep: deployment(repo_id, TIMED_OUT) })
-    });
-    beads['UI-1'].metadata.shared_spec = { version: 1 };
+  test.each([
+    { action: 'pass', left: TIMED_OUT },
+    { action: 'skip', left: FAILED }
+  ])(
+    'keeps the shared acceptance open after a $action until a real run covers the commit',
+    async ({ action, left }) => {
+      /** @type {any[]} */
+      const accepted = [];
+      vi.spyOn(sharedFinish, 'finishSharedSpec').mockImplementation(
+        async (root, _issue, source) => {
+          accepted.push(
+            typeof source === 'function'
+              ? await source(root, 'main', false)
+              : source
+          );
+          return true;
+        }
+      );
+      const { force, queue, att, beads, exit, workspace } = mergedRows({
+        failed: { reason: 'script_failed', deploy_operation_id: 'dep' },
+        operations: (repo_id) => ({ dep: deployment(repo_id, left) })
+      });
+      beads['UI-1'].metadata.shared_spec = { version: 1 };
 
-    const answer = await force(onOperation('dep'), 'pass');
-    const open = queue().unconfirmed_acceptances['UI-1'];
-    await force(onOperation('dep'), 'run');
-    await exit(0);
-    await att.prActions.rejudgeAcceptances(workspace);
+      const answer = await force(onOperation('dep'), action);
+      const open = queue().unconfirmed_acceptances['UI-1'];
+      await force(onOperation('dep'), 'run');
+      await exit(0);
+      await att.prActions.rejudgeAcceptances(workspace);
 
-    expect(answer.outcome).toBe('applied');
-    expect(open).toMatchObject({ landing: MERGE_SHA });
-    expect(accepted).toHaveLength(1);
-    expect(queue().unconfirmed_acceptances).toEqual({});
-  });
+      expect(answer.outcome).toBe('applied');
+      expect(open).toMatchObject({ landing: MERGE_SHA });
+      expect(accepted).toHaveLength(1);
+      expect(queue().unconfirmed_acceptances).toEqual({});
+    }
+  );
 
   test('finishes a quick_fix that waits on a deployment nobody confirmed', async () => {
     const { force, queue, beads } = mergedRows({
@@ -479,6 +486,39 @@ describe('forced skip', () => {
     expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
     expect(queue().repo_operations.dep.state).toBe('failed');
     expect(runs).toEqual([]);
+  });
+});
+
+describe('a skip of the verification before the merge', () => {
+  test.each([
+    { target: { kind: 'repo_operation', operation_id: 'ver' } },
+    { target: { kind: 'bead', bead_id: 'UI-9', operation_id: 'ver' } },
+    { target: { kind: 'bead', bead_id: 'UI-9' } }
+  ])('is no operation of $target.kind', async ({ target }) => {
+    const { force, queue } = mergedRows({
+      operations: (repo_id) => ({ ver: verification(repo_id, FAILED) })
+    });
+    const before = queue();
+
+    const answer = await force(/** @type {any} */ (target), 'skip');
+
+    expect(answer).toMatchObject({ ok: false, code: 'action_unknown' });
+    expect(queue().revision).toBe(before.revision);
+  });
+
+  test('stays one after the merge', async () => {
+    const { force, queue } = mergedRows({
+      operations: (repo_id) => ({
+        ver: verification(repo_id, { ...FAILED, verify_stage: 'post_merge' })
+      })
+    });
+
+    const answer = await force(onOperation('ver'), 'skip');
+
+    expect(answer.outcome).toBe('applied');
+    expect(queue().repo_operations.ver.forced_subjects?.['UI-9']).toMatchObject(
+      { action: 'skip' }
+    );
   });
 });
 

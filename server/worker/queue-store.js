@@ -19792,8 +19792,9 @@ export function createQueueStore(options = {}) {
           input.bead_ids ??
           operation.subjects.map((subject) => subject.bead_id);
         for (const bead_id of action === 'skip' ? bead_ids : []) {
-          // A settled failure keeps the skip it always had, which the shared
-          // acceptance knows. An unknown result gets the forced mark alone.
+          // A settled failure keeps the skip it always had, which the cleanup
+          // and the coverage of its other Beads read. The forced mark beside
+          // it keeps the shared acceptance from counting on it.
           const pin = cleanupSkip(next, bead_id, operation.repo_id);
           if (pin?.operation_id === operation_id) {
             operation.pr_skips = {

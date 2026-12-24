@@ -90,11 +90,40 @@ function executionOf(operation_id, operation) {
 }
 
 /**
- * What a request may touch: everything of one Bead, one operation, or — for a
- * run, which needs the repository's one execution slot — the repository.
+ * What a request may touch: everything of one Bead, one operation, the
+ * verification of one Bead's open PR, or — for a run, which needs the
+ * repository's one execution slot — the repository.
  *
- * @typedef {{ bead_id: string }|{ operation_id: string }|{ repo_id: string }} ExecutionScope
+ * @typedef {{ bead_id: string }|{ operation_id: string }|{ pr_of: string }|{ repo_id: string }} ExecutionScope
  */
+
+/**
+ * @param {string} operation_id
+ * @param {RepoOperation} operation
+ * @param {ExecutionScope} scope
+ */
+function inScope(operation_id, operation, scope) {
+  /** @param {string} bead_id */
+  const about = (bead_id) =>
+    operation.subjects.some((subject) => subject.bead_id === bead_id);
+  if ('bead_id' in scope) {
+    return about(scope.bead_id);
+  }
+  if ('operation_id' in scope) {
+    return operation_id === scope.operation_id;
+  }
+  if ('pr_of' in scope) {
+    // PRs with the same candidate tree share one run, whose subjects name only
+    // the first of them.
+    return (
+      operation.kind === 'verify' &&
+      operation.verify_stage === 'pre_merge' &&
+      (about(scope.pr_of) ||
+        Object.hasOwn(operation.pr_verifications ?? {}, scope.pr_of))
+    );
+  }
+  return operation.repo_id === scope.repo_id;
+}
 
 /**
  * The executions running in a scope, as the pins that name them.
@@ -107,13 +136,7 @@ export function liveExecutions(att, queue, scope) {
   return Object.entries(queue.repo_operations)
     .filter(
       ([operation_id, operation]) =>
-        ('bead_id' in scope
-          ? operation.subjects.some(
-              (subject) => subject.bead_id === scope.bead_id
-            )
-          : 'operation_id' in scope
-            ? operation_id === scope.operation_id
-            : operation.repo_id === scope.repo_id) &&
+        inScope(operation_id, operation, scope) &&
         operationLive(att, queue, operation_id)
     )
     .map(([operation_id, operation]) => executionOf(operation_id, operation));
@@ -163,6 +186,8 @@ export function executionScope(where, about) {
       return { operation_id: operation_id ?? '' };
     case 'repository':
       return repository;
+    case 'pre_merge_verify':
+      return { pr_of: bead.bead_id };
     case 'cleanup':
       return SCRIPT_STEPS.has(String(cleanupStepOf(queue, bead.bead_id)))
         ? repository

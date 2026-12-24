@@ -229,6 +229,37 @@ describe('operations of one Bead', () => {
   });
 });
 
+describe('operations of a verification', () => {
+  test.each([
+    { stage: 'pre_merge', offered: false },
+    { stage: 'post_merge', offered: true }
+  ])('offer a skip $stage: $offered', ({ stage, offered }) => {
+    const made = keep(
+      createRepoForceFixture({
+        queue: (repo_id) => ({
+          repo_operations: {
+            op: operationRecord({
+              repo_id,
+              kind: 'verify',
+              verify_stage: stage,
+              state: 'queued'
+            })
+          }
+        })
+      })
+    );
+
+    const shown = [
+      ...namesOf(windowOf(made, BEAD)),
+      ...namesOf(windowOf(made, { kind: 'repo_operation', operation_id: 'op' }))
+    ];
+
+    expect(shown.includes('bead.skip')).toBe(offered);
+    expect(shown.includes('repo_operation.skip')).toBe(offered);
+    expect(shown).toContain('repo_operation.pass');
+  });
+});
+
 describe('the run a request would stand behind', () => {
   /** @param {string} state */
   function deployment(state) {

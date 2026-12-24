@@ -252,6 +252,17 @@ const SUBJECTS = {
           : {})
       })
   },
+  verify_stage: {
+    target: OPERATION,
+    make: (value) =>
+      mergedRow({
+        kind: 'verify',
+        verify_stage: value,
+        state: 'failed',
+        failure: FAILURE,
+        ...ENDED
+      })
+  },
   repo_operation_hold: {
     target: OPERATION,
     make: (value) =>

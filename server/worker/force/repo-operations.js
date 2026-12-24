@@ -8,6 +8,7 @@
  *
  * @import { Attempt, Queue, RepoOperation } from '../queue-store.js'
  * @import { ForceContext } from './handler.js'
+ * @import { ForceTarget } from './records.js'
  * @import { ForceRun } from './run.js'
  */
 import { isImplementationAttempt } from '../../../app/utils/active-attempts.js';
@@ -20,6 +21,7 @@ import {
   unconfirmedExecutions,
   waitForTurn
 } from './executions.js';
+import { operationTakes } from './exits.js';
 import { prActionsOf, requireLanding } from './pr-rows.js';
 import { ForceFailure, ForceQueued, within } from './run.js';
 import { attemptsOf, executionGeneration } from './targets.js';
@@ -244,6 +246,10 @@ async function fixResult(ctx, run, operation_id, only) {
   const operation = /** @type {RepoOperation} */ (
     queue.repo_operations[operation_id]
   );
+  if (!operationTakes(operation, action)) {
+    // The Bead went on to another operation while the request waited.
+    throw new ForceFailure('action_unknown');
+  }
   const shared =
     only !== null &&
     operation.subjects.some((subject) => subject.bead_id !== only);
@@ -329,18 +335,21 @@ export async function fixOperation(ctx, run) {
 }
 
 /**
- * The operation a Bead-scoped request means: the one it names, the one the
- * Bead waits on or stopped at, or its newest.
+ * The operation a request on a Bead or an operation means: the one it names,
+ * or the one the Bead waits on or stopped at, or its newest.
  *
- * @param {ForceContext} ctx
- * @param {string} bead_id
+ * @param {Queue} queue
+ * @param {ForceTarget} target
+ * @param {string|null} bead_id
  * @returns {string|null}
  */
-function operationOfBead(ctx, bead_id) {
-  const queue = ctx.store.snapshot(ctx.workspace);
-  const { operation_id } = ctx.request.target;
+export function operationMeant(queue, target, bead_id) {
+  const { operation_id } = target;
   if (operation_id) {
     return currentOperation(queue, operation_id);
+  }
+  if (bead_id === null) {
+    return null;
   }
   const stop = queue.cleanup_failed[bead_id];
   const linked = Object.entries(queue.repo_operations)
@@ -374,7 +383,11 @@ function operationOfBead(ctx, bead_id) {
 export async function fixForBead(ctx, run) {
   const bead_id = /** @type {string} */ (ctx.bead_id);
   const { action } = ctx.request;
-  const operation_id = operationOfBead(ctx, bead_id);
+  const operation_id = operationMeant(
+    ctx.store.snapshot(ctx.workspace),
+    ctx.request.target,
+    bead_id
+  );
   if (operation_id !== null) {
     return fixResult(ctx, run, operation_id, bead_id);
   }

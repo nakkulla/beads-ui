@@ -18,6 +18,7 @@ import {
   createForceFixture,
   operationRecord
 } from './force-fixture.js';
+import { forceWindow } from './window.js';
 
 const PR_URL = 'https://github.com/example/repo/pull/7';
 const ROW = {
@@ -220,6 +221,150 @@ describe('forced merge', () => {
       failure: { step: 'merge:pr', reason: 'target_changed' }
     });
     expect(made.merges).toEqual([]);
+  });
+
+  describe('while the PR is being verified', () => {
+    /**
+     * @param {Record<string, unknown>} [verification]
+     * @param {Record<string, any>} [queue]
+     */
+    const verified = (verification, queue) =>
+      waitingRow({
+        processes: [{ pid: 600, started_at: 100 }],
+        queue: {
+          repo_operations: {
+            ver: operationRecord({
+              kind: 'verify',
+              verify_stage: 'pre_merge',
+              subjects: [{ bead_id: 'UI-1', merged_sha: HEAD_SHA }],
+              target_sha: HEAD_SHA,
+              verify_head_sha: HEAD_SHA,
+              verify_head_shas: [HEAD_SHA],
+              state: 'running',
+              started_at: 100,
+              process_identity: { pid: 600, pgid: 600, started_at: 100 },
+              ...verification
+            })
+          },
+          ...queue
+        }
+      });
+
+    test('waits for the verification and then merges whatever came of it', async () => {
+      const made = verified();
+
+      const answer = await made.force(ROW, 'merge', { pin: PIN });
+      const before = [...made.merges];
+      made.processes.delete(600);
+      await made.handler.drain();
+
+      expect(answer).toMatchObject({
+        outcome: 'queued',
+        waiting_for: { operation_id: 'ver' }
+      });
+      expect(before).toEqual([]);
+      expect(made.merges).toEqual([[7, HEAD_SHA]]);
+    });
+
+    test('waits for one it shares with another PR', async () => {
+      const made = verified({
+        subjects: [{ bead_id: 'UI-9', merged_sha: HEAD_SHA }],
+        pr_verifications: {
+          'UI-1': {
+            pr_url: PR_URL,
+            pr_number: 7,
+            head_sha: HEAD_SHA,
+            at: 100,
+            reason: 'first',
+            base_changed: false
+          }
+        }
+      });
+
+      const answer = await made.force(ROW, 'merge', { pin: PIN });
+
+      expect(answer.outcome).toBe('queued');
+    });
+
+    test('leaves the verification of another PR alone', async () => {
+      const made = verified({
+        subjects: [{ bead_id: 'UI-9', merged_sha: HEAD_SHA }]
+      });
+
+      const answer = await made.force(ROW, 'merge', { pin: PIN });
+
+      expect(answer.outcome).toBe('applied');
+      expect(made.processes.has(600)).toBe(true);
+    });
+
+    test('ends the one the caller named and merges at once', async () => {
+      const made = verified();
+      const { waiting_for } = await made.force(ROW, 'merge', { pin: PIN });
+
+      const answer = await made.force(ROW, 'merge', {
+        interrupt: true,
+        pin: {
+          ...PIN,
+          operation_id: waiting_for.operation_id,
+          generation: waiting_for.generation
+        }
+      });
+
+      expect(answer.outcome).toBe('applied');
+      expect(made.processes.has(600)).toBe(false);
+      expect(made.queue().repo_operations.ver).toMatchObject({
+        state: 'cancelled',
+        cancellation_reason: 'forced_interrupt'
+      });
+      expect(made.merges).toEqual([[7, HEAD_SHA]]);
+    });
+
+    test('merges nothing when the commit moved while it waited', async () => {
+      const made = verified(
+        {},
+        {
+          attempts: {
+            'UI-1-2': attemptRecord({
+              attempt_id: 'UI-1-2',
+              bead_id: 'UI-1',
+              status: 'paused'
+            })
+          }
+        }
+      );
+      await made.force(ROW, 'merge', { pin: PIN, request_id: 'waits-merge' });
+
+      made.prs[7].head_sha = NEXT_HEAD_SHA;
+      made.processes.delete(600);
+      await made.handler.drain();
+
+      expect(made.queue().force_requests['waits-merge']).toMatchObject({
+        outcome: 'failed',
+        failure: { step: 'check:pr', reason: 'target_changed' }
+      });
+      expect(made.merges).toEqual([]);
+      expect(made.queue().attempts['UI-1-2'].status).toBe('paused');
+    });
+
+    test('is offered in the window with the run it would wait for', () => {
+      const made = verified();
+      vi.spyOn(made.runtime.prObservations, 'get').mockReturnValue(
+        /** @type {any} */ ({
+          pr: { number: 7, state: 'OPEN', head_sha: HEAD_SHA }
+        })
+      );
+
+      const { options } = forceWindow(
+        { workspace: made.workspace, runtime: made.runtime, att: made.att },
+        { kind: 'bead', bead_id: 'UI-1' }
+      );
+
+      expect(
+        options
+          .find(({ action }) => action === 'merge')
+          ?.live.map((run) => run.operation_id)
+      ).toEqual(['ver']);
+    });
   });
 
   test('turns a started merge into a failure when GitHub refuses it later', async () => {

@@ -12,8 +12,9 @@
 import { debug } from '../../logging.js';
 import { FORCE_ACTIONS } from './actions.js';
 import { operationLive, unconfirmedExecutions } from './executions.js';
-import { forceExit } from './exits.js';
+import { forceExit, operationTakes } from './exits.js';
 import { mergeVerdict } from './pr-waits.js';
+import { operationMeant } from './repo-operations.js';
 import {
   badForceRequest,
   parseForceRequest,
@@ -423,6 +424,20 @@ export function createForceHandler(deps) {
         'target_unknown',
         `no ${input.target.kind} with that identifier`
       );
+    }
+    if (['repo_operation', 'bead'].includes(input.target.kind)) {
+      const { repo_operations } = store.snapshot(workspace);
+      const meant = operationMeant(
+        store.snapshot(workspace),
+        input.target,
+        located.bead_id
+      );
+      if (meant && !operationTakes(repo_operations[meant], input.action)) {
+        return badForceRequest(
+          'action_unknown',
+          `no forced operation ${input.action} for this ${repo_operations[meant].kind}`
+        );
+      }
     }
     const opened = store.openForceRequest(workspace, {
       ...input,

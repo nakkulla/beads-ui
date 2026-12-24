@@ -9822,15 +9822,19 @@ describe('cleanup retry reruns the failed repo operation (UI-btsr §3.1–§3.3)
     return { world, store, rig, pin, closeShared, accepted };
   }
 
-  test('hands the shared acceptance the skip as its deployment evidence', async () => {
+  test('finishes the row on a forced skip and leaves its shared acceptance unconfirmed', async () => {
     const { world, store, rig, pin, accepted } = await sharedDeployFailedRow();
     const runs = world.start.mock.calls.length;
 
     const result = await skipStoppedRun(rig, store, pin.operation_id);
 
+    const queue = store.snapshot(WS);
     expect(result.ok).toBe(true);
-    expect(accepted).toEqual(['pr-skip:deploy:' + pin.operation_id]);
-    expect(store.snapshot(WS).unconfirmed_acceptances).toEqual({});
+    expect(queue.done.map((row) => row.bead_id)).toEqual([BEAD]);
+    expect(accepted).toEqual([]);
+    expect(queue.unconfirmed_acceptances).toMatchObject({
+      [BEAD]: { landing: MERGED }
+    });
     expect(world.start).toHaveBeenCalledTimes(runs);
   });
 
