@@ -59,6 +59,76 @@ test('feedback lifetime retains the duplicate guard when a wait precedes its ack
   expect(late).toEqual(early);
 });
 
+test.each([
+  [
+    'the scheduler turned a start away',
+    'start',
+    async () => ({ ok: false, reason: 'not_waiting' }),
+    { label: '시작 거절', detail: '더 이상 대기열에 없습니다' }
+  ],
+  [
+    'the request never reached the server',
+    'start',
+    async () => {
+      throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+    },
+    { label: '시작 거절', detail: '연결과 실행 권한을 확인하세요' }
+  ],
+  [
+    'a forced retry really failed',
+    'retry',
+    async () => ({
+      retried: false,
+      reason: 'bd_read_failed',
+      force: {
+        outcome: 'failed',
+        line: '실패 · resume:attempt B-1 · bd_read_failed'
+      }
+    }),
+    {
+      label: '재시도 못 함',
+      detail: '실패 · resume:attempt B-1 · bd_read_failed'
+    }
+  ]
+])('names what happened when %s', async (_name, operation, send, shown) => {
+  const requests = createLaunchRequests();
+
+  await requests.run(root, 'B', /** @type {'start'} */ (operation), send);
+  const current = notice(requests, waiting);
+  requests.clear();
+
+  expect(current).toMatchObject(shown);
+});
+
+test('shows how the forced start ended although the ordinary wait was drawn first', async () => {
+  const requests = createLaunchRequests();
+  /** @type {(value:unknown)=>void} */
+  let finish = () => {};
+  const send = vi.fn().mockReturnValue(
+    new Promise((resolve) => {
+      finish = resolve;
+    })
+  );
+  const pressed = requests.run(root, 'B', 'start', send);
+  const queue = frame(send.mock.calls[0][0], 'waiting');
+  requests.snapshot(root, queue);
+
+  finish({ ok: false, force: { line: '실패 · start:bead B · bead_closed' } });
+  await pressed;
+  requests.snapshot(root, queue);
+  const shown = notice(requests, queue);
+  requests.snapshot(root, { ...waiting, queue: [] });
+  const gone = notice(requests, { ...waiting, queue: [] });
+  requests.clear();
+
+  expect(shown).toEqual({
+    label: '시작 못 함',
+    detail: '실패 · start:bead B · bead_closed',
+    busy: false
+  });
+  expect(gone).toBeUndefined();
+});
+
 test('feedback lifetime replaces a local refusal with a new preparation from another tab', async () => {
   const requests = createLaunchRequests();
   await requests.run(root, 'B', 'start', async () => ({

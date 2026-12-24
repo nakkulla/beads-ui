@@ -3544,7 +3544,7 @@ describe('worker discard coordinator abandonment', () => {
    * Persist one failed operation without driving destructive phases.
    *
    * @param {ReturnType<typeof setup>} env
-   * @param {{ phase?: string, process_identity?: any }} [input]
+   * @param {{ process_identity?: any }} [input]
    */
   function seedFailedOperation(env, input = {}) {
     env.store.createDiscardOperation(workspace, {
@@ -3557,16 +3557,9 @@ describe('worker discard coordinator abandonment', () => {
         source_snapshot: { repo: '/repo', branch: 'UI-1' }
       }
     });
-    if (input.phase && input.phase !== 'requested') {
-      env.store.advanceDiscardOperation(workspace, {
-        operation_id: 'discard-abandon',
-        expected_phase: 'requested',
-        next_phase: input.phase
-      });
-    }
     env.store.failDiscardOperation(workspace, {
       operation_id: 'discard-abandon',
-      expected_phase: input.phase || 'requested',
+      expected_phase: 'requested',
       reason: 'archive_failed'
     });
   }
@@ -3585,8 +3578,8 @@ describe('worker discard coordinator abandonment', () => {
     seedFailedOperation(env, {
       process_identity: { pid: 10, pgid: 10, started_at: 20 }
     });
-    const write = env.store.abandonDiscardOperation.bind(env.store);
-    vi.spyOn(env.store, 'abandonDiscardOperation').mockImplementation(
+    const write = env.store.forceAbandonDiscardOperation.bind(env.store);
+    vi.spyOn(env.store, 'forceAbandonDiscardOperation').mockImplementation(
       (target_workspace, input) => {
         order.push('write');
         return write(target_workspace, input);
@@ -3598,119 +3591,93 @@ describe('worker discard coordinator abandonment', () => {
     });
     env.notifyChanged.mockImplementation(() => order.push('notify'));
 
-    const result = await env.coordinator.abandon('discard-abandon');
+    const result = await env.coordinator.forceAbandon('discard-abandon');
 
     expect(processController.signal).toHaveBeenCalledWith(
       { pid: 10, pgid: 10, started_at: 20 },
       'SIGCONT'
     );
     expect(order).toEqual(['signal', 'write', 'unfence', 'notify']);
-    expect(result).toEqual({
-      ok: true,
-      operation_id: 'discard-abandon',
-      phase: 'abandoned',
-      resume: 'continued'
-    });
+    expect(result).toMatchObject({ ok: true, resume: 'continued' });
   });
 
-  test('leaves the operation unchanged when SIGCONT fails', async () => {
+  test.each([
+    [
+      'gone when no runner remains to resume',
+      { state: 'gone' },
+      { ok: false, state: 'gone' },
+      'gone'
+    ],
+    [
+      'gone when the runner ends before SIGCONT reaches it',
+      { state: 'owned' },
+      { ok: false, state: 'gone' },
+      'gone'
+    ],
+    [
+      'no resume when SIGCONT could not be sent',
+      { state: 'owned' },
+      { ok: false, state: 'unknown', reason: 'signal_failed' },
+      null
+    ],
+    [
+      'no resume when nobody can say whose process it is',
+      { state: 'unknown', reason: 'inspect_failed' },
+      { ok: false, state: 'unknown', reason: 'inspect_failed' },
+      null
+    ]
+  ])('records %s', async (_name, probed, signalled, abandon_resume) => {
     const env = setup({
       processController: {
-        probe: vi.fn(() => ({ state: 'owned' })),
-        signal: vi.fn(() => ({ ok: false, state: 'gone' }))
+        probe: vi.fn(() => probed),
+        signal: vi.fn(() => signalled)
       }
     });
     seedFailedOperation(env, {
       process_identity: { pid: 10, pgid: 10, started_at: 20 }
     });
-    const write = vi.spyOn(env.store, 'abandonDiscardOperation');
 
-    const result = await env.coordinator.abandon('discard-abandon');
+    await env.coordinator.forceAbandon('discard-abandon');
 
-    expect(result).toEqual({ ok: false, reason: 'identity_gone' });
-    expect(write).not.toHaveBeenCalled();
     expect(
       env.store.snapshot(workspace).discard_operations['discard-abandon']
-    ).toMatchObject({ phase: 'requested', last_error: 'archive_failed' });
+    ).toMatchObject({ phase: 'abandoned', abandon_resume });
   });
 
-  test('leaves the operation unchanged when identity is unknown', async () => {
-    const env = setup({
-      processController: {
-        probe: vi.fn(() => ({ state: 'unknown', reason: 'inspect_failed' })),
-        signal: vi.fn()
-      }
+  test('lets the step under way finish and starts no further one', async () => {
+    const env = setup();
+    let finishArchive = () => {};
+    const archived = env.archive.create();
+    env.archive.create.mockClear();
+    env.archive.create.mockReturnValueOnce(
+      /** @type {any} */ (
+        new Promise((resolve) => {
+          finishArchive = () => resolve(archived);
+        })
+      )
+    );
+    const discarding = env.coordinator.discard({
+      bead_id: 'UI-1',
+      attempt_id: 'att-1',
+      expected_revision: env.store.snapshot(workspace).revision
     });
-    seedFailedOperation(env, {
-      process_identity: { pid: 10, pgid: 10, started_at: 20 }
-    });
-    const write = vi.spyOn(env.store, 'abandonDiscardOperation');
+    await vi.waitFor(() => expect(env.archive.create).toHaveBeenCalled());
 
-    const result = await env.coordinator.abandon('discard-abandon');
+    const abandoned = env.coordinator.forceAbandon('discard-1');
+    finishArchive();
+    await discarding;
 
-    expect(result).toEqual({
-      ok: false,
-      reason: 'identity_unknown:inspect_failed'
-    });
-    expect(write).not.toHaveBeenCalled();
-  });
-
-  test('records gone when no runner remains to resume', async () => {
-    const env = setup({
-      processController: {
-        probe: vi.fn(() => ({ state: 'gone' })),
-        signal: vi.fn()
-      }
-    });
-    seedFailedOperation(env, {
-      process_identity: { pid: 10, pgid: 10, started_at: 20 }
-    });
-
-    const result = await env.coordinator.abandon('discard-abandon');
-
-    expect(result.resume).toBe('gone');
+    expect(await abandoned).toMatchObject({ ok: true });
     expect(
-      env.store.snapshot(workspace).discard_operations['discard-abandon']
-    ).toMatchObject({ phase: 'abandoned', abandon_resume: 'gone' });
-  });
-
-  test('rejects an unknown operation', async () => {
-    const env = setup();
-
-    const result = await env.coordinator.abandon('missing');
-
-    expect(result.reason).toBe('operation_not_found');
-  });
-
-  test('rejects an operation outside requested', async () => {
-    const env = setup();
-    seedFailedOperation(env, { phase: 'archiving' });
-
-    const result = await env.coordinator.abandon('discard-abandon');
-
-    expect(result.reason).toBe('phase_not_abandonable');
-  });
-
-  test('rejects an operation without a failure', async () => {
-    const env = setup();
-    env.store.createDiscardOperation(workspace, {
-      expected_revision: env.store.snapshot(workspace).revision,
-      operation: {
-        operation_id: 'discard-abandon',
-        bead_id: 'UI-1',
-        source_snapshot: { repo: '/repo' }
-      }
-    });
-
-    const result = await env.coordinator.abandon('discard-abandon');
-
-    expect(result.reason).toBe('operation_not_failed');
+      env.store.snapshot(workspace).discard_operations['discard-1']
+    ).toMatchObject({ phase: 'abandoned' });
+    expect(env.gh.closePr).not.toHaveBeenCalled();
   });
 
   test('skips abandoned work during recovery', async () => {
     const env = setup();
     seedFailedOperation(env);
-    await env.coordinator.abandon('discard-abandon');
+    await env.coordinator.forceAbandon('discard-abandon');
     env.archive.create.mockClear();
     env.scheduler.fenceDiscardAttempt.mockClear();
 
@@ -3724,7 +3691,7 @@ describe('worker discard coordinator abandonment', () => {
   test('refuses to drive an abandoned operation', async () => {
     const env = setup();
     seedFailedOperation(env);
-    await env.coordinator.abandon('discard-abandon');
+    await env.coordinator.forceAbandon('discard-abandon');
 
     const result = await env.coordinator.drive('discard-abandon');
 
@@ -3734,7 +3701,7 @@ describe('worker discard coordinator abandonment', () => {
   test('creates a new operation after abandonment', async () => {
     const env = setup({ makeOperationId: () => 'discard-next' });
     seedFailedOperation(env);
-    await env.coordinator.abandon('discard-abandon');
+    await env.coordinator.forceAbandon('discard-abandon');
 
     const result = await env.coordinator.discard({
       bead_id: 'UI-1',

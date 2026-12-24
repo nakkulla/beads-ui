@@ -833,6 +833,7 @@ describe('worker/pr-poller — optional verification binding (§5)', () => {
     );
     expect(operations.waitForTerminal).toHaveBeenCalledWith('verify-op', {
       head_sha: SHA,
+      bead_id: 'UI-1',
       timeout_ms: 1000
     });
     expect(observations.get('/ws', 'UI-1')?.verify).toMatchObject({

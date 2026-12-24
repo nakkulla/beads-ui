@@ -12,6 +12,7 @@ import { debug } from '../logging.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
 import {
   announceWorkerSessionInquiry,
+  forceWorker,
   reconcileWorkerRepoOperations,
   workerAttached,
   workerLaunchFeedback,
@@ -349,13 +350,22 @@ export function workerQueueGetHandler(req, res) {
     res.status(400).json({ ok: false, error: 'bad_request' });
     return;
   }
+  res.set('Cache-Control', 'no-store');
+  res.status(200).json({ ok: true, ...sessionQueueView(workspace_key) });
+}
+
+/**
+ * The queue a session reads and the queue a force request answers with
+ * (worker-force-api §1): one projection, so the two never disagree.
+ *
+ * @param {string} workspace_key
+ */
+function sessionQueueView(workspace_key) {
   const queue = getWorkerRuntime().queueStore.snapshot(workspace_key);
   const coordinator = workerRepoOperationCoordinator(workspace_key);
   const cards = coordinator?.deployCards(queue);
   const launch_feedback = workerLaunchFeedback(workspace_key, queue);
-  res.set('Cache-Control', 'no-store');
-  res.status(200).json({
-    ok: true,
+  return {
     revision: queue.revision,
     auto_position: true,
     queue_actions: 1,
@@ -368,7 +378,44 @@ export function workerQueueGetHandler(req, res) {
     attempts: projectAttempts(queue),
     ...(cards && Object.keys(cards).length ? { deploy_cards: cards } : {}),
     repo_operations: coordinator?.cancellationTargets(queue) ?? []
-  });
+  };
+}
+
+/**
+ * POST /api/worker/force (worker-force-api §1).
+ *
+ * Body `{ request_id, root_dir, target, action, actor, reason?, pin?,
+ * interrupt?, path?, value? }`. A request that is itself wrong is a 400 with
+ * its `code`; everything else is a 200 whose `outcome` says what happened. A
+ * click is accepted over the WebSocket only.
+ *
+ * @param {Request} req
+ * @param {Response} res
+ */
+export async function workerForceHandler(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const body = /** @type {any} */ (req.body || {});
+  const workspace = workspaceKeyOf(body.root_dir);
+  if (workspace === null) {
+    res.status(400).json({
+      ok: false,
+      error: 'bad_request',
+      code: 'workspace_unknown',
+      message: 'root_dir is not a registered workspace'
+    });
+    return;
+  }
+  const answer = await forceWorker(workspace, body, 'rest');
+  if (!answer.ok) {
+    res.status(400).json({
+      ok: false,
+      error: 'bad_request',
+      code: answer.code,
+      message: answer.message
+    });
+    return;
+  }
+  res.status(200).json({ ...answer, queue: sessionQueueView(workspace) });
 }
 
 /**

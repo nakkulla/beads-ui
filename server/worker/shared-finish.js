@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { requireBdJsonCapabilityForWorkspace } from '../bd-effect-gate.js';
 import { runBd } from '../bd.js';
 import { acquireDeployLock } from './deploy-lock.js';
+import { provenSuccess } from './force/forced-links.js';
 import { isFailureSkip, stopped } from './pr-failure-skip.js';
 import { APPROVAL_INPUTS } from './shared-comparison.js';
 import { SHA, nonempty, requireShared } from './shared-design.js';
@@ -44,7 +45,12 @@ export function completedSharedEvidence(metadata, landing) {
  * A reused verification can name the pre-merge head. Its tree and script
  * must still be the exact ones selected by the merge's first parent.
  *
- * @param {{work:string,base:string,landing:string,bead_id:string,foreign:boolean,pr_url?:string|null,target_sha?:string|null,head_sha?:string|null,queue:import('./queue-store.js').Queue,gitRun:Function,resolveRepoOps:Function,operations:any}} input
+ * Only real runs count: a result a person forced finishes the Bead, never the
+ * shared acceptance (worker-force-api §3). `covering` judges a landing that
+ * was finished on such a result again, and there a later verification of a
+ * commit containing the landing speaks for it too.
+ *
+ * @param {{work:string,base:string,landing:string,bead_id:string,foreign:boolean,pr_url?:string|null,target_sha?:string|null,head_sha?:string|null,queue:import('./queue-store.js').Queue,gitRun:Function,resolveRepoOps:Function,operations:any,covering?:boolean}} input
  * @returns {Promise<LandingEvidence>}
  */
 export async function sharedLandingEvidence(input) {
@@ -118,7 +124,7 @@ export async function sharedLandingEvidence(input) {
     const verified = Object.entries(queue.repo_operations).find(
       ([, op]) =>
         op.kind === 'verify' &&
-        op.state === 'succeeded' &&
+        provenSuccess(op) &&
         matches(op, before.verify) &&
         op.effective_base_sha === parent &&
         op.target_tree === tree &&
@@ -130,12 +136,45 @@ export async function sharedLandingEvidence(input) {
               (head && subject.merged_sha === head))
         )
     );
-    if (!verified) {
+    const proof =
+      verified?.[0] ?? (input.covering ? await coveringVerify() : null);
+    if (!proof) {
       throw new Error('shared_spec_result');
     }
-    verify = 'repo-op:' + verified[0];
+    verify = 'repo-op:' + proof;
   }
-  const subject = { target_base: base, merged_sha: landing, bead_id };
+  /** A verification of the base itself that ran on a tree holding the landing. */
+  async function coveringVerify() {
+    for (const [operation_id, op] of Object.entries(queue.repo_operations)) {
+      if (
+        op.kind === 'verify' &&
+        provenSuccess(op) &&
+        op.target_sha &&
+        (op.verify_stage === 'post_merge' || op.target === 'base_only') &&
+        (await contains(op.target_sha)) &&
+        matches(op, (await declaration(op.effective_base_sha)).verify)
+      ) {
+        return operation_id;
+      }
+    }
+    return null;
+  }
+  /** @param {string} target_sha */
+  async function contains(target_sha) {
+    return (
+      (
+        await gitRun(['merge-base', '--is-ancestor', landing, target_sha], {
+          cwd: work
+        })
+      ).code === 0
+    );
+  }
+  const subject = {
+    target_base: base,
+    merged_sha: landing,
+    bead_id,
+    proven_only: true
+  };
   const exact =
     !foreign && operations
       ? await operations.findExactDeployOperation(subject)
@@ -193,10 +232,13 @@ export async function sharedLandingEvidence(input) {
     if (evidence.state === 'succeeded' && op.state === 'succeeded') {
       deploy = 'repo-op:' + evidence.operation_id;
     } else {
-      // A covering run can prove success, but a skip belongs only to its PR and run.
+      // A covering run can prove success, but a skip belongs only to its PR and
+      // run. One a person forced proves nothing to the shared design: its
+      // acceptance waits for a real run (ADR UI-lwxx-2).
       const pin = op.pr_skips?.[bead_id];
       requireShared(
-        evidence.state === 'failed' &&
+        !op.forced_subjects?.[bead_id] &&
+          evidence.state === 'failed' &&
           evidence.operation_id === exact.operation_id &&
           stopped(op) &&
           isFailureSkip(pin) &&

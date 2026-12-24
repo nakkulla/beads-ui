@@ -51,6 +51,7 @@ import {
   sessionInquiryRegisterHandler,
   sessionInquiryStateHandler,
   workerAuthoringOpeningHandler,
+  workerForceHandler,
   workerQueueGetHandler,
   workerQueuePlaceBundleHandler,
   workerQueuePlaceHandler,
@@ -276,6 +277,9 @@ export function createApp(config) {
   app.post('/api/worker/queue/place', workerQueuePlaceHandler);
   app.post('/api/worker/queue/place-bundle', workerQueuePlaceBundleHandler);
   app.post('/api/worker/queue/remove', workerQueueRemoveHandler);
+  // One entry for everything a person forces on the Worker's state
+  // (worker-force-api §1). Sessions only: a click comes over the WebSocket.
+  app.post('/api/worker/force', workerForceHandler);
   app.post(
     '/api/worker/repo-operations/cancel',
     workerRepoOperationCancelHandler

@@ -139,6 +139,7 @@ import {
   handleGetBeadTimeline,
   handleGetSessionRefs,
   handleGetWorkerSystemPrompt,
+  handleListWorkerForceTargets,
   handleSessionWorkerHandoff,
   handleSubscribeSessionLog,
   handleSubscribeWorkerQueue,
@@ -161,6 +162,7 @@ import {
   handleWorkerDiscardAbandon,
   handleWorkerExternalWait,
   handleWorkerExternalWaitTakeover,
+  handleWorkerForce,
   handleWorkerMergeAutoToggle,
   handleWorkerMergeDirect,
   handleWorkerMergeQueueAdd,
@@ -770,7 +772,7 @@ export async function handleMessage(ws, data) {
       handleWorkerQueueReorder(ws, req);
       return;
     case 'worker-queue-start-now':
-      handleWorkerQueueStartNow(ws, req);
+      await handleWorkerQueueStartNow(ws, req);
       return;
     case 'worker-queue-toggle':
       handleWorkerQueueToggle(ws, req);
@@ -846,6 +848,12 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-pr-wait-settle':
       await handleWorkerPrWaitSettle(ws, req);
+      return;
+    case 'worker-force':
+      await handleWorkerForce(ws, req);
+      return;
+    case 'list-worker-force-targets':
+      handleListWorkerForceTargets(ws, req);
       return;
     case 'worker-resolve-in-session':
       await handleWorkerResolveInSession(ws, req);

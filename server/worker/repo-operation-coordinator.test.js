@@ -13599,23 +13599,6 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       expect(harness.start).toHaveBeenCalledTimes(2);
     });
 
-    test('refuses a click for the old wait after an automatic recheck waits again', async () => {
-      const harness = waitHarness();
-      const original = await settleRun(harness, 75);
-      harness.clock.now += POLICY.interval_ms;
-      await settleRun(harness, 75);
-
-      const click = await harness.coordinator.ensureDeploy({
-        ...DEPLOY_SUBJECT,
-        retry_authorized: true,
-        retryStillCurrent: () => true,
-        expected_operation_id: original
-      });
-
-      expect(click).toMatchObject({ ok: false, code: 'deploy_retry_stale' });
-      expect(harness.start).toHaveBeenCalledTimes(2);
-    });
-
     test('keeps the recheck time of a condition_wait tip across a restart', async () => {
       const harness = waitHarness();
       const tip_id = await settleRun(harness, 75);

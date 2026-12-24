@@ -37,7 +37,16 @@ vi.mock('../worker/attach.js', () => ({
   reconcileWorkerRepoOperations: () => Promise.resolve(),
   refreshWorkerExternalPrs: () => Promise.resolve(false),
   resumeWorkerAttempt: vi.fn(() => Promise.resolve({ ok: true })),
-  retryWorkerCleanup: () => Promise.resolve({ ok: true }),
+  forceWorker: vi.fn(() =>
+    Promise.resolve({
+      ok: true,
+      outcome: 'applied',
+      line: '답하지 않은 질문으로 돌아갔습니다',
+      steps: [{ step: 'returned_to_question', result: 'ok' }],
+      failure: null,
+      waiting_for: null
+    })
+  ),
   reviseApproveWorkerBead: () => Promise.resolve({ ok: true }),
   reviseFixWorkerBead: () => Promise.resolve({ ok: true }),
   startWorkerRepoOperationRun: () => Promise.resolve({ ok: true }),
@@ -54,7 +63,8 @@ vi.mock('../worker/attach.js', () => ({
 
 const { setConnWorkspace } = await import('./context.js');
 const { getWorkerRuntime } = await import('../worker/runtime.js');
-const { resumeWorkerAttempt } = await import('../worker/attach.js');
+const { forceWorker, resumeWorkerAttempt } =
+  await import('../worker/attach.js');
 const handlers = await import('./worker-handlers.js');
 
 const WS = '/tmp/example/queue-hold-ws';
@@ -238,7 +248,7 @@ describe('parked tile resolution (UI-gjp2 §3.3)', () => {
     'unclassified',
     'prerequisite',
     'unknown'
-  ])('refuses Worker resume requests for %s recovery', async (reason) => {
+  ])('takes a resume of a %s recovery back to its question', async (reason) => {
     const store = getWorkerRuntime().queueStore;
     store.appendAttempt(WS, {
       expected_revision: store.snapshot(WS).revision,
@@ -257,11 +267,15 @@ describe('parked tile resolution (UI-gjp2 §3.3)', () => {
       { attempt_id: 'recovery', expected_revision: store.snapshot(WS).revision }
     );
 
-    expect(reply.payload).toMatchObject({
-      resumed: false,
-      reason: 'recovery_requires_inquiry'
+    expect(vi.mocked(forceWorker).mock.calls.at(-1)?.[1]).toMatchObject({
+      target: { kind: 'attempt', attempt_id: 'recovery' },
+      action: 'resume'
     });
-    expect(inquiry_calls).toEqual([]);
+    expect(reply.payload).toMatchObject({
+      resumed: true,
+      reason: null,
+      force: { line: '답하지 않은 질문으로 돌아갔습니다' }
+    });
     expect(resumeWorkerAttempt).not.toHaveBeenCalled();
   });
   test('routes the parked tile click to worker-resolve-in-session', async () => {

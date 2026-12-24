@@ -4068,6 +4068,42 @@ describe('views/worker', () => {
     });
   });
 
+  test('leaves what stopped a forced resume to the result line', async () => {
+    const transport = vi.fn().mockResolvedValue({
+      resumed: false,
+      reason: 'bd_read_failed',
+      force: {
+        outcome: 'failed',
+        line: '실패 · resume:attempt · bd_read_failed'
+      }
+    });
+    const mount = mountAttemptTiles(
+      {
+        attempts: {
+          live: {
+            attempt_id: 'live',
+            bead_id: 'S1',
+            status: 'paused',
+            session_id: 'sid-1',
+            started_at: 1
+          }
+        }
+      },
+      transport
+    );
+
+    /** @type {HTMLButtonElement} */ (
+      mount.querySelector('.rtile[data-attempt-id="live"] .rtile__resume')
+    ).click();
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('.resume-instructions-dialog button')
+    ).click();
+    await flush();
+
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.toast')).toBeNull();
+  });
+
   // ✕ Worker에서 내리기 (2026-10-01 stall-reconcile D7): ⏸처럼 확인 없이 그
   // attempt 하나를 보낸다.
   test('tile ✕ sends worker-attempt-withdraw for its attempt', async () => {
@@ -6806,6 +6842,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
       .mockResolvedValueOnce({
         abandoned: true,
         conflict: false,
+        force: { outcome: 'applied', line: '폐기를 포기했습니다' },
         queue: abandoned_queue
       });
     const { mount } = mountWith(
@@ -6833,9 +6870,6 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
         { bead_id: 'RD-1', operation_id: 'op1', expected_revision: 7 }
       ]
     ]);
-    expect(document.querySelector('.toast')?.textContent).toContain(
-      '폐기 포기됨 · 폐기는 수행되지 않았습니다 (원인: archive_failed)'
-    );
     expect(mount.querySelector('.worker-discard-receipt')).toBeNull();
     expect(
       mount.querySelector('.worker-mini__discard')?.textContent?.trim()
@@ -6843,7 +6877,7 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     vi.unstubAllGlobals();
   });
 
-  test('announces an abandon refusal', async () => {
+  test('leaves what stopped an abandon to the result line', async () => {
     const operation = {
       operation_id: 'op1',
       bead_id: 'RD-1',
@@ -6854,7 +6888,10 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     const transport = vi.fn(async () => ({
       abandoned: false,
       conflict: false,
-      reason: 'operation_not_requested'
+      force: {
+        outcome: 'failed',
+        line: '실패 · abandon:discard op1 · abandon_persist_failed'
+      }
     }));
     const { mount } = mountWith(
       queueWithGate(GREEN, { discard_operations: { op1: operation } }),
@@ -6868,12 +6905,10 @@ describe('worker view — pr_wait actions (worker-phase2 §6)', () => {
     /** @type {HTMLButtonElement} */ (
       mount.querySelector('.worker-mini__discard-abandon')
     ).click();
-    await vi.waitFor(() =>
-      expect(document.querySelector('.toast')?.textContent).toContain(
-        '폐기 포기 거부: operation_not_requested'
-      )
-    );
+    await flush();
 
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.toast')).toBeNull();
     vi.unstubAllGlobals();
   });
 

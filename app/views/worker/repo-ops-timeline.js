@@ -25,6 +25,7 @@ import {
   retryOutcomeText,
   terminationText
 } from './failure-labels.js';
+import { forceButton } from './force-window.js';
 import {
   confirmDeployButton,
   formatClock,
@@ -575,13 +576,20 @@ export async function confirmDeploymentHold(button, send, confirmCheck) {
  * conversation shows where it is instead of the button. The click is not the
  * drawer's own — both tabs delegate it, like the cleanup row's.
  *
+ * Every row ends with the `⋯` of the 강제 조작 창 (UI-lwxx), whatever state it
+ * is in.
+ *
  * @param {any} operation
- * @returns {TemplateResult|string}
+ * @returns {TemplateResult}
  */
 function operationActionsTemplate(operation) {
+  const force_button = forceButton({
+    kind: 'repo_operation',
+    operation_id: operation.operation_id
+  });
   if (canCheckDeployment(operation)) {
     return html`<div class="worker-ev__acts">
-      ${confirmDeployButton(operation)}
+      ${confirmDeployButton(operation)}${force_button}
     </div>`;
   }
   if (
@@ -589,7 +597,7 @@ function operationActionsTemplate(operation) {
     operation.superseded_by ||
     operation.dismissed
   ) {
-    return '';
+    return html`<div class="worker-ev__acts">${force_button}</div>`;
   }
   const resolve = repoOperationResolveFields(operation);
   return html`<div class="worker-ev__acts">
@@ -620,6 +628,7 @@ function operationActionsTemplate(operation) {
     >
       기록 닫기
     </button>
+    ${force_button}
   </div>`;
 }
 
@@ -850,41 +859,40 @@ function cleanupEventTemplate(event, repo = '') {
                 : '정리를 다시 시도하면 멈춘 단계부터 다시 진행합니다.',
               true
             )}
-      ${pair.resolve_action === true || pair.merge_action !== false
-        ? html`<div class="worker-ev__acts">
-            ${pair.resolve_action === true
-              ? html`<button
-                  type="button"
-                  class="op-btn worker-ev__btn worker-cleanup__resolve"
-                  data-bead-id=${cleanup.bead_id}
-                  ?disabled=${pair.resolve_enabled === false}
-                  title=${pair.resolve_title ||
-                  '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 실패한 단계를 다시 돌립니다'}
-                >
-                  세션에서 이어가기
-                </button>`
-              : ''}
-            ${pair.merge_action !== false
-              ? html`<button
-                  type="button"
-                  class="op-btn worker-ev__btn worker-ev__btn--warn worker-cleanup__resume"
-                  data-bead-id=${cleanup.bead_id}
-                  .deploymentRetry=${cleanup.deployment_retry}
-                  ?disabled=${!!cleanup.deployment_retry?.disabled_reason}
-                  title=${cleanup.deployment_retry
-                    ? cleanup.deployment_retry.disabled_reason ||
-                      '같은 커밋의 배포 조건을 다시 확인합니다'
-                    : deployed
-                      ? '배포 성공 — 남은 정리를 이어갑니다'
-                      : step_label
-                        ? `Worker가 정리를 ${step_label} 단계부터 다시 돌립니다`
-                        : 'Worker가 정리를 멈춘 단계부터 다시 돌립니다'}
-                >
-                  ${cleanup.deployment_retry ? '배포 재시도' : '정리 재시도'}
-                </button>`
-              : ''}
-          </div>`
-        : ''}
+      <div class="worker-ev__acts">
+        ${pair.resolve_action === true
+          ? html`<button
+              type="button"
+              class="op-btn worker-ev__btn worker-cleanup__resolve"
+              data-bead-id=${cleanup.bead_id}
+              ?disabled=${pair.resolve_enabled === false}
+              title=${pair.resolve_title ||
+              '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 실패한 단계를 다시 돌립니다'}
+            >
+              세션에서 이어가기
+            </button>`
+          : ''}
+        ${pair.merge_action !== false
+          ? html`<button
+              type="button"
+              class="op-btn worker-ev__btn worker-ev__btn--warn worker-cleanup__resume"
+              data-bead-id=${cleanup.bead_id}
+              .deploymentRetry=${cleanup.deployment_retry}
+              ?disabled=${!!cleanup.deployment_retry?.disabled_reason}
+              title=${cleanup.deployment_retry
+                ? cleanup.deployment_retry.disabled_reason ||
+                  '같은 커밋의 배포 조건을 다시 확인합니다'
+                : deployed
+                  ? '배포 성공 — 남은 정리를 이어갑니다'
+                  : step_label
+                    ? `Worker가 정리를 ${step_label} 단계부터 다시 돌립니다`
+                    : 'Worker가 정리를 멈춘 단계부터 다시 돌립니다'}
+            >
+              ${cleanup.deployment_retry ? '배포 재시도' : '정리 재시도'}
+            </button>`
+          : ''}
+        ${forceButton({ kind: 'bead', bead_id: cleanup.bead_id })}
+      </div>
       ${detailsTemplate([
         { term: '실패 코드', value: cleanup.reason || '' },
         { term: '실패 요약', value: cleanup.summary || '' },

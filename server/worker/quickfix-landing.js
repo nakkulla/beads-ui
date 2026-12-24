@@ -1241,7 +1241,7 @@ export function createQuickfixLanding(deps) {
       }
       const evidence = await repo_operations.deploymentEvidence(
         exact.operation_id,
-        { target_base, merged_sha: head_sha }
+        { target_base, merged_sha: head_sha, link_bead_id: bead_id }
       );
       facts.deployment = {
         state:

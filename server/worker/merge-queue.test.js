@@ -7456,11 +7456,7 @@ test('promotes an existing slot once and skips the ordinary probe for a pinned c
     head_sha: 'a'.repeat(40),
     target_base: 'main'
   };
-  const request = () =>
-    store.enqueueDirectMerge(WS, {
-      ...pin,
-      expected_revision: store.snapshot(WS).revision
-    });
+  const request = () => store.forceDirectMerge(WS, pin);
   const first = request();
   const probeMergeability = vi.fn();
   const merge = vi.fn(async () => ({
@@ -7478,30 +7474,6 @@ test('promotes an existing slot once and skips the ordinary probe for a pinned c
   expect(probeMergeability).not.toHaveBeenCalled();
 });
 
-test('accepts a pinned direct click across an unrelated update but never after cancellation', () => {
-  const store = seed(['UI-1']);
-  const pin = {
-    bead_id: 'UI-1',
-    pr_url: 'https://github.com/o/r/pull/304',
-    pr_number: 304,
-    head_sha: 'a'.repeat(40),
-    target_base: 'main',
-    expected_revision: store.snapshot(WS).revision
-  };
-  store.recordAdmission(WS, { bead_id: 'UI-2', reason: 'not_ready' });
-
-  const accepted = store.enqueueDirectMerge(WS, pin);
-  store.cancelMerge(WS, {
-    bead_id: 'UI-1',
-    expected_revision: accepted.queue.revision
-  });
-  const late = store.enqueueDirectMerge(WS, pin);
-
-  expect(accepted.ok).toBe(true);
-  expect(late.conflict).toBe(true);
-  expect(late.queue.merge_queue).toEqual([]);
-});
-
 test('revokes a direct click when cancelled before its turn', () => {
   const store = seed(['UI-1']);
   const pin = {
@@ -7511,10 +7483,7 @@ test('revokes a direct click when cancelled before its turn', () => {
     head_sha: 'a'.repeat(40),
     target_base: 'main'
   };
-  const queued = store.enqueueDirectMerge(WS, {
-    ...pin,
-    expected_revision: store.snapshot(WS).revision
-  });
+  const queued = store.forceDirectMerge(WS, pin);
   const authority = queued.queue.merge_queue[0].authority;
   if (!authority) {
     throw new Error('missing authority');

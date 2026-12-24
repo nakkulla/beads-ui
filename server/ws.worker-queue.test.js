@@ -2094,21 +2094,48 @@ describe('ws worker REVISE disposition (UI-hs11 §3.2)', () => {
 
 describe('ws worker cleanup retry', () => {
   /**
-   * @param {any} retryCleanup
+   * @param {any} forceCleanup
    */
-  function registerCleanupRetry(retryCleanup) {
+  function registerCleanupRetry(forceCleanup) {
     __registerWorkerAttachmentForTest(
       process.cwd(),
       /** @type {any} */ ({
+        repo: process.cwd(),
         scheduler: { tick: vi.fn(), stop: vi.fn() },
-        prActions: { retryCleanup }
+        prActions: {
+          confirmLanding: async () => ({
+            ok: true,
+            merge_sha: 'c'.repeat(40)
+          }),
+          forceCleanup
+        }
       })
     );
   }
 
+  /** Put UI-1 in the PR 대기 lane with a cleanup that stopped. */
+  function seedStoppedRow() {
+    const store = getWorkerRuntime().queueStore;
+    store.appendAttempt('', {
+      expected_revision: store.snapshot('').revision,
+      attempt: { attempt_id: 'att-1', bead_id: 'UI-1', repo: process.cwd() }
+    });
+    store.moveToPrWait('', {
+      bead_id: 'UI-1',
+      attempt_id: 'att-1',
+      patch: { status: 'done' }
+    });
+    store.recordCleanupFailure('', {
+      bead_id: 'UI-1',
+      step: 'parent_close',
+      reason: 'bd_close_failed'
+    });
+    return store;
+  }
+
   test('rejects a stale revision with the current queue before acting', async () => {
-    const retryCleanup = vi.fn();
-    registerCleanupRetry(retryCleanup);
+    const forceCleanup = vi.fn();
+    registerCleanupRetry(forceCleanup);
     const sock = fakeSocket();
 
     await send(sock, 'c1', 'worker-cleanup-retry', {
@@ -2116,21 +2143,19 @@ describe('ws worker cleanup retry', () => {
       expected_revision: 99
     });
 
-    expect(retryCleanup).not.toHaveBeenCalled();
+    expect(forceCleanup).not.toHaveBeenCalled();
     expect(replyFor(sock, 'c1').payload).toMatchObject({
       bead_id: 'UI-1',
       retried: false,
       conflict: true,
-      pending: false,
-      cleanup_step: null,
-      reason: null,
+      reason: 'selection_changed',
       queue: { revision: 0 }
     });
   });
 
   test('rejects a malformed failure skip without converting it into a cleanup retry', async () => {
-    const retryCleanup = vi.fn();
-    registerCleanupRetry(retryCleanup);
+    const forceCleanup = vi.fn();
+    registerCleanupRetry(forceCleanup);
     const sock = fakeSocket();
 
     await send(sock, 'skip', 'worker-cleanup-retry', {
@@ -2139,10 +2164,10 @@ describe('ws worker cleanup retry', () => {
       skip_failure: { stage: 'deploy' }
     });
 
-    expect(retryCleanup).not.toHaveBeenCalled();
+    expect(forceCleanup).not.toHaveBeenCalled();
     expect(replyFor(sock, 'skip').payload).toMatchObject({
       retried: false,
-      reason: 'skip_failure_stale'
+      conflict: true
     });
   });
 
@@ -2151,8 +2176,8 @@ describe('ws worker cleanup retry', () => {
     async (field) => {
       const store = getWorkerRuntime().queueStore;
       const sock = fakeSocket();
-      const retryCleanup = vi.fn(async () => ({ ok: true }));
-      registerCleanupRetry(retryCleanup);
+      const forceCleanup = vi.fn(async () => ({ ok: true }));
+      registerCleanupRetry(forceCleanup);
       const bead_id = 'UI-1';
       const operation_id = 'deploy-pinned';
       const merge_sha = 'b'.repeat(40);
@@ -2199,139 +2224,75 @@ describe('ws worker cleanup retry', () => {
         conflict: true,
         reason: 'selection_changed'
       });
-      expect(retryCleanup).not.toHaveBeenCalled();
+      expect(forceCleanup).not.toHaveBeenCalled();
     }
   );
 
-  test('binds a deploy click to the displayed failure and reports a renewed wait', async () => {
-    const retryCleanup = vi.fn(async () => ({
-      ok: false,
-      step: 'repo_operations',
-      reason: 'condition_wait'
-    }));
-    registerCleanupRetry(retryCleanup);
-    const sock = fakeSocket();
-    const deploy_retry = {
-      operation_id: 'deploy-1',
-      step: 'repo_operations',
-      target_base: 'main',
-      target_sha: 'a'.repeat(40),
-      merge_sha: 'b'.repeat(40)
-    };
-
-    await send(sock, 'c1', 'worker-cleanup-retry', {
-      bead_id: 'UI-1',
-      expected_revision: 0,
-      deploy_retry
-    });
-
-    expect(retryCleanup).toHaveBeenCalledWith('UI-1', {
-      expected_revision: 0,
-      deploy_retry
-    });
-    expect(replyFor(sock, 'c1').payload).toMatchObject({
-      outcome: 'condition_wait'
-    });
-  });
-
-  test('calls the attachment once and replies and fans out the latest queue', async () => {
-    const store = getWorkerRuntime().queueStore;
-    const retryCleanup = vi.fn(async () => {
+  test('runs the cleanup once and replies and fans out the latest queue', async () => {
+    const store = seedStoppedRow();
+    const forceCleanup = vi.fn(async () => {
       store.setAutoAdvance('', true);
       return { ok: true, pending: false, step: null, reason: null };
     });
-    registerCleanupRetry(retryCleanup);
+    registerCleanupRetry(forceCleanup);
     const sock = fakeSocket();
     await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });
     sock.sent = [];
 
     await send(sock, 'c1', 'worker-cleanup-retry', {
       bead_id: 'UI-1',
-      expected_revision: 0
+      expected_revision: store.snapshot('').revision
     });
 
     const current_revision = store.snapshot('').revision;
-    expect(retryCleanup).toHaveBeenCalledTimes(1);
-    expect(retryCleanup).toHaveBeenCalledWith('UI-1');
+    expect(forceCleanup).toHaveBeenCalledTimes(1);
     expect(replyFor(sock, 'c1').payload).toMatchObject({
       bead_id: 'UI-1',
       retried: true,
       conflict: false,
-      pending: false,
-      cleanup_step: null,
       reason: null,
+      force: { outcome: 'applied', line: '정리를 마쳤습니다' },
       queue: { revision: current_revision }
     });
-    expect(queueSnapshots(sock)).toHaveLength(1);
-    expect(queueSnapshots(sock)[0].revision).toBe(current_revision);
+    expect(queueSnapshots(sock).at(-1).revision).toBe(current_revision);
   });
 
-  test('fails closed with the current queue when no attachment is registered', async () => {
-    const sock = fakeSocket();
-    await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });
-    sock.sent = [];
-
-    await send(sock, 'c1', 'worker-cleanup-retry', {
-      bead_id: 'UI-1',
-      expected_revision: 0
-    });
-
-    expect(replyFor(sock, 'c1').payload).toMatchObject({
-      bead_id: 'UI-1',
-      retried: false,
-      conflict: false,
-      pending: false,
-      cleanup_step: null,
-      reason: 'no_attachment',
-      queue: { revision: 0 }
-    });
-    // The subscriber already holds revision 0; the fanout is deduplicated.
-    expect(queueSnapshots(sock)).toHaveLength(0);
-  });
-
-  test('fails closed when the attachment action is unavailable', async () => {
-    __registerWorkerAttachmentForTest(
-      process.cwd(),
-      /** @type {any} */ ({
-        scheduler: { tick: vi.fn(), stop: vi.fn() },
-        prActions: {}
-      })
-    );
+  test('says which part is missing when no attachment is registered', async () => {
+    const store = seedStoppedRow();
     const sock = fakeSocket();
 
     await send(sock, 'c1', 'worker-cleanup-retry', {
       bead_id: 'UI-1',
-      expected_revision: 0
+      expected_revision: store.snapshot('').revision
     });
 
     expect(replyFor(sock, 'c1').payload).toMatchObject({
       retried: false,
       conflict: false,
-      reason: 'no_attachment',
-      queue: { revision: 0 }
+      reason: 'worker_not_attached'
     });
   });
 
-  test('collapses a thrown action and replies with the latest queue', async () => {
+  test('collapses a thrown action into the step it happened in', async () => {
+    const store = seedStoppedRow();
     registerCleanupRetry(async () => {
       throw new Error('boom');
     });
     const sock = fakeSocket();
-    await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });
-    sock.sent = [];
 
     await send(sock, 'c1', 'worker-cleanup-retry', {
       bead_id: 'UI-1',
-      expected_revision: 0
+      expected_revision: store.snapshot('').revision
     });
 
     expect(replyFor(sock, 'c1').payload).toMatchObject({
       retried: false,
       conflict: false,
-      reason: 'error',
-      queue: { revision: 0 }
+      force: {
+        outcome: 'failed',
+        failure: { step: 'run:cleanup UI-1' }
+      }
     });
-    expect(queueSnapshots(sock)).toHaveLength(0);
   });
 
   test('rejects an empty bead id', async () => {
@@ -2388,6 +2349,27 @@ describe('ws worker cleanup retry', () => {
           pr_url: 'https://github.com/o/r/pull/1'
         })
       },
+      gh: /** @type {any} */ ({
+        repoSlug: async () => 'o/r',
+        prDetail: async () => ({
+          state: 'ok',
+          data: {
+            number: 1,
+            url: 'https://github.com/o/r/pull/1',
+            state: 'MERGED',
+            head_ref: 'UI-root',
+            head_sha: 'a'.repeat(40),
+            base_ref: 'main',
+            merge_sha: 'c'.repeat(40),
+            merged_sha: 'c'.repeat(40)
+          }
+        })
+      }),
+      gitRun: async (/** @type {string[]} */ args) => ({
+        code: 0,
+        stdout: args[0] === 'rev-parse' ? `${'d'.repeat(40)}\n` : '',
+        stderr: ''
+      }),
       spawn_impl: vi.fn()
     });
     const store = runtime.queueStore;
@@ -2404,7 +2386,13 @@ describe('ws worker cleanup retry', () => {
     store.moveToPrWait('', {
       bead_id: 'UI-root',
       attempt_id: 'att-root',
-      patch: { status: 'done' }
+      patch: {
+        status: 'done',
+        verify_result: /** @type {any} */ ({
+          pr_number: 1,
+          pr_url: 'https://github.com/o/r/pull/1'
+        })
+      }
     });
     store.enqueueCompletionIntent('', {
       root_bead_id: 'UI-root',
@@ -2446,7 +2434,6 @@ describe('ws worker cleanup retry', () => {
     expect(replyFor(sock, 'c1').payload).toMatchObject({
       retried: true,
       conflict: false,
-      pending: false,
       queue: {
         cleanup_failed: {},
         done: [{ bead_id: 'UI-root' }],
@@ -3847,7 +3834,7 @@ describe('ws worker merge queue (UI-5v7d §3)', () => {
 });
 
 describe('ws worker PR actions (worker-phase2 §6)', () => {
-  test('worker-discard forwards CAS and attempt identity to the durable coordinator', async () => {
+  test('worker-discard forwards a row without an attempt to the durable coordinator', async () => {
     const discard = vi.fn(async () => ({
       ok: true,
       operation_id: 'discard-1',
@@ -3865,13 +3852,11 @@ describe('ws worker PR actions (worker-phase2 §6)', () => {
 
     await send(sock, 'd1', 'worker-discard', {
       bead_id: 'UI-1',
-      attempt_id: 'att-1',
       expected_revision: 0
     });
 
     expect(discard).toHaveBeenCalledWith({
       bead_id: 'UI-1',
-      attempt_id: 'att-1',
       expected_revision: 0
     });
     expect(replyFor(sock, 'd1').payload).toMatchObject({
@@ -3882,12 +3867,8 @@ describe('ws worker PR actions (worker-phase2 §6)', () => {
     });
   });
 
-  test('worker-discard returns the coordinator CAS conflict with a fresh queue', async () => {
-    const discard = vi.fn(async () => ({
-      ok: false,
-      conflict: true,
-      reason: 'revision_conflict'
-    }));
+  test('worker-discard asks for a new choice with a fresh queue on a stale revision', async () => {
+    const discard = vi.fn();
     __registerWorkerAttachmentForTest(
       process.cwd(),
       /** @type {any} */ ({
@@ -3903,10 +3884,11 @@ describe('ws worker PR actions (worker-phase2 §6)', () => {
       expected_revision: 99
     });
 
+    expect(discard).not.toHaveBeenCalled();
     expect(replyFor(sock, 'd1').payload).toMatchObject({
       accepted: false,
       conflict: true,
-      reason: 'revision_conflict',
+      reason: 'selection_changed',
       queue: { revision: 0 }
     });
   });
@@ -3958,7 +3940,7 @@ describe('ws worker PR actions (worker-phase2 §6)', () => {
       reason: 'archive_failed'
     });
     const discard = vi.fn();
-    const retry = vi.fn(async () => ({
+    const forceFinish = vi.fn(async () => ({
       ok: true,
       operation_id: 'discard-retry',
       phase: 'requested'
@@ -3967,7 +3949,7 @@ describe('ws worker PR actions (worker-phase2 §6)', () => {
       process.cwd(),
       /** @type {any} */ ({
         scheduler: { tick: vi.fn(), stop: vi.fn() },
-        discardCoordinator: { discard, retry }
+        discardCoordinator: { discard, forceFinish, forceAbandon: vi.fn() }
       })
     );
     const sock = fakeSocket();
@@ -3980,7 +3962,7 @@ describe('ws worker PR actions (worker-phase2 §6)', () => {
       expected_revision: created.queue.revision + 1
     });
 
-    expect(retry).toHaveBeenCalledWith('discard-retry');
+    expect(forceFinish).toHaveBeenCalledWith('discard-retry');
     expect(discard).not.toHaveBeenCalled();
     expect(replyFor(sock, 'd1').payload).toMatchObject({
       operation_id: 'discard-retry',

@@ -3,7 +3,7 @@ import { html } from 'lit-html';
 /**
  * @typedef {import('../../protocol.js').LaunchFeedback} LaunchFeedback
  * @typedef {{label:string, detail:string, busy:boolean}} LaunchNotice
- * @typedef {{root:string,id:string,token:string,operation:'start'|'retry',notice:LaunchNotice,timer:number,sending:boolean,checked:boolean,observed:boolean,previous?:string}} Pending
+ * @typedef {{root:string,id:string,token:string,operation:'start'|'retry',notice:LaunchNotice,timer:number,sending:boolean,checked:boolean,observed:boolean,forced?:boolean,previous?:string}} Pending
  */
 
 const UNCONFIRMED =
@@ -23,6 +23,9 @@ const REASONS = {
   slots_full: '실행 자리 대기 중',
   serial_lane_occupied: '직렬 레인 실행 자리 대기 중',
   serial_lane_not_head: '직렬 레인 순서 대기 중',
+  process_unconfirmed:
+    '이 작업 폴더를 쓰던 프로세스의 종료가 확인되지 않음 · [지금 시작]으로 풀고 시작합니다',
+  selection_changed: '그 사이 대상이 바뀌었습니다 · 다시 확인하고 누르세요',
   cpu_wait: 'CPU 여유 대기 중',
   prerequisite_unmet: '선행 작업 대기 중',
   prior_window_active: '이전 창 종료 대기 중',
@@ -191,10 +194,28 @@ export function createLaunchRequests(refresh) {
     render();
     try {
       const result = await send(token);
+      const ok = operation === 'retry' ? result?.retried : result?.ok;
+      if (result?.force) {
+        // The ordinary start ended first and its wait may be drawn already.
+        // What the force handler did after it is the answer to this click.
+        if (requests.has(key) && requests.get(key) !== row) {
+          return;
+        }
+        window.clearTimeout(row.timer);
+        requests.set(key, row);
+        row.forced = true;
+        row.observed = false;
+        row.notice = {
+          // The force handler refuses nothing: a step of it failed.
+          label: action + (ok === false ? ' 못 함' : ' 요청 접수'),
+          detail: result.force.line,
+          busy: false
+        };
+        return;
+      }
       if (requests.get(key) !== row || row.observed) {
         return;
       }
-      const ok = operation === 'retry' ? result?.retried : result?.ok;
       if (ok === false) {
         window.clearTimeout(row.timer);
         row.notice = {
@@ -252,6 +273,11 @@ export function createLaunchRequests(refresh) {
       /** @type {LaunchFeedback|undefined} */
       const remote = ws?.launch_feedback?.[item.id];
       if (
+        local?.forced &&
+        (!item.attempt_id || item.run_state === 'retry_wait')
+      ) {
+        item.launch = local.notice;
+      } else if (
         remote &&
         (!local ||
           remote.feedback_id === local.token ||
@@ -313,6 +339,7 @@ export function createLaunchRequests(refresh) {
             ].some((entry) => entry.bead_id === row.id);
       if (
         matching &&
+        !row.forced &&
         ['worktree', 'install', 'rechecking', 'session'].includes(remote.stage)
       ) {
         row.observed = true;
@@ -320,7 +347,7 @@ export function createLaunchRequests(refresh) {
           window.clearTimeout(row.timer);
         }
       } else if (
-        (matching && remote.stage !== 'checking') ||
+        (matching && !row.forced && remote.stage !== 'checking') ||
         !present ||
         attempts.some((a) => a.status === 'running') ||
         (remote && !matching && remote.feedback_id !== row.previous) ||

@@ -1663,13 +1663,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   and cause `withdrawn`, and the bead leaves the waiting lanes with its
   serial-lane hold, Worker claim and stamps released. The worktree, branch and
   session record are kept. Reply
-  `{ attempt_id, withdrawn, already_settled, reason }`: an attempt already over
-  answers `withdrawn: true, already_settled: true`; refusals include
-  `discard_in_progress`, `parked`, `recovery_wait`,
-  `interactive_session_active`, `pr_wait`, `already_resumed`,
-  `not_withdrawable`, `launch_in_flight`, `attempt_settling`, `control_exists`,
-  `identity_unknown`, `external_wait_stop_failed`, `attempt_not_found`,
-  `no_attachment`. The snapshot projects
+  `{ attempt_id, withdrawn, already_settled, reason, force? }`: an attempt
+  already over answers `withdrawn: true, already_settled: true`. What the
+  withdrawal itself does not take (`parked`, `recovery_wait`, `already_resumed`,
+  `not_withdrawable`, `identity_unknown`, …) goes on as the forced request
+  `attempt.end`, whose result is in [`force`](#기존-버튼의-강제-결과). The
+  snapshot projects
   `withdrawn_beads[bead_id] = { attempt_id, at, from_status, from_cause, worktree_path, worktree_present, branch, has_session }`
   for every bead whose latest implementation attempt was withdrawn (absent key ⇒
   none).
@@ -1704,13 +1703,24 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `provider_unsupported`, `not_local`, `session_mismatch`, `in_flight`,
   `hub_unavailable`, `hub_invalid_response`, `trust_prompt`,
   `resume_unconfirmed`) or the hub's own `code` verbatim.
-- `worker-queue-start-now` accepts `{ bead_id, root_dir?, feedback_id? }`. The
-  reply `{ ok, reason?, queue }` acknowledges queue membership only. Both launch
-  operations accept a client correlation token of 32 lowercase hexadecimal
-  digits. It has no authority over a start or retry. An absent token gets a
-  server-generated identity. The worker queue and each monitor workspace may
-  include `launch_feedback[bead_id]` on snapshots and patches, independent of
-  the queue revision. The same optional field travels on
+- `worker-queue-start-now` accepts
+  `{ bead_id, root_dir?, feedback_id?, expected_revision? }`. The reply
+  `{ ok, reason?, conflict?, force?, queue }` comes after the ordinary start
+  ended. A Bead that waits in no lane answers `not_waiting`. One the ordinary
+  start cannot start goes on as the forced request `queue_entry.start`
+  ([`force`](#기존-버튼의-강제-결과)), unless the Bead changed since
+  `expected_revision` (`conflict: true`, `selection_changed`) or the click
+  carries none. The reasons are a prerequisite (`prerequisite_unmet`,
+  `not_ready:blocked`), a provider hold (`provider_gate`, `usage_limit`,
+  `outage`) and `process_unconfirmed`, listed once as `FORCED_START_REASONS` in
+  `server/worker/launch-feedback.js`. Any other wait (a slot, the lane order,
+  CPU, a window about to close, an unlisted reason) stays the accepted request
+  waiting its turn: `ok: true` without `force`, and `launch_feedback` says what
+  it waits for. Both launch operations accept a client correlation token of 32
+  lowercase hexadecimal digits. It has no authority over a start or retry. An
+  absent token gets a server-generated identity. The worker queue and each
+  monitor workspace may include `launch_feedback[bead_id]` on snapshots and
+  patches, independent of the queue revision. The same optional field travels on
   `GET /api/worker/queue?root_dir=…`. Each entry carries `feedback_id`,
   `operation` (`start` or `retry`) and `stage` (`checking`, `worktree`,
   `install`, `rechecking`, `session`, `waiting`, `failed` or `launched`).
@@ -1723,7 +1733,8 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   [지금 재시도] (D9): pulls that bead's retry rung to now and runs the due
   retries; the rung is still spent by the attempt that launches, and no other
   bead moves (this is not the queue-wide retry-now ADR UI-a5l2 retired). Reply
-  `{ bead_id, retried, reason }`; `no_retry_lineage` when the bead has no rung.
+  `{ bead_id, retried, reason, force? }`. A bead with no rung left is resumed by
+  the forced request `attempt.resume` ([`force`](#기존-버튼의-강제-결과)).
 - `worker-attempt-resume` payload:
   `{ attempt_id, expected_revision, continuation?, decision_token?, instructions?, exec_override? }`
   — `exec_override` accepts the closed-session `exec` override above alone, or
@@ -1759,19 +1770,24 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   Worker and Monitor send this only when the workspace advertises
   `merge_direct: true`. Missing support or `unknown_type` requires a connection
   check. Never fall back to legacy enrollment. The authenticated click pins one
-  PR and commit, bypasses internal holds and pre-merge verification, and keeps
-  the existing queue position and retry history. The reply carries
-  `{ applied, conflict, queued, queue, bead_id, reason? }`. Mixed fields or a
-  bad pin yield `bad_request`. The server checks the pinned row and its
-  authorization before and after GitHub lookup. An intervening cancellation,
-  replacement or changed commit invalidates the click. `direct_target_changed`,
-  `direct_target_unreadable` and `resolution_owner_busy` refuse the action. The
-  manual authority carries `direct` until removed. `direct_merges[bead_id]`
-  records the request ID, PR identity and state (`calling`, `merged`,
-  `base_behind`, `conflict`, `refused`). A pending call requires observation
-  before any further action. Only a confirmed merge SHA starts cleanup. A
-  rejection belongs to its head. The observation exposes `implementation_review`
-  independently of `shared_review`.
+  PR and commit, bypasses internal holds and the result of the pre-merge
+  verification, and keeps the existing queue position and retry history. The
+  reply carries `{ applied, conflict, queue, bead_id, reason?, force? }`. Mixed
+  fields or a bad pin yield `bad_request`. A click after a cancellation or a
+  replacement of its row answers `conflict: true`, and so does one the person
+  cancelled or shelved while GitHub was read or a verification was waited for:
+  the write that grants the authority compares the clicked revision again. A
+  restart in between leaves nothing to compare with and asks for a new click.
+  The rest is the forced request `pr_wait.merge`
+  ([`force`](#기존-버튼의-강제-결과)): it stands behind a verification of this
+  PR that runs now, ends what holds the row, checks the pinned commit before and
+  after GitHub lookup and after every wait, and fails with `target_changed` when
+  the commit moved. The manual authority carries `direct` until removed.
+  `direct_merges[bead_id]` records the request ID, PR identity and state
+  (`calling`, `merged`, `base_behind`, `conflict`, `refused`). A pending call
+  requires observation before any further action. Only a confirmed merge SHA
+  starts cleanup. A rejection belongs to its head. The observation exposes
+  `implementation_review` independently of `shared_review`.
 - `worker-merge-queue-add` payload
   `{ bead_id, expected_revision, continuation?, decision_token? }` keeps the
   legacy eligibility and verification path including the checks against the
@@ -1921,12 +1937,16 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   leaf attempt or worker-owned PR row, archives the exact source before
   destructive effects, fences dispatch/merge, and advances by authoritative
   readback. Reply:
-  `{ bead_id, operation_id, accepted, discarded, pending, reused, conflict, phase, reason, receipt, queue }`;
+  `{ bead_id, operation_id, accepted, discarded, pending, reused, conflict, phase, reason, receipt, force?, queue }`;
   `pending:'merged_revert'` means the PR was merged during observation and the
-  operation is waiting for the revert lifecycle. A displayed `operation_id`
-  retries that exact failed durable operation. Terminal `receipt` preserves the
-  archive path plus UI-safe original/revert PR links in the success toast after
-  the completed operation leaves active snapshots.
+  operation is waiting for the revert lifecycle. A row with an attempt goes
+  through the forced request `attempt.discard`, and a displayed `operation_id`
+  through `discard.finish`, which continues that exact durable operation
+  ([`force`](#기존-버튼의-강제-결과)). Its line names the archive path and the
+  original and revert PR after the completed operation leaves active snapshots.
+  A row nobody ran an attempt for is discarded by the coordinator directly and
+  carries no `force`. `worker-discard-abandon` payload
+  `{ bead_id, operation_id, expected_revision }` is `discard.abandon`.
 - `worker-pr-discard` and `worker-attempt-stop` are retired protocol names. The
   server replies `{ ok:false, error:{ code:'action_retired' } }` and never
   mutates state; active clients use `worker-discard` exclusively.
@@ -1952,6 +1972,7 @@ Repeating an unchanged setting consumes no revision.
 | `POST /api/worker/queue/place`                   | `{ root_dir, bead_id, expected_revision, lane?, index? }` | `{ ok:true, applied:true, lane, index, revision }`                                             |
 | `POST /api/worker/queue/remove`                  | `{ root_dir, bead_id, expected_revision }`                | `{ ok:true, applied:true, revision }`                                                          |
 | `POST /api/worker/repo-operations/cancel`        | `{ root_dir, operation_id, expected_revision }`           | `{ ok:true, applied:true, revision }`                                                          |
+| `POST /api/worker/force`                         | [강제 요청](#강제-요청) 필드. `expected_revision` 없음    | `{ ok:true, outcome, steps, skipped_checks, queue, … }`                                        |
 
 `lanes`는 병렬 레인부터 직렬 레인 순으로 나열한 `{ id, entries }[]`다.
 `running`과 `pr_wait`는 `{ bead_id, serial_lane_id }[]`이며 병렬·기존 기록의
@@ -2022,21 +2043,51 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 `shared_result.deploy`에 `pr-skip:deploy:<operation_id>`를 기록한다.
 `deployed: true`는 이 PR의 배포 단계가 끝났다는 뜻이며 실제 배포 성공은
 `repo-op:<operation_id>`로 구분한다. 이미 닫힌 Bead의 정리를 재개할 때도 같은
-기록을 확인한다. 검증 생략이나 결과가 불명확한 실행에는 적용하지 않는다.
+기록을 확인한다. 검증 생략이나 결과가 불명확한 실행에는 적용하지 않는다. 강제
+요청으로 남긴 생략(`forced_subjects[bead_id]`가 있는 기록)도 공유 인수의 근거가
+아니다. 정리와 닫기는 끝내고 인수는 `unconfirmed_acceptances`에 미확정으로
+남기며, 그 커밋을 포함한 실제 성공이 생기면 인수만 다시 판정한다.
 
 #### 머지 후 배포와 정리 재시도
 
 `worker-cleanup-retry`는 카드의 `bead_id`와 `expected_revision`을 받는다.
 모니터는 해당 저장소의 `root_dir`도 보낸다. 배포 조건 대기와 실패에는
 `deploy_retry: { step: 'repo_operations', operation_id, merge_sha, target_base, target_sha }`를
-함께 보낸다. 서버는 저장소 잠금 안에서 해당 실패와 버전을 다시 확인한다. 배포
-제외, 대상 변경, 이미 이어진 실행은 거절하며 새 버전으로 자동 재전송하지 않는다.
-검증과 나머지 정리 재시도에는 이 필드를 보내지 않는다.
+함께 보내고, [배포 없이 정리]와 [검증 없이 정리]는 `skip_failure`를 보낸다.
+서버는 카드가 보여 준 실패가 지금 멈춘 실패와 같은지 먼저 대조한다. 다르면
+`conflict: true`, `reason: "selection_changed"`로 답하고 적용하지 않으며 새
+버전으로 자동 재전송하지 않는다. `deploy_retry`는 멈춘 배포에서 이어진 재시도의
+마지막 실행을 가리키고 그 실행이 실패 상태여야 한다.
 
-응답의 `queue`가 최신 상태다. `conflict: true`면 적용되지 않았다. 그 외에는
-`outcome`이 `refused`(거절), `pending`(진행 중), `condition_wait`(조건 재대기),
-`failed`(실행 실패), `succeeded`(정리 완료), `unknown`(결과 미확인) 중 하나다.
-`reason`과 `cleanup_step`은 멈춘 이유와 단계를 나타낸다.
+검증과 나머지 정리 재시도에는 이 필드를 보내지 않는다. 두 필드가 모두 없는
+클릭은 배포를 새로 시작할 수 없다. 정리가 배포에서 멈췄으면 그 배포가 그 뒤
+성공했을 때만 남은 정리를 잇고, 그 밖에는 `selection_changed`로 답한다. 사용자가
+취소한 배포와 배포가 아닌 멈춤은 버전만 대조한다.
+
+같으면 재시도는 강제 요청 `cleanup.run`, 건너뛰기는 `bead.skip`으로 처리한다.
+응답은 `{ bead_id, retried, conflict, reason, force, queue }`이고 결과는
+[`force`](#기존-버튼의-강제-결과)에 있다. `queue`가 최신 상태다.
+
+정리는 작업 폴더와 브랜치를 지우므로, 정리로 이어지는 강제 조작(`cleanup.run`·
+`cleanup.skip`, 머지된 행의 `pass`·`skip`)은 먼저 GitHub PR이 MERGED이고 그 머지
+커밋이 원격 base에 있는지 다시 읽는다. 결과는 단계 `confirm:landing`에 남는다.
+행에 머지 커밋이 없거나 GitHub의 값과 다르면 그 값으로 고치고 단계
+`update:merge_sha <bead_id>`를 남긴 뒤 고친 커밋으로 확인한다. 확인되지 않으면
+결과 확정, 정리, Bead 닫기를 하지 않고 `failed`와 사유(`pr_not_merged`,
+`not_in_base`, `pr_read_failed:<원인>` 등)로 답한다.
+
+`cleanup.run`은 그 Bead의 열린 대화 기록을 정산한 뒤 정리를 잇는다. 멈춘 배포가
+그 뒤 성공했으면 base가 더 나아갔어도 배포하지 않고 남은 정리만 한다. 새로
+배포할 때는 지금 base 끝이 실패한 배포의 커밋을 포함해야 하고, 아니면
+`deployment_target_not_covering_failed`로 실패한다. 배포 작업을 지목한
+`repo_operation.run`도 같다.
+
+배포를 꺼 둔 저장소에서는 `cleanup.run`도 배포 스크립트를 실행하지 않고 정리만
+잇는다. 이때 `steps`에 `run:deploy <bead_id>`가 `skipped`,
+`deploy_opted_out`으로 남고 `skipped_checks`에도 `deploy_opted_out`이 들어가며,
+`line`이 배포하지 않았다고 말한다. 앞선 검증이 길어 `started`로 먼저 답할 때는
+아직 배포 차례가 오지 않았으므로 단계와 조건은 남기지 않고, `line`에 배포 없이
+정리한다고만 적는다.
 
 #### 정리가 멈춘 머지된 PR 대기 행 완료로 내리기
 
@@ -2044,26 +2095,182 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 모니터는 해당 저장소의 `root_dir`도 보낸다. [완료로 내리기]는 `cleanup_failed`
 기록이 있고 행에 `merge_sha`가 있는 PR 대기 행에만 나온다.
 
-서버는 요청 시점에 다시 확인한다. GitHub PR이 MERGED이고 머지 커밋이 행의
-`merge_sha`와 같으며, 그 커밋이 원격 base 끝의 조상이어야 한다. 그 Bead의 실행
-중이거나 창을 기다리는 시도, queued·running 저장소 작업, 진행 중인 폐기, 열린
-대화·해결 창이 있으면 거절한다. 다른 저장소 대상 PR도 거절한다.
+강제 요청 `pr_wait.settle`이 처리한다. 그 Bead의 실행 중이거나 창을 기다리는
+시도, 대기 중인 저장소 작업, 진행 중인 폐기, 열린 대화 기록을 먼저 정리한다.
+검증·배포 스크립트가 실제로 돌고 있으면 그 뒤에 선다(`queued`).
 
-받아들이면 행을 `done`으로 옮기고 그 Bead의 머지 큐 항목·재시도 사다리·
-`cleanup_failed`·`fix_waits`·completion intent를 지운다. `retry_wait` 시도의
-`retry.next_at`은 null이 된다. Bead가 닫히지 않았으면 닫고, 타임라인에
-`user_action` 한 줄을 남긴다. 검증·배포 성공 증거와 공유 스펙 결과는 만들지
-않는다. 워크트리와 브랜치는 그대로 남는다.
+그다음 GitHub PR이 같은 머지 커밋으로 MERGED이고 그 커밋이 원격 base 끝의
+조상인지 요청 시점에 다시 확인한다. 확인되면 행을 `done`으로 옮기고 Bead를
+닫는다. 확인되지 않으면 행만 내리고 Bead는 닫지 않으며 `notes`에 그 사실을
+적는다. 검증·배포 성공 증거와 공유 스펙 결과는 만들지 않는다. 워크트리와
+브랜치는 그대로 남는다.
 
-응답의 `queue`가 최신 상태다. `conflict: true`면 적용되지 않았다. 그 외에는
-`settled`가 결과이고, 거절이면 `reason`이 이유 코드다: `not_in_pr_wait`,
-`merge_sha_missing`, `merge_sha_changed`, `cleanup_not_stopped`,
-`attempt_running`, `repo_operation_active`, `discard_in_progress`,
-`conversation_open`, `foreign_target`, `pr_unresolved`, `pr_read_failed`,
-`pr_not_merged`, `merge_commit_mismatch`, `base_unresolved`,
-`base_fetch_failed`, `not_in_base`, `base_check_failed`, `bd_read_failed`,
-`bd_close_failed`, `action_in_flight`, `no_attachment`, `error`. 충돌 시 새
-버전으로 자동 재전송하지 않는다.
+GitHub를 읽거나 Bead를 닫는 사이 새로 생긴 시도, 저장소 작업, 폐기, 대화 기록은
+행을 내리기 직전에 같은 단계로 다시 정리한다. 행을 옮기는 저장이 적용되지 않으면
+닫은 Bead를 원래 상태로 되돌리고(`restore:bead`) `failed`로 답한다.
+
+응답은 `{ bead_id, settled, conflict, reason, force, queue }`다.
+`conflict: true`면 적용되지 않았고 새 버전으로 자동 재전송하지 않는다. 그 외의
+결과는 [`force`](#기존-버튼의-강제-결과)에 있다.
+
+#### 강제 요청
+
+사람이 요청한 정리·재시도·확정을 한 주소로 받는다. 세션은
+`POST /api/worker/force`를, 화면 클릭은 WebSocket `worker-force`를 쓰고 같은
+처리기가 둘을 처리한다. 평소 거절 사유가 되던 조건은 먼저 치우고 진행하므로
+`refused`라는 결과는 없다. 조작 목록의 정본은 `server/worker/force/exits.js`다.
+
+요청 필드:
+
+| 필드           | 뜻                                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------- |
+| `request_id`   | 호출자가 만든 고유 값 (`[A-Za-z0-9._:-]` 8~128자). 사람의 요청 한 번이 값 하나다                        |
+| `root_dir`     | 저장소 절대 경로. WebSocket에서는 생략하면 연결된 저장소다                                              |
+| `target`       | `{ kind, … }`. 종류마다 식별자가 다르다 (아래 표)                                                       |
+| `action`       | 그 종류의 조작 이름                                                                                     |
+| `actor`        | `{ kind: "click" }`(WebSocket 전용) 또는 `{ kind: "session", session_ref }`                             |
+| `reason`       | 사람이 읽는 사유 한 줄. 세션과 `patch`는 필수                                                           |
+| `pin`          | `merge`와 리뷰 보류 `release`는 `{ pr_number, head_sha }`, `interrupt`는 `{ operation_id, generation }` |
+| `interrupt`    | `true`면 `pin`이 가리키는 실행을 끝내고 진행한다                                                        |
+| `path`·`value` | `patch` 전용. 문자열 배열 경로와 새 값                                                                  |
+
+| `target.kind`    | 식별자             | `action`                                |
+| ---------------- | ------------------ | --------------------------------------- |
+| `attempt`        | `attempt_id`       | `end`, `resume`, `discard`              |
+| `bead`           | `bead_id`          | `clear`, `pass`, `fail`, `skip`         |
+| `queue_entry`    | `bead_id`          | `remove`, `start`                       |
+| `prerequisite`   | `bead_id`          | `skip`                                  |
+| `provider_hold`  | `runner`           | `release`                               |
+| `review_hold`    | `bead_id`          | `release`                               |
+| `pr_wait`        | `bead_id`          | `merge`, `settle`, `remove`             |
+| `repo_operation` | `operation_id`     | `run`, `pass`, `fail`, `skip`, `cancel` |
+| `cleanup`        | `bead_id`          | `run`, `skip`                           |
+| `discard`        | `operation_id`     | `abandon`, `finish`                     |
+| `conversation`   | `conversation_key` | `settle`                                |
+| `external_wait`  | `wait_id`          | `resume`, `end`                         |
+| `queue`          | 없음               | `patch`                                 |
+
+`bead`의 `pass`·`fail`·`skip`은 여러 Bead가 함께 걸린 저장소 작업에서 그 Bead의
+연결에만 적용한다. 어느 작업인지 `operation_id`로 지정하고, 생략하면 그 Bead가
+기다리거나 멈춘 작업, 없으면 가장 최근 작업이다. 작업 전체에 적용하려면
+`repo_operation`을 대상으로 한다. 강제로 통과시킨 결과는 그 Bead의 정리와
+닫기에만 쓰이고 다른 Bead의 성공 근거가 되지 않는다. 작업 전체를 확정할 때도
+Bead마다 따로 처리한다. 병합을 확인하지 못한 Bead에는 강제 결과를 적지 않고
+정리하지 않으며, 한 Bead의 실패가 다른 Bead의 확정과 정리를 막지 않는다.
+하나라도 실패하면 `failed`와 첫 실패로 답하고 나머지 결과는 `steps`에 남긴다.
+
+머지 전 검증에는 `skip`이 없다. 결과를 넘어 병합하려면 `pr_wait.merge`를 쓴다.
+`repo_operation`·`bead` 대상의 `skip`이 머지 전 검증을 가리키면
+`bad_request`(`action_unknown`)다.
+
+실행 중인 스크립트 뒤에 서는 요청은 그 스크립트가 끝나면 이어진다. 보류된 기록의
+프로세스 그룹에 자식이 살아 있어도 실행 중으로 본다. 끝났는지 알 수 없는 기록
+뒤에서는 배포만 이어진다. 배포 스크립트가 잡는 잠금을 확보해 앞선 배포가 돌지
+않는 것을 확인하기 때문이고, 설정 화면의 수동 배포도 같다. 검증과 일회성 작업의
+`run`은 종료가 확인되거나 사람이 그 기록의 결과를 확정할 때까지 `queued`로 선다
+(`waiting_for.unconfirmed`).
+
+저장소 작업의 `cancel`은 스크립트를 끝내고 종료를 확인했을 때만 `cancelled`로
+닫는다. 확인하지 못하면 `failed`와 `process_unconfirmed`로 답하고, 그 기록은
+뒤의 실행을 계속 막는다. `bead.clear`처럼 Bead의 연결을 떼는 조작은 종료를
+몰라도 연결을 뗀다. 이때 남은 Bead가 없는 기록은 보류로 남아 뒤의 실행을 막고,
+그 사실을 `notes`에 적는다. Worker는 종료가 확인되면 그 기록을 `cancelled`로
+닫는다. 그 전에 풀려면 그 작업을 `repo_operation`으로 지정해 결과를
+확정한다(`pass`, `fail`).
+
+`queue_entry.start`는 대기 자리가 없어도 `process_unconfirmed`가 남은 Bead에 쓸
+수 있다. 이 표시는 이 조작과 종료를 확인한 `attempt.end`만 푼다. `resume`과
+`prerequisite.skip`은 표시가 남아 있으면 `process_unconfirmed`로 실패한다.
+
+`patch`는 `path`가 가리키는 한 자리를 `value`로 바꾼다. 대기열이 읽을 때 쓰는
+형식 정리를 그대로 통과하는 값만 쓰고, 이전 값·호출자·사유를 같은 쓰기로 장부에
+남긴다. 장부와 요청 기록, 넘긴 리뷰 조건(`review_waivers`), 강제 처리기만 쓰는
+표시(`forced`, `force_request`, `pr_skips` 등)는 바꿀 수 없다. 표시를 담은
+기록이나 배열을 통째로 바꿔도 같다. 표시의 목록은
+`server/worker/force/patch.js`의 `FORCED_MARKS`다. 손댄 저장소 작업은 실제
+실행으로 다시 끝나기 전까지 다른 Bead의 성공 근거에서 빠진다. 화면에는 없다.
+
+응답:
+
+- `outcome`: `applied`(끝까지 처리), `started`(배포·검증·머지를 시작함),
+  `queued`(실행 중인 작업 뒤에 세움), `failed`(처리 중 실제 실패).
+- `steps`: `{ step, result, reason? }[]`. `result`는 `ok`, `skipped`(이미 됐거나
+  하지 않은 일), `unconfirmed`(확인하지 못하고 진행), `failed`다. 같은 정리가
+  다시 필요했으면 이름 뒤에 `(2)`처럼 번호를 붙인 줄이 따로 남는다.
+- `skipped_checks`: 이 요청이 건너뛴 평소 조건의 이름들.
+- `failure`: 실패한 단계와 사유 `{ step, reason }`, 아니면 `null`.
+- `waiting_for`: `queued`일 때 앞선 실행
+  `{ operation_id, generation, kind, bead_ids }`. 이 값을 `pin`에 담아
+  `interrupt: true`로 다시 보내면 그 실행을 끝내고 진행한다. `own: true`면 이
+  요청이 만든 실행이 차례를 기다리는 것이고, `unconfirmed: true`면 그 작업의
+  종료를 확인하지 못해 기다리는 것이다. 둘 다 끝낼 실행이 없다.
+- `notes`: 사람이 확인해야 하는 줄. 예: 배포를 중간에 끊은 경우.
+- `line`: 카드의 결과 줄에 그대로 보이는 한 문장. `notes`를 포함한다.
+- `history`: 이력 기록 결과 `ok` 또는 `failed`. 조작 결과는 바꾸지 않는다.
+- `queue`: 처리 뒤 대기열. REST는 `GET /api/worker/queue`와 같은 모양이다.
+
+같은 `request_id`를 다시 보내면 새로 실행하지 않고 저장된 결과를 돌려주거나
+서버가 멈춘 단계부터 잇는다. 끝난 요청은 최근 300건까지 전체를 남기고, 그 앞
+2,000건은 결과·실패 단계·`line`만 남긴다. 줄어든 기록도 같은 답을 돌려주며
+`steps`만 비어 있다. 끝나지 않았거나 병합 결과를 아직 지켜보는 요청은 줄이지
+않는다. 같은 `request_id`에 다른 내용이 오면 `bad_request`다.
+
+뒤에 세운 요청은 같은 `target.kind`와 식별자로 온 새 요청이 대신한다. 앞의
+요청은 `failed`와 `superseded`로 끝나고, 등록해 둔 실행 전 배포도 함께 취소된다.
+같은 Bead의 다른 대상에 온 요청은 차례만 나누고 대신하지 않는다.
+
+요청 자체가 잘못된 경우(모르는 대상·조작, 없는 식별자, 사유나 `pin` 누락, 호출자
+검사 불통과)만 `bad_request`이고, REST는 `code`에, WebSocket은
+`error.details.code`에 이유 코드를 싣는다. REST로 온 `click`, 세션 참조 없는
+세션 요청, 실행 중인 무인 시도의 세션 참조가 호출자 검사에 걸린다.
+
+화면 클릭은 `expected_revision`을 함께 보낸다. 고른 대상이 그 사이 바뀌었으면
+`{ applied: false, conflict: true, reason: "selection_changed" }`로 답하고
+적용하지 않는다. 공급자 보류, 외부 작업 대기, 실행 전 수동 배포 요청, 대화
+기록은 판본만으로 교체를 알 수 없어, 창의 조작에 실린 `seen`을 그대로 되돌려
+보내야 한다. 값이 없거나 지금 기록과 다르면 같은 답이다. 세션 호출은 판본을
+대조하지 않고 최신 상태에 적용하며 `pin`만 대조한다.
+
+##### 강제 조작 창의 목록
+
+`list-worker-force-targets`는 읽기 요청이다. 입력은
+`{ subject?, root_dir? }`이고 `subject`는 `{ kind: "bead", bead_id }`,
+`{ kind: "repo_operation", operation_id }`,
+`{ kind: "provider_hold", runner, target_id? }` 중 하나다. 응답은
+`{ revision, options, leftovers }`다.
+
+- `options`: `subject`에 지금 쓸 수 있는 조작
+  `{ target, action, label, description, about, pin?, seen?, live }[]`.
+  `target`·`action`·`pin`·`seen`을 그대로 `worker-force`에 싣고 `revision`을
+  `expected_revision`으로 보낸다. `live`는 그 조작이 뒤에 설 실행 중인 작업이다.
+  비어 있지 않을 때만 끝내기 선택을 보이고, 고르면 첫 항목의 `operation_id`와
+  `generation`을 `pin`에 더해 `interrupt: true`로 보낸다. `patch`는 나오지
+  않는다.
+- `leftovers`: `subject`를 생략했을 때 카드로 그려지지 않는 대상
+  `{ subject, title, detail }[]`. 대기열 밖에 기록만 남은 Bead, 붙은 실행이 없는
+  공급자 보류, 종료를 확인하지 못한 채 Bead가 모두 떨어진 저장소 작업, 뒤에 세워
+  둔 강제 요청이다.
+
+뒤에 세워 둔 요청이 있는 동안 대기열 스냅샷에 그 `request_id` 배열
+`force_waiting`이 실린다. 없으면 키를 생략한다. 화면은 이 값에서 사라진 요청의
+대기 줄을 지운다.
+
+##### 기존 버튼의 강제 결과
+
+[완료로 내리기], [정리 재시도]·[배포 재시도]·[배포 없이 정리], [머지], ✕ 내리기,
+[폐기], [폐기 포기], [지금 시작], [지금 재시도], ▶ 이어하기는 메시지 이름과 변경
+대조를 그대로 두고 같은 처리기로 넘긴다. 강제 처리기가 맡은 응답에는
+`force: { request_id, target, action, pin, outcome, line, steps, failure, waiting_for }`가
+실린다. ✕ 내리기, [지금 시작], [지금 재시도], ▶ 이어하기, 실행 중인 검증·배포의
+`취소`는 평소 경로가 먼저 처리하고, 평소 경로가 받지 않는 상태일 때만 `force`를
+싣는다. [지금 시작]이 자리나 레인 순서를 기다리는 것은 받지 않은 상태가 아니다.
+그것을 넘는 시작은 강제 조작 창의 `queue_entry.start`에만 있다. [폐기]의
+`attempt_id`가 그 `bead_id`의 시도가 아니면 `selection_changed`로 답한다.
+
+카드의 결과 줄은 `line`을 그대로 보인다. `failed`와 `queued`는 다음 클릭까지
+남는다. `queued`이고 `waiting_for`에 `own`도 `unconfirmed`도 없으면
+`끝내고 지금 진행`이 붙고, 누르면 `waiting_for`를 `pin`에 담은 `interrupt: true`
+요청을 `worker-force`로 보낸다.
 
 #### 대기 중인 검증·배포 취소
 
@@ -2182,10 +2389,10 @@ Worker 화면과 모니터 저장소 설정 창의 검증·배포 행은 실행 
   `repo_operation_cancel_stale`(다른 attempt·시작 시각·프로세스 번호·요청),
   `repo_operation_not_running`(대기 중 — 위 대기 취소를 쓴다),
   `repo_operation_finished`, `repo_operation_finishing`(종료 처리 중),
-  `repo_operation_held`, `repo_operation_cancel_unsupported`(취소 신호를 모르는
-  이전 감독 프로세스), `repo_operation_cancel_failed`(서버 내부 오류),
-  `no_attachment` 중 하나다. 확인 플래그나 실행 식별이 빠진 요청은 `bad_request`
-  오류다.
+  `repo_operation_cancel_failed`(서버 내부 오류), `no_attachment` 중 하나다.
+  결과 확인을 보류한 실행과 취소 신호를 모르는 이전 감독 프로세스는 강제 요청
+  `repo_operation.cancel`로 끝내고 결과를 `force`에 싣는다. 확인 플래그나 실행
+  식별이 빠진 요청은 `bad_request` 오류다.
 
 ### 카드의 단일 배포 취소와 생략
 

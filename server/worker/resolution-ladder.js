@@ -577,7 +577,10 @@ export function conditionWaitTipFor(operations, bead_id, policy) {
       !Array.isArray(operation?.subjects) ||
       !operation.subjects.some(
         (/** @type {any} */ subject) => subject?.bead_id === bead_id
-      )
+      ) ||
+      // A person already answered for this Bead's deployment
+      // (worker-force-api §3); nothing rechecks it by itself any more.
+      operation.forced_subjects?.[bead_id]
     ) {
       continue;
     }

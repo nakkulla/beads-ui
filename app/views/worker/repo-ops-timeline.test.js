@@ -1185,7 +1185,7 @@ describe('post-merge 잡 행 (UI-i60a §4)', () => {
     expect(why?.textContent).toContain('타임아웃 초과');
   });
 
-  test('offers only 기록 닫기 on a failed job row', () => {
+  test('offers only 기록 닫기 and ⋯ on a failed job row', () => {
     const row = renderRow(
       jobCard({
         state: 'failed',
@@ -1198,8 +1198,26 @@ describe('post-merge 잡 행 (UI-i60a §4)', () => {
       row.querySelectorAll('.worker-ev__acts button')
     ).map((button) => button.textContent?.trim());
 
-    expect(buttons).toEqual(['기록 닫기']);
+    expect(buttons).toEqual(['기록 닫기', '⋯']);
   });
+
+  test.each(['succeeded', 'running', 'queued'])(
+    'opens the 강제 조작 창 on a %s row that has no other action',
+    (state) => {
+      const row = renderRow(jobCard({ state }));
+
+      const buttons = Array.from(
+        row.querySelectorAll('.worker-ev__acts button')
+      ).map((button) => ({ .../** @type {HTMLElement} */ (button).dataset }));
+
+      expect(buttons).toEqual([
+        {
+          forceKind: 'repo_operation',
+          forceId: row.getAttribute('data-operation-id')
+        }
+      ]);
+    }
+  );
 });
 
 describe('post_merge_jobs 정리 멈춤 행 (UI-i60a §1)', () => {
@@ -1278,7 +1296,7 @@ describe('post_merge_jobs 정리 멈춤 행 (UI-i60a §1)', () => {
       row.querySelectorAll('.worker-ev__acts button')
     ).map((button) => button.textContent?.trim());
 
-    expect(buttons).toEqual(['세션에서 이어가기', '정리 재시도']);
+    expect(buttons).toEqual(['세션에서 이어가기', '정리 재시도', '⋯']);
   });
 
   test('keeps the raw job reason inspectable in 세부', () => {
@@ -1368,7 +1386,7 @@ describe('정리 멈춤 행의 짝 판정 (UI-18a5 §3.2)', () => {
       button.textContent?.trim()
     );
 
-    expect(buttons).toEqual(['정리 재시도']);
+    expect(buttons).toEqual(['정리 재시도', '⋯']);
   });
 
   test('hides both halves after the conversation took over', () => {
@@ -1377,9 +1395,11 @@ describe('정리 멈춤 행의 짝 판정 (UI-18a5 §3.2)', () => {
       handoff: null
     });
 
-    const buttons = row.querySelectorAll('.worker-ev__acts button');
+    const buttons = Array.from(
+      row.querySelectorAll('.worker-ev__acts button')
+    ).map((button) => button.textContent?.trim());
 
-    expect(buttons.length).toBe(0);
+    expect(buttons).toEqual(['⋯']);
   });
 });
 
@@ -1422,7 +1442,7 @@ describe('수동 배포 실패 행의 [세션에서 이어가기] (UI-jbl1 §3.3
     const mount = drawn(manualFailure());
 
     const buttons = Array.from(
-      mount.querySelectorAll('.worker-ev__acts button')
+      mount.querySelectorAll('.worker-ev__acts .worker-ev__btn')
     ).map((button) => [
       button.textContent?.trim(),
       /** @type {HTMLElement} */ (button).dataset.operationId
