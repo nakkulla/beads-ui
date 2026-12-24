@@ -577,10 +577,9 @@ describe('forced settle', () => {
 
   /** @param {ReturnType<typeof waitingRow>} made */
   function queueDeployment({ store, workspace }) {
-    const { attempt_id: _own, ...record } = operationRecord();
     store.ensureRepoOperation(
       workspace,
-      /** @type {any} */ ({ ...record, operation_id: 'deploy-1' })
+      /** @type {any} */ ({ ...operationRecord(), operation_id: 'deploy-1' })
     );
     return store.snapshot(workspace).repo_operations['deploy-1'].attempt_id;
   }
@@ -757,10 +756,12 @@ describe('forced settle', () => {
       queue: { repo_operations: { 'deploy-1': operationRecord(shared) } }
     });
     duringRead(made, () => {
-      const { attempt_id: _own, ...record } = operationRecord(shared);
       made.store.ensureRepoOperation(
         made.workspace,
-        /** @type {any} */ ({ ...record, operation_id: 'deploy-1' })
+        /** @type {any} */ ({
+          ...operationRecord(shared),
+          operation_id: 'deploy-1'
+        })
       );
     });
 

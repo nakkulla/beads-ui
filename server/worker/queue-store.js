@@ -13461,7 +13461,7 @@ export function createQueueStore(options = {}) {
      *
      * @param {string} workspace
      * @param {string} request_id
-     * @param {Partial<Pick<import('./force/records.js').ForceRequestRecord, 'state'|'outcome'|'failure'|'waiting_for'|'history'|'notes'|'follow'>>} patch
+     * @param {Partial<Pick<import('./force/records.js').ForceRequestRecord, 'state'|'outcome'|'failure'|'waiting_for'|'history'|'notes'|'skipped_checks'|'follow'>>} patch
      * @returns {QueueOpResult}
      */
     updateForceRequest(workspace, request_id, patch) {

@@ -287,6 +287,7 @@ export function createForceHandler(deps) {
           outcome: outcome ?? 'applied',
           failure: null,
           notes: run.notes(),
+          skipped_checks: run.skippedChecks(),
           ...(follow ? { follow } : {})
         },
         bead_id
@@ -313,7 +314,8 @@ export function createForceHandler(deps) {
             step: run.failedAt(error) ?? name,
             reason: failureReason(error)
           },
-          notes: run.notes()
+          notes: run.notes(),
+          skipped_checks: run.skippedChecks()
         },
         bead_id
       );

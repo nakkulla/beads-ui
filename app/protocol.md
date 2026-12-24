@@ -2049,6 +2049,11 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 응답은 `{ bead_id, retried, conflict, reason, force, queue }`이고 결과는
 [`force`](#기존-버튼의-강제-결과)에 있다. `queue`가 최신 상태다.
 
+배포를 꺼 둔 저장소에서는 `cleanup.run`도 배포 스크립트를 실행하지 않고 정리만
+잇는다. 이때 `steps`에 `run:deploy <bead_id>`가 `skipped`,
+`deploy_opted_out`으로 남고 `skipped_checks`에도 `deploy_opted_out`이 들어가며,
+`line`이 배포하지 않았다고 말한다.
+
 #### 정리가 멈춘 머지된 PR 대기 행 완료로 내리기
 
 `worker-pr-wait-settle`은 카드의 `bead_id`와 `expected_revision`을 받는다.
@@ -2064,6 +2069,10 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 닫는다. 확인되지 않으면 행만 내리고 Bead는 닫지 않으며 `notes`에 그 사실을
 적는다. 검증·배포 성공 증거와 공유 스펙 결과는 만들지 않는다. 워크트리와
 브랜치는 그대로 남는다.
+
+GitHub를 읽거나 Bead를 닫는 사이 새로 생긴 시도, 저장소 작업, 폐기, 대화 기록은
+행을 내리기 직전에 같은 단계로 다시 정리한다. 행을 옮기는 저장이 적용되지 않으면
+닫은 Bead를 원래 상태로 되돌리고(`restore:bead`) `failed`로 답한다.
 
 응답은 `{ bead_id, settled, conflict, reason, force, queue }`다.
 `conflict: true`면 적용되지 않았고 새 버전으로 자동 재전송하지 않는다. 그 외의
@@ -2121,8 +2130,9 @@ Worker와 모니터는 `pr_wait[].failure_skip`이 있을 때만 해당 조작�
 
 - `outcome`: `applied`(끝까지 처리), `started`(배포·검증·머지를 시작함),
   `queued`(실행 중인 작업 뒤에 세움), `failed`(처리 중 실제 실패).
-- `steps`: `{ step, result, reason? }[]`. `result`는 `ok`, `skipped`(이미 된
-  일), `unconfirmed`(확인하지 못하고 진행), `failed`다.
+- `steps`: `{ step, result, reason? }[]`. `result`는 `ok`, `skipped`(이미 됐거나
+  하지 않은 일), `unconfirmed`(확인하지 못하고 진행), `failed`다. 같은 정리가
+  다시 필요했으면 이름 뒤에 `(2)`처럼 번호를 붙인 줄이 따로 남는다.
 - `skipped_checks`: 이 요청이 건너뛴 평소 조건의 이름들.
 - `failure`: 실패한 단계와 사유 `{ step, reason }`, 아니면 `null`.
 - `waiting_for`: `queued`일 때 앞선 실행

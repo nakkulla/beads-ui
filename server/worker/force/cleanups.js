@@ -33,8 +33,11 @@ export async function runCleanupAgain(ctx, run) {
   }
   await clearDiscard(ctx, run, bead_id);
   const queue = ctx.store.snapshot(ctx.workspace);
+  // This workspace may have turned deployment off, which holds here too: the
+  // cleanup goes on without one and says so.
+  const undeployed = queue.repo_ops_opt_out.deploy;
   await waitForTurn(ctx, run, {
-    deploys: cleanupStepOf(queue, bead_id) === 'repo_operations'
+    deploys: !undeployed && cleanupStepOf(queue, bead_id) === 'repo_operations'
   });
   for (const [operation_id, operation] of Object.entries(
     queue.repo_operations
@@ -45,6 +48,10 @@ export async function runCleanupAgain(ctx, run) {
       operationLive(ctx.att, queue, operation_id) ||
       !operation.subjects.some((subject) => subject.bead_id === bead_id)
     ) {
+      continue;
+    }
+    if (operation.kind === 'deploy' && undeployed) {
+      // Nothing delivers past the held record, so it stays as it is.
       continue;
     }
     if (operation.kind === 'deploy') {

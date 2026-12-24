@@ -3382,7 +3382,9 @@ export function createPrActions(deps) {
    * when the synced base tip is no longer the failed deploy's target, and
    * as `target_moved` or `repo_operation_busy` when the coordinator's last
    * check before the launch refuses it.
-   * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, base_sync: BaseSyncOutcome|null }>}
+   * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, base_sync: BaseSyncOutcome|null, deploy_opted_out?: boolean }>}
+   * - `deploy_opted_out` when it went on without the deployment because this
+   * workspace turned deployment off.
    */
   async function runCleanup(bead_id, refs = {}, options = {}) {
     const retry_authorized = options.retry_authorized === true;
@@ -3888,7 +3890,8 @@ export function createPrActions(deps) {
         }
         return {
           ...(await closeCoveredRow(bead_id, false, false, foreign)),
-          base_sync
+          base_sync,
+          ...(deployed.opted_out ? { deploy_opted_out: true } : {})
         };
       }
       // A base that declares no `repo-ops/config.toml` has nothing to verify
@@ -7577,7 +7580,7 @@ export function createPrActions(deps) {
    *
    * @param {string} bead_id
    * @param {{ again?: string }} [options]
-   * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null }>}
+   * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, deploy_opted_out?: boolean }>}
    */
   async function forceCleanup(bead_id, { again } = {}) {
     if (!(await takeSlot(bead_id))) {

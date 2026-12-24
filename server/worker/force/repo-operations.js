@@ -13,6 +13,7 @@
 import { isImplementationAttempt } from '../../../app/utils/active-attempts.js';
 import { retryTipOf } from '../repo-operation-coordinator.js';
 import {
+  cleanupStepOf,
   coordinatorOf,
   liveExecutions,
   noteCutDeployment,
@@ -30,6 +31,9 @@ const CLEANUP_STEP_OF = Object.freeze({
   deploy: 'repo_operations',
   job: 'post_merge_jobs'
 });
+
+/** Where a cleanup stands while its deployment is still ahead of it. */
+const UP_TO_DEPLOY = new Set([null, 'base_containment', 'repo_operations']);
 
 /**
  * The record an identifier stands for now: the run a manual request launched,
@@ -106,6 +110,23 @@ async function continueLanding(ctx, run, attempt) {
 }
 
 /**
+ * Say that a retry went on without a deployment, because this workspace turned
+ * deployment off. The setting holds for a forced request too, so a person who
+ * pressed [배포 재시도] must not read the finished cleanup as a deployment.
+ *
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ */
+async function sayUndeployed(run, bead_id) {
+  await run.step(`run:deploy ${bead_id}`, () => ({
+    result: 'skipped',
+    reason: 'deploy_opted_out'
+  }));
+  run.skip('deploy_opted_out');
+  run.note('배포를 꺼 둔 저장소라 배포하지 않았습니다');
+}
+
+/**
  * Run a merged row's cleanup: past the step whose result was just forced, or
  * the stopped step itself once more when `again`.
  *
@@ -116,6 +137,7 @@ async function continueLanding(ctx, run, attempt) {
  * @returns {Promise<'applied'|'started'>}
  */
 export async function continueCleanup(ctx, run, bead_id, options = {}) {
+  const queue = ctx.store.snapshot(ctx.workspace);
   const cleaned = await run.step(
     `${options.again ? 'run' : 'continue'}:cleanup ${bead_id}`,
     async () => {
@@ -126,6 +148,14 @@ export async function continueCleanup(ctx, run, bead_id, options = {}) {
         ),
         ctx.answer_wait_ms
       );
+      // One that goes on past this answer reads the same setting on its way.
+      const undeployed = result
+        ? result.deploy_opted_out === true
+        : queue.repo_ops_opt_out.deploy &&
+          UP_TO_DEPLOY.has(cleanupStepOf(queue, bead_id));
+      if (options.again && undeployed) {
+        await sayUndeployed(run, bead_id);
+      }
       if (result && !result.ok) {
         throw new ForceFailure(
           [result.step, result.reason].filter(Boolean).join(':') ||

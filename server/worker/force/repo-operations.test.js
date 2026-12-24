@@ -648,6 +648,115 @@ describe('forced run', () => {
   });
 });
 
+describe('forced cleanup where deployment is turned off', () => {
+  const OPTED_OUT = () => ({
+    repo_ops_opt_out: { verify: false, deploy: true }
+  });
+  const UNDEPLOYED = {
+    step: 'run:deploy UI-1',
+    result: 'skipped',
+    reason: 'deploy_opted_out'
+  };
+
+  test.each([
+    ['failed', FAILED, 'script_failed'],
+    ['has no confirmed end', TIMED_OUT, 'deployment_unconfirmed']
+  ])(
+    'finishes without deploying when the deployment %s, and says so',
+    async (_name, fields, reason) => {
+      const { force, queue, runs } = mergedRows({
+        failed: { reason, deploy_operation_id: 'dep' },
+        operations: (repo_id) => ({ dep: deployment(repo_id, fields) }),
+        queue: OPTED_OUT
+      });
+
+      const answer = await force(onCleanup('UI-1'), 'run');
+
+      expect(runs).toEqual([]);
+      expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
+      expect(answer.steps).toEqual([
+        UNDEPLOYED,
+        { step: 'run:cleanup UI-1', result: 'ok' }
+      ]);
+      expect(answer.skipped_checks).toContain('deploy_opted_out');
+      expect(answer.line).toBe(
+        '정리를 마쳤습니다 · 배포를 꺼 둔 저장소라 배포하지 않았습니다'
+      );
+    }
+  );
+
+  test('writes the same to the history', async () => {
+    const { force, att } = mergedRows({
+      failed: { reason: 'script_failed', deploy_operation_id: 'dep' },
+      operations: (repo_id) => ({ dep: deployment(repo_id, FAILED) }),
+      queue: OPTED_OUT
+    });
+
+    await force(onCleanup('UI-1'), 'run');
+
+    expect(att.historyFeed.timeline.readTimeline('UI-1')).toContainEqual(
+      expect.objectContaining({
+        summary: expect.stringContaining('배포하지 않았습니다'),
+        force: expect.objectContaining({
+          steps: expect.arrayContaining([UNDEPLOYED]),
+          skipped_checks: expect.arrayContaining(['deploy_opted_out'])
+        })
+      })
+    );
+  });
+
+  test('says so already while the verification before it still runs', async () => {
+    const { force, runs } = mergedRows({
+      declares: ['verify', 'deploy'],
+      queue: OPTED_OUT
+    });
+
+    const answer = await force(onCleanup('UI-1'), 'run');
+
+    expect(runs.map((run) => run.kind)).toEqual(['verify']);
+    expect(answer.outcome).toBe('started');
+    expect(answer.steps).toContainEqual(UNDEPLOYED);
+    expect(answer.line).toBe(
+      '시작했습니다 · 배포를 꺼 둔 저장소라 배포하지 않았습니다'
+    );
+  });
+
+  test('warns that the deployment it cut off is not followed by another', async () => {
+    const { force, runs } = mergedRows({
+      processes: [{ pid: 600, started_at: 100 }],
+      operations: (repo_id) => ({ dep: deployment(repo_id, runningAs(600)) }),
+      queue: OPTED_OUT
+    });
+    const waited = await force(onCleanup('UI-1'), 'run');
+    const { operation_id, generation } = waited.waiting_for;
+
+    const answer = await force(onCleanup('UI-1'), 'run', {
+      interrupt: true,
+      pin: { operation_id, generation }
+    });
+
+    expect(runs).toEqual([]);
+    expect(answer.notes).toEqual([
+      '배포 중단됨, 서버 상태 확인 필요',
+      '배포를 꺼 둔 저장소라 배포하지 않았습니다'
+    ]);
+  });
+
+  test('says nothing of a deployment the cleanup was already past', async () => {
+    const { force, queue } = mergedRows({
+      cursor: 'branch_cleanup',
+      failed: { reason: 'script_failed' },
+      queue: OPTED_OUT
+    });
+
+    const answer = await force(onCleanup('UI-1'), 'run');
+
+    expect(queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
+    expect(stepsOf(answer)).toEqual(['run:cleanup UI-1 → ok']);
+    expect(answer.skipped_checks).not.toContain('deploy_opted_out');
+  });
+});
+
 describe('forced cancel', () => {
   test('ends the script and says the server may be half deployed', async () => {
     const { force, queue, processes } = mergedRows({

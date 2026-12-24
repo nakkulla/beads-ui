@@ -106,6 +106,9 @@ export async function within(work, timeout_ms) {
  * @property {(line: string) => void} note - A line the response and the
  * history repeat.
  * @property {() => string[]} notes
+ * @property {(check: string) => void} skip - A check this request turned out to
+ * skip, beside the ones its exit always does.
+ * @property {() => string[]} skippedChecks
  * @property {(value: ForceFollow) => void} follow - What a `started` request
  * still has to learn after it answered.
  * @property {() => ForceFollow|null} followed
@@ -125,6 +128,7 @@ export function createForceRun(deps) {
   );
   /** @type {string[]} */
   const notes = [...(record.notes ?? [])];
+  const skipped_checks = new Set(record.skipped_checks);
   /** @type {ForceFollow|null} */
   let follow = null;
   /** @type {Map<unknown, string>} */
@@ -139,6 +143,10 @@ export function createForceRun(deps) {
       }
     },
     notes: () => notes,
+    skip(check) {
+      skipped_checks.add(check);
+    },
+    skippedChecks: () => [...skipped_checks],
     follow(value) {
       follow = value;
     },

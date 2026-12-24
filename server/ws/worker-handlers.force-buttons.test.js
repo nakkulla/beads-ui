@@ -817,10 +817,10 @@ describe('[배포 없이 정리]와 [배포 재시도]', () => {
 describe('배포를 지목하지 않은 [정리 재시도]', () => {
   /**
    * Press [정리 재시도] on a cleanup that stopped at `repo_operations`, as a
-   * card with no deployment to name sends it.
+   * card with no deployment to name sends it. `evidence` is what the
+   * coordinator says of the stopped deployment.
    *
-   * @param {{ stop?: Record<string, unknown>, deploy?: Record<string, unknown>, evidence?: (store: ReturnType<typeof workspace>) => any }} input -
-   * `evidence` is what the coordinator says of the stopped deployment.
+   * @param {{ stop?: Record<string, unknown>, deploy?: Record<string, unknown>, evidence?: (store: ReturnType<typeof workspace>) => any }} input
    */
   async function pressUnnamed({ stop, deploy, evidence }) {
     const forceCleanup = vi.fn(async () => ({
