@@ -1861,7 +1861,7 @@ import {
   verificationProgress
 } from './verification-progress.js';
 import { WAIT_LIMIT_MS, pressureWait } from './verification-records.js';
-import { owesClaimRelease } from './worker-claim.js';
+import { isWorkerClaimActor, owesClaimRelease } from './worker-claim.js';
 
 /**
  * @typedef {{ pr_url: string, head_sha: string, operation_id?: string, related_sha256?:string }} ReverifyPair
@@ -4302,7 +4302,7 @@ export function hasFailureResumeLaunchEvidence(queue, child_attempt_id) {
 /**
  * A reserved child is never its bead's latest attempt, so nothing could release
  * its claim once the record is gone. The failure it was to resume becomes the
- * latest again and takes the claim over.
+ * latest again and takes the claim over, name included.
  *
  * @param {Attempt|undefined} child
  * @param {Attempt|undefined} failed
@@ -4311,15 +4311,13 @@ function returnOwedClaim(child, failed) {
   if (!child || !failed || !owesClaimRelease(child)) {
     return;
   }
-  failed.claim_actor ??= child.claim_actor;
-  if (owesClaimRelease(failed)) {
-    return;
-  }
-  failed.worker_claim = 'pending';
+  // The names differ only on a child an older server claimed under its own. bd
+  // took that claim, so nothing is left under the failure's name.
+  failed.claim_actor = child.claim_actor ?? failed.claim_actor;
   // A person's name owes nothing as `pending`, and this claim is confirmed.
-  if (!owesClaimRelease(failed)) {
-    failed.worker_claim = child.worker_claim;
-  }
+  failed.worker_claim = isWorkerClaimActor(child.bead_id, failed.claim_actor)
+    ? 'pending'
+    : child.worker_claim;
 }
 
 /**
@@ -13520,7 +13518,26 @@ export function createQueueStore(options = {}) {
         if (!next.interactive_sessions[key]) {
           return false;
         }
-        finishResolution(next, next.interactive_sessions[key], now());
+        const record = next.interactive_sessions[key];
+        const attempt = next.attempts[record.attempt_id ?? ''];
+        // A launch records its window before its attempt, so a server that died
+        // in between left this record as the only proof that a window opened.
+        if (
+          record.kind === 'session_lane' &&
+          attempt?.exec === 'session' &&
+          !attempt.interactive?.pane_id
+        ) {
+          const { pane_id, tmux_session, tmux_window, mux } = record;
+          attempt.interactive =
+            normalizeSessionLaneWindow({
+              ...attempt.interactive,
+              pane_id,
+              tmux_session,
+              tmux_window,
+              mux
+            }) ?? undefined;
+        }
+        finishResolution(next, record, now());
         delete next.interactive_sessions[key];
         return true;
       });

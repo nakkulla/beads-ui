@@ -74915,8 +74915,10 @@ describe('claims an interrupted start leaves behind (UI-rh8q)', () => {
     seedStart(env.store, { status: 'superseded' });
 
     await env.scheduler.reconcile(WS);
+    const early = [...env.runner.spawnOrder];
     await env.scheduler.reconcile(WS);
 
+    expect(early).toEqual([]);
     expect(env.runner.spawnOrder).toEqual([BEAD]);
   });
 
@@ -75216,9 +75218,114 @@ describe('claims an interrupted start leaves behind (UI-rh8q)', () => {
     });
   });
 
+  describe('a reserved child an older server claimed under its own name', () => {
+    const CHILD = 'UI-1-1798128000000-3';
+
+    /**
+     * That server's records after its restart: the failure's own claim was given
+     * back, and the child holds the bead under a name of its own.
+     *
+     * @param {ReturnType<typeof liveIssues>} live
+     * @param {string} claim_actor - The failed attempt's name.
+     */
+    function olderEnv(live, claim_actor) {
+      const env = claimEnv(live);
+      seedStart(env.store, {
+        ...failed_session,
+        status: 'running',
+        claim_actor
+      });
+      env.store.updateAttempt(WS, {
+        attempt_id: PRIOR,
+        patch: { status: 'failed' },
+        failure_resume: {
+          child_attempt_id: CHILD,
+          fingerprint: 'first-error',
+          tier: 'individual',
+          route: null
+        }
+      });
+      seedStart(env.store, {
+        attempt_id: CHILD,
+        status: null,
+        worker_claim: 'written'
+      });
+      seedQueue(env.store, [BEAD]);
+      return env;
+    }
+
+    test.each(['bdui-' + PRIOR, 'operator'])(
+      'gives the bead back when the reservation of %s ends',
+      async (claim_actor) => {
+        const live = liveIssues({
+          [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CHILD }
+        });
+        const env = olderEnv(live, claim_actor);
+        const restarted = env.restart();
+
+        env.store.clearAttemptFailureResume(WS, { bead_id: BEAD });
+        await restarted.reconcile(WS);
+
+        expect(live.writes).toEqual([
+          { kind: 'release', id: BEAD, actor: 'bdui-' + CHILD }
+        ]);
+        expect(live.issues[BEAD]).toMatchObject({
+          status: 'open',
+          assignee: ''
+        });
+        expect(env.record(PRIOR)).toMatchObject({
+          status: 'failed',
+          worker_claim: 'released'
+        });
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    test('leaves the bead to a person who took it again since', async () => {
+      const live = liveIssues({
+        [BEAD]: { status: 'in_progress', assignee: 'operator' }
+      });
+      const env = olderEnv(live, 'operator');
+      const restarted = env.restart();
+
+      env.store.clearAttemptFailureResume(WS, { bead_id: BEAD });
+      await restarted.reconcile(WS);
+      await restarted.reconcile(WS);
+
+      expect(live.writes).toEqual([]);
+      expect(live.issues[BEAD]).toMatchObject({
+        status: 'in_progress',
+        assignee: 'operator'
+      });
+    });
+  });
+
+  test('writes nothing to bd once a discard lands inside the periodic pass', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live);
+    seedStart(env.store, { status: 'failed' });
+    const readMetadata = env.bd.readMetadata.bind(env.bd);
+    vi.spyOn(env.bd, 'readMetadata').mockImplementation((bead_id, key) => {
+      if (key === 'pr_url') {
+        seedActiveDiscard(env.store, BEAD, CUT);
+      }
+      return readMetadata(bead_id, key);
+    });
+
+    await env.scheduler.reconcile(WS);
+
+    expect(Object.keys(env.store.snapshot(WS).discard_operations)).toHaveLength(
+      1
+    );
+    expect(live.writes).toEqual([]);
+    expect(env.record(CUT)?.worker_claim).toBe('pending');
+  });
+
   describe('a session lane cut off before its window', () => {
     /**
-     * @param {{ transport?: string, attempt?: Record<string, any>, rows?: any[] }} [input]
+     * @param {{ transport?: string, attempt?: Record<string, any>, rows?: any[], extra?: Record<string, any> }} [input]
      */
     function laneEnv(input = {}) {
       vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', input.transport ?? 'hub');
@@ -75267,7 +75374,10 @@ describe('claims an interrupted start leaves behind (UI-rh8q)', () => {
           labels: ['worker-ineligible']
         }
       });
-      const env = claimEnv(live, { interactiveLauncher: launcher });
+      const env = claimEnv(live, {
+        interactiveLauncher: launcher,
+        ...input.extra
+      });
       seedQueue(env.store, [BEAD]);
       seedStart(env.store, { exec: 'session', ...input.attempt });
       return { ...env, live, launcher, panes };
@@ -75319,6 +75429,73 @@ describe('claims an interrupted start leaves behind (UI-rh8q)', () => {
       });
       expect(env.live.issues[BEAD].status).toBe('open');
     });
+
+    test('leaves the attempt to a person after a window only its record knew', async () => {
+      const env = laneEnv();
+      env.store.recordInteractiveSession(WS, {
+        bead_id: BEAD,
+        kind: 'session_lane',
+        provider: 'claude',
+        session_id: null,
+        session_id_source: null,
+        mode: 'fresh',
+        source: 'attempt',
+        attempt_id: CUT,
+        pane_id: '%5',
+        tmux_session: 'hub',
+        tmux_window: BEAD,
+        cwd: '/wt/UI-1',
+        launched_at: 1798128000000,
+        state: 'live'
+      });
+
+      await env.scheduler.reconcile(WS);
+      const { interactive_sessions } = env.store.snapshot(WS);
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(interactive_sessions).toEqual({});
+      expect(env.launcher.launch).not.toHaveBeenCalled();
+      expect(env.record(CUT)).toMatchObject({
+        status: 'failed',
+        cause: 'session_exited',
+        worker_claim: 'released',
+        interactive: { pane_id: '%5' }
+      });
+    });
+
+    test.each(/** @type {const} */ (['discard', 'human wait']))(
+      'leaves the attempt to a %s accepted while the windows are listed',
+      async (owner) => {
+        let blocked = false;
+        const env = laneEnv({
+          extra: {
+            store: makeQueueStore({
+              timeline: createBeadTimeline({ workspace_root: WS }),
+              humanWaitBlocked: () => blocked
+            })
+          }
+        });
+        await env.scheduler.reconcile(WS);
+        env.launcher.listPanesExtended.mockImplementationOnce(async () => {
+          if (owner === 'discard') {
+            seedActiveDiscard(env.store, BEAD, CUT);
+          } else {
+            blocked = true;
+          }
+          return { ok: true, rows: [] };
+        });
+
+        await env.scheduler.reconcile(WS);
+
+        expect(env.record(CUT)).toMatchObject({
+          status: 'running',
+          worker_claim: 'pending'
+        });
+        expect(env.live.writes).toEqual([]);
+        expect(env.launcher.launch).not.toHaveBeenCalled();
+      }
+    );
 
     test('waits while the window list cannot be read', async () => {
       const env = laneEnv();

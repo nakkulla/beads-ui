@@ -205,6 +205,27 @@ describe('worker/bd-metadata argv contract', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
+  test('confirms nothing to a caller that stopped being the owner before the read', async () => {
+    const { bd } = heldBead({ held: { id: 'UI-1', status: 'open' } });
+
+    const verdict = await bd.releaseWorkerClaim('UI-1', 'worker', () => false);
+
+    expect(verdict).toBe('unknown');
+  });
+
+  test('confirms nothing to a caller that stopped being the owner during the write', async () => {
+    const { bd, run } = heldBead();
+
+    const verdict = await bd.releaseWorkerClaim(
+      'UI-1',
+      'worker',
+      () => run.mock.calls.length === 0
+    );
+
+    expect(verdict).toBe('unknown');
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   test('pins quick fix route and receipt in one JSON update', async () => {
     const run = vi.fn(async () => ({ code: 0, stdout: '[]', stderr: '' }));
 

@@ -15776,20 +15776,24 @@ export function createScheduler(deps) {
         // durable status is what catches the second, so the candidate is
         // disposed only while it is still `running`, and off the CURRENT
         // record rather than the one selection captured.
-        if (claimed.has(d.attempt.bead_id) || pausing.has(d.attempt_id)) {
-          continue;
-        }
-        const fresh = deps.store.snapshot(workspace);
-        const current = fresh.attempts?.[d.attempt_id];
-        if (
-          !current ||
-          current.status !== 'running' ||
-          deps.store.humanWaitBlocked?.(workspace, current.bead_id) ||
-          discardActive(fresh, {
-            bead_id: current.bead_id,
-            attempt_id: d.attempt_id
-          })
-        ) {
+        const disposable = () => {
+          if (claimed.has(d.attempt.bead_id) || pausing.has(d.attempt_id)) {
+            return null;
+          }
+          const fresh = deps.store.snapshot(workspace);
+          const attempt = fresh.attempts?.[d.attempt_id];
+          return !attempt ||
+            attempt.status !== 'running' ||
+            deps.store.humanWaitBlocked?.(workspace, attempt.bead_id) ||
+            discardActive(fresh, {
+              bead_id: attempt.bead_id,
+              attempt_id: d.attempt_id
+            })
+            ? null
+            : attempt;
+        };
+        const current = disposable();
+        if (!current) {
           continue;
         }
         // The candidate fences above are identical for both kinds; only the
@@ -15803,14 +15807,11 @@ export function createScheduler(deps) {
           await disposeDeadReviewSession(workspace, d.attempt_id, current);
         } else if (current.exec === 'session') {
           const opened = await sessionLaneOpened(workspace, current);
+          // The listing takes long enough for any other owner to step in.
           if (
             opened === null ||
-            claimed.has(current.bead_id) ||
-            pausing.has(d.attempt_id) ||
-            !isDeepStrictEqual(
-              deps.store.snapshot(workspace).attempts[d.attempt_id],
-              current
-            )
+            settling.has(d.attempt_id) ||
+            !isDeepStrictEqual(disposable(), current)
           ) {
             continue;
           }
@@ -29930,17 +29931,16 @@ export function createScheduler(deps) {
               a.bead_id,
               a.claim_actor,
               () => {
-                const latest = latestImplementationAttempt(
-                  deps.store.snapshot(workspace),
-                  a.bead_id
-                );
+                const live = deps.store.snapshot(workspace);
+                const latest = latestImplementationAttempt(live, a.bead_id);
                 return (
                   latest?.attempt_id === attempt_id &&
                   latest.claim_actor === a.claim_actor &&
                   owesClaimRelease(latest) &&
                   latest.status === a.status &&
                   !claimed.has(a.bead_id) &&
-                  !hubWindowPending(latest)
+                  !hubWindowPending(latest) &&
+                  !discardActive(live, { bead_id: a.bead_id, attempt_id })
                 );
               }
             );

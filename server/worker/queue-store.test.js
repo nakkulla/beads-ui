@@ -22862,6 +22862,37 @@ describe('attempt failure resume reservation', () => {
     });
   });
 
+  test.each([
+    ['another Worker name', 'bdui-' + FAILED_ID],
+    ["a person's name", 'operator']
+  ])(
+    'follows the name an older child claimed under past %s',
+    (_name, claim_actor) => {
+      const store = reserveClaimedChild({
+        failed: { claim_actor },
+        child: { claim_actor: 'bdui-' + CHILD_ID, worker_claim: 'written' }
+      });
+
+      store.clearAttemptFailureResume(WS, { bead_id: 'B1' });
+
+      expect(store.snapshot(WS).attempts[FAILED_ID]).toMatchObject({
+        claim_actor: 'bdui-' + CHILD_ID,
+        worker_claim: 'pending'
+      });
+    }
+  );
+
+  test('returns an unconfirmed claim to a failed attempt that still held it', () => {
+    const store = reserveClaimedChild({ failed: { worker_claim: 'written' } });
+
+    store.clearAttemptFailureResume(WS, { bead_id: 'B1' });
+
+    expect(store.snapshot(WS).attempts[FAILED_ID]).toMatchObject({
+      claim_actor: 'bdui-' + FAILED_ID,
+      worker_claim: 'pending'
+    });
+  });
+
   test("keeps the confirmed claim a cleared child holds under a person's name", () => {
     const store = reserveClaimedChild({
       failed: { claim_actor: 'operator' },

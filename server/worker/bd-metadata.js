@@ -284,7 +284,7 @@ export function createBdMetadata(deps = {}) {
      * @param {()=>boolean} [current]
      * @returns {Promise<'released'|'not_held'|'unknown'>} `not_held` when this
      * actor holds no claim, `unknown` when bd could not be read, the claim
-     * still stands, or the caller stopped being the owner.
+     * still stands, or the caller stopped being the owner at any point.
      */
     async releaseWorkerClaim(bead_id, actor, current = () => true) {
       const readHeld = async () => {
@@ -294,11 +294,11 @@ export function createBdMetadata(deps = {}) {
           : null;
       };
       const held = await readHeld();
-      if (held === false) {
-        return 'not_held';
-      }
       if (held === null || !actor || !current()) {
         return 'unknown';
+      }
+      if (!held) {
+        return 'not_held';
       }
       await run(
         [
@@ -318,7 +318,7 @@ export function createBdMetadata(deps = {}) {
         opts,
         current
       ).catch(() => null);
-      return (await readHeld()) === false ? 'released' : 'unknown';
+      return (await readHeld()) === false && current() ? 'released' : 'unknown';
     },
     /**
      * A non-zero bd exit MUST surface as a throw — callers (workflow_mode
