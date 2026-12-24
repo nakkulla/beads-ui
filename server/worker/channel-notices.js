@@ -71,6 +71,14 @@ export const noticeName = {
   /** @param {string} attempt_id */
   closedUnchanged: (attempt_id) => `closed_unchanged:${attempt_id}`,
   /**
+   * No event: its `at` is when a workspace's direct-session scan began. It
+   * lives beside the names it guards, so losing the record also restarts the
+   * scan instead of announcing everything again.
+   *
+   * @param {string} workspace
+   */
+  directScanStart: (workspace) => `direct_scan_start:${workspace}`,
+  /**
    * @param {{ bead_id: string, attempt_id: string, kind: string, reason: string|null }} failure
    * `attempt_id` is the issue's last attempt, or what stands in for one when
    * the failure has none (a PR, a manual operation).
@@ -276,6 +284,25 @@ export function createChannelNotices(options = {}) {
   }
 
   /**
+   * Drop a name from the record.
+   *
+   * @param {string} name
+   * @returns {boolean} Whether the name is off the record now.
+   */
+  function forget(name) {
+    try {
+      const { [name]: dropped, ...rest } = load();
+      if (dropped) {
+        save(rest);
+      }
+      return true;
+    } catch (err) {
+      log('name not dropped: %o', err);
+      return false;
+    }
+  }
+
+  /**
    * Post one event once. `deliver` returns the posted message, `true` when the
    * post left without one, or a falsy value when the outcome is unknown. Never
    * throws.
@@ -403,5 +430,5 @@ export function createChannelNotices(options = {}) {
     }
   }
 
-  return { get, see, once, revise, retain, serial };
+  return { get, see, forget, once, revise, retain, serial };
 }

@@ -88,6 +88,7 @@ import {
 } from './completion-intent.js';
 import { exclusionHistory } from './deploy-exclusion.js';
 import { difficultyBead } from './difficulty.js';
+import { createDirectSessionNotices } from './direct-session-notices.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { createOwnerLiveness } from './external-wait/session-resume.js';
@@ -2379,8 +2380,14 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     }
     const generation = ++external_scan_generation;
     const started_at = Date.now();
-    const { pr_rows, deferred_pr_rows, closed_pr_rows, statuses, fresh } =
-      await bd.scanBeads();
+    const {
+      pr_rows,
+      deferred_pr_rows,
+      closed_pr_rows,
+      delivery_rows,
+      statuses,
+      fresh
+    } = await bd.scanBeads();
     if (generation !== external_scan_generation) {
       return;
     }
@@ -2503,7 +2510,23 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     } catch (err) {
       log('closed-queue sweep failed for %s: %o', keyFor(workspace_root), err);
     }
+    // Past every generation fence, and not awaited: this pass waits for neither
+    // the notices' lookups nor their posts.
+    if (delivery_rows) {
+      void directSessionNotices.observe(delivery_rows);
+    }
   }
+
+  const directSessionNotices = createDirectSessionNotices({
+    workspace: keyFor(workspace_root),
+    repo,
+    store: runtime.queueStore,
+    notices: runtime.channelNotices,
+    notify,
+    gh,
+    gitRun,
+    mergeInFlight: (bead_id) => prActions?.isInFlight(bead_id) === true
+  });
 
   // The PR-wait actions (worker-phase2 §6): the authoritative [머지] click, the
   // single post-merge cleanup, and [폐기]. Built with the SAME gh adapter,

@@ -622,6 +622,24 @@ function isWorkerBot(cmd) {
   );
 }
 
+/**
+ * Set on a push about work a session outside the Worker delivered (UI-r7q6).
+ *
+ * @typedef {{ provider: string|null }} DirectSession
+ */
+
+/**
+ * The `실행:` line of a direct session. No record holds its model.
+ *
+ * @param {DirectSession|undefined} session
+ */
+function directSessionLines(session) {
+  if (!session) {
+    return [];
+  }
+  return [`실행: 직접 세션${session.provider ? ` (${session.provider})` : ''}`];
+}
+
 /** How many protected paths a landing notice names before `외 <k>개`. */
 const PROTECTED_PATHS_SHOWN = 5;
 
@@ -734,9 +752,9 @@ function failureConversationLine(conversation) {
  *   conversationTakeover: (input: { bead_id: string }) => Promise<boolean>,
  *   conversationResumed: (input: { bead_id: string, title?: string|null, decision?: string|null, action?: string|null, repo?: string|null, auto_proceed?: boolean }) => Promise<boolean>,
  *   attemptFailed: (input: { bead_id: string, cause: string, repo?: string|null, cause_detail?: { reason: string, command: string|null }|null }) => Promise<void>,
- *   prWaitEntered: (input: { bead_id: string, pr_url?: string|null, merge_decision_wait?: boolean, repo?: string|null }) => Promise<void>,
- *   mergeCompleted: (input: { bead_id: string, pr_url?: string|null, repo?: string|null }) => Promise<void>,
- *   quickfixLanded: (input: { bead_id: string, title?: string|null, head_sha?: string|null, close_kind?: string|null, close_reason?: string|null, hygiene?: boolean, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
+ *   prWaitEntered: (input: { bead_id: string, title?: string|null, pr_url?: string|null, merge_decision_wait?: boolean, repo?: string|null, direct_session?: DirectSession }) => Promise<void>,
+ *   mergeCompleted: (input: { bead_id: string, title?: string|null, pr_url?: string|null, repo?: string|null, direct_session?: DirectSession }) => Promise<void>,
+ *   quickfixLanded: (input: { bead_id: string, direct_session?: DirectSession, title?: string|null, head_sha?: string|null, close_kind?: string|null, close_reason?: string|null, hygiene?: boolean, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
  *   awaitingUser: (input: { bead_id: string, title?: string|null, awaiting_user?: string|null, stale_kind?: string|null, branch?: string|null, session?: string|null, reason?: string|null, mode?: string|null, fallback_reason?: string|null, session_id?: string|null, tmux_session?: string|null, tmux_window?: string|null, redispatch_refusal?: string|null, bridge_active?: boolean, repo?: string|null }, options?: FailurePushOptions) => Promise<void>,
  *   providerHoldEntered: (input: { bead_id: string, runner: string, kind: string, detail: string, summary: string, account?: string|null, resets_at?: number|null, auto_switch?: 'none'|'cap'|'unconfigured'|'disabled'|null, cross_runner?: boolean, cross_candidate_probe?: boolean, repo?: string|null }) => Promise<void>,
  *   accountRefused: (input: { bead_id: string, attempt_id: string, outcome: string, repo?: string|null }) => Promise<void>,
@@ -1047,10 +1065,10 @@ export function createNotifier(deps) {
    * dropped when absent rather than printed empty.
    *
    * @param {string} transition
-   * @param {{ bead_id: string, pr_url?: string|null, repo?: string|null }} input
-   * @param {string|null} bead_title
+   * @param {{ bead_id: string, title?: string|null, pr_url?: string|null, repo?: string|null, direct_session?: DirectSession }} input
    */
-  function prBody(transition, input, bead_title) {
+  async function prBody(transition, input) {
+    const bead_title = text(input.title) ?? (await lookupTitle(input.bead_id));
     const lines = [headline(transition, input.bead_id, bead_title)];
     const pr_url = text(input.pr_url);
     if (pr_url) {
@@ -1060,6 +1078,7 @@ export function createNotifier(deps) {
     if (repo) {
       lines.push(`리포: ${repo}`);
     }
+    lines.push(...directSessionLines(input.direct_session));
     return lines;
   }
 
@@ -1534,13 +1553,10 @@ export function createNotifier(deps) {
               ? null
               : noticeName.prSubmitted(pr_url, input.merge_decision_wait)
         },
-        async () => {
-          const bead_title = await lookupTitle(input.bead_id);
-          return [
-            ...prBody(TITLE.pr_wait, input, bead_title),
-            ...(await lookupFollowupLines(input.bead_id))
-          ];
-        }
+        async () => [
+          ...(await prBody(TITLE.pr_wait, input)),
+          ...(await lookupFollowupLines(input.bead_id))
+        ]
       );
     },
 
@@ -1986,8 +2002,7 @@ export function createNotifier(deps) {
           bead_id: input.bead_id,
           name: pr_url === null ? null : noticeName.merged(pr_url)
         },
-        async () =>
-          prBody(TITLE.merged, input, await lookupTitle(input.bead_id))
+        () => prBody(TITLE.merged, input)
       );
     },
 
@@ -2024,6 +2039,7 @@ export function createNotifier(deps) {
         if (repo) {
           lines.push(`리포: ${repo}`);
         }
+        lines.push(...directSessionLines(input.direct_session));
         lines.push(...selfImprovementLines(input.self_improvement));
         lines.push(...(await lookupFollowupLines(bead_id)));
         return lines;
