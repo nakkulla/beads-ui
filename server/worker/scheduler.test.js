@@ -19635,6 +19635,38 @@ describe('scheduler provider hold and recovery', () => {
     expect(cold.store.snapshot(WS).auto_resume_pending).toEqual([]);
   });
 
+  test.each([
+    ['a person clicked', '🚀', { job_retry_authorized: true }],
+    ['the Worker resumed by itself', '✅', null]
+  ])(
+    'posts a Claude review that %s as %s (UI-r7q6)',
+    async (_name, kind, click) => {
+      const env = claudeReviewFixture();
+      env.health.register(WS, {
+        canResumeClaudeReview: env.scheduler.canResumeClaudeReview
+      });
+      await env.hold();
+      env.health.stop(WS);
+      const store = makeQueueStore();
+      const channel = providerChannel(store);
+      const { scheduler } = setup({
+        ...env.options,
+        store,
+        providerHealth: undefined,
+        notify: channel.notify
+      });
+      store.setAutoAdvance(WS, true);
+
+      if (click) {
+        await scheduler.resume(WS, env.attempt_id, click);
+      } else {
+        await scheduler.consumeProviderAutoResume(WS);
+      }
+
+      expect((await channel.kinds()).at(-1)).toEqual([kind, kind === '🚀']);
+    }
+  );
+
   test.each(['consume', 'before spawn'])(
     'restores the Claude review hold when the candidate fills at %s and recovers on reset',
     async (stage) => {
@@ -20261,6 +20293,34 @@ describe('scheduler provider hold and recovery', () => {
       expect(cold.runner.spawnedBead('B1').prompt).toContain(
         review?.reservation?.launch_id
       );
+    }
+  );
+
+  test.each([
+    ['a person clicked', '🚀', { job_retry_authorized: true }],
+    ['the Worker resumed by itself', '✅', null]
+  ])(
+    'posts a Codex Agy review that %s as %s (UI-r7q6)',
+    async (_name, kind, click) => {
+      const env = codexReviewRecoveryFixture();
+      await env.scheduler.reconcile(WS);
+      settleCodexReviewCandidate(env);
+      const store = makeQueueStore();
+      const channel = providerChannel(store);
+      const { scheduler } = setup({
+        ...env.options,
+        store,
+        notify: channel.notify
+      });
+      store.setAutoAdvance(WS, true);
+
+      if (click) {
+        await scheduler.resume(WS, env.attempt_id, click);
+      } else {
+        await scheduler.consumeProviderAutoResume(WS);
+      }
+
+      expect((await channel.kinds()).at(-1)).toEqual([kind, kind === '🚀']);
     }
   );
 
@@ -24424,10 +24484,14 @@ describe('scheduler provider hold and recovery', () => {
      *
      * @param {Record<string, any>} [patch] - Of the stopped attempt.
      * @param {string|null} [candidate] - Null leaves it waiting.
+     * @param {Partial<Parameters<typeof setup>[0]>} [extra]
      */
-    function stoppedEnv(patch = {}, candidate = 'new@example.com') {
+    function stoppedEnv(patch = {}, candidate = 'new@example.com', extra = {}) {
       const store = makeQueueStore();
-      const channel = providerChannel(store);
+      const channel = providerChannel(
+        store,
+        extra.now ? { now: extra.now } : {}
+      );
       const options = {
         config: { B1: /** @type {Record<string, any>} */ ({}) },
         slots: 1,
@@ -24440,6 +24504,7 @@ describe('scheduler provider hold and recovery', () => {
       };
       const env = setup({
         ...options,
+        ...extra,
         store,
         notify: channel.notify,
         // As the attachment wires it.
@@ -24563,6 +24628,49 @@ describe('scheduler provider hold and recovery', () => {
         ['🚀', true]
       ]);
       expect(env.channel.posts[0].text).toContain('기다리는 이슈 없음');
+    });
+
+    test('tells the fresh dispatch that retries a resume which never started', async () => {
+      const clock = { now: 1000 };
+      const runner = makeFakeRunner();
+      let broken = true;
+      const { store, scheduler, channel } = stoppedEnv({}, undefined, {
+        now: () => clock.now,
+        makeRunner: (name) => {
+          /** @type {any} */
+          const made = runner.factory(name);
+          return {
+            ...made,
+            spawn: (/** @type {any[]} */ ...args) => {
+              if (broken) {
+                throw new Error('spawn failed');
+              }
+              return made.spawn(...args);
+            }
+          };
+        }
+      });
+
+      await scheduler.consumeProviderAutoResume(WS);
+      const waiting = Object.values(store.snapshot(WS).attempts).at(-1);
+      broken = false;
+      clock.now += 60 * 60_000;
+      await scheduler.retryNow(WS, 'B1');
+      await flush();
+
+      const retried = Object.values(store.snapshot(WS).attempts).at(-1);
+      expect(waiting).toMatchObject({
+        status: 'retry_wait',
+        resumed_from: 'held'
+      });
+      expect(retried).toMatchObject({
+        resumed_from: null,
+        retry: { origin_attempt_id: waiting?.attempt_id }
+      });
+      expect(await channel.kinds()).toEqual([
+        ['⏳', false],
+        ['✅', false]
+      ]);
     });
 
     test('writes a recovered login without a free slot as a slot wait until it starts', async () => {

@@ -775,6 +775,30 @@ describe('worker/bd-metadata scanBeads (UI-7agi §1, UI-m6bg)', () => {
     expect(pr_rows.map((row) => row.bead_id)).toEqual(['UI-1']);
   });
 
+  test('gives a delivery the beads its Worker attempt created (UI-r7q6)', async () => {
+    const runJson = vi.fn(async () => ({
+      code: 0,
+      stdoutJson: [
+        { id: 'UI-7', status: 'closed', title: '원본', metadata: {} },
+        {
+          id: 'UI-8',
+          status: 'open',
+          title: '남은 일',
+          metadata: { worker_created_from: 'UI-7' }
+        }
+      ]
+    }));
+
+    const { delivery_rows } = await createBdMetadata({ runJson }).scanBeads();
+
+    expect(delivery_rows).toEqual([
+      expect.objectContaining({
+        bead_id: 'UI-7',
+        followups: [{ id: 'UI-8', title: '남은 일' }]
+      })
+    ]);
+  });
+
   test('returns a closed bead carrying a pr_url as a closed PR row only (UI-26du)', async () => {
     const runJson = vi.fn(async () => ({
       code: 0,

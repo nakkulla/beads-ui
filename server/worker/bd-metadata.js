@@ -55,6 +55,8 @@ import { RECEIPT_METADATA_KEYS } from './receipt-check.js';
  * @property {number|null} closed_at
  * @property {Record<string, string>} metadata - Only the present
  * `DELIVERY_METADATA_KEYS`.
+ * @property {{ id: string, title: string|null }[]} followups - The beads a
+ * Worker attempt of this one created (`worker_created_from`).
  */
 
 /**
@@ -997,6 +999,8 @@ function scanRows(rows) {
   const closed_pr_rows = [];
   /** @type {DeliveryScanRow[]} */
   const delivery_rows = [];
+  /** @type {Map<string, DeliveryScanRow['followups']>} */
+  const followups = new Map();
   /** @type {Record<string, string>} */
   const statuses = {};
   for (const raw of rows) {
@@ -1009,6 +1013,15 @@ function scanRows(rows) {
     }
     if (typeof row.status === 'string' && row.status.length > 0) {
       statuses[row.id] = row.status;
+    }
+    const title = typeof row.title === 'string' ? row.title : null;
+    const { worker_created_from: source } = stringFieldsOf(row.metadata, [
+      'worker_created_from'
+    ]);
+    if (source) {
+      const created = followups.get(source) ?? [];
+      created.push({ id: row.id, title });
+      followups.set(source, created);
     }
     if (
       row.status !== 'resolved' &&
@@ -1027,12 +1040,13 @@ function scanRows(rows) {
       delivery_rows.push({
         bead_id: row.id,
         status: row.status,
-        title: typeof row.title === 'string' ? row.title : null,
+        title,
         close_reason:
           typeof row.close_reason === 'string' ? row.close_reason : null,
         created_at: epochOf(row.created_at),
         closed_at: epochOf(row.closed_at),
-        metadata: stringFieldsOf(md, DELIVERY_METADATA_KEYS)
+        metadata: stringFieldsOf(md, DELIVERY_METADATA_KEYS),
+        followups: []
       });
     }
     if (!has_pr) {
@@ -1048,6 +1062,9 @@ function scanRows(rows) {
       pr_url,
       metadata: receiptMetadataOf(md)
     });
+  }
+  for (const row of delivery_rows) {
+    row.followups = followups.get(row.bead_id) ?? [];
   }
   return { pr_rows, deferred_pr_rows, closed_pr_rows, delivery_rows, statuses };
 }

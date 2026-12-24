@@ -11,7 +11,7 @@
  * Exactly one instance may own a file. Two caches over one file would each
  * overwrite what the other just recorded.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import node_fs from 'node:fs';
 import path from 'node:path';
 import { debug } from '../logging.js';
@@ -47,6 +47,8 @@ const EDIT_RETRIES = 2;
  * @property {string} [used_by] - The list still using this name
  * ({@link createChannelNotices} `retain`); it is never cleaned up meanwhile.
  * @property {any} [data] - What a caller keeps here with `keep`; never posted.
+ * @property {{ digest: string, tries: number, at: number }} [edit] - The edit
+ * nobody confirmed yet: which text, how often it was tried and when last.
  */
 /** @typedef {ReturnType<typeof createChannelNotices>} ChannelNotices */
 
@@ -133,6 +135,33 @@ function normalizeNotices(value) {
 }
 
 /**
+ * The names a damaged file still shows. Whether each one left is unknown, and an
+ * unknown post is never sent again. A scan start is left out: without it the
+ * scan records every open PR again instead of announcing the names that are lost.
+ *
+ * @param {string} body
+ * @param {number} at
+ * @returns {Record<string, ChannelNotice>}
+ */
+function salvageNames(body, at) {
+  /** @type {Record<string, ChannelNotice>} */
+  const notices = {};
+  for (const [, quoted] of body.matchAll(
+    /("(?:[^"\\]|\\.)+"):\{"state":"(?:seen|sending|sent|unknown)"/g
+  )) {
+    try {
+      const name = JSON.parse(quoted);
+      if (!name.startsWith(noticeName.directScanStart(''))) {
+        notices[name] = { state: 'unknown', at };
+      }
+    } catch {
+      // The damage reaches into this name.
+    }
+  }
+  return notices;
+}
+
+/**
  * @param {{
  *   filePath?: () => string,
  *   fs?: Pick<typeof node_fs, 'readFileSync'|'writeFileSync'|'renameSync'|'mkdirSync'|'rmSync'>,
@@ -162,11 +191,14 @@ export function createChannelNotices(options = {}) {
   const chains = new Map();
   /** @type {Map<string, object>} */
   const newest_edit = new Map();
+  /** The names each list declared last, for one recorded only afterwards. */
+  /** @type {Map<string, Set<string>>} */
+  const lists = new Map();
 
   /**
    * An unreadable file throws, so the caller posts nothing: what was already
    * sent is unknown. A readable but damaged one can never be read again, so it
-   * is set aside and the record starts over.
+   * is set aside, and the names it still shows are kept.
    */
   function load() {
     if (cache) {
@@ -196,7 +228,7 @@ export function createChannelNotices(options = {}) {
       fs.renameSync(file, `${file}.corrupt-${now()}`);
       log('damaged record set aside: %s', file);
     }
-    cache = notices ?? {};
+    cache = notices ?? salvageNames(body, now());
     return cache;
   }
 
@@ -232,11 +264,22 @@ export function createChannelNotices(options = {}) {
 
   /**
    * @param {string} name
-   * @param {Pick<ChannelNotice, 'state'> & Partial<ChannelNotice>} patch
+   * @param {Partial<ChannelNotice>} patch - With the state of a new name.
    */
   function put(name, patch) {
     const notices = load();
-    save({ ...notices, [name]: { ...notices[name], ...patch, at: now() } });
+    const used_by =
+      notices[name]?.used_by ??
+      [...lists].find(([, names]) => names.has(name))?.[0];
+    save({
+      ...notices,
+      [name]: {
+        ...notices[name],
+        ...patch,
+        ...(used_by === undefined ? {} : { used_by }),
+        at: now()
+      }
+    });
   }
 
   /**
@@ -376,7 +419,8 @@ export function createChannelNotices(options = {}) {
    * Rewrite the whole post saved under a name. A failed edit is tried again
    * twice, a minute apart, unless a newer edit of the same name takes over —
    * that one carries the full content too. The wait between tries does not
-   * hold the name. Never throws.
+   * hold the name. The tries of one content are on record, so a restart uses
+   * only what is left of them. Never throws.
    *
    * @param {string} name
    * @param {string} content
@@ -387,47 +431,69 @@ export function createChannelNotices(options = {}) {
   async function revise(name, content, edit) {
     const turn = {};
     newest_edit.set(name, turn);
-    for (let retries = EDIT_RETRIES; ; retries -= 1) {
-      const outcome = await serial(name, async () => {
-        const message = get(name)?.message;
-        if (newest_edit.get(name) !== turn || !message) {
-          return 'dropped';
-        }
-        try {
-          if (!(await edit(content, message))) {
-            return 'failed';
-          }
-        } catch {
+    const digest = createHash('sha256').update(content).digest('hex');
+    /** @param {ChannelNotice|null} row */
+    const triedOf = (row) =>
+      row?.edit?.digest === digest ? row.edit : { digest, tries: 0, at: 0 };
+
+    /** @returns {Promise<'edited'|'failed'|'spent'|'dropped'>} */
+    async function attempt() {
+      const row = get(name);
+      if (newest_edit.get(name) !== turn || !row?.message) {
+        return 'dropped';
+      }
+      const tried = triedOf(row);
+      if (tried.tries > EDIT_RETRIES) {
+        return 'spent';
+      }
+      try {
+        put(name, { edit: { digest, tries: tried.tries + 1, at: now() } });
+      } catch (err) {
+        log('notice not edited, its record failed: %o', err);
+        return 'spent';
+      }
+      try {
+        if (!(await edit(content, row.message))) {
           return 'failed';
         }
-        try {
-          put(name, { state: 'sent' });
-        } catch (err) {
-          log('edited notice not recorded: %o', err);
-        }
-        return 'edited';
-      });
-      if (outcome === 'failed' && retries > 0) {
-        await new Promise((resolve) => {
-          setTimer(() => resolve(undefined), EDIT_RETRY_MS).unref?.();
-        });
-        continue;
+      } catch {
+        return 'failed';
       }
-      if (newest_edit.get(name) === turn) {
-        newest_edit.delete(name);
+      try {
+        put(name, { state: 'sent', edit: undefined });
+      } catch (err) {
+        log('edited notice not recorded: %o', err);
       }
-      if (outcome === 'failed') {
-        log('notice edit gave up: %s', name);
-      }
-      return outcome === 'edited';
+      return 'edited';
     }
+
+    /** @type {Awaited<ReturnType<typeof attempt>>} */
+    let outcome = 'failed';
+    while (outcome === 'failed') {
+      const { tries, at } = triedOf(get(name));
+      const wait =
+        tries > 0 && tries <= EDIT_RETRIES ? at + EDIT_RETRY_MS - now() : 0;
+      if (wait > 0) {
+        await new Promise((resolve) => {
+          setTimer(() => resolve(undefined), wait).unref?.();
+        });
+      }
+      outcome = await serial(name, attempt);
+    }
+    if (newest_edit.get(name) === turn) {
+      newest_edit.delete(name);
+    }
+    if (outcome === 'spent') {
+      log('notice edit gave up: %s', name);
+    }
+    return outcome === 'edited';
   }
 
   /**
    * Declare every name one list still uses — the open PRs of a workspace, the
    * waiting provider groups. Listed names are kept however old they are; one
-   * that left its list starts its thirty days now. Unknown names are ignored,
-   * and the file is written only on a change.
+   * that left its list starts its thirty days now. A name not recorded yet is
+   * marked once it is, and the file is written only on a change.
    *
    * @param {string} list
    * @param {Iterable<string>} names
@@ -436,6 +502,7 @@ export function createChannelNotices(options = {}) {
   function retain(list, names) {
     try {
       const listed = new Set(names);
+      lists.set(list, listed);
       const next = { ...load() };
       let changed = false;
       for (const [name, row] of Object.entries(next)) {

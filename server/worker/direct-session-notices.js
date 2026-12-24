@@ -34,17 +34,25 @@ const default_log = debug('worker:direct-session');
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /**
- * When a close with no evidence is looked at again, counted from the previous
- * look. The remote-tracking ref is only as new as the last push or fetch of
- * this checkout, so the first look can come too early. Four looks cost a
- * handful of local git calls per issue.
+ * When a close with no evidence is looked at again: after five minutes, then
+ * every hour, and once more just before it turns into history. The
+ * remote-tracking ref is only as new as the last push or fetch of this checkout,
+ * so a look can come too early. Each costs a handful of local git calls.
  */
-const RECHECK_MS = [5 * 60 * 1000, 60 * 60 * 1000, 6 * 60 * 60 * 1000];
+const FIRST_RECHECK_MS = 5 * 60 * 1000;
+const RECHECK_MS = 60 * 60 * 1000;
+const LAST_LOOK_MS = WINDOW_MS - 5 * 60 * 1000;
 
 const GIT_TIMEOUT_MS = 30 * 1000;
 
-/** Closed on purpose without a delivery (workflow contract). */
-const CLOSED_UNDELIVERED = /^\s*(?:refuted|no-delta):/;
+/**
+ * Closed on purpose without a delivery of its own: the two prefixes of the
+ * workflow contract, and the ways a close line says that the issue was dropped
+ * or went into another one. A delivery can name such a word as what it changed
+ * ("폐기 차단 수정"), so inside a line only a verdict counts ("UI-1로 통합").
+ */
+const CLOSED_UNDELIVERED =
+  /^\s*(?:(?:refuted|no-delta|superseded|won't-do):|absorbed by |폐기|취소|철회|통합|불필요|대체됨)|(?:으로|로|에)\s?(?:폐기|취소|통합|흡수|대체|합침)(?=[\s:되.,—]|$)|\S+와 중복 종료/;
 
 /**
  * @typedef {'settled'|'absent'|'later'} Outcome - `absent` is a confirmed lack
@@ -114,7 +122,7 @@ export function createDirectSessionNotices(deps) {
    * What is already known about each recently closed issue. Memory only: the
    * notice names keep a restart from posting twice.
    *
-   * @type {Map<string, { closed_at: number, looks: number, next_at: number }>}
+   * @type {Map<string, { closed_at: number, looks: number, next_at: number, settled: boolean }>}
    */
   const closes = new Map();
   /** @type {DeliveryScanRow[]|null} */
@@ -153,13 +161,13 @@ export function createDirectSessionNotices(deps) {
   }
 
   /** @param {DeliveryScanRow} row */
-  function pushOf({ bead_id, title, metadata }) {
+  function pushOf({ bead_id, title, metadata, followups }) {
     const provider = parseSessionRef(metadata.session_ref).at(-1)?.provider;
     return {
       bead_id,
       title,
       repo,
-      direct_session: { provider: provider ?? null }
+      direct_session: { provider: provider ?? null, followups }
     };
   }
 
@@ -354,7 +362,7 @@ export function createDirectSessionNotices(deps) {
     for (const [bead_id, known] of closes) {
       if (closed_at.get(bead_id) !== known.closed_at) {
         closes.delete(bead_id);
-        if (known.next_at === 0) {
+        if (!known.settled) {
           log('gave up on what %s delivered', bead_id);
         }
       }
@@ -363,7 +371,8 @@ export function createDirectSessionNotices(deps) {
       const known = closes.get(row.bead_id) ?? {
         closed_at: Number(row.closed_at),
         looks: 0,
-        next_at: 0
+        next_at: 0,
+        settled: false
       };
       closes.set(row.bead_id, known);
       if (now() < known.next_at) {
@@ -378,8 +387,13 @@ export function createDirectSessionNotices(deps) {
       }
       if (outcome === 'settled') {
         known.next_at = Infinity;
+        known.settled = true;
       } else if (outcome === 'absent') {
-        known.next_at = now() + (RECHECK_MS[known.looks] ?? Infinity);
+        const last_look = known.closed_at + LAST_LOOK_MS;
+        const next =
+          now() + (known.looks === 0 ? FIRST_RECHECK_MS : RECHECK_MS);
+        known.next_at =
+          now() < last_look ? Math.min(next, last_look) : Infinity;
         known.looks += 1;
       } else {
         known.next_at = 0;

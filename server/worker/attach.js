@@ -112,7 +112,11 @@ import {
 } from './merge-candidates.js';
 import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';
-import { createNoticeOwner } from './notice-owner.js';
+import {
+  createNoticeOwner,
+  issueProgress,
+  returnWindowOf
+} from './notice-owner.js';
 import {
   FOLLOWUP_LOOKUP_TIMEOUT_MS,
   createNotifier,
@@ -1437,21 +1441,14 @@ export function createWorkerAttachment(workspace_root, options = {}) {
   const noticeOwner = createNoticeOwner({
     workspace_root,
     questions: threadQuestions,
-    progress: (bead_id) => {
-      const queue = runtime.queueStore.snapshot(workspace_root);
-      return {
-        attempt_id:
-          latestImplementationAttempts(queue.attempts).get(bead_id)
-            ?.attempt_id ?? null,
-        running: Object.values(queue.attempts)
-          .filter(
-            (attempt) =>
-              attempt.bead_id === bead_id && attempt.status === 'running'
-          )
-          .map((attempt) => attempt.attempt_id),
-        done: queue.done.some((entry) => entry.bead_id === bead_id)
-      };
-    },
+    progress: (bead_id) =>
+      issueProgress(runtime.queueStore.snapshot(workspace_root), bead_id),
+    returnWindow: (bead_id, since) =>
+      returnWindowOf(
+        runtime.queueStore.snapshot(workspace_root),
+        bead_id,
+        since
+      ),
     attempt: (id) =>
       latestImplementationAttempts(
         runtime.queueStore.snapshot(workspace_root).attempts
@@ -1991,8 +1988,9 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       },
       // Only a repository with issue threads puts a question there.
       asked: async (bead_id) =>
-        !!noticeOwner.getCutover().continuity &&
-        threadQuestions.waiting(bead_id)
+        noticeOwner.getCutover().continuity
+          ? threadQuestions.ofIssue(bead_id)
+          : null
     });
     const unsubscribe = onQueueChanged((changed) => {
       if (keyFor(changed) === key) {

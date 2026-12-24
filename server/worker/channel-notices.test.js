@@ -124,13 +124,27 @@ describe('channel notices sending', () => {
     expect(fs.existsSync(other)).toBe(false);
   });
 
-  test('sets a damaged file aside and keeps sending', async () => {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, '{"version":1,"notices":');
+  test('sets a damaged file aside without repeating a name it still shows', async () => {
+    const old = noticeName.failed({
+      bead_id: 'UI-1',
+      attempt_id: 'UI-1-1',
+      kind: 'hold',
+      reason: '"검사" 실패'
+    });
+    const notices = open();
+    await notices.once(old, async () => MESSAGE);
+    notices.see(noticeName.directScanStart('/repo'));
+    notices.see('later');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').slice(0, -20));
 
-    const sent = await open().once('pr', async () => MESSAGE);
+    const restarted = open();
+    const sent = [
+      await restarted.once(old, async () => MESSAGE),
+      await restarted.once('pr', async () => MESSAGE)
+    ];
 
-    expect(sent).toBe(true);
+    expect(sent).toEqual([false, true]);
+    expect(restarted.get(noticeName.directScanStart('/repo'))).toBeNull();
     expect(
       fs
         .readdirSync(path.dirname(file))
@@ -163,6 +177,34 @@ describe('channel notices editing', () => {
     expect(before_minute).toBe(1);
     expect(edit).toHaveBeenCalledTimes(3);
     expect(await edited).toBe(false);
+  });
+
+  test('uses only the tries a restart left of the same content', async () => {
+    const edit = vi.fn(async () => null);
+    const first = open({ setTimer: () => /** @type {any} */ ({}) });
+    await first.once('group', async () => MESSAGE);
+    void first.revise('group', '두 건', edit);
+    await vi.advanceTimersByTimeAsync(0);
+
+    void open().revise('group', '두 건', edit);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    const tried = edit.mock.calls.length;
+    await open().revise('group', '두 건', edit);
+
+    expect(tried).toBe(3);
+    expect(edit).toHaveBeenCalledTimes(3);
+  });
+
+  test('gives a new content its own tries', async () => {
+    const notices = open();
+    await notices.once('group', async () => MESSAGE);
+    const given_up = notices.revise('group', '두 건', async () => null);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await given_up;
+
+    const edited = await open().revise('group', '세 건', async () => MESSAGE);
+
+    expect(edited).toBe(true);
   });
 
   test('drops the retry of an edit that a newer one replaced', async () => {
@@ -237,6 +279,15 @@ describe('channel notices retention', () => {
 
     expect(deliver).toHaveBeenCalledTimes(2);
     expect(restarted.get('pr')).toMatchObject({ used_by: '/repo' });
+  });
+
+  test('marks a listed name that is recorded only later', async () => {
+    const notices = open();
+    notices.retain('/repo', ['pr']);
+
+    await notices.once('pr', async () => MESSAGE);
+
+    expect(open().get('pr')).toMatchObject({ used_by: '/repo' });
   });
 
   test('forgets a name thirty days after it left its list', async () => {

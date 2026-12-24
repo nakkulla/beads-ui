@@ -274,7 +274,7 @@ describe('what happened unannounced', () => {
 });
 
 describe('restarts and lost answers', () => {
-  test('repeats after a restart the edit nobody confirmed', async () => {
+  test('writes a later issue into a post whose last edit was given up', async () => {
     const env = setup();
     stopAttempt(env.store, WS, 'dotfiles-1', { at: clock });
     env.ws.providerChanged();
@@ -285,11 +285,17 @@ describe('restarts and lost answers', () => {
     await env.channel.idle();
     expect(env.channel.posts[0].text).not.toContain('dotfiles-2');
 
-    env.boot();
+    const server = env.boot();
+    await env.channel.idle();
+    const repeated = env.channel.posts[0].text;
+    stopAttempt(env.store, WS, 'dotfiles-3', { at: clock });
+    server.ws.providerChanged();
     await env.channel.idle();
 
+    expect(repeated).not.toContain('dotfiles-2');
     expect(env.channel.posts).toHaveLength(1);
     expect(env.channel.posts[0].text).toContain('dotfiles-2');
+    expect(env.channel.posts[0].text).toContain('dotfiles-3');
   });
 
   test.each([
@@ -384,8 +390,17 @@ describe('a resume refused for good', () => {
   });
 
   test.each([
-    ['waits for the answer', async () => true, false],
-    ['waits for none', async () => false, true],
+    [
+      'waits for the answer',
+      async () => ({ questions: ['q-1'], waiting: true }),
+      false
+    ],
+    [
+      'only shows an old question that ended',
+      async () => ({ questions: ['q-0'], waiting: false }),
+      true
+    ],
+    ['does not exist', async () => null, true],
     [
       'cannot be read',
       async () => {
@@ -404,6 +419,129 @@ describe('a resume refused for good', () => {
       expect(env.channel.posts.map((post) => post.mention)).toEqual([mention]);
     }
   );
+});
+
+describe('the question of a refused resume', () => {
+  /** @param {{ questions: string[], waiting: boolean }} later */
+  function answers(later) {
+    let looks = 0;
+    return async () => {
+      looks += 1;
+      return looks < 3 ? { questions: ['q-0'], waiting: false } : later;
+    };
+  }
+
+  /** @param {ReturnType<typeof setup>} env */
+  function refuse(env) {
+    const attempt_id = stopAttempt(env.store, WS, 'dotfiles-1', {
+      at: clock,
+      detail: 'credential'
+    });
+    const target = env.store.snapshot(WS).provider_hold.claude.targets[0];
+    env.store.providerHolds.remove(String(target.target_id));
+    env.store.settleProviderMembers(WS);
+    env.store.consumeAutoResumePending(
+      WS,
+      env.store.snapshot(WS).auto_resume_pending[0]
+    );
+    env.store.updateAttempt(WS, {
+      attempt_id,
+      patch: { auto_resume_refused: 'awaiting_user' }
+    });
+    env.ws.providerChanged();
+    return attempt_id;
+  }
+
+  test('counts although it came late and was answered at once', async () => {
+    const env = setup({
+      asked: answers({ questions: ['q-1', 'q-0'], waiting: false })
+    });
+
+    refuse(env);
+    await env.channel.idle();
+
+    expect(env.channel.posts.map((post) => post.mention)).toEqual([false]);
+  });
+
+  test('rings nobody once the issue went on', async () => {
+    /** @type {() => void} */
+    let goOn = () => {};
+    const env = setup({
+      asked: async () => {
+        goOn();
+        return { questions: [], waiting: false };
+      }
+    });
+    const attempt_id = refuse(env);
+    goOn = () => {
+      goOn = () => {};
+      env.store.updateAttempt(WS, { attempt_id, patch: { status: 'done' } });
+      env.ws.providerChanged();
+    };
+
+    await env.channel.idle();
+
+    expect(env.channel.posts.map((post) => post.mention)).toEqual([false]);
+  });
+});
+
+describe('a delegated review the Worker gave up', () => {
+  /** @param {'unconfirmed'|'completed'} state */
+  function reviewed(state) {
+    const env = setup();
+    const attempt_id = stopAttempt(env.store, WS, 'dotfiles-1', { at: clock });
+    env.ws.providerChanged();
+    const target = env.store.snapshot(WS).provider_hold.claude.targets[0];
+    env.store.providerHolds.remove(String(target.target_id));
+    env.store.settleProviderMembers(WS);
+    env.store.consumeAutoResumePending(
+      WS,
+      env.store.snapshot(WS).auto_resume_pending[0]
+    );
+    env.store.updateAttempt(WS, {
+      attempt_id,
+      patch: {
+        status: state === 'unconfirmed' ? 'waiting' : 'paused',
+        cause: 'session_recovery_wait',
+        cause_detail: {
+          recovery: { reason: 'provider', disposition: 'wait' },
+          agy_review: /** @type {any} */ ({
+            stage: 'implementation_review',
+            state,
+            reason: 'no_progress',
+            model: 'neon',
+            reservation: null
+          })
+        }
+      }
+    });
+    env.ws.providerChanged();
+    return env;
+  }
+
+  test('rings with its reason', async () => {
+    const env = reviewed('unconfirmed');
+
+    await env.channel.idle();
+
+    expect(
+      env.store.snapshot(WS).attempts['dotfiles-1-1'].cause_detail?.agy_review
+    ).toMatchObject({ state: 'unconfirmed' });
+    expect(env.channel.posts.map((post) => post.mention)).toEqual([
+      false,
+      true
+    ]);
+    expect(env.channel.posts[1].text).toContain('(no_progress)');
+  });
+
+  test('rings for none that is complete', async () => {
+    const env = reviewed('completed');
+
+    await env.channel.idle();
+
+    expect(env.channel.posts).toHaveLength(1);
+    expect(env.channel.posts[0].text).toContain('기다리는 이슈 없음');
+  });
 });
 
 describe('a reserved resume that fails', () => {
@@ -441,11 +579,12 @@ describe('a reserved resume that fails', () => {
         claude_account: 'b@example.com',
         status: 'running',
         started_at: clock,
-        resumed_from: child_id,
+        // A fresh dispatch names only the first rung.
         retry: /** @type {any} */ ({
           cause: 'spawn_failed',
           attempts: 1,
-          max: 3
+          max: 3,
+          origin_attempt_id: child_id
         })
       }
     });
@@ -481,6 +620,47 @@ describe('a reserved resume that fails', () => {
         mention: true
       })
     ]);
+  });
+
+  test('rings after a restart that cut off the substitute of a missing conversation', async () => {
+    const env = setup();
+    const attempt_id = reserve(env);
+    const child_id = startReserved(env.store, WS, attempt_id, clock);
+    env.ws.providerChanged();
+    env.store.updateAttempt(WS, {
+      attempt_id: child_id,
+      patch: { status: 'failed', cause: 'resume_failed:transcript_missing' }
+    });
+    env.ws.providerChanged();
+    await env.channel.idle();
+    const before = env.channel.posts.length;
+
+    env.boot();
+    await env.channel.idle();
+    env.boot();
+    await env.channel.idle();
+
+    expect(before).toBe(1);
+    expect(env.channel.posts.map((post) => post.mention)).toEqual([
+      false,
+      true
+    ]);
+  });
+
+  test('leaves a resume a person clicked to the ordinary posts', async () => {
+    const env = setup();
+    const attempt_id = stopAttempt(env.store, WS, 'dotfiles-1', { at: clock });
+    env.ws.providerChanged();
+    const target = env.store.snapshot(WS).provider_hold.claude.targets[0];
+    env.store.providerHolds.remove(String(target.target_id));
+    env.store.settleProviderMembers(WS);
+
+    startReserved(env.store, WS, attempt_id, clock, { resumed_by_hand: true });
+    env.ws.providerChanged();
+    await env.channel.idle();
+
+    expect(env.channel.posts).toHaveLength(1);
+    expect(env.channel.posts[0].text).toContain('기다리는 이슈 없음');
   });
 
   test('says nothing about a missing conversation until its substitute ended', async () => {

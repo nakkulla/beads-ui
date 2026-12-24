@@ -82,7 +82,37 @@ const CAUSES = {
  * substitute was refused for good.
  * @property {{ attempt_id: string, account: string }} [moved] - The account a
  * new run follows, when its own record names none: Codex on its active login.
+ * @property {boolean} [boot] - The first reading after a server start, when no
+ * step of the last process is still under way.
  */
+/**
+ * The run each one follows: the one it resumed, or the rung below it. A retry
+ * can be a fresh dispatch, which names only the first rung of its ladder.
+ *
+ * @param {Record<string, Attempt>} attempts
+ * @returns {Map<string, Attempt>}
+ */
+function precedingRuns(attempts) {
+  /** @type {Map<string, Attempt>} */
+  const preceding = new Map();
+  /** The newest rung of each ladder, by its first one. */
+  /** @type {Map<string, string>} */
+  const rungs = new Map();
+  for (const attempt of Object.values(attempts)) {
+    const { attempt_id, resumed_from } = attempt;
+    const origin = attempt.retry?.origin_attempt_id;
+    const rung = origin ? (rungs.get(origin) ?? origin) : null;
+    const source = attempts[resumed_from ?? rung ?? ''];
+    if (source && source !== attempt) {
+      preceding.set(attempt_id, source);
+    }
+    if (origin) {
+      rungs.set(origin, attempt_id);
+    }
+  }
+  return preceding;
+}
+
 /**
  * The automatic resume this run belongs to: the run itself, or the resume it
  * retries after that one never started. Null for a run a person or a queue
@@ -91,17 +121,22 @@ const CAUSES = {
  *
  * @param {Record<string, Attempt>} attempts
  * @param {Attempt|undefined} attempt
+ * @param {Map<string, Attempt>} [preceding]
  * @returns {Attempt|null}
  */
-export function providerResumeOf(attempts, attempt) {
+export function providerResumeOf(
+  attempts,
+  attempt,
+  preceding = precedingRuns(attempts)
+) {
   const seen = new Set();
   let cursor = attempt;
   while (cursor && !seen.has(cursor.attempt_id)) {
     if (cursor.auto_resume_kind) {
-      return cursor;
+      return cursor.resumed_by_hand ? null : cursor;
     }
     seen.add(cursor.attempt_id);
-    const source = cursor.resumed_from ? attempts[cursor.resumed_from] : null;
+    const source = preceding.get(cursor.attempt_id);
     if (
       !cursor.retry ||
       !source ||
@@ -162,12 +197,11 @@ function causeWords(attempt, target) {
  */
 export function readStopped(q, at, change) {
   const { attempts } = q;
+  const preceding = precedingRuns(attempts);
   /** @type {Map<string, Attempt>} */
   const children = new Map();
-  for (const attempt of Object.values(attempts)) {
-    if (attempt.resumed_from) {
-      children.set(attempt.resumed_from, attempt);
-    }
+  for (const [attempt_id, source] of preceding) {
+    children.set(source.attempt_id, attempts[attempt_id]);
   }
   /** @type {Map<string, { runner: string, target: any }>} */
   const holds = new Map();
@@ -220,7 +254,7 @@ export function readStopped(q, at, change) {
     const { attempt_id, bead_id } = attempt;
     const run = newestRun(attempt);
     if (run) {
-      const resume = providerResumeOf(attempts, run);
+      const resume = providerResumeOf(attempts, run, preceding);
       if (!resume) {
         return null;
       }
@@ -255,10 +289,11 @@ export function readStopped(q, at, change) {
           : run.auto_resume_refused;
       // The receipt goes only after its resume is over, and a run whose
       // conversation is missing is followed by a new one: until then the
-      // failure is not the last word.
+      // failure is not the last word. No new one comes from a process that is
+      // gone.
       if (
         pending.has(attempt_id) ||
-        (run.cause === TRANSCRIPT_MISSING && !refused)
+        (run.cause === TRANSCRIPT_MISSING && !refused && !change.boot)
       ) {
         return { now: 'same' };
       }
@@ -310,6 +345,16 @@ export function readStopped(q, at, change) {
         ...(receipt.kind === 'account_switch' ? { switching: true } : {})
       };
     }
+    // A delegated review keeps its own end: given up, finished, or no longer
+    // wanted.
+    const review = attempt.cause_detail?.agy_review;
+    if (review?.state === 'unconfirmed' && attempt.status === 'waiting') {
+      const reason = review.reason ?? 'review_input_unavailable';
+      return { now: 'stopped', reason, reservation: `review:${reason}` };
+    }
+    if (review?.state === 'completed' || review?.state === 'discarded') {
+      return null;
+    }
     const refused = attempt.auto_resume_refused;
     if (refused) {
       const kind =
@@ -338,10 +383,9 @@ export function readStopped(q, at, change) {
     const { attempt_id, bead_id } = attempt;
     // A resume that never worked is told with the attempt it resumed.
     if (
-      attempt.resumed_from &&
-      attempts[attempt.resumed_from] &&
+      preceding.has(attempt_id) &&
       !ran(attempt) &&
-      providerResumeOf(attempts, attempt)
+      providerResumeOf(attempts, attempt, preceding)
     ) {
       continue;
     }
@@ -352,6 +396,8 @@ export function readStopped(q, at, change) {
       !attempt.auto_resume_refused &&
       !attempt.leaf_limit_question &&
       !attempt.cause_detail?.agy_review &&
+      /** @type {any} */ (attempt.cause_detail)?.recovery?.reason !==
+        'provider' &&
       !/^(?:provider_outage:|account_preempt:)/.test(attempt.cause ?? '') &&
       !children.get(attempt_id)?.auto_resume_kind
     ) {

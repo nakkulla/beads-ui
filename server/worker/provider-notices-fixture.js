@@ -19,7 +19,7 @@ const CHANNEL = '100000000000000001';
 /** @typedef {{ text: string, edits: number, mention: boolean }} FakePost */
 
 /**
- * @param {{ now?: () => number, titles?: Record<string, string>, accounts?: AccountNameRow[], asked?: (bead_id: string) => Promise<boolean> }} [options]
+ * @param {{ now?: () => number, titles?: Record<string, string>, accounts?: AccountNameRow[], asked?: (bead_id: string) => Promise<import('./worker-delivery.js').Asked|null> }} [options]
  */
 export function createFakeChannel(options = {}) {
   /** @type {FakePost[]} */

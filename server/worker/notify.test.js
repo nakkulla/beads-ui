@@ -2750,6 +2750,47 @@ describe('worker/notify post form (UI-r7q6)', () => {
     expect(posts[0].text).toMatch(/— 대상 저장소: dotfiles$/m);
   });
 
+  /** @type {Array<[string, (notifier: any, text: string) => Promise<unknown>]>} */
+  const FREE_TEXT = [
+    ['title', (n, title) => n.mergeCompleted({ bead_id: 'UI-1', title })],
+    [
+      'last answer',
+      (n, first_line) => n.resultUnconfirmed({ bead_id: 'UI-1', first_line })
+    ],
+    ['PR address', (n, pr_url) => n.mergeCompleted({ bead_id: 'UI-1', pr_url })]
+  ];
+
+  test.each(FREE_TEXT)(
+    'keeps paths and credentials out of the %s',
+    async (_name, push) => {
+      const { notifier, posts } = threadedNotifier();
+
+      await push(
+        notifier,
+        '/Users/me/GitHub/dotfiles 수정 token=abcdefgh12345678'
+      );
+
+      expect(posts[0].text).toContain('dotfiles 수정 [redacted]');
+      expect(posts[0].text).not.toContain('/Users/me');
+    }
+  );
+
+  test('keeps a local path out of a follow-up title', async () => {
+    const { notifier, posts } = threadedNotifier({
+      listByMetadataField: async () => [
+        {
+          id: 'UI-2',
+          title: '/Users/me/GitHub/dotfiles 정리',
+          metadata: { worker_created_from: 'UI-1' }
+        }
+      ]
+    });
+
+    await notifier.prWaitEntered({ bead_id: 'UI-1' });
+
+    expect(posts[0].text).toContain('UI-2 — dotfiles 정리');
+  });
+
   const USER = '222222222222222222';
   const HOSTILE =
     '고침 @everyone @here <@444444444444444444> <@&555555555555555555>';
@@ -2955,6 +2996,25 @@ describe('worker/notify once per event (UI-r7q6)', () => {
     await push(second.notifier);
 
     expect([first.posts.length, second.posts.length]).toEqual([1, 0]);
+  });
+
+  test('sends a failure nothing else names once by the key of its wait', async () => {
+    const failure = { bead_id: 'UI-1', failure_class: '폐기 실패' };
+    /** @type {number[]} */
+    const counts = [];
+
+    for (const key of ['notice:1', 'notice:1', 'notice:2']) {
+      const { notifier, posts } = threadedNotifier({
+        notices: createChannelNotices({
+          filePath: () => path.join(root, 'channel-notices.json'),
+          log: () => {}
+        })
+      });
+      await notifier.needsHuman(failure, { key });
+      counts.push(posts.length);
+    }
+
+    expect(counts).toEqual([1, 0, 1]);
   });
 
   test('sends a repaired PR again only when it newly waits for a merge decision', async () => {

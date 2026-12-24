@@ -265,6 +265,7 @@ const HYGIENE_IDLE_CLOSE_PREFIX = 'no-delta: 자동 마감 — 실행 항목 없
  * @property {boolean} [mention] - False when the thread already asks.
  * @property {string|null} [attempt_id] - The issue's last attempt when the
  * failure happened. Without one the current last attempt is read.
+ * @property {string} [key] - Names the failure when nothing else does.
  */
 
 /**
@@ -337,7 +338,7 @@ export function followupLines(rows, bead_id) {
     ) {
       continue;
     }
-    const title = text(
+    const title = publicText(
       typeof issue.title === 'string'
         ? issue.title.replace(/[\r\n]+/g, ' ')
         : null
@@ -539,7 +540,7 @@ const LOCAL_PATH =
  * @param {unknown} value
  * @returns {string|null}
  */
-function publicText(value) {
+export function publicText(value) {
   const raw = text(value);
   return raw === null
     ? null
@@ -617,7 +618,8 @@ function isWorkerBot(cmd) {
 /**
  * Set on a push about work a session outside the Worker delivered (UI-r7q6).
  *
- * @typedef {{ provider: string|null }} DirectSession
+ * @typedef {{ provider: string|null, followups: { id: string, title: string|null }[] }} DirectSession -
+ * Its follow-ups come from the scan that found the delivery, not from a lookup.
  */
 
 /**
@@ -694,16 +696,15 @@ export function selfImprovementLines(self_improvement) {
  */
 export function headline(transition, bead_id, bead_title) {
   const id = String(bead_id);
-  if (!bead_title) {
+  const shown = publicText(bead_title);
+  if (!shown) {
     return `${transition} — ${id}`;
   }
   // Counted in code POINTS, not UTF-16 units: slicing a title mid-surrogate
   // would put a broken character in the preview.
-  const chars = Array.from(bead_title);
+  const chars = Array.from(shown);
   const title =
-    chars.length > TITLE_MAX
-      ? `${chars.slice(0, TITLE_MAX).join('')}…`
-      : bead_title;
+    chars.length > TITLE_MAX ? `${chars.slice(0, TITLE_MAX).join('')}…` : shown;
   return `${transition} — ${id} ${title}`;
 }
 
@@ -970,7 +971,7 @@ export function createNotifier(deps) {
   /**
    * The once name of a failure: the issue's last attempt, the failure kind and
    * the cause. A row without any attempt is told apart by its operation or PR;
-   * one with neither keeps the once mark its caller already has.
+   * one with neither by the key the notice owner saved it under.
    *
    * @param {{ bead_id: string, incident?: string|null, pr_url?: string|null }} input
    * @param {string} kind
@@ -982,7 +983,8 @@ export function createNotifier(deps) {
       options.attempt_id ??
       issueFacts(input.bead_id).attempt_id ??
       text(input.incident) ??
-      text(input.pr_url);
+      text(input.pr_url) ??
+      text(options.key);
     return attempt_id === null
       ? null
       : noticeName.failed({
@@ -1018,14 +1020,23 @@ export function createNotifier(deps) {
    * are fail-quiet: the push goes out without the lines rather than waiting on
    * or failing over them, because the landing path awaits this push.
    *
-   * @param {unknown} bead_id
+   * @param {{ bead_id: string, direct_session?: DirectSession }} input
    * @returns {Promise<string[]>}
    */
-  async function lookupFollowupLines(bead_id) {
+  async function lookupFollowupLines({ bead_id, direct_session }) {
+    const id = String(bead_id);
+    if (direct_session) {
+      return followupLines(
+        direct_session.followups.map((row) => ({
+          ...row,
+          metadata: { worker_created_from: id }
+        })),
+        id
+      );
+    }
     if (typeof deps.listByMetadataField !== 'function') {
       return [];
     }
-    const id = String(bead_id);
     /** @type {ReturnType<typeof setTimeout>|undefined} */
     let timer;
     try {
@@ -1059,7 +1070,7 @@ export function createNotifier(deps) {
   async function prBody(transition, input) {
     const bead_title = text(input.title) ?? (await lookupTitle(input.bead_id));
     const lines = [headline(transition, input.bead_id, bead_title)];
-    const pr_url = text(input.pr_url);
+    const pr_url = publicLine(input.pr_url);
     if (pr_url) {
       lines.push(pr_url);
     }
@@ -1157,7 +1168,7 @@ export function createNotifier(deps) {
         if (kind === 'needs_human') {
           lines.push(failureConversationLine(input.conversation));
         }
-        const pr_url = text(input.pr_url);
+        const pr_url = publicLine(input.pr_url);
         if (pr_url) {
           lines.push(pr_url);
         }
@@ -1552,7 +1563,7 @@ export function createNotifier(deps) {
         },
         async () => [
           ...(await prBody(TITLE.pr_wait, input)),
-          ...(await lookupFollowupLines(input.bead_id))
+          ...(await lookupFollowupLines(input))
         ]
       );
     },
@@ -1606,7 +1617,7 @@ export function createNotifier(deps) {
           if (repo) {
             lines.push(`리포: ${repo}`);
           }
-          lines.push(...(await lookupFollowupLines(bead_id)));
+          lines.push(...(await lookupFollowupLines(input)));
           return lines;
         }
       );
@@ -1688,7 +1699,7 @@ export function createNotifier(deps) {
                 headline(TITLE.github_head_unreadable, bead_id, bead_title),
                 `사유: ${GITHUB_FAILURE_PHRASES[String(failure_class)] ?? GITHUB_FAILURE_PHRASES.unknown}`
               ];
-          const pr_url = text(input.pr_url);
+          const pr_url = publicLine(input.pr_url);
           if (pr_url) {
             lines.push(pr_url);
           }
@@ -1751,8 +1762,8 @@ export function createNotifier(deps) {
           headline('결과 미확인', input.bead_id, title),
           '자동 구현 창이 5분 동안 유휴 상태입니다. 실행 창과 작업 결과를 확인해 주세요.'
         ];
-        const first_line = firstLine(
-          sanitizeOutput(stripVTControlCharacters(input.first_line ?? ''))
+        const first_line = publicLine(
+          stripVTControlCharacters(input.first_line ?? '')
         );
         if (first_line) {
           if (input.terminal_kind === 'success') {
@@ -1909,7 +1920,7 @@ export function createNotifier(deps) {
         }
         lines.push(...directSessionLines(input.direct_session));
         lines.push(...selfImprovementLines(input.self_improvement));
-        lines.push(...(await lookupFollowupLines(bead_id)));
+        lines.push(...(await lookupFollowupLines(input)));
         return lines;
       });
     },

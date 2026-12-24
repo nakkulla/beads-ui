@@ -151,6 +151,7 @@ function closed(fields = {}, metadata = {}) {
       session_ref: 'claude:s-1@host',
       ...metadata
     },
+    followups: [],
     ...fields
   };
 }
@@ -253,6 +254,71 @@ describe('direct session deliveries', () => {
     await server.scan(closed({}, { pr_url: PR }));
 
     expect(posts).toEqual([]);
+  });
+
+  test('names the follow-ups the scan found', async () => {
+    const server = await running();
+
+    await server.scan({
+      ...resolved(),
+      followups: [{ id: 'UI-5', title: '남은 일' }]
+    });
+
+    expect(posts[0].split('\n').slice(-2)).toEqual([
+      '후속 Bead 1건',
+      'UI-5 — 남은 일'
+    ]);
+  });
+
+  test.each([2, 23.5])(
+    'announces a landing whose commit shows up %s hours after the close',
+    async (hours) => {
+      makeRepo();
+      const server = await running();
+      const issue = closed();
+      const closed_at = clock;
+      await server.scan(issue);
+      while (clock < closed_at + hours * HOUR_MS) {
+        await server.scan(issue);
+      }
+
+      land('고친다 (UI-1)');
+      while (clock < closed_at + DAY_MS) {
+        await server.scan(issue);
+      }
+
+      expect(posts).toHaveLength(1);
+    },
+    30_000
+  );
+
+  test.each([
+    'UI-2로 통합 — 같은 파일을 한 번에 고침',
+    '사용자 지시로 취소: 더 필요하지 않음',
+    'superseded: UI-2에 합침',
+    '폐기: 다른 방법을 씀'
+  ])('stays silent for "%s" with a commit', async (close_reason) => {
+    makeRepo();
+    const server = await running();
+    const sha = land('절반을 고친다 (UI-1)');
+
+    await server.scan(
+      closed({ close_reason }, { exec_receipt: `main:quick_fix@${sha}` })
+    );
+
+    expect(posts).toEqual([]);
+  });
+
+  test('announces a landing whose close line says what it dropped', async () => {
+    makeRepo();
+    const server = await running();
+    land('폐기 차단을 고친다 (UI-1)');
+
+    await server.scan(
+      closed({ close_reason: '수리의 폐기 차단 수정. main 반영과 배포 확인' })
+    );
+
+    expect(posts).toHaveLength(1);
   });
 
   test.each([
@@ -372,6 +438,7 @@ describe('direct session scan start', () => {
     ['a PR open since the first scan', false, 0]
   ])('never repeats %s after 31 days', async (_name, started, expected) => {
     const server = started ? await running() : serve();
+    // One scan only: the server stops before it lists the PR it just posted.
     await server.scan(resolved());
     clock += 31 * DAY_MS;
     // Its post writes the record, which drops every name out of use.

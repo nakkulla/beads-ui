@@ -23,6 +23,7 @@ import {
   headline,
   localTime,
   publicLine,
+  publicText,
   reasonText,
   repoLabel
 } from './notify.js';
@@ -50,9 +51,16 @@ const TITLE_MAX = 40;
 
 /** How long a title or an account list may hold a post up. */
 const LOOKUP_MS = 5 * 1000;
-/** A thread lookup that fails is repeated, for thirty seconds in all. */
-const QUESTION_TRIES = 5;
+/**
+ * How long a 🚨 waits for the thread question that would stand for it, counted
+ * from the stop, and at least how many looks it gets after a restart.
+ */
+const QUESTION_WAIT_MS = 30 * 1000;
 const QUESTION_POLL_MS = 3 * 1000;
+const QUESTION_LOOKS = 2;
+
+/** @type {import('./worker-delivery.js').Asked} */
+const NO_THREADS = { questions: [], waiting: false };
 
 /** @type {Record<string, string>} */
 const PROVIDERS = { claude: 'Claude', codex: 'Codex', agy: 'Agy' };
@@ -144,8 +152,9 @@ const STOPS = {
  * @property {Pick<ReturnType<typeof import('./notify.js').createNotifier>, 'enabled'|'postNotice'|'reviseNotice'|'canRevise'>} notifier
  * @property {(bead_id: string) => Promise<string|null>|string|null} title
  * @property {(runner: string) => Promise<readonly AccountNameRow[]|null>} accounts
- * @property {(bead_id: string) => Promise<boolean>} [asked] - Whether the issue's
- * thread waits for an answer. Rejects while that is unknown.
+ * @property {(bead_id: string) => Promise<import('./worker-delivery.js').Asked|null>} [asked] -
+ * What the issue's thread asks. Null in a repository without issue threads, and
+ * a rejection while the answer is unknown.
  */
 /** @typedef {ReturnType<typeof createProviderNotices>} ProviderNotices */
 
@@ -193,7 +202,9 @@ function duration(ms) {
  * @param {Array<string|null>} parts
  */
 function issueLine(issue, parts) {
-  const chars = Array.from((issue.title ?? '').replace(/\s+/g, ' ').trim());
+  const chars = Array.from(
+    (publicText(issue.title) ?? '').replace(/\s+/g, ' ').trim()
+  );
   const title =
     chars.length > TITLE_MAX
       ? `${chars.slice(0, TITLE_MAX).join('')}…`
@@ -841,8 +852,7 @@ export function createProviderNotices(deps) {
     try {
       await label(group);
       const asked =
-        group.reason === 'awaiting_user' &&
-        (await threadAsks(port, issue.bead_id));
+        group.reason === 'awaiting_user' && (await threadAsks(port, group));
       await port.notifier.postNotice({
         name: group.id,
         text: stopText(group),
@@ -857,19 +867,48 @@ export function createProviderNotices(deps) {
   }
 
   /**
+   * Whether the thread asks what a refused resume waits for, or the stop is over
+   * before that is known. A question can come a little later than the refusal,
+   * and an old one that already ended says nothing about this stop.
+   *
    * @param {ProviderPort} port
-   * @param {string} bead_id
+   * @param {Group} group
+   * @returns {Promise<boolean>}
    */
-  async function threadAsks(port, bead_id) {
+  async function threadAsks(port, group) {
     const { asked } = port;
     if (!asked) {
       return false;
     }
-    for (let tries = QUESTION_TRIES; tries > 0; tries -= 1) {
-      const answer = await bounded(() => asked(bead_id), QUESTION_POLL_MS);
-      if (answer !== null) {
-        return answer;
+    const until = group.at + QUESTION_WAIT_MS;
+    const most = Math.max(
+      QUESTION_LOOKS,
+      Math.ceil((until - now()) / QUESTION_POLL_MS)
+    );
+    /** @type {string[]|null} */
+    let known = null;
+    // A stuck lookup takes longer than its turn, so the clock counts as well.
+    for (
+      let looks = 0;
+      looks < most && (looks < QUESTION_LOOKS || now() < until);
+      looks += 1
+    ) {
+      /** @type {Awaited<ReturnType<typeof asked>>|undefined} */
+      const found = await bounded(
+        async () => (await asked(group.issues[0].bead_id)) ?? NO_THREADS,
+        QUESTION_POLL_MS
+      );
+      if (found === NO_THREADS) {
+        return false;
       }
+      if (
+        found?.waiting ||
+        found?.questions.some((id) => known !== null && !known.includes(id)) ||
+        !current().groups.some((row) => row.id === group.id)
+      ) {
+        return true;
+      }
+      known ??= found?.questions ?? null;
       await sleep(QUESTION_POLL_MS);
     }
     return false;
@@ -932,7 +971,7 @@ export function createProviderNotices(deps) {
       ports.set(workspace, port);
       last_reading.delete(workspace);
       unchecked = true;
-      changed(workspace);
+      changed(workspace, { boot: true });
       return () => {
         if (ports.get(workspace) === port) {
           ports.delete(workspace);

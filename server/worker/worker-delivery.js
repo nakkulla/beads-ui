@@ -345,6 +345,12 @@ const DIALOGS = ['question', 'permission', 'plan', 'trust'];
 
 /** @typedef {ReturnType<typeof createThreadQuestions>} ThreadQuestions */
 /** @typedef {{bead_id:string,tmux_window?:string|null,pane_id?:string|null,session_id?:string|null,attempt_id?:string|null}} ThreadWindow */
+/**
+ * Question events, still open or already ended, and whether one waits now.
+ *
+ * @typedef {{questions:string[],waiting:boolean}} Asked
+ */
+/** @typedef {{id:string,subject:string|null}} HubWindow */
 
 /**
  * What the issue threads already ask (UI-r7q6 "스레드에 질문 글이 있는지
@@ -376,20 +382,37 @@ export function createThreadQuestions({
     );
   }
 
+  /** @param {string|null} [tmux_window] */
+  const subjectOf = (tmux_window) =>
+    (tmux_window && windowSubject?.(tmux_window)) || null;
+
   /**
-   * Every event of one issue and of the conversation window opened for it.
+   * Every event of one issue and of the subject its window is filed under.
    *
    * @param {string} bead_id
-   * @param {string|null} [tmux_window]
+   * @param {string|null} [subject]
    */
-  async function eventsOf(bead_id, tmux_window) {
-    const subject = tmux_window ? windowSubject?.(tmux_window) : null;
+  async function eventsOf(bead_id, subject) {
     const listed = await Promise.all(
       [...new Set([bead_id, subject ?? bead_id])].map((id) =>
         events({ bead_id: id })
       )
     );
     return listed.flat();
+  }
+
+  /**
+   * @param {any[]} listed
+   * @returns {Asked}
+   */
+  function questionsIn(listed) {
+    const asked = listed.filter(
+      (event) => DIALOGS.includes(event.kind) || event.answer === 'waiting'
+    );
+    return {
+      questions: asked.map((event) => event.id),
+      waiting: asked.some((event) => event.answer === 'waiting')
+    };
   }
 
   /**
@@ -430,26 +453,6 @@ export function createThreadQuestions({
     return open.length === 1 ? open[0].window_id : null;
   }
 
-  /**
-   * Whether the thread is waiting for an answer to a question of this very
-   * window.
-   *
-   * @param {ThreadWindow} record
-   * @returns {Promise<boolean>}
-   */
-  async function windowAsks(record) {
-    const listed = await eventsOf(record.bead_id, record.tmux_window);
-    const waiting = listed.filter((event) => event.answer === 'waiting');
-    if (waiting.length === 0) {
-      return false;
-    }
-    const window_id = await windowIdOf(record, listed);
-    return (
-      window_id !== null &&
-      waiting.some((event) => event.window_id === window_id)
-    );
-  }
-
   return {
     /**
      * Whether a notice without a window became a question. Null while the hub
@@ -469,42 +472,58 @@ export function createThreadQuestions({
       return event.answer !== null;
     },
     /**
-     * The ids of every question event of one issue and of the conversation
-     * window opened for it, still open or already ended.
+     * Every question of one issue, whichever window asked it.
      *
      * @param {string} bead_id
-     * @param {string|null} [tmux_window]
-     * @returns {Promise<string[]>}
+     * @returns {Promise<Asked>}
      */
-    async issue(bead_id, tmux_window) {
-      return (await eventsOf(bead_id, tmux_window))
-        .filter(
-          (event) => DIALOGS.includes(event.kind) || event.answer === 'waiting'
-        )
-        .map((event) => event.id);
+    async ofIssue(bead_id) {
+      return questionsIn(await eventsOf(bead_id));
     },
     /**
-     * Whether any question of one issue waits for an answer now.
+     * The questions of the conversation window with this name. `known` is the
+     * window an earlier look found: its hub id still finds a question that was
+     * answered before the window closed.
      *
      * @param {string} bead_id
-     * @returns {Promise<boolean>}
+     * @param {string|null} tmux_window
+     * @param {HubWindow|null} [known]
+     * @returns {Promise<(Asked & {window:HubWindow})|null>} Null while the hub
+     * shows no such window.
      */
-    async waiting(bead_id) {
-      return (await eventsOf(bead_id)).some(
-        (event) => event.answer === 'waiting'
-      );
-    },
-    window: windowAsks,
-    /**
-     * Whether the conversation window of this name already waits for an answer.
-     * False for a window no open conversation record names.
-     *
-     * @param {string|null} [tmux_window]
-     * @returns {Promise<boolean>}
-     */
-    async opened(tmux_window) {
+    async ofWindow(bead_id, tmux_window, known = null) {
+      const subject = known?.subject ?? subjectOf(tmux_window);
+      const listed = await eventsOf(bead_id, subject);
       const record = tmux_window ? windowRecord?.(tmux_window) : null;
-      return record ? windowAsks(record) : false;
+      const id = known?.id ?? (record && (await windowIdOf(record, listed)));
+      return id
+        ? {
+            window: { id, subject },
+            ...questionsIn(listed.filter((event) => event.window_id === id))
+          }
+        : null;
+    },
+    /**
+     * Whether the thread is waiting for an answer to a question of this very
+     * window.
+     *
+     * @param {ThreadWindow} record
+     * @returns {Promise<boolean>}
+     */
+    async window(record) {
+      const listed = await eventsOf(
+        record.bead_id,
+        subjectOf(record.tmux_window)
+      );
+      const waiting = listed.filter((event) => event.answer === 'waiting');
+      if (waiting.length === 0) {
+        return false;
+      }
+      const window_id = await windowIdOf(record, listed);
+      return (
+        window_id !== null &&
+        waiting.some((event) => event.window_id === window_id)
+      );
     }
   };
 }

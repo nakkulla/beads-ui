@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { createHistoryFeed } from './history-feed.js';
-import { createNoticeOwner } from './notice-owner.js';
+import {
+  createNoticeOwner,
+  issueProgress,
+  returnWindowOf
+} from './notice-owner.js';
 import { noticeOwnerPath } from './state-paths.js';
 import { createThreadQuestions } from './worker-delivery.js';
 
@@ -329,13 +333,21 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
     ...FAILURE,
     conversation: { session: 'launched', tmux_window: 'resolve-UI-1' }
   };
+  const WINDOW = {
+    id: 'opened-1',
+    kind: 'opened',
+    delivery_mode: 'discord_only',
+    answer: null,
+    window_id: 'window-1'
+  };
   const QUESTION = {
     id: 'question-1',
     kind: 'question',
     delivery_mode: 'discord_only',
     answer: 'waiting',
     discord: 'sent',
-    bead_id: 'UI-1'
+    bead_id: 'UI-1',
+    window_id: 'window-1'
   };
 
   /**
@@ -350,9 +362,11 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
       progress: {
         attempt_id: 'UI-1-1',
         running: /** @type {string[]} */ ([]),
+        stops: ['needs_human:deploy_failed'],
         done: false
       },
-      open: false,
+      /** @type {{ tmux_window: string }|'due'|null} */ return_window: null,
+      open: true,
       stuck: false
     };
     const sends = {
@@ -386,7 +400,8 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
         notifier: /** @type {any} */ (sends),
         feed,
         questions,
-        progress: () => structuredClone(state.progress)
+        progress: () => structuredClone(state.progress),
+        returnWindow: () => state.return_window
       });
     }
     const service = open();
@@ -426,7 +441,8 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
     expect(early).toBe(0);
     expect(sends.needsHuman).toHaveBeenCalledExactlyOnceWith(FAILURE, {
       mention: false,
-      attempt_id: 'UI-1-1'
+      attempt_id: 'UI-1-1',
+      key: expect.stringMatching(/^notice:UI-1:/)
     });
     expect(
       feed.read().events.filter((row) => row.kind === 'notice_request')
@@ -501,7 +517,7 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
 
   test('waits ten minutes for the question of an opened window', async () => {
     const { state, sends, service } = threaded();
-    state.issue = [{ ...QUESTION, id: 'question-0', answer: 'answered' }];
+    state.issue = [WINDOW];
 
     await service.notifier.needsHuman(OPENED);
     await vi.advanceTimersByTimeAsync(10 * 60_000 - 1);
@@ -515,14 +531,19 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
     );
   });
 
-  test('stays quiet once the opened window asks a new question', async () => {
+  test('stays quiet once the opened window asked, even if it closed since', async () => {
     const { state, sends, service } = threaded();
-    state.issue = [{ ...QUESTION, id: 'question-0' }];
+    state.issue = [WINDOW];
 
     await service.notifier.needsHuman(OPENED);
     await vi.advanceTimersByTimeAsync(60_000);
     const early = sends.needsHuman.mock.calls.length;
-    state.issue = [QUESTION, ...state.issue];
+    state.open = false;
+    state.issue = [
+      { ...WINDOW, id: 'closed-1', kind: 'closed' },
+      { ...QUESTION, answer: 'answered' },
+      WINDOW
+    ];
     await vi.advanceTimersByTimeAsync(15_000);
 
     expect(early).toBe(0);
@@ -532,21 +553,49 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
     );
   });
 
-  test.each([
-    ['stays quiet when the already open window was asking', 'window-1', false],
-    ['waits past a question another window was asking', 'window-2', null]
-  ])('%s', async (_name, asking_window, mention) => {
+  test('counts what the opened window had asked before the first look', async () => {
     const { state, sends, service } = threaded();
-    state.open = true;
-    state.issue = [
-      { ...QUESTION, window_id: asking_window },
-      {
-        id: 'opened-1',
-        kind: 'opened',
-        delivery_mode: 'discord_only',
-        window_id: 'window-1'
-      }
-    ];
+    state.issue = [{ ...QUESTION, answer: 'answered' }, WINDOW];
+
+    await service.notifier.needsHuman(OPENED);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(sends.needsHuman).toHaveBeenCalledExactlyOnceWith(
+      OPENED,
+      expect.objectContaining({ mention: false })
+    );
+  });
+
+  test('rings although another window of the issue asks meanwhile', async () => {
+    const { state, sends, service } = threaded();
+    state.issue = [WINDOW];
+
+    await service.notifier.needsHuman(OPENED);
+    await vi.advanceTimersByTimeAsync(60_000);
+    state.issue = [{ ...QUESTION, window_id: 'window-2' }, WINDOW];
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+    expect(sends.needsHuman).toHaveBeenCalledExactlyOnceWith(
+      OPENED,
+      expect.objectContaining({ mention: true })
+    );
+  });
+
+  test.each([
+    ['stays quiet when the already open window was asking', {}, false],
+    [
+      'waits past a question another window was asking',
+      { window_id: 'window-2' },
+      null
+    ],
+    [
+      'waits past a question the already open window had ended',
+      { answer: 'answered' },
+      null
+    ]
+  ])('%s', async (_name, question, mention) => {
+    const { state, sends, service } = threaded();
+    state.issue = [{ ...QUESTION, ...question }, WINDOW];
 
     await service.notifier.needsHuman({
       ...OPENED,
@@ -563,11 +612,11 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
 
   test('finds the question of a window filed under a shared failure', async () => {
     const { state, sends, service } = threaded();
-    state.windows['resolve-UI-1'] = [];
+    state.windows['resolve-UI-1'] = [WINDOW];
 
     await service.notifier.needsHuman(OPENED);
     await vi.advanceTimersByTimeAsync(1000);
-    state.windows['resolve-UI-1'] = [QUESTION];
+    state.windows['resolve-UI-1'] = [QUESTION, WINDOW];
     await vi.advanceTimersByTimeAsync(15_000);
 
     expect(sends.needsHuman).toHaveBeenCalledExactlyOnceWith(
@@ -577,8 +626,50 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
   });
 
   test.each([
+    ['its return window asked', QUESTION, 75_000, false],
+    ['its return window asked nothing', null, 10 * 60_000, true]
+  ])(
+    'posts a merge hold once when %s',
+    async (_name, question, after, mention) => {
+      const { state, sends, service } = threaded();
+      state.notice = noticeEvent(null);
+      state.return_window = 'due';
+
+      await service.notifier.hold(FAILURE);
+      await vi.advanceTimersByTimeAsync(9000);
+      state.return_window = { tmux_window: 'resolve-UI-1' };
+      state.issue = [WINDOW];
+      await vi.advanceTimersByTimeAsync(51_000);
+      const early = sends.hold.mock.calls.length;
+      state.issue = question ? [question, WINDOW] : [WINDOW];
+      await vi.advanceTimersByTimeAsync(after - 60_000);
+
+      expect(early).toBe(0);
+      expect(sends.hold).toHaveBeenCalledExactlyOnceWith(
+        FAILURE,
+        expect.objectContaining({ mention })
+      );
+    }
+  );
+
+  test('rings for a merge hold whose return window never opened', async () => {
+    const { state, sends, service } = threaded();
+    state.notice = noticeEvent(null);
+    state.return_window = 'due';
+
+    await service.notifier.hold(FAILURE);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(sends.hold).toHaveBeenCalledExactlyOnceWith(
+      FAILURE,
+      expect.objectContaining({ mention: true })
+    );
+  });
+
+  test.each([
     ['runs again', { running: ['UI-1-2'] }],
     ['has a new attempt', { attempt_id: 'UI-1-2' }],
+    ['is taken up again', { stops: [] }],
     ['finishes', { done: true }]
   ])('stays quiet when the issue %s meanwhile', async (_name, change) => {
     const { state, sends, service } = threaded();
@@ -591,7 +682,8 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
 
     expect(sends.needsHuman).toHaveBeenCalledExactlyOnceWith(FAILURE, {
       mention: false,
-      attempt_id: 'UI-1-1'
+      attempt_id: 'UI-1-1',
+      key: expect.stringMatching(/^notice:UI-1:/)
     });
   });
 
@@ -630,5 +722,104 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
       FAILURE,
       expect.objectContaining({ mention: false })
     );
+  });
+});
+
+describe('where a stopped issue stands (UI-r7q6)', () => {
+  /** @param {Record<string, any>} [fields] */
+  function queue(fields = {}) {
+    return /** @type {import('./queue-store.js').Queue} */ (
+      /** @type {unknown} */ ({
+        attempts: {},
+        repo_operations: {},
+        completion_intents: {},
+        discard_operations: {},
+        interactive_sessions: {},
+        done: [],
+        ...fields
+      })
+    );
+  }
+
+  test.each([
+    [
+      'a merge a person asked for again',
+      { phase: 'needs_human', terminal_reason: { reason: 'deploy_failed' } },
+      { phase: 'gating', terminal_reason: null }
+    ],
+    [
+      'a held merge whose head moved',
+      { phase: 'holding', hold: { head_sha: 'a' } },
+      { phase: 'holding', hold: { head_sha: 'b' } }
+    ]
+  ])('drops the stop of %s', (_name, before, after) => {
+    const [stopped, resumed] = [before, after].map(
+      (intent) =>
+        issueProgress(queue({ completion_intents: { 'UI-1': intent } }), 'UI-1')
+          .stops
+    );
+
+    expect(stopped).toHaveLength(1);
+    expect(resumed).not.toContain(stopped[0]);
+  });
+
+  test('drops the stop of a discard that is tried again', () => {
+    const operation = { operation_id: 'd-1', bead_id: 'UI-1', phase: 'backup' };
+
+    const stops = ['push_failed', null].map(
+      (last_error) =>
+        issueProgress(
+          queue({
+            discard_operations: { 'd-1': { ...operation, last_error } }
+          }),
+          'UI-1'
+        ).stops
+    );
+
+    expect(stops).toEqual([['discard:d-1'], []]);
+  });
+
+  test.each([
+    ['UI-1', [{ bead_id: 'UI-1', merged_sha: 'a' }]],
+    ['manual', []]
+  ])('counts a repository operation of %s as running', (bead_id, subjects) => {
+    const progress = issueProgress(
+      queue({
+        repo_operations: {
+          'op-1': { state: 'failed', subjects },
+          'op-2': { state: 'running', subjects }
+        }
+      }),
+      bead_id
+    );
+
+    expect(progress.running).toEqual(['op-2']);
+  });
+
+  test('finds the window a merge hold opened, and until then that it is due', () => {
+    const subject = { head_sha: 'a', pr_url: 'https://github.com/o/r/pull/7' };
+    const intent = {
+      phase: 'holding',
+      hold: { head_sha: 'a' },
+      subject,
+      hold_return: { ...subject, requested_at: 100 }
+    };
+    const opened = {
+      bead_id: 'UI-1',
+      kind: 'conversation',
+      tmux_window: 'resolve-UI-1',
+      launched_at: 120,
+      settled_at: null
+    };
+
+    const found = [{}, { 'UI-1:inquiry': opened }].map((interactive_sessions) =>
+      returnWindowOf(
+        queue({ completion_intents: { 'UI-1': intent }, interactive_sessions }),
+        'UI-1',
+        110
+      )
+    );
+
+    expect(found).toEqual(['due', { tmux_window: 'resolve-UI-1' }]);
   });
 });

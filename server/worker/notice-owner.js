@@ -1,8 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import node_fs from 'node:fs';
 import path from 'node:path';
+import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
 import { debug } from '../logging.js';
+import { discardOperationActive } from './discard-phase.js';
 import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
+import { completionHoldReturnState } from './queue-store.js';
+import { SESSION_LANE_KIND } from './session-lane.js';
 import { noticeOwnerPath } from './state-paths.js';
 
 const log = debug('worker:notice-owner');
@@ -26,8 +30,13 @@ const KEY = /^notice:([A-Za-z0-9._-]{1,128}):[0-9a-f]{16}$/;
  * @typedef {ReturnType<typeof import('./history-feed.js').createHistoryFeed>} Feed
  * @typedef {{method:'needs_human'|'hold',input:Parameters<Notifier['needsHuman']>[0]}|{method:'awaiting_user',input:Parameters<Notifier['awaitingUser']>[0]}} Call
  * @typedef {'bridge'|'worker'} Owner
- * @typedef {{attempt_id:string|null,running:string[],done:boolean}} Progress
- * @typedef {{until:number,before:Progress,seen:string[]|null}} ChannelWait
+ * @typedef {{attempt_id:string|null,running:string[],stops:string[],done:boolean}} Progress -
+ * `running` names the attempts and repository operations under way, `stops`
+ * what stands still until someone acts.
+ * @typedef {{tmux_window:string|null,fresh:boolean,hub?:import('./worker-delivery.js').HubWindow}} AskingWindow -
+ * The conversation window that asks for a failure. A `fresh` one was opened for
+ * it, so every question it ever asked counts.
+ * @typedef {{until:number,before:Progress,seen:string[]|null,window?:AskingWindow}} ChannelWait
  * @typedef {Call & {key:string,bead_id:string,first_requested_at:number,deadline_at:number,window:boolean,owner:Owner|null,owner_at:number|null,state:'pending'|'bridge'|'sending'|'sent'|'unknown',channel?:ChannelWait}} Notice
  * @typedef {{enabled:boolean,at:number,seq:number}} Cutover
  * @typedef {{version:number,root_dir:string,workspace_id:string,epoch:string,state:string,history_seq:number,hub_seq:number,relay_connected:boolean,reconciled:boolean}} Boundary
@@ -41,19 +50,98 @@ export function isNoticeKey(key) {
   return typeof key === 'string' && KEY.test(key);
 }
 
-/** @param {Call} call */
-function hasWindow(call) {
-  if (call.method === 'awaiting_user') {
-    return (
-      call.input.session === 'launched' ||
-      call.input.session === 'already_running'
-    );
-  }
-  return (
-    call.method === 'needs_human' &&
-    (call.input.conversation?.session === 'launched' ||
-      call.input.conversation?.session === 'already_running')
+/**
+ * The conversation window that was opened for a failure before it was told.
+ *
+ * @param {Call} call
+ * @returns {AskingWindow|null}
+ */
+function windowOf(call) {
+  const opened =
+    call.method === 'awaiting_user'
+      ? call.input
+      : call.method === 'needs_human'
+        ? call.input.conversation
+        : null;
+  return opened?.session === 'launched' || opened?.session === 'already_running'
+    ? {
+        tmux_window: opened.tmux_window ?? null,
+        fresh: opened.session === 'launched'
+      }
+    : null;
+}
+
+/**
+ * Where an issue stands, for telling later whether its failure still does.
+ *
+ * @param {import('./queue-store.js').Queue} queue
+ * @param {string} bead_id
+ * @returns {Progress}
+ */
+export function issueProgress(queue, bead_id) {
+  const intent = queue.completion_intents[bead_id];
+  return {
+    attempt_id:
+      latestImplementationAttempts(queue.attempts).get(bead_id)?.attempt_id ??
+      null,
+    running: [
+      ...Object.values(queue.attempts)
+        .filter(
+          (attempt) =>
+            attempt.bead_id === bead_id && attempt.status === 'running'
+        )
+        .map((attempt) => attempt.attempt_id),
+      // A run of the settings screen belongs to no issue.
+      ...Object.entries(queue.repo_operations)
+        .filter(
+          ([, { state, subjects }]) =>
+            (state === 'queued' || state === 'running') &&
+            (subjects.some((subject) => subject.bead_id === bead_id) ||
+              (bead_id === 'manual' && subjects.length === 0))
+        )
+        .map(([operation_id]) => operation_id)
+    ],
+    stops: [
+      ...(intent?.phase === 'needs_human'
+        ? [`needs_human:${intent.terminal_reason?.reason ?? ''}`]
+        : intent?.phase === 'holding'
+          ? [`holding:${intent.hold?.head_sha ?? ''}`]
+          : []),
+      ...Object.values(queue.discard_operations)
+        .filter(
+          (operation) =>
+            operation.bead_id === bead_id &&
+            operation.last_error !== null &&
+            discardOperationActive(operation)
+        )
+        .map((operation) => `discard:${operation.operation_id}`)
+    ],
+    done: queue.done.some((entry) => entry.bead_id === bead_id)
+  };
+}
+
+/**
+ * The conversation window an issue opened since a moment, or `due` while a merge
+ * hold has yet to open its own.
+ *
+ * @param {import('./queue-store.js').Queue} queue
+ * @param {string} bead_id
+ * @param {number} since
+ * @returns {{ tmux_window: string|null }|'due'|null}
+ */
+export function returnWindowOf(queue, bead_id, since) {
+  const opened = Object.values(queue.interactive_sessions).find(
+    (record) =>
+      record.bead_id === bead_id &&
+      record.kind !== SESSION_LANE_KIND &&
+      record.launched_at >= since
   );
+  if (opened) {
+    return { tmux_window: opened.tmux_window ?? null };
+  }
+  return completionHoldReturnState(queue, bead_id).state === 'due'
+    ? 'due'
+    : null;
 }
 
 /** @param {any} channel */
@@ -61,7 +149,9 @@ function validWait(channel) {
   return (
     Number.isSafeInteger(channel?.until) &&
     Array.isArray(channel.before?.running) &&
-    (channel.seen === null || Array.isArray(channel.seen))
+    Array.isArray(channel.before.stops) &&
+    (channel.seen === null || Array.isArray(channel.seen)) &&
+    (channel.window === undefined || typeof channel.window?.fresh === 'boolean')
   );
 }
 
@@ -77,7 +167,7 @@ function validNotice(key, row) {
     row.bead_id !== KEY.exec(key)?.[1] ||
     row.input?.bead_id !== row.bead_id ||
     !['needs_human', 'hold', 'awaiting_user'].includes(row.method) ||
-    row.window !== hasWindow(row) ||
+    row.window !== (windowOf(row) !== null) ||
     !Number.isSafeInteger(row.first_requested_at) ||
     row.first_requested_at < 0 ||
     row.deadline_at !== row.first_requested_at + DEADLINE_MS
@@ -167,9 +257,11 @@ export function usesThreads(workspace_root) {
  * In a repository with issue threads the thread owns the question, and the
  * channel gets one more post of the same failure. That post waits here until
  * the hub shows whether the thread asks, because only then is it known whether
- * it must ring; the wait is saved with the notice (UI-r7q6).
+ * it must ring; the wait is saved with the notice (UI-r7q6). `returnWindow`
+ * finds the conversation window an issue opened since a moment, or `due` while
+ * a merge hold has yet to open its own.
  *
- * @param {{workspace_root:string,notifier:Notifier,feed:Pick<Feed,'record'|'lastSeq'>,attempt?:(bead_id:string)=>any,progress?:(bead_id:string)=>Progress,questions?:Pick<import('./worker-delivery.js').ThreadQuestions,'notice'|'issue'|'opened'>,fs?:typeof node_fs,now?:()=>number,setTimer?:(fn:()=>void,ms:number)=>NodeJS.Timeout,clearTimer?:(timer:NodeJS.Timeout)=>void}} options
+ * @param {{workspace_root:string,notifier:Notifier,feed:Pick<Feed,'record'|'lastSeq'>,attempt?:(bead_id:string)=>any,progress?:(bead_id:string)=>Progress,returnWindow?:(bead_id:string,since:number)=>{tmux_window:string|null}|'due'|null,questions?:Pick<import('./worker-delivery.js').ThreadQuestions,'notice'|'ofWindow'>,fs?:typeof node_fs,now?:()=>number,setTimer?:(fn:()=>void,ms:number)=>NodeJS.Timeout,clearTimer?:(timer:NodeJS.Timeout)=>void}} options
  */
 export function createNoticeOwner(options) {
   const {
@@ -362,11 +454,12 @@ export function createNoticeOwner(options) {
     } catch {
       log('issue progress unreadable');
     }
-    return { attempt_id: null, running: [], done: false };
+    return { attempt_id: null, running: [], stops: [], done: false };
   }
 
   /**
-   * Whether the issue ran again or finished after its failure was announced.
+   * Whether the issue ran again, was taken up again or finished after its
+   * failure was announced.
    *
    * @param {string} bead_id
    * @param {Progress} before
@@ -376,7 +469,8 @@ export function createNoticeOwner(options) {
     return (
       (now_at.done && !before.done) ||
       (now_at.attempt_id !== null && now_at.attempt_id !== before.attempt_id) ||
-      now_at.running.some((id) => !before.running.includes(id))
+      now_at.running.some((id) => !before.running.includes(id)) ||
+      before.stops.some((stop) => !now_at.stops.includes(stop))
     );
   }
 
@@ -389,6 +483,17 @@ export function createNoticeOwner(options) {
         clearTimer(wait.poll);
       }
       waits.delete(key);
+    }
+  }
+
+  /**
+   * @param {string} key
+   * @param {Partial<ChannelWait>} patch
+   */
+  function saveWait(key, patch) {
+    const row = ledger.records[key];
+    if (!stopped && row?.channel) {
+      save({ ...row, channel: { ...row.channel, ...patch } });
     }
   }
 
@@ -409,7 +514,8 @@ export function createNoticeOwner(options) {
     try {
       await direct(row, {
         mention,
-        attempt_id: row.channel.before.attempt_id
+        attempt_id: row.channel.before.attempt_id,
+        key
       });
     } catch {
       log('channel notice rejected');
@@ -428,39 +534,73 @@ export function createNoticeOwner(options) {
   }
 
   /**
+   * Follow the window a merge hold opens only after it was told. Its question
+   * is the one of this failure, so the wait becomes that of an opened window.
+   *
+   * @param {Notice & {channel:ChannelWait}} row
+   * @returns {boolean} Whether that window is still about to open.
+   */
+  function followReturn(row) {
+    if (row.method !== 'hold' || row.channel.window) {
+      return false;
+    }
+    const opened = options.returnWindow?.(row.bead_id, row.first_requested_at);
+    if (!opened || opened === 'due') {
+      return opened === 'due';
+    }
+    const until = row.first_requested_at + WINDOW_WAIT_MS;
+    saveWait(row.key, { until, window: { ...opened, fresh: true } });
+    setDeadline(row.key, until - now());
+    return false;
+  }
+
+  /**
    * What the hub says about one failure now: true when its question exists,
    * false when the hub took the failure in and has none, null when unknown.
    *
-   * @param {Notice & {channel:ChannelWait}} row
+   * @param {string} key
    * @returns {Promise<boolean|null>}
    */
-  async function asked(row) {
+  async function asked(key) {
     const { questions } = options;
     if (!questions) {
       return null;
     }
+    const opening = followReturn(/** @type {any} */ (ledger.records[key]));
+    const row = ledger.records[key];
+    const { window, seen } = /** @type {ChannelWait} */ (row.channel);
     if (!row.window) {
-      return questions.notice(row.key);
+      const answer = await questions.notice(key);
+      if (answer || !window) {
+        return answer === false && opening ? null : answer;
+      }
     }
-    const tmux_window =
-      row.method === 'awaiting_user'
-        ? row.input.tmux_window
-        : row.input.conversation?.tmux_window;
-    const { seen } = row.channel;
-    // A conversation that was already open can be asking since before this
-    // failure. Its question rang then and is not a new one below.
-    if (seen === null && (await questions.opened(tmux_window))) {
+    if (!window) {
+      return null;
+    }
+    const found = await questions.ofWindow(
+      row.bead_id,
+      window.tmux_window,
+      window.hub
+    );
+    if (!found) {
+      return null;
+    }
+    // A window that was already open can be asking since before this failure:
+    // that question rang then. The hub dates nothing, so what it had already
+    // ended at the first look is not this failure's.
+    const known = window.fresh ? [] : seen;
+    if (
+      found.waiting ||
+      (known !== null && found.questions.some((id) => !known.includes(id)))
+    ) {
       return true;
     }
-    const listed = await questions.issue(row.bead_id, tmux_window);
-    if (seen !== null) {
-      return listed.some((id) => !seen.includes(id)) || null;
-    }
-    // The hub dates nothing, so the first answer is what was already there. A
-    // question that slipped in before it is missed and the post rings.
-    const current = ledger.records[row.key];
-    if (!stopped && current?.channel) {
-      save({ ...current, channel: { ...current.channel, seen: listed } });
+    if (!window.hub) {
+      saveWait(key, {
+        seen: found.questions,
+        window: { ...window, hub: found.window }
+      });
     }
     return null;
   }
@@ -477,7 +617,7 @@ export function createNoticeOwner(options) {
     let answer = null;
     if (!moved(row.bead_id, before)) {
       try {
-        answer = await asked(/** @type {any} */ (row));
+        answer = await asked(key);
       } catch {
         log('thread question lookup failed');
       }
@@ -494,7 +634,7 @@ export function createNoticeOwner(options) {
     } else {
       wait.poll = setTimer(
         () => void check(key),
-        row.window ? WINDOW_POLL_MS : QUESTION_POLL_MS
+        ledger.records[key]?.channel?.window ? WINDOW_POLL_MS : QUESTION_POLL_MS
       );
       wait.poll.unref();
     }
@@ -504,7 +644,11 @@ export function createNoticeOwner(options) {
    * @param {string} key
    * @param {number} remaining
    */
-  function waitForQuestion(key, remaining) {
+  function setDeadline(key, remaining) {
+    const wait = waits.get(key);
+    if (wait?.deadline) {
+      clearTimer(wait.deadline);
+    }
     const deadline = setTimer(() => {
       const row = ledger.records[key];
       if (row?.channel) {
@@ -512,7 +656,19 @@ export function createNoticeOwner(options) {
       }
     }, remaining);
     deadline.unref();
-    waits.set(key, { deadline, poll: null });
+    if (wait) {
+      wait.deadline = deadline;
+    } else {
+      waits.set(key, { deadline, poll: null });
+    }
+  }
+
+  /**
+   * @param {string} key
+   * @param {number} remaining
+   */
+  function waitForQuestion(key, remaining) {
+    setDeadline(key, remaining);
     void check(key);
   }
 
@@ -595,7 +751,8 @@ export function createNoticeOwner(options) {
     try {
       const { bead_id } = call.input;
       const first_requested_at = now();
-      const window = hasWindow(call);
+      const opened = windowOf(call);
+      const window = opened !== null;
       const before = progressOf(bead_id);
       const channel =
         ledger.continuity && notifier.enabled?.() !== false
@@ -604,7 +761,8 @@ export function createNoticeOwner(options) {
                 first_requested_at +
                 (window ? WINDOW_WAIT_MS : QUESTION_WAIT_MS),
               before,
-              seen: null
+              seen: null,
+              ...(opened ? { window: opened } : {})
             }
           : undefined;
       row = {
