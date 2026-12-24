@@ -3088,21 +3088,7 @@ export function createDiscardCoordinator(deps, options = {}) {
       typeof source_attempt.attempt_id === 'string' &&
       !deps.scheduler.fenceDiscardAttempt?.(source_attempt.attempt_id)
     ) {
-      const settled = deps.store.failDiscardOperation(deps.workspace, {
-        operation_id,
-        expected_phase: 'requested',
-        reason: 'attempt_settling'
-      });
-      if (settled.ok) {
-        announceDiscardFailure(input.bead_id, 'attempt_settling');
-      }
-      notifyChanged(deps.workspace);
-      return {
-        ok: false,
-        operation_id,
-        phase: 'requested',
-        reason: 'attempt_settling'
-      };
+      return settleUnfenced(operation_id, input.bead_id);
     }
     notifyChanged(deps.workspace);
     return drive(operation_id);
@@ -3213,7 +3199,9 @@ export function createDiscardCoordinator(deps, options = {}) {
    * Discard a Bead a person forced (worker-force-api §2). The record's state
    * refuses nothing: an attempt with no process identity, one that is not the
    * newest, or a source that is already gone goes through the same recorded
-   * phases as any other discard.
+   * phases as any other discard. What it deletes has to be what it read,
+   * though: reading the source takes a moment, and a Bead another attempt took
+   * over meanwhile is left alone.
    *
    * @param {{ bead_id: string, attempt_id: string }} input
    */
@@ -3233,6 +3221,7 @@ export function createDiscardCoordinator(deps, options = {}) {
     if (held !== null) {
       return { ok: false, reason: held };
     }
+    const { revision } = deps.store.snapshot(deps.workspace);
     /** @type {Awaited<ReturnType<typeof captureSource>>} */
     let captured;
     try {
@@ -3246,7 +3235,7 @@ export function createDiscardCoordinator(deps, options = {}) {
     }
     const operation_id = makeOperationId();
     const created = deps.store.createDiscardOperation(deps.workspace, {
-      expected_revision: deps.store.snapshot(deps.workspace).revision,
+      expected_revision: revision,
       operation: {
         operation_id,
         bead_id,
@@ -3258,12 +3247,41 @@ export function createDiscardCoordinator(deps, options = {}) {
     if (!created.ok) {
       return {
         ok: false,
-        reason: created.reason || 'operation_create_failed'
+        reason: created.conflict
+          ? 'target_changed'
+          : created.reason || 'operation_create_failed'
       };
     }
-    deps.scheduler.fenceDiscardAttempt?.(input.attempt_id);
+    if (!deps.scheduler.fenceDiscardAttempt?.(input.attempt_id)) {
+      return settleUnfenced(operation_id, bead_id);
+    }
     notifyChanged(deps.workspace);
     return drive(operation_id);
+  }
+
+  /**
+   * Stop a discard whose attempt could not be fenced: its ending is being
+   * written, and nothing may be deleted under it.
+   *
+   * @param {string} operation_id
+   * @param {string} bead_id
+   */
+  function settleUnfenced(operation_id, bead_id) {
+    const settled = deps.store.failDiscardOperation(deps.workspace, {
+      operation_id,
+      expected_phase: 'requested',
+      reason: 'attempt_settling'
+    });
+    if (settled.ok) {
+      announceDiscardFailure(bead_id, 'attempt_settling');
+    }
+    notifyChanged(deps.workspace);
+    return {
+      ok: false,
+      operation_id,
+      phase: 'requested',
+      reason: 'attempt_settling'
+    };
   }
 
   /**

@@ -164,6 +164,7 @@ import { APPLIES_TO_VALUES } from '../worker/exec-enums.js';
 import { projectExecutionDefaults } from '../worker/execution-defaults.js';
 import { createOwnerLiveness } from '../worker/external-wait/session-resume.js';
 import { failureIncidentLines } from '../worker/failure-incident-lines.js';
+import { normalizeForceTarget } from '../worker/force/records.js';
 import { executionGeneration } from '../worker/force/targets.js';
 import { parseForceSubject } from '../worker/force/window.js';
 import {
@@ -200,7 +201,11 @@ import {
   usageResetGraceMs,
   usageUnknownResetMs
 } from '../worker/provider-health.js';
-import { actionKeys, targetKeys } from '../worker/queue-actions.js';
+import {
+  actionKeys,
+  forceTargetSeen,
+  targetKeys
+} from '../worker/queue-actions.js';
 import { onQueueChanged } from '../worker/queue-events.js';
 import {
   placeBundleInQueue,
@@ -431,15 +436,16 @@ function recordUserAction(workspace, bead_id, action, summary) {
 /**
  * Send one existing button's click through the force handler
  * (worker-force-api §4). The caller has made the button's own change check, so
- * what is left can only be worked on, never refused. The handler writes the
- * history line.
+ * what is left can only be worked on, never refused. An exit that compares the
+ * click again before it writes needs its `expected_revision`. The handler
+ * writes the history line.
  *
  * @param {string} key
- * @param {{ target: Record<string, string>, action: string, pin?: Record<string, unknown> }} request
+ * @param {{ target: Record<string, string>, action: string, pin?: Record<string, unknown>, expected_revision?: number }} request
  * @returns {Promise<ButtonForce>}
  */
 async function forceFromButton(key, request) {
-  const { target, action, pin } = request;
+  const { target, action, pin, expected_revision } = request;
   const request_id = randomUUID();
   /** @type {Awaited<ReturnType<typeof forceWorker>>} */
   let answer;
@@ -451,7 +457,8 @@ async function forceFromButton(key, request) {
         target,
         action,
         actor: { kind: 'click' },
-        ...(pin ? { pin } : {})
+        ...(pin ? { pin } : {}),
+        ...(expected_revision === undefined ? {} : { expected_revision })
       },
       'ws'
     );
@@ -9794,17 +9801,20 @@ export async function handleWorkerMergeDirect(ws, req) {
   const force = await forceFromButton(key, {
     target: { kind: 'pr_wait', bead_id: p.bead_id },
     action: 'merge',
-    pin: { pr_number: p.pr_number, head_sha: p.head_sha }
+    pin: { pr_number: p.pr_number, head_sha: p.head_sha },
+    expected_revision: revisionOf(p)
   });
   const latest = /** @type {any} */ (store.snapshot(key));
+  // Cancelled or shelved while GitHub was read: a new choice, not a failure.
+  const conflict = force.failure?.reason === 'selection_changed';
   ws.send(
     JSON.stringify(
       makeOk(req, {
         bead_id: p.bead_id,
         applied: force.outcome !== 'failed',
-        conflict: false,
+        conflict,
         reason: force.failure?.reason ?? null,
-        force,
+        ...(conflict ? {} : { force }),
         queue: decorateQueue(key, latest)
       })
     )
@@ -11457,13 +11467,44 @@ export function handleListWorkerForceTargets(ws, req) {
 }
 
 /**
+ * Whether the record a forced click was made on is still the one its window
+ * showed: by the queue's own change history, and for the records that history
+ * does not follow by the identity the option carried. A click that can be
+ * compared with neither does not stand. A target that names nothing is the
+ * request's own fault, answered as such.
+ *
+ * @param {string} key
+ * @param {Queue} queue
+ * @param {any} p
+ */
+function forcedClickStands(key, queue, p) {
+  const target = normalizeForceTarget(p.target);
+  if (target === null) {
+    return true;
+  }
+  const seen = forceTargetSeen(
+    queue,
+    target,
+    getWorkerRuntime().externalWaitStore.get(key, target.wait_id ?? '')
+  );
+  const keys = actionKeys(queue, 'worker-force', p);
+  return (
+    (seen !== null || keys.length > 0) &&
+    (seen === null || p.seen === seen) &&
+    (keys.length === 0 ||
+      queueStore().actionRevisionMatches(key, p.expected_revision, keys))
+  );
+}
+
+/**
  * Handle `worker-force` (worker-force-api §1): one forced request from a
  * person's click.
  *
  * The click keeps the ordinary per-target change check: one that arrives after
  * its target was cancelled or replaced answers `selection_changed` and asks
- * for a new choice. A request id the store already knows skips the check,
- * because the revision it was sent with moved when that very request ran.
+ * for a new choice, and so does one taken back while it was being worked on.
+ * A request id the store already knows skips the check, because the revision
+ * it was sent with moved when that very request ran.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -11485,6 +11526,18 @@ export async function handleWorkerForce(ws, req) {
   }
   const store = queueStore();
   const current = store.snapshot(key);
+  const askAgain = () => {
+    ws.send(
+      JSON.stringify(
+        makeOk(req, {
+          applied: false,
+          conflict: true,
+          reason: 'selection_changed',
+          queue: decorateQueue(key, store.snapshot(key))
+        })
+      )
+    );
+  };
   if (
     p.actor?.kind === 'click' &&
     !Object.hasOwn(current.force_requests, String(p.request_id))
@@ -11497,21 +11550,8 @@ export async function handleWorkerForce(ws, req) {
       );
       return;
     }
-    const keys = actionKeys(current, req.type, p);
-    if (
-      keys.length > 0 &&
-      !store.actionRevisionMatches(key, p.expected_revision, keys)
-    ) {
-      ws.send(
-        JSON.stringify(
-          makeOk(req, {
-            applied: false,
-            conflict: true,
-            reason: 'selection_changed',
-            queue: decorateQueue(key, current)
-          })
-        )
-      );
+    if (!forcedClickStands(key, current, p)) {
+      askAgain();
       return;
     }
   }
@@ -11522,6 +11562,10 @@ export async function handleWorkerForce(ws, req) {
         makeError(req, 'bad_request', answer.message, { code: answer.code })
       )
     );
+    return;
+  }
+  if (answer.failure?.reason === 'selection_changed') {
+    askAgain();
     return;
   }
   const queue = /** @type {any} */ (store.snapshot(key));

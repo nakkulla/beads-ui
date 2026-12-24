@@ -68,6 +68,8 @@ import { resultLine } from './result-line.js';
  * @property {ForceActor} actor
  * @property {string|null} reason
  * @property {ForcePin|null} pin
+ * @property {number} [seen_revision] - The queue a clicking person looked at.
+ * A session's request has none: it applies to the newest state.
  * @property {true} [interrupt]
  * @property {string[]} [path] - `patch` only.
  * @property {unknown} [value] - `patch` only.
@@ -318,6 +320,9 @@ function normalizeRequest(request_id, value) {
     actor,
     reason: text(value.reason) ? value.reason : null,
     pin: normalizeForcePin(value.pin),
+    ...(finite(value.seen_revision) === null
+      ? {}
+      : { seen_revision: Number(value.seen_revision) }),
     ...(value.interrupt === true
       ? { interrupt: /** @type {const} */ (true) }
       : {}),

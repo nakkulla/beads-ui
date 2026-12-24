@@ -346,6 +346,74 @@ describe('forced merge', () => {
       expect(made.queue().attempts['UI-1-2'].status).toBe('paused');
     });
 
+    /**
+     * A person's [머지] that has to wait for the verification.
+     *
+     * @param {ReturnType<typeof verified>} made
+     */
+    const clicked = (made) =>
+      made.handler.request(
+        {
+          request_id: 'clicked-merge',
+          target: ROW,
+          action: 'merge',
+          actor: { kind: 'click' },
+          pin: PIN,
+          expected_revision: made.queue().revision
+        },
+        'ws'
+      );
+    /** @param {any} made */
+    const shelve = (made) =>
+      made.store.setMergeShelved(made.workspace, {
+        bead_id: 'UI-1',
+        on: true,
+        expected_revision: made.queue().revision
+      });
+
+    test.each([
+      { name: 'merges a click nobody took back', change: () => {}, merged: 1 },
+      { name: 'drops a click the person shelved', change: shelve, merged: 0 }
+    ])('$name while it waited', async ({ change, merged }) => {
+      const made = verified();
+      await clicked(made);
+
+      change(made);
+      made.processes.delete(600);
+      await made.handler.drain();
+
+      expect(made.merges).toHaveLength(merged);
+      expect(made.queue().force_requests['clicked-merge'].failure?.reason).toBe(
+        merged ? undefined : 'selection_changed'
+      );
+    });
+
+    test('asks for a new click when a restart lost what happened meanwhile', async () => {
+      const made = verified();
+      await clicked(made);
+
+      const after = made.restart();
+      made.processes.delete(600);
+      await after.handler.drain();
+
+      expect(after.queue().force_requests['clicked-merge']).toMatchObject({
+        outcome: 'failed',
+        failure: { step: 'merge:pr', reason: 'selection_changed' }
+      });
+      expect(made.merges).toEqual([]);
+    });
+
+    test('applies a session’s request to the newest state, a shelf included', async () => {
+      const made = verified();
+      await made.force(ROW, 'merge', { pin: PIN });
+
+      shelve(made);
+      made.processes.delete(600);
+      await made.handler.drain();
+
+      expect(made.merges).toEqual([[7, HEAD_SHA]]);
+    });
+
     test('is offered in the window with the run it would wait for', () => {
       const made = verified();
       vi.spyOn(made.runtime.prObservations, 'get').mockReturnValue(

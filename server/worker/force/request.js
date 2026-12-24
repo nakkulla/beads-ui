@@ -31,6 +31,8 @@ import {
  * @property {string|null} reason
  * @property {ForcePin|null} pin
  * @property {boolean} interrupt
+ * @property {number} [seen_revision] - A click's `expected_revision`. Not part
+ * of the digest: the same click sent again may name a newer one.
  * @property {string[]} [path]
  * @property {unknown} [value]
  */
@@ -212,6 +214,10 @@ export function parseForceRequest(body, channel, deps) {
       reason,
       pin,
       interrupt,
+      ...(actor.kind === 'click' &&
+      Number.isSafeInteger(input.expected_revision)
+        ? { seen_revision: input.expected_revision }
+        : {}),
       ...patch
     }
   };

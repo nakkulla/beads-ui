@@ -1775,7 +1775,11 @@ import {
   effectiveProviderHolds,
   providerTargetScope
 } from './provider-holds.js';
-import { createActionHistory, targetKeys } from './queue-actions.js';
+import {
+  createActionHistory,
+  mergeRevocationKeys,
+  targetKeys
+} from './queue-actions.js';
 import {
   RETRY_MAX,
   normalizeRetryState,
@@ -13439,7 +13443,7 @@ export function createQueueStore(options = {}) {
      * (worker-force-api §1). Refused when the id is already known.
      *
      * @param {string} workspace
-     * @param {Pick<import('./force/records.js').ForceRequestRecord, 'request_id'|'digest'|'target'|'bead_id'|'action'|'actor'|'reason'|'pin'|'interrupt'|'path'|'value'|'skipped_checks'>} input
+     * @param {Pick<import('./force/records.js').ForceRequestRecord, 'request_id'|'digest'|'target'|'bead_id'|'action'|'actor'|'reason'|'pin'|'seen_revision'|'interrupt'|'path'|'value'|'skipped_checks'>} input
      * @returns {QueueOpResult}
      */
     openForceRequest(workspace, input) {
@@ -20906,12 +20910,18 @@ export function createQueueStore(options = {}) {
      * merge call already sent to GitHub is left alone: nobody knows yet
      * whether it landed.
      *
+     * `seen_revision` is the queue a clicking person looked at. A cancel, a
+     * shelf or another row since then took the click back, and this write does
+     * not give the authority again (ADR UI-xa8m-2). Without a history that
+     * reaches back so far — after a restart — a new click is asked for.
+     *
      * @param {string} workspace
-     * @param {DirectMergePin & { external?: boolean }} input
+     * @param {DirectMergePin & { external?: boolean, seen_revision?: number }} input
      * @returns {QueueOpResult & { authority_id?: string }}
      */
     forceDirectMerge(workspace, input) {
       const { bead_id, pr_number, pr_url, head_sha, target_base } = input;
+      const { seen_revision } = input;
       const direct = { bead_id, pr_number, pr_url, head_sha, target_base };
       /** @type {string|null} */
       let reason = null;
@@ -20946,6 +20956,17 @@ export function createQueueStore(options = {}) {
         }
         if (queued?.id && isDeepStrictEqual(queued.direct, direct)) {
           authority_id = queued.id;
+          return false;
+        }
+        if (
+          seen_revision !== undefined &&
+          !actionRevisionMatches(
+            workspace,
+            seen_revision,
+            mergeRevocationKeys(bead_id)
+          )
+        ) {
+          reason = 'selection_changed';
           return false;
         }
         delete next.merge_shelved[bead_id];
@@ -24882,6 +24903,8 @@ export function createQueueStore(options = {}) {
       const { expected_revision, bead_id, all, keep } = input;
       /** @type {string[]} */
       let cancelled_attempt_ids = [];
+      /** @type {string[]} */
+      let cancelled = [];
       const result = applyMutation(workspace, expected_revision, (next) => {
         const doomed = all
           ? next.merge_queue
@@ -24898,6 +24921,7 @@ export function createQueueStore(options = {}) {
         if (removed.length === 0) {
           return false;
         }
+        cancelled = removed.map((entry) => entry.bead_id);
         const at = now();
         for (const entry of removed) {
           if (entry.authority?.direct) {
@@ -24950,9 +24974,15 @@ export function createQueueStore(options = {}) {
         );
         return true;
       });
-      return result.ok
-        ? { ...result, cancelled_attempt_ids }
-        : { ...result, cancelled_attempt_ids: [] };
+      if (!result.ok) {
+        return { ...result, cancelled_attempt_ids: [] };
+      }
+      action_history.mark(
+        keyFor(workspace),
+        cancelled.map((id) => 'merge_cancel:' + id),
+        result.queue.revision
+      );
+      return { ...result, cancelled_attempt_ids };
     },
 
     /**

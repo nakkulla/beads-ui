@@ -121,7 +121,8 @@ export async function mergePr(ctx, run) {
     }
     const queued = ctx.store.forceDirectMerge(ctx.workspace, {
       ...target.direct,
-      external: target.external
+      external: target.external,
+      seen_revision: ctx.request.seen_revision
     });
     if (!queued.authority_id) {
       throw new ForceFailure(queued.reason ?? 'merge_not_queued');

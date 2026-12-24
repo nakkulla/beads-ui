@@ -15,6 +15,7 @@ import {
 } from '../../../app/utils/active-attempts.js';
 import { discardOperationActive } from '../discard-phase.js';
 import { observedReviewReceiptState } from '../merge-gate.js';
+import { forceTargetSeen } from '../queue-actions.js';
 import { isBeadlessRowKey, repoOperationRowKey } from '../resolve-session.js';
 import { cleanupStepOf, executionScope, liveExecutions } from './executions.js';
 import { coveredActions, forceExit, operationTakes } from './exits.js';
@@ -37,6 +38,8 @@ import { attemptsOf, startable, waitingSeat } from './targets.js';
  * @property {string} description
  * @property {string} about - Which record of the row it works on.
  * @property {ForcePin} [pin] - The PR and commit the request must name.
+ * @property {string} [seen] - Which record of that name this is. The click
+ * sends it back as it is (`forceTargetSeen`).
  * @property {ForceWaiting[]} live - Runs it would stand behind. Empty when
  * nothing runs, and then there is nothing to end.
  */
@@ -115,6 +118,11 @@ function offer(facts, about, target, actions, extra = {}) {
     if (!exit || exit.ui === false || (exit.pin && !extra.pin)) {
       return [];
     }
+    const seen = forceTargetSeen(
+      facts.queue,
+      target,
+      facts.waits.find((wait) => wait.wait_id === target.wait_id)
+    );
     const scope = executionScope(facts, {
       kind: target.kind,
       action,
@@ -129,6 +137,7 @@ function offer(facts, about, target, actions, extra = {}) {
         description: exit.description,
         about,
         ...(exit.pin ? { pin: extra.pin } : {}),
+        ...(seen === null ? {} : { seen }),
         live: scope ? liveExecutions(facts.att, facts.queue, scope) : []
       }
     ];

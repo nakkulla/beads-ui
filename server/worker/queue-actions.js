@@ -1,4 +1,8 @@
-/** @import { Queue } from './queue-store.js' */
+/**
+ * @import { ForceTarget } from './force/records.js'
+ * @import { Queue } from './queue-store.js'
+ */
+import crypto from 'node:crypto';
 
 /**
  * Each key remembers the last transition, including removal. Comparing only the
@@ -199,6 +203,80 @@ export function targetKeys(id) {
 }
 
 /**
+ * What a person takes back from a clicked merge: the cancel, the shelf, and
+ * the row being another one. The Worker's own moves in the merge queue are not
+ * here, so they never cost a person the click. `merge_cancel` has no value in
+ * the queue; the store marks it when a person cancels.
+ *
+ * @param {string} id
+ */
+export function mergeRevocationKeys(id) {
+  return ['merge_cancel', 'merge_shelved', 'pr', 'done'].map(
+    (kind) => kind + ':' + id
+  );
+}
+
+/**
+ * What tells the record a person saw in the 강제 조작 창 from a later one with
+ * the same identifier. Only for records whose changes the queue's own history
+ * does not follow: a provider hold, an external wait, a deployment request
+ * nothing launched yet, and a conversation. The window sends it with the
+ * option and the click brings it back.
+ *
+ * @param {Queue} queue
+ * @param {ForceTarget} target
+ * @param {{ owner: unknown, stage: unknown }|null|undefined} wait - The
+ * external wait the target names.
+ * @returns {string|null} Null when there is no such record.
+ */
+export function forceTargetSeen(queue, target, wait) {
+  /** @type {unknown} */
+  let facts = null;
+  if (target.kind === 'provider_hold') {
+    const hold = queue.provider_hold[target.runner ?? ''];
+    const targets = (hold?.targets ?? []).filter(
+      (item) =>
+        target.target_id === undefined || item.target_id === target.target_id
+    );
+    facts =
+      targets.length > 0
+        ? [
+            hold.generation,
+            hold.since,
+            targets.map((item) => [item.target_id, item.kind, item.account])
+          ]
+        : null;
+  } else if (target.kind === 'external_wait') {
+    facts = wait ? [wait.owner, wait.stage] : null;
+  } else if (target.kind === 'conversation') {
+    const record = queue.interactive_sessions[target.conversation_key ?? ''];
+    facts = record ? [record.launched_at, record.settled_at] : null;
+  } else if (
+    target.kind === 'repo_operation' &&
+    !Object.hasOwn(queue.repo_operations, target.operation_id ?? '')
+  ) {
+    const request = queue.manual_deploy_requests.find(
+      (row) => row.operation_id === target.operation_id
+    );
+    facts = request
+      ? [
+          request.request_id,
+          request.execution_id,
+          request.failure,
+          request.cancelled_at
+        ]
+      : null;
+  }
+  return facts === null
+    ? null
+    : crypto
+        .createHash('sha256')
+        .update(JSON.stringify(facts))
+        .digest('hex')
+        .slice(0, 16);
+}
+
+/**
  * @param {Queue} queue
  * @param {string} type
  * @param {any} payload
@@ -368,6 +446,18 @@ export function createActionHistory() {
         }
       }
       workspaces.set(key, { facts, changes, floor });
+    },
+    /**
+     * Remember something a person did that leaves no value behind.
+     *
+     * @param {string} key
+     * @param {string[]} names
+     * @param {number} revision
+     */
+    mark(key, names, revision) {
+      for (const name of names) {
+        workspaces.get(key)?.changes.set(name, revision);
+      }
     },
     /** @param {string} key
      * @param {number} revision

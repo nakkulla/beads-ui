@@ -2,7 +2,7 @@
  * Forced exits that belong to the discard coordinator (worker-force-api §2
  * 폐기, §3).
  */
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { stepsOf } from './force-attached-fixture.js';
 import {
   DISCARD_PR_URL,
@@ -129,6 +129,57 @@ describe('forced discard', () => {
 
     expect(answer.failure).toBeNull();
     expect(beads['UI-1'].status).toBe('open');
+  });
+
+  test('removes nothing when another attempt took over while the source was read', async () => {
+    /** @type {any} */
+    const made = discardFixture({
+      queue: RUNNING_WITHOUT_IDENTITY,
+      git: (args) => {
+        const next = made?.store.snapshot(made.workspace).attempts['UI-1-2'];
+        if (made && !next && args[0] === 'ls-remote') {
+          made.store.appendAttempt(made.workspace, {
+            expected_revision: made.queue().revision,
+            attempt: attemptRecord({
+              attempt_id: 'UI-1-2',
+              bead_id: 'UI-1',
+              resumed_from: 'UI-1-1'
+            })
+          });
+        }
+        return null;
+      }
+    });
+
+    const answer = await made.force(
+      { kind: 'attempt', attempt_id: 'UI-1-1' },
+      'discard'
+    );
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { reason: 'target_changed' }
+    });
+    expect(made.queue().discard_operations).toEqual({});
+    expect(made.calls.closePr).not.toHaveBeenCalled();
+    expect(made.state.worktree).toBe(true);
+  });
+
+  test('removes nothing while the attempt still writes its own ending', async () => {
+    const made = discardFixture({ queue: RUNNING_WITHOUT_IDENTITY });
+    vi.spyOn(made.att.scheduler, 'fenceDiscardAttempt').mockReturnValue(false);
+
+    const answer = await made.force(
+      { kind: 'attempt', attempt_id: 'UI-1-1' },
+      'discard'
+    );
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { reason: 'attempt_settling' }
+    });
+    expect(made.calls.closePr).not.toHaveBeenCalled();
+    expect(made.state).toMatchObject({ worktree: true, branch: true });
   });
 
   test('names the step the coordinator stopped at', async () => {

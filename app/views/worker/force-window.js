@@ -266,6 +266,7 @@ export function openForceWindow(opener, subject, deps) {
           }
         : {}),
       ...(ends ? { interrupt: true } : {}),
+      ...(chosen.seen ? { seen: chosen.seen } : {}),
       expected_revision: revision
     };
     const { root_dir } = picked;

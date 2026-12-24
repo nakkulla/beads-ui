@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 const WS = '/tmp/example/force-ws';
@@ -34,6 +34,7 @@ beforeEach(() => {
 afterEach(() => {
   __resetWorkerAttachmentsForTest();
   handlers.__resetWorkerQueueForTest();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   removeTempDir(tmp_state);
 });
@@ -70,8 +71,33 @@ const list = (payload) =>
     payload
   );
 
-/** @param {string} bead_id */
-function openConversation(bead_id) {
+/**
+ * The operation the window offers for a row, as a person's click sends it.
+ *
+ * @param {Record<string, unknown>} subject
+ * @param {string} kind
+ * @param {string} action
+ */
+async function chosen(subject, kind, action) {
+  const { payload } = await list({ subject });
+  const option = payload.options.find(
+    (/** @type {any} */ item) =>
+      item.target.kind === kind && item.action === action
+  );
+  return {
+    request_id: `request-${kind}`,
+    target: option.target,
+    action,
+    seen: option.seen,
+    expected_revision: payload.revision
+  };
+}
+
+/**
+ * @param {string} bead_id
+ * @param {number} [launched_at]
+ */
+function openConversation(bead_id, launched_at = 100) {
   const store = getWorkerRuntime().queueStore;
   store.recordInteractiveSession(
     WS,
@@ -88,7 +114,7 @@ function openConversation(bead_id) {
       tmux_window: 'resolve',
       pane_id: '%1',
       cwd: WS,
-      launched_at: 100,
+      launched_at,
       settled_at: null,
       settled_by: null,
       state: 'live'
@@ -102,11 +128,14 @@ const REQUEST = {
   target: { kind: 'conversation', conversation_key: 'UI-1:resolve' },
   action: 'settle'
 };
+const ROW = { kind: 'bead', bead_id: 'UI-1' };
+/** The click of REQUEST on the conversation that stands now. */
+const settleClick = () => chosen(ROW, 'conversation', 'settle');
 
 test('applies a click made on the current target', async () => {
-  const expected_revision = openConversation('UI-1');
+  openConversation('UI-1');
 
-  const reply = await click({ ...REQUEST, expected_revision });
+  const reply = await click(await settleClick());
 
   expect(reply).toMatchObject({
     ok: true,
@@ -115,14 +144,15 @@ test('applies a click made on the current target', async () => {
 });
 
 test('asks for a new choice when the target changed before the click arrived', async () => {
-  const expected_revision = openConversation('UI-1');
+  openConversation('UI-1');
+  const late = await settleClick();
   const store = getWorkerRuntime().queueStore;
   store.place(WS, {
     bead_id: 'UI-1',
     expected_revision: store.snapshot(WS).revision
   });
 
-  const reply = await click({ ...REQUEST, expected_revision });
+  const reply = await click(late);
 
   expect(reply.payload).toMatchObject({
     applied: false,
@@ -134,16 +164,124 @@ test('asks for a new choice when the target changed before the click arrived', a
   ).toBeNull();
 });
 
+describe('a late click on a record that was replaced under the same name', () => {
+  const HOLD = {
+    runner: /** @type {const} */ ('claude'),
+    origin: '/elsewhere',
+    target: {
+      kind: /** @type {const} */ ('outage'),
+      model: 'opus',
+      account: null
+    }
+  };
+  const WAIT_ID = 'w-0123456789ab';
+
+  test('leaves the conversation opened again alone', async () => {
+    openConversation('UI-1');
+    const late = await settleClick();
+    const store = getWorkerRuntime().queueStore;
+    store.forceSettleConversations(WS, ['UI-1:resolve']);
+    openConversation('UI-1', 200);
+
+    const reply = await click(late);
+
+    expect(reply.payload).toMatchObject({ conflict: true });
+    expect(
+      store.snapshot(WS).interactive_sessions['UI-1:resolve'].settled_at
+    ).toBeNull();
+  });
+
+  test('leaves the provider hold that stands now alone', async () => {
+    const { providerHolds, queueStore } = getWorkerRuntime();
+    providerHolds.enter(HOLD);
+    const [{ subject }] = (await list({})).payload.leftovers;
+    const late = await chosen(subject, 'provider_hold', 'release');
+    providerHolds.remove(subject.target_id);
+    providerHolds.enter(HOLD);
+
+    const reply = await click(late);
+
+    expect(reply.payload).toMatchObject({ conflict: true });
+    expect(Object.keys(queueStore.snapshot(WS).provider_hold)).toEqual([
+      'claude'
+    ]);
+  });
+
+  test('leaves an external wait that went on alone', async () => {
+    const { externalWaitStore, externalWait } = getWorkerRuntime();
+    const record = {
+      wait_id: WAIT_ID,
+      bead_id: 'UI-1',
+      stage: 'hold',
+      owner: { kind: 'worker', attempt_id: 'UI-1-1' },
+      jobs: []
+    };
+    vi.spyOn(externalWaitStore, 'list').mockImplementation(
+      () => /** @type {any} */ ([record])
+    );
+    vi.spyOn(externalWaitStore, 'get').mockImplementation(
+      () => /** @type {any} */ (record)
+    );
+    const stop = vi.spyOn(externalWait, 'stop');
+    const late = await chosen(ROW, 'external_wait', 'end');
+    record.stage = 'completing';
+
+    const reply = await click(late);
+
+    expect(reply.payload).toMatchObject({ conflict: true });
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  test('leaves a deployment request someone took back alone', async () => {
+    const store = getWorkerRuntime().queueStore;
+    store.admitManualDeploy(WS, {
+      repo_id: WS,
+      operation_id: 'manual-1',
+      request_id: 'settings-request-1',
+      placement: 'normal'
+    });
+    const late = await chosen(
+      { kind: 'repo_operation', operation_id: 'manual-1' },
+      'repo_operation',
+      'run'
+    );
+    store.cancelRepoOperation(WS, {
+      operation_id: 'manual-1',
+      repo_id: WS,
+      expected_revision: store.snapshot(WS).revision,
+      canCancel: () => false
+    });
+
+    const reply = await click(late);
+
+    expect(reply.payload).toMatchObject({ conflict: true });
+    expect(store.snapshot(WS).force_requests).toEqual({});
+  });
+
+  test('takes no click that cannot be compared', async () => {
+    openConversation('UI-1');
+    const request = await settleClick();
+
+    const reply = await click({ ...request, seen: undefined });
+
+    expect(reply.payload).toMatchObject({
+      conflict: true,
+      reason: 'selection_changed'
+    });
+  });
+});
+
 test('gives a resent click its saved answer after the revision moved', async () => {
-  const expected_revision = openConversation('UI-1');
-  const first = await click({ ...REQUEST, expected_revision });
+  openConversation('UI-1');
+  const request = await settleClick();
+  const first = await click(request);
   const store = getWorkerRuntime().queueStore;
   store.place(WS, {
     bead_id: 'UI-1',
     expected_revision: store.snapshot(WS).revision
   });
 
-  const second = await click({ ...REQUEST, expected_revision });
+  const second = await click(request);
 
   expect(second.payload.steps).toEqual(first.payload.steps);
   expect(second.payload.outcome).toBe('applied');
@@ -152,12 +290,13 @@ test('gives a resent click its saved answer after the revision moved', async () 
 test('lists a row and takes the line a person chose as it is', async () => {
   openConversation('UI-1');
   const shown = await list({ subject: { kind: 'bead', bead_id: 'UI-1' } });
-  const [{ target, action }] = shown.payload.options;
+  const [{ target, action, seen }] = shown.payload.options;
 
   const reply = await click({
     request_id: 'request-window',
     target,
     action,
+    seen,
     expected_revision: shown.payload.revision
   });
 

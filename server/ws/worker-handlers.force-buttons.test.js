@@ -409,6 +409,93 @@ describe('[머지]', () => {
     });
     expect(store.snapshot(WS).merge_queue).toEqual([]);
   });
+
+  const HELD_ENTRY = {
+    bead_id: 'UI-1',
+    authority: null,
+    resolution: null,
+    resolution_rounds: 0,
+    rebase_rounds: 0
+  };
+
+  /**
+   * A click whose person changes their mind while GitHub is still being read.
+   *
+   * @param {(store: any) => void} change
+   */
+  async function clickedWhile(change) {
+    /** @type {any} */
+    let store = null;
+    store = workspace(
+      { ...waiting, merge_queue: [HELD_ENTRY] },
+      {
+        prActions: {
+          ...prActions,
+          confirmPin: async () => {
+            change(store);
+            return { ok: true, merged: false };
+          }
+        },
+        mergeQueue: QUIET_QUEUE
+      }
+    );
+    const reply = await press(
+      'worker-merge-direct',
+      handlers.handleWorkerMergeDirect,
+      {
+        ...pin,
+        expected_revision: store.snapshot(WS).revision,
+        queue_actions: 1
+      }
+    );
+    return { reply, queue: store.snapshot(WS) };
+  }
+
+  test.each([
+    {
+      what: 'cancelled the queued merge',
+      change: (/** @type {any} */ store) =>
+        store.cancelMerge(WS, {
+          bead_id: 'UI-1',
+          expected_revision: store.snapshot(WS).revision
+        }),
+      shelved: false
+    },
+    {
+      what: 'shelved the PR',
+      change: (/** @type {any} */ store) =>
+        store.setMergeShelved(WS, {
+          bead_id: 'UI-1',
+          on: true,
+          expected_revision: store.snapshot(WS).revision
+        }),
+      shelved: true
+    }
+  ])(
+    'gives no authority back when the person $what meanwhile',
+    async ({ change, shelved }) => {
+      const { reply, queue } = await clickedWhile(change);
+
+      expect(reply).toMatchObject({
+        applied: false,
+        conflict: true,
+        reason: 'selection_changed'
+      });
+      expect(queue.merge_queue).toEqual([]);
+      expect(Object.hasOwn(queue.merge_shelved, 'UI-1')).toBe(shelved);
+    }
+  );
+
+  test('goes on when only the Worker moved the queue meanwhile', async () => {
+    const { reply, queue } = await clickedWhile((store) =>
+      store.dequeueMerge(WS, 'UI-1')
+    );
+
+    expect(reply).toMatchObject({ applied: true, conflict: false });
+    expect(queue.merge_queue[0].authority?.direct).toMatchObject({
+      head_sha: HEAD
+    });
+  });
 });
 
 describe('✕ 내리기', () => {
