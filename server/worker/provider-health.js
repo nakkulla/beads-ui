@@ -1964,6 +1964,8 @@ export function createProviderHealth(deps) {
       if (!machine) {
         return;
       }
+    } else if (await probeUnattachedAgyHold(source)) {
+      return;
     }
     const busy = () => {
       for (const [workspace] of workspaces) {
@@ -2137,6 +2139,65 @@ export function createProviderHealth(deps) {
     } catch (err) {
       log('agy review probe failed: %o', err);
     }
+  }
+
+  /** @param {ProviderTargetLocation} source */
+  function agyHoldAttached(source) {
+    return [...active_workspaces.keys()].some(
+      (workspace) => deps.store.agyReviewMembers(workspace, source).length > 0
+    );
+  }
+
+  /**
+   * Judge a usage hold no attempt is attached to by its own account's isolated
+   * queries, whatever the machine login is or runs (UI-3drb §4). An unknown
+   * reset is queried here; a hold with attempts keeps its own rule.
+   *
+   * @param {ProviderTargetLocation} source
+   * @returns {Promise<boolean>} False leaves the hold to the machine login
+   * probe: an attempt is attached, or the account cannot be queried apart.
+   */
+  async function probeUnattachedAgyHold(source) {
+    const { target } = source;
+    if (
+      !target.account ||
+      agyHoldAttached(source) ||
+      !(await agyAccountIsolation(deps.runAgyAuth))
+    ) {
+      return false;
+    }
+    const matches = matchingAgySlots(
+      await listAgyAccounts({ run: deps.runAgyAuth }),
+      target.account
+    );
+    if (matches?.length !== 1 || matches[0].isolated !== true) {
+      return false;
+    }
+    if (
+      target.limit_kind === 'gemini-individual' &&
+      target.resets_at !== null &&
+      target.resets_at > now()
+    ) {
+      return true;
+    }
+    const { state } = await observeIsolatedAgy(
+      matches[0],
+      target.model,
+      normalizeProviderLimitPolicyEntry(null),
+      deps.runAgyAuth
+    );
+    // An attempt that joined during the queries may have met this limit after
+    // they were answered, so the next probe judges it as an attached hold.
+    if (state === 'ready' && !agyHoldAttached(source)) {
+      await releaseTarget(
+        'agy',
+        source.generation,
+        source.since,
+        target,
+        'recovered'
+      );
+    }
+    return true;
   }
 
   /**

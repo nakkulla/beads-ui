@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { activeAttemptStates } from '../../app/utils/active-attempts.js';
 import { computePlacement } from '../../app/utils/placement/compute.js';
+import { activeByBead } from '../../app/views/worker/lane-model.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetLimitPolicySettingsForTest,
@@ -44,6 +45,7 @@ import {
   workspaceStateDir
 } from './state-paths.js';
 import { ensureUsageReceiptInbox } from './usage-receipts.js';
+import { judgeWaitReasons } from './wait-judgment.js';
 
 /** @type {string} */
 let tmp_state;
@@ -20558,6 +20560,93 @@ describe('worker/queue-store cross-runner hold members (UI-gggh)', () => {
     expect(createQueueStore().snapshot(WS).attempts.parent).toMatchObject({
       status: 'running',
       leaf_limit_question: { q: 'aaaabbbb', ready: { account: spare } }
+    });
+  });
+
+  /**
+   * End a held agy review parent, then release the hold its record still names.
+   *
+   * @param {'superseded'|'withdrawn'|'stopped'} ending
+   */
+  function releaseEndedAgyParent(ending) {
+    const { store, source } = agyRecoveryMember(false);
+    const bead_id = 'B-parent';
+    if (ending === 'superseded') {
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: { attempt_id: 'child', bead_id, resumed_from: 'parent' }
+      });
+      store.updateAttempt(WS, {
+        attempt_id: 'child',
+        patch: {
+          runner: 'claude',
+          status: 'done',
+          started_at: 2000,
+          finished_at: 3000
+        }
+      });
+    } else if (ending === 'withdrawn') {
+      store.withdrawAttempt(WS, {
+        attempt_id: 'parent',
+        from_status: 'paused',
+        at: 2000
+      });
+    } else {
+      store.discardAttempt(WS, {
+        attempt_id: 'parent',
+        bead_id,
+        patch: { status: 'stopped', cause: 'bead_closed', finished_at: 2000 }
+      });
+    }
+    store.providerHolds.remove(source.target.target_id);
+    store.settleProviderMembers(WS, { runners: ['agy'] });
+    return store.snapshot(WS);
+  }
+
+  test.each(
+    /** @type {const} */ ([
+      ['superseded', 'paused'],
+      ['withdrawn', 'paused'],
+      ['stopped', 'stopped']
+    ])
+  )(
+    'leaves a %s agy review parent %s when its hold is released',
+    (ending, status) => {
+      const queue = releaseEndedAgyParent(ending);
+
+      expect(queue.provider_hold_members).toEqual({});
+      expect(queue.attempts.parent.status).toBe(status);
+      expect(queue.auto_resume_pending).toEqual([]);
+    }
+  );
+
+  test.each(/** @type {const} */ (['superseded', 'withdrawn', 'stopped']))(
+    'draws no wait row or tile for a %s agy review parent after its hold is released',
+    (ending) => {
+      const queue = releaseEndedAgyParent(ending);
+
+      const { wait_reasons } = judgeWaitReasons({
+        root_dir: WS,
+        queue,
+        now: 4000
+      });
+      const tiles = activeByBead(queue.attempts, new Map());
+
+      expect(wait_reasons).toEqual([]);
+      expect([...tiles.keys()]).toEqual([]);
+    }
+  );
+
+  test('keeps the wait of an attached agy review parent when its hold is released', () => {
+    const { store, source } = agyRecoveryMember(false);
+    store.providerHolds.remove(source.target.target_id);
+
+    store.settleProviderMembers(WS, { runners: ['agy'] });
+
+    expect(store.snapshot(WS).attempts.parent).toMatchObject({
+      status: 'waiting',
+      cause: 'session_recovery_wait',
+      cause_detail: { agy_review: { state: 'unconfirmed' } }
     });
   });
 

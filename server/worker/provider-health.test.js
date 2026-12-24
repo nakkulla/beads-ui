@@ -6,6 +6,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createDepartureStore } from '../active-login-return-store.js';
+import { listAgyAccounts } from '../routes/agy-usage.js';
 import {
   __resetTimingSettingsForTest,
   __setTimingOverridesForTest
@@ -3005,4 +3006,374 @@ test('resumes a machine-login agy member that shares an isolated target', async 
   ).toEqual(['A']);
   health.stop(WS);
   health.stop(plain);
+});
+
+describe('an agy hold no attempt is attached to (UI-3drb)', () => {
+  const MODEL = 'gemini-4-neon-high';
+  const HOUR = 3_600_000;
+
+  /**
+   * @param {string} name
+   * @param {Partial<import('../routes/agy-usage.js').AgyAuthSlot>} [patch]
+   * @returns {import('../routes/agy-usage.js').AgyAuthSlot}
+   */
+  function agySlot(name, patch = {}) {
+    return {
+      name,
+      account: `${name}@example.test`,
+      active: false,
+      isolated: true,
+      saved_at: '2026-08-20T00:00:00Z',
+      usage_at: '2026-09-03T07:59:00Z',
+      usage: agyUsage(0.75),
+      ...patch
+    };
+  }
+
+  /** @param {number} remaining_fraction */
+  function agyUsage(remaining_fraction) {
+    return [{ group: 'Gemini Models', window: '5h', remaining_fraction }];
+  }
+
+  /**
+   * One standing hold whose reset passed nine days ago, beside a machine login
+   * on another account. `agy-auth` is the only fake: the machine login probe
+   * is the real one, reading the same slot list.
+   *
+   * @param {{
+   *   slot?: Partial<import('../routes/agy-usage.js').AgyAuthSlot>,
+   *   target?: Partial<import('./provider-holds.js').GlobalProviderTarget>,
+   *   isolation?: string,
+   *   listed?: boolean,
+   *   models?: string[],
+   *   usage_code?: number
+   * }} [options]
+   */
+  function agyHold(options = {}) {
+    const store = createQueueStore({ now: () => NOW });
+    const held = agySlot('held', options.slot);
+    const machine = agySlot('machine', { active: !held.active });
+    const account = String(agySlotDigest(held));
+    /** @type {{ usage: (() => void)|null }} */
+    const during = { usage: null };
+    const runAgyAuth = vi.fn(async (/** @type {string[]} */ args) => {
+      const [command, name] = args;
+      if (command === 'usage') {
+        during.usage?.();
+      }
+      /** @type {Record<string, unknown>} */
+      const answers = {
+        state: { ok: true, isolation: options.isolation ?? 'per_account' },
+        list: {
+          ok: true,
+          active: held.active ? held.name : machine.name,
+          slots: options.listed === false ? [machine] : [held, machine],
+          capabilities: { switch: true },
+          checkpoint: null
+        },
+        models: { ok: true, models: options.models ?? [MODEL] },
+        usage: { ok: true, slot: name === held.name ? held : machine }
+      };
+      return {
+        code: command === 'usage' ? (options.usage_code ?? 0) : 0,
+        stderr: '',
+        stdout: JSON.stringify(answers[command])
+      };
+    });
+    /** @type {any} */
+    const target = {
+      kind: 'usage_limit',
+      model: MODEL,
+      account,
+      detail: 'usage_limit',
+      last_error: 'agy_runner review usage_limit',
+      resets_at: NOW - 9 * 24 * HOUR,
+      limit_kind: 'gemini-individual',
+      rearm_count: 0,
+      attempt_ids: [],
+      ...options.target
+    };
+    store.providerHolds.enter({ runner: 'agy', origin: WS, target });
+    const timers = makeTimers();
+    const { health } = setup(store, timers, makeSpawn({}, 0), {
+      runAgyAuth,
+      probeAgyReview: createAgyActiveAccount({
+        settings: () => ({
+          auto_switch: false,
+          accounts: [],
+          default_account: null,
+          candidate_order: 'listed',
+          preempt_5h_pct: null,
+          preempt_weekly_pct: null
+        }),
+        departures: createDepartureStore({ filePath: null }),
+        list: () => listAgyAccounts({ run: runAgyAuth }),
+        change: async (action) => action(),
+        switchTo: async () => ({ ok: false }),
+        supports: () => true,
+        verify: async () => true,
+        now: () => NOW
+      }).probeReview
+    });
+
+    /**
+     * Hold one attempt on the target: an agy run of either login kind, or a
+     * Claude session whose delegated agy review hit the limit.
+     *
+     * @param {string} attempt_id
+     * @param {'isolated'|'machine-login'|'review'} kind
+     */
+    function attach(attempt_id, kind) {
+      const review = kind === 'review';
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id,
+          bead_id: `B-${attempt_id}`,
+          runner: review ? 'claude' : 'agy',
+          session_id: attempt_id,
+          ...(review ? {} : { agy_slot_key: account }),
+          ...(kind === 'isolated'
+            ? { agy_account: String(held.account), agy_isolated: true }
+            : {})
+        }
+      });
+      store.holdProviderAttempt(WS, {
+        attempt_id,
+        runner: 'agy',
+        ...(review ? { cross_runner: true } : {}),
+        patch: {
+          status: 'paused',
+          cause: 'provider_outage:usage_limit',
+          finished_at: NOW,
+          ...(review
+            ? {
+                cause_detail: {
+                  agy_review: {
+                    stage: 'implementation_review',
+                    state: 'held',
+                    reason: null,
+                    session_id: attempt_id,
+                    launch_id: 'leaf-1',
+                    model: MODEL,
+                    account_key: account,
+                    limit_kind: 'gemini-individual',
+                    resets_at: target.resets_at,
+                    input: null,
+                    reservation: null
+                  }
+                }
+              }
+            : {})
+        },
+        target
+      });
+    }
+
+    return {
+      store,
+      account,
+      attach,
+      during,
+      /** Attach the workspace and run the target's first due probe. */
+      async probe() {
+        await health.start(WS);
+        timers.fireNext();
+        await flush();
+        health.stop(WS);
+      },
+      target: () => store.providerHolds.holds().agy?.targets[0],
+      queried: () =>
+        runAgyAuth.mock.calls
+          .map(([args]) => args)
+          .filter(([command]) => command === 'usage')
+    };
+  }
+
+  test('releases on its own account while another login is active and agy is running', async () => {
+    const env = agyHold();
+    env.store.appendAttempt(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      attempt: { attempt_id: 'live', bead_id: 'B-live', runner: 'agy' }
+    });
+    env.store.updateAttempt(WS, {
+      attempt_id: 'live',
+      patch: { status: 'running' }
+    });
+
+    await env.probe();
+
+    expect(env.target()).toBeUndefined();
+  });
+
+  test('leaves a personal limit unqueried before its known reset', async () => {
+    const env = agyHold({ target: { resets_at: NOW + HOUR } });
+
+    await env.probe();
+
+    expect(env.queried()).toEqual([]);
+    expect(env.target()).toMatchObject({ account: env.account });
+  });
+
+  test.each([
+    ['a spent window', { slot: { usage: agyUsage(0) } }],
+    ['a failed usage read', { usage_code: 1 }],
+    ['a model the account lost', { models: ['gemini-4-flash'] }]
+  ])('keeps the hold for the next check on %s', async (_, options) => {
+    const env = agyHold(options);
+
+    await env.probe();
+
+    expect(env.queried()).toEqual([['usage', 'held', '--json']]);
+    expect(env.target()?.next_probe_at).toBeGreaterThan(NOW);
+  });
+
+  test('releases a personal limit with no known reset once its account recovered', async () => {
+    const env = agyHold({ target: { resets_at: null } });
+
+    await env.probe();
+
+    expect(env.target()).toBeUndefined();
+  });
+
+  test('judges recovery without the repository switch threshold', async () => {
+    const env = agyHold();
+    env.store.setProviderLimitPolicy(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      runner: 'agy',
+      patch: {
+        mode: 'switch',
+        accounts: ['held@example.test'],
+        preempt_5h_pct: 10
+      }
+    });
+
+    await env.probe();
+
+    expect(env.target()).toBeUndefined();
+  });
+
+  test('keeps a personal limit with no known reset when the query fails', async () => {
+    const env = agyHold({ target: { resets_at: null }, usage_code: 1 });
+
+    await env.probe();
+
+    expect(env.queried()).toHaveLength(1);
+    expect(env.target()).toMatchObject({ account: env.account });
+  });
+
+  test.each(/** @type {const} */ (['isolated', 'machine-login', 'review']))(
+    'keeps the hold for a joining %s attempt while the query runs',
+    async (kind) => {
+      const env = agyHold();
+      env.during.usage = () => {
+        env.during.usage = null;
+        env.attach('late', kind);
+      };
+
+      await env.probe();
+
+      expect(env.store.snapshot(WS).provider_hold.agy.targets).toMatchObject([
+        { account: env.account, attempt_ids: ['late'] }
+      ]);
+      expect(env.store.snapshot(WS).auto_resume_pending).toEqual([]);
+    }
+  );
+
+  test('releases a hold only a resumed review parent still names and drops that record', async () => {
+    const env = agyHold();
+    env.attach('old', 'review');
+    env.store.appendAttempt(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      attempt: { attempt_id: 'new', bead_id: 'B-old', resumed_from: 'old' }
+    });
+    env.store.updateAttempt(WS, {
+      attempt_id: 'new',
+      patch: { runner: 'claude', status: 'done', finished_at: NOW }
+    });
+    env.store.moveToDone(WS, { bead_id: 'B-old' });
+
+    await env.probe();
+
+    expect(env.target()).toBeUndefined();
+    expect(env.store.snapshot(WS).provider_hold_members).toEqual({});
+  });
+
+  test('releases the hold of a slot that was removed or saved again', async () => {
+    const env = agyHold({ listed: false });
+
+    await env.probe();
+
+    expect(env.target()).toBeUndefined();
+  });
+
+  test.each([
+    ['no per-account runs', { isolation: 'shared' }],
+    ['a slot that is not ready', { slot: { isolated: false } }]
+  ])(
+    'waits for the machine login to become the held account with %s',
+    async (_, options) => {
+      const env = agyHold(options);
+
+      await env.probe();
+
+      expect(env.queried()).toEqual([]);
+      expect(env.target()).toMatchObject({ account: env.account });
+    }
+  );
+
+  test.each([
+    ['no per-account runs', { isolation: 'shared', slot: { active: true } }],
+    ['a slot that is not ready', { slot: { active: true, isolated: false } }]
+  ])(
+    'releases through the machine login of the held account with %s',
+    async (_, options) => {
+      const env = agyHold(options);
+
+      await env.probe();
+
+      expect(env.queried()).toEqual([]);
+      expect(env.target()).toBeUndefined();
+    }
+  );
+
+  test('releases an isolated login hold on a spent but signed-in account', async () => {
+    const env = agyHold({
+      slot: { usage: agyUsage(0) },
+      target: {
+        kind: 'outage',
+        detail: 'credential',
+        limit_kind: 'agy-isolated',
+        resets_at: null
+      }
+    });
+
+    await env.probe();
+
+    expect(env.target()).toBeUndefined();
+  });
+
+  test.each(
+    /** @type {Array<Array<'isolated'|'machine-login'|'review'>>} */ ([
+      ['isolated'],
+      ['machine-login'],
+      ['review'],
+      ['isolated', 'machine-login']
+    ]).map((kinds) => ({ kinds, name: kinds.join(' and ') }))
+  )(
+    'keeps waiting out an unknown reset with $name attempts attached',
+    async ({ kinds }) => {
+      const env = agyHold({ target: { resets_at: null } });
+      for (const kind of kinds) {
+        env.attach(kind, kind);
+      }
+
+      await env.probe();
+
+      expect(env.queried()).toEqual([]);
+      expect(env.store.snapshot(WS).provider_hold.agy.targets).toMatchObject([
+        { attempt_ids: kinds }
+      ]);
+    }
+  );
 });

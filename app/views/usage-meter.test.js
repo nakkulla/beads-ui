@@ -5602,7 +5602,158 @@ describe('usage meter agy row (UI-qlxsw)', () => {
       '로그인 실패 — agy 실행·대화 창이 있거나 계정 변경 중 — 끝난 뒤 다시 시도'
     );
   });
+
+  /**
+   * Open the agy card at 09:00 on December 22 with one Worker state on the
+   * spare slot's row.
+   *
+   * @param {{ isolated_login?: boolean, worker?: unknown }} [options]
+   */
+  async function openAgyWorkerCard({ isolated_login = true, worker } = {}) {
+    vi.useFakeTimers({
+      toFake: ['Date'],
+      now: new Date(2026, 11, 22, 9, 0)
+    });
+    const mount = mountMeter();
+    const payload = agyPayload({ save: true, switch: true, remove: true });
+    stubAgy({
+      ...payload,
+      capabilities: { ...payload.capabilities, isolated_login },
+      accounts: [payload.accounts[0], { ...payload.accounts[1], worker }]
+    });
+    const meter = createUsageMeter(mount);
+    await openCard(mount, 'agy');
+    return meter;
+  }
+
+  /** The status lines under each account row, in row order. */
+  function accountLines() {
+    return Array.from(document.querySelectorAll('.usage-meter__account')).map(
+      (row) =>
+        Array.from(row.querySelectorAll('.usage-meter__account-message')).map(
+          (line) => line.textContent?.trim()
+        )
+    );
+  }
+
+  test('draws each Worker hold of an agy account with its next check', async () => {
+    const model = 'gemini-4-neon-high';
+    const meter = await openAgyWorkerCard({
+      worker: {
+        holds: [
+          {
+            kind: 'usage_limit',
+            model,
+            resets_at: new Date(2026, 11, 22, 14, 5).getTime(),
+            next_probe_at: new Date(2026, 11, 22, 9, 30).getTime()
+          },
+          {
+            kind: 'outage',
+            model,
+            resets_at: new Date(2026, 11, 13, 1, 44).getTime(),
+            next_probe_at: new Date(2026, 11, 23, 1, 30).getTime()
+          },
+          { kind: 'credential', model, resets_at: null, next_probe_at: null }
+        ],
+        pinned_runs: 0
+      }
+    });
+
+    expect(accountLines()).toEqual([
+      [],
+      [
+        'Worker 보류 · gemini-4-neon-high · 14:05 이후 확인',
+        'Worker 보류(장애) · gemini-4-neon-high · Dec 23 01:30 이후 확인',
+        'Worker 보류(로그인) · gemini-4-neon-high · 확인 대기'
+      ]
+    ]);
+    meter.destroy();
+  });
+
+  test('draws how many Worker runs use an agy account', async () => {
+    const meter = await openAgyWorkerCard({
+      worker: { holds: [], pinned_runs: 2 }
+    });
+
+    expect(accountLines()).toEqual([[], ['Worker 실행 2건이 이 계정 사용 중']]);
+    meter.destroy();
+  });
+
+  test.each([undefined, { holds: [], pinned_runs: 0 }, { holds: 'none' }])(
+    'draws no Worker line for a Worker state of %j',
+    async (worker) => {
+      const meter = await openAgyWorkerCard({ worker });
+
+      expect(accountLines()).toEqual([[], []]);
+      meter.destroy();
+    }
+  );
+
+  test.each([
+    [true, '머신 로그인'],
+    [false, 'active']
+  ])(
+    'tags the agy machine login with isolated runs %s as %s',
+    async (isolated_login, tag) => {
+      const meter = await openAgyWorkerCard({ isolated_login });
+
+      expect(
+        Array.from(
+          document.querySelectorAll('.usage-meter__account-tag'),
+          (node) => node.textContent
+        )
+      ).toEqual([tag]);
+      meter.destroy();
+    }
+  );
+
+  test.each([
+    [
+      true,
+      '전환은 머신 로그인만 바꿉니다. 저장소에서 계정을 지정한 Worker 실행은 그 계정에 고정됩니다.'
+    ],
+    [false, '전환은 새로 시작하는 세션부터 적용됩니다.']
+  ])(
+    'says what an agy switch changes with isolated runs %s',
+    async (isolated_login, note) => {
+      const meter = await openAgyWorkerCard({ isolated_login });
+
+      expect(document.querySelector('.usage-meter__note')?.textContent).toBe(
+        note
+      );
+      meter.destroy();
+    }
+  );
 });
+
+test.each(['Claude', 'Codex'])(
+  'keeps the %s active tag and switch note beside isolated agy logins',
+  async (label) => {
+    const mount = mountMeter();
+    const payload = {
+      available: false,
+      accounts: [
+        {
+          ...accountRow({ active: true }),
+          worker: { holds: [], pinned_runs: 3 }
+        }
+      ]
+    };
+    stubProviders(payload, payload);
+    const meter = createUsageMeter(mount);
+
+    await openCard(mount, label);
+
+    expect(
+      document.querySelector('.usage-meter__account-tag--active')?.textContent
+    ).toBe('active');
+    expect(document.querySelector('.usage-meter__note')?.textContent).toBe(
+      '전환은 새로 시작하는 세션부터 적용됩니다.'
+    );
+    expect(document.querySelector('.usage-meter__account-message')).toBeNull();
+    meter.destroy();
+  }
+);
 
 test('shows a fast provider while agy hangs, then aborts agy at its deadline', async () => {
   vi.useFakeTimers();
