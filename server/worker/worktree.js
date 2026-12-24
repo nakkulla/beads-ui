@@ -13,7 +13,7 @@
  * This NEVER installs to live runtime dirs (`~/.claude`, shared service dirs) —
  * it only manipulates worktrees inside the target repo.
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,10 +24,20 @@ import {
   sameInventory
 } from './recovery-archive.js';
 import { sameStaleIdentity } from './stale-work.js';
+import { readInstall } from './verification-records.js';
 import { prepareWorktreeContainer } from './worktree-container.js';
 
 /**
  * @typedef {(args: string[], options: { cwd?: string, timeout_ms?: number }) => Promise<{ code: number, stdout: string, stderr: string }>} GitRunner
+ */
+/**
+ * Told what the host records about one installation, or null while nothing
+ * current is known.
+ *
+ * @typedef {(seen: import('../../app/protocol.js').InstallProgress|null) => void} InstallObserver
+ */
+/**
+ * @typedef {(args: string[], options: { cwd?: string, timeout_ms?: number, observe?: InstallObserver }) => Promise<{ code: number, stdout: string, stderr: string }>} NpmRunner
  */
 /**
  * @typedef {'absent'|'discardable'|'base_contained'|'unique'|'unknown'} WorktreeObservationState
@@ -144,13 +154,16 @@ export async function readRebaseBranch(wt_path, gitRun) {
  */
 export const WORKTREE_INSTALL_TIMEOUT_MS = 300000;
 
+/** How often a running install's record is looked up for display. */
+const INSTALL_OBSERVE_MS = 500;
+
 /**
  * The checkout can opt in to this repository's installer but must never
  * supply the executable or an extra npm command to the Worker.
  *
- * @type {GitRunner}
+ * @type {NpmRunner}
  */
-async function installPackages(args, options) {
+async function installPackages(args, { observe, ...options }) {
   const cwd = options.cwd;
   if (cwd && path.basename(path.dirname(path.dirname(cwd))) === 'beads-ui') {
     const manifest = path.join(cwd, 'package.json');
@@ -171,19 +184,33 @@ async function installPackages(args, options) {
       const verification_entry = fileURLToPath(
         new URL('../../scripts/run-verification.js', import.meta.url)
       );
-      return runShell(
-        process.execPath,
-        [verification_entry, 'install', 'npm', ...args],
-        {
-          ...options,
-          env: {
-            ...process.env,
-            VERIFICATION_DEADLINE_MS: String(
-              Date.now() + WORKTREE_INSTALL_TIMEOUT_MS
-            )
+      // The run id alone tells this install's record apart. Naming the issue
+      // or the attempt would also change how the host shares out its seats.
+      const run_id = randomUUID();
+      const timer =
+        observe &&
+        setInterval(
+          () => observe(readInstall(run_id + '/install')),
+          INSTALL_OBSERVE_MS
+        );
+      try {
+        return await runShell(
+          process.execPath,
+          [verification_entry, 'install', 'npm', ...args],
+          {
+            ...options,
+            env: {
+              ...process.env,
+              VERIFICATION_RUN_ID: run_id,
+              VERIFICATION_DEADLINE_MS: String(
+                Date.now() + WORKTREE_INSTALL_TIMEOUT_MS
+              )
+            }
           }
-        }
-      );
+        );
+      } finally {
+        clearInterval(timer);
+      }
     }
   }
   return runShell('npm', args, options);
@@ -957,7 +984,7 @@ async function prepareSessionTree(input, run, fs) {
 /**
  * Create a worktree manager bound to a lock manager.
  *
- * @param {{ locks: { topologyLock: (repo: string) => Promise<() => void> }, run?: GitRunner, npm_runner?: GitRunner, fs?: typeof import('node:fs'), createBranchArchive?: (input: { archive_id: string, repo: string, ref: string, base_oid: string, branch_head_sha: string }) => { ok: boolean, reason?: string }|Promise<{ ok: boolean, reason?: string }>, createWorktreeArchive?: CreateWorktreeArchive }} deps
+ * @param {{ locks: { topologyLock: (repo: string) => Promise<() => void> }, run?: GitRunner, npm_runner?: NpmRunner, fs?: typeof import('node:fs'), createBranchArchive?: (input: { archive_id: string, repo: string, ref: string, base_oid: string, branch_head_sha: string }) => { ok: boolean, reason?: string }|Promise<{ ok: boolean, reason?: string }>, createWorktreeArchive?: CreateWorktreeArchive }} deps
  * `npm_runner` is the dependency installer {@link installDependencies} spawns
  * (spec D3), injectable so a test can exercise the three outcomes without a
  * registry. `createWorktreeArchive` backs up a completed worktree's
@@ -969,7 +996,7 @@ async function prepareSessionTree(input, run, fs) {
  *   exists: (repo: string, bead_id: string) => boolean,
  *   checkPrHead: (input: { repo: string, bead_id: string, head_ref: string, head_sha: string }) => Promise<string|null>,
  *   add: (input: { repo: string, bead_id: string, base: string }) => Promise<{ path: string, branch: string, base_oid: string }>,
- *   installDependencies: (input: { path: string }) => Promise<'ok'|'skipped'|string>,
+ *   installDependencies: (input: { path: string, observe?: InstallObserver }) => Promise<'ok'|'skipped'|string>,
  *   restore: (input: { repo: string, bead_id: string, head_ref: string, remote?: string, expected_head_sha?: string }) => Promise<{ ok: true, path: string }|{ ok: false, reason: string }>,
  *   remove: (input: { repo: string, bead_id: string }) => Promise<{ code: number, stderr: string }>,
  *   observeOwnedByBead: (input: { repo: string, bead_id: string }) => Promise<{ ok: boolean, present: boolean, path: string|null, branch: string|null, head_sha: string|null, reason: string|null }>,
@@ -985,7 +1012,7 @@ export function createWorktreeManager(deps) {
   const locks = deps.locks;
   /** @type {GitRunner} */
   const run = deps.run || ((args, options) => runShell('git', args, options));
-  /** @type {GitRunner} */
+  /** @type {NpmRunner} */
   const npmRun = deps.npm_runner || installPackages;
   const fs = deps.fs || nodeFs;
   const createBranchArchive = deps.createBranchArchive;
@@ -1173,7 +1200,8 @@ export function createWorktreeManager(deps) {
      * {@link WORKTREE_INSTALL_TIMEOUT_MS} would stall every other slot's
      * worktree add behind one install.
      *
-     * @param {{ path: string }} input
+     * @param {{ path: string, observe?: InstallObserver }} input
+     * `observe` only describes the install; it never delays or decides it.
      * @returns {Promise<'ok'|'skipped'|string>} `ok`, `skipped` when the
      * checkout carries no `package-lock.json`, else `failed:<tail>`.
      */
@@ -1191,7 +1219,11 @@ export function createWorktreeManager(deps) {
       try {
         const result = await npmRun(
           ['ci', '--prefer-offline', '--no-audit', '--no-fund'],
-          { cwd: input.path, timeout_ms: WORKTREE_INSTALL_TIMEOUT_MS }
+          {
+            cwd: input.path,
+            timeout_ms: WORKTREE_INSTALL_TIMEOUT_MS,
+            observe: input.observe
+          }
         );
         return result.code === 0
           ? 'ok'

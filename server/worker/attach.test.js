@@ -30,7 +30,6 @@ import {
   initWorkerRuntime,
   reevaluateWorkerProviderSwitches,
   resumeWorkerAttempt,
-  retryWorkerCleanup,
   startWorkerRepoOperationRun,
   stopWorkerAttempt,
   tickWorkerQueue,
@@ -1731,7 +1730,7 @@ describe('worker/attach construction + live loop (F1)', () => {
     });
     __registerWorkerAttachmentForTest(WS, att);
 
-    const result = await retryWorkerCleanup(WS, 'UI-root');
+    const result = await att.prActions.retryCleanup('UI-root');
 
     expect(result).toMatchObject({ ok: true, step: null, reason: null });
     expect(store.snapshot(WS)).toMatchObject({

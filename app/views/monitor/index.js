@@ -61,7 +61,7 @@ import { createCardHistory } from '../worker/card-history.js';
 import {
   deploymentRetryOf,
   settleMergedPrWait,
-  showCleanupResult,
+  showUnsettled,
   skipFailedOperation
 } from '../worker/cleanup-retry.js';
 import { openDeferDialog } from '../worker/defer-dialog.js';
@@ -77,6 +77,7 @@ import {
   sessionResumeToast,
   sessionWindowText
 } from '../worker/external-wait-action.js';
+import { bindForceWindow, forceButton } from '../worker/force-window.js';
 import {
   refreshHumanWaitChecks,
   runHumanWaitAction
@@ -101,7 +102,6 @@ import {
 import {
   SERIAL_LANE_LABEL,
   candidateCard,
-  discardAbandonCompletionMessage,
   discardAbandonConfirmationMessage,
   discardCompletionMessage,
   discardConfirmationMessage,
@@ -1175,6 +1175,9 @@ export function createMonitorView(mount_element, options) {
    */
   async function discardBead(payload, root_dir, revision) {
     const res = await sendCas('worker-discard', payload, root_dir, revision);
+    if (res?.force) {
+      return;
+    }
     if (res && res.discarded === true) {
       showToast(discardCompletionMessage(res), 'success', 5000);
       return;
@@ -1188,7 +1191,7 @@ export function createMonitorView(mount_element, options) {
       return;
     }
     if (res && !res.conflict) {
-      showToast('폐기 거부: unknown', 'error');
+      showToast('폐기 결과를 확인하지 못했습니다', 'error');
     }
   }
 
@@ -1198,26 +1201,15 @@ export function createMonitorView(mount_element, options) {
    * @param {Record<string, unknown>} payload
    * @param {string} root_dir
    * @param {number} revision
-   * @param {{ kind?: string, last_error: string }} operation
    */
-  async function abandonDiscard(payload, root_dir, revision, operation) {
+  async function abandonDiscard(payload, root_dir, revision) {
     const res = await sendCas(
       'worker-discard-abandon',
       payload,
       root_dir,
       revision
     );
-    if (res && res.abandoned === true) {
-      showToast(discardAbandonCompletionMessage(operation), 'success', 5000);
-      return;
-    }
-    if (res && res.reason) {
-      showToast(`폐기 포기 거부: ${res.reason}`, 'error');
-      return;
-    }
-    if (res && !res.conflict) {
-      showToast('폐기 포기 거부: unknown', 'error');
-    }
+    showUnsettled(res, '폐기 포기');
   }
 
   /**
@@ -1238,8 +1230,8 @@ export function createMonitorView(mount_element, options) {
   /**
    * Take one attempt off the Worker — ✕ Worker에서 내리기 (2026-10-01
    * stall-reconcile D7), the Monitor twin of the Worker tab's click: one
-   * attempt, no confirmation, no CAS, carrying the tile's own repo. A refusal
-   * surfaces its reason.
+   * attempt, no confirmation, no CAS, carrying the tile's own repo. The shared
+   * result line says what happened (worker-force-api §4).
    *
    * @param {string} attempt_id
    * @param {string} root_dir
@@ -1248,12 +1240,7 @@ export function createMonitorView(mount_element, options) {
     if (!attempt_id) {
       return;
     }
-    const res = /** @type {any} */ (
-      await send('worker-attempt-withdraw', { attempt_id }, root_dir)
-    );
-    if (res && res.withdrawn === false && res.reason) {
-      showToast(`내리기 거부: ${res.reason}`, 'error', 2400);
-    }
+    await send('worker-attempt-withdraw', { attempt_id }, root_dir);
   }
 
   /**
@@ -1408,7 +1395,7 @@ export function createMonitorView(mount_element, options) {
         'error',
         3200
       );
-    } else if (res && !res.applied && !res.conflict) {
+    } else if (res && !res.applied && !res.conflict && !res.force) {
       showToast(
         mergeQueueRefusalText(res.reason, res.failure_class),
         'error',
@@ -1447,9 +1434,9 @@ export function createMonitorView(mount_element, options) {
         retry?.expected_revision ?? revision,
         false
       );
-      showCleanupResult(res, !!retry);
+      showUnsettled(res, retry ? '배포 재시도' : '정리 재시도');
     } catch {
-      showCleanupResult(null, !!retry);
+      showUnsettled(null, retry ? '배포 재시도' : '정리 재시도');
     } finally {
       cleanup_pending.delete(key);
       doRender();
@@ -2864,7 +2851,7 @@ export function createMonitorView(mount_element, options) {
             difficulty_filter,
             lanes.runnable
           )
-        : ''}`;
+        : ''}${forceButton(null)}`;
     }
     return '';
   }
@@ -3418,8 +3405,10 @@ export function createMonitorView(mount_element, options) {
 
   /**
    * `[지금 시작]` (UI-q1tg §3.3): 이 행 하나의 대기 진입 유예를 걷고 `▶ 진행`과
-   * 같은 명시적 실행 경로를 민다. CAS가 없다 — 서버가 `added_at`을 비롯한 큐를
-   * 전혀 쓰지 않으므로 되돌릴 durable 변경도, 경합할 revision도 없다.
+   * 같은 명시적 실행 경로를 민다. 그 경로가 이 행을 시작하지 못한다고 답하면
+   * 서버가 강제 `start`로 이어받고(worker-force-api §4), 자리나 차례를 기다리는
+   * 행은 평소 대기로 남는다. 이때 쓰는 변경 대조는 공용 전송이 싣는
+   * `expected_revision`이다.
    *
    * @param {string} bead_id
    * @param {string} root_dir
@@ -3916,10 +3905,7 @@ export function createMonitorView(mount_element, options) {
       return;
     }
     if (cls.contains('rtile__discard-abandon')) {
-      const operation = {
-        kind: button.dataset.operationKind || '',
-        last_error: button.dataset.lastError || ''
-      };
+      const operation = { kind: button.dataset.operationKind || '' };
       if (!confirmFn(discardAbandonConfirmationMessage(bead_id, operation))) {
         return;
       }
@@ -3929,8 +3915,7 @@ export function createMonitorView(mount_element, options) {
           operation_id: button.dataset.operationId || ''
         },
         root_dir,
-        revision,
-        operation
+        revision
       );
       return;
     }
@@ -4010,10 +3995,7 @@ export function createMonitorView(mount_element, options) {
       return;
     }
     if (cls.contains('worker-mini__discard-abandon')) {
-      const operation = {
-        kind: button.dataset.operationKind || '',
-        last_error: button.dataset.lastError || ''
-      };
+      const operation = { kind: button.dataset.operationKind || '' };
       if (!confirmFn(discardAbandonConfirmationMessage(bead_id, operation))) {
         return;
       }
@@ -4023,8 +4005,7 @@ export function createMonitorView(mount_element, options) {
           operation_id: button.dataset.operationId || ''
         },
         root_dir,
-        revision,
-        operation
+        revision
       );
       return;
     }
@@ -4584,6 +4565,33 @@ export function createMonitorView(mount_element, options) {
     doRender();
   }
 
+  bindForceWindow(mount_element, {
+    send: async (type, payload, root_dir) => {
+      const res = await send(type, payload, root_dir);
+      if (res?.queue) {
+        adoptResponse(root_dir, res.queue);
+        doRender();
+      }
+      return res;
+    },
+    roots: () => {
+      /** @type {Map<string, import('../worker/force-window.js').ForceRoot>} */
+      const by_root = new Map();
+      for (const row of [
+        ...(pipelineStore?.getWorkspacesState?.() || []),
+        ...(adoptedWorkspaces() || [])
+      ]) {
+        const { root_dir, name } = row;
+        by_root.set(root_dir, { root_dir, name: name || root_dir });
+      }
+      return [...by_root.values()].sort((a, b) => a.name.localeCompare(b.name));
+    },
+    rootOf: (button) =>
+      /** @type {HTMLElement|null} */ (button.closest('[data-root-dir]'))
+        ?.dataset.rootDir ||
+      repo_ops_root ||
+      ''
+  });
   mount_element.addEventListener('click', onClick);
   mount_element.addEventListener('change', onChange);
   document.addEventListener('click', onDocumentClick);

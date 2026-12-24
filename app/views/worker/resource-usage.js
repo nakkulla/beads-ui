@@ -12,7 +12,7 @@ import { representativeWaitReason, waitKindRow } from './wait-vocabulary.js';
 const GB = 2 ** 30;
 const REASONS = new Map([
   ['capacity', '기기 검증 자리 부족'],
-  ['repo_limit', '저장소 검증 한도'],
+  ['repo_limit', '저장소 검증 한도에 도달'],
   ['reserved', 'Worker 전용 자리만 남음'],
   ['cpu_delay', 'CPU 여유 부족 · 서버 응답 지연'],
   ['critical_memory', '메모리 압박'],
@@ -136,6 +136,11 @@ function waitText(reason, since, next, now) {
         ? ' · 재확인 예정'
         : '')
   );
+}
+
+/** @param {string|undefined} reason */
+export function waitReasonText(reason) {
+  return REASONS.get(reason || '');
 }
 
 /** @param {ResourceWait} wait

@@ -27,6 +27,9 @@ import { discardRevertWorktreeDir } from './state-paths.js';
 const default_log = debug('worker:discard');
 const HUB_CLOSE_WAIT_MS = 60_000;
 const HUB_CLOSE_POLL_MS = 5_000;
+/** How long a forced discard waits for whoever acts on the Bead right now. */
+const FORCE_WAIT_MS = 10_000;
+const FORCE_WAIT_TRIES = 20;
 
 /**
  * @param {number} started_at
@@ -83,6 +86,13 @@ export function createDiscardCoordinator(deps, options = {}) {
     deps.revertBuilder || createRevertBuilder({ gitRun: deps.gitRun });
   /** @type {Map<string, Promise<any>>} */
   const driving = new Map();
+  /**
+   * Operations a forced abandon is about to close: the drive stops at the next
+   * phase boundary instead of going on to another destructive one.
+   *
+   * @type {Set<string>}
+   */
+  const abandoning = new Set();
   /** @type {Map<string, ReturnType<typeof setTimeout>>} */
   const hub_close_timers = new Map();
   let stopped = false;
@@ -199,7 +209,7 @@ export function createDiscardCoordinator(deps, options = {}) {
 
   /**
    * @param {any} operation
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    * @param {any} [patch]
    */
   function advance(operation, next_phase, patch = {}) {
@@ -397,9 +407,13 @@ export function createDiscardCoordinator(deps, options = {}) {
   /**
    * @param {string} bead_id
    * @param {string|null} attempt_id
+   * @param {boolean} [force] - A person's forced discard (worker-force-api
+   * §2): the state of the record refuses nothing. A process nobody can
+   * identify is left out of the operation and marked instead, and a source
+   * that no longer exists has nothing to archive or remove.
    * @returns {Promise<{ ok: true, attempt: any, source_snapshot: Record<string, unknown> }|{ ok: false, reason: string }>}
    */
-  async function captureSource(bead_id, attempt_id) {
+  async function captureSource(bead_id, attempt_id, force = false) {
     const queue = deps.store.snapshot(deps.workspace);
     // The discard source is the bead's own IMPLEMENTATION lineage (UI-hk74 §7):
     // a review session runs against a PR this bead already opened, so letting
@@ -422,13 +436,14 @@ export function createDiscardCoordinator(deps, options = {}) {
         : captureAttemptlessForeign(queue, bead_id);
     }
     const record = /** @type {any} */ (attempt);
-    if (!DISCARDABLE_ATTEMPT_STATUSES.has(record.status)) {
+    if (!force && !DISCARDABLE_ATTEMPT_STATUSES.has(record.status)) {
       return { ok: false, reason: 'attempt_not_discardable' };
     }
     // The successor may itself have been transferred (§7), so the bead's own
     // records join the queue-wide scan: a resume this discard would strand is
     // no less a successor for having settled.
     if (
+      !force &&
       [...Object.values(queue.attempts || {}), ...bead_attempts].some(
         (candidate) => {
           // A settled verify repair borrowed the session without taking over
@@ -445,14 +460,16 @@ export function createDiscardCoordinator(deps, options = {}) {
     ) {
       return { ok: false, reason: 'attempt_not_leaf' };
     }
-    if (attempt_id && attempts.at(-1) !== attempt) {
+    if (!force && attempt_id && attempts.at(-1) !== attempt) {
       return { ok: false, reason: 'attempt_not_latest' };
     }
-    const process_identity =
-      record.process_identity &&
-      Number.isInteger(record.process_identity.pid) &&
-      Number.isInteger(record.process_identity.pgid) &&
-      Number.isFinite(record.process_identity.started_at)
+    const forced = force ? forcedIdentityOf(record) : null;
+    const process_identity = forced
+      ? forced.identity
+      : record.process_identity &&
+          Number.isInteger(record.process_identity.pid) &&
+          Number.isInteger(record.process_identity.pgid) &&
+          Number.isFinite(record.process_identity.started_at)
         ? record.process_identity
         : Number.isInteger(record.pid) && Number.isFinite(record.started_at)
           ? {
@@ -465,6 +482,7 @@ export function createDiscardCoordinator(deps, options = {}) {
     // spawned: its identity is its marker pane, and `finalizeDiscardAttempt`
     // closes that window and confirms it gone before the attempt settles.
     if (
+      !force &&
       process_identity === null &&
       record.exec !== 'session' &&
       (record.status === 'running' ||
@@ -539,10 +557,45 @@ export function createDiscardCoordinator(deps, options = {}) {
         reason: topology.reason || 'worktree_observe_failed'
       };
     }
+    if (force && !topology.present && pr?.state !== 'MERGED') {
+      // The worktree is already gone, so there is nothing to archive and
+      // nothing of the rig left to remove. The PR, the attempt and the Bead
+      // still go through their own phases.
+      const children = await snapshotPhaseChildren(bead_id);
+      return children.ok
+        ? {
+            ok: true,
+            attempt: { ...record, process_identity },
+            source_snapshot: {
+              repo,
+              workspace: deps.workspace,
+              worktree: null,
+              branch: null,
+              residue_absent: true,
+              forced: true,
+              ...(forced?.unconfirmed
+                ? { process_unconfirmed: forced.unconfirmed }
+                : {}),
+              attempt_status: record.status,
+              session_id: record.session_id,
+              process_identity,
+              pr,
+              ...(foreign_target ? { foreign_target } : {}),
+              bead_status:
+                typeof parent_issue.status === 'string'
+                  ? parent_issue.status
+                  : null,
+              phase_children: children.phase_children,
+              parent_authority: parentAuthoritySnapshot(parent_issue),
+              membership: membershipOf(queue, bead_id)
+            }
+          }
+        : children;
+    }
     const cleanup_failed = Object.hasOwn(queue.cleanup_failed || {}, bead_id);
     const branch = topology.present
       ? topology.branch
-      : cleanup_failed &&
+      : (cleanup_failed || force) &&
           pr?.state === 'MERGED' &&
           typeof pr.head_ref === 'string' &&
           pr.head_ref.length > 0
@@ -568,7 +621,7 @@ export function createDiscardCoordinator(deps, options = {}) {
         reason: remote.reason || 'remote_ref_observe_failed'
       };
     }
-    if (!topology.present && !cleanup_failed) {
+    if (!topology.present && !cleanup_failed && !force) {
       return { ok: false, reason: 'worktree_missing' };
     }
     if (!topology.present && pr?.state !== 'MERGED') {
@@ -622,6 +675,10 @@ export function createDiscardCoordinator(deps, options = {}) {
         attempt_head: record.head_oid,
         session_id: record.session_id,
         process_identity,
+        ...(force ? { forced: true } : {}),
+        ...(forced?.unconfirmed
+          ? { process_unconfirmed: forced.unconfirmed }
+          : {}),
         local_branch_sha: local.sha,
         remote_branch_sha: remote.sha,
         ...(topology.present ? {} : { preexisting_absent: true }),
@@ -640,6 +697,42 @@ export function createDiscardCoordinator(deps, options = {}) {
         membership: membershipOf(queue, bead_id)
       }
     };
+  }
+
+  /**
+   * The process a forced discard may end: one the attempt's own records prove
+   * (the scheduler's rule, which never goes by the work folder). When there is
+   * none, or its state cannot be read, the discard goes on without it and says
+   * so (worker-force-api §2).
+   *
+   * @param {any} record
+   * @returns {{ identity: { pid: number, pgid: number, started_at: number }|null, unconfirmed: string|null }}
+   */
+  function forcedIdentityOf(record) {
+    const running =
+      record.status === 'running' ||
+      record.control?.phase === 'requested' ||
+      record.control?.phase === 'signaled';
+    const proven = deps.scheduler.provenIdentityOf?.(deps.workspace, record);
+    if (!proven || !deps.processController) {
+      // A window attempt is closed and confirmed gone by its own finalizer.
+      const windowed = record.exec === 'session' || record.transport === 'hub';
+      return {
+        identity: null,
+        unconfirmed: running && !windowed ? 'identity_unknown' : null
+      };
+    }
+    const seen = deps.processController.probe(proven.identity);
+    if (
+      seen.state === 'unknown' ||
+      (seen.state === 'recycled' && !proven.exact)
+    ) {
+      return {
+        identity: null,
+        unconfirmed: running ? seen.reason || `identity_${seen.state}` : null
+      };
+    }
+    return { identity: proven.identity, unconfirmed: null };
   }
 
   /**
@@ -940,13 +1033,22 @@ export function createDiscardCoordinator(deps, options = {}) {
    */
   async function terminateRunner(operation) {
     const identity = operation.process_identity;
+    /** @type {string|null} */
+    let unconfirmed =
+      typeof operation.source_snapshot?.process_unconfirmed === 'string'
+        ? operation.source_snapshot.process_unconfirmed
+        : null;
     if (identity) {
       if (!deps.processController) {
         return { ok: false, reason: 'process_controller_missing' };
       }
       const observed = deps.processController.probe(identity);
       if (observed.state === 'unknown') {
-        return { ok: false, reason: observed.reason || 'identity_unknown' };
+        const reason = observed.reason || 'identity_unknown';
+        if (!forcedOperation(operation)) {
+          return { ok: false, reason };
+        }
+        unconfirmed = reason;
       }
       if (observed.state === 'owned') {
         const term = deps.processController.signal(identity, 'SIGTERM');
@@ -1002,8 +1104,27 @@ export function createDiscardCoordinator(deps, options = {}) {
       if (!settled.ok) {
         return { ok: false, reason: settled.reason || 'attempt_settle_failed' };
       }
+      if (unconfirmed !== null) {
+        deps.store.markProcessUnconfirmed(deps.workspace, {
+          bead_id: operation.bead_id,
+          attempt_id: operation.attempt_id,
+          reason: unconfirmed
+        });
+      }
     }
     return { ok: true };
+  }
+
+  /**
+   * Whether a person's forced request drives this operation.
+   *
+   * @param {any} operation
+   */
+  function forcedOperation(operation) {
+    return (
+      operation.source_snapshot?.forced === true ||
+      !!operation.receipts?.forced_finish
+    );
   }
 
   /**
@@ -1747,7 +1868,7 @@ export function createDiscardCoordinator(deps, options = {}) {
    * @param {any} operation
    * @param {string} branch
    * @param {string|null} expected_sha
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    * @param {string} receipt
    */
   async function rollbackRemoveLocalRef(
@@ -1797,7 +1918,7 @@ export function createDiscardCoordinator(deps, options = {}) {
    * @param {any} operation
    * @param {string} branch
    * @param {string|null} expected_sha
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    * @param {string} receipt
    */
   async function rollbackRemoveRemoteRef(
@@ -2142,7 +2263,7 @@ export function createDiscardCoordinator(deps, options = {}) {
 
   /**
    * @param {any} operation
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    */
   async function deletePhaseChildren(operation, next_phase) {
     const snapshot = operation.source_snapshot?.phase_children;
@@ -2241,7 +2362,7 @@ export function createDiscardCoordinator(deps, options = {}) {
 
   /**
    * @param {any} operation
-   * @param {string} next_phase
+   * @param {import('./discard-phase.js').DiscardPhase} next_phase
    */
   async function resetParent(operation, next_phase) {
     const baseline = operation.source_snapshot?.parent_authority;
@@ -2333,6 +2454,9 @@ export function createDiscardCoordinator(deps, options = {}) {
         return operation.phase === 'abandoned'
           ? { ok: false, reason: 'operation_abandoned' }
           : { ok: true, operation_id };
+      }
+      if (abandoning.has(operation_id)) {
+        return { ok: false, operation_id, reason: 'operation_abandoned' };
       }
       if (operation.last_error) {
         return {
@@ -2550,6 +2674,18 @@ export function createDiscardCoordinator(deps, options = {}) {
         }
         continue;
       }
+      if (
+        operation.phase === 'requested' &&
+        operation.source_snapshot.residue_absent === true
+      ) {
+        // Nothing to archive, but the attempt still has to be ended and
+        // settled (worker-force-api §2).
+        deps.scheduler.fenceDiscardAttempt?.(operation.attempt_id);
+        if (!advance(operation, 'backup_verified')) {
+          return fail(operation, 'backup_phase_persist_failed');
+        }
+        continue;
+      }
       if (operation.phase === 'requested') {
         const result = await archive(operation);
         if (!result.ok) {
@@ -2659,7 +2795,8 @@ export function createDiscardCoordinator(deps, options = {}) {
         // its owned residue lives in the target and is removed just before
         // the parent reset (UI-k467 §3.9 → §3.6 step 4).
         pr_closed: async (operation) =>
-          operation.source_snapshot.attemptless_foreign === true
+          operation.source_snapshot.attemptless_foreign === true ||
+          operation.source_snapshot.residue_absent === true
             ? advance(operation, 'remote_ref_removed', {
                 receipts: { rig_residue_absent: { at: now() } }
               })
@@ -2951,21 +3088,7 @@ export function createDiscardCoordinator(deps, options = {}) {
       typeof source_attempt.attempt_id === 'string' &&
       !deps.scheduler.fenceDiscardAttempt?.(source_attempt.attempt_id)
     ) {
-      const settled = deps.store.failDiscardOperation(deps.workspace, {
-        operation_id,
-        expected_phase: 'requested',
-        reason: 'attempt_settling'
-      });
-      if (settled.ok) {
-        announceDiscardFailure(input.bead_id, 'attempt_settling');
-      }
-      notifyChanged(deps.workspace);
-      return {
-        ok: false,
-        operation_id,
-        phase: 'requested',
-        reason: 'attempt_settling'
-      };
+      return settleUnfenced(operation_id, input.bead_id);
     }
     notifyChanged(deps.workspace);
     return drive(operation_id);
@@ -3047,80 +3170,214 @@ export function createDiscardCoordinator(deps, options = {}) {
   }
 
   /**
-   * Resume a quiesced runner, persist terminal abandonment, then release fence.
+   * Wait for a person's forced discard to be allowed to start: a merge or a
+   * cleanup acting on the Bead, or an attempt still writing its ending, owns
+   * it for a moment (worker-force-api §2).
+   *
+   * @param {string} bead_id
+   * @param {string|null} attempt_id
+   * @returns {Promise<string|null>} What still holds it, or null.
+   */
+  async function waitUntilFree(bead_id, attempt_id) {
+    const deadline = now() + FORCE_WAIT_MS;
+    for (let tries = 0; ; tries += 1) {
+      const held = deps.actionInFlight?.(bead_id)
+        ? 'action_in_flight'
+        : deps.scheduler.canDiscardAttempt?.(attempt_id) === false
+          ? 'attempt_settling'
+          : null;
+      if (held === null || tries >= FORCE_WAIT_TRIES || now() >= deadline) {
+        return held;
+      }
+      await new Promise((resolve) => {
+        setTimer(() => resolve(undefined), FORCE_WAIT_MS / FORCE_WAIT_TRIES);
+      });
+    }
+  }
+
+  /**
+   * Discard a Bead a person forced (worker-force-api §2). The record's state
+   * refuses nothing: an attempt with no process identity, one that is not the
+   * newest, or a source that is already gone goes through the same recorded
+   * phases as any other discard. What it deletes has to be what it read,
+   * though: reading the source takes a moment, and a Bead another attempt took
+   * over meanwhile is left alone.
+   *
+   * @param {{ bead_id: string, attempt_id: string }} input
+   */
+  async function forceDiscard(input) {
+    const { bead_id } = input;
+    const existing = Object.values(
+      deps.store.snapshot(deps.workspace).discard_operations || {}
+    ).find(
+      (operation) =>
+        /** @type {any} */ (operation).bead_id === bead_id &&
+        discardOperationActive(/** @type {any} */ (operation))
+    );
+    if (existing) {
+      return forceFinish(/** @type {any} */ (existing).operation_id);
+    }
+    const held = await waitUntilFree(bead_id, input.attempt_id);
+    if (held !== null) {
+      return { ok: false, reason: held };
+    }
+    const { revision } = deps.store.snapshot(deps.workspace);
+    /** @type {Awaited<ReturnType<typeof captureSource>>} */
+    let captured;
+    try {
+      captured = await captureSource(bead_id, input.attempt_id, true);
+    } catch (error) {
+      log('forced discard capture failed for %s: %o', bead_id, error);
+      return { ok: false, reason: 'source_observe_failed' };
+    }
+    if (!captured.ok) {
+      return { ok: false, reason: captured.reason };
+    }
+    const operation_id = makeOperationId();
+    const created = deps.store.createDiscardOperation(deps.workspace, {
+      expected_revision: revision,
+      operation: {
+        operation_id,
+        bead_id,
+        attempt_id: input.attempt_id,
+        process_identity: captured.attempt?.process_identity ?? null,
+        source_snapshot: captured.source_snapshot
+      }
+    });
+    if (!created.ok) {
+      return {
+        ok: false,
+        reason: created.conflict
+          ? 'target_changed'
+          : created.reason || 'operation_create_failed'
+      };
+    }
+    if (!deps.scheduler.fenceDiscardAttempt?.(input.attempt_id)) {
+      return settleUnfenced(operation_id, bead_id);
+    }
+    notifyChanged(deps.workspace);
+    return drive(operation_id);
+  }
+
+  /**
+   * Stop a discard whose attempt could not be fenced: its ending is being
+   * written, and nothing may be deleted under it.
+   *
+   * @param {string} operation_id
+   * @param {string} bead_id
+   */
+  function settleUnfenced(operation_id, bead_id) {
+    const settled = deps.store.failDiscardOperation(deps.workspace, {
+      operation_id,
+      expected_phase: 'requested',
+      reason: 'attempt_settling'
+    });
+    if (settled.ok) {
+      announceDiscardFailure(bead_id, 'attempt_settling');
+    }
+    notifyChanged(deps.workspace);
+    return {
+      ok: false,
+      operation_id,
+      phase: 'requested',
+      reason: 'attempt_settling'
+    };
+  }
+
+  /**
+   * Go on with a discard from the phase after the last finished one, because a
+   * person asked (worker-force-api §2). Finished phases are not repeated.
    *
    * @param {string} operation_id
    */
-  async function abandon(operation_id) {
-    const operation = operationOf(operation_id);
-    if (!operation) {
+  async function forceFinish(operation_id) {
+    const active = driving.get(operation_id);
+    if (active) {
+      return active;
+    }
+    const current = operationOf(operation_id);
+    if (!current) {
       return { ok: false, reason: 'operation_not_found' };
     }
-    if (operation.phase !== 'requested') {
-      return { ok: false, reason: 'phase_not_abandonable' };
+    if (!discardOperationActive(current)) {
+      return { ok: true, operation_id, already: current.phase };
     }
-    if (typeof operation.last_error !== 'string') {
-      return { ok: false, reason: 'operation_not_failed' };
+    // Clears `last_error` too, which is what the driver stops at.
+    if (
+      !advance(current, current.phase, {
+        receipts: { forced_finish: { at: now() }, hub_close_wait: null }
+      })
+    ) {
+      return { ok: false, reason: 'retry_persist_failed' };
     }
+    return drive(operation_id);
+  }
 
-    /** @type {'continued'|'gone'|'recycled'|null} */
-    let resume = null;
-    const identity = operation.process_identity;
-    if (identity) {
-      if (!deps.processController) {
-        return { ok: false, reason: 'process_controller_missing' };
+  /**
+   * Give up a discard at any phase (worker-force-api §2). A step already under
+   * way is let finish, no further one starts, and the record keeps which
+   * destructive steps were done. A process it had only frozen goes on.
+   *
+   * @param {string} operation_id
+   */
+  async function forceAbandon(operation_id) {
+    if (!discardOperationActive(operationOf(operation_id))) {
+      return { ok: true, operation_id, already: true };
+    }
+    abandoning.add(operation_id);
+    try {
+      clearHubCloseTimer(operation_id);
+      await driving.get(operation_id);
+      const operation = operationOf(operation_id);
+      if (!discardOperationActive(operation)) {
+        return { ok: true, operation_id, already: true };
       }
-      const observed = deps.processController.probe(identity);
-      if (observed.state === 'unknown') {
-        return {
-          ok: false,
-          reason: `identity_unknown:${observed.reason || 'unknown'}`
-        };
-      }
-      if (observed.state === 'owned') {
+      /** @type {'continued'|'gone'|'recycled'|null} */
+      let resume = null;
+      const identity = operation.process_identity;
+      if (identity && deps.processController) {
+        // `signal` reads the owner itself and sends nothing to another one.
         const continued = deps.processController.signal(identity, 'SIGCONT');
-        if (!continued.ok) {
-          return {
-            ok: false,
-            reason: continued.reason || `identity_${continued.state}`
-          };
+        if (continued.state === 'owned') {
+          resume = continued.ok ? 'continued' : null;
+        } else if (continued.state !== 'unknown') {
+          resume = continued.state;
         }
-        resume = 'continued';
-      } else if (observed.state === 'gone' || observed.state === 'recycled') {
-        resume = observed.state;
-      } else {
-        return {
-          ok: false,
-          reason: `identity_unknown:${observed.reason || observed.state}`
-        };
       }
+      const done = Object.entries(operation.receipts ?? {})
+        .filter(
+          ([name, receipt]) =>
+            receipt !== null &&
+            name !== 'forced_finish' &&
+            name !== 'hub_close_wait'
+        )
+        .map(([name]) => name);
+      const written = deps.store.forceAbandonDiscardOperation(deps.workspace, {
+        operation_id,
+        resume,
+        done
+      });
+      if (!written.ok) {
+        return { ok: false, reason: 'abandon_persist_failed' };
+      }
+      deps.scheduler.unfenceDiscardAttempt?.(operation.attempt_id);
+      notifyChanged(deps.workspace);
+      return { ok: true, operation_id, phase: operation.phase, resume, done };
+    } finally {
+      abandoning.delete(operation_id);
     }
-
-    const written = deps.store.abandonDiscardOperation(deps.workspace, {
-      operation_id,
-      resume
-    });
-    if (!written.ok) {
-      return { ok: false, reason: written.reason };
-    }
-    deps.scheduler.unfenceDiscardAttempt?.(operation.attempt_id);
-    notifyChanged(deps.workspace);
-    return {
-      ok: true,
-      operation_id,
-      phase: 'abandoned',
-      resume
-    };
   }
 
   return {
     discard,
+    forceDiscard,
+    forceFinish,
+    forceAbandon,
     backupFreshResidue,
     recoverFences,
     recover,
     stop,
     retry,
-    abandon,
     drive,
     observeBead
   };

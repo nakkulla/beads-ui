@@ -149,6 +149,9 @@
  * @property {string|null} target_base - Merge target base at dispatch.
  * @property {number|null} finished_at - Epoch ms the attempt terminated.
  * @property {string|null} cause - Failure cause shown by the decision tile.
+ * @property {string} [force_request] - The forced request that started this
+ * attempt (worker-force-api §1). Written with the attempt itself, so the same
+ * request sent again after a restart finds it and starts nothing.
  * @property {PrerequisiteRequest[]} [prerequisite_requests]
  * @property {'provider_outage'|'account_switch'|'provider_wait'|null} auto_resume_kind - Marks
  * how an attempt was continued after a provider hold: `provider_outage` is the
@@ -680,7 +683,7 @@
  * @property {number} launched_at
  * @property {number|null} last_seen_alive_at
  * @property {number|null} settled_at
- * @property {'done'|'discard'|'bd_closed'|'merged'|null} settled_by
+ * @property {'done'|'discard'|'bd_closed'|'merged'|'forced'|null} settled_by
  * @property {'live'|'exiting'} state
  * @property {number|null} exit_requested_at
  * @property {number|null} defer_since
@@ -876,6 +879,22 @@
  * @property {Record<string, import('./session-inquiry/contract.js').SessionInquiry>} session_inquiries -
  * Bead-less session-owned human-needed rows, keyed by row id (UI-gske §3.1).
  * Closed rows stay; nothing deletes them.
+ * @property {Record<string, import('./force/records.js').ForceRequestRecord>} force_requests -
+ * Forced requests by request id (worker-force-api §1): what was asked, the
+ * steps already done and the result, so a resent or restarted request goes on
+ * where it stopped. Finished ones are capped.
+ * @property {import('./force/records.js').ForcePatchEntry[]} force_patches -
+ * The ledger of direct state edits (§3 `patch`), written with each edit.
+ * @property {Record<string, import('./force/records.js').ProcessUnconfirmed>} process_unconfirmed -
+ * Beads whose closed attempt may still have a process in their work folder.
+ * No run of the Bead starts while its record stands (§2).
+ * @property {Record<string, import('./force/records.js').DroppedPr>} dropped_prs -
+ * PRs whose row a person took down, by bead. The PR list read never draws the
+ * same PR again; a new PR or an explicit placement drops the record (§3).
+ * @property {Record<string, import('./force/records.js').ReviewWaiver>} review_waivers -
+ * The review condition passed for one commit of one PR, by bead (§3).
+ * @property {Record<string, import('./force/records.js').UnconfirmedAcceptance>} unconfirmed_acceptances -
+ * Shared designs whose landing was finished on a forced result, by bead (§3).
  * @property {number} revision - CAS counter; bumped on every mutation.
  * @property {Record<string,string>} [difficulty_policy]
  * @property {boolean} auto_advance - Whether the scheduler may start sessions.
@@ -1160,10 +1179,15 @@
  * @property {number} at
  * @property {{ key: string, operation_id: string }|null} replaces
  * @property {{ key: string, operation_id: string }|null} repair
+ * @property {'pass'|'skip'} [forced] - A person settled this job without a
+ * successful run (worker-force-api §3); only a new `run` request runs it.
  */
 /**
  * @import {ResourceWait} from '../../types/worker-resources.js'
- * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', notices?:import('./manual-deploy-notifications.js').Notices, order:number, requested_at:number, execution_id:string|null, cancelled_at?:number, failure?:string,resource_wait?:ResourceWait,pressure_wait_ms?:number,pressure_reason?:string}} ManualDeployRequest
+ * @typedef {{repo_id:string, request_id:string, operation_id:string, placement:'front'|'normal', notices?:import('./manual-deploy-notifications.js').Notices, order:number, requested_at:number, execution_id:string|null, cancelled_at?:number, failure?:string,resource_wait?:ResourceWait,pressure_wait_ms?:number,pressure_reason?:string, forced?:true, failed_target_sha?:string}} ManualDeployRequest
+ * - `forced` goes ahead of a deployment whose end nobody confirmed, once the
+ * deploy lock is free (worker-force-api §3 `run`). `failed_target_sha` is the
+ * commit of the deployment it runs again; a base without it is not deployed.
  */
 /**
  * @typedef {Object} RepoOperation
@@ -1183,6 +1207,17 @@
  * succeeded deploy covered it (UI-8ufc); an entry spends that row's one
  * resume, and every other subject keeps its own.
  * @property {Record<string, {operation_id:string,attempt_id:string,target_sha:string,merged_sha:string}>} [subject_coverage]
+ * @property {import('./force/records.js').ForcedResult} [forced] - A person
+ * fixed the result of the whole operation (worker-force-api §3). `state` keeps
+ * what the script really did, so nothing reads a forced pass as a success.
+ * @property {Record<string, import('./force/records.js').ForcedResult>} [forced_subjects] -
+ * The forced result of each Bead it applies to; only that Bead's own cleanup
+ * reads it (`force/forced-links.js`).
+ * @property {string} [force_request] - The forced `run` that created this
+ * record, so a resent request finds it instead of running again.
+ * @property {{ request_id: string, at: number }} [patched] - A `patch` changed
+ * this record (worker-force-api §3). Until a real run ends on it, no other
+ * work reads its success (`provenSuccess`).
  * @property {number} schema
  * @property {string} repo_id
  * @property {'verify'|'deploy'|'job'} kind
@@ -1210,7 +1245,7 @@
  * @property {string} script_mode
  * @property {string} script_blob_sha
  * @property {'queued'|'running'|'succeeded'|'failed'|'retry_pending'|'cancelled'} state
- * @property {'user_request'|'deploy_skipped'|'newer_verify'} [cancellation_reason]
+ * @property {'user_request'|'deploy_skipped'|'newer_verify'|'forced_interrupt'} [cancellation_reason] - `forced_interrupt` is a run a forced request ended to go ahead of it (worker-force-api §2); it is never retried automatically.
  * @property {{at: number, pid: number, started_at: number}} [cancel_request] - A person asked to stop this running invocation (pid, started_at bind it). It forbids the automatic script retry and survives settlement as evidence.
  * @property {true} [deploy_evidence_invalid] - Normalization lost evidence needed by deploy cards.
  * @property {import('./deploy-exclusion.js').DeployReceipt} [deploy_exclusion]
@@ -1250,7 +1285,8 @@
  * other record.
  * @property {{ at: number, by: string }|null} dismissed - A human acknowledged
  * this failed row (UI-q0uy §4.6-2). NOT a state transition: the row stays
- * `failed` and auditable, and only the 해결 필요 tally leaves it out.
+ * `failed` and auditable, and only the 해결 필요 tally leaves it out. On a held
+ * row it says a person cleared the last Bead on it ({@link heldWithoutBead}).
  * @property {{ target_at: number, consumed_at: number|null }} [failure_notice] -
  * The once-per-failure conversation mark of a manual operation (UI-jbl1 §3.1):
  * `target_at` is written in the same write that makes the record `failed`,
@@ -1714,6 +1750,22 @@ import {
   failedEventWords,
   failedFiles
 } from './failure-class.js';
+import { provenSuccess } from './force/forced-links.js';
+import { applyForcePatch } from './force/patch.js';
+import {
+  droppedPrMatches,
+  forcedRunId,
+  normalizeDroppedPrs,
+  normalizeForcePatches,
+  normalizeForceRequests,
+  normalizeForcedResult,
+  normalizeForcedSubjects,
+  normalizeProcessUnconfirmed,
+  normalizeReviewWaivers,
+  normalizeUnconfirmedAcceptances,
+  pruneForceRequests
+} from './force/records.js';
+import { isWaivableReviewHold } from './force/review-waiver.js';
 import { foreignHandoffRearmCause } from './foreign-handoff.js';
 import { hubWindowPending } from './hub-attempt.js';
 import { correctHubRetryHistory } from './hub-retry-history.js';
@@ -1731,7 +1783,11 @@ import {
   effectiveProviderHolds,
   providerTargetScope
 } from './provider-holds.js';
-import { createActionHistory, targetKeys } from './queue-actions.js';
+import {
+  createActionHistory,
+  mergeRevocationKeys,
+  targetKeys
+} from './queue-actions.js';
 import {
   RETRY_MAX,
   normalizeRetryState,
@@ -2158,7 +2214,7 @@ export const SESSION_DEFAULTS_MIGRATION_VERSION = 1;
 export const MIN_SLOTS = 1;
 
 /** @type {CompletionPhase[]} */
-const COMPLETION_PHASES = [
+export const COMPLETION_PHASES = [
   'gating',
   'holding',
   'merging',
@@ -2236,6 +2292,48 @@ export const COMPLETION_VERIFY_SUPPRESSED_PHASES = new Set([
 
 /** @type {NonNullable<Attempt['kind']>[]} */
 const ATTEMPT_KINDS = ['implementation', 'review_session', 'retired_kind'];
+
+/*
+ * The closed vocabularies the normalizers below read. They are exported so the
+ * force exit table (`force/exits.js`) is checked against the owner's own list:
+ * a value added here without an exit there fails the suite.
+ */
+
+/** @type {ReadonlyArray<RepoOperation['kind']>} */
+export const REPO_OPERATION_KINDS = Object.freeze(['verify', 'deploy', 'job']);
+
+/** @type {ReadonlyArray<RepoOperation['state']>} */
+export const REPO_OPERATION_STATES = Object.freeze([
+  'queued',
+  'running',
+  'succeeded',
+  'failed',
+  'retry_pending',
+  'cancelled'
+]);
+
+/** @type {ReadonlyArray<NonNullable<RepoOperation['execution_hold']>>} */
+export const REPO_OPERATION_HOLDS = Object.freeze([
+  'cleanup_unconfirmed',
+  'deployment_unconfirmed'
+]);
+
+/** @type {ReadonlyArray<NonNullable<RepoOperation['cancellation_reason']>>} */
+export const REPO_OPERATION_CANCELLATIONS = Object.freeze([
+  'user_request',
+  'deploy_skipped',
+  'newer_verify',
+  'forced_interrupt'
+]);
+
+/** @type {ReadonlyArray<InteractiveSession['kind']>} */
+export const INTERACTIVE_SESSION_KINDS = Object.freeze([
+  'resolve',
+  'inquiry',
+  'external_resume',
+  'session_lane',
+  'spec_authoring'
+]);
 
 /** @type {CompletionOperation['kind'][]} */
 const COMPLETION_OP_KINDS = ['merge_subject', 'retry_cleanup'];
@@ -3328,6 +3426,14 @@ export const TERMINAL_ATTEMPT_STATUSES = new Set([
 ]);
 
 /**
+ * Statuses of an attempt that is not over: the launch has not spawned, it
+ * runs, or a person paused it.
+ *
+ * @type {ReadonlySet<string>}
+ */
+export const OPEN_ATTEMPT_STATUSES = new Set(['pending', 'running', 'paused']);
+
+/**
  * Statuses that RELEASE a serial lane (UI-04vo §2). Deliberately NARROWER than
  * {@link TERMINAL_ATTEMPT_STATUSES}: a `failed`/`orphaned` lineage keeps its
  * lane until it merges-and-cleans or is discarded, so those two are absent
@@ -3782,6 +3888,12 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'resolve_placements',
   'authoring_placements',
   'session_inquiries',
+  'force_requests',
+  'force_patches',
+  'process_unconfirmed',
+  'dropped_prs',
+  'review_waivers',
+  'unconfirmed_acceptances',
   'merge_policy',
   'drift_policy',
   'worker_runner',
@@ -3873,6 +3985,12 @@ function emptyQueue() {
     resolve_placements: {},
     authoring_placements: {},
     session_inquiries: {},
+    force_requests: {},
+    force_patches: [],
+    process_unconfirmed: {},
+    dropped_prs: {},
+    review_waivers: {},
+    unconfirmed_acceptances: {},
     repo_ops_auto_resolve: false,
     repo_ops_opt_out: { verify: false, deploy: false },
     repo_operations: {},
@@ -4261,7 +4379,7 @@ function resolutionDispatchIdentity(input) {
 
 /**
  * @typedef {{bead_id:string,pr_url:string,pr_number:number,target_base:string,head_sha:string}} DirectMergePin
- * @typedef {DirectMergePin & {request_id:string,state:'calling'|'merged'|'base_behind'|'conflict'|'refused',merge_sha:string|null}} DirectMergeRecord
+ * @typedef {DirectMergePin & {request_id:string,state:'calling'|'merged'|'base_behind'|'conflict'|'refused',merge_sha:string|null,reason?:string}} DirectMergeRecord
  */
 
 /**
@@ -5796,13 +5914,9 @@ function normalizeInteractiveSessions(raw) {
       !['bead_id', 'pane_id', 'tmux_session', 'tmux_window'].every(
         (key) => typeof value[key] === 'string' && value[key].trim().length > 0
       ) ||
-      ![
-        'resolve',
-        'inquiry',
-        'external_resume',
-        'session_lane',
-        'spec_authoring'
-      ].includes(/** @type {string} */ (value.kind)) ||
+      !INTERACTIVE_SESSION_KINDS.includes(
+        /** @type {InteractiveSession['kind']} */ (value.kind)
+      ) ||
       (value.provider !== 'claude' &&
         value.provider !== 'codex' &&
         value.provider !== 'agy') ||
@@ -5887,6 +6001,7 @@ function normalizeInteractiveSessions(raw) {
       settled_at: numberOrNull('settled_at'),
       settled_by:
         value.settled_by === 'merged' ||
+        value.settled_by === 'forced' ||
         value.settled_by === 'done' ||
         value.settled_by === 'discard' ||
         value.settled_by === 'bd_closed'
@@ -6502,6 +6617,9 @@ export function makeAttempt(fields) {
         : null,
     ...(auto_resume_refusal ? { auto_resume_refusal } : {}),
     ...(withdrawn ? { withdrawn } : {}),
+    ...(typeof fields.force_request === 'string'
+      ? { force_request: fields.force_request }
+      : {}),
     ...(fields.prerequisite_requests !== undefined
       ? { prerequisite_requests: fields.prerequisite_requests }
       : {}),
@@ -7107,7 +7225,7 @@ export function validSubjectDelivery(prior, success) {
     !!prior.target_sha &&
     prior.subjects.length > 1 &&
     success.kind === 'deploy' &&
-    success.state === 'succeeded' &&
+    provenSuccess(success) &&
     !success.cancel_request &&
     !!success.target_sha &&
     success.repo_id === prior.repo_id &&
@@ -7183,7 +7301,7 @@ export function deployCoversRow(queue, operation_id, bead_id) {
   if (successor?.retry_of !== operation_id) {
     return (
       successor?.kind === 'deploy' &&
-      successor.state === 'succeeded' &&
+      provenSuccess(successor) &&
       !successor.execution_hold &&
       successor.repo_id === operation.repo_id &&
       successor.target_base === operation.target_base
@@ -7233,7 +7351,7 @@ export function deployCoversRow(queue, operation_id, bead_id) {
       return false;
     }
     if (retry.state !== 'failed') {
-      return retry.state === 'succeeded';
+      return provenSuccess(retry);
     }
     seen.add(next_id);
     id = next_id;
@@ -7358,23 +7476,19 @@ function normalizeRepoOperation(value) {
   if (
     !isRecord(value) ||
     value.schema !== 1 ||
-    (value.kind !== 'verify' &&
-      value.kind !== 'deploy' &&
-      value.kind !== 'job') ||
+    !REPO_OPERATION_KINDS.includes(
+      /** @type {RepoOperation['kind']} */ (value.kind)
+    ) ||
     typeof value.repo_id !== 'string' ||
     typeof value.effective_base_sha !== 'string' ||
     typeof value.target_base !== 'string' ||
     typeof value.script_mode !== 'string' ||
     typeof value.script_blob_sha !== 'string' ||
-    ![
-      'queued',
-      'running',
-      'succeeded',
-      'failed',
-      'repairing',
-      'cancelled',
-      'retry_pending'
-    ].includes(String(value.state)) ||
+    // `repairing` is the retired state the read below turns into `failed`.
+    (value.state !== 'repairing' &&
+      !REPO_OPERATION_STATES.includes(
+        /** @type {RepoOperation['state']} */ (value.state)
+      )) ||
     typeof value.attempt_id !== 'string'
   ) {
     return null;
@@ -7466,6 +7580,8 @@ function normalizeRepoOperation(value) {
     }
   }
   const coverage_resumed = coverageResumed(value.coverage_resumed);
+  const forced = normalizeForcedResult(value.forced);
+  const forced_subjects = normalizeForcedSubjects(value.forced_subjects);
   const pr_verifications = Object.fromEntries(
     Object.entries(
       isRecord(value.pr_verifications) ? value.pr_verifications : {}
@@ -7497,7 +7613,7 @@ function normalizeRepoOperation(value) {
   return {
     schema: 1,
     repo_id: value.repo_id,
-    kind: value.kind,
+    kind: /** @type {RepoOperation['kind']} */ (value.kind),
     subjects,
     ...(value.kind === 'deploy' &&
     state === 'running' &&
@@ -7548,8 +7664,11 @@ function normalizeRepoOperation(value) {
     ...((state === 'queued' ||
       state === 'running' ||
       state === 'retry_pending') &&
-    (value.execution_hold === 'cleanup_unconfirmed' ||
-      value.execution_hold === 'deployment_unconfirmed')
+    REPO_OPERATION_HOLDS.includes(
+      /** @type {NonNullable<RepoOperation['execution_hold']>} */ (
+        value.execution_hold
+      )
+    )
       ? {
           execution_hold: /** @type {RepoOperation['execution_hold']} */ (
             value.execution_hold
@@ -7605,9 +7724,11 @@ function normalizeRepoOperation(value) {
     script_blob_sha: value.script_blob_sha.toLowerCase(),
     state: /** @type {RepoOperation['state']} */ (state),
     ...(state === 'cancelled' &&
-    (value.cancellation_reason === 'user_request' ||
-      value.cancellation_reason === 'newer_verify' ||
-      value.cancellation_reason === 'deploy_skipped')
+    REPO_OPERATION_CANCELLATIONS.includes(
+      /** @type {NonNullable<RepoOperation['cancellation_reason']>} */ (
+        value.cancellation_reason
+      )
+    )
       ? {
           cancellation_reason:
             /** @type {RepoOperation['cancellation_reason']} */ (
@@ -7664,6 +7785,21 @@ function normalizeRepoOperation(value) {
       : {}),
     ...(Object.keys(pr_skips).length ? { pr_skips } : {}),
     ...(coverage_resumed ? { coverage_resumed } : {}),
+    ...(forced ? { forced } : {}),
+    ...(Object.keys(forced_subjects).length > 0 ? { forced_subjects } : {}),
+    ...(typeof value.force_request === 'string'
+      ? { force_request: value.force_request }
+      : {}),
+    ...(isRecord(value.patched) &&
+    typeof value.patched.request_id === 'string' &&
+    typeof value.patched.at === 'number'
+      ? {
+          patched: {
+            request_id: value.patched.request_id,
+            at: value.patched.at
+          }
+        }
+      : {}),
     ...(isRecord(value.subject_coverage)
       ? {
           subject_coverage: /** @type {RepoOperation['subject_coverage']} */ (
@@ -7749,7 +7885,8 @@ function postMergeJobIdentity(key, operation, repo_id) {
  */
 function exactPostMergeJobSuccess(operation) {
   return (
-    operation?.state === 'succeeded' &&
+    !!operation &&
+    provenSuccess(operation) &&
     operation.exit_code === 0 &&
     operation.signal === null &&
     operation.failure === null &&
@@ -7823,7 +7960,11 @@ function normalizePostMergeJobs(raw, operations) {
           ? value.at
           : 0,
       replaces,
-      repair
+      repair,
+      ...(value.state === 'applied' &&
+      (value.forced === 'pass' || value.forced === 'skip')
+        ? { forced: value.forced }
+        : {})
     };
   }
   for (const [key, value] of Object.entries(out)) {
@@ -8933,6 +9074,14 @@ function normalizeQueue(raw) {
     }
   }
   q.session_inquiries = normalizeSessionInquiries(raw.session_inquiries);
+  q.force_requests = normalizeForceRequests(raw.force_requests);
+  q.force_patches = normalizeForcePatches(raw.force_patches);
+  q.process_unconfirmed = normalizeProcessUnconfirmed(raw.process_unconfirmed);
+  q.dropped_prs = normalizeDroppedPrs(raw.dropped_prs);
+  q.review_waivers = normalizeReviewWaivers(raw.review_waivers);
+  q.unconfirmed_acceptances = normalizeUnconfirmedAcceptances(
+    raw.unconfirmed_acceptances
+  );
   q.repo_resolutions = normalizeResolutions(raw.repo_resolutions);
   q.resolve_openings = Object.fromEntries(
     Object.entries(
@@ -9099,7 +9248,13 @@ function normalizeQueue(raw) {
             ? { cancelled_at: row.cancelled_at }
             : {}),
           ...deployPressureFields(row),
-          ...(row.failure ? { failure: row.failure } : {})
+          ...(row.failure ? { failure: row.failure } : {}),
+          ...(row.forced === true
+            ? { forced: /** @type {const} */ (true) }
+            : {}),
+          ...(isSha(row.failed_target_sha)
+            ? { failed_target_sha: String(row.failed_target_sha).toLowerCase() }
+            : {})
         });
       }
     }
@@ -9522,6 +9677,171 @@ function insertRunnableMergeEntry(q, entry) {
 }
 
 /**
+ * Give the merge queue a person's own authority over one PR at one commit
+ * (UI-ttvg). The caller has decided the row may take it.
+ *
+ * @param {Queue} next
+ * @param {DirectMergePin} direct
+ * @param {string} id - The authority id the merge is recorded under.
+ * @param {number} at
+ */
+function grantDirectMerge(next, direct, id, at) {
+  const { bead_id, head_sha, target_base } = direct;
+  const intent = next.completion_intents[bead_id];
+  if (intent) {
+    intent.phase = 'merging';
+    intent.subject.head_sha = head_sha;
+    intent.terminal_reason = null;
+    intent.hold = null;
+    intent.auto_resolution = null;
+    intent.paused_resolution = null;
+    delete intent.followup_wait;
+    delete intent.hold_return;
+  }
+  delete next.auto_merge_skips[bead_id];
+  if (next.direct_merges) {
+    delete next.direct_merges[bead_id];
+  }
+  const authority = {
+    source: /** @type {const} */ ('manual'),
+    id,
+    requested_head_sha: head_sha,
+    target_base,
+    granted_at: at,
+    direct
+  };
+  const entry = next.merge_queue.find((item) => item.bead_id === bead_id);
+  if (entry) {
+    entry.authority = authority;
+    delete entry.hold;
+  } else {
+    insertRunnableMergeEntry(next, {
+      bead_id,
+      authority,
+      resolution: null,
+      resolution_rounds: 0,
+      rebase_rounds: 0
+    });
+  }
+}
+
+/**
+ * Move one merged row to `done` with everything the Worker still kept for it
+ * (UI-sdcc). A row only the PR scan knows has no durable entry to carry over.
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ * @param {string} merge_sha
+ * @param {number} at
+ * @returns {boolean}
+ */
+function landPrWaitRow(next, bead_id, merge_sha, at) {
+  const row = next.pr_wait.find((entry) => entry.bead_id === bead_id);
+  const done_entry = row
+    ? normalizeEntry({ ...row, merge_sha, added_at: at })
+    : makeQueueEntry(bead_id, at);
+  if (!done_entry) {
+    return false;
+  }
+  removeFromLanes(next, bead_id);
+  removeVerifyRepairs(next, bead_id);
+  releaseLandedLineageLanes(next, new Set([bead_id]));
+  clearFailureResume(next, bead_id, true);
+  delete next.cleanup_failed[bead_id];
+  delete next.fix_waits[bead_id];
+  delete next.completion_intents[bead_id];
+  delete next.review_waivers[bead_id];
+  next.lineages = next.lineages.filter(
+    (lineage) => lineage.bead_id !== bead_id
+  );
+  for (const attempt of Object.values(next.attempts)) {
+    if (
+      attempt.bead_id === bead_id &&
+      attempt.status === 'retry_wait' &&
+      attempt.retry
+    ) {
+      attempt.retry.next_at = null;
+    }
+  }
+  done_entry.request_origin = next.request_origins[bead_id] ?? null;
+  next.done.push(done_entry);
+  return true;
+}
+
+/**
+ * Take back a deployment asked for by hand that nothing launched yet.
+ *
+ * @param {ManualDeployRequest|undefined} request
+ * @param {number} at
+ * @returns {boolean} False when there is nothing left to take back.
+ */
+function withdrawManualDeploy(request, at) {
+  if (
+    !request ||
+    request.execution_id !== null ||
+    request.failure ||
+    request.cancelled_at !== undefined
+  ) {
+    return false;
+  }
+  request.cancelled_at = at;
+  delete request.resource_wait;
+  return true;
+}
+
+/**
+ * Whether a held operation has no Bead any more: a person cleared the last one
+ * while nobody could say its script was over (worker-force-api §2).
+ *
+ * @param {RepoOperation} operation
+ */
+export function heldWithoutBead(operation) {
+  return !!operation.execution_hold && !!operation.dismissed;
+}
+
+/**
+ * End a repository operation a person settled by hand (worker-force-api §2,
+ * §3), together with everything that would start it again by itself: the
+ * reserved retry, the launch claim and hold, and the repair wait that reruns
+ * it when its fix lands.
+ *
+ * @param {Queue} next
+ * @param {string} operation_id
+ * @param {'failed'|'cancelled'} state
+ * @param {number} at
+ */
+function endRepoOperation(next, operation_id, state, at) {
+  const operation = next.repo_operations[operation_id];
+  operation.state = state;
+  operation.finished_at ??= at;
+  operation.process_identity = null;
+  if (operation.retry?.outcome === 'pending') {
+    operation.retry.outcome = 'not_applicable';
+    operation.retry.blocked_reason = 'user_request';
+  }
+  for (const field of /** @type {const} */ ([
+    'execution_hold',
+    'hold_reason',
+    'deploy_launch_requested_at',
+    'verify_wait_timeout_ms',
+    'verify_wait_attempt_id',
+    'resource_wait',
+    'fix_wait'
+  ])) {
+    delete operation[field];
+  }
+  for (const [key, wait] of Object.entries(next.fix_waits)) {
+    if (
+      key === `repo-op:${operation_id}` ||
+      wait.chain_head === operation_id ||
+      wait.rerun_from_operation_id === operation_id
+    ) {
+      delete next.fix_waits[key];
+    }
+  }
+}
+
+/**
  * Settle every unsettled review session of the given beads as cancelled — the
  * shared half of [취소] and [보관] (UI-d7fy §5.6, UI-sd12 §3.2). The authority
  * those sessions were dispatched under leaves in the same write, and the
@@ -9761,67 +10081,6 @@ function completionSourceForAnchor(
 }
 
 /**
- * Why a person's [완료로 내리기] may not end this `pr_wait` row now, or null
- * when it may (UI-sdcc). The action reads it before its GitHub checks and the
- * store write reads it again on the clone it lands on.
- *
- * @param {Queue} q
- * @param {string} bead_id
- * @param {string} merge_sha - The merge commit the caller re-confirmed.
- * @returns {string|null}
- */
-export function settleMergedRefusal(q, bead_id, merge_sha) {
-  const row = q.pr_wait.find((entry) => entry.bead_id === bead_id);
-  if (!row || row.external) {
-    return 'not_in_pr_wait';
-  }
-  if (!isSha(row.merge_sha)) {
-    return 'merge_sha_missing';
-  }
-  if (!isSha(merge_sha) || row.merge_sha !== merge_sha.toLowerCase()) {
-    return 'merge_sha_changed';
-  }
-  if (!q.cleanup_failed[bead_id]) {
-    return 'cleanup_not_stopped';
-  }
-  if (
-    Object.values(q.attempts).some(
-      (attempt) =>
-        attempt.bead_id === bead_id &&
-        (!TERMINAL_ATTEMPT_STATUSES.has(String(attempt.status)) ||
-          hubWindowPending(attempt))
-    )
-  ) {
-    return 'attempt_running';
-  }
-  if (
-    Object.values(q.repo_operations).some(
-      (operation) =>
-        (operation.state === 'queued' || operation.state === 'running') &&
-        operation.subjects.some((subject) => subject.bead_id === bead_id)
-    )
-  ) {
-    return 'repo_operation_active';
-  }
-  if (
-    Object.values(q.discard_operations).some(
-      (operation) =>
-        operation.bead_id === bead_id && discardOperationActive(operation)
-    )
-  ) {
-    return 'discard_in_progress';
-  }
-  if (
-    Object.values(q.interactive_sessions).some(
-      (record) => record.bead_id === bead_id && record.settled_at === null
-    )
-  ) {
-    return 'conversation_open';
-  }
-  return null;
-}
-
-/**
  * The root's Done transition is also the saga's durable completion receipt.
  * Repair children are not keys in this map, so their own cleanup cannot close
  * the root by accident.
@@ -9897,7 +10156,9 @@ const TERMINAL_TIMELINE_KINDS = Object.freeze(
  * @returns {boolean} Whether this record is a processed terminal (§7).
  */
 function isProcessedTerminalAttempt(attempt) {
-  if (attempt.status === 'failed') {
+  // A `stopped` record waits on the board like a failure does; a person's
+  // forced `clear` is what acknowledges it (worker-force-api §3).
+  if (attempt.status === 'failed' || attempt.status === 'stopped') {
     return typeof attempt.dismissed_at === 'number';
   }
   return PROCESSED_TERMINAL_STATUSES.has(String(attempt.status));
@@ -10244,6 +10505,20 @@ export function createQueueStore(options = {}) {
       )
     );
   }
+  /**
+   * Whether no run of the Bead may start: a person holds it, or a closed
+   * attempt may still have a process in its work folder (worker-force-api §2).
+   *
+   * @param {string} workspace
+   * @param {string} bead_id
+   * @returns {boolean}
+   */
+  function launchBlocked(workspace, bead_id) {
+    return (
+      humanWaitBlocked(workspace, bead_id) ||
+      Object.hasOwn(ensureLoaded(workspace).process_unconfirmed, bead_id)
+    );
+  }
   const randomUUID = options.randomUUID || (() => nodeCrypto.randomUUID());
   const filePathFor = options.filePathFor || queueFilePath;
   const fs = options.fs || nodeFs;
@@ -10271,7 +10546,7 @@ export function createQueueStore(options = {}) {
    * Per-workspace timelines registered by that workspace's attachment.
    *
    * @typedef {{bead_id:string, attempt_id?:string, settled?:boolean}} DoneTransition
-   * @typedef {ReturnType<typeof import('./bead-timeline.js').createBeadTimeline> & {onQueueChange?:(previous:Queue, current:Queue, attempts:Attempt[], done?:DoneTransition)=>void}} WorkspaceTimeline
+   * @typedef {ReturnType<typeof import('./bead-timeline.js').createBeadTimeline> & {onQueueChange?:(previous:Queue, current:Queue, attempts:Attempt[], done?:DoneTransition)=>void, appendRepository?:(fact:{source_event_id:string, operation:string, kind:'force_request', force:import('./bead-timeline.js').TimelineForce})=>{ok:boolean}}} WorkspaceTimeline
    */
   /** @type {Map<string, WorkspaceTimeline>} */
   const timelines = new Map();
@@ -10917,6 +11192,17 @@ export function createQueueStore(options = {}) {
       enumerable: false
     });
     Object.defineProperty(out, 'codex_limit_requests', { enumerable: false });
+    // The force API's own records. The screens read a projection of them.
+    for (const field of [
+      'force_requests',
+      'force_patches',
+      'process_unconfirmed',
+      'dropped_prs',
+      'review_waivers',
+      'unconfirmed_acceptances'
+    ]) {
+      Object.defineProperty(out, field, { enumerable: false });
+    }
     for (const { reservation } of Object.values(q.attempt_failure_resumes)) {
       const failed = reservation && q.attempts[reservation.failed_attempt_id];
       if (failed && failed.status === 'failed') {
@@ -11416,6 +11702,17 @@ export function createQueueStore(options = {}) {
         } else {
           delete next.session_handoffs[id];
         }
+      }
+    }
+    // Every placement path writes through here: a Bead with a waiting seat was
+    // placed again after its PR row was taken down, so the PR may show again.
+    for (const id of Object.keys(next.dropped_prs)) {
+      if (
+        [next.queue, ...next.serial_lanes.map((serial) => serial.entries)].some(
+          (entries) => entries.some((entry) => entry.bead_id === id)
+        )
+      ) {
+        delete next.dropped_prs[id];
       }
     }
     const observe = attempt_settlement_observers.get(keyFor(workspace));
@@ -11998,6 +12295,7 @@ export function createQueueStore(options = {}) {
         : expected_revision;
     },
     humanWaitBlocked,
+    launchBlocked,
     laneLaunches,
     followupBlocked,
 
@@ -13047,6 +13345,36 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Settle conversation records a person forced aside (worker-force-api §2).
+     * The windows stay open: `forced` is read like `merged`, as a record that
+     * no longer owns anything. A shared repository conversation also gives its
+     * group back, or the group would wait for a window nobody settles.
+     *
+     * @param {string} workspace
+     * @param {string[]} keys
+     * @returns {QueueOpResult}
+     */
+    forceSettleConversations(workspace, keys) {
+      return applyUnconditional(workspace, (next) => {
+        const at = now();
+        let changed = false;
+        for (const key of keys) {
+          const record = next.interactive_sessions[key];
+          if (!record || record.settled_at !== null) {
+            continue;
+          }
+          if (record.shared_kind) {
+            finishResolution(next, record, at);
+          }
+          record.settled_at = at;
+          record.settled_by = 'forced';
+          changed = true;
+        }
+        return changed;
+      });
+    },
+
+    /**
      * Persist only active suppression keys and return newly claimed keys.
      * Unchanged judgments do not rewrite the queue or bump its revision.
      *
@@ -13100,6 +13428,198 @@ export function createQueueStore(options = {}) {
      */
     recordTimelineEvent(workspace, input) {
       appendTimeline(workspace, input);
+    },
+
+    /**
+     * Put one forced request on the history of the Bead it belongs to, or on
+     * the repository's when it has none (worker-force-api §5). Unlike
+     * {@link recordTimelineEvent} the caller learns whether the line landed:
+     * the response says so, and nothing about the result changes.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string|null, operation_id: string|null, summary: string, force: import('./bead-timeline.js').TimelineForce }} input
+     * @returns {boolean}
+     */
+    recordForceHistory(workspace, input) {
+      const { bead_id, force } = input;
+      // A request that started a merge has a second line when GitHub turns
+      // that merge down.
+      const seq = `force:${force.request_id}:${force.outcome}`;
+      try {
+        const timeline = timelineFor(workspace);
+        if (bead_id !== null) {
+          return (
+            timeline?.append({
+              bead_id,
+              kind: 'user_action',
+              seq,
+              summary: input.summary,
+              force
+            }).ok === true
+          );
+        }
+        const repository = /** @type {WorkspaceTimeline|null} */ (timeline);
+        return (
+          repository?.appendRepository?.({
+            source_event_id: seq,
+            operation: input.operation_id ?? 'worker-queue',
+            kind: 'force_request',
+            force
+          }).ok === true
+        );
+      } catch (error) {
+        log('force history failed for %s: %s', workspace, errorDetail(error));
+        return false;
+      }
+    },
+
+    /**
+     * Open a forced request's record before anything is done for it
+     * (worker-force-api §1). Refused when the id is already known.
+     *
+     * @param {string} workspace
+     * @param {Pick<import('./force/records.js').ForceRequestRecord, 'request_id'|'digest'|'target'|'bead_id'|'action'|'actor'|'reason'|'pin'|'seen_revision'|'interrupt'|'path'|'value'|'skipped_checks'>} input
+     * @returns {QueueOpResult}
+     */
+    openForceRequest(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        if (Object.hasOwn(next.force_requests, input.request_id)) {
+          return false;
+        }
+        next.force_requests[input.request_id] = {
+          ...input,
+          at: now(),
+          state: 'running',
+          outcome: null,
+          steps: [],
+          failure: null,
+          waiting_for: null,
+          finished_at: null,
+          history: null
+        };
+        return true;
+      });
+    },
+
+    /**
+     * Record one step of a forced request. A step run again replaces its own
+     * line, so a resumed request keeps one line per step.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @param {import('./force/records.js').ForceStep} step
+     * @returns {QueueOpResult}
+     */
+    recordForceStep(workspace, request_id, step) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (!record || record.state === 'done') {
+          return false;
+        }
+        const index = record.steps.findIndex((item) => item.step === step.step);
+        if (index >= 0) {
+          record.steps[index] = step;
+        } else {
+          record.steps.push(step);
+        }
+        return true;
+      });
+    },
+
+    /**
+     * Move a forced request on: wait behind a running execution, start again
+     * after it, or end. A finished request never changes its result; only the
+     * history mark may still be written.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @param {Partial<Pick<import('./force/records.js').ForceRequestRecord, 'state'|'outcome'|'failure'|'waiting_for'|'history'|'notes'|'skipped_checks'|'follow'>>} patch
+     * @returns {QueueOpResult}
+     */
+    updateForceRequest(workspace, request_id, patch) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (
+          !record ||
+          (record.state === 'done' &&
+            Object.keys(patch).some((key) => key !== 'history'))
+        ) {
+          return false;
+        }
+        Object.assign(record, patch);
+        if (patch.state === 'done') {
+          record.waiting_for = null;
+          record.finished_at = now();
+          pruneForceRequests(next.force_requests);
+        }
+        return true;
+      });
+    },
+
+    /**
+     * End a waiting forced request because a newer one on the same target took
+     * its place (worker-force-api §8). The deployment it asked for and nothing
+     * launched yet goes in the same write, or both would deploy.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @returns {QueueOpResult}
+     */
+    supersedeForceRequest(workspace, request_id) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (record?.state !== 'queued') {
+          return false;
+        }
+        const at = now();
+        const run_id = forcedRunId(request_id);
+        withdrawManualDeploy(
+          next.manual_deploy_requests.find((row) => row.request_id === run_id),
+          at
+        );
+        Object.assign(record, {
+          state: 'done',
+          outcome: 'failed',
+          failure: { step: 'queue:wait', reason: 'superseded' },
+          waiting_for: null,
+          finished_at: at
+        });
+        pruneForceRequests(next.force_requests);
+        return true;
+      });
+    },
+
+    /**
+     * Give a request that answered `started` the verdict its merge got later
+     * (worker-force-api §1). A refusal turns the step that queued the merge
+     * into the failed one, so a resend reads what really happened.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @param {{ outcome: 'applied'|'failed', reason: string|null }} verdict
+     * @returns {QueueOpResult}
+     */
+    settleForceFollow(workspace, request_id, verdict) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (!record?.follow) {
+          return false;
+        }
+        delete record.follow;
+        record.outcome = verdict.outcome;
+        if (verdict.reason !== null) {
+          const step = 'merge:pr';
+          record.failure = { step, reason: verdict.reason };
+          // The history has the line of the start. This end gets its own.
+          record.history = null;
+          record.steps = record.steps.map((item) =>
+            item.step === step
+              ? { step, result: 'failed', reason: String(verdict.reason) }
+              : item
+          );
+        }
+        return true;
+      });
     },
 
     /**
@@ -14390,7 +14910,7 @@ export function createQueueStore(options = {}) {
      * record the coordinator must receive before it asks the runner to spawn.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_stage?: 'pre_merge'|'post_merge', verify_turn_required?: boolean, verify_wait_timeout_ms?: number, timeout_mode?: 'progress'|'total', timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, manual_request?: string, retry_of?: string, target?: 'base_only', auto_proceed?: true, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
+     * @param {{ operation_id: string, repo_id: string, kind: 'verify'|'deploy'|'job', subjects: { bead_id: string, merged_sha: string }[], effective_base_sha: string, target_base: string, target_sha?: string, target_tree?: string, verify_head_sha?: string, verify_stage?: 'pre_merge'|'post_merge', verify_turn_required?: boolean, verify_wait_timeout_ms?: number, timeout_mode?: 'progress'|'total', timeout_ms?: number, deploy_worktree?: string, script_object_type?: string, script_path?: string, script_mode: string, script_blob_sha: string, attempt_id?: string, source?: 'automatic'|'manual', manual_run_id?: number, manual_request?: string, retry_of?: string, target?: 'base_only', auto_proceed?: true, force_request?: string, pr_verification?: { bead_id: string, binding: import('./pr-verification-display.js').PrVerificationDisplay } }} input
      * @returns {QueueOpResult}
      */
     ensureRepoOperation(workspace, input) {
@@ -14530,6 +15050,12 @@ export function createQueueStore(options = {}) {
               };
             }
           }
+          if (uncovered.length > 0 && heldWithoutBead(existing)) {
+            // Somebody waits for its result again.
+            existing.subjects = uncovered;
+            existing.dismissed = null;
+            return true;
+          }
           if (existing.state !== 'queued') {
             return true;
           }
@@ -14640,6 +15166,9 @@ export function createQueueStore(options = {}) {
           ...(input.auto_proceed === true
             ? { auto_proceed: /** @type {const} */ (true) }
             : {}),
+          ...(input.force_request
+            ? { force_request: input.force_request }
+            : {}),
           dismissed: null
         };
         return true;
@@ -14697,7 +15226,6 @@ export function createQueueStore(options = {}) {
         if (
           !operation ||
           operation.repo_id !== input.repo_id ||
-          (operation.kind !== 'verify' && operation.kind !== 'deploy') ||
           operation.state !== 'running' ||
           operation.attempt_id !== input.attempt_id ||
           operation.execution_hold ||
@@ -14736,9 +15264,10 @@ export function createQueueStore(options = {}) {
           input.hold_reason.startsWith('cancelled:') &&
           operation.hold_reason === input.hold_reason;
         // A verify whose group end was unconfirmed waits in the cleanup hold;
-        // the later pass that sees the group gone settles it here.
+        // the later pass that sees the group gone settles it here. A job only
+        // carries a cancel request when a forced request ended it.
         const running_verify =
-          operation?.kind === 'verify' &&
+          (operation?.kind === 'verify' || operation?.kind === 'job') &&
           (!operation.execution_hold ||
             (operation.execution_hold === 'cleanup_unconfirmed' &&
               (operation.hold_reason === 'group_exit_unconfirmed' ||
@@ -14827,17 +15356,7 @@ export function createQueueStore(options = {}) {
               row.operation_id === input.operation_id &&
               row.repo_id === input.repo_id
           );
-          if (
-            !request ||
-            request.execution_id !== null ||
-            request.failure ||
-            request.cancelled_at !== undefined
-          ) {
-            return false;
-          }
-          request.cancelled_at = now();
-          delete request.resource_wait;
-          return true;
+          return withdrawManualDeploy(request, now());
         }
         if (
           !operation ||
@@ -15193,6 +15712,8 @@ export function createQueueStore(options = {}) {
         }
         if (operation.state === 'succeeded' || operation.state === 'failed')
           return true;
+        // A real end answers for whatever a patch had put here.
+        delete operation.patched;
         delete operation.deploy_launch_requested_at;
         delete operation.verify_wait_attempt_id;
         operation.exit_code = Number.isInteger(input.exit_code)
@@ -15621,7 +16142,7 @@ export function createQueueStore(options = {}) {
      * Admission has no asynchronous gap and never takes either execution lock.
      *
      * @param {string} workspace
-     * @param {Pick<ManualDeployRequest,'repo_id'|'request_id'|'operation_id'|'placement'>} input
+     * @param {Pick<ManualDeployRequest,'repo_id'|'request_id'|'operation_id'|'placement'|'forced'|'failed_target_sha'>} input
      */
     admitManualDeploy(workspace, input) {
       return applyUnconditional(workspace, (next) => {
@@ -15724,8 +16245,10 @@ export function createQueueStore(options = {}) {
      * @param {string} workspace
      * @param {string} operation_id
      * @param {string} successor_id
+     * @param {boolean} [forced] - The successor held the deploy lock while the
+     * end of this one was unknown, so any hold on it is answered too.
      */
-    coverPendingDeploy(workspace, operation_id, successor_id) {
+    coverPendingDeploy(workspace, operation_id, successor_id, forced = false) {
       return applyUnconditional(workspace, (next) => {
         const row = next.repo_operations[operation_id];
         const success = next.repo_operations[successor_id];
@@ -15736,12 +16259,13 @@ export function createQueueStore(options = {}) {
           row.superseded_by ||
           !['queued', 'retry_pending', 'running'].includes(row.state) ||
           (row.state === 'running' &&
-            row.execution_hold !== 'deployment_unconfirmed') ||
+            row.execution_hold !== 'deployment_unconfirmed' &&
+            !(forced && row.execution_hold)) ||
           row.deploy_launch_requested_at !== undefined ||
           success?.kind !== 'deploy' ||
           success.repo_id !== row.repo_id ||
           success.target_base !== row.target_base ||
-          success.state !== 'succeeded' ||
+          !provenSuccess(success) ||
           success.covered_by ||
           success.exit_code !== 0 ||
           success.signal ||
@@ -15945,7 +16469,13 @@ export function createQueueStore(options = {}) {
     applyPostMergeJob(workspace, input) {
       return applyUnconditional(workspace, (next) => {
         const existing = next.post_merge_jobs[input.key];
-        if (!existing || existing.operation_id !== input.operation_id) {
+        if (
+          !existing ||
+          existing.operation_id !== input.operation_id ||
+          // The key is closed for every Bead, so a success a person wrote into
+          // the record does not close it.
+          next.repo_operations[input.operation_id]?.patched
+        ) {
           return false;
         }
         if (existing.state === 'applied') {
@@ -16241,7 +16771,7 @@ export function createQueueStore(options = {}) {
           !attempt ||
           typeof attempt.attempt_id !== 'string' ||
           typeof attempt.bead_id !== 'string' ||
-          humanWaitBlocked(workspace, attempt.bead_id) ||
+          launchBlocked(workspace, attempt.bead_id) ||
           (attempt.conflict_resolution &&
             attempt.status === 'running' &&
             conflictConversationOwns(
@@ -16595,7 +17125,7 @@ export function createQueueStore(options = {}) {
           (item) => item.bead_id === queue_bead_id
         );
         if (
-          humanWaitBlocked(workspace, subject_bead_id) ||
+          launchBlocked(workspace, subject_bead_id) ||
           conflictConversationOwns(
             workspace,
             next,
@@ -18938,39 +19468,52 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Preserve a failed requested discard as terminal without changing lanes.
+     * Close a discard a person gave up, wherever it stands (worker-force-api
+     * §2). What it already destroyed is not brought back; the record says how
+     * far it went.
      *
      * @param {string} workspace
-     * @param {{ operation_id: string, resume: 'continued'|'gone'|'recycled'|null }} input
-     * @returns {QueueOpResult & { reason?: string }}
+     * @param {{ operation_id: string, resume: 'continued'|'gone'|'recycled'|null, done: string[] }} input
+     * @returns {QueueOpResult}
      */
-    abandonDiscardOperation(workspace, input) {
-      const { operation_id, resume } = input;
-      /** @type {string|null} */
-      let reason = null;
-      const result = applyUnconditional(workspace, (next) => {
-        const current = next.discard_operations[operation_id];
-        if (!current) {
-          reason = 'operation_not_found';
+    forceAbandonDiscardOperation(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const current = next.discard_operations[input.operation_id];
+        if (!current || !discardOperationActive(current)) {
           return false;
         }
-        if (current.phase !== 'requested') {
-          reason = 'phase_not_abandonable';
-          return false;
-        }
-        if (typeof current.last_error !== 'string') {
-          reason = 'operation_not_failed';
-          return false;
-        }
-        next.discard_operations[operation_id] = {
+        const at = now();
+        next.discard_operations[input.operation_id] = {
           ...current,
           phase: 'abandoned',
-          abandoned_at: now(),
-          abandon_resume: resume
+          abandoned_at: at,
+          abandon_resume: input.resume,
+          receipts: {
+            ...current.receipts,
+            forced_abandon: { at, phase: current.phase, done: input.done }
+          }
         };
         return true;
       });
-      return reason === null ? result : { ...result, reason };
+    },
+
+    /**
+     * Say that an attempt's process could not be identified, so no run of the
+     * Bead starts until a person or a confirmed end lifts it.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, attempt_id: string, reason: string }} input
+     * @returns {QueueOpResult}
+     */
+    markProcessUnconfirmed(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        next.process_unconfirmed[input.bead_id] = {
+          attempt_id: input.attempt_id,
+          reason: input.reason,
+          at: now()
+        };
+        return true;
+      });
     },
 
     /**
@@ -19031,6 +19574,526 @@ export function createQueueStore(options = {}) {
           .filter(discardOperationActive)
           .map((operation) => operation.bead_id)
       );
+    },
+
+    /**
+     * Close one attempt a person forced to an end (worker-force-api §2, §3).
+     * The scheduler has already ended or looked for its process; this writes
+     * the `stopped` record and gives back what the attempt held — the waiting
+     * seat, the serial lane, the retry ladder and every automatic
+     * continuation — in one persist. A finished attempt keeps its status.
+     *
+     * `unconfirmed` leaves the mark that keeps a new run out of the work
+     * folder; a close that proved the process gone lifts it.
+     *
+     * @param {string} workspace
+     * @param {{ attempt_id: string, unconfirmed: string|null, patch?: Partial<Attempt> }} input
+     * @returns {QueueOpResult}
+     */
+    forceCloseAttempt(workspace, input) {
+      const { attempt_id, unconfirmed } = input;
+      const prepared = terminalReceiptPatch(workspace, attempt_id, {
+        ...input.patch,
+        status: 'stopped'
+      });
+      const result = applyUnconditional(workspace, (next) => {
+        const cur = next.attempts[attempt_id];
+        if (!cur) {
+          return false;
+        }
+        const { bead_id } = cur;
+        const finished = [
+          'done',
+          'stopped',
+          'discarded',
+          'superseded'
+        ].includes(String(cur.status));
+        next.attempts[attempt_id] = makeAttempt(
+          /** @type {Partial<Attempt> & { attempt_id: string, bead_id: string }} */ ({
+            ...cur,
+            ...(finished
+              ? {}
+              : {
+                  ...prepared.patch,
+                  status: 'stopped',
+                  cause: null,
+                  finished_at: cur.finished_at ?? now(),
+                  auto_resume_refusal: null
+                }),
+            control: null,
+            ...(cur.transport === 'hub' ? { hub_phase: 'closed' } : {}),
+            attempt_id,
+            bead_id
+          })
+        );
+        if (unconfirmed !== null) {
+          next.process_unconfirmed[bead_id] = {
+            attempt_id,
+            reason: unconfirmed,
+            at: now()
+          };
+        } else if (
+          next.process_unconfirmed[bead_id]?.attempt_id === attempt_id
+        ) {
+          delete next.process_unconfirmed[bead_id];
+        }
+        delete next.provider_hold_members[attempt_id];
+        next.auto_resume_pending = next.auto_resume_pending.filter(
+          (entry) => entry.attempt_id !== attempt_id
+        );
+        for (const repair of Object.values(next.verify_repairs)) {
+          if (repair.bead_id === bead_id) {
+            repair.reservation = null;
+          }
+        }
+        if (!isImplementationAttempt(next.attempts[attempt_id])) {
+          return true;
+        }
+        next.queue = next.queue.filter((entry) => entry.bead_id !== bead_id);
+        for (const lane of next.serial_lanes) {
+          lane.entries = lane.entries.filter(
+            (entry) => entry.bead_id !== bead_id
+          );
+        }
+        settleFollowup(next, bead_id, 'cancelled');
+        clearFailureResume(next, bead_id, true);
+        delete next.admission[bead_id];
+        next.lineages = next.lineages.filter(
+          (lineage) => lineage.bead_id !== bead_id
+        );
+        if (!next.pr_wait.some((entry) => entry.bead_id === bead_id)) {
+          rebindLineageLane(next, bead_id, null);
+        }
+        return true;
+      });
+      consumeTerminalReceipts(result, prepared.files, prepared.drain);
+      return result;
+    },
+
+    /**
+     * A person took responsibility for whatever is left in the work folder.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    clearProcessUnconfirmed(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        if (!Object.hasOwn(next.process_unconfirmed, bead_id)) {
+          return false;
+        }
+        delete next.process_unconfirmed[bead_id];
+        return true;
+      });
+    },
+
+    /**
+     * Drop the holds only this workspace knows — an account it could not
+     * resolve, which no probe ever judges (worker-force-api §3) — and give
+     * every attempt that waited on one the receipt a recovery would.
+     *
+     * @param {string} workspace
+     * @param {string} runner
+     * @returns {QueueOpResult}
+     */
+    forceReleaseLocalHold(workspace, runner) {
+      return applyUnconditional(workspace, (next) => {
+        const hold = next.provider_hold[runner];
+        if (!hold) {
+          return false;
+        }
+        for (const target of hold.targets) {
+          for (const attempt_id of target.attempt_ids) {
+            if (
+              heldLimitLeaf(next, attempt_id) ||
+              (next.attempts[attempt_id]?.status === 'paused' &&
+                !next.auto_resume_pending.some(
+                  (entry) => entry.attempt_id === attempt_id
+                ))
+            ) {
+              next.auto_resume_pending.push({
+                attempt_id,
+                generation: hold.generation,
+                account: null,
+                kind: 'provider_outage'
+              });
+            }
+          }
+        }
+        delete next.provider_hold[runner];
+        for (const [bead_id, record] of Object.entries(next.admission)) {
+          if (record.reason === 'provider_gate') {
+            delete next.admission[bead_id];
+          }
+        }
+        return true;
+      });
+    },
+
+    /**
+     * Put a Bead at the front of the parallel lane, out of the serial lane
+     * that would make it wait (worker-force-api §3 `start`). One that waits
+     * nowhere only gives up the lane its lineage holds.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    forceSeatParallel(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        for (const lane of [
+          { entries: next.queue, parallel: true },
+          ...next.serial_lanes
+        ]) {
+          const index = lane.entries.findIndex(
+            (entry) => entry.bead_id === bead_id
+          );
+          if (index >= 0) {
+            const [entry] = lane.entries.splice(index, 1);
+            next.queue.unshift(entry);
+            break;
+          }
+        }
+        rebindLineageLane(next, bead_id, null);
+        return true;
+      });
+    },
+
+    /**
+     * Take one Bead off a repository operation nothing executes right now
+     * (worker-force-api §2). Every other Bead keeps its link and the operation
+     * its place. With nobody left on it a waiting operation is cancelled, and
+     * a failed one is acknowledged so it asks no one for anything. The caller
+     * holds the repository's launch lock and has checked the script itself; a
+     * record that may be starting one is refused here too.
+     *
+     * `unconfirmed` says nobody knows whether the script is over, which a hold
+     * alone says where nobody could look. Such a record loses the Bead and
+     * stays, held, in the way of whatever would run beside it.
+     *
+     * @param {string} workspace
+     * @param {{ operation_id: string, bead_id: string, unconfirmed?: boolean }} input
+     * @returns {QueueOpResult}
+     */
+    detachRepoOperation(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        const left = operation?.subjects.filter(
+          (subject) => subject.bead_id !== input.bead_id
+        );
+        const unconfirmed = input.unconfirmed ?? !!operation?.execution_hold;
+        if (
+          !operation ||
+          !left ||
+          left.length === operation.subjects.length ||
+          (!operation.execution_hold &&
+            !unconfirmed &&
+            (operation.state === 'running' ||
+              operation.deploy_launch_requested_at !== undefined))
+        ) {
+          return false;
+        }
+        if (left.length > 0) {
+          operation.subjects = left;
+          return true;
+        }
+        if (['queued', 'retry_pending', 'running'].includes(operation.state)) {
+          if (unconfirmed) {
+            // The name of an operation without a Bead, as a manual one has it.
+            operation.subjects = [
+              {
+                bead_id: 'manual',
+                merged_sha: operation.subjects[0].merged_sha
+              }
+            ];
+            operation.execution_hold ??= 'cleanup_unconfirmed';
+            operation.hold_reason ??= 'supervisor_lost';
+            operation.dismissed = { at: now(), by: 'force' };
+            return true;
+          }
+          endRepoOperation(next, input.operation_id, 'cancelled', now());
+          operation.cancellation_reason = 'user_request';
+          return true;
+        }
+        if (operation.state === 'failed' && !operation.dismissed) {
+          operation.dismissed = { at: now(), by: 'force' };
+          return true;
+        }
+        return false;
+      });
+    },
+
+    /**
+     * Fix the result of a repository operation for the Beads a person named
+     * (worker-force-api §3 `pass`·`fail`·`skip`). A pass or a skip is written
+     * on those Beads' links only: `state` keeps saying what the script did, so
+     * no other Bead can read a success here. Without `bead_ids` the whole
+     * operation is settled too, and nothing starts it again by itself. A Bead
+     * in `except_bead_ids` gets no mark: it stays on what the script did.
+     *
+     * @param {string} workspace
+     * @param {{ operation_id: string, forced: Omit<import('./force/records.js').ForcedResult, 'at'|'replaced'>, bead_ids?: string[], except_bead_ids?: string[] }} input
+     * @returns {QueueOpResult}
+     */
+    forceRepoOperationResult(workspace, input) {
+      const { operation_id } = input;
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[operation_id];
+        if (!operation) {
+          return false;
+        }
+        const at = now();
+        const { action, request_id } = input.forced;
+        const { except_bead_ids = [] } = input;
+        /** @type {import('./force/records.js').ForcedResult} */
+        const forced = {
+          ...input.forced,
+          at,
+          // A request that goes on after a restart finds its own result.
+          replaced:
+            operation.forced?.request_id === request_id
+              ? operation.forced.replaced
+              : {
+                  state: operation.state,
+                  code: operation.failure?.code ?? operation.hold_reason ?? null
+                }
+        };
+        const bead_ids =
+          input.bead_ids ??
+          operation.subjects
+            .map((subject) => subject.bead_id)
+            .filter((id) => !except_bead_ids.includes(id));
+        for (const bead_id of action === 'skip' ? bead_ids : []) {
+          // A settled failure keeps the skip it always had, which the cleanup
+          // and the coverage of its other Beads read. The forced mark beside
+          // it keeps the shared acceptance from counting on it.
+          const pin = cleanupSkip(next, bead_id, operation.repo_id);
+          if (pin?.operation_id === operation_id) {
+            operation.pr_skips = {
+              ...operation.pr_skips,
+              [bead_id]: { ...pin, at }
+            };
+          }
+        }
+        operation.forced_subjects = {
+          ...operation.forced_subjects,
+          ...Object.fromEntries(bead_ids.map((id) => [id, forced]))
+        };
+        if (input.bead_ids) {
+          return true;
+        }
+        operation.forced = forced;
+        const ended = !['queued', 'retry_pending', 'running'].includes(
+          operation.state
+        );
+        if (action === 'skip') {
+          if (!ended) {
+            endRepoOperation(next, operation_id, 'cancelled', at);
+            operation.cancellation_reason = 'user_request';
+          }
+        } else if (action === 'fail' || !ended) {
+          const code =
+            action === 'fail'
+              ? 'forced_fail'
+              : operation.hold_reason?.startsWith('timeout')
+                ? 'timeout'
+                : 'outcome_unconfirmed';
+          endRepoOperation(next, operation_id, 'failed', at);
+          operation.failure = {
+            code,
+            fingerprint: '',
+            detail: forced.replaced?.code ?? '',
+            interrupted: false
+          };
+          delete operation.cancellation_reason;
+        }
+        if (operation.state === 'failed') {
+          // A Bead left on the failure still has to be asked about it.
+          operation.dismissed =
+            action === 'fail' || except_bead_ids.length > 0
+              ? null
+              : { at, by: 'force' };
+        }
+        if (operation.kind === 'job' && action !== 'fail') {
+          for (const entry of Object.values(next.post_merge_jobs)) {
+            if (
+              entry.operation_id === operation_id &&
+              entry.state === 'intent' &&
+              !entry.replaces &&
+              !entry.repair
+            ) {
+              entry.state = 'applied';
+              entry.at = at;
+              entry.forced = action;
+            }
+          }
+        }
+        return true;
+      });
+    },
+
+    /**
+     * Record a repository operation a person ended (worker-force-api §2, §3).
+     * Its script is known to be over; nothing retries it. `forced_interrupt`
+     * says another forced request ended it to go ahead.
+     *
+     * @param {string} workspace
+     * @param {{ operation_id: string, reason: 'user_request'|'forced_interrupt', exit_code?: number|null, signal?: string|null, log_digest?: string|null, finished_at?: number }} input
+     * @returns {QueueOpResult}
+     */
+    forceCancelRepoOperation(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const operation = next.repo_operations[input.operation_id];
+        if (
+          !operation ||
+          operation.state === 'succeeded' ||
+          (operation.state === 'cancelled' &&
+            operation.cancellation_reason === input.reason)
+        ) {
+          return false;
+        }
+        endRepoOperation(
+          next,
+          input.operation_id,
+          'cancelled',
+          input.finished_at ?? now()
+        );
+        operation.cancellation_reason = input.reason;
+        operation.failure = null;
+        operation.exit_code = input.exit_code ?? operation.exit_code;
+        operation.signal = input.signal ?? operation.signal;
+        operation.log_digest = input.log_digest ?? operation.log_digest;
+        return true;
+      });
+    },
+
+    /**
+     * Give a post-merge job key back to a run a person asked for by name
+     * (worker-force-api §3 job `run`): the one way an applied key runs again.
+     *
+     * @param {string} workspace
+     * @param {{ key: string, operation_id: string, from_operation_id: string }} input
+     * @returns {QueueOpResult}
+     */
+    forcePostMergeJobRun(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const entry = next.post_merge_jobs[input.key];
+        const prior = next.repo_operations[input.from_operation_id];
+        if (
+          !entry ||
+          !prior ||
+          entry.operation_id !== input.from_operation_id ||
+          entry.state === 'superseded' ||
+          entry.replaces ||
+          entry.repair
+        ) {
+          return false;
+        }
+        prior.superseded_by ??= input.operation_id;
+        next.post_merge_jobs[input.key] = {
+          state: 'intent',
+          operation_id: input.operation_id,
+          repo_id: entry.repo_id,
+          at: now(),
+          replaces: null,
+          repair: null
+        };
+        return true;
+      });
+    },
+
+    /**
+     * Put a new value at one path of the queue because a person asked for it
+     * (worker-force-api §3 `patch`). The change and its ledger entry are one
+     * write; a value the normalizer would not keep is not written at all.
+     *
+     * @param {string} workspace
+     * @param {{ request_id: string, actor: import('./force/records.js').ForceActor, reason: string, path: string[], value: unknown }} input
+     * @returns {{ ok: true }|{ ok: false, reason: string }}
+     */
+    forcePatchQueue(workspace, input) {
+      const { force_patches } = ensureLoaded(workspace);
+      if (force_patches.some((row) => row.request_id === input.request_id)) {
+        return { ok: true };
+      }
+      /** @type {ReturnType<typeof applyForcePatch>} */
+      let applied = { ok: false, reason: 'patch_not_written' };
+      applyUnconditional(workspace, (next) => {
+        applied = applyForcePatch(next, normalizeQueue, {
+          ...input,
+          at: now()
+        });
+        return applied.ok;
+      });
+      return applied;
+    },
+
+    /**
+     * Keep the shared acceptance a forced result could not support
+     * (worker-force-api §3), or drop it once real runs did.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {Omit<import('./force/records.js').UnconfirmedAcceptance, 'at'>|null} landing
+     * @returns {QueueOpResult}
+     */
+    setUnconfirmedAcceptance(workspace, bead_id, landing) {
+      return applyUnconditional(workspace, (next) => {
+        if (landing === null) {
+          delete next.unconfirmed_acceptances[bead_id];
+        } else {
+          next.unconfirmed_acceptances[bead_id] = { ...landing, at: now() };
+        }
+        return true;
+      });
+    },
+
+    /**
+     * Empty every place the Worker still keeps one Bead in
+     * (worker-force-api §3 `clear`), after its attempts, conversations and
+     * repository links were ended by their owners. Its closed attempts are
+     * acknowledged so they leave `queue.json` for the Bead's own history.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    forceClearBead(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        const before = clone(next);
+        removePlacement(next, bead_id);
+        removeVerifyRepairs(next, bead_id);
+        for (const field of /** @type {const} */ ([
+          'fix_waits',
+          'completion_intents',
+          'direct_merges',
+          'conversation_refusals',
+          'resolve_placements',
+          'review_waivers',
+          'spec_authoring_launches',
+          'followup_spec_authoring_launches'
+        ])) {
+          if (next[field]) {
+            delete next[field][bead_id];
+          }
+        }
+        next.lineages = next.lineages.filter(
+          (lineage) => lineage.bead_id !== bead_id
+        );
+        for (const attempt of Object.values(next.attempts)) {
+          if (attempt.bead_id !== bead_id) {
+            continue;
+          }
+          if (attempt.status === 'stopped') {
+            attempt.dismissed_at ??= now();
+          }
+          delete next.provider_hold_members[attempt.attempt_id];
+          next.auto_resume_pending = next.auto_resume_pending.filter(
+            (entry) => entry.attempt_id !== attempt.attempt_id
+          );
+        }
+        return !isDeepStrictEqual(before, next);
+      });
     },
 
     /**
@@ -19233,6 +20296,22 @@ export function createQueueStore(options = {}) {
         // brings a shelved item back.
         const shelf = next.merge_shelved[bead_id] || null;
         removeFromLanes(next, bead_id, true);
+        const dropped = next.dropped_prs[bead_id];
+        const { verify_result, started_at } = next.attempts[attempt_id];
+        const delivered = /** @type {{ pr_url?: unknown }|null} */ (
+          verify_result
+        )?.pr_url;
+        if (
+          dropped &&
+          typeof delivered === 'string' &&
+          droppedPrMatches(dropped, delivered) &&
+          (started_at ?? 0) <= dropped.at
+        ) {
+          // A person took this very PR's row down while the run was still
+          // going. Its result is recorded and the row stays down.
+          return true;
+        }
+        delete next.dropped_prs[bead_id];
         if (shelf) {
           next.merge_shelved[bead_id] = shelf;
         }
@@ -19410,10 +20489,9 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * End a merged `pr_wait` row whose cleanup stopped, on a person's
-     * confirmation (UI-sdcc). The caller has already re-confirmed the merge on
-     * GitHub and the remote base; this write re-checks every local refusal on
-     * the clone it lands on so nothing in progress is cut off in between.
+     * End a row whose merge and base containment were just read again
+     * (worker-force-api §3 `settle`). What stood in the way was cleared by the
+     * caller, step by step, before this write.
      *
      * Only the Worker records end here: no verification, deployment, or shared
      * spec result is written, and the worktree and branch stay untouched.
@@ -19422,49 +20500,151 @@ export function createQueueStore(options = {}) {
      * @param {{ bead_id: string, merge_sha: string }} input
      * @returns {QueueOpResult}
      */
-    settleMergedPrWait(workspace, input) {
+    forceSettlePrWait(workspace, input) {
       const { bead_id, merge_sha } = input;
-      /** @type {string|null} */
-      let reason = null;
-      /** @param {Queue} next */
-      const move = (next) => {
-        reason = settleMergedRefusal(next, bead_id, merge_sha);
-        const row = next.pr_wait.find((entry) => entry.bead_id === bead_id);
-        if (reason !== null || !row) {
+      return applyUnconditional(
+        workspace,
+        (next) =>
+          isSha(merge_sha) &&
+          landPrWaitRow(next, bead_id, merge_sha.toLowerCase(), now()),
+        { bead_id, settled: true }
+      );
+    },
+
+    /**
+     * Correct the merge commit a merged row recorded, or recorded none of, with
+     * the one GitHub names (worker-force-api §2). Where its cleanup stands does
+     * not change.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, merge_sha: string }} input
+     * @returns {QueueOpResult}
+     */
+    forceMergeCommit(workspace, input) {
+      return applyUnconditional(workspace, (next) => {
+        const row = next.pr_wait.find((e) => e.bead_id === input.bead_id);
+        if (!row || !isSha(input.merge_sha)) {
           return false;
         }
-        removeFromLanes(next, bead_id);
+        row.merge_sha = input.merge_sha.toLowerCase();
+        return true;
+      });
+    },
+
+    /**
+     * Take a PR row down without finishing its Bead, and remember which PR it
+     * was (worker-force-api §3 `remove`): the PR scan reads the same Bead
+     * again and would draw the row back. The record goes when the Bead is
+     * placed again or names another PR.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, request_id: string, pr_url: string|null, pr_number: number|null }} input
+     * @returns {QueueOpResult}
+     */
+    forceDropPrWait(workspace, input) {
+      const { bead_id, request_id, pr_url, pr_number } = input;
+      return applyUnconditional(workspace, (next) => {
+        next.pr_wait = next.pr_wait.filter((e) => e.bead_id !== bead_id);
+        next.merge_queue = next.merge_queue.filter(
+          (e) => e.bead_id !== bead_id
+        );
+        for (const field of /** @type {const} */ ([
+          'auto_merge_skips',
+          'merge_shelved',
+          'cleanup_failed',
+          'completion_intents',
+          'review_waivers',
+          'fix_waits'
+        ])) {
+          delete next[field][bead_id];
+        }
         removeVerifyRepairs(next, bead_id);
         releaseLandedLineageLanes(next, new Set([bead_id]));
-        clearFailureResume(next, bead_id, true);
-        delete next.cleanup_failed[bead_id];
-        delete next.fix_waits[bead_id];
-        delete next.completion_intents[bead_id];
-        next.lineages = next.lineages.filter(
-          (lineage) => lineage.bead_id !== bead_id
-        );
-        for (const attempt of Object.values(next.attempts)) {
-          if (
-            attempt.bead_id === bead_id &&
-            attempt.status === 'retry_wait' &&
-            attempt.retry
-          ) {
-            attempt.retry.next_at = null;
-          }
+        if (pr_url !== null || pr_number !== null) {
+          next.dropped_prs[bead_id] = {
+            pr_url,
+            pr_number,
+            request_id,
+            at: now()
+          };
         }
-        const done_entry = normalizeEntry({ ...row, added_at: now() });
-        if (!done_entry) {
-          return false;
-        }
-        done_entry.request_origin = next.request_origins[bead_id] ?? null;
-        next.done.push(done_entry);
         return true;
-      };
-      const result = applyUnconditional(workspace, move, {
-        bead_id,
-        settled: true
       });
-      return reason === null ? result : { ...result, reason };
+    },
+
+    /**
+     * Whether a person took this PR's row down and it must stay down. A Bead
+     * that names another PR has a new one, and the record ends there.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, pr_url: string }} seen
+     * @returns {boolean}
+     */
+    prStaysDropped(workspace, seen) {
+      const record = ensureLoaded(workspace).dropped_prs[seen.bead_id];
+      if (!record) {
+        return false;
+      }
+      if (droppedPrMatches(record, seen.pr_url)) {
+        return true;
+      }
+      applyUnconditional(workspace, (next) => {
+        delete next.dropped_prs[seen.bead_id];
+        return true;
+      });
+      return false;
+    },
+
+    /**
+     * Pass the review condition for one commit of one PR (worker-force-api §3
+     * review hold `release`), and give the row back to the merge queue: the
+     * hold and the exclusion a review reason wrote go with it.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, pr_number: number, head_sha: string, request_id: string }} input
+     * @returns {QueueOpResult}
+     */
+    grantReviewWaiver(workspace, input) {
+      const { bead_id, pr_number, head_sha, request_id } = input;
+      return applyUnconditional(workspace, (next) => {
+        next.review_waivers[bead_id] = {
+          pr_number,
+          head_sha: head_sha.toLowerCase(),
+          request_id,
+          at: now()
+        };
+        const entry = next.merge_queue.find((e) => e.bead_id === bead_id);
+        if (entry?.hold && isWaivableReviewHold(entry.hold.reason)) {
+          delete entry.hold;
+        }
+        if (isWaivableReviewHold(next.auto_merge_skips[bead_id]?.reason)) {
+          delete next.auto_merge_skips[bead_id];
+        }
+        return true;
+      });
+    },
+
+    /**
+     * End a review waiver when its PR shows another commit: the person passed
+     * the one they saw, and a branch moved back later is not that decision.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @param {string|null|undefined} head_sha - The head just observed.
+     */
+    expireReviewWaiver(workspace, bead_id, head_sha) {
+      const waiver = ensureLoaded(workspace).review_waivers[bead_id];
+      if (
+        !waiver ||
+        !isSha(head_sha) ||
+        waiver.head_sha === head_sha.toLowerCase()
+      ) {
+        return;
+      }
+      applyUnconditional(workspace, (next) => {
+        delete next.review_waivers[bead_id];
+        return true;
+      });
     },
 
     /**
@@ -19783,112 +20963,99 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Queue a person's forced merge of one PR at one commit
+     * (worker-force-api §3 `merge`). Every hold this store keeps for the row —
+     * the shelf, a yielded or running resolution turn, a verification repair,
+     * a saga about something else — is taken away instead of refused. Only a
+     * merge call already sent to GitHub is left alone: nobody knows yet
+     * whether it landed.
+     *
+     * `seen_revision` is the queue a clicking person looked at. A cancel, a
+     * shelf or another row since then took the click back, and this write does
+     * not give the authority again (ADR UI-xa8m-2). Without a history that
+     * reaches back so far — after a restart — a new click is asked for.
+     *
      * @param {string} workspace
-     * @param {DirectMergePin & {expected_revision:number,external?:boolean}} input
+     * @param {DirectMergePin & { external?: boolean, seen_revision?: number }} input
+     * @returns {QueueOpResult & { authority_id?: string }}
      */
-    enqueueDirectMerge(workspace, input) {
+    forceDirectMerge(workspace, input) {
       const { bead_id, pr_number, pr_url, head_sha, target_base } = input;
+      const { seen_revision } = input;
       const direct = { bead_id, pr_number, pr_url, head_sha, target_base };
-      const current = ensureLoaded(workspace);
-      const existing = current.merge_queue.find(
-        (item) => item.bead_id === bead_id
-      );
-      if (isDeepStrictEqual(existing?.authority?.direct, direct)) {
-        return {
-          ok: true,
-          conflict: false,
-          queue: exportQueue(workspace, current),
-          duplicate: true
-        };
-      }
-      if (
-        !actionRevisionMatches(
-          workspace,
-          input.expected_revision,
-          targetKeys(bead_id)
-        )
-      ) {
-        return {
-          ok: false,
-          conflict: true,
-          queue: exportQueue(workspace, current),
-          reason: 'direct_target_changed'
-        };
-      }
-      return applyMutation(workspace, current.revision, (next) => {
-        const entry = next.merge_queue.find((item) => item.bead_id === bead_id);
-        const intent = next.completion_intents[bead_id];
-        const prior = next.direct_merges?.[bead_id];
-        const row = next.pr_wait.find((item) => item.bead_id === bead_id);
-        if (
-          !isDirectMergePin(direct) ||
-          !enqueueMember(next, bead_id, input.external === true) ||
-          isMergeShelved(next, bead_id) ||
-          hasActiveDiscardOperation(next, bead_id) ||
-          row?.merge_sha ||
-          (row?.pr_url && row.pr_url !== pr_url) ||
-          entry?.resolution ||
-          entry?.continuation_action ||
-          entry?.hold?.base_update ||
-          next.verify_repairs[pr_url]?.reservation ||
-          (prior &&
-            prior.state !== 'refused' &&
-            prior.pr_url === pr_url &&
-            (prior.state === 'calling' ||
-              (prior.head_sha === head_sha &&
-                prior.target_base === target_base))) ||
-          Object.values(next.attempts).some(
-            (a) =>
-              a.bead_id === bead_id &&
-              a.conflict_resolution &&
-              !TERMINAL_ATTEMPT_STATUSES.has(String(a.status))
-          ) ||
-          (intent &&
-            (intent.subject.bead_id !== bead_id ||
-              intent.target_base !== target_base ||
-              intent.subject.pr_url !== pr_url ||
-              intent.subject.merged_sha ||
-              intent.phase === 'completed' ||
-              (intent.active_op && intent.active_op.kind !== 'merge_subject')))
-        ) {
+      /** @type {string|null} */
+      let reason = null;
+      /** @type {string|undefined} */
+      let authority_id;
+      const result = applyUnconditional(workspace, (next) => {
+        if (!isDirectMergePin(direct)) {
+          reason = 'target_changed';
           return false;
         }
-        if (intent) {
-          intent.phase = 'merging';
-          intent.subject.head_sha = head_sha;
-          intent.terminal_reason = null;
-          intent.hold = null;
-          intent.auto_resolution = null;
-          intent.paused_resolution = null;
-          delete intent.followup_wait;
-          delete intent.hold_return;
+        if (!enqueueMember(next, bead_id, input.external === true)) {
+          reason = 'not_in_pr_wait';
+          return false;
         }
-        delete next.auto_merge_skips[bead_id];
-        if (next.direct_merges) {
-          delete next.direct_merges[bead_id];
+        // A request cut off by a restart finds the merge it already queued or
+        // sent, and goes on with that one.
+        const call = next.direct_merges?.[bead_id];
+        const queued = next.merge_queue.find(
+          (entry) => entry.bead_id === bead_id
+        )?.authority;
+        if (call?.state === 'calling') {
+          if (
+            call.pr_url === pr_url &&
+            call.head_sha === head_sha &&
+            call.target_base === target_base
+          ) {
+            authority_id = call.request_id;
+          } else {
+            reason = 'merge_call_unconfirmed';
+          }
+          return false;
         }
-        const authority = {
-          source: /** @type {const} */ ('manual'),
-          id: randomUUID(),
-          requested_head_sha: head_sha,
-          target_base,
-          granted_at: now(),
-          direct
-        };
-        if (entry) {
-          entry.authority = authority;
-          delete entry.hold;
-        } else {
-          insertRunnableMergeEntry(next, {
-            bead_id,
-            authority,
-            resolution: null,
-            resolution_rounds: 0,
-            rebase_rounds: 0
-          });
+        if (queued?.id && isDeepStrictEqual(queued.direct, direct)) {
+          authority_id = queued.id;
+          return false;
         }
+        if (
+          seen_revision !== undefined &&
+          !actionRevisionMatches(
+            workspace,
+            seen_revision,
+            mergeRevocationKeys(bead_id)
+          )
+        ) {
+          reason = 'selection_changed';
+          return false;
+        }
+        delete next.merge_shelved[bead_id];
+        removeVerifyRepairs(next, bead_id);
+        next.merge_queue = next.merge_queue.filter(
+          (entry) => entry.bead_id !== bead_id
+        );
+        const intent = next.completion_intents[bead_id];
+        if (
+          intent &&
+          (intent.subject.bead_id !== bead_id ||
+            intent.target_base !== target_base ||
+            intent.subject.pr_url !== pr_url ||
+            intent.subject.merged_sha ||
+            intent.phase === 'completed')
+        ) {
+          delete next.completion_intents[bead_id];
+        } else if (intent) {
+          intent.active_op = null;
+        }
+        authority_id = randomUUID();
+        grantDirectMerge(next, direct, authority_id, now());
         return true;
       });
+      return {
+        ...result,
+        ...(reason === null ? {} : { reason }),
+        ...(authority_id === undefined ? {} : { authority_id })
+      };
     },
 
     /**
@@ -19918,8 +21085,9 @@ export function createQueueStore(options = {}) {
      * @param {MergeAuthority} authority
      * @param {DirectMergeRecord['state']} state
      * @param {string|null} [merge_sha]
+     * @param {string} [reason] - Why a `refused` merge did not happen.
      */
-    recordDirectMerge(workspace, authority, state, merge_sha = null) {
+    recordDirectMerge(workspace, authority, state, merge_sha = null, reason) {
       return applyUnconditional(workspace, (next) => {
         const pin = authority.direct;
         if (!pin) {
@@ -19952,7 +21120,8 @@ export function createQueueStore(options = {}) {
           ...pin,
           state,
           request_id: authority.id,
-          merge_sha
+          merge_sha,
+          ...(reason ? { reason } : {})
         };
         if (intent && state !== 'refused') {
           intent.merge_head_sha = pin.head_sha;
@@ -19995,37 +21164,6 @@ export function createQueueStore(options = {}) {
         }
         record.state = 'merged';
         record.merge_sha = observed.merge_sha.toLowerCase();
-        return true;
-      });
-    },
-
-    /**
-     * Spend the click and advance the restart cursor in the same queue write.
-     *
-     * @param {string} workspace
-     * @param {number} revision
-     * @param {string} repo
-     * @param {import('./pr-failure-skip.js').FailureSkip} pin
-     */
-    skipPrFailure(workspace, revision, repo, pin) {
-      return applyMutation(workspace, revision, (next) => {
-        const id = pin.bead_id;
-        const op = next.repo_operations[pin.operation_id];
-        if (!op) {
-          return false;
-        }
-        if (!isDeepStrictEqual(cleanupSkip(next, id, repo), pin)) {
-          return false;
-        }
-        const row = next.pr_wait.find((entry) => entry.bead_id === id);
-        if (!row) {
-          return false;
-        }
-        delete next.cleanup_failed[id];
-        if (pin.stage === 'deploy') {
-          row.cleanup_cursor = 'post_merge_jobs';
-        }
-        op.pr_skips = { ...op.pr_skips, [id]: { ...pin, at: now() } };
         return true;
       });
     },
@@ -23825,6 +24963,8 @@ export function createQueueStore(options = {}) {
       const { expected_revision, bead_id, all, keep } = input;
       /** @type {string[]} */
       let cancelled_attempt_ids = [];
+      /** @type {string[]} */
+      let cancelled = [];
       const result = applyMutation(workspace, expected_revision, (next) => {
         const doomed = all
           ? next.merge_queue
@@ -23841,6 +24981,7 @@ export function createQueueStore(options = {}) {
         if (removed.length === 0) {
           return false;
         }
+        cancelled = removed.map((entry) => entry.bead_id);
         const at = now();
         for (const entry of removed) {
           if (entry.authority?.direct) {
@@ -23893,9 +25034,15 @@ export function createQueueStore(options = {}) {
         );
         return true;
       });
-      return result.ok
-        ? { ...result, cancelled_attempt_ids }
-        : { ...result, cancelled_attempt_ids: [] };
+      if (!result.ok) {
+        return { ...result, cancelled_attempt_ids: [] };
+      }
+      action_history.mark(
+        keyFor(workspace),
+        cancelled.map((id) => 'merge_cancel:' + id),
+        result.queue.revision
+      );
+      return { ...result, cancelled_attempt_ids };
     },
 
     /**

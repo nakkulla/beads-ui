@@ -37,7 +37,16 @@ vi.mock('../worker/attach.js', () => ({
   reconcileWorkerRepoOperations: () => Promise.resolve(),
   refreshWorkerExternalPrs: () => Promise.resolve(false),
   resumeWorkerAttempt: vi.fn(() => Promise.resolve({ ok: true })),
-  retryWorkerCleanup: () => Promise.resolve({ ok: true }),
+  forceWorker: vi.fn(() =>
+    Promise.resolve({
+      ok: true,
+      outcome: 'applied',
+      line: '답하지 않은 질문으로 돌아갔습니다',
+      steps: [{ step: 'returned_to_question', result: 'ok' }],
+      failure: null,
+      waiting_for: null
+    })
+  ),
   reviseApproveWorkerBead: () => Promise.resolve({ ok: true }),
   reviseFixWorkerBead: () => Promise.resolve({ ok: true }),
   startWorkerRepoOperationRun: () => Promise.resolve({ ok: true }),
@@ -54,7 +63,8 @@ vi.mock('../worker/attach.js', () => ({
 
 const { setConnWorkspace } = await import('./context.js');
 const { getWorkerRuntime } = await import('../worker/runtime.js');
-const { resumeWorkerAttempt } = await import('../worker/attach.js');
+const { forceWorker, resumeWorkerAttempt } =
+  await import('../worker/attach.js');
 const handlers = await import('./worker-handlers.js');
 const { summarizeQueue } = await import('./queue-summary.js');
 
@@ -303,12 +313,36 @@ describe('parked tile resolution (UI-gjp2 §3.3)', () => {
       'recovery_requires_inquiry'
     ]
   ])(
-    'refuses Worker resume requests for %s recovery with %o',
+    'refuses a resume made on a seen stop of %s recovery with %o',
     async (reason, patch, refusal) => {
-      const reply = await resumeWait(reason, {}, patch);
+      const forced = vi.mocked(forceWorker).mock.calls.length;
+
+      const reply = await resumeWait(reason, { stop_id: 'recovery' }, patch);
 
       expect(reply.payload).toMatchObject({ resumed: false, reason: refusal });
-      expect(inquiry_calls).toEqual([]);
+      expect(vi.mocked(forceWorker).mock.calls).toHaveLength(forced);
+      expect(resumeWorkerAttempt).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each([
+    ['prerequisite', {}],
+    ['unknown', {}],
+    ['authority', { worker_decision: { outcome: { action: 'ask' } } }]
+  ])(
+    'takes a plain resume of a %s recovery with %o back to its question',
+    async (reason, patch) => {
+      const reply = await resumeWait(reason, {}, patch);
+
+      expect(vi.mocked(forceWorker).mock.calls.at(-1)?.[1]).toMatchObject({
+        target: { kind: 'attempt', attempt_id: 'recovery' },
+        action: 'resume'
+      });
+      expect(reply.payload).toMatchObject({
+        resumed: true,
+        reason: null,
+        force: { line: '답하지 않은 질문으로 돌아갔습니다' }
+      });
       expect(resumeWorkerAttempt).not.toHaveBeenCalled();
     }
   );
@@ -368,8 +402,10 @@ describe('parked tile resolution (UI-gjp2 §3.3)', () => {
       reason: 'stop_changed'
     });
 
+    const forced = vi.mocked(forceWorker).mock.calls.length;
     const reply = await resumeWait('authority', { stop_id: 'earlier' });
 
+    expect(vi.mocked(forceWorker).mock.calls).toHaveLength(forced);
     expect(reply.payload).toMatchObject({
       resumed: false,
       reason: 'stop_changed'

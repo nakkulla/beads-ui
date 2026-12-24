@@ -1501,4 +1501,5 @@ test('opens spec authoring without conversation result environment variables', a
   expect(
     open?.some((arg) => /^WORKFLOW_RESULT_(RECORD_VERSION|ROW)=/.test(arg))
   ).toBe(false);
+  expect(open).toContain('BDUI_FORCE_CALLER=conversation');
 });

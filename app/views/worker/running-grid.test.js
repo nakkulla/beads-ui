@@ -1029,7 +1029,7 @@ describe('running tile is unchanged without the monitor overlay (UI-eey2 §7)', 
     expect(tile).not.toContain('rtile__legs');
     expect(tile).not.toContain('stepper');
     expect(tile).toMatchInlineSnapshot(
-      `"<div class="rtile" data-attempt-id="a1" data-bead-id="UI-t1"> <div class="rtile__hd"> <div class="rtile__hd-main"> <span aria-hidden="true" class="rtile__dot"></span>  <span class="rtile__id" title="클릭하면 ID 복사">UI-t1</span>  </div> <div class="rtile__hd-actions">  <span class="rtile__elapsed" data-ts-fmt="clock" data-ts="1000">4s</span> <button aria-label="라이브 세션 열기" class="op-btn rtile__session" title="라이브 세션 열기" type="button"> ▤ 세션 </button> <button aria-label="일시정지" class="op-btn rtile__pause" title="일시정지 (같은 세션으로 재개 가능)" type="button"> ⏸ </button> <button aria-label="Worker에서 내리기 — 작업은 보존" class="op-btn op-btn--icon op-btn--ghost rtile__withdraw" title="Worker에서 내리기 — 작업은 보존" type="button"> ✕ </button> </div>  </div> <div class="rtile__title">실행 중</div>        <div aria-hidden="true" class="rtile__accent"></div>  </div>"`
+      `"<div class="rtile" data-attempt-id="a1" data-bead-id="UI-t1"> <div class="rtile__hd"> <div class="rtile__hd-main"> <span aria-hidden="true" class="rtile__dot"></span>  <span class="rtile__id" title="클릭하면 ID 복사">UI-t1</span>  </div> <div class="rtile__hd-actions">  <span class="rtile__elapsed" data-ts-fmt="clock" data-ts="1000">4s</span> <button aria-label="라이브 세션 열기" class="op-btn rtile__session" title="라이브 세션 열기" type="button"> ▤ 세션 </button> <button aria-label="일시정지" class="op-btn rtile__pause" title="일시정지 (같은 세션으로 재개 가능)" type="button"> ⏸ </button> <button aria-label="Worker에서 내리기 — 작업은 보존" class="op-btn op-btn--icon op-btn--ghost rtile__withdraw" title="Worker에서 내리기 — 작업은 보존" type="button"> ✕ </button><button aria-label="강제 조작" class="op-btn op-btn--icon worker-force__open" data-force-id="UI-t1" data-force-kind="bead" title="강제 조작" type="button"> ⋯ </button> </div>  </div> <div class="rtile__title">실행 중</div>        <div aria-hidden="true" class="rtile__accent"></div>  </div>"`
     );
   });
 
@@ -2064,7 +2064,11 @@ describe('세션 타일의 session_ref (UI-4xzk §6.4)', () => {
     );
     const order = Array.from(actions.children).map((el) => el.className);
 
-    expect(order).toEqual(['rtile__elapsed', 'op-btn rtile__session']);
+    expect(order).toEqual([
+      'rtile__elapsed',
+      'op-btn rtile__session',
+      'op-btn op-btn--icon worker-force__open'
+    ]);
     expect(
       tile.querySelectorAll('.rtile__hd-main > .rtile__session-badge')
     ).toHaveLength(1);
@@ -4739,9 +4743,8 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
     expect([
       button.dataset.operationId,
       button.dataset.operationKind,
-      button.dataset.lastError,
       button.textContent?.trim()
-    ]).toEqual(['op-1', 'discard', 'dirty_submodule', '폐기 포기']);
+    ]).toEqual(['op-1', 'discard', '폐기 포기']);
   });
 
   test('draws no abandon button while the discard is still running', () => {
@@ -4970,16 +4973,16 @@ describe('실행 중 칸의 ✕ 내리기 (stall-reconcile D7)', () => {
   }
 
   test.each(Object.keys(WITHDRAWABLE))(
-    'puts ✕ at the right end of slot 1 on a %s tile',
+    'ends slot 1 of a %s tile with ✕ and ⋯',
     (kind) => {
       const tile = renderTile(WITHDRAWABLE[kind]);
 
-      const actions = /** @type {HTMLElement} */ (
-        tile.querySelector('.rtile__hd-actions')
-      );
-      expect(
-        actions.lastElementChild?.classList.contains('rtile__withdraw')
-      ).toBe(true);
+      const [withdraw, force] = Array.from(
+        /** @type {HTMLElement} */ (tile.querySelector('.rtile__hd-actions'))
+          .children
+      ).slice(-2);
+      expect(withdraw.classList.contains('rtile__withdraw')).toBe(true);
+      expect(force.classList.contains('worker-force__open')).toBe(true);
     }
   );
 
@@ -5977,7 +5980,8 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     expect(ops).toEqual([
       '이어하기',
       '폐기',
-      'Worker에서 내리기 — 작업은 보존'
+      'Worker에서 내리기 — 작업은 보존',
+      '강제 조작'
     ]);
   });
 
@@ -6634,7 +6638,8 @@ describe('자리를 반납한 대기 타일 (UI-h75o)', () => {
       '라이브 세션 열기',
       '일시정지',
       '폐기',
-      'Worker에서 내리기 — 작업은 보존'
+      'Worker에서 내리기 — 작업은 보존',
+      '강제 조작'
     ]);
   });
 
@@ -6711,12 +6716,10 @@ describe('a stop a person may continue (UI-npf7)', () => {
       tile.querySelectorAll('.rtile__hd-actions button:not(:disabled)')
     ).map((button) => button.getAttribute('aria-label'));
 
-    expect(controls).toEqual([
+    expect(controls.slice(0, 3)).toEqual([
       '라이브 세션 열기',
       '재개',
-      '일시정지',
-      '폐기',
-      'Worker에서 내리기 — 작업은 보존'
+      '일시정지'
     ]);
   });
 

@@ -78,7 +78,7 @@ import { createCardHistory } from './card-history.js';
 import {
   deploymentRetryOf,
   settleMergedPrWait,
-  showCleanupResult,
+  showUnsettled,
   skipFailedOperation
 } from './cleanup-retry.js';
 import { openDeferDialog } from './defer-dialog.js';
@@ -94,6 +94,7 @@ import {
   sessionResumeToast,
   sessionWindowText
 } from './external-wait-action.js';
+import { bindForceWindow, forceButton } from './force-window.js';
 import { refreshHumanWaitChecks, runHumanWaitAction } from './human-wait.js';
 import { createIssueSearch } from './issue-search.js';
 import { createLaneCollapse } from './lane-collapse.js';
@@ -113,7 +114,6 @@ import {
 } from './lane-model.js';
 import {
   SERIAL_LANE_LABEL,
-  discardAbandonCompletionMessage,
   discardAbandonConfirmationMessage,
   discardCompletionMessage,
   discardConfirmationMessage,
@@ -1160,7 +1160,8 @@ export function createWorkerView(mount_element, options = {}) {
    * stall-reconcile D7). Like ⏸ it targets one attempt with no confirmation
    * and no CAS. The server ends the runner, keeps the worktree, branch and
    * session, and returns the bead to the candidates; the fanout push redraws.
-   * A refusal surfaces its reason.
+   * What it cannot take off that way it forces, and the shared result line
+   * says what happened (worker-force-api §4).
    *
    * @param {string} attempt_id
    */
@@ -1168,12 +1169,7 @@ export function createWorkerView(mount_element, options = {}) {
     if (!transport || !attempt_id) {
       return;
     }
-    const res = /** @type {any} */ (
-      await transport('worker-attempt-withdraw', { attempt_id })
-    );
-    if (res && res.withdrawn === false && res.reason) {
-      showToast(`내리기 거부: ${res.reason}`, 'error', 2400);
-    }
+    await transport('worker-attempt-withdraw', { attempt_id });
   }
 
   /**
@@ -1328,7 +1324,7 @@ export function createWorkerView(mount_element, options = {}) {
       merge_pending.delete(bead_id);
       doRender();
     }
-    if (!res || res.applied) {
+    if (!res || res.applied || res.force) {
       return;
     }
     if (res.conflict) {
@@ -1378,9 +1374,9 @@ export function createWorkerView(mount_element, options = {}) {
         })
       );
       adopt(res);
-      showCleanupResult(res, !!retry);
+      showUnsettled(res, retry ? '배포 재시도' : '정리 재시도');
     } catch {
-      showCleanupResult(null, !!retry);
+      showUnsettled(null, retry ? '배포 재시도' : '정리 재시도');
     } finally {
       cleanup_pending.delete(bead_id);
       doRender();
@@ -1547,8 +1543,10 @@ export function createWorkerView(mount_element, options = {}) {
 
   /**
    * `[지금 시작]` (UI-q1tg §3.3): 이 행 하나의 대기 진입 유예를 걷고 `▶ 진행`과
-   * 같은 명시적 실행 경로를 민다. CAS가 없다 — 서버가 `added_at`을 비롯한 큐를
-   * 전혀 쓰지 않으므로 되돌릴 durable 변경도, 경합할 revision도 없다.
+   * 같은 명시적 실행 경로를 민다. 그 경로가 이 행을 시작하지 못한다고 답하면
+   * 서버가 강제 `start`로 이어받고(worker-force-api §4), 자리나 차례를 기다리는
+   * 행은 평소 대기로 남는다. 이때 쓰는 변경 대조는 공용 전송이 싣는
+   * `expected_revision`이다.
    *
    * @param {string} bead_id
    */
@@ -1754,6 +1752,9 @@ export function createWorkerView(mount_element, options = {}) {
       );
       adopt(res);
     }
+    if (res?.force) {
+      return;
+    }
     if (res && res.discarded === true) {
       showToast(discardCompletionMessage(res), 'success', 5000);
       return;
@@ -1767,7 +1768,7 @@ export function createWorkerView(mount_element, options = {}) {
       return;
     }
     if (res && !res.conflict) {
-      showToast('폐기 거부: unknown', 'error', 2800);
+      showToast('폐기 결과를 확인하지 못했습니다', 'error', 2800);
     }
   }
 
@@ -1777,7 +1778,7 @@ export function createWorkerView(mount_element, options = {}) {
    *
    * @param {string} bead_id
    * @param {string} operation_id
-   * @param {{ kind?: string, last_error: string }} operation
+   * @param {{ kind?: string }} operation
    */
   async function abandonDiscard(bead_id, operation_id, operation) {
     if (!transport || !bead_id || !operation_id) {
@@ -1807,17 +1808,7 @@ export function createWorkerView(mount_element, options = {}) {
       );
       adopt(res);
     }
-    if (res && res.abandoned === true) {
-      showToast(discardAbandonCompletionMessage(operation), 'success', 5000);
-      return;
-    }
-    if (res && res.reason) {
-      showToast(`폐기 포기 거부: ${res.reason}`, 'error', 2800);
-      return;
-    }
-    if (res && !res.conflict) {
-      showToast('폐기 포기 거부: unknown', 'error', 2800);
-    }
+    showUnsettled(res, '폐기 포기');
   }
 
   /**
@@ -3322,7 +3313,7 @@ export function createWorkerView(mount_element, options = {}) {
           difficulty_filter,
           current_lanes.runnable
         )
-      : ''}`;
+      : ''}${forceButton(null)}`;
   }
   function doRender() {
     if (mount_element.hidden) {
@@ -4416,10 +4407,7 @@ export function createWorkerView(mount_element, options = {}) {
       void abandonDiscard(
         discardAbandonBtn.dataset.beadId || '',
         discardAbandonBtn.dataset.operationId || '',
-        {
-          kind: discardAbandonBtn.dataset.operationKind || '',
-          last_error: discardAbandonBtn.dataset.lastError || ''
-        }
+        { kind: discardAbandonBtn.dataset.operationKind || '' }
       );
       return;
     }
@@ -4499,10 +4487,7 @@ export function createWorkerView(mount_element, options = {}) {
         void abandonDiscard(
           bead_id,
           tile_discard_abandon.dataset.operationId || '',
-          {
-            kind: tile_discard_abandon.dataset.operationKind || '',
-            last_error: tile_discard_abandon.dataset.lastError || ''
-          }
+          { kind: tile_discard_abandon.dataset.operationKind || '' }
         );
       }
       return;
@@ -4730,6 +4715,15 @@ export function createWorkerView(mount_element, options = {}) {
   if (!options.preview) {
     lane_drag.attach(mount_element);
   }
+  bindForceWindow(mount_element, {
+    send: async (type, payload) => {
+      const res = transport ? await transport(type, payload) : null;
+      adopt(res);
+      return res;
+    },
+    roots: () => [{ root_dir: rootDir(), name: '' }],
+    rootOf: rootDir
+  });
   mount_element.addEventListener('click', /** @type {any} */ (onClick));
   mount_element.addEventListener('change', /** @type {any} */ (onChange));
 

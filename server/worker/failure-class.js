@@ -206,6 +206,24 @@ const OUTCOME_REPLACEABLE_CAUSES = new Set([
   'session_parked'
 ]);
 
+/**
+ * Every exact cause the rules above name. The force exit table is checked
+ * against this list (worker-force-api §3), so a cause added to one of these
+ * sets also needs a forced way out.
+ *
+ * @type {ReadonlySet<string>}
+ */
+export const CLASSIFIED_ATTEMPT_CAUSES = new Set(
+  [
+    ...ALWAYS_ENV_CAUSES,
+    ...PATTERN_SENSITIVE_CAUSES,
+    ...NON_ENV_RETRY_CAUSES,
+    ...OUTCOME_REPLACEABLE_CAUSES,
+    ...HUB_TURN_FAILURE_CAUSES,
+    UNKNOWN_CAUSE
+  ].filter((cause) => cause.length > 0)
+);
+
 /** Literal summary used when a runner produced no readable last line (§6). */
 export const NO_RESULT_SUMMARY = 'no_result';
 

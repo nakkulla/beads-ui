@@ -991,6 +991,8 @@ describe('createResolveSession (UI-jw27 §4)', () => {
 
       const args = tmux.calls.find((call) => call[0] === 'open') || [];
       expect(args.length).toBeGreaterThan(0);
+      // With the attempt's id in it, only this mark tells it from the run.
+      expect(args).toContain('BDUI_FORCE_CALLER=conversation');
       if (valid) {
         expect(args).toContain('BDUI_ATTEMPT_ID=original');
         expect(args).toContain(
@@ -2045,9 +2047,10 @@ describe('resolution session launch settings (UI-jbl1 §3.4)', () => {
 
     expect(review).toHaveBeenCalledWith('claude', 'fresh', null);
     const argv = tmux.calls.find((call) => call[0] === 'open') || [];
-    expect(
-      argv.slice(argv.indexOf('--env'), argv.indexOf('--env') + 2)
-    ).toEqual(['--env', 'WORKFLOW_SESSION_REVIEW=' + value]);
+    expect(argv.filter((_arg, index) => argv[index - 1] === '--env')).toEqual([
+      'BDUI_FORCE_CALLER=conversation',
+      'WORKFLOW_SESSION_REVIEW=' + value
+    ]);
   });
 
   test('opens a fresh session on the configured runtime with its flags', async () => {
@@ -2135,6 +2138,9 @@ describe('resolution session launch settings (UI-jbl1 §3.4)', () => {
     });
 
     expect([outcome.launched, outcome.runner]).toEqual([true, 'agy']);
+    expect(tmux.calls.find((call) => call[0] === 'open')).toContain(
+      'BDUI_FORCE_CALLER=conversation'
+    );
     expect(launchedWrapper(tmux)).toContain(
       "exec '/home/.local/bin/agy' '--model' 'gemini-4-neon-high' '--dangerously-skip-permissions' '-i' '이 세션은"
     );

@@ -1206,7 +1206,9 @@ export function createProviderHealth(deps) {
    * @param {number} generation
    * @param {number} since
    * @param {GlobalProviderTarget} live_target
-   * @param {'recovered'|'account_absent'} reason
+   * @param {'recovered'|'account_absent'|'forced'} reason - `forced` is a
+   * person's release (worker-force-api §3): like an absent account it is
+   * history, never a recovery anybody observed.
    */
   async function releaseTarget(runner, generation, since, live_target, reason) {
     /** @type {ReturnType<typeof holds.remove>} */
@@ -1274,7 +1276,9 @@ export function createProviderHealth(deps) {
               attempt_id,
               kind: 'provider_hold_released',
               seq: generation,
-              summary: `${runner} 보류 해제 · account_absent${
+              summary: `${runner} 보류 해제 · ${
+                reason === 'forced' ? '사람이 풂' : reason
+              }${
                 disarmed_ids.includes(attempt_id)
                   ? NO_PROGRESS_RELEASE_SUFFIX
                   : ''
@@ -2306,6 +2310,41 @@ export function createProviderHealth(deps) {
   }
 
   /**
+   * Release a runner's standing holds without a probe because a person asked
+   * (worker-force-api §3). The hold is server-global, so every workspace that
+   * waited on it goes on.
+   *
+   * @param {string} runner
+   * @param {string} [target_id] - One target; every one of the runner's when
+   * absent.
+   * @returns {Promise<{ released: number }>}
+   */
+  async function forceRelease(runner, target_id) {
+    const hold = holds.holds()[runner];
+    /** @type {GlobalProviderTarget[]} */
+    const standing = hold?.targets ?? [];
+    const targets = standing.filter(
+      (target) => target_id === undefined || target.target_id === target_id
+    );
+    for (const target of targets) {
+      const key = targetKey(runner, hold.generation, target.target_id);
+      const entry = timers.get(key);
+      if (entry) {
+        clearTimeoutImpl(entry.timer);
+        timers.delete(key);
+      }
+      await releaseTarget(
+        runner,
+        hold.generation,
+        hold.since,
+        target,
+        'forced'
+      );
+    }
+    return { released: targets.length };
+  }
+
+  /**
    * Arm one workspace's switch-ready timers from its own projection: the
    * switch verdict is that workspace's, so the timer reevaluates it alone.
    *
@@ -2495,6 +2534,7 @@ export function createProviderHealth(deps) {
     },
 
     probeNow,
+    forceRelease,
     probeClaudeReviews,
     probeArgv,
     probeTarget

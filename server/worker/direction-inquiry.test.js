@@ -2195,6 +2195,7 @@ test.each([true, false])(
       tmux.calls
         .find((call) => call[0] === 'open')
         ?.filter((_arg, index, args) => args[index - 1] === '--env') ?? [];
+    expect(env).toContain('BDUI_FORCE_CALLER=conversation');
     expect(env.includes('WORKFLOW_PREREQUISITE_HANDOFF=1')).toBe(enabled);
     expect(env.includes('WORKFLOW_PREREQUISITE_CHECK=1')).toBe(enabled);
     expect(env.filter((arg) => arg.startsWith('WORKFLOW_RESULT_'))).toEqual(

@@ -216,6 +216,97 @@ test('runs the trusted installer in the fresh beads-ui checkout with the origina
   ]);
 });
 
+test('describes each of two installations from its own record until it returns', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  // The host records a wait, then the run, and leaves when told to.
+  fs.writeFileSync(
+    path.join(home, 'bin', 'verification-resources'),
+    `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const run_id = process.argv[process.argv.indexOf('--run-id') + 1];
+const runs = path.join(
+  process.env.HOME,
+  '.local/state/verification-resources/v1/runs'
+);
+fs.mkdirSync(runs, { recursive: true, mode: 0o700 });
+const file = path.join(
+  runs,
+  require('node:crypto')
+    .createHash('sha256')
+    .update('beads-ui\\n' + run_id)
+    .digest('hex') + '.json'
+);
+function publish(state, reason) {
+  const at_ms = Date.now();
+  fs.writeFileSync(
+    file + '.next',
+    JSON.stringify({
+      version: 1, at_ms, workspace: 'beads-ui', run_id, kind: 'install',
+      bead_id: null, attempt_id: null, requested: 1,
+      granted: state === 'running' ? 1 : 0, state, reason,
+      since_ms: at_ms, next_check_ms: null
+    }),
+    { mode: 0o600 }
+  );
+  fs.renameSync(file + '.next', file);
+}
+publish('waiting', fs.readFileSync('reason', 'utf8'));
+setInterval(() => {
+  if (fs.existsSync('leave')) {
+    process.exit(0);
+  }
+  if (fs.existsSync('start')) {
+    publish('running', null);
+  }
+}, 20);
+`,
+    { mode: 0o755 }
+  );
+  const other = path.join(path.dirname(cwd), 'UI-2');
+  fs.cpSync(cwd, other, { recursive: true });
+  const manager = createWorktreeManager({ locks: createLockManager() });
+  const installs = [
+    { path: cwd, reason: 'repo_limit' },
+    { path: other, reason: 'reserved' }
+  ].map(({ path: directory, reason }) => {
+    fs.writeFileSync(path.join(directory, 'reason'), reason);
+    const observe = vi.fn();
+    return {
+      directory,
+      observe,
+      result: manager.installDependencies({ path: directory, observe })
+    };
+  });
+
+  for (const [install, state] of /** @type {const} */ ([
+    [installs[0], { state: 'waiting', reason: 'repo_limit' }],
+    [installs[1], { state: 'waiting', reason: 'reserved' }]
+  ])) {
+    await vi.waitFor(
+      () => expect(install.observe).toHaveBeenLastCalledWith(state),
+      10000
+    );
+  }
+  fs.writeFileSync(path.join(cwd, 'start'), '');
+  await vi.waitFor(
+    () =>
+      expect(installs[0].observe).toHaveBeenLastCalledWith({
+        state: 'running'
+      }),
+    10000
+  );
+  const second = installs[1].observe.mock.lastCall;
+  for (const { directory } of installs) {
+    fs.writeFileSync(path.join(directory, 'leave'), '');
+  }
+  const results = await Promise.all(installs.map(({ result }) => result));
+
+  expect(second).toEqual([{ state: 'waiting', reason: 'reserved' }]);
+  expect(results).toEqual(['ok', 'ok']);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 test('keeps the fresh checkout optional install error visible', async () => {
   const manager = createWorktreeManager({ locks: createLockManager() });
   vi.stubEnv('FAIL_NPM', 'yes');

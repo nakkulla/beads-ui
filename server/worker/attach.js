@@ -88,9 +88,11 @@ import {
 import { exclusionHistory } from './deploy-exclusion.js';
 import { difficultyBead } from './difficulty.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
-import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { createOwnerLiveness } from './external-wait/session-resume.js';
+import { createForceHandler } from './force/handler.js';
+import { unattendedSessions } from './force/request.js';
+import { forceWindow } from './force/window.js';
 import {
   applyForeignBlockerCleanup,
   cachedIssuePrefixFor,
@@ -121,7 +123,6 @@ import { resolutionStatus } from './pr-resolution.js';
 import { createProcessController } from './process-controller.js';
 import { checkProtectedPaths } from './protected-paths.js';
 import { createProviderHealth } from './provider-health.js';
-import { targetKeys } from './queue-actions.js';
 import { emitQueueChanged, onQueueChanged } from './queue-events.js';
 import { createQuickfixLanding } from './quickfix-landing.js';
 import {
@@ -1037,6 +1038,7 @@ export function defaultProbePid(pid) {
  *   repoOperationArchive?: ReturnType<typeof createRepoOperationArchive>,
  *   providerHealth?: ReturnType<typeof createProviderHealth>,
  *   repoOperationMigration?: { run: () => Promise<any> },
+ *   repoOperationDeps?: Partial<Parameters<typeof createRepoOperationCoordinator>[0]>,
  *   runtime_identity?: {source_repo?:unknown,source_sha?:unknown,instance_id?:unknown}|null,
  *   getSubscriberCount?: () => number,
  *   runJson?: typeof runBdJsonProjected,
@@ -1486,7 +1488,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       : {}),
     // The automatic failure conversation of a manual deploy (UI-jbl1 §3.1).
     failureConversation: runtime.failureConversation,
-    runtime_identity: options.runtime_identity
+    runtime_identity: options.runtime_identity,
+    ...options.repoOperationDeps
   });
   const quickfixLanding =
     options.quickfixLanding ||
@@ -2404,11 +2407,16 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         );
       } else {
         const registered = rows.filter((row) => {
-          if (!owned_now.has(row.bead_id)) {
-            return true;
+          if (owned_now.has(row.bead_id)) {
+            excluded.push(row.bead_id);
+            return false;
           }
-          excluded.push(row.bead_id);
-          return false;
+          // A row a person took down stays down until the Bead is placed
+          // again or names another PR (worker-force-api §3 `remove`).
+          return !runtime.queueStore.prStaysDropped(
+            keyFor(workspace_root),
+            row
+          );
         });
         if (excluded.length > 0) {
           // Normal operation, not an anomaly — logged only so the lane's
@@ -3933,6 +3941,13 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
   void att.scheduler.rescanWaiting(key).catch((err) => {
     log('startup waiting rescan failed for %s: %o', key, err);
   });
+  // A forced request saved behind a running script outlives the restart. The
+  // repository operations it waits on were reconciled above.
+  void forceHandlerOf(key)
+    .drain()
+    .catch((err) => {
+      log('startup force requests failed for %s: %o', key, err);
+    });
 }
 
 /**
@@ -5081,91 +5096,18 @@ export async function discardWorkerPr(workspace_root, bead_id) {
 }
 
 /**
- * End one merged `pr_wait` row whose cleanup stopped, on a person's
- * confirmation (UI-sdcc). Missing attachment wiring fails closed.
+ * Discard a PR row that no attempt of the Worker stands behind. Every other
+ * discard is the force handler's (worker-force-api §3).
  *
  * @param {string} workspace_root
- * @param {string} bead_id
- * @returns {Promise<{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }>}
- */
-export async function settleWorkerPrWait(workspace_root, bead_id) {
-  const att = ATTACHMENTS.get(keyFor(workspace_root));
-  if (!att || typeof att.prActions?.settleMerged !== 'function') {
-    return { ok: false, reason: 'no_attachment' };
-  }
-  return att.prActions.settleMerged(bead_id);
-}
-
-/**
- * Retry one human-authorized post-merge cleanup through the canonical PR
- * actions owner. Missing attachment wiring fails closed.
- *
- * @param {string} workspace_root
- * @param {string} bead_id
- * @param {import('./pr-actions.js').CleanupRetryOptions} [options]
- * @returns {Promise<{ ok: boolean, pending?: boolean, step?: string|null, reason?: string|null }>}
- */
-export async function retryWorkerCleanup(workspace_root, bead_id, options) {
-  const att = ATTACHMENTS.get(keyFor(workspace_root));
-  if (!att || typeof att.prActions?.retryCleanup !== 'function') {
-    return { ok: false, reason: 'no_attachment' };
-  }
-  return options
-    ? att.prActions.retryCleanup(bead_id, options)
-    : att.prActions.retryCleanup(bead_id);
-}
-
-/**
- * Start or reuse one durable unified discard operation.
- *
- * @param {string} workspace_root
- * @param {{ bead_id: string, attempt_id?: string|null, operation_id?: string|null, expected_revision: number }} input
+ * @param {{ bead_id: string, expected_revision: number }} input
  */
 export async function discardWorkerBead(workspace_root, input) {
   const att = ATTACHMENTS.get(keyFor(workspace_root));
   if (!att || !att.discardCoordinator) {
     return { ok: false, reason: 'no_attachment' };
   }
-  if (typeof input.operation_id === 'string' && input.operation_id.length > 0) {
-    const queue = getWorkerRuntime().queueStore.snapshot(
-      keyFor(workspace_root)
-    );
-    const operation = queue.discard_operations?.[input.operation_id];
-    if (
-      !operation ||
-      operation.bead_id !== input.bead_id ||
-      !discardOperationActive(operation)
-    ) {
-      return { ok: false, reason: 'operation_not_retryable' };
-    }
-    if (queue.revision !== input.expected_revision) {
-      return { ok: false, conflict: true, reason: 'revision_conflict' };
-    }
-    return att.discardCoordinator.retry(input.operation_id);
-  }
   return att.discardCoordinator.discard(input);
-}
-
-/**
- * Abandon one failed requested discard after confirming its Bead binding.
- *
- * @param {string} workspace_root
- * @param {{ bead_id: string, operation_id: string }} input
- */
-export async function abandonWorkerDiscard(workspace_root, input) {
-  const key = keyFor(workspace_root);
-  const att = ATTACHMENTS.get(key);
-  if (!att || !att.discardCoordinator) {
-    return { ok: false, reason: 'no_attachment' };
-  }
-  const operation =
-    getWorkerRuntime().queueStore.snapshot(key).discard_operations?.[
-      input.operation_id
-    ];
-  if (!operation || operation.bead_id !== input.bead_id) {
-    return { ok: false, reason: 'operation_not_found' };
-  }
-  return att.discardCoordinator.abandon(input.operation_id);
 }
 
 /**
@@ -5207,6 +5149,89 @@ export async function reviseApproveWorkerBead(workspace_root, bead_id) {
     return { ok: false, reason: 'no_attachment' };
   }
   return att.reviseDisposition.approve(bead_id);
+}
+
+/**
+ * One force handler per workspace (worker-force-api §1). Unlike the actions
+ * above it also answers a workspace with no attachment: the exits that only
+ * touch the queue store work there, and one that needs a missing part fails
+ * naming the step. Rebuilt when the runtime's store is.
+ *
+ * @type {Map<string, { store: unknown, handler: import('./force/handler.js').ForceHandler, stop: () => void }>}
+ */
+const FORCE_HANDLERS = new Map();
+
+/** @param {string} key */
+function forceHandlerOf(key) {
+  const runtime = getWorkerRuntime();
+  const store = runtime.queueStore;
+  const cached = FORCE_HANDLERS.get(key);
+  if (cached?.store === store) {
+    return cached.handler;
+  }
+  cached?.stop();
+  const handler = createForceHandler({
+    workspace: key,
+    store,
+    runtime: () => runtime,
+    attachment: () => ATTACHMENTS.get(key) ?? null,
+    // A Worker run of one repository can reach any repository's address.
+    runningSessions: () =>
+      [...new Set([key, ...ATTACHMENTS.keys()])].flatMap((root) =>
+        unattendedSessions(store.snapshot(root))
+      ),
+    ports: () => ({
+      externalPr: (bead_id) => !!runtime.externalPrs.get(key, bead_id),
+      externalWait: (wait_id) => {
+        const record = runtime.externalWait.get(key, wait_id);
+        return 'bead_id' in record ? { bead_id: record.bead_id } : null;
+      }
+    }),
+    notifyChanged: emitQueueChanged
+  });
+  const drain = () => {
+    handler.drain().catch((err) => {
+      log('queued force requests failed for %s: %o', key, err);
+    });
+  };
+  const stop = onQueueChanged((changed) => {
+    if (keyFor(changed) === key) {
+      queueMicrotask(drain);
+    }
+  });
+  FORCE_HANDLERS.set(key, { store, handler, stop });
+  return handler;
+}
+
+/**
+ * Handle one forced request (worker-force-api §1).
+ *
+ * @param {string} workspace_root
+ * @param {unknown} body
+ * @param {'rest'|'ws'} channel
+ * @returns {Promise<import('./force/handler.js').ForceAnswer>}
+ */
+export function forceWorker(workspace_root, body, channel) {
+  return forceHandlerOf(keyFor(workspace_root)).request(body, channel);
+}
+
+/**
+ * What the 강제 조작 창 shows of one workspace (worker-force-api §4): the
+ * operations of one row, or the targets no row is drawn for.
+ *
+ * @param {string} workspace_root
+ * @param {import('./force/window.js').ForceSubject|null} subject
+ */
+export function forceWindowOf(workspace_root, subject) {
+  const workspace = keyFor(workspace_root);
+  return forceWindow(
+    {
+      workspace,
+      runtime: getWorkerRuntime(),
+      att: ATTACHMENTS.get(workspace) ?? null
+    },
+    subject
+  );
 }
 
 /**
@@ -5282,76 +5307,10 @@ export function __resetWorkerAttachmentsForTest() {
   }
   ATTACHMENTS.clear();
   ATTACHMENT_STARTUPS.clear();
+  for (const { stop } of FORCE_HANDLERS.values()) {
+    stop();
+  }
+  FORCE_HANDLERS.clear();
   __resetRecordMigrationPendingForTest();
   unattachedAdmissionCheck = checkUnattachedWorkerAdmission;
-}
-
-/**
- * @param {string} workspace_root
- * @param {import('./queue-store.js').DirectMergePin & {expected_revision:number}} input
- * @returns {Promise<import('./queue-store.js').QueueOpResult & {reason?:string}>}
- */
-export async function enqueueWorkerDirectMerge(workspace_root, input) {
-  const key = keyFor(workspace_root);
-  const store = getWorkerRuntime().queueStore;
-  const att = ATTACHMENTS.get(key);
-  const queue = store.snapshot(key);
-  if (!att?.prActions) {
-    return { ok: false, conflict: false, reason: 'no_attachment', queue };
-  }
-  if (
-    !store.actionRevisionMatches(
-      key,
-      input.expected_revision,
-      targetKeys(input.bead_id)
-    )
-  ) {
-    return {
-      ok: false,
-      conflict: true,
-      queue,
-      reason: 'direct_target_changed'
-    };
-  }
-  if (resolutionStatus(key, queue, input.bead_id)) {
-    return {
-      ok: false,
-      conflict: false,
-      reason: 'resolution_owner_busy',
-      queue
-    };
-  }
-  try {
-    const checked = await att.prActions.directTarget(input);
-    if (resolutionStatus(key, store.snapshot(key), input.bead_id)) {
-      return {
-        ok: false,
-        conflict: true,
-        reason: 'resolution_owner_busy',
-        queue: store.snapshot(key)
-      };
-    }
-    if (!checked.pr) {
-      return {
-        ok: false,
-        conflict: false,
-        reason: checked.error || 'direct_target_changed',
-        queue: store.snapshot(key)
-      };
-    }
-    const result = store.enqueueDirectMerge(key, {
-      ...input,
-      external: checked.external
-    });
-    return result.ok || result.conflict
-      ? result
-      : { ...result, reason: 'direct_target_changed' };
-  } catch {
-    return {
-      ok: false,
-      conflict: false,
-      reason: 'direct_target_unreadable',
-      queue: store.snapshot(key)
-    };
-  }
 }

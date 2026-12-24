@@ -22,6 +22,7 @@
  * the coordinator's exact alignment inside the deploy lock stays the authority,
  * and the worktree is never rewound to M.
  */
+import { forcedPast, provenSuccess } from './force/forced-links.js';
 
 /**
  * Where the post-merge job files live in a tree (UI-i60a §2). The directory's
@@ -58,6 +59,9 @@ export const POST_MERGE_JOB_DIR = 'repo-ops/post-merge.d';
  * @property {boolean} job_retry - A person's authority to re-run an
  * outcome-unknown job (`started` without terminal success). Only a human
  * retry of this step may carry it.
+ * @property {string} [force_request] - The forced request the retry answers
+ * (worker-force-api §1). It is good for one run: a job that already carries it
+ * is not run again.
  * @property {(reason: string, evidence: { log_path?: string, operation_id?: string }) => Promise<T>|T} onFailure
  * - Record the step's stop under `reason`; `log_path` is the failing run's
  * preserved log, when one exists, and `operation_id` the failed job run's
@@ -72,6 +76,7 @@ export const POST_MERGE_JOB_DIR = 'repo-ops/post-merge.d';
  * @property {string} merge_sha
  * @property {string} target_base
  * @property {boolean} job_retry
+ * @property {string} [force_request]
  * @property {string|null} pinned_target - The advanced deploy HEAD a revision
  * was resolved at; null resolves each entry that needs a run.
  * @property {string|null} origin_key - The landed-tree key a resolved revision
@@ -194,7 +199,7 @@ export function postMergeJobOperationMatches(
       operation.script_mode === '100755') &&
     /^[0-9a-f]{40}$/.test(operation.target_sha) &&
     (!success ||
-      (operation.state === 'succeeded' &&
+      (provenSuccess(operation) &&
         operation.exit_code === 0 &&
         operation.signal === null &&
         operation.failure === null &&
@@ -311,6 +316,7 @@ export function createPostMergeJobRunner(deps) {
       merge_sha,
       target_base: expected.base,
       job_retry: input.job_retry === true,
+      force_request: input.force_request,
       pinned_target: null,
       origin_key: null,
       fail,
@@ -498,6 +504,14 @@ export function createPostMergeJobRunner(deps) {
     const predecessor = entry.replaces
       ? snapshot.post_merge_jobs?.[entry.replaces.key] || null
       : null;
+    if (
+      [ledger?.operation_id, ledger?.repair?.operation_id].some((id) =>
+        forcedPast(snapshot.repo_operations?.[id], bead_id)
+      )
+    ) {
+      // A person let this row go on past the job (worker-force-api §3).
+      return null;
+    }
     /** @type {string|null} */
     let supersedes = null;
     if (ledger?.state === 'superseded') {
@@ -598,7 +612,11 @@ export function createPostMergeJobRunner(deps) {
       // human authority to re-record. §2 promises exactly this exit for a
       // refused re-alignment, whose operation is terminally failed while the
       // job itself never started.
-      if (!ctx.job_retry && !never_started) {
+      const retry_spent =
+        ctx.force_request !== undefined &&
+        snapshot.repo_operations?.[ledger.operation_id]?.force_request ===
+          ctx.force_request;
+      if ((!ctx.job_retry || retry_spent) && !never_started) {
         // The effect of an interrupted run is unknown, and guessing either way
         // is worse than stopping: re-running risks a second application, and
         // writing `applied` risks recording one that never happened. The stop
@@ -648,7 +666,8 @@ export function createPostMergeJobRunner(deps) {
       bead_id,
       script_path: `${POST_MERGE_JOB_DIR}/${run_entry.name}`,
       script_mode: run_entry.mode,
-      script_blob_sha: run_entry.object_sha
+      script_blob_sha: run_entry.object_sha,
+      ...(ctx.force_request ? { force_request: ctx.force_request } : {})
     });
     if (prepared.ok !== true || typeof prepared.operation_id !== 'string') {
       return await ctx.fail(

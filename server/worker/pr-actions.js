@@ -45,11 +45,9 @@
  * @import { GithubFailureClass, PrDetail } from './gh.js'
  * @import { GithubWaitPoint } from '../../app/utils/github-wait.js'
  * @import { BaseSyncOutcome } from './base-sync.js'
- * @typedef {{ step: string, operation_id: string, merge_sha: string, target_sha: string, target_base: string }} DeployRetry
- * @typedef {{ expected_target_sha?: string, automatic_retry?: boolean, expected_revision?: number, deploy_retry?: DeployRetry, skip_failure?: import('./pr-failure-skip.js').FailureSkip }} CleanupRetryOptions
+ * @typedef {{ expected_target_sha?: string, automatic_retry?: boolean }} CleanupRetryOptions
  */
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
 import { FOREIGN_HANDOFF_SENTENCES } from '../../app/utils/failure-sentences.js';
 import {
@@ -63,6 +61,8 @@ import { beadDeferLockKey } from './bead-defer.js';
 import { discardOperationActive } from './discard-phase.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { failureTokenSummary, scriptSummary } from './failure-class.js';
+import { forcedPast, provenSuccess } from './force/forced-links.js';
+import { judgeWaivedReview } from './force/review-waiver.js';
 import { foreignHandoffReason } from './foreign-handoff.js';
 import {
   bindForeignTarget,
@@ -87,7 +87,7 @@ import {
 } from './merge-gate.js';
 import { endGithubHold, queuedGithubHold } from './merge-queue.js';
 import { createPostMergeJobRunner } from './post-merge-job.js';
-import { cleanupSkip, stopped } from './pr-failure-skip.js';
+import { stopped } from './pr-failure-skip.js';
 import {
   observedOriginBase,
   prMatchesOrigin,
@@ -96,8 +96,7 @@ import {
 import {
   AUTO_REVERIFY_CANCELLED,
   deployCoversRow,
-  reverifyAuthority,
-  settleMergedRefusal
+  reverifyAuthority
 } from './queue-store.js';
 import {
   checkReceipts,
@@ -136,6 +135,15 @@ const active_landings = new Set();
  * @type {number}
  */
 export const DEFAULT_CLICK_REQUERY_DELAY_MS = 2000;
+
+/**
+ * How long a forced operation lets the merge or cleanup that holds the Bead's
+ * action slot run on, and how often it looks. A cleanup that waits for a
+ * script does not hold the slot this long; the caller stood behind that script
+ * already.
+ */
+const ACTION_SLOT_WAIT_MS = 30_000;
+const ACTION_SLOT_POLL_MS = 100;
 
 /**
  * Gate errors whose permanent GitHub failure names its class as the reason's
@@ -359,7 +367,7 @@ function authoritativeMergeSha(pr) {
  *   resolveBase?: (options?: { force?: boolean }) => Promise<import('./target-base.js').TargetBaseResult>,
  *   resolveVerify?: (pin?: { sha?: string|null, force?: boolean }) => Promise<any>,
  *   runVerify?: (input: any) => Promise<{ ok: boolean, reason: string, exit: number|null, attempts?: { reason: string, log_path?: string }[] }>,
- *   repoOperations?: { ensureVerify: (candidate: any) => Promise<any>, ensureDeploy: (subject: any) => Promise<any>, waitForTerminal: (operation_id: string, options?: any) => Promise<any>, waitForDeployTerminal: (operation_id: string, input: any) => Promise<any>, verifyReceipt: (operation_id: string, head_sha: string) => any, hasConfig: (sha: string, options?: { current_target_base?: boolean }) => Promise<any>, findExactDeployOperation: (subject: any) => Promise<any>, findCleanupVerifyOperation?: (subject: { target_base: string, bead_id: string, merged_sha: string }) => Promise<{ operation_id: string, head_sha: string|null, state: string, timeout_ms: number|null }|null>, deploymentEvidence: (operation_id: string, subject: any) => Promise<any>, eligibleJobHead?: (input: { target_base: string, merge_sha: string }) => Promise<string|null>, prepareJob?: (input: any) => Promise<any>, launchJob?: (input: { operation_id: string }) => Promise<any>, reconcileJob?: (operation_id: string) => Promise<any>, waitForJobTerminal?: (operation_id: string, input?: any) => Promise<any> },
+ *   repoOperations?: { ensureVerify: (candidate: any) => Promise<any>, ensureDeploy: (subject: any) => Promise<any>, waitForTerminal: (operation_id: string, options?: any) => Promise<any>, waitForDeployTerminal: (operation_id: string, input: any) => Promise<any>, verifyReceipt: (operation_id: string, head_sha: string, bead_id?: string) => any, hasConfig: (sha: string, options?: { current_target_base?: boolean }) => Promise<any>, findExactDeployOperation: (subject: any) => Promise<any>, findCleanupVerifyOperation?: (subject: { target_base: string, bead_id: string, merged_sha: string }) => Promise<{ operation_id: string, head_sha: string|null, state: string, timeout_ms: number|null }|null>, deploymentEvidence: (operation_id: string, subject: any) => Promise<any>, eligibleJobHead?: (input: { target_base: string, merge_sha: string }) => Promise<string|null>, prepareJob?: (input: any) => Promise<any>, launchJob?: (input: { operation_id: string }) => Promise<any>, reconcileJob?: (operation_id: string) => Promise<any>, waitForJobTerminal?: (operation_id: string, input?: any) => Promise<any> },
  *   notifyChanged?: (workspace: string) => void,
  *   notify?: { mergeCompleted: (input: { bead_id: string, pr_url?: string|null, repo?: string|null }) => Promise<void>, needsHuman?: (input: any) => Promise<void> },
  *   requeryDelayMs?: number,
@@ -1345,18 +1353,27 @@ export function createPrActions(deps) {
       () => receiptGateStateOf(metadata, bead_id, head_sha, tracked),
       context
     );
-    const review_receipt_state = await duringStage(
+    const review_receipt_state = judgeWaivedReview(
+      deps.store,
+      workspace,
       bead_id,
-      'review_receipt',
-      () =>
-        reviewReceiptState(
-          issue,
-          head_sha,
-          tracked,
-          workspace,
-          deps.resolveShared
-        ),
-      context
+      {
+        pr_number: deps.observations.get(workspace, bead_id)?.pr?.number,
+        head_sha
+      },
+      await duringStage(
+        bead_id,
+        'review_receipt',
+        () =>
+          reviewReceiptState(
+            issue,
+            head_sha,
+            tracked,
+            workspace,
+            deps.resolveShared
+          ),
+        context
+      )
     );
     return {
       authority_unreadable: false,
@@ -2954,7 +2971,7 @@ export function createPrActions(deps) {
    *
    * @param {string} bead_id
    * @param {any} row - The `pr_wait` row, for the cursor-recorded merge sha.
-   * @param {{ base_sync: BaseSyncOutcome|null, job_retry: boolean }} options
+   * @param {{ base_sync: BaseSyncOutcome|null, job_retry: boolean, force_request?: string }} options
    * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, base_sync: BaseSyncOutcome|null }|null>}
    */
   async function runPostMergeJobs(bead_id, row, options) {
@@ -2976,6 +2993,9 @@ export function createPrActions(deps) {
       bead_id,
       merge_sha,
       job_retry: options.job_retry === true,
+      ...(options.force_request
+        ? { force_request: options.force_request }
+        : {}),
       resolveTargetBase: () =>
         expectedBaseFor(deps.store.snapshot(workspace), bead_id),
       onFailure: (reason, evidence) =>
@@ -3016,13 +3036,15 @@ export function createPrActions(deps) {
    * @param {{ state: 'none' }|{ state: 'invalid', reason: string }|{ state: 'ok', target: import('./foreign-target.js').ForeignPrTarget }|null} [foreign_judged]
    * - The foreign target judgment the calling action already re-read at its
    * entry (UI-k467 §3.1); null makes this closure, as a resume entry, re-read.
+   * @param {string} [force_request] - As in {@link runCleanup}, for its jobs.
    * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, base_sync: BaseSyncOutcome|null }>}
    */
   async function closeCoveredRow(
     bead_id,
     resume_failure = false,
     job_retry_authorized = false,
-    foreign_judged = null
+    foreign_judged = null,
+    force_request
   ) {
     const q = deps.store.snapshot(workspace);
     const row = q.pr_wait.find(
@@ -3122,7 +3144,8 @@ export function createPrActions(deps) {
         // coordinator replay of an interrupted row carries no such authority
         // and must terminate instead.
         job_retry:
-          job_retry_authorized === true && resume_step === 'post_merge_jobs'
+          job_retry_authorized === true && resume_step === 'post_merge_jobs',
+        force_request
       });
       if (jobs !== null) {
         return jobs;
@@ -3266,6 +3289,23 @@ export function createPrActions(deps) {
         shared_subjects.delete(bead_id);
       } catch (error) {
         log('shared acceptance unavailable for %s: %o', bead_id, error);
+        if (
+          Object.values(
+            deps.store.snapshot(workspace).repo_operations || {}
+          ).some((operation) => forcedPast(operation, bead_id))
+        ) {
+          // A person finished this landing on a result no script gave
+          // (worker-force-api §3). The Bead closes; the shared acceptance
+          // stays open until real runs answer for the commit.
+          deps.store.setUnconfirmedAcceptance(workspace, bead_id, {
+            landing: row.merge_sha,
+            pr_url: row.pr_url ?? null,
+            target_sha: row.cleanup_target_sha ?? null,
+            head_sha: row.cleanup_head_sha ?? null
+          });
+          shared_subjects.delete(bead_id);
+          return settleClosedRow(bead_id, row);
+        }
         return failCleanup(
           bead_id,
           'parent_close',
@@ -3275,6 +3315,17 @@ export function createPrActions(deps) {
         );
       }
     }
+    return settleClosedRow(bead_id, row);
+  }
+
+  /**
+   * Move a row whose Bead is closed out of the lane.
+   *
+   * @param {string} bead_id
+   * @param {any} row
+   * @returns {Promise<{ ok: boolean, step: string|null, reason: string|null, base_sync: BaseSyncOutcome|null }>}
+   */
+  async function settleClosedRow(bead_id, row) {
     if (external && typeof external.drop === 'function') {
       try {
         external.drop(workspace, bead_id);
@@ -3318,8 +3369,12 @@ export function createPrActions(deps) {
    * @param {{ base_ref?: string|null, head_ref?: string|null, pr_url?: string|null, merge_sha?: string|null, target_base?: string|null, verify_operation_id?: string|null, verified_base_sha?: string, verified_head_sha?: string }} [refs]
    * - What the click-time gate observed on GitHub (UI-7agi §3). Load-bearing
    * for an external PR, which has no attempt to read a target base from.
-   * @param {{ retry_authorized?: boolean, automatic_retry?: boolean, settled_verify?: string, expected_target_sha?: string }} [options]
-   * - `retry_authorized`: a person's cleanup retry of a `repo_operations` stop
+   * @param {{ retry_authorized?: boolean, automatic_retry?: boolean, settled_verify?: string, expected_target_sha?: string, force_request?: string, failed_target_sha?: string|null }} [options]
+   * - `force_request`: the forced request this run answers, written on every
+   * operation it creates (worker-force-api §3). `failed_target_sha`: the commit
+   * of the deployment it runs again; a base that no longer contains it was
+   * taken back or replaced, and is not deployed.
+   * `retry_authorized`: a person's cleanup retry of a `repo_operations` stop
    * (UI-btsr §3.1). Only {@link retryCleanupLocked} passes it; it lets that
    * step's verify and deploy record one new run of a failed operation instead
    * of adopting it. `settled_verify`: the cleanup verify a boot resume already
@@ -3329,10 +3384,15 @@ export function createPrActions(deps) {
    * when the synced base tip is no longer the failed deploy's target, and
    * as `target_moved` or `repo_operation_busy` when the coordinator's last
    * check before the launch refuses it.
-   * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, base_sync: BaseSyncOutcome|null }>}
+   * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, base_sync: BaseSyncOutcome|null, deploy_opted_out?: boolean }>}
+   * - `deploy_opted_out` when it went on without the deployment because this
+   * workspace turned deployment off.
    */
   async function runCleanup(bead_id, refs = {}, options = {}) {
     const retry_authorized = options.retry_authorized === true;
+    const forced_run = options.force_request
+      ? { force_request: options.force_request }
+      : {};
     const automatic_retry =
       options.automatic_retry === true ||
       typeof options.expected_target_sha === 'string';
@@ -3492,6 +3552,29 @@ export function createPrActions(deps) {
           base_sync
         };
       }
+      if (options.failed_target_sha) {
+        const covers_failed = await deps.gitRun(
+          [
+            'merge-base',
+            '--is-ancestor',
+            options.failed_target_sha,
+            synced.sha
+          ],
+          { cwd: repo }
+        );
+        if (covers_failed.code !== 0) {
+          // Nothing started; the failure it would rerun stays the row's record.
+          return {
+            ok: false,
+            step: 'repo_operations',
+            reason:
+              covers_failed.code === 1
+                ? 'deployment_target_not_covering_failed'
+                : 'deployment_candidate_ancestry_check_failed',
+            base_sync
+          };
+        }
+      }
       const covers_merge = await deps.gitRun(
         ['merge-base', '--is-ancestor', merge_sha, synced.sha],
         { cwd: repo }
@@ -3577,6 +3660,16 @@ export function createPrActions(deps) {
         );
         const skip_verify = Object.entries(q.repo_operations || {}).some(
           ([id, op]) => {
+            if (
+              op.kind === 'verify' &&
+              op.verify_stage !== 'pre_merge' &&
+              op.target_sha === merge_sha &&
+              forcedPast(op, bead_id)
+            ) {
+              // A person let this Bead go on past its verification
+              // (worker-force-api §3).
+              return true;
+            }
             const pin = op.pr_skips?.[bead_id];
             return (
               pin &&
@@ -3640,7 +3733,8 @@ export function createPrActions(deps) {
             typeof options.settled_verify === 'string'
               ? repo_operations.verifyReceipt(
                   options.settled_verify,
-                  verified_head_sha
+                  verified_head_sha,
+                  bead_id
                 )
               : null;
           if (
@@ -3653,7 +3747,7 @@ export function createPrActions(deps) {
                 ? Object.entries(q.repo_operations).find(
                     ([, op]) =>
                       op.kind === 'verify' &&
-                      op.state === 'succeeded' &&
+                      provenSuccess(op) &&
                       op.repo_id === repo &&
                       op.target_base === target_base &&
                       op.effective_base_sha ===
@@ -3695,7 +3789,8 @@ export function createPrActions(deps) {
                       retry_authorized: true,
                       on_retry_recorded: () => resumeRetriedRow(bead_id)
                     }
-                  : {})
+                  : {}),
+                ...forced_run
               });
               if (!verified.ok) {
                 return failCleanup(
@@ -3714,12 +3809,14 @@ export function createPrActions(deps) {
                     verified.operation_id,
                     {
                       head_sha: verified_head_sha,
+                      bead_id,
                       timeout_ms: verified.timeout_ms
                     }
                   )) ||
                   repo_operations.verifyReceipt(
                     verified.operation_id,
-                    verified_head_sha
+                    verified_head_sha,
+                    bead_id
                   );
                 if (!receipt || receipt.state !== 'succeeded') {
                   if (
@@ -3756,7 +3853,6 @@ export function createPrActions(deps) {
         // that tip's `retry_of` successor in the same chain even after the
         // base moved on (dotfiles-rnyd9 `condition_wait_deploy_recheck`); a
         // newer base SHA would start a separate record and a fresh deadline.
-        // A card retry of a recorded deployment has its own pinned entry.
         const wait_target = retry_authorized
           ? null
           : conditionWaitTargetOf(bead_id, target_base);
@@ -3765,6 +3861,7 @@ export function createPrActions(deps) {
           target_sha: wait_target ?? synced.sha,
           subjects: [{ bead_id, merged_sha: merge_sha }],
           ...(retry_authorized ? { retry_authorized: true } : {}),
+          ...forced_run,
           ...(automatic_retry ? { automatic_retry: true } : {}),
           // A `자동 진행` rerun's pin (UI-19sj §3.2): the coordinator checks
           // the tip again under its lock and refuses to queue the run.
@@ -3818,7 +3915,8 @@ export function createPrActions(deps) {
         }
         return {
           ...(await closeCoveredRow(bead_id, false, false, foreign)),
-          base_sync
+          base_sync,
+          ...(deployed.opted_out ? { deploy_opted_out: true } : {})
         };
       }
       // A base that declares no `repo-ops/config.toml` has nothing to verify
@@ -3852,6 +3950,7 @@ export function createPrActions(deps) {
       {
         target_base,
         merged_sha: merge_sha,
+        link_bead_id: bead_id,
         timeout_ms: deployed.timeout_ms
       }
     );
@@ -4094,11 +4193,13 @@ export function createPrActions(deps) {
         const receipt =
           (await repo_operations.waitForTerminal(verified.operation_id, {
             head_sha: verified_head_sha,
+            bead_id,
             timeout_ms: verified.timeout_ms
           })) ||
           repo_operations.verifyReceipt(
             verified.operation_id,
-            verified_head_sha
+            verified_head_sha,
+            bead_id
           );
         if (!receipt || receipt.state !== 'succeeded') {
           return failCleanup(
@@ -4513,7 +4614,73 @@ export function createPrActions(deps) {
     }
   }
 
-  deps.scheduler?.onConditionRecheck?.(recheckConditionWaits);
+  let rejudging_acceptances = false;
+
+  /**
+   * Judge the shared acceptances a forced result left open again, once a real
+   * verification or deployment ended after them (worker-force-api §3). Nothing
+   * is run or closed here; the Beads were finished long ago.
+   *
+   * @param {string} target_workspace
+   */
+  async function rejudgeAcceptances(target_workspace) {
+    const queue = /** @type {Queue} */ (deps.store.snapshot(workspace));
+    const open = Object.entries(queue.unconfirmed_acceptances ?? {});
+    if (
+      target_workspace !== workspace ||
+      rejudging_acceptances ||
+      open.length === 0
+    ) {
+      return;
+    }
+    const newest = Math.max(
+      ...Object.values(queue.repo_operations)
+        .filter(provenSuccess)
+        .map((operation) => operation.finished_at ?? 0)
+    );
+    rejudging_acceptances = true;
+    try {
+      for (const [bead_id, pending] of open) {
+        if (newest <= pending.at) {
+          continue;
+        }
+        try {
+          const issue = await deps.bd.readIssue?.(bead_id);
+          await finishSharedSpec(
+            workspace,
+            issue,
+            async (work, base, foreign) =>
+              completedSharedEvidence(issue?.metadata, pending.landing) ||
+              sharedLandingEvidence({
+                work,
+                base,
+                foreign,
+                bead_id,
+                queue: deps.store.snapshot(workspace),
+                landing: pending.landing,
+                pr_url: pending.pr_url,
+                target_sha: pending.target_sha,
+                head_sha: pending.head_sha,
+                operations: repo_operations,
+                gitRun: deps.gitRun,
+                resolveRepoOps,
+                covering: true
+              })
+          );
+          deps.store.setUnconfirmedAcceptance(workspace, bead_id, null);
+        } catch (error) {
+          log('shared acceptance still open for %s: %o', bead_id, error);
+        }
+      }
+    } finally {
+      rejudging_acceptances = false;
+    }
+  }
+
+  deps.scheduler?.onConditionRecheck?.(async (target_workspace) => {
+    await recheckConditionWaits(target_workspace);
+    await rejudgeAcceptances(target_workspace);
+  });
 
   // -------------------------------------------------------------------------
   // Actions.
@@ -4892,7 +5059,13 @@ export function createPrActions(deps) {
         };
       }
       const reason = checked.error || 'direct_target_changed';
-      deps.store.recordDirectMerge(workspace, authority, 'refused');
+      deps.store.recordDirectMerge(
+        workspace,
+        authority,
+        'refused',
+        null,
+        reason
+      );
       return refuse(reason);
     }
     const { pr, target } = checked;
@@ -5816,7 +5989,9 @@ export function createPrActions(deps) {
             verification.direct,
             merged.reason === 'base_behind' || merged.reason === 'conflict'
               ? merged.reason
-              : 'refused'
+              : 'refused',
+            null,
+            'merge_failed:' + merged.reason
           );
           return refuse('merge_failed:' + merged.reason);
         }
@@ -6515,6 +6690,7 @@ export function createPrActions(deps) {
                 {
                   target_base: expected.base,
                   merged_sha: row.merge_sha,
+                  link_bead_id: row.bead_id,
                   timeout_ms: exact.timeout_ms
                 }
               );
@@ -6569,11 +6745,16 @@ export function createPrActions(deps) {
               const receipt =
                 (await operations.waitForTerminal(verify.operation_id, {
                   head_sha: verify.head_sha,
+                  bead_id: row.bead_id,
                   ...(verify.timeout_ms !== null
                     ? { timeout_ms: verify.timeout_ms }
                     : {})
                 })) ||
-                operations.verifyReceipt(verify.operation_id, verify.head_sha);
+                operations.verifyReceipt(
+                  verify.operation_id,
+                  verify.head_sha,
+                  row.bead_id
+                );
               if (receipt?.state === 'failed') {
                 const direct = queue.direct_merges?.[row.bead_id];
                 if (
@@ -6641,124 +6822,6 @@ export function createPrActions(deps) {
   }
 
   /**
-   * A deployment click grants no verify or job retry. Only a recorded deploy
-   * at this cursor proves that the earlier cleanup gates have already passed.
-   *
-   * @param {string} bead_id
-   * @param {DeployRetry|undefined} pin
-   * @param {number|undefined} revision
-   */
-  async function retryStoppedDeploy(bead_id, pin, revision) {
-    /** @param {string} reason */
-    const refuseRetry = (reason) => ({ ok: false, step: null, reason });
-    /** @type {Queue} */
-    const queue = deps.store.snapshot(workspace);
-    const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
-    const stop = queue.cleanup_failed[bead_id];
-    const origin = stop.deploy_operation_id;
-    if (
-      !repo_operations ||
-      !origin ||
-      stop.step !== 'repo_operations' ||
-      queue.revision !== revision ||
-      row?.cleanup_cursor !== stop.step ||
-      !row.merge_sha ||
-      Object.values(queue.interactive_sessions || {}).some(
-        (session) =>
-          session.bead_id === bead_id &&
-          session.settled_at === null &&
-          (session.conversation?.handoff ||
-            session.conversation?.result?.kind === 'takeover')
-      )
-    ) {
-      return refuseRetry('deploy_retry_stale');
-    }
-    if (pin && queue.repo_ops_opt_out?.deploy) {
-      return refuseRetry('deploy_opted_out');
-    }
-    const expected = await expectedBaseFor(queue, bead_id);
-    if (
-      !expected.ok ||
-      (await foreignTargetFor(bead_id, row.pr_url || null)).state !== 'none'
-    ) {
-      return refuseRetry('deploy_retry_stale');
-    }
-    // The public row follows successors even if a restart left the durable
-    // stop on their predecessor. Check the same chain and its original subject.
-    const evidence = await repo_operations.deploymentEvidence(origin, {
-      bead_id,
-      target_base: expected.base,
-      merged_sha: row.merge_sha
-    });
-    /** @param {Queue} current */
-    const retryStillCurrent = (current) =>
-      current.revision === revision &&
-      current.cleanup_failed[bead_id]?.deploy_operation_id === origin &&
-      current.cleanup_failed[bead_id].step === stop.step &&
-      !discardActive(current, bead_id);
-    if (!pin) {
-      return evidence.state === 'succeeded' &&
-        retryStillCurrent(deps.store.snapshot(workspace))
-        ? closeCoveredRow(bead_id, true, false, { state: 'none' })
-        : refuseRetry('deploy_retry_stale');
-    }
-    if (
-      pin.step !== stop.step ||
-      pin.target_base !== expected.base ||
-      pin.merge_sha !== row.merge_sha ||
-      evidence.state !== 'failed' ||
-      evidence.operation_id !== pin.operation_id ||
-      queue.repo_operations[pin.operation_id]?.target_sha !== pin.target_sha ||
-      (row.cleanup_target_sha && row.cleanup_target_sha !== pin.target_sha)
-    ) {
-      return refuseRetry('deploy_retry_stale');
-    }
-    const synced = await syncBase(expected.base);
-    if (!synced.ok || synced.sha !== pin.target_sha) {
-      return refuseRetry(synced.ok ? 'target_moved' : synced.reason);
-    }
-    let started = false;
-    const deployed = await repo_operations.ensureDeploy({
-      target_base: pin.target_base,
-      target_sha: pin.target_sha,
-      subjects: [{ bead_id, merged_sha: pin.merge_sha }],
-      retry_authorized: true,
-      expected_operation_id: pin.operation_id,
-      retryStillCurrent,
-      on_retry_recorded: () => {
-        started = true;
-        resumeRetriedRow(bead_id);
-      }
-    });
-    if (!started) {
-      return refuseRetry(deployed.code || 'deploy_retry_stale');
-    }
-    if (!deployed.ok) {
-      return failCleanup(
-        bead_id,
-        'repo_operations',
-        deployed.code || 'deploy_failed',
-        synced.outcome,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        {
-          ...repoOpsFailureEvidence(deployed),
-          deploy_operation_id: deployed.operation_id
-        }
-      );
-    }
-    return finishDeployment(
-      bead_id,
-      deployed,
-      pin.target_base,
-      pin.merge_sha,
-      synced.outcome
-    );
-  }
-
-  /**
    * Run the manual [정리] replay while the caller owns the bead action lock.
    *
    * @param {string} bead_id
@@ -6782,98 +6845,6 @@ export function createPrActions(deps) {
     const cleanup_failure = q.cleanup_failed?.[bead_id];
     if (!cleanup_failure) {
       return { ok: false, step: null, reason: 'cleanup_failed_missing' };
-    }
-    if (options.skip_failure !== undefined) {
-      const pin = options.skip_failure;
-      const stale = { ok: false, step: null, reason: 'skip_failure_stale' };
-      if (
-        !repo_operations ||
-        options.deploy_retry ||
-        options.automatic_retry ||
-        options.expected_target_sha ||
-        !pin ||
-        q.revision !== options.expected_revision ||
-        !isDeepStrictEqual(cleanupSkip(q, bead_id, repo), pin)
-      ) {
-        return stale;
-      }
-      const expected = await expectedBaseFor(q, bead_id);
-      if (
-        !expected.ok ||
-        expected.base !== pin.target_base ||
-        (await foreignTargetFor(bead_id, pin.pr_url)).state !== 'none'
-      ) {
-        return stale;
-      }
-      const number = parsePrNumber(pin.pr_url);
-      if (!number) {
-        return stale;
-      }
-      const observed = await observeNow(bead_id, number);
-      if (
-        'error' in observed ||
-        observed.pr.state !== 'MERGED' ||
-        observed.pr.url !== pin.pr_url ||
-        observed.pr.head_sha !== pin.head_sha ||
-        observed.pr.base_ref !== pin.target_base ||
-        authoritativeMergeSha(observed.pr) !== pin.merge_sha
-      ) {
-        return stale;
-      }
-      if (pin.stage === 'deploy' && pin.merge_sha) {
-        const evidence = await repo_operations.deploymentEvidence(
-          pin.operation_id,
-          {
-            bead_id,
-            target_base: pin.target_base,
-            merged_sha: pin.merge_sha
-          }
-        );
-        if (
-          evidence.state !== 'failed' ||
-          evidence.operation_id !== pin.operation_id
-        ) {
-          return stale;
-        }
-      }
-      const synced = await syncBase(expected.base);
-      if (
-        !synced.ok ||
-        synced.sha !== pin.target_sha ||
-        !pin.merge_sha ||
-        (
-          await deps.gitRun(
-            ['merge-base', '--is-ancestor', pin.merge_sha, synced.sha],
-            { cwd: repo }
-          )
-        ).code !== 0 ||
-        !deps.store.skipPrFailure(workspace, q.revision, repo, pin).ok
-      ) {
-        return stale;
-      }
-      if (pin.stage === 'post_merge') {
-        return runCleanup(bead_id, {
-          merge_sha: pin.merge_sha,
-          pr_url: pin.pr_url,
-          verified_head_sha: pin.head_sha
-        });
-      }
-      return closeCoveredRow(bead_id, false, false, { state: 'none' });
-    }
-    if (
-      options.deploy_retry ||
-      (options.expected_revision !== undefined &&
-        cleanup_failure.step === 'repo_operations' &&
-        (cleanup_failure.reason === 'condition_wait' ||
-          (cleanup_failure.deploy_operation_id &&
-            q.repo_operations[cleanup_failure.deploy_operation_id]?.state !==
-              'cancelled')))
-    ) {
-      return retryStoppedDeploy(
-        bead_id,
-        options.deploy_retry,
-        options.expected_revision
-      );
     }
     const pinned = typeof options.expected_target_sha === 'string';
     const closure = CLOSURE_STEPS.includes(cleanup_failure.step);
@@ -7354,27 +7325,6 @@ export function createPrActions(deps) {
   }
 
   /**
-   * End a merged `pr_wait` row whose cleanup stopped ([완료로 내리기],
-   * UI-sdcc), after re-confirming the merge on GitHub and the remote base. Only
-   * the Worker records end — no verification, deployment, or shared spec
-   * result is written, and the worktree and branch are left as they are.
-   *
-   * @param {string} bead_id
-   * @returns {Promise<{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }>}
-   */
-  async function settleMerged(bead_id) {
-    if (in_flight.has(bead_id)) {
-      return { ok: false, reason: 'action_in_flight' };
-    }
-    in_flight.add(bead_id);
-    try {
-      return await settleMergedLocked(bead_id);
-    } finally {
-      in_flight.delete(bead_id);
-    }
-  }
-
-  /**
    * The refusal reason when `merge_sha` is not on the remote base tip fetched
    * now, else null. The explicit refspec makes the tracking ref name exactly
    * the fetched tip, whatever the remote's configured refspec maps.
@@ -7432,45 +7382,34 @@ export function createPrActions(deps) {
   }
 
   /**
-   * Put a bead back to `status` with a confirming readback.
+   * Read the PR of one row again, whichever way the row came to be
+   * (worker-force-api §1): a forced operation decides on what GitHub says now
+   * and never on the record it is about to correct.
    *
-   * @param {string} id
-   * @param {string} status
-   * @returns {Promise<boolean>}
-   */
-  async function restoreStatus(id, status) {
-    try {
-      await deps.bd.setStatus(id, status);
-      return (await deps.bd.readStatus(id)) === status;
-    } catch (err) {
-      log('bd restore failed for %s: %o', id, err);
-      return false;
-    }
-  }
-
-  /**
    * @param {string} bead_id
-   * @returns {Promise<{ ok: boolean, reason: string|null, stopped?: { step: string, reason: string }|null }>}
+   * @returns {Promise<{ ok: true, pr: PrDetail, pr_url: string, external: boolean, foreign: import('./foreign-target.js').ForeignPrTarget|null }|{ ok: false, reason: string }>}
    */
-  async function settleMergedLocked(bead_id) {
+  async function readRowPr(bead_id) {
     const q = deps.store.snapshot(workspace);
-    const row = q.pr_wait.find(
-      (/** @type {import('./queue-store.js').QueueEntry} */ entry) =>
-        entry.bead_id === bead_id
-    );
-    const merge_sha = typeof row?.merge_sha === 'string' ? row.merge_sha : '';
-    const early = settleMergedRefusal(q, bead_id, merge_sha);
-    if (early !== null) {
-      return { ok: false, reason: early };
+    const member = await laneMembership(q, bead_id, true);
+    if (!member.ok) {
+      return member;
     }
-    const failure = q.cleanup_failed[bead_id];
-    const ref = resolvePrRef(q, bead_id, null);
+    const ref = resolvePrRef(
+      q,
+      bead_id,
+      member.external
+        ? { pr_url: member.pr_url, pr_number: parsePrNumber(member.pr_url) }
+        : null
+    );
     if (!ref) {
       return { ok: false, reason: 'pr_unresolved' };
     }
-    // A PR pinned to another repository is re-read and contained in that
-    // repository, the same target its post-merge cleanup closes through.
-    const pinned = await foreignTargetFor(bead_id, ref.url || null);
+    const pinned = await foreignTargetFor(
+      bead_id,
+      member.external ? member.pr_url : ref.url || null,
+      member.external ? member.metadata : null
+    );
     if (pinned.state === 'invalid') {
       return { ok: false, reason: 'foreign_target_invalid' };
     }
@@ -7480,45 +7419,411 @@ export function createPrActions(deps) {
       return { ok: false, reason: 'pr_unresolved' };
     }
     const observed = await observeNow(bead_id, number.number, foreign);
-    if (!('pr' in observed) || 'error' in observed) {
-      return { ok: false, reason: 'pr_read_failed' };
+    if ('error' in observed) {
+      return { ok: false, reason: `pr_read_failed:${observed.error}` };
     }
-    if (observed.pr.state !== 'MERGED') {
+    return {
+      ok: true,
+      pr: observed.pr,
+      pr_url: ref.url || observed.pr.url,
+      external: member.external === true,
+      foreign
+    };
+  }
+
+  /**
+   * Whether the PR just read is the one a person saw: the same PR at the same
+   * commit.
+   *
+   * @param {PrDetail} pr
+   * @param {{ pr_number: number, head_sha: string }} pin
+   */
+  function matchesPin(pr, pin) {
+    return (
+      pr.number === pin.pr_number && normalizeSha(pr.head_sha) === pin.head_sha
+    );
+  }
+
+  /**
+   * Whether the PR a person named is still that PR at that commit, before
+   * anything standing in the way of its merge is cleared.
+   *
+   * @param {string} bead_id
+   * @param {{ pr_number: number, head_sha: string }} pin
+   * @returns {Promise<{ ok: true, merged: boolean }|{ ok: false, reason: string }>}
+   */
+  async function confirmPin(bead_id, pin) {
+    const read = await readRowPr(bead_id);
+    if (!read.ok) {
+      return read;
+    }
+    return matchesPin(read.pr, pin)
+      ? { ok: true, merged: read.pr.state === 'MERGED' }
+      : { ok: false, reason: 'target_changed' };
+  }
+
+  /**
+   * What a forced merge would merge (worker-force-api §3 `merge`), or why
+   * GitHub or the pin does not allow it. Nothing the Worker itself holds back
+   * is judged here.
+   *
+   * @param {string} bead_id
+   * @param {{ pr_number: number, head_sha: string }} pin
+   * @returns {Promise<{ ok: true, merged: true }|{ ok: true, merged: false, direct: DirectMergePin, external: boolean }|{ ok: false, reason: string }>}
+   */
+  async function forceMergeTarget(bead_id, pin) {
+    const read = await readRowPr(bead_id);
+    if (!read.ok) {
+      return read;
+    }
+    const { pr } = read;
+    if (!matchesPin(pr, pin)) {
+      return { ok: false, reason: 'target_changed' };
+    }
+    if (pr.state === 'MERGED') {
+      return { ok: true, merged: true };
+    }
+    const direct = {
+      bead_id,
+      pr_number: pin.pr_number,
+      pr_url: read.pr_url,
+      head_sha: pin.head_sha,
+      target_base: pr.base_ref
+    };
+    const checked = await directTarget(direct);
+    if (!checked.pr) {
+      return {
+        ok: false,
+        reason:
+          !checked.error || checked.error === 'direct_target_changed'
+            ? 'target_changed'
+            : checked.error
+      };
+    }
+    return {
+      ok: true,
+      merged: false,
+      direct,
+      external: checked.external === true
+    };
+  }
+
+  /**
+   * Pass the review condition for the commit a person saw (worker-force-api §3
+   * review hold `release`), and draw the row with the verdict it now has.
+   *
+   * @param {string} bead_id
+   * @param {{ pr_number: number, head_sha: string }} pin
+   * @param {string} request_id
+   * @returns {Promise<{ ok: true }|{ ok: false, reason: string }>}
+   */
+  async function waiveReview(bead_id, pin, request_id) {
+    const read = await readRowPr(bead_id);
+    if (!read.ok) {
+      return read;
+    }
+    if (!matchesPin(read.pr, pin)) {
+      return { ok: false, reason: 'target_changed' };
+    }
+    deps.store.grantReviewWaiver(workspace, { bead_id, ...pin, request_id });
+    const { review_receipt_state } = await readGateAuthority(
+      bead_id,
+      read.pr.head_sha
+    );
+    deps.observations.record(workspace, bead_id, {
+      error: null,
+      pr: read.pr,
+      review_receipt: {
+        state: review_receipt_state,
+        head_sha: read.pr.head_sha
+      },
+      ...(read.foreign ? { foreign: foreignObservation(read.foreign) } : {})
+    });
+    notifyChanged(workspace);
+    return { ok: true };
+  }
+
+  /**
+   * Read again whether a row's PR is merged and its commit is on the remote
+   * base (worker-force-api §3 `settle`). The merge commit comes from GitHub:
+   * a row that recorded none, or another one, is corrected by this read.
+   *
+   * @param {string} bead_id
+   * @param {(merge_sha: string) => Promise<void>} [onMergeCommit] - Given the
+   * commit GitHub names for a merged PR, before the base is asked for it.
+   * @returns {Promise<{ ok: true, merge_sha: string }|{ ok: false, reason: string }>}
+   */
+  async function confirmLanding(bead_id, onMergeCommit) {
+    const read = await readRowPr(bead_id);
+    if (!read.ok) {
+      return read;
+    }
+    if (read.pr.state !== 'MERGED') {
       return { ok: false, reason: 'pr_not_merged' };
     }
-    if (authoritativeMergeSha(observed.pr) !== merge_sha) {
-      return { ok: false, reason: 'merge_commit_mismatch' };
+    const merge_sha = authoritativeMergeSha(read.pr);
+    if (!merge_sha) {
+      return { ok: false, reason: 'merge_sha_unobserved' };
     }
-    const contained = await settleBaseRefusal(q, bead_id, merge_sha, foreign);
-    if (contained !== null) {
-      return { ok: false, reason: contained };
+    await onMergeCommit?.(merge_sha);
+    const refusal = await settleBaseRefusal(
+      deps.store.snapshot(workspace),
+      bead_id,
+      merge_sha,
+      read.foreign
+    );
+    return refusal === null
+      ? { ok: true, merge_sha }
+      : { ok: false, reason: refusal };
+  }
+
+  /**
+   * Take a Bead's one action slot for a forced operation. A cleanup or merge
+   * holding it is let through first; it may be deleting the branch right now.
+   *
+   * @param {string} bead_id
+   * @returns {Promise<boolean>}
+   */
+  async function takeSlot(bead_id) {
+    for (
+      let waited = 0;
+      in_flight.has(bead_id);
+      waited += ACTION_SLOT_POLL_MS
+    ) {
+      if (waited >= ACTION_SLOT_WAIT_MS) {
+        return false;
+      }
+      await sleep(ACTION_SLOT_POLL_MS);
     }
-    let issue;
+    in_flight.add(bead_id);
+    return true;
+  }
+
+  /**
+   * Run a merged row's cleanup from where a forced operation left it
+   * (worker-force-api §3). `again` names the forced request that asked for the
+   * stopped step itself once more, whatever stopped it; without it the row
+   * goes on past the step whose result was just forced, and nothing is run a
+   * second time.
+   *
+   * @param {string} bead_id
+   * @param {{ again?: string }} [options]
+   * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, deploy_opted_out?: boolean }>}
+   */
+  async function forceCleanup(bead_id, { again } = {}) {
+    if (!(await takeSlot(bead_id))) {
+      return again
+        ? { ok: false, step: null, reason: 'action_in_flight' }
+        : // The cleanup under way reads the forced result by itself.
+          { ok: true, pending: true, step: null, reason: null };
+    }
     try {
-      issue = await deps.bd.readIssue?.(bead_id);
+      const queue = /** @type {Queue} */ (deps.store.snapshot(workspace));
+      const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
+      if (!row) {
+        return again
+          ? { ok: false, step: null, reason: 'not_in_pr_wait' }
+          : { ok: true, step: null, reason: null };
+      }
+      const step =
+        queue.cleanup_failed[bead_id]?.step ?? row.cleanup_cursor ?? null;
+      const refs = {
+        merge_sha: row.merge_sha,
+        head_ref: row.head_ref,
+        pr_url: row.pr_url,
+        ...(row.cleanup_head_sha
+          ? { verified_head_sha: row.cleanup_head_sha }
+          : {})
+      };
+      if (step !== null && CLOSURE_STEPS.includes(step)) {
+        return await closeCoveredRow(bead_id, true, !!again, null, again);
+      }
+      if (again) {
+        // No stop record means nothing to retry; the cleanup starts from what
+        // GitHub says about the PR.
+        const landing = row.merge_sha
+          ? { ok: /** @type {const} */ (true), merge_sha: row.merge_sha }
+          : await confirmLanding(bead_id);
+        if (!landing.ok) {
+          return { ok: false, step: null, reason: landing.reason };
+        }
+        const stopped_id =
+          step === 'repo_operations'
+            ? queue.cleanup_failed[bead_id]?.deploy_operation_id
+            : undefined;
+        let stopped = stopped_id
+          ? queue.repo_operations[stopped_id]
+          : undefined;
+        if (stopped_id && stopped && repo_operations) {
+          const evidence = await repo_operations.deploymentEvidence(
+            stopped_id,
+            {
+              bead_id,
+              target_base: stopped.target_base,
+              merged_sha: landing.merge_sha
+            }
+          );
+          if (evidence.state === 'succeeded') {
+            // It was delivered since. Only the rest of the cleanup is left, and
+            // a base that moved on is no reason to deploy for this row again.
+            return await closeCoveredRow(bead_id, true);
+          }
+          // The evidence names the last retry of the run the stop recorded.
+          stopped =
+            queue.repo_operations[evidence.operation_id ?? stopped_id] ??
+            stopped;
+        }
+        return await runCleanup(
+          bead_id,
+          { ...refs, merge_sha: landing.merge_sha },
+          {
+            retry_authorized: step === 'repo_operations',
+            force_request: again,
+            ...(stopped && !queue.repo_ops_opt_out.deploy
+              ? { failed_target_sha: stopped.target_sha }
+              : {})
+          }
+        );
+      }
+      if (step !== 'repo_operations' || !row.merge_sha) {
+        // Not at the step the result belongs to; the cleanup will read the
+        // result when it gets there.
+        return { ok: true, pending: true, step, reason: null };
+      }
+      const deployed = Object.values(queue.repo_operations).some(
+        (operation) =>
+          operation.kind === 'deploy' &&
+          forcedPast(operation, bead_id) &&
+          operation.subjects.some(
+            (subject) =>
+              subject.bead_id === bead_id &&
+              subject.merged_sha === row.merge_sha
+          )
+      );
+      if (deployed) {
+        return await closeCoveredRow(bead_id);
+      }
+      deps.store.clearCleanupFailure(workspace, bead_id);
+      return await runCleanup(bead_id, refs);
+    } finally {
+      in_flight.delete(bead_id);
+      clearStep(bead_id);
+    }
+  }
+
+  /**
+   * Stop a row on a repository operation a person called failed, exactly as if
+   * its script had failed: the card offers the retry and the skip, and the
+   * condition wait or retry that stood there is over.
+   *
+   * @param {string} bead_id
+   * @param {string} operation_id
+   */
+  async function stopOnForcedFailure(bead_id, operation_id) {
+    const queue = /** @type {Queue} */ (deps.store.snapshot(workspace));
+    const operation = queue.repo_operations[operation_id];
+    const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
+    const step =
+      operation?.kind === 'job' ? 'post_merge_jobs' : 'repo_operations';
+    if (
+      !operation ||
+      row?.cleanup_cursor !== step ||
+      // A cleanup under way reads the failure itself.
+      in_flight.has(bead_id)
+    ) {
+      return;
+    }
+    await failCleanup(
+      bead_id,
+      step,
+      'forced_fail',
+      null,
+      undefined,
+      undefined,
+      undefined,
+      operation.log_path ?? undefined,
+      operation.kind === 'deploy'
+        ? { deploy_operation_id: operation_id }
+        : operation.kind === 'verify'
+          ? { verify_operation_id: operation_id }
+          : {}
+    );
+  }
+
+  /**
+   * Do `work` with a Bead's action slot held, so no cleanup or merge of the
+   * Worker acts on its row meanwhile.
+   *
+   * @param {string} bead_id
+   * @param {() => Promise<void>} work
+   * @returns {Promise<{ ok: true }|{ ok: false, reason: string }>}
+   */
+  async function withActionSlot(bead_id, work) {
+    if (!(await takeSlot(bead_id))) {
+      return { ok: false, reason: 'action_in_flight' };
+    }
+    try {
+      await work();
+      return { ok: true };
+    } finally {
+      in_flight.delete(bead_id);
+    }
+  }
+
+  /**
+   * Close the Bead of a landing {@link confirmLanding} just proved. `wrote`
+   * says whether this call closed it, and `prior_status` what it was, for
+   * {@link restoreStatus} when its row then stays.
+   *
+   * @param {string} bead_id
+   * @returns {Promise<{ ok: true, wrote: boolean, prior_status: string|null }|{ ok: false, reason: string }>}
+   */
+  async function closeLanded(bead_id) {
+    /** @type {string|null} */
+    let prior_status;
+    try {
+      prior_status = (await deps.bd.readStatus(bead_id)) ?? null;
     } catch (error) {
       log('settle bead read failed for %s: %o', bead_id, error);
       return { ok: false, reason: 'bd_read_failed' };
     }
-    // The GitHub and git reads above yield; a conversation, attempt, or repo
-    // operation that started meanwhile refuses before the bead is touched.
-    const late = settleMergedRefusal(
-      deps.store.snapshot(workspace),
-      bead_id,
-      merge_sha
-    );
-    if (late !== null) {
-      return { ok: false, reason: late };
+    if (prior_status === 'closed') {
+      return { ok: true, wrote: false, prior_status };
     }
-    const prior_status =
-      typeof issue?.status === 'string' ? issue.status : null;
-    const closed_here = prior_status !== 'closed';
-    if (closed_here) {
-      const closed = await closeBead(bead_id);
-      if (!closed.ok) {
-        return { ok: false, reason: 'bd_close_failed' };
-      }
+    return (await closeBead(bead_id)).ok
+      ? { ok: true, wrote: true, prior_status }
+      : { ok: false, reason: 'bd_close_failed' };
+  }
+
+  /**
+   * Put a Bead back to `status`, with a confirming readback.
+   *
+   * @param {string} bead_id
+   * @param {string|null} status - Null when it could not be read before.
+   * @returns {Promise<boolean>}
+   */
+  async function restoreStatus(bead_id, status) {
+    if (status === null) {
+      return false;
     }
+    try {
+      await deps.bd.setStatus(bead_id, status);
+      return (await deps.bd.readStatus(bead_id)) === status;
+    } catch (error) {
+      log('bd restore failed for %s: %o', bead_id, error);
+      return false;
+    }
+  }
+
+  /**
+   * Move the row of a landed and closed Bead to `done`. Nothing else is told
+   * before the write is in, so a write that does not take changes nothing.
+   *
+   * @param {string} bead_id
+   * @param {string} merge_sha
+   * @returns {{ ok: true }|{ ok: false, reason: string }}
+   */
+  function settleLanded(bead_id, merge_sha) {
     const hold_ctx = {
       workspace,
       store: deps.store,
@@ -7527,44 +7832,36 @@ export function createPrActions(deps) {
       log
     };
     const github_hold = queuedGithubHold(hold_ctx, bead_id);
-    const settled = deps.store.settleMergedPrWait(workspace, {
-      bead_id,
-      merge_sha
-    });
+    let settled;
+    try {
+      settled = deps.store.forceSettlePrWait(workspace, { bead_id, merge_sha });
+    } catch (error) {
+      log('settle write failed for %s: %o', bead_id, error);
+      return { ok: false, reason: 'settle_not_saved' };
+    }
     if (!settled.ok) {
-      const reason = settled.reason || 'settle_refused';
-      // A refusal leaves the row in place, so the bead goes back to what it
-      // was rather than reading as finished beside an unfinished row.
-      if (closed_here) {
-        const restored =
-          prior_status !== null && (await restoreStatus(bead_id, prior_status));
-        if (!restored) {
-          log('settle bead restore failed for %s after %s', bead_id, reason);
-          return { ok: false, reason: 'bd_restore_failed' };
-        }
-      }
-      return { ok: false, reason };
+      return { ok: false, reason: 'settle_not_applied' };
     }
     endGithubHold(hold_ctx, bead_id, github_hold);
-    if (external && typeof external.drop === 'function') {
-      try {
-        external.drop(workspace, bead_id);
-      } catch (err) {
-        log('external row drop failed for %s: %o', bead_id, err);
-      }
-    }
+    external?.drop?.(workspace, bead_id);
     notifyChanged(workspace);
     requestQueueTick();
-    return {
-      ok: true,
-      reason: null,
-      stopped: failure ? { step: failure.step, reason: failure.reason } : null
-    };
+    return { ok: true };
   }
 
   return {
     merge,
-    settleMerged,
+    confirmPin,
+    forceMergeTarget,
+    waiveReview,
+    confirmLanding,
+    withActionSlot,
+    closeLanded,
+    restoreStatus,
+    settleLanded,
+    forceCleanup,
+    stopOnForcedFailure,
+    rejudgeAcceptances,
     directTarget,
     probeMergeability,
     observeReviewReceipt,

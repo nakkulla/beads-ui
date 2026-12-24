@@ -31,7 +31,10 @@ export function stopped(op) {
   return (
     ((op.state === 'failed' && !!op.failure) ||
       (op.state === 'cancelled' &&
-        op.cancellation_reason === 'user_request' &&
+        // A forced request that went ahead of this run ended it for a person
+        // too (worker-force-api §2 `interrupt`).
+        (op.cancellation_reason === 'user_request' ||
+          op.cancellation_reason === 'forced_interrupt') &&
         !op.hold_reason)) &&
     !op.failure?.interrupted &&
     (op.state === 'cancelled' || op.retry?.outcome !== 'pending') &&

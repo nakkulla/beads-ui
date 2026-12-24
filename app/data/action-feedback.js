@@ -1,13 +1,33 @@
+import { showToast } from '../utils/toast.js';
 import { isReadRequest, settingsDeadline } from './channel-recovery.js';
 import { canonicalJson } from './keyed-patch.js';
 
 const CARD = '.worker-mini,.worker-card,.rtile';
 const UNCONFIRMED =
   '결과를 확인하지 못했습니다 · 최신 상태와 이력을 확인하세요';
+/** A click whose target changed after it was drawn. Nothing was refused. */
+const CHANGED = '다른 변경이 있습니다 · 최신 상태를 확인하세요';
+/** How long a result line that needs nothing more stays. */
+const LINE_MS = 5000;
 /** @type {WeakMap<HTMLElement,()=>void>} */
 const notices = new WeakMap();
-/** @type {Event|null} */
+/** @type {{ target: EventTarget|null }|null} */
 let activation = null;
+
+/**
+ * What a forced request answers (worker-force-api §4). The server writes
+ * `line`; no screen judges the steps again.
+ *
+ * @typedef {Object} ForceResult
+ * @property {string} [request_id]
+ * @property {'applied'|'started'|'queued'|'failed'} outcome
+ * @property {string} line
+ * @property {Record<string,string>} target
+ * @property {string} action
+ * @property {Record<string,unknown>|null} [pin]
+ * @property {string|null} [reason]
+ * @property {{operation_id:string,generation:string,own?:boolean,unconfirmed?:boolean}|null} [waiting_for]
+ */
 
 /** @param {Event} event */
 function remember(event) {
@@ -34,6 +54,59 @@ export function activeControl() {
 }
 
 /**
+ * Send a dialog's confirmed request as the control that opened the dialog, so
+ * the answer is written where the person started.
+ *
+ * @template T
+ * @param {HTMLElement} control
+ * @param {()=>T} work
+ * @returns {T}
+ */
+export function actingAs(control, work) {
+  const before = activation;
+  activation = { target: control };
+  try {
+    return work();
+  } finally {
+    activation = before;
+  }
+}
+
+/** A request id the server can keep across a resend. */
+export function forceRequestId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, '0')
+  ).join('');
+}
+
+/**
+ * The forced result a reply carries: the `worker-force` answer itself, or the
+ * one an existing button's reply holds.
+ *
+ * @param {string} type
+ * @param {any} body
+ * @param {any} result
+ * @returns {ForceResult|null}
+ */
+function forceResultOf(type, body, result) {
+  if (type !== 'worker-force') {
+    return result?.force ?? null;
+  }
+  return typeof result?.outcome === 'string'
+    ? {
+        request_id: body.request_id,
+        outcome: result.outcome,
+        line: result.line,
+        target: body.target,
+        action: body.action,
+        pin: body.pin ?? null,
+        reason: body.reason ?? null,
+        waiting_for: result.waiting_for ?? null
+      }
+    : null;
+}
+
+/**
  * Keep live text outside the busy control and out of its accessible name.
  * A later edit on the same control supersedes an older reply.
  *
@@ -45,6 +118,8 @@ export function showAction(control, message, currentRoot) {
   const notice = document.createElement('span');
   notice.className = 'ui-notice action-feedback';
   notice.setAttribute('role', 'status');
+  const words = document.createTextNode(message);
+  notice.append(words);
   const initial_card = control.closest(CARD);
   const region =
     initial_card?.closest('.route,#worker-root,#monitor-root') ||
@@ -67,6 +142,8 @@ export function showAction(control, message, currentRoot) {
   let checking = false;
   let text = message;
   let active = true;
+  /** @type {'info'|'error'|null} */
+  let owed = null;
   /** @type {MutationObserver|undefined} */
   let observer;
   function detach() {
@@ -100,6 +177,10 @@ export function showAction(control, message, currentRoot) {
       detach();
       if (!busy && !checking) {
         stop();
+        if (owed) {
+          showToast(text, owed, LINE_MS);
+          owed = null;
+        }
       }
       return;
     }
@@ -138,8 +219,8 @@ export function showAction(control, message, currentRoot) {
     } else {
       bound?.removeAttribute('aria-busy');
     }
-    if (notice.textContent !== text) {
-      notice.textContent = text;
+    if (words.data !== text) {
+      words.data = text;
     }
   }
   if (region && identity) {
@@ -163,10 +244,46 @@ export function showAction(control, message, currentRoot) {
     text = next;
     busy = working;
     checking = confirming;
+    notice.replaceChildren(words);
     bind();
   }
   return {
     show,
+    /**
+     * Leave one forced request's result line. A request often takes its own
+     * card away, so a line whose card went before it could be read goes to
+     * the screen instead.
+     *
+     * @param {string} line
+     * @param {{failed?:boolean, stay?:boolean, offer?:{label:string,run:()=>void}|null}} [options]
+     */
+    settle(line, { failed = false, stay = false, offer = null } = {}) {
+      const variant = failed ? 'error' : 'info';
+      show(line, false);
+      if (!notice.isConnected) {
+        stop();
+        showToast(line, variant, LINE_MS);
+        return;
+      }
+      if (offer) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'op-btn action-feedback__go';
+        button.textContent = offer.label;
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          offer.run();
+        });
+        notice.append(' ', button);
+      }
+      owed = variant;
+      window.setTimeout(() => {
+        owed = null;
+        if (!stay) {
+          stop();
+        }
+      }, LINE_MS);
+    },
     /** @param {string} result */
     complete(result) {
       show(result, false);
@@ -200,6 +317,21 @@ export function pauseOutcome(result) {
     return 'pending';
   }
   return 'refused';
+}
+
+/**
+ * What a request that got no reply says. A lost reply is not a failure.
+ *
+ * @param {any} error
+ */
+function sendFailure(error) {
+  if (error?.code === 'offline') {
+    return '전송하지 못했습니다 · 연결을 확인하세요';
+  }
+  return ['unconfirmed', 'timeout'].includes(error?.code) ||
+    error?.message === 'ws disconnected'
+    ? UNCONFIRMED
+    : '요청 실패 · 대상과 권한을 확인하세요';
 }
 
 /**
@@ -253,6 +385,89 @@ export function createActionFeedback(currentRoot, refresh) {
   const sending = new Map();
   /** @type {Set<{root:string,resolve:(queue:any,patch?:boolean)=>void}>} */
   const checks = new Set();
+  /** @type {Map<string,number>} */
+  const revisions = new Map();
+  /**
+   * Lines of requests the server still holds behind a running script. The
+   * snapshots name them, so a line leaves when its request has run.
+   *
+   * @type {Set<{root:string, request_id:string, revision:number, status:ReturnType<typeof showAction>}>}
+   */
+  const waiting = new Set();
+
+  /**
+   * Show a forced request's line, and let one that stands behind a running
+   * script end that very run and go on.
+   *
+   * @param {ReturnType<typeof showAction>} status
+   * @param {ForceResult} force
+   * @param {{root:string, root_dir?:string, revision?:number, send:(type:string,payload?:unknown)=>Promise<any>}} context
+   */
+  function settleForce(status, force, context) {
+    const { outcome, line, waiting_for, request_id } = force;
+    for (const row of waiting) {
+      if (row.status === status) {
+        waiting.delete(row);
+      }
+    }
+    if (outcome === 'queued' && request_id) {
+      const { root, revision = 0 } = context;
+      waiting.add({ root, request_id, revision, status });
+    }
+    status.settle(line, {
+      failed: outcome === 'failed',
+      stay: outcome === 'failed' || outcome === 'queued',
+      offer:
+        outcome === 'queued' &&
+        waiting_for &&
+        !waiting_for.own &&
+        !waiting_for.unconfirmed
+          ? {
+              label: '끝내고 지금 진행',
+              run: () => void interrupt(status, force, context)
+            }
+          : null
+    });
+  }
+
+  /**
+   * @param {ReturnType<typeof showAction>} status
+   * @param {ForceResult} force
+   * @param {Parameters<typeof settleForce>[2]} context
+   */
+  async function interrupt(status, force, context) {
+    const { root, root_dir, revision = 0, send } = context;
+    const { operation_id, generation } =
+      /** @type {NonNullable<ForceResult['waiting_for']>} */ (
+        force.waiting_for
+      );
+    const body = {
+      request_id: forceRequestId(),
+      target: force.target,
+      action: force.action,
+      actor: { kind: 'click' },
+      ...(force.reason ? { reason: force.reason } : {}),
+      interrupt: true,
+      pin: { ...force.pin, operation_id, generation },
+      expected_revision: Math.max(revision, revisions.get(root) ?? 0),
+      ...(root_dir ? { root_dir } : {})
+    };
+    status.show('요청 중', true);
+    try {
+      const result = await send('worker-force', body);
+      const next = forceResultOf('worker-force', body, result);
+      if (next) {
+        settleForce(status, next, {
+          ...context,
+          revision: result.queue?.revision ?? revision
+        });
+      } else {
+        status.show(result?.conflict ? CHANGED : UNCONFIRMED, false);
+      }
+    } catch (error) {
+      status.show(sendFailure(error), false);
+    }
+  }
 
   /**
    * @param {(type:string,payload?:unknown)=>Promise<any>} send
@@ -390,21 +605,16 @@ export function createActionFeedback(currentRoot, refresh) {
           }
           release();
           settled = true;
-          if (outcome === 'failed') {
+          const force = forceResultOf(type, body, result);
+          if (force) {
+            settleForce(status, force, {
+              root,
+              root_dir: body.root_dir,
+              revision: result.queue?.revision,
+              send
+            });
+          } else if (outcome === 'failed') {
             status.show('일시정지 실패', false);
-          } else if (
-            type === 'worker-cleanup-retry' &&
-            !result?.conflict &&
-            [
-              'condition_wait',
-              'failed',
-              'unknown',
-              'pending',
-              'succeeded'
-            ].includes(result?.outcome)
-          ) {
-            // Both tabs show the detailed retry outcome in cleanup-retry.js.
-            status.complete('');
           } else if (
             outcome === 'unconfirmed' ||
             result?.code === 'unconfirmed' ||
@@ -420,8 +630,6 @@ export function createActionFeedback(currentRoot, refresh) {
             result?.withdrawn === false ||
             result?.settled === false ||
             result?.retried === false ||
-            (type === 'worker-cleanup-retry' &&
-              result?.outcome === 'refused') ||
             result?.sent === false ||
             (result?.launched === false &&
               !body.precheck &&
@@ -432,8 +640,12 @@ export function createActionFeedback(currentRoot, refresh) {
           ) {
             status.show(
               result.conflict
-                ? '다른 변경이 있습니다 · 최신 상태를 확인하세요'
-                : '요청 거절 · 대상과 실행 조건을 확인하세요',
+                ? CHANGED
+                : `처리하지 못했습니다 · ${
+                    typeof result.reason === 'string' && result.reason
+                      ? result.reason
+                      : '최신 상태를 확인하세요'
+                  }`,
               false
             );
           } else {
@@ -453,14 +665,7 @@ export function createActionFeedback(currentRoot, refresh) {
           }
           release();
           settled = true;
-          status.show(
-            error?.code === 'unconfirmed'
-              ? UNCONFIRMED
-              : error?.code === 'offline'
-                ? '전송하지 못했습니다 · 연결을 확인하세요'
-                : '요청 실패 · 대상과 권한을 확인하세요',
-            false
-          );
+          status.show(sendFailure(error), false);
         }
       );
       return pending;
@@ -472,6 +677,19 @@ export function createActionFeedback(currentRoot, refresh) {
      * @param {any} queue
      * @param {boolean} [patch] */
     snapshot(root, queue, patch = false) {
+      if (typeof queue?.revision === 'number') {
+        revisions.set(root, queue.revision);
+        for (const row of waiting) {
+          if (
+            row.root === root &&
+            queue.revision >= row.revision &&
+            !queue.force_waiting?.includes(row.request_id)
+          ) {
+            waiting.delete(row);
+            row.status.complete('');
+          }
+        }
+      }
       for (const check of checks) {
         if (root === check.root) {
           check.resolve(queue, patch);

@@ -264,6 +264,7 @@ test('해제한 배포가 남아 있어도 현재 복구할 작업 한 건을 �
   expect(f.queue().repo_resolutions.deploy?.active?.item.operation_id).toBe(
     'other'
   );
+  expect(f.calls[0]).toContain('BDUI_FORCE_CALLER=conversation');
 });
 
 test('같은 행의 문의 창을 해소 창으로 찾거나 덮어쓰지 않는다', async () => {
