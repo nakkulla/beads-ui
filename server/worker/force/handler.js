@@ -13,7 +13,7 @@ import { debug } from '../../logging.js';
 import { FORCE_ACTIONS } from './actions.js';
 import { operationLive, unconfirmedExecutions } from './executions.js';
 import { forceExit, operationTakes } from './exits.js';
-import { mergeVerdict } from './pr-waits.js';
+import { mergeVerdict, reopenCutOff } from './pr-waits.js';
 import { operationMeant } from './repo-operations.js';
 import {
   badForceRequest,
@@ -106,7 +106,7 @@ const OUTCOME_WORDS = Object.freeze({
 });
 
 /**
- * @param {{ workspace: string, store: ReturnType<typeof import('../queue-store.js').createQueueStore>, attachment?: () => any, runtime?: () => any, runningSessions?: () => string[], ports?: () => import('./targets.js').ForceTargetPorts, notifyChanged?: (workspace: string) => void, now?: () => number, answer_wait_ms?: number }} deps
+ * @param {{ workspace: string, store: ReturnType<typeof import('../queue-store.js').createQueueStore>, attachment?: () => any, runtime?: () => any, runningSessions?: () => string[], ports?: () => import('./targets.js').ForceTargetPorts, startup?: () => Promise<unknown>|undefined, notifyChanged?: (workspace: string) => void, now?: () => number, answer_wait_ms?: number }} deps
  */
 export function createForceHandler(deps) {
   const { workspace, store, answer_wait_ms = 5_000 } = deps;
@@ -122,6 +122,20 @@ export function createForceHandler(deps) {
   const lines = new Map();
   /** @type {Map<string, { digest: string, done: Promise<ForceResponse> }>} */
   const in_flight = new Map();
+  /**
+   * Requests whose Bead is being put back outside a run of their own.
+   *
+   * @type {Map<string, Promise<void>>}
+   */
+  const reopening = new Map();
+
+  /**
+   * The end of the server's start, whatever came of it. The cleanups it goes on
+   * with may still finish the row of a Bead a stopped request closed.
+   */
+  async function started() {
+    await Promise.resolve(deps.startup?.()).catch(() => {});
+  }
 
   /** @param {string} request_id */
   function recordOf(request_id) {
@@ -277,6 +291,23 @@ export function createForceHandler(deps) {
   }
 
   /**
+   * Put the Bead back that a request had closed when the server stopped
+   * ({@link reopenCutOff}). Nothing may go on from the request before that.
+   *
+   * @param {string} request_id
+   */
+  async function putBack(request_id) {
+    const settled = await reopenCutOff(
+      { workspace, store, actions: attachment()?.prActions },
+      request_id
+    );
+    if (settled) {
+      writeMissedHistory();
+      notifyChanged(workspace);
+    }
+  }
+
+  /**
    * Take the place of the earlier requests on the same thing that still wait
    * behind a running script (spec §8). Judged in the target's own turn: one
    * that came a moment earlier has gone to wait by now, or is finished.
@@ -295,7 +326,11 @@ export function createForceHandler(deps) {
         (record.at < request.at || (record.at === request.at && index < own)) &&
         targetIdentity(record.target) === identity
       ) {
-        store.supersedeForceRequest(workspace, record.request_id);
+        store.supersedeForceRequest(
+          workspace,
+          record.request_id,
+          request.request_id
+        );
       }
     }
     writeMissedHistory();
@@ -306,15 +341,40 @@ export function createForceHandler(deps) {
    * @returns {Promise<ForceResponse>}
    */
   async function execute(request_id) {
-    const request = recordOf(request_id);
-    if (!request || request.state === 'done') {
-      return responseOf(request ?? missingRecord(request_id));
+    const opened = recordOf(request_id);
+    if (opened && opened.state !== 'done') {
+      supersedeEarlier(opened);
+      await putBack(request_id);
     }
-    supersedeEarlier(request);
+    const request = recordOf(request_id);
+    if (request?.state === 'done' && request.history === null) {
+      // It ended on a Bead that could not be put back. The answer says whether
+      // its line was written.
+      writeHistory(request);
+    }
+    if (!request || request.state === 'done') {
+      return responseOf(recordOf(request_id) ?? missingRecord(request_id));
+    }
+    if (request.closing) {
+      // Without an attachment nobody can look at the Bead. The request keeps
+      // its mark for a server that can, and answers without ending.
+      return responseOf({
+        ...request,
+        outcome: 'failed',
+        failure: {
+          step: `restore:bead ${request.closing.bead_id}`,
+          reason: 'worker_not_attached'
+        }
+      });
+    }
     const run = createForceRun({
       record: request,
-      persist: (step) => {
-        store.recordForceStep(workspace, request_id, step);
+      persist: (step, { reopens }) => {
+        if (reopens) {
+          store.settleForceClosing(workspace, request_id, { step });
+        } else {
+          store.recordForceStep(workspace, request_id, step);
+        }
       }
     });
     const name = `${request.target.kind}.${request.action}`;
@@ -377,11 +437,14 @@ export function createForceHandler(deps) {
     if (running) {
       return running.done;
     }
-    const done = inLine(lineOf(record), () =>
-      execute(record.request_id)
-    ).finally(() => {
-      in_flight.delete(record.request_id);
-    });
+    const turn = () => inLine(lineOf(record), () => execute(record.request_id));
+    // Outside the line, or a new request about the same Bead would wait for the
+    // start too.
+    const done = (record.closing ? started().then(turn) : turn()).finally(
+      () => {
+        in_flight.delete(record.request_id);
+      }
+    );
     in_flight.set(record.request_id, { digest: record.digest, done });
     return done;
   }
@@ -408,6 +471,21 @@ export function createForceHandler(deps) {
         return badForceRequest(
           'request_id_reused',
           'request_id already names a different request'
+        );
+      }
+      if (
+        known.state === 'queued' &&
+        known.closing &&
+        !in_flight.has(known.request_id)
+      ) {
+        // It waits, and its Bead is still to be put back. What becomes of that
+        // may end it.
+        void goOn(known).catch((error) => {
+          log('force request %s did not go on: %o', known.request_id, error);
+        });
+        await reopen(known);
+        return responseOf(
+          recordOf(known.request_id) ?? missingRecord(known.request_id)
         );
       }
       // Finished: the saved answer. Waiting: still waiting. Cut off by a
@@ -504,25 +582,91 @@ export function createForceHandler(deps) {
   }
 
   /**
-   * Run every queued request whose turn came. Called when the queue changes
-   * and once at startup, so a request saved before a restart still runs.
+   * Put the Bead back that a request had closed when the server stopped, in the
+   * request's own turn. What it asked for is left to a resend, or to its turn
+   * when it still waits. Whoever asks while this is under way joins it.
+   *
+   * @param {ForceRequestRecord} record
+   * @returns {Promise<void>}
+   */
+  function reopen(record) {
+    const { request_id } = record;
+    const under_way = reopening.get(request_id);
+    if (under_way) {
+      return under_way;
+    }
+    const done = started()
+      .then(() => inLine(lineOf(record), () => putBack(request_id)))
+      .catch((error) => {
+        log('force request %s left its Bead closed: %o', request_id, error);
+      })
+      .finally(() => {
+        reopening.delete(request_id);
+      });
+    reopening.set(request_id, done);
+    return done;
+  }
+
+  /**
+   * Take one unfinished request further: put its Bead back when a restart cut
+   * it off, and run it when it waits and its turn came.
+   *
+   * @param {ForceRequestRecord} record
+   */
+  async function goOn(record) {
+    if (record.closing) {
+      await reopen(record);
+    }
+    const now_is = recordOf(record.request_id);
+    if (
+      now_is?.state === 'queued' &&
+      !now_is.closing &&
+      !in_flight.has(now_is.request_id) &&
+      turnCame(now_is)
+    ) {
+      await drive(now_is);
+    }
+  }
+
+  /** The unfinished requests nothing here works on now, the oldest first. */
+  function idleRequests() {
+    return Object.values(store.snapshot(workspace).force_requests)
+      .filter(
+        (record) =>
+          record.state !== 'done' &&
+          !in_flight.has(record.request_id) &&
+          !reopening.has(record.request_id)
+      )
+      .sort((a, b) => a.at - b.at);
+  }
+
+  /**
+   * Put back every Bead a request had closed when the server stopped, and
+   * nothing else. For a start that ends early; {@link drain} does it too.
+   *
+   * @returns {Promise<void>}
+   */
+  async function reopenCutOffs() {
+    await Promise.all(
+      idleRequests()
+        .filter((record) => record.closing)
+        .map(reopen)
+    );
+  }
+
+  /**
+   * Put back what a restart cut off, and run every queued request whose turn
+   * came. Called when the queue changes and once at startup, so a request saved
+   * before a restart still runs. Requests do not wait for each other here.
    *
    * @returns {Promise<void>}
    */
   async function drain() {
     settleFollowed();
-    const ready = Object.values(store.snapshot(workspace).force_requests)
-      .filter(
-        (record) =>
-          record.state === 'queued' &&
-          !in_flight.has(record.request_id) &&
-          turnCame(record)
-      )
-      .sort((a, b) => a.at - b.at);
-    await Promise.all(ready.map((record) => drive(record)));
+    await Promise.all(idleRequests().map(goOn));
   }
 
-  return { request, drain };
+  return { request, drain, reopenCutOffs };
 }
 
 /**

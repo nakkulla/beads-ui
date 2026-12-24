@@ -9115,6 +9115,46 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
     expect(r.action).toBe('merged');
   });
 
+  test('closes a merged row past the verification a person let this merge pass', async () => {
+    const h = makeForeign({
+      policy: () => ({
+        base: 'main',
+        verify: { script: 'repo-ops/script/verify' },
+        deploy: null,
+        config_blob_sha: 'c'.repeat(40)
+      })
+    });
+    // The verification ran on the commit the row had recorded wrong.
+    h.store.ensureRepoOperation(WS, {
+      operation_id: 'ver',
+      repo_id: TARGET_PATH,
+      kind: 'verify',
+      subjects: [{ bead_id: BEAD, merged_sha: PARENT }],
+      effective_base_sha: TIP,
+      target_base: 'main',
+      target_sha: PARENT,
+      verify_stage: 'post_merge',
+      script_mode: '100755',
+      script_blob_sha: '4'.repeat(40)
+    });
+    h.store.forceRepoOperationResult(WS, {
+      operation_id: 'ver',
+      forced: {
+        request_id: 'pass-foreign-verify',
+        action: 'pass',
+        actor: { kind: 'click' },
+        reason: null,
+        skipped_checks: []
+      },
+      merged_shas: { [BEAD]: MERGE }
+    });
+
+    await h.actions.cleanupObservedMerge(BEAD, MERGE, { pr_url: FOREIGN_URL });
+
+    expect(h.repoOperations.ensureVerify).not.toHaveBeenCalled();
+    expect(h.status()).toBe('closed');
+  });
+
   test('refuses the merge when the base tip moved after the verify', async () => {
     const h = makeForeign({
       policy: () => ({

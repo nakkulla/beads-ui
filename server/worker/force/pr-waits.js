@@ -8,11 +8,16 @@
  *
  * @import { Queue } from '../queue-store.js'
  * @import { ForceContext } from './handler.js'
- * @import { ForceFollow } from './records.js'
+ * @import { ForceClosing, ForceFollow } from './records.js'
  * @import { ForceRun } from './run.js'
  */
 import { endStandingAttempts } from './attempts.js';
-import { clearDiscard, clearTheWay } from './beads.js';
+import {
+  LINK_KEPT,
+  clearDiscard,
+  clearTheWay,
+  openOperations
+} from './beads.js';
 import { clearConversations } from './conversations.js';
 import { waitForTurn } from './executions.js';
 import {
@@ -21,7 +26,13 @@ import {
   prActionsOf,
   prRowOf
 } from './pr-rows.js';
-import { ForceFailure, within } from './run.js';
+import { ForceFailure, freeStepName, within } from './run.js';
+
+const RESTORE_FAILED = 'bd_restore_failed';
+const RESTORE_FAILED_NOTE = 'Bead를 원래 상태로 되돌리지 못했습니다';
+
+/** @param {string} bead_id */
+const restoreStep = (bead_id) => `restore:bead ${bead_id}`;
 
 /**
  * The PR and commit the caller saw. The request was refused without them.
@@ -239,7 +250,9 @@ export async function settlePr(ctx, run, { landed_only = false } = {}) {
  * that has to wait or fails here never touched the Bead. After it, because the
  * close takes a moment too: with nothing left to clear, no other work comes
  * between that pass and the write. A Bead closed for a row that then stays is
- * put back, or it would read as finished beside an unfinished row.
+ * put back, or it would read as finished beside an unfinished row. The mark
+ * written before the close lets the next start put it back when this server
+ * stops in between.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
@@ -249,12 +262,22 @@ export async function settlePr(ctx, run, { landed_only = false } = {}) {
 async function finishRow(ctx, run, bead_id, merge_sha) {
   const actions = prActionsOf(ctx);
   await clearTheWay(ctx, run, bead_id);
-  const closed = await actions.closeLanded(bead_id);
+  const closed = await actions.closeLanded(
+    bead_id,
+    (/** @type {string} */ status) => markClosing(ctx, { bead_id, status })
+  );
   if (!closed.ok) {
     throw new ForceFailure(closed.reason);
   }
   try {
     await clearTheWay(ctx, run, bead_id);
+    if (openOperations(ctx, bead_id).length > 0) {
+      // Linked while the last ones were taken off. It would deploy or verify
+      // once more for a finished row. One that runs is stood behind.
+      await waitForTurn(ctx, run);
+      throw new ForceFailure(LINK_KEPT);
+    }
+    // Nothing is awaited between that look and the write.
     const landed = actions.settleLanded(bead_id, merge_sha);
     if (!landed.ok) {
       throw new ForceFailure(landed.reason);
@@ -268,6 +291,23 @@ async function finishRow(ctx, run, bead_id, merge_sha) {
 }
 
 /**
+ * @param {ForceContext} ctx
+ * @param {ForceClosing} closing
+ * @returns {boolean} Whether a restart would find the mark.
+ */
+function markClosing(ctx, closing) {
+  try {
+    return ctx.store.markForceClosing(
+      ctx.workspace,
+      ctx.request.request_id,
+      closing
+    ).ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Put a Bead this request closed back to what it was. A Bead that stays closed
  * is said in the steps and in the line; the failure that led here stays the
  * request's own.
@@ -275,23 +315,77 @@ async function finishRow(ctx, run, bead_id, merge_sha) {
  * @param {ForceContext} ctx
  * @param {ForceRun} run
  * @param {string} bead_id
- * @param {string|null} status
+ * @param {string} status
  */
 async function restoreBead(ctx, run, bead_id, status) {
   try {
     await run.step(
-      `restore:bead ${bead_id}`,
+      restoreStep(bead_id),
       async () => {
         if (!(await prActionsOf(ctx).restoreStatus(bead_id, status))) {
-          throw new ForceFailure('bd_restore_failed');
+          throw new ForceFailure(RESTORE_FAILED);
         }
-        return { reason: String(status) };
+        return { reason: status };
       },
-      { repeats: true }
+      { repeats: true, reopens: true }
     );
   } catch {
-    run.note('Bead를 원래 상태로 되돌리지 못했습니다');
+    run.note(RESTORE_FAILED_NOTE);
   }
+}
+
+/**
+ * Put the Bead back that a request closed before the server stopped, with the
+ * row's action slot held: a cleanup under way on the row is let through first,
+ * and when it finished the row the mark is gone and the Bead stays closed.
+ *
+ * A Bead that cannot be put back ends the request on that step, in the write
+ * that takes the mark away, so no later start tries again.
+ *
+ * @param {{ workspace: string, store: ForceContext['store'], actions: any }} where
+ * - `actions` are the PR actions of the attachment, if there is one.
+ * @param {string} request_id
+ * @returns {Promise<boolean>} Whether there was a mark, and it is gone.
+ */
+export async function reopenCutOff(where, request_id) {
+  const { workspace, store, actions } = where;
+  const marked = () => {
+    const record = store.snapshot(workspace).force_requests[request_id];
+    return record?.closing && record.state !== 'done' ? record : null;
+  };
+  const bead_id = marked()?.closing?.bead_id;
+  if (bead_id === undefined || typeof actions?.reopenClosed !== 'function') {
+    return false;
+  }
+  const work = async () => {
+    const record = marked();
+    if (!record?.closing) {
+      return;
+    }
+    const { status } = record.closing;
+    const step = freeStepName(restoreStep(bead_id), (name) =>
+      record.steps.some((item) => item.step === name)
+    );
+    const reopened = await actions.reopenClosed(bead_id, status);
+    if (reopened === 'not_closed') {
+      store.settleForceClosing(workspace, request_id, {});
+    } else if (reopened === 'restored') {
+      store.settleForceClosing(workspace, request_id, {
+        step: { step, result: 'ok', reason: status }
+      });
+    } else {
+      store.settleForceClosing(workspace, request_id, {
+        step: { step, result: 'failed', reason: RESTORE_FAILED },
+        ends: true,
+        notes: [...(record.notes ?? []), RESTORE_FAILED_NOTE]
+      });
+    }
+  };
+  // Giving up on the slot would leave the Bead closed with nobody to ask again.
+  while (!(await actions.withActionSlot(bead_id, work)).ok) {
+    // The slot was held for the whole wait. Look again.
+  }
+  return true;
 }
 
 /**

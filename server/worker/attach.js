@@ -3783,6 +3783,24 @@ async function startWorkerAttachment(att, key, start_pr_poller) {
     log('record migration failed for %s: %o', key, err);
     return;
   }
+  try {
+    await startMigratedAttachment(att, key, start_pr_poller);
+  } finally {
+    // However far the start came: no cleanup of it finishes the row of a Bead a
+    // stopped request had closed any more. After a whole start this is under way
+    // already.
+    void forceEntryOf(key).handler.reopenCutOffs();
+  }
+}
+
+/**
+ * The start of an attachment whose records are in their present layout.
+ *
+ * @param {ReturnType<typeof createWorkerAttachment>} att
+ * @param {string} key
+ * @param {boolean} start_pr_poller
+ */
+async function startMigratedAttachment(att, key, start_pr_poller) {
   // Right after the record migration — the queue's first cacher — and before
   // anything reads or writes a provider hold (UI-3v1h §5.6). A run that does
   // not finish leaves the remaining per-repository targets gating this
@@ -5157,17 +5175,26 @@ export async function reviseApproveWorkerBead(workspace_root, bead_id) {
  * touch the queue store work there, and one that needs a missing part fails
  * naming the step. Rebuilt when the runtime's store is.
  *
- * @type {Map<string, { store: unknown, handler: import('./force/handler.js').ForceHandler, stop: () => void }>}
+ * `drains` is whether a change of the queue runs the requests whose turn came.
+ * It stays off until a whole start or a person's request: a start that ended
+ * early leaves the attachment inert, and only puts back what was cut off.
+ *
+ * @typedef {{ store: unknown, handler: import('./force/handler.js').ForceHandler, drains: boolean, stop: () => void }} ForceEntry
  */
+
+/** @type {Map<string, ForceEntry>} */
 const FORCE_HANDLERS = new Map();
 
-/** @param {string} key */
-function forceHandlerOf(key) {
+/**
+ * @param {string} key
+ * @returns {ForceEntry}
+ */
+function forceEntryOf(key) {
   const runtime = getWorkerRuntime();
   const store = runtime.queueStore;
   const cached = FORCE_HANDLERS.get(key);
   if (cached?.store === store) {
-    return cached.handler;
+    return cached;
   }
   cached?.stop();
   const handler = createForceHandler({
@@ -5187,6 +5214,7 @@ function forceHandlerOf(key) {
         return 'bead_id' in record ? { bead_id: record.bead_id } : null;
       }
     }),
+    startup: () => ATTACHMENT_STARTUPS.get(key),
     notifyChanged: emitQueueChanged
   });
   const drain = () => {
@@ -5194,13 +5222,26 @@ function forceHandlerOf(key) {
       log('queued force requests failed for %s: %o', key, err);
     });
   };
-  const stop = onQueueChanged((changed) => {
-    if (keyFor(changed) === key) {
-      queueMicrotask(drain);
-    }
-  });
-  FORCE_HANDLERS.set(key, { store, handler, stop });
-  return handler;
+  /** @type {ForceEntry} */
+  const entry = {
+    store,
+    handler,
+    drains: cached?.drains ?? false,
+    stop: onQueueChanged((changed) => {
+      if (entry.drains && keyFor(changed) === key) {
+        queueMicrotask(drain);
+      }
+    })
+  };
+  FORCE_HANDLERS.set(key, entry);
+  return entry;
+}
+
+/** @param {string} key */
+function forceHandlerOf(key) {
+  const entry = forceEntryOf(key);
+  entry.drains = true;
+  return entry.handler;
 }
 
 /**

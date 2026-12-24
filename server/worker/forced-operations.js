@@ -30,6 +30,31 @@ const TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled']);
  */
 
 /**
+ * Whether the real success of an operation is one for this merge of the Bead. A
+ * job's is: its ledger goes by the file alone.
+ *
+ * @param {RepoOperation} operation
+ * @param {string} bead_id
+ * @param {string} merged_sha
+ */
+function answersFor(operation, bead_id, merged_sha) {
+  switch (operation.kind) {
+    case 'deploy':
+      return operation.subjects.some(
+        (subject) =>
+          subject.bead_id === bead_id && subject.merged_sha === merged_sha
+      );
+    case 'verify':
+      return (
+        operation.verify_stage === 'pre_merge' ||
+        operation.target_sha === merged_sha
+      );
+    default:
+      return true;
+  }
+}
+
+/**
  * @param {any} deps - The coordinator's own dependencies.
  * @param {{
  *   runner: any,
@@ -41,6 +66,7 @@ const TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled']);
  *   sleep: (ms: number) => Promise<void>,
  *   observe: (operation_id: string) => RepoOperation|null,
  *   executionState: (operation_id: string) => 'live'|'ended'|'unknown',
+ *   judgeUnreadExit: (operation_id: string) => Promise<void>,
  *   currentTip: (operation_id: string) => string,
  *   logDigest: (file: string, started_at?: number) => string|null,
  *   manualTarget: (force: boolean) => Promise<any>,
@@ -146,13 +172,19 @@ export function createForcedOperations(deps, own) {
    * Fix the result of an operation nothing runs any more, for the named Beads
    * or for all of them but the ones `except_bead_ids` leaves where they are.
    *
-   * @param {{ operation_id: string, forced: Omit<ForcedResult, 'at'|'replaced'>, bead_ids?: string[], except_bead_ids?: string[] }} input
+   * @param {{ operation_id: string, forced: Omit<ForcedResult, 'at'|'replaced'|'merged_sha'>, bead_ids?: string[], except_bead_ids?: string[], merged_shas?: Record<string, string> }} input
+   * - `merged_shas` is the merge the request confirmed of each Bead that has one.
    * @returns {Promise<ForcedRefusal|{ ok: true, already: boolean, kind: RepoOperation['kind'], bead_ids: string[], observed_sha?: string|null }>}
    */
   async function forceResult(input) {
     await readExit(input.operation_id);
     return underLock(async () => {
-      const { operation_id, bead_ids, except_bead_ids = [] } = input;
+      const {
+        operation_id,
+        bead_ids,
+        except_bead_ids = [],
+        merged_shas = {}
+      } = input;
       const operation = observe(operation_id);
       if (!operation) {
         return { ok: false, code: 'repo_operation_missing' };
@@ -173,8 +205,22 @@ export function createForcedOperations(deps, own) {
         )
       };
       if (operation.state === 'succeeded' && input.forced.action !== 'fail') {
-        // The script really succeeded; there is nothing to force.
-        return { ...answer, already: true };
+        // The script really succeeded; there is nothing to force, except for a
+        // row whose merge that success says nothing about. Its step would run
+        // once more although a person just let it pass.
+        const unanswered = answer.bead_ids.filter(
+          (id) => merged_shas[id] && !answersFor(operation, id, merged_shas[id])
+        );
+        if (unanswered.length === 0) {
+          return { ...answer, already: true };
+        }
+        store.forceRepoOperationResult(workspace, {
+          operation_id,
+          forced: input.forced,
+          bead_ids: unanswered,
+          merged_shas
+        });
+        return answer;
       }
       const observed_sha =
         operation.kind === 'deploy' && input.forced.action === 'pass'
@@ -187,7 +233,8 @@ export function createForcedOperations(deps, own) {
           ...(observed_sha === undefined ? {} : { observed_sha })
         },
         ...(bead_ids ? { bead_ids } : {}),
-        except_bead_ids
+        except_bead_ids,
+        merged_shas
       });
       if (!bead_ids && !TERMINAL_STATES.has(operation.state)) {
         await reclaim(operation_id, operation);
@@ -347,22 +394,45 @@ export function createForcedOperations(deps, own) {
 
   /**
    * Take one Bead off an operation, leaving the operation and every other
-   * Bead on it alone. With nobody left on it the operation is cancelled, or
-   * kept as it is held while nobody can say its script is over.
+   * Bead on it alone.
+   *
+   * With nobody left on it nobody waits for its result either. An exit it
+   * reported and nobody read is judged first, so a success stays one. Then a
+   * run that is over is cancelled as {@link forceEnd} would, before the next
+   * pass could give it a retry, and one nobody can say it of is kept, held.
    *
    * @param {{ operation_id: string, bead_id: string }} input
    * @returns {Promise<ForcedRefusal|{ ok: true }>}
    */
   function forceDetach(input) {
+    const { operation_id, bead_id } = input;
+    const last = () =>
+      !!observe(operation_id)?.subjects.every(
+        (subject) => subject.bead_id === bead_id
+      );
     return underLock(async () => {
-      const state = executionState(input.operation_id);
-      if (state === 'live') {
+      if (executionLive(operation_id)) {
         return { ok: false, code: 'repo_operation_running' };
       }
-      store.detachRepoOperation(workspace, {
-        ...input,
-        unconfirmed: state === 'unknown'
-      });
+      if (last()) {
+        await own.judgeUnreadExit(operation_id);
+      }
+      const operation = observe(operation_id);
+      const state = executionState(operation_id);
+      if (
+        operation &&
+        last() &&
+        state === 'ended' &&
+        !TERMINAL_STATES.has(operation.state)
+      ) {
+        await recordCancelled(operation_id, operation, 'user_request');
+      } else {
+        store.detachRepoOperation(workspace, {
+          ...input,
+          unconfirmed: state === 'unknown',
+          ended: state === 'ended'
+        });
+      }
       return { ok: true };
     });
   }

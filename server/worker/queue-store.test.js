@@ -17986,6 +17986,97 @@ describe('worker/queue-store — post-merge job ledger (UI-i60a §3)', () => {
     });
   });
 
+  describe('on a key a forced result applied', () => {
+    const PASSED = 'a'.repeat(40);
+    const OTHER = 'b'.repeat(40);
+
+    /**
+     * Ask for a new run of the key after `job-1`, for the merge `reopen_for`
+     * names.
+     *
+     * @param {{ bead_id: string, merged_sha: string }} [reopen_for]
+     * @param {{ exit_code?: number }} [first] - How `job-1` really ended.
+     */
+    function askAgain(reopen_for, { exit_code = 1 } = {}) {
+      const store = createQueueStore();
+      prerecordJob(store, 'job-1');
+      store.recordPostMergeJobIntent(WS, {
+        key: JOB_KEY,
+        operation_id: 'job-1',
+        repo_id: WS
+      });
+      store.settleRepoOperation(WS, {
+        operation_id: 'job-1',
+        attempt_id: store.snapshot(WS).repo_operations['job-1'].attempt_id,
+        exit_code,
+        signal: null
+      });
+      if (exit_code === 0) {
+        store.applyPostMergeJob(WS, { key: JOB_KEY, operation_id: 'job-1' });
+      }
+      store.forceRepoOperationResult(WS, {
+        operation_id: 'job-1',
+        forced: {
+          request_id: 'pass-the-job',
+          action: 'pass',
+          actor: { kind: 'click' },
+          reason: null,
+          skipped_checks: []
+        },
+        merged_shas: { 'UI-1': PASSED }
+      });
+      const applied = store.snapshot(WS).post_merge_jobs[JOB_KEY].state;
+      prerecordJob(store, 'job-2');
+      const { ok } = store.recordPostMergeJobIntent(WS, {
+        key: JOB_KEY,
+        operation_id: 'job-2',
+        repo_id: WS,
+        expect_operation_id: 'job-1',
+        supersede_operation_id: 'job-1',
+        ...(reopen_for ? { reopen_for } : {})
+      });
+      return {
+        applied,
+        ok,
+        ledger: createQueueStore().load(WS).post_merge_jobs[JOB_KEY]
+      };
+    }
+
+    test('records a new intent for another merge of the Bead', () => {
+      const { applied, ok, ledger } = askAgain({
+        bead_id: 'UI-1',
+        merged_sha: OTHER
+      });
+
+      expect(applied).toBe('applied');
+      expect(ok).toBe(true);
+      expect(ledger).toMatchObject({ state: 'intent', operation_id: 'job-2' });
+      expect(ledger.forced).toBeUndefined();
+    });
+
+    test.each([
+      { what: 'nobody named a merge', reopen_for: undefined },
+      {
+        what: 'the merge is the one that passed',
+        reopen_for: { bead_id: 'UI-1', merged_sha: PASSED }
+      },
+      {
+        what: 'another Bead asks',
+        reopen_for: { bead_id: 'UI-2', merged_sha: OTHER }
+      },
+      {
+        what: 'the job really succeeded',
+        reopen_for: { bead_id: 'UI-1', merged_sha: OTHER },
+        first: { exit_code: 0 }
+      }
+    ])('stays applied when $what', ({ reopen_for, first }) => {
+      const { ok, ledger } = askAgain(reopen_for, first);
+
+      expect(ok).toBe(false);
+      expect(ledger).toMatchObject({ state: 'applied', operation_id: 'job-1' });
+    });
+  });
+
   test('settles an intent as applied for the operation it names', () => {
     const store = createQueueStore();
     store.recordPostMergeJobIntent(WS, {
@@ -20147,6 +20238,130 @@ describe('worker/queue-store held operation without a Bead (worker-force-api §2
       });
     }
   );
+});
+
+describe('worker/queue-store forced request across a restart (UI-ppym)', () => {
+  const RECORDED = 'a'.repeat(40);
+  const NAMED = 'c'.repeat(40);
+  const ACTOR = { kind: 'session', session_ref: 'claude:person@host' };
+
+  /** @param {Record<string, unknown>} fields */
+  const operation = (fields) => ({
+    schema: 1,
+    repo_id: WS,
+    kind: 'deploy',
+    subjects: [{ bead_id: 'UI-1', merged_sha: RECORDED }],
+    effective_base_sha: NAMED,
+    target_base: 'main',
+    target_sha: NAMED,
+    script_mode: '100755',
+    script_blob_sha: 'e'.repeat(40),
+    state: 'failed',
+    attempt_id: 'run-1',
+    requested_at: 1,
+    ...fields
+  });
+
+  /** @param {Record<string, unknown>} queue */
+  function stored(queue) {
+    fs.mkdirSync(workspaceStateDir(WS), { recursive: true });
+    fs.writeFileSync(queueFilePath(WS), JSON.stringify(queue));
+    return createQueueStore();
+  }
+
+  test('corrects the merge commit of the row, the named deployment and the completion record in one write', () => {
+    const shared = [
+      { bead_id: 'UI-1', merged_sha: RECORDED },
+      { bead_id: 'UI-2', merged_sha: RECORDED }
+    ];
+    const store = stored({
+      pr_wait: [{ bead_id: 'UI-1', added_at: 1, merge_sha: RECORDED }],
+      repo_operations: {
+        holds: operation({ subjects: shared }),
+        unproven: operation({}),
+        verified: operation({ kind: 'verify' })
+      },
+      completion_intents: {
+        'UI-1': {
+          target_base: 'main',
+          phase: 'cleaning',
+          subject: {
+            role: 'root',
+            bead_id: 'UI-1',
+            pr_url: 'https://github.com/o/r/pull/1',
+            head_sha: 'd'.repeat(40),
+            base_sha: 'b'.repeat(40),
+            merged_sha: RECORDED
+          },
+          active_op: null,
+          terminal_reason: null
+        }
+      }
+    });
+    const { revision } = store.snapshot(WS);
+
+    store.forceMergeCommit(WS, {
+      bead_id: 'UI-1',
+      merge_sha: NAMED,
+      deploy_ids: ['holds', 'verified']
+    });
+
+    const { pr_wait, repo_operations, completion_intents, ...queue } =
+      createQueueStore().load(WS);
+    expect(queue.revision).toBe(revision + 1);
+    expect(pr_wait[0].merge_sha).toBe(NAMED);
+    expect(repo_operations.holds.subjects).toEqual([
+      { bead_id: 'UI-1', merged_sha: NAMED },
+      { bead_id: 'UI-2', merged_sha: RECORDED }
+    ]);
+    expect(completion_intents['UI-1'].subject.merged_sha).toBe(NAMED);
+    expect(repo_operations.unproven.subjects[0].merged_sha).toBe(RECORDED);
+    expect(repo_operations.verified.subjects[0].merged_sha).toBe(RECORDED);
+  });
+
+  test('keeps the mark of a Bead a request is closing', () => {
+    const closing = { bead_id: 'UI-1', status: 'resolved' };
+    const store = stored({
+      force_requests: {
+        'request-1': {
+          digest: 'digest',
+          target: { kind: 'pr_wait', bead_id: 'UI-1' },
+          bead_id: 'UI-1',
+          action: 'settle',
+          actor: ACTOR,
+          at: 1,
+          state: 'running',
+          closing
+        }
+      }
+    });
+
+    expect(store.load(WS).force_requests['request-1'].closing).toEqual(closing);
+  });
+
+  test('keeps the merge commit a forced result was confirmed for', () => {
+    const store = stored({
+      repo_operations: {
+        dep: operation({
+          forced_subjects: {
+            'UI-1': {
+              request_id: 'request-1',
+              action: 'pass',
+              actor: ACTOR,
+              reason: null,
+              skipped_checks: [],
+              at: 1,
+              merged_sha: NAMED
+            }
+          }
+        })
+      }
+    });
+
+    expect(
+      store.load(WS).repo_operations.dep.forced_subjects?.['UI-1'].merged_sha
+    ).toBe(NAMED);
+  });
 });
 
 describe('worker/queue-store manual deploy conversation mark (UI-jbl1 §3.1)', () => {

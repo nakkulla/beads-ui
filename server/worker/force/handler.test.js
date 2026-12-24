@@ -10,6 +10,7 @@ import {
   createForceFixture
 } from './force-fixture.js';
 import { normalizeForceRequests, pruneForceRequests } from './records.js';
+import { parseForceRequest } from './request.js';
 
 /** @type {ReturnType<typeof createForceFixture>[]} */
 const fixtures = [];
@@ -79,6 +80,45 @@ describe('force request', () => {
     });
 
     expect(second).toEqual(first);
+  });
+
+  test('leaves a Bead a stopped request closed for a server that can look at it', async () => {
+    const asked = {
+      request_id: 'request-cut-off',
+      target: { kind: 'pr_wait', bead_id: 'UI-1' },
+      action: 'settle',
+      actor: SESSION,
+      reason: '시험'
+    };
+    const parsed = /** @type {any} */ (
+      parseForceRequest(asked, 'rest', { runningSessions: () => [] })
+    );
+    const closing = { bead_id: 'UI-1', status: 'resolved' };
+    const { handler, queue } = fixture({
+      queue: {
+        pr_wait: [{ bead_id: 'UI-1', added_at: 1 }],
+        force_requests: {
+          'request-cut-off': {
+            ...parsed.request,
+            bead_id: 'UI-1',
+            at: 100,
+            state: 'running',
+            closing
+          }
+        }
+      }
+    });
+
+    const answer = await handler.request(asked, 'rest');
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { step: 'restore:bead UI-1', reason: 'worker_not_attached' }
+    });
+    expect(queue().force_requests['request-cut-off']).toMatchObject({
+      state: 'running',
+      closing
+    });
   });
 
   test('turns away one id used for two different requests', async () => {
