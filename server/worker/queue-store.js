@@ -1743,6 +1743,7 @@ import { provenSuccess } from './force/forced-links.js';
 import { applyForcePatch } from './force/patch.js';
 import {
   droppedPrMatches,
+  forcedRunId,
   normalizeDroppedPrs,
   normalizeForcePatches,
   normalizeForceRequests,
@@ -9732,6 +9733,27 @@ function landPrWaitRow(next, bead_id, merge_sha, at) {
 }
 
 /**
+ * Take back a deployment asked for by hand that nothing launched yet.
+ *
+ * @param {ManualDeployRequest|undefined} request
+ * @param {number} at
+ * @returns {boolean} False when there is nothing left to take back.
+ */
+function withdrawManualDeploy(request, at) {
+  if (
+    !request ||
+    request.execution_id !== null ||
+    request.failure ||
+    request.cancelled_at !== undefined
+  ) {
+    return false;
+  }
+  request.cancelled_at = at;
+  delete request.resource_wait;
+  return true;
+}
+
+/**
  * End a repository operation a person settled by hand (worker-force-api §2,
  * §3), together with everything that would start it again by itself: the
  * reserved retry, the launch claim and hold, and the repair wait that reruns
@@ -13489,6 +13511,39 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * End a waiting forced request because a newer one on the same target took
+     * its place (worker-force-api §8). The deployment it asked for and nothing
+     * launched yet goes in the same write, or both would deploy.
+     *
+     * @param {string} workspace
+     * @param {string} request_id
+     * @returns {QueueOpResult}
+     */
+    supersedeForceRequest(workspace, request_id) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.force_requests[request_id];
+        if (record?.state !== 'queued') {
+          return false;
+        }
+        const at = now();
+        const run_id = forcedRunId(request_id);
+        withdrawManualDeploy(
+          next.manual_deploy_requests.find((row) => row.request_id === run_id),
+          at
+        );
+        Object.assign(record, {
+          state: 'done',
+          outcome: 'failed',
+          failure: { step: 'queue:wait', reason: 'superseded' },
+          waiting_for: null,
+          finished_at: at
+        });
+        pruneForceRequests(next.force_requests);
+        return true;
+      });
+    },
+
+    /**
      * Give a request that answered `started` the verdict its merge got later
      * (worker-force-api §1). A refusal turns the step that queued the merge
      * into the failed one, so a resend reads what really happened.
@@ -15249,17 +15304,7 @@ export function createQueueStore(options = {}) {
               row.operation_id === input.operation_id &&
               row.repo_id === input.repo_id
           );
-          if (
-            !request ||
-            request.execution_id !== null ||
-            request.failure ||
-            request.cancelled_at !== undefined
-          ) {
-            return false;
-          }
-          request.cancelled_at = now();
-          delete request.resource_wait;
-          return true;
+          return withdrawManualDeploy(request, now());
         }
         if (
           !operation ||

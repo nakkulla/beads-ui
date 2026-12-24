@@ -11,9 +11,9 @@
  * @import { RepoOperation } from './queue-store.js'
  * @import { ForcedResult } from './force/records.js'
  */
-import crypto from 'node:crypto';
 import { queryDeployEffect } from './deploy-effect.js';
 import { prRepoSlugFromUrl } from './external-pr.js';
+import { forcedRunId } from './force/records.js';
 import { executionGeneration } from './force/targets.js';
 
 /** How long the supervisor gets to end its script before the group is killed. */
@@ -23,20 +23,6 @@ const LOCK_RELEASE_WAIT_MS = 30_000;
 const POLL_MS = 200;
 
 const TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled']);
-
-/**
- * A request id the manual run admissions accept, the same for the same forced
- * request, so a resent one finds the run it already started.
- *
- * @param {string} request_id
- */
-export function forcedRunId(request_id) {
-  return `force-${crypto
-    .createHash('sha256')
-    .update(request_id)
-    .digest('hex')
-    .slice(0, 40)}`;
-}
 
 /**
  * @typedef {{ ok: false, code: string }} ForcedRefusal

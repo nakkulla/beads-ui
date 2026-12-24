@@ -9,6 +9,7 @@ import {
   conversationRecord,
   createForceFixture
 } from './force-fixture.js';
+import { normalizeForceRequests, pruneForceRequests } from './records.js';
 
 /** @type {ReturnType<typeof createForceFixture>[]} */
 const fixtures = [];
@@ -120,6 +121,177 @@ describe('force request', () => {
       state: 'done',
       outcome: 'failed',
       failure: { reason: 'superseded' }
+    });
+  });
+
+  test.each([
+    { kind: 'pr_wait', bead_id: 'UI-1' },
+    { kind: 'bead', bead_id: 'UI-1', operation_id: 'op-1' }
+  ])(
+    'leaves a waiting request on another record of the Bead: $kind',
+    async (target) => {
+      const waiting = {
+        request_id: 'request-waiting',
+        digest: '{}',
+        target,
+        bead_id: 'UI-1',
+        action: target.kind === 'bead' ? 'pass' : 'settle',
+        actor: SESSION,
+        reason: '시험',
+        at: 100,
+        state: 'queued',
+        outcome: 'queued',
+        waiting_for: { operation_id: 'op-1', generation: 'run-1' }
+      };
+      const { force, queue } = fixture({
+        queue: {
+          ...OPEN_CONVERSATION,
+          force_requests: { [waiting.request_id]: waiting }
+        }
+      });
+
+      await force(CONVERSATION, 'settle');
+
+      expect(queue().force_requests['request-waiting'].state).toBe('queued');
+    }
+  );
+});
+
+describe('the records kept for a resent request', () => {
+  /**
+   * Finished requests, the oldest first.
+   *
+   * @param {number} count
+   */
+  const finished = (count) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, index) => {
+        const request_id = `request-old-${String(index).padStart(5, '0')}`;
+        return [
+          request_id,
+          {
+            request_id,
+            digest: 'd',
+            target: CONVERSATION,
+            bead_id: 'UI-1',
+            action: 'settle',
+            actor: SESSION,
+            reason: '시험',
+            at: 2_000_000 + index,
+            state: 'done',
+            outcome: 'applied',
+            steps: [{ step: 'settle:conversation UI-1:resolve', result: 'ok' }],
+            finished_at: 2_000_000 + index,
+            history: 'ok'
+          }
+        ];
+      })
+    );
+
+  /**
+   * Put more finished requests than are kept in full into the queue file.
+   *
+   * @param {ReturnType<typeof fixture>} made
+   * @param {Record<string, any>} [others]
+   */
+  function fill(made, others = {}) {
+    const queue = JSON.parse(fs.readFileSync(made.file, 'utf8'));
+    fs.writeFileSync(
+      made.file,
+      JSON.stringify({
+        ...queue,
+        force_requests: { ...queue.force_requests, ...finished(320), ...others }
+      })
+    );
+  }
+
+  test('answers one whose full record is gone as it answered then', async () => {
+    const made = fixture({ queue: {} });
+    const request_id = 'request-first-of-many';
+    const target = { kind: /** @type {const} */ ('queue') };
+    const patch = { request_id, path: ['nowhere', 'at', 'all'], value: 1 };
+    const first = await made.force(target, 'patch', patch);
+    fill(made);
+    const later = made.restart();
+    await later.force(target, 'patch', { path: ['slots'], value: 3 });
+
+    const again = await made.restart().force(target, 'patch', patch);
+    const other = await made.restart().force(target, 'patch', {
+      ...patch,
+      value: 2
+    });
+
+    expect(first.outcome).toBe('failed');
+    expect(later.queue().force_requests[request_id].steps).toEqual([]);
+    expect(again).toMatchObject({
+      outcome: 'failed',
+      failure: first.failure,
+      line: first.line
+    });
+    expect(other).toMatchObject({ ok: false, code: 'request_id_reused' });
+  });
+
+  test('keeps a merge whose end is still followed whole', () => {
+    const [sample] = Object.values(finished(1));
+    const requests = normalizeForceRequests({
+      ...finished(320),
+      'request-followed': {
+        ...sample,
+        outcome: 'started',
+        finished_at: 1,
+        follow: {
+          kind: 'merge',
+          bead_id: 'UI-1',
+          authority_id: 'merge-1',
+          head_sha: 'a'.repeat(40)
+        }
+      }
+    });
+
+    pruneForceRequests(requests);
+
+    expect(requests['request-followed']).toMatchObject({
+      follow: { authority_id: 'merge-1' },
+      steps: [{ result: 'ok' }]
+    });
+  });
+
+  test('forgets the oldest once their number passes the limit', () => {
+    const requests = normalizeForceRequests(finished(2_305));
+
+    pruneForceRequests(requests);
+
+    expect(Object.keys(requests)).toHaveLength(2_300);
+    expect(requests['request-old-00004']).toBeUndefined();
+    expect(requests['request-old-00005']).toBeDefined();
+  });
+
+  test('writes the history of a request that waited behind all of them', async () => {
+    const made = fixture({ queue: OPEN_CONVERSATION });
+    fill(made, {
+      'request-waited-long': {
+        request_id: 'request-waited-long',
+        digest: 'd',
+        target: CONVERSATION,
+        bead_id: 'UI-1',
+        action: 'settle',
+        actor: SESSION,
+        reason: '시험',
+        at: 1,
+        state: 'queued',
+        outcome: 'queued',
+        steps: [],
+        waiting_for: null
+      }
+    });
+    const later = made.restart();
+
+    await later.handler.drain();
+
+    expect(later.queue().force_requests['request-waited-long']).toMatchObject({
+      outcome: 'applied',
+      history: 'ok',
+      steps: [{ result: 'ok' }]
     });
   });
 });

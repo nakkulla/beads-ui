@@ -5,7 +5,9 @@
  *
  * @import { ForceAction, ForceTargetKind } from './exits.js'
  */
+import crypto from 'node:crypto';
 import { FORCE_TARGET_FIELDS, FORCE_TARGET_IDS } from './exits.js';
+import { resultLine } from './result-line.js';
 
 /**
  * @typedef {{ kind: 'click' }|{ kind: 'session', session_ref: string }} ForceActor
@@ -79,6 +81,8 @@ import { FORCE_TARGET_FIELDS, FORCE_TARGET_IDS } from './exits.js';
  * @property {string[]} [notes] - Lines the response must repeat, such as an
  * interrupted deployment.
  * @property {ForceFollow} [follow] - Gone once the verdict is in.
+ * @property {string} [line] - The result line, once the steps it is made of
+ * are no longer kept.
  */
 
 /**
@@ -123,8 +127,32 @@ import { FORCE_TARGET_FIELDS, FORCE_TARGET_IDS } from './exits.js';
  * @typedef {{ landing: string, pr_url: string|null, target_sha: string|null, head_sha: string|null, at: number }} UnconfirmedAcceptance
  */
 
-/** Finished requests kept for replay answers, oldest dropped first. */
-export const FORCE_REQUESTS_KEPT = 300;
+/** Finished requests kept with every step they took. */
+const FORCE_REQUESTS_KEPT = 300;
+
+/**
+ * Finished requests kept beyond those by their answer alone. While one is
+ * here its id is never taken for a new request. The queue file is written
+ * again on every change, so the number has an end: a reduced record takes
+ * about half a kilobyte, and 2,000 stay near one megabyte, no more than a
+ * busy queue already weighs. At a few dozen requests a day they reach months
+ * back, and a request is sent again within minutes.
+ */
+const FORCE_ANSWERS_KEPT = 2_000;
+
+/**
+ * A request id the manual run admissions accept, the same for the same forced
+ * request, so a resent one finds the run it already asked for.
+ *
+ * @param {string} request_id
+ */
+export function forcedRunId(request_id) {
+  return `force-${crypto
+    .createHash('sha256')
+    .update(request_id)
+    .digest('hex')
+    .slice(0, 40)}`;
+}
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 
@@ -328,6 +356,7 @@ function normalizeRequest(request_id, value) {
         ? value.history
         : null,
     ...(notes.length > 0 ? { notes } : {}),
+    ...(text(value.line) ? { line: value.line } : {}),
     ...(follow &&
     follow.kind === 'merge' &&
     text(follow.bead_id) &&
@@ -362,20 +391,34 @@ export function normalizeForceRequests(raw) {
 }
 
 /**
- * Drop the oldest finished requests beyond the cap. One still running or
- * queued always stays: a replay continues it.
+ * Reduce the requests that finished longest ago to their answer, and drop the
+ * oldest of those beyond the cap. One still running or queued stays whole,
+ * because a replay continues it, and so does one whose merge is still followed
+ * or whose history line is not written yet.
  *
  * @param {Record<string, ForceRequestRecord>} requests
  */
 export function pruneForceRequests(requests) {
-  const finished = Object.values(requests)
-    .filter((record) => record.state === 'done')
-    .sort((a, b) => a.at - b.at);
-  for (const record of finished.slice(
-    0,
-    Math.max(0, finished.length - FORCE_REQUESTS_KEPT)
-  )) {
-    delete requests[record.request_id];
+  const over = Object.values(requests)
+    .filter(
+      (record) =>
+        record.state === 'done' && !record.follow && record.history !== null
+    )
+    .sort((a, b) => (b.finished_at ?? b.at) - (a.finished_at ?? a.at))
+    .slice(FORCE_REQUESTS_KEPT);
+  for (const [index, record] of over.entries()) {
+    if (index >= FORCE_ANSWERS_KEPT) {
+      delete requests[record.request_id];
+      continue;
+    }
+    record.line ??= resultLine(record);
+    record.steps = [];
+    record.skipped_checks = [];
+    record.reason = null;
+    record.pin = null;
+    delete record.notes;
+    delete record.path;
+    delete record.value;
   }
 }
 

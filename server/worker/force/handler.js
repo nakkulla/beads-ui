@@ -26,7 +26,11 @@ import {
   createForceRun,
   failureReason
 } from './run.js';
-import { executionGeneration, locateTarget } from './targets.js';
+import {
+  executionGeneration,
+  locateTarget,
+  targetIdentity
+} from './targets.js';
 
 const log = debug('worker:force');
 
@@ -87,7 +91,7 @@ function responseOf(record) {
     failure: record.failure,
     waiting_for: record.waiting_for,
     notes: record.notes ?? [],
-    line: resultLine(record),
+    line: record.line ?? resultLine(record),
     history: record.history
   };
 }
@@ -272,6 +276,31 @@ export function createForceHandler(deps) {
   }
 
   /**
+   * Take the place of the earlier requests on the same thing that still wait
+   * behind a running script (spec §8). Judged in the target's own turn: one
+   * that came a moment earlier has gone to wait by now, or is finished.
+   *
+   * @param {ForceRequestRecord} request
+   */
+  function supersedeEarlier(request) {
+    const identity = targetIdentity(request.target);
+    const records = Object.values(store.snapshot(workspace).force_requests);
+    const own = records.findIndex(
+      (record) => record.request_id === request.request_id
+    );
+    for (const [index, record] of records.entries()) {
+      if (
+        record.state === 'queued' &&
+        (record.at < request.at || (record.at === request.at && index < own)) &&
+        targetIdentity(record.target) === identity
+      ) {
+        store.supersedeForceRequest(workspace, record.request_id);
+      }
+    }
+    writeMissedHistory();
+  }
+
+  /**
    * @param {string} request_id
    * @returns {Promise<ForceResponse>}
    */
@@ -280,6 +309,7 @@ export function createForceHandler(deps) {
     if (!request || request.state === 'done') {
       return responseOf(request ?? missingRecord(request_id));
     }
+    supersedeEarlier(request);
     const run = createForceRun({
       record: request,
       persist: (step) => {
@@ -356,28 +386,6 @@ export function createForceHandler(deps) {
   }
 
   /**
-   * A newer request on the same thing takes the place of one still waiting
-   * behind a running script (spec §8).
-   *
-   * @param {string} line
-   */
-  function supersedeQueued(line) {
-    for (const record of Object.values(
-      store.snapshot(workspace).force_requests
-    )) {
-      if (record.state !== 'queued' || in_flight.has(record.request_id)) {
-        continue;
-      }
-      if (lineOf(record) === line) {
-        finish(record.request_id, {
-          outcome: 'failed',
-          failure: { step: 'queue:wait', reason: 'superseded' }
-        });
-      }
-    }
-  }
-
-  /**
    * @param {unknown} body
    * @param {'rest'|'ws'} channel
    * @returns {Promise<ForceAnswer>}
@@ -416,11 +424,9 @@ export function createForceHandler(deps) {
         `no ${input.target.kind} with that identifier`
       );
     }
-    const { bead_id } = located;
-    supersedeQueued(lineOf({ target: input.target, bead_id }));
     const opened = store.openForceRequest(workspace, {
       ...input,
-      bead_id,
+      bead_id: located.bead_id,
       ...(interrupt ? { interrupt: /** @type {const} */ (true) } : {}),
       skipped_checks: [
         ...(forceExit(input.target.kind, input.action)?.skips ?? [])

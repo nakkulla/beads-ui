@@ -1299,6 +1299,65 @@ describe('a request behind a running script', () => {
     );
   });
 
+  test('runs once for two requests that came together', async () => {
+    const made = mergedRows(running);
+
+    const answers = await Promise.all([
+      made.force(onOperation('dep'), 'run', { request_id: 'together-1' }),
+      made.force(onOperation('dep'), 'run', { request_id: 'together-2' })
+    ]);
+    made.processes.delete(600);
+    await made.handler.drain();
+
+    expect(answers.map(({ outcome }) => outcome)).toEqual(['queued', 'queued']);
+    expect(made.queue().force_requests['together-1']).toMatchObject({
+      outcome: 'failed',
+      failure: { reason: 'superseded' }
+    });
+    expect(made.queue().force_requests['together-2'].outcome).toBe('started');
+    expect(made.runs.map((run) => run.kind)).toEqual(['deploy']);
+  });
+
+  test.each([
+    { newer: 'run', deployed: 1 },
+    { newer: 'skip', deployed: 0 }
+  ])(
+    'deploys $deployed times when a newer $newer replaces a run that waited for the lock, across a restart',
+    async ({ newer, deployed }) => {
+      const made = mergedRows({
+        operations: (repo_id) => ({ dep: deployment(repo_id, FAILED) })
+      });
+      made.repo.lock_held = true;
+      const waited = await made.force(onOperation('dep'), 'run', {
+        request_id: 'waits-for-lock'
+      });
+      const later = made.restart();
+
+      await later.force(onOperation('dep'), newer);
+      made.repo.lock_held = false;
+      await later.att.repoOperationCoordinator.reconcile(made.workspace);
+      await later.handler.drain();
+      await later.att.repoOperationCoordinator.reconcile(made.workspace);
+
+      expect(waited).toMatchObject({
+        outcome: 'queued',
+        waiting_for: { own: true }
+      });
+      expect(later.queue().force_requests['waits-for-lock']).toMatchObject({
+        outcome: 'failed',
+        failure: { reason: 'superseded' }
+      });
+      expect(made.runs).toHaveLength(deployed);
+      expect(
+        later
+          .queue()
+          .manual_deploy_requests.filter(
+            (row) => row.cancelled_at === undefined && !row.execution_id
+          )
+      ).toEqual([]);
+    }
+  );
+
   test('ends the run the caller named and goes ahead of it', async () => {
     const { force, queue, runs, processes, att, workspace } =
       mergedRows(running);

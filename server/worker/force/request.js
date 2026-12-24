@@ -11,6 +11,7 @@
  * @import { ForceAction } from './exits.js'
  * @import { ForceActor, ForcePin, ForceTarget } from './records.js'
  */
+import crypto from 'node:crypto';
 import { canonicalJson } from '../../../app/data/keyed-patch.js';
 import { parseSessionRef } from '../session-ref.js';
 import { forceExit } from './exits.js';
@@ -189,17 +190,22 @@ export function parseForceRequest(body, channel, deps) {
     ok: true,
     request: {
       request_id: input.request_id,
-      digest: String(
-        canonicalJson({
-          target,
-          action,
-          actor,
-          reason,
-          pin,
-          interrupt,
-          ...patch
-        })
-      ),
+      digest: crypto
+        .createHash('sha256')
+        .update(
+          String(
+            canonicalJson({
+              target,
+              action,
+              actor,
+              reason,
+              pin,
+              interrupt,
+              ...patch
+            })
+          )
+        )
+        .digest('hex'),
       target,
       action,
       actor,

@@ -6,9 +6,38 @@
  * @import { Attempt, Queue, RepoOperation } from '../queue-store.js'
  * @import { ForceTarget } from './records.js'
  */
+import { FORCE_TARGET_IDS } from './exits.js';
 
 /** Runners a provider hold can name. */
 const RUNNERS = ['claude', 'codex', 'agy'];
+
+/**
+ * Identifiers a target may carry that make it another one: one Bead's link to
+ * one operation, one account of a runner.
+ *
+ * @type {Readonly<Record<string, ReadonlyArray<string>>>}
+ */
+const NARROWING_IDS = Object.freeze({
+  bead: ['operation_id'],
+  provider_hold: ['target_id']
+});
+
+/**
+ * One name for the thing a request is about. Requests about the same Bead take
+ * turns, but only one with the same identity takes another's place.
+ *
+ * @param {ForceTarget} target
+ * @returns {string}
+ */
+export function targetIdentity(target) {
+  return JSON.stringify([
+    target.kind,
+    ...[
+      ...FORCE_TARGET_IDS[target.kind],
+      ...(NARROWING_IDS[target.kind] ?? [])
+    ].map((field) => /** @type {any} */ (target)[field] ?? null)
+  ]);
+}
 
 /**
  * The seat a Bead waits in, or null.
