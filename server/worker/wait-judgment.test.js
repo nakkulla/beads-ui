@@ -3525,6 +3525,60 @@ describe('a person resuming a stopped Worker', () => {
     expect(result.resolution).toContain('[세션에서 이어가기]');
   });
 
+  /**
+   * A window closed on a bare `실패`/`환경` line, and its one wait reason.
+   *
+   * @param {string} classification
+   * @param {Record<string, any>} [queue]
+   */
+  function closedOnLine(classification, queue = {}) {
+    const attempt = closed('unclassified', {
+      cause_detail: {
+        summary: '실패 · 권한 없음',
+        recovery: {
+          classification,
+          disposition: 'wait',
+          reason: 'unclassified'
+        }
+      }
+    });
+    return run({ queue: { queue: [], attempts: { a: attempt }, ...queue } })
+      .wait_reasons[0];
+  }
+
+  /** @param {any} result */
+  const ops = (result) =>
+    result.actions.map((/** @type {any} */ action) => action.op);
+
+  test.each(['past_failure_line', 'environment_line'])(
+    'offers the Worker resume of a window closed on %s once',
+    (classification) => {
+      const result = closedOnLine(classification);
+
+      expect(ops(result)).toEqual([
+        'worker-resolve-in-session',
+        'worker-attempt-resume',
+        'worker-discard'
+      ]);
+    }
+  );
+
+  test('withholds that resume while a conversation is open on the stop', () => {
+    const result = closedOnLine('past_failure_line', {
+      interactive_sessions: {
+        'UI-1:inquiry': {
+          bead_id: 'UI-1',
+          kind: 'inquiry',
+          state: 'live',
+          settled_at: null,
+          launched_at: 1
+        }
+      }
+    });
+
+    expect(ops(result)).not.toContain('worker-attempt-resume');
+  });
+
   test('asks nothing more of a person whose resume waits for a slot', () => {
     const result = closedAuthority({
       resume_reserved: { stop_id: 'a', at: NOW }

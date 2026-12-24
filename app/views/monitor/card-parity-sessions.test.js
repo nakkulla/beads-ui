@@ -1347,6 +1347,37 @@ describe('stopped Worker parity (UI-npf7)', () => {
     ]);
   });
 
+  test.each([
+    ['past_failure_line', '실패 · 권한 없음'],
+    ['environment_line', '환경 · command not found']
+  ])(
+    'gives a window closed on %s its Worker exit on both tabs',
+    async (classification, summary) => {
+      const { worker, monitor } = await drawStops(
+        {},
+        {
+          cause_detail: {
+            summary,
+            recovery: {
+              classification,
+              disposition: 'wait',
+              reason: 'unclassified'
+            }
+          }
+        }
+      );
+
+      const exits = [worker, monitor].map((tab) =>
+        card(tab, 'K-1').querySelector('.rtile__handoff:enabled')
+      );
+
+      expect(exits.map((exit) => exit?.textContent?.trim())).toEqual([
+        '워커로 이어가기',
+        '워커로 이어가기'
+      ]);
+    }
+  );
+
   /**
    * Press one exit, write `text` in the dialog, and read what was sent.
    *

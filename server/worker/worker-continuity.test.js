@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { beforeEach, expect, onTestFinished, test, vi } from 'vitest';
+import { beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest';
 import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
 import { createBdMetadata } from './bd-metadata.js';
 import { createHistoryFeed } from './history-feed.js';
@@ -2715,4 +2715,233 @@ test('keeps the place of a reserved resume across later presses', async () => {
   await w.press({ text: '나중 지시' });
 
   expect(w.inspect().reserved_at).toBe(1_000_000);
+});
+
+describe('a window that did something else after it stopped', () => {
+  /**
+   * An authority stop whose resume waits for a slot the test hands out.
+   *
+   * @param {Parameters<typeof stopped>[2]} [seams]
+   * @param {Parameters<typeof stopped>[1]} [script]
+   */
+  async function reserved(seams = {}, script = []) {
+    let room = false;
+    const w = await stopped('authority', script, {
+      canRun: () => room,
+      ...seams
+    });
+    const stop_id = w.stop();
+    await w.press({ grant: GRANT });
+    return {
+      ...w,
+      stop_id,
+      free() {
+        room = true;
+      }
+    };
+  }
+
+  test.each(
+    /** @type {[string, Record<string, any>, () => boolean][]} */ ([
+      ['a prompt typed in the window', { turn: 't2' }, () => false],
+      ['a newer process', { turn: 't2', generation: 72 }, () => true],
+      [
+        'a turn nobody can explain',
+        { turn: 't2' },
+        () => {
+          throw new Error('transcript gone');
+        }
+      ]
+    ])
+  )(
+    'ends the reservation and its permission on %s',
+    async (_label, change, onlyCompacted) => {
+      const w = await reserved({ onlyCompacted });
+
+      Object.assign(w.current, change);
+      w.free();
+      await w.observe({});
+      await w.observe({});
+
+      expect(w.requests).toHaveLength(0);
+      expect(w.inspect()).toMatchObject({
+        phase: 'waiting',
+        wait: 'authority',
+        pending_resume: null
+      });
+      expect(w.inspect().grant).toBeUndefined();
+      expect(w.stop()).not.toBe(w.stop_id);
+    }
+  );
+
+  test('takes a new press for the stop that followed', async () => {
+    const w = await reserved();
+    w.current.turn = 't2';
+    w.free();
+    await w.observe({});
+
+    const old = await w.press({ stop_id: w.stop_id, grant: GRANT });
+    const result = await w.press({ grant: 'push만' });
+
+    expect(old).toMatchObject({ ok: false, reason: 'stop_changed' });
+    expect(result.ok).toBe(true);
+    expect(w.requests).toHaveLength(1);
+    expect(w.inspect().grant).toMatchObject({ text: 'push만' });
+  });
+
+  test('delivers the same reservation once after an idle session compacted itself', async () => {
+    const seen = /** @type {number[][]} */ ([]);
+    const w = await reserved({
+      onlyCompacted: (_attempt, from, to) => {
+        seen.push([from, to]);
+        return true;
+      }
+    });
+    const { grant } = w.inspect();
+
+    Object.assign(w.current, { turn: 'summary', cursor: 200 });
+    await w.observe({});
+    const waiting = [w.stop(), w.inspect().grant];
+    w.free();
+    await w.observe({});
+    await w.observe({});
+
+    expect(seen).toEqual([[80, 200]]);
+    expect(waiting).toEqual([w.stop_id, grant]);
+    expect(w.requests).toHaveLength(1);
+    expect(w.inspect()).toMatchObject({ phase: 'work', grant });
+  });
+
+  test('keeps the retries of a refused delivery through a compaction', async () => {
+    const w = await reserved(
+      { canRun: () => true, onlyCompacted: () => true },
+      Array(9).fill('refused')
+    );
+
+    w.current.turn = 'summary';
+    for (let i = 0; i < 5; i++) {
+      w.wait(30_000);
+      await w.observe({});
+    }
+
+    expect(w.requests).toHaveLength(3);
+    expect(w.stop()).toBe(w.stop_id);
+    expect(w.inspect().reason).toBe('resume_refused');
+  });
+
+  test.each([
+    ['refuses the dialog of the earlier stop', () => false, 'stop_changed', 0],
+    ['takes the dialog opened before a compaction', () => true, undefined, 1]
+  ])(
+    '%s although nobody had reserved anything',
+    async (_label, onlyCompacted, reason, sent) => {
+      const w = await stopped('authority', [], { onlyCompacted });
+      const stop_id = w.stop();
+      w.current.turn = 't2';
+
+      const result = await w.press({ stop_id, grant: GRANT });
+
+      expect(result.reason).toBe(reason);
+      expect(w.requests).toHaveLength(sent);
+      expect(w.inspect().grant?.text).toBe(sent ? GRANT : undefined);
+    }
+  );
+
+  test('stays paused when the press meets another stop', async () => {
+    const w = await stopped('authority');
+    await w.observe({ pause: true });
+    w.current.turn = 't2';
+
+    const result = await w.press({ grant: GRANT });
+
+    expect(result).toMatchObject({ ok: false, reason: 'stop_changed' });
+    expect(w.inspect()).toMatchObject({ phase: 'paused', paused: true });
+    expect(w.requests).toHaveLength(0);
+  });
+
+  test.each([
+    [
+      'keeps',
+      true,
+      { wait: 'prerequisite', fixes: { base: ['UI-old'], ids: ['UI-9'] } }
+    ],
+    [
+      'starts over',
+      false,
+      { wait: 'authority', fixes: { base: null, ids: [] } }
+    ]
+  ])(
+    '%s the issues that fix the stop when only a compaction is %s',
+    async (_label, only, expected) => {
+      const w = await stopped('authority', [], { onlyCompacted: () => only });
+      await w.observe({ fixes: fixes(w, { ids: ['UI-9'], waits: true }) });
+
+      w.current.turn = 't2';
+      await w.observe({});
+
+      expect(w.inspect()).toMatchObject({
+        ...expected,
+        fixes: { ...expected.fixes, stop: w.stop() }
+      });
+    }
+  );
+});
+
+test('human_resume keeps the retry limit and interval however often it is pressed', async () => {
+  const w = await stopped('authority', Array(9).fill('refused'));
+  await w.press({ grant: GRANT });
+
+  await w.press({ grant: GRANT });
+  await w.press();
+  const early = w.requests.length;
+  w.wait(29_999);
+  await w.press();
+  const waiting = w.requests.length;
+  w.wait(1);
+  await w.press();
+  await w.press();
+  w.wait(30_000);
+  await w.observe({});
+  w.wait(30_000);
+  await w.observe({});
+
+  expect([early, waiting]).toEqual([1, 1]);
+  expect(w.requests).toHaveLength(3);
+  expect(w.inspect().reason).toBe('resume_refused');
+});
+
+test('human_resume sends the latest text at the time already set for the retry', async () => {
+  const w = await stopped('authority', ['refused']);
+  await w.press({ grant: 'push만' });
+
+  const result = await w.press({ grant: GRANT });
+  const early = w.requests.length;
+  w.wait(30_000);
+  await w.observe({});
+
+  expect(result).toMatchObject({ ok: true, pending: 'delivery' });
+  expect(result.reason).not.toBe('resume_reserved');
+  expect(early).toBe(1);
+  expect(w.requests).toHaveLength(2);
+  expect(w.texts[1]).toContain(w.inspect().grant.id);
+  expect(w.inspect().grant.text).toBe(GRANT);
+});
+
+test('human_resume counts afresh for a press made after the retries ran out', async () => {
+  const w = await stopped('authority', Array(9).fill('refused'));
+  await w.press();
+  for (let i = 0; i < 3; i++) {
+    w.wait(30_000);
+    await w.observe({});
+  }
+  const spent = w.requests.length;
+
+  await w.press();
+  for (let i = 0; i < 4; i++) {
+    w.wait(30_000);
+    await w.observe({});
+  }
+
+  expect(spent).toBe(3);
+  expect(w.requests).toHaveLength(6);
 });

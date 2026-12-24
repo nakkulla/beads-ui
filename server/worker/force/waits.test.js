@@ -432,8 +432,83 @@ describe('forced resume', () => {
     const answer = await resume();
 
     expect(answer.outcome).toBe('started');
-    expect(stepsOf(answer)).toEqual(['resume:attempt UI-1-1 → ok']);
+    expect(stepsOf(answer)).toEqual([
+      'stop:attempt UI-1-1 → ok',
+      'resume:attempt UI-1-1 → ok'
+    ]);
     expect(launch).not.toHaveBeenCalled();
+  });
+
+  test('says a stop that already went on was continued', async () => {
+    const { resume } = stopped({ attempt_id: 'UI-1-2', already: true });
+
+    const answer = await resume();
+
+    expect(answer.outcome).toBe('applied');
+    expect(stepsOf(answer)).toEqual([
+      'stop:attempt UI-1-1 → ok',
+      'resume:attempt UI-1-1 → skipped'
+    ]);
+    expect(answer.line).toContain('이미 이어');
+  });
+
+  test('asks for the stop it first saw when a restart cut the request off', async () => {
+    const made = fixture({
+      queue: {
+        attempts: {
+          'UI-1-1': {
+            ...attemptRecord({
+              attempt_id: 'UI-1-1',
+              bead_id: 'UI-1',
+              status: 'waiting',
+              session_id: 'session-1',
+              finished_at: 200
+            }),
+            transport: 'hub',
+            hub_phase: 'closed',
+            cause_detail: { recovery: { reason: 'authority' } },
+            continuity: { phase: 'waiting', slot: false, stop_id: 'first' }
+          }
+        }
+      }
+    });
+    const target = {
+      kind: /** @type {const} */ ('attempt'),
+      attempt_id: 'UI-1-1'
+    };
+    const request_id = 'request-cut-off';
+    const spy = (/** @type {any} */ scheduler) =>
+      vi
+        .spyOn(scheduler, 'forceResume')
+        .mockResolvedValue({ ok: false, reason: 'stop_changed' });
+    const before = spy(made.att.scheduler);
+    await made.force(target, 'resume', { request_id });
+    // The server stopped after the resume and before it wrote that step. The
+    // same attempt has stopped on something else since.
+    const file = queueFilePath(made.workspace);
+    const queue = JSON.parse(fs.readFileSync(file, 'utf8'));
+    Object.assign(queue.force_requests[request_id], {
+      state: 'running',
+      outcome: null,
+      failure: null,
+      finished_at: null,
+      history: null,
+      steps: queue.force_requests[request_id].steps.slice(0, 1)
+    });
+    queue.attempts['UI-1-1'].continuity.stop_id = 'second';
+    fs.writeFileSync(file, JSON.stringify(queue));
+    const later = made.restart();
+    const after = spy(later.att.scheduler);
+
+    const answer = await later.force(target, 'resume', { request_id });
+
+    const asked = ['UI-1-1', request_id, 'first'];
+    expect(before.mock.calls[0].slice(1)).toEqual(asked);
+    expect(after.mock.calls[0].slice(1)).toEqual(asked);
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { reason: 'stop_changed' }
+    });
   });
 
   test('says that a resume reserved for want of a slot goes on later', async () => {

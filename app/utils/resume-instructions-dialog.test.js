@@ -289,4 +289,48 @@ describe('requestResumeInstructions 허락 안내 (UI-npf7)', () => {
       ).not.toContain('허락');
     }
   );
+
+  test.each([
+    [true, '\n  main에 push\n    한 번만  \n'],
+    [false, 'main에 push\n    한 번만']
+  ])('returns the text as written only with grant %s', async (grant, sent) => {
+    const written = requestResumeInstructions({
+      bead_id: 'UI-1',
+      kind: 'session',
+      grant
+    });
+    openInput();
+    const textarea = /** @type {HTMLTextAreaElement} */ (
+      document.querySelector('.resume-instructions-dialog textarea')
+    );
+    textarea.value = '\n  main에 push\n    한 번만  \n';
+    textarea.dispatchEvent(new Event('input'));
+
+    /** @type {HTMLButtonElement} */ (
+      document.querySelector('.resume-instructions-dialog .op-btn--primary')
+    ).click();
+
+    await expect(written).resolves.toBe(sent);
+  });
+
+  test('sends no permission of blanks alone', () => {
+    requestResumeInstructions({
+      bead_id: 'UI-1',
+      kind: 'session',
+      grant: true
+    });
+    openInput();
+    const textarea = /** @type {HTMLTextAreaElement} */ (
+      document.querySelector('.resume-instructions-dialog textarea')
+    );
+
+    textarea.value = ' \n ';
+    textarea.dispatchEvent(new Event('input'));
+
+    expect(
+      /** @type {HTMLButtonElement} */ (
+        document.querySelector('.resume-instructions-dialog .op-btn--primary')
+      ).disabled
+    ).toBe(true);
+  });
 });

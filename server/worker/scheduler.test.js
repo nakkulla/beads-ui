@@ -94,6 +94,7 @@ import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
 import { createQuickfixLanding } from './quickfix-landing.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
 import * as operationPolicy from './repo-operation-policy.js';
+import * as watchdog from './repo-operation-runner-watchdog.js';
 import { resolutionItem, resolutionRoot } from './repo-resolution.js';
 import {
   manualVerifyOperationId,
@@ -10036,7 +10037,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
 
     /** @param {string} attempt_id */
     const saved = (attempt_id) =>
-      path.join(hubAttemptDirectory(WS, attempt_id), 'resume.json');
+      savedResumes(hubAttemptDirectory(WS, attempt_id));
 
     /**
      * A person's resume that found every slot busy.
@@ -10080,10 +10081,11 @@ describe('same-session conversation return (UI-nuwy)', () => {
     test('keeps the text of a reserved resume private', async () => {
       const { env, id } = await reserved();
 
-      const mode = fs.statSync(saved(id)).mode & 0o777;
+      const [file, ...others] = saved(id);
 
-      expect(mode).toBe(0o600);
-      expect(fs.readFileSync(saved(id), 'utf8')).toContain('비밀 지시');
+      expect(others).toEqual([]);
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+      expect(fs.readFileSync(file, 'utf8')).toContain('비밀 지시');
       expect(JSON.stringify(env.store.snapshot(WS))).not.toContain('비밀 지시');
     });
 
@@ -10103,7 +10105,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
         '비밀 지시'
       );
       expect(attemptOf(env, id).resume_reserved).toBeUndefined();
-      expect(fs.existsSync(saved(id))).toBe(false);
+      expect(saved(id)).toEqual([]);
     });
 
     test('continues a reserved resume once after a restart', async () => {
@@ -10118,7 +10120,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
       await restarted.scheduler.reconcileInteractiveSessions(WS);
 
       expect(children(restarted, id)).toHaveLength(1);
-      expect(fs.existsSync(saved(id))).toBe(false);
+      expect(saved(id)).toEqual([]);
     });
 
     test('waits for its serial lane and continues once the lane is free', async () => {
@@ -10175,12 +10177,12 @@ describe('same-session conversation return (UI-nuwy)', () => {
         const { env, id, pass } = await reserved();
 
         await release(env, id);
-        const left = fs.existsSync(saved(id));
+        const left = saved(id);
         freeSlot(env);
         await flush();
         await pass();
 
-        expect(left).toBe(false);
+        expect(left).toEqual([]);
         expect(children(env, id)).toHaveLength(0);
         expect(attemptOf(env, id)?.resume_reserved).toBeUndefined();
       }
@@ -10233,14 +10235,19 @@ describe('same-session conversation return (UI-nuwy)', () => {
         resume_refused: 'bd_snapshot_failed'
       });
       expect(attemptOf(env, id).resume_reserved).toBeUndefined();
-      expect(fs.existsSync(saved(id))).toBe(false);
+      expect(saved(id)).toEqual([]);
     });
 
     test('drops a reserved resume the server left while starting it', async () => {
       const { env, id, pass } = await reserved();
       env.store.updateAttempt(WS, {
         attempt_id: id,
-        patch: { resume_reserved: { stop_id: id, at: 1000, spent_at: 1001 } }
+        patch: {
+          resume_reserved: {
+            ...attemptOf(env, id).resume_reserved,
+            spent_at: 1001
+          }
+        }
       });
       freeSlot(env);
 
@@ -10249,7 +10256,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
 
       expect(children(env, id)).toHaveLength(0);
       expect(attemptOf(env, id).resume_refused).toBe('resume_unconfirmed');
-      expect(fs.existsSync(saved(id))).toBe(false);
+      expect(saved(id)).toEqual([]);
     });
 
     test('replaces the text of its one reservation on another press', async () => {
@@ -10292,6 +10299,136 @@ describe('same-session conversation return (UI-nuwy)', () => {
       expect(String(env.runner.spawnedBead('S1').prompt)).toContain(
         '비밀 지시'
       );
+    });
+
+    test('starts with the earlier text when the queue refuses the new reservation', async () => {
+      const { env, id, pass } = await reserved();
+      const write = env.store.updateAttempt;
+      env.store.updateAttempt = (
+        /** @type {any} */ workspace,
+        /** @type {any} */ input
+      ) =>
+        input.patch.resume_reserved
+          ? /** @type {any} */ ({ ok: false, reason: 'disk_full' })
+          : write(workspace, input);
+
+      const result = await env.scheduler.resume(WS, id, {
+        ...person,
+        instructions: '나중 지시'
+      });
+      env.store.updateAttempt = write;
+      const kept = saved(id).length;
+      freeSlot(env);
+      await pass();
+
+      const prompt = String(env.runner.spawnedBead('S1').prompt);
+      expect(result).toEqual({
+        ok: true,
+        pending: 'slot_wait',
+        reason: 'resume_reserved'
+      });
+      expect(kept).toBe(1);
+      expect(prompt).toContain('비밀 지시');
+      expect(prompt).not.toContain('나중 지시');
+    });
+
+    test('clears a text no reservation names and keeps the one that is reserved', async () => {
+      const { env, id, pass } = await reserved();
+      const [kept] = saved(id);
+      const dir = path.dirname(kept);
+      writeHubRecord(dir, 'resume-lost.json', { attempt_id: id, id: 'lost' });
+      env.store.appendAttempt(WS, {
+        expected_revision: env.store.snapshot(WS).revision,
+        attempt: {
+          attempt_id: 'unreserved',
+          bead_id: 'S4',
+          status: 'waiting',
+          cause_detail: { recovery: { reason: 'authority' } }
+        }
+      });
+      const other = hubAttemptDirectory(WS, 'unreserved');
+      fs.mkdirSync(other, { recursive: true, mode: 0o700 });
+      writeHubRecord(other, 'resume-lost.json', {
+        attempt_id: 'unreserved',
+        id: 'lost'
+      });
+
+      await pass();
+
+      expect(saved(id)).toEqual([kept]);
+      expect(savedResumes(other)).toEqual([]);
+    });
+
+    test('cancels a reserved resume and its text on a pause', async () => {
+      const { env, id, pass } = await reserved();
+
+      const paused = await env.scheduler.pause(WS, id);
+      const left = saved(id);
+      const again = await env.scheduler.pause(WS, id);
+      freeSlot(env);
+      await pass();
+
+      expect(paused).toEqual({ ok: true });
+      expect(left).toEqual([]);
+      expect(again).toEqual({ ok: false, reason: 'not_running' });
+      expect(children(env, id)).toHaveLength(0);
+      expect(attemptOf(env, id)).toMatchObject({ status: 'waiting' });
+    });
+
+    test('starts nothing when the reservation is taken down while its start is checked', async () => {
+      const { env, id, pass } = await reserved();
+      freeSlot(env);
+      const read = env.bd.snapshotBead;
+      let taken = 0;
+      env.bd.snapshotBead = async (/** @type {string} */ bead_id) => {
+        if (attemptOf(env, id).resume_reserved?.spent_at) {
+          taken += 1;
+          await env.scheduler.withdraw(WS, id);
+        }
+        return read(bead_id);
+      };
+
+      await pass();
+      env.bd.snapshotBead = read;
+      await pass();
+
+      expect(taken).toBe(1);
+      expect(children(env, id)).toHaveLength(0);
+      expect(saved(id)).toEqual([]);
+      expect(attemptOf(env, id).resume_reserved).toBeUndefined();
+    });
+
+    test('reserves nothing again when a pause lands while a new text is checked', async () => {
+      const { env, id, pass } = await reserved();
+      const read = env.bd.readIssue;
+      env.bd.readIssue = async (/** @type {string} */ bead_id) => {
+        await env.scheduler.pause(WS, id);
+        return read(bead_id);
+      };
+
+      const result = await env.scheduler.resume(WS, id, {
+        ...person,
+        instructions: '나중 지시'
+      });
+      env.bd.readIssue = read;
+      freeSlot(env);
+      await pass();
+
+      expect(result).toEqual({ ok: false, reason: 'claim_cancelled' });
+      expect(children(env, id)).toHaveLength(0);
+      expect(saved(id)).toEqual([]);
+    });
+
+    test('answers a forced request with the attempt that already continued its stop', async () => {
+      const env = conversationEnv();
+      const prior = await stopForConversation(env);
+      const id = prior.attempt_id;
+      const { attempt_id } = await env.scheduler.resume(WS, id, person);
+
+      const result = await env.scheduler.forceResume(WS, id, 'request-1', id);
+
+      expect(result).toEqual({ ok: true, attempt_id, already: true });
+      expect(children(env, id)).toHaveLength(1);
     });
 
     test('refuses a resume whose reservation cannot be saved', async () => {
@@ -25578,6 +25715,20 @@ function busySlot({ store }, patch = {}) {
 /** @param {{ store: any }} env */
 function freeSlot({ store }) {
   store.updateAttempt(WS, { attempt_id: 'busy', patch: { status: 'stopped' } });
+}
+
+/**
+ * Every saved text of a reserved resume, whichever reservation wrote it.
+ *
+ * @param {string} dir
+ */
+function savedResumes(dir) {
+  return fs.existsSync(dir)
+    ? fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith('resume'))
+        .map((name) => path.join(dir, name))
+    : [];
 }
 
 /**
@@ -59779,8 +59930,8 @@ describe('session lane (UI-lbm5)', () => {
       stop_id,
       grant: text
     });
-    const file = path.join(hubAttemptDirectory(WS, attempt_id), 'resume.json');
-    const { grant } = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const dir = hubAttemptDirectory(WS, attempt_id);
+    const { grant } = JSON.parse(fs.readFileSync(savedResumes(dir)[0], 'utf8'));
     const launched = env.launcher.launch.mock.calls.length;
     freeSlot(env);
     await env.scheduler.reconcileInteractiveSessions(WS);
@@ -59800,7 +59951,7 @@ describe('session lane (UI-lbm5)', () => {
     expect(
       history + JSON.stringify([env.pushes, env.store.snapshot(WS)])
     ).not.toContain('하나만');
-    expect(fs.existsSync(file)).toBe(false);
+    expect(savedResumes(dir)).toEqual([]);
   });
 
   test('human_resume copies the permission into the new window of a closed wait', async () => {
@@ -59976,6 +60127,146 @@ describe('session lane (UI-lbm5)', () => {
         ...(lane ? { lane, index: 0 } : {})
       });
     }
+
+    /** What an idle Claude session wrote as it compacted itself (UI-f4a5). */
+    const COMPACTION = [
+      { type: 'system', subtype: 'compact_boundary' },
+      {
+        type: 'user',
+        isCompactSummary: true,
+        isVisibleInTranscriptOnly: true,
+        message: { role: 'user', content: 'This session is being continued' }
+      },
+      {
+        type: 'attachment',
+        attachment: { type: 'compact_file_reference' }
+      }
+    ];
+    const PROMPT = [
+      { type: 'user', message: { role: 'user', content: '상태를 알려 줘' } }
+    ];
+
+    /**
+     * A stop with its own transcript and a permission reserved while every
+     * slot is busy. `happen` writes records the hub then reads as a new turn.
+     */
+    async function granted() {
+      const file = path.join(tmp_state, 'stop.jsonl');
+      const s = await stopped({ file });
+      const { session_id } = s.attempt();
+      /** @param {Record<string, any>[]} records */
+      const write = (records) => {
+        fs.appendFileSync(
+          file,
+          records
+            .map(
+              (record) =>
+                JSON.stringify({
+                  ...record,
+                  sessionId: session_id,
+                  timestamp: new Date(1500).toISOString()
+                }) + '\n'
+            )
+            .join('')
+        );
+        s.screen.cursor = fs.statSync(file).size;
+      };
+      write([
+        {
+          type: 'assistant',
+          message: {
+            role: 'assistant',
+            stop_reason: 'end_turn',
+            content: '대기 · recovery:authority'
+          }
+        }
+      ]);
+      await s.pass();
+      busySlot(s.env);
+      await s.env.scheduler.resume(WS, s.attempt_id, {
+        ...person,
+        stop_id: s.stop_id,
+        grant: '비밀 허락'
+      });
+      return {
+        ...s,
+        /** @param {Record<string, any>[]} records */
+        happen(records) {
+          write(records);
+          s.screen.turn = 'next';
+        }
+      };
+    }
+
+    test('delivers a reserved permission after the idle session compacted itself', async () => {
+      const s = await granted();
+
+      s.happen(COMPACTION);
+      await s.pass();
+      const { continuity } = s.attempt();
+      freeSlot(s.env);
+      await s.pass();
+
+      expect(continuity).toMatchObject({ stop_id: s.stop_id, reserved: true });
+      expect(s.actions).toEqual(['resume']);
+      expect(s.control().grant.text).toBe('비밀 허락');
+    });
+
+    test('ends a reserved permission once someone prompted the window', async () => {
+      const s = await granted();
+
+      s.happen(PROMPT);
+      freeSlot(s.env);
+      await s.pass();
+      await s.pass();
+
+      expect(s.actions).toEqual([]);
+      expect(s.control().grant).toBeUndefined();
+      expect(s.attempt().continuity).toMatchObject({ wait: 'authority' });
+      expect(s.attempt().continuity?.stop_id).not.toBe(s.stop_id);
+    });
+
+    test('answers a forced request whose stop went on without continuing the next one', async () => {
+      const s = await stopped();
+      await s.env.scheduler.resume(WS, s.attempt_id, person);
+      s.screen.turn = 'second';
+      await s.stop('authority');
+      const next = s.attempt().continuity?.stop_id;
+
+      const result = await s.env.scheduler.forceResume(
+        WS,
+        s.attempt_id,
+        'request-1',
+        s.stop_id
+      );
+
+      expect(result).toEqual({
+        ok: true,
+        attempt_id: s.attempt_id,
+        already: true
+      });
+      expect(s.actions).toEqual(['resume']);
+      expect(s.attempt().continuity).toMatchObject({
+        phase: 'waiting',
+        stop_id: next
+      });
+    });
+
+    test('leaves another stop to a new forced request', async () => {
+      const s = await stopped();
+      s.screen.turn = 'typed';
+      await s.pass();
+
+      const result = await s.env.scheduler.forceResume(
+        WS,
+        s.attempt_id,
+        'request-1',
+        s.stop_id
+      );
+
+      expect(result).toEqual({ ok: false, reason: 'stop_changed' });
+      expect(s.actions).toEqual([]);
+    });
 
     describe('waiting for the issue that fixes it', () => {
       test('waits on an open issue linked after it stopped and frees its lane', async () => {
@@ -60205,6 +60496,82 @@ describe('session lane (UI-lbm5)', () => {
           grant: true
         });
         expect(s.actions).toEqual(['resume']);
+      });
+
+      /**
+       * The session's own record of a design conflict, and the helper that
+       * reserves a question for it.
+       *
+       * @param {string} attempt_id
+       */
+      function recordConflict(attempt_id) {
+        const home = path.join(tmp_state, 'worker-home');
+        const pin = workerPin(attempt_id);
+        fs.writeFileSync(
+          path.join(home, '.claude/skills/workflow/scripts/worker-decision.py'),
+          `import json, sys
+if '--capabilities' in sys.argv:
+    print(${JSON.stringify(
+      JSON.stringify(
+        work_recovery_policy.loadWorkRecoveryPolicy().policy?.worker_decision
+      )
+    )})
+else:
+    e = json.load(sys.stdin)
+    print(json.dumps(dict({k: e[k] for k in ('request_id', 'attempt_id', 'stage', 'condition')},
+        version=1, evidence=sorted(set(e['evidence'])), action='ask', question_id='a' * 64)))
+`
+        );
+        savePrivate(
+          work_recovery_policy.workerDecisionEnv(pin, home)
+            .BDUI_WORKER_DECISION_FILE,
+          {
+            ...pin,
+            stage: 'implementation',
+            condition: 'decision',
+            target: 'a'.repeat(40),
+            cause: 'intent_conflict',
+            owner_verified: true,
+            observed: true,
+            authorized: true,
+            incompatible: true,
+            loss: 'coverage',
+            evidence: ['spec']
+          }
+        );
+      }
+
+      test('asks about a conflict recorded meanwhile instead of continuing once the issue closes', async () => {
+        const s = await stopped();
+        s.links.set('S9', 'open');
+        await s.pass();
+        recordConflict(s.attempt_id);
+        s.links.set('S9', 'closed');
+
+        await s.pass();
+        await s.pass();
+
+        expect(s.actions).toEqual(['enter']);
+        expect(s.control()).toMatchObject({ phase: 'conversation' });
+        expect(s.attempt().worker_decision).toMatchObject({
+          outcome: { action: 'ask' }
+        });
+      });
+
+      test('asks about a conflict recorded while its continuation waits for a slot', async () => {
+        const s = await stopped();
+        busySlot(s.env);
+        s.links.set('S9', 'closed');
+        await s.pass();
+        const { continuity } = s.attempt();
+        recordConflict(s.attempt_id);
+        freeSlot(s.env);
+
+        await s.pass();
+        await s.pass();
+
+        expect(continuity?.reason).toBe('slot_wait');
+        expect(s.actions).toEqual(['enter']);
       });
 
       test.each(['provider', 'condition', 'parked'])(
@@ -60515,7 +60882,7 @@ describe('session lane (UI-lbm5)', () => {
         });
         expect(s.children()).toEqual([]);
         expect(s.env.launcher.launch).toHaveBeenCalledTimes(1);
-        expect(fs.existsSync(path.join(s.dir, 'resume.json'))).toBe(false);
+        expect(savedResumes(s.dir)).toEqual([]);
       });
 
       test('moves a reserved resume and its permission to the closed wait', async () => {
@@ -60544,6 +60911,54 @@ describe('session lane (UI-lbm5)', () => {
           '비밀 허락'
         );
       });
+
+      test.each([
+        ['keeps the reservation after a compaction', COMPACTION, true],
+        ['ends the reservation after a prompt nobody observed', PROMPT, false]
+      ])('%s', async (_label, records, kept) => {
+        const s = await granted();
+        s.happen(records);
+        windowGone(s.env);
+
+        await s.pass();
+        const { continuity, resume_reserved, resume_refused } = s.attempt();
+        freeSlot(s.env);
+        await s.env.scheduler.tick(WS);
+
+        expect(s.attempt().status).toBe('waiting');
+        expect(continuity?.stop_id === s.stop_id).toBe(kept);
+        expect(!!resume_reserved).toBe(kept);
+        expect(resume_refused ?? null).toBe(kept ? null : 'stop_changed');
+        expect(s.children()).toHaveLength(kept ? 1 : 0);
+      });
+
+      test.each([
+        ['실패 · 권한 없음', 'failure'],
+        ['환경 · command not found', 'environment']
+      ])(
+        'waits on %s for a person after the queue is read again',
+        async (line, wait) => {
+          const s = await stopped();
+          await s.env.scheduler.resume(WS, s.attempt_id, person);
+          s.screen.turn = 'second';
+          s.env.message.value = { first_line: line, at: Date.now() + 2000 };
+          await s.pass();
+          windowGone(s.env);
+          await s.pass();
+          const settled = s.attempt();
+
+          const reloaded = createQueueStore().load(WS).attempts[s.attempt_id];
+
+          expect(settled.continuity).toMatchObject({ wait });
+          expect(reloaded).toMatchObject({
+            status: 'waiting',
+            retry: settled.retry ?? null,
+            cause_detail: { recovery: settled.cause_detail?.recovery },
+            continuity: settled.continuity
+          });
+          expect(humanResumeOf(reloaded)).toEqual(humanResumeOf(settled));
+        }
+      );
 
       test('leaves a paused attempt paused with its window closed', async () => {
         const s = await stopped();
@@ -60675,6 +61090,107 @@ describe('session lane (UI-lbm5)', () => {
         });
       });
 
+      /**
+       * The receipt a bootstrap wrote for its runner, with the processes that
+       * are left. It stays alive after either receipt until it is released.
+       *
+       * @param {Awaited<ReturnType<typeof stopped>>} s
+       * @param {Record<string, any>} receipt
+       * @param {{ bootstrap?: boolean, group?: boolean|null, others?: number[] }} left
+       */
+      function receipted(s, receipt, { bootstrap, group, others = [] }) {
+        const owner = readHubRecord(s.dir, 'owner.json', s.attempt_id);
+        writeHubRecord(s.dir, 'exit.json', { ...owner, at: 1000, ...receipt });
+        const seen = windowGone(s.env);
+        seen.inspect.mockReturnValue({
+          ok: true,
+          alive: !!bootstrap,
+          started_at: owner.bootstrap_started_at
+        });
+        seen.group.mockReturnValue(group ?? null);
+        const members = vi
+          .spyOn(watchdog, 'groupMembers')
+          .mockReturnValue(others.map((pid) => ({ pid, started_at: 1000 })));
+        onTestFinished(() => members.mockRestore());
+      }
+
+      const ENDED = { code: 0, signal: null };
+      const RUNNER_ERROR = { code: null, error: 'Error: spawn ENOENT' };
+
+      test.each([
+        [
+          'a runner error beside a live bootstrap',
+          RUNNER_ERROR,
+          { bootstrap: true, group: true }
+        ],
+        [
+          'a runner error beside an unreadable group',
+          RUNNER_ERROR,
+          { group: null }
+        ],
+        [
+          'an ended runner that left a child',
+          ENDED,
+          { bootstrap: true, group: true, others: [790] }
+        ],
+        ['an ended runner beside an unreadable group', ENDED, { group: null }],
+        [
+          'an ended bootstrap whose group still runs',
+          ENDED,
+          { bootstrap: false, group: true }
+        ]
+      ])('settles nothing on %s', async (_label, receipt, left) => {
+        const s = await stopped();
+        receipted(s, receipt, left);
+
+        await s.pass();
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'running',
+          finished_at: null,
+          hub_phase: 'recovery_wait',
+          continuity: { phase: 'waiting', wait: 'authority' }
+        });
+      });
+
+      test('leaves a window that is still listed after a runner error as it is', async () => {
+        const s = await stopped();
+        const rows = s.env.panes.rows;
+        receipted(s, RUNNER_ERROR, { bootstrap: true, group: true });
+        s.env.panes.rows = rows;
+        s.env.launcher.paneAlive.mockResolvedValue('alive');
+        await s.pass();
+        const { revision } = s.env.store.snapshot(WS);
+
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'running',
+          finished_at: null
+        });
+        expect(s.env.store.snapshot(WS).revision).toBe(revision);
+      });
+
+      test.each([
+        [
+          'an ended runner whose bootstrap waits to be released',
+          ENDED,
+          { bootstrap: true, group: true }
+        ],
+        ['a runner error once nothing runs', RUNNER_ERROR, { group: false }]
+      ])('settles the wait on %s', async (_label, receipt, left) => {
+        const s = await stopped();
+        receipted(s, receipt, left);
+
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'waiting',
+          cause_detail: { recovery: { reason: 'authority' } }
+        });
+      });
+
       test.each([
         'a live bootstrap',
         'an unreadable bootstrap',
@@ -60798,13 +61314,14 @@ describe('session lane (UI-lbm5)', () => {
             finished_at: 2,
             cause: 'session_recovery_wait',
             cause_detail: { recovery: { reason: 'authority' } },
-            resume_reserved: { stop_id: 'earlier', at: at - 1 }
+            resume_reserved: { id: 'r1', stop_id: 'earlier', at: at - 1 }
           }
         });
         const dir = hubAttemptDirectory(WS, 'earlier');
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-        writeHubRecord(dir, 'resume.json', {
+        writeHubRecord(dir, 'resume-r1.json', {
           attempt_id: 'earlier',
+          id: 'r1',
           stop_id: 'earlier',
           grant: null
         });

@@ -175,7 +175,8 @@ import {
 import {
   claudeStreamAccountRefusal,
   contentText,
-  isHumanInput
+  isHumanInput,
+  sessionActivity
 } from './claude-hub-turn.js';
 import {
   codexAccountAuthFile,
@@ -253,6 +254,7 @@ import {
   classifyGithubFailure,
   isTransientGithubFailure
 } from './gh.js';
+import { withoutGrantText } from './grant-text.js';
 import * as default_guard_hook from './guard-hook.js';
 import {
   ATTEMPT_PANE_MARKER,
@@ -340,6 +342,7 @@ import {
   receiptProbeError
 } from './receipt-check.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
+import { groupMembers } from './repo-operation-runner-watchdog.js';
 import { resolveRepoOps } from './repo-ops-resolver.js';
 import {
   resolutionAlone,
@@ -514,13 +517,13 @@ import * as default_work_recovery_policy from './work-recovery-policy.js';
 import { workerHub } from './worker-delivery.js';
 import {
   createWorkerSession,
+  endStop,
   grantBlock,
   linkedFixes,
   originalWait,
   owedPersonResume,
   resumeGrant,
-  sessionQuiescent,
-  withoutGrantText
+  sessionQuiescent
 } from './worker-session.js';
 /** @typedef {{bead_id:string,attempt_id:string,revision:number,kind:'session_lane'|'inquiry',launched_at:number,beforeFocus:(pane:string)=>Promise<unknown>}} ReentryClick */
 import { publishWorkspaceActivity } from './workspace-activity.js';
@@ -720,12 +723,16 @@ const PREREQUISITE_RESUME_REFUSALS = new Set([
 
 /**
  * What a person wrote for a reserved resume of a closed wait, kept beside the
- * attempt's control record and never in the queue. `at` is when they pressed,
- * known only for one that moved here from a window that has since gone.
+ * attempt's control record and never in the queue. Each reservation has a file
+ * of its own, named by the id the queue holds, so only a text the queue
+ * confirmed is ever read. `at` is when they pressed, known only for one that
+ * moved here from a window that has since gone.
  *
- * @typedef {{ stop_id: string, at?: number, grant: import('./worker-session.js').ResumeGrant|null, instructions?: string, exec_override?: any, continuation?: any }} ClosedResume
+ * @typedef {{ id?: string, stop_id: string, at?: number, grant: import('./worker-session.js').ResumeGrant|null, instructions?: string, exec_override?: any, continuation?: any }} ClosedResume
  */
-const CLOSED_RESUME_FILE = 'resume.json';
+const CLOSED_RESUME_PREFIX = 'resume-';
+/** @param {string} id */
+const closedResumeFile = (id) => `${CLOSED_RESUME_PREFIX}${id}.json`;
 
 const RESUME_FINAL_MESSAGE_MAX_CHARS = 3_000;
 const STALE_PARK_REASONS = new Set([
@@ -2287,7 +2294,7 @@ function unsettledAnswerAt(record) {
  *   stop: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   forceEnd: (workspace: string, attempt_id: string) => Promise<{ ok: true, state: 'closed'|'ended'|'gone'|'unconfirmed', reason?: string }|{ ok: false, reason: string }>,
  *   forceStart: (workspace: string, bead_id: string, force_request?: string) =>Promise<{ ok: true, attempt_id: string }|{ ok: false, reason: string }>,
- *   forceResume: (workspace: string, attempt_id: string, force_request?: string) =>Promise<{ ok: true, attempt_id: string|null, fresh?: string, pending?: 'slot_wait'|'delivery' }|{ ok: false, reason: string }>,
+ *   forceResume: (workspace: string, attempt_id: string, force_request?: string, stop_id?: string) =>Promise<{ ok: true, attempt_id: string|null, fresh?: string, pending?: 'slot_wait'|'delivery', already?: true }|{ ok: false, reason: string }>,
  *   provenIdentityOf: (workspace: string, attempt: any) => { identity: { pid: number, pgid: number, started_at: number }, exact: boolean }|null,
  *   stopReviewSessionProcess: (workspace: string, attempt_id: string) => Promise<boolean>,
  *   pause: (workspace: string, attempt_id: string, options?: { require_durable?: boolean }) => Promise<{ ok: boolean, reason?: string }>,
@@ -2360,6 +2367,8 @@ export function createScheduler(deps) {
             !hasRunningHubChild(liveRoot, attempt) &&
             (deps.sessionQuiescent || sessionQuiescent)(current),
           changed: () => notifyChanged(liveRoot),
+          onlyCompacted: (attempt, from, to) =>
+            stoppedSessionActivity(attempt, from, to) === 'compaction',
           consumeDecision: (attempt) => consumeWorkerAnswer(liveRoot, attempt),
           async recoveryReady(attempt, wait) {
             if (
@@ -2377,14 +2386,19 @@ export function createScheduler(deps) {
                 attempt.attempt_id
               )?.fixes;
               // An unlinked fix is not a closed one, though what is still
-              // linked may all be closed.
+              // linked may all be closed. A conflict the session recorded
+              // meanwhile is a question, which no closed fix answers.
               return (
                 !!issue &&
                 issue.id === attempt.bead_id &&
                 (!fixes?.wait ||
-                  fixes.ids.every((/** @type {string} */ id) =>
+                  (fixes.ids.every((/** @type {string} */ id) =>
                     blocksIdsOf(issue).includes(id)
-                  )) &&
+                  ) &&
+                    !default_work_recovery_policy.pendingWorkerConflict(
+                      attempt,
+                      deps.homeDir
+                    ))) &&
                 (await unresolvedBlockersOf(liveRoot, issue, true))?.length ===
                   0
               );
@@ -4596,6 +4610,43 @@ export function createScheduler(deps) {
         }
       );
     } catch {
+      return null;
+    }
+  }
+
+  /**
+   * What the session of a stop did after `from`, a cursor of the hub. Only a
+   * Claude transcript tells a compaction from work; of another runner's, that
+   * nothing was added is all there is to know. Null when something was added
+   * and cannot be judged. A transcript that is gone holds nothing, and no
+   * resume starts without one.
+   *
+   * @param {any} attempt
+   * @param {number} from
+   * @param {number} [to]
+   * @returns {ReturnType<typeof sessionActivity>|null}
+   */
+  function stoppedSessionActivity(attempt, from, to) {
+    const { runner, session_id } = attempt;
+    const found = recordedTranscript(runner, session_id, attempt);
+    if (
+      found?.locality !== 'local' ||
+      !found.file ||
+      !nodeFs.existsSync(found.file)
+    ) {
+      return 'none';
+    }
+    if (!Number.isSafeInteger(from)) {
+      return null;
+    }
+    try {
+      return runner === 'claude'
+        ? sessionActivity(found.file, session_id, from, to)
+        : (to ?? nodeFs.statSync(found.file).size) === from
+          ? 'none'
+          : null;
+    } catch (err) {
+      log('stopped session unreadable for %s: %o', attempt.attempt_id, err);
       return null;
     }
   }
@@ -20048,6 +20099,63 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Turn a wait into the question the session's own conflict record asks for.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {any} row - The control record.
+   * @returns {Promise<boolean>} Whether a conflict decides this observation.
+   */
+  async function askPendingConflict(workspace, attempt, row) {
+    if (
+      !liveSession ||
+      !default_work_recovery_policy.pendingWorkerConflict(attempt, deps.homeDir)
+    ) {
+      return false;
+    }
+    const { attempt_id, bead_id, worker_decision: pin } = attempt;
+    const decision = default_work_recovery_policy.decideWorkerStop(
+      attempt,
+      originalWait(row) || 'unclassified',
+      deps.homeDir
+    );
+    if (
+      decision.action === 'ask' &&
+      deps.store.updateAttempt(workspace, {
+        attempt_id,
+        patch: {
+          worker_decision: {
+            ...pin,
+            outcome: decision,
+            owner: attempt.claim_actor
+          }
+        }
+      }).ok
+    ) {
+      if (
+        default_work_recovery_policy.claimDecisionNotice(
+          pin,
+          decision,
+          deps.homeDir
+        )
+      ) {
+        notifyLifecycle('conversationConfirm', {
+          bead_id,
+          repo: attempt.repo,
+          session: 'already_running',
+          stop: 'awaiting_user=' + decision.cause,
+          worker_decision: decision
+        });
+      }
+      await liveSession.observe(attempt_id, {
+        enter: 'parked',
+        expected: row
+      });
+    }
+    return true;
+  }
+
+  /**
    * A waiting PR or deployment keeps its original pane after settlement.
    *
    * @param {string} workspace
@@ -20167,6 +20275,16 @@ export function createScheduler(deps) {
       }
       await observeLeafLimitQuestion(workspace, current, pane);
     }
+    // Asked before anything may continue this wait by itself.
+    if (
+      row.phase === 'waiting' &&
+      row.wait &&
+      (row.fixes?.wait ||
+        !['pr', 'deployment', 'prerequisite'].includes(row.wait)) &&
+      (await askPendingConflict(workspace, current, row))
+    ) {
+      return;
+    }
     if (
       row.phase === 'waiting' &&
       (row.fixes?.wait || personResumesWait(row.wait)) &&
@@ -20219,53 +20337,6 @@ export function createScheduler(deps) {
       current.worker_decision &&
       !['pr', 'deployment', 'prerequisite'].includes(row.wait)
     ) {
-      const pin = current.worker_decision;
-      if (
-        default_work_recovery_policy.pendingWorkerConflict(
-          current,
-          deps.homeDir
-        )
-      ) {
-        const decision = default_work_recovery_policy.decideWorkerStop(
-          current,
-          row.wait,
-          deps.homeDir
-        );
-        if (
-          decision.action === 'ask' &&
-          deps.store.updateAttempt(workspace, {
-            attempt_id,
-            patch: {
-              worker_decision: {
-                ...pin,
-                outcome: decision,
-                owner: current.claim_actor
-              }
-            }
-          }).ok
-        ) {
-          if (
-            default_work_recovery_policy.claimDecisionNotice(
-              pin,
-              decision,
-              deps.homeDir
-            )
-          ) {
-            notifyLifecycle('conversationConfirm', {
-              bead_id,
-              repo: current.repo,
-              session: 'already_running',
-              stop: 'awaiting_user=' + decision.cause,
-              worker_decision: decision
-            });
-          }
-          await liveSession.observe(attempt_id, {
-            enter: 'parked',
-            expected: row
-          });
-        }
-        return;
-      }
       if (
         current.repo &&
         default_work_recovery_policy.pendingWorkerRecovery(
@@ -21405,6 +21476,36 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Whether a receipt proves that the runner of a stop ended. The bootstrap
+   * writes one and then waits alive for its release, so it alone does not keep
+   * the wait from settling; anything else left in its group does. A receipt of
+   * the bootstrap's own error names no end of the child, which may still run.
+   *
+   * @param {any} exit
+   * @param {Record<string, any>} owner
+   */
+  function runnerEnded(exit, owner) {
+    if (exit.error && exit.code == null && exit.signal == null) {
+      return false;
+    }
+    if (!Number.isInteger(owner.pane_group)) {
+      return true;
+    }
+    const group = processGroupAlive(owner.pane_group);
+    if (group !== true) {
+      return group === false;
+    }
+    // The bootstrap leads the group, so it is the one member not listed. When
+    // it is not the one keeping the group alive, the list missed who is.
+    const bootstrap = inspectProcess(owner.bootstrap_pid);
+    return (
+      bootstrap.ok &&
+      bootstrap.alive === true &&
+      groupMembers(owner.pane_group).length === 0
+    );
+  }
+
+  /**
    * Whether a person paused this stop. A pause asked of a window that had
    * already gone never completes, so on a recorded wait asking is enough. A
    * pause asked in the middle of work is left alone: edits may be unfinished.
@@ -21456,7 +21557,7 @@ export function createScheduler(deps) {
       return false;
     }
     const exit =
-      seen.exit ||
+      (seen.exit && runnerEnded(seen.exit, owner) ? seen.exit : null) ||
       (owner?.bead_id === bead_id &&
       owner.pane_id === attempt.interactive?.pane_id &&
       rows &&
@@ -21478,7 +21579,8 @@ export function createScheduler(deps) {
           return null;
         }));
     if (!read) {
-      if (attempt.status === 'running') {
+      // A window still listed is a live one to the next observation.
+      if (attempt.status === 'running' && !row) {
         await holdHubOwner(workspace, attempt, rows);
       }
       return true;
@@ -21520,7 +21622,23 @@ export function createScheduler(deps) {
         });
       }
     } else {
-      await settleGoneWait(workspace, live, control, exit, read.evidence);
+      // The window may have been used after its last observation.
+      const over =
+        !!control.stop_id &&
+        !['none', 'compaction'].includes(
+          stoppedSessionActivity(live, control.cursor) ?? ''
+        );
+      const stop = over ? structuredClone(control) : control;
+      if (over) {
+        endStop(stop);
+      }
+      await settleGoneWait(workspace, live, stop, exit, read.evidence);
+      if (over && owedPersonResume(control)) {
+        deps.store.updateAttempt(workspace, {
+          attempt_id,
+          patch: { resume_refused: 'stop_changed' }
+        });
+      }
     }
     const settled = deps.store.snapshot(workspace).attempts[attempt_id];
     if (!settled || settled.status === 'running') {
@@ -32559,9 +32677,7 @@ export function createScheduler(deps) {
       attempt_id,
       started_at,
       system_prompt,
-      task_prompt: input.grant
-        ? withoutGrantText(task_prompt, input.grant)
-        : task_prompt
+      task_prompt: withoutGrantText(task_prompt)
     });
     log(
       'attempt %s session lane opened: %s %s:%s',
@@ -36409,9 +36525,7 @@ export function createScheduler(deps) {
       if (stop_id && stop_id !== offer.stop_id) {
         return { ok: false, reason: 'stop_changed' };
       }
-      const saved = current.resume_reserved
-        ? savedClosedResume(workspace, attempt_id, offer.stop_id)
-        : null;
+      const saved = savedClosedResume(workspace, current, offer.stop_id);
       return continueClosedWait(workspace, current, false, {
         stop_id: offer.stop_id,
         // New text replaces what waits; a press without any keeps it.
@@ -36468,18 +36582,30 @@ export function createScheduler(deps) {
   async function continueClosedWait(workspace, prior, held, request) {
     const { attempt_id, bead_id } = prior;
     const { stop_id, grant } = request;
+    const reservation = prior.resume_reserved?.id;
+    let spent = false;
     // A forced request passes the slot count, as every forced start does.
     const hasRoom = () =>
       request.force === true || closedWaitHasRoom(workspace, prior);
-    /** @returns {string|null} */
+    /**
+     * Whether the stop or the reservation this began with is gone. A pause, a
+     * withdrawal and a discard each end the reservation of the same stop.
+     *
+     * @returns {string|null}
+     */
     const changed = () => {
       const queue = deps.store.snapshot(workspace);
-      const offer = judgeHumanResume(queue.attempts[attempt_id], queue);
+      const current = queue.attempts[attempt_id];
+      const offer = judgeHumanResume(current, queue);
       return typeof offer === 'string'
         ? offer
-        : offer.stop_id === stop_id
-          ? null
-          : 'stop_changed';
+        : offer.stop_id !== stop_id
+          ? 'stop_changed'
+          : reservation &&
+              (current.resume_reserved?.id !== reservation ||
+                (spent && !current.resume_reserved?.spent_at))
+            ? 'claim_cancelled'
+            : null;
     };
     /**
      * @param {string} reason
@@ -36558,8 +36684,11 @@ export function createScheduler(deps) {
       }
       // Spent before the start: neither a failed start nor a restart in the
       // middle of one may start it again without a person.
-      if (held && !spendClosedResume(workspace, attempt_id)) {
-        return refuse('reservation_failed', true);
+      if (held) {
+        if (!spendClosedResume(workspace, attempt_id)) {
+          return refuse('reservation_failed', true);
+        }
+        spent = true;
       }
       const result = await resumeAttempt(workspace, attempt_id, {
         job_retry_authorized: true,
@@ -36656,24 +36785,59 @@ export function createScheduler(deps) {
 
   /**
    * @param {string} workspace
-   * @param {string} attempt_id
+   * @param {Attempt} attempt
    * @param {string} stop_id
-   * @returns {ClosedResume|null}
+   * @returns {ClosedResume|null} The text of the reservation the queue holds.
    */
-  function savedClosedResume(workspace, attempt_id, stop_id) {
+  function savedClosedResume(
+    workspace,
+    { attempt_id, resume_reserved },
+    stop_id
+  ) {
+    if (!resume_reserved) {
+      return null;
+    }
+    const { id } = resume_reserved;
     const saved = readHubRecord(
       hubAttemptDirectory(workspace, attempt_id),
-      CLOSED_RESUME_FILE,
+      closedResumeFile(id),
       attempt_id
     );
-    return saved?.stop_id === stop_id ? saved : null;
+    return saved?.id === id && saved.stop_id === stop_id ? saved : null;
+  }
+
+  /**
+   * Remove every saved text but the one named. A crash or a refused queue
+   * write leaves a text no reservation will ever read.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {string} [keep] - The id of the reservation that stands.
+   * @returns {boolean} Whether none is left beside it.
+   */
+  function clearClosedResumes(workspace, attempt_id, keep) {
+    const dir = hubAttemptDirectory(workspace, attempt_id);
+    const kept = keep && closedResumeFile(keep);
+    try {
+      for (const name of nodeFs.readdirSync(dir)) {
+        if (name.startsWith(CLOSED_RESUME_PREFIX) && name !== kept) {
+          nodeFs.rmSync(path.join(dir, name), { force: true });
+        }
+      }
+      return true;
+    } catch (err) {
+      if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') {
+        return true;
+      }
+      log('reserved resume text kept for %s: %o', attempt_id, err);
+      return false;
+    }
   }
 
   /**
    * The text is durable before the queue names the reservation, so a crash
-   * between the two leaves no reservation that lost its text.
-   *
-   * A failed write leaves an earlier reservation and its text as they were.
+   * between the two leaves no reservation that lost its text. Until the queue
+   * confirms the new one, an earlier reservation still names its own text.
    *
    * @param {string} workspace
    * @param {Attempt} prior
@@ -36685,10 +36849,12 @@ export function createScheduler(deps) {
     const { stop_id, grant, instructions, exec_override, continuation } =
       request;
     const dir = hubAttemptDirectory(workspace, attempt_id);
+    const id = randomUUID();
     try {
       nodeFs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeHubRecord(dir, CLOSED_RESUME_FILE, {
+      writeHubRecord(dir, closedResumeFile(id), {
         attempt_id,
+        id,
         stop_id,
         grant,
         instructions,
@@ -36699,7 +36865,7 @@ export function createScheduler(deps) {
       if (
         !deps.store.updateAttempt(workspace, {
           attempt_id,
-          patch: { resume_reserved: { stop_id, at }, resume_refused: null }
+          patch: { resume_reserved: { id, stop_id, at }, resume_refused: null }
         }).ok
       ) {
         throw new Error('queue write refused');
@@ -36707,11 +36873,13 @@ export function createScheduler(deps) {
     } catch (err) {
       log('resume reservation failed for %s: %o', attempt_id, err);
       if (prior.resume_reserved) {
+        clearClosedResumes(workspace, attempt_id, prior.resume_reserved.id);
         return { ok: true, pending: 'slot_wait', reason: 'resume_reserved' };
       }
       dropClosedResume(workspace, attempt_id);
       return { ok: false, reason: 'reservation_failed' };
     }
+    clearClosedResumes(workspace, attempt_id, id);
     recordGrant(prior, grant);
     notifyChanged(workspace);
     return { ok: true, pending: 'slot_wait' };
@@ -36750,10 +36918,10 @@ export function createScheduler(deps) {
     ) {
       return;
     }
-    const { stop_id, at } = attempt.resume_reserved;
+    const { id, stop_id, at } = attempt.resume_reserved;
     deps.store.updateAttempt(workspace, {
       attempt_id,
-      patch: { resume_reserved: { stop_id, at }, resume_refused: reason }
+      patch: { resume_reserved: { id, stop_id, at }, resume_refused: reason }
     });
     notifyChanged(workspace);
   }
@@ -36769,19 +36937,7 @@ export function createScheduler(deps) {
   function dropClosedResume(workspace, attempt_id, refused) {
     const held =
       deps.store.snapshot(workspace).attempts[attempt_id]?.resume_reserved;
-    let removed = true;
-    try {
-      nodeFs.rmSync(
-        path.join(
-          hubAttemptDirectory(workspace, attempt_id),
-          CLOSED_RESUME_FILE
-        ),
-        { force: true }
-      );
-    } catch (err) {
-      removed = false;
-      log('reserved resume text kept for %s: %o', attempt_id, err);
-    }
+    const removed = clearClosedResumes(workspace, attempt_id);
     if (!held) {
       return;
     }
@@ -36804,9 +36960,14 @@ export function createScheduler(deps) {
    * @param {string} workspace
    */
   async function resumeReservedWaits(workspace) {
-    for (const { attempt_id, resume_reserved } of Object.values(
-      deps.store.snapshot(workspace).attempts
-    )) {
+    const attempts = Object.values(deps.store.snapshot(workspace).attempts);
+    // Before the first await, so no press can replace a reservation meanwhile.
+    for (const { attempt_id, status, resume_reserved } of attempts) {
+      if (status === 'waiting' || resume_reserved) {
+        clearClosedResumes(workspace, attempt_id, resume_reserved?.id);
+      }
+    }
+    for (const { attempt_id, resume_reserved } of attempts) {
       if (!resume_reserved) {
         continue;
       }
@@ -36830,7 +36991,7 @@ export function createScheduler(deps) {
       if (!held) {
         return;
       }
-      const saved = savedClosedResume(workspace, attempt_id, held.stop_id);
+      const saved = savedClosedResume(workspace, prior, held.stop_id);
       if (held.spent_at || !saved) {
         // No one saw how that start ended. Its child, if any, tells.
         dropClosedResume(
@@ -45184,6 +45345,17 @@ export function createScheduler(deps) {
     const require_durable = options?.require_durable === true;
     const snapshot = deps.store.snapshot(workspace);
     const attempt = snapshot.attempts?.[attempt_id];
+    // Nothing runs in a closed wait, so what a pause stops is the resume a
+    // person reserved, up to the moment it is spent on a start.
+    if (
+      !require_durable &&
+      attempt?.status === 'waiting' &&
+      attempt.resume_reserved &&
+      !attempt.resume_reserved.spent_at
+    ) {
+      dropClosedResume(workspace, attempt_id);
+      return { ok: true };
+    }
     if (liveSession && attempt?.continuity && attempt.hub_phase !== 'closed') {
       if (
         attempt.withdrawn ||
@@ -46918,6 +47090,32 @@ export function createScheduler(deps) {
   }
 
   /**
+   * The attempt that went on from a stop, when one did: the window's own
+   * record names the last stop it continued, and a closed stop has a child.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt - The attempt that had stopped.
+   * @param {string} stop_id
+   * @returns {{ ok: true, attempt_id: string, already: true }|null}
+   */
+  function continuedStop(workspace, { attempt_id, continuity }, stop_id) {
+    const child = Object.values(deps.store.snapshot(workspace).attempts).find(
+      (row) => row.resumed_from === attempt_id
+    );
+    if (child && (continuity?.stop_id || attempt_id) === stop_id) {
+      return { ok: true, attempt_id: child.attempt_id, already: true };
+    }
+    const control = readHubRecord(
+      hubAttemptDirectory(workspace, attempt_id),
+      'control.json',
+      attempt_id
+    );
+    return control?.resumed_stop === stop_id
+      ? { ok: true, attempt_id, already: true }
+      : null;
+  }
+
+  /**
    * Continue an attempt now because a person asked (worker-force-api §3
    * `resume`). The caller already settled that no unanswered question stands
    * on it, and ended the external wait it stood on. An attempt whose session
@@ -46928,9 +47126,11 @@ export function createScheduler(deps) {
    * @param {string} workspace
    * @param {string} attempt_id
    * @param {string} [force_request] - The request, named on the new attempt.
-   * @returns {Promise<{ ok: true, attempt_id: string|null, fresh?: string, pending?: 'slot_wait'|'delivery' }|{ ok: false, reason: string }>}
+   * @param {string} [stop_id] - The stop the request was made on. Only that one
+   * is continued, and `already` says it went on before.
+   * @returns {Promise<{ ok: true, attempt_id: string|null, fresh?: string, pending?: 'slot_wait'|'delivery', already?: true }|{ ok: false, reason: string }>}
    */
-  async function forceResume(workspace, attempt_id, force_request) {
+  async function forceResume(workspace, attempt_id, force_request, stop_id) {
     const queue = deps.store.snapshot(workspace);
     const attempt = queue.attempts?.[attempt_id];
     if (!attempt) {
@@ -46938,6 +47138,14 @@ export function createScheduler(deps) {
     }
     const { bead_id } = attempt;
     const stop = humanResumeOf(attempt, queue);
+    if (stop_id && stop?.stop_id !== stop_id) {
+      return (
+        continuedStop(workspace, attempt, stop_id) ?? {
+          ok: false,
+          reason: 'stop_changed'
+        }
+      );
+    }
     // Before the seat is moved: a request turned away here starts nothing.
     if (deps.store.humanWaitBlocked?.(workspace, bead_id)) {
       return { ok: false, reason: 'human_wait' };
@@ -46964,7 +47172,13 @@ export function createScheduler(deps) {
       };
     }
     const reason = resumed.reason || 'resume_failed';
-    if (stop || !FORCE_FRESH_REASONS.has(reason)) {
+    if (stop) {
+      // Another click may have continued the same stop first.
+      return (
+        continuedStop(workspace, attempt, stop.stop_id) ?? { ok: false, reason }
+      );
+    }
+    if (!FORCE_FRESH_REASONS.has(reason)) {
       return { ok: false, reason };
     }
     const started = await forceStart(workspace, bead_id, force_request);

@@ -9612,7 +9612,9 @@ export async function handleWorkerAttemptResume(ws, req) {
     typeof p.instructions === 'string' && p.instructions.trim().length > 0
       ? p.instructions.trim()
       : undefined;
-  const grant = typeof p.grant === 'string' ? p.grant.trim() : undefined;
+  // A permission is kept as written (UI-npf7 §3); only blanks alone are none.
+  const grant =
+    typeof p.grant === 'string' && p.grant.trim() ? p.grant : undefined;
   if (
     (p.stop_id !== undefined &&
       (typeof p.stop_id !== 'string' || p.stop_id.length === 0)) ||

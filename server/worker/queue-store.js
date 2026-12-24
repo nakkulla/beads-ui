@@ -299,10 +299,11 @@
  * context from, and without this field the relationship is unrecoverable from
  * the record. Distinct from `resumed_from`, which names a prior ATTEMPT rather
  * than a session and implies the same transcript continued.
- * @property {{ stop_id: string, at: number, spent_at?: number }} [resume_reserved] -
+ * @property {{ id: string, stop_id: string, at: number, spent_at?: number }} [resume_reserved] -
  * A person's resume of this closed wait that no slot or lane could take yet.
- * What they wrote stays in the attempt's private hub directory. `spent_at` is
- * set right before its one start, so a restart never repeats that start.
+ * What they wrote stays in the attempt's private hub directory, in the file
+ * `id` names. `spent_at` is set right before its one start, so a restart never
+ * repeats that start.
  * @property {true} [original_conversation] - A person continued a closed wait
  * with this attempt, so a missing transcript ends it instead of starting a
  * substitute conversation.
@@ -6729,11 +6730,13 @@ export function makeAttempt(fields) {
         ? fields.forked_from_session_id
         : null,
     ...(isRecord(fields.resume_reserved) &&
+    /^[\w-]+$/.test(String(fields.resume_reserved.id ?? '')) &&
     typeof fields.resume_reserved.stop_id === 'string' &&
     fields.resume_reserved.stop_id.length > 0 &&
     finiteOrNull(fields.resume_reserved.at) !== null
       ? {
           resume_reserved: {
+            id: String(fields.resume_reserved.id),
             stop_id: fields.resume_reserved.stop_id,
             at: Number(fields.resume_reserved.at),
             ...(finiteOrNull(fields.resume_reserved.spent_at) !== null
@@ -8789,6 +8792,9 @@ function normalizeQueue(raw) {
         const recovery = /** @type {any} */ (attempt.cause_detail?.recovery);
         if (
           attempt.status === 'waiting' &&
+          // A kept window that stopped on one of these lines waits for a
+          // person after it closes (UI-npf7 §5). Only it carries its wait.
+          !attempt.continuity?.wait &&
           recovery?.reason === 'unclassified' &&
           [
             'finished_without_result_line',

@@ -193,6 +193,23 @@ async function startedBefore(ctx, run) {
 }
 
 /**
+ * The stop this request was first judged on, from its own record. A request
+ * run again after a restart answers for that stop alone: the same attempt can
+ * have gone on and stopped on something else since.
+ *
+ * @param {ForceRun} run
+ * @returns {{ stop_id: string, stopped: string }|null}
+ */
+function pinnedStop(run) {
+  const data = run.record.steps.find(
+    (step) => typeof step.data?.stop_id === 'string'
+  )?.data;
+  return data
+    ? { stop_id: String(data.stop_id), stopped: String(data.stopped) }
+    : null;
+}
+
+/**
  * Continue the newest attempt of a line now, or take the person back to the
  * question it stands on.
  *
@@ -206,9 +223,17 @@ async function continueAttempt(ctx, run, attempt_id) {
     return 'started';
   }
   const bead_id = /** @type {string} */ (ctx.bead_id);
+  const queue = ctx.store.snapshot(ctx.workspace);
+  const pinned = pinnedStop(run);
+  if (pinned) {
+    if (!queue.attempts[pinned.stopped]) {
+      throw new ForceFailure('attempt_not_found');
+    }
+    await clearDiscard(ctx, run, bead_id);
+    return resumeNow(ctx, run, queue.attempts[pinned.stopped], pinned.stop_id);
+  }
   // The attempt a person points at may already have been continued. Its newest
   // continuation is the one there is to go on with.
-  const queue = ctx.store.snapshot(ctx.workspace);
   let current = queue.attempts[attempt_id];
   for (let next = current; next; ) {
     current = next;
@@ -230,8 +255,14 @@ async function continueAttempt(ctx, run, attempt_id) {
     !(queue.interactive_sessions[`${bead_id}:inquiry`]?.settled_at === null) &&
     humanResumeOf(current, queue);
   if (stop) {
+    const { stop_id } = stop;
+    // Named before anything is awaited, so what happens meanwhile, a restart
+    // included, never turns this request on to another stop.
+    await run.step(`stop:attempt ${current.attempt_id}`, () => ({
+      data: { stop_id, stopped: current.attempt_id }
+    }));
     await clearDiscard(ctx, run, bead_id);
-    return resumeNow(ctx, run, current);
+    return resumeNow(ctx, run, current, stop_id);
   }
   const question = await openQuestion(ctx, current);
   if (question !== null) {
@@ -257,19 +288,26 @@ async function continueAttempt(ctx, run, attempt_id) {
  * @param {ForceContext} ctx
  * @param {ForceRun} run
  * @param {Attempt} current
+ * @param {string} [stop_id] - The stop a person may continue it from.
  * @returns {Promise<'applied'|'started'>}
  */
-async function resumeNow(ctx, run, current) {
+async function resumeNow(ctx, run, current, stop_id) {
   /** @type {string|undefined} */
   let pending;
+  let already = false;
   await run.step(`resume:attempt ${current.attempt_id}`, async () => {
     const resumed = await schedulerOf(ctx, 'forceResume').forceResume(
       ctx.workspace,
       current.attempt_id,
-      ctx.request.request_id
+      ctx.request.request_id,
+      ...(stop_id ? [stop_id] : [])
     );
     if (!resumed.ok) {
       throw new ForceFailure(resumed.reason);
+    }
+    if (resumed.already) {
+      already = true;
+      return { result: 'skipped', reason: 'already_resumed' };
     }
     pending = resumed.pending;
     return {
@@ -277,6 +315,10 @@ async function resumeNow(ctx, run, current) {
       data: { attempt_id: resumed.attempt_id }
     };
   });
+  if (already) {
+    run.note('이미 이어진 작업입니다');
+    return 'applied';
+  }
   if (!pending) {
     return 'started';
   }

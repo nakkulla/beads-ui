@@ -443,6 +443,26 @@ function workerResumeAction(result, attempt_id) {
 }
 
 /**
+ * Put `[워커로 이어가기]` beside the session exit of a closed stop that
+ * {@link judgeHumanResume} offers, whatever line it closed on. A conversation
+ * open on the stop holds the session, so it is offered after that one ends.
+ *
+ * @param {WaitReason} result
+ * @param {Record<string, any>} queue
+ * @param {string} bead_id
+ * @param {Record<string, any>} attempt
+ */
+function offerWorkerResume(result, queue, bead_id, attempt) {
+  const inquiry = queue.interactive_sessions?.[`${bead_id}:inquiry`];
+  if (
+    humanResumeOf(attempt, queue) &&
+    (!inquiry || inquiry.settled_at !== null)
+  ) {
+    result.actions.splice(1, 0, workerResumeAction(result, attempt.attempt_id));
+  }
+}
+
+/**
  * The same interactive exits serve parked and recovery sessions.
  *
  * @param {WaitReason} result
@@ -1175,17 +1195,7 @@ export function judgeWaitReasons(input) {
           result.headline = '복구 대기 · ' + token;
         }
         sessionActions(result, attempt.attempt_id);
-        const inquiry = queue.interactive_sessions?.[`${bead_id}:inquiry`];
-        if (
-          humanResumeOf(attempt, queue) &&
-          (!inquiry || inquiry.settled_at !== null)
-        ) {
-          result.actions.splice(
-            1,
-            0,
-            workerResumeAction(result, attempt.attempt_id)
-          );
-        }
+        offerWorkerResume(result, queue, bead_id, attempt);
       } else if (isSessionStalledRecovery(recovery, recovery_blockers)) {
         judgeStalledSession(result, queue, bead_id, attempt);
       } else {
@@ -1196,6 +1206,8 @@ export function judgeWaitReasons(input) {
             0,
             workerResumeAction(result, attempt.attempt_id)
           );
+        } else {
+          offerWorkerResume(result, queue, bead_id, attempt);
         }
       }
       wait_reasons.push(result);

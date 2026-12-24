@@ -1812,6 +1812,31 @@ describe('a stop a person may continue (UI-npf7)', () => {
     }
   );
 
+  test.each(['past_failure_line', 'environment_line'])(
+    'stands [워커로 이어가기] on a window closed on %s',
+    (classification) => {
+      const item = stoppedItem(
+        closedStop('unclassified', {
+          cause_detail: {
+            recovery: {
+              classification,
+              disposition: 'wait',
+              reason: 'unclassified'
+            }
+          }
+        })
+      );
+
+      const fields = tileResolveFields(item);
+
+      expect(fields).toMatchObject({
+        handoff_action: true,
+        handoff_op: 'worker-attempt-resume',
+        handoff_attempt_id: 'stopped'
+      });
+    }
+  );
+
   test('disables [세션에서 이어가기] while a Worker resume is reserved', () => {
     const item = stoppedItem(
       closedStop('authority', { resume_reserved: { stop_id: 'stop-1', at: 1 } })

@@ -305,6 +305,31 @@ function openFixes(row, linked) {
 }
 
 /**
+ * End a stop whose window went on to something else, and name the one that
+ * followed. Nothing reserved or written for the earlier stop reaches it, and
+ * what is linked by now is its base.
+ *
+ * @param {any} row
+ */
+export function endStop(row) {
+  forgetPerson(row);
+  if (row.phase === 'resuming') {
+    row.phase = 'waiting';
+    row.slot = null;
+  }
+  if (row.fixes?.wait) {
+    row.wait = row.fixes.wait;
+    row.position = row.wait;
+  }
+  delete row.stop_id;
+  if (row.fixes || personResumesWait(row.wait)) {
+    openFixes(row, null);
+  } else {
+    nameStop(row);
+  }
+}
+
+/**
  * @param {any} row
  * @param {string[]} linked - Every prerequisite the issue links now.
  * @param {string[]|undefined} initial - Those linked when the attempt began.
@@ -358,18 +383,6 @@ export function grantBlock(grant, agent) {
 }
 
 /**
- * The same prompt for stored history, which names the permission only by id.
- *
- * @param {string} prompt
- * @param {ResumeGrant} grant
- */
-export function withoutGrantText(prompt, grant) {
-  return prompt
-    .split(grantJson(grant))
-    .join(grantJson({ ...grant, text: '(제어 기록에만 보관)' }));
-}
-
-/**
  * The instruction for an open window. One line, because the hub types it.
  *
  * @param {any} row
@@ -407,8 +420,10 @@ function acceptsHandoff(row, handoff) {
  * A hub request is persisted before the call. On restart or lost response
  * only status with that same request id may advance the state. `authorize`
  * answers true, or false or the token that says what it could not confirm.
+ * `onlyCompacted` says whether the session did nothing but compact itself
+ * between two cursors.
  *
- * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
  */
 export function createWorkerSession(deps) {
   const { root_dir, store, hub } = deps;
@@ -445,6 +460,7 @@ export function createWorkerSession(deps) {
     const subject = { root_dir, attempt_id: id };
     const expected = input.expected;
     const paused = row.phase === 'paused';
+    const known_stop = row.stop_id;
     // Set once this very call carries a person's resume, and whether it is the
     // call that reserved it.
     let pressed = false;
@@ -472,6 +488,13 @@ export function createWorkerSession(deps) {
           ? { ok: false, reason: 'hub_window_closing' }
           : save();
     }
+    /** Undo what a press that is refused did to a paused stop. */
+    function keepPaused() {
+      if (paused) {
+        row.paused = true;
+        row.phase = 'paused';
+      }
+    }
     /** @param {string|null} [reason] */
     function save(reason = null) {
       if (
@@ -484,10 +507,7 @@ export function createWorkerSession(deps) {
         // The person is told it was refused, so nothing may go out later. An
         // earlier reservation is not this press's to end.
         forgetPerson(row);
-        if (paused) {
-          row.paused = true;
-          row.phase = 'paused';
-        }
+        keepPaused();
       }
       nameStop(row);
       row.reason =
@@ -586,11 +606,15 @@ export function createWorkerSession(deps) {
       }
       row.instructions = input.text || (reserved ? row.instructions : null);
       row.resume_text = personText(row);
-      row.pending_resume = personKey(row);
       row.pending_state = null;
-      if (row.resume_refusal) {
-        row.resume_refusal.count = 0;
+      if (!reserved) {
+        row.pending_resume = personKey(row);
+        if (row.resume_refusal) {
+          row.resume_refusal.count = 0;
+        }
       }
+      // One already reserved keeps the tries it used and the time of the next,
+      // so pressing again never buys another delivery.
       if (paused) {
         row.paused = false;
         row.phase = 'waiting';
@@ -899,6 +923,15 @@ export function createWorkerSession(deps) {
           : result;
       }
     }
+    /** @param {number} cursor */
+    function compactedSince(cursor) {
+      try {
+        return deps.onlyCompacted?.(attempt, row.cursor, cursor) === true;
+      } catch {
+        // Unreadable is no proof that the session stayed idle.
+        return false;
+      }
+    }
     const observed = await hub('observe', subject).catch(() => null);
     const current = withoutPermissionDialog(observed?.current);
     const held = row.hold;
@@ -940,6 +973,29 @@ export function createWorkerSession(deps) {
     ) {
       return save('record_changed');
     }
+    // The record still holds the turn and process of the last observation, so a
+    // stop is over the moment either moves on. Its own compaction is the one
+    // exception: the hub reads the summary as a new turn although nobody asked
+    // the session anything.
+    let ended = false;
+    if (
+      known_stop &&
+      row.wait &&
+      row.turn !== undefined &&
+      (row.turn !== current.turn || row.generation !== current.generation)
+    ) {
+      if (
+        row.generation === current.generation &&
+        compactedSince(current.cursor)
+      ) {
+        if (row.resume_refusal?.turn === row.turn) {
+          row.resume_refusal.turn = current.turn;
+        }
+      } else if (row.phase !== 'conversation') {
+        endStop(row);
+        ended = true;
+      }
+    }
     if (row.generation !== undefined && row.generation !== current.generation) {
       if (row.decision) {
         row.refused_answer_ref = row.decision.evidence_ref;
@@ -970,6 +1026,11 @@ export function createWorkerSession(deps) {
         current.state === 'running' &&
         current.dialog !== 'permission'
     });
+    if (ended && pressed) {
+      // The press was made on the stop that ended.
+      keepPaused();
+      return save('stop_changed');
+    }
     if (
       input.disposition &&
       row.phase === 'conversation' &&

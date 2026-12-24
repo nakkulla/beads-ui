@@ -347,7 +347,7 @@ describe('parked tile resolution (UI-gjp2 §3.3)', () => {
     }
   );
 
-  test('passes the stop and the trimmed permission apart from instructions', async () => {
+  test('passes the stop and the permission as written apart from instructions', async () => {
     await resumeWait('authority', {
       stop_id: 'recovery',
       grant: '  push 해도 된다\n한 번만  ',
@@ -359,7 +359,7 @@ describe('parked tile resolution (UI-gjp2 §3.3)', () => {
       'recovery',
       {
         stop_id: 'recovery',
-        grant: 'push 해도 된다\n한 번만',
+        grant: '  push 해도 된다\n한 번만  ',
         instructions: '검사부터'
       }
     );
@@ -369,6 +369,10 @@ describe('parked tile resolution (UI-gjp2 §3.3)', () => {
     ['a permission without its stop', { grant: 'push' }],
     ['a blank permission', { stop_id: 'recovery', grant: '  ' }],
     ['a long permission', { stop_id: 'recovery', grant: 'x'.repeat(4001) }],
+    [
+      'a permission long only by its blanks',
+      { stop_id: 'recovery', grant: 'x' + ' '.repeat(4000) }
+    ],
     ['a permission that is no text', { stop_id: 'recovery', grant: 1 }],
     ['a stop that is no text', { stop_id: 1 }],
     ['an empty stop', { stop_id: '' }]

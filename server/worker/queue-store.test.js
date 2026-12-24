@@ -45,6 +45,7 @@ import {
   workspaceStateDir
 } from './state-paths.js';
 import { ensureUsageReceiptInbox } from './usage-receipts.js';
+import { humanResumeOf } from './wait-judgment.js';
 
 /** @type {string} */
 let tmp_state;
@@ -103,16 +104,18 @@ test('expires a click once its window stopped on something else', () => {
 
 test.each([
   [
-    { stop_id: 'stop', at: 1, spent_at: 2 },
-    { stop_id: 'stop', at: 1, spent_at: 2 }
+    { id: 'r1', stop_id: 'stop', at: 1, spent_at: 2 },
+    { id: 'r1', stop_id: 'stop', at: 1, spent_at: 2 }
   ],
   [
-    { stop_id: 'stop', at: 1, grant: 'text' },
-    { stop_id: 'stop', at: 1 }
+    { id: 'r1', stop_id: 'stop', at: 1, grant: 'text' },
+    { id: 'r1', stop_id: 'stop', at: 1 }
   ],
-  [{ stop_id: '', at: 1 }, undefined],
-  [{ stop_id: 'stop', at: 'soon' }, undefined],
-  [{ at: 1 }, undefined],
+  [{ id: 'r1', stop_id: '', at: 1 }, undefined],
+  [{ id: 'r1', stop_id: 'stop', at: 'soon' }, undefined],
+  [{ id: '../control', stop_id: 'stop', at: 1 }, undefined],
+  [{ stop_id: 'stop', at: 1 }, undefined],
+  [{ id: 'r1', at: 1 }, undefined],
   ['stop', undefined]
 ])('reloads the reserved resume %o as %o', (stored, expected) => {
   const store = createQueueStore();
@@ -129,6 +132,93 @@ test.each([
   const reloaded = createQueueStore().load(WS);
 
   expect(reloaded.attempts.a.resume_reserved).toEqual(expected);
+});
+
+/**
+ * A stop settled on a bare `실패`/`환경` line, reloaded from disk.
+ *
+ * @param {string} classification
+ * @param {Record<string, any>} [patch]
+ */
+function reloadedStop(classification, patch = {}) {
+  const store = createQueueStore();
+  store.appendAttempt(WS, {
+    expected_revision: store.snapshot(WS).revision,
+    attempt: /** @type {any} */ ({
+      attempt_id: 'a',
+      bead_id: 'A',
+      status: 'waiting',
+      transport: 'hub',
+      hub_phase: 'closed',
+      cause: 'session_recovery_wait',
+      cause_detail: {
+        recovery: {
+          classification,
+          disposition: 'wait',
+          reason: 'unclassified',
+          no_progress: { count: 2, key: 'k' }
+        }
+      },
+      ...patch
+    })
+  });
+  return createQueueStore().load(WS).attempts.a;
+}
+
+test.each([
+  ['past_failure_line', 'failure'],
+  ['environment_line', 'environment']
+])(
+  'keeps a window settled on %s waiting for a person across a restart',
+  (classification, wait) => {
+    const retry = {
+      cause: 'provider_outage',
+      attempts: 2,
+      max: 3,
+      next_at: null,
+      origin_attempt_id: 'first'
+    };
+    const patch = {
+      retry,
+      resume_reserved: { id: 'r1', stop_id: 'stop', at: 1 },
+      continuity: {
+        phase: 'waiting',
+        slot: false,
+        reason: wait,
+        wait,
+        stop_id: 'stop'
+      }
+    };
+
+    const reloaded = reloadedStop(classification, patch);
+
+    expect(reloaded).toMatchObject({
+      ...patch,
+      status: 'waiting',
+      cause_detail: {
+        recovery: {
+          classification,
+          reason: 'unclassified',
+          no_progress: { count: 2 }
+        }
+      }
+    });
+    expect(humanResumeOf(reloaded)).toMatchObject({
+      stop_id: 'stop',
+      pending: 'slot_wait'
+    });
+  }
+);
+
+test('still converts a wait an earlier version recorded for a kept window', () => {
+  const reloaded = reloadedStop('past_failure_line', {
+    continuity: { phase: 'waiting', slot: false, reason: 'failure' }
+  });
+
+  expect(reloaded).toMatchObject({
+    status: 'failed',
+    retry: { migrated: 'unclassified_wait', attempts: 0 }
+  });
 });
 
 test('keeps the original-conversation requirement across a cold reload', () => {

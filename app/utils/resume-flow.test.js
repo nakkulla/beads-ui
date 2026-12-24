@@ -295,15 +295,12 @@ describe('runResumeFlow on a stop a person may continue (UI-npf7)', () => {
     expect(sent).toEqual(Array(4).fill({ stop_id: 'stop-1' }));
   });
 
-  test('sends the text of an authority stop as its permission in every send', async () => {
-    const sent = await sendAll(
-      { stop_id: 'stop-1', grant: true },
-      `  ${PERMISSION}\n`
-    );
+  test('sends the text of an authority stop as written, as its permission, in every send', async () => {
+    const written = `  ${PERMISSION}\n`;
 
-    expect(sent).toEqual(
-      Array(4).fill({ stop_id: 'stop-1', grant: PERMISSION })
-    );
+    const sent = await sendAll({ stop_id: 'stop-1', grant: true }, written);
+
+    expect(sent).toEqual(Array(4).fill({ stop_id: 'stop-1', grant: written }));
   });
 
   test('sends the text of any other stop as an instruction', async () => {

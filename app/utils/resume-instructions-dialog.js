@@ -113,13 +113,13 @@ export function requestResumeInstructions(context, doc = document) {
     const syncConfirm = () => {
       confirm.disabled = textarea.value.trim().length === 0;
     };
-    /** Submit the trimmed textarea value if there is one. */
+    /** Submit what was typed: a permission as written, an instruction trimmed. */
     const submit = () => {
       const value = textarea.value.trim();
       if (value.length === 0) {
         return;
       }
-      finish(value);
+      finish(context?.grant ? textarea.value : value);
     };
     /** Replace the choice row with the input state (state B). */
     const openInput = () => {
