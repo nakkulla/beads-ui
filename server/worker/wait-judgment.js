@@ -103,6 +103,8 @@ const RELEASE_CONFIRM =
  */
 const RESOLUTIONS = Object.freeze({
   session: '[세션에서 이어가기]로 같은 세션과 대화해 답한다',
+  stop: '[워커로 이어가기]로 막힌 곳부터 다시 확인하게 하거나, [세션에서 이어가기]로 대화해 정한다',
+  resume_held: '재개가 예약되어 있다 — 막고 있는 사유를 풀면 Worker가 이어간다',
   live_answer:
     '열린 대화에서 답한다 — Discord 스레드, 또는 [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 부른다',
   takeover:
@@ -124,6 +126,10 @@ const SESSION_INQUIRY_RELEASE =
 /** The release of an unresolved takeover: the observation clears it. */
 const TAKEOVER_RELEASE =
   '서버의 바로 실행 기록이 정리되면 다음 관측에서 대기가 풀린다';
+
+/** The release of a closed stop whose resume a person already reserved. */
+const RESERVED_RELEASE =
+  '재개가 예약되어 있어 자리가 나면 Worker가 같은 세션을 이어갑니다';
 
 const TAKEOVER_SESSION_TITLE =
   '해결 세션을 열어 서버의 바로 실행 기록을 확인·정리합니다 — 정리되면 다음 관측에서 대기가 풀립니다';
@@ -669,6 +675,7 @@ function judgeStalledSession(result, queue, bead_id, attempt) {
       label: '[세션에서 이어가기]',
       payload
     });
+    const offer = humanResumeOf(attempt, queue);
     // A window closed without a result line, or after `이 대화에서 마무리`
     // while the server last read the Bead as `open` (UI-3713 §3.3).
     const ended = attempt?.cause_detail?.conversation;
@@ -677,8 +684,17 @@ function judgeStalledSession(result, queue, bead_id, attempt) {
       (ended?.ended_by === 'takeover' && ended.handback_allowed === true)
     ) {
       handoffAction(result, attempt_id);
-    } else if (humanResumeOf(attempt, queue)?.window === 'closed') {
+    } else if (offer?.window === 'closed') {
       result.actions.push(workerResumeAction(result, attempt_id));
+      result.resolution = RESOLUTIONS[offer.pending ? 'resume_held' : 'stop'];
+    }
+    if (offer?.window === 'closed' && offer.pending === 'slot_wait') {
+      // The person did their part. What else can hold a resume up usually
+      // needs one again, so only waiting for room reads as ordinary.
+      result.verdict = 'normal';
+      delete result.verdict_reason;
+      delete result.resolution;
+      result.release = RESERVED_RELEASE;
     }
     discardAction(result, attempt_id);
     return;

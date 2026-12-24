@@ -813,14 +813,328 @@ export function recoveryWords(disposition, reason) {
     : disposition_word;
 }
 
+/** What a resume does first, after why the work stopped. */
+export const RESUME_HINT = '재개하면 막힌 곳부터 다시 확인';
+
 /**
- * Resume refusals with actionable guidance; unknown reasons keep their code.
+ * Why a stop a person may continue happened (UI-npf7), by the server's wait
+ * reason. The server decides whether it may be continued; these are its words.
+ *
+ * @type {Readonly<Record<string, string>>}
+ */
+const STOP_CAUSES = Object.freeze({
+  authority: '승인 범위 밖의 허락이 필요해 멈춤',
+  credential: '로그인이나 접근 권한이 필요해 멈춤',
+  no_progress: '같은 문제가 되풀이되어 멈춤',
+  unclassified: '멈춘 원인을 정하지 못함',
+  verification: '검사 문제로 멈춤',
+  reconcile: '이전 조작의 결과를 확인하지 못해 멈춤',
+  failure: '실패를 알리고 멈춤',
+  environment: '실행 환경 문제로 멈춤'
+});
+
+/**
+ * The cause of one stop, with what a resume does when one is offered. Null for
+ * a wait that is not such a stop.
+ *
+ * @param {unknown} reason
+ * @param {boolean} resumable
+ * @returns {string|null}
+ */
+export function stopSentence(reason, resumable) {
+  if (typeof reason !== 'string' || !Object.hasOwn(STOP_CAUSES, reason)) {
+    return null;
+  }
+  return resumable
+    ? `${STOP_CAUSES[reason]} · ${RESUME_HINT}`
+    : STOP_CAUSES[reason];
+}
+
+/**
+ * A recovery headline in words: where the session left only its result line,
+ * or nothing, the headline is the bare wait token or the generic sentence of
+ * it. What the session wrote itself stays.
+ *
+ * @param {string} headline
+ * @param {boolean} resumable
+ * @returns {string}
+ */
+export function stopHeadline(headline, resumable) {
+  const generic = Object.keys(STOP_CAUSES).find(
+    (reason) => headline === RECOVERY_WAIT_SENTENCES[reason]
+  );
+  return generic
+    ? /** @type {string} */ (stopSentence(generic, resumable))
+    : headline.replace(
+        /(?:복구 )?대기 · (?:recovery:)?([a-z_]+)$/,
+        (raw, reason) => stopSentence(reason, resumable) ?? raw
+      );
+}
+
+const RESUME_AGAIN = '카드를 확인하고 다시 재개해 주세요';
+const RESUME_LATER = '잠시 뒤 다시 재개해 주세요';
+const SEE_LATEST = '최신 카드에서 진행 상황을 확인해 주세요';
+const CHECK_IN_SESSION = '세션에서 확인하고 이어가 주세요';
+
+/** @type {readonly [string, string]} */
+const WINDOW_UNCONFIRMED = [
+  '원래 창을 확인하지 못함',
+  '창이 열려 있는지 확인하고 다시 재개해 주세요'
+];
+/** @type {readonly [string, string]} */
+const WINDOW_MOVED = ['보내는 순간 창의 상태가 바뀜', RESUME_AGAIN];
+/** @type {readonly [string, string]} */
+const WINDOW_UNREADABLE = ['원래 창을 읽지 못함', RESUME_LATER];
+/** @type {readonly [string, string]} */
+const RESULT_PENDING = [
+  '앞선 요청의 결과를 아직 확인하지 못함',
+  '결과가 확인될 때까지 기다려 주세요'
+];
+/** @type {readonly [string, string]} */
+const SETTINGS_CHANGED = [
+  '그사이 실행 설정이 바뀜',
+  '설정을 확인하고 다시 재개해 주세요'
+];
+
+/**
+ * What keeps a resume from starting, and what the person does about it. The
+ * card shows the first half while a reserved resume waits it out.
+ *
+ * @type {Readonly<Record<string, readonly [string, string]>>}
+ */
+const RESUME_REFUSAL_WORDS = Object.freeze({
+  stop_changed: [
+    '재개 창을 연 뒤 작업이 이어졌다가 다시 멈춤',
+    '지금 멈춘 이유를 확인하고 다시 재개해 주세요'
+  ],
+  grant_not_accepted: ['지금은 허락을 기다리는 멈춤이 아님', RESUME_AGAIN],
+  already_resumed: ['이미 이어진 작업', SEE_LATEST],
+  continuation_source_stale: ['더 최근 실행이 있음', SEE_LATEST],
+  bead_running: ['같은 이슈가 이미 실행 중', SEE_LATEST],
+  conversation_live: [
+    '같은 작업의 대화가 열려 있음',
+    '대화를 마치거나 그 대화에서 Worker로 넘겨 주세요'
+  ],
+  owner_mismatch: ['이슈 담당이 바뀜', '담당을 확인하고 다시 재개해 주세요'],
+  prerequisite_unmet: [
+    '선행 이슈가 아직 열려 있음',
+    '모두 닫힌 뒤 다시 재개해 주세요'
+  ],
+  hub_blocker_unconfirmed: ['선행 이슈의 상태를 확인하지 못함', RESUME_LATER],
+  hub_window_closing: ['원래 창을 닫는 중', '창이 닫힌 뒤 다시 재개해 주세요'],
+  discard_in_progress: ['폐기를 처리하는 중', '끝날 때까지 기다려 주세요'],
+  human_wait: [
+    '사람 답을 기다리는 보류가 걸려 있음',
+    '보류를 먼저 풀어 주세요'
+  ],
+  worktree_missing: ['작업 폴더를 찾지 못함', CHECK_IN_SESSION],
+  worktree_unowned: ['작업 폴더의 소유를 확인하지 못함', CHECK_IN_SESSION],
+  worktree_branch_unreadable: [
+    '작업 폴더의 브랜치를 읽지 못함',
+    CHECK_IN_SESSION
+  ],
+  worktree_branch_mismatch: [
+    '작업 폴더의 브랜치가 이 이슈와 다름',
+    CHECK_IN_SESSION
+  ],
+  resume_reserved: [
+    '이미 재개가 예약됨',
+    '자리가 나거나 확인이 끝나면 이어집니다'
+  ],
+  reservation_failed: ['재개 예약을 저장하지 못함', RESUME_LATER],
+  no_attachment: [
+    '이 저장소의 Worker가 연결되지 않음',
+    'Worker가 켜져 있는지 확인해 주세요'
+  ],
+  error: ['재개를 처리하다 오류가 남', RESUME_LATER],
+  awaiting_user: ['사용자 답을 기다리는 질문이 있음', '먼저 답해 주세요'],
+  external_wait: [
+    '외부 작업이 끝나기를 기다리는 중',
+    '끝난 뒤 다시 재개해 주세요'
+  ],
+  worker_ineligible: [
+    'Worker가 맡지 않도록 표시한 이슈',
+    '세션에서 이어가 주세요'
+  ],
+  git_error: [
+    '저장소 상태를 읽지 못함',
+    '저장소 연결을 확인하고 다시 재개해 주세요'
+  ],
+  not_resumable: ['지금은 재개할 수 있는 상태가 아님', SEE_LATEST],
+  hub_owner_unconfirmed: WINDOW_UNCONFIRMED,
+  observe_only: WINDOW_UNCONFIRMED,
+  session_unconfirmed: WINDOW_UNCONFIRMED,
+  other_operation: ['다른 조작을 처리하는 중', '끝난 뒤 다시 재개해 주세요'],
+  awaiting_quiescence: [
+    '실행 중인 작업이 아직 멈추지 않음',
+    '멈춘 뒤 다시 재개해 주세요'
+  ],
+  user_typing: [
+    '원래 창에 작성 중인 입력이 있음',
+    '입력을 보내거나 지운 뒤 다시 재개해 주세요'
+  ],
+  record_changed: WINDOW_MOVED,
+  target_changed: WINDOW_MOVED,
+  state_changed: WINDOW_MOVED,
+  unreadable: WINDOW_UNREADABLE,
+  unreadable_or_busy: WINDOW_UNREADABLE,
+  timeout: WINDOW_UNREADABLE,
+  unconfirmed: RESULT_PENDING,
+  reconcile_request: RESULT_PENDING,
+  refused: [
+    '원래 창이 재개 입력을 받지 않음',
+    '창을 확인하고 다시 재개해 주세요'
+  ],
+  recovery_requires_inquiry: [
+    '답해야 할 질문이나 결정이 남아 있음',
+    '[세션에서 이어가기]로 답해 주세요'
+  ],
+  original_conversation_missing: [
+    '원래 대화 기록을 찾지 못함',
+    '[세션에서 이어가기]로 남은 작업을 확인해 주세요'
+  ],
+  worker_continuity_unconfirmed: [
+    'Worker가 이어받을 준비를 확인하지 못함',
+    RESUME_LATER
+  ],
+  resume_unconfirmed: [
+    '재개를 시작했지만 결과를 확인하지 못함',
+    '이어진 실행이 없으면 다시 재개해 주세요'
+  ],
+  exec_override_refused: [
+    '실행 방식을 바꿔서는 이어갈 수 없음',
+    '설정을 바꾸지 않고 재개해 주세요'
+  ],
+  withdrawn: ['Worker에서 내린 작업', '대기열에 다시 넣어 주세요'],
+  bd_snapshot_failed: ['이슈 상태를 읽지 못함', RESUME_LATER],
+  not_ready: ['이슈가 진행할 수 있는 상태가 아님', '이슈 상태를 확인해 주세요'],
+  session_owned: [
+    '직접 세션이 맡고 있는 이슈',
+    '그 세션에서 이어가거나 마친 뒤 재개해 주세요'
+  ],
+  session_owner_unobservable: [
+    '이슈를 맡은 세션을 확인하지 못함',
+    RESUME_LATER
+  ],
+  serial_lane_invalid: [
+    '직렬 레인 배치가 맞지 않음',
+    '대기열에서 레인을 확인해 주세요'
+  ],
+  landing_deploy_wait: [
+    '반영한 변경의 배포를 기다리는 중',
+    '배포가 끝나면 Worker가 마무리합니다'
+  ],
+  prior_claude_account_unrecorded: [
+    '이전 대화의 Claude 계정을 확인하지 못함',
+    CHECK_IN_SESSION
+  ],
+  prior_session_unavailable: ['이전 대화를 이어갈 수 없음', CHECK_IN_SESSION],
+  continuation_settings_changed: SETTINGS_CHANGED,
+  continuation_decision_stale: SETTINGS_CHANGED,
+  worker_decision_unconfirmed: [
+    'Worker의 판정 기록을 확인하지 못함',
+    CHECK_IN_SESSION
+  ],
+  provider_gate: [
+    '모델 서비스나 사용량 한도로 보류 중',
+    '보류가 풀린 뒤 다시 재개해 주세요'
+  ],
+  claim_cancelled: ['시작하는 사이 요청이 취소됨', RESUME_AGAIN],
+  bead_claim_failed: [
+    '이슈 담당을 등록하지 못함',
+    '담당을 확인하고 다시 재개해 주세요'
+  ],
+  session_launch_failed: [
+    '새 창을 열지 못함',
+    '터미널 연결을 확인하고 다시 재개해 주세요'
+  ]
+});
+
+/** @param {string} reason - `not_ready:closed` is a `not_ready`. */
+function resumeRefusalWords(reason) {
+  const token = reason.split(':')[0];
+  return Object.hasOwn(RESUME_REFUSAL_WORDS, token)
+    ? RESUME_REFUSAL_WORDS[token]
+    : null;
+}
+
+/**
+ * What holds a resume up, for a card; null when there are no words for it.
+ *
+ * @param {string} reason
+ * @returns {string|null}
+ */
+export function resumeHoldText(reason) {
+  return resumeRefusalWords(reason)?.[0] ?? null;
+}
+
+/**
+ * Resume refusals with actionable guidance.
  *
  * @type {Readonly<Record<string, (route_change?: { prior_lane: string, current_route: string|null }|null) => string>>}
  */
 export const RESUME_REFUSALS = Object.freeze({
-  route_changed: routeChangedSentence
+  route_changed: routeChangedSentence,
+  ...Object.fromEntries(
+    Object.entries(RESUME_REFUSAL_WORDS).map(([token, [held, next]]) => [
+      token,
+      () => `${held} — ${next}`
+    ])
+  )
 });
+
+const RESUME_NEXT = '다시 시도하거나 세션에서 이어가 주세요';
+
+/**
+ * @param {string} reason
+ * @param {{ prior_lane: string, current_route: string|null }|null} [route_change]
+ * @returns {string|null}
+ */
+function knownRefusal(reason, route_change) {
+  const token = reason.split(':')[0];
+  return Object.hasOwn(RESUME_REFUSALS, token)
+    ? RESUME_REFUSALS[token](route_change)
+    : null;
+}
+
+/**
+ * Why one resume click was refused and what to do next. A reason without words
+ * keeps its code beside the next step.
+ *
+ * @param {string} reason
+ * @param {string} label - What the refused click was called.
+ * @param {{ prior_lane: string, current_route: string|null }|null} [route_change]
+ * @returns {string}
+ */
+export function resumeRefusalSentence(reason, label, route_change) {
+  return (
+    knownRefusal(reason, route_change) ??
+    `${label} 거부: ${reason} — ${RESUME_NEXT}`
+  );
+}
+
+/**
+ * Why a resume a person reserved ended without starting, for the card.
+ *
+ * @param {string} reason
+ * @returns {string}
+ */
+export function endedResumeText(reason) {
+  return `재개하지 못함 · ${knownRefusal(reason) ?? RESUME_NEXT}`;
+}
+
+/**
+ * Why `[세션에서 이어가기]` opened nothing. A conversation that lost to a
+ * Worker resume says so in the resume's words (UI-npf7).
+ *
+ * @param {unknown} reason
+ * @returns {string}
+ */
+export function conversationRefusalText(reason) {
+  return reason === 'resume_reserved' || reason === 'already_resumed'
+    ? RESUME_REFUSALS[reason]()
+    : `세션 기동 실패: ${reason || 'unknown'}`;
+}
 
 /**
  * @param {{ prior_lane: string, current_route: string|null }|null} [route_change]

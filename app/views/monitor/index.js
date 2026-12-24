@@ -34,6 +34,7 @@ import { formatAttemptTuple } from '../../utils/attempt-display.js';
 import { createChipPresetToggle } from '../../utils/chip-preset-binding.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { resolveContinuationMismatch } from '../../utils/continuation-dialog.js';
+import { conversationRefusalText } from '../../utils/failure-sentences.js';
 import { debug } from '../../utils/logging.js';
 import { disabledModelsOf } from '../../utils/model-visibility.js';
 import { resumeButtonKind, runResumeFlow } from '../../utils/resume-flow.js';
@@ -1330,7 +1331,7 @@ export function createMonitorView(mount_element, options) {
         // §3.3) — the Worker tab's `resolveSessionToast` sentence.
         showToast(res.message, 'info');
       } else if (res?.launched !== true) {
-        showToast(`세션 기동 실패: ${res?.reason || 'unknown'}`, 'error');
+        showToast(conversationRefusalText(res?.reason), 'error');
       } else {
         showToast(resolveLaunchText(res), 'success');
       }
@@ -3549,7 +3550,8 @@ export function createMonitorView(mount_element, options) {
       context: {
         bead_id,
         kind: resume_kind,
-        tuple: item ? formatAttemptTuple(item) : ''
+        tuple: item ? formatAttemptTuple(item) : '',
+        human_resume: item?.human_resume
       },
       transport: resumeSelection((payload) =>
         sendCas(

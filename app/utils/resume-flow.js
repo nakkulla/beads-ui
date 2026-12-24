@@ -1,5 +1,5 @@
 import { resolveContinuationMismatch } from './continuation-dialog.js';
-import { RESUME_REFUSALS } from './failure-sentences.js';
+import { resumeRefusalSentence } from './failure-sentences.js';
 import { requestResumeInstructions } from './resume-instructions-dialog.js';
 import { showToast } from './toast.js';
 
@@ -17,6 +17,9 @@ export function resumeButtonKind(kind) {
  * this. First, the base payload: every send of the flow — first, conflict
  * retry, continuation resend, `refresh` resend — carries the same
  * `instructions`, so an answer typed once cannot be dropped by one branch.
+ * `human_resume` is the stop the person saw as the dialog opened (UI-npf7):
+ * every send names it, whatever stop the screen has moved on to, and its text
+ * goes as `grant` when the server says text for that stop is a permission.
  * Second, the one-shot conflict retry: the mismatch path does NOT add its own,
  * because `resolveContinuationMismatch`'s `refresh` loop already reopens the
  * dialog with fresh facts.
@@ -26,7 +29,7 @@ export function resumeButtonKind(kind) {
  * is what makes the next send's revision current.
  *
  * @param {{
- *   context: { bead_id?: string, kind?: 'session'|'settlement'|'restart', tuple?: string },
+ *   context: { bead_id?: string, kind?: 'session'|'settlement'|'restart', tuple?: string, human_resume?: { stop_id: string, grant: boolean }|null },
  *   transport: (payload: Record<string, unknown>) => Promise<any>,
  *   adopt?: (res: any) => void
  * }} options
@@ -34,20 +37,30 @@ export function resumeButtonKind(kind) {
  */
 export async function runResumeFlow(options) {
   const { context, transport, adopt } = options;
-  const instructions =
-    context.kind === 'restart'
+  const { bead_id, kind, tuple } = context;
+  const stop = context.human_resume;
+  const text =
+    kind === 'restart'
       ? ''
-      : await requestResumeInstructions({ ...context, kind: context.kind });
-  if (instructions === null) {
+      : await requestResumeInstructions({
+          bead_id,
+          kind,
+          tuple,
+          grant: stop?.grant === true
+        });
+  if (text === null) {
     return null;
   }
   /** @type {Record<string, unknown>} */
-  const base =
-    context.kind === 'restart'
-      ? { restart: true }
-      : instructions === ''
-        ? {}
-        : { instructions };
+  const base = {
+    ...(kind === 'restart' ? { restart: true } : {}),
+    ...(stop ? { stop_id: stop.stop_id } : {}),
+    ...(text === ''
+      ? {}
+      : stop?.grant === true
+        ? { grant: text }
+        : { instructions: text })
+  };
   let res = await transport({ ...base });
   adopt?.(res);
   if (res && res.conflict) {
@@ -61,19 +74,27 @@ export async function runResumeFlow(options) {
     { onResult: adopt, refresh: () => transport({ ...base }) }
   );
   if (res && res.resumed === false && !res.conflict && res.reason) {
-    const refusal_label =
-      context.kind === 'settlement'
+    const label =
+      kind === 'settlement'
         ? '정리 재시도'
-        : context.kind === 'restart'
+        : kind === 'restart'
           ? '처음부터 시작'
           : '이어하기';
-    const sentence = RESUME_REFUSALS[res.reason];
     showToast(
-      sentence
-        ? sentence(res.route_change)
-        : `${refusal_label} 거부: ${res.reason}`,
+      resumeRefusalSentence(res.reason, label, res.route_change),
       'error',
-      2400
+      3600
+    );
+  } else if (res && res.resumed === true && res.pending) {
+    const unsent = res.reason === 'resume_reserved' && text !== '';
+    showToast(
+      unsent
+        ? '앞서 예약한 재개를 그대로 둡니다 — 이번에 적은 글은 전달하지 않습니다'
+        : res.pending === 'slot_wait'
+          ? '재개를 예약했습니다 — 자리가 나면 이어집니다'
+          : '재개를 예약했습니다 — 확인되면 이어집니다',
+      unsent ? 'warning' : 'info',
+      3600
     );
   }
   return res;

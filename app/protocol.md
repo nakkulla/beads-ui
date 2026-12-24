@@ -1109,8 +1109,11 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   What holds a `delivery` up is in `continuity.reason` for an open window and in
   `resume_refused` for a closed one. The closed waits also project
   `[워커로 이어가기]` with `worker-attempt-resume`, unless a conversation is
-  open or ended with its own hand-back. A reserved question, a held question, a
-  takeover, a prerequisite and every other reason offer nothing:
+  open or ended with its own hand-back. Both tabs draw `▶ 재개` on an open
+  window from `human_resume` alone. Their resume dialog sends the `stop_id` it
+  was opened on with every retry, and its text as `grant` instead of
+  `instructions` when `human_resume.grant` is true. A reserved question, a held
+  question, a takeover, a prerequisite and every other reason offer nothing:
   `worker-attempt-resume` refuses them with `prerequisite_unmet` or
   `recovery_requires_inquiry`.
 - Automatic inquiries use the parking launch gate and one-pane-per-Bead guard.

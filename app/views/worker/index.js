@@ -51,6 +51,7 @@ import { formatAttemptTuple } from '../../utils/attempt-display.js';
 import { createChipPresetToggle } from '../../utils/chip-preset-binding.js';
 import { copyToClipboard } from '../../utils/clipboard.js';
 import { resolveContinuationMismatch } from '../../utils/continuation-dialog.js';
+import { conversationRefusalText } from '../../utils/failure-sentences.js';
 import { disabledModelsOf } from '../../utils/model-visibility.js';
 import { resumeButtonKind, runResumeFlow } from '../../utils/resume-flow.js';
 import { sessionRefDrawerInput } from '../../utils/session-ref.js';
@@ -506,7 +507,7 @@ export function resolveSessionToast(res) {
     return res.message;
   }
   if (res.launched !== true) {
-    return `세션 기동 실패: ${res.reason || 'unknown'}`;
+    return conversationRefusalText(res.reason);
   }
   return resolveLaunchText(res);
 }
@@ -1225,7 +1226,8 @@ export function createWorkerView(mount_element, options = {}) {
       context: {
         bead_id: attempt?.bead_id || '',
         kind: resume_kind,
-        tuple: attempt ? formatAttemptTuple(attempt) : ''
+        tuple: attempt ? formatAttemptTuple(attempt) : '',
+        human_resume: /** @type {any} */ (attempt)?.human_resume
       },
       transport: resumeSelection(
         (payload) =>

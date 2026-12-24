@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'vitest';
 import {
+  closedStop,
+  openStop,
+  stoppedItem
+} from './stopped-attempt-fixture.js';
+import {
   SESSION_FINISH_RESEND_MS,
   hasLiveConversation,
   liveConversationResolution,
@@ -1660,5 +1665,193 @@ describe('sessionFinishBoundaryMs (UI-wjrm)', () => {
     const left = sessionFinishBoundaryMs(tiles, 1000);
 
     expect(left).toBeNull();
+  });
+});
+
+describe('a stop a person may continue (UI-npf7)', () => {
+  const REASONS = [
+    'authority',
+    'credential',
+    'no_progress',
+    'unclassified',
+    'verification',
+    'reconcile'
+  ];
+
+  test.each([...REASONS, 'failure', 'environment'])(
+    'stands ▶ 재개 on an open window waiting on %s',
+    (wait) => {
+      const item = stoppedItem(openStop(wait));
+
+      const fields = tileResolveFields(item);
+
+      expect(fields).toMatchObject({ pause_resume_mode: 'dialog' });
+      expect(fields.handoff_action).toBeUndefined();
+    }
+  );
+
+  test('stands ▶ 재개 on an open stop of a person-joined session', () => {
+    const item = stoppedItem(openStop('authority', { exec: 'session' }));
+
+    const fields = tileResolveFields(item);
+
+    expect(fields.pause_resume_mode).toBe('dialog');
+  });
+
+  test('keeps the session action of a failed discard beside ▶ 재개', () => {
+    const item = stoppedItem(openStop('authority'), {
+      discard_operations: {
+        d: {
+          operation_id: 'd',
+          bead_id: 'UI-1',
+          attempt_id: 'stopped',
+          phase: 'requested',
+          last_error: 'dirty_worktree',
+          requested_at: 1
+        }
+      }
+    });
+
+    const fields = tileResolveFields(item);
+
+    expect(fields).toMatchObject({
+      resolve_action: true,
+      pair_anchor: 'discard',
+      pause_resume_mode: 'dialog'
+    });
+  });
+
+  test.each([
+    ['a prerequisite', openStop('prerequisite')],
+    ['a provider limit', openStop('provider')],
+    ['a PR', openStop('pr')],
+    ['a deployment', openStop('deployment')],
+    [
+      'an open question',
+      openStop('authority', { continuity: { question: true } })
+    ],
+    [
+      'a held question',
+      openStop('authority', { continuity: { disposition: 'hold' } })
+    ],
+    [
+      'a reserved question',
+      openStop('authority', { worker_decision: { outcome: { action: 'ask' } } })
+    ],
+    [
+      'a fix that is still open',
+      openStop('prerequisite', {
+        continuity: { original_wait: 'authority', fix_ids: ['UI-9'] }
+      })
+    ]
+  ])('stands no ▶ 재개 on an open window waiting on %s', (_label, attempt) => {
+    const item = stoppedItem(attempt);
+
+    const fields = tileResolveFields(item);
+
+    expect(fields.pause_resume_mode).toBeUndefined();
+    expect(fields.handoff_action).toBeUndefined();
+  });
+
+  test('stands ▶ 재개 once every fix is closed and nothing continues by itself', () => {
+    const item = stoppedItem(
+      openStop('prerequisite', {
+        continuity: {
+          original_wait: 'authority',
+          fix_ids: ['UI-9'],
+          fixed: true
+        }
+      })
+    );
+
+    const fields = tileResolveFields(item);
+
+    expect(fields.pause_resume_mode).toBe('dialog');
+  });
+
+  test.each(REASONS)(
+    'stands [워커로 이어가기] beside [세션에서 이어가기] on a closed window waiting on %s',
+    (reason) => {
+      const item = stoppedItem(closedStop(reason));
+
+      const fields = tileResolveFields(item);
+
+      expect(fields).toMatchObject({
+        resolve_action: true,
+        resolve_enabled: true,
+        handoff_action: true,
+        handoff_op: 'worker-attempt-resume',
+        handoff_attempt_id: 'stopped'
+      });
+      expect(fields.pause_resume_mode).toBeUndefined();
+    }
+  );
+
+  test.each([
+    [
+      'a held question',
+      closedStop('authority', {
+        cause_detail: { conversation: { ended_by: 'hold' } }
+      })
+    ],
+    [
+      'a reserved question',
+      closedStop('authority', {
+        worker_decision: { outcome: { action: 'ask' } }
+      })
+    ],
+    ['a deployment condition', closedStop('condition')]
+  ])(
+    'stands no [워커로 이어가기] on a closed window waiting on %s',
+    (_label, attempt) => {
+      const item = stoppedItem(attempt);
+
+      const fields = tileResolveFields(item);
+
+      expect(fields.handoff_action).toBeUndefined();
+    }
+  );
+
+  test('disables [세션에서 이어가기] while a Worker resume is reserved', () => {
+    const item = stoppedItem(
+      closedStop('authority', { resume_reserved: { stop_id: 'stop-1', at: 1 } })
+    );
+
+    const fields = tileResolveFields(item);
+
+    expect(fields).toMatchObject({
+      resolve_action: true,
+      resolve_enabled: false,
+      handoff_action: true,
+      handoff_enabled: true
+    });
+    expect(fields.resolve_title).toContain('재개가 예약');
+  });
+
+  test('keeps an open conversation reachable while a resume is reserved', () => {
+    const item = stoppedItem(
+      closedStop('authority', {
+        resume_reserved: { stop_id: 'stop-1', at: 1 }
+      }),
+      {
+        interactive_sessions: {
+          'UI-1:inquiry': {
+            bead_id: 'UI-1',
+            kind: 'inquiry',
+            state: 'live',
+            settled_at: null,
+            turn_state: 'running',
+            launched_at: 1
+          }
+        }
+      }
+    );
+
+    const fields = tileResolveFields(item);
+
+    expect(fields).toMatchObject({
+      resolve_action: true,
+      resolve_enabled: true
+    });
   });
 });

@@ -17,14 +17,18 @@ import { copyToClipboard } from '../../utils/clipboard.js';
 import {
   LANDING_STEP_LABELS,
   OPERATION_KIND_WORDS,
+  RESUME_HINT,
   RUNNER_MISMATCH_SENTENCE,
   UNKNOWN_FAILURE_TEXT,
+  endedResumeText,
   failureCodeWords,
   failureSegments,
   isRunnerMismatchFailure,
   mappedFailureCategory,
   reportedFailureSummary,
-  scriptExitSentence
+  resumeHoldText,
+  scriptExitSentence,
+  stopSentence
 } from '../../utils/failure-sentences.js';
 import { resumeKindOf } from '../../utils/quickfix-resume-kind.js';
 import {
@@ -179,7 +183,11 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * session tile carries the Bead status (`in_progress` or `open`) instead.
  * @property {string} [status_label] - Recovery label shown alongside elapsed time
  * while running, or terminal status label shown instead of elapsed time.
- * @property {{phase:string,slot:boolean,reason?:string,refusal?:string,question?:boolean,disposition?:string}} [continuity]
+ * @property {WindowState} [continuity]
+ * @property {HumanResume} [human_resume] - 사람이 이 멈춤을 이을 수 있다는 서버의
+ * 판정 (UI-npf7). 버튼의 유무는 `tileResolveFields`가 이것만 읽어 정한다.
+ * @property {string} [resume_refused] - `closed` 멈춤에서 예약한 재개를 막고
+ * 있거나 끝낸 이유.
  * @property {{state:string,url?:string}} [discord_delivery]
  * @property {boolean} [can_pause] - Running attempt whose session id is already
  * captured. Pausing before that would strand an unresumable attempt, so the ⏸
@@ -218,6 +226,8 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {'dialog'|'handoff'|'disabled'} [pause_resume_mode] - 일시정지
  * 행의 `▶ 재개`가 무엇을 하는지 (UI-6kj0 §3.2): 재개 대화상자, 대화 인계,
  * 또는 비활성. `tileResolveFields`가 정하고, 없으면 지금 그대로 대화상자다.
+ * 일시정지가 아닌 타일에서는 이 값이 있을 때만 `⏸` 앞에 `▶ 재개`가 선다 —
+ * 창이 열린 채 멈춘 타일이다 (UI-npf7).
  * @property {string} [pause_resume_title] - 그 `▶ 재개`의 hover 문구.
  * @property {string|null} [pause_resume_attempt_id] - 대화 인계가 넘기는
  * attempt.
@@ -260,6 +270,19 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * 이슈가 속한 plan 묶음 (UI-ruwu §2). 슬롯 5a 칩의 재료이고 없으면 칩도 없다.
  * @property {import('./lanes.js').DependencyChips|null} [dependency_chips] -
  * 의존·겹침 칩 (슬롯 4). 재료가 없으면 줄이 통째로 빠진다 (fail-quiet).
+ */
+
+/**
+ * The public state of a Worker window (`continuity`, app/protocol.md). `reason`
+ * is what stands in the way right now; `wait` is what the window stopped on.
+ *
+ * @typedef {{ phase: string, slot: boolean, reason?: string, refusal?: string, question?: boolean, disposition?: string, wait?: string, stop_id?: string, original_wait?: string, fix_ids?: string[], fixed?: boolean, reserved?: boolean }} WindowState
+ */
+
+/**
+ * The server's offer to continue one stop (`human_resume`, app/protocol.md).
+ *
+ * @typedef {{ stop_id: string, reason: string, window: 'open'|'closed', grant: boolean, pending?: 'slot_wait'|'delivery' }} HumanResume
  */
 
 /**
@@ -1764,6 +1787,57 @@ function resumeRefusalText(reason = '') {
 }
 
 /**
+ * What a Worker window waits for, in one line. A stop a person may continue
+ * (UI-npf7) says why it stopped, and once a resume is reserved what that waits
+ * for. A closed stop says why it stopped in the card's body, so only its
+ * reservation is left for this line.
+ *
+ * @param {RunningTile} tile
+ * @param {Record<string, string>} messages - Words of the passing reasons.
+ * @returns {string}
+ */
+function windowWaitText(tile, messages) {
+  const control = tile.continuity;
+  const stop = tile.human_resume;
+  const closed = stop ? stop.window === 'closed' : tile.waiting === true;
+  const reason = control?.reason || '';
+  if (stop && (stop.pending || (closed && tile.resume_refused))) {
+    const held = (closed ? tile.resume_refused : reason) || '';
+    if (!stop.pending) {
+      return endedResumeText(held);
+    }
+    return stop.pending === 'slot_wait'
+      ? '재개 예약됨 · 자리가 나면 이어짐'
+      : [
+          '재개 예약됨',
+          stopSentence(held, false)
+            ? ''
+            : messages[held] || resumeHoldText(held) || '',
+          '확인되면 이어짐'
+        ]
+          .filter(Boolean)
+          .join(' · ');
+  }
+  if (closed && stopSentence(reason, false)) {
+    return '';
+  }
+  if (control?.fix_ids?.length && (!reason || reason === 'prerequisite')) {
+    return control.fixed
+      ? `고치는 이슈가 모두 닫힘 · ${RESUME_HINT}`
+      : `고치는 이슈(${control.fix_ids.join(', ')})가 ${control.fix_ids.length > 1 ? '모두 ' : ''}닫히면 이어짐`;
+  }
+  if (
+    stop &&
+    (!reason || reason === 'technical_wait' || reason === stop.reason)
+  ) {
+    return stopSentence(stop.reason, true) ?? '';
+  }
+  return reason
+    ? messages[reason] || stopSentence(reason, false) || '조작 결과 확인 필요'
+    : '';
+}
+
+/**
  * One running-session tile. A click opens the bead detail like every other lane
  * surface (UI-k59y §3) — the live transcript is the tile's own [▤ 세션] button,
  * so the tile is not the one place on this board where the default click means
@@ -1928,7 +2002,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     awaiting_quiescence: '실행 중인 작업이 멈추기를 기다리는 중',
     awaiting_exit: '원래 창의 종료 확인 중',
     reconcile_request: '원래 조작의 처리 결과 확인 중',
-    resume_refused: `재개 입력이 거절됨(${resumeRefusalText(control?.refusal)}) · 워커로 이어가기로 다시 시도`,
+    resume_refused: `재개 입력이 거절됨(${resumeRefusalText(control?.refusal)}) · ${tile.human_resume ? '▶ 재개' : '워커로 이어가기'}로 다시 시도`,
     question_changed: '원래 질문과 답변이 일치하는지 확인 필요',
     question_open: '원래 창에서 질문을 닫으면 창을 정리합니다',
     leaf_limit_recovered: '한도 회복 · 원래 질문에서 답해 주세요',
@@ -1953,7 +2027,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
               ? '보류'
               : '사용자 확인 필요'
             : '',
-    control?.reason ? messages[control.reason] || '조작 결과 확인 필요' : '',
+    windowWaitText(tile, messages),
     tile.discord_delivery?.state === 'failed'
       ? 'Discord 미전달'
       : tile.discord_delivery?.state === 'unknown'
@@ -2473,7 +2547,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                     >
                       ▤ 세션
                     </button>`}
-                ${paused
+                ${paused || tile.pause_resume_mode
                   ? html`<button
                       type="button"
                       class="op-btn rtile__resume"
@@ -2487,6 +2561,8 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                     >
                       ▶ 재개
                     </button>`
+                  : ''}${paused
+                  ? ''
                   : html`<button
                       type="button"
                       class="op-btn rtile__pause"

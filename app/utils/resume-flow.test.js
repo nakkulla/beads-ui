@@ -221,7 +221,7 @@ describe('runResumeFlow', () => {
     await flow;
 
     expect(document.querySelector('.toast')?.textContent).toBe(
-      '이어하기 거부: no_session_id'
+      '이어하기 거부: no_session_id — 다시 시도하거나 세션에서 이어가 주세요'
     );
   });
 
@@ -238,7 +238,7 @@ describe('runResumeFlow', () => {
     await flow;
 
     expect(document.querySelector('.toast')?.textContent).toBe(
-      '정리 재시도 거부: no_session_id'
+      '정리 재시도 거부: no_session_id — 다시 시도하거나 세션에서 이어가 주세요'
     );
   });
 
@@ -255,6 +255,117 @@ describe('runResumeFlow', () => {
     await flow;
 
     expect(document.querySelector('.toast')).toBeNull();
+  });
+});
+
+describe('runResumeFlow on a stop a person may continue (UI-npf7)', () => {
+  const PERMISSION = '`git push`를 해도 됩니다\n이번 한 번만';
+
+  /**
+   * Answer every send of the longest flow: a conflict, the continuation
+   * choice, and a conflict on that choice.
+   *
+   * @param {{ stop_id: string, grant: boolean }|null} human_resume
+   * @param {string} text
+   */
+  async function sendAll(human_resume, text) {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce({ conflict: true })
+      .mockResolvedValueOnce({ continuation_mismatch: MISMATCH })
+      .mockResolvedValueOnce({ conflict: true })
+      .mockResolvedValueOnce({ resumed: true });
+    const context = { bead_id: 'A-1', human_resume };
+    const flow = runResumeFlow({ context, transport });
+    submitInstructions(text);
+    // The next stop reaches the screen while this click is still going.
+    context.human_resume = { stop_id: 'stop-2', grant: false };
+    await flush();
+    chooseFreshSession();
+    await flow;
+    return transport.mock.calls.map(([payload]) => {
+      const { stop_id, grant, instructions } = payload;
+      return { stop_id, grant, instructions };
+    });
+  }
+
+  test('pins the stop the dialog was opened on in every send without text', async () => {
+    const sent = await sendAll({ stop_id: 'stop-1', grant: true }, '');
+
+    expect(sent).toEqual(Array(4).fill({ stop_id: 'stop-1' }));
+  });
+
+  test('sends the text of an authority stop as its permission in every send', async () => {
+    const sent = await sendAll(
+      { stop_id: 'stop-1', grant: true },
+      `  ${PERMISSION}\n`
+    );
+
+    expect(sent).toEqual(
+      Array(4).fill({ stop_id: 'stop-1', grant: PERMISSION })
+    );
+  });
+
+  test('sends the text of any other stop as an instruction', async () => {
+    const sent = await sendAll({ stop_id: 'stop-1', grant: false }, '검사부터');
+
+    expect(sent).toEqual(
+      Array(4).fill({ stop_id: 'stop-1', instructions: '검사부터' })
+    );
+  });
+
+  /**
+   * @param {Record<string, any>} reply
+   * @param {string} [text]
+   */
+  async function toastOf(reply, text = '') {
+    const flow = runResumeFlow({
+      context: { human_resume: { stop_id: 'stop-1', grant: true } },
+      transport: vi.fn().mockResolvedValue(reply)
+    });
+    submitInstructions(text);
+    await flow;
+    return document.querySelector('.toast')?.textContent ?? null;
+  }
+
+  test.each([
+    ['slot_wait', '재개를 예약했습니다 — 자리가 나면 이어집니다'],
+    ['delivery', '재개를 예약했습니다 — 확인되면 이어집니다']
+  ])('tells a resume reserved for %s', async (pending, message) => {
+    const toast = await toastOf({ resumed: true, pending });
+
+    expect(toast).toBe(message);
+  });
+
+  test('tells that new text did not join an earlier reservation', async () => {
+    const toast = await toastOf(
+      { resumed: true, pending: 'delivery', reason: 'resume_reserved' },
+      PERMISSION
+    );
+
+    expect(toast).toBe(
+      '앞서 예약한 재개를 그대로 둡니다 — 이번에 적은 글은 전달하지 않습니다'
+    );
+  });
+
+  test('stays quiet when the resume starts at once', async () => {
+    const toast = await toastOf({ resumed: true });
+
+    expect(toast).toBeNull();
+  });
+
+  test('keeps the permission out of the refusal and the browser storage', async () => {
+    window.localStorage.clear();
+
+    const toast = await toastOf(
+      { resumed: false, reason: 'stop_changed' },
+      PERMISSION
+    );
+
+    expect(toast).not.toContain('stop_changed');
+    expect(document.body.textContent).not.toContain('git push');
+    expect(window.localStorage).toHaveLength(0);
+    expect(window.sessionStorage).toHaveLength(0);
   });
 });
 

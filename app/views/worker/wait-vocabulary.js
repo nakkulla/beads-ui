@@ -10,6 +10,7 @@ import {
   externalSpawnedClass,
   externalSpawnedCountParts
 } from '../../protocol.js';
+import { stopHeadline } from '../../utils/failure-sentences.js';
 import { formatClockLocal } from '../../utils/relative-time.js';
 
 export {
@@ -188,6 +189,25 @@ export function waitKindRow(reason, context = {}) {
           ? 'provider_hold'
           : kind;
   return WAIT_KINDS.find((row) => row.id === id) || null;
+}
+
+/**
+ * The sentence a card or list draws for one reason. A stop whose headline is
+ * only the session's result line is said in words, with what a resume does
+ * when the server offers one (UI-npf7).
+ *
+ * @param {{ kind?: string, headline: string, actions?: Array<{ op: string }> }} reason
+ * @returns {string}
+ */
+export function waitHeadline(reason) {
+  return reason.kind === 'recovery' && reason.headline
+    ? stopHeadline(
+        reason.headline,
+        (reason.actions || []).some(
+          (action) => action.op === 'worker-attempt-resume'
+        )
+      )
+    : reason.headline;
 }
 
 /**

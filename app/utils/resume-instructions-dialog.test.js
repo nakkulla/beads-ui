@@ -252,3 +252,41 @@ describe('requestResumeInstructions 대상 줄', () => {
     ).toBeNull();
   });
 });
+
+describe('requestResumeInstructions 허락 안내 (UI-npf7)', () => {
+  const NOTICE =
+    '적은 글은 이번 멈춤에서 그 행동을 허락한 것으로 봅니다. 무엇을 허락하는지 분명히 적어 주세요';
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  test('says the text is a permission on an authority stop, also while typing', () => {
+    requestResumeInstructions({
+      bead_id: 'UI-1',
+      kind: 'session',
+      grant: true
+    });
+
+    const before = document.querySelector('.resume-instructions-dialog');
+    expect(before?.textContent).toContain(NOTICE);
+    openInput();
+
+    expect(
+      document.querySelector('.resume-instructions-dialog')?.textContent
+    ).toContain(NOTICE);
+  });
+
+  test.each([undefined, false])(
+    'says nothing about a permission with grant %s',
+    (grant) => {
+      requestResumeInstructions({ bead_id: 'UI-1', kind: 'session', grant });
+
+      openInput();
+
+      expect(
+        document.querySelector('.resume-instructions-dialog')?.textContent
+      ).not.toContain('허락');
+    }
+  );
+});

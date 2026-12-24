@@ -598,6 +598,37 @@ const PAUSE_RESUME_TITLES = Object.freeze({
   pending: 'Worker로 넘기는 중 — 서버 응답을 기다립니다'
 });
 
+/** The `▶ 재개` of a stop whose window is still open (UI-npf7). */
+const STOP_RESUME_TITLE =
+  '같은 창에서 막힌 곳부터 다시 이어갑니다 — 바로 재개하거나 글을 적을 수 있음';
+
+/** A resume exit whose resume a person already reserved (UI-npf7). */
+const RESERVED_RESUME_TITLE =
+  '재개가 예약되어 있습니다 — 다시 눌러도 한 번만 이어지고, 새로 적은 글은 앞서 적은 글을 대신합니다';
+
+/** `[세션에서 이어가기]` while that reservation stands (UI-npf7). */
+const RESERVED_SESSION_TITLE =
+  'Worker 재개가 예약되어 있어 지금은 대화를 열 수 없습니다';
+
+/**
+ * The `▶ 재개` of a stop whose window is still open (UI-npf7). The server's
+ * `human_resume` alone decides; a pause keeps its own button material.
+ *
+ * @param {any} item
+ * @returns {{ pause_resume_mode?: 'dialog', pause_resume_title?: string }}
+ */
+function openStopFields(item) {
+  const stop = item?.human_resume;
+  return stop?.window === 'open' && item.run_state === 'running'
+    ? {
+        pause_resume_mode: 'dialog',
+        pause_resume_title: stop.pending
+          ? RESERVED_RESUME_TITLE
+          : STOP_RESUME_TITLE
+      }
+    : {};
+}
+
 /**
  * The `▶ 재개` material of a paused row (UI-6kj0 §3.2, §3.4): the row's one
  * Worker exit. Without a conversation it opens the resume dialog; a
@@ -755,11 +786,12 @@ function failureRow(item) {
  *   - `pause_resume_*`: a paused row's (UI-6kj0 §3.2) Worker exit is the
  *     slot-1 `▶ 재개` (`pair_anchor` `resume`), so its handoff and handback
  *     come out as that button's mode, tooltip and attempt, never as
- *     `handoff_*`.
+ *     `handoff_*`. A stop whose window is open (UI-npf7) stands the same
+ *     button beside its `⏸`, whatever else the row draws.
  *
  * @param {any} item - A lane-model item (`id`, `run_state`, `user_paused`,
  * `paused_refusal`, `paused_handback`, `wait`, `wait_reasons`, `discard`,
- * `interactive_sessions`,
+ * `interactive_sessions`, `human_resume`,
  * `conversation_refusal`) or a PR 대기 row (`failure_material`,
  * `merge_action`).
  * @param {boolean} [resolve_pending]
@@ -771,6 +803,21 @@ export function tileResolveFields(
   resolve_pending = false,
   handoff_pending = false
 ) {
+  return {
+    ...rowResolveFields(item, resolve_pending, handoff_pending),
+    ...openStopFields(item)
+  };
+}
+
+/**
+ * Everything {@link tileResolveFields} decides besides an open stop.
+ *
+ * @param {any} item
+ * @param {boolean} resolve_pending
+ * @param {boolean} handoff_pending
+ * @returns {ReturnType<typeof tileResolveFields>}
+ */
+function rowResolveFields(item, resolve_pending, handoff_pending) {
   if (!item || !item.id) {
     return {};
   }
@@ -926,6 +973,8 @@ export function tileResolveFields(
   // `pause_resume_*` material.
   const resume_fields =
     row === 'paused' ? pauseResumeFields(item, handoff, handoff_pending) : {};
+  const reserved =
+    item.human_resume?.window === 'closed' && !!item.human_resume.pending;
   const handoff_fields =
     handoff && row !== 'paused'
       ? {
@@ -933,8 +982,10 @@ export function tileResolveFields(
           handoff_enabled: !handoff_pending,
           handoff_title: handoff_pending
             ? 'Worker로 넘기는 중 — 서버 응답을 기다립니다'
-            : handoff.title ||
-              '대화 창을 닫고 Worker가 같은 세션을 무인으로 이어갑니다',
+            : reserved
+              ? RESERVED_RESUME_TITLE
+              : handoff.title ||
+                '대화 창을 닫고 Worker가 같은 세션을 무인으로 이어갑니다',
           handoff_attempt_id: handoff.attempt_id,
           ...(handoff.account ? { handoff_account: true } : {}),
           ...(handoff.op ? { handoff_op: handoff.op } : {})
@@ -1007,19 +1058,25 @@ export function tileResolveFields(
     typeof refusal_reason === 'string' && refusal_reason.length > 0
       ? `이어가기 거절: ${refusal_reason} — `
       : '';
+  // A reserved Worker resume holds the same session, so the server opens no
+  // new conversation for it (UI-npf7). A window that is already open still
+  // comes forward.
+  const taken = reserved && !focus;
   return {
     resolve_action: true,
-    resolve_enabled: !resolve_pending,
+    resolve_enabled: !resolve_pending && !taken,
     resolve_title: resolve_pending
       ? '세션 기동 요청 중 — 서버 응답을 기다립니다'
       : focus
         ? FOCUS_TITLE
-        : `${refusal}${
-            (row === 'external' || row === 'takeover') &&
-            typeof external?.title === 'string'
-              ? external.title
-              : SESSION_TITLES[/** @type {ContinueRow} */ (row)]
-          }`,
+        : taken
+          ? RESERVED_SESSION_TITLE
+          : `${refusal}${
+              (row === 'external' || row === 'takeover') &&
+              typeof external?.title === 'string'
+                ? external.title
+                : SESSION_TITLES[/** @type {ContinueRow} */ (row)]
+            }`,
     ...handoff_fields,
     ...pair,
     ...resume_fields

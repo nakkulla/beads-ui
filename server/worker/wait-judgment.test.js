@@ -1318,7 +1318,7 @@ describe('recovery wait judgment', () => {
     ).toBe(offered);
   });
 
-  test('requires a session conversation for credential recovery', () => {
+  test('requires a person for credential recovery', () => {
     const material = queue({ attempts: { a: recoveryAttempt('credential') } });
 
     const result = run({ queue: material }).wait_reasons[0];
@@ -1327,7 +1327,8 @@ describe('recovery wait judgment', () => {
       kind: 'recovery',
       verdict: 'action_required',
       verdict_reason: { code: 'decision' },
-      resolution: '[세션에서 이어가기]로 같은 세션과 대화해 답한다'
+      resolution:
+        '[워커로 이어가기]로 막힌 곳부터 다시 확인하게 하거나, [세션에서 이어가기]로 대화해 정한다'
     });
     expect(result.actions).toContainEqual(
       expect.objectContaining({
@@ -3505,6 +3506,44 @@ describe('a person resuming a stopped Worker', () => {
   /** @param {any} attempt */
   const offer = (attempt) =>
     humanResumeOf(attempt, { attempts: { a: attempt } });
+
+  /** @param {Record<string, any>} [patch] */
+  function closedAuthority(patch = {}) {
+    const attempt = closed('authority', {
+      worker_decision: { outcome: { action: 'approval' } },
+      ...patch
+    });
+    return run({ queue: { queue: [], attempts: { a: attempt } } })
+      .wait_reasons[0];
+  }
+
+  test('names both exits of a closed stop that needs a person', () => {
+    const result = closedAuthority();
+
+    expect(result.verdict).toBe('action_required');
+    expect(result.resolution).toContain('[워커로 이어가기]');
+    expect(result.resolution).toContain('[세션에서 이어가기]');
+  });
+
+  test('asks nothing more of a person whose resume waits for a slot', () => {
+    const result = closedAuthority({
+      resume_reserved: { stop_id: 'a', at: NOW }
+    });
+
+    expect(result.verdict).toBe('normal');
+    expect(result.resolution).toBeUndefined();
+    expect(result.release).toContain('자리가 나면');
+  });
+
+  test('keeps asking while something else holds a reserved resume up', () => {
+    const result = closedAuthority({
+      resume_reserved: { stop_id: 'a', at: NOW },
+      resume_refused: 'owner_mismatch'
+    });
+
+    expect(result.verdict).toBe('action_required');
+    expect(result.resolution).toContain('예약');
+  });
 
   test.each([
     ['refuses while the issue that fixes the stop is open', false, null],
