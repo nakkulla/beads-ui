@@ -105,6 +105,25 @@ describe('channel notices sending', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 
+  test('keeps writing the file it read when the state home moves', async () => {
+    const other = path.join(
+      path.dirname(file),
+      'other',
+      'channel-notices.json'
+    );
+    let current = file;
+    const notices = open({ filePath: () => current });
+    notices.see('old');
+
+    current = other;
+    await notices.once('pr', async () => MESSAGE);
+
+    expect(
+      Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).notices)
+    ).toEqual(['old', 'pr']);
+    expect(fs.existsSync(other)).toBe(false);
+  });
+
   test('sets a damaged file aside and keeps sending', async () => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, '{"version":1,"notices":');

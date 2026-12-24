@@ -151,6 +151,13 @@ export function createChannelNotices(options = {}) {
   } = options;
   /** @type {Record<string, ChannelNotice>|null} */
   let cache = null;
+  /**
+   * The file `cache` came from. Set once: a record read from one place must
+   * never be written over another, even when the state home changes under it.
+   *
+   * @type {string|null}
+   */
+  let opened = null;
   /** @type {Map<string, Promise<unknown>>} */
   const chains = new Map();
   /** @type {Map<string, object>} */
@@ -165,7 +172,8 @@ export function createChannelNotices(options = {}) {
     if (cache) {
       return cache;
     }
-    const file = filePath();
+    opened ??= filePath();
+    const file = opened;
     /** @type {string} */
     let body;
     try {
@@ -205,7 +213,7 @@ export function createChannelNotices(options = {}) {
         ([, row]) => row.used_by !== undefined || row.at >= cutoff
       )
     );
-    const file = filePath();
+    const file = /** @type {string} */ (opened);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.${randomBytes(8).toString('hex')}`;
     try {

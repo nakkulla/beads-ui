@@ -2207,7 +2207,12 @@ describe('scheduler retired cleanup diagnosis compatibility (UI-ckgr)', () => {
   });
 });
 
-afterEach(() => {
+/** The channels one test opened, so its last post lands before the teardown. */
+/** @type {Array<ReturnType<typeof createFakeChannel>>} */
+const open_channels = [];
+
+afterEach(async () => {
+  await Promise.all(open_channels.splice(0).map((channel) => channel.idle()));
   delete process.env.XDG_STATE_HOME;
   try {
     removeTempDir(tmp_state);
@@ -2938,6 +2943,7 @@ function setup(opts) {
  */
 function providerChannel(store, options = {}) {
   const channel = createFakeChannel({ now: () => 1000, ...options });
+  open_channels.push(channel);
   return {
     ...channel,
     notify: channel.start().join(WS, store),
