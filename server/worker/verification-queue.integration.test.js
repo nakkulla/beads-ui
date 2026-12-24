@@ -2220,8 +2220,9 @@ test('settles a result recorded after its runner died', async () => {
  *
  * @param {string} [attempt_id]
  * @param {boolean} [shared] - Approve the command as a shared execution runs it
+ * @param {Record<string,unknown>} [overrides]
  */
-async function approvedCheck(attempt_id, shared = false) {
+async function approvedCheck(attempt_id, shared = false, overrides = {}) {
   const { home, repo, env, git, host, quick } = await isolated(
     'beads-ui',
     INSTALLED
@@ -2234,7 +2235,8 @@ async function approvedCheck(attempt_id, shared = false) {
     stage: 'pre-handoff',
     bead_id: 'UI-1',
     obligation: 'automatic',
-    ...(attempt_id ? { attempt_id } : {})
+    ...(attempt_id ? { attempt_id } : {}),
+    ...overrides
   };
   // Some runners do not carry a session approval over to a shared execution,
   // so this check starts directly unless the caller asks for the shared form.
@@ -2271,14 +2273,17 @@ async function approvedCheck(attempt_id, shared = false) {
     }),
     { mode: 0o600 }
   );
-  const helper = spawnSync('python3', [REPAIR, '--approval', approval], {
-    cwd: repo,
-    env: owner_env,
-    encoding: 'utf8',
-    timeout: 15000
-  });
-  expect(helper.status, helper.stdout + helper.stderr).toBe(0);
-  const receipt = JSON.parse(helper.stdout);
+  /** @param {string[]} [options] */
+  function helper(options = []) {
+    const result = spawnSync(
+      'python3',
+      [REPAIR, '--approval', approval, ...options],
+      { cwd: repo, env: owner_env, encoding: 'utf8', timeout: 15000 }
+    );
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    return JSON.parse(result.stdout);
+  }
+  const receipt = helper();
   planVitest(home, repo, [{ exit: 0 }, { exit: 0 }]);
   /** @param {NodeJS.ProcessEnv} [extra] */
   function launch(extra = {}) {
@@ -2290,7 +2295,16 @@ async function approvedCheck(attempt_id, shared = false) {
     });
   }
   const descriptor = JSON.parse(fs.readFileSync(receipt.file, 'utf8'));
-  return { home, host, launch, descriptor };
+  return {
+    home,
+    repo,
+    host,
+    launch,
+    descriptor,
+    helper,
+    receipt,
+    env: owner_env
+  };
 }
 
 test('runs the approved check of a direct session that names no Worker attempt', async () => {
@@ -2305,6 +2319,50 @@ test('runs the approved check of a direct session that names no Worker attempt',
   expect(await host.call('result', descriptor)).toMatchObject({
     state: 'finished',
     worker_round: 1,
+    used_attempts: 1
+  });
+}, 40000);
+
+test('reads the passed shared round of a Worker attempt again without its tool or a readable common runner', async () => {
+  const { home, repo, host, env, launch, descriptor } = await approvedCheck(
+    'attempt-round',
+    true
+  );
+  // The host confirms a shared round only from an output that is not empty.
+  planVitest(home, repo, [
+    { exit: 0, run: "process.stdout.write('passed\\n')" },
+    { exit: 0 }
+  ]);
+  const bin = path.join(home, 'bin');
+  const PATH = env.PATH.split(path.delimiter)
+    .filter((dir) => dir === bin || !fs.existsSync(path.join(dir, 'vitest')))
+    .join(path.delimiter);
+  const hook = path.join(home, 'unreadable.mjs');
+  fs.writeFileSync(
+    hook,
+    `import fs from 'node:fs';
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...options) => {
+  if (String(file).endsWith('/bin/verification-resources')) {
+    throw new Error('unreadable');
+  }
+  return read(file, ...options);
+};
+`
+  );
+  const first = launch({ PATH });
+  fs.unlinkSync(path.join(bin, 'vitest'));
+
+  const again = launch({
+    PATH,
+    NODE_OPTIONS: '--import=' + pathToFileURL(hook).href
+  });
+
+  expect([first.status, again.status], again.stderr).toEqual([0, 0]);
+  expect(runCount(home)).toBe(1);
+  expect(await host.call('status', descriptor)).toMatchObject({
+    state: 'paused',
+    reason: 'yielded',
     used_attempts: 1
   });
 }, 40000);
@@ -2473,14 +2531,27 @@ os.execv(program, [program, *sys.argv[1:]])
   );
 }
 
+/**
+ * Plan starts that end without a result because the tool changed under each
+ * run. Only an automatic check runs a second time inside one start.
+ *
+ * @param {string} obligation
+ * @param {number} [starts]
+ */
+function voidStarts(obligation, starts = 1) {
+  const runs = starts * (obligation === 'automatic' ? 2 : 1);
+  return Array.from({ length: runs }, () => ({ exit: 0, run: TOOL_CHANGED }));
+}
+
 test.each(['independent', 'automatic'])(
-  'returns the attempt of an %s check whose tool changed and runs it once more',
+  'returns the attempt of an %s check whose tool kept changing and starts it once more',
   async (obligation) => {
     const { home, repo, host, quick, check } = await isolated(
       'beads-ui',
       INSTALLED
     );
-    planVitest(home, repo, [{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
+    const lost = voidStarts(obligation);
+    planVitest(home, repo, [...lost, { exit: 0 }]);
     const restore = savedTool(home);
     const request = { ...quick(1), obligation };
     const invalid = check(request);
@@ -2500,23 +2571,20 @@ test.each(['independent', 'automatic'])(
       attempts: 1,
       exit: 0
     });
-    expect(runCount(home)).toBe(2);
+    expect(runCount(home)).toBe(lost.length + 1);
   },
   40000
 );
 
 test.each(['independent', 'automatic'])(
-  'stops an %s check without another run after its tool changed twice in a row',
+  'stops an %s check without another run after two starts in a row lost their tool',
   async (obligation) => {
     const { home, repo, host, quick, check } = await isolated(
       'beads-ui',
       INSTALLED
     );
-    planVitest(home, repo, [
-      { exit: 0, run: TOOL_CHANGED },
-      { exit: 0, run: TOOL_CHANGED },
-      { exit: 0 }
-    ]);
+    const lost = voidStarts(obligation, 2);
+    planVitest(home, repo, [...lost, { exit: 0 }]);
     const restore = savedTool(home);
     const request = { ...quick(1), obligation };
     check(request);
@@ -2527,7 +2595,7 @@ test.each(['independent', 'automatic'])(
     const third = check(request);
 
     expect(third).toBe(125);
-    expect(runCount(home)).toBe(2);
+    expect(runCount(home)).toBe(lost.length);
     expect(await executed(host)).toMatchObject({
       state: 'paused',
       reason: 'void_repeated',
@@ -2562,11 +2630,13 @@ test.each(['independent', 'automatic'])(
   40000
 );
 
-test('returns the attempt of a check whose tool changed before it started', async () => {
-  const { home, repo, host, quick, check } = await isolated(
-    'beads-ui',
-    INSTALLED
-  );
+/**
+ * Change the tool once, after the host accepted the next check and before that
+ * check starts.
+ *
+ * @param {string} home
+ */
+function changeToolBeforeStart(home) {
   frontHost(
     home,
     `if sys.argv[1] == 'run' and (home / 'drift').exists():
@@ -2574,24 +2644,27 @@ test('returns the attempt of a check whose tool changed before it started', asyn
     with open(home / 'bin' / 'vitest', 'a') as tool:
         tool.write('// changed\\n')`
   );
-  planVitest(home, repo, [{ exit: 0 }]);
-  const restore = savedTool(home);
   fs.writeFileSync(path.join(home, 'drift'), '');
-  const request = quick(1);
-  const refused = check(request);
-  const returned = await executed(host);
-  const started = fs.existsSync(path.join(home, 'runs'));
-  restore();
+}
 
-  const again = check(request);
+test('spends one attempt on a check whose tool changed before it started', async () => {
+  const { home, repo, host, quick, check } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  changeToolBeforeStart(home);
+  planVitest(home, repo, [{ exit: 0 }]);
 
-  expect([refused, started, again]).toEqual([125, false, 0]);
-  expect(returned).toMatchObject({ state: 'paused', attempts: 0 });
-  expect(await executed(host)).toMatchObject({ attempts: 1, exit: 0 });
+  const result = check(quick(1));
+
+  expect(result).toBe(0);
   expect(runCount(home)).toBe(1);
+  const row = await executed(host);
+  expect(row).toMatchObject({ state: 'finished', attempts: 1, exit: 0 });
+  expect(row.voided ?? []).toEqual([]);
 }, 40000);
 
-test('leaves a returned check paused while its tool stays changed', async () => {
+test('starts a returned check again while its tool stays changed', async () => {
   const { home, repo, host, quick, check } = await isolated(
     'beads-ui',
     INSTALLED
@@ -2602,12 +2675,12 @@ test('leaves a returned check paused while its tool stays changed', async () => 
 
   const again = check(request);
 
-  expect(again).toBe(125);
-  expect(runCount(home)).toBe(1);
+  expect(again).toBe(0);
+  expect(runCount(home)).toBe(2);
   expect(await executed(host)).toMatchObject({
-    state: 'paused',
-    reason: 'approval',
-    attempts: 0
+    state: 'finished',
+    attempts: 1,
+    exit: 0
   });
 }, 40000);
 
@@ -2672,10 +2745,11 @@ test.each([
   ['direct session', undefined],
   ['Worker attempt', 'attempt-round']
 ])(
-  'returns the attempt of a %s check whose tool changed',
+  'returns the attempt of a %s check whose tool kept changing',
   async (_, attempt_id) => {
     const { home, host, launch } = await approvedCheck(attempt_id);
-    planVitest(home, home, [{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
+    const lost = voidStarts('automatic');
+    planVitest(home, home, [...lost, { exit: 0 }]);
     const restore = savedTool(home);
     const invalid = launch();
     const returned = await executed(host);
@@ -2690,7 +2764,7 @@ test.each([
       voided: [{ cause: 'tool_version', exit: 0 }]
     });
     expect(await executed(host)).toMatchObject({ used_attempts: 1, exit: 0 });
-    expect(runCount(home)).toBe(2);
+    expect(runCount(home)).toBe(lost.length + 1);
   },
   40000
 );
@@ -2831,34 +2905,438 @@ test.each(['independent', 'automatic'])(
   'finishes a returned %s check that no scheduler took over',
   async (obligation) => {
     const { home, start, exits } = await handedOffTwice(obligation);
+    const lost = voidStarts(obligation);
 
-    const { child } = start([{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
+    const { child } = start([...lost, { exit: 0 }]);
     await vi.waitFor(() => expect(child.exitCode).not.toBeNull(), {
       timeout: 25000,
       interval: 200
     });
 
     expect(exits()).toEqual([125, 0]);
+    expect(runCount(home)).toBe(lost.length + 1);
+  },
+  40000
+);
+
+test('starts the returned check of a Worker attempt again while its tool stays changed', async () => {
+  const { home, host, launch } = await approvedCheck('attempt-round');
+  const lost = voidStarts('automatic');
+  planVitest(home, home, [...lost, { exit: 0 }]);
+  launch();
+
+  const again = launch();
+
+  expect(again.status, again.stderr).toBe(0);
+  expect(runCount(home)).toBe(lost.length + 1);
+  expect(await executed(host)).toMatchObject({
+    state: 'finished',
+    used_attempts: 1,
+    exit: 0
+  });
+}, 40000);
+
+// Hold a planned run until the test lets it end.
+const HELD =
+  "while(!fs.existsSync(HOME+'/go'))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50);";
+
+/**
+ * Attach two automatic checks to one shared execution while its first planned
+ * run is held. Each keeps the attempt limit its owner wrote, if any.
+ *
+ * @param {Parameters<typeof planVitest>[2]} plan
+ * @param {Array<number|undefined>} [limits]
+ */
+async function attachedConsumers(plan, limits = []) {
+  const { digest } = await import('./verification-queue.js');
+  const { env, home, repo, host, quick } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  const go = () => fs.writeFileSync(path.join(home, 'go'), '');
+  onTestFinished(go);
+  planVitest(home, repo, plan);
+  /** @param {number} n */
+  async function attach(n) {
+    const attempt_limit = limits[n - 1];
+    const request = {
+      ...quick(n),
+      route: 'check',
+      stage: 'pre-handoff',
+      obligation: 'automatic',
+      ...(attempt_limit ? { attempt_limit } : {})
+    };
+    const file = path.join(home, 'request-' + n);
+    fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+    const child = spawn(process.execPath, [RUNNER, 'test', 'vitest', 'run'], {
+      cwd: repo,
+      env: { ...env, VERIFICATION_QUEUE_FILE: file },
+      stdio: 'ignore'
+    });
+    const link = path.join(host.directory, digest(request.request_id));
+    await vi.waitFor(() => expect(fs.existsSync(link + '.link')).toBe(true), {
+      timeout: 10000
+    });
+    return { request, child };
+  }
+  const consumers = [await attach(1), await attach(2)];
+  async function finish() {
+    go();
+    await vi.waitFor(
+      () => {
+        for (const { child } of consumers) {
+          expect(child.exitCode).not.toBeNull();
+        }
+      },
+      { timeout: 20000 }
+    );
+    return consumers.map(({ child }) => child.exitCode);
+  }
+  return { home, host, consumers, finish };
+}
+
+test.each([
+  [
+    'the result of its second run',
+    [{ exit: 0, run: HELD + TOOL_CHANGED }, { exit: 0 }],
+    0
+  ],
+  ['the failure of the run itself', [{ exit: 3, run: HELD + TOOL_CHANGED }], 3]
+])(
+  'gives both consumers of a shared check whose tool changed %s from one start',
+  async (_, plan, exit) => {
+    const { home, host, consumers, finish } = await attachedConsumers(plan);
+
+    const exits = await finish();
+
+    expect(exits).toEqual([exit, exit]);
+    expect(runCount(home)).toBe(plan.length);
+    expect(await executed(host)).toMatchObject({
+      state: 'finished',
+      attempts: 1,
+      exit
+    });
+    for (const { request } of consumers) {
+      expect(await host.call('status', request)).toMatchObject({
+        state: 'paused',
+        reason: 'yielded',
+        attempts: 0
+      });
+    }
+  },
+  40000
+);
+
+test.each([
+  ['stops after one run', 'with', [undefined, 1], [125, 125], 1],
+  ['runs once more', 'without', [1, undefined], [125, 0], 2]
+])(
+  '%s when only a consumer %s an attempt limit is left on a shared check whose tool changed',
+  async (_, __, limits, exits, runs) => {
+    const { home, host, consumers, finish } = await attachedConsumers(
+      [{ exit: 0, run: HELD + TOOL_CHANGED }, { exit: 0 }],
+      limits
+    );
+    await host.call('cancel', consumers[0].request);
+
+    const ended = await finish();
+
+    expect(ended).toEqual(exits);
+    expect(runCount(home)).toBe(runs);
+  },
+  40000
+);
+
+test.each([
+  ['during its run', false],
+  ['before its start', true]
+])(
+  'checks a new request itself after the tool of a shared success changed %s and came back',
+  async (_, before_its_start) => {
+    const { home, repo, quick, check } = await isolated('beads-ui', INSTALLED);
+    const shared = before_its_start
+      ? [{ exit: 0 }]
+      : [{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }];
+    planVitest(home, repo, [...shared, { exit: 0 }]);
+    if (before_its_start) {
+      changeToolBeforeStart(home);
+    }
+    const restore = savedTool(home);
+    const passed = check({ ...quick(1), obligation: 'automatic' });
+    restore();
+
+    const next = check({ ...quick(2), obligation: 'automatic' });
+
+    expect([passed, next]).toEqual([0, 0]);
+    expect(runCount(home)).toBe(shared.length + 1);
+  },
+  40000
+);
+
+test('checks a new request itself after a shared check was started again in another environment', async () => {
+  const { home, repo, quick, check } = await isolated('beads-ui', INSTALLED);
+  const lost = voidStarts('automatic');
+  planVitest(home, repo, [...lost, { exit: 0 }, { exit: 0 }]);
+  const restore = savedTool(home);
+  const first = { ...quick(1), obligation: 'automatic' };
+  check(first);
+  restore();
+  const passed = check(first, { FIXTURE_SETTING: 'another' });
+
+  const next = check({ ...quick(2), obligation: 'automatic' });
+
+  expect([passed, next]).toEqual([0, 0]);
+  expect(runCount(home)).toBe(lost.length + 2);
+}, 40000);
+
+test.each(['attempt', 'tool'])(
+  'follows the first shared result of a linked request after its %s changed',
+  async (changed) => {
+    const { home, repo, quick, check } = await isolated('beads-ui', INSTALLED);
+    planVitest(home, repo, [{ exit: 0 }, { exit: 0 }]);
+    const linked = { ...quick(2), obligation: 'automatic' };
+    check({ ...quick(1), obligation: 'automatic' });
+    check(linked);
+    if (changed === 'tool') {
+      fs.appendFileSync(path.join(home, 'bin', 'vitest'), '// changed\n');
+    }
+
+    const again = check(
+      linked,
+      changed === 'attempt' ? { BDUI_ATTEMPT_ID: 'next' } : {}
+    );
+
+    expect(again).toBe(0);
+    expect(runCount(home)).toBe(1);
+  },
+  40000
+);
+
+test.each(['tool', 'environment', 'common runner'])(
+  'does not reuse a shared success for a new request with another %s',
+  async (changed) => {
+    const { home, repo, quick, check } = await isolated('beads-ui', INSTALLED);
+    planVitest(home, repo, [{ exit: 0 }, { exit: 0 }]);
+    check({ ...quick(1), obligation: 'automatic' });
+    if (changed === 'tool') {
+      fs.appendFileSync(path.join(home, 'bin', 'vitest'), '// changed\n');
+    } else if (changed === 'common runner') {
+      frontHost(home, '');
+    }
+
+    const next = check(
+      { ...quick(2), obligation: 'automatic' },
+      changed === 'environment' ? { FIXTURE_SETTING: 'another' } : {}
+    );
+
+    expect(next).toBe(0);
     expect(runCount(home)).toBe(2);
   },
   40000
 );
 
-test('leaves the returned check of a Worker attempt paused while its tool stays changed', async () => {
-  const { home, host, launch } = await approvedCheck('attempt-round');
-  planVitest(home, home, [{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
-  launch();
-
-  const again = launch();
-
-  expect(again.status, again.stderr).toBe(125);
-  expect(runCount(home)).toBe(1);
-  expect(await executed(host)).toMatchObject({
-    state: 'paused',
-    reason: 'approval',
-    used_attempts: 0
+/**
+ * Start the process of a Worker session before its request exists, so that the
+ * request can name it as the owner. It runs one foreground check and then
+ * lives on, because only a live session can land or go on implementing.
+ */
+async function workerProcess() {
+  const { inspectProcess } = await import('./process-controller.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bdui-worker-'));
+  onTestFinished(() => removeTempDir(dir));
+  const input = path.join(dir, 'run');
+  const child = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+    const fs=require('fs'),input=process.argv[1];
+    while(!fs.existsSync(input))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50);
+    const {argv,cwd,env}=JSON.parse(fs.readFileSync(input,'utf8'));
+    const run=require('child_process').spawnSync(process.execPath,argv,{cwd,env});
+    fs.writeFileSync(input+'.stdout',run.stdout,{mode:0o600});
+    fs.writeFileSync(input+'.ended',String(run.status));
+    fs.renameSync(input+'.ended',input+'.exit');
+    setInterval(()=>{},1000);
+  `,
+      input
+    ],
+    { detached: true, stdio: 'ignore' }
+  );
+  onTestFinished(() => {
+    process.kill(-Number(child.pid), 'SIGKILL');
   });
-}, 40000);
+  const { pgid, started_at } = inspectProcess(Number(child.pid));
+  return {
+    pid: Number(child.pid),
+    stdout: input + '.stdout',
+    /**
+     * Hand the check over, let its held run end once the scheduler took it,
+     * and return every phase the handoff went through with the final exit.
+     *
+     * @param {string} home
+     * @param {string} repo
+     * @param {NodeJS.ProcessEnv} env
+     * @param {Record<string,unknown>} extra
+     */
+    async handOff(home, repo, env, extra) {
+      const { inspectHandoffs, resumeVerification } =
+        await import('./verification-handoff.js');
+      vi.stubEnv('HOME', home);
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const attempt = {
+        repo,
+        status: 'running',
+        attempt_id: 'worker',
+        bead_id: 'UI-1',
+        process_identity: { pid: child.pid, pgid, started_at },
+        ...extra
+      };
+      fs.writeFileSync(
+        input + '.next',
+        JSON.stringify({
+          argv: [RUNNER, 'test', 'vitest', 'run'],
+          cwd: repo,
+          env: {
+            ...env,
+            BDUI_ATTEMPT_ID: 'worker',
+            WORKFLOW_REPO_ROOT: repo,
+            WORKFLOW_BEAD_ID: 'UI-1'
+          }
+        })
+      );
+      fs.renameSync(input + '.next', input);
+      /** @type {string[]} */
+      const phases = [];
+      await vi.waitFor(
+        async () => {
+          for (const row of await inspectHandoffs(
+            repo,
+            { worker: attempt },
+            async () => ({ ok: true, path: repo }),
+            () => true,
+            () => {}
+          )) {
+            if (row.phase !== phases.at(-1)) {
+              phases.push(row.phase);
+            }
+            if (row.phase === 'running') {
+              fs.writeFileSync(path.join(home, 'go'), '');
+            } else if (row.phase === 'return') {
+              resumeVerification(row.file, row.journal);
+            }
+          }
+          expect(fs.existsSync(input + '.exit')).toBe(true);
+        },
+        { timeout: 30000, interval: 200 }
+      );
+      return {
+        phases,
+        exit: Number(fs.readFileSync(input + '.exit', 'utf8'))
+      };
+    }
+  };
+}
+
+test('returns a Worker to its landing on the original turn after a second run passed', async () => {
+  const worker = await workerProcess();
+  const { env, home, repo, host, quick } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  planVitest(home, repo, [{ exit: 0, run: HELD + TOOL_CHANGED }, { exit: 0 }]);
+  const direct = {
+    ...quick(1),
+    owner: 'worker',
+    attempt_id: 'worker',
+    bead_id: 'UI-1'
+  };
+  await host.call('submit', direct);
+  const { fence } = await host.call('claim', direct);
+  const turn = { ...direct, fence };
+  const request = {
+    ...direct,
+    route: 'check',
+    stage: 'pre-handoff',
+    request_id: 'final',
+    obligation: 'automatic',
+    owner_pid: worker.pid,
+    handoff: true,
+    turn
+  };
+  const file = path.join(home, 'request');
+  fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+
+  const { phases, exit } = await worker.handOff(
+    home,
+    repo,
+    { ...env, VERIFICATION_QUEUE_FILE: file },
+    { quickfix_lane: true, target_base: 'main' }
+  );
+
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(2);
+  expect(phases.at(-1)).toBe('push');
+  expect(await host.call('status', turn)).toMatchObject({
+    state: 'held',
+    fence
+  });
+  expect(await host.call('result', request)).toMatchObject({
+    state: 'finished',
+    attempts: 1,
+    exit: 0
+  });
+}, 60000);
+
+test('returns a Worker to its implementation after its shared check passed a second run', async () => {
+  const worker = await workerProcess();
+  const { env, home, repo, host, descriptor, helper, receipt } =
+    await approvedCheck('worker', true, {
+      owner: 'worker',
+      owner_pid: worker.pid,
+      handoff: true
+    });
+  planVitest(home, repo, [{ exit: 0, run: HELD + TOOL_CHANGED }, { exit: 0 }]);
+
+  const { phases, exit } = await worker.handOff(
+    home,
+    repo,
+    { ...env, VERIFICATION_QUEUE_FILE: receipt.file },
+    { worker_decision: { version: 1 } }
+  );
+  const sha256 = createHash('sha256')
+    .update(fs.readFileSync(worker.stdout))
+    .digest('hex');
+  const evidence = path.join(home, 'evidence.json');
+  fs.writeFileSync(
+    evidence,
+    JSON.stringify({
+      ticket: receipt.ticket,
+      generation: 1,
+      candidate: descriptor.candidate,
+      command: ['vitest', 'run'],
+      exit,
+      capture: worker.stdout,
+      sha256
+    }),
+    { mode: 0o600 }
+  );
+  const verdict = helper(['--result', evidence]);
+
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(2);
+  expect(phases.at(-1)).toBe('return');
+  expect(
+    await host.call('result', { ...descriptor, include_shared: true })
+  ).toMatchObject({
+    state: 'paused',
+    used_attempts: 1,
+    shared_result: { exit: 0, attempts: 1, capture_sha256: sha256 }
+  });
+  expect(verdict).toMatchObject({ action: 'passed', generation: 1 });
+}, 60000);
 
 /**
  * Run the checks of one approved PR through the installed host, taking its

@@ -1,10 +1,19 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
+import { hubAttemptDirectory } from '../server/worker/hub-attempt.js';
 import { createLockManager } from '../server/worker/locks.js';
 import { createWorktreeManager } from '../server/worker/worktree.js';
 import { removeTempDir } from '../test/remove-temp-dir.js';
@@ -14,6 +23,15 @@ const VITEST = fileURLToPath(
   new URL('../node_modules/vitest/vitest.mjs', import.meta.url)
 );
 const CORES = os.availableParallelism();
+// A Worker session or a nightly job runs this file under its own identity,
+// which the checks of a fixture must not inherit.
+const OWNER_ENV = [
+  'BDUI_ATTEMPT_ID',
+  'BDUI_SESSION_CONTROL',
+  'BDUI_WORKER_DECISION',
+  'BDUI_WORKER_ORIGINAL_ATTEMPT',
+  'HERMES_CRON_SESSION'
+];
 /** @type {string} */
 let home;
 /** @type {string} */
@@ -43,7 +61,11 @@ beforeEach(() => {
   vi.stubEnv('PATH', bin + path.delimiter + process.env.PATH);
   vi.stubEnv('BDUI_SESSION_CONTROL', undefined);
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith('VERIFICATION_') || key === 'VITEST_MAX_WORKERS') {
+    if (
+      key.startsWith('VERIFICATION_') ||
+      key === 'VITEST_MAX_WORKERS' ||
+      OWNER_ENV.includes(key)
+    ) {
       vi.stubEnv(key, undefined);
     }
   }
@@ -382,7 +404,7 @@ if (argv[0] === 'capabilities') {
   const request = JSON.parse(fs.readFileSync(0, 'utf8'));
   const file = home+'/'+request.request_id+'.json.status';
   if (!fs.existsSync(file) && argv[1] === 'submit') {
-    fs.writeFileSync(file,JSON.stringify({version:1,state:'waiting',ticket:1,attempt_limit:1,attempts:0,generation:1,kind:'test',scope:'full',candidate:request.candidate,accepted_ms:Date.now()-301000,child_live:false}));
+    fs.writeFileSync(file,JSON.stringify({version:1,state:'waiting',ticket:1,attempt_limit:1,attempts:0,generation:1,kind:'test',scope:'full',candidate:request.candidate,base_sha:request.base_sha,accepted_ms:Date.now()-301000,child_live:false}));
   }
   const status = JSON.parse(fs.readFileSync(file));
   if (status.state==='unknown' && argv[1]==='status') {
@@ -400,6 +422,14 @@ if (argv[0] === 'capabilities') {
     }
     if(status.child_live || status.reason!=='child_live') process.exit(125);
     Object.assign(status,{state:'cancelled',reason:null,finished_ms:Date.now(),exit:0});
+    fs.writeFileSync(file,JSON.stringify(status));
+  }
+  // Only a check that wants a second run asks about itself while it runs.
+  if(argv[1]==='status' && status.state==='running' && fs.existsSync(home+'/between-runs')) {
+    new Function('fs','HOME','require',fs.readFileSync(home+'/between-runs','utf8'))(fs,home,require);
+  }
+  if(argv[1]==='resume') {
+    Object.assign(status,{state:'waiting',reason:null});
     fs.writeFileSync(file,JSON.stringify(status));
   }
   if(argv[1]==='yield'&&status.state==='waiting'){
@@ -426,9 +456,12 @@ if (argv[0] === 'capabilities') {
   const status = JSON.parse(fs.readFileSync(file));
   if (status.state!=='waiting') process.exit(125);
   const started_ms = Date.now();
+  fs.appendFileSync(home+'/starts',argv[argv.indexOf('--request-id')+1]+'\\n');
+  if(fs.existsSync(home+'/before-start')) new Function('fs','HOME','require',fs.readFileSync(home+'/before-start','utf8'))(fs,home,require);
   fs.writeFileSync(file,JSON.stringify({...status,state:'running',attempts:1,started_ms,granted:2,child_live:true}));
   const command = argv.slice(argv.indexOf('--')+1);
-  const result = spawnSync(command[0],command.slice(1),{stdio:'inherit',env:{...process.env,VERIFICATION_MODE:'auto',VERIFICATION_GRANTED:'2'}});
+  // The installed runner starts its child as the leader of a group of its own.
+  const result = spawnSync(command[0],command.slice(1),{stdio:'inherit',detached:true,env:{...process.env,VERIFICATION_MODE:'auto',VERIFICATION_GRANTED:'2'}});
   if(fs.existsSync(home+'/pending-group')) {
     const release_after=Number(fs.readFileSync(home+'/pending-group','utf8'));
     fs.writeFileSync(file,JSON.stringify({...status,state:'unknown',reason:'child_live',child_live:true,
@@ -441,7 +474,10 @@ if (argv[0] === 'capabilities') {
       attempts:1,started_ms,reads:0,recorded}));
     process.exit(125);
   }
-  fs.writeFileSync(file,JSON.stringify({...status,state:'finished',attempts:1,started_ms,finished_ms:Date.now(),exit:result.status,granted:2}));
+  // A cancellation or a deadline recorded during the run decides its outcome.
+  const ended = JSON.parse(fs.readFileSync(file));
+  const state = ended.deadline_ms<=Date.now() ? 'expired' : ended.cancelled || ended.state==='cancelled' ? 'cancelled' : 'finished';
+  fs.writeFileSync(file,JSON.stringify({...ended,state,child_live:false,finished_ms:Date.now(),exit:result.status}));
   process.exit(result.status ?? 125);
 }`
   );
@@ -664,7 +700,7 @@ test('renews the 300 second idle timer only on first completion of each module',
 /**
  * Replace the fake tool with one planned outcome per execution.
  *
- * @param {Array<{exit?:number,signal?:string,record?:unknown,output?:string}>} plan
+ * @param {Array<{exit?:number,signal?:string,record?:unknown,output?:string,run?:string}>} plan
  */
 function planVitest(plan) {
   fs.writeFileSync(path.join(home, 'plan.json'), JSON.stringify(plan));
@@ -679,6 +715,7 @@ fs.appendFileSync(HOME+'/runs', JSON.stringify({args:process.argv.slice(2),names
 const step = JSON.parse(fs.readFileSync(HOME+'/plan.json','utf8'))[index];
 if (step.record && file) fs.writeFileSync(file, JSON.stringify(step.record), {mode:0o600});
 fs.writeSync(1, (step.output ?? 'run '+index)+'\\n');
+if (step.run) new Function('fs', 'HOME', 'require', step.run)(fs, HOME, require);
 if (step.signal) process.kill(process.pid, step.signal);
 else process.exitCode = step.exit;
 `
@@ -1267,6 +1304,606 @@ test.each([
     expect(read('command').filter((arg) => arg === 'run')).toHaveLength(1);
   }
 );
+
+const CHECKOUT = "HOME+'/beads-ui/.worktrees/UI-1'";
+const TOOL_CHANGED = "fs.appendFileSync(HOME+'/bin/vitest','// changed\\n');";
+const HOST_CHANGED =
+  "fs.appendFileSync(HOME+'/bin/verification-resources','\\n// changed\\n');";
+const RECHECKED =
+  'verification: rerunning in full, tools changed during the run: command';
+
+/**
+ * Change the fixture after the host accepted the check, right before its start.
+ *
+ * @param {string} snippet
+ */
+function beforeStart(snippet) {
+  fs.writeFileSync(path.join(home, 'before-start'), snippet);
+}
+
+/**
+ * Change the fixture now, with the snippet a run or a start would execute.
+ *
+ * @param {string} snippet
+ */
+function changeNow(snippet) {
+  execFileSync(process.execPath, [
+    '-e',
+    "const fs=require('node:fs'),{HOME}=process.env;" + snippet
+  ]);
+}
+
+/**
+ * Have the host answer differently from now on. It never watches a run by
+ * itself, so only the check can notice this before a second run.
+ *
+ * @param {string} name
+ * @param {string} change
+ */
+function hostChanged(name, change) {
+  return `const file=HOME+'/${name}.json.status';fs.writeFileSync(file,JSON.stringify({...JSON.parse(fs.readFileSync(file,'utf8')),${change}}));`;
+}
+
+/**
+ * Ask for an automatic check on a held landing turn. Such a check runs
+ * directly, without sharing its execution.
+ *
+ * @param {Record<string,unknown>} [overrides]
+ */
+function automatic(overrides = {}) {
+  const target = { candidate: 'a'.repeat(64), base_sha: 'b'.repeat(40) };
+  managed({
+    ...target,
+    obligation: 'automatic',
+    turn: {
+      ...target,
+      version: 1,
+      request_id: 'turn',
+      owner: 'session',
+      fence: 1
+    },
+    ...overrides
+  });
+  fs.writeFileSync(
+    path.join(home, 'turn.json.status'),
+    JSON.stringify({
+      ...target,
+      version: 1,
+      state: 'held',
+      ticket: 2,
+      fence: 1,
+      generation: 1,
+      attempts: 0,
+      attempt_limit: 1,
+      accepted_ms: 1
+    })
+  );
+}
+
+/** @returns {string} */
+function capture() {
+  const dir = path.join(home, '.local', 'state', 'bdui', 'verification-v1');
+  const files = fs.readdirSync(dir).filter((name) => name.endsWith('.capture'));
+  expect(files).toHaveLength(1);
+  return fs.readFileSync(path.join(dir, files[0]), 'utf8');
+}
+
+test.each([
+  ['before the start', true],
+  ['during the run', false]
+])(
+  'accepts a check whose common runner was replaced %s',
+  (_, before_its_start) => {
+    automatic();
+    planVitest([{ exit: 0, run: before_its_start ? '' : HOST_CHANGED }]);
+    if (before_its_start) {
+      beforeStart(HOST_CHANGED);
+    }
+
+    const result = finalTest();
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(vitestRuns()).toHaveLength(1);
+  }
+);
+
+test('passes a check whose tool changed after running it once more in the same start', () => {
+  automatic();
+  planVitest([{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(vitestRuns()).toHaveLength(2);
+  expect(read('starts')).toEqual(['original']);
+  expect(capture()).toBe(`run 0\n${RECHECKED}\nrun 1\n`);
+});
+
+test('records how often a check ran and that another tool passed it', () => {
+  automatic();
+  planVitest([{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
+
+  finalTest();
+
+  expect(exitRecord()).toMatchObject({
+    exit: 0,
+    runs: 2,
+    changed_tools: ['command'],
+    admitted_tools: false,
+    tool_void: false
+  });
+});
+
+test.each([
+  ['fails', { exit: 3 }, 3],
+  ['stops reacting', { run: 'setTimeout(()=>{},15000)' }, 124]
+])(
+  'reports how the second run of a check %s',
+  (_, second, exit) => {
+    automatic();
+    planVitest([{ exit: 0, run: TOOL_CHANGED }, second]);
+    const clock = path.join(home, 'clock.mjs');
+    fs.writeFileSync(
+      clock,
+      'const original=globalThis.setTimeout;globalThis.setTimeout=(fn,ms,...args)=>original(fn,ms===300000?1500:ms,...args);'
+    );
+    vi.stubEnv('NODE_OPTIONS', '--import=' + pathToFileURL(clock).href);
+
+    const result = finalTest();
+
+    expect(result.status, result.stderr).toBe(exit);
+    expect(vitestRuns()).toHaveLength(2);
+  },
+  15000
+);
+
+test('judges the failed files of the second run alone like those of the first', () => {
+  automatic();
+  planVitest([
+    { exit: 0, record: modules({ 'a.test.js': 'passed' }), run: TOOL_CHANGED },
+    { exit: 1, record: modules(PARTIAL) },
+    { exit: 0, record: modules({ 'b.test.js': 'passed' }) }
+  ]);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(exitRecord()).toMatchObject({
+    runs: 2,
+    rerun: { retried: ['b.test.js'] }
+  });
+});
+
+test('ends unconfirmed without a third run when the tool changes again', () => {
+  automatic();
+  planVitest([
+    { exit: 0, run: TOOL_CHANGED },
+    { exit: 0, run: TOOL_CHANGED },
+    { exit: 0 }
+  ]);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(125);
+  expect(vitestRuns()).toHaveLength(2);
+});
+
+test.each([
+  ['whose owner limited its attempts', { attempt_limit: 1 }, ''],
+  ['asked for by hand', { obligation: 'manual' }, ''],
+  ['asked for independently', { obligation: 'independent' }, ''],
+  [
+    'that left a process running',
+    {},
+    "require('node:child_process').spawn('sleep',['5'],{stdio:'ignore'}).unref();"
+  ],
+  [
+    'that was cancelled after its run',
+    {},
+    hostChanged('original', 'cancelled:true')
+  ],
+  ['that lost its landing turn', {}, hostChanged('turn', 'fence:2')],
+  [
+    'that ran past its deadline',
+    {},
+    hostChanged('original', 'deadline_ms:Date.now()-1')
+  ]
+])(
+  'does not run a check %s again after its tool changed',
+  (_, overrides, change) => {
+    automatic(overrides);
+    planVitest([{ exit: 0, run: TOOL_CHANGED + change }, { exit: 0 }]);
+
+    const result = finalTest();
+
+    expect([124, 125]).toContain(result.status);
+    expect(vitestRuns()).toHaveLength(1);
+  }
+);
+
+test('does not run a check again after its owner process ended', () => {
+  const owner = spawn('sleep', ['60'], { stdio: 'ignore' });
+  onTestFinished(() => {
+    owner.kill('SIGKILL');
+  });
+  automatic({ owner_pid: owner.pid });
+  planVitest([
+    {
+      exit: 0,
+      run:
+        TOOL_CHANGED +
+        `process.kill(${owner.pid},'SIGKILL');require('node:child_process').execSync('while ps -o stat= -p ${owner.pid} | grep -qv Z; do sleep 0.05; done');`
+    },
+    { exit: 0 }
+  ]);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(125);
+  expect(vitestRuns()).toHaveLength(1);
+});
+
+// The launcher copies the output of a run after the run wrote it.
+const CAPTURE = `const dir=HOME+'/.local/state/bdui/verification-v1',file=dir+'/'+fs.readdirSync(dir).find((name)=>name.endsWith('.capture'));while(!fs.statSync(file).size)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);`;
+
+test.each([
+  ['deleted', 'fs.unlinkSync(file);'],
+  ['cut short', 'fs.truncateSync(file,1);']
+])('does not run a check again after its output was %s', (_, change) => {
+  automatic();
+  planVitest([{ exit: 0, run: TOOL_CHANGED + CAPTURE + change }, { exit: 0 }]);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(125);
+  expect(vitestRuns()).toHaveLength(1);
+});
+
+/**
+ * Change the fixture once a check has confirmed that it may run again, and
+ * before that second run starts.
+ *
+ * @param {string} snippet
+ */
+function betweenRuns(snippet) {
+  fs.writeFileSync(path.join(home, 'between-runs'), snippet);
+}
+
+test('does not run a check again after its candidate changed between the runs', () => {
+  automatic();
+  planVitest([{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
+  betweenRuns(`fs.writeFileSync(${CHECKOUT}+'/extra.js','two');`);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(125);
+  expect(vitestRuns()).toHaveLength(1);
+  expect(exitRecord()).toMatchObject({ content_kept: false, tool_void: false });
+});
+
+test('judges the second run by the tool it started with', () => {
+  automatic();
+  planVitest([{ exit: 0, run: TOOL_CHANGED }, { exit: 0 }]);
+  betweenRuns(TOOL_CHANGED);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(vitestRuns()).toHaveLength(2);
+});
+
+/** Record the Worker session that owns the check of this fixture. */
+function ownedByWorker() {
+  vi.stubEnv('XDG_STATE_HOME', path.join(home, 'state'));
+  vi.stubEnv('BD_BIN', undefined);
+  const root_dir = path.join(home, 'beads-ui');
+  const control = path.join(
+    hubAttemptDirectory(root_dir, 'worker'),
+    'control.json'
+  );
+  fs.mkdirSync(path.dirname(control), { recursive: true });
+  fs.writeFileSync(
+    control,
+    JSON.stringify({
+      version: 1,
+      root_dir,
+      worktree: fs.realpathSync(cwd),
+      bead_id: 'UI-1',
+      attempt_id: 'worker',
+      claim_actor: 'worker',
+      decision_ref: 'decision',
+      slot: 'slot',
+      phase: 'work',
+      active: true,
+      authorized: true,
+      owner_verified: true
+    }),
+    { mode: 0o600 }
+  );
+  fs.writeFileSync(
+    path.join(home, 'bin', 'bd'),
+    `#!/bin/sh\necho '[{"id":"UI-1","status":"in_progress","assignee":"worker"}]'\n`,
+    { mode: 0o755 }
+  );
+  vi.stubEnv('BDUI_SESSION_CONTROL', control);
+  automatic({ bead_id: 'UI-1', attempt_id: 'worker' });
+  return `const control=${JSON.stringify(control)};fs.writeFileSync(control,JSON.stringify({...JSON.parse(fs.readFileSync(control,'utf8')),active:false}));`;
+}
+
+test.each([
+  ['runs a check again while its Worker still owns it', false, 0, 2],
+  ['does not run a check again after its Worker lost it', true, 125, 1]
+])('%s', (_, lost, exit, runs) => {
+  const lose = ownedByWorker();
+  planVitest([
+    { exit: 0, run: TOOL_CHANGED + (lost ? lose : '') },
+    { exit: 0 }
+  ]);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(exit);
+  expect(vitestRuns()).toHaveLength(runs);
+});
+
+test('runs a check once with the tool that changed before its start', () => {
+  automatic();
+  planVitest([{ exit: 0 }, { exit: 0 }]);
+  beforeStart(TOOL_CHANGED);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(0);
+  expect(vitestRuns()).toHaveLength(1);
+});
+
+test.each([
+  ['attempt', () => vi.stubEnv('BDUI_ATTEMPT_ID', 'next')],
+  ['tool', () => changeNow(TOOL_CHANGED)]
+])('reads the passed result again after the %s changed', (_, change) => {
+  automatic();
+  planVitest([{ exit: 0 }, { exit: 0 }]);
+  const first = finalTest();
+  change();
+
+  const again = finalTest();
+
+  expect([first.status, again.status], again.stderr).toEqual([0, 0]);
+  expect(vitestRuns()).toHaveLength(1);
+});
+
+test('does not run a shared check again for a consumer cancelled during its owner lookup', () => {
+  ownedByWorker();
+  // Without its landing turn the check shares its execution.
+  automatic({ bead_id: 'UI-1', attempt_id: 'worker', turn: undefined });
+  const lookup = path.join(home, 'lookup.cjs');
+  fs.writeFileSync(
+    lookup,
+    "const fs=require('node:fs'),{HOME}=process.env;if(fs.existsSync(HOME+'/looking')){" +
+      hostChanged('original', "state:'cancelled'") +
+      '}'
+  );
+  fs.writeFileSync(
+    path.join(home, 'bin', 'bd'),
+    `#!/bin/sh\n"${process.execPath}" "${lookup}"\necho '[{"id":"UI-1","status":"in_progress","assignee":"worker"}]'\n`
+  );
+  // A second consumer with a limit of its own keeps the execution alive.
+  const limited = {
+    version: 1,
+    request_id: 'limited',
+    owner: 'session',
+    obligation: 'automatic',
+    attempt_limit: 1
+  };
+  fs.writeFileSync(
+    path.join(home, 'limited.json.status'),
+    JSON.stringify({
+      version: 1,
+      state: 'waiting',
+      ticket: 3,
+      generation: 1,
+      attempts: 0,
+      attempt_limit: 1,
+      accepted_ms: 1,
+      candidate: 'a'.repeat(64)
+    })
+  );
+  const name = createHash('sha256').update('"limited"').digest('hex');
+  planVitest([
+    {
+      exit: 0,
+      run:
+        TOOL_CHANGED +
+        `const dir=HOME+'/.local/state/bdui/verification-v1/',consumers=dir+fs.readdirSync(dir).find((name)=>name.endsWith('.consumers'));fs.writeFileSync(consumers+'/${name}',${JSON.stringify(JSON.stringify(limited))},{mode:0o600});fs.writeFileSync(HOME+'/looking','');`
+    },
+    { exit: 0 }
+  ]);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(125);
+  expect(vitestRuns()).toHaveLength(1);
+});
+
+/** Leave the fixture's own Vitest as the only one a check can find. */
+function onlyFixtureTool() {
+  const bin = path.join(home, 'bin');
+  vi.stubEnv(
+    'PATH',
+    String(process.env.PATH)
+      .split(path.delimiter)
+      .filter((dir) => dir === bin || !fs.existsSync(path.join(dir, 'vitest')))
+      .join(path.delimiter)
+  );
+}
+
+const TOOL_REMOVED = "fs.unlinkSync(HOME+'/bin/vitest');";
+
+test.each([
+  ['direct request', () => automatic(), ''],
+  ['shared request', () => managed({ obligation: 'automatic' }), ''],
+  [
+    'linked request that had not read it yet',
+    () => managed({ obligation: 'automatic' }),
+    hostChanged('original', "state:'waiting',reason:null")
+  ]
+])(
+  'reads the passed result of a %s again after its tool was removed',
+  (_, prepare, change) => {
+    onlyFixtureTool();
+    prepare();
+    planVitest([{ exit: 0 }, { exit: 0 }]);
+    const first = finalTest();
+    changeNow(TOOL_REMOVED + change);
+
+    const again = finalTest();
+
+    expect([first.status, again.status], again.stderr).toEqual([0, 0]);
+    expect(vitestRuns()).toHaveLength(1);
+  }
+);
+
+test('does not ask the host for a new check whose tool is missing', () => {
+  onlyFixtureTool();
+  automatic();
+  changeNow(TOOL_REMOVED);
+
+  const result = finalTest();
+
+  expect(result.status, result.stderr).toBe(125);
+  expect(fs.existsSync(path.join(home, 'original.json.status'))).toBe(false);
+});
+
+test('keeps a returned check paused while its tool is missing', () => {
+  onlyFixtureTool();
+  automatic();
+  planVitest([{ exit: 0 }, { exit: 0 }]);
+  finalTest();
+  changeNow(
+    TOOL_REMOVED +
+      hostChanged(
+        'original',
+        "state:'paused',reason:'approval',attempts:0,voided:[{generation:1}]"
+      )
+  );
+
+  const again = finalTest();
+
+  expect(again.status, again.stderr).toBe(125);
+  expect(JSON.parse(read('original.json.status')[0])).toMatchObject({
+    state: 'paused',
+    attempts: 0
+  });
+});
+
+/** Let a check run the common runner without being able to read its program. */
+function unreadableHost() {
+  const hook = path.join(home, 'unreadable.mjs');
+  fs.writeFileSync(
+    hook,
+    `import fs from 'node:fs';
+const read = fs.readFileSync;
+if (process.argv[1]?.endsWith('/run-verification.js')) {
+  fs.readFileSync = (file, ...options) => {
+    if (String(file).endsWith('/bin/verification-resources')) {
+      throw new Error('unreadable');
+    }
+    return read(file, ...options);
+  };
+}
+`
+  );
+  vi.stubEnv('NODE_OPTIONS', '--import=' + pathToFileURL(hook).href);
+}
+
+test('runs each request itself while the common runner cannot be read', () => {
+  managed({ obligation: 'automatic' });
+  planVitest([{ exit: 0 }, { exit: 0 }]);
+  unreadableHost();
+  const first = finalTest();
+  managed({ obligation: 'automatic', request_id: 'second' });
+
+  const second = finalTest();
+
+  expect([first.status, second.status], second.stderr).toEqual([0, 0]);
+  expect(vitestRuns()).toHaveLength(2);
+});
+
+test('reads the passed result of a shared request again while the common runner cannot be read', () => {
+  managed({ obligation: 'automatic' });
+  planVitest([{ exit: 0 }, { exit: 0 }]);
+  const first = finalTest();
+  unreadableHost();
+
+  const again = finalTest();
+
+  expect([first.status, again.status], again.stderr).toEqual([0, 0]);
+  expect(vitestRuns()).toHaveLength(1);
+});
+
+/** Give the fixture a commit, a source file and an installed dependency. */
+function candidateCheckout() {
+  vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
+  vi.stubEnv('GIT_CONFIG_SYSTEM', '/dev/null');
+  fs.writeFileSync(path.join(cwd, 'extra.js'), 'one', { mode: 0o600 });
+  fs.mkdirSync(path.join(cwd, 'node_modules', 'dep'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'node_modules', 'dep', 'index.js'), 'one');
+  execFileSync('git', ['init', '-q'], { cwd });
+  changeNow(COMMITTED);
+}
+
+const COMMITTED = `require('node:child_process').execFileSync('git',['-c','user.name=fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','next'],{cwd:${CHECKOUT}});`;
+
+describe.each([
+  ['its source', `fs.writeFileSync(${CHECKOUT}+'/extra.js','two');`],
+  ['a file mode', `fs.chmodSync(${CHECKOUT}+'/extra.js',0o700);`],
+  [
+    'a dependency',
+    `fs.writeFileSync(${CHECKOUT}+'/node_modules/dep/index.js','two');`
+  ],
+  ['its commit', COMMITTED]
+])('a check whose candidate changed %s', (_, content) => {
+  describe.each([
+    ['alone', ''],
+    ['together with its tool', TOOL_CHANGED]
+  ])('%s', (_, tool) => {
+    test('never starts when that happened before its start', () => {
+      automatic();
+      candidateCheckout();
+      planVitest([{ exit: 0 }]);
+      beforeStart(content + tool);
+
+      const result = finalTest();
+
+      expect(result.status, result.stderr).toBe(125);
+      expect(vitestRuns()).toEqual([]);
+    });
+
+    test('ends unconfirmed without another run when that happened during its run', () => {
+      automatic();
+      candidateCheckout();
+      planVitest([{ exit: 0, run: content + tool }, { exit: 0 }]);
+
+      const result = finalTest();
+
+      expect(result.status, result.stderr).toBe(125);
+      expect(vitestRuns()).toHaveLength(1);
+    });
+
+    test('loses its passed result when that happened after its end', () => {
+      automatic();
+      candidateCheckout();
+      planVitest([{ exit: 0 }, { exit: 0 }]);
+      const passed = finalTest();
+      changeNow(content + tool);
+
+      const again = finalTest();
+
+      expect([passed.status, again.status]).toEqual([0, 125]);
+      expect(vitestRuns()).toHaveLength(1);
+    });
+  });
+});
 
 test('advertises only the protocols this entry point implements', () => {
   const probe = spawnSync(process.execPath, [RUNNER, 'capabilities', '--json']);
