@@ -130,6 +130,18 @@ describe('worker/pr-observations', () => {
     expect(store.snapshot('/ws', true)['UI-1'].review_action).toBeUndefined();
   });
 
+  test('offers no review action while the merge waits for the user', () => {
+    const store = createPrObservationStore();
+
+    store.record('/ws', 'UI-1', {
+      pr: prOf(),
+      review_receipt: { head_sha: SHA, state: 'missing' },
+      merge_decision: { pending: true, reason: null }
+    });
+
+    expect(store.snapshot('/ws', true)['UI-1'].review_action).toBeUndefined();
+  });
+
   test('returns null for a bead that was never observed', () => {
     const store = createPrObservationStore();
 

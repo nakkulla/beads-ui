@@ -1035,6 +1035,10 @@
  * dropped once bd reads the bead `closed` ({@link dropClosedMergeShelves}).
  * Invariant: no committed state holds a shelved bead in
  * {@link Queue.merge_queue}.
+ * @property {Record<string, MergeRelease>} [merge_released] - PRs of marked
+ * issues a person left to automatic merge with [보관 해제], by bead_id. It goes
+ * with the row by the rule of {@link Queue.merge_shelved}; a closed bead without
+ * a row loses it in {@link dropClosedRecords}.
  * @property {Record<string, CompletionIntent>} completion_intents - Durable
  * root-scoped completion sagas. Missing on legacy queue files and normalized
  * to an empty map; execution lives in `completion-intent.js`.
@@ -1476,6 +1480,19 @@
  *
  * @typedef {Object} MergeShelf
  * @property {number} at - Epoch ms of the [보관] click.
+ * @property {'merge_decision'} [source] - Written by the Worker because the
+ * user still has to decide this merge (UI-yvny §3), and lifted by it once the
+ * issue asks for no decision any more. Absent on a person's own shelf, which
+ * only a person lifts. A server that predates the field reads every shelf as a
+ * person's, so a rollback keeps the merge held.
+ */
+/**
+ * A person's decision to leave one PR to automatic merge (UI-yvny §3). It
+ * speaks for that PR whatever is pushed to it, and for no other.
+ *
+ * @typedef {Object} MergeRelease
+ * @property {string} pr_url
+ * @property {number} at
  */
 /**
  * @typedef {'gating'|'holding'|'merging'|'cleaning'|'waiting_metadata'|'reviewing'|'retrying'|'waiting_followup'|'paused'|'needs_human'|'completed'} CompletionPhase
@@ -1810,6 +1827,7 @@ import {
 } from './implementation-attempt.js';
 import { mutualWait, orderLaneByBlocks, settleSeats } from './lane-order.js';
 import { normalizeNotices } from './manual-deploy-notifications.js';
+import { samePullRequest } from './merge-gate.js';
 import { matchingRepairHandoffs } from './operation-recovery.js';
 import { ORCHESTRATION_MODEL_FALLBACK } from './policy.js';
 import { cleanupSkip, isFailureSkip } from './pr-failure-skip.js';
@@ -4012,6 +4030,7 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'direct_merges',
   'merge_sends',
   'merge_shelved',
+  'merge_released',
   'completion_intents',
   'discard_operations',
   'interactive_sessions',
@@ -4413,7 +4432,12 @@ function normalizeMergeShelved(raw) {
     }
     out[bead_id] = {
       at:
-        typeof value.at === 'number' && Number.isFinite(value.at) ? value.at : 0
+        typeof value.at === 'number' && Number.isFinite(value.at)
+          ? value.at
+          : 0,
+      ...(value.source === 'merge_decision'
+        ? { source: /** @type {const} */ ('merge_decision') }
+        : {})
     };
   }
   return out;
@@ -4428,6 +4452,23 @@ function normalizeMergeShelved(raw) {
  */
 function isMergeShelved(q, bead_id) {
   return Object.hasOwn(q.merge_shelved, bead_id);
+}
+
+/**
+ * Put a row on the shelf: its merge-queue entry leaves whatever its authority,
+ * and the review sessions that entry dispatched are cancelled with it.
+ *
+ * @param {Queue} next
+ * @param {string} bead_id
+ * @param {MergeShelf} shelf
+ * @returns {string[]} The cancelled sessions, whose processes the caller stops.
+ */
+function shelveMerge(next, bead_id, shelf) {
+  next.merge_shelved[bead_id] = shelf;
+  next.merge_queue = next.merge_queue.filter(
+    (entry) => entry.bead_id !== bead_id
+  );
+  return cancelReviewSessions(next, [bead_id], shelf.at);
 }
 
 /**
@@ -4678,6 +4719,32 @@ export const MERGE_RETRY_LIMIT_MS = 30 * 60 * 1000;
 export function mergeOutcomeOpen(queue, pr_url) {
   const send = pr_url ? queue?.merge_sends?.[pr_url] : null;
   return !!send && send.wait !== 'pr_closed';
+}
+
+/**
+ * Whether a merge of this PR is asked for or already sent, so the PR no longer
+ * waits for the user's decision (UI-yvny §3). A request cut off while it ran
+ * does not count: nothing resumes it, and its PR would never wait again.
+ *
+ * @param {Partial<Queue>|null|undefined} queue
+ * @param {string} bead_id
+ * @param {string|null|undefined} pr_url
+ */
+export function mergeRequestAlive(queue, bead_id, pr_url) {
+  return (
+    mergeOutcomeOpen(queue, pr_url) ||
+    queue?.direct_merges?.[bead_id]?.state === 'calling' ||
+    !!queue?.merge_queue?.some(
+      (entry) => entry.bead_id === bead_id && entry.authority?.direct
+    ) ||
+    Object.values(queue?.force_requests ?? {}).some(
+      (record) =>
+        record.state === 'queued' &&
+        record.bead_id === bead_id &&
+        record.target.kind === 'pr_wait' &&
+        record.action === 'merge'
+    )
+  );
 }
 
 /**
@@ -9414,6 +9481,17 @@ function normalizeQueue(raw) {
   );
   // A queue.json written before UI-sd12 has no key → nothing shelved.
   q.merge_shelved = normalizeMergeShelved(raw.merge_shelved);
+  if (isRecord(raw.merge_released)) {
+    q.merge_released = {};
+    for (const [id, item] of Object.entries(raw.merge_released)) {
+      if (id && isRecord(item) && typeof item.pr_url === 'string') {
+        q.merge_released[id] = {
+          pr_url: item.pr_url,
+          at: finiteOrNull(item.at) ?? 0
+        };
+      }
+    }
+  }
   if (isRecord(raw.direct_merges)) {
     q.direct_merges = {};
     for (const [id, item] of Object.entries(raw.direct_merges)) {
@@ -9957,9 +10035,11 @@ function removeFromLanes(q, bead_id, preserve_authoring = false) {
   // bead that merged, was discarded, or was dragged back out of the lane carries
   // no exclusion into whatever happens to it next.
   delete q.auto_merge_skips[bead_id];
-  // The shelf goes with every lane exit too (UI-sd12 §3.1). The ONE caller that
-  // must keep it — a `pr_wait` re-entry — restores it itself (`moveToPrWait`).
+  // The shelf goes with every lane exit too (UI-sd12 §3.1), and so does the
+  // release from it (UI-yvny §3). The ONE caller that must keep them — a
+  // `pr_wait` re-entry — restores them itself (`moveToPrWait`).
   delete q.merge_shelved[bead_id];
+  delete q.merge_released?.[bead_id];
   if (!preserve_authoring) {
     delete q.authoring_placements[bead_id];
   }
@@ -20964,6 +21044,7 @@ export function createQueueStore(options = {}) {
         // keeps a shelved bead out of `merge_queue`, so the restore below never
         // brings a shelved item back.
         const shelf = next.merge_shelved[bead_id] || null;
+        const released = next.merge_released?.[bead_id];
         removeFromLanes(next, bead_id, true);
         const dropped = next.dropped_prs[bead_id];
         const { verify_result, started_at } = next.attempts[attempt_id];
@@ -20983,6 +21064,9 @@ export function createQueueStore(options = {}) {
         delete next.dropped_prs[bead_id];
         if (shelf) {
           next.merge_shelved[bead_id] = shelf;
+        }
+        if (released && next.merge_released) {
+          next.merge_released[bead_id] = released;
         }
         if (queued) {
           // Its ORIGINAL position, not the head: a waiting item whose own
@@ -21263,6 +21347,7 @@ export function createQueueStore(options = {}) {
         ])) {
           delete next[field][bead_id];
         }
+        delete next.merge_released?.[bead_id];
         removeVerifyRepairs(next, bead_id);
         releaseLandedLineageLanes(next, new Set([bead_id]));
         if (pr_url !== null || pr_number !== null) {
@@ -25989,12 +26074,17 @@ export function createQueueStore(options = {}) {
      * Unshelving only drops the record; the next enrolment pass re-judges the
      * row. Setting the value a row already has is `ok:false` with no reason.
      *
+     * `released_pr_url` makes the unshelving a decision about that PR
+     * (UI-yvny §3), so a marked issue does not shelve it again. The caller has
+     * confirmed that it is the PR the person saw. A shelf lifted for another
+     * reason, such as a revival, names none. [보관] takes the decision back.
+     *
      * @param {string} workspace
-     * @param {{ expected_revision: number, bead_id: string, on: boolean, overlay?: boolean }} input
+     * @param {{ expected_revision: number, bead_id: string, on: boolean, overlay?: boolean, released_pr_url?: string }} input
      * @returns {QueueOpResult}
      */
     setMergeShelved(workspace, input) {
-      const { expected_revision, bead_id, on } = input;
+      const { expected_revision, bead_id, on, released_pr_url } = input;
       const overlay = input.overlay === true;
       /** @type {string|null} */
       let reason = null;
@@ -26009,6 +26099,13 @@ export function createQueueStore(options = {}) {
             return false;
           }
           delete next.merge_shelved[bead_id];
+          if (released_pr_url) {
+            next.merge_released ??= {};
+            next.merge_released[bead_id] = {
+              pr_url: released_pr_url,
+              at: now()
+            };
+          }
           return true;
         }
         const row = next.pr_wait.find((entry) => entry.bead_id === bead_id);
@@ -26036,11 +26133,8 @@ export function createQueueStore(options = {}) {
           intent.phase = 'paused';
           intent.active_op = null;
         }
-        next.merge_shelved[bead_id] = { at: now() };
-        next.merge_queue = next.merge_queue.filter(
-          (entry) => entry.bead_id !== bead_id
-        );
-        cancelled_attempt_ids = cancelReviewSessions(next, [bead_id], now());
+        delete next.merge_released?.[bead_id];
+        cancelled_attempt_ids = shelveMerge(next, bead_id, { at: now() });
         return true;
       });
       if (!result.ok) {
@@ -26051,6 +26145,70 @@ export function createQueueStore(options = {}) {
         };
       }
       return { ...result, cancelled_attempt_ids };
+    },
+
+    /**
+     * Shelve a PR whose merge the user still has to decide (UI-yvny §3), with
+     * everything [보관] does. Poller-owned (no CAS). A shelf, a release of this
+     * PR and a merge somebody asked for all stand; a release of another PR of
+     * the bead is over. A completion root in the middle of its merge turn is
+     * left to the check right before the send, which reads the issue again.
+     *
+     * The root stays `gating`, and a red-base return ends with its place as in
+     * {@link leaveMergeQueue}.
+     *
+     * @param {string} workspace
+     * @param {{ bead_id: string, pr_url: string, overlay?: boolean }} input
+     * `overlay` vouches for a session-delivered row, as in `setMergeShelved`.
+     * @returns {QueueOpResult & { cancelled_attempt_ids: string[] }}
+     */
+    shelveForMergeDecision(workspace, input) {
+      const { bead_id, pr_url } = input;
+      /** @type {string[]} */
+      let cancelled_attempt_ids = [];
+      const result = applyUnconditional(workspace, (next) => {
+        const row = next.pr_wait.find((entry) => entry.bead_id === bead_id);
+        const intent = next.completion_intents[bead_id];
+        if (
+          (row ? row.external === true : input.overlay !== true) ||
+          isMergeShelved(next, bead_id) ||
+          samePullRequest(next.merge_released?.[bead_id]?.pr_url, pr_url) ||
+          mergeRequestAlive(next, bead_id, pr_url) ||
+          (intent?.phase === 'merging' &&
+            next.merge_queue.some((entry) => entry.bead_id === bead_id))
+        ) {
+          return false;
+        }
+        delete next.merge_released?.[bead_id];
+        if (intent?.followup_wait?.recheck) {
+          delete intent.followup_wait;
+        }
+        cancelled_attempt_ids = shelveMerge(next, bead_id, {
+          at: now(),
+          source: 'merge_decision'
+        });
+        return true;
+      });
+      return { ...result, cancelled_attempt_ids };
+    },
+
+    /**
+     * Lift the shelf of a PR whose issue asks for no decision any more
+     * (UI-yvny §3). A person's own shelf stays. The caller holds the bead's
+     * defer lock and has read that the bead is not deferred.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    liftMergeDecisionShelf(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        if (next.merge_shelved[bead_id]?.source !== 'merge_decision') {
+          return false;
+        }
+        delete next.merge_shelved[bead_id];
+        return true;
+      });
     },
 
     /**
@@ -26146,9 +26304,9 @@ export function createQueueStore(options = {}) {
     /**
      * Drop idle verify repair records, admission and legacy merge-click deploy
      * records (`reconcile`) of beads bd reads as `closed` (UI-26du), and the
-     * open merge sends of those no longer waiting on a PR. A bead absent from
-     * `statuses` keeps its records. No revision bump when nothing matched.
-     * Scheduler-owned (no CAS).
+     * open merge sends and merge releases of those no longer waiting on a PR. A
+     * bead absent from `statuses` keeps its records. No revision bump when
+     * nothing matched. Scheduler-owned (no CAS).
      *
      * @param {string} workspace
      * @param {Record<string, string>} statuses - Bead id → bd status, from ONE
@@ -26195,6 +26353,15 @@ export function createQueueStore(options = {}) {
             !next.pr_wait.some((entry) => entry.bead_id === bead_id)
           ) {
             dropped = dropMergeSends(next, bead_id) || dropped;
+          }
+        }
+        for (const bead_id of Object.keys(next.merge_released ?? {})) {
+          if (
+            statuses[bead_id] === 'closed' &&
+            !next.pr_wait.some((entry) => entry.bead_id === bead_id)
+          ) {
+            delete next.merge_released?.[bead_id];
+            dropped = true;
           }
         }
         return dropped;

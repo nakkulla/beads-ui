@@ -4100,7 +4100,8 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
           head_sha,
           base_ref: 'main'
         },
-        review_receipt: { state, head_sha }
+        review_receipt: { state, head_sha },
+        merge_decision: { pending: false, reason: null }
       });
     }
     observe(
@@ -7537,23 +7538,26 @@ describe('worker/merge-queue — a queued PR that turned draft (UI-yvny §1)', (
     expect(mq.state().failures).toEqual({});
   });
 
-  test('leaves without an exclusion when only the pre-send check saw the draft', async () => {
-    const store = seed(['UI-1']);
-    const mq = driver(store, {
-      probeMergeability: async () => CLEAN,
-      merge: async () => ({
-        ok: false,
-        action: 'refused',
-        reason: 'pr_draft',
-        head_sha: HEAD
-      })
-    });
+  test.each(['pr_draft', 'merge_decision_pending'])(
+    'leaves without an exclusion when only the pre-send check saw %s',
+    async (reason) => {
+      const store = seed(['UI-1']);
+      const mq = driver(store, {
+        probeMergeability: async () => CLEAN,
+        merge: async () => ({
+          ok: false,
+          action: 'refused',
+          reason,
+          head_sha: HEAD
+        })
+      });
 
-    await mq.kick();
+      await mq.kick();
 
-    expect(store.snapshot(WS).merge_queue).toEqual([]);
-    expect(store.snapshot(WS).auto_merge_skips).toEqual({});
-  });
+      expect(store.snapshot(WS).merge_queue).toEqual([]);
+      expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+    }
+  );
 
   test('opens no resolution session after a conflicting PR turned draft before the dispatch', async () => {
     const store = seed(['UI-1']);

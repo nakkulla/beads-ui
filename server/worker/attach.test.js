@@ -5059,7 +5059,8 @@ describe('worker/attach external scan excludes worker-owned beads (UI-b8n8)', ()
         base_ref: 'main'
       },
       session_base_sha: base_sha,
-      review_receipt: { state: 'missing', head_sha }
+      review_receipt: { state: 'missing', head_sha },
+      merge_decision: { pending: false, reason: null }
     });
 
     const result = att.autoMerge.enroll();

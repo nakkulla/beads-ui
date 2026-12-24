@@ -268,7 +268,12 @@ export function mergeQueueCandidates(
     }
     const external = entry.external === true;
     const record = observed[bead_id] || null;
-    if (prHoldOf(record?.pr)) {
+    // An open PR whose issue this observation did not read may be one the user
+    // decides about (UI-yvny §3), so it is no ground to enroll anything.
+    if (
+      (record?.pr?.state === 'OPEN' && !record.merge_decision) ||
+      prHoldOf(record?.pr, record?.merge_decision)
+    ) {
       continue;
     }
     const gate = evaluateMergeGate(record, {

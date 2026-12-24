@@ -417,6 +417,32 @@ export function normalizeForceRequests(raw) {
 }
 
 /**
+ * Why the last merge a person asked for a PR ended without one (UI-yvny §3), or
+ * null while it is under way, once it landed, and when nobody asked. The
+ * request says it for every ending alike; the queue's own merge record is gone
+ * as soon as the PR moves to another commit.
+ *
+ * @param {Record<string, ForceRequestRecord>|undefined} requests
+ * @param {string} bead_id
+ * @param {number|null} pr_number - Null while the PR is not observed.
+ * @returns {string|null}
+ */
+export function lastMergeFailure(requests, bead_id, pr_number) {
+  const last = Object.values(requests ?? {})
+    .filter(
+      (record) =>
+        record.bead_id === bead_id &&
+        record.target.kind === 'pr_wait' &&
+        record.action === 'merge' &&
+        (pr_number === null ||
+          !record.pin?.pr_number ||
+          record.pin.pr_number === pr_number)
+    )
+    .sort((a, b) => b.at - a.at)[0];
+  return last?.outcome === 'failed' ? (last.failure?.reason ?? null) : null;
+}
+
+/**
  * Reduce the requests that finished longest ago to their answer, and drop the
  * oldest of those beyond the cap. One still running or queued stays whole,
  * because a replay continues it, and so does one whose merge is still followed

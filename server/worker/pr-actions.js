@@ -86,9 +86,11 @@ import {
 } from './gh.js';
 import { sessionCompletionSeed } from './merge-candidates.js';
 import {
+  NO_DECISION_PENDING,
   createAncestryProbe,
   evaluateMergeGate,
   isPrHoldReason,
+  mergeDecisionOf,
   prHoldOf,
   prHoldVerdict,
   reviewReceiptState
@@ -964,7 +966,11 @@ export function createPrActions(deps) {
       dispatch_head === pr.head_sha
         ? 'equal'
         : await probeAncestry(dispatch_head, pr.head_sha);
-    return { pr: { ...pr, base_sha, ancestry }, reason: null };
+    const merge_decision =
+      pr.state === 'OPEN'
+        ? mergeDecisionFor(bead_id, await readGateIssue(bead_id), pr.url)
+        : null;
+    return { pr: { ...pr, base_sha, ancestry, merge_decision }, reason: null };
   }
 
   /**
@@ -1303,6 +1309,48 @@ export function createPrActions(deps) {
   }
 
   /**
+   * One Bead read of a gate, or that bd could not be read. The two are told
+   * apart because only the second leaves every verdict undecided.
+   *
+   * @typedef {{ ok: true, issue: Record<string, any> }|{ ok: false }} IssueRead
+   */
+
+  /**
+   * @param {string} bead_id
+   * @returns {Promise<IssueRead>}
+   */
+  async function readGateIssue(bead_id) {
+    if (typeof deps.bd.readIssue !== 'function') {
+      return { ok: false };
+    }
+    try {
+      return { ok: true, issue: await deps.bd.readIssue(bead_id) };
+    } catch (err) {
+      log('gate issue read failed for %s: %o', bead_id, err);
+      return { ok: false };
+    }
+  }
+
+  /**
+   * Whether the user still has to decide the merge of `pr_url` (UI-yvny §3).
+   *
+   * @param {string} bead_id
+   * @param {IssueRead} read
+   * @param {string} pr_url
+   * @returns {import('./merge-gate.js').MergeDecision|null} Null when the issue
+   * could not be read.
+   */
+  function mergeDecisionFor(bead_id, read, pr_url) {
+    return read.ok
+      ? mergeDecisionOf(
+          read.issue,
+          pr_url,
+          deps.store.snapshot(workspace).merge_released?.[bead_id]
+        )
+      : null;
+  }
+
+  /**
    * Read both workflow authorities at action time from ONE Bead observation.
    *
    * Quick fixes intentionally carry no formal review receipts. Spec-backed
@@ -1325,13 +1373,16 @@ export function createPrActions(deps) {
    * @param {string} head_sha
    * @param {import('./merge-gate.js').AncestryProbe} [probe]
    * @param {'final'|null} [context] - `final` marks the re-read just before merge.
+   * @param {IssueRead|null} [given] - The read the PR observation of this same
+   * gate already made; judged without a second one.
    * @returns {Promise<{ review_receipt_state: import('./merge-gate.js').CurrentState, receipt_state: import('./merge-gate.js').ReceiptGateState, authority_unreadable: boolean, fetch_failure_class: GithubFailureClass|null }>}
    */
   async function readGateAuthority(
     bead_id,
     head_sha,
     probe = probeAncestry,
-    context = null
+    context = null,
+    given = null
   ) {
     /** @type {GithubFailureClass|null} */
     let fetch_failure_class = null;
@@ -1345,20 +1396,8 @@ export function createPrActions(deps) {
           report(failure_class);
         }
       });
-    if (typeof deps.bd.readIssue !== 'function') {
-      return {
-        review_receipt_state: 'invalid',
-        receipt_state: { state: 'probe_error', codes: [], details: [] },
-        authority_unreadable: true,
-        fetch_failure_class
-      };
-    }
-    /** @type {Record<string, any>} */
-    let issue;
-    try {
-      issue = await deps.bd.readIssue(bead_id);
-    } catch (err) {
-      log('review receipt read failed for %s: %o', bead_id, err);
+    const read = given ?? (await readGateIssue(bead_id));
+    if (!read.ok) {
       return {
         review_receipt_state: shared_subjects.has(bead_id)
           ? 'shared_spec_unavailable'
@@ -1368,6 +1407,7 @@ export function createPrActions(deps) {
         fetch_failure_class
       };
     }
+    const { issue } = read;
     const metadata =
       issue &&
       typeof issue.metadata === 'object' &&
@@ -1514,11 +1554,15 @@ export function createPrActions(deps) {
    * the badge the user sees next matches the decision that
    * was just taken on it.
    *
+   * The issue of an open PR is read with it (UI-yvny §3): whoever acts on the
+   * PR, and whatever is enrolled from the cache, has to know whether the user
+   * still decides the merge.
+   *
    * @param {string} bead_id
    * @param {number} number
    * @param {import('./foreign-target.js').ForeignPrTarget|null} [target] - A
    * pinned foreign PR is read through its slug (UI-k467 §3.1).
-   * @returns {Promise<{ pr: PrDetail }|{ error: string, failure_class: GithubFailureClass, head_unread: true }|{ error: string, failure_class: GithubFailureClass, pr: PrDetail }>}
+   * @returns {Promise<{ pr: PrDetail, merge_decision: import('./merge-gate.js').MergeDecision|null, issue_read: IssueRead|null }|{ error: string, failure_class: GithubFailureClass, head_unread: true }|{ error: string, failure_class: GithubFailureClass, pr: PrDetail }>}
    * A failed read carries its GitHub class (UI-aui8 §3.1) — `unknown` when
    * the failure named none (a missing `gh`, an unparseable answer), since
    * neither is transient. A failed first read says the head was never read;
@@ -1589,12 +1633,18 @@ export function createPrActions(deps) {
     }
     const pr = /** @type {PrDetail} */ (detail.data);
     // A terminal PR is classified by its state alone.
+    const issue_read =
+      pr.state === 'OPEN' ? await readGateIssue(bead_id) : null;
+    const merge_decision = issue_read
+      ? mergeDecisionFor(bead_id, issue_read, pr.url)
+      : null;
     deps.observations.record(workspace, bead_id, {
       error: null,
       pr,
+      merge_decision,
       ...foreign
     });
-    return { pr };
+    return { pr, merge_decision, issue_read };
   }
 
   /**
@@ -1627,7 +1677,7 @@ export function createPrActions(deps) {
     if ('error' in observed) {
       return observed;
     }
-    const pr = observed.pr;
+    const { pr, merge_decision, issue_read } = observed;
     if (pr.state !== 'OPEN') {
       return {
         pr,
@@ -1640,9 +1690,9 @@ export function createPrActions(deps) {
     }
     // Ahead of the handoff causes and the target `[verify]`: a held PR starts
     // neither.
-    const hold = prHoldOf(pr);
+    const hold = prHoldOf(pr, merge_decision);
     if (hold) {
-      return { pr, verdict: prHoldVerdict(hold), target };
+      return { pr, hold, verdict: prHoldVerdict(hold), target };
     }
     if (!repo_operations) {
       return { error: 'repo_operations_unavailable' };
@@ -1652,6 +1702,7 @@ export function createPrActions(deps) {
       deps.observations.record(workspace, bead_id, {
         error: bound.reason,
         pr,
+        merge_decision,
         foreign: foreignObservation(target)
       });
       return { error: bound.reason };
@@ -1661,7 +1712,13 @@ export function createPrActions(deps) {
       repo: bound.target.path,
       remote: bound.target.remote
     });
-    const authority = await readGateAuthority(bead_id, pr.head_sha, probe);
+    const authority = await readGateAuthority(
+      bead_id,
+      pr.head_sha,
+      probe,
+      null,
+      issue_read
+    );
     const { review_receipt_state, receipt_state, authority_unreadable } =
       authority;
     const review_receipt = {
@@ -1679,6 +1736,7 @@ export function createPrActions(deps) {
         error: judgment.reason,
         pr,
         review_receipt,
+        merge_decision,
         foreign: foreignObservation(target)
       });
       return {
@@ -1695,6 +1753,7 @@ export function createPrActions(deps) {
         error: reason,
         pr,
         review_receipt,
+        merge_decision,
         foreign: foreignObservation(target, {
           handoff: judgment.handoff,
           base_sha: judgment.base_sha
@@ -1725,6 +1784,7 @@ export function createPrActions(deps) {
       error: null,
       pr,
       review_receipt,
+      merge_decision,
       foreign,
       review_observed: !authority_unreadable
     });
@@ -1886,7 +1946,7 @@ export function createPrActions(deps) {
    * @param {{ granted_at: number, head_sha: string, reverify?: import('./queue-store.js').ReverifyBasis, authority_id?: string }|null} [verify_retry] - The
    * queue item's `[머지]` authority (UI-6i6ws): when it was granted on the head
    * observed here, a verify that failed before the grant runs once more.
-   * @returns {Promise<{ pr: PrDetail, verdict: import('./merge-gate.js').MergeGateVerdict, target_base?: string, base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, verify_attempted?: boolean, verify_deferred?: boolean, authority_unreadable?: boolean, receipt_state?: import('./merge-gate.js').ReceiptGateState }|{ error: string, failure_class?: GithubFailureClass, head_unread?: boolean, pr?: PrDetail }>}
+   * @returns {Promise<{ pr: PrDetail, hold?: import('./merge-gate.js').PrHold, verdict: import('./merge-gate.js').MergeGateVerdict, target_base?: string, base_sha?: string, repo_operations?: boolean, verify_operation_id?: string|null, verify_attempted?: boolean, verify_deferred?: boolean, authority_unreadable?: boolean, receipt_state?: import('./merge-gate.js').ReceiptGateState }|{ error: string, failure_class?: GithubFailureClass, head_unread?: boolean, pr?: PrDetail }>}
    * A PR or ancestry fetch that could not reach GitHub is the connection wait
    * with the PR it read (UI-aui8 §3.1).
    */
@@ -1906,7 +1966,7 @@ export function createPrActions(deps) {
     if ('error' in observed) {
       return observed;
     }
-    const pr = observed.pr;
+    const { pr, merge_decision, issue_read } = observed;
     const basis = verify_retry?.reverify;
     const cancelled = (/** @type {string} */ reason) => ({
       error: `${AUTO_REVERIFY_CANCELLED} · ${reason}`,
@@ -1926,10 +1986,11 @@ export function createPrActions(deps) {
         return cancelled('pr_closed_unmerged');
       }
     }
-    const hold = prHoldOf(pr);
+    const hold = prHoldOf(pr, merge_decision);
     if (hold) {
       return {
         pr,
+        hold,
         verdict: prHoldVerdict(hold),
         // A completion gate pinned its base before this read and still needs it.
         ...(base_pin?.ok
@@ -1965,12 +2026,19 @@ export function createPrActions(deps) {
           ? cancelled('verify_declaration_unreadable')
           : { error: config.code || 'repo_ops_config_invalid' };
       }
-      const authority = await readGateAuthority(bead_id, pr.head_sha);
+      const authority = await readGateAuthority(
+        bead_id,
+        pr.head_sha,
+        probeAncestry,
+        null,
+        issue_read
+      );
       const { review_receipt_state, receipt_state, authority_unreadable } =
         authority;
       deps.observations.record(workspace, bead_id, {
         error: null,
         pr,
+        merge_decision,
         review_receipt: {
           state: review_receipt_state,
           head_sha: pr.head_sha
@@ -2354,7 +2422,7 @@ export function createPrActions(deps) {
     if ('error' in gated) {
       return { ok: false, ...gateFailure(gated) };
     }
-    if (!prHoldOf(gated.pr)) {
+    if (!gated.hold) {
       const base_ok = await baseGate(q, bead_id, gated.pr.base_ref, expected);
       if (!base_ok.ok) {
         return { ok: false, reason: base_ok.reason };
@@ -2413,7 +2481,7 @@ export function createPrActions(deps) {
       gated.pr.state === 'OPEN' && typeof gated.base_sha === 'string'
         ? gated.base_sha
         : null;
-    if (gated.pr.state !== 'OPEN' || prHoldOf(gated.pr)) {
+    if (gated.pr.state !== 'OPEN' || gated.hold) {
       const bound = await bindForeignTarget(target, deps.gitRun);
       if (!bound.ok) {
         return { ok: false, reason: bound.reason };
@@ -4909,12 +4977,11 @@ export function createPrActions(deps) {
         external: is_external
       };
     }
-    const hold = prHoldOf(observed.pr);
-    if (hold) {
+    if (observed.hold) {
       return {
         ok: false,
         kind: 'blocked',
-        reason: hold.reason,
+        reason: observed.hold.reason,
         head_sha: observed.pr.head_sha,
         base_ref: observed.pr.base_ref || null,
         head_ref: observed.pr.head_ref || null,
@@ -5058,7 +5125,9 @@ export function createPrActions(deps) {
     const { review_receipt_state } = await readGateAuthority(
       bead_id,
       head_sha,
-      probe
+      probe,
+      null,
+      observed.issue_read
     );
     return {
       ok: /** @type {const} */ (true),
@@ -5082,6 +5151,8 @@ export function createPrActions(deps) {
 
   /**
    * Re-read only the binding and the repository constraints, never a gate that starts work.
+   * The merge is one a person asked for on this very commit, so the only thing
+   * that can still hold the PR is GitHub's own draft (UI-yvny §1).
    *
    * @param {DirectMergePin} pin
    */
@@ -5145,7 +5216,7 @@ export function createPrActions(deps) {
     if (pr.state === 'CLOSED') {
       return { error: 'pr_closed_unmerged' };
     }
-    const hold = prHoldOf(pr);
+    const hold = prHoldOf(pr, NO_DECISION_PENDING);
     if (hold) {
       return { error: hold.reason };
     }
@@ -5646,9 +5717,8 @@ export function createPrActions(deps) {
       if (session_intent && first.pr.url !== session_intent.subject.pr_url) {
         return refuse('completion_pr_changed');
       }
-      const hold = prHoldOf(first.pr);
-      if (hold) {
-        return { ...refuse(hold.reason), head_sha: first.pr.head_sha };
+      if (first.hold) {
+        return { ...refuse(first.hold.reason), head_sha: first.pr.head_sha };
       }
       // Base comparison BEFORE every branch below (§5) — fail-closed, external
       // PRs included, no auto-retarget. A foreign PR's base was compared with
@@ -5886,9 +5956,8 @@ export function createPrActions(deps) {
             (renewed.target?.path || repo) === input.repo &&
             (renewed.target?.remote || 'origin') === input.origin &&
             active();
-          const renewed_hold = prHoldOf(renewed.pr);
-          if (renewed_hold) {
-            throw new LandingIssue(renewed_hold.reason);
+          if (renewed.hold) {
+            throw new LandingIssue(renewed.hold.reason);
           }
           if (same_candidate && isConflicting(renewed.pr)) {
             throw new LandingIssue(VERIFY_CANDIDATE_MOVED);
@@ -5969,9 +6038,8 @@ export function createPrActions(deps) {
                 ...gateFailure(first)
               };
             }
-            const turn_hold = prHoldOf(first.pr);
-            if (turn_hold) {
-              return { ...refuse(turn_hold.reason), ...landing_refs };
+            if (first.hold) {
+              return { ...refuse(first.hold.reason), ...landing_refs };
             }
             if (!active()) {
               return refuse('landing_authority_changed');
@@ -6037,29 +6105,39 @@ export function createPrActions(deps) {
 
   /**
    * The pre-merge recheck of the candidate the gate verified (UI-aui8 §3.2):
-   * the PR and the base are re-read together and disposed of in order —
+   * the PR, the base and the issue are re-read together and disposed of in
+   * order —
    *
    *   1. a permanent failure on either read is `verify_candidate_unreadable`
    *      with its class, pinned to the gate's head (§3.6);
    *   2. a transient failure on either read is the connection wait, whatever
    *      the other read showed — the rejudge runs the gate again anyway;
-   *   3. an open PR that is held now is refused with that hold (UI-yvny §1);
+   *   3. an open PR that is held now is refused with that hold (UI-yvny §1),
+   *      and one whose issue cannot be read as undetermined: it may be a PR the
+   *      user has just kept for themselves;
    *   4. a PR no longer OPEN, or a head, base tip or PR base branch name that
    *      differs from what the gate verified, is `verify_candidate_moved`,
    *      carrying the head this recheck saw (§3.4);
    *   5. otherwise `null`: the merge command may run.
    *
+   * @param {string} bead_id
    * @param {number} number
    * @param {string} head_sha - The head the gate verified.
    * @param {string|null} base_ref - The PR base branch the gate verified.
    * @param {{ base_sha?: string, direct?:MergeAuthority, target?: import('./foreign-target.js').BoundForeignTarget|null, turn?:import('./verification-turns.js').LandingTurn|null,pr_url?:string|null }} verification
    * @returns {Promise<MergeClickResult|null>}
    */
-  async function recheckCandidate(number, head_sha, base_ref, verification) {
+  async function recheckCandidate(
+    bead_id,
+    number,
+    head_sha,
+    base_ref,
+    verification
+  ) {
     const target = verification.target || null;
     const gh = ghFor(target);
-    /** @type {[any, any]} */
-    const [fresh_pr, fresh_base] = await Promise.all([
+    /** @type {[any, any, IssueRead]} */
+    const [fresh_pr, fresh_base, fresh_issue] = await Promise.all([
       Promise.resolve()
         .then(() => gh.prDetail(repo, number))
         .catch(() => ({ state: 'error', reason: 'gh_spawn_failed' })),
@@ -6071,7 +6149,8 @@ export function createPrActions(deps) {
           )
         : Promise.resolve()
             .then(() => deps.resolveBase?.({ force: true }))
-            .catch(() => ({ ok: false, failure_class: 'unknown' }))
+            .catch(() => ({ ok: false, failure_class: 'unknown' })),
+      readGateIssue(bead_id)
     ]);
     const pr_read = fresh_pr?.state === 'ok';
     const base_read =
@@ -6112,9 +6191,13 @@ export function createPrActions(deps) {
       };
     }
     const pr = fresh_pr.data;
-    const hold = prHoldOf(pr);
+    const merge_decision = mergeDecisionFor(bead_id, fresh_issue, pr.url);
+    const hold = prHoldOf(pr, merge_decision);
     if (hold) {
       return { ...refuse(hold.reason), head_sha };
+    }
+    if (pr.state === 'OPEN' && !merge_decision) {
+      return { ...refuse('review_receipt_undetermined'), head_sha };
     }
     if (verification.turn) {
       if (
@@ -6201,7 +6284,7 @@ export function createPrActions(deps) {
     let merged;
     if (verification.repo_operations) {
       const stale = await duringStage(bead_id, 'candidate_recheck', () =>
-        recheckCandidate(number, head_sha, refs.base_ref ?? null, {
+        recheckCandidate(bead_id, number, head_sha, refs.base_ref ?? null, {
           ...verification,
           pr_url: refs.pr_url
         })
@@ -7845,7 +7928,7 @@ export function createPrActions(deps) {
    * and never on the record it is about to correct.
    *
    * @param {string} bead_id
-   * @returns {Promise<{ ok: true, pr: PrDetail, pr_url: string, external: boolean, foreign: import('./foreign-target.js').ForeignPrTarget|null }|{ ok: false, reason: string }>}
+   * @returns {Promise<{ ok: true, pr: PrDetail, merge_decision: import('./merge-gate.js').MergeDecision|null, pr_url: string, external: boolean, foreign: import('./foreign-target.js').ForeignPrTarget|null }|{ ok: false, reason: string }>}
    */
   async function readRowPr(bead_id) {
     const q = deps.store.snapshot(workspace);
@@ -7883,6 +7966,7 @@ export function createPrActions(deps) {
     return {
       ok: true,
       pr: observed.pr,
+      merge_decision: observed.merge_decision,
       pr_url: ref.url || observed.pr.url,
       external: member.external === true,
       foreign
@@ -7918,7 +8002,7 @@ export function createPrActions(deps) {
     if (!matchesPin(read.pr, pin)) {
       return { ok: false, reason: 'target_changed' };
     }
-    const hold = prHoldOf(read.pr);
+    const hold = prHoldOf(read.pr, NO_DECISION_PENDING);
     return hold
       ? { ok: false, reason: hold.reason }
       : { ok: true, merged: read.pr.state === 'MERGED' };
@@ -7995,6 +8079,7 @@ export function createPrActions(deps) {
     deps.observations.record(workspace, bead_id, {
       error: null,
       pr: read.pr,
+      merge_decision: read.merge_decision,
       review_receipt: {
         state: review_receipt_state,
         head_sha: read.pr.head_sha

@@ -2429,7 +2429,7 @@ export function createCompletionActionDriver(deps) {
           ? 'resolution_history_replaced'
           : 'wait';
       }
-      if (prHoldOf(pr)) {
+      if (prHoldOf(pr, pr.merge_decision)) {
         return 'wait';
       }
       const dirty =

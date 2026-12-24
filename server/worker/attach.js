@@ -113,6 +113,7 @@ import {
 import {
   evaluateMergeGate,
   isPrHoldReason,
+  mergeDecisionOf,
   observedReviewReceiptState
 } from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';
@@ -1404,6 +1405,14 @@ export function createWorkerAttachment(workspace_root, options = {}) {
       // re-read — a title.
       resolveTitle: (bead_id) =>
         runtime.titleCache.ensureTitle(workspace_root, bead_id),
+      // Neither the run that delivered a PR nor the direct-session scan knows
+      // whether its merge waits for the user (UI-yvny §3).
+      mergeDecision: async (bead_id, pr_url) =>
+        mergeDecisionOf(
+          await bd.readIssue?.(bead_id),
+          pr_url,
+          runtime.queueStore.snapshot(workspace_root).merge_released?.[bead_id]
+        ),
       // The handoff and park pushes name the follow-ups this bead's attempt
       // created in this rig (UI-kd1x). The lookup's own timeout kills a hung
       // `bd list`, so a push that went out without the lines leaves no child
@@ -3165,6 +3174,31 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         runtime.externalPrs.statusOf(keyFor(workspace_root), bead_id)
     },
     actionInFlight: (bead_id) => prActions?.isInFlight(bead_id) === true,
+    // The shelf of a PR whose merge the user decides (UI-yvny §3): the SAME
+    // lock manager the defer transitions use, the driver's own active item, and
+    // the submitted-PR notice, whose record keeps one PR to one post.
+    locks: runtime.locks,
+    mergeActive: (bead_id) => mergeQueue.state?.()?.active === bead_id,
+    stopReviewSessions: (attempt_ids) => {
+      for (const attempt_id of attempt_ids) {
+        stopWorkerReviewSessionProcess(workspace_root, attempt_id).catch(
+          (err) => log('review session %s not stopped: %o', attempt_id, err)
+        );
+      }
+    },
+    announceMergeDecision: ({ bead_id, pr_url, reason }) => {
+      Promise.resolve(
+        notify.prWaitEntered?.({
+          bead_id,
+          pr_url,
+          repo,
+          merge_decision_wait: true,
+          merge_decision_reason: reason
+        })
+      ).catch((err) =>
+        log('merge decision wait of %s not announced: %o', bead_id, err)
+      );
+    },
     // The pinned foreign target of every scanned PR Bead (UI-k467 §3.3) and
     // the once-recorded `foreign_handoff` push (§3.7).
     foreignTargetOf: (bead_id) =>
@@ -5003,8 +5037,9 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
       queue: store.snapshot(key)
     };
   }
-  // No click passes this hold (UI-yvny §2), so queuing would only undo a shelf
-  // or an exclusion for a merge that cannot run.
+  // No click on this path passes these holds (UI-yvny §1), so queuing would only
+  // undo a shelf or an exclusion for a merge that cannot run. The decision of
+  // the user is made by the forced merge alone.
   if (isPrHoldReason(probe.reason)) {
     return {
       ok: false,

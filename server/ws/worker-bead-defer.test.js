@@ -40,6 +40,9 @@ vi.mock('../workspace-snapshot-runtime.js', () => ({
 const { runBd, runBdJsonProjected } = await import('../bd.js');
 const { __registerWorkerAttachmentForTest, __resetWorkerAttachmentsForTest } =
   await import('../worker/attach.js');
+const { createPrObservationStore } =
+  await import('../worker/pr-observations.js');
+const { createPrPoller } = await import('../worker/pr-poller.js');
 const { getWorkerRuntime } = await import('../worker/runtime.js');
 const bead_defer = await import('../worker/bead-defer.js');
 const { beadDeferLockKey } = bead_defer;
@@ -252,11 +255,13 @@ async function call(sock, type, payload) {
 }
 
 /**
- * Park one bead in PR 대기 and shelve it, as [보관] would.
+ * Park one bead in PR 대기.
  *
  * @param {string} bead_id
+ * @param {string} [pr_url] - The PR its run delivered; without one only the
+ * issue names the PR.
  */
-function parkShelved(bead_id) {
+function park(bead_id, pr_url) {
   const store = getWorkerRuntime().queueStore;
   store.appendAttempt('', {
     expected_revision: store.snapshot('').revision,
@@ -265,8 +270,22 @@ function parkShelved(bead_id) {
   store.moveToPrWait('', {
     bead_id,
     attempt_id: `att-${bead_id}`,
-    patch: { status: 'done', finished_at: 1 }
+    patch: {
+      status: 'done',
+      finished_at: 1,
+      ...(pr_url ? { verify_result: /** @type {any} */ ({ pr_url }) } : {})
+    }
   });
+  return store;
+}
+
+/**
+ * Park one bead in PR 대기 and shelve it, as [보관] would.
+ *
+ * @param {string} bead_id
+ */
+function parkShelved(bead_id) {
+  const store = park(bead_id);
   const shelved = store.setMergeShelved('', {
     expected_revision: store.snapshot('').revision,
     bead_id,
@@ -863,6 +882,147 @@ describe('[보관 해제] of a deferred bead (UI-0d9i §3.3)', () => {
     expect(reply.payload).toMatchObject({
       applied: false,
       reason: 'bead_status_unreadable'
+    });
+  });
+});
+
+describe('[보관 해제] of a PR whose merge the user decides (UI-yvny §3)', () => {
+  const NEXT_PR_URL = 'https://github.com/o/r/pull/8';
+
+  /**
+   * The marked, resolved bead on its shelf.
+   *
+   * @param {'merge_decision'|'person'} [source]
+   * @param {string} [delivered_url] - The PR a Worker run delivered.
+   */
+  function waiting(source = 'merge_decision', delivered_url) {
+    issue('UI-1', {
+      status: 'resolved',
+      metadata: { pr_url: PR_URL, merge_decision: 'user' }
+    });
+    if (source === 'person') {
+      parkShelved('UI-1');
+      return;
+    }
+    park('UI-1', delivered_url).shelveForMergeDecision('', {
+      bead_id: 'UI-1',
+      pr_url: PR_URL
+    });
+  }
+
+  const queue = () => getWorkerRuntime().queueStore.snapshot('');
+
+  /** @param {Record<string, unknown>} fields */
+  const unshelve = (fields) =>
+    call(fakeSocket(), 'worker-merge-shelve', {
+      bead_id: 'UI-1',
+      on: false,
+      expected_revision: queue().revision,
+      ...fields
+    });
+
+  test.each(/** @type {const} */ (['merge_decision', 'person']))(
+    'leaves the PR of the card to automatic merge from a %s shelf',
+    async (source) => {
+      waiting(source);
+
+      const reply = await unshelve({ pr_url: PR_URL });
+
+      expect(reply.payload.applied).toBe(true);
+      expect(queue().merge_shelved).toEqual({});
+      expect(queue().merge_released).toMatchObject({
+        'UI-1': { pr_url: PR_URL }
+      });
+    }
+  );
+
+  test.each([
+    { name: 'names no PR', fields: {}, current: PR_URL },
+    {
+      name: 'names the PR the issue had before',
+      fields: { pr_url: PR_URL },
+      current: NEXT_PR_URL
+    }
+  ])(
+    'answers target_changed and changes nothing when the request $name',
+    async ({ fields, current }) => {
+      waiting();
+      /** @type {FakeIssue} */ (bd.issues.get('UI-1')).metadata.pr_url =
+        current;
+      const before = queue();
+
+      const reply = await unshelve(fields);
+
+      expect(reply.payload).toMatchObject({
+        applied: false,
+        conflict: false,
+        reason: 'target_changed'
+      });
+      expect(queue()).toEqual(before);
+    }
+  );
+
+  test('still needs the PR of the card once the key is gone', async () => {
+    waiting();
+    delete (
+      /** @type {FakeIssue} */ (bd.issues.get('UI-1')).metadata.merge_decision
+    );
+
+    const reply = await unshelve({});
+
+    expect(reply.payload).toMatchObject({
+      applied: false,
+      reason: 'target_changed'
+    });
+  });
+
+  test('waits for the user again after a defer and a revival', async () => {
+    waiting('merge_decision', PR_URL);
+    gh_state.prs.set('o/r#7', 'OPEN');
+    const sock = fakeSocket();
+    await call(sock, 'worker-bead-defer', {
+      bead_id: 'UI-1',
+      remove_edges: []
+    });
+    const revived = await call(sock, 'worker-bead-revive', {
+      bead_id: 'UI-1',
+      restore_edges: []
+    });
+    const { queueStore: store, locks } = getWorkerRuntime();
+    const poller = createPrPoller({
+      workspace: '',
+      repo: '',
+      store,
+      gh: {
+        prDetail: async () => ({
+          state: /** @type {const} */ ('ok'),
+          data: {
+            number: 7,
+            url: PR_URL,
+            state: 'OPEN',
+            mergeable: 'MERGEABLE',
+            merge_state_status: 'CLEAN',
+            head_ref: 'UI-1',
+            head_sha: 'a'.repeat(40),
+            base_ref: 'main',
+            is_draft: false
+          }
+        })
+      },
+      observations: createPrObservationStore(),
+      readIssue: async () =>
+        structuredClone(/** @type {FakeIssue} */ (bd.issues.get('UI-1'))),
+      getSubscriberCount: () => 1,
+      locks
+    });
+    const lifted = queue().merge_shelved;
+
+    await poller.tick();
+
+    expect(revived.payload.shelf_cleared).toBe(true);
+    expect(lifted).toEqual({});
+    expect(queue().merge_shelved['UI-1']).toMatchObject({
+      source: 'merge_decision'
     });
   });
 });

@@ -1426,7 +1426,14 @@ describe('a conflict that stopped on retry_wait', () => {
     [{ base_ref: 'other' }, 'resolution_subject_mismatch'],
     [{ mergeable: 'CONFLICTING', ancestry: 'probe_error' }, 'wait'],
     [{ mergeable: 'UNKNOWN' }, 'wait'],
-    [{ base_sha: null }, 'wait']
+    [{ base_sha: null }, 'wait'],
+    [
+      {
+        mergeable: 'CONFLICTING',
+        merge_decision: { pending: true, reason: null }
+      },
+      'wait'
+    ]
   ])(
     'classifies a queued conflict observation %j as %s without spending the retry',
     async (patch, expected) => {
@@ -10856,26 +10863,29 @@ describe('worker/completion-intent — a root whose PR is a draft (UI-yvny §1)'
     expect(needsHuman).not.toHaveBeenCalled();
   });
 
-  test('returns a merge turn that met a draft to gating and leaves the queue', async () => {
-    const store = seededCompletionStore();
-    startMergeTurn(store);
-    const driver = actionDriver(store);
+  test.each(['pr_draft', 'merge_decision_pending'])(
+    'returns a merge turn that met %s to gating and leaves the queue',
+    async (reason) => {
+      const store = seededCompletionStore();
+      startMergeTurn(store);
+      const driver = actionDriver(store);
 
-    await driver.onMergeResult('UI-root', 'UI-root', {
-      ok: false,
-      action: 'refused',
-      reason: 'pr_draft',
-      head_sha: 'a'.repeat(40)
-    });
+      await driver.onMergeResult('UI-root', 'UI-root', {
+        ok: false,
+        action: 'refused',
+        reason,
+        head_sha: 'a'.repeat(40)
+      });
 
-    expect(store.snapshot(DRIVER_WS)).toMatchObject({
-      merge_queue: [],
-      auto_merge_skips: {},
-      completion_intents: {
-        'UI-root': { phase: 'gating', active_op: null, terminal_reason: null }
-      }
-    });
-  });
+      expect(store.snapshot(DRIVER_WS)).toMatchObject({
+        merge_queue: [],
+        auto_merge_skips: {},
+        completion_intents: {
+          'UI-root': { phase: 'gating', active_op: null, terminal_reason: null }
+        }
+      });
+    }
+  );
 
   test('judges the root behind a draft on the next pass', async () => {
     const root = intent();

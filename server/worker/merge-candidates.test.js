@@ -11,6 +11,8 @@ import {
 import { getWorkerRuntime } from './runtime.js';
 
 const WS = '/tmp/example-workspace/merge-candidates';
+/** What an observation carries once it read an issue without the mark. */
+const NOTHING_PENDING = { pending: false, reason: null };
 
 /**
  * @param {'present'|'absent'|'invalid'} declaration_state
@@ -227,7 +229,8 @@ describe('worker/merge-candidates — automatic review holds', () => {
       review_receipt: {
         state: /** @type {import('./merge-gate.js').CurrentState} */ (state),
         head_sha
-      }
+      },
+      merge_decision: NOTHING_PENDING
     });
 
     const candidates = mergeQueueCandidates(
@@ -260,6 +263,7 @@ describe('worker/merge-candidates — completion repair intake', () => {
         base_ref: 'main'
       },
       review_receipt: { state: 'current', head_sha },
+      merge_decision: NOTHING_PENDING,
       session_base_sha: 'b'.repeat(40)
     });
     const queue = { pr_wait: [{ bead_id, external: true }] };
@@ -296,7 +300,8 @@ describe('worker/merge-candidates — completion repair intake', () => {
           head_sha: 'a'.repeat(40),
           base_ref: 'main'
         },
-        review_receipt: { state: 'current', head_sha: 'a'.repeat(40) }
+        review_receipt: { state: 'current', head_sha: 'a'.repeat(40) },
+        merge_decision: NOTHING_PENDING
       });
       if (kind !== 'missing') {
         runtime.prObservations.recordVerify(WS, bead_id, {
@@ -390,7 +395,8 @@ describe('worker/merge-candidates — completion repair intake', () => {
           head_sha: 'a'.repeat(40),
           base_ref: 'main'
         },
-        review_receipt: { state: 'current', head_sha: 'a'.repeat(40) }
+        review_receipt: { state: 'current', head_sha: 'a'.repeat(40) },
+        merge_decision: NOTHING_PENDING
       });
       runtime.prObservations.recordVerify(WS, 'UI-1', {
         effective_base_sha: 'b'.repeat(40),
@@ -431,7 +437,8 @@ describe('worker/merge-candidates — completion repair intake', () => {
           head_sha: 'b'.repeat(40),
           base_ref: 'main'
         },
-        review_receipt: { state: 'current', head_sha: 'b'.repeat(40) }
+        review_receipt: { state: 'current', head_sha: 'b'.repeat(40) },
+        merge_decision: NOTHING_PENDING
       });
       runtime.prObservations.recordVerify(WS, 'EXT-1', {
         head_sha: 'b'.repeat(40),
@@ -503,7 +510,8 @@ describe('worker/merge-candidates — completion repair intake', () => {
         head_sha: 'a'.repeat(40),
         base_ref: 'main'
       },
-      review_receipt: { state: 'stale', head_sha: 'a'.repeat(40) }
+      review_receipt: { state: 'stale', head_sha: 'a'.repeat(40) },
+      merge_decision: NOTHING_PENDING
     });
 
     const result = mergeQueueCandidates(
@@ -532,7 +540,8 @@ describe('worker/merge-candidates — completion repair intake', () => {
         head_sha: 'a'.repeat(40),
         base_ref: 'main'
       },
-      review_receipt: { state: 'current', head_sha: 'a'.repeat(40) }
+      review_receipt: { state: 'current', head_sha: 'a'.repeat(40) },
+      merge_decision: NOTHING_PENDING
     });
     runtime.prObservations.recordVerify(WS, 'UI-1', {
       effective_base_sha: 'b'.repeat(40),
@@ -570,7 +579,8 @@ describe('worker/merge-candidates — completion repair intake', () => {
         head_sha: 'a'.repeat(40),
         base_ref: 'main'
       },
-      review_receipt: { state: 'current', head_sha: 'a'.repeat(40) }
+      review_receipt: { state: 'current', head_sha: 'a'.repeat(40) },
+      merge_decision: NOTHING_PENDING
     });
 
     const result = mergeQueueCandidates(
@@ -598,7 +608,8 @@ describe('worker/merge-candidates — completion repair intake', () => {
         head_sha: 'a'.repeat(40),
         base_ref: 'main'
       },
-      review_receipt: { state: 'current', head_sha: 'a'.repeat(40) }
+      review_receipt: { state: 'current', head_sha: 'a'.repeat(40) },
+      merge_decision: NOTHING_PENDING
     });
 
     const result = mergeQueueCandidates(
@@ -628,7 +639,8 @@ describe('worker/merge-candidates — completion repair intake', () => {
           head_sha: 'a'.repeat(40),
           base_ref: 'main'
         },
-        review_receipt: { state: 'current', head_sha: 'a'.repeat(40) }
+        review_receipt: { state: 'current', head_sha: 'a'.repeat(40) },
+        merge_decision: NOTHING_PENDING
       });
 
       const result = mergeQueueCandidates(
@@ -855,7 +867,8 @@ describe('worker/merge-candidates — 보관 행 제외 (UI-sd12 §3.3)', () => 
         head_sha: 'a'.repeat(40),
         base_ref: 'main'
       },
-      review_receipt: { state: 'current', head_sha: 'a'.repeat(40) }
+      review_receipt: { state: 'current', head_sha: 'a'.repeat(40) },
+      merge_decision: NOTHING_PENDING
     });
     if (!conflict) {
       runtime.prObservations.recordVerify(WS, bead_id, {
@@ -957,7 +970,8 @@ describe('worker/merge-candidates — draft PRs (UI-yvny §1)', () => {
             input.state
           ),
           head_sha
-        }
+        },
+        merge_decision: NOTHING_PENDING
       });
     }
 
@@ -970,4 +984,88 @@ describe('worker/merge-candidates — draft PRs (UI-yvny §1)', () => {
 
     expect(candidates.map((row) => row.bead_id)).toEqual(['UI-ready']);
   });
+});
+
+describe('worker/merge-candidates — the merge decision of the user (UI-yvny §3)', () => {
+  const CASES = [
+    {
+      name: 'clean',
+      mergeable: 'MERGEABLE',
+      merge_state_status: 'CLEAN',
+      state: 'current'
+    },
+    {
+      name: 'conflicting',
+      mergeable: 'CONFLICTING',
+      merge_state_status: 'DIRTY',
+      state: 'current'
+    },
+    {
+      name: 'unreviewed',
+      mergeable: 'MERGEABLE',
+      merge_state_status: 'CLEAN',
+      state: 'missing'
+    }
+  ];
+
+  /**
+   * The candidates of one open PR beside another nothing holds back.
+   *
+   * @param {typeof CASES[number]} input
+   * @param {import('./merge-gate.js').MergeDecision} [merge_decision] - The
+   * judgment of the first PR's observation; none when its issue was not read.
+   */
+  function candidatesWith(input, merge_decision) {
+    const head_sha = 'a'.repeat(40);
+    for (const bead_id of ['UI-asked', 'UI-ready']) {
+      getWorkerRuntime().prObservations.record(WS, bead_id, {
+        pr: {
+          number: 1,
+          url: 'https://github.com/o/r/pull/1',
+          state: 'OPEN',
+          mergeable: input.mergeable,
+          merge_state_status: input.merge_state_status,
+          head_ref: bead_id,
+          head_sha,
+          base_ref: 'main',
+          is_draft: false
+        },
+        review_receipt: {
+          state: /** @type {import('./merge-gate.js').CurrentState} */ (
+            input.state
+          ),
+          head_sha
+        },
+        merge_decision:
+          bead_id === 'UI-ready' ? NOTHING_PENDING : merge_decision
+      });
+    }
+    return mergeQueueCandidates(
+      WS,
+      { pr_wait: [{ bead_id: 'UI-asked' }, { bead_id: 'UI-ready' }] },
+      verifyPolicy('absent'),
+      { include_review_holds: true }
+    ).map((row) => row.bead_id);
+  }
+
+  test.each(CASES)(
+    'leaves a $name PR out while the user decides its merge',
+    (input) => {
+      const candidates = candidatesWith(input, {
+        pending: true,
+        reason: null
+      });
+
+      expect(candidates).toEqual(['UI-ready']);
+    }
+  );
+
+  test.each(CASES)(
+    'takes no $name PR from an observation without the judgment',
+    (input) => {
+      const candidates = candidatesWith(input);
+
+      expect(candidates).toEqual(['UI-ready']);
+    }
+  );
 });

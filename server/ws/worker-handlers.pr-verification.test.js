@@ -267,3 +267,151 @@ describe('decorateQueue current PR verification', () => {
     expect(projected).toBeUndefined();
   });
 });
+
+describe('decorateQueue of a PR whose merge the user decides (UI-yvny §3)', () => {
+  const SHELF = {
+    merge_shelved: { [BEAD]: { at: 1, source: 'merge_decision' } }
+  };
+
+  afterEach(() => {
+    getWorkerRuntime().prObservations.prune(WS, []);
+  });
+
+  /** An observation of the open PR of a marked issue. */
+  function observeMarked() {
+    getWorkerRuntime().prObservations.record(WS, BEAD, {
+      pr: {
+        number: 7,
+        url: URL,
+        state: 'OPEN',
+        merge_state_status: 'CLEAN',
+        mergeable: 'MERGEABLE',
+        head_ref: BEAD,
+        head_sha: HEAD,
+        base_ref: 'main',
+        is_draft: true
+      },
+      merge_decision: { pending: true, reason: '배포 확인' }
+    });
+  }
+
+  /**
+   * @param {string} request_id
+   * @param {number} at
+   * @param {Record<string, unknown>} fields
+   */
+  const mergeRequest = (request_id, at, fields) => ({
+    [request_id]: {
+      request_id,
+      target: { kind: 'pr_wait', bead_id: BEAD },
+      bead_id: BEAD,
+      action: 'merge',
+      pin: { pr_number: 7, head_sha: HEAD },
+      at,
+      state: 'done',
+      failure: null,
+      ...fields
+    }
+  });
+  const FAILED = mergeRequest('first', 1, {
+    outcome: 'failed',
+    failure: { step: 'merge:pr', reason: 'merge_failed:protected_branch' }
+  });
+
+  /**
+   * @param {Record<string, unknown>} queue
+   * @returns {any}
+   */
+  const projected = (queue) =>
+    /** @type {any} */ (
+      decorateQueue(WS, {
+        revision: 1,
+        queue: [],
+        pr_wait: [{ bead_id: BEAD, pr_url: URL }],
+        done: [],
+        attempts: {},
+        ...queue
+      })
+    ).pr_observations[BEAD];
+
+  test('carries the reason and why the last merge did not happen', () => {
+    observeMarked();
+
+    const row = projected({ ...SHELF, force_requests: FAILED });
+
+    expect(row.merge_decision).toEqual({
+      reason: '배포 확인',
+      last_failure: 'merge_failed:protected_branch'
+    });
+    expect(row.pr.is_draft).toBe(true);
+  });
+
+  test('forgets a failure once a later merge was asked for', () => {
+    observeMarked();
+
+    const row = projected({
+      ...SHELF,
+      force_requests: {
+        ...FAILED,
+        ...mergeRequest('second', 2, { outcome: 'started' })
+      }
+    });
+
+    expect(row.merge_decision.last_failure).toBeNull();
+  });
+
+  test('shows the wait from the shelf before the PR is observed', () => {
+    const row = projected(SHELF);
+
+    expect(row.merge_decision).toEqual({ reason: null, last_failure: null });
+  });
+
+  test('shows the wait of a PR whose shelf could not be written', () => {
+    observeMarked();
+
+    const row = projected({ merge_shelved: {} });
+
+    expect(row.merge_decision).toMatchObject({ reason: '배포 확인' });
+  });
+
+  test.each([
+    {
+      name: 'a person shelved',
+      queue: { merge_shelved: { [BEAD]: { at: 1 } } }
+    },
+    {
+      name: 'a person is merging',
+      queue: {
+        merge_queue: [
+          {
+            bead_id: BEAD,
+            authority: {
+              source: 'manual',
+              id: 'authority',
+              direct: { bead_id: BEAD, pr_url: URL }
+            }
+          }
+        ]
+      }
+    }
+  ])('shows no wait of a PR $name', ({ queue }) => {
+    observeMarked();
+    const waiting = projected({});
+
+    const row = projected(queue);
+
+    expect(waiting.merge_decision).toBeDefined();
+    expect(row.merge_decision).toBeUndefined();
+  });
+
+  test('shows a released PR as an ordinary one before its next observation', () => {
+    observeMarked();
+
+    const row = projected({
+      merge_released: { [BEAD]: { pr_url: URL, at: 1 } }
+    });
+
+    expect(row.merge_decision).toBeUndefined();
+    expect(row.gate.reason).toBe('pr_draft');
+  });
+});

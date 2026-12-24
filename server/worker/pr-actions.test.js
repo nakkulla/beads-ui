@@ -2137,6 +2137,138 @@ describe('merge click — driver-approved latest probe (UI-yup9)', () => {
     });
   });
 
+  describe('of a PR whose merge the user decides (UI-yvny §3)', () => {
+    const MARKED = { merge_decision: 'user' };
+    const CONFLICTING = prOf({
+      mergeable: 'CONFLICTING',
+      merge_state_status: 'DIRTY',
+      is_draft: true
+    });
+
+    /**
+     * Actions whose issue changes once the gate has judged it: the base is
+     * resolved after that, and again right before the command.
+     *
+     * @param {{ metadata?: Record<string, unknown>, unreadable?: boolean }} later
+     */
+    function changedAfterGate(later) {
+      /** @type {Record<string, unknown>} */
+      const metadata = {};
+      let failing = false;
+      return makeActions({
+        bdMetadata: metadata,
+        bdFail: (method) => method === 'readIssue' && failing,
+        resolveBase: async () => {
+          Object.assign(metadata, later.metadata);
+          failing = later.unreadable === true;
+          return {
+            ok: true,
+            base: 'main',
+            declared: false,
+            remote: 'origin',
+            remote_ref: 'refs/remotes/origin/main',
+            base_oid: 'a'.repeat(40),
+            local_only: false
+          };
+        }
+      });
+    }
+
+    test('blocks a conflicting draft with the decision ahead of the draft', async () => {
+      const h = makeActions({ details: [CONFLICTING], bdMetadata: MARKED });
+
+      const result = await h.actions.probeMergeability(BEAD);
+
+      expect(result).toMatchObject({
+        ok: false,
+        kind: 'blocked',
+        reason: 'merge_decision_pending',
+        head_sha: 'sha-aaa',
+        base_ref: 'main'
+      });
+    });
+
+    test('refuses a merge of a conflicting PR without a resolver', async () => {
+      const h = makeActions({ details: [CONFLICTING], bdMetadata: MARKED });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        action: 'refused',
+        reason: 'merge_decision_pending'
+      });
+      expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
+    });
+
+    test('starts no verification', async () => {
+      const repoOperations = failedVerifyOperations();
+      const h = makeActions({ bdMetadata: MARKED, repoOperations });
+
+      await h.actions.probeMergeability(BEAD);
+
+      expect(repoOperations.ensureVerify).not.toHaveBeenCalled();
+    });
+
+    test('sends no merge command when the mark comes after the gate', async () => {
+      const h = changedAfterGate({ metadata: MARKED });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        action: 'refused',
+        reason: 'merge_decision_pending'
+      });
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+    });
+
+    test('sends no merge command when the issue cannot be read right before it', async () => {
+      const h = changedAfterGate({ unreadable: true });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        action: 'refused',
+        reason: 'review_receipt_undetermined'
+      });
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+    });
+
+    test('merges a PR the user left to automatic merge', async () => {
+      const store = seedStore();
+      store.shelveForMergeDecision(WS, { bead_id: BEAD, pr_url: prOf().url });
+      store.setMergeShelved(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        bead_id: BEAD,
+        on: false,
+        released_pr_url: prOf().url
+      });
+      const h = makeActions({ store, bdMetadata: MARKED });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result.action).toBe('merged');
+    });
+
+    test('lets the click of a person past it and records the judgment with the PR', async () => {
+      const head_sha = '9'.repeat(40);
+      const h = makeActions({
+        details: [prOf({ head_sha })],
+        bdMetadata: MARKED
+      });
+
+      const confirmed = await h.actions.confirmPin(BEAD, {
+        pr_number: 304,
+        head_sha
+      });
+
+      expect(confirmed).toEqual({ ok: true, merged: false });
+      expect(h.observations.get(WS, BEAD)?.merge_decision).toEqual({
+        pending: true,
+        reason: null
+      });
+    });
+  });
+
   test('blocks latest BEHIND without an effect', async () => {
     const h = makeActions({
       details: [prOf({ merge_state_status: 'BEHIND' })]
@@ -5717,7 +5849,9 @@ describe('worker/pr-actions — external rows acquire a durable deployment hando
     await env.actions.merge(EXTERNAL_BEAD);
 
     const click = env.calls.slice(0, env.calls.indexOf('gh:mergeSquash'));
-    expect(click.filter((c) => c.startsWith('bd:readIssue:'))).toHaveLength(2);
+    // The membership, the gate, and the merge decision right before the send
+    // (UI-yvny §3).
+    expect(click.filter((c) => c.startsWith('bd:readIssue:'))).toHaveLength(3);
   });
 
   test('refuses when the bd adapter cannot answer atomically', async () => {

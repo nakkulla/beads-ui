@@ -2496,7 +2496,8 @@ describe('ws worker merge queue (UI-5v7d §3)', () => {
         head_sha: sha,
         ...pr
       },
-      review_receipt: { state: 'current', head_sha: sha }
+      review_receipt: { state: 'current', head_sha: sha },
+      merge_decision: { pending: false, reason: null }
     });
   }
 
