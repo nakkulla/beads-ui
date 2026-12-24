@@ -85,10 +85,24 @@ export async function within(work, timeout_ms) {
  */
 
 /**
+ * When a step the record already holds is worked on again.
+ *
+ * @typedef {Object} StepOptions
+ * @property {boolean} [repeats] - The caller found this very thing standing
+ * again, so what an earlier pass did does not answer it. It gets a line of its
+ * own.
+ * @property {(prior: ForceStep) => boolean} [stands] - Whether the recorded
+ * answer still holds. One that does not is replaced.
+ */
+
+/**
  * @typedef {Object} ForceRun
  * @property {ForceRequestRecord} record - The request as it was opened or
  * found.
- * @property {<T extends Record<string, unknown>>(name: string, work: () => Promise<StepAnswer>|StepAnswer) => Promise<{ result: ForceStep['result'], data: T }>} step
+ * @property {<T extends Record<string, unknown>>(name: string, work: () => Promise<StepAnswer>|StepAnswer, options?: StepOptions) => Promise<{ result: ForceStep['result'], data: T }>} step -
+ * A step may take others inside its work.
+ * @property {(error: unknown) => string|null} failedAt - The step an error
+ * came out of, the innermost one when it passed through several.
  * @property {(line: string) => void} note - A line the response and the
  * history repeat.
  * @property {() => string[]} notes
@@ -113,9 +127,12 @@ export function createForceRun(deps) {
   const notes = [...(record.notes ?? [])];
   /** @type {ForceFollow|null} */
   let follow = null;
+  /** @type {Map<unknown, string>} */
+  const failed_at = new Map();
 
   return {
     record,
+    failedAt: (error) => failed_at.get(error) ?? null,
     note(line) {
       if (!notes.includes(line)) {
         notes.push(line);
@@ -126,9 +143,13 @@ export function createForceRun(deps) {
       follow = value;
     },
     followed: () => follow,
-    async step(name, work) {
+    async step(base_name, work, { repeats = false, stands } = {}) {
+      let name = base_name;
+      for (let pass = 2; repeats && done.has(name); pass += 1) {
+        name = `${base_name} (${pass})`;
+      }
       const prior = done.get(name);
-      if (prior) {
+      if (prior && (stands?.(prior) ?? true)) {
         return {
           result: prior.result,
           data: /** @type {any} */ (prior.data ?? {})
@@ -139,15 +160,13 @@ export function createForceRun(deps) {
       try {
         answer = await work();
       } catch (error) {
-        if (!(error instanceof ForceQueued)) {
+        if (!(error instanceof ForceQueued) && !failed_at.has(error)) {
+          failed_at.set(error, name);
           deps.persist({
             step: name,
             result: 'failed',
             reason: failureReason(error)
           });
-          if (error instanceof ForceFailure) {
-            throw Object.assign(error, { step: name });
-          }
         }
         throw error;
       }

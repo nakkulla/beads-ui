@@ -533,6 +533,401 @@ describe('forced settle', () => {
     expect(queue().discard_operations['discard-1'].phase).toBe('abandoned');
   });
 
+  /**
+   * Let something come up while GitHub is read for the settle, after the first
+   * pass has cleared what stood there.
+   *
+   * @param {ReturnType<typeof waitingRow>} made
+   * @param {() => void} arise
+   */
+  function duringRead(made, arise) {
+    const { prActions } = made.att;
+    const read = prActions.confirmLanding;
+    return vi
+      .spyOn(prActions, 'confirmLanding')
+      .mockImplementationOnce(async (/** @type {string} */ bead_id) => {
+        const found = await read(bead_id);
+        arise();
+        return found;
+      });
+  }
+
+  /**
+   * @param {ReturnType<typeof waitingRow>} made
+   * @param {string} kind
+   */
+  function openConversation(made, kind) {
+    made.store.recordInteractiveSession(
+      made.workspace,
+      /** @type {any} */ (conversationRecord({ bead_id: 'UI-1', kind }))
+    );
+  }
+
+  /** @param {ReturnType<typeof waitingRow>} made */
+  function pauseAttempt({ store, workspace }) {
+    store.appendAttempt(workspace, {
+      expected_revision: store.snapshot(workspace).revision,
+      attempt: { attempt_id: 'UI-1-9', bead_id: 'UI-1' }
+    });
+    store.updateAttempt(workspace, {
+      attempt_id: 'UI-1-9',
+      patch: { status: 'paused' }
+    });
+  }
+
+  /** @param {ReturnType<typeof waitingRow>} made */
+  function queueDeployment({ store, workspace }) {
+    const { attempt_id: _own, ...record } = operationRecord();
+    store.ensureRepoOperation(
+      workspace,
+      /** @type {any} */ ({ ...record, operation_id: 'deploy-1' })
+    );
+    return store.snapshot(workspace).repo_operations['deploy-1'].attempt_id;
+  }
+
+  /** @param {ReturnType<typeof waitingRow>} made */
+  function startDeployment(made) {
+    made.store.startRepoOperation(made.workspace, {
+      operation_id: 'deploy-1',
+      attempt_id: queueDeployment(made),
+      process_identity: { pid: 500, pgid: 500, started_at: 100 },
+      log_path: '/tmp/example/deploy.log',
+      target_sha: MERGE_SHA
+    });
+  }
+
+  /** @param {ReturnType<typeof waitingRow>} made */
+  function failDiscard({ store, workspace }) {
+    store.createDiscardOperation(workspace, {
+      expected_revision: store.snapshot(workspace).revision,
+      operation: {
+        operation_id: 'discard-1',
+        bead_id: 'UI-1',
+        attempt_id: null,
+        source_snapshot: { repo: '/repo', branch: 'UI-1' }
+      }
+    });
+    store.failDiscardOperation(workspace, {
+      operation_id: 'discard-1',
+      expected_phase: 'requested',
+      reason: 'archive_failed'
+    });
+  }
+
+  /** @param {ReturnType<typeof waitingRow>} made */
+  const unsettled = (made) =>
+    Object.values(made.queue().interactive_sessions).filter(
+      (record) => record.settled_at === null
+    );
+
+  test('settles a conversation opened while GitHub was read, beside the one it already settled', async () => {
+    const made = waitingRow({
+      prs: MERGED_PR,
+      queue: {
+        interactive_sessions: {
+          'UI-1:resolve': conversationRecord({ bead_id: 'UI-1' })
+        }
+      }
+    });
+    duringRead(made, () => openConversation(made, 'inquiry'));
+
+    const answer = await made.force(ROW, 'settle');
+
+    expect(stepsOf(answer)).toEqual([
+      'clear:conversation_record → ok',
+      'confirm:landing → ok',
+      'clear:conversation_record (2) → ok',
+      'settle:pr_wait → ok'
+    ]);
+    expect(Object.keys(made.queue().interactive_sessions)).toHaveLength(2);
+    expect(unsettled(made)).toEqual([]);
+  });
+
+  test('settles a conversation opened while the Bead was being closed', async () => {
+    const made = waitingRow({ prs: MERGED_PR });
+    const close = made.bd.setStatus;
+    vi.spyOn(made.bd, 'setStatus').mockImplementationOnce(
+      async (bead_id, status) => {
+        await close(bead_id, status);
+        openConversation(made, 'resolve');
+      }
+    );
+
+    const answer = await made.force(ROW, 'settle');
+
+    expect(stepsOf(answer)).toContain('clear:conversation_record → ok');
+    expect(unsettled(made)).toEqual([]);
+  });
+
+  test('settles a conversation opened during the read of a row it only takes down', async () => {
+    const made = waitingRow();
+    duringRead(made, () => openConversation(made, 'resolve'));
+
+    const answer = await made.force(ROW, 'settle');
+
+    expect(stepsOf(answer)).toEqual([
+      'confirm:landing → unconfirmed',
+      'clear:conversation_record → ok',
+      'remove:pr_wait UI-1 → ok'
+    ]);
+    expect(unsettled(made)).toEqual([]);
+  });
+
+  test.each([
+    {
+      what: 'an attempt',
+      step: 'end:attempt UI-1-9 → ok',
+      arise: pauseAttempt
+    },
+    {
+      what: 'a waiting deployment',
+      step: 'detach:repo_operation deploy-1 → ok',
+      arise: queueDeployment
+    },
+    {
+      what: 'a discard',
+      step: 'abandon:discard discard-1 → ok',
+      arise: failDiscard
+    }
+  ])(
+    'clears $what that came up while GitHub was read',
+    async ({ step, arise }) => {
+      const made = waitingRow({ prs: MERGED_PR });
+      duringRead(made, () => arise(made));
+
+      const answer = await made.force(ROW, 'settle');
+
+      expect(stepsOf(answer)).toEqual([
+        'confirm:landing → ok',
+        step,
+        'settle:pr_wait → ok'
+      ]);
+    }
+  );
+
+  test('stands behind a deployment that started while GitHub was read', async () => {
+    const made = waitingRow({
+      prs: MERGED_PR,
+      processes: [{ pid: 500, started_at: 100 }]
+    });
+    duringRead(made, () => startDeployment(made));
+
+    const answer = await made.force(ROW, 'settle');
+
+    expect(answer).toMatchObject({
+      outcome: 'queued',
+      waiting_for: { operation_id: 'deploy-1' }
+    });
+    expect(made.queue().pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
+    expect(made.beads['UI-1'].status).toBe('resolved');
+  });
+
+  test('puts the Bead back when a deployment started while it was being closed', async () => {
+    const made = waitingRow({
+      prs: MERGED_PR,
+      processes: [{ pid: 500, started_at: 100 }]
+    });
+    const close = made.bd.setStatus;
+    vi.spyOn(made.bd, 'setStatus').mockImplementationOnce(
+      async (bead_id, status) => {
+        await close(bead_id, status);
+        startDeployment(made);
+      }
+    );
+
+    const answer = await made.force(ROW, 'settle');
+
+    expect(answer.outcome).toBe('queued');
+    expect(stepsOf(answer)).toEqual([
+      'confirm:landing → ok',
+      'restore:bead UI-1 → ok'
+    ]);
+    expect(made.beads['UI-1'].status).toBe('resolved');
+  });
+
+  test('takes the row off a shared deployment it was linked to again', async () => {
+    const shared = {
+      subjects: [
+        { bead_id: 'UI-1', merged_sha: MERGE_SHA },
+        { bead_id: 'UI-2', merged_sha: MERGE_SHA }
+      ]
+    };
+    const made = waitingRow({
+      prs: MERGED_PR,
+      queue: { repo_operations: { 'deploy-1': operationRecord(shared) } }
+    });
+    duringRead(made, () => {
+      const { attempt_id: _own, ...record } = operationRecord(shared);
+      made.store.ensureRepoOperation(
+        made.workspace,
+        /** @type {any} */ ({ ...record, operation_id: 'deploy-1' })
+      );
+    });
+
+    const answer = await made.force(ROW, 'settle');
+
+    expect(stepsOf(answer)).toEqual([
+      'detach:repo_operation deploy-1 → ok',
+      'confirm:landing → ok',
+      'detach:repo_operation deploy-1 (2) → ok',
+      'settle:pr_wait → ok'
+    ]);
+    expect(made.queue().repo_operations['deploy-1'].subjects).toMatchObject([
+      { bead_id: 'UI-2' }
+    ]);
+  });
+
+  test('names the clearing step that failed and leaves the Bead open', async () => {
+    const made = waitingRow({
+      prs: MERGED_PR,
+      processes: [{ pid: 600, started_at: 100, survives: true }]
+    });
+    duringRead(made, () => {
+      pauseAttempt(made);
+      made.store.updateAttempt(made.workspace, {
+        attempt_id: 'UI-1-9',
+        patch: {
+          status: 'running',
+          process_identity: { pid: 600, pgid: 600, started_at: 100 }
+        }
+      });
+    });
+
+    const answer = await made.force(ROW, 'settle');
+
+    expect(answer.failure).toEqual({
+      step: 'end:attempt UI-1-9',
+      reason: 'process_still_running'
+    });
+    expect(stepsOf(answer)).toEqual([
+      'confirm:landing → ok',
+      'end:attempt UI-1-9 → failed'
+    ]);
+    expect(made.beads['UI-1'].status).toBe('resolved');
+  });
+
+  test('reads the landing again after a wait when it was not confirmed before', async () => {
+    const made = waitingRow({ processes: [{ pid: 500, started_at: 100 }] });
+    duringRead(made, () => startDeployment(made));
+    const waiting = await made.force(ROW, 'settle');
+    Object.assign(made.prs[7], MERGED_PR[7]);
+    made.store.settleRepoOperation(made.workspace, {
+      operation_id: 'deploy-1',
+      attempt_id: made.queue().repo_operations['deploy-1'].attempt_id,
+      exit_code: 1,
+      signal: null
+    });
+
+    await made.handler.drain();
+
+    expect(waiting.outcome).toBe('queued');
+    expect(made.queue().done.map((row) => row.bead_id)).toEqual(['UI-1']);
+  });
+
+  /**
+   * A settle whose last write does not take, on a row an old conversation
+   * still stood on.
+   *
+   * @param {() => any} write - What the write does instead.
+   */
+  function refusedWrite(write) {
+    const made = waitingRow({
+      prs: MERGED_PR,
+      queue: {
+        interactive_sessions: {
+          'UI-1:resolve': conversationRecord({ bead_id: 'UI-1' })
+        }
+      }
+    });
+    vi.spyOn(made.store, 'forceSettlePrWait').mockImplementationOnce(write);
+    return made;
+  }
+
+  test.each([
+    [
+      'does not take',
+      () => ({ ok: false, conflict: false }),
+      'settle_not_applied'
+    ],
+    [
+      'cannot reach the disk',
+      () => {
+        throw new Error('ENOSPC: no space left on device');
+      },
+      'settle_not_saved'
+    ]
+  ])(
+    'puts the Bead back when the last write %s',
+    async (_name, write, reason) => {
+      const made = refusedWrite(write);
+
+      const answer = await made.force(ROW, 'settle');
+
+      expect(answer).toMatchObject({
+        outcome: 'failed',
+        failure: { step: 'settle:pr_wait', reason },
+        history: 'ok'
+      });
+      expect(stepsOf(answer)).toEqual([
+        'clear:conversation_record → ok',
+        'confirm:landing → ok',
+        'restore:bead UI-1 → ok',
+        'settle:pr_wait → failed'
+      ]);
+      expect(made.beads['UI-1'].status).toBe('resolved');
+      expect(made.queue().pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
+    }
+  );
+
+  test('writes the failed step and the steps before it to the history', async () => {
+    const made = refusedWrite(() => ({ ok: false, conflict: false }));
+
+    const answer = await made.force(ROW, 'settle');
+
+    const [line] = made.att.historyFeed.timeline.readTimeline('UI-1').slice(-1);
+    expect(line).toMatchObject({
+      summary: expect.stringContaining('settle:pr_wait · settle_not_applied'),
+      force: { outcome: 'failed', steps: answer.steps }
+    });
+  });
+
+  test('says so when the Bead cannot be put back either', async () => {
+    const made = refusedWrite(() => ({ ok: false, conflict: false }));
+    const write = made.bd.setStatus;
+    vi.spyOn(made.bd, 'setStatus').mockImplementation(
+      async (bead_id, status) => {
+        if (status !== 'closed') {
+          throw new Error('bd down');
+        }
+        await write(bead_id, status);
+      }
+    );
+
+    const answer = await made.force(ROW, 'settle');
+
+    expect(answer.failure).toEqual({
+      step: 'settle:pr_wait',
+      reason: 'settle_not_applied'
+    });
+    expect(answer.steps).toContainEqual({
+      step: 'restore:bead UI-1',
+      result: 'failed',
+      reason: 'bd_restore_failed'
+    });
+    expect(answer.line).toContain('Bead를 원래 상태로 되돌리지 못했습니다');
+  });
+
+  test('leaves a Bead that was already closed as it is when the write does not take', async () => {
+    const made = refusedWrite(() => ({ ok: false, conflict: false }));
+    made.beads['UI-1'].status = 'closed';
+
+    const answer = await made.force(ROW, 'settle');
+
+    expect(answer.outcome).toBe('failed');
+    expect(stepsOf(answer)).not.toContain('restore:bead UI-1 → ok');
+    expect(made.beads['UI-1'].status).toBe('closed');
+  });
+
   test('stands behind the deployment that is running for the row', async () => {
     const { force, queue } = waitingRow({
       prs: MERGED_PR,

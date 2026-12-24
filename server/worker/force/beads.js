@@ -6,7 +6,7 @@
  * @import { ForceRun } from './run.js'
  */
 import { discardOperationActive } from '../discard-phase.js';
-import { endAttempts } from './attempts.js';
+import { endAttempts, endStandingAttempts } from './attempts.js';
 import { clearConversations } from './conversations.js';
 import { abandonDiscard } from './discards.js';
 import { operationLive, waitBehindRunning, waitForTurn } from './executions.js';
@@ -57,28 +57,54 @@ export async function detachOperations(ctx, run, bead_id, options = {}) {
   );
   const coordinator = ctx.att?.repoOperationCoordinator;
   for (const [operation_id, operation] of operations) {
-    await run.step(`detach:repo_operation ${operation_id}`, async () => {
-      const others = operation.subjects.some(
-        (subject) => subject.bead_id !== bead_id
-      );
-      if (typeof coordinator?.forceDetach === 'function') {
-        const detached = await coordinator.forceDetach({
-          operation_id,
-          bead_id
-        });
-        if (!detached.ok) {
-          // Its script started between the check and the lock.
-          await waitBehindRunning(ctx, run, { operation_id });
-          throw new ForceFailure(detached.code);
+    await run.step(
+      `detach:repo_operation ${operation_id}`,
+      async () => {
+        const others = operation.subjects.some(
+          (subject) => subject.bead_id !== bead_id
+        );
+        if (typeof coordinator?.forceDetach === 'function') {
+          const detached = await coordinator.forceDetach({
+            operation_id,
+            bead_id
+          });
+          if (!detached.ok) {
+            // Its script started between the check and the lock.
+            await waitBehindRunning(ctx, run, { operation_id });
+            throw new ForceFailure(detached.code);
+          }
+        } else {
+          ctx.store.detachRepoOperation(ctx.workspace, {
+            operation_id,
+            bead_id
+          });
         }
-      } else {
-        ctx.store.detachRepoOperation(ctx.workspace, { operation_id, bead_id });
-      }
-      return others
-        ? undefined
-        : { reason: `operation_${operation.kind}_ended` };
-    });
+        return others
+          ? undefined
+          : { reason: `operation_${operation.kind}_ended` };
+      },
+      // An ended operation keeps its Bead, so it is found again without having
+      // come back; a waiting one is only found when it was linked again.
+      { repeats: options.ended !== true }
+    );
   }
+}
+
+/**
+ * Clear everything that would keep a Bead's row from being finished now
+ * (spec §2): stand behind a script that runs, then the discard, the
+ * conversations, the attempts and the waiting operations.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ */
+export async function clearTheWay(ctx, run, bead_id) {
+  await waitForTurn(ctx, run);
+  await clearDiscard(ctx, run, bead_id);
+  await clearConversations(ctx, run, bead_id);
+  await endStandingAttempts(ctx, run, bead_id);
+  await detachOperations(ctx, run, bead_id);
 }
 
 /**

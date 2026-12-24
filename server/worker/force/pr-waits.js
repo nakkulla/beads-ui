@@ -12,9 +12,8 @@
  * @import { ForceRun } from './run.js'
  */
 import { endStandingAttempts } from './attempts.js';
-import { clearDiscard, detachOperations } from './beads.js';
+import { clearDiscard, clearTheWay } from './beads.js';
 import { clearConversations } from './conversations.js';
-import { waitForTurn } from './executions.js';
 import { dropPrRow, prActionsOf, prRowOf } from './pr-rows.js';
 import { ForceFailure, within } from './run.js';
 
@@ -161,30 +160,99 @@ export async function removePr(ctx, run) {
 export async function settlePr(ctx, run) {
   const bead_id = /** @type {string} */ (ctx.bead_id);
   const actions = prActionsOf(ctx);
-  await waitForTurn(ctx, run);
-  await clearDiscard(ctx, run, bead_id);
-  await clearConversations(ctx, run, bead_id);
-  await endStandingAttempts(ctx, run, bead_id);
-  await detachOperations(ctx, run, bead_id);
-  const landing = await run.step('confirm:landing', async () => {
-    const found = await actions.confirmLanding(bead_id);
-    return found.ok
-      ? { data: { merge_sha: found.merge_sha } }
-      : { result: 'unconfirmed', reason: found.reason };
-  });
-  if (typeof landing.data.merge_sha === 'string') {
+  await clearTheWay(ctx, run, bead_id);
+  const landing = await run.step(
+    'confirm:landing',
+    async () => {
+      const found = await actions.confirmLanding(bead_id);
+      return found.ok
+        ? { data: { merge_sha: found.merge_sha } }
+        : { result: 'unconfirmed', reason: found.reason };
+    },
+    // What could not be confirmed before a wait may be confirmed after it.
+    { stands: (prior) => prior.result === 'ok' }
+  );
+  const { merge_sha } = landing.data;
+  if (typeof merge_sha === 'string') {
     await run.step('settle:pr_wait', async () => {
-      const done = await actions.finishLanded(bead_id, landing.data.merge_sha);
-      if (!done.ok) {
-        throw new ForceFailure(done.reason);
+      const slot = await actions.withActionSlot(bead_id, () =>
+        finishRow(ctx, run, bead_id, merge_sha)
+      );
+      if (!slot.ok) {
+        throw new ForceFailure(slot.reason);
       }
     });
     return;
   }
+  // Reading GitHub took a moment, in which something new may have come up.
+  await clearTheWay(ctx, run, bead_id);
   run.note(
     '병합과 base 반영이 확인되지 않아 행만 내리고 Bead는 열어 두었습니다'
   );
   await removePr(ctx, run);
+}
+
+/**
+ * Close the Bead and move its row to `done`, with the Bead's action slot held
+ * so no cleanup or merge acts on the row meanwhile.
+ *
+ * The way is cleared again on both sides of the close. Before it, so a request
+ * that has to wait or fails here never touched the Bead. After it, because the
+ * close takes a moment too: with nothing left to clear, no other work comes
+ * between that pass and the write. A Bead closed for a row that then stays is
+ * put back, or it would read as finished beside an unfinished row.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ * @param {string} merge_sha
+ */
+async function finishRow(ctx, run, bead_id, merge_sha) {
+  const actions = prActionsOf(ctx);
+  await clearTheWay(ctx, run, bead_id);
+  const closed = await actions.closeLanded(bead_id);
+  if (!closed.ok) {
+    throw new ForceFailure(closed.reason);
+  }
+  try {
+    await clearTheWay(ctx, run, bead_id);
+    const landed = actions.settleLanded(bead_id, merge_sha);
+    if (!landed.ok) {
+      throw new ForceFailure(landed.reason);
+    }
+  } catch (error) {
+    if (closed.wrote) {
+      await restoreBead(ctx, run, bead_id, closed.prior_status);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Put a Bead this request closed back to what it was. A Bead that stays closed
+ * is said in the steps and in the line; the failure that led here stays the
+ * request's own.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ * @param {string|null} status
+ */
+async function restoreBead(ctx, run, bead_id, status) {
+  try {
+    await run.step(
+      `restore:bead ${bead_id}`,
+      async () => {
+        if (!(await prActionsOf(ctx).restoreStatus(bead_id, status))) {
+          throw new ForceFailure('bd_restore_failed');
+        }
+        return { reason: String(status) };
+      },
+      { repeats: true }
+    );
+  } catch {
+    run.note('Bead를 원래 상태로 되돌리지 못했습니다');
+  }
 }
 
 /**

@@ -25,9 +25,13 @@ export async function clearConversations(ctx, run, bead_id) {
   if (keys.length === 0) {
     return;
   }
-  await run.step('clear:conversation_record', () => {
-    ctx.store.forceSettleConversations(ctx.workspace, keys);
-  });
+  await run.step(
+    'clear:conversation_record',
+    () => {
+      ctx.store.forceSettleConversations(ctx.workspace, keys);
+    },
+    { repeats: true }
+  );
 }
 
 /**

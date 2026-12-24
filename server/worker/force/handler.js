@@ -305,15 +305,12 @@ export function createForceHandler(deps) {
       if (!(error instanceof ForceFailure)) {
         log('force %s failed for %s: %o', name, workspace, error);
       }
-      const failed = recordOf(request_id)
-        ?.steps.filter((item) => item.result === 'failed')
-        .at(-1);
       return finish(
         request_id,
         {
           outcome: 'failed',
           failure: {
-            step: failed?.step ?? name,
+            step: run.failedAt(error) ?? name,
             reason: failureReason(error)
           },
           notes: run.notes()

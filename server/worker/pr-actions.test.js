@@ -11514,15 +11514,20 @@ describe('[완료로 내리기] — a merged row ends on a person’s confirmati
     const h = makeSettle();
     h.bd.readStatus.mockResolvedValueOnce('resolved');
 
-    await h.actions.finishLanded(BEAD, MERGED);
+    const closed = await h.actions.closeLanded(BEAD);
 
+    expect(closed).toEqual({
+      ok: true,
+      wrote: true,
+      prior_status: 'resolved'
+    });
     expect(h.calls).toContain(`bd:setStatus:${BEAD}:closed`);
   });
 
   test('leaves the worktree and branch untouched', async () => {
     const h = makeSettle();
 
-    const result = await h.actions.finishLanded(BEAD, MERGED);
+    const result = h.actions.settleLanded(BEAD, MERGED);
 
     expect(result).toEqual({ ok: true });
     expect(

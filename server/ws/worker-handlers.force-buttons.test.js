@@ -157,7 +157,15 @@ const failedDeploy = (fields) => ({
 describe('[완료로 내리기]', () => {
   const landed = {
     confirmLanding: async () => ({ ok: true, merge_sha: MERGED }),
-    finishLanded: async () => ({ ok: true })
+    withActionSlot: async (
+      /** @type {string} */ _bead_id,
+      /** @type {() => Promise<void>} */ work
+    ) => {
+      await work();
+      return { ok: true };
+    },
+    closeLanded: async () => ({ ok: true, wrote: false }),
+    settleLanded: () => ({ ok: true })
   };
 
   test('finishes a row whose attempt is still running and says so', async () => {
@@ -312,7 +320,7 @@ describe('[완료로 내리기]', () => {
       {
         prActions: {
           ...landed,
-          finishLanded: async () => ({ ok: false, reason: 'bd_close_failed' })
+          closeLanded: async () => ({ ok: false, reason: 'bd_close_failed' })
         }
       }
     );

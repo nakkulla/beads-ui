@@ -7691,45 +7691,102 @@ export function createPrActions(deps) {
   }
 
   /**
-   * Finish a row whose landing {@link confirmLanding} just proved: close the
-   * Bead and move the row to `done`.
+   * Do `work` with a Bead's action slot held, so no cleanup or merge of the
+   * Worker acts on its row meanwhile.
    *
    * @param {string} bead_id
-   * @param {string} merge_sha
+   * @param {() => Promise<void>} work
    * @returns {Promise<{ ok: true }|{ ok: false, reason: string }>}
    */
-  async function finishLanded(bead_id, merge_sha) {
+  async function withActionSlot(bead_id, work) {
     if (!(await takeSlot(bead_id))) {
       return { ok: false, reason: 'action_in_flight' };
     }
     try {
-      let status;
-      try {
-        status = await deps.bd.readStatus(bead_id);
-      } catch (error) {
-        log('settle bead read failed for %s: %o', bead_id, error);
-        return { ok: false, reason: 'bd_read_failed' };
-      }
-      if (status !== 'closed' && !(await closeBead(bead_id)).ok) {
-        return { ok: false, reason: 'bd_close_failed' };
-      }
-      const hold_ctx = {
-        workspace,
-        store: deps.store,
-        timeline: deps.timeline,
-        now: deps.now || Date.now,
-        log
-      };
-      const github_hold = queuedGithubHold(hold_ctx, bead_id);
-      deps.store.forceSettlePrWait(workspace, { bead_id, merge_sha });
-      endGithubHold(hold_ctx, bead_id, github_hold);
-      external?.drop?.(workspace, bead_id);
-      notifyChanged(workspace);
-      requestQueueTick();
+      await work();
       return { ok: true };
     } finally {
       in_flight.delete(bead_id);
     }
+  }
+
+  /**
+   * Close the Bead of a landing {@link confirmLanding} just proved. `wrote`
+   * says whether this call closed it, and `prior_status` what it was, for
+   * {@link restoreStatus} when its row then stays.
+   *
+   * @param {string} bead_id
+   * @returns {Promise<{ ok: true, wrote: boolean, prior_status: string|null }|{ ok: false, reason: string }>}
+   */
+  async function closeLanded(bead_id) {
+    /** @type {string|null} */
+    let prior_status;
+    try {
+      prior_status = (await deps.bd.readStatus(bead_id)) ?? null;
+    } catch (error) {
+      log('settle bead read failed for %s: %o', bead_id, error);
+      return { ok: false, reason: 'bd_read_failed' };
+    }
+    if (prior_status === 'closed') {
+      return { ok: true, wrote: false, prior_status };
+    }
+    return (await closeBead(bead_id)).ok
+      ? { ok: true, wrote: true, prior_status }
+      : { ok: false, reason: 'bd_close_failed' };
+  }
+
+  /**
+   * Put a Bead back to `status`, with a confirming readback.
+   *
+   * @param {string} bead_id
+   * @param {string|null} status - Null when it could not be read before.
+   * @returns {Promise<boolean>}
+   */
+  async function restoreStatus(bead_id, status) {
+    if (status === null) {
+      return false;
+    }
+    try {
+      await deps.bd.setStatus(bead_id, status);
+      return (await deps.bd.readStatus(bead_id)) === status;
+    } catch (error) {
+      log('bd restore failed for %s: %o', bead_id, error);
+      return false;
+    }
+  }
+
+  /**
+   * Move the row of a landed and closed Bead to `done`. Nothing else is told
+   * before the write is in, so a write that does not take changes nothing.
+   *
+   * @param {string} bead_id
+   * @param {string} merge_sha
+   * @returns {{ ok: true }|{ ok: false, reason: string }}
+   */
+  function settleLanded(bead_id, merge_sha) {
+    const hold_ctx = {
+      workspace,
+      store: deps.store,
+      timeline: deps.timeline,
+      now: deps.now || Date.now,
+      log
+    };
+    const github_hold = queuedGithubHold(hold_ctx, bead_id);
+    let settled;
+    try {
+      settled = deps.store.forceSettlePrWait(workspace, { bead_id, merge_sha });
+    } catch (error) {
+      log('settle write failed for %s: %o', bead_id, error);
+      return { ok: false, reason: 'settle_not_saved' };
+    }
+    if (!settled.ok) {
+      return { ok: false, reason: 'settle_not_applied' };
+    }
+    endGithubHold(hold_ctx, bead_id, github_hold);
+    external?.drop?.(workspace, bead_id);
+    notifyChanged(workspace);
+    requestQueueTick();
+    return { ok: true };
   }
 
   return {
@@ -7738,7 +7795,10 @@ export function createPrActions(deps) {
     forceMergeTarget,
     waiveReview,
     confirmLanding,
-    finishLanded,
+    withActionSlot,
+    closeLanded,
+    restoreStatus,
+    settleLanded,
     forceCleanup,
     stopOnForcedFailure,
     rejudgeAcceptances,
