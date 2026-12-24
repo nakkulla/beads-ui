@@ -9,7 +9,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { removeTempDir } from '../../../test/remove-temp-dir.js';
 import { createBeadTimeline } from '../bead-timeline.js';
 import { createHistoryFeed } from '../history-feed.js';
 import { createProviderHoldStore } from '../provider-holds.js';
@@ -22,6 +21,22 @@ export const SESSION = {
   session_ref: 'claude:person-session@host'
 };
 export const CLICK = { kind: 'click' };
+
+/**
+ * Remove a fixture's folder, also while a late write still lands in it. The
+ * fixtures ship with the package and `test/` does not, so they cannot use the
+ * helper the tests have.
+ *
+ * @param {string} dir
+ */
+export function removeFixtureDir(dir) {
+  fs.rmSync(dir, {
+    recursive: true,
+    force: true,
+    maxRetries: 3,
+    retryDelay: 100
+  });
+}
 
 /**
  * @param {{ queue?: Record<string, unknown>, attachment?: (store: any) => any, runtime?: any, ports?: any, now?: () => number }} [options]
@@ -98,7 +113,7 @@ export function createForceFixture(options = {}) {
     file,
     ...start(),
     restart: start,
-    dispose: () => removeTempDir(dir)
+    dispose: () => removeFixtureDir(dir)
   };
 }
 

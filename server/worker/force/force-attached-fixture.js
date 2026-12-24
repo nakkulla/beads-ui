@@ -11,14 +11,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { vi } from 'vitest';
-import { removeTempDir } from '../../../test/remove-temp-dir.js';
 import { createAccountCatalog } from '../account-catalog.js';
 import { createWorkerAttachment } from '../attach.js';
 import { createProcessController } from '../process-controller.js';
 import { createRepoOperationRunner } from '../repo-operation-runner.js';
 import { createWorkerRuntime } from '../runtime.js';
 import { queueFilePath } from '../state-paths.js';
-import { SESSION } from './force-fixture.js';
+import { SESSION, removeFixtureDir } from './force-fixture.js';
 import { createForceHandler } from './handler.js';
 
 /**
@@ -437,7 +436,7 @@ export function createAttachedForceFixture(input = {}) {
         att.noticeOwner?.stop();
       }
       vi.unstubAllEnvs();
-      removeTempDir(dir);
+      removeFixtureDir(dir);
     }
   };
 }
