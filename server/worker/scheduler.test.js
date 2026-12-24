@@ -2997,6 +2997,10 @@ function retainedTransport(outcome = 'lost') {
     if (op === 'observe') {
       return { ok: true, current: { ...screen } };
     }
+    if (op === 'status' && !body.request_id) {
+      // A window the hub cannot read, and no person's close on record.
+      return { ok: true, outcome: 'unknown', reason: 'ended' };
+    }
     const row = readHubRecord(
       hubAttemptDirectory(WS, body.attempt_id),
       'control.json',
@@ -59426,6 +59430,19 @@ describe('session lane (UI-lbm5)', () => {
     });
     let quiet = false;
     const actions = /** @type {string[]} */ ([]);
+    /**
+     * The hub once it cannot read the window: how often it was asked who
+     * closed it, what it says about that, and the requests that came too late.
+     *
+     * @type {{ window: boolean, down: boolean, closed_by: string|null, asked: number, late: string[] }}
+     */
+    const lost = {
+      window: false,
+      down: false,
+      closed_by: null,
+      asked: 0,
+      late: []
+    };
     const screen = /** @type {any} */ ({
       owner: [42, 77000000],
       generation: 8,
@@ -59448,6 +59465,27 @@ describe('session lane (UI-lbm5)', () => {
       }
       if (op === 'declaration') {
         return { ok: true, protocol: 'v1', participation: 'valid' };
+      }
+      if (lost.window) {
+        lost.asked += op === 'status' ? 1 : 0;
+        if (lost.down) {
+          throw new Error('hub is down');
+        }
+        const acts = !['inspect', 'status', 'observe'].includes(op);
+        if (acts) {
+          lost.late.push(op);
+        }
+        return {
+          ok: true,
+          version: 1,
+          request_id: body.request_id ?? null,
+          outcome: acts ? 'refused' : 'unknown',
+          reason: 'ended',
+          ...(acts ? { operation: op } : {}),
+          ...(op === 'status' && lost.closed_by
+            ? { closed_by: lost.closed_by }
+            : {})
+        };
       }
       if (op === 'inspect') {
         return {
@@ -59529,6 +59567,7 @@ describe('session lane (UI-lbm5)', () => {
       dir,
       actions,
       screen,
+      lost,
       ensure,
       idle() {
         quiet = true;
@@ -61262,6 +61301,660 @@ else:
         });
         expect(readHubRecord(dir, 'gone.json', attempt_id)).toBeNull();
       });
+    });
+
+    describe('closed from outside', () => {
+      /** @typedef {Awaited<ReturnType<typeof stopped>>} Stopped */
+
+      /**
+       * The window goes away and the hub says who closed it. A receipt leaves
+       * its bootstrap alive in the group until it is released.
+       *
+       * @param {Pick<Stopped, 'env'|'dir'|'lost'|'attempt_id'>} s
+       * @param {{ closed_by?: string|null, receipt?: Record<string, any> }} [how]
+       */
+      function closeWindow(s, { closed_by = null, receipt } = {}) {
+        const owner = readHubRecord(s.dir, 'owner.json', s.attempt_id);
+        const seen = windowGone(s.env);
+        s.lost.window = true;
+        s.lost.closed_by = closed_by;
+        if (receipt) {
+          writeHubRecord(s.dir, 'exit.json', {
+            ...owner,
+            at: 1000,
+            ...receipt
+          });
+        }
+        return {
+          ...seen,
+          /** The bootstrap outlives its runner and waits for the release. */
+          waiting() {
+            const members = vi
+              .spyOn(watchdog, 'groupMembers')
+              .mockReturnValue([]);
+            onTestFinished(() => members.mockRestore());
+            seen.group.mockReturnValue(true);
+            seen.inspect.mockReturnValue({
+              ok: true,
+              alive: true,
+              started_at: owner.bootstrap_started_at
+            });
+          },
+          released() {
+            seen.group.mockReturnValue(false);
+            seen.inspect.mockReturnValue({ ok: true, alive: false });
+          }
+        };
+      }
+
+      /**
+       * A finished issue whose window still stands, with `control` over the
+       * record of its delivery wait.
+       *
+       * @param {'pr'|'deployment'} wait
+       * @param {Record<string, any>} [control]
+       */
+      async function delivered(wait, control = {}) {
+        const s = await stopped();
+        const patch = { status: 'done', finished_at: 2000 };
+        const target = { bead_id: 'S1', attempt_id: s.attempt_id };
+        if (control.close_reason === 'completed') {
+          s.env.store.moveToDone(WS, { ...target, patch });
+        } else if (wait === 'pr') {
+          s.env.store.moveToPrWait(WS, { ...target, patch });
+        } else {
+          s.env.store.updateAttempt(WS, {
+            attempt_id: s.attempt_id,
+            patch: {
+              status: 'waiting',
+              cause: 'landing_deploy_wait',
+              quickfix_lane: true
+            }
+          });
+        }
+        s.rewrite((row) => {
+          delete row.fixes;
+          Object.assign(row, { wait, position: wait, reason: wait }, control);
+        });
+        const { phase, reason } = s.control();
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { continuity: { phase, slot: false, reason, wait } }
+        });
+        return s;
+      }
+
+      /** What a close the hub refused leaves behind, as measured. */
+      const REFUSED_CLOSE = {
+        phase: 'closing',
+        close_reason: 'completed',
+        paused: true,
+        slot: null,
+        authorized: false,
+        request: null,
+        last_request: { operation: 'close', outcome: 'refused' },
+        refused: {
+          operation: 'close',
+          turn: 'first',
+          cursor: 50,
+          reason: 'target_changed'
+        },
+        reason: 'target_changed'
+      };
+      const RECEIPT = { code: 0, signal: null };
+
+      test.each([
+        ['pr', undefined],
+        ['deployment', undefined],
+        ['pr', RECEIPT]
+      ])(
+        'settles a finished window closed outside as closed (%s, receipt %j)',
+        async (wait, receipt) => {
+          const s = await delivered(
+            /** @type {'pr'|'deployment'} */ (wait),
+            REFUSED_CLOSE
+          );
+          closeWindow(s, { receipt });
+
+          await s.pass();
+
+          expect(s.control()).toMatchObject({
+            active: false,
+            phase: 'closed',
+            slot: null
+          });
+          expect(s.attempt()).toMatchObject({
+            status: 'done',
+            hub_phase: 'closed',
+            continuity: { phase: 'closed', wait }
+          });
+          expect(s.env.laneRecord('S1')).toBeUndefined();
+          expect(s.lost.asked).toBe(0);
+          expect(s.env.launcher.launch).toHaveBeenCalledTimes(1);
+        }
+      );
+
+      test('releases the bootstrap a finished window left before it settles as closed', async () => {
+        const s = await delivered('pr', REFUSED_CLOSE);
+        const left = closeWindow(s, { receipt: RECEIPT });
+        left.waiting();
+
+        await s.pass();
+        const during = [s.control().phase, s.attempt().hub_phase];
+        const release = readHubRecord(s.dir, 'release.json', s.attempt_id);
+        left.released();
+        await s.pass();
+
+        expect(during).toEqual(['closing', 'live']);
+        expect(release).not.toBeNull();
+        expect(s.control().phase).toBe('closed');
+        expect(s.attempt().hub_phase).toBe('closed');
+      });
+
+      test('settles a finished window whose reserved close was still pausing', async () => {
+        const s = await delivered('pr', { ...REFUSED_CLOSE, phase: 'pausing' });
+        closeWindow(s);
+
+        await s.pass();
+
+        expect(s.control()).toMatchObject({ active: false, phase: 'closed' });
+        expect(s.attempt().hub_phase).toBe('closed');
+      });
+
+      /**
+       * One fact the proof of a gone window cannot do without.
+       *
+       * @param {Pick<Stopped, 'env'>} s
+       * @param {ReturnType<typeof closeWindow>} seen
+       * @param {string} left
+       */
+      function leave(s, seen, left) {
+        if (left === 'a live process group') {
+          seen.group.mockReturnValue(true);
+        } else if (left === 'an unreadable bootstrap') {
+          seen.inspect.mockReturnValue({ ok: false, reason: 'ps_failed' });
+        } else if (left === 'an unreadable pane') {
+          s.env.launcher.paneAlive.mockResolvedValue(
+            /** @type {any} */ ('unknown')
+          );
+        } else {
+          s.env.panes.ok = false;
+        }
+      }
+      const LEFT = [
+        'a live process group',
+        'an unreadable bootstrap',
+        'an unreadable pane',
+        'an unreadable listing'
+      ];
+
+      test.each(LEFT)('keeps a finished window with %s', async (left) => {
+        const s = await delivered('pr', REFUSED_CLOSE);
+        leave(s, closeWindow(s), left);
+
+        await s.pass();
+        await s.pass();
+
+        expect(s.control()).toMatchObject({ active: true, phase: 'closing' });
+        expect(s.attempt()).toMatchObject({
+          status: 'done',
+          hub_phase: 'live'
+        });
+      });
+
+      test.each(
+        /** @type {const} */ ([
+          ['pr', 'waiting'],
+          ['pr', 'conversation'],
+          ['deployment', 'waiting']
+        ])
+      )(
+        'keeps the PR wait while settling its closed window (%s, %s)',
+        async (wait, phase) => {
+          const s = await delivered(wait, { phase });
+          const before = s.attempt();
+          closeWindow(s);
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: before.status,
+            cause: before.cause,
+            hub_phase: 'closed',
+            continuity: { phase, wait }
+          });
+          expect(
+            s.env.store.snapshot(WS).pr_wait.map((row) => row.bead_id)
+          ).toEqual(wait === 'pr' ? ['S1'] : []);
+          expect(s.lost.asked).toBe(0);
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      test.each(LEFT)('keeps the window of a PR wait with %s', async (left) => {
+        const s = await delivered('pr');
+        leave(s, closeWindow(s), left);
+
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'done',
+          hub_phase: 'live'
+        });
+        expect(readHubRecord(s.dir, 'gone.json', s.attempt_id)).toBeNull();
+      });
+
+      test.each([
+        ['nobody closed in its delivery wait', 'waiting', 'deployment', null],
+        ['the user closed at work', 'work', null, 'user']
+      ])(
+        'settles the finished issue of a running window %s as finished',
+        async (_label, phase, wait, closed_by) => {
+          /** @type {any} */
+          let env = null;
+          const settle = vi.fn(async (/** @type {any} */ input) => {
+            env.store.moveToDone(WS, {
+              ...input,
+              patch: { status: 'done', finished_at: 3000 }
+            });
+            return { ok: true };
+          });
+          const s = await stopped({ seams: { quickfixLanding: { settle } } });
+          env = s.env;
+          s.rewrite((row) => {
+            delete row.fixes;
+            Object.assign(row, { phase, wait });
+          });
+          const read = env.bd.readIssue;
+          env.bd.readIssue = async (/** @type {string} */ id) => ({
+            ...(await read(id)),
+            status: 'closed',
+            close_reason: 'refuted: 이미 고쳐짐'
+          });
+          closeWindow(s, { closed_by });
+
+          await s.pass();
+
+          expect(settle).toHaveBeenCalledOnce();
+          expect(s.attempt()).toMatchObject({
+            status: 'done',
+            hub_phase: 'closed'
+          });
+        }
+      );
+
+      test.each(['no delivery', 'an unreadable issue'])(
+        'keeps a running delivery wait with %s in recovery',
+        async (found) => {
+          const s = await stopped();
+          s.rewrite((row) => {
+            delete row.fixes;
+            row.wait = 'deployment';
+          });
+          if (found === 'an unreadable issue') {
+            s.env.bd.readIssue = async () => {
+              throw new Error('bd is down');
+            };
+          }
+          closeWindow(s);
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait'
+          });
+          expect(readHubRecord(s.dir, 'gone.json', s.attempt_id)).toBeNull();
+        }
+      );
+
+      /** The record of each phase in which a window should not go away. */
+      const WORKING = {
+        work: {},
+        conversation: {
+          phase: 'conversation',
+          slot: null,
+          authorized: false,
+          return_to: 'conversation',
+          round: 1,
+          question_id: 'q',
+          question_state: 'open',
+          event_id: 'asked',
+          fingerprint: 'fp',
+          choices: ['yes', 'no']
+        },
+        pausing: { phase: 'pausing', paused: true, authorized: false },
+        resuming: {
+          phase: 'resuming',
+          authorized: true,
+          owner_verified: true,
+          pending_resume: 'result',
+          request: { operation: 'resume', request_id: 'r1', text: '이어가기' }
+        }
+      };
+      const PHASES = /** @type {(keyof typeof WORKING)[]} */ (
+        Object.keys(WORKING)
+      );
+
+      /**
+       * An attempt in the middle of `phase`, beside an issue queued for the
+       * only slot. The record is all a restarted server has of it.
+       *
+       * @param {keyof typeof WORKING} phase
+       * @param {Record<string, any>} [control]
+       * @param {boolean} [human]
+       */
+      async function working(phase, control = {}, human = false) {
+        const lane = await continuousLane(human, true);
+        const { env, attempt_id, dir } = lane;
+        const row = {
+          ...readHubRecord(dir, 'control.json', attempt_id),
+          ...lane.screen,
+          pane: 'w1:p7',
+          socket: 'socket',
+          terminal: 'original',
+          ...WORKING[phase],
+          ...control
+        };
+        writeHubRecord(dir, 'control.json', row);
+        env.store.updateAttempt(WS, {
+          attempt_id,
+          patch: {
+            continuity: {
+              phase: row.phase,
+              slot: !!row.slot,
+              ...(row.question_id ? { question: true } : {})
+            }
+          }
+        });
+        return {
+          ...lane,
+          control: () => readHubRecord(dir, 'control.json', attempt_id),
+          attempt: () => env.store.snapshot(WS).attempts[attempt_id],
+          pass: () => env.scheduler.reconcileInteractiveSessions(WS),
+          children: () =>
+            Object.values(env.store.snapshot(WS).attempts).filter(
+              (attempt) => attempt.resumed_from === attempt_id
+            )
+        };
+      }
+
+      /** @param {Awaited<ReturnType<typeof working>>} s */
+      function expectParked(s) {
+        expect(s.control()).toMatchObject({
+          phase: 'paused',
+          slot: null,
+          authorized: false,
+          request: null,
+          pending_resume: null,
+          question_id: null
+        });
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          cause: null,
+          hub_phase: 'closed',
+          finished_at: expect.any(Number),
+          continuity: { phase: 'paused', slot: false }
+        });
+        expect(s.attempt().retry ?? null).toBeNull();
+        expect(s.children()).toEqual([]);
+        expect([s.actions, s.lost.late]).toEqual([[], []]);
+      }
+
+      test.each(
+        PHASES.flatMap((phase) => [
+          { phase, human: false, receipt: undefined },
+          { phase, human: true, receipt: undefined },
+          { phase, human: false, receipt: { code: null, signal: 'SIGHUP' } }
+        ])
+      )(
+        'parks an attempt whose window the user closed ($phase, human $human, receipt $receipt)',
+        async ({ phase, human, receipt }) => {
+          const s = await working(phase, {}, human);
+          closeWindow(s, { closed_by: 'user', receipt });
+
+          await s.pass();
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          expectParked(s);
+          expect(s.env.laneAttempt('S2')?.status).toBe('running');
+          expect(s.env.worktree.remove).not.toHaveBeenCalled();
+          s.env.store.setSlots(WS, {
+            slots: 2,
+            expected_revision: s.env.store.snapshot(WS).revision
+          });
+          const result = await s.env.scheduler.resume(WS, s.attempt_id, person);
+          expect(result.ok).toBe(true);
+          expect(s.children()).toMatchObject([
+            { session_id: s.attempt().session_id }
+          ]);
+        }
+      );
+
+      test('parks a window the user closed once the bootstrap it left is released', async () => {
+        const s = await working('work');
+        const left = closeWindow(s, { closed_by: 'user', receipt: RECEIPT });
+        left.waiting();
+
+        await s.pass();
+        const during = s.attempt().status;
+        left.released();
+        await s.pass();
+
+        expect(during).toBe('paused');
+        expectParked(s);
+      });
+
+      test('keeps an attempt the user closed until its issue can be read', async () => {
+        const s = await working('work');
+        const read = s.env.bd.readIssue;
+        s.env.bd.readIssue = async () => {
+          throw new Error('bd is down');
+        };
+        closeWindow(s, { closed_by: 'user' });
+
+        await s.pass();
+        const held = s.attempt();
+        const receipt = readHubRecord(s.dir, 'gone.json', s.attempt_id);
+        s.env.bd.readIssue = read;
+        await s.pass();
+
+        expect(held).toMatchObject({
+          status: 'running',
+          hub_phase: 'recovery_wait'
+        });
+        expect(receipt).toBeNull();
+        expectParked(s);
+      });
+
+      test('ends the limit question of an attempt the user closed, so no quota reset continues it', async () => {
+        const s = await working('conversation');
+        const question = {
+          session_id: s.attempt().session_id || '',
+          q: '0abc1234',
+          launch: 'review-1',
+          text: '한도',
+          at: 1000
+        };
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { leaf_limit_question: question }
+        });
+        closeWindow(s, { closed_by: 'user' });
+
+        await s.pass();
+
+        expectParked(s);
+        expect(s.attempt().leaf_limit_question).toBeNull();
+      });
+
+      test.each(
+        PHASES.flatMap((phase) => [
+          [phase, 'an unconfirmed close', undefined],
+          [phase, 'a failed lookup', undefined],
+          [phase, 'an unconfirmed close', RECEIPT],
+          [phase, 'a failed lookup', RECEIPT]
+        ])
+      )(
+        'protects an attempt in %s with %s until the close is confirmed (receipt %j)',
+        async (phase, answer, receipt) => {
+          const s = await working(/** @type {keyof typeof WORKING} */ (phase));
+          closeWindow(s, {
+            closed_by: 'unconfirmed',
+            receipt: /** @type {any} */ (receipt)
+          });
+          s.lost.down = answer === 'a failed lookup';
+
+          await s.pass();
+          await s.pass();
+          const held = s.attempt();
+          const launched = s.env.launcher.launch.mock.calls.length;
+          Object.assign(s.lost, { down: false, closed_by: 'user' });
+          await s.pass();
+
+          expect(held).toMatchObject({
+            status: 'running',
+            finished_at: null,
+            hub_phase: 'recovery_wait'
+          });
+          expect(launched).toBe(1);
+          expectParked(s);
+        }
+      );
+
+      test.each(LEFT)(
+        'protects an attempt the user closed with %s',
+        async (left) => {
+          const s = await working('work');
+          leave(s, closeWindow(s, { closed_by: 'user' }), left);
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait',
+            continuity: { phase: 'work', slot: true }
+          });
+          expect(s.env.laneAttempt('S2')).toBeUndefined();
+          // An unreadable listing does not say the window is gone.
+          expect(s.lost.asked).toBe(left === 'an unreadable listing' ? 0 : 2);
+        }
+      );
+
+      test("still carries a person's resume to a new window when nobody closed the first", async () => {
+        const s = await stopped();
+        s.ensure.mockImplementationOnce(async () => {
+          closeWindow(s);
+          return { claimed: true };
+        });
+        await s.env.scheduler.resume(WS, s.attempt_id, {
+          ...person,
+          stop_id: s.stop_id
+        });
+
+        await s.pass();
+        await s.env.scheduler.tick(WS);
+
+        expect(s.lost.late).toEqual(['resume']);
+        expect(s.children()).toHaveLength(1);
+      });
+
+      test.each(PHASES)(
+        'leaves a %s window nobody closed in its own recovery',
+        async (phase) => {
+          const s = await working(phase);
+          closeWindow(s);
+          const { phase: before } = s.control();
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait',
+            hub_recovery_reason: 'pane_gone'
+          });
+          expect(s.control().phase).toBe(before);
+        }
+      );
+
+      test.each(PHASES)(
+        'retries a %s attempt nobody closed as before',
+        async (phase) => {
+          const s = await working(phase);
+          closeWindow(s, { receipt: { code: 1, signal: null } });
+
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'retry_wait',
+            hub_phase: 'closed'
+          });
+        }
+      );
+
+      test.each(['a handoff', "a person's resume"])(
+        'drops %s that found the window already closed by the user',
+        async (kind) => {
+          const s = await stopped();
+          s.ensure.mockImplementationOnce(async () => {
+            closeWindow(s, { closed_by: 'user' });
+            return { claimed: true };
+          });
+          if (kind === 'a handoff') {
+            s.links.set('S9', 'closed');
+            await s.pass();
+          } else {
+            await s.env.scheduler.resume(WS, s.attempt_id, {
+              ...person,
+              stop_id: s.stop_id
+            });
+          }
+          const late = [...s.lost.late];
+
+          await s.pass();
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          expect(late).toEqual(['resume']);
+          expect(s.lost.late).toEqual(late);
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            hub_phase: 'closed',
+            continuity: { phase: 'paused', slot: false }
+          });
+          expect(s.attempt().resume_reserved ?? null).toBeNull();
+          expect(s.children()).toEqual([]);
+          expect(s.env.launcher.launch).toHaveBeenCalledTimes(1);
+        }
+      );
+
+      test.each([
+        ['closing', null],
+        ['pausing', 'user']
+      ])(
+        'withdraws an attempt being taken down in %s when its window closes',
+        async (phase, closed_by) => {
+          const s = await working('pausing', {
+            phase,
+            close_reason: 'removed'
+          });
+          closeWindow(s, { closed_by });
+
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            withdrawn: { from_status: expect.any(String) },
+            hub_phase: 'closed'
+          });
+          expect(s.children()).toEqual([]);
+        }
+      );
     });
 
     describe('a person reserved to continue', () => {

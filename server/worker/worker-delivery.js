@@ -630,13 +630,35 @@ export function createWorkerDelivery(deps) {
     });
     return refreshing;
   }
+  /**
+   * What names one answer to an event: Discord's own reply, or the receipt the
+   * hub gave a Telegram answer. Every response repeats it.
+   *
+   * @param {any} data
+   * @returns {Record<string, any>}
+   */
+  function replyName({ event_id, reply_id, channel, receipt }) {
+    return channel === 'telegram'
+      ? { event_id, channel, receipt }
+      : { event_id, reply_id };
+  }
+  /**
+   * The reference the hub checks before it sends the answer.
+   *
+   * @param {any} data
+   */
+  function replyEvidence({ event_id, reply_id, channel, receipt }) {
+    return channel === 'telegram'
+      ? 'telegram:' + receipt
+      : event_id + ':' + reply_id;
+  }
   /** @param {any} data */
   function replyFile(data) {
     return path.join(
       workspaceStateDir(root_dir),
       'worker-replies',
       createHash('sha256')
-        .update(JSON.stringify([data.event_id, data.reply_id]))
+        .update(JSON.stringify(Object.values(replyName(data))))
         .digest('hex')
     );
   }
@@ -659,7 +681,9 @@ export function createWorkerDelivery(deps) {
       'message_id',
       'thread_id',
       'user_id',
-      'text'
+      'text',
+      // Receipts of Discord replies on disk keep the digest they were given.
+      ...(data.channel === 'telegram' ? ['channel', 'receipt'] : [])
     ];
     return createHash('sha256')
       .update(JSON.stringify(fields.map((key) => data[key] ?? null)))
@@ -667,6 +691,7 @@ export function createWorkerDelivery(deps) {
   }
   /** @param {any} data */
   function replyStatus(data) {
+    const name = replyName(data);
     const file = replyFile(data);
     const receipt = privateRecord(file);
     if (
@@ -674,56 +699,42 @@ export function createWorkerDelivery(deps) {
       data.text !== undefined &&
       receipt.binding !== replyIdentity(data)
     ) {
-      return {
-        event_id: data.event_id,
-        reply_id: data.reply_id,
-        accepted: false
-      };
+      return { ...name, accepted: false };
     }
-    if (
-      receipt?.attempt_id &&
-      receipt.event_id === data.event_id &&
-      receipt.reply_id === data.reply_id
-    ) {
+    if (!receipt || !isDeepStrictEqual(replyName(receipt), name)) {
+      return null;
+    }
+    if (receipt.attempt_id) {
       const row = readHubRecord(
         hubAttemptDirectory(root_dir, receipt.attempt_id),
         'control.json',
         receipt.attempt_id
       );
-      const ref = receipt.event_id + ':' + receipt.reply_id;
+      const ref = replyEvidence(receipt);
+      // A Telegram decision is stored only during a pause, so it stays accepted
+      // after the resume. The hub sends no answer it does not know as accepted.
       if (
         row?.answer_ref === ref ||
-        (row?.decision?.evidence_ref === ref && row.paused)
+        (row?.decision?.evidence_ref === ref &&
+          (row.paused || name.channel === 'telegram'))
       ) {
-        const accepted = {
-          event_id: receipt.event_id,
-          reply_id: receipt.reply_id,
-          accepted: true
-        };
+        const accepted = { ...name, accepted: true };
         savePrivate(file, { ...accepted, binding: receipt.binding });
         return accepted;
       }
       if (row?.refused_answer_ref === ref) {
-        const refused = {
-          event_id: receipt.event_id,
-          reply_id: receipt.reply_id,
-          accepted: false
-        };
+        const refused = { ...name, accepted: false };
         savePrivate(file, { ...refused, binding: receipt.binding });
         return refused;
       }
-      return { event_id: receipt.event_id, reply_id: receipt.reply_id };
+      return name;
     }
-    return receipt?.event_id === data.event_id &&
-      receipt?.reply_id === data.reply_id
-      ? {
-          event_id: receipt.event_id,
-          reply_id: receipt.reply_id,
-          ...(typeof receipt.accepted === 'boolean'
-            ? { accepted: receipt.accepted }
-            : {})
-        }
-      : null;
+    return {
+      ...name,
+      ...(typeof receipt.accepted === 'boolean'
+        ? { accepted: receipt.accepted }
+        : {})
+    };
   }
   /**
    * @param {any} data
@@ -826,8 +837,10 @@ export function createWorkerDelivery(deps) {
   }
   /** @param {any} data */
   async function reply(data) {
-    const { event_id, reply_id, attempt_id } = data;
-    const refused = { event_id, reply_id, accepted: false };
+    const { event_id, reply_id, attempt_id, receipt } = data;
+    const telegram = data.channel === 'telegram';
+    const name = replyName(data);
+    const refused = { ...name, accepted: false };
     const boundary = owner.getCutover().continuity;
     if (
       !respond ||
@@ -839,16 +852,21 @@ export function createWorkerDelivery(deps) {
       typeof data.text !== 'string' ||
       !data.text.trim() ||
       data.text.length > 2000 ||
-      (process.env.DISCORD_USER_ID &&
-        process.env.DISCORD_USER_ID !== data.user_id) ||
       !data.action_key ||
       !data.key ||
       !data.window_id ||
       !data.session_id ||
       !Number.isSafeInteger(data.generation) ||
-      ![reply_id, data.user_id, data.message_id, data.thread_id].every(
-        (id) => typeof id === 'string' && /^[1-9]\d+$/.test(id)
-      )
+      (telegram
+        ? // Only a dialog still open can take the key the hub sends for it.
+          data.question_state !== 'open' ||
+          typeof receipt !== 'string' ||
+          !receipt.trim()
+        : (process.env.DISCORD_USER_ID &&
+            process.env.DISCORD_USER_ID !== data.user_id) ||
+          ![reply_id, data.user_id, data.message_id, data.thread_id].every(
+            (id) => typeof id === 'string' && /^[1-9]\d+$/.test(id)
+          ))
     ) {
       return refused;
     }
@@ -875,11 +893,14 @@ export function createWorkerDelivery(deps) {
       journal?.worker?.root_dir !== root_dir ||
       journal.worker.action_key !== data.action_key ||
       journal.key !== data.key ||
-      journal.discord !== 'sent' ||
-      String(journal.discord_id) !== data.message_id ||
-      String(journal.thread_id) !== data.thread_id ||
+      (telegram
+        ? journal.reply_channel !== 'telegram' ||
+          journal.reply_receipt !== receipt
+        : journal.discord !== 'sent' ||
+          String(journal.discord_id) !== data.message_id ||
+          String(journal.thread_id) !== data.thread_id ||
+          journal.reply_id !== reply_id) ||
       journal.reply !== 'unknown' ||
-      journal.reply_id !== reply_id ||
       (journal.question_state || 'open') !== data.question_state ||
       journal.answer !== 'waiting' ||
       !['session_id', 'generation', 'window_id', 'key'].every(
@@ -898,19 +919,21 @@ export function createWorkerDelivery(deps) {
         (attempt_id ?? null) ||
       event?.delivery_mode !== 'discord_only' ||
       event.reply_current !== true ||
-      event.reply_user_id !== data.user_id ||
+      (telegram
+        ? event.reply_channel !== 'telegram' || event.reply_receipt !== receipt
+        : event.reply_user_id !== data.user_id ||
+          event.discord !== 'sent' ||
+          event.reply_id !== reply_id ||
+          String(event.discord_id) !== data.message_id ||
+          String(event.thread_id) !== data.thread_id) ||
       event.reply_text_sha256 !==
         createHash('sha256').update(data.text, 'utf8').digest('hex') ||
       event.action_key !== data.action_key ||
       event.bead_id !== (data.bead_id ?? null) ||
       event.attempt_id !== (attempt_id ?? null) ||
       event.question_state !== data.question_state ||
-      event.discord !== 'sent' ||
       event.answer !== 'waiting' ||
-      event.reply !== 'unknown' ||
-      event.reply_id !== reply_id ||
-      String(event.discord_id) !== data.message_id ||
-      String(event.thread_id) !== data.thread_id
+      event.reply !== 'unknown'
     ) {
       return refused;
     }
@@ -920,6 +943,7 @@ export function createWorkerDelivery(deps) {
         : null;
     if (!attempt?.continuity) {
       if (
+        telegram ||
         journal.source?.continuity ||
         (attempt_id && (!attempt || attempt.withdrawn))
       ) {
@@ -954,6 +978,8 @@ export function createWorkerDelivery(deps) {
       !row?.active ||
       row.close_reason ||
       row.cancelled ||
+      // The hub itself answers a Telegram question of a window not paused.
+      (telegram && !['paused', 'pausing'].includes(row.phase)) ||
       row.turn !== journal.turn ||
       row.question_state !== data.question_state ||
       !row.fingerprint ||
@@ -980,7 +1006,7 @@ export function createWorkerDelivery(deps) {
     const file = replyFile(data);
     privateDirectory(path.dirname(file));
     const binding = replyIdentity(data);
-    if (!savePrivate(file, { event_id, reply_id, attempt_id, binding }, true)) {
+    if (!savePrivate(file, { ...name, attempt_id, binding }, true)) {
       return replyStatus(data);
     }
     const response = await respond(attempt_id, {
@@ -988,26 +1014,29 @@ export function createWorkerDelivery(deps) {
         question_id: data.key,
         question_state: data.question_state,
         event_id,
-        reply_id,
-        user_id: data.user_id,
-        message_id: data.message_id,
-        thread_id: data.thread_id,
+        ...(telegram
+          ? { channel: data.channel }
+          : {
+              reply_id,
+              user_id: data.user_id,
+              message_id: data.message_id,
+              thread_id: data.thread_id
+            }),
         turn: row.turn,
         window_id: row.window_id,
         round: row.round,
         generation: row.generation,
         choice: data.text,
         fingerprint: row.fingerprint,
-        evidence_ref: event_id + ':' + reply_id
+        evidence_ref: replyEvidence(data)
       }
     });
     const confirmed = replyStatus(data);
     if (response.ok || response.reason !== 'question_changed') {
       return confirmed;
     }
-    const receipt = { event_id, reply_id, accepted: false };
-    savePrivate(file, { ...receipt, binding });
-    return receipt;
+    savePrivate(file, { ...refused, binding });
+    return refused;
   }
   return {
     hub,

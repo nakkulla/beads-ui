@@ -20156,6 +20156,28 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Do what the close was for, once the window has ended.
+   *
+   * @param {string} workspace
+   * @param {Attempt} attempt
+   * @param {any} control
+   */
+  async function finishClosedWindow(workspace, attempt, control) {
+    removeRetainedRecord(workspace, attempt);
+    if (
+      control.close_reason === 'removed' &&
+      !discardActive(deps.store.snapshot(workspace), attempt)
+    ) {
+      await finishRetainedWithdrawal(workspace, attempt);
+    } else if (
+      control.close_reason === 'unsupported' &&
+      control.last_request?.recovery
+    ) {
+      await finishRetainedRecovery(workspace, attempt, control);
+    }
+  }
+
+  /**
    * A waiting PR or deployment keeps its original pane after settlement.
    *
    * @param {string} workspace
@@ -20177,15 +20199,7 @@ export function createScheduler(deps) {
     const queue = deps.store.snapshot(workspace);
     const current = queue.attempts[attempt_id];
     if (outcome.closed) {
-      removeRetainedRecord(workspace, current);
-      if (row.close_reason === 'removed' && !discardActive(queue, attempt)) {
-        await finishRetainedWithdrawal(workspace, current);
-      } else if (
-        row.close_reason === 'unsupported' &&
-        row.last_request?.recovery
-      ) {
-        await finishRetainedRecovery(workspace, current, row);
-      }
+      await finishClosedWindow(workspace, current, row);
       return;
     }
     if (
@@ -20945,6 +20959,7 @@ export function createScheduler(deps) {
         return;
       }
     }
+    const seen = { dir, owner, rows, row, exit };
     if (
       liveSession &&
       attempt.continuity &&
@@ -20957,6 +20972,7 @@ export function createScheduler(deps) {
         (row || current.continuity?.phase === 'closing')
       ) {
         await observeRetainedWindow(workspace, current, row ?? null);
+        await settleGoneClose(workspace, attempt_id, seen);
         return;
       }
       if (binding_blocked) {
@@ -20964,7 +20980,8 @@ export function createScheduler(deps) {
       }
     }
     if (
-      await settleGoneStop(workspace, attempt, { dir, owner, rows, row, exit })
+      (await settleGoneClose(workspace, attempt_id, seen)) ||
+      (await settleGoneStop(workspace, attempt, seen))
     ) {
       return;
     }
@@ -21409,6 +21426,17 @@ export function createScheduler(deps) {
       }
       return;
     }
+    if (
+      liveSession &&
+      !exit &&
+      ['pr', 'deployment'].includes(
+        readHubRecord(dir, 'control.json', attempt_id)?.wait
+      )
+    ) {
+      // Its receipt lets the close below end the window and nothing else: the
+      // PR or deployment still waits.
+      await provenExit(current, seen);
+    }
     const closed = await closeOwnedHubWindow(workspace, current);
     if (closed.ok) {
       await tick(workspace);
@@ -21511,6 +21539,37 @@ export function createScheduler(deps) {
   }
 
   /**
+   * What one observation read of a window: its records and its row, if any.
+   *
+   * @typedef {{ dir: string, owner: any, rows: import('./tmux-launcher.js').PaneRow[]|null, row: import('./tmux-launcher.js').PaneRow|null, exit: any }} SeenWindow
+   */
+
+  /**
+   * The exit of an attempt whose window or runner is proven ended, or null.
+   *
+   * @param {Attempt} attempt
+   * @param {SeenWindow} seen
+   * @returns {Promise<any>}
+   */
+  async function provenExit(attempt, { dir, owner, rows, row, exit }) {
+    const { attempt_id, bead_id } = attempt;
+    if (exit && runnerEnded(exit, owner)) {
+      return exit;
+    }
+    return owner?.bead_id === bead_id &&
+      owner.pane_id === attempt.interactive?.pane_id &&
+      rows &&
+      !row &&
+      !rows.some(
+        (pane) =>
+          pane.dead === '0' &&
+          (pane.attempt_id === attempt_id || pane.pane === owner.pane_id)
+      )
+      ? goneHubExit(dir, owner)
+      : null;
+  }
+
+  /**
    * Whether a person paused this stop. A pause asked of a window that had
    * already gone never completes, so on a recorded wait asking is enough. A
    * pause asked in the middle of work is left alone: edits may be unfinished.
@@ -21525,6 +21584,62 @@ export function createScheduler(deps) {
   }
 
   /**
+   * Whether the window went away during work, a conversation or a change
+   * between them, where only the hub knows if a person closed it. A resume the
+   * hub refused is such a change, though a person's goes back to its wait.
+   *
+   * @param {any} control
+   */
+  function unsettledStop(control) {
+    return control.phase === 'waiting'
+      ? !control.pending_resume && !!owedPersonResume(control)
+      : ['work', 'conversation', 'pausing', 'resuming'].includes(
+          control.phase
+        ) && !pausedStop(control);
+  }
+
+  /**
+   * Finish the close a record still owes once its window has ended. The hub
+   * refuses to close a window whose screen moved, and a person may close it
+   * then. The window ends here only with its pane and every process proven
+   * gone; a bootstrap that waits for its release is released first.
+   *
+   * @param {string} workspace
+   * @param {string} attempt_id
+   * @param {SeenWindow} seen
+   * @returns {Promise<boolean>} Whether a close is owed, finished or not.
+   */
+  async function settleGoneClose(workspace, attempt_id, seen) {
+    const { dir, owner } = seen;
+    const attempt = deps.store.snapshot(workspace).attempts[attempt_id];
+    const control = readHubRecord(dir, 'control.json', attempt_id);
+    if (
+      !liveSession ||
+      !attempt?.continuity ||
+      attempt.withdrawn ||
+      control?.bead_id !== attempt.bead_id ||
+      !control.active ||
+      control.request ||
+      !(control.phase === 'closing' || control.close_reason === 'completed') ||
+      (seen.exit && !matchesHubBootstrap(seen.exit, owner))
+    ) {
+      return false;
+    }
+    if (
+      (await provenExit(attempt, seen)) &&
+      (await closeOwnedHubWindow(workspace, attempt)).ok &&
+      (await liveSession.observe(attempt_id, { gone: 'closed' })).closed
+    ) {
+      await finishClosedWindow(
+        workspace,
+        deps.store.snapshot(workspace).attempts[attempt_id],
+        control
+      );
+    }
+    return true;
+  }
+
+  /**
    * Settle an attempt that was waiting or paused when its window went away, by
    * the wait its control record kept. The transcript is not asked: compacting
    * an idle session can remove its last answer. Everything here is judged from
@@ -21533,16 +21648,23 @@ export function createScheduler(deps) {
    * A window closed on a delivery still settles as that delivery, because the
    * person may have finished the work in it by hand.
    *
+   * A window that went away in the middle of work settles here only when a
+   * person closed it: that is a pause, continued by a person. Until the hub
+   * confirms such a close the attempt is kept, and a window nobody closed goes
+   * on to the ordinary recovery.
+   *
    * @param {string} workspace
    * @param {Attempt} attempt
-   * @param {{ dir: string, owner: any, rows: import('./tmux-launcher.js').PaneRow[]|null, row: import('./tmux-launcher.js').PaneRow|null, exit: any }} seen
+   * @param {SeenWindow} seen
    * @returns {Promise<boolean>} Whether the attempt is such a stop, settled or
    * still unconfirmed, and this observation has nothing more to do.
    */
   async function settleGoneStop(workspace, attempt, seen) {
     const { attempt_id, bead_id } = attempt;
     const { dir, owner, rows, row } = seen;
-    const control = readHubRecord(dir, 'control.json', attempt_id);
+    let control = readHubRecord(dir, 'control.json', attempt_id);
+    const unsettled = !!control && unsettledStop(control);
+    const delivery = !unsettled && ['pr', 'deployment'].includes(control?.wait);
     if (
       !liveSession ||
       !attempt.continuity ||
@@ -21552,8 +21674,9 @@ export function createScheduler(deps) {
       attempt.withdrawn ||
       control?.bead_id !== bead_id ||
       !control.active ||
-      !(control.phase === 'waiting' || pausedStop(control)) ||
-      ['pr', 'deployment'].includes(control.wait) ||
+      !(control.phase === 'waiting' || pausedStop(control) || unsettled) ||
+      (delivery &&
+        !(control.phase === 'waiting' && attempt.status === 'running')) ||
       seen.exit?.verdict?.blocked ||
       (seen.exit && !matchesHubBootstrap(seen.exit, owner)) ||
       // The server asked for this exit itself and knows what follows it.
@@ -21561,28 +21684,31 @@ export function createScheduler(deps) {
     ) {
       return false;
     }
-    const exit =
-      (seen.exit && runnerEnded(seen.exit, owner) ? seen.exit : null) ||
-      (owner?.bead_id === bead_id &&
-      owner.pane_id === attempt.interactive?.pane_id &&
-      rows &&
-      !row &&
-      !rows.some(
-        (pane) =>
-          pane.dead === '0' &&
-          (pane.attempt_id === attempt_id || pane.pane === owner.pane_id)
-      )
-        ? await goneHubExit(dir, owner)
-        : null);
-    /** @type {{ evidence: Awaited<ReturnType<typeof stopEvidence>> }|null} */
-    const read =
-      exit &&
-      (await stopEvidence(workspace, attempt, control)
+    const closed_by =
+      unsettled && (seen.exit || (rows && !row))
+        ? await liveSession.closedBy(attempt_id)
+        : null;
+    if (unsettled && !closed_by && control.phase !== 'waiting') {
+      return false;
+    }
+    const lookup = () =>
+      stopEvidence(workspace, attempt, control, !!closed_by)
         .then((evidence) => ({ evidence }))
         .catch((err) => {
           log('gone stop unreadable for %s: %o', attempt_id, err);
           return null;
-        }));
+        });
+    // The proof writes a receipt the ordinary recovery reads as an exit. These
+    // two can still go back to that recovery, so they read the issue first.
+    const early = delivery || closed_by === 'user' ? await lookup() : null;
+    if (delivery && !early?.evidence) {
+      return false;
+    }
+    const exit = closed_by && !early ? null : await provenExit(attempt, seen);
+    if (delivery && !exit) {
+      return false;
+    }
+    const read = exit && (early ?? (await lookup()));
     if (!read) {
       // A window still listed is a live one to the next observation.
       if (attempt.status === 'running' && !row) {
@@ -21610,6 +21736,20 @@ export function createScheduler(deps) {
     }
     agy_hub_idle.delete(attempt_id);
     deps.sessionMonitors?.stop(workspace, attempt_id);
+    if (closed_by && !read.evidence) {
+      if (automaticImplementationHub(live) && live.leaf_limit_question) {
+        deps.store.finishLeafLimitQuestion(
+          workspace,
+          attempt_id,
+          live.leaf_limit_question
+        );
+      }
+      await liveSession.observe(attempt_id, { gone: 'paused' });
+      control = readHubRecord(dir, 'control.json', attempt_id);
+      if (control?.phase !== 'paused') {
+        return true;
+      }
+    }
     if (pausedStop(control)) {
       if (live.finished_at === null) {
         await revertStamps(workspace, attempt_id, {
@@ -21629,11 +21769,22 @@ export function createScheduler(deps) {
     } else {
       // The window may have been used after its last observation.
       const over =
+        !closed_by &&
         !!control.stop_id &&
         !['none', 'compaction'].includes(
           stoppedSessionActivity(live, control.cursor) ?? ''
         );
-      const stop = over ? structuredClone(control) : control;
+      const stop = closed_by
+        ? {
+            ...control,
+            wait: read.evidence?.kind === 'pr' ? 'pr' : 'deployment',
+            fixes: undefined,
+            pending_resume: null,
+            resume_refusal: null
+          }
+        : over
+          ? structuredClone(control)
+          : control;
       if (over) {
         endStop(stop);
       }
@@ -21663,19 +21814,21 @@ export function createScheduler(deps) {
   /**
    * What the issue proves about a wait whose window is gone: a delivery, the
    * decision a park asked for, or the prerequisites a prerequisite wait returns
-   * on. Null when the recorded wait alone decides.
+   * on. Null when the recorded wait alone decides. For a window a person closed
+   * in the middle of work only a delivery counts, and a pause counts before it.
    *
    * @param {string} workspace
    * @param {Attempt} attempt
    * @param {any} control
+   * @param {boolean} person_closed
    * @returns {Promise<Awaited<ReturnType<typeof readHubEvidence>>>}
    */
-  async function stopEvidence(workspace, attempt, control) {
-    if (pausedStop(control)) {
+  async function stopEvidence(workspace, attempt, control, person_closed) {
+    if (['paused', 'pausing'].includes(control.phase)) {
       return null;
     }
     const evidence = await readHubEvidence(workspace, attempt, false, true);
-    const wait = originalWait(control);
+    const wait = person_closed ? null : originalWait(control);
     if (
       evidence &&
       [
