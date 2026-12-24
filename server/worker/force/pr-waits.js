@@ -14,6 +14,7 @@
 import { endStandingAttempts } from './attempts.js';
 import { clearDiscard, clearTheWay } from './beads.js';
 import { clearConversations } from './conversations.js';
+import { waitForTurn } from './executions.js';
 import { dropPrRow, prActionsOf, prRowOf } from './pr-rows.js';
 import { ForceFailure, within } from './run.js';
 
@@ -162,7 +163,13 @@ export async function removePr(ctx, run) {
 export async function settlePr(ctx, run, { landed_only = false } = {}) {
   const bead_id = /** @type {string} */ (ctx.bead_id);
   const actions = prActionsOf(ctx);
-  await clearTheWay(ctx, run, bead_id);
+  if (landed_only) {
+    // It may still fail on the landing, so nothing is given up before that.
+    // `finishRow` clears the way.
+    await waitForTurn(ctx, run);
+  } else {
+    await clearTheWay(ctx, run, bead_id);
+  }
   const landing = await run.step(
     'confirm:landing',
     async () => {

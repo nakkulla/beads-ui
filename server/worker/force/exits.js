@@ -253,7 +253,7 @@ export const FORCE_EXITS = Object.freeze({
     run: {
       label: '정리 다시 실행',
       description: '멈춘 단계부터 정리를 다시 실행합니다.',
-      skips: ['condition_wait', 'cleanup_not_stopped'],
+      skips: ['condition_wait', 'cleanup_not_stopped', 'conversation_open'],
       waits_for: 'cleanup'
     },
     skip: {

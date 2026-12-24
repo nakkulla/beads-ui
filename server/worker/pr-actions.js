@@ -7648,7 +7648,7 @@ export function createPrActions(deps) {
           step === 'repo_operations'
             ? queue.cleanup_failed[bead_id]?.deploy_operation_id
             : undefined;
-        const stopped = stopped_id
+        let stopped = stopped_id
           ? queue.repo_operations[stopped_id]
           : undefined;
         if (stopped_id && stopped && repo_operations) {
@@ -7665,6 +7665,10 @@ export function createPrActions(deps) {
             // a base that moved on is no reason to deploy for this row again.
             return await closeCoveredRow(bead_id, true);
           }
+          // The evidence names the last retry of the run the stop recorded.
+          stopped =
+            queue.repo_operations[evidence.operation_id ?? stopped_id] ??
+            stopped;
         }
         return await runCleanup(
           bead_id,

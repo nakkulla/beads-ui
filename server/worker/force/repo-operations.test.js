@@ -706,6 +706,29 @@ describe('forced run', () => {
     });
   });
 
+  test('looks for the commit of the last retry in the base, not of the first run', async () => {
+    const { force, runs } = mergedRows({
+      failed: { reason: 'script_failed', deploy_operation_id: 'dep' },
+      operations: (repo_id) => ({
+        dep: deployment(repo_id, FAILED),
+        'dep-2': deployment(repo_id, {
+          ...FAILED,
+          retry_of: 'dep',
+          requested_at: 300,
+          target_sha: LATER_SHA
+        })
+      })
+    });
+
+    const answer = await force(onCleanup('UI-1'), 'run');
+
+    expect(answer.failure).toEqual({
+      step: 'run:cleanup UI-1',
+      reason: 'repo_operations:deployment_target_not_covering_failed'
+    });
+    expect(runs).toEqual([]);
+  });
+
   test('deploys the new end of the base when it contains the commit that failed', async () => {
     const { force, runs, repo } = mergedRows({
       failed: { reason: 'script_failed', deploy_operation_id: 'dep' },
@@ -896,6 +919,36 @@ describe('a forced cleanup without a confirmed landing', () => {
     expect(remove).not.toHaveBeenCalled();
     expect(after.queue().pr_wait.map((row) => row.bead_id)).toEqual(['UI-1']);
   });
+
+  test.each(['run', 'skip'])(
+    'gives nothing up for a cleanup %s it cannot confirm',
+    async (action) => {
+      const { force, queue } = observed({
+        ...failedDeploy,
+        prs: { 7: { head_ref: 'UI-1' } },
+        queue: () => ({
+          attempts: {
+            'UI-1-1': attemptRecord({
+              attempt_id: 'UI-1-1',
+              bead_id: 'UI-1',
+              status: 'paused'
+            })
+          },
+          interactive_sessions: {
+            'UI-1:resolve': conversationRecord({ bead_id: 'UI-1' })
+          }
+        })
+      });
+
+      const answer = await force(onCleanup('UI-1'), action);
+
+      expect(answer.steps).toHaveLength(1);
+      expect(queue().attempts['UI-1-1'].status).toBe('paused');
+      expect(
+        queue().interactive_sessions['UI-1:resolve'].settled_at
+      ).toBeNull();
+    }
+  );
 
   test('says the merge commit is not on the remote base', async () => {
     const { force, repo, remove } = observed(failedDeploy);
