@@ -147,7 +147,7 @@ import {
   shellQuote
 } from './attempt-facts.js';
 import { readAttemptPrompts, writeAttemptPrompts } from './attempt-prompts.js';
-import { stoppedAttemptSession } from './attempt-return.js';
+import { isPlainRestore, stoppedAttemptSession } from './attempt-return.js';
 import { isNoProgressStop } from './authoring-evidence.js';
 import { queuedAuthoringVerification } from './authoring-placement.js';
 import { readAutomaticHubTurn, readCodexLimit } from './automatic-hub-turn.js';
@@ -28582,6 +28582,8 @@ export function createScheduler(deps) {
         record.state === 'live' &&
         record.settled_at === null &&
         record.startup_passed_at == null &&
+        // A person answers the startup screens of a reopened conversation.
+        !isPlainRestore(record) &&
         typeof launcher.startupScreen === 'function';
       if (startup_target && record.provider === 'claude') {
         const marked =
@@ -28824,16 +28826,17 @@ export function createScheduler(deps) {
             : null;
         if (
           opening === 'pending' ||
-          ((opening?.conversation?.reentry ||
-            (opening?.kind === 'inquiry' &&
-              opening.mode === 'resume' &&
-              opening.opening_id &&
-              !opening.conversation)) &&
+          (opening &&
+            (opening.conversation?.reentry || isPlainRestore(opening)) &&
             (opening.attempt_id !==
               latestImplementationAttempt(deps.store.snapshot(workspace), row)
                 ?.attempt_id ||
-              (opening.session_id && opening.session_id !== pane.session_id) ||
-              opening.provider !== pane.agent_runtime ||
+              // A window reopened a moment ago names neither of these yet.
+              ((pane.session_id || !isPlainRestore(opening)) &&
+                opening.session_id &&
+                opening.session_id !== pane.session_id) ||
+              ((pane.agent_runtime || !isPlainRestore(opening)) &&
+                opening.provider !== pane.agent_runtime) ||
               opening.cwd !== pane.cwd)) ||
           (active &&
             (!opening ||
@@ -45016,6 +45019,10 @@ export function createScheduler(deps) {
       isOpenConversation(q.interactive_sessions?.[bead_id + ':inquiry']) &&
       hasPrerequisite(q.interactive_sessions[bead_id + ':inquiry'].conversation)
     ) {
+      return PRIOR_WINDOW_ACTIVE;
+    }
+    const reopened = q.interactive_sessions?.[bead_id + ':inquiry'];
+    if (reopened?.settled_at === null && isPlainRestore(reopened)) {
       return PRIOR_WINDOW_ACTIVE;
     }
     if (latest.status === 'failed') {

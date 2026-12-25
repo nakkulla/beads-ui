@@ -1938,6 +1938,28 @@ test.each(['claude', 'codex', 'agy'])(
   }
 );
 
+test('keeps 마무리 on the old route when the hub carries another finish text', () => {
+  const item = {
+    kind: 'session',
+    id: 'D',
+    session_refs: [
+      {
+        current: true,
+        provider: 'claude',
+        session_id: 'current',
+        locality: 'missing'
+      }
+    ],
+    direct_session: { continue: ['claude', 'codex', 'agy'], finish: ['claude'] }
+  };
+
+  const fields = tileResolveFields(item);
+  const finish = sessionFinishFields(item);
+
+  expect(fields.resolve_enabled).toBe(true);
+  expect(finish.finish_action?.enabled).toBe(false);
+});
+
 test('keeps only handoff recovery on a pending direct session', () => {
   const item = {
     kind: 'session',

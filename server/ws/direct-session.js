@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 
 /** @typedef {import('./worker-handlers.session-finish.js').SessionFinishDeps['runHub']} RunHub */
 /** @typedef {{continue:string[],finish:string[]}} DirectSupport */
-/** @typedef {{support:DirectSupport, legacy:boolean}} Capabilities */
+/**
+ * `legacy` sends a Claude finish through `send`, as the hub contract asks when
+ * `direct` is absent, incomplete, or carries another finish text.
+ *
+ * @typedef {{support:DirectSupport, legacy:boolean}} Capabilities
+ */
 /** @typedef {{request_id:string, root_dir:string, bead_id:string, agent:string, session_id:string, cwd:string}} Identity */
 const AGENTS = ['claude', 'codex', 'agy'];
 const READ_TIMEOUT = 15000;
@@ -52,36 +57,28 @@ async function probe(runHub, block) {
   if (!body || !Array.isArray(body.operations)) {
     return null;
   }
-  if (!body.operations.includes('direct')) {
-    return {
-      legacy: true,
-      support: {
-        continue: [],
-        finish: body.operations.includes('send') ? ['claude'] : []
-      }
-    };
-  }
+  const old_finish = body.operations.includes('send') ? ['claude'] : [];
   const direct = body.direct_session;
   if (
+    !body.operations.includes('direct') ||
     !direct ||
     direct.version !== 1 ||
     !Array.isArray(direct.operations) ||
     !Array.isArray(direct.agents) ||
     !direct.operations.includes('status')
   ) {
-    return { legacy: false, support: { continue: [], finish: [] } };
+    return { legacy: true, support: { continue: [], finish: old_finish } };
   }
   const agents = AGENTS.filter((agent) => direct.agents.includes(agent));
+  const legacy =
+    !direct.operations.includes('finish') ||
+    direct.finish_text_sha256 !==
+      createHash('sha256').update(block).digest('hex');
   return {
-    legacy: false,
+    legacy,
     support: {
       continue: direct.operations.includes('continue') ? agents : [],
-      finish:
-        direct.operations.includes('finish') &&
-        direct.finish_text_sha256 ===
-          createHash('sha256').update(block).digest('hex')
-          ? agents
-          : []
+      finish: legacy ? old_finish : agents
     }
   };
 }
@@ -206,7 +203,13 @@ export async function runDirect(runHub, operation, identity, target) {
       ? result?.pending_request
       : null;
   let body = result;
-  if (pending_request || !result || result.outcome === 'unknown') {
+  // The hub replays an unfinished request as it was stored, so only `status`
+  // can tell that its startup screen or interrupted send has ended since.
+  if (
+    pending_request ||
+    !result ||
+    ['in_progress', 'unknown'].includes(result.outcome)
+  ) {
     const status = await callDirect(runHub, 'status', {
       ...identity,
       request_id: pending_request || identity.request_id

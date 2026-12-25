@@ -48,7 +48,11 @@ import {
   resultPublisherPath
 } from './attempt-facts.js';
 import { workflowReferencePath } from './attempt-facts.js';
-import { attemptWindowEnded, focusAttemptWindow } from './attempt-return.js';
+import {
+  attemptWindowEnded,
+  awaitRestored,
+  focusAttemptWindow
+} from './attempt-return.js';
 import { isNoProgressStop } from './authoring-evidence.js';
 import { CONVERSATION_FORCE_ENV } from './force/caller.js';
 import { isImplementationSource } from './implementation-attempt.js';
@@ -371,6 +375,7 @@ export { shellQuote };
  * @property {(workspace: string, issue: any) => 'claude'|'codex'|'agy'|null} [currentRunner]
  * @property {(file_path: string) => { mtimeMs: number }} [statFile]
  * @property {() => number} [now]
+ * @property {(ms: number) => Promise<unknown>} [sleep]
  * @property {{ recordInteractiveSession: (workspace: string, record: any) => ({ ok: boolean }|void) }} [store]
  * @property {(...args: any[]) => void} [log]
  * @property {string} [heartbeatPath]
@@ -1266,15 +1271,26 @@ export function createDirectionInquiry(deps) {
           }
           clearConversationOpening(workspace, key);
         }
+        const pane_id = String(opened.pane_id);
+        const started = await awaitRestored(
+          launcher,
+          attempt,
+          pane_id,
+          deps.sleep ??
+            ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+        );
+        if (started === 'gone') {
+          return refusal('start_failed');
+        }
         const focused = await focusAttemptWindow(
           launcher,
           attempt,
           async (pane) => {
-            if (pane !== opened.pane_id) {
+            if (pane !== pane_id) {
               throw new Error('window_changed');
             }
           },
-          true
+          pane_id
         ).catch(() => null);
         const outcome = inquiryOutcome(
           opened,

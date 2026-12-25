@@ -113,8 +113,8 @@ beads-ui의 지금 색·글꼴은 그대로 두고, 조작(버튼·입력·선�
 
 ## 2. 부품
 
-`.worker-actions`는 `.op-btn.op-btn--icon`으로 여는 다른 작업 메뉴다. 슬롯 1의
-강제 조작과 구별한다.
+`.worker-actions`는 `.op-btn`으로 여는 다른 작업 메뉴다. 타일에서는 아이콘만
+쓰고, 강제 조작 `⋯`와 한 줄에 서는 행에서는 `⋯ 다른 작업`이라고 적어 구별한다.
 
 부품은 `app/styles/components.css` 한 파일에 있고 `styles.css` 다음에 읽힌다
 (`app/index.html`, `package.json#files`). 부품 클래스가 붙은 요소에만 걸린다 —

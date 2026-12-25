@@ -148,7 +148,8 @@ UI-mdep: 외부 작업 슬롯 6의 `원래 창으로 이동`·`원래 세션 다
 | 대기 행 (Worker·Monitor) | `↑` `↓` `✕` | `op-btn op-btn--icon worker-mini__rowops-*` | §4 |
 | 슬롯 6·한 줄 조작 | `이어하기` | `op-btn` | 원래 창 선택 또는 같은 대화 복원 |
 | 슬롯 6·한 줄 조작 | `세션에서 해결` | `op-btn` | 별도 해소 대화 열기 |
-| 슬롯 6·한 줄 조작 끝 | `⋯ 다른 작업` | `op-btn op-btn--icon` | 인계·작업 재개·자동 실행 전환 |
+| 타일 foot 끝 | `⋯` (다른 작업) | `op-btn op-btn--icon worker-actions__open` | 인계·작업 재개·자동 실행 전환 |
+| 한 줄 행·PR 대기 행 | `⋯ 다른 작업` | `op-btn worker-actions__open` | 같은 메뉴. 강제 조작 `⋯`와 같은 자리에 서므로 이름을 함께 쓰고 그 앞에 둔다 |
 | 실행 타일 헤더 | `↻ 정리 재시도` · `▶ 재개` | `op-btn rtile__resume` | `base_moved` 작업 재개는 다른 작업에서 선택한다. 정정(UI-6kj0) — 사람이 멈춘 일시정지 타일의 `▶ 재개`는 같은 세션 대화가 답을 기다리면 재개 대화상자 없이 그 대화를 Worker로 넘기고(`worker-conversation-handoff`), 대화가 턴을 진행 중이거나 창을 정리하는 중이거나 대화 결과가 행을 쥐고 있으면 비활성이다(사유는 툴팁). 대화가 없으면 종전대로 재개 대화상자다. 정정(UI-npf7) — 창이 열린 대기 타일에도 `▶ 재개`가 선다. 자리는 `▤ 세션` 다음, `⏸` 앞이고 같은 재개 대화상자를 연다. 유무는 서버가 싣는 `human_resume` 하나가 정한다 |
 | 상세 세션 이력 행 | `↻ 작업 재개` · 재개 명령 복사 | `op-btn detail-session__resume` · `op-btn detail-session__resume-cmd` | |
 | 대기 행 (Worker·Monitor) | `▶ 재개` | `op-btn worker-mini__hold-resume` | UI-01wh — 체계적 정지에 막힌 행에만; `[지금 시작]` 앞 |

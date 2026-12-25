@@ -26,6 +26,21 @@ export function stoppedAttemptSession(attempt) {
 }
 
 /**
+ * The window a return click reopened as a plain conversation: a person's own
+ * window with no entry prompt and no result to read.
+ *
+ * @param {any} record
+ */
+export function isPlainRestore(record) {
+  return (
+    record?.kind === 'inquiry' &&
+    record.mode === 'resume' &&
+    !!record.opening_id &&
+    !record.conversation
+  );
+}
+
+/**
  * A projection of the latest attempt only. Live process and pane evidence
  * must be read again at click time, never while drawing a snapshot.
  *
@@ -151,17 +166,78 @@ export async function attemptWindowEnded(launcher, attempt) {
 }
 
 /**
+ * Whether the pane shows this conversation. A window that just opened names
+ * neither its runner nor its session, Codex stays so until the first input and
+ * agy never marks the pane. A pane that names no session therefore counts only
+ * when it is the very window the Worker recorded.
+ *
+ * @param {Launcher} launcher
+ * @param {any} attempt
+ * @param {{pane:string,session_id:string|null}} row
+ * @param {string|null|undefined} recorded
+ */
+async function showsSession(launcher, attempt, row, recorded) {
+  const { session_id, runner } = attempt;
+  if (runner === 'agy') {
+    const listed = await launcher.agySessionId(row.pane);
+    return (
+      listed.ok &&
+      (listed.session_id
+        ? listed.session_id === session_id
+        : row.pane === recorded)
+    );
+  }
+  return row.session_id
+    ? row.session_id === session_id &&
+        launcher.sessionInPane(session_id, runner, row.pane)
+    : row.pane === recorded;
+}
+
+/**
+ * Give a reopened runner a bounded time to connect to its conversation. Codex
+ * has nothing to show before the first input, so its window only has to live.
+ *
+ * @param {Launcher} launcher
+ * @param {any} attempt
+ * @param {string} pane
+ * @param {(ms:number)=>Promise<unknown>} sleep
+ * @returns {Promise<'connected'|'waiting'|'gone'>}
+ */
+export async function awaitRestored(launcher, attempt, pane, sleep) {
+  const { bead_id, runner, session_id } = attempt;
+  const target = { marker: INQUIRY_PANE_MARKER, key: bead_id };
+  const tries = runner === 'codex' ? 3 : 16;
+  for (let i = 0; i < tries; i += 1) {
+    if ((await launcher.paneAlive(pane, target)) === 'dead') {
+      return 'gone';
+    }
+    if (runner === 'agy') {
+      const listed = await launcher.agySessionId(pane);
+      if (listed.ok && listed.session_id === session_id) {
+        return 'connected';
+      }
+    } else if (await launcher.sessionInPane(session_id, runner, pane)) {
+      return 'connected';
+    }
+    await sleep(500);
+  }
+  return runner === 'codex' ? 'connected' : 'waiting';
+}
+
+/**
  * @param {Launcher} launcher
  * @param {any} attempt
  * @param {(pane:string)=>Promise<unknown>} beforeFocus
- * @param {boolean} [inquiry]
+ * @param {string|null} [restored] - The recorded pane of a reopened conversation.
  */
 export async function focusAttemptWindow(
   launcher,
   attempt,
   beforeFocus,
-  inquiry = false
+  restored = null
 ) {
+  const inquiry = restored !== null;
+  const recorded = restored ?? attempt.interactive?.pane_id;
   const { bead_id, attempt_id, session_id, runner } = attempt;
   const marker = inquiry ? INQUIRY_PANE_MARKER : SESSION_LANE_PANE_MARKER;
   const listed = await launcher.listPanesExtended(marker, true);
@@ -179,8 +255,7 @@ export async function focusAttemptWindow(
   const cwd = path.join(attempt.repo, '.worktrees', bead_id);
   if (
     live.length !== 1 ||
-    pane.session_id !== session_id ||
-    pane.agent_runtime !== runner ||
+    (pane.agent_runtime && pane.agent_runtime !== runner) ||
     !pane.cwd ||
     path.resolve(pane.cwd) !== path.resolve(cwd) ||
     (pane.attempt_id && pane.attempt_id !== attempt_id) ||
@@ -190,7 +265,8 @@ export async function focusAttemptWindow(
       : pane.key !== bead_id ||
         (!inquiry &&
           attempt.transport === 'hub' &&
-          pane.pane !== attempt.interactive?.pane_id))
+          pane.pane !== attempt.interactive?.pane_id)) ||
+    !(await showsSession(launcher, attempt, pane, recorded))
   ) {
     return null;
   }
@@ -207,7 +283,7 @@ export async function focusAttemptWindow(
     async (found) => {
       if (
         found !== pane.pane ||
-        !(await launcher.sessionInPane(session_id, runner, found))
+        !(await showsSession(launcher, attempt, pane, recorded))
       ) {
         throw new Error('window_changed');
       }

@@ -182,12 +182,21 @@ const SESSION_FINISH_UNSUPPORTED = {
   hermes: '지원하지 않는 세션 종류'
 };
 
-/** @param {{continue:string[], finish:string[]}|null|undefined} support */
+/**
+ * Whether a finish goes through a hub request that can be looked up again. The
+ * old route serves Claude alone, also beside a hub that returns to every runner
+ * but carries another finish text.
+ *
+ * @param {{continue:string[], finish:string[]}|null|undefined} support
+ */
 export function hasDirectHub(support) {
   return (
     !!support &&
-    (support.continue.length > 0 ||
-      support.finish.some((provider) => provider !== 'claude'))
+    (support.finish.some((provider) => provider !== 'claude') ||
+      (support.continue.length > 0 &&
+        support.continue.every((provider) =>
+          support.finish.includes(provider)
+        )))
   );
 }
 
@@ -234,7 +243,6 @@ export function sessionFinishFields(tile, now = Date.now()) {
       }
     };
   }
-  // The legacy send-only projection is {continue: [], finish: ['claude']}.
   const check_record = current.locality === 'missing' && hasDirectHub(support);
   const blocked = !check_record && SESSION_OPEN_BLOCKED[current.locality];
   if (blocked) {

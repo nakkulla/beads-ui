@@ -143,7 +143,8 @@ import {
 } from '../worker/attempt-prompts.js';
 import {
   attemptReturnKind,
-  focusAttemptWindow
+  focusAttemptWindow,
+  isPlainRestore
 } from '../worker/attempt-return.js';
 import { createBdMetadata } from '../worker/bd-metadata.js';
 import {
@@ -10214,7 +10215,17 @@ export async function handleWorkerAttemptResume(ws, req) {
     exec_override === undefined &&
     p.stop_id === undefined &&
     p.restart !== true &&
-    p.hub_account_handoff === undefined;
+    p.hub_account_handoff === undefined &&
+    // A person's reopened conversation still runs this session. Going on would
+    // put a second process on it, so the click is told to use or close it.
+    !(
+      result.reason === 'conversation_live' &&
+      isPlainRestore(
+        current.interactive_sessions?.[
+          current.attempts?.[p.attempt_id]?.bead_id + ':inquiry'
+        ]
+      )
+    );
   const force =
     !result.ok && !result.continuation_mismatch && plain
       ? await forceFromButton(key, {
@@ -12452,11 +12463,7 @@ export async function handleWorkerResolveInSession(ws, req) {
   const kind = retained ? 'session_lane' : 'inquiry';
   const original = current.interactive_sessions?.[p.bead_id + ':' + kind];
   const restored =
-    !retained &&
-    original?.settled_at === null &&
-    original.mode === 'resume' &&
-    original.opening_id &&
-    !original.conversation;
+    !retained && original?.settled_at === null && isPlainRestore(original);
   const focus_attempt = restored
     ? matchesFocus(p, 'inquiry', original)
     : return_kind === 'focus' && matchesFocus(p, 'session_lane', lane);
@@ -12530,7 +12537,7 @@ export async function handleWorkerResolveInSession(ws, req) {
               throw new Error('record_changed');
             }
           },
-          !!restored
+          restored ? (original.pane_id ?? '') : null
         );
       }).catch((err) => {
         if (err instanceof SessionReviewReply) {

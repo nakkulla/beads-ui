@@ -4518,6 +4518,30 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
     ]);
   });
 
+  test('names the 다른 작업 menu that stands before the 강제 조작 ⋯', () => {
+    const row = renderRow({
+      id: 'UI-p1',
+      lane: 'pr_wait',
+      done: false,
+      draggable: false,
+      other_actions: [
+        {
+          button: /** @type {const} */ ('handoff'),
+          label: 'Worker에 작업 재개 요청',
+          op: 'worker-conversation-handoff',
+          title: '작업 재개',
+          enabled: true
+        }
+      ]
+    });
+
+    const buttons = Array.from(
+      row.querySelectorAll('.worker-actions__open, .worker-force__open')
+    ).map((button) => button.textContent?.trim());
+
+    expect(buttons).toEqual(['⋯ 다른 작업', '⋯']);
+  });
+
   test('draws the dependency chips before the coordinate row', () => {
     const row = renderRow({
       lane: 'queue',

@@ -5367,7 +5367,7 @@ export function miniRow(item, options = {}) {
                     'external'
                   )}${external_foot_el}${session_before(
                     'merge'
-                  )}${merge_el}${skip_el}${settle_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}${force_el}${menu}</span
+                  )}${merge_el}${skip_el}${settle_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}${menu}${force_el}</span
                 >
                 ${discardReceiptTemplate(item)}
               </div>`

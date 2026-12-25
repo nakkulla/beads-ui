@@ -166,7 +166,8 @@ import {
   RESOLVE_PANE_MARKER,
   SESSION_LANE_PANE_MARKER,
   SPEC_AUTHORING_PANE_MARKER,
-  createTmuxLauncher
+  createTmuxLauncher,
+  reserveConversationOpening
 } from './tmux-launcher.js';
 import { createUsageStore } from './usage-store.js';
 import { digest, savePrivate } from './verification-queue.js';
@@ -40943,6 +40944,39 @@ describe('scheduler closed-queue sweep (UI-m6bg)', () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  test('starts nothing beside the reopened conversation of a stopped attempt', async () => {
+    const env = setup({ config: { S1: {} }, slots: 1 });
+    seedQueue(env.store, ['S1']);
+    seedAttempt(env.store, 'S1', 'att-1', {
+      status: 'orphaned',
+      session_id: 'source'
+    });
+    env.store.recordInteractiveSession(WS, {
+      bead_id: 'S1',
+      kind: 'inquiry',
+      provider: 'claude',
+      session_id: 'source',
+      mode: 'resume',
+      source: 'attempt',
+      attempt_id: 'att-1',
+      opening_id: '11111111-2222-4333-8444-555555555555',
+      pane_id: '%7',
+      tmux_session: 'worker',
+      tmux_window: 'S1',
+      cwd: '/wt/S1',
+      launched_at: 10,
+      state: 'live',
+      conversation: null
+    });
+
+    await env.scheduler.tick(WS);
+
+    expect(env.runner.spawnOrder).toEqual([]);
+    expect(env.store.snapshot(WS).admission.S1?.reason).toBe(
+      'prior_window_active'
+    );
+  });
+
   test('moves a closed row whose attempt was orphaned', () => {
     const env = setup({ config: { S1: {} }, slots: 1 });
     seedQueue(env.store, ['S1']);
@@ -74334,7 +74368,7 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
    * A live interactive window W1 launched at 1000 whose pane marks, hub
    * answers and transcript message are settable.
    *
-   * @param {{ kind?: 'resolve'|'inquiry'|'external_resume'|'session_lane'|'spec_authoring', provider?: 'claude'|'codex', untrusted?: boolean }} [input]
+   * @param {{ kind?: 'resolve'|'inquiry'|'external_resume'|'session_lane'|'spec_authoring', provider?: 'claude'|'codex', untrusted?: boolean, reopened?: boolean }} [input]
    */
   function windowEnv(input = {}) {
     const kind = input.kind ?? 'resolve';
@@ -74453,6 +74487,12 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
       launched_at: 1000,
       state: 'live',
       conversation: null,
+      ...(input.reopened
+        ? {
+            mode: 'resume',
+            opening_id: '11111111-2222-4333-8444-555555555555'
+          }
+        : {}),
       ...(typeof input.untrusted === 'boolean'
         ? { codex_project_untrusted: input.untrusted }
         : {})
@@ -74529,6 +74569,67 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
       marker: RESOLVE_PANE_MARKER,
       key: 'W1',
       fingerprint: 'fp-chrome'
+    });
+  });
+
+  test.each(/** @type {const} */ (['claude', 'codex']))(
+    'leaves the startup screen of a reopened %s conversation to the person',
+    async (provider) => {
+      const env = windowEnv({ kind: 'inquiry', provider, reopened: true });
+      env.hub.screen = CHROME;
+
+      await env.passAt(1000);
+
+      expect(env.launcher.startupScreen).not.toHaveBeenCalled();
+      expect(env.launcher.startupAdvance).not.toHaveBeenCalled();
+      expect(env.record().startup_wait ?? null).toBeNull();
+    }
+  );
+
+  test('re-adopts a reopened window that names no session yet after a restart', async () => {
+    const env = windowEnv({ kind: 'inquiry', provider: 'codex' });
+    env.store.removeInteractiveSession(WS, 'W1:inquiry');
+    env.store.appendAttempt(WS, {
+      expected_revision: env.store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: 'w1',
+        bead_id: 'W1',
+        status: 'failed',
+        runner: 'codex',
+        session_id: 'source',
+        started_at: 900
+      }
+    });
+    const release = reserveConversationOpening(
+      WS,
+      {
+        bead_id: 'W1',
+        kind: 'inquiry',
+        provider: 'codex',
+        session_id: 'source',
+        mode: 'resume',
+        source: 'attempt',
+        attempt_id: 'w1',
+        cwd: `${WS}/.worktrees/W1`,
+        conversation: null,
+        opening_id: '11111111-2222-4333-8444-555555555555',
+        launched_at: 1000
+      },
+      null
+    );
+    release?.(/** @type {any} */ ({ session: 'launched' }));
+    Object.assign(env.pane, {
+      agent_runtime: '',
+      cwd: `${WS}/.worktrees/W1`
+    });
+
+    await env.passAt(1100);
+
+    expect(env.record()).toMatchObject({
+      attempt_id: 'w1',
+      session_id: 'source',
+      pane_id: '%9',
+      state: 'live'
     });
   });
 

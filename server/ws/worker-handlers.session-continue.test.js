@@ -354,10 +354,7 @@ test('reports the hub resend guard after a restart without recording a new deliv
 test.each([
   hubReply({ ok: false }, 1),
   hubReply({}),
-  hubReply({
-    operations: ['direct'],
-    direct_session: { ...DIRECT, finish_text_sha256: 'wrong' }
-  })
+  hubReply({ operations: ['direct'], direct_session: DIRECT }, 1)
 ])('never downgrades an unverified hub %j to send', async (capabilities) => {
   const { request, finish, actions } = setup('claude', { capabilities });
 
@@ -365,4 +362,40 @@ test.each([
 
   expect(reply.sent).toBe(false);
   expect(actions()).toEqual([]);
+});
+
+test('keeps the old Claude finish while the hub carries another finish text', async () => {
+  const runHub = vi.fn(async () =>
+    hubReply({
+      operations: ['direct', 'send'],
+      direct_session: { ...DIRECT, finish_text_sha256: 'other' }
+    })
+  );
+
+  const read = await directCapabilities(runHub, SESSION_FINISH_BLOCK).read();
+
+  expect(read).toEqual({
+    legacy: true,
+    support: { continue: DIRECT.agents, finish: ['claude'] }
+  });
+});
+
+test('settles a replayed unfinished request from its own status', async () => {
+  const { request, finish, actions } = setup('claude', {
+    first: hubReply({
+      operation: 'finish',
+      outcome: 'in_progress',
+      code: 'startup_screen',
+      window: { state: 'restored' },
+      delivery: { state: 'not_sent' }
+    })
+  });
+
+  const reply = await finish(request);
+
+  expect(reply).toMatchObject({ sent: true, delivery: 'resumed' });
+  expect(actions()).toEqual([
+    ['direct finish', expect.objectContaining({ request_id: 'first' })],
+    ['direct status', expect.objectContaining({ request_id: 'first' })]
+  ]);
 });

@@ -311,7 +311,8 @@ function createDirectAction(deps, operation) {
       if (!supported.support[operation].includes(agent)) {
         return refuse('hub_unsupported');
       }
-      if (supported.legacy && locality !== 'local') {
+      const legacy = supported.legacy && operation === 'finish';
+      if (legacy && locality !== 'local') {
         return refuse('not_local');
       }
       const root = deps.repositoryRoot
@@ -329,7 +330,7 @@ function createDirectAction(deps, operation) {
       if (!state || state.agent !== agent || state.session_id !== session_id) {
         return refuse('session_mismatch');
       }
-      const target = supported.legacy
+      const target = legacy
         ? null
         : await inspectDirectTarget(deps.runHub, agent, session_id);
       if (target === undefined) {
@@ -361,7 +362,7 @@ function createDirectAction(deps, operation) {
       ) {
         return refuse('session_mismatch');
       }
-      if (supported.legacy) {
+      if (legacy) {
         const result = await deps
           .runHub(['send', session_id], {
             input: fillSessionFinishBlock(bead_id),

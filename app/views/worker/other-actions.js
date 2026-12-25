@@ -171,6 +171,8 @@ export function otherActionsMenu(item, prefix) {
     return '';
   }
   const id = item.id || item.bead_id;
+  // A row keeps its 강제 조작 `⋯` in the same place, so this one is named.
+  const mini = prefix === 'worker-mini';
   return html`<span
     class="worker-actions"
     data-menu-key=${JSON.stringify([item.root_dir, id, actions[0].attempt_id])}
@@ -178,14 +180,14 @@ export function otherActionsMenu(item, prefix) {
   >
     <button
       type="button"
-      class="op-btn op-btn--icon worker-actions__open"
+      class="op-btn ${mini ? '' : 'op-btn--icon '}worker-actions__open"
       aria-label="다른 작업"
       title="다른 작업"
       aria-haspopup="menu"
       aria-expanded="false"
       @click=${toggle}
     >
-      ⋯
+      ${mini ? '⋯ 다른 작업' : '⋯'}
     </button>
     <span
       role="menu"
