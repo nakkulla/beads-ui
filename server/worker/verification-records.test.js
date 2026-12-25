@@ -9,7 +9,9 @@ import {
   displayRun,
   readInstall,
   readVerificationRecords,
-  sinceSeatWait
+  sinceSeatWait,
+  verificationGroup,
+  workspaceName
 } from './verification-records.js';
 
 const TARGET = 'a'.repeat(40);
@@ -186,6 +188,40 @@ test('sees a wait whose record the host replaces during the lookup', () => {
   });
 
   expect(waited).toBe(0);
+});
+
+test('finds the runner of a repository registered under another name', () => {
+  const repo = path.join(home, 'beads-ui');
+  const alias = path.join(home, 'alias');
+  fs.mkdirSync(repo);
+  fs.symlinkSync(repo, alias);
+  writeRun('attempt', {
+    version: 1,
+    origin: 'repo-ops',
+    workspace: 'beads-ui',
+    run_id: 'attempt',
+    attempt_id: 'attempt',
+    target_sha: TARGET,
+    state: 'running',
+    since_ms: 1000,
+    pgid: 4242
+  });
+
+  const group = verificationGroup(
+    {
+      VERIFICATION_REPO_ROOT: alias,
+      VERIFICATION_RUN_ID: 'attempt',
+      VERIFICATION_ATTEMPT_ID: 'attempt',
+      REPO_OPS_TARGET_SHA: TARGET
+    },
+    1000
+  );
+
+  expect(group).toBe(4242);
+});
+
+test('keeps the registered name of a repository that is gone', () => {
+  expect(workspaceName(path.join(home, 'gone'))).toBe('gone');
 });
 
 test.each(['bd-release-guard', 'bd-release-tier'])(

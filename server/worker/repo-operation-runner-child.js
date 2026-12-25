@@ -35,7 +35,11 @@ import {
 import { queueFilePath } from './state-paths.js';
 import { wrappedVerification } from './verification-operations.js';
 import { privateRecord } from './verification-queue.js';
-import { sinceSeatWait, verificationGroup } from './verification-records.js';
+import {
+  sinceSeatWait,
+  verificationGroup,
+  workspaceName
+} from './verification-records.js';
 
 /** @import { LiveLogTimes } from './repo-operation-log.js' */
 
@@ -491,7 +495,7 @@ if (typeof encoded !== 'string') {
   }
   const seatWait = () =>
     sinceSeatWait({
-      workspace: path.basename(input.repo ?? input.cwd),
+      workspace: workspaceName(input.repo ?? input.cwd),
       run_id: input.env.VERIFICATION_RUN_ID,
       target_sha: launch.target_sha
     });

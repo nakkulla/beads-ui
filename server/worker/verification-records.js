@@ -9,7 +9,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, realpathSync } from 'node:fs';
 import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -313,12 +313,26 @@ function readRun(workspace, run_id) {
   return { name, row };
 }
 
+/**
+ * The name the host files the runs of a repository under. It resolves links,
+ * and a repository can be registered through one with another name.
+ *
+ * @param {string} repo
+ */
+export function workspaceName(repo) {
+  try {
+    return path.basename(realpathSync(repo));
+  } catch {
+    return path.basename(repo);
+  }
+}
+
 /** @param {Record<string,string>} env
  * @param {number} started_at
  * @returns {number|null}
  */
 export function verificationGroup(env, started_at) {
-  const workspace = path.basename(env.VERIFICATION_REPO_ROOT);
+  const workspace = workspaceName(env.VERIFICATION_REPO_ROOT);
   try {
     const { row } = readRun(workspace, env.VERIFICATION_RUN_ID);
     if (

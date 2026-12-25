@@ -95,6 +95,8 @@ class DeferredFork extends EventEmitter {
   setup;
   /** @type {NodeJS.Timeout|undefined} */
   timeout;
+  /** @type {Promise<void>|undefined} */
+  starting;
 
   /**
    * @param {PoolOptions} options
@@ -172,8 +174,14 @@ class DeferredFork extends EventEmitter {
       this.finish();
       return;
     }
-    await this.real.start();
+    // The fork already runs before this settles. A stop meanwhile waits for it,
+    // so that its seat never returns first.
+    this.starting = this.real.start();
+    await this.starting;
     this.started = true;
+    if (this.stopping || this.finished) {
+      return;
+    }
     this.real.on('exit', () => {
       this.exited = true;
       if (this.stopping) {
@@ -214,6 +222,7 @@ class DeferredFork extends EventEmitter {
     this.stopping = true;
     this.offCancel();
     clearTimeout(this.timeout);
+    await this.starting?.catch(() => {});
     if (this.started && !this.exited) {
       await this.real.stop();
     }

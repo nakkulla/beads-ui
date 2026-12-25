@@ -100,7 +100,8 @@ import {
   checkNotRun,
   readPressure,
   sinceSeatWait,
-  supportsPressure
+  supportsPressure,
+  workspaceName
 } from './verification-records.js';
 import {
   LandingIssue,
@@ -1964,7 +1965,7 @@ export function createRepoOperationCoordinator(deps) {
     const retried = !!operation.retry?.consumed_key;
     const not_run =
       checkNotRun({
-        workspace: path.basename(operation.repo_id),
+        workspace: workspaceName(operation.repo_id),
         run_id: operation.attempt_id + (retried ? '/retry' : ''),
         target_sha: operation.target_sha,
         since_ms: marker.started_at
@@ -7660,7 +7661,7 @@ export function createRepoOperationCoordinator(deps) {
       return deadline;
     }
     const waited = sinceSeatWait({
-      workspace: path.basename(operation.repo_id),
+      workspace: workspaceName(operation.repo_id),
       run_id:
         operation.attempt_id +
         (operation.retry?.outcome === 'consumed' ? '/retry' : ''),
