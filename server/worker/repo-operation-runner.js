@@ -39,7 +39,7 @@ function runFailures(value) {
 }
 
 /**
- * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, kill?: (pid: number, signal: NodeJS.Signals) => void, term_grace_ms?: number, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath }} [deps]
+ * @param {{ fs?: typeof import('node:fs'), spawn?: typeof spawn, kill?: (pid: number, signal: NodeJS.Signals) => void, term_grace_ms?: number, processController?: ReturnType<typeof createProcessController>, logDir?: typeof repoOperationLogDir, markerPath?: typeof repoOperationMarkerPath, integratedVerification?: typeof integratedVerification }} [deps]
  */
 export function createRepoOperationRunner(deps = {}) {
   const fs = deps.fs || nodeFs;
@@ -48,6 +48,7 @@ export function createRepoOperationRunner(deps = {}) {
   const logDir = deps.logDir || repoOperationLogDir;
   const markerPath = deps.markerPath || repoOperationMarkerPath;
   const kill = deps.kill || ((pid, signal) => process.kill(pid, signal));
+  const integrated = deps.integratedVerification || integratedVerification;
 
   /**
    * @param {{ workspace: string, operation_id: string, attempt_id: string, deploy_request_id?:string, bead_id?:string, retry?:boolean, script_path: string, cwd: string, target_sha: string, target_base: string, timeout_ms: number, kind?: 'verify'|'deploy'|'job', timeout_mode?: 'progress'|'total', repo?: string, readback_instance?:string, verification_turn?:string, effective_base_sha?:string }} input
@@ -64,10 +65,7 @@ export function createRepoOperationRunner(deps = {}) {
     let wrap = false;
     if (verify_repo && !input.verification_turn) {
       try {
-        wrap = !(await integratedVerification(
-          verify_repo,
-          input.effective_base_sha ?? ''
-        ));
+        wrap = !(await integrated(verify_repo, input.effective_base_sha ?? ''));
       } catch {
         return { ok: false, code: 'verification_integration_unconfirmed' };
       }
