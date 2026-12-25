@@ -1305,7 +1305,7 @@ describe('session-history 세션 행 (UI-4xzk §6.5)', () => {
 });
 
 describe('세션 이력 행 조작 형태 (UI-6g3t §3.2)', () => {
-  test('gives the ↻ 이어하기 button the op token', () => {
+  test('gives the ↻ 작업 재개 button the op token', () => {
     const host = mount(
       sessionHistoryTemplate([
         {

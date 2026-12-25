@@ -124,7 +124,7 @@ export const WAIT_KINDS = Object.freeze(
       release:
         '같은 세션과의 대화에서 답하고 Worker로 넘기면 Worker가 같은 세션을 이어감',
       action:
-        '[세션에서 이어가기] · [워커로 이어가기] · 폐기 — 대화가 답을 기다리면 [워커로 이어가기] · 폐기',
+        '[이어하기] · ⋯ 다른 작업에서 [Worker에 작업 재개 요청] · 폐기 — 대화가 답을 기다리면 ⋯ 다른 작업에서 [Worker에 작업 재개 요청] · 폐기',
       elapsed_word: '대기',
       next_word: ''
     },
@@ -137,9 +137,9 @@ export const WAIT_KINDS = Object.freeze(
       label: '외부 작업',
       when: '외부 작업 종료를 관찰하고 같은 세션의 재개를 기다림',
       release:
-        '완료되면 같은 세션을 이어간다 · 사용자 세션은 [세션에서 이어가기] 또는 [워커로 이어가기]',
+        '완료되면 같은 세션을 이어간다 · 사용자 세션은 [이어하기] 또는 [Worker에 작업 재개 요청]',
       action:
-        '[지금 확인] · [관찰 중단] · [세션에서 이어가기] · [워커로 이어가기] · 재개 실패 시 [새 세션으로] · 상세의 [대기 해제]',
+        '[지금 확인] · [관찰 중단] · [이어하기] · [Worker에 작업 재개 요청] · 재개 실패 시 [새 세션으로] · 상세의 [대기 해제]',
       elapsed_word: '경과',
       next_word: '다음'
     }
@@ -175,7 +175,7 @@ export function waitKindRow(reason, context = {}) {
       label: scheduled ? '자동 재개 대기' : '공급자 대기',
       when: '모델 서비스 또는 사용량 한도 회복 대기',
       release: '서비스가 회복되면 같은 세션을 이어갈 수 있습니다',
-      action: '[세션에서 이어가기] · [워커로 이어가기]',
+      action: '[이어하기] · ⋯ 다른 작업에서 [Worker에 작업 재개 요청]',
       elapsed_word: '대기',
       next_word: scheduled ? '재개 예정' : ''
     };

@@ -48,14 +48,14 @@ const EXTERNAL_REASON = {
   actions: [
     {
       op: 'worker-resolve-in-session',
-      label: '[세션에서 이어가기]',
+      label: '[이어하기]',
       title: '서버가 정한 외부 작업 완료 설명',
       placement: 'card',
       payload: { root_dir: '/r', bead_id: 'UI-1', wait_id: 'w-0123456789ab' }
     },
     {
       op: 'external_wait_resume',
-      label: '[워커로 이어가기]',
+      label: '[Worker에 작업 재개 요청]',
       payload: { root_dir: '/r', wait_id: 'w-0123456789ab', mode: 'fork' }
     }
   ]
@@ -107,7 +107,7 @@ describe('tileResolveFields', () => {
       'resolve',
       'external_resume'
     ])) {
-      test(`hides the continue button when a discord link exists (${name}, live ${kind})`, () => {
+      test(`keeps the continue button when a discord link exists (${name}, live ${kind})`, () => {
         const item = {
           id: 'UI-1',
           interactive_sessions: [
@@ -118,7 +118,7 @@ describe('tileResolveFields', () => {
 
         const fields = tileResolveFields(item, false);
 
-        expect(fields.resolve_action).toBeUndefined();
+        expect(fields.resolve_action).toBe(true);
       });
     }
   }
@@ -160,7 +160,7 @@ describe('tileResolveFields', () => {
   );
 
   test.each(/** @type {const} */ (['inquiry', 'resolve', 'external_resume']))(
-    'hides the button for a linked live conversation on a card with no row (%s)',
+    'keeps the button for a linked live conversation on a card with no row (%s)',
     (kind) => {
       const item = {
         id: 'UI-1',
@@ -173,7 +173,7 @@ describe('tileResolveFields', () => {
 
       const fields = tileResolveFields(item, false);
 
-      expect(fields.resolve_action).toBeUndefined();
+      expect(fields.resolve_action).toBe(true);
     }
   );
 
@@ -277,7 +277,7 @@ describe('tileResolveFields', () => {
     const fields = tileResolveFields(item, false);
 
     expect(fields.resolve_title).toBe(
-      '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 실패한 단계를 다시 돌립니다'
+      '별도 해결 세션을 엽니다 — Worker로 넘기면 Worker가 실패한 단계를 다시 돌립니다'
     );
   });
 
@@ -299,7 +299,7 @@ describe('tileResolveFields', () => {
     const fields = tileResolveFields(item, false);
 
     expect(fields.resolve_title).toBe(
-      '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 실패한 폐기를 다시 시도합니다'
+      '별도 해결 세션을 엽니다 — Worker로 넘기면 Worker가 실패한 폐기를 다시 시도합니다'
     );
   });
 
@@ -355,7 +355,7 @@ describe('tileResolveFields takeover row (UI-9w5l §3.4)', () => {
       { op: 'external_wait_check', label: '[지금 확인]', payload: {} },
       {
         op: 'worker-resolve-in-session',
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         title: '서버가 정한 바로 실행 정리 설명',
         placement: 'card',
         payload: { root_dir: '/r', bead_id: 'UI-1', wait_id: 'w-0123456789ab' }
@@ -410,7 +410,7 @@ describe('liveConversationResolution (UI-9w5l §3.5)', () => {
     ]);
 
     expect(line).toBe(
-      '[세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
+      '[이어하기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
     );
   });
 
@@ -419,10 +419,10 @@ describe('liveConversationResolution (UI-9w5l §3.5)', () => {
       session('resolve', { discord_url: null, discord_pending: true })
     ]);
 
-    expect(line).toContain('[세션에서 이어가기]');
+    expect(line).toContain('[이어하기]');
   });
 
-  test('keeps [세션에서 이어가기] while the Discord thread is pending', () => {
+  test('keeps [이어하기] while the Discord thread is pending', () => {
     const item = {
       id: 'UI-1',
       ...MATERIALS.cleanup_failed,
@@ -536,7 +536,7 @@ describe('tileResolveFields pair anchor (UI-18a5 §3.2)', () => {
     expect(fields.pair_held).toBe(false);
   });
 
-  test('draws [세션에서 이어가기] on a stale residue failure tile without a pair anchor', () => {
+  test('draws [세션에서 해결] on a stale residue failure tile without a pair anchor', () => {
     const item = {
       id: 'UI-1',
       run_state: 'failed',
@@ -547,9 +547,10 @@ describe('tileResolveFields pair anchor (UI-18a5 §3.2)', () => {
 
     expect(fields).toEqual({
       resolve_action: true,
+      resolve_label: '세션에서 해결',
       resolve_enabled: true,
       resolve_title:
-        '대화 세션을 엽니다 — 잔재 처분 실패의 원인을 정리하고, Worker로 넘기면 Worker가 같은 잔재 처분 검사로 디스패치를 한 번 다시 돌립니다'
+        '별도 해결 세션을 엽니다 — 잔재 처분 실패의 원인을 정리하고, Worker로 넘기면 Worker가 같은 잔재 처분 검사로 디스패치를 한 번 다시 돌립니다'
     });
   });
 
@@ -566,7 +567,7 @@ describe('tileResolveFields pair anchor (UI-18a5 §3.2)', () => {
     expect(fields.pair_anchor).toBe('discard');
   });
 
-  test('draws [세션에서 이어가기] on a landing deploy failure tile without a pair anchor', () => {
+  test('draws [세션에서 해결] on a landing deploy failure tile without a pair anchor', () => {
     const item = {
       id: 'UI-1',
       run_state: 'failed',
@@ -578,13 +579,14 @@ describe('tileResolveFields pair anchor (UI-18a5 §3.2)', () => {
 
     expect(fields).toEqual({
       resolve_action: true,
+      resolve_label: '세션에서 해결',
       resolve_enabled: true,
       resolve_title:
-        '대화 세션을 엽니다 — 착지 배포 실패의 원인을 정리하고, Worker로 넘기면 Worker가 실패한 착지 단계(배포)부터 한 번 다시 실행합니다'
+        '별도 해결 세션을 엽니다 — 착지 배포 실패의 원인을 정리하고, Worker로 넘기면 Worker가 실패한 착지 단계(배포)부터 한 번 다시 실행합니다'
     });
   });
 
-  test('draws no [세션에서 이어가기] on an ordinary failure tile', () => {
+  test('draws no [세션에서 해결] on an ordinary failure tile', () => {
     const item = {
       id: 'UI-1',
       run_state: 'failed',
@@ -673,7 +675,7 @@ describe('tileResolveFields conversation handoff', () => {
         { op: 'worker-resolve-in-session', payload: {} },
         {
           op: 'worker-conversation-handoff',
-          label: '[워커로 이어가기]',
+          label: '[Worker에 작업 재개 요청]',
           title: '서버가 정한 설명',
           payload: { bead_id: 'UI-1', root_dir: '/r', attempt_id: 'a1' }
         },
@@ -703,7 +705,7 @@ describe('tileResolveFields conversation handoff', () => {
     });
   });
 
-  test('keeps the handoff beside a live conversation that hides the session action', () => {
+  test('keeps the handoff beside a live conversation with a Discord link', () => {
     const item = {
       id: 'UI-1',
       run_state: 'parked',
@@ -715,7 +717,7 @@ describe('tileResolveFields conversation handoff', () => {
 
     const fields = tileResolveFields(item, false, false);
 
-    expect(fields.resolve_action).toBeUndefined();
+    expect(fields.resolve_action).toBe(true);
     expect(fields.handoff_action).toBe(true);
   });
 
@@ -863,7 +865,7 @@ describe('tileResolveFields handback after a takeover (UI-3713 §3.3)', () => {
   });
 
   test.each(['inquiry', 'resolve', 'external_resume'])(
-    'shows [워커로 이어가기] on a live %s takeover marked handback_allowed',
+    'shows [Worker에 작업 재개 요청] on a live %s takeover marked handback_allowed',
     (kind) => {
       const item = {
         id: 'UI-1',
@@ -897,7 +899,7 @@ describe('tileResolveFields handback after a takeover (UI-3713 §3.3)', () => {
     );
   });
 
-  test('hides [워커로 이어가기] on a live takeover without handback_allowed', () => {
+  test('hides [Worker에 작업 재개 요청] on a live takeover without handback_allowed', () => {
     const item = {
       id: 'UI-1',
       run_state: 'parked',
@@ -910,7 +912,7 @@ describe('tileResolveFields handback after a takeover (UI-3713 §3.3)', () => {
     expect(fields.pair_held).toBe(true);
   });
 
-  test('hides [워커로 이어가기] on a closing takeover even when handback_allowed', () => {
+  test('hides [Worker에 작업 재개 요청] on a closing takeover even when handback_allowed', () => {
     const item = {
       id: 'UI-1',
       run_state: 'parked',
@@ -1002,7 +1004,7 @@ describe('repoOperationResolveFields (UI-jbl1 §3.3)', () => {
     expect(fields).toEqual({});
   });
 
-  test('shows a linked live conversation instead of the button', () => {
+  test('shows a linked live conversation with the focus button', () => {
     const live = session('resolve', {
       tmux_window: 'resolve-repo-op-op-1',
       discord_state: 'ready',
@@ -1013,7 +1015,14 @@ describe('repoOperationResolveFields (UI-jbl1 §3.3)', () => {
       card({ interactive_sessions: [live] })
     );
 
-    expect(fields).toEqual({ conversation: live });
+    expect(fields).toEqual({
+      conversation: live,
+      resolve_action: true,
+      resolve_enabled: true,
+      resolve_label: '이어하기',
+      resolve_title:
+        '열린 대화의 대화 세션 창을 앞으로 부릅니다 — 새 세션을 띄우지 않습니다'
+    });
   });
 
   test('draws the focus button beside a live conversation without a link', () => {
@@ -1028,6 +1037,7 @@ describe('repoOperationResolveFields (UI-jbl1 §3.3)', () => {
 
     expect(fields).toEqual({
       resolve_action: true,
+      resolve_label: '이어하기',
       resolve_enabled: true,
       resolve_title:
         '열린 대화의 대화 세션 창을 앞으로 부릅니다 — 새 세션을 띄우지 않습니다',
@@ -1066,7 +1076,7 @@ describe('tileResolveFields — foreign_handoff row (UI-k467 §3.7)', () => {
     }
   };
 
-  test('stands [세션에서 이어가기] on a foreign handoff row', () => {
+  test('stands [세션에서 해결] on a foreign handoff row', () => {
     const item = { id: 'UI-1', ...FOREIGN_HANDOFF };
 
     const fields = tileResolveFields(item, false);
@@ -1074,7 +1084,7 @@ describe('tileResolveFields — foreign_handoff row (UI-k467 §3.7)', () => {
     expect(fields.resolve_action).toBe(true);
   });
 
-  test('draws no [워커로 이어가기] pair on a foreign handoff row', () => {
+  test('draws no [Worker에 작업 재개 요청] pair on a foreign handoff row', () => {
     const item = { id: 'UI-1', ...FOREIGN_HANDOFF };
 
     const fields = tileResolveFields(item, false);
@@ -1099,20 +1109,28 @@ describe('tileResolveFields — foreign_handoff row (UI-k467 §3.7)', () => {
 });
 
 describe('tileResolveFields session lane (UI-lbm5 §4.5-§4.6)', () => {
-  test('omits continuation buttons on a running session-lane tile', () => {
+  test('offers focus on a running session-lane tile', () => {
     const fields = tileResolveFields({
       id: 'UI-1',
+      session_return: 'focus',
       exec: 'session',
       run_state: 'running',
       interactive_sessions: [session(/** @type {any} */ ('session_lane'))]
     });
 
-    expect(fields).toEqual({});
+    expect(fields).toEqual({
+      resolve_action: true,
+      resolve_enabled: true,
+      resolve_label: '이어하기',
+      resolve_title:
+        '열린 대화의 대화 세션 창을 앞으로 부릅니다 — 새 세션을 띄우지 않습니다'
+    });
   });
 
-  test('omits continuation buttons beside a session-lane Discord link', () => {
+  test('offers focus beside a session-lane Discord link', () => {
     const fields = tileResolveFields({
       id: 'UI-1',
+      session_return: 'focus',
       exec: 'session',
       run_state: 'running',
       interactive_sessions: [
@@ -1122,7 +1140,13 @@ describe('tileResolveFields session lane (UI-lbm5 §4.5-§4.6)', () => {
       ]
     });
 
-    expect(fields).toEqual({});
+    expect(fields).toEqual({
+      resolve_action: true,
+      resolve_enabled: true,
+      resolve_label: '이어하기',
+      resolve_title:
+        '열린 대화의 대화 세션 창을 앞으로 부릅니다 — 새 세션을 띄우지 않습니다'
+    });
   });
 
   test('draws nothing on a running session-lane tile whose window is closing', () => {
@@ -1138,10 +1162,11 @@ describe('tileResolveFields session lane (UI-lbm5 §4.5-§4.6)', () => {
     expect(fields).toEqual({});
   });
 
-  test('offers the Worker override alone on a failed session lane (UI-qihr)', () => {
+  test('offers resume and Worker override on a failed session lane (UI-qihr)', () => {
     const fields = tileResolveFields({
       id: 'UI-1',
       attempt_id: 'a1',
+      session_return: 'restore',
       exec: 'session',
       run_state: 'failed',
       failure: { cause: 'session_exited' },
@@ -1165,7 +1190,11 @@ describe('tileResolveFields session lane (UI-lbm5 §4.5-§4.6)', () => {
       handoff_exec: 'worker',
       pair_anchor: 'handoff'
     });
-    expect(fields.resolve_action).toBeUndefined();
+    expect(fields.resolve_label).toBe('이어하기');
+    expect(fields.other_actions?.map((action) => action.label)).toEqual([
+      'Worker에 작업 재개 요청',
+      '자동 실행으로 전환'
+    ]);
   });
 
   test('withholds a closed session override from worker-ineligible (UI-qihr)', () => {
@@ -1178,10 +1207,13 @@ describe('tileResolveFields session lane (UI-lbm5 §4.5-§4.6)', () => {
       failure: { cause: 'session_exited' }
     });
 
-    expect(fields).toEqual({});
+    expect(fields.handoff_action).toBeUndefined();
+    expect(fields.other_actions?.map((action) => action.label)).toEqual([
+      'Worker에 작업 재개 요청'
+    ]);
   });
 
-  test('stands no [워커로 이어가기] on a worker-ineligible row', () => {
+  test('stands no [Worker에 작업 재개 요청] on a worker-ineligible row', () => {
     const fields = tileResolveFields({
       id: 'UI-1',
       run_state: 'waiting',
@@ -1235,7 +1267,7 @@ describe('tileResolveFields paused row (UI-6kj0 §3.1-§3.2)', () => {
       { op: 'worker-resolve-in-session', payload: {} },
       {
         op: 'worker-conversation-handoff',
-        label: '[워커로 이어가기]',
+        label: '[Worker에 작업 재개 요청]',
         title: '서버가 정한 설명',
         payload: { bead_id: 'UI-1', root_dir: '/r', attempt_id: 'a1' }
       },
@@ -1243,7 +1275,7 @@ describe('tileResolveFields paused row (UI-6kj0 §3.1-§3.2)', () => {
     ]
   };
 
-  test('stands [세션에서 이어가기] alone on a paused row', () => {
+  test('stands [이어하기] alone on a paused row', () => {
     const item = paused();
 
     const fields = tileResolveFields(item, false, false);
@@ -1295,7 +1327,7 @@ describe('tileResolveFields paused row (UI-6kj0 §3.1-§3.2)', () => {
 
     expect(fields).toMatchObject({
       resolve_title:
-        '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 실패한 폐기를 다시 시도합니다',
+        '별도 해결 세션을 엽니다 — Worker로 넘기면 Worker가 실패한 폐기를 다시 시도합니다',
       pair_anchor: 'discard'
     });
     expect(fields.pause_resume_mode).toBeUndefined();
@@ -1770,7 +1802,7 @@ describe('a stop a person may continue (UI-npf7)', () => {
   });
 
   test.each(REASONS)(
-    'stands [워커로 이어가기] beside [세션에서 이어가기] on a closed window waiting on %s',
+    'stands [Worker에 작업 재개 요청] beside [이어하기] on a closed window waiting on %s',
     (reason) => {
       const item = stoppedItem(closedStop(reason));
 
@@ -1802,7 +1834,7 @@ describe('a stop a person may continue (UI-npf7)', () => {
     ],
     ['a deployment condition', closedStop('condition')]
   ])(
-    'stands no [워커로 이어가기] on a closed window waiting on %s',
+    'stands no [Worker에 작업 재개 요청] on a closed window waiting on %s',
     (_label, attempt) => {
       const item = stoppedItem(attempt);
 
@@ -1813,7 +1845,7 @@ describe('a stop a person may continue (UI-npf7)', () => {
   );
 
   test.each(['past_failure_line', 'environment_line'])(
-    'stands [워커로 이어가기] on a window closed on %s',
+    'stands [Worker에 작업 재개 요청] on a window closed on %s',
     (classification) => {
       const item = stoppedItem(
         closedStop('unclassified', {
@@ -1837,7 +1869,7 @@ describe('a stop a person may continue (UI-npf7)', () => {
     }
   );
 
-  test('disables [세션에서 이어가기] while a Worker resume is reserved', () => {
+  test('disables [이어하기] while a Worker resume is reserved', () => {
     const item = stoppedItem(
       closedStop('authority', { resume_reserved: { stop_id: 'stop-1', at: 1 } })
     );
@@ -1879,4 +1911,75 @@ describe('a stop a person may continue (UI-npf7)', () => {
       resolve_enabled: true
     });
   });
+});
+
+test.each(['claude', 'codex', 'agy'])(
+  'offers both supported direct actions for %s even without a default transcript',
+  (provider) => {
+    const item = {
+      kind: 'session',
+      id: 'D',
+      session_refs: [
+        { current: true, provider, session_id: 'current', locality: 'missing' }
+      ],
+      direct_session: { continue: [provider], finish: [provider] }
+    };
+
+    const fields = tileResolveFields(item);
+    const finish = sessionFinishFields(item);
+
+    expect(fields).toMatchObject({
+      resolve_enabled: true,
+      resolve_label: '이어하기',
+      resolve_op: 'worker-session-continue'
+    });
+    expect(finish.finish_action?.enabled).toBe(true);
+    expect(fields.other_actions).toBeUndefined();
+  }
+);
+
+test('keeps 마무리 on the old route when the hub carries another finish text', () => {
+  const item = {
+    kind: 'session',
+    id: 'D',
+    session_refs: [
+      {
+        current: true,
+        provider: 'claude',
+        session_id: 'current',
+        locality: 'missing'
+      }
+    ],
+    direct_session: { continue: ['claude', 'codex', 'agy'], finish: ['claude'] }
+  };
+
+  const fields = tileResolveFields(item);
+  const finish = sessionFinishFields(item);
+
+  expect(fields.resolve_enabled).toBe(true);
+  expect(finish.finish_action?.enabled).toBe(false);
+});
+
+test('keeps only handoff recovery on a pending direct session', () => {
+  const item = {
+    kind: 'session',
+    id: 'D',
+    handoff_pending: true,
+    session_refs: [
+      {
+        current: true,
+        provider: 'claude',
+        session_id: 'current',
+        locality: 'local'
+      }
+    ],
+    direct_session: { continue: ['claude'], finish: ['claude'] }
+  };
+
+  const fields = tileResolveFields(item);
+
+  expect(fields.resolve_action).toBeUndefined();
+  expect(fields.other_actions?.map((action) => action.label)).toEqual([
+    'Worker에 넘기기'
+  ]);
 });

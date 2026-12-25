@@ -72,6 +72,7 @@ import {
 } from './merge-live-progress.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
 import { mergeTrackTemplate } from './merge-track.js';
+import { otherActionsMenu } from './other-actions.js';
 import { placementTitle } from './placement.js';
 import { planDefaultLane } from './plan-place.js';
 import {
@@ -623,14 +624,13 @@ export function discardProjection(operations, bead_id, input = {}) {
   return {
     action: !input.external && !input.done,
     enabled: !blocked_reason && (!operation || !!error),
-    // 실패한 Bead 폐기의 재시도는 그 행의 `[워커로 이어가기]`다 (UI-18a5
-    // §3.2). 잔재 백업 폐기는 Bead 폐기 실패가 아니라 그대로 둔다.
+    // A stale-work backup has its own retry and abandon operations.
     label: stale_recovery
       ? error
         ? '백업 정리 재시도'
         : '백업 후 새로 시작'
       : error
-        ? '워커로 이어가기'
+        ? '폐기 재시도'
         : '폐기',
     title:
       blocked_reason ||
@@ -2144,11 +2144,25 @@ export function interactiveProgressLineTemplate(views, now = Date.now()) {
     return '';
   }
   return html`<div class="rtile__activity rtile__activity--session">
-    <span class="rtile__activity-text">▤ ${message.text}</span>
+    <span class="rtile__activity-text"
+      >▤ ${conversationProgressText(message.text)}</span
+    >
     ${typeof message.at === 'number'
       ? timeSpan(message.at, 'rel', now, { cls: 'rtile__activity-age' })
       : ''}
   </div>`;
+}
+
+/**
+ * Keep the scheduler's durable unreadable-answer markers intact.
+ *
+ * @param {string} text
+ */
+function conversationProgressText(text) {
+  return text.replace(
+    /^(마지막 답변을 읽지 못함 — (?:대화 세션|tmux) 창에서 확인한 뒤 답하거나 )\[워커로 이어가기\]$/,
+    '$1⋯ 다른 작업에서 [Worker에 작업 재개 요청]'
+  );
 }
 
 /**
@@ -2158,7 +2172,7 @@ export function interactiveProgressLineTemplate(views, now = Date.now()) {
 export function interactiveSessionBadgesTemplate(views, options) {
   const now = options.now ?? Date.now();
   // A session-lane window speaks through its tile's own slots (UI-lbm5 §4.6):
-  // the `[세션에서 이어가기]` operation and the slot-3 conversation line.
+  // the `[이어하기]` operation and the slot-3 conversation line.
   return (views || [])
     .filter((view) => view.kind !== 'session_lane')
     .map((view) => {
@@ -2381,7 +2395,7 @@ function conversationProgressTemplate(view, now, spec_label) {
   const message =
     startup || (!spec_label && view.turn_state === 'running')
       ? ''
-      : view.last_message?.text || '';
+      : conversationProgressText(view.last_message?.text || '');
   if (!tail && !message && !spec_label) {
     return '';
   }
@@ -2403,7 +2417,7 @@ function conversationProgressTemplate(view, now, spec_label) {
 
 /**
  * The `↗ Discord` link of a running session-lane window, beside its
- * `[세션에서 이어가기]` (UI-lbm5 §4.6). Without a bridged thread it is empty.
+ * `[이어하기]` (UI-lbm5 §4.6). Without a bridged thread it is empty.
  *
  * @param {import('./lane-model.js').InteractiveSessionView[]|undefined} views
  * @returns {import('lit-html').TemplateResult|''}
@@ -2466,16 +2480,16 @@ export function deployActionsTemplate(actions) {
       data-target-sha=${operation.target_sha}
       ?disabled=${disabled}
     >
-      ${focus ? '해소 세션 열기' : '세션에서 해결'}</button
+      ${actions.label}</button
     >${focus ? '' : confirmDeployButton(operation)}`;
 }
 
 /**
- * The `[세션에서 이어가기]` button (UI-18a5 §3.2), one part for every card
+ * The `[이어하기]` button (UI-18a5 §3.2), one part for every card
  * that carries `resolve_action` — the caller decides where it stands
  * (`pair_anchor`), never whether. `cls` is the card's own delegation class.
  *
- * @param {{ id: string, resolve_enabled?: boolean, resolve_title?: string }} item
+ * @param {{ id: string,resolve_label?:string,resolve_attempt_id?:string,resolve_op?:string, resolve_enabled?: boolean, resolve_title?: string }} item
  * @param {string} cls
  */
 export function resolveSessionButton(item, cls) {
@@ -2483,12 +2497,14 @@ export function resolveSessionButton(item, cls) {
     type="button"
     class="op-btn ${cls}"
     data-bead-id=${item.id}
-    aria-label="세션에서 이어가기"
+    aria-label=${item.resolve_label}
+    data-resolve-attempt=${item.resolve_attempt_id || ''}
+    data-resolve-op=${item.resolve_op || ''}
     ?disabled=${item.resolve_enabled === false}
     title=${item.resolve_title ||
-    '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 이 행을 잇습니다'}
+    '별도 해결 세션을 엽니다 — Worker로 넘기면 Worker가 이 행을 잇습니다'}
   >
-    세션에서 이어가기
+    ${item.resolve_label}
   </button>`;
 }
 
@@ -2686,22 +2702,25 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {import('../../../server/worker/deploy-exclusion.js').DeployCard} [deploy_card]
  * @property {boolean} [deploy_unknown]
  * @property {string} [merge_sha]
- * @property {boolean} [resolve_action] - Render the [세션에서 이어가기] action
- * (UI-jw27 §4, UI-18a5 §3.2). 슬롯 6 액션 foot에서 그 행의 [워커로 이어가기]
+ * @property {string} [resolve_label]
+ * @property {string} [resolve_attempt_id]
+ * @property {import('./tile-resolve.js').OtherAction[]} [other_actions]
+ * @property {boolean} [resolve_action] - Render the [이어하기] action
+ * (UI-jw27 §4, UI-18a5 §3.2). 슬롯 6 액션 foot에서 그 행의 [Worker에 작업 재개 요청]
  * 바로 앞에 서고, 재료(확인 필요·실패·외부 작업 완료 행)가 없으면 필드도
  * 없어 버튼 자체가 그려지지 않는다.
- * @property {boolean} [resolve_enabled] - Whether [세션에서 이어가기] may be
+ * @property {boolean} [resolve_enabled] - Whether [이어하기] may be
  * clicked; false while this row's own click is in flight.
  * @property {string} [resolve_title] - Tooltip: what the click starts.
- * @property {boolean} [handoff_action] - Render [워커로 이어가기] (UI-nuwy
- * §3.6) beside [세션에서 이어가기]; set by `tileResolveFields` from the server
+ * @property {boolean} [handoff_action] - Render [Worker에 작업 재개 요청] (UI-nuwy
+ * §3.6) beside [이어하기]; set by `tileResolveFields` from the server
  * projection only.
  * @property {boolean} [handoff_enabled] - false while this row's click waits.
  * @property {string} [handoff_title] - Tooltip.
  * @property {string|null} [handoff_attempt_id] - The stopped attempt handed back.
  * @property {string} [handoff_op] - The server-projected recovery resume operation.
  * @property {import('./tile-resolve.js').PairAnchor} [pair_anchor] -
- * Which button is this row's [워커로 이어가기] (UI-18a5 §3.2); the session
+ * Which button is this row's [Worker에 작업 재개 요청] (UI-18a5 §3.2); the session
  * button stands right in front of it. Set by `tileResolveFields` only.
  * @property {boolean} [pair_held] - A decided conversation outcome holds the
  * pair (both halves hidden); set by `tileResolveFields` only.
@@ -5051,39 +5070,19 @@ export function miniRow(item, options = {}) {
         ⏸ 보류로 전환
       </button>`
     : '';
-  // 세션·워커 이어가기 짝 (UI-18a5 §3.2): `[세션에서 이어가기]` ·
-  // `[워커로 이어가기]` 순서로 붙어 선다. 어느 버튼이 이 행의 `[워커로
-  // 이어가기]`인지(`pair_anchor`)는 `tileResolveFields` 하나가 정하고, 여기는
-  // 그 바로 앞에 세션 버튼을 둘 뿐이다 — 확인 필요의 대화 인계, 정리 실패의 주
-  // 버튼, 폐기 실패의 재시도, 외부 작업 완료의 fork 재개.
   const resolve_only = item.deploy_actions
     ? deployActionsTemplate(item.deploy_actions)
     : item.resolve_action
       ? resolveSessionButton(item, 'worker-mini__resolve')
       : '';
   const anchor = item.pair_anchor ?? null;
-  // [워커로 이어가기] (UI-nuwy §3.6) for a 확인 필요 row: the conversation
-  // handoff, server-projected.
-  const handoff_el = item.handoff_action
-    ? html`<button
-        type="button"
-        class="op-btn worker-mini__handoff"
-        data-bead-id=${item.id}
-        data-attempt-id=${item.handoff_attempt_id || ''}
-        data-handoff-op=${item.handoff_op || ''}
-        ?disabled=${item.handoff_enabled === false}
-        title=${item.handoff_title ||
-        '대화 창을 닫고 Worker가 같은 세션을 무인으로 이어갑니다'}
-      >
-        워커로 이어가기
-      </button>`
-    : '';
+  const menu = otherActionsMenu(item, 'worker-mini');
   const session_before = (/** @type {string} */ slot) =>
     anchor === slot ? resolve_only : '';
   const resolve_el = html`${exclusionButton(item.deploy_card)}${anchor ===
     null || anchor === 'handoff'
     ? resolve_only
-    : ''}${handoff_el}`;
+    : ''}`;
   const discard = item.discard;
   const discard_actions_el = discardActionsTemplate(item, resolve_el);
   // 파킹 처분 두 버튼 (UI-hs11 §3.5). 대기 레인 행에만 붙고, 머지/폐기와 같은
@@ -5217,7 +5216,7 @@ export function miniRow(item, options = {}) {
     item.deploy_actions ||
     item.deploy_card?.action ||
     item.resolve_action ||
-    item.handoff_action ||
+    menu ||
     item.discard_action ||
     discard?.action ||
     discard?.operation ||
@@ -5283,7 +5282,7 @@ export function miniRow(item, options = {}) {
             <span class="worker-mini__actions"
               >${session_before(
                 'merge'
-              )}${merge_el}${cancel_el}${discard_actions_el}</span
+              )}${merge_el}${cancel_el}${discard_actions_el}${menu}</span
             >
             ${timesMeta(item)}
           </div>`
@@ -5368,7 +5367,7 @@ export function miniRow(item, options = {}) {
                     'external'
                   )}${external_foot_el}${session_before(
                     'merge'
-                  )}${merge_el}${skip_el}${settle_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}${force_el}</span
+                  )}${merge_el}${skip_el}${settle_el}${cancel_el}${shelve_el}${defer_el}${discard_actions_el}${revise_els}${menu}${force_el}</span
                 >
                 ${discardReceiptTemplate(item)}
               </div>`
@@ -6223,10 +6222,11 @@ export function candidateCard(item, place_menu = null, options = {}) {
     ? ''
     : readinessChipTemplate(readiness_judgement, readiness_open);
   const external = externalWaitCardParts(item);
-  // 외부 작업 완료 행의 `[세션에서 이어가기]` (UI-18a5 §3.2): 유무와 자리는
-  // `tileResolveFields`가 정한다 — 그 행의 `[워커로 이어가기]`(fork 재개) 앞.
+  // 외부 작업 완료 행의 `[이어하기]` (UI-18a5 §3.2): 유무와 자리는
+  // `tileResolveFields`가 정한다 — 그 행의 `[Worker에 작업 재개 요청]`(fork 재개) 앞.
+  const menu = otherActionsMenu(item, 'worker-mini');
   const external_session_el =
-    item.resolve_action && item.pair_anchor === 'external'
+    item.resolve_action && item.pair_anchor !== 'discard'
       ? resolveSessionButton(item, 'worker-mini__resolve')
       : '';
   const slot4_el = html`${spec_after_blocker_el}${spec_after_blocker_open
@@ -6341,7 +6341,12 @@ export function candidateCard(item, place_menu = null, options = {}) {
       ? // 보류 변형에도 외부 대기 조작은 foot이다 (UI-l48z §4.3): 보류가 관찰을
         // 멈추지 않으므로 확인·중단·재개 출구가 카드에서 사라지면 안 된다.
         // `↺ 되살리기`는 그 뒤 슬롯 6이다 (UI-0d9i §3.5).
-        item.reason || external.badge || revive || cancel_followup
+        item.reason ||
+        external.badge ||
+        revive ||
+        cancel_followup ||
+        external_session_el ||
+        menu
         ? html`<div
             class="worker-card__foot${item.reason
               ? ''
@@ -6349,8 +6354,8 @@ export function candidateCard(item, place_menu = null, options = {}) {
           >
             ${cancel_followup}${spec_authoring_launches}${item.reason
               ? html`<span class="worker-card__reason">${item.reason}</span>`
-              : ''}${external.badge
-              ? html`${external_session_el}${external.actions}`
+              : ''}${external_session_el}${external.badge
+              ? external.actions
               : ''}${revive &&
             item.root_dir &&
             item.human_wait?.stage === 'confirmed'
@@ -6364,7 +6369,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
                   >
                     ↺ 되살리기
                   </button>`
-                : ''}
+                : ''}${menu}
           </div>`
         : ''
       : html`<div
@@ -6392,12 +6397,12 @@ export function candidateCard(item, place_menu = null, options = {}) {
                       : ''}"
                     >${item.reason}</span
                   >`
-                : ''}${external.badge
+                : ''}${external_session_el}${external.badge
                 ? // 외부 대기 사유가 입장을 막으므로 `↴ 대기로`는 뜻이 없다 —
                   // 그 자리가 대기 처분 조작이다 (UI-l48z §4.3). 외부 작업
                   // 완료면 짝의 세션 버튼이 fork 재개 바로 앞에 선다 (UI-18a5
                   // §3.2).
-                  html`${external_session_el}${external.actions}`
+                  external.actions
                 : html` <!-- 버튼식 큐 적재 (UI-58y2 §[대기로 ↴]): 후보 레인에서 대기로 가는
                  유일한 경로다 (UI-d13v §6). queue_placeable 하나가 준비도
                  세그먼트와 같은 자격을 말하며, blocked 자체는 막지 않는다.
@@ -6433,7 +6438,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
                       ↴ 대기로
                     </button>`}`}${discardActionsTemplate(
             item
-          )}${discardReceiptTemplate(item)}
+          )}${discardReceiptTemplate(item)}${menu}
         </div>`}${recommend && recommend.open ? recommend.box : ''}
     ${external.times}${timesMeta(item)}${item.human_wait?.stage === 'confirmed'
       ? humanWaitCheck(item.human_wait, Date.now())

@@ -1312,7 +1312,11 @@ describe('post_merge_jobs 정리 멈춤 행 (UI-i60a §1)', () => {
       cleanup({
         step: 'post_merge_jobs',
         reason: 'post_merge_job_failed',
-        pair: { resolve_action: true, pair_anchor: 'merge' }
+        pair: {
+          resolve_action: true,
+          resolve_label: '세션에서 해결',
+          pair_anchor: 'merge'
+        }
       })
     );
 
@@ -1320,7 +1324,7 @@ describe('post_merge_jobs 정리 멈춤 행 (UI-i60a §1)', () => {
       row.querySelectorAll('.worker-ev__acts button')
     ).map((button) => button.textContent?.trim());
 
-    expect(buttons).toEqual(['세션에서 이어가기', '정리 재시도', '⋯']);
+    expect(buttons).toEqual(['세션에서 해결', '정리 재시도', '⋯']);
   });
 
   test('keeps the raw job reason inspectable in 세부', () => {
@@ -1378,7 +1382,6 @@ describe('정리 멈춤 행의 짝 판정 (UI-18a5 §3.2)', () => {
               state: 'live',
               settled_at: null,
               launched_at: 1,
-              // A bridged conversation answers the click (UI-9w5l §3.5).
               discord_state: 'ready',
               discord_url: 'https://discord.com/channels/1/2',
               conversation
@@ -1403,14 +1406,14 @@ describe('정리 멈춤 행의 짝 판정 (UI-18a5 §3.2)', () => {
     return /** @type {HTMLElement} */ (mount.querySelector('.worker-ev'));
   }
 
-  test('drops the session half while the conversation is live', () => {
+  test('returns to the live conversation beside its Discord link', () => {
     const row = cleanupRowWith({ result: null, handoff: null });
 
     const buttons = Array.from(row.querySelectorAll('button')).map((button) =>
       button.textContent?.trim()
     );
 
-    expect(buttons).toEqual(['정리 재시도', '⋯']);
+    expect(buttons).toEqual(['이어하기', '정리 재시도', '⋯']);
   });
 
   test('hides both halves after the conversation took over', () => {
@@ -1427,7 +1430,7 @@ describe('정리 멈춤 행의 짝 판정 (UI-18a5 §3.2)', () => {
   });
 });
 
-describe('수동 배포 실패 행의 [세션에서 이어가기] (UI-jbl1 §3.3)', () => {
+describe('수동 배포 실패 행의 [세션에서 해결] (UI-jbl1 §3.3)', () => {
   /**
    * A failed manual deploy card carrying the server's resolve material.
    *
@@ -1473,7 +1476,7 @@ describe('수동 배포 실패 행의 [세션에서 이어가기] (UI-jbl1 §3.3
     ]);
 
     expect(buttons).toEqual([
-      ['세션에서 이어가기', 'op-1'],
+      ['세션에서 해결', 'op-1'],
       ['기록 닫기', 'op-1']
     ]);
     expect(
@@ -1512,12 +1515,14 @@ describe('수동 배포 실패 행의 [세션에서 이어가기] (UI-jbl1 §3.3
     });
   }
 
-  test('shows the linked live conversation window instead of the button', () => {
+  test('shows the linked live conversation window beside the button', () => {
     const mount = drawn(
       liveConversationFailure('https://discord.com/channels/1/2')
     );
 
-    expect(mount.querySelector('.worker-repo-op__resolve')).toBeNull();
+    expect(
+      mount.querySelector('.worker-repo-op__resolve')?.textContent?.trim()
+    ).toBe('이어하기');
     expect(
       mount.querySelector('.interactive-session-badge')?.textContent
     ).toContain('bdui-inquiry:resolve-repo-op-op-1');
@@ -1649,7 +1654,7 @@ describe('session-inquiry drawer row (UI-gske §3.4)', () => {
     expect(mount.querySelector('.worker-session-inquiry__resolve')).toBeNull();
   });
 
-  test('draws the live conversation badge instead of the button when it has a Discord thread', () => {
+  test('draws the live conversation badge beside the button when it has a Discord thread', () => {
     const mount = drawRows([
       inquiry({
         interactive_sessions: [
@@ -1672,7 +1677,11 @@ describe('session-inquiry drawer row (UI-gske §3.4)', () => {
       })
     ]);
 
-    expect(mount.querySelector('.worker-session-inquiry__resolve')).toBeNull();
+    expect(
+      mount
+        .querySelector('.worker-session-inquiry__resolve')
+        ?.textContent?.trim()
+    ).toBe('이어하기');
     expect(
       mount.querySelector('.interactive-session-badge')?.getAttribute('title')
     ).toContain('사람 필요');

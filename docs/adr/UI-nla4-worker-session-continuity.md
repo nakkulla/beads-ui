@@ -21,7 +21,7 @@ supersedes: ['UI-cgtk-2', 'UI-kfu5']
 
 성공은 확인된 결과로만 인정한다. 정식 결과 줄과 실제 공급자 거절의 판독, 계정 귀속, 하위 실행 한도 회복과 사람 입력 우선 규칙은 유지한다. 한도 회복 시 준비 신호와 같은 턴의 한도 근거가 있는 원래 질문에 사람이 먼저 입력하지 않았을 때만 한 번 이어간다. [기존 정산 결정](https://github.com/nakkulla/beads-ui/blob/95e99712f0ce59b1ad130f00170c80aceacb0de3/docs/adr/UI-cgtk-2-auto-hub-result-line-settlement.md#decision)의 나머지 승계 조항을 유지하고, UI-lbm5에서 이어진 사람 참여 세션의 일시정지 제한은 입력을 보호하는 정지 절차로 바꾼다.
 
-`server/worker/scheduler.js`가 배정과 정산을 맡고 창 조작은 dotfiles의 `docs/contracts/session-hub-v1.md`를 따른다. [검증 인계](UI-s1dc-verification-handoff.md), [직접 세션 인계와 수동 종료](UI-qihr-closed-session-worker-handoff.md), [대화 결과 판독](UI-sw8k4-conversation-result-record-format.md), [배포 대기](UI-45ce-2-quickfix-deploy-wait.md)의 권한과 증거 기준을 유지한다.
+`server/worker/scheduler.js`가 배정과 정산을 맡고 창 조작은 dotfiles의 `docs/contracts/session-hub-v1.md`를 따른다. [검증 인계](UI-s1dc-verification-handoff.md), [직접 세션 인계와 수동 종료](UI-kbv2-same-conversation-return.md), [대화 결과 판독](UI-sw8k4-conversation-result-record-format.md), [배포 대기](UI-45ce-2-quickfix-deploy-wait.md)의 권한과 증거 기준을 유지한다.
 
 ## Consequences
 

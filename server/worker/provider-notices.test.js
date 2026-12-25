@@ -380,7 +380,7 @@ describe('a resume refused for good', () => {
           '🤖 🚨 자동 재개 실패 — dotfiles-1 첫 이슈',
           '이유: 이전 대화를 이어갈 수 없음 (prior_session_unavailable)',
           '계정: Claude · a@example.com (계정A)',
-          '할 일: Worker 화면에서 ↻ 이어하기를 눌러 주세요',
+          '할 일: Worker 화면의 ⋯ 다른 작업에서 [Worker에 작업 재개 요청]을 눌러 주세요',
           '리포: dotfiles'
         ].join('\n'),
         edits: 0,

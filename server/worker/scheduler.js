@@ -147,6 +147,7 @@ import {
   shellQuote
 } from './attempt-facts.js';
 import { readAttemptPrompts, writeAttemptPrompts } from './attempt-prompts.js';
+import { isPlainRestore, stoppedAttemptSession } from './attempt-return.js';
 import { isNoProgressStop } from './authoring-evidence.js';
 import { queuedAuthoringVerification } from './authoring-placement.js';
 import { readAutomaticHubTurn, readCodexLimit } from './automatic-hub-turn.js';
@@ -16622,8 +16623,9 @@ export function createScheduler(deps) {
     });
   }
 
-  /** The result-line stand-in the `[워커로 이어가기]` click carries (§3.6). */
-  const CONVERSATION_BUTTON_LINE = '사용자가 [워커로 이어가기]로 넘김';
+  /** The result-line stand-in the `[Worker에 작업 재개 요청]` click carries (§3.6). */
+  const CONVERSATION_BUTTON_LINE =
+    '사용자가 [Worker에 작업 재개 요청]으로 넘김';
 
   /**
    * Whether an interactive record is a Worker session conversation still
@@ -19502,7 +19504,7 @@ export function createScheduler(deps) {
                 ? failure.code
                 : 'repo_operation_failed',
             reason_detail: `자가 수리: 소진 — ${exhausted}`,
-            next_action: '[세션에서 이어가기]·[↻ 정리 재시도]',
+            next_action: '[세션에서 해결]·[↻ 정리 재시도]',
             conversation,
             repo: exhausted_landing?.attempt.repo ?? workspace
           });
@@ -28580,6 +28582,8 @@ export function createScheduler(deps) {
         record.state === 'live' &&
         record.settled_at === null &&
         record.startup_passed_at == null &&
+        // A person answers the startup screens of a reopened conversation.
+        !isPlainRestore(record) &&
         typeof launcher.startupScreen === 'function';
       if (startup_target && record.provider === 'claude') {
         const marked =
@@ -28822,12 +28826,17 @@ export function createScheduler(deps) {
             : null;
         if (
           opening === 'pending' ||
-          (opening?.conversation?.reentry &&
+          (opening &&
+            (opening.conversation?.reentry || isPlainRestore(opening)) &&
             (opening.attempt_id !==
               latestImplementationAttempt(deps.store.snapshot(workspace), row)
                 ?.attempt_id ||
-              (opening.session_id && opening.session_id !== pane.session_id) ||
-              opening.provider !== pane.agent_runtime ||
+              // A window reopened a moment ago names neither of these yet.
+              ((pane.session_id || !isPlainRestore(opening)) &&
+                opening.session_id &&
+                opening.session_id !== pane.session_id) ||
+              ((pane.agent_runtime || !isPlainRestore(opening)) &&
+                opening.provider !== pane.agent_runtime) ||
               opening.cwd !== pane.cwd)) ||
           (active &&
             (!opening ||
@@ -31955,7 +31964,8 @@ export function createScheduler(deps) {
         bead_id,
         failure_class: STALE_RESIDUE_FAILURE_CLASS,
         reason,
-        next_action: '[세션에서 이어가기]·[↻ 이어하기]·[폐기]',
+        next_action:
+          '[세션에서 해결]·⋯ 다른 작업에서 [Worker에 작업 재개 요청]·[폐기]',
         conversation,
         repo: repo ?? workspace
       });
@@ -32098,7 +32108,7 @@ export function createScheduler(deps) {
             : 'repo_operation_failed',
         reason_detail:
           typeof failure.summary === 'string' ? failure.summary : null,
-        next_action: '[세션에서 이어가기]·[↻ 정리 재시도]',
+        next_action: '[세션에서 해결]·[↻ 정리 재시도]',
         conversation,
         repo
       });
@@ -37757,13 +37767,20 @@ export function createScheduler(deps) {
           : resumeOneAgyReview(workspace, prior, true);
       }
     }
-    if (!isUserPausedAttempt(prior) && !prior?.cause_detail?.tool_fix_id) {
+    const restorable = stoppedAttemptSession(prior);
+    if (
+      !isUserPausedAttempt(prior) &&
+      !prior?.cause_detail?.tool_fix_id &&
+      !restorable
+    ) {
       return resumeAttempt(workspace, attempt_id, continuation);
     }
     const bead_id = /** @type {string} */ (prior.bead_id);
     const record = q.interactive_sessions?.[`${bead_id}:inquiry`];
     const inquiry = deps.directionInquiry;
     if (
+      (restorable &&
+        recoverConversationOpening(workspace, bead_id + ':inquiry') !== null) ||
       (!continuation.conversation_return &&
         !!record &&
         record.settled_at === null) ||
@@ -45002,6 +45019,10 @@ export function createScheduler(deps) {
       isOpenConversation(q.interactive_sessions?.[bead_id + ':inquiry']) &&
       hasPrerequisite(q.interactive_sessions[bead_id + ':inquiry'].conversation)
     ) {
+      return PRIOR_WINDOW_ACTIVE;
+    }
+    const reopened = q.interactive_sessions?.[bead_id + ':inquiry'];
+    if (reopened?.settled_at === null && isPlainRestore(reopened)) {
       return PRIOR_WINDOW_ACTIVE;
     }
     if (latest.status === 'failed') {

@@ -315,12 +315,12 @@ describe('completion verify hold', () => {
       `- 대상: ${'a'.repeat(40)} (base ${'b'.repeat(40)})`
     );
     expect(comment.mock.calls[0][1]).toContain(
-      '- 다음: 수정 커밋을 같은 브랜치에 push → 자동 재검증·머지 · 또는 [세션에서 이어가기]'
+      '- 다음: 수정 커밋을 같은 브랜치에 push → 자동 재검증·머지 · 또는 [세션에서 해결]'
     );
     expect(hold).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         failure_class: '머지 전 검증 실패',
-        next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]'
+        next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 해결]'
       })
     );
   });
@@ -5746,7 +5746,7 @@ describe('needs_human notification at terminalize (UI-jw27 §2)', () => {
         failure_class: '배포 실패',
         reason: 'cleanup_failed:script_failed',
         reason_detail: 'deploy exited 2',
-        next_action: '[세션에서 이어가기] 또는 [정리 재시도]',
+        next_action: '[세션에서 해결] 또는 [정리 재시도]',
         pr_url: 'https://github.com/o/r/pull/1',
         repo: '/Users/me/GitHub/beads-ui'
       })
@@ -5820,7 +5820,7 @@ describe('needs_human notification at terminalize (UI-jw27 §2)', () => {
         bead_id: 'UI-root',
         failure_class: '외부 PR 사람 처리 필요',
         reason: 'foreign_handoff:foreign_deploy_unsupported',
-        next_action: '[세션에서 이어가기]'
+        next_action: '[세션에서 해결]'
       })
     ]);
   });
@@ -5853,7 +5853,7 @@ describe('needs_human notification at terminalize (UI-jw27 §2)', () => {
         bead_id: 'UI-root',
         failure_class: '정리 중단',
         reason: 'cleanup_failed:script_failed',
-        next_action: '[세션에서 이어가기] 또는 [정리 재시도]'
+        next_action: '[세션에서 해결] 또는 [정리 재시도]'
       })
     ]);
   });
@@ -6137,7 +6137,7 @@ describe('needs_human notification at terminalize (UI-jw27 §2)', () => {
     expect(messages[0].split('\n')[0]).toBe(
       '🤖 🙋 확인 필요 · post-merge 잡 실패 — UI-root'
     );
-    expect(messages[0]).toContain('대화를 열지 못함 — [세션에서 이어가기]');
+    expect(messages[0]).toContain('대화를 열지 못함 — [세션에서 해결]');
   });
 
   test('terminalizes normally when the notifier throws', async () => {
@@ -6337,7 +6337,7 @@ describe('영수증 보류의 해소 가능성 분류 (UI-jxs3 §4)', () => {
         bead_id: 'UI-root',
         failure_class: '머지 게이트 보류',
         reason: 'receipt_unresolvable:approval_forged',
-        next_action: '[머지] 재클릭 또는 [세션에서 이어가기]'
+        next_action: '[머지] 재클릭 또는 [세션에서 해결]'
       })
     ]);
   });
@@ -6528,13 +6528,13 @@ describe('worker/completion-intent foreign_handoff class (UI-k467 §3.7)', () =>
   test('names only the session continuation as the foreign_handoff exit', () => {
     const next = needsHumanNextAction('foreign_handoff');
 
-    expect(next).toBe('[세션에서 이어가기]');
+    expect(next).toBe('[세션에서 해결]');
   });
 
   test('keeps the merge-gate exits apart from the foreign handoff ones', () => {
     const next = needsHumanNextAction('merge_gate');
 
-    expect(next).toBe('[머지] 재클릭 또는 [세션에서 이어가기]');
+    expect(next).toBe('[머지] 재클릭 또는 [세션에서 해결]');
   });
 });
 
@@ -6642,7 +6642,7 @@ describe('정리 중단 announcer (UI-gske §3.5)', () => {
         failure_class: '정리 중단',
         reason: 'local_branch_delete_failed',
         reason_detail: 'branch -D failed',
-        next_action: '[세션에서 이어가기] 또는 [정리 재시도]',
+        next_action: '[세션에서 해결] 또는 [정리 재시도]',
         conversation: { session: 'launched' },
         pr_url: 'https://github.com/o/r/pull/1',
         repo: '/Users/me/GitHub/beads-ui'
@@ -9549,7 +9549,7 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
         expect(h.hold).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({
             reason: `script_failed:대기 종료: ${token}`,
-            next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]'
+            next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 해결]'
           })
         );
         expect(h.comment).toHaveBeenCalledTimes(1);

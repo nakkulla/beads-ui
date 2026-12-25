@@ -102,21 +102,22 @@ const RELEASE_CONFIRM =
  * detail-only button, says so.
  */
 const RESOLUTIONS = Object.freeze({
-  session: '[세션에서 이어가기]로 같은 세션과 대화해 답한다',
-  stop: '[워커로 이어가기]로 막힌 곳부터 다시 확인하게 하거나, [세션에서 이어가기]로 대화해 정한다',
+  session: '[이어하기]로 같은 세션과 대화해 답한다',
+  stop: '⋯ 다른 작업에서 [Worker에 작업 재개 요청]으로 막힌 곳부터 다시 확인하게 하거나, [이어하기]로 대화해 정한다',
   resume_held: '재개가 예약되어 있다 — 막고 있는 사유를 풀면 Worker가 이어간다',
   live_answer:
-    '열린 대화에서 답한다 — Discord 스레드, 또는 [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 부른다',
+    '열린 대화에서 답한다 — Discord 스레드, 또는 [이어하기]로 맥의 대화 세션 창을 앞으로 부른다',
   takeover:
-    '[세션에서 이어가기]로 해결 세션을 열어 서버의 바로 실행 기록을 확인·정리한다 — 정리되면 다음 관측에서 대기가 풀린다',
-  resume_failed: '[새 세션으로] 또는 [워커로 이어가기]로 다시 이어간다',
+    '[세션에서 해결]로 해결 세션을 열어 서버의 바로 실행 기록을 확인·정리한다 — 정리되면 다음 관측에서 대기가 풀린다',
+  resume_failed:
+    '[새 세션으로] 또는 [Worker에 작업 재개 요청]으로 다시 이어간다',
   resume_failed_session:
-    '[세션에서 이어가기], [새 세션으로] 또는 [워커로 이어가기]로 다시 이어간다',
+    '[이어하기], [새 세션으로] 또는 [Worker에 작업 재개 요청]으로 다시 이어간다',
   running_stop: '[관찰 중단]으로 어긋난 대기를 정리한다',
   completing_release: '상세 패널의 [대기 해제]로 어긋난 대기를 정리한다',
   orphan_key: '[관찰 중단]으로 남은 대기 키를 지운다',
   session_inquiry:
-    '[세션에서 이어가기]로 답을 기다리던 해소 세션을 같은 세션으로 다시 열어 답한다'
+    '[이어하기]로 답을 기다리던 해소 세션을 같은 세션으로 다시 열어 답한다'
 });
 
 /** The release of a session-owned human-needed row (UI-gske §3.3). */
@@ -436,7 +437,7 @@ export const SESSION_CONTINUE_OP = 'worker-resolve-in-session';
 function workerResumeAction(result, attempt_id) {
   return {
     op: 'worker-attempt-resume',
-    label: '[워커로 이어가기]',
+    label: '[Worker에 작업 재개 요청]',
     title: '보존된 작업 공간에서 Worker가 같은 세션을 이어갑니다',
     payload: { ...result.subject, attempt_id }
   };
@@ -471,7 +472,7 @@ function offerWorkerResume(result, queue, bead_id, attempt) {
 function sessionActions(result, attempt_id) {
   const payload = { ...result.subject, ...(attempt_id ? { attempt_id } : {}) };
   result.actions.push(
-    { op: SESSION_CONTINUE_OP, label: '[세션에서 이어가기]', payload },
+    { op: SESSION_CONTINUE_OP, label: '[이어하기]', payload },
     { op: 'worker-discard', label: '폐기', payload }
   );
 }
@@ -552,7 +553,7 @@ function localDateClock(at) {
  */
 export function conditionWaitRelease(schedule, expired) {
   return expired
-    ? '기한 지남 — [세션에서 이어가기]로 원인을 보거나 [정리 재시도]'
+    ? '기한 지남 — [세션에서 해결]로 원인을 보거나 [정리 재시도]'
     : `다음 자동 재확인 ${localClock(schedule.next_at)} · 기한 ${localDateClock(schedule.deadline_at)} — 지금 다시 돌리려면 [정리 재시도]`;
 }
 
@@ -613,7 +614,7 @@ function judge(result, verdict, code) {
  */
 const OPERATION_RECOVERY_RELEASE = {
   repair:
-    '검증 실패를 세션에서 고친 뒤 [워커로 이어가기] — 이어갈 지시 또는 폐기를 결정합니다.',
+    '검증 실패를 세션에서 고친 뒤 ⋯ 다른 작업에서 [Worker에 작업 재개 요청] — 이어갈 지시 또는 폐기를 결정합니다.',
   reconcile: RECOVERY_WAIT_SENTENCES.reconcile
 };
 
@@ -624,7 +625,7 @@ const CONVERSATION_WAITING_MESSAGE =
 const CONVERSATION_LIMIT_MESSAGE =
   '한도 — 한도가 풀리거나 계정을 바꾸면 이어짐';
 
-/** The `[워커로 이어가기]` op for a conversation-stop wait (UI-nuwy §3.6). */
+/** The `[Worker에 작업 재개 요청]` op for a conversation-stop wait (UI-nuwy §3.6). */
 export const CONVERSATION_HANDOFF_OP = 'worker-conversation-handoff';
 
 /**
@@ -634,9 +635,9 @@ export const CONVERSATION_HANDOFF_OP = 'worker-conversation-handoff';
 function handoffAction(result, attempt_id) {
   result.actions.push({
     op: CONVERSATION_HANDOFF_OP,
-    label: '[워커로 이어가기]',
+    label: '[Worker에 작업 재개 요청]',
     title:
-      '대화 창을 닫고 Worker가 같은 세션을 무인으로 이어간다 — 결과 줄 자리에 "사용자가 [워커로 이어가기]로 넘김"을 싣는다',
+      '대화 창을 닫고 Worker가 같은 세션을 무인으로 이어간다 — 결과 줄 자리에 "사용자가 [Worker에 작업 재개 요청]으로 넘김"을 싣는다',
     payload: { ...result.subject, ...(attempt_id ? { attempt_id } : {}) }
   });
 }
@@ -692,7 +693,7 @@ function judgeStalledSession(result, queue, bead_id, attempt) {
     };
     result.actions.push({
       op: SESSION_CONTINUE_OP,
-      label: '[세션에서 이어가기]',
+      label: '[이어하기]',
       payload
     });
     const offer = humanResumeOf(attempt, queue);
@@ -759,7 +760,7 @@ function liveAnswerAction(result, attempt_id) {
   result.resolution = RESOLUTIONS.live_answer;
   result.actions.push({
     op: SESSION_CONTINUE_OP,
-    label: '[세션에서 이어가기]',
+    label: '[이어하기]',
     title: LIVE_ANSWER_SESSION_TITLE,
     payload: { ...result.subject, ...(attempt_id ? { attempt_id } : {}) }
   });
@@ -884,7 +885,7 @@ export function judgeWaitReasons(input) {
       row.stage === 'completing'
         ? row.owner_kind === 'worker'
           ? '재개 중'
-          : '완료 · [세션에서 이어가기] 또는 [워커로 이어가기]'
+          : '완료 · [이어하기] 또는 [Worker에 작업 재개 요청]'
         : '완료되면 같은 세션을 이어간다'
     );
     result.notify_plan.on_complete =
@@ -946,7 +947,7 @@ export function judgeWaitReasons(input) {
         result.actions.push(
           {
             op: SESSION_CONTINUE_OP,
-            label: '[세션에서 이어가기]',
+            label: '[이어하기]',
             title:
               '보존 세션을 같은 워크트리의 대화 세션 창에서 대화로 다시 엽니다 — Worker로 넘기면 Worker가 그 세션에서 attempt를 시작합니다',
             placement: 'card',
@@ -954,7 +955,7 @@ export function judgeWaitReasons(input) {
           },
           {
             op: 'external_wait_resume',
-            label: '[세션에서 이어가기]',
+            label: '[이어하기]',
             title:
               '보존 세션을 같은 워크트리의 대화 세션 창에서 대화로 다시 엽니다 · 열리면 대기 키가 풀린다 · 원래 세션이 살아 있거나 확인되지 않으면 열지 않고 재개 명령을 복사한다',
             placement: 'detail',
@@ -965,7 +966,7 @@ export function judgeWaitReasons(input) {
       if (retry_allowed) {
         result.actions.push({
           op: 'external_wait_resume',
-          label: '[워커로 이어가기]',
+          label: '[Worker에 작업 재개 요청]',
           title: 'Worker가 보존 세션을 fork해 이어간다 — 이후 소유는 Worker',
           placement: 'card',
           payload: { ...payload, mode: 'fork' }
@@ -1038,7 +1039,7 @@ export function judgeWaitReasons(input) {
       // (UI-9w5l §3.4); the server routes this click to the takeover row.
       result.actions.push({
         op: SESSION_CONTINUE_OP,
-        label: '[세션에서 이어가기]',
+        label: '[세션에서 해결]',
         title: TAKEOVER_SESSION_TITLE,
         placement: 'card',
         payload: { root_dir, bead_id: row.bead_id, wait_id: row.wait_id }
@@ -1594,7 +1595,7 @@ export function judgeWaitReasons(input) {
       result.resolution = RESOLUTIONS.session_inquiry;
       result.actions.push({
         op: SESSION_CONTINUE_OP,
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         payload: { inquiry_id: row.id }
       });
     }

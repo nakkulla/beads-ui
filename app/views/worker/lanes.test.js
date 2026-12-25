@@ -539,6 +539,7 @@ describe('interactive session badges', () => {
     const item = {
       lane: 'pr_wait',
       resolve_action: true,
+      resolve_label: '이어하기',
       done: false,
       interactive_sessions: [interactiveView()]
     };
@@ -547,7 +548,7 @@ describe('interactive session badges', () => {
 
     expect(
       row.querySelector('.worker-mini__resolve')?.textContent?.trim()
-    ).toBe('세션에서 이어가기');
+    ).toBe('이어하기');
   });
 });
 
@@ -687,7 +688,17 @@ describe('inquiry session live card (UI-ri8n)', () => {
       lane: 'queue',
       done: false,
       resolve_action: true,
-      handoff_action: true,
+      resolve_label: '이어하기',
+      other_actions: [
+        {
+          button: /** @type {const} */ ('handoff'),
+          label: 'Worker에 작업 재개 요청',
+          op: 'worker-conversation-handoff',
+          title: '작업 재개',
+          attempt_id: 'a1',
+          enabled: true
+        }
+      ],
       handoff_attempt_id: 'a1',
       wait_reasons: [waitReason({ kind: 'recovery' })]
     };
@@ -695,9 +706,11 @@ describe('inquiry session live card (UI-ri8n)', () => {
     const row = renderRow(/** @type {any} */ (item));
 
     const button = /** @type {HTMLElement|null} */ (
-      row.querySelector('.worker-mini__resolve + .worker-mini__handoff')
+      row.querySelector(
+        '.worker-mini__resolve + .worker-actions .worker-mini__handoff'
+      )
     );
-    expect(button?.textContent?.trim()).toBe('워커로 이어가기');
+    expect(button?.textContent?.trim()).toBe('Worker에 작업 재개 요청');
     expect(button?.dataset.attemptId).toBe('a1');
   });
 
@@ -2125,7 +2138,7 @@ function externalActions() {
     },
     {
       op: 'external_wait_resume',
-      label: '[워커로 이어가기]',
+      label: '[Worker에 작업 재개 요청]',
       title: 'Worker가 보존 세션을 fork해 이어간다',
       payload: { ...payload, mode: 'fork' }
     }
@@ -2256,13 +2269,13 @@ function placedExternalActions() {
   return [
     {
       op: 'external_wait_resume',
-      label: '[세션에서 이어가기]',
+      label: '[이어하기]',
       placement: 'card',
       payload: { ...payload, mode: 'session' }
     },
     {
       op: 'external_wait_resume',
-      label: '[워커로 이어가기]',
+      label: '[Worker에 작업 재개 요청]',
       placement: 'card',
       payload: { ...payload, mode: 'fork' }
     },
@@ -2294,18 +2307,16 @@ describe('세션·워커 이어가기 짝 자리 (UI-18a5 §3.2)', () => {
       lane: 'pr_wait',
       done: false,
       merge_action: true,
-      merge_label: '워커로 이어가기',
+      merge_label: '정리 재시도',
       resolve_action: true,
+      resolve_label: '세션에서 해결',
       pair_anchor: 'merge',
       discard_action: true
     });
 
     const labels = footLabels(row, '.worker-mini__foot');
 
-    expect(labels.slice(0, 2)).toEqual([
-      '세션에서 이어가기',
-      '워커로 이어가기'
-    ]);
+    expect(labels.slice(0, 2)).toEqual(['세션에서 해결', '정리 재시도']);
   });
 
   test('stands the session button before the external fork resume on a candidate', () => {
@@ -2315,15 +2326,16 @@ describe('세션·워커 이어가기 짝 자리 (UI-18a5 §3.2)', () => {
         waitReason({ kind: 'external_job', actions: externalActions() })
       ],
       resolve_action: true,
+      resolve_label: '이어하기',
       pair_anchor: 'external'
     });
 
     const labels = footLabels(card, '.worker-card__foot');
 
     expect(labels).toEqual([
-      '세션에서 이어가기',
+      '이어하기',
       '대기 해제',
-      '워커로 이어가기'
+      'Worker에 작업 재개 요청'
     ]);
   });
 
@@ -2356,12 +2368,13 @@ describe('세션·워커 이어가기 짝 자리 (UI-18a5 §3.2)', () => {
       done: false,
       discard,
       resolve_action: true,
+      resolve_label: '세션에서 해결',
       pair_anchor: 'discard'
     });
 
     expect(footLabels(row, '.worker-mini__foot')).toEqual([
-      '세션에서 이어가기',
-      '워커로 이어가기'
+      '세션에서 해결',
+      '폐기 재시도'
     ]);
   });
 
@@ -3691,7 +3704,7 @@ describe('discard receipts', () => {
     );
 
     expect(discard.operation?.operation_id).toBe('newer');
-    expect(discard.label).toBe('워커로 이어가기');
+    expect(discard.label).toBe('폐기 재시도');
   });
 
   test('orders failed abandon exits and preserves the normal action order', () => {
@@ -3711,6 +3724,7 @@ describe('discard receipts', () => {
       done: false,
       discard: failed,
       resolve_action: true,
+      resolve_label: '세션에서 해결',
       pair_anchor: 'discard'
     });
     const failed_labels = Array.from(
@@ -3727,15 +3741,16 @@ describe('discard receipts', () => {
       lane: 'pr_wait',
       done: false,
       discard: normal,
-      resolve_action: true
+      resolve_action: true,
+      resolve_label: '이어하기'
     });
     const normal_labels = Array.from(
       normal_row.querySelectorAll('.worker-mini__foot button')
     ).map((button) => button.textContent?.trim());
 
     expect(failed_labels).toEqual([
-      '세션에서 이어가기',
-      '워커로 이어가기',
+      '세션에서 해결',
+      '폐기 재시도',
       '폐기 포기'
     ]);
     expect(abandon_bead_id).toBe('UI-x1');
@@ -3743,7 +3758,7 @@ describe('discard receipts', () => {
     expect(abandon_title).toBe(
       '실패한 폐기 작업을 포기합니다 — 백업·폐기는 수행되지 않았고 bead는 폐기 이전 상태로 돌아갑니다'
     );
-    expect(normal_labels).toEqual(['세션에서 이어가기', '폐기', '⋯']);
+    expect(normal_labels).toEqual(['이어하기', '폐기', '⋯']);
   });
 });
 
@@ -4501,6 +4516,30 @@ describe('카드 배치 문법 (UI-251y §2)', () => {
       'bead',
       'UI-p1'
     ]);
+  });
+
+  test('names the 다른 작업 menu that stands before the 강제 조작 ⋯', () => {
+    const row = renderRow({
+      id: 'UI-p1',
+      lane: 'pr_wait',
+      done: false,
+      draggable: false,
+      other_actions: [
+        {
+          button: /** @type {const} */ ('handoff'),
+          label: 'Worker에 작업 재개 요청',
+          op: 'worker-conversation-handoff',
+          title: '작업 재개',
+          enabled: true
+        }
+      ]
+    });
+
+    const buttons = Array.from(
+      row.querySelectorAll('.worker-actions__open, .worker-force__open')
+    ).map((button) => button.textContent?.trim());
+
+    expect(buttons).toEqual(['⋯ 다른 작업', '⋯']);
   });
 
   test('draws the dependency chips before the coordinate row', () => {
@@ -9642,7 +9681,7 @@ describe('external sub-job summary in slot three (UI-q15q §3.5)', () => {
 });
 
 describe('해결 줄 (UI-9w5l §3.3)', () => {
-  const RESOLUTION = '[세션에서 이어가기]로 같은 세션과 대화해 답한다';
+  const RESOLUTION = '[이어하기]로 같은 세션과 대화해 답한다';
 
   /** @returns {string[]} */
   function popupLines() {
@@ -9711,7 +9750,7 @@ describe('해결 줄 (UI-9w5l §3.3)', () => {
     );
 
     expect(popupLines()[0]).toBe(
-      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
+      '해결 — [이어하기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
     );
   });
 
@@ -9809,7 +9848,7 @@ describe('해결 줄 (UI-9w5l §3.3)', () => {
               code: 'takeover_unresolved',
               message: '바로 실행 결과 확인 필요'
             },
-            resolution: '[세션에서 이어가기]로 해결 세션을 연다'
+            resolution: '[세션에서 해결]로 해결 세션을 연다'
           })
         ],
         interactive_sessions: [
@@ -9851,7 +9890,7 @@ describe('해결 줄 (UI-9w5l §3.3)', () => {
     );
 
     expect(popupLines()[0]).toBe(
-      '해결 — ↻ 이어하기로 직접 재개하거나 ✕로 내린다'
+      '해결 — ⋯ 다른 작업에서 [Worker에 작업 재개 요청]을 선택하거나 ✕로 내린다'
     );
     expect(popupLines()[1]).toBe('자동 재개를 다시 시도하지 않음');
   });

@@ -242,6 +242,7 @@ const EXIT_WAIT_S = 10;
  * @property {string} [attempt_dir]
  * @property {Record<string,any>} [worker_control]
  * @property {boolean} [automatic]
+ * @property {boolean} [restore_only] - Open an existing conversation without a prompt, trust changes or new permission flags.
  * @property {boolean} [stream_job]
  * @property {Record<string, any>} [runner_settings]
  * @property {string} [log_path]
@@ -1114,6 +1115,22 @@ export function createTmuxLauncher(deps = {}) {
   }
 
   /**
+   * @param {string} session_id
+   * @param {string} runner
+   * @param {string} pane
+   */
+  async function sessionInPane(session_id, runner, pane) {
+    const seen = await hubChecked(['inspect', session_id]);
+    return (
+      seen.ok &&
+      seen.value.session_id === session_id &&
+      seen.value.agent === runner &&
+      seen.value.pane_id === pane &&
+      seen.value.alive === 'alive'
+    );
+  }
+
+  /**
    * Headless sessions can predate hub registration. Only an explicit missing
    * session permits a second, process-based liveness lookup.
    *
@@ -1159,6 +1176,7 @@ export function createTmuxLauncher(deps = {}) {
     if (!selected.ok) {
       log('session-hub focus failed for %s: %s', key, selected.error);
     }
+    return selected.ok;
   }
 
   /**
@@ -1219,9 +1237,10 @@ export function createTmuxLauncher(deps = {}) {
    *
    * @param {Pick<LaunchInput, 'marker'|'key'|'tmux_session'|'window_name'|'placement'>} input
    * @param {(pane_id:string) => Promise<unknown>} [beforeFocus] - Validate a manual confirmation after locating the window.
+   * @param {boolean} [require_selection] - A return click cannot report success after a failed selection.
    * @returns {Promise<{ ok: true, outcome: LaunchOutcome|null }|{ ok: false, error: string }>}
    */
-  async function focusRunning(input, beforeFocus) {
+  async function focusRunning(input, beforeFocus, require_selection = false) {
     const found = await hubChecked([
       'find',
       '--marker-option',
@@ -1244,7 +1263,10 @@ export function createTmuxLauncher(deps = {}) {
       if (beforeFocus) {
         await beforeFocus(location.pane);
       }
-      await focusPane(location.pane, input.key);
+      const selected = await focusPane(location.pane, input.key);
+      if (require_selection && !selected) {
+        return { ok: false, error: 'select_failed' };
+      }
     }
     return {
       ok: true,
@@ -1352,7 +1374,7 @@ export function createTmuxLauncher(deps = {}) {
     /** @type {string|null} */
     let codex_home = null;
     let codex_project_untrusted = false;
-    if (runner === 'codex') {
+    if (runner === 'codex' && !input.restore_only) {
       try {
         ({ codex_home, untrusted: codex_project_untrusted } =
           await ensureCodexProjectTrust(
@@ -1373,7 +1395,7 @@ export function createTmuxLauncher(deps = {}) {
     const command = input.wrapper?.executable || executable;
     const args = [
       ...(input.wrapper?.args || []),
-      ...(runner === 'claude' && !input.automatic
+      ...(runner === 'claude' && !input.automatic && !input.restore_only
         ? [
             '--allow-dangerously-skip-permissions',
             '--permission-mode',
@@ -1536,7 +1558,9 @@ export function createTmuxLauncher(deps = {}) {
       pane_id: location.pane,
       mux: muxOf(value.mux),
       ...(input.conversation_flags === false ? { requested_model_id } : {}),
-      ...(runner === 'codex' ? { codex_project_untrusted } : {})
+      ...(runner === 'codex' && !input.restore_only
+        ? { codex_project_untrusted }
+        : {})
     };
   }
 
@@ -1548,6 +1572,9 @@ export function createTmuxLauncher(deps = {}) {
    * @returns {string[]}
    */
   function runnerArgs(runner, input) {
+    if (input.restore_only) {
+      return input.commandArgs;
+    }
     const args = withLaunchFlags(
       runner,
       input.commandArgs,
@@ -1875,6 +1902,7 @@ export function createTmuxLauncher(deps = {}) {
       !unreadable_threads.has(threads),
     launch,
     focusRunning,
+    sessionInPane,
     sessionEnded,
     locateSession,
     focusSession,

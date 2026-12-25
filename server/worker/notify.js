@@ -183,7 +183,7 @@ const SESSION_INQUIRY_TITLE = `${SENDER} 🙋 확인 필요 · base-sync 사람 
 const SESSION_LANE_STARTED = '▶ 세션 레인 시작';
 
 /** The body line of a failure push whose conversation did not open. */
-const FAILURE_CONVERSATION_FALLBACK = '대화를 열지 못함 — [세션에서 이어가기]';
+const FAILURE_CONVERSATION_FALLBACK = '대화를 열지 못함 — [세션에서 해결]';
 
 /**
  * The conversation-stage first lines (UI-nuwy §3.7, UI-5chz); `auto_proceed`
@@ -1400,7 +1400,7 @@ export function createNotifier(deps) {
           lines.push(`대화: Discord 스레드 · ${place || '?'}`);
         } else {
           lines.push(
-            `대화를 열지 못함 · ${text(input.reason) ?? 'unknown'} — Worker 탭 [세션에서 이어가기]`
+            `대화를 열지 못함 · ${text(input.reason) ?? 'unknown'} — Worker 탭 [이어하기]`
           );
         }
         const repo = repoLabel(input.repo);
@@ -1680,7 +1680,7 @@ export function createNotifier(deps) {
           if (!windowOpened(input.session)) {
             // The manual escape hatch stays the answer whenever no session came
             // up, so the push names it instead of leaving a dead end.
-            lines.push('처분: Worker 탭 [세션에서 이어가기] · [폐기]');
+            lines.push('처분: Worker 탭 [이어하기] · [폐기]');
           }
           lines.push(
             `브리지: ${

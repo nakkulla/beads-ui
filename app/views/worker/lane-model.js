@@ -564,6 +564,10 @@ const DONE_KIND_LABELS = {
  *   overlap_chips?: OverlapChip[],
  *   scope_state?: 'declared'|'missing',
  *   session_refs?: import('../../../server/worker/session-ref.js').SessionRefView[],
+ *   direct_session?: {continue:string[],finish:string[]}|null,
+ *   session_return?: string,
+ *   has_external_wait?:boolean,
+ *   handoff_pending?:boolean,
  *   direct_handoff_blocked?: boolean,
  *   interactive_sessions?: InteractiveSessionView[],
  *   external_wait?: import('../../protocol.js').ExternalWaitObservation,
@@ -964,9 +968,9 @@ export function activeByBead(attempts, done_at_by_bead, input = {}) {
       !resumed_from_ids.has(a.attempt_id);
     const resume_reason =
       !has_session && session_required
-        ? 'session_id 없는 구 attempt — 이어하기 불가'
+        ? 'session_id 없는 구 attempt — 작업 재개 불가'
         : resumed_from_ids.has(a.attempt_id)
-          ? '이미 이어받은 attempt (child attempt 존재) — 이어하기 불가'
+          ? '이미 이어받은 attempt (child attempt 존재) — 작업 재개 불가'
           : null;
     const observed = objectOf(input.observations?.[bead_id]);
     const observed_pr = objectOf(observed.pr);
@@ -1062,8 +1066,7 @@ export function activeByBead(attempts, done_at_by_bead, input = {}) {
               // 파킹 출구는 `↻` 재개가 아니라 같은 세션과의 대화다 (UI-nuwy
               // §3.2): 대화가 인계하면 Worker가 그 세션을 이어간다.
               resume_eligible: false,
-              resume_reason:
-                '확인 필요 — [세션에서 이어가기]로 같은 세션과 대화합니다',
+              resume_reason: '확인 필요 — [이어하기]로 같은 세션과 대화합니다',
               confirmation: discard.confirmation,
               history: input.bead_timelines?.[bead_id]
             })
@@ -2155,7 +2158,7 @@ function providerGateOf(runner, entry, target, account_catalog, extra_lines) {
       ...(auto_switch ? [auto_switch] : []),
       ...(Array.isArray(extra_lines) ? extra_lines : []),
       probeless
-        ? '출구: [지금 시작](이 행만, 게이트 무시) — 이 target은 프로브가 없고, 묶인 attempt의 ↻ 이어하기가 지운다(§6 F3)'
+        ? '출구: [지금 시작](이 행만, 게이트 무시) — 이 target은 프로브가 없고, 묶인 attempt의 ⋯ 다른 작업에서 [Worker에 작업 재개 요청]을 선택하면 지운다(§6 F3)'
         : '출구: [지금 시작](이 행만, 게이트 무시) — target은 프로브 성공 시 자동 해제'
     ]
   };
@@ -4288,6 +4291,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
         ...blocker_fields,
         ...laneOriginFields(attempt),
         attempt_id: live.attempt_id,
+        ...(attempt?.session_return
+          ? { session_return: attempt.session_return }
+          : {}),
         ...(human_wait_records[bead_id]?.attempt_id === live.attempt_id &&
         ['accepted', 'rejected'].includes(human_wait_records[bead_id].stage)
           ? { human_wait: human_wait_records[bead_id] }
@@ -4506,6 +4512,9 @@ export function buildLanes(workspaces, workspaces_state, options) {
         title: entry.title || titles[bead_id] || bead_id,
         lane: 'running',
         kind: 'session',
+        direct_session: workspace.direct_session,
+        has_external_wait: entry.has_external_wait === true || !!session_wait,
+        handoff_pending: entry.handoff_pending === true,
         direct_handoff_blocked:
           yielded_bead_ids.has(bead_id) ||
           queue_lane.some(
@@ -4601,10 +4610,11 @@ export function buildLanes(workspaces, workspaces_state, options) {
           : [],
         // `[마무리]` (UI-lxxf §3.1): 술어는 한 곳이 정한다. 외부 대기는 레코드가
         // 아니라 Bead의 키가 판정하므로 투영 플래그와 붙은 레코드를 함께 본다.
-        ...(entry.handoff_pending && entry.status === 'open'
+        ...(entry.handoff_pending
           ? {}
           : sessionFinishFields(
               {
+                direct_session: workspace.direct_session,
                 session_refs: entry.session_refs,
                 has_external_wait: entry.has_external_wait === true,
                 external_wait: session_wait,

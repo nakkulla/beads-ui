@@ -15,7 +15,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { hubReply } from '../../test/session-hub.js';
 import { createDirectionInquiry } from '../worker/direction-inquiry.js';
+import { ATTEMPT_PANE_MARKER } from '../worker/hub-attempt.js';
 import { createResolveSession } from '../worker/resolve-session.js';
+import { createTmuxLauncher } from '../worker/tmux-launcher.js';
+import { summarizeQueue } from './queue-summary.js';
 
 vi.mock('../bd.js', async (importOriginal) => ({
   .../** @type {any} */ (await importOriginal()),
@@ -784,6 +787,177 @@ describe('worker-resolve-in-session picks the launcher by row (UI-18a5 §3.2)', 
     expect(reply.payload.row).toBe('stop');
   });
 
+  test.each(['session_exited', 'runner_error'])(
+    'restores %s as a tracked conversation with no job input',
+    async (cause) => {
+      const runtime = getWorkerRuntime();
+      const { queueStore: store } = runtime;
+      const attempt = {
+        attempt_id: 'a-return',
+        bead_id: BEAD,
+        repo: WS,
+        status: 'failed',
+        cause,
+        runner: 'claude',
+        session_id: 'source',
+        started_at: 20,
+        finished_at: 42,
+        ...(cause === 'session_exited'
+          ? { exec: /** @type {const} */ ('session') }
+          : {})
+      };
+      store.appendAttempt(WS, { expected_revision: revision(), attempt });
+      const before = store.snapshot(WS);
+      const commands = /** @type {string[][]} */ ([]);
+      let open = false;
+      const location = { pane_id: '%17', workspace: 'worker' };
+      const runSessionHub = async (/** @type {string[]} */ args) => {
+        commands.push(args);
+        switch (args[0]) {
+          case 'find':
+            return hubReply({ found: open, ...location });
+          case 'windows':
+            return hubReply({
+              windows: open
+                ? [
+                    {
+                      ...location,
+                      markers: { [INQUIRY_PANE_MARKER]: BEAD },
+                      session_id: 'source',
+                      runtime: 'claude',
+                      cwd: WS + '/.worktrees/' + BEAD,
+                      dead: false
+                    }
+                  ]
+                : []
+            });
+          case 'open':
+            open = true;
+            return hubReply({ status: 'launched', ...location });
+          case 'inspect':
+            return hubReply({
+              session_id: 'source',
+              agent: 'claude',
+              alive: open ? 'alive' : 'dead',
+              ...location
+            });
+          case 'alive':
+            return hubReply({ alive: open ? 'alive' : 'dead' });
+          case 'focus':
+            return hubReply({});
+          default:
+            throw new Error('unexpected command');
+        }
+      };
+      runtime.directionInquiry = createDirectionInquiry({
+        getConfig: () => ({}),
+        notifier: {},
+        store,
+        runSessionHub,
+        readAttempt: () => attempt,
+        existsSync: () => true,
+        resolveClaude: () => '/fake/claude',
+        bd: {
+          readIssue: async () => ({ id: BEAD, labels: ['worker-ineligible'] })
+        },
+        sessionRefOptions: {
+          home_dir: tmp_state,
+          hostname: 'host',
+          fs: {
+            readdirSync: () => ['project'],
+            statSync: () => ({ mtimeMs: 1 })
+          }
+        }
+      });
+      const summary = summarizeQueue(handlers.decorateQueue(WS, before));
+
+      const reply = await click({
+        bead_id: BEAD,
+        expected_revision: revision()
+      });
+
+      expect(summary.attempts['a-return']).toMatchObject({
+        session_return: 'restore'
+      });
+      expect(reply.payload).toMatchObject({
+        launched: true,
+        mode: 'resume',
+        row: 'restore'
+      });
+      expect(store.snapshot(WS).attempts).toEqual(before.attempts);
+      expect(
+        store.snapshot(WS).interactive_sessions[BEAD + ':inquiry']
+      ).toMatchObject({
+        attempt_id: 'a-return',
+        session_id: 'source',
+        mode: 'resume',
+        state: 'live'
+      });
+      const opens = commands.filter(([op]) => op === 'open');
+      expect(opens).toHaveLength(1);
+      expect(opens[0].slice(opens[0].indexOf('--') + 1)).toEqual([
+        '/fake/claude',
+        '--resume',
+        'source'
+      ]);
+      expect([launches, session_resumes]).toEqual([[], []]);
+    }
+  );
+
+  test.each(['unknown', 'alive'])(
+    'refuses to restore when the recorded runner is %s',
+    async (alive) => {
+      const runtime = getWorkerRuntime();
+      const attempt = {
+        attempt_id: 'a-closed',
+        bead_id: BEAD,
+        repo: WS,
+        runner: 'claude',
+        session_id: 'source',
+        status: 'failed',
+        started_at: 30
+      };
+      runtime.queueStore.appendAttempt(WS, {
+        attempt,
+        expected_revision: revision()
+      });
+      const runSessionHub = vi.fn(async (/** @type {string[]} */ args) =>
+        args[0] === 'inspect'
+          ? hubReply({ session_id: 'source', alive })
+          : hubReply({ found: false, windows: [] })
+      );
+      runtime.directionInquiry = createDirectionInquiry({
+        getConfig: () => ({}),
+        notifier: {},
+        store: runtime.queueStore,
+        runSessionHub,
+        readAttempt: () => attempt,
+        bd: { readIssue: async () => ({ id: BEAD }) },
+        existsSync: () => true,
+        sessionRefOptions: {
+          home_dir: tmp_state,
+          fs: {
+            readdirSync: () => ['project'],
+            statSync: () => ({ mtimeMs: 1 })
+          }
+        }
+      });
+
+      const reply = await click({
+        bead_id: BEAD,
+        expected_revision: revision()
+      });
+
+      expect(reply.payload).toMatchObject({
+        launched: false,
+        reason: 'runner_liveness_unknown'
+      });
+      expect(
+        runSessionHub.mock.calls.some(([args]) => args[0] === 'open')
+      ).toBe(false);
+    }
+  );
+
   test('opens the paused conversation through the inquiry launcher (UI-6kj0)', async () => {
     getWorkerRuntime().queueStore.appendAttempt(WS, {
       expected_revision: revision(),
@@ -1069,6 +1243,97 @@ describe('worker-resolve-in-session focuses a live conversation (UI-9w5l §3.5)'
     runtime.interactiveLauncher = original_launcher;
     runtime.directionInquiry = original_inquiry;
     runtime.externalWait = original_external_wait;
+  });
+
+  test.each([
+    'hub',
+    'session',
+    'ambiguous',
+    'retry_wait',
+    'paused',
+    'waiting',
+    'headless'
+  ])('only focuses a uniquely bound Worker window for %s', async (kind) => {
+    const runtime = getWorkerRuntime();
+    const active = kind !== 'headless';
+    const lane = kind === 'session';
+    const attempt = {
+      attempt_id: 'a-live',
+      bead_id: BEAD,
+      repo: WS,
+      session_id: 'live-id',
+      runner: 'codex',
+      started_at: Date.now() - 200,
+      finished_at: ['retry_wait', 'waiting', 'paused'].includes(kind)
+        ? Date.now()
+        : null,
+      status: ['retry_wait', 'waiting', 'paused'].includes(kind)
+        ? kind
+        : 'running',
+      ...(lane
+        ? { exec: /** @type {const} */ ('session') }
+        : active
+          ? {
+              transport: /** @type {const} */ ('hub'),
+              hub_phase: /** @type {const} */ ('live')
+            }
+          : {}),
+      interactive: {
+        pane_id: '%5',
+        tmux_session: 'worker',
+        tmux_window: BEAD,
+        mux: 'herdr'
+      }
+    };
+    const marker = lane ? SESSION_LANE_PANE_MARKER : ATTEMPT_PANE_MARKER;
+    const location = { pane_id: '%5', workspace: 'worker', mux: 'herdr' };
+    const pane = {
+      ...location,
+      dead: false,
+      runtime: 'codex',
+      session_id: 'live-id',
+      cwd: WS + '/.worktrees/' + BEAD,
+      markers: { [marker]: lane ? BEAD : 'a-live' }
+    };
+    const runSessionHub = vi.fn(async (/** @type {string[]} */ args) => {
+      if (args[0] === 'windows') {
+        return hubReply({
+          windows:
+            kind === 'ambiguous' ? [pane, { ...pane, pane_id: '%6' }] : [pane]
+        });
+      }
+      return hubReply({
+        found: true,
+        ...location,
+        alive: 'alive',
+        session_id: 'live-id',
+        agent: 'codex'
+      });
+    });
+    runtime.interactiveLauncher = createTmuxLauncher({ runSessionHub });
+    runtime.queueStore.appendAttempt(WS, {
+      expected_revision: revision(),
+      attempt
+    });
+    const before = runtime.queueStore.snapshot(WS);
+    const summary = summarizeQueue(handlers.decorateQueue(WS, before));
+
+    const reply = await click({ bead_id: BEAD, expected_revision: revision() });
+
+    const selected = active && kind !== 'ambiguous';
+    expect(summary.attempts['a-live'].session_return).toBe(
+      active ? 'focus' : undefined
+    );
+    expect(reply.payload.session).toBe(
+      selected ? 'already_running' : 'not_launched'
+    );
+    expect(
+      runSessionHub.mock.calls
+        .map(([args]) => args[0])
+        .filter((op) => ['focus', 'open', 'send', 'worker'].includes(op))
+    ).toEqual(selected ? ['focus'] : []);
+    expect(runtime.queueStore.snapshot(WS).attempts).toEqual(before.attempts);
+    expect([inquiry_launches, session_resumes]).toEqual([[], []]);
   });
 
   /**

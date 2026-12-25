@@ -95,10 +95,19 @@ import { launchLabel, launchProgress } from './launch-feedback.js';
 import { logPathTemplate } from './log-path.js';
 import { mergeLiveProgressTemplate } from './merge-live-progress.js';
 import { mergeCardStepTemplate } from './merge-steps.js';
+import { otherActionsMenu } from './other-actions.js';
 import { resourceProgress, resourceUsage } from './resource-usage.js';
 import { reviewSelectionChip } from './review-selection.js';
 import {
+  SESSION_CONTINUE_DIRECT,
+  SESSION_FINISH_OP,
+  directBusy
+} from './session-finish-action.js';
+import {
+  RESUME_LABEL,
   SESSION_OPEN_BLOCKED,
+  failureResumeKind,
+  hasDirectHub,
   liveConversationResolution,
   tileResolveFields
 } from './tile-resolve.js';
@@ -117,6 +126,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {string[]} [unplaced_prerequisites] - Prerequisites a person has
  * to queue (UI-ntsg §4); their `⛓` chips carry `📥`.
  * @property {import('./tile-resolve.js').SessionFinishAction} [finish_action] - The `[마무리]` decision (`sessionFinishFields`).
+ * @property {{continue:string[],finish:string[]}|null} [direct_session]
  * @property {string} bead_id
  * @property {import('./lane-model.js').InteractiveSessionView[]} [interactive_sessions]
  * @property {import('./lane-model.js').LaneOrigin} [lane_origin]
@@ -126,7 +136,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * (UI-p7s2 §6). `false`인 타일만 `is-dimmed`로 흐려진다 — 타일을 숨기면 슬롯
  * 점유가 보이지 않는다.
  * @property {'session'} [exec] - 세션 레인 attempt의 타일 (UI-lbm5 §4.6):
- * 실행 중이면 슬롯 1 조작이 `⏸`/`▤ 세션` 대신 `[세션에서 이어가기]`이고, 슬롯
+ * 실행 중이면 슬롯 1 조작이 `⏸`/`▤ 세션` 대신 `[이어하기]`이고, 슬롯
  * 3이 대화 상태 줄이며, 슬롯 5b에 `세션` exec 칩이 선다.
  * @property {'session'} [kind] - 세션이 `in_progress`로 잡은 이슈의 타일
  * (UI-yrzu §6). attempt가 없으므로 운영 버튼·세션 드로어·위임 칩이 없고,
@@ -217,13 +227,12 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * quick_fix landing progress projected by `prWaitProgress`; absent omits the
  * line (fail-quiet).
  * @property {any} [discard] - Shared durable discard UI projection.
- * @property {boolean} [resolve_action] - Render `[세션에서 이어가기]` (UI-jw27
- * §4, UI-18a5 §3.2). `tileResolveFields`가 켠다 — 확인 필요·실패·외부 작업
- * 완료 타일이고 살아 있는 대화형 세션이 없을 때만이다.
- * @property {import('./tile-resolve.js').PairAnchor} [pair_anchor] - Which
- * button is this tile's `[워커로 이어가기]`; the session button stands right in
- * front of it (`tileResolveFields`). A paused row's (`resume`) is its slot-1
- * `▶ 재개`, so its session button stands alone in the foot.
+ * @property {string} [resolve_label]
+ * @property {string} [resolve_op]
+ * @property {string} [resolve_attempt_id]
+ * @property {import('./tile-resolve.js').OtherAction[]} [other_actions]
+ * @property {boolean} [resolve_action] - Show the projected return or resolution action.
+ * @property {import('./tile-resolve.js').PairAnchor} [pair_anchor] - Position relative to cleanup, external or discard actions.
  * @property {boolean} [user_paused] - 사람이 `⏸`로 멈춘 일시정지 행 (UI-6kj0
  * §3.1); lane-model이 공용 술어 `isUserPausedAttempt`로 싣는다.
  * @property {'dialog'|'handoff'|'disabled'} [pause_resume_mode] - 일시정지
@@ -240,8 +249,7 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * 응답을 기다리는 중이라 버튼이 잠긴다.
  * @property {string} [resolve_title] - hover 문구: 이 클릭이 무엇을 띄우는지.
  * 없으면 렌더러의 기본 문장이 대신 선다.
- * @property {boolean} [handoff_action] - Render `[워커로 이어가기]`
- * (UI-nuwy §3.6); `tileResolveFields` sets it from the server projection.
+ * @property {boolean} [handoff_action] - Render `[Worker에 작업 재개 요청]`
  * @property {boolean} [handoff_enabled] - false while this tile's click waits.
  * @property {string} [handoff_title] - hover 문구.
  * @property {string|null} [handoff_attempt_id] - The stopped attempt the click
@@ -573,16 +581,8 @@ function historyTimeText(at) {
 const RESUME_LABELS = Object.freeze({
   restart: '처음부터 시작',
   settlement: '정리 재시도',
-  session: '이어하기'
+  session: RESUME_LABEL
 });
-
-/** @param {FailureTile|null|undefined} failure */
-function failureResumeKind(failure) {
-  const kind = resumeKindOf(failure?.quickfix_landing);
-  return kind === 'session' && failure && isRunnerMismatchFailure(failure)
-    ? 'restart'
-    : kind;
-}
 
 /**
  * The `다음` sentence of a failure popover (UI-kyky §4.2), or `''` when the
@@ -620,7 +620,7 @@ function failureNextText(failure, below = true) {
     return `${guidance} ${
       resume_kind === 'settlement'
         ? `${where}[정리 재시도]를 눌러 실패한 착지 후 절차를 다시 실행하세요.`
-        : `원인을 확인한 뒤 ${where}[이어하기]로 같은 세션에서 작업을 계속하세요.`
+        : `원인을 확인한 뒤 ⋯ 다른 작업에서 [Worker에 작업 재개 요청]으로 같은 세션에서 작업을 계속하세요.`
     }`;
   }
   const refusal =
@@ -972,7 +972,7 @@ function failureCauseTemplate(failure, status) {
  * @type {RegExp}
  */
 const CONTROL_RUN =
-  /(?:[가-힣]+ 패널의 )?\[[^\]]+\](?:(?:, | 또는 )\[[^\]]+\])*(?:[를을] 눌러|으로|로|[를을])?/g;
+  /(?:[가-힣]+ 패널의 |⋯ 다른 작업에서 )?\[[^\]]+\](?:(?:, | 또는 )\[[^\]]+\])*(?:[를을] 눌러|으로|로|[를을])?/g;
 
 /**
  * One `다음` sentence of a failed tile's detail with only the controls the card
@@ -1604,9 +1604,10 @@ function sessionLaneButton(tile) {
  *
  * @param {RunningTile} tile
  * @param {number} now
+ * @param {boolean} busy
  * @returns {import('lit-html').TemplateResult|''}
  */
-function sessionFinishButton(tile, now) {
+function sessionFinishButton(tile, now, busy) {
   const action = tile.finish_action;
   if (!action) {
     return '';
@@ -1614,10 +1615,11 @@ function sessionFinishButton(tile, now) {
   return html`<button
     type="button"
     class="op-btn rtile__finish"
-    ?disabled=${!action.enabled}
+    ?data-legacy-finish=${!hasDirectHub(tile.direct_session)}
+    ?disabled=${busy || !action.enabled}
     title=${action.title}
   >
-    ${action.label}${action.sent_at === undefined
+    ${busy ? '확인 중' : action.label}${busy || action.sent_at === undefined
       ? ''
       : timeSpan(action.sent_at, 'clock', now, { pre: ' · ' })}
   </button>`;
@@ -1660,10 +1662,11 @@ function sessionFinishButton(tile, now) {
  * @param {import('lit-html').TemplateResult|''} [detail_rows] - Dependency
  * and route rows in card order.
  * @param {import('lit-html').TemplateResult|''} [resolve_action] - 폐기 무리에
- * 붙지 않은 짝(`[세션에서 이어가기]`, 확인 필요의 대화 인계). 짝은 어느 held
+ * 붙지 않은 짝(`[이어하기]`, 확인 필요의 대화 인계). 짝은 어느 held
  * 타일에서나 슬롯 6 foot이다 (UI-18a5 §3.2).
+ * @param {ReturnType<typeof otherActionsMenu>} [menu]
  * @param {boolean} [discard_failed] - `true`면 같은 실패를 다루는 폐기 짝
- * (`[세션에서 이어가기]` · `[워커로 이어가기]`)을 대화 인계 조작보다 먼저
+ * (`[이어하기]` · `[Worker에 작업 재개 요청]`)을 대화 인계 조작보다 먼저
  * 그린다.
  * @returns {import('lit-html').TemplateResult|''}
  */
@@ -1673,6 +1676,7 @@ function heldBodyTemplate(
   discard_actions,
   detail_rows = '',
   resolve_action = '',
+  menu = '',
   discard_failed = false
 ) {
   if (kind === 'provider_hold') {
@@ -1705,29 +1709,15 @@ function heldBodyTemplate(
               재로그인
             </button>`
           : ''}
-        <button
-          type="button"
-          class="op-btn rtile__resume"
-          title="같은 세션으로 이어서 진행"
-          aria-label="이어하기"
-        >
-          ↻ 이어하기
-        </button>
-        <button
-          type="button"
-          class="op-btn rtile__resume-alternate"
-          title="러너·모델·계정을 바꾸거나 새 세션으로 이어갑니다"
-          aria-label="다른 방법으로"
-        >
-          ⋯ 다른 방법으로
-        </button>
-        ${resolve_action}${discard_actions}
+        ${resolve_action}${discard_actions}${menu}
       </div>`;
   }
   if (kind === 'retry_wait') {
     return html`${detail_rows}
-    ${discard_actions || resolve_action
-      ? html`<div class="rtile__foot">${resolve_action}${discard_actions}</div>`
+    ${discard_actions || resolve_action || menu
+      ? html`<div class="rtile__foot">
+          ${resolve_action}${discard_actions}${menu}
+        </div>`
       : ''}`;
   }
   const wait = kind === 'waiting' ? /** @type {WaitTile|null} */ (held) : null;
@@ -1738,21 +1728,25 @@ function heldBodyTemplate(
     return html`${summary
       ? html`<p class="rtile__held-summary">${summary}</p>`
       : ''}${detail_rows}
-    ${discard_actions || resolve_action
-      ? html`<div class="rtile__foot">${resolve_action}${discard_actions}</div>`
+    ${discard_actions || resolve_action || menu
+      ? html`<div class="rtile__foot">
+          ${resolve_action}${discard_actions}${menu}
+        </div>`
       : ''}`;
   }
   // 파킹 타일도 같은 블록을 싣는다 (§9): 팝오버가 없는 타일이므로 이력이
   // 보일 자리가 본문뿐이다.
   const history = historyBlockTemplate(/** @type {FailureTile|null} */ (held));
   return html`${summary
-      ? html`<p class="rtile__held-summary">${summary}</p>`
-      : ''}${history}${detail_rows}
-    <div class="rtile__foot">
-      ${discard_failed
-        ? html`${discard_actions}${resolve_action}`
-        : html`${resolve_action}${discard_actions}`}
-    </div>`;
+    ? html`<p class="rtile__held-summary">${summary}</p>`
+    : ''}${history}${detail_rows}
+  ${discard_actions || resolve_action || menu
+    ? html`<div class="rtile__foot">
+        ${discard_failed
+          ? html`${discard_actions}${resolve_action}`
+          : html`${resolve_action}${discard_actions}`}${menu}
+      </div>`
+    : ''}`;
 }
 
 /**
@@ -2005,7 +1999,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
     awaiting_quiescence: '실행 중인 작업이 멈추기를 기다리는 중',
     awaiting_exit: '원래 창의 종료 확인 중',
     reconcile_request: '원래 조작의 처리 결과 확인 중',
-    resume_refused: `재개 입력이 거절됨(${resumeRefusalText(control?.refusal)}) · ${tile.human_resume ? '▶ 재개' : '워커로 이어가기'}로 다시 시도`,
+    resume_refused: `재개 입력이 거절됨(${resumeRefusalText(control?.refusal)}) · ${tile.human_resume ? '▶ 재개로' : '⋯ 다른 작업의 [Worker에 작업 재개 요청]으로'} 다시 시도`,
     question_changed: '원래 질문과 답변이 일치하는지 확인 필요',
     question_open: '원래 창에서 질문을 닫으면 창을 정리합니다',
     leaf_limit_recovered: '한도 회복 · 원래 질문에서 답해 주세요',
@@ -2303,50 +2297,40 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       : resume_kind === 'restart'
         ? '작업 파일을 유지하고 현재 설정으로 새 대화 시작'
         : '같은 세션으로 이어서 진행';
-  // 세션·워커 이어가기 짝 (UI-18a5 §3.2). 실패한 폐기는 실행 중·held·파킹
-  // 타일 어디서나 날 수 있으므로 상태 분기 밖에서 한 번만 만든다. 유무와 어느
-  // 버튼이 이 타일의 `[워커로 이어가기]`인지(`pair_anchor`)는
-  // `tileResolveFields`가 정하고, 세션 버튼은 그 바로 앞에 선다.
-  const resolve_label = tile.landing_deploy_failure
-    ? '세션에서 해결'
-    : '세션에서 이어가기';
+  const checking = directBusy(
+    tile.root_dir || '',
+    tile.bead_id,
+    SESSION_CONTINUE_DIRECT,
+    session_current
+  );
+  const finishing = directBusy(
+    tile.root_dir || '',
+    tile.bead_id,
+    SESSION_FINISH_OP,
+    session_current
+  );
+  const resolve_label = checking ? '확인 중' : tile.resolve_label || '';
   const existing_actions = tile.deploy_actions
     ? deployActionsTemplate(tile.deploy_actions)
     : tile.resolve_action
       ? html`<button
           type="button"
           class="op-btn rtile__resolve"
-          ?disabled=${tile.resolve_enabled === false}
+          data-resolve-op=${tile.resolve_op || ''}
+          data-resolve-attempt=${tile.resolve_attempt_id || ''}
+          ?disabled=${checking || tile.resolve_enabled === false}
           title=${tile.resolve_title ||
-          '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 이 행을 잇습니다'}
+          '별도 해결 세션을 엽니다 — Worker로 넘기면 Worker가 이 행을 잇습니다'}
           aria-label=${resolve_label}
         >
           ${resolve_label}
         </button>`
       : '';
-  // [워커로 이어가기] (UI-nuwy §3.6) of a 확인 필요 tile: the conversation
-  // handoff, right after [세션에서 이어가기]; `tileResolveFields` alone decides
-  // whether it stands.
   const exclude = exclusionButton(tile.deploy_card);
   const resolve_only = exclude
     ? html`${existing_actions}${exclude}`
     : existing_actions;
-  const handoff_button = tile.handoff_action
-    ? html`<button
-        type="button"
-        class="op-btn rtile__handoff"
-        data-attempt-id=${tile.handoff_attempt_id || ''}
-        data-handoff-op=${tile.handoff_op || ''}
-        data-handoff-exec=${tile.handoff_exec || ''}
-        ?data-handoff-account=${tile.handoff_account === true}
-        ?disabled=${tile.handoff_enabled === false}
-        title=${tile.handoff_title ||
-        '대화 창을 닫고 Worker가 같은 세션을 무인으로 이어갑니다'}
-        aria-label="워커로 이어가기"
-      >
-        워커로 이어가기
-      </button>`
-    : '';
+  const menu = otherActionsMenu(tile, 'rtile');
   const discard_button =
     tile.discard?.action && !(failed && failure?.landed === true)
       ? html`<button
@@ -2362,10 +2346,6 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         </button>`
       : '';
   // 아카이브 단계에서 영구 실패한 폐기의 세 번째 출구 (discard-abandon §3.1).
-  // 폐기 실패는 실행 중·held·파킹 타일 어디서나 나므로 이 버튼도 `[폐기]`와
-  // 같은 자리에서 같은 재료로 만들고, 순서는 `[세션에서 이어가기] →
-  // [워커로 이어가기] → [폐기 포기]`다 — 짝이 붙어 서고 되돌리는 정도가 약한
-  // 것부터 읽힌다. 인수가 짝만 숨겨도 이 출구는 남는다 (UI-18a5 §3.4).
   const abandon_button =
     tile.discard?.abandon?.action === true &&
     !(failed && failure?.landed === true)
@@ -2383,28 +2363,23 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   const anchor = tile.pair_anchor ?? null;
   const session_at_discard = anchor === 'discard' && discard_button !== '';
   const session_at_external = anchor === 'external' && external_foot !== '';
-  const loose_session =
-    session_at_discard || session_at_external ? '' : resolve_only;
   const resolve_button =
-    loose_session || handoff_button
-      ? html`${loose_session}${handoff_button}`
-      : '';
+    session_at_discard || session_at_external ? '' : resolve_only;
   const discard_actions =
     discard_button || abandon_button
       ? html`${session_at_discard
           ? resolve_only
           : ''}${discard_button}${abandon_button}`
       : '';
-  // 짝은 슬롯 6 foot에 선다 (UI-18a5 §3.2). 실패한 Bead 폐기의 재시도가 이
-  // 타일의 `[워커로 이어가기]`이면 그 무리(`[폐기 포기]` 포함)도 짝과 함께
-  // foot으로 가고, 실행 중·실패 타일의 슬롯 1에는 짝이 아닌 폐기 조작(`폐기`,
-  // 잔재 백업)만 남는다. held·외부 대기 타일은 폐기 조작이 이미 foot이다.
+  // A discard retry and its abandon action move together to slot 6.
   const discard_slot1 = anchor === 'discard' ? '' : discard_actions;
   const discard_paired =
     anchor === 'discard' && !session ? discard_actions : '';
   const pair_foot =
-    resolve_button || discard_paired
-      ? html`<div class="rtile__foot">${resolve_button}${discard_paired}</div>`
+    resolve_button || discard_paired || menu
+      ? html`<div class="rtile__foot">
+          ${resolve_button}${discard_paired}${menu}
+        </div>`
       : '';
   // 외부 작업 완료 타일의 짝: 세션 버튼이 fork 재개 바로 앞에 선다.
   const external_pair = session_at_external
@@ -2471,6 +2446,8 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
       ? ' rtile--external-wait'
       : ''}${tile.filter_match === false ? ' is-dimmed' : ''}"
     data-bead-id=${tile.bead_id}
+    data-current-provider=${ifDefined(session_current?.provider)}
+    data-current-session=${ifDefined(session_current?.session_id)}
     data-root-dir=${ifDefined(tile.root_dir)}
     data-attempt-id=${tile.attempt_id || ''}
     data-route=${ifDefined(route_tone.route)}
@@ -2526,19 +2503,21 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                 tile.interactive_sessions
               )}${discard_slot1}`
             : failed
-              ? html`<button
-                    type="button"
-                    class="op-btn rtile__resume"
-                    data-resume-kind=${resume_kind}
-                    ?disabled=${failure?.resume_eligible === false}
-                    title=${failure?.resume_eligible === false
-                      ? failure.resume_reason || `${resume_label} 불가`
-                      : resume_title}
-                    aria-label=${resume_label}
-                  >
-                    ↻ ${resume_label}
-                  </button>
-                  ${discard_slot1}`
+              ? html`${resume_kind === 'session'
+                  ? ''
+                  : html`<button
+                      type="button"
+                      class="op-btn rtile__resume"
+                      data-resume-kind=${resume_kind}
+                      ?disabled=${failure?.resume_eligible === false}
+                      title=${failure?.resume_eligible === false
+                        ? failure.resume_reason || `${resume_label} 불가`
+                        : resume_title}
+                      aria-label=${resume_label}
+                    >
+                      ↻ ${resume_label}
+                    </button>`}
+                ${discard_slot1}`
               : html`${session_lane_running
                   ? sessionLaneButton(tile)
                   : html`<button
@@ -2615,9 +2594,9 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
         html`${monitor_relations}${tile_meta}${resourceUsage(
           tile.resource,
           tile.bead_id
-        )}${external_foot || discard_actions || resolve_button
+        )}${external_foot || discard_actions || resolve_button || menu
           ? html`<div class="rtile__foot">
-              ${resolve_button}${external_pair}${discard_actions}
+              ${resolve_button}${external_pair}${discard_actions}${menu}
             </div>`
           : ''}`
       : held
@@ -2649,6 +2628,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                 </div>`
               : ''}${resourceUsage(tile.resource, tile.bead_id)}`,
             resolve_button,
+            menu,
             parked && !!tile.discard?.error
           )
         : failed
@@ -2681,11 +2661,11 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
                 : html`<div class="rtile__accent" aria-hidden="true"></div>`}`}
     ${failed && !held && lane_chip
       ? html`<div class="worker-chips worker-chips--coords">${lane_chip}</div>`
-      : ''}${failed && !held && !external_wait
-      ? pair_foot
-      : ''}${tile.finish_action || (session && !external_wait && handoff_button)
+      : ''}${failed && !held && !external_wait ? pair_foot : ''}${session &&
+    !external_wait &&
+    (tile.finish_action || resolve_button || menu)
       ? html`<div class="rtile__foot">
-          ${sessionFinishButton(tile, now)}${handoff_button}
+          ${resolve_button}${sessionFinishButton(tile, now, finishing)}${menu}
         </div>`
       : ''}${spec_authoring_launches
       ? html`<div class="rtile__foot">${spec_authoring_launches}</div>`
@@ -2697,11 +2677,11 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
             interactive_sessions: tile.interactive_sessions,
             on_card: new Set(
               [
-                session ? '' : resume_label,
+                session || resume_kind === 'session' ? '' : resume_label,
                 discard_button ? tile.discard?.label : '',
                 abandon_button ? tile.discard?.abandon?.label : '',
                 resolve_only ? resolve_label : '',
-                handoff_button ? '워커로 이어가기' : '',
+                ...(tile.other_actions || []).map((action) => action.label),
                 ...wait_reasons.flatMap(cardExternalWaitLabels)
               ].filter((label) => typeof label === 'string' && label !== '')
             )

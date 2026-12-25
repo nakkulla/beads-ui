@@ -3252,7 +3252,7 @@ describe('monitor 대기 attempt 투영 (UI-5ym8 §3.1·§3.3·§6)', () => {
     );
 
     expect(map.get('A-1')?.failure?.resume_reason).toBe(
-      '확인 필요 — [세션에서 이어가기]로 같은 세션과 대화합니다'
+      '확인 필요 — [이어하기]로 같은 세션과 대화합니다'
     );
   });
 
@@ -7630,7 +7630,7 @@ describe('quick_fix 착지 재개 자격 (UI-8h1x §3.3b)', () => {
 
     expect(map.get('A-1')?.failure?.resume_eligible).toBe(false);
     expect(map.get('A-1')?.failure?.resume_reason).toBe(
-      'session_id 없는 구 attempt — 이어하기 불가'
+      'session_id 없는 구 attempt — 작업 재개 불가'
     );
   });
 
@@ -7671,7 +7671,7 @@ describe('quick_fix 착지 재개 자격 (UI-8h1x §3.3b)', () => {
 
     expect(map.get('A-1')?.failure?.resume_eligible).toBe(false);
     expect(map.get('A-1')?.failure?.resume_reason).toBe(
-      'session_id 없는 구 attempt — 이어하기 불가'
+      'session_id 없는 구 attempt — 작업 재개 불가'
     );
   });
 });

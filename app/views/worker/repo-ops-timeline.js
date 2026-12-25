@@ -579,7 +579,7 @@ export async function confirmDeploymentHold(button, send, confirmCheck) {
  * The actions on a failed operation (§4.2). A failed script is a terminal
  * record: a reader can accept it (`기록 닫기`), which takes the row out of the
  * attention count without erasing the evidence. A failed MANUAL deploy also
- * carries `[세션에서 이어가기]` (UI-jbl1 §3.3), which opens its failure
+ * carries `세션 조작` (UI-jbl1 §3.3), which opens its failure
  * conversation; whether it stands is `tile-resolve.js`'s decision, and a live
  * conversation shows where it is instead of the button. The click is not the
  * drawer's own — both tabs delegate it, like the cleanup row's.
@@ -617,7 +617,7 @@ function operationActionsTemplate(operation) {
           ?disabled=${resolve.resolve_enabled === false}
           title=${resolve.resolve_title || ''}
         >
-          세션에서 이어가기
+          ${resolve.resolve_label}
         </button>`
       : ''}
     ${resolve.conversation
@@ -806,7 +806,7 @@ function deploymentEvidence(operation) {
  * path move into 세부.
  *
  * Both exits live in the SAME action group as the card's pair (UI-jw27 §3·§4,
- * UI-18a5 §3.2): `[세션에서 이어가기]` opens the failure conversation that works
+ * UI-18a5 §3.2): `세션 조작` opens the failure conversation that works
  * out why it stopped, and `[정리 재시도]` is the cleanup retry (UI-btsr §3.5)
  * — its tooltip names the step it resumes from. Whether each stands is the card's
  * own decision, `tileResolveFields`, carried on the entry as `pair` by the
@@ -875,9 +875,9 @@ function cleanupEventTemplate(event, repo = '') {
               data-bead-id=${cleanup.bead_id}
               ?disabled=${pair.resolve_enabled === false}
               title=${pair.resolve_title ||
-              '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 실패한 단계를 다시 돌립니다'}
+              '별도 해결 세션을 엽니다 — Worker로 넘기면 Worker가 실패한 단계를 다시 돌립니다'}
             >
-              세션에서 이어가기
+              ${pair.resolve_label}
             </button>`
           : ''}
         ${pair.merge_action !== false
@@ -935,7 +935,7 @@ function cleanupEventTemplate(event, repo = '') {
 /**
  * One session-owned human-needed row (UI-gske §3.4): the question, its
  * bundles and related Beads, where the registered session stands, its
- * Discord thread, and `[세션에서 이어가기]` — whether that stands is
+ * Discord thread, and `세션 조작` — whether that stands is
  * `tile-resolve.js`'s decision. A closed row stays as history without a
  * button. The click is not the drawer's own; both tabs delegate it.
  *
@@ -1018,7 +1018,7 @@ function sessionInquiryEventTemplate(event) {
                   ?disabled=${resolve.resolve_enabled === false}
                   title=${resolve.resolve_title || ''}
                 >
-                  세션에서 이어가기
+                  ${resolve.resolve_label}
                 </button>`
               : ''}
             ${resolve.conversation

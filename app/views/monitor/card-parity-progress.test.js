@@ -737,7 +737,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
         );
         expect(
           card?.querySelector('.worker-mini__resolve')?.textContent
-        ).toContain('세션에서 이어가기');
+        ).toContain('세션에서 해결');
         expect(button.textContent?.trim()).toBe('배포 재시도');
         if (code === 'condition_wait') {
           expect(card?.textContent).toContain('배포 조건 대기');
@@ -1072,7 +1072,7 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
         );
         const retry = card?.querySelector('.rtile__discard');
         expect(receipt?.textContent).toContain(label);
-        expect(retry?.textContent?.trim()).toBe('워커로 이어가기');
+        expect(retry?.textContent?.trim()).toBe('폐기 재시도');
         expect(retry?.getAttribute('data-operation-id')).toBe('discard-1');
         expect(retry?.hasAttribute('disabled')).toBe(false);
         expect(retry?.getAttribute('title')).toBe(

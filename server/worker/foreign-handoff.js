@@ -27,7 +27,7 @@ const default_log = debug('worker:foreign-handoff');
 export const FOREIGN_HANDOFF_NOTIFY_LABEL = '외부 PR 사람 처리 필요';
 
 /** The one exit a foreign handoff has (`exit: resolve_in_session`). */
-export const FOREIGN_HANDOFF_NEXT_ACTION = '[세션에서 이어가기]';
+export const FOREIGN_HANDOFF_NEXT_ACTION = '[세션에서 해결]';
 
 /**
  * The reason token a handoff travels as: `foreign_handoff:<cause>`.

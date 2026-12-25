@@ -645,6 +645,7 @@ describe('monitor tab direct entry (UI-nprg)', () => {
         bead_id: 'UI-parked',
         root_dir: '/tmp/ws-a',
         expected_revision: 4,
+        attempt_id: 'parked',
         review_target,
         review_answers: {}
       }

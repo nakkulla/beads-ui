@@ -60,7 +60,7 @@ describe('foreign-handoff announcer (UI-k467 §3.7)', () => {
         bead_id: 'UI-1',
         failure_class: '외부 PR 사람 처리 필요',
         reason: 'foreign_handoff:foreign_conflict_needs_human',
-        next_action: '[세션에서 이어가기]'
+        next_action: '[세션에서 해결]'
       })
     );
   });

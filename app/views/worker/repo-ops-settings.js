@@ -588,20 +588,20 @@ export function createRepoOpsSettings(options) {
       operation,
       resolving.has(operation.operation_id)
     );
-    if (fields.resolve_action) {
-      return html`<button
-        type="button"
-        class="op-btn"
-        data-seam="repo-ops-resolve"
-        ?disabled=${!fields.resolve_enabled}
-        title=${fields.resolve_title || ''}
-        @click=${() => void resolveFailure(operation)}
-      >
-        ${fields.conversation ? '열린 세션으로 이동' : '세션에서 해결'}
-      </button>`;
-    }
+    const button = fields.resolve_action
+      ? html`<button
+          type="button"
+          class="op-btn"
+          data-seam="repo-ops-resolve"
+          ?disabled=${!fields.resolve_enabled}
+          title=${fields.resolve_title || ''}
+          @click=${() => void resolveFailure(operation)}
+        >
+          ${fields.resolve_label}
+        </button>`
+      : '';
     const link = fields.conversation && resolveConnection(fields.conversation);
-    return link?.ready
+    return html`${button}${link?.ready
       ? html`<a
           class="op-btn"
           href=${link.url}
@@ -609,7 +609,7 @@ export function createRepoOpsSettings(options) {
           rel="noopener noreferrer"
           >Discord에서 이어가기</a
         >`
-      : '';
+      : ''} `;
   }
 
   /**

@@ -74,7 +74,8 @@ const DEFERRALS = {
   bead_running: '같은 이슈가 아직 실행 중'
 };
 
-const RESUME_BY_HAND = 'Worker 화면에서 ↻ 이어하기를 눌러 주세요';
+const RESUME_BY_HAND =
+  'Worker 화면의 ⋯ 다른 작업에서 [Worker에 작업 재개 요청]을 눌러 주세요';
 
 /** The 🚨 stops that have a title, a cause or a next step of their own. */
 /** @type {Record<string, { title?: string, cause?: string, todo: string }>} */
