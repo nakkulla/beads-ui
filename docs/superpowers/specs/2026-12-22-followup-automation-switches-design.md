@@ -50,7 +50,6 @@ Worker 작업 중에 생긴 선행·후속은 지금 세 단계로 자동 처리
 - 선행 관측은 실행 전 대기 판정, 선행 대기로 끝난 attempt의 정산, 저장된 미완 관측, 작성 유예(24시간) 타이머에서 일어난다. 설정 변경은 관측을 일으키지 않는다 — server/worker/scheduler.js:2453, server/worker/scheduler.js:10962, server/worker/scheduler.js:12703, server/worker/scheduler.js:23951
 - 창을 유지한 채 선행을 기다리는 Worker는 실행 중 상태로 창의 대기만 기록한다. 선행 관측도, 관측이 읽는 대기 근거도 생기지 않는다. 복제본 시험으로 재현했다. 대기 중 확인을 되풀이해도 관측 0회, 근거 0건, 열린 창 0개였다. 관측 호출만 더하면 근거가 없어 여전히 0개이고, 근거를 넣은 대조 시험은 1개다 (재검토) — server/worker/scheduler.js:20446, server/worker/scheduler.js:20728, server/worker/worker-session.js:147, server/worker/spec-authoring.js:245
 - 창을 유지한 채 선행 대기로 들어가는 입구는 셋이다. 대기 보고(`대기 · blocks:<ID>`, `대기 · recovery:prerequisite`), 선행이 실린 대화 인계, 다른 이유로 멈춘 뒤 선행이 연결된 경우(UI-npf7)다. 대기 보고와 멈춘 뒤 연결은 위와 같이 재현했고, 대화 인계는 코드로만 확인했다. 서버는 기다리는 동안 30초 간격으로 막는 선행을 다시 읽는다 (재검토) — server/worker/scheduler.js:20728, server/worker/scheduler.js:20656, server/worker/scheduler.js:20189, server/worker/attach.js:515
-- 후속 관측은 attempt가 끝날 때 그 attempt의 시작과 끝 사이에 생긴 이슈를 본다. 창을 유지한 attempt는 선행이 닫힌 뒤에도 같은 attempt로 이어지므로, 선행으로 이미 창을 연 이슈가 그 구간에 들어온다. 선행과 후속의 한 번뿐인 기록은 서로 읽지 않는다 (재검토) — server/worker/spec-authoring.js:1179, server/worker/spec-authoring.js:1123
 - Worker가 도구 실패를 고치려고 만드는 수리 초안에는 route와 등급이 없다. 원 attempt의 `tool_fix_id`에 기록되고 일반 선행과 같은 작성 창으로 열린다 — server/worker/spec-authoring.js:171, server/worker/scheduler.js:23665
 - 창을 열지 못한 대화 알림(`conversation_unopened`)은 UI-r7q6부터 Discord로 전환된 저장소에서도 `#beads-worker`에 멘션으로 나간다. 자동 열기 꺼짐도 이 경로다. 창이 열린 알림은 전환된 저장소에서 보내지 않고 이슈 스레드가 맡는다 (재검토) — server/worker/notify.js:120, server/worker/notify.js:1303, server/worker/notify.js:1315
 - 저장소별 스위치를 큐 기록에 두고 판본 비교로 저장하는 선례가 있다(`repo_ops_auto_resolve`). 충돌 판정 표에 등록하지 않은 조작은 최신 판본이어도 거절된다 — server/worker/queue-store.js:14226, server/worker/queue-actions.js:218, server/worker/queue-actions.js:297, server/ws/worker-handlers.js:852
@@ -140,7 +139,7 @@ Worker 작업 중에 생긴 선행·후속은 지금 세 단계로 자동 처리
 - 결정: 창을 유지한 채 선행을 기다리는 작업도 같은 관측을 거친다. 대기 보고와 선행이 실린 대화 인계 두 입구에서 확인한 선행 목록을 대기 기록에 남기고, 알림·카드·다시 켤 때의 훑기가 재시작 뒤에도 같은 목록을 읽는다. 그래서 지금 빠져 있는 이 경우의 스펙 작성 창도 버튼이 켜져 있으면 열린다.
   - 2026-12-25 정정(UI-o7ij): 멈춘 뒤에 선행이 연결된 입구도 같다. 목록은 대기에 들어갈 때만이 아니라 기다리는 동안의 기존 확인마다 읽은 값으로 갱신하고 관측한다. 그래서 배포 전부터 기다리던 창, 조회가 한 번 실패한 창, 기다리는 중에 바뀐 선행도 다음 확인에서 처리된다. 새 타이머는 두지 않는다. 신호를 놓쳐도 현재 상태를 다시 읽어 맞추는 쿠버네티스 컨트롤러와 같은 방식이다.
   - 목록은 창이 실제로 선행을 기다리는 동안에만 근거다. 대기가 끝나면 남은 목록으로 창을 열거나 카드에 표시하지 않는다.
-  - 창은 선행마다 한 번만 자동으로 연다. 선행으로 자동 열기를 이미 쓴 이슈는 원래 작업이 끝날 때 후속으로 다시 열지 않는다.
+  - 창은 선행마다 한 번만 자동으로 연다. 후속의 한 번을 따로 세는 기존 규칙은 그대로다.
   - 원래 작업의 실행 중 타일에도 기존 `✍️`와 `[스펙 작성 세션]`이 Worker와 모니터 두 탭에 같게 나온다. 지금은 선행에 `discovered-from`이 있을 때 그 선행 카드에만 버튼이 나온다.
 - 미배치 조건: `open`인 `quick_fix`, 보류·게이트가 아님, 대기열·실행·PR 대기 어디에도 없음, 살아 있는 대화 없음, 접수되어 복구 중인(`pending`) 배치 요청 없음, 지금도 원래 작업을 막고 있음.
 - 첫 알림을 예약하려면 미배치 조건에 더해 대상 저장소의 `followup_auto_placement`가 `false`로 확인돼야 한다. 값을 읽지 못했으면 알리지 않고 기록도 남기지 않으며 다음 관측에서 다시 본다.
@@ -197,7 +196,6 @@ beads-ui:
   - 버튼이 꺼져 있어도 `tool_fix_id` 수리의 작성 창은 전역 값대로 열리고, 같은 원 작업의 일반 선행은 열리지 않는다. 뒤쪽은 지금 실패한다.
   - 직접 올려야 하는 선행을 두 번 관측해도 알림은 한 번이고, 값이 `true`·없음·읽기 실패이거나 배치 요청이 `pending`이면 0번이다. 지금 실패한다.
 - `server/worker/scheduler.test.js`, `worker-continuity.test.js`: 창을 유지한 대기 보고, 선행이 실린 인계, 멈춘 뒤 연결된 선행 각각에서 스펙 작성 창이 한 번 열리고 알림과 카드 재료가 생기며 재시작 뒤에도 유지된다. 확인을 되풀이해도 창은 하나다. 목록 없이 이미 기다리던 기록에서도 다음 확인에 열린다. 선행이 닫혀 이어진 뒤에는 남은 목록으로 창도 표시도 생기지 않는다. 응답이 유실된 배치 요청이 복구되는 동안 설정을 꺼도 알림 없이 한 번만 배치된다. 지금 실패한다.
-- `server/worker/spec-authoring.test.js`: 선행으로 자동 열기를 쓴 이슈는 그 간선이 사라진 뒤 원래 attempt가 끝나도 후속으로 다시 열리지 않는다. 지금 실패한다.
 - `server/worker/notify.test.js`: 직접 배치 필요 알림이 Discord 전환 전후 모두 한 번 전송된다. 지금은 알림이 없어 실패한다. 자동 열기 꺼짐과 창 열기 실패의 전송, 창이 열린 알림의 미전송은 보존 검사다.
 - `server/worker/queue-store.test.js`: 새 저장 조작으로 쓴 값이 재시작 뒤 유지되고, 잘못된 값은 값 없음이 되며, 저장소끼리 섞이지 않는다. 지금은 조작이 없어 실패한다.
 - `server/ws/`의 큐 조작 시험: 최신 판본의 저장과 무관한 큐 변경 뒤의 저장은 되고, 같은 설정이 바뀌었다 돌아온 옛 판본은 거절된다. 지금은 등록된 조작이 없어 실패한다.
