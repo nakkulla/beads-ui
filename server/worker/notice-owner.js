@@ -4,6 +4,12 @@ import path from 'node:path';
 import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
 import { debug } from '../logging.js';
 import { discardOperationActive } from './discard-phase.js';
+import {
+  afterRetry,
+  haltOf,
+  noticeOutcome,
+  noticeView
+} from './halt-actions.js';
 import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
 import { completionHoldReturnState } from './queue-store.js';
 import { SESSION_LANE_KIND } from './session-lane.js';
@@ -37,7 +43,11 @@ const KEY = /^notice:([A-Za-z0-9._-]{1,128}):[0-9a-f]{16}$/;
  * The conversation window that asks for a failure. A `fresh` one was opened for
  * it, so every question it ever asked counts.
  * @typedef {{until:number,before:Progress,seen:string[]|null,window?:AskingWindow}} ChannelWait
- * @typedef {Call & {key:string,bead_id:string,first_requested_at:number,deadline_at:number,window:boolean,owner:Owner|null,owner_at:number|null,state:'pending'|'bridge'|'sending'|'sent'|'unknown',channel?:ChannelWait}} Notice
+ * @typedef {{reason:import('./halt-actions.js').HaltOutcome,at:number,recorded?:true}} Closed -
+ * How the halt of a notice ended. `recorded` once the history has it.
+ * @typedef {Call & {key:string,bead_id:string,first_requested_at:number,deadline_at:number,window:boolean,owner:Owner|null,owner_at:number|null,state:'pending'|'bridge'|'sending'|'sent'|'unknown',channel?:ChannelWait,halt?:import('./halt-actions.js').Halt,after_retry?:'same'|'other',closed?:Closed}} Notice -
+ * `halt` marks what stopped (UI-n22x) and is absent on a notice from before it
+ * was kept. `after_retry` compares it with a retried halt right before it.
  * @typedef {{enabled:boolean,at:number,seq:number}} Cutover
  * @typedef {{version:number,root_dir:string,workspace_id:string,epoch:string,state:string,history_seq:number,hub_seq:number,relay_connected:boolean,reconciled:boolean}} Boundary
  * @typedef {{cutover:Cutover|null,records:Record<string, Notice>,continuity?:Boundary}} Ledger
@@ -155,6 +165,25 @@ function validWait(channel) {
   );
 }
 
+/** @param {any} closed */
+function validClose(closed) {
+  return (
+    Number.isSafeInteger(closed?.at) &&
+    ['retried', 'session', 'replaced', 'settled'].includes(closed.reason)
+  );
+}
+
+/**
+ * Whether the thread waits for a person to act on this notice. A window that
+ * opened with the failure asks for itself, and a post the Worker took over went
+ * to the channel alone.
+ *
+ * @param {Notice} row
+ */
+function asksForAction(row) {
+  return !row.window && row.owner === 'bridge';
+}
+
 /**
  * @param {string} key
  * @param {any} row
@@ -228,6 +257,13 @@ function load(fs, file) {
         if (!validWait(row.channel)) {
           delete row.channel;
         }
+        // Without its mark a notice reads like one from before marks were kept.
+        if (typeof row.halt?.kind !== 'string') {
+          delete row.halt;
+        }
+        if (!validClose(row.closed)) {
+          delete row.closed;
+        }
         ledger.records[key] = row;
       }
     }
@@ -261,7 +297,12 @@ export function usesThreads(workspace_root) {
  * finds the conversation window an issue opened since a moment, or `due` while
  * a merge hold has yet to open its own.
  *
- * @param {{workspace_root:string,notifier:Notifier,feed:Pick<Feed,'record'|'lastSeq'>,attempt?:(bead_id:string)=>any,progress?:(bead_id:string)=>Progress,returnWindow?:(bead_id:string,since:number)=>{tmux_window:string|null}|'due'|null,questions?:Pick<import('./worker-delivery.js').ThreadQuestions,'notice'|'ofWindow'>,fs?:typeof node_fs,now?:()=>number,setTimer?:(fn:()=>void,ms:number)=>NodeJS.Timeout,clearTimer?:(timer:NodeJS.Timeout)=>void}} options
+ * A notice that waits for a person ends with its halt (UI-n22x). `queue` is what
+ * the halts are read off and `facts` what the queue does not hold about them.
+ * `humanWait` says that a person still owes the issue an answer, `ownerRefusal`
+ * that a newer session took it over; only the actions depend on those two.
+ *
+ * @param {{workspace_root:string,notifier:Notifier,feed:Pick<Feed,'record'|'append'|'lastSeq'>,attempt?:(bead_id:string)=>any,progress?:(bead_id:string)=>Progress,returnWindow?:(bead_id:string,since:number)=>{tmux_window:string|null}|'due'|null,queue?:()=>import('./queue-store.js').Queue,facts?:(bead_id:string)=>import('./halt-actions.js').HaltFacts,humanWait?:(bead_id:string)=>boolean,ownerRefusal?:(bead_id:string)=>Promise<string|null>,questions?:Pick<import('./worker-delivery.js').ThreadQuestions,'notice'|'ofWindow'>,fs?:typeof node_fs,now?:()=>number,setTimer?:(fn:()=>void,ms:number)=>NodeJS.Timeout,clearTimer?:(timer:NodeJS.Timeout)=>void}} options
  */
 export function createNoticeOwner(options) {
   const {
@@ -280,6 +321,9 @@ export function createNoticeOwner(options) {
   /** @type {Map<string,{deadline:NodeJS.Timeout,poll:NodeJS.Timeout|null}>} */
   const waits = new Map();
   let stopped = false;
+  /** @type {(() => void)|null} */
+  let leave = null;
+  let look_due = false;
 
   /**
    * Publish in memory only after the replacement succeeds. A failed claim
@@ -299,7 +343,12 @@ export function createNoticeOwner(options) {
     }
     const cutoff = now() - RETENTION_MS;
     for (const row of Object.values(records)) {
-      if (row.owner_at !== null && row.owner_at < cutoff) {
+      if (
+        row.owner_at !== null &&
+        row.owner_at < cutoff &&
+        // An open notice is still shown somewhere, however old it is.
+        (!asksForAction(row) || row.closed?.recorded)
+      ) {
         delete records[row.key];
       }
     }
@@ -721,6 +770,234 @@ export function createNoticeOwner(options) {
     return { key, owner, claimed: true };
   }
 
+  /**
+   * What the store holds now, or null while it cannot be read. Nothing may be
+   * taken for a halt that is gone then.
+   */
+  function readQueue() {
+    try {
+      return options.queue?.() ?? null;
+    } catch {
+      log('notice queue unreadable');
+      return null;
+    }
+  }
+
+  /**
+   * @param {string} bead_id
+   * @returns {import('./halt-actions.js').HaltFacts}
+   */
+  function factsOf(bead_id) {
+    return options.facts?.(bead_id) ?? { repo: workspace_root };
+  }
+
+  /**
+   * End one notice. How it ended is saved first and never changes, so a history
+   * write that fails is repeated with the same words. The history knows the
+   * event by the notice, and one written twice stands once.
+   *
+   * @param {Notice} row
+   * @param {import('./halt-actions.js').HaltOutcome} reason
+   */
+  function close(row, reason) {
+    /** @type {Closed} */
+    const closed = row.closed ?? {
+      reason,
+      at: Math.max(now(), row.first_requested_at)
+    };
+    if (!row.closed) {
+      save({ ...row, closed });
+    }
+    const written = feed.append({
+      kind: 'notice_closed',
+      source_event_id: 'notice_closed:' + row.key,
+      bead_id: row.bead_id,
+      at: closed.at,
+      state: 'resolved',
+      reason: closed.reason,
+      refs: { notice_key: row.key }
+    });
+    const current = ledger.records[row.key];
+    if (written.ok && current) {
+      save({ ...current, closed: { ...closed, recorded: true } });
+    }
+  }
+
+  /**
+   * Close every notice whose halt ended. One that cannot be closed now holds no
+   * other back and is looked at again.
+   */
+  function observe() {
+    const open = Object.values(ledger.records).filter(
+      (row) => asksForAction(row) && !row.closed?.recorded
+    );
+    const queue = !stopped && open.length > 0 ? readQueue() : null;
+    if (!queue) {
+      return;
+    }
+    for (const row of open) {
+      endBy(row, outcomeOf(queue, row, laterThan(row)));
+    }
+  }
+
+  /**
+   * The last notice of the issue when that is not this one. One that went to
+   * the channel alone is no new post in the thread.
+   *
+   * @param {Notice} row
+   * @returns {Notice|null}
+   */
+  function laterThan(row) {
+    const last = Object.values(ledger.records)
+      .filter(
+        (other) => other.bead_id === row.bead_id && other.owner !== 'worker'
+      )
+      .at(-1);
+    return last && last.key !== row.key ? last : null;
+  }
+
+  /**
+   * How a notice ended ({@link noticeOutcome}), or null while it stands or that
+   * cannot be told. That a later notice stands in for one without a mark needs
+   * no queue.
+   *
+   * @param {import('./queue-store.js').Queue|null} queue
+   * @param {Notice} row
+   * @param {Pick<Notice, 'halt'>|null} newer
+   * @returns {import('./halt-actions.js').HaltOutcome|null}
+   */
+  function outcomeOf(queue, row, newer) {
+    try {
+      return queue
+        ? noticeOutcome(queue, row, {
+            foreign: factsOf(row.bead_id).foreign,
+            newer
+          })
+        : (row.closed?.reason ?? (newer && !row.halt ? 'replaced' : null));
+    } catch {
+      log('notice outcome unavailable');
+      return null;
+    }
+  }
+
+  /**
+   * @param {Notice} row
+   * @param {import('./halt-actions.js').HaltOutcome|null} reason
+   */
+  function endBy(row, reason) {
+    if (reason === null || !asksForAction(row) || row.closed?.recorded) {
+      return;
+    }
+    try {
+      close(row, reason);
+    } catch {
+      log('notice close failed');
+    }
+  }
+
+  /**
+   * What stopped, and what it makes of the notices the issue had before. A
+   * retry nobody looked at in between ends its notice only here, which is also
+   * how the new one can say what became of it.
+   *
+   * @param {Call} call
+   * @returns {{ fields: Pick<Notice, 'halt'|'after_retry'>, ends: { row: Notice, reason: import('./halt-actions.js').HaltOutcome|null }[] }}
+   */
+  function takeHalt(call) {
+    const { bead_id } = call.input;
+    const queue = readQueue();
+    /** @type {import('./halt-actions.js').Halt|undefined} */
+    let halt;
+    try {
+      halt = queue ? haltOf(queue, call) : undefined;
+    } catch {
+      log('notice halt unavailable');
+    }
+    const ends = Object.values(ledger.records)
+      .filter((row) => row.bead_id === bead_id && row.owner !== 'worker')
+      .map((row) => ({ row, reason: outcomeOf(queue, row, { halt }) }));
+    const last = ends.at(-1);
+    const after_retry =
+      queue &&
+      halt &&
+      last?.reason === 'retried' &&
+      asksForAction(last.row) &&
+      last.row.halt
+        ? afterRetry(queue, last.row.halt, halt)
+        : null;
+    return {
+      fields: {
+        ...(halt ? { halt } : {}),
+        ...(after_retry ? { after_retry } : {})
+      },
+      ends
+    };
+  }
+
+  /**
+   * What a notice says and offers right now, or null for one nobody made. It
+   * changes nothing. Whoever carries an action out asks again in the turn it
+   * acts in, with the `owner_refusal` it read before and the forced request it
+   * acts for.
+   *
+   * @param {string} key
+   * @param {string|null} [owner_refusal]
+   * @param {string} [asked_by]
+   */
+  function judge(key, owner_refusal = null, asked_by) {
+    const notice = ledger.records[key];
+    if (!notice) {
+      return null;
+    }
+    const queue = readQueue();
+    if (!queue) {
+      throw new Error('notice queue unavailable');
+    }
+    const { bead_id } = notice;
+    return {
+      notice,
+      queue,
+      view: noticeView(queue, notice, {
+        ...factsOf(bead_id),
+        human_wait: options.humanWait?.(bead_id) === true,
+        owner_refusal,
+        asked_by,
+        newer: laterThan(notice)
+      })
+    };
+  }
+
+  /**
+   * Why a newer session keeps the actions of this notice from a person, or null.
+   *
+   * @param {string} key
+   * @returns {Promise<string|null>}
+   */
+  async function refusalOf(key) {
+    const notice = ledger.records[key];
+    if (!notice || !options.ownerRefusal) {
+      return null;
+    }
+    return options
+      .ownerRefusal(notice.bead_id)
+      .catch(() => 'session_owner_unobservable');
+  }
+
+  /**
+   * What {@link judge} says, for whoever shows the notice. The owner of an issue
+   * takes a read of its own, so it is asked only when there is something to take
+   * away.
+   *
+   * @param {string} key
+   */
+  async function actions(key) {
+    const found = judge(key);
+    if (!found || found.view.actions.length === 0) {
+      return found?.view ?? null;
+    }
+    return judge(key, await refusalOf(key))?.view ?? null;
+  }
+
   /** @param {Notice} row */
   function schedule(row) {
     const remaining = row.deadline_at - now();
@@ -748,6 +1025,7 @@ export function createNoticeOwner(options) {
     }
     /** @type {Notice} */
     let row;
+    const { fields, ends } = takeHalt(call);
     try {
       const { bead_id } = call.input;
       const first_requested_at = now();
@@ -775,7 +1053,8 @@ export function createNoticeOwner(options) {
         owner: window ? 'bridge' : null,
         owner_at: window ? first_requested_at : null,
         state: window ? 'bridge' : 'pending',
-        ...(channel ? { channel } : {})
+        ...(channel ? { channel } : {}),
+        ...fields
       };
       save(row);
     } catch {
@@ -786,6 +1065,10 @@ export function createNoticeOwner(options) {
         return Promise.resolve();
       }
       return direct(call);
+    }
+    // The earlier posts end before the new one shows.
+    for (const { row: earlier, reason } of ends) {
+      endBy(earlier, reason);
     }
     try {
       record(row, 'notice_request');
@@ -858,8 +1141,34 @@ export function createNoticeOwner(options) {
     handoffFailed(key) {
       return claimFor(key, 'worker');
     },
+    observe,
+    actions,
+    judge,
+    refusalOf,
+    /**
+     * Look at the open notices now and after every change of the queue. Changes
+     * of one turn are looked at once.
+     *
+     * @param {(listener:()=>void)=>(()=>void)} subscribe
+     */
+    start(subscribe) {
+      leave?.();
+      leave = subscribe(() => {
+        if (look_due) {
+          return;
+        }
+        look_due = true;
+        queueMicrotask(() => {
+          look_due = false;
+          observe();
+        });
+      });
+      observe();
+    },
     stop() {
       stopped = true;
+      leave?.();
+      leave = null;
       for (const timer of timers.values()) {
         clearTimer(timer);
       }

@@ -1,5 +1,8 @@
+import {
+  deployRetryRefusal,
+  prWaitFailedOperation
+} from '../../utils/stopped-cleanup.js';
 import { showToast } from '../../utils/toast.js';
-import { isMergeSha, prWaitFailedOperation } from './pr-wait-progress.js';
 
 /**
  * Capture the displayed failure, including its version, before a later
@@ -25,18 +28,12 @@ export function cleanupRetryView(queue, bead_id, expected_revision) {
     return null;
   }
   const { operation_id, target_base, target_sha } = operation;
-  const disabled_reason =
-    queue.repo_ops_opt_out?.deploy === true
-      ? '배포 제외 설정을 해제해야 다시 배포할 수 있습니다.'
-      : !operation_id ||
-          !target_base ||
-          !isMergeSha(target_sha) ||
-          operation_id !== stop.deploy_operation_id ||
-          operation.execution_hold
-        ? '배포 대상과 실패 기록을 확인할 수 없습니다.'
-        : '';
   return {
-    disabled_reason,
+    disabled_reason: deployRetryRefusal(
+      operation,
+      stop,
+      queue.repo_ops_opt_out?.deploy === true
+    ),
     expected_revision,
     deploy_retry: {
       step: stop.step,

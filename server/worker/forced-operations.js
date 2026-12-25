@@ -544,9 +544,11 @@ export function createForcedOperations(deps, own) {
    * @param {string|null} [failed_target_sha] - The commit of the deployment it
    * runs again. The target is picked at the launch, which may come later, so it
    * is checked against this there.
+   * @param {() => void} [begin] - As in {@link forceRun}.
    * @returns {Promise<ForcedRun>}
    */
-  async function runDeploy(request_id, failed_target_sha = null) {
+  async function runDeploy(request_id, failed_target_sha = null, begin) {
+    begin?.();
     const admitted = await own.requestManualDeploy({
       placement: 'front',
       request_id: forcedRunId(request_id),
@@ -566,10 +568,12 @@ export function createForcedOperations(deps, own) {
    * @param {string} operation_id
    * @param {RepoOperation} operation
    * @param {string} request_id
+   * @param {() => void} [begin] - As in {@link forceRun}.
    * @returns {Promise<ForcedRun>}
    */
-  async function runVerify(operation_id, operation, request_id) {
+  async function runVerify(operation_id, operation, request_id, begin) {
     if (operation.source === 'manual' || operation.target === 'base_only') {
+      begin?.();
       const requested = await own.requestManualVerify(
         forcedRunId(request_id),
         request_id
@@ -582,6 +586,7 @@ export function createForcedOperations(deps, own) {
       const bead_id = operation.subjects[0].bead_id;
       const binding = operation.pr_verifications?.[bead_id];
       const post_merge = operation.verify_stage === 'post_merge';
+      begin?.();
       const ensured = await own.ensureVerifyLocked({
         repo: operation.repo_id,
         origin: 'origin',
@@ -619,10 +624,12 @@ export function createForcedOperations(deps, own) {
    * @param {string} operation_id
    * @param {RepoOperation} operation
    * @param {string} request_id
+   * @param {() => void} [begin] - As in {@link forceRun}.
    * @returns {Promise<ForcedRun>}
    */
-  function runJob(operation_id, operation, request_id) {
+  function runJob(operation_id, operation, request_id, begin) {
     return underLock(async () => {
+      begin?.();
       const name = (operation.script_path ?? '').split('/').at(-1);
       const key = `${name}@${operation.script_blob_sha}`;
       const { post_merge_jobs, repo_operations } = store.snapshot(workspace);
@@ -692,11 +699,15 @@ export function createForcedOperations(deps, own) {
    * waiting its own turn is started instead of doubled; one a person cannot
    * wait for any more is ended first.
    *
-   * @param {{ operation_id: string, request_id: string }} input
+   * `begin` is called with the repository's lock held where the run takes it,
+   * and with nothing awaited after it but the start. It throws when what the
+   * run was asked for is over, and then nothing was changed (UI-n22x).
+   *
+   * @param {{ operation_id: string, request_id: string, begin?: () => void }} input
    * @returns {Promise<ForcedRun>}
    */
   async function forceRun(input) {
-    const { request_id } = input;
+    const { request_id, begin } = input;
     const prior = forcedRun(request_id);
     if (prior) {
       return prior;
@@ -706,6 +717,7 @@ export function createForcedOperations(deps, own) {
     if (!operation) {
       // A deployment asked for and never launched. The forced one takes its
       // place at the head of the line.
+      begin?.();
       await forceEnd({
         operation_id: input.operation_id,
         reason: 'user_request'
@@ -718,10 +730,13 @@ export function createForcedOperations(deps, own) {
     if (operation.kind === 'deploy') {
       return runDeploy(
         request_id,
-        operation.state === 'succeeded' ? null : operation.target_sha
+        operation.state === 'succeeded' ? null : operation.target_sha,
+        begin
       );
     }
     if (!TERMINAL_STATES.has(operation.state)) {
+      // A halt never stands on a run that is not over, so this turns one away.
+      begin?.();
       if (!operation.execution_hold) {
         await own.reconcile(workspace);
         if (!TERMINAL_STATES.has(observe(operation_id)?.state ?? '')) {
@@ -739,8 +754,8 @@ export function createForcedOperations(deps, own) {
     }
     const current = /** @type {RepoOperation} */ (observe(operation_id));
     return operation.kind === 'verify'
-      ? runVerify(operation_id, current, request_id)
-      : runJob(operation_id, current, request_id);
+      ? runVerify(operation_id, current, request_id, begin)
+      : runJob(operation_id, current, request_id, begin);
   }
 
   return {

@@ -15,7 +15,7 @@ import {
 } from './executions.js';
 import { requireLanding } from './pr-rows.js';
 import { settlePr } from './pr-waits.js';
-import { continueCleanup, runAgain } from './repo-operations.js';
+import { continueCleanup, freeSlot, runAgain } from './repo-operations.js';
 import { ForceQueued } from './run.js';
 
 /**
@@ -33,6 +33,7 @@ export async function runCleanupAgain(ctx, run) {
     // A restart or a wait came between; the run this request made is there.
     return runAgain(ctx, run, bead_id);
   }
+  ctx.guard?.check();
   const before = ctx.store.snapshot(ctx.workspace);
   // This workspace may have turned deployment off, which holds here too: the
   // cleanup goes on without one and says so.
@@ -42,6 +43,7 @@ export async function runCleanupAgain(ctx, run) {
   });
   // A request that cannot go on leaves the discard and the conversation alone.
   await requireLanding(ctx, run, bead_id);
+  await freeSlot(ctx, bead_id);
   const held = heldOperations(ctx, bead_id);
   const queue = ctx.store.snapshot(ctx.workspace);
   for (const [operation_id, operation] of held) {
@@ -54,6 +56,9 @@ export async function runCleanupAgain(ctx, run) {
       // The cleanup would run the same script again beside this one.
       throw new ForceQueued(unconfirmed);
     }
+  }
+  if (ctx.guard) {
+    return retryHalted(ctx, run, bead_id, { held, undeployed });
   }
   await clearDiscard(ctx, run, bead_id);
   await clearConversations(ctx, run, bead_id);
@@ -71,6 +76,42 @@ export async function runCleanupAgain(ctx, run) {
     await detachOperation(ctx, run, bead_id, operation_id, { repeats: true });
   }
   return continueCleanup(ctx, run, bead_id, { again: true });
+}
+
+/**
+ * The same for a click in an issue thread (UI-n22x). Its halt may be over by the
+ * time the retry starts, so an open conversation and the held records leave the
+ * issue only once the retry has it. An unfinished discard has turned the click
+ * away before.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ * @param {{ held: ReturnType<typeof heldOperations>, undeployed: boolean }} found
+ * @returns {Promise<'applied'|'started'>}
+ */
+async function retryHalted(ctx, run, bead_id, { held, undeployed }) {
+  const deploy = undeployed
+    ? -1
+    : held.findIndex(([, operation]) => operation.kind === 'deploy');
+  const others = (deploy < 0 ? held : held.slice(0, deploy)).filter(
+    ([, operation]) => operation.kind !== 'deploy'
+  );
+  async function setAside() {
+    await clearConversations(ctx, run, bead_id);
+    for (const [operation_id] of others) {
+      await detachOperation(ctx, run, bead_id, operation_id, { repeats: true });
+    }
+  }
+  if (deploy < 0) {
+    return continueCleanup(ctx, run, bead_id, {
+      again: true,
+      prepare: setAside
+    });
+  }
+  const outcome = await runAgain(ctx, run, held[deploy][0]);
+  await setAside();
+  return outcome;
 }
 
 /**

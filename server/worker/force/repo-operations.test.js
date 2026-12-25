@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
+import { createAutoMerge } from '../auto-merge.js';
 import { cleanupSkip } from '../pr-failure-skip.js';
 import * as sharedFinish from '../shared-finish.js';
 import {
@@ -12,7 +13,12 @@ import {
   repoOperationLaunchMarkerPath,
   repoOperationMarkerPath
 } from '../state-paths.js';
-import { HEAD_SHA, MERGE_SHA, stepsOf } from './force-attached-fixture.js';
+import {
+  HEAD_SHA,
+  MERGE_SHA,
+  NEXT_HEAD_SHA,
+  stepsOf
+} from './force-attached-fixture.js';
 import {
   SESSION,
   attemptRecord,
@@ -20,6 +26,7 @@ import {
   operationRecord
 } from './force-fixture.js';
 import {
+  BASE_SHA,
   DEPLOY_BLOB,
   JOB_BLOB,
   LATER_SHA,
@@ -3092,5 +3099,325 @@ describe('a request behind a running script', () => {
       .readTimeline('UI-1')
       .map((/** @type {{ summary: string }} */ entry) => entry.summary);
     expect(lines.join('\n')).toContain('배포 중단됨, 서버 상태 확인 필요');
+  });
+});
+
+describe('a held commit whose check a person ran again (UI-n22x)', () => {
+  const PR_URL = 'https://github.com/example/repo/pull/7';
+  const HOLD = {
+    class: 'pre_merge_hold',
+    cause: 'verify_failure',
+    reason: 'script_failed',
+    summary: 'unit tests failed',
+    operation_id: 'check',
+    log_path: '/tmp/check.log',
+    head_sha: HEAD_SHA,
+    base_sha: BASE_SHA,
+    at: 300,
+    comment_at: 300
+  };
+  /** What a held commit keeps on record whatever its check says later. */
+  const KEPT = {
+    reverify_uses: [
+      { pr_url: PR_URL, head_sha: HEAD_SHA, used_at: 200, line: 'used' }
+    ],
+    reverify_results: [
+      { pr_url: PR_URL, head_sha: HEAD_SHA, outcome: 'held', at: 250 }
+    ]
+  };
+
+  /**
+   * UI-1's PR held on the check `check` of its commit.
+   *
+   * @param {{ auto_merge?: boolean, check?: Record<string, unknown>, intent?: Record<string, unknown>, queue?: Record<string, unknown> }} [input]
+   */
+  function heldPullRequest(input = {}) {
+    const { auto_merge = true, check, intent, queue } = input;
+    const made = createRepoForceFixture({
+      declares: ['verify'],
+      queue: (workspace) => ({
+        auto_merge,
+        attempts: {
+          'UI-1-1': attemptRecord({
+            attempt_id: 'UI-1-1',
+            bead_id: 'UI-1',
+            status: 'done',
+            repo: workspace,
+            target_base: 'main',
+            base_oid: BASE_SHA,
+            finished_at: 150
+          })
+        },
+        pr_wait: [
+          { bead_id: 'UI-1', added_at: 1, pr_url: PR_URL, head_ref: 'UI-1' }
+        ],
+        completion_intents: {
+          'UI-1': {
+            target_base: 'main',
+            phase: 'holding',
+            subject: {
+              role: 'root',
+              bead_id: 'UI-1',
+              pr_url: PR_URL,
+              head_sha: HEAD_SHA,
+              base_sha: BASE_SHA,
+              merged_sha: null
+            },
+            active_op: null,
+            terminal_reason: null,
+            hold: HOLD,
+            ...KEPT,
+            ...intent
+          }
+        },
+        repo_operations: {
+          check: verification(workspace, {
+            ...BEFORE_MERGE,
+            effective_base_sha: BASE_SHA,
+            ...check
+          })
+        },
+        ...queue
+      }),
+      beads: { 'UI-1': { status: 'resolved', metadata: { pr_url: PR_URL } } },
+      prs: { 7: {} }
+    });
+    fixtures.push(made);
+    return made;
+  }
+
+  /**
+   * The Worker's own passes after a check ended: the completion driver, then
+   * the enroller that reads the PR as GitHub shows it.
+   *
+   * @param {{ workspace: string, att: any, store: any }} made
+   * @param {string} [head_sha]
+   */
+  async function pass({ workspace, att, store }, head_sha = HEAD_SHA) {
+    await att.completionIntent.reconcile();
+    createAutoMerge({
+      workspace,
+      store,
+      verifyState: () => ({ declaration_state: 'present', base_sha: BASE_SHA }),
+      headSha: () => head_sha,
+      baseRef: () => 'main',
+      observedAt: () => 1,
+      lane: () => [{ bead_id: 'UI-1', external: false }],
+      candidates: () => [{ bead_id: 'UI-1', external: false }],
+      completionSeed: () => ({
+        source_attempt_id: 'UI-1-1',
+        target_base: 'main',
+        subject: {
+          role: 'root',
+          bead_id: 'UI-1',
+          pr_url: PR_URL,
+          head_sha,
+          base_sha: BASE_SHA,
+          merged_sha: null
+        }
+      })
+    }).scan();
+  }
+
+  /** @param {{ queue: () => import('../queue-store.js').Queue }} made */
+  const standing = ({ queue }) => {
+    const { completion_intents, merge_queue } = queue();
+    const { phase, hold, reverify_uses, reverify_results } =
+      completion_intents['UI-1'];
+    return {
+      phase,
+      hold,
+      kept: { reverify_uses, reverify_results },
+      queued: merge_queue.map((row) => row.bead_id)
+    };
+  };
+
+  test.each([
+    ['holds the failed check', { ...HOLD }, {}],
+    [
+      'never got a seat for its check',
+      { ...HOLD, reason: 'seat_wait_expired', comment_at: null },
+      {
+        state: 'cancelled',
+        cancellation_reason: 'seat_wait_expired',
+        failure: null,
+        exit_code: null
+      }
+    ]
+  ])(
+    'goes back to the merge gate by the ordinary enrollment when it %s',
+    async (_what, hold, check) => {
+      const made = heldPullRequest({ check, intent: { hold } });
+
+      const answer = await made.force(onOperation('check'), 'run');
+      await made.exit(0);
+      await pass(made);
+
+      expect(answer.outcome).toBe('started');
+      expect(standing(made)).toMatchObject({
+        phase: 'gating',
+        hold: null,
+        queued: ['UI-1']
+      });
+      expect(made.queue().merge_queue[0].authority ?? null).toBeNull();
+    }
+  );
+
+  test.each(['holding', 'paused'])(
+    'waits for a person while merging is off and its root is %s',
+    async (phase) => {
+      const made = heldPullRequest({ auto_merge: false, intent: { phase } });
+
+      await made.force(onOperation('check'), 'run');
+      await made.exit(0);
+      await pass(made);
+      await pass(made);
+
+      expect(standing(made)).toMatchObject({
+        phase: 'paused',
+        hold: null,
+        queued: []
+      });
+    }
+  );
+
+  test('is let go once after a restart between the end of the check and the hold', async () => {
+    const made = heldPullRequest();
+    await made.force(onOperation('check'), 'run');
+    await made.exit(0);
+
+    const restarted = made.restart();
+    await pass({ ...restarted, workspace: made.workspace });
+    await restarted.att.completionIntent.reconcile();
+    const again = made.restart();
+    await pass({ ...again, workspace: made.workspace });
+
+    expect(standing(again)).toMatchObject({ hold: null, queued: ['UI-1'] });
+    expect(
+      again.att.historyFeed.timeline
+        .readTimeline('UI-1')
+        .filter((/** @type {any} */ entry) =>
+          entry.event_id.includes('hold-release')
+        )
+    ).toHaveLength(1);
+  });
+
+  test.each([true, false])(
+    'keeps its exclusion from merging and what it used of the automatic check (auto merge %s)',
+    async (auto_merge) => {
+      const skip = { head_sha: HEAD_SHA, reason: 'merge_conflict', at: 5 };
+      const made = heldPullRequest({
+        auto_merge,
+        queue: { auto_merge_skips: { 'UI-1': skip } }
+      });
+      const before = standing(made).kept;
+
+      await made.force(onOperation('check'), 'run');
+      await made.exit(0);
+      await pass(made);
+
+      expect(standing(made)).toMatchObject({ kept: before, queued: [] });
+      expect(made.queue().auto_merge_skips['UI-1']).toEqual(skip);
+    }
+  );
+
+  test('keeps its exclusion once merging is turned on again', async () => {
+    const skip = { head_sha: HEAD_SHA, reason: 'merge_conflict', at: 5 };
+    const made = heldPullRequest({
+      auto_merge: false,
+      intent: { phase: 'paused' },
+      queue: { auto_merge_skips: { 'UI-1': skip } }
+    });
+    await made.force(onOperation('check'), 'run');
+    await made.exit(0);
+    await pass(made);
+
+    made.store.toggleAutoMerge(made.workspace, {
+      expected_revision: made.queue().revision,
+      on: true
+    });
+    await pass(made);
+
+    expect(standing(made)).toMatchObject({ hold: null, queued: [] });
+    expect(made.queue().auto_merge_skips['UI-1']).toEqual(skip);
+  });
+
+  test('leaves the hold and the verdict of a commit that came meanwhile alone', async () => {
+    const made = heldPullRequest();
+    await made.force(onOperation('check'), 'run');
+    const next = {
+      ...HOLD,
+      operation_id: 'next-check',
+      head_sha: NEXT_HEAD_SHA,
+      at: 400,
+      comment_at: 400
+    };
+    const { store, workspace } = made;
+    store.setCompletionSubject(workspace, {
+      root_bead_id: 'UI-1',
+      phase: 'gating',
+      subject: {
+        .../** @type {any} */ (made.queue().completion_intents['UI-1'].subject),
+        head_sha: NEXT_HEAD_SHA
+      }
+    });
+    store.holdCompletionIntent(workspace, {
+      root_bead_id: 'UI-1',
+      hold: /** @type {any} */ (next)
+    });
+
+    await made.exit(0);
+    await pass(made, NEXT_HEAD_SHA);
+
+    expect(standing(made)).toMatchObject({
+      phase: 'holding',
+      hold: next,
+      queued: []
+    });
+  });
+
+  test.each(['pass', 'skip'])(
+    'keeps its hold when a person called the check a %s',
+    async (action) => {
+      const made = heldPullRequest();
+
+      await made.force(onOperation('check'), action);
+      await pass(made);
+
+      expect(standing(made).hold).toMatchObject({ operation_id: 'check' });
+    }
+  );
+
+  test('gives the run a person asked for one automatic retry, however often the request or the server comes back', async () => {
+    const made = heldPullRequest();
+    const request = { request_id: 'one-retry-only' };
+    await made.force(onOperation('check'), 'run', request);
+    await made.exit(1);
+    await made.att.repoOperationCoordinator.reconcile(made.workspace);
+    await made.exit(1);
+    const spent = made.runs.length;
+
+    await made.force(onOperation('check'), 'run', request);
+    const restarted = made.restart();
+    await restarted.att.repoOperationCoordinator.reconcile(made.workspace);
+    await restarted.handler.drain();
+    await restarted.force(onOperation('check'), 'run', request);
+    await restarted.att.repoOperationCoordinator.reconcile(made.workspace);
+
+    expect(spent).toBe(2);
+    expect(made.runs).toHaveLength(2);
+    expect(
+      Object.values(restarted.queue().repo_operations).map((row) => row.state)
+    ).toEqual(['failed', 'failed']);
+  });
+
+  test('stays held when its check fails again', async () => {
+    const made = heldPullRequest();
+
+    await made.force(onOperation('check'), 'run');
+    await made.exit(1);
+    await pass(made);
+
+    expect(standing(made)).toMatchObject({ phase: 'holding', queued: [] });
   });
 });

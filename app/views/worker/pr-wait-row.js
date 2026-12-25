@@ -39,6 +39,7 @@ import {
   isGithubWaitHold
 } from '../../utils/github-wait.js';
 import { formatTimestampLocal } from '../../utils/relative-time.js';
+import { cleanupRetryStands } from '../../utils/stopped-cleanup.js';
 import { sumAttemptUsage } from '../../utils/token-usage.js';
 import { failureSentence } from './failure-labels.js';
 import { providerClock } from './gate-labels.js';
@@ -1700,15 +1701,7 @@ function prWaitRow(
   // front of this button, and UI-btsr §3.5 names it [정리 재시도]: a stopped
   // verify or deploy runs once more as a new run before the cleanup goes on.
   const cleanup_retry =
-    // 외부 PR 사람 처리 필요는 `[정리 재시도]`가 없다 (UI-k467 §3.7).
-    foreign_handoff === null &&
-    !!cleanup_failed &&
-    [
-      'repo_operations',
-      'post_merge_jobs',
-      'branch_cleanup',
-      'parent_close'
-    ].includes(cleanup_failed.step) &&
+    cleanupRetryStands(cleanup_failed, foreign_handoff) &&
     (gate?.tier === 'merged' || !!deployment_retry);
   // Which script stopped the cleanup, for the label: the projected failed
   // operation names it; without one the generic resume label stands.

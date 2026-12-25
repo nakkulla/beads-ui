@@ -4,6 +4,7 @@ import {
   isResolveWindow
 } from '../../protocol.js';
 import { coerceTimestampMs } from '../../utils/relative-time.js';
+import { conversationHoldsOutcome } from '../../utils/stopped-cleanup.js';
 import { isWorkerIneligible } from '../../utils/worker-eligibility.js';
 
 /** @typedef {{operation:Record<string,any>,focus:boolean,disabled:boolean,session:string}} DeployActions */
@@ -438,10 +439,8 @@ export function waitResolutionLine(reason, interactive_sessions) {
 }
 
 /**
- * Whether a conversation still carries a decided outcome (UI-nuwy §3.4-§3.5,
- * UI-18a5 §3.4): a handoff reservation or a takeover, of any kind. It holds
- * while the window closes too — until the reconcile pass settles the record,
- * a reopened conversation or a second Worker exit would race that outcome.
+ * Whether any conversation of the row still carries a decided outcome
+ * ({@link conversationHoldsOutcome}).
  *
  * @param {any[]|null|undefined} interactive_sessions
  * @returns {boolean}
@@ -449,17 +448,6 @@ export function waitResolutionLine(reason, interactive_sessions) {
 function holdsConversationOutcome(interactive_sessions) {
   return (Array.isArray(interactive_sessions) ? interactive_sessions : []).some(
     conversationHoldsOutcome
-  );
-}
-
-/** @param {any} view */
-function conversationHoldsOutcome(view) {
-  return (
-    view?.settled_by !== 'merged' &&
-    view?.settled_by !== 'forced' &&
-    !!view?.conversation &&
-    (!!view.conversation.handoff ||
-      view.conversation.result?.kind === 'takeover')
   );
 }
 

@@ -14400,7 +14400,7 @@ export function createQueueStore(options = {}) {
      * (worker-force-api §1). Refused when the id is already known.
      *
      * @param {string} workspace
-     * @param {Pick<import('./force/records.js').ForceRequestRecord, 'request_id'|'digest'|'target'|'bead_id'|'action'|'actor'|'reason'|'pin'|'seen_revision'|'interrupt'|'path'|'value'|'skipped_checks'>} input
+     * @param {Pick<import('./force/records.js').ForceRequestRecord, 'request_id'|'digest'|'target'|'bead_id'|'action'|'actor'|'reason'|'pin'|'seen_revision'|'interrupt'|'path'|'value'|'skipped_checks'|'notice'|'notes'>} input
      * @returns {QueueOpResult}
      */
     openForceRequest(workspace, input) {
@@ -24757,10 +24757,12 @@ export function createQueueStore(options = {}) {
     },
 
     /**
-     * Release the queue position while preserving a per-head hold claim.
+     * Release the queue position while preserving a per-head hold claim. With
+     * `rerun` the hold is renewed by the check a person ran again (UI-n22x); a
+     * root paused while merging is off takes that too and stays paused.
      *
      * @param {string} workspace
-     * @param {{ root_bead_id: string, hold: CompletionHold, repair_attempt_id?: string, reverify_cancelled?: boolean }} input
+     * @param {{ root_bead_id: string, hold: CompletionHold, repair_attempt_id?: string, reverify_cancelled?: boolean, rerun?: boolean }} input
      * @returns {QueueOpResult & { reverified?: boolean }}
      */
     holdCompletionIntent(workspace, input) {
@@ -24773,6 +24775,11 @@ export function createQueueStore(options = {}) {
         const repair = intent?.subject.pr_url
           ? next.verify_repairs[intent.subject.pr_url]
           : null;
+        const paused =
+          input.rerun === true &&
+          intent?.phase === 'paused' &&
+          !!intent.hold &&
+          intent.hold.head_sha === normalized?.head_sha;
         if (
           !intent ||
           !normalized ||
@@ -24782,7 +24789,8 @@ export function createQueueStore(options = {}) {
           (intent.phase !== 'gating' &&
             intent.phase !== 'holding' &&
             intent.phase !== 'retrying' &&
-            intent.phase !== 'waiting_followup')
+            intent.phase !== 'waiting_followup' &&
+            !paused)
         ) {
           return false;
         }
@@ -24791,7 +24799,7 @@ export function createQueueStore(options = {}) {
           repair.reservation = null;
         }
         intent.auto_resolution = null;
-        if (!applyCompletionPhase(intent, 'holding')) {
+        if (!paused && !applyCompletionPhase(intent, 'holding')) {
           return false;
         }
         // A hold nobody was told about, one without a seat, counts as none.
@@ -24881,6 +24889,40 @@ export function createQueueStore(options = {}) {
       return result.ok
         ? { ...result, noticed, ...(reverified ? { reverified } : {}) }
         : result;
+    },
+
+    /**
+     * Take the hold of one commit away whose check a person ran again and which
+     * passed (UI-n22x). The root gets neither a queue row nor an authority, and
+     * what it used of the automatic checks stands. One paused while merging is
+     * off stays paused, without its hold.
+     *
+     * @param {string} workspace
+     * @param {{ root_bead_id: string, head_sha: string }} input
+     * @returns {QueueOpResult}
+     */
+    releaseCompletionHold(workspace, input) {
+      const { root_bead_id, head_sha } = input;
+      return applyUnconditional(workspace, (next) => {
+        const intent = next.completion_intents[root_bead_id];
+        if (
+          !intent ||
+          intent.hold?.head_sha !== head_sha ||
+          intent.subject.head_sha !== head_sha ||
+          intent.subject.merged_sha !== null ||
+          intent.active_op !== null ||
+          (intent.phase !== 'holding' && intent.phase !== 'paused') ||
+          next.merge_queue.some((entry) => entry.bead_id === root_bead_id)
+        ) {
+          return false;
+        }
+        intent.hold = null;
+        delete intent.hold_return;
+        if (intent.phase === 'holding') {
+          intent.phase = 'gating';
+        }
+        return true;
+      });
     },
 
     /**
@@ -25903,13 +25945,28 @@ export function createQueueStore(options = {}) {
               ) {
                 continue;
               }
-              if (next.auto_merge_skips[bead_id]) {
-                delete next.auto_merge_skips[bead_id];
-                changed += 1;
-              }
+              const skip = next.auto_merge_skips[bead_id];
               const reverify = review_hold
                 ? null
                 : interruptedReverify(next, bead_id, entry.head_sha);
+              if (
+                skip?.head_sha === entry.head_sha &&
+                !revived &&
+                (existing_intent.phase === 'gating' ||
+                  (existing_intent.phase === 'paused' &&
+                    !existing_intent.hold &&
+                    !reverify)) &&
+                !next.merge_queue.some((item) => item.bead_id === bead_id)
+              ) {
+                // The exclusion of this very commit outlives the hold it stood
+                // beside, also when merging was off meanwhile (UI-n22x). Only a
+                // person merges it.
+                continue;
+              }
+              if (skip) {
+                delete next.auto_merge_skips[bead_id];
+                changed += 1;
+              }
               if (existing_intent.phase === 'paused') {
                 const enrollment = review_hold
                   ? {

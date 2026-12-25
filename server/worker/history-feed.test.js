@@ -76,7 +76,18 @@ test.each([
     human_action: 'review',
     remaining: 'response'
   },
-  { kind: 'notice_owner', state: 'worker', human_action: null, remaining: null }
+  {
+    kind: 'notice_owner',
+    state: 'worker',
+    human_action: null,
+    remaining: null
+  },
+  {
+    kind: 'notice_closed',
+    state: 'resolved',
+    human_action: null,
+    remaining: null
+  }
 ])(
   'projects only safe notice fields for $kind across reloads',
   ({ kind, state, human_action, remaining }) => {
@@ -108,6 +119,27 @@ test.each([
     expect(fs.readFileSync(historyFeedPath(ROOT), 'utf8')).not.toMatch(
       /private|title|input/
     );
+  }
+);
+
+test.each([undefined, {}, { notice_key: 'not a key' }])(
+  'records no closed notice without its number and keeps the page whole (%j)',
+  (refs) => {
+    const feed = createHistoryFeed(options);
+    const fact = {
+      kind: 'notice_closed',
+      state: 'resolved',
+      reason: 'retried',
+      source_event_id: 'notice_closed:unnumbered',
+      bead_id: ORIGINAL,
+      refs
+    };
+
+    const appended = feed.append(fact);
+    feed.record(fact);
+
+    expect(appended).toEqual({ ok: false, reason: 'invalid' });
+    expect(feed.read()).toMatchObject({ events: [], loss: false });
   }
 );
 

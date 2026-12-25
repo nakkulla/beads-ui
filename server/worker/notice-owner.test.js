@@ -8,7 +8,8 @@ import {
   issueProgress,
   returnWindowOf
 } from './notice-owner.js';
-import { noticeOwnerPath } from './state-paths.js';
+import { createQueueStore } from './queue-store.js';
+import { noticeOwnerPath, queueFilePath } from './state-paths.js';
 import { createThreadQuestions } from './worker-delivery.js';
 
 const ROOT = '/workspace/example';
@@ -325,6 +326,570 @@ test('ignores a damaged record while retaining the other deadline', async () => 
 
   expect(restored.get(id)).toBeNull();
   expect(sends.hold).toHaveBeenCalledTimes(1);
+});
+
+describe('the end of what a notice asks for (UI-n22x)', () => {
+  const MERGED = '1'.repeat(40);
+  const FAILURE = {
+    bead_id: 'UI-1',
+    failure_class: '배포 실패',
+    reason: 'cleanup_failed:script_failed'
+  };
+
+  /** @param {Record<string, any>} [patch] */
+  function deployment(patch = {}) {
+    return {
+      schema: 1,
+      kind: 'deploy',
+      repo_id: ROOT,
+      attempt_id: 'run-1',
+      state: 'failed',
+      subjects: [{ bead_id: 'UI-1', merged_sha: MERGED }],
+      effective_base_sha: 'b'.repeat(40),
+      target_base: 'main',
+      target_sha: MERGED,
+      source: 'automatic',
+      script_mode: '100755',
+      script_blob_sha: 'c'.repeat(40),
+      requested_at: 1,
+      started_at: 2,
+      finished_at: 3,
+      failure: {
+        code: 'script_failed',
+        fingerprint: 'f',
+        detail: '',
+        interrupted: false,
+        summary: 'relay request exhausted'
+      },
+      ...patch
+    };
+  }
+
+  /** An issue whose deployment after the merge failed. */
+  function stoppedQueue() {
+    return {
+      pr_wait: [
+        {
+          bead_id: 'UI-1',
+          added_at: 1,
+          pr_url: 'https://github.com/o/r/pull/1',
+          merge_sha: MERGED,
+          cleanup_cursor: 'repo_operations'
+        }
+      ],
+      repo_operations: { run: deployment() },
+      cleanup_failed: {
+        'UI-1': {
+          step: 'repo_operations',
+          reason: 'script_failed',
+          at: 10,
+          deploy_operation_id: 'run'
+        }
+      }
+    };
+  }
+
+  /** The same deployment, run again and failed again. */
+  function failAgain(/** @type {any} */ queue, summary = 'other reason') {
+    queue.repo_operations.again = deployment({
+      attempt_id: 'run-2',
+      retry_of: 'run',
+      failure: { ...deployment().failure, summary }
+    });
+    queue.cleanup_failed['UI-1'] = {
+      ...queue.cleanup_failed['UI-1'],
+      at: 30,
+      deploy_operation_id: 'again'
+    };
+  }
+
+  /**
+   * A repository on issue threads over a queue file the test writes, as the
+   * store reads it.
+   */
+  function stoppedIssue() {
+    /** @type {any} */
+    const fields = stoppedQueue();
+    const state = { readable: true };
+    const feed = createHistoryFeed({ workspace_root: ROOT });
+    const append = vi.fn(feed.append);
+    const sends = {
+      needsHuman: vi.fn(async () => {}),
+      hold: vi.fn(async () => {}),
+      enabled: () => false
+    };
+    function queue() {
+      if (!state.readable) {
+        throw new Error('queue unreadable');
+      }
+      const file = queueFilePath(ROOT);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(fields));
+      return createQueueStore().snapshot(ROOT);
+    }
+    function open() {
+      return createNoticeOwner({
+        workspace_root: ROOT,
+        notifier: /** @type {any} */ (sends),
+        feed: { ...feed, append },
+        queue,
+        facts: () => ({ repo: ROOT })
+      });
+    }
+    const service = open();
+    service.setBoundary({
+      version: 1,
+      root_dir: ROOT,
+      workspace_id: 'example',
+      epoch: 'epoch',
+      state: 'active',
+      history_seq: 0,
+      hub_seq: 0,
+      relay_connected: true,
+      reconciled: true
+    });
+    /** @returns {any[]} */
+    const closed = () =>
+      feed.read().events.filter((event) => event.kind === 'notice_closed');
+    const keys = () => Object.keys(saved().records);
+    return { fields, state, append, service, open, closed, keys };
+  }
+
+  test.each(
+    /** @type {[string, (queue: any) => void][]} */ ([
+      [
+        'retried',
+        (queue) => {
+          queue.repo_operations.again = deployment({
+            attempt_id: 'run-2',
+            state: 'running',
+            failure: null,
+            retry_of: 'run'
+          });
+          queue.cleanup_failed = {};
+        }
+      ],
+      [
+        'session',
+        (queue) => {
+          const opening = {
+            opening_id: 'opening-1',
+            provider: 'claude',
+            session_id: 'session-1',
+            launched_at: 200
+          };
+          queue.interactive_sessions = {
+            'UI-1:resolve': {
+              ...opening,
+              bead_id: 'UI-1',
+              kind: 'resolve',
+              shared_kind: 'deploy',
+              tmux_session: 'interactive',
+              tmux_window: 'resolve',
+              pane_id: '%1',
+              state: 'live',
+              settled_at: null
+            }
+          };
+          queue.repo_resolutions = {
+            deploy: {
+              repo: ROOT,
+              kind: 'deploy',
+              active: {
+                ...opening,
+                item: {
+                  kind: 'deploy',
+                  row: 'UI-1',
+                  operation_id: 'run',
+                  id: 'item',
+                  pin: 'pin',
+                  beads: ['UI-1'],
+                  stage: 'repo_operations',
+                  early: false,
+                  summary: {}
+                },
+                recovered: false,
+                closed: []
+              },
+              pending: [],
+              history: [],
+              links: []
+            }
+          };
+        }
+      ],
+      [
+        'replaced',
+        (queue) => {
+          queue.cleanup_failed['UI-1'] = {
+            step: 'branch_cleanup',
+            reason: 'worktree_remove_failed',
+            at: 40
+          };
+        }
+      ],
+      [
+        'settled',
+        (queue) => {
+          queue.cleanup_failed = {};
+          queue.pr_wait = [];
+          queue.done = [{ bead_id: 'UI-1', added_at: 40 }];
+        }
+      ]
+    ])
+  )(
+    'closes a notice once as %s, also across a restart',
+    async (reason, change) => {
+      const { fields, service, open, closed, keys } = stoppedIssue();
+      await service.notifier.needsHuman(FAILURE);
+      service.observe();
+      const standing = closed();
+      change(fields);
+      vi.setSystemTime(300);
+
+      service.observe();
+      service.observe();
+      service.stop();
+      const restored = open();
+      restored.observe();
+
+      expect(standing).toEqual([]);
+      expect(closed()).toMatchObject([
+        {
+          source_event_id: 'notice_closed:' + keys()[0],
+          bead_id: 'UI-1',
+          state: 'resolved',
+          reason,
+          at: 300,
+          attempt_id: null,
+          refs: { notice_key: keys()[0] }
+        }
+      ]);
+      expect(await restored.actions(keys()[0])).toMatchObject({
+        state: 'closed',
+        outcome: reason,
+        actions: []
+      });
+    }
+  );
+
+  test('writes a close that failed at the next look, by the reason it first had', async () => {
+    const { fields, service, append, closed, keys } = stoppedIssue();
+    await service.notifier.needsHuman(FAILURE);
+    await service.notifier.needsHuman({ ...FAILURE, bead_id: 'UI-2' });
+    failAgain(fields);
+    append.mockReturnValueOnce({ ok: false, reason: 'write_failed' });
+
+    service.observe();
+    const first = closed().map((event) => event.bead_id);
+    fields.repo_operations = {};
+    service.observe();
+
+    expect(first).toEqual(['UI-2']);
+    expect(closed()).toMatchObject([
+      { bead_id: 'UI-2', reason: 'settled' },
+      { bead_id: 'UI-1', reason: 'retried', refs: { notice_key: keys()[0] } }
+    ]);
+  });
+
+  test('closes nothing while the queue cannot be read', async () => {
+    const { state, service, closed } = stoppedIssue();
+    await service.notifier.needsHuman(FAILURE);
+    state.readable = false;
+
+    service.observe();
+
+    expect(closed()).toEqual([]);
+  });
+
+  test('leaves a notice whose window asks for itself out of the history', async () => {
+    const { fields, service, closed } = stoppedIssue();
+    await service.notifier.needsHuman({
+      ...FAILURE,
+      conversation: { session: 'launched', tmux_window: 'resolve' }
+    });
+    fields.cleanup_failed = {};
+
+    service.observe();
+
+    expect(closed()).toEqual([]);
+  });
+
+  test('looks again when the queue changes, once per turn', async () => {
+    const { fields, service, append, closed } = stoppedIssue();
+    await service.notifier.needsHuman(FAILURE);
+    /** @type {() => void} */
+    let changed = () => {};
+    service.start((listener) => {
+      changed = listener;
+      return () => {
+        changed = () => {};
+      };
+    });
+    failAgain(fields);
+    append.mockClear();
+
+    changed();
+    changed();
+    await Promise.resolve();
+
+    expect(closed()).toHaveLength(1);
+    expect(append).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps an open notice past seven days and forgets a closed one', async () => {
+    const { fields, service, keys } = stoppedIssue();
+    await service.notifier.needsHuman(FAILURE);
+    const [open_key] = keys();
+    vi.setSystemTime(Date.now() + 8 * 86400000);
+    await service.notifier.needsHuman({ ...FAILURE, bead_id: 'UI-2' });
+    const kept = keys();
+    failAgain(fields);
+    service.observe();
+    await service.notifier.needsHuman({ ...FAILURE, bead_id: 'UI-3' });
+
+    expect(kept).toContain(open_key);
+    expect(keys()).not.toContain(open_key);
+  });
+
+  /** Drop the marks, as a server from before they were kept wrote the file. */
+  function forgetMarks() {
+    const data = saved();
+    for (const row of Object.values(data.records)) {
+      delete (/** @type {any} */ (row).halt);
+    }
+    fs.writeFileSync(noticeOwnerPath(ROOT), JSON.stringify(data));
+  }
+
+  test('closes an old notice without a mark behind a newer one, and the newer one with its stop', async () => {
+    const { fields, service, open, closed, keys } = stoppedIssue();
+    await service.notifier.needsHuman(FAILURE);
+    failAgain(fields);
+    const [older] = keys();
+    const data = saved();
+    const newer = 'notice:UI-1:' + 'f'.repeat(16);
+    data.records[newer] = { ...data.records[older], key: newer };
+    fs.writeFileSync(noticeOwnerPath(ROOT), JSON.stringify(data));
+    forgetMarks();
+    service.stop();
+    const restored = open();
+
+    restored.observe();
+    const first = closed().map(({ refs, reason }) => [refs.notice_key, reason]);
+    const waiting = await restored.actions(newer);
+    fields.cleanup_failed = {};
+    fields.pr_wait = [];
+    fields.done = [{ bead_id: 'UI-1', added_at: 40 }];
+    restored.observe();
+
+    expect(first).toEqual([[older, 'replaced']]);
+    expect(waiting).toMatchObject({ state: 'open', actions: [] });
+    expect(
+      closed().map(({ refs, reason }) => [refs.notice_key, reason])
+    ).toEqual([
+      [older, 'replaced'],
+      [newer, 'settled']
+    ]);
+  });
+
+  test.each([
+    ['relay request exhausted', '같은 이유로'],
+    ['another host refused', '다른 이유로']
+  ])(
+    'tells the next notice how the retry before it ended (%s)',
+    async (summary, words) => {
+      const { fields, service, closed, keys } = stoppedIssue();
+      await service.notifier.needsHuman(FAILURE);
+      const [first] = keys();
+      const before = await service.actions(first);
+      failAgain(fields, summary);
+
+      await service.notifier.needsHuman(FAILURE);
+      const [, second] = keys();
+      const after = await service.actions(second);
+
+      expect(before?.note).toBeNull();
+      expect(closed()).toMatchObject([
+        { reason: 'retried', refs: { notice_key: first } }
+      ]);
+      expect(after?.note).toContain(words);
+      expect(after?.actions.map((action) => action.id)).toContain('retry');
+    }
+  );
+
+  test('says nothing of a retry the notice before did not end by', async () => {
+    const { fields, service, keys } = stoppedIssue();
+    await service.notifier.needsHuman(FAILURE);
+    fields.cleanup_failed['UI-1'].at = 30;
+
+    await service.notifier.needsHuman(FAILURE);
+
+    expect(await service.actions(keys()[1])).toMatchObject({
+      state: 'open',
+      note: null
+    });
+  });
+
+  test('says nothing of a check before the merge that passed when the deployment stops later', async () => {
+    const { fields, service, closed, keys } = stoppedIssue();
+    const HEAD = '2'.repeat(40);
+    const after_merge = { ...fields };
+    const check = deployment({
+      kind: 'verify',
+      verify_stage: 'pre_merge',
+      verify_head_sha: HEAD,
+      verify_head_shas: [HEAD]
+    });
+    Object.assign(fields, {
+      cleanup_failed: {},
+      repo_operations: { check },
+      completion_intents: {
+        'UI-1': {
+          target_base: 'main',
+          phase: 'holding',
+          subject: {
+            role: 'root',
+            bead_id: 'UI-1',
+            pr_url: 'https://github.com/o/r/pull/1',
+            head_sha: HEAD,
+            base_sha: 'b'.repeat(40),
+            merged_sha: null
+          },
+          active_op: null,
+          terminal_reason: null,
+          hold: {
+            class: 'pre_merge_hold',
+            cause: 'verify_failure',
+            reason: 'script_failed',
+            summary: null,
+            operation_id: 'check',
+            log_path: null,
+            head_sha: HEAD,
+            base_sha: 'b'.repeat(40),
+            at: 5,
+            comment_at: 5
+          }
+        }
+      }
+    });
+    await service.notifier.hold({
+      bead_id: 'UI-1',
+      failure_class: '머지 전 검증 실패',
+      reason: 'script_failed'
+    });
+    fields.repo_operations.passed = deployment({
+      ...check,
+      attempt_id: 'run-2',
+      state: 'succeeded',
+      failure: null,
+      exit_code: 0,
+      retry_of: 'check',
+      force_request: 'person'
+    });
+    service.observe();
+    const [first] = closed();
+    delete fields.completion_intents;
+    Object.assign(fields, after_merge, {
+      repo_operations: {
+        ...fields.repo_operations,
+        ...after_merge.repo_operations
+      }
+    });
+
+    await service.notifier.needsHuman(FAILURE);
+
+    expect(first).toMatchObject({ reason: 'retried' });
+    expect(await service.actions(keys()[1])).toMatchObject({
+      state: 'open',
+      note: null
+    });
+  });
+
+  test('says nothing of a retry when the issue only went on from a question', async () => {
+    const { fields, service, closed, keys } = stoppedIssue();
+    const after_merge = { ...fields };
+    const attempt = {
+      attempt_id: 'UI-1-1',
+      bead_id: 'UI-1',
+      status: 'parked',
+      repo: ROOT,
+      cause_detail: { awaiting_user: 'pick' }
+    };
+    Object.assign(fields, {
+      cleanup_failed: {},
+      pr_wait: [],
+      repo_operations: {},
+      attempts: { 'UI-1-1': attempt }
+    });
+    await service.notifier.needsHuman({
+      bead_id: 'UI-1',
+      failure_class: '사용자 확인',
+      reason: 'pick'
+    });
+    fields.attempts['UI-1-1'] = { ...attempt, parked_resumed_at: 20 };
+    service.observe();
+    const [first] = closed();
+    Object.assign(fields, after_merge);
+
+    await service.notifier.needsHuman(FAILURE);
+
+    expect(first).toMatchObject({ reason: 'retried' });
+    expect(await service.actions(keys()[1])).toMatchObject({
+      state: 'open',
+      note: null
+    });
+  });
+
+  test('keeps an old notice open behind one that went to the channel alone', async () => {
+    const { service, open, closed, keys } = stoppedIssue();
+    await service.notifier.needsHuman(FAILURE);
+    const [older] = keys();
+    const data = saved();
+    const later = 'notice:UI-1:' + 'f'.repeat(16);
+    data.records[later] = {
+      ...data.records[older],
+      key: later,
+      owner: 'worker',
+      state: 'sent'
+    };
+    fs.writeFileSync(noticeOwnerPath(ROOT), JSON.stringify(data));
+    forgetMarks();
+    service.stop();
+    const restored = open();
+
+    restored.observe();
+
+    expect(closed()).toEqual([]);
+    expect(await restored.actions(older)).toMatchObject({ state: 'open' });
+  });
+
+  test('asks who owns the issue only for what it could offer', async () => {
+    const { fields, service, keys } = stoppedIssue();
+    const ownerRefusal = vi.fn(async () => 'session_owned');
+    await service.notifier.needsHuman(FAILURE);
+    service.stop();
+    const asking = createNoticeOwner({
+      workspace_root: ROOT,
+      notifier: /** @type {any} */ ({}),
+      feed: createHistoryFeed({ workspace_root: ROOT }),
+      queue: () => {
+        const file = queueFilePath(ROOT);
+        fs.writeFileSync(file, JSON.stringify(fields));
+        return createQueueStore().snapshot(ROOT);
+      },
+      facts: () => ({ repo: ROOT }),
+      ownerRefusal
+    });
+
+    const owned = await asking.actions(keys()[0]);
+    ownerRefusal.mockClear();
+    failAgain(fields);
+    await asking.actions(keys()[0]);
+
+    expect(owned).toMatchObject({ state: 'open', actions: [] });
+    expect(owned?.note).toContain('다른 세션');
+    expect(ownerRefusal).not.toHaveBeenCalled();
+  });
 });
 
 describe('channel post of a failure whose question goes to the thread (UI-r7q6)', () => {
