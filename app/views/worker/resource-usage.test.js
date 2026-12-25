@@ -118,6 +118,60 @@ test('shows each concurrent verification once on the issue card', () => {
   );
 });
 
+test('shows when the wait for a seat ends, its resubmission and its raised order', () => {
+  const mount = document.createElement('div');
+  const value = device();
+  value.verification_runs = [
+    {
+      workspace: 'dotfiles',
+      kind: 'test',
+      state: 'waiting',
+      at_ms: 5000,
+      since_ms: 1000,
+      next_check_ms: null,
+      granted: 0,
+      requested: 1,
+      reason: 'capacity',
+      seat_deadline_ms: new Date(2026, 11, 26, 3, 10).getTime(),
+      seat_resubmits_used: 1,
+      seat_resubmitted_ms: new Date(2026, 11, 25, 3, 10).getTime(),
+      promoted_ms: new Date(2026, 11, 25, 3, 40).getTime()
+    }
+  ];
+
+  render(createResourceView(mount).header(value), mount);
+
+  const row = mount.querySelector('.verification-run')?.textContent;
+  expect(row).toContain('자리 대기 마감 2026-12-26 03:10');
+  expect(row).toContain('자동 재접수 1회 2026-12-25 03:10');
+  expect(row).toContain('순서 올림 2026-12-25 03:40');
+});
+
+test('leaves out the seat wait facts that a waiting check has no value for', () => {
+  const mount = document.createElement('div');
+  const value = device();
+  value.verification_runs = [
+    {
+      workspace: 'dotfiles',
+      kind: 'test',
+      state: 'waiting',
+      at_ms: 5000,
+      since_ms: 1000,
+      next_check_ms: null,
+      granted: 0,
+      requested: 1,
+      reason: 'capacity',
+      seat_resubmits_used: 0
+    }
+  ];
+
+  render(createResourceView(mount).header(value), mount);
+
+  expect(mount.querySelector('.verification-run')?.textContent).not.toMatch(
+    /마감|재접수|올림/
+  );
+});
+
 test('counts a shared execution once and keeps its observers and other waits across refreshes', () => {
   const mount = document.createElement('div');
   const view = createResourceView(mount);

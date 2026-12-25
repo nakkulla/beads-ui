@@ -11,6 +11,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { SEAT_WAIT_EXPIRED } from '../../app/utils/failure-sentences.js';
 import { VERIFY_CANDIDATE_MOVED } from '../../app/utils/github-wait.js';
 import { isMetadataWaitVerdict } from './completion-wait-reason.js';
 import { publishCheck } from './verification-display.js';
@@ -47,8 +48,19 @@ export class LandingIssue extends Error {
 }
 
 /**
+ * Whether a check waits for a person because it never got a seat in time.
+ *
+ * @param {any} row
+ */
+export function awaitsPerson(row) {
+  return row.state === 'paused' && row.reason === 'seat_wait';
+}
+
+/**
  * A lost host reply must not spend another transition. The host confirms
  * the linked turn at resume, including same-candidate fence replacements.
+ * A check held for a person stays held on its new turn, and a resume without
+ * an answer the host takes returns it as it is. The caller ends without a run.
  *
  * @param {VerificationQueue} host
  * @param {'retarget'|'resume'} action
@@ -76,6 +88,7 @@ export async function transitionPrCheck(host, action, request, previous) {
     next.cancelled ||
     !(
       next.state === 'waiting' ||
+      (awaitsPerson(previous) && awaitsPerson(next)) ||
       (action === 'retarget' &&
         next.state === 'paused' &&
         next.reason === 'approval')
@@ -90,7 +103,8 @@ export async function transitionPrCheck(host, action, request, previous) {
  * Find the finished checks that a turn acquired again can land on. The host
  * judges only the full check and confirms its recorded exit even when nobody
  * read the result, so a shorter one it does not know counts by its own
- * confirmed exit. Every submitted check has to count, or none does.
+ * confirmed exit. Every submitted check has to count, or none does. One that
+ * waits for a person never ran, so it is no result and is left to run.
  *
  * @param {VerificationQueue} host
  * @param {any} token
@@ -110,10 +124,8 @@ async function reusableChecks(host, token, reference, stages) {
     run.candidate === token.candidate &&
     run.base_sha === token.base_sha;
   try {
-    if (
-      !privateRecord(root('test') + '.command') ||
-      !(await host.supports('adopt'))
-    ) {
+    let complete = !!privateRecord(root('test') + '.command');
+    if (!(await host.supports('adopt'))) {
       return null;
     }
     for (const stage of stages) {
@@ -126,6 +138,10 @@ async function reusableChecks(host, token, reference, stages) {
         request_id: reference.request_id + '/' + stage,
         owner: token.owner
       });
+      if (awaitsPerson(row)) {
+        complete = true;
+        continue;
+      }
       if (
         !command ||
         row.state !== 'finished' ||
@@ -156,11 +172,26 @@ async function reusableChecks(host, token, reference, stages) {
         fence: command.fence
       };
     }
-    return checks;
+    return complete ? checks : null;
   } catch {
     // Without an answer the ordinary recovery decides.
     return null;
   }
+}
+
+/** @param {string} workspace */
+function checkStages(workspace) {
+  return workspace === 'dotfiles'
+    ? ['required', 'bd-release-guard', 'bd-release-tier']
+    : ['install', 'typecheck', 'build', 'test'];
+}
+
+/**
+ * @param {string} root
+ * @param {string} stage
+ */
+function checkRequest(root, stage) {
+  return root + (stage === 'required' ? '' : '/' + stage);
 }
 
 /**
@@ -182,9 +213,7 @@ async function recoverChecks(
   completed_round = false
 ) {
   const dotfiles = token.workspace === 'dotfiles';
-  const stages = dotfiles
-    ? ['required', 'bd-release-guard', 'bd-release-tier']
-    : ['install', 'typecheck', 'build', 'test'];
+  const stages = checkStages(token.workspace);
   /** @type {Awaited<ReturnType<typeof reusableChecks>>} */
   let reusable = null;
   if (!completed_round) {
@@ -194,8 +223,7 @@ async function recoverChecks(
     }
   }
   for (const stage of stages) {
-    const request_id =
-      reference.request_id + (stage === 'required' ? '' : '/' + stage);
+    const request_id = checkRequest(reference.request_id, stage);
     const known =
       reference.tickets[stage] ||
       (!dotfiles &&
@@ -340,7 +368,14 @@ async function recoverChecks(
           ? row
           : await transitionPrCheck(host, 'retarget', request, row);
       if (paused.state === 'paused') {
-        await transitionPrCheck(host, 'resume', request, paused);
+        await transitionPrCheck(
+          host,
+          'resume',
+          awaitsPerson(paused)
+            ? { ...request, resubmit_id: reference.resubmit_id }
+            : request,
+          paused
+        );
       }
     }
   }
@@ -998,6 +1033,8 @@ export function createLandingTurns(
             tickets: {},
             fence: token.fence
           });
+          // Only a person's own retry of a held check carries one.
+          reference.resubmit_id = operation.resubmit_id;
           if (reference.fence !== token.fence) {
             try {
               await recoverChecks(host, token, reference, clock.now());
@@ -1113,7 +1150,9 @@ export function createLandingTurns(
             fence: token.fence,
             state: unready
               ? 'not_started'
-              : (receipt?.state ?? result.code ?? 'unknown')
+              : failure === SEAT_WAIT_EXPIRED
+                ? failure
+                : (receipt?.state ?? result.code ?? 'unknown')
           });
           if (!unready) {
             checkpoint('checked');
@@ -1450,6 +1489,42 @@ export async function checkNotStarted(operation_id) {
     row.attempts === 0 &&
     !row.cancelled
   );
+}
+
+/**
+ * Whether a managed check of this operation waits for a person. A check that
+ * was already held ends at once and leaves no record of that run, so the host
+ * is asked about the requests themselves.
+ *
+ * @param {string} operation_id
+ * @param {boolean} retried - The run was the operation's own script retry.
+ */
+export async function checkAwaitsPerson(operation_id, retried) {
+  const host = createVerificationQueue();
+  const { record } = operationTurn(operation_id, undefined, host);
+  if (!['beads-ui', 'dotfiles'].includes(record?.token.workspace)) {
+    return false;
+  }
+  const { token, reference } = record;
+  const root =
+    (reference?.request_id ?? operation_id) + (retried ? '/retry' : '');
+  for (const stage of checkStages(token.workspace)) {
+    const request_id = checkRequest(root, stage);
+    if (
+      token.workspace === 'beads-ui' &&
+      !privateRecord(path.join(host.directory, digest(request_id) + '.binding'))
+    ) {
+      continue;
+    }
+    // The host does not know a stage that was never submitted.
+    const row = await host
+      .call('status', { version: 1, request_id, owner: token.owner })
+      .catch(() => null);
+    if (row && awaitsPerson(row) && row.child_live === false) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

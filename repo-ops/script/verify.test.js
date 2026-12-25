@@ -408,6 +408,20 @@ exec "$@"
     expect(calls(env)).toEqual(['npm ci', 'npm run tsc']);
   });
 
+  test.each(['ci', 'run tsc', 'run build', 'test'])(
+    'hands on the exit 124 of npm %s',
+    (step) => {
+      const env = fixture({
+        npm_body: `if [ "$*" = "${step}" ]; then exit 124; fi`
+      });
+
+      const result = run(env);
+
+      expect(result.status).toBe(124);
+      expect(result.stderr).toContain(`npm ${step} failed`);
+    }
+  );
+
   test('fails on a red suite', () => {
     const env = fixture({ npm_body: 'if [ "$1" = test ]; then exit 1; fi' });
 

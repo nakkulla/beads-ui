@@ -11,6 +11,7 @@ import node_fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
+import { SEAT_WAIT_EXPIRED } from '../../app/utils/failure-sentences.js';
 import { debug } from '../logging.js';
 import { TIMELINE_KINDS, createBeadTimeline } from './bead-timeline.js';
 import { normalizeRequestOrigin, pendingRequestIds } from './request-origin.js';
@@ -609,7 +610,11 @@ export function createHistoryFeed(options) {
           operation: manual ? operation_id : null,
           attempt_id: op.attempt_id,
           at: op.finished_at ?? now(),
-          state: op.failure?.code === 'condition_wait' ? 'waiting' : op.state,
+          state:
+            op.failure?.code === 'condition_wait' ||
+            op.cancellation_reason === SEAT_WAIT_EXPIRED
+              ? 'waiting'
+              : op.state,
           reason:
             op.failure?.code ??
             op.cancellation_reason ??

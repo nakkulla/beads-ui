@@ -13,10 +13,14 @@ import {
   activeAttemptStates,
   isImplementationAttempt
 } from '../../../app/utils/active-attempts.js';
+import {
+  FAILURE_SENTENCES,
+  SEAT_WAIT_EXPIRED
+} from '../../../app/utils/failure-sentences.js';
 import { discardOperationActive } from '../discard-phase.js';
 import { observedReviewReceiptState } from '../merge-gate.js';
 import { forceTargetSeen } from '../queue-actions.js';
-import { heldWithoutBead } from '../queue-store.js';
+import { heldForSeat, heldWithoutBead } from '../queue-store.js';
 import { isBeadlessRowKey, repoOperationRowKey } from '../resolve-session.js';
 import { cleanupStepOf, executionScope, liveExecutions } from './executions.js';
 import { coveredActions, forceExit, operationTakes } from './exits.js';
@@ -180,7 +184,7 @@ function openAttempts(queue, bead_id) {
 
 /**
  * Whether the operation still matters to this Bead: it has not ended, nobody
- * confirmed its end, or the Bead stopped on its result.
+ * confirmed its end, it never got a seat, or the Bead stopped on its result.
  *
  * @param {Queue} queue
  * @param {string} bead_id
@@ -196,18 +200,21 @@ function operationsOf(queue, bead_id) {
       operation.subjects.some((subject) => subject.bead_id === bead_id) &&
       (['queued', 'running', 'retry_pending'].includes(operation.state) ||
         !!operation.execution_hold ||
+        heldForSeat(operation) ||
         stopped.includes(operation_id))
   );
 }
 
 /**
  * @param {string} operation_id
- * @param {{ kind: string, state: string }} operation
+ * @param {import('../queue-store.js').RepoOperation} operation
  */
 function operationName(operation_id, operation) {
   return [
     `${OPERATION_WORDS[operation.kind] ?? operation.kind} ${operation_id.slice(0, 8)}`,
-    OPERATION_STATES[operation.state] ?? operation.state
+    heldForSeat(operation)
+      ? FAILURE_SENTENCES[SEAT_WAIT_EXPIRED]
+      : (OPERATION_STATES[operation.state] ?? operation.state)
   ].join(' · ');
 }
 
@@ -429,7 +436,7 @@ function conversationOptions(facts, row) {
  *
  * @param {ForceWindowFacts} facts
  * @param {string} operation_id
- * @param {{ kind: string, state: string }} operation
+ * @param {import('../queue-store.js').RepoOperation} operation
  * @param {string|null} bead_id
  */
 function operationOptions(facts, operation_id, operation, bead_id) {

@@ -18,7 +18,9 @@
 import {
   EXACT_FAILURE_TEXT,
   FAILURE_NEXT_ACTIONS,
+  FAILURE_SENTENCES,
   RECOVERY_WAIT_SENTENCES,
+  SEAT_WAIT_EXPIRED,
   failureCauseSentence,
   failureSegments,
   lastFailureSentence,
@@ -331,6 +333,9 @@ export function terminationText(operation, timeout_ms) {
   }
   if (operation.execution_hold === 'deployment_unconfirmed') {
     return deployHoldLabel(operation) || '';
+  }
+  if (operation.cancellation_reason === SEAT_WAIT_EXPIRED) {
+    return FAILURE_SENTENCES[SEAT_WAIT_EXPIRED];
   }
   const failure = operation.failure;
   if (!failure || typeof failure !== 'object') {

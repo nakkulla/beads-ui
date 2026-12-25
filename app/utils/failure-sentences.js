@@ -86,11 +86,18 @@ export function priorWindowDelayLines(window) {
 }
 
 /**
+ * Why a verify is held for a person: the common runner gave its check no seat,
+ * so nothing ran and nothing failed.
+ */
+export const SEAT_WAIT_EXPIRED = 'seat_wait_expired';
+
+/**
  * Contract token → the cause sentence.
  *
  * @type {Readonly<Record<string, string>>}
  */
 export const FAILURE_SENTENCES = Object.freeze({
+  [SEAT_WAIT_EXPIRED]: '자원 대기 만료 · 실행 안 됨',
   external_job: '외부 작업을 기다리며 세션과 워크트리를 보존했습니다.',
   external_wait_unproven:
     '이 실행에 연결된 외부 대기 기록을 확인하지 못했습니다.',

@@ -7,6 +7,7 @@
 import { html, svg } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
 import { keyed } from 'lit-html/directives/keyed.js';
+import { formatTimestampLocal } from '../../utils/relative-time.js';
 import { representativeWaitReason, waitKindRow } from './wait-vocabulary.js';
 
 const GB = 2 ** 30;
@@ -136,6 +137,26 @@ function waitText(reason, since, next, now) {
         ? ' · 재확인 예정'
         : '')
   );
+}
+
+/**
+ * When the wait of one check for its seat ends, and whether it was submitted
+ * again or raised in the order meanwhile. A fact without a value is left out.
+ *
+ * @param {VerificationResource} run
+ */
+function seatWaitText(run) {
+  const { seat_resubmits_used: resubmits, promoted_ms } = run;
+  const deadline = formatTimestampLocal(run.seat_deadline_ms);
+  const resubmitted = formatTimestampLocal(run.seat_resubmitted_ms);
+  return [
+    deadline && '자리 대기 마감 ' + deadline,
+    resubmits && ('자동 재접수 ' + resubmits + '회 ' + resubmitted).trim(),
+    promoted_ms && '순서 올림 ' + formatTimestampLocal(promoted_ms)
+  ]
+    .filter(Boolean)
+    .map((fact) => ' · ' + fact)
+    .join('');
 }
 
 /** @param {string|undefined} reason */
@@ -638,6 +659,7 @@ function verificationProgress(run, check, at) {
   ${waiting && !pressure
     ? ' · ' + (REASONS.get(reason || '') || '사유 미확인')
     : ''}
+  ${waiting && run ? seatWaitText(run) : ''}
   ${check?.ahead != null ? ' · 앞선 요청 ' + check.ahead + '건' : ''}
   ${phase === 'running' || waiting
     ? html` · ${granted == null ? '배정 미확인' : granted + '개 배정'} /

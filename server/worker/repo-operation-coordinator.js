@@ -12,6 +12,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  FAILURE_SENTENCES,
+  SEAT_WAIT_EXPIRED,
   failureSummaryWords,
   recoveryWords,
   reportedFailureSummary
@@ -54,9 +56,11 @@ import { describePrVerification } from './pr-verification-display.js';
 import { DEFAULT_START_TOLERANCE_MS } from './process-controller.js';
 import {
   activeFollowupRecheck,
+  heldForSeat,
   heldWithoutBead,
   nextExplicitManualRun,
   normalizeDeployRestart,
+  reverifyAuthority,
   validSubjectDelivery
 } from './queue-store.js';
 import { judgeQuickFixHandoff } from './quick-fix-handoff.js';
@@ -91,12 +95,14 @@ import {
 import { progressGrant } from './verification-progress.js';
 import {
   WAIT_LIMIT_MS,
+  checkNotRun,
   readPressure,
   sinceSeatWait,
   supportsPressure
 } from './verification-records.js';
 import {
   LandingIssue,
+  checkAwaitsPerson,
   checkNotStarted,
   operationContext,
   operationTurn
@@ -1876,6 +1882,111 @@ export function createRepoOperationCoordinator(deps) {
   }
 
   /**
+   * Hold a verify that ended only because its check never got a seat of the
+   * common runner. Nothing ran, so this is no failure: it takes no script
+   * retry and no repair, and a person's retry submits it again. An exit 124
+   * without that evidence is still a timeout.
+   *
+   * @param {string} workspace
+   * @param {import('./queue-store.js').RepoOperation} operation
+   * @param {string} operation_id
+   * @param {{ exit_code: number|null, raw_exit_code?: number|null, signal: string|null, timed_out?: boolean, started_at: number, finished_at: number }} marker
+   * @returns {Promise<boolean>} Whether the verify is held now.
+   */
+  async function holdForSeat(workspace, operation, operation_id, marker) {
+    // The script's own exit counts. A silence limit writes 124 over it.
+    const exit = marker.raw_exit_code ?? marker.exit_code;
+    if (
+      operation.kind !== 'verify' ||
+      exit !== 124 ||
+      marker.signal ||
+      (marker.timed_out && marker.raw_exit_code == null)
+    ) {
+      return false;
+    }
+    const retried = !!operation.retry?.consumed_key;
+    const not_run =
+      checkNotRun({
+        workspace: path.basename(operation.repo_id),
+        run_id: operation.attempt_id + (retried ? '/retry' : ''),
+        target_sha: operation.target_sha,
+        since_ms: marker.started_at
+      }) || (await checkAwaitsPerson(operation_id, retried).catch(() => false));
+    if (
+      !not_run ||
+      !deps.store.holdRepoOperationForSeat(workspace, {
+        operation_id,
+        attempt_id: operation.attempt_id,
+        log_digest: operation.log_path
+          ? fileSha256(operation.log_path, marker.started_at)
+          : null,
+        finished_at: marker.finished_at ?? now()
+      }).ok
+    ) {
+      return false;
+    }
+    for (const { bead_id } of operation.subjects) {
+      if (bead_id !== 'manual') {
+        deps.timeline?.append({
+          bead_id,
+          kind: 'merge_step',
+          seq: `seat:${operation_id}`,
+          summary: `검증 보류 — ${FAILURE_SENTENCES[SEAT_WAIT_EXPIRED]}`
+        });
+      }
+    }
+    announceSeatHold(workspace, operation_id);
+    transition.reclaim(workspace, operation_id);
+    return true;
+  }
+
+  /**
+   * Tell a person once that a held verify waits for them. The claim is stored
+   * before the message goes out, so neither a restart nor a later pass repeats
+   * it, and a pass after a crash sends the one that was never claimed.
+   *
+   * @param {string} workspace
+   * @param {string} operation_id
+   */
+  function announceSeatHold(workspace, operation_id) {
+    const operation = observe(operation_id);
+    if (
+      !notify?.needsHuman ||
+      !operation ||
+      !heldForSeat(operation) ||
+      operation.superseded_by ||
+      !deps.store.claimRepoOperationWaitNotice(workspace, { operation_id }).ok
+    ) {
+      return;
+    }
+    const { bead_id } =
+      operation.subjects.find((subject) => subject.bead_id !== 'manual') ??
+      operation.subjects[0];
+    const run = async () => {
+      await notify.needsHuman({
+        bead_id,
+        failure_class: '검증 보류',
+        // The channel posts one failure of an issue once. The operation keeps
+        // a later hold of the same issue apart.
+        reason: `${SEAT_WAIT_EXPIRED}:${operation_id}`,
+        next_action:
+          bead_id === 'manual'
+            ? '[검증 실행] 재클릭'
+            : operation.verify_stage === 'post_merge'
+              ? '[정리 재시도]'
+              : // `[머지]` goes past a verify that did not pass.
+                '⋯ 강제 조작의 [지금 다시 실행]',
+        conversation: { session: 'not_due' },
+        pr_url: operation.pr_verifications?.[bead_id]?.pr_url ?? null,
+        repo: operation.repo_id
+      });
+    };
+    run().catch((err) => {
+      log('seat hold notify failed for %s: %o', operation_id, err);
+    });
+  }
+
+  /**
    * Durable failure settlement with the master §5 fingerprint identity.
    *
    * @param {string} workspace
@@ -3382,6 +3493,16 @@ export function createRepoOperationCoordinator(deps) {
       }
       return;
     }
+    if (
+      !leave_failure &&
+      (await holdForSeat(workspace, operation, operation_id, marker))
+    ) {
+      await verify_checkout.cleanup({
+        repo: deps.repo,
+        path: operation.deploy_worktree
+      });
+      return;
+    }
     const disposition = await fail({
       code:
         marker.exit_code === 124
@@ -3782,6 +3903,10 @@ export function createRepoOperationCoordinator(deps) {
                       )))) ||
                   reserved ||
                   (!progress_basis &&
+                    !(
+                      heldForSeat(tip) &&
+                      reverifyAuthority(queue, candidate.bead_id)
+                    ) &&
                     failedBeforeRequest(tip, candidate.retry_requested_at))))))
         ) {
           retry_of = tip_id;
@@ -3794,6 +3919,15 @@ export function createRepoOperationCoordinator(deps) {
         }
       }
     }
+    // A held check opens only for the person whose retry this is. Until that
+    // retry has run, a rerun the host asked for still acts on it.
+    const retried =
+      retry_of === null
+        ? null
+        : deps.store.snapshot(deps.workspace).repo_operations[retry_of];
+    const resubmit_id = heldForSeat(retried)
+      ? crypto.randomUUID()
+      : retried?.resubmit_id;
     const existing_before =
       deps.store.snapshot(deps.workspace).repo_operations[operation_id] || null;
     const pr_verification =
@@ -3950,6 +4084,7 @@ export function createRepoOperationCoordinator(deps) {
           }
         : {}),
       ...(retry_of !== null ? { retry_of } : {}),
+      ...(resubmit_id ? { resubmit_id } : {}),
       ...(force_request ? { force_request } : {}),
       ...(candidate.base_only === true
         ? { target: /** @type {const} */ ('base_only') }
@@ -6899,19 +7034,21 @@ export function createRepoOperationCoordinator(deps) {
           (marker.signal ||
             (marker.exit_code !== null && marker.exit_code !== 0))
         ) {
-          await settleFailure(
-            workspace,
-            op,
-            id,
-            {
-              code: marker.exit_code === 124 ? 'timeout' : 'script_failed',
-              exit_code: marker.exit_code,
-              signal: marker.signal,
-              started_at: marker.started_at,
-              finished_at: marker.finished_at
-            },
-            true
-          );
+          if (!(await holdForSeat(workspace, op, id, marker))) {
+            await settleFailure(
+              workspace,
+              op,
+              id,
+              {
+                code: marker.exit_code === 124 ? 'timeout' : 'script_failed',
+                exit_code: marker.exit_code,
+                signal: marker.signal,
+                started_at: marker.started_at,
+                finished_at: marker.finished_at
+              },
+              true
+            );
+          }
           await verify_checkout.cleanup({
             repo,
             path: op.deploy_worktree,
@@ -7368,7 +7505,9 @@ export function createRepoOperationCoordinator(deps) {
       ok: operation.state === 'succeeded',
       reason:
         operation.state === 'cancelled'
-          ? 'repo_operation_cancelled'
+          ? heldForSeat(operation)
+            ? SEAT_WAIT_EXPIRED
+            : 'repo_operation_cancelled'
           : operation.state === 'failed'
             ? operation.failure?.code || 'verify_failed'
             : operation.state,
@@ -8540,6 +8679,10 @@ export function createRepoOperationCoordinator(deps) {
       }
       if (operation.state === 'failed') {
         await recoverAfterLadder(workspace, operation_id);
+        continue;
+      }
+      if (heldForSeat(operation)) {
+        announceSeatHold(workspace, operation_id);
         continue;
       }
       if (heldWithoutBead(operation)) {

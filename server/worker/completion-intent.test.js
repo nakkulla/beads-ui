@@ -188,6 +188,135 @@ describe('completion verify hold', () => {
     );
   });
 
+  /** The gate of a head whose verify is held without a seat. */
+  function seatGate() {
+    return holdGate({
+      verdict: {
+        enabled: false,
+        tier: 'verify',
+        gate_badge: '검증 실패',
+        reason: 'seat_wait_expired'
+      }
+    });
+  }
+
+  test('holds a head whose check never got a seat without the handoff of a failure', async () => {
+    const launchForBead = vi.fn(async () => ({ session: 'launched' }));
+    const refusal = vi.fn(async () => null);
+    const { store, driver, comment, hold, append, completionGate } =
+      holdHarness({
+        failureConversation: { launchForBead },
+        verifyRepair: { refusal, kick: vi.fn() }
+      });
+    completionGate.mockResolvedValue(seatGate());
+
+    await driveOnce(store, driver);
+    await driver.onAction(
+      'UI-root',
+      { kind: 'launch_hold_return' },
+      store.snapshot(DRIVER_WS).completion_intents['UI-root']
+    );
+
+    expect(store.snapshot(DRIVER_WS)).toMatchObject({
+      merge_queue: [],
+      completion_intents: {
+        'UI-root': { phase: 'holding', hold: { reason: 'seat_wait_expired' } }
+      }
+    });
+    expect(append).not.toHaveBeenCalled();
+    expect(comment).not.toHaveBeenCalled();
+    expect(hold).not.toHaveBeenCalled();
+    expect(refusal).not.toHaveBeenCalled();
+    expect(launchForBead).not.toHaveBeenCalled();
+  });
+
+  test('publishes the handoff of a failure that follows a hold without a seat', async () => {
+    const { store, driver, comment, hold, completionGate } = holdHarness();
+    completionGate.mockResolvedValueOnce(seatGate());
+    await driveOnce(store, driver);
+
+    await driveOnce(store, driver);
+
+    expect(
+      store.snapshot(DRIVER_WS).completion_intents['UI-root'].hold
+    ).toMatchObject({ reason: 'script_failed', comment_at: 100 });
+    expect(comment).toHaveBeenCalledExactlyOnceWith(
+      'UI-root',
+      expect.stringContaining('script_failed')
+    );
+    expect(hold).toHaveBeenCalledTimes(1);
+  });
+
+  test('names the missing seat on the hold of a Worker that decides itself', async () => {
+    const policy = loadWorkRecoveryPolicy();
+    const store = seededCompletionStore({
+      version: 1,
+      attempt_id: 'att-root',
+      runner: 'claude',
+      lane: 'headless',
+      request_id: digest(['worker', 'att-root']),
+      source_commit: policy.source_commit,
+      digest: policy.digest
+    });
+    const { head_sha, base_sha, pr_url } = intent().subject;
+    store.ensureRepoOperation(DRIVER_WS, {
+      operation_id: 'held-verify',
+      repo_id: DRIVER_WS,
+      kind: 'verify',
+      subjects: [{ bead_id: 'UI-root', merged_sha: head_sha }],
+      effective_base_sha: base_sha,
+      target_base: 'main',
+      target_sha: head_sha,
+      verify_head_sha: head_sha,
+      verify_stage: 'pre_merge',
+      script_mode: '100755',
+      script_blob_sha: 'c'.repeat(40),
+      pr_verification: {
+        bead_id: 'UI-root',
+        binding: {
+          pr_number: 1,
+          pr_url,
+          head_sha,
+          at: 1,
+          reason: 'initial',
+          base_changed: false
+        }
+      }
+    });
+    const { attempt_id } =
+      store.snapshot(DRIVER_WS).repo_operations['held-verify'];
+    store.startRepoOperation(DRIVER_WS, {
+      operation_id: 'held-verify',
+      attempt_id,
+      process_identity: { pid: 2, pgid: 2, started_at: 2 },
+      log_path: '/logs/held-verify.log'
+    });
+    store.holdRepoOperationForSeat(DRIVER_WS, {
+      operation_id: 'held-verify',
+      attempt_id,
+      log_digest: null,
+      finished_at: 9
+    });
+    const driver = actionDriver(store, {
+      prActions: { completionGate: vi.fn(async () => seatGate()) }
+    });
+
+    await driver.onMergeResult('UI-root', 'UI-root', {
+      ok: false,
+      action: 'verify_blocked',
+      reason: 'seat_wait_expired',
+      verify_operation_id: 'held-verify',
+      head_sha
+    });
+
+    expect(
+      store.snapshot(DRIVER_WS).completion_intents['UI-root']
+    ).toMatchObject({
+      phase: 'holding',
+      hold: { reason: 'seat_wait_expired', operation_id: 'held-verify' }
+    });
+  });
+
   test('silences re-observation of the same failed head', async () => {
     const { store, driver, comment, hold, append } = holdHarness();
     await driveOnce(store, driver);
@@ -5246,6 +5375,26 @@ describe('needs_human notification at terminalize (UI-jw27 §2)', () => {
     ]);
   });
 
+  test('leaves the notice of a held cleanup verify to its operation', async () => {
+    const notify = makeNotify();
+    const launchForBead = vi.fn(async () => null);
+
+    const driven = await terminalizeCleanupStep(
+      'repo_operations',
+      { notify, failureConversation: { launchForBead } },
+      'seat_wait_expired'
+    );
+
+    expect(
+      driven.store.snapshot(DRIVER_WS).completion_intents['UI-root']
+    ).toMatchObject({
+      phase: 'needs_human',
+      terminal_reason: { reason: 'cleanup_failed:seat_wait_expired' }
+    });
+    expect(notify.sent).toEqual([]);
+    expect(launchForBead).not.toHaveBeenCalled();
+  });
+
   test('terminalizes a post-merge deploy handoff as foreign_handoff without a completion push', async () => {
     const notify = makeNotify();
     const launchForBead = vi.fn(async () => null);
@@ -6121,6 +6270,19 @@ describe('정리 중단 announcer (UI-gske §3.5)', () => {
         repo: '/Users/me/GitHub/beads-ui'
       })
     ]);
+  });
+
+  test('leaves a stop on a held verify to the notice of its operation', async () => {
+    const store = undrivenStore();
+    recordBranchStop(store, 'seat_wait_expired');
+    const { announcer, sent, conversation } = announcerOver(store);
+
+    const claimed = announcer.announce('UI-root');
+    await settleAnnouncements();
+
+    expect(claimed).toBe(false);
+    expect(sent).toEqual([]);
+    expect(conversation.launchForBead).not.toHaveBeenCalled();
   });
 
   test('marks the record before the conversation launches', async () => {
@@ -8500,6 +8662,34 @@ describe('red-base follow-up wait (UI-ty6k)', () => {
     });
     expect(h.startCompletionBaseVerify).not.toHaveBeenCalled();
     expect(kick).not.toHaveBeenCalled();
+  });
+
+  test('ends a wait whose base-only verify never got a seat in the failure of the PR', async () => {
+    const h = waitHarness({
+      store: await baseVerifyingStore(
+        { base_op_id: 'base-op', from_hold: true },
+        {
+          'base-op': failedVerifyOperation({
+            target: 'base_only',
+            target_sha: RED_BASE,
+            verify_head_sha: RED_BASE,
+            state: 'cancelled',
+            failure: null,
+            retry: null,
+            cancellation_reason: 'seat_wait_expired'
+          })
+        }
+      )
+    });
+
+    await coordinatorOver(h).reconcile();
+
+    expect(rootIntent(h)).toMatchObject({
+      phase: 'holding',
+      hold: {
+        reason: 'script_failed:대기 종료: base_verify_not_script_failed'
+      }
+    });
   });
 
   test('leaves a running base-only verify to the operation ledger', async () => {

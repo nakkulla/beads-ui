@@ -11406,6 +11406,64 @@ describe('worker/queue-store — manual merge continuation authority', () => {
     expect(again.queue.merge_queue[0].authority?.clicked_at).toBe(100);
   });
 
+  test.each([
+    ['moves', 'is held', false, 200],
+    ['leaves', 'was submitted again', true, 100]
+  ])(
+    '%s the click arrival time on a click after a check that never got a seat %s',
+    (_verb, _state, superseded, expected) => {
+      const store = manualStore();
+      const head_sha = 'a'.repeat(40);
+      const entry = { bead_id: 'UI-1', head_sha, target_base: 'main' };
+      store.enqueueMergeManual(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        entries: [{ ...entry, clicked_at: 100 }]
+      });
+      store.ensureRepoOperation(WS, {
+        operation_id: 'held',
+        attempt_id: 'held',
+        repo_id: WS,
+        kind: 'verify',
+        subjects: [{ bead_id: 'UI-1', merged_sha: head_sha }],
+        effective_base_sha: 'b'.repeat(40),
+        target_base: 'main',
+        target_sha: head_sha,
+        verify_head_sha: head_sha,
+        verify_stage: 'pre_merge',
+        script_mode: '100755',
+        script_blob_sha: 'c'.repeat(40)
+      });
+      store.startRepoOperation(WS, {
+        operation_id: 'held',
+        attempt_id: 'held',
+        process_identity: { pid: 2, pgid: 2, started_at: 2 },
+        log_path: '/tmp/held.log'
+      });
+      store.holdRepoOperationForSeat(WS, {
+        operation_id: 'held',
+        attempt_id: 'held',
+        log_digest: null,
+        finished_at: 150
+      });
+      if (superseded) {
+        store.supersedeRepoOperation(WS, {
+          operation_id: 'held',
+          successor_id: 'again'
+        });
+      }
+
+      store.enqueueMergeManual(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        entries: [{ ...entry, clicked_at: 200 }]
+      });
+
+      expect(store.snapshot(WS).merge_queue[0].authority).toMatchObject({
+        id: 'authority-1',
+        clicked_at: expected
+      });
+    }
+  );
+
   test('keeps the click arrival time across a reload', () => {
     const store = manualStore();
     store.enqueueMergeManual(WS, {
@@ -17936,6 +17994,84 @@ describe('worker/queue-store operation recovery handoff', () => {
 
     expect(operation).not.toHaveProperty('recovery');
     expect(operation.failure?.detail).toBe('original');
+  });
+});
+
+describe('worker/queue-store — check that never got a seat (UI-eliy)', () => {
+  /** @param {any} store */
+  function holdVerify(store) {
+    store.ensureRepoOperation(WS, {
+      operation_id: 'op-verify',
+      repo_id: WS,
+      kind: 'verify',
+      subjects: [{ bead_id: 'UI-1', merged_sha: 'a'.repeat(40) }],
+      effective_base_sha: 'b'.repeat(40),
+      target_base: 'main',
+      target_sha: 'a'.repeat(40),
+      verify_head_sha: 'a'.repeat(40),
+      script_mode: '100755',
+      script_blob_sha: 'c'.repeat(40)
+    });
+    const { attempt_id } = store.snapshot(WS).repo_operations['op-verify'];
+    store.startRepoOperation(WS, {
+      operation_id: 'op-verify',
+      attempt_id,
+      process_identity: { pid: 2, pgid: 2, started_at: 2 },
+      log_path: '/tmp/op-verify.log'
+    });
+    return store.holdRepoOperationForSeat(WS, {
+      operation_id: 'op-verify',
+      attempt_id,
+      log_digest: 'd'.repeat(64),
+      finished_at: 9
+    });
+  }
+
+  test('reloads a verify held without a seat from disk', () => {
+    const held = holdVerify(createQueueStore());
+
+    const reloaded = createQueueStore().snapshot(WS);
+
+    expect(held.ok).toBe(true);
+    expect(reloaded.repo_operations['op-verify']).toMatchObject({
+      state: 'cancelled',
+      cancellation_reason: 'seat_wait_expired',
+      exit_code: 124,
+      finished_at: 9,
+      process_identity: null,
+      failure: null,
+      retry: null
+    });
+  });
+
+  test('grants the one notice of a held verify once across a restart', () => {
+    const store = createQueueStore();
+    holdVerify(store);
+
+    const claims = [store, createQueueStore()].map((owner) =>
+      owner.claimRepoOperationWaitNotice(WS, { operation_id: 'op-verify' })
+    );
+
+    expect(claims.map((claim) => claim.ok)).toEqual([true, false]);
+  });
+
+  test('reloads the resubmission a person gave a verify', () => {
+    createQueueStore().ensureRepoOperation(WS, {
+      operation_id: 'op-again',
+      repo_id: WS,
+      kind: 'verify',
+      subjects: [{ bead_id: 'UI-1', merged_sha: 'a'.repeat(40) }],
+      effective_base_sha: 'b'.repeat(40),
+      target_base: 'main',
+      script_mode: '100755',
+      script_blob_sha: 'c'.repeat(40),
+      retry_of: 'op-verify',
+      resubmit_id: 'answer-1'
+    });
+
+    const { repo_operations } = createQueueStore().snapshot(WS);
+
+    expect(repo_operations['op-again'].resubmit_id).toBe('answer-1');
   });
 });
 

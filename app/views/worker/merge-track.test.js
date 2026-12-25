@@ -112,6 +112,18 @@ describe('mergeTrackView', () => {
     ]);
   });
 
+  test('holds the verify step of a check that never got a seat', () => {
+    const gate = {
+      tier: 'verify',
+      gate_badge: '검증 실패',
+      reason: 'seat_wait_expired'
+    };
+
+    const view = mergeTrackView({ gate, stage: null });
+
+    expect(statesOf(view)?.[3]).toBe('held');
+  });
+
   test('leaves a missing verification unconfirmed', () => {
     const gate = {
       tier: 'verify',

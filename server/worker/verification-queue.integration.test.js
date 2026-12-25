@@ -1994,8 +1994,46 @@ if (step.run) new Function('fs', 'HOME', step.run)(fs, HOME);
 
 /** @param {string} home */
 function runCount(home) {
-  return fs.readFileSync(path.join(home, 'runs'), 'utf8').trim().split('\n')
-    .length;
+  const file = path.join(home, 'runs');
+  return fs.existsSync(file)
+    ? fs.readFileSync(file, 'utf8').trim().split('\n').length
+    : 0;
+}
+
+/**
+ * Keep every seat of the installed host taken until the caller frees them, and
+ * end the shared wait for one after a moment instead of a day.
+ *
+ * @param {string} home
+ */
+function takeSeats(home) {
+  const installed = verifiedProvider([INSTALLED]);
+  const program = path.join(home, 'bin', 'verification-resources');
+  const taken = path.join(home, 'taken');
+  fs.writeFileSync(taken, '');
+  fs.unlinkSync(program);
+  fs.writeFileSync(
+    program,
+    `#!/usr/bin/env python3
+import pathlib, runpy, sys, time
+program = ${JSON.stringify(installed.program)}
+sys.path.insert(0, ${JSON.stringify(installed.runtime)})
+from shell.lib.verification_resources import policy, pressure
+taken, measure = pathlib.Path(${JSON.stringify(taken)}), pressure.Wait.run
+def wait(self, check, *rest):
+    while taken.exists():
+        check()
+        time.sleep(0.05)
+    return measure(self, check, *rest)
+pressure.Wait.run = wait
+if taken.exists():
+    policy.SEAT_WAIT['limit_ms'] = 300
+sys.argv[0] = program
+runpy.run_path(program, run_name='__main__')
+`,
+    { mode: 0o700 }
+  );
+  return () => fs.unlinkSync(taken);
 }
 
 /**
@@ -3494,6 +3532,8 @@ async function landing() {
     lose,
     moveBase,
     allowTwoRuns,
+    startRetry: (/** @type {string} */ file, /** @type {string} */ id) =>
+      start(file, id + '/retry', 'test', []),
     start: (
       /** @type {string} */ id,
       /** @type {any} */ token,
@@ -3780,4 +3820,243 @@ test('opens the next approved round after a turn that reused its checks failed',
 
   expect(again).toBe(0);
   expect(runCount(home)).toBe(2);
+}, 60000);
+
+/**
+ * Settle the operation whose script ended with this exit, as the Worker does.
+ *
+ * @param {string} home
+ * @param {Awaited<ReturnType<typeof landing>>['target']} target
+ * @param {string} id
+ * @param {number|null} exit
+ */
+async function settleVerify(home, target, id, exit) {
+  const { createRepoOperationCoordinator } =
+    await import('./repo-operation-coordinator.js');
+  const { createQueueStore } = await import('./queue-store.js');
+  const { createLockManager } = await import('./locks.js');
+  vi.stubEnv('HOME', home);
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
+  const { repo, head_sha, base_sha, bead_id, branch } = target;
+  const store = createQueueStore({
+    filePathFor: () => path.join(home, 'queue.json')
+  });
+  store.ensureRepoOperation(repo, {
+    operation_id: id,
+    attempt_id: id,
+    repo_id: repo,
+    kind: 'verify',
+    subjects: [{ bead_id, merged_sha: head_sha }],
+    effective_base_sha: base_sha,
+    target_base: branch,
+    target_sha: head_sha,
+    verify_head_sha: head_sha,
+    verify_stage: 'pre_merge',
+    verify_turn_required: true,
+    script_mode: '100755',
+    script_blob_sha: 'd'.repeat(40)
+  });
+  store.startRepoOperation(repo, {
+    operation_id: id,
+    attempt_id: id,
+    process_identity: { pid: 2, pgid: 2, started_at: 1 },
+    log_path: path.join(home, 'operation.log')
+  });
+  const coordinator = createRepoOperationCoordinator({
+    workspace: repo,
+    repo,
+    store,
+    locks: createLockManager(),
+    gitRun: async () => ({ code: 0, stdout: '', stderr: '' }),
+    runner: /** @type {never} */ ({
+      readMarker: () => ({
+        exit_code: exit,
+        raw_exit_code: exit,
+        signal: null,
+        started_at: 1,
+        finished_at: 2
+      }),
+      readLaunchMarker: () => null,
+      processController: { probe: () => ({ state: 'gone' }) }
+    }),
+    transition: /** @type {never} */ ({ reclaim: () => {} }),
+    verifyCheckout: /** @type {never} */ ({ cleanup: async () => {} })
+  });
+  await coordinator.reconcile(repo);
+  return coordinator.observe(id);
+}
+
+test.each(['run record', 'request'])(
+  'holds the operation of a PR check that never got a seat by its %s',
+  async (evidence) => {
+    const { home, host, target, take } = await landing();
+    takeSeats(home);
+    const first = await take('one');
+
+    const exit = first.run('test');
+    if (evidence === 'request') {
+      fs.rmSync(
+        path.join(home, '.local/state/verification-resources/v1/runs'),
+        { recursive: true }
+      );
+    }
+    const operation = await settleVerify(home, target, 'one', exit);
+
+    expect(exit).toBe(124);
+    expect(runCount(home)).toBe(0);
+    expect(await first.row('test')).toMatchObject({
+      state: 'paused',
+      reason: 'seat_wait',
+      attempts: 0
+    });
+    expect(await host.call('status', first.turn.token)).toMatchObject({
+      state: 'paused',
+      reason: 'check_seat_wait'
+    });
+    expect(operation).toMatchObject({
+      state: 'cancelled',
+      cancellation_reason: 'seat_wait_expired',
+      retry: null
+    });
+  },
+  60000
+);
+
+test('continues a held PR check on the turn acquired again for a person', async () => {
+  const { home, take, acquire, open } = await landing();
+  const first = await take('one');
+  expect(first.run('typecheck')).toBe(0);
+  const free = takeSeats(home);
+  expect(first.run('test')).toBe(124);
+  const held = await first.row('test');
+  free();
+
+  const second = await open('two', await acquire(), {
+    resubmit_id: 'answer-1'
+  });
+  const exits = [second.run('typecheck'), second.run('test')];
+
+  expect(exits).toEqual([0, 0]);
+  expect(second.turn.token.fence).toBeGreaterThan(first.turn.token.fence);
+  expect(await second.row('test')).toMatchObject({
+    ticket: held.ticket,
+    state: 'finished',
+    attempts: 1
+  });
+  expect(runCount(home)).toBe(2);
+}, 60000);
+
+test('gives a new approval of a held PR check requests of their own', async () => {
+  const { home, take, acquire, open } = await landing();
+  const free = takeSeats(home);
+  const first = await take('one');
+  expect(first.run('test')).toBe(124);
+  free();
+
+  const turn = await acquire({
+    authority_key: 'approval-2',
+    manual_key: 'click-2'
+  });
+  const second = await open('two', turn);
+  const exit = second.run('test');
+
+  expect(exit).toBe(0);
+  expect(turn.token.request_id).not.toBe(first.turn.token.request_id);
+  expect(await second.row('test')).toMatchObject({ attempts: 1, exit: 0 });
+  expect(await first.row('test')).toMatchObject({
+    state: 'paused',
+    reason: 'seat_wait'
+  });
+}, 60000);
+
+test('runs a PR check of its own after only the script retry was held', async () => {
+  const { home, acquire, open, startRetry } = await landing();
+  const free = takeSeats(home);
+  const first = await open('one', await acquire());
+  expect(startRetry(first.file, 'one')).toBe(124);
+  free();
+
+  const second = await open('two', await acquire(), {
+    resubmit_id: 'answer-1'
+  });
+  const exit = second.run('test');
+
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(1);
+}, 60000);
+
+test.each([
+  ['without a person', undefined],
+  ['with an answer it already used', 'answer-1']
+])(
+  'keeps a held PR check closed %s',
+  async (_name, resubmit_id) => {
+    const { home, take, acquire, open } = await landing();
+    const free = takeSeats(home);
+    expect((await take('one')).run('test')).toBe(124);
+    if (resubmit_id) {
+      const answered = await open('two', await acquire(), { resubmit_id });
+      expect(answered.run('test')).toBe(124);
+    }
+    free();
+
+    const again = await open('three', await acquire(), { resubmit_id });
+    const exit = again.run('test');
+
+    expect(exit).toBe(124);
+    expect(runCount(home)).toBe(0);
+    expect(await again.row('test')).toMatchObject({
+      state: 'paused',
+      reason: 'seat_wait'
+    });
+  },
+  60000
+);
+
+test('leaves the consumer of a shared check that never got a seat waiting', async () => {
+  const { home, repo, host, quick, check } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  planVitest(home, repo, [{ exit: 0 }]);
+  takeSeats(home);
+  const request = { ...quick(1), obligation: 'automatic' };
+
+  const exits = [check(request), check(request)];
+
+  expect(exits).toEqual([124, 124]);
+  expect(runCount(home)).toBe(0);
+  expect(await host.call('status', request)).toMatchObject({
+    state: 'waiting',
+    attempts: 0
+  });
+}, 60000);
+
+test('runs a new request beside a shared check that waits for a person', async () => {
+  const { home, repo, quick, check } = await isolated('beads-ui', INSTALLED);
+  planVitest(home, repo, [{ exit: 0 }]);
+  const free = takeSeats(home);
+  expect(check({ ...quick(1), obligation: 'automatic' })).toBe(124);
+  free();
+
+  const exit = check({ ...quick(2), obligation: 'automatic' });
+
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(1);
+}, 60000);
+
+test('runs a held shared check again on the resubmission of a person', async () => {
+  const { home, repo, quick, check } = await isolated('beads-ui', INSTALLED);
+  planVitest(home, repo, [{ exit: 0 }]);
+  const free = takeSeats(home);
+  const request = { ...quick(1), obligation: 'automatic' };
+  expect(check(request)).toBe(124);
+  free();
+
+  const exit = check(request, { VERIFICATION_RESUBMIT_ID: 'answer-1' });
+
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(1);
 }, 60000);

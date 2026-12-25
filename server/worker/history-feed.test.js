@@ -362,6 +362,42 @@ test('reserves final notice through verification, deployment, parking and sessio
   ).toBe(true);
 });
 
+test('keeps a verify that never got a seat waiting for a person', () => {
+  const { feed, store } = fixture();
+  store.ensureRepoOperation(ROOT, {
+    operation_id: 'held-verify',
+    attempt_id: 'held-verify',
+    repo_id: ROOT,
+    kind: 'verify',
+    subjects: [{ bead_id: ORIGINAL, merged_sha: SHA }],
+    effective_base_sha: SHA,
+    target_base: 'main',
+    script_mode: '100755',
+    script_blob_sha: SHA
+  });
+  store.startRepoOperation(ROOT, {
+    operation_id: 'held-verify',
+    attempt_id: 'held-verify',
+    process_identity: { pid: 2, pgid: 2, started_at: 2 },
+    log_path: '/logs/held-verify.log'
+  });
+
+  store.holdRepoOperationForSeat(ROOT, {
+    operation_id: 'held-verify',
+    attempt_id: 'held-verify',
+    log_digest: null,
+    finished_at: 9
+  });
+
+  expect(feed.read().events).toContainEqual(
+    expect.objectContaining({
+      bead_id: ORIGINAL,
+      state: 'waiting',
+      reason: 'seat_wait_expired'
+    })
+  );
+});
+
 test.each([true, false])(
   'summarizes merged cleanup with direct evidence %s',
   (direct) => {

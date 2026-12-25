@@ -923,28 +923,31 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   lines, paths and environment variables stay local. A verified waiting run can
   include `wait_kind: "resource_wait"`, `wait_started_ms`, `wait_deadline_ms`,
   `next_check_ms` and `wait_reason` (CPU and server delay, critical memory, or
-  continued sampling). Its v1 `reason: "capacity"` remains unchanged. A ready
-  automatic deployment or pending manual receipt carries the same timing fields
-  in `wait` with `reason: "resource_wait"`. A queue turn, verification slot and
-  exit 75 remain distinct. None of these displays authorizes a launch or retry.
-  Optional `verification_runs` lists fresh host executions once per machine
-  sample, including unlinked runs. Each entry carries only workspace, sample
-  time, the public verification fields and an optional display-only `issue`.
-  `issue.id` comes from the run record (`source: "record"`) or from the issue
-  folder the process runs in (`source: "folder"`). `null` is a direct run
-  outside an issue folder and absence means unknown. It never links usage or
-  slots to an issue. Optional `limits` contains validated workspace limits.
-  Counts and usage come from this single list, never from the number of
-  observers. Missing measurements differ from zero. Workspace-local issue rows
-  may reference this array through `run_indexes` and a handed-off
-  `queue_check.run_index`. References apply only to the same `at_ms` sample.
-  `queue_check.handed_off` marks a released implementation slot. Turn waits,
-  result reuse and returns can appear without an active run. Unmatched IDs,
-  request keys, private bindings and process identities stay off the wire.
-  Optional `history_summary` is the host-wide rolling seven-day aggregation by
-  UTC finish date. It includes warning counts, results, missing pressure, waits,
-  reuse misses and the sum of repeated execution durations. When `idle` is true
-  only this history is available.
+  continued sampling). Its v1 `reason: "capacity"` remains unchanged. A waiting
+  run also carries what the common runner recorded about its wait for a seat:
+  `seat_deadline_ms`, `seat_resubmits_used`, `seat_resubmitted_ms` and
+  `promoted_ms`. Each is absent when the runner gave no value. A ready automatic
+  deployment or pending manual receipt carries the same timing fields in `wait`
+  with `reason: "resource_wait"`. A queue turn, verification slot and exit 75
+  remain distinct. None of these displays authorizes a launch or retry. Optional
+  `verification_runs` lists fresh host executions once per machine sample,
+  including unlinked runs. Each entry carries only workspace, sample time, the
+  public verification fields and an optional display-only `issue`. `issue.id`
+  comes from the run record (`source: "record"`) or from the issue folder the
+  process runs in (`source: "folder"`). `null` is a direct run outside an issue
+  folder and absence means unknown. It never links usage or slots to an issue.
+  Optional `limits` contains validated workspace limits. Counts and usage come
+  from this single list, never from the number of observers. Missing
+  measurements differ from zero. Workspace-local issue rows may reference this
+  array through `run_indexes` and a handed-off `queue_check.run_index`.
+  References apply only to the same `at_ms` sample. `queue_check.handed_off`
+  marks a released implementation slot. Turn waits, result reuse and returns can
+  appear without an active run. Unmatched IDs, request keys, private bindings
+  and process identities stay off the wire. Optional `history_summary` is the
+  host-wide rolling seven-day aggregation by UTC finish date. It includes
+  warning counts, results, missing pressure, waits, reuse misses and the sum of
+  repeated execution durations. When `idle` is true only this history is
+  available.
 
 - Each repository queue stores `placement_strategy` as `aggressive` (default for
   older queues) or `conservative`. Its value participates in the placement
@@ -2475,6 +2478,13 @@ Worker와 모니터 저장소 설정은 같은 판정으로 받은 `cancel_bead_
 종료한다. 이력의 `state`는 `cancelled`, `cancellation_reason`은
 `newer_verify`다. 원래 검증의 로그와 실패 기록은 보존하며 그 검증을 통과로
 처리하거나 재시도 횟수를 쓰지 않는다.
+
+자리를 받지 못해 실행하지 못한 검증은 실패가 아니라 보류다. `state`는
+`cancelled`, `cancellation_reason`은 `seat_wait_expired`이고 화면에는 "자원 대기
+만료 · 실행 안 됨"으로 보인다. 자동으로 다시 실행하지 않고 재시도 횟수도 쓰지
+않으며 알림은 보류 하나에 한 번 보낸다. 사람의 재시도(`정리 재시도`,
+`검증 실행`, 강제 조작의 `지금 다시 실행`)가 새 작업 ID로 다시 접수한다. PR 행의
+`머지`는 다른 미통과 검증과 같이 다시 검증하지 않고 병합한다.
 
 먼저 아래 요청으로 목록과 큐 버전을 함께 읽는다.
 

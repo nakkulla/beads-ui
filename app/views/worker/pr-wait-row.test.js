@@ -802,6 +802,7 @@ describe('shared PR 대기 projection — 머지 전 검증 실패 (UI-6i6ws)', 
 
   test.each([
     ['repo_operation_cancelled', '검증 취소됨'],
+    ['seat_wait_expired', '자원 대기 만료 · 실행 안 됨'],
     ['script_materialize_failed', '검증 실행 실패 · 환경 확인']
   ])('shows the cause of %s alongside the review fact', (reason, label) => {
     const input = workspace({

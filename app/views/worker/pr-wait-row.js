@@ -18,7 +18,9 @@ import {
   latestImplementationAttempts
 } from '../../utils/active-attempts.js';
 import {
+  FAILURE_SENTENCES,
   FOREIGN_HANDOFF_SENTENCES,
+  SEAT_WAIT_EXPIRED,
   reportedFailureSummary
 } from '../../utils/failure-sentences.js';
 import {
@@ -303,6 +305,9 @@ function githubHoldView(hold) {
 function verifyHoldBadgeText(reason) {
   if (reason === 'repo_operation_cancelled') {
     return '검증 취소됨';
+  }
+  if (reason === SEAT_WAIT_EXPIRED) {
+    return FAILURE_SENTENCES[SEAT_WAIT_EXPIRED];
   }
   return typeof reason === 'string' &&
     /spawn|timeout|timed_out|script_materialize/.test(reason)
