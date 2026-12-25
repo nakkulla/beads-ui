@@ -34,6 +34,7 @@ import {
 } from '../worker/exec-enums.js';
 import { APPLIED_PRESET_FIELDS } from '../worker/queue-store.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
+import { specAuthoringSwitch } from '../worker/spec-authoring.js';
 import {
   WORKSPACE_ACCOUNTS_KV_KEY,
   mergeWorkspaceAccounts,
@@ -58,6 +59,7 @@ import {
   settingsRevision,
   writeSettings
 } from './settings-revision.js';
+import { recordFollowupPlacement } from './worker-handlers.js';
 import { targetWorkspaceOf } from './workspace-target.js';
 
 /**
@@ -238,7 +240,10 @@ function queueSettings(root) {
     'applied_exec_preset',
     'applied_quick_fix_preset'
   ]);
-  return Object.fromEntries(fields.map((key) => [key, queue[key]]));
+  return {
+    ...Object.fromEntries(fields.map((key) => [key, queue[key]])),
+    ...specAuthoringSwitch(queue)
+  };
 }
 
 /**
@@ -547,6 +552,12 @@ async function saveSessionDefaults(ws, req, target) {
   // The monitor's per-repo cache now holds a value this write replaced, and it
   // is the writer that knows which repo moved (UI-eey2 §9.4).
   invalidateSessionDefaults(target.root);
+  if (Object.hasOwn(validated.patch, 'followup_auto_placement')) {
+    recordFollowupPlacement(
+      target.root,
+      after.values.followup_auto_placement !== false
+    );
+  }
   kickScheduler(target.root);
   sendReply(
     ws,

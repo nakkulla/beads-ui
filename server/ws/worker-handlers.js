@@ -24,6 +24,7 @@
  * @import { PlacementRefreshCounts, RequestEnvelope } from '../../app/protocol.js'
  * @import { Queue } from '../worker/queue-store.js'
  * @import { KeyedSubscriber } from './push-patch.js'
+ * @typedef {Extract<import('../worker/queue-placement-batch-records.js').Selection,{mode:'replan'}>} ReplanSelection
  */
 import { createHash, randomUUID } from 'node:crypto';
 import nodeFs from 'node:fs';
@@ -71,6 +72,7 @@ import { runShell } from '../bd.js';
 import { getConversationSettings } from '../conversation-settings.js';
 import { providerLimitPolicyPatchError } from '../limit-policy-settings.js';
 import {
+  beadOriginFor,
   createDecorationContext,
   doneRelations,
   openDependentsWithOwners,
@@ -113,6 +115,7 @@ import {
   reevaluateWorkerProviderSwitches,
   refreshWorkerExternalPrs,
   refreshWorkerWaitReasons,
+  reopenWorkerSpecAuthoring,
   resumeWorkerAttempt,
   retryWorkerBeadNow,
   reviseApproveWorkerBead,
@@ -229,9 +232,11 @@ import {
 } from '../worker/queue-placement-batch.js';
 import {
   finalizeReplan,
+  reduceReplan,
+  registeredPosition,
   registrationEdges,
-  registrationRefusal,
   replanChanges,
+  replanDropReason,
   replanPositions,
   validAutoPosition,
   validReplanSelection
@@ -318,9 +323,13 @@ import { sharedPlacement } from '../worker/shared-placement.js';
 import { sharedFailure } from '../worker/shared-spec.js';
 import {
   createSpecAuthoring,
+  followupPlacementOf,
+  projectDirectPlacement,
   projectSpecAuthoring,
   specAuthoringEvidence,
-  specAuthoringRoots
+  specAuthoringOpensAutomatically,
+  specAuthoringRoots,
+  specAuthoringSwitch
 } from '../worker/spec-authoring.js';
 import { attemptRecordPath, codexSessionsRoot } from '../worker/state-paths.js';
 import { readDeclaredBase } from '../worker/target-base.js';
@@ -872,6 +881,76 @@ export function __setWorkspaceAccountsReaderForTest(reader) {
  */
 export async function __refreshWorkspaceAccountDefaultsForTest(workspace_key) {
   await refreshWorkspaceAccountDefaults(workspace_key);
+}
+
+/**
+ * Whether each workspace queues its small follow-ups by itself, as last read;
+ * null while unread or unreadable. Filled on the terms of the account defaults
+ * above: the projection only reads it, starts the kv read when it is cold or
+ * old, and the answer pushes a fresh snapshot.
+ *
+ * @type {Map<string, { value: boolean|null, read_at: number, in_flight: boolean }>}
+ */
+const followup_placement_cache = new Map();
+
+/** @param {string} workspace_key */
+function followupPlacementFor(workspace_key) {
+  const hit = followup_placement_cache.get(workspace_key);
+  if (
+    !hit ||
+    (!hit.in_flight &&
+      Date.now() - hit.read_at >= WORKSPACE_ACCOUNT_DEFAULTS_REREAD_MS)
+  ) {
+    void refreshFollowupPlacement(workspace_key);
+  }
+  return hit?.value ?? null;
+}
+
+/** @param {string} workspace_key */
+async function refreshFollowupPlacement(workspace_key) {
+  const entry = {
+    value: followup_placement_cache.get(workspace_key)?.value ?? null,
+    read_at: 0,
+    in_flight: true
+  };
+  followup_placement_cache.set(workspace_key, entry);
+  /** @type {boolean|null} */
+  let value = null;
+  try {
+    value = followupPlacementOf(
+      await kvGetJsonAtRoot(workspace_key, SESSION_DEFAULTS_KV_KEY)
+    );
+  } catch (err) {
+    log('follow-up placement read failed for %s: %o', workspace_key, err);
+  }
+  // A save that answered meanwhile knows the newer value.
+  if (followup_placement_cache.get(workspace_key) === entry) {
+    recordFollowupPlacement(workspace_key, value);
+  }
+}
+
+/**
+ * Keep the value a read or a confirmed save just answered, and push what it
+ * changes.
+ *
+ * @param {string} workspace_key
+ * @param {boolean|null} value
+ */
+export function recordFollowupPlacement(workspace_key, value) {
+  const prior = followup_placement_cache.get(workspace_key)?.value ?? null;
+  followup_placement_cache.set(workspace_key, {
+    value,
+    read_at: Date.now(),
+    in_flight: false
+  });
+  if (value === prior) {
+    return;
+  }
+  try {
+    fanout(workspace_key, queueStore().snapshot(workspace_key));
+  } catch (err) {
+    log('follow-up placement push failed for %s: %o', workspace_key, err);
+  }
 }
 
 /**
@@ -2736,16 +2815,52 @@ function relationshipDecorations(workspace_key, queue) {
     const has_owners = Object.keys(root_dirs).length > 0;
     out[bead_id] = has_owners ? { ids, root_dirs } : { ids };
   }
+  /** @type {Record<string, unknown>} */
+  const decorations = { bead_dependents: out };
   try {
     const done_relations = doneRelations(context, laneBeadIds(queue, ['done']));
-    return {
-      bead_dependents: out,
-      ...(Object.keys(done_relations).length ? { done_relations } : {})
-    };
+    if (Object.keys(done_relations).length) {
+      decorations.done_relations = done_relations;
+    }
   } catch (err) {
     log('done relationships unavailable for %s: %o', workspace_key, err);
-    return { bead_dependents: out };
   }
+  try {
+    const bead_origins = beadOriginsOf(context, queue);
+    if (Object.keys(bead_origins).length) {
+      decorations.bead_origins = bead_origins;
+    }
+  } catch (err) {
+    log('bead origins unavailable for %s: %o', workspace_key, err);
+  }
+  return decorations;
+}
+
+/**
+ * Prerequisite or follow-up for every Bead a card of this workspace can stand
+ * for: all that are not closed, and the closed ones still in a lane. A closed
+ * Bead outside the lanes brings its own on its row, so the history stays off
+ * every push.
+ *
+ * @param {import('../list-adapters.js').DecorationContext} context
+ * @param {Record<string, unknown>} queue
+ * @returns {Record<string, import('../list-adapters.js').BeadOrigin>}
+ */
+function beadOriginsOf(context, queue) {
+  const laned = new Set([
+    ...laneMemberIds(queue, true),
+    ...laneBeadIds(queue, ['done'])
+  ]);
+  /** @type {Record<string, import('../list-adapters.js').BeadOrigin>} */
+  const out = {};
+  for (const { id, status } of context.snapshot.all) {
+    const origin =
+      status !== 'closed' || laned.has(id) ? beadOriginFor(id, context) : null;
+    if (origin) {
+      out[id] = origin;
+    }
+  }
+  return out;
 }
 
 /** @param {string} workspace_key */
@@ -2891,7 +3006,8 @@ function followupPlacementStatus(workspace, queue) {
     changed: '후속 미배치 · 자리 재확인 필요',
     held: '후속 배치 보류',
     cancelled: '후속 배치 취소됨',
-    missing: '후속 미배치 · 배치 요청 미확인'
+    missing: '후속 미배치 · 배치 요청 미확인',
+    left: '자동 배치 꺼짐 · 대기열에 직접 올리세요'
   };
   for (const [source_id, edges] of snapshot.edges_in) {
     for (const edge of edges) {
@@ -2945,7 +3061,11 @@ function followupPlacementStatus(workspace, queue) {
       const held =
         issue.status === 'deferred' ||
         Object.hasOwn(issue.metadata, 'awaiting_user');
-      const state = held ? 'held' : request?.state || 'missing';
+      // No request is what a repository that queues nothing by itself expects.
+      const state = held
+        ? 'held'
+        : request?.state ||
+          (followupPlacementFor(workspace) === false ? 'left' : 'missing');
       const reason = messages[/** @type {keyof typeof messages} */ (state)];
       if (reason) {
         result[id] = { reason, cancellable: request?.state === 'pending' };
@@ -5187,6 +5307,8 @@ export function decorateQueue(
   delete public_queue.followup_requests;
   delete public_queue.followup_invalid_through;
   delete public_queue.placement_batches;
+  // The cards read `direct_placement`, which also checks what holds now.
+  delete public_queue.direct_placement_notices;
   const followup_status = followupPlacementStatus(workspace_key, overlaid);
   if (Object.keys(followup_status).length > 0) {
     public_queue.followup_status = followup_status;
@@ -5427,6 +5549,7 @@ export function decorateQueue(
   // A legacy queue with no key travels as both kinds running, which is the
   // state every such workspace is actually in.
   public_queue.repo_ops_auto_resolve = overlaid.repo_ops_auto_resolve === true;
+  Object.assign(public_queue, specAuthoringSwitch(overlaid));
   public_queue.conversation_auto_launch = getConversationSettings().auto_launch;
   public_queue.repo_ops_opt_out = {
     verify: /** @type {any} */ (overlaid).repo_ops_opt_out?.verify === true,
@@ -5555,25 +5678,30 @@ export function decorateQueue(
   const relationships = relationshipDecorations(workspace_key, queue);
   const bead_plan_groups = beadPlanGroupsFor(workspace_key, queue);
   const withdrawn_beads = withdrawnBeadsFor(workspace_key, overlaid.attempts);
-  const spec_authoring = projectSpecAuthoring({
+  /** @type {import('../worker/spec-authoring.js').ProjectionInput} */
+  const prerequisites = {
     workspace: workspace_key,
     roots: specAuthoringRoots(),
     snapshot: (root) =>
       root === workspace_key ? overlaid : queueStore().snapshot(root),
-    sessionDiscord,
     issue: (root, id) => peekWorkspaceSnapshot(root)?.id_index.get(id),
+    owner: (root, blocker) =>
+      !blocker.rig
+        ? root
+        : ownerRootsForBlockerIds(new Set([blocker.id]), root)[blocker.id] ||
+          null
+  };
+  const direct_placement = projectDirectPlacement(prerequisites);
+  const spec_authoring = projectSpecAuthoring({
+    ...prerequisites,
+    sessionDiscord,
     followups: specAuthoringFollowupsFor(workspace_key),
     ready: (root, id) => {
       const snapshot = peekWorkspaceSnapshot(root);
       return snapshot
         ? snapshot.ready_explain.ready.some((row) => row.id === id)
         : null;
-    },
-    owner: (root, blocker) =>
-      !blocker.rig
-        ? root
-        : ownerRootsForBlockerIds(new Set([blocker.id]), root)[blocker.id] ||
-          null
+    }
   });
   const pr_observations = prObservationsFor(
     workspace_key,
@@ -5641,6 +5769,9 @@ export function decorateQueue(
     ...queue,
     pr_wait,
     spec_authoring,
+    // Prerequisites a person has to queue, by each card they concern; the key
+    // is absent when there is none.
+    ...(Object.keys(direct_placement).length > 0 ? { direct_placement } : {}),
     // The manual-continuation capability (UI-58w8 §8): a read-only projection
     // of the queue schema's own constant, independent of the `auto_merge`
     // boolean the queue itself carries — the snapshot never authors a second
@@ -5862,16 +5993,10 @@ export function refreshConversationSwitch() {
 }
 
 /**
- * Push the current queue snapshot to every subscriber of a workspace.
- *
- * Exported since UI-04vo: the analysis submit path converges through the same
- * queue CAS and must publish the result on the SAME channel, rather than
- * growing a second push with its own decoration.
- *
  * @param {string} workspace_key
  * @param {Record<string, unknown>} queue
  */
-export function fanout(workspace_key, queue) {
+function pushQueue(workspace_key, queue) {
   try {
     const body = {
       root_dir: workspace_key,
@@ -5891,6 +6016,45 @@ export function fanout(workspace_key, queue) {
   }
 }
 
+/**
+ * Push the current queue snapshot to every subscriber of a workspace, and that
+ * of every other workspace whose work waits for a prerequisite of this one: its
+ * card shows how far the prerequisite got, and nothing in its own queue moves.
+ *
+ * Exported since UI-04vo: the analysis submit path converges through the same
+ * queue CAS and must publish the result on the SAME channel, rather than
+ * growing a second push with its own decoration.
+ *
+ * @param {string} workspace_key
+ * @param {Record<string, unknown>} queue
+ */
+export function fanout(workspace_key, queue) {
+  pushQueue(workspace_key, queue);
+  for (const [root, subscribers] of SUBSCRIBERS) {
+    if (root === workspace_key || subscribers.size === 0) {
+      continue;
+    }
+    try {
+      const waiting = queueStore().snapshot(root);
+      const ids = new Set(
+        specAuthoringEvidence(root, waiting).flatMap(({ blockers }) =>
+          blockers.filter((blocker) => blocker.rig).map((blocker) => blocker.id)
+        )
+      );
+      if (
+        ids.size > 0 &&
+        Object.values(ownerRootsForBlockerIds(ids, root)).includes(
+          workspace_key
+        )
+      ) {
+        pushQueue(root, waiting);
+      }
+    } catch (err) {
+      log('foreign prerequisite push failed for %s: %o', root, err);
+    }
+  }
+}
+
 // Autonomous scheduler transitions (dispatch, admission refusal, done/fail)
 // emit queue-events; fan the fresh snapshot out so clients see them without
 // waiting for their next own mutation (worker-autorun-policy §6).
@@ -5899,28 +6063,6 @@ onQueueChanged((workspace) => {
     fanout(workspace, queueStore().snapshot(workspace));
   } catch (err) {
     log('queue-changed fanout failed for %s: %o', workspace, err);
-  }
-  // Foreign draft progress changes the waiting card without moving its queue revision.
-  for (const [root, subscribers] of SUBSCRIBERS) {
-    if (root === workspace || subscribers.size === 0) {
-      continue;
-    }
-    try {
-      const queue = queueStore().snapshot(root);
-      const ids = new Set(
-        specAuthoringEvidence(root, queue).flatMap(({ blockers }) =>
-          blockers.filter((blocker) => blocker.rig).map((blocker) => blocker.id)
-        )
-      );
-      if (
-        ids.size > 0 &&
-        Object.values(ownerRootsForBlockerIds(ids, root)).includes(workspace)
-      ) {
-        fanout(root, queue);
-      }
-    } catch (err) {
-      log('foreign spec authoring fanout failed for %s: %o', root, err);
-    }
   }
 });
 
@@ -7283,6 +7425,7 @@ export function __resetWorkerQueueForTest() {
   account_catalog_refresh = null;
   workspace_accounts_reader = defaultWorkspaceAccountsReader();
   workspace_account_defaults_cache.clear();
+  followup_placement_cache.clear();
   for (const sub of SESSION_LOG_SUBS) {
     try {
       sub.off();
@@ -7416,6 +7559,8 @@ export function handleUnsubscribeWorkerQueue(ws, req) {
  * @param {import('../worker/queue-store.js').QueueOpResult} result
  * @param {boolean} [notify] - False when the shared body already fanned out.
  * @param {import('../../app/utils/placement/apply.js').Position[]} [positions]
+ * @param {Array<{id:string,reason:string}>} [skipped] - Beads an automatic
+ * replan left out.
  */
 function replyMutation(
   ws,
@@ -7423,7 +7568,8 @@ function replyMutation(
   workspace_key,
   result,
   notify = true,
-  positions
+  positions,
+  skipped = []
 ) {
   ws.send(
     JSON.stringify(
@@ -7431,6 +7577,7 @@ function replyMutation(
         applied: result.ok,
         ...result.batch,
         ...(positions ? { positions, revision: result.queue.revision } : {}),
+        ...(skipped.length ? { skipped } : {}),
         conflict: result.conflict,
         queue: decorateQueue(workspace_key, /** @type {any} */ (result.queue))
       })
@@ -8026,17 +8173,23 @@ export async function handleWorkerQueueReplan(ws, req) {
   const stale = [];
   /** @type {{blocker:string,blockee:string}[]} */
   const edges = [];
+  /** @type {Map<string,string>} */
+  const dropped = new Map();
   for (const id of changed) {
-    const admission = await checkWorkerQueueAdmission(key, id, automatic);
-    if (
-      !admission.ok ||
-      (automatic &&
-        p.chosen.includes(id) &&
-        (registrationRefusal(admission, id) ||
-          (!available.has(id) &&
-            (admission.issue?.id !== id ||
-              admission.issue?.status !== 'open'))))
-    ) {
+    /** @type {import('../worker/admission.js').AdmissionResult} */
+    const admission = automatic
+      ? await checkWorkerQueueAdmission(key, id, true).catch((err) => {
+          log('replan admission read for %s failed: %o', id, err);
+          return { ok: false, reason: /** @type {const} */ ('git_error') };
+        })
+      : await checkWorkerQueueAdmission(key, id, false);
+    if (automatic) {
+      const reason = replanDropReason(id, admission, p.chosen, available);
+      if (reason) {
+        dropped.set(id, reason);
+        continue;
+      }
+    } else if (!admission.ok) {
       refuse();
       return;
     }
@@ -8067,7 +8220,18 @@ export async function handleWorkerQueueReplan(ws, req) {
     queue.placement_waiting_status,
     strategy
   );
+  // A defer settled while the admissions were read wins over this request,
+  // also for a bead that passed while another one was left out (UI-rj2g).
+  const raw = snapshot();
+  const deferred =
+    automatic &&
+    [...changed].some(
+      (id) =>
+        revisionOf(p) <= (raw.followup_invalid_through[id] ?? -1) ||
+        revisionOf(p) <= (raw.placement_batches?.invalid_through?.[id] ?? -1)
+    );
   if (
+    deferred ||
     !matches() ||
     (!automatic &&
       (!queue.placement_status ||
@@ -8079,6 +8243,19 @@ export async function handleWorkerQueueReplan(ws, req) {
         )))
   ) {
     refuse();
+    return;
+  }
+  const skipped = [...dropped].map(([id, reason]) => ({ id, reason }));
+  if (dropped.size && dropped.size === changed.size) {
+    replyMutation(
+      ws,
+      req,
+      key,
+      { ok: false, conflict: false, queue: snapshot() },
+      false,
+      undefined,
+      skipped
+    );
     return;
   }
   const waiting = Object.keys(movablePositions(queue));
@@ -8106,54 +8283,73 @@ export async function handleWorkerQueueReplan(ws, req) {
     refuse();
     return;
   }
-  const plan = (automatic ? registrationPlan : computePlacement)({
-    mode: 'replan',
-    placement_strategy: strategy,
-    queue,
-    relations: queue.placement_relations,
-    chosen: p.chosen,
-    display_order: p.display_order,
-    priority: placementPriority(key, queue),
-    pins: p.pins
-  });
-  const layout = automatic ? plan.layout : p.layout;
-  if (
-    plan.blocked ||
-    (!automatic && canonicalJson(plan.layout) !== canonicalJson(p.layout)) ||
-    (automatic &&
-      !validateAutomaticLayout(
-        key,
-        queue,
-        plan,
-        p.layout,
-        edges,
+  const plan = automatic
+    ? automaticReplan(key, snapshot(), queue, {
+        selection: { ...p, placement_strategy: strategy },
         changed,
+        dropped,
+        edges,
         waits
-      ))
+      })
+    : computePlacement({
+        mode: 'replan',
+        placement_strategy: strategy,
+        queue,
+        relations: queue.placement_relations,
+        chosen: p.chosen,
+        display_order: p.display_order,
+        priority: placementPriority(key, queue),
+        pins: p.pins
+      });
+  if (
+    !plan ||
+    plan.blocked ||
+    (!automatic && canonicalJson(plan.layout) !== canonicalJson(p.layout))
   ) {
     refuse();
     return;
   }
+  const layout = automatic
+    ? /** @type {Record<string,string[]>} */ (plan.layout)
+    : p.layout;
+  /**
+   * The actual seats to report. A passed waiting bead the recalculation left
+   * in its seat is not in the plan's order, so its seat is added here.
+   *
+   * @param {import('../worker/queue-store.js').Queue} next
+   */
+  const seats = (next) => {
+    const positions = replanPositions(next, plan);
+    for (const id of dropped.size ? changed : []) {
+      const seat =
+        !dropped.has(id) &&
+        !positions.some((position) => position.bead_id === id) &&
+        registeredPosition(next, id);
+      if (seat) {
+        positions.push(seat);
+      }
+    }
+    return positions;
+  };
   if (canonicalJson(before) === canonicalJson(layout)) {
-    if (strategy !== queue.placement_strategy) {
-      replyMutation(
-        ws,
-        req,
-        key,
-        queueStore().setPlacementStrategy(key, {
+    const save = strategy !== queue.placement_strategy;
+    /** @type {import('../worker/queue-store.js').QueueOpResult} */
+    const kept = save
+      ? queueStore().setPlacementStrategy(key, {
           placement_strategy: strategy,
           expected_revision: queue.revision
         })
-      );
-    } else {
-      replyMutation(
-        ws,
-        req,
-        key,
-        { ok: true, conflict: false, queue: snapshot() },
-        false
-      );
-    }
+      : { ok: true, conflict: false, queue: snapshot() };
+    const partial = kept.ok && dropped.size > 0;
+    replyMutation(
+      ws,
+      req,
+      key,
+      kept,
+      save,
+      partial ? seats(kept.queue) : undefined,
+      partial ? skipped : []
+    );
     return;
   }
   const result = queueStore().replan(key, {
@@ -8171,7 +8367,8 @@ export async function handleWorkerQueueReplan(ws, req) {
     key,
     result,
     true,
-    automatic && result.ok ? replanPositions(result.queue, plan) : undefined
+    automatic && result.ok ? seats(result.queue) : undefined,
+    result.ok ? skipped : []
   );
   if (result.ok) {
     void tickWorkerQueue(key).catch((err) => log('tick after replan: %o', err));
@@ -8206,62 +8403,111 @@ function validateAutomaticLayout(
   );
 }
 
-/** @param {string} key
+/**
+ * Plan an automatic replan on the latest queue and recheck it. When beads were
+ * dropped the sent layout no longer applies, so the seats the server computes
+ * for the rest take its place as the reference (UI-rj2g).
+ *
+ * @param {string} key
  * @param {import('../worker/queue-store.js').Queue} snapshot
- * @param {Extract<import('../worker/queue-placement-batch-records.js').Selection,{mode:'replan'}>} input
- * @param {{blocker:string,blockee:string}[]} edges
- * @param {import('../worker/admission.js').AdmissionResult[]} admissions
- * @param {{blocker:string,blockee:string}[]} [waits] */
-export function checkedBatchReplan(
+ * @param {any} queue - The decorated snapshot.
+ * @param {{selection:Pick<ReplanSelection,'chosen'|'unchecked'|'display_order'|'layout'|'pins'|'placement_strategy'>,changed:Set<string>,dropped:ReadonlyMap<string,string>,edges:{blocker:string,blockee:string}[],waits:{blocker:string,blockee:string}[]}} input
+ * @returns {import('../../app/utils/placement/compute.js').PlacementPlan|null}
+ */
+function automaticReplan(
   key,
   snapshot,
-  input,
-  edges,
-  admissions,
-  waits = []
+  queue,
+  { selection, changed, dropped, edges, waits }
 ) {
-  if (!validReplanSelection(snapshot, input)) {
+  const kept = dropped.size
+    ? reduceReplan(snapshot, selection, changed, dropped)
+    : selection;
+  const plan = registrationPlan({
+    mode: 'replan',
+    queue,
+    chosen: kept.chosen,
+    display_order: kept.display_order,
+    placement_strategy: kept.placement_strategy,
+    relations: queue.placement_relations,
+    priority: placementPriority(key, queue),
+    pins: /** @type {any} */ (kept.pins)
+  });
+  // Copied, because the final check reorders the plan's own layout.
+  const proposed = dropped.size
+    ? /** @type {Record<string,string[]>} */ (structuredClone(plan.layout))
+    : kept.layout;
+  if (
+    dropped.size &&
+    !validReplanSelection(snapshot, { ...kept, layout: proposed })
+  ) {
     return null;
   }
+  const passed = new Set([...changed].filter((id) => !dropped.has(id)));
+  return validateAutomaticLayout(
+    key,
+    queue,
+    plan,
+    proposed,
+    edges,
+    passed,
+    waits
+  )
+    ? plan
+    : null;
+}
+
+/**
+ * The beads a batch replan leaves out, with each one's own reason.
+ *
+ * @param {string} key
+ * @param {import('../worker/queue-store.js').Queue} snapshot
+ * @param {ReplanSelection} input
+ * @param {Set<string>} changed
+ * @param {Map<string,import('../worker/admission.js').AdmissionResult>} admissions
+ */
+export function batchReplanDrops(key, snapshot, input, changed, admissions) {
   const available = new Set(
     runnableRows(key, snapshot)
       .filter(isPlaceableCandidate)
       .map((row) => row.bead_id)
   );
-  if (
-    input.chosen.some(
-      (id) =>
-        !available.has(id) &&
-        !admissions.some(
-          (a) => a.issue?.id === id && a.issue?.status === 'open'
-        )
-    )
-  ) {
-    return null;
+  /** @type {Map<string,string>} */
+  const dropped = new Map();
+  for (const [id, admission] of admissions) {
+    const reason =
+      changed.has(id) &&
+      replanDropReason(id, admission, input.chosen, available);
+    if (reason) {
+      dropped.set(id, reason);
+    }
   }
-  const changed = replanChanges(waitingLayout(snapshot), input);
-  const queue = /** @type {any} */ (decorateQueue(key, snapshot));
-  const plan = registrationPlan({
-    mode: 'replan',
-    queue,
-    chosen: input.chosen,
-    display_order: input.display_order,
-    placement_strategy: input.placement_strategy,
-    relations: queue.placement_relations,
-    priority: placementPriority(key, queue),
-    pins: /** @type {any} */ (input.pins)
-  });
-  return validateAutomaticLayout(
-    key,
-    queue,
-    plan,
-    input.layout,
-    edges,
+  return dropped;
+}
+
+/** @param {string} key
+ * @param {import('../worker/queue-store.js').Queue} snapshot
+ * @param {ReplanSelection} input
+ * @param {Set<string>} changed
+ * @param {ReadonlyMap<string,string>} dropped
+ * @param {{blocker:string,blockee:string}[]} edges
+ * @param {{blocker:string,blockee:string}[]} waits */
+export function checkedBatchReplan(
+  key,
+  snapshot,
+  input,
+  changed,
+  dropped,
+  edges,
+  waits
+) {
+  return automaticReplan(key, snapshot, decorateQueue(key, snapshot), {
+    selection: input,
     changed,
+    dropped,
+    edges,
     waits
-  )
-    ? plan
-    : null;
+  });
 }
 
 /**
@@ -8601,6 +8847,37 @@ export function handleWorkerRepoOpsAutoResolve(ws, req) {
         expected_revision: revisionOf(p)
       })
     );
+  }
+}
+
+/**
+ * Handle `worker-queue-set-spec-authoring-auto-open`: whether this workspace
+ * opens the spec windows of its own prerequisites and follow-ups by itself.
+ * Coming on opens what it kept closed, after the reply.
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export function handleWorkerSpecAuthoringAutoOpen(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (typeof p.enabled !== 'boolean') {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'enabled must be boolean'))
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const opened = specAuthoringOpensAutomatically(queueStore().snapshot(key));
+  const result = queueStore().setSpecAuthoringAutoOpen(key, {
+    enabled: p.enabled,
+    expected_revision: revisionOf(p)
+  });
+  replyMutation(ws, req, key, result);
+  if (result.ok && p.enabled && !opened) {
+    void reopenWorkerSpecAuthoring(key);
   }
 }
 

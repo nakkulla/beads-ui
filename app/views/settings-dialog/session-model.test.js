@@ -239,17 +239,18 @@ describe('session key lists', () => {
   });
 
   test('drops impl_dispatch from the workspace kv keys', () => {
-    expect(WORKSPACE_KV_KEYS).toHaveLength(43);
+    expect(WORKSPACE_KV_KEYS).toHaveLength(44);
 
     expect(WORKSPACE_KV_KEYS).not.toContain('impl_dispatch');
   });
 
   test('mirrors the quick_fix kv block after the per-bead keys', () => {
-    expect(WORKSPACE_KV_KEYS.slice(-11)).toEqual([
+    expect(WORKSPACE_KV_KEYS.slice(-12)).toEqual([
       ...QUICK_FIX_KV_KEYS,
       'base_sync_accept_local_commits',
       'side_agent',
-      'authoring_auto_placement'
+      'authoring_auto_placement',
+      'followup_auto_placement'
     ]);
   });
 
@@ -258,7 +259,8 @@ describe('session key lists', () => {
       'bdui_url',
       'base_sync_accept_local_commits',
       'side_agent',
-      'authoring_auto_placement'
+      'authoring_auto_placement',
+      'followup_auto_placement'
     ]) {
       expect(GENERAL_PRESET_KEYS).not.toContain(key);
       expect(GENERAL_PRESET_KV_KEYS).not.toContain(key);
@@ -695,7 +697,8 @@ describe('buildPresetDiff', () => {
       ...QUICK_FIX_KV_KEYS,
       'base_sync_accept_local_commits',
       'side_agent',
-      'authoring_auto_placement'
+      'authoring_auto_placement',
+      'followup_auto_placement'
     ]);
   });
 
@@ -960,6 +963,25 @@ describe('buildSessionDefaultsPatch', () => {
 
     expect(patch).toEqual({ authoring_auto_placement: expected });
   });
+
+  test.each([
+    [{}, { followup_auto_placement: false }, false],
+    [
+      { followup_auto_placement: false },
+      { followup_auto_placement: true },
+      null
+    ]
+  ])(
+    'changes small follow-up placement from %j to %j',
+    (before, after, expected) => {
+      const baseline = adoptSessionDefaultValues(before);
+      const draft = adoptSessionDefaultValues(after);
+
+      const patch = buildSessionDefaultsPatch(baseline, draft);
+
+      expect(patch).toEqual({ followup_auto_placement: expected });
+    }
+  );
 
   test('sends the checked bool key as a JSON boolean, not the draft marker', () => {
     const patch = buildSessionDefaultsPatch(

@@ -99,7 +99,8 @@ const SESSION_DEFAULT_FORMATS = {};
  */
 export const SESSION_DEFAULT_BOOLEAN_KEYS = [
   'base_sync_accept_local_commits',
-  'authoring_auto_placement'
+  'authoring_auto_placement',
+  'followup_auto_placement'
 ];
 
 /**

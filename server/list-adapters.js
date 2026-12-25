@@ -281,6 +281,7 @@ async function projectResult(spec, options, snapshot_result) {
     options.cwd
   );
   items = attachPlanGroups(items, snapshot_result.snapshot);
+  items = attachBeadOrigins(items, snapshot_result.snapshot, options.cwd);
   /** @type {FetchListResultSuccess} */
   const result = {
     ok: true,
@@ -648,6 +649,7 @@ function projectBlockedIssues(snapshot, root_dir) {
  * @typedef {{ released_by: ReleasedBlocker[], last_released_at: number }} ReleaseInfo
  * @typedef {{ count: number, ids: string[], root_dirs?: Record<string, string> }} DependentsInfo
  * @typedef {{ id: string, root_dir: string, predecessor?: true, released_at?: number, dependent?: true, discovered?: true }} DoneRelation
+ * @typedef {{ kind: 'prerequisite'|'followup', source_id: string }} BeadOrigin
  * @typedef {{ root_dir: string, snapshot: WorkspaceSnapshot }} PeerSnapshot
  * @typedef {{ snapshot: WorkspaceSnapshot, root_dir: string, self_prefix: string | null, owner_by_prefix: Map<string, string>, peer_snapshots: PeerSnapshot[], peer_snapshots_complete: boolean }} DecorationContext
  */
@@ -974,6 +976,115 @@ export function doneRelations(context, worker_done) {
     }
   }
   return out;
+}
+
+/** @type {WeakMap<object, Map<string, string[]>>} */
+const discovered_sources_by_snapshot = new WeakMap();
+
+/**
+ * Issue id to every `discovered-from` source, for one workspace generation.
+ *
+ * @param {WorkspaceSnapshot} snapshot
+ * @returns {Map<string, string[]>}
+ */
+function discoveredSourcesOf(snapshot) {
+  const cached = discovered_sources_by_snapshot.get(snapshot);
+  if (cached) {
+    return cached;
+  }
+  /** @type {Map<string, string[]>} */
+  const index = new Map();
+  for (const [source_id, edges] of snapshot.edges_in || []) {
+    for (const edge of edges) {
+      if (edge.type === 'discovered-from') {
+        index.set(edge.issue_id, [
+          ...(index.get(edge.issue_id) || []),
+          source_id
+        ]);
+      }
+    }
+  }
+  discovered_sources_by_snapshot.set(snapshot, index);
+  return index;
+}
+
+/**
+ * Whether an issue found during other work is that work's prerequisite or its
+ * follow-up. The one judge of both words, for every lane of both tabs.
+ *
+ * It is a prerequisite when any of its sources is, or was, blocked by it: the
+ * `blocks` edge stays after the blocker closes. A source whose own repository
+ * cannot be read says nothing, so then only a confirmed prerequisite is told.
+ * Members of one shared spec or plan 묶음 already carry a group chip, so what
+ * they found in each other is not told here.
+ *
+ * @param {string} issue_id
+ * @param {DecorationContext} context
+ * @returns {BeadOrigin | null} Null when there is nothing to say.
+ */
+export function beadOriginFor(issue_id, context) {
+  const group = planGroupIndexFor(context.snapshot).get(issue_id);
+  if (
+    !group &&
+    Object.hasOwn(
+      context.snapshot.id_index.get(issue_id)?.metadata || {},
+      'shared_spec'
+    )
+  ) {
+    return null;
+  }
+  const mates = new Set(group?.members.map((member) => member.id));
+  const sources = (
+    discoveredSourcesOf(context.snapshot).get(issue_id) || []
+  ).filter((source_id) => !mates.has(source_id));
+  let readable = sources.length > 0;
+  for (const source_id of sources) {
+    const owners = [context, ...context.peer_snapshots].filter(({ snapshot }) =>
+      snapshot.id_index.has(source_id)
+    );
+    if (owners.length !== 1) {
+      readable = false;
+    } else if (
+      blocksIndexOf(owners[0].snapshot, 'blocks_out')
+        .get(source_id)
+        ?.includes(issue_id)
+    ) {
+      return { kind: 'prerequisite', source_id };
+    }
+  }
+  return readable ? { kind: 'followup', source_id: sources[0] } : null;
+}
+
+/**
+ * Attach {@link beadOriginFor} to list rows. An edge added to a source leaves
+ * this row's own timestamps alone, so the verdict joins the delta fingerprint.
+ *
+ * @param {NormalizedIssue[]} items
+ * @param {WorkspaceSnapshot} snapshot
+ * @param {string | undefined} root_dir
+ * @returns {NormalizedIssue[]}
+ */
+function attachBeadOrigins(items, snapshot, root_dir) {
+  if (discoveredSourcesOf(snapshot).size === 0) {
+    return items;
+  }
+  const context = createDecorationContext(snapshot, root_dir);
+  return items.map((item) => {
+    const bead_origin = beadOriginFor(item.id, context);
+    if (!bead_origin) {
+      return item;
+    }
+    return {
+      ...item,
+      bead_origin,
+      decoration_rev: [
+        typeof item.decoration_rev === 'string' ? item.decoration_rev : '',
+        `bead_origin=${bead_origin.kind}:${bead_origin.source_id}`
+      ]
+        .filter((part) => part.length > 0)
+        .join(DECORATION_FIELD_SEPARATOR)
+    };
+  });
 }
 
 /**

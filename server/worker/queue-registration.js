@@ -322,6 +322,67 @@ export function validReplanSelection(queue, payload) {
 }
 
 /**
+ * Why an automatic replan leaves a changed bead out, or null to keep it. Only
+ * a new bead must also be an open one this workspace can register.
+ *
+ * @param {string} id
+ * @param {AdmissionResult} admission
+ * @param {string[]} chosen
+ * @param {Set<string>} available - Candidates this workspace offers now.
+ * @returns {string|null}
+ */
+export function replanDropReason(id, admission, chosen, available) {
+  if (!admission.ok) {
+    return admission.reason || 'git_error';
+  }
+  if (!chosen.includes(id)) {
+    return null;
+  }
+  const { issue } = admission;
+  return (
+    registrationRefusal(admission, id) ||
+    (available.has(id) || (issue?.id === id && issue?.status === 'open')
+      ? null
+      : 'issue_not_open')
+  );
+}
+
+/**
+ * The selection left when the server treats failed beads like unchecked ones.
+ * A waiting row the proposal did not move is held too: its admission was never
+ * read, so the recalculation must not move it (UI-rj2g).
+ *
+ * @template {{chosen:string[],unchecked:string[],pins:Record<string,{lane:string,index:number}>}} T
+ * @param {Queue} queue
+ * @param {T} selection
+ * @param {Set<string>} changed - Beads the original proposal seats or moves.
+ * @param {ReadonlyMap<string,string>} dropped
+ * @returns {T}
+ */
+export function reduceReplan(queue, selection, changed, dropped) {
+  const pins = {
+    ...selection.pins,
+    ...Object.fromEntries(
+      Object.entries(movablePositions(queue)).filter(
+        ([id]) => dropped.has(id) || !changed.has(id)
+      )
+    )
+  };
+  return {
+    ...selection,
+    chosen: selection.chosen.filter((id) => !dropped.has(id)),
+    unchecked: [
+      ...new Set([
+        ...selection.unchecked,
+        ...selection.chosen.filter((id) => dropped.has(id)),
+        ...Object.keys(pins)
+      ])
+    ],
+    pins
+  };
+}
+
+/**
  * Recheck the destination of every incumbent. Without current material it
  * may stay in its original seat. It cannot move to a third, unselected seat.
  *

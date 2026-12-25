@@ -362,7 +362,7 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
   });
 
   test('drops impl_dispatch from the workspace kv list', () => {
-    expect(WORKSPACE_KV_KEYS).toHaveLength(43);
+    expect(WORKSPACE_KV_KEYS).toHaveLength(44);
 
     expect(WORKSPACE_KV_KEYS).toEqual([
       'workflow_mode',
@@ -390,7 +390,8 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
       'quick_fix_impl_review_speed',
       'base_sync_accept_local_commits',
       'side_agent',
-      'authoring_auto_placement'
+      'authoring_auto_placement',
+      'followup_auto_placement'
     ]);
   });
 
@@ -410,7 +411,8 @@ describe('worker/exec-enums static vocabularies (dotfiles-mqcj)', () => {
       ...QUICK_FIX_KV_KEYS,
       'base_sync_accept_local_commits',
       'side_agent',
-      'authoring_auto_placement'
+      'authoring_auto_placement',
+      'followup_auto_placement'
     ]);
   });
 

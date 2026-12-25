@@ -40,6 +40,7 @@ import {
   createFailureConversationLauncher,
   createResolveSession
 } from './resolve-session.js';
+import { specAuthoringEvidence } from './spec-authoring.js';
 import { beadTimelinePath, queueFilePath } from './state-paths.js';
 import { humanResumeOf } from './wait-judgment.js';
 import * as deliveries from './worker-delivery.js';
@@ -5042,5 +5043,70 @@ describe('an action chosen in an issue thread (UI-n22x)', () => {
         expect(issue.ask(data)?.accepted).toBe(accepted);
       }
     );
+  });
+});
+
+describe('the prerequisites a window keeps while it waits', () => {
+  /** Waiting on a prerequisite, with the list the regular check wrote. */
+  async function keeping() {
+    const w = await stopped('prerequisite', [], {
+      recoveryReady: async () => true
+    });
+    w.store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: {
+        prerequisite_wait: {
+          stop_id: w.stop(),
+          blockers: [{ id: 'UI-9', rig: null, status: 'open' }]
+        }
+      }
+    });
+    return {
+      ...w,
+      waits: () =>
+        specAuthoringEvidence(ROOT, createQueueStore().snapshot(ROOT)).flatMap(
+          (entry) => entry.blockers.map((blocker) => blocker.id)
+        )
+    };
+  }
+
+  test('survive the saves of the window record and a restart', async () => {
+    const w = await keeping();
+    w.current.cursor = 90;
+
+    await w.observe({});
+
+    expect(w.waits()).toEqual(['UI-9']);
+  });
+
+  test('stop counting while a person holds the window paused', async () => {
+    const w = await keeping();
+
+    await w.observe({ pause: true });
+
+    expect(w.waits()).toEqual([]);
+  });
+
+  test('stop counting once the window goes on', async () => {
+    const w = await keeping();
+
+    await w.observe({ handoff: 'prerequisite:t1' });
+
+    expect(w.inspect().phase).toBe('work');
+    expect(w.waits()).toEqual([]);
+  });
+
+  test('stay out of the next wait on another prerequisite', async () => {
+    const w = await keeping();
+    await w.observe({ handoff: 'prerequisite:t1' });
+
+    await w.stopAgain('t2');
+
+    expect(w.requests).toHaveLength(1);
+    expect(w.inspect()).toMatchObject({
+      phase: 'waiting',
+      wait: 'prerequisite'
+    });
+    expect(w.waits()).toEqual([]);
   });
 });

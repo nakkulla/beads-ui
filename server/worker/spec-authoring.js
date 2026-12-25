@@ -2,8 +2,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { activeAttemptStates } from '../../app/utils/active-attempts.js';
 import { workerLabels } from '../../app/utils/worker-eligibility.js';
-import { runBdJsonProjected, runShell } from '../bd.js';
+import { kvGetJson, runBdJsonProjected, runShell } from '../bd.js';
 import { DEFAULT_INQUIRY_TMUX_SESSION, getConfig } from '../config.js';
 import {
   conversationAutoLaunchEnabled,
@@ -12,6 +13,10 @@ import {
 } from '../conversation-settings.js';
 import { planGroupForPath } from '../list-adapters.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
+import {
+  SESSION_DEFAULTS_KV_KEY,
+  normalizeSessionDefaults
+} from '../session-defaults.js';
 import { resolveSpecEvidence } from '../spec-id.js';
 import {
   classifyPlanReviewRecord,
@@ -31,6 +36,7 @@ import { createLockManager } from './locks.js';
 import { usesThreads } from './notice-owner.js';
 import { createNotifier } from './notify.js';
 import { emitQueueChanged } from './queue-events.js';
+import { specOpeningRefused } from './queue-store.js';
 import { agyConversationArgs } from './runner/agy.js';
 import { UNKNOWN_RUNNER } from './runner/index.js';
 import { launchOnActiveLogin } from './session-launch-accounts.js';
@@ -44,7 +50,7 @@ import {
 
 const LONG_WAIT_LABEL = 'long-wait';
 
-/** @typedef {{ workspace: string, bead_id: string, blockers: any[], attempt: any|null }} SpecEvidence */
+/** @typedef {{ workspace: string, bead_id: string, blockers: any[], attempt: any|null, tool_fix_id?: string }} SpecEvidence */
 /** @typedef {'spec_needed'} SpecAuthoringState */
 /** @typedef {{ issue: any, queue: any, ready: boolean|null, root: string|null }} AuthoringInput */
 /** @typedef {Pick<import('./queue-store.js').Attempt, 'attempt_id'|'bead_id'|'repo'|'started_at'|'finished_at'>} SourceAttempt */
@@ -236,7 +242,27 @@ function queuedIds(queue) {
 }
 
 /**
- * Fold both contract evidence points onto each currently queued original.
+ * What an original that kept its window still waits for. The list outlives the
+ * wait it was read for, so it counts only at the stop the window waits at now.
+ *
+ * @param {any} attempt - The original's latest attempt.
+ * @returns {any[]}
+ */
+function keptWaitBlockers(attempt) {
+  const continuity = attempt?.continuity;
+  return attempt?.status === 'running' &&
+    !attempt.withdrawn &&
+    continuity?.phase === 'waiting' &&
+    continuity.wait === 'prerequisite' &&
+    !!continuity.stop_id &&
+    attempt.prerequisite_wait?.stop_id === continuity.stop_id
+    ? attempt.prerequisite_wait.blockers
+    : [];
+}
+
+/**
+ * Fold every evidence point onto its original: both contract points of a
+ * queued one, and the list an original waiting in its own window keeps.
  *
  * @param {string} workspace
  * @param {any} queue
@@ -244,14 +270,19 @@ function queuedIds(queue) {
  */
 export function specAuthoringEvidence(workspace, queue) {
   const latest = latestImplementationSources(queue.attempts || {});
+  const queued = queuedIds(queue);
   /** @type {SpecEvidence[]} */
   const evidence = [];
-  for (const bead_id of queuedIds(queue)) {
+  for (const bead_id of new Set([...queued, ...latest.keys()])) {
     const attempt = latest.get(bead_id);
+    const kept = keptWaitBlockers(attempt);
     const waiting =
-      attempt?.status === 'waiting' && attempt.cause === 'prerequisite_unmet';
-    const admission = queue.admission?.[bead_id];
+      queued.has(bead_id) &&
+      attempt?.status === 'waiting' &&
+      attempt.cause === 'prerequisite_unmet';
+    const admission = queued.has(bead_id) ? queue.admission?.[bead_id] : null;
     const blockers = [
+      ...kept,
       ...(waiting ? attempt.cause_detail?.blockers || [] : []),
       ...(admission?.reason === 'prerequisite_unmet'
         ? admission.blockers || []
@@ -260,15 +291,48 @@ export function specAuthoringEvidence(workspace, queue) {
       (blocker) => typeof blocker?.id === 'string' && blocker.id.length > 0
     );
     if (blockers.length > 0) {
+      const tool_fix_id = attempt?.cause_detail?.tool_fix_id;
       evidence.push({
         workspace,
         bead_id,
         blockers,
-        attempt: waiting ? attempt : null
+        attempt: waiting || kept.length > 0 ? attempt : null,
+        ...(typeof tool_fix_id === 'string' ? { tool_fix_id } : {})
       });
     }
   }
   return evidence;
+}
+
+/**
+ * Whether this queue's own workspace opens the spec windows of its
+ * prerequisites and follow-ups by itself. It is a queue value rather than the
+ * server-wide conversation switch because each repository decides for the
+ * issues registered in it; nobody but this server reads it. A repository that
+ * never chose follows the installation's setting.
+ *
+ * @param {{ spec_authoring_auto_open?: boolean }} queue
+ * @param {any} [config]
+ * @returns {boolean}
+ */
+export function specAuthoringOpensAutomatically(queue, config = getConfig()) {
+  return (
+    queue.spec_authoring_auto_open ??
+    config?.worker_direction_inquiry?.enabled === true
+  );
+}
+
+/**
+ * The switch as every screen reads it: what the workspace chose (null when it
+ * never did) beside what applies now.
+ *
+ * @param {{ spec_authoring_auto_open?: boolean }} queue
+ */
+export function specAuthoringSwitch(queue) {
+  return {
+    spec_authoring_auto_open: queue.spec_authoring_auto_open ?? null,
+    spec_authoring_auto_open_effective: specAuthoringOpensAutomatically(queue)
+  };
 }
 
 /**
@@ -284,21 +348,67 @@ export function specAuthoringState(input) {
 }
 
 /**
- * @param {AuthoringInput} input
+ * Open work that is neither deferred nor a gate.
+ *
+ * @param {any} issue
  */
-function availableForAuthoring({ issue, queue, ready, root }) {
+function isOpenWork(issue) {
   if (
-    !root ||
-    !issue ||
-    sharedMarked(issue.metadata) ||
-    issue.status !== 'open' ||
+    issue?.status !== 'open' ||
     issue.is_gate === true ||
     issue.issue_type === 'gate'
   ) {
     return false;
   }
   const defer = issue.defer ?? issue.defer_until;
-  if (defer !== undefined && defer !== null && defer !== '') {
+  return defer === undefined || defer === null || defer === '';
+}
+
+/**
+ * A quick_fix that could go into the queue as it is. `awaiting_user` holds a
+ * follow-up back wherever its placement is shown, so it does here too.
+ *
+ * @param {any} issue
+ */
+function isPlaceable(issue) {
+  return (
+    isOpenWork(issue) &&
+    issue.metadata?.route === 'quick_fix' &&
+    !Object.hasOwn(issue.metadata, 'awaiting_user')
+  );
+}
+
+/**
+ * Whether the owner's queue has nothing under way for this Bead: no seat, no
+ * run, no PR, no accepted placement still being finished, and no conversation.
+ *
+ * @param {any} queue
+ * @param {string} bead_id
+ */
+function isUnplaced(queue, bead_id) {
+  const relates = (/** @type {any} */ row) => row.bead_id === bead_id;
+  const done_at = new Map(
+    (queue.done || []).map((/** @type {any} */ row) => [
+      row.bead_id,
+      row.added_at
+    ])
+  );
+  return (
+    !queuedIds(queue).has(bead_id) &&
+    !(queue.pr_wait || []).some(relates) &&
+    !activeAttemptStates(queue.attempts || {}, done_at).winners.has(bead_id) &&
+    queue.followup_requests?.[bead_id]?.state !== 'pending' &&
+    !Object.values(queue.interactive_sessions || {}).some(
+      (session) => relates(session) && session.settled_at == null
+    )
+  );
+}
+
+/**
+ * @param {AuthoringInput} input
+ */
+function availableForAuthoring({ issue, queue, ready, root }) {
+  if (!root || !isOpenWork(issue) || sharedMarked(issue.metadata)) {
     return false;
   }
   if (
@@ -447,62 +557,89 @@ export function specDraftInProgress(issue, now_ms) {
 }
 
 /**
- * Live projections are derived from observed issue rows and dependency proofs;
- * absence of a row or its owner yields no badge or button.
- *
- * @param {{ workspace: string, roots: string[], snapshot: (root: string) => any, issue: (root: string, id: string) => any, ready: (root: string, id: string) => boolean|null, owner: (workspace: string, blocker: any) => string|null, followups?: Iterable<any>, sessionDiscord?: SessionDiscord }} input
- * @returns {Record<string, any[]>}
+ * @typedef {{ bead_id: string, root_dir: string, originals: Array<{ bead_id: string, root_dir: string }> }} DirectPlacement
+ * A prerequisite only a person will queue, with the work that waits for it.
+ * @typedef {{ workspace: string, roots: string[], snapshot: (root: string) => any, issue: (root: string, id: string) => any, owner: (workspace: string, blocker: any) => string|null }} ProjectionInput
  */
-export function projectSpecAuthoring(input) {
-  /** @type {Record<string, any[]>} */
-  const out = {};
+
+/**
+ * Every prerequisite an original of a registered repository waits for now,
+ * with the queue of the repository that owns the prerequisite.
+ *
+ * @param {ProjectionInput} input
+ */
+function* projectedPrerequisites(input) {
   for (const root of new Set([input.workspace, ...input.roots])) {
     const queue = input.snapshot(root);
     for (const evidence of specAuthoringEvidence(root, queue)) {
       for (const blocker of evidence.blockers) {
         const owner = input.owner(root, blocker);
-        if (!owner) {
-          continue;
-        }
-        const target_queue = input.snapshot(owner);
-        const state = specAuthoringState({
-          issue: input.issue(owner, blocker.id),
-          queue: target_queue,
-          ready: input.ready(owner, blocker.id),
-          root: owner,
-          blocks: true
-        });
-        if (!state) {
-          continue;
-        }
-        const target = {
-          ...projectTarget(
-            owner,
-            blocker.id,
-            target_queue,
-            input.sessionDiscord
-          ),
-          state
-        };
-        const add = (/** @type {string} */ id) => {
-          const entries = (out[id] ||= []);
-          if (
-            !entries.some(
-              (entry) =>
-                entry.bead_id === target.bead_id && entry.root_dir === owner
-            )
-          ) {
-            entries.push(target);
-          }
-        };
-        if (owner === input.workspace) {
-          add(blocker.id);
-        }
-        if (root === input.workspace) {
-          add(evidence.bead_id);
+        if (owner) {
+          yield { evidence, blocker, owner, queue: input.snapshot(owner) };
         }
       }
     }
+  }
+}
+
+/**
+ * File one projected prerequisite under every card of this workspace it
+ * concerns: its own and the original's.
+ *
+ * @param {Record<string, any[]>} out
+ * @param {string} workspace
+ * @param {{ bead_id: string, root_dir: string }} target
+ * @param {SpecEvidence} evidence
+ */
+function fileTarget(out, workspace, target, evidence) {
+  for (const id of [
+    ...(target.root_dir === workspace ? [target.bead_id] : []),
+    ...(evidence.workspace === workspace ? [evidence.bead_id] : [])
+  ]) {
+    const entries = (out[id] ||= []);
+    if (
+      !entries.some(
+        (entry) =>
+          entry.bead_id === target.bead_id && entry.root_dir === target.root_dir
+      )
+    ) {
+      entries.push(target);
+    }
+  }
+}
+
+/**
+ * Live projections are derived from observed issue rows and dependency proofs;
+ * absence of a row or its owner yields no badge or button.
+ *
+ * @param {ProjectionInput & { ready: (root: string, id: string) => boolean|null, followups?: Iterable<any>, sessionDiscord?: SessionDiscord }} input
+ * @returns {Record<string, any[]>}
+ */
+export function projectSpecAuthoring(input) {
+  /** @type {Record<string, any[]>} */
+  const out = {};
+  for (const prerequisite of projectedPrerequisites(input)) {
+    const { evidence, blocker, owner } = prerequisite;
+    const state = specAuthoringState({
+      issue: input.issue(owner, blocker.id),
+      queue: prerequisite.queue,
+      ready: input.ready(owner, blocker.id),
+      root: owner,
+      blocks: true
+    });
+    if (!state) {
+      continue;
+    }
+    const target = {
+      ...projectTarget(
+        owner,
+        blocker.id,
+        prerequisite.queue,
+        input.sessionDiscord
+      ),
+      state
+    };
+    fileTarget(out, input.workspace, target, evidence);
   }
   const queue = input.snapshot(input.workspace);
   for (const issue of input.followups || []) {
@@ -522,6 +659,53 @@ export function projectSpecAuthoring(input) {
         projectTarget(input.workspace, issue.id, queue)
       );
     }
+  }
+  return out;
+}
+
+/**
+ * The prerequisites a person was told to queue and that still have no place.
+ * The setting is not asked again: turning it back on queues nothing that was
+ * already left behind.
+ *
+ * @param {ProjectionInput} input
+ * @returns {Record<string, DirectPlacement[]>}
+ */
+export function projectDirectPlacement(input) {
+  /** @type {Record<string, DirectPlacement[]>} */
+  const out = {};
+  /** @type {Map<string, DirectPlacement>} */
+  const targets = new Map();
+  for (const prerequisite of projectedPrerequisites(input)) {
+    const { evidence, blocker, owner, queue } = prerequisite;
+    if (
+      !Object.hasOwn(queue.direct_placement_notices || {}, blocker.id) ||
+      !isUnplaced(queue, blocker.id) ||
+      !isPlaceable(input.issue(owner, blocker.id))
+    ) {
+      continue;
+    }
+    const key = `${owner}\0${blocker.id}`;
+    /** @type {DirectPlacement} */
+    const target = targets.get(key) || {
+      bead_id: blocker.id,
+      root_dir: owner,
+      originals: []
+    };
+    targets.set(key, target);
+    if (
+      !target.originals.some(
+        (original) =>
+          original.bead_id === evidence.bead_id &&
+          original.root_dir === evidence.workspace
+      )
+    ) {
+      target.originals.push({
+        bead_id: evidence.bead_id,
+        root_dir: evidence.workspace
+      });
+    }
+    fileTarget(out, input.workspace, target, evidence);
   }
   return out;
 }
@@ -696,16 +880,42 @@ async function readFollowupCandidates(root, started_at) {
 }
 
 /**
+ * What a repository's own defaults say about queueing its small prerequisites
+ * and follow-ups by themselves (`followup_auto_placement`; absent means on).
+ * Null means the setting could not be read, which is neither answer.
+ *
+ * @param {import('../bd.js').KvGetResult|null|undefined} read
+ * @returns {boolean|null}
+ */
+export function followupPlacementOf(read) {
+  if (read?.ok !== true || read.warning) {
+    return null;
+  }
+  return (
+    normalizeSessionDefaults(read.value).values.followup_auto_placement !==
+    false
+  );
+}
+
+/** @param {string} root */
+async function readFollowupPlacement(root) {
+  return followupPlacementOf(
+    await kvGetJson(SESSION_DEFAULTS_KV_KEY, { cwd: root })
+  );
+}
+
+/**
  * Fresh sessions never acquire an attempt or change an original's queue state.
  * The durable reservation is written before the first launch or notification.
  *
  * @param {{
- *   store: Pick<ReturnType<typeof import('./queue-store.js').createQueueStore>, 'snapshot'|'claimSpecAuthoring'|'finishSpecAuthoring'|'recordInteractiveSession'|'recordConversationRefusal'>,
+ *   store: Pick<ReturnType<typeof import('./queue-store.js').createQueueStore>, 'snapshot'|'claimSpecAuthoring'|'reopenSpecAuthoring'|'finishSpecAuthoring'|'markSpecAuthoringClick'|'claimDirectPlacementNotice'|'recordInteractiveSession'|'recordConversationRefusal'>,
  *   launcher?: Pick<ReturnType<typeof createTmuxLauncher>, 'launch'|'listPanes'>,
  *   notifier?: Pick<ReturnType<typeof createNotifier>, 'conversationConfirm'>,
  *   readIssue?: typeof readSpecAuthoringIssue, readReady?: typeof readSpecAuthoringReady,
  *   readHumanWaits?: ReturnType<typeof createHumanWaitStore>['list'],
  *   readPlanCompletion?: typeof readPlanCompletion,
+ *   readFollowupPlacement?: typeof readFollowupPlacement,
  *   readCandidates?: typeof readFollowupCandidates, readSources?: typeof readFollowupSources,
  *   listFollowupRoots?: () => string[],
  *   resolveForeign?: typeof queryForeignBlockerStatus,
@@ -725,6 +935,7 @@ export function createSpecAuthoring(deps) {
   const issueOf = deps.readIssue || readSpecAuthoringIssue;
   const readyOf = deps.readReady || readSpecAuthoringReady;
   const planCompletion = deps.readPlanCompletion || readPlanCompletion;
+  const placementOf = deps.readFollowupPlacement || readFollowupPlacement;
   const candidatesOf = deps.readCandidates || readFollowupCandidates;
   const sourcesOf = deps.readSources || readFollowupSources;
   const foreignOf = deps.resolveForeign || queryForeignBlockerStatus;
@@ -767,13 +978,14 @@ export function createSpecAuthoring(deps) {
   }
 
   /**
-   * The target judgment plus whether a lookup failed (`unread`), which is no
-   * verdict on the prerequisite.
+   * A prerequisite with the originals it blocks now. Without an original it is
+   * not read at all, and `unread` says a lookup failed.
    *
    * @param {string} root
    * @param {string} bead_id
+   * @returns {Promise<{ issue: any, originals: SpecEvidence[], unread: boolean }>}
    */
-  async function judgeTarget(root, bead_id) {
+  async function findPrerequisite(root, bead_id) {
     let unread = false;
     /** @type {SpecEvidence[]} */
     const originals = [];
@@ -792,11 +1004,30 @@ export function createSpecAuthoring(deps) {
       }
     }
     if (originals.length === 0) {
-      return { target: null, unread };
+      return { issue: null, originals, unread };
     }
     const issue = await issueOf(root, bead_id);
-    if (issue?.id !== bead_id) {
-      return { target: null, unread: true };
+    return issue?.id === bead_id
+      ? { issue, originals, unread: false }
+      : { issue: null, originals, unread: true };
+  }
+
+  /**
+   * The target judgment plus whether a lookup failed (`unread`), which is no
+   * verdict on the prerequisite.
+   *
+   * @param {string} root
+   * @param {string} bead_id
+   * @param {ReturnType<typeof findPrerequisite>} [found]
+   */
+  async function judgeTarget(
+    root,
+    bead_id,
+    found = findPrerequisite(root, bead_id)
+  ) {
+    const { issue, originals, unread } = await found;
+    if (!issue) {
+      return { target: null, unread };
     }
     const needs_ready = workerLabels(issue.labels).includes(
       'spec-after-blocker'
@@ -829,11 +1060,56 @@ export function createSpecAuthoring(deps) {
     return { launched: false, session: 'not_launched', reason };
   }
 
-  function autoLaunchEnabled() {
-    return (deps.autoLaunchEnabled || conversationAutoLaunchEnabled)(
-      (deps.getConfig || getConfig)()?.worker_direction_inquiry?.enabled ===
-        true
+  /**
+   * The originals that still wait for this Bead. A wait can end during the
+   * reads that led here, and nothing may be reserved for one that did.
+   *
+   * @param {string} bead_id
+   * @param {SpecEvidence[]} originals
+   */
+  function stillWaiting(bead_id, originals) {
+    return originals.flatMap(({ workspace, bead_id: original_id }) =>
+      specAuthoringEvidence(workspace, deps.store.snapshot(workspace)).filter(
+        (evidence) =>
+          evidence.bead_id === original_id &&
+          evidence.blockers.some((blocker) => blocker.id === bead_id)
+      )
     );
+  }
+
+  /** @param {string} root */
+  function repositoryOpens(root) {
+    return specAuthoringOpensAutomatically(
+      deps.store.snapshot(root),
+      (deps.getConfig || getConfig)()
+    );
+  }
+
+  /**
+   * Whether an original waits for this Bead as the repair of its own tool
+   * failure. Self-repair stays with the server-wide conversation switch.
+   *
+   * @param {string} bead_id
+   * @param {AuthoringTarget} target
+   */
+  function repairsTool(bead_id, target) {
+    return target.originals.some(
+      (original) => original.tool_fix_id === bead_id
+    );
+  }
+
+  /**
+   * @param {string} root
+   * @param {string} bead_id
+   * @param {AuthoringTarget} target
+   */
+  function opensAutomatically(root, bead_id, target) {
+    return repairsTool(bead_id, target)
+      ? (deps.autoLaunchEnabled || conversationAutoLaunchEnabled)(
+          (deps.getConfig || getConfig)()?.worker_direction_inquiry?.enabled ===
+            true
+        )
+      : repositoryOpens(root);
   }
 
   /**
@@ -851,13 +1127,20 @@ export function createSpecAuthoring(deps) {
    * @param {string} root
    * @param {string} bead_id
    */
-  async function conversationGate(root, bead_id) {
-    const live = Object.values(
+  function hasLiveSession(root, bead_id) {
+    return Object.values(
       deps.store.snapshot(root).interactive_sessions || {}
     ).some(
       (record) => record.bead_id === bead_id && record.settled_at === null
     );
-    if (live) {
+  }
+
+  /**
+   * @param {string} root
+   * @param {string} bead_id
+   */
+  async function conversationGate(root, bead_id) {
+    if (hasLiveSession(root, bead_id)) {
       return refused('live_conversation');
     }
     const panes = await launcher.listPanes(SPEC_AUTHORING_PANE_MARKER);
@@ -1087,7 +1370,7 @@ export function createSpecAuthoring(deps) {
     }
     let outcome;
     try {
-      outcome = autoLaunchEnabled()
+      outcome = opensAutomatically(root, bead_id, target)
         ? (gate ?? (await launch(root, bead_id, target, true)))
         : refused('disabled');
     } catch {
@@ -1163,6 +1446,174 @@ export function createSpecAuthoring(deps) {
         source.bead_id
       );
       return true;
+    } finally {
+      in_flight.delete(key);
+    }
+  }
+
+  /**
+   * @param {string} root
+   * @param {string} bead_id
+   */
+  function readOnce(root, bead_id) {
+    /** @type {ReturnType<typeof findPrerequisite>|undefined} */
+    let found;
+    return () => (found ??= findPrerequisite(root, bead_id));
+  }
+
+  /**
+   * Tell a person once that a small prerequisite waits for them to queue it.
+   * The reservation is durable before the notice leaves, so neither a restart
+   * nor a second original repeats it, and an unconfirmed send is not retried:
+   * the cards keep showing it. An unread setting reserves nothing.
+   *
+   * @param {string} root
+   * @param {string} bead_id
+   * @param {() => ReturnType<typeof findPrerequisite>} find
+   */
+  async function noticeDirectPlacement(root, bead_id, find) {
+    const due = () => {
+      const queue = deps.store.snapshot(root);
+      return (
+        !Object.hasOwn(queue.direct_placement_notices, bead_id) &&
+        isUnplaced(queue, bead_id)
+      );
+    };
+    if (!due()) {
+      return;
+    }
+    const { issue, originals: found } = await find();
+    if (
+      !isPlaceable(issue) ||
+      (await placementOf(root)) !== false ||
+      (await conversationGate(root, bead_id))
+    ) {
+      return;
+    }
+    const originals = stillWaiting(bead_id, found);
+    if (
+      originals.length === 0 ||
+      // A placement accepted during the reads above is being finished.
+      !due() ||
+      !deps.store.claimDirectPlacementNotice(root, bead_id).ok
+    ) {
+      return;
+    }
+    for (const workspace of new Set([
+      root,
+      ...originals.map((original) => original.workspace)
+    ])) {
+      emitQueueChanged(workspace);
+    }
+    await notifier.conversationConfirm({
+      bead_id,
+      repo: root,
+      direct_placement: {
+        originals: originals.map((original) => original.bead_id)
+      }
+    });
+  }
+
+  /**
+   * Open the spec window of one prerequisite, at most once by itself. A record
+   * the switch refused is the only one that may be taken back, and only for
+   * the repository's own switch: a repair of a tool failure never is.
+   *
+   * @param {string} workspace - Where a deferred draft is observed again.
+   * @param {string} root
+   * @param {any} blocker
+   * @param {() => ReturnType<typeof findPrerequisite>} find
+   */
+  async function openPrerequisite(workspace, root, blocker, find) {
+    const bead_id = blocker.id;
+    const record = deps.store.snapshot(root).spec_authoring_launches[bead_id];
+    const reopens = specOpeningRefused(record) && repositoryOpens(root);
+    if (record && !reopens) {
+      deps.onDraftSettled?.({ root, bead_id });
+      return;
+    }
+    const key = `${root}\0${bead_id}`;
+    if (in_flight.has(key)) {
+      return;
+    }
+    in_flight.add(key);
+    try {
+      const { target: judged, unread } = await judgeTarget(
+        root,
+        bead_id,
+        find()
+      );
+      if (reopens && judged && repairsTool(bead_id, judged)) {
+        return;
+      }
+      const until_ms =
+        judged?.state === 'spec_needed'
+          ? specDraftLimitAt(judged.issue, now())
+          : null;
+      if (until_ms !== null) {
+        deps.onDraftDeferred?.({ workspace, root, blocker, until_ms });
+        return;
+      }
+      // A failed read is no verdict: the pending wake-up stays armed.
+      if (!unread) {
+        deps.onDraftSettled?.({ root, bead_id });
+      }
+      if (!judged || judged.state !== 'spec_needed') {
+        return;
+      }
+      /** @type {Awaited<ReturnType<typeof conversationGate>>} */
+      let gate;
+      try {
+        gate = await conversationGate(root, bead_id);
+      } catch {
+        gate = refused('error');
+      }
+      // A first opening records an unreadable window list as its failure. A
+      // taken-back one still has its record and waits for a readable list.
+      if (gate && (reopens || gate.reason === 'live_conversation')) {
+        return;
+      }
+      const target = {
+        ...judged,
+        originals: stillWaiting(bead_id, judged.originals)
+      };
+      if (target.originals.length === 0) {
+        return;
+      }
+      const opens = opensAutomatically(root, bead_id, target);
+      if (
+        reopens
+          ? !opens || !deps.store.reopenSpecAuthoring(root, bead_id).ok
+          : !deps.store.claimSpecAuthoring(root, bead_id).ok
+      ) {
+        return;
+      }
+      let outcome;
+      try {
+        outcome = opens
+          ? (gate ?? (await launch(root, bead_id, target, true)))
+          : refused('disabled');
+      } catch {
+        outcome = refused('error');
+      }
+      deps.store.finishSpecAuthoring(root, bead_id, {
+        session: outcome.session,
+        reason: 'reason' in outcome ? outcome.reason : null
+      });
+      if (outcome.session === 'not_launched' && outcome.reason !== 'disabled') {
+        deps.store.recordConversationRefusal(root, bead_id, {
+          kind: 'spec_authoring',
+          reason: outcome.reason || 'error'
+        });
+      }
+      await notifier.conversationConfirm({
+        bead_id,
+        repo: root,
+        ...outcome,
+        spec_authoring: {
+          originals: target.originals.map((entry) => entry.bead_id)
+        }
+      });
     } finally {
       in_flight.delete(key);
     }
@@ -1278,89 +1729,48 @@ export function createSpecAuthoring(deps) {
           if (!root) {
             continue;
           }
-          if (
-            Object.hasOwn(
-              deps.store.snapshot(root).spec_authoring_launches,
-              blocker.id
-            )
-          ) {
-            deps.onDraftSettled?.({ root, bead_id: blocker.id });
-            continue;
-          }
-          const key = `${root}\0${blocker.id}`;
-          if (in_flight.has(key)) {
-            continue;
-          }
-          in_flight.add(key);
+          // Both judgments share one read of the issue.
+          const find = readOnce(root, blocker.id);
           try {
-            const { target, unread } = await judgeTarget(root, blocker.id);
-            const until_ms =
-              target?.state === 'spec_needed'
-                ? specDraftLimitAt(target.issue, now())
-                : null;
-            if (until_ms !== null) {
-              deps.onDraftDeferred?.({
-                workspace: input.workspace,
-                root,
-                blocker,
-                until_ms
-              });
-              continue;
-            }
-            // A failed read is no verdict: the pending wake-up stays armed.
-            if (!unread) {
-              deps.onDraftSettled?.({ root, bead_id: blocker.id });
-            }
-            if (!target || target.state !== 'spec_needed') {
-              continue;
-            }
-            /** @type {Awaited<ReturnType<typeof conversationGate>>} */
-            let gate;
-            try {
-              gate = await conversationGate(root, blocker.id);
-            } catch {
-              gate = refused('error');
-            }
-            if (gate?.reason === 'live_conversation') {
-              continue;
-            }
-            if (!deps.store.claimSpecAuthoring(root, blocker.id).ok) {
-              continue;
-            }
-            let outcome;
-            try {
-              outcome = autoLaunchEnabled()
-                ? (gate ?? (await launch(root, blocker.id, target, true)))
-                : refused('disabled');
-            } catch {
-              outcome = refused('error');
-            }
-            deps.store.finishSpecAuthoring(root, blocker.id, {
-              session: outcome.session,
-              reason: 'reason' in outcome ? outcome.reason : null
-            });
-            if (
-              outcome.session === 'not_launched' &&
-              outcome.reason !== 'disabled'
-            ) {
-              deps.store.recordConversationRefusal(root, blocker.id, {
-                kind: 'spec_authoring',
-                reason: outcome.reason || 'error'
-              });
-            }
-            await notifier.conversationConfirm({
-              bead_id: blocker.id,
-              repo: root,
-              ...outcome,
-              spec_authoring: {
-                originals: target.originals.map((entry) => entry.bead_id)
-              }
-            });
-          } finally {
-            in_flight.delete(key);
+            await noticeDirectPlacement(root, blocker.id, find);
+          } catch {
+            // The notice is optional; the window judgment below is not.
           }
+          await openPrerequisite(input.workspace, root, blocker, find);
         } catch {
           // Settlement and dispatch must survive unavailable rigs and tmux.
+        }
+      }
+    },
+
+    /**
+     * Open what the switch kept closed while it was off: this workspace's own
+     * prerequisites that still block something. It runs when the switch comes
+     * on and when the server starts, so a stop in between loses nothing.
+     * Follow-ups keep their own record and are left to the card button.
+     *
+     * @param {string} root
+     */
+    async reopenDisabled(root) {
+      for (const bead_id of Object.keys(
+        deps.store.snapshot(root).spec_authoring_launches
+      )) {
+        if (
+          !specOpeningRefused(
+            deps.store.snapshot(root).spec_authoring_launches[bead_id]
+          )
+        ) {
+          continue;
+        }
+        try {
+          await openPrerequisite(
+            root,
+            root,
+            { id: bead_id, rig: null, status: 'open' },
+            readOnce(root, bead_id)
+          );
+        } catch {
+          // An unreadable one keeps its record for the next observation.
         }
       }
     },
@@ -1387,6 +1797,10 @@ export function createSpecAuthoring(deps) {
             const env = await check(runtime, mode);
             if (in_flight.has(key)) {
               throw new SessionReviewReply(refused('launch_in_flight'));
+            }
+            // An automatic opening can start and finish while this one checks.
+            if (hasLiveSession(input.workspace, input.bead_id)) {
+              throw new SessionReviewReply(refused('live_conversation'));
             }
             reserve();
             return env;
@@ -1419,11 +1833,13 @@ export function createSpecAuthoring(deps) {
         if (!target) {
           return refused('not_target');
         }
-        const gate = await conversationGate(input.workspace, input.bead_id);
-        return (
-          gate ??
-          (await launch(input.workspace, input.bead_id, target, false, review))
-        );
+        const outcome =
+          (await conversationGate(workspace, bead_id)) ??
+          (await launch(workspace, bead_id, target, false, review));
+        if (outcome.launched) {
+          deps.store.markSpecAuthoringClick(workspace, bead_id);
+        }
+        return outcome;
       } catch (error) {
         if (error instanceof SessionReviewReply) {
           throw error;

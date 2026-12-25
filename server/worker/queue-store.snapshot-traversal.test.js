@@ -203,6 +203,7 @@ function seedCollections() {
     followup_spec_authoring_launches: {
       FOLLOWUP: { at: 2, session: 'not_launched', reason: 'disabled' }
     },
+    direct_placement_notices: { FOLLOWUP: { at: 3 } },
     authoring_openings: {
       'authoring-session': {
         version: 'authoring-v1',

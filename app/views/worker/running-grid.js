@@ -76,6 +76,7 @@ import {
   laneOriginChipTemplate,
   legendLinkTemplate,
   planChipTemplate,
+  prerequisiteChips,
   priorityBadgeTemplate,
   routeCardTone,
   routeChipTemplate,
@@ -84,7 +85,6 @@ import {
   sessionLaneProgressTemplate,
   sharedResolutionProgress,
   specAuthoringActionsTemplate,
-  specAuthoringChips,
   specAuthoringProgressTemplate,
   timesMeta,
   waitDetailParts,
@@ -114,6 +114,8 @@ import { representativeWaitReason } from './wait-vocabulary.js';
  * @property {import('../../../types/worker-resources.js').CardResource} [resource]
  * @property {import('./human-wait.js').HumanWaitDisplay} [human_wait]
  * @property {import('./tile-resolve.js').SpecAuthoringAction[]} [spec_authoring_actions]
+ * @property {string[]} [unplaced_prerequisites] - Prerequisites a person has
+ * to queue (UI-ntsg §4); their `⛓` chips carry `📥`.
  * @property {import('./tile-resolve.js').SessionFinishAction} [finish_action] - The `[마무리]` decision (`sessionFinishFields`).
  * @property {string} bead_id
  * @property {import('./lane-model.js').InteractiveSessionView[]} [interactive_sessions]
@@ -2076,7 +2078,7 @@ export function runningTile(tile, now, selected_attempt = null, options = {}) {
   // 의존·겹침 칩은 슬롯 4다 (UI-251y §2): 활동·위임 줄과 landing 진행이
   // 모두 슬롯 3이므로 그 뒤에 선다.
   const monitor_relations = dependencyChipsTemplate(
-    specAuthoringChips(monitor?.dependency_chips, tile.spec_authoring_actions)
+    prerequisiteChips(monitor?.dependency_chips, tile)
   );
   const monitor_body = monitorTileBody(
     monitor,

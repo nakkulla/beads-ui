@@ -191,6 +191,18 @@ describe('conversation section load (UI-jbl1 §3.4)', () => {
     expect(note).toContain('해소 세션 재개');
   });
 
+  test('sends the reader to the 저장소 tab for the spec authoring windows (UI-ntsg §1)', async () => {
+    const { host } = mountSection(serving(snapshotOf()));
+
+    await settle();
+
+    const note =
+      rowOf(host, 'auto_launch').querySelector('.settings-dialog__hint-block')
+        ?.textContent ?? '';
+    expect(note).toContain('스펙 작성 창은');
+    expect(note).toContain('저장소 탭');
+  });
+
   test('opens the switch note with what turning it off does', async () => {
     const { host } = mountSection(serving(snapshotOf()));
 

@@ -914,6 +914,34 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   older server omits it too. Both the worker-queue and monitor-pipeline channels
   carry it, because both assemble their snapshot through `decorateQueue`.
 
+- `bead_origins: Record<bead_id, { kind: 'prerequisite'|'followup', source_id }>`
+  (UI-ntsg §5) says whether a Bead found during other work is that work's
+  prerequisite or its follow-up. `kind` is `prerequisite` when any
+  `discovered-from` source has a `blocks` edge to the Bead, whatever the status
+  of either, and `source_id` is that source. For a follow-up it is the first
+  source. The map covers every Bead that is not closed and the closed ones in a
+  lane. A Bead closed outside the lanes carries the same value as `bead_origin`
+  on its own row: `session_done[]` on the monitor channel and the list
+  subscription items. There is no entry when the Bead has no source, when a
+  source of another repository cannot be read and none is confirmed as waiting,
+  or between members of one shared spec or plan group. `server/list-adapters.js`
+  `beadOriginFor` is the only judge; clients draw the value as given.
+
+- `direct_placement: Record<bead_id, { bead_id, root_dir, originals: [{ bead_id, root_dir }] }[]>`
+  (UI-ntsg §4) lists the small prerequisites a person was told to queue. One
+  entry is filed under the prerequisite's own id in the workspace that owns it
+  and under each original in this workspace that waits for it. It lasts while
+  the prerequisite is open, has no seat, run, PR or conversation, and still
+  blocks the original. Turning `followup_auto_placement` back on does not end
+  it. The key is absent when there is none.
+
+- `spec_authoring_auto_open: boolean|null` and
+  `spec_authoring_auto_open_effective: boolean` are the workspace's own choice
+  to open the spec windows of its prerequisites and follow-ups by itself, and
+  what applies now. `null` means it never chose and follows
+  `config.toml [worker.direction_inquiry] enabled`. `workspaces_state` rows and
+  the `queue_settings` readback carry both.
+
 - Optional `resources` is the read-only `WorkerResources` projection from
   `types/worker-resources.ts` on both subscriptions. Each workspace sees its own
   rows keyed by Bead ID and a common machine summary. CPU is an estimate in
@@ -1269,7 +1297,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
     checks that share a destination. The server calculates actual positions,
     checks admission and keeps the approved group order.
   - `replan` includes `chosen, unchecked, display_order, layout, pins` as in
-    automatic `worker-queue-replan`. The whole rechecked layout is atomic.
+    automatic `worker-queue-replan`. A bead that is declined, still cannot be
+    read after its last attempt or cannot be registered is left out as if it had
+    been unchecked, and a waiting one keeps its seat. The server recalculates
+    the layout for the rest without moving a waiting bead the sent layout left
+    in place, then applies that layout atomically. The left out beads end
+    `rejected` with their own reasons. When none of the beads to seat or move is
+    left, the queue and the strategy stay as they were. A stale selection or a
+    recalculated layout that fails its checks rejects the whole unit.
   - A different final strategy requests one change with the first successful
     queue update. A click creates one random `batch_id` shared across roots. The
     original request, deadline and send count are saved per browser origin,
@@ -1302,7 +1337,8 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   attempt of the same turn waits for that same read without starting it again,
   as it keeps a read that already passed. A read from a superseded turn cannot
   commit later. A rejected item carries its own failed reason, and
-  `<id> · <reason>` when another member of its unit caused the rejection.
+  `<id> · <reason>` when another member of its append group caused the
+  rejection.
 - Times are Unix milliseconds. Derive `issued_at` once from `server_time` at
   preview plus monotonic elapsed time to the click. The server accepts new
   receipts for 24 hours from issue, retains completed ones through that window
@@ -1352,7 +1388,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   candidates, `pins` maps fixed IDs to lane and zero-based index, and `layout`
   maps each lane to its ordered bead IDs. A changed proposal returns
   `{ applied: false, conflict: true, queue }` for another preview. Success
-  returns `{ applied: true, conflict: false, queue }`.
+  returns `{ applied: true, conflict: false, queue }`. With
+  `auto_position: true` a bead that fails its single admission read or cannot be
+  registered is left out as in a batch `replan`, and the reply names it in
+  `skipped: [{ id, reason }]`. The key is absent when nothing was left out. A
+  success that skipped a bead carries the `positions` of the rest. When none of
+  the beads to seat or move is left, nothing changes and the reply is
+  `{ applied: false, conflict: false, skipped, queue }`. A legacy request is
+  still refused whole over one failed bead.
 - `POST /api/worker/queue/recommend` reads `{ root_dir, bead_ids }`. Responses
   containing a `request` also carry read-only `placement_strategy` and
   `merge_risks: [{a, b, paths}]` at the top level. The list contains each
@@ -1594,6 +1637,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   The reply includes `{ applied, conflict, queue }`. On conflict use the
   returned queue. On a lost reply read `get-session-defaults` with
   `with_revision` and `with_queue` instead of resending the write.
+- `worker-queue-set-spec-authoring-auto-open` accepts
+  `{ root_dir, expected_revision, enabled: boolean }` and sets
+  `spec_authoring_auto_open` of that queue, on the same conflict and lost-reply
+  terms as `worker-queue-set-repo-ops-auto-resolve`. No operation takes the
+  value back to "never chosen". When the switch comes on, the server opens the
+  spec windows of the workspace's own prerequisites it had kept closed, once
+  each. The global `conversation_auto_launch` flag does not apply, except to the
+  repair of an original's own tool failure, which follows that flag alone.
 - Failed deploy cards with `failure.code === 'condition_wait'` carry a redacted
   `failure.summary`. Only `condition_wait: true` with a finite `next_retry_at`
   indicates a scheduled automatic check.
