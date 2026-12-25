@@ -6,6 +6,7 @@ import { debug } from '../logging.js';
 import { discardOperationActive } from './discard-phase.js';
 import {
   afterRetry,
+  haltConversation,
   haltOf,
   noticeOutcome,
   noticeView
@@ -39,13 +40,16 @@ const KEY = /^notice:([A-Za-z0-9._-]{1,128}):[0-9a-f]{16}$/;
  * @typedef {{attempt_id:string|null,running:string[],stops:string[],done:boolean}} Progress -
  * `running` names the attempts and repository operations under way, `stops`
  * what stands still until someone acts.
- * @typedef {{tmux_window:string|null,fresh:boolean,hub?:import('./worker-delivery.js').HubWindow}} AskingWindow -
+ * @typedef {{tmux_window:string|null,fresh:boolean,hub?:import('./worker-delivery.js').HubWindow,launched_at?:number,opening_id?:string|null,since?:number}} AskingWindow -
  * The conversation window that asks for a failure. A `fresh` one was opened for
  * it, so every question it ever asked counts.
- * @typedef {{until:number,before:Progress,seen:string[]|null,window?:AskingWindow}} ChannelWait
+ * @typedef {{until:number,before:Progress,seen:string[]|null,window?:AskingWindow,owns_window?:boolean}} ChannelWait
+ * @typedef {'waiting'|'publishing'|'published'|'cancelled'} Publication
  * @typedef {{reason:import('./halt-actions.js').HaltOutcome,at:number,recorded?:true}} Closed -
  * How the halt of a notice ended. `recorded` once the history has it.
- * @typedef {Call & {key:string,bead_id:string,first_requested_at:number,deadline_at:number,window:boolean,owner:Owner|null,owner_at:number|null,state:'pending'|'bridge'|'sending'|'sent'|'unknown',channel?:ChannelWait,halt?:import('./halt-actions.js').Halt,after_retry?:'same'|'other',closed?:Closed}} Notice -
+ * @typedef {Call & {key:string,bead_id:string,first_requested_at:number,deadline_at:number,window:boolean,owner:Owner|null,owner_at:number|null,state:'pending'|'bridge'|'sending'|'sent'|'unknown',publication?:Publication,watch?:ChannelWait,watched_at?:number,channel?:ChannelWait,halt?:import('./halt-actions.js').Halt,after_retry?:'same'|'other',closed?:Closed}} Notice -
+ * `watch` tracks the responsible window independently of the channel post.
+ * `window` records whether the request itself leaves questions to that window.
  * `halt` marks what stopped (UI-n22x) and is absent on a notice from before it
  * was kept. `after_retry` compares it with a retried halt right before it.
  * @typedef {{enabled:boolean,at:number,seq:number}} Cutover
@@ -181,7 +185,9 @@ function validClose(closed) {
  * @param {Notice} row
  */
 function asksForAction(row) {
-  return !row.window && row.owner === 'bridge';
+  return (
+    !row.window && row.owner === 'bridge' && row.publication !== 'publishing'
+  );
 }
 
 /**
@@ -196,7 +202,12 @@ function validNotice(key, row) {
     row.bead_id !== KEY.exec(key)?.[1] ||
     row.input?.bead_id !== row.bead_id ||
     !['needs_human', 'hold', 'awaiting_user'].includes(row.method) ||
-    row.window !== (windowOf(row) !== null) ||
+    typeof row.window !== 'boolean' ||
+    (row.publication === undefined
+      ? row.window !== (windowOf(row) !== null)
+      : !['waiting', 'publishing', 'published', 'cancelled'].includes(
+          row.publication
+        )) ||
     !Number.isSafeInteger(row.first_requested_at) ||
     row.first_requested_at < 0 ||
     row.deadline_at !== row.first_requested_at + DEADLINE_MS
@@ -256,6 +267,9 @@ function load(fs, file) {
         // A damaged wait costs the channel post, not the thread's claim.
         if (!validWait(row.channel)) {
           delete row.channel;
+        }
+        if (!validWait(row.watch)) {
+          delete row.watch;
         }
         // Without its mark a notice reads like one from before marks were kept.
         if (typeof row.halt?.kind !== 'string') {
@@ -320,6 +334,8 @@ export function createNoticeOwner(options) {
   const timers = new Map();
   /** @type {Map<string,{deadline:NodeJS.Timeout,poll:NodeJS.Timeout|null}>} */
   const waits = new Map();
+  /** @type {Map<string,NodeJS.Timeout>} */
+  const polls = new Map();
   let stopped = false;
   /** @type {(() => void)|null} */
   let leave = null;
@@ -346,6 +362,8 @@ export function createNoticeOwner(options) {
       if (
         row.owner_at !== null &&
         row.owner_at < cutoff &&
+        !row.watch &&
+        row.publication !== 'publishing' &&
         // An open notice is still shown somewhere, however old it is.
         (!asksForAction(row) || row.closed?.recorded)
       ) {
@@ -409,36 +427,54 @@ export function createNoticeOwner(options) {
   }
 
   /**
+   * @param {string} bead_id
+   * @param {any} attempt
+   */
+  function activeBinding(bead_id, attempt) {
+    if (!attempt?.continuity || !attempt.session_id || !attempt.attempt_id) {
+      return null;
+    }
+    const binding = readHubRecord(
+      hubAttemptDirectory(workspace_root, attempt.attempt_id),
+      'control.json',
+      attempt.attempt_id
+    );
+    return binding?.active &&
+      binding.root_dir === workspace_root &&
+      binding.bead_id === bead_id &&
+      binding.session_id === attempt.session_id &&
+      !binding.close_reason &&
+      binding.window_id
+      ? binding
+      : null;
+  }
+
+  /**
    * @param {Notice} row
    * @param {'notice_request'|'notice_owner'} kind
    */
   function record(row, kind) {
     const attempt =
-      ledger.continuity && kind === 'notice_request'
+      ledger.continuity &&
+      row.window &&
+      row.method === 'awaiting_user' &&
+      kind === 'notice_request'
         ? options.attempt?.(row.bead_id)
         : null;
-    const binding = attempt?.continuity?.question
-      ? readHubRecord(
-          hubAttemptDirectory(workspace_root, attempt.attempt_id),
-          'control.json',
-          attempt.attempt_id
-        )
-      : null;
+    const binding = activeBinding(row.bead_id, attempt);
     const current =
-      binding?.active &&
-      binding.root_dir === workspace_root &&
-      binding.bead_id === row.bead_id &&
-      binding.session_id === attempt.session_id &&
-      !binding.close_reason &&
+      binding &&
+      attempt.continuity.question &&
+      (!row.halt || row.halt.attempt_id === attempt.attempt_id) &&
       binding.question_id &&
       binding.event_id &&
-      binding.window_id &&
       Number.isSafeInteger(binding.generation);
     const reason =
       row.method === 'awaiting_user'
         ? row.input.awaiting_user
         : row.input.reason;
-    feed.record({
+    /** @type {Parameters<Feed['append']>[0]} */
+    const fact = {
       kind,
       source_event_id: kind + ':' + row.key,
       bead_id: row.bead_id,
@@ -455,7 +491,10 @@ export function createNoticeOwner(options) {
         kind === 'notice_request'
           ? row.first_requested_at
           : (row.owner_at ?? row.first_requested_at),
-      state: row.owner ?? 'pending',
+      state:
+        kind === 'notice_request' && !row.window
+          ? 'pending'
+          : (row.owner ?? 'pending'),
       reason: row.method,
       refs: {
         notice_key: row.key,
@@ -473,7 +512,12 @@ export function createNoticeOwner(options) {
           ? { public_reason: reason }
           : {})
       }
-    });
+    };
+    if (row.publication) {
+      return feed.append(fact);
+    }
+    feed.record(fact);
+    return null;
   }
 
   /**
@@ -499,6 +543,10 @@ export function createNoticeOwner(options) {
       const progress = options.progress?.(bead_id);
       if (progress) {
         return progress;
+      }
+      const queue = readQueue();
+      if (queue) {
+        return issueProgress(queue, bead_id);
       }
     } catch {
       log('issue progress unreadable');
@@ -547,6 +595,376 @@ export function createNoticeOwner(options) {
   }
 
   /**
+   * @param {Call} call
+   * @param {import('./halt-actions.js').Halt|undefined} halt
+   * @param {ReturnType<typeof readQueue>} queue
+   * @returns {AskingWindow|null}
+   */
+  function responsibleWindow(call, halt, queue) {
+    const candidate = windowOf(call);
+    const { bead_id } = call.input;
+    const attempt =
+      call.method !== 'awaiting_user'
+        ? null
+        : queue
+          ? latestImplementationAttempts(queue.attempts).get(bead_id)
+          : options.attempt?.(bead_id);
+    const binding = activeBinding(bead_id, attempt);
+    const hub = binding ? { id: binding.window_id, subject: null } : undefined;
+    // A refused redispatch can leave the old pane alive without a question.
+    if (
+      call.method === 'awaiting_user' &&
+      !candidate &&
+      !binding?.question_id
+    ) {
+      return null;
+    }
+    const opening =
+      queue && halt && (call.method !== 'awaiting_user' || candidate)
+        ? haltConversation(queue, bead_id, halt, 0, {
+            open: true,
+            strict: true
+          })
+        : null;
+    if (
+      opening?.tmux_window &&
+      (!candidate?.fresh || opening.tmux_window === candidate.tmux_window)
+    ) {
+      const { tmux_window, opening_id, launched_at } = opening;
+      return { tmux_window, fresh: true, opening_id, launched_at };
+    }
+    if (candidate?.fresh) {
+      const launch =
+        queue &&
+        Object.values(queue.interactive_sessions).find(
+          (record) =>
+            record.bead_id === bead_id &&
+            (record.kind === 'resolve' || record.kind === 'inquiry') &&
+            record.tmux_window === candidate.tmux_window &&
+            record.settled_at === null
+        );
+      return {
+        ...candidate,
+        launched_at: launch?.launched_at,
+        opening_id: launch?.opening_id
+      };
+    }
+    if (call.method !== 'awaiting_user') {
+      return null;
+    }
+    const lane = queue?.interactive_sessions[bead_id + ':' + SESSION_LANE_KIND];
+    if (
+      lane &&
+      lane.settled_at === null &&
+      lane.attempt_id &&
+      lane.attempt_id === attempt?.attempt_id
+    ) {
+      return {
+        tmux_window: lane.tmux_window,
+        fresh: false,
+        hub,
+        since: attempt.finished_at,
+        launched_at: lane.launched_at
+      };
+    }
+    const name = attempt?.interactive?.tmux_window;
+    if (
+      name &&
+      !attempt.interactive.gone_at &&
+      candidate?.tmux_window === name
+    ) {
+      return {
+        tmux_window: name,
+        fresh: false,
+        since: attempt.finished_at,
+        hub
+      };
+    }
+    if (hub) {
+      return {
+        tmux_window: null,
+        fresh: false,
+        since: attempt.finished_at,
+        hub
+      };
+    }
+    return null;
+  }
+
+  /** @param {string} key */
+  function stopPoll(key) {
+    const timer = polls.get(key);
+    if (timer) {
+      clearTimer(timer);
+      polls.delete(key);
+    }
+  }
+
+  /**
+   * Keep an interrupted publication replayable until both history events
+   * exist. The journal deduplicates by the original source_event_id.
+   *
+   * @param {Notice} row
+   */
+  function publish(row) {
+    if (
+      !record(row, 'notice_request')?.ok ||
+      !record(row, 'notice_owner')?.ok
+    ) {
+      throw new Error('notice history unavailable');
+    }
+    const published = {
+      ...row,
+      publication: /** @type {const} */ ('published')
+    };
+    save(published);
+    // Only a durable request can replace an earlier post, including on replay.
+    const records = Object.values(ledger.records);
+    const earlier = records
+      .slice(0, records.indexOf(published))
+      .filter(
+        (other) =>
+          other.bead_id === published.bead_id &&
+          !other.closed?.recorded &&
+          asksForAction(other)
+      );
+    if (earlier.length) {
+      const queue = readQueue();
+      for (const previous of earlier) {
+        endBy(previous, outcomeOf(queue, previous, published));
+      }
+    }
+    if (published.channel) {
+      if (published.window) {
+        quiet(row.key);
+      } else {
+        waitForQuestion(
+          row.key,
+          Math.max(published.channel.until - now(), RESTORED_WAIT_MS)
+        );
+      }
+    }
+  }
+
+  /** @param {string} key */
+  function quiet(key) {
+    if (ledger.records[key]?.channel) {
+      if (!waits.has(key)) {
+        setDeadline(key, QUESTION_WAIT_MS);
+      }
+      void settle(key, false);
+    }
+  }
+
+  /**
+   * @param {Notice} row
+   * @param {boolean} asked
+   * @param {import('./halt-actions.js').HaltOutcome|null} outcome
+   * @param {boolean} closed
+   */
+  function decide(row, asked, outcome, closed) {
+    const next = { ...row };
+    if (asked || outcome || closed) {
+      next.watched_at = row.watch?.window?.launched_at;
+      delete next.watch;
+    }
+    if (row.publication === 'waiting') {
+      next.window = asked || !!outcome;
+      next.publication = outcome ? 'cancelled' : 'publishing';
+      if (next.channel) {
+        next.channel = { ...next.channel, until: now() + QUESTION_WAIT_MS };
+      }
+      save(next);
+      if (outcome) {
+        quiet(next.key);
+      } else {
+        publish(next);
+      }
+    } else if (asked || outcome) {
+      endBy(row, outcome ?? 'session');
+    } else if (closed) {
+      save(next);
+    }
+  }
+
+  /**
+   * A merge hold can be announced before its automatic conversation starts.
+   * In production only a matching opening can take over that notice.
+   *
+   * @param {Notice} row
+   * @param {ReturnType<typeof readQueue>} queue
+   * @returns {AskingWindow|'due'|null}
+   */
+  function laterWindow(row, queue) {
+    const { bead_id, first_requested_at, halt } = row;
+    if (queue && halt) {
+      const opened = haltConversation(
+        queue,
+        bead_id,
+        halt,
+        first_requested_at,
+        { open: true, strict: true }
+      );
+      if (
+        opened?.automatic &&
+        opened.tmux_window &&
+        opened.launched_at !== row.watched_at
+      ) {
+        const { tmux_window, launched_at, opening_id } = opened;
+        return { tmux_window, launched_at, opening_id, fresh: true };
+      }
+      return row.method === 'hold' &&
+        completionHoldReturnState(queue, bead_id).state === 'due'
+        ? 'due'
+        : null;
+    }
+    if (options.queue || row.method !== 'hold') {
+      return null;
+    }
+    const opened = options.returnWindow?.(bead_id, first_requested_at);
+    return opened && opened !== 'due'
+      ? { ...opened, fresh: true }
+      : (opened ?? null);
+  }
+
+  /**
+   * @param {Notice} row
+   * @param {AskingWindow} window
+   * @param {ReturnType<typeof readQueue>} queue
+   */
+  function windowGone(row, window, queue) {
+    if (!queue || window.launched_at === undefined) {
+      return false;
+    }
+    return !Object.values(queue.interactive_sessions).some(
+      (record) =>
+        record.settled_at === null &&
+        record.launched_at === window.launched_at &&
+        record.tmux_window === window.tmux_window &&
+        (window.opening_id
+          ? window.opening_id === record.opening_id
+          : record.bead_id === row.bead_id)
+    );
+  }
+
+  /**
+   * @param {string} key
+   * @param {ChannelWait} watch
+   * @param {AskingWindow} window
+   */
+  async function inspectWindow(key, watch, window) {
+    const row = ledger.records[key];
+    const closing = windowGone(row, window, readQueue());
+    /** @type {Awaited<ReturnType<import('./worker-delivery.js').ThreadQuestions['ofWindow']>>|undefined} */
+    let found = null;
+    if (options.questions && (!closing || window.hub)) {
+      // A stalled hub must not block the final look or later polls.
+      /** @type {Promise<null>} */
+      const timeout = new Promise((resolve) => {
+        const timer = setTimer(() => resolve(null), RESTORED_WAIT_MS);
+        timer.unref();
+        polls.set(key, timer);
+      });
+      try {
+        found = await Promise.race([
+          options.questions.ofWindow(
+            row.bead_id,
+            window.tmux_window,
+            window.hub,
+            window.fresh ? undefined : (window.since ?? row.first_requested_at)
+          ),
+          timeout
+        ]);
+      } catch {
+        log('window question lookup failed');
+      } finally {
+        stopPoll(key);
+      }
+    }
+    const current = ledger.records[key];
+    if (stopped || current?.watch !== watch || current.closed) {
+      return;
+    }
+    const queue = readQueue();
+    const outcome =
+      outcomeOf(queue, current, laterThan(current)) ??
+      (current.publication === 'waiting' &&
+      (!options.queue || queue) &&
+      moved(row.bead_id, watch.before)
+        ? 'settled'
+        : null);
+    const asked =
+      !!found &&
+      (found.waiting ||
+        found.posted ||
+        found.questions.some(
+          (id) => window.fresh || (watch.seen && !watch.seen.includes(id))
+        ));
+    const closed =
+      closing || !!found?.closed || windowGone(current, window, queue);
+    const due = current.publication === 'waiting' && now() >= watch.until;
+    if (found && (!window.hub || watch.seen === null)) {
+      const next = {
+        ...current,
+        watch: {
+          ...watch,
+          window: { ...window, hub: found.window },
+          seen: found.questions
+        }
+      };
+      save(next);
+    }
+    if (outcome || asked || closed || due) {
+      decide(ledger.records[key], asked, outcome, closed);
+    }
+  }
+
+  /** @param {string} key */
+  async function poll(key) {
+    const start = now();
+    try {
+      const row = ledger.records[key];
+      if (row.publication === 'publishing') {
+        publish(row);
+      }
+      const current = ledger.records[key];
+      let watch = current.watch;
+      if (watch && !watch.window) {
+        const opened = laterWindow(current, readQueue());
+        if (opened === 'due') {
+          return;
+        }
+        if (!opened) {
+          const next = { ...current };
+          delete next.watch;
+          save(next);
+          return;
+        }
+        watch = { ...watch, window: opened };
+        save({ ...current, watch });
+      }
+      if (watch?.window) {
+        await inspectWindow(key, watch, watch.window);
+      }
+    } catch {
+      log('notice decision unavailable');
+    } finally {
+      const row = ledger.records[key];
+      if (!stopped && row && (row.watch || row.publication === 'publishing')) {
+        const next =
+          row.publication === 'waiting' && row.watch && start < row.watch.until
+            ? Math.min(start + WINDOW_POLL_MS, row.watch.until)
+            : start + WINDOW_POLL_MS;
+        const timer = setTimer(() => void poll(key), Math.max(0, next - now()));
+        timer.unref();
+        polls.set(key, timer);
+      } else {
+        stopPoll(key);
+      }
+    }
+  }
+
+  /**
    * Send the channel post of one failure and end its wait. The notifier's own
    * once record is saved before the post leaves, so a restart between the two
    * steps repeats this without a second post.
@@ -563,6 +981,9 @@ export function createNoticeOwner(options) {
     try {
       await direct(row, {
         mention,
+        ...(row.publication
+          ? { owns_window: row.channel.owns_window === true }
+          : {}),
         attempt_id: row.channel.before.attempt_id,
         key
       });
@@ -615,6 +1036,24 @@ export function createNoticeOwner(options) {
     if (!questions) {
       return null;
     }
+    if (ledger.records[key].publication) {
+      const answer = await questions.notice(key);
+      const current = ledger.records[key];
+      if (answer === false && current?.method === 'hold' && current.watch) {
+        if (
+          current.watch.window &&
+          current.channel &&
+          waits.has(key) &&
+          current.watch.until > current.channel.until
+        ) {
+          saveWait(key, { until: current.watch.until });
+          setDeadline(key, current.watch.until - now());
+        }
+        return null;
+      }
+      return answer;
+    }
+    // Finish the original channel-only wait of a pre-upgrade notice.
     const opening = followReturn(/** @type {any} */ (ledger.records[key]));
     const row = ledger.records[key];
     const { window, seen } = /** @type {ChannelWait} */ (row.channel);
@@ -806,7 +1245,13 @@ export function createNoticeOwner(options) {
       at: Math.max(now(), row.first_requested_at)
     };
     if (!row.closed) {
-      save({ ...row, closed });
+      const next = { ...row, closed };
+      delete next.watch;
+      save(next);
+      stopPoll(row.key);
+      if (waits.has(row.key)) {
+        void settle(row.key, false);
+      }
     }
     const written = feed.append({
       kind: 'notice_closed',
@@ -836,24 +1281,53 @@ export function createNoticeOwner(options) {
       return;
     }
     for (const row of open) {
-      endBy(row, outcomeOf(queue, row, laterThan(row)));
+      const outcome = outcomeOf(queue, row, laterThan(row));
+      if (outcome) {
+        endBy(row, outcome);
+      } else if (row.publication && !row.watch?.window) {
+        try {
+          const opened = laterWindow(row, queue);
+          if (opened && opened !== 'due') {
+            save({
+              ...row,
+              watch: {
+                window: opened,
+                before: row.watch?.before ?? progressOf(row.bead_id),
+                until: row.first_requested_at + WINDOW_WAIT_MS,
+                seen: null
+              }
+            });
+            stopPoll(row.key);
+            void poll(row.key);
+          }
+        } catch {
+          log('notice window unavailable');
+        }
+      }
     }
   }
 
   /**
-   * The last notice of the issue when that is not this one. One that went to
-   * the channel alone is no new post in the thread.
+   * Only a later published request can take over a post. Pre-upgrade rows
+   * have no publication field and already went to history.
    *
    * @param {Notice} row
    * @returns {Notice|null}
    */
   function laterThan(row) {
-    const last = Object.values(ledger.records)
-      .filter(
-        (other) => other.bead_id === row.bead_id && other.owner !== 'worker'
-      )
-      .at(-1);
-    return last && last.key !== row.key ? last : null;
+    for (const other of Object.values(ledger.records).reverse()) {
+      if (other.key === row.key) {
+        break;
+      }
+      if (
+        other.bead_id === row.bead_id &&
+        other.owner !== 'worker' &&
+        (other.publication === undefined || other.publication === 'published')
+      ) {
+        return other;
+      }
+    }
+    return null;
   }
 
   /**
@@ -901,7 +1375,7 @@ export function createNoticeOwner(options) {
    * how the new one can say what became of it.
    *
    * @param {Call} call
-   * @returns {{ fields: Pick<Notice, 'halt'|'after_retry'>, ends: { row: Notice, reason: import('./halt-actions.js').HaltOutcome|null }[] }}
+   * @returns {{ queue:ReturnType<typeof readQueue>, fields: Pick<Notice, 'halt'|'after_retry'>, ends: { row: Notice, reason: import('./halt-actions.js').HaltOutcome|null }[] }}
    */
   function takeHalt(call) {
     const { bead_id } = call.input;
@@ -913,9 +1387,10 @@ export function createNoticeOwner(options) {
     } catch {
       log('notice halt unavailable');
     }
+    const newer = ledger.continuity ? null : { halt };
     const ends = Object.values(ledger.records)
       .filter((row) => row.bead_id === bead_id && row.owner !== 'worker')
-      .map((row) => ({ row, reason: outcomeOf(queue, row, { halt }) }));
+      .map((row) => ({ row, reason: outcomeOf(queue, row, newer) }));
     const last = ends.at(-1);
     const after_retry =
       queue &&
@@ -926,6 +1401,7 @@ export function createNoticeOwner(options) {
         ? afterRetry(queue, last.row.halt, halt)
         : null;
     return {
+      queue,
       fields: {
         ...(halt ? { halt } : {}),
         ...(after_retry ? { after_retry } : {})
@@ -1025,22 +1501,26 @@ export function createNoticeOwner(options) {
     }
     /** @type {Notice} */
     let row;
-    const { fields, ends } = takeHalt(call);
+    const { queue, fields, ends } = takeHalt(call);
     try {
       const { bead_id } = call.input;
       const first_requested_at = now();
-      const opened = windowOf(call);
+      const opened = ledger.continuity
+        ? responsibleWindow(call, fields.halt, queue)
+        : windowOf(call);
       const window = opened !== null;
+      const bridge = !!ledger.continuity || window;
       const before = progressOf(bead_id);
       const channel =
         ledger.continuity && notifier.enabled?.() !== false
           ? {
-              until:
-                first_requested_at +
-                (window ? WINDOW_WAIT_MS : QUESTION_WAIT_MS),
+              until: first_requested_at + QUESTION_WAIT_MS,
               before,
               seen: null,
-              ...(opened ? { window: opened } : {})
+              owns_window:
+                call.method === 'needs_human' &&
+                !!opened?.tmux_window &&
+                opened.tmux_window === call.input.conversation?.tmux_window
             }
           : undefined;
       row = {
@@ -1050,12 +1530,23 @@ export function createNoticeOwner(options) {
         first_requested_at,
         deadline_at: first_requested_at + DEADLINE_MS,
         window,
-        owner: window ? 'bridge' : null,
-        owner_at: window ? first_requested_at : null,
-        state: window ? 'bridge' : 'pending',
+        owner: bridge ? 'bridge' : null,
+        owner_at: bridge ? first_requested_at : null,
+        state: bridge ? 'bridge' : 'pending',
         ...(channel ? { channel } : {}),
         ...fields
       };
+      if (ledger.continuity) {
+        row.publication = window ? 'waiting' : 'publishing';
+        if (opened || call.method === 'hold') {
+          row.watch = {
+            until: first_requested_at + WINDOW_WAIT_MS,
+            before,
+            seen: null,
+            ...(opened ? { window: opened } : {})
+          };
+        }
+      }
       save(row);
     } catch {
       // No claimant can see an unsaved key, so the approved direct path keeps
@@ -1066,9 +1557,14 @@ export function createNoticeOwner(options) {
       }
       return direct(call);
     }
-    // The earlier posts end before the new one shows.
+    // End actual retries now. Replacement waits for publish().
     for (const { row: earlier, reason } of ends) {
       endBy(earlier, reason);
+    }
+    if (row.publication) {
+      void poll(row.key);
+      // The disabled notifier still marks the failure seen.
+      return row.channel ? Promise.resolve() : direct(call);
     }
     try {
       record(row, 'notice_request');
@@ -1078,16 +1574,8 @@ export function createNoticeOwner(options) {
     } catch {
       log('notice record failed');
     }
-    if (!row.window && ledger.continuity) {
-      claimFor(row.key, 'bridge');
-    } else if (!row.window) {
+    if (!row.window) {
       schedule(row);
-    }
-    if (row.channel) {
-      waitForQuestion(row.key, row.channel.until - now());
-    } else if (ledger.continuity) {
-      // Notifications are off: nothing leaves, but the event is on record.
-      return direct(call);
     }
     return Promise.resolve();
   }
@@ -1105,6 +1593,10 @@ export function createNoticeOwner(options) {
   }
 
   for (const row of Object.values(ledger.records)) {
+    if (row.publication === 'waiting' || row.publication === 'publishing') {
+      void poll(row.key);
+      continue;
+    }
     if (row.state === 'sending') {
       try {
         save({ ...row, state: 'unknown' });
@@ -1118,7 +1610,12 @@ export function createNoticeOwner(options) {
         schedule(row);
       }
     }
-    if (row.channel) {
+    if (row.watch) {
+      void poll(row.key);
+    }
+    if (row.channel && (row.closed || (row.publication && row.window))) {
+      quiet(row.key);
+    } else if (row.channel) {
       waitForQuestion(
         row.key,
         Math.max(row.channel.until - now(), RESTORED_WAIT_MS)
@@ -1173,6 +1670,9 @@ export function createNoticeOwner(options) {
         clearTimer(timer);
       }
       timers.clear();
+      for (const key of polls.keys()) {
+        stopPoll(key);
+      }
       for (const key of [...waits.keys()]) {
         endWait(key);
       }

@@ -3,12 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { createHistoryFeed } from './history-feed.js';
+import { hubAttemptDirectory, writeHubRecord } from './hub-attempt.js';
 import {
   createNoticeOwner,
   issueProgress,
   returnWindowOf
 } from './notice-owner.js';
 import { createQueueStore } from './queue-store.js';
+import { autoProceedBasis } from './resolve-session.js';
 import { noticeOwnerPath, queueFilePath } from './state-paths.js';
 import { createThreadQuestions } from './worker-delivery.js';
 
@@ -410,12 +412,17 @@ describe('the end of what a notice asks for (UI-n22x)', () => {
   function stoppedIssue() {
     /** @type {any} */
     const fields = stoppedQueue();
-    const state = { readable: true };
+    const state = {
+      readable: true,
+      events: /** @type {any[]} */ ([]),
+      attempt: /** @type {any} */ (null)
+    };
     const feed = createHistoryFeed({ workspace_root: ROOT });
     const append = vi.fn(feed.append);
     const sends = {
       needsHuman: vi.fn(async () => {}),
       hold: vi.fn(async () => {}),
+      awaitingUser: vi.fn(async () => {}),
       enabled: () => false
     };
     function queue() {
@@ -427,11 +434,18 @@ describe('the end of what a notice asks for (UI-n22x)', () => {
       fs.writeFileSync(file, JSON.stringify(fields));
       return createQueueStore().snapshot(ROOT);
     }
+    const questions = createThreadQuestions({
+      root_dir: ROOT,
+      hub: async () => ({ ok: true, events: state.events }),
+      windowRecord: (tmux_window) => ({ bead_id: 'UI-1', tmux_window })
+    });
     function open() {
       return createNoticeOwner({
         workspace_root: ROOT,
         notifier: /** @type {any} */ (sends),
         feed: { ...feed, append },
+        questions,
+        attempt: () => state.attempt,
         queue,
         facts: () => ({ repo: ROOT })
       });
@@ -452,8 +466,438 @@ describe('the end of what a notice asks for (UI-n22x)', () => {
     const closed = () =>
       feed.read().events.filter((event) => event.kind === 'notice_closed');
     const keys = () => Object.keys(saved().records);
-    return { fields, state, append, service, open, closed, keys };
+    const requests = () =>
+      feed.read().events.filter((event) => event.kind === 'notice_request');
+    return {
+      fields,
+      state,
+      append,
+      service,
+      open,
+      closed,
+      keys,
+      requests,
+      queue
+    };
   }
+
+  const RUNNING = {
+    ...FAILURE,
+    conversation: { session: 'already_running', tmux_window: 'resolve' }
+  };
+  const WINDOW = {
+    id: 'opened',
+    kind: 'opened',
+    delivery_mode: 'discord_only',
+    window_id: 'w',
+    answer: null
+  };
+  const QUESTION = {
+    ...WINDOW,
+    id: 'question',
+    kind: 'question',
+    discord: 'sent',
+    answer: 'answered'
+  };
+
+  /** @param {Record<string, any>} [overrides] */
+  function live(overrides = {}) {
+    return {
+      bead_id: 'UI-1',
+      kind: 'resolve',
+      failure_class: '배포 실패',
+      provider: 'claude',
+      tmux_session: 'work',
+      tmux_window: 'resolve',
+      pane_id: '%1',
+      launched_at: 25,
+      state: 'live',
+      settled_at: null,
+      automatic: true,
+      ...overrides
+    };
+  }
+
+  test.each([
+    'implementation',
+    'other class',
+    'same class',
+    'other fingerprint',
+    'no opening'
+  ])(
+    'posts immediately without borrowing a question from %s',
+    async (other) => {
+      const { fields, state, service, requests, queue, closed } =
+        stoppedIssue();
+      const basis = autoProceedBasis(queue(), 'UI-1', ROOT);
+      const attempt = {
+        bead_id: 'UI-1',
+        attempt_id: 'UI-1-1',
+        session_id: 's',
+        status: 'done',
+        finished_at: 5,
+        continuity: { question: true }
+      };
+      state.attempt = attempt;
+      state.events = [WINDOW, { ...QUESTION, answer: 'waiting' }];
+      const dir = hubAttemptDirectory(ROOT, attempt.attempt_id);
+      fs.mkdirSync(dir, { recursive: true });
+      writeHubRecord(dir, 'control.json', {
+        ...attempt,
+        active: true,
+        root_dir: ROOT,
+        question_id: 'q',
+        event_id: 'event',
+        window_id: 'w',
+        generation: 1
+      });
+      fields.attempts = { 'UI-1-1': attempt };
+      fields.interactive_sessions = {
+        window: live({
+          kind: other === 'implementation' ? 'session_lane' : 'resolve',
+          attempt_id: attempt.attempt_id,
+          failure_class: other === 'other class' ? '폐기 실패' : '배포 실패',
+          conversation: {
+            stop: 'deploy',
+            opened_failure:
+              other === 'same class'
+                ? {
+                    ...basis,
+                    target: {
+                      kind: 'cleanup',
+                      identity: 'cleanup:repo_operations:9'
+                    }
+                  }
+                : other === 'other fingerprint'
+                  ? { ...basis, fingerprint: 'different' }
+                  : null
+          }
+        })
+      };
+
+      await service.notifier.needsHuman(RUNNING);
+      const immediate = requests();
+      service.observe();
+      await vi.advanceTimersByTimeAsync(15_000);
+
+      expect(immediate).toMatchObject([{ state: 'pending' }]);
+      for (const field of [
+        'window_id',
+        'session_id',
+        'generation',
+        'call_id'
+      ]) {
+        expect(immediate[0]).not.toHaveProperty(field);
+      }
+      expect(immediate[0].refs).not.toHaveProperty('action_id');
+      expect(closed()).toEqual([]);
+    }
+  );
+
+  function investigating() {
+    const issue = stoppedIssue();
+    const { state, queue, fields } = issue;
+    state.events = [WINDOW];
+    fields.interactive_sessions = {
+      window: live({
+        conversation: {
+          stop: 'deploy',
+          opened_failure: autoProceedBasis(queue(), 'UI-1', ROOT)
+        }
+      })
+    };
+    return issue;
+  }
+
+  /** @param {any} fields */
+  function startOtherRun(fields) {
+    fields.attempts = {
+      other: {
+        attempt_id: 'other',
+        bead_id: 'UI-1',
+        repo: ROOT,
+        started_at: Date.now(),
+        status: 'running'
+      }
+    };
+  }
+
+  test.each(['pending', 'bridge', 'cancelled'])(
+    'keeps the previous buttons until the next request is published (%s)',
+    async (ending) => {
+      const { service, state, fields, requests, keys, closed } = stoppedIssue();
+      await service.notifier.needsHuman(FAILURE);
+      const [first] = keys();
+      state.events = [WINDOW];
+      await service.notifier.needsHuman({
+        ...FAILURE,
+        conversation: { session: 'launched', tmux_window: 'resolve' }
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      service.observe();
+      const waiting = await service.actions(first);
+      const early = closed();
+
+      if (ending === 'bridge') {
+        state.events.push(QUESTION);
+      } else if (ending === 'cancelled') {
+        startOtherRun(fields);
+      }
+      await vi.advanceTimersByTimeAsync(600_000);
+      const result = await service.actions(first);
+
+      expect(waiting?.state).toBe('open');
+      expect(early).toEqual([]);
+      if (ending === 'cancelled') {
+        expect(requests()).toHaveLength(1);
+        expect(result?.state).toBe('open');
+        expect(closed()).toEqual([]);
+      } else {
+        expect(requests().map((event) => event.state)).toEqual([
+          'pending',
+          ending
+        ]);
+        expect(result).toMatchObject({ state: 'closed', outcome: 'replaced' });
+        expect(closed()).toMatchObject([
+          { reason: 'replaced', refs: { notice_key: first } }
+        ]);
+      }
+    }
+  );
+
+  test('preserves immediate replacement by a windowless request', async () => {
+    const { service, keys, closed } = stoppedIssue();
+    await service.notifier.needsHuman(FAILURE);
+    const [first] = keys();
+
+    await service.notifier.needsHuman(FAILURE);
+
+    expect(closed()).toMatchObject([
+      { reason: 'replaced', refs: { notice_key: first } }
+    ]);
+  });
+
+  test('keeps a published deployment notice open during an unrelated run', async () => {
+    const { fields, service, keys, closed, requests } = investigating();
+    await service.notifier.needsHuman(RUNNING);
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    startOtherRun(fields);
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    expect(requests()).toMatchObject([{ state: 'pending' }]);
+    expect(closed()).toEqual([]);
+    expect(await service.actions(keys()[0])).toMatchObject({ state: 'open' });
+  });
+
+  /** @param {boolean} asking */
+  function parkedAttempt(asking) {
+    const issue = stoppedIssue();
+    const { fields, state } = issue;
+    const attempt_id = 'UI-1-1';
+    const attempt = {
+      bead_id: 'UI-1',
+      attempt_id,
+      repo: ROOT,
+      status: 'parked',
+      transport: 'hub',
+      session_id: 's',
+      finished_at: 20,
+      cause_detail: { awaiting_user: 'pick' },
+      continuity: { phase: 'conversation', slot: false, question: asking }
+    };
+    state.attempt = attempt;
+    fields.attempts = { [attempt_id]: attempt };
+    fields.interactive_sessions = {
+      lane: live({ kind: 'session_lane', attempt_id, tmux_window: 'UI-1' })
+    };
+    const dir = hubAttemptDirectory(ROOT, attempt_id);
+    fs.mkdirSync(dir, { recursive: true });
+    writeHubRecord(dir, 'control.json', {
+      root_dir: ROOT,
+      active: true,
+      attempt_id,
+      bead_id: 'UI-1',
+      session_id: 's',
+      window_id: 'w',
+      generation: 1,
+      question_id: asking ? 'q' : null,
+      event_id: asking ? 'question' : null
+    });
+    return issue;
+  }
+
+  const REDISPATCH = {
+    bead_id: 'UI-1',
+    awaiting_user: 'pick',
+    session: 'not_launched',
+    reason: 'redispatch_refused'
+  };
+
+  test('preserves immediate redispatch refusal with a silent live attempt', async () => {
+    const { service, requests } = parkedAttempt(false);
+
+    await service.notifier.awaitingUser(REDISPATCH);
+
+    expect(requests()).toMatchObject([{ state: 'pending' }]);
+    expect(requests()[0]).not.toHaveProperty('window_id');
+  });
+
+  test('follows the active question by its control window without a launch', async () => {
+    const { service, requests, state } = parkedAttempt(true);
+    state.events = [{ ...QUESTION, answer: 'waiting' }];
+
+    await service.notifier.awaitingUser(REDISPATCH);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(requests()).toMatchObject([
+      { state: 'bridge', window_id: 'w', call_id: 'q' }
+    ]);
+  });
+
+  test.each(['close', 'deadline'])(
+    'keeps one actionable key through %s and retry',
+    async (end) => {
+      const { service, fields, requests, keys, closed } = investigating();
+      await service.notifier.needsHuman(RUNNING);
+      const [key] = keys();
+      const early = requests();
+
+      if (end === 'close') {
+        fields.interactive_sessions = {};
+      }
+      await vi.advanceTimersByTimeAsync(end === 'close' ? 15_000 : 600_000);
+      const view = await service.actions(key);
+      failAgain(fields);
+      service.observe();
+      service.observe();
+
+      expect(early).toEqual([]);
+      expect(requests()).toMatchObject([
+        {
+          source_event_id: 'notice_request:' + key,
+          state: 'pending',
+          refs: { notice_key: key }
+        }
+      ]);
+      const at = requests()[0].at;
+      expect(service.get(key)).toMatchObject({
+        first_requested_at: at,
+        deadline_at: at + 10000,
+        owner: 'bridge'
+      });
+      expect(view?.actions.map((action) => action.id)).toContain('retry');
+      expect(closed()).toMatchObject([
+        { source_event_id: 'notice_closed:' + key, reason: 'retried' }
+      ]);
+    }
+  );
+
+  test('closes on an answered question after the timeout and restart with channel pushes off', async () => {
+    const { service, state, open, closed, keys, requests } = investigating();
+    await service.notifier.needsHuman(RUNNING);
+    await vi.advanceTimersByTimeAsync(600_000);
+    service.stop();
+
+    const restored = open();
+    state.events.push(QUESTION);
+    await vi.advanceTimersByTimeAsync(30_000);
+    restored.observe();
+
+    expect(requests()).toMatchObject([{ state: 'pending' }]);
+    expect(closed()).toMatchObject([
+      { refs: { notice_key: keys()[0] }, reason: 'session' }
+    ]);
+  });
+
+  test('stops watching a silent window that closed after the deadline', async () => {
+    const { fields, service, state, closed, keys } = investigating();
+    await service.notifier.needsHuman(RUNNING);
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    fields.interactive_sessions = {};
+    await vi.advanceTimersByTimeAsync(15_000);
+    state.events.push(QUESTION);
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    expect(closed()).toEqual([]);
+    expect(await service.actions(keys()[0])).toMatchObject({ state: 'open' });
+  });
+
+  test('keeps the retry result when a question comes later', async () => {
+    const { fields, service, state, closed } = investigating();
+    await service.notifier.needsHuman(RUNNING);
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    failAgain(fields);
+    service.observe();
+    state.events.push(QUESTION);
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    expect(closed()).toMatchObject([{ reason: 'retried' }]);
+  });
+
+  test.each(['before decision', 'before append', 'after append'])(
+    'recovers a single request across a restart %s',
+    async (when) => {
+      const { service, open, append, keys, requests, state } = investigating();
+      await service.notifier.needsHuman(RUNNING);
+      const [key] = keys();
+      await vi.advanceTimersByTimeAsync(599_999);
+      const before = requests();
+      if (when !== 'before decision') {
+        const write = append.getMockImplementation();
+        append.mockImplementationOnce((fact) => {
+          if (when === 'after append') {
+            write?.(fact);
+          }
+          throw new Error('interrupted');
+        });
+        await vi.advanceTimersByTimeAsync(1);
+        state.events.push(QUESTION);
+      }
+      service.stop();
+
+      open();
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      expect(before).toEqual([]);
+      expect(requests()).toMatchObject([
+        { source_event_id: 'notice_request:' + key, state: 'pending' }
+      ]);
+    }
+  );
+
+  test('preserves an already-running notice saved before deferred requests', async () => {
+    const { service, open, requests, keys } = stoppedIssue();
+    service.stop();
+    const data = saved();
+    const key = 'notice:UI-1:0123456789abcdef';
+    data.records[key] = {
+      key,
+      method: 'needs_human',
+      input: RUNNING,
+      bead_id: 'UI-1',
+      owner: 'bridge',
+      state: 'bridge',
+      owner_at: 50,
+      window: true,
+      first_requested_at: 50,
+      deadline_at: 10050
+    };
+    fs.writeFileSync(noticeOwnerPath(ROOT), JSON.stringify(data));
+
+    const restored = open();
+    restored.observe();
+    await vi.advanceTimersByTimeAsync(630_000);
+
+    expect(restored.get(key)).toMatchObject({
+      owner: 'bridge',
+      first_requested_at: 50
+    });
+    expect(keys()).toEqual([key]);
+    expect(requests()).toEqual([]);
+  });
 
   test.each(
     /** @type {[string, (queue: any) => void][]} */ ([
@@ -932,6 +1376,7 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
       },
       /** @type {{ tmux_window: string }|'due'|null} */ return_window: null,
       open: true,
+      unavailable: false,
       stuck: false
     };
     const sends = {
@@ -944,6 +1389,9 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
     const questions = createThreadQuestions({
       root_dir: ROOT,
       hub: async (_operation, query) => {
+        if (state.unavailable) {
+          throw new Error('hub unavailable');
+        }
         if (state.stuck) {
           return new Promise(() => {});
         }
@@ -965,6 +1413,10 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
         notifier: /** @type {any} */ (sends),
         feed,
         questions,
+        attempt: () => ({
+          attempt_id: 'UI-1-1',
+          interactive: { tmux_window: 'UI-1' }
+        }),
         progress: () => structuredClone(state.progress),
         returnWindow: () => state.return_window
       });
@@ -1006,6 +1458,7 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
     expect(early).toBe(0);
     expect(sends.needsHuman).toHaveBeenCalledExactlyOnceWith(FAILURE, {
       mention: false,
+      owns_window: false,
       attempt_id: 'UI-1-1',
       key: expect.stringMatching(/^notice:UI-1:/)
     });
@@ -1080,21 +1533,115 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
     );
   });
 
-  test('waits ten minutes for the question of an opened window', async () => {
-    const { state, sends, service } = threaded();
+  test('gives a deferred notice thirty seconds to reach the thread after ten minutes', async () => {
+    const { state, sends, service, feed } = threaded();
     state.issue = [WINDOW];
 
     await service.notifier.needsHuman(OPENED);
-    await vi.advanceTimersByTimeAsync(10 * 60_000 - 1);
+    await vi.advanceTimersByTimeAsync(630_000 - 1);
     const early = sends.needsHuman.mock.calls.length;
     await vi.advanceTimersByTimeAsync(1);
 
     expect(early).toBe(0);
+    expect(
+      feed.read().events.filter((event) => event.kind === 'notice_request')
+    ).toMatchObject([{ state: 'pending' }]);
     expect(sends.needsHuman).toHaveBeenCalledExactlyOnceWith(
       OPENED,
       expect.objectContaining({ mention: true })
     );
   });
+
+  test('posts once without a mention and closes when the silent window asks later', async () => {
+    const { state, sends, service, feed } = threaded();
+    state.issue = [WINDOW];
+    await service.notifier.needsHuman(OPENED);
+
+    await vi.advanceTimersByTimeAsync(601_000);
+    state.notice = noticeEvent('waiting');
+    await vi.advanceTimersByTimeAsync(30_000);
+    const sent = sends.needsHuman.mock.calls.length;
+    state.issue.push(QUESTION);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(sent).toBe(1);
+    expect(sends.needsHuman).toHaveBeenCalledExactlyOnceWith(
+      OPENED,
+      expect.objectContaining({ mention: false })
+    );
+    expect(
+      feed.read().events.filter((event) => event.kind === 'notice_closed')
+    ).toMatchObject([{ reason: 'session' }]);
+  });
+
+  test('posts one request even when the window lookup never answers', async () => {
+    const { state, service, feed } = threaded();
+    state.stuck = true;
+
+    await service.notifier.needsHuman(OPENED);
+    await vi.advanceTimersByTimeAsync(630_000);
+
+    expect(
+      feed.read().events.filter((event) => event.kind === 'notice_request')
+    ).toMatchObject([{ state: 'pending' }]);
+  });
+
+  test('looks again at the deadline before choosing pending', async () => {
+    const { state, service, feed } = threaded();
+    state.issue = [WINDOW];
+    await service.notifier.needsHuman(OPENED);
+    await vi.advanceTimersByTimeAsync(599_999);
+    const early = feed.read().events;
+
+    state.issue.push({ ...QUESTION, answer: 'answered' });
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(early).toEqual([]);
+    expect(
+      feed.read().events.filter((event) => event.kind === 'notice_request')
+    ).toMatchObject([{ state: 'bridge' }]);
+  });
+
+  test.each(['unavailable', 'skipped permission'])(
+    'falls back to pending with %s at the last look',
+    async (reason) => {
+      const { state, service, feed } = threaded();
+      state.issue = [
+        WINDOW,
+        {
+          ...QUESTION,
+          kind: 'permission',
+          discord: 'skipped',
+          answer: 'cancelled'
+        }
+      ];
+      await service.notifier.needsHuman(OPENED);
+      await vi.advanceTimersByTimeAsync(599_999);
+
+      state.unavailable = reason === 'unavailable';
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(
+        feed.read().events.filter((event) => event.kind === 'notice_request')
+      ).toMatchObject([{ state: 'pending' }]);
+    }
+  );
+
+  test.each([{ running: ['UI-1-1'] }, { stops: [] }, { done: true }])(
+    'leaves no action when the issue moves during the window wait %j',
+    async (change) => {
+      const { state, service, feed } = threaded();
+      state.issue = [WINDOW];
+      await service.notifier.needsHuman(OPENED);
+
+      Object.assign(state.progress, change);
+      await vi.advanceTimersByTimeAsync(630_000);
+
+      expect(
+        feed.read().events.filter((event) => event.state === 'pending')
+      ).toEqual([]);
+    }
+  );
 
   test('stays quiet once the opened window asked, even if it closed since', async () => {
     const { state, sends, service } = threaded();
@@ -1116,6 +1663,37 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
       OPENED,
       expect.objectContaining({ mention: false })
     );
+  });
+
+  test('counts an answered text question posted at turn end', async () => {
+    const { state, service, feed } = threaded();
+    state.issue = [
+      WINDOW,
+      { ...QUESTION, kind: 'turn_end', answer: 'answered' }
+    ];
+
+    await service.notifier.needsHuman(OPENED);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(
+      feed.read().events.filter((event) => event.kind === 'notice_request')
+    ).toMatchObject([{ state: 'bridge' }]);
+  });
+
+  test('ignores completion and progress posts without a question', async () => {
+    const { state, service, feed } = threaded();
+    state.issue = [
+      WINDOW,
+      { ...QUESTION, kind: 'turn_end', answer: null },
+      { ...QUESTION, id: 'progress', kind: 'worker', answer: null }
+    ];
+
+    await service.notifier.needsHuman(OPENED);
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(
+      feed.read().events.filter((event) => event.kind === 'notice_request')
+    ).toMatchObject([{ state: 'pending' }]);
   });
 
   test('counts what the opened window had asked before the first look', async () => {
@@ -1149,6 +1727,16 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
   test.each([
     ['stays quiet when the already open window was asking', {}, false],
     [
+      'counts the attempt post answered just after the stop',
+      { answer: 'answered', discord_id: '1500000000000000000' },
+      false
+    ],
+    [
+      'ignores an attempt post answered before the stop',
+      { answer: 'answered', discord_id: '1499999999900000000' },
+      null
+    ],
+    [
       'waits past a question another window was asking',
       { window_id: 'window-2' },
       null
@@ -1159,20 +1747,49 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
       null
     ]
   ])('%s', async (_name, question, mention) => {
+    vi.setSystemTime(1777698268651);
     const { state, sends, service } = threaded();
     state.issue = [{ ...QUESTION, ...question }, WINDOW];
 
-    await service.notifier.needsHuman({
-      ...OPENED,
-      conversation: { ...OPENED.conversation, session: 'already_running' }
+    await service.notifier.awaitingUser({
+      bead_id: 'UI-1',
+      awaiting_user: 'pick',
+      tmux_window: 'UI-1',
+      session: 'already_running'
     });
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(
-      /** @type {any[][]} */ (sends.needsHuman.mock.calls).map(
+      /** @type {any[][]} */ (sends.awaitingUser.mock.calls).map(
         ([, options]) => options.mention
       )
     ).toEqual(mention === null ? [] : [mention]);
+  });
+
+  test('keeps watching the automatic hold conversation after the channel post', async () => {
+    const { state, service, sends, feed } = threaded();
+    state.notice = noticeEvent('waiting');
+    state.return_window = 'due';
+    await service.notifier.hold(FAILURE);
+    await vi.advanceTimersByTimeAsync(5000);
+
+    state.return_window = { tmux_window: 'resolve-UI-1' };
+    state.issue = [WINDOW];
+    await vi.advanceTimersByTimeAsync(15_000);
+    const early = feed
+      .read()
+      .events.filter((event) => event.kind === 'notice_closed');
+    state.issue.push(QUESTION);
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(early).toEqual([]);
+    expect(sends.hold).toHaveBeenCalledExactlyOnceWith(
+      FAILURE,
+      expect.objectContaining({ mention: false })
+    );
+    expect(
+      feed.read().events.filter((event) => event.kind === 'notice_closed')
+    ).toMatchObject([{ reason: 'session' }]);
   });
 
   test('finds the question of a window filed under a shared failure', async () => {
@@ -1247,6 +1864,7 @@ describe('channel post of a failure whose question goes to the thread (UI-r7q6)'
 
     expect(sends.needsHuman).toHaveBeenCalledExactlyOnceWith(FAILURE, {
       mention: false,
+      owns_window: false,
       attempt_id: 'UI-1-1',
       key: expect.stringMatching(/^notice:UI-1:/)
     });

@@ -663,6 +663,8 @@
  */
 /**
  * @typedef {Object} InteractiveSession
+ * @property {boolean} [automatic] - Absent on openings of unknown origin.
+ * @property {string} [failure_identity] - The individual failure row at launch.
  * @property {import('./repo-resolution.js').ResolutionKind} [shared_kind]
  * @property {string} bead_id
  * @property {'resolve'|'inquiry'|'external_resume'|'session_lane'|'spec_authoring'} kind
@@ -6580,6 +6582,12 @@ function normalizeInteractiveSessions(raw) {
       : [];
     sessions[`${bead_id}:${value.kind}`] = {
       bead_id,
+      ...(typeof value.automatic === 'boolean'
+        ? { automatic: value.automatic }
+        : {}),
+      ...(typeof value.failure_identity === 'string' && value.failure_identity
+        ? { failure_identity: value.failure_identity }
+        : {}),
       kind: /** @type {InteractiveSession['kind']} */ (value.kind),
       provider: value.provider,
       pane_id: String(value.pane_id),
