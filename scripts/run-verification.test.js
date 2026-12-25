@@ -709,23 +709,56 @@ test('distinguishes file mode, source, tool, options and independent obligations
   expect(read('command').filter((arg) => arg === 'run')).toHaveLength(6);
 }, 20000);
 
-test('renews the 300 second idle timer only on first completion of each module', async () => {
+test('renews the 300 second idle timer once per finished test and module', async () => {
   const { watchModules } =
     await import('../server/worker/verification-command.js');
+  const reporter = new URL(
+    '../server/worker/verification-reporter.js',
+    import.meta.url
+  );
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import Reporter from ${JSON.stringify(reporter.href)};
+       const reporter = new Reporter();
+       const module = {id: 'file', moduleId: process.cwd() + '/a.test.js', project: {name: 'node'}};
+       reporter.onTestModuleQueued(module);
+       for (const id of ['one', 'two']) {
+         reporter.onTestCaseResult({id, module, fullName: 'same name'});
+       }
+       reporter.onTestModuleEnd(module);`
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe', 'pipe'] }
+  );
+  expect(result.status, result.stderr).toBe(0);
+  const [start, first, second, end] = String(result.output[3])
+    .trimEnd()
+    .split('\n');
   vi.useFakeTimers();
   try {
-    const stop = vi.fn();
-    const watch = watchModules(stop);
-    for (let i = 0; i < 5; i++) {
+    for (const completions of [
+      [first, second],
+      [first, second, end]
+    ]) {
+      const stop = vi.fn();
+      const watch = watchModules(stop);
+      watch.receive(start);
+      for (const line of completions) {
+        vi.advanceTimersByTime(200000);
+        watch.receive(line);
+      }
+      vi.advanceTimersByTime(100000);
+      for (const line of [...completions, start, 'log', '{}']) {
+        watch.receive(line);
+      }
+
+      expect(stop).not.toHaveBeenCalled();
       vi.advanceTimersByTime(200000);
-      watch.complete('module-' + i);
+      expect(stop).toHaveBeenCalledTimes(1);
+      watch.close();
     }
-    vi.advanceTimersByTime(11000);
-    expect(stop).not.toHaveBeenCalled();
-    watch.complete('module-4');
-    vi.advanceTimersByTime(289000);
-    expect(stop).toHaveBeenCalledTimes(1);
-    watch.close();
   } finally {
     vi.useRealTimers();
   }

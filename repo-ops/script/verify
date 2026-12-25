@@ -246,8 +246,8 @@ progress
 # them. The exit is the suite's own whatever happens to the collection.
 #
 # With a progress channel the pinned adapter owns fd 3. Vitest reports completed
-# modules separately from its console output, even when the normal reporter
-# buffers that output. The reporter keeps one relative path, because the host
+# tests and modules separately from console output, even when the normal
+# reporter buffers it. The reporter keeps one relative path, because the host
 # compares the command of a check with earlier runs of the same check.
 run_suite() {
     python3 -I - "$@" <<'PY'
@@ -270,11 +270,32 @@ if len(sys.argv) > 1:
 import { appendFileSync } from "node:fs";
 export default class Progress {
     seen = new Set();
-    onTestModuleEnd({ id }) {
-        if (!this.seen.has(id)) {
-            this.seen.add(id);
-            appendFileSync(new URL("./completed", import.meta.url), "+");
+    /**
+     * @param {string} type
+     * @param {string} id
+     */
+    complete(type, id) {
+        if (typeof id !== "string" || !id) {
+            return;
         }
+        const key = type + ":" + id;
+        if (this.seen.has(key)) {
+            return;
+        }
+        this.seen.add(key);
+        try {
+            appendFileSync(new URL("./completed", import.meta.url), "+");
+        } catch {
+            // The suite still owns its exit when this channel is lost.
+        }
+    }
+    /** @param {{id:string}} test */
+    onTestCaseResult({ id }) {
+        this.complete("test", id);
+    }
+    /** @param {{id:string}} module */
+    onTestModuleEnd({ id }) {
+        this.complete("module", id);
     }
 }
 """)
@@ -315,10 +336,14 @@ while True:
         status = proc.wait(timeout=0.1)
     except subprocess.TimeoutExpired:
         status = None
+    # Drain the final batch even when the suite exited during this poll.
     if completed:
-        for _ in completed.read():
-            seq += 1
-            os.write(3, f"{seq}\n".encode())
+        try:
+            if completed.read():
+                seq += 1
+                os.write(3, f"{seq}\n".encode())
+        except OSError:
+            completed = None
     if status is not None:
         break
 # A process the suite left behind can hold the pipe open past the suite.

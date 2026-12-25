@@ -258,9 +258,14 @@ function aloneResult(file, module, code) {
   return record.reason === expected && only.state === expected ? only : null;
 }
 
-/** @param {ModuleResult} module */
-function label({ file }) {
-  return path.relative(process.cwd(), file).replace(/[\r\n]+/g, ' ');
+/** @param {string} value */
+export function oneLine(value) {
+  return value.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ');
+}
+
+/** @param {{file:string}} module */
+export function label({ file }) {
+  return oneLine(path.relative(process.cwd(), file));
 }
 
 /** @param {ModuleResult} module */

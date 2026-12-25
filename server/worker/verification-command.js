@@ -3,6 +3,8 @@
  * launcher records and confirms the actual command's output and exit.
  *
  * @import { VerificationQueue } from './verification-queue.js'
+ * @typedef {{file:string,project:string,finished:number,last:string|null}} UnfinishedModule
+ * @typedef {{limit_seconds:number,granted:number|null,unfinished:UnfinishedModule[]|null}} StoppedCheck
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -33,6 +35,7 @@ import {
   effectiveScope,
   joinOptions,
   judgeSuite,
+  oneLine,
   reportFinalFailure,
   reportModules,
   serialCommand,
@@ -46,20 +49,87 @@ import {
 
 /** @param {()=>void} stop */
 export function watchModules(stop) {
-  const completed = new Set();
+  // A null entry remembers a completed file without retaining all its tests.
+  /** @type {Map<string, {file:string,project:string,ids:Set<string>,last:string|null}|null>} */
+  const modules = new Map();
   const timer = setTimeout(stop, 300000);
   return {
-    /** @param {string} id */
-    complete(id) {
-      if (id && !completed.has(id)) {
-        completed.add(id);
-        timer.refresh();
+    /** @param {string} line */
+    receive(line) {
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        return;
       }
+      const { type, file, project, id, name } = event ?? {};
+      if (
+        typeof file !== 'string' ||
+        !file ||
+        path.isAbsolute(file) ||
+        typeof project !== 'string' ||
+        !['queued', 'test', 'end'].includes(type) ||
+        (type === 'test' &&
+          (typeof id !== 'string' || !id || typeof name !== 'string'))
+      ) {
+        return;
+      }
+      const key = JSON.stringify([project, file]);
+      const previous = modules.get(key);
+      if (previous === null) {
+        return;
+      }
+      if (type === 'end') {
+        modules.set(key, null);
+      } else {
+        const active = previous ?? {
+          file,
+          project,
+          ids: new Set(),
+          last: null
+        };
+        modules.set(key, active);
+        if (type === 'queued' || active.ids.has(id)) {
+          return;
+        }
+        active.ids.add(id);
+        active.last = name;
+      }
+      timer.refresh();
+    },
+    /** @returns {UnfinishedModule[]|null} null until a file has been observed. */
+    unfinished() {
+      if (!modules.size) {
+        return null;
+      }
+      /** @type {UnfinishedModule[]} */
+      const files = [];
+      for (const active of modules.values()) {
+        if (active) {
+          const { file, project, ids, last } = active;
+          files.push({ file, project, finished: ids.size, last });
+        }
+      }
+      return files;
     },
     close() {
       clearTimeout(timer);
     }
   };
+}
+
+/** @param {StoppedCheck} stopped */
+function stopLine({ limit_seconds, granted, unfinished }) {
+  const workers = granted === 1 ? '1 worker' : `${granted ?? '?'} workers`;
+  const files = unfinished?.map(({ file, project, finished, last }) => {
+    const prefix = project ? '[' + project + '] ' : '';
+    const detail = last === null ? '' : ', last: ' + last;
+    return oneLine(`${prefix}${file} (${finished} finished${detail})`);
+  });
+  return (
+    `verification: stopped after ${limit_seconds}s without a finished test (${workers}): ` +
+    (files ? files.join(', ') || '없음' : '확인하지 못함')
+  );
 }
 
 /** @param {Buffer} bytes */
@@ -494,12 +564,11 @@ export async function executeLeased(file, command, workers) {
     throw new Error('verification inputs changed before start');
   }
   const scope = effectiveScope(request.kind, command, request.scope);
+  const grant = Number(process.env.VERIFICATION_GRANTED);
+  const granted = Number.isSafeInteger(grant) && grant > 0 ? grant : null;
   let requested = 1;
-  if (request.kind === 'test') {
-    const grant = Number(process.env.VERIFICATION_GRANTED);
-    if (Number.isSafeInteger(grant) && grant > 0) {
-      requested = workers(command, grant);
-    }
+  if (request.kind === 'test' && granted !== null) {
+    requested = workers(command, granted);
   }
   const progress =
     request.stage === 'pre-handoff' &&
@@ -514,12 +583,14 @@ export async function executeLeased(file, command, workers) {
   const fd = fs.openSync(output + '.capture', 'wx', 0o600);
   const captured = createHash('sha256');
   let complete = true;
+  let at_line_start = true;
   /**
    * @param {NodeJS.WriteStream} stream
    * @param {Buffer} bytes
    */
   function record(stream, bytes) {
     stream.write(bytes);
+    at_line_start = bytes.at(-1) === 10;
     try {
       if (fs.writeSync(fd, bytes) !== bytes.length) {
         complete = false;
@@ -636,9 +707,11 @@ export async function executeLeased(file, command, workers) {
       const stream = /** @type {import('node:stream').Readable} */ (
         child.stdio[3]
       );
-      createInterface({ input: stream }).on('line', (line) => {
-        if (/^[0-9a-f]{64}$/.test(line)) {
-          watch.complete(line);
+      const lines = createInterface({ input: stream });
+      lines.on('error', () => lines.close());
+      lines.on('line', (line) => {
+        if (!timed_out) {
+          watch.receive(line);
         }
       });
     }
@@ -654,7 +727,21 @@ export async function executeLeased(file, command, workers) {
     if (pool) {
       await pool.finishFiles();
     }
-    return { code, timed_out, lost };
+    /** @type {StoppedCheck|undefined} */
+    let stopped;
+    if (timed_out && watch) {
+      try {
+        stopped = {
+          limit_seconds: 300,
+          granted: seats?.grant ?? granted,
+          unfinished: watch.unfinished()
+        };
+        say((at_line_start ? '' : '\n') + stopLine(stopped));
+      } catch {
+        // Diagnostics are optional even when the watchdog ended this phase.
+      }
+    }
+    return { code, timed_out, lost, stopped };
   }
   /** @param {string} line */
   function say(line) {
@@ -682,7 +769,7 @@ export async function executeLeased(file, command, workers) {
    */
   async function fullRun(base) {
     const first = base === output;
-    const { code, timed_out, lost } = await phase(
+    const { code, timed_out, lost, stopped } = await phase(
       command,
       base + '.modules',
       first
@@ -713,6 +800,7 @@ export async function executeLeased(file, command, workers) {
     return {
       ended: !lost && !seats?.lost && (code !== null || timed_out),
       exit: timed_out ? 124 : rerun?.passed ? 0 : (code ?? 125),
+      stopped,
       rerun
     };
   }
@@ -782,6 +870,7 @@ export async function executeLeased(file, command, workers) {
     binding: digest(receipt),
     exit: run.exit,
     hash: captured.digest('hex'),
+    ...(run.stopped ? { stopped: run.stopped } : {}),
     ...(run.rerun ? { rerun: run.rerun.record } : {}),
     ...judged
   });
