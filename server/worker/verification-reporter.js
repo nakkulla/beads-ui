@@ -1,5 +1,5 @@
 /**
- * @import { TestModule, TestSpecification } from 'vitest/node'
+ * @import { TestModule, TestSpecification, Vitest } from 'vitest/node'
  */
 import { createHash } from 'node:crypto';
 import { writeSync } from 'node:fs';
@@ -32,6 +32,8 @@ function moduleErrors(module) {
 /** Only the Vitest module result channel can refresh the idle timer. */
 export default class VerificationReporter {
   constructor() {
+    this.requested = Number(process.env.VERIFICATION_SEATS);
+    delete process.env.VERIFICATION_SEATS;
     this.file = process.env.VERIFICATION_MODULES_FILE;
     this.total = 0;
     /** @type {Set<string>} */
@@ -41,9 +43,18 @@ export default class VerificationReporter {
     delete process.env.VERIFICATION_MODULES_FILE;
   }
 
+  /** @param {Vitest} vitest */
+  async onInit(vitest) {
+    if (this.requested > 1) {
+      const { installSeatPool } = await import('./verification-seat-pool.js');
+      this.open = installSeatPool(vitest, this.requested);
+    }
+  }
+
   /** @param {ReadonlyArray<TestSpecification>} specifications */
   onTestRunStart(specifications) {
     this.total = specifications.length;
+    this.open?.(specifications);
   }
 
   /** @param {{id:string}} module */

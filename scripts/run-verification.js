@@ -10,6 +10,7 @@ import path from 'node:path';
 
 const [, script, kind, ...command] = process.argv;
 const env = process.env;
+delete env.VERIFICATION_SEATS;
 const host = path.join(homedir(), 'bin', 'verification-resources');
 const cores = availableParallelism();
 
@@ -126,8 +127,9 @@ function finish(code, signal) {
  * their own result.
  *
  * @param {string[]} args
+ * @param {number} [requested]
  */
-async function runTest(args) {
+async function runTest(args, requested = 1) {
   const judge = await import('../server/worker/verification-rerun.js').catch(
     () => {
       console.error(
@@ -136,10 +138,20 @@ async function runTest(args) {
       return null;
     }
   );
-  if (judge?.wholeSuite(args)) {
-    const { code, signal } = await judge.runSuite(args);
-    finish(code, signal);
-    return;
+  if (judge) {
+    const whole = judge.wholeSuite(args);
+    const seats =
+      requested > 1 ? await judge.createSeats(args, requested) : null;
+    if (whole || seats) {
+      const { code, signal } = await judge.runSuite(
+        args,
+        whole,
+        seats,
+        requested
+      );
+      finish(code, signal);
+      return;
+    }
   }
   // Only a run judged here may name warning items or a final failure. A test
   // that starts another check must not write into them.
@@ -163,7 +175,8 @@ async function launch() {
           'session-progress-v1',
           'warning-items-v1',
           'attempt-refund-v1',
-          'turn-result-v1'
+          'turn-result-v1',
+          'issue-seats-v1'
         ]
       })
     );
@@ -209,10 +222,9 @@ async function launch() {
   }
   if (kind === 'leased-test') {
     const grant = Number(env.VERIFICATION_GRANTED);
-    if (Number.isSafeInteger(grant) && grant > 0) {
-      workers(command, grant);
-    }
-    await runTest(command);
+    const requested =
+      Number.isSafeInteger(grant) && grant > 0 ? workers(command, grant) : 1;
+    await runTest(command, requested);
     return;
   }
   // The pinned repo-ops installer can also evaluate this script as source.
@@ -263,6 +275,13 @@ async function launch() {
     return;
   }
   const id = env.VERIFICATION_RUN_ID || randomUUID();
+  const scope =
+    kind === 'test'
+      ? (await import('../server/worker/verification-rerun.js')).effectiveScope(
+          kind,
+          command
+        )
+      : 'short';
   const args = [
     host,
     'run',
@@ -270,6 +289,8 @@ async function launch() {
     'beads-ui',
     '--kind',
     kind,
+    '--scope',
+    scope,
     '--run-id',
     id + '/' + kind,
     '--request-id',

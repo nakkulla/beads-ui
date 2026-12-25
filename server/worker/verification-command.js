@@ -28,11 +28,14 @@ import {
   savePrivate
 } from './verification-queue.js';
 import {
+  createSeats,
   discardProgress,
+  effectiveScope,
   joinOptions,
   judgeSuite,
   reportFinalFailure,
   reportModules,
+  serialCommand,
   wholeSuite
 } from './verification-rerun.js';
 import {
@@ -121,6 +124,8 @@ function toolVersions(command) {
   const checkers = [
     import.meta.filename,
     path.join(import.meta.dirname, 'verification-reporter.js'),
+    path.join(import.meta.dirname, 'verification-seats.js'),
+    path.join(import.meta.dirname, 'verification-seat-pool.js'),
     path.join(import.meta.dirname, 'verification-rerun.js')
   ].map(programVersion);
   return {
@@ -488,19 +493,22 @@ export async function executeLeased(file, command, workers) {
   if (tools && (Object.values(tools).includes(null) || !contentKept(receipt))) {
     throw new Error('verification inputs changed before start');
   }
+  const scope = effectiveScope(request.kind, command, request.scope);
+  let requested = 1;
   if (request.kind === 'test') {
     const grant = Number(process.env.VERIFICATION_GRANTED);
     if (Number.isSafeInteger(grant) && grant > 0) {
-      workers(command, grant);
+      requested = workers(command, grant);
     }
   }
   const progress =
     request.stage === 'pre-handoff' &&
     request.kind === 'test' &&
-    request.scope === 'full';
+    scope === 'full';
   const whole =
-    request.kind === 'test' && request.scope === 'full' && wholeSuite(command);
-  if (progress || whole) {
+    request.kind === 'test' && scope === 'full' && wholeSuite(command);
+  const seats = await createSeats(command, requested);
+  if (progress || whole || seats) {
     reportModules(command);
   }
   const fd = fs.openSync(output + '.capture', 'wx', 0o600);
@@ -540,7 +548,8 @@ export async function executeLeased(file, command, workers) {
       }
     }
   }
-  const unwatched = whole && !progress ? discardProgress() : 'ignore';
+  const unwatched =
+    (whole || seats) && !progress ? discardProgress() : 'ignore';
   const base_env = { ...process.env };
   for (const key of [
     'VERIFICATION_EXECUTION',
@@ -550,6 +559,7 @@ export async function executeLeased(file, command, workers) {
     'VERIFICATION_WARNING_FILE',
     'VERIFICATION_VERDICT_FILE',
     'VERIFICATION_MODULES_FILE',
+    'VERIFICATION_SEATS',
     'VERIFICATION_RESUBMIT_ID'
   ]) {
     delete base_env[key];
@@ -560,16 +570,30 @@ export async function executeLeased(file, command, workers) {
    *
    * @param {string[]} argv
    * @param {string} modules_file
+   * @param {boolean} [first]
    */
-  async function phase(argv, modules_file) {
+  async function phase(argv, modules_file, first = false) {
     let timed_out = false;
     let lost = false;
-    const child = spawn(argv[0], argv.slice(1), {
-      env: whole
-        ? { ...base_env, VERIFICATION_MODULES_FILE: modules_file }
-        : base_env,
-      stdio: ['inherit', 'pipe', 'pipe', progress ? 'pipe' : unwatched]
+    const pool = first ? seats : null;
+    const serial = !first && seats?.active;
+    const actual = serial ? serialCommand(argv) : argv;
+    const child = spawn(actual[0], actual.slice(1), {
+      env: {
+        ...base_env,
+        ...(whole ? { VERIFICATION_MODULES_FILE: modules_file } : {}),
+        ...(pool ? { VERIFICATION_SEATS: String(requested) } : {}),
+        ...(serial ? { VITEST_MAX_WORKERS: '1' } : {})
+      },
+      stdio: [
+        'inherit',
+        'pipe',
+        'pipe',
+        progress ? 'pipe' : unwatched,
+        pool ? 'pipe' : 'ignore'
+      ]
     });
+    pool?.attach(child, whole, receipt.check_inputs);
     /** @type {NodeJS.Timeout|undefined} */
     let escalation;
     /** @type {NodeJS.Timeout|undefined} */
@@ -594,6 +618,7 @@ export async function executeLeased(file, command, workers) {
     const watch = progress
       ? watchModules(() => {
           timed_out = true;
+          seats?.stop();
           try {
             process.once('SIGTERM', () => {});
             process.kill(-process.pid, 'SIGTERM');
@@ -626,6 +651,9 @@ export async function executeLeased(file, command, workers) {
       stopMembers();
     }
     watch?.close();
+    if (pool) {
+      await pool.finishFiles();
+    }
     return { code, timed_out, lost };
   }
   /** @param {string} line */
@@ -653,16 +681,24 @@ export async function executeLeased(file, command, workers) {
    * @param {string} base - Where this run leaves its per-file results
    */
   async function fullRun(base) {
-    const { code, timed_out, lost } = await phase(command, base + '.modules');
+    const first = base === output;
+    const { code, timed_out, lost } = await phase(
+      command,
+      base + '.modules',
+      first
+    );
     // Only a full run that ended by itself is judged further. Without a
     // readable isolated result its own exit stays the result.
     const rerun =
-      whole && complete && !lost && !timed_out
+      whole && complete && !lost && !timed_out && !seats?.lost
         ? await judgeSuite(
             command,
             base,
             code,
             async (argv, modules_file) => {
+              if (first && seats && !(await seats.begin('alone'))) {
+                return null;
+              }
               const alone = await phase(argv, modules_file);
               return complete && !alone.lost && !alone.timed_out
                 ? alone.code
@@ -671,8 +707,11 @@ export async function executeLeased(file, command, workers) {
             say
           ).catch(() => null)
         : null;
+    if (first) {
+      await seats?.finish('alone');
+    }
     return {
-      ended: !lost && (code !== null || timed_out),
+      ended: !lost && !seats?.lost && (code !== null || timed_out),
       exit: timed_out ? 124 : rerun?.passed ? 0 : (code ?? 125),
       rerun
     };
@@ -709,6 +748,9 @@ export async function executeLeased(file, command, workers) {
     if (!(await mayRunAgain(file, receipt))) {
       break;
     }
+    if (seats && !(await seats.begin('recheck'))) {
+      break;
+    }
     // Those answers took time. The second run is judged by what is there when
     // it starts, not by what the first one left.
     if (!contentKept(receipt)) {
@@ -727,9 +769,13 @@ export async function executeLeased(file, command, workers) {
     tools = next;
     run = await fullRun(output + '.recheck');
   }
+  await seats?.finish('recheck');
+  if (typeof unwatched === 'number') {
+    fs.closeSync(unwatched);
+  }
   fs.fsyncSync(fd);
   fs.closeSync(fd);
-  if (!complete || !run.ended) {
+  if (!complete || !run.ended || seats?.lost) {
     return 125;
   }
   savePrivate(output + '.exit', {
@@ -1427,7 +1473,7 @@ export async function managedCommand({
       stage: 'repo-ops-' + kind,
       request_id: process.env.VERIFICATION_REQUEST_ID + '/' + kind,
       kind,
-      scope: kind === 'test' ? 'full' : 'short',
+      scope: effectiveScope(kind, command, 'full'),
       bead_id: token.bead_id,
       attempt_id: process.env.VERIFICATION_ATTEMPT_ID,
       turn: { ...token, head },
