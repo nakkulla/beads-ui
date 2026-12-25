@@ -22,6 +22,7 @@ const WAIT_REASONS = new Set([
   'process_unconfirmed',
   'not_ready:blocked',
   'not_ready:open',
+  'not_ready:in_progress',
   'base_unresolved:fetch'
 ]);
 /**

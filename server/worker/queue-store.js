@@ -361,13 +361,14 @@
  * textual guard). Defaults false.
  * @property {'pending'|'written'|'released'|null} worker_claim - Whether the
  * WORKER, rather than the session, wrote this bead's `in_progress` claim
- * (2026-09-09 harness-reduction spec D2). `pending` is recorded with the
- * pre-record, `written` after the `open`→`in_progress` write and its readback,
- * `released` once the bead is back to `open`. Durable because the release is
- * owed by whichever pass observes the attempt terminal — the settlement that
- * took the claim, or a later `reconcile` after a restart — and neither can
- * know it is owed without this field. Null on every legacy record and on an
- * attempt whose bead was already claimed by somebody else.
+ * (2026-09-09 harness-reduction spec D2). `pending` together with
+ * `claim_actor` means the write may have reached bd (UI-rh8q), `written` that
+ * it did, and `released` that bd no longer shows this claim, whether it was
+ * given back or never taken. Durable because the release is owed by whichever
+ * pass observes the attempt terminal — the settlement that took the claim, or
+ * a later `reconcile` after a restart — and neither can know it is owed
+ * without this field. `owesClaimRelease` is the one judgment over it. Null on
+ * every legacy record and on an attempt that never claimed.
  * @property {'ok'|'skipped'|null|string} worktree_setup - Result of the
  * dispatch-time dependency install in this attempt's fresh worktree (spec D3):
  * `ok`, `skipped` (no lock file, or no installer wired), or
@@ -1902,6 +1903,7 @@ import {
   verificationProgress
 } from './verification-progress.js';
 import { WAIT_LIMIT_MS, pressureWait } from './verification-records.js';
+import { isWorkerClaimActor, owesClaimRelease } from './worker-claim.js';
 
 /**
  * @typedef {{ pr_url: string, head_sha: string, operation_id?: string, related_sha256?:string }} ReverifyPair
@@ -4368,6 +4370,27 @@ export function hasFailureResumeLaunchEvidence(queue, child_attempt_id) {
 }
 
 /**
+ * A reserved child is never its bead's latest attempt, so nothing could release
+ * its claim once the record is gone. The failure it was to resume becomes the
+ * latest again and takes the claim over, name included.
+ *
+ * @param {Attempt|undefined} child
+ * @param {Attempt|undefined} failed
+ */
+function returnOwedClaim(child, failed) {
+  if (!child || !failed || !owesClaimRelease(child)) {
+    return;
+  }
+  // The names differ only on a child an older server claimed under its own. bd
+  // took that claim, so nothing is left under the failure's name.
+  failed.claim_actor = child.claim_actor ?? failed.claim_actor;
+  // A person's name owes nothing as `pending`, and this claim is confirmed.
+  failed.worker_claim = isWorkerClaimActor(child.bead_id, failed.claim_actor)
+    ? 'pending'
+    : child.worker_claim;
+}
+
+/**
  * @param {Queue} queue
  * @param {string} bead_id
  * @param {boolean} reset
@@ -4384,6 +4407,10 @@ function clearFailureResume(queue, bead_id, reset) {
       !hubWindowPending(queue.attempts[child])
     ) {
       if (queue.attempts[child]?.hub_phase !== 'refused') {
+        returnOwedClaim(
+          queue.attempts[child],
+          queue.attempts[record.reservation?.failed_attempt_id ?? '']
+        );
         delete queue.attempts[child];
       }
     } else if (queue.attempts[child] && record.reservation) {
@@ -10928,8 +10955,8 @@ function heldBeads(q) {
 }
 
 /**
- * Whether ONE record may leave `queue.json` — processed-terminal (§7) and not
- * holding a serial lane (§3).
+ * Whether ONE record may leave `queue.json` — processed-terminal (§7), owing no
+ * claim, and not holding a serial lane (§3).
  *
  * The lane half is {@link attemptHoldsSerialLane}, the same judgment
  * `scheduler.js` `activeLaneLineages` reads: `dismissed_at` is a UI hide, never
@@ -10955,6 +10982,11 @@ function isTransferableRecord(attempt, facts) {
     return false;
   }
   if (!isProcessedTerminalAttempt(attempt)) {
+    return false;
+  }
+  // Only the records here are ever asked to give a claim back (UI-rh8q). A
+  // delivered bead's status belongs to its delivery.
+  if (attempt.status !== 'done' && owesClaimRelease(attempt)) {
     return false;
   }
   return (
@@ -13993,7 +14025,26 @@ export function createQueueStore(options = {}) {
         if (!next.interactive_sessions[key]) {
           return false;
         }
-        finishResolution(next, next.interactive_sessions[key], now());
+        const record = next.interactive_sessions[key];
+        const attempt = next.attempts[record.attempt_id ?? ''];
+        // A launch records its window before its attempt, so a server that died
+        // in between left this record as the only proof that a window opened.
+        if (
+          record.kind === 'session_lane' &&
+          attempt?.exec === 'session' &&
+          !attempt.interactive?.pane_id
+        ) {
+          const { pane_id, tmux_session, tmux_window, mux } = record;
+          attempt.interactive =
+            normalizeSessionLaneWindow({
+              ...attempt.interactive,
+              pane_id,
+              tmux_session,
+              tmux_window,
+              mux
+            }) ?? undefined;
+        }
+        finishResolution(next, record, now());
         delete next.interactive_sessions[key];
         return true;
       });
@@ -17766,14 +17817,22 @@ export function createQueueStore(options = {}) {
           }
           delete next.session_handoffs[attempt.bead_id];
         }
+        // A restart records a reserved child again under the same id, and its
+        // first life may already have claimed the bead.
+        const recorded = next.attempts[attempt.attempt_id];
+        if (owesClaimRelease(recorded)) {
+          child.claim_actor = recorded.claim_actor;
+          child.worker_claim = recorded.worker_claim;
+        }
         next.attempts[attempt.attempt_id] = child;
         return true;
       });
     },
 
     /**
-     * Roll back a launch reservation that never gained a process, window, or
-     * Worker claim. Leave the queue row and its preceding attempt intact.
+     * Roll back a launch reservation that never gained a process or window and
+     * owes no Worker claim. Leave the queue row and its preceding attempt
+     * intact.
      *
      * @param {string} workspace
      * @param {string} attempt_id
@@ -17793,7 +17852,7 @@ export function createQueueStore(options = {}) {
             : attempt.status !== 'running') ||
           attempt.started_at !== null ||
           attempt.agy_review_launch_requested === true ||
-          attempt.worker_claim === 'written' ||
+          owesClaimRelease(attempt) ||
           hubWindowPending(attempt) ||
           hasFailureResumeLaunchEvidence(next, attempt_id)
         ) {

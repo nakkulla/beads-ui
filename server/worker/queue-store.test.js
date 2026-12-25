@@ -15848,6 +15848,122 @@ describe('worker/queue-store record transfer', () => {
     });
   }
 
+  /**
+   * One attempt of `UI-rh8q` with the claim record a cut-off start leaves.
+   *
+   * @param {Partial<import('./queue-store.js').Attempt>} patch
+   */
+  function claimedAttempt(patch) {
+    return {
+      attempt_id: 'UI-rh8q-1798129000000-1',
+      bead_id: 'UI-rh8q',
+      claim_actor: 'bdui-UI-rh8q-1798129000000-1',
+      finished_at: 1000,
+      ...patch
+    };
+  }
+
+  test.each(
+    /** @type {const} */ ([
+      ['superseded', 'pending'],
+      ['superseded', 'written'],
+      ['failed', 'pending'],
+      ['failed', 'written']
+    ])
+  )(
+    'keeps a processed %s attempt whose %s claim is still owed',
+    (status, worker_claim) => {
+      const { store } = storeWithTimeline();
+
+      append(
+        store,
+        claimedAttempt({ status, worker_claim, dismissed_at: 1001 })
+      );
+
+      expect(
+        store.snapshot(WS).attempts['UI-rh8q-1798129000000-1']
+      ).toMatchObject({ status, worker_claim });
+    }
+  );
+
+  test('moves a held attempt out once its claim is settled', () => {
+    const { store } = storeWithTimeline();
+    const attempt = claimedAttempt({
+      status: 'superseded',
+      worker_claim: 'pending'
+    });
+    append(store, attempt);
+
+    store.updateAttempt(WS, {
+      attempt_id: attempt.attempt_id,
+      patch: { worker_claim: 'released' }
+    });
+
+    expect(store.snapshot(WS).attempts[attempt.attempt_id]).toBeUndefined();
+    expect(
+      createQueueStore().readAttempt(WS, 'UI-rh8q', attempt.attempt_id)
+        ?.worker_claim
+    ).toBe('released');
+  });
+
+  test.each([
+    ['a done attempt', { status: 'done', worker_claim: 'written' }],
+    [
+      "a person's unconfirmed claim",
+      {
+        status: 'superseded',
+        worker_claim: 'pending',
+        claim_actor: 'bdui-operator'
+      }
+    ],
+    [
+      'an unconfirmed claim without a name',
+      {
+        status: 'superseded',
+        worker_claim: 'pending',
+        claim_actor: undefined
+      }
+    ]
+  ])('moves %s out without waiting for its claim', (_name, patch) => {
+    const { store } = storeWithTimeline();
+    const attempt = claimedAttempt(/** @type {any} */ (patch));
+
+    append(store, attempt);
+
+    expect(store.snapshot(WS).attempts[attempt.attempt_id]).toBeUndefined();
+  });
+
+  test('refuses to roll back an unstarted attempt that still owes its claim', () => {
+    const { store } = storeWithTimeline();
+    const attempt = claimedAttempt({
+      status: 'running',
+      worker_claim: 'pending',
+      finished_at: null
+    });
+    append(store, attempt);
+
+    const result = store.rollbackUnstartedAttempt(WS, attempt.attempt_id);
+
+    expect(result.ok).toBe(false);
+    expect(store.snapshot(WS).attempts[attempt.attempt_id]).toBeDefined();
+  });
+
+  test("rolls back an unstarted attempt under a person's name", () => {
+    const { store } = storeWithTimeline();
+    const attempt = claimedAttempt({
+      status: 'running',
+      worker_claim: 'pending',
+      claim_actor: 'operator',
+      finished_at: null
+    });
+    append(store, attempt);
+
+    const result = store.rollbackUnstartedAttempt(WS, attempt.attempt_id);
+
+    expect(result.ok).toBe(true);
+    expect(store.snapshot(WS).attempts[attempt.attempt_id]).toBeUndefined();
+  });
+
   test('preserves the selected model, request ID and response through record transfer', () => {
     const { store } = storeWithTimeline();
     /** @type {Partial<import('./queue-store.js').Attempt>} */
@@ -22658,6 +22774,162 @@ describe('attempt failure resume reservation', () => {
 
     expect(result.ok).toBe(false);
     expect(store.snapshot(WS).attempt_failure_resumes.B1).toBeUndefined();
+  });
+
+  const FAILED_ID = 'B1-1798129000000-1';
+  const CHILD_ID = 'B1-1798129000000-2';
+
+  /**
+   * A failure whose reserved child already recorded its claim.
+   *
+   * @param {{ failed?: any, child?: any }} [input]
+   */
+  function reserveClaimedChild(input = {}) {
+    const store = createQueueStore({
+      timeline: createBeadTimeline({ workspace_root: WS })
+    });
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: FAILED_ID,
+        bead_id: 'B1',
+        status: 'running',
+        claim_actor: 'bdui-' + FAILED_ID,
+        worker_claim: 'released',
+        ...input.failed
+      }
+    });
+    store.updateAttempt(WS, {
+      attempt_id: FAILED_ID,
+      patch: { status: 'failed', cause: 'session_failed:is_error' },
+      failure_resume: {
+        child_attempt_id: CHILD_ID,
+        fingerprint: 'fingerprint',
+        tier: 'individual',
+        route: 'spec_backed'
+      }
+    });
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: CHILD_ID,
+        bead_id: 'B1',
+        claim_actor: 'bdui-' + FAILED_ID,
+        worker_claim: 'pending',
+        ...input.child
+      },
+      failure_resume_source: FAILED_ID
+    });
+    return store;
+  }
+
+  test.each(/** @type {const} */ (['pending', 'written']))(
+    'returns the %s claim of a cleared child to the failed attempt',
+    (worker_claim) => {
+      const store = reserveClaimedChild({ child: { worker_claim } });
+
+      store.clearAttemptFailureResume(WS, {
+        bead_id: 'B1',
+        child_attempt_id: CHILD_ID
+      });
+
+      const queue = store.snapshot(WS);
+      expect(queue.attempts[CHILD_ID]).toBeUndefined();
+      expect(queue.attempts[FAILED_ID]).toMatchObject({
+        status: 'failed',
+        cause: 'session_failed:is_error',
+        claim_actor: 'bdui-' + FAILED_ID,
+        worker_claim: 'pending'
+      });
+      expect(queue.attempt_failure_resumes.B1).toEqual({
+        fingerprints: ['fingerprint'],
+        reservation: null
+      });
+    }
+  );
+
+  test('returns the name of a cleared child to a failed attempt without one', () => {
+    const store = reserveClaimedChild({
+      failed: { claim_actor: undefined, worker_claim: null },
+      child: { claim_actor: 'bdui-' + CHILD_ID }
+    });
+
+    store.clearAttemptFailureResume(WS, { bead_id: 'B1' });
+
+    expect(store.snapshot(WS).attempts[FAILED_ID]).toMatchObject({
+      claim_actor: 'bdui-' + CHILD_ID,
+      worker_claim: 'pending'
+    });
+  });
+
+  test.each([
+    ['another Worker name', 'bdui-' + FAILED_ID],
+    ["a person's name", 'operator']
+  ])(
+    'follows the name an older child claimed under past %s',
+    (_name, claim_actor) => {
+      const store = reserveClaimedChild({
+        failed: { claim_actor },
+        child: { claim_actor: 'bdui-' + CHILD_ID, worker_claim: 'written' }
+      });
+
+      store.clearAttemptFailureResume(WS, { bead_id: 'B1' });
+
+      expect(store.snapshot(WS).attempts[FAILED_ID]).toMatchObject({
+        claim_actor: 'bdui-' + CHILD_ID,
+        worker_claim: 'pending'
+      });
+    }
+  );
+
+  test('returns an unconfirmed claim to a failed attempt that still held it', () => {
+    const store = reserveClaimedChild({ failed: { worker_claim: 'written' } });
+
+    store.clearAttemptFailureResume(WS, { bead_id: 'B1' });
+
+    expect(store.snapshot(WS).attempts[FAILED_ID]).toMatchObject({
+      claim_actor: 'bdui-' + FAILED_ID,
+      worker_claim: 'pending'
+    });
+  });
+
+  test("keeps the confirmed claim a cleared child holds under a person's name", () => {
+    const store = reserveClaimedChild({
+      failed: { claim_actor: 'operator' },
+      child: { claim_actor: 'operator', worker_claim: 'written' }
+    });
+
+    store.clearAttemptFailureResume(WS, { bead_id: 'B1' });
+
+    expect(store.snapshot(WS).attempts[FAILED_ID]).toMatchObject({
+      claim_actor: 'operator',
+      worker_claim: 'written'
+    });
+  });
+
+  test('leaves the failed attempt alone when the cleared child owes nothing', () => {
+    const store = reserveClaimedChild({ child: { worker_claim: 'released' } });
+
+    store.clearAttemptFailureResume(WS, { bead_id: 'B1' });
+
+    expect(store.snapshot(WS).attempts[FAILED_ID].worker_claim).toBe(
+      'released'
+    );
+  });
+
+  test('keeps the owed claim when the reserved child is recorded again', () => {
+    const store = reserveClaimedChild();
+
+    const result = store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: { attempt_id: CHILD_ID, bead_id: 'B1' },
+      failure_resume_source: FAILED_ID
+    });
+
+    expect(result.queue.attempts[CHILD_ID]).toMatchObject({
+      claim_actor: 'bdui-' + FAILED_ID,
+      worker_claim: 'pending'
+    });
   });
 
   test('clears the reservation and fingerprint on authoritative closure', () => {
