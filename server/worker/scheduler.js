@@ -16623,8 +16623,9 @@ export function createScheduler(deps) {
     });
   }
 
-  /** The result-line stand-in the `[워커로 이어가기]` click carries (§3.6). */
-  const CONVERSATION_BUTTON_LINE = '사용자가 [워커로 이어가기]로 넘김';
+  /** The result-line stand-in the `[Worker에 작업 재개 요청]` click carries (§3.6). */
+  const CONVERSATION_BUTTON_LINE =
+    '사용자가 [Worker에 작업 재개 요청]으로 넘김';
 
   /**
    * Whether an interactive record is a Worker session conversation still
@@ -19503,7 +19504,7 @@ export function createScheduler(deps) {
                 ? failure.code
                 : 'repo_operation_failed',
             reason_detail: `자가 수리: 소진 — ${exhausted}`,
-            next_action: '[세션에서 이어가기]·[↻ 정리 재시도]',
+            next_action: '[세션에서 해결]·[↻ 정리 재시도]',
             conversation,
             repo: exhausted_landing?.attempt.repo ?? workspace
           });
@@ -31960,7 +31961,8 @@ export function createScheduler(deps) {
         bead_id,
         failure_class: STALE_RESIDUE_FAILURE_CLASS,
         reason,
-        next_action: '[세션에서 이어가기]·[↻ 이어하기]·[폐기]',
+        next_action:
+          '[세션에서 해결]·⋯ 다른 작업에서 [Worker에 작업 재개 요청]·[폐기]',
         conversation,
         repo: repo ?? workspace
       });
@@ -32103,7 +32105,7 @@ export function createScheduler(deps) {
             : 'repo_operation_failed',
         reason_detail:
           typeof failure.summary === 'string' ? failure.summary : null,
-        next_action: '[세션에서 이어가기]·[↻ 정리 재시도]',
+        next_action: '[세션에서 해결]·[↻ 정리 재시도]',
         conversation,
         repo
       });

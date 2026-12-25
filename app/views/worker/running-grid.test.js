@@ -5,6 +5,8 @@ import {
   formatWorkerChip
 } from '../../utils/exec-settings-chip.js';
 import { formatClockLocal } from '../../utils/relative-time.js';
+import { resumeButtonKind } from '../../utils/resume-flow.js';
+import { renderWithMenu } from './other-actions.js';
 import {
   runningGridTemplate,
   runningTile,
@@ -17,6 +19,55 @@ import {
   stoppedItem
 } from './stopped-attempt-fixture.js';
 import { tileResolveFields } from './tile-resolve.js';
+
+test('keeps the selected menu item through a snapshot and returns focus on Escape', () => {
+  const mount = document.createElement('div');
+  document.body.append(mount);
+  const draw = () =>
+    renderWithMenu(mount, () =>
+      render(
+        runningTile(
+          runningTileInput({
+            id: 'X',
+            attempt_id: 'a1',
+            run_state: 'provider_hold'
+          }),
+          1000
+        ),
+        mount
+      )
+    );
+  const press = (/** @type {string} */ key) =>
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key, bubbles: true })
+    );
+  draw();
+  const trigger = /** @type {HTMLButtonElement} */ (
+    mount.querySelector('.worker-actions__open')
+  );
+
+  trigger.focus();
+  press('Enter');
+  press('ArrowDown');
+  draw();
+
+  expect(document.activeElement?.textContent?.trim()).toBe(
+    '다른 방법으로 작업 재개'
+  );
+  press('Home');
+  expect(document.activeElement?.textContent?.trim()).toBe(
+    'Worker에 작업 재개 요청'
+  );
+  press('End');
+  press('ArrowUp');
+  expect(document.activeElement?.textContent?.trim()).toBe(
+    'Worker에 작업 재개 요청'
+  );
+  press('Escape');
+  expect(document.activeElement).toBe(trigger);
+  expect(trigger.getAttribute('aria-expanded')).toBe('false');
+  mount.remove();
+});
 
 describe('worker failed running tile template', () => {
   beforeEach(() => {
@@ -73,8 +124,9 @@ describe('worker failed running tile template', () => {
       )
     ).toBeNull();
     expect(
-      mount.querySelector('.rtile__hd-actions .rtile__resume')?.textContent
-    ).toContain('이어하기');
+      mount.querySelector('.rtile__foot [role="menuitem"].rtile__resume')
+        ?.textContent
+    ).toContain('Worker에 작업 재개 요청');
     expect(
       mount.querySelector('.rtile__hd-actions .rtile__discard')
     ).not.toBeNull();
@@ -186,6 +238,15 @@ describe('worker failed running tile template', () => {
         {
           bead_id: 'UI-1',
           attempt_id: 'attempt-1',
+          ...tileResolveFields({
+            id: 'UI-1',
+            attempt_id: 'attempt-1',
+            run_state: 'failed',
+            failure: {
+              resume_eligible: false,
+              resume_reason: 'session_id 없는 구 attempt — 작업 재개 불가'
+            }
+          }),
           title: 'failed work',
           runner: 'claude',
           model: 'opus',
@@ -208,7 +269,7 @@ describe('worker failed running tile template', () => {
             quickfix_lane: true,
             quickfix_landing: { cursor: null },
             resume_eligible: false,
-            resume_reason: 'session_id 없는 구 attempt — 이어하기 불가',
+            resume_reason: 'session_id 없는 구 attempt — 작업 재개 불가',
             landed: false,
             confirmation: 'unmerged'
           },
@@ -236,7 +297,7 @@ describe('worker failed running tile template', () => {
       '⛔ 착지 실패'
     );
     expect(resume.disabled).toBe(true);
-    expect(resume.title).toBe('session_id 없는 구 attempt — 이어하기 불가');
+    expect(resume.title).toBe('session_id 없는 구 attempt — 작업 재개 불가');
     expect(tile.querySelector('.rtile__dismiss')).toBeNull();
     expect(tile.querySelector('.rtile__session')).toBeNull();
     expect(tile.querySelector('.rtile__pause')).toBeNull();
@@ -437,6 +498,16 @@ describe('worker failed running tile template', () => {
       runningTile(
         tileInput({
           failed: true,
+          other_actions: [
+            {
+              button: /** @type {const} */ ('resume'),
+              label: 'Worker에 작업 재개 요청',
+              op: 'worker-attempt-resume',
+              title: '같은 세션으로 이어서 진행',
+              attempt_id: 'a1',
+              enabled: true
+            }
+          ],
           failure: failureInput({ open: true, ...patch })
         }),
         5000
@@ -466,7 +537,7 @@ describe('worker failed running tile template', () => {
     });
 
     expect(text).toContain('원격 연결과 관측 상태를 확인하는 것이 먼저입니다.');
-    expect(text).toContain('[이어하기]로 같은 세션에서');
+    expect(text).toContain('[Worker에 작업 재개 요청]으로 같은 세션에서');
   });
 
   test('says no direction for the resume button in a failed tile detail', () => {
@@ -506,6 +577,11 @@ describe('worker failed running tile template', () => {
       runningTile(
         tileInput({
           failed: true,
+          ...tileResolveFields({
+            id: 'UI-t1',
+            attempt_id: 'a1',
+            run_state: 'failed'
+          }),
           failure: failureInput({
             open: true,
             cause: 'base_fetch_failed',
@@ -520,7 +596,7 @@ describe('worker failed running tile template', () => {
 
     const text = mount.querySelector('.rtile__failure-pop')?.textContent || '';
     expect(text).toContain(sentence);
-    expect(text).not.toContain('[이어하기]로 같은 세션에서');
+    expect(text).not.toContain('[Worker에 작업 재개 요청]으로 같은 세션에서');
     expect(
       document.querySelector('.rtile__resume')?.hasAttribute('disabled')
     ).toBe(false);
@@ -2113,8 +2189,11 @@ describe('세션 타일의 session_ref (UI-4xzk §6.4)', () => {
     const tile = renderSession({
       session_refs: [view()],
       root_dir: '/repo-a',
-      handoff_action: true,
-      handoff_op: 'session-worker-handoff',
+      ...tileResolveFields({
+        id: 'UI-t1',
+        kind: 'session',
+        session_refs: [view()]
+      }),
       finish_action: { enabled: true, title: FINISH_TITLE, label: '마무리' }
     });
     const button = /** @type {HTMLButtonElement} */ (
@@ -2125,7 +2204,7 @@ describe('세션 타일의 session_ref (UI-4xzk §6.4)', () => {
     expect(tile.querySelectorAll('.rtile__handoff')).toHaveLength(1);
     expect(
       button.nextElementSibling?.matches(
-        '.op-btn.rtile__handoff[data-handoff-op="session-worker-handoff"]'
+        '.worker-actions:has(.rtile__handoff[data-handoff-op="session-worker-handoff"])'
       )
     ).toBe(true);
     expect(button.disabled).toBe(false);
@@ -2333,7 +2412,7 @@ describe('세션 타일의 session_ref (UI-4xzk §6.4)', () => {
   const FORK_ACTIONS = [
     {
       op: 'external_wait_resume',
-      label: '[워커로 이어가기]',
+      label: '[Worker에 작업 재개 요청]',
       title: 'fork',
       payload: { ...EXTERNAL_PAYLOAD, mode: 'fork' }
     }
@@ -2639,13 +2718,13 @@ describe('세션 타일의 session_ref (UI-4xzk §6.4)', () => {
   const SESSION_COMPLETE_ACTIONS = [
     {
       op: 'external_wait_resume',
-      label: '[세션에서 이어가기]',
+      label: '[이어하기]',
       placement: 'card',
       payload: { ...EXTERNAL_PAYLOAD, mode: 'session' }
     },
     {
       op: 'external_wait_resume',
-      label: '[워커로 이어가기]',
+      label: '[Worker에 작업 재개 요청]',
       placement: 'card',
       payload: { ...EXTERNAL_PAYLOAD, mode: 'fork' }
     },
@@ -2668,7 +2747,7 @@ describe('세션 타일의 session_ref (UI-4xzk §6.4)', () => {
       Array.from(
         tile.querySelectorAll('.rtile__foot [data-external-wait-op]')
       ).map((button) => button.textContent?.trim())
-    ).toEqual(['세션에서 이어가기', '워커로 이어가기']);
+    ).toEqual(['이어하기', 'Worker에 작업 재개 요청']);
   });
 
   test('makes the session exit primary on a session-preferred bead', () => {
@@ -3027,6 +3106,7 @@ describe('worker 대기 타일 (UI-5ym8 §8)', () => {
       started_at: 1000,
       parked: true,
       resolve_action: true,
+      resolve_label: '이어하기',
       resolve_enabled: true,
       resolve_title: '파킹 문의 세션 열기',
       status: 'parked',
@@ -3053,8 +3133,7 @@ describe('worker 대기 타일 (UI-5ym8 §8)', () => {
         quickfix_lane: false,
         quickfix_landing: null,
         resume_eligible: false,
-        resume_reason:
-          '확인 필요 — [세션에서 이어가기]로 같은 세션과 대화합니다',
+        resume_reason: '확인 필요 — [이어하기]로 같은 세션과 대화합니다',
         landed: false,
         confirmation: 'unmerged'
       },
@@ -3146,7 +3225,7 @@ describe('worker 대기 타일 (UI-5ym8 §8)', () => {
     expect(mount.querySelector('[data-seam="tile-log-path"]')).toBeNull();
   });
 
-  test('offers 세션에서 이어가기 and 폐기 in the parked action foot', () => {
+  test('offers 이어하기 and 폐기 in the parked action foot', () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
 
     render(runningGridTemplate([parkTile()]), mount);
@@ -3155,7 +3234,7 @@ describe('worker 대기 타일 (UI-5ym8 §8)', () => {
       mount.querySelector('.rtile__foot')
     );
     expect(foot.querySelector('.rtile__resolve')?.textContent?.trim()).toBe(
-      '세션에서 이어가기'
+      '이어하기'
     );
     expect(foot.querySelector('.rtile__discard')?.textContent?.trim()).toBe(
       '폐기'
@@ -3312,6 +3391,7 @@ test('groups the lane and route before recovery controls', () => {
   const tile = tileInput({
     waiting: true,
     resolve_action: true,
+    resolve_label: '이어하기',
     lane_origin: { kind: 'parallel' },
     workflow: {
       route: 'spec_backed',
@@ -3343,6 +3423,11 @@ describe('worker 공급자 보류 타일', () => {
       bead_id: 'UI-provider',
       attempt_id: 'attempt-provider',
       title: 'provider-held work',
+      ...tileResolveFields({
+        id: 'UI-provider',
+        attempt_id: 'attempt-provider',
+        run_state: 'provider_hold'
+      }),
       runner: 'claude',
       model: 'opus-4.8',
       started_at: 1000,
@@ -3374,7 +3459,12 @@ describe('worker 공급자 보류 타일', () => {
       Array.from(mount.querySelectorAll('.rtile__foot button')).map((button) =>
         button.textContent?.trim()
       )
-    ).toEqual(['↻ 이어하기', '⋯ 다른 방법으로', '폐기']);
+    ).toEqual([
+      '폐기',
+      '⋯',
+      'Worker에 작업 재개 요청',
+      '다른 방법으로 작업 재개'
+    ]);
   });
 
   test('renders hold detail with the non-failure heading and available rows', () => {
@@ -3555,6 +3645,7 @@ describe('worker 선행 대기 타일 (선행 대기 계층 §5.2)', () => {
             status_label: undefined,
             can_resume: true,
             resolve_action: true,
+            resolve_label: '이어하기',
             wait: {
               summary: '원래 summary',
               blockers: [],
@@ -3585,7 +3676,7 @@ describe('worker 선행 대기 타일 (선행 대기 계층 §5.2)', () => {
     }
   );
 
-  test('draws the handoff button right after the resolve action', () => {
+  test('draws the handoff in the menu after the resolve action', () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
 
     render(
@@ -3593,7 +3684,17 @@ describe('worker 선행 대기 타일 (선행 대기 계층 §5.2)', () => {
         waitTile({
           status_label: undefined,
           resolve_action: true,
-          handoff_action: true,
+          resolve_label: '이어하기',
+          other_actions: [
+            {
+              button: /** @type {const} */ ('handoff'),
+              label: 'Worker에 작업 재개 요청',
+              op: 'worker-conversation-handoff',
+              title: '작업 재개',
+              attempt_id: 'a1',
+              enabled: true
+            }
+          ],
           handoff_attempt_id: 'a1',
           wait: {
             summary: 'summary',
@@ -3613,9 +3714,11 @@ describe('worker 선행 대기 타일 (선행 대기 계층 §5.2)', () => {
     );
 
     const button = /** @type {HTMLElement|null} */ (
-      mount.querySelector('.rtile__foot .rtile__resolve + .rtile__handoff')
+      mount.querySelector(
+        '.rtile__foot .rtile__resolve ~ .worker-actions .rtile__handoff'
+      )
     );
-    expect(button?.textContent?.trim()).toBe('워커로 이어가기');
+    expect(button?.textContent?.trim()).toBe('Worker에 작업 재개 요청');
     expect(button?.dataset.attemptId).toBe('a1');
   });
 
@@ -3709,6 +3812,7 @@ describe('worker 선행 대기 타일 (선행 대기 계층 §5.2)', () => {
           status_label: undefined,
           can_resume: false,
           resolve_action: true,
+          resolve_label: '이어하기',
           wait: {
             summary: null,
             blockers: [],
@@ -4188,6 +4292,12 @@ describe('worker failed tile resume button (UI-8h1x §3.3a)', () => {
         {
           bead_id: 'UI-8h1x',
           attempt_id: 'attempt-1',
+          ...tileResolveFields({
+            id: 'UI-8h1x',
+            attempt_id: 'attempt-1',
+            run_state: 'failed',
+            failure: { quickfix_landing: landing }
+          }),
           title: 'landing failed',
           runner: 'claude',
           model: 'opus',
@@ -4240,8 +4350,8 @@ describe('worker failed tile resume button (UI-8h1x §3.3a)', () => {
   test('labels a session-natured failure as a session continuation', () => {
     const resume = renderResumeButton({ reason: 'push_not_contained' });
 
-    expect(resume.textContent?.trim()).toBe('↻ 이어하기');
-    expect(resume.getAttribute('aria-label')).toBe('이어하기');
+    expect(resume.textContent?.trim()).toBe('Worker에 작업 재개 요청');
+    expect(resume.getAttribute('aria-label')).toBe('Worker에 작업 재개 요청');
     expect(resume.title).toBe('같은 세션으로 이어서 진행');
   });
 
@@ -4263,7 +4373,7 @@ describe('worker failed tile resume button (UI-8h1x §3.3a)', () => {
 
     const session = renderResumeButton({ reason: 'head_mismatch' });
 
-    expect(session.dataset.resumeKind).toBe('session');
+    expect(resumeButtonKind(session.dataset.resumeKind)).toBe('session');
   });
 
   test('follows the label in the disabled fallback title', () => {
@@ -4282,32 +4392,38 @@ describe('worker failed tile resume button (UI-8h1x §3.3a)', () => {
       reason: 'containment_unobservable',
       resume_eligible: false,
       resume_reason:
-        '이미 이어받은 attempt (child attempt 존재) — 이어하기 불가'
+        '이미 이어받은 attempt (child attempt 존재) — 작업 재개 불가'
     });
 
     expect(resume.title).toBe(
-      '이미 이어받은 attempt (child attempt 존재) — 이어하기 불가'
+      '이미 이어받은 attempt (child attempt 존재) — 작업 재개 불가'
     );
   });
 
   // 두 종류가 갈라 놓는 것은 문구·title·aria뿐이다. 셀렉터와 슬롯은 같아야 하고,
   // UI-6g3t §3.2가 그 셀렉터에 형태 토큰 `.op-btn`을 덧붙였다.
-  test('keeps the class and the tile position unchanged across both kinds', () => {
-    const settlement = renderResumeButton({
-      reason: 'containment_unobservable'
-    });
-    const session = renderResumeButton({ reason: 'push_not_contained' });
+  test('keeps the resume class and moves session resume into the menu', () => {
+    const places = ['containment_unobservable', 'push_not_contained'].map(
+      (reason) => {
+        const button = renderResumeButton({ reason });
+        return [
+          button.className,
+          button.closest('.rtile__hd-actions') !== null,
+          button.closest('.rtile__foot [role="menu"]') !== null
+        ];
+      }
+    );
 
-    expect(settlement.className).toBe('op-btn rtile__resume');
-    expect(session.className).toBe(settlement.className);
-    expect(settlement.closest('.rtile__hd-actions')).not.toBeNull();
-    expect(session.closest('.rtile__hd-actions')).not.toBeNull();
+    expect(places).toEqual([
+      ['op-btn rtile__resume', true, false],
+      ['op-btn rtile__resume', false, true]
+    ]);
   });
 });
 
 // UI-jw27 §4: 폐기는 실행 중 타일에서도 시작되므로 그 실패 행도
-// [세션에서 이어가기] 출구를 가져야 한다 (UI-18a5 §3.2).
-describe('worker running tile — [세션에서 이어가기] (UI-jw27 §4)', () => {
+// [세션에서 해결] 출구를 가져야 한다 (UI-18a5 §3.2).
+describe('worker running tile — [세션에서 해결] (UI-jw27 §4)', () => {
   beforeEach(() => {
     document.body.innerHTML = '<div id="m"></div>';
   });
@@ -4337,6 +4453,7 @@ describe('worker running tile — [세션에서 이어가기] (UI-jw27 §4)', ()
       runningGridTemplate([
         tileWith({
           resolve_action: true,
+          resolve_label: '세션에서 해결',
           resolve_enabled: true,
           resolve_title: '세션을 띄웁니다'
         })
@@ -4350,7 +4467,7 @@ describe('worker running tile — [세션에서 이어가기] (UI-jw27 §4)', ()
 
     expect([button.disabled, button.textContent?.trim()]).toEqual([
       false,
-      '세션에서 이어가기'
+      '세션에서 해결'
     ]);
   });
 
@@ -4367,7 +4484,11 @@ describe('worker running tile — [세션에서 이어가기] (UI-jw27 §4)', ()
 
     render(
       runningGridTemplate([
-        tileWith({ resolve_action: true, resolve_enabled: false })
+        tileWith({
+          resolve_action: true,
+          resolve_label: '세션에서 해결',
+          resolve_enabled: false
+        })
       ]),
       mount
     );
@@ -4606,7 +4727,7 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
     };
   }
 
-  test('orders 세션에서 이어가기 · 워커로 이어가기 · 폐기 포기 on a failed tile', () => {
+  test('orders 세션에서 해결 · 폐기 재시도 · 폐기 포기 on a failed tile', () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
 
     render(
@@ -4614,6 +4735,7 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
         failedTile({
           discard: failedDiscard(),
           resolve_action: true,
+          resolve_label: '세션에서 해결',
           resolve_enabled: true,
           pair_anchor: 'discard'
         })
@@ -4640,8 +4762,9 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
     render(
       runningGridTemplate([
         failedTile({
-          discard: failedDiscard({ label: '워커로 이어가기' }),
+          discard: failedDiscard({ label: '폐기 재시도' }),
           resolve_action: true,
+          resolve_label: '세션에서 해결',
           resolve_enabled: true,
           pair_anchor: 'discard'
         })
@@ -4654,7 +4777,7 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
       Array.from(foot?.querySelectorAll('button') || []).map((el) =>
         el.textContent?.trim()
       )
-    ).toEqual(['세션에서 이어가기', '워커로 이어가기', '폐기 포기']);
+    ).toEqual(['세션에서 해결', '폐기 재시도', '폐기 포기']);
     expect(
       mount.querySelector('.rtile__hd-actions button.rtile__discard')
     ).toBe(null);
@@ -4669,8 +4792,9 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
           failed: false,
           status: /** @type {const} */ ('running'),
           status_label: '실행 중',
-          discard: failedDiscard({ label: '워커로 이어가기' }),
+          discard: failedDiscard({ label: '폐기 재시도' }),
           resolve_action: true,
+          resolve_label: '세션에서 해결',
           resolve_enabled: true,
           pair_anchor: 'discard'
         })
@@ -4683,7 +4807,7 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
       Array.from(foot?.querySelectorAll('button') || []).map((el) =>
         el.textContent?.trim()
       )
-    ).toEqual(['세션에서 이어가기', '워커로 이어가기', '폐기 포기']);
+    ).toEqual(['세션에서 해결', '폐기 재시도', '폐기 포기']);
   });
 
   test('keeps a plain discard in the header actions', () => {
@@ -4782,6 +4906,7 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
           started_at: 1,
           parked: true,
           resolve_action: true,
+          resolve_label: '세션에서 해결',
           resolve_enabled: true,
           status: /** @type {const} */ ('parked'),
           status_label: '세션 대기',
@@ -4799,7 +4924,7 @@ describe('worker running tile — [폐기 포기] (discard-abandon §3.1)', () =
       Array.from(foot.querySelectorAll('button')).map((el) =>
         el.textContent?.trim()
       )
-    ).toEqual(['백업 정리 재시도', '폐기 포기', '세션에서 이어가기']);
+    ).toEqual(['백업 정리 재시도', '폐기 포기', '세션에서 해결']);
   });
 });
 
@@ -5397,7 +5522,7 @@ describe('shared running tile input (UI-yvhx)', () => {
     ]);
   });
 
-  test('draws [세션에서 이어가기] in the foot of a residue disposition failure tile (UI-68r5 §3.2)', () => {
+  test('draws [세션에서 해결] in the foot of a residue disposition failure tile (UI-68r5 §3.2)', () => {
     document.body.innerHTML = '<div id="m"></div>';
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
     const tile = runningTileInput({
@@ -5419,7 +5544,7 @@ describe('shared running tile input (UI-yvhx)', () => {
 
     expect(
       mount.querySelector('.rtile__foot .rtile__resolve')?.textContent?.trim()
-    ).toBe('세션에서 이어가기');
+    ).toBe('세션에서 해결');
   });
 });
 
@@ -5461,6 +5586,7 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
       attempt_id: 'a1',
       title: '세션 레인',
       run_state: 'running',
+      session_return: 'focus',
       exec: 'session',
       runner: 'claude',
       model: 'opus',
@@ -5484,7 +5610,7 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
     expect(tile.textContent).toContain(reason);
   });
 
-  test('puts the session drawer button in slot 1 without continuation or pause', () => {
+  test('puts the session drawer in slot 1 and the return in slot 6', () => {
     const tile = renderLaneTile();
 
     const actions = /** @type {HTMLElement} */ (
@@ -5494,7 +5620,9 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
       '▤ 세션'
     );
     expect(tile.querySelector('.rtile__pause')).toBeNull();
-    expect(tile.querySelector('.rtile__resolve')).toBeNull();
+    expect(tile.querySelectorAll('.rtile__foot .rtile__resolve')).toHaveLength(
+      1
+    );
   });
 
   test('stands ↗ Discord beside the button when the window is bridged', () => {
@@ -5556,7 +5684,7 @@ describe('session-lane running tile (UI-lbm5 §4.6)', () => {
   test.each([{ attempt_id: 'old-attempt' }, { provider: 'agy' }])(
     'omits the drawer button for an unsupported session record %j',
     (patch) => {
-      const tile = renderLaneTile(patch);
+      const tile = renderLaneTile(patch, { session_return: undefined });
 
       expect(tile.querySelector('.rtile__session')).toBeNull();
       expect(tile.querySelector('.rtile__resolve')).toBeNull();
@@ -5654,19 +5782,19 @@ describe('일시정지 타일의 이어가기 (UI-6kj0 §3.2)', () => {
     actions: [
       {
         op: 'worker-resolve-in-session',
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         payload: { bead_id: 'UI-6', root_dir: '/repo' }
       },
       {
         op: 'worker-conversation-handoff',
-        label: '[워커로 이어가기]',
+        label: '[Worker에 작업 재개 요청]',
         payload: { bead_id: 'UI-6', root_dir: '/repo', attempt_id: 'a6' }
       }
     ],
     notify_plan: { on_complete: 'none', on_overdue: 'none' }
   };
 
-  test('stands [세션에서 이어가기] alone in the paused tile foot', () => {
+  test('stands [이어하기] alone in the paused tile foot', () => {
     const mount = /** @type {HTMLElement} */ (document.getElementById('m'));
 
     render(runningGridTemplate([pausedTile()], now), mount);
@@ -5797,7 +5925,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
       release: '답하면 대기가 풀린다',
       verdict: 'action_required',
       verdict_reason: { code: 'awaiting', message: '검증 실패로 멈춤' },
-      resolution: '[이어하기]로 같은 세션에서 다시 이어간다',
+      resolution: '[Worker에 작업 재개 요청]으로 같은 세션에서 다시 이어간다',
       since: NOW - 60 * 60 * 1000,
       next_check_at: NOW + 10 * 60 * 1000,
       targets: [],
@@ -5978,7 +6106,6 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
       .filter(Boolean);
 
     expect(ops).toEqual([
-      '이어하기',
       '폐기',
       'Worker에서 내리기 — 작업은 보존',
       '강제 조작'
@@ -6080,6 +6207,16 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     const tile = failedTile(
       { open: true, cause: 'base_fetch_failed' },
       {
+        other_actions: [
+          {
+            button: /** @type {const} */ ('resume'),
+            label: 'Worker에 작업 재개 요청',
+            op: 'worker-attempt-resume',
+            title: '같은 세션으로 이어서 진행',
+            attempt_id: 'a1',
+            enabled: true
+          }
+        ],
         wait_reasons: [
           reasonInput(),
           reasonInput({
@@ -6094,7 +6231,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     );
 
     expect(nextLines(tile)).toEqual([
-      '해결 — [이어하기]로 같은 세션에서 다시 이어간다',
+      '해결 — [Worker에 작업 재개 요청]으로 같은 세션에서 다시 이어간다',
       expect.stringContaining(
         '원격 연결과 관측 상태를 확인하는 것이 먼저입니다.'
       ),
@@ -6123,14 +6260,15 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
       {
         wait_reasons: [
           reasonInput({
-            resolution: '[새 세션으로] 또는 [워커로 이어가기]로 다시 이어간다'
+            resolution:
+              '[새 세션으로] 또는 [Worker에 작업 재개 요청]로 다시 이어간다'
           })
         ]
       }
     );
 
     expect(nextLines(tile).join('\n')).not.toMatch(
-      /\[새 세션으로\]|\[워커로 이어가기\]/
+      /\[새 세션으로\]|\[Worker에 작업 재개 요청\]/
     );
   });
 
@@ -6142,7 +6280,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
           reasonInput({
             kind: 'recovery',
             release:
-              '검증 실패를 세션에서 고친 뒤 [워커로 이어가기] — 이어갈 지시 또는 폐기를 결정합니다.'
+              '검증 실패를 세션에서 고친 뒤 [Worker에 작업 재개 요청] — 이어갈 지시 또는 폐기를 결정합니다.'
           })
         ]
       }
@@ -6225,7 +6363,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
         discard: /** @type {any} */ ({
           action: true,
           enabled: true,
-          label: '워커로 이어가기',
+          label: '폐기 재시도',
           title: '폐기 실패: dirty_submodule — 정리 후 재시도하세요',
           error: 'dirty_submodule',
           operation: {
@@ -6240,6 +6378,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
           }
         }),
         resolve_action: true,
+        resolve_label: '세션에서 해결',
         resolve_enabled: true,
         pair_anchor: /** @type {const} */ ('discard')
       }
@@ -6249,7 +6388,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
       (el) => el.textContent?.trim()
     );
 
-    expect(foot).toEqual(['세션에서 이어가기', '워커로 이어가기', '폐기 포기']);
+    expect(foot).toEqual(['세션에서 해결', '폐기 재시도', '폐기 포기']);
     expect(tile.querySelector('.rtile__withdraw')).toBeNull();
   });
 
@@ -6333,21 +6472,30 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
         operation: { kind: 'deploy', exit_code: 1 }
       },
       {
-        handoff_action: true,
+        other_actions: [
+          {
+            button: /** @type {const} */ ('handoff'),
+            label: 'Worker에 작업 재개 요청',
+            op: 'worker-conversation-handoff',
+            title: '작업 재개',
+            attempt_id: 'a1',
+            enabled: true
+          }
+        ],
         handoff_enabled: true,
         handoff_attempt_id: 'a1',
         wait_reasons: [
           reasonInput({
             kind: 'recovery',
             release:
-              '검증 실패를 세션에서 고친 뒤 [워커로 이어가기] — 이어갈 지시 또는 폐기를 결정합니다.'
+              '검증 실패를 세션에서 고친 뒤 [Worker에 작업 재개 요청] — 이어갈 지시 또는 폐기를 결정합니다.'
           })
         ]
       }
     );
 
     expect(nextLines(tile)).toContain(
-      '착지 실패를 세션에서 고친 뒤 [워커로 이어가기] — 이어갈 지시 또는 폐기를 결정합니다.'
+      '착지 실패를 세션에서 고친 뒤 [Worker에 작업 재개 요청] — 이어갈 지시 또는 폐기를 결정합니다.'
     );
   });
 
@@ -6398,7 +6546,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
         verdict_reason: { code: 'awaiting', message: '사용자의 답변이 필요함' },
         resolution: undefined,
         release:
-          '검증 실패를 세션에서 고친 뒤 [워커로 이어가기] — 이어갈 지시 또는 폐기를 결정합니다.'
+          '검증 실패를 세션에서 고친 뒤 [Worker에 작업 재개 요청] — 이어갈 지시 또는 폐기를 결정합니다.'
       })
     ];
     const interactive_sessions = [conversation({ discord_pending: true })];
@@ -6427,7 +6575,7 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     });
 
     expect(nextLines(tile)).toEqual([
-      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다',
+      '해결 — [이어하기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다',
       '실패한 스크립트의 출력에서 원인을 확인하고 고치는 것이 먼저입니다. [정리 재시도]를 눌러 실패한 착지 후 절차를 다시 실행하세요.',
       '사용자의 답변이 필요함',
       '착지 실패를 세션에서 고친 뒤 — 이어갈 지시 또는 폐기를 결정합니다.',
@@ -6440,8 +6588,12 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     [
       'a tmux window',
       conversation(),
-      { resolve_action: true, resolve_enabled: true },
-      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
+      {
+        resolve_action: true,
+        resolve_label: '이어하기',
+        resolve_enabled: true
+      },
+      '해결 — [이어하기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
     ],
     [
       'a Discord link',
@@ -6455,8 +6607,12 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
     [
       'a pending Discord thread',
       conversation({ discord_pending: true }),
-      { resolve_action: true, resolve_enabled: true },
-      '해결 — [세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
+      {
+        resolve_action: true,
+        resolve_label: '이어하기',
+        resolve_enabled: true
+      },
+      '해결 — [이어하기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다'
     ],
     [
       'a tmux window during a handoff',
@@ -6485,22 +6641,42 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
       undefined,
       {
         resolve_action: true,
+        resolve_label: '이어하기',
         resolve_enabled: true,
-        handoff_action: true,
+        other_actions: [
+          {
+            button: /** @type {const} */ ('handoff'),
+            label: 'Worker에 작업 재개 요청',
+            op: 'worker-conversation-handoff',
+            title: '작업 재개',
+            attempt_id: 'a1',
+            enabled: true
+          }
+        ],
         handoff_enabled: true
       },
-      ['세션에서 이어가기', '워커로 이어가기']
+      ['이어하기', 'Worker에 작업 재개 요청']
     ],
     [
       'a conversation without a link',
       [conversation()],
       {
         resolve_action: true,
+        resolve_label: '이어하기',
         resolve_enabled: true,
-        handoff_action: true,
+        other_actions: [
+          {
+            button: /** @type {const} */ ('handoff'),
+            label: 'Worker에 작업 재개 요청',
+            op: 'worker-conversation-handoff',
+            title: '작업 재개',
+            attempt_id: 'a1',
+            enabled: true
+          }
+        ],
         handoff_enabled: true
       },
-      ['세션에서 이어가기', '워커로 이어가기']
+      ['이어하기', 'Worker에 작업 재개 요청']
     ],
     [
       'a conversation with a link',
@@ -6510,8 +6686,21 @@ describe('failed tile with one status badge and one cause line (UI-lx9o)', () =>
           discord_url: 'https://discord.com/channels/1/2'
         })
       ],
-      { handoff_action: true, handoff_enabled: true },
-      ['Discord 열기', '워커로 이어가기']
+      {
+        resolve_action: true,
+        resolve_label: '이어하기',
+        other_actions: [
+          {
+            button: /** @type {const} */ ('handoff'),
+            label: 'Worker에 작업 재개 요청',
+            op: 'worker-conversation-handoff',
+            title: '작업 재개',
+            attempt_id: 'a1',
+            enabled: true
+          }
+        ]
+      },
+      ['Discord 열기', '이어하기', 'Worker에 작업 재개 요청']
     ],
     [
       'a handoff in progress',

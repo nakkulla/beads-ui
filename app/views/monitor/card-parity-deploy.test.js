@@ -74,7 +74,7 @@ test('focuses the existing diagnosis without opening a second session from eithe
     expect(
       card?.querySelector('.worker-mini__badge')?.textContent
     ).not.toContain('진단');
-    expect(button.textContent?.trim()).toBe('해소 세션 열기');
+    expect(button.textContent?.trim()).toBe('이어하기');
     expect(
       card?.querySelector('.worker-repo-op__confirm-deployment')
     ).toBeNull();

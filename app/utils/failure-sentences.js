@@ -381,7 +381,7 @@ export const FAILURE_NEXT_ACTIONS = Object.freeze({
     'pr_url과 foreign_repo 핀이 같은 저장소를 가리키는지 확인하세요.',
   foreign_merged_discard_unsupported: '대상 저장소에서 사람이 되돌리세요.',
   foreign_handoff:
-    '[세션에서 이어가기]로 대상 저장소의 `pr-finish` Foreign-pinned Bead 절차를 진행하세요.',
+    '[세션에서 해결]로 대상 저장소의 `pr-finish` Foreign-pinned Bead 절차를 진행하세요.',
   // quick_fix push 착지. 세션이 남긴 증거(영수증·push·close)가 어긋난 경우와
   // 착지 후 절차의 한 단계가 실패한 경우로 나뉜다. 버튼 안내는 렌더러가
   // 재개 종류에 맞춰 덧붙인다.
@@ -975,7 +975,7 @@ const RESUME_REFUSAL_WORDS = Object.freeze({
   bead_running: ['같은 이슈가 이미 실행 중', SEE_LATEST],
   conversation_live: [
     '같은 작업의 대화가 열려 있음',
-    '대화를 마치거나 그 대화에서 Worker로 넘겨 주세요'
+    '이어하기로 그 창에서 계속하거나 창을 닫은 뒤 다시 재개하세요'
   ],
   owner_mismatch: ['이슈 담당이 바뀜', '담당을 확인하고 다시 재개해 주세요'],
   prerequisite_unmet: [
@@ -1049,11 +1049,11 @@ const RESUME_REFUSAL_WORDS = Object.freeze({
   ],
   recovery_requires_inquiry: [
     '답해야 할 질문이나 결정이 남아 있음',
-    '[세션에서 이어가기]로 답해 주세요'
+    '[이어하기]로 답해 주세요'
   ],
   original_conversation_missing: [
     '원래 대화 기록을 찾지 못함',
-    '[세션에서 이어가기]로 남은 작업을 확인해 주세요'
+    '[이어하기]로 남은 작업을 확인해 주세요'
   ],
   worker_continuity_unconfirmed: [
     'Worker가 이어받을 준비를 확인하지 못함',
@@ -1186,13 +1186,42 @@ export function endedResumeText(reason) {
 }
 
 /**
- * Why `[세션에서 이어가기]` opened nothing. A conversation that lost to a
+ * Why `[이어하기]` opened nothing. A conversation that lost to a
  * Worker resume says so in the resume's words (UI-npf7).
  *
  * @param {unknown} reason
  * @returns {string}
  */
 export function conversationRefusalText(reason) {
+  const words = /** @type {Record<string,string>} */ ({
+    window_unavailable:
+      '원래 창을 확인할 수 없습니다 · 실행 중인 창을 확인하세요',
+    selection_changed:
+      '선택한 실행이 바뀌었습니다 · 최신 카드에서 다시 선택하세요',
+    runner_liveness_unknown:
+      '실행기가 종료됐는지 확인할 수 없습니다 · 원래 창에서 실행 상태를 확인하세요',
+    runner_alive: '실행기가 아직 동작 중입니다 · 원래 창을 확인하세요',
+    account_changed: '계정을 확인할 수 없습니다 · 원래 계정으로 돌아가세요',
+    open_unconfirmed:
+      '창이 열렸는지 확인하지 못했습니다 · 원래 창과 세션 기록을 확인하세요',
+    worktree_missing:
+      '작업 폴더가 없습니다 · 저장소에서 작업 폴더를 확인하세요',
+    attempt_unavailable:
+      '원래 실행을 확인하지 못했습니다 · 최신 카드를 확인하세요',
+    inquiry_in_flight: '이미 창을 여는 중입니다 · 잠시 뒤 확인하세요',
+    attempt_transcript_missing:
+      '원래 대화 기록을 찾지 못했습니다 · 실행 계정을 확인하세요',
+    attempt_session_missing:
+      '원래 대화를 찾지 못했습니다 · 세션 기록을 확인하세요',
+    runner_unknown:
+      '원래 실행기를 확인하지 못했습니다 · 세션 기록을 확인하세요',
+    other_host: '다른 기기에서 실행한 대화입니다 · 원래 기기를 확인하세요',
+    handoff_pending: '인계가 진행 중입니다 · 최신 카드를 확인하세요',
+    not_paused: '일시정지가 끝났습니다 · 최신 카드를 확인하세요'
+  });
+  if (typeof reason === 'string' && Object.hasOwn(words, reason)) {
+    return words[reason];
+  }
   return reason === 'resume_reserved' || reason === 'already_resumed'
     ? RESUME_REFUSALS[reason]()
     : `세션 기동 실패: ${reason || 'unknown'}`;

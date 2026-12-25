@@ -1907,7 +1907,7 @@ export function beadTimelinesFor(workspace_key, queue, repo_operations = null) {
           : event.detail === 'auto_recovery'
             ? '자동 복구'
             : event.detail === 'manual_resume'
-              ? '수동 이어하기'
+              ? '수동 작업 재개'
               : null;
       if (label) {
         recorded.add(event.attempt_id);
@@ -9369,8 +9369,8 @@ export async function handleWorkerExternalWait(ws, req) {
             : p.mode === 'fresh'
               ? '[새 세션으로]'
               : p.mode === 'session'
-                ? '[세션에서 이어가기]'
-                : '[워커로 이어가기]';
+                ? '[이어하기]'
+                : '[Worker에 작업 재개 요청]';
   if ('bead_id' in record) {
     queueStore().recordTimelineEvent(key, {
       bead_id: record.bead_id,
@@ -13768,7 +13768,7 @@ export async function handleWorkerConversationHandoff(ws, req) {
     key,
     p.bead_id,
     'conversation_handoff',
-    '[워커로 이어가기] 클릭'
+    '[Worker에 작업 재개 요청] 클릭'
   );
   const latest = /** @type {any} */ (queueStore().snapshot(key));
   ws.send(

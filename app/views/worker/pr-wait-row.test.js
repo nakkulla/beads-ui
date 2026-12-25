@@ -184,7 +184,7 @@ describe('shared PR 대기 projection — 정리 멈춤 (UI-jw27 §3)', () => {
     expect(row.merge_label).toBe('정리 재시도');
   });
 
-  test('draws [세션에서 이어가기] right before the [정리 재시도] button', () => {
+  test('draws [세션에서 해결] right before the [정리 재시도] button', () => {
     const [row] = rowsOf(stopped);
     const host = document.createElement('div');
 
@@ -195,7 +195,7 @@ describe('shared PR 대기 projection — 정리 멈춤 (UI-jw27 §3)', () => {
         button.getAttribute('aria-label') || button.textContent?.trim()
     );
     expect(names.indexOf('정리 재시도')).toBeGreaterThan(0);
-    expect(names[names.indexOf('정리 재시도') - 1]).toBe('세션에서 이어가기');
+    expect(names[names.indexOf('정리 재시도') - 1]).toBe('세션에서 해결');
   });
 
   test('moves the resume step into the worker-continuation tooltip', () => {
@@ -204,7 +204,7 @@ describe('shared PR 대기 projection — 정리 멈춤 (UI-jw27 §3)', () => {
     expect(row.merge_title).toContain('단계부터 다시 돌립니다');
   });
 
-  test('offers [세션에서 이어가기] on a stopped cleanup', () => {
+  test('offers [세션에서 해결] on a stopped cleanup', () => {
     const [row] = rowsOf(stopped);
 
     expect(row.resolve_action).toBe(true);
@@ -216,7 +216,7 @@ describe('shared PR 대기 projection — 정리 멈춤 (UI-jw27 §3)', () => {
     expect(row.pair_anchor).toBe('merge');
   });
 
-  test('locks [세션에서 이어가기] while that row of that repository waits', () => {
+  test('locks [세션에서 해결] while that row of that repository waits', () => {
     const [row] = rowsOf(stopped, {
       isPending: (kind, root_dir, bead_id) =>
         kind === 'resolve' &&
@@ -1740,7 +1740,7 @@ describe('shared PR 대기 projection — 폐기 실패 짝 (UI-18a5 §3.4)', ()
     const labels = Array.from(host.querySelectorAll('button')).map((button) =>
       button.textContent?.trim()
     );
-    expect(labels).not.toContain('워커로 이어가기');
+    expect(labels).not.toContain('Worker에 작업 재개 요청');
   });
 });
 
@@ -1884,12 +1884,12 @@ describe('pinned foreign PR rows (UI-k467 §3.8)', () => {
     expect(row.shelve_action).toBe('shelve');
   });
 
-  test('offers [세션에서 이어가기] and no [워커로 이어가기] on a handoff row', () => {
+  test('offers [세션에서 해결] and no [Worker에 작업 재개 요청] on a handoff row', () => {
     const row = handoffRow('foreign_deploy_unsupported');
 
     expect(row.resolve_action).toBe(true);
     expect(row.handoff_action).toBeUndefined();
-    expect(row.merge_label).not.toBe('워커로 이어가기');
+    expect(row.merge_label).not.toBe('Worker에 작업 재개 요청');
   });
 
   test('titles the handoff session with the no-[머지] exit', () => {
@@ -1925,7 +1925,7 @@ describe('pinned foreign PR rows (UI-k467 §3.8)', () => {
     )[0];
 
     expect(badgeText(row)).toBe('외부 PR · 사람 조치 필요');
-    expect(row.merge_label).not.toBe('워커로 이어가기');
+    expect(row.merge_label).not.toBe('Worker에 작업 재개 요청');
     expect(row.resolve_action).toBe(true);
   });
 

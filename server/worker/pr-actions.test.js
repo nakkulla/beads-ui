@@ -8690,7 +8690,7 @@ describe('cleanup stop notification (UI-jw27 §2, UI-gske §3.5)', () => {
         bead_id: BEAD,
         failure_class: '정리 중단',
         reason: 'base_fetch_failed',
-        next_action: '[세션에서 이어가기] 또는 [정리 재시도]',
+        next_action: '[세션에서 해결] 또는 [정리 재시도]',
         repo: REPO
       })
     ]);

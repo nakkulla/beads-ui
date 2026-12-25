@@ -172,7 +172,7 @@ describe('operation recovery wait reasons', () => {
       expect.objectContaining({
         kind: 'recovery',
         headline: 'npm test 실패',
-        release: expect.stringContaining('[워커로 이어가기]'),
+        release: expect.stringContaining('[Worker에 작업 재개 요청]'),
         verdict: 'action_required',
         actions: [
           expect.objectContaining({ op: 'worker-resolve-in-session' }),
@@ -364,7 +364,7 @@ describe('deploy condition wait rows (dotfiles-rnyd9)', () => {
     expect(row).toMatchObject({
       verdict: 'action_required',
       verdict_reason: expect.objectContaining({ code: 'decision' }),
-      release: '기한 지남 — [세션에서 이어가기]로 원인을 보거나 [정리 재시도]'
+      release: '기한 지남 — [세션에서 해결]로 원인을 보거나 [정리 재시도]'
     });
     expect(row.next_check_at).toBeUndefined();
   });
@@ -962,7 +962,7 @@ describe('recovery wait judgment', () => {
       expect(result.verdict).toBe('action_required');
       expect(result.actions[1]).toMatchObject({
         op: 'worker-conversation-handoff',
-        label: '[워커로 이어가기]',
+        label: '[Worker에 작업 재개 요청]',
         payload: { root_dir: ROOT, bead_id: 'UI-consumer', attempt_id: 'a' }
       });
     }
@@ -1197,12 +1197,12 @@ describe('recovery wait judgment', () => {
       expect(result.actions).toEqual([
         {
           op: 'worker-resolve-in-session',
-          label: '[세션에서 이어가기]',
+          label: '[이어하기]',
           payload: { root_dir: ROOT, bead_id: 'UI-consumer', attempt_id: 'a' }
         },
         {
           op: 'worker-attempt-resume',
-          label: '[워커로 이어가기]',
+          label: '[Worker에 작업 재개 요청]',
           title: '보존된 작업 공간에서 Worker가 같은 세션을 이어갑니다',
           payload: { root_dir: ROOT, bead_id: 'UI-consumer', attempt_id: 'a' }
         },
@@ -1295,7 +1295,7 @@ describe('recovery wait judgment', () => {
       'worker-discard'
     ]);
     expect(result.actions[1]).toMatchObject({
-      label: '[워커로 이어가기]',
+      label: '[Worker에 작업 재개 요청]',
       payload: { root_dir: ROOT, bead_id: 'UI-consumer', attempt_id: 'a' }
     });
   });
@@ -1328,12 +1328,12 @@ describe('recovery wait judgment', () => {
       verdict: 'action_required',
       verdict_reason: { code: 'decision' },
       resolution:
-        '[워커로 이어가기]로 막힌 곳부터 다시 확인하게 하거나, [세션에서 이어가기]로 대화해 정한다'
+        '⋯ 다른 작업에서 [Worker에 작업 재개 요청]으로 막힌 곳부터 다시 확인하게 하거나, [이어하기]로 대화해 정한다'
     });
     expect(result.actions).toContainEqual(
       expect.objectContaining({
         op: 'worker-resolve-in-session',
-        label: '[세션에서 이어가기]'
+        label: '[이어하기]'
       })
     );
   });
@@ -1630,7 +1630,7 @@ describe('wait judgment external work', () => {
       }))
     ).toEqual([
       {
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         title:
           '보존 세션을 같은 워크트리의 대화 세션 창에서 대화로 다시 엽니다 — Worker로 넘기면 Worker가 그 세션에서 attempt를 시작합니다',
         placement: 'card',
@@ -1638,7 +1638,7 @@ describe('wait judgment external work', () => {
         mode: undefined
       },
       {
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         title:
           '보존 세션을 같은 워크트리의 대화 세션 창에서 대화로 다시 엽니다 · 열리면 대기 키가 풀린다 · 원래 세션이 살아 있거나 확인되지 않으면 열지 않고 재개 명령을 복사한다',
         placement: 'detail',
@@ -1646,7 +1646,7 @@ describe('wait judgment external work', () => {
         mode: 'session'
       },
       {
-        label: '[워커로 이어가기]',
+        label: '[Worker에 작업 재개 요청]',
         title: 'Worker가 보존 세션을 fork해 이어간다 — 이후 소유는 Worker',
         placement: 'card',
         confirm: undefined,
@@ -1678,9 +1678,9 @@ describe('wait judgment external work', () => {
     }).wait_reasons[0];
 
     expect(result.actions.map((action) => action.label)).toEqual([
-      '[세션에서 이어가기]',
-      '[세션에서 이어가기]',
-      '[워커로 이어가기]',
+      '[이어하기]',
+      '[이어하기]',
+      '[Worker에 작업 재개 요청]',
       '[새 세션으로]',
       '[대기 해제]'
     ]);
@@ -1768,7 +1768,7 @@ describe('wait judgment external work', () => {
     }).wait_reasons[0];
 
     expect(result.release).toBe(
-      '완료 · [세션에서 이어가기] 또는 [워커로 이어가기]'
+      '완료 · [이어하기] 또는 [Worker에 작업 재개 요청]'
     );
   });
 
@@ -3012,7 +3012,7 @@ describe('wait judgment takeover (UI-qbgj §3.4)', () => {
       expect(result.actions).toContainEqual(
         expect.objectContaining({
           op: 'worker-resolve-in-session',
-          label: '[세션에서 이어가기]',
+          label: '[세션에서 해결]',
           placement: 'card',
           payload: {
             root_dir: ROOT,
@@ -3028,7 +3028,7 @@ describe('wait judgment takeover (UI-qbgj §3.4)', () => {
     const result = unresolvedTakeover('hold');
 
     expect(result.release).not.toBe('완료되면 같은 세션을 이어간다');
-    expect(result.resolution).toContain('[세션에서 이어가기]');
+    expect(result.resolution).toContain('[세션에서 해결]');
   });
 
   test('names a local run by its sjob id in the headline', () => {
@@ -3330,7 +3330,7 @@ describe('session-inquiry rows (UI-gske §3.3)', () => {
     expect(reason.actions).toEqual([
       {
         op: 'worker-resolve-in-session',
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         payload: { inquiry_id: 'si-0123456789ab' }
       }
     ]);
@@ -3558,8 +3558,8 @@ describe('a person resuming a stopped Worker', () => {
     const result = closedAuthority();
 
     expect(result.verdict).toBe('action_required');
-    expect(result.resolution).toContain('[워커로 이어가기]');
-    expect(result.resolution).toContain('[세션에서 이어가기]');
+    expect(result.resolution).toContain('[Worker에 작업 재개 요청]');
+    expect(result.resolution).toContain('[이어하기]');
   });
 
   /**

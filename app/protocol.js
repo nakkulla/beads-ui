@@ -661,7 +661,7 @@ export const MESSAGE_TYPES = /** @type {const} */ ([
   // root_dir? }`: a row's operations, or without a subject the targets no row
   // is drawn for. A read.
   'list-worker-force-targets',
-  // [세션에서 이어가기] also returns to a held Worker question. Opening or
+  // [이어하기] also returns to a held Worker question. Opening or
   // focusing a conversation never grants authority to resume work.
   'worker-resolve-in-session',
   // Manual bead starts use precheck, then review_target and review_answers.
@@ -669,7 +669,7 @@ export const MESSAGE_TYPES = /** @type {const} */ ([
   'worker-session-continue',
   'worker-session-finish',
   'session-worker-handoff',
-  // [워커로 이어가기] (UI-nuwy §3.6): hand a conversation stop back to the
+  // [Worker에 작업 재개 요청] (UI-nuwy §3.6): hand a conversation stop back to the
   // Worker — reserve the handoff on a live conversation waiting for its
   // answer, or continue one whose window vanished without a result line.
   // A pending reentry requires its own fresh user answer.

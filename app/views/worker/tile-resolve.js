@@ -3,11 +3,13 @@ import {
   isDiscordThread,
   isResolveWindow
 } from '../../protocol.js';
+import { isRunnerMismatchFailure } from '../../utils/failure-sentences.js';
+import { resumeKindOf } from '../../utils/quickfix-resume-kind.js';
 import { coerceTimestampMs } from '../../utils/relative-time.js';
 import { conversationHoldsOutcome } from '../../utils/stopped-cleanup.js';
 import { isWorkerIneligible } from '../../utils/worker-eligibility.js';
 
-/** @typedef {{operation:Record<string,any>,focus:boolean,disabled:boolean,session:string}} DeployActions */
+/** @typedef {{operation:Record<string,any>,label:string,focus:boolean,disabled:boolean,session:string}} DeployActions */
 
 /**
  * @param {any} operation
@@ -71,11 +73,11 @@ export function canCheckDeployment(operation) {
   );
 }
 
-/** The `[워커로 이어가기]` op the server projects for a conversation stop. */
+/** The `[Worker에 작업 재개 요청]` op the server projects for a conversation stop. */
 export const CONVERSATION_HANDOFF_OP = 'worker-conversation-handoff';
 
 /**
- * The one `[세션에서 이어가기]` op (UI-18a5 §3.2). The server picks the
+ * The one `[이어하기]` op (UI-18a5 §3.2). The server picks the
  * launcher from the row's state; an 외부 작업 완료 row carries it as a
  * server projection (`wait-judgment`).
  */
@@ -180,6 +182,15 @@ const SESSION_FINISH_UNSUPPORTED = {
   hermes: '지원하지 않는 세션 종류'
 };
 
+/** @param {{continue:string[], finish:string[]}|null|undefined} support */
+export function hasDirectHub(support) {
+  return (
+    !!support &&
+    (support.continue.length > 0 ||
+      support.finish.some((provider) => provider !== 'claude'))
+  );
+}
+
 /**
  * The `[마무리]` decision of one DIRECT session tile (UI-lxxf §3.1): the one
  * place that says whether the button stands, what it reads, and whether it can
@@ -189,7 +200,7 @@ const SESSION_FINISH_UNSUPPORTED = {
  * UI-wjrm) turns a pressable button into `마무리 중`, disabled until the resend
  * window passes and then pressable again with the same text.
  *
- * @param {{ session_refs?: any[]|null, has_external_wait?: boolean, external_wait?: unknown, finish_sent_at?: unknown }} tile
+ * @param {{ direct_session?: {continue:string[],finish:string[]}|null, session_refs?: any[]|null, has_external_wait?: boolean, external_wait?: unknown, finish_sent_at?: unknown }} tile
  * @param {number} [now]
  * @returns {{ finish_action?: SessionFinishAction }}
  */
@@ -203,13 +214,18 @@ export function sessionFinishFields(tile, now = Date.now()) {
   if (!current) {
     return {};
   }
-  const unsupported = SESSION_FINISH_UNSUPPORTED[current.provider];
+  const support = tile.direct_session;
+  const supported = support
+    ? support.finish.includes(current.provider)
+    : current.provider === 'claude';
+  const unsupported =
+    !supported && SESSION_FINISH_UNSUPPORTED[current.provider];
   if (unsupported) {
     return {
       finish_action: { enabled: false, title: unsupported, label: '마무리' }
     };
   }
-  if (current.provider !== 'claude') {
+  if (!supported || !['claude', 'codex', 'agy'].includes(current.provider)) {
     return {
       finish_action: {
         enabled: false,
@@ -218,13 +234,15 @@ export function sessionFinishFields(tile, now = Date.now()) {
       }
     };
   }
-  const blocked = SESSION_OPEN_BLOCKED[current.locality];
+  // The legacy send-only projection is {continue: [], finish: ['claude']}.
+  const check_record = current.locality === 'missing' && hasDirectHub(support);
+  const blocked = !check_record && SESSION_OPEN_BLOCKED[current.locality];
   if (blocked) {
     return {
       finish_action: { enabled: false, title: blocked, label: '마무리' }
     };
   }
-  if (current.locality !== 'local') {
+  if (!check_record && current.locality !== 'local') {
     return {};
   }
   const sent_at = coerceTimestampMs(
@@ -292,7 +310,7 @@ export function sessionFinishBoundaryMs(tiles, now) {
 
 /**
  * Whether a live Worker session conversation of ANY kind — 멈춤, 실패 or
- * 외부 작업 완료 — already answers the card's `[세션에서 이어가기]` question
+ * 외부 작업 완료 — already answers the card's `[이어하기]` question
  * (UI-ri8n §3.4, UI-18a5 §3.2). A closing session does not count.
  *
  * @param {any[]|null|undefined} interactive_sessions
@@ -388,7 +406,7 @@ export function conversationPayload(queue, bead_id, payload) {
 const DISCORD_PENDING_RESOLUTION =
   'Discord 스레드 준비 중 — 세션의 첫 답 뒤 생긴다';
 const WINDOW_RESOLUTION =
-  '[세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다 · Discord 브리지가 꺼져 있어 휴대폰에서는 이어갈 수 없다';
+  '[이어하기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다 · Discord 브리지가 꺼져 있어 휴대폰에서는 이어갈 수 없다';
 
 /**
  * The 해결 line a card with a live conversation shows ahead of any
@@ -412,7 +430,7 @@ export function liveConversationResolution(interactive_sessions) {
   if (
     live.some((view) => isResolveWindow(view) && !resolveConnection(view).ready)
   ) {
-    return '[세션에서 이어가기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다';
+    return '[이어하기]로 맥의 대화 세션 창을 앞으로 불러 대화를 이어간다';
   }
   return live.some((view) => view.discord_pending === true)
     ? DISCORD_PENDING_RESOLUTION
@@ -496,12 +514,12 @@ function projectedAction(item, op, kind) {
   return null;
 }
 
-/** The tooltip of a takeover row's `[워커로 이어가기]` (UI-3713 §3.3). */
+/** The tooltip of a takeover row's `[Worker에 작업 재개 요청]` (UI-3713 §3.3). */
 const HANDBACK_TITLE =
   '직접 마무리한 행을 Worker로 넘깁니다 — 대화 창을 닫고 Worker가 이 행을 잇습니다';
 
 /**
- * The `[워커로 이어가기]` of an item, if any: the server-projected action
+ * The `[Worker에 작업 재개 요청]` of an item, if any: the server-projected action
  * (UI-nuwy §3.6), else a live takeover conversation the server marked
  * `handback_allowed` (UI-3713 §3.3). The server decides when either stands;
  * this only finds it. A provider recovery's projected `worker-attempt-resume`
@@ -550,14 +568,14 @@ function handoffAction(item) {
 }
 
 /**
- * The row kinds a `[세션에서 이어가기]` stands on (UI-18a5 §3.1), told apart
+ * The row kinds a `[이어하기]` stands on (UI-18a5 §3.1), told apart
  * so the tooltip can say what this row's `인계` will do.
  *
  * @typedef {'stop'|'cleanup'|'verify_hold'|'merge_gate'|'discard'|'external'|'takeover'|'foreign_handoff'|'stale_residue'|'quickfix_landing'|'paused'} ContinueRow
  */
 
 /**
- * What the row's `[세션에서 이어가기]` will open, one line per row kind
+ * What the row's `[이어하기]` will open, one line per row kind
  * (UI-18a5 §3.5).
  *
  * @type {Readonly<Record<ContinueRow, string>>}
@@ -565,13 +583,13 @@ function handoffAction(item) {
 const SESSION_TITLES = Object.freeze({
   stop: '멈춘 세션을 같은 세션 그대로 대화로 다시 엽니다 — Worker로 넘기면 Worker가 이어갑니다',
   cleanup:
-    '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 실패한 단계를 다시 돌립니다',
+    '별도 해결 세션을 엽니다 — Worker로 넘기면 Worker가 실패한 단계를 다시 돌립니다',
   verify_hold:
-    '기록된 세션을 대화로 엽니다 — 수정 커밋을 push하거나, Worker로 넘기면 Worker가 머지 큐에 다시 넣어 현재 head에서 검증을 다시 돌립니다',
+    '별도 해결 세션을 엽니다 — 수정 커밋을 push하거나, Worker로 넘기면 Worker가 머지 큐에 다시 넣어 현재 head에서 검증을 다시 돌립니다',
   merge_gate:
-    '기록된 세션을 대화로 엽니다 — 머지 게이트 보류는 사람의 [머지]만 풀므로 Worker로 넘겨도 Worker는 실행하지 않습니다',
+    '별도 해결 세션을 엽니다 — 머지 게이트 보류는 사람의 [머지]만 풀므로 Worker로 넘겨도 Worker는 실행하지 않습니다',
   discard:
-    '기록된 세션을 대화로 엽니다 — Worker로 넘기면 Worker가 실패한 폐기를 다시 시도합니다',
+    '별도 해결 세션을 엽니다 — Worker로 넘기면 Worker가 실패한 폐기를 다시 시도합니다',
   external:
     '보존 세션을 같은 워크트리에서 대화로 다시 엽니다 — Worker로 넘기면 Worker가 그 세션에서 attempt를 시작합니다',
   takeover:
@@ -580,16 +598,16 @@ const SESSION_TITLES = Object.freeze({
   // 제목(사람의 [머지]만 풀린다)을 물려받지 않는다 — 이 행은 [머지]로 풀리지
   // 않는다.
   foreign_handoff:
-    '대화 세션을 엽니다 — 외부 PR 사람 처리 필요는 [머지]로 풀리지 않습니다. 대상 저장소에서 `pr-finish` Foreign-pinned Bead 절차로 처리합니다',
+    '별도 해결 세션을 엽니다 — 외부 PR 사람 처리 필요는 [머지]로 풀리지 않습니다. 대상 저장소에서 `pr-finish` Foreign-pinned Bead 절차로 처리합니다',
   // 잔재 처분 실패 (UI-68r5 §3.2): 인계는 같은 잔재 처분 검사로 디스패치를 한
   // 번 다시 돌린다 — 대화는 원인을 정리할 뿐 검사를 대신하지 않는다.
   stale_residue:
-    '대화 세션을 엽니다 — 잔재 처분 실패의 원인을 정리하고, Worker로 넘기면 Worker가 같은 잔재 처분 검사로 디스패치를 한 번 다시 돌립니다',
+    '별도 해결 세션을 엽니다 — 잔재 처분 실패의 원인을 정리하고, Worker로 넘기면 Worker가 같은 잔재 처분 검사로 디스패치를 한 번 다시 돌립니다',
   // 착지 배포 실패 (UI-1fss §4.2): 인계는 실패한 착지 단계(배포)부터 정산을
   // 한 번 다시 돌린다 — 같은 원인으로 다시 실패해 대화가 열리지 않았어도 이
   // 버튼이 남는다.
   quickfix_landing:
-    '대화 세션을 엽니다 — 착지 배포 실패의 원인을 정리하고, Worker로 넘기면 Worker가 실패한 착지 단계(배포)부터 한 번 다시 실행합니다',
+    '별도 해결 세션을 엽니다 — 착지 배포 실패의 원인을 정리하고, Worker로 넘기면 Worker가 실패한 착지 단계(배포)부터 한 번 다시 실행합니다',
   // 일시정지 (UI-6kj0 §3.2): 이 행의 Worker 출구는 따로 선 버튼이 아니라
   // 슬롯 1의 `▶ 재개`다.
   paused:
@@ -619,7 +637,7 @@ const STOP_RESUME_TITLE =
 const RESERVED_RESUME_TITLE =
   '재개가 예약되어 있습니다 — 다시 눌러도 한 번만 이어지고, 새로 적은 글은 앞서 적은 글을 대신합니다';
 
-/** `[세션에서 이어가기]` while that reservation stands (UI-npf7). */
+/** `[이어하기]` while that reservation stands (UI-npf7). */
 const RESERVED_SESSION_TITLE =
   'Worker 재개가 예약되어 있어 지금은 대화를 열 수 없습니다';
 
@@ -722,7 +740,7 @@ function pauseResumeFields(item, handoff, handoff_pending) {
 }
 
 /**
- * Which button is a row's `[워커로 이어가기]`; `resume` is a paused row's
+ * Which button is a row's `[Worker에 작업 재개 요청]`; `resume` is a paused row's
  * slot-1 `▶ 재개` (UI-6kj0 §3.2).
  *
  * @typedef {'handoff'|'merge'|'discard'|'external'|'resume'|null} PairAnchor
@@ -772,35 +790,91 @@ function failureRow(item) {
   return null;
 }
 
+/** @param {any} failure */
+export function failureResumeKind(failure) {
+  const kind = resumeKindOf(failure?.quickfix_landing);
+  return kind === 'session' && failure && isRunnerMismatchFailure(failure)
+    ? 'restart'
+    : kind;
+}
+
+export const RESUME_LABEL = 'Worker에 작업 재개 요청';
+export const HANDOFF_EFFECT = '작업 폴더·대기열·실행 방식이 달라질 수 있습니다';
+
+/** @typedef {{label:string,title:string,enabled:boolean,op:string,attempt_id?:string|null,exec?:string,account?:boolean,button:'resume'|'resume-alternate'|'handoff'}} OtherAction */
+
 /**
- * The one predicate for a card's `[세션에서 이어가기]` · `[워커로 이어가기]`
- * pair (UI-ri8n §3.4, UI-nuwy §3.6, UI-18a5 §3.2). Renderers draw what this
- * returns and never decide it again — the PR 대기 row's former separate
- * predicate is folded in here.
- *
- *   - `resolve_*`: `[세션에서 이어가기]` on a 확인 필요, 실패, 바로 실행
- *     미해결 or 외부 작업 완료 row, unless a live conversation of the Bead
- *     (any kind) already answers it through its Discord link, or a decided
- *     outcome (handoff reservation, takeover) holds the row. A live
- *     conversation without a link draws the button, row or not, and its click
- *     focuses that conversation's window (UI-9w5l §3.5).
- *   - `handoff_*`: the 확인 필요 row's `[워커로 이어가기]`, server-projected,
- *     or the handback of a live takeover conversation of any kind the server
- *     marked `handback_allowed` (UI-3713 §3.3). The 실패 rows' and the 외부
- *     작업 완료 row's own `[워커로 이어가기]` are their own buttons (cleanup
- *     retry, discard retry, external fork); this names them only through
- *     `pair_anchor`.
- *   - `pair_anchor`: which button is this row's `[워커로 이어가기]` — the
- *     renderer puts `[세션에서 이어가기]` right in front of it.
- *   - `pair_held`: a decided outcome hides both halves of the pair; the row's
- *     other operations stay. The discard and merge fields come back already
- *     masked, so a renderer has nothing to re-judge. A takeover's handback
- *     (`handoff_*`) still stands beside a held pair.
- *   - `pause_resume_*`: a paused row's (UI-6kj0 §3.2) Worker exit is the
- *     slot-1 `▶ 재개` (`pair_anchor` `resume`), so its handoff and handback
- *     come out as that button's mode, tooltip and attempt, never as
- *     `handoff_*`. A stop whose window is open (UI-npf7) stands the same
- *     button beside its `⏸`, whatever else the row draws.
+ * @param {any} item
+ * @param {any} fields
+ * @param {boolean} pending
+ */
+function otherActions(item, fields, pending) {
+  /** @type {OtherAction[]} */
+  const actions = [];
+  const provider = item.run_state === 'provider_hold';
+  const resume =
+    item.run_state === 'failed' &&
+    failureResumeKind(item.failure) === 'session';
+  const held =
+    fields.pair_held || holdsConversationOutcome(item.interactive_sessions);
+  if (
+    (provider || resume) &&
+    item.attempt_id &&
+    !held &&
+    (!fields.handoff_action || fields.handoff_exec)
+  ) {
+    const enabled = item.failure?.resume_eligible !== false && !pending;
+    actions.push({
+      button: 'resume',
+      label: RESUME_LABEL,
+      op: 'worker-attempt-resume',
+      attempt_id: item.attempt_id,
+      enabled,
+      title: pending
+        ? '작업 재개 요청 중'
+        : enabled
+          ? '같은 세션으로 이어서 진행'
+          : item.failure?.resume_reason || '지금은 재개할 수 없습니다'
+    });
+  }
+  if (fields.handoff_action) {
+    const direct = fields.handoff_op === 'session-worker-handoff';
+    const automatic = fields.handoff_exec === 'worker';
+    actions.push({
+      button: 'handoff',
+      label: direct
+        ? 'Worker에 넘기기'
+        : automatic
+          ? '자동 실행으로 전환'
+          : RESUME_LABEL,
+      op: fields.handoff_op || CONVERSATION_HANDOFF_OP,
+      attempt_id: fields.handoff_attempt_id,
+      exec: fields.handoff_exec,
+      account: fields.handoff_account,
+      enabled: fields.handoff_enabled !== false,
+      title: pending
+        ? 'Worker로 넘기는 중'
+        : fields.handoff_title +
+          (direct || automatic ? ' · ' + HANDOFF_EFFECT : '')
+    });
+  }
+  if (provider && !held && item.attempt_id) {
+    actions.push({
+      button: 'resume-alternate',
+      label: '다른 방법으로 작업 재개',
+      title: pending
+        ? '작업 재개 요청 중'
+        : '러너·모델·계정을 바꾸거나 새 세션으로 이어갑니다',
+      enabled: !pending,
+      op: 'worker-attempt-resume',
+      attempt_id: item.attempt_id
+    });
+  }
+  return actions;
+}
+
+/**
+ * Keep the original conversation separate from starting another attempt.
  *
  * @param {any} item - A lane-model item (`id`, `run_state`, `user_paused`,
  * `paused_refusal`, `paused_handback`, `wait`, `wait_reasons`, `discard`,
@@ -809,16 +883,83 @@ function failureRow(item) {
  * `merge_action`).
  * @param {boolean} [resolve_pending]
  * @param {boolean} [handoff_pending]
- * @returns {{ deploy_actions?: DeployActions, resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, handoff_exec?: 'worker', handoff_account?: boolean, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, cleanup_retry_hint?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
+ * @returns {{ deploy_actions?: DeployActions, other_actions?: OtherAction[],resolve_label?:string,resolve_op?:string,resolve_attempt_id?:string, resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, handoff_action?: boolean, handoff_enabled?: boolean, handoff_title?: string, handoff_attempt_id?: string|null, handoff_op?: string, handoff_exec?: 'worker', handoff_account?: boolean, pair_anchor?: PairAnchor, pair_held?: boolean, discard?: any, discard_action?: boolean, merge_action?: boolean, cleanup_retry_hint?: boolean, pause_resume_mode?: 'dialog'|'handoff'|'disabled', pause_resume_title?: string, pause_resume_attempt_id?: string|null }}
  */
 export function tileResolveFields(
   item,
   resolve_pending = false,
   handoff_pending = false
 ) {
+  if (!item?.id) {
+    return {};
+  }
+  const fields = /** @type {any} */ (
+    rowResolveFields(item, resolve_pending, handoff_pending)
+  );
+  const direct = item.kind === 'session' && !item.external_wait;
+  if (direct && !item.has_external_wait && !item.handoff_pending) {
+    const ref = item.session_refs?.find(
+      (/** @type {any} */ entry) => entry?.current
+    );
+    if (
+      ref &&
+      ['claude', 'codex', 'agy'].includes(ref.provider) &&
+      item.direct_session?.continue.includes(ref.provider)
+    ) {
+      const remote = ref.locality === 'remote';
+      Object.assign(fields, {
+        resolve_action: true,
+        resolve_op: 'worker-session-continue',
+        resolve_enabled: !remote && !resolve_pending,
+        resolve_title: remote
+          ? SESSION_OPEN_BLOCKED.remote
+          : '원래 창을 선택하거나 같은 대화를 복원합니다'
+      });
+    }
+  } else if (
+    !direct &&
+    !fields.deploy_actions &&
+    !fields.pair_held &&
+    !holdsConversationOutcome(item.interactive_sessions)
+  ) {
+    const focus =
+      item.session_return === 'focus' ||
+      item.continuity?.phase === 'conversation' ||
+      item.human_resume?.window === 'open';
+    const restore =
+      item.session_return === 'restore' ||
+      (item.continuity?.phase === 'paused' && item.user_paused);
+    if ((focus || restore) && !fields.resolve_action) {
+      const reserved = !focus && !!item.human_resume?.pending;
+      Object.assign(fields, {
+        resolve_action: true,
+        resolve_enabled: !resolve_pending && !reserved,
+        resolve_title: reserved
+          ? RESERVED_SESSION_TITLE
+          : focus
+            ? FOCUS_TITLE
+            : '멈춘 작업의 같은 대화를 복원합니다'
+      });
+    }
+  }
+  if (fields.resolve_action) {
+    fields.resolve_label = resolve_pending
+      ? '확인 중'
+      : (fields.resolve_label ?? '이어하기');
+    if (!direct) {
+      const attempt_id =
+        item.attempt_id ||
+        projectedAction(item, SESSION_CONTINUE_OP)?.payload?.attempt_id;
+      if (attempt_id) {
+        fields.resolve_attempt_id = attempt_id;
+      }
+    }
+  }
+  const actions = otherActions(item, fields, handoff_pending);
   return {
-    ...rowResolveFields(item, resolve_pending, handoff_pending),
-    ...openStopFields(item)
+    ...fields,
+    ...openStopFields(item),
+    ...(actions.length ? { other_actions: actions } : {})
   };
 }
 
@@ -877,6 +1018,7 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
         operation: held_deploy,
         session: deploymentSession(held_deploy, live),
         focus: !!live,
+        label: live ? '이어하기' : '세션에서 해결',
         disabled:
           resolve_pending ||
           holdsConversationOutcome(sessions) ||
@@ -890,6 +1032,7 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
   if (
     item.kind === 'session' &&
     !item.external_wait &&
+    !item.has_external_wait &&
     !item.direct_handoff_blocked &&
     !isWorkerIneligible(item.labels) &&
     Array.isArray(item.session_refs) &&
@@ -905,12 +1048,23 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
       handoff_op: 'session-worker-handoff'
     };
   }
+  if (item.kind === 'session' && !item.external_wait) {
+    return {};
+  }
   // Keep the window reopen action independent of the Worker override.
   if (item.exec === 'session') {
-    if (item.run_state === 'running') {
+    if (
+      item.run_state === 'running' &&
+      !liveConversations(item.interactive_sessions).some((view) =>
+        isResolveWindow(view)
+      )
+    ) {
       return {};
     }
-    if (item.failure?.cause === 'session_exited') {
+    if (
+      item.failure?.cause === 'session_exited' &&
+      !hasLiveConversation(item.interactive_sessions)
+    ) {
       if (
         item.run_state !== 'failed' ||
         !item.attempt_id ||
@@ -931,7 +1085,7 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
     }
   }
   // A `worker-ineligible` Bead never continues headless (UI-lbm5 §4.5): its
-  // failure rows carry no `[워커로 이어가기]`.
+  // failure rows carry no `[Worker에 작업 재개 요청]`.
   const original = liveConversations(item.interactive_sessions).find(
     (view) =>
       view.kind === 'inquiry' &&
@@ -982,7 +1136,7 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
               ? 'paused'
               : null));
   // The paused row's Worker exit is its `▶ 재개` (UI-6kj0 §3.2): no separate
-  // `[워커로 이어가기]` stands, so the handoff reaches the tile only as
+  // `[Worker에 작업 재개 요청]` stands, so the handoff reaches the tile only as
   // `pause_resume_*` material.
   const resume_fields =
     row === 'paused' ? pauseResumeFields(item, handoff, handoff_pending) : {};
@@ -1007,7 +1161,7 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
   const stale_backup =
     item.discard?.operation?.kind === 'stale_work_backup_fresh';
   // A takeover row's handback button (UI-3713 §3.3) stands in the
-  // `[워커로 이어가기]` place, but the row's own Worker exit keeps the anchor
+  // `[Worker에 작업 재개 요청]` place, but the row's own Worker exit keeps the anchor
   // so the held outcome still masks it below.
   const projected_handoff =
     projectedAction(item, CONVERSATION_HANDOFF_OP) !== null;
@@ -1031,7 +1185,7 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
     anchor === null && !held ? {} : { pair_anchor: anchor, pair_held: held };
   if (held && anchor === 'discard') {
     // A PR 대기 row also carries the button as its own `discard_action` copy;
-    // both are this row's `[워커로 이어가기]`.
+    // both are this row's `[Worker에 작업 재개 요청]`.
     pair.discard = { ...item.discard, action: false };
     pair.discard_action = false;
   }
@@ -1053,12 +1207,10 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
       }
     }
   }
-  // A live conversation answers the click by focusing its window (UI-9w5l
-  // §3.5); the button stands for that only when no Discord link already does,
-  // and it stands with or without a row — a resumed external wait has none.
-  const discord = hasDiscordConversation(item.interactive_sessions);
-  const focus = !discord && hasLiveConversation(item.interactive_sessions);
-  if ((row === null && !focus) || held || discord) {
+  const focus =
+    hasLiveConversation(item.interactive_sessions) ||
+    item.session_return === 'focus';
+  if ((row === null && !focus) || held) {
     return { ...handoff_fields, ...pair, ...resume_fields };
   }
   // A paused row's refused handoff is also stamped on its attempt (UI-6kj0
@@ -1077,6 +1229,10 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
   const taken = reserved && !focus;
   return {
     resolve_action: true,
+    resolve_label:
+      focus || row === 'stop' || row === 'external' || row === 'paused'
+        ? '이어하기'
+        : '세션에서 해결',
     resolve_enabled: !resolve_pending && !taken,
     resolve_title: resolve_pending
       ? '세션 기동 요청 중 — 서버 응답을 기다립니다'
@@ -1096,23 +1252,18 @@ function rowResolveFields(item, resolve_pending, handoff_pending) {
   };
 }
 
-/** What a repo-operation row's `[세션에서 이어가기]` opens (UI-jbl1 §3.3). */
+/** What a repo-operation row's `[이어하기]` opens (UI-jbl1 §3.3). */
 const REPO_OPERATION_SESSION_TITLE =
   '새 세션을 저장소 루트에서 대화로 엽니다 — 원인을 읽기 전용으로 진단하고, Worker로 넘기면 Worker가 같은 배포를 한 번 다시 실행합니다';
 
 /**
- * The `[세션에서 이어가기]` decision of one 저장소 작업 drawer row (UI-jbl1
+ * The `[이어하기]` decision of one 저장소 작업 drawer row (UI-jbl1
  * §3.3): the failed manual deploy the server marked `resolve.terminal_failure`
- * draws the button unless the row's own conversation answers it through its
- * Discord link or holds a decided outcome — the same judgments a lane card
- * reads above. A live conversation without a link keeps the button, whose
- * click focuses that conversation's window (UI-9w5l §3.5). A live
- * conversation is also returned as `conversation` so the row shows where it
- * is.
+ * offers a separate resolution session, or focuses an existing one.
  *
  * @param {any} operation - A projected repo-operation card.
  * @param {boolean} [resolve_pending]
- * @returns {{ resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, conversation?: any }}
+ * @returns {{ resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, resolve_label?:string, conversation?: any }}
  */
 export function repoOperationResolveFields(operation, resolve_pending = false) {
   const material = operation?.resolve;
@@ -1124,11 +1275,12 @@ export function repoOperationResolveFields(operation, resolve_pending = false) {
     : [];
   const live = liveConversations(views)[0];
   const conversation_fields = live ? { conversation: live } : {};
-  if (hasDiscordConversation(views) || holdsConversationOutcome(views)) {
+  if (holdsConversationOutcome(views)) {
     return conversation_fields;
   }
   return {
     resolve_action: true,
+    resolve_label: live ? '이어하기' : '세션에서 해결',
     resolve_enabled: !resolve_pending,
     resolve_title: resolve_pending
       ? '세션 기동 요청 중 — 서버 응답을 기다립니다'
@@ -1141,22 +1293,17 @@ export function repoOperationResolveFields(operation, resolve_pending = false) {
   };
 }
 
-/** What a session-inquiry row's `[세션에서 이어가기]` opens (UI-gske §3.3). */
+/** What a session-inquiry row's `[이어하기]` opens (UI-gske §3.3). */
 const SESSION_INQUIRY_TITLE =
   '답을 기다리던 해소 세션을 같은 세션(--resume)으로 등록 cwd에서 다시 엽니다 — 등록 세션이 살아 있으면 새로 띄우지 않습니다';
 
 /**
- * The `[세션에서 이어가기]` decision of one session-inquiry drawer row
- * (UI-gske §3.3, §3.4): a closed row draws nothing; an open row draws the
- * button unless its one conversation already reaches the person through its
- * Discord link — the repo-operation row's judgment. A live conversation
- * without a link keeps the button, whose click focuses that window, and is
- * returned as `conversation` so the row shows where it is. There is no
- * `[워커로 이어가기]` on this row (contract `worker_handoff_action: none`).
+ * The `[이어하기]` decision of one session-inquiry drawer row
+ * (UI-gske §3.3, §3.4). A Discord link and local focus can coexist.
  *
  * @param {any} row - A projected session-inquiry row.
  * @param {boolean} [resolve_pending]
- * @returns {{ resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, conversation?: any }}
+ * @returns {{ resolve_action?: boolean, resolve_enabled?: boolean, resolve_title?: string, resolve_label?:string, conversation?: any }}
  */
 export function sessionInquiryResolveFields(row, resolve_pending = false) {
   if (!row || (row.state !== 'waiting' && row.state !== 'held')) {
@@ -1167,11 +1314,10 @@ export function sessionInquiryResolveFields(row, resolve_pending = false) {
     : [];
   const live = liveConversations(views)[0];
   const conversation_fields = live ? { conversation: live } : {};
-  if (hasDiscordConversation(views)) {
-    return conversation_fields;
-  }
+
   return {
     resolve_action: true,
+    resolve_label: '이어하기',
     resolve_enabled: !resolve_pending,
     resolve_title: resolve_pending
       ? '세션 기동 요청 중 — 서버 응답을 기다립니다'

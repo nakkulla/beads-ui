@@ -2717,7 +2717,12 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
 
     expect(sent[0]).toMatchObject({
       type: 'worker-resolve-in-session',
-      payload: { bead_id: 'A-1', root_dir: WS_A, expected_revision: 1 }
+      payload: {
+        bead_id: 'A-1',
+        attempt_id: 't1',
+        root_dir: WS_A,
+        expected_revision: 1
+      }
     });
   });
 
@@ -2924,7 +2929,7 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
     );
 
     expect(document.querySelector('.toast')?.textContent).toBe(
-      '이어하기 거부: no_session_id — 다시 시도하거나 세션에서 이어가 주세요'
+      '작업 재개 거부: no_session_id — 다시 시도하거나 세션에서 이어가 주세요'
     );
   });
 
@@ -3296,6 +3301,7 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
     expect(sent[0].type).toBe('worker-resolve-in-session');
     expect(sent[0].payload).toMatchObject({
       bead_id: 'A-1',
+      attempt_id: 't1',
       root_dir: WS_A,
       expected_revision: 1
     });
@@ -3326,7 +3332,7 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
               actions: [
                 {
                   op: 'worker-attempt-resume',
-                  label: '[워커로 이어가기]',
+                  label: '[Worker에 작업 재개 요청]',
                   payload: { attempt_id: 't1' }
                 }
               ]
@@ -3375,7 +3381,7 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
               actions: [
                 {
                   op: 'worker-conversation-handoff',
-                  label: '[워커로 이어가기]',
+                  label: '[Worker에 작업 재개 요청]',
                   payload: { bead_id: 'A-1', root_dir: WS_A, attempt_id: 't1' }
                 }
               ]
@@ -3443,7 +3449,7 @@ describe('views/monitor mutations carry their own repo (UI-qrfo §5)', () => {
               actions: [
                 {
                   op: 'worker-conversation-handoff',
-                  label: '[워커로 이어가기]',
+                  label: '[Worker에 작업 재개 요청]',
                   payload: { bead_id: 'A-1', root_dir: WS_A, attempt_id: 't1' }
                 }
               ]
@@ -6857,7 +6863,7 @@ describe('views/monitor external wait confirm and session resume (UI-r6xq §4.4)
     const { mount, view } = setupExternalWait(
       {
         op: 'external_wait_resume',
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         payload: {
           root_dir: '/repo',
           wait_id: 'w-0123456789ab',
@@ -6902,7 +6908,7 @@ describe('views/monitor external wait confirm and session resume (UI-r6xq §4.4)
     const { mount, view } = setupExternalWait(
       {
         op: 'external_wait_resume',
-        label: '[세션에서 이어가기]',
+        label: '[이어하기]',
         payload: {
           root_dir: '/repo',
           wait_id: 'w-0123456789ab',
@@ -6997,7 +7003,7 @@ describe('views/monitor resolve action while an inquiry lives (UI-ri8n)', () => 
   };
 
   test.each([
-    [true, false],
+    [true, true],
     [false, true]
   ])('draws the running-tile button with live=%s as %s', (live, drawn) => {
     const mount = mountWorkspace(WAITING, live, 'A-1');
@@ -7031,7 +7037,7 @@ describe('views/monitor resolve action while an inquiry lives (UI-ri8n)', () => 
   });
 
   test.each([
-    [true, false],
+    [true, true],
     [false, true]
   ])('draws the parallel-row button with live=%s as %s', (live, drawn) => {
     const mount = mountWorkspace(
@@ -7048,7 +7054,7 @@ describe('views/monitor resolve action while an inquiry lives (UI-ri8n)', () => 
   });
 
   test.each([
-    [true, false],
+    [true, true],
     [false, true]
   ])('draws the serial-row button with live=%s as %s', (live, drawn) => {
     const mount = mountWorkspace(
@@ -7894,7 +7900,7 @@ describe('views/monitor withdrawn discard recovery', () => {
       );
       const retry = row.querySelector('.worker-mini__discard');
 
-      expect(retry?.textContent?.trim()).toBe('워커로 이어가기');
+      expect(retry?.textContent?.trim()).toBe('폐기 재시도');
       expect(row.textContent).toContain('worktree_remove_failed:locked');
       expect(row.textContent).toContain('/state/op1');
       retry?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -8161,7 +8167,7 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
     ).toBe('머지');
   });
 
-  test('labels a stopped cleanup [정리 재시도] beside [세션에서 이어가기]', () => {
+  test('labels a stopped cleanup [정리 재시도] beside [세션에서 해결]', () => {
     const { mount, view } = setup({
       workspaces: [stoppedCleanup()],
       workspaces_state: [state()]
@@ -8188,7 +8194,7 @@ describe('views/monitor PR 대기 줄 공유 투영 (UI-f2sy §4·§5)', () => {
         '#monitor-pr_wait .worker-mini__foot .worker-mini__actions button'
       )
     ).map((button) => button.textContent?.trim());
-    expect(labels.slice(0, 2)).toEqual(['세션에서 이어가기', '정리 재시도']);
+    expect(labels.slice(0, 2)).toEqual(['세션에서 해결', '정리 재시도']);
   });
 
   test('sends worker-cleanup-retry with its repository from a stopped cleanup row', () => {
@@ -8673,7 +8679,7 @@ describe('views/monitor 저장소 작업 서랍 (UI-f2sy §7)', () => {
     });
   });
 
-  test('sends a manual deploy failure 세션에서 이어가기 by its operation (UI-jbl1 §3.3)', () => {
+  test('sends a manual deploy failure 세션에서 해결 by its operation (UI-jbl1 §3.3)', () => {
     const { mount, view, sent } = twoRepos({
       workspaces: [
         workspace(),

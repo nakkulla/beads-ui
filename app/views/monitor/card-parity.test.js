@@ -395,7 +395,7 @@ test('confirms a single deployment from either tab', async () => {
 
   for (const mount of [worker, monitor]) {
     const cards = cardsByBead(mount);
-    expect(cards.get('Demo-a')?.textContent).toContain('해소 세션 열기');
+    expect(cards.get('Demo-a')?.textContent).toContain('이어하기');
     for (const [id, action] of [
       ['Demo-a', 'skip-deploy'],
       ['Demo-b', 'cancel']
@@ -707,81 +707,132 @@ describe('초안과 병합 결정 대기 rows on both tabs (UI-yvny §6)', () =>
 });
 
 describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () => {
-  test('offers the same direct handoff and sends its workspace on both tabs (UI-qihr)', async () => {
-    const project = path.join(tmp_root, '.claude', 'projects', '-test');
-    fs.mkdirSync(project, { recursive: true });
-    fs.writeFileSync(path.join(project, 'direct-session.jsonl'), '{}\n');
-    const home = vi.spyOn(os, 'homedir').mockReturnValue(tmp_root);
-    fixture.extra_rows = [
-      row('Y-2', {
-        status: 'in_progress',
-        metadata: {
-          route: 'quick_fix',
-          session_ref: 'claude:direct-session@host'
+  test.each([true, false])(
+    'sends the direct handoff on both tabs only after confirmation (%s)',
+    async (accepted) => {
+      const confirm = vi.spyOn(globalThis, 'confirm').mockReturnValue(accepted);
+      const project = path.join(tmp_root, '.claude', 'projects', '-test');
+      fs.mkdirSync(project, { recursive: true });
+      fs.writeFileSync(path.join(project, 'direct-session.jsonl'), '{}\n');
+      const home = vi.spyOn(os, 'homedir').mockReturnValue(tmp_root);
+      fixture.extra_rows = [
+        row('Y-2', {
+          status: 'in_progress',
+          metadata: {
+            route: 'quick_fix',
+            session_ref: 'claude:direct-session@host'
+          }
+        })
+      ];
+
+      try {
+        const { worker, monitor } = await drawBothTabs();
+
+        for (const [mount, send] of /** @type {const} */ ([
+          [worker, workerTransport],
+          [monitor, monitorTransport]
+        ])) {
+          const card = cardsByBead(mount).get('Y-2');
+          const trigger = card
+            ?.querySelector('.rtile__finish')
+            ?.nextElementSibling?.querySelector('.worker-actions__open');
+          trigger?.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })
+          );
+          expect(trigger?.getAttribute('aria-expanded')).toBe('true');
+          const button = card?.querySelector(
+            '[role="menuitem"].rtile__handoff'
+          );
+          expect(document.activeElement).toBe(button);
+          expect(button).toBeTruthy();
+          /** @type {HTMLElement} */ (button).click();
+          expect(confirm).toHaveBeenCalledWith(
+            expect.stringContaining('작업 폴더·대기열·실행 방식')
+          );
+          if (!accepted) {
+            expect(send).not.toHaveBeenCalledWith(
+              'session-worker-handoff',
+              expect.anything()
+            );
+            continue;
+          }
+          expect(send).toHaveBeenCalledWith('session-worker-handoff', {
+            bead_id: 'Y-2',
+            root_dir: WS
+          });
         }
-      })
-    ];
+      } finally {
+        home.mockRestore();
+        confirm.mockRestore();
+      }
+    }
+  );
 
-    try {
-      const { worker, monitor } = await drawBothTabs();
+  test.each([true, false])(
+    'sends a Worker override only after confirmation (%s)',
+    async (accepted) => {
+      const confirm = vi.spyOn(globalThis, 'confirm').mockReturnValue(accepted);
+      try {
+        const raw = rawQueue();
+        const bead_id = 'Y-3';
+        const attempt_id = 'exit-3';
+        fixture.extra_rows = [row(bead_id, { status: 'open' })];
 
-      for (const [mount, send] of /** @type {const} */ ([
-        [worker, workerTransport],
-        [monitor, monitorTransport]
-      ])) {
-        const button = cardsByBead(mount)
-          .get('Y-2')
-          ?.querySelector('.rtile__finish + .rtile__handoff');
-        expect(button).toBeTruthy();
-        /** @type {HTMLElement} */ (button).click();
-        expect(send).toHaveBeenCalledWith('session-worker-handoff', {
-          bead_id: 'Y-2',
-          root_dir: WS
+        const { worker, monitor } = await drawBothTabs(undefined, {
+          attempts: {
+            ...raw.attempts,
+            [attempt_id]: makeAttempt({
+              bead_id,
+              attempt_id,
+              exec: 'session',
+              status: 'failed',
+              cause: 'session_exited',
+              started_at: NOW - HOUR,
+              finished_at: NOW - 1
+            })
+          }
         });
+
+        for (const [mount, send] of /** @type {const} */ ([
+          [worker, workerTransport],
+          [monitor, monitorTransport]
+        ])) {
+          const tile = cardsByBead(mount).get(bead_id);
+          const trigger = tile?.querySelector(
+            '.rtile__foot [aria-label="다른 작업"]'
+          );
+          trigger?.dispatchEvent(
+            new KeyboardEvent('keydown', { key: ' ', bubbles: true })
+          );
+          const button = tile?.querySelector(
+            '.rtile__foot [role="menuitem"].rtile__handoff'
+          );
+          expect(button?.textContent?.trim()).toBe('자동 실행으로 전환');
+          expect(button).toBeTruthy();
+          /** @type {HTMLElement} */ (button).click();
+          expect(confirm).toHaveBeenCalledWith(
+            expect.stringContaining('작업 폴더·대기열·실행 방식')
+          );
+          if (!accepted) {
+            expect(send).not.toHaveBeenCalledWith(
+              'worker-attempt-resume',
+              expect.anything()
+            );
+            continue;
+          }
+          expect(send).toHaveBeenCalledWith(
+            'worker-attempt-resume',
+            expect.objectContaining({
+              attempt_id,
+              exec_override: { exec: 'worker' }
+            })
+          );
+        }
+      } finally {
+        confirm.mockRestore();
       }
-    } finally {
-      home.mockRestore();
     }
-  });
-
-  test('sends a Worker override from either closed session lane tile (UI-qihr)', async () => {
-    const raw = rawQueue();
-    const bead_id = 'Y-3';
-    const attempt_id = 'exit-3';
-    fixture.extra_rows = [row(bead_id, { status: 'open' })];
-
-    const { worker, monitor } = await drawBothTabs(undefined, {
-      attempts: {
-        ...raw.attempts,
-        [attempt_id]: makeAttempt({
-          bead_id,
-          attempt_id,
-          exec: 'session',
-          status: 'failed',
-          cause: 'session_exited',
-          started_at: NOW - HOUR,
-          finished_at: NOW - 1
-        })
-      }
-    });
-
-    for (const [mount, send] of /** @type {const} */ ([
-      [worker, workerTransport],
-      [monitor, monitorTransport]
-    ])) {
-      const tile = cardsByBead(mount).get(bead_id);
-      const button = tile?.querySelector('.rtile__foot .rtile__handoff');
-      expect(button).toBeTruthy();
-      /** @type {HTMLElement} */ (button).click();
-      expect(send).toHaveBeenCalledWith(
-        'worker-attempt-resume',
-        expect.objectContaining({
-          attempt_id,
-          exec_override: { exec: 'worker' }
-        })
-      );
-    }
-  });
+  );
 
   test('stands every lane bead of the fixture on both tabs', async () => {
     const { worker, monitor } = await drawBothTabs();
@@ -1140,12 +1191,12 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
           '결과 줄을 한 번 요청했지만 응답에 없어 창을 닫았습니다'
         );
         expect(tile.textContent).toContain(
-          '자동 재시도 3회 · 자동 복구 1회 · 수동 이어하기 1회'
+          '자동 재시도 3회 · 자동 복구 1회 · 수동 작업 재개 1회'
         );
         expect(
           tile.querySelector('.rtile__hd-main .wait-verdict')?.textContent
         ).toContain('자동 재개 대기');
-        expect(tile.textContent).toContain('이어하기');
+        expect(tile.textContent).toContain('Worker에 작업 재개 요청');
         expect(tile.textContent).not.toContain('지금 재시도');
       }
       for (const cards of [worker_cards, monitor_cards]) {

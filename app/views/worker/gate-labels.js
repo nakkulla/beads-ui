@@ -124,7 +124,8 @@ export function autoResumeRefusalBadge(hold) {
             .join(' '),
     verdict: 'action_required',
     release: '자동 재개를 다시 시도하지 않음',
-    resolution: '↻ 이어하기로 직접 재개하거나 ✕로 내린다',
+    resolution:
+      '⋯ 다른 작업에서 [Worker에 작업 재개 요청]을 선택하거나 ✕로 내린다',
     next_at: null
   };
 }

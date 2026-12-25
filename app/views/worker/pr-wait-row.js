@@ -1697,7 +1697,7 @@ function prWaitRow(
   // wanted the AI-repair ladder there; UI-s582 removed that ladder).
   // A `post_merge_jobs` stall is the same click again (UI-i60a §4): the resume
   // re-runs the cleanup, whose ledger reconcile decides whether the job is
-  // re-adopted or re-run. UI-18a5 §3.2 puts [세션에서 이어가기] right in
+  // re-adopted or re-run. UI-18a5 §3.2 puts [세션에서 해결] right in
   // front of this button, and UI-btsr §3.5 names it [정리 재시도]: a stopped
   // verify or deploy runs once more as a new run before the cleanup goes on.
   const cleanup_retry =
@@ -2175,7 +2175,7 @@ function prWaitRow(
               : undefined,
     merge_title: discard_blocks_merge
       ? discard.error
-        ? `폐기 실패: ${discard.error} — [워커로 이어가기]로 다시 시도하거나 상태를 확인하세요`
+        ? `폐기 실패: ${discard.error} — [폐기 재시도]로 다시 시도하거나 상태를 확인하세요`
         : `폐기 진행 중 — ${discard.progress || '완료를 기다리세요'}`
       : continuation_required
         ? '실행 provider가 변경되었습니다 — 이어갈 방식을 선택하세요'
@@ -2353,7 +2353,7 @@ const EMPTY_MERGE = {
  * are read (title, chips, plan bundle, filter state, interactive sessions).
  * @property {(kind: PrWaitPendingKind, root_dir: string, bead_id: string) => boolean} isPending -
  * The view-local in-flight sets keyed by `(root_dir, bead_id)`: a [머지]
- * click, a cleanup retry, a `[세션에서 이어가기]` click, or a `[완료로 내리기]`
+ * click, a cleanup retry, a `[세션에서 해결]` click, or a `[완료로 내리기]`
  * click still waiting for its reply.
  * @property {(item: LaneItem) => DependencyChips|null} dependencyChipsOf - The
  * tab's dependency/overlap chips for one lane item.

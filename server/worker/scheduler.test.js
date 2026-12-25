@@ -9338,7 +9338,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
 
     expect(result).toEqual({ ok: true, reason: null });
     expect(String(env.runner.spawnedBead('S1').prompt)).toContain(
-      '- 이번 대화의 결과 줄: 사용자가 [워커로 이어가기]로 넘김'
+      '- 이번 대화의 결과 줄: 사용자가 [Worker에 작업 재개 요청]으로 넘김'
     );
   });
 
@@ -9358,7 +9358,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
     expect(env.launcher.sendExit).toHaveBeenCalledOnce();
     expect(record(env).conversation.handoff).toMatchObject({
       source: 'button',
-      line: '사용자가 [워커로 이어가기]로 넘김',
+      line: '사용자가 [Worker에 작업 재개 요청]으로 넘김',
       message_at: 900
     });
     expect(env.runner.spawnOrder).toEqual(['S1']);
@@ -9536,7 +9536,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
       expect(result).toEqual({ ok: true, reason: null, pending: true });
       expect(record(env).conversation.handoff).toMatchObject({
         source: 'button',
-        line: '사용자가 [워커로 이어가기]로 넘김'
+        line: '사용자가 [Worker에 작업 재개 요청]으로 넘김'
       });
       expect(env.launcher.sendExit).toHaveBeenCalledOnce();
     });
@@ -9712,7 +9712,7 @@ describe('same-session conversation return (UI-nuwy)', () => {
       expect(result).toEqual({ ok: true, reason: null });
       expect(children(env, prior.attempt_id)).toHaveLength(1);
       expect(String(env.runner.spawnedBead('S1').prompt)).toContain(
-        '- 이번 대화의 결과 줄: 사용자가 [워커로 이어가기]로 넘김'
+        '- 이번 대화의 결과 줄: 사용자가 [Worker에 작업 재개 요청]으로 넘김'
       );
     });
 
@@ -39191,7 +39191,8 @@ describe('scheduler worktree residue hygiene', () => {
         bead_id: 'S1',
         failure_class: '잔재 처분 실패',
         reason: 'remote_branch_owner',
-        next_action: '[세션에서 이어가기]·[↻ 이어하기]·[폐기]',
+        next_action:
+          '[세션에서 해결]·⋯ 다른 작업에서 [Worker에 작업 재개 요청]·[폐기]',
         conversation: LAUNCHED,
         repo: '/repo'
       });
@@ -73816,7 +73817,7 @@ describe('scheduler quick_fix landing deploy failure (UI-1fss §4.1-4.2)', () =>
       failure_class: '착지 실패',
       reason: 'script_failed',
       reason_detail: 'restart failed',
-      next_action: '[세션에서 이어가기]·[↻ 정리 재시도]',
+      next_action: '[세션에서 해결]·[↻ 정리 재시도]',
       conversation: {
         session: 'launched',
         reason: null,
@@ -74083,7 +74084,7 @@ describe('scheduler quick_fix landing deploy failure (UI-1fss §4.1-4.2)', () =>
           failure_class: '착지 실패',
           reason: 'script_failed',
           reason_detail: '자가 수리: 소진 — 같은 실패 재발',
-          next_action: '[세션에서 이어가기]·[↻ 정리 재시도]'
+          next_action: '[세션에서 해결]·[↻ 정리 재시도]'
         })
       );
       expect(env.notify.attemptFailed).not.toHaveBeenCalled();

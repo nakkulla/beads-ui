@@ -721,8 +721,9 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `conversation: null` and no input or result processing. Only the separate
   `worker-attempt-resume` operation can restart that job. A reserved resume
   blocks opening a conversation. Running headless attempts have no window.
-- `worker-resolve-in-session` is the one `[이어하기]` click (UI-18a5 §3.2): the
-  server picks the launcher from the row — a park or recovery wait opens the
+- `worker-resolve-in-session` handles `[이어하기]` for returns and
+  `[세션에서 해결]` for separate resolution sessions (UI-18a5 §3.2): the server
+  picks the launcher from the row — a park or recovery wait opens the
   same-session conversation, a session-owned `completing` external wait the
   session resume, a hold/detached external wait whose takeover marker outlived
   `TAKEOVER_SETTLE_MS` the failure conversation with
@@ -761,9 +762,9 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
 - `conversation_refusals` is a record keyed by bead id
   (`{ reason, at, kind: 'resolve'|'external_resume' }`): why the last failure or
   외부 작업 완료 conversation handoff was refused before it ran. The card shows
-  `이어가기 거절: <reason>` in its `[세션에서 이어가기]` tooltip; a new
-  conversation for the Bead or the row's settlement removes the entry. An older
-  server omits the key, which reads as no refusal.
+  `이어가기 거절: <reason>` in its `[이어하기]` tooltip; a new conversation for
+  the Bead or the row's settlement removes the entry. An older server omits the
+  key, which reads as no refusal.
 - A `pr_wait` entry the server SYNTHESIZED for an external PR (UI-7agi §2) is
   marked `external: true` and carries `wt_present: boolean`. When the row comes
   from the external-PR registry it additionally carries that registry's own PR
@@ -1138,9 +1139,9 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   notification. Its card derives `next_check_at`, says it will resume
   automatically, and stays `normal` even past due; session continuation and
   discard actions stay available. Provider recovery also projects
-  `[워커로 이어가기]` using `worker-attempt-resume` with the preserved attempt
-  ID; both tabs carry that operation through `tileResolveFields` to the shared
-  continuation flow.
+  `⋯ 다른 작업 → Worker에 작업 재개 요청` using `worker-attempt-resume` with the
+  preserved attempt ID; both tabs carry that operation through
+  `tileResolveFields` to the shared continuation flow.
 - Recovery waits requiring a decision use `worker-resolve-in-session` to select
   the live inquiry pane or fork the recorded session; discard remains available.
 - A person may also continue a stop of `authority`, `credential`, `no_progress`,
@@ -1154,13 +1155,13 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   reserved: `slot_wait` until a slot and its lane are free, else `delivery`.
   What holds a `delivery` up is in `continuity.reason` for an open window and in
   `resume_refused` for a closed one. The closed waits also project
-  `[워커로 이어가기]` with `worker-attempt-resume`, unless a conversation is
-  open or ended with its own hand-back. Both tabs draw `▶ 재개` on an open
-  window from `human_resume` alone. Their resume dialog sends the `stop_id` it
-  was opened on with every retry, and its text as `grant` instead of
-  `instructions` when `human_resume.grant` is true. A reserved question, a held
-  question, a takeover, a prerequisite and every other reason offer nothing:
-  `worker-attempt-resume` refuses them with `prerequisite_unmet` or
+  `⋯ 다른 작업 → Worker에 작업 재개 요청` with `worker-attempt-resume`, unless a
+  conversation is open or ended with its own hand-back. Both tabs draw `▶ 재개`
+  on an open window from `human_resume` alone. Their resume dialog sends the
+  `stop_id` it was opened on with every retry, and its text as `grant` instead
+  of `instructions` when `human_resume.grant` is true. A reserved question, a
+  held question, a takeover, a prerequisite and every other reason offer
+  nothing: `worker-attempt-resume` refuses them with `prerequisite_unmet` or
   `recovery_requires_inquiry`.
 - Automatic inquiries use the parking launch gate and one-pane-per-Bead guard.
   The shared predicate selects `authority`, `verification`, `no_progress`,
