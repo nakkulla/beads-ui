@@ -21,6 +21,7 @@ import {
   foreignBlockerStatusFor
 } from '../worker/foreign-blocker-status.js';
 import { placeBundleInQueue } from '../worker/queue-place-bundle.js';
+import { noteBatchDefer } from '../worker/queue-placement-batch.js';
 import { finalizeReplan } from '../worker/queue-registration.js';
 import { createQueueStore } from '../worker/queue-store.js';
 import { getWorkerRuntime } from '../worker/runtime.js';
@@ -975,6 +976,80 @@ test('changes nothing in an automatic replan that declined every bead', async ()
     skipped: ['A', 'B', 'C'].map((id) => ({ id, reason: 'plan_missing' }))
   });
   expect(after).toEqual(before);
+});
+
+test('refuses an automatic replan whose passed bead was deferred during the reads', async () => {
+  const store = conflictQueue('append');
+  const before = store.snapshot(WS);
+  const socket = /** @type {any} */ ({ send: vi.fn() });
+  setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+  __setPlacementServiceForTest(null);
+  vi.mocked(workerAttach.checkWorkerQueueAdmission).mockImplementation(
+    async (_root, id) => {
+      if (id === 'B') {
+        noteBatchDefer(WS, 'A', 'deferred');
+        return { ok: false, reason: 'plan_missing' };
+      }
+      return { ok: true, issue: issueRow(id) };
+    }
+  );
+
+  await handleWorkerQueueReplan(socket, {
+    id: 'deferred',
+    type: 'worker-queue-replan',
+    payload: {
+      expected_revision: before.revision,
+      auto_position: true,
+      placement_strategy: 'conservative',
+      chosen: ['A', 'B'],
+      unchecked: [],
+      display_order: ['A', 'B'],
+      layout: { parallel: ['A', 'B'], s1: ['S'], s2: [] },
+      pins: {}
+    }
+  });
+
+  const { payload } = JSON.parse(socket.send.mock.calls[0][0]);
+  expect(payload).toMatchObject({ applied: false, conflict: true });
+  expect(store.snapshot(WS).queue).toEqual([]);
+});
+
+test('reports the seat of a passed waiting bead that stays where it was', async () => {
+  const store = conflictQueue('append');
+  const before = store.snapshot(WS);
+  const socket = /** @type {any} */ ({ send: vi.fn() });
+  setConnWorkspace(socket, { root_dir: WS, db_path: '/tmp/db' });
+  __setPlacementServiceForTest(null);
+  vi.mocked(workerAttach.checkWorkerQueueAdmission).mockImplementation(
+    async (_root, id) =>
+      id === 'B'
+        ? { ok: false, reason: 'plan_missing' }
+        : { ok: true, issue: issueRow(id) }
+  );
+
+  await handleWorkerQueueReplan(socket, {
+    id: 'kept',
+    type: 'worker-queue-replan',
+    payload: {
+      expected_revision: before.revision,
+      auto_position: true,
+      placement_strategy: 'conservative',
+      chosen: ['A', 'B'],
+      unchecked: [],
+      display_order: ['A', 'B'],
+      layout: { parallel: ['A', 'B'], s1: [], s2: ['S'] },
+      pins: {}
+    }
+  });
+
+  const { payload } = JSON.parse(socket.send.mock.calls[0][0]);
+  expect(payload).toMatchObject({
+    applied: true,
+    skipped: [{ id: 'B', reason: 'plan_missing' }]
+  });
+  expect(payload.positions).toContainEqual(
+    expect.objectContaining({ bead_id: 'S', lane: 's1', index: 0 })
+  );
 });
 
 test('refuses a whole legacy replan over one declined bead', async () => {

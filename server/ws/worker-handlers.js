@@ -231,6 +231,7 @@ import {
 import {
   finalizeReplan,
   reduceReplan,
+  registeredPosition,
   registrationEdges,
   replanChanges,
   replanDropReason,
@@ -8217,7 +8218,18 @@ export async function handleWorkerQueueReplan(ws, req) {
     queue.placement_waiting_status,
     strategy
   );
+  // A defer settled while the admissions were read wins over this request,
+  // also for a bead that passed while another one was left out (UI-rj2g).
+  const raw = snapshot();
+  const deferred =
+    automatic &&
+    [...changed].some(
+      (id) =>
+        revisionOf(p) <= (raw.followup_invalid_through[id] ?? -1) ||
+        revisionOf(p) <= (raw.placement_batches?.invalid_through?.[id] ?? -1)
+    );
   if (
+    deferred ||
     !matches() ||
     (!automatic &&
       (!queue.placement_status ||
@@ -8298,6 +8310,25 @@ export async function handleWorkerQueueReplan(ws, req) {
   const layout = automatic
     ? /** @type {Record<string,string[]>} */ (plan.layout)
     : p.layout;
+  /**
+   * The actual seats to report. A passed waiting bead the recalculation left
+   * in its seat is not in the plan's order, so its seat is added here.
+   *
+   * @param {import('../worker/queue-store.js').Queue} next
+   */
+  const seats = (next) => {
+    const positions = replanPositions(next, plan);
+    for (const id of dropped.size ? changed : []) {
+      const seat =
+        !dropped.has(id) &&
+        !positions.some((position) => position.bead_id === id) &&
+        registeredPosition(next, id);
+      if (seat) {
+        positions.push(seat);
+      }
+    }
+    return positions;
+  };
   if (canonicalJson(before) === canonicalJson(layout)) {
     const save = strategy !== queue.placement_strategy;
     /** @type {import('../worker/queue-store.js').QueueOpResult} */
@@ -8314,7 +8345,7 @@ export async function handleWorkerQueueReplan(ws, req) {
       key,
       kept,
       save,
-      partial ? replanPositions(kept.queue, plan) : undefined,
+      partial ? seats(kept.queue) : undefined,
       partial ? skipped : []
     );
     return;
@@ -8334,7 +8365,7 @@ export async function handleWorkerQueueReplan(ws, req) {
     key,
     result,
     true,
-    automatic && result.ok ? replanPositions(result.queue, plan) : undefined,
+    automatic && result.ok ? seats(result.queue) : undefined,
     result.ok ? skipped : []
   );
   if (result.ok) {
