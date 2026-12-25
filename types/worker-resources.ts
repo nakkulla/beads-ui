@@ -31,7 +31,23 @@ export interface VerificationResource {
   at_ms?: number;
   state: 'waiting' | 'running';
   kind: 'install' | 'test' | 'build' | 'typecheck';
-  reason: 'capacity' | 'repo_limit' | 'reserved' | 'unknown' | null;
+  reason:
+    | 'capacity'
+    | 'repo_limit'
+    | 'repo_operation'
+    | 'reserved'
+    | 'unknown'
+    | null;
+  effective_scope?: 'full' | 'short';
+  origin?: 'repo-ops' | 'issue' | 'direct';
+  pending?: number;
+  running?: number;
+  initial_granted?: number;
+  current_granted?: number;
+  peak_granted?: number;
+  issue_granted?: number;
+  diagnostic_gap?: boolean;
+  parallelism_known?: boolean;
   since_ms: number;
   next_check_ms: number | null;
   wait_kind?: 'resource_wait';

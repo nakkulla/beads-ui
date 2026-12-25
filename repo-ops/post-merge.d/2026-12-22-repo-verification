@@ -1,0 +1,12 @@
+#!/usr/bin/env node
+/*
+# 일회성(dotfiles-3j7gm): 제거 조건 — 두 선행 배포와 C3 성공이 기록된 뒤
+*/
+import { rollout } from '../../server/worker/repo-verification-rollout.js';
+
+try {
+  await rollout();
+} catch (error) {
+  console.error('저장소 검증 확인 중단', error.message);
+  process.exitCode = 1;
+}

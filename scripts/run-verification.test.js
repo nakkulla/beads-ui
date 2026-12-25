@@ -1952,6 +1952,31 @@ describe.each([
   });
 });
 
+test.each([
+  ['full', ['run'], ''],
+  ['short', ['run', 'one.test.js'], '/test']
+])('binds the original operation only to a %s test', (scope, args, suffix) => {
+  const repo = path.join(home, 'beads-ui');
+  vi.stubEnv('VERIFICATION_REPO_ROOT', repo);
+  vi.stubEnv('REPO_OPS_TARGET_BASE', 'main');
+  vi.stubEnv('REPO_OPS_TARGET_SHA', 'a'.repeat(40));
+  vi.stubEnv('VERIFICATION_RUN_ID', 'attempt');
+  vi.stubEnv('VERIFICATION_REQUEST_ID', 'request');
+  vi.stubEnv('VERIFICATION_ATTEMPT_ID', 'attempt');
+
+  runTest(args);
+  const lease = read('lease');
+
+  expect(lease[lease.indexOf('--scope') + 1]).toBe(scope);
+  expect(lease[lease.indexOf('--request-id') + 1]).toBe('request' + suffix);
+  expect(lease[lease.indexOf('--run-id') + 1]).toBe('attempt' + suffix);
+  expect(lease.includes('--repo-root')).toBe(!suffix);
+  if (!suffix) {
+    expect(lease[lease.indexOf('--repo-root') + 1]).toBe(repo);
+    expect(lease[lease.indexOf('--attempt-id') + 1]).toBe('attempt');
+  }
+});
+
 test('advertises only the protocols this entry point implements', () => {
   const probe = spawnSync(process.execPath, [RUNNER, 'capabilities', '--json']);
 
@@ -1968,7 +1993,8 @@ test('advertises only the protocols this entry point implements', () => {
       'warning-items-v1',
       'attempt-refund-v1',
       'turn-result-v1',
-      'issue-seats-v1'
+      'issue-seats-v1',
+      'repo-operation-v1'
     ]
   });
 });

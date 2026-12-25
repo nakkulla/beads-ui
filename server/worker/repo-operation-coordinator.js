@@ -92,6 +92,7 @@ import {
   scriptRetryApplicable,
   scriptRetryConsumptionKey
 } from './resolution-ladder.js';
+import { saveManualVerification } from './verification-operations.js';
 import { progressGrant } from './verification-progress.js';
 import { createVerificationQueue, digest } from './verification-queue.js';
 import {
@@ -4514,9 +4515,32 @@ export function createRepoOperationCoordinator(deps) {
     /** @type {any} */
     let started;
     try {
+      if (
+        operation.kind === 'verify' &&
+        operation.source === 'manual' &&
+        !verification_turn &&
+        !input.retry
+      ) {
+        try {
+          saveManualVerification(
+            os.homedir(),
+            operation_id,
+            operation,
+            deps.store.snapshot(workspace).repo_operations
+          );
+        } catch {
+          // Evidence can raise priority only. The host still checks ownership.
+          console.warn(
+            'verification-resources: manual priority evidence unavailable'
+          );
+        }
+      }
       started = await runner.start({
         workspace,
         operation_id,
+        ...(operation.kind === 'verify'
+          ? { effective_base_sha: operation.effective_base_sha }
+          : {}),
         ...(verification_turn ? { verification_turn } : {}),
         ...(deploy_request_id ? { deploy_request_id } : {}),
         attempt_id: operation.attempt_id,

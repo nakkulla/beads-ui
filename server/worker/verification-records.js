@@ -197,14 +197,16 @@ async function safeDirectory(directory, private_dir = true) {
   );
 }
 
-/** @param {import('node:fs').Stats} stat */
-function privateFile(stat) {
+/** @param {import('node:fs').Stats} stat
+ * @param {number} [limit]
+ */
+function privateFile(stat, limit = 65536) {
   return (
     stat.uid === UID &&
     stat.nlink === 1 &&
     stat.isFile() &&
     (stat.mode & 0o7777) === 0o600 &&
-    stat.size <= 65536
+    stat.size <= limit
   );
 }
 
@@ -218,7 +220,9 @@ async function record(file, now) {
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
   );
   try {
-    if (!privateFile(await handle.stat())) {
+    const limit =
+      path.basename(file) === 'queue.json' ? 4 * 1024 * 1024 : 65536;
+    if (!privateFile(await handle.stat(), limit)) {
       return null;
     }
     const data = JSON.parse(
@@ -244,7 +248,12 @@ function validRun(row, name, now) {
   return (
     row &&
     now - row.at_ms < RECORD_FRESH_MS &&
-    WORKSPACES.includes(row.workspace) &&
+    typeof row.workspace === 'string' &&
+    row.workspace.length > 0 &&
+    row.workspace.length <= 510 &&
+    [...row.workspace].length <= 255 &&
+    !['.', '..'].includes(row.workspace) &&
+    !/[/\\\p{C}\p{Z}]/u.test(row.workspace.replaceAll(' ', '')) &&
     typeof row.run_id === 'string' &&
     row.run_id.length > 0 &&
     name ===
@@ -263,9 +272,14 @@ function validRun(row, name, now) {
         row.granted >= 0 &&
         row.granted <= row.requested)) &&
     ['waiting', 'running'].includes(row.state) &&
-    ['capacity', 'repo_limit', 'reserved', 'unknown', null].includes(
-      row.reason
-    ) &&
+    [
+      'capacity',
+      'repo_limit',
+      'repo_operation',
+      'reserved',
+      'unknown',
+      null
+    ].includes(row.reason) &&
     Number.isSafeInteger(row.since_ms) &&
     row.since_ms >= 0 &&
     row.since_ms <= row.at_ms &&
@@ -297,6 +311,35 @@ function readRun(workspace, run_id) {
     )
   );
   return { name, row };
+}
+
+/** @param {Record<string,string>} env
+ * @param {number} started_at
+ * @returns {number|null}
+ */
+export function verificationGroup(env, started_at) {
+  const workspace = path.basename(env.VERIFICATION_REPO_ROOT);
+  try {
+    const { row } = readRun(workspace, env.VERIFICATION_RUN_ID);
+    if (
+      row?.version === 1 &&
+      row.origin === 'repo-ops' &&
+      row.workspace === workspace &&
+      row.run_id === env.VERIFICATION_RUN_ID &&
+      row.attempt_id === env.VERIFICATION_ATTEMPT_ID &&
+      row.target_sha === env.REPO_OPS_TARGET_SHA &&
+      row.since_ms >= started_at &&
+      row.state === 'running' &&
+      Number.isSafeInteger(row.pgid) &&
+      row.pgid > 1 &&
+      row.pgid < 2 ** 31
+    ) {
+      return row.pgid;
+    }
+  } catch {
+    // The group still needs an independent ownership check before a signal.
+  }
+  return null;
 }
 
 /**
@@ -403,7 +446,7 @@ export function readInstall(run_id, clock = Date.now) {
     // A load wait is recorded as a lack of seats too. Without its own cause it
     // is only a wait.
     const reason = row.wait_kind ? shown.wait_reason : shown.reason;
-    return reason && reason !== 'unknown'
+    return reason && reason !== 'unknown' && reason !== 'repo_operation'
       ? { state: 'waiting', reason }
       : { state: 'waiting' };
   } catch {
@@ -575,7 +618,9 @@ const ISSUE_PREFIXES = {
 export function folderIssue(workspace, directory) {
   const parts = directory.split(path.sep);
   const start = parts.lastIndexOf('.worktrees') + 1;
-  const prefix = ISSUE_PREFIXES[workspace];
+  const prefix = Object.hasOwn(ISSUE_PREFIXES, workspace)
+    ? ISSUE_PREFIXES[workspace]
+    : null;
   if (!start || !prefix) {
     return null;
   }
@@ -725,6 +770,15 @@ export function displayRun(run, issue) {
       (name) => state === 'waiting' && Number.isSafeInteger(run[name])
     ).map((name) => [name, run[name]])
   );
+  const metrics = /** @type {const} */ ([
+    'initial_granted',
+    'current_granted',
+    'peak_granted',
+    'issue_granted',
+    'pending',
+    'running'
+  ]);
+  const { effective_scope, origin, diagnostic_gap, parallelism_known } = run;
   return {
     workspace,
     at_ms,
@@ -735,6 +789,24 @@ export function displayRun(run, issue) {
     kind,
     granted,
     requested,
+    ...(effective_scope === 'full' || effective_scope === 'short'
+      ? { effective_scope }
+      : {}),
+    ...(origin === 'repo-ops' || origin === 'issue' || origin === 'direct'
+      ? { origin }
+      : {}),
+    ...Object.fromEntries(
+      metrics.flatMap((name) => {
+        const value = run[name];
+        return typeof value === 'number' &&
+          Number.isSafeInteger(value) &&
+          value >= 0
+          ? [[name, value]]
+          : [];
+      })
+    ),
+    ...(typeof diagnostic_gap === 'boolean' ? { diagnostic_gap } : {}),
+    ...(typeof parallelism_known === 'boolean' ? { parallelism_known } : {}),
     ...(pressure
       ? { wait_kind: /** @type {const} */ ('resource_wait'), ...pressure }
       : {}),

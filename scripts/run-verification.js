@@ -176,7 +176,8 @@ async function launch() {
           'warning-items-v1',
           'attempt-refund-v1',
           'turn-result-v1',
-          'issue-seats-v1'
+          'issue-seats-v1',
+          'repo-operation-v1'
         ]
       })
     );
@@ -261,9 +262,49 @@ async function launch() {
     // failure for this one.
     delete env.VERIFICATION_VERDICT_FILE;
   }
+  const scope =
+    kind === 'test'
+      ? (await import('../server/worker/verification-rerun.js')).effectiveScope(
+          kind,
+          command
+        )
+      : 'short';
+  const operation =
+    scope === 'full' &&
+    !env.VERIFICATION_PR_CONTEXT &&
+    env.REPO_OPS_TARGET_SHA &&
+    env.REPO_OPS_TARGET_BASE &&
+    env.VERIFICATION_REQUEST_ID &&
+    env.VERIFICATION_RUN_ID &&
+    env.VERIFICATION_ATTEMPT_ID &&
+    env.VERIFICATION_REPO_ROOT;
   try {
     accessSync(host, constants.X_OK);
-  } catch {
+  } catch (error) {
+    if (operation) {
+      if (
+        !['ENOENT', 'EACCES'].includes(
+          String(/** @type {NodeJS.ErrnoException} */ (error).code)
+        )
+      ) {
+        throw error;
+      }
+      const { fallbackCommand } =
+        await import('../server/worker/verification-operations.js');
+      const fallback = fallbackCommand(env, [
+        process.execPath,
+        script,
+        'leased-test',
+        ...command
+      ]);
+      if (fallback) {
+        console.error(
+          'verification-resources: unavailable, checking serial ownership'
+        );
+        run(fallback);
+        return;
+      }
+    }
     console.error(
       'verification-resources: not installed, keeping original command'
     );
@@ -275,13 +316,7 @@ async function launch() {
     return;
   }
   const id = env.VERIFICATION_RUN_ID || randomUUID();
-  const scope =
-    kind === 'test'
-      ? (await import('../server/worker/verification-rerun.js')).effectiveScope(
-          kind,
-          command
-        )
-      : 'short';
+  const suffix = operation ? '' : '/' + kind;
   const args = [
     host,
     'run',
@@ -292,19 +327,20 @@ async function launch() {
     '--scope',
     scope,
     '--run-id',
-    id + '/' + kind,
+    id + suffix,
     '--request-id',
-    (env.VERIFICATION_REQUEST_ID || id) + '/' + kind,
+    (env.VERIFICATION_REQUEST_ID || id) + suffix,
     '--requested',
     String(kind === 'test' ? workers(command) : 1)
   ];
-  if (env.VERIFICATION_BEAD_ID && env.VERIFICATION_ATTEMPT_ID) {
-    args.push(
-      '--bead-id',
-      env.VERIFICATION_BEAD_ID,
-      '--attempt-id',
-      env.VERIFICATION_ATTEMPT_ID
-    );
+  if (operation) {
+    args.push('--repo-root', operation);
+  }
+  if (env.VERIFICATION_ATTEMPT_ID && (env.VERIFICATION_BEAD_ID || operation)) {
+    if (env.VERIFICATION_BEAD_ID) {
+      args.push('--bead-id', env.VERIFICATION_BEAD_ID);
+    }
+    args.push('--attempt-id', env.VERIFICATION_ATTEMPT_ID);
   }
   // Only an explicit deadline limits the wait for a seat. A silence limit
   // starts with the command, so VERIFICATION_IDLE_MS does not count here.

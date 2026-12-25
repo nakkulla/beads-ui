@@ -55,7 +55,7 @@ export function groupMembers(pgid, strict = false) {
 }
 
 /**
- * @param {{child: import('node:child_process').ChildProcess, kind: 'verify'|'deploy', script_start: number, timeout_ms: number, repo: string, term_grace_ms?: number, sinceSeatWait?: () => number|null, settle: (code: number|null, signal: NodeJS.Signals|null, timed_out: boolean, cleanup_unconfirmed: boolean) => void}} input
+ * @param {{child: import('node:child_process').ChildProcess, kind: 'verify'|'deploy', script_start: number, timeout_ms: number, repo: string, term_grace_ms?: number, sinceSeatWait?: () => number|null, verificationGroup?:()=>number|null, outputBytes?:()=>number, settle: (code: number|null, signal: NodeJS.Signals|null, timed_out: boolean, cleanup_unconfirmed: boolean) => void}} input
  */
 export function watchProgress(input) {
   const { child, timeout_ms, settle } = input;
@@ -82,6 +82,43 @@ export function watchProgress(input) {
   let result = null;
   /** @type {ReturnType<typeof groupMembers>} */
   let members = [];
+  let bytes = input.outputBytes?.();
+  /** @type {number|null} */
+  let leased = null;
+  /** @type {import('./process-controller.js').ProcessIdentity|null} */
+  let owner = null;
+  /** @type {ReturnType<typeof groupMembers>} */
+  let witnesses = [];
+
+  function captureLease() {
+    if (owner || !pgid || !input.verificationGroup) {
+      return;
+    }
+    leased ??= input.verificationGroup();
+    if (!leased) {
+      return;
+    }
+    const observed = controller.capture(leased);
+    if (!observed.ok || result) {
+      return;
+    }
+    try {
+      // The run file locates a group. Only the launcher's live child owns it.
+      const parent = execFileSync('ps', ['-o', 'ppid=', '-p', String(leased)], {
+        encoding: 'utf8',
+        timeout: 1000
+      });
+      if (
+        Number(parent) === pgid &&
+        controller.probe(observed.identity).state === 'owned'
+      ) {
+        owner = observed.identity;
+        witnesses = groupMembers(leased);
+      }
+    } catch {
+      // Unknown ownership leaves cleanup unconfirmed.
+    }
+  }
 
   function releaseObserver() {
     stopObserving?.();
@@ -113,24 +150,27 @@ export function watchProgress(input) {
     );
   }
 
-  /** @param {NodeJS.Signals} signal */
-  function signalGroup(signal) {
-    if (!identity) {
+  /** @param {NodeJS.Signals} signal
+   * @param {typeof identity} [leader]
+   * @param {typeof members} [observed_members]
+   */
+  function signalGroup(signal, leader = identity, observed_members = members) {
+    if (!leader) {
       return;
     }
-    const sent = controller.signal(identity, signal);
+    const sent = controller.signal(leader, signal);
     if (sent.ok || sent.reason !== 'leader_gone_group_alive') {
       return;
     }
-    for (const member of members) {
+    for (const member of observed_members) {
       const observed = inspectProcess(member.pid);
       if (
         observed.alive &&
-        observed.pgid === identity.pgid &&
+        observed.pgid === leader.pgid &&
         observed.started_at === member.started_at
       ) {
         try {
-          process.kill(-identity.pgid, signal);
+          process.kill(-leader.pgid, signal);
         } catch {
           // Group disappearance is decided by the next independent probe.
         }
@@ -140,7 +180,11 @@ export function watchProgress(input) {
   }
 
   function gone() {
-    return !pgid || processGroupAlive(pgid) === false;
+    captureLease();
+    return (
+      (!pgid || processGroupAlive(pgid) === false) &&
+      (!leased || processGroupAlive(leased) === false)
+    );
   }
 
   /**
@@ -160,7 +204,12 @@ export function watchProgress(input) {
         finish(true);
         return;
       }
-      signalGroup('SIGKILL');
+      captureLease();
+      if (owner) {
+        signalGroup('SIGKILL', owner, witnesses);
+      } else {
+        signalGroup('SIGKILL');
+      }
       awaitCleanup(performance.now() + KILL_GRACE_MS, true);
       return;
     }
@@ -173,13 +222,19 @@ export function watchProgress(input) {
   function terminate() {
     clearTimeout(timer);
     releaseObserver();
+    captureLease();
     const until =
       performance.now() +
       Math.min(TERM_GRACE_MS, input.term_grace_ms ?? TERM_GRACE_MS);
     if (identity && controller.probe(identity).state === 'owned') {
       members = groupMembers(identity.pgid);
     }
-    signalGroup('SIGTERM');
+    if (input.verificationGroup && !result) {
+      // The host forwards TERM into the separate session it started.
+      child.kill('SIGTERM');
+    } else {
+      signalGroup('SIGTERM');
+    }
     awaitCleanup(until, false);
   }
 
@@ -212,6 +267,11 @@ export function watchProgress(input) {
    */
   function silent() {
     const now = performance.now();
+    const current = input.outputBytes?.();
+    if (current !== bytes) {
+      bytes = current;
+      deadline = now + timeout_ms;
+    }
     if (now < deadline) {
       return false;
     }
@@ -233,7 +293,10 @@ export function watchProgress(input) {
       const remaining = deadline - performance.now();
       timer = setTimeout(
         arm,
-        Math.min(2_147_483_647, Math.max(0, Math.ceil(remaining)))
+        Math.min(
+          input.outputBytes ? 1000 : 2_147_483_647,
+          Math.max(0, Math.ceil(remaining))
+        )
       );
     }
   }
@@ -305,6 +368,8 @@ export function watchProgress(input) {
     // Only expiration requires the entire group to disappear.
     if (!timed_out && !cancelled && !paused && silent()) {
       expire();
+    } else if (!timed_out && !cancelled && input.verificationGroup && !gone()) {
+      finish(true);
     } else if ((!timed_out && !cancelled) || gone()) {
       finish(false);
     }

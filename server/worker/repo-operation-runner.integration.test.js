@@ -135,6 +135,74 @@ async function launchScript(code, id = 'live', kind, overrides = {}) {
 }
 
 describe('RepoOperation runner', () => {
+  test('serializes only pinned operations across concurrent pre-handoff Vitest runs', async () => {
+    const { rehearse } = await import('./repo-verification-rollout.js');
+
+    const [result] = await rehearse(['order']);
+
+    expect(result.peak).toBeGreaterThanOrEqual(4);
+    expect(result.runs.filter((row) => row.origin === 'repo-ops')).toHaveLength(
+      3
+    );
+    expect(result.runs.filter((row) => row.origin === 'issue')).toHaveLength(2);
+  }, 90000);
+
+  test.each(['cancel', 'timeout'])(
+    'reaps a wrapped script group after %s',
+    async (reason) => {
+      const { rehearse } = await import('./repo-verification-rollout.js');
+
+      const [result] = await rehearse([reason]);
+
+      expect(result.runs[0].exit).toBe(reason === 'timeout' ? 124 : null);
+      expect(result.remaining).toBe(0);
+    },
+    60000
+  );
+
+  test('uses the same lock during an outage and refuses duplicate fallback', async () => {
+    const { rehearse } = await import('./repo-verification-rollout.js');
+
+    const [result] = await rehearse(['outage']);
+
+    expect(result.peak).toBe(1);
+    expect(result.runs.map((row) => row.exit)).toEqual([0, 0, 125, 124]);
+  }, 60000);
+
+  test('ranks only a linked click and an approved conversation above an earlier ordinary test', async () => {
+    const { rehearse } = await import('./repo-verification-rollout.js');
+
+    const [result] = await rehearse(['priority']);
+
+    expect(result.runs.filter((row) => row.priority === 'worker')).toHaveLength(
+      2
+    );
+    expect(result.runs.at(-1)?.exit).toBe(125);
+  }, 90000);
+
+  test('counts a nested verification against its parent once', async () => {
+    const { rehearse } = await import('./repo-verification-rollout.js');
+
+    const [result] = await rehearse(['nested']);
+
+    expect(result.peak).toBe(1);
+    expect(result.runs).toHaveLength(1);
+  }, 60000);
+
+  test('runs the check of another repository without this workspace admission', async () => {
+    const run = await launchScript(
+      "console.log('root=' + process.env.VERIFICATION_REPO_ROOT);",
+      'foreign',
+      'verify',
+      { repo: path.join(root, 'elsewhere') }
+    );
+
+    await eventually(() => expect(run.marker()).toBeTruthy());
+
+    expect(run.marker()?.exit_code).toBe(0);
+    expect(fs.readFileSync(run.log, 'utf8')).toContain('root=undefined');
+  });
+
   test('binds a child pressure decision to the original deployment request and target', async () => {
     const script = path.join(root, 'script.js');
     fs.writeFileSync(

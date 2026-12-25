@@ -118,6 +118,56 @@ test('shows each concurrent verification once on the issue card', () => {
   );
 });
 
+test('distinguishes operation order from capacity and shows only measured work', () => {
+  const mount = document.createElement('div');
+  const value = device();
+  const common = {
+    workspace: 'new-repo',
+    kind: /** @type {const} */ ('test'),
+    at_ms: 5000,
+    since_ms: 1000,
+    next_check_ms: null,
+    requested: 6
+  };
+  value.verification_runs = [
+    {
+      ...common,
+      state: 'waiting',
+      reason: 'repo_operation',
+      origin: 'repo-ops',
+      effective_scope: 'full',
+      granted: 0,
+      diagnostic_gap: true
+    },
+    {
+      ...common,
+      state: 'running',
+      reason: null,
+      origin: 'issue',
+      effective_scope: 'short',
+      granted: 2,
+      initial_granted: 1,
+      current_granted: 2,
+      peak_granted: 3,
+      issue_granted: 4,
+      pending: 5,
+      running: 2
+    }
+  ];
+
+  render(createResourceView(mount).header(value), mount);
+  const rows = Array.from(
+    mount.querySelectorAll('.verification-run'),
+    (row) => row.textContent
+  );
+
+  expect(rows[0]).toMatch(/전체.*저장소 작업 순번 대기.*관측 누락/s);
+  expect(rows[0]).not.toMatch(/자리 부족|남은 작업/);
+  expect(rows[1]).toMatch(
+    /지정.*이슈.*최초 1.*현재 2.*최대 3.*이슈.*4.*진행 2.*남은 작업 5/s
+  );
+});
+
 test('shows when the wait for a seat ends, its resubmission and its raised order', () => {
   const mount = document.createElement('div');
   const value = device();
