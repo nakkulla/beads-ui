@@ -529,6 +529,47 @@ test('distinguishes unavailable run records from a verified idle queue', async (
   expect(missing?.granted).toBeNull();
 });
 
+test('projects the seat history and missing diagnostics of another active repository', async () => {
+  const { dir, tick } = fixture();
+  const key = createHash('sha256').update('new-repo\none').digest('hex');
+  const fields = {
+    workspace: 'new-repo',
+    origin: 'issue',
+    effective_scope: 'short',
+    pending: 5,
+    running: 2,
+    initial_granted: 1,
+    current_granted: 2,
+    peak_granted: 3,
+    issue_granted: 4,
+    diagnostic_gap: true
+  };
+  fs.writeFileSync(
+    path.join(dir, 'runs', key + '.json'),
+    JSON.stringify({
+      version: 1,
+      at_ms: START + 5000,
+      run_id: 'one',
+      bead_id: 'NEW-123',
+      attempt_id: null,
+      kind: 'test',
+      requested: 6,
+      granted: 2,
+      state: 'running',
+      since_ms: START,
+      reason: null,
+      next_check_ms: null,
+      ...fields
+    }),
+    { mode: 0o600 }
+  );
+
+  const device = await tick([ps(101, 1, 1)]);
+
+  expect(device?.verification_runs).toMatchObject([fields]);
+  expect(device?.rows['UI-a']?.verification).toBeUndefined();
+});
+
 test('projects live runs once across repositories and links only the verified attempt', async () => {
   const { dir, tick, attempts, sampler, root } = fixture();
   const rows = [

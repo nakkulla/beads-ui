@@ -2060,6 +2060,107 @@ function runCount(home) {
     : 0;
 }
 
+test.each(['unchanged', 'recheck', 'alone'])(
+  'settles the reserved Vitest batches with the installed allocator (%s)',
+  async (scenario) => {
+    const { home, repo, host, quick, check, env } = await isolated(
+      'beads-ui',
+      INSTALLED
+    );
+    execFileSync(INSTALLED, ['simulate', '--mode', 'shared', '--json'], {
+      env
+    });
+    frontHost(
+      home,
+      `
+if sys.argv[1] == 'allocation':
+    data = sys.stdin.buffer.read()
+    with (home/'reports').open('ab') as f:
+        f.write(data + b'\\n')
+    with (home/'input').open('w+b') as f:
+        f.write(data)
+        f.seek(0)
+        os.dup2(f.fileno(), 0)
+`
+    );
+    fs.writeFileSync(
+      path.join(home, 'bin', 'vitest'),
+      '#!/bin/sh\necho "$@" >> "$HOME/runs"\nexec "' +
+        process.execPath +
+        '" "' +
+        VITEST +
+        '" "$@"\n'
+    );
+    fs.mkdirSync(path.join(repo, 'node_modules'));
+    fs.writeFileSync(
+      path.join(repo, 'vitest.config.mjs'),
+      "export default {test:{globals:true,env:{ALONE:String(process.argv.some(arg=>arg.endsWith('.test.js')))}}};"
+    );
+    fs.writeFileSync(path.join(repo, 'a.test.js'), "test('passes',()=>{});");
+    const action = {
+      unchanged: '',
+      recheck:
+        "const file = process.env.HOME+'/bin/vitest'; if (!fs.readFileSync(file,'utf8').endsWith('# changed\\n')) fs.appendFileSync(file,'# changed\\n');",
+      alone: "expect(process.env.ALONE).toBe('true');"
+    }[scenario];
+    fs.writeFileSync(
+      path.join(repo, 'b.test.js'),
+      "import fs from 'node:fs'; test('checks',()=>{" + action + '});'
+    );
+
+    const exit = check(
+      { ...quick(1), obligation: 'automatic' },
+      { VITEST_MAX_WORKERS: '2' }
+    );
+
+    expect(
+      exit,
+      JSON.stringify({
+        runs: runCount(home),
+        records: exitRecords(host.directory)
+      })
+    ).toBe(0);
+    const reports = fs
+      .readFileSync(path.join(home, 'reports'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(reports[0].pending).toHaveLength(4);
+    expect(reports[0].pending).toEqual(
+      expect.arrayContaining(['recheck', 'alone'])
+    );
+    expect(reports.at(-1)).toMatchObject({ running: [], pending: [] });
+    expect(
+      reports.every((row, i) => row.seq === i + 1 && row.running.length <= 2)
+    ).toBe(true);
+    const batches = reports.filter((row) =>
+      row.running.some((/** @type {string} */ name) =>
+        ['recheck', 'alone'].includes(name)
+      )
+    );
+    expect(batches.map((row) => row.running)).toEqual(
+      scenario === 'unchanged' ? [] : [[scenario]]
+    );
+    const runs = fs
+      .readFileSync(path.join(home, 'runs'), 'utf8')
+      .trim()
+      .split('\n');
+    expect(runs).toHaveLength(scenario === 'unchanged' ? 1 : 2);
+    if (runs.length === 2) {
+      expect(runs[1]).toContain('--maxWorkers=1');
+    }
+    expect(await executed(host)).toMatchObject({
+      state: 'finished',
+      attempts: 1,
+      exit: 0
+    });
+    expect(exitRecords(host.directory)).toEqual([
+      expect.objectContaining({ runs: scenario === 'recheck' ? 2 : 1, exit: 0 })
+    ]);
+  },
+  30000
+);
+
 /**
  * Keep every seat of the installed host taken until the caller frees them, and
  * end the shared wait for one after a moment instead of a day.

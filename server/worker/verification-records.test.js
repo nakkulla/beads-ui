@@ -4,7 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
-import { readInstall, sinceSeatWait } from './verification-records.js';
+import {
+  createRunIssues,
+  displayRun,
+  readInstall,
+  readVerificationRecords,
+  sinceSeatWait,
+  verificationGroup,
+  workspaceName
+} from './verification-records.js';
 
 const TARGET = 'a'.repeat(40);
 /** @type {string} */
@@ -78,6 +86,89 @@ const PRESSURE = {
   next_check_ms: NOW + 4000
 };
 
+test('reads a new workspace waiting for its operation without inventing counts', async () => {
+  const directory = path.join(
+    home,
+    '.local/state/verification-resources/v1/runs'
+  );
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  for (const workspace of [
+    '분석 A',
+    '.',
+    '..',
+    'bad/name',
+    'x\\y',
+    'x\n',
+    'a'.repeat(256)
+  ]) {
+    const key = createHash('sha256')
+      .update(workspace + '\nstep')
+      .digest('hex');
+    fs.writeFileSync(
+      path.join(directory, key + '.json'),
+      JSON.stringify({
+        ...INSTALL,
+        kind: 'test',
+        workspace,
+        run_id: 'step',
+        reason: 'repo_operation',
+        effective_scope: 'full',
+        origin: 'repo-ops',
+        diagnostic_gap: true,
+        pending: -1,
+        running: null
+      }),
+      { mode: 0o600 }
+    );
+  }
+
+  const { runs } = await readVerificationRecords(home, NOW);
+
+  expect(runs).toHaveLength(1);
+  const projected = displayRun(runs[0]);
+  expect(projected).toMatchObject({
+    workspace: '분석 A',
+    reason: 'repo_operation',
+    effective_scope: 'full',
+    origin: 'repo-ops',
+    diagnostic_gap: true
+  });
+  expect(projected).not.toHaveProperty('pending');
+  expect(projected).not.toHaveProperty('running');
+});
+
+test('keeps the waiting issue when a queue contains large file lists', async () => {
+  const run = /** @type {import('./verification-records.js').Run} */ (INSTALL);
+  const run_key = createHash('sha256')
+    .update('beads-ui\none/install')
+    .digest('hex');
+  const rows = {
+    first: {
+      run_key,
+      runner_pid: 42,
+      allocation: { pending: Array(1200).fill('0'.repeat(64)) }
+    }
+  };
+  fs.writeFileSync(
+    path.join(home, 'queue.json'),
+    JSON.stringify({ version: 1, at_ms: NOW, rows }),
+    { mode: 0o600 }
+  );
+  const resolve = createRunIssues(
+    async (pids) =>
+      new Map(pids.map((pid) => [pid, '/repo/.worktrees/UI-1234']))
+  );
+
+  const issues = await resolve(
+    home,
+    [run],
+    new Map([[42, { pgid: 42, started_at: 1 }]]),
+    NOW
+  );
+
+  expect(issues).toEqual([{ id: 'UI-1234', source: 'folder' }]);
+});
+
 test('sees a wait whose record the host replaces during the lookup', () => {
   let now_ms = 5000;
   writeWaiting(now_ms);
@@ -97,6 +188,40 @@ test('sees a wait whose record the host replaces during the lookup', () => {
   });
 
   expect(waited).toBe(0);
+});
+
+test('finds the runner of a repository registered under another name', () => {
+  const repo = path.join(home, 'beads-ui');
+  const alias = path.join(home, 'alias');
+  fs.mkdirSync(repo);
+  fs.symlinkSync(repo, alias);
+  writeRun('attempt', {
+    version: 1,
+    origin: 'repo-ops',
+    workspace: 'beads-ui',
+    run_id: 'attempt',
+    attempt_id: 'attempt',
+    target_sha: TARGET,
+    state: 'running',
+    since_ms: 1000,
+    pgid: 4242
+  });
+
+  const group = verificationGroup(
+    {
+      VERIFICATION_REPO_ROOT: alias,
+      VERIFICATION_RUN_ID: 'attempt',
+      VERIFICATION_ATTEMPT_ID: 'attempt',
+      REPO_OPS_TARGET_SHA: TARGET
+    },
+    1000
+  );
+
+  expect(group).toBe(4242);
+});
+
+test('keeps the registered name of a repository that is gone', () => {
+  expect(workspaceName(path.join(home, 'gone'))).toBe('gone');
 });
 
 test.each(['bd-release-guard', 'bd-release-tier'])(

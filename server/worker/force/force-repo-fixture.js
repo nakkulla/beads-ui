@@ -163,6 +163,8 @@ export function createRepoForceFixture(input) {
       let starting = null;
       const runner = createRepoOperationRunner({
         processController: parts.processController,
+        // The workspace of this fixture is no repository with commits.
+        integratedVerification: async () => true,
         spawn: /** @type {any} */ (
           (/** @type {string} */ _node, /** @type {string[]} */ args) => {
             const job = JSON.parse(args[1]);
