@@ -1477,9 +1477,66 @@ describe('worker/notify conversation stages (UI-nuwy §3.7)', () => {
     });
 
     expect(messageOf(spawn.last())).toBe(
-      '🙋 스펙 확정 필요 — UI-spec (막힌: UI-one, UI-two)\n대화를 열지 못함 · disabled — Worker 탭 [스펙 작성 세션]'
+      '🙋 스펙 확정 필요 — UI-spec (막힌: UI-one, UI-two)\n자동 열기 꺼짐 · Worker 탭 [스펙 작성 세션]'
     );
   });
+
+  test('says a follow-up spec window stayed closed in the same words', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.conversationConfirm({
+      bead_id: 'UI-spec',
+      followup_spec_authoring: { source_id: 'UI-one' },
+      session: 'not_launched',
+      reason: 'disabled'
+    });
+
+    expect(messageOf(spawn.last())).toBe(
+      '🙋 후속 스펙 작성 필요 — UI-spec (출처: UI-one)\n자동 열기 꺼짐 · Worker 탭 [스펙 작성 세션]'
+    );
+  });
+
+  test('names the failure of a spec window that could not open', async () => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+
+    await notifier.conversationConfirm({
+      bead_id: 'UI-spec',
+      spec_authoring: { originals: ['UI-one'] },
+      session: 'not_launched',
+      reason: 'mux_unavailable'
+    });
+
+    expect(messageOf(spawn.last())).toContain(
+      '대화를 열지 못함 · mux_unavailable — Worker 탭 [스펙 작성 세션]'
+    );
+  });
+
+  test.each([true, false])(
+    'sends one line for a prerequisite to queue with issue threads %s',
+    async (threads) => {
+      const spawn = makeFakeSpawn();
+      const notifier = createNotifier({
+        getConfig: () => ({ worker_notify: ENABLED }),
+        spawnImpl: spawn.spawnImpl,
+        discordOnly: () => threads,
+        log: () => {}
+      });
+
+      await notifier.conversationConfirm({
+        bead_id: 'UI-small',
+        repo: '/r/p',
+        direct_placement: { originals: ['UI-one', 'UI-two'] }
+      });
+
+      expect(spawn.calls).toHaveLength(1);
+      expect(messageOf(spawn.last())).toBe(
+        '🙋 선행을 대기열에 올려야 함 — UI-small (막힌: UI-one, UI-two) · 자동 배치 꺼짐'
+      );
+    }
+  );
+
   test('sends the confirm push with the reason, sentence, window and repo', async () => {
     const spawn = makeFakeSpawn();
     const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
@@ -2512,6 +2569,26 @@ describe('worker/notify channel routes with issue threads (UI-r7q6)', () => {
           bead_id: 'UI-1',
           session: 'not_launched',
           followup_spec_authoring: { source_id: 'UI-0' }
+        }),
+      RINGS
+    ],
+    [
+      'a spec session the switch kept closed',
+      (n) =>
+        n.conversationConfirm({
+          bead_id: 'UI-1',
+          session: 'not_launched',
+          reason: 'disabled',
+          spec_authoring: { originals: ['UI-0'] }
+        }),
+      RINGS
+    ],
+    [
+      'a prerequisite a person has to queue',
+      (n) =>
+        n.conversationConfirm({
+          bead_id: 'UI-1',
+          direct_placement: { originals: ['UI-0'] }
         }),
       RINGS
     ],

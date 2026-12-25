@@ -4144,6 +4144,8 @@ async function startMigratedAttachment(att, key, start_pr_poller) {
   void att.scheduler.rescanWaiting(key).catch((err) => {
     log('startup waiting rescan failed for %s: %o', key, err);
   });
+  // The switch may have come on just before the server stopped.
+  void reopenWorkerSpecAuthoring(key);
   // A forced request saved behind a running script outlives the restart. The
   // repository operations it waits on were reconciled above.
   void forceHandlerOf(key)
@@ -4271,6 +4273,22 @@ export async function reevaluateWorkerProviderSwitches(workspace_root) {
   }
   await att.scheduler.reevaluateProviderSwitches(keyFor(workspace_root));
   await att.scheduler.tick(keyFor(workspace_root));
+}
+
+/**
+ * Open the spec windows a workspace's own switch kept closed while it was off.
+ * Without an attachment the next server start does it. Never throws.
+ *
+ * @param {string} workspace_root
+ * @returns {Promise<void>}
+ */
+export async function reopenWorkerSpecAuthoring(workspace_root) {
+  const key = keyFor(workspace_root);
+  try {
+    await ATTACHMENTS.get(key)?.scheduler.reopenDisabledSpecs(key);
+  } catch (err) {
+    log('spec authoring reopening failed for %s: %o', key, err);
+  }
 }
 
 /**

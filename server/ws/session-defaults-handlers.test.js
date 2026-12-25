@@ -23,6 +23,7 @@ const kvSetJsonAtRoot = vi.fn();
 const invalidateSessionDefaults = vi.fn();
 const invalidateWorkspaceAccounts = vi.fn();
 const tickWorkerQueue = vi.fn();
+const recordFollowupPlacement = vi.fn();
 
 const WS_CONN = '/workspace';
 const WS_OTHER = '/other-repo';
@@ -76,6 +77,13 @@ vi.mock('./monitor-handlers.js', () => ({
     invalidateWorkspaceAccounts(root)
 }));
 
+vi.mock('./worker-handlers.js', () => ({
+  recordFollowupPlacement: (
+    /** @type {string} */ root,
+    /** @type {boolean|null} */ value
+  ) => recordFollowupPlacement(root, value)
+}));
+
 const {
   handleGetSessionDefaults,
   handleGetWorkspaceAccounts,
@@ -119,6 +127,7 @@ beforeEach(() => {
   invalidateSessionDefaults.mockReset();
   invalidateWorkspaceAccounts.mockReset();
   tickWorkerQueue.mockReset().mockResolvedValue(undefined);
+  recordFollowupPlacement.mockReset();
 });
 
 afterEach(() => {
@@ -555,6 +564,27 @@ describe('get-session-defaults root_dir (UI-eey2 §9.5)', () => {
     expect(sent[0].payload.values).toEqual({});
   });
 
+  test('reads the spec window switch back with the queue settings', async () => {
+    kvGetJsonAtRoot.mockResolvedValue({ ok: true, value: { schema: 1 } });
+    getWorkerRuntime().queueStore.setSpecAuthoringAutoOpen(WS_OTHER, {
+      expected_revision: 0,
+      enabled: false
+    });
+    const { ws, sent } = fakeWs();
+
+    await handleGetSessionDefaults(ws, {
+      id: 'get',
+      type: 'get-session-defaults',
+      payload: { root_dir: WS_OTHER, with_revision: true, with_queue: true }
+    });
+
+    expect(sent[0].payload.queue_settings).toMatchObject({
+      revision: 1,
+      spec_authoring_auto_open: false,
+      spec_authoring_auto_open_effective: false
+    });
+  });
+
   test('refuses an unregistered root_dir', async () => {
     const { ws, sent } = fakeWs();
 
@@ -596,6 +626,28 @@ describe('set-session-defaults root_dir (UI-eey2 §9.5)', () => {
     expect(sent[0].payload.values).toEqual({ impl_runtime: 'codex' });
     expect(invalidateSessionDefaults).toHaveBeenCalledWith(WS_OTHER);
   });
+
+  test.each([
+    ['off', { followup_auto_placement: false }, [[WS_OTHER, false]]],
+    ['nothing about another key', { impl_runtime: 'codex' }, []]
+  ])(
+    'tells the follow-up cards %s once it was saved',
+    async (_name, values, told) => {
+      kvGetJsonAtRoot
+        .mockResolvedValueOnce({ ok: true, value: { schema: 1 } })
+        .mockResolvedValueOnce({ ok: true, value: { schema: 1, ...values } });
+      kvSetJsonAtRoot.mockResolvedValue({ ok: true });
+      const { ws } = fakeWs();
+
+      await handleSetSessionDefaults(ws, {
+        id: 'set',
+        type: 'set-session-defaults',
+        payload: { root_dir: WS_OTHER, values }
+      });
+
+      expect(recordFollowupPlacement.mock.calls).toEqual(told);
+    }
+  );
 
   test('invalidates the connection repo when no root_dir is named', async () => {
     kvGetJsonInWorkspace

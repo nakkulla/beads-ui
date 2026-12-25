@@ -1417,6 +1417,22 @@ describe('buildMonitorWorkspacesState (UI-qrfo §4)', () => {
     });
   });
 
+  test('carries the spec window switch of an idle workspace', () => {
+    const queues = {
+      [WS_A]: snapshot({
+        spec_authoring_auto_open: null,
+        spec_authoring_auto_open_effective: true
+      })
+    };
+
+    const [row] = buildState({ workspaces: [WS_A], queues });
+
+    expect(row).toMatchObject({
+      spec_authoring_auto_open: null,
+      spec_authoring_auto_open_effective: true
+    });
+  });
+
   // 파이프라인이 빈 레포가 바로 자동 진행이 꺼져 있는 레포다 — 그 상태를 풀 제어가
   // payload에 없으면 모니터에서 손댈 방법이 사라진다.
   test('includes a workspace whose pipeline is empty', () => {

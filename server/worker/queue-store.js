@@ -267,6 +267,7 @@
  * @property {'hub'|'headless'} [transport] - Stored independently from participation policy.
  * @property {'opening'|'live'|'recovery_wait'|'closing'|'closed'|'refused'} [hub_phase]
  * @property {{phase:string,slot:boolean,reason?:string,refusal?:string,question?:boolean,disposition?:string,wait?:string,stop_id?:string,original_wait?:string,fix_ids?:string[],fixed?:boolean,reserved?:boolean}} [continuity]
+ * @property {PrerequisiteWait} [prerequisite_wait] - What an open window that waits for prerequisites read last. `continuity` is rewritten whole by its owner, so the list stays beside it. It counts only while `continuity` waits at the same stop.
  * @property {{state:string,url?:string}} [discord_delivery]
  * @property {string} [claim_actor]
  * @property {'listing_unavailable'|'owner_unconfirmed'|'pane_gone'} [hub_recovery_reason]
@@ -854,6 +855,7 @@
  */
 /**
  * @typedef {'pending'|'consumed'|'changed'|'held'|'cancelled'} FollowupState
+ * @typedef {{ stop_id: string, blockers: Array<{ id: string, rig: string|null, status: string }> }} PrerequisiteWait
  * @typedef {{bead_id:string, source_id:string, digest:string, lane:string, index:number,
  * lane_length:number, auto_selection?:{lane?:string,index?:number}, submitted_revision:number, accepted_revision:number, accepted_at:number,
  * premises:string, blockers:string[], prior_attempt_ids:string[], state:FollowupState, request_ref?:string, recovered_seat?:boolean, seat?:{lane:string,index:number}}} FollowupRequest
@@ -865,8 +867,10 @@
  * @property {Record<string, number>} followup_invalid_through
  * @property {import('./queue-placement-batch-records.js').Journal|null} [placement_batches]
  * @property {Record<string, import('../../app/protocol.js').ExternalWaitFeedback>} external_wait_feedback
- * @property {Record<string, { at: number, session: string, reason: string|null }>} spec_authoring_launches - Per-blocker automatic opening, retained after failure or restart.
+ * @property {Record<string, { at: number, session: string, reason: string|null, clicked_at?: number }>} spec_authoring_launches - Per-blocker automatic opening, retained after failure or restart. `clicked_at` says a person opened that window from the card since.
  * @property {Queue['spec_authoring_launches']} followup_spec_authoring_launches - Independent per-follow-up automatic opening.
+ * @property {boolean} [spec_authoring_auto_open] - Whether this workspace opens the spec windows of its own prerequisites and follow-ups by itself. Absent follows config.toml `[worker.direction_inquiry] enabled`.
+ * @property {Record<string, { at: number }>} direct_placement_notices - The one notice per prerequisite a person has to queue, reserved before it is sent. The cards draw from it.
  * @property {Record<string, StoredResolveOpening>} resolve_openings
  * @property {import('./repo-resolution.js').RepoResolutions} repo_resolutions
  * @property {Record<string, string>} resolve_placements
@@ -4048,6 +4052,8 @@ const KNOWN_QUEUE_FIELDS = new Set([
   'external_wait_feedback',
   'spec_authoring_launches',
   'followup_spec_authoring_launches',
+  'spec_authoring_auto_open',
+  'direct_placement_notices',
   'authoring_openings',
   'resolve_openings',
   'repo_resolutions',
@@ -4176,6 +4182,7 @@ function emptyQueue() {
     external_wait_feedback: {},
     spec_authoring_launches: {},
     followup_spec_authoring_launches: {},
+    direct_placement_notices: {},
     authoring_openings: {},
     resolve_openings: {},
     repo_resolutions: {},
@@ -6916,6 +6923,52 @@ function normalizeWithdrawal(value) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {PrerequisiteWait|null}
+ */
+function normalizePrerequisiteWait(value) {
+  if (
+    !isRecord(value) ||
+    typeof value.stop_id !== 'string' ||
+    value.stop_id.length === 0 ||
+    !Array.isArray(value.blockers)
+  ) {
+    return null;
+  }
+  return {
+    stop_id: value.stop_id,
+    blockers: value.blockers.flatMap((blocker) =>
+      isRecord(blocker) &&
+      typeof blocker.id === 'string' &&
+      blocker.id.length > 0 &&
+      typeof blocker.status === 'string'
+        ? [
+            {
+              id: blocker.id,
+              rig: stringOrNullValue(blocker.rig),
+              status: blocker.status
+            }
+          ]
+        : []
+    )
+  };
+}
+
+/**
+ * Whether a spec window stayed closed only because the switch was off, and no
+ * person has opened it from the card since. Only such a record can be reopened.
+ *
+ * @param {{ session: string, reason: string|null, clicked_at?: number }|undefined} record
+ */
+export function specOpeningRefused(record) {
+  return (
+    record?.session === 'not_launched' &&
+    record.reason === 'disabled' &&
+    record.clicked_at === undefined
+  );
+}
+
+/**
  * Normalize a session-lane attempt's window record (UI-lbm5 §4.3). A record
  * that is not an object is dropped; each field keeps only its own type.
  *
@@ -6971,6 +7024,10 @@ export function makeAttempt(fields) {
   );
   const withdrawn = normalizeWithdrawal(fields.withdrawn);
   const hub_close_hold = normalizeHubCloseHold(fields.hub_close_hold);
+  const prerequisite_wait =
+    fields.transport === 'hub'
+      ? normalizePrerequisiteWait(fields.prerequisite_wait)
+      : null;
   /** @type {Partial<Attempt>} */
   const hub_close_times = {};
   if (fields.transport === 'hub') {
@@ -7020,6 +7077,7 @@ export function makeAttempt(fields) {
     typeof fields.continuity.slot === 'boolean'
       ? { continuity: fields.continuity }
       : {}),
+    ...(prerequisite_wait ? { prerequisite_wait } : {}),
     ...(fields.discord_delivery
       ? { discord_delivery: fields.discord_delivery }
       : {}),
@@ -9706,12 +9764,25 @@ function normalizeQueue(raw) {
         finiteOrNull(value.at) !== null &&
         typeof value.session === 'string'
       ) {
+        const clicked_at = finiteOrNull(value.clicked_at);
         q[key][bead_id] = {
           at: Number(value.at),
           session: value.session,
-          reason: stringOrNullValue(value.reason)
+          reason: stringOrNullValue(value.reason),
+          ...(clicked_at === null ? {} : { clicked_at })
         };
       }
+    }
+  }
+  if (typeof raw.spec_authoring_auto_open === 'boolean') {
+    q.spec_authoring_auto_open = raw.spec_authoring_auto_open;
+  }
+  for (const [bead_id, value] of Object.entries(
+    isRecord(raw.direct_placement_notices) ? raw.direct_placement_notices : {}
+  )) {
+    const at = isRecord(value) ? finiteOrNull(value.at) : null;
+    if (at !== null) {
+      q.direct_placement_notices[bead_id] = { at };
     }
   }
   q.session_inquiries = normalizeSessionInquiries(raw.session_inquiries);
@@ -13482,6 +13553,69 @@ export function createQueueStore(options = {}) {
     },
 
     /**
+     * Take back the opening the switch refused, as one change, so that however
+     * many callers reach for it at once only one opens the window. A record in
+     * any other state, and one a person has clicked since, stays as it is.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    reopenSpecAuthoring(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        if (!specOpeningRefused(next.spec_authoring_launches[bead_id])) {
+          return false;
+        }
+        next.spec_authoring_launches[bead_id] = {
+          at: now(),
+          session: 'pending',
+          reason: null
+        };
+        return true;
+      });
+    },
+
+    /**
+     * Note on the automatic opening's own record that a person opened the
+     * window. Without a record there is nothing to note: making one here would
+     * spend the automatic opening.
+     *
+     * @param {string} workspace
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    markSpecAuthoringClick(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        const record = next.spec_authoring_launches[bead_id];
+        if (!record) {
+          return false;
+        }
+        next.spec_authoring_launches[bead_id] = {
+          ...record,
+          clicked_at: now()
+        };
+        return true;
+      });
+    },
+
+    /**
+     * Reserve the one notice about a prerequisite a person has to queue.
+     *
+     * @param {string} workspace - The workspace that owns the prerequisite.
+     * @param {string} bead_id
+     * @returns {QueueOpResult}
+     */
+    claimDirectPlacementNotice(workspace, bead_id) {
+      return applyUnconditional(workspace, (next) => {
+        if (Object.hasOwn(next.direct_placement_notices, bead_id)) {
+          return false;
+        }
+        next.direct_placement_notices[bead_id] = { at: now() };
+        return true;
+      });
+    },
+
+    /**
      * Drop a Bead's refusal record once its row is gone.
      *
      * @param {string} workspace
@@ -15730,6 +15864,20 @@ export function createQueueStore(options = {}) {
           return false;
         }
         next.repo_ops_auto_resolve = input.enabled;
+        return true;
+      });
+    },
+
+    /**
+     * @param {string} workspace
+     * @param {{expected_revision: number, enabled: boolean}} input
+     */
+    setSpecAuthoringAutoOpen(workspace, input) {
+      return applyMutation(workspace, input.expected_revision, (next) => {
+        if (typeof input.enabled !== 'boolean') {
+          return false;
+        }
+        next.spec_authoring_auto_open = input.enabled;
         return true;
       });
     },
@@ -20987,7 +21135,8 @@ export function createQueueStore(options = {}) {
           'resolve_placements',
           'review_waivers',
           'spec_authoring_launches',
-          'followup_spec_authoring_launches'
+          'followup_spec_authoring_launches',
+          'direct_placement_notices'
         ])) {
           if (next[field]) {
             delete next[field][bead_id];

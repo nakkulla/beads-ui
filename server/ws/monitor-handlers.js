@@ -25,7 +25,11 @@ import {
   isImplementationAttempt
 } from '../../app/utils/active-attempts.js';
 import { entryFor } from '../bd.js';
-import { planGroupIndexFor } from '../list-adapters.js';
+import {
+  beadOriginFor,
+  createDecorationContext,
+  planGroupIndexFor
+} from '../list-adapters.js';
 import { createPoller } from '../poller.js';
 import {
   SESSION_DEFAULTS_KV_KEY,
@@ -834,7 +838,9 @@ export function buildMonitorPipeline(options = {}) {
             !worker_ids.has(row.id)
         );
         if (closed.length) {
+          const context = createDecorationContext(snapshot, root_dir);
           projected.session_done = closed.map((row) => {
+            const bead_origin = beadOriginFor(row.id, context);
             const route = /** @type {{ route?: unknown } | undefined} */ (
               row.metadata
             )?.route;
@@ -848,6 +854,7 @@ export function buildMonitorPipeline(options = {}) {
               priority: row.priority,
               issue_type: row.issue_type,
               plan_group: groups.get(row.id),
+              ...(bead_origin ? { bead_origin } : {}),
               ...(typeof route === 'string' ? { route } : {})
             };
           });
@@ -1196,6 +1203,10 @@ export function buildMonitorWorkspacesState(
           }
         : {}),
       placement_strategy: queue.placement_strategy,
+      // The 저장소 tab draws this switch for a repository with no pipeline too.
+      spec_authoring_auto_open: queue.spec_authoring_auto_open,
+      spec_authoring_auto_open_effective:
+        queue.spec_authoring_auto_open_effective,
       auto_position: true,
       placement_batch: 1,
       queue_actions: 1,

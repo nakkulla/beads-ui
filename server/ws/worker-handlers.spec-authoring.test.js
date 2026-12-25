@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { MESSAGE_TYPES } from '../../app/protocol.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 const ROOT = '/tmp/spec-authoring-ws';
@@ -31,6 +32,8 @@ const { runBdJsonProjected, kvGetJson, kvSetJson } = await import('../bd.js');
 const { conversationSettingsStore, __resetConversationSettingsForTest } =
   await import('../conversation-settings.js');
 const { getWorkerRuntime } = await import('../worker/runtime.js');
+const { __registerWorkerAttachmentForTest, __resetWorkerAttachmentsForTest } =
+  await import('../worker/attach.js');
 const { emitQueueChanged } = await import('../worker/queue-events.js');
 const { getAvailableWorkspaces } = await import('../registry-watcher.js');
 const { cachedIssuePrefixFor, prewarmIssuePrefix } =
@@ -44,7 +47,9 @@ const { setConnWorkspace } = await import('./context.js');
 const {
   decorateQueue,
   handleSubscribeWorkerQueue,
+  handleWorkerSpecAuthoringAutoOpen,
   handleWorkerSpecAuthoringSession,
+  recordFollowupPlacement,
   __resetWorkerQueueForTest
 } = await import('./worker-handlers.js');
 
@@ -458,4 +463,337 @@ test('returns a changed runtime before opening the spec authoring window', async
     review_stages: { spec: '', plan: '' }
   });
   expect(launch).not.toHaveBeenCalled();
+});
+
+describe('the switch of the repository', () => {
+  const TYPE = 'worker-queue-set-spec-authoring-auto-open';
+
+  const queueStore = () => getWorkerRuntime().queueStore;
+
+  /**
+   * @param {boolean|string} enabled
+   * @param {number} [expected_revision]
+   */
+  function set(
+    enabled,
+    expected_revision = queueStore().snapshot(ROOT).revision
+  ) {
+    /** @type {any} */
+    const socket = { send: vi.fn(), readyState: 1, OPEN: 1 };
+    setConnWorkspace(socket, { root_dir: ROOT, db_path: '' });
+    handleWorkerSpecAuthoringAutoOpen(socket, {
+      id: 'switch',
+      type: TYPE,
+      payload: { root_dir: ROOT, enabled, expected_revision, queue_actions: 1 }
+    });
+    return JSON.parse(socket.send.mock.calls.at(-1)[0]);
+  }
+
+  /** Attach a scheduler of which only the reopening is watched. */
+  function attached() {
+    const reopenDisabledSpecs = vi.fn(async () => {});
+    __registerWorkerAttachmentForTest(
+      ROOT,
+      /** @type {any} */ ({ scheduler: { reopenDisabledSpecs } })
+    );
+    return reopenDisabledSpecs;
+  }
+
+  afterEach(() => {
+    __resetWorkerAttachmentsForTest();
+  });
+
+  test('is a routed message type', () => {
+    expect(MESSAGE_TYPES).toContain(TYPE);
+  });
+
+  test('saves at the current revision and shows what applies', () => {
+    const { payload } = set(false);
+
+    expect(payload).toMatchObject({
+      applied: true,
+      conflict: false,
+      queue: {
+        spec_authoring_auto_open: false,
+        spec_authoring_auto_open_effective: false
+      }
+    });
+  });
+
+  test('shows the installation setting while nothing was chosen', () => {
+    const queue = /** @type {any} */ (
+      decorateQueue(ROOT, queueStore().snapshot(ROOT))
+    );
+
+    expect(queue.spec_authoring_auto_open).toBeNull();
+    expect(typeof queue.spec_authoring_auto_open_effective).toBe('boolean');
+  });
+
+  test('saves across an unrelated change of the queue', () => {
+    set(false);
+    const { revision } = queueStore().snapshot(ROOT);
+    queueStore().place(ROOT, {
+      bead_id: 'UI-unrelated',
+      expected_revision: revision
+    });
+
+    const { payload } = set(true, revision);
+
+    expect(payload).toMatchObject({
+      applied: true,
+      queue: { spec_authoring_auto_open: true }
+    });
+  });
+
+  test('refuses an old revision after the switch went there and back', () => {
+    set(true);
+    const { revision } = queueStore().snapshot(ROOT);
+    set(false);
+    set(true);
+
+    const { payload } = set(false, revision);
+
+    expect(payload).toMatchObject({
+      applied: false,
+      conflict: true,
+      reason: 'selection_changed',
+      queue: { spec_authoring_auto_open: true }
+    });
+  });
+
+  test('refuses a value that is no boolean', () => {
+    const reply = set('true');
+
+    expect(reply).toMatchObject({ ok: false, error: { code: 'bad_request' } });
+  });
+
+  test('opens what was kept closed when it comes on', () => {
+    const reopen = attached();
+    set(false);
+
+    set(true);
+
+    expect(reopen).toHaveBeenCalledExactlyOnceWith(ROOT);
+  });
+
+  test('opens nothing when it goes off or was already on', () => {
+    const reopen = attached();
+    set(true);
+    reopen.mockClear();
+
+    set(true);
+    set(false);
+
+    expect(reopen).not.toHaveBeenCalled();
+  });
+
+  test('keeps the save when the reopening fails', async () => {
+    attached().mockRejectedValue(new Error('no window'));
+    set(false);
+
+    const { payload } = set(true);
+    await Promise.resolve();
+
+    expect(payload.applied).toBe(true);
+  });
+});
+
+test('notes a click on the record the switch left', async () => {
+  const store = getWorkerRuntime().queueStore;
+  store.claimSpecAuthoring(ROOT, B);
+  store.finishSpecAuthoring(ROOT, B, {
+    session: 'not_launched',
+    reason: 'disabled'
+  });
+
+  await click();
+
+  expect(store.snapshot(ROOT).spec_authoring_launches[B]).toMatchObject({
+    reason: 'disabled',
+    clicked_at: expect.any(Number)
+  });
+});
+
+describe('cards of a prerequisite and its original', () => {
+  /** @param {Record<string, any>} issue */
+  async function seedIssue(issue) {
+    __setWorkspaceSnapshotCoordinatorFactoryForTest(
+      /** @type {any} */ (
+        () => ({
+          getSnapshot: () => ({
+            all: [issue],
+            id_index: new Map([[issue.id, issue]]),
+            ready_explain: { ready: [], blocked: [] },
+            edges_in: new Map(),
+            blocks_in: new Map(),
+            blocks_out: new Map()
+          }),
+          request: async () => ({ ok: false })
+        })
+      )
+    );
+    await requestWorkspaceSnapshot(ROOT, 'test');
+  }
+
+  const small = {
+    id: B,
+    status: 'open',
+    labels: [],
+    metadata: { route: 'quick_fix' }
+  };
+
+  test('carry the mark of a prerequisite a person has to queue', async () => {
+    await seedIssue(small);
+    const store = getWorkerRuntime().queueStore;
+    store.claimDirectPlacementNotice(ROOT, B);
+
+    const queue = /** @type {any} */ (
+      decorateQueue(ROOT, store.snapshot(ROOT))
+    );
+
+    const target = {
+      bead_id: B,
+      root_dir: ROOT,
+      originals: [{ bead_id: 'UI-original', root_dir: ROOT }]
+    };
+    expect(queue.direct_placement).toEqual({
+      [B]: [target],
+      'UI-original': [target]
+    });
+    expect(queue).not.toHaveProperty('direct_placement_notices');
+  });
+
+  test('carry no mark that nothing was said about', async () => {
+    await seedIssue(small);
+    const store = getWorkerRuntime().queueStore;
+
+    const queue = decorateQueue(ROOT, store.snapshot(ROOT));
+
+    expect(queue).not.toHaveProperty('direct_placement');
+  });
+
+  test('show the spec window to an original waiting in its own window', async () => {
+    await seedIssue(target);
+    const store = getWorkerRuntime().queueStore;
+    store.appendAttempt(ROOT, {
+      expected_revision: store.snapshot(ROOT).revision,
+      attempt: /** @type {any} */ ({
+        attempt_id: 'kept',
+        bead_id: 'UI-kept',
+        status: 'running',
+        transport: 'hub',
+        started_at: 1,
+        continuity: {
+          phase: 'waiting',
+          slot: false,
+          wait: 'prerequisite',
+          stop_id: 'stop'
+        },
+        prerequisite_wait: {
+          stop_id: 'stop',
+          blockers: [{ id: B, rig: null, status: 'open' }]
+        }
+      })
+    });
+
+    const queue = /** @type {any} */ (
+      decorateQueue(ROOT, store.snapshot(ROOT))
+    );
+
+    expect(queue.spec_authoring['UI-kept']).toMatchObject([
+      { bead_id: B, root_dir: ROOT, state: 'spec_needed' }
+    ]);
+  });
+});
+
+describe('a small follow-up a stopped parent left unqueued', () => {
+  const CHILD = 'UI-child';
+
+  /** @param {any} read */
+  async function leftBehind(read) {
+    vi.mocked(kvGetJson).mockImplementation(async () => read);
+    const child = {
+      id: CHILD,
+      status: 'open',
+      labels: [],
+      metadata: { route: 'quick_fix' }
+    };
+    __setWorkspaceSnapshotCoordinatorFactoryForTest(
+      /** @type {any} */ (
+        () => ({
+          getSnapshot: () => ({
+            all: [child],
+            id_index: new Map([[CHILD, child]]),
+            ready_explain: { ready: [], blocked: [] },
+            edges_in: new Map([
+              ['UI-parent', [{ issue_id: CHILD, type: 'discovered-from' }]]
+            ]),
+            blocks_in: new Map(),
+            blocks_out: new Map()
+          }),
+          request: async () => ({ ok: false })
+        })
+      )
+    );
+    await requestWorkspaceSnapshot(ROOT, 'test');
+    const store = getWorkerRuntime().queueStore;
+    store.appendAttempt(ROOT, {
+      expected_revision: store.snapshot(ROOT).revision,
+      attempt: {
+        attempt_id: 'parent',
+        bead_id: 'UI-parent',
+        status: 'stopped',
+        started_at: 1
+      }
+    });
+    return () =>
+      /** @type {any} */ (decorateQueue(ROOT, store.snapshot(ROOT)))
+        .followup_status[CHILD].reason;
+  }
+
+  afterEach(() => {
+    vi.mocked(kvGetJson).mockReset();
+  });
+
+  test('says the repository queues nothing by itself once that was read', async () => {
+    const reason = await leftBehind({
+      ok: true,
+      found: true,
+      value: { followup_auto_placement: false }
+    });
+
+    const cold = reason();
+
+    expect(cold).toBe('후속 미배치 · 배치 요청 미확인');
+    await vi.waitFor(() =>
+      expect(reason()).toBe('자동 배치 꺼짐 · 대기열에 직접 올리세요')
+    );
+  });
+
+  test.each([
+    ['is on', { ok: true, found: true, value: {} }],
+    ['cannot be read', { ok: false, error: 'busy' }]
+  ])('keeps its wording while the setting %s', async (_name, read) => {
+    const reason = await leftBehind(read);
+    reason();
+    await vi.waitFor(() => expect(kvGetJson).toHaveBeenCalled());
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const after = reason();
+
+    expect(after).toBe('후속 미배치 · 배치 요청 미확인');
+  });
+
+  test('follows a saved setting without another read', async () => {
+    const reason = await leftBehind({ ok: true, found: true, value: {} });
+    reason();
+    await vi.waitFor(() => expect(kvGetJson).toHaveBeenCalled());
+    await new Promise((resolve) => setImmediate(resolve));
+    const reads = vi.mocked(kvGetJson).mock.calls.length;
+
+    recordFollowupPlacement(ROOT, false);
+
+    expect(reason()).toBe('자동 배치 꺼짐 · 대기열에 직접 올리세요');
+    expect(vi.mocked(kvGetJson).mock.calls.length).toBe(reads);
+  });
 });

@@ -251,11 +251,12 @@ export const KV_ONLY_SESSION_DEFAULT_ENUMS = Object.freeze({
  *
  * The list is NOT a subset of the per-bead list: it carries the route-scoped
  * {@link QUICK_FIX_KV_KEYS} profile, `base_sync_accept_local_commits`,
- * `side_agent`, and `authoring_auto_placement` (metadata forbidden). None is
+ * `side_agent`, `authoring_auto_placement`, and `followup_auto_placement`
+ * (metadata forbidden). None is
  * a {@link GENERAL_PRESET_KEYS} member, so {@link presetKvKeysFor} leaves them
  * out of the general profile and a general preset apply preserves them.
  *
- * For the last three keys, `server/session-defaults.js` checks JSON boolean
+ * For the last four keys, `server/session-defaults.js` checks JSON boolean
  * types or, for `side_agent`, {@link KV_ONLY_SESSION_DEFAULT_ENUMS}.
  *
  * @type {ReadonlyArray<string>}
@@ -278,7 +279,8 @@ export const WORKSPACE_KV_KEYS = [
   ...QUICK_FIX_KV_KEYS,
   'base_sync_accept_local_commits',
   'side_agent',
-  'authoring_auto_placement'
+  'authoring_auto_placement',
+  'followup_auto_placement'
 ];
 
 /**

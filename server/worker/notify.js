@@ -118,6 +118,7 @@ const ROUTES = Object.freeze({
   result_unconfirmed: RING,
   answer_unsettled: RING,
   conversation_unopened: RING,
+  direct_placement: RING,
   account_refused: RING,
   github_unreadable: RING,
   prior_window_delay: RING,
@@ -220,6 +221,20 @@ export function conversationReasonText(stop) {
     return '같은 원인 반복';
   }
   return stop;
+}
+
+/**
+ * Where a spec push says the window is, or how to open the one that is not.
+ *
+ * @param {ConversationConfirmInput} input
+ */
+function specWindowLine(input) {
+  if (input.session === 'launched') {
+    return `대화: Discord 스레드 · ${input.tmux_session}:${input.tmux_window}`;
+  }
+  return input.reason === 'disabled'
+    ? '자동 열기 꺼짐 · Worker 탭 [스펙 작성 세션]'
+    : `대화를 열지 못함 · ${input.reason || 'unknown'} — Worker 탭 [스펙 작성 세션]`;
 }
 
 /**
@@ -370,6 +385,8 @@ export function followupLines(rows, bead_id) {
  * @property {Record<string,any>} [worker_decision]
  * @property {{ originals: string[] }} [spec_authoring]
  * @property {{ source_id: string, unread?: string[] }} [followup_spec_authoring]
+ * @property {{ originals: string[] }} [direct_placement] - A small prerequisite
+ * nothing queues by itself, with the work it blocks. No window belongs to it.
  * @property {string} bead_id
  * @property {string|null} [title]
  * @property {string|null} [stop] - The stop label the entry block printed.
@@ -1315,12 +1332,19 @@ export function createNotifier(deps) {
         return Promise.resolve(false);
       }
       /** @type {keyof typeof ROUTES} */
-      const event = unsettled
-        ? 'answer_unsettled'
-        : opened
-          ? 'conversation_opened'
-          : 'conversation_unopened';
+      const event = input.direct_placement
+        ? 'direct_placement'
+        : unsettled
+          ? 'answer_unsettled'
+          : opened
+            ? 'conversation_opened'
+            : 'conversation_unopened';
       return announce(event, { bead_id: input.bead_id }, async () => {
+        if (input.direct_placement) {
+          return [
+            `🙋 선행을 대기열에 올려야 함 — ${input.bead_id} (막힌: ${input.direct_placement.originals.join(', ')}) · 자동 배치 꺼짐`
+          ];
+        }
         if (input.followup_spec_authoring) {
           const { source_id, unread } = input.followup_spec_authoring;
           if (unread) {
@@ -1335,19 +1359,13 @@ export function createNotifier(deps) {
           }
           return [
             `🙋 후속 스펙 작성 필요 — ${input.bead_id} (출처: ${source_id})`,
-            input.session === 'launched'
-              ? `대화: Discord 스레드 · ${input.tmux_session}:${input.tmux_window}`
-              : input.reason === 'disabled'
-                ? '자동 기동 꺼짐 · Worker 탭 [스펙 작성 세션]'
-                : `대화를 열지 못함 · ${input.reason || 'unknown'} — Worker 탭 [스펙 작성 세션]`
+            specWindowLine(input)
           ];
         }
         if (input.spec_authoring) {
           return [
             `🙋 스펙 확정 필요 — ${input.bead_id} (막힌: ${input.spec_authoring.originals.join(', ')})`,
-            input.session === 'launched'
-              ? `대화: Discord 스레드 · ${input.tmux_session}:${input.tmux_window}`
-              : `대화를 열지 못함 · ${input.reason || 'unknown'} — Worker 탭 [스펙 작성 세션]`
+            specWindowLine(input)
           ];
         }
         const bead_title =

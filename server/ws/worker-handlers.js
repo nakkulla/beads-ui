@@ -71,6 +71,7 @@ import { runShell } from '../bd.js';
 import { getConversationSettings } from '../conversation-settings.js';
 import { providerLimitPolicyPatchError } from '../limit-policy-settings.js';
 import {
+  beadOriginFor,
   createDecorationContext,
   doneRelations,
   openDependentsWithOwners,
@@ -112,6 +113,7 @@ import {
   reevaluateWorkerProviderSwitches,
   refreshWorkerExternalPrs,
   refreshWorkerWaitReasons,
+  reopenWorkerSpecAuthoring,
   resumeWorkerAttempt,
   retryWorkerBeadNow,
   reviseApproveWorkerBead,
@@ -316,9 +318,13 @@ import { sharedPlacement } from '../worker/shared-placement.js';
 import { sharedFailure } from '../worker/shared-spec.js';
 import {
   createSpecAuthoring,
+  followupPlacementOf,
+  projectDirectPlacement,
   projectSpecAuthoring,
   specAuthoringEvidence,
-  specAuthoringRoots
+  specAuthoringOpensAutomatically,
+  specAuthoringRoots,
+  specAuthoringSwitch
 } from '../worker/spec-authoring.js';
 import { attemptRecordPath, codexSessionsRoot } from '../worker/state-paths.js';
 import { readDeclaredBase } from '../worker/target-base.js';
@@ -870,6 +876,76 @@ export function __setWorkspaceAccountsReaderForTest(reader) {
  */
 export async function __refreshWorkspaceAccountDefaultsForTest(workspace_key) {
   await refreshWorkspaceAccountDefaults(workspace_key);
+}
+
+/**
+ * Whether each workspace queues its small follow-ups by itself, as last read;
+ * null while unread or unreadable. Filled on the terms of the account defaults
+ * above: the projection only reads it, starts the kv read when it is cold or
+ * old, and the answer pushes a fresh snapshot.
+ *
+ * @type {Map<string, { value: boolean|null, read_at: number, in_flight: boolean }>}
+ */
+const followup_placement_cache = new Map();
+
+/** @param {string} workspace_key */
+function followupPlacementFor(workspace_key) {
+  const hit = followup_placement_cache.get(workspace_key);
+  if (
+    !hit ||
+    (!hit.in_flight &&
+      Date.now() - hit.read_at >= WORKSPACE_ACCOUNT_DEFAULTS_REREAD_MS)
+  ) {
+    void refreshFollowupPlacement(workspace_key);
+  }
+  return hit?.value ?? null;
+}
+
+/** @param {string} workspace_key */
+async function refreshFollowupPlacement(workspace_key) {
+  const entry = {
+    value: followup_placement_cache.get(workspace_key)?.value ?? null,
+    read_at: 0,
+    in_flight: true
+  };
+  followup_placement_cache.set(workspace_key, entry);
+  /** @type {boolean|null} */
+  let value = null;
+  try {
+    value = followupPlacementOf(
+      await kvGetJsonAtRoot(workspace_key, SESSION_DEFAULTS_KV_KEY)
+    );
+  } catch (err) {
+    log('follow-up placement read failed for %s: %o', workspace_key, err);
+  }
+  // A save that answered meanwhile knows the newer value.
+  if (followup_placement_cache.get(workspace_key) === entry) {
+    recordFollowupPlacement(workspace_key, value);
+  }
+}
+
+/**
+ * Keep the value a read or a confirmed save just answered, and push what it
+ * changes.
+ *
+ * @param {string} workspace_key
+ * @param {boolean|null} value
+ */
+export function recordFollowupPlacement(workspace_key, value) {
+  const prior = followup_placement_cache.get(workspace_key)?.value ?? null;
+  followup_placement_cache.set(workspace_key, {
+    value,
+    read_at: Date.now(),
+    in_flight: false
+  });
+  if (value === prior) {
+    return;
+  }
+  try {
+    fanout(workspace_key, queueStore().snapshot(workspace_key));
+  } catch (err) {
+    log('follow-up placement push failed for %s: %o', workspace_key, err);
+  }
 }
 
 /**
@@ -2734,16 +2810,52 @@ function relationshipDecorations(workspace_key, queue) {
     const has_owners = Object.keys(root_dirs).length > 0;
     out[bead_id] = has_owners ? { ids, root_dirs } : { ids };
   }
+  /** @type {Record<string, unknown>} */
+  const decorations = { bead_dependents: out };
   try {
     const done_relations = doneRelations(context, laneBeadIds(queue, ['done']));
-    return {
-      bead_dependents: out,
-      ...(Object.keys(done_relations).length ? { done_relations } : {})
-    };
+    if (Object.keys(done_relations).length) {
+      decorations.done_relations = done_relations;
+    }
   } catch (err) {
     log('done relationships unavailable for %s: %o', workspace_key, err);
-    return { bead_dependents: out };
   }
+  try {
+    const bead_origins = beadOriginsOf(context, queue);
+    if (Object.keys(bead_origins).length) {
+      decorations.bead_origins = bead_origins;
+    }
+  } catch (err) {
+    log('bead origins unavailable for %s: %o', workspace_key, err);
+  }
+  return decorations;
+}
+
+/**
+ * Prerequisite or follow-up for every Bead a card of this workspace can stand
+ * for: all that are not closed, and the closed ones still in a lane. A closed
+ * Bead outside the lanes brings its own on its row, so the history stays off
+ * every push.
+ *
+ * @param {import('../list-adapters.js').DecorationContext} context
+ * @param {Record<string, unknown>} queue
+ * @returns {Record<string, import('../list-adapters.js').BeadOrigin>}
+ */
+function beadOriginsOf(context, queue) {
+  const laned = new Set([
+    ...laneMemberIds(queue, true),
+    ...laneBeadIds(queue, ['done'])
+  ]);
+  /** @type {Record<string, import('../list-adapters.js').BeadOrigin>} */
+  const out = {};
+  for (const { id, status } of context.snapshot.all) {
+    const origin =
+      status !== 'closed' || laned.has(id) ? beadOriginFor(id, context) : null;
+    if (origin) {
+      out[id] = origin;
+    }
+  }
+  return out;
 }
 
 /** @param {string} workspace_key */
@@ -2889,7 +3001,8 @@ function followupPlacementStatus(workspace, queue) {
     changed: '후속 미배치 · 자리 재확인 필요',
     held: '후속 배치 보류',
     cancelled: '후속 배치 취소됨',
-    missing: '후속 미배치 · 배치 요청 미확인'
+    missing: '후속 미배치 · 배치 요청 미확인',
+    left: '자동 배치 꺼짐 · 대기열에 직접 올리세요'
   };
   for (const [source_id, edges] of snapshot.edges_in) {
     for (const edge of edges) {
@@ -2943,7 +3056,11 @@ function followupPlacementStatus(workspace, queue) {
       const held =
         issue.status === 'deferred' ||
         Object.hasOwn(issue.metadata, 'awaiting_user');
-      const state = held ? 'held' : request?.state || 'missing';
+      // No request is what a repository that queues nothing by itself expects.
+      const state = held
+        ? 'held'
+        : request?.state ||
+          (followupPlacementFor(workspace) === false ? 'left' : 'missing');
       const reason = messages[/** @type {keyof typeof messages} */ (state)];
       if (reason) {
         result[id] = { reason, cancellable: request?.state === 'pending' };
@@ -5185,6 +5302,8 @@ export function decorateQueue(
   delete public_queue.followup_requests;
   delete public_queue.followup_invalid_through;
   delete public_queue.placement_batches;
+  // The cards read `direct_placement`, which also checks what holds now.
+  delete public_queue.direct_placement_notices;
   const followup_status = followupPlacementStatus(workspace_key, overlaid);
   if (Object.keys(followup_status).length > 0) {
     public_queue.followup_status = followup_status;
@@ -5425,6 +5544,7 @@ export function decorateQueue(
   // A legacy queue with no key travels as both kinds running, which is the
   // state every such workspace is actually in.
   public_queue.repo_ops_auto_resolve = overlaid.repo_ops_auto_resolve === true;
+  Object.assign(public_queue, specAuthoringSwitch(overlaid));
   public_queue.conversation_auto_launch = getConversationSettings().auto_launch;
   public_queue.repo_ops_opt_out = {
     verify: /** @type {any} */ (overlaid).repo_ops_opt_out?.verify === true,
@@ -5553,25 +5673,30 @@ export function decorateQueue(
   const relationships = relationshipDecorations(workspace_key, queue);
   const bead_plan_groups = beadPlanGroupsFor(workspace_key, queue);
   const withdrawn_beads = withdrawnBeadsFor(workspace_key, overlaid.attempts);
-  const spec_authoring = projectSpecAuthoring({
+  /** @type {import('../worker/spec-authoring.js').ProjectionInput} */
+  const prerequisites = {
     workspace: workspace_key,
     roots: specAuthoringRoots(),
     snapshot: (root) =>
       root === workspace_key ? overlaid : queueStore().snapshot(root),
-    sessionDiscord,
     issue: (root, id) => peekWorkspaceSnapshot(root)?.id_index.get(id),
+    owner: (root, blocker) =>
+      !blocker.rig
+        ? root
+        : ownerRootsForBlockerIds(new Set([blocker.id]), root)[blocker.id] ||
+          null
+  };
+  const direct_placement = projectDirectPlacement(prerequisites);
+  const spec_authoring = projectSpecAuthoring({
+    ...prerequisites,
+    sessionDiscord,
     followups: specAuthoringFollowupsFor(workspace_key),
     ready: (root, id) => {
       const snapshot = peekWorkspaceSnapshot(root);
       return snapshot
         ? snapshot.ready_explain.ready.some((row) => row.id === id)
         : null;
-    },
-    owner: (root, blocker) =>
-      !blocker.rig
-        ? root
-        : ownerRootsForBlockerIds(new Set([blocker.id]), root)[blocker.id] ||
-          null
+    }
   });
   const pr_observations = prObservationsFor(
     workspace_key,
@@ -5639,6 +5764,9 @@ export function decorateQueue(
     ...queue,
     pr_wait,
     spec_authoring,
+    // Prerequisites a person has to queue, by each card they concern; the key
+    // is absent when there is none.
+    ...(Object.keys(direct_placement).length > 0 ? { direct_placement } : {}),
     // The manual-continuation capability (UI-58w8 §8): a read-only projection
     // of the queue schema's own constant, independent of the `auto_merge`
     // boolean the queue itself carries — the snapshot never authors a second
@@ -7281,6 +7409,7 @@ export function __resetWorkerQueueForTest() {
   account_catalog_refresh = null;
   workspace_accounts_reader = defaultWorkspaceAccountsReader();
   workspace_account_defaults_cache.clear();
+  followup_placement_cache.clear();
   for (const sub of SESSION_LOG_SUBS) {
     try {
       sub.off();
@@ -8599,6 +8728,37 @@ export function handleWorkerRepoOpsAutoResolve(ws, req) {
         expected_revision: revisionOf(p)
       })
     );
+  }
+}
+
+/**
+ * Handle `worker-queue-set-spec-authoring-auto-open`: whether this workspace
+ * opens the spec windows of its own prerequisites and follow-ups by itself.
+ * Coming on opens what it kept closed, after the reply.
+ *
+ * @param {WebSocket} ws
+ * @param {RequestEnvelope} req
+ */
+export function handleWorkerSpecAuthoringAutoOpen(ws, req) {
+  const p = /** @type {any} */ (req.payload || {});
+  if (typeof p.enabled !== 'boolean') {
+    ws.send(
+      JSON.stringify(makeError(req, 'bad_request', 'enabled must be boolean'))
+    );
+    return;
+  }
+  const key = mutationWorkspaceOf(ws, req);
+  if (key === null) {
+    return;
+  }
+  const opened = specAuthoringOpensAutomatically(queueStore().snapshot(key));
+  const result = queueStore().setSpecAuthoringAutoOpen(key, {
+    enabled: p.enabled,
+    expected_revision: revisionOf(p)
+  });
+  replyMutation(ws, req, key, result);
+  if (result.ok && p.enabled && !opened) {
+    void reopenWorkerSpecAuthoring(key);
   }
 }
 

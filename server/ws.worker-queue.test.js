@@ -4755,6 +4755,25 @@ describe('worker repo-ops opt-out toggle (UI-lsti §3)', () => {
     });
   });
 
+  test('broadcasts the spec window switch and rejects a stale overwrite', async () => {
+    const sock = fakeSocket();
+    await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });
+    const type = 'worker-queue-set-spec-authoring-auto-open';
+
+    await send(sock, 'm1', type, { enabled: false, expected_revision: 0 });
+    await send(sock, 'm2', type, { enabled: true, expected_revision: 0 });
+
+    expect(replyFor(sock, 'm1').payload).toMatchObject({ applied: true });
+    expect(replyFor(sock, 'm2').payload).toMatchObject({
+      conflict: true,
+      queue: { revision: 1, spec_authoring_auto_open: false }
+    });
+    expect(queueSnapshots(sock).at(-1)).toMatchObject({
+      spec_authoring_auto_open: false,
+      spec_authoring_auto_open_effective: false
+    });
+  });
+
   test('persists an opt-out and pushes it in the fanout snapshot', async () => {
     const sock = fakeSocket();
     await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });

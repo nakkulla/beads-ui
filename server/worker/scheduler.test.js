@@ -79,7 +79,10 @@ import {
   writeHubRecord
 } from './hub-attempt.js';
 import { activeAccountOf } from './instructions-restart.js';
-import { readLastAssistantMessage } from './interactive-progress.js';
+import {
+  readLastAssistantMessage,
+  resultIdentity
+} from './interactive-progress.js';
 import { createLockManager } from './locks.js';
 import { resolveExecSettings } from './policy.js';
 import * as processController from './process-controller.js';
@@ -60385,10 +60388,11 @@ describe('session lane (UI-lbm5)', () => {
     const person = { job_retry_authorized: true };
 
     /**
-     * A window stopped on `대기 · recovery:<reason>`. The test owns what the
-     * issue is blocked by, as prerequisite id to status.
+     * A window stopped on `대기 · recovery:<reason>`, or on `line` as written.
+     * The test owns what the issue is blocked by, as prerequisite id to status,
+     * and the metadata of any of them.
      *
-     * @param {{ reason?: string, linked?: Record<string, string>, initial?: string[], unread?: boolean, file?: string, seams?: Record<string, any> }} [options]
+     * @param {{ reason?: string, line?: string, linked?: Record<string, string>, metadata?: Record<string, any>, initial?: string[], unread?: boolean, file?: string, seams?: Record<string, any> }} [options]
      */
     async function stopped(options = {}) {
       const { reason = 'authority', linked = {}, file = '' } = options;
@@ -60424,7 +60428,10 @@ describe('session lane (UI-lbm5)', () => {
             status: links.get(id) ?? env.bd.statuses[id] ?? 'open',
             close_reason: '고침',
             closed_at: new Date(2000).toISOString(),
-            dependencies: edges(id)
+            dependencies: edges(id),
+            ...(options.metadata?.[id]
+              ? { metadata: options.metadata[id] }
+              : {})
           };
         },
         listDeps: async (/** @type {string} */ id) => edges(id),
@@ -60442,15 +60449,15 @@ describe('session lane (UI-lbm5)', () => {
           }
         }
       });
-      /** @param {string} token */
-      const stop = async (token) => {
-        env.message.value = {
-          first_line: '대기 · recovery:' + token,
-          at: Date.now() + 1000
-        };
+      /**
+       * @param {string} token
+       * @param {string} [line]
+       */
+      const stop = async (token, line = '대기 · recovery:' + token) => {
+        env.message.value = { first_line: line, at: Date.now() + 1000 };
         await env.scheduler.reconcileInteractiveSessions(WS);
       };
-      await stop(reason);
+      await stop(reason, options.line);
       readable = true;
       const control = () => readHubRecord(dir, 'control.json', attempt_id);
       /** @param {(row: any) => void} edit */
@@ -60989,6 +60996,422 @@ else:
           expect(s.actions).toEqual([]);
         }
       );
+    });
+
+    describe('whose prerequisite needs a person', () => {
+      const PRE = 'S1-pre';
+      const SPEC = { route: 'spec_backed' };
+      const SMALL = { route: 'quick_fix' };
+      const OPEN = [{ id: PRE, rig: null, status: 'open' }];
+      /** Each way a window comes to wait for a prerequisite and stay open. */
+      const ENTRIES = /** @type {const} */ ([
+        'a blocks report',
+        'a prerequisite report',
+        'a handoff that names it',
+        'a link made after the stop'
+      ]);
+
+      /**
+       * End the conversation of the window with the handoff that names PRE.
+       *
+       * @param {Awaited<ReturnType<typeof stopped>>} s
+       */
+      async function handOff(s) {
+        const { env } = s;
+        const session_id = s.attempt().session_id || '';
+        const line = '인계 · 선행 대기';
+        const prerequisite = {
+          items: [{ id: PRE, condition: '완료' }],
+          source: 'session',
+          progress: '구현 저장',
+          remaining: '통합 검사',
+          decision_ref: null
+        };
+        s.rewrite((row) => {
+          Object.assign(row, {
+            phase: 'conversation',
+            wait: null,
+            slot: null,
+            authorized: false,
+            conversation_since: 1200,
+            result_record_version: 1,
+            prerequisite_handoff: true
+          });
+          delete row.stop_id;
+          delete row.fixes;
+        });
+        env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: {
+            worker_decision: undefined,
+            continuity: { phase: 'conversation', slot: false }
+          }
+        });
+        env.store.updateInteractiveSession(WS, 'S1:session_lane', {
+          conversation: /** @type {any} */ ({
+            stop: 'recovery:authority',
+            result_record_version: 1,
+            result_record_row: 'S1',
+            prerequisite_handoff: true
+          })
+        });
+        env.bd.statuses.S1 = 'open';
+        const snapshot = env.bd.snapshotBead;
+        Object.assign(env.bd, {
+          // An issue with an open prerequisite is not ready.
+          snapshotBead: async (/** @type {string} */ id) => ({
+            ...(await snapshot(id)),
+            ...(s.links.size > 0 ? { ready: false } : {})
+          }),
+          addDep: async (
+            /** @type {string} */ _from,
+            /** @type {string} */ to
+          ) => {
+            s.links.set(to, 'open');
+          }
+        });
+        env.message.value = {
+          first_line: line,
+          at: Date.now() + 2000,
+          result_evidence: {
+            outcome: {
+              kind: 'handoff',
+              status: 'confirmed',
+              line,
+              display: line,
+              prerequisite
+            },
+            identity: resultIdentity('event-A', true, session_id, 'turn-A'),
+            confirmation: {
+              binding: JSON.stringify([session_id, 'turn-A', 'S1']),
+              record: {
+                kind: 'handoff',
+                display: line,
+                prerequisite,
+                event_id: 'event-A'
+              }
+            }
+          }
+        };
+        await s.pass();
+      }
+
+      /**
+       * A window that waits for PRE and stays open, with the spec authoring the
+       * server runs over a launcher the test counts.
+       *
+       * @param {typeof ENTRIES[number]} entry
+       * @param {{ metadata?: Record<string, any>, placement?: boolean }} [options]
+       */
+      async function waiting(entry, { metadata = SPEC, placement } = {}) {
+        const open = vi.fn(async (/** @type {any} */ input) => ({
+          session: 'launched',
+          tmux_session: 'inquiry',
+          tmux_window: input.key,
+          pane_id: '%99',
+          placement: input.placement
+        }));
+        const real = specAuthoring.createSpecAuthoring;
+        const spy = vi
+          .spyOn(specAuthoring, 'createSpecAuthoring')
+          .mockImplementation((deps) =>
+            real({
+              ...deps,
+              launcher: /** @type {any} */ ({
+                listPanes: async () => ({ ok: true, rows: [] }),
+                launch: open
+              }),
+              listRoots: () => [WS],
+              getConfig: () => ({
+                worker_direction_inquiry: {
+                  enabled: true,
+                  tmux_session: 'inquiry'
+                }
+              }),
+              conversationSettings: /** @type {any} */ (
+                () => ({ fresh_runtime: 'claude' })
+              ),
+              existsSync: () => false
+            })
+          );
+        onTestFinished(() => spy.mockRestore());
+        const linked_later = [
+          'a handoff that names it',
+          'a link made after the stop'
+        ].includes(entry);
+        const s = await stopped({
+          reason: linked_later ? 'authority' : 'prerequisite',
+          ...(entry === 'a blocks report'
+            ? { line: `대기 · blocks:${PRE}` }
+            : {}),
+          linked: linked_later ? {} : { [PRE]: 'open' },
+          metadata: { [PRE]: metadata },
+          seams: {
+            kvGet: async () => ({
+              ok: true,
+              found: true,
+              value: { followup_auto_placement: placement }
+            })
+          }
+        });
+        if (entry === 'a handoff that names it') {
+          await handOff(s);
+        } else if (linked_later) {
+          s.links.set(PRE, 'open');
+          await s.pass();
+        }
+        return {
+          ...s,
+          open,
+          queue: () => s.env.store.snapshot(WS),
+          notices: () =>
+            s.env.pushes
+              .filter(
+                ([kind, input]) =>
+                  kind === 'conversationConfirm' && input.bead_id === PRE
+              )
+              .map(([, input]) => input),
+          /** @param {string} id */
+          cards: (id) => {
+            const input = {
+              workspace: WS,
+              roots: [WS],
+              snapshot: () => s.env.store.snapshot(WS),
+              issue: () => ({ id: PRE, status: s.links.get(PRE), metadata }),
+              owner: () => WS
+            };
+            return {
+              spec: specAuthoring.projectSpecAuthoring({
+                ...input,
+                ready: () => true
+              })[id],
+              direct: specAuthoring.projectDirectPlacement(input)[id]
+            };
+          }
+        };
+      }
+
+      test.each(ENTRIES)('opens one spec window after %s', async (entry) => {
+        const s = await waiting(entry);
+
+        for (let i = 0; i < 4; i += 1) {
+          await s.pass();
+        }
+
+        expect(s.attempt().continuity).toMatchObject({
+          phase: 'waiting',
+          wait: 'prerequisite'
+        });
+        expect(s.open).toHaveBeenCalledOnce();
+        expect(s.open.mock.calls[0][0]).toMatchObject({
+          key: PRE,
+          placement: 'inquiry'
+        });
+        expect(s.actions).not.toContain('resume');
+      });
+
+      test.each(ENTRIES)('keeps the list it read after %s', async (entry) => {
+        const s = await waiting(entry);
+
+        await s.pass();
+
+        const restarted = makeQueueStore().snapshot(WS);
+        const { continuity, prerequisite_wait } =
+          restarted.attempts[s.attempt_id];
+        expect(prerequisite_wait).toEqual({
+          stop_id: continuity?.stop_id,
+          blockers: OPEN
+        });
+        expect(specAuthoring.specAuthoringEvidence(WS, restarted)).toEqual([
+          expect.objectContaining({ bead_id: 'S1', blockers: OPEN })
+        ]);
+      });
+
+      test.each(ENTRIES)(
+        'reports a small prerequisite nobody queued after %s',
+        async (entry) => {
+          const s = await waiting(entry, { metadata: SMALL, placement: false });
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.notices()).toEqual([
+            { bead_id: PRE, repo: WS, direct_placement: { originals: ['S1'] } }
+          ]);
+          expect(s.open).not.toHaveBeenCalled();
+          expect(s.cards('S1').direct).toEqual([
+            {
+              bead_id: PRE,
+              root_dir: WS,
+              originals: [{ bead_id: 'S1', root_dir: WS }]
+            }
+          ]);
+        }
+      );
+
+      test('names the waiting attempt to the window it opens', async () => {
+        const s = await waiting('a blocks report');
+
+        await s.pass();
+
+        expect(s.open.mock.calls[0][0].commandArgs.at(-1)).toContain(
+          `S1: ${s.attempt_id}`
+        );
+      });
+
+      test('shows the open spec window on the card of the original', async () => {
+        const s = await waiting('a blocks report');
+        s.env.store.setSpecAuthoringAutoOpen(WS, {
+          expected_revision: s.queue().revision,
+          enabled: false
+        });
+
+        await s.pass();
+
+        expect(s.cards('S1').spec).toMatchObject([
+          { bead_id: PRE, state: 'spec_needed', launch_blocked: false }
+        ]);
+      });
+
+      test('opens for a wait recorded before the list existed', async () => {
+        const s = await waiting('a blocks report');
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { prerequisite_wait: undefined }
+        });
+        const before = s.attempt();
+
+        await s.pass();
+
+        expect(before).not.toHaveProperty('prerequisite_wait');
+        expect(s.open).toHaveBeenCalledOnce();
+      });
+
+      test('writes nothing while the list stays the same', async () => {
+        const s = await waiting('a blocks report');
+        await s.pass();
+        const update = vi.spyOn(s.env.store, 'updateAttempt');
+
+        await s.pass();
+
+        expect(s.attempt().prerequisite_wait?.blockers).toEqual(OPEN);
+        expect(
+          update.mock.calls.filter(([, input]) =>
+            Object.hasOwn(input.patch, 'prerequisite_wait')
+          )
+        ).toEqual([]);
+      });
+
+      test('opens for a prerequisite that joined during the wait', async () => {
+        const s = await waiting('a blocks report', { metadata: SMALL });
+        await s.pass();
+        s.links.set('S1-more', 'open');
+
+        await s.pass();
+
+        expect(s.open.mock.calls.map(([input]) => input.key)).toEqual([
+          'S1-more'
+        ]);
+      });
+
+      test('opens at the next check when one read failed', async () => {
+        const s = await waiting('a blocks report');
+        const read = s.env.bd.readStatus;
+        s.env.bd.readStatus = async () => {
+          throw new Error('bd is down');
+        };
+        await s.pass();
+        const during = s.open.mock.calls.length;
+        s.env.bd.readStatus = read;
+
+        await s.pass();
+
+        expect(during).toBe(0);
+        expect(s.open).toHaveBeenCalledOnce();
+      });
+
+      test.each(['a blocks report', 'a link made after the stop'])(
+        'continues once the prerequisite closes and forgets it after %s',
+        async (entry) => {
+          const s = await waiting(/** @type {any} */ (entry), {
+            metadata: SMALL,
+            placement: false
+          });
+          await s.pass();
+          s.links.set(PRE, 'closed');
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.actions).toEqual(['resume']);
+          expect(specAuthoring.specAuthoringEvidence(WS, s.queue())).toEqual(
+            []
+          );
+          expect(s.cards('S1')).toEqual({ spec: undefined, direct: undefined });
+        }
+      );
+
+      test.each(['updateAttempt', 'claimSpecAuthoring'])(
+        'continues the window even when %s fails during the observation',
+        async (method) => {
+          const s = await waiting('a blocks report');
+          const store = /** @type {any} */ (s.env.store);
+          const real = store[method];
+          const broken = vi
+            .spyOn(store, method)
+            .mockImplementation((...args) => {
+              if (
+                method === 'claimSpecAuthoring' ||
+                Object.hasOwn(
+                  /** @type {any} */ (args[1]).patch,
+                  'prerequisite_wait'
+                )
+              ) {
+                throw new Error('disk is full');
+              }
+              return real(...args);
+            });
+          await s.pass();
+          const failed = broken.mock.calls.length;
+          s.links.set(PRE, 'closed');
+
+          await s.pass();
+
+          expect(failed).toBeGreaterThan(0);
+          expect(s.actions).toEqual(['resume']);
+        }
+      );
+
+      test('drops a paused window from the list of waits', async () => {
+        const s = await waiting('a blocks report');
+        await s.pass();
+
+        await s.env.scheduler.pause(WS, s.attempt_id);
+        await s.pass();
+
+        expect(s.attempt().prerequisite_wait).toBeDefined();
+        expect(specAuthoring.specAuthoringEvidence(WS, s.queue())).toEqual([]);
+      });
+
+      test('opens what the switch kept closed once it comes back on', async () => {
+        const s = await waiting('a blocks report');
+        /** @param {boolean} enabled */
+        const turn = (enabled) =>
+          s.env.store.setSpecAuthoringAutoOpen(WS, {
+            expected_revision: s.queue().revision,
+            enabled
+          });
+        turn(false);
+        await s.pass();
+        const during = s.open.mock.calls.length;
+        turn(true);
+
+        await s.env.scheduler.reopenDisabledSpecs(WS);
+        await s.pass();
+
+        expect(during).toBe(0);
+        expect(s.open).toHaveBeenCalledOnce();
+      });
     });
 
     describe('whose window is gone', () => {

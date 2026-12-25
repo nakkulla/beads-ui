@@ -2106,6 +2106,25 @@ describe('worker/attach construction + live loop (F1)', () => {
     expect(rescan).toHaveBeenCalledWith(path.resolve(WS));
   });
 
+  test('reopens the spec windows the switch kept closed once after attachment startup', async () => {
+    const att = createWorkerAttachment(WS, {
+      runtime: createWorkerRuntime(),
+      bd: fakeBd(),
+      worktree: fakeWorktree,
+      verify: okVerify,
+      spawn_impl: makeFixtureSpawn({ lines: [] })
+    });
+    const reopen = vi
+      .spyOn(att.scheduler, 'reopenDisabledSpecs')
+      .mockResolvedValue(undefined);
+    __registerWorkerAttachmentForTest(WS, att);
+
+    initWorkerRuntime({ workspaces: [WS] });
+
+    await waitFor(() => reopen.mock.calls.length === 1);
+    expect(reopen).toHaveBeenCalledExactlyOnceWith(path.resolve(WS));
+  });
+
   test('reset stops the completion-intent coordinator', () => {
     const completionIntent = { start: vi.fn(), stop: vi.fn() };
     const att = createWorkerAttachment(WS, {

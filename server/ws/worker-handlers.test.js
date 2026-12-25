@@ -38,6 +38,7 @@ import {
   requestWorkspaceSnapshot
 } from '../workspace-snapshot-runtime.js';
 import { setConnWorkspace } from './context.js';
+import { buildMonitorPipeline } from './monitor-handlers.js';
 import {
   decorateQueue,
   detachBeadDetails,
@@ -1925,4 +1926,86 @@ test('matches legacy timeline usage across current and transferred attempts', as
     removeTempDir(workspace);
     removeTempDir(path.dirname(queue_file));
   }
+});
+
+describe('decorateQueue bead_origins (UI-ntsg §5)', () => {
+  /**
+   * `UI-src` found every other Bead and waits for the ones in `prerequisites`.
+   *
+   * @param {Array<{ id: string, status?: string }>} found
+   * @param {string[]} [prerequisites]
+   */
+  function seedFound(found, prerequisites = []) {
+    const local = snapshotOf([{ id: 'UI-src' }, ...found]);
+    for (const issue of local.all) {
+      issue.closed_at = issue.status === 'closed' ? 100 : null;
+    }
+    local.edges_in.set(
+      'UI-src',
+      found.map(({ id }) => ({ issue_id: id, type: 'discovered-from' }))
+    );
+    local.blocks_out.set('UI-src', prerequisites);
+    seedSnapshots({ [WS]: local });
+  }
+
+  test('answers for every lane, a candidate and a deferred Bead', () => {
+    seedFound(
+      [
+        { id: 'UI-1' },
+        { id: 'UI-2' },
+        { id: 'UI-3', status: 'resolved' },
+        { id: 'UI-4' },
+        { id: 'UI-candidate' },
+        { id: 'UI-deferred', status: 'deferred' },
+        { id: 'UI-finished', status: 'closed' }
+      ],
+      ['UI-1']
+    );
+
+    const out = /** @type {any} */ (
+      decorateQueue(WS, {
+        ...laneQueue(),
+        done: [{ bead_id: 'UI-finished', added_at: Date.now() }]
+      })
+    );
+
+    const followup = { kind: 'followup', source_id: 'UI-src' };
+    expect(out.bead_origins).toEqual({
+      'UI-1': { kind: 'prerequisite', source_id: 'UI-src' },
+      'UI-2': followup,
+      'UI-3': followup,
+      'UI-4': followup,
+      'UI-candidate': followup,
+      'UI-deferred': followup,
+      'UI-finished': followup
+    });
+  });
+
+  test('leaves a Bead closed outside the lanes to its own row', () => {
+    seedFound([{ id: 'UI-old', status: 'closed' }]);
+
+    const out = decorateQueue(WS, laneQueue());
+
+    expect(out).not.toHaveProperty('bead_origins');
+  });
+
+  test('puts the origin on the closed row of the monitor', () => {
+    seedFound([{ id: 'UI-old', status: 'closed' }]);
+
+    const [workspace] = /** @type {any[]} */ (
+      buildMonitorPipeline({
+        listWorkspaces: () => [{ path: WS }],
+        listHidden: () => [],
+        snapshotFor: () => laneQueue(),
+        runnableFor: () => [],
+        sessionActiveFor: () => [],
+        deferredFor: () => [],
+        titleCache: () => null
+      })
+    );
+
+    expect(workspace.session_done).toMatchObject([
+      { id: 'UI-old', bead_origin: { kind: 'followup', source_id: 'UI-src' } }
+    ]);
+  });
 });

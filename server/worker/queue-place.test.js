@@ -61,6 +61,7 @@ const { placeBeadInQueue, recoverSubmittedPlacements } =
 const { queueFilePath } = await import('./state-paths.js');
 const { placeBundleInQueue } = await import('./queue-place-bundle.js');
 const { createScheduler } = await import('./scheduler.js');
+const { createSpecAuthoring } = await import('./spec-authoring.js');
 const { __setTimingOverridesForTest } = await import('../timing-settings.js');
 
 const WS = '/tmp/example/queue-place-repo';
@@ -1325,4 +1326,45 @@ test('closes a submitted follow-up whose lane now waits for it', async () => {
     serial_lanes: [{ entries: [] }],
     followup_requests: { 'UI-child': { state: 'changed' } }
   });
+});
+
+test('places an interrupted request once and asks nobody to queue it while the setting goes off', async () => {
+  await interruptedRequest();
+  const store = getWorkerRuntime().queueStore;
+  const blockers = [{ id: 'UI-child', rig: null, status: 'open' }];
+  store.updateAttempt(WS, {
+    attempt_id: 'parent',
+    patch: {
+      transport: 'hub',
+      continuity: {
+        phase: 'waiting',
+        slot: false,
+        wait: 'prerequisite',
+        stop_id: 'stop'
+      },
+      prerequisite_wait: { stop_id: 'stop', blockers }
+    }
+  });
+  const conversationConfirm = vi.fn(async () => true);
+  const authoring = createSpecAuthoring(
+    /** @type {any} */ ({
+      store,
+      launcher: { listPanes: async () => ({ ok: true, rows: [] }) },
+      notifier: { conversationConfirm },
+      readIssue: async () => followupIssue(),
+      readFollowupPlacement: async () => false,
+      listRoots: () => [WS]
+    })
+  );
+
+  await authoring.observe({ workspace: WS, blockers });
+  const during = snapshot().followup_requests['UI-child'].state;
+  admitFollowup();
+  await recoverSubmittedPlacements(WS);
+  await recoverSubmittedPlacements(WS);
+  await authoring.observe({ workspace: WS, blockers });
+
+  expect(during).toBe('pending');
+  expect(snapshot().serial_lanes[0].entries).toHaveLength(1);
+  expect(conversationConfirm).not.toHaveBeenCalled();
 });

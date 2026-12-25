@@ -8,6 +8,7 @@ import {
 } from './bd-json.js';
 import { runBdJsonProjected } from './bd.js';
 import {
+  beadOriginFor,
   fetchListForSubscription,
   mapSubscriptionToBdArgs,
   planGroupIndexFor
@@ -2141,5 +2142,226 @@ describe('plan 묶음 투영 (UI-ruwu §1)', () => {
     const second = planGroupIndexFor(snapshot);
 
     expect(second).toBe(first);
+  });
+});
+
+describe('선행·후속 판정 bead_origin (UI-ntsg §5)', () => {
+  const HOME = '/repos/main';
+  const PEER = '/repos/peer';
+  const PLAN = 'docs/superpowers/plans/2026-12-22-switches.md';
+
+  beforeEach(() => {
+    /** @type {import('vitest').Mock} */ (runBdJsonProjected).mockReset();
+    __resetWorkspaceSnapshotRuntimeForTest();
+    vi.mocked(visibleWorkspaceRoots).mockReturnValue([HOME, PEER]);
+    vi.mocked(cachedIssuePrefixFor).mockReturnValue(null);
+  });
+
+  /**
+   * @param {string} id
+   * @param {{ from?: string[], blocks?: string[], status?: string, metadata?: Record<string, unknown> }} [facts]
+   */
+  function row(id, { from = [], blocks = [], status = 'open', metadata } = {}) {
+    return {
+      id,
+      status,
+      ...(metadata ? { metadata } : {}),
+      dependencies: [
+        ...from.map((source) => [source, 'discovered-from']),
+        ...blocks.map((blocker) => [blocker, 'blocks'])
+      ].map(([depends_on_id, type]) => ({ issue_id: id, depends_on_id, type }))
+    };
+  }
+
+  /**
+   * Read `UI-new` as HOME lists it, after PEER was read when it is given.
+   *
+   * @param {Array<Record<string, unknown>>} home
+   * @param {Array<Record<string, unknown>>} [peer]
+   */
+  async function read(home, peer) {
+    /** @type {Record<string, any>} */
+    const rows = { [HOME]: home, ...(peer ? { [PEER]: peer } : {}) };
+    /** @type {import('vitest').Mock} */ (
+      runBdJsonProjected
+    ).mockImplementation(async (_family, args, options) => {
+      if (args[0] === 'version') {
+        return supportedVersion();
+      }
+      return args[0] === 'list'
+        ? asProjectedResponse({ code: 0, stdoutJson: rows[options.cwd] })
+        : asProjectedResponse({
+            code: 0,
+            stdoutJson: { ready: [], blocked: [] }
+          });
+    });
+    for (const cwd of peer ? [PEER, HOME] : [HOME]) {
+      await fetchListForSubscription(
+        { type: 'all-issues' },
+        { cwd, workspace_snapshot: true }
+      );
+    }
+    const result = await fetchListForSubscription(
+      { type: 'all-issues' },
+      { cwd: HOME, workspace_snapshot: true }
+    );
+    if (!result.ok) {
+      throw new Error(`projection failed: ${result.error.message}`);
+    }
+    return /** @type {any} */ (
+      result.items.find((item) => item.id === 'UI-new')
+    );
+  }
+
+  test('calls an issue its source waits for a prerequisite', async () => {
+    const item = await read([
+      row('UI-new', { from: ['UI-old'] }),
+      row('UI-old', { blocks: ['UI-new'] })
+    ]);
+
+    expect(item.bead_origin).toEqual({
+      kind: 'prerequisite',
+      source_id: 'UI-old'
+    });
+  });
+
+  test('calls an issue nothing waits for a follow-up', async () => {
+    const item = await read([
+      row('UI-new', { from: ['UI-old'], blocks: ['UI-other'] }),
+      row('UI-old', { status: 'closed' }),
+      row('UI-other', { blocks: ['UI-new'] })
+    ]);
+
+    expect(item.bead_origin).toEqual({ kind: 'followup', source_id: 'UI-old' });
+  });
+
+  test('names the one source that waits among several', async () => {
+    const item = await read([
+      row('UI-new', { from: ['UI-one', 'UI-two'] }),
+      row('UI-one'),
+      row('UI-two', { blocks: ['UI-new'] })
+    ]);
+
+    expect(item.bead_origin).toEqual({
+      kind: 'prerequisite',
+      source_id: 'UI-two'
+    });
+  });
+
+  test('reads a source of another repository where it lives', async () => {
+    const item = await read(
+      [row('UI-new', { from: ['dotfiles-1'] })],
+      [row('dotfiles-1', { blocks: ['UI-new'] })]
+    );
+
+    expect(item.bead_origin).toEqual({
+      kind: 'prerequisite',
+      source_id: 'dotfiles-1'
+    });
+  });
+
+  test('says nothing while a source of another repository is unread', async () => {
+    const item = await read([
+      row('UI-new', { from: ['UI-old', 'dotfiles-1'] }),
+      row('UI-old')
+    ]);
+
+    expect(item).not.toHaveProperty('bead_origin');
+  });
+
+  test('tells a confirmed prerequisite beside an unread source', async () => {
+    const item = await read([
+      row('UI-new', { from: ['dotfiles-1', 'UI-old'] }),
+      row('UI-old', { blocks: ['UI-new'] })
+    ]);
+
+    expect(item.bead_origin.kind).toBe('prerequisite');
+  });
+
+  test('says nothing between members of one plan', async () => {
+    const item = await read([
+      row('UI-new', {
+        from: ['UI-old'],
+        metadata: { plan_path: PLAN, plan_task_anchor: 'Phase 2' }
+      }),
+      row('UI-old', {
+        blocks: ['UI-new'],
+        metadata: { plan_path: PLAN, plan_task_anchor: 'Phase 1' }
+      })
+    ]);
+
+    expect(item.plan_group.total).toBe(2);
+    expect(item).not.toHaveProperty('bead_origin');
+  });
+
+  test('says nothing between members of one shared spec', () => {
+    const group = {
+      shared_spec_version: 1,
+      members: [{ id: 'UI-new' }, { id: 'dotfiles-1' }]
+    };
+    const member = {
+      id: 'UI-new',
+      metadata: { shared_spec: '{}' },
+      shared_group: group
+    };
+    const context = /** @type {any} */ ({
+      snapshot: {
+        all: [member],
+        id_index: new Map([['UI-new', member]]),
+        edges_in: new Map([
+          ['dotfiles-1', [{ issue_id: 'UI-new', type: 'discovered-from' }]]
+        ])
+      },
+      peer_snapshots: [
+        {
+          root_dir: PEER,
+          snapshot: {
+            id_index: new Map([['dotfiles-1', {}]]),
+            blocks_out: new Map([['dotfiles-1', ['UI-new']]])
+          }
+        }
+      ]
+    });
+
+    const origin = beadOriginFor('UI-new', context);
+
+    expect(origin).toBeNull();
+  });
+
+  test('says nothing for a shared spec member whose group is unread', () => {
+    const member = { id: 'UI-new', metadata: { shared_spec: '{}' } };
+    const source = { id: 'UI-old' };
+    const context = /** @type {any} */ ({
+      snapshot: {
+        all: [member, source],
+        id_index: new Map([
+          ['UI-new', member],
+          ['UI-old', source]
+        ]),
+        edges_in: new Map([
+          ['UI-old', [{ issue_id: 'UI-new', type: 'discovered-from' }]]
+        ])
+      },
+      peer_snapshots: []
+    });
+
+    const origin = beadOriginFor('UI-new', context);
+
+    expect(origin).toBeNull();
+  });
+
+  test('changes decoration_rev when a source starts to wait for the issue', async () => {
+    const before = await read([
+      row('UI-new', { from: ['UI-old'] }),
+      row('UI-old')
+    ]);
+    __resetWorkspaceSnapshotRuntimeForTest();
+
+    const after = await read([
+      row('UI-new', { from: ['UI-old'] }),
+      row('UI-old', { blocks: ['UI-new'] })
+    ]);
+
+    expect(after.decoration_rev).not.toBe(before.decoration_rev);
   });
 });
