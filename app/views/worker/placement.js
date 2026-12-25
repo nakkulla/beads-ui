@@ -39,6 +39,7 @@ import {
   sendPlacementStrategy,
   sendReplan
 } from '../../utils/placement/apply.js';
+import { placementReason } from '../../utils/placement/batch.js';
 import {
   computePlacement,
   movablePositions,
@@ -780,7 +781,7 @@ export function placementSkippedNotice(result) {
   return (result.skipped || [])
     .map(
       ({ id, reason }) =>
-        `${id} 못 넣음: ${reason || '큐 요청이 적용되지 않았습니다'}`
+        `${id} 못 넣음: ${reason ? placementReason(reason) : '큐 요청이 적용되지 않았습니다'}`
     )
     .join(' · ');
 }

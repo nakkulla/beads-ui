@@ -886,6 +886,7 @@ export async function sendReplan(transport, root_dir, plan, adopt) {
       if (reply?.queue) {
         adopt(reply.queue);
       }
+      const left_out = reply?.skipped?.length ? { skipped: reply.skipped } : {};
       if (reply?.applied) {
         if (plan.auto_position) {
           return {
@@ -893,10 +894,15 @@ export async function sendReplan(transport, root_dir, plan, adopt) {
               ? reply.positions.map((/** @type {Position} */ p) => p.bead_id)
               : placed,
             positions: reply.positions,
+            ...left_out,
             stopped: null
           };
         }
         return { placed, stopped: null };
+      }
+      // Every bead to place was left out, so the queue stayed as it was.
+      if (left_out.skipped && !reply.conflict) {
+        return { placed: [], ...left_out, stopped: null };
       }
     } catch (error) {
       result = { status: 'error', message: errorMessage(error) };
