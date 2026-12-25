@@ -1843,16 +1843,13 @@ export function handleSubscribeMonitorPipeline(ws, req) {
   ensureRefreshWired();
   ensureDriverStarted();
   log('subscribe-monitor-pipeline %s', client_id);
-  const support = DIRECT_CAPABILITIES.peek();
-  void DIRECT_CAPABILITIES.read()
-    .then(() => {
-      if (SUBSCRIBERS.has(sub) && support !== DIRECT_CAPABILITIES.peek()) {
-        schedulePush();
-      }
-    })
-    .catch((err) =>
-      log('monitor: direct capabilities refresh failed: %o', err)
-    );
+  void DIRECT_CAPABILITIES.refresh(() => {
+    if (SUBSCRIBERS.has(sub)) {
+      schedulePush();
+    }
+  }).catch((err) =>
+    log('monitor: direct capabilities refresh failed: %o', err)
+  );
   ws.send(JSON.stringify(makeOk(req, { id: client_id })));
 
   if (!passive) {

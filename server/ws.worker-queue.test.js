@@ -33,6 +33,7 @@ import {
   decorateQueue,
   workerQueueSubscriberCount
 } from './ws/worker-handlers.js';
+import { DIRECT_CAPABILITIES } from './ws/worker-handlers.session-finish.js';
 
 // `subscribe-worker-queue`는 세션 레인 스캔을 트리거한다 (UI-0a2m) — 실제 bd
 // 프로세스가 뜨지 않도록 스냅샷 요청을 주입 가능한 응답으로 바꾼다. 기본은
@@ -222,6 +223,29 @@ describe('ws worker-queue channel', () => {
     expect(queueSnapshots(sock)[0]?.launch_feedback).toEqual(state);
     expect(current.launch_feedback).toEqual(state);
   });
+
+  test('sends the queue again once the hub answers what it supports', async () => {
+    const sock = fakeSocket();
+    const support = { continue: ['claude'], finish: ['claude'] };
+    /** @type {typeof support|null} */
+    let known = null;
+    vi.spyOn(DIRECT_CAPABILITIES, 'peek').mockImplementation(() => known);
+    vi.spyOn(DIRECT_CAPABILITIES, 'refresh').mockImplementation(
+      async (changed) => {
+        await Promise.resolve();
+        known = support;
+        changed();
+      }
+    );
+
+    await send(sock, 'sub', 'subscribe-worker-queue', { id: 'q' });
+
+    await vi.waitFor(() =>
+      expect(queueSnapshots(sock).at(-1)?.direct_session).toEqual(support)
+    );
+    expect(queueSnapshots(sock)[0]?.direct_session).toBeNull();
+  });
+
   test('projects one bounded root completion status', () => {
     const root_bead_id = 'UI-root';
     const snapshot = /** @type {any} */ (

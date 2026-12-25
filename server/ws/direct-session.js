@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 /** @typedef {import('./worker-handlers.session-finish.js').SessionFinishDeps['runHub']} RunHub */
 /** @typedef {{continue:string[],finish:string[]}} DirectSupport */
@@ -84,8 +85,10 @@ async function probe(runHub, block) {
 }
 
 /**
- * One capability read for concurrent subscriptions and clicks. Queue builders
- * only read the last result. A failed probe never enables a legacy send.
+ * One capability read for concurrent screens and clicks. Queue builders only
+ * read the last result. A failed probe never enables a legacy send. The server
+ * process turns the reads for screens on with `start`, so code that merely
+ * draws a queue never runs the hub.
  *
  * @param {RunHub} runHub
  * @param {string} block
@@ -96,19 +99,38 @@ export function directCapabilities(runHub, block) {
   /** @type {Promise<Capabilities|null>|null} */
   let pending = null;
   let expires = 0;
+  let started = false;
+  async function read() {
+    if (Date.now() < expires) {
+      return current;
+    }
+    pending ??= probe(runHub, block).then((value) => {
+      if (!isDeepStrictEqual(value, current)) {
+        current = value;
+      }
+      expires = Date.now() + (value ? CACHE_MS : 5000);
+      pending = null;
+      return current;
+    });
+    return pending;
+  }
   return {
     peek: () => current?.support ?? null,
-    async read() {
-      if (Date.now() < expires) {
-        return current;
+    read,
+    start() {
+      started = true;
+      return read();
+    },
+    /** @param {() => void} changed - Called only when the hub answers something else. */
+    async refresh(changed) {
+      if (!started) {
+        return;
       }
-      pending ??= probe(runHub, block).then((value) => {
-        current = value;
-        expires = Date.now() + (value ? CACHE_MS : 5000);
-        pending = null;
-        return value;
-      });
-      return pending;
+      const before = current;
+      await read();
+      if (current !== before) {
+        changed();
+      }
     }
   };
 }

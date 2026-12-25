@@ -380,6 +380,42 @@ test('keeps the old Claude finish while the hub carries another finish text', as
   });
 });
 
+test('asks the hub for a new screen only once the server started', async () => {
+  const runHub = vi.fn(async () =>
+    hubReply({ operations: ['direct', 'send'], direct_session: DIRECT })
+  );
+  const support = directCapabilities(runHub, SESSION_FINISH_BLOCK);
+
+  await support.refresh(vi.fn());
+  const before = runHub.mock.calls.length;
+  await support.start();
+
+  expect(before).toBe(0);
+  expect(runHub).toHaveBeenCalledTimes(1);
+});
+
+test('redraws a screen only when the hub answers something else', async () => {
+  let direct_session = DIRECT;
+  const runHub = vi.fn(async () =>
+    hubReply({ operations: ['direct', 'send'], direct_session })
+  );
+  const support = directCapabilities(runHub, SESSION_FINISH_BLOCK);
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  const changed = vi.fn();
+  await support.start();
+
+  now.mockReturnValue(62_000);
+  await support.refresh(changed);
+  const unchanged = changed.mock.calls.length;
+  direct_session = { ...DIRECT, agents: ['claude'] };
+  now.mockReturnValue(123_000);
+  await support.refresh(changed);
+
+  expect(runHub).toHaveBeenCalledTimes(3);
+  expect(unchanged).toBe(0);
+  expect(changed).toHaveBeenCalledTimes(1);
+});
+
 test('settles a replayed unfinished request from its own status', async () => {
   const { request, finish, actions } = setup('claude', {
     first: hubReply({

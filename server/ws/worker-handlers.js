@@ -7514,17 +7514,11 @@ export function handleSubscribeWorkerQueue(ws, req) {
   };
   subscribersFor(key).add(sub);
   log('subscribe-worker-queue %s ws=%s', client_id, key);
-  const support = DIRECT_CAPABILITIES.peek();
-  void DIRECT_CAPABILITIES.read()
-    .then(() => {
-      if (
-        subscribersFor(key).has(sub) &&
-        support !== DIRECT_CAPABILITIES.peek()
-      ) {
-        fanout(key, queueStore().snapshot(key));
-      }
-    })
-    .catch((err) => log('direct capabilities refresh failed: %o', err));
+  void DIRECT_CAPABILITIES.refresh(() => {
+    if (subscribersFor(key).has(sub)) {
+      fanout(key, queueStore().snapshot(key));
+    }
+  }).catch((err) => log('direct capabilities refresh failed: %o', err));
   ws.send(JSON.stringify(makeOk(req, { id: client_id })));
   try {
     const body = {
