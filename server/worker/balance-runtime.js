@@ -7,6 +7,7 @@
  */
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { limitPolicySettingsStore } from '../limit-policy-settings.js';
 import { getAvailableWorkspaces } from '../registry-watcher.js';
@@ -129,6 +130,32 @@ export function balanceStatusOf(runner) {
   return decision || last_selection ? { decision, last_selection } : null;
 }
 
+/** The last boot in epoch ms, or `null` when the host does not tell. */
+function lastBootAt() {
+  try {
+    return Date.now() - os.uptime() * 1000;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * No process survives a reboot, so a start before the last boot proves the run
+ * has ended. An unknown start or boot time proves nothing.
+ *
+ * @param {unknown} started_at
+ * @param {number|null} boot_at
+ */
+function endedByReboot(started_at, boot_at) {
+  return (
+    typeof started_at === 'number' &&
+    Number.isFinite(started_at) &&
+    boot_at !== null &&
+    Number.isFinite(boot_at) &&
+    started_at < boot_at
+  );
+}
+
 /**
  * A missing queue or a missing runner on a starting/running record gives no
  * proof of idleness. An explicit hub exit can leave a recovery card behind.
@@ -137,12 +164,15 @@ export function balanceStatusOf(runner) {
  * @param {Array<{key:string, queue:any}>} queues
  * @param {(workspace:string, attempt_id:string) => boolean} exitConfirmed
  * @param {(workspace:string, attempt_id:string, known:unknown) => boolean} [delegationBusy]
+ * @param {number|null} [boot_at] - Set only for unregistered state folders;
+ * registered workspaces settle their own records.
  */
 export function inspectBalanceQueues(
   runner,
   queues,
   exitConfirmed,
-  delegationBusy
+  delegationBusy,
+  boot_at = null
 ) {
   let busy = false;
   /** @type {Set<string>} */
@@ -159,7 +189,10 @@ export function inspectBalanceQueues(
     for (const entry of /** @type {any[]} */ (
       Object.values(queue.interactive_sessions || {})
     )) {
-      if (entry.provider === runner || !entry.provider) {
+      if (
+        (entry.provider === runner || !entry.provider) &&
+        !endedByReboot(entry.launched_at, boot_at)
+      ) {
         busy = true;
       }
     }
@@ -174,6 +207,7 @@ export function inspectBalanceQueues(
       if (
         holds_runtime &&
         (entry.runner === runner || !entry.runner) &&
+        !endedByReboot(entry.started_at, boot_at) &&
         !exitConfirmed(key, entry.attempt_id)
       ) {
         busy = true;
@@ -181,7 +215,9 @@ export function inspectBalanceQueues(
       if (
         entry.delegation_sessions?.some(
           (/** @type {any} */ session) =>
-            session.status === 'running' && session.provider === runner
+            session.status === 'running' &&
+            session.provider === runner &&
+            !endedByReboot(session.started_at, boot_at)
         ) ||
         (holds_runtime &&
           !busy &&
@@ -215,8 +251,16 @@ export function inspectBalanceQueues(
  * @param {string} attempt_id
  * @param {unknown} known
  * @param {string} directory
+ * @param {number|null} [boot_at]
  */
-function delegatedRunnerBusy(runner, key, attempt_id, known, directory) {
+function delegatedRunnerBusy(
+  runner,
+  key,
+  attempt_id,
+  known,
+  directory,
+  boot_at = null
+) {
   try {
     fs.lstatSync(directory);
   } catch (err) {
@@ -229,14 +273,21 @@ function delegatedRunnerBusy(runner, key, attempt_id, known, directory) {
   return (
     scan.warnings.length > 0 ||
     scan.sessions.some(
-      (session) => session.provider === runner && session.status === 'running'
+      (session) =>
+        session.provider === runner &&
+        session.status === 'running' &&
+        !endedByReboot(session.started_at, boot_at)
     )
   );
 }
 
-/** @param {ActiveRunner} runner */
-export function registeredBalanceOccupancy(runner) {
+/**
+ * @param {ActiveRunner} runner
+ * @param {{ boot_at?: number|null }} [options]
+ */
+export function registeredBalanceOccupancy(runner, options = {}) {
   try {
+    const { boot_at = lastBootAt() } = options;
     const runtime = getWorkerRuntime();
     const workspaces = getAvailableWorkspaces({ strict: true }).map((entry) =>
       path.resolve(entry.path)
@@ -301,8 +352,10 @@ export function registeredBalanceOccupancy(runner) {
             key,
             'delegation-monitors',
             attempt_id.replace(/[^A-Za-z0-9._-]/g, '_')
-          )
-        )
+          ),
+          boot_at
+        ),
+      boot_at
     );
     return {
       busy: !durable.complete || from_registry.busy || from_disk.busy,

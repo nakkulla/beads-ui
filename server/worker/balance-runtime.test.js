@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import {
   __resetLimitPolicySettingsForTest,
@@ -12,10 +12,14 @@ import {
   balanceStatusOf,
   evaluateActiveBalance,
   inspectBalanceQueues,
+  registeredBalanceOccupancy,
   reportBalance,
   reserveBalanceStart,
   withBalanceRunner
 } from './balance-runtime.js';
+import { ensureDelegationMonitorDir } from './delegation-monitor.js';
+import { __resetWorkerRuntimeForTest } from './runtime.js';
+import { queueFilePath } from './state-paths.js';
 
 let directory = '';
 beforeEach(() => {
@@ -313,4 +317,262 @@ test('checks live delegations before a running parent projects them into its que
     'parent',
     undefined
   );
+});
+
+describe('occupancy of recorded work around the last boot', () => {
+  const WORKSPACE = '/repo/project-a';
+  const BOOT_AT = Date.parse('2026-12-04T10:45:02.000Z');
+  const BEFORE_BOOT = BOOT_AT - 1;
+  const AFTER_BOOT = BOOT_AT + 1;
+
+  beforeEach(() => {
+    vi.stubEnv('HOME', directory);
+    __resetWorkerRuntimeForTest();
+  });
+  afterEach(() => {
+    __resetWorkerRuntimeForTest();
+  });
+
+  /** @param {Record<string, unknown>} queue */
+  function writeQueue(queue) {
+    const file = queueFilePath(WORKSPACE);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(queue));
+  }
+
+  function registerWorkspaceOnDisk() {
+    fs.mkdirSync(path.join(directory, '.beads'));
+    fs.writeFileSync(
+      path.join(directory, '.beads', 'registry.json'),
+      JSON.stringify([{ workspace_path: WORKSPACE, database_path: '' }])
+    );
+  }
+
+  /** @param {Record<string, unknown>} [fields] */
+  function runningAttempt(fields = {}) {
+    return {
+      attempts: {
+        'S1-1': {
+          attempt_id: 'S1-1',
+          bead_id: 'S1',
+          repo: '/repo',
+          status: 'running',
+          ...fields
+        }
+      }
+    };
+  }
+
+  /** @param {Record<string, unknown>} [fields] */
+  function runningDelegation(fields = {}) {
+    return {
+      launch_id: 'review-1',
+      provider: 'codex',
+      role: 'review-consult',
+      model: 'gpt-test',
+      effort: 'high',
+      session_id: 'thread-1',
+      turn_id: 'turn-1',
+      status: 'running',
+      completed_at: null,
+      ...fields
+    };
+  }
+
+  /** @param {number|null} started_at */
+  function writeMonitor(started_at) {
+    const { dir } = /** @type {{ dir: string }} */ (
+      ensureDelegationMonitorDir(WORKSPACE, 'S1-1')
+    );
+    const line = {
+      schema: 'codex-delegation-monitor-v1',
+      attempt_id: 'S1-1',
+      launch_id: 'review-1',
+      provider: 'codex',
+      role: 'review-consult',
+      model: 'gpt-test',
+      thread_id: 'thread-1',
+      turn_id: null,
+      recorded_at:
+        started_at === null ? null : new Date(started_at).toISOString(),
+      event: { type: 'session.started' }
+    };
+    fs.writeFileSync(
+      path.join(dir, 'review-1.jsonl'),
+      JSON.stringify(line) + '\n',
+      { mode: 0o600 }
+    );
+  }
+
+  test.each(/** @type {const} */ (['claude', 'codex', 'agy']))(
+    'treats %s as idle when an unregistered attempt without a runner predates the boot',
+    (runner) => {
+      writeQueue(runningAttempt({ started_at: BEFORE_BOOT }));
+
+      const result = registeredBalanceOccupancy(runner, { boot_at: BOOT_AT });
+
+      expect(result.busy).toBe(false);
+    }
+  );
+
+  test('ignores an unregistered conversation window launched before the boot', () => {
+    writeQueue({
+      interactive_sessions: {
+        'S1:session_lane': { provider: 'claude', launched_at: BEFORE_BOOT }
+      }
+    });
+
+    const result = registeredBalanceOccupancy('claude', { boot_at: BOOT_AT });
+
+    expect(result.busy).toBe(false);
+  });
+
+  test('ignores an unregistered stored delegation started before the boot', () => {
+    writeQueue(
+      runningAttempt({
+        runner: 'claude',
+        started_at: BEFORE_BOOT,
+        delegation_sessions: [runningDelegation({ started_at: BEFORE_BOOT })]
+      })
+    );
+
+    const result = registeredBalanceOccupancy('codex', { boot_at: BOOT_AT });
+
+    expect(result.busy).toBe(false);
+  });
+
+  test('ignores an unregistered monitored delegation started before the boot', () => {
+    writeQueue(runningAttempt({ runner: 'claude', started_at: BEFORE_BOOT }));
+    writeMonitor(BEFORE_BOOT);
+
+    const result = registeredBalanceOccupancy('codex', { boot_at: BOOT_AT });
+
+    expect(result.busy).toBe(false);
+  });
+
+  test.each([
+    ['started after the boot', AFTER_BOOT],
+    ['has no start time', undefined],
+    ['has a non-finite start time', NaN]
+  ])(
+    'counts a stored delegation of a pre-boot attempt when it %s',
+    (_case, started_at) => {
+      writeQueue(
+        runningAttempt({
+          runner: 'claude',
+          started_at: BEFORE_BOOT,
+          delegation_sessions: [runningDelegation({ started_at })]
+        })
+      );
+
+      const result = registeredBalanceOccupancy('codex', { boot_at: BOOT_AT });
+
+      expect(result.busy).toBe(true);
+    }
+  );
+
+  test.each([
+    ['started after the boot', AFTER_BOOT],
+    ['has no start time', null]
+  ])(
+    'counts a monitored delegation of a pre-boot attempt when it %s',
+    (_case, started_at) => {
+      writeQueue(runningAttempt({ runner: 'claude', started_at: BEFORE_BOOT }));
+      writeMonitor(started_at);
+
+      const result = registeredBalanceOccupancy('codex', { boot_at: BOOT_AT });
+
+      expect(result.busy).toBe(true);
+    }
+  );
+
+  test.each([
+    ['after the boot', AFTER_BOOT],
+    ['exactly at the boot', BOOT_AT],
+    ['at an unknown time', undefined],
+    ['at a non-numeric time', '1000']
+  ])(
+    'counts an unregistered attempt without a runner started %s',
+    (_case, started_at) => {
+      writeQueue(runningAttempt({ started_at }));
+
+      const result = registeredBalanceOccupancy('agy', { boot_at: BOOT_AT });
+
+      expect(result.busy).toBe(true);
+    }
+  );
+
+  test.each([
+    ['after the boot', AFTER_BOOT],
+    ['at an unknown time', undefined]
+  ])(
+    'counts an unregistered conversation window launched %s',
+    (_case, launched_at) => {
+      writeQueue({
+        interactive_sessions: {
+          'S1:session_lane': { provider: 'claude', launched_at }
+        }
+      });
+
+      const result = registeredBalanceOccupancy('claude', {
+        boot_at: BOOT_AT
+      });
+
+      expect(result.busy).toBe(true);
+    }
+  );
+
+  test.each([NaN, Infinity])(
+    'counts every unregistered attempt when the boot time reads %s',
+    (boot_at) => {
+      writeQueue(runningAttempt({ started_at: BEFORE_BOOT }));
+
+      const result = registeredBalanceOccupancy('claude', { boot_at });
+
+      expect(result.busy).toBe(true);
+    }
+  );
+
+  test('counts a pre-boot attempt of a registered workspace for its own runner', () => {
+    registerWorkspaceOnDisk();
+    writeQueue(runningAttempt({ runner: 'claude', started_at: BEFORE_BOOT }));
+
+    const claude = registeredBalanceOccupancy('claude', { boot_at: BOOT_AT });
+    const codex = registeredBalanceOccupancy('codex', { boot_at: BOOT_AT });
+
+    expect([claude.busy, codex.busy]).toEqual([true, false]);
+  });
+
+  test('counts a pre-boot monitored delegation of a registered workspace', () => {
+    registerWorkspaceOnDisk();
+    writeQueue(runningAttempt({ runner: 'claude', started_at: BEFORE_BOOT }));
+    writeMonitor(BEFORE_BOOT);
+
+    const codex = registeredBalanceOccupancy('codex', { boot_at: BOOT_AT });
+    const agy = registeredBalanceOccupancy('agy', { boot_at: BOOT_AT });
+
+    expect([codex.busy, agy.busy]).toEqual([true, false]);
+  });
+
+  test('counts an unreadable unregistered queue file', () => {
+    writeQueue({});
+    fs.writeFileSync(queueFilePath(WORKSPACE), '{');
+
+    const result = registeredBalanceOccupancy('claude', { boot_at: BOOT_AT });
+
+    expect(result.busy).toBe(true);
+  });
+
+  test('keeps an account hold of an unregistered workspace with only pre-boot work', () => {
+    writeQueue({
+      ...runningAttempt({ runner: 'codex', started_at: BEFORE_BOOT }),
+      provider_hold: {
+        codex: { targets: [{ kind: 'usage_limit', account: 'held@test' }] }
+      }
+    });
+
+    const result = registeredBalanceOccupancy('codex', { boot_at: BOOT_AT });
+
+    expect([...result.held]).toEqual(['held@test']);
+  });
 });
