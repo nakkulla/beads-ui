@@ -262,13 +262,14 @@ async function launch() {
     // failure for this one.
     delete env.VERIFICATION_VERDICT_FILE;
   }
-  const scope =
+  // This script also runs on its own. Without the module the common runner
+  // still derives the scope from the command.
+  const rerun =
     kind === 'test'
-      ? (await import('../server/worker/verification-rerun.js')).effectiveScope(
-          kind,
-          command
-        )
-      : 'short';
+      ? await import('../server/worker/verification-rerun.js').catch(() => null)
+      : null;
+  const scope =
+    kind === 'test' ? rerun?.effectiveScope(kind, command) : 'short';
   const operation =
     scope === 'full' &&
     !env.VERIFICATION_PR_CONTEXT &&
@@ -324,8 +325,7 @@ async function launch() {
     'beads-ui',
     '--kind',
     kind,
-    '--scope',
-    scope,
+    ...(scope ? ['--scope', scope] : []),
     '--run-id',
     id + suffix,
     '--request-id',
