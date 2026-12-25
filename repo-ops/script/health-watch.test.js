@@ -12,6 +12,7 @@ import { URL, fileURLToPath } from 'node:url';
 import { afterEach, expect, test, vi } from 'vitest';
 import { createApp } from '../../server/app.js';
 import { startHealthDiagnostics } from '../../server/health-diagnostics/index.js';
+import { RECORD_DISCORD, opsCalls } from '../../test/ops-sender.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -19,6 +20,7 @@ vi.setConfig({ testTimeout: 30_000 });
 const WATCH = fileURLToPath(new URL('./health-watch', import.meta.url));
 const RUN_ID = 'a'.repeat(32);
 const VERSION = 'test-version';
+const OPENED_AT = 1_800_000_000_000;
 /** @type {Array<() => Promise<void>>} */
 const cleanup = [];
 
@@ -33,13 +35,12 @@ async function fixture(options = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'repo-ops-health-watch-'));
   const state_dir = path.join(home, 'state');
   const marker_dir = path.join(home, 'worktrees');
-  const delivery = path.join(home, 'discord.log');
   fs.mkdirSync(path.join(home, 'bin'));
   fs.mkdirSync(marker_dir);
   fs.writeFileSync(
     path.join(home, 'bin', 'discord'),
     `#!/bin/sh
-printf '%s\\n' "$6" >> "$HOME/discord.log"
+${RECORD_DISCORD}
 ${options.discord_body ?? ''}
 `,
     { mode: 0o700 }
@@ -114,11 +115,14 @@ ${options.discord_body ?? ''}
         }
       );
     },
+    calls: () => opsCalls(home),
     alerts() {
-      if (!fs.existsSync(delivery)) {
-        return [];
-      }
-      return fs.readFileSync(delivery, 'utf8').trim().split('\n');
+      return opsCalls(home).map((args) => args[args.indexOf('-t') + 1]);
+    },
+    pushes() {
+      return opsCalls(home).filter(
+        (args) => args[3] === 'outage' && !args.includes('--silent')
+      );
     },
     state() {
       return JSON.parse(
@@ -483,23 +487,268 @@ for i in range(245):
   expect(all.at(-1).start_ms - all[4].start_ms).toBe(3600000);
 });
 
-test('opens one outage and reports the first recovery across process starts', async () => {
-  const env = await fixture();
-  env.respond(503, '{"ok":true}');
-
-  await env.run();
-  await env.run();
-  expect(env.alerts()).toEqual([]);
-  await env.run();
-  await env.run();
-  env.respond(200, '{"ok":true}');
-  await env.run();
-  await env.run();
-
-  expect(env.alerts()).toEqual([
-    'beads-ui 공유 서비스 장애',
-    'beads-ui 공유 서비스 복구'
+/**
+ * @param {Awaited<ReturnType<typeof fixture>>} env
+ * @param {number} at
+ * @param {number} [expected]
+ */
+async function checkAt(env, at, expected = 0) {
+  const result = await env.run([
+    '-c',
+    `
+import runpy, sys, time
+time.time_ns = lambda: ${at} * 1_000_000
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+`
   ]);
+  expect(result.status, result.stderr).toBe(expected);
+  return result;
+}
+
+/**
+ * @param {Awaited<ReturnType<typeof fixture>>} env
+ * @param {number} [at]
+ */
+async function openOutage(env, at = OPENED_AT) {
+  env.respond(503, '{"ok":true}');
+  const before = env.calls().length;
+  await checkAt(env, at - 30_000);
+  await checkAt(env, at - 15_000);
+  expect(env.calls()).toHaveLength(before);
+  await checkAt(env, at);
+  expect(env.calls()).toHaveLength(before + 1);
+  expect(env.calls().at(-1)).toContain('--silent');
+}
+
+test('pushes once after 120 seconds of confirmed outage and resets on the first recovery across starts', async () => {
+  const env = await fixture();
+  await checkAt(env, OPENED_AT - 45_000);
+  await openOutage(env);
+  expect(env.state().incident).toEqual({
+    opened_at: OPENED_AT,
+    notification_attempted_at: OPENED_AT,
+    sustained_attempted_at: null
+  });
+  expect(env.pushes()).toHaveLength(0);
+
+  for (const [seconds, pushes] of [
+    [119, 0],
+    [120, 1],
+    [240, 1]
+  ]) {
+    await checkAt(env, OPENED_AT + seconds * 1000);
+    expect(env.pushes()).toHaveLength(pushes);
+  }
+  expect(env.state().incident.sustained_attempted_at).toBe(OPENED_AT + 120_000);
+  env.respond(200, '{"ok":true}');
+  await checkAt(env, OPENED_AT + 250_000);
+  await checkAt(env, OPENED_AT + 260_000);
+  await openOutage(env, OPENED_AT + 300_000);
+  env.respond(200, '{"ok":true}');
+  await checkAt(env, OPENED_AT + 310_000);
+
+  const outage = ['--channel', 'ops', '--severity', 'outage'];
+  const label = ['-c', 'red', '-t', 'beads-ui 공유 서비스 장애'];
+  const initial = [
+    ...outage,
+    '--silent',
+    ...label,
+    expect.stringContaining('HTTP 503')
+  ];
+  const sustained = [
+    ...outage,
+    ...label,
+    expect.stringMatching(/120초[\s\S]*로그/)
+  ];
+  const recovery = [
+    '--channel',
+    'ops',
+    '--severity',
+    'recovery',
+    '-c',
+    'green',
+    '-t',
+    'beads-ui 공유 서비스 복구',
+    expect.stringContaining('ok=true')
+  ];
+  expect(env.calls()).toEqual([
+    initial,
+    sustained,
+    recovery,
+    initial,
+    recovery
+  ]);
+  expect(env.state()).toMatchObject({ failures: 0, incident: null });
+});
+
+test('sends only recovery for a healthy check exactly 120 seconds after opening', async () => {
+  const env = await fixture();
+  await openOutage(env);
+
+  env.respond(200, '{"ok":true}');
+  await checkAt(env, OPENED_AT + 120_000);
+
+  expect(env.calls().map((args) => args[3])).toEqual(['outage', 'recovery']);
+  expect(env.pushes()).toHaveLength(0);
+});
+
+test('keeps three short outages separate without a push', async () => {
+  const env = await fixture();
+
+  for (const at of [OPENED_AT, OPENED_AT + 180_000, OPENED_AT + 360_000]) {
+    await openOutage(env, at);
+    env.respond(200, '{"ok":true}');
+    await checkAt(env, at + 60_000);
+  }
+
+  expect(env.pushes()).toHaveLength(0);
+  expect(env.calls().map((args) => args[3])).toEqual([
+    'outage',
+    'recovery',
+    'outage',
+    'recovery',
+    'outage',
+    'recovery'
+  ]);
+});
+
+test('measures from opening even when the clock runs backwards', async () => {
+  const env = await fixture();
+  await openOutage(env);
+
+  await checkAt(env, OPENED_AT - 180_000);
+  await checkAt(env, OPENED_AT + 119_999);
+  expect(env.pushes()).toHaveLength(0);
+  await checkAt(env, OPENED_AT + 120_000);
+
+  expect(env.pushes()).toHaveLength(1);
+});
+
+test('defers the sustained push until a failure outside the planned restart', async () => {
+  const env = await fixture();
+  await openOutage(env);
+  await holdDeployLocks(env.marker_dir, RUN_ID);
+  env.markRestart({ started_at: OPENED_AT + 110_000 });
+
+  await checkAt(env, OPENED_AT + 125_000);
+  expect(env.calls()).toHaveLength(1);
+  env.markRestart({ started_at: OPENED_AT + 110_000, result: 'ok' });
+  await checkAt(env, OPENED_AT + 130_000);
+
+  expect(env.pushes()).toHaveLength(1);
+  expect(env.pushes()[0].at(-1)).toContain('130초');
+});
+
+test('isolates failed and healthy installation checks from an overdue outage', async () => {
+  const env = await fixture();
+  await openOutage(env);
+  const before = env.state();
+  fs.writeFileSync(
+    path.join(env.state_dir, 'check-request.json'),
+    JSON.stringify({
+      version: VERSION,
+      nonce: 'install',
+      expires_at: OPENED_AT + 200_000
+    })
+  );
+
+  await checkAt(env, OPENED_AT + 120_000, 1);
+  env.respond(200, '{"ok":true}');
+  await checkAt(env, OPENED_AT + 150_000);
+
+  expect(env.state()).toEqual(before);
+  expect(env.calls()).toHaveLength(1);
+  expect(
+    JSON.parse(
+      fs.readFileSync(path.join(env.state_dir, 'check-complete.json'), 'utf8')
+    )
+  ).toMatchObject({ nonce: 'install', ok: true });
+});
+
+test('only reports recovery for an open incident written before sustained pushes', async () => {
+  const env = await fixture();
+  await openOutage(env);
+  const state = env.state();
+  delete state.incident.sustained_attempted_at;
+  fs.writeFileSync(
+    path.join(env.state_dir, 'incident.json'),
+    JSON.stringify(state)
+  );
+
+  await checkAt(env, OPENED_AT + 300_000);
+  env.respond(200, '{"ok":true}');
+  await checkAt(env, OPENED_AT + 320_000);
+
+  expect(env.calls().map((args) => args[3])).toEqual(['outage', 'recovery']);
+  expect(env.pushes()).toHaveLength(0);
+});
+
+test.each([true, '0', 1.5])(
+  'rejects corrupt sustained attempt time %j',
+  async (value) => {
+    const env = await fixture();
+    await openOutage(env);
+    const state = env.state();
+    state.incident.sustained_attempted_at = value;
+    fs.writeFileSync(
+      path.join(env.state_dir, 'incident.json'),
+      JSON.stringify(state)
+    );
+
+    const result = await checkAt(env, OPENED_AT + 120_000, 1);
+
+    expect(result.stderr).toContain('invalid incident record');
+    expect(env.state()).toEqual(state);
+    expect(env.calls()).toHaveLength(1);
+  }
+);
+
+test('claims one sustained push across simultaneous failing checks', async () => {
+  const env = await fixture();
+  await openOutage(env);
+
+  await Promise.all([
+    checkAt(env, OPENED_AT + 120_000),
+    checkAt(env, OPENED_AT + 120_000)
+  ]);
+
+  expect(env.pushes()).toHaveLength(1);
+  expect(env.calls()).toHaveLength(2);
+});
+
+test('withholds the sustained push when its attempt cannot be saved', async () => {
+  const env = await fixture();
+  await openOutage(env);
+  fs.chmodSync(env.state_dir, 0o500);
+
+  try {
+    const result = await checkAt(env, OPENED_AT + 120_000, 1);
+
+    expect(result.stderr).toContain('health watch');
+    expect(env.calls()).toHaveLength(1);
+    expect(env.state().incident.sustained_attempted_at).toBeNull();
+  } finally {
+    fs.chmodSync(env.state_dir, 0o700);
+  }
+});
+
+test.each([
+  ['exit 9', 'notification tool exited 9'],
+  ['sleep 30', 'notification tool timed out after 10s']
+])('does not retry a sustained push after %s', async (command, warning) => {
+  const env = await fixture({
+    discord_body: `case " $* " in *" --silent "*) exit 0 ;; esac\n${command}`
+  });
+  await openOutage(env);
+
+  const result = await checkAt(env, OPENED_AT + 120_000);
+  await checkAt(env, OPENED_AT + 300_000);
+
+  expect(result.stderr).toContain(warning);
+  expect(env.state().incident.sustained_attempted_at).toBe(OPENED_AT + 120_000);
+  expect(env.pushes()).toHaveLength(1);
+  expect(env.calls()).toHaveLength(2);
 });
 
 test.each([

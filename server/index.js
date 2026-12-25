@@ -332,8 +332,12 @@ bindBalanceBroadcast();
 // holds, and a login moved off the default goes back once the default reset,
 // through the manual switch's own lock and switch path.
 const codex_switch_notifier = createNotifier({ getConfig });
-registerAgySwitchNotifier((message) => {
-  codex_switch_notifier.codexCreditNotice({ channel: 'ops', message });
+registerAgySwitchNotifier((message, severity) => {
+  codex_switch_notifier.codexCreditNotice({
+    channel: 'ops',
+    message,
+    severity
+  });
 });
 const run_codex_switch = createAccountSwitchRunner({ provider: 'codex' });
 const codex_active_return = createCodexActiveReturn({
@@ -364,8 +368,12 @@ const codex_active_return = createCodexActiveReturn({
       invalidateUsageCache: invalidateCodexUsageCache
     }),
   selectCandidate: selectCodexSwitchCandidate,
-  notify: (message) => {
-    codex_switch_notifier.codexCreditNotice({ channel: 'ops', message });
+  notify: (message, severity) => {
+    codex_switch_notifier.codexCreditNotice({
+      channel: 'ops',
+      message,
+      severity
+    });
   },
   exhausted_pct: CODEX_EXHAUSTED_WINDOW_PCT,
   log
@@ -406,8 +414,12 @@ const claude_active_return = createClaudeActiveReturn({
       runSwitch: run_claude_switch,
       invalidateUsageCache: invalidateClaudeUsageCache
     }),
-  notify: (message) => {
-    codex_switch_notifier.codexCreditNotice({ channel: 'ops', message });
+  notify: (message, severity) => {
+    codex_switch_notifier.codexCreditNotice({
+      channel: 'ops',
+      message,
+      severity
+    });
   },
   log
 });

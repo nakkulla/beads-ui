@@ -37,7 +37,7 @@
  * @typedef {'conflict'|'invalid_value'} CreditSetErrorCode
  * @typedef {{ ok: true, snapshot: CreditSnapshot }
  *   | { ok: false, code: CreditSetErrorCode, key?: string, message: string, snapshot: CreditSnapshot }} CreditSetResult
- * @typedef {{ channel: 'ops'|'alert', message: string }} CreditNotice
+ * @typedef {import('./worker/notify.js').CreditNotice} CreditNotice
  * @typedef {import('./routes/codex-usage.js').CreditObservation} CreditObservation
  */
 import nodeFs from 'node:fs';
@@ -424,6 +424,7 @@ export function createCodexCreditStore(options = {}) {
       entry.first_use_notified = true;
       notices.push({
         channel: 'ops',
+        severity: 'info',
         message: [
           `💳 Codex 크레딧 사용 시작 — ${label}`,
           '무슨 일 · 잔액이 줄어 오늘 처음으로 크레딧 사용을 확인했습니다.',

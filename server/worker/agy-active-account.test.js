@@ -175,7 +175,8 @@ test.each([false, true])(
             [
               expect.stringContaining(
                 '무슨 일 · 검토에 사용한 계정의 사용 한도가 확인됐습니다.'
-              )
+              ),
+              'info'
             ]
           ]
     );
@@ -377,7 +378,8 @@ test('notifies the registered listener when an idle agy account crosses its thre
       '무슨 일 · 기존 계정의 사용량이 전환 기준에 닿았습니다(5시간 90%).',
       '영향 · 새 실행에 쓸 계정을 바꿨고 요청한 모델을 쓸 수 있는지는 확인 중입니다.',
       '할 일 · 없음. 시스템이 전환된 계정의 모델과 사용 여유를 확인합니다.'
-    ].join('\n')
+    ].join('\n'),
+    'info'
   );
 });
 
@@ -401,7 +403,8 @@ test('explains the lower weekly usage that triggered login balancing', async () 
       '무슨 일 · 주간 사용량이 더 낮은 계정을 확인해 전환했습니다.',
       '영향 · 새로 시작하는 실행부터 전환된 계정을 사용합니다.',
       '할 일 · 없음'
-    ].join('\n')
+    ].join('\n'),
+    'info'
   );
 });
 
@@ -691,7 +694,8 @@ describe('agy active account policy', () => {
         '무슨 일 · 기본 계정에서 다시 사용할 수 있는 여유를 확인했습니다.',
         '영향 · 새 실행에 쓸 계정을 바꿨고 요청한 모델을 쓸 수 있는지는 확인 중입니다.',
         '할 일 · 없음. 시스템이 전환된 계정의 모델과 사용 여유를 확인합니다.'
-      ].join('\n')
+      ].join('\n'),
+      'info'
     );
   });
 });

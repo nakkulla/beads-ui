@@ -87,19 +87,32 @@ const TITLE = {
   github_head_unreadable: `${SENDER} ⏸️ GitHub 확인 실패 보류`
 };
 
+const OPS_SEVERITIES = /** @type {const} */ ([
+  'warning',
+  'info',
+  'failure',
+  'outage',
+  'recovery'
+]);
+
 /**
- * @typedef {Object} Route
- * @property {'worker'|'ops'|'log'} to - `worker` is `#beads-worker`. `ops`
- * holds waits that end by themselves and `log` what is already over; neither
- * ever rings.
- * @property {boolean} mention
+ * @typedef {typeof OPS_SEVERITIES[number]} OpsSeverity
+ * @typedef {{ channel: 'ops', severity: OpsSeverity, message: string }
+ *   | { channel: 'alert', severity?: never, message: string }} CreditNotice
+ */
+
+/**
+ * `ops` holds waits that end by themselves and `log` what is already over.
+ *
+ * @typedef {{ to: 'worker'|'log', mention: boolean }
+ *   | { to: 'ops', severity: OpsSeverity, mention: false }} Route
  */
 /** @type {Route} */
 const RING = { to: 'worker', mention: true };
 /** @type {Route} */
 const QUIET = { to: 'worker', mention: false };
 /** @type {Route} */
-const UPKEEP = { to: 'ops', mention: false };
+const UPKEEP = { to: 'ops', severity: 'warning', mention: false };
 /** @type {Route} */
 const HISTORY = { to: 'log', mention: false };
 
@@ -790,7 +803,7 @@ function failureConversationLine(conversation, options) {
  *   factWaitConfirmed: (row: import('./human-wait-store.js').HumanWaitRecord) => Promise<boolean>,
  *   externalWaitCompleted: (input: { bead_id: string, headline: string, repo: string, session?: { label: string, resume_command: string }|null, session_owned?: boolean }) => Promise<boolean>,
  *   sessionInquiryCreated: (input: SessionInquiryCreatedInput) => Promise<boolean>,
- *   codexCreditNotice: (input: { channel: 'ops'|'alert', message: string }) => boolean,
+ *   codexCreditNotice: (input: CreditNotice) => boolean,
  *   postNotice: (input: { name: string, text: string, mention?: boolean, bead_id?: string }) => Promise<boolean>,
  *   canRevise: () => boolean,
  *   reviseNotice: (name: string, text: string) => Promise<boolean>
@@ -892,19 +905,23 @@ export function createNotifier(deps) {
    * which returns the number a later edit needs; any other configured command
    * takes `-q` instead and returns none.
    *
-   * @param {Route['to']} to
+   * @param {Route} route
    * @param {string} message
    * @param {boolean} mention
    * @returns {Promise<MessageRef|boolean|null>} Falsy when the outcome is
    * unknown.
    */
-  async function deliver(to, message, mention) {
+  async function deliver(route, message, mention) {
     const cmd = resolveCmd();
     if (!cmd) {
       return null;
     }
-    if (to !== 'worker') {
-      return send([...cmd, '--channel', to], message);
+    if (route.to !== 'worker') {
+      const args = [...cmd, '--channel', route.to];
+      if (route.to === 'ops') {
+        args.push('--severity', route.severity);
+      }
+      return send(args, message);
     }
     if (mention) {
       return send(cmd, message);
@@ -954,7 +971,7 @@ export function createNotifier(deps) {
    */
   async function announce(event, post, build) {
     const { bead_id = null, name = null } = post;
-    const { to, mention } = ROUTES[event];
+    const route = ROUTES[event];
     try {
       if (resolveCmd() === null) {
         if (name !== null) {
@@ -971,7 +988,8 @@ export function createNotifier(deps) {
         ...lines,
         ...(thread_url ? [`스레드: ${thread_url}`] : [])
       ].join('\n');
-      const leave = () => deliver(to, message, post.mention ?? mention);
+      const leave = () =>
+        deliver(route, message, post.mention ?? route.mention);
       return name !== null && deps.notices
         ? await deps.notices.once(name, leave)
         : !!(await leave());
@@ -2039,12 +2057,19 @@ export function createNotifier(deps) {
     // last argument like every other push.
     codexCreditNotice(input) {
       try {
-        const cmd = resolveCmd();
-        if (!cmd) {
-          return false;
+        const args = ['--channel'];
+        if (input.channel === 'alert') {
+          args.push('alert');
+        } else {
+          const { severity } = input;
+          if (!OPS_SEVERITIES.includes(severity)) {
+            log('codexCreditNotice: missing or invalid ops severity');
+            return false;
+          }
+          args.push('ops', '--severity', severity);
         }
-        const channel = input.channel === 'alert' ? 'alert' : 'ops';
-        return send([...cmd, '--channel', channel], String(input.message));
+        const cmd = resolveCmd();
+        return cmd !== null && send([...cmd, ...args], String(input.message));
       } catch (err) {
         log('codexCreditNotice failed: %o', err);
         return false;

@@ -13,6 +13,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { resolveRepoOps } from '../../server/worker/repo-ops-resolver.js';
+import { RECORD_DISCORD, opsCalls } from '../../test/ops-sender.js';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 
 // This file drives REAL child processes (git, a shell, node), so its wall time
@@ -102,7 +103,7 @@ function fixture(options = {}) {
   if (options.discord !== false) {
     fs.writeFileSync(
       path.join(home, 'bin', 'discord'),
-      `#!/bin/sh\nprintf 'discord %s\\n' "$1 $2" >> "$CALL_LOG"\n${options.discord_body || ''}\n`,
+      `#!/bin/sh\n${RECORD_DISCORD}\nprintf 'discord %s\\n' "$1 $2" >> "$CALL_LOG"\n${options.discord_body || ''}\n`,
       'utf8'
     );
     fs.chmodSync(path.join(home, 'bin', 'discord'), 0o755);
@@ -110,6 +111,21 @@ function fixture(options = {}) {
 
   return { root, repo, bin, log, home };
 }
+
+test('rejects an ungraded direct ops call in the sender contract', () => {
+  const env = fixture();
+
+  const result = spawnSync(
+    path.join(env.home, 'bin', 'discord'),
+    ['--channel', 'ops', 'body'],
+    {
+      env: { ...process.env, HOME: env.home, CALL_LOG: env.log }
+    }
+  );
+
+  expect(result.status).toBe(0);
+  expect(() => opsCalls(env.home)).toThrow('--severity');
+});
 
 /**
  * @param {ReturnType<typeof fixture>} env
@@ -122,6 +138,8 @@ function run(env, overrides = {}) {
     encoding: 'utf8',
     env: {
       ...process.env,
+      // The suite reruns a failed file alone with this set to 1.
+      VITEST_MAX_WORKERS: undefined,
       ...overrides.progress,
       PATH: `${env.bin}${path.delimiter}${process.env.PATH}`,
       HOME: env.home,
@@ -263,9 +281,11 @@ fi`
     });
     fs.writeFileSync(
       path.join(env.repo, 'a.test.js'),
+      // Vitest can drop an update whose throttle timer fires at exactly 100ms
+      // until the next event. Finish each test outside that window.
       `${WAIT_FOR_PROGRESS}
-       test('first', () => {});
-       test('second', () => waitFor(6), 10000);
+       test('first', () => delay(250));
+       test('second', async () => { await waitFor(6); await delay(250); }, 10000);
        afterAll(() => waitFor(7), 10000);`
     );
 
@@ -368,6 +388,7 @@ exec "$@"
         cwd: env.repo,
         env: {
           ...process.env,
+          VITEST_MAX_WORKERS: undefined,
           PATH: `${env.bin}:${process.env.PATH}`,
           HOME: env.home,
           CALL_LOG: env.log
@@ -523,7 +544,7 @@ exec "$@"
   });
 
   test('warns on ADR index drift a change outside docs/adr did not make', () => {
-    const env = fixture({ discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"' });
+    const env = fixture({ discord_body: 'printf "%s\\n" "$9" >> "$CALL_LOG"' });
     writeIndexDrift(env.repo);
     commitAll(env.repo);
     fs.writeFileSync(path.join(env.repo, 'unrelated.js'), 'export {};\n');
@@ -535,6 +556,19 @@ exec "$@"
       'repo-ops verify: warn: adr-index: ADR index drift check failed'
     );
     expect(result.stdout).toContain('repo-ops verify ok: base=main');
+    expect(opsCalls(env.home)).toEqual([
+      [
+        '--channel',
+        'ops',
+        '--severity',
+        'warning',
+        '-c',
+        'yellow',
+        '-t',
+        '⚠️ beads-ui 머지 전 검증 경고',
+        expect.any(String)
+      ]
+    ]);
     expect(calls(env)).toEqual([
       'npm ci',
       'npm run tsc',
@@ -593,7 +627,7 @@ exec "$@"
   });
 
   test('warns on ADR index drift when the changed paths are unreadable', () => {
-    const env = fixture({ discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"' });
+    const env = fixture({ discord_body: 'printf "%s\\n" "$9" >> "$CALL_LOG"' });
     writeIndexDrift(env.repo);
 
     const result = run(env);
@@ -657,7 +691,7 @@ exec "$@"
   printf 'warnings: 1 (retried=1 baseline=0 advisory=0)\\n'
   printf 'warning: ${RETRIED}\\nwarning: ${ADVISORY}\\nwarning: ${ADVISORY}\\n'
 fi`,
-      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+      discord_body: 'printf "%s\\n" "$9" >> "$CALL_LOG"'
     });
 
     const result = run(env, { progress });
@@ -682,7 +716,7 @@ fi`,
       npm_body: `if [ "$1" = test ]; then
   for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "warning: retried: $i"; done
 fi`,
-      discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"'
+      discord_body: 'printf "%s\\n" "$9" >> "$CALL_LOG"'
     });
 
     const result = run(env);

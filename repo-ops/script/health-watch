@@ -26,6 +26,7 @@ HEALTH_TIMEOUT = "health request timed out"
 NOTIFY_SECONDS = 10
 RESTART_GRACE_MS = 90_000
 OUTAGE_THRESHOLD = 3
+SUSTAINED_OUTAGE_MS = 120_000
 REQUEST_FILE = "check-request.json"
 COMPLETION_FILE = "check-complete.json"
 JOURNAL_LIMIT = 1 << 20
@@ -282,6 +283,8 @@ def read_incident(path):
                 or not isinstance(incident, dict)
                 or type(incident.get("opened_at")) is not int
                 or type(incident.get("notification_attempted_at")) is not int
+                or (incident.get("sustained_attempted_at") is not None
+                    and type(incident["sustained_attempted_at"]) is not int)
             )
         )
     ):
@@ -301,13 +304,16 @@ def notification_tool():
     return tool
 
 
-def notify(title, color, message):
+def notify(severity, title, color, message, *, silent=False):
     tool = notification_tool()
     if tool is None:
         return
+    args = [tool, "--channel", "ops", "--severity", severity]
+    if silent:
+        args.append("--silent")
     try:
         with subprocess.Popen(
-            [tool, "--channel", "ops", "-c", color, "-t", title, message],
+            [*args, "-c", color, "-t", title, message],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         ) as process:
@@ -361,8 +367,8 @@ def watch(state_dir, url, marker_dir, version):
                 "checked_at": observed_at, "ok": healthy, "reason": reason,
             })
             return 0 if healthy else 1
+        incident = state["incident"]
         if healthy:
-            incident = state["incident"]
             if incident:
                 state["incident"] = None
                 state["last_recovery"] = {
@@ -374,19 +380,31 @@ def watch(state_dir, url, marker_dir, version):
                 state["failures"] = 0
                 write_json(incident_file, state)
             if incident:
-                notify("beads-ui 공유 서비스 복구", "green",
+                notify("recovery", "beads-ui 공유 서비스 복구", "green",
                        "장애 뒤 첫 정상 점검에서 /healthz가 HTTP 200과 ok=true를 반환했습니다.")
-        elif not state["incident"] and not planned_restart(marker_dir, observed_at):
+        elif planned_restart(marker_dir, observed_at):
+            return 0
+        elif incident is None:
             state["failures"] += 1
             if state["failures"] == OUTAGE_THRESHOLD:
                 state["incident"] = {
                     "opened_at": observed_at,
                     "notification_attempted_at": observed_at,
+                    "sustained_attempted_at": None,
                 }
             write_json(incident_file, state)
             if state["incident"]:
-                notify("beads-ui 공유 서비스 장애", "red",
+                notify("outage", "beads-ui 공유 서비스 장애", "red",
                        f"/healthz 점검이 3회 연속 실패했습니다. 마지막 결과 · {reason}\n"
+                       "공유 서비스의 실행 상태와 서버 로그를 확인하세요.", silent=True)
+        # Older watchers already pushed on opening. Only an explicit null is pending.
+        elif "sustained_attempted_at" in incident and incident["sustained_attempted_at"] is None:
+            elapsed = observed_at - incident["opened_at"]
+            if elapsed >= SUSTAINED_OUTAGE_MS:
+                incident["sustained_attempted_at"] = observed_at
+                write_json(incident_file, state)
+                notify("outage", "beads-ui 공유 서비스 장애", "red",
+                       f"장애가 {elapsed // 1000}초 동안 지속됐습니다. /healthz 마지막 결과 · {reason}\n"
                        "공유 서비스의 실행 상태와 서버 로그를 확인하세요.")
     return 0
 
