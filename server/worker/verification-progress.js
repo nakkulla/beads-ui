@@ -4,9 +4,9 @@
  */
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { lastAttemptOutput, scanBoundaryLines } from './repo-operation-log.js';
+import { defaultStateHome } from './state-paths.js';
 import { digest, privateBytes, privateRecord } from './verification-queue.js';
 import { validWorkerDecision, workerDecision } from './work-recovery-policy.js';
 
@@ -15,8 +15,7 @@ import { validWorkerDecision, workerDecision } from './work-recovery-policy.js';
  * @param {string} operation_id
  */
 export function verificationProgressFile(pin, operation_id) {
-  const state =
-    process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
+  const state = process.env.XDG_STATE_HOME || defaultStateHome();
   return path.join(
     state,
     'bdui',

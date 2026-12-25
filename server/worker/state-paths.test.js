@@ -1,6 +1,14 @@
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi
+} from 'vitest';
 import {
   attemptPromptPath,
   attemptRecordPath,
@@ -25,6 +33,7 @@ import {
   repoOperationArchivePath,
   retentionPolicyPath,
   sessionLogPath,
+  stateHome,
   timingSettingsFilePath,
   usageReceiptInboxDir,
   workspaceSlug,
@@ -54,6 +63,34 @@ let saved_xdg;
 beforeEach(() => {
   saved_xdg = process.env.XDG_STATE_HOME;
   process.env.XDG_STATE_HOME = '/state';
+});
+
+describe('stateHome', () => {
+  test.each([undefined, '', '  '])(
+    'avoids the real home under Vitest when XDG_STATE_HOME is %j',
+    (value) => {
+      if (value === undefined) {
+        delete process.env.XDG_STATE_HOME;
+      } else {
+        process.env.XDG_STATE_HOME = value;
+      }
+
+      const result = stateHome();
+
+      expect(result).toBe(path.join(os.tmpdir(), 'bdui-test-no-state'));
+    }
+  );
+
+  test('uses XDG_STATE_HOME outside Vitest when it has a value', () => {
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    vi.stubEnv('VITEST', undefined);
+
+    const result = stateHome();
+
+    expect(result).toBe('/state');
+  });
 });
 
 describe('usageReceiptInboxDir', () => {
@@ -119,7 +156,11 @@ describe('guardHookDir', () => {
     );
   });
 
-  test('falls back to the XDG default when the env var is unset', () => {
+  test('falls back to the XDG default outside Vitest when the env var is unset', () => {
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    vi.stubEnv('VITEST', undefined);
     delete process.env.XDG_STATE_HOME;
 
     expect(guardHookDir(WS, 'UI-1')).toBe(
