@@ -1,11 +1,10 @@
 /**
- * @import { TestModule, TestSpecification } from 'vitest/node'
+ * @import { TestCase, TestModule, TestSpecification } from 'vitest/node'
  */
-import { createHash } from 'node:crypto';
 import { writeSync } from 'node:fs';
 import process from 'node:process';
 import { savePrivate } from './verification-queue.js';
-import { ADVISORY } from './verification-rerun.js';
+import { ADVISORY, label, oneLine } from './verification-rerun.js';
 
 /**
  * Every error of one file with the test it belongs to. A failed hook or import
@@ -29,7 +28,36 @@ function moduleErrors(module) {
   );
 }
 
-/** Only the Vitest module result channel can refresh the idle timer. */
+/** @param {string} value */
+function testName(value) {
+  const name = oneLine(value);
+  // Count Unicode code points without splitting a surrogate pair.
+  const prefix = name.match(/^.{160}(?=.)/u);
+  return prefix ? prefix[0] + '…' : name;
+}
+
+/**
+ * Keep fd 3 separate from buffered console output. A queued module can
+ * stall during import, before Vitest announces its first suite.
+ *
+ * @param {'queued'|'test'|'end'} type
+ * @param {TestModule} module
+ * @param {TestCase} [test]
+ */
+function progress(type, module, test) {
+  try {
+    const event = {
+      type,
+      file: label({ file: module.moduleId }),
+      project: oneLine(module.project.name),
+      ...(test ? { id: test.id, name: testName(test.fullName) } : {})
+    };
+    writeSync(3, JSON.stringify(event) + '\n');
+  } catch {
+    // Losing the idle signal cannot change a test's result.
+  }
+}
+
 export default class VerificationReporter {
   constructor() {
     this.file = process.env.VERIFICATION_MODULES_FILE;
@@ -46,11 +74,19 @@ export default class VerificationReporter {
     this.total = specifications.length;
   }
 
-  /** @param {{id:string}} module */
-  onTestModuleEnd({ id }) {
-    if (typeof id === 'string' && id) {
-      writeSync(3, createHash('sha256').update(id).digest('hex') + '\n');
-    }
+  /** @param {TestModule} module */
+  onTestModuleQueued(module) {
+    progress('queued', module);
+  }
+
+  /** @param {TestCase} test */
+  onTestCaseResult(test) {
+    progress('test', test.module, test);
+  }
+
+  /** @param {TestModule} module */
+  onTestModuleEnd(module) {
+    progress('end', module);
   }
 
   /** @param {{content:string}} log */
