@@ -707,12 +707,14 @@ const RUNNER = path.resolve(
   import.meta.dirname,
   '../../scripts/run-verification.js'
 );
+const installed_features = fs.existsSync(INSTALLED)
+  ? JSON.parse(
+      execFileSync(INSTALLED, ['capabilities', '--json'], { encoding: 'utf8' })
+    ).features
+  : [];
 const rounds_supported =
-  fs.existsSync(REPAIR) &&
-  fs.existsSync(INSTALLED) &&
-  JSON.parse(
-    execFileSync(INSTALLED, ['capabilities', '--json'], { encoding: 'utf8' })
-  ).features.includes('worker-progress-v1');
+  fs.existsSync(REPAIR) && installed_features.includes('worker-progress-v1');
+const stopped_supported = installed_features.includes('stopped-check-v1');
 
 test.skipIf(!rounds_supported)(
   'worker_decision_roundtrip refreshes only the failed check on the same PR turn',
@@ -2107,6 +2109,141 @@ function exitRecords(directory) {
     );
 }
 
+/**
+ * Match the original capture to its own exit, including a shared execution.
+ *
+ * @param {string} directory
+ * @param {number} exit
+ */
+function checkEvidence(directory, exit) {
+  for (const file of fs.readdirSync(directory)) {
+    if (!file.endsWith('.exit')) {
+      continue;
+    }
+    const record = JSON.parse(
+      fs.readFileSync(path.join(directory, file), 'utf8')
+    );
+    if (record.exit === exit) {
+      const capture = path.join(directory, file.replace(/\.exit$/, '.capture'));
+      const sha256 = createHash('sha256')
+        .update(fs.readFileSync(capture))
+        .digest('hex');
+      expect(record.hash).toBe(sha256);
+      return { record, capture, sha256 };
+    }
+  }
+  throw new Error('missing original exit ' + exit);
+}
+
+/**
+ * Run Vitest with one seat. Only the launcher's 300s idle timer is shortened.
+ *
+ * @param {string} home
+ * @param {string} repo
+ * @param {string} source
+ */
+function progressSuite(home, repo, source) {
+  const clock = path.join(home, 'clock.mjs');
+  fs.writeFileSync(
+    clock,
+    'const original=globalThis.setTimeout;globalThis.setTimeout=(fn,ms,...args)=>original(fn,ms===300000?5000:ms,...args);'
+  );
+  fs.writeFileSync(
+    path.join(home, 'bin', 'vitest'),
+    `#!/bin/sh\nexec "${process.execPath}" "${VITEST}" "$@"\n`
+  );
+  fs.mkdirSync(path.join(repo, 'node_modules'));
+  fs.writeFileSync(
+    path.join(repo, 'vitest.config.mjs'),
+    "export default { test: { name: 'fixture', globals: true, testTimeout: 30000 } };\n"
+  );
+  fs.writeFileSync(path.join(repo, 'a.test.js'), source);
+  return {
+    VITEST_MAX_WORKERS: '1',
+    NODE_OPTIONS: '--import=' + pathToFileURL(clock).href
+  };
+}
+
+test('keeps one long Vitest file running while it reports finished tests', async () => {
+  const { home, repo, quick, check, host } = await isolated(
+    'beads-ui',
+    INSTALLED
+  );
+  const options = progressSuite(
+    home,
+    repo,
+    `import { setTimeout as delay } from 'node:timers/promises';
+     test('ready', () => {});
+     for (let i = 0; i < 7; i++) {
+       test('step ' + i, () => delay(900));
+     }`
+  );
+  const request = quick(1);
+
+  const exit = check(request, options);
+
+  expect(exit).toBe(0);
+  expect(await host.call('result', request)).toMatchObject({
+    state: 'finished',
+    granted: 1,
+    exit: 0
+  });
+  expect(exitRecords(host.directory)[0]).not.toHaveProperty('stopped');
+}, 30000);
+
+const HANG = 'new Promise(() => {})';
+test.each([
+  {
+    phase: 'loading',
+    source: `await ${HANG};`,
+    finished: 0,
+    last: null
+  },
+  {
+    phase: 'running a test',
+    source: `test('fails', () => { throw new Error('failed'); });
+             test.skip('skips', () => {});
+             test('끝\\n' + '🌿'.repeat(10000), () => {});
+             test('hangs', () => ${HANG});`,
+    finished: 3,
+    last: expect.stringMatching(/^끝 🌿+…$/u)
+  }
+])(
+  'records the file and finished tests when Vitest stalls while $phase',
+  async ({ source, finished, last }) => {
+    const { home, repo, host, quick, check } = await isolated(
+      'beads-ui',
+      INSTALLED
+    );
+    const options = progressSuite(home, repo, source);
+    const request = quick(1);
+
+    const exit = check(request, options);
+
+    expect(exit).toBe(124);
+    expect(await host.call('result', request)).toMatchObject({
+      state: 'finished',
+      exit: 124,
+      child_live: false
+    });
+    const { record, capture } = checkEvidence(host.directory, 124);
+    expect(record.stopped).toEqual({
+      limit_seconds: 300,
+      granted: 1,
+      unfinished: [{ file: 'a.test.js', project: 'fixture', finished, last }]
+    });
+    const lines = fs
+      .readFileSync(capture, 'utf8')
+      .split('\n')
+      .filter((line) => line.startsWith('verification: stopped'));
+    const name = record.stopped.unfinished[0].last;
+    expect(lines).toEqual([
+      `verification: stopped after 300s without a finished test (1 worker): [fixture] a.test.js (${finished} finished${name ? ', last: ' + name : ''})`
+    ]);
+  },
+  30000
+);
+
 test.each([
   ['passes', false, 0, 3],
   ['still fails', true, 1, 4]
@@ -2317,12 +2454,16 @@ test('settles a result recorded after its runner died', async () => {
  * @param {string} [attempt_id]
  * @param {boolean} [shared] - Approve the command as a shared execution runs it
  * @param {Record<string,unknown>} [overrides]
+ * @param {Awaited<ReturnType<typeof isolated>>} [fixture]
  */
-async function approvedCheck(attempt_id, shared = false, overrides = {}) {
-  const { home, repo, env, git, host, quick } = await isolated(
-    'beads-ui',
-    INSTALLED
-  );
+async function approvedCheck(
+  attempt_id,
+  shared = false,
+  overrides = {},
+  fixture
+) {
+  const { home, repo, env, git, host, quick } =
+    fixture ?? (await isolated('beads-ui', INSTALLED));
   git('commit', '--allow-empty', '-m', 'session change');
   const command = ['vitest', 'run'];
   const request = {
@@ -2380,12 +2521,17 @@ async function approvedCheck(attempt_id, shared = false, overrides = {}) {
     return JSON.parse(result.stdout);
   }
   const receipt = helper();
-  planVitest(home, repo, [{ exit: 0 }, { exit: 0 }]);
-  /** @param {NodeJS.ProcessEnv} [extra] */
-  function launch(extra = {}) {
+  if (!fixture) {
+    planVitest(home, repo, [{ exit: 0 }, { exit: 0 }]);
+  }
+  /**
+   * @param {NodeJS.ProcessEnv} [extra]
+   * @param {string} [file]
+   */
+  function launch(extra = {}, file = receipt.file) {
     return spawnSync(process.execPath, [RUNNER, 'test', ...command], {
       cwd: repo,
-      env: { ...owner_env, ...extra, VERIFICATION_QUEUE_FILE: receipt.file },
+      env: { ...owner_env, ...extra, VERIFICATION_QUEUE_FILE: file },
       encoding: 'utf8',
       timeout: 20000
     });
@@ -2395,6 +2541,7 @@ async function approvedCheck(attempt_id, shared = false, overrides = {}) {
     home,
     repo,
     host,
+    approved,
     launch,
     descriptor,
     helper,
@@ -2402,6 +2549,132 @@ async function approvedCheck(attempt_id, shared = false, overrides = {}) {
     env: owner_env
   };
 }
+
+test.skipIf(!stopped_supported).each(['headless', 'session'])(
+  'resumes a stopped %s check from its unfinished file after merging only the base',
+  async (lane) => {
+    const fixture = await isolated('beads-ui', INSTALLED);
+    const { home, repo, git, tip, host } = fixture;
+    const options = progressSuite(home, repo, `test('waits', () => ${HANG});`);
+    fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules/\n');
+    git('add', '.gitignore', 'vitest.config.mjs', 'a.test.js');
+    git('commit', '-m', 'base with a stalled test');
+    git('push', 'origin', 'HEAD:main');
+    git('checkout', '-b', 'worker');
+    const shared = lane === 'headless';
+    const { receipt, approved, helper, launch, env, descriptor } =
+      await approvedCheck(
+        shared ? 'attempt-round' : undefined,
+        shared,
+        {},
+        fixture
+      );
+    const { ticket, generation } = receipt;
+    /**
+     * @param {string} option
+     * @param {Record<string,unknown>} evidence
+     */
+    function submit(option, evidence) {
+      const file = path.join(home, option + '.json');
+      fs.writeFileSync(file, JSON.stringify(evidence), { mode: 0o600 });
+      return helper([option, file]);
+    }
+
+    const first = launch(options);
+    expect(first.status, first.stderr).toBe(124);
+    const { record, capture, sha256 } = checkEvidence(host.directory, 124);
+    expect(record.stopped?.unfinished).toHaveLength(1);
+    const failed_items = record.stopped.unfinished.map(
+      (/** @type {{file:string}} */ item) => item.file
+    );
+    const causes = { [failed_items[0]]: 'unresolved-promise' };
+    expect(
+      submit('--result', {
+        ticket,
+        generation,
+        command: approved,
+        candidate: descriptor.candidate,
+        exit: first.status,
+        capture,
+        sha256,
+        failed_items,
+        causes
+      })
+    ).toMatchObject({ action: 'failed' });
+    git('checkout', 'main');
+    fs.writeFileSync(
+      path.join(repo, 'a.test.js'),
+      "test('returns', () => {});\n"
+    );
+    git('add', 'a.test.js');
+    git('commit', '-m', 'resolve the stalled test on main');
+    git('push', 'origin', 'HEAD:main');
+    git('checkout', 'worker');
+    git('merge', '--no-edit', 'main');
+    const candidate = git('rev-parse', 'HEAD');
+    const command = [
+      process.execPath,
+      RUNNER,
+      'test',
+      'vitest',
+      'run',
+      ...failed_items
+    ];
+    const alone = spawnSync(command[0], command.slice(1), {
+      cwd: repo,
+      env: { ...env, ...options },
+      encoding: 'utf8',
+      timeout: 20000
+    });
+    expect(alone.status, alone.stdout + alone.stderr).toBe(0);
+    const related = path.join(home, 'related');
+    fs.writeFileSync(related, alone.stdout, { mode: 0o600 });
+    const next = submit('--repair', {
+      ticket,
+      generation,
+      failure_sha256: sha256,
+      cause: causes,
+      fix: 'merge-base',
+      candidate,
+      base_sha: tip(),
+      changed_paths: [],
+      affected_items: failed_items,
+      related: [
+        {
+          candidate,
+          command,
+          items: failed_items,
+          exit: alone.status,
+          capture: related,
+          sha256: createHash('sha256').update(alone.stdout).digest('hex')
+        }
+      ]
+    });
+    expect(next).toMatchObject({ action: 'run', ticket, generation: 2 });
+    const second = launch(options, next.file);
+
+    expect(second.status, second.stderr).toBe(0);
+    const passed = checkEvidence(host.directory, 0);
+    expect(
+      submit('--result', {
+        ticket,
+        generation: next.generation,
+        candidate,
+        command: approved,
+        exit: second.status,
+        capture: passed.capture,
+        sha256: passed.sha256
+      })
+    ).toMatchObject({ action: 'passed', ticket, generation: 2 });
+    expect(
+      await host.call('result', {
+        ...JSON.parse(fs.readFileSync(next.file, 'utf8')),
+        include_shared: shared
+      })
+    ).toMatchObject({ attempts: shared ? 0 : 2, used_attempts: 2 });
+  },
+  90000
+);
 
 test('runs the approved check of a direct session that names no Worker attempt', async () => {
   const { home, host, launch, descriptor } = await approvedCheck();
