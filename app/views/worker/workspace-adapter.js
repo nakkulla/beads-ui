@@ -555,7 +555,9 @@ export function createWorkspaceAdapter(options = {}) {
           : {}),
         // 같은 plan의 닫힌 이슈도 슬롯 5a 칩을 얻는다 (UI-ruwu §2): 목록 구독 항목이
         // 싣고 온 묶음이고, 없으면 키를 만들지 않는다.
-        ...(issue.plan_group ? { plan_group: issue.plan_group } : {})
+        ...(issue.plan_group ? { plan_group: issue.plan_group } : {}),
+        // 레인 밖에서 닫힌 이슈의 선행·후속 판정도 구독 항목이 싣고 온다 (UI-ntsg §5).
+        ...(issue.bead_origin ? { bead_origin: issue.bead_origin } : {})
       };
       /**
        * One 닫힘 행 whose origin is unknown (§5). 세션 배지도 `작업` 시간도 없다.

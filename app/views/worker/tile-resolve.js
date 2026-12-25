@@ -109,6 +109,30 @@ export function specAuthoringFields(targets, item) {
 }
 
 /**
+ * Project the small prerequisites a person has to queue (UI-ntsg §4) once for
+ * all card variants and both tabs: which of this card's own prerequisites are
+ * left out, and which work waits for this card to be queued.
+ *
+ * @param {import('../../../server/worker/spec-authoring.js').DirectPlacement[]} targets
+ * @param {{ id: string, root_dir: string }} item
+ * @returns {{ unplaced_prerequisites?: string[], placement_waiters?: string[] }}
+ */
+export function directPlacementFields(targets, item) {
+  const self = targets.find(
+    (target) => target.bead_id === item.id && target.root_dir === item.root_dir
+  );
+  const others = targets.filter((target) => target !== self);
+  return {
+    ...(others.length > 0
+      ? { unplaced_prerequisites: others.map((target) => target.bead_id) }
+      : {}),
+    ...(self
+      ? { placement_waiters: self.originals.map((entry) => entry.bead_id) }
+      : {})
+  };
+}
+
+/**
  * Why a session's transcript cannot be reached from this server, by locality.
  * `▤ 세션` and `[마무리]` say the same fact in the same words.
  *

@@ -165,7 +165,18 @@ const FIXTURES = [
         quick_fix_review: { state: 'reviewed', missing: [], digest: 'abc' }
       }
     }
-  ]
+  ],
+  [
+    '↩ 선행 beside 복잡',
+    {
+      labels: ['complex'],
+      complex_reason: 'hard_diagnosis',
+      chip_metadata: {},
+      workflow: { route: 'spec_backed' },
+      bead_origin: { kind: 'prerequisite', source_id: 'UI-src' }
+    }
+  ],
+  ['↩ 후속 alone', { bead_origin: { kind: 'followup', source_id: 'UI-src' } }]
 ];
 
 /**
@@ -270,6 +281,39 @@ describe('slot-1 attribute chips across lanes (UI-refs §4.1)', () => {
     for (const lane_hints of hints) {
       expect(lane_hints).toEqual(hints[0]);
     }
+  });
+
+  test.each([
+    ['prerequisite', '↩ 선행', 'UI-src 작업 중에 생긴 선행입니다'],
+    ['followup', '↩ 후속', 'UI-src 작업 중에 생긴 후속입니다']
+  ])(
+    'leads the group with what a %s is to its source, as plain text',
+    (kind, text, hint) => {
+      const hosts = Object.keys(LANES).map((lane) =>
+        draw(lane, {
+          labels: ['worker-ineligible'],
+          worker_ineligible: true,
+          bead_origin: { kind, source_id: 'UI-src' }
+        })
+      );
+
+      const first = hosts.map((host) => {
+        const chip = host.querySelector('.worker-attrs')?.firstElementChild;
+        return [chip?.tagName, chip?.textContent, chip?.getAttribute('title')];
+      });
+
+      expect(first).toEqual(hosts.map(() => ['SPAN', text, hint]));
+    }
+  );
+
+  test('draws no origin chip for a verdict it does not know', () => {
+    const hosts = Object.keys(LANES).map((lane) =>
+      draw(lane, { bead_origin: { kind: 'other', source_id: 'UI-src' } })
+    );
+
+    expect(hosts.map((host) => host.querySelector('.worker-attrs'))).toEqual(
+      hosts.map(() => null)
+    );
   });
 
   test('draws no attribute group on a Bead without attribute material', () => {

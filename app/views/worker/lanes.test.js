@@ -10015,3 +10015,115 @@ describe('wait detail parts for a failed tile (UI-lx9o §4.2)', () => {
     ).toBe(null);
   });
 });
+
+describe('prerequisites a person has to queue (UI-ntsg §4)', () => {
+  const PREDECESSORS = [
+    { id: 'UI-b', label: '⛓ UI-b', title: '선행 문장', openable: true },
+    { id: 'UI-c', label: '⛓ UI-c', title: '다른 선행', openable: true }
+  ];
+
+  /** @param {HTMLElement} card */
+  function predecessorChips(card) {
+    return Array.from(card.querySelectorAll('.worker-dep--pred'), (chip) => [
+      chip.textContent?.trim(),
+      chip.getAttribute('title')
+    ]);
+  }
+
+  test.each([
+    [
+      'candidate',
+      (/** @type {any} */ item) =>
+        renderCandidate({ ...item, lane: 'candidate' })
+    ],
+    [
+      'waiting',
+      (/** @type {any} */ item) =>
+        renderRow({ ...item, lane: 'queue', done: false })
+    ]
+  ])('marks only that prerequisite on a %s card', (_lane, draw) => {
+    const card = draw({
+      dependency_chips: { predecessors: PREDECESSORS },
+      unplaced_prerequisites: ['UI-b']
+    });
+
+    expect(predecessorChips(card)).toEqual([
+      ['⛓ UI-b 📥', '선행 문장\n대기열에 직접 올려야 합니다'],
+      ['⛓ UI-c', '다른 선행']
+    ]);
+  });
+
+  test('keeps the spec mark beside another prerequisite', () => {
+    const card = renderCandidate({
+      dependency_chips: { predecessors: PREDECESSORS },
+      unplaced_prerequisites: ['UI-b'],
+      spec_authoring_actions: [
+        {
+          bead_id: 'UI-c',
+          root_dir: '/repo',
+          expected_revision: 1,
+          live: false,
+          self: false,
+          session: null
+        }
+      ]
+    });
+
+    expect(predecessorChips(card).map(([label]) => label)).toEqual([
+      '⛓ UI-b 📥',
+      '⛓ UI-c ✍️'
+    ]);
+  });
+
+  test.each([
+    [['UI-a'], 'UI-a 작업이 기다림 · 대기열에 직접 올리세요'],
+    [['UI-a', 'UI-z'], 'UI-a, UI-z 작업이 기다림 · 대기열에 직접 올리세요']
+  ])('names the work that waits for the card: %j', (waiters, sentence) => {
+    const card = renderCandidate({ placement_waiters: waiters });
+
+    expect(
+      card.querySelector('.worker-card__reason')?.textContent?.trim()
+    ).toBe(sentence);
+    expect(
+      card.querySelector('.worker-card__foot .worker-card__place')
+    ).not.toBeNull();
+  });
+
+  test('draws one line when the placement reason of the follow-up comes too', () => {
+    const card = renderCandidate({
+      placement_waiters: ['UI-a'],
+      followup_placement: {
+        reason: '자동 배치 꺼짐 · 대기열에 직접 올리세요',
+        cancellable: false
+      }
+    });
+
+    expect(
+      Array.from(card.querySelectorAll('.worker-card__reason'), (line) =>
+        line.textContent?.trim()
+      )
+    ).toEqual(['UI-a 작업이 기다림 · 대기열에 직접 올리세요']);
+  });
+
+  test('keeps the placement reason of a follow-up nothing waits for', () => {
+    const card = renderCandidate({
+      followup_placement: {
+        reason: '자동 배치 꺼짐 · 대기열에 직접 올리세요',
+        cancellable: false
+      }
+    });
+
+    expect(
+      card.querySelector('.worker-card__reason')?.textContent?.trim()
+    ).toBe('자동 배치 꺼짐 · 대기열에 직접 올리세요');
+  });
+
+  test('draws neither mark nor line without material', () => {
+    const card = renderCandidate({
+      dependency_chips: { predecessors: PREDECESSORS }
+    });
+
+    expect(card.textContent).not.toContain('📥');
+    expect(card.querySelector('.worker-card__reason')).toBeNull();
+  });
+});

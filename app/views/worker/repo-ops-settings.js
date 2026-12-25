@@ -19,6 +19,7 @@ import {
 import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
 import { formatTimestampLocal } from '../../utils/relative-time.js';
 import { showToast } from '../../utils/toast.js';
+import { createQueueSwitch } from '../settings-dialog/queue-switch.js';
 import {
   hasRevision,
   lostReply
@@ -150,91 +151,25 @@ function endWord({ op, state }) {
  * @param {{transport?: (type:any,payload:any)=>Promise<any>, adopt:(root:string,queue:any)=>void, render:()=>void, pending?:Set<string>, canEdit?:(root:string)=>boolean}} options
  */
 export function createAutoResolveControl(options) {
-  /** @type {Set<string>} */
-  const pending = options.pending || new Set();
-  // A settings readback is partial. Never replace a subscription with it.
-  /** @type {Map<string,{revision:number,repo_ops_auto_resolve:boolean}>} */
-  const readbacks = new Map();
-
-  /**
-   * @param {string} root_dir
-   * @param {number} expected_revision
-   * @param {boolean} enabled
-   */
-  async function save(root_dir, expected_revision, enabled) {
-    if (!options.transport || pending.has(root_dir)) {
-      return;
-    }
-    pending.add(root_dir);
-    options.render();
-    try {
-      const response = await options
-        .transport('worker-queue-set-repo-ops-auto-resolve', {
-          root_dir,
-          expected_revision,
-          enabled
-        })
-        .catch((error) => {
-          if (!lostReply(error)) {
-            throw error;
-          }
-          return null;
-        });
-      if (response?.queue) {
-        options.adopt(root_dir, response.queue);
-        if (!response.applied) {
-          showToast('설정을 저장하지 못해 최신값을 불러왔습니다.', 'error');
-        }
-        return;
-      }
-      let settings = response?.queue_settings;
-      if (!settings) {
-        const result = await options.transport('get-session-defaults', {
-          root_dir,
-          with_queue: true,
-          with_revision: true
-        });
-        if (result?.root_dir === root_dir) {
-          settings = result.queue_settings;
-        }
-      }
-      if (
-        !hasRevision(settings) ||
-        settings.revision < expected_revision ||
-        typeof settings.repo_ops_auto_resolve !== 'boolean'
-      ) {
-        showToast('저장 결과 미확인 · 최신값을 확인하세요.', 'error');
-        return;
-      }
-      readbacks.set(root_dir, {
-        revision: settings.revision,
-        repo_ops_auto_resolve: settings.repo_ops_auto_resolve
-      });
-      if (settings.repo_ops_auto_resolve !== enabled) {
-        showToast('설정 변경이 확인되지 않아 최신값을 표시합니다.', 'error');
-      }
-    } catch {
-      showToast('자동 해소 세션 설정을 확인하지 못했습니다.', 'error');
-    } finally {
-      pending.delete(root_dir);
-      options.render();
-    }
-  }
+  const auto_resolve = createQueueSwitch({
+    ...options,
+    type: 'worker-queue-set-repo-ops-auto-resolve',
+    field: 'repo_ops_auto_resolve',
+    failed: '자동 해소 세션 설정을 확인하지 못했습니다.'
+  });
 
   /**
    * @param {string} root_dir
    * @param {any} queue
    */
   return function autoResolveTemplate(root_dir, queue) {
-    const readback = readbacks.get(root_dir);
-    const current =
-      readback && readback.revision > queue.revision ? readback : queue;
+    const current = auto_resolve.current(root_dir, queue);
     const disabled =
       !root_dir ||
       !options.transport ||
       !hasRevision(queue) ||
       options.canEdit?.(root_dir) === false ||
-      pending.has(root_dir);
+      auto_resolve.busy(root_dir);
     return html`<p class="ui-notice">
       <label class="worker-repo-drawer__hint">
         <input
@@ -244,7 +179,7 @@ export function createAutoResolveControl(options) {
           ?disabled=${disabled}
           @change=${(/** @type {Event} */ event) => {
             if (!disabled) {
-              void save(
+              void auto_resolve.save(
                 root_dir,
                 current.revision,
                 /** @type {HTMLInputElement} */ (event.target).checked

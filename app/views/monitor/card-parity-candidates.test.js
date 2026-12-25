@@ -9,7 +9,9 @@ import {
   drawBothTabs,
   fixture,
   getWorkerRuntime,
+  iso,
   makeAttempt,
+  overTheWire,
   partsOf,
   rawQueue,
   row,
@@ -773,5 +775,288 @@ describe('card parity between the Worker and Monitor tabs (UI-f2sy §10)', () =>
       ).not.toBeNull();
     }
     expect(partsOf(monitor_tile)).toEqual(partsOf(worker_tile));
+  });
+});
+
+describe('prerequisites and follow-ups found during other work (UI-ntsg)', () => {
+  const SOURCE = 'N-src';
+
+  /**
+   * @param {string} id
+   * @param {Record<string, any>} [patch]
+   */
+  function found(id, patch = {}) {
+    return row(id, {
+      dependencies: [
+        { issue_id: id, depends_on_id: SOURCE, type: 'discovered-from' }
+      ],
+      ...patch
+    });
+  }
+
+  /**
+   * @param {string} id
+   * @param {string[]} blockers
+   * @param {Record<string, any>} [patch]
+   */
+  function waitingFor(id, blockers, patch = {}) {
+    return row(id, {
+      dependencies: blockers.map((blocker) => ({
+        issue_id: id,
+        depends_on_id: blocker,
+        type: 'blocks'
+      })),
+      ...patch
+    });
+  }
+
+  /**
+   * @param {HTMLElement} mount
+   * @param {string} id
+   */
+  function cardOf(mount, id) {
+    return /** @type {HTMLElement} */ (cardsByBead(mount).get(id));
+  }
+
+  /** @param {HTMLElement} card */
+  function predecessorLabels(card) {
+    return Array.from(card.querySelectorAll('.worker-dep--pred'), (chip) =>
+      chip.textContent?.trim()
+    );
+  }
+
+  /** @param {string} id */
+  function admissionWait(id) {
+    return {
+      reason: 'prerequisite_unmet',
+      blockers: [{ id, rig: null, status: 'open' }]
+    };
+  }
+
+  test('says what each one is to its source in every lane of both tabs', async () => {
+    const closed_at = iso(NOW - HOUR);
+    fixture.extra_rows = [
+      waitingFor(SOURCE, ['N-queue', 'N-pr', 'N-closed']),
+      found('N-open'),
+      found('N-queue'),
+      found('N-run', { status: 'in_progress' }),
+      found('N-pr', { status: 'resolved' }),
+      found('N-done', { status: 'closed', closed_at }),
+      found('N-closed', { status: 'closed', closed_at }),
+      found('N-later', { status: 'deferred' })
+    ];
+    const raw = rawQueue();
+
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      queue: [...raw.queue, { bead_id: 'N-queue', added_at: NOW - HOUR }],
+      pr_wait: [...raw.pr_wait, { bead_id: 'N-pr', added_at: NOW - HOUR }],
+      done: [...raw.done, { bead_id: 'N-done', added_at: NOW - HOUR }],
+      attempts: {
+        ...raw.attempts,
+        'att-n': makeAttempt({
+          attempt_id: 'att-n',
+          bead_id: 'N-run',
+          status: 'running',
+          started_at: NOW - HOUR,
+          session_id: 'sid-n'
+        })
+      }
+    });
+
+    const expected = {
+      'N-open': '↩ 후속',
+      'N-queue': '↩ 선행',
+      'N-run': '↩ 후속',
+      'N-pr': '↩ 선행',
+      'N-done': '↩ 후속',
+      'N-closed': '↩ 선행',
+      'N-later': '↩ 후속'
+    };
+    for (const mount of [worker, monitor]) {
+      expect(
+        Object.fromEntries(
+          Object.keys(expected).map((id) => [
+            id,
+            cardOf(mount, id)
+              ?.querySelector('.worker-attrs')
+              ?.firstElementChild?.textContent?.trim()
+          ])
+        )
+      ).toEqual(expected);
+      expect(
+        cardOf(mount, SOURCE).querySelector('[data-bead-origin]')
+      ).toBeNull();
+    }
+  });
+
+  /** The original waits in the queue for one small prerequisite. */
+  const SMALL_WAIT = {
+    queue: [{ bead_id: 'N-src', added_at: NOW }],
+    admission: { 'N-src': admissionWait('N-small') },
+    direct_placement_notices: { 'N-small': { at: NOW - HOUR } }
+  };
+
+  test('asks a person to queue a small prerequisite on both cards of both tabs', async () => {
+    fixture.extra_rows = [waitingFor(SOURCE, ['N-small']), found('N-small')];
+
+    const { worker, monitor } = await drawBothTabs(undefined, SMALL_WAIT);
+
+    for (const mount of [worker, monitor]) {
+      const original = cardOf(mount, SOURCE);
+      expect(predecessorLabels(original)).toEqual(['⛓ N-small 📥']);
+      expect(
+        original.querySelector('.worker-dep--pred')?.getAttribute('title')
+      ).toContain('대기열에 직접 올려야 합니다');
+      const small = cardOf(mount, 'N-small');
+      expect(
+        small.querySelector('.worker-card__reason')?.textContent?.trim()
+      ).toBe('N-src 작업이 기다림 · 대기열에 직접 올리세요');
+      expect(small.querySelector('.worker-card__place')).not.toBeNull();
+    }
+    for (const id of [SOURCE, 'N-small']) {
+      expect(partsOf(cardOf(monitor, id))).toEqual(partsOf(cardOf(worker, id)));
+    }
+  });
+
+  test('takes both marks away when the snapshot stops carrying them', async () => {
+    fixture.extra_rows = [waitingFor(SOURCE, ['N-small']), found('N-small')];
+    const { worker, monitor, queueStore, pipelineStore } = await drawBothTabs(
+      undefined,
+      SMALL_WAIT
+    );
+    for (const mount of [worker, monitor]) {
+      expect(mount.textContent).toContain('📥');
+      expect(mount.textContent).toContain('작업이 기다림');
+    }
+
+    queueStore.setSnapshot({
+      root_dir: WS,
+      queue: overTheWire({ ...queueStore.get(), direct_placement: undefined })
+    });
+    pipelineStore.set(
+      overTheWire([
+        { ...pipelineStore.get()?.[0], direct_placement: undefined }
+      ]),
+      pipelineStore.getWorkspacesState()
+    );
+
+    for (const mount of [worker, monitor]) {
+      expect(predecessorLabels(cardOf(mount, SOURCE))).toEqual(['⛓ N-small']);
+      expect(cardOf(mount, 'N-small').textContent).not.toContain(
+        '작업이 기다림'
+      );
+    }
+  });
+
+  test.each(['queued', 'closed'])(
+    'draws neither mark once the prerequisite is %s',
+    async (state) => {
+      fixture.extra_rows = [
+        waitingFor(SOURCE, ['N-small']),
+        found(
+          'N-small',
+          state === 'closed'
+            ? { status: 'closed', closed_at: iso(NOW - HOUR) }
+            : {}
+        )
+      ];
+
+      const { worker, monitor } = await drawBothTabs(undefined, {
+        ...SMALL_WAIT,
+        queue: [
+          ...SMALL_WAIT.queue,
+          ...(state === 'queued' ? [{ bead_id: 'N-small', added_at: NOW }] : [])
+        ]
+      });
+
+      for (const mount of [worker, monitor]) {
+        expect(mount.textContent).not.toContain('📥');
+        expect(mount.textContent).not.toContain('작업이 기다림');
+      }
+    }
+  );
+
+  test('draws one line for a small prerequisite whose stopped parent left it out', async () => {
+    fixture.extra_rows = [waitingFor(SOURCE, ['N-small']), found('N-small')];
+
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      ...SMALL_WAIT,
+      attempts: {
+        parent: makeAttempt({
+          attempt_id: 'parent',
+          bead_id: SOURCE,
+          status: 'stopped'
+        })
+      }
+    });
+
+    for (const mount of [worker, monitor]) {
+      expect(
+        Array.from(
+          cardOf(mount, 'N-small').querySelectorAll('.worker-card__reason'),
+          (line) => line.textContent?.trim()
+        )
+      ).toEqual(['N-src 작업이 기다림 · 대기열에 직접 올리세요']);
+    }
+  });
+
+  test('shows a kept window what it waits for, the same on both tabs', async () => {
+    fixture.extra_rows = [
+      waitingFor(SOURCE, ['N-small', 'N-spec'], { status: 'in_progress' }),
+      found('N-small'),
+      found('N-spec', { metadata: { route: 'spec_backed' } })
+    ];
+    const raw = rawQueue();
+
+    const { worker, monitor } = await drawBothTabs(undefined, {
+      attempts: {
+        ...raw.attempts,
+        'att-kept': {
+          ...makeAttempt({
+            attempt_id: 'att-kept',
+            bead_id: SOURCE,
+            status: 'running',
+            started_at: NOW - HOUR,
+            session_id: 'sid-kept'
+          }),
+          transport: 'hub',
+          hub_phase: 'live',
+          continuity: {
+            phase: 'waiting',
+            slot: false,
+            reason: 'prerequisite',
+            wait: 'prerequisite',
+            stop_id: 'stop-1'
+          },
+          prerequisite_wait: {
+            stop_id: 'stop-1',
+            blockers: ['N-small', 'N-spec'].map((id) => ({
+              id,
+              rig: null,
+              status: 'open'
+            }))
+          }
+        }
+      },
+      direct_placement_notices: { 'N-small': { at: NOW - HOUR } }
+    });
+
+    for (const mount of [worker, monitor]) {
+      const tile = cardOf(mount, SOURCE);
+      expect(tile.classList.contains('rtile')).toBe(true);
+      expect(predecessorLabels(tile)).toEqual(['⛓ N-small 📥', '⛓ N-spec ✍️']);
+      expect(
+        Array.from(
+          tile.querySelectorAll('.worker-spec-authoring'),
+          (button) => [
+            button.textContent?.trim(),
+            button.getAttribute('data-bead-id')
+          ]
+        )
+      ).toEqual([['스펙 작성 세션', 'N-spec']]);
+    }
+    expect(partsOf(cardOf(monitor, SOURCE))).toEqual(
+      partsOf(cardOf(worker, SOURCE))
+    );
   });
 });
