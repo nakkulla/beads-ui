@@ -730,6 +730,139 @@ describe('the end of what a notice asks for (UI-n22x)', () => {
     });
   });
 
+  test('says nothing of a check before the merge that passed when the deployment stops later', async () => {
+    const { fields, service, closed, keys } = stoppedIssue();
+    const HEAD = '2'.repeat(40);
+    const after_merge = { ...fields };
+    const check = deployment({
+      kind: 'verify',
+      verify_stage: 'pre_merge',
+      verify_head_sha: HEAD,
+      verify_head_shas: [HEAD]
+    });
+    Object.assign(fields, {
+      cleanup_failed: {},
+      repo_operations: { check },
+      completion_intents: {
+        'UI-1': {
+          target_base: 'main',
+          phase: 'holding',
+          subject: {
+            role: 'root',
+            bead_id: 'UI-1',
+            pr_url: 'https://github.com/o/r/pull/1',
+            head_sha: HEAD,
+            base_sha: 'b'.repeat(40),
+            merged_sha: null
+          },
+          active_op: null,
+          terminal_reason: null,
+          hold: {
+            class: 'pre_merge_hold',
+            cause: 'verify_failure',
+            reason: 'script_failed',
+            summary: null,
+            operation_id: 'check',
+            log_path: null,
+            head_sha: HEAD,
+            base_sha: 'b'.repeat(40),
+            at: 5,
+            comment_at: 5
+          }
+        }
+      }
+    });
+    await service.notifier.hold({
+      bead_id: 'UI-1',
+      failure_class: '머지 전 검증 실패',
+      reason: 'script_failed'
+    });
+    fields.repo_operations.passed = deployment({
+      ...check,
+      attempt_id: 'run-2',
+      state: 'succeeded',
+      failure: null,
+      exit_code: 0,
+      retry_of: 'check',
+      force_request: 'person'
+    });
+    service.observe();
+    const [first] = closed();
+    delete fields.completion_intents;
+    Object.assign(fields, after_merge, {
+      repo_operations: {
+        ...fields.repo_operations,
+        ...after_merge.repo_operations
+      }
+    });
+
+    await service.notifier.needsHuman(FAILURE);
+
+    expect(first).toMatchObject({ reason: 'retried' });
+    expect(await service.actions(keys()[1])).toMatchObject({
+      state: 'open',
+      note: null
+    });
+  });
+
+  test('says nothing of a retry when the issue only went on from a question', async () => {
+    const { fields, service, closed, keys } = stoppedIssue();
+    const after_merge = { ...fields };
+    const attempt = {
+      attempt_id: 'UI-1-1',
+      bead_id: 'UI-1',
+      status: 'parked',
+      repo: ROOT,
+      cause_detail: { awaiting_user: 'pick' }
+    };
+    Object.assign(fields, {
+      cleanup_failed: {},
+      pr_wait: [],
+      repo_operations: {},
+      attempts: { 'UI-1-1': attempt }
+    });
+    await service.notifier.needsHuman({
+      bead_id: 'UI-1',
+      failure_class: '사용자 확인',
+      reason: 'pick'
+    });
+    fields.attempts['UI-1-1'] = { ...attempt, parked_resumed_at: 20 };
+    service.observe();
+    const [first] = closed();
+    Object.assign(fields, after_merge);
+
+    await service.notifier.needsHuman(FAILURE);
+
+    expect(first).toMatchObject({ reason: 'retried' });
+    expect(await service.actions(keys()[1])).toMatchObject({
+      state: 'open',
+      note: null
+    });
+  });
+
+  test('keeps an old notice open behind one that went to the channel alone', async () => {
+    const { service, open, closed, keys } = stoppedIssue();
+    await service.notifier.needsHuman(FAILURE);
+    const [older] = keys();
+    const data = saved();
+    const later = 'notice:UI-1:' + 'f'.repeat(16);
+    data.records[later] = {
+      ...data.records[older],
+      key: later,
+      owner: 'worker',
+      state: 'sent'
+    };
+    fs.writeFileSync(noticeOwnerPath(ROOT), JSON.stringify(data));
+    forgetMarks();
+    service.stop();
+    const restored = open();
+
+    restored.observe();
+
+    expect(closed()).toEqual([]);
+    expect(await restored.actions(older)).toMatchObject({ state: 'open' });
+  });
+
   test('asks who owns the issue only for what it could offer', async () => {
     const { fields, service, keys } = stoppedIssue();
     const ownerRefusal = vi.fn(async () => 'session_owned');

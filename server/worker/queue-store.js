@@ -25946,23 +25946,27 @@ export function createQueueStore(options = {}) {
                 continue;
               }
               const skip = next.auto_merge_skips[bead_id];
+              const reverify = review_hold
+                ? null
+                : interruptedReverify(next, bead_id, entry.head_sha);
               if (
                 skip?.head_sha === entry.head_sha &&
                 !revived &&
-                existing_intent.phase === 'gating' &&
+                (existing_intent.phase === 'gating' ||
+                  (existing_intent.phase === 'paused' &&
+                    !existing_intent.hold &&
+                    !reverify)) &&
                 !next.merge_queue.some((item) => item.bead_id === bead_id)
               ) {
                 // The exclusion of this very commit outlives the hold it stood
-                // beside (UI-n22x). Only a person merges it.
+                // beside, also when merging was off meanwhile (UI-n22x). Only a
+                // person merges it.
                 continue;
               }
               if (skip) {
                 delete next.auto_merge_skips[bead_id];
                 changed += 1;
               }
-              const reverify = review_hold
-                ? null
-                : interruptedReverify(next, bead_id, entry.head_sha);
               if (existing_intent.phase === 'paused') {
                 const enrollment = review_hold
                   ? {

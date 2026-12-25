@@ -25,7 +25,8 @@ import {
   DEPLOY_BLOB,
   LATER_SHA,
   VERIFY_BLOB,
-  createRepoForceFixture
+  createRepoForceFixture,
+  showEnd
 } from './force/force-repo-fixture.js';
 import { createHistoryFeed } from './history-feed.js';
 import {
@@ -4688,6 +4689,97 @@ describe('an action chosen in an issue thread (UI-n22x)', () => {
       outcome: 'replaced'
     });
     expect(issue.runs).toEqual([]);
+  });
+
+  test.each([
+    ['is over by the time it starts', true, null, 0],
+    ['starts', false, 'forced', 1]
+  ])(
+    'takes a conversation that is still open off the issue only when the retry %s',
+    async (_what, moves, settled_by, runs) => {
+      const issue = await haltedIssue('deploy', {
+        queue(fields) {
+          fields.interactive_sessions = {
+            [`${BEAD}:resolve`]: conversationRecord({ bead_id: BEAD })
+          };
+        }
+      });
+      const { store, workspace } = issue;
+      const looks = vi
+        .spyOn(issue.att.prActions, 'isInFlight')
+        .mockImplementation(() => {
+          // The Worker's own cleanup came in after the first look.
+          if (!moves || looks.mock.calls.length !== 2) {
+            return false;
+          }
+          store.recordCleanupFailure(workspace, {
+            bead_id: BEAD,
+            step: 'repo_operations',
+            reason: 'deploy_worktree_dirty',
+            deploy_operation_id: 'halted'
+          });
+          return true;
+        });
+      const data = issue.click('retry');
+
+      await issue.send(data);
+      const answer = await issue.settled(data);
+
+      expect(answer.accepted).toBe(!moves);
+      expect(issue.runs).toHaveLength(runs);
+      expect(
+        issue.queue().interactive_sessions[`${BEAD}:resolve`].settled_by
+      ).toBe(settled_by);
+    }
+  );
+
+  test.each([
+    [
+      'past a held deployment of the issue',
+      { state: 'running', execution_hold: 'deployment_unconfirmed' },
+      ['deploy']
+    ],
+    [
+      'after taking the issue off a check with a known end',
+      {
+        kind: 'verify',
+        script_path: 'repo-ops/script/verify',
+        script_blob_sha: VERIFY_BLOB,
+        state: 'running',
+        execution_hold: 'cleanup_unconfirmed'
+      },
+      ['deploy']
+    ]
+  ])('runs once %s and closes what was open', async (_what, held, runs) => {
+    const issue = await haltedIssue('deploy', {
+      queue(fields) {
+        fields.interactive_sessions = {
+          [`${BEAD}:resolve`]: conversationRecord({ bead_id: BEAD })
+        };
+        fields.repo_operations.held = {
+          ...fields.repo_operations.halted,
+          attempt_id: 'held-run',
+          hold_reason: 'timeout_exit_124',
+          exit_code: 124,
+          finished_at: null,
+          failure: null,
+          ...held
+        };
+      }
+    });
+    if ('kind' in held) {
+      showEnd(issue, 'held');
+    }
+    const data = issue.click('retry');
+
+    await issue.send(data);
+    const answer = await issue.settled(data);
+
+    expect(answer.accepted).toBe(true);
+    expect(issue.runs.map((run) => run.kind)).toEqual(runs);
+    expect(
+      issue.queue().interactive_sessions[`${BEAD}:resolve`].settled_by
+    ).toBe('forced');
   });
 
   describe('beside somebody else', () => {

@@ -841,14 +841,17 @@ export function createNoticeOwner(options) {
   }
 
   /**
-   * The last notice of the issue when that is not this one.
+   * The last notice of the issue when that is not this one. One that went to
+   * the channel alone is no new post in the thread.
    *
    * @param {Notice} row
    * @returns {Notice|null}
    */
   function laterThan(row) {
     const last = Object.values(ledger.records)
-      .filter((other) => other.bead_id === row.bead_id)
+      .filter(
+        (other) => other.bead_id === row.bead_id && other.owner !== 'worker'
+      )
       .at(-1);
     return last && last.key !== row.key ? last : null;
   }
@@ -914,12 +917,18 @@ export function createNoticeOwner(options) {
       .filter((row) => row.bead_id === bead_id && row.owner !== 'worker')
       .map((row) => ({ row, reason: outcomeOf(queue, row, { halt }) }));
     const last = ends.at(-1);
+    const after_retry =
+      queue &&
+      halt &&
+      last?.reason === 'retried' &&
+      asksForAction(last.row) &&
+      last.row.halt
+        ? afterRetry(queue, last.row.halt, halt)
+        : null;
     return {
       fields: {
         ...(halt ? { halt } : {}),
-        ...(halt && last?.reason === 'retried' && last.row.halt
-          ? { after_retry: afterRetry(last.row.halt, halt) }
-          : {})
+        ...(after_retry ? { after_retry } : {})
       },
       ends
     };

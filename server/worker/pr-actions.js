@@ -8284,13 +8284,15 @@ export function createPrActions(deps) {
    * (worker-force-api §3). `again` names the forced request that asked for the
    * stopped step itself once more, whatever stopped it; without it the row
    * goes on past the step whose result was just forced, and nothing is run a
-   * second time.
+   * second time. `prepare` is what the request sets aside first: nobody else
+   * acts on the Bead from the moment it was judged until the cleanup starts
+   * (UI-n22x).
    *
    * @param {string} bead_id
-   * @param {{ again?: string }} [options]
+   * @param {{ again?: string, prepare?: () => Promise<void> }} [options]
    * @returns {Promise<{ ok: boolean, pending?: boolean, step: string|null, reason: string|null, deploy_opted_out?: boolean }>}
    */
-  async function forceCleanup(bead_id, { again } = {}) {
+  async function forceCleanup(bead_id, { again, prepare } = {}) {
     if (!(await takeSlot(bead_id))) {
       return again
         ? { ok: false, step: null, reason: 'action_in_flight' }
@@ -8298,6 +8300,7 @@ export function createPrActions(deps) {
           { ok: true, pending: true, step: null, reason: null };
     }
     try {
+      await prepare?.();
       const queue = /** @type {Queue} */ (deps.store.snapshot(workspace));
       const row = queue.pr_wait.find((entry) => entry.bead_id === bead_id);
       if (!row) {

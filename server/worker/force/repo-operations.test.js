@@ -3321,6 +3321,27 @@ describe('a held commit whose check a person ran again (UI-n22x)', () => {
     }
   );
 
+  test('keeps its exclusion once merging is turned on again', async () => {
+    const skip = { head_sha: HEAD_SHA, reason: 'merge_conflict', at: 5 };
+    const made = heldPullRequest({
+      auto_merge: false,
+      intent: { phase: 'paused' },
+      queue: { auto_merge_skips: { 'UI-1': skip } }
+    });
+    await made.force(onOperation('check'), 'run');
+    await made.exit(0);
+    await pass(made);
+
+    made.store.toggleAutoMerge(made.workspace, {
+      expected_revision: made.queue().revision,
+      on: true
+    });
+    await pass(made);
+
+    expect(standing(made)).toMatchObject({ hold: null, queued: [] });
+    expect(made.queue().auto_merge_skips['UI-1']).toEqual(skip);
+  });
+
   test('leaves the hold and the verdict of a commit that came meanwhile alone', async () => {
     const made = heldPullRequest();
     await made.force(onOperation('check'), 'run');

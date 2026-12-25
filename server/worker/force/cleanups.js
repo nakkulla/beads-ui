@@ -57,7 +57,9 @@ export async function runCleanupAgain(ctx, run) {
       throw new ForceQueued(unconfirmed);
     }
   }
-  ctx.guard?.check();
+  if (ctx.guard) {
+    return retryHalted(ctx, run, bead_id, { held, undeployed });
+  }
   await clearDiscard(ctx, run, bead_id);
   await clearConversations(ctx, run, bead_id);
   for (const [operation_id, operation] of held) {
@@ -74,6 +76,42 @@ export async function runCleanupAgain(ctx, run) {
     await detachOperation(ctx, run, bead_id, operation_id, { repeats: true });
   }
   return continueCleanup(ctx, run, bead_id, { again: true });
+}
+
+/**
+ * The same for a click in an issue thread (UI-n22x). Its halt may be over by the
+ * time the retry starts, so an open conversation and the held records leave the
+ * issue only once the retry has it. An unfinished discard has turned the click
+ * away before.
+ *
+ * @param {ForceContext} ctx
+ * @param {ForceRun} run
+ * @param {string} bead_id
+ * @param {{ held: ReturnType<typeof heldOperations>, undeployed: boolean }} found
+ * @returns {Promise<'applied'|'started'>}
+ */
+async function retryHalted(ctx, run, bead_id, { held, undeployed }) {
+  const deploy = undeployed
+    ? -1
+    : held.findIndex(([, operation]) => operation.kind === 'deploy');
+  const others = (deploy < 0 ? held : held.slice(0, deploy)).filter(
+    ([, operation]) => operation.kind !== 'deploy'
+  );
+  async function setAside() {
+    await clearConversations(ctx, run, bead_id);
+    for (const [operation_id] of others) {
+      await detachOperation(ctx, run, bead_id, operation_id, { repeats: true });
+    }
+  }
+  if (deploy < 0) {
+    return continueCleanup(ctx, run, bead_id, {
+      again: true,
+      prepare: setAside
+    });
+  }
+  const outcome = await runAgain(ctx, run, held[deploy][0]);
+  await setAside();
+  return outcome;
 }
 
 /**

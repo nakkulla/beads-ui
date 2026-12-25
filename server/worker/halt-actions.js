@@ -36,7 +36,7 @@ import {
   FOREIGN_HANDOFF_NOTIFY_LABEL,
   foreignHandoffCauseOf
 } from './foreign-handoff.js';
-import { personRanAgain } from './halt-actions-rerun.js';
+import { passedPersonRerun, personRanAgain } from './halt-actions-rerun.js';
 import { publicLine } from './notify.js';
 import { heldForSeat } from './queue-store.js';
 import { retryTipOf } from './repo-operation-coordinator.js';
@@ -1194,13 +1194,31 @@ export const AFTER_RETRY = Object.freeze({
 });
 
 /**
- * How a halt that follows a retried one compares with it.
+ * How a halt that follows a retried one compares with it, or null when it is
+ * not the retry that stopped again: an attempt that waited for a person only
+ * went on, and a check before the merge that passed, or whose commit was
+ * replaced, has nothing to do with a later stop.
  *
+ * @param {Queue} queue
  * @param {Halt} before
  * @param {Halt} halt
- * @returns {'same'|'other'}
+ * @returns {'same'|'other'|null}
  */
-export function afterRetry(before, halt) {
+export function afterRetry(queue, before, halt) {
+  const { kind, operation_id, head_sha } = before;
+  const operations = queue.repo_operations;
+  const before_merge =
+    kind === 'verify_hold' ||
+    (kind === 'seat' &&
+      operations[operation_id ?? '']?.verify_stage === 'pre_merge');
+  if (
+    kind === 'stopped' ||
+    (before_merge &&
+      (halt.head_sha !== head_sha ||
+        passedPersonRerun(operations, before) !== null))
+  ) {
+    return null;
+  }
   return before.code === halt.code && before.cause === halt.cause
     ? 'same'
     : 'other';

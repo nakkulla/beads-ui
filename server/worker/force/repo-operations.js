@@ -182,12 +182,13 @@ export async function freeSlot(ctx, bead_id) {
 
 /**
  * Run a merged row's cleanup: past the step whose result was just forced, or
- * the stopped step itself once more when `again`.
+ * the stopped step itself once more when `again`. `prepare` runs inside the
+ * cleanup's own place, and the answer waits for it.
  *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
  * @param {string} bead_id
- * @param {{ again?: boolean }} [options]
+ * @param {{ again?: boolean, prepare?: () => Promise<void> }} [options]
  * @returns {Promise<'applied'|'started'>}
  */
 export async function continueCleanup(ctx, run, bead_id, options = {}) {
@@ -199,13 +200,21 @@ export async function continueCleanup(ctx, run, bead_id, options = {}) {
       await freeSlot(ctx, bead_id);
       // The cleanup takes the slot in this very turn.
       ctx.guard?.begin();
-      const result = await within(
-        prActionsOf(ctx).forceCleanup(
-          bead_id,
-          options.again ? { again: ctx.request.request_id } : {}
-        ),
-        ctx.answer_wait_ms
+      const { prepare } = options;
+      let ready = () => {};
+      const prepared = new Promise(
+        (/** @type {(value?: any) => void} */ resolve) => {
+          ready = resolve;
+        }
       );
+      const cleaning = prActionsOf(ctx).forceCleanup(bead_id, {
+        ...(options.again ? { again: ctx.request.request_id } : {}),
+        ...(prepare ? { prepare: () => prepare().then(ready) } : {})
+      });
+      if (prepare) {
+        await Promise.race([prepared, cleaning]);
+      }
+      const result = await within(cleaning, ctx.answer_wait_ms);
       if (options.again) {
         await sayUndeployed(ctx, run, bead_id, result, from);
       }
