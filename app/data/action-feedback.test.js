@@ -460,3 +460,86 @@ test('reads once after a missing acknowledgment and accepts a late reply without
   expect(refresh).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledTimes(1);
 });
+
+/** @param {string} reason */
+function requestMerge(reason) {
+  const feedback = createActionFeedback(
+    () => '/one',
+    () => true
+  );
+  const submit = feedback.wrap(async () => ({
+    applied: false,
+    conflict: false,
+    reason,
+    queue: { revision: 7 },
+    force: {
+      outcome: 'failed',
+      line: `실패 · check:pr · ${reason}`,
+      failure: { step: 'check:pr', reason },
+      waiting_for: null
+    }
+  }));
+  const button = document.createElement('button');
+  document.body.append(button);
+  button.onclick = () => {
+    void submit('worker-merge-direct', {
+      bead_id: 'a',
+      pr_number: 7,
+      pr_url: 'https://github.com/o/r/pull/7'
+    });
+  };
+  button.click();
+  return document.body;
+}
+
+test('answers [머지] on a draft with the way back and the PR link', async () => {
+  const host = requestMerge('pr_draft');
+
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const status = host.querySelector('[role=status]');
+  expect([
+    status?.firstChild?.textContent,
+    status?.querySelector('a')?.getAttribute('href')
+  ]).toEqual([
+    '초안 PR이라 병합하지 않았습니다. GitHub에서 초안을 풀면 다시 병합 대상이 됩니다',
+    'https://github.com/o/r/pull/7'
+  ]);
+});
+
+test('says in words that the last merge command has no known outcome', async () => {
+  const host = requestMerge('merge_call_unconfirmed');
+
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(host.querySelector('[role=status]')?.firstChild?.textContent).toBe(
+    '이전 병합 명령의 결과가 아직 확인되지 않아 새 명령을 보내지 않았습니다.'
+  );
+});
+
+test('says in words that [보관 해제] met another PR', async () => {
+  const feedback = createActionFeedback(
+    () => '/one',
+    () => true
+  );
+  const submit = feedback.wrap(async () => ({
+    applied: false,
+    conflict: false,
+    reason: 'target_changed'
+  }));
+  const button = document.createElement('button');
+  document.body.append(button);
+  button.onclick = () => {
+    void submit('worker-merge-shelve', { bead_id: 'a', on: false });
+  };
+
+  button.click();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(lineOf(document.body)).toBe(
+    'PR이 바뀌어 보관을 풀지 않았습니다. 카드의 PR을 확인한 뒤 다시 누르세요.'
+  );
+});

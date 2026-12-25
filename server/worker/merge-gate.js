@@ -19,6 +19,7 @@
  * @import { PrObservationEntry, VerifyObservation } from './pr-observations.js'
  * @import { GithubFailureClass } from './gh.js'
  */
+import { parsePrUrlStrict } from './foreign-target.js';
 import { GH_CALL_TIMEOUT_MS, classifyGithubFailure } from './gh.js';
 import { sharedMarked } from './shared-design.js';
 import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
@@ -96,7 +97,7 @@ import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
 /**
  * @typedef {Object} MergeGateVerdict
  * @property {boolean} enabled
- * @property {'eligible'|'mergeability'|'review'|'receipt'|'verify'|'undecidable'|'unobserved'|'merged'|'closed_unmerged'} tier
+ * @property {'eligible'|'pr_hold'|'mergeability'|'review'|'receipt'|'verify'|'undecidable'|'unobserved'|'merged'|'closed_unmerged'} tier
  * @property {string} gate_badge
  * @property {string} base_badge
  * @property {string|null} reason
@@ -110,6 +111,8 @@ export const GATE_BADGES = {
   verify_fail: '검증 실패',
   verify_pending: '검증 대기',
   blocked: '머지 불가',
+  pr_draft: '초안 PR',
+  merge_decision_pending: '병합 결정 대기',
   spec_id: '스펙 ID 누락',
   error: '관측 오류',
   unobserved: '관측 대기',
@@ -440,6 +443,145 @@ function mergeabilityReason(pr) {
 }
 
 /**
+ * Whether the user still has to decide the merge of one PR (UI-yvny §3), as its
+ * issue and the queue say it together.
+ *
+ * @typedef {Object} MergeDecision
+ * @property {boolean} pending
+ * @property {string|null} reason - What has to happen before the merge, in one
+ * line; null when the issue names nothing.
+ */
+
+/**
+ * Nobody has to decide, or a person just did: their [머지] on the PR IS the
+ * decision, and only the draft can still hold it.
+ *
+ * @type {Readonly<MergeDecision>}
+ */
+export const NO_DECISION_PENDING = Object.freeze({
+  pending: false,
+  reason: null
+});
+
+/**
+ * Whether two urls name one PR. GitHub ignores the case of owner and
+ * repository, and a session wrote one of them by hand.
+ *
+ * @param {unknown} a
+ * @param {unknown} b
+ * @returns {boolean}
+ */
+export function samePullRequest(a, b) {
+  const left = parsePrUrlStrict(a);
+  const right = parsePrUrlStrict(b);
+  return left && right
+    ? left.number === right.number &&
+        left.slug.toLowerCase() === right.slug.toLowerCase()
+    : typeof a === 'string' && a.length > 0 && a === b;
+}
+
+/**
+ * Read off an issue whether the user decides the merge of its PR. The key
+ * counts whatever its value is: taking an unknown one for none would let a
+ * merge out that nobody can take back.
+ *
+ * @param {Record<string, any>|null|undefined} issue
+ * @param {string} pr_url - The PR the issue has now.
+ * @param {import('./queue-store.js').MergeRelease|null|undefined} released - The
+ * PR a person already left to automatic merge.
+ * @returns {MergeDecision|null} Null when nobody read the issue.
+ */
+export function mergeDecisionOf(issue, pr_url, released) {
+  if (!issue || typeof issue !== 'object') {
+    return null;
+  }
+  const metadata = issue.metadata;
+  if (
+    !metadata ||
+    typeof metadata !== 'object' ||
+    !Object.hasOwn(metadata, 'merge_decision') ||
+    samePullRequest(released?.pr_url, pr_url)
+  ) {
+    return NO_DECISION_PENDING;
+  }
+  const { merge_decision_reason } = metadata;
+  return {
+    pending: true,
+    reason:
+      typeof merge_decision_reason === 'string'
+        ? merge_decision_reason.trim().split('\n')[0].trim() || null
+        : null
+  };
+}
+
+/**
+ * Why an open PR takes no merge work at all (UI-yvny §1), and whether it is a
+ * draft. It is a wait and not a failure: whoever meets it lets the PR go
+ * without an exclusion, and the next observation judges the PR afresh.
+ *
+ * @typedef {Object} PrHold
+ * @property {'pr_draft'|'merge_decision_pending'} reason
+ * @property {boolean} draft
+ */
+
+/** @type {ReadonlySet<string>} */
+const PR_HOLD_REASONS = new Set(['pr_draft', 'merge_decision_pending']);
+
+/**
+ * The one judgment of {@link PrHold}. Every consumer asks it ahead of the PR's
+ * mergeability, so a held PR that conflicts reaches no conflict resolution.
+ *
+ * @param {import('./gh.js').PrDetail|null|undefined} pr
+ * @param {MergeDecision|null|undefined} decision - Absent while the issue is
+ * unread, which holds nothing here: a caller about to act on the PR has to
+ * refuse that itself. {@link NO_DECISION_PENDING} for the merge of a person.
+ * @returns {PrHold|null}
+ */
+export function prHoldOf(pr, decision) {
+  if (pr?.state !== 'OPEN') {
+    return null;
+  }
+  const draft = pr.is_draft === true;
+  if (decision?.pending) {
+    return { reason: 'merge_decision_pending', draft };
+  }
+  return draft ? { reason: 'pr_draft', draft } : null;
+}
+
+/**
+ * Whether a refusal or a gate verdict stands on a {@link PrHold}.
+ *
+ * @param {unknown} reason
+ * @returns {boolean}
+ */
+export function isPrHoldReason(reason) {
+  return typeof reason === 'string' && PR_HOLD_REASONS.has(reason);
+}
+
+/**
+ * The gate verdict of a held PR. The base badge stays empty because consumers
+ * route on its conflict value.
+ *
+ * @param {PrHold} hold
+ * @returns {MergeGateVerdict}
+ */
+export function prHoldVerdict(hold) {
+  return verdict(false, 'pr_hold', GATE_BADGES[hold.reason], '', hold.reason);
+}
+
+/**
+ * The gate verdict of an open PR whose issue could not be read (UI-yvny §1):
+ * the user may decide its merge, so it waits for the next read before its
+ * conflict or its base starts any work. The badges stay empty as in
+ * {@link prHoldVerdict} and for an undetermined receipt.
+ *
+ * @returns {MergeGateVerdict}
+ */
+export function unreadIssueVerdict() {
+  return verdict(false, 'review', '', '', 'review_receipt_undetermined');
+}
+
+/**
  * @param {PrObservationEntry|null} entry
  * @param {MergeGateInput} input
  * @returns {MergeGateVerdict}
@@ -484,6 +626,11 @@ export function evaluateMergeGate(entry, input) {
       GATE_BADGES.closed,
       'pr_closed_unmerged'
     );
+  }
+
+  const hold = prHoldOf(pr, entry.merge_decision);
+  if (hold) {
+    return prHoldVerdict(hold);
   }
 
   const base_badge = baseBadge(pr);

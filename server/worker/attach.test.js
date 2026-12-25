@@ -4973,6 +4973,39 @@ describe('worker/attach external scan excludes worker-owned beads (UI-b8n8)', ()
     expect(runtime.externalPrs.list(WS).map((r) => r.bead_id)).toEqual(['S1']);
   });
 
+  test('shelves a session PR the user decides about as soon as it is registered, with nobody watching (UI-yvny §3)', async () => {
+    const runtime = createWorkerRuntime();
+    const prDetail = vi.fn();
+    const att = createWorkerAttachment(WS, {
+      runtime,
+      bd: {
+        ...fakeBd(),
+        readIssue: async () => ({
+          status: 'resolved',
+          metadata: { pr_url: PR_URL, merge_decision: 'user' }
+        }),
+        scanBeads: async () => ({
+          pr_rows: [{ bead_id: 'S1', pr_url: PR_URL }],
+          statuses: { S1: 'resolved' }
+        })
+      },
+      gh: { prDetail, repoSlug: async () => 'o/r' },
+      notify: { enabled: () => false, prWaitEntered: async () => {} },
+      worktree: fakeWorktree,
+      verify: okVerify,
+      spawn_impl: makeFixtureSpawn({ lines: [] })
+    });
+
+    await att.refreshExternalPrs();
+
+    await vi.waitFor(() =>
+      expect(runtime.queueStore.snapshot(WS).merge_shelved).toMatchObject({
+        S1: { source: 'merge_decision' }
+      })
+    );
+    expect(prDetail).not.toHaveBeenCalled();
+  });
+
   test('keeps a cancelled session PR out when its registry row returns at the same head', async () => {
     const runtime = getWorkerRuntime();
     const store = runtime.queueStore;
@@ -5059,7 +5092,8 @@ describe('worker/attach external scan excludes worker-owned beads (UI-b8n8)', ()
         base_ref: 'main'
       },
       session_base_sha: base_sha,
-      review_receipt: { state: 'missing', head_sha }
+      review_receipt: { state: 'missing', head_sha },
+      merge_decision: { pending: false, reason: null }
     });
 
     const result = att.autoMerge.enroll();

@@ -14,13 +14,14 @@ import { ForceFailure } from './run.js';
 
 /**
  * What no patch may touch: the ledger and the request records that tell a
- * resent request from a new one, the review conditions a person passed, and
- * the write counter the store owns.
+ * resent request from a new one, the review conditions a person passed, the PRs
+ * a person left to automatic merge, and the write counter the store owns.
  */
 export const PROTECTED_FIELDS = new Set([
   'force_patches',
   'force_requests',
   'review_waivers',
+  'merge_released',
   'revision'
 ]);
 

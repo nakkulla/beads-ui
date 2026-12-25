@@ -711,6 +711,17 @@ describe('runShell', () => {
     expect(stdin.writableEnded).toBe(true);
   });
 
+  test('reports the process it started', async () => {
+    const child = makeFakeProc('', '', 0);
+    child.pid = 4242;
+    mockedSpawn.mockReturnValueOnce(child);
+    const on_spawn = vi.fn();
+
+    await runShell('git', ['status'], { on_spawn });
+
+    expect(on_spawn).toHaveBeenCalledExactlyOnceWith(4242);
+  });
+
   test('leaves stdin untouched without an input option', async () => {
     const cp = /** @type {any} */ (new EventEmitter());
     cp.stdin = new PassThrough();

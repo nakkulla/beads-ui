@@ -22951,3 +22951,619 @@ describe('waits across serial lanes (UI-ua50)', () => {
     expect(lanesOf(store)[0]).toEqual(['UI-b', 'UI-a']);
   });
 });
+
+describe('merge commands sent without a known outcome (UI-yvny §4)', () => {
+  const HEAD = 'a'.repeat(40);
+  const NEXT_HEAD = 'c'.repeat(40);
+  const PR_URL = 'https://github.com/o/r/pull/7';
+  const MINUTE = 60_000;
+  const PIN = {
+    bead_id: 'UI-1',
+    pr_url: PR_URL,
+    pr_number: 7,
+    head_sha: HEAD,
+    target_base: 'main'
+  };
+  const SUBJECT = {
+    role: /** @type {const} */ ('root'),
+    bead_id: 'UI-1',
+    pr_url: PR_URL,
+    head_sha: HEAD,
+    base_sha: 'b'.repeat(40),
+    merged_sha: null
+  };
+  let now = 0;
+
+  beforeEach(() => {
+    now = 1000;
+  });
+
+  /** @param {Record<string, unknown>} [patch] */
+  function send(patch = {}) {
+    return {
+      request_id: 'request-1',
+      bead_id: 'UI-1',
+      pr_url: PR_URL,
+      head_sha: HEAD,
+      target_base: 'main',
+      turn_id: null,
+      sent_at: 1000,
+      deadline_at: 1000 + 30 * MINUTE,
+      process: null,
+      exit: null,
+      ...patch
+    };
+  }
+
+  const open = () => createQueueStore({ now: () => now });
+
+  /** One Worker PR in `pr_wait`. */
+  function waiting() {
+    const store = open();
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: 'att-1',
+        bead_id: 'UI-1',
+        target_base: 'main',
+        base_oid: 'b'.repeat(40)
+      }
+    });
+    store.moveToPrWait(WS, {
+      bead_id: 'UI-1',
+      attempt_id: 'att-1',
+      patch: { status: 'done' }
+    });
+    return store;
+  }
+
+  /** @param {ReturnType<typeof createQueueStore>} store */
+  const enroll = (store) =>
+    store.enqueueMergeAuto(WS, {
+      entries: [
+        {
+          bead_id: 'UI-1',
+          head_sha: HEAD,
+          completion: {
+            source_attempt_id: 'att-1',
+            target_base: 'main',
+            subject: SUBJECT
+          }
+        }
+      ]
+    });
+
+  /** The same PR as a queued completion root with auto-merge on. */
+  function rooted() {
+    const store = waiting();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    enroll(store);
+    return store;
+  }
+
+  /**
+   * @param {ReturnType<typeof createQueueStore>} store
+   * @param {Record<string, unknown>} [patch]
+   */
+  const settle = (store, patch = {}) =>
+    store.settleUnlandedMerge(WS, {
+      pr_url: PR_URL,
+      request_id: 'request-1',
+      head_sha: HEAD,
+      reason: 'pr_draft',
+      ...patch
+    });
+
+  test.each([false, true])(
+    'keeps the commit of a merge confirmed not landed out of the queue (restarted: %s)',
+    (restarted) => {
+      const store = rooted();
+      store.recordMergeSend(WS, send());
+      settle(store);
+      const next = restarted ? open() : store;
+
+      enroll(next);
+
+      expect(next.snapshot(WS)).toMatchObject({
+        merge_queue: [],
+        completion_intents: {
+          'UI-1': {
+            phase: 'needs_human',
+            terminal_reason: { reason: 'retry_exhausted:pr_draft' }
+          }
+        }
+      });
+    }
+  );
+
+  test('excludes the commit when the item has no completion intent', () => {
+    const store = waiting();
+    store.enqueueMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      entries: [{ bead_id: 'UI-1' }]
+    });
+    store.recordMergeSend(WS, send());
+
+    const ended = settle(store);
+
+    expect(ended.queue.merge_queue).toEqual([]);
+    expect(ended.queue.auto_merge_skips['UI-1']).toMatchObject({
+      head_sha: HEAD,
+      reason: 'retry_exhausted:pr_draft'
+    });
+  });
+
+  test('ends a forced merge, its send and its place in one write', () => {
+    const store = rooted();
+    const { authority_id } = store.forceDirectMerge(WS, PIN);
+    const authority = store.snapshot(WS).merge_queue[0].authority;
+    store.recordMergeSend(
+      WS,
+      send({ request_id: authority_id }),
+      /** @type {any} */ (authority)
+    );
+    const before = store.snapshot(WS);
+
+    const ended = settle(store, { request_id: authority_id });
+
+    expect(before.direct_merges?.['UI-1'].state).toBe('calling');
+    expect(ended.queue.revision).toBe(before.revision + 1);
+    expect(ended.queue).toMatchObject({
+      merge_queue: [],
+      direct_merges: { 'UI-1': { state: 'refused', reason: 'pr_draft' } },
+      completion_intents: { 'UI-1': { phase: 'needs_human' } }
+    });
+    expect(ended.queue.merge_sends?.[PR_URL]).toBeUndefined();
+  });
+
+  test('ends nothing for a commit pushed after the send', () => {
+    const store = rooted();
+    store.recordMergeSend(WS, send());
+
+    const ended = settle(store, { head_sha: NEXT_HEAD });
+
+    expect(ended.queue.merge_sends?.[PR_URL]).toBeUndefined();
+    expect(ended.queue.completion_intents['UI-1'].phase).toBe('gating');
+    expect(ended.queue.merge_queue).toHaveLength(1);
+  });
+
+  test('keeps the evidence and the first deadline of a send across a restart', () => {
+    const store = waiting();
+    store.recordMergeSend(WS, send());
+    store.noteMergeSend(WS, {
+      pr_url: PR_URL,
+      request_id: 'request-1',
+      process: { pid: 4242, started_at: 900 }
+    });
+    store.noteMergeSend(WS, {
+      pr_url: PR_URL,
+      request_id: 'request-1',
+      exit: { at: 2000, reason: 'merge_failed:unknown' }
+    });
+
+    const restored = open().snapshot(WS);
+
+    expect(restored.merge_sends?.[PR_URL]).toEqual(
+      send({
+        process: { pid: 4242, started_at: 900 },
+        exit: { at: 2000, reason: 'merge_failed:unknown' }
+      })
+    );
+  });
+
+  test('takes no second send of a PR while the first is open', () => {
+    const store = waiting();
+    store.recordMergeSend(WS, send());
+
+    const second = store.recordMergeSend(WS, send({ request_id: 'request-2' }));
+
+    expect(second.ok).toBe(false);
+    expect(second.queue.merge_sends?.[PR_URL].request_id).toBe('request-1');
+  });
+
+  test.each([
+    { name: 'before its deadline', at: 30 * MINUTE, sent: {}, pin: {} },
+    {
+      name: 'of another commit',
+      at: 31 * MINUTE,
+      sent: {},
+      pin: { head_sha: NEXT_HEAD }
+    },
+    {
+      name: 'on a shared turn',
+      at: 31 * MINUTE,
+      sent: { turn_id: 'turn-1' },
+      pin: {}
+    }
+  ])('refuses a new [머지] over an open send $name', ({ at, sent, pin }) => {
+    const store = waiting();
+    store.recordMergeSend(WS, send(sent));
+    now = at;
+
+    const clicked = store.forceDirectMerge(WS, { ...PIN, ...pin });
+
+    expect(clicked).toMatchObject({
+      ok: false,
+      reason: 'merge_call_unconfirmed'
+    });
+    expect(clicked.queue.merge_sends?.[PR_URL]).toBeDefined();
+  });
+
+  test('lets a new [머지] replace a send without a turn after its deadline', () => {
+    const store = waiting();
+    store.recordMergeSend(WS, send());
+    now = 1000 + 30 * MINUTE;
+
+    const clicked = store.forceDirectMerge(WS, PIN);
+
+    expect(clicked.queue.merge_queue[0].authority?.id).toBe(
+      clicked.authority_id
+    );
+    expect(clicked.queue.merge_sends?.[PR_URL]).toBeUndefined();
+  });
+
+  test('opens a new forced request over a call whose deadline passed', () => {
+    const store = waiting();
+    const first = store.forceDirectMerge(WS, PIN).authority_id;
+    store.recordMergeSend(
+      WS,
+      send({ request_id: first }),
+      /** @type {any} */ (store.snapshot(WS).merge_queue[0].authority)
+    );
+    const attached = store.forceDirectMerge(WS, PIN).authority_id;
+    now = 1000 + 30 * MINUTE;
+
+    const clicked = store.forceDirectMerge(WS, PIN);
+
+    expect(attached).toBe(first);
+    expect(clicked.ok).toBe(true);
+    expect(clicked.authority_id).not.toBe(first);
+    expect(clicked.queue.direct_merges?.['UI-1']).toBeUndefined();
+  });
+});
+
+describe('the merge decision of the user in the queue (UI-yvny §3)', () => {
+  const HEAD = 'a'.repeat(40);
+  const NEXT_HEAD = 'c'.repeat(40);
+  const PR_URL = 'https://github.com/o/r/pull/7';
+  const NEXT_PR_URL = 'https://github.com/o/r/pull/8';
+  const PIN = {
+    bead_id: 'UI-1',
+    pr_url: PR_URL,
+    pr_number: 7,
+    head_sha: HEAD,
+    target_base: 'main'
+  };
+
+  const open = () => createQueueStore({ now: () => 500 });
+
+  /** One Worker PR in `pr_wait`. */
+  function waiting() {
+    const store = open();
+    store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: {
+        attempt_id: 'att-1',
+        bead_id: 'UI-1',
+        target_base: 'main',
+        base_oid: 'b'.repeat(40)
+      }
+    });
+    store.moveToPrWait(WS, {
+      bead_id: 'UI-1',
+      attempt_id: 'att-1',
+      patch: { status: 'done' }
+    });
+    return store;
+  }
+
+  /**
+   * @param {ReturnType<typeof createQueueStore>} store
+   * @param {string} [pr_url]
+   */
+  const ask = (store, pr_url = PR_URL) =>
+    store.shelveForMergeDecision(WS, { bead_id: 'UI-1', pr_url });
+
+  /**
+   * Click [보관] or [보관 해제], the latter deciding about `released_pr_url`.
+   *
+   * @param {ReturnType<typeof createQueueStore>} store
+   * @param {boolean} on
+   * @param {string} [released_pr_url]
+   */
+  const click = (store, on, released_pr_url) =>
+    store.setMergeShelved(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id: 'UI-1',
+      on,
+      ...(released_pr_url === undefined ? {} : { released_pr_url })
+    });
+
+  test('names the decision as the source of the shelf across a restart', () => {
+    const store = waiting();
+
+    const result = ask(store);
+
+    expect(result.ok).toBe(true);
+    expect(open().snapshot(WS).merge_shelved).toEqual({
+      'UI-1': { at: 500, source: 'merge_decision' }
+    });
+  });
+
+  test('takes a queued PR out and leaves its completion intent gating', () => {
+    const store = waiting();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    store.enqueueMergeAuto(WS, {
+      entries: [
+        {
+          bead_id: 'UI-1',
+          head_sha: HEAD,
+          completion: {
+            source_attempt_id: 'att-1',
+            target_base: 'main',
+            subject: {
+              role: 'root',
+              bead_id: 'UI-1',
+              pr_url: PR_URL,
+              head_sha: HEAD,
+              base_sha: 'b'.repeat(40),
+              merged_sha: null
+            }
+          }
+        }
+      ]
+    });
+
+    const { queue } = ask(store);
+
+    expect(queue.merge_queue).toEqual([]);
+    expect(queue.auto_merge_skips).toEqual({});
+    expect(queue.completion_intents['UI-1'].phase).toBe('gating');
+  });
+
+  test.each([
+    {
+      name: 'queued merge of a person',
+      act: (/** @type {ReturnType<typeof createQueueStore>} */ store) => {
+        store.forceDirectMerge(WS, PIN);
+      }
+    },
+    {
+      name: 'merge without a known outcome',
+      act: (/** @type {ReturnType<typeof createQueueStore>} */ store) => {
+        store.forceDirectMerge(WS, PIN);
+        store.recordMergeSend(
+          WS,
+          {
+            request_id: 'request-1',
+            bead_id: 'UI-1',
+            pr_url: PR_URL,
+            head_sha: HEAD,
+            target_base: 'main',
+            turn_id: null,
+            sent_at: 1,
+            deadline_at: 2,
+            process: null,
+            exit: null
+          },
+          /** @type {any} */ (store.snapshot(WS).merge_queue[0].authority)
+        );
+      }
+    },
+    {
+      name: 'merge request that waits for a verification',
+      act: (/** @type {ReturnType<typeof createQueueStore>} */ store) => {
+        store.openForceRequest(WS, {
+          request_id: 'request-1',
+          digest: 'digest',
+          target: { kind: 'pr_wait', bead_id: 'UI-1' },
+          bead_id: 'UI-1',
+          action: 'merge',
+          actor: { kind: 'click' },
+          reason: null,
+          pin: { pr_number: 7, head_sha: HEAD },
+          skipped_checks: []
+        });
+        store.updateForceRequest(WS, 'request-1', { state: 'queued' });
+      }
+    }
+  ])('does not shelve a PR over a $name', ({ act }) => {
+    const store = waiting();
+    act(store);
+    const before = store.snapshot(WS);
+
+    const result = ask(store);
+
+    expect(result.ok).toBe(false);
+    expect(store.snapshot(WS)).toEqual(before);
+  });
+
+  test('leaves the shelf of a person as it is', () => {
+    const store = waiting();
+    click(store, true);
+
+    ask(store);
+    store.liftMergeDecisionShelf(WS, 'UI-1');
+
+    expect(store.snapshot(WS).merge_shelved).toEqual({ 'UI-1': { at: 500 } });
+  });
+
+  test('lifts the shelf it wrote itself', () => {
+    const store = waiting();
+    ask(store);
+
+    const result = store.liftMergeDecisionShelf(WS, 'UI-1');
+
+    expect(result.ok).toBe(true);
+    expect(result.queue.merge_shelved).toEqual({});
+  });
+
+  test('keeps a released PR out of the shelf across a restart and a new commit', () => {
+    const store = waiting();
+    ask(store);
+    click(store, false, PR_URL);
+    const restarted = open();
+    restarted.enqueueMergeAuto(WS, {
+      entries: [{ bead_id: 'UI-1', head_sha: NEXT_HEAD, target_base: 'main' }],
+      present_ids: ['UI-1']
+    });
+
+    const result = ask(restarted);
+
+    expect(result.ok).toBe(false);
+    expect(result.queue.merge_released).toEqual({
+      'UI-1': { pr_url: PR_URL, at: 500 }
+    });
+    expect(result.queue.merge_queue).toHaveLength(1);
+  });
+
+  test('waits for a new decision once the released PR is another one', () => {
+    const store = waiting();
+    ask(store);
+    click(store, false, PR_URL);
+
+    const result = ask(store, NEXT_PR_URL);
+
+    expect(result.queue).toMatchObject({
+      merge_shelved: { 'UI-1': { source: 'merge_decision' } },
+      merge_released: {}
+    });
+  });
+
+  test('records no release for an ordinary [보관 해제], so the PR waits for the user again', () => {
+    const store = waiting();
+    click(store, true);
+    const lifted = click(store, false);
+
+    const result = ask(store);
+
+    expect(lifted.ok).toBe(true);
+    expect(lifted.queue.merge_released?.['UI-1']).toBeUndefined();
+    expect(result.queue.merge_shelved['UI-1']).toEqual({
+      at: 500,
+      source: 'merge_decision'
+    });
+  });
+
+  test.each([
+    {
+      name: 'a draft',
+      hold: (/** @type {ReturnType<typeof createQueueStore>} */ store) =>
+        store.leaveMergeQueue(WS, 'UI-1')
+    },
+    { name: 'the decision of the user', hold: ask }
+  ])(
+    'remembers across a restart under which authority $name took a queued PR out',
+    ({ hold }) => {
+      const store = waiting();
+      store.enqueueMergeAuto(WS, {
+        entries: [{ bead_id: 'UI-1', head_sha: HEAD, target_base: 'main' }]
+      });
+      const { authority } = store.snapshot(WS).merge_queue[0];
+
+      hold(store);
+
+      const restarted = open().snapshot(WS);
+      expect(restarted.merge_queue).toEqual([]);
+      expect(restarted.merge_returns).toEqual({ 'UI-1': [authority] });
+    }
+  );
+
+  test('forgets that authority once the row is finished', () => {
+    const store = waiting();
+    store.enqueueMergeAuto(WS, {
+      entries: [{ bead_id: 'UI-1', head_sha: HEAD, target_base: 'main' }]
+    });
+    const held = store.leaveMergeQueue(WS, 'UI-1').queue.merge_returns;
+
+    const { queue } = store.moveToDone(WS, { bead_id: 'UI-1' });
+
+    expect(held).toHaveProperty('UI-1');
+    expect(queue.merge_returns).toEqual({});
+  });
+
+  test('takes a release back when a person shelves the PR again', () => {
+    const store = waiting();
+    ask(store);
+    click(store, false, PR_URL);
+
+    const result = click(store, true);
+
+    expect(result.queue).toMatchObject({
+      merge_shelved: { 'UI-1': { at: 500 } },
+      merge_released: {}
+    });
+  });
+
+  test.each([
+    {
+      name: 'the merged bead moves to done',
+      leave: (/** @type {ReturnType<typeof createQueueStore>} */ store) =>
+        store.moveToDone(WS, { bead_id: 'UI-1' })
+    },
+    {
+      name: 'the row is discarded',
+      leave: (/** @type {ReturnType<typeof createQueueStore>} */ store) =>
+        store.removeFromPrWait(WS, { bead_id: 'UI-1' })
+    },
+    {
+      name: 'a person takes the row down',
+      leave: (/** @type {ReturnType<typeof createQueueStore>} */ store) =>
+        store.forceDropPrWait(WS, {
+          bead_id: 'UI-1',
+          request_id: 'request-1',
+          pr_url: PR_URL,
+          pr_number: 7
+        })
+    }
+  ])('drops the release when $name', ({ leave }) => {
+    const store = waiting();
+    ask(store);
+    click(store, false, PR_URL);
+
+    const { queue } = leave(store);
+
+    expect(queue).toMatchObject({ merge_released: {} });
+    expect(queue.merge_released?.['UI-1']).toBeUndefined();
+  });
+
+  test('keeps the release when a later run delivers the same bead again', () => {
+    const store = waiting();
+    ask(store);
+    click(store, false, PR_URL);
+
+    const { queue } = store.moveToPrWait(WS, {
+      bead_id: 'UI-1',
+      attempt_id: 'att-1',
+      patch: { status: 'done' }
+    });
+
+    expect(queue.merge_released).toHaveProperty('UI-1');
+  });
+
+  test('drops the release of a closed session PR', () => {
+    const store = open();
+    store.shelveForMergeDecision(WS, {
+      bead_id: 'EXT-1',
+      pr_url: PR_URL,
+      overlay: true
+    });
+    store.setMergeShelved(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      bead_id: 'EXT-1',
+      on: false,
+      released_pr_url: PR_URL
+    });
+
+    const { queue } = store.dropClosedRecords(WS, { 'EXT-1': 'closed' });
+
+    expect(queue).toMatchObject({ merge_released: {} });
+    expect(queue.merge_released?.['EXT-1']).toBeUndefined();
+  });
+});

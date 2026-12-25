@@ -149,6 +149,7 @@ import {
 } from './plan-place.js';
 import { createPrShelf } from './pr-locations.js';
 import {
+  bulkMergeRows,
   mergeQueueRefusalText,
   mergeRequest,
   prWaitRowsOf as projectPrWaitRows
@@ -1644,15 +1645,21 @@ export function createWorkerView(mount_element, options = {}) {
    *
    * @param {string} bead_id
    * @param {boolean} on
+   * @param {string} [pr_url] - The PR of the clicked card, where the server
+   * asks for it (UI-yvny §3).
    */
-  async function shelveMerge(bead_id, on) {
+  async function shelveMerge(bead_id, on, pr_url) {
     if (!transport || !bead_id) {
       return;
     }
     /** @type {any} */
     let res;
     try {
-      res = await sendQueueCas('worker-merge-shelve', { bead_id, on });
+      res = await sendQueueCas('worker-merge-shelve', {
+        bead_id,
+        on,
+        ...(!on && pr_url ? { pr_url } : {})
+      });
     } catch {
       showToast(
         '보관 클릭이 서버에 전달되지 않았습니다(연결 문제) — 연결 복구 후 다시 눌러주세요',
@@ -2788,7 +2795,7 @@ export function createWorkerView(mount_element, options = {}) {
       </button>`;
     }
     const excluded = new Set(merge.auto_excluded);
-    const count = prWaitRows(m).filter(
+    const count = bulkMergeRows(prWaitRows(m)).filter(
       (/** @type {any} */ r) =>
         r.merge_action && r.merge_enabled && !excluded.has(r.id)
     ).length;
@@ -4353,7 +4360,8 @@ export function createWorkerView(mount_element, options = {}) {
     if (shelveBtn) {
       void shelveMerge(
         shelveBtn.dataset.beadId || '',
-        shelveBtn.dataset.shelve === 'on'
+        shelveBtn.dataset.shelve === 'on',
+        shelveBtn.dataset.prUrl
       );
       return;
     }

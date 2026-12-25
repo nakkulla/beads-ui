@@ -33,6 +33,7 @@ test.each([false, true, undefined])(
           headRefName: 'UI-1',
           headRefOid: sha,
           baseRefName: 'main',
+          isDraft: false,
           isCrossRepository: args.some((arg) =>
             arg.includes('isCrossRepository')
           )
