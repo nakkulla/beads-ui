@@ -100,6 +100,7 @@ import {
 import {
   AUTO_REVERIFY_CANCELLED,
   deployCoversRow,
+  heldForSeat,
   reverifyAuthority
 } from './queue-store.js';
 import {
@@ -2135,7 +2136,8 @@ export function createPrActions(deps) {
           receipt.operation_id !== ensured.operation_id ||
           receipt.head_sha !== basis.head_sha ||
           receipt.effective_base_sha !== pinned.base_oid ||
-          op.state !== receipt.state ||
+          // A held check is stored as a cancel and read as a failure.
+          (op.state !== receipt.state && !heldForSeat(op)) ||
           op.requested_at < verify_retry.granted_at ||
           op.script_path !== basis.script_path ||
           op.script_blob_sha !== basis.script_blob_sha ||
@@ -2212,6 +2214,25 @@ export function createPrActions(deps) {
       (typeof pr.merged_sha === 'string' &&
         /^[0-9a-f]{40}$/i.test(pr.merged_sha))
     );
+  }
+
+  /**
+   * Name the check that refused a merge for a reader that settles that exact
+   * check: a Worker that decides itself, or anyone when it never got a seat.
+   * Once the turn is released, another gate reading only sees a deferred check.
+   *
+   * @param {any} q
+   * @param {string} bead_id
+   * @param {string|null|undefined} operation_id
+   */
+  function blockingCheck(q, bead_id, operation_id) {
+    return operation_id &&
+      (q.completion_intents?.[bead_id]?.worker_decision ||
+        heldForSeat(
+          deps.store.snapshot(workspace).repo_operations?.[operation_id]
+        ))
+      ? { verify_operation_id: operation_id }
+      : {};
   }
 
   /**
@@ -5497,10 +5518,7 @@ export function createPrActions(deps) {
             ok: false,
             action: 'verify_blocked',
             reason: first.verdict.reason || 'verify_failed',
-            ...(first.verify_operation_id &&
-            q.completion_intents?.[bead_id]?.worker_decision
-              ? { verify_operation_id: first.verify_operation_id }
-              : {}),
+            ...blockingCheck(q, bead_id, first.verify_operation_id),
             head_sha: first.pr.head_sha
           };
         }
@@ -5703,10 +5721,7 @@ export function createPrActions(deps) {
                 ok: false,
                 action: first.verify_attempted ? 'verify_blocked' : 'refused',
                 reason: first.verdict.reason || 'gate_blocked',
-                ...(first.verify_operation_id &&
-                q.completion_intents?.[bead_id]?.worker_decision
-                  ? { verify_operation_id: first.verify_operation_id }
-                  : {}),
+                ...blockingCheck(q, bead_id, first.verify_operation_id),
                 ...landing_refs
               };
             }

@@ -13839,6 +13839,33 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
     }
 
     /**
+     * Install a common runner that answers its capabilities with this.
+     *
+     * @param {string} reply
+     */
+    function installHost(reply) {
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin, { recursive: true });
+      fs.writeFileSync(
+        path.join(bin, 'verification-resources'),
+        `#!/bin/sh\n[ "$1" = capabilities ] || exit 2\n${reply}\n`,
+        { mode: 0o755 }
+      );
+    }
+
+    /** @param {string[]} features */
+    function offers(...features) {
+      return `echo '${JSON.stringify({
+        queue_version: 1,
+        features: ['submit', 'status', 'cancel', 'result', ...features]
+      })}'`;
+    }
+
+    beforeEach(() => {
+      installHost(offers('seat-wait-v1'));
+    });
+
+    /**
      * Let the wait of a new cleanup verify end without a seat.
      *
      * @param {ReturnType<typeof retryHarness>} harness
@@ -14129,6 +14156,35 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
         retry: { first_failure: { code: 'timeout' }, outcome: 'pending' }
       });
     });
+
+    test.each([
+      ['does not offer the hold', offers('run')],
+      ['does not answer', 'exit 1']
+    ])(
+      'settles a record of a check that never ran as a timeout when the runner %s',
+      async (_name, reply) => {
+        installHost(reply);
+        const harness = retryHarness();
+        const run = await harness.coordinator.ensureVerify(
+          cleanupVerifyCandidate()
+        );
+        const id = String(run.operation_id);
+        leaveRecord(harness.store, id);
+        harness.marker.current = {
+          exit_code: 124,
+          raw_exit_code: 124,
+          signal: null,
+          started_at: 2
+        };
+
+        await harness.coordinator.reconcile(root);
+
+        expect(harness.coordinator.observe(id)).toMatchObject({
+          state: 'retry_pending',
+          retry: { first_failure: { code: 'timeout' } }
+        });
+      }
+    );
 
     test('settles a script that its silence limit killed as a timeout', async () => {
       const harness = retryHarness();

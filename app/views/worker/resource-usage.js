@@ -151,7 +151,8 @@ function seatWaitText(run) {
   const resubmitted = formatTimestampLocal(run.seat_resubmitted_ms);
   return [
     deadline && '자리 대기 마감 ' + deadline,
-    resubmits && ('자동 재접수 ' + resubmits + '회 ' + resubmitted).trim(),
+    resubmits != null &&
+      ('자동 재접수 ' + resubmits + '회 ' + resubmitted).trim(),
     promoted_ms && '순서 올림 ' + formatTimestampLocal(promoted_ms)
   ]
     .filter(Boolean)

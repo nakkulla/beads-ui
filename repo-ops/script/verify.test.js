@@ -443,6 +443,46 @@ exec "$@"
     expect(calls(env)).toEqual([]);
   });
 
+  /**
+   * Let the ADR index check end with 124, and nothing else.
+   *
+   * @param {ReturnType<typeof fixture>} env
+   */
+  function expireIndexCheck(env) {
+    const python = spawnSync('which', ['python3'], { encoding: 'utf8' });
+    fs.writeFileSync(
+      path.join(env.bin, 'python3'),
+      `#!/bin/sh\ncase "$1" in */adr-index.py) exit 124 ;; esac\nexec ${python.stdout.trim()} "$@"\n`,
+      { mode: 0o755 }
+    );
+  }
+
+  test('hands on the exit 124 of an ADR check that blocks this change', () => {
+    const env = fixture();
+    commitAll(env.repo);
+    writeIndexDrift(env.repo);
+    expireIndexCheck(env);
+
+    const result = run(env);
+
+    expect(result.status).toBe(124);
+    expect(result.stderr).toContain('ADR index drift check failed: exit 124');
+    expect(calls(env)).toEqual([]);
+  });
+
+  test('warns on the exit 124 of an ADR check that does not block this change', () => {
+    const env = fixture();
+    commitAll(env.repo);
+    expireIndexCheck(env);
+
+    const result = run(env);
+
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain(
+      'repo-ops verify: warn: adr-index: ADR index drift check failed'
+    );
+  });
+
   test('warns on ADR index drift a change outside docs/adr did not make', () => {
     const env = fixture({ discord_body: 'printf "%s\\n" "$7" >> "$CALL_LOG"' });
     writeIndexDrift(env.repo);

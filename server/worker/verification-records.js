@@ -316,7 +316,7 @@ export function sinceSeatWait({
 }) {
   /** @type {number|null} */
   let latest = null;
-  for (const suffix of ['', '/test', '/typecheck', '/install', '/build']) {
+  for (const suffix of CHECK_SUFFIXES) {
     try {
       const { row } = readRun(workspace, run_id + suffix);
       // The host may replace the record at any time. Only a clock read after

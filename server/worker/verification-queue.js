@@ -43,7 +43,8 @@ const FEATURES = {
   ],
   turn: TURN_FEATURES,
   void: ['void', 'attempt-refund-v1', 'resume'],
-  adopt: ['adopt-result', 'turn-result-v1', ...TURN_FEATURES]
+  adopt: ['adopt-result', 'turn-result-v1', ...TURN_FEATURES],
+  seat_wait: ['seat-wait-v1']
 };
 
 /** The host refuses a direct session's check with this error. */

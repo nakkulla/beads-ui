@@ -123,6 +123,67 @@ async function driveOnce(store, driver, root = 'UI-root') {
   return { fact, action };
 }
 
+/**
+ * Record a verify of the head that never got a seat.
+ *
+ * @param {ReturnType<typeof createQueueStore>} store
+ */
+function holdVerify(store) {
+  const { head_sha, base_sha, pr_url } = intent().subject;
+  store.ensureRepoOperation(DRIVER_WS, {
+    operation_id: 'held-verify',
+    repo_id: DRIVER_WS,
+    kind: 'verify',
+    subjects: [{ bead_id: 'UI-root', merged_sha: head_sha }],
+    effective_base_sha: base_sha,
+    target_base: 'main',
+    target_sha: head_sha,
+    verify_head_sha: head_sha,
+    verify_stage: 'pre_merge',
+    script_mode: '100755',
+    script_blob_sha: 'c'.repeat(40),
+    pr_verification: {
+      bead_id: 'UI-root',
+      binding: {
+        pr_number: 1,
+        pr_url,
+        head_sha,
+        at: 1,
+        reason: 'initial',
+        base_changed: false
+      }
+    }
+  });
+  const { attempt_id } =
+    store.snapshot(DRIVER_WS).repo_operations['held-verify'];
+  store.startRepoOperation(DRIVER_WS, {
+    operation_id: 'held-verify',
+    attempt_id,
+    process_identity: { pid: 2, pgid: 2, started_at: 2 },
+    log_path: '/logs/held-verify.log'
+  });
+  store.holdRepoOperationForSeat(DRIVER_WS, {
+    operation_id: 'held-verify',
+    attempt_id,
+    log_digest: null,
+    finished_at: 9
+  });
+  return {
+    ok: false,
+    action: 'verify_blocked',
+    reason: 'seat_wait_expired',
+    verify_operation_id: 'held-verify',
+    head_sha
+  };
+}
+
+/** The gate of a PR whose check waits for its landing turn. */
+function deferredGate() {
+  return holdGate({
+    verdict: { enabled: true, tier: 'eligible', reason: null }
+  });
+}
+
 describe('completion verify hold', () => {
   test('classifies the repo-ops failure at the verify stage', async () => {
     const { store, driver } = holdHarness();
@@ -247,75 +308,48 @@ describe('completion verify hold', () => {
     expect(hold).toHaveBeenCalledTimes(1);
   });
 
-  test('names the missing seat on the hold of a Worker that decides itself', async () => {
-    const policy = loadWorkRecoveryPolicy();
-    const store = seededCompletionStore({
-      version: 1,
-      attempt_id: 'att-root',
-      runner: 'claude',
-      lane: 'headless',
-      request_id: digest(['worker', 'att-root']),
-      source_commit: policy.source_commit,
-      digest: policy.digest
-    });
-    const { head_sha, base_sha, pr_url } = intent().subject;
-    store.ensureRepoOperation(DRIVER_WS, {
-      operation_id: 'held-verify',
-      repo_id: DRIVER_WS,
-      kind: 'verify',
-      subjects: [{ bead_id: 'UI-root', merged_sha: head_sha }],
-      effective_base_sha: base_sha,
-      target_base: 'main',
-      target_sha: head_sha,
-      verify_head_sha: head_sha,
-      verify_stage: 'pre_merge',
-      script_mode: '100755',
-      script_blob_sha: 'c'.repeat(40),
-      pr_verification: {
-        bead_id: 'UI-root',
-        binding: {
-          pr_number: 1,
-          pr_url,
-          head_sha,
-          at: 1,
-          reason: 'initial',
-          base_changed: false
+  test.each([true, false])(
+    'holds the merge of a check that never got a seat when a Worker decides itself: %s',
+    async (decides) => {
+      const policy = loadWorkRecoveryPolicy();
+      const store = seededCompletionStore(
+        decides
+          ? {
+              version: 1,
+              attempt_id: 'att-root',
+              runner: 'claude',
+              lane: 'headless',
+              request_id: digest(['worker', 'att-root']),
+              source_commit: policy.source_commit,
+              digest: policy.digest
+            }
+          : undefined
+      );
+      const blocked = holdVerify(store);
+      const comment = vi.fn(commentSpy());
+      const hold = vi.fn(async () => {});
+      const driver = actionDriver(store, {
+        prActions: { completionGate: vi.fn(async () => deferredGate()) },
+        bd: { comment },
+        notify: { hold }
+      });
+
+      await driver.onMergeResult('UI-root', 'UI-root', blocked);
+      await driver.commentsIdle();
+
+      expect(store.snapshot(DRIVER_WS)).toMatchObject({
+        merge_queue: [],
+        completion_intents: {
+          'UI-root': {
+            phase: 'holding',
+            hold: { reason: 'seat_wait_expired', operation_id: 'held-verify' }
+          }
         }
-      }
-    });
-    const { attempt_id } =
-      store.snapshot(DRIVER_WS).repo_operations['held-verify'];
-    store.startRepoOperation(DRIVER_WS, {
-      operation_id: 'held-verify',
-      attempt_id,
-      process_identity: { pid: 2, pgid: 2, started_at: 2 },
-      log_path: '/logs/held-verify.log'
-    });
-    store.holdRepoOperationForSeat(DRIVER_WS, {
-      operation_id: 'held-verify',
-      attempt_id,
-      log_digest: null,
-      finished_at: 9
-    });
-    const driver = actionDriver(store, {
-      prActions: { completionGate: vi.fn(async () => seatGate()) }
-    });
-
-    await driver.onMergeResult('UI-root', 'UI-root', {
-      ok: false,
-      action: 'verify_blocked',
-      reason: 'seat_wait_expired',
-      verify_operation_id: 'held-verify',
-      head_sha
-    });
-
-    expect(
-      store.snapshot(DRIVER_WS).completion_intents['UI-root']
-    ).toMatchObject({
-      phase: 'holding',
-      hold: { reason: 'seat_wait_expired', operation_id: 'held-verify' }
-    });
-  });
+      });
+      expect(comment).not.toHaveBeenCalled();
+      expect(hold).not.toHaveBeenCalled();
+    }
+  );
 
   test('silences re-observation of the same failed head', async () => {
     const { store, driver, comment, hold, append } = holdHarness();
@@ -1790,6 +1824,43 @@ describe('verify-failure hold conversation (UI-gske §3.5)', () => {
       );
     }
   );
+
+  test('announces no failure when the check of an auto reverify never got a seat', async () => {
+    const conversation = makeConversation();
+    const { store, driver, hold, comment, append } = holdHarness({
+      failureConversation: conversation
+    });
+    await driveOnce(store, driver);
+    await settleLaunches();
+    const { restarted, basis } = storeWithReverifyUse(store);
+    restarted.enqueueAutoReverify(DRIVER_WS, 'UI-root', basis, 'main');
+    const blocked = holdVerify(restarted);
+    const next = actionDriver(restarted, {
+      prActions: { completionGate: async () => deferredGate() },
+      bd: { comment },
+      notify: { hold },
+      timeline: { append },
+      failureConversation: conversation
+    });
+
+    await next.onMergeResult('UI-root', 'UI-root', blocked);
+    await next.commentsIdle();
+    await settleLaunches();
+
+    expect(restarted.snapshot(DRIVER_WS)).toMatchObject({
+      merge_queue: [],
+      completion_intents: {
+        'UI-root': {
+          phase: 'holding',
+          hold: { reason: 'seat_wait_expired', operation_id: 'held-verify' }
+        }
+      }
+    });
+    expect(hold).toHaveBeenCalledTimes(1);
+    expect(comment).toHaveBeenCalledTimes(1);
+    expect(append).toHaveBeenCalledTimes(1);
+    expect(conversation.launchForBead).toHaveBeenCalledTimes(1);
+  });
 
   test('keeps a manual rehold quiet after the reverify allowance was used without enrolment', async () => {
     const conversation = makeConversation();

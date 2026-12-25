@@ -93,6 +93,7 @@ import {
   scriptRetryConsumptionKey
 } from './resolution-ladder.js';
 import { progressGrant } from './verification-progress.js';
+import { createVerificationQueue } from './verification-queue.js';
 import {
   WAIT_LIMIT_MS,
   checkNotRun,
@@ -1885,7 +1886,8 @@ export function createRepoOperationCoordinator(deps) {
    * Hold a verify that ended only because its check never got a seat of the
    * common runner. Nothing ran, so this is no failure: it takes no script
    * retry and no repair, and a person's retry submits it again. An exit 124
-   * without that evidence is still a timeout.
+   * without that evidence, or under a runner that does not offer the hold, is
+   * still a timeout.
    *
    * @param {string} workspace
    * @param {import('./queue-store.js').RepoOperation} operation
@@ -1900,7 +1902,10 @@ export function createRepoOperationCoordinator(deps) {
       operation.kind !== 'verify' ||
       exit !== 124 ||
       marker.signal ||
-      (marker.timed_out && marker.raw_exit_code == null)
+      (marker.timed_out && marker.raw_exit_code == null) ||
+      !(await createVerificationQueue()
+        .supports('seat_wait')
+        .catch(() => false))
     ) {
       return false;
     }

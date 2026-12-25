@@ -147,6 +147,32 @@ test('shows when the wait for a seat ends, its resubmission and its raised order
   expect(row).toContain('순서 올림 2026-12-25 03:40');
 });
 
+test('tells a check that was not resubmitted yet from one without that fact', () => {
+  const mount = document.createElement('div');
+  const value = device();
+  const run = /** @type {const} */ ({
+    workspace: 'dotfiles',
+    kind: 'test',
+    state: 'waiting',
+    at_ms: 5000,
+    since_ms: 1000,
+    next_check_ms: null,
+    granted: 0,
+    requested: 1,
+    reason: 'capacity'
+  });
+  value.verification_runs = [{ ...run, seat_resubmits_used: 0 }, run];
+
+  render(createResourceView(mount).header(value), mount);
+
+  const [unspent, unknown] = Array.from(
+    mount.querySelectorAll('.verification-run'),
+    (row) => row.textContent
+  );
+  expect(unspent).toContain('자동 재접수 0회');
+  expect(unknown).not.toContain('재접수');
+});
+
 test('leaves out the seat wait facts that a waiting check has no value for', () => {
   const mount = document.createElement('div');
   const value = device();
@@ -160,8 +186,7 @@ test('leaves out the seat wait facts that a waiting check has no value for', () 
       next_check_ms: null,
       granted: 0,
       requested: 1,
-      reason: 'capacity',
-      seat_resubmits_used: 0
+      reason: 'capacity'
     }
   ];
 

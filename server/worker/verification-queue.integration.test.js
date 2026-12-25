@@ -3460,6 +3460,7 @@ async function landing() {
     return {
       turn,
       file,
+      request_id: reference.request_id,
       /**
        * @param {string} kind
        * @param {string[]} options
@@ -3485,6 +3486,11 @@ async function landing() {
     git('push', 'origin', 'HEAD:main');
     git('-C', checkout, 'checkout', '--detach', tip());
     return new LandingIssue('landing_base_moved', tip());
+  }
+  /** Give the next run a fresh checkout, as the Worker does after each end. */
+  function renewCheckout() {
+    git('worktree', 'remove', '--force', checkout);
+    git('worktree', 'add', '--detach', checkout, tip());
   }
   /**
    * Bind the full check with room for another run, as an original request can.
@@ -3531,6 +3537,7 @@ async function landing() {
     take,
     lose,
     moveBase,
+    renewCheckout,
     allowTwoRuns,
     startRetry: (/** @type {string} */ file, /** @type {string} */ id) =>
       start(file, id + '/retry', 'test', []),
@@ -3926,11 +3933,10 @@ test.each(['run record', 'request'])(
 
 test('continues a held PR check on the turn acquired again for a person', async () => {
   const { home, take, acquire, open } = await landing();
-  const first = await take('one');
-  expect(first.run('typecheck')).toBe(0);
   const free = takeSeats(home);
-  expect(first.run('test')).toBe(124);
-  const held = await first.row('test');
+  const first = await take('one');
+  expect(first.run('typecheck')).toBe(124);
+  const held = await first.row('typecheck');
   free();
 
   const second = await open('two', await acquire(), {
@@ -3940,12 +3946,192 @@ test('continues a held PR check on the turn acquired again for a person', async 
 
   expect(exits).toEqual([0, 0]);
   expect(second.turn.token.fence).toBeGreaterThan(first.turn.token.fence);
-  expect(await second.row('test')).toMatchObject({
+  expect(await second.row('typecheck')).toMatchObject({
     ticket: held.ticket,
     state: 'finished',
     attempts: 1
   });
   expect(runCount(home)).toBe(2);
+}, 60000);
+
+test('installs again for a person whose held PR check follows an installation', async () => {
+  const { home, checkout, take, acquire, open, renewCheckout } =
+    await landing();
+  const installed = path.join(checkout, 'node_modules');
+  const install = {
+    exit: 0,
+    run: `fs.mkdirSync(${JSON.stringify(installed)})`
+  };
+  planVitest(home, checkout, [install, install, { exit: 0 }]);
+  const first = await take('one');
+  expect(first.run('install')).toBe(0);
+  const free = takeSeats(home);
+  expect(first.run('test')).toBe(124);
+  free();
+  renewCheckout();
+
+  const second = await open('two', await acquire(), {
+    resubmit_id: 'answer-1'
+  });
+  second.run('install');
+  const ready = fs.existsSync(installed);
+  const exit = second.run('test');
+
+  expect(ready).toBe(true);
+  expect(exit).toBe(0);
+  expect(runCount(home)).toBe(3);
+}, 60000);
+
+test('keeps the new requests of one retry when its turn is lost', async () => {
+  const { home, take, lose, acquire, open } = await landing();
+  const first = await take('one');
+  first.run('typecheck');
+  const free = takeSeats(home);
+  first.run('test');
+  free();
+  const answer = { resubmit_id: 'answer-1' };
+  const second = await open('two', await acquire(), answer);
+  second.run('typecheck');
+  second.run('test');
+  await lose(second.turn);
+
+  const third = await open('three', await acquire(), answer);
+  const exits = [third.run('typecheck'), third.run('test')];
+
+  expect(exits).toEqual([0, 0]);
+  expect(third.request_id).toBe('two');
+  expect(runCount(home)).toBe(3);
+}, 60000);
+
+test('starts no new requests by itself after a continued PR check ran', async () => {
+  const { home, take, lose, acquire, open } = await landing();
+  const free = takeSeats(home);
+  expect((await take('one')).run('typecheck')).toBe(124);
+  free();
+  const answer = { resubmit_id: 'answer-1' };
+  const second = await open('two', await acquire(), answer);
+  expect(second.run('typecheck')).toBe(0);
+  await lose(second.turn);
+
+  const next = open('three', await acquire(), answer);
+
+  await expect(next).rejects.toMatchObject({ code: 'landing_check_exhausted' });
+  expect(second.request_id).toBe('one');
+  expect(runCount(home)).toBe(1);
+}, 60000);
+
+test('starts over for a person whose script retry was held after a finished check', async () => {
+  const { home, acquire, open, startRetry } = await landing();
+  const first = await open('one', await acquire());
+  expect(first.run('typecheck')).toBe(0);
+  const free = takeSeats(home);
+  expect(startRetry(first.file, 'one')).toBe(124);
+  free();
+
+  const second = await open('two', await acquire(), {
+    resubmit_id: 'answer-1'
+  });
+  const exits = [second.run('typecheck'), second.run('test')];
+
+  expect(exits).toEqual([0, 0]);
+  expect(second.request_id).toBe('two');
+  expect(runCount(home)).toBe(3);
+}, 60000);
+
+test('starts over for a person whose held dotfiles check follows a finished one', async () => {
+  const { createLandingTurns, operationTurn, operationContext } =
+    await import('./verification-turns.js');
+  const { privateRecord } = await import('./verification-queue.js');
+  const { env, home, repo, git, host, candidate, tip } = await isolated(
+    'dotfiles',
+    INSTALLED
+  );
+  const target = candidate(1);
+  const tree = git('write-tree');
+  const acquire = () =>
+    createLandingTurns(repo, host).acquire({
+      ...target,
+      authority_key: 'approval',
+      approved_head_sha: target.head_sha,
+      refresh: async () => tip()
+    });
+  /**
+   * @param {string} id
+   * @param {Awaited<ReturnType<typeof acquire>>} turn
+   * @param {Record<string,unknown>} [extra]
+   */
+  async function open(id, turn, extra = {}) {
+    operationTurn(
+      id,
+      { token: turn.token, checkout: repo, tree, priority_required: true },
+      host
+    );
+    const file = await operationContext(
+      id,
+      {
+        repo_id: repo,
+        deploy_worktree: repo,
+        attempt_id: 'attempt',
+        target_sha: target.head_sha,
+        target_base: target.branch,
+        effective_base_sha: target.base_sha,
+        target_tree: tree,
+        subjects: [{ bead_id: target.bead_id, merged_sha: target.head_sha }],
+        ...extra
+      },
+      host
+    );
+    return privateRecord(String(file)).reference;
+  }
+  /**
+   * @param {any} token
+   * @param {string} request_id
+   * @param {string} stage
+   * @param {string} scope
+   */
+  function start(token, request_id, stage, scope) {
+    const file = path.join(home, stage + '.json');
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        ...token,
+        route: 'check',
+        turn: { ...token, head: target.head_sha },
+        attempt_id: 'attempt',
+        request_id: request_id + '/' + stage,
+        stage,
+        scope
+      }),
+      { mode: 0o600 }
+    );
+    return spawnSync(
+      host.path,
+      [
+        ...['run', '--workspace', 'dotfiles', '--kind', 'test'],
+        ...['--scope', scope, '--run-id', request_id + '/' + stage],
+        ...['--request-id', request_id + '/' + stage, '--requested', '1'],
+        ...['--queue-file', file, '--', 'true']
+      ],
+      { cwd: repo, env, encoding: 'utf8', timeout: 20000 }
+    ).status;
+  }
+  const first = await acquire();
+  const { request_id } = await open('one', first);
+  expect(start(first.token, request_id, 'bd-release-tier', 'full')).toBe(0);
+  const free = takeSeats(home);
+  expect(start(first.token, request_id, 'bd-release-guard', 'short')).toBe(124);
+  free();
+  await first.release();
+  const second = await acquire();
+
+  const reference = await open('two', second, { resubmit_id: 'answer-1' });
+  const exits = [
+    start(second.token, reference.request_id, 'bd-release-tier', 'full'),
+    start(second.token, reference.request_id, 'bd-release-guard', 'short')
+  ];
+
+  expect(reference.request_id).toBe('two');
+  expect(exits).toEqual([0, 0]);
 }, 60000);
 
 test('gives a new approval of a held PR check requests of their own', async () => {

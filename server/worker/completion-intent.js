@@ -5865,10 +5865,14 @@ export function createCompletionActionDriver(deps) {
       intent = queue.completion_intents[root_bead_id];
     }
     // Fetching the gate again after yielding the turn only sees a deferred
-    // check. Preserve the exact failure that the merge driver observed.
-    if (intent.worker_decision && result?.action === 'verify_blocked') {
-      const id = result.verify_operation_id;
-      const op = id && queue.repo_operations[id];
+    // check. Preserve the exact failure that the merge driver observed, and a
+    // check without a seat for every root: it waits for a person.
+    const id = result?.verify_operation_id;
+    const op = id && queue.repo_operations[id];
+    if (
+      result?.action === 'verify_blocked' &&
+      (intent.worker_decision || heldForSeat(op))
+    ) {
       if (
         op?.kind === 'verify' &&
         op.verify_stage === 'pre_merge' &&
@@ -5902,7 +5906,9 @@ export function createCompletionActionDriver(deps) {
           },
           intent
         );
-      } else {
+        return;
+      }
+      if (intent.worker_decision) {
         writeHold(root_bead_id, {
           head_sha: intent.subject.head_sha,
           base_sha: intent.subject.base_sha,
@@ -5912,8 +5918,8 @@ export function createCompletionActionDriver(deps) {
           summary: null,
           reverify_cancelled: true
         });
+        return;
       }
-      return;
     }
     if (reverifyAuthority(queue, root_bead_id)) {
       if (merged) {

@@ -171,7 +171,7 @@ consistency_check() {
         check_cause="cut after ${WARN_STEP_SECONDS}s"
     fi
     [ -n "$check_cause" ] || check_cause="exit $check_rc"
-    [ "$check_scope" -ne 0 ] || fail "$check_label failed: $check_cause"
+    [ "$check_scope" -ne 0 ] || step_failed "$check_rc" "$check_label failed: $check_cause"
     if [ "$check_rc" -eq 124 ]; then
         notice_cause="$check_name 검사가 ${WARN_STEP_SECONDS}초 안에 끝나지 않았습니다."
     else

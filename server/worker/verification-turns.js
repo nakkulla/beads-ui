@@ -103,8 +103,7 @@ export async function transitionPrCheck(host, action, request, previous) {
  * Find the finished checks that a turn acquired again can land on. The host
  * judges only the full check and confirms its recorded exit even when nobody
  * read the result, so a shorter one it does not know counts by its own
- * confirmed exit. Every submitted check has to count, or none does. One that
- * waits for a person never ran, so it is no result and is left to run.
+ * confirmed exit. Every submitted check has to count, or none does.
  *
  * @param {VerificationQueue} host
  * @param {any} token
@@ -124,8 +123,10 @@ async function reusableChecks(host, token, reference, stages) {
     run.candidate === token.candidate &&
     run.base_sha === token.base_sha;
   try {
-    let complete = !!privateRecord(root('test') + '.command');
-    if (!(await host.supports('adopt'))) {
+    if (
+      !privateRecord(root('test') + '.command') ||
+      !(await host.supports('adopt'))
+    ) {
       return null;
     }
     for (const stage of stages) {
@@ -138,10 +139,6 @@ async function reusableChecks(host, token, reference, stages) {
         request_id: reference.request_id + '/' + stage,
         owner: token.owner
       });
-      if (awaitsPerson(row)) {
-        complete = true;
-        continue;
-      }
       if (
         !command ||
         row.state !== 'finished' ||
@@ -172,7 +169,7 @@ async function reusableChecks(host, token, reference, stages) {
         fence: command.fence
       };
     }
-    return complete ? checks : null;
+    return checks;
   } catch {
     // Without an answer the ordinary recovery decides.
     return null;
@@ -192,6 +189,63 @@ function checkStages(workspace) {
  */
 function checkRequest(root, stage) {
   return root + (stage === 'required' ? '' : '/' + stage);
+}
+
+/**
+ * Ask the host about each check that was submitted under one root id. Null is
+ * a check whose state the host did not tell.
+ *
+ * @param {VerificationQueue} host
+ * @param {any} token
+ * @param {string} root
+ */
+async function submittedChecks(host, token, root) {
+  const dotfiles = token.workspace === 'dotfiles';
+  /** @type {any[]} */
+  const rows = [];
+  for (const stage of checkStages(token.workspace)) {
+    const request_id = checkRequest(root, stage);
+    if (
+      !dotfiles &&
+      !privateRecord(path.join(host.directory, digest(request_id) + '.binding'))
+    ) {
+      continue;
+    }
+    const identity = { version: 1, request_id, owner: token.owner };
+    const row = await host
+      .call('status', identity)
+      .catch(() => host.call('status', identity))
+      .catch(() => null);
+    // The host does not know a dotfiles stage that was never submitted.
+    if (row || !dotfiles) {
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+/**
+ * Whether any check of this verification already ran, under its own requests
+ * or those of the script retry.
+ *
+ * @param {VerificationQueue} host
+ * @param {any} token
+ * @param {string} request_id
+ */
+async function checksRan(host, token, request_id) {
+  const rows = [
+    ...(await submittedChecks(host, token, request_id)),
+    ...(await submittedChecks(host, token, request_id + '/retry'))
+  ];
+  if (
+    rows.some(
+      (row) =>
+        !row || row.child_live || ['running', 'unknown'].includes(row.state)
+    )
+  ) {
+    throw new LandingIssue('landing_check_unconfirmed');
+  }
+  return rows.some((row) => row.attempts > 0);
 }
 
 /**
@@ -1020,7 +1074,9 @@ export function createLandingTurns(
           ) {
             throw new LandingIssue('landing_check_unconfirmed');
           }
-          const reference = (journal.verification ??= {
+          // Only a person's own retry of a held check carries one.
+          const { resubmit_id } = operation;
+          const begin = () => ({
             request_id: operation_id,
             attempt_id: operation.attempt_id,
             deadline_ms: Number.isFinite(deadlineMs()) ? deadlineMs() : null,
@@ -1031,13 +1087,29 @@ export function createLandingTurns(
                 }
               : {}),
             tickets: {},
-            fence: token.fence
+            fence: token.fence,
+            ...(resubmit_id ? { answered: resubmit_id } : {})
           });
-          // Only a person's own retry of a held check carries one.
-          reference.resubmit_id = operation.resubmit_id;
+          let reference = (journal.verification ??= begin());
+          if (!resubmit_id) {
+            delete reference.resubmit_id;
+          }
           if (reference.fence !== token.fence) {
             try {
-              await recoverChecks(host, token, reference, clock.now());
+              if (resubmit_id && reference.answered !== resubmit_id) {
+                if (await checksRan(host, token, reference.request_id)) {
+                  // The finished checks spent their attempts, and the checkout
+                  // they prepared is gone. The person runs all of them again,
+                  // under ids named after this operation. A later operation
+                  // that repeats the same answer keeps those.
+                  reference = journal.verification = begin();
+                } else {
+                  reference.answered = reference.resubmit_id = resubmit_id;
+                }
+              }
+              if (reference.fence !== token.fence) {
+                await recoverChecks(host, token, reference, clock.now());
+              }
             } catch (error) {
               if (error instanceof LandingIssue) {
                 journal.stop = error.code;
@@ -1506,25 +1578,14 @@ export async function checkAwaitsPerson(operation_id, retried) {
     return false;
   }
   const { token, reference } = record;
-  const root =
-    (reference?.request_id ?? operation_id) + (retried ? '/retry' : '');
-  for (const stage of checkStages(token.workspace)) {
-    const request_id = checkRequest(root, stage);
-    if (
-      token.workspace === 'beads-ui' &&
-      !privateRecord(path.join(host.directory, digest(request_id) + '.binding'))
-    ) {
-      continue;
-    }
-    // The host does not know a stage that was never submitted.
-    const row = await host
-      .call('status', { version: 1, request_id, owner: token.owner })
-      .catch(() => null);
-    if (row && awaitsPerson(row) && row.child_live === false) {
-      return true;
-    }
-  }
-  return false;
+  const rows = await submittedChecks(
+    host,
+    token,
+    (reference?.request_id ?? operation_id) + (retried ? '/retry' : '')
+  );
+  return rows.some(
+    (row) => row && awaitsPerson(row) && row.child_live === false
+  );
 }
 
 /**
