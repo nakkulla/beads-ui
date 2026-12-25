@@ -12,6 +12,11 @@ import {
 } from 'vitest';
 import { removeTempDir } from '../../test/remove-temp-dir.js';
 import { createAutoMerge } from './auto-merge.js';
+import {
+  createCompletionActionDriver,
+  createCompletionIntentCoordinator
+} from './completion-intent.js';
+import { evaluateMergeGate } from './merge-gate.js';
 import { createPrPoller } from './pr-poller.js';
 import { createQueueStore } from './queue-store.js';
 import { getWorkerRuntime } from './runtime.js';
@@ -20,6 +25,8 @@ import { getWorkerRuntime } from './runtime.js';
 let tmp_state;
 const WS = '/tmp/example-workspace/auto-merge';
 const HEAD = 'a'.repeat(40);
+/** What an observation carries once it read an issue without the mark. */
+const NOTHING_PENDING = { pending: false, reason: null };
 
 /**
  * @param {'present'|'absent'|'invalid'} declaration_state
@@ -361,6 +368,7 @@ describe('worker/auto-merge — 편입 (UI-yk55 §4.2)', () => {
           base_ref: 'main'
         },
         review_receipt: { state: 'missing', head_sha: HEAD },
+        merge_decision: NOTHING_PENDING,
         session_base_sha: 'b'.repeat(40),
         foreign: foreign
           ? {
@@ -643,7 +651,8 @@ describe('worker/auto-merge — 편입 (UI-yk55 §4.2)', () => {
         head_sha: HEAD,
         base_ref: 'main'
       },
-      review_receipt: { state: 'current', head_sha: HEAD }
+      review_receipt: { state: 'current', head_sha: HEAD },
+      merge_decision: NOTHING_PENDING
     });
     runtime.prObservations.recordVerify(WS, 'UI-1', {
       effective_base_sha: 'b'.repeat(40),
@@ -683,7 +692,8 @@ describe('worker/auto-merge — 편입 (UI-yk55 §4.2)', () => {
         head_sha: HEAD,
         base_ref: 'main'
       },
-      review_receipt: { state: 'current', head_sha: HEAD }
+      review_receipt: { state: 'current', head_sha: HEAD },
+      merge_decision: NOTHING_PENDING
     });
     const auto = createAutoMerge({
       workspace: WS,
@@ -1148,7 +1158,8 @@ describe('worker/auto-merge — 보관 (UI-sd12 §3.3)', () => {
         head_sha: HEAD,
         base_ref: 'main'
       },
-      review_receipt: { state: 'current', head_sha: HEAD }
+      review_receipt: { state: 'current', head_sha: HEAD },
+      merge_decision: NOTHING_PENDING
     });
   }
 
@@ -1394,4 +1405,375 @@ describe('worker/auto-merge — 외부 PR 사람 처리 필요 재등록 (UI-gsb
       'needs_human'
     );
   });
+});
+
+describe('worker/auto-merge — draft PRs (UI-yvny §1, §2)', () => {
+  const bead_id = 'UI-draft';
+
+  afterEach(() => {
+    getWorkerRuntime().prObservations.clear();
+  });
+
+  /**
+   * An enroller over the real eligibility judgment, for one Worker PR whose
+   * draft flag and mergeability the test sets.
+   *
+   * @param {{ automatic?: boolean }} [options]
+   */
+  function draftable({ automatic = true } = {}) {
+    const store = park(createQueueStore(), [bead_id]);
+    /** @param {boolean} on */
+    const toggle = (on) =>
+      store.toggleAutoMerge(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        on
+      });
+    toggle(automatic);
+    const auto = createAutoMerge({
+      workspace: WS,
+      store,
+      lane: () => [{ bead_id, external: false }],
+      verifyState: () => verifyPolicy('absent')
+    });
+    /** @param {Partial<import('./gh.js').PrDetail>} [pr] */
+    const observe = (pr = {}) =>
+      getWorkerRuntime().prObservations.record(WS, bead_id, {
+        pr: {
+          number: 1,
+          url: 'https://github.com/o/r/pull/1',
+          state: 'OPEN',
+          mergeable: 'MERGEABLE',
+          merge_state_status: 'CLEAN',
+          head_ref: bead_id,
+          head_sha: HEAD,
+          base_ref: 'main',
+          is_draft: false,
+          ...pr
+        },
+        review_receipt: { state: 'current', head_sha: HEAD },
+        merge_decision: NOTHING_PENDING
+      });
+    return { store, auto, observe, toggle };
+  }
+
+  test.each([
+    { mergeable: 'MERGEABLE', merge_state_status: 'CLEAN' },
+    { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' }
+  ])('enrolls no $merge_state_status draft', (mergeability) => {
+    const { auto, observe } = draftable();
+    observe({ ...mergeability, is_draft: true });
+
+    const result = auto.enroll();
+
+    expect(result.queued).toBe(0);
+  });
+
+  test('enrolls the same commit again once a queued PR is no longer a draft', async () => {
+    const { store, auto, observe } = draftable();
+    observe();
+    auto.enroll();
+    const entry = observe({ is_draft: true });
+    const driver = createCompletionActionDriver({
+      workspace: WS,
+      store,
+      prActions: {
+        completionGate: async () => ({
+          ok: true,
+          target_base: 'main',
+          base_sha: 'b'.repeat(40),
+          subject: store.snapshot(WS).completion_intents[bead_id].subject,
+          verdict: evaluateMergeGate(entry, {
+            review_receipt_state: 'current',
+            verify_receipt_state: { declaration_state: 'absent', receipt: null }
+          }),
+          evidence: {}
+        })
+      }
+    });
+    await createCompletionIntentCoordinator({
+      workspace: WS,
+      store,
+      observe: driver.observe,
+      onAction: driver.onAction
+    }).reconcile();
+    const while_draft = [
+      store.snapshot(WS).merge_queue.length,
+      auto.enroll().queued
+    ];
+    observe();
+
+    const back = auto.enroll();
+
+    expect(while_draft).toEqual([0, 0]);
+    expect(back.queued).toBe(1);
+    expect(back.queue.completion_intents[bead_id]).toMatchObject({
+      phase: 'gating',
+      subject: { head_sha: HEAD }
+    });
+  });
+
+  test('leaves a commit whose sent merge a draft kept from landing to a new [머지] (UI-yvny §4)', () => {
+    const { store, auto, observe } = draftable();
+    const pr_url = 'https://github.com/o/r/pull/1';
+    observe();
+    auto.enroll();
+    store.recordMergeSend(WS, {
+      request_id: 'request-1',
+      bead_id,
+      pr_url,
+      head_sha: HEAD,
+      target_base: 'main',
+      turn_id: null,
+      sent_at: 1,
+      deadline_at: 2,
+      process: null,
+      exit: null
+    });
+    store.settleUnlandedMerge(WS, {
+      pr_url,
+      request_id: 'request-1',
+      head_sha: HEAD,
+      reason: 'pr_draft'
+    });
+    observe({ is_draft: false });
+    const restarted = createQueueStore();
+
+    const queued = [store, restarted].map(
+      (from) =>
+        createAutoMerge({
+          workspace: WS,
+          store: from,
+          lane: () => [{ bead_id, external: false }],
+          verifyState: () => verifyPolicy('absent')
+        }).enroll().queued
+    );
+    const clicked = restarted.forceDirectMerge(WS, {
+      bead_id,
+      pr_url,
+      pr_number: 1,
+      head_sha: HEAD,
+      target_base: 'main'
+    });
+
+    expect(queued).toEqual([0, 0]);
+    expect(clicked.queue.merge_queue.map((entry) => entry.bead_id)).toEqual([
+      bead_id
+    ]);
+  });
+
+  test.each([
+    {
+      item: 'an item that had no completion root',
+      /** @param {ReturnType<typeof draftable>} h */
+      end: ({ store }) => {
+        const pr_url = 'https://github.com/o/r/pull/1';
+        store.recordMergeSend(WS, {
+          request_id: 'request-1',
+          bead_id,
+          pr_url,
+          head_sha: HEAD,
+          target_base: 'main',
+          turn_id: null,
+          sent_at: 1,
+          deadline_at: 2,
+          process: null,
+          exit: null
+        });
+        store.settleUnlandedMerge(WS, {
+          pr_url,
+          request_id: 'request-1',
+          head_sha: HEAD,
+          reason: 'pr_draft'
+        });
+      }
+    },
+    {
+      item: 'a paused completion root',
+      /** @param {ReturnType<typeof draftable>} h */
+      end: ({ store, auto, toggle }) => {
+        toggle(true);
+        auto.enroll();
+        toggle(false);
+        store.pauseCompletionIntent(WS, { root_bead_id: bead_id });
+        store.recordMergeSkip(WS, {
+          bead_id,
+          head_sha: HEAD,
+          reason: 'retry_exhausted:pr_draft'
+        });
+      }
+    }
+  ])(
+    'leaves the ended commit of $item to a new [머지] when automatic merge is turned on (UI-yvny §4)',
+    ({ end }) => {
+      const h = draftable({ automatic: false });
+      h.observe();
+      end(h);
+      h.toggle(true);
+
+      const enrolled = h.auto.enroll();
+      const clicked = h.store.forceDirectMerge(WS, {
+        bead_id,
+        pr_url: 'https://github.com/o/r/pull/1',
+        pr_number: 1,
+        head_sha: HEAD,
+        target_base: 'main'
+      });
+
+      expect(enrolled.queued).toBe(0);
+      expect(enrolled.queue.auto_merge_skips[bead_id].reason).toBe(
+        'retry_exhausted:pr_draft'
+      );
+      expect(clicked.queue.merge_queue).toMatchObject([{ bead_id }]);
+    }
+  );
+});
+
+describe('worker/auto-merge — the merge decision of the user (UI-yvny §3)', () => {
+  const bead_id = 'UI-asked';
+  const pr_url = 'https://github.com/o/r/pull/7';
+
+  afterEach(() => {
+    getWorkerRuntime().externalPrs.clear();
+    getWorkerRuntime().prObservations.clear();
+  });
+
+  /**
+   * One green open PR of a marked issue under a real poller, whose every fanout
+   * runs the enroller the way a queue change does in a server.
+   *
+   * @param {'Worker'|'session'} owner
+   * @param {Record<string, unknown>} [metadata] - What the issue carries now.
+   * @param {{ head_sha: string }} [tip] - The commit the PR is at now.
+   */
+  function marked(
+    owner,
+    metadata = { merge_decision: 'user' },
+    tip = { head_sha: HEAD }
+  ) {
+    const { externalPrs, prObservations } = getWorkerRuntime();
+    const store = createQueueStore();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    if (owner === 'session') {
+      externalPrs.replace(WS, [{ bead_id, pr_url, pr_number: 7 }]);
+    } else {
+      const attempt_id = `att-${bead_id}`;
+      store.appendAttempt(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        attempt: {
+          attempt_id,
+          bead_id,
+          target_base: 'main',
+          base_oid: 'b'.repeat(40)
+        }
+      });
+      store.moveToPrWait(WS, {
+        bead_id,
+        attempt_id,
+        patch: {
+          status: 'done',
+          finished_at: 1,
+          verify_result: /** @type {any} */ ({
+            ok: true,
+            reason: 'ok',
+            pr_url,
+            pr_number: 7
+          })
+        }
+      });
+    }
+    const auto = createAutoMerge({
+      workspace: WS,
+      store,
+      verifyState: () => verifyPolicy('absent')
+    });
+    const poller = createPrPoller({
+      workspace: WS,
+      repo: WS,
+      store,
+      observations: prObservations,
+      gitRun: async () => ({
+        code: 0,
+        stdout: `${'b'.repeat(40)}\trefs/heads/main\n`,
+        stderr: ''
+      }),
+      getSubscriberCount: () => 1,
+      external: { refresh: async () => {}, list: () => externalPrs.list(WS) },
+      gh: {
+        repoSlug: async () => 'o/r',
+        prDetail: async () => ({
+          state: 'ok',
+          data: {
+            number: 7,
+            url: pr_url,
+            state: 'OPEN',
+            mergeable: 'MERGEABLE',
+            merge_state_status: 'CLEAN',
+            head_ref: bead_id,
+            head_sha: tip.head_sha,
+            base_ref: 'main',
+            is_draft: false
+          }
+        })
+      },
+      readIssue: async () => ({
+        status: 'resolved',
+        metadata: { route: 'quick_fix', ...metadata }
+      }),
+      notifyChanged: () => auto.scan()
+    });
+    return { store, poller };
+  }
+
+  test.each(/** @type {const} */ (['Worker', 'session']))(
+    'never queues a marked %s PR from its first observation on',
+    async (owner) => {
+      const { store, poller } = marked(owner);
+      await poller.tick();
+      const first = store.snapshot(WS);
+
+      await poller.tick();
+
+      const passes = [first, store.snapshot(WS)];
+      expect(passes.map((queue) => queue.merge_queue)).toEqual([[], []]);
+      expect(
+        passes.map((queue) => queue.merge_shelved[bead_id]?.source)
+      ).toEqual(['merge_decision', 'merge_decision']);
+    }
+  );
+
+  test.each([
+    { commit: 'the same commit', head_sha: HEAD },
+    { commit: 'a commit pushed meanwhile', head_sha: 'd'.repeat(40) }
+  ])(
+    'queues $commit of a session PR it had queued before once a restart and the hold are over',
+    async ({ head_sha }) => {
+      /** @type {Record<string, unknown>} */
+      const metadata = {};
+      const tip = { head_sha: HEAD };
+      const { store, poller } = marked('session', metadata, tip);
+      await poller.tick();
+      const first = store.snapshot(WS);
+      metadata.merge_decision = 'user';
+      await poller.tick();
+      const held = store.snapshot(WS);
+      tip.head_sha = head_sha;
+      getWorkerRuntime().prObservations.clear();
+      store.setMergeShelved(WS, {
+        expected_revision: held.revision,
+        bead_id,
+        on: false,
+        released_pr_url: pr_url
+      });
+
+      await poller.tick();
+
+      const passes = [first, held, store.snapshot(WS)];
+      expect(
+        passes.map((queue) => queue.merge_queue.map((entry) => entry.bead_id))
+      ).toEqual([[bead_id], [], [bead_id]]);
+    }
+  );
 });

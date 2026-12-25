@@ -145,6 +145,15 @@ export const FAILURE_SENTENCES = Object.freeze({
   cleanup_failed: '머지 후 정리가 끝나지 못했습니다.',
   retry_exhausted: '자동 재시도를 모두 쓰고도 같은 실패가 이어졌습니다.',
   conflict_unresolved: '충돌 해소가 끝나지 못했습니다.',
+  // UI-yvny: a merge held back or ended before it landed. These say what
+  // happened; the PR 대기 card adds what is left to press.
+  pr_draft: '초안 PR이라 병합되지 않았습니다.',
+  merge_decision_pending: '병합을 사용자가 결정하기로 한 PR입니다.',
+  merge_call_unconfirmed:
+    '이전 병합 명령의 결과가 아직 확인되지 않아 새 명령을 보내지 않았습니다.',
+  merge_not_landed: '보낸 병합 명령이 반영되지 않았습니다.',
+  landing_write_exhausted:
+    '병합 차례의 시도 횟수를 모두 썼지만 병합되지 않았습니다.',
   internal_record_failed: 'Worker 내부 기록이 실패해 진행을 멈췄습니다.',
   // UI-jf33: enclosed foreign landing — 착지가 rig가 아닌 다른 저장소에서
   // 일어난 quick_fix. 판정 저장소를 고르지 못한 이유를 각각 이름한다.
@@ -233,6 +242,52 @@ export function foreignHandoffSentence(code) {
   return Object.hasOwn(FOREIGN_HANDOFF_SENTENCES, cause)
     ? FOREIGN_HANDOFF_SENTENCES[cause]
     : null;
+}
+
+/** How a draft becomes a merge target again (UI-yvny §6). */
+export const DRAFT_WAIT_SENTENCE =
+  'GitHub에서 초안을 풀면 다시 병합 대상이 됩니다';
+
+/** What `[보관 해제]` answers when the PR of the clicked card changed. */
+export const SHELF_TARGET_CHANGED_SENTENCE =
+  'PR이 바뀌어 보관을 풀지 않았습니다. 카드의 PR을 확인한 뒤 다시 누르세요.';
+
+/**
+ * Why a sent merge without a known outcome needs a person (UI-yvny §4), by the
+ * `wait` of its `merge_sends` record. The other waits end by themselves and
+ * have no sentence.
+ *
+ * @type {Readonly<Record<string, string>>}
+ */
+export const MERGE_SEND_SENTENCES = Object.freeze({
+  evidence_missing: '보낸 병합 명령이 끝났는지 확인할 기록이 없습니다.',
+  commit_changed: '병합 명령을 보낸 뒤 PR의 커밋이 바뀌었습니다.'
+});
+
+/** @type {ReadonlySet<string>} */
+const MERGE_REFUSALS = new Set([
+  'pr_draft',
+  'merge_decision_pending',
+  'merge_call_unconfirmed',
+  'merge_not_landed',
+  'landing_write_exhausted'
+]);
+
+/**
+ * What a `[머지]` the Worker did not carry out answers (UI-yvny §6), or null
+ * for a reason that keeps the words it had.
+ *
+ * @param {unknown} reason
+ * @returns {string|null}
+ */
+export function mergeRefusalSentence(reason) {
+  if (reason === 'pr_draft') {
+    return `초안 PR이라 병합하지 않았습니다. ${DRAFT_WAIT_SENTENCE}`;
+  }
+  // An ended commit does not come back by itself, so it promises no return.
+  const token =
+    typeof reason === 'string' ? reason.replace(/^retry_exhausted:/, '') : '';
+  return MERGE_REFUSALS.has(token) ? FAILURE_SENTENCES[token] : null;
 }
 
 /** Recovery reason → what is awaited and what releases the wait. */

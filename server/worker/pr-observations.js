@@ -19,6 +19,7 @@
  * @import { PrDetail } from './gh.js'
  */
 import path from 'node:path';
+import { prHoldOf } from './merge-gate.js';
 
 /**
  * A local `verify_cmd` run result, bound to the head SHA it ran against.
@@ -83,6 +84,10 @@ import path from 'node:path';
  * @property {string|null} [verification_base_sha]
  * @property {boolean} [verification_deferred]
  * @property {{ pr_number: number, head_sha: string, reason: string }} [review_action]
+ * @property {import('./merge-gate.js').MergeDecision} [merge_decision] - Whether
+ * the user still has to decide the merge (UI-yvny §3), judged from the issue
+ * this pass read. Absent when it read none, and then nothing is enrolled from
+ * the record.
  */
 
 /**
@@ -203,7 +208,7 @@ export function createPrObservationStore(options = {}) {
      *
      * @param {string} workspace
      * @param {string} bead_id
-     * @param {{ error?: string|null, failure_class?: import('./gh.js').GithubFailureClass, pr?: PrDetail|null, implementation_review?:string, review_receipt?: ReviewReceiptObservation|null, foreign?: ForeignObservation|null, session_base_sha?: string|null, verification_base_sha?: string|null, review_observed?: boolean, presentation_only?: boolean, read_order?: number }} input
+     * @param {{ error?: string|null, failure_class?: import('./gh.js').GithubFailureClass, pr?: PrDetail|null, implementation_review?:string, review_receipt?: ReviewReceiptObservation|null, foreign?: ForeignObservation|null, session_base_sha?: string|null, verification_base_sha?: string|null, review_observed?: boolean, presentation_only?: boolean, read_order?: number, merge_decision?: import('./merge-gate.js').MergeDecision|null }} input
      * @returns {PrObservationEntry}
      */
     record(workspace, bead_id, input) {
@@ -236,6 +241,7 @@ export function createPrObservationStore(options = {}) {
         review.state !== 'undetermined';
       const review_action =
         pr?.state !== 'OPEN' ||
+        prHoldOf(pr, input.merge_decision) ||
         pr.merge_state_status !== 'CLEAN' ||
         pr.mergeable !== 'MERGEABLE'
           ? null
@@ -286,6 +292,9 @@ export function createPrObservationStore(options = {}) {
           : same_pr && shown?.verification_base_sha !== undefined
             ? { verification_base_sha: shown.verification_base_sha }
             : {}),
+        ...(input.merge_decision
+          ? { merge_decision: input.merge_decision }
+          : {}),
         ...(input.foreign ? { foreign: input.foreign } : {}),
         ...(input.session_base_sha !== undefined
           ? { session_base_sha: input.session_base_sha }

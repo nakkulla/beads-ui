@@ -2218,3 +2218,422 @@ describe('shared PR 대기 projection — 이어가기 대화 (UI-vviq)', () => 
     ]);
   });
 });
+
+describe('shared PR 대기 projection — 초안과 병합 결정 대기 (UI-yvny §6)', () => {
+  const PR_URL = 'https://github.com/o/r/pull/7';
+  const DRAFT_TEXT = 'GitHub에서 초안을 풀면 다시 병합 대상이 됩니다';
+
+  /**
+   * One held row: a draft, or a PR whose merge the user decides.
+   *
+   * @param {'draft'|'decision'} kind
+   * @param {{ pr?: Record<string, unknown>, observation?: Record<string, unknown>, queue?: Record<string, unknown> }} [patch]
+   * @returns {any}
+   */
+  function heldRow(kind, patch = {}) {
+    const decision = kind === 'decision';
+    return rowsOf(
+      workspace({
+        merge_direct: true,
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        ...(decision
+          ? { merge_shelved: { 'A-1': { at: 1, source: 'merge_decision' } } }
+          : {}),
+        pr_observations: {
+          'A-1': {
+            pr: {
+              number: 7,
+              url: PR_URL,
+              state: 'OPEN',
+              base_ref: 'main',
+              head_sha: 'h1',
+              is_draft: !decision,
+              ...patch.pr
+            },
+            // The server sends this for every open PR.
+            implementation_review: 'pending',
+            ...(decision
+              ? { merge_decision: { reason: null, last_failure: null } }
+              : {}),
+            gate: {
+              enabled: false,
+              tier: 'pr_hold',
+              gate_badge: decision ? '병합 결정 대기' : '초안 PR',
+              base_badge: '',
+              reason: decision ? 'merge_decision_pending' : 'pr_draft'
+            },
+            ...patch.observation
+          }
+        },
+        ...patch.queue
+      })
+    )[0];
+  }
+
+  /**
+   * One row without a hold whose sent merge has no known outcome.
+   *
+   * @param {Record<string, unknown>} send
+   * @returns {any}
+   */
+  function sentRow(send) {
+    return rowsOf(
+      workspace({
+        merge_direct: true,
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        direct_merges: {
+          'A-1': {
+            state: 'calling',
+            pr_url: PR_URL,
+            head_sha: 'h1',
+            target_base: 'main'
+          }
+        },
+        merge_sends: {
+          [PR_URL]: {
+            bead_id: 'A-1',
+            pr_url: PR_URL,
+            head_sha: 'h1',
+            turn_id: null,
+            deadline_at: new Date(2026, 11, 25, 9, 30).getTime(),
+            ...send
+          }
+        },
+        pr_observations: {
+          'A-1': {
+            pr: {
+              number: 7,
+              url: PR_URL,
+              state: 'OPEN',
+              base_ref: 'main',
+              head_sha: 'h1'
+            },
+            gate: GREEN_GATE.gate
+          }
+        }
+      })
+    )[0];
+  }
+
+  /**
+   * The slot-3 lines drawn under the title.
+   *
+   * @param {any} row
+   * @returns {string[]}
+   */
+  function linesUnderTitle(row) {
+    const host = document.createElement('div');
+    render(miniRow(row), host);
+    return Array.from(
+      host.querySelectorAll(
+        '.worker-mini__body ~ .worker-mini__reason-line > div'
+      ),
+      (line) => (line.textContent || '').trim()
+    );
+  }
+
+  /**
+   * @param {any} row
+   * @returns {string[]}
+   */
+  function footButtons(row) {
+    const host = document.createElement('div');
+    render(miniRow(row), host);
+    return Array.from(
+      host.querySelectorAll(
+        '.worker-mini__merge, .worker-mini__shelve, .worker-mini__defer'
+      ),
+      (button) => (button.textContent || '').trim()
+    );
+  }
+
+  test.each(
+    /** @type {Array<['draft'|'decision', string]>} */ ([
+      ['draft', '초안 PR'],
+      ['decision', '병합 결정 대기']
+    ])
+  )('names a %s row in slot 1 without a warning colour', (kind, label) => {
+    const row = heldRow(kind);
+
+    expect([badgeText(row), row.alert, row.live_badge]).toEqual([
+      label,
+      false,
+      null
+    ]);
+  });
+
+  test('says under a draft how it becomes a merge target again', () => {
+    const row = heldRow('draft');
+
+    expect([linesUnderTitle(row), row.reason]).toEqual([[DRAFT_TEXT], '']);
+  });
+
+  test('says the reason, the draft and the last merge failure under a decision row', () => {
+    const row = heldRow('decision', {
+      pr: { is_draft: true },
+      observation: {
+        merge_decision: {
+          reason: '배포 창을 먼저 확인',
+          last_failure: 'merge_failed:conflict'
+        }
+      }
+    });
+
+    expect([linesUnderTitle(row), row.reason]).toEqual([
+      [
+        '사유: 배포 창을 먼저 확인',
+        '초안 PR — GitHub에서 초안을 풀어야 병합할 수 있습니다',
+        '마지막 병합 실패: base와 충돌합니다'
+      ],
+      ''
+    ]);
+  });
+
+  test('draws only the decision facts that exist', () => {
+    const row = heldRow('decision');
+
+    const lines = linesUnderTitle(row);
+
+    expect([badgeText(row), lines]).toEqual(['병합 결정 대기', []]);
+  });
+
+  test.each([
+    ['target_changed', '병합하려던 PR이나 커밋이 바뀌었습니다'],
+    ['merge_not_landed', '보낸 병합 명령이 반영되지 않았습니다'],
+    [
+      'landing_write_exhausted',
+      '병합 차례의 시도 횟수를 모두 썼지만 병합되지 않았습니다'
+    ],
+    ['pr_draft', '초안 PR이라 병합되지 않았습니다'],
+    ['merge_failed:auth', 'GitHub 인증 실패'],
+    ['future_reason', 'future_reason']
+  ])('says the last failure %s in words', (last_failure, words) => {
+    const row = heldRow('decision', {
+      observation: { merge_decision: { reason: null, last_failure } }
+    });
+
+    expect(linesUnderTitle(row)).toEqual([`마지막 병합 실패: ${words}`]);
+  });
+
+  test('gives a decision row [머지], [보관 해제] and [보류로 전환]', () => {
+    const row = heldRow('decision');
+
+    expect([footButtons(row), row.merge_enabled]).toEqual([
+      ['머지', '보관 해제', '⏸ 보류로 전환'],
+      true
+    ]);
+  });
+
+  test('keeps [머지] and [보관] pressable on a draft', () => {
+    const row = heldRow('draft');
+
+    expect([footButtons(row), row.merge_enabled]).toEqual([
+      ['머지', '보관'],
+      true
+    ]);
+  });
+
+  test('sends the shown commit from a decision row that conflicts', () => {
+    const row = heldRow('decision', {
+      pr: { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' }
+    });
+
+    expect([
+      footButtons(row)[0],
+      row.merge_enabled,
+      row.direct_request?.payload
+    ]).toEqual([
+      '머지',
+      true,
+      {
+        bead_id: 'A-1',
+        pr_number: 7,
+        pr_url: PR_URL,
+        target_base: 'main',
+        head_sha: 'h1'
+      }
+    ]);
+  });
+
+  test('says in the decision tooltip what [머지] passes and what [보관 해제] is for', () => {
+    const row = heldRow('decision');
+
+    expect(row.merge_title).toBe(
+      '보관을 풀고 이 커밋을 바로 병합합니다. 다른 카드의 [머지]처럼 리뷰 보류와 머지 전 검증을 넘습니다. 평소 검사를 거쳐 병합하려면 [보관 해제]를 누르세요'
+    );
+  });
+
+  test('promises no merge in the draft tooltip', () => {
+    const row = heldRow('draft', {
+      queue: { workspace_info: { repo_ops: { deploy: true } } }
+    });
+
+    expect(row.merge_title).toBe(
+      `초안 PR이라 병합하지 않습니다. ${DRAFT_TEXT}`
+    );
+  });
+
+  test('keeps a decision row out of the 보관 bundle and out of automatic merge', () => {
+    const row = heldRow('decision');
+
+    expect([row.shelved, row.auto_held]).toEqual([false, true]);
+  });
+
+  test('puts the PR of the card on [보관 해제]', () => {
+    const host = document.createElement('div');
+
+    render(miniRow(heldRow('decision')), host);
+
+    expect(
+      host.querySelector('.worker-mini__shelve')?.getAttribute('data-pr-url')
+    ).toBe(PR_URL);
+  });
+
+  test('locks [보관 해제] until the shelf it lifts is written', () => {
+    const written = heldRow('decision');
+    const unwritten = heldRow('decision', { queue: { merge_shelved: {} } });
+
+    expect([
+      footButtons(unwritten),
+      written.shelve_enabled,
+      unwritten.shelve_enabled
+    ]).toEqual([['머지', '보관 해제'], true, false]);
+  });
+
+  test('waits for the decision before the PR was observed', () => {
+    const row = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        merge_shelved: { 'A-1': { at: 1, source: 'merge_decision' } }
+      })
+    )[0];
+
+    expect([badgeText(row), row.shelved, row.auto_held]).toEqual([
+      '병합 결정 대기',
+      false,
+      true
+    ]);
+  });
+
+  test('shows the merge under way once the person asked for it', () => {
+    const row = heldRow('decision', {
+      queue: { merge_shelved: {} },
+      observation: { merge_decision: undefined }
+    });
+
+    expect([badgeText(row), row.alert]).toEqual(['머지 진행 중', false]);
+  });
+
+  test.each([
+    [
+      'evidence_missing',
+      null,
+      '보낸 병합 명령이 끝났는지 확인할 기록이 없습니다. 확인 기한(2026-12-25 09:30)이 지나면 [머지]로 다시 병합할 수 있습니다'
+    ],
+    [
+      'evidence_missing',
+      'turn-1',
+      '보낸 병합 명령이 끝났는지 확인할 기록이 없습니다. 세션에 요청해 병합 차례를 정리하면 다시 병합할 수 있습니다'
+    ],
+    [
+      'commit_changed',
+      'turn-1',
+      '병합 명령을 보낸 뒤 PR의 커밋이 바뀌었습니다. 세션에 요청해 병합 차례를 정리하면 다시 병합할 수 있습니다'
+    ],
+    [
+      'commit_changed',
+      null,
+      '병합 명령을 보낸 뒤 PR의 커밋이 바뀌었습니다. 확인 기한(2026-12-25 09:30)이 지나면 Worker가 이전 명령을 정리합니다'
+    ]
+  ])(
+    'says why a sent merge with %s on turn %s needs a person and keeps [머지]',
+    (wait, turn_id, sentence) => {
+      const row = sentRow({ wait, turn_id });
+
+      expect([
+        badgeText(row),
+        linesUnderTitle(row),
+        row.merge_action,
+        row.merge_enabled
+      ]).toEqual(['조치 필요', [sentence], true, true]);
+    }
+  );
+
+  test('says why an ended merge root stopped and keeps [머지]', () => {
+    const row = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        pr_observations: { 'A-1': GREEN_GATE },
+        completion_status: {
+          'A-1': {
+            phase: 'needs_human',
+            subject_bead_id: 'A-1',
+            head_sha: null,
+            terminal_reason: 'retry_exhausted:merge_not_landed'
+          }
+        }
+      })
+    )[0];
+
+    expect([linesUnderTitle(row), row.merge_action, row.merge_enabled]).toEqual(
+      [
+        [
+          '보낸 병합 명령이 반영되지 않았습니다 — 이 커밋은 자동으로 다시 병합하지 않습니다. [머지]를 누르면 다시 시도합니다'
+        ],
+        true,
+        true
+      ]
+    );
+  });
+
+  test('says why an ended item without a root stopped while automatic merge is off', () => {
+    const row = rowsOf(
+      workspace({
+        pr_wait: [{ bead_id: 'A-1', added_at: 1 }],
+        auto_merge: false,
+        auto_merge_skips: {
+          'A-1': {
+            head_sha: 'h1',
+            reason: 'retry_exhausted:landing_write_exhausted',
+            at: 1
+          }
+        },
+        pr_observations: {
+          'A-1': { ...GREEN_GATE, pr: { ...GREEN_GATE.pr, head_sha: 'h1' } }
+        }
+      })
+    )[0];
+
+    expect([
+      badgeText(row),
+      row.reason,
+      linesUnderTitle(row),
+      row.merge_enabled
+    ]).toEqual([
+      '조치 필요',
+      '',
+      [
+        '병합 차례의 시도 횟수를 모두 썼지만 병합되지 않았습니다 — 이 커밋은 자동으로 다시 병합하지 않습니다. [머지]를 누르면 다시 시도합니다'
+      ],
+      true
+    ]);
+  });
+
+  test('asks a draft whose merge already ended for a new [머지]', () => {
+    const row = heldRow('draft', {
+      queue: {
+        auto_merge_skips: {
+          'A-1': { head_sha: 'h1', reason: 'retry_exhausted:pr_draft', at: 1 }
+        }
+      }
+    });
+
+    expect([badgeText(row), row.alert, linesUnderTitle(row)]).toEqual([
+      '초안 PR',
+      false,
+      [
+        '초안 PR이라 병합되지 않았습니다 — 이 커밋은 자동으로 다시 병합하지 않습니다. 초안을 푼 뒤 [머지]를 누르세요'
+      ]
+    ]);
+  });
+});

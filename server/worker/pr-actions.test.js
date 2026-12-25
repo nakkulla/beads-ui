@@ -752,7 +752,7 @@ const ON_BASE = {
 };
 
 describe('managed PR completion after a competing landing', () => {
-  /** @param {{moves?:number,write_move?:boolean,unreadable?:number,reset?:boolean,fail_deploy?:boolean,failed_read?:boolean,unready?:boolean,deadline?:number,stop?:string,on_wait?:string,unknown?:'grant'|'write',failed_check?:boolean,no_seat?:boolean}} [options] */
+  /** @param {{moves?:number,write_move?:boolean,unreadable?:number,reset?:boolean,fail_deploy?:boolean,failed_read?:boolean,unready?:boolean,deadline?:number,stop?:string,on_wait?:string,unknown?:'grant'|'write',failed_check?:boolean,no_seat?:boolean,draft_on_grant?:boolean}} [options] */
   function landing(options = {}) {
     const repo = path.join(tmp_state, 'beads-ui');
     fs.mkdirSync(repo);
@@ -861,6 +861,9 @@ describe('managed PR completion after a competing landing', () => {
       if (action === 'claim') {
         row.state = 'held';
         row.fence++;
+        if (options.draft_on_grant && row.fence === 1) {
+          pr.is_draft = true;
+        }
         if (moves-- > 0) {
           tip = options.reset ? original : advance();
           git('update-ref', 'refs/heads/main', tip);
@@ -1070,6 +1073,7 @@ describe('managed PR completion after a competing landing', () => {
       });
     return {
       open,
+      pr,
       row,
       waits,
       checked,
@@ -1133,6 +1137,90 @@ describe('managed PR completion after a competing landing', () => {
       expect(h.row.attempts).toBe(1);
     }
   );
+
+  describe('for a PR that turned draft on its turn (UI-yvny §2)', () => {
+    /** @param {ReturnType<typeof seedStore>} store */
+    const automate = (store) =>
+      store.toggleAutoMerge(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        on: true
+      });
+
+    /**
+     * Queue the PR the way automatic merge does.
+     *
+     * @param {ReturnType<typeof seedStore>} store
+     * @param {import('./gh.js').PrDetail} pr
+     * @param {boolean} rooted - As a completion root.
+     */
+    const enroll = (store, pr, rooted) =>
+      store.enqueueMergeAuto(WS, {
+        entries: [
+          {
+            bead_id: BEAD,
+            head_sha: pr.head_sha,
+            target_base: 'main',
+            ...(rooted
+              ? {
+                  completion: {
+                    source_attempt_id: 'a1',
+                    target_base: 'main',
+                    subject: {
+                      role: /** @type {const} */ ('root'),
+                      bead_id: BEAD,
+                      pr_url: pr.url,
+                      head_sha: pr.head_sha,
+                      base_sha: 'b'.repeat(40),
+                      merged_sha: null
+                    }
+                  }
+                }
+              : {})
+          }
+        ]
+      });
+
+    test('lands a completion root on the turn it had once the draft is over', async () => {
+      const h = landing({ draft_on_grant: true });
+      const { actions, store } = h.open();
+      automate(store);
+      enroll(store, h.pr, true);
+      const held = await actions.merge(BEAD);
+      store.leaveMergeQueue(WS, BEAD);
+      h.pr.is_draft = false;
+      enroll(store, h.pr, true);
+
+      const result = await h.open().actions.merge(BEAD);
+
+      expect(held.reason).toBe('pr_draft');
+      expect(result.action).toBe('merged');
+      expect(h.ids.size).toBe(1);
+      expect(h.row).toMatchObject({ ticket: 7, attempts: 1, attempt_limit: 1 });
+    });
+
+    test('lands an item without a completion root on the turn it had', async () => {
+      const h = landing({ draft_on_grant: true });
+      const { actions, store } = h.open();
+      automate(store);
+      enroll(store, h.pr, false);
+      await createMergeQueue({
+        workspace: WS,
+        store,
+        merge: actions.merge,
+        observePr: async () => ({ state: 'OPEN', error: null }),
+        headSha: () => h.pr.head_sha
+      }).kick();
+      const left = store.snapshot(WS);
+      h.pr.is_draft = false;
+      enroll(store, h.pr, false);
+
+      const result = await h.open().actions.merge(BEAD);
+
+      expect([left.merge_queue, left.auto_merge_skips]).toEqual([[], {}]);
+      expect(result.action).toBe('merged');
+      expect(h.ids.size).toBe(1);
+    });
+  });
 
   test('keeps a failed verification blocked after the PR turn pauses', async () => {
     const h = landing({ failed_check: true });
@@ -2089,6 +2177,392 @@ describe('merge click — driver-approved latest probe (UI-yup9)', () => {
     expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
   });
 
+  describe('of a draft PR (UI-yvny §1)', () => {
+    const DRAFT = prOf({
+      mergeable: 'CONFLICTING',
+      merge_state_status: 'DIRTY',
+      is_draft: true
+    });
+
+    test('blocks a conflicting draft as pr_draft', async () => {
+      const h = makeActions({ details: [DRAFT] });
+
+      const result = await h.actions.probeMergeability(BEAD);
+
+      expect(result).toMatchObject({
+        ok: false,
+        kind: 'blocked',
+        reason: 'pr_draft',
+        head_sha: 'sha-aaa',
+        base_ref: 'main'
+      });
+    });
+
+    test('refuses a merge of a conflicting draft without a resolver', async () => {
+      const h = makeActions({ details: [DRAFT] });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        ok: false,
+        action: 'refused',
+        reason: 'pr_draft'
+      });
+      expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+    });
+
+    test('starts no resolver when the approved conflict turned draft', async () => {
+      const h = makeActions({ details: [DRAFT] });
+
+      const result = await h.actions.dispatchConflict(BEAD, {
+        head_sha: 'sha-aaa',
+        base_ref: 'main',
+        head_ref: BEAD
+      });
+
+      expect(result).toMatchObject({ ok: false, reason: 'pr_draft' });
+      expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
+    });
+
+    test('starts no verification', async () => {
+      const repoOperations = failedVerifyOperations();
+      const h = makeActions({
+        details: [prOf({ is_draft: true })],
+        repoOperations
+      });
+
+      await h.actions.probeMergeability(BEAD);
+
+      expect(repoOperations.ensureVerify).not.toHaveBeenCalled();
+    });
+
+    test('sends no merge command when the PR turned draft after the gate', async () => {
+      const h = makeActions({ details: [prOf(), prOf({ is_draft: true })] });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({ action: 'refused', reason: 'pr_draft' });
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+    });
+
+    test('gives the landing turn back when the PR turned draft while waiting for it', async () => {
+      const release = vi.fn(async () => {});
+      const pr = prOf({ head_sha: '9'.repeat(40) });
+      const h = makeActions({
+        details: [pr, { ...DRAFT, head_sha: pr.head_sha }],
+        landingTurns: /** @type {any} */ ({
+          enabled: async () => true,
+          acquire: async () => ({
+            current: async () => true,
+            begin: async () => {},
+            observe: async () => {},
+            release
+          })
+        }),
+        repoOperations: {
+          hasConfig: async () => ({
+            ok: true,
+            present: false,
+            verify_script_path: null
+          })
+        }
+      });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({ action: 'refused', reason: 'pr_draft' });
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+      expect(release).toHaveBeenCalled();
+    });
+  });
+
+  describe('of a PR whose merge the user decides (UI-yvny §3)', () => {
+    const MARKED = { merge_decision: 'user' };
+    const CONFLICTING = prOf({
+      mergeable: 'CONFLICTING',
+      merge_state_status: 'DIRTY',
+      is_draft: true
+    });
+
+    /**
+     * Actions whose issue changes once the gate has judged it: the base is
+     * resolved after that, and again right before the command.
+     *
+     * @param {{ metadata?: Record<string, unknown>, unreadable?: boolean }} later
+     */
+    function changedAfterGate(later) {
+      /** @type {Record<string, unknown>} */
+      const metadata = {};
+      let failing = false;
+      return makeActions({
+        bdMetadata: metadata,
+        bdFail: (method) => method === 'readIssue' && failing,
+        resolveBase: async () => {
+          Object.assign(metadata, later.metadata);
+          failing = later.unreadable === true;
+          return {
+            ok: true,
+            base: 'main',
+            declared: false,
+            remote: 'origin',
+            remote_ref: 'refs/remotes/origin/main',
+            base_oid: 'a'.repeat(40),
+            local_only: false
+          };
+        }
+      });
+    }
+
+    test('blocks a conflicting draft with the decision ahead of the draft', async () => {
+      const h = makeActions({ details: [CONFLICTING], bdMetadata: MARKED });
+
+      const result = await h.actions.probeMergeability(BEAD);
+
+      expect(result).toMatchObject({
+        ok: false,
+        kind: 'blocked',
+        reason: 'merge_decision_pending',
+        head_sha: 'sha-aaa',
+        base_ref: 'main'
+      });
+    });
+
+    test('refuses a merge of a conflicting PR without a resolver', async () => {
+      const h = makeActions({ details: [CONFLICTING], bdMetadata: MARKED });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        action: 'refused',
+        reason: 'merge_decision_pending'
+      });
+      expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
+    });
+
+    test('starts no verification', async () => {
+      const repoOperations = failedVerifyOperations();
+      const h = makeActions({ bdMetadata: MARKED, repoOperations });
+
+      await h.actions.probeMergeability(BEAD);
+
+      expect(repoOperations.ensureVerify).not.toHaveBeenCalled();
+    });
+
+    test('sends no merge command when the mark comes after the gate', async () => {
+      const h = changedAfterGate({ metadata: MARKED });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        action: 'refused',
+        reason: 'merge_decision_pending'
+      });
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+    });
+
+    test('sends no merge command when the issue cannot be read right before it', async () => {
+      const h = changedAfterGate({ unreadable: true });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        action: 'refused',
+        reason: 'review_receipt_undetermined'
+      });
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+    });
+
+    test('sends no merge command when the mark comes between the last two reads of the issue', async () => {
+      const head_sha = '9'.repeat(40);
+      /** @type {Record<string, unknown>} */
+      const metadata = {};
+      let bases = 0;
+      const h = makeActions({
+        details: [prOf({ head_sha })],
+        bdMetadata: metadata,
+        // The gate resolves the base before and after the turn. The check
+        // right before the send does it once more, and only after it read the
+        // issue.
+        resolveBase: async () => {
+          bases += 1;
+          if (bases === 3) {
+            Object.assign(metadata, MARKED);
+          }
+          return { ok: true, base: 'main', base_oid: 'a'.repeat(40) };
+        },
+        landingTurns: /** @type {any} */ ({
+          enabled: async () => true,
+          acquire: async () => ({
+            current: async () => true,
+            begin: async () => {},
+            observe: async () => {},
+            release: async () => {}
+          })
+        })
+      });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        action: 'refused',
+        reason: 'merge_decision_pending',
+        head_sha
+      });
+      expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+    });
+
+    test('merges a PR the user left to automatic merge', async () => {
+      const store = seedStore();
+      store.shelveForMergeDecision(WS, { bead_id: BEAD, pr_url: prOf().url });
+      store.setMergeShelved(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        bead_id: BEAD,
+        on: false,
+        released_pr_url: prOf().url
+      });
+      const h = makeActions({ store, bdMetadata: MARKED });
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result.action).toBe('merged');
+    });
+
+    test('sends the merge of a PR the user left to automatic merge on a landing turn', async () => {
+      const head_sha = '9'.repeat(40);
+      const store = seedStore();
+      store.shelveForMergeDecision(WS, { bead_id: BEAD, pr_url: prOf().url });
+      store.setMergeShelved(WS, {
+        expected_revision: store.snapshot(WS).revision,
+        bead_id: BEAD,
+        on: false,
+        released_pr_url: prOf().url
+      });
+      const h = makeActions({
+        store,
+        details: [prOf({ head_sha })],
+        bdMetadata: MARKED,
+        landingTurns: /** @type {any} */ ({
+          enabled: async () => true,
+          acquire: async () => ({
+            current: async () => true,
+            begin: async () => {},
+            observe: async () => {},
+            release: async () => {}
+          })
+        })
+      });
+
+      await h.actions.merge(BEAD);
+
+      expect(h.gh.mergeSquash).toHaveBeenCalledWith(REPO, 304, head_sha);
+    });
+
+    test('lets the click of a person past it and records the judgment with the PR', async () => {
+      const head_sha = '9'.repeat(40);
+      const h = makeActions({
+        details: [prOf({ head_sha })],
+        bdMetadata: MARKED
+      });
+
+      const confirmed = await h.actions.confirmPin(BEAD, {
+        pr_number: 304,
+        head_sha
+      });
+
+      expect(confirmed).toEqual({ ok: true, merged: false });
+      expect(h.observations.get(WS, BEAD)?.merge_decision).toEqual({
+        pending: true,
+        reason: null
+      });
+    });
+  });
+
+  describe('of an open PR whose issue cannot be read (UI-yvny §1, §7)', () => {
+    const DIRTY = { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' };
+
+    /**
+     * Actions whose every second read of the issue fails: the first of each
+     * step tells whether the PR belongs to another repository.
+     *
+     * @param {Partial<import('./gh.js').PrDetail>} pr
+     */
+    function unread(pr) {
+      let reads = 0;
+      return makeActions({
+        details: [prOf({ head_sha: '9'.repeat(40), ...pr })],
+        bdFail: (method) => method === 'readIssue' && ++reads % 2 === 0
+      });
+    }
+
+    test.each([
+      { state: 'conflicting', pr: DIRTY },
+      { state: 'outdated', pr: { merge_state_status: 'BEHIND' } }
+    ])(
+      'waits with a $state PR instead of naming its base to anyone',
+      async ({ pr }) => {
+        const h = unread(pr);
+
+        const result = await h.actions.probeMergeability(BEAD);
+
+        expect(result).toMatchObject({
+          ok: false,
+          kind: 'blocked',
+          reason: 'review_receipt_undetermined',
+          head_sha: '9'.repeat(40)
+        });
+      }
+    );
+
+    test('starts no resolver for a conflict', async () => {
+      const h = unread(DIRTY);
+
+      const result = await h.actions.merge(BEAD);
+
+      expect(result).toMatchObject({
+        action: 'refused',
+        reason: 'review_receipt_undetermined'
+      });
+      expect(h.scheduler.resolveConflict).not.toHaveBeenCalled();
+    });
+
+    test('recovers no interrupted conflict', async () => {
+      const h = makeActions({
+        originSlug: 'o/r',
+        details: [
+          prOf({
+            ...DIRTY,
+            head_sha: '9'.repeat(40),
+            is_cross_repository: false
+          })
+        ],
+        gitStdout: (args) =>
+          args[0] === 'ls-remote'
+            ? `${'a'.repeat(40)}\trefs/heads/main\n`
+            : undefined
+      });
+      const readable = await h.actions.observeConflict(
+        BEAD,
+        prOf().url,
+        '9'.repeat(40)
+      );
+      // The first read still tells that the PR is this repository's.
+      const read = /** @type {any} */ (h.bd.readIssue.getMockImplementation());
+      h.bd.readIssue
+        .mockImplementationOnce(read)
+        .mockRejectedValue(new Error('bd down'));
+
+      const observed = await h.actions.observeConflict(
+        BEAD,
+        prOf().url,
+        '9'.repeat(40)
+      );
+
+      expect(readable).toMatchObject({ merge_decision: { pending: false } });
+      expect(observed).toBeNull();
+    });
+  });
+
   test('blocks latest BEHIND without an effect', async () => {
     const h = makeActions({
       details: [prOf({ merge_state_status: 'BEHIND' })]
@@ -2350,6 +2824,301 @@ describe('merge click — a zero exit is not a merge (§6)', () => {
     expect(
       h.store.snapshot(WS).done.map((/** @type {any} */ e) => e.bead_id)
     ).toEqual([BEAD]);
+  });
+});
+
+describe('merge click — the send record (UI-yvny §4)', () => {
+  const MINUTE = 60_000;
+  const DEADLINE = 1000 + 30 * MINUTE;
+  const LOST = /** @type {any} */ ({
+    state: 'error',
+    reason: 'gh_failed',
+    failure_class: 'network'
+  });
+
+  /** @param {{ snapshot: (workspace: string) => any }} store */
+  const sendOf = (store) => store.snapshot(WS).merge_sends?.[prOf().url];
+
+  test('saves the send before the command leaves', async () => {
+    const h = makeActions();
+    /** @type {any} */
+    let on_disk;
+    h.gh.mergeSquash.mockImplementationOnce(async () => {
+      on_disk = sendOf(createQueueStore());
+      return LOST;
+    });
+
+    await h.actions.merge(BEAD);
+
+    expect(on_disk).toMatchObject({
+      bead_id: BEAD,
+      pr_url: prOf().url,
+      head_sha: 'sha-aaa',
+      target_base: 'main',
+      turn_id: null,
+      sent_at: 1000,
+      deadline_at: DEADLINE,
+      process: null,
+      exit: null
+    });
+  });
+
+  test('adds the process and the exit of the command as each becomes known', async () => {
+    const h = makeActions();
+    /** @type {any} */
+    let running;
+    /** @type {any} */ (h.gh).withSpawnReport = (
+      /** @type {(pid: number) => void} */ report
+    ) => ({
+      mergeSquash: async () => {
+        report(process.pid);
+        running = sendOf(h.store);
+        return LOST;
+      }
+    });
+
+    await h.actions.merge(BEAD);
+
+    expect(running).toMatchObject({
+      process: { pid: process.pid, started_at: expect.any(Number) },
+      exit: null
+    });
+    expect(sendOf(h.store).exit).toEqual({
+      at: 1000,
+      reason: 'merge_failed:network'
+    });
+  });
+
+  test('sends nothing when the send cannot be saved', async () => {
+    const h = makeActions();
+    vi.spyOn(h.store, 'recordMergeSend').mockImplementation(() => {
+      throw new Error('disk full');
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result).toMatchObject({ ok: false, action: 'refused' });
+    expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+  });
+
+  test('sends one command for one request across a lost reply and a restart', async () => {
+    const first = makeActions();
+    first.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await first.actions.merge(BEAD);
+    const next = makeActions({
+      store: createQueueStore(),
+      now: () => 1000 + 5 * MINUTE
+    });
+
+    const result = await next.actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      action: 'merge_unconfirmed',
+      confirm_deadline_at: DEADLINE
+    });
+    expect(first.gh.mergeSquash).toHaveBeenCalledTimes(1);
+    expect(next.gh.mergeSquash).not.toHaveBeenCalled();
+  });
+
+  test('asks for the outcome of an open send before gating the PR', async () => {
+    const first = makeActions();
+    first.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await first.actions.merge(BEAD);
+    const repoOperations = failedVerifyOperations();
+    const next = makeActions({ store: createQueueStore(), repoOperations });
+
+    const result = await next.actions.merge(BEAD);
+
+    expect(result.action).toBe('merge_unconfirmed');
+    expect(repoOperations.ensureVerify).not.toHaveBeenCalled();
+  });
+
+  test('sends nothing for a merge another look settled during the read', async () => {
+    const h = makeActions();
+    h.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await h.actions.merge(BEAD);
+    h.gh.prDetail.mockImplementationOnce(async () => {
+      h.store.settleUnlandedMerge(WS, {
+        ...sendOf(h.store),
+        reason: 'merge_not_landed'
+      });
+      return { state: 'ok', data: prOf() };
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      action: 'refused',
+      reason: 'retry_exhausted:merge_not_landed'
+    });
+    expect(h.gh.mergeSquash).toHaveBeenCalledTimes(1);
+  });
+
+  test('waits for GitHub while the outcome of an open send cannot be read', async () => {
+    const first = makeActions();
+    first.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await first.actions.merge(BEAD);
+    const next = makeActions({ store: createQueueStore(), details: [LOST] });
+
+    const result = await next.actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      reason: 'github_unreachable',
+      failure_class: 'network',
+      wait_point: 'merge_confirm'
+    });
+    expect(sendOf(next.store)).toBeDefined();
+  });
+
+  test('ends a refused merge whose PR reads draft right after the refusal', async () => {
+    const h = makeActions({
+      mergeFails: true,
+      details: [prOf(), prOf(), prOf({ is_draft: true })]
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      ok: false,
+      action: 'refused',
+      reason: 'retry_exhausted:pr_draft'
+    });
+    expect(sendOf(h.store)).toBeUndefined();
+    expect(h.store.snapshot(WS).auto_merge_skips[BEAD]).toMatchObject({
+      head_sha: 'sha-aaa',
+      reason: 'retry_exhausted:pr_draft'
+    });
+  });
+
+  test('closes the send when GitHub names why it refused', async () => {
+    const h = makeActions();
+    h.gh.mergeSquash.mockResolvedValueOnce(
+      /** @type {any} */ ({ state: 'error', reason: 'protected_branch' })
+    );
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result.reason).toBe('retry_exhausted:merge_failed:protected_branch');
+    expect(h.gh.mergeSquash).toHaveBeenCalledTimes(1);
+    expect(h.store.snapshot(WS)).toMatchObject({ merge_sends: {} });
+  });
+
+  test.each([
+    { reason: 'gh_missing' },
+    { reason: 'origin_unresolvable' },
+    { reason: 'protected_branch' },
+    { reason: 'gh_failed', failure_class: 'auth' }
+  ])(
+    'excludes the commit of a sent merge GitHub refused with %j',
+    async (refusal) => {
+      const h = makeActions();
+      h.gh.mergeSquash.mockResolvedValueOnce(
+        /** @type {any} */ ({ state: 'error', ...refusal })
+      );
+
+      await h.actions.merge(BEAD);
+
+      expect(h.store.snapshot(WS).auto_merge_skips[BEAD]).toMatchObject({
+        head_sha: 'sha-aaa',
+        reason: `retry_exhausted:merge_failed:${refusal.failure_class ?? refusal.reason}`
+      });
+    }
+  );
+
+  /**
+   * A store whose waiting PR is a completion root at `head_sha`.
+   *
+   * @param {string} head_sha
+   */
+  function rootedStore(head_sha) {
+    const store = seedStore();
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    store.enqueueCompletionIntent(WS, {
+      root_bead_id: BEAD,
+      source_attempt_id: 'a1',
+      target_base: 'main',
+      subject: {
+        role: 'root',
+        bead_id: BEAD,
+        pr_url: prOf().url,
+        head_sha,
+        base_sha: 'b'.repeat(40),
+        merged_sha: null
+      }
+    });
+    return store;
+  }
+
+  test('ends a completion root whose sent merge GitHub refused for a known reason', async () => {
+    const head_sha = '9'.repeat(40);
+    const h = makeActions({
+      store: rootedStore(head_sha),
+      details: [prOf({ head_sha })]
+    });
+    h.gh.mergeSquash.mockResolvedValue(
+      /** @type {any} */ ({ state: 'error', reason: 'protected_branch' })
+    );
+    const driver = createCompletionActionDriver({
+      workspace: WS,
+      store: h.store,
+      prActions: h.actions
+    });
+
+    await driver.onMergeResult(BEAD, BEAD, await h.actions.merge(BEAD));
+
+    expect(h.store.snapshot(WS)).toMatchObject({
+      merge_queue: [],
+      completion_intents: {
+        [BEAD]: {
+          phase: 'needs_human',
+          terminal_reason: {
+            reason: 'retry_exhausted:merge_failed:protected_branch'
+          }
+        }
+      }
+    });
+  });
+
+  test('sends nothing for a root whose refusals already used up its deadline', async () => {
+    const head_sha = '9'.repeat(40);
+    const store = rootedStore(head_sha);
+    store.noteMergeRefusal(WS, {
+      root_bead_id: BEAD,
+      reason: 'landing_owner_changed',
+      next_at: 0
+    });
+    const h = makeActions({
+      store,
+      details: [prOf({ head_sha })],
+      now: () => Date.now() + 31 * MINUTE
+    });
+
+    const result = await h.actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      action: 'refused',
+      reason: 'retry_exhausted:landing_owner_changed',
+      head_sha
+    });
+    expect(h.gh.mergeSquash).not.toHaveBeenCalled();
+  });
+
+  test('closes the send once the PR is observed merged', async () => {
+    const first = makeActions();
+    first.gh.mergeSquash.mockResolvedValueOnce(LOST);
+    await first.actions.merge(BEAD);
+    const next = makeActions({
+      store: createQueueStore(),
+      details: [prOf({ state: 'MERGED', merged_sha: 'c'.repeat(40) })]
+    });
+
+    const result = await next.actions.merge(BEAD);
+
+    expect(result.action).toBe('already_merged');
+    expect(next.store.snapshot(WS)).toMatchObject({ merge_sends: {} });
   });
 });
 
@@ -5477,7 +6246,9 @@ describe('worker/pr-actions — external rows acquire a durable deployment hando
     await env.actions.merge(EXTERNAL_BEAD);
 
     const click = env.calls.slice(0, env.calls.indexOf('gh:mergeSquash'));
-    expect(click.filter((c) => c.startsWith('bd:readIssue:'))).toHaveLength(2);
+    // The membership, the gate, and the merge decision right before the send
+    // (UI-yvny §3).
+    expect(click.filter((c) => c.startsWith('bd:readIssue:'))).toHaveLength(3);
   });
 
   test('refuses when the bd adapter cannot answer atomically', async () => {
@@ -5921,6 +6692,25 @@ describe('worker/pr-actions completion gate evidence', () => {
       verdict: { reason: 'verify_cmd_failed' }
     });
     expect(repoOperations.ensureVerify).toHaveBeenCalled();
+  });
+
+  test('gates a draft on the pinned base without verifying it', async () => {
+    const { pr, options } = sessionGate();
+    const repoOperations = failedVerifyOperations();
+    const env = makeActions({
+      ...options,
+      details: [{ ...pr, is_draft: true }],
+      repoOperations
+    });
+
+    const result = await env.actions.completionGate(BEAD);
+
+    expect(result).toMatchObject({
+      ok: true,
+      subject: { head_sha: pr.head_sha, base_sha: 'a'.repeat(40) },
+      verdict: { enabled: false, reason: 'pr_draft' }
+    });
+    expect(repoOperations.ensureVerify).not.toHaveBeenCalled();
   });
 
   test('rejects a session PR whose repository differs from origin', async () => {
@@ -8895,6 +9685,59 @@ describe('pinned foreign PR target (UI-k467 §3.4–§3.6)', () => {
       reason: 'foreign_handoff:foreign_conflict_needs_human',
       head_sha: HEAD
     });
+  });
+
+  test('blocks a conflicting draft as pr_draft without a handoff', async () => {
+    const h = makeForeign({
+      pr: {
+        mergeable: 'CONFLICTING',
+        merge_state_status: 'DIRTY',
+        is_draft: true
+      }
+    });
+
+    const probe = await h.actions.probeMergeability(BEAD);
+
+    expect(probe).toMatchObject({
+      ok: false,
+      kind: 'blocked',
+      reason: 'pr_draft',
+      head_sha: HEAD
+    });
+    expect(h.announce).not.toHaveBeenCalled();
+  });
+
+  test('gates the completion of a draft on the fetched foreign_base tip', async () => {
+    const h = makeForeign({ pr: { is_draft: true } });
+
+    const result = await h.actions.completionGate(BEAD);
+
+    expect(result).toMatchObject({
+      ok: true,
+      base_sha: TIP,
+      verdict: { enabled: false, reason: 'pr_draft' }
+    });
+  });
+
+  test('waits with a conflicting PR whose issue cannot be read instead of handing it to a person (UI-yvny §1)', async () => {
+    const h = makeForeign({
+      pr: { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' }
+    });
+    const read = /** @type {any} */ (h.bd.readIssue.getMockImplementation());
+    // Its first read finds the pinned repository, the gate makes the second.
+    h.bd.readIssue
+      .mockImplementationOnce(read)
+      .mockRejectedValue(new Error('bd down'));
+
+    const result = await h.actions.completionGate(BEAD);
+
+    expect(result).toMatchObject({
+      ok: true,
+      base_sha: TIP,
+      authority_unreadable: true,
+      verdict: { enabled: false, reason: 'review_receipt_undetermined' }
+    });
+    expect(h.announce).not.toHaveBeenCalled();
   });
 
   test('confirms a landing against the pinned target (UI-sdcc)', async () => {

@@ -7186,6 +7186,32 @@ describe('views/monitor PR 대기 보관 (UI-sd12 §3.4)', () => {
     expect(mount.querySelector('.mon-merge-all')).toBeNull();
   });
 
+  test('hides 일괄 머지 when every PR 대기 row is a draft or waits for the decision (UI-yvny)', () => {
+    const observations = greenObservations(['A-1', 'A-2']);
+    const { mount, view } = setupShelf({
+      pr_observations: {
+        'A-1': {
+          ...observations['A-1'],
+          gate: { tier: 'pr_hold', enabled: false, reason: 'pr_draft' }
+        },
+        'A-2': {
+          ...observations['A-2'],
+          merge_decision: { reason: null, last_failure: null },
+          gate: {
+            tier: 'pr_hold',
+            enabled: false,
+            reason: 'merge_decision_pending'
+          }
+        }
+      },
+      merge_shelved: { 'A-2': { at: 1, source: 'merge_decision' } }
+    });
+
+    view.load();
+
+    expect(mount.querySelector('.mon-merge-all')).toBeNull();
+  });
+
   test('[보관] sends worker-merge-shelve with the row repo and revision', () => {
     const { mount, view, sent } = setupShelf();
     view.load();

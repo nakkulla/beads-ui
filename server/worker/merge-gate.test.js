@@ -3,7 +3,9 @@ import {
   createAncestryProbe,
   evaluateMergeGate,
   implementationReviewState,
+  mergeDecisionOf,
   observedReviewReceiptState,
+  prHoldOf,
   reviewReceiptState,
   verifyReceiptMatches
 } from './merge-gate.js';
@@ -100,6 +102,60 @@ describe('worker/merge-gate — no-CI eligibility', () => {
       base_badge: '충돌',
       reason: 'merge_conflicting'
     });
+  });
+
+  test.each([
+    { mergeable: 'MERGEABLE', merge_state_status: 'CLEAN' },
+    { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' },
+    { mergeable: 'UNKNOWN', merge_state_status: 'UNKNOWN' }
+  ])(
+    'holds a draft PR ahead of its $merge_state_status mergeability',
+    (observed) => {
+      const entry = entryOf({ pr: prOf({ ...observed, is_draft: true }) });
+
+      const gate = evaluateMergeGate(entry, inputOf());
+
+      expect(gate).toEqual({
+        enabled: false,
+        tier: 'pr_hold',
+        gate_badge: '초안 PR',
+        base_badge: '',
+        reason: 'pr_draft'
+      });
+    }
+  );
+
+  test.each([
+    { name: 'clean', pr: {} },
+    {
+      name: 'conflicting',
+      pr: { mergeable: 'CONFLICTING', merge_state_status: 'DIRTY' }
+    },
+    { name: 'draft', pr: { is_draft: true } }
+  ])('holds a $name PR whose merge the user still has to decide', ({ pr }) => {
+    const entry = entryOf({
+      pr: prOf(pr),
+      merge_decision: { pending: true, reason: '배포 창 확인' }
+    });
+
+    const gate = evaluateMergeGate(entry, inputOf());
+
+    expect(gate).toEqual({
+      enabled: false,
+      tier: 'pr_hold',
+      gate_badge: '병합 결정 대기',
+      base_badge: '',
+      reason: 'merge_decision_pending'
+    });
+  });
+
+  test('keeps the draft fact beside a pending decision', () => {
+    const hold = prHoldOf(prOf({ is_draft: true }), {
+      pending: true,
+      reason: null
+    });
+
+    expect(hold).toEqual({ reason: 'merge_decision_pending', draft: true });
   });
 
   test('rejects a behind PR', () => {
@@ -718,6 +774,76 @@ describe('worker/merge-gate — shared ancestry probe (UI-vzyh §2)', () => {
     const state = await h.probe('nope', SHA);
 
     expect(state).toBe('probe_error');
+  });
+});
+
+describe('worker/merge-gate — the merge decision of an issue (UI-yvny §3)', () => {
+  const PR = 'https://github.com/o/r/pull/304';
+
+  test.each([
+    { name: 'no key', metadata: {}, pending: false, reason: null },
+    {
+      name: 'the user',
+      metadata: { merge_decision: 'user' },
+      pending: true,
+      reason: null
+    },
+    {
+      name: 'the user and a reason',
+      metadata: {
+        merge_decision: 'user',
+        merge_decision_reason: ' 배포 창을 확인한 뒤 '
+      },
+      pending: true,
+      reason: '배포 창을 확인한 뒤'
+    },
+    {
+      name: 'an unknown value',
+      metadata: { merge_decision: 'later' },
+      pending: true,
+      reason: null
+    },
+    {
+      name: 'an empty value',
+      metadata: { merge_decision: '' },
+      pending: true,
+      reason: null
+    },
+    {
+      name: 'a reason without the key',
+      metadata: { merge_decision_reason: '남은 사유' },
+      pending: false,
+      reason: null
+    }
+  ])('reads $name', ({ metadata, pending, reason }) => {
+    expect(mergeDecisionOf({ metadata }, PR, null)).toEqual({
+      pending,
+      reason
+    });
+  });
+
+  test.each([
+    { name: 'the same PR', url: PR, pending: false },
+    {
+      name: 'the same PR in another spelling',
+      url: 'https://github.com/O/r/pull/304/',
+      pending: false
+    },
+    {
+      name: 'an earlier PR',
+      url: 'https://github.com/o/r/pull/300',
+      pending: true
+    }
+  ])('judges a release of $name', ({ url, pending }) => {
+    const issue = { metadata: { merge_decision: 'user' } };
+
+    const decision = mergeDecisionOf(issue, PR, { pr_url: url, at: 1 });
+
+    expect(decision?.pending).toBe(pending);
+  });
+
+  test('judges nothing for an issue nobody read', () => {
+    expect(mergeDecisionOf(null, PR, null)).toBeNull();
   });
 });
 

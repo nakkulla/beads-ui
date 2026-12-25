@@ -4,7 +4,10 @@
  * @import {VerificationQueue} from './verification-queue.js'
  * @typedef {ReturnType<typeof createLandingTurns>} LandingTurns
  * @typedef {Awaited<ReturnType<LandingTurns['acquire']>>} LandingTurn
- * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,manual_key?:string|null,active:()=>boolean,authority_key?:string,approved_head_sha?:string|null,refresh?:(recovering?:boolean)=>Promise<string>,deadline_ms?:number,progress?:{operation_id:string,related_sha256:string}}} Target
+ * @typedef {ReturnType<typeof createSendConfirmation>} SendConfirmation
+ * @typedef {{repo:string,origin:string,branch:string,base_sha:string,head_sha:string,pr_url:string,bead_id:string,manual_key?:string|null,active:()=>boolean,authority_key?:string,held_keys?:string[],approved_head_sha?:string|null,refresh?:(recovering?:boolean)=>Promise<string>,deadline_ms?:number,progress?:{operation_id:string,related_sha256:string}}} Target
+ * `held_keys` are the authorities a hold of the PR ended before anything was
+ * sent (UI-yvny §2).
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -14,6 +17,10 @@ import { promisify } from 'node:util';
 import { SEAT_WAIT_EXPIRED } from '../../app/utils/failure-sentences.js';
 import { VERIFY_CANDIDATE_MOVED } from '../../app/utils/github-wait.js';
 import { isMetadataWaitVerdict } from './completion-wait-reason.js';
+import {
+  DEFAULT_START_TOLERANCE_MS,
+  inspectProcess
+} from './process-controller.js';
 import { publishCheck } from './verification-display.js';
 import {
   createVerificationQueue,
@@ -587,6 +594,140 @@ export function createLandingTurns(
     }
   }
 
+  /** Turns this process already read as settled, by request id. */
+  const settled_writes = new Set();
+
+  /**
+   * The turn a merge command was written on.
+   *
+   * @param {string} url
+   * @param {string|null} request_id - Null for the last one of the PR.
+   */
+  function writtenTurn(url, request_id) {
+    const { history, files } = privateSequence(file(url));
+    const index =
+      request_id === null
+        ? history.length - 1
+        : history.findIndex((row) => row.request_id === request_id);
+    return index < 0 ? null : { row: history[index], file: files[index] };
+  }
+
+  /**
+   * Whether the server that wrote this turn stopped before the command left:
+   * the turn says it would be sent, the send marker is missing, and the server
+   * that alone could still send it is gone.
+   *
+   * @param {{ row: any, file: string }} turn
+   * @param {any} status
+   */
+  function neverSent({ row, file: filename }, status) {
+    const marker = privateRecord(filename + '.write-' + status.fence);
+    if (
+      row.owner_pid === process.pid ||
+      marker?.protocol !== 2 ||
+      marker.ticket !== status.ticket ||
+      marker.head_sha !== status.write_sha ||
+      privateRecord(filename + '.send-' + status.fence)
+    ) {
+      return false;
+    }
+    try {
+      process.kill(row.owner_pid, 0);
+      return false;
+    } catch (error) {
+      return /** @type {NodeJS.ErrnoException} */ (error).code === 'ESRCH';
+    }
+  }
+
+  /**
+   * A turn whose own journal still says `writing` (UI-yvny §4): the only trace
+   * an ordinary merge of an earlier version left. The journal does not learn
+   * that a session ended the turn, so one read as settled is not named again.
+   *
+   * @param {string} url
+   * @returns {{ request_id: string, head_sha: string, branch: string }|null}
+   */
+  function unsettled(url) {
+    let row = null;
+    try {
+      row = pending(url);
+    } catch {
+      // `acquire` meets the same journal and refuses with its own reason.
+      return null;
+    }
+    return row?.recovery?.phase === 'writing' &&
+      !settled_writes.has(row.request_id)
+      ? row
+      : null;
+  }
+
+  /**
+   * How the turn of a sent merge command stands on the host.
+   *
+   * @param {string} url
+   * @param {string|null} request_id - Null for the PR's last turn.
+   * @param {string} head_sha
+   * @returns {Promise<{ request_id: string, state: 'writing'|'unsent'|'not_landed'|'other' }|null>}
+   * Null when the PR has no such turn for this commit.
+   */
+  async function writeOf(url, request_id, head_sha) {
+    const turn = writtenTurn(url, request_id);
+    if (!turn || turn.row.head_sha !== head_sha) {
+      return null;
+    }
+    const { version, owner, request_id: id } = turn.row;
+    const status = await host.call('status', {
+      version,
+      owner,
+      request_id: id
+    });
+    if (status.state === 'paused' && status.reason === 'not_landed') {
+      settled_writes.add(id);
+      return { request_id: id, state: 'not_landed' };
+    }
+    if (status.state !== 'writing' || status.write_sha !== head_sha) {
+      return { request_id: id, state: 'other' };
+    }
+    return {
+      request_id: id,
+      state: neverSent(turn, status) ? 'unsent' : 'writing'
+    };
+  }
+
+  /**
+   * The counterpart of `included` for a merge confirmed not landed: give the
+   * branch back. The caller holds the evidence. The host's `child_live` is not
+   * part of it, because the host never learned the command's process.
+   *
+   * @param {string} url
+   * @param {string} request_id
+   * @returns {Promise<boolean>} Whether the host confirms the turn is over.
+   */
+  async function notLanded(url, request_id) {
+    const turn = writtenTurn(url, request_id);
+    if (!turn) {
+      return false;
+    }
+    const { version, owner } = turn.row;
+    const identity = { version, owner, request_id };
+    let status = await host.call('status', identity);
+    if (status.state === 'writing') {
+      status = await host
+        .call('observe', {
+          ...turn.row,
+          fence: status.fence,
+          observation: 'absent',
+          settled: true
+        })
+        .catch(() => host.call('status', identity));
+    }
+    const over = status.state === 'paused' && status.reason === 'not_landed';
+    if (over) {
+      settled_writes.add(request_id);
+    }
+    return over;
+  }
+
   /** @param {Target} target */
   async function acquire(target) {
     const { repo, branch, head_sha, bead_id, pr_url, active } = target;
@@ -783,6 +924,21 @@ export function createLandingTurns(
       }
       last.successor = { ...grant, authority_key: target.authority_key };
       journal.progress = grant;
+      original.authority_key = target.authority_key;
+    }
+    // A hold took the authority away, not the approval of this commit, and
+    // nothing was sent under it. The same turn goes on, with its checks and
+    // what is left of its limits.
+    if (
+      managed &&
+      !grant &&
+      !journal.progress &&
+      prior.authority_key &&
+      target.held_keys?.includes(prior.authority_key) &&
+      prior.head_sha === head_sha &&
+      !status.attempts &&
+      !status.child_live
+    ) {
       original.authority_key = target.authority_key;
     }
     if (
@@ -1439,7 +1595,368 @@ export function createLandingTurns(
       }
     };
   }
-  return { enabled, acquire, included };
+  return { enabled, acquire, included, unsettled, writeOf, notLanded };
+}
+
+/**
+ * @typedef {import('./gh.js').PrDetail} PrDetail
+ * @typedef {import('./gh.js').GhResult<PrDetail>} PrRead
+ * @typedef {import('./queue-store.js').MergeSend} MergeSend
+ * @typedef {{ prDetail: (repo: string, number: number) => Promise<PrRead>, mergeReservation?: (repo: string, number: number) => Promise<import('./gh.js').GhResult<import('./gh.js').MergeReservation>> }} PrReader
+ */
+/**
+ * What one look at a sent merge found. `none` is a PR with nothing open,
+ * `not_open` one that is no longer open, which its own path settles, and
+ * `superseded` one whose PR moved past the commit that did not land.
+ *
+ * @typedef {{ state: 'none'|'not_open'|'superseded' }|{ state: 'open', deadline_at: number }|{ state: 'not_landed', reason: string }} SendOutcome
+ */
+
+/**
+ * Tell whether the merge commands a workspace sent landed or not (UI-yvny §4).
+ *
+ * An open PR says nothing by itself: the command may still run, GitHub may
+ * have queued the merge, or the answer may have been lost on the way back. So
+ * every send is recorded first, and "not landed" needs two things together:
+ * the command ended, and what GitHub shows after that end rules the merge out.
+ *
+ * - The command ended when its exit was saved, or its saved process is gone.
+ *   The host's `child_live` would not do: it never learned the process, so it
+ *   reads false while the command outlives a stopped server.
+ * - GitHub does not merge a draft. Otherwise the deadline has to pass with
+ *   neither a merge-queue entry nor an auto-merge request on the PR.
+ *
+ * Anything unreadable confirms nothing and is looked at again. The turn goes
+ * first and the queue follows in one write, so a stop in between leaves a turn
+ * already over beside a send that is still open — which the next look, like a
+ * turn a session ended, takes as the answer.
+ *
+ * @param {{
+ *   workspace: string,
+ *   repo?: string,
+ *   store: { snapshot: (workspace: string) => any } & Partial<Pick<ReturnType<typeof import('./queue-store.js').createQueueStore>, 'recordMergeSend'|'noteMergeSend'|'settleUnlandedMerge'>>,
+ *   turns?: LandingTurns,
+ *   now?: () => number,
+ *   waitMs?: () => number,
+ *   inspect?: typeof inspectProcess
+ * }} deps
+ * `waitMs` is how long a send an earlier version left may stay without an
+ * answer; 30 minutes when absent.
+ */
+export function createSendConfirmation(deps) {
+  const { workspace, store, turns } = deps;
+  const repo = deps.repo ?? workspace;
+  const now = deps.now ?? Date.now;
+  const waitMs = deps.waitMs ?? (() => 30 * 60 * 1000);
+  const inspect = deps.inspect ?? inspectProcess;
+
+  /**
+   * @param {string} bead_id
+   * @param {string} pr_url
+   */
+  function callOf(bead_id, pr_url) {
+    const call = store.snapshot(workspace).direct_merges?.[bead_id];
+    return call?.state === 'calling' && call.pr_url === pr_url ? call : null;
+  }
+
+  /**
+   * Whether a merge command of this PR has no known outcome yet, read without
+   * asking GitHub or the host.
+   *
+   * @param {string} bead_id
+   * @param {string} pr_url
+   * @returns {boolean}
+   */
+  function pending(bead_id, pr_url) {
+    return (
+      !!store.snapshot(workspace).merge_sends?.[pr_url] ||
+      callOf(bead_id, pr_url) !== null ||
+      !!turns?.unsettled?.(pr_url)
+    );
+  }
+
+  /**
+   * The open send of a PR. A `calling` or a turn of an earlier version gets a
+   * record without evidence: its deadline starts now, because nothing says when
+   * the command left, and the card can name why it stays.
+   *
+   * @param {string} bead_id
+   * @param {string} pr_url
+   * @returns {Promise<MergeSend|null>}
+   */
+  async function openSend(bead_id, pr_url) {
+    const send = store.snapshot(workspace).merge_sends?.[pr_url];
+    if (send) {
+      return send;
+    }
+    const call = callOf(bead_id, pr_url);
+    const written = turns?.unsettled?.(pr_url) ?? null;
+    const head_sha = call?.head_sha ?? written?.head_sha;
+    if (!head_sha) {
+      return null;
+    }
+    const turn =
+      (await turns?.writeOf?.(
+        pr_url,
+        call ? null : (written?.request_id ?? null),
+        head_sha
+      )) ?? null;
+    // An ordinary merge leaves nothing here to settle once its turn is over,
+    // and a forced one whose PR turn never wrote was sent on no turn.
+    if (!call && !['writing', 'unsent'].includes(turn?.state ?? '')) {
+      return null;
+    }
+    const sent_at = now();
+    store.recordMergeSend?.(workspace, {
+      request_id: call?.request_id ?? written?.request_id ?? '',
+      bead_id,
+      pr_url,
+      head_sha,
+      target_base: call?.target_base ?? written?.branch ?? '',
+      turn_id: turn && turn.state !== 'other' ? turn.request_id : null,
+      sent_at,
+      deadline_at: sent_at + waitMs(),
+      process: null,
+      exit: null
+    });
+    return store.snapshot(workspace).merge_sends?.[pr_url] ?? null;
+  }
+
+  /**
+   * @param {MergeSend} send
+   * @returns {MergeSend['exit']|'running'|'unreadable'|'missing'}
+   */
+  function endOf(send) {
+    if (send.exit) {
+      return send.exit;
+    }
+    if (!send.process) {
+      return 'missing';
+    }
+    const seen = inspect(send.process.pid);
+    if (!seen.ok || (seen.alive && typeof seen.started_at !== 'number')) {
+      return 'unreadable';
+    }
+    // Another process under the same number means this one is gone.
+    return seen.alive &&
+      Math.abs(Number(seen.started_at) - send.process.started_at) <=
+        DEFAULT_START_TOLERANCE_MS
+      ? 'running'
+      : { at: now(), reason: null };
+  }
+
+  /**
+   * @param {MergeSend} send
+   * @param {import('./queue-store.js').MergeSendWait} wait
+   */
+  function noteWait(send, wait) {
+    store.noteMergeSend?.(workspace, {
+      pr_url: send.pr_url,
+      request_id: send.request_id,
+      wait
+    });
+  }
+
+  /**
+   * End the request of a merge once a session settled its turn as not landed,
+   * whatever became of the PR. Nothing else ends it here: a PR that is closed
+   * or left behind says nothing about the merge it was sent.
+   *
+   * @param {string} bead_id
+   * @param {string} pr_url
+   * @returns {Promise<boolean>} Whether the request ended.
+   */
+  async function settleReleased(bead_id, pr_url) {
+    // With neither a record nor a call, no request waits for this answer.
+    if (
+      !store.snapshot(workspace).merge_sends?.[pr_url] &&
+      !callOf(bead_id, pr_url)
+    ) {
+      return false;
+    }
+    const send = await openSend(bead_id, pr_url);
+    const turn = send?.turn_id
+      ? await turns
+          ?.writeOf(pr_url, send.turn_id, send.head_sha)
+          .catch(() => null)
+      : null;
+    if (!send || turn?.state !== 'not_landed') {
+      return false;
+    }
+    const ended = store.settleUnlandedMerge?.(workspace, {
+      pr_url,
+      request_id: send.request_id,
+      head_sha: null,
+      reason: send.exit?.reason ?? 'merge_not_landed'
+    });
+    return ended?.ok === true;
+  }
+
+  /**
+   * End the requests a bead left on PRs it no longer waits on, by the rule of
+   * {@link settleReleased}. Nobody observes such a PR again, and its request
+   * would refuse every [머지] of the PR that followed it.
+   *
+   * @param {string} bead_id
+   * @param {string} pr_url - The PR the bead waits on now.
+   * @returns {Promise<boolean>} Whether a request ended.
+   */
+  async function settleLeft(bead_id, pr_url) {
+    const { merge_sends, direct_merges } = store.snapshot(workspace);
+    const left = new Set(
+      Object.values(merge_sends ?? {})
+        .filter((send) => send.bead_id === bead_id)
+        .map((send) => send.pr_url)
+    );
+    const call = direct_merges?.[bead_id];
+    if (call?.state === 'calling') {
+      left.add(call.pr_url);
+    }
+    left.delete(pr_url);
+    let ended = false;
+    for (const url of left) {
+      ended = (await settleReleased(bead_id, url)) || ended;
+    }
+    return ended;
+  }
+
+  /**
+   * Look at the sent merge of one PR and settle it when the PR is open and the
+   * merge is known not to have landed.
+   *
+   * @param {{ bead_id: string, pr: PrDetail, number: number, read_at: number, gh: PrReader }} input
+   * - `read_at` is when the read of `pr` began.
+   * @returns {Promise<SendOutcome>}
+   */
+  async function confirm({ bead_id, pr: seen, number, read_at, gh }) {
+    if (seen.state !== 'OPEN') {
+      if (
+        seen.state === 'CLOSED' &&
+        !(await settleReleased(bead_id, seen.url))
+      ) {
+        const kept = store.snapshot(workspace).merge_sends?.[seen.url];
+        if (kept) {
+          noteWait(kept, 'pr_closed');
+        }
+      }
+      return { state: 'not_open' };
+    }
+    const send = await openSend(bead_id, seen.url);
+    if (!send) {
+      return { state: 'none' };
+    }
+    /** @param {import('./queue-store.js').MergeSendWait} wait */
+    const stays = (wait) => {
+      noteWait(send, wait);
+      return {
+        state: /** @type {const} */ ('open'),
+        deadline_at: send.deadline_at
+      };
+    };
+    let pr = seen;
+    /**
+     * @param {string} [known]
+     * @returns {Promise<SendOutcome>}
+     */
+    const ends = async (known) => {
+      const reason =
+        known ??
+        (pr.is_draft === true
+          ? 'pr_draft'
+          : (send.exit?.reason ?? 'merge_not_landed'));
+      // The merge turn and the poller can look at once. The second to get here
+      // must not take back a turn that already carries a newer command.
+      const open = store.snapshot(workspace).merge_sends?.[send.pr_url];
+      if (open?.sent_at === send.sent_at) {
+        if (
+          send.turn_id !== null &&
+          (await turns?.notLanded(send.pr_url, send.turn_id)) !== true
+        ) {
+          return stays('evidence_unreadable');
+        }
+        store.settleUnlandedMerge?.(workspace, {
+          pr_url: send.pr_url,
+          request_id: send.request_id,
+          head_sha: pr.head_sha,
+          reason
+        });
+      }
+      return pr.head_sha === send.head_sha
+        ? { state: 'not_landed', reason }
+        : { state: 'superseded' };
+    };
+
+    if (send.turn_id !== null) {
+      const turn = await turns
+        ?.writeOf(send.pr_url, send.turn_id, send.head_sha)
+        .catch(() => null);
+      if (!turn || turn.state === 'other') {
+        return stays('evidence_unreadable');
+      }
+      if (turn.state === 'not_landed') {
+        return ends();
+      }
+      if (turn.state === 'unsent') {
+        return ends('landing_write_exhausted');
+      }
+    }
+    const end = endOf(send);
+    if (end === 'missing') {
+      return stays('evidence_missing');
+    }
+    if (end === 'unreadable') {
+      return stays('evidence_unreadable');
+    }
+    if (end === 'running' || !end) {
+      return stays('command_running');
+    }
+    if (!send.exit) {
+      store.noteMergeSend?.(workspace, {
+        pr_url: send.pr_url,
+        request_id: send.request_id,
+        exit: end
+      });
+    }
+    // What the PR said before the command ended rules nothing out.
+    if (read_at < end.at) {
+      const again = await gh.prDetail(repo, number);
+      if (again.state !== 'ok' || again.data.url !== send.pr_url) {
+        return stays('evidence_unreadable');
+      }
+      pr = again.data;
+    }
+    if (pr.state !== 'OPEN') {
+      return { state: 'not_open' };
+    }
+    const moved = pr.head_sha !== send.head_sha;
+    // On a shared turn another commit changes nothing: the turn still names
+    // the commit it was written for, and a session has to judge it.
+    if (moved && send.turn_id !== null) {
+      return stays('commit_changed');
+    }
+    if (!moved && pr.is_draft === true) {
+      return ends();
+    }
+    if (now() < send.deadline_at) {
+      return stays(moved ? 'commit_changed' : 'confirming');
+    }
+    const reserved = await gh.mergeReservation?.(repo, number);
+    if (
+      reserved?.state !== 'ok' ||
+      reserved.data.url !== send.pr_url ||
+      reserved.data.head_sha !== pr.head_sha
+    ) {
+      return stays('evidence_unreadable');
+    }
+    if (reserved.data.state !== 'OPEN') {
+      return { state: 'not_open' };
+    }
+    return reserved.data.in_merge_queue || reserved.data.auto_merge
+      ? stays('merge_reserved')
+      : ends();
+  }
+
+  return { pending, confirm, settleLeft };
 }
 
 /**

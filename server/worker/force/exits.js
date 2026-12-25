@@ -191,7 +191,8 @@ export const FORCE_EXITS = Object.freeze({
         'attempt_running',
         'conversation_open',
         'discard_in_progress',
-        'merge_shelved'
+        'merge_shelved',
+        'merge_decision_pending'
       ],
       pin: 'pr',
       waits_for: 'pre_merge_verify'

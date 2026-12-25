@@ -2966,15 +2966,20 @@ describe('worker/notify once per event (UI-r7q6)', () => {
     return () => removeTempDir(root);
   });
 
-  /** Each call reads the record from disk, as a restarted server does. */
-  function restarted() {
+  /**
+   * Each call reads the record from disk, as a restarted server does.
+   *
+   * @param {Partial<import('./notify.js').NotifierDeps>} [deps]
+   */
+  function restarted(deps) {
     return threadedNotifier({
       getConfig: () => ({ worker_notify: section }),
       issueOf: () => ({ attempt_id: 'UI-1-1', thread_url: null }),
       notices: createChannelNotices({
         filePath: () => path.join(root, 'channel-notices.json'),
         log: () => {}
-      })
+      }),
+      ...deps
     });
   }
 
@@ -3047,6 +3052,63 @@ describe('worker/notify once per event (UI-r7q6)', () => {
     });
 
     expect([repaired, posts.length]).toEqual([1, 2]);
+  });
+
+  describe('of a PR whose merge the user decides (UI-yvny §3)', () => {
+    const MARKED = {
+      mergeDecision: async () => ({ pending: true, reason: '배포 확인' })
+    };
+    /** The Worker and the direct-session scan know nothing of the mark. */
+    const submitted = { bead_id: 'UI-1', pr_url: PR };
+    /** The poller read it off the issue. */
+    const waiting = {
+      ...submitted,
+      merge_decision_wait: true,
+      merge_decision_reason: '배포 확인'
+    };
+
+    test.each([
+      ['the submission', submitted],
+      ['the wait', waiting]
+    ])('names the decision and its reason with %s', async (_name, input) => {
+      const { notifier, posts } = restarted(MARKED);
+
+      await notifier.prWaitEntered(input);
+
+      expect(posts[0].text.split('\n')).toContain('병합 결정 대기 — 배포 확인');
+    });
+
+    test.each([
+      ['the submission', [submitted, waiting]],
+      ['the wait', [waiting, submitted]]
+    ])(
+      'posts once for a PR marked from the start when %s comes first',
+      async (_name, inputs) => {
+        /** @type {number[]} */
+        const counts = [];
+
+        for (const input of inputs) {
+          const { notifier, posts } = restarted(MARKED);
+          await notifier.prWaitEntered(input);
+          counts.push(posts.length);
+        }
+
+        expect(counts).toEqual([1, 0]);
+      }
+    );
+
+    test('does not submit the PR again once the mark is gone', async () => {
+      const marked = restarted(MARKED);
+      await marked.notifier.prWaitEntered(submitted);
+      const cleared = restarted({
+        mergeDecision: async () => ({ pending: false, reason: null })
+      });
+
+      await cleared.notifier.prWaitEntered(submitted);
+
+      expect(marked.posts[0].text).toContain('병합 결정 대기');
+      expect(cleared.posts).toEqual([]);
+    });
   });
 
   test('tells two manual operations with one cause apart', async () => {

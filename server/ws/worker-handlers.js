@@ -165,7 +165,10 @@ import { APPLIES_TO_VALUES } from '../worker/exec-enums.js';
 import { projectExecutionDefaults } from '../worker/execution-defaults.js';
 import { createOwnerLiveness } from '../worker/external-wait/session-resume.js';
 import { failureIncidentLines } from '../worker/failure-incident-lines.js';
-import { normalizeForceTarget } from '../worker/force/records.js';
+import {
+  lastMergeFailure,
+  normalizeForceTarget
+} from '../worker/force/records.js';
 import { executionGeneration } from '../worker/force/targets.js';
 import { parseForceSubject } from '../worker/force/window.js';
 import {
@@ -187,8 +190,11 @@ import {
 import { FORCED_START_REASONS } from '../worker/launch-feedback.js';
 import { observationVerifyPolicy } from '../worker/merge-candidates.js';
 import {
+  NO_DECISION_PENDING,
   evaluateMergeGate,
-  observedReviewReceiptState
+  mergeDecisionOf,
+  observedReviewReceiptState,
+  samePullRequest
 } from '../worker/merge-gate.js';
 import { sanitizeOutput } from '../worker/output-sanitize.js';
 import {
@@ -196,6 +202,7 @@ import {
   recommendPlacement
 } from '../worker/placement-recommend.js';
 import { cleanupSkip, isFailureSkip } from '../worker/pr-failure-skip.js';
+import { resolvePrRef } from '../worker/pr-poller.js';
 import { resolutionStatus } from '../worker/pr-resolution.js';
 import { currentPrVerification } from '../worker/pr-verification-display.js';
 import {
@@ -237,6 +244,7 @@ import {
   beadHoldsHandoffReservation,
   isDirectMergePin,
   laneHoldFacts,
+  mergeRequestAlive,
   orderLaneByBlocks
 } from '../worker/queue-store.js';
 import { summarizeReceiptCheck } from '../worker/receipt-check.js';
@@ -1361,6 +1369,38 @@ function externalReceiptWarningFor(workspace_key, bead_id) {
 }
 
 /**
+ * What the card of a PR that waits for the user's merge decision says beside
+ * its gate (UI-yvny §3); nothing for a PR that does not wait. Its own shelf
+ * says so, and before that the observation does, because a shelf can fail to be
+ * written. A person's own shelf and a merge a person asked for are other states.
+ *
+ * @param {import('../worker/queue-store.js').Queue} queue
+ * @param {string} bead_id
+ * @param {import('../worker/pr-observations.js').PrObservationEntry|null} record
+ * @returns {{ merge_decision?: { reason: string|null, last_failure: string|null } }}
+ */
+function mergeDecisionWaitOf(queue, bead_id, record) {
+  const pr = record?.pr ?? null;
+  const shelf = queue.merge_shelved?.[bead_id];
+  const waits = shelf
+    ? shelf.source === 'merge_decision'
+    : record?.merge_decision?.pending === true &&
+      !mergeRequestAlive(queue, bead_id, pr?.url);
+  return waits && (pr === null || pr.state === 'OPEN')
+    ? {
+        merge_decision: {
+          reason: record?.merge_decision?.reason ?? null,
+          last_failure: lastMergeFailure(
+            queue.force_requests,
+            bead_id,
+            pr?.number ?? null
+          )
+        }
+      }
+    : {};
+}
+
+/**
  * Project the PR observation cache onto the beads currently in `pr_wait`, each
  * with its evaluated merge gate (worker-phase2 §4/§5).
  *
@@ -1400,8 +1440,19 @@ function prObservationsFor(workspace_key, queue, verify_policy) {
     if (typeof bead_id !== 'string' || bead_id.length === 0) {
       continue;
     }
-    const record = observed[bead_id] || null;
+    let record = observed[bead_id] || null;
+    // A [보관 해제] the last observation could not know of (UI-yvny §3).
+    if (
+      record?.merge_decision?.pending &&
+      samePullRequest(
+        /** @type {any} */ (queue).merge_released?.[bead_id]?.pr_url,
+        record.pr?.url
+      )
+    ) {
+      record = { ...record, merge_decision: NO_DECISION_PENDING };
+    }
     out[bead_id] = {
+      ...mergeDecisionWaitOf(/** @type {any} */ (queue), bead_id, record),
       pr: record ? record.pr : null,
       verify: record ? record.verify : null,
       error: record ? record.error : null,
@@ -5524,7 +5575,12 @@ export function decorateQueue(
   });
   const pr_observations = prObservationsFor(
     workspace_key,
-    { ...queue, attempts: overlaid.attempts },
+    {
+      ...queue,
+      attempts: overlaid.attempts,
+      // Not enumerable on an exported queue, so no spread carries it.
+      force_requests: source.force_requests
+    },
     verify_policy
   );
   const ledger = /** @type {import('../worker/queue-store.js').Queue} */ (
@@ -10423,7 +10479,8 @@ export function handleWorkerMergeQueueRemove(ws, req) {
 }
 
 /**
- * Handle `worker-merge-shelve`. Payload: `{ bead_id, on, expected_revision }`.
+ * Handle `worker-merge-shelve`. Payload:
+ * `{ bead_id, on, expected_revision, pr_url? }`.
  * Reply: `{ bead_id, applied, conflict, reason?, queue }`.
  *
  * [보관]/[보관 해제] on a PR 대기 row (UI-sd12 §3.2). Shelving takes the row
@@ -10440,6 +10497,11 @@ export function handleWorkerMergeQueueRemove(ws, req) {
  * status cannot be read at all with `bead_status_unreadable` (UI-0d9i §3.3):
  * a deferred Bead's shelf record is the one thing keeping its PR out of the
  * merge queue, so the unknown side refuses.
+ *
+ * [보관 해제] of a PR whose merge the user decides IS that decision
+ * (UI-yvny §3), so it has to be about the PR the person saw: `pr_url` names the
+ * clicked card's PR, and one that is missing or is not the current PR right
+ * before the write is refused with `target_changed`.
  *
  * @param {WebSocket} ws
  * @param {RequestEnvelope} req
@@ -10486,6 +10548,8 @@ export async function handleWorkerMergeShelve(ws, req) {
     );
   };
   let overlay = false;
+  /** @type {string|undefined} */
+  let released_pr_url;
   /** @type {null|(() => void)} */
   let release = null;
   if (p.on === true) {
@@ -10524,18 +10588,29 @@ export async function handleWorkerMergeShelve(ws, req) {
     // Held through the write, so a defer that starts meanwhile re-checks the
     // shelf only after this unshelve settled — never between check and write.
     release = await getWorkerRuntime().locks.acquire(lock_key);
-    /** @type {string|null} */
-    let status;
+    /** @type {Record<string, any>|null} */
+    let issue;
     try {
-      status = await unshelveStatusOf(ws, key, p.bead_id);
+      issue = await unshelveIssueOf(ws, key, p.bead_id);
     } catch (err) {
       release();
       throw err;
     }
-    if (status === null || status === 'deferred') {
+    if (issue === null || issue.status === 'deferred') {
       release();
-      refuse(status === null ? 'bead_status_unreadable' : 'deferred');
+      refuse(issue === null ? 'bead_status_unreadable' : 'deferred');
       return;
+    }
+    // Nothing is awaited from here to the write, so the PR compared is the one
+    // the decision is recorded for.
+    const asked = askedMergePr(key, p.bead_id, issue);
+    if (asked !== null) {
+      if (!samePullRequest(p.pr_url, asked)) {
+        release();
+        refuse('target_changed');
+        return;
+      }
+      released_pr_url = asked;
     }
   }
   /** @type {any} */
@@ -10545,7 +10620,8 @@ export async function handleWorkerMergeShelve(ws, req) {
       expected_revision: revisionOf(p),
       bead_id: p.bead_id,
       on: p.on,
-      overlay
+      overlay,
+      released_pr_url
     });
   } finally {
     if (release) {
@@ -10578,24 +10654,49 @@ export async function handleWorkerMergeShelve(ws, req) {
 }
 
 /**
- * The status [보관 해제] judges (UI-0d9i §3.3): always one fresh `bd show`
+ * The issue [보관 해제] judges (UI-0d9i §3.3): always one fresh `bd show`
  * under the Bead's lock, never the scan cache — a Bead another session
  * deferred, or a stale scan overwriting a fresher readback, must not lift the
  * shelf that keeps its PR out of auto-merge. The read refreshes the cache.
- * Null when bd cannot say.
+ * Null when bd cannot say its status.
  *
  * @param {WebSocket} ws
  * @param {string} key
  * @param {string} bead_id
- * @returns {Promise<string|null>}
+ * @returns {Promise<Record<string, any>|null>}
  */
-async function unshelveStatusOf(ws, key, bead_id) {
+async function unshelveIssueOf(ws, key, bead_id) {
   const shown = await beadDeferBd(ws, key).show(bead_id);
   if (!shown.ok || typeof shown.data?.status !== 'string') {
     return null;
   }
   noteBeadStatus(key, bead_id, shown.data.status);
-  return shown.data.status;
+  return shown.data;
+}
+
+/**
+ * The PR whose merge an unshelving of this row decides (UI-yvny §3), or null
+ * for a row that waits for no decision: a person's own shelf on an unmarked
+ * issue, or no shelf at all. The PR is the one the poller observes for the row.
+ *
+ * @param {string} key
+ * @param {string} bead_id
+ * @param {Record<string, any>} issue - Read just now.
+ * @returns {string|null} Empty when nothing names the PR.
+ */
+function askedMergePr(key, bead_id, issue) {
+  const queue = queueStore().snapshot(key);
+  const shelf = queue.merge_shelved[bead_id];
+  const pr_url =
+    resolvePrRef(queue, bead_id, {
+      pr_url: String(issue.metadata?.pr_url ?? ''),
+      pr_number: null
+    })?.url ?? '';
+  return shelf &&
+    (shelf.source === 'merge_decision' ||
+      mergeDecisionOf(issue, pr_url, null)?.pending)
+    ? pr_url
+    : null;
 }
 
 /**

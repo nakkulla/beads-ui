@@ -280,6 +280,7 @@ const HYGIENE_IDLE_CLOSE_PREFIX = 'no-delta: 자동 마감 — 실행 항목 없
  * @property {(command: string, args: string[], options: any) => any} [spawnImpl]
  * @property {(...args: any[]) => void} [log]
  * @property {(bead_id: string) => Promise<string|null>} [resolveTitle] - Bead title source for the headline. Optional: a notifier built without one sends id-only headlines rather than failing.
+ * @property {(bead_id: string, pr_url: string) => Promise<import('./merge-gate.js').MergeDecision|null>} [mergeDecision] - Whether the user still decides the merge of this PR (UI-yvny §3), read off the issue. Optional: without one only a caller that knows adds the line.
  * @property {(key: string, value: string) => Promise<unknown[]>} [listByMetadataField] - Same-rig bd rows carrying one metadata key=value, the source of the follow-up lines (UI-kd1x). Optional: a notifier built without one sends no follow-up lines.
  */
 
@@ -746,7 +747,7 @@ function failureConversationLine(conversation) {
  *   conversationTakeover: (input: { bead_id: string }) => Promise<boolean>,
  *   conversationResumed: (input: { bead_id: string, title?: string|null, decision?: string|null, action?: string|null, repo?: string|null, auto_proceed?: boolean }) => Promise<boolean>,
  *   attemptFailed: (input: { bead_id: string, cause: string, repo?: string|null, cause_detail?: { reason: string, command: string|null }|null }) => Promise<void>,
- *   prWaitEntered: (input: { bead_id: string, title?: string|null, pr_url?: string|null, merge_decision_wait?: boolean, repo?: string|null, direct_session?: DirectSession }) => Promise<void>,
+ *   prWaitEntered: (input: { bead_id: string, title?: string|null, pr_url?: string|null, merge_decision_wait?: boolean, merge_decision_reason?: string|null, repo?: string|null, direct_session?: DirectSession }) => Promise<void>,
  *   mergeCompleted: (input: { bead_id: string, title?: string|null, pr_url?: string|null, repo?: string|null, direct_session?: DirectSession }) => Promise<void>,
  *   quickfixLanded: (input: { bead_id: string, direct_session?: DirectSession, title?: string|null, head_sha?: string|null, close_kind?: string|null, close_reason?: string|null, hygiene?: boolean, repo?: string|null, self_improvement?: { changed: boolean, changed_count?: number|null, protected?: string[]|null, reason?: string|null } }) => Promise<void>,
  *   awaitingUser: (input: { bead_id: string, title?: string|null, awaiting_user?: string|null, stale_kind?: string|null, branch?: string|null, session?: string|null, reason?: string|null, mode?: string|null, fallback_reason?: string|null, session_id?: string|null, tmux_session?: string|null, tmux_window?: string|null, redispatch_refusal?: string|null, bridge_active?: boolean, repo?: string|null }, options?: FailurePushOptions) => Promise<void>,
@@ -1057,6 +1058,39 @@ export function createNotifier(deps) {
       return [];
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Whether the merge of a submitted PR waits for the user (UI-yvny §3). A
+   * caller that knows says so; for the others the issue is asked, unless the
+   * answer can change no post. An absent or failed lookup is fail-quiet: the
+   * PR is announced without the line.
+   *
+   * @param {{ bead_id: string, merge_decision_wait?: boolean, merge_decision_reason?: string|null }} input
+   * @param {string|null} pr_url
+   * @returns {Promise<import('./merge-gate.js').MergeDecision>}
+   */
+  async function mergeDecisionOfPush(input, pr_url) {
+    const { merge_decision_wait } = input;
+    if (merge_decision_wait !== undefined) {
+      return {
+        pending: merge_decision_wait,
+        reason: input.merge_decision_reason ?? null
+      };
+    }
+    try {
+      const decision =
+        pr_url !== null &&
+        deps.mergeDecision &&
+        resolveCmd() !== null &&
+        !deps.notices?.get(noticeName.prSubmitted(pr_url))
+          ? await deps.mergeDecision(input.bead_id, pr_url)
+          : null;
+      return decision ?? { pending: false, reason: null };
+    } catch (err) {
+      log('merge decision lookup failed: %o', err);
+      return { pending: false, reason: null };
     }
   }
 
@@ -1554,8 +1588,17 @@ export function createNotifier(deps) {
       );
     },
 
+    // A PR whose merge waits for the user is named apart (UI-yvny §3): the wait
+    // can start after the PR was announced, and is news then. Its post says
+    // everything the plain one does, so the plain name is spent with it and
+    // neither a later run nor the end of the wait submits the PR again.
     async prWaitEntered(input) {
       const pr_url = text(input.pr_url);
+      const decision = await mergeDecisionOfPush(input, pr_url);
+      if (decision.pending && pr_url !== null) {
+        deps.notices?.see(noticeName.prSubmitted(pr_url));
+      }
+      const reason = publicLine(decision.reason);
       await announce(
         'pr_submitted',
         {
@@ -1563,10 +1606,13 @@ export function createNotifier(deps) {
           name:
             pr_url === null
               ? null
-              : noticeName.prSubmitted(pr_url, input.merge_decision_wait)
+              : noticeName.prSubmitted(pr_url, decision.pending)
         },
         async () => [
           ...(await prBody(TITLE.pr_wait, input)),
+          ...(decision.pending
+            ? [`병합 결정 대기${reason ? ` — ${reason}` : ''}`]
+            : []),
           ...(await lookupFollowupLines(input))
         ]
       );

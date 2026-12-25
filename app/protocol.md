@@ -1965,16 +1965,18 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   removed; asking for it by id refuses with `reason:'merge_active'`, since its
   merge is already running against GitHub. Reply
   `{ bead_id, applied, conflict, reason, queue }`.
-- `worker-merge-shelve` payload: `{ bead_id, on, expected_revision }` — a
-  PR-wait row's `[보관]` (`on: true`) and `[보관 해제]` (`on: false`) (UI-sd12).
-  A session-delivered external row is shelvable too (UI-8d8y); its record is
-  dropped once bd reads the bead `closed`. Shelving writes
-  `merge_shelved[bead_id] = { at }`, drops the bead's `merge_queue` entry
+- `worker-merge-shelve` payload: `{ bead_id, on, expected_revision, pr_url? }` —
+  a PR-wait row's `[보관]` (`on: true`) and `[보관 해제]` (`on: false`)
+  (UI-sd12). `pr_url` belongs to `on: false` and names the PR of the clicked
+  card (UI-yvny, below). A session-delivered external row is shelvable too
+  (UI-8d8y); its record is dropped once bd reads the bead `closed`. Shelving
+  writes `merge_shelved[bead_id] = { at }`, drops the bead's `merge_queue` entry
   whatever its authority, and settles that entry's unsettled review sessions in
   ONE CAS write, exactly as `[취소]` does. While shelved the row is out of
   automatic enrolment, `[일괄 머지]`, the repairable red intake,
   completion-intent resume and legacy adoption, and `worker-merge-queue-add`
-  refuses it with `reason:'shelved'`. Unshelving only drops the record. Reply
+  refuses it with `reason:'shelved'`. Unshelving drops the record, and records a
+  release when it decides a merge (below). Reply
   `{ bead_id, applied, conflict, reason?, queue }`; `reason` is `merge_active`
   (the driver holds the item — the `[취소]` rule), `not_pr_wait` (no PR-wait
   row), `foreign` (a pin-less row whose PR is in another repository — a pinned
@@ -1989,6 +1991,37 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   (`bd show` failed). The status is always one fresh `bd show` under the bead's
   lock, never the scan cache; the shelf record is what keeps a deferred bead's
   PR out of the merge queue (UI-0d9i).
+- The merge decision of the user (UI-yvny). An issue whose metadata carries
+  `merge_decision` (any value; the contract defines `user`) leaves the merge of
+  its PR to the user. The poller shelves that PR before it records the
+  observation, as `merge_shelved[bead_id] = { at, source: 'merge_decision' }`; a
+  record without `source` is a person's own `[보관]`. The gate holds the PR as
+  `merge_decision_pending` (tier `pr_hold`, badge `병합 결정 대기`) whether or
+  not the shelf could be written, and a draft PR as `pr_draft` (`초안 PR`). Both
+  keep it out of enrolment, `[일괄 머지]`, verification and conflict resolution,
+  and neither leaves an exclusion.
+  - A card waits for the decision exactly while its
+    `pr_observations[bead_id].merge_decision` = `{ reason, last_failure }` is
+    present. `reason` is the issue's `merge_decision_reason` (one line) and
+    `last_failure` the reason code the last `[머지]` ended with without a merge;
+    each is `null` when there is none. `pr.is_draft` says whether the PR is a
+    draft as well. The key is absent on a PR a person shelved, on one whose
+    merge a person asked for, and on one released below.
+  - `[머지]` (`worker-merge-direct`, `worker-force` `pr_wait` `merge`) passes
+    this hold for the PR and commit it names and takes the shelf away. The next
+    observation shelves the PR again when that request ended without a merge.
+    `worker-merge-queue-add` does not pass it.
+  - `[보관 해제]` leaves the PR to automatic merge. It is recorded as
+    `merge_released[bead_id] = { pr_url, at }`, holds for that PR whatever is
+    pushed to it, and goes with the row like the shelf record, or when a person
+    shelves the PR again. It needs `pr_url`: one that is missing, or is not the
+    current PR right before the write, refuses with `target_changed` and changes
+    nothing. This applies while the issue carries the key or the shelf has the
+    source `merge_decision`; any other `[보관 해제]` ignores `pr_url`.
+  - Removing the key lifts only a shelf with that source, on the next
+    observation that reads the bead as neither deferred nor being deferred. A
+    shelf `worker-bead-revive` lifts is no decision: a PR still marked is
+    shelved again by the next observation.
 - `[보류로 전환]`/`[되살리기]` (UI-0d9i) — the workflow contract's `deferred`
   transitions. All four take an optional `root_dir` like every other
   multi-repository op (the Monitor tab sends the row's repository) and carry no

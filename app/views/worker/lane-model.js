@@ -2527,6 +2527,11 @@ function admissionBadge(admission, bead_id, now) {
     const clock = formatClockLocal(record.at, now);
     return clock ? `⛔ ${reason} · ${clock}` : `⛔ ${reason}`;
   }
+  // Worker 자신의 선점은 스스로 풀리므로, 이 거절이 남는 이슈는 사람이나 다른
+  // 세션이 맡은 것이다 (UI-rh8q).
+  if (reason === 'not_ready:in_progress') {
+    return '⛔ 다른 담당이 진행 중';
+  }
   const sep = reason.indexOf(':');
   if (sep > 0 && sep < reason.length - 1) {
     return `⛔ ${reason.slice(0, sep)} (${reason.slice(sep + 1)})`;
