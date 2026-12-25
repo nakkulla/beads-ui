@@ -21,7 +21,7 @@ let tmp_dir;
 let file;
 /** @type {string[]} */
 let warnings;
-/** @type {Array<{ channel: string, message: string }>} */
+/** @type {import('./codex-credit-store.js').CreditNotice[]} */
 let notices;
 /** @type {number} */
 let clock;
@@ -282,6 +282,7 @@ describe('codex credit notices (UI-9y1k §4.1)', () => {
     expect(notices).toEqual([
       {
         channel: 'ops',
+        severity: 'info',
         message: [
           '💳 Codex 크레딧 사용 시작 — 계정 #3',
           '무슨 일 · 잔액이 줄어 오늘 처음으로 크레딧 사용을 확인했습니다.',

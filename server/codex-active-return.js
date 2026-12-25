@@ -95,7 +95,7 @@
  * @property {(provider: 'codex'|'claude') => boolean} isLocked
  * @property {(account_number: number) => Promise<{ ok: boolean, error?: string }>} switchAccount
  * - The shared switch path (cache drop and switch listeners on success).
- * @property {(message: string) => void} notify - One `ops` notice.
+ * @property {(message: string, severity: 'info') => void} notify - One `ops` notice.
  * @property {(message: string, ...args: any[]) => void} [log]
  * @property {() => number} [now] - Clock for `until`.
  * @property {number} [exhausted_pct] - The full usage limit.
@@ -798,7 +798,8 @@ export function createActiveReturn(rules, deps) {
         `무슨 일 · ${reason}`,
         `영향 · ${rules.effect}`,
         `할 일 · ${next}`
-      ].join('\n')
+      ].join('\n'),
+      'info'
     );
   }
 

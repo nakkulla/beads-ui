@@ -233,6 +233,8 @@ export function selectAgyCandidate({
   )[0]?.slot;
 }
 
+/** @typedef {(message: string, severity: 'info') => void} SwitchNotifier */
+
 /**
  * @param {{
  * settings: () => ActiveSwitchSettings, departures: Pick<DepartureStore,'get'|'set'|'clear'>,
@@ -246,7 +248,7 @@ export function selectAgyCandidate({
  * identified?:()=>boolean,
  * isSource?: (slot:AgyAuthSlot)=>boolean,
  * verify: (slot:AgyAuthSlot, ids:string[], settings:ActiveSwitchSettings)=>Promise<boolean>,
- * notify?: (message: string)=>void,
+ * notify?: SwitchNotifier,
  * now: ()=>number, log?: (message:string)=>void
  * }} deps
  */
@@ -567,7 +569,10 @@ export function createAgyActiveAccount(deps) {
       } else {
         reason = activeSwitchUsageReason(triggered);
       }
-      deps.notify(agySwitchNotice(email, to_account, returning, reason, true));
+      deps.notify(
+        agySwitchNotice(email, to_account, returning, reason, true),
+        'info'
+      );
     }
     pending = { slot: key, ids };
     const confirmed = await deps.verify(chosen, ids, settings);
@@ -833,10 +838,10 @@ function agySwitchNotice(from, to, returning, reason, verification_pending) {
   ].join('\n');
 }
 
-/** @type {((message: string) => void)|null} */
+/** @type {SwitchNotifier|null} */
 let switch_notifier = null;
 
-/** @param {(message: string) => void} notify */
+/** @param {SwitchNotifier} notify */
 export function registerAgySwitchNotifier(notify) {
   switch_notifier = notify;
 }
@@ -863,7 +868,7 @@ export const agyActiveAccount = createAgyActiveAccount({
   identified: () => agyModelList().identified(),
   verify: (slot, ids, settings) => verifyAgyModels(ids, settings, slot),
   now: Date.now,
-  notify: (message) => switch_notifier?.(message),
+  notify: (message, severity) => switch_notifier?.(message, severity),
   log: console.warn
 });
 
@@ -1055,7 +1060,8 @@ export async function evaluateAgyBalance(requested_model, options = {}) {
             false,
             '주간 사용량이 더 낮은 계정을 확인해 전환했습니다.',
             false
-          )
+          ),
+          'info'
         );
       }
       publish('lower_weekly_usage', target);

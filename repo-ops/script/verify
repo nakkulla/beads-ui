@@ -202,7 +202,7 @@ notify_warnings() {
 영향 · 필수 검증을 모두 통과했습니다. 이 경고로 머지가 멈추지는 않습니다.
 할 일 · $verify_action
 대상 커밋 · $REPO_OPS_TARGET_SHA"
-    run_limited "$NOTIFY_SECONDS" "$notify_tool" --channel ops -c yellow \
+    run_limited "$NOTIFY_SECONDS" "$notify_tool" --channel ops --severity warning -c yellow \
         -t "⚠️ beads-ui 머지 전 검증 경고" "$notify_body" && notify_rc=0 || notify_rc=$?
     if [ "$notify_rc" -eq 124 ]; then
         warn notify "$notify_tool timed out after ${NOTIFY_SECONDS}s"

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -603,20 +604,82 @@ describe('wait notification suppression', () => {
 const messageOf = (/** @type {{ args: string[] }} */ call) =>
   call.args[call.args.length - 1];
 
+test('keeps tracked ops senders covered by the sender contract', () => {
+  const files = execFileSync(
+    'git',
+    [
+      'grep',
+      '-IlE',
+      '-e',
+      '[\'"`]ops[\'"`]|--channel[=[:space:]]+ops([^[:alnum:]_-]|$)',
+      '--',
+      'server',
+      'repo-ops/script',
+      'scripts',
+      'bin',
+      ':!*.test.*'
+    ],
+    { encoding: 'utf8' }
+  );
+
+  expect(files.trim().split('\n')).toEqual([
+    'repo-ops/script/deploy',
+    'repo-ops/script/health-watch',
+    'repo-ops/script/verify',
+    'server/codex-active-return.js',
+    'server/codex-credit-store.js',
+    'server/index.js',
+    'server/worker/notify.js'
+  ]);
+});
+
 describe('worker/notify argv assembly', () => {
-  test.each(/** @type {const} */ (['ops', 'alert']))(
-    'passes the selected %s channel and complete maintenance notice to Discord',
-    (channel) => {
+  test.each(
+    /** @type {const} */ ([
+      'info',
+      'warning',
+      'failure',
+      'outage',
+      'recovery',
+      'alert'
+    ])
+  )('passes the complete %s notice to Discord', (kind) => {
+    const spawn = makeFakeSpawn();
+    const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
+    const message =
+      '무슨 일 · 크레딧 사용 확인\n영향 · 오늘 10 크레딧 사용\n할 일 · 없음';
+
+    const sent = notifier.codexCreditNotice(
+      kind === 'alert'
+        ? { channel: 'alert', message }
+        : { channel: 'ops', severity: kind, message }
+    );
+
+    expect(sent).toBe(true);
+    expect(spawn.calls.map(({ command, args }) => [command, ...args])).toEqual([
+      kind === 'alert'
+        ? ['discord', '--channel', 'alert', message]
+        : ['discord', '--channel', 'ops', '--severity', kind, message]
+    ]);
+  });
+
+  test.each([{}, { severity: '' }, { severity: 'unknown' }])(
+    'logs and rejects an invalid ops notice %j without spawning Discord',
+    (fields) => {
       const spawn = makeFakeSpawn();
-      const notifier = makeNotifier(ENABLED, { spawnImpl: spawn.spawnImpl });
-      const message =
-        '무슨 일 · 크레딧 사용 확인\n영향 · 오늘 10 크레딧 사용\n할 일 · 없음';
+      const log = vi.fn();
+      const notifier = makeNotifier(ENABLED, {
+        spawnImpl: spawn.spawnImpl,
+        log
+      });
 
-      notifier.codexCreditNotice({ channel, message });
+      const sent = notifier.codexCreditNotice(
+        /** @type {any} */ ({ channel: 'ops', message: 'body', ...fields })
+      );
 
-      expect(
-        spawn.calls.map(({ command, args }) => [command, ...args])
-      ).toEqual([['discord', '--channel', channel, message]]);
+      expect(sent).toBe(false);
+      expect(log).toHaveBeenCalledOnce();
+      expect(spawn.calls).toEqual([]);
     }
   );
 
@@ -2523,6 +2586,8 @@ const BOT_MESSAGE = {
 function threadedNotifier(deps = {}) {
   /** @type {Array<{ to: string, mention: boolean, text: string }>} */
   const posts = [];
+  /** @type {string[][]} */
+  const calls = [];
   const notifier = createNotifier({
     getConfig: () => ({ worker_notify: WORKER_BOT }),
     discordOnly: () => true,
@@ -2531,6 +2596,7 @@ function threadedNotifier(deps = {}) {
       return BOT_MESSAGE;
     },
     spawnImpl: (_command, args) => {
+      calls.push([_command, ...args]);
       const flags = args.slice(0, -1);
       const to = String(flags[flags.lastIndexOf('--channel') + 1]);
       posts.push({
@@ -2543,7 +2609,7 @@ function threadedNotifier(deps = {}) {
     log: () => {},
     ...deps
   });
-  return { notifier, posts };
+  return { notifier, posts, calls };
 }
 
 describe('worker/notify channel routes with issue threads (UI-r7q6)', () => {
@@ -2740,11 +2806,25 @@ describe('worker/notify channel routes with issue threads (UI-r7q6)', () => {
   ];
 
   test.each(ROUTED)('sends %s to its channel', async (_name, push, route) => {
-    const { notifier, posts } = threadedNotifier();
+    const { notifier, posts, calls } = threadedNotifier();
 
     await push(notifier);
 
     expect(posts.map(({ to, mention }) => ({ to, mention }))).toEqual([route]);
+    if (route.to === 'ops') {
+      expect(calls).toEqual([
+        [
+          ...WORKER_BOT.cmd,
+          '--channel',
+          'ops',
+          '--severity',
+          'warning',
+          posts[0].text
+        ]
+      ]);
+    } else {
+      expect(calls.flat()).not.toContain('--severity');
+    }
   });
 
   /** @type {Array<[string, (notifier: any) => Promise<unknown>]>} */
