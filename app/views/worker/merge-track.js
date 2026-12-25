@@ -1,4 +1,5 @@
 import { html } from 'lit-html';
+import { SEAT_WAIT_EXPIRED } from '../../utils/failure-sentences.js';
 
 /**
  * The six pre-merge steps a queued PR walks through (UI-c1qz), drawn on the
@@ -94,7 +95,12 @@ function observedStates(gate) {
   // is evaluated with that record `undecidable`, and a manual merge waives
   // it. Only the merge's own live read observes it, so it stays unconfirmed.
   if (tier === 'verify') {
-    states[3] = gate?.gate_badge === '검증 실패' ? 'failed' : 'pending';
+    states[3] =
+      reason === SEAT_WAIT_EXPIRED
+        ? 'held'
+        : gate?.gate_badge === '검증 실패'
+          ? 'failed'
+          : 'pending';
     return states;
   }
   // `eligible`: verify passed, or no verification is declared at all.

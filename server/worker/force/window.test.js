@@ -293,6 +293,36 @@ describe('operations of a verification', () => {
   });
 });
 
+describe('a verification that never got a seat', () => {
+  test('is offered to run again on the row of its PR', () => {
+    const made = keep(
+      createRepoForceFixture({
+        queue: (repo_id) => ({
+          repo_operations: {
+            op: operationRecord({
+              repo_id,
+              kind: 'verify',
+              verify_stage: 'pre_merge',
+              state: 'cancelled',
+              cancellation_reason: 'seat_wait_expired'
+            })
+          }
+        })
+      })
+    );
+
+    const { options } = windowOf(made, BEAD);
+
+    expect(options).toContainEqual(
+      expect.objectContaining({
+        target: { kind: 'repo_operation', operation_id: 'op' },
+        action: 'run',
+        about: expect.stringContaining('자원 대기 만료 · 실행 안 됨')
+      })
+    );
+  });
+});
+
 describe('the run a request would stand behind', () => {
   /** @param {string} state */
   function deployment(state) {

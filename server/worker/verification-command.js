@@ -36,6 +36,7 @@ import {
   wholeSuite
 } from './verification-rerun.js';
 import {
+  awaitsPerson,
   currentOperationTurn,
   transitionPrCheck
 } from './verification-turns.js';
@@ -231,6 +232,7 @@ function commandInputs(command, host) {
     'VERIFICATION_WARNING_FILE',
     'VERIFICATION_VERDICT_FILE',
     'VERIFICATION_MODULES_FILE',
+    'VERIFICATION_RESUBMIT_ID',
     '_',
     'SHLVL',
     'PWD'
@@ -547,7 +549,8 @@ export async function executeLeased(file, command, workers) {
     'VERIFICATION_PR_ADAPTER',
     'VERIFICATION_WARNING_FILE',
     'VERIFICATION_VERDICT_FILE',
-    'VERIFICATION_MODULES_FILE'
+    'VERIFICATION_MODULES_FILE',
+    'VERIFICATION_RESUBMIT_ID'
   ]) {
     delete base_env[key];
   }
@@ -848,7 +851,7 @@ async function confirm(host, receipt, status, replay) {
   const { request, output } = receipt;
   const admission = privateRecord(output + '.accepted');
   status = await reconcileExit(host, request, status);
-  if (status.state === 'expired') {
+  if (status.state === 'expired' || awaitsPerson(status)) {
     return 124;
   }
   if (
@@ -1037,10 +1040,11 @@ async function reusableSource(host, execution) {
   }
   if (
     ['cancelled', 'expired'].includes(status.state) ||
-    (status.state === 'paused' &&
-      status.reason === 'owner_gone' &&
+    ((awaitsPerson(status) ||
+      (status.state === 'paused' && status.reason === 'owner_gone')) &&
       status.attempts === 0)
   ) {
+    // A new request has a wait of its own and never opens a held one.
     return false;
   }
   throw new Error('shared outcome unconfirmed');
@@ -1079,11 +1083,10 @@ async function sharedBudget(host, root, prior) {
       throw new Error('shared attempt binding missing');
     }
     const status = await host.call('status', original.request);
-    const refunded = withdrawn(status);
+    const unspent = withdrawn(status) || awaitsPerson(status);
     if (
       status.child_live !== false ||
-      (!refunded &&
-        !['finished', 'cancelled', 'expired'].includes(status.state))
+      (!unspent && !['finished', 'cancelled', 'expired'].includes(status.state))
     ) {
       throw new Error('shared attempt outcome unconfirmed');
     }
@@ -1092,7 +1095,7 @@ async function sharedBudget(host, root, prior) {
       attempts += status.attempts;
     }
     if (i === prior.generation) {
-      failed = !refunded && (status.state !== 'finished' || status.exit !== 0);
+      failed = !unspent && (status.state !== 'finished' || status.exit !== 0);
     }
   }
   return { attempts, failed };
@@ -1238,15 +1241,21 @@ async function shareCheck(host, receipt, name, status, inputs, options) {
         }
         return exit;
       }
-      exit = withdrawn(await host.call('status', execution))
-        ? await supervise()
-        : await observe(host, source, request);
+      const current = await host.call('status', execution);
+      exit =
+        withdrawn(current) ||
+        (awaitsPerson(current) && process.env.VERIFICATION_RESUBMIT_ID)
+          ? await supervise()
+          : await observe(host, source, request);
     }
-    if (exit === 125) {
+    if (exit === 124 || exit === 125) {
       const ended = await host.call('status', execution).catch(() => null);
-      if (ended?.state === 'paused' && returned(ended)) {
-        // The host returned the execution to its consumers. A yield would
-        // bind this one to a result that does not exist.
+      if (
+        ended?.state === 'paused' &&
+        (returned(ended) || awaitsPerson(ended))
+      ) {
+        // The host returned the execution to its consumers, or never ran it. A
+        // yield would bind this one to a result that does not exist.
         return exit;
       }
     }
@@ -1649,6 +1658,11 @@ export async function managedCommand({
     root +
     (generation === 1 ? '' : '-' + generation) +
     (request.turn ? '-fence-' + request.turn.fence : '');
+  // The host opens a held check for a person's own answer, and once for each.
+  // This one passes it on and never makes one up.
+  const resubmit_id = operation
+    ? operation.reference?.resubmit_id
+    : process.env.VERIFICATION_RESUBMIT_ID;
   let name = receiptName(1);
   if (saved || (progress && !supervisor)) {
     // The workflow helper has already admitted the consumer, including any
@@ -1673,12 +1687,18 @@ export async function managedCommand({
     if (rounds && !successor && request.worker_round !== prior.generation) {
       return 125;
     }
+    if (awaitsPerson(prior) && !resubmit_id) {
+      return 124;
+    }
     const rebind =
       operation &&
       prior.state === 'paused' &&
-      ['turn_lost', 'candidate_unconfirmed', 'owner_gone'].includes(
-        prior.reason
-      );
+      [
+        'turn_lost',
+        'candidate_unconfirmed',
+        'owner_gone',
+        'seat_wait'
+      ].includes(prior.reason);
     if (operation) {
       if (
         operation.reference?.tickets?.[kind] &&
@@ -1698,7 +1718,7 @@ export async function managedCommand({
       rebind ||
       (request.turn &&
         prior.state === 'paused' &&
-        (prior.reason === 'turn_lost' ||
+        (['turn_lost', 'seat_wait'].includes(prior.reason) ||
           (progress &&
             prior.reason === 'candidate_unconfirmed' &&
             prior.turn_fence !== request.turn.fence)))
@@ -1733,7 +1753,7 @@ export async function managedCommand({
     name = receiptName(prior.generation);
     if (
       prior.state === 'paused' &&
-      (['owner_gone', 'approval'].includes(prior.reason) ||
+      (['owner_gone', 'approval', 'seat_wait'].includes(prior.reason) ||
         (progress && prior.reason === 'candidate_unconfirmed')) &&
       !prior.child_live
     ) {
@@ -1747,15 +1767,27 @@ export async function managedCommand({
         // A linked consumer only goes on to read the execution it joined.
         requireRunnable(inputs);
       }
+      const held = awaitsPerson(prior);
+      // Kept out of the request, which is saved and sent again.
+      const resume = held ? { ...request, resubmit_id } : request;
       prior = operation
-        ? await transitionPrCheck(host, 'resume', request, prior)
+        ? await transitionPrCheck(host, 'resume', resume, prior)
         : supervisor
           ? // Only this call names the new supervisor. Its consumers are bound
             // to the request as recorded, and one of them may resume it first.
             await host
-              .call('resume', { ...request, owner_pid: process.pid })
+              .call('resume', { ...resume, owner_pid: process.pid })
               .catch(() => host.call('status', original))
-          : await host.call('resume', request);
+          : await host.call('resume', resume).catch((error) => {
+              if (held) {
+                return host.call('status', original);
+              }
+              throw error;
+            });
+      if (awaitsPerson(prior)) {
+        // The answer was already used. Only another one opens the wait.
+        return 124;
+      }
     }
   }
   // A shared execution is admitted with what its first consumer read, so that

@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { SEAT_WAIT_EXPIRED } from '../../app/utils/failure-sentences.js';
 import { VERIFY_CANDIDATE_MOVED } from '../../app/utils/github-wait.js';
 import { isMetadataWaitVerdict } from './completion-wait-reason.js';
 import {
@@ -54,8 +55,19 @@ export class LandingIssue extends Error {
 }
 
 /**
+ * Whether a check waits for a person because it never got a seat in time.
+ *
+ * @param {any} row
+ */
+export function awaitsPerson(row) {
+  return row.state === 'paused' && row.reason === 'seat_wait';
+}
+
+/**
  * A lost host reply must not spend another transition. The host confirms
  * the linked turn at resume, including same-candidate fence replacements.
+ * A check held for a person stays held on its new turn, and a resume without
+ * an answer the host takes returns it as it is. The caller ends without a run.
  *
  * @param {VerificationQueue} host
  * @param {'retarget'|'resume'} action
@@ -83,6 +95,7 @@ export async function transitionPrCheck(host, action, request, previous) {
     next.cancelled ||
     !(
       next.state === 'waiting' ||
+      (awaitsPerson(previous) && awaitsPerson(next)) ||
       (action === 'retarget' &&
         next.state === 'paused' &&
         next.reason === 'approval')
@@ -170,6 +183,78 @@ async function reusableChecks(host, token, reference, stages) {
   }
 }
 
+/** @param {string} workspace */
+function checkStages(workspace) {
+  return workspace === 'dotfiles'
+    ? ['required', 'bd-release-guard', 'bd-release-tier']
+    : ['install', 'typecheck', 'build', 'test'];
+}
+
+/**
+ * @param {string} root
+ * @param {string} stage
+ */
+function checkRequest(root, stage) {
+  return root + (stage === 'required' ? '' : '/' + stage);
+}
+
+/**
+ * Ask the host about each check that was submitted under one root id. Null is
+ * a check whose state the host did not tell.
+ *
+ * @param {VerificationQueue} host
+ * @param {any} token
+ * @param {string} root
+ */
+async function submittedChecks(host, token, root) {
+  const dotfiles = token.workspace === 'dotfiles';
+  /** @type {any[]} */
+  const rows = [];
+  for (const stage of checkStages(token.workspace)) {
+    const request_id = checkRequest(root, stage);
+    if (
+      !dotfiles &&
+      !privateRecord(path.join(host.directory, digest(request_id) + '.binding'))
+    ) {
+      continue;
+    }
+    const identity = { version: 1, request_id, owner: token.owner };
+    const row = await host
+      .call('status', identity)
+      .catch(() => host.call('status', identity))
+      .catch(() => null);
+    // The host does not know a dotfiles stage that was never submitted.
+    if (row || !dotfiles) {
+      rows.push(row);
+    }
+  }
+  return rows;
+}
+
+/**
+ * Whether any check of this verification already ran, under its own requests
+ * or those of the script retry.
+ *
+ * @param {VerificationQueue} host
+ * @param {any} token
+ * @param {string} request_id
+ */
+async function checksRan(host, token, request_id) {
+  const rows = [
+    ...(await submittedChecks(host, token, request_id)),
+    ...(await submittedChecks(host, token, request_id + '/retry'))
+  ];
+  if (
+    rows.some(
+      (row) =>
+        !row || row.child_live || ['running', 'unknown'].includes(row.state)
+    )
+  ) {
+    throw new LandingIssue('landing_check_unconfirmed');
+  }
+  return rows.some((row) => row.attempts > 0);
+}
+
 /**
  * The script id changes with the squash tree. The host check belongs to
  * the first submission, even if the server died before receiving its exit.
@@ -189,9 +274,7 @@ async function recoverChecks(
   completed_round = false
 ) {
   const dotfiles = token.workspace === 'dotfiles';
-  const stages = dotfiles
-    ? ['required', 'bd-release-guard', 'bd-release-tier']
-    : ['install', 'typecheck', 'build', 'test'];
+  const stages = checkStages(token.workspace);
   /** @type {Awaited<ReturnType<typeof reusableChecks>>} */
   let reusable = null;
   if (!completed_round) {
@@ -201,8 +284,7 @@ async function recoverChecks(
     }
   }
   for (const stage of stages) {
-    const request_id =
-      reference.request_id + (stage === 'required' ? '' : '/' + stage);
+    const request_id = checkRequest(reference.request_id, stage);
     const known =
       reference.tickets[stage] ||
       (!dotfiles &&
@@ -347,7 +429,14 @@ async function recoverChecks(
           ? row
           : await transitionPrCheck(host, 'retarget', request, row);
       if (paused.state === 'paused') {
-        await transitionPrCheck(host, 'resume', request, paused);
+        await transitionPrCheck(
+          host,
+          'resume',
+          awaitsPerson(paused)
+            ? { ...request, resubmit_id: reference.resubmit_id }
+            : request,
+          paused
+        );
       }
     }
   }
@@ -1141,7 +1230,9 @@ export function createLandingTurns(
           ) {
             throw new LandingIssue('landing_check_unconfirmed');
           }
-          const reference = (journal.verification ??= {
+          // Only a person's own retry of a held check carries one.
+          const { resubmit_id } = operation;
+          const begin = () => ({
             request_id: operation_id,
             attempt_id: operation.attempt_id,
             deadline_ms: Number.isFinite(deadlineMs()) ? deadlineMs() : null,
@@ -1152,11 +1243,29 @@ export function createLandingTurns(
                 }
               : {}),
             tickets: {},
-            fence: token.fence
+            fence: token.fence,
+            ...(resubmit_id ? { answered: resubmit_id } : {})
           });
+          let reference = (journal.verification ??= begin());
+          if (!resubmit_id) {
+            delete reference.resubmit_id;
+          }
           if (reference.fence !== token.fence) {
             try {
-              await recoverChecks(host, token, reference, clock.now());
+              if (resubmit_id && reference.answered !== resubmit_id) {
+                if (await checksRan(host, token, reference.request_id)) {
+                  // The finished checks spent their attempts, and the checkout
+                  // they prepared is gone. The person runs all of them again,
+                  // under ids named after this operation. A later operation
+                  // that repeats the same answer keeps those.
+                  reference = journal.verification = begin();
+                } else {
+                  reference.answered = reference.resubmit_id = resubmit_id;
+                }
+              }
+              if (reference.fence !== token.fence) {
+                await recoverChecks(host, token, reference, clock.now());
+              }
             } catch (error) {
               if (error instanceof LandingIssue) {
                 journal.stop = error.code;
@@ -1269,7 +1378,9 @@ export function createLandingTurns(
             fence: token.fence,
             state: unready
               ? 'not_started'
-              : (receipt?.state ?? result.code ?? 'unknown')
+              : failure === SEAT_WAIT_EXPIRED
+                ? failure
+                : (receipt?.state ?? result.code ?? 'unknown')
           });
           if (!unready) {
             checkpoint('checked');
@@ -1966,6 +2077,31 @@ export async function checkNotStarted(operation_id) {
     row.child_live === false &&
     row.attempts === 0 &&
     !row.cancelled
+  );
+}
+
+/**
+ * Whether a managed check of this operation waits for a person. A check that
+ * was already held ends at once and leaves no record of that run, so the host
+ * is asked about the requests themselves.
+ *
+ * @param {string} operation_id
+ * @param {boolean} retried - The run was the operation's own script retry.
+ */
+export async function checkAwaitsPerson(operation_id, retried) {
+  const host = createVerificationQueue();
+  const { record } = operationTurn(operation_id, undefined, host);
+  if (!['beads-ui', 'dotfiles'].includes(record?.token.workspace)) {
+    return false;
+  }
+  const { token, reference } = record;
+  const rows = await submittedChecks(
+    host,
+    token,
+    (reference?.request_id ?? operation_id) + (retried ? '/retry' : '')
+  );
+  return rows.some(
+    (row) => row && awaitsPerson(row) && row.child_live === false
   );
 }
 

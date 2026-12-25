@@ -432,7 +432,8 @@ export const FORCE_COVERAGE = Object.freeze({
       user_request: ENDED_OPERATION,
       deploy_skipped: ENDED_OPERATION,
       newer_verify: ENDED_OPERATION,
-      forced_interrupt: ENDED_OPERATION
+      forced_interrupt: ENDED_OPERATION,
+      seat_wait_expired: ENDED_OPERATION
     }
   },
   cleanup_step: {

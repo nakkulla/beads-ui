@@ -752,7 +752,7 @@ const ON_BASE = {
 };
 
 describe('managed PR completion after a competing landing', () => {
-  /** @param {{moves?:number,write_move?:boolean,unreadable?:number,reset?:boolean,fail_deploy?:boolean,failed_read?:boolean,unready?:boolean,deadline?:number,stop?:string,on_wait?:string,unknown?:'grant'|'write',failed_check?:boolean,draft_on_grant?:boolean}} [options] */
+  /** @param {{moves?:number,write_move?:boolean,unreadable?:number,reset?:boolean,fail_deploy?:boolean,failed_read?:boolean,unready?:boolean,deadline?:number,stop?:string,on_wait?:string,unknown?:'grant'|'write',failed_check?:boolean,no_seat?:boolean,draft_on_grant?:boolean}} [options] */
   function landing(options = {}) {
     const repo = path.join(tmp_state, 'beads-ui');
     fs.mkdirSync(repo);
@@ -919,6 +919,39 @@ describe('managed PR completion after a competing landing', () => {
         }
       }
     };
+    const outcome = options.failed_check
+      ? 'verify_failed'
+      : options.no_seat
+        ? 'seat_wait_expired'
+        : null;
+    /** @param {{ base_sha: string, head_sha: string }} input */
+    function holdVerify({ base_sha, head_sha }) {
+      const operation_id = base_sha;
+      store.ensureRepoOperation(WS, {
+        operation_id,
+        attempt_id: 'held',
+        repo_id: repo,
+        kind: 'verify',
+        subjects: [{ bead_id: BEAD, merged_sha: head_sha }],
+        effective_base_sha: base_sha,
+        target_base: 'main',
+        target_sha: head_sha,
+        script_mode: '100755',
+        script_blob_sha: 'd'.repeat(40)
+      });
+      store.startRepoOperation(WS, {
+        operation_id,
+        attempt_id: 'held',
+        process_identity: { pid: 2, pgid: 2, started_at: 1 },
+        log_path: '/logs/held.log'
+      });
+      store.holdRepoOperationForSeat(WS, {
+        operation_id,
+        attempt_id: 'held',
+        log_digest: null,
+        finished_at: 2
+      });
+    }
     const open = () =>
       makeActions({
         ...ON_BASE,
@@ -1012,14 +1045,19 @@ describe('managed PR completion after a competing landing', () => {
                 row.state = 'paused';
                 row.reason = 'check_failed';
               }
+              if (options.no_seat) {
+                row.state = 'paused';
+                row.reason = 'check_seat_wait';
+                holdVerify(input);
+              }
               interrupt('after-check');
             }
             return { ok: true, operation_id: input.base_sha };
           },
           waitForTerminal: async (/** @type {string} */ operation_id) => ({
-            state: options.failed_check ? 'failed' : 'succeeded',
-            ok: !options.failed_check,
-            reason: options.failed_check ? 'verify_failed' : null,
+            state: outcome ? 'failed' : 'succeeded',
+            ok: !outcome,
+            reason: outcome,
             operation_id,
             effective_base_sha: operation_id,
             head_sha: pr.head_sha,
@@ -1194,8 +1232,22 @@ describe('managed PR completion after a competing landing', () => {
       reason: 'verify_failed',
       head_sha: '9'.repeat(40)
     });
+    expect(result).not.toHaveProperty('verify_operation_id');
     expect(h.checked).toHaveLength(1);
     expect(h.row.attempts).toBe(0);
+  });
+
+  test('names the check that never got a seat before its turn is released', async () => {
+    const h = landing({ no_seat: true });
+
+    const result = await h.open().actions.merge(BEAD);
+
+    expect(result).toMatchObject({
+      action: 'verify_blocked',
+      reason: 'seat_wait_expired',
+      verify_operation_id: h.tip(),
+      head_sha: '9'.repeat(40)
+    });
   });
 
   test.each([
@@ -9041,7 +9093,13 @@ describe('worker/pr-actions — 영수증 detail과 verify 원인 전달 (UI-jxs
     }
   );
 
-  test('passes auto reverify with a matching declaration and a fresh success receipt', async () => {
+  /**
+   * Open the gate of an automatic reverify whose fresh check ended like this.
+   *
+   * @param {{ state: string, reason: string }} receipt
+   * @param {{ state: string, cancellation_reason?: string }} operation
+   */
+  function reverifyActions(receipt, operation) {
     const base_sha = 'a'.repeat(40);
     const head_sha = 'b'.repeat(40);
     const script_blob_sha = 'c'.repeat(40);
@@ -9064,9 +9122,9 @@ describe('worker/pr-actions — 영수증 detail과 verify 원인 전달 (UI-jxs
       script_object_type: 'blob',
       script_mode: '100755',
       script_blob_sha,
-      ok: true,
-      reason: 'succeeded',
-      state: 'succeeded',
+      ok: receipt.state === 'succeeded',
+      reason: receipt.reason,
+      state: receipt.state,
       at: 12
     });
     const snapshot = {
@@ -9095,7 +9153,7 @@ describe('worker/pr-actions — 영수증 detail과 verify 원인 전달 (UI-jxs
       ],
       repo_operations: {
         [operation_id]: {
-          state: 'succeeded',
+          ...operation,
           requested_at: 11,
           script_path: VERIFY_SCRIPT_PATH,
           script_blob_sha
@@ -9119,6 +9177,28 @@ describe('worker/pr-actions — 영수증 detail과 verify 원인 전달 (UI-jxs
         config_blob_sha: 'e'.repeat(40)
       })
     });
+    return {
+      env,
+      repo_operations,
+      operation_id,
+      head_sha,
+      base_sha,
+      granted_at
+    };
+  }
+
+  test('passes auto reverify with a matching declaration and a fresh success receipt', async () => {
+    const {
+      env,
+      repo_operations,
+      operation_id,
+      head_sha,
+      base_sha,
+      granted_at
+    } = reverifyActions(
+      { state: 'succeeded', reason: 'succeeded' },
+      { state: 'succeeded' }
+    );
 
     const result = await env.actions.completionGate(BEAD);
 
@@ -9134,6 +9214,41 @@ describe('worker/pr-actions — 영수증 detail과 verify 원인 전달 (UI-jxs
         retry_requested_at: granted_at
       })
     );
+  });
+
+  test('keeps the hold of an auto reverify whose fresh check never got a seat', async () => {
+    const { env, operation_id } = reverifyActions(
+      { state: 'failed', reason: 'seat_wait_expired' },
+      { state: 'cancelled', cancellation_reason: 'seat_wait_expired' }
+    );
+
+    const gated = await env.actions.completionGate(BEAD);
+    const result = await env.actions.merge(BEAD);
+
+    expect(gated).toMatchObject({
+      ok: true,
+      verdict: { enabled: false, reason: 'seat_wait_expired' },
+      evidence: { verify: { operation_id } }
+    });
+    expect(result).toMatchObject({
+      action: 'verify_blocked',
+      reason: 'seat_wait_expired',
+      verify_operation_id: operation_id
+    });
+  });
+
+  test('drops an auto reverify whose fresh check was cancelled', async () => {
+    const { env } = reverifyActions(
+      { state: 'failed', reason: 'repo_operation_cancelled' },
+      { state: 'cancelled', cancellation_reason: 'user_request' }
+    );
+
+    const result = await env.actions.completionGate(BEAD);
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: '자동 재검증 취소 · verify_not_run'
+    });
   });
 
   test('refuses queue enrolment when the exit reads a moved head', async () => {

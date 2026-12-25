@@ -23,6 +23,26 @@ const HOST = path.join(os.homedir(), 'bin', 'verification-resources');
 export const WAIT_LIMIT_MS = 120000;
 /** The host replaces the record of a waiting or running check well within this. */
 const RECORD_FRESH_MS = 15000;
+/** What the host records about the wait of one check for its first seat. */
+const SEAT_WAIT_FIELDS = /** @type {const} */ ([
+  'seat_deadline_ms',
+  'seat_resubmits_used',
+  'seat_resubmitted_ms',
+  'promoted_ms'
+]);
+/**
+ * What the checks of one operation add to its run id. The last two are the
+ * extra stages of dotfiles.
+ */
+const CHECK_SUFFIXES = [
+  '',
+  '/test',
+  '/typecheck',
+  '/install',
+  '/build',
+  '/bd-release-guard',
+  '/bd-release-tier'
+];
 const SAMPLE_PERIOD = 5000;
 const SAMPLES_PER_FILE = 180;
 const MAX_SAMPLES = 120960;
@@ -296,7 +316,7 @@ export function sinceSeatWait({
 }) {
   /** @type {number|null} */
   let latest = null;
-  for (const suffix of ['', '/test', '/typecheck', '/install', '/build']) {
+  for (const suffix of CHECK_SUFFIXES) {
     try {
       const { row } = readRun(workspace, run_id + suffix);
       // The host may replace the record at any time. Only a clock read after
@@ -323,6 +343,35 @@ export function sinceSeatWait({
     }
   }
   return latest;
+}
+
+/**
+ * Whether the host ended a check of this operation before its command began.
+ * Only the record tells that from a check that ran and exited with the same
+ * 124, and an earlier host never writes it. The record is final, so its age
+ * does not matter, but one from before `since_ms` is about an earlier run.
+ *
+ * @param {{ workspace: string, run_id: string, target_sha: string|null, since_ms: number }} run
+ */
+export function checkNotRun({ workspace, run_id, target_sha, since_ms }) {
+  return CHECK_SUFFIXES.some((suffix) => {
+    try {
+      const { row } = readRun(workspace, run_id + suffix);
+      return (
+        row?.version === 1 &&
+        row.workspace === workspace &&
+        row.run_id === run_id + suffix &&
+        row.target_sha === target_sha &&
+        row.state === 'finished' &&
+        row.not_run === true &&
+        Number.isSafeInteger(row.at_ms) &&
+        !(row.at_ms < since_ms)
+      );
+    } catch {
+      // An unreadable record proves nothing about the command.
+      return false;
+    }
+  });
 }
 
 /**
@@ -671,6 +720,11 @@ export function displayRun(run, issue) {
     run.wait_kind === 'resource_wait' &&
     run.wait_started_ms === since_ms &&
     pressureWait(run);
+  const seat = Object.fromEntries(
+    SEAT_WAIT_FIELDS.filter(
+      (name) => state === 'waiting' && Number.isSafeInteger(run[name])
+    ).map((name) => [name, run[name]])
+  );
   return {
     workspace,
     at_ms,
@@ -684,6 +738,7 @@ export function displayRun(run, issue) {
     ...(pressure
       ? { wait_kind: /** @type {const} */ ('resource_wait'), ...pressure }
       : {}),
+    ...seat,
     ...(issue === undefined ? {} : { issue })
   };
 }

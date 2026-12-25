@@ -10,7 +10,7 @@ import { cpuStart } from './cpu-start.js';
 import { hubAttemptDirectory } from './hub-attempt.js';
 import { createResourceSampler } from './resource-sampler.js';
 import { repoOperationLaunchMarkerPath } from './state-paths.js';
-import { folderIssue } from './verification-records.js';
+import { displayRun, folderIssue } from './verification-records.js';
 
 test.each([
   [270000, 14.9, false],
@@ -657,6 +657,40 @@ test('names direct runs for display without linking usage or slots', async () =>
   expect(device?.rows['UI-rec1']).toBeUndefined();
   expect(JSON.stringify(device)).not.toContain('.worktrees');
   expect(readFolders).toHaveBeenCalledTimes(1);
+});
+
+test('shows the end of a wait for a seat only while the check waits', () => {
+  const facts = {
+    seat_deadline_ms: START + 1000,
+    seat_resubmits_used: 1,
+    seat_resubmitted_ms: START,
+    promoted_ms: START
+  };
+  const run = /** @type {import('./verification-records.js').Run} */ ({
+    workspace: 'dotfiles',
+    run_id: 'run',
+    bead_id: null,
+    attempt_id: null,
+    kind: 'test',
+    state: 'waiting',
+    reason: 'capacity',
+    at_ms: START,
+    since_ms: START,
+    next_check_ms: null,
+    requested: 1,
+    granted: 0,
+    ...facts
+  });
+
+  const shown = [
+    run,
+    { ...run, state: /** @type {const} */ ('running') },
+    { ...run, seat_deadline_ms: /** @type {any} */ ('soon') }
+  ].map((row) => displayRun(row));
+
+  expect(shown[0]).toMatchObject(facts);
+  expect(Object.keys(shown[1])).not.toContain('seat_deadline_ms');
+  expect(Object.keys(shown[2])).not.toContain('seat_deadline_ms');
 });
 
 test('binds a private waiting record to a live matching launch and writes numeric pressure only', async () => {

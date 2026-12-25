@@ -6,6 +6,16 @@ fail() {
     exit 1
 }
 
+# End on a failed step. Exit 124 is handed on: with the record of the common
+# runner it tells the Worker that the step only waited for a seat and never ran.
+step_failed() {
+    step_rc="$1"
+    shift
+    [ "$step_rc" -eq 124 ] || fail "$*"
+    printf 'repo-ops verify: %s\n' "$*" >&2
+    exit 124
+}
+
 # The Worker gives this script no stdin, and a question would hang the operation
 # until its timeout. Closing stdin makes that a loud failure instead.
 exec </dev/null
@@ -161,7 +171,7 @@ consistency_check() {
         check_cause="cut after ${WARN_STEP_SECONDS}s"
     fi
     [ -n "$check_cause" ] || check_cause="exit $check_rc"
-    [ "$check_scope" -ne 0 ] || fail "$check_label failed: $check_cause"
+    [ "$check_scope" -ne 0 ] || step_failed "$check_rc" "$check_label failed: $check_cause"
     if [ "$check_rc" -eq 124 ]; then
         notice_cause="$check_name 검사가 ${WARN_STEP_SECONDS}초 안에 끝나지 않았습니다."
     else
@@ -218,17 +228,18 @@ printf '%s\n' 'repo-ops verify: step 2/5: 의존성 설치'
 if [ -x "${HOME:-}/bin/verification-resources" ] &&
     install_runner="$(git show HEAD:scripts/run-verification.js 2>/dev/null)" &&
     [ -n "$install_runner" ]; then
-    node --input-type=module --eval "$install_runner" -- run-verification.js install npm ci 3>&- || fail "npm ci failed"
+    node --input-type=module --eval "$install_runner" -- run-verification.js install npm ci 3>&- ||
+        step_failed "$?" "npm ci failed"
 else
     printf '%s\n' 'verification-resources: unavailable, keeping npm ci' >&2
-    npm ci 3>&- || fail "npm ci failed"
+    npm ci 3>&- || step_failed "$?" "npm ci failed"
 fi
 progress
 printf '%s\n' 'repo-ops verify: step 3/5: 타입 검사'
-npm run tsc 3>&- || fail "npm run tsc failed"
+npm run tsc 3>&- || step_failed "$?" "npm run tsc failed"
 progress
 printf '%s\n' 'repo-ops verify: step 4/5: 번들 생성'
-npm run build 3>&- || fail "npm run build failed"
+npm run build 3>&- || step_failed "$?" "npm run build failed"
 progress
 # Run `npm test`, copy its stdout to fd 4 as it arrives, and print the warning
 # lines it left: the first ten, then a count, so that one notification can carry
@@ -327,7 +338,8 @@ PY
 
 printf '%s\n' 'repo-ops verify: step 5/5: 테스트'
 exec 4>&1
-suite_warnings="$(run_suite ${progress_idle:+"$progress_seq"})" || fail "npm test failed"
+suite_warnings="$(run_suite ${progress_idle:+"$progress_seq"})" ||
+    step_failed "$?" "npm test failed"
 exec 4>&-
 while IFS= read -r suite_warning; do
     [ -n "$suite_warning" ] || continue

@@ -269,7 +269,8 @@ const HYGIENE_IDLE_CLOSE_PREFIX = 'no-delta: 자동 마감 — 실행 항목 없
  * @property {string|null} [repo]
  * @property {{ session?: string|null, reason?: string|null, tmux_session?: string|null, tmux_window?: string|null, startup?: { state: 'confirmed'|'unconfirmed', reason: string|null } }|null} [conversation] -
  * The automatic failure conversation's launch outcome (UI-jbl1 §3.1). Absent
- * or not launched prints the fallback line; only the `needsHuman` push reads it.
+ * or not launched prints the fallback line, and the session `not_due` prints
+ * none; only the `needsHuman` push reads it.
  * @property {string|null} [incident] - What names this failure when its row has
  * no attempt: the manual operation it belongs to.
  */
@@ -1216,7 +1217,10 @@ export function createNotifier(deps) {
         if (next_action) {
           lines.push(`다음: ${next_action}`);
         }
-        if (kind === 'needs_human') {
+        if (
+          kind === 'needs_human' &&
+          input.conversation?.session !== 'not_due'
+        ) {
           lines.push(failureConversationLine(input.conversation));
         }
         const pr_url = publicLine(input.pr_url);
