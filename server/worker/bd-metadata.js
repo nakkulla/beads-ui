@@ -43,6 +43,36 @@ import { RECEIPT_METADATA_KEYS } from './receipt-check.js';
  */
 
 /**
+ * One bead whose delivery the direct-session notices judge (UI-r7q6): every
+ * `closed` bead, and every `resolved` or `deferred` one carrying a PR.
+ *
+ * @typedef {Object} DeliveryScanRow
+ * @property {string} bead_id
+ * @property {string} status
+ * @property {string|null} title
+ * @property {string|null} close_reason
+ * @property {number|null} created_at - Epoch ms, whichever way the row was read.
+ * @property {number|null} closed_at
+ * @property {Record<string, string>} metadata - Only the present
+ * `DELIVERY_METADATA_KEYS`.
+ * @property {{ id: string, title: string|null }[]} followups - The beads a
+ * Worker attempt of this one created (`worker_created_from`).
+ */
+
+/**
+ * What tells who delivered a bead, and where. Kept apart from the receipt
+ * projection, whose keys decide when a receipt is checked again.
+ */
+const DELIVERY_METADATA_KEYS = Object.freeze([
+  'pr_url',
+  'route',
+  'session_ref',
+  'exec_receipt',
+  'impl_review',
+  ...FOREIGN_PIN_KEYS
+]);
+
+/**
  * @param {{
  *   run?: (args: string[], options?: any) => Promise<{ code: number, stdout: string, stderr: string }>,
  *   requireCapability?: (command_family: string) => Promise<{ ok: true } | { ok: false, error: { code: string } }>,
@@ -60,7 +90,7 @@ import { RECEIPT_METADATA_KEYS } from './receipt-check.js';
  *   setStatus: (bead_id: string, status: string) => Promise<void>,
  *   ensureWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean,expected?:{updated_at:string}) => Promise<{claimed:true}|{claimed:false,reason:string}>,
  *   proveLegacyClaim: (id:string,actor:string,updated_at:string,start:number,end:number) => Promise<boolean>,
- *   releaseWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<boolean>,
+ *   releaseWorkerClaim: (bead_id:string, actor:string,current?:()=>boolean) => Promise<'released'|'not_held'|'unknown'>,
  *   readStatus: (bead_id: string) => Promise<string|null>,
  *   readIssue: (bead_id: string) => Promise<Record<string, any>>,
  *   findIssue: (bead_id: string) => Promise<Record<string, any>|null>,
@@ -73,7 +103,7 @@ import { RECEIPT_METADATA_KEYS } from './receipt-check.js';
  *   listDeps: (bead_id: string) => Promise<Record<string, any>[]>,
  *   updateFields: (bead_id: string, input: { set?: Record<string, string>, unset?: string[], status?: string, append_notes?: string }) => Promise<void>,
  *   listChildren: (bead_id: string) => Promise<{ id: string, status: string }[]>,
- *   scanBeads: () => Promise<{ pr_rows: ExternalPrScanRow[], deferred_pr_rows?: ExternalPrScanRow[], closed_pr_rows?: ExternalPrScanRow[], statuses: Record<string, string>, generation?: number, fresh?: boolean }>
+ *   scanBeads: () => Promise<{ pr_rows: ExternalPrScanRow[], deferred_pr_rows?: ExternalPrScanRow[], closed_pr_rows?: ExternalPrScanRow[], delivery_rows?: DeliveryScanRow[], statuses: Record<string, string>, generation?: number, fresh?: boolean }>
  * }}
  */
 export function createBdMetadata(deps = {}) {
@@ -245,22 +275,32 @@ export function createBdMetadata(deps = {}) {
       };
     },
     /**
+     * Give one claim back and say what bd shows afterwards. The write runs at
+     * most once here; its own answer decides nothing, because a lost or failed
+     * reply can follow a committed write.
+     *
      * @param {string} bead_id
      * @param {string} actor
      * @param {()=>boolean} [current]
+     * @returns {Promise<'released'|'not_held'|'unknown'>} `not_held` when this
+     * actor holds no claim, `unknown` when bd could not be read, the claim
+     * still stands, or the caller stopped being the owner at any point.
      */
     async releaseWorkerClaim(bead_id, actor, current = () => true) {
-      const issue = await adapter.readIssue(bead_id);
-      if (
-        issue.id !== bead_id ||
-        !actor ||
-        issue.status !== 'in_progress' ||
-        issue.assignee !== actor ||
-        !current()
-      ) {
-        return false;
+      const readHeld = async () => {
+        const issue = await adapter.readIssue(bead_id).catch(() => null);
+        return issue?.id === bead_id
+          ? issue.status === 'in_progress' && issue.assignee === actor
+          : null;
+      };
+      const held = await readHeld();
+      if (held === null || !actor || !current()) {
+        return 'unknown';
       }
-      const result = await run(
+      if (!held) {
+        return 'not_held';
+      }
+      await run(
         [
           'update',
           bead_id,
@@ -277,16 +317,8 @@ export function createBdMetadata(deps = {}) {
         ],
         opts,
         current
-      );
-      if (result.code !== 0) {
-        return false;
-      }
-      const released = await adapter.readIssue(bead_id);
-      return (
-        released.id === bead_id &&
-        released.status === 'open' &&
-        !released.assignee
-      );
+      ).catch(() => null);
+      return (await readHeld()) === false && current() ? 'released' : 'unknown';
     },
     /**
      * A non-zero bd exit MUST surface as a throw — callers (workflow_mode
@@ -861,6 +893,8 @@ export function createBdMetadata(deps = {}) {
      *   - `closed_pr_rows` — the same row shape for every `closed` bead
      *     still carrying a `metadata.pr_url` (UI-26du). Only the foreign
      *     target of a closed bead's leftover `pr_wait` row is read from it.
+     *   - `delivery_rows` — what a session outside the Worker may have
+     *     delivered, judged by `direct-session-notices.js` (UI-r7q6).
      *   - `statuses` — every row's `id → status`, unfiltered. The queue sweep
      *     (UI-m6bg) needs an authoritative status per queued bead, and riding
      *     the response this call already makes is what satisfies its "no extra
@@ -878,7 +912,7 @@ export function createBdMetadata(deps = {}) {
      * silently empty the lane every time bd is unavailable. The sweep depends on
      * the same throw — an unread status must move nothing.
      *
-     * @returns {Promise<{ pr_rows: ExternalPrScanRow[], deferred_pr_rows?: ExternalPrScanRow[], closed_pr_rows?: ExternalPrScanRow[], statuses: Record<string, string>, generation?: number, fresh?: boolean }>}
+     * @returns {Promise<{ pr_rows: ExternalPrScanRow[], deferred_pr_rows?: ExternalPrScanRow[], closed_pr_rows?: ExternalPrScanRow[], delivery_rows?: DeliveryScanRow[], statuses: Record<string, string>, generation?: number, fresh?: boolean }>}
      */
     async scanBeads() {
       if (requestSnapshot) {
@@ -956,7 +990,7 @@ export function createdIdOf(stdout) {
  * whole-workspace generation.
  *
  * @param {unknown[]} rows
- * @returns {{ pr_rows: ExternalPrScanRow[], deferred_pr_rows: ExternalPrScanRow[], closed_pr_rows: ExternalPrScanRow[], statuses: Record<string, string> }}
+ * @returns {{ pr_rows: ExternalPrScanRow[], deferred_pr_rows: ExternalPrScanRow[], closed_pr_rows: ExternalPrScanRow[], delivery_rows: DeliveryScanRow[], statuses: Record<string, string> }}
  */
 function scanRows(rows) {
   /** @type {ExternalPrScanRow[]} */
@@ -965,6 +999,10 @@ function scanRows(rows) {
   const deferred_pr_rows = [];
   /** @type {ExternalPrScanRow[]} */
   const closed_pr_rows = [];
+  /** @type {DeliveryScanRow[]} */
+  const delivery_rows = [];
+  /** @type {Map<string, DeliveryScanRow['followups']>} */
+  const followups = new Map();
   /** @type {Record<string, string>} */
   const statuses = {};
   for (const raw of rows) {
@@ -978,6 +1016,15 @@ function scanRows(rows) {
     if (typeof row.status === 'string' && row.status.length > 0) {
       statuses[row.id] = row.status;
     }
+    const title = typeof row.title === 'string' ? row.title : null;
+    const { worker_created_from: source } = stringFieldsOf(row.metadata, [
+      'worker_created_from'
+    ]);
+    if (source) {
+      const created = followups.get(source) ?? [];
+      created.push({ id: row.id, title });
+      followups.set(source, created);
+    }
     if (
       row.status !== 'resolved' &&
       row.status !== 'deferred' &&
@@ -990,7 +1037,21 @@ function scanRows(rows) {
       md && typeof md === 'object'
         ? /** @type {Record<string, unknown>} */ (md).pr_url
         : undefined;
-    if (typeof pr_url !== 'string' || pr_url.length === 0) {
+    const has_pr = typeof pr_url === 'string' && pr_url.length > 0;
+    if (has_pr || row.status === 'closed') {
+      delivery_rows.push({
+        bead_id: row.id,
+        status: row.status,
+        title,
+        close_reason:
+          typeof row.close_reason === 'string' ? row.close_reason : null,
+        created_at: epochOf(row.created_at),
+        closed_at: epochOf(row.closed_at),
+        metadata: stringFieldsOf(md, DELIVERY_METADATA_KEYS),
+        followups: []
+      });
+    }
+    if (!has_pr) {
       continue;
     }
     (row.status === 'resolved'
@@ -1004,7 +1065,22 @@ function scanRows(rows) {
       metadata: receiptMetadataOf(md)
     });
   }
-  return { pr_rows, deferred_pr_rows, closed_pr_rows, statuses };
+  for (const row of delivery_rows) {
+    row.followups = followups.get(row.bead_id) ?? [];
+  }
+  return { pr_rows, deferred_pr_rows, closed_pr_rows, delivery_rows, statuses };
+}
+
+/**
+ * A bead's timestamp as epoch ms. The shared snapshot already carries numbers;
+ * `bd list` prints dates.
+ *
+ * @param {unknown} value
+ * @returns {number|null}
+ */
+function epochOf(value) {
+  const at = typeof value === 'string' ? Date.parse(value) : value;
+  return typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : null;
 }
 
 /**
@@ -1020,13 +1096,25 @@ function scanRows(rows) {
  * @returns {Record<string, string>}
  */
 function receiptMetadataOf(metadata) {
+  return stringFieldsOf(metadata, [
+    ...RECEIPT_METADATA_KEYS,
+    ...FOREIGN_PIN_KEYS
+  ]);
+}
+
+/**
+ * @param {unknown} metadata
+ * @param {readonly string[]} keys
+ * @returns {Record<string, string>} The keys that hold a string.
+ */
+function stringFieldsOf(metadata, keys) {
   /** @type {Record<string, string>} */
   const projected = {};
   if (!metadata || typeof metadata !== 'object') {
     return projected;
   }
   const source = /** @type {Record<string, unknown>} */ (metadata);
-  for (const key of [...RECEIPT_METADATA_KEYS, ...FOREIGN_PIN_KEYS]) {
+  for (const key of keys) {
     const value = source[key];
     if (typeof value === 'string') {
       projected[key] = value;

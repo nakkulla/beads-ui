@@ -1,14 +1,23 @@
 import { deployHoldNotice } from '../../utils/quickfix-resume-kind.js';
+import {
+  ACTIVE_OPERATION_STATES,
+  TERMINAL_OPERATION_STATES,
+  isExactOperation,
+  isMergeSha
+} from '../../utils/stopped-cleanup.js';
 import { providerClock } from './gate-labels.js';
 import { MERGE_STEPS, mergeCardStepView } from './merge-steps.js';
+
+export {
+  isMergeSha,
+  prWaitFailedOperation
+} from '../../utils/stopped-cleanup.js';
 
 /**
  * @typedef {{ state: string, id: string|null, started_at: number|null, requested_at: number|null, path: string|null, retried: boolean }} MergeOperation
  * @typedef {{ step: string, label: string, index: number, total: number, percent: number, active: boolean, failed: boolean, condition_wait?: boolean, cleanup_pending?: boolean, held_deploy?:Record<string,any>, deploy_detail?:string, operation?: MergeOperation }} PrWaitProgress
  */
 
-const ACTIVE_OPERATION_STATES = new Set(['queued', 'running', 'retry_pending']);
-const TERMINAL_OPERATION_STATES = new Set(['failed', 'succeeded']);
 export const DEPLOYED_CLEANUP_WAIT = '배포 성공 · 정리 대기';
 
 /** @type {Record<string, string>} */
@@ -35,75 +44,6 @@ const TRANSIENT_STEPS = {
   branch_cleanup: CURSOR_STEPS.branch_cleanup,
   parent_close: CURSOR_STEPS.parent_close
 };
-
-/**
- * @param {unknown} merge_sha
- */
-export function isMergeSha(merge_sha) {
-  return typeof merge_sha === 'string' && /^[0-9a-f]{40}$/.test(merge_sha);
-}
-
-/**
- * @param {Record<string, any>} operation
- * @param {string} bead_id
- * @param {string} merge_sha
- */
-function isExactOperation(operation, bead_id, merge_sha) {
-  if (
-    ![...ACTIVE_OPERATION_STATES, ...TERMINAL_OPERATION_STATES].includes(
-      operation.state
-    ) ||
-    ![null, undefined, ''].includes(operation.superseded_by) ||
-    !Array.isArray(operation.subjects)
-  ) {
-    return false;
-  }
-  return [
-    ...operation.subjects,
-    ...(operation.deployment?.subjects || [])
-  ].some(
-    (subject) =>
-      subject &&
-      typeof subject === 'object' &&
-      subject.bead_id === bead_id &&
-      subject.merged_sha === merge_sha
-  );
-}
-
-/**
- * Find the operation that belongs to this stopped step, including jobs that
- * have no fixed position in the merge gauge.
- *
- * @param {{ bead_id: string, merge_sha?: unknown, repo_operations?: unknown, cleanup_failed: { step: string, reason: string, deploy_operation_id?: string, failure_code?: string, log_path?: string } }} input
- * @returns {Record<string, any>|null}
- */
-export function prWaitFailedOperation(input) {
-  const { bead_id, merge_sha, repo_operations, cleanup_failed } = input;
-  if (!isMergeSha(merge_sha) || !Array.isArray(repo_operations)) {
-    return null;
-  }
-  const kinds =
-    cleanup_failed.step === 'repo_operations'
-      ? ['verify', 'deploy']
-      : cleanup_failed.step === 'post_merge_jobs'
-        ? ['job']
-        : [];
-  const operation_id = cleanup_failed.deploy_operation_id;
-  const code = cleanup_failed.failure_code || cleanup_failed.reason;
-  const matches = repo_operations.filter(
-    (operation) =>
-      operation?.state === 'failed' &&
-      kinds.includes(operation.kind) &&
-      operation.target !== 'base_only' &&
-      isExactOperation(operation, bead_id, /** @type {string} */ (merge_sha)) &&
-      (operation_id
-        ? operation.operation_id === operation_id
-        : cleanup_failed.log_path
-          ? operation.log_path === cleanup_failed.log_path
-          : code && operation.failure?.code === code)
-  );
-  return matches.length === 1 ? matches[0] : null;
-}
 
 /**
  * Later fixed positions win first. Within one kind, live/failure evidence wins

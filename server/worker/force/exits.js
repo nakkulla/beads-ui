@@ -191,7 +191,8 @@ export const FORCE_EXITS = Object.freeze({
         'attempt_running',
         'conversation_open',
         'discard_in_progress',
-        'merge_shelved'
+        'merge_shelved',
+        'merge_decision_pending'
       ],
       pin: 'pr',
       waits_for: 'pre_merge_verify'
@@ -431,7 +432,8 @@ export const FORCE_COVERAGE = Object.freeze({
       user_request: ENDED_OPERATION,
       deploy_skipped: ENDED_OPERATION,
       newer_verify: ENDED_OPERATION,
-      forced_interrupt: ENDED_OPERATION
+      forced_interrupt: ENDED_OPERATION,
+      seat_wait_expired: ENDED_OPERATION
     }
   },
   cleanup_step: {

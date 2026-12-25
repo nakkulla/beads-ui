@@ -135,6 +135,15 @@ function matchesQueue(type, request, observed) {
 }
 
 /**
+ * Queue switches that show what a re-read found instead of judging whether
+ * the lost write landed.
+ */
+const READ_BACK_SWITCHES = [
+  'worker-queue-set-repo-ops-auto-resolve',
+  'worker-queue-set-spec-authoring-auto-open'
+];
+
+/**
  * One boundary for the settings dialog. The server still accepts legacy
  * unversioned clients. This client only edits a version it actually read.
  *
@@ -235,7 +244,7 @@ export function createSettingsTransport(options) {
           true
         ).catch(() => null);
         const settings = current?.queue_settings;
-        if (type === 'worker-queue-set-repo-ops-auto-resolve' && settings) {
+        if (READ_BACK_SWITCHES.includes(type) && settings) {
           return { queue_settings: settings };
         }
         if (!preset && matchesQueue(type, request, settings)) {

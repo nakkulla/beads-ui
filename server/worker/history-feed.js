@@ -11,6 +11,7 @@ import node_fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
+import { SEAT_WAIT_EXPIRED } from '../../app/utils/failure-sentences.js';
 import { debug } from '../logging.js';
 import { TIMELINE_KINDS, createBeadTimeline } from './bead-timeline.js';
 import { normalizeRequestOrigin, pendingRequestIds } from './request-origin.js';
@@ -48,6 +49,7 @@ const LABELS = {
   needs_human: '확인 필요',
   notice_request: '개입 요청',
   notice_owner: '알림 소유 확정',
+  notice_closed: '조치 대기 종료',
   wait_notified: '대기 알림',
   interactive_session: '대화 상태 변경',
   landing_step: '직접 반영 단계',
@@ -73,6 +75,23 @@ function token(value) {
   return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,256}$/.test(value)
     ? value
     : null;
+}
+
+/** The kinds whose readers know a notice by its number. */
+const NOTICE_KINDS = new Set([
+  'notice_request',
+  'notice_owner',
+  'notice_closed'
+]);
+
+/**
+ * Without its number the hub would end every open notice of the issue, so a
+ * closed notice that lost it is never written.
+ *
+ * @param {Fact} fact
+ */
+function closesUnnamedNotice(fact) {
+  return fact.kind === 'notice_closed' && !token(fact.refs?.notice_key);
 }
 
 /**
@@ -165,10 +184,7 @@ function project(input, workspace, seq, at) {
   const related = token(refs?.related_bead_id);
   const operation_id = token(refs?.operation_id);
   const report_ref = token(refs?.report_ref);
-  const notice_key =
-    kind === 'notice_request' || kind === 'notice_owner'
-      ? token(refs?.notice_key)
-      : null;
+  const notice_key = NOTICE_KINDS.has(kind) ? token(refs?.notice_key) : null;
   const reason =
     typeof input.reason === 'string' &&
     /^[a-z][a-z0-9_:-]{0,79}$/.test(input.reason)
@@ -325,7 +341,8 @@ function createJournal(workspace_root, fs, now) {
         !input?.source_event_id ||
         typeof input.source_event_id !== 'string' ||
         (!token(input.bead_id) && !token(input.operation)) ||
-        !token(input.kind)
+        !token(input.kind) ||
+        closesUnnamedNotice(input)
       ) {
         return { ok: false, reason: 'invalid' };
       }
@@ -510,6 +527,10 @@ export function createHistoryFeed(options) {
 
   /** @param {Fact} fact */
   function record(fact) {
+    if (closesUnnamedNotice(fact)) {
+      // Left out on purpose, so the page is not a lossy one.
+      return;
+    }
     const result = journal.append(fact);
     if (result.ok) {
       pending.delete(fact.source_event_id);
@@ -609,7 +630,11 @@ export function createHistoryFeed(options) {
           operation: manual ? operation_id : null,
           attempt_id: op.attempt_id,
           at: op.finished_at ?? now(),
-          state: op.failure?.code === 'condition_wait' ? 'waiting' : op.state,
+          state:
+            op.failure?.code === 'condition_wait' ||
+            op.cancellation_reason === SEAT_WAIT_EXPIRED
+              ? 'waiting'
+              : op.state,
           reason:
             op.failure?.code ??
             op.cancellation_reason ??

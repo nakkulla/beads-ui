@@ -6397,6 +6397,20 @@ describe('lane model candidate eligibility (UI-4tud §4.2)', () => {
     expect(lanes.runnable[0].reason).toBe('🔒 blocked · ⛔ not_ready (A-9)');
   });
 
+  test('says another owner is at work instead of the claimed status code', () => {
+    const lanes = buildLanes(
+      [
+        workspace({
+          queue: [{ bead_id: 'A-1' }],
+          admission: { 'A-1': { reason: 'not_ready:in_progress', at: 1 } }
+        })
+      ],
+      [state()]
+    );
+
+    expect(lanes.queue[0].reason).toBe('⛔ 다른 담당이 진행 중');
+  });
+
   test('keeps the admission badge alone when the row carries no reason', () => {
     const lanes = buildLanes(
       [
@@ -10459,5 +10473,130 @@ describe('paused row material (UI-6kj0 §3.1)', () => {
     const map = activeByBead(attempts, new Map());
 
     expect(map.get('A-1')?.paused_refusal).toBe('bd_unavailable');
+  });
+});
+
+describe('material of what a Bead is to other work (UI-ntsg §4·§5)', () => {
+  const PREREQUISITE = { kind: 'prerequisite', source_id: 'A-src' };
+  const FOLLOWUP = { kind: 'followup', source_id: 'A-src' };
+  const LANED = {
+    queue: [{ bead_id: 'A-q' }],
+    pr_wait: [{ bead_id: 'A-p' }],
+    done: [{ bead_id: 'A-d', added_at: 5 }],
+    session_done: [{ id: 'A-s', title: 'A-s', done_at: 6 }],
+    runnable: [runnable('A-c')],
+    deferred: [{ bead_id: 'A-f', title: 'A-f' }],
+    attempts: {
+      r1: {
+        attempt_id: 'r1',
+        bead_id: 'A-r',
+        status: 'running',
+        started_at: 1,
+        session_id: 'sid-1'
+      }
+    }
+  };
+
+  /**
+   * @param {any} lanes
+   * @param {string} field
+   * @returns {Record<string, unknown>}
+   */
+  function fieldByBead(lanes, field) {
+    return Object.fromEntries(
+      [
+        ...lanes.runnable,
+        ...lanes.deferred,
+        ...lanes.queue,
+        ...lanes.running,
+        ...lanes.pr_wait,
+        ...lanes.done
+      ].map((item) => [item.id, item[field]])
+    );
+  }
+
+  test('carries the verdict of the snapshot on the item of every lane', () => {
+    const lanes = buildLanes(
+      [
+        workspace({
+          ...LANED,
+          bead_origins: {
+            'A-c': FOLLOWUP,
+            'A-f': FOLLOWUP,
+            'A-q': PREREQUISITE,
+            'A-r': PREREQUISITE,
+            'A-p': FOLLOWUP,
+            'A-d': PREREQUISITE
+          }
+        })
+      ],
+      [state()]
+    );
+
+    expect(fieldByBead(lanes, 'bead_origin')).toEqual({
+      'A-c': FOLLOWUP,
+      'A-f': FOLLOWUP,
+      'A-q': PREREQUISITE,
+      'A-r': PREREQUISITE,
+      'A-p': FOLLOWUP,
+      'A-d': PREREQUISITE,
+      'A-s': undefined
+    });
+  });
+
+  test('keeps the verdict a Bead closed outside the lanes brings on its row', () => {
+    const lanes = buildLanes(
+      [
+        workspace({
+          session_done: [
+            { id: 'A-s', title: 'A-s', done_at: 6, bead_origin: FOLLOWUP }
+          ]
+        })
+      ],
+      [state()]
+    );
+
+    expect(lanes.done[0].bead_origin).toEqual(FOLLOWUP);
+  });
+
+  test('tells the prerequisites a person has to queue from the work that waits', () => {
+    const root_dir = workspace({}).root_dir;
+    const small = {
+      bead_id: 'A-c',
+      root_dir,
+      originals: [
+        { bead_id: 'A-q', root_dir },
+        { bead_id: 'Z-1', root_dir: '/elsewhere' }
+      ]
+    };
+
+    const lanes = buildLanes(
+      [
+        workspace({
+          ...LANED,
+          direct_placement: { 'A-c': [small], 'A-q': [small] }
+        })
+      ],
+      [state()]
+    );
+
+    expect(lanes.queue[0].unplaced_prerequisites).toEqual(['A-c']);
+    expect(lanes.queue[0].placement_waiters).toBeUndefined();
+    expect(lanes.runnable[0].placement_waiters).toEqual(['A-q', 'Z-1']);
+    expect(lanes.runnable[0].unplaced_prerequisites).toBeUndefined();
+  });
+
+  test('leaves every field out without material', () => {
+    const lanes = buildLanes([workspace(LANED)], [state()]);
+
+    for (const field of [
+      'bead_origin',
+      'unplaced_prerequisites',
+      'placement_waiters'
+    ]) {
+      expect(new Set(Object.values(fieldByBead(lanes, field)))).toEqual(
+        new Set([undefined])
+      );
+    }
   });
 });

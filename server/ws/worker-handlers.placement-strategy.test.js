@@ -13,6 +13,12 @@ import {
 import { setConnWorkspace } from './context.js';
 import * as handlers from './worker-handlers.js';
 
+// A replan reads its prerequisites before it writes. Nothing is known here.
+vi.mock('../bd.js', async (importOriginal) => ({
+  .../** @type {any} */ (await importOriginal()),
+  runBdJsonProjected: async () => ({ ok: false })
+}));
+
 /** @type {string} */
 let root;
 beforeEach(() => {

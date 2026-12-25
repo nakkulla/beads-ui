@@ -1498,7 +1498,8 @@ describe('sendPlacementBatch over the real computation (UI-ey6v §3.4)', () => {
       [
         fixed('C-1', 'S-1', 'blocks'),
         fixed('C-2', 'C-1', 'blocks'),
-        fixed('C-2', 'S-1', 'file')
+        // The server follows C-2 → C-1 → S-1, so this pair is an order too.
+        fixed('C-2', 'S-1', 'blocks')
       ]
     );
 
@@ -1508,7 +1509,7 @@ describe('sendPlacementBatch over the real computation (UI-ey6v §3.4)', () => {
       s1: latest.serial_lanes[0].entries.map(
         (/** @type {any} */ e) => e.bead_id
       )
-    }).toEqual({ parallel: ['C-1'], s1: ['S-1', 'C-2'] });
+    }).toEqual({ parallel: ['C-2', 'C-1'], s1: ['S-1'] });
   });
 });
 
@@ -2138,4 +2139,66 @@ test('confirms a lost replan reply from the actual waiting order', async () => {
     'worker-queue-replan',
     'worker-placement-preview'
   ]);
+});
+
+describe('sendReplan with beads left out by the server', () => {
+  const skipped = [{ id: 'B', reason: 'plan_missing' }];
+
+  function automaticReplan() {
+    return {
+      ...computePlacement({
+        mode: 'replan',
+        queue: { revision: 4 },
+        chosen: ['A', 'B'],
+        relations: {},
+        display_order: ['A', 'B']
+      }),
+      auto_position: true
+    };
+  }
+
+  test('reports the seated and the left out beads', async () => {
+    const positions = [
+      { bead_id: 'A', lane: 'parallel', index: 0, source: 'recommended' }
+    ];
+    const transport = vi.fn().mockResolvedValue({
+      applied: true,
+      conflict: false,
+      positions,
+      skipped,
+      queue: { revision: 5, queue: [{ bead_id: 'A' }] }
+    });
+
+    const result = await sendReplan(
+      transport,
+      '/repo',
+      automaticReplan(),
+      vi.fn()
+    );
+
+    expect(result).toEqual({
+      placed: ['A'],
+      positions,
+      skipped,
+      stopped: null
+    });
+  });
+
+  test('reports only the left out beads when nothing changed', async () => {
+    const transport = vi.fn().mockResolvedValue({
+      applied: false,
+      conflict: false,
+      skipped,
+      queue: { revision: 4, queue: [] }
+    });
+
+    const result = await sendReplan(
+      transport,
+      '/repo',
+      automaticReplan(),
+      vi.fn()
+    );
+
+    expect(result).toEqual({ placed: [], skipped, stopped: null });
+  });
 });

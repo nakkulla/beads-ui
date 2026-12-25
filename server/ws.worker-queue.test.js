@@ -50,7 +50,9 @@ vi.mock('./workspace-snapshot-runtime.js', () => ({
 }));
 
 // [보관 해제] reads the bead's status with a fresh `bd show` (UI-0d9i §3.3).
-// A test names the statuses it answers; every other bd read passes through.
+// A test names the statuses it answers; every other bd read passes through,
+// except the prerequisite read of a lane write (UI-ua50): it answers nothing
+// known, so no test waits behind another repository's reads.
 const bd_show_seam = vi.hoisted(() => ({
   /** @type {Record<string, string>} */
   statuses: {}
@@ -72,6 +74,9 @@ vi.mock('./bd.js', async (importOriginal) => {
           protocol: { format: 'bare', schema_version: null },
           data: { id: args[1], status: bd_show_seam.statuses[args[1]] }
         };
+      }
+      if (args[0] === 'list' && args.includes('--id')) {
+        return { ok: true, data: [] };
       }
       return actual.runBdJsonProjected(family, args, options);
     }
@@ -2491,7 +2496,8 @@ describe('ws worker merge queue (UI-5v7d §3)', () => {
         head_sha: sha,
         ...pr
       },
-      review_receipt: { state: 'current', head_sha: sha }
+      review_receipt: { state: 'current', head_sha: sha },
+      merge_decision: { pending: false, reason: null }
     });
   }
 
@@ -4746,6 +4752,25 @@ describe('worker repo-ops opt-out toggle (UI-lsti §3)', () => {
       repo_ops_auto_resolve: true,
       conversation_auto_launch: expect.any(Boolean),
       repo_ops_opt_out: { verify: false, deploy: false }
+    });
+  });
+
+  test('broadcasts the spec window switch and rejects a stale overwrite', async () => {
+    const sock = fakeSocket();
+    await send(sock, 's1', 'subscribe-worker-queue', { id: 'wq' });
+    const type = 'worker-queue-set-spec-authoring-auto-open';
+
+    await send(sock, 'm1', type, { enabled: false, expected_revision: 0 });
+    await send(sock, 'm2', type, { enabled: true, expected_revision: 0 });
+
+    expect(replyFor(sock, 'm1').payload).toMatchObject({ applied: true });
+    expect(replyFor(sock, 'm2').payload).toMatchObject({
+      conflict: true,
+      queue: { revision: 1, spec_authoring_auto_open: false }
+    });
+    expect(queueSnapshots(sock).at(-1)).toMatchObject({
+      spec_authoring_auto_open: false,
+      spec_authoring_auto_open_effective: false
     });
   });
 

@@ -55,6 +55,15 @@ import { resultLine } from './result-line.js';
  */
 
 /**
+ * The click in an issue thread a request answers (UI-n22x): the notice it was
+ * made on, and the hub's event and reply that name its receipt. It stays on the
+ * record, so a request that waited for its turn is judged again after a restart
+ * too.
+ *
+ * @typedef {{ key: string, event_id: string, reply_id: string }} ForceNotice
+ */
+
+/**
  * There is no `refused` (spec §1). A queued request another one replaced ends
  * `failed` with the reason `superseded`.
  *
@@ -95,6 +104,7 @@ import { resultLine } from './result-line.js';
  * interrupted deployment.
  * @property {ForceFollow} [follow] - Gone once the verdict is in.
  * @property {ForceClosing} [closing]
+ * @property {ForceNotice} [notice]
  * @property {string} [line] - The result line, once the steps it is made of
  * are no longer kept.
  */
@@ -324,6 +334,7 @@ function normalizeRequest(request_id, value) {
   const notes = strings(value.notes);
   const follow = isRecord(value.follow) ? value.follow : null;
   const closing = isRecord(value.closing) ? value.closing : null;
+  const notice = isRecord(value.notice) ? value.notice : null;
   return {
     request_id,
     digest: value.digest,
@@ -383,6 +394,18 @@ function normalizeRequest(request_id, value) {
     ...(closing && text(closing.bead_id) && text(closing.status)
       ? { closing: { bead_id: closing.bead_id, status: closing.status } }
       : {}),
+    ...(notice &&
+    text(notice.key) &&
+    text(notice.event_id) &&
+    text(notice.reply_id)
+      ? {
+          notice: {
+            key: notice.key,
+            event_id: notice.event_id,
+            reply_id: notice.reply_id
+          }
+        }
+      : {}),
     ...(follow &&
     follow.kind === 'merge' &&
     text(follow.bead_id) &&
@@ -414,6 +437,32 @@ export function normalizeForceRequests(raw) {
     }
   }
   return out;
+}
+
+/**
+ * Why the last merge a person asked for a PR ended without one (UI-yvny §3), or
+ * null while it is under way, once it landed, and when nobody asked. The
+ * request says it for every ending alike; the queue's own merge record is gone
+ * as soon as the PR moves to another commit.
+ *
+ * @param {Record<string, ForceRequestRecord>|undefined} requests
+ * @param {string} bead_id
+ * @param {number|null} pr_number - Null while the PR is not observed.
+ * @returns {string|null}
+ */
+export function lastMergeFailure(requests, bead_id, pr_number) {
+  const last = Object.values(requests ?? {})
+    .filter(
+      (record) =>
+        record.bead_id === bead_id &&
+        record.target.kind === 'pr_wait' &&
+        record.action === 'merge' &&
+        (pr_number === null ||
+          !record.pin?.pr_number ||
+          record.pin.pr_number === pr_number)
+    )
+    .sort((a, b) => b.at - a.at)[0];
+  return last?.outcome === 'failed' ? (last.failure?.reason ?? null) : null;
 }
 
 /**

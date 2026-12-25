@@ -418,6 +418,24 @@ describe('requester-aware wake-up (UI-u6zf §3.3)', () => {
     expect(seen).toEqual([]);
   });
 
+  test('wakes the asker when an open blocker turns out to wait for others', async () => {
+    const seen = captureResolved();
+    vi.mocked(runBdJsonProjected).mockResolvedValue(
+      /** @type {any} */ ({
+        ok: true,
+        data: {
+          id: 'dotfiles-1',
+          status: 'open',
+          dependencies: [{ id: 'UI-1', dependency_type: 'blocks' }]
+        }
+      })
+    );
+
+    foreignBlockerStatusFor('dotfiles-1', WS_B, WS_A);
+
+    await vi.waitFor(() => expect(seen).toEqual([[WS_A]]));
+  });
+
   test('collects every workspace that joined one in-flight lookup', async () => {
     const seen = captureResolved();
     vi.mocked(runBdJsonProjected).mockResolvedValue(

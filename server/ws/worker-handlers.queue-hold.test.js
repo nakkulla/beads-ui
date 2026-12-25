@@ -24,6 +24,12 @@ vi.mock('../worker/attach.js', () => ({
   // Keep unrelated wait rows out of the parked-tile contract.
   workerWaitState: () => ({ wait_reasons: [], external_waits: [] }),
   workerLaunchFeedback: () => undefined,
+  // Nobody acts on a halt from an issue thread here.
+  besideHaltActions: (
+    /** @type {string} */ _workspace,
+    /** @type {string} */ _bead_id,
+    /** @type {() => Promise<any>} */ work
+  ) => work(),
   checkWorkerQueueAdmission: () => Promise.resolve({ ok: true }),
   discardWorkerBead: () => Promise.resolve({ ok: true }),
   dismissWorkerRepoOperation: () => Promise.resolve({ ok: true }),

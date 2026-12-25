@@ -24,6 +24,12 @@ const SELECTION_FIELDS = [
   'risk'
 ];
 const GATES = /** @type {const} */ (['spec', 'plan', 'implementation']);
+// The dotfiles contract check looks for each consumed key spelled out in full.
+const SELECTION_KEYS = {
+  spec: 'spec_review_selection',
+  plan: 'plan_review_selection',
+  implementation: 'impl_review_selection'
+};
 const COMMIT = /^[a-f0-9]{40}$/u;
 const DRAFT = /^[a-f0-9]{12}$/u;
 const RUNTIMES = ['agy', 'claude', 'codex'];
@@ -279,7 +285,7 @@ function selectionFor(issue, gate, defaults, targets, resume = false) {
   const md = issue.metadata;
   const step = gate === 'implementation' ? 'impl' : gate;
   const key = step + '_review';
-  const choice = md[key + '_selection'];
+  const choice = md[SELECTION_KEYS[gate]];
   const history = md.review_authorship[gate];
   if (
     !object(choice) ||

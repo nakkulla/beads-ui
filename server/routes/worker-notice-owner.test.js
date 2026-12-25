@@ -4,6 +4,8 @@ import path from 'node:path';
 import { beforeEach, expect, test, vi } from 'vitest';
 import { createHistoryFeed } from '../worker/history-feed.js';
 import { createNoticeOwner } from '../worker/notice-owner.js';
+import { createQueueStore } from '../worker/queue-store.js';
+import { noticeOwnerPath, queueFilePath } from '../worker/state-paths.js';
 import { registerNoticeOwnerRoutes } from './worker-notice-owner.js';
 
 const ROOT = '/registered/workspace';
@@ -131,6 +133,140 @@ test('reports absent notices without a send', () => {
 
   expect(result).toEqual({ error: 'unknown_notice' });
   expect(hold).not.toHaveBeenCalled();
+});
+
+/**
+ * One notice of a failed deployment, and the route that says what it offers.
+ *
+ * @param {string} summary - What the script left.
+ */
+async function actionsRoute(summary) {
+  const merged = '1'.repeat(40);
+  const file = queueFilePath(ROOT);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      pr_wait: [{ bead_id: 'UI-1', added_at: 1, merge_sha: merged }],
+      repo_operations: {
+        run: {
+          schema: 1,
+          kind: 'deploy',
+          repo_id: ROOT,
+          attempt_id: 'run-1',
+          state: 'failed',
+          subjects: [{ bead_id: 'UI-1', merged_sha: merged }],
+          effective_base_sha: 'b'.repeat(40),
+          target_base: 'main',
+          target_sha: merged,
+          source: 'automatic',
+          script_mode: '100755',
+          script_blob_sha: 'c'.repeat(40),
+          failure: { code: 'script_failed', fingerprint: 'f', summary }
+        }
+      },
+      cleanup_failed: {
+        'UI-1': {
+          step: 'repo_operations',
+          reason: 'script_failed',
+          at: 10,
+          deploy_operation_id: 'run'
+        }
+      }
+    })
+  );
+  const owner = createNoticeOwner({
+    workspace_root: ROOT,
+    feed: createHistoryFeed({ workspace_root: ROOT }),
+    notifier: /** @type {any} */ ({
+      needsHuman: vi.fn().mockResolvedValue(undefined)
+    }),
+    queue: () => createQueueStore().snapshot(ROOT)
+  });
+  owner.setCutover(true);
+  await owner.notifier.needsHuman({
+    bead_id: 'UI-1',
+    failure_class: '배포 실패'
+  });
+  const [key] = Object.keys(
+    JSON.parse(fs.readFileSync(noticeOwnerPath(ROOT), 'utf8')).records
+  );
+  const app = { get: vi.fn(), post: vi.fn() };
+  registerNoticeOwnerRoutes(/** @type {any} */ (app), {
+    workspaceKey: (raw) => (raw === ROOT ? ROOT : null),
+    service: /** @type {any} */ (() => owner)
+  });
+  const handler = app.get.mock.calls.find(
+    ([url]) => url === BASE + '/actions'
+  )?.[1];
+  /**
+   * @param {Record<string, any>} [query]
+   * @param {{ peer?: string, headers?: Record<string, string> }} [from]
+   */
+  async function ask(query = {}, { peer = '127.0.0.1', headers = {} } = {}) {
+    const response = {
+      set: vi.fn(),
+      status: vi.fn().mockReturnThis(),
+      json: vi.fn()
+    };
+    await handler(
+      {
+        method: 'GET',
+        query: { root_dir: ROOT, key, ...query },
+        headers,
+        socket: { remoteAddress: peer, localAddress: '100.64.0.1' }
+      },
+      response
+    );
+    return {
+      status: response.status.mock.calls[0]?.[0] ?? 200,
+      body: response.json.mock.calls[0][0]
+    };
+  }
+  return { key, ask };
+}
+
+test('gives the cause of a notice as a public line, with its actions', async () => {
+  const { key, ask } = await actionsRoute(
+    'deploy failed: token=abcdef0123 in /Users/someone/private/repo-ops.log\nsecond line'
+  );
+
+  const { status, body } = await ask();
+
+  expect(status).toBe(200);
+  expect(body).toMatchObject({ version: 1, key, state: 'open', next: null });
+  expect(body.cause).toBe('deploy failed: [redacted] in repo-ops.log');
+  expect(body.actions.map((/** @type {any} */ action) => action.id)).toEqual([
+    'retry',
+    'session'
+  ]);
+});
+
+test.each([
+  ['another device', { peer: '100.64.0.9' }],
+  ['a web page', { headers: { origin: 'https://example.com' } }],
+  ['a proxy', { headers: { 'x-forwarded-for': '100.64.0.9' } }]
+])('keeps the cause of a notice from %s', async (_name, from) => {
+  const { ask } = await actionsRoute('private cause');
+
+  const answer = await ask({}, from);
+
+  expect(answer).toEqual({
+    status: 403,
+    body: { error: 'unverified_worker' }
+  });
+});
+
+test.each([
+  ['a notice nobody made', { key: KEY }, 404, 'unknown_notice'],
+  ['a key that is none', { key: 'notice:../UI-1' }, 400, 'bad_request'],
+  ['another workspace', { root_dir: '/other' }, 403, 'unverified_worker']
+])('has no actions for %s', async (_name, query, status, error) => {
+  const { ask } = await actionsRoute('cause');
+
+  const answer = await ask(query);
+
+  expect(answer).toEqual({ status, body: { error } });
 });
 
 test.each([false, true])('hides attachment failures (throws=%s)', (throws) => {

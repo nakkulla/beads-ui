@@ -1,10 +1,33 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest';
 import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
+import { hubReply } from '../../test/session-hub.js';
+import {
+  __registerWorkerAttachmentForTest,
+  __resetWorkerAttachmentsForTest,
+  resumeWorkerAttempt
+} from './attach.js';
 import { createBdMetadata } from './bd-metadata.js';
+import { createDirectionInquiry } from './direction-inquiry.js';
+import { HEAD_SHA, MERGE_SHA } from './force/force-attached-fixture.js';
+import {
+  CLICK,
+  attemptRecord,
+  conversationRecord,
+  operationRecord
+} from './force/force-fixture.js';
+import {
+  BASE_SHA,
+  DEPLOY_BLOB,
+  LATER_SHA,
+  VERIFY_BLOB,
+  createRepoForceFixture,
+  showEnd
+} from './force/force-repo-fixture.js';
 import { createHistoryFeed } from './history-feed.js';
 import {
   hubAttemptDirectory,
@@ -13,7 +36,14 @@ import {
 } from './hub-attempt.js';
 import { createNoticeOwner } from './notice-owner.js';
 import { createQueueStore } from './queue-store.js';
-import { beadTimelinePath } from './state-paths.js';
+import { resolutionItem, resolutionRoot } from './repo-resolution.js';
+import {
+  createFailureConversationLauncher,
+  createResolveSession
+} from './resolve-session.js';
+import { specAuthoringEvidence } from './spec-authoring.js';
+import { beadTimelinePath, queueFilePath } from './state-paths.js';
+import { humanResumeOf } from './wait-judgment.js';
 import * as deliveries from './worker-delivery.js';
 import * as sessions from './worker-session.js';
 
@@ -951,6 +981,719 @@ test.each(['late', 'enter', 'pause', 'observe'])(
     expect(boot().service.replyStatus(data)?.accepted).toBe(true);
   }
 );
+
+/**
+ * A question of a paused window with a Telegram answer the hub reserved for
+ * it. The hub model follows the deployed one: it reads the window, then asks
+ * for the receipt of an undecided answer, and a failure to ask changes nothing
+ * about what it read. It types only an answer it knows as accepted, and only
+ * into a conversation. `wait` is a stop the question interrupted.
+ *
+ * @param {{ phase?: 'paused'|'pausing'|'conversation', agent?: string, wait?: string }} [options]
+ */
+async function telegramAnswer({
+  phase = 'paused',
+  agent = 'claude',
+  wait
+} = {}) {
+  const base = fixture(agent);
+  const { store, current, inspect, operations } = base;
+  const feed = createHistoryFeed({ workspace_root: ROOT });
+  const owner = createNoticeOwner({
+    workspace_root: ROOT,
+    feed,
+    notifier: /** @type {any} */ ({})
+  });
+  const boundary = {
+    version: 1,
+    root_dir: ROOT,
+    workspace_id: 'repo-1',
+    epoch: 'one',
+    history_seq: 0,
+    hub_seq: 1,
+    relay_connected: true,
+    reconciled: true,
+    state: 'active'
+  };
+  owner.setBoundary(boundary);
+  // Only a Discord answer is bound to this person.
+  vi.stubEnv('DISCORD_USER_ID', '48');
+  const data = /** @type {any} */ ({
+    root_dir: ROOT,
+    channel: 'telegram',
+    receipt: 'callback-7',
+    text: 'yes',
+    event_id: 'a'.repeat(64),
+    action_key: 'action',
+    key: 'question',
+    bead_id: BEAD,
+    attempt_id: ID,
+    window_id: current.window_id,
+    session_id: SID,
+    generation: current.generation,
+    question_state: 'open'
+  });
+  const { event_id, receipt } = data;
+  const reserved = {
+    id: event_id,
+    kind: 'question',
+    key: data.key,
+    delivery_mode: 'discord_only',
+    answer: 'waiting',
+    discord: 'pending',
+    discord_id: null,
+    window_id: data.window_id,
+    session_id: SID,
+    generation: data.generation,
+    question_state: 'open',
+    reply: 'unknown',
+    reply_channel: 'telegram',
+    reply_receipt: receipt,
+    reply_text_sha256: createHash('sha256').update(data.text).digest('hex')
+  };
+  /** The event as `worker delivery-status` lists it. */
+  const event = /** @type {any} */ ({
+    ...reserved,
+    action_key: data.action_key,
+    attempt_id: ID,
+    bead_id: BEAD,
+    reply_id: null,
+    reply_user_id: null,
+    reply_current: true
+  });
+  /** The same event in the hub's own journal. */
+  const journal = /** @type {any} */ ({
+    ...reserved,
+    worker_fingerprint: 'fp',
+    source: { continuity: true, agent },
+    worker: {
+      root_dir: ROOT,
+      attempt_id: ID,
+      bead_id: BEAD,
+      action_key: data.action_key
+    }
+  });
+  const status = { root_dir: ROOT, event_id, channel: 'telegram', receipt };
+  /** What the hub was told each time it asked for this receipt. */
+  const told = /** @type {any[]} */ ([]);
+  const requested = /** @type {string[]} */ ([]);
+  /** What the hub cannot reach right now. */
+  const down = { window: false, receipt: false, journal: false };
+  /** @param {Record<string, any>} patch */
+  function reserve(patch) {
+    Object.assign(event, patch);
+    Object.assign(journal, patch);
+  }
+  /** @param {any} reply */
+  function settle(reply) {
+    if (event.reply === 'unknown' && typeof reply?.accepted === 'boolean') {
+      reserve(
+        reply.accepted
+          ? { reply: 'accepted', answer: 'answered' }
+          : { reply: 'refused' }
+      );
+    }
+  }
+  /** @type {import('./worker-session.js').WorkerHub} */
+  const adapter = async (op, input) => {
+    if (op === 'delivery-status') {
+      if (down.journal) {
+        throw new Error('hub is busy');
+      }
+      return { ...boundary, mode: 'discord_only', ok: true, events: [event] };
+    }
+    if (op === 'get') {
+      return { ok: true, event: journal };
+    }
+    if (['observe', 'status'].includes(op)) {
+      if (down.window) {
+        return { ok: true, outcome: 'unknown', reason: 'unreadable_or_busy' };
+      }
+      const read = await base.hub(op, input);
+      if (event.reply === 'unknown' && !down.receipt) {
+        const reply = service.replyStatus(status);
+        told.push(reply);
+        settle(reply);
+      }
+      return read;
+    }
+    if (op === 'answer') {
+      const { request, phase: at } = inspect();
+      requested.push(request.evidence_ref);
+      if (
+        at !== 'conversation' ||
+        event.reply !== 'accepted' ||
+        current.question_state !== 'open' ||
+        request.evidence_ref !== 'telegram:' + receipt ||
+        request.source !== 'user'
+      ) {
+        return {
+          ok: true,
+          operation: op,
+          request_id: input.request_id,
+          outcome: 'refused',
+          reason: 'conflict'
+        };
+      }
+    }
+    return base.hub(op, input);
+  };
+  function start() {
+    const service = deliveries.createWorkerDelivery({
+      root_dir: ROOT,
+      owner,
+      store,
+      feed,
+      hub: adapter
+    });
+    const worker = sessions.createWorkerSession({
+      root_dir: ROOT,
+      store,
+      hub: adapter,
+      quiescent: () => true,
+      authorize: async () => true,
+      reservation: service.reservation
+    });
+    service.connect(worker.observe);
+    return { service, worker };
+  }
+  let { service, worker } = start();
+  if (wait) {
+    await worker.observe(ID, { wait, linked: [] });
+    current.turn = 'asked';
+  }
+  Object.assign(current, {
+    question_id: data.key,
+    event_id,
+    choices: ['yes', 'no'],
+    fingerprint: 'fp',
+    dialog: 'ordinary',
+    question_state: 'open'
+  });
+  reserve({ reply: 'none' });
+  await worker.observe(ID);
+  if (phase !== 'conversation') {
+    down.window = phase === 'pausing';
+    await worker.observe(ID, { pause: true });
+    down.window = false;
+  }
+  reserve({ reply: 'unknown' });
+  journal.turn = current.turn;
+  expect(inspect().phase).toBe(phase);
+  return {
+    ...base,
+    data,
+    event,
+    journal,
+    told,
+    down,
+    reserve,
+    /** The evidence of every answer the Worker asked the hub to send. */
+    requested,
+    boot() {
+      ({ service, worker } = start());
+    },
+    /** Answers sent into the window. */
+    answers: () => operations.filter((op) => op === 'answer'),
+    /** @param {any} [patch] */
+    send: (patch) => service.reply({ ...data, ...patch }),
+    /** The hub's own handling of the reply to its request. */
+    async post() {
+      const reply = await service.reply(data);
+      settle(reply);
+      return reply;
+    },
+    status: () => service.replyStatus(status),
+    /** @param {any} [input] */
+    observe: (input) => worker.observe(ID, input),
+    /** The dialog is gone from the screen. */
+    endQuestion() {
+      Object.assign(current, NO_DIALOG);
+    },
+    /** @param {Record<string, any>} row */
+    rewrite(row) {
+      writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', row);
+    }
+  };
+}
+
+test.each([
+  ['the hub reads the reply', 'paused'],
+  ['the pause is still being confirmed', 'pausing'],
+  ['the reply is lost', 'paused'],
+  ['the server stops before it writes the receipt', 'paused'],
+  ['the window cannot be read until it resumes and the reply is lost', 'paused']
+])(
+  'stores a Telegram answer while paused and delivers it once after resume (%s)',
+  async (how, phase) => {
+    const s = await telegramAnswer({
+      phase: /** @type {'paused'|'pausing'} */ (phase)
+    });
+    const confirmed = {
+      event_id: s.data.event_id,
+      channel: 'telegram',
+      receipt: 'callback-7',
+      accepted: true
+    };
+    s.down.window = how.startsWith('the window');
+
+    const reply = await (how === 'the hub reads the reply'
+      ? s.post()
+      : s.send());
+    const stored = s.inspect();
+    const before = [...s.requested];
+    s.down.window = false;
+    if (how.startsWith('the server')) {
+      const dir = path.join(
+        path.dirname(path.dirname(hubAttemptDirectory(ROOT, ID))),
+        'worker-replies'
+      );
+      const [file] = fs.readdirSync(dir).map((name) => path.join(dir, name));
+      const { binding } = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const { event_id, channel, receipt } = confirmed;
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ event_id, channel, receipt, attempt_id: ID, binding })
+      );
+    }
+    s.boot();
+    await s.observe({ resume: true });
+    await s.observe();
+    await s.observe();
+
+    expect(reply).toEqual(
+      how.startsWith('the window')
+        ? {
+            event_id: s.data.event_id,
+            channel: 'telegram',
+            receipt: 'callback-7'
+          }
+        : confirmed
+    );
+    expect((stored.decision || stored.queued_decision).choice).toBe('yes');
+    expect(before).toEqual([]);
+    expect(s.answers()).toHaveLength(1);
+    expect(s.inspect().last_request).toMatchObject({
+      operation: 'answer',
+      outcome: 'completed',
+      evidence_ref: 'telegram:callback-7',
+      source: 'user',
+      choice: 'yes',
+      round: 1,
+      question_id: 'question',
+      fingerprint: 'fp'
+    });
+    // The hub asked while the answer was being stored and was told nothing yet.
+    expect(s.told.find((told) => told !== null)?.accepted).toBeUndefined();
+    expect(s.status()).toEqual(confirmed);
+    expect(await s.send()).toEqual(confirmed);
+    // The Worker asks once, for an answer the hub already knows as accepted.
+    expect(s.requested).toEqual(['telegram:callback-7']);
+  }
+);
+
+test.each([
+  ['the hub cannot ask for the receipt', { receipt: true }],
+  ['the hub journal cannot be read', { journal: true }]
+])(
+  'keeps a Telegram answer until its reservation is confirmed when %s',
+  async (_label, down) => {
+    const s = await telegramAnswer();
+    await s.send();
+    Object.assign(s.down, down);
+
+    await s.observe({ resume: true });
+    await s.observe();
+    const held = s.inspect().decision?.choice;
+    const early = [...s.requested];
+    Object.assign(s.down, { receipt: false, journal: false });
+    await s.observe();
+    await s.observe();
+
+    expect(held).toBe('yes');
+    expect(early).toEqual([]);
+    expect(s.requested).toEqual(['telegram:callback-7']);
+    expect(s.inspect().last_request).toMatchObject({
+      operation: 'answer',
+      outcome: 'completed'
+    });
+  }
+);
+
+test.each([
+  ['was refused', { reply: 'refused' }],
+  ['was superseded', { reply: 'superseded', answer: 'superseded' }],
+  [
+    'went to another answer',
+    { reply_channel: 'discord', reply_receipt: '45', reply: 'accepted' }
+  ]
+])(
+  'drops a Telegram answer whose reservation %s and says so',
+  async (_label, ended) => {
+    const s = await telegramAnswer();
+    await s.send();
+    const before = s.status()?.accepted;
+    s.reserve(ended);
+
+    await s.observe({ resume: true });
+    await s.observe();
+
+    expect(before).toBe(true);
+    expect(s.requested).toEqual([]);
+    expect(s.inspect()).toMatchObject({
+      decision: null,
+      question_id: 'question'
+    });
+    expect(s.status()).toEqual({
+      event_id: s.data.event_id,
+      channel: 'telegram',
+      receipt: 'callback-7',
+      accepted: false
+    });
+  }
+);
+
+test('delivers a Telegram answer to a question that interrupted a stop and returns to that stop', async () => {
+  const s = await telegramAnswer({ wait: 'authority' });
+  const { stop_id } = s.inspect();
+  const reply = await s.post();
+
+  await s.observe({ resume: true, person: true });
+  await s.observe();
+  const during = s.inspect();
+  s.endQuestion();
+  await s.observe();
+  const attempt = createQueueStore().load(ROOT).attempts[ID];
+
+  expect(reply?.accepted).toBe(true);
+  expect(s.answers()).toHaveLength(1);
+  expect(during).toMatchObject({ phase: 'conversation', wait: 'authority' });
+  expect(attempt.continuity).toEqual({
+    phase: 'waiting',
+    slot: false,
+    reason: 'authority',
+    wait: 'authority',
+    stop_id
+  });
+  expect(humanResumeOf(attempt)).toMatchObject({
+    reason: 'authority',
+    window: 'open',
+    stop_id
+  });
+});
+
+test('returns to the stop when its question ended during the pause', async () => {
+  const s = await telegramAnswer({ wait: 'authority' });
+  s.endQuestion();
+
+  await s.observe({ resume: true });
+
+  expect(s.requested).toEqual([]);
+  expect(s.inspect()).toMatchObject({ phase: 'waiting', wait: 'authority' });
+});
+
+test.each(['while it is stored', 'after it was stored'])(
+  'never sends a Telegram answer as a late one when the Codex question closes %s',
+  async (when) => {
+    const s = await telegramAnswer({ agent: 'codex' });
+    const closed = { question_state: 'closed_unanswered', dialog: 'none' };
+    if (when === 'while it is stored') {
+      Object.assign(s.current, closed);
+    }
+
+    const reply = await s.post();
+    Object.assign(s.current, closed);
+    await s.observe({ resume: true });
+    await s.observe();
+
+    expect(reply?.accepted).toBe(when === 'after it was stored');
+    expect(s.inspect().decision ?? null).toBeNull();
+    expect(s.requested).toEqual([]);
+  }
+);
+
+test.each(['before it is stored', 'after it was stored'])(
+  'never sends a Telegram answer to another round of the question asked %s',
+  async (when) => {
+    const s = await telegramAnswer();
+    const row = s.inspect();
+    const later = { ...row, round: row.round + 1 };
+    const { event_id, receipt, text: choice } = s.data;
+    let stored = null;
+    if (when === 'before it is stored') {
+      s.rewrite(later);
+      stored = await s.observe({
+        decision: {
+          channel: 'telegram',
+          receipt,
+          event_id,
+          choice,
+          question_id: 'question',
+          question_state: 'open',
+          round: row.round,
+          fingerprint: 'fp',
+          evidence_ref: 'telegram:' + receipt
+        }
+      });
+    } else {
+      await s.post();
+      const { decision } = s.inspect();
+      s.rewrite({ ...later, decision });
+    }
+
+    await s.observe({ resume: true });
+    await s.observe();
+
+    expect(stored?.reason ?? 'question_changed').toBe('question_changed');
+    expect(s.inspect().decision ?? null).toBeNull();
+    expect(s.requested).toEqual([]);
+  }
+);
+
+test.each([
+  ['another generation of the window', { generation: 72 }, {}, {}],
+  ['a choice the question does not offer', { text: 'maybe' }, {}, {}],
+  [
+    'a question that already closed',
+    { question_state: 'closed_unanswered' },
+    {},
+    {}
+  ],
+  ['a receipt the hub did not reserve', { receipt: 'callback-8' }, {}, {}],
+  [
+    'another receipt in the reservation',
+    {},
+    { reply_receipt: 'callback-8' },
+    {}
+  ],
+  [
+    'another text in the reservation',
+    {},
+    { reply_text_sha256: 'b'.repeat(64) },
+    {}
+  ],
+  ['a reservation that ended', {}, { reply_current: false }, {}],
+  ['a reservation Discord holds', {}, { reply_channel: 'discord' }, {}],
+  ['a reservation already settled', {}, { reply: 'accepted' }, {}],
+  ['a later turn', {}, {}, { turn: 't2' }],
+  ['a stored decision', {}, {}, { decision: { evidence_ref: 'x:1' } }],
+  [
+    'a decision being checked',
+    {},
+    {},
+    { queued_decision: { evidence_ref: 'x:1' } }
+  ],
+  ['an answer already sent', {}, {}, { answered: 'question' }],
+  ['a window being taken down', {}, {}, { close_reason: 'removed' }],
+  ['work that is not paused', {}, {}, { phase: 'conversation', paused: false }]
+])(
+  'refuses a Telegram answer with %s and still takes the right one',
+  async (_label, sent, reservation, control) => {
+    const s = await telegramAnswer();
+    const row = s.inspect();
+    const event = { ...s.event };
+    const journal = { ...s.journal };
+    if ('text' in sent) {
+      reservation = {
+        reply_text_sha256: createHash('sha256')
+          .update(String(sent.text))
+          .digest('hex')
+      };
+    }
+    Object.assign(s.event, reservation);
+    Object.assign(s.journal, reservation);
+    s.rewrite({ ...row, ...control });
+
+    const refused = await s.send(sent);
+    const answers = s.answers().length;
+    s.rewrite(row);
+    Object.assign(s.event, event);
+    Object.assign(s.journal, journal);
+    const accepted = await s.send();
+
+    expect(refused).toEqual({
+      event_id: s.data.event_id,
+      channel: 'telegram',
+      receipt: 'callback-7',
+      ...('receipt' in sent ? sent : {}),
+      accepted: false
+    });
+    expect(answers).toBe(0);
+    expect(accepted?.accepted).toBe(true);
+  }
+);
+
+test('refuses a Telegram answer that reaches a window resumed meanwhile', async () => {
+  const s = await telegramAnswer();
+  const resumed = s.observe({ resume: true });
+
+  const reply = await s.send();
+  await resumed;
+
+  expect(reply?.accepted).toBe(false);
+  expect(s.inspect().decision ?? null).toBeNull();
+  expect(s.answers()).toEqual([]);
+});
+
+test('refuses a Discord reply to the question Telegram answered first', async () => {
+  const s = await telegramAnswer();
+  await s.post();
+  const reserved = {
+    reply: 'unknown',
+    reply_channel: 'discord',
+    reply_id: '45',
+    reply_receipt: '45',
+    reply_user_id: '48',
+    discord: 'sent',
+    discord_id: '47',
+    thread_id: '46'
+  };
+  Object.assign(s.event, reserved);
+  Object.assign(s.journal, reserved);
+
+  const reply = await s.send({
+    channel: undefined,
+    receipt: undefined,
+    reply_id: '45',
+    user_id: '48',
+    message_id: '47',
+    thread_id: '46'
+  });
+
+  expect(reply).toEqual({
+    event_id: s.data.event_id,
+    reply_id: '45',
+    accepted: false
+  });
+  expect(s.inspect().decision.evidence_ref).toBe('telegram:callback-7');
+});
+
+test('knows nothing of a Telegram receipt it never got', async () => {
+  const s = await telegramAnswer();
+
+  expect(s.status()).toBeNull();
+});
+
+test('keeps an accepted Telegram answer accepted when its question ends unanswered', async () => {
+  const s = await telegramAnswer();
+  await s.post();
+  s.endQuestion();
+
+  await s.observe({ resume: true });
+
+  expect(s.requested).toEqual([]);
+  expect(s.status()?.accepted).toBe(true);
+});
+
+test.each(['a turn under way when the close was reserved', 'a later turn'])(
+  'does not interrupt a person turn after completion (%s)',
+  async (when) => {
+    const { store, restore, current, inspect, operations } = fixture('claude');
+    const worker = restore();
+    await worker.observe(ID, { wait: 'pr' });
+    store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: { status: 'done', finished_at: 2000 }
+    });
+    Object.assign(current, { state: 'running', turn: 'person', cursor: 90 });
+    if (when === 'a later turn') {
+      // What a close the hub refused leaves behind, as measured.
+      writeHubRecord(hubAttemptDirectory(ROOT, ID), 'control.json', {
+        ...inspect(),
+        phase: 'closing',
+        close_reason: 'completed',
+        paused: true,
+        request: null,
+        refused: {
+          operation: 'close',
+          turn: 't1',
+          cursor: 80,
+          reason: 'target_changed'
+        },
+        reason: 'target_changed'
+      });
+      await restore().observe(ID);
+    } else {
+      await restore().observe(ID, { close: 'completed' });
+    }
+    await restore().observe(ID);
+
+    expect(operations).toEqual([]);
+    expect(inspect()).toMatchObject({
+      active: true,
+      phase: 'closing',
+      close_reason: 'completed',
+      slot: null
+    });
+  }
+);
+
+test('leaves a question a person was asked after completion alone', async () => {
+  const { restore, current, inspect, operations } = fixture('claude');
+  const worker = restore();
+  await worker.observe(ID, { wait: 'pr' });
+  Object.assign(current, {
+    question_id: 'q',
+    event_id: 'asked',
+    fingerprint: 'fp',
+    choices: ['yes'],
+    dialog: 'ordinary',
+    question_state: 'open',
+    turn: 'person'
+  });
+
+  await worker.observe(ID, { close: 'completed' });
+  await restore().observe(ID);
+
+  expect(operations).toEqual([]);
+  expect(inspect()).toMatchObject({
+    phase: 'closing',
+    reason: 'question_open'
+  });
+});
+
+test.each([
+  ['a withdrawal', { close: 'removed' }],
+  ['a pause', { pause: true }]
+])('interrupts a running turn for %s', async (_label, input) => {
+  const { restore, current, inspect, operations } = fixture('claude');
+  current.state = 'running';
+
+  await restore().observe(ID, input);
+
+  expect(operations).toEqual(['pause']);
+  expect(inspect().phase).toBe('pausing');
+});
+
+test('parks a window that closed while its resume was being prepared, without sending it', async () => {
+  const { restore, inspect, operations, authorize } = fixture('claude');
+  const worker = restore();
+  await worker.observe(ID, { enter: 'parked' });
+  /** @type {Promise<unknown>[]} */
+  const closes = [];
+  authorize.mockImplementationOnce(async () => {
+    closes.push(worker.observe(ID, { gone: 'paused' }));
+    return true;
+  });
+
+  await worker.observe(ID, { handoff: 'result' });
+  await Promise.all(closes);
+
+  expect(operations).toEqual(['enter']);
+  expect(inspect()).toMatchObject({
+    active: true,
+    phase: 'paused',
+    paused: true,
+    slot: null,
+    authorized: false,
+    request: null,
+    pending_resume: null
+  });
+  expect(createQueueStore().load(ROOT).attempts[ID]).toMatchObject({
+    status: 'paused',
+    continuity: { phase: 'paused', slot: false }
+  });
+});
 
 test.each(['active', 'prepared'])(
   'refreshes the latest PR implementation with only Claude ready (%s)',
@@ -2944,4 +3687,1518 @@ test('human_resume counts afresh for a press made after the retries ran out', as
 
   expect(spent).toBe(3);
   expect(w.requests).toHaveLength(6);
+});
+
+describe('an action chosen in an issue thread (UI-n22x)', () => {
+  const PERSON = '48';
+  const PR_URL = 'https://github.com/example/repo/pull/7';
+  const LABELS = { retry: '재시도', session: '세션에서 이어가기' };
+  const FAILED = {
+    state: 'failed',
+    started_at: 100,
+    finished_at: 200,
+    exit_code: 1,
+    failure: {
+      code: 'script_failed',
+      fingerprint: 'f',
+      detail: '',
+      interrupted: false,
+      summary: 'relay request exhausted'
+    }
+  };
+  /** @type {{ dispose: () => void }[]} */
+  const made_fixtures = [];
+  beforeEach(() => () => {
+    vi.restoreAllMocks();
+    __resetWorkerAttachmentsForTest();
+    for (const made of made_fixtures.splice(0)) {
+      made.dispose();
+    }
+  });
+
+  /**
+   * One issue of each kind of halt, as its queue holds it, and what the Worker
+   * told of it.
+   *
+   * @type {Record<string, (repo_id: string) => { queue: Record<string, any>, notice: [string, Record<string, any>] }>}
+   */
+  const HALTED = {
+    deploy: (repo_id) => ({
+      notice: [
+        'needsHuman',
+        {
+          failure_class: '배포 실패',
+          reason: 'cleanup_failed:script_failed'
+        }
+      ],
+      queue: {
+        pr_wait: [
+          {
+            bead_id: BEAD,
+            added_at: 1,
+            pr_url: PR_URL,
+            head_ref: BEAD,
+            merge_sha: MERGE_SHA,
+            cleanup_cursor: 'repo_operations',
+            cleanup_target_sha: MERGE_SHA,
+            cleanup_head_sha: HEAD_SHA
+          }
+        ],
+        cleanup_failed: {
+          [BEAD]: {
+            step: 'repo_operations',
+            reason: 'script_failed',
+            at: 300,
+            deploy_operation_id: 'halted'
+          }
+        },
+        repo_operations: {
+          halted: operationRecord({
+            repo_id,
+            subjects: [{ bead_id: BEAD, merged_sha: MERGE_SHA }],
+            effective_base_sha: MERGE_SHA,
+            target_sha: MERGE_SHA,
+            script_blob_sha: DEPLOY_BLOB,
+            ...FAILED
+          })
+        }
+      }
+    }),
+    branch: () => ({
+      notice: [
+        'needsHuman',
+        { failure_class: '정리 중단', reason: 'worktree_dirty' }
+      ],
+      queue: {
+        pr_wait: [
+          {
+            bead_id: BEAD,
+            added_at: 1,
+            pr_url: PR_URL,
+            head_ref: BEAD,
+            merge_sha: MERGE_SHA,
+            cleanup_cursor: 'branch_cleanup',
+            cleanup_target_sha: MERGE_SHA,
+            cleanup_head_sha: HEAD_SHA
+          }
+        ],
+        cleanup_failed: {
+          [BEAD]: {
+            step: 'branch_cleanup',
+            reason: 'worktree_dirty',
+            at: 300
+          }
+        }
+      }
+    }),
+    check: (repo_id) => ({
+      notice: [
+        'hold',
+        { failure_class: '머지 전 검증 실패', reason: 'script_failed' }
+      ],
+      queue: {
+        auto_merge: true,
+        attempts: {
+          'UI-1-1': attemptRecord({
+            attempt_id: 'UI-1-1',
+            bead_id: BEAD,
+            status: 'done',
+            repo: repo_id,
+            target_base: 'main',
+            base_oid: BASE_SHA
+          })
+        },
+        pr_wait: [
+          { bead_id: BEAD, added_at: 1, pr_url: PR_URL, head_ref: BEAD }
+        ],
+        completion_intents: {
+          [BEAD]: {
+            target_base: 'main',
+            phase: 'holding',
+            subject: {
+              role: 'root',
+              bead_id: BEAD,
+              pr_url: PR_URL,
+              head_sha: HEAD_SHA,
+              base_sha: BASE_SHA,
+              merged_sha: null
+            },
+            active_op: null,
+            terminal_reason: null,
+            hold: {
+              class: 'pre_merge_hold',
+              cause: 'verify_failure',
+              reason: 'script_failed',
+              summary: null,
+              operation_id: 'halted',
+              log_path: null,
+              head_sha: HEAD_SHA,
+              base_sha: BASE_SHA,
+              at: 300,
+              comment_at: 300
+            }
+          }
+        },
+        repo_operations: { halted: preMergeCheck(repo_id, FAILED) }
+      }
+    }),
+    seat: (repo_id) => ({
+      notice: ['needsHuman', { reason: 'seat_wait_expired:halted' }],
+      queue: {
+        pr_wait: [
+          { bead_id: BEAD, added_at: 1, pr_url: PR_URL, head_ref: BEAD }
+        ],
+        repo_operations: {
+          halted: preMergeCheck(repo_id, {
+            state: 'cancelled',
+            cancellation_reason: 'seat_wait_expired',
+            finished_at: 200
+          })
+        }
+      }
+    }),
+    landing: (repo_id) => ({
+      notice: ['needsHuman', { failure_class: '착지 실패', reason: 'x' }],
+      queue: {
+        attempts: {
+          'UI-1-1': attemptRecord({
+            attempt_id: 'UI-1-1',
+            bead_id: BEAD,
+            status: 'failed',
+            cause: 'quickfix_landing_failed:script_failed',
+            repo: repo_id,
+            target_base: 'main',
+            quickfix_lane: true,
+            finished_at: 250,
+            quickfix_landing: {
+              cursor: 'repo_operations',
+              reason: 'script_failed',
+              deploy_operation_id: 'halted',
+              head_sha: MERGE_SHA
+            }
+          })
+        },
+        repo_operations: {
+          halted: operationRecord({
+            repo_id,
+            subjects: [{ bead_id: BEAD, merged_sha: MERGE_SHA }],
+            effective_base_sha: MERGE_SHA,
+            target_sha: MERGE_SHA,
+            script_blob_sha: DEPLOY_BLOB,
+            ...FAILED
+          })
+        }
+      }
+    }),
+    discard: () => ({
+      notice: [
+        'needsHuman',
+        { failure_class: '폐기 실패', reason: 'push_failed' }
+      ],
+      queue: {
+        discard_operations: {
+          gone: {
+            operation_id: 'gone',
+            kind: 'discard',
+            bead_id: BEAD,
+            attempt_id: 'UI-1-1',
+            phase: 'backup_verified',
+            mode: 'unmerged',
+            source_snapshot: {},
+            requested_at: 5,
+            last_error: 'push_failed',
+            failed_at: 10
+          }
+        }
+      }
+    }),
+    question: (repo_id) => ({
+      notice: ['awaitingUser', { awaiting_user: 'pick', reason: 'pick' }],
+      queue: {
+        attempts: {
+          'UI-1-1': attemptRecord({
+            attempt_id: 'UI-1-1',
+            bead_id: BEAD,
+            status: 'parked',
+            repo: repo_id,
+            finished_at: 250,
+            cause_detail: { awaiting_user: 'pick' }
+          })
+        }
+      }
+    })
+  };
+
+  /**
+   * @param {string} repo_id
+   * @param {Record<string, any>} fields
+   */
+  function preMergeCheck(repo_id, fields) {
+    return operationRecord({
+      repo_id,
+      kind: 'verify',
+      subjects: [{ bead_id: BEAD, merged_sha: HEAD_SHA }],
+      effective_base_sha: BASE_SHA,
+      target_sha: HEAD_SHA,
+      verify_head_sha: HEAD_SHA,
+      verify_head_shas: [HEAD_SHA],
+      verify_stage: 'pre_merge',
+      script_path: 'repo-ops/script/verify',
+      script_blob_sha: VERIFY_BLOB,
+      ...fields
+    });
+  }
+
+  /**
+   * A halted issue on issue threads, with the Worker's own store, forced
+   * requests, repository operations and windows, and the hub that already
+   * confirmed who pressed which button. Only git, the scripts and the terminal
+   * are stand-ins.
+   *
+   * @param {string} kind
+   * @param {{ queue?: (fields: Record<string, any>) => void, processes?: any[], git?: any, worktree?: any }} [options]
+   */
+  async function haltedIssue(kind, options = {}) {
+    const boundary = {
+      version: 1,
+      workspace_id: 'repo-1',
+      epoch: 'one',
+      history_seq: 0,
+      hub_seq: 1,
+      relay_connected: true,
+      reconciled: true,
+      state: 'active'
+    };
+    vi.stubEnv('DISCORD_USER_ID', PERSON);
+    /** The events the hub reserved an answer on, by id. */
+    const events = new Map();
+    /** @type {import('./worker-session.js').WorkerHub} */
+    const hub = async (op, input) => {
+      if (op === 'delivery-status') {
+        return {
+          ...boundary,
+          mode: 'discord_only',
+          ok: true,
+          events: [events.get(input.id)].filter(Boolean)
+        };
+      }
+      if (op === 'get') {
+        return { ok: true, event: events.get(input.id) };
+      }
+      throw new Error('unexpected ' + op);
+    };
+    const halted = HALTED[kind];
+    const made = createRepoForceFixture({
+      declares: ['check', 'seat'].includes(kind) ? ['verify'] : ['deploy'],
+      processes: options.processes,
+      git: options.git,
+      worktree: options.worktree,
+      queue: (workspace) => {
+        const { queue } = halted(workspace);
+        options.queue?.(queue);
+        return queue;
+      },
+      beads: {
+        [BEAD]:
+          kind === 'landing'
+            ? {
+                status: 'resolved',
+                route: 'quick_fix',
+                metadata: { impl_review: `approve:self@${MERGE_SHA}` }
+              }
+            : {
+                status: 'resolved',
+                spec_id: 'docs/specs/one.md',
+                metadata: { pr_url: PR_URL }
+              }
+      },
+      prs: {
+        7: ['check', 'seat'].includes(kind)
+          ? {}
+          : { state: 'MERGED', merge_sha: MERGE_SHA, merged_sha: MERGE_SHA }
+      },
+      options: () => ({
+        hub,
+        notify: {
+          enabled: () => false,
+          needsHuman: async () => {},
+          hold: async () => {},
+          awaitingUser: async () => {}
+        }
+      })
+    });
+    made_fixtures.push(made);
+    const { workspace } = made;
+    /** The windows the hub's terminal opened, by their marker. */
+    const terminal =
+      /** @type {{ opened: string[][], panes: any[], fails: string|null, opening?: () => void }} */ ({
+        opened: [],
+        panes: [],
+        fails: null
+      });
+    /** @param {string[]} args */
+    async function runSessionHub(args) {
+      const marker = args[args.indexOf('--marker-option') + 1];
+      const key = args[args.indexOf('--marker-value') + 1];
+      const at = terminal.panes.find(
+        (row) => row.marker === marker && row.key === key
+      );
+      if (args[0] === 'find') {
+        return hubReply(at ? { found: true, ...at.place } : { found: false });
+      }
+      if (args[0] === 'alive') {
+        return hubReply({ alive: 'alive' });
+      }
+      if (args[0] !== 'open') {
+        throw new Error('unexpected ' + args[0]);
+      }
+      terminal.opened.push(args);
+      terminal.opening?.();
+      if (terminal.fails) {
+        return hubReply({ code: terminal.fails }, 2);
+      }
+      const place = {
+        tmux_session: args[args.indexOf('--session') + 1],
+        pane: '%' + terminal.opened.length,
+        window: args[args.indexOf('--window-name') + 1]
+      };
+      terminal.panes.push({ marker, key, place });
+      return hubReply({ status: 'launched', ...place });
+    }
+
+    /**
+     * Give a server its own launchers over the terminal above, and make it the
+     * one of the workspace.
+     *
+     * @param {any} server
+     */
+    function withWindows(server) {
+      const { runtime, store } = server;
+      __registerWorkerAttachmentForTest(workspace, server.att);
+      const launch = {
+        getConfig: () => ({ worker_direction_inquiry: { enabled: false } }),
+        existsSync: () => false,
+        bd: made.bd,
+        runSessionHub,
+        resolveClaude: () => '/usr/local/bin/claude',
+        resolveRunner: () => '/usr/local/bin/claude',
+        launchFlags: () => [],
+        statFile: () => ({ mtimeMs: 0 }),
+        sessionRefOptions: { home_dir: path.join(made.dir, 'home') }
+      };
+      runtime.failureConversation = createFailureConversationLauncher({
+        resolveSession: createResolveSession({
+          ...launch,
+          registeredRoots: () => [workspace],
+          bd: { readIssue: (_ws, id) => made.bd.readIssue(id) },
+          store
+        }),
+        snapshot: store.snapshot,
+        getConfig: launch.getConfig
+      });
+      runtime.directionInquiry = createDirectionInquiry(
+        /** @type {any} */ ({
+          ...launch,
+          bd: {
+            readIssue: (/** @type {string} */ _ws, /** @type {string} */ id) =>
+              made.bd.readIssue(id)
+          },
+          store,
+          notifier: {},
+          readAttempt: (/** @type {string} */ ws, /** @type {string} */ id) =>
+            store.snapshot(ws).attempts[id] ?? null
+        })
+      );
+      return server;
+    }
+    withWindows(made);
+    made.att.noticeOwner.setBoundary({ ...boundary, root_dir: workspace });
+    const [method, input] = halted(workspace).notice;
+    await /** @type {any} */ (made.att.noticeOwner.notifier)[method]({
+      bead_id: BEAD,
+      ...input
+    });
+    const told = made.att.historyFeed
+      .read({ limit: 200 })
+      .events.find((event) => event.kind === 'notice_request');
+    const key = String(told?.refs.notice_key);
+    let replies = 100;
+
+    /**
+     * What the hub sends once it reserved a pressed button.
+     *
+     * @param {'retry'|'session'} action
+     * @param {Record<string, any>} [patch]
+     */
+    function click(action, patch = {}) {
+      replies += 1;
+      const data = {
+        root_dir: workspace,
+        event_id: createHash('sha256')
+          .update(key + replies)
+          .digest('hex'),
+        reply_id: String(replies),
+        key,
+        action,
+        text: LABELS[action],
+        bead_id: BEAD,
+        attempt_id: null,
+        action_key: 'action',
+        question_state: 'open',
+        window_id: 'worker:' + 'd'.repeat(64),
+        session_id: null,
+        generation: null,
+        user_id: PERSON,
+        message_id: '47',
+        thread_id: '46',
+        failure_id: null,
+        operation: null,
+        ...patch
+      };
+      events.set(data.event_id, {
+        id: data.event_id,
+        kind: 'worker',
+        key: data.key,
+        window_id: data.window_id,
+        session_id: null,
+        generation: null,
+        question_state: 'open',
+        discord: 'sent',
+        discord_id: data.message_id,
+        thread_id: data.thread_id,
+        delivery_mode: 'discord_only',
+        answer: 'waiting',
+        reply: 'unknown',
+        reply_id: data.reply_id,
+        reply_user_id: PERSON,
+        reply_text_sha256: createHash('sha256').update(data.text).digest('hex'),
+        reply_current: true,
+        action_key: data.action_key,
+        attempt_id: null,
+        bead_id: BEAD,
+        worker: {
+          root_dir: workspace,
+          bead_id: BEAD,
+          action_key: data.action_key
+        }
+      });
+      return data;
+    }
+    /**
+     * @param {any} data
+     * @param {any} [server]
+     */
+    const send = (data, server = made) =>
+      server.att.workerDelivery.reply(JSON.parse(JSON.stringify(data)));
+    /**
+     * @param {any} data
+     * @param {any} [server]
+     */
+    const ask = ({ event_id, reply_id }, server = made) =>
+      server.att.workerDelivery.replyStatus({
+        root_dir: workspace,
+        event_id,
+        reply_id
+      });
+    /** The answer once this process is done with the click. */
+    const settled = async (/** @type {any} */ data, server = made) => {
+      await vi.waitFor(() =>
+        expect(ask(data, server)?.accepted).toEqual(expect.any(Boolean))
+      );
+      return ask(data, server);
+    };
+    return {
+      ...made,
+      kind,
+      terminal,
+      key,
+      click,
+      send,
+      ask,
+      settled,
+      runtime: made.runtime,
+      /** The server after a restart, over what the last one left on disk. */
+      restart: () => withWindows(made.restart()),
+      /** Keep what the disk holds now, as a server killed right here leaves it. */
+      kill() {
+        const dir = made.dir + '-killed';
+        // The receipts are read only from private files and folders.
+        execFileSync('cp', ['-Rp', made.dir, dir]);
+        made_fixtures.push({
+          dispose: () => fs.rmSync(dir, { recursive: true, force: true })
+        });
+        return () => {
+          vi.stubEnv('XDG_STATE_HOME', dir);
+          return withWindows(made.restart());
+        };
+      }
+    };
+  }
+
+  /** What the hub is told while nobody knows yet. */
+  const pending = (/** @type {any} */ { event_id, reply_id }) => ({
+    event_id,
+    reply_id
+  });
+
+  /**
+   * Another issue's check that holds the repository until its process ends.
+   *
+   * @param {Record<string, any>} fields
+   */
+  function busy(fields) {
+    fields.repo_operations.busy = {
+      ...preMergeCheck(fields.repo_operations.halted.repo_id, {
+        subjects: [{ bead_id: 'UI-9', merged_sha: LATER_SHA }],
+        effective_base_sha: MERGE_SHA,
+        target_sha: LATER_SHA,
+        verify_head_sha: LATER_SHA,
+        verify_head_shas: [LATER_SHA]
+      }),
+      state: 'running',
+      started_at: 100,
+      process_identity: { pid: 600, pgid: 600, started_at: 100 }
+    };
+  }
+  const BUSY = { queue: busy, processes: [{ pid: 600, started_at: 100 }] };
+
+  test.each([
+    ['deploy', 'deploy'],
+    ['check', 'verify'],
+    ['seat', 'verify'],
+    ['landing', 'deploy']
+  ])(
+    'runs what stopped once for a retry of the halt %s, however often the answer comes',
+    async (kind, script) => {
+      const issue = await haltedIssue(kind);
+      const data = issue.click('retry');
+
+      await issue.send(data);
+      const first = await issue.settled(data);
+      const second = await issue.send(data);
+
+      expect(first).toEqual({
+        event_id: data.event_id,
+        reply_id: data.reply_id,
+        accepted: true
+      });
+      expect(second).toEqual(first);
+      expect(issue.runs.map((run) => run.kind)).toEqual([script]);
+      expect(issue.runs[0].operation_id).not.toBe('halted');
+    }
+  );
+
+  test.each([
+    ['finishes', true],
+    ['stops again', false]
+  ])(
+    'counts a stopped cleanup without a script as started when it %s',
+    async (_how, ok) => {
+      const removeCompleted = vi.fn(async () => ({
+        ok,
+        removed: ok,
+        reason: ok ? null : 'worktree_dirty',
+        worktree_removed: ok,
+        branch_removed: ok
+      }));
+      const issue = await haltedIssue('branch', {
+        worktree: { removeCompleted }
+      });
+      const data = issue.click('retry');
+
+      await issue.send(data);
+      const first = await issue.settled(data);
+      const again = await issue.send(data);
+
+      expect(first?.accepted).toBe(true);
+      expect(again).toEqual(first);
+      expect(removeCompleted).toHaveBeenCalledTimes(1);
+      expect(issue.queue().done.map((row) => row.bead_id)).toEqual(
+        ok ? [BEAD] : []
+      );
+    }
+  );
+
+  test.each(['deploy', 'check', 'landing'])(
+    'names the request of a retry of %s on the run it started and on the history',
+    async (kind) => {
+      const issue = await haltedIssue(kind);
+      const data = issue.click('retry');
+      await issue.send(data);
+      await issue.settled(data);
+
+      const { force_requests, repo_operations } = issue.queue();
+      const [request] = Object.values(force_requests);
+      const line = await vi.waitFor(() => {
+        const found = [
+          ...issue.att.historyFeed.timeline.readTimeline(BEAD),
+          ...issue.att.historyFeed.read({ limit: 200 }).events
+        ].find(
+          (/** @type {any} */ entry) =>
+            entry.force?.request_id === request.request_id
+        );
+        expect(found).toBeDefined();
+        return /** @type {any} */ (found);
+      });
+
+      expect(repo_operations[issue.runs[0].operation_id].force_request).toBe(
+        request.request_id
+      );
+      expect(line.force).toMatchObject({
+        actor: { kind: 'click' },
+        outcome: 'started',
+        notes: [expect.stringContaining('Discord')]
+      });
+    }
+  );
+
+  describe('after the server was killed', () => {
+    test.each(
+      /** @type {[string, string, (issue: any, kill: () => void) => void, boolean|undefined][]} */ ([
+        [
+          'before its request was on record',
+          'deploy',
+          ({ store }, kill) => {
+            const open = store.openForceRequest;
+            vi.spyOn(store, 'openForceRequest').mockImplementation(
+              (...args) => {
+                kill();
+                return open(...args);
+              }
+            );
+          },
+          false
+        ],
+        [
+          'before it confirmed its halt',
+          'check',
+          ({ store }, kill) => {
+            const open = store.openForceRequest;
+            vi.spyOn(store, 'openForceRequest').mockImplementation(
+              (...args) => {
+                const opened = open(...args);
+                kill();
+                return opened;
+              }
+            );
+          },
+          false
+        ],
+        ...['deploy', 'check'].map((kind) => [
+          'while it was about to start',
+          kind,
+          (/** @type {any} */ { store }, /** @type {() => void} */ kill) => {
+            const record = store.recordForceStep;
+            vi.spyOn(store, 'recordForceStep').mockImplementation(
+              (/** @type {any[]} */ ...args) => {
+                const recorded = record(...args);
+                if (args[2].step === 'confirm:halt') {
+                  kill();
+                }
+                return recorded;
+              }
+            );
+          },
+          undefined
+        ]),
+        ...['deploy', 'check'].map((kind) => [
+          'right after it started',
+          kind,
+          (/** @type {any} */ { store }, /** @type {() => void} */ kill) => {
+            const update = store.updateForceRequest;
+            vi.spyOn(store, 'updateForceRequest').mockImplementation(
+              (/** @type {any[]} */ ...args) => {
+                if (args[2].state === 'done') {
+                  kill();
+                }
+                return update(...args);
+              }
+            );
+          },
+          true
+        ])
+      ])
+    )(
+      'says of a retry cut off %s (%s) only what is certain, and starts nothing by being asked',
+      async (_when, kind, cut, accepted) => {
+        const issue = await haltedIssue(kind);
+        /** @type {(() => any)|null} */
+        let revive = null;
+        cut(issue, () => {
+          revive ??= issue.kill();
+        });
+        const data = issue.click('retry');
+        await issue.send(data);
+        await issue.settled(data);
+        await vi.waitFor(() => expect(revive).not.toBeNull());
+        const ran = issue.runs.length;
+
+        const server = /** @type {() => any} */ (/** @type {any} */ (revive))();
+        const first = issue.ask(data, server);
+        await server.handler.drain();
+        await server.att.repoOperationCoordinator.reconcile(issue.workspace);
+        const again = await issue.send(data, server);
+
+        expect(first?.accepted).toBe(accepted);
+        expect(again).toEqual(first);
+        expect(ran).toBe(1);
+        expect(issue.runs).toHaveLength(ran);
+      }
+    );
+
+    test('keeps the confirmed answer after the records it was read off are gone', async () => {
+      const issue = await haltedIssue('deploy');
+      const data = issue.click('retry');
+      await issue.send(data);
+      const known = await issue.settled(data);
+      const file = queueFilePath(issue.workspace);
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const { halted } = saved.repo_operations;
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          ...saved,
+          force_requests: {},
+          repo_operations: { halted }
+        })
+      );
+
+      const server = issue.restart();
+
+      expect(server.queue().force_requests).toEqual({});
+      expect(issue.ask(data, server)).toEqual(known);
+    });
+
+    test.each(
+      /** @type {[string, (issue: any, kill: () => void) => void, boolean|undefined][]} */ ([
+        [
+          'before it reserved its window',
+          ({ bd }, kill) => {
+            const read = bd.readIssue;
+            vi.spyOn(bd, 'readIssue').mockImplementation(async (...args) => {
+              kill();
+              return read(...args);
+            });
+          },
+          false
+        ],
+        [
+          'while its window opened',
+          ({ terminal }, kill) => {
+            terminal.opening = kill;
+          },
+          undefined
+        ],
+        [
+          'right after its window was on record',
+          ({ store }, kill) => {
+            const record = store.recordInteractiveSession;
+            vi.spyOn(store, 'recordInteractiveSession').mockImplementation(
+              (/** @type {any[]} */ ...args) => {
+                const recorded = record(...args);
+                kill();
+                return recorded;
+              }
+            );
+          },
+          true
+        ]
+      ])
+    )(
+      'says of a window cut off %s only what is certain, and opens none by being asked',
+      async (_when, cut, accepted) => {
+        const issue = await haltedIssue('deploy');
+        /** @type {(() => any)|null} */
+        let revive = null;
+        cut(issue, () => {
+          revive ??= issue.kill();
+        });
+        const data = issue.click('session');
+        await issue.send(data);
+        await issue.settled(data);
+
+        const server = /** @type {() => any} */ (/** @type {any} */ (revive))();
+        const first = issue.ask(data, server);
+        const again = await issue.send(data, server);
+
+        expect(first?.accepted).toBe(accepted);
+        expect(again).toEqual(first);
+        expect(issue.terminal.opened).toHaveLength(1);
+      }
+    );
+  });
+
+  describe('behind an earlier run', () => {
+    test.each([
+      ['deploy', false],
+      ['deploy', true],
+      ['check', true]
+    ])(
+      'says nothing yet, and yes once the retry of %s started (restart %s)',
+      async (kind, restarts) => {
+        const issue = await haltedIssue(kind, BUSY);
+        const data = issue.click('retry');
+
+        const sent = await issue.send(data);
+        const waiting = issue.ask(data);
+        const ran = issue.runs.length;
+        const server = restarts ? issue.restart() : issue;
+        const restarted = issue.ask(data, server);
+        issue.processes.delete(600);
+        await server.handler.drain();
+
+        expect([sent, waiting, restarted]).toEqual(
+          Array(3).fill(pending(data))
+        );
+        expect(ran).toBe(0);
+        expect(issue.ask(data, server)?.accepted).toBe(true);
+        expect(issue.runs).toHaveLength(1);
+      }
+    );
+
+    test.each(
+      /** @type {[string, boolean, (issue: any) => unknown, string|undefined, number][]} */ ([
+        [
+          'the card ran it',
+          false,
+          ({ handler }) =>
+            handler.request(
+              {
+                request_id: 'click-on-the-card',
+                target: { kind: 'cleanup', bead_id: BEAD },
+                action: 'run',
+                actor: CLICK
+              },
+              'ws'
+            ),
+          undefined,
+          1
+        ],
+        [
+          'it was settled by itself',
+          false,
+          ({ store, workspace }) =>
+            store.moveToDone(workspace, { bead_id: BEAD }),
+          'settled',
+          0
+        ],
+        ...[false, true].map((restarts) => [
+          'it stopped anew',
+          restarts,
+          (/** @type {any} */ { store, workspace }) =>
+            store.recordCleanupFailure(workspace, {
+              bead_id: BEAD,
+              step: 'repo_operations',
+              reason: 'deploy_worktree_dirty',
+              deploy_operation_id: 'halted'
+            }),
+          'replaced',
+          0
+        ])
+      ])
+    )(
+      'starts nothing for a retry when %s meanwhile (restart %s)',
+      async (_what, restarts, change, outcome, runs) => {
+        const key = 'UI-1:external_resume';
+        const issue = await haltedIssue('deploy', {
+          ...BUSY,
+          queue(fields) {
+            busy(fields);
+            fields.interactive_sessions = {
+              [key]: conversationRecord({
+                bead_id: BEAD,
+                kind: 'external_resume'
+              })
+            };
+          }
+        });
+        const data = issue.click('retry');
+        await issue.send(data);
+
+        await change(issue);
+        const server = restarts ? issue.restart() : issue;
+        const stop = server.queue().cleanup_failed[BEAD];
+        issue.processes.delete(600);
+        await server.handler.drain();
+
+        expect(issue.ask(data, server)).toEqual({
+          ...pending(data),
+          accepted: false,
+          reason: expect.any(String),
+          ...(outcome ? { outcome } : {})
+        });
+        expect(issue.runs).toHaveLength(runs);
+        if (runs === 0) {
+          expect(server.queue().cleanup_failed[BEAD]).toEqual(stop);
+          expect(server.queue().interactive_sessions[key]).toMatchObject({
+            settled_at: null
+          });
+        }
+      }
+    );
+
+    test.each([
+      ['yes once its own place in line came', false, true],
+      ['no when it was taken back before that', true, false]
+    ])('says %s', async (_what, cancelled, accepted) => {
+      const issue = await haltedIssue('deploy');
+      issue.repo.lock_held = true;
+      const data = issue.click('retry');
+
+      await issue.send(data);
+      const own = () =>
+        Object.entries(issue.queue().repo_operations).find(
+          ([, row]) => row.force_request
+        );
+      await vi.waitFor(() => expect(own()?.[1].state).toBe('queued'));
+      const waiting = issue.ask(data);
+      if (cancelled) {
+        await issue.force(
+          { kind: 'repo_operation', operation_id: String(own()?.[0]) },
+          'cancel'
+        );
+      }
+      issue.repo.lock_held = false;
+      await issue.att.repoOperationCoordinator.reconcile(issue.workspace);
+      await issue.handler.drain();
+
+      expect(waiting).toEqual(pending(data));
+      expect(issue.ask(data)?.accepted).toBe(accepted);
+      expect(issue.runs).toHaveLength(accepted ? 1 : 0);
+    });
+  });
+
+  test('judges the halt after the cleanup the Worker itself is at, not before', async () => {
+    const issue = await haltedIssue('deploy');
+    const { store, workspace } = issue;
+    vi.spyOn(issue.att.prActions, 'isInFlight').mockImplementationOnce(() => {
+      store.recordCleanupFailure(workspace, {
+        bead_id: BEAD,
+        step: 'repo_operations',
+        reason: 'deploy_worktree_dirty',
+        deploy_operation_id: 'halted'
+      });
+      return true;
+    });
+    const data = issue.click('retry');
+
+    await issue.send(data);
+
+    expect(await issue.settled(data)).toMatchObject({
+      accepted: false,
+      outcome: 'replaced'
+    });
+    expect(issue.runs).toEqual([]);
+  });
+
+  test.each([
+    ['is over by the time it starts', true, null, 0],
+    ['starts', false, 'forced', 1]
+  ])(
+    'takes a conversation that is still open off the issue only when the retry %s',
+    async (_what, moves, settled_by, runs) => {
+      const issue = await haltedIssue('deploy', {
+        queue(fields) {
+          fields.interactive_sessions = {
+            [`${BEAD}:resolve`]: conversationRecord({ bead_id: BEAD })
+          };
+        }
+      });
+      const { store, workspace } = issue;
+      const looks = vi
+        .spyOn(issue.att.prActions, 'isInFlight')
+        .mockImplementation(() => {
+          // The Worker's own cleanup came in after the first look.
+          if (!moves || looks.mock.calls.length !== 2) {
+            return false;
+          }
+          store.recordCleanupFailure(workspace, {
+            bead_id: BEAD,
+            step: 'repo_operations',
+            reason: 'deploy_worktree_dirty',
+            deploy_operation_id: 'halted'
+          });
+          return true;
+        });
+      const data = issue.click('retry');
+
+      await issue.send(data);
+      const answer = await issue.settled(data);
+
+      expect(answer.accepted).toBe(!moves);
+      expect(issue.runs).toHaveLength(runs);
+      expect(
+        issue.queue().interactive_sessions[`${BEAD}:resolve`].settled_by
+      ).toBe(settled_by);
+    }
+  );
+
+  test.each([
+    [
+      'past a held deployment of the issue',
+      { state: 'running', execution_hold: 'deployment_unconfirmed' },
+      ['deploy']
+    ],
+    [
+      'after taking the issue off a check with a known end',
+      {
+        kind: 'verify',
+        script_path: 'repo-ops/script/verify',
+        script_blob_sha: VERIFY_BLOB,
+        state: 'running',
+        execution_hold: 'cleanup_unconfirmed'
+      },
+      ['deploy']
+    ]
+  ])('runs once %s and closes what was open', async (_what, held, runs) => {
+    const issue = await haltedIssue('deploy', {
+      queue(fields) {
+        fields.interactive_sessions = {
+          [`${BEAD}:resolve`]: conversationRecord({ bead_id: BEAD })
+        };
+        fields.repo_operations.held = {
+          ...fields.repo_operations.halted,
+          attempt_id: 'held-run',
+          hold_reason: 'timeout_exit_124',
+          exit_code: 124,
+          finished_at: null,
+          failure: null,
+          ...held
+        };
+      }
+    });
+    if ('kind' in held) {
+      showEnd(issue, 'held');
+    }
+    const data = issue.click('retry');
+
+    await issue.send(data);
+    const answer = await issue.settled(data);
+
+    expect(answer.accepted).toBe(true);
+    expect(issue.runs.map((run) => run.kind)).toEqual(runs);
+    expect(
+      issue.queue().interactive_sessions[`${BEAD}:resolve`].settled_by
+    ).toBe('forced');
+  });
+
+  describe('beside somebody else', () => {
+    test('never doubles the run a session asked for at the operation, whose line is another one', async () => {
+      let release = () => {};
+      const held = new Promise(
+        (/** @type {(value?: any) => void} */ resolve) => {
+          release = resolve;
+        }
+      );
+      const reading = vi.fn();
+      const issue = await haltedIssue('deploy', {
+        async git(/** @type {string[]} */ args) {
+          if (args[0] === 'show' && reading.getMockName() === 'on') {
+            reading();
+            await held;
+          }
+          return null;
+        }
+      });
+      reading.mockName('on');
+      const session = issue.force(
+        { kind: 'repo_operation', operation_id: 'halted' },
+        'run'
+      );
+      await vi.waitFor(() => expect(reading).toHaveBeenCalled());
+      const data = issue.click('retry');
+
+      const sent = await issue.send(data);
+      release();
+      const other = await session;
+      await vi.waitFor(() =>
+        expect(
+          Object.values(issue.queue().force_requests).map((row) => row.state)
+        ).toEqual(['done', 'queued'])
+      );
+      await issue.exit(0);
+      await issue.handler.drain();
+
+      expect(sent).toEqual(pending(data));
+      expect(other.outcome).toBe('started');
+      await issue.settled(data);
+      expect(issue.runs).toHaveLength(1);
+    });
+
+    test('finds the retry the card asked for a moment earlier', async () => {
+      const issue = await haltedIssue('deploy');
+      const data = issue.click('retry');
+
+      const [card] = await Promise.all([
+        issue.handler.request(
+          {
+            request_id: 'click-on-the-card',
+            target: { kind: 'cleanup', bead_id: BEAD },
+            action: 'run',
+            actor: CLICK
+          },
+          'ws'
+        ),
+        issue.send(data)
+      ]);
+
+      expect(/** @type {any} */ (card).outcome).toBe('started');
+      expect(await issue.settled(data)).toMatchObject({
+        accepted: false,
+        outcome: 'retried'
+      });
+      expect(issue.runs).toHaveLength(1);
+    });
+
+    test.each([
+      ['already waits', false],
+      ['comes to wait right after the first look', true]
+    ])(
+      'leaves the turn to a retry of the card that %s',
+      async (_when, later) => {
+        const issue = await haltedIssue('deploy', BUSY);
+        const data = issue.click('retry');
+        const press = () =>
+          issue.handler.request(
+            {
+              request_id: 'click-on-the-card',
+              target: { kind: 'cleanup', bead_id: BEAD },
+              action: 'run',
+              actor: CLICK
+            },
+            'ws'
+          );
+        if (later) {
+          vi.spyOn(issue.att.noticeOwner, 'refusalOf').mockImplementationOnce(
+            async () => {
+              void press();
+              return null;
+            }
+          );
+        } else {
+          await press();
+        }
+
+        await issue.send(data);
+        const answer = await issue.settled(data);
+        issue.processes.delete(600);
+        await issue.handler.drain();
+
+        expect(answer).toMatchObject({
+          accepted: false,
+          reason: expect.any(String)
+        });
+        expect(issue.queue().force_requests['click-on-the-card'].outcome).toBe(
+          'started'
+        );
+        expect(issue.runs).toHaveLength(1);
+      }
+    );
+
+    test('runs once when the card of a landing is pressed in the same moment', async () => {
+      const issue = await haltedIssue('landing');
+      const data = issue.click('retry');
+
+      const [card] = await Promise.all([
+        resumeWorkerAttempt(issue.workspace, 'UI-1-1', {}),
+        issue.send(data)
+      ]);
+
+      expect(card.ok).toBe(true);
+      expect(await issue.settled(data)).toMatchObject({ accepted: false });
+      expect(issue.runs).toHaveLength(1);
+    });
+
+    test('runs once for two people pressing in the same moment', async () => {
+      const issue = await haltedIssue('check');
+      const clicks = [issue.click('retry'), issue.click('retry')];
+
+      await Promise.all(clicks.map((data) => issue.send(data)));
+      const answers = await Promise.all(
+        clicks.map((data) => issue.settled(data))
+      );
+
+      expect(answers.map((answer) => answer?.accepted).sort()).toEqual([
+        false,
+        true
+      ]);
+      expect(issue.runs).toHaveLength(1);
+    });
+
+    test('leaves the click of a card drawn before the start undone', async () => {
+      const issue = await haltedIssue('deploy');
+      const drawn = issue.queue().revision;
+      const data = issue.click('retry');
+      await issue.send(data);
+      await issue.settled(data);
+      const { setConnWorkspace } = await import('../ws/context.js');
+      const { handleWorkerCleanupRetry } =
+        await import('../ws/worker-handlers.js');
+      const sent = /** @type {string[]} */ ([]);
+      const socket = /** @type {any} */ ({
+        readyState: 1,
+        OPEN: 1,
+        send: (/** @type {string} */ message) => sent.push(message)
+      });
+      setConnWorkspace(
+        socket,
+        /** @type {any} */ ({ root_dir: issue.workspace, db_path: '' })
+      );
+
+      await handleWorkerCleanupRetry(
+        socket,
+        /** @type {any} */ ({
+          id: 'press',
+          type: 'worker-cleanup-retry',
+          payload: { bead_id: BEAD, expected_revision: drawn }
+        })
+      );
+
+      expect(JSON.parse(sent[0]).payload).toMatchObject({
+        retried: false,
+        reason: 'selection_changed'
+      });
+      expect(issue.runs).toHaveLength(1);
+    });
+  });
+
+  test.each(
+    /** @type {[string, 'retry'|'session', Record<string, any>][]} */ ([
+      ['a hub that names no action', 'retry', { action: undefined }],
+      ['an action no notice offers', 'retry', { action: 'discard' }],
+      ['the name of the other button', 'retry', { text: '세션에서 이어가기' }],
+      ['another person', 'retry', { user_id: '49' }],
+      ['a window', 'retry', { window_id: 'window' }],
+      ['another moment of the question', 'retry', { question_state: 'closed' }]
+    ])
+  )('turns away %s without a trace', async (_who, action, patch) => {
+    const issue = await haltedIssue('deploy');
+    const data = issue.click(action, patch);
+    const { revision } = issue.queue();
+
+    const answer = await issue.send(data);
+
+    expect(answer).toEqual({
+      ...pending(data),
+      accepted: false,
+      reason: expect.any(String)
+    });
+    expect(issue.ask(data)).toBeNull();
+    expect(issue.queue().revision).toBe(revision);
+    expect(issue.runs).toEqual([]);
+  });
+
+  test('turns away an action the halt does not offer now, and keeps saying so', async () => {
+    const issue = await haltedIssue('seat');
+    const data = issue.click('session');
+
+    const answer = await issue.send(data);
+
+    expect(answer).toEqual({
+      ...pending(data),
+      accepted: false,
+      reason: expect.any(String)
+    });
+    expect(issue.ask(data, issue.restart())).toEqual(answer);
+    expect(issue.terminal.opened).toEqual([]);
+  });
+
+  describe('a window that looks into the halt', () => {
+    test.each(['deploy', 'check', 'question', 'discard'])(
+      'opens once for %s, apart from the screen, with every switch for unasked windows off',
+      async (kind) => {
+        const issue = await haltedIssue(kind);
+        const data = issue.click('session');
+
+        await issue.send(data);
+        const answer = await issue.settled(data);
+        const again = await issue.send(data);
+
+        expect(issue.queue().repo_ops_auto_resolve).not.toBe(true);
+        expect(answer).toEqual({ ...pending(data), accepted: true });
+        expect(again).toEqual(answer);
+        expect(issue.terminal.opened).toHaveLength(1);
+        const [open] = issue.terminal.opened;
+        expect(open[open.indexOf('--session') + 1]).toBe('bdui-inquiry');
+        expect(
+          issue.att.historyFeed.timeline
+            .readTimeline(BEAD)
+            .filter(
+              (/** @type {any} */ entry) =>
+                entry.kind === 'user_action' &&
+                entry.summary.includes('Discord')
+            )
+        ).toHaveLength(1);
+      }
+    );
+
+    test('is the one already open for this halt', async () => {
+      const issue = await haltedIssue('deploy');
+      const first = issue.click('session');
+      await issue.send(first);
+      await issue.settled(first);
+      const data = issue.click('session');
+
+      await issue.send(data);
+
+      expect((await issue.settled(data))?.accepted).toBe(true);
+      expect(issue.terminal.opened).toHaveLength(1);
+    });
+
+    test.each(['open', 'waiting'])(
+      'is not the one of another failure that is %s',
+      async (state) => {
+        const issue = await haltedIssue('deploy', {
+          queue(fields) {
+            const { halted } = fields.repo_operations;
+            fields.repo_operations.other = {
+              ...halted,
+              attempt_id: 'other-run',
+              subjects: [{ bead_id: 'UI-9', merged_sha: MERGE_SHA }],
+              requested_at: 90
+            };
+            fields.pr_wait.push({ ...fields.pr_wait[0], bead_id: 'UI-9' });
+            fields.cleanup_failed['UI-9'] = {
+              ...fields.cleanup_failed[BEAD],
+              at: 290,
+              deploy_operation_id: 'other'
+            };
+          }
+        });
+        const { store, workspace } = issue;
+        const repo = resolutionRoot(workspace);
+        const item = /** @type {any} */ (
+          resolutionItem(issue.queue(), repo, 'UI-9', 'repo_operations', null)
+        );
+        store.saveResolution(
+          workspace,
+          {
+            repo,
+            kind: 'deploy',
+            pending: state === 'waiting' ? [item] : [],
+            history: [],
+            links: [],
+            active:
+              state === 'open'
+                ? /** @type {any} */ ({
+                    item,
+                    provider: 'claude',
+                    session_id: 'other-session',
+                    opening_id: 'other-opening',
+                    launched_at: 400,
+                    closed: []
+                  })
+                : null
+          },
+          issue.queue().revision
+        );
+        if (state === 'open') {
+          store.recordInteractiveSession(
+            workspace,
+            /** @type {any} */ (
+              conversationRecord({
+                bead_id: 'UI-9',
+                shared_kind: 'deploy',
+                opening_id: 'other-opening',
+                session_id: 'other-session'
+              })
+            )
+          );
+        }
+        const before = issue.queue().repo_resolutions;
+        const data = issue.click('session');
+
+        await issue.send(data);
+        const view = await issue.att.noticeOwner.actions(issue.key);
+
+        expect(view?.actions.map((action) => action.id)).toEqual(['retry']);
+        expect(await issue.settled(data)).toMatchObject({ accepted: false });
+        expect(issue.terminal.opened).toEqual([]);
+        expect(issue.queue().repo_resolutions).toEqual(before);
+      }
+    );
+
+    test.each([
+      ['turned down', 'mux_refused', false],
+      ['did not answer about', 'timeout', undefined]
+    ])(
+      'is reported for what it is when the terminal %s it',
+      async (_what, code, accepted) => {
+        const issue = await haltedIssue('question');
+        issue.terminal.fails = code;
+        const data = issue.click('session');
+
+        await issue.send(data);
+        await vi.waitFor(() => expect(issue.terminal.opened).toHaveLength(1));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(issue.ask(data)?.accepted).toBe(accepted);
+      }
+    );
+  });
+});
+
+describe('the prerequisites a window keeps while it waits', () => {
+  /** Waiting on a prerequisite, with the list the regular check wrote. */
+  async function keeping() {
+    const w = await stopped('prerequisite', [], {
+      recoveryReady: async () => true
+    });
+    w.store.updateAttempt(ROOT, {
+      attempt_id: ID,
+      patch: {
+        prerequisite_wait: {
+          stop_id: w.stop(),
+          blockers: [{ id: 'UI-9', rig: null, status: 'open' }]
+        }
+      }
+    });
+    return {
+      ...w,
+      waits: () =>
+        specAuthoringEvidence(ROOT, createQueueStore().snapshot(ROOT)).flatMap(
+          (entry) => entry.blockers.map((blocker) => blocker.id)
+        )
+    };
+  }
+
+  test('survive the saves of the window record and a restart', async () => {
+    const w = await keeping();
+    w.current.cursor = 90;
+
+    await w.observe({});
+
+    expect(w.waits()).toEqual(['UI-9']);
+  });
+
+  test('stop counting while a person holds the window paused', async () => {
+    const w = await keeping();
+
+    await w.observe({ pause: true });
+
+    expect(w.waits()).toEqual([]);
+  });
+
+  test('stop counting once the window goes on', async () => {
+    const w = await keeping();
+
+    await w.observe({ handoff: 'prerequisite:t1' });
+
+    expect(w.inspect().phase).toBe('work');
+    expect(w.waits()).toEqual([]);
+  });
+
+  test('stay out of the next wait on another prerequisite', async () => {
+    const w = await keeping();
+    await w.observe({ handoff: 'prerequisite:t1' });
+
+    await w.stopAgain('t2');
+
+    expect(w.requests).toHaveLength(1);
+    expect(w.inspect()).toMatchObject({
+      phase: 'waiting',
+      wait: 'prerequisite'
+    });
+    expect(w.waits()).toEqual([]);
+  });
 });

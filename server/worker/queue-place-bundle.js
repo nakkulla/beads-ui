@@ -15,6 +15,7 @@
  * @import { PlacementAuthorization } from './authoring-placement.js'
  */
 import { debug } from '../logging.js';
+import { writePrerequisites } from '../placement/prerequisites.js';
 // Import cycle accepted for the same reason `queue-place.js` accepts it: both
 // symbols are function declarations called only after both modules load.
 import { fanout, laneBlocksEdges } from '../ws/worker-handlers.js';
@@ -257,6 +258,15 @@ export async function placeBundleInQueue(workspace_key, input) {
       queue: before
     };
   }
+  const incoming = [...binds, ...steps.map((step) => step.bead_id)];
+  const prerequisites = writePrerequisites(
+    workspace_key,
+    incoming,
+    refusal ? 'parallel' : lane
+  );
+  while (prerequisites.now() === null && (await prerequisites.read())) {
+    // Ask again: a bead may have joined a chain meanwhile.
+  }
   if (input.authoring) {
     const store = queueStore();
     const checked = store.snapshot(workspace_key);
@@ -276,10 +286,14 @@ export async function placeBundleInQueue(workspace_key, input) {
       return failure;
     }
   }
-  const incoming = [...binds, ...steps.map((step) => step.bead_id)];
   const current = queueStore().snapshot(workspace_key);
   if (refusal) {
     return { applied: false, conflict: false, ...refusal, queue: current };
+  }
+  // Nothing below waits before the queue write.
+  const waits = prerequisites.now();
+  if (waits === null) {
+    return { applied: false, conflict: true, queue: current };
   }
   if (input.matches_preview && !input.matches_preview(current)) {
     return { applied: false, conflict: true, queue: current };
@@ -322,7 +336,10 @@ export async function placeBundleInQueue(workspace_key, input) {
         };
       }
     }
-    const choice = registrationSeats(workspace_key, current, incoming, input);
+    const choice = registrationSeats(workspace_key, current, incoming, {
+      ...input,
+      waits
+    });
     if ('error' in choice) {
       return {
         applied: false,
@@ -366,7 +383,8 @@ export async function placeBundleInQueue(workspace_key, input) {
     append_only: !!input.matches_preview && !selection,
     ...(selection ? { shared_placement_id: input.shared_placement_id } : {}),
     placement_strategy: input.placement_strategy,
-    blocks_edges
+    blocks_edges,
+    waits
   });
   if (!result.ok) {
     return {

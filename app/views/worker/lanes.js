@@ -31,6 +31,7 @@ import {
   complexReasonSentences,
   complexTooltip
 } from '../../utils/complex-judgement.js';
+import { SHELF_TARGET_CHANGED_SENTENCE } from '../../utils/failure-sentences.js';
 import {
   formatClockLocal,
   formatElapsedSince,
@@ -1558,22 +1559,52 @@ export function attributePopoverOpen(item) {
 }
 
 /**
- * The slot-1 Bead attribute chips (UI-refs §3.1·§3.2): `worker-ineligible` |
- * `세션 실행`/`Worker 실행` · `복잡` · `frontend` · `backend` · `quick_fix` 리뷰 칩,
- * in the candidate card's order. Every renderer of every lane calls this one
- * template, so the same Bead carries the same chips, classes, binding state and
- * click meaning in every lane and both tabs; the renderer only picks the place.
+ * What a Bead found during other work is to that work, by the server's `kind`.
  *
- * Material is the item's own attribute fields (`worker_ineligible`,
- * `session_preferred`, `exec_lane`, `complex_reason`, `labels`,
- * `chip_metadata`, `workflow.quick_fix_review`). A chip without material is not
- * drawn, and without any chip there is no group element (fail-quiet).
+ * @type {Record<string, string>}
+ */
+const BEAD_ORIGIN_LABELS = { prerequisite: '선행', followup: '후속' };
+
+/**
+ * The `↩ 선행`/`↩ 후속` 칩 (UI-ntsg §5). It opens nothing: the 출처 칩 of slot 5a
+ * already leads to the source.
+ *
+ * @param {MiniItem['bead_origin']} origin - The server's verdict, drawn as given.
+ * @returns {import('lit-html').TemplateResult|''}
+ */
+function beadOriginChipTemplate(origin) {
+  const label = origin ? BEAD_ORIGIN_LABELS[origin.kind] : undefined;
+  if (!origin || !label) {
+    return '';
+  }
+  return html`<span
+    class="ui-chip ctl-chip ctl-chip--label"
+    data-bead-origin=${origin.kind}
+    title=${`${origin.source_id} 작업 중에 생긴 ${label}입니다`}
+    >↩ ${label}</span
+  >`;
+}
+
+/**
+ * The slot-1 Bead attribute chips (UI-refs §3.1·§3.2): `↩ 선행`/`↩ 후속` ·
+ * `worker-ineligible` | `세션 실행`/`Worker 실행` · `복잡` · `frontend` ·
+ * `backend` · `quick_fix` 리뷰 칩, in the candidate card's order. Every renderer
+ * of every lane calls this one template, so the same Bead carries the same
+ * chips, classes, binding state and click meaning in every lane and both tabs;
+ * the renderer only picks the place.
+ *
+ * Material is the item's own attribute fields (`bead_origin`,
+ * `worker_ineligible`, `session_preferred`, `exec_lane`, `complex_reason`,
+ * `labels`, `chip_metadata`, `workflow.quick_fix_review`). A chip without
+ * material is not drawn, and without any chip there is no group element
+ * (fail-quiet).
  *
  * @param {MiniItem} item
  * @param {import('../../utils/chip-preset-binding.js').ChipPresetContext|null} [ctx]
  * @returns {import('lit-html').TemplateResult|''}
  */
 export function attributeChipsTemplate(item, ctx = null) {
+  const origin_el = beadOriginChipTemplate(item.bead_origin);
   // 계약상 `worker-ineligible`과 상호배타이므로 같은 자리 하나를 나눠 쓴다
   // (UI-49mc §4.1) — 둘 다 실린 행은 ineligible이 이긴다.
   const lane_el =
@@ -1605,6 +1636,7 @@ export function attributeChipsTemplate(item, ctx = null) {
   const difficulty_el = difficultyChip(item);
   if (
     !difficulty_el &&
+    origin_el === '' &&
     lane_el === '' &&
     complex_el === '' &&
     area_el === '' &&
@@ -1613,7 +1645,7 @@ export function attributeChipsTemplate(item, ctx = null) {
     return '';
   }
   return html`<span class="worker-attrs"
-    >${lane_el}${complex_el}${area_el}${qfr_el}${difficulty_el}</span
+    >${origin_el}${lane_el}${complex_el}${area_el}${qfr_el}${difficulty_el}</span
   >`;
 }
 
@@ -2525,21 +2557,35 @@ export function cardConversationDiscordTemplate(item, options) {
 }
 
 /**
- * Decorate the final predecessor vocabulary shared renderers receive.
+ * Decorate the final predecessor vocabulary shared renderers receive: `✍️`
+ * beside a prerequisite whose spec a person has to settle, `📥` beside a small
+ * one a person has to queue (UI-ntsg §4).
  *
  * @param {DependencyChips|null|undefined} chips
- * @param {any[]|undefined} actions
+ * @param {{ spec_authoring_actions?: import('./tile-resolve.js').SpecAuthoringAction[], unplaced_prerequisites?: string[] }} item
  */
-export function specAuthoringChips(chips, actions) {
-  if (!chips || !actions?.length) {
+export function prerequisiteChips(chips, item) {
+  const authoring = item.spec_authoring_actions || [];
+  const unplaced = item.unplaced_prerequisites || [];
+  if (!chips || (authoring.length === 0 && unplaced.length === 0)) {
     return chips;
   }
   return {
     ...chips,
-    predecessors: (chips.predecessors || []).map((chip) => ({
-      ...chip,
-      label: `${chip.label}${actions.some((entry) => entry.bead_id === chip.id) ? ' ✍️' : ''}`
-    }))
+    predecessors: (chips.predecessors || []).map((chip) => {
+      const is_unplaced = unplaced.includes(chip.id);
+      return {
+        ...chip,
+        label: `${chip.label}${authoring.some((entry) => entry.bead_id === chip.id) ? ' ✍️' : ''}${is_unplaced ? ' 📥' : ''}`,
+        ...(is_unplaced
+          ? {
+              title: [chip.title, '대기열에 직접 올려야 합니다']
+                .filter(Boolean)
+                .join('\n')
+            }
+          : {})
+      };
+    })
   };
 }
 
@@ -2699,6 +2745,14 @@ export function interactiveSessionClosingTemplate(views) {
  * @property {string} [cancel_title] - Tooltip for [취소].
  * @property {boolean} [shelved] - The row is a shelved local PR 대기 row
  * (UI-sd12 §3.4): the lane draws it in the `보관 N` bundle, not its body.
+ * @property {boolean} [auto_held] - A draft PR or one waiting for the user's
+ * merge decision (UI-yvny §6): it stays in the lane body and out of the
+ * automatic and bulk merge counts.
+ * @property {string[]} [progress_lines] - Slot-3 lines of a PR 대기 row, one
+ * fact each: what a held PR waits for, or why its merge needs a person
+ * (UI-yvny §6).
+ * @property {string} [shelve_pr_url] - The PR [보관 해제] leaves to automatic
+ * merge; the server refuses the click when the row moved to another one.
  * @property {'shelve'|'unshelve'|null} [shelve_action] - Render [보관] or
  * [보관 해제] in the slot-6 foot right after [머지]/[취소]; absent on external
  * rows and on rows whose merge was already observed.
@@ -2810,6 +2864,13 @@ export function interactiveSessionClosingTemplate(views) {
  * `⏏ 내려옴` 칩과 그 팝업의 재료이고, 아니면 필드도 없다.
  * @property {string} [from_id] - Origin bead of a `discovered-from` edge.
  * @property {{reason:string,cancellable:boolean}} [followup_placement]
+ * @property {{ kind: 'prerequisite'|'followup', source_id: string }} [bead_origin] -
+ * The server's verdict on a Bead found during other work (UI-ntsg §5), the only
+ * material of the slot-1 `↩ 선행`/`↩ 후속` chip.
+ * @property {string[]} [unplaced_prerequisites] - Prerequisites of this Bead a
+ * person has to queue (UI-ntsg §4): their `⛓` chips carry `📥`.
+ * @property {string[]} [placement_waiters] - The work that waits for a person
+ * to queue this Bead; the slot-3 line names it.
  * @property {string} [worker_created_from] - Immutable Worker creation source.
  * @property {string} [worker_created_from_root_dir] - Confirmed source owner.
  * @property {number} [priority] - Bead 우선순위 0..4. 숫자가 아니면 배지를
@@ -4971,6 +5032,7 @@ export function miniRow(item, options = {}) {
         class="op-btn worker-mini__shelve"
         data-bead-id=${item.id}
         data-shelve=${item.shelve_action === 'shelve' ? 'on' : 'off'}
+        data-pr-url=${ifDefined(item.shelve_pr_url)}
         ?disabled=${item.shelve_enabled === false}
         title=${item.shelve_title || ''}
       >
@@ -5117,9 +5179,9 @@ export function miniRow(item, options = {}) {
   // 줄 안에 서고, 자리는 줄의 끝이다 (§3.2 순서: 게이트 → 선행 → 후속 →
   // 유예). 게이트 칩은 같은 줄의 맨 앞이고 그 팝업은 칩 바로 뒤에 붙는다.
   const deps_el = dependencyChipsTemplate(
-    specAuthoringChips(
+    prerequisiteChips(
       chipsWithBlockerStatus(item.dependency_chips, wait_reasons),
-      item.spec_authoring_actions
+      item
     ),
     '',
     gate_el === ''
@@ -5261,7 +5323,11 @@ export function miniRow(item, options = {}) {
             ? html`<div class="worker-mini__reason-line">${reason_el}</div>`
             : ''}${item.merge_track ? mergeTrackTemplate(item.merge_track) : ''}
           <div class="worker-mini__body">${title_el}</div>
-          ${item.discord_delivery?.state === 'failed' ||
+          ${item.progress_lines?.length
+            ? html`<div class="worker-mini__reason-line">
+                ${item.progress_lines.map((line) => html`<div>${line}</div>`)}
+              </div>`
+            : ''}${item.discord_delivery?.state === 'failed' ||
           item.discord_delivery?.state === 'unknown'
             ? html`<div class="ui-notice">
                 ${item.discord_delivery.state === 'failed'
@@ -6111,6 +6177,11 @@ export function candidateCard(item, place_menu = null, options = {}) {
         배치 취소
       </button>`
     : '';
+  // 무엇이 기다리는지 말하는 줄이 미배치 사유보다 구체적이라 함께 오면 이 줄만
+  // 그린다 (UI-ntsg §4).
+  const placement_line = item.placement_waiters?.length
+    ? `${item.placement_waiters.join(', ')} 작업이 기다림 · 대기열에 직접 올리세요`
+    : item.followup_placement?.reason;
   const is_deferred = options.variant === 'deferred';
   const revive = is_deferred && options.revive === true;
   const head_discord = cardConversationDiscordTemplate(item);
@@ -6162,7 +6233,7 @@ export function candidateCard(item, place_menu = null, options = {}) {
     ? judgementPopover(item)
     : ''}${readiness_el}${readiness_open ? judgementPopover(item) : ''}`;
   const deps_el = dependencyChipsTemplate(
-    specAuthoringChips(item.dependency_chips, item.spec_authoring_actions),
+    prerequisiteChips(item.dependency_chips, item),
     spec_after_blocker_el === '' && readiness_el === '' ? '' : slot4_el
   );
   // Repo identity belongs in slot 1; coordinates and execution use 5a/5b.
@@ -6245,10 +6316,8 @@ export function candidateCard(item, place_menu = null, options = {}) {
       ? stepperTemplate(workflow, item.status, {
           onOpenDoc: options.onOpenDoc
         })
-      : ''}${item.followup_placement
-      ? html`<div class="worker-card__reason">
-          ${item.followup_placement.reason}
-        </div>`
+      : ''}${placement_line
+      ? html`<div class="worker-card__reason">${placement_line}</div>`
       : ''}${external.body}${specAuthoringProgressTemplate(
       item
     )}${deps_el}${options.placement_status || ''}
@@ -6779,6 +6848,12 @@ export function shelveReplyToast(res, bead_id, on) {
   if (res.reason === 'merge_active') {
     return {
       text: `머지 큐가 이 PR을 처리 중이라 지금은 ${on ? '보관할' : '보관을 풀'} 수 없습니다 — 처리가 끝나거나 차례를 넘긴 뒤 다시 누르세요`,
+      type: 'error'
+    };
+  }
+  if (res.reason === 'target_changed') {
+    return {
+      text: `${bead_id} · ${SHELF_TARGET_CHANGED_SENTENCE}`,
       type: 'error'
     };
   }

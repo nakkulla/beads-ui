@@ -10455,6 +10455,7 @@ button.detail-session__leg:focus-visible {
 .settings-dialog__row-label {
   color: var(--text-secondary);
   font-size: var(--fs-body-sm);
+  word-break: keep-all;
 }
 
 .settings-dialog__controls {

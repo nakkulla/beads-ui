@@ -61,7 +61,8 @@ import { conversationStopLabel } from './session-stall.js';
 import {
   clearConversationOpening,
   recoverConversationOpening,
-  reserveConversationOpening
+  reserveConversationOpening,
+  uncertainConversationOpening
 } from './tmux-launcher.js';
 // The tmux launch primitives are shared with the failure conversation
 // (`resolve-session.js`, UI-jw27 §4). The marker option and the entry block
@@ -343,6 +344,7 @@ export function recoverySentence(summary) {
  * @property {string|null} tmux_window
  * @property {string|null} [stop] - The stop label the entry block printed.
  * @property {string|null} [sentence] - The session's own sentence.
+ * @property {boolean} [uncertain] - Nobody can say whether the window opened.
  */
 
 // Re-exported rather than re-implemented: the wrapper's quoting is the shared
@@ -978,6 +980,7 @@ export function createDirectionInquiry(deps) {
             ...resultRecordEnv(result_format)
           },
           beforeOpen: () => {
+            input.confirm?.();
             const current = deps.currentInquiry?.(workspace, bead_id);
             if (
               reentry &&
@@ -1011,7 +1014,7 @@ export function createDirectionInquiry(deps) {
           cwd,
           commandArgs: command_args,
           runner: target.runner,
-          placement: automatic ? 'inquiry' : 'user'
+          placement: automatic ? 'inquiry' : (input.placement ?? 'user')
         })
       );
       if (launched.session === 'launched') {
@@ -1085,17 +1088,22 @@ export function createDirectionInquiry(deps) {
         }
       }
       return {
-        outcome: inquiryOutcome(
-          launched,
-          target,
-          {
-            tmux_session: config.tmux_session,
-            bead_id,
-            stop: stop ?? ABSENT,
-            sentence
-          },
-          launch_session_id
-        ),
+        outcome: {
+          ...inquiryOutcome(
+            launched,
+            target,
+            {
+              tmux_session: config.tmux_session,
+              bead_id,
+              stop: stop ?? ABSENT,
+              sentence
+            },
+            launch_session_id
+          ),
+          ...(input.confirm && uncertainConversationOpening(launched)
+            ? { uncertain: true }
+            : {})
+        },
         title,
         repo,
         stop
@@ -1213,7 +1221,12 @@ export function createDirectionInquiry(deps) {
      * the stop label `paused`, and the attempt must still be that unspent
      * pause when read under the reservation.
      *
-     * @param {{ workspace: string, bead_id: string, attempt_id: string, repo: string|null, awaiting_user: string|null, recovery?: { reason: string }, paused?: boolean }} input
+     * `placement: 'inquiry'` opens the same conversation in the detached session
+     * and selects no window: whoever asked in an issue thread is not looking at
+     * this machine (UI-n22x). `confirm` is then called right before the window
+     * opens and throws when what they looked at is over.
+     *
+     * @param {{ workspace: string, bead_id: string, attempt_id: string, repo: string|null, awaiting_user: string|null, recovery?: { reason: string }, paused?: boolean, placement?: import('./tmux-launcher.js').LaunchPlacement, confirm?: () => void }} input
      * @param {ReturnType<typeof import('./session-review.js').manualReviewGate>} [review]
      * @returns {Promise<InquiryOutcome>}
      */
@@ -1238,7 +1251,7 @@ export function createDirectionInquiry(deps) {
           key: bead_id,
           tmux_session: readInquiryConfig().tmux_session,
           window_name: bead_id,
-          placement: 'user'
+          placement: input.placement ?? 'user'
         },
         review ? (pane) => review(null, 'conversation', pane) : undefined
       );
@@ -1272,7 +1285,10 @@ export function createDirectionInquiry(deps) {
           throw err;
         }
         log('conversation click failed for %s: %o', bead_id, err);
-        return refusal('error');
+        return {
+          ...refusal('error'),
+          ...(input.confirm ? { uncertain: true } : {})
+        };
       } finally {
         if (!review) {
           in_flight.delete(bead_id);

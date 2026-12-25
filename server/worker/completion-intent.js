@@ -14,7 +14,8 @@ import { isDeepStrictEqual } from 'node:util';
 // sentences. `attach.js` already imports `app/utils` the same way.
 import {
   FAILURE_SENTENCES,
-  RECOVERY_WAIT_SENTENCES
+  RECOVERY_WAIT_SENTENCES,
+  SEAT_WAIT_EXPIRED
 } from '../../app/utils/failure-sentences.js';
 import {
   GITHUB_HEAD_UNREADABLE,
@@ -39,7 +40,13 @@ import {
 } from './foreign-handoff.js';
 import { FOREIGN_HANDOFF_CLASS } from './foreign-target.js';
 import { GH_CALL_TIMEOUT_MS } from './gh.js';
+import {
+  failedPersonRerun,
+  passedPersonRerun,
+  personRanAgain
+} from './halt-actions-rerun.js';
 import { hubWindowPending } from './hub-attempt.js';
+import { isPrHoldReason, prHoldOf } from './merge-gate.js';
 import { VERIFY_REPAIR_CAP } from './merge-queue.js';
 import {
   MOVED_CANDIDATE_LIMIT,
@@ -67,12 +74,17 @@ import {
   AUTO_REVERIFY_CANCELLED,
   COMPLETION_AUTO_RESOLUTION_PHASE,
   COMPLETION_RETRY_MAX,
+  MERGE_RETRY_ROUND_MS,
   activeFollowupRecheck,
   completionHoldReturnState,
   completionReviewWaitReason,
   conflictConversationOwns,
   conflictRetryValid,
+  exhaustedMergeRetry,
   followupRecheckPassed,
+  heldForSeat,
+  mergeOutcomeOpen,
+  mergeTurnDeferred,
   reverifyAuthority,
   untouchedFollowup
 } from './queue-store.js';
@@ -843,7 +855,7 @@ function decideFollowupWait(intent, fact) {
  * `github_wait` is a completion gate that could not reach GitHub (UI-aui8
  * §3.7): not a verdict, so it keeps the phase and the execution record.
  *
- * @typedef {'green'|'conflict'|'verify_hold'|'cleanup_repairable'|'cleanup_pending'|'completed'|'stale'|'undecidable'|'waiting'|'github_wait'} CompletionFactState
+ * @typedef {'green'|'conflict'|'pr_hold'|'verify_hold'|'cleanup_repairable'|'cleanup_pending'|'completed'|'stale'|'undecidable'|'waiting'|'github_wait'} CompletionFactState
  */
 /**
  * @typedef {{ state: CompletionFactState, reason?: string }} CompletionFact
@@ -862,7 +874,7 @@ function decideFollowupWait(intent, fact) {
  * `receipt_unbacked`/`review_receipt_missing` are exactly how the surviving
  * metadata-watch and automatic-review lanes are entered.
  *
- * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'cancel_reverify'|'pause'|'needs_human'|'complete'|'github_wait', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
+ * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'hold_rerun'|'hold_release'|'cancel_reverify'|'pause'|'needs_human'|'announce_end'|'end_retries'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
  */
 
 /**
@@ -1026,6 +1038,11 @@ export function decideCompletionAction(input) {
   if (fact.state === 'github_wait') {
     return { kind: 'github_wait', fact };
   }
+  // A held PR (UI-yvny §1) is not a failure: the root keeps its phase and only
+  // gives up its place until enrollment finds the PR eligible again.
+  if (fact.state === 'pr_hold') {
+    return { kind: 'leave_queue', fact };
+  }
   if (fact.state === 'undecidable') {
     return needsHuman(
       fact.reason || 'ownership_undecidable',
@@ -1091,7 +1108,16 @@ export function decideCompletionAction(input) {
     return { kind: 'enter_cleanup' };
   }
   if (fact.state === 'green' || fact.state === 'conflict') {
-    return { kind: 'merge_subject' };
+    // The refusals of this commit can have used up its deadline while the
+    // server was down (UI-yvny §4), and then no round starts for it.
+    const exhausted = exhaustedMergeRetry(
+      intent,
+      (fact.gated?.subject ?? intent.subject)?.head_sha,
+      typeof input.now === 'number' ? input.now : 0
+    );
+    return exhausted === null
+      ? { kind: 'merge_subject' }
+      : { kind: 'end_retries', reason: `retry_exhausted:${exhausted}` };
   }
   if (fact.state === 'verify_hold') {
     // A held head is observed again only when a row for it is back in the
@@ -1218,6 +1244,41 @@ export function createCompletionIntentCoordinator(deps) {
       queue.completion_intents && typeof queue.completion_intents === 'object'
         ? queue.completion_intents
         : {};
+    // A merge confirmed not landed ended its root in the queue's own write
+    // (UI-yvny §4), whoever confirmed it and whether merging is on or off. What
+    // is still owed is the announcement.
+    for (const [root_bead_id, intent] of Object.entries(intents)) {
+      const end =
+        intent?.phase === 'needs_human' ? intent.terminal_reason : null;
+      if (
+        end?.comment_at === null &&
+        end.stage === 'merge_subject' &&
+        String(end.reason).startsWith('retry_exhausted:')
+      ) {
+        await onAction(root_bead_id, { kind: 'announce_end' }, intent);
+      }
+      // A check a person ran again for a held head, whether merging is on or
+      // off (UI-n22x). A root in the queue has its gate for this.
+      const operations = queue.repo_operations ?? {};
+      const rerun =
+        (intent?.phase !== 'holding' && intent?.phase !== 'paused') ||
+        queue.merge_queue?.some(
+          (/** @type {any} */ entry) => entry.bead_id === root_bead_id
+        )
+          ? null
+          : passedPersonRerun(operations, intent.hold) !== null
+            ? /** @type {const} */ ('hold_release')
+            : !intent.worker_decision &&
+                failedPersonRerun(operations, intent.hold?.operation_id) !==
+                  null
+              ? /** @type {const} */ ('hold_rerun')
+              : null;
+      if (rerun) {
+        await onAction(root_bead_id, { kind: rerun }, intent);
+        queue = deps.store.snapshot(workspace);
+        intents = queue.completion_intents;
+      }
+    }
     if (deps.recoverConflict) {
       const candidates = new Set(
         (queue.merge_queue || [])
@@ -1337,6 +1398,10 @@ export function createCompletionIntentCoordinator(deps) {
           continue;
         }
         return;
+      }
+      // The merge drain goes past such a root as well (UI-yvny §4).
+      if (mergeTurnDeferred(queue, root_bead_id, now())) {
+        continue;
       }
       if (head.authority?.direct) {
         return;
@@ -1624,7 +1689,8 @@ function cleanupStopAlreadyAnnounced(queue, bead_id, evidence) {
  * restart sends nothing.
  *
  * A record of the external-PR handoff class is left to its own announcer
- * (`announceHandoff`), which already pushes and opens it once.
+ * (`announceHandoff`), which already pushes and opens it once, and a verify
+ * held for a seat to the one notice of its operation.
  *
  * @param {{
  *   workspace: string,
@@ -1660,6 +1726,7 @@ export function createCleanupInterruptionAnnouncer(deps) {
         !record ||
         typeof record.interruption_notified_at === 'number' ||
         foreignHandoffCauseOf(record.reason) !== null ||
+        record.reason === SEAT_WAIT_EXPIRED ||
         completionDrivesCleanup(queue, bead_id)
       ) {
         return false;
@@ -2402,6 +2469,9 @@ export function createCompletionActionDriver(deps) {
           ? 'resolution_history_replaced'
           : 'wait';
       }
+      if (prHoldOf(pr, pr.merge_decision)) {
+        return 'wait';
+      }
       const dirty =
         pr.mergeable === 'CONFLICTING' || pr.merge_state_status === 'DIRTY';
       if (!merged && !dirty && pr.mergeable !== 'MERGEABLE') {
@@ -2865,7 +2935,12 @@ export function createCompletionActionDriver(deps) {
       `확인 필요 — ${folded}`
     );
     notify();
-    if (written.ok && commented_at === null) {
+    if (
+      written.ok &&
+      commented_at === null &&
+      // The held operation sent the one notice of its hold, and nothing failed.
+      failure_key?.reason !== SEAT_WAIT_EXPIRED
+    ) {
       const summary = completionFailureSummary(evidence);
       // Extracted from the evidence this terminal was settled on, not
       // re-derived inside the comment builder (spec §6: one extraction, one
@@ -3194,10 +3269,13 @@ export function createCompletionActionDriver(deps) {
     if (verdict.enabled === true) {
       return { state: 'green', gated };
     }
+    const reason = verdict.reason;
+    if (isPrHoldReason(reason)) {
+      return { state: 'pr_hold', reason, gated };
+    }
     if (verdict.base_badge === '충돌') {
       return { state: 'conflict', gated };
     }
-    const reason = verdict.reason;
     if (
       reason === 'verify_cmd_failed' ||
       VERIFY_ENV_REASONS.has(reason) ||
@@ -3734,15 +3812,47 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
-   * @typedef {{ head_sha: string, base_sha: string|null, reason: string, operation_id: string|null, log_path: string|null, summary: string|null, verify_repair?: string, reverify_cancelled?: boolean }} HoldInput
+   * @typedef {{ head_sha: string, base_sha: string|null, reason: string, operation_id: string|null, log_path: string|null, summary: string|null, verify_repair?: string, reverify_cancelled?: boolean, rerun?: boolean }} HoldInput
+   * `rerun` renews the hold of a root that is out of the queue, paused ones
+   * included.
    */
+
+  /**
+   * Send the one `⏸️ 머지 보류` push of a hold. Fire-and-forget: the hold is
+   * already written.
+   *
+   * @param {string} root_bead_id
+   * @param {any} intent
+   * @param {any} hold
+   */
+  function pushHold(root_bead_id, intent, hold) {
+    if (typeof failure_notify?.hold !== 'function') {
+      return;
+    }
+    try {
+      Promise.resolve(
+        failure_notify.hold({
+          bead_id: root_bead_id,
+          failure_class: PRE_MERGE_HOLD_NOTIFY_LABEL,
+          reason: hold.reason,
+          reason_detail: hold.summary,
+          next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
+          pr_url: intent.subject.pr_url,
+          repo: deps.repo ?? null
+        })
+      ).catch((err) => log('hold notify failed for %s: %o', root_bead_id, err));
+    } catch (err) {
+      log('hold notify failed for %s: %o', root_bead_id, err);
+    }
+  }
 
   /**
    * Write one verify-failure hold and, the first time for its head, announce
    * it: one timeline line, one Bead comment, one `⏸️ 머지 보류` push and the
    * conversation (UI-gske §3.5). Every hold goes through here — a gate
    * verdict and each end of a red-base wait alike — so the hold-entry
-   * announcement stays exactly what it was (UI-ty6k §3, `first_hold`).
+   * announcement stays exactly what it was (UI-ty6k §3, `first_hold`). The same
+   * head held again by a check a person ran again gets the push alone.
    *
    * @param {string} root_bead_id
    * @param {HoldInput} input
@@ -3755,9 +3865,21 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     const head_sha = input.head_sha;
-    const first_hold = !current.hold || current.hold.head_sha !== head_sha;
+    const no_seat = input.reason === SEAT_WAIT_EXPIRED;
+    // A hold without a seat announced no failure, so the first real one on the
+    // same head still has to.
+    const first_hold =
+      !current.hold ||
+      current.hold.head_sha !== head_sha ||
+      current.hold.comment_at === null;
     const at = now();
-    const operation_id = input.operation_id;
+    // A check a person ran again can fail while the root waits elsewhere. The
+    // hold names that last run, so it is not announced apart from this one. A
+    // Worker that decides for itself tells nobody and counts its own runs.
+    const rerun_id = current.worker_decision
+      ? null
+      : failedPersonRerun(queue.repo_operations ?? {}, input.operation_id);
+    const operation_id = rerun_id ?? input.operation_id;
     const hold = {
       class: /** @type {const} */ ('pre_merge_hold'),
       cause: /** @type {const} */ ('verify_failure'),
@@ -3768,24 +3890,31 @@ export function createCompletionActionDriver(deps) {
           : queue.repo_operations?.[operation_id]?.failure?.summary) ??
         input.summary,
       operation_id,
-      log_path: input.log_path,
+      log_path: rerun_id
+        ? queue.repo_operations[rerun_id].log_path
+        : input.log_path,
       head_sha,
       base_sha: input.base_sha,
       ...(input.verify_repair ? { verify_repair: input.verify_repair } : {}),
       at,
-      comment_at: first_hold ? at : current.hold.comment_at
+      comment_at: !first_hold ? current.hold.comment_at : no_seat ? null : at
     };
     const written = deps.store.holdCompletionIntent(deps.workspace, {
       root_bead_id,
       hold,
       repair_attempt_id,
-      reverify_cancelled: input.reverify_cancelled
+      reverify_cancelled: input.reverify_cancelled,
+      rerun: input.rerun
     });
     if (!written.ok) {
       return;
     }
     followup_pass_checked.delete(root_bead_id);
     notify();
+    if (no_seat) {
+      // The held operation wrote its line and sent its one notice.
+      return;
+    }
     if (current.worker_decision) {
       if (current.hold?.operation_id !== operation_id) {
         recordTimeline(
@@ -3808,6 +3937,23 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (!first_hold) {
+      if (
+        personRanAgain(
+          queue.repo_operations ?? {},
+          current.hold.operation_id,
+          operation_id
+        )
+      ) {
+        // What a person asked for stopped again (UI-n22x). The hold names this
+        // run from now on, so the next look at it says nothing.
+        recordTimeline(
+          root_bead_id,
+          'merge_step',
+          `hold-rerun:${operation_id}`,
+          `머지 보류 — 다시 실행한 검증 실패 · ${hold.reason}`
+        );
+        pushHold(root_bead_id, current, hold);
+      }
       return;
     }
     recordTimeline(
@@ -3820,30 +3966,75 @@ export function createCompletionActionDriver(deps) {
       root_bead_id,
       completionHoldComment(current, queue, hold)
     );
-    if (typeof failure_notify?.hold === 'function') {
-      try {
-        Promise.resolve(
-          failure_notify.hold({
-            bead_id: root_bead_id,
-            failure_class: PRE_MERGE_HOLD_NOTIFY_LABEL,
-            reason: hold.reason,
-            reason_detail: hold.summary,
-            next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
-            pr_url: current.subject.pr_url,
-            repo: deps.repo ?? null
-          })
-        ).catch((err) =>
-          log('hold notify failed for %s: %o', root_bead_id, err)
-        );
-      } catch (err) {
-        log('hold notify failed for %s: %o', root_bead_id, err);
-      }
-    }
+    pushHold(root_bead_id, current, hold);
     if (hold.cause === 'verify_failure') {
       launchHoldReturn(root_bead_id).catch((err) => {
         log('hold conversation launch failed for %s: %o', root_bead_id, err);
       });
     }
+  }
+
+  /**
+   * Hold a root again on the failed check a person had asked for (UI-n22x). The
+   * root left the merge queue with its first hold, so no gate looks at it and
+   * only the operation says that the rerun is over.
+   *
+   * @param {string} root_bead_id
+   */
+  function holdFailedRerun(root_bead_id) {
+    const queue = deps.store.snapshot(deps.workspace);
+    const intent = queue.completion_intents[root_bead_id];
+    const operation_id = failedPersonRerun(
+      queue.repo_operations,
+      intent?.hold?.operation_id
+    );
+    const operation = operation_id && queue.repo_operations[operation_id];
+    if (
+      !operation ||
+      !operation.verify_head_shas.includes(intent.hold.head_sha)
+    ) {
+      return;
+    }
+    writeHold(root_bead_id, {
+      head_sha: intent.hold.head_sha,
+      base_sha: operation.effective_base_sha,
+      reason: operation.failure?.code || 'verify_failed',
+      operation_id,
+      log_path: operation.log_path,
+      summary: null,
+      rerun: true
+    });
+  }
+
+  /**
+   * Let a held commit go once the check a person asked for again passed
+   * (UI-n22x). Nothing is granted with it: the ordinary enrollment brings the
+   * root back while merging is on, and the merge gate judges it from the start.
+   *
+   * @param {string} root_bead_id
+   */
+  function releasePassedRerun(root_bead_id) {
+    const { completion_intents, repo_operations } = deps.store.snapshot(
+      deps.workspace
+    );
+    const hold = completion_intents[root_bead_id]?.hold;
+    const operation_id = passedPersonRerun(repo_operations, hold);
+    if (
+      operation_id === null ||
+      !deps.store.releaseCompletionHold(deps.workspace, {
+        root_bead_id,
+        head_sha: hold.head_sha
+      }).ok
+    ) {
+      return;
+    }
+    recordTimeline(
+      root_bead_id,
+      'merge_step',
+      `hold-release:${operation_id}`,
+      '머지 보류 해제 — 다시 실행한 검증 통과'
+    );
+    notify();
   }
 
   /**
@@ -3858,6 +4049,19 @@ export function createCompletionActionDriver(deps) {
       : intent?.hold;
     if (hold && reverifyAuthority(queue, root_bead_id)) {
       writeHold(root_bead_id, { ...hold, reason, reverify_cancelled: true });
+    }
+  }
+
+  /**
+   * Take the root of a held PR out of the queue (UI-yvny §1), in a phase
+   * enrollment brings back.
+   *
+   * @param {string} root_bead_id
+   */
+  function leaveQueue(root_bead_id) {
+    endGithubWait(root_bead_id);
+    if (deps.store.leaveMergeQueue(deps.workspace, root_bead_id).ok) {
+      notify();
     }
   }
 
@@ -3886,25 +4090,7 @@ export function createCompletionActionDriver(deps) {
       root_bead_id,
       completionHoldComment(current, queue, hold)
     );
-    if (typeof failure_notify?.hold === 'function') {
-      try {
-        Promise.resolve(
-          failure_notify.hold({
-            bead_id: root_bead_id,
-            failure_class: PRE_MERGE_HOLD_NOTIFY_LABEL,
-            reason: hold.reason,
-            reason_detail: hold.summary,
-            next_action: '수정 커밋 push(자동 재검증) 또는 [세션에서 이어가기]',
-            pr_url: current.subject.pr_url,
-            repo: deps.repo ?? null
-          })
-        ).catch((err) =>
-          log('hold exit notify failed for %s: %o', root_bead_id, err)
-        );
-      } catch (err) {
-        log('hold exit notify failed for %s: %o', root_bead_id, err);
-      }
-    }
+    pushHold(root_bead_id, current, hold);
     launchHoldReturn(root_bead_id).catch((err) => {
       log('hold return launch failed for %s: %o', root_bead_id, err);
     });
@@ -3922,9 +4108,11 @@ export function createCompletionActionDriver(deps) {
    */
   async function launchHoldReturn(root_bead_id) {
     const queue = deps.store.snapshot(deps.workspace);
+    const intent = queue.completion_intents[root_bead_id];
     if (
-      queue.completion_intents[root_bead_id]?.worker_decision &&
-      !verificationStop(queue, root_bead_id)
+      // A conversation has no failure to look at, and may not submit the check.
+      intent?.hold?.reason === SEAT_WAIT_EXPIRED ||
+      (intent?.worker_decision && !verificationStop(queue, root_bead_id))
     ) {
       return;
     }
@@ -4384,6 +4572,11 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     const plain = holdFromFact(intent, fact);
+    if (fact.failure_key?.reason === SEAT_WAIT_EXPIRED) {
+      // Nothing ran, so there is neither a failure to repair nor a red base.
+      writeHold(root_bead_id, { ...plain, reason: SEAT_WAIT_EXPIRED });
+      return;
+    }
     if (intent.followup_wait?.recheck) {
       writeHold(root_bead_id, plain);
       return;
@@ -4522,7 +4715,9 @@ export function createCompletionActionDriver(deps) {
         wait.head_sha,
         {
           state: 'failed',
-          reason: 'repo_operation_cancelled'
+          reason: heldForSeat(operation)
+            ? SEAT_WAIT_EXPIRED
+            : 'repo_operation_cancelled'
         },
         null
       );
@@ -5319,6 +5514,17 @@ export function createCompletionActionDriver(deps) {
       }
       intent = current;
     }
+    if (action.kind === 'announce_end') {
+      const end = intent.terminal_reason;
+      terminalize(
+        root_bead_id,
+        end.reason,
+        end.stage,
+        end.failure_key,
+        end.evidence
+      );
+      return;
+    }
     if (
       deps.store
         .snapshot(deps.workspace)
@@ -5333,9 +5539,29 @@ export function createCompletionActionDriver(deps) {
       cancelReverify(root_bead_id, action.reason ?? AUTO_REVERIFY_CANCELLED);
       return;
     }
+    if (action.kind === 'hold_rerun') {
+      holdFailedRerun(root_bead_id);
+      return;
+    }
+    if (action.kind === 'hold_release') {
+      releasePassedRerun(root_bead_id);
+      return;
+    }
     const fact = action.fact || facts.get(root_bead_id) || { state: 'waiting' };
     if (action.kind === 'github_wait') {
       holdRootOnGithub(root_bead_id, fact, intent?.subject?.head_sha);
+      return;
+    }
+    if (action.kind === 'leave_queue') {
+      leaveQueue(root_bead_id);
+      return;
+    }
+    if (action.kind === 'end_retries') {
+      terminalize(
+        root_bead_id,
+        action.reason ?? 'retry_exhausted',
+        'merge_subject'
+      );
       return;
     }
     // A gate verdict that reached GitHub ends the connection wait (UI-aui8
@@ -5757,6 +5983,99 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
+   * @param {any} queue
+   * @param {string} root_bead_id
+   * @returns {import('./queue-store.js').MergeAuthority|null}
+   */
+  function queuedAuthority(queue, root_bead_id) {
+    return (
+      queue.merge_queue?.find(
+        (/** @type {any} */ entry) => entry.bead_id === root_bead_id
+      )?.authority ?? null
+    );
+  }
+
+  /**
+   * Count one refused round against the root's deadline for its commit, and
+   * end the root once that is over (UI-yvny §4). The gate a refused root goes
+   * back to can pass every time, so the end cannot come from there.
+   *
+   * @param {string} root_bead_id
+   * @param {any} result
+   * @param {boolean} moved - The candidate moved under the merge, which is
+   * gated again at once and has its own limit.
+   * @returns {boolean} Whether the root ended.
+   */
+  function endedByRefusal(root_bead_id, result, moved) {
+    const reason = result?.reason || 'completion_merge_failed';
+    const { exhausted } = deps.store.noteMergeRefusal(deps.workspace, {
+      root_bead_id,
+      reason,
+      next_at: moved ? now() : now() + MERGE_RETRY_ROUND_MS
+    });
+    if (exhausted) {
+      terminalize(
+        root_bead_id,
+        `retry_exhausted:${reason}`,
+        'merge_subject',
+        null,
+        result
+      );
+    }
+    return exhausted;
+  }
+
+  /**
+   * Settle a merge no further round can help: one the shared turn has no write
+   * left for, and one already sent whose outcome is still open.
+   *
+   * @param {string} root_bead_id
+   * @param {any} intent - The root as the merge turn left it.
+   * @param {any} result
+   * @returns {boolean} Whether nothing is left to judge for this result.
+   */
+  function settledWithoutRound(root_bead_id, intent, result) {
+    const reason = result?.reason;
+    // The shared turn has no write left for this commit, so every further
+    // round would end the same way.
+    if (reason === 'landing_write_exhausted') {
+      terminalize(
+        root_bead_id,
+        `retry_exhausted:${reason}`,
+        'merge_subject',
+        null,
+        result
+      );
+      return true;
+    }
+    // Whoever confirms the outcome settles the root, so nothing is judged
+    // before that. A closed PR has its own end, below.
+    const queue = deps.store.snapshot(deps.workspace);
+    if (
+      reason !== 'pr_closed_unmerged' &&
+      mergeOutcomeOpen(queue, intent.subject.pr_url)
+    ) {
+      if (intent.phase !== 'gating') {
+        deps.store.setCompletionSubject(deps.workspace, {
+          root_bead_id,
+          phase: 'gating',
+          subject: intent.subject
+        });
+      }
+      // A person's merge had its one turn; its request stays open with the
+      // send. Any other row keeps its place, behind those that can go on.
+      if (queuedAuthority(queue, root_bead_id)?.direct) {
+        deps.store.leaveMergeQueue(deps.workspace, root_bead_id);
+      } else {
+        deps.store.yieldMergeTurn(deps.workspace, root_bead_id);
+      }
+      notify();
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * @param {string} root_bead_id
    * @param {string} subject_bead_id
    * @param {any} result
@@ -5771,6 +6090,15 @@ export function createCompletionActionDriver(deps) {
       return;
     }
     if (result?.reason === 'resolution_timeout') {
+      return;
+    }
+    // The confirmation that the merge did not land already ended this root in
+    // the queue (UI-yvny §4); the reconciliation this wakes announces it.
+    if (
+      intent.phase === 'needs_human' &&
+      String(result?.reason).startsWith('retry_exhausted:')
+    ) {
+      notify();
       return;
     }
     // A merge turn that could not reach GitHub settles nothing (UI-aui8
@@ -5791,6 +6119,28 @@ export function createCompletionActionDriver(deps) {
         result
       );
       return;
+    }
+    // A person's merge refused before its command was sent ends with that
+    // refusal (UI-yvny §4). Its row would otherwise stay queued under a root
+    // that is back in `gating`, where nothing takes it up again.
+    const authority = queuedAuthority(queue, root_bead_id);
+    if (
+      authority?.direct &&
+      result?.action === 'refused' &&
+      !queue.merge_sends?.[authority.direct.pr_url] &&
+      queue.direct_merges?.[root_bead_id]?.state !== 'calling'
+    ) {
+      const ended = deps.store.recordDirectMerge(
+        deps.workspace,
+        authority,
+        'refused',
+        null,
+        result.reason ?? 'refused'
+      );
+      if (ended.ok) {
+        queue = ended.queue;
+        intent = queue.completion_intents[root_bead_id];
+      }
     }
     const merged =
       result &&
@@ -5836,23 +6186,38 @@ export function createCompletionActionDriver(deps) {
       queue = consumed.queue;
       intent = queue.completion_intents[root_bead_id];
     }
+    if (isPrHoldReason(result?.reason)) {
+      leaveQueue(root_bead_id);
+      return;
+    }
+    // The deadline of the commit ran out in this round, before its send.
+    if (String(result?.reason).startsWith('retry_exhausted:')) {
+      terminalize(root_bead_id, result.reason, 'merge_subject', null, result);
+      return;
+    }
     // Fetching the gate again after yielding the turn only sees a deferred
-    // check. Preserve the exact failure that the merge driver observed.
-    if (intent.worker_decision && result?.action === 'verify_blocked') {
-      const id = result.verify_operation_id;
-      const op = id && queue.repo_operations[id];
+    // check. Preserve the exact failure that the merge driver observed, and a
+    // check without a seat for every root: it waits for a person.
+    const id = result?.verify_operation_id;
+    const op = id && queue.repo_operations[id];
+    if (
+      result?.action === 'verify_blocked' &&
+      (intent.worker_decision || heldForSeat(op))
+    ) {
       if (
         op?.kind === 'verify' &&
         op.verify_stage === 'pre_merge' &&
         op.source === 'automatic' &&
-        op.state === 'failed' &&
+        (op.state === 'failed' || heldForSeat(op)) &&
         op.target_sha === intent.subject.head_sha &&
         result.head_sha === op.target_sha &&
         op.pr_verifications?.[root_bead_id]?.pr_url === intent.subject.pr_url &&
         op.target_base === intent.target_base &&
         !op.superseded_by
       ) {
-        const reason = op.failure?.code || 'verify_failed';
+        const reason = heldForSeat(op)
+          ? SEAT_WAIT_EXPIRED
+          : op.failure?.code || 'verify_failed';
         await onAction(
           root_bead_id,
           {
@@ -5872,7 +6237,9 @@ export function createCompletionActionDriver(deps) {
           },
           intent
         );
-      } else {
+        return;
+      }
+      if (intent.worker_decision) {
         writeHold(root_bead_id, {
           head_sha: intent.subject.head_sha,
           base_sha: intent.subject.base_sha,
@@ -5882,8 +6249,8 @@ export function createCompletionActionDriver(deps) {
           summary: null,
           reverify_cancelled: true
         });
+        return;
       }
-      return;
     }
     if (reverifyAuthority(queue, root_bead_id)) {
       if (merged) {
@@ -5988,6 +6355,17 @@ export function createCompletionActionDriver(deps) {
       settleFailure(root_bead_id, result.reason, 'conflict_resolution');
       return;
     }
+    if (settledWithoutRound(root_bead_id, intent, result)) {
+      return;
+    }
+    // A failed verification, a review and the shared spec each have a wait of
+    // their own, which the gate finds.
+    const waits =
+      result?.action !== 'refused' ||
+      classifyCompletionFailure(result.reason).class === 'metadata_watch';
+    if (!waits && endedByRefusal(root_bead_id, result, moved)) {
+      return;
+    }
     let gated;
     try {
       gated = await deps.prActions.completionGate(subject_bead_id, 'root');
@@ -5995,6 +6373,15 @@ export function createCompletionActionDriver(deps) {
       gated = null;
     }
     if (gated?.ok === true) {
+      // It found none, so the next round starts from the same place and this
+      // refusal counts like any other.
+      if (
+        waits &&
+        gated.verdict?.enabled === true &&
+        endedByRefusal(root_bead_id, result, moved)
+      ) {
+        return;
+      }
       deps.store.setCompletionSubject(deps.workspace, {
         root_bead_id,
         phase: 'gating',

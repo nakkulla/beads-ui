@@ -12,9 +12,14 @@
 import { html } from 'lit-html';
 import { ifDefined } from 'lit-html/directives/if-defined.js';
 import { live } from 'lit-html/directives/live.js';
+import {
+  FAILURE_SENTENCES,
+  SEAT_WAIT_EXPIRED
+} from '../../utils/failure-sentences.js';
 import { deployHoldLabel } from '../../utils/quickfix-resume-kind.js';
 import { formatTimestampLocal } from '../../utils/relative-time.js';
 import { showToast } from '../../utils/toast.js';
+import { createQueueSwitch } from '../settings-dialog/queue-switch.js';
 import {
   hasRevision,
   lostReply
@@ -126,95 +131,45 @@ const RUN_STATES = {
   cancelled: '취소'
 };
 
+/** @param {any} op */
+function heldForSeat(op) {
+  return op?.cancellation_reason === SEAT_WAIT_EXPIRED;
+}
+
+/**
+ * The word for how one operation or request ended.
+ *
+ * @param {{op?:any,state:string}} row
+ */
+function endWord({ op, state }) {
+  return heldForSeat(op)
+    ? FAILURE_SENTENCES[SEAT_WAIT_EXPIRED]
+    : RUN_STATES[state];
+}
+
 /**
  * @param {{transport?: (type:any,payload:any)=>Promise<any>, adopt:(root:string,queue:any)=>void, render:()=>void, pending?:Set<string>, canEdit?:(root:string)=>boolean}} options
  */
 export function createAutoResolveControl(options) {
-  /** @type {Set<string>} */
-  const pending = options.pending || new Set();
-  // A settings readback is partial. Never replace a subscription with it.
-  /** @type {Map<string,{revision:number,repo_ops_auto_resolve:boolean}>} */
-  const readbacks = new Map();
-
-  /**
-   * @param {string} root_dir
-   * @param {number} expected_revision
-   * @param {boolean} enabled
-   */
-  async function save(root_dir, expected_revision, enabled) {
-    if (!options.transport || pending.has(root_dir)) {
-      return;
-    }
-    pending.add(root_dir);
-    options.render();
-    try {
-      const response = await options
-        .transport('worker-queue-set-repo-ops-auto-resolve', {
-          root_dir,
-          expected_revision,
-          enabled
-        })
-        .catch((error) => {
-          if (!lostReply(error)) {
-            throw error;
-          }
-          return null;
-        });
-      if (response?.queue) {
-        options.adopt(root_dir, response.queue);
-        if (!response.applied) {
-          showToast('설정을 저장하지 못해 최신값을 불러왔습니다.', 'error');
-        }
-        return;
-      }
-      let settings = response?.queue_settings;
-      if (!settings) {
-        const result = await options.transport('get-session-defaults', {
-          root_dir,
-          with_queue: true,
-          with_revision: true
-        });
-        if (result?.root_dir === root_dir) {
-          settings = result.queue_settings;
-        }
-      }
-      if (
-        !hasRevision(settings) ||
-        settings.revision < expected_revision ||
-        typeof settings.repo_ops_auto_resolve !== 'boolean'
-      ) {
-        showToast('저장 결과 미확인 · 최신값을 확인하세요.', 'error');
-        return;
-      }
-      readbacks.set(root_dir, {
-        revision: settings.revision,
-        repo_ops_auto_resolve: settings.repo_ops_auto_resolve
-      });
-      if (settings.repo_ops_auto_resolve !== enabled) {
-        showToast('설정 변경이 확인되지 않아 최신값을 표시합니다.', 'error');
-      }
-    } catch {
-      showToast('자동 해소 세션 설정을 확인하지 못했습니다.', 'error');
-    } finally {
-      pending.delete(root_dir);
-      options.render();
-    }
-  }
+  const auto_resolve = createQueueSwitch({
+    ...options,
+    type: 'worker-queue-set-repo-ops-auto-resolve',
+    field: 'repo_ops_auto_resolve',
+    failed: '자동 해소 세션 설정을 확인하지 못했습니다.'
+  });
 
   /**
    * @param {string} root_dir
    * @param {any} queue
    */
   return function autoResolveTemplate(root_dir, queue) {
-    const readback = readbacks.get(root_dir);
-    const current =
-      readback && readback.revision > queue.revision ? readback : queue;
+    const current = auto_resolve.current(root_dir, queue);
     const disabled =
       !root_dir ||
       !options.transport ||
       !hasRevision(queue) ||
       options.canEdit?.(root_dir) === false ||
-      pending.has(root_dir);
+      auto_resolve.busy(root_dir);
     return html`<p class="ui-notice">
       <label class="worker-repo-drawer__hint">
         <input
@@ -224,7 +179,7 @@ export function createAutoResolveControl(options) {
           ?disabled=${disabled}
           @change=${(/** @type {Event} */ event) => {
             if (!disabled) {
-              void save(
+              void auto_resolve.save(
                 root_dir,
                 current.revision,
                 /** @type {HTMLInputElement} */ (event.target).checked
@@ -783,6 +738,15 @@ export function createRepoOpsSettings(options) {
         const reason = wait?.reason || op?.hold_reason || request?.reason;
         const terminal = ['failed', 'succeeded', 'cancelled'].includes(state);
         const running = state === 'running';
+        // The row of its PR shows any other verify that never got a seat. Only
+        // this list can show one a person asked for, until they ask again.
+        const no_seat =
+          heldForSeat(op) &&
+          op.source === 'manual' &&
+          !operations.some(
+            (other) =>
+              other.source === 'manual' && other.requested_at > op.requested_at
+          );
         const cancel_ids = op ? op.cancel_bead_ids : request?.cancel_bead_ids;
         return {
           kind,
@@ -793,7 +757,7 @@ export function createRepoOpsSettings(options) {
           reason,
           terminal,
           running,
-          held: !terminal && !running && position === null,
+          held: no_seat || (!terminal && !running && position === null),
           removable:
             ['queued', 'retry_pending'].includes(state) &&
             Array.isArray(cancel_ids),
@@ -1410,7 +1374,7 @@ export function createRepoOpsSettings(options) {
     const status =
       state === 'condition_wait'
         ? '조건 대기 ' + providerClock(op.next_retry_at)
-        : RUN_STATES[state] || '결과 미확인';
+        : endWord(row) || '결과 미확인';
     const detail =
       op?.execution_hold === 'deployment_unconfirmed'
         ? op.hold_reason?.startsWith('cancelled:')
@@ -1430,7 +1394,9 @@ export function createRepoOpsSettings(options) {
       <div class="worker-repo-ops__vd-line">
         <strong
           >${held
-            ? '보류 · 순번 미정 · '
+            ? heldForSeat(op)
+              ? '보류 · '
+              : '보류 · 순번 미정 · '
             : position
               ? position + '번 · '
               : ''}${status}</strong
@@ -1488,7 +1454,7 @@ export function createRepoOpsSettings(options) {
       (monitor ? row.request?.finished_at : null) ??
       row.requested_at;
     const history = rows
-      .filter((row) => row.terminal)
+      .filter((row) => row.terminal && !row.held)
       .sort((a, b) => endTime(b) - endTime(a));
     const label = kind === 'verify' ? '검증' : '배포';
     return { rows, running, waiting, held, history, label };
@@ -1510,6 +1476,7 @@ export function createRepoOpsSettings(options) {
         return [];
       }
       const latest = history[0]?.state;
+      const result = history.length ? endWord(history[0]) : '';
       return [
         {
           label,
@@ -1517,7 +1484,7 @@ export function createRepoOpsSettings(options) {
           running: running.length,
           waiting: waiting.length,
           latest,
-          result: latest ? RUN_STATES[latest] : ''
+          result
         }
       ];
     });
@@ -1560,8 +1527,7 @@ export function createRepoOpsSettings(options) {
                 ? verifyRunButton(workspace)
                 : deployRunButton(workspace)}
         <span
-          >최근 ${last ? RUN_STATES[last.state] : '기록 없음'}
-          ${target?.slice(0, 8)}
+          >최근 ${last ? endWord(last) : '기록 없음'} ${target?.slice(0, 8)}
           ${Number.isFinite(end)
             ? new Date(end).toLocaleString('ko-KR')
             : ''}</span

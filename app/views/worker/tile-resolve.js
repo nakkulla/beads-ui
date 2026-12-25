@@ -4,6 +4,7 @@ import {
   isResolveWindow
 } from '../../protocol.js';
 import { coerceTimestampMs } from '../../utils/relative-time.js';
+import { conversationHoldsOutcome } from '../../utils/stopped-cleanup.js';
 import { isWorkerIneligible } from '../../utils/worker-eligibility.js';
 
 /** @typedef {{operation:Record<string,any>,focus:boolean,disabled:boolean,session:string}} DeployActions */
@@ -105,6 +106,30 @@ export function specAuthoringFields(targets, item) {
           ? (target.interactive_session ?? null)
           : null
     }))
+  };
+}
+
+/**
+ * Project the small prerequisites a person has to queue (UI-ntsg §4) once for
+ * all card variants and both tabs: which of this card's own prerequisites are
+ * left out, and which work waits for this card to be queued.
+ *
+ * @param {import('../../../server/worker/spec-authoring.js').DirectPlacement[]} targets
+ * @param {{ id: string, root_dir: string }} item
+ * @returns {{ unplaced_prerequisites?: string[], placement_waiters?: string[] }}
+ */
+export function directPlacementFields(targets, item) {
+  const self = targets.find(
+    (target) => target.bead_id === item.id && target.root_dir === item.root_dir
+  );
+  const others = targets.filter((target) => target !== self);
+  return {
+    ...(others.length > 0
+      ? { unplaced_prerequisites: others.map((target) => target.bead_id) }
+      : {}),
+    ...(self
+      ? { placement_waiters: self.originals.map((entry) => entry.bead_id) }
+      : {})
   };
 }
 
@@ -414,10 +439,8 @@ export function waitResolutionLine(reason, interactive_sessions) {
 }
 
 /**
- * Whether a conversation still carries a decided outcome (UI-nuwy §3.4-§3.5,
- * UI-18a5 §3.4): a handoff reservation or a takeover, of any kind. It holds
- * while the window closes too — until the reconcile pass settles the record,
- * a reopened conversation or a second Worker exit would race that outcome.
+ * Whether any conversation of the row still carries a decided outcome
+ * ({@link conversationHoldsOutcome}).
  *
  * @param {any[]|null|undefined} interactive_sessions
  * @returns {boolean}
@@ -425,17 +448,6 @@ export function waitResolutionLine(reason, interactive_sessions) {
 function holdsConversationOutcome(interactive_sessions) {
   return (Array.isArray(interactive_sessions) ? interactive_sessions : []).some(
     conversationHoldsOutcome
-  );
-}
-
-/** @param {any} view */
-function conversationHoldsOutcome(view) {
-  return (
-    view?.settled_by !== 'merged' &&
-    view?.settled_by !== 'forced' &&
-    !!view?.conversation &&
-    (!!view.conversation.handoff ||
-      view.conversation.result?.kind === 'takeover')
   );
 }
 

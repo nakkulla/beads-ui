@@ -1106,7 +1106,7 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
     ]).toEqual(['2', '1', 'main', true, true]);
   });
 
-  test('orders the groups as 동시 실행, main 동기화, 옆 창, 저장소 작업, 저장만 된 값', async () => {
+  test('orders the groups as 동시 실행, main 동기화, 옆 창, 작업 중 생긴 선행·후속, 저장소 작업, 저장만 된 값', async () => {
     const { root } = await openRepoTab({
       transport: kvTransport({ workflow_mode: 'fast_track' })
     });
@@ -1122,6 +1122,7 @@ describe('createSettingsDialog 저장소 tab (UI-f2sy §7, UI-32oq §4.5)', () =
       '동시 실행',
       'main 동기화',
       '옆 창',
+      '작업 중 생긴 선행·후속',
       '저장소 작업',
       '저장만 된 값'
     ]);

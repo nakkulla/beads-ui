@@ -5,22 +5,23 @@
  * What a repository owns beyond its execution profile lives here, in this
  * order: the concurrency cap, serial-lane count and declared base; `main 동기화`
  * (the `base_sync_accept_local_commits` session default); `옆 창` (the
- * `side_agent` session default); automatic placement of authoring windows;
- * the repo-operation
- * declaration block the Worker tab draws inline, with the button that opens the
- * same timeline drawer the monitor badge opens; and a stored `workflow_mode`
- * that no screen edits any more,
- * drawn read-only with `지우기` only while one is stored.
+ * `side_agent` session default); `작업 중 생긴 선행·후속` (opening their spec
+ * windows, placing what those windows finished, and placing the small ones);
+ * the repo-operation declaration block the Worker tab draws inline, with the
+ * button that opens the same timeline drawer the monitor badge opens; and a
+ * stored `workflow_mode` that no screen edits any more, drawn read-only with
+ * `지우기` only while one is stored.
  *
  * The queue material is that repository's monitor pipeline entry. A repository
  * whose entry is absent still has its `workspaces_state` row, so only the two
- * concurrency controls are drawn for it (fail-quiet): the declaration, the base
- * and the timeline need the entry's `workspace_info`, `declared_base` and
- * `repo_operations`. The session-default material is this pane's own
- * `get-session-defaults` read.
+ * concurrency controls and the spec window switch are drawn for it
+ * (fail-quiet): the declaration, the base and the timeline need the entry's
+ * `workspace_info`, `declared_base` and `repo_operations`. The session-default
+ * material is this pane's own `get-session-defaults` read.
  *
  * Every mutation carries this repository's `root_dir`; a queue CAS conflict is
- * retried once on the revision the server answered with, and a session-default
+ * retried once on the revision the server answered with, except for the spec
+ * window switch, which shows the latest value instead; and a session-default
  * write sends the one key it changes so it never clobbers another surface's.
  */
 import { html, render } from 'lit-html';
@@ -29,6 +30,7 @@ import { errorText } from '../../utils/error-text.js';
 import { showToast } from '../../utils/toast.js';
 import { createRepoOpsLogViewer } from '../worker/repo-ops-log-viewer.js';
 import { createRepoOpsSettings } from '../worker/repo-ops-settings.js';
+import { createQueueSwitch } from './queue-switch.js';
 import {
   confirmedRevision,
   hasRevision,
@@ -48,7 +50,14 @@ const BASE_SYNC_KEY = 'base_sync_accept_local_commits';
 /** The session-default key the `옆 창` row writes (a contract enum). */
 const SIDE_AGENT_KEY = 'side_agent';
 
+/** Placing what an automatically opened spec window finished (absent is on). */
 const AUTHORING_PLACEMENT_KEY = 'authoring_auto_placement';
+
+/** Placing small prerequisites and follow-ups (absent is on). */
+const FOLLOWUP_PLACEMENT_KEY = 'followup_auto_placement';
+
+/** What applies now for opening spec windows; the queue carries it. */
+const AUTHORING_OPEN_FIELD = 'spec_authoring_auto_open_effective';
 
 /**
  * Stored session defaults no screen edits any more (UI-32oq §4.5), in display
@@ -187,12 +196,13 @@ export function createRepoPane(host, options) {
   }
 
   /**
-   * The newest queue facts for the two concurrency controls. A mutation reply
-   * wins only while it is not older than what the monitor pushed since.
+   * The newest queue facts. A mutation reply wins only while it is not older
+   * than what the monitor pushed since.
    *
+   * @param {string} [field] - Take only a source that reports this boolean.
    * @returns {any}
    */
-  function freshestQueue() {
+  function freshestQueue(field) {
     /** @type {any} */
     let best = null;
     for (const candidate of [
@@ -202,6 +212,7 @@ export function createRepoPane(host, options) {
     ]) {
       if (
         isRecord(candidate) &&
+        (field === undefined || typeof candidate[field] === 'boolean') &&
         (best === null || revisionOf(candidate) > revisionOf(best))
       ) {
         best = candidate;
@@ -321,6 +332,25 @@ export function createRepoPane(host, options) {
     }
     doRender();
   }
+
+  const authoring_open = createQueueSwitch({
+    type: 'worker-queue-set-spec-authoring-auto-open',
+    field: AUTHORING_OPEN_FIELD,
+    failed: '스펙 작성 창 자동 열기 설정을 확인하지 못했습니다.',
+    transport: (type, payload) =>
+      destroyed ? Promise.resolve(null) : options.transport(type, payload),
+    adopt: (_root, queue) => {
+      if (!destroyed && revisionOf(queue) >= revisionOf(freshestQueue())) {
+        options.onQueueAdopt(queue);
+      }
+    },
+    render: () => doRender(),
+    report: (message) => {
+      if (!destroyed) {
+        notify(message);
+      }
+    }
+  });
 
   const log_viewer = createRepoOpsLogViewer({ parent: host });
 
@@ -546,35 +576,31 @@ export function createRepoPane(host, options) {
     </section>`;
   }
 
-  function authoringPlacementGroup() {
-    if (session_values === null) {
-      return '';
-    }
-    const on = session_values[AUTHORING_PLACEMENT_KEY] !== false;
-    return html`<section
-      class="settings-dialog__group"
-      data-seam="authoring-auto-placement"
-    >
+  /**
+   * One 켜짐/꺼짐 switch and the line that says what each side does.
+   *
+   * @param {{ seam: string, label: string, hint: string, on: boolean, disabled?: boolean, onPick: (value: boolean) => void }} input
+   * @returns {import('lit-html').TemplateResult}
+   */
+  function switchTemplate(input) {
+    return html`<div data-seam=${input.seam}>
       <div class="settings-dialog__row">
-        <span class="settings-dialog__row-label">자동 작성 창 배치</span>
+        <span class="settings-dialog__row-label">${input.label}</span>
         <span class="settings-dialog__controls">
           <span
             class="settings-dialog__seg"
             role="group"
-            aria-label="자동 작성 창 배치"
+            aria-label=${input.label}
           >
             ${[true, false].map(
               (value) =>
                 html`<button
                   type="button"
-                  class=${on === value ? 'op-btn is-active' : 'op-btn'}
+                  class=${input.on === value ? 'op-btn is-active' : 'op-btn'}
                   data-value=${String(value)}
-                  aria-pressed=${String(on === value)}
-                  @click=${() =>
-                    writeSessionKey(
-                      AUTHORING_PLACEMENT_KEY,
-                      value ? null : false
-                    )}
+                  aria-pressed=${String(input.on === value)}
+                  ?disabled=${input.disabled === true}
+                  @click=${() => input.onPick(value)}
                 >
                   ${value ? '켜짐' : '꺼짐'}
                 </button>`
@@ -582,10 +608,89 @@ export function createRepoPane(host, options) {
           </span>
         </span>
       </div>
-      <div class="settings-dialog__hint">
-        자동으로 열린 스펙 작성 창에서 리뷰가 끝나면 Worker에 바로 배치합니다.
-        끄면 배치할지 묻습니다. 이미 대기열에 오른 항목은 그대로입니다.
-      </div>
+      <p class="settings-dialog__hint-block">${input.hint}</p>
+    </div>`;
+  }
+
+  /**
+   * A switch over one session default whose absence means on, so turning it
+   * on deletes the key.
+   *
+   * @param {{ seam: string, key: string, label: string, hint: string }} input
+   * @returns {import('lit-html').TemplateResult|string}
+   */
+  function placementSwitch(input) {
+    return session_values === null
+      ? ''
+      : switchTemplate({
+          ...input,
+          on: session_values[input.key] !== false,
+          onPick: (value) => writeSessionKey(input.key, value ? null : false)
+        });
+  }
+
+  /**
+   * Whether this repository opens the spec windows by itself. The buttons show
+   * what applies, which is the server's setting until someone chooses.
+   *
+   * @returns {import('lit-html').TemplateResult|string}
+   */
+  function authoringOpenSwitch() {
+    const queue = freshestQueue(AUTHORING_OPEN_FIELD);
+    if (queue === null) {
+      return '';
+    }
+    const current = authoring_open.current(root_dir, queue);
+    const hint =
+      '켜면 스펙이 없는 선행·후속의 작성 창을 엽니다. 끄면 카드의 [스펙 작성 세션]으로만 엽니다.';
+    return switchTemplate({
+      seam: 'spec-authoring-auto-open',
+      label: '스펙 작성 창 자동 열기',
+      hint:
+        typeof current.spec_authoring_auto_open === 'boolean'
+          ? hint
+          : `${hint} 아직 고르지 않아 서버 설정을 따릅니다.`,
+      on: current[AUTHORING_OPEN_FIELD],
+      disabled: authoring_open.busy(root_dir) || !hasRevision(current),
+      onPick: (value) => {
+        void authoring_open.save(root_dir, current.revision, value);
+      }
+    });
+  }
+
+  /**
+   * What happens by itself to the prerequisites and follow-ups found during
+   * other work (UI-ntsg §1). Each switch writes its own value only.
+   *
+   * @returns {import('lit-html').TemplateResult|string}
+   */
+  function followupAutomationGroup() {
+    const open = authoringOpenSwitch();
+    if (open === '' && session_values === null) {
+      return '';
+    }
+    return html`<section
+      class="settings-dialog__group"
+      data-seam="followup-automation"
+    >
+      <div class="settings-dialog__group-title">작업 중 생긴 선행·후속</div>
+      <p class="settings-dialog__hint-block">
+        다른 저장소에 만든 선행·후속은 그 저장소의 버튼을 따릅니다. 이미
+        대기열에 오른 항목은 그대로입니다.
+      </p>
+      ${open}
+      ${placementSwitch({
+        seam: 'authoring-auto-placement',
+        key: AUTHORING_PLACEMENT_KEY,
+        label: '스펙 작성 후 자동 배치',
+        hint: '켜면 자동으로 열린 스펙 작성 창이 리뷰를 마친 이슈를 Worker에 배치합니다. 끄면 배치할지 묻습니다.'
+      })}
+      ${placementSwitch({
+        seam: 'followup-auto-placement',
+        key: FOLLOWUP_PLACEMENT_KEY,
+        label: '작은 후속·선행 자동 배치',
+        hint: '켜면 본문 점검을 마친 작은 이슈(quick_fix)를 Worker에 배치합니다. 끄면 이슈만 남기고 대기열에는 직접 올립니다.'
+      })}
     </section>`;
   }
 
@@ -654,7 +759,7 @@ export function createRepoPane(host, options) {
         <div class="settings-dialog__group-title">동시 실행</div>
         ${concurrencyRows(queue)} ${entry ? baseRow(entry) : ''}
       </section>
-      ${mainSyncGroup()} ${sideAgentGroup()} ${authoringPlacementGroup()}
+      ${mainSyncGroup()} ${sideAgentGroup()} ${followupAutomationGroup()}
       ${entry
         ? html`<section
             class="settings-dialog__group"

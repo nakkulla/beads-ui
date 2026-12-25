@@ -8,7 +8,7 @@ import { readLastAssistantMessage } from './interactive-progress.js';
 import { createLockManager } from './locks.js';
 import { createQueueStore } from './queue-store.js';
 import { createRepoOperationCoordinator } from './repo-operation-coordinator.js';
-import { remainingDeployBlock } from './repo-resolution.js';
+import { remainingDeployBlock, resolutionItem } from './repo-resolution.js';
 import { operationIncidentFingerprint } from './resolution-ladder.js';
 import {
   createFailureConversationLauncher,
@@ -265,6 +265,184 @@ test('해제한 배포가 남아 있어도 현재 복구할 작업 한 건을 �
     'other'
   );
   expect(f.calls[0]).toContain('BDUI_FORCE_CALLER=conversation');
+});
+
+/**
+ * UI-4가 배포 `other`에서 종단에 이른 뒤, 사람이 정리를 다시 돌려 새 배포
+ * `again`에서 또 멈춘 큐. 대상 커밋이 달라 `retry_of`로 이어지지 않는다.
+ *
+ * @param {(data: any) => void} [change]
+ */
+function seedStoppedAgain(change = () => {}) {
+  seed();
+  const file = queueFilePath(home);
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  data.repo_operations.again = {
+    ...operation('again', ['UI-4']),
+    target_sha: 'd'.repeat(40)
+  };
+  data.cleanup_failed['UI-4'] = {
+    step: 'repo_operations',
+    reason: 'relay_exhausted',
+    at: 30,
+    log_path: path.join(home, 'again.log'),
+    deploy_operation_id: 'again'
+  };
+  data.completion_intents = {
+    'UI-4': {
+      target_base: 'main',
+      phase: 'needs_human',
+      subject: {
+        role: 'root',
+        bead_id: 'UI-4',
+        pr_url: 'https://github.com/o/r/pull/4',
+        head_sha: 'e'.repeat(40),
+        base_sha: 'a'.repeat(40),
+        merged_sha: '1'.repeat(40)
+      },
+      active_op: null,
+      hold: null,
+      terminal_reason: {
+        reason: 'cleanup_failed:script_failed',
+        stage: 'repo_operations',
+        failure_key: null,
+        evidence: null,
+        log_path: path.join(home, 'other.log'),
+        op_id: 'other',
+        comment_at: 20,
+        at: 20
+      }
+    }
+  };
+  change(data);
+  fs.writeFileSync(file, JSON.stringify(data));
+}
+
+/** UI-4의 대상 작업을 서버가 읽은 큐에서 찾는다. */
+function targetOfStoppedAgain() {
+  return (
+    resolutionItem(
+      createQueueStore().snapshot(home),
+      home,
+      'UI-4',
+      'repo_operations'
+    )?.operation_id ?? null
+  );
+}
+
+test('종단 뒤에 다시 멈춘 정리는 새 배포를 대상으로 삼는다', () => {
+  seedStoppedAgain();
+
+  const target = targetOfStoppedAgain();
+
+  expect(target).toBe('again');
+});
+
+test.each(
+  /** @type {[string, (data: any) => void][]} */ ([
+    ['종단보다 먼저 멈춤', (data) => (data.cleanup_failed['UI-4'].at = 10)],
+    ['종단과 같은 시각', (data) => (data.cleanup_failed['UI-4'].at = 20)],
+    [
+      '정리 시각을 읽을 수 없음',
+      (data) => delete data.cleanup_failed['UI-4'].at
+    ],
+    [
+      '종단 시각을 읽을 수 없음',
+      (data) => delete data.completion_intents['UI-4'].terminal_reason.at
+    ],
+    [
+      '두 작업 번호를 함께 가짐',
+      (data) => (data.cleanup_failed['UI-4'].verify_operation_id = 'verify')
+    ],
+    [
+      '새 작업이 이미 대체됨',
+      (data) => (data.repo_operations.again.superseded_by = 'other')
+    ],
+    [
+      '새 작업이 성공함',
+      (data) => (data.repo_operations.again.state = 'succeeded')
+    ],
+    [
+      '새 작업의 머지 커밋이 다름',
+      (data) =>
+        (data.repo_operations.again.subjects[0].merged_sha = '9'.repeat(40))
+    ],
+    [
+      '새 작업을 취소하는 중',
+      (data) =>
+        (data.repo_operations.again.cancel_request = {
+          at: 31,
+          pid: 1,
+          started_at: 1
+        })
+    ],
+    [
+      '새 작업의 실행이 보류됨',
+      (data) =>
+        Object.assign(data.repo_operations.again, {
+          state: 'running',
+          execution_hold: 'deployment_unconfirmed'
+        })
+    ]
+  ])
+)('다시 멈춘 정리의 대상을 확정하지 않는다 (%s)', (_name, change) => {
+  seedStoppedAgain(change);
+
+  const target = targetOfStoppedAgain();
+
+  expect(target).toBeNull();
+});
+
+test('정리 기록이 종단과 같은 배포를 가리키면 그 배포를 대상으로 삼는다', () => {
+  seedStoppedAgain((data) => {
+    data.cleanup_failed['UI-4'].at = 10;
+    data.cleanup_failed['UI-4'].deploy_operation_id = 'other';
+  });
+
+  const target = targetOfStoppedAgain();
+
+  expect(target).toBe('other');
+});
+
+test('다시 멈춘 정리를 누르면 새 실패의 사유와 로그로 창을 연다', async () => {
+  seedStoppedAgain();
+  const f = fixture();
+
+  await f.session.resolve({
+    workspace: home,
+    repo: home,
+    bead_id: 'UI-4',
+    failure:
+      /** @type {import('./resolve-session.js').ResolveFailureContext} */ (
+        resolveFailureContext(f.queue(), 'UI-4', null, home)
+      )
+  });
+
+  expect(f.queue().repo_resolutions.deploy?.active?.item.operation_id).toBe(
+    'again'
+  );
+  const situation = f.calls[0]
+    .join(' ')
+    .split('\n')
+    .find((line) => line.includes('원인 코드'));
+  expect(situation).toContain('원인 코드 relay_exhausted');
+  expect(situation).toContain(path.join(home, 'again.log'));
+});
+
+test('자동 해소도 다시 멈춘 정리를 새 배포로 연다', async () => {
+  seedStoppedAgain();
+  const f = fixture();
+
+  await f.automatic.launchForBead({
+    workspace: home,
+    repo: home,
+    bead_id: 'UI-4',
+    cleanup_at: 30
+  });
+
+  expect(f.queue().repo_resolutions.deploy?.active?.item.operation_id).toBe(
+    'again'
+  );
 });
 
 test('같은 행의 문의 창을 해소 창으로 찾거나 덮어쓰지 않는다', async () => {

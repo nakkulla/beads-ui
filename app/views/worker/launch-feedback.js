@@ -37,6 +37,7 @@ const REASONS = {
   interactive_session_active: '직접 세션 종료 대기 중',
   'not_ready:blocked': '선행 작업 대기 중',
   'not_ready:open': '실행 조건 대기 중',
+  'not_ready:in_progress': '다른 담당이 진행 중',
   'base_unresolved:fetch': '기준 판본 확인 대기 중',
   not_waiting: '더 이상 대기열에 없습니다',
   no_retry_lineage: '남은 재시도 예약이 없습니다',

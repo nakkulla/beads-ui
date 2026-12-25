@@ -3,7 +3,7 @@
  * take down, and the review hold.
  */
 import fs from 'node:fs';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, describe, expect, onTestFinished, test, vi } from 'vitest';
 import {
   __registerWorkerAttachmentForTest,
   __resetWorkerAttachmentsForTest,
@@ -89,6 +89,23 @@ function waitingRow(input = {}) {
     })
   );
 }
+
+/** The input of a row whose issue leaves its merge to the user, observed live. */
+const decidedByUser = () => ({
+  beads: {
+    'UI-1': {
+      status: 'resolved',
+      spec_id: 'docs/specs/one.md',
+      metadata: {
+        pr_url: PR_URL,
+        route: 'spec_backed',
+        merge_decision: 'user',
+        merge_decision_reason: '배포 확인'
+      }
+    }
+  },
+  options: () => ({ getSubscriberCount: () => 1 })
+});
 
 /** The same row after GitHub merged its PR. */
 const MERGED_PR = {
@@ -213,6 +230,79 @@ describe('forced merge', () => {
     });
     expect(merges).toEqual([]);
     expect(queue().attempts['UI-1-2'].status).toBe('paused');
+  });
+
+  test('ends a draft at its first check and leaves every record alone', async () => {
+    const { force, merges, queue } = waitingRow({
+      prs: { 7: { is_draft: true } },
+      queue: {
+        merge_shelved: { 'UI-1': { at: 5 } },
+        attempts: {
+          'UI-1-2': attemptRecord({
+            attempt_id: 'UI-1-2',
+            bead_id: 'UI-1',
+            status: 'paused'
+          })
+        },
+        interactive_sessions: {
+          'UI-1:resolve': conversationRecord({ bead_id: 'UI-1' })
+        },
+        discard_operations: {
+          'discard-1': discardRecord({
+            phase: 'requested',
+            last_error: 'archive_failed'
+          })
+        }
+      }
+    });
+    const records = () => {
+      const {
+        merge_shelved,
+        attempts,
+        interactive_sessions,
+        discard_operations,
+        merge_queue,
+        direct_merges
+      } = queue();
+      return {
+        merge_shelved,
+        attempts,
+        interactive_sessions,
+        discard_operations,
+        merge_queue,
+        direct_merges
+      };
+    };
+    const before = records();
+
+    const answer = await force(ROW, 'merge', { pin: PIN });
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { step: 'check:pr', reason: 'pr_draft' }
+    });
+    expect(merges).toEqual([]);
+    expect(records()).toEqual(before);
+  });
+
+  test('sends nothing and excludes nothing when the PR turned draft after it was queued', async () => {
+    const made = waitingRow();
+    vi.spyOn(made.store, 'forceDirectMerge').mockImplementationOnce(
+      (workspace, input) => {
+        made.prs[7].is_draft = true;
+        vi.mocked(made.store.forceDirectMerge).mockRestore();
+        return made.store.forceDirectMerge(workspace, input);
+      }
+    );
+
+    const answer = await made.force(ROW, 'merge', { pin: PIN });
+
+    expect(answer).toMatchObject({
+      outcome: 'failed',
+      failure: { step: 'merge:pr', reason: 'pr_draft' }
+    });
+    expect(made.merges).toEqual([]);
+    expect(made.queue().auto_merge_skips).toEqual({});
   });
 
   test('does not merge a commit pushed after the request was queued', async () => {
@@ -492,6 +582,182 @@ describe('forced merge', () => {
       outcome: 'failed',
       failure: { step: 'merge:pr', reason: 'merge_failed:protected_branch' },
       history: 'ok'
+    });
+  });
+
+  describe('whose command GitHub refused without a known reason (UI-yvny §4)', () => {
+    /**
+     * A forced merge that answered `started` because its refusal says nothing.
+     *
+     * @param {Parameters<typeof waitingRow>[0]} [input]
+     */
+    async function unanswered(input) {
+      /** @type {string|null} */
+      let refusal = 'gh_failed';
+      const made = waitingRow({
+        refuseMerge: () => refusal,
+        answer_wait_ms: 50,
+        ...input
+      });
+      onTestFinished(() => made.att.mergeQueue.stop());
+      const started = await made.force(ROW, 'merge', {
+        pin: PIN,
+        request_id: 'unanswered-merge'
+      });
+      await vi.waitFor(() => {
+        expect(made.merges).toHaveLength(1);
+        expect(made.att.prActions.isInFlight('UI-1')).toBe(false);
+      });
+      // From here the driver hears of queue changes, as it does in a server.
+      made.att.mergeQueue.start();
+      return {
+        made,
+        started,
+        accept() {
+          refusal = null;
+        }
+      };
+    }
+
+    test('sends no second command while the outcome is unknown', async () => {
+      const { made, started } = await unanswered();
+
+      const again = await made.force(ROW, 'merge', { pin: PIN });
+
+      expect([started.outcome, again.outcome]).toEqual(['started', 'started']);
+      expect(made.merges).toEqual([[7, HEAD_SHA]]);
+    });
+
+    test('fails once the merge is confirmed not landed and lets a new request merge', async () => {
+      const { made, accept } = await unanswered();
+      made.prs[7].is_draft = true;
+      await made.att.prPoller.tick();
+      await made.handler.drain();
+      const ended = made.queue().force_requests['unanswered-merge'];
+      made.prs[7].is_draft = false;
+      accept();
+
+      await made.force(ROW, 'merge', { pin: PIN, request_id: 'next-merge' });
+
+      expect(ended).toMatchObject({
+        outcome: 'failed',
+        failure: { step: 'merge:pr', reason: 'pr_draft' }
+      });
+      await vi.waitFor(
+        async () => {
+          await made.handler.drain();
+          expect(made.queue().force_requests['next-merge'].outcome).toBe(
+            'applied'
+          );
+        },
+        { timeout: 5000 }
+      );
+      expect(made.merges).toHaveLength(2);
+    });
+
+    test('neither shelves nor merges again a PR the user decided to merge', async () => {
+      const { made } = await unanswered(decidedByUser());
+
+      await made.att.prPoller.tick();
+      await made.force(ROW, 'merge', { pin: PIN });
+
+      expect(
+        made.runtime.prObservations.get(made.workspace, 'UI-1')?.merge_decision
+      ).toEqual({ pending: true, reason: '배포 확인' });
+      expect(made.queue().merge_shelved).toEqual({});
+      expect(made.merges).toEqual([[7, HEAD_SHA]]);
+    });
+
+    test('waits for the user again once the merge is confirmed not landed', async () => {
+      const { made, accept } = await unanswered(decidedByUser());
+      made.prs[7].is_draft = true;
+      await made.att.prPoller.tick();
+      await made.handler.drain();
+      const ended = made.queue().force_requests['unanswered-merge'];
+      await made.att.prPoller.tick();
+      const shelf = made.queue().merge_shelved['UI-1'];
+      made.prs[7].is_draft = false;
+      accept();
+
+      await made.force(ROW, 'merge', { pin: PIN, request_id: 'next-merge' });
+
+      expect(ended.outcome).toBe('failed');
+      expect(shelf).toMatchObject({ source: 'merge_decision' });
+      await vi.waitFor(() => expect(made.merges).toHaveLength(2), {
+        timeout: 5000
+      });
+    });
+  });
+
+  describe('of a PR whose merge the user decides (UI-yvny §3)', () => {
+    /**
+     * The same PR once the poller saw it.
+     *
+     * @param {Parameters<typeof waitingRow>[0]} [input]
+     */
+    async function asked(input) {
+      const made = waitingRow({ ...decidedByUser(), ...input });
+      await made.att.prPoller.tick();
+      return made;
+    }
+
+    test('takes the PR off its shelf and merges the chosen commit', async () => {
+      const made = await asked();
+      const shelf = made.queue().merge_shelved['UI-1'];
+
+      const answer = await made.force(ROW, 'merge', { pin: PIN });
+
+      expect(shelf).toMatchObject({ source: 'merge_decision' });
+      expect(answer.outcome).toBe('applied');
+      expect(made.merges).toEqual([[7, HEAD_SHA]]);
+      expect(made.queue().merge_shelved).toEqual({});
+    });
+
+    test('decides nothing about a commit the caller did not see', async () => {
+      const made = await asked();
+
+      const answer = await made.force(ROW, 'merge', {
+        pin: { pr_number: 7, head_sha: NEXT_HEAD_SHA }
+      });
+
+      expect(answer.failure).toMatchObject({ reason: 'target_changed' });
+      expect(made.merges).toEqual([]);
+      expect(made.queue().merge_shelved['UI-1']).toMatchObject({
+        source: 'merge_decision'
+      });
+    });
+
+    test('waits for the user again after GitHub refused the merge', async () => {
+      const made = await asked({ refuseMerge: () => 'protected_branch' });
+      await made.force(ROW, 'merge', { pin: PIN });
+      const unshelved = made.queue().merge_shelved;
+
+      await made.att.prPoller.tick();
+
+      expect(unshelved).toEqual({});
+      expect(made.queue().merge_shelved['UI-1']).toMatchObject({
+        source: 'merge_decision'
+      });
+    });
+
+    test('announces the wait through the notifier of the attachment', async () => {
+      const prWaitEntered = vi.fn(async () => {});
+
+      await asked({
+        options: () => ({
+          getSubscriberCount: () => 1,
+          notify: { enabled: () => false, prWaitEntered }
+        })
+      });
+
+      expect(prWaitEntered).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bead_id: 'UI-1',
+          pr_url: PR_URL,
+          merge_decision_wait: true,
+          merge_decision_reason: '배포 확인'
+        })
+      );
     });
   });
 });

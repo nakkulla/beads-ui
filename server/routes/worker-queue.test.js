@@ -37,6 +37,24 @@ vi.mock('../worker/bd-metadata.js', async (importOriginal) => ({
   createBdMetadata: () => external_wait_metadata
 }));
 
+// The prerequisite read of a serial seat (UI-ua50) answers nothing known, so no
+// request waits behind a real `bd`.
+vi.mock('../bd.js', async (importOriginal) => {
+  /** @type {any} */
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    runBdJsonProjected: async (
+      /** @type {string} */ family,
+      /** @type {string[]} */ args,
+      /** @type {any} */ options
+    ) =>
+      args[0] === 'list' && args.includes('--id')
+        ? { ok: false }
+        : actual.runBdJsonProjected(family, args, options)
+  };
+});
+
 // `subscribe-worker-queue` triggers the session-lane scan, which would spawn a
 // real `bd`; the same seam ws.worker-queue.test.js uses keeps it inert.
 vi.mock('../workspace-snapshot-runtime.js', () => ({

@@ -16,6 +16,7 @@
  */
 import { html, render } from 'lit-html';
 import { sanitizeOutput } from '../../../server/worker/output-sanitize.js';
+import { SEAT_WAIT_EXPIRED } from '../../utils/failure-sentences.js';
 import { formatTimestampLocal } from '../../utils/relative-time.js';
 import { showToast } from '../../utils/toast.js';
 import {
@@ -373,7 +374,11 @@ function toneOf(event) {
   if (event.type === 'session_inquiry') {
     return isOpenInquiryRow(event.inquiry) ? 'warn' : 'ok';
   }
-  if (event.operation.execution_hold || waitsForDeploy(event.operation)) {
+  if (
+    event.operation.execution_hold ||
+    event.operation.cancellation_reason === SEAT_WAIT_EXPIRED ||
+    waitsForDeploy(event.operation)
+  ) {
     return 'warn';
   }
   const state = event.operation.state;
@@ -404,6 +409,9 @@ function stateWordOf(event) {
   }
   if (event.operation.execution_hold) {
     return '확인 필요';
+  }
+  if (event.operation.cancellation_reason === SEAT_WAIT_EXPIRED) {
+    return '보류';
   }
   if (
     event.operation.deployment?.retry &&

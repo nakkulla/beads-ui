@@ -111,6 +111,121 @@ describe('worker/bd-metadata argv contract', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
+  /**
+   * One bead held by `worker`, whose release write and readback a test bends.
+   *
+   * @param {{ held?: any, code?: number, lost?: boolean, applies?: boolean, readable?: boolean, taken_by?: string }} [input]
+   */
+  function heldBead(input = {}) {
+    let issue = input.held ?? {
+      id: 'UI-1',
+      status: 'in_progress',
+      assignee: 'worker'
+    };
+    const run = vi.fn(async () => {
+      if (input.applies !== false) {
+        issue = input.taken_by
+          ? { ...issue, assignee: input.taken_by }
+          : { id: 'UI-1', status: 'open' };
+      }
+      if (input.lost) {
+        throw new Error('reply lost');
+      }
+      return { code: input.code ?? 0, stdout: '', stderr: '' };
+    });
+    const runJson = vi.fn(async () => ({
+      code: run.mock.calls.length && input.readable === false ? 1 : 0,
+      stdoutJson: issue
+    }));
+    return { bd: createBdMetadata({ run, runJson }), run };
+  }
+
+  test.each([
+    ['the write is confirmed', {}],
+    ['the command exits non-zero after the write', { code: 1 }],
+    ['the reply is lost after the write', { lost: true }],
+    ['another owner took the bead meanwhile', { taken_by: 'person' }]
+  ])('reports a release when %s', async (_name, input) => {
+    const { bd, run } = heldBead(input);
+
+    const verdict = await bd.releaseWorkerClaim('UI-1', 'worker');
+
+    expect(verdict).toBe('released');
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ['open', { id: 'UI-1', status: 'open' }],
+    ['closed', { id: 'UI-1', status: 'closed', assignee: 'worker' }],
+    [
+      'held by someone else',
+      { id: 'UI-1', status: 'in_progress', assignee: 'person' }
+    ]
+  ])('reports nothing to release on a bead %s', async (_name, held) => {
+    const { bd, run } = heldBead({ held });
+
+    const verdict = await bd.releaseWorkerClaim('UI-1', 'worker');
+
+    expect(verdict).toBe('not_held');
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['the command refuses and the claim stands', { code: 1, applies: false }],
+    ['the reply is lost and the claim stands', { lost: true, applies: false }],
+    ['the readback fails after the write', { readable: false }]
+  ])('leaves a release unknown when %s', async (_name, input) => {
+    const { bd, run } = heldBead(input);
+
+    const verdict = await bd.releaseWorkerClaim('UI-1', 'worker');
+
+    expect(verdict).toBe('unknown');
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  test('leaves a release unknown when the bead cannot be read', async () => {
+    const run = vi.fn();
+    const bd = createBdMetadata({
+      run,
+      runJson: async () => ({ code: 1, stdoutJson: null })
+    });
+
+    const verdict = await bd.releaseWorkerClaim('UI-1', 'worker');
+
+    expect(verdict).toBe('unknown');
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  test('writes no release once the caller stops being the owner', async () => {
+    const { bd, run } = heldBead();
+
+    const verdict = await bd.releaseWorkerClaim('UI-1', 'worker', () => false);
+
+    expect(verdict).toBe('unknown');
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  test('confirms nothing to a caller that stopped being the owner before the read', async () => {
+    const { bd } = heldBead({ held: { id: 'UI-1', status: 'open' } });
+
+    const verdict = await bd.releaseWorkerClaim('UI-1', 'worker', () => false);
+
+    expect(verdict).toBe('unknown');
+  });
+
+  test('confirms nothing to a caller that stopped being the owner during the write', async () => {
+    const { bd, run } = heldBead();
+
+    const verdict = await bd.releaseWorkerClaim(
+      'UI-1',
+      'worker',
+      () => run.mock.calls.length === 0
+    );
+
+    expect(verdict).toBe('unknown');
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   test('pins quick fix route and receipt in one JSON update', async () => {
     const run = vi.fn(async () => ({ code: 0, stdout: '[]', stderr: '' }));
 
@@ -773,6 +888,30 @@ describe('worker/bd-metadata scanBeads (UI-7agi §1, UI-m6bg)', () => {
       }
     ]);
     expect(pr_rows.map((row) => row.bead_id)).toEqual(['UI-1']);
+  });
+
+  test('gives a delivery the beads its Worker attempt created (UI-r7q6)', async () => {
+    const runJson = vi.fn(async () => ({
+      code: 0,
+      stdoutJson: [
+        { id: 'UI-7', status: 'closed', title: '원본', metadata: {} },
+        {
+          id: 'UI-8',
+          status: 'open',
+          title: '남은 일',
+          metadata: { worker_created_from: 'UI-7' }
+        }
+      ]
+    }));
+
+    const { delivery_rows } = await createBdMetadata({ runJson }).scanBeads();
+
+    expect(delivery_rows).toEqual([
+      expect.objectContaining({
+        bead_id: 'UI-7',
+        followups: [{ id: 'UI-8', title: '남은 일' }]
+      })
+    ]);
   });
 
   test('returns a closed bead carrying a pr_url as a closed PR row only (UI-26du)', async () => {

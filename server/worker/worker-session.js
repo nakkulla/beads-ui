@@ -18,7 +18,12 @@ import { humanResumeOf, personResumesWait } from './wait-judgment.js';
  *
  * @typedef {{stop:string,base:string[],ids:string[],waits:boolean,ready:boolean}} FixReading
  */
-/** @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,person?:boolean,stop_id?:string,grant?:string,linked?:string[]|null,fixes?:FixReading,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent */
+/**
+ * `gone` records a window the caller has proven gone: `closed` completes the
+ * close this record still owed and `paused` leaves the work to a person.
+ *
+ * @typedef {{enter?:string, reenter?:boolean, handoff?:string, wait?:string, pause?:boolean,resume?:boolean,close?:string,gone?:'closed'|'paused',shared?:boolean,decision?:any, bind_question?:boolean, text?:string,expected?:any,disposition?:string, instructions?:string, parked_reason?:string,person?:boolean,stop_id?:string,grant?:string,linked?:string[]|null,fixes?:FixReading,pr_followup?:boolean,recovery?:{kind:'leaf_limit_recovered',q:string,launch:string}}} Intent
+ */
 
 /**
  * @param {number} pid
@@ -281,6 +286,20 @@ export function owedPersonResume(row) {
 }
 
 /**
+ * Whether a stop still waits only because the resume of it failed. Preparing a
+ * resume clears `owner_verified` and only a verified one sets it again, so a
+ * reservation that just waited for its slot never counts, whatever `reason`
+ * said last.
+ *
+ * @param {any} row
+ */
+export function resumeFellBack(row) {
+  return (
+    row.phase === 'waiting' && row.owner_verified === false && !!owedResume(row)
+  );
+}
+
+/**
  * What a stop is about, whatever its record waits for right now.
  *
  * @param {any} row
@@ -421,9 +440,10 @@ function acceptsHandoff(row, handoff) {
  * only status with that same request id may advance the state. `authorize`
  * answers true, or false or the token that says what it could not confirm.
  * `onlyCompacted` says whether the session did nothing but compact itself
- * between two cursors.
+ * between two cursors. `reservation` says what became of the hub's reservation
+ * for a stored Telegram answer.
  *
- * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
+ * @param {{root_dir:string,store:ReturnType<typeof import('./queue-store.js').createQueueStore>,hub:WorkerHub,onlyCompacted?:(attempt:any,from:number,to:number)=>boolean,authorize:(attempt:any)=>Promise<boolean|string>,recoveryReady?:(attempt:any,wait:string)=>Promise<boolean>,consumeDecision?:(attempt:any)=>Promise<boolean>,canRun?:(attempt:any)=>boolean,canAnswer?:(attempt:any)=>boolean,reservation?:(decision:any)=>Promise<'accepted'|'ended'|'unknown'>,changed?:()=>void,quiescent?:(current:any,attempt:any)=>boolean}} deps
  */
 export function createWorkerSession(deps) {
   const { root_dir, store, hub } = deps;
@@ -629,6 +649,53 @@ export function createWorkerSession(deps) {
       fresh = !reserved;
       return null;
     }
+    /** The window and everything that ran in it ended. */
+    function endWindow() {
+      row.active = false;
+      row.authorized = false;
+      row.phase = 'closed';
+      row.slot = null;
+    }
+    /**
+     * Pause work whose window is gone until a person continues it. The resume
+     * being prepared, the dialog and an answer never sent went with the
+     * window. What became of an answer already sent stays unknown.
+     */
+    function parkWork() {
+      const decision = row.decision || row.queued_decision;
+      if (decision && row.request?.operation !== 'answer') {
+        row.refused_answer_ref = decision.evidence_ref;
+      }
+      if (row.resume_refusal) {
+        row.resume_refusal.turn = null;
+      }
+      forgetText(row);
+      Object.assign(row, {
+        phase: 'paused',
+        paused: true,
+        authorized: false,
+        slot: null,
+        request: null,
+        enter: null,
+        pending_resume: null,
+        pending_state: null,
+        decision: null,
+        queued_decision: null,
+        question_id: null,
+        question_state: null,
+        event_id: null,
+        fingerprint: null,
+        choices: []
+      });
+    }
+    if (input.gone) {
+      if (input.gone === 'closed') {
+        endWindow();
+      } else {
+        parkWork();
+      }
+      return save();
+    }
     if (
       input.fixes &&
       input.fixes.stop === row.stop_id &&
@@ -670,7 +737,10 @@ export function createWorkerSession(deps) {
         row.decision ||
         row.answered ||
         row.close_reason ||
-        (row.request && !['pause', 'enter'].includes(row.request.operation))
+        (row.request && !['pause', 'enter'].includes(row.request.operation)) ||
+        // The hub hands over a Telegram answer only for a paused window. One
+        // that arrives after the resume is no longer its to keep.
+        (input.decision.channel === 'telegram' && !row.paused)
       ) {
         return { ok: false, reason: 'question_changed' };
       }
@@ -688,9 +758,14 @@ export function createWorkerSession(deps) {
     if (input.resume && row.phase === 'paused' && !row.close_reason) {
       row.paused = false;
       row.phase =
-        !row.wait && (row.question_id || row.return_to === 'conversation')
+        row.question_id || (!row.wait && row.return_to === 'conversation')
           ? 'conversation'
           : 'waiting';
+      if (row.question_id && row.wait) {
+        // The hub answers only in a conversation. The stop that this question
+        // interrupted stands again once the question is gone.
+        row.return_to = 'waiting';
+      }
       if (row.phase !== 'conversation' && !row.wait) {
         // This resume names no permission, so an earlier one has lapsed.
         delete row.grant;
@@ -890,10 +965,7 @@ export function createWorkerSession(deps) {
           }
           break;
         case 'close':
-          row.active = false;
-          row.authorized = false;
-          row.phase = 'closed';
-          row.slot = null;
+          endWindow();
           break;
       }
       return save();
@@ -1166,6 +1238,14 @@ export function createWorkerSession(deps) {
       event_id: current.event_id,
       choices: current.choices
     });
+    if (
+      !question &&
+      row.phase === 'conversation' &&
+      row.return_to === 'waiting'
+    ) {
+      row.phase = 'waiting';
+      row.return_to = 'conversation';
+    }
     if (input.bind_question) {
       return save();
     }
@@ -1182,7 +1262,9 @@ export function createWorkerSession(deps) {
         ) &&
         (decision.question_state === undefined ||
           decision.question_state === row.question_state ||
-          (row.agent === 'codex' &&
+          // The hub types a late answer only for Discord.
+          (decision.channel !== 'telegram' &&
+            row.agent === 'codex' &&
             decision.event_id === row.event_id &&
             decision.question_state === 'open' &&
             row.question_state === 'closed_unanswered')) &&
@@ -1350,6 +1432,11 @@ export function createWorkerSession(deps) {
         row.phase = 'closing';
         return perform('close', { reason: row.close_reason });
       }
+      if (row.close_reason === 'completed') {
+        // Its own work is over, so a person started whatever runs or asks here.
+        row.phase = 'closing';
+        return save(question ? 'question_open' : 'awaiting_quiescence');
+      }
       if (row.close_reason && question && row.phase === 'paused') {
         return save('question_open');
       }
@@ -1368,6 +1455,22 @@ export function createWorkerSession(deps) {
       if (row.decision && !row.answered) {
         if (deps.canAnswer?.(latest(id)) === false) {
           return save('observe_only');
+        }
+        if (row.decision.channel === 'telegram') {
+          // The hub types only an answer it knows as accepted and refuses any
+          // other for good. It learns of this one when it reads the window,
+          // and that lookup can fail while the read succeeds.
+          const held =
+            (await deps.reservation?.(row.decision).catch(() => null)) ||
+            'unknown';
+          if (held === 'ended') {
+            row.refused_answer_ref = row.decision.evidence_ref;
+            row.decision = null;
+            return save('question_changed');
+          }
+          if (held !== 'accepted') {
+            return save('unconfirmed');
+          }
         }
         return perform('answer', { ...row.decision, source: 'user' });
       }
@@ -1495,7 +1598,7 @@ export function createWorkerSession(deps) {
    * @param {Intent} [input]
    */
   function observe(id, input = {}) {
-    if (input.pause || input.close) {
+    if (input.pause || input.close || input.gone) {
       stopping.add(id);
     }
     const prior = pending.get(id) || Promise.resolve();
@@ -1529,5 +1632,24 @@ export function createWorkerSession(deps) {
       )
     );
   }
-  return { observe, stillAwaiting };
+  /**
+   * Who closed a window that can no longer be read. Ask only then. A hub from
+   * before this record says nothing, which is not the same as a failed lookup.
+   *
+   * @param {string} id
+   * @returns {Promise<'user'|'unconfirmed'|null>}
+   */
+  async function closedBy(id) {
+    const reply = await hub('status', { root_dir, attempt_id: id }).catch(
+      () => null
+    );
+    if (!reply?.ok) {
+      return 'unconfirmed';
+    }
+    if (!reply.closed_by) {
+      return null;
+    }
+    return reply.closed_by === 'user' ? 'user' : 'unconfirmed';
+  }
+  return { observe, stillAwaiting, closedBy };
 }

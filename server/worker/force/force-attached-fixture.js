@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { vi } from 'vitest';
 import { createAccountCatalog } from '../account-catalog.js';
-import { createWorkerAttachment } from '../attach.js';
+import { createWorkerAttachment, haltGateOf } from '../attach.js';
 import { createProcessController } from '../process-controller.js';
 import { createRepoOperationRunner } from '../repo-operation-runner.js';
 import { createWorkerRuntime } from '../runtime.js';
@@ -314,6 +314,7 @@ export function createAttachedForceFixture(input = {}) {
     );
     const att = createWorkerAttachment(workspace, {
       runtime,
+      forceHandler: () => handler,
       bd,
       worktree,
       processController,
@@ -375,6 +376,7 @@ export function createAttachedForceFixture(input = {}) {
     const handler = createForceHandler({
       workspace,
       store,
+      gate: haltGateOf(workspace),
       answer_wait_ms: input.answer_wait_ms,
       startup: input.startup,
       attachment: () => att,

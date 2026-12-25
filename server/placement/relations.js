@@ -3,11 +3,13 @@
  * §4.5) — a pure projection of facts the decoration already holds plus the
  * cached jev answers. No I/O, no clock: the caller passes everything in.
  *
- * Direct blocks edges are authoritative. Other pairs keep their raw
- * evidence so clients can switch strategies without another judgment.
+ * Unfinished blocks edges are authoritative, direct or through beads that are
+ * not compared here (UI-ua50). Other pairs keep their raw evidence so clients
+ * can switch strategies without another judgment.
  *
  * @import { PlacementRelation, PlacementStatus, PlacementJevChoice, PlacementPreferChoice } from './wire.js'
  */
+import { waitReader } from '../../app/utils/placement/lane-order.js';
 import {
   normalizeScopePrefix,
   overlapPrefixes
@@ -34,6 +36,8 @@ import {
  * @property {string[]} candidates - Placeable candidate ids, display order.
  * @property {string[]} members - Waiting entries and lane-occupying lineages.
  * @property {Record<string, string[]>} blocked_by - Direct blocker ids by bead.
+ * @property {{ blocker: string, blockee: string }[]} [waits] - Unfinished
+ * prerequisites beyond the direct ones, other repositories included.
  * @property {Record<string, string[]>} scopes - Declared scope by bead; a bead
  * whose scope is unknown has no entry.
  * @property {{ blocker: string, blockee: string }[]} lane_edges - `blocks`
@@ -61,16 +65,17 @@ import {
  */
 
 /**
- * The fixed `blocks` relation of a pair, or null when no direct edge holds.
+ * The fixed `blocks` relation of a pair, or null when neither waits for the
+ * other.
  *
  * @param {string} a
  * @param {string} b
- * @param {RelationsInput} input
+ * @param {(from: string, to: string) => boolean} waitsFor
  * @returns {PlacementRelation|null}
  */
-function fixedRelation(a, b, input) {
-  const a_blocks_b = (input.blocked_by[b] || []).includes(a);
-  const b_blocks_a = (input.blocked_by[a] || []).includes(b);
+function fixedRelation(a, b, waitsFor) {
+  const a_blocks_b = waitsFor(b, a);
+  const b_blocks_a = waitsFor(a, b);
   if (a_blocks_b || b_blocks_a) {
     return {
       a,
@@ -197,6 +202,12 @@ export function placementRelations(input) {
   /** @type {Map<string, boolean>} Pair key → settled (answered or failed). */
   const progress = new Map();
   const strategy = input.placement_strategy || 'aggressive';
+  const waitsFor = waitReader([
+    ...(input.waits || []),
+    ...Object.entries(input.blocked_by).flatMap(([blockee, blockers]) =>
+      blockers.map((blocker) => ({ blocker, blockee }))
+    )
+  ]);
   const candidate_set = new Set(input.candidates);
   const counterparts = [
     ...input.candidates,
@@ -219,7 +230,7 @@ export function placementRelations(input) {
       compared += 1;
       const [a, b] = orientPair(candidate, other);
       const key = placementPairKey(a, b);
-      const blocks = fixedRelation(a, b, input);
+      const blocks = fixedRelation(a, b, waitsFor);
       if (blocks) {
         relations[key] = blocks;
         continue;
@@ -328,7 +339,7 @@ export function placementRelations(input) {
     }
   }
 
-  // Direct `blocks` edges between two waiting or lane-occupying beads, in any
+  // `blocks` order between two waiting or lane-occupying beads, in any
   // lanes (UI-blx2 §3.6): the browser needs them to tell a partner that is
   // another item's prerequisite, which it must not pull into a lane. Fixed
   // relations only — no jev pair, so the states and progress above stay put.
@@ -340,7 +351,7 @@ export function placementRelations(input) {
     for (let right = left + 1; right < members.length; right += 1) {
       const [a, b] = orientPair(members[left], members[right]);
       const key = placementPairKey(a, b);
-      const fixed = relations[key] ? null : fixedRelation(a, b, input);
+      const fixed = relations[key] ? null : fixedRelation(a, b, waitsFor);
       if (fixed) {
         relations[key] = fixed;
       }

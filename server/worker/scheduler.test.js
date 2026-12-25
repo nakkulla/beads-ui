@@ -79,11 +79,15 @@ import {
   writeHubRecord
 } from './hub-attempt.js';
 import { activeAccountOf } from './instructions-restart.js';
-import { readLastAssistantMessage } from './interactive-progress.js';
+import {
+  readLastAssistantMessage,
+  resultIdentity
+} from './interactive-progress.js';
 import { createLockManager } from './locks.js';
 import { resolveExecSettings } from './policy.js';
 import * as processController from './process-controller.js';
 import { createProviderHealth } from './provider-health.js';
+import { createFakeChannel } from './provider-notices-fixture.js';
 import { RETRY_DELAYS_MS } from './queue-hold.js';
 import {
   TERMINAL_ATTEMPT_STATUSES,
@@ -2206,7 +2210,12 @@ describe('scheduler retired cleanup diagnosis compatibility (UI-ckgr)', () => {
   });
 });
 
-afterEach(() => {
+/** The channels one test opened, so its last post lands before the teardown. */
+/** @type {Array<ReturnType<typeof createFakeChannel>>} */
+const open_channels = [];
+
+afterEach(async () => {
+  await Promise.all(open_channels.splice(0).map((channel) => channel.idle()));
   delete process.env.XDG_STATE_HOME;
   try {
     removeTempDir(tmp_state);
@@ -2799,7 +2808,8 @@ function setup(opts) {
       }
       return { code: 1, stdout: '', stderr: '' };
     });
-  const scheduler = createScheduler({
+  /** @type {Parameters<typeof createScheduler>[0]} */
+  const dependencies = {
     workRecoveryPolicy: /** @type {any} */ (opts).workRecoveryPolicy,
     recoverConflict: opts.recoverConflict,
     toolRepairIO: /** @type {any} */ (opts).toolRepairIO,
@@ -2918,14 +2928,43 @@ function setup(opts) {
     sleep: /** @type {any} */ (opts).sleep,
     interactiveTmuxSession: /** @type {any} */ (opts).interactiveTmuxSession,
     conditionWaitPolicy: /** @type {any} */ (opts).conditionWaitPolicy
-  });
+  };
+  /** A server that starts over with the same store, windows and issues. */
+  const restart = () => createScheduler(dependencies);
+  const scheduler = restart();
   // The concurrency cap lives in the STORE now (worker-phase2 §3), not in a
   // constructor dep, so a test sets it exactly the way the UI does.
   store.setSlots(WS, {
     expected_revision: store.snapshot(WS).revision,
     slots: opts.slots ?? 2
   });
-  return { store, runner, bd, verify, worktree, scheduler, usage };
+  return { store, runner, bd, verify, worktree, scheduler, restart, usage };
+}
+
+/**
+ * The real notifier of one store, posting to a fake `#beads-worker` (UI-r7q6).
+ * It starts with whatever the store already holds, as a server start does.
+ *
+ * @param {any} store
+ * @param {Parameters<typeof createFakeChannel>[0]} [options]
+ */
+function providerChannel(store, options = {}) {
+  const channel = createFakeChannel({ now: () => 1000, ...options });
+  open_channels.push(channel);
+  return {
+    ...channel,
+    notify: channel.start().join(WS, store),
+    /** @param {any} next_store */
+    restart: (next_store) => channel.start().join(WS, next_store),
+    /** The kind and the mention of every post, oldest first. */
+    async kinds() {
+      await channel.idle();
+      return channel.posts.map((post) => [
+        post.text.split(' ')[1],
+        post.mention
+      ]);
+    }
+  };
 }
 
 /** A finite runner that records the exit independently from its pane. */
@@ -2996,6 +3035,10 @@ function retainedTransport(outcome = 'lost') {
   const hub = async (/** @type {string} */ op, /** @type {any} */ body) => {
     if (op === 'observe') {
       return { ok: true, current: { ...screen } };
+    }
+    if (op === 'status' && !body.request_id) {
+      // A window the hub cannot read, and no person's close on record.
+      return { ok: true, outcome: 'unknown', reason: 'ended' };
     }
     const row = readHubRecord(
       hubAttemptDirectory(WS, body.attempt_id),
@@ -7044,6 +7087,37 @@ describe('same-session conversation return (UI-nuwy)', () => {
         expect(env.runner.spawnOrder).toEqual([id]);
       }
     );
+
+    test('창을 연 채 선점을 풀고 선행을 기다린다', async () => {
+      const env = await prepare();
+      const { attempt_id } = env.attempt();
+      const claim_actor = 'bdui-' + attempt_id;
+      const live = liveIssues({
+        [id]: {
+          status: 'in_progress',
+          assignee: claim_actor,
+          dependencies: env.root.dependencies
+        },
+        [target]: { status: 'in_progress' }
+      });
+      live.attach(env.bd);
+      env.store.updateAttempt(WS, {
+        attempt_id,
+        patch: { claim_actor, worker_claim: 'written' }
+      });
+
+      await env.reconcile();
+
+      expect(env.panes.rows).toHaveLength(1);
+      expect(live.writes).toEqual([
+        { kind: 'release', id, actor: claim_actor }
+      ]);
+      expect(env.attempt()).toMatchObject({
+        status: 'waiting',
+        cause: 'prerequisite_unmet',
+        worker_claim: 'released'
+      });
+    });
 
     test.each([true, false])(
       '인계 중단 뒤 확인한 관계부터 잇는다 · check %s',
@@ -17945,14 +18019,16 @@ describe('scheduler provider hold and recovery', () => {
   });
 
   test('keeps a live disabled-access failure on its account while other accounts dispatch', async () => {
-    const notify = { providerHoldEntered: vi.fn() };
+    const store = makeQueueStore();
+    const channel = providerChannel(store);
     const env = setup({
+      store,
       config: {
         B1: { claude_account: 'held@example.com' },
         B2: { claude_account: 'healthy@example.com' }
       },
       slots: 1,
-      notify,
+      notify: channel.notify,
       ...accountDeps({
         accountCatalog: {
           ...accountDeps().accountCatalog,
@@ -18001,41 +18077,31 @@ describe('scheduler provider hold and recovery', () => {
     expect(queue.auto_resume_pending).toEqual([]);
     expect(queue.admission.B2).toBeUndefined();
     expect(env.runner.spawnOrder).toEqual(['B1', 'B2']);
-    expect(notify.providerHoldEntered).toHaveBeenCalledWith(
-      expect.objectContaining({
-        kind: 'usage_limit',
-        detail: 'access_disabled',
-        account: 'held@example.com'
-      })
-    );
+    expect((await channel.kinds()).filter(([, mention]) => mention)).toEqual([
+      ['🚀', true],
+      ['🚨', true],
+      ['🚀', true]
+    ]);
   });
 
-  test('names the held account by email and alias in the hold notice', async () => {
-    const notify = { providerHoldEntered: vi.fn() };
+  test('posts a wait for the account whose limit stopped a run', async () => {
+    const store = makeQueueStore();
+    const channel = providerChannel(store, {
+      accounts: [
+        {
+          key: 'held@example.com',
+          number: 1,
+          email: 'held@example.com',
+          alias: 'work'
+        }
+      ]
+    });
     const env = setup({
       config: { B1: { claude_account: 'held@example.com' } },
       slots: 1,
-      notify,
-      ...accountDeps({
-        accountCatalog: {
-          ...accountDeps().accountCatalog,
-          listClaude: vi.fn(async () => ({
-            ok: true,
-            accounts: [
-              {
-                key: 'held@example.com',
-                number: 1,
-                email: 'held@example.com',
-                alias: 'work'
-              }
-            ]
-          })),
-          readClaude: vi.fn(async (email) => ({
-            ok: true,
-            account: { email, status: 'ok', windows: [] }
-          }))
-        }
-      })
+      store,
+      notify: channel.notify,
+      ...accountDeps()
     });
     seedQueue(env.store, ['B1']);
     await env.scheduler.tick(WS);
@@ -18047,22 +18113,27 @@ describe('scheduler provider hold and recovery', () => {
         {
           type: 'result',
           is_error: true,
-          api_error_status: 403,
-          result:
-            'Your organization has disabled Claude subscription access for Claude Code'
+          api_error_status: 429,
+          result: "You've hit your session limit"
         }
       ]
     });
     await flush();
 
-    expect(notify.providerHoldEntered).toHaveBeenCalledWith(
-      expect.objectContaining({ account: 'held@example.com (work)' })
-    );
+    expect(await channel.kinds()).toEqual([
+      ['🚀', true],
+      ['⏳', false]
+    ]);
+    expect(channel.posts[1].text.split('\n')).toEqual([
+      '🤖 ⏳ 공급자 대기 — Claude · held@example.com (work) 사용량 한도',
+      '· repo · B1'
+    ]);
   });
 
   test('switches a usage-limited attempt to the first eligible account in allow list order', async () => {
     const append = vi.fn();
-    const providerRecovered = vi.fn();
+    const store = makeQueueStore();
+    const channel = providerChannel(store);
     const rows = [
       {
         key: 'old@example.com',
@@ -18138,7 +18209,8 @@ describe('scheduler provider hold and recovery', () => {
       accountCatalog,
       resolveCswapPath: () => '/bin/cswap',
       timeline: { append },
-      notify: { providerRecovered }
+      store,
+      notify: channel.notify
     });
     allowSwitchAccounts(env.store, 'claude', [
       'old@example.com',
@@ -18190,12 +18262,22 @@ describe('scheduler provider hold and recovery', () => {
         (target) => target.account === 'old@example.com'
       )
     ).toBeDefined();
-    expect(providerRecovered).toHaveBeenCalledWith(
-      expect.objectContaining({
-        switched_from: 'old@example.com',
-        switched_to: 'candidate-one@example.com'
-      })
-    );
+    await channel.idle();
+    expect(
+      channel.posts
+        .map((post) => post.text.split('\n'))
+        .filter((lines) => lines.join().includes('B1'))
+    ).toEqual([
+      [
+        expect.stringContaining('🚀 시작'),
+        '리포: repo',
+        '실행: claude opus / high / default'
+      ],
+      [
+        '🤖 🔀 계정 전환 — Claude · old@example.com → candidate-one@example.com',
+        '· repo · B1 · 사용량 한도'
+      ]
+    ]);
     expect(append).toHaveBeenCalledWith(
       expect.objectContaining({
         kind: 'provider_recovered',
@@ -19595,6 +19677,38 @@ describe('scheduler provider hold and recovery', () => {
     expect(cold.store.snapshot(WS).auto_resume_pending).toEqual([]);
   });
 
+  test.each([
+    ['a person clicked', '🚀', { job_retry_authorized: true }],
+    ['the Worker resumed by itself', '✅', null]
+  ])(
+    'posts a Claude review that %s as %s (UI-r7q6)',
+    async (_name, kind, click) => {
+      const env = claudeReviewFixture();
+      env.health.register(WS, {
+        canResumeClaudeReview: env.scheduler.canResumeClaudeReview
+      });
+      await env.hold();
+      env.health.stop(WS);
+      const store = makeQueueStore();
+      const channel = providerChannel(store);
+      const { scheduler } = setup({
+        ...env.options,
+        store,
+        providerHealth: undefined,
+        notify: channel.notify
+      });
+      store.setAutoAdvance(WS, true);
+
+      if (click) {
+        await scheduler.resume(WS, env.attempt_id, click);
+      } else {
+        await scheduler.consumeProviderAutoResume(WS);
+      }
+
+      expect((await channel.kinds()).at(-1)).toEqual([kind, kind === '🚀']);
+    }
+  );
+
   test.each(['consume', 'before spawn'])(
     'restores the Claude review hold when the candidate fills at %s and recovers on reset',
     async (stage) => {
@@ -20224,6 +20338,34 @@ describe('scheduler provider hold and recovery', () => {
     }
   );
 
+  test.each([
+    ['a person clicked', '🚀', { job_retry_authorized: true }],
+    ['the Worker resumed by itself', '✅', null]
+  ])(
+    'posts a Codex Agy review that %s as %s (UI-r7q6)',
+    async (_name, kind, click) => {
+      const env = codexReviewRecoveryFixture();
+      await env.scheduler.reconcile(WS);
+      settleCodexReviewCandidate(env);
+      const store = makeQueueStore();
+      const channel = providerChannel(store);
+      const { scheduler } = setup({
+        ...env.options,
+        store,
+        notify: channel.notify
+      });
+      store.setAutoAdvance(WS, true);
+
+      if (click) {
+        await scheduler.resume(WS, env.attempt_id, click);
+      } else {
+        await scheduler.consumeProviderAutoResume(WS);
+      }
+
+      expect((await channel.kinds()).at(-1)).toEqual([kind, kind === '🚀']);
+    }
+  );
+
   test.each([false, true])(
     'recovers a consuming Codex Agy reservation only before an execution request (%s)',
     async (requested) => {
@@ -20384,17 +20526,10 @@ describe('scheduler provider hold and recovery', () => {
   /**
    * @param {'failed'|'reported'|'dead'|'historical'} source
    * @param {'valid'|'missing'|'duplicate'|'wrong'|'unreadable'} slot_match
-   * @param {{providerHoldEntered: ReturnType<typeof vi.fn>}} [notify]
    * @param {'unmatched'|'implement'|'codex'} [leaf_mode]
    * @param {any[]} [recorded]
    */
-  async function agyRecoveryFixture(
-    source,
-    slot_match,
-    notify,
-    leaf_mode,
-    recorded
-  ) {
+  async function agyRecoveryFixture(source, slot_match, leaf_mode, recorded) {
     const slot = {
       name: 'first',
       account: 'FIRST@example.test',
@@ -20469,7 +20604,6 @@ describe('scheduler provider hold and recovery', () => {
             : { claude_account: 'parent@example.test' })
         }
       },
-      notify,
       now: () => clock.now,
       sessionLog: createSessionLog(),
       probePid: () => ({ alive: false, started_at: null }),
@@ -20608,13 +20742,7 @@ describe('scheduler provider hold and recovery', () => {
         );
       onTestFinished(() => matching.mockRestore());
 
-      const env = await agyRecoveryFixture(
-        'reported',
-        'valid',
-        undefined,
-        undefined,
-        raw
-      );
+      const env = await agyRecoveryFixture('reported', 'valid', undefined, raw);
 
       const hold = env.store.snapshot(WS).provider_hold;
       expect(hold.agy?.targets[0]).toMatchObject({
@@ -20622,28 +20750,6 @@ describe('scheduler provider hold and recovery', () => {
         attempt_ids: [env.id]
       });
       expect(hold.claude).toBeUndefined();
-    }
-  );
-
-  test.each([
-    [true, ['spare@example.test'], true],
-    [false, ['spare@example.test'], undefined],
-    [true, [], undefined]
-  ])(
-    'announces agy review candidate probing with auto-switch=%s and accounts=%j',
-    async (auto_switch, accounts, expected) => {
-      const providerHoldEntered = vi.fn();
-      __setLimitPolicySettingsForTest({ agy: { auto_switch, accounts } });
-      onTestFinished(__resetLimitPolicySettingsForTest);
-
-      await agyRecoveryFixture('reported', 'valid', { providerHoldEntered });
-
-      expect(providerHoldEntered).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ runner: 'agy', cross_runner: true })
-      );
-      expect(providerHoldEntered.mock.calls[0][0].cross_candidate_probe).toBe(
-        expected
-      );
     }
   );
 
@@ -20695,12 +20801,7 @@ describe('scheduler provider hold and recovery', () => {
   test.each(/** @type {const} */ (['unmatched', 'implement', 'codex']))(
     'resumes the parent session once after agy recovery (%s)',
     async (mode) => {
-      const env = await agyRecoveryFixture(
-        'reported',
-        'valid',
-        undefined,
-        mode
-      );
+      const env = await agyRecoveryFixture('reported', 'valid', mode);
       const source = env.store.providerHolds.findBy({
         runner: 'agy',
         kind: 'usage_limit',
@@ -21326,55 +21427,6 @@ describe('scheduler provider hold and recovery', () => {
       })
     );
   });
-
-  test.each([
-    { runner: 'claude', switching: true },
-    { runner: 'claude', switching: false },
-    { runner: 'codex', switching: true },
-    { runner: 'codex', switching: false }
-  ])(
-    'announces candidate probing according to the $runner leaf switch policy ($switching)',
-    async ({ runner, switching }) => {
-      const notify = { providerHoldEntered: vi.fn() };
-      const env = setup({
-        config: { B1: {} },
-        slots: 1,
-        notify,
-        ...accountDeps()
-      });
-      seedProviderAttempt(env.store, 'leaf-held', 'B1', {
-        runner: runner === 'claude' ? 'codex' : 'claude'
-      });
-      const account = runner === 'claude' ? 'leaf@example.com' : 'codex-two';
-      env.store.setProviderLimitPolicy(WS, {
-        expected_revision: env.store.snapshot(WS).revision,
-        runner,
-        patch: {
-          mode: switching ? 'switch' : 'wait',
-          accounts: [runner === 'claude' ? 'spare@example.com' : 'codex-three']
-        }
-      });
-
-      const leaf_limit = {
-        ...LEAF_LIMIT,
-        account,
-        target: { runner, model: runner === 'claude' ? 'opus' : 'astra' }
-      };
-
-      await env.scheduler.holdAttempt(WS, 'leaf-held', 'B1', null, leaf_limit);
-
-      expect(notify.providerHoldEntered).toHaveBeenCalledWith(
-        expect.objectContaining({
-          runner,
-          account,
-          cross_runner: true
-        })
-      );
-      expect(
-        notify.providerHoldEntered.mock.calls[0][0].cross_candidate_probe
-      ).toBe(switching ? true : undefined);
-    }
-  );
 
   /**
    * Hold one claude session on its Codex leaf's account and release that
@@ -22737,15 +22789,18 @@ describe('scheduler provider hold and recovery', () => {
       }),
       probe: vi.fn(() => ({ state: 'gone' }))
     };
-    const notify = {
-      providerLivePreempt: vi.fn(),
-      providerRecovered: vi.fn(),
-      attemptStarted: vi.fn()
-    };
+    const store = makeQueueStore();
+    const channel = providerChannel(store);
     const append = vi.fn();
     env = preemptEnv(
       { B1: { claude_account: 'hot@example.com' } },
-      { processController, notify, timeline: { append }, ...extra },
+      {
+        processController,
+        store,
+        notify: channel.notify,
+        timeline: { append },
+        ...extra
+      },
       null,
       pct
     );
@@ -22756,9 +22811,8 @@ describe('scheduler provider hold and recovery', () => {
     allowSwitchAccounts(env.store, 'claude', ['cool@example.com'], {
       preempt_pct: 80
     });
-    notify.attemptStarted.mockClear();
     append.mockClear();
-    return { ...env, processController, notify, append, attempt_id };
+    return { ...env, processController, channel, append, attempt_id };
   }
 
   test('keeps an attempt running at the preemptive threshold without scheduling a resume', async () => {
@@ -22775,7 +22829,7 @@ describe('scheduler provider hold and recovery', () => {
     expect(queue.auto_resume_pending).toEqual([]);
   });
 
-  test('resumes an observed exhausted session with one notification', async () => {
+  test('resumes an observed exhausted session with one 🔀', async () => {
     const env = await livePreemptEnv({}, 100);
 
     await Promise.all([
@@ -22804,9 +22858,14 @@ describe('scheduler provider hold and recovery', () => {
       auto_resume_kind: 'account_switch'
     });
     expect(env.runner.settingsFor('B1').resume_session_id).toBe('sid-live');
-    expect(env.notify.providerLivePreempt).toHaveBeenCalledTimes(1);
-    expect(env.notify.providerRecovered).not.toHaveBeenCalled();
-    expect(env.notify.attemptStarted).not.toHaveBeenCalled();
+    expect(await env.channel.kinds()).toEqual([
+      ['🚀', true],
+      ['🔀', false]
+    ]);
+    expect(env.channel.posts[1].text.split('\n')).toEqual([
+      '🤖 🔀 계정 전환 — Claude · hot@example.com → cool@example.com',
+      '· repo · B1 · 5시간 사용량 100%'
+    ]);
     expect(
       env.append.mock.calls.filter(
         (/** @type {any[]} */ [event]) => event.kind === 'account_live_preempt'
@@ -23802,7 +23861,7 @@ describe('scheduler provider hold and recovery', () => {
   );
 
   test('makes a repeated provider hold a no-op without notifications or receipt writes', async () => {
-    const notify = { providerHoldEntered: vi.fn() };
+    const notify = { providerChanged: vi.fn() };
     const append = vi.fn();
     const env = setup({ config: { B1: {} }, notify, timeline: { append } });
     seedProviderAttempt(env.store, 'held', 'B1');
@@ -23822,7 +23881,7 @@ describe('scheduler provider hold and recovery', () => {
     await env.scheduler.holdAttempt(WS, 'held', 'B1', null, classified);
 
     expect(env.store.snapshot(WS).revision).toBe(revision);
-    expect(notify.providerHoldEntered).toHaveBeenCalledTimes(1);
+    expect(notify.providerChanged).toHaveBeenCalledTimes(1);
     expect(append).toHaveBeenCalledTimes(1);
     expect(consume).not.toHaveBeenCalled();
   });
@@ -24126,11 +24185,12 @@ describe('scheduler provider hold and recovery', () => {
   /**
    * @param {string} stderr
    */
-  async function credentialRecoveryFixture(stderr) {
+  async function credentialRecoveryFixture(stderr, extra = {}) {
     const config = {
       B1: { claude_account: 'held@example.com', model: 'opus' }
     };
     const env = setup({
+      ...extra,
       config,
       ...accountDeps({
         accountCatalog: {
@@ -24457,6 +24517,261 @@ describe('scheduler provider hold and recovery', () => {
       { attempt_id }
     ]);
     expect(env.runner.spawnOrder).toEqual(['B1']);
+  });
+
+  describe('posts of an automatic resume (UI-r7q6)', () => {
+    /**
+     * One run its account's limit stopped, with the switch to another account
+     * reserved in the same write, as `holdAttempt` saves it.
+     *
+     * @param {Record<string, any>} [patch] - Of the stopped attempt.
+     * @param {string|null} [candidate] - Null leaves it waiting.
+     * @param {Partial<Parameters<typeof setup>[0]>} [extra]
+     */
+    function stoppedEnv(patch = {}, candidate = 'new@example.com', extra = {}) {
+      const store = makeQueueStore();
+      const channel = providerChannel(
+        store,
+        extra.now ? { now: extra.now } : {}
+      );
+      const options = {
+        config: { B1: /** @type {Record<string, any>} */ ({}) },
+        slots: 1,
+        gitRun: vi.fn(async (/** @type {string[]} */ args) =>
+          args.includes('--abbrev-ref')
+            ? { code: 0, stdout: 'B1\n', stderr: '' }
+            : { code: 1, stdout: '', stderr: '' }
+        ),
+        ...accountDeps()
+      };
+      const env = setup({
+        ...options,
+        ...extra,
+        store,
+        notify: channel.notify,
+        // As the attachment wires it.
+        notifyQueueChanged: () => channel.notify.providerChanged()
+      });
+      allowSwitchAccounts(store, 'claude', ['new@example.com']);
+      seedProviderAttempt(store, 'held', 'B1', {
+        session_id: 'sid-held',
+        effort: 'high',
+        speed: 'default',
+        base_oid: 'base-B1',
+        target_base: 'main',
+        started_at: 900,
+        requested_model_id: null,
+        claude_account: 'old@example.com',
+        exec_values: resumableExecValues(),
+        ...patch
+      });
+      store.holdProviderAttempt(WS, {
+        attempt_id: 'held',
+        runner: 'claude',
+        patch: {
+          status: 'paused',
+          cause: 'provider_outage:usage_limit',
+          finished_at: 1000
+        },
+        target: {
+          kind: 'usage_limit',
+          model: 'opus',
+          account: 'old@example.com',
+          detail: 'usage_limit',
+          last_error: '',
+          resets_at: null,
+          rearm_count: 0,
+          attempt_ids: []
+        },
+        auto_switch: { candidate_account: candidate }
+      });
+      channel.notify.providerChanged();
+      return { ...env, options, channel };
+    }
+
+    test('posts one 🔀 across a restart between the reservation and the start', async () => {
+      const env = stoppedEnv();
+      await env.channel.idle();
+      const before = env.channel.posts.length;
+      const store = createQueueStore();
+      const restarted = setup({
+        ...env.options,
+        store,
+        notify: env.channel.restart(store)
+      });
+
+      await restarted.scheduler.consumeProviderAutoResume(WS);
+
+      expect(before).toBe(0);
+      expect(restarted.runner.spawnOrder).toEqual(['B1']);
+      expect(await env.channel.kinds()).toEqual([['🔀', false]]);
+    });
+
+    test.each([
+      [
+        'a refusal the Worker tries again',
+        'bd_snapshot_failed',
+        {},
+        (/** @type {ReturnType<typeof stoppedEnv>} */ env) => {
+          env.options.config.B1.throwOnSnapshotAt = 'all';
+        },
+        ['⏳', false]
+      ],
+      [
+        'a refusal for good',
+        'worktree_missing',
+        {},
+        (/** @type {ReturnType<typeof stoppedEnv>} */ env) => {
+          env.worktree.exists.mockReturnValue(false);
+        },
+        ['🚨', true]
+      ],
+      [
+        'a model request it cannot confirm',
+        'retry_model_request_unconfirmed',
+        { requested_model_id: undefined },
+        () => {},
+        ['🚨', true]
+      ],
+      [
+        'a run that failed after it was created',
+        'workflow_mode_record_failed',
+        {},
+        (/** @type {ReturnType<typeof stoppedEnv>} */ env) => {
+          env.options.config.B1.throwOnSet = true;
+        },
+        ['🚨', true]
+      ]
+    ])(
+      'posts one notice for a reserved switch that ends in %s',
+      async (_label, reason, patch, arrange, post) => {
+        const env = stoppedEnv(patch);
+        arrange(env);
+
+        await env.scheduler.consumeProviderAutoResume(WS);
+
+        expect(await env.channel.kinds()).toEqual([post]);
+        expect(env.channel.posts[0].text).toContain(reason);
+      }
+    );
+
+    test('leaves the start of a resume a person asked for to its own post', async () => {
+      const env = stoppedEnv({}, null);
+
+      const resumed = await env.scheduler.resume(WS, 'held', {
+        job_retry_authorized: true,
+        exec_override: { claude_account: 'new@example.com' }
+      });
+
+      expect(resumed).toMatchObject({ ok: true });
+
+      expect(await env.channel.kinds()).toEqual([
+        ['⏳', false],
+        ['🚀', true]
+      ]);
+      expect(env.channel.posts[0].text).toContain('기다리는 이슈 없음');
+    });
+
+    test('tells the fresh dispatch that retries a resume which never started', async () => {
+      const clock = { now: 1000 };
+      const runner = makeFakeRunner();
+      let broken = true;
+      const { store, scheduler, channel } = stoppedEnv({}, undefined, {
+        now: () => clock.now,
+        makeRunner: (name) => {
+          /** @type {any} */
+          const made = runner.factory(name);
+          return {
+            ...made,
+            spawn: (/** @type {any[]} */ ...args) => {
+              if (broken) {
+                throw new Error('spawn failed');
+              }
+              return made.spawn(...args);
+            }
+          };
+        }
+      });
+
+      await scheduler.consumeProviderAutoResume(WS);
+      const waiting = Object.values(store.snapshot(WS).attempts).at(-1);
+      broken = false;
+      clock.now += 60 * 60_000;
+      await scheduler.retryNow(WS, 'B1');
+      await flush();
+
+      const retried = Object.values(store.snapshot(WS).attempts).at(-1);
+      expect(waiting).toMatchObject({
+        status: 'retry_wait',
+        resumed_from: 'held'
+      });
+      expect(retried).toMatchObject({
+        resumed_from: null,
+        retry: { origin_attempt_id: waiting?.attempt_id }
+      });
+      expect(await channel.kinds()).toEqual([
+        ['⏳', false],
+        ['✅', false]
+      ]);
+    });
+
+    test('writes a recovered login without a free slot as a slot wait until it starts', async () => {
+      const store = makeQueueStore();
+      const channel = providerChannel(store);
+      const { env } = await credentialRecoveryFixture(cswap_login_error, {
+        store,
+        slots: 1,
+        notify: channel.notify
+      });
+      seedProviderAttempt(store, 'busy', 'B9');
+      await env.scheduler.consumeProviderAutoResume(WS);
+      await channel.idle();
+      const waiting = channel.posts.at(-1)?.text;
+
+      store.updateAttempt(WS, {
+        attempt_id: 'busy',
+        patch: { status: 'done' }
+      });
+      await env.scheduler.consumeProviderAutoResume(WS);
+
+      expect(waiting).toContain('자리 대기: repo · B1');
+      expect(await channel.kinds()).toEqual([
+        ['🚀', true],
+        ['🚨', true],
+        ['✅', false]
+      ]);
+      expect(channel.posts.at(-1)?.text).toContain('다시 시작: repo · B1');
+    });
+
+    test('tells a lost conversation once its substitute is refused, not before', async () => {
+      const env = stoppedEnv();
+      await env.scheduler.consumeProviderAutoResume(WS);
+      const [run] = Object.values(env.store.snapshot(WS).attempts).filter(
+        (attempt) => attempt.resumed_from === 'held'
+      );
+      const log_path = path.join(tmp_state, `${run.attempt_id}.jsonl`);
+      env.store.updateAttempt(WS, {
+        attempt_id: run.attempt_id,
+        patch: { log_path }
+      });
+      fs.writeFileSync(
+        stderrPathOf(log_path),
+        'No session found for session sid-held'
+      );
+      env.worktree.exists.mockReturnValue(false);
+
+      env.runner.finish('B1', { success: false, reason: 'no_result' });
+      await flush();
+
+      expect(env.store.snapshot(WS).attempts[run.attempt_id].cause).toBe(
+        'resume_failed:transcript_missing'
+      );
+      expect(await env.channel.kinds()).toEqual([
+        ['🔀', false],
+        ['🚨', true]
+      ]);
+      expect(env.channel.posts[1].text).toContain('(worktree_missing)');
+    });
   });
 
   // RED 14 (spec §5)
@@ -24976,47 +25291,23 @@ describe('scheduler provider hold and recovery', () => {
       );
     });
 
-    test('announces a target two workspaces enter only once', async () => {
-      const notify = { providerHoldEntered: vi.fn() };
-      const env = setup({ config: { B1: {}, O1: {} }, notify });
-      seedProviderAttempt(env.store, 'held', 'B1');
-      env.store.appendAttempt(OTHER, {
-        expected_revision: env.store.snapshot(OTHER).revision,
-        attempt: { attempt_id: 'other-held', bead_id: 'O1' }
-      });
-      env.store.updateAttempt(OTHER, {
-        attempt_id: 'other-held',
-        patch: { runner: 'claude', model: 'opus', status: 'running' }
-      });
-      const classified = {
-        account: 'held@example.com',
-        outage: {
-          detail: 'usage_limit',
-          message: "You've hit your limit",
-          scope: /** @type {const} */ ('account'),
-          resets_at: null
-        }
-      };
-
-      await env.scheduler.holdAttempt(WS, 'held', 'B1', null, classified);
-      await env.scheduler.holdAttempt(
-        OTHER,
-        'other-held',
-        'O1',
-        null,
-        classified
-      );
-
-      expect(notify.providerHoldEntered).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ account: 'held@example.com', repo: WS })
-      );
-    });
-
-    test('announces each switched attempt of two workspaces once', async () => {
-      const notify = { providerRecovered: vi.fn() };
+    test('writes the switched attempts of two workspaces into one post', async () => {
+      const store = makeQueueStore();
+      const channel = createFakeChannel({ now: () => 1000 });
+      const server = channel.start();
+      const own = server.join(WS, store);
+      const other = server.join(OTHER, store);
       const env = setup({
         config: { B1: {}, O1: {} },
-        notify,
+        store,
+        // One scheduler drives both here; a server has one for each.
+        notify: {
+          ...own,
+          providerChanged: (/** @type {any} */ change) => {
+            own.providerChanged(change);
+            other.providerChanged(change);
+          }
+        },
         ...accountDeps()
       });
       for (const [workspace, attempt_id, bead_id] of [
@@ -25069,15 +25360,13 @@ describe('scheduler provider hold and recovery', () => {
       await env.scheduler.consumeProviderAutoResume(WS);
       await env.scheduler.consumeProviderAutoResume(OTHER);
 
-      expect(
-        notify.providerRecovered.mock.calls.map(([input]) => [
-          input.bead_id,
-          input.switched_from,
-          input.switched_to
-        ])
-      ).toEqual([
-        ['B1', 'old@example.com', 'new@example.com'],
-        ['O1', 'old@example.com', 'new@example.com']
+      await channel.idle();
+      expect(channel.posts.map((post) => post.text.split('\n'))).toEqual([
+        [
+          '🤖 🔀 계정 전환 — Claude · old@example.com → new@example.com',
+          '· repo · B1 · 사용량 한도',
+          '· repo · O1 · 사용량 한도'
+        ]
       ]);
     });
   });
@@ -25129,10 +25418,14 @@ describe('scheduler provider hold and recovery', () => {
         active: options.active === undefined ? held_on : options.active
       };
       const clock = { now: 1000 };
-      const notify = {
-        providerRecovered: vi.fn(),
-        providerAutoResumeDisarmed: vi.fn()
-      };
+      const store = makeQueueStore();
+      const channel = providerChannel(store, {
+        now: () => clock.now,
+        accounts: [
+          { key: 'codex-hot', email: 'hot@example.com' },
+          { key: 'codex-cool', email: 'cool@example.com' }
+        ]
+      });
       const timeline = { append: vi.fn() };
       const deps = accountDeps();
       const activeClaude = vi.fn(async () =>
@@ -25158,7 +25451,8 @@ describe('scheduler provider hold and recovery', () => {
           B1: { ...(runner === 'codex' ? { model } : {}), ...options.bead }
         },
         slots: 1,
-        notify,
+        store,
+        notify: channel.notify,
         timeline,
         kvGet: options.kvGet,
         now: () => clock.now,
@@ -25182,11 +25476,12 @@ describe('scheduler provider hold and recovery', () => {
         ...options.attempt
       });
       holdOn(env.store, 'held', held_on, runner);
+      channel.notify.providerChanged();
       return {
         ...env,
         login,
         clock,
-        notify,
+        channel,
         timeline,
         activeClaude,
         listCodex,
@@ -25313,12 +25608,12 @@ describe('scheduler provider hold and recovery', () => {
 
         await env.scheduler.reevaluateProviderSwitches(WS);
 
-        expect(env.notify.providerRecovered).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({
-            bead_id: 'B1',
-            switched_from: HANMAIL,
-            switched_to: expected
-          })
+        expect(await env.channel.kinds()).toEqual([
+          ['⏳', false],
+          ['✅', false]
+        ]);
+        expect(env.channel.posts[1].text).toContain(
+          `다시 시작: repo · B1 · ${HANMAIL} → ${expected}`
         );
       }
     );
@@ -25583,17 +25878,13 @@ describe('scheduler provider hold and recovery', () => {
           account: HANMAIL
         })
       ]);
-      expect(env.notify.providerRecovered).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          bead_id: 'B1',
-          runner: 'claude',
-          resumed_beads: ['B1'],
-          refusal: null
-        })
+      expect(await env.channel.kinds()).toEqual([
+        ['⏳', false],
+        ['✅', false]
+      ]);
+      expect(env.channel.posts[1].text.split('\n').at(-1)).toBe(
+        '다시 시작: repo · B1'
       );
-      expect(
-        env.notify.providerRecovered.mock.calls[0][0].switched_from
-      ).toBeUndefined();
     });
 
     test('records a deferred wait receipt that meets the cap as one capped release', async () => {
@@ -25612,16 +25903,10 @@ describe('scheduler provider hold and recovery', () => {
             'claude 보류 해제 · 자동 재개 안 함 — 진척 없는 자동 재개 2회 연속'
         })
       ]);
-      expect(
-        env.notify.providerAutoResumeDisarmed
-      ).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          bead_id: 'B1',
-          runner: 'claude',
-          reason: 'auto_resume_cap'
-        })
-      );
-      expect(env.notify.providerRecovered).not.toHaveBeenCalled();
+      expect(await env.channel.kinds()).toEqual([
+        ['⏳', false],
+        ['🚨', true]
+      ]);
     });
 
     test('records nothing for a deferred wait receipt that settles in a rebind', async () => {
@@ -25634,8 +25919,10 @@ describe('scheduler provider hold and recovery', () => {
       expect(outcome.rebound_attempt_ids).toEqual(['held']);
       expect(timelineOf(env, 'provider_recovered')).toEqual([]);
       expect(timelineOf(env, 'provider_hold_released')).toEqual([]);
-      expect(env.notify.providerRecovered).not.toHaveBeenCalled();
-      expect(env.notify.providerAutoResumeDisarmed).not.toHaveBeenCalled();
+      expect(await env.channel.kinds()).toEqual([
+        ['⏳', false],
+        ['⏳', false]
+      ]);
     });
 
     test('leaves the recovery record of a same-account wait resume judged at once to its release', async () => {
@@ -25648,7 +25935,6 @@ describe('scheduler provider hold and recovery', () => {
         auto_resume_kind: 'provider_outage'
       });
       expect(timelineOf(env, 'provider_recovered')).toEqual([]);
-      expect(env.notify.providerRecovered).not.toHaveBeenCalled();
     });
 
     test('codex follow pass uses active_key', async () => {
@@ -25661,12 +25947,9 @@ describe('scheduler provider hold and recovery', () => {
       await env.scheduler.reevaluateProviderSwitches(WS);
 
       expect(env.listCodex).toHaveBeenCalled();
-      expect(env.notify.providerRecovered).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          runner: 'codex',
-          switched_from: 'codex-hot',
-          switched_to: 'codex-cool'
-        })
+      await env.channel.idle();
+      expect(env.channel.posts[1].text).toContain(
+        '다시 시작: repo · B1 · hot@example.com → cool@example.com'
       );
       expect(childOfHeld(env)).toMatchObject({
         auto_resume_kind: 'account_switch',
@@ -42085,21 +42368,16 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
       runner: 'claude',
       patch: { mode: 'switch', accounts: [source, target] }
     });
-    const accountRefused = vi.fn(() => {
-      expect(store.snapshot(WS).attempts['att-1']).toMatchObject({
-        status: 'paused',
-        cause: 'stored_login_refused',
-        cause_detail: { at: 2000 }
-      });
-    });
+    const restarted_store = createQueueStore();
+    const channel = providerChannel(restarted_store, { now: () => 2000 });
     const env = reconcileEnv(
       { alive: false, started_at: null },
       { 'UI-1': {} },
       {
-        store: createQueueStore(),
+        store: restarted_store,
         now: () => 2000,
         sessionLog: createSessionLog(),
-        notify: { accountRefused },
+        notify: channel.notify,
         accountCatalog: { listClaude: async () => ({ ok: true, accounts }) }
       }
     );
@@ -42115,8 +42393,9 @@ describe('scheduler reconcile (worker-detached-session-reconcile §1)', () => {
       resume_refused: null,
       worker_claim: null
     });
-    expect(accountRefused).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ outcome: 'switched' })
+    expect(await channel.kinds()).toEqual([['🔀', false]]);
+    expect(channel.posts[0].text).toContain(
+      `${source} → ${target}\n· repo · UI-1 · 로그인 거부`
     );
     expect(
       Object.values(queue.attempts).filter(
@@ -43723,6 +44002,7 @@ describe('scheduler attempt-lifecycle notifications (UI-2yoq)', () => {
     expect(notify.attemptStarted).toHaveBeenCalledTimes(1);
     expect(notify.attemptStarted.mock.calls[0][0]).toEqual({
       bead_id: 'S1',
+      attempt_id: Object.keys(env.store.snapshot(WS).attempts)[0],
       title: '워커 알림',
       runner: 'claude',
       model: 'opus',
@@ -59426,6 +59706,19 @@ describe('session lane (UI-lbm5)', () => {
     });
     let quiet = false;
     const actions = /** @type {string[]} */ ([]);
+    /**
+     * The hub once it cannot read the window: how often it was asked who
+     * closed it, what it says about that, and the requests that came too late.
+     *
+     * @type {{ window: boolean, down: boolean, closed_by: string|null, asked: number, late: string[] }}
+     */
+    const lost = {
+      window: false,
+      down: false,
+      closed_by: null,
+      asked: 0,
+      late: []
+    };
     const screen = /** @type {any} */ ({
       owner: [42, 77000000],
       generation: 8,
@@ -59449,6 +59742,27 @@ describe('session lane (UI-lbm5)', () => {
       if (op === 'declaration') {
         return { ok: true, protocol: 'v1', participation: 'valid' };
       }
+      if (lost.window) {
+        lost.asked += op === 'status' ? 1 : 0;
+        if (lost.down) {
+          throw new Error('hub is down');
+        }
+        const acts = !['inspect', 'status', 'observe'].includes(op);
+        if (acts) {
+          lost.late.push(op);
+        }
+        return {
+          ok: true,
+          version: 1,
+          request_id: body.request_id ?? null,
+          outcome: acts ? 'refused' : 'unknown',
+          reason: 'ended',
+          ...(acts ? { operation: op } : {}),
+          ...(op === 'status' && lost.closed_by
+            ? { closed_by: lost.closed_by }
+            : {})
+        };
+      }
       if (op === 'inspect') {
         return {
           ok: true,
@@ -59470,6 +59784,7 @@ describe('session lane (UI-lbm5)', () => {
         outcome: 'completed'
       };
     };
+    const reservation = vi.fn(async () => 'unknown');
     const env = laneEnv({
       config: { S1: human ? { labels: ['worker-ineligible'] } : {}, S2: {} },
       extra: {
@@ -59489,6 +59804,7 @@ describe('session lane (UI-lbm5)', () => {
           ready: async () => true,
           state: () => 'active',
           hub,
+          reservation,
           connect: () => {}
         }
       }
@@ -59529,12 +59845,54 @@ describe('session lane (UI-lbm5)', () => {
       dir,
       actions,
       screen,
+      lost,
       ensure,
+      reservation,
       idle() {
         quiet = true;
       }
     };
   }
+
+  test('asks the workspace delivery before it sends a stored Telegram answer', async () => {
+    const { env, attempt_id, dir, actions, screen, reservation, idle } =
+      await continuousLane(false);
+    idle();
+    Object.assign(screen, {
+      question_id: 'q',
+      event_id: 'asked',
+      fingerprint: 'fp',
+      choices: ['yes'],
+      dialog: 'ordinary',
+      question_state: 'open'
+    });
+    const pass = () => env.scheduler.reconcileInteractiveSessions(WS);
+    await pass();
+    await env.scheduler.pause(WS, attempt_id);
+    const row = readHubRecord(dir, 'control.json', attempt_id);
+    const decision = {
+      channel: 'telegram',
+      receipt: 'callback-7',
+      event_id: 'asked',
+      question_id: 'q',
+      question_state: 'open',
+      round: row.round,
+      fingerprint: 'fp',
+      choice: 'yes',
+      evidence_ref: 'telegram:callback-7'
+    };
+    writeHubRecord(dir, 'control.json', { ...row, decision });
+
+    await env.scheduler.resume(WS, attempt_id);
+    const early = [...actions];
+    reservation.mockResolvedValue('accepted');
+    await pass();
+    await pass();
+
+    expect(early).toEqual(['enter', 'pause']);
+    expect(actions).toEqual(['enter', 'pause', 'answer']);
+    expect(reservation).toHaveBeenCalledWith(decision);
+  });
 
   test.each([false, true])(
     'keeps the scheduler slot until children stop and resumes the same bound lane with a new manifest generation (human %s)',
@@ -59569,6 +59927,48 @@ describe('session lane (UI-lbm5)', () => {
       expect(ensure.mock.calls.length).toBeGreaterThan(1);
       expect(readHubRecord(dir, 'control.json', attempt_id).generation).toBe(9);
       expect(readHubRecord(dir, 'stop.json', attempt_id)).toBeNull();
+    }
+  );
+
+  test.each([
+    ['gives back a claim it could not confirm', 'released', 'open'],
+    ['keeps the claim it already held', 'written', 'in_progress']
+  ])(
+    'refusing to continue an open window %s',
+    async (_name, worker_claim, status) => {
+      const { env, attempt_id, screen, idle } = await continuousLane(false);
+      const actor = env.laneAttempt('S1').claim_actor;
+      const live = liveIssues({
+        S1: { status, assignee: status === 'open' ? '' : actor }
+      });
+      live.attach(env.bd);
+      env.store.updateAttempt(WS, {
+        attempt_id,
+        patch: { worker_claim: /** @type {any} */ (worker_claim) }
+      });
+      await env.scheduler.pause(WS, attempt_id);
+      idle();
+      await env.scheduler.reconcileInteractiveSessions(WS);
+      screen.generation++;
+      screen.turn = 'second';
+      if (status === 'open') {
+        live.faults.lose_claim_readback = true;
+      } else {
+        Object.assign(env.bd, {
+          ensureWorkerClaim: async () => ({
+            claimed: false,
+            reason: 'claim_read_failed'
+          })
+        });
+      }
+
+      await env.scheduler.resume(WS, attempt_id);
+
+      expect(env.laneAttempt('S1').worker_claim).toBe(worker_claim);
+      expect(live.issues.S1.status).toBe(status);
+      expect(live.writes.map(({ kind }) => kind)).toEqual(
+        status === 'open' ? ['claim', 'release'] : []
+      );
     }
   );
 
@@ -59988,10 +60388,11 @@ describe('session lane (UI-lbm5)', () => {
     const person = { job_retry_authorized: true };
 
     /**
-     * A window stopped on `대기 · recovery:<reason>`. The test owns what the
-     * issue is blocked by, as prerequisite id to status.
+     * A window stopped on `대기 · recovery:<reason>`, or on `line` as written.
+     * The test owns what the issue is blocked by, as prerequisite id to status,
+     * and the metadata of any of them.
      *
-     * @param {{ reason?: string, linked?: Record<string, string>, initial?: string[], unread?: boolean, file?: string, seams?: Record<string, any> }} [options]
+     * @param {{ reason?: string, line?: string, linked?: Record<string, string>, metadata?: Record<string, any>, initial?: string[], unread?: boolean, file?: string, seams?: Record<string, any> }} [options]
      */
     async function stopped(options = {}) {
       const { reason = 'authority', linked = {}, file = '' } = options;
@@ -60027,7 +60428,10 @@ describe('session lane (UI-lbm5)', () => {
             status: links.get(id) ?? env.bd.statuses[id] ?? 'open',
             close_reason: '고침',
             closed_at: new Date(2000).toISOString(),
-            dependencies: edges(id)
+            dependencies: edges(id),
+            ...(options.metadata?.[id]
+              ? { metadata: options.metadata[id] }
+              : {})
           };
         },
         listDeps: async (/** @type {string} */ id) => edges(id),
@@ -60045,15 +60449,15 @@ describe('session lane (UI-lbm5)', () => {
           }
         }
       });
-      /** @param {string} token */
-      const stop = async (token) => {
-        env.message.value = {
-          first_line: '대기 · recovery:' + token,
-          at: Date.now() + 1000
-        };
+      /**
+       * @param {string} token
+       * @param {string} [line]
+       */
+      const stop = async (token, line = '대기 · recovery:' + token) => {
+        env.message.value = { first_line: line, at: Date.now() + 1000 };
         await env.scheduler.reconcileInteractiveSessions(WS);
       };
-      await stop(reason);
+      await stop(reason, options.line);
       readable = true;
       const control = () => readHubRecord(dir, 'control.json', attempt_id);
       /** @param {(row: any) => void} edit */
@@ -60592,6 +60996,504 @@ else:
           expect(s.actions).toEqual([]);
         }
       );
+    });
+
+    describe('whose prerequisite needs a person', () => {
+      const PRE = 'S1-pre';
+      const SPEC = { route: 'spec_backed' };
+      const SMALL = { route: 'quick_fix' };
+      const OPEN = [{ id: PRE, rig: null, status: 'open' }];
+      /** Each way a window comes to wait for a prerequisite and stay open. */
+      const ENTRIES = /** @type {const} */ ([
+        'a blocks report',
+        'a prerequisite report',
+        'a handoff that names it',
+        'a link made after the stop'
+      ]);
+
+      /**
+       * End the conversation of the window with the handoff that names PRE.
+       *
+       * @param {Awaited<ReturnType<typeof stopped>>} s
+       */
+      async function handOff(s) {
+        const { env } = s;
+        const session_id = s.attempt().session_id || '';
+        const line = '인계 · 선행 대기';
+        const prerequisite = {
+          items: [{ id: PRE, condition: '완료' }],
+          source: 'session',
+          progress: '구현 저장',
+          remaining: '통합 검사',
+          decision_ref: null
+        };
+        s.rewrite((row) => {
+          Object.assign(row, {
+            phase: 'conversation',
+            wait: null,
+            slot: null,
+            authorized: false,
+            conversation_since: 1200,
+            result_record_version: 1,
+            prerequisite_handoff: true
+          });
+          delete row.stop_id;
+          delete row.fixes;
+        });
+        env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: {
+            worker_decision: undefined,
+            continuity: { phase: 'conversation', slot: false }
+          }
+        });
+        env.store.updateInteractiveSession(WS, 'S1:session_lane', {
+          conversation: /** @type {any} */ ({
+            stop: 'recovery:authority',
+            result_record_version: 1,
+            result_record_row: 'S1',
+            prerequisite_handoff: true
+          })
+        });
+        env.bd.statuses.S1 = 'open';
+        const snapshot = env.bd.snapshotBead;
+        Object.assign(env.bd, {
+          // An issue with an open prerequisite is not ready.
+          snapshotBead: async (/** @type {string} */ id) => ({
+            ...(await snapshot(id)),
+            ...(s.links.size > 0 ? { ready: false } : {})
+          }),
+          addDep: async (
+            /** @type {string} */ _from,
+            /** @type {string} */ to
+          ) => {
+            s.links.set(to, 'open');
+          }
+        });
+        env.message.value = {
+          first_line: line,
+          at: Date.now() + 2000,
+          result_evidence: {
+            outcome: {
+              kind: 'handoff',
+              status: 'confirmed',
+              line,
+              display: line,
+              prerequisite
+            },
+            identity: resultIdentity('event-A', true, session_id, 'turn-A'),
+            confirmation: {
+              binding: JSON.stringify([session_id, 'turn-A', 'S1']),
+              record: {
+                kind: 'handoff',
+                display: line,
+                prerequisite,
+                event_id: 'event-A'
+              }
+            }
+          }
+        };
+        await s.pass();
+      }
+
+      /**
+       * A window that waits for PRE and stays open, with the spec authoring the
+       * server runs over a launcher the test counts.
+       *
+       * @param {typeof ENTRIES[number]} entry
+       * @param {{ metadata?: Record<string, any>, placement?: boolean }} [options]
+       */
+      async function waiting(entry, { metadata = SPEC, placement } = {}) {
+        const open = vi.fn(async (/** @type {any} */ input) => ({
+          session: 'launched',
+          tmux_session: 'inquiry',
+          tmux_window: input.key,
+          pane_id: '%99',
+          placement: input.placement
+        }));
+        /** @type {Promise<void>[]} */
+        const observations = [];
+        const real = specAuthoring.createSpecAuthoring;
+        const spy = vi
+          .spyOn(specAuthoring, 'createSpecAuthoring')
+          .mockImplementation((deps) => {
+            const authoring = real({
+              ...deps,
+              launcher: /** @type {any} */ ({
+                listPanes: async () => ({ ok: true, rows: [] }),
+                launch: open
+              }),
+              listRoots: () => [WS],
+              getConfig: () => ({
+                worker_direction_inquiry: {
+                  enabled: true,
+                  tmux_session: 'inquiry'
+                }
+              }),
+              conversationSettings: /** @type {any} */ (
+                () => ({ fresh_runtime: 'claude' })
+              ),
+              existsSync: () => false
+            });
+            return {
+              ...authoring,
+              observe: (input) => {
+                const observation = authoring.observe(input);
+                observations.push(observation);
+                return observation;
+              }
+            };
+          });
+        onTestFinished(() => spy.mockRestore());
+        const linked_later = [
+          'a handoff that names it',
+          'a link made after the stop'
+        ].includes(entry);
+        /** @type {() => Promise<any>} */
+        let answer = async () => ({
+          ok: true,
+          found: true,
+          value: { followup_auto_placement: placement }
+        });
+        const s = await stopped({
+          reason: linked_later ? 'authority' : 'prerequisite',
+          ...(entry === 'a blocks report'
+            ? { line: `대기 · blocks:${PRE}` }
+            : {}),
+          linked: linked_later ? {} : { [PRE]: 'open' },
+          metadata: { [PRE]: metadata },
+          seams: { kvGet: () => answer() }
+        });
+        if (entry === 'a handoff that names it') {
+          await handOff(s);
+        } else if (linked_later) {
+          s.links.set(PRE, 'open');
+          await s.pass();
+        }
+        return {
+          ...s,
+          /** One check, which does not wait for the observation it starts. */
+          check: s.pass,
+          pass: async () => {
+            await s.pass();
+            await Promise.all(observations);
+          },
+          /** @param {() => Promise<any>} read */
+          answerPlacement: (read) => {
+            answer = read;
+          },
+          open,
+          queue: () => s.env.store.snapshot(WS),
+          notices: () =>
+            s.env.pushes
+              .filter(
+                ([kind, input]) =>
+                  kind === 'conversationConfirm' && input.bead_id === PRE
+              )
+              .map(([, input]) => input),
+          /** @param {string} id */
+          cards: (id) => {
+            const input = {
+              workspace: WS,
+              roots: [WS],
+              snapshot: () => s.env.store.snapshot(WS),
+              issue: () => ({ id: PRE, status: s.links.get(PRE), metadata }),
+              owner: () => WS
+            };
+            return {
+              spec: specAuthoring.projectSpecAuthoring({
+                ...input,
+                ready: () => true
+              })[id],
+              direct: specAuthoring.projectDirectPlacement(input)[id]
+            };
+          }
+        };
+      }
+
+      test.each(ENTRIES)('opens one spec window after %s', async (entry) => {
+        const s = await waiting(entry);
+
+        for (let i = 0; i < 4; i += 1) {
+          await s.pass();
+        }
+
+        expect(s.attempt().continuity).toMatchObject({
+          phase: 'waiting',
+          wait: 'prerequisite'
+        });
+        expect(s.open).toHaveBeenCalledOnce();
+        expect(s.open.mock.calls[0][0]).toMatchObject({
+          key: PRE,
+          placement: 'inquiry'
+        });
+        expect(s.actions).not.toContain('resume');
+      });
+
+      test.each(ENTRIES)('keeps the list it read after %s', async (entry) => {
+        const s = await waiting(entry);
+
+        await s.pass();
+
+        const restarted = makeQueueStore().snapshot(WS);
+        const { continuity, prerequisite_wait } =
+          restarted.attempts[s.attempt_id];
+        expect(prerequisite_wait).toEqual({
+          stop_id: continuity?.stop_id,
+          blockers: OPEN
+        });
+        expect(specAuthoring.specAuthoringEvidence(WS, restarted)).toEqual([
+          expect.objectContaining({ bead_id: 'S1', blockers: OPEN })
+        ]);
+      });
+
+      test.each(ENTRIES)(
+        'reports a small prerequisite nobody queued after %s',
+        async (entry) => {
+          const s = await waiting(entry, { metadata: SMALL, placement: false });
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.notices()).toEqual([
+            { bead_id: PRE, repo: WS, direct_placement: { originals: ['S1'] } }
+          ]);
+          expect(s.open).not.toHaveBeenCalled();
+          expect(s.cards('S1').direct).toEqual([
+            {
+              bead_id: PRE,
+              root_dir: WS,
+              originals: [{ bead_id: 'S1', root_dir: WS }]
+            }
+          ]);
+        }
+      );
+
+      test('names the waiting attempt to the window it opens', async () => {
+        const s = await waiting('a blocks report');
+
+        await s.pass();
+
+        expect(s.open.mock.calls[0][0].commandArgs.at(-1)).toContain(
+          `S1: ${s.attempt_id}`
+        );
+      });
+
+      test('shows the open spec window on the card of the original', async () => {
+        const s = await waiting('a blocks report');
+        s.env.store.setSpecAuthoringAutoOpen(WS, {
+          expected_revision: s.queue().revision,
+          enabled: false
+        });
+
+        await s.pass();
+
+        expect(s.cards('S1').spec).toMatchObject([
+          { bead_id: PRE, state: 'spec_needed', launch_blocked: false }
+        ]);
+      });
+
+      test('opens for a wait recorded before the list existed', async () => {
+        const s = await waiting('a blocks report');
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { prerequisite_wait: undefined }
+        });
+        const before = s.attempt();
+
+        await s.pass();
+
+        expect(before).not.toHaveProperty('prerequisite_wait');
+        expect(s.open).toHaveBeenCalledOnce();
+      });
+
+      test('writes nothing while the list stays the same', async () => {
+        const s = await waiting('a blocks report');
+        await s.pass();
+        const update = vi.spyOn(s.env.store, 'updateAttempt');
+
+        await s.pass();
+
+        expect(s.attempt().prerequisite_wait?.blockers).toEqual(OPEN);
+        expect(
+          update.mock.calls.filter(([, input]) =>
+            Object.hasOwn(input.patch, 'prerequisite_wait')
+          )
+        ).toEqual([]);
+      });
+
+      test('opens for a prerequisite that joined during the wait', async () => {
+        const s = await waiting('a blocks report', { metadata: SMALL });
+        await s.pass();
+        s.links.set('S1-more', 'open');
+
+        await s.pass();
+
+        expect(s.open.mock.calls.map(([input]) => input.key)).toEqual([
+          'S1-more'
+        ]);
+      });
+
+      test('opens at the next check when one read failed', async () => {
+        const s = await waiting('a blocks report');
+        const read = s.env.bd.readStatus;
+        s.env.bd.readStatus = async () => {
+          throw new Error('bd is down');
+        };
+        await s.pass();
+        const during = s.open.mock.calls.length;
+        s.env.bd.readStatus = read;
+
+        await s.pass();
+
+        expect(during).toBe(0);
+        expect(s.open).toHaveBeenCalledOnce();
+      });
+
+      test.each(['a blocks report', 'a link made after the stop'])(
+        'drops the list when the window stopped elsewhere during the read after %s',
+        async (entry) => {
+          const s = await waiting(/** @type {any} */ (entry));
+          const before = s.attempt().prerequisite_wait;
+          s.links.set('S1-more', 'open');
+          const read = s.env.bd.readStatus;
+          s.env.bd.readStatus = async (/** @type {string} */ id) => {
+            const { continuity } = s.attempt();
+            s.rewrite((row) => {
+              row.stop_id = 'the next stop';
+            });
+            s.env.store.updateAttempt(WS, {
+              attempt_id: s.attempt_id,
+              patch: {
+                continuity: /** @type {any} */ ({
+                  ...continuity,
+                  stop_id: 'the next stop'
+                })
+              }
+            });
+            return read(id);
+          };
+
+          await s.pass();
+
+          expect(s.attempt().prerequisite_wait).toEqual(before);
+        }
+      );
+
+      test('continues the window while an opening does not answer', async () => {
+        const s = await waiting('a blocks report');
+        /** @type {(outcome: any) => void} */
+        let answer = () => {};
+        s.open.mockReturnValue(
+          new Promise((resolve) => {
+            answer = resolve;
+          })
+        );
+        onTestFinished(() => answer({ session: 'not_launched', reason: 'x' }));
+        await s.check();
+        await vi.waitFor(() => expect(s.open).toHaveBeenCalledOnce());
+        s.links.set(PRE, 'closed');
+
+        await s.check();
+
+        expect(s.actions).toEqual(['resume']);
+      });
+
+      test('starts no second observation while one does not answer', async () => {
+        const s = await waiting('a blocks report', { metadata: SMALL });
+        const kvGet = vi.fn(() => new Promise(() => {}));
+        s.answerPlacement(kvGet);
+        await s.check();
+        await vi.waitFor(() => expect(kvGet).toHaveBeenCalledOnce());
+
+        await s.check();
+        await flush();
+
+        expect(kvGet).toHaveBeenCalledOnce();
+      });
+
+      test.each(['a blocks report', 'a link made after the stop'])(
+        'continues once the prerequisite closes and forgets it after %s',
+        async (entry) => {
+          const s = await waiting(/** @type {any} */ (entry), {
+            metadata: SMALL,
+            placement: false
+          });
+          await s.pass();
+          s.links.set(PRE, 'closed');
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.actions).toEqual(['resume']);
+          expect(specAuthoring.specAuthoringEvidence(WS, s.queue())).toEqual(
+            []
+          );
+          expect(s.cards('S1')).toEqual({ spec: undefined, direct: undefined });
+        }
+      );
+
+      test.each(['updateAttempt', 'claimSpecAuthoring'])(
+        'continues the window even when %s fails during the observation',
+        async (method) => {
+          const s = await waiting('a blocks report');
+          const store = /** @type {any} */ (s.env.store);
+          const real = store[method];
+          const broken = vi
+            .spyOn(store, method)
+            .mockImplementation((...args) => {
+              if (
+                method === 'claimSpecAuthoring' ||
+                Object.hasOwn(
+                  /** @type {any} */ (args[1]).patch,
+                  'prerequisite_wait'
+                )
+              ) {
+                throw new Error('disk is full');
+              }
+              return real(...args);
+            });
+          await s.pass();
+          const failed = broken.mock.calls.length;
+          s.links.set(PRE, 'closed');
+
+          await s.pass();
+
+          expect(failed).toBeGreaterThan(0);
+          expect(s.actions).toEqual(['resume']);
+        }
+      );
+
+      test('drops a paused window from the list of waits', async () => {
+        const s = await waiting('a blocks report');
+        await s.pass();
+
+        await s.env.scheduler.pause(WS, s.attempt_id);
+        await s.pass();
+
+        expect(s.attempt().prerequisite_wait).toBeDefined();
+        expect(specAuthoring.specAuthoringEvidence(WS, s.queue())).toEqual([]);
+      });
+
+      test('opens what the switch kept closed once it comes back on', async () => {
+        const s = await waiting('a blocks report');
+        /** @param {boolean} enabled */
+        const turn = (enabled) =>
+          s.env.store.setSpecAuthoringAutoOpen(WS, {
+            expected_revision: s.queue().revision,
+            enabled
+          });
+        turn(false);
+        await s.pass();
+        const during = s.open.mock.calls.length;
+        turn(true);
+
+        await s.env.scheduler.reopenDisabledSpecs(WS);
+        await s.pass();
+
+        expect(during).toBe(0);
+        expect(s.open).toHaveBeenCalledOnce();
+      });
     });
 
     describe('whose window is gone', () => {
@@ -61262,6 +62164,1140 @@ else:
         });
         expect(readHubRecord(dir, 'gone.json', attempt_id)).toBeNull();
       });
+    });
+
+    describe('closed from outside', () => {
+      /** @typedef {Awaited<ReturnType<typeof stopped>>} Stopped */
+
+      /**
+       * The window goes away and the hub says who closed it. A receipt leaves
+       * its bootstrap alive in the group until it is released.
+       *
+       * @param {Pick<Stopped, 'env'|'dir'|'lost'|'attempt_id'>} s
+       * @param {{ closed_by?: string|null, receipt?: Record<string, any> }} [how]
+       */
+      function closeWindow(s, { closed_by = null, receipt } = {}) {
+        const owner = readHubRecord(s.dir, 'owner.json', s.attempt_id);
+        const seen = windowGone(s.env);
+        s.lost.window = true;
+        s.lost.closed_by = closed_by;
+        if (receipt) {
+          writeHubRecord(s.dir, 'exit.json', {
+            ...owner,
+            at: 1000,
+            ...receipt
+          });
+        }
+        return {
+          ...seen,
+          /** The bootstrap outlives its runner and waits for the release. */
+          waiting() {
+            const members = vi
+              .spyOn(watchdog, 'groupMembers')
+              .mockReturnValue([]);
+            onTestFinished(() => members.mockRestore());
+            seen.group.mockReturnValue(true);
+            seen.inspect.mockReturnValue({
+              ok: true,
+              alive: true,
+              started_at: owner.bootstrap_started_at
+            });
+          },
+          released() {
+            seen.group.mockReturnValue(false);
+            seen.inspect.mockReturnValue({ ok: true, alive: false });
+          }
+        };
+      }
+
+      /**
+       * A finished issue whose window still stands, with `control` over the
+       * record of its delivery wait.
+       *
+       * @param {'pr'|'deployment'} wait
+       * @param {Record<string, any>} [control]
+       */
+      async function delivered(wait, control = {}) {
+        const s = await stopped();
+        const patch = { status: 'done', finished_at: 2000 };
+        const target = { bead_id: 'S1', attempt_id: s.attempt_id };
+        if (control.close_reason === 'completed') {
+          s.env.store.moveToDone(WS, { ...target, patch });
+        } else if (wait === 'pr') {
+          s.env.store.moveToPrWait(WS, { ...target, patch });
+        } else {
+          s.env.store.updateAttempt(WS, {
+            attempt_id: s.attempt_id,
+            patch: {
+              status: 'waiting',
+              cause: 'landing_deploy_wait',
+              quickfix_lane: true
+            }
+          });
+        }
+        s.rewrite((row) => {
+          delete row.fixes;
+          Object.assign(row, { wait, position: wait, reason: wait }, control);
+        });
+        const { phase, reason } = s.control();
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { continuity: { phase, slot: false, reason, wait } }
+        });
+        return s;
+      }
+
+      /** What a close the hub refused leaves behind, as measured. */
+      const REFUSED_CLOSE = {
+        phase: 'closing',
+        close_reason: 'completed',
+        paused: true,
+        slot: null,
+        authorized: false,
+        request: null,
+        last_request: { operation: 'close', outcome: 'refused' },
+        refused: {
+          operation: 'close',
+          turn: 'first',
+          cursor: 50,
+          reason: 'target_changed'
+        },
+        reason: 'target_changed'
+      };
+      const RECEIPT = { code: 0, signal: null };
+
+      test.each([
+        ['pr', undefined],
+        ['deployment', undefined],
+        ['pr', RECEIPT]
+      ])(
+        'settles a finished window closed outside as closed (%s, receipt %j)',
+        async (wait, receipt) => {
+          const s = await delivered(
+            /** @type {'pr'|'deployment'} */ (wait),
+            REFUSED_CLOSE
+          );
+          closeWindow(s, { receipt });
+
+          await s.pass();
+
+          expect(s.control()).toMatchObject({
+            active: false,
+            phase: 'closed',
+            slot: null
+          });
+          expect(s.attempt()).toMatchObject({
+            status: 'done',
+            hub_phase: 'closed',
+            continuity: { phase: 'closed', wait }
+          });
+          expect(s.env.laneRecord('S1')).toBeUndefined();
+          expect(s.lost.asked).toBe(0);
+          expect(s.env.launcher.launch).toHaveBeenCalledTimes(1);
+        }
+      );
+
+      test('releases the bootstrap a finished window left before it settles as closed', async () => {
+        const s = await delivered('pr', REFUSED_CLOSE);
+        const left = closeWindow(s, { receipt: RECEIPT });
+        left.waiting();
+
+        await s.pass();
+        const during = [s.control().phase, s.attempt().hub_phase];
+        const release = readHubRecord(s.dir, 'release.json', s.attempt_id);
+        left.released();
+        await s.pass();
+
+        expect(during).toEqual(['closing', 'live']);
+        expect(release).not.toBeNull();
+        expect(s.control().phase).toBe('closed');
+        expect(s.attempt().hub_phase).toBe('closed');
+      });
+
+      test('settles a finished window whose reserved close was still pausing', async () => {
+        const s = await delivered('pr', { ...REFUSED_CLOSE, phase: 'pausing' });
+        closeWindow(s);
+
+        await s.pass();
+
+        expect(s.control()).toMatchObject({ active: false, phase: 'closed' });
+        expect(s.attempt().hub_phase).toBe('closed');
+      });
+
+      /**
+       * One fact the proof of a gone window cannot do without.
+       *
+       * @param {Pick<Stopped, 'env'>} s
+       * @param {ReturnType<typeof closeWindow>} seen
+       * @param {string} left
+       */
+      function leave(s, seen, left) {
+        if (left === 'a live process group') {
+          seen.group.mockReturnValue(true);
+        } else if (left === 'an unreadable bootstrap') {
+          seen.inspect.mockReturnValue({ ok: false, reason: 'ps_failed' });
+        } else if (left === 'an unreadable pane') {
+          s.env.launcher.paneAlive.mockResolvedValue(
+            /** @type {any} */ ('unknown')
+          );
+        } else {
+          s.env.panes.ok = false;
+        }
+      }
+      const LEFT = [
+        'a live process group',
+        'an unreadable bootstrap',
+        'an unreadable pane',
+        'an unreadable listing'
+      ];
+
+      test.each(LEFT)('keeps a finished window with %s', async (left) => {
+        const s = await delivered('pr', REFUSED_CLOSE);
+        leave(s, closeWindow(s), left);
+
+        await s.pass();
+        await s.pass();
+
+        expect(s.control()).toMatchObject({ active: true, phase: 'closing' });
+        expect(s.attempt()).toMatchObject({
+          status: 'done',
+          hub_phase: 'live'
+        });
+      });
+
+      test.each(
+        /** @type {const} */ ([
+          ['pr', 'waiting'],
+          ['pr', 'conversation'],
+          ['deployment', 'waiting']
+        ])
+      )(
+        'keeps the PR wait while settling its closed window (%s, %s)',
+        async (wait, phase) => {
+          const s = await delivered(wait, { phase });
+          const before = s.attempt();
+          closeWindow(s);
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: before.status,
+            cause: before.cause,
+            hub_phase: 'closed',
+            continuity: { phase, wait }
+          });
+          expect(
+            s.env.store.snapshot(WS).pr_wait.map((row) => row.bead_id)
+          ).toEqual(wait === 'pr' ? ['S1'] : []);
+          expect(s.lost.asked).toBe(0);
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      test.each(LEFT)('keeps the window of a PR wait with %s', async (left) => {
+        const s = await delivered('pr');
+        leave(s, closeWindow(s), left);
+
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'done',
+          hub_phase: 'live'
+        });
+        expect(readHubRecord(s.dir, 'gone.json', s.attempt_id)).toBeNull();
+      });
+
+      test.each([
+        ['nobody closed in its delivery wait', 'waiting', 'deployment', null],
+        ['the user closed at work', 'work', null, 'user']
+      ])(
+        'settles the finished issue of a running window %s as finished',
+        async (_label, phase, wait, closed_by) => {
+          /** @type {any} */
+          let env = null;
+          const settle = vi.fn(async (/** @type {any} */ input) => {
+            env.store.moveToDone(WS, {
+              ...input,
+              patch: { status: 'done', finished_at: 3000 }
+            });
+            return { ok: true };
+          });
+          const s = await stopped({ seams: { quickfixLanding: { settle } } });
+          env = s.env;
+          s.rewrite((row) => {
+            delete row.fixes;
+            Object.assign(row, { phase, wait });
+          });
+          const read = env.bd.readIssue;
+          env.bd.readIssue = async (/** @type {string} */ id) => ({
+            ...(await read(id)),
+            status: 'closed',
+            close_reason: 'refuted: 이미 고쳐짐'
+          });
+          closeWindow(s, { closed_by });
+
+          await s.pass();
+
+          expect(settle).toHaveBeenCalledOnce();
+          expect(s.attempt()).toMatchObject({
+            status: 'done',
+            hub_phase: 'closed'
+          });
+        }
+      );
+
+      test.each(['no delivery', 'an unreadable issue'])(
+        'keeps a running delivery wait with %s in recovery',
+        async (found) => {
+          const s = await stopped();
+          s.rewrite((row) => {
+            delete row.fixes;
+            row.wait = 'deployment';
+          });
+          if (found === 'an unreadable issue') {
+            s.env.bd.readIssue = async () => {
+              throw new Error('bd is down');
+            };
+          }
+          closeWindow(s);
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait'
+          });
+          expect(readHubRecord(s.dir, 'gone.json', s.attempt_id)).toBeNull();
+        }
+      );
+
+      /** The record of each phase in which a window should not go away. */
+      const WORKING = {
+        work: {},
+        conversation: {
+          phase: 'conversation',
+          slot: null,
+          authorized: false,
+          return_to: 'conversation',
+          round: 1,
+          question_id: 'q',
+          question_state: 'open',
+          event_id: 'asked',
+          fingerprint: 'fp',
+          choices: ['yes', 'no']
+        },
+        pausing: { phase: 'pausing', paused: true, authorized: false },
+        resuming: {
+          phase: 'resuming',
+          authorized: true,
+          owner_verified: true,
+          pending_resume: 'result',
+          request: { operation: 'resume', request_id: 'r1', text: '이어가기' }
+        }
+      };
+      const PHASES = /** @type {(keyof typeof WORKING)[]} */ (
+        Object.keys(WORKING)
+      );
+
+      /**
+       * An attempt in the middle of `phase`, beside an issue queued for the
+       * only slot. The record is all a restarted server has of it.
+       *
+       * @param {keyof typeof WORKING} phase
+       * @param {Record<string, any>} [control]
+       * @param {boolean} [human]
+       */
+      async function working(phase, control = {}, human = false) {
+        const lane = await continuousLane(human, true);
+        const { env, attempt_id, dir } = lane;
+        const row = {
+          ...readHubRecord(dir, 'control.json', attempt_id),
+          ...lane.screen,
+          pane: 'w1:p7',
+          socket: 'socket',
+          terminal: 'original',
+          ...WORKING[phase],
+          ...control
+        };
+        writeHubRecord(dir, 'control.json', row);
+        env.store.updateAttempt(WS, {
+          attempt_id,
+          patch: {
+            continuity: {
+              phase: row.phase,
+              slot: !!row.slot,
+              ...(row.question_id ? { question: true } : {})
+            }
+          }
+        });
+        return {
+          ...lane,
+          control: () => readHubRecord(dir, 'control.json', attempt_id),
+          attempt: () => env.store.snapshot(WS).attempts[attempt_id],
+          pass: () => env.scheduler.reconcileInteractiveSessions(WS),
+          children: () =>
+            Object.values(env.store.snapshot(WS).attempts).filter(
+              (attempt) => attempt.resumed_from === attempt_id
+            )
+        };
+      }
+
+      /** @param {Awaited<ReturnType<typeof working>>} s */
+      function expectParked(s) {
+        expect(s.control()).toMatchObject({
+          phase: 'paused',
+          slot: null,
+          authorized: false,
+          request: null,
+          pending_resume: null,
+          question_id: null
+        });
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          cause: null,
+          hub_phase: 'closed',
+          finished_at: expect.any(Number),
+          continuity: { phase: 'paused', slot: false }
+        });
+        expect(s.attempt().retry ?? null).toBeNull();
+        expect(s.children()).toEqual([]);
+        expect([s.actions, s.lost.late]).toEqual([[], []]);
+      }
+
+      test.each(
+        PHASES.flatMap((phase) => [
+          { phase, human: false, receipt: undefined },
+          { phase, human: true, receipt: undefined },
+          { phase, human: false, receipt: { code: null, signal: 'SIGHUP' } }
+        ])
+      )(
+        'parks an attempt whose window the user closed ($phase, human $human, receipt $receipt)',
+        async ({ phase, human, receipt }) => {
+          const s = await working(phase, {}, human);
+          closeWindow(s, { closed_by: 'user', receipt });
+
+          await s.pass();
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          expectParked(s);
+          expect(s.env.laneAttempt('S2')?.status).toBe('running');
+          expect(s.env.worktree.remove).not.toHaveBeenCalled();
+          s.env.store.setSlots(WS, {
+            slots: 2,
+            expected_revision: s.env.store.snapshot(WS).revision
+          });
+          const result = await s.env.scheduler.resume(WS, s.attempt_id, person);
+          expect(result.ok).toBe(true);
+          expect(s.children()).toMatchObject([
+            { session_id: s.attempt().session_id }
+          ]);
+        }
+      );
+
+      test('parks a window the user closed once the bootstrap it left is released', async () => {
+        const s = await working('work');
+        const left = closeWindow(s, { closed_by: 'user', receipt: RECEIPT });
+        left.waiting();
+
+        await s.pass();
+        const during = s.attempt().status;
+        left.released();
+        await s.pass();
+
+        expect(during).toBe('paused');
+        expectParked(s);
+      });
+
+      test('keeps an attempt the user closed until its issue can be read', async () => {
+        const s = await working('work');
+        const read = s.env.bd.readIssue;
+        s.env.bd.readIssue = async () => {
+          throw new Error('bd is down');
+        };
+        closeWindow(s, { closed_by: 'user' });
+
+        await s.pass();
+        const held = s.attempt();
+        const receipt = readHubRecord(s.dir, 'gone.json', s.attempt_id);
+        s.env.bd.readIssue = read;
+        await s.pass();
+
+        expect(held).toMatchObject({
+          status: 'running',
+          hub_phase: 'recovery_wait'
+        });
+        expect(receipt).toBeNull();
+        expectParked(s);
+      });
+
+      test('ends the limit question of an attempt the user closed, so no quota reset continues it', async () => {
+        const s = await working('conversation');
+        const question = {
+          session_id: s.attempt().session_id || '',
+          q: '0abc1234',
+          launch: 'review-1',
+          text: '한도',
+          at: 1000
+        };
+        s.env.store.updateAttempt(WS, {
+          attempt_id: s.attempt_id,
+          patch: { leaf_limit_question: question }
+        });
+        closeWindow(s, { closed_by: 'user' });
+
+        await s.pass();
+
+        expectParked(s);
+        expect(s.attempt().leaf_limit_question).toBeNull();
+      });
+
+      test.each(
+        PHASES.flatMap((phase) => [
+          [phase, 'an unconfirmed close', undefined],
+          [phase, 'a failed lookup', undefined],
+          [phase, 'an unconfirmed close', RECEIPT],
+          [phase, 'a failed lookup', RECEIPT]
+        ])
+      )(
+        'protects an attempt in %s with %s until the close is confirmed (receipt %j)',
+        async (phase, answer, receipt) => {
+          const s = await working(/** @type {keyof typeof WORKING} */ (phase));
+          closeWindow(s, {
+            closed_by: 'unconfirmed',
+            receipt: /** @type {any} */ (receipt)
+          });
+          s.lost.down = answer === 'a failed lookup';
+
+          await s.pass();
+          await s.pass();
+          const held = s.attempt();
+          const launched = s.env.launcher.launch.mock.calls.length;
+          Object.assign(s.lost, { down: false, closed_by: 'user' });
+          await s.pass();
+
+          expect(held).toMatchObject({
+            status: 'running',
+            finished_at: null,
+            hub_phase: 'recovery_wait'
+          });
+          expect(launched).toBe(1);
+          expectParked(s);
+        }
+      );
+
+      test.each(LEFT)(
+        'protects an attempt the user closed with %s',
+        async (left) => {
+          const s = await working('work');
+          leave(s, closeWindow(s, { closed_by: 'user' }), left);
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait',
+            continuity: { phase: 'work', slot: true }
+          });
+          expect(s.env.laneAttempt('S2')).toBeUndefined();
+          // An unreadable listing does not say the window is gone.
+          expect(s.lost.asked).toBe(left === 'an unreadable listing' ? 0 : 2);
+        }
+      );
+
+      test("still carries a person's resume to a new window when nobody closed the first", async () => {
+        const s = await stopped();
+        s.ensure.mockImplementationOnce(async () => {
+          closeWindow(s);
+          return { claimed: true };
+        });
+        await s.env.scheduler.resume(WS, s.attempt_id, {
+          ...person,
+          stop_id: s.stop_id
+        });
+
+        await s.pass();
+        await s.env.scheduler.tick(WS);
+
+        expect(s.lost.late).toEqual(['resume']);
+        expect(s.children()).toHaveLength(1);
+      });
+
+      test.each(PHASES)(
+        'leaves a %s window nobody closed in its own recovery',
+        async (phase) => {
+          const s = await working(phase);
+          closeWindow(s);
+          const { phase: before } = s.control();
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait',
+            hub_recovery_reason: 'pane_gone'
+          });
+          expect(s.control().phase).toBe(before);
+        }
+      );
+
+      test.each(PHASES)(
+        'retries a %s attempt nobody closed as before',
+        async (phase) => {
+          const s = await working(phase);
+          closeWindow(s, { receipt: { code: 1, signal: null } });
+
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'retry_wait',
+            hub_phase: 'closed'
+          });
+        }
+      );
+
+      test.each(['a handoff', "a person's resume"])(
+        'drops %s that found the window already closed by the user',
+        async (kind) => {
+          const s = await stopped();
+          s.ensure.mockImplementationOnce(async () => {
+            closeWindow(s, { closed_by: 'user' });
+            return { claimed: true };
+          });
+          if (kind === 'a handoff') {
+            s.links.set('S9', 'closed');
+            await s.pass();
+          } else {
+            await s.env.scheduler.resume(WS, s.attempt_id, {
+              ...person,
+              stop_id: s.stop_id
+            });
+          }
+          const late = [...s.lost.late];
+
+          await s.pass();
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          expect(late).toEqual(['resume']);
+          expect(s.lost.late).toEqual(late);
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            hub_phase: 'closed',
+            continuity: { phase: 'paused', slot: false }
+          });
+          expect(s.attempt().resume_reserved ?? null).toBeNull();
+          expect(s.children()).toEqual([]);
+          expect(s.env.launcher.launch).toHaveBeenCalledTimes(1);
+        }
+      );
+
+      test.each([
+        ['closing', null],
+        ['pausing', 'user']
+      ])(
+        'withdraws an attempt being taken down in %s when its window closes',
+        async (phase, closed_by) => {
+          const s = await working('pausing', {
+            phase,
+            close_reason: 'removed'
+          });
+          closeWindow(s, { closed_by });
+
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            withdrawn: { from_status: expect.any(String) },
+            hub_phase: 'closed'
+          });
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      /**
+       * A window the server asked to end on `evidence` when it goes away.
+       *
+       * @param {Record<string, any>} stop
+       */
+      async function stopping(stop) {
+        const s = await working('work');
+        writeHubRecord(s.dir, 'stop.json', {
+          ...readHubRecord(s.dir, 'owner.json', s.attempt_id),
+          ...stop
+        });
+        return s;
+      }
+      const REJECTED = {
+        evidence: {
+          kind: 'provider_rejection',
+          reason: 'is_error',
+          summary: 'Usage limit reached',
+          outage: {
+            detail: 'usage_limit',
+            message: 'Usage limit reached',
+            scope: 'account',
+            resets_at: null
+          }
+        }
+      };
+
+      test.each([
+        ['a provider rejection', REJECTED],
+        [
+          'a provider wait',
+          {
+            evidence: { kind: 'result_line', line: '대기 · recovery:provider' }
+          }
+        ],
+        [
+          'an account handover',
+          {
+            evidence: { kind: 'claude_continuation' },
+            continuation: { kind: 'account_refusal', at: 1000 }
+          }
+        ],
+        [
+          'an account a person picked',
+          {
+            evidence: { kind: 'claude_continuation' },
+            continuation: { kind: 'manual', account: 'other@example.com' }
+          }
+        ]
+      ])(
+        'parks a window the user closed while the server was ending it for %s',
+        async (_label, stop) => {
+          const s = await stopping(stop);
+          closeWindow(s, { closed_by: 'user' });
+
+          await s.pass();
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          expectParked(s);
+          expect(
+            s.env.store.snapshot(WS).provider_hold.claude?.targets ?? []
+          ).toEqual([]);
+          s.env.store.setSlots(WS, {
+            slots: 2,
+            expected_revision: s.env.store.snapshot(WS).revision
+          });
+          await s.env.scheduler.resume(WS, s.attempt_id, person);
+          expect(s.children()).toMatchObject([
+            { session_id: s.attempt().session_id }
+          ]);
+        }
+      );
+
+      test.each(['unconfirmed', 'down'])(
+        'protects a window the server was ending for a provider rejection while the close is %s',
+        async (answer) => {
+          const s = await stopping(REJECTED);
+          closeWindow(s, { closed_by: 'unconfirmed', receipt: RECEIPT });
+          s.lost.down = answer === 'down';
+
+          await s.pass();
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'running',
+            hub_phase: 'recovery_wait'
+          });
+        }
+      );
+
+      test('holds the provider as before when nobody closed the window the server was ending', async () => {
+        const s = await stopping(REJECTED);
+        closeWindow(s);
+
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          cause: 'provider_outage:usage_limit',
+          hub_phase: 'closed'
+        });
+      });
+
+      test('settles a result line the server was ending the window for although the user closed it', async () => {
+        const s = await stopping({
+          evidence: { kind: 'result_line', line: '대기 · recovery:authority' }
+        });
+        closeWindow(s, { closed_by: 'user' });
+
+        await s.pass();
+
+        expect(s.attempt()).toMatchObject({
+          status: 'waiting',
+          hub_phase: 'closed',
+          cause_detail: { recovery: { reason: 'authority' } }
+        });
+      });
+
+      /**
+       * A person's resume that waited for a slot. `tried` also prepared it once
+       * the slot freed, and the claim was refused as the window closed.
+       *
+       * @param {boolean} tried
+       * @param {string|null} closed_by
+       */
+      async function reservedResume(tried, closed_by) {
+        const s = await stopped();
+        busySlot(s.env);
+        await s.env.scheduler.resume(WS, s.attempt_id, {
+          ...person,
+          stop_id: s.stop_id,
+          grant: '비밀 허락'
+        });
+        if (tried) {
+          s.ensure.mockImplementationOnce(async () => {
+            closeWindow(s, { closed_by });
+            return { claimed: false };
+          });
+        } else {
+          closeWindow(s, { closed_by });
+        }
+        freeSlot(s.env);
+        // This offers the slot before the pass finds the window gone.
+        await s.env.scheduler.tick(WS);
+        return s;
+      }
+
+      test('drops a reserved resume whose preparation failed as the user closed the window', async () => {
+        const s = await reservedResume(true, 'user');
+        const prepared = s.control();
+
+        await s.pass();
+        await s.pass();
+        await s.env.scheduler.tick(WS);
+
+        expect(prepared).toMatchObject({
+          phase: 'waiting',
+          pending_resume: 'person:' + s.stop_id
+        });
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          hub_phase: 'closed',
+          continuity: { phase: 'paused', slot: false }
+        });
+        expect(s.control().grant).toBeUndefined();
+        expect(s.attempt().resume_reserved ?? null).toBeNull();
+        expect(s.children()).toEqual([]);
+        expect(savedResumes(s.dir)).toEqual([]);
+      });
+
+      test('protects a reserved resume whose preparation failed until the close is confirmed', async () => {
+        const s = await reservedResume(true, 'unconfirmed');
+
+        await s.pass();
+        await s.env.scheduler.tick(WS);
+
+        expect(s.attempt()).toMatchObject({
+          status: 'running',
+          hub_phase: 'recovery_wait'
+        });
+        expect(s.children()).toEqual([]);
+      });
+
+      test.each([
+        ['only waited for a slot when the user closed it', false, 'user'],
+        ['was prepared once when nobody closed it', true, null]
+      ])(
+        'still moves a reserved resume that %s to a new window',
+        async (_label, tried, closed_by) => {
+          const s = await reservedResume(tried, closed_by);
+          const { phase, reason } = s.control();
+
+          await s.pass();
+          await s.env.scheduler.tick(WS);
+
+          // Neither still says that only the slot was missing.
+          expect([phase, reason]).toEqual([
+            'waiting',
+            tried ? 'owner_mismatch' : 'ended'
+          ]);
+          expect(s.attempt().status).toBe('waiting');
+          expect(s.children()).toHaveLength(1);
+        }
+      );
+
+      test('drops a prerequisite return whose preparation failed as the user closed the window', async () => {
+        const s = await stopped({
+          reason: 'prerequisite',
+          linked: { S9: 'open' }
+        });
+        place(s.env, 'S1');
+        s.links.set('S9', 'closed');
+        s.ensure.mockImplementationOnce(async () => {
+          closeWindow(s, { closed_by: 'user' });
+          return { claimed: false };
+        });
+        await s.pass();
+
+        await s.pass();
+        await s.env.scheduler.rescanWaiting(WS);
+        await s.env.scheduler.tick(WS);
+
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          hub_phase: 'closed'
+        });
+        expect(s.children()).toEqual([]);
+      });
+
+      /**
+       * A pause asked of a stop that still names what it waits for.
+       *
+       * @param {string} wait
+       */
+      async function pausingStop(wait) {
+        const s = await stopped();
+        s.rewrite((row) => {
+          if (wait !== 'authority') {
+            delete row.fixes;
+          }
+          Object.assign(row, {
+            wait,
+            position: wait,
+            phase: 'pausing',
+            paused: true
+          });
+        });
+        return s;
+      }
+      const PAUSED_STOPS = ['authority', 'pr', 'deployment'].flatMap((wait) => [
+        { wait, receipt: undefined },
+        { wait, receipt: { code: 1, signal: null } }
+      ]);
+
+      test.each(PAUSED_STOPS)(
+        'protects a pausing stop until its close is confirmed and keeps what it waited for (%j)',
+        async ({ wait, receipt }) => {
+          const s = await pausingStop(wait);
+          closeWindow(s, { closed_by: 'unconfirmed', receipt });
+
+          await s.pass();
+          s.lost.down = true;
+          await s.pass();
+          const held = s.attempt();
+          Object.assign(s.lost, { down: false, closed_by: 'user' });
+          await s.pass();
+
+          expect(held).toMatchObject({
+            status: 'running',
+            finished_at: null,
+            hub_phase: 'recovery_wait'
+          });
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            cause: null,
+            hub_phase: 'closed',
+            continuity: {
+              phase: 'paused',
+              slot: false,
+              wait,
+              stop_id: s.stop_id
+            }
+          });
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      test.each(PAUSED_STOPS)(
+        'pauses a pausing stop whose window nobody closed (%j)',
+        async ({ wait, receipt }) => {
+          const s = await pausingStop(wait);
+          closeWindow(s, { receipt });
+
+          await s.pass();
+
+          expect(s.attempt()).toMatchObject({
+            status: 'paused',
+            cause: null,
+            hub_phase: 'closed',
+            finished_at: expect.any(Number),
+            continuity: { wait, stop_id: s.stop_id }
+          });
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      test.each([
+        [null, 'waiting', undefined],
+        [null, 'waiting', { code: 1, signal: null }],
+        ['user', 'paused', undefined]
+      ])(
+        'keeps the stop behind a question resumed after a pause (closed by %s: %s, receipt %j)',
+        async (closed_by, status, receipt) => {
+          const s = await stopped();
+          Object.assign(s.screen, {
+            question_id: 'q',
+            event_id: 'asked',
+            fingerprint: 'fp',
+            choices: ['yes'],
+            dialog: 'ordinary',
+            question_state: 'open'
+          });
+          await s.pass();
+          await s.env.scheduler.pause(WS, s.attempt_id);
+          await s.env.scheduler.resume(WS, s.attempt_id, person);
+          const { phase, stop_id } = s.control();
+          closeWindow(s, { closed_by, receipt });
+
+          await s.pass();
+
+          expect(phase).toBe('conversation');
+          expect(s.attempt()).toMatchObject({
+            status,
+            retry: null,
+            hub_phase: 'closed',
+            continuity: { wait: 'authority', stop_id }
+          });
+          expect(s.children()).toEqual([]);
+        }
+      );
+
+      /**
+       * Stop the server at the first store write that matches: `applied` keeps
+       * that write, otherwise it is lost.
+       *
+       * @param {Pick<Stopped, 'env'|'pass'>} s
+       * @param {(patch: any) => boolean} matches
+       * @param {boolean} applied
+       */
+      async function crashAt(s, matches, applied) {
+        const { store } = s.env;
+        const write = store.updateAttempt.bind(store);
+        let stopped = false;
+        const spy = vi
+          .spyOn(store, 'updateAttempt')
+          .mockImplementation((workspace, input) => {
+            if (!stopped && matches(input.patch)) {
+              stopped = true;
+              if (applied) {
+                write(workspace, input);
+              }
+            }
+            if (stopped) {
+              throw new Error('server stopped');
+            }
+            return write(workspace, input);
+          });
+        await s.pass().catch(() => {});
+        spy.mockRestore();
+        expect(stopped).toBe(true);
+        return s.env.restart();
+      }
+
+      test.each([
+        [
+          'the window was recorded as closed',
+          (/** @type {any} */ patch) =>
+            patch.hub_phase === 'closed' && !patch.continuity,
+          true
+        ],
+        [
+          'the control record was closed',
+          (/** @type {any} */ patch) => patch.continuity?.phase === 'closed',
+          false
+        ]
+      ])(
+        'finishes the close of a finished window after a restart once %s',
+        async (_label, matches, applied) => {
+          const s = await delivered('pr', REFUSED_CLOSE);
+          closeWindow(s);
+          const restarted = await crashAt(s, matches, applied);
+          const left = s.attempt();
+
+          await restarted.reconcileInteractiveSessions(WS);
+          const { revision } = s.env.store.snapshot(WS);
+          await restarted.reconcileInteractiveSessions(WS);
+
+          expect(left).toMatchObject({
+            hub_phase: 'closed',
+            continuity: { phase: 'closing' }
+          });
+          expect(s.control()).toMatchObject({ active: false, phase: 'closed' });
+          expect(s.attempt()).toMatchObject({
+            status: 'done',
+            hub_phase: 'closed',
+            continuity: { phase: 'closed' }
+          });
+          expect(s.env.store.snapshot(WS).revision).toBe(revision);
+        }
+      );
+
+      test('finishes a withdrawal after a restart between the closed window and its record', async () => {
+        const s = await working('pausing', {
+          phase: 'closing',
+          close_reason: 'removed'
+        });
+        closeWindow(s);
+        const restarted = await crashAt(
+          s,
+          (patch) => patch.hub_phase === 'closed',
+          true
+        );
+
+        await restarted.reconcileInteractiveSessions(WS);
+
+        expect(s.attempt()).toMatchObject({
+          status: 'paused',
+          withdrawn: { from_status: expect.any(String) },
+          continuity: { phase: 'closed' }
+        });
+      });
+
+      test('leaves a PR wait whose window closed alone after a restart', async () => {
+        const s = await delivered('pr');
+        closeWindow(s);
+        await s.pass();
+        const restarted = s.env.restart();
+        const { revision } = s.env.store.snapshot(WS);
+        const look = vi.spyOn(s.env.launcher, 'paneAlive');
+        look.mockClear();
+
+        await restarted.reconcileInteractiveSessions(WS);
+
+        expect(s.env.store.snapshot(WS).revision).toBe(revision);
+        expect(look).not.toHaveBeenCalled();
+        expect(s.control()).toMatchObject({ active: true, phase: 'waiting' });
+      });
+
+      test.each([
+        ['work', undefined],
+        ['resuming', undefined],
+        ['work', REJECTED]
+      ])(
+        'gives the queue the same pause as the record after a restart between the two (%s, stop %j)',
+        async (phase, stop) => {
+          const s = await working(/** @type {keyof typeof WORKING} */ (phase));
+          if (stop) {
+            writeHubRecord(s.dir, 'stop.json', {
+              ...readHubRecord(s.dir, 'owner.json', s.attempt_id),
+              ...stop
+            });
+          }
+          closeWindow(s, { closed_by: 'user' });
+          const restarted = await crashAt(
+            s,
+            (patch) => patch.continuity?.phase === 'paused',
+            false
+          );
+          const between = [s.control().phase, s.attempt().continuity];
+
+          await restarted.reconcileInteractiveSessions(WS);
+          await restarted.tick(WS);
+
+          expect(between).toMatchObject(['paused', { phase, slot: true }]);
+          expectParked(s);
+          expect(s.env.laneAttempt('S2')?.status).toBe('running');
+        }
+      );
     });
 
     describe('a person reserved to continue', () => {
@@ -64305,7 +66341,11 @@ console.log(JSON.stringify(record));
      * @param {string} [policy]
      * @param {boolean} [persisted_log]
      */
-    async function graceWindow(policy = 'switch', persisted_log = false) {
+    async function graceWindow(
+      policy = 'switch',
+      persisted_log = false,
+      /** @type {((store: any) => any)|undefined} */ notifierOf = undefined
+    ) {
       const group = vi
         .spyOn(processController, 'processGroupAlive')
         .mockReturnValue(false);
@@ -64379,7 +66419,14 @@ console.log(JSON.stringify(record));
           }
         });
       }
-      const env = await automaticWindow({ config, extra: { ...extra, store } });
+      const env = await automaticWindow({
+        config,
+        extra: {
+          ...extra,
+          store,
+          ...(notifierOf ? { notify: notifierOf(store) } : {})
+        }
+      });
       env.store.setProviderLimitPolicy(WS, {
         expected_revision: env.store.snapshot(WS).revision,
         runner: 'claude',
@@ -65669,7 +67716,12 @@ console.log(JSON.stringify(record));
     );
 
     test('switches an idle Claude after the same work turn declares provider wait during grace', async () => {
-      const env = await graceWindow();
+      /** @type {ReturnType<typeof providerChannel>|undefined} */
+      let channel;
+      const env = await graceWindow('switch', false, (store) => {
+        channel = providerChannel(store);
+        return channel.notify;
+      });
       env.answer('백그라운드 작업을 기다립니다');
       env.tool('prepare');
       env.grace();
@@ -65709,6 +67761,13 @@ console.log(JSON.stringify(record));
         cwd: env.worktree_path
       });
       expect(env.worktree.add).toHaveBeenCalledTimes(1);
+      expect(await channel?.kinds()).toEqual([
+        ['🚀', true],
+        ['🔀', false]
+      ]);
+      expect(channel?.posts[1].text).toContain(
+        `${GRACE_SOURCE} → ${GRACE_TARGET}`
+      );
     });
 
     test.each([
@@ -65757,15 +67816,20 @@ console.log(JSON.stringify(record));
         }
         expect(
           restarted.pushes.filter(([event]) => event === 'accountRefused')
-        ).toEqual([
-          [
-            'accountRefused',
-            expect.objectContaining({
-              bead_id: 'S1',
-              outcome: waiting_reason ?? 'switched'
-            })
-          ]
-        ]);
+        ).toEqual(
+          // A switch is told by the provider posts, as a 🔀.
+          waiting_reason
+            ? [
+                [
+                  'accountRefused',
+                  expect.objectContaining({
+                    bead_id: 'S1',
+                    outcome: waiting_reason
+                  })
+                ]
+              ]
+            : []
+        );
       }
     );
 
@@ -65839,13 +67903,17 @@ console.log(JSON.stringify(record));
         restarted.store.snapshot(WS).attempts[env.attempt_id]
       ).toMatchObject({ status: 'paused', cause: 'stored_login_refused' });
       expect(
-        restarted.pushes.filter(([event]) => event === 'accountRefused')
-      ).toEqual([
-        ['accountRefused', expect.objectContaining({ outcome: 'switched' })]
-      ]);
+        restarted.store.snapshot(WS).attempts[env.attempt_id]
+          .claude_refusal_notified
+      ).toBe(true);
+      expect(
+        restarted.pushes.filter(([event]) =>
+          ['accountRefused', 'attemptStarted'].includes(event)
+        )
+      ).toEqual([]);
     });
 
-    test('records a prolonged worktree wait and sends the switch outcome after restart', async () => {
+    test('records a prolonged worktree wait and leaves the switch to the provider posts after restart', async () => {
       const env = await graceWindow();
       env.append({
         type: 'assistant',
@@ -65887,8 +67955,7 @@ console.log(JSON.stringify(record));
         [
           'accountRefused',
           expect.objectContaining({ outcome: 'worktree_still_owned' })
-        ],
-        ['accountRefused', expect.objectContaining({ outcome: 'switched' })]
+        ]
       ]);
     });
 
@@ -65929,9 +67996,10 @@ console.log(JSON.stringify(record));
       expect(env.launcher.launch).toHaveBeenCalledTimes(2);
       expect(
         env.pushes.filter(([event]) => event === 'accountRefused')
-      ).toEqual([
-        ['accountRefused', expect.objectContaining({ outcome: 'switched' })]
-      ]);
+      ).toEqual([]);
+      expect(
+        env.store.snapshot(WS).attempts[env.attempt_id].claude_refusal_notified
+      ).toBe(true);
     });
 
     test.each([
@@ -69419,6 +71487,9 @@ console.log(JSON.stringify(record));
             label: '훅 확인',
             tmux_session: 's',
             tmux_window: 'C1',
+            pane_id: '%8',
+            session_id: null,
+            attempt_id: 'cx',
             repo: WS
           }
         ]
@@ -72567,6 +74638,9 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
           label: '로그인',
           tmux_session: 's',
           tmux_window: 'W1',
+          pane_id: env.record().pane_id,
+          session_id: env.record().session_id,
+          attempt_id: null,
           repo: WS
         }
       ]
@@ -72942,5 +75016,1146 @@ describe('worker window startup auto-advance (UI-e5cq)', () => {
 
     expect(env.record()).not.toHaveProperty('startup_wait');
     expect(env.record()).not.toHaveProperty('startup_advance_count');
+  });
+});
+
+/**
+ * Issues as consecutive servers share them: the real claim adapter over a bd
+ * that outlives a restart. A test cuts the server off inside one claim write,
+ * or bends one release, and reads what reached bd in `writes`.
+ *
+ * @param {Record<string, Record<string, any> & { status: string, assignee?: string }>} seed
+ */
+function liveIssues(seed) {
+  /** @type {Record<string, { id: string, status: string, assignee: string, dependencies: any[], metadata: Record<string, string> }>} */
+  const issues = {};
+  /** @type {Record<string, any>} */
+  const config = {};
+  /** @type {Array<{ kind: 'claim'|'release', id: string, actor: string }>} */
+  const writes = [];
+  const faults = {
+    down: false,
+    refuse_release: false,
+    down_after_release: false,
+    lose_claim_readback: false
+  };
+  /** @type {{ claiming: null|(() => any), claimed: null|(() => any) }} */
+  const hooks = { claiming: null, claimed: null };
+  let lost_reads = 0;
+  for (const [id, { status, assignee = '', ...rest }] of Object.entries(seed)) {
+    issues[id] = {
+      id,
+      status,
+      assignee,
+      dependencies: rest.dependencies ?? [],
+      metadata: { route: 'quick_fix', ...rest.metadata }
+    };
+    config[id] = Object.defineProperties(
+      { ...rest },
+      {
+        status: { enumerable: true, get: () => issues[id].status },
+        ready: {
+          enumerable: true,
+          get: () => {
+            if (faults.down) {
+              throw new Error('bd is down');
+            }
+            return issues[id].status === 'open';
+          }
+        }
+      }
+    );
+  }
+  const refused = { code: 1, stdout: '', stderr: 'refused' };
+  const adapter = createBdMetadata({
+    requireCapability: async () => ({ ok: true }),
+    run: async (args) => {
+      const id = args[1];
+      const issue = issues[id];
+      const actor = args[args.indexOf('--actor') + 1];
+      const kind = args.includes('--assignee') ? 'release' : 'claim';
+      if (faults.down) {
+        return refused;
+      }
+      if (kind === 'claim') {
+        await hooks.claiming?.();
+      }
+      writes.push({ kind, id, actor });
+      if (
+        (kind === 'release' && faults.refuse_release) ||
+        (issue.assignee && issue.assignee !== actor)
+      ) {
+        return refused;
+      }
+      if (kind === 'release') {
+        Object.assign(issue, { status: 'open', assignee: '' });
+        faults.down = faults.down_after_release;
+      } else {
+        Object.assign(issue, { status: 'in_progress', assignee: actor });
+        lost_reads = faults.lose_claim_readback ? 1 : 0;
+        await hooks.claimed?.();
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    },
+    runJson: /** @type {any} */ (
+      async (/** @type {string} */ _family, /** @type {string[]} */ args) => {
+        if (faults.down || lost_reads > 0) {
+          lost_reads = 0;
+          throw new Error('bd did not answer');
+        }
+        return { ok: true, data: { ...issues[args[1]] } };
+      }
+    )
+  });
+  return {
+    issues,
+    config,
+    writes,
+    faults,
+    hooks,
+    /** @param {any} bd */
+    attach(bd) {
+      Object.assign(bd, {
+        readIssue: adapter.readIssue,
+        readStatus: adapter.readStatus,
+        ensureWorkerClaim: adapter.ensureWorkerClaim,
+        releaseWorkerClaim: adapter.releaseWorkerClaim
+      });
+    },
+    /**
+     * Resolves when the server dies inside the next claim write, right before
+     * or right after bd applied it.
+     *
+     * @param {'claiming'|'claimed'} point
+     * @returns {Promise<void>}
+     */
+    cutAt(point) {
+      return new Promise((resolve) => {
+        hooks[point] = () => {
+          hooks[point] = null;
+          resolve();
+          return new Promise(() => {});
+        };
+      });
+    }
+  };
+}
+
+describe('claims an interrupted start leaves behind (UI-rh8q)', () => {
+  const BEAD = 'UI-1';
+  const CUT = 'UI-1-1798128000000-2';
+  const PRIOR = 'UI-1-1798128000000-1';
+  const HEAD = 'a'.repeat(40);
+  const BASE = 'b'.repeat(40);
+
+  /**
+   * A server over live issues whose restart keeps the queue, the history and
+   * bd, and forgets everything else.
+   *
+   * @param {ReturnType<typeof liveIssues>} live
+   * @param {Record<string, any>} [extra]
+   */
+  function claimEnv(live, extra = {}) {
+    let at = 1798129000000;
+    const env = setup({
+      config: live.config,
+      store: makeQueueStore({
+        timeline: createBeadTimeline({ workspace_root: WS })
+      }),
+      probePid: () => ({ alive: false, started_at: null }),
+      now: () => at,
+      ...extra
+    });
+    live.attach(env.bd);
+    return {
+      ...env,
+      restart() {
+        at += 60_000;
+        return env.restart();
+      },
+      /** @param {string} attempt_id */
+      record(attempt_id) {
+        return env.store.readAttempt(
+          WS,
+          attempt_id.replace(/-\d+-\d+$/, ''),
+          attempt_id
+        );
+      }
+    };
+  }
+
+  /**
+   * The durable record of a start the previous server never finished.
+   *
+   * @param {any} store
+   * @param {Record<string, any>} [patch]
+   */
+  function seedStart(store, patch = {}) {
+    const attempt_id = patch.attempt_id ?? CUT;
+    const appended = store.appendAttempt(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      attempt: {
+        attempt_id,
+        bead_id: attempt_id.replace(/-\d+-\d+$/, ''),
+        repo: '/repo',
+        status: 'running',
+        started_at: null,
+        pid: null,
+        claim_actor: 'bdui-' + attempt_id,
+        worker_claim: 'pending',
+        ...patch
+      }
+    });
+    expect(appended.ok).toBe(true);
+  }
+
+  /** An earlier session of the bead that stopped with its claim given back. */
+  const stopped_session = {
+    attempt_id: PRIOR,
+    runner: 'claude',
+    model: 'opus',
+    effort: 'high',
+    claude_account: 'active@example.com',
+    session_id: 'session-1',
+    target_base: 'main',
+    base_oid: BASE,
+    head_oid: HEAD,
+    started_at: 500,
+    finished_at: 900,
+    worker_claim: 'released'
+  };
+  const failed_session = {
+    ...stopped_session,
+    status: 'failed',
+    cause: 'session_failed:is_error'
+  };
+  const waiting_session = {
+    ...stopped_session,
+    status: 'waiting',
+    cause: 'prerequisite_unmet',
+    cause_detail: {
+      summary: '대기 · blocks:UI-9',
+      blockers: [{ id: 'UI-9', rig: null, status: 'open' }],
+      bead_status: 'in_progress'
+    }
+  };
+
+  /**
+   * A bead whose waiting session returns on the next pass: its prerequisite
+   * is closed and its worktree still holds the recorded HEAD.
+   *
+   * @param {ReturnType<typeof liveIssues>} live
+   */
+  function returningEnv(live) {
+    const env = claimEnv(live, {
+      resolveBase: async () => ({ ok: true, base: 'main', base_oid: BASE })
+    });
+    env.worktree.removeIfDiscardable.mockResolvedValue({
+      ok: false,
+      state: 'unique',
+      reason: null,
+      removed: false,
+      cause: 'dirty_unique',
+      owned: true,
+      identity: {
+        worktree_realpath: '/wt/UI-1',
+        branch: BEAD,
+        head_sha: HEAD,
+        base_oid: BASE,
+        status_digest: 'c'.repeat(64)
+      },
+      summary: {
+        staged_count: 1,
+        unstaged_count: 1,
+        untracked_count: 0,
+        branch_ahead: 0,
+        head_ahead: 0
+      }
+    });
+    seedStart(env.store, waiting_session);
+    seedQueue(env.store, [BEAD]);
+    return env;
+  }
+
+  /** @param {any} env */
+  function attemptIds(env) {
+    return Object.keys(env.store.snapshot(WS).attempts);
+  }
+
+  test.each(/** @type {const} */ (['claiming', 'claimed']))(
+    'starts the bead once more after the server dies at %s',
+    async (point) => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const env = claimEnv(live);
+      seedQueue(env.store, [BEAD]);
+      const dead = live.cutAt(point);
+      void env.scheduler.tick(WS);
+      await dead;
+      const [cut] = attemptIds(env);
+      const restarted = env.restart();
+
+      await restarted.reconcile(WS);
+      await restarted.reconcile(WS);
+
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+      expect(env.record(cut)).toMatchObject({
+        status: 'superseded',
+        cause: 'dispatch_interrupted',
+        worker_claim: 'released'
+      });
+      expect(live.issues[BEAD].assignee).not.toBe('bdui-' + cut);
+    }
+  );
+
+  test('starts the bead once more after the server dies past the written claim', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    const setMetadata = env.bd.setMetadata.bind(env.bd);
+    const dead = new Promise((resolve) => {
+      vi.spyOn(env.bd, 'setMetadata').mockImplementationOnce(() => {
+        resolve(undefined);
+        env.bd.setMetadata = setMetadata;
+        return new Promise(() => {});
+      });
+    });
+    void env.scheduler.tick(WS);
+    await dead;
+    const [cut] = attemptIds(env);
+    const claim = env.record(cut)?.worker_claim;
+    const restarted = env.restart();
+
+    await restarted.reconcile(WS);
+    await restarted.reconcile(WS);
+
+    expect(claim).toBe('written');
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test.each(/** @type {const} */ (['pending', 'written', 'released']))(
+    'starts the bead once more after a release cut off with its record %s',
+    async (worker_claim) => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const env = claimEnv(live);
+      seedQueue(env.store, [BEAD]);
+      seedStart(env.store, { worker_claim });
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+      expect(env.record(CUT)).toMatchObject({
+        status: 'superseded',
+        worker_claim: 'released'
+      });
+    }
+  );
+
+  test.each(/** @type {const} */ (['pending', 'written']))(
+    'releases a %s claim on the pass after a refused release',
+    async (worker_claim) => {
+      const live = liveIssues({
+        [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+      });
+      const env = claimEnv(live);
+      seedQueue(env.store, [BEAD]);
+      seedStart(env.store, { worker_claim });
+      live.faults.refuse_release = true;
+
+      await env.scheduler.reconcile(WS);
+      const held = env.store.snapshot(WS).attempts[CUT];
+      const early = [...env.runner.spawnOrder];
+      live.faults.refuse_release = false;
+      await env.scheduler.reconcile(WS);
+
+      expect(held).toMatchObject({ status: 'superseded', worker_claim });
+      expect(early).toEqual([]);
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+    }
+  );
+
+  test('starts the bead on the pass that confirms an earlier release', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    seedStart(env.store);
+    live.faults.down_after_release = true;
+
+    await env.scheduler.reconcile(WS);
+    const early = [...env.runner.spawnOrder];
+    live.faults.down = false;
+    live.faults.down_after_release = false;
+    await env.scheduler.reconcile(WS);
+
+    expect(early).toEqual([]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('reaches a serial head behind twenty claims it cannot release', async () => {
+    const blocked = Array.from({ length: 20 }, (_row, index) => `PR-${index}`);
+    const live = liveIssues({
+      ...Object.fromEntries(
+        blocked.map((id) => [
+          id,
+          {
+            status: 'in_progress',
+            assignee: `bdui-${id}-1798128000000-1`,
+            metadata: { pr_url: 'https://github.com/o/r/pull/1' }
+          }
+        ])
+      ),
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live);
+    seedLanes(env.store, { s1: [BEAD] });
+    for (const id of blocked) {
+      seedStart(env.store, {
+        attempt_id: `${id}-1798128000000-1`,
+        status: 'failed',
+        worker_claim: 'written'
+      });
+    }
+    seedStart(env.store, { status: 'superseded' });
+
+    await env.scheduler.reconcile(WS);
+    const early = [...env.runner.spawnOrder];
+    await env.scheduler.reconcile(WS);
+
+    expect(early).toEqual([]);
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('restarts a serial head before the bead behind it', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT },
+      'UI-2': { status: 'open' }
+    });
+    const env = claimEnv(live);
+    seedLanes(env.store, { s1: [BEAD, 'UI-2'] });
+    seedStart(env.store, { serial_lane_id: 's1' });
+    await env.scheduler.reconcile(WS);
+    await env.scheduler.tick(WS);
+    const early = [...env.runner.spawnOrder];
+    env.runner.finish(BEAD, { success: true });
+    await flush();
+    await flush();
+    live.issues[BEAD].status = 'closed';
+
+    env.store.forceSettlePrWait(WS, { bead_id: BEAD, merge_sha: HEAD });
+    await env.scheduler.tick(WS);
+
+    expect(early).toEqual([BEAD]);
+    expect(env.runner.spawnOrder).toEqual([BEAD, 'UI-2']);
+  });
+
+  test('gives back a claim whose readback a live server lost', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    live.faults.lose_claim_readback = true;
+
+    await env.scheduler.tick(WS);
+    live.faults.lose_claim_readback = false;
+    const [failed] = attemptIds(env);
+    const record = env.record(failed);
+    const { status, assignee } = live.issues[BEAD];
+    const resumed = await env.scheduler.resume(WS, failed, {
+      continuation: 'fresh_current',
+      job_retry_authorized: true
+    });
+
+    expect(record).toMatchObject({
+      status: 'failed',
+      cause: 'claim_readback_failed',
+      worker_claim: 'released'
+    });
+    expect({ status, assignee }).toEqual({ status: 'open', assignee: '' });
+    expect(resumed).toMatchObject({ ok: true });
+  });
+
+  test('records an unconfirmed claim before a failed attempt resumes in bd', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedStart(env.store, failed_session);
+    seedQueue(env.store, [BEAD]);
+    /** @type {any} */
+    let recorded = null;
+    live.hooks.claiming = () => {
+      recorded = Object.values(env.store.snapshot(WS).attempts).at(-1);
+    };
+
+    await env.scheduler.resume(WS, PRIOR, { job_retry_authorized: true });
+
+    expect(recorded).toMatchObject({
+      resumed_from: PRIOR,
+      claim_actor: 'bdui-' + PRIOR,
+      worker_claim: 'pending'
+    });
+  });
+
+  test('keeps a claim unwritten when its record cannot be saved', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    const updateAttempt = env.store.updateAttempt.bind(env.store);
+    vi.spyOn(env.store, 'updateAttempt').mockImplementation(
+      (workspace, input) =>
+        input.patch.worker_claim === 'pending'
+          ? {
+              ok: false,
+              conflict: false,
+              queue: env.store.snapshot(workspace)
+            }
+          : updateAttempt(workspace, input)
+    );
+
+    await env.scheduler.tick(WS);
+
+    expect(live.writes).toEqual([]);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('starts the bead once more after a failed attempt resume is cut off', async () => {
+    const live = liveIssues({ [BEAD]: { status: 'open' } });
+    const env = claimEnv(live);
+    seedStart(env.store, failed_session);
+    seedQueue(env.store, [BEAD]);
+    const dead = live.cutAt('claimed');
+    void env.scheduler.resume(WS, PRIOR, { job_retry_authorized: true });
+    await dead;
+    const restarted = env.restart();
+
+    await restarted.reconcile(WS);
+    await restarted.reconcile(WS);
+
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+    expect(env.record(PRIOR)).toMatchObject({ status: 'failed' });
+  });
+
+  test('starts the bead once more after a waiting attempt return is cut off', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'open' },
+      'UI-9': { status: 'closed' }
+    });
+    const env = returningEnv(live);
+    /** @type {any} */
+    let recorded = null;
+    live.hooks.claiming = () => {
+      recorded ??= Object.values(env.store.snapshot(WS).attempts).at(-1);
+    };
+    const dead = live.cutAt('claimed');
+    void env.scheduler.tick(WS);
+    await dead;
+    const restarted = env.restart();
+
+    await restarted.reconcile(WS);
+    await restarted.reconcile(WS);
+
+    expect(recorded).toMatchObject({
+      resumed_from: PRIOR,
+      claim_actor: 'bdui-' + PRIOR,
+      worker_claim: 'pending'
+    });
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test('gives back the claim of a return cancelled while it was written', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'open' },
+      'UI-9': { status: 'closed' }
+    });
+    const env = returningEnv(live);
+    live.hooks.claimed = () => {
+      env.store.setAutoAdvance(WS, false);
+    };
+
+    await env.scheduler.tick(WS);
+
+    expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+    expect(attemptIds(env)).toEqual([PRIOR]);
+    expect(env.record(PRIOR)).toMatchObject(waiting_session);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test('keeps a cancelled return until its claim is given back', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'open' },
+      'UI-9': { status: 'closed' }
+    });
+    const env = returningEnv(live);
+    live.hooks.claimed = () => {
+      env.store.setAutoAdvance(WS, false);
+      live.faults.refuse_release = true;
+    };
+
+    await env.scheduler.tick(WS);
+    const held = Object.values(env.store.snapshot(WS).attempts).at(-1);
+    const before = live.issues[BEAD].status;
+    live.faults.refuse_release = false;
+    await env.scheduler.reconcile(WS);
+
+    expect(held).toMatchObject({
+      resumed_from: PRIOR,
+      status: 'superseded',
+      worker_claim: 'pending'
+    });
+    expect(before).toBe('in_progress');
+    expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+    expect(env.record(PRIOR)).toMatchObject(waiting_session);
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  describe('a reserved resume of a failed attempt', () => {
+    /**
+     * A session that failed on its own, and the server that died right after
+     * its reserved child claimed the bead.
+     *
+     * @param {ReturnType<typeof liveIssues>} live
+     * @param {(env: any, failed_id: string) => void} [arrange]
+     */
+    async function cutResume(live, arrange) {
+      const env = claimEnv(live, {
+        verifyOk: false,
+        workRecoveryPolicy: {
+          ...work_recovery_policy,
+          workRecoveryReady: () => false
+        }
+      });
+      seedQueue(env.store, [BEAD]);
+      await env.scheduler.tick(WS);
+      const [failed_id] = attemptIds(env);
+      env.runner.eventsFor(BEAD).emit('session_id', 'session-1');
+      arrange?.(env, failed_id);
+      const dead = live.cutAt('claimed');
+      env.runner.finish(BEAD, {
+        success: false,
+        reason: 'is_error',
+        exit: 23,
+        summary: 'implementation error'
+      });
+      await dead;
+      const [, child_id] = attemptIds(env);
+      return { env, failed_id, child_id };
+    }
+
+    test('returns its claim to the failed attempt when the reservation ends', async () => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const { env, failed_id, child_id } = await cutResume(live);
+      const child = env.record(child_id);
+      const { fingerprints } =
+        env.store.snapshot(WS).attempt_failure_resumes[BEAD];
+      const failed = env.record(failed_id);
+      const restarted = env.restart();
+
+      env.store.clearAttemptFailureResume(WS, {
+        bead_id: BEAD,
+        child_attempt_id: child_id
+      });
+      await restarted.reconcile(WS);
+      await restarted.tick(WS);
+
+      expect(child).toMatchObject({
+        claim_actor: 'bdui-' + failed_id,
+        worker_claim: 'pending'
+      });
+      expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+      expect(attemptIds(env)).toEqual([failed_id]);
+      expect(env.record(failed_id)).toEqual({
+        ...failed,
+        status: 'failed',
+        claim_actor: 'bdui-' + failed_id,
+        worker_claim: 'released'
+      });
+      expect(env.store.snapshot(WS).attempt_failure_resumes[BEAD]).toEqual({
+        fingerprints,
+        reservation: null
+      });
+      expect(env.runner.spawnOrder).toEqual([BEAD]);
+    });
+
+    test('continues under its owed claim after a restart', async () => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const { env, failed_id, child_id } = await cutResume(live);
+      const append = vi.spyOn(env.store, 'appendAttempt');
+      const restarted = env.restart();
+
+      await restarted.reconcile(WS);
+      await restarted.tick(WS);
+
+      const again = append.mock.results[0]?.value.queue.attempts[child_id];
+      expect(again).toMatchObject({
+        claim_actor: 'bdui-' + failed_id,
+        worker_claim: 'pending'
+      });
+      expect(env.runner.spawnOrder).toEqual([BEAD, BEAD]);
+      expect(env.record(child_id)).toMatchObject({
+        status: 'running',
+        resumed_from: failed_id,
+        worker_claim: 'written'
+      });
+    });
+
+    test('claims under its own name after a failure that recorded none', async () => {
+      const live = liveIssues({ [BEAD]: { status: 'open' } });
+      const { env, failed_id, child_id } = await cutResume(
+        live,
+        (server, attempt_id) => {
+          server.store.updateAttempt(WS, {
+            attempt_id,
+            patch: { claim_actor: undefined, worker_claim: null }
+          });
+          Object.assign(live.issues[BEAD], { status: 'open', assignee: '' });
+        }
+      );
+      const restarted = env.restart();
+
+      env.store.clearAttemptFailureResume(WS, { bead_id: BEAD });
+      const returned = env.record(failed_id);
+      await restarted.reconcile(WS);
+
+      expect(returned).toMatchObject({
+        claim_actor: 'bdui-' + child_id,
+        worker_claim: 'pending'
+      });
+      expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+    });
+  });
+
+  describe('a reserved child an older server claimed under its own name', () => {
+    const CHILD = 'UI-1-1798128000000-3';
+
+    /**
+     * That server's records after its restart: the failure's own claim was given
+     * back, and the child holds the bead under a name of its own.
+     *
+     * @param {ReturnType<typeof liveIssues>} live
+     * @param {string} claim_actor - The failed attempt's name.
+     */
+    function olderEnv(live, claim_actor) {
+      const env = claimEnv(live);
+      seedStart(env.store, {
+        ...failed_session,
+        status: 'running',
+        claim_actor
+      });
+      env.store.updateAttempt(WS, {
+        attempt_id: PRIOR,
+        patch: { status: 'failed' },
+        failure_resume: {
+          child_attempt_id: CHILD,
+          fingerprint: 'first-error',
+          tier: 'individual',
+          route: null
+        }
+      });
+      seedStart(env.store, {
+        attempt_id: CHILD,
+        status: null,
+        worker_claim: 'written'
+      });
+      seedQueue(env.store, [BEAD]);
+      return env;
+    }
+
+    test.each(['bdui-' + PRIOR, 'operator'])(
+      'gives the bead back when the reservation of %s ends',
+      async (claim_actor) => {
+        const live = liveIssues({
+          [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CHILD }
+        });
+        const env = olderEnv(live, claim_actor);
+        const restarted = env.restart();
+
+        env.store.clearAttemptFailureResume(WS, { bead_id: BEAD });
+        await restarted.reconcile(WS);
+
+        expect(live.writes).toEqual([
+          { kind: 'release', id: BEAD, actor: 'bdui-' + CHILD }
+        ]);
+        expect(live.issues[BEAD]).toMatchObject({
+          status: 'open',
+          assignee: ''
+        });
+        expect(env.record(PRIOR)).toMatchObject({
+          status: 'failed',
+          worker_claim: 'released'
+        });
+        expect(env.runner.spawnOrder).toEqual([]);
+      }
+    );
+
+    test('leaves the bead to a person who took it again since', async () => {
+      const live = liveIssues({
+        [BEAD]: { status: 'in_progress', assignee: 'operator' }
+      });
+      const env = olderEnv(live, 'operator');
+      const restarted = env.restart();
+
+      env.store.clearAttemptFailureResume(WS, { bead_id: BEAD });
+      await restarted.reconcile(WS);
+      await restarted.reconcile(WS);
+
+      expect(live.writes).toEqual([]);
+      expect(live.issues[BEAD]).toMatchObject({
+        status: 'in_progress',
+        assignee: 'operator'
+      });
+    });
+  });
+
+  test('writes nothing to bd once a discard lands inside the periodic pass', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live);
+    seedStart(env.store, { status: 'failed' });
+    const readMetadata = env.bd.readMetadata.bind(env.bd);
+    vi.spyOn(env.bd, 'readMetadata').mockImplementation((bead_id, key) => {
+      if (key === 'pr_url') {
+        seedActiveDiscard(env.store, BEAD, CUT);
+      }
+      return readMetadata(bead_id, key);
+    });
+
+    await env.scheduler.reconcile(WS);
+
+    expect(Object.keys(env.store.snapshot(WS).discard_operations)).toHaveLength(
+      1
+    );
+    expect(live.writes).toEqual([]);
+    expect(env.record(CUT)?.worker_claim).toBe('pending');
+  });
+
+  describe('a session lane cut off before its window', () => {
+    /**
+     * @param {{ transport?: string, attempt?: Record<string, any>, rows?: any[], extra?: Record<string, any> }} [input]
+     */
+    function laneEnv(input = {}) {
+      vi.stubEnv('BDUI_LOCAL_WORKER_TRANSPORT', input.transport ?? 'hub');
+      onTestFinished(() => {
+        vi.unstubAllEnvs();
+      });
+      const panes = { ok: true, rows: input.rows ?? [] };
+      const launcher = {
+        listPanesExtended: vi.fn(async (/** @type {string} */ marker) =>
+          marker !== SESSION_LANE_PANE_MARKER
+            ? { ok: true, rows: [] }
+            : panes.ok
+              ? { ok: true, rows: [...panes.rows] }
+              : { ok: false, error: 'hub is down' }
+        ),
+        paneAlive: vi.fn(async () => 'dead'),
+        launch: vi.fn(async (/** @type {any} */ launch) => {
+          const row = {
+            key: BEAD,
+            attempt_id: launch.attempt_id,
+            pane: 'w1:p7',
+            dead: '0',
+            mux: 'herdr',
+            session: 'hub',
+            window: BEAD,
+            cwd: launch.cwd,
+            agent_running: '1',
+            agent_attention: ''
+          };
+          panes.rows.push(row);
+          return {
+            session: 'launched',
+            placement: 'inquiry',
+            tmux_session: 'hub',
+            tmux_window: BEAD,
+            mux: 'herdr',
+            pane_id: row.pane
+          };
+        }),
+        killWindow: vi.fn(async () => ({ ok: true }))
+      };
+      const live = liveIssues({
+        [BEAD]: {
+          status: 'in_progress',
+          assignee: 'bdui-' + CUT,
+          labels: ['worker-ineligible']
+        }
+      });
+      const env = claimEnv(live, {
+        interactiveLauncher: launcher,
+        ...input.extra
+      });
+      seedQueue(env.store, [BEAD]);
+      seedStart(env.store, { exec: 'session', ...input.attempt });
+      return { ...env, live, launcher, panes };
+    }
+
+    test('opens its window once on a server that records every opening', async () => {
+      const env = laneEnv();
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(env.launcher.launch).toHaveBeenCalledTimes(1);
+      expect(env.record(CUT)).toMatchObject({
+        status: 'superseded',
+        cause: 'dispatch_interrupted',
+        worker_claim: 'released'
+      });
+    });
+
+    test.each([
+      [
+        'a window number',
+        {
+          attempt: {
+            interactive: {
+              pane_id: '%5',
+              tmux_session: 'hub',
+              tmux_window: BEAD
+            }
+          }
+        }
+      ],
+      ['a session id', { attempt: { session_id: 'session-1' } }],
+      ['a start time', { attempt: { started_at: 500 } }],
+      ['another way of opening windows', { transport: 'tmux' }]
+    ])('leaves the attempt to a person after %s', async (_name, input) => {
+      const env = laneEnv(input);
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(env.launcher.launch).not.toHaveBeenCalled();
+      expect(env.record(CUT)).toMatchObject({
+        status: 'failed',
+        cause: 'session_exited',
+        worker_claim: 'released'
+      });
+      expect(env.live.issues[BEAD].status).toBe('open');
+    });
+
+    test('leaves the attempt to a person after a window only its record knew', async () => {
+      const env = laneEnv();
+      env.store.recordInteractiveSession(WS, {
+        bead_id: BEAD,
+        kind: 'session_lane',
+        provider: 'claude',
+        session_id: null,
+        session_id_source: null,
+        mode: 'fresh',
+        source: 'attempt',
+        attempt_id: CUT,
+        pane_id: '%5',
+        tmux_session: 'hub',
+        tmux_window: BEAD,
+        cwd: '/wt/UI-1',
+        launched_at: 1798128000000,
+        state: 'live'
+      });
+
+      await env.scheduler.reconcile(WS);
+      const { interactive_sessions } = env.store.snapshot(WS);
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(interactive_sessions).toEqual({});
+      expect(env.launcher.launch).not.toHaveBeenCalled();
+      expect(env.record(CUT)).toMatchObject({
+        status: 'failed',
+        cause: 'session_exited',
+        worker_claim: 'released',
+        interactive: { pane_id: '%5' }
+      });
+    });
+
+    test.each(/** @type {const} */ (['discard', 'human wait']))(
+      'leaves the attempt to a %s accepted while the windows are listed',
+      async (owner) => {
+        let blocked = false;
+        const env = laneEnv({
+          extra: {
+            store: makeQueueStore({
+              timeline: createBeadTimeline({ workspace_root: WS }),
+              humanWaitBlocked: () => blocked
+            })
+          }
+        });
+        await env.scheduler.reconcile(WS);
+        env.launcher.listPanesExtended.mockImplementationOnce(async () => {
+          if (owner === 'discard') {
+            seedActiveDiscard(env.store, BEAD, CUT);
+          } else {
+            blocked = true;
+          }
+          return { ok: true, rows: [] };
+        });
+
+        await env.scheduler.reconcile(WS);
+
+        expect(env.record(CUT)).toMatchObject({
+          status: 'running',
+          worker_claim: 'pending'
+        });
+        expect(env.live.writes).toEqual([]);
+        expect(env.launcher.launch).not.toHaveBeenCalled();
+      }
+    );
+
+    test('waits while the window list cannot be read', async () => {
+      const env = laneEnv();
+      await env.scheduler.reconcile(WS);
+      env.panes.ok = false;
+
+      await env.scheduler.reconcile(WS);
+
+      expect(env.launcher.launch).not.toHaveBeenCalled();
+      expect(env.record(CUT)).toMatchObject({
+        status: 'running',
+        worker_claim: 'pending'
+      });
+    });
+
+    test('waits while a window of the bead is open', async () => {
+      const env = laneEnv();
+      await env.scheduler.reconcile(WS);
+      env.panes.rows.push({
+        key: BEAD,
+        pane: '%9',
+        dead: '0',
+        mux: 'tmux',
+        session: 'hub',
+        window: BEAD,
+        cwd: '/wt/UI-1'
+      });
+
+      await env.scheduler.reconcile(WS);
+
+      expect(env.launcher.launch).not.toHaveBeenCalled();
+      expect(env.record(CUT)?.status).toBe('running');
+    });
+  });
+
+  test("gives back an unconfirmed claim under a parent attempt's name", async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + PRIOR }
+    });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    seedStart(env.store, { claim_actor: 'bdui-' + PRIOR });
+
+    await env.scheduler.reconcile(WS);
+
+    expect(live.writes[0]).toEqual({
+      kind: 'release',
+      id: BEAD,
+      actor: 'bdui-' + PRIOR
+    });
+    expect(env.runner.spawnOrder).toEqual([BEAD]);
+  });
+
+  test.each([
+    'person',
+    'bdui-operator',
+    'bdui-UI-1-review',
+    'bdui-UI-12-1798128000000-1'
+  ])(
+    'leaves an unconfirmed claim under the name %s to its person',
+    async (claim_actor) => {
+      const live = liveIssues({
+        [BEAD]: { status: 'in_progress', assignee: claim_actor }
+      });
+      const env = claimEnv(live);
+      seedQueue(env.store, [BEAD]);
+      seedStart(env.store, { claim_actor });
+
+      await env.scheduler.reconcile(WS);
+      await env.scheduler.reconcile(WS);
+
+      expect(live.writes).toEqual([]);
+      expect(live.issues[BEAD]).toMatchObject({
+        status: 'in_progress',
+        assignee: claim_actor
+      });
+      expect(env.runner.spawnOrder).toEqual([]);
+    }
+  );
+
+  test('gives back the claim of a launch whose window was refused', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live);
+    seedStart(env.store, { worker_claim: 'written' });
+    env.store.updateAttempt(WS, {
+      attempt_id: CUT,
+      patch: {
+        status: 'failed',
+        transport: 'hub',
+        hub_phase: 'refused',
+        continuity: { phase: 'work', slot: true }
+      }
+    });
+
+    await env.scheduler.reconcile(WS);
+
+    expect(live.issues[BEAD]).toMatchObject({ status: 'open', assignee: '' });
+    expect(env.record(CUT)?.worker_claim).toBe('released');
+  });
+
+  test('closes the record alone when someone else holds the bead', async () => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'person' }
+    });
+    const env = claimEnv(live);
+    seedQueue(env.store, [BEAD]);
+    seedStart(env.store);
+
+    await env.scheduler.reconcile(WS);
+
+    expect(live.writes).toEqual([]);
+    expect(env.record(CUT)?.worker_claim).toBe('released');
+    expect(env.runner.spawnOrder).toEqual([]);
+  });
+
+  test.each([
+    [
+      'a live attempt',
+      /** @param {any} env */ (env) =>
+        seedStart(env.store, {
+          attempt_id: 'UI-1-1798128000000-9',
+          pid: 4242,
+          started_at: 1000
+        }),
+      true
+    ],
+    [
+      'an open window',
+      /** @param {any} env */ (env) =>
+        env.store.updateAttempt(WS, {
+          attempt_id: CUT,
+          patch: { transport: 'hub', hub_phase: 'live' }
+        }),
+      false
+    ],
+    [
+      'a discard',
+      /** @param {any} env */ (env) => seedActiveDiscard(env.store, BEAD, CUT),
+      false
+    ]
+  ])('writes nothing to bd beside %s', async (_name, arrange, alive) => {
+    const live = liveIssues({
+      [BEAD]: { status: 'in_progress', assignee: 'bdui-' + CUT }
+    });
+    const env = claimEnv(live, {
+      probePid: () => ({ alive, started_at: 1000 })
+    });
+    seedStart(env.store, { status: 'failed' });
+    arrange(env);
+
+    await env.scheduler.reconcile(WS);
+
+    expect(live.writes).toEqual([]);
+    expect(env.record(CUT)?.worker_claim).toBe('pending');
   });
 });

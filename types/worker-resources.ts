@@ -38,6 +38,13 @@ export interface VerificationResource {
   wait_started_ms?: number;
   wait_deadline_ms?: number;
   wait_reason?: ResourceWait['wait_reason'];
+  /** When the wait for a seat ends without one. Each field is absent if unknown. */
+  seat_deadline_ms?: number;
+  /** The runner's own resubmissions after that end, and when the last one was. */
+  seat_resubmits_used?: number;
+  seat_resubmitted_ms?: number;
+  /** When a long wait first raised this ordinary check to the rank of Worker checks. */
+  promoted_ms?: number;
   requested: number;
   granted: number | null;
 }

@@ -758,3 +758,34 @@ describe('preference (UI-unf5 §3.2–§3.3)', () => {
     expect(out.relations['UI-1|UI-2']).not.toHaveProperty('prefer');
   });
 });
+
+describe('order through beads that are not compared (UI-ua50)', () => {
+  test('orders two beads linked only through another repository', () => {
+    const facts = input({
+      candidates: ['UI-b'],
+      members: ['UI-a'],
+      blocked_by: { 'UI-a': ['ops-1'] },
+      waits: [{ blocker: 'UI-b', blockee: 'ops-1' }]
+    });
+
+    const out = placementRelations(facts);
+
+    expect(out.relations['UI-a|UI-b']).toMatchObject({
+      relation: 'b_first',
+      source: 'fixed',
+      basis: 'blocks'
+    });
+  });
+
+  test('leaves two beads behind one shared prerequisite unordered', () => {
+    const facts = input({
+      candidates: ['UI-b'],
+      members: ['UI-a'],
+      blocked_by: { 'UI-a': ['ops-1'], 'UI-b': ['ops-1'] }
+    });
+
+    const out = placementRelations(facts);
+
+    expect(out.relations).toEqual({});
+  });
+});

@@ -515,9 +515,13 @@ function releaseBdSlot() {
  * closed; a stdin write error (for example EPIPE) is ignored because the exit
  * code and stdout stay the result.
  *
+ * `options.on_spawn` is told the child's pid as soon as it runs: a detached
+ * child can outlive this process, and a caller that has to recognize it later
+ * must save its identity before the result exists.
+ *
  * @param {string} bin - Binary name or absolute path.
  * @param {string[]} args - Arguments (pre-split, no shell).
- * @param {{ cwd?: string, env?: Record<string, string | undefined>, timeout_ms?: number, input?: string }} [options]
+ * @param {{ cwd?: string, env?: Record<string, string | undefined>, timeout_ms?: number, input?: string, on_spawn?: (pid: number) => void }} [options]
  * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
  */
 export function runShell(bin, args, options = {}) {
@@ -534,6 +538,9 @@ export function runShell(bin, args, options = {}) {
       path.basename(bin) === 'git'
         ? spawnCommand(bin, args, spawn_opts)
         : spawn(bin, args, spawn_opts);
+    if (options.on_spawn && typeof child.pid === 'number') {
+      options.on_spawn(child.pid);
+    }
 
     /** @type {string[]} */
     const out_chunks = [];

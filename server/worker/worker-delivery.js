@@ -6,7 +6,13 @@ import { isDeepStrictEqual } from 'node:util';
 import { isDiscordThread } from '../../app/protocol.js';
 import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
 import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
+import {
+  createHaltReplies,
+  isHaltAnswer,
+  refusedAnswer
+} from './halt-actions-reply.js';
 import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
+import { isNoticeKey } from './notice-owner.js';
 import { resolutionMatches, windowKey } from './repo-resolution.js';
 import { workspaceSlug, workspaceStateDir } from './state-paths.js';
 import {
@@ -134,6 +140,9 @@ export async function probeWorker(hub) {
     ? probe.agents
     : null;
 }
+
+/** Why an answer to a notice is turned away before anything is looked at. */
+const UNCONFIRMED = '이 답은 버튼으로 확인되지 않아 실행하지 않았습니다.';
 
 /** @param {any} state
  * @param {Boundary} saved
@@ -340,8 +349,199 @@ export function discordDelivery(events) {
   return { state, ...(url ? { url } : {}) };
 }
 
+/** The hub's event kinds that put a question in front of a person. */
+const DIALOGS = ['question', 'permission', 'plan', 'trust'];
+
+/** @typedef {ReturnType<typeof createThreadQuestions>} ThreadQuestions */
+/** @typedef {{bead_id:string,tmux_window?:string|null,pane_id?:string|null,session_id?:string|null,attempt_id?:string|null}} ThreadWindow */
 /**
- * @param {{root_dir:string,store:QueueStore,feed:ReturnType<typeof import('./history-feed.js').createHistoryFeed>,owner:ReturnType<typeof import('./notice-owner.js').createNoticeOwner>,hub?:WorkerHub,changed?:()=>void}} deps
+ * Question events, still open or already ended, and whether one waits now.
+ *
+ * @typedef {{questions:string[],waiting:boolean}} Asked
+ */
+/** @typedef {{id:string,subject:string|null}} HubWindow */
+
+/**
+ * What the issue threads already ask (UI-r7q6 "스레드에 질문 글이 있는지
+ * 가리는 법"). Read-only, and every method rejects when the hub gives no usable
+ * answer: a caller must not read that as "no question".
+ *
+ * @param {{root_dir:string,hub?:WorkerHub,windowSubject?:(tmux_window:string)=>string|null,windowRecord?:(tmux_window:string)=>ThreadWindow|null}} deps
+ * `windowSubject` names what the hub files a conversation window under: a
+ * shared repository failure's window belongs to no single issue.
+ * `windowRecord` is the open conversation window of that name.
+ */
+export function createThreadQuestions({
+  root_dir,
+  hub = workerHub,
+  windowSubject,
+  windowRecord
+}) {
+  /**
+   * @param {any} query
+   * @returns {Promise<any[]>}
+   */
+  async function events(query) {
+    const result = await hub('delivery-status', { root_dir, ...query });
+    if (result?.ok !== true || !Array.isArray(result.events)) {
+      throw new Error('delivery_status_unavailable');
+    }
+    return result.events.filter(
+      (/** @type {any} */ event) => event.delivery_mode === 'discord_only'
+    );
+  }
+
+  /** @param {string|null} [tmux_window] */
+  const subjectOf = (tmux_window) =>
+    (tmux_window && windowSubject?.(tmux_window)) || null;
+
+  /**
+   * Every event of one issue and of the subject its window is filed under.
+   *
+   * @param {string} bead_id
+   * @param {string|null} [subject]
+   */
+  async function eventsOf(bead_id, subject) {
+    const listed = await Promise.all(
+      [...new Set([bead_id, subject ?? bead_id])].map((id) =>
+        events({ bead_id: id })
+      )
+    );
+    return listed.flat();
+  }
+
+  /**
+   * @param {any[]} listed
+   * @returns {Asked}
+   */
+  function questionsIn(listed) {
+    const asked = listed.filter(
+      (event) => DIALOGS.includes(event.kind) || event.answer === 'waiting'
+    );
+    return {
+      questions: asked.map((event) => event.id),
+      waiting: asked.some((event) => event.answer === 'waiting')
+    };
+  }
+
+  /**
+   * The hub window a conversation record stands for, or null. A started
+   * session is matched through its own terminal. A window still on its startup
+   * screen has no session yet, so it is matched as the issue's only open window
+   * whose opening names the same attempt, or none for a conversation window.
+   *
+   * @param {ThreadWindow} record
+   * @param {any[]} listed
+   * @returns {Promise<string|null>}
+   */
+  async function windowIdOf(record, listed) {
+    if (record.session_id) {
+      const bound = await hub('inspect', {
+        session_id: record.session_id
+      }).catch(() => null);
+      if (bound?.ok) {
+        const { pane_id, socket, terminal } = bound;
+        if (pane_id !== record.pane_id || !socket || !terminal) {
+          return null;
+        }
+        const found = await hub('find', { socket, terminal });
+        return (found?.ok && found.window_id) || null;
+      }
+    }
+    const closed = new Set(
+      listed
+        .filter((event) => event.kind === 'closed')
+        .map((event) => event.window_id)
+    );
+    const open = listed.filter(
+      (event) =>
+        event.kind === 'opened' &&
+        !closed.has(event.window_id) &&
+        (event.attempt_id ?? null) === (record.attempt_id ?? null)
+    );
+    return open.length === 1 ? open[0].window_id : null;
+  }
+
+  return {
+    /**
+     * Whether a notice without a window became a question. Null while the hub
+     * has not taken the notice in yet; false once it did and found nothing to
+     * ask.
+     *
+     * @param {string} key
+     * @returns {Promise<boolean|null>}
+     */
+    async notice(key) {
+      const [event] = await events({
+        source_event_id: 'notice_request:' + key
+      });
+      if (!event || event.answer === undefined) {
+        return null;
+      }
+      return event.answer !== null;
+    },
+    /**
+     * Every question of one issue, whichever window asked it.
+     *
+     * @param {string} bead_id
+     * @returns {Promise<Asked>}
+     */
+    async ofIssue(bead_id) {
+      return questionsIn(await eventsOf(bead_id));
+    },
+    /**
+     * The questions of the conversation window with this name. `known` is the
+     * window an earlier look found: its hub id still finds a question that was
+     * answered before the window closed.
+     *
+     * @param {string} bead_id
+     * @param {string|null} tmux_window
+     * @param {HubWindow|null} [known]
+     * @returns {Promise<(Asked & {window:HubWindow})|null>} Null while the hub
+     * shows no such window.
+     */
+    async ofWindow(bead_id, tmux_window, known = null) {
+      const subject = known?.subject ?? subjectOf(tmux_window);
+      const listed = await eventsOf(bead_id, subject);
+      const record = tmux_window ? windowRecord?.(tmux_window) : null;
+      const id = known?.id ?? (record && (await windowIdOf(record, listed)));
+      return id
+        ? {
+            window: { id, subject },
+            ...questionsIn(listed.filter((event) => event.window_id === id))
+          }
+        : null;
+    },
+    /**
+     * Whether the thread is waiting for an answer to a question of this very
+     * window.
+     *
+     * @param {ThreadWindow} record
+     * @returns {Promise<boolean>}
+     */
+    async window(record) {
+      const listed = await eventsOf(
+        record.bead_id,
+        subjectOf(record.tmux_window)
+      );
+      const waiting = listed.filter((event) => event.answer === 'waiting');
+      if (waiting.length === 0) {
+        return false;
+      }
+      const window_id = await windowIdOf(record, listed);
+      return (
+        window_id !== null &&
+        waiting.some((event) => event.window_id === window_id)
+      );
+    }
+  };
+}
+
+/**
+ * `halts` starts what a person chose on a notice in its issue thread
+ * (UI-n22x); without it such an answer is turned away.
+ *
+ * @param {{root_dir:string,store:QueueStore,feed:ReturnType<typeof import('./history-feed.js').createHistoryFeed>,owner:ReturnType<typeof import('./notice-owner.js').createNoticeOwner>,hub?:WorkerHub,changed?:()=>void,halts?:import('./halt-actions-run.js').HaltPorts,answer_wait_ms?:number}} deps
  */
 export function createWorkerDelivery(deps) {
   const { root_dir, store, feed, owner, hub = workerHub } = deps;
@@ -350,6 +550,14 @@ export function createWorkerDelivery(deps) {
   const position = path.join(directory, 'history.json');
   /** @type {((id:string,input:import('./worker-session.js').Intent)=>Promise<{ok:boolean,reason?:string}>)|null} */
   let respond = null;
+  const halts = deps.halts
+    ? createHaltReplies({
+        owner,
+        ports: deps.halts,
+        fileOf: replyFile,
+        answer_wait_ms: deps.answer_wait_ms
+      })
+    : null;
   const state = () => owner.getCutover().continuity?.state;
   /** @param {any} query */
   const delivery = (query) => hub('delivery-status', { root_dir, ...query });
@@ -630,13 +838,35 @@ export function createWorkerDelivery(deps) {
     });
     return refreshing;
   }
+  /**
+   * What names one answer to an event: Discord's own reply, or the receipt the
+   * hub gave a Telegram answer. Every response repeats it.
+   *
+   * @param {any} data
+   * @returns {Record<string, any>}
+   */
+  function replyName({ event_id, reply_id, channel, receipt }) {
+    return channel === 'telegram'
+      ? { event_id, channel, receipt }
+      : { event_id, reply_id };
+  }
+  /**
+   * The reference the hub checks before it sends the answer.
+   *
+   * @param {any} data
+   */
+  function replyEvidence({ event_id, reply_id, channel, receipt }) {
+    return channel === 'telegram'
+      ? 'telegram:' + receipt
+      : event_id + ':' + reply_id;
+  }
   /** @param {any} data */
   function replyFile(data) {
     return path.join(
       workspaceStateDir(root_dir),
       'worker-replies',
       createHash('sha256')
-        .update(JSON.stringify([data.event_id, data.reply_id]))
+        .update(JSON.stringify(Object.values(replyName(data))))
         .digest('hex')
     );
   }
@@ -659,7 +889,10 @@ export function createWorkerDelivery(deps) {
       'message_id',
       'thread_id',
       'user_id',
-      'text'
+      'text',
+      // Receipts of Discord replies on disk keep the digest they were given.
+      ...(data.channel === 'telegram' ? ['channel', 'receipt'] : []),
+      ...(isNoticeKey(data.key) ? ['action'] : [])
     ];
     return createHash('sha256')
       .update(JSON.stringify(fields.map((key) => data[key] ?? null)))
@@ -667,6 +900,7 @@ export function createWorkerDelivery(deps) {
   }
   /** @param {any} data */
   function replyStatus(data) {
+    const name = replyName(data);
     const file = replyFile(data);
     const receipt = privateRecord(file);
     if (
@@ -675,55 +909,80 @@ export function createWorkerDelivery(deps) {
       receipt.binding !== replyIdentity(data)
     ) {
       return {
-        event_id: data.event_id,
-        reply_id: data.reply_id,
-        accepted: false
+        ...name,
+        ...(receipt.click ? refusedAnswer(UNCONFIRMED) : { accepted: false })
       };
     }
-    if (
-      receipt?.attempt_id &&
-      receipt.event_id === data.event_id &&
-      receipt.reply_id === data.reply_id
-    ) {
+    if (!receipt || !isDeepStrictEqual(replyName(receipt), name)) {
+      return null;
+    }
+    if (receipt.click) {
+      return halts ? { ...name, ...halts.status(file) } : name;
+    }
+    if (receipt.attempt_id) {
       const row = readHubRecord(
         hubAttemptDirectory(root_dir, receipt.attempt_id),
         'control.json',
         receipt.attempt_id
       );
-      const ref = receipt.event_id + ':' + receipt.reply_id;
+      const ref = replyEvidence(receipt);
+      // A Telegram decision is stored only during a pause, so it stays accepted
+      // after the resume. The hub sends no answer it does not know as accepted.
       if (
         row?.answer_ref === ref ||
-        (row?.decision?.evidence_ref === ref && row.paused)
+        (row?.decision?.evidence_ref === ref &&
+          (row.paused || name.channel === 'telegram'))
       ) {
-        const accepted = {
-          event_id: receipt.event_id,
-          reply_id: receipt.reply_id,
-          accepted: true
-        };
+        const accepted = { ...name, accepted: true };
         savePrivate(file, { ...accepted, binding: receipt.binding });
         return accepted;
       }
       if (row?.refused_answer_ref === ref) {
-        const refused = {
-          event_id: receipt.event_id,
-          reply_id: receipt.reply_id,
-          accepted: false
-        };
+        const refused = { ...name, accepted: false };
         savePrivate(file, { ...refused, binding: receipt.binding });
         return refused;
       }
-      return { event_id: receipt.event_id, reply_id: receipt.reply_id };
+      return name;
     }
-    return receipt?.event_id === data.event_id &&
-      receipt?.reply_id === data.reply_id
-      ? {
-          event_id: receipt.event_id,
-          reply_id: receipt.reply_id,
-          ...(typeof receipt.accepted === 'boolean'
-            ? { accepted: receipt.accepted }
-            : {})
-        }
+    return {
+      ...name,
+      ...(typeof receipt.accepted === 'boolean'
+        ? { accepted: receipt.accepted }
+        : {})
+    };
+  }
+  /**
+   * What became of the hub's reservation for a stored Telegram answer. One
+   * that ended can no longer be sent, and its receipt says so from then on.
+   *
+   * @param {any} decision
+   * @returns {Promise<'accepted'|'ended'|'unknown'>}
+   */
+  async function reservation(decision) {
+    const { event_id } = decision;
+    const result = await delivery({ id: event_id }).catch(() => null);
+    const event = result?.ok
+      ? result.events?.find((/** @type {any} */ item) => item.id === event_id)
       : null;
+    if (!event) {
+      return 'unknown';
+    }
+    const held =
+      event.reply_channel === decision.channel &&
+      event.reply_receipt === decision.receipt;
+    if (held && ['accepted', 'unknown'].includes(event.reply)) {
+      return event.reply;
+    }
+    const file = replyFile(decision);
+    const receipt = privateRecord(file);
+    if (receipt) {
+      savePrivate(file, {
+        ...replyName(decision),
+        accepted: false,
+        binding: receipt.binding
+      });
+    }
+    return 'ended';
   }
   /**
    * @param {any} data
@@ -826,11 +1085,18 @@ export function createWorkerDelivery(deps) {
   }
   /** @param {any} data */
   async function reply(data) {
-    const { event_id, reply_id, attempt_id } = data;
-    const refused = { event_id, reply_id, accepted: false };
+    const { event_id, reply_id, attempt_id, receipt } = data;
+    const telegram = data.channel === 'telegram';
+    // An answer to a notice has no window behind it, and nobody to hand it to.
+    const halted = isNoticeKey(data.key);
+    const name = replyName(data);
+    const refused = {
+      ...name,
+      ...(halted ? refusedAnswer(UNCONFIRMED) : { accepted: false })
+    };
     const boundary = owner.getCutover().continuity;
     if (
-      !respond ||
+      (halted ? !halts || telegram || !isHaltAnswer(data) : !respond) ||
       data.root_dir !== root_dir ||
       boundary?.state !== 'active' ||
       !['open', 'closed_unanswered'].includes(data.question_state) ||
@@ -839,16 +1105,21 @@ export function createWorkerDelivery(deps) {
       typeof data.text !== 'string' ||
       !data.text.trim() ||
       data.text.length > 2000 ||
-      (process.env.DISCORD_USER_ID &&
-        process.env.DISCORD_USER_ID !== data.user_id) ||
       !data.action_key ||
       !data.key ||
       !data.window_id ||
-      !data.session_id ||
-      !Number.isSafeInteger(data.generation) ||
-      ![reply_id, data.user_id, data.message_id, data.thread_id].every(
-        (id) => typeof id === 'string' && /^[1-9]\d+$/.test(id)
-      )
+      (!halted &&
+        (!data.session_id || !Number.isSafeInteger(data.generation))) ||
+      (telegram
+        ? // Only a dialog still open can take the key the hub sends for it.
+          data.question_state !== 'open' ||
+          typeof receipt !== 'string' ||
+          !receipt.trim()
+        : (process.env.DISCORD_USER_ID &&
+            process.env.DISCORD_USER_ID !== data.user_id) ||
+          ![reply_id, data.user_id, data.message_id, data.thread_id].every(
+            (id) => typeof id === 'string' && /^[1-9]\d+$/.test(id)
+          ))
     ) {
       return refused;
     }
@@ -875,15 +1146,21 @@ export function createWorkerDelivery(deps) {
       journal?.worker?.root_dir !== root_dir ||
       journal.worker.action_key !== data.action_key ||
       journal.key !== data.key ||
-      journal.discord !== 'sent' ||
-      String(journal.discord_id) !== data.message_id ||
-      String(journal.thread_id) !== data.thread_id ||
+      (telegram
+        ? journal.reply_channel !== 'telegram' ||
+          journal.reply_receipt !== receipt
+        : journal.discord !== 'sent' ||
+          String(journal.discord_id) !== data.message_id ||
+          String(journal.thread_id) !== data.thread_id ||
+          journal.reply_id !== reply_id) ||
       journal.reply !== 'unknown' ||
-      journal.reply_id !== reply_id ||
       (journal.question_state || 'open') !== data.question_state ||
       journal.answer !== 'waiting' ||
-      !['session_id', 'generation', 'window_id', 'key'].every(
-        (k) => journal[k] === data[k] && journal[k] === event?.[k]
+      !['session_id', 'generation', 'window_id', 'key'].every((k) =>
+        halted
+          ? (journal[k] ?? null) === (data[k] ?? null) &&
+            (journal[k] ?? null) === (event?.[k] ?? null)
+          : journal[k] === data[k] && journal[k] === event?.[k]
       ) ||
       (journal.worker.bead_id ?? null) !== (data.bead_id ?? null) ||
       (journal.worker.failure?.failure_id ?? null) !==
@@ -898,20 +1175,39 @@ export function createWorkerDelivery(deps) {
         (attempt_id ?? null) ||
       event?.delivery_mode !== 'discord_only' ||
       event.reply_current !== true ||
-      event.reply_user_id !== data.user_id ||
+      (telegram
+        ? event.reply_channel !== 'telegram' || event.reply_receipt !== receipt
+        : event.reply_user_id !== data.user_id ||
+          event.discord !== 'sent' ||
+          event.reply_id !== reply_id ||
+          String(event.discord_id) !== data.message_id ||
+          String(event.thread_id) !== data.thread_id) ||
       event.reply_text_sha256 !==
         createHash('sha256').update(data.text, 'utf8').digest('hex') ||
       event.action_key !== data.action_key ||
       event.bead_id !== (data.bead_id ?? null) ||
       event.attempt_id !== (attempt_id ?? null) ||
       event.question_state !== data.question_state ||
-      event.discord !== 'sent' ||
       event.answer !== 'waiting' ||
-      event.reply !== 'unknown' ||
-      event.reply_id !== reply_id ||
-      String(event.discord_id) !== data.message_id ||
-      String(event.thread_id) !== data.thread_id
+      event.reply !== 'unknown'
     ) {
+      return refused;
+    }
+    if (halted && halts) {
+      const file = replyFile(data);
+      privateDirectory(path.dirname(file));
+      return {
+        ...name,
+        ...(await halts.take(file, {
+          event_id,
+          reply_id,
+          binding: replyIdentity(data),
+          key: data.key,
+          action: data.action
+        }))
+      };
+    }
+    if (!respond) {
       return refused;
     }
     const attempt =
@@ -920,6 +1216,7 @@ export function createWorkerDelivery(deps) {
         : null;
     if (!attempt?.continuity) {
       if (
+        telegram ||
         journal.source?.continuity ||
         (attempt_id && (!attempt || attempt.withdrawn))
       ) {
@@ -954,6 +1251,8 @@ export function createWorkerDelivery(deps) {
       !row?.active ||
       row.close_reason ||
       row.cancelled ||
+      // The hub itself answers a Telegram question of a window not paused.
+      (telegram && !['paused', 'pausing'].includes(row.phase)) ||
       row.turn !== journal.turn ||
       row.question_state !== data.question_state ||
       !row.fingerprint ||
@@ -980,7 +1279,7 @@ export function createWorkerDelivery(deps) {
     const file = replyFile(data);
     privateDirectory(path.dirname(file));
     const binding = replyIdentity(data);
-    if (!savePrivate(file, { event_id, reply_id, attempt_id, binding }, true)) {
+    if (!savePrivate(file, { ...name, attempt_id, binding }, true)) {
       return replyStatus(data);
     }
     const response = await respond(attempt_id, {
@@ -988,26 +1287,29 @@ export function createWorkerDelivery(deps) {
         question_id: data.key,
         question_state: data.question_state,
         event_id,
-        reply_id,
-        user_id: data.user_id,
-        message_id: data.message_id,
-        thread_id: data.thread_id,
+        ...(telegram
+          ? { channel: data.channel, receipt }
+          : {
+              reply_id,
+              user_id: data.user_id,
+              message_id: data.message_id,
+              thread_id: data.thread_id
+            }),
         turn: row.turn,
         window_id: row.window_id,
         round: row.round,
         generation: row.generation,
         choice: data.text,
         fingerprint: row.fingerprint,
-        evidence_ref: event_id + ':' + reply_id
+        evidence_ref: replyEvidence(data)
       }
     });
     const confirmed = replyStatus(data);
     if (response.ok || response.reason !== 'question_changed') {
       return confirmed;
     }
-    const receipt = { event_id, reply_id, accepted: false };
-    savePrivate(file, { ...receipt, binding });
-    return receipt;
+    savePrivate(file, { ...refused, binding });
+    return refused;
   }
   return {
     hub,
@@ -1017,8 +1319,15 @@ export function createWorkerDelivery(deps) {
     question,
     reply,
     replyStatus,
+    reservation,
     freeze: transition.freeze,
     prepare: transition.prepare,
+    /**
+     * What a retry from an issue thread is judged by when its turn comes.
+     *
+     * @param {import('./force/records.js').ForceNotice} notice
+     */
+    haltGuard: (notice) => halts?.guard(notice) ?? null,
     /** @param {(id:string,input:import('./worker-session.js').Intent)=>Promise<{ok:boolean,reason?:string}>} handler */
     connect(handler) {
       respond = handler;

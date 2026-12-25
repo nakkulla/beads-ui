@@ -13,7 +13,7 @@ import {
   projectStatuses
 } from '../../../server/placement/wire.js';
 import { activeBeadIds } from '../active-attempts.js';
-import { orderLaneByBlocks } from './lane-order.js';
+import { mutualWait, orderLaneByBlocks, settleSeats } from './lane-order.js';
 import { occupancyReader } from './occupancy.js';
 
 /**
@@ -208,6 +208,8 @@ const CONSTRAINTS = new Set(['c_first', 'x_first', 'conflict']);
 
 /** @type {ReadonlyArray<'s1'|'s2'|'s3'|'s4'|'s5'>} */
 const SERIAL_IDS = ['s1', 's2', 's3', 's4', 's5'];
+
+const MUTUAL_WAIT_REASON = '서로 끝나기를 기다리는 배치가 됩니다';
 
 /**
  * @param {unknown} value
@@ -964,6 +966,70 @@ function computePass(input, retained, omitted) {
     );
   };
 
+  // Every required order of the wire, as waits outside this queue's lanes. The
+  // server follows them through other repositories (UI-ua50).
+  const waits = Object.values(relations)
+    .filter((raw) => raw?.basis === 'blocks')
+    .flatMap(({ a, b, relation }) => [
+      ...(relation === 'a_first' || relation === 'conflict'
+        ? [{ blocker: a, blockee: b }]
+        : []),
+      ...(relation === 'b_first' || relation === 'conflict'
+        ? [{ blocker: b, blockee: a }]
+        : [])
+    ]);
+  /** @param {Map<PlacementLane, string[]>} rows_by_lane */
+  const seatsOf = (rows_by_lane) =>
+    Object.fromEntries(
+      SERIAL_IDS.map((id) => {
+        const occupied = objectOf(lane_states[id]).occupied_by;
+        return [
+          id,
+          {
+            holders: Array.isArray(occupied) ? occupied : [],
+            rows: rows_by_lane.get(id) || []
+          }
+        ];
+      })
+    );
+  /**
+   * A bundle's order behind the rows of a lane, or null when it would make
+   * beads wait on each other there. A fixed row cannot make room for a member
+   * that must go first. A direct prerequisite is let through all the same,
+   * because the pin it contradicts is reported on its own; `strict` refuses
+   * that lane too.
+   *
+   * @param {PlacementLane} lane
+   * @param {string[]} members
+   * @param {boolean} [strict]
+   * @returns {string[]|null}
+   */
+  const settledIn = (lane, members, strict = false) => {
+    if (lane === 'parallel' || waits.length === 0) {
+      return members;
+    }
+    const seats = seatsOf(lanes);
+    const { holders, rows } = seats[lane];
+    const order = settleSeats(
+      seats,
+      { ...seats, [lane]: { holders, rows: [...rows, ...members] } },
+      members,
+      waits
+    )?.[lane].rows;
+    if (
+      !order ||
+      rows.some(
+        (id) =>
+          pins[id] &&
+          order.indexOf(id) > pins[id].index &&
+          (strict || !members.some((member) => blocksBefore(member, id)))
+      )
+    ) {
+      return null;
+    }
+    return order.filter((id) => members.includes(id));
+  };
+
   // A direct blocker of an incumbent must be able to start even if the
   // incumbent holds its lane until that blocker finishes (UI-ey6v).
   const predecessors = new Set(
@@ -1125,9 +1191,10 @@ function computePass(input, retained, omitted) {
   /**
    * @param {Array<{id: string, line: RelationLine}>} constraints
    * @param {boolean} serial_needed
+   * @param {string[]} members
    * @returns {PlacementLane}
    */
-  const previewLaneOf = (constraints, serial_needed) => {
+  const previewLaneOf = (constraints, serial_needed, members) => {
     if (
       !serial_needed &&
       constraints.every(
@@ -1136,7 +1203,11 @@ function computePass(input, retained, omitted) {
     ) {
       return 'parallel';
     }
-    const choices = serial.length === 0 ? [] : SERIAL_IDS.filter(canAppendTo);
+    const open = serial.length === 0 ? [] : SERIAL_IDS.filter(canAppendTo);
+    const closes_wait = open.some((lane) => settledIn(lane, members) === null);
+    const choices = closes_wait
+      ? open.filter((lane) => settledIn(lane, members, true) !== null)
+      : open;
     const ranked = choices.map((lane) => {
       /** @type {Set<string>} */
       const advisory = new Set();
@@ -1154,15 +1225,18 @@ function computePass(input, retained, omitted) {
         load: loadOf(lane) + (hidden_load.get(lane) || 0)
       };
     });
-    return (
-      ranked.sort(
-        (a, b) =>
-          b.advisory - a.advisory ||
-          b.required - a.required ||
-          a.load - b.load ||
-          serialLaneNumber(a.lane) - serialLaneNumber(b.lane)
-      )[0]?.lane || 'parallel'
-    );
+    const best = ranked.sort(
+      (a, b) =>
+        b.advisory - a.advisory ||
+        b.required - a.required ||
+        a.load - b.load ||
+        serialLaneNumber(a.lane) - serialLaneNumber(b.lane)
+    )[0];
+    // A lane without the partner separates nothing the parallel lane does not.
+    return !best ||
+      (closes_wait && !serial_needed && best.advisory + best.required === 0)
+      ? 'parallel'
+      : best.lane;
   };
 
   /** @type {PlannedPlacement[]} */
@@ -1188,12 +1262,30 @@ function computePass(input, retained, omitted) {
           (line) => line.side === 'outside' && CONSTRAINTS.has(line.relation)
         )
       );
-    const lane = predecessor
+    const ordered = softOrder(
+      members,
+      (u, v) => kindOf(u, v) === 'c_first' || (preview && blocksBefore(u, v)),
+      (u, v) => prefersFirst(relations, u, v)
+    );
+    // A cycle involving inferred order must never override direct blocks.
+    const sorted = ordered.cycle
+      ? softOrder(members, blocksBefore, recommendsBefore)
+      : ordered;
+    const wanted_lane = predecessor
       ? 'parallel'
       : preview
-        ? previewLaneOf(constraints, serial_needed)
+        ? previewLaneOf(constraints, serial_needed, sorted.order)
         : anchor?.line.other_lane ||
           (serial_needed ? emptiestSerial() : 'parallel');
+    const settled = settledIn(wanted_lane, sorted.order);
+    // Only a required order asked for this lane, and parallel keeps that too.
+    const lane =
+      settled === null &&
+      !serial_needed &&
+      constraints.every(({ line }) => line.basis === 'blocks')
+        ? 'parallel'
+        : wanted_lane;
+    const stuck = settled === null && lane !== 'parallel';
     const unsafe = constraints.find(({ line }) => {
       const same = lane === line.other_lane;
       if (
@@ -1207,16 +1299,19 @@ function computePass(input, retained, omitted) {
     if (
       !preview &&
       !predecessor &&
-      (unsafe || (members.length > 1 && lane === 'parallel'))
+      (unsafe || stuck || (members.length > 1 && lane === 'parallel'))
     ) {
       const culprit = unsafe?.id || members[0];
-      const other = unsafe?.line.other || members[1];
+      const other =
+        unsafe?.line.other || members[1] || constraints[0]?.line.other || '';
       const reason =
         unsafe?.line.relation === 'c_first'
           ? '기존 항목보다 먼저 실행해야 합니다'
-          : isOccupant(other)
-            ? '점유 중인 상대의 레인을 바꿔야 합니다'
-            : '동시 실행을 피하려면 기존 대기 항목을 옮겨야 합니다';
+          : stuck && !unsafe
+            ? MUTUAL_WAIT_REASON
+            : isOccupant(other)
+              ? '점유 중인 상대의 레인을 바꿔야 합니다'
+              : '동시 실행을 피하려면 기존 대기 항목을 옮겨야 합니다';
       if (mode === 'replan') {
         return {
           waiting: waiting.includes(culprit),
@@ -1292,15 +1387,6 @@ function computePass(input, retained, omitted) {
         continue;
       }
     }
-    const ordered = softOrder(
-      members,
-      (u, v) => kindOf(u, v) === 'c_first' || (preview && blocksBefore(u, v)),
-      (u, v) => prefersFirst(relations, u, v)
-    );
-    // A cycle involving inferred order must never override direct blocks.
-    const sorted = ordered.cycle
-      ? softOrder(members, blocksBefore, recommendsBefore)
-      : ordered;
     // The preview reports the reversed pairs below. Automatic placement
     // still needs the original cycle warning after breaking an inferred edge.
     const report_cycle = preview ? sorted.cycle : ordered.cycle;
@@ -1308,13 +1394,14 @@ function computePass(input, retained, omitted) {
     const entries = lanes.get(lane) || [];
     /** @type {BundleStep[]} */
     const steps = [];
+    const final_order = settled || sorted.order;
     planned_bundles.push({
       lane,
       bundle: bundle_index,
-      members: sorted.order,
+      members: final_order,
       steps
     });
-    for (const c of sorted.order) {
+    for (const c of final_order) {
       const index = entries.length;
       const step = {
         kind: /** @type {const} */ ('place'),
@@ -1442,6 +1529,7 @@ function computePass(input, retained, omitted) {
        */
       const mustPrecede = (id, next) =>
         !alreadyRunning(id, next) &&
+        !(pins[id] && pins[next]) &&
         (preview
           ? (lane !== 'parallel' || !isOccupant(next)) && blocksBefore(id, next)
           : kindOf(id, next) === 'c_first');
@@ -1561,6 +1649,17 @@ function computePass(input, retained, omitted) {
     }
   }
 
+  // Two lanes can wait on each other although each keeps its own order.
+  const stuck_pair = mutualWait(seatsOf(original), seatsOf(lanes), waits);
+  if (stuck_pair) {
+    blocked = true;
+    excluded.push({
+      id: stuck_pair.blockee,
+      other: stuck_pair.blocker,
+      reason: MUTUAL_WAIT_REASON
+    });
+  }
+
   /** @type {Record<string, PlacementWarning[]>} */
   const pinned_warnings = {};
   if (preview) {
@@ -1593,6 +1692,10 @@ function computePass(input, retained, omitted) {
             (same_serial || first.index === -1) &&
             second.index > first.index;
       if (line.basis === 'blocks') {
+        if (pins[a] && pins[b]) {
+          // Both kept the seats they had, so this plan made no violation.
+          continue;
+        }
         const predecessor_lane =
           preferred_first === a ? first.lane : second.lane;
         if (

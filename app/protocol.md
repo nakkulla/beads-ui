@@ -914,6 +914,34 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   older server omits it too. Both the worker-queue and monitor-pipeline channels
   carry it, because both assemble their snapshot through `decorateQueue`.
 
+- `bead_origins: Record<bead_id, { kind: 'prerequisite'|'followup', source_id }>`
+  (UI-ntsg §5) says whether a Bead found during other work is that work's
+  prerequisite or its follow-up. `kind` is `prerequisite` when any
+  `discovered-from` source has a `blocks` edge to the Bead, whatever the status
+  of either, and `source_id` is that source. For a follow-up it is the first
+  source. The map covers every Bead that is not closed and the closed ones in a
+  lane. A Bead closed outside the lanes carries the same value as `bead_origin`
+  on its own row: `session_done[]` on the monitor channel and the list
+  subscription items. There is no entry when the Bead has no source, when a
+  source of another repository cannot be read and none is confirmed as waiting,
+  or between members of one shared spec or plan group. `server/list-adapters.js`
+  `beadOriginFor` is the only judge; clients draw the value as given.
+
+- `direct_placement: Record<bead_id, { bead_id, root_dir, originals: [{ bead_id, root_dir }] }[]>`
+  (UI-ntsg §4) lists the small prerequisites a person was told to queue. One
+  entry is filed under the prerequisite's own id in the workspace that owns it
+  and under each original in this workspace that waits for it. It lasts while
+  the prerequisite is open, has no seat, run, PR or conversation, and still
+  blocks the original. Turning `followup_auto_placement` back on does not end
+  it. The key is absent when there is none.
+
+- `spec_authoring_auto_open: boolean|null` and
+  `spec_authoring_auto_open_effective: boolean` are the workspace's own choice
+  to open the spec windows of its prerequisites and follow-ups by itself, and
+  what applies now. `null` means it never chose and follows
+  `config.toml [worker.direction_inquiry] enabled`. `workspaces_state` rows and
+  the `queue_settings` readback carry both.
+
 - Optional `resources` is the read-only `WorkerResources` projection from
   `types/worker-resources.ts` on both subscriptions. Each workspace sees its own
   rows keyed by Bead ID and a common machine summary. CPU is an estimate in
@@ -923,28 +951,31 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   lines, paths and environment variables stay local. A verified waiting run can
   include `wait_kind: "resource_wait"`, `wait_started_ms`, `wait_deadline_ms`,
   `next_check_ms` and `wait_reason` (CPU and server delay, critical memory, or
-  continued sampling). Its v1 `reason: "capacity"` remains unchanged. A ready
-  automatic deployment or pending manual receipt carries the same timing fields
-  in `wait` with `reason: "resource_wait"`. A queue turn, verification slot and
-  exit 75 remain distinct. None of these displays authorizes a launch or retry.
-  Optional `verification_runs` lists fresh host executions once per machine
-  sample, including unlinked runs. Each entry carries only workspace, sample
-  time, the public verification fields and an optional display-only `issue`.
-  `issue.id` comes from the run record (`source: "record"`) or from the issue
-  folder the process runs in (`source: "folder"`). `null` is a direct run
-  outside an issue folder and absence means unknown. It never links usage or
-  slots to an issue. Optional `limits` contains validated workspace limits.
-  Counts and usage come from this single list, never from the number of
-  observers. Missing measurements differ from zero. Workspace-local issue rows
-  may reference this array through `run_indexes` and a handed-off
-  `queue_check.run_index`. References apply only to the same `at_ms` sample.
-  `queue_check.handed_off` marks a released implementation slot. Turn waits,
-  result reuse and returns can appear without an active run. Unmatched IDs,
-  request keys, private bindings and process identities stay off the wire.
-  Optional `history_summary` is the host-wide rolling seven-day aggregation by
-  UTC finish date. It includes warning counts, results, missing pressure, waits,
-  reuse misses and the sum of repeated execution durations. When `idle` is true
-  only this history is available.
+  continued sampling). Its v1 `reason: "capacity"` remains unchanged. A waiting
+  run also carries what the common runner recorded about its wait for a seat:
+  `seat_deadline_ms`, `seat_resubmits_used`, `seat_resubmitted_ms` and
+  `promoted_ms`. Each is absent when the runner gave no value. A ready automatic
+  deployment or pending manual receipt carries the same timing fields in `wait`
+  with `reason: "resource_wait"`. A queue turn, verification slot and exit 75
+  remain distinct. None of these displays authorizes a launch or retry. Optional
+  `verification_runs` lists fresh host executions once per machine sample,
+  including unlinked runs. Each entry carries only workspace, sample time, the
+  public verification fields and an optional display-only `issue`. `issue.id`
+  comes from the run record (`source: "record"`) or from the issue folder the
+  process runs in (`source: "folder"`). `null` is a direct run outside an issue
+  folder and absence means unknown. It never links usage or slots to an issue.
+  Optional `limits` contains validated workspace limits. Counts and usage come
+  from this single list, never from the number of observers. Missing
+  measurements differ from zero. Workspace-local issue rows may reference this
+  array through `run_indexes` and a handed-off `queue_check.run_index`.
+  References apply only to the same `at_ms` sample. `queue_check.handed_off`
+  marks a released implementation slot. Turn waits, result reuse and returns can
+  appear without an active run. Unmatched IDs, request keys, private bindings
+  and process identities stay off the wire. Optional `history_summary` is the
+  host-wide rolling seven-day aggregation by UTC finish date. It includes
+  warning counts, results, missing pressure, waits, reuse misses and the sum of
+  repeated execution durations. When `idle` is true only this history is
+  available.
 
 - Each repository queue stores `placement_strategy` as `aggressive` (default for
   older queues) or `conservative`. Its value participates in the placement
@@ -1266,7 +1297,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
     checks that share a destination. The server calculates actual positions,
     checks admission and keeps the approved group order.
   - `replan` includes `chosen, unchecked, display_order, layout, pins` as in
-    automatic `worker-queue-replan`. The whole rechecked layout is atomic.
+    automatic `worker-queue-replan`. A bead that is declined, still cannot be
+    read after its last attempt or cannot be registered is left out as if it had
+    been unchecked, and a waiting one keeps its seat. The server recalculates
+    the layout for the rest without moving a waiting bead the sent layout left
+    in place, then applies that layout atomically. The left out beads end
+    `rejected` with their own reasons. When none of the beads to seat or move is
+    left, the queue and the strategy stay as they were. A stale selection or a
+    recalculated layout that fails its checks rejects the whole unit.
   - A different final strategy requests one change with the first successful
     queue update. A click creates one random `batch_id` shared across roots. The
     original request, deadline and send count are saved per browser origin,
@@ -1294,8 +1332,13 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   second with exponential backoff capped at 30 seconds. Five consecutive
   failures pause polling until reconnect or explicit status check. Server
   admission reads reserve each attempt durably before execution and permit at
-  most two more attempts for transient failures. A timed out admission read
-  cannot commit later.
+  most two more attempts for transient failures. An attempt waits 30 seconds for
+  its reads. A read still open then is reported as `check_timeout` and the next
+  attempt of the same turn waits for that same read without starting it again,
+  as it keeps a read that already passed. A read from a superseded turn cannot
+  commit later. A rejected item carries its own failed reason, and
+  `<id> · <reason>` when another member of its append group caused the
+  rejection.
 - Times are Unix milliseconds. Derive `issued_at` once from `server_time` at
   preview plus monotonic elapsed time to the click. The server accepts new
   receipts for 24 hours from issue, retains completed ones through that window
@@ -1321,11 +1364,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `bead_id` and the original `expected_revision`. For an atomic
   `worker-queue-place-bundle` use ordered `bead_ids` instead of `bead_id`.
   Include `root_dir` when targeting a specific workspace. Optional `lane` and
-  zero-based `index` are explicit constraints. The UI can include a deliberate
-  `placement_strategy` change. Never mix these requests with `append_preview`,
-  `binds` or `steps`. The automatic response includes `revision`, `applied`,
-  `conflict`, the latest `queue` and, on success, `positions` as described under
-  the HTTP API.
+  zero-based `index` are explicit constraints. A named serial lane that is not
+  active yet is opened with every lane before it, up to `s5`, in the same write
+  as the seat. The UI can include a deliberate `placement_strategy` change.
+  Never mix these requests with `append_preview`, `binds` or `steps`. The
+  automatic response includes `revision`, `applied`, `conflict`, the latest
+  `queue` and, on success, `positions` as described under the HTTP API.
 - Legacy UI requests for `worker-queue-place` and `worker-queue-place-bundle`
   can include
   `append_preview: { chosen, display_order, placement_strategy?, policy? }`. The
@@ -1344,7 +1388,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   candidates, `pins` maps fixed IDs to lane and zero-based index, and `layout`
   maps each lane to its ordered bead IDs. A changed proposal returns
   `{ applied: false, conflict: true, queue }` for another preview. Success
-  returns `{ applied: true, conflict: false, queue }`.
+  returns `{ applied: true, conflict: false, queue }`. With
+  `auto_position: true` a bead that fails its single admission read or cannot be
+  registered is left out as in a batch `replan`, and the reply names it in
+  `skipped: [{ id, reason }]`. The key is absent when nothing was left out. A
+  success that skipped a bead carries the `positions` of the rest. When none of
+  the beads to seat or move is left, nothing changes and the reply is
+  `{ applied: false, conflict: false, skipped, queue }`. A legacy request is
+  still refused whole over one failed bead.
 - `POST /api/worker/queue/recommend` reads `{ root_dir, bead_ids }`. Responses
   containing a `request` also carry read-only `placement_strategy` and
   `merge_risks: [{a, b, paths}]` at the top level. The list contains each
@@ -1586,6 +1637,14 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   The reply includes `{ applied, conflict, queue }`. On conflict use the
   returned queue. On a lost reply read `get-session-defaults` with
   `with_revision` and `with_queue` instead of resending the write.
+- `worker-queue-set-spec-authoring-auto-open` accepts
+  `{ root_dir, expected_revision, enabled: boolean }` and sets
+  `spec_authoring_auto_open` of that queue, on the same conflict and lost-reply
+  terms as `worker-queue-set-repo-ops-auto-resolve`. No operation takes the
+  value back to "never chosen". When the switch comes on, the server opens the
+  spec windows of the workspace's own prerequisites it had kept closed, once
+  each. The global `conversation_auto_launch` flag does not apply, except to the
+  repair of an original's own tool failure, which follows that flag alone.
 - Failed deploy cards with `failure.code === 'condition_wait'` carry a redacted
   `failure.summary`. Only `condition_wait: true` with a finite `next_retry_at`
   indicates a scheduled automatic check.
@@ -1654,6 +1713,26 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `original_wait` and only a person continues it. A pause becomes a pause with a
   closed window. A resume a person had reserved moves to the closed wait with
   its text.
+- The same proof ends the other windows that close from outside. A finished
+  window whose close is still reserved (`closing`) becomes `closed`. A PR or
+  deployment wait keeps its place and `continuity`, and only `hub_phase` becomes
+  `closed`. For `work`, `conversation`, `pausing` and `resuming` the server asks
+  the hub's `worker status` who closed the window, and only once the pane is
+  gone or the runner left a receipt. It asks the same for a wait that a failed
+  resume fell back to, and before it goes on by itself after a stop it had asked
+  for (a provider refusal or an account change). `closed_by: 'user'` ends the
+  attempt as a pause with a closed window (`status: 'paused'`, no `cause`): the
+  slot returns, `wait` and `stop_id` stay, a resume being prepared is dropped
+  with its permission, and nothing but a person's resume continues it. A
+  delivery the issue already proves, or a result line the window was being ended
+  for, still settles as that. `closed_by: 'unconfirmed'` or a failed lookup
+  keeps `hub_phase: 'recovery_wait'` without a retry. Without the field, as from
+  an older hub, the ordinary recovery and retry apply and a pause asked of a
+  wait becomes a pause. A resume that only waited for its slot still moves to
+  the closed wait. A restart between the two records of a close or a pause
+  finishes both. The worktree, branch and transcript are kept in every case. A
+  turn or question that a person starts in a finished window is left alone while
+  its close stays reserved; only a pause and a withdrawal interrupt a turn.
 - `discord_delivery` has a `state` of `pending`, `sent`, `failed` or `unknown`
   and an optional confirmed thread `url`. The GET response from
   `/api/worker/notice-owner/cutover` preserves the legacy fields and adds
@@ -1679,6 +1758,84 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   `closed_unanswered` call. A paused choice stays private until explicit resume.
   Loss of the submission acknowledgement permits only a status lookup using the
   same operation ID.
+- The hub also submits the answer a person gave in Telegram to the open question
+  of a paused window. `POST /api/worker/session-reply` then takes `root_dir`,
+  `channel: 'telegram'`, the hub's `receipt`, `text`, `event_id`, `action_key`,
+  `key`, `bead_id`, `attempt_id`, `window_id`, `session_id`, `generation` and
+  `question_state: 'open'`, without the Discord ids. The reply is
+  `{ event_id, channel, receipt }` with a boolean `accepted` only once it is
+  decided; a refusal repeats `channel` and `receipt` too. The reservation must
+  name this receipt (`reply_channel`, `reply_receipt`) with the same
+  `reply_text_sha256` and `reply_current`, and the window must be `paused` or
+  `pausing` on that question, turn and choice with no earlier answer. The answer
+  is stored as a decision and delivered once after the resume with
+  `evidence_ref: 'telegram:<receipt>'`, once `worker delivery-status` lists this
+  reservation as `accepted`. While that is `unknown` or cannot be read, the
+  decision is kept and not sent. It is never sent as the late answer of a
+  `closed_unanswered` question. A question that interrupted a stop is answered
+  in `conversation`, and the stop with its `wait` and `stop_id` stands again
+  once the question is gone. `GET /api/worker/session-reply/status` with
+  `root_dir`, `event_id`, `channel=telegram` and `receipt` reads the same reply
+  again and answers 404 for a receipt it never stored. An accepted answer stays
+  `accepted: true` after the resume, unless the hub ended the reservation before
+  it was sent.
+- `GET /api/worker/notice-owner/actions?root_dir=&key=` says what a notice
+  without a window asks for and which actions its card would take right now
+  (UI-n22x). `key` is the `refs.notice_key` of its `notice_request`. The query
+  changes nothing. The reply is
+  `{ version: 1, key, state, title, cause, note, next, actions }`. `title` names
+  the step that stopped and `cause` the one line it left. `note` tells how a
+  retry right before this notice ended and why an action is missing. `next` says
+  what happens or what to do when `actions` is empty. Each line is a public one,
+  masked like the channel post, of at most 200 characters or `null`. `actions`
+  holds up to two of `{ id, label, description }` with `id` `retry` or
+  `session`; a run no issue asked for has none. `state` is `open`, or `closed`
+  with no actions and an `outcome`, which is the `reason` below. The caller
+  check is that of `session-reply`: a direct connection from the same host, else
+  403 `unverified_worker`. An unknown key answers 404 `unknown_notice`, and a
+  queue that cannot be read 503.
+- `POST /api/worker/session-reply` also takes the action a person chose on such
+  a notice in its issue thread (UI-n22x). `key` is the number of the notice,
+  `window_id` the hub's `worker:…`, `session_id` and `generation` are `null`,
+  `question_state` is `open`, `action` is `retry` or `session`, and `text` is
+  the name of that button. Everything but the window is compared as for a
+  question. An answer without `action`, or whose `text` names another button,
+  starts nothing, so what a person typed never runs. The reply is
+  `{ event_id, reply_id }` with a boolean `accepted` only once it is decided:
+  `true` when the run started or the window is open, `false` when it certainly
+  did not start, with a public `reason` of at most 200 characters. When the halt
+  had ended before the click could do anything, `outcome` says how, in the words
+  of `notice_closed`. A retry that waits for an earlier run or for its own place
+  has no `accepted` yet. The receipt is saved before anything starts, so the
+  same answer sent again starts nothing, and a decided answer outlives the
+  forced request it was read off. The halt and the action are judged again right
+  before the start, also after a wait or a restart, and a halt that changed
+  meanwhile is left as it is. `GET /api/worker/session-reply/status` only reads.
+  After a restart it decides by the run or the finished request that carries the
+  id of the click, by a conversation opened for this very halt since the click,
+  or by a receipt never marked as started. Anything else stays undecided.
+- A retry from an issue thread is the forced request of the card's own button,
+  with a `click` as its actor and its origin among its `notes`. The REST address
+  of the forced requests still turns a click away with `click_over_rest`. Such a
+  retry never takes the place of an earlier request that waits. A window opens
+  detached and without the review question of a click on the screen, whatever
+  the switches for windows nobody asked for say.
+- A check before the merge that a person ran again ends the hold of its commit
+  when it really passes, whether it was asked for in an issue thread or on the
+  screen. Nothing is granted with it. With `auto_merge` on the PR takes the
+  ordinary enrollment and every condition of the merge is judged from the start;
+  otherwise it waits for [머지]. The commit's exclusion from merging and what
+  was used of the automatic checks stay as they are. A result a person called
+  passed or skipped keeps its own rules.
+- The history writes one `notice_closed` when the halt of such a notice ends,
+  wherever it was handled: `state: 'resolved'`, the issue, `refs.notice_key` and
+  a `reason`. `retried` is a new run of what stopped, told when it starts and
+  not when it ends. `session` is a conversation opened for this very failure,
+  not one for another failure of the repository. `replaced` is another stop of
+  the same issue, and `settled` its end or a stop that is gone. The event is
+  never written without its number, because a reader that finds none would end
+  every open notice of the issue. A notice whose window opened with the failure
+  gets no such event. An open notice is kept for as long as it is open.
 - `worker-attempt-pause` payload: `{ attempt_id, require_durable? }` — pauses
   (⏸) a running attempt while preserving its resumable state. On a closed wait
   whose reserved resume has not started, a plain pause ends the reservation with
@@ -1920,16 +2077,18 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   removed; asking for it by id refuses with `reason:'merge_active'`, since its
   merge is already running against GitHub. Reply
   `{ bead_id, applied, conflict, reason, queue }`.
-- `worker-merge-shelve` payload: `{ bead_id, on, expected_revision }` — a
-  PR-wait row's `[보관]` (`on: true`) and `[보관 해제]` (`on: false`) (UI-sd12).
-  A session-delivered external row is shelvable too (UI-8d8y); its record is
-  dropped once bd reads the bead `closed`. Shelving writes
-  `merge_shelved[bead_id] = { at }`, drops the bead's `merge_queue` entry
+- `worker-merge-shelve` payload: `{ bead_id, on, expected_revision, pr_url? }` —
+  a PR-wait row's `[보관]` (`on: true`) and `[보관 해제]` (`on: false`)
+  (UI-sd12). `pr_url` belongs to `on: false` and names the PR of the clicked
+  card (UI-yvny, below). A session-delivered external row is shelvable too
+  (UI-8d8y); its record is dropped once bd reads the bead `closed`. Shelving
+  writes `merge_shelved[bead_id] = { at }`, drops the bead's `merge_queue` entry
   whatever its authority, and settles that entry's unsettled review sessions in
   ONE CAS write, exactly as `[취소]` does. While shelved the row is out of
   automatic enrolment, `[일괄 머지]`, the repairable red intake,
   completion-intent resume and legacy adoption, and `worker-merge-queue-add`
-  refuses it with `reason:'shelved'`. Unshelving only drops the record. Reply
+  refuses it with `reason:'shelved'`. Unshelving drops the record, and records a
+  release when it decides a merge (below). Reply
   `{ bead_id, applied, conflict, reason?, queue }`; `reason` is `merge_active`
   (the driver holds the item — the `[취소]` rule), `not_pr_wait` (no PR-wait
   row), `foreign` (a pin-less row whose PR is in another repository — a pinned
@@ -1944,6 +2103,37 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   (`bd show` failed). The status is always one fresh `bd show` under the bead's
   lock, never the scan cache; the shelf record is what keeps a deferred bead's
   PR out of the merge queue (UI-0d9i).
+- The merge decision of the user (UI-yvny). An issue whose metadata carries
+  `merge_decision` (any value; the contract defines `user`) leaves the merge of
+  its PR to the user. The poller shelves that PR before it records the
+  observation, as `merge_shelved[bead_id] = { at, source: 'merge_decision' }`; a
+  record without `source` is a person's own `[보관]`. The gate holds the PR as
+  `merge_decision_pending` (tier `pr_hold`, badge `병합 결정 대기`) whether or
+  not the shelf could be written, and a draft PR as `pr_draft` (`초안 PR`). Both
+  keep it out of enrolment, `[일괄 머지]`, verification and conflict resolution,
+  and neither leaves an exclusion.
+  - A card waits for the decision exactly while its
+    `pr_observations[bead_id].merge_decision` = `{ reason, last_failure }` is
+    present. `reason` is the issue's `merge_decision_reason` (one line) and
+    `last_failure` the reason code the last `[머지]` ended with without a merge;
+    each is `null` when there is none. `pr.is_draft` says whether the PR is a
+    draft as well. The key is absent on a PR a person shelved, on one whose
+    merge a person asked for, and on one released below.
+  - `[머지]` (`worker-merge-direct`, `worker-force` `pr_wait` `merge`) passes
+    this hold for the PR and commit it names and takes the shelf away. The next
+    observation shelves the PR again when that request ended without a merge.
+    `worker-merge-queue-add` does not pass it.
+  - `[보관 해제]` leaves the PR to automatic merge. It is recorded as
+    `merge_released[bead_id] = { pr_url, at }`, holds for that PR whatever is
+    pushed to it, and goes with the row like the shelf record, or when a person
+    shelves the PR again. It needs `pr_url`: one that is missing, or is not the
+    current PR right before the write, refuses with `target_changed` and changes
+    nothing. This applies while the issue carries the key or the shelf has the
+    source `merge_decision`; any other `[보관 해제]` ignores `pr_url`.
+  - Removing the key lifts only a shelf with that source, on the next
+    observation that reads the bead as neither deferred nor being deferred. A
+    shelf `worker-bead-revive` lifts is no decision: a PR still marked is
+    shelved again by the next observation.
 - `[보류로 전환]`/`[되살리기]` (UI-0d9i) — the workflow contract's `deferred`
   transitions. All four take an optional `root_dir` like every other
   multi-repository op (the Monitor tab sends the row's repository) and carry no
@@ -2086,6 +2276,10 @@ Repeating an unchanged setting consumes no revision.
 판본, 후속 요청과 출처 검사는 그대로 적용한다. HTTP에서 배치 전략을 변경할 수
 없다.
 
+지정한 직렬 레인이 아직 없으면 `s1`부터 그 번호까지 최대 5개로 늘리고 작업을
+같은 저장에 넣는다. 새 레인은 비어 있으므로 `index`는 생략하거나 0이어야 한다.
+배치가 거절되면 레인 수도 그대로다. `lane`을 생략한 요청은 레인을 늘리지 않는다.
+
 서버는 저장 직전에 추천 자료가 없거나 선택 밖의 작업을 옮겨야 하면 병렬 끝, 지정
 레인이 있으면 그 끝을 쓴다. 선행 관계에 따라 최종 위치가 바뀔 수 있다. 성공
 응답은 `{ ok, applied, conflict, revision, positions }`이며 단건은 `lane`과 대기
@@ -2110,8 +2304,14 @@ Repeating an unchanged setting consumes no revision.
 | 필수 필드 누락·형식 오류·미등록 `root_dir` | 400       | `{ ok:false, error:'bad_request' }`                              |
 | 큐 버전 불일치                             | 200       | `{ ok:true, applied:false, conflict:true, revision }`            |
 | 활성 폐기 작업 등으로 변경 거부            | 200       | `{ ok:true, applied:false, conflict:false, reason:'rejected' }`  |
+| 배치하면 작업끼리 서로 끝나기를 기다림     | 200       | `{ ok:true, applied:false, conflict:false, reason }`             |
 | 제거할 Bead가 어느 레인에도 없음           | 200       | `{ ok:true, applied:false, conflict:false, reason:'not_found' }` |
 | 배치의 실행 자격 검사 거부                 | 200       | `{ ok:true, applied:false, conflict:false, admission_reason }`   |
+
+직렬 레인에 넣을 때는 다른 저장소와 중간 작업을 거친 선행까지 다시 읽는다. 넣는
+작업만 옮겨 순서를 맞출 수 있으면 맞춘 자리에 넣고, 그래도 새로 서로 기다리게
+되면 `reason:'dependency_conflict'`로 거절하며 큐를 바꾸지 않는다. 레인을
+지정하지 않은 자동 위치는 거절하지 않고 병렬 끝에 넣는다.
 
 없는 항목의 제거는 큐 버전을 바꾸지 않는다. 적용된 배치·제거는 웹소켓 구독자에게
 갱신된 스냅샷을 알리고 다음 대기 항목의 실행 판단을 요청한다.
@@ -2423,6 +2623,14 @@ Worker와 모니터 저장소 설정은 같은 판정으로 받은 `cancel_bead_
 종료한다. 이력의 `state`는 `cancelled`, `cancellation_reason`은
 `newer_verify`다. 원래 검증의 로그와 실패 기록은 보존하며 그 검증을 통과로
 처리하거나 재시도 횟수를 쓰지 않는다.
+
+자리를 받지 못해 실행하지 못한 검증은 실패가 아니라 보류다. `state`는
+`cancelled`, `cancellation_reason`은 `seat_wait_expired`이고 화면에는 "자원 대기
+만료 · 실행 안 됨"으로 보인다. 공통 실행기가 `seat-wait-v1`을 알리지 않으면 이
+보류 없이 전처럼 실패로 정산한다. 자동으로 다시 실행하지 않고 재시도 횟수도 쓰지
+않으며 알림은 보류 하나에 한 번 보낸다. 사람의 재시도(`정리 재시도`,
+`검증 실행`, 강제 조작의 `지금 다시 실행`)가 새 작업 ID로 다시 접수한다. PR 행의
+`머지`는 다른 미통과 검증과 같이 다시 검증하지 않고 병합한다.
 
 먼저 아래 요청으로 목록과 큐 버전을 함께 읽는다.
 

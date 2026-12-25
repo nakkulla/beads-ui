@@ -151,6 +151,22 @@ alpha만 session-2로 교체되고 beta는 session-1인 것을 확인한다. 이
   `server/ws/monitor-handlers.test.js`의
   `keeps repo operation controls for an idle workspace`로 확인한다.
 
+### 작업 중 생긴 선행·후속 보존 검사
+
+추가된 표시와 버튼은 기존 자리에 있다. 장부의 행은 그대로이고 다음 검사로
+대조한다.
+
+- E03 저장소 탭의 세 버튼은 각자의 값만 저장한다.
+  `app/views/settings-dialog/repo-pane.test.js`의
+  `writes only the queue value from the first switch`,
+  `shows the latest value after a conflict without sending again`,
+  `shows what one re-read found after a lost reply`로 확인한다.
+- B01·B04의 `↩ 선행`·`↩ 후속`, 의존성 칩의 `📥`와 기다리는 작업 문장은 두 탭이
+  같다. `app/views/monitor/card-parity-candidates.test.js`의
+  `says what each one is to its source in every lane of both tabs`,
+  `asks a person to queue a small prerequisite on both cards of both tabs`,
+  `shows a kept window what it waits for, the same on both tabs`로 확인한다.
+
 ### 장부 읽는 법
 
 W는 `/#/worker`, M은 `/#/monitor`, G는 두 화면 중 진입한 쪽이다. I는 현재
@@ -251,6 +267,13 @@ B04의 완료 카드에는 제목 아래에 선행과 열린 후속을 표시한
 | C13 | G 실시간 기록    | 현재 실행             | 전사 창이 열렸을 때          | 새 줄 반영                 | 중단 시 과거 기록에서 확인              | 세션 기록 창        | G    | `app/views/worker/transcript-drawer.test.js` live append re-renders with the new line                              |
 
 ### PR과 상세
+
+초안 PR과 `병합 결정 대기` PR(UI-yvny)은 D01의 보관 묶음에 들어가지 않고 PR 대기
+목록에 남는다. 개수는 대기에 넣고 자동 머지와 일괄 머지에서는 뺀다. 결정 대기
+카드에서는 D05의 [머지]와 D02의 [보관 해제]를 바로 누른다. D02는 이때 카드의 PR
+주소를 함께 보낸다. 초안에서 [머지]를 누르면 병합하지 않고 이유와 PR 링크를
+보인다. `app/views/monitor/card-parity.test.js`의
+`draws the same words, lines and buttons for both states`로 확인한다.
 
 | ID  | 진입 주소와 기능 | 대상                  | 표시 조건과 권한                                                            | 성공                                                           | 실패·제한                                     | 새 위치 (작업)  | 복귀 | 보존 검사                                                                                                               |
 | --- | ---------------- | --------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------- | --------------- | ---- | ----------------------------------------------------------------------------------------------------------------------- |

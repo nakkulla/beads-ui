@@ -160,6 +160,7 @@ export function actionFacts(queue) {
     'placement_strategy',
     'auto_merge',
     'repo_ops_auto_resolve',
+    'spec_authoring_auto_open',
     'provider_limit_policy',
     'applied_exec_preset',
     'applied_quick_fix_preset'
@@ -311,6 +312,8 @@ export function actionKeys(queue, type, payload) {
       return ['provider_limit_policy'];
     case 'worker-queue-set-repo-ops-auto-resolve':
       return ['repo_ops_auto_resolve'];
+    case 'worker-queue-set-spec-authoring-auto-open':
+      return ['spec_authoring_auto_open'];
     case 'worker-repo-ops-opt-out-toggle':
       return ['opt:' + payload.kind];
     case 'worker-queue-set-orchestration-defaults':

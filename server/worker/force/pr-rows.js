@@ -49,6 +49,7 @@ export async function correctMergeCommit(ctx, run, bead_id, merge_sha) {
           to: merge_sha
         })
       : [];
+    ctx.guard?.check();
     if (
       !ctx.store.forceMergeCommit(ctx.workspace, {
         bead_id,

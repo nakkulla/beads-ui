@@ -53,6 +53,7 @@ import { timingSeconds } from '../timing-settings.js';
 import { failureTokenSummary } from './failure-class.js';
 import { foreignHandoffCauseOf } from './foreign-handoff.js';
 import { isTransientGithubFailure } from './gh.js';
+import { isPrHoldReason } from './merge-gate.js';
 import {
   AUTO_REVERIFY,
   AUTO_REVERIFY_CANCELLED,
@@ -60,7 +61,9 @@ import {
   REVIEW_HOLD_REASONS,
   completionReviewWaitReason,
   conflictConversationOwns,
-  conflictRetryValid
+  conflictRetryValid,
+  mergeOutcomeOpen,
+  mergeTurnDeferred
 } from './queue-store.js';
 import { conditionWaitPolicy } from './repo-operation-policy.js';
 import { cleanupRetryParked } from './resolution-ladder.js';
@@ -221,6 +224,20 @@ const MERGE_STEP_LABELS = Object.freeze({
  * ends on the same count (§3.7).
  */
 export const MOVED_CANDIDATE_LIMIT = 3;
+
+/**
+ * Refusals that say two reads of one turn disagreed about the PR's conflict,
+ * so the turn reads it again at once. A PR that keeps disagreeing would never
+ * let the turn go: it gets {@link MOVED_CANDIDATE_LIMIT} reads in a row
+ * (UI-yvny §4).
+ *
+ * @type {ReadonlySet<unknown>}
+ */
+const REREAD_REASONS = new Set([
+  'conflict_resolution_required',
+  'mergeability_changed',
+  'mergeability_identity_changed'
+]);
 
 /**
  * The head a permanent GitHub failure was read on (UI-aui8 §3.6) — the head
@@ -1765,12 +1782,14 @@ export function createMergeQueue(deps) {
    * kick or restart picks it up once the disk is writable again.
    *
    * @param {string} bead_id
+   * @param {(workspace: string, bead_id: string) => { ok: boolean }} [leave]
+   * - How the store lets the row go, when it is not simply finished.
    * @returns {boolean}
    */
-  function dequeue(bead_id) {
+  function dequeue(bead_id, leave = deps.store.dequeueMerge) {
     let ok = false;
     try {
-      ok = deps.store.dequeueMerge(workspace, bead_id).ok;
+      ok = leave(workspace, bead_id).ok;
     } catch (err) {
       log('merge queue dequeue failed for %s: %o', bead_id, err);
       ok = false;
@@ -1843,7 +1862,10 @@ export function createMergeQueue(deps) {
     }
     try {
       const probe = await deps.probeMergeability(subject_bead_id);
-      return dispatchIdentity(probe.ok ? probe : {});
+      // A held PR was still read whole, and the resolver already runs.
+      return dispatchIdentity(
+        probe.ok || isPrHoldReason(probe.reason) ? probe : {}
+      );
     } catch (err) {
       log(
         'merge queue resolution identity probe failed for %s: %o',
@@ -2298,15 +2320,18 @@ export function createMergeQueue(deps) {
    * @param {string} queue_bead_id
    * @param {string} subject_bead_id
    * @param {number} deadline
-   * @param {UnconfirmedGithubWait} [confirm] - The item's GitHub
+   * @param {UnconfirmedGithubWait} confirm - The item's GitHub
    * observation record, shared across re-entries like the deadline.
+   * @param {WatchedRequest} request - The request that waits. The watch is
+   * over once another one took its place.
    * @returns {Promise<'merged'|'pr_closed_unmerged'|'merge_unconfirmed_timeout'|`merge_unconfirmed_timeout:${string}`|'github_unreachable'|'gone'|'stopped'>}
    */
   async function watchUnconfirmed(
     queue_bead_id,
     subject_bead_id,
     deadline,
-    confirm = newUnconfirmedGithubWait()
+    confirm,
+    request
   ) {
     /** @type {(() => void)|undefined} */
     let finish;
@@ -2333,6 +2358,7 @@ export function createMergeQueue(deps) {
         subject_bead_id,
         deadline,
         confirm,
+        request,
         showWait
       );
     } finally {
@@ -2348,6 +2374,7 @@ export function createMergeQueue(deps) {
    * @param {string} subject_bead_id
    * @param {number} deadline
    * @param {ReturnType<typeof newUnconfirmedGithubWait>} confirm
+   * @param {WatchedRequest} request
    * @param {() => void} showWait
    * @returns {Promise<'merged'|'pr_closed_unmerged'|'merge_unconfirmed_timeout'|`merge_unconfirmed_timeout:${string}`|'github_unreachable'|'gone'|'stopped'>}
    */
@@ -2356,6 +2383,7 @@ export function createMergeQueue(deps) {
     subject_bead_id,
     deadline,
     confirm,
+    request,
     showWait
   ) {
     while (!stopped) {
@@ -2374,8 +2402,9 @@ export function createMergeQueue(deps) {
       }
       // The bead can leave `pr_wait` under us: the poller observes the same
       // MERGED and runs the cleanup through its own trigger. That is a
-      // completion, not a loss — the item is simply already done.
-      if (!queuedEntry(queue_bead_id)) {
+      // completion, not a loss — the item is simply already done. A new
+      // [머지] can take the row over as well, and it has a turn of its own.
+      if (!queuedEntry(queue_bead_id) || replacedRequest(request)) {
         return 'gone';
       }
       /** @type {any} */
@@ -2653,6 +2682,55 @@ export function createMergeQueue(deps) {
   }
 
   /**
+   * The send of this Bead's PR whose outcome is not known yet, if any.
+   *
+   * @param {string} bead_id
+   * @returns {import('./queue-store.js').MergeSend|undefined}
+   */
+  function openSendOf(bead_id) {
+    const queue = snapshot();
+    return Object.values(queue?.merge_sends ?? {}).find(
+      (send) => send.bead_id === bead_id && mergeOutcomeOpen(queue, send.pr_url)
+    );
+  }
+
+  /**
+   * The request one confirm wait belongs to: the authority of its row, and the
+   * send it waits for when one was recorded.
+   *
+   * @typedef {{ queue_bead_id: string, authority_id: string|undefined, send: import('./queue-store.js').MergeSend|undefined }} WatchedRequest
+   */
+
+  /**
+   * @param {string} queue_bead_id
+   * @param {string} subject_bead_id
+   * @returns {WatchedRequest}
+   */
+  function watchedRequest(queue_bead_id, subject_bead_id) {
+    return {
+      queue_bead_id,
+      authority_id: queuedEntry(queue_bead_id)?.authority?.id,
+      send: openSendOf(subject_bead_id)
+    };
+  }
+
+  /**
+   * Whether the row or the send of a confirm wait is another request's by now
+   * (UI-yvny §4). A new [머지] takes both over from a send whose answer is
+   * overdue, and the end of the old wait must not touch it.
+   *
+   * @param {WatchedRequest} request
+   * @returns {boolean}
+   */
+  function replacedRequest({ queue_bead_id, authority_id, send }) {
+    return (
+      queuedEntry(queue_bead_id)?.authority?.id !== authority_id ||
+      (send !== undefined &&
+        snapshot()?.merge_sends?.[send.pr_url]?.request_id !== send.request_id)
+    );
+  }
+
+  /**
    * Re-probe before every effect. A ready resolution is charged exactly once
    * after the probe and before the selected merge/update/resolver action.
    *
@@ -2678,6 +2756,11 @@ export function createMergeQueue(deps) {
       queuedEntry(queue_bead_id)?.authority?.direct ||
       queuedEntry(queue_bead_id)?.authority?.source === AUTO_REVERIFY
     ) {
+      return runMerge(subject_bead_id, queue_bead_id);
+    }
+    // What the PR looks like now decides nothing while a merge it was already
+    // sent has no known outcome (UI-yvny §4); the merge asks for that first.
+    if (openSendOf(subject_bead_id)) {
       return runMerge(subject_bead_id, queue_bead_id);
     }
     const initial_authority = queuedEntry(queue_bead_id)?.authority?.id;
@@ -2727,6 +2810,17 @@ export function createMergeQueue(deps) {
         probe,
         ready_attempt_id ? 'resolution' : (probe.wait_point ?? 'gate_read')
       );
+    }
+    // A held PR ends the turn before a ready resolution is charged to anyone.
+    if (!probe.ok && isPrHoldReason(probe.reason)) {
+      return {
+        ok: false,
+        action: 'refused',
+        reason: probe.reason,
+        head_sha: probe.head_sha || null,
+        base_ref: probe.base_ref || null,
+        head_ref: probe.head_ref || null
+      };
     }
     const before = queuedEntry(queue_bead_id);
     const charge = ready_attempt_id
@@ -2926,7 +3020,10 @@ export function createMergeQueue(deps) {
       // gating root on a GitHub hold does (UI-aui8 §3.3, §3.7).
       if (completionReviewWaitReason(intent)) {
         await holdCompletionReview(root_bead_id, intent);
-      } else if (keptGithubWait(root_bead_id)) {
+      } else if (
+        keptGithubWait(root_bead_id) ||
+        mergeTurnDeferred(snapshot(), root_bead_id, now())
+      ) {
         held_this_pass.add(root_bead_id);
       } else {
         halted = true;
@@ -3002,8 +3099,13 @@ export function createMergeQueue(deps) {
     if (intent.phase !== 'merging') {
       // A root whose observation stands on a GitHub hold keeps its slot and
       // yields this pass (UI-aui8 §3.3, §3.7): the completion intent's next
-      // observation judges it, and the items behind it keep merging.
-      if (githubHoldOf(root_bead_id)) {
+      // observation judges it, and the items behind it keep merging. So does
+      // one whose sent merge has no outcome yet, or whose next round after a
+      // refusal is not due (UI-yvny §4).
+      if (
+        githubHoldOf(root_bead_id) ||
+        mergeTurnDeferred(snapshot(), root_bead_id, now())
+      ) {
         held_this_pass.add(root_bead_id);
         return;
       }
@@ -3039,6 +3141,8 @@ export function createMergeQueue(deps) {
       return true;
     };
     const confirm = newUnconfirmedGithubWait();
+    // Consecutive reads of this turn that disagreed (UI-yvny §4).
+    let reread_streak = 0;
 
     while (!stopped && !halted) {
       if (!queuedEntry(root_bead_id)) {
@@ -3199,20 +3303,32 @@ export function createMergeQueue(deps) {
         ) {
           return;
         }
+        reread_streak = 0;
         continue;
       }
-      if (action === 'merge_unconfirmed') {
+      // A command refused for a reason nobody classified may still land, so it
+      // waits for its outcome like an accepted one (UI-yvny §4).
+      if (
+        action === 'merge_unconfirmed' ||
+        result.confirm_deadline_at !== undefined
+      ) {
         if (unconfirmed_deadline === null) {
-          unconfirmed_deadline = now() + unconfirmedWaitMs();
+          unconfirmed_deadline =
+            result.confirm_deadline_at ?? now() + unconfirmedWaitMs();
         }
-        if (confirm.first_transient_at === null) {
+        if (
+          action === 'merge_unconfirmed' &&
+          confirm.first_transient_at === null
+        ) {
           noteUnconfirmedObservation(confirm, result.failure_class);
         }
+        const request = watchedRequest(root_bead_id, subject_bead_id);
         const verdict = await watchUnconfirmed(
           root_bead_id,
           subject_bead_id,
           unconfirmed_deadline,
-          confirm
+          confirm,
+          request
         );
         settleDeferredMergeStep(subject_bead_id, verdict);
         if (verdict === 'stopped') {
@@ -3224,6 +3340,9 @@ export function createMergeQueue(deps) {
         }
         if (verdict === 'merged') {
           continue;
+        }
+        if (replacedRequest(request)) {
+          return;
         }
         if (verdict === GITHUB_UNREACHABLE) {
           // The deadline disposition of a confirm that only failed to reach
@@ -3247,13 +3366,13 @@ export function createMergeQueue(deps) {
         });
         return;
       }
-      if (
-        action === 'refused' &&
-        (result.reason === 'conflict_resolution_required' ||
-          result.reason === 'mergeability_changed' ||
-          result.reason === 'mergeability_identity_changed')
-      ) {
-        continue;
+      if (action === 'refused' && REREAD_REASONS.has(result.reason)) {
+        reread_streak += 1;
+        if (reread_streak < MOVED_CANDIDATE_LIMIT) {
+          continue;
+        }
+        // Handed back like any refusal before a send: it counts against the
+        // deadline of the commit, and the items behind go on.
       }
       if (action === 'refused' && result.reason === 'snapshot_unreadable') {
         halted = true;
@@ -3360,6 +3479,10 @@ export function createMergeQueue(deps) {
     // Consecutive pre-merge rechecks this turn that saw the candidate move
     // (UI-aui8 §3.4); any other outcome resets the count.
     let moved_streak = 0;
+    // Reads of this turn that disagreed (UI-yvny §4), until a resolver or a
+    // base update changed the PR. A move in between does not reset them, or the
+    // two could take turns forever.
+    let reread_streak = 0;
     // The GitHub hold this turn started under (UI-aui8 §3.3). It survives
     // every re-gate of the turn and ends only at a final disposition, once.
     let started_github_hold = githubHoldOf(bead_id);
@@ -3490,6 +3613,17 @@ export function createMergeQueue(deps) {
         return;
       }
       moved_streak = 0;
+
+      // A held PR (UI-yvny §1) is not a failure: the item leaves without an
+      // exclusion, which would keep this same commit out once the hold is over.
+      if (action === 'refused' && isPrHoldReason(result.reason)) {
+        if (!settleGithub()) {
+          return;
+        }
+        log('merge queue: %s left the queue (%s)', bead_id, result.reason);
+        dequeue(bead_id, deps.store.leaveMergeQueue);
+        return;
+      }
 
       // The gate's review verdicts HOLD (UI-d7fy §3.3): authority stays, the
       // item keeps its slot, nothing is dequeued or terminalized, and the rest
@@ -3642,22 +3776,26 @@ export function createMergeQueue(deps) {
         ) {
           return;
         }
+        reread_streak = 0;
         continue;
       }
 
       if (action === 'merge_unconfirmed') {
         if (unconfirmed_deadline === null) {
-          unconfirmed_deadline = now() + unconfirmedWaitMs();
+          unconfirmed_deadline =
+            result.confirm_deadline_at ?? now() + unconfirmedWaitMs();
         }
         if (confirm.first_transient_at === null) {
           // The command's own post-merge read may already have failed.
           noteUnconfirmedObservation(confirm, result.failure_class);
         }
+        const request = watchedRequest(bead_id, bead_id);
         const verdict = await watchUnconfirmed(
           bead_id,
           bead_id,
           unconfirmed_deadline,
-          confirm
+          confirm,
+          request
         );
         settleDeferredMergeStep(bead_id, verdict);
         if (verdict === 'stopped') {
@@ -3671,6 +3809,9 @@ export function createMergeQueue(deps) {
           // Re-merge: the re-gate sees MERGED and runs the cleanup through the
           // `already_merged` arm — one cleanup implementation, as everywhere.
           continue;
+        }
+        if (replacedRequest(request)) {
+          return;
         }
         if (verdict === GITHUB_UNREACHABLE) {
           // The command succeeded and only the confirmation could not reach
@@ -3703,13 +3844,11 @@ export function createMergeQueue(deps) {
         return;
       }
 
-      if (
-        action === 'refused' &&
-        (result.reason === 'conflict_resolution_required' ||
-          result.reason === 'mergeability_changed' ||
-          result.reason === 'mergeability_identity_changed')
-      ) {
-        continue;
+      if (action === 'refused' && REREAD_REASONS.has(result.reason)) {
+        reread_streak += 1;
+        if (reread_streak < MOVED_CANDIDATE_LIMIT) {
+          continue;
+        }
       }
 
       if (
@@ -3736,6 +3875,7 @@ export function createMergeQueue(deps) {
           log('merge queue base update threw for %s: %o', bead_id, err);
         }
         if (updated.ok) {
+          reread_streak = 0;
           notify();
           continue;
         }

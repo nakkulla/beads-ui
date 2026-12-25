@@ -30,6 +30,7 @@ import nodeFs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  isImplementationAttempt,
   latestImplementationAttempts,
   sessionGuardedAttempt
 } from '../../app/utils/active-attempts.js';
@@ -87,6 +88,7 @@ import {
 } from './completion-intent.js';
 import { exclusionHistory } from './deploy-exclusion.js';
 import { difficultyBead } from './difficulty.js';
+import { createDirectSessionNotices } from './direct-session-notices.js';
 import { createDiscardCoordinator } from './discard-coordinator.js';
 import { loadExecutionDefaults } from './execution-defaults.js';
 import { createOwnerLiveness } from './external-wait/session-resume.js';
@@ -103,14 +105,25 @@ import {
 import { createForeignHandoffAnnouncer } from './foreign-handoff.js';
 import { isTransientGithubFailure } from './gh.js';
 import { readPushLog } from './guard-hook.js';
+import { createHaltGate } from './halt-actions-gate.js';
+import { createHaltPorts } from './halt-actions-run.js';
 import { createHistoryFeed } from './history-feed.js';
 import {
   observationVerifyPolicy,
   observedHeadSha
 } from './merge-candidates.js';
-import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
+import {
+  evaluateMergeGate,
+  isPrHoldReason,
+  mergeDecisionOf,
+  observedReviewReceiptState
+} from './merge-gate.js';
 import { createMergeQueue } from './merge-queue.js';
-import { createNoticeOwner } from './notice-owner.js';
+import {
+  createNoticeOwner,
+  issueProgress,
+  returnWindowOf
+} from './notice-owner.js';
 import {
   FOLLOWUP_LOOKUP_TIMEOUT_MS,
   createNotifier,
@@ -144,6 +157,7 @@ import {
   repoOpsDisplayFor,
   repoOpsVerifyReceiptState
 } from './repo-ops-display.js';
+import { windowKey } from './repo-resolution.js';
 import { interactiveTmuxSessionName } from './resolve-session.js';
 import { createRevertBuilder } from './revert-builder.js';
 import {
@@ -155,6 +169,7 @@ import { createRunner } from './runner/index.js';
 import { getWorkerRuntime } from './runtime.js';
 import { createScheduler } from './scheduler.js';
 import { createSessionInquiryRuntime } from './session-inquiry/service.js';
+import { SESSION_LANE_KIND } from './session-lane.js';
 import { createSessionMonitors } from './session-monitor.js';
 import { sharedMarked } from './shared-design.js';
 import { resolveSharedSpec, sharedFailure } from './shared-spec.js';
@@ -164,7 +179,10 @@ import { createLandingTurns } from './verification-turns.js';
 import { runVerifyAtSha } from './verify-cmd.js';
 import { createVerifier } from './verify.js';
 import { judgeWaitReasons } from './wait-judgment.js';
-import { createWorkerDelivery } from './worker-delivery.js';
+import {
+  createThreadQuestions,
+  createWorkerDelivery
+} from './worker-delivery.js';
 import {
   onWorkspaceActivity,
   publishWorkspaceActivity
@@ -1044,7 +1062,9 @@ export function defaultProbePid(pid) {
  *   runJson?: typeof runBdJsonProjected,
  *   kvGet?: (workspace: string, key: string) => ReturnType<typeof kvGetJson>,
  *   watchBeads?: (root_dir: string, onChange: () => void) => { close: () => void },
- *   sessionInquiry?: ReturnType<typeof createSessionInquiryRuntime>
+ *   sessionInquiry?: ReturnType<typeof createSessionInquiryRuntime>,
+ *   hub?: import('./worker-session.js').WorkerHub,
+ *   forceHandler?: () => import('./force/handler.js').ForceHandler
  * }} [options]
  */
 export function createWorkerAttachment(workspace_root, options = {}) {
@@ -1362,13 +1382,41 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     options.notify ||
     createNotifier({
       getConfig,
-      discordOnly: () => !!noticeOwner.getCutover().continuity,
+      // An issue thread asks its own questions, so the notifier repeats none of
+      // them. A spec-authoring push can name another repository's root.
+      discordOnly: (root) =>
+        !!((root && getNoticeOwner(root)) || noticeOwner).getCutover()
+          .continuity,
+      notices: runtime.channelNotices,
+      issueOf: (bead_id) => {
+        // Merge and landing announce after the attempt left the queue for its
+        // own record file, so both places are read.
+        const attempts = runtime.queueStore
+          .readAttemptsForBead(workspace_root, bead_id)
+          .reverse();
+        return {
+          attempt_id:
+            attempts.find(isImplementationAttempt)?.attempt_id ?? null,
+          thread_url:
+            attempts.find((attempt) => attempt.discord_delivery?.url)
+              ?.discord_delivery?.url ?? null
+        };
+      },
+      windowAsked: (record) => threadQuestions.window(record),
       // The snapshot title cache doubles as the push's title source (UI-vb0t
       // §3.3): a notification naming only a bead id is one the notification
       // centre cannot place, and the cache already knows how to read — and not
       // re-read — a title.
       resolveTitle: (bead_id) =>
         runtime.titleCache.ensureTitle(workspace_root, bead_id),
+      // Neither the run that delivered a PR nor the direct-session scan knows
+      // whether its merge waits for the user (UI-yvny §3).
+      mergeDecision: async (bead_id, pr_url) =>
+        mergeDecisionOf(
+          await bd.readIssue?.(bead_id),
+          pr_url,
+          runtime.queueStore.snapshot(workspace_root).merge_released?.[bead_id]
+        ),
       // The handoff and park pushes name the follow-ups this bead's attempt
       // created in this rig (UI-kd1x). The lookup's own timeout kills a hung
       // `bd list`, so a push that went out without the lines leaves no child
@@ -1383,23 +1431,90 @@ export function createWorkerAttachment(workspace_root, options = {}) {
             })
         }).listByMetadataField(key, value)
     });
+  /** @param {string} tmux_window */
+  const openConversation = (tmux_window) =>
+    Object.values(
+      runtime.queueStore.snapshot(workspace_root).interactive_sessions
+    ).find(
+      (row) => row.settled_at === null && row.tmux_window === tmux_window
+    ) ?? null;
+  const threadQuestions = createThreadQuestions({
+    root_dir: workspace_root,
+    windowSubject: (tmux_window) => {
+      const record = openConversation(tmux_window);
+      return record ? windowKey(record) : null;
+    },
+    windowRecord: (tmux_window) => {
+      const record = openConversation(tmux_window);
+      return record
+        ? {
+            ...record,
+            attempt_id:
+              record.kind === SESSION_LANE_KIND ? record.attempt_id : null
+          }
+        : null;
+    }
+  });
   const noticeOwner = createNoticeOwner({
     workspace_root,
+    questions: threadQuestions,
+    progress: (bead_id) =>
+      issueProgress(runtime.queueStore.snapshot(workspace_root), bead_id),
+    returnWindow: (bead_id, since) =>
+      returnWindowOf(
+        runtime.queueStore.snapshot(workspace_root),
+        bead_id,
+        since
+      ),
     attempt: (id) =>
       latestImplementationAttempts(
         runtime.queueStore.snapshot(workspace_root).attempts
       ).get(id),
+    queue: () => runtime.queueStore.snapshot(workspace_root),
+    facts: (bead_id) => ({
+      repo,
+      foreign:
+        runtime.prObservations.get(keyFor(workspace_root), bead_id)?.foreign ??
+        null
+    }),
+    humanWait: (bead_id) =>
+      runtime.humanWaitStore.blocks(keyFor(workspace_root), bead_id),
+    ownerRefusal: (bead_id) =>
+      workerSessionOwnerRefusal(workspace_root, bead_id),
     notifier: historyFeed.withNotifier(notifier),
     feed: historyFeed
   });
-  const notify = noticeOwner.notifier;
+  const notify = {
+    ...noticeOwner.notifier,
+    providerChanged: (
+      /** @type {import('./provider-stops.js').ProviderChange} */ change
+    ) => runtime.providerNotices.changed(keyFor(workspace_root), change)
+  };
   const workerDelivery = createWorkerDelivery({
     root_dir: workspace_root,
     changed: () => emitQueueChanged(keyFor(workspace_root)),
     store: runtime.queueStore,
     feed: historyFeed,
-    owner: noticeOwner
+    owner: noticeOwner,
+    ...(options.hub ? { hub: options.hub } : {}),
+    halts: createHaltPorts({
+      workspace: keyFor(workspace_root),
+      repo,
+      runtime,
+      gate: haltGateOf(keyFor(workspace_root)),
+      press: (body, notice) =>
+        (
+          options.forceHandler?.() ?? forceHandlerOf(keyFor(workspace_root))
+        ).press(body, notice),
+      coordinator: () => repoOperationCoordinator,
+      notifyChanged: emitQueueChanged
+    })
   });
+  // The forced request behind a landing that goes on now, by its Bead. A
+  // landing starts its deployment itself, and that run has to name the request
+  // that asked for it (UI-n22x).
+  /** @type {Map<string, string>} */
+  const landingRequests = new Map();
 
   // The `foreign_handoff` announcer (UI-k467 §3.7): the Bead timeline holds the
   // once-record, so a restart or re-observation of the same wall stays silent.
@@ -1504,7 +1619,17 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         bd,
         gitRun,
         worktree,
-        repoOperations: repoOperationCoordinator,
+        repoOperations: {
+          ...repoOperationCoordinator,
+          ensureDeploy: (/** @type {any} */ subject) => {
+            const force_request = landingRequests.get(
+              subject.subjects?.[0]?.bead_id
+            );
+            return repoOperationCoordinator.ensureDeploy(
+              force_request ? { ...subject, force_request } : subject
+            );
+          }
+        },
         wakeDeploy: repoOperationCoordinator.wakeDeploy,
         // Direct landing shares the scheduler and merge notifier instance.
         notifier: notify,
@@ -1889,6 +2014,51 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     }
   );
 
+  /** @type {(() => void)|null} */
+  let leaveProviderNotices = null;
+  function stopProviderNotices() {
+    leaveProviderNotices?.();
+    leaveProviderNotices = null;
+  }
+  /**
+   * Let the provider posts follow this workspace (UI-r7q6). They read its queue,
+   * so this comes after the record migration. The scheduler and the prober tell
+   * them of each hold and resume; the queue event covers what a person does.
+   */
+  function startProviderNotices() {
+    stopProviderNotices();
+    const key = keyFor(workspace_root);
+    const leave = runtime.providerNotices.register(key, {
+      queue: () => runtime.queueStore.snapshot(workspace_root),
+      notifier: notify,
+      title: (bead_id) =>
+        runtime.titleCache.ensureTitle(workspace_root, bead_id),
+      accounts: async (runner) => {
+        const listed =
+          runner === 'claude'
+            ? await accountCatalog.listClaude()
+            : runner === 'codex'
+              ? await accountCatalog.listCodex()
+              : null;
+        return listed?.ok ? listed.accounts : null;
+      },
+      // Only a repository with issue threads puts a question there.
+      asked: async (bead_id) =>
+        noticeOwner.getCutover().continuity
+          ? threadQuestions.ofIssue(bead_id)
+          : null
+    });
+    const unsubscribe = onQueueChanged((changed) => {
+      if (keyFor(changed) === key) {
+        runtime.providerNotices.changed(key);
+      }
+    });
+    leaveProviderNotices = () => {
+      unsubscribe();
+      leave();
+    };
+  }
+
   const discardCoordinator =
     options.discardCoordinator ||
     createDiscardCoordinator(
@@ -2034,6 +2204,8 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     getClientCount: () => 1,
     onTick: () => {
       const ws_key = keyFor(workspace_root);
+      // Ahead of the delivery, which carries what this writes to the hub.
+      noticeOwner.observe();
       void workerDelivery
         .refresh()
         .catch(() => log('Worker delivery status unavailable'));
@@ -2313,8 +2485,14 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     }
     const generation = ++external_scan_generation;
     const started_at = Date.now();
-    const { pr_rows, deferred_pr_rows, closed_pr_rows, statuses, fresh } =
-      await bd.scanBeads();
+    const {
+      pr_rows,
+      deferred_pr_rows,
+      closed_pr_rows,
+      delivery_rows,
+      statuses,
+      fresh
+    } = await bd.scanBeads();
     if (generation !== external_scan_generation) {
       return;
     }
@@ -2430,6 +2608,13 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         runtime.externalPrs.replace(keyFor(workspace_root), registered, {
           origin_slug
         });
+        // A registration emits nothing, and without demand no pass follows it
+        // (UI-yvny §3).
+        void prPoller
+          .settleEntries()
+          .catch((err) =>
+            log('merge decision of a session PR not settled: %o', err)
+          );
       }
     }
     try {
@@ -2437,7 +2622,23 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     } catch (err) {
       log('closed-queue sweep failed for %s: %o', keyFor(workspace_root), err);
     }
+    // Past every generation fence, and not awaited: this pass waits for neither
+    // the notices' lookups nor their posts.
+    if (delivery_rows) {
+      void directSessionNotices.observe(delivery_rows);
+    }
   }
+
+  const directSessionNotices = createDirectSessionNotices({
+    workspace: keyFor(workspace_root),
+    repo,
+    store: runtime.queueStore,
+    notices: runtime.channelNotices,
+    notify,
+    gh,
+    gitRun,
+    mergeInFlight: (bead_id) => prActions?.isInFlight(bead_id) === true
+  });
 
   // The PR-wait actions (worker-phase2 §6): the authoritative [머지] click, the
   // single post-merge cleanup, and [폐기]. Built with the SAME gh adapter,
@@ -3025,6 +3226,31 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         runtime.externalPrs.statusOf(keyFor(workspace_root), bead_id)
     },
     actionInFlight: (bead_id) => prActions?.isInFlight(bead_id) === true,
+    // The shelf of a PR whose merge the user decides (UI-yvny §3): the SAME
+    // lock manager the defer transitions use, the driver's own active item, and
+    // the submitted-PR notice, whose record keeps one PR to one post.
+    locks: runtime.locks,
+    mergeActive: (bead_id) => mergeQueue.state?.()?.active === bead_id,
+    stopReviewSessions: (attempt_ids) => {
+      for (const attempt_id of attempt_ids) {
+        stopWorkerReviewSessionProcess(workspace_root, attempt_id).catch(
+          (err) => log('review session %s not stopped: %o', attempt_id, err)
+        );
+      }
+    },
+    announceMergeDecision: ({ bead_id, pr_url, reason }) => {
+      Promise.resolve(
+        notify.prWaitEntered?.({
+          bead_id,
+          pr_url,
+          repo,
+          merge_decision_wait: true,
+          merge_decision_reason: reason
+        })
+      ).catch((err) =>
+        log('merge decision wait of %s not announced: %o', bead_id, err)
+      );
+    },
     // The pinned foreign target of every scanned PR Bead (UI-k467 §3.3) and
     // the once-recorded `foreign_handoff` push (§3.7).
     foreignTargetOf: (bead_id) =>
@@ -3140,9 +3366,12 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     recordRetentionPoller,
     providerHealth,
     stopProviderHoldFanout,
+    startProviderNotices,
+    stopProviderNotices,
     historyFeed,
     noticeOwner,
     workerDelivery,
+    landingRequests,
     timeline,
     repo,
     resolveBase,
@@ -3821,6 +4050,16 @@ async function startMigratedAttachment(att, key, start_pr_poller) {
   } catch (err) {
     log('prompt migration failed for %s: %o', key, err);
   }
+  // Before anything below can hold or resume an attempt.
+  att.startProviderNotices?.();
+  // The halts are read off the migrated queue (UI-n22x).
+  att.noticeOwner?.start((listener) =>
+    onQueueChanged((changed) => {
+      if (keyFor(changed) === key) {
+        listener();
+      }
+    })
+  );
   await retireRepairLanes(att, key);
   await retireKindAttempts(att, key);
   try {
@@ -3959,6 +4198,8 @@ async function startMigratedAttachment(att, key, start_pr_poller) {
   void att.scheduler.rescanWaiting(key).catch((err) => {
     log('startup waiting rescan failed for %s: %o', key, err);
   });
+  // The switch may have come on just before the server stopped.
+  void reopenWorkerSpecAuthoring(key);
   // A forced request saved behind a running script outlives the restart. The
   // repository operations it waits on were reconciled above.
   void forceHandlerOf(key)
@@ -4086,6 +4327,22 @@ export async function reevaluateWorkerProviderSwitches(workspace_root) {
   }
   await att.scheduler.reevaluateProviderSwitches(keyFor(workspace_root));
   await att.scheduler.tick(keyFor(workspace_root));
+}
+
+/**
+ * Open the spec windows a workspace's own switch kept closed while it was off.
+ * Without an attachment the next server start does it. Never throws.
+ *
+ * @param {string} workspace_root
+ * @returns {Promise<void>}
+ */
+export async function reopenWorkerSpecAuthoring(workspace_root) {
+  const key = keyFor(workspace_root);
+  try {
+    await ATTACHMENTS.get(key)?.scheduler.reopenDisabledSpecs(key);
+  } catch (err) {
+    log('spec authoring reopening failed for %s: %o', key, err);
+  }
 }
 
 /**
@@ -4476,10 +4733,16 @@ export async function resumeWorkerAttempt(
   if (!att) {
     return { ok: false, reason: 'no_attachment' };
   }
-  return att.scheduler.resume(keyFor(workspace_root), attempt_id, {
-    ...continuation,
-    job_retry_authorized: true
-  });
+  const key = keyFor(workspace_root);
+  return besideHaltActions(
+    key,
+    att.runtime?.queueStore.snapshot(key).attempts[attempt_id]?.bead_id,
+    () =>
+      att.scheduler.resume(key, attempt_id, {
+        ...continuation,
+        job_retry_authorized: true
+      })
+  );
 }
 
 /**
@@ -4859,6 +5122,17 @@ export async function enqueueWorkerManualMerge(workspace_root, input) {
       queue: store.snapshot(key)
     };
   }
+  // No click on this path passes these holds (UI-yvny §1), so queuing would only
+  // undo a shelf or an exclusion for a merge that cannot run. The decision of
+  // the user is made by the forced merge alone.
+  if (isPrHoldReason(probe.reason)) {
+    return {
+      ok: false,
+      conflict: false,
+      reason: probe.reason,
+      queue: store.snapshot(key)
+    };
+  }
   // `[리뷰 후 머지]` (UI-d7fy §5.1–§5.2). The gate reason THIS probe just took
   // decides it, not the badge the person clicked: the same authority is granted
   // either way, and the only difference is that a held row also gets a review
@@ -5169,6 +5443,42 @@ export async function reviseApproveWorkerBead(workspace_root, bead_id) {
   return att.reviseDisposition.approve(bead_id);
 }
 
+/** @type {Map<string, import('./halt-actions-gate.js').HaltGate>} */
+const HALT_GATES = new Map();
+
+/**
+ * The gate everything enters that acts on a halted issue of one workspace
+ * (UI-n22x), whichever way it came.
+ *
+ * @param {string} key
+ */
+export function haltGateOf(key) {
+  let gate = HALT_GATES.get(key);
+  if (!gate) {
+    gate = createHaltGate();
+    HALT_GATES.set(key, gate);
+  }
+  return gate;
+}
+
+/**
+ * Do what a click on a card asks for, but never between the last look at a halt
+ * and the start of the action an issue thread chose for it. Clicks go on beside
+ * each other as ever.
+ *
+ * @template T
+ * @param {string} workspace_root
+ * @param {string|null|undefined} bead_id
+ * @param {() => Promise<T>} work
+ * @returns {Promise<T>}
+ */
+export function besideHaltActions(workspace_root, bead_id, work) {
+  return haltGateOf(keyFor(workspace_root)).beside(
+    new Set(bead_id ? [bead_id] : []),
+    work
+  );
+}
+
 /**
  * One force handler per workspace (worker-force-api §1). Unlike the actions
  * above it also answers a workspace with no attachment: the exits that only
@@ -5215,7 +5525,8 @@ function forceEntryOf(key) {
       }
     }),
     startup: () => ATTACHMENT_STARTUPS.get(key),
-    notifyChanged: emitQueueChanged
+    notifyChanged: emitQueueChanged,
+    gate: haltGateOf(key)
   });
   const drain = () => {
     handler.drain().catch((err) => {
@@ -5345,6 +5656,7 @@ export function __resetWorkerAttachmentsForTest() {
       /* ignore */
     }
     att.stopProviderHoldFanout?.();
+    att.stopProviderNotices?.();
   }
   ATTACHMENTS.clear();
   ATTACHMENT_STARTUPS.clear();
@@ -5352,6 +5664,7 @@ export function __resetWorkerAttachmentsForTest() {
     stop();
   }
   FORCE_HANDLERS.clear();
+  HALT_GATES.clear();
   __resetRecordMigrationPendingForTest();
   unattachedAdmissionCheck = checkUnattachedWorkerAdmission;
 }

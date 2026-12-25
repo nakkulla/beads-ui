@@ -113,12 +113,12 @@ function fixture(options = {}) {
 
 /**
  * @param {ReturnType<typeof fixture>} env
- * @param {{ sha?: string, root?: string, cwd?: string, notify_seconds?: string, progress?: Record<string,string> }} [overrides]
+ * @param {{ sha?: string, root?: string, cwd?: string, notify_seconds?: string, progress?: Record<string,string>, progress_fd?: number }} [overrides]
  */
 function run(env, overrides = {}) {
   return spawnSync(ADAPTER, [], {
     cwd: overrides.cwd || env.repo,
-    stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', overrides.progress_fd ?? 'pipe'],
     encoding: 'utf8',
     env: {
       ...process.env,
@@ -193,31 +193,67 @@ function porcelain(repo) {
   }).stdout.trim();
 }
 
+/** @param {ReturnType<typeof fixture>} env */
+function observeProgress(env) {
+  const file = env.log + '.progress';
+  const progress_fd = fs.openSync(file, 'w');
+  try {
+    const result = run(env, { progress: PROGRESS, progress_fd });
+    return { result, sequence: fs.readFileSync(file, 'utf8') };
+  } finally {
+    fs.closeSync(progress_fd);
+  }
+}
+
+const WAIT_FOR_PROGRESS = `
+  import fs from "node:fs";
+  import { setTimeout as delay } from "node:timers/promises";
+  async function waitFor(seq) {
+    const deadline = Date.now() + 5000;
+    while (!fs.readFileSync(process.env.CALL_LOG + ".progress", "utf8").includes(seq + "\\n")) {
+      if (Date.now() > deadline) {
+        throw new Error("missing progress " + seq);
+      }
+      await delay(10);
+    }
+  }
+`;
+
 describe('repo-ops/script/verify', () => {
-  test('advances once per completed test module even if the suite stalls then fails', () => {
+  test('advances once per poll of finished tests and ignores repeated completions while stalled', () => {
     const env = fixture({
       npm_body: `if [ "$1" = test ]; then
   for arg do
     case "$arg" in --reporter=./*) reporter=$PWD/\${arg#--reporter=./} ;; esac
   done
   node --input-type=module -e '
+    ${WAIT_FOR_PROGRESS}
+    import { pathToFileURL } from "node:url";
     const {default: Reporter} = await import(process.argv[1]);
     const reporter = new Reporter();
-    for (const id of ["a", "a", "b"]) { reporter.onTestModuleEnd({id}); }
+    reporter.onTestModuleEnd({id: "a"});
+    await waitFor(6);
+    // Deliver several completions in a single write so no poll can split them.
+    fs.appendFileSync(new URL("./completed", pathToFileURL(process.argv[1])), "+++");
+    await waitFor(7);
+    reporter.onTestCaseResult({id: "a"});
+    await waitFor(8);
+    reporter.onTestCaseResult({id: "a"});
+    reporter.onTestModuleEnd({id: "a"});
   ' "$reporter" || exit 3
   printf 'waiting\\nwaiting\\n'
   exit 2
 fi`
     });
 
-    const result = run(env, { progress: PROGRESS });
+    const { result, sequence } = observeProgress(env);
 
-    expect(result.output[3]).toBe('1\n2\n3\n4\n5\n6\n7\n');
+    expect(sequence).toBe('1\n2\n3\n4\n5\n6\n7\n8\n');
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('npm test failed');
   });
 
-  test('counts a completed test module of the real Vitest', () => {
+  test('reports finished tests in separate polls before a real Vitest module ends', () => {
     const vitest = path.join(REPO_ROOT, 'node_modules', 'vitest', 'vitest.mjs');
     const env = fixture({
       npm_body: `if [ "$1" = test ]; then
@@ -227,13 +263,16 @@ fi`
     });
     fs.writeFileSync(
       path.join(env.repo, 'a.test.js'),
-      "test('passes', () => {});\n"
+      `${WAIT_FOR_PROGRESS}
+       test('first', () => {});
+       test('second', () => waitFor(6), 10000);
+       afterAll(() => waitFor(7), 10000);`
     );
 
-    const result = run(env, { progress: PROGRESS });
+    const { result, sequence } = observeProgress(env);
 
     expect(result.status, result.stdout + result.stderr).toBe(0);
-    expect(result.output[3]).toBe('1\n2\n3\n4\n5\n6\n');
+    expect(sequence).toBe('1\n2\n3\n4\n5\n6\n7\n8\n');
   });
 
   test('starts every run of the suite with the same arguments', () => {
@@ -408,6 +447,20 @@ exec "$@"
     expect(calls(env)).toEqual(['npm ci', 'npm run tsc']);
   });
 
+  test.each(['ci', 'run tsc', 'run build', 'test'])(
+    'hands on the exit 124 of npm %s',
+    (step) => {
+      const env = fixture({
+        npm_body: `if [ "$*" = "${step}" ]; then exit 124; fi`
+      });
+
+      const result = run(env);
+
+      expect(result.status).toBe(124);
+      expect(result.stderr).toContain(`npm ${step} failed`);
+    }
+  );
+
   test('fails on a red suite', () => {
     const env = fixture({ npm_body: 'if [ "$1" = test ]; then exit 1; fi' });
 
@@ -427,6 +480,46 @@ exec "$@"
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('ADR index drift check failed');
     expect(calls(env)).toEqual([]);
+  });
+
+  /**
+   * Let the ADR index check end with 124, and nothing else.
+   *
+   * @param {ReturnType<typeof fixture>} env
+   */
+  function expireIndexCheck(env) {
+    const python = spawnSync('which', ['python3'], { encoding: 'utf8' });
+    fs.writeFileSync(
+      path.join(env.bin, 'python3'),
+      `#!/bin/sh\ncase "$1" in */adr-index.py) exit 124 ;; esac\nexec ${python.stdout.trim()} "$@"\n`,
+      { mode: 0o755 }
+    );
+  }
+
+  test('hands on the exit 124 of an ADR check that blocks this change', () => {
+    const env = fixture();
+    commitAll(env.repo);
+    writeIndexDrift(env.repo);
+    expireIndexCheck(env);
+
+    const result = run(env);
+
+    expect(result.status).toBe(124);
+    expect(result.stderr).toContain('ADR index drift check failed: exit 124');
+    expect(calls(env)).toEqual([]);
+  });
+
+  test('warns on the exit 124 of an ADR check that does not block this change', () => {
+    const env = fixture();
+    commitAll(env.repo);
+    expireIndexCheck(env);
+
+    const result = run(env);
+
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain(
+      'repo-ops verify: warn: adr-index: ADR index drift check failed'
+    );
   });
 
   test('warns on ADR index drift a change outside docs/adr did not make', () => {

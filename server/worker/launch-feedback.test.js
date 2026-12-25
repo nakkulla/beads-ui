@@ -76,3 +76,15 @@ test('ignores the installation of a launch that another one replaced', () => {
     stage: 'install'
   });
 });
+
+test('names another owner as the reason a start waits', () => {
+  const feedback = createLaunchFeedback(vi.fn());
+  feedback.begin(WS, 'B', 'start', 'first');
+
+  feedback.wait(WS, 'B', 'not_ready:in_progress');
+
+  expect(shown(feedback)).toMatchObject({
+    stage: 'waiting',
+    reason: 'not_ready:in_progress'
+  });
+});

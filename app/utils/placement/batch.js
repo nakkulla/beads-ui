@@ -24,6 +24,46 @@ const LABELS = {
   checking: '확인 중'
 };
 
+/** @type {Record<string,string>} */
+const REASONS = {
+  selection_changed: '대상이나 설정 변경 · 다시 선택하세요',
+  bundle_changed: '묶음 일부가 이미 등록됨',
+  layout_changed: '배치안 변경 · 다시 선택하세요',
+  deferred: '보류로 등록 취소',
+  cancelled: '등록 취소',
+  defer_unknown: '보류 결과 미확인 · 등록 중단',
+  storage_failed: '저장 실패',
+  check_limit: '자격 확인 한도 도달',
+  bd_snapshot_failed: '이슈 조회 실패',
+  check_timeout: '자격 확인 시간 초과',
+  git_error: '저장소 확인 실패',
+  shared_spec_invalid: '공유 사양 확인 실패',
+  workspace_unavailable: '저장소 권한 확인 실패',
+  placement_service_missing: '추천 자료 없음',
+  candidate_missing: '추천 후보 없음',
+  issue_not_open: '열린 이슈 아님',
+  not_eligible: '등록 대상 아님',
+  overlap_unknown: '작업 범위 겹침 미확인',
+  parallel_execution: '동시 실행 가능',
+  plan_missing: '계획 문서 없음',
+  spec_missing: '설계 문서 없음',
+  missing_description: '본문 없음',
+  awaiting_user: '사용자 답 대기 중',
+  external_wait: '외부 작업 대기 중',
+  worker_ineligible: 'Worker가 맡지 않는 작업',
+  gh_unavailable: 'GitHub 확인 실패',
+  invalid_route: '작업 경로 미정'
+};
+
+/**
+ * The words both tabs show for a placement reason. An unlisted one stays raw.
+ *
+ * @param {string} reason
+ */
+export function placementReason(reason) {
+  return Object.hasOwn(REASONS, reason) ? REASONS[reason] : reason;
+}
+
 /** @param {Item[]} items */
 export function progressCounts(items) {
   return Object.entries(LABELS)
@@ -47,35 +87,18 @@ export function itemProgress({ id, state, reason, position }) {
         : position?.index !== undefined
           ? '#' + (position.index + 1)
           : '';
-  const reasons = /** @type {Record<string,string>} */ ({
-    selection_changed: '대상이나 설정 변경 · 다시 선택하세요',
-    bundle_changed: '묶음 일부가 이미 등록됨',
-    layout_changed: '배치안 변경 · 다시 선택하세요',
-    deferred: '보류로 등록 취소',
-    cancelled: '등록 취소',
-    defer_unknown: '보류 결과 미확인 · 등록 중단',
-    storage_failed: '저장 실패',
-    check_limit: '자격 확인 한도 도달',
-    bd_snapshot_failed: '이슈 조회 실패',
-    git_error: '저장소 확인 실패',
-    shared_spec_invalid: '공유 사양 확인 실패',
-    workspace_unavailable: '저장소 권한 확인 실패',
-    placement_service_missing: '추천 자료 없음',
-    candidate_missing: '추천 후보 없음',
-    overlap_unknown: '작업 범위 겹침 미확인',
-    parallel_execution: '동시 실행 가능'
-  });
   const notes = (position?.warnings || []).map((w) =>
-    w.code ? reasons[w.code] || w.code : w.paths?.join(', ')
+    w.code ? placementReason(w.code) : w.paths?.join(', ')
   );
   return [
     id,
     LABELS[state],
     place,
     seat,
-    reason && (reasons[reason] || reason),
+    // A rejected group names the bead that caused it before the reason.
+    reason && reason.split(' · ').map(placementReason).join(' · '),
     position?.source === 'fallback' ? '기본 자리' : '',
-    position?.reason && (reasons[position.reason] || position.reason),
+    position?.reason && placementReason(position.reason),
     ...notes
   ]
     .filter(Boolean)

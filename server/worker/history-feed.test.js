@@ -76,7 +76,18 @@ test.each([
     human_action: 'review',
     remaining: 'response'
   },
-  { kind: 'notice_owner', state: 'worker', human_action: null, remaining: null }
+  {
+    kind: 'notice_owner',
+    state: 'worker',
+    human_action: null,
+    remaining: null
+  },
+  {
+    kind: 'notice_closed',
+    state: 'resolved',
+    human_action: null,
+    remaining: null
+  }
 ])(
   'projects only safe notice fields for $kind across reloads',
   ({ kind, state, human_action, remaining }) => {
@@ -108,6 +119,27 @@ test.each([
     expect(fs.readFileSync(historyFeedPath(ROOT), 'utf8')).not.toMatch(
       /private|title|input/
     );
+  }
+);
+
+test.each([undefined, {}, { notice_key: 'not a key' }])(
+  'records no closed notice without its number and keeps the page whole (%j)',
+  (refs) => {
+    const feed = createHistoryFeed(options);
+    const fact = {
+      kind: 'notice_closed',
+      state: 'resolved',
+      reason: 'retried',
+      source_event_id: 'notice_closed:unnumbered',
+      bead_id: ORIGINAL,
+      refs
+    };
+
+    const appended = feed.append(fact);
+    feed.record(fact);
+
+    expect(appended).toEqual({ ok: false, reason: 'invalid' });
+    expect(feed.read()).toMatchObject({ events: [], loss: false });
   }
 );
 
@@ -360,6 +392,42 @@ test('reserves final notice through verification, deployment, parking and sessio
         e.final_notice === false && e.request_origin?.source === 'ui_placement'
     )
   ).toBe(true);
+});
+
+test('keeps a verify that never got a seat waiting for a person', () => {
+  const { feed, store } = fixture();
+  store.ensureRepoOperation(ROOT, {
+    operation_id: 'held-verify',
+    attempt_id: 'held-verify',
+    repo_id: ROOT,
+    kind: 'verify',
+    subjects: [{ bead_id: ORIGINAL, merged_sha: SHA }],
+    effective_base_sha: SHA,
+    target_base: 'main',
+    script_mode: '100755',
+    script_blob_sha: SHA
+  });
+  store.startRepoOperation(ROOT, {
+    operation_id: 'held-verify',
+    attempt_id: 'held-verify',
+    process_identity: { pid: 2, pgid: 2, started_at: 2 },
+    log_path: '/logs/held-verify.log'
+  });
+
+  store.holdRepoOperationForSeat(ROOT, {
+    operation_id: 'held-verify',
+    attempt_id: 'held-verify',
+    log_digest: null,
+    finished_at: 9
+  });
+
+  expect(feed.read().events).toContainEqual(
+    expect.objectContaining({
+      bead_id: ORIGINAL,
+      state: 'waiting',
+      reason: 'seat_wait_expired'
+    })
+  );
 });
 
 test.each([true, false])(

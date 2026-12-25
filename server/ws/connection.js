@@ -198,6 +198,7 @@ import {
   handleWorkerReviseApprove,
   handleWorkerReviseFix,
   handleWorkerSessionFinish,
+  handleWorkerSpecAuthoringAutoOpen,
   handleWorkerSpecAuthoringSession,
   refreshConversationSwitch
 } from './worker-handlers.js';
@@ -769,7 +770,7 @@ export async function handleMessage(ws, data) {
       await handleWorkerQueueReplan(ws, req);
       return;
     case 'worker-queue-reorder':
-      handleWorkerQueueReorder(ws, req);
+      await handleWorkerQueueReorder(ws, req);
       return;
     case 'worker-queue-start-now':
       await handleWorkerQueueStartNow(ws, req);
@@ -785,6 +786,9 @@ export async function handleMessage(ws, data) {
       return;
     case 'worker-queue-set-repo-ops-auto-resolve':
       handleWorkerRepoOpsAutoResolve(ws, req);
+      return;
+    case 'worker-queue-set-spec-authoring-auto-open':
+      handleWorkerSpecAuthoringAutoOpen(ws, req);
       return;
     case 'worker-repo-ops-opt-out-toggle':
       handleWorkerRepoOpsOptOutToggle(ws, req);

@@ -383,6 +383,35 @@ describe('authoring_auto_placement session default', () => {
   });
 });
 
+describe('followup_auto_placement session default', () => {
+  test.each([true, false])('stores and reads back %s', (value) => {
+    const values = { followup_auto_placement: value };
+
+    const result = validate(values);
+    const stored = mergeSessionDefaults({}, result.ok ? result.patch : {});
+
+    expect(normalize(stored)).toEqual({ values, warnings: [] });
+  });
+
+  test('rejects a string on write', () => {
+    const result = validate({ followup_auto_placement: 'false' });
+
+    expect(result).toEqual({
+      ok: false,
+      reason: 'invalid value for followup_auto_placement: false'
+    });
+  });
+
+  test('ignores a stored string with a warning', () => {
+    const layer = normalize({ followup_auto_placement: 'false' });
+
+    expect(layer).toEqual({
+      values: {},
+      warnings: ['invalid_value:followup_auto_placement']
+    });
+  });
+});
+
 describe('side_agent session default', () => {
   test.each(['claude', 'codex', 'agy'])(
     'keeps %s on the read path',

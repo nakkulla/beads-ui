@@ -37,10 +37,11 @@
 /**
  * One pair relation of `placement_relations`.
  *
- * Fixed relations are direct blocks edges or a serial fallback for shared
- * files without an answer. A jev relation carries the original choice,
- * confidence and overlap evidence alongside the projected relation for the
- * saved strategy. Both previews can re-project the same evidence locally.
+ * Fixed relations are unfinished blocks edges, direct or through other beads
+ * and repositories, or a serial fallback for shared files without an answer.
+ * A jev relation carries the original choice, confidence and overlap evidence
+ * alongside the projected relation for the saved strategy. Both previews can
+ * re-project the same evidence locally.
  *
  * `prefer` (UI-unf5 §3.3) names the side better landed first — `a` or `b`, the
  * same orientation as `a_first` — when jev's preference answer is

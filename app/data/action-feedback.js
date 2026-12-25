@@ -1,3 +1,7 @@
+import {
+  SHELF_TARGET_CHANGED_SENTENCE,
+  mergeRefusalSentence
+} from '../utils/failure-sentences.js';
 import { showToast } from '../utils/toast.js';
 import { isReadRequest, settingsDeadline } from './channel-recovery.js';
 import { canonicalJson } from './keyed-patch.js';
@@ -16,12 +20,14 @@ let activation = null;
 
 /**
  * What a forced request answers (worker-force-api §4). The server writes
- * `line`; no screen judges the steps again.
+ * `line`; no screen judges the steps again. A merge refused for a reason with
+ * a sentence of its own reads that sentence instead (UI-yvny §6).
  *
  * @typedef {Object} ForceResult
  * @property {string} [request_id]
  * @property {'applied'|'started'|'queued'|'failed'} outcome
  * @property {string} line
+ * @property {{step:string,reason:string}|null} [failure]
  * @property {Record<string,string>} target
  * @property {string} action
  * @property {Record<string,unknown>|null} [pin]
@@ -97,6 +103,7 @@ function forceResultOf(type, body, result) {
         request_id: body.request_id,
         outcome: result.outcome,
         line: result.line,
+        failure: result.failure ?? null,
         target: body.target,
         action: body.action,
         pin: body.pin ?? null,
@@ -255,15 +262,28 @@ export function showAction(control, message, currentRoot) {
      * the screen instead.
      *
      * @param {string} line
-     * @param {{failed?:boolean, stay?:boolean, offer?:{label:string,run:()=>void}|null}} [options]
+     * @param {{failed?:boolean, stay?:boolean, link?:string|null, offer?:{label:string,run:()=>void}|null}} [options]
      */
-    settle(line, { failed = false, stay = false, offer = null } = {}) {
+    settle(
+      line,
+      { failed = false, stay = false, link = null, offer = null } = {}
+    ) {
       const variant = failed ? 'error' : 'info';
       show(line, false);
       if (!notice.isConnected) {
         stop();
-        showToast(line, variant, LINE_MS);
+        showToast(link ? `${line} ${link}` : line, variant, LINE_MS);
         return;
+      }
+      if (link) {
+        const anchor = document.createElement('a');
+        anchor.className = 'op-btn action-feedback__pr';
+        anchor.href = link;
+        anchor.target = '_blank';
+        anchor.rel = 'noreferrer noopener';
+        anchor.textContent = 'PR 열기 ↗';
+        anchor.addEventListener('click', (event) => event.stopPropagation());
+        notice.append(' ', anchor);
       }
       if (offer) {
         const button = document.createElement('button');
@@ -401,7 +421,8 @@ export function createActionFeedback(currentRoot, refresh) {
    *
    * @param {ReturnType<typeof showAction>} status
    * @param {ForceResult} force
-   * @param {{root:string, root_dir?:string, revision?:number, send:(type:string,payload?:unknown)=>Promise<any>}} context
+   * @param {{root:string, root_dir?:string, revision?:number, pr_url?:unknown, send:(type:string,payload?:unknown)=>Promise<any>}} context
+   * - `pr_url` is the PR a `[머지]` named.
    */
   function settleForce(status, force, context) {
     const { outcome, line, waiting_for, request_id } = force;
@@ -414,7 +435,16 @@ export function createActionFeedback(currentRoot, refresh) {
       const { root, revision = 0 } = context;
       waiting.add({ root, request_id, revision, status });
     }
-    status.settle(line, {
+    const refusal =
+      outcome === 'failed' ? mergeRefusalSentence(force.failure?.reason) : null;
+    const { pr_url } = context;
+    status.settle(refusal ?? line, {
+      link:
+        refusal !== null &&
+        typeof pr_url === 'string' &&
+        /^https?:\/\//.test(pr_url)
+          ? pr_url
+          : null,
       failed: outcome === 'failed',
       stay: outcome === 'failed' || outcome === 'queued',
       offer:
@@ -611,8 +641,14 @@ export function createActionFeedback(currentRoot, refresh) {
               root,
               root_dir: body.root_dir,
               revision: result.queue?.revision,
+              pr_url: body.pr_url,
               send
             });
+          } else if (
+            type === 'worker-merge-shelve' &&
+            result?.reason === 'target_changed'
+          ) {
+            status.show(SHELF_TARGET_CHANGED_SENTENCE, false);
           } else if (outcome === 'failed') {
             status.show('일시정지 실패', false);
           } else if (

@@ -112,6 +112,7 @@ import {
 import { pairDisplay } from './queue-overlaps.js';
 import { applyResource } from './resource-usage.js';
 import {
+  directPlacementFields,
   sessionFinishFields,
   specAuthoringFields,
   tileResolveFields
@@ -2527,6 +2528,11 @@ function admissionBadge(admission, bead_id, now) {
     const clock = formatClockLocal(record.at, now);
     return clock ? `⛔ ${reason} · ${clock}` : `⛔ ${reason}`;
   }
+  // Worker 자신의 선점은 스스로 풀리므로, 이 거절이 남는 이슈는 사람이나 다른
+  // 세션이 맡은 것이다 (UI-rh8q).
+  if (reason === 'not_ready:in_progress') {
+    return '⛔ 다른 담당이 진행 중';
+  }
   const sep = reason.indexOf(':');
   if (sep > 0 && sep < reason.length - 1) {
     return `⛔ ${reason.slice(0, sep)} (${reason.slice(sep + 1)})`;
@@ -3374,7 +3380,7 @@ function laneItemBuckets(model) {
  * projection that builds a new row object from a lane item (`pr-wait-row.js`)
  * copies exactly this set.
  *
- * @type {ReadonlyArray<'labels'|'chip_metadata'|'complex_reason'|'worker_ineligible'|'session_preferred'|'session_preferred_reason'|'exec_lane'>}
+ * @type {ReadonlyArray<'labels'|'chip_metadata'|'complex_reason'|'worker_ineligible'|'session_preferred'|'session_preferred_reason'|'exec_lane'|'bead_origin'>}
  */
 export const BEAD_ATTRIBUTE_KEYS = [
   'labels',
@@ -3383,7 +3389,8 @@ export const BEAD_ATTRIBUTE_KEYS = [
   'worker_ineligible',
   'session_preferred',
   'session_preferred_reason',
-  'exec_lane'
+  'exec_lane',
+  'bead_origin'
 ];
 
 /**
@@ -5913,6 +5920,18 @@ export function buildLanes(workspaces, workspaces_state, options) {
     );
     if (self) {
       item.spec_authoring_state = self.state;
+    }
+    const { direct_placement, bead_origins } = /** @type {any} */ (
+      workspace ?? {}
+    );
+    Object.assign(
+      item,
+      directPlacementFields(direct_placement?.[item.id] || [], item)
+    );
+    // A Bead closed outside the lanes brings its own on its row (UI-ntsg §5).
+    const bead_origin = item.bead_origin ?? bead_origins?.[item.id];
+    if (bead_origin) {
+      item.bead_origin = bead_origin;
     }
     const refusal = refusal_by_bead.get(`${item.root_dir}\u0000${item.id}`);
     if (refusal) {

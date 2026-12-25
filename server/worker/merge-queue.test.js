@@ -14,6 +14,7 @@ import { createActivityStore } from './activity-store.js';
 import { createAutoMerge } from './auto-merge.js';
 import {
   createCompletionActionDriver,
+  createCompletionFailureKey,
   createCompletionIntentCoordinator
 } from './completion-intent.js';
 import { observedHeadSha } from './merge-candidates.js';
@@ -4099,7 +4100,8 @@ describe('worker/merge-queue — automatic review dispatch (2026-08-28 §4)', ()
           head_sha,
           base_ref: 'main'
         },
-        review_receipt: { state, head_sha }
+        review_receipt: { state, head_sha },
+        merge_decision: { pending: false, reason: null }
       });
     }
     observe(
@@ -7496,4 +7498,477 @@ test('revokes a direct click when cancelled before its turn', () => {
   const spent = store.recordDirectMerge(WS, authority, 'calling');
 
   expect(spent.ok).toBe(false);
+});
+
+describe('worker/merge-queue — a queued PR that turned draft (UI-yvny §1)', () => {
+  const HEAD = 'a'.repeat(40);
+  const DRAFT = {
+    ok: false,
+    kind: /** @type {const} */ ('blocked'),
+    reason: 'pr_draft',
+    head_sha: HEAD,
+    base_ref: 'main',
+    head_ref: 'UI-1',
+    external: false
+  };
+  const CLEAN = { ...DRAFT, ok: true, kind: 'clean', reason: null };
+
+  /** @param {ReturnType<typeof seed>} store */
+  function landing(store) {
+    return vi.fn(async (/** @type {string} */ bead_id) => {
+      landMerge(store, bead_id);
+      return { ok: true, action: 'merged', reason: null };
+    });
+  }
+
+  test('leaves without a merge command, an exclusion or a failure while the next item merges', async () => {
+    const store = seed(['UI-1', 'UI-2']);
+    const merge = landing(store);
+    const mq = driver(store, {
+      merge,
+      probeMergeability: async (/** @type {string} */ bead_id) =>
+        bead_id === 'UI-1' ? DRAFT : CLEAN
+    });
+
+    await mq.kick();
+
+    expect(merge.mock.calls).toEqual([['UI-2']]);
+    expect(store.snapshot(WS).merge_queue).toEqual([]);
+    expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+    expect(mq.state().failures).toEqual({});
+  });
+
+  test.each(['pr_draft', 'merge_decision_pending'])(
+    'leaves without an exclusion when only the pre-send check saw %s',
+    async (reason) => {
+      const store = seed(['UI-1']);
+      const mq = driver(store, {
+        probeMergeability: async () => CLEAN,
+        merge: async () => ({
+          ok: false,
+          action: 'refused',
+          reason,
+          head_sha: HEAD
+        })
+      });
+
+      await mq.kick();
+
+      expect(store.snapshot(WS).merge_queue).toEqual([]);
+      expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+    }
+  );
+
+  test('opens no resolution session after a conflicting PR turned draft before the dispatch', async () => {
+    const store = seed(['UI-1']);
+    const mq = driver(store, {
+      merge: vi.fn(),
+      probeMergeability: async () => ({ ...CLEAN, kind: 'dirty' }),
+      dispatchConflict: async () => ({
+        ok: false,
+        action: 'refused',
+        reason: 'pr_draft'
+      })
+    });
+
+    await mq.kick();
+
+    expect(store.snapshot(WS).merge_queue).toEqual([]);
+    expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+  });
+
+  test('puts a completion root back to gating and lets the next item merge', async () => {
+    const store = seed(['UI-root', 'UI-2']);
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    const subject = {
+      role: /** @type {const} */ ('root'),
+      bead_id: 'UI-root',
+      pr_url: 'https://github.com/o/r/pull/1',
+      head_sha: HEAD,
+      base_sha: 'b'.repeat(40),
+      merged_sha: null
+    };
+    store.enqueueCompletionIntent(WS, {
+      root_bead_id: 'UI-root',
+      source_attempt_id: 'att-UI-root',
+      target_base: 'main',
+      subject
+    });
+    store.prepareCompletionOp(WS, {
+      root_bead_id: 'UI-root',
+      phase: 'merging',
+      op: {
+        op_id: 'merge-op',
+        kind: 'merge_subject',
+        failure_key: createCompletionFailureKey({
+          stage: 'merge_subject',
+          reason: 'merge_ready',
+          subject_sha: HEAD,
+          base_sha: subject.base_sha,
+          evidence: {}
+        }),
+        attempt_id: null,
+        status: 'prepared'
+      }
+    });
+    const merge = landing(store);
+    const completion = createCompletionActionDriver({
+      workspace: WS,
+      store,
+      prActions: { completionGate: async () => ({ ok: false, reason: 'x' }) }
+    });
+    const mq = driver(store, {
+      merge,
+      probeMergeability: async (/** @type {string} */ bead_id) =>
+        bead_id === 'UI-root' ? DRAFT : CLEAN,
+      onCompletionResult: completion.onMergeResult
+    });
+
+    await mq.kick();
+
+    expect(merge.mock.calls).toEqual([['UI-2']]);
+    expect(store.snapshot(WS)).toMatchObject({
+      merge_queue: [],
+      auto_merge_skips: {},
+      completion_intents: {
+        'UI-root': { phase: 'gating', terminal_reason: null }
+      }
+    });
+  });
+});
+
+describe('worker/merge-queue — sent merges and refused rounds (UI-yvny §4)', () => {
+  const HEAD = 'a'.repeat(40);
+  const PR_URL = 'https://github.com/o/r/pull/1';
+  const CLEAN = {
+    ok: true,
+    kind: /** @type {const} */ ('clean'),
+    reason: null,
+    head_sha: HEAD,
+    base_ref: 'main',
+    head_ref: 'UI-1',
+    external: false
+  };
+
+  /** @param {string} bead_id */
+  const send = (bead_id) => ({
+    request_id: 'request-1',
+    bead_id,
+    pr_url: PR_URL,
+    head_sha: HEAD,
+    target_base: 'main',
+    turn_id: null,
+    sent_at: 0,
+    deadline_at: 30,
+    process: null,
+    exit: null
+  });
+
+  /**
+   * A completion root whose merge turn is prepared, ahead of `UI-2`. Its gate
+   * always passes.
+   */
+  function rootAhead() {
+    const store = seed(['UI-root', 'UI-2']);
+    store.toggleAutoMerge(WS, {
+      expected_revision: store.snapshot(WS).revision,
+      on: true
+    });
+    const subject = {
+      role: /** @type {const} */ ('root'),
+      bead_id: 'UI-root',
+      pr_url: PR_URL,
+      head_sha: HEAD,
+      base_sha: 'b'.repeat(40),
+      merged_sha: null
+    };
+    store.enqueueCompletionIntent(WS, {
+      root_bead_id: 'UI-root',
+      source_attempt_id: 'att-UI-root',
+      target_base: 'main',
+      subject
+    });
+    store.prepareCompletionOp(WS, {
+      root_bead_id: 'UI-root',
+      phase: 'merging',
+      op: {
+        op_id: 'merge-op',
+        kind: 'merge_subject',
+        failure_key: createCompletionFailureKey({
+          stage: 'merge_subject',
+          reason: 'merge_ready',
+          subject_sha: HEAD,
+          base_sha: subject.base_sha,
+          evidence: {}
+        }),
+        attempt_id: null,
+        status: 'prepared'
+      }
+    });
+    const completion = createCompletionActionDriver({
+      workspace: WS,
+      store,
+      prActions: {
+        completionGate: async () => ({
+          ok: true,
+          target_base: 'main',
+          base_sha: subject.base_sha,
+          subject,
+          verdict: { enabled: true, tier: 'eligible' },
+          evidence: {}
+        })
+      }
+    });
+    return { store, completion };
+  }
+
+  test('waits for an unconfirmed merge until the deadline its send stored', async () => {
+    const store = seed(['UI-1']);
+    const clock = fakeClock();
+    const mq = driver(store, {
+      now: clock.now,
+      setTimer: clock.setTimer,
+      merge: async () => ({
+        ok: false,
+        action: 'merge_unconfirmed',
+        reason: 'merge_pending',
+        confirm_deadline_at: 30
+      })
+    });
+
+    await mq.kick();
+
+    expect(clock.now()).toBe(30);
+    expect(mq.state().failures['UI-1']).toBe('merge_unconfirmed_timeout');
+  });
+
+  test('asks an open send for its outcome without probing the PR first', async () => {
+    const store = seed(['UI-1']);
+    store.recordMergeSend(WS, send('UI-1'));
+    const probeMergeability = vi.fn(async () => CLEAN);
+    const merge = vi.fn(async (/** @type {string} */ bead_id) => {
+      landMerge(store, bead_id);
+      return { ok: true, action: 'already_merged', reason: null };
+    });
+
+    await driver(store, { merge, probeMergeability }).kick();
+
+    expect(merge).toHaveBeenCalledTimes(1);
+    expect(probeMergeability).not.toHaveBeenCalled();
+  });
+
+  test('merges the item behind a root refused before its send', async () => {
+    const { store, completion } = rootAhead();
+    const merge = vi.fn(async (/** @type {string} */ bead_id) => {
+      if (bead_id === 'UI-root') {
+        return { ok: false, action: 'refused', reason: 'gate_blocked' };
+      }
+      landMerge(store, bead_id);
+      return { ok: true, action: 'merged', reason: null };
+    });
+    const mq = driver(store, {
+      merge,
+      probeMergeability: async () => CLEAN,
+      onCompletionResult: completion.onMergeResult
+    });
+
+    await mq.kick();
+
+    expect(merge.mock.calls).toEqual([['UI-root'], ['UI-2']]);
+    expect(
+      store.snapshot(WS).merge_queue.map((entry) => entry.bead_id)
+    ).toEqual(['UI-root']);
+  });
+
+  test('waits for the outcome of a send refused without a known reason before the next item', async () => {
+    const { store, completion } = rootAhead();
+    store.recordMergeSend(WS, send('UI-root'));
+    /** @type {string[]} */
+    const events = [];
+    const mq = driver(store, {
+      merge: async (/** @type {string} */ bead_id) => {
+        events.push(bead_id);
+        if (bead_id === 'UI-root') {
+          return {
+            ok: false,
+            action: 'refused',
+            reason: 'merge_failed:unknown',
+            confirm_deadline_at: 30
+          };
+        }
+        landMerge(store, bead_id);
+        return { ok: true, action: 'merged', reason: null };
+      },
+      probeMergeability: async () => CLEAN,
+      observePr: async () => {
+        events.push('observed');
+        return { state: 'OPEN', error: null };
+      },
+      onCompletionResult: completion.onMergeResult
+    });
+
+    await mq.kick();
+
+    expect(events).toEqual([
+      'UI-root',
+      'observed',
+      'observed',
+      'observed',
+      'UI-2'
+    ]);
+    expect(store.snapshot(WS).completion_intents['UI-root']).toMatchObject({
+      phase: 'gating',
+      terminal_reason: null
+    });
+  });
+
+  /**
+   * Merge a PR whose conflict comes and goes between two reads of one commit,
+   * ahead of `UI-2`. The probe and the read that follows it never agree.
+   *
+   * @param {ReturnType<typeof seed>} store
+   * @param {string} bead_id
+   * @param {any} [deps]
+   */
+  function flickering(store, bead_id, deps = {}) {
+    /** @type {string[]} */
+    const turns = [];
+    let dirty = false;
+    const mq = driver(store, {
+      merge: async (/** @type {string} */ merged) => {
+        turns.push(`merge ${merged}`);
+        if (merged !== bead_id) {
+          landMerge(store, merged);
+          return { ok: true, action: 'merged', reason: null };
+        }
+        if (turns.length > 20) {
+          mq.stop();
+        }
+        return {
+          ok: false,
+          action: 'refused',
+          reason: 'conflict_resolution_required',
+          head_sha: HEAD
+        };
+      },
+      probeMergeability: async (/** @type {string} */ probed) => {
+        dirty = probed === bead_id && !dirty;
+        return { ...CLEAN, kind: dirty ? 'dirty' : 'clean' };
+      },
+      dispatchConflict: async (/** @type {string} */ dispatched) => {
+        turns.push(`resolve ${dispatched}`);
+        return { ok: false, action: 'refused', reason: 'mergeability_changed' };
+      },
+      ...deps
+    });
+    return { mq, turns };
+  }
+
+  test('hands a root whose conflict keeps changing back after three reads and merges the next item', async () => {
+    const { store, completion } = rootAhead();
+    const { mq, turns } = flickering(store, 'UI-root', {
+      onCompletionResult: completion.onMergeResult
+    });
+
+    await mq.kick();
+
+    expect(turns).toEqual([
+      'resolve UI-root',
+      'merge UI-root',
+      'resolve UI-root',
+      'merge UI-2'
+    ]);
+    expect(store.snapshot(WS).completion_intents['UI-root']).toMatchObject({
+      phase: 'gating',
+      merge_retry: { head_sha: HEAD, reason: 'mergeability_changed' }
+    });
+  });
+
+  test('excludes the commit of an item whose conflict keeps changing', async () => {
+    const store = seed(['UI-1', 'UI-2']);
+    const { mq, turns } = flickering(store, 'UI-1');
+
+    await mq.kick();
+
+    expect(turns).toHaveLength(4);
+    expect(turns.at(-1)).toBe('merge UI-2');
+    expect(store.snapshot(WS).auto_merge_skips['UI-1']).toMatchObject({
+      head_sha: HEAD,
+      reason: 'mergeability_changed'
+    });
+  });
+
+  describe('when a new [머지] replaces a send whose answer is overdue', () => {
+    /**
+     * The merge of `bead_id` never answers. While its last observation runs, a
+     * person asks for the same commit again.
+     *
+     * @param {ReturnType<typeof seed>} store
+     * @param {string} bead_id
+     * @param {any} [deps]
+     */
+    async function replaced(store, bead_id, deps = {}) {
+      store.recordMergeSend(WS, send(bead_id));
+      const clock = fakeClock();
+      /** @type {Array<string|undefined>} */
+      const authorities = [];
+      /** @type {string|undefined} */
+      let authority_id;
+      const mq = driver(store, {
+        now: clock.now,
+        setTimer: clock.setTimer,
+        merge: async () => {
+          const { authority } = store.snapshot(WS).merge_queue[0];
+          authorities.push(authority?.id);
+          return authority?.direct
+            ? { ok: true, action: 'cleanup_pending', reason: null }
+            : {
+                ok: false,
+                action: 'merge_unconfirmed',
+                reason: 'merge_pending',
+                confirm_deadline_at: 30
+              };
+        },
+        observePr: async () => {
+          if (clock.now() >= 30) {
+            ({ authority_id } = store.forceDirectMerge(WS, {
+              bead_id,
+              pr_url: PR_URL,
+              pr_number: 1,
+              head_sha: HEAD,
+              target_base: 'main'
+            }));
+          }
+          return { state: 'OPEN', error: null };
+        },
+        ...deps
+      });
+      await mq.kick();
+      return { authorities, authority_id };
+    }
+
+    test('leaves the new row of an item to its own turn', async () => {
+      const store = seed(['UI-1']);
+
+      const { authorities, authority_id } = await replaced(store, 'UI-1');
+
+      expect(authorities.at(-1)).toBe(authority_id);
+      expect(store.snapshot(WS).auto_merge_skips).toEqual({});
+    });
+
+    test('refuses nothing in the new request of a completion root', async () => {
+      const { store, completion } = rootAhead();
+      store.dequeueMerge(WS, 'UI-2');
+
+      const { authorities, authority_id } = await replaced(store, 'UI-root', {
+        onCompletionResult: completion.onMergeResult
+      });
+
+      expect(authorities.at(-1)).toBe(authority_id);
+      expect(store.snapshot(WS).direct_merges?.['UI-root']).toBeUndefined();
+    });
+  });
 });

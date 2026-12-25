@@ -16,7 +16,11 @@
  * @import { Queue } from './queue-store.js'
  */
 import { isImplementationAttempt } from '../../app/utils/active-attempts.js';
-import { evaluateMergeGate, observedReviewReceiptState } from './merge-gate.js';
+import {
+  evaluateMergeGate,
+  observedReviewReceiptState,
+  prHoldOf
+} from './merge-gate.js';
 import { AUTO_REVIEW_HOLD_REASONS } from './queue-store.js';
 import { repoOpsVerifyReceiptState } from './repo-ops-display.js';
 import { isCleanupResolutionFailure } from './resolution-ladder.js';
@@ -264,6 +268,14 @@ export function mergeQueueCandidates(
     }
     const external = entry.external === true;
     const record = observed[bead_id] || null;
+    // An open PR whose issue this observation did not read may be one the user
+    // decides about (UI-yvny §3), so it is no ground to enroll anything.
+    if (
+      (record?.pr?.state === 'OPEN' && !record.merge_decision) ||
+      prHoldOf(record?.pr, record?.merge_decision)
+    ) {
+      continue;
+    }
     const gate = evaluateMergeGate(record, {
       review_receipt_state: observedReviewReceiptState(record),
       verify_receipt_state: repoOpsVerifyReceiptState(
