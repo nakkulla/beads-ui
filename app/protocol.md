@@ -1297,8 +1297,12 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   second with exponential backoff capped at 30 seconds. Five consecutive
   failures pause polling until reconnect or explicit status check. Server
   admission reads reserve each attempt durably before execution and permit at
-  most two more attempts for transient failures. A timed out admission read
-  cannot commit later.
+  most two more attempts for transient failures. An attempt waits 30 seconds for
+  its reads. A read still open then is reported as `check_timeout` and the next
+  attempt of the same turn waits for that same read without starting it again,
+  as it keeps a read that already passed. A read from a superseded turn cannot
+  commit later. A rejected item carries its own failed reason, and
+  `<id> · <reason>` when another member of its unit caused the rejection.
 - Times are Unix milliseconds. Derive `issued_at` once from `server_time` at
   preview plus monotonic elapsed time to the click. The server accepts new
   receipts for 24 hours from issue, retains completed ones through that window

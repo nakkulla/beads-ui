@@ -57,6 +57,7 @@ export function itemProgress({ id, state, reason, position }) {
     storage_failed: '저장 실패',
     check_limit: '자격 확인 한도 도달',
     bd_snapshot_failed: '이슈 조회 실패',
+    check_timeout: '자격 확인 시간 초과',
     git_error: '저장소 확인 실패',
     shared_spec_invalid: '공유 사양 확인 실패',
     workspace_unavailable: '저장소 권한 확인 실패',
@@ -73,7 +74,12 @@ export function itemProgress({ id, state, reason, position }) {
     LABELS[state],
     place,
     seat,
-    reason && (reasons[reason] || reason),
+    // A rejected group names the bead that caused it before the reason.
+    reason &&
+      reason
+        .split(' · ')
+        .map((part) => reasons[part] || part)
+        .join(' · '),
     position?.source === 'fallback' ? '기본 자리' : '',
     position?.reason && (reasons[position.reason] || position.reason),
     ...notes

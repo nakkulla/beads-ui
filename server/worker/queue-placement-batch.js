@@ -45,6 +45,9 @@ import {
 } from './spec-authoring.js';
 
 const log = debug('worker:placement-batch');
+// The deadline counts the wait for a bd lane and a process slot, not only the
+// read itself, so it has to hold under a loaded host.
+const CHECK_MS = 30000;
 /** @type {WeakMap<Store,Map<string,Promise<void>>>} */
 const processors = new WeakMap();
 
@@ -266,29 +269,61 @@ function reject(turn, reason) {
   edit(turn, (r, u) => rejectBatchUnit(r, u, reason));
 }
 
-/** @param {string} root
- * @param {string} id
- * @returns {Promise<AdmissionResult>} */
-async function check(root, id) {
-  /** @type {ReturnType<typeof setTimeout>|undefined} */
-  let timer;
-  try {
-    /** @type {Promise<AdmissionResult>} */
-    const timeout = new Promise((resolve) => {
-      timer = setTimeout(
-        () => resolve({ ok: false, reason: 'bd_snapshot_failed' }),
-        10000
-      );
-    });
-    return await Promise.race([
-      checkWorkerQueueAdmission(root, id, true),
-      timeout
-    ]);
-  } catch {
-    return { ok: false, reason: 'git_error' };
-  } finally {
-    clearTimeout(timer);
-  }
+/** @param {string|undefined} reason */
+function retryable(reason) {
+  return (
+    reason === 'check_timeout' || ADMISSION_LOOKUP_FAILURES.has(reason || '')
+  );
+}
+
+/**
+ * One turn's admission reads. A read that outlives an attempt stays open, so
+ * the next attempt waits for it instead of queueing the same read again
+ * behind it. A passed or declined read is kept, a failed lookup is read again.
+ *
+ * @param {string} root
+ * @returns {(id:string)=>Promise<AdmissionResult>} */
+function admissionReads(root) {
+  /** @type {Map<string,{read:Promise<AdmissionResult>,started:number}>} */
+  const open = new Map();
+  return async (id) => {
+    let entry = open.get(id);
+    if (!entry) {
+      /** @type {Promise<AdmissionResult>} */
+      const read = (async () => checkWorkerQueueAdmission(root, id, true))()
+        .catch(() => ({
+          ok: false,
+          reason: /** @type {const} */ ('git_error')
+        }))
+        .then((admission) => {
+          if (!admission.ok && retryable(admission.reason)) {
+            open.delete(id);
+          }
+          return admission;
+        });
+      entry = { read, started: Date.now() };
+      open.set(id, entry);
+    }
+    const { read, started } = entry;
+    /** @type {ReturnType<typeof setTimeout>|undefined} */
+    let timer;
+    try {
+      /** @type {Promise<AdmissionResult>} */
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          // Unconditional: the shared server runs without DEBUG, and this
+          // line is the only record of how slow a refused read was.
+          console.warn(
+            `placement admission read for ${root}/${id} still open after ${Date.now() - started}ms`
+          );
+          resolve({ ok: false, reason: 'check_timeout' });
+        }, CHECK_MS);
+      });
+      return await Promise.race([read, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 }
 
 /**
@@ -308,6 +343,7 @@ async function inspect(turn, ids) {
     input.mode === 'append'
       ? new Set(ids)
       : replanChanges(waitingLayout(before), input);
+  const check = admissionReads(turn.root);
   while (turn.attempt < CHECK_LIMIT) {
     if (
       !edit(turn, (_, unit) => {
@@ -319,11 +355,9 @@ async function inspect(turn, ids) {
     turn.attempt++;
     /** @type {AdmissionResult[]} */
     const checks = await Promise.all(
-      ids.map((id) => (checked.has(id) ? check(turn.root, id) : { ok: true }))
+      ids.map((id) => (checked.has(id) ? check(id) : { ok: true }))
     );
-    const declined = checks.find(
-      (a) => !a.ok && !ADMISSION_LOOKUP_FAILURES.has(a.reason || '')
-    );
+    const declined = checks.find((a) => !a.ok && !retryable(a.reason));
     if (declined || checks.every((a) => a.ok) || turn.attempt === CHECK_LIMIT) {
       return checks;
     }
@@ -347,17 +381,23 @@ function commit(turn, queue, input, ids, admissions, waits) {
     edit(turn, (r, u) => rejectBatchUnit(r, u, 'bundle_changed', queue));
     return;
   }
-  const given = admissions.findIndex((a) => !a.ok);
+  // A decline ends the checks at once, so it is the cause even when a slower
+  // read of an earlier bead only timed out.
+  const declined = admissions.findIndex((a) => !a.ok && !retryable(a.reason));
+  const given = declined === -1 ? admissions.findIndex((a) => !a.ok) : declined;
   if (given !== -1) {
     const reason = admissions[given].reason || 'git_error';
     edit(turn, (r, u) =>
       settleBatchUnit(
         r,
         u,
-        ids.map((id) => ({
+        ids.map((id, i) => ({
           id,
           state: 'rejected',
-          reason: id === ids[given] ? reason : ids[given] + ' · ' + reason
+          // A bead that failed its own read keeps its own reason.
+          reason: admissions[i].ok
+            ? ids[given] + ' · ' + reason
+            : admissions[i].reason || 'git_error'
         }))
       )
     );
