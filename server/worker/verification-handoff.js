@@ -564,7 +564,7 @@ export async function inspectHandoffs(
       ) {
         continue;
       }
-      const status = await host.call('status', request);
+      let status = await host.call('status', request);
       if (
         status.ticket !== offer.ticket ||
         status.generation !== offer.generation
@@ -711,6 +711,10 @@ export async function inspectHandoffs(
         continue;
       }
       const done = privateRecord(journal + '.done');
+      if (done) {
+        // The check may have ended after the first reading.
+        status = await host.call('status', request);
+      }
       if (
         done &&
         attempt.continuity &&

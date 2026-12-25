@@ -14029,6 +14029,102 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       }
     );
 
+    test('gives one answer for one click however often the base moves', async () => {
+      const harness = retryHarness();
+      await holdVerify(harness, verifyCandidate());
+      const answer = async (/** @type {object} */ options) => {
+        const { operation_id } = await harness.coordinator.ensureVerify(
+          verifyCandidate(options)
+        );
+        return harness.coordinator.observe(String(operation_id));
+      };
+
+      const moved = await answer({ base_sha: TARGET, retry_requested_at: 21 });
+      const again = await answer({ base_sha: FINAL, retry_requested_at: 21 });
+
+      expect(moved?.resubmit_id).toEqual(expect.any(String));
+      expect(again).toMatchObject({
+        effective_base_sha: FINAL,
+        resubmit_id: moved?.resubmit_id
+      });
+    });
+
+    test('gives another click on a held verify another answer', async () => {
+      /** @param {number} retry_requested_at */
+      async function answer(retry_requested_at) {
+        const harness = retryHarness();
+        await holdVerify(harness, verifyCandidate());
+        const { operation_id } = await harness.coordinator.ensureVerify(
+          verifyCandidate({ retry_requested_at })
+        );
+        fs.rmSync(path.join(root, 'queue.json'));
+        return harness.coordinator.observe(String(operation_id))?.resubmit_id;
+      }
+
+      const answers = [await answer(21), await answer(21), await answer(22)];
+
+      expect(answers[1]).toBe(answers[0]);
+      expect(answers[2]).not.toBe(answers[0]);
+    });
+
+    test.each([
+      ['no click', {}],
+      ['a click from before the hold', { retry_requested_at: 19 }],
+      ['an automatic retry', { retry_requested_at: 21, automatic_retry: true }],
+      [
+        'a click on another head',
+        { retry_requested_at: 21, head_sha: APPROVED }
+      ],
+      ['a click on another issue', { retry_requested_at: 21, bead_id: 'UI-2' }]
+    ])(
+      'leaves a held verify closed when the base moved with %s',
+      async (_name, options) => {
+        const harness = retryHarness();
+        await holdVerify(harness, verifyCandidate());
+
+        const moved = await harness.coordinator.ensureVerify(
+          verifyCandidate({ base_sha: TARGET, ...options })
+        );
+
+        const operation = harness.coordinator.observe(
+          String(moved.operation_id)
+        );
+        expect(operation).toMatchObject({ effective_base_sha: TARGET });
+        expect(operation).not.toHaveProperty('resubmit_id');
+      }
+    );
+
+    test('gives a click after a real failure no answer to the hold before it', async () => {
+      const harness = retryHarness();
+      await holdVerify(harness, verifyCandidate());
+      const answered = await harness.coordinator.ensureVerify(
+        verifyCandidate({ base_sha: TARGET, retry_requested_at: 21 })
+      );
+      harness.store.settleRepoOperation(root, {
+        operation_id: String(answered.operation_id),
+        attempt_id: String(
+          harness.coordinator.observe(String(answered.operation_id))?.attempt_id
+        ),
+        exit_code: 1,
+        signal: null,
+        failure: {
+          code: 'script_failed',
+          fingerprint: 'red',
+          detail: '',
+          interrupted: false
+        },
+        finished_at: 30
+      });
+
+      const next = await harness.coordinator.ensureVerify(
+        verifyCandidate({ base_sha: FINAL, retry_requested_at: 31 })
+      );
+
+      expect(
+        harness.coordinator.observe(String(next.operation_id))
+      ).not.toHaveProperty('resubmit_id');
+    });
+
     test('submits a held verify again on a forced run', async () => {
       const harness = retryHarness();
       const id = await holdVerify(harness, verifyCandidate());
@@ -14088,44 +14184,52 @@ describe('cleanup retry successor (UI-btsr §3.2)', () => {
       expect(harness.start).not.toHaveBeenCalled();
     });
 
-    test('leaves a held verify closed to an automatic reverify', async () => {
-      const harness = retryHarness();
-      const id = await holdVerify(harness, verifyCandidate());
-      const file = path.join(root, 'queue.json');
-      const queue = JSON.parse(fs.readFileSync(file, 'utf8'));
-      queue.merge_queue = [
-        {
-          bead_id: 'UI-1',
-          authority: {
-            id: 'reverify',
-            source: 'auto_reverify',
-            granted_at: 21,
-            requested_head_sha: HEAD,
-            target_base: 'main',
-            reverify: {
-              pr_url: 'https://github.com/o/r/pull/1',
-              head_sha: HEAD,
-              operation_id: id,
-              script_path: 'repo-ops/script/verify',
-              script_blob_sha: '5'.repeat(40),
-              comparisons: ['base-verify']
+    test.each([
+      ['on the same base', BASE, 0],
+      ['after the base moved', TARGET, 1]
+    ])(
+      'leaves a held verify closed to an automatic reverify %s',
+      async (_name, base_sha, starts) => {
+        const harness = retryHarness();
+        const id = await holdVerify(harness, verifyCandidate());
+        const file = path.join(root, 'queue.json');
+        const queue = JSON.parse(fs.readFileSync(file, 'utf8'));
+        queue.merge_queue = [
+          {
+            bead_id: 'UI-1',
+            authority: {
+              id: 'reverify',
+              source: 'auto_reverify',
+              granted_at: 21,
+              requested_head_sha: HEAD,
+              target_base: 'main',
+              reverify: {
+                pr_url: 'https://github.com/o/r/pull/1',
+                head_sha: HEAD,
+                operation_id: id,
+                script_path: 'repo-ops/script/verify',
+                script_blob_sha: '5'.repeat(40),
+                comparisons: ['base-verify']
+              }
             }
           }
-        }
-      ];
-      fs.writeFileSync(file, JSON.stringify(queue));
-      const restored = retryHarness();
-      expect(
-        restored.store.snapshot(root).merge_queue[0]?.authority?.reverify
-      ).toBeTruthy();
+        ];
+        fs.writeFileSync(file, JSON.stringify(queue));
+        const restored = retryHarness();
+        expect(
+          restored.store.snapshot(root).merge_queue[0]?.authority?.reverify
+        ).toBeTruthy();
 
-      const again = await restored.coordinator.ensureVerify(
-        verifyCandidate({ retry_requested_at: 21 })
-      );
+        const again = await restored.coordinator.ensureVerify(
+          verifyCandidate({ base_sha, retry_requested_at: 21 })
+        );
 
-      expect(again.operation_id).toBe(id);
-      expect(restored.start).not.toHaveBeenCalled();
-    });
+        expect(restored.start).toHaveBeenCalledTimes(starts);
+        expect(
+          restored.coordinator.observe(String(again.operation_id))
+        ).not.toHaveProperty('resubmit_id');
+      }
+    );
 
     test.each([
       ['no record', null],

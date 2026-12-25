@@ -3274,8 +3274,10 @@ async function workerProcess() {
      * @param {string} repo
      * @param {NodeJS.ProcessEnv} env
      * @param {Record<string,unknown>} extra
+     * @param {boolean} [during] - End the run inside the next inspection, after
+     * that one read the check as running.
      */
-    async handOff(home, repo, env, extra) {
+    async handOff(home, repo, env, extra, during = false) {
       const { inspectHandoffs, resumeVerification } =
         await import('./verification-handoff.js');
       vi.stubEnv('HOME', home);
@@ -3304,22 +3306,35 @@ async function workerProcess() {
         })
       );
       fs.renameSync(input + '.next', input);
+      const go = path.join(home, 'go');
       /** @type {string[]} */
       const phases = [];
+      let done = '';
+      async function owned() {
+        if (done && !fs.existsSync(go)) {
+          fs.writeFileSync(go, '');
+          await vi.waitFor(() => expect(fs.existsSync(done)).toBe(true), {
+            timeout: 20000
+          });
+        }
+        return { ok: true, path: repo };
+      }
       await vi.waitFor(
         async () => {
           for (const row of await inspectHandoffs(
             repo,
             { worker: attempt },
-            async () => ({ ok: true, path: repo }),
+            owned,
             () => true,
             () => {}
           )) {
             if (row.phase !== phases.at(-1)) {
               phases.push(row.phase);
             }
-            if (row.phase === 'running') {
-              fs.writeFileSync(path.join(home, 'go'), '');
+            if (row.phase === 'running' && during) {
+              done = row.journal + '.done';
+            } else if (row.phase === 'running') {
+              fs.writeFileSync(go, '');
             } else if (row.phase === 'return') {
               resumeVerification(row.file, row.journal);
             }
@@ -3336,55 +3351,66 @@ async function workerProcess() {
   };
 }
 
-test('returns a Worker to its landing on the original turn after a second run passed', async () => {
-  const worker = await workerProcess();
-  const { env, home, repo, host, quick } = await isolated(
-    'beads-ui',
-    INSTALLED
-  );
-  planVitest(home, repo, [{ exit: 0, run: HELD + TOOL_CHANGED }, { exit: 0 }]);
-  const direct = {
-    ...quick(1),
-    owner: 'worker',
-    attempt_id: 'worker',
-    bead_id: 'UI-1'
-  };
-  await host.call('submit', direct);
-  const { fence } = await host.call('claim', direct);
-  const turn = { ...direct, fence };
-  const request = {
-    ...direct,
-    route: 'check',
-    stage: 'pre-handoff',
-    request_id: 'final',
-    obligation: 'automatic',
-    owner_pid: worker.pid,
-    handoff: true,
-    turn
-  };
-  const file = path.join(home, 'request');
-  fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
+test.each([
+  ['between two inspections', false],
+  ['during an inspection', true]
+])(
+  'returns a Worker to its landing on the original turn after a second run passed %s',
+  async (_name, during) => {
+    const worker = await workerProcess();
+    const { env, home, repo, host, quick } = await isolated(
+      'beads-ui',
+      INSTALLED
+    );
+    planVitest(home, repo, [
+      { exit: 0, run: HELD + TOOL_CHANGED },
+      { exit: 0 }
+    ]);
+    const direct = {
+      ...quick(1),
+      owner: 'worker',
+      attempt_id: 'worker',
+      bead_id: 'UI-1'
+    };
+    await host.call('submit', direct);
+    const { fence } = await host.call('claim', direct);
+    const turn = { ...direct, fence };
+    const request = {
+      ...direct,
+      route: 'check',
+      stage: 'pre-handoff',
+      request_id: 'final',
+      obligation: 'automatic',
+      owner_pid: worker.pid,
+      handoff: true,
+      turn
+    };
+    const file = path.join(home, 'request');
+    fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600 });
 
-  const { phases, exit } = await worker.handOff(
-    home,
-    repo,
-    { ...env, VERIFICATION_QUEUE_FILE: file },
-    { quickfix_lane: true, target_base: 'main' }
-  );
+    const { phases, exit } = await worker.handOff(
+      home,
+      repo,
+      { ...env, VERIFICATION_QUEUE_FILE: file },
+      { quickfix_lane: true, target_base: 'main' },
+      during
+    );
 
-  expect(exit).toBe(0);
-  expect(runCount(home)).toBe(2);
-  expect(phases.at(-1)).toBe('push');
-  expect(await host.call('status', turn)).toMatchObject({
-    state: 'held',
-    fence
-  });
-  expect(await host.call('result', request)).toMatchObject({
-    state: 'finished',
-    attempts: 1,
-    exit: 0
-  });
-}, 60000);
+    expect(exit).toBe(0);
+    expect(runCount(home)).toBe(2);
+    expect(phases.at(-1)).toBe('push');
+    expect(await host.call('status', turn)).toMatchObject({
+      state: 'held',
+      fence
+    });
+    expect(await host.call('result', request)).toMatchObject({
+      state: 'finished',
+      attempts: 1,
+      exit: 0
+    });
+  },
+  60000
+);
 
 test('returns a Worker to its implementation after its shared check passed a second run', async () => {
   const worker = await workerProcess();
@@ -3599,6 +3625,8 @@ async function landing() {
     allowTwoRuns,
     startRetry: (/** @type {string} */ file, /** @type {string} */ id) =>
       start(file, id + '/retry', 'test', []),
+    runOf: (/** @type {string} */ file, /** @type {string} */ kind) =>
+      start(file, privateRecord(file).reference.request_id, kind, []),
     start: (
       /** @type {string} */ id,
       /** @type {any} */ token,
@@ -3929,13 +3957,43 @@ async function settleVerify(home, target, id, exit) {
     process_identity: { pid: 2, pgid: 2, started_at: 1 },
     log_path: path.join(home, 'operation.log')
   });
+  const checkout = path.join(home, 'verification');
+  const tree_sha = execFileSync('git', ['write-tree'], {
+    cwd: checkout,
+    encoding: 'utf8'
+  }).trim();
+  /** @type {import('vitest').Mock<(input: any) => object>} */
+  const start = vi.fn(() => ({
+    ok: true,
+    process_identity: { pid: 3, pgid: 3, started_at: 3 },
+    log_path: path.join(home, 'operation.log')
+  }));
   const coordinator = createRepoOperationCoordinator({
     workspace: repo,
     repo,
     store,
     locks: createLockManager(),
-    gitRun: async () => ({ code: 0, stdout: '', stderr: '' }),
+    gitRun: async (args) => ({
+      code: 0,
+      stdout:
+        args[0] === 'show'
+          ? '[verify]\nscript = "repo-ops/script/verify"'
+          : args[0] === 'ls-tree'
+            ? `100755 blob ${'d'.repeat(40)}\t${args.at(-1)}`
+            : '',
+      stderr: ''
+    }),
+    resolveBase: async () => ({
+      ok: true,
+      base: branch,
+      declared: true,
+      remote: 'origin',
+      remote_ref: 'refs/remotes/origin/' + branch,
+      base_oid: base_sha,
+      local_only: false
+    }),
     runner: /** @type {never} */ ({
+      start,
       readMarker: () => ({
         exit_code: exit,
         raw_exit_code: exit,
@@ -3946,11 +4004,17 @@ async function settleVerify(home, target, id, exit) {
       readLaunchMarker: () => null,
       processController: { probe: () => ({ state: 'gone' }) }
     }),
-    transition: /** @type {never} */ ({ reclaim: () => {} }),
-    verifyCheckout: /** @type {never} */ ({ cleanup: async () => {} })
+    transition: /** @type {never} */ ({
+      reclaim: () => {},
+      materialize: async () => ({ ok: true, path: path.join(home, 'script') })
+    }),
+    verifyCheckout: /** @type {never} */ ({
+      materialize: async () => ({ ok: true, path: checkout, tree_sha }),
+      cleanup: async () => {}
+    })
   });
   await coordinator.reconcile(repo);
-  return coordinator.observe(id);
+  return { coordinator, start };
 }
 
 test.each(['run record', 'request'])(
@@ -3967,7 +4031,8 @@ test.each(['run record', 'request'])(
         { recursive: true }
       );
     }
-    const operation = await settleVerify(home, target, 'one', exit);
+    const { coordinator } = await settleVerify(home, target, 'one', exit);
+    const operation = coordinator.observe('one');
 
     expect(exit).toBe(124);
     expect(runCount(home)).toBe(0);
@@ -4191,6 +4256,56 @@ test('starts over for a person whose held dotfiles check follows a finished one'
   expect(reference.request_id).toBe('two');
   expect(exits).toEqual([0, 0]);
 }, 60000);
+
+test.each([
+  ['runs a held PR check for the click of a person', [], 3, 0, 1],
+  [
+    'runs a held PR check that follows a finished one for the click of a person',
+    ['typecheck'],
+    3,
+    0,
+    2
+  ],
+  ['keeps a held PR check closed without a click', [], undefined, 124, 0]
+])(
+  '%s after its base moved',
+  async (_name, finished, retry_requested_at, expected, runs) => {
+    const { home, target, take, acquire, moveBase, runOf } = await landing();
+    const first = await take('one');
+    finished.forEach((kind) => first.run(kind));
+    const free = takeSeats(home);
+    const { coordinator, start } = await settleVerify(
+      home,
+      target,
+      'one',
+      first.run('test')
+    );
+    free();
+    moveBase();
+    const turn = await acquire();
+
+    const { ok } = await coordinator.ensureVerify({
+      turn,
+      repo: target.repo,
+      origin: 'origin',
+      target_base: target.branch,
+      base_sha: turn.token.base_sha,
+      head_sha: target.head_sha,
+      bead_id: target.bead_id,
+      pr_number: 1,
+      pr_url: target.pr_url,
+      script_path: 'repo-ops/script/verify',
+      retry_requested_at
+    });
+    const exit = runOf(start.mock.calls[0][0].verification_turn, 'test');
+
+    expect(ok).toBe(true);
+    expect(turn.token.base_sha).not.toBe(target.base_sha);
+    expect(exit).toBe(expected);
+    expect(runCount(home)).toBe(runs);
+  },
+  60000
+);
 
 test('gives a new approval of a held PR check requests of their own', async () => {
   const { home, take, acquire, open } = await landing();

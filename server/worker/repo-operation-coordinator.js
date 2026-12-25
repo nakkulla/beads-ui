@@ -93,7 +93,7 @@ import {
   scriptRetryConsumptionKey
 } from './resolution-ladder.js';
 import { progressGrant } from './verification-progress.js';
-import { createVerificationQueue } from './verification-queue.js';
+import { createVerificationQueue, digest } from './verification-queue.js';
 import {
   WAIT_LIMIT_MS,
   checkNotRun,
@@ -229,6 +229,57 @@ export function failedBeforeRequest(operation, requested_at) {
       ? Number(operation.requested_at)
       : null;
   return settled !== null && settled < requested_at;
+}
+
+/**
+ * What a person's retry of a held verify answers to the common runner. It
+ * names the hold and the click alone, so a restart or another pass over the
+ * same click answers the same and opens nothing twice. A retry without a click
+ * time runs its one successor in the chain, so the hold alone names it.
+ *
+ * @param {string} operation_id - The held verify.
+ * @param {number|undefined} requested_at - The click, as for
+ * {@link failedBeforeRequest}.
+ */
+function seatAnswer(operation_id, requested_at) {
+  return digest(['seat-resubmit', operation_id, requested_at ?? null]);
+}
+
+/**
+ * The answer of a click to the hold that this PR head ended in on an earlier
+ * base. A moved base gives the verify another identity, so no retry chain leads
+ * to that hold. Any later verify that is not of this same click has already
+ * replaced it.
+ *
+ * @param {Record<string, RepoOperation>} operations
+ * @param {{ bead_id: string, head_sha: string, retry_requested_at?: number }} candidate
+ * @returns {string|undefined}
+ */
+function movedSeatAnswer(operations, candidate) {
+  const { bead_id, retry_requested_at } = candidate;
+  const verifies = Object.entries(operations).filter(
+    ([, operation]) =>
+      operation.verify_stage === 'pre_merge' &&
+      operation.verify_head_sha === candidate.head_sha.toLowerCase() &&
+      operation.subjects.some((subject) => subject.bead_id === bead_id)
+  );
+  const [held_id, held] =
+    verifies
+      .filter(([, operation]) => heldForSeat(operation))
+      .sort(([, a], [, b]) => Number(b.finished_at) - Number(a.finished_at))
+      .at(0) ?? [];
+  if (!held_id || !held || !failedBeforeRequest(held, retry_requested_at)) {
+    return undefined;
+  }
+  const answer = seatAnswer(held_id, retry_requested_at);
+  return verifies.every(
+    ([id, operation]) =>
+      id === held_id ||
+      operation.requested_at < Number(held.finished_at) ||
+      operation.resubmit_id === answer
+  )
+    ? answer
+    : undefined;
 }
 
 /**
@@ -3924,17 +3975,27 @@ export function createRepoOperationCoordinator(deps) {
         }
       }
     }
+    const { repo_operations } = deps.store.snapshot(deps.workspace);
     // A held check opens only for the person whose retry this is. Until that
     // retry has run, a rerun the host asked for still acts on it.
-    const retried =
-      retry_of === null
-        ? null
-        : deps.store.snapshot(deps.workspace).repo_operations[retry_of];
-    const resubmit_id = heldForSeat(retried)
-      ? crypto.randomUUID()
-      : retried?.resubmit_id;
-    const existing_before =
-      deps.store.snapshot(deps.workspace).repo_operations[operation_id] || null;
+    /** @type {string|undefined} */
+    let resubmit_id;
+    if (retry_of !== null) {
+      const retried = repo_operations[retry_of];
+      resubmit_id = heldForSeat(retried)
+        ? seatAnswer(retry_of, candidate.retry_requested_at)
+        : retried?.resubmit_id;
+    } else if (
+      !manual_id &&
+      !foreign &&
+      candidate.final_sha === undefined &&
+      candidate.base_only !== true &&
+      candidate.automatic_retry !== true &&
+      !reverifyAuthority(queue, candidate.bead_id)
+    ) {
+      resubmit_id = movedSeatAnswer(repo_operations, candidate);
+    }
+    const existing_before = repo_operations[operation_id] || null;
     const pr_verification =
       existing_before?.target_sha &&
       existing_before.target_sha !== existing_before.verify_head_sha
