@@ -105,6 +105,8 @@ import {
 import { createForeignHandoffAnnouncer } from './foreign-handoff.js';
 import { isTransientGithubFailure } from './gh.js';
 import { readPushLog } from './guard-hook.js';
+import { createHaltGate } from './halt-actions-gate.js';
+import { createHaltPorts } from './halt-actions-run.js';
 import { createHistoryFeed } from './history-feed.js';
 import {
   observationVerifyPolicy,
@@ -1060,7 +1062,9 @@ export function defaultProbePid(pid) {
  *   runJson?: typeof runBdJsonProjected,
  *   kvGet?: (workspace: string, key: string) => ReturnType<typeof kvGetJson>,
  *   watchBeads?: (root_dir: string, onChange: () => void) => { close: () => void },
- *   sessionInquiry?: ReturnType<typeof createSessionInquiryRuntime>
+ *   sessionInquiry?: ReturnType<typeof createSessionInquiryRuntime>,
+ *   hub?: import('./worker-session.js').WorkerHub,
+ *   forceHandler?: () => import('./force/handler.js').ForceHandler
  * }} [options]
  */
 export function createWorkerAttachment(workspace_root, options = {}) {
@@ -1491,8 +1495,26 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     changed: () => emitQueueChanged(keyFor(workspace_root)),
     store: runtime.queueStore,
     feed: historyFeed,
-    owner: noticeOwner
+    owner: noticeOwner,
+    ...(options.hub ? { hub: options.hub } : {}),
+    halts: createHaltPorts({
+      workspace: keyFor(workspace_root),
+      repo,
+      runtime,
+      gate: haltGateOf(keyFor(workspace_root)),
+      press: (body, notice) =>
+        (
+          options.forceHandler?.() ?? forceHandlerOf(keyFor(workspace_root))
+        ).press(body, notice),
+      coordinator: () => repoOperationCoordinator,
+      notifyChanged: emitQueueChanged
+    })
   });
+  // The forced request behind a landing that goes on now, by its Bead. A
+  // landing starts its deployment itself, and that run has to name the request
+  // that asked for it (UI-n22x).
+  /** @type {Map<string, string>} */
+  const landingRequests = new Map();
 
   // The `foreign_handoff` announcer (UI-k467 §3.7): the Bead timeline holds the
   // once-record, so a restart or re-observation of the same wall stays silent.
@@ -1597,7 +1619,17 @@ export function createWorkerAttachment(workspace_root, options = {}) {
         bd,
         gitRun,
         worktree,
-        repoOperations: repoOperationCoordinator,
+        repoOperations: {
+          ...repoOperationCoordinator,
+          ensureDeploy: (/** @type {any} */ subject) => {
+            const force_request = landingRequests.get(
+              subject.subjects?.[0]?.bead_id
+            );
+            return repoOperationCoordinator.ensureDeploy(
+              force_request ? { ...subject, force_request } : subject
+            );
+          }
+        },
         wakeDeploy: repoOperationCoordinator.wakeDeploy,
         // Direct landing shares the scheduler and merge notifier instance.
         notifier: notify,
@@ -3339,6 +3371,7 @@ export function createWorkerAttachment(workspace_root, options = {}) {
     historyFeed,
     noticeOwner,
     workerDelivery,
+    landingRequests,
     timeline,
     repo,
     resolveBase,
@@ -4682,10 +4715,16 @@ export async function resumeWorkerAttempt(
   if (!att) {
     return { ok: false, reason: 'no_attachment' };
   }
-  return att.scheduler.resume(keyFor(workspace_root), attempt_id, {
-    ...continuation,
-    job_retry_authorized: true
-  });
+  const key = keyFor(workspace_root);
+  return besideHaltActions(
+    key,
+    att.runtime?.queueStore.snapshot(key).attempts[attempt_id]?.bead_id,
+    () =>
+      att.scheduler.resume(key, attempt_id, {
+        ...continuation,
+        job_retry_authorized: true
+      })
+  );
 }
 
 /**
@@ -5386,6 +5425,42 @@ export async function reviseApproveWorkerBead(workspace_root, bead_id) {
   return att.reviseDisposition.approve(bead_id);
 }
 
+/** @type {Map<string, import('./halt-actions-gate.js').HaltGate>} */
+const HALT_GATES = new Map();
+
+/**
+ * The gate everything enters that acts on a halted issue of one workspace
+ * (UI-n22x), whichever way it came.
+ *
+ * @param {string} key
+ */
+export function haltGateOf(key) {
+  let gate = HALT_GATES.get(key);
+  if (!gate) {
+    gate = createHaltGate();
+    HALT_GATES.set(key, gate);
+  }
+  return gate;
+}
+
+/**
+ * Do what a click on a card asks for, but never between the last look at a halt
+ * and the start of the action an issue thread chose for it. Clicks go on beside
+ * each other as ever.
+ *
+ * @template T
+ * @param {string} workspace_root
+ * @param {string|null|undefined} bead_id
+ * @param {() => Promise<T>} work
+ * @returns {Promise<T>}
+ */
+export function besideHaltActions(workspace_root, bead_id, work) {
+  return haltGateOf(keyFor(workspace_root)).beside(
+    new Set(bead_id ? [bead_id] : []),
+    work
+  );
+}
+
 /**
  * One force handler per workspace (worker-force-api §1). Unlike the actions
  * above it also answers a workspace with no attachment: the exits that only
@@ -5432,7 +5507,8 @@ function forceEntryOf(key) {
       }
     }),
     startup: () => ATTACHMENT_STARTUPS.get(key),
-    notifyChanged: emitQueueChanged
+    notifyChanged: emitQueueChanged,
+    gate: haltGateOf(key)
   });
   const drain = () => {
     handler.drain().catch((err) => {
@@ -5570,6 +5646,7 @@ export function __resetWorkerAttachmentsForTest() {
     stop();
   }
   FORCE_HANDLERS.clear();
+  HALT_GATES.clear();
   __resetRecordMigrationPendingForTest();
   unattachedAdmissionCheck = checkUnattachedWorkerAdmission;
 }

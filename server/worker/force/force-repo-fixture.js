@@ -154,7 +154,8 @@ export function createRepoForceFixture(input) {
   const made = createAttachedForceFixture({
     // Long enough for a cleanup that has no script to run.
     answer_wait_ms: 700,
-    git: (args, git_options) => git_override?.(args, git_options) ?? git(args),
+    git: async (args, git_options) =>
+      (await git_override?.(args, git_options)) ?? git(args),
     ...rest,
     options: (workspace, parts) => {
       processes = parts.processes;

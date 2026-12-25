@@ -1743,6 +1743,39 @@ session's self-report — so a bead moves `queue`/`serial_lanes` → `pr_wait` �
   check is that of `session-reply`: a direct connection from the same host, else
   403 `unverified_worker`. An unknown key answers 404 `unknown_notice`, and a
   queue that cannot be read 503.
+- `POST /api/worker/session-reply` also takes the action a person chose on such
+  a notice in its issue thread (UI-n22x). `key` is the number of the notice,
+  `window_id` the hub's `worker:…`, `session_id` and `generation` are `null`,
+  `question_state` is `open`, `action` is `retry` or `session`, and `text` is
+  the name of that button. Everything but the window is compared as for a
+  question. An answer without `action`, or whose `text` names another button,
+  starts nothing, so what a person typed never runs. The reply is
+  `{ event_id, reply_id }` with a boolean `accepted` only once it is decided:
+  `true` when the run started or the window is open, `false` when it certainly
+  did not start, with a public `reason` of at most 200 characters. When the halt
+  had ended before the click could do anything, `outcome` says how, in the words
+  of `notice_closed`. A retry that waits for an earlier run or for its own place
+  has no `accepted` yet. The receipt is saved before anything starts, so the
+  same answer sent again starts nothing, and a decided answer outlives the
+  forced request it was read off. The halt and the action are judged again right
+  before the start, also after a wait or a restart, and a halt that changed
+  meanwhile is left as it is. `GET /api/worker/session-reply/status` only reads.
+  After a restart it decides by the run or the finished request that carries the
+  id of the click, by a conversation opened for this very halt since the click,
+  or by a receipt never marked as started. Anything else stays undecided.
+- A retry from an issue thread is the forced request of the card's own button,
+  with a `click` as its actor and its origin among its `notes`. The REST address
+  of the forced requests still turns a click away with `click_over_rest`. Such a
+  retry never takes the place of an earlier request that waits. A window opens
+  detached and without the review question of a click on the screen, whatever
+  the switches for windows nobody asked for say.
+- A check before the merge that a person ran again ends the hold of its commit
+  when it really passes, whether it was asked for in an issue thread or on the
+  screen. Nothing is granted with it. With `auto_merge` on the PR takes the
+  ordinary enrollment and every condition of the merge is judged from the start;
+  otherwise it waits for [머지]. The commit's exclusion from merging and what
+  was used of the automatic checks stay as they are. A result a person called
+  passed or skipped keeps its own rules.
 - The history writes one `notice_closed` when the halt of such a notice ends,
   wherever it was handled: `state: 'resolved'`, the issue, `refs.notice_key` and
   a `reason`. `retried` is a new run of what stopped, told when it starts and

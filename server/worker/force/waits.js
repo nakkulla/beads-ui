@@ -19,6 +19,7 @@ import {
 } from './attempts.js';
 import { clearDiscard } from './beads.js';
 import { clearConversations } from './conversations.js';
+import { continueLanding } from './repo-operations.js';
 import { ForceFailure } from './run.js';
 import { attemptsOf } from './targets.js';
 
@@ -331,11 +332,24 @@ async function resumeNow(ctx, run, current, stop_id) {
 }
 
 /**
+ * A click in an issue thread names the failed landing of a direct push and
+ * nothing else (UI-n22x). It goes on by the very resume of the card's [정리
+ * 재시도], which leaves conversations and the seat as they are.
+ *
  * @param {ForceContext} ctx
  * @param {ForceRun} run
  */
-export function resumeAttempt(ctx, run) {
-  return continueAttempt(ctx, run, ctx.request.target.attempt_id ?? '');
+export async function resumeAttempt(ctx, run) {
+  const attempt_id = ctx.request.target.attempt_id ?? '';
+  if (!ctx.guard) {
+    return continueAttempt(ctx, run, attempt_id);
+  }
+  ctx.guard.check();
+  return continueLanding(
+    ctx,
+    run,
+    ctx.store.snapshot(ctx.workspace).attempts[attempt_id]
+  );
 }
 
 /**

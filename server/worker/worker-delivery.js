@@ -6,7 +6,13 @@ import { isDeepStrictEqual } from 'node:util';
 import { isDiscordThread } from '../../app/protocol.js';
 import { latestImplementationAttempts } from '../../app/utils/active-attempts.js';
 import contract from '../../generated/contracts/worker-continuity.json' with { type: 'json' };
+import {
+  createHaltReplies,
+  isHaltAnswer,
+  refusedAnswer
+} from './halt-actions-reply.js';
 import { hubAttemptDirectory, readHubRecord } from './hub-attempt.js';
+import { isNoticeKey } from './notice-owner.js';
 import { resolutionMatches, windowKey } from './repo-resolution.js';
 import { workspaceSlug, workspaceStateDir } from './state-paths.js';
 import {
@@ -134,6 +140,9 @@ export async function probeWorker(hub) {
     ? probe.agents
     : null;
 }
+
+/** Why an answer to a notice is turned away before anything is looked at. */
+const UNCONFIRMED = '이 답은 버튼으로 확인되지 않아 실행하지 않았습니다.';
 
 /** @param {any} state
  * @param {Boundary} saved
@@ -529,7 +538,10 @@ export function createThreadQuestions({
 }
 
 /**
- * @param {{root_dir:string,store:QueueStore,feed:ReturnType<typeof import('./history-feed.js').createHistoryFeed>,owner:ReturnType<typeof import('./notice-owner.js').createNoticeOwner>,hub?:WorkerHub,changed?:()=>void}} deps
+ * `halts` starts what a person chose on a notice in its issue thread
+ * (UI-n22x); without it such an answer is turned away.
+ *
+ * @param {{root_dir:string,store:QueueStore,feed:ReturnType<typeof import('./history-feed.js').createHistoryFeed>,owner:ReturnType<typeof import('./notice-owner.js').createNoticeOwner>,hub?:WorkerHub,changed?:()=>void,halts?:import('./halt-actions-run.js').HaltPorts,answer_wait_ms?:number}} deps
  */
 export function createWorkerDelivery(deps) {
   const { root_dir, store, feed, owner, hub = workerHub } = deps;
@@ -538,6 +550,14 @@ export function createWorkerDelivery(deps) {
   const position = path.join(directory, 'history.json');
   /** @type {((id:string,input:import('./worker-session.js').Intent)=>Promise<{ok:boolean,reason?:string}>)|null} */
   let respond = null;
+  const halts = deps.halts
+    ? createHaltReplies({
+        owner,
+        ports: deps.halts,
+        fileOf: replyFile,
+        answer_wait_ms: deps.answer_wait_ms
+      })
+    : null;
   const state = () => owner.getCutover().continuity?.state;
   /** @param {any} query */
   const delivery = (query) => hub('delivery-status', { root_dir, ...query });
@@ -871,7 +891,8 @@ export function createWorkerDelivery(deps) {
       'user_id',
       'text',
       // Receipts of Discord replies on disk keep the digest they were given.
-      ...(data.channel === 'telegram' ? ['channel', 'receipt'] : [])
+      ...(data.channel === 'telegram' ? ['channel', 'receipt'] : []),
+      ...(isNoticeKey(data.key) ? ['action'] : [])
     ];
     return createHash('sha256')
       .update(JSON.stringify(fields.map((key) => data[key] ?? null)))
@@ -887,10 +908,16 @@ export function createWorkerDelivery(deps) {
       data.text !== undefined &&
       receipt.binding !== replyIdentity(data)
     ) {
-      return { ...name, accepted: false };
+      return {
+        ...name,
+        ...(receipt.click ? refusedAnswer(UNCONFIRMED) : { accepted: false })
+      };
     }
     if (!receipt || !isDeepStrictEqual(replyName(receipt), name)) {
       return null;
+    }
+    if (receipt.click) {
+      return halts ? { ...name, ...halts.status(file) } : name;
     }
     if (receipt.attempt_id) {
       const row = readHubRecord(
@@ -1060,11 +1087,16 @@ export function createWorkerDelivery(deps) {
   async function reply(data) {
     const { event_id, reply_id, attempt_id, receipt } = data;
     const telegram = data.channel === 'telegram';
+    // An answer to a notice has no window behind it, and nobody to hand it to.
+    const halted = isNoticeKey(data.key);
     const name = replyName(data);
-    const refused = { ...name, accepted: false };
+    const refused = {
+      ...name,
+      ...(halted ? refusedAnswer(UNCONFIRMED) : { accepted: false })
+    };
     const boundary = owner.getCutover().continuity;
     if (
-      !respond ||
+      (halted ? !halts || telegram || !isHaltAnswer(data) : !respond) ||
       data.root_dir !== root_dir ||
       boundary?.state !== 'active' ||
       !['open', 'closed_unanswered'].includes(data.question_state) ||
@@ -1076,8 +1108,8 @@ export function createWorkerDelivery(deps) {
       !data.action_key ||
       !data.key ||
       !data.window_id ||
-      !data.session_id ||
-      !Number.isSafeInteger(data.generation) ||
+      (!halted &&
+        (!data.session_id || !Number.isSafeInteger(data.generation))) ||
       (telegram
         ? // Only a dialog still open can take the key the hub sends for it.
           data.question_state !== 'open' ||
@@ -1124,8 +1156,11 @@ export function createWorkerDelivery(deps) {
       journal.reply !== 'unknown' ||
       (journal.question_state || 'open') !== data.question_state ||
       journal.answer !== 'waiting' ||
-      !['session_id', 'generation', 'window_id', 'key'].every(
-        (k) => journal[k] === data[k] && journal[k] === event?.[k]
+      !['session_id', 'generation', 'window_id', 'key'].every((k) =>
+        halted
+          ? (journal[k] ?? null) === (data[k] ?? null) &&
+            (journal[k] ?? null) === (event?.[k] ?? null)
+          : journal[k] === data[k] && journal[k] === event?.[k]
       ) ||
       (journal.worker.bead_id ?? null) !== (data.bead_id ?? null) ||
       (journal.worker.failure?.failure_id ?? null) !==
@@ -1156,6 +1191,23 @@ export function createWorkerDelivery(deps) {
       event.answer !== 'waiting' ||
       event.reply !== 'unknown'
     ) {
+      return refused;
+    }
+    if (halted && halts) {
+      const file = replyFile(data);
+      privateDirectory(path.dirname(file));
+      return {
+        ...name,
+        ...(await halts.take(file, {
+          event_id,
+          reply_id,
+          binding: replyIdentity(data),
+          key: data.key,
+          action: data.action
+        }))
+      };
+    }
+    if (!respond) {
       return refused;
     }
     const attempt =
@@ -1270,6 +1322,12 @@ export function createWorkerDelivery(deps) {
     reservation,
     freeze: transition.freeze,
     prepare: transition.prepare,
+    /**
+     * What a retry from an issue thread is judged by when its turn comes.
+     *
+     * @param {import('./force/records.js').ForceNotice} notice
+     */
+    haltGuard: (notice) => halts?.guard(notice) ?? null,
     /** @param {(id:string,input:import('./worker-session.js').Intent)=>Promise<{ok:boolean,reason?:string}>} handler */
     connect(handler) {
       respond = handler;

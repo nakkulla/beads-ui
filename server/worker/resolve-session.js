@@ -1579,6 +1579,15 @@ export function failedDiscardOperation(queue, bead_id) {
  * @property {string|null} tmux_session
  * @property {string|null} tmux_window
  * @property {{ state: 'confirmed'|'unconfirmed', reason: string|null }} [startup]
+ * @property {boolean} [uncertain] - Nobody can say whether the window opened.
+ */
+
+/**
+ * A person's own request for a detached window, from where no screen is
+ * (UI-n22x). It throws when what they looked at is over. It is called once, in
+ * the turn in which the first thing is written for the window.
+ *
+ * @typedef {() => void} ConfirmOpening
  */
 
 /**
@@ -2126,7 +2135,7 @@ export function createResolveSession(deps) {
   }
 
   /**
-   * @param {{workspace:string,repo?:string|null,bead_id:string,failure:ResolveFailureContext,attempt?:any,placement?:import('./tmux-launcher.js').LaunchPlacement,verify_hold?:{pr_url:string|null,head_sha:string}|null}} input
+   * @param {{workspace:string,repo?:string|null,bead_id:string,failure:ResolveFailureContext,attempt?:any,placement?:import('./tmux-launcher.js').LaunchPlacement,verify_hold?:{pr_url:string|null,head_sha:string}|null,confirm?:ConfirmOpening}} input
    * @param {(runtime:string,mode:string,session_id:string|null)=>Promise<Record<string,string>>} [review]
    * @returns {Promise<ResolveSessionOutcome|null>}
    */
@@ -2152,6 +2161,9 @@ export function createResolveSession(deps) {
       failure.early_diagnosis ? failure.operation_id : null
     );
     const automatic = input.placement === 'inquiry';
+    // A person asks for this very failure. The repository's switch for windows
+    // nobody asked for says nothing about it, and neither does it wait in line.
+    const { confirm } = input;
     /**
      * @param {string} reason
      * @param {import('./queue-store.js').InteractiveSession} [record]
@@ -2270,7 +2282,7 @@ export function createResolveSession(deps) {
     ) {
       return refused('resolution_target_changed');
     }
-    if (automatic && latest.repo_ops_auto_resolve !== true) {
+    if (automatic && !confirm && latest.repo_ops_auto_resolve !== true) {
       return refused('disabled');
     }
     const existing = group.active;
@@ -2309,6 +2321,9 @@ export function createResolveSession(deps) {
     }
     const { taken, legacy } = openingPlace(latest, group, item);
     if (taken || (automatic && group.blocked)) {
+      if (confirm) {
+        return refused('resolution_pending');
+      }
       if (
         (!registered || joined) &&
         !store.saveResolution(workspace, group, latest.revision)
@@ -2337,6 +2352,12 @@ export function createResolveSession(deps) {
     }
     if (previous?.opening_id !== last?.opening_id) {
       return refused('resolution_target_changed');
+    }
+    try {
+      confirm?.();
+    } catch (err) {
+      log('conversation no longer asked for on %s: %o', row, err);
+      return refused('halt_changed');
     }
     // A process interruption preserves the same proof and single placement.
     const recovering =
@@ -2514,6 +2535,9 @@ export function createResolveSession(deps) {
       session_id,
       command: null,
       reason: outcome.session === 'not_launched' ? outcome.reason : null,
+      ...(confirm && uncertainConversationOpening(outcome)
+        ? { uncertain: true }
+        : {}),
       bridge_active: launcher.bridgeActive(),
       placement:
         outcome.session === 'not_launched' ? null : outcome.placement || null,
@@ -2535,7 +2559,7 @@ export function createResolveSession(deps) {
      * `placement: 'inquiry'` for the detached conversation session (UI-jbl1
      * §3.1).
      *
-     * @param {{ workspace: string, repo?: string|null, bead_id: string, failure: ResolveFailureContext, attempt?: any, placement?: import('./tmux-launcher.js').LaunchPlacement, verify_hold?: { pr_url: string|null, head_sha: string }|null }} input
+     * @param {{ workspace: string, repo?: string|null, bead_id: string, failure: ResolveFailureContext, attempt?: any, placement?: import('./tmux-launcher.js').LaunchPlacement, verify_hold?: { pr_url: string|null, head_sha: string }|null, confirm?: ConfirmOpening }} input
      * @param {(runtime: string, mode: string, session_id: string|null) => Promise<Record<string,string>>} [review] - Check a manual start before constructing its launch.
      * @returns {Promise<ResolveSessionOutcome>}
      */
@@ -2659,6 +2683,7 @@ export function createResolveSession(deps) {
             if (queue && conflictAttemptOwns(queue, opening)) {
               throw new Error('resolution_owner_busy');
             }
+            input.confirm?.();
             return reserveConversationOpening(
               input.workspace,
               opening,
@@ -2725,6 +2750,9 @@ export function createResolveSession(deps) {
         launched: outcome.session === 'launched',
         session: outcome.session,
         reason: outcome.session === 'not_launched' ? outcome.reason : null,
+        ...(input.confirm && uncertainConversationOpening(outcome)
+          ? { uncertain: true }
+          : {}),
         mode: session_id === null ? 'fresh' : 'fork',
         source,
         fallback_reason,
@@ -3174,6 +3202,37 @@ export function createFailureConversationLauncher(deps) {
     }
   }
 
+  /**
+   * The implementation attempt a conversation about a Bead forks from.
+   *
+   * @param {any} queue
+   * @param {string} bead_id
+   */
+  function sourceAttempt(queue, bead_id) {
+    /** @type {any} */
+    let attempt = null;
+    for (const value of Object.values(queue?.attempts || {})) {
+      const record = /** @type {any} */ (value);
+      if (
+        record.bead_id === bead_id &&
+        isImplementationSource(record) &&
+        queue.completion_intents?.[bead_id]?.session_pr !== true
+      ) {
+        attempt = record;
+      }
+    }
+    return attempt;
+  }
+
+  /**
+   * @param {string} workspace
+   */
+  function queueOf(workspace) {
+    return deps.snapshot(
+      deps.resolveSession.resolutionWorkspace?.(workspace) || workspace
+    );
+  }
+
   return {
     /**
      * Whether the shared conversation switch is on now — the one reading the
@@ -3238,10 +3297,7 @@ export function createFailureConversationLauncher(deps) {
       /** @type {any} */
       let queue;
       try {
-        queue = deps.snapshot(
-          deps.resolveSession.resolutionWorkspace?.(input.workspace) ||
-            input.workspace
-        );
+        queue = queueOf(input.workspace);
       } catch (err) {
         log('queue read failed for %s: %o', input.bead_id, err);
         return notLaunched('error');
@@ -3341,18 +3397,7 @@ export function createFailureConversationLauncher(deps) {
         failure.self_repair_exhausted =
           wait.exhausted_reason || '같은 실패 재발';
       }
-      /** @type {any} */
-      let attempt = null;
-      for (const value of Object.values(queue?.attempts || {})) {
-        const record = /** @type {any} */ (value);
-        if (
-          record.bead_id === input.bead_id &&
-          isImplementationSource(record) &&
-          queue.completion_intents?.[input.bead_id]?.session_pr !== true
-        ) {
-          attempt = record;
-        }
-      }
+      const attempt = sourceAttempt(queue, input.bead_id);
       return guarded(
         () =>
           deps.resolveSession.resolve({
@@ -3372,6 +3417,43 @@ export function createFailureConversationLauncher(deps) {
     },
 
     /**
+     * The window a person asked for in the issue thread (UI-n22x): the same
+     * detached conversation, on the failure {@link failureOpening} finds now.
+     * They asked, so neither the shared switch nor the repository's own holds it
+     * back. `confirm` has the last word right before anything is written. What
+     * the launch throws goes on to the caller, who keeps the click's receipt.
+     *
+     * @param {{ workspace: string, repo?: string|null, bead_id: string, confirm: ConfirmOpening }} input
+     * @returns {Promise<Pick<ResolveSessionOutcome, 'session'|'reason'|'uncertain'>>}
+     */
+    async launchForPerson({ workspace, repo, bead_id, confirm }) {
+      const queue = queueOf(workspace);
+      const opening = failureOpening(
+        queue,
+        repo ?? workspace,
+        bead_id,
+        deps.foreignOf?.(workspace, bead_id) ?? null
+      );
+      if (!opening.ok) {
+        return notLaunched(opening.reason);
+      }
+      const { failure } = opening;
+      return deps.resolveSession.resolve({
+        workspace,
+        repo: repo ?? workspace,
+        bead_id,
+        failure,
+        attempt: sourceAttempt(queue, bead_id),
+        placement: 'inquiry',
+        verify_hold:
+          failure.failure_class === PRE_MERGE_HOLD_NOTIFY_LABEL
+            ? verifyHoldOf(queue, bead_id)
+            : null,
+        confirm
+      });
+    },
+
+    /**
      * A manual failure or a read-only investigation of an unresolved deployment.
      *
      * @param {{ workspace: string, repo?: string|null, operation_id: string, early_diagnosis?: boolean }} input
@@ -3385,10 +3467,7 @@ export function createFailureConversationLauncher(deps) {
       /** @type {any} */
       let queue;
       try {
-        queue = deps.snapshot(
-          deps.resolveSession.resolutionWorkspace?.(input.workspace) ||
-            input.workspace
-        );
+        queue = queueOf(input.workspace);
       } catch (err) {
         log('queue read failed for %s: %o', row_key, err);
         return notLaunched('error');

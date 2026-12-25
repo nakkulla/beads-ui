@@ -928,12 +928,14 @@ export function createNoticeOwner(options) {
   /**
    * What a notice says and offers right now, or null for one nobody made. It
    * changes nothing. Whoever carries an action out asks again in the turn it
-   * acts in, with the `owner_refusal` it read before.
+   * acts in, with the `owner_refusal` it read before and the forced request it
+   * acts for.
    *
    * @param {string} key
    * @param {string|null} [owner_refusal]
+   * @param {string} [asked_by]
    */
-  function judge(key, owner_refusal = null) {
+  function judge(key, owner_refusal = null, asked_by) {
     const notice = ledger.records[key];
     if (!notice) {
       return null;
@@ -950,9 +952,26 @@ export function createNoticeOwner(options) {
         ...factsOf(bead_id),
         human_wait: options.humanWait?.(bead_id) === true,
         owner_refusal,
+        asked_by,
         newer: laterThan(notice)
       })
     };
+  }
+
+  /**
+   * Why a newer session keeps the actions of this notice from a person, or null.
+   *
+   * @param {string} key
+   * @returns {Promise<string|null>}
+   */
+  async function refusalOf(key) {
+    const notice = ledger.records[key];
+    if (!notice || !options.ownerRefusal) {
+      return null;
+    }
+    return options
+      .ownerRefusal(notice.bead_id)
+      .catch(() => 'session_owner_unobservable');
   }
 
   /**
@@ -964,13 +983,10 @@ export function createNoticeOwner(options) {
    */
   async function actions(key) {
     const found = judge(key);
-    if (!found || found.view.actions.length === 0 || !options.ownerRefusal) {
+    if (!found || found.view.actions.length === 0) {
       return found?.view ?? null;
     }
-    const refusal = await options
-      .ownerRefusal(found.notice.bead_id)
-      .catch(() => 'session_owner_unobservable');
-    return judge(key, refusal)?.view ?? null;
+    return judge(key, await refusalOf(key))?.view ?? null;
   }
 
   /** @param {Notice} row */
@@ -1119,6 +1135,7 @@ export function createNoticeOwner(options) {
     observe,
     actions,
     judge,
+    refusalOf,
     /**
      * Look at the open notices now and after every change of the queue. Changes
      * of one turn are looked at once.

@@ -9,6 +9,7 @@
  *
  * @import { RepoOperation } from './queue-store.js'
  */
+import { provenSuccess } from './force/forced-links.js';
 
 /**
  * Whether `operation_id` repeats `earlier` because a person asked for it, over
@@ -53,5 +54,30 @@ export function failedPersonRerun(operations, earlier) {
         !repeated.has(id) &&
         personRanAgain(operations, earlier, id)
     ) ?? null
+  );
+}
+
+/**
+ * The check of a held commit that a person asked for again and that really
+ * passed, or null. A result a person called passed or skipped is none: it has
+ * rules of its own (ADR UI-lwxx-2).
+ *
+ * @param {Record<string, RepoOperation>} operations
+ * @param {{ operation_id: string|null, head_sha: string|null }|null|undefined} hold
+ * @returns {string|null}
+ */
+export function passedPersonRerun(operations, hold) {
+  return (
+    Object.keys(operations).find((id) => {
+      const operation = operations[id];
+      return (
+        !!hold?.head_sha &&
+        provenSuccess(operation) &&
+        !operation.forced &&
+        Object.keys(operation.forced_subjects ?? {}).length === 0 &&
+        operation.verify_head_shas.includes(hold.head_sha) &&
+        personRanAgain(operations, hold.operation_id, id)
+      );
+    }) ?? null
   );
 }

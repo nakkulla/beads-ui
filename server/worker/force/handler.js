@@ -6,15 +6,19 @@
  * exit the table names, and answers with the steps. Every state change belongs
  * to the module that owns the state; nothing here edits the queue by hand.
  *
- * @import { ForceRequestRecord, ForceStep, ForceTarget } from './records.js'
+ * @import { HaltGate, HaltSubjects } from '../halt-actions-gate.js'
+ * @import { ForceNotice, ForceRequestRecord, ForceStep, ForceTarget } from './records.js'
+ * @import { ForceRequest } from './request.js'
  * @import { ForceRun } from './run.js'
  */
 import { debug } from '../../logging.js';
+import { createHaltGate } from '../halt-actions-gate.js';
+import { HALT_CONFIRMED } from '../halt-actions.js';
 import { FORCE_ACTIONS } from './actions.js';
 import { operationLive, unconfirmedExecutions } from './executions.js';
 import { forceExit, operationTakes } from './exits.js';
 import { mergeVerdict, reopenCutOff } from './pr-waits.js';
-import { operationMeant } from './repo-operations.js';
+import { currentOperation, operationMeant } from './repo-operations.js';
 import {
   badForceRequest,
   parseForceRequest,
@@ -50,6 +54,21 @@ const log = debug('worker:force');
  * @property {() => number} now
  * @property {number} answer_wait_ms - How long an answer waits for work that
  * may take minutes. What takes longer answers `started` and goes on.
+ * @property {HaltGuard|null} guard - What a click in an issue thread is judged
+ * by. Null for every other request, which applies to the newest state.
+ */
+
+/**
+ * The halt a click in an issue thread was made on (UI-n22x). `check` and
+ * `begin` read the state in the caller's own turn and throw when that halt is
+ * over or no longer takes the action. An exit checks before the first thing it
+ * changes and begins with no await left before the start.
+ *
+ * @typedef {Object} HaltGuard
+ * @property {() => Promise<void>} read - Read what cannot be read in one turn.
+ * @property {() => void} check
+ * @property {() => void} begin - The same, and mark the start as tried.
+ * @property {(failed: boolean) => void} end - The request has its result.
  */
 
 /**
@@ -106,13 +125,15 @@ const OUTCOME_WORDS = Object.freeze({
 });
 
 /**
- * @param {{ workspace: string, store: ReturnType<typeof import('../queue-store.js').createQueueStore>, attachment?: () => any, runtime?: () => any, runningSessions?: () => string[], ports?: () => import('./targets.js').ForceTargetPorts, startup?: () => Promise<unknown>|undefined, notifyChanged?: (workspace: string) => void, now?: () => number, answer_wait_ms?: number }} deps
+ * @param {{ workspace: string, store: ReturnType<typeof import('../queue-store.js').createQueueStore>, attachment?: () => any, runtime?: () => any, runningSessions?: () => string[], ports?: () => import('./targets.js').ForceTargetPorts, startup?: () => Promise<unknown>|undefined, notifyChanged?: (workspace: string) => void, now?: () => number, answer_wait_ms?: number, gate?: HaltGate }} deps
+ * - `gate` is the one the workspace's other work on halted issues enters too.
  */
 export function createForceHandler(deps) {
   const { workspace, store, answer_wait_ms = 5_000 } = deps;
   const now = deps.now ?? (() => Date.now());
   const attachment = deps.attachment ?? (() => null);
   const notifyChanged = deps.notifyChanged ?? (() => {});
+  const gate = deps.gate ?? createHaltGate();
   /**
    * One line per target: a request on the same thing waits for the one before
    * it and then reads the state that one left.
@@ -163,6 +184,73 @@ export function createForceHandler(deps) {
     return bead_id !== null && target.kind !== 'repo_operation'
       ? `bead:${bead_id}`
       : `${target.kind}:${target.operation_id ?? target.runner ?? ''}`;
+  }
+
+  /**
+   * The issues a request is about, for {@link HaltGate}: its own, and every one
+   * on the operations it names or its cleanup stopped at. A patch may be about
+   * any.
+   *
+   * @param {ForceRequestRecord} record
+   * @returns {HaltSubjects}
+   */
+  function subjectsOf({ target, bead_id }) {
+    if (target.kind === 'queue') {
+      return null;
+    }
+    const queue = store.snapshot(workspace);
+    const stop = queue.cleanup_failed[bead_id ?? ''];
+    const operations = [
+      target.kind === 'discard' ? undefined : target.operation_id,
+      stop?.deploy_operation_id,
+      stop?.verify_operation_id
+    ].map((id) => (id ? currentOperation(queue, id) : null));
+    return new Set([
+      ...(bead_id === null ? [] : [bead_id]),
+      ...operations.flatMap((id) =>
+        id === null
+          ? []
+          : queue.repo_operations[id].subjects.map((subject) => subject.bead_id)
+      )
+    ]);
+  }
+
+  /**
+   * Run a request beside the others, or alone when it answers a halt.
+   *
+   * @param {ForceRequestRecord} record
+   */
+  function inPlace(record) {
+    return gate[record.notice ? 'alone' : 'beside'](subjectsOf(record), () =>
+      execute(record.request_id)
+    );
+  }
+
+  /**
+   * What a click in an issue thread is judged by, with the start of its request
+   * on record. Nothing runs for one that nobody can judge.
+   *
+   * @param {ForceRequestRecord} request
+   * @returns {HaltGuard|null}
+   */
+  function guardOf(request) {
+    if (!request.notice) {
+      return null;
+    }
+    const guard = attachment()?.workerDelivery?.haltGuard?.(request.notice);
+    if (!guard) {
+      throw new ForceFailure('worker_not_attached');
+    }
+    return {
+      ...guard,
+      begin() {
+        guard.begin();
+        store.recordForceStep(workspace, request.request_id, {
+          step: HALT_CONFIRMED,
+          result: 'ok'
+        });
+      }
+    };
   }
 
   /**
@@ -343,7 +431,9 @@ export function createForceHandler(deps) {
   async function execute(request_id) {
     const opened = recordOf(request_id);
     if (opened && opened.state !== 'done') {
-      supersedeEarlier(opened);
+      if (!opened.notice) {
+        supersedeEarlier(opened);
+      }
       await putBack(request_id);
     }
     const request = recordOf(request_id);
@@ -378,7 +468,11 @@ export function createForceHandler(deps) {
       }
     });
     const name = `${request.target.kind}.${request.action}`;
+    /** @type {HaltGuard|null} */
+    let guard = null;
     try {
+      guard = guardOf(request);
+      await guard?.read();
       const outcome = await FORCE_ACTIONS[name](
         {
           workspace,
@@ -388,18 +482,21 @@ export function createForceHandler(deps) {
           runtime: deps.runtime?.() ?? null,
           bead_id: request.bead_id,
           now,
-          answer_wait_ms
+          answer_wait_ms,
+          guard
         },
         run
       );
       const follow = run.followed();
-      return finish(request_id, {
+      const answer = finish(request_id, {
         outcome: outcome ?? 'applied',
         failure: null,
         notes: run.notes(),
         skipped_checks: run.skippedChecks(),
         ...(follow ? { follow } : {})
       });
+      guard?.end(false);
+      return answer;
     } catch (error) {
       if (error instanceof ForceQueued) {
         store.updateForceRequest(workspace, request_id, {
@@ -414,7 +511,7 @@ export function createForceHandler(deps) {
       if (!(error instanceof ForceFailure)) {
         log('force %s failed for %s: %o', name, workspace, error);
       }
-      return finish(request_id, {
+      const answer = finish(request_id, {
         outcome: 'failed',
         failure: {
           step: run.failedAt(error) ?? name,
@@ -423,6 +520,8 @@ export function createForceHandler(deps) {
         notes: run.notes(),
         skipped_checks: run.skippedChecks()
       });
+      guard?.end(true);
+      return answer;
     }
   }
 
@@ -437,7 +536,7 @@ export function createForceHandler(deps) {
     if (running) {
       return running.done;
     }
-    const turn = () => inLine(lineOf(record), () => execute(record.request_id));
+    const turn = () => inLine(lineOf(record), () => inPlace(record));
     // Outside the line, or a new request about the same Bead would wait for the
     // start too.
     const done = (record.closing ? started().then(turn) : turn()).finally(
@@ -463,7 +562,7 @@ export function createForceHandler(deps) {
     if (!parsed.ok) {
       return parsed;
     }
-    const { interrupt, ...input } = parsed.request;
+    const input = parsed.request;
     settleFollowed();
     const known = recordOf(input.request_id);
     if (known) {
@@ -496,6 +595,50 @@ export function createForceHandler(deps) {
     // its target by id and `pin`, and the revision it read has usually moved
     // by the time a person's sentence becomes a call. A click keeps its own
     // check, which the WebSocket handler makes before it gets here.
+    return open(input);
+  }
+
+  /**
+   * Take the click a person made on a notice in its issue thread (UI-n22x). It
+   * never comes over the REST address of the forced requests, which goes on
+   * turning clicks away: only the receipt of the hub's confirmed answer leads
+   * here, once. The halt it was made on is checked where a screen's click has
+   * its revision, and again right before it starts.
+   *
+   * @param {{ request_id: string, target: ForceTarget, action: string }} body
+   * @param {ForceNotice} notice
+   * @returns {Promise<ForceAnswer>}
+   */
+  async function press(body, notice) {
+    const parsed = parseForceRequest(
+      { ...body, actor: { kind: 'click' } },
+      'ws',
+      { runningSessions: () => [] }
+    );
+    if (!parsed.ok) {
+      return parsed;
+    }
+    settleFollowed();
+    if (recordOf(body.request_id)) {
+      return badForceRequest(
+        'request_id_reused',
+        'this click already has its request'
+      );
+    }
+    return open(parsed.request, {
+      notice,
+      notes: ['Discord에서 눌렀습니다']
+    });
+  }
+
+  /**
+   * Open the record of a new request and run it.
+   *
+   * @param {ForceRequest} asked
+   * @param {Pick<ForceRequestRecord, 'notice'|'notes'>} [origin]
+   * @returns {Promise<ForceAnswer>}
+   */
+  async function open({ interrupt, ...input }, origin = {}) {
     const located = locate(input.target);
     if (!located.found) {
       return badForceRequest(
@@ -519,6 +662,7 @@ export function createForceHandler(deps) {
     }
     const opened = store.openForceRequest(workspace, {
       ...input,
+      ...origin,
       bead_id: located.bead_id,
       ...(interrupt ? { interrupt: /** @type {const} */ (true) } : {}),
       skipped_checks: [
@@ -666,7 +810,7 @@ export function createForceHandler(deps) {
     await Promise.all(idleRequests().map(goOn));
   }
 
-  return { request, drain, reopenCutOffs };
+  return { request, press, drain, reopenCutOffs };
 }
 
 /**

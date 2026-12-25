@@ -15,7 +15,7 @@ import {
 } from './executions.js';
 import { requireLanding } from './pr-rows.js';
 import { settlePr } from './pr-waits.js';
-import { continueCleanup, runAgain } from './repo-operations.js';
+import { continueCleanup, freeSlot, runAgain } from './repo-operations.js';
 import { ForceQueued } from './run.js';
 
 /**
@@ -33,6 +33,7 @@ export async function runCleanupAgain(ctx, run) {
     // A restart or a wait came between; the run this request made is there.
     return runAgain(ctx, run, bead_id);
   }
+  ctx.guard?.check();
   const before = ctx.store.snapshot(ctx.workspace);
   // This workspace may have turned deployment off, which holds here too: the
   // cleanup goes on without one and says so.
@@ -42,6 +43,7 @@ export async function runCleanupAgain(ctx, run) {
   });
   // A request that cannot go on leaves the discard and the conversation alone.
   await requireLanding(ctx, run, bead_id);
+  await freeSlot(ctx, bead_id);
   const held = heldOperations(ctx, bead_id);
   const queue = ctx.store.snapshot(ctx.workspace);
   for (const [operation_id, operation] of held) {
@@ -55,6 +57,7 @@ export async function runCleanupAgain(ctx, run) {
       throw new ForceQueued(unconfirmed);
     }
   }
+  ctx.guard?.check();
   await clearDiscard(ctx, run, bead_id);
   await clearConversations(ctx, run, bead_id);
   for (const [operation_id, operation] of held) {

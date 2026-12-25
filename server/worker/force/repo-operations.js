@@ -87,7 +87,7 @@ function stoppedLanding(queue, bead_id) {
  * @param {Attempt} attempt
  * @returns {Promise<'applied'|'started'>}
  */
-async function continueLanding(ctx, run, attempt) {
+export async function continueLanding(ctx, run, attempt) {
   const { attempt_id, bead_id } = attempt;
   const landed = await run.step(`continue:landing ${bead_id}`, async () => {
     const scheduler = ctx.att?.scheduler;
@@ -99,12 +99,21 @@ async function continueLanding(ctx, run, attempt) {
       scheduler.observeQuickfixDeployWaits(ctx.workspace);
       return { data: { running: true } };
     }
-    const resumed = await within(
+    if (ctx.guard) {
+      ctx.guard.begin();
+      // The landing starts its own deployment, which has to name this request.
+      ctx.att.landingRequests?.set(bead_id, ctx.request.request_id);
+    }
+    const resuming = Promise.resolve(
       scheduler.resume(ctx.workspace, attempt_id, {
         job_retry_authorized: true
-      }),
-      ctx.answer_wait_ms
+      })
     );
+    if (ctx.guard) {
+      const forget = () => ctx.att.landingRequests?.delete(bead_id);
+      resuming.then(forget, forget);
+    }
+    const resumed = await within(resuming, ctx.answer_wait_ms);
     if (resumed && !resumed.ok) {
       throw new ForceFailure(resumed.reason || 'resume_failed');
     }
@@ -145,6 +154,32 @@ async function sayUndeployed(ctx, run, bead_id, result, from) {
   }
 }
 
+/** How long a click in an issue thread stands behind a cleanup under way. */
+const SLOT_WAIT_MS = 30_000;
+const SLOT_POLL_MS = 100;
+
+/**
+ * Wait for the cleanup or merge the Worker itself runs on a Bead, when the
+ * request answers a halt. What that one leaves behind may be another stop, so
+ * the halt has to be judged after it and not before.
+ *
+ * @param {ForceContext} ctx
+ * @param {string} bead_id
+ */
+export async function freeSlot(ctx, bead_id) {
+  const { isInFlight } = prActionsOf(ctx);
+  for (
+    let waited = 0;
+    ctx.guard && isInFlight?.(bead_id);
+    waited += SLOT_POLL_MS
+  ) {
+    if (waited >= SLOT_WAIT_MS) {
+      throw new ForceFailure('action_in_flight');
+    }
+    await new Promise((resolve) => setTimeout(resolve, SLOT_POLL_MS));
+  }
+}
+
 /**
  * Run a merged row's cleanup: past the step whose result was just forced, or
  * the stopped step itself once more when `again`.
@@ -161,6 +196,9 @@ export async function continueCleanup(ctx, run, bead_id, options = {}) {
   const cleaned = await run.step(
     `${options.again ? 'run' : 'continue'}:cleanup ${bead_id}`,
     async () => {
+      await freeSlot(ctx, bead_id);
+      // The cleanup takes the slot in this very turn.
+      ctx.guard?.begin();
       const result = await within(
         prActionsOf(ctx).forceCleanup(
           bead_id,
@@ -540,9 +578,11 @@ function cleanupStoppedOn(queue, operation) {
  */
 export async function runAgain(ctx, run, operation_id) {
   await run.step(`run:repo_operation ${operation_id}`, async () => {
+    const { guard } = ctx;
     const started = await coordinatorOf(ctx).forceRun({
       operation_id,
-      request_id: ctx.request.request_id
+      request_id: ctx.request.request_id,
+      ...(guard ? { begin: guard.begin } : {})
     });
     const queue = ctx.store.snapshot(ctx.workspace);
     if (!started.ok) {
@@ -593,6 +633,7 @@ export async function runOperation(ctx, run) {
     // the very script that is running now.
     return runAgain(ctx, run, named);
   }
+  ctx.guard?.check();
   const queue = ctx.store.snapshot(ctx.workspace);
   const operation_id = currentOperation(queue, named) ?? named;
   const operation = queue.repo_operations[operation_id];

@@ -516,6 +516,45 @@ describe('the actions of each halt', () => {
         []
       ],
       [
+        'a discard that is not over',
+        'landing',
+        (queue) => {
+          queue.discard_operations = {
+            d1: {
+              operation_id: 'd1',
+              kind: 'discard',
+              bead_id: BEAD,
+              attempt_id: 'UI-1-1',
+              phase: 'backup_verified',
+              mode: 'unmerged',
+              source_snapshot: {},
+              requested_at: 5,
+              last_error: null
+            }
+          };
+        },
+        {},
+        ['session']
+      ],
+      [
+        'an earlier retry that waits for its turn',
+        'check_before_merge',
+        (queue) => {
+          queue.force_requests = {
+            earlier: {
+              digest: 'earlier',
+              target: { kind: 'repo_operation', operation_id: 'check' },
+              action: 'run',
+              actor: { kind: 'click' },
+              at: 50,
+              state: 'queued'
+            }
+          };
+        },
+        {},
+        ['session']
+      ],
+      [
         'the check of the held commit runs again',
         'check_before_merge',
         (queue) => {
@@ -710,6 +749,8 @@ describe('the conversation of a shared failure', () => {
       ...at,
       queue: {
         ...at.queue,
+        // A copy loses what a snapshot keeps off the wire.
+        force_requests: at.queue.force_requests,
         repo_resolutions: {
           deploy: {
             repo: root,

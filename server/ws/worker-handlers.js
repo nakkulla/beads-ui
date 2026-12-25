@@ -91,6 +91,7 @@ import { listAccounts as listCodexAccounts } from '../routes/codex-usage.js';
 import { SESSION_DEFAULTS_KV_KEY } from '../session-defaults.js';
 import { createAccountCatalog } from '../worker/account-catalog.js';
 import {
+  besideHaltActions,
   checkWorkerQueueAdmission,
   clickWorkerSessionInquiry,
   confirmWorkerDeployment,
@@ -176,6 +177,7 @@ import {
   onForeignBlockerResolved,
   ownerRootsForBlockerIds
 } from '../worker/foreign-blocker-status.js';
+import { stoppedConversation } from '../worker/halt-actions-run.js';
 import { HERMES_POLL_MS, readHermesSession } from '../worker/hermes-session.js';
 import { hubAttemptDirectory, readHubRecord } from '../worker/hub-attempt.js';
 import {
@@ -12403,27 +12405,11 @@ export async function handleWorkerResolveInSession(ws, req) {
               bridge_active: false
             };
     } else if (row === 'stop') {
-      /** @type {any} */
-      let attempt = null;
-      for (const value of Object.values(current.attempts || {})) {
-        const record = /** @type {any} */ (value);
-        if (record.bead_id === p.bead_id && isImplementationAttempt(record)) {
-          attempt = record;
-        }
-      }
-      result = await getWorkerRuntime().directionInquiry.launchForClick(
-        {
-          workspace: key,
-          bead_id: p.bead_id,
-          attempt_id: attempt?.attempt_id ?? '',
-          repo:
-            typeof attempt?.repo === 'string' && attempt.repo.length > 0
-              ? attempt.repo
-              : key,
-          awaiting_user: attempt?.cause_detail?.awaiting_user ?? null,
-          ...(recovery ? { recovery } : {})
-        },
-        review
+      result = await besideHaltActions(key, p.bead_id, () =>
+        getWorkerRuntime().directionInquiry.launchForClick(
+          stoppedConversation(key, p.bead_id, latest_attempt),
+          review
+        )
       );
     } else if (row === 'paused') {
       // The same inquiry launcher and click placement as a park (UI-6kj0
@@ -12449,16 +12435,18 @@ export async function handleWorkerResolveInSession(ws, req) {
         !recovery && !takeover_job && completing === null
           ? verifyHoldOf(current, p.bead_id)
           : null;
-      result = await getWorkerRuntime().resolveSession.resolve(
-        {
-          workspace: key,
-          repo: workerRepoId(key) || key,
-          bead_id: p.bead_id,
-          failure: /** @type {any} */ (failure),
-          attempt: latest_attempt,
-          ...(verify_hold ? { verify_hold } : {})
-        },
-        review
+      result = await besideHaltActions(key, p.bead_id, () =>
+        getWorkerRuntime().resolveSession.resolve(
+          {
+            workspace: key,
+            repo: workerRepoId(key) || key,
+            bead_id: p.bead_id,
+            failure: /** @type {any} */ (failure),
+            attempt: latest_attempt,
+            ...(verify_hold ? { verify_hold } : {})
+          },
+          review
+        )
       );
     }
   } catch (err) {

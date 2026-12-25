@@ -55,6 +55,15 @@ import { resultLine } from './result-line.js';
  */
 
 /**
+ * The click in an issue thread a request answers (UI-n22x): the notice it was
+ * made on, and the hub's event and reply that name its receipt. It stays on the
+ * record, so a request that waited for its turn is judged again after a restart
+ * too.
+ *
+ * @typedef {{ key: string, event_id: string, reply_id: string }} ForceNotice
+ */
+
+/**
  * There is no `refused` (spec §1). A queued request another one replaced ends
  * `failed` with the reason `superseded`.
  *
@@ -95,6 +104,7 @@ import { resultLine } from './result-line.js';
  * interrupted deployment.
  * @property {ForceFollow} [follow] - Gone once the verdict is in.
  * @property {ForceClosing} [closing]
+ * @property {ForceNotice} [notice]
  * @property {string} [line] - The result line, once the steps it is made of
  * are no longer kept.
  */
@@ -324,6 +334,7 @@ function normalizeRequest(request_id, value) {
   const notes = strings(value.notes);
   const follow = isRecord(value.follow) ? value.follow : null;
   const closing = isRecord(value.closing) ? value.closing : null;
+  const notice = isRecord(value.notice) ? value.notice : null;
   return {
     request_id,
     digest: value.digest,
@@ -382,6 +393,18 @@ function normalizeRequest(request_id, value) {
     ...(text(value.line) ? { line: value.line } : {}),
     ...(closing && text(closing.bead_id) && text(closing.status)
       ? { closing: { bead_id: closing.bead_id, status: closing.status } }
+      : {}),
+    ...(notice &&
+    text(notice.key) &&
+    text(notice.event_id) &&
+    text(notice.reply_id)
+      ? {
+          notice: {
+            key: notice.key,
+            event_id: notice.event_id,
+            reply_id: notice.reply_id
+          }
+        }
       : {}),
     ...(follow &&
     follow.kind === 'merge' &&

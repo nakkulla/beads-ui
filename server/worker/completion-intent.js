@@ -40,7 +40,11 @@ import {
 } from './foreign-handoff.js';
 import { FOREIGN_HANDOFF_CLASS } from './foreign-target.js';
 import { GH_CALL_TIMEOUT_MS } from './gh.js';
-import { failedPersonRerun, personRanAgain } from './halt-actions-rerun.js';
+import {
+  failedPersonRerun,
+  passedPersonRerun,
+  personRanAgain
+} from './halt-actions-rerun.js';
 import { hubWindowPending } from './hub-attempt.js';
 import { isPrHoldReason, prHoldOf } from './merge-gate.js';
 import { VERIFY_REPAIR_CAP } from './merge-queue.js';
@@ -870,7 +874,7 @@ function decideFollowupWait(intent, fact) {
  * `receipt_unbacked`/`review_receipt_missing` are exactly how the surviving
  * metadata-watch and automatic-review lanes are entered.
  *
- * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'hold_rerun'|'cancel_reverify'|'pause'|'needs_human'|'announce_end'|'end_retries'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
+ * @typedef {{ kind: 'gate'|'hold'|'enter_cleanup'|'resume_intent'|'merge_subject'|'retry_cleanup'|'reconcile_op'|'resume_metadata_check'|'retry_failed_op'|'check_followup'|'observe_hold_links'|'launch_hold_return'|'hold_rerun'|'hold_release'|'cancel_reverify'|'pause'|'needs_human'|'announce_end'|'end_retries'|'complete'|'github_wait'|'leave_queue', fact?: ObservedCompletionFact, reason?: string, terminal?: boolean }} CompletionAction
  */
 
 /**
@@ -1255,18 +1259,22 @@ export function createCompletionIntentCoordinator(deps) {
       }
       // A check a person ran again for a held head, whether merging is on or
       // off (UI-n22x). A root in the queue has its gate for this.
-      if (
-        (intent?.phase === 'holding' || intent?.phase === 'paused') &&
-        !intent.worker_decision &&
-        !queue.merge_queue?.some(
+      const operations = queue.repo_operations ?? {};
+      const rerun =
+        (intent?.phase !== 'holding' && intent?.phase !== 'paused') ||
+        queue.merge_queue?.some(
           (/** @type {any} */ entry) => entry.bead_id === root_bead_id
-        ) &&
-        failedPersonRerun(
-          queue.repo_operations ?? {},
-          intent.hold?.operation_id
-        ) !== null
-      ) {
-        await onAction(root_bead_id, { kind: 'hold_rerun' }, intent);
+        )
+          ? null
+          : passedPersonRerun(operations, intent.hold) !== null
+            ? /** @type {const} */ ('hold_release')
+            : !intent.worker_decision &&
+                failedPersonRerun(operations, intent.hold?.operation_id) !==
+                  null
+              ? /** @type {const} */ ('hold_rerun')
+              : null;
+      if (rerun) {
+        await onAction(root_bead_id, { kind: rerun }, intent);
         queue = deps.store.snapshot(workspace);
         intents = queue.completion_intents;
       }
@@ -3999,6 +4007,37 @@ export function createCompletionActionDriver(deps) {
   }
 
   /**
+   * Let a held commit go once the check a person asked for again passed
+   * (UI-n22x). Nothing is granted with it: the ordinary enrollment brings the
+   * root back while merging is on, and the merge gate judges it from the start.
+   *
+   * @param {string} root_bead_id
+   */
+  function releasePassedRerun(root_bead_id) {
+    const { completion_intents, repo_operations } = deps.store.snapshot(
+      deps.workspace
+    );
+    const hold = completion_intents[root_bead_id]?.hold;
+    const operation_id = passedPersonRerun(repo_operations, hold);
+    if (
+      operation_id === null ||
+      !deps.store.releaseCompletionHold(deps.workspace, {
+        root_bead_id,
+        head_sha: hold.head_sha
+      }).ok
+    ) {
+      return;
+    }
+    recordTimeline(
+      root_bead_id,
+      'merge_step',
+      `hold-release:${operation_id}`,
+      '머지 보류 해제 — 다시 실행한 검증 통과'
+    );
+    notify();
+  }
+
+  /**
    * @param {string} root_bead_id
    * @param {string} reason
    */
@@ -5502,6 +5541,10 @@ export function createCompletionActionDriver(deps) {
     }
     if (action.kind === 'hold_rerun') {
       holdFailedRerun(root_bead_id);
+      return;
+    }
+    if (action.kind === 'hold_release') {
+      releasePassedRerun(root_bead_id);
       return;
     }
     const fact = action.fact || facts.get(root_bead_id) || { state: 'waiting' };

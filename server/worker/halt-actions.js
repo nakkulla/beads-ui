@@ -87,7 +87,8 @@ import {
  * What the snapshot does not hold. `repo` is the workspace's own repository,
  * `foreign` the pinned foreign PR observation of the issue.
  *
- * @typedef {{ repo: string, foreign?: any, human_wait?: boolean, owner_refusal?: string|null }} HaltFacts
+ * @typedef {{ repo: string, foreign?: any, human_wait?: boolean, owner_refusal?: string|null, asked_by?: string }} HaltFacts
+ * `asked_by` is the forced request that asks, which never stands in its own way.
  */
 
 /** @typedef {{ actions: HaltAction[], note: string|null, next: string|null }} HaltOffer */
@@ -102,6 +103,22 @@ const LINE_MAX = 200;
 
 const RETRY = /** @type {const} */ ('retry');
 const SESSION = /** @type {const} */ ('session');
+
+/**
+ * What each action is called, on its button and in the answer the hub sends.
+ *
+ * @type {Readonly<Record<HaltAction['id'], string>>}
+ */
+export const HALT_LABELS = Object.freeze({
+  [RETRY]: '재시도',
+  [SESSION]: '세션에서 이어가기'
+});
+
+/**
+ * The step a forced request writes once its halt was confirmed, right before it
+ * starts what it was asked for.
+ */
+export const HALT_CONFIRMED = 'confirm:halt';
 
 /**
  * The halt behind the failure class of a notice or of a conversation, or null.
@@ -155,7 +172,7 @@ const RUNS_AGAIN = '이미 다시 실행하고 있습니다.';
 
 /** Why no window opens for a halt right now. */
 /** @type {Readonly<Record<string, string>>} */
-const NO_SESSION = Object.freeze({
+export const NO_SESSION = Object.freeze({
   already_running:
     '이 이슈의 대화가 이미 열려 있어 새 작업 창은 열지 않습니다.',
   handoff_pending: '앞선 대화의 결과를 처리하고 있어 작업 창을 열 수 없습니다.',
@@ -474,6 +491,8 @@ export function haltOperation(queue, bead_id, halt) {
  * Whether a forced request ran the cleanup again since it stopped. Only this
  * says so for a step without an operation. The request writes its step once it
  * can answer; before that the run shows by the stop it took down or wrote anew.
+ * One made in an issue thread may end without touching a cleanup that moved on
+ * without it, so it counts only once it confirmed its halt.
  *
  * @param {Queue} queue
  * @param {string} bead_id
@@ -487,6 +506,8 @@ function cleanupAskedAgain(queue, bead_id, at) {
       request.action === 'run' &&
       request.state !== 'queued' &&
       request.at >= (at ?? 0) &&
+      (!request.notice ||
+        request.steps.some(({ step }) => step === HALT_CONFIRMED)) &&
       (moved ||
         request.steps.some(
           ({ step, result }) =>
@@ -709,18 +730,28 @@ export function haltOutcome(queue, bead_id, halt, foreign = null) {
  * @param {string} bead_id
  * @param {Halt} halt
  * @param {number} since
+ * @param {{ open?: boolean }} [options] - `open` counts only one still going on.
  * @returns {{ opening_id: string|null, launched_at: number }|null}
  */
-export function haltConversation(queue, bead_id, halt, since) {
+export function haltConversation(
+  queue,
+  bead_id,
+  halt,
+  since,
+  { open = false } = {}
+) {
   const runs = [halt.operation_id, haltOperation(queue, bead_id, halt)];
   for (const group of Object.values(queue.repo_resolutions ?? {})) {
+    const window =
+      group.active &&
+      queue.interactive_sessions[group.active.item.row + ':resolve'];
     /** @type {ResolutionOpening[]} */
     const openings = [
-      ...group.history.filter((opening) => opening.session_id),
+      ...(open ? [] : group.history.filter((opening) => opening.session_id)),
       // One whose window never showed is only a reserved place.
       ...(group.active &&
-      queue.interactive_sessions[group.active.item.row + ':resolve']
-        ?.opening_id === group.active.opening_id
+      window?.opening_id === group.active.opening_id &&
+      (!open || window.settled_at === null)
         ? [group.active]
         : [])
     ];
@@ -743,6 +774,7 @@ export function haltConversation(queue, bead_id, halt, since) {
       record.bead_id === bead_id &&
       !record.shared_kind &&
       record.launched_at >= since &&
+      (!open || record.settled_at === null) &&
       (record.kind === 'resolve'
         ? classKind(record.failure_class) === halt.kind
         : record.kind === 'inquiry' &&
@@ -870,6 +902,67 @@ function retryOf(queue, bead_id, halt, facts) {
 }
 
 /**
+ * What stands in the way of a run the halt itself would take, or null: a
+ * discard that is not over, which running it again would give up, and an
+ * earlier request for the same run that waits for its turn.
+ *
+ * @param {Queue} queue
+ * @param {string} bead_id
+ * @param {Halt} halt
+ * @param {HaltFacts} facts
+ * @returns {string|null}
+ */
+function retryHeld(queue, bead_id, halt, { asked_by }) {
+  if (
+    Object.values(queue.discard_operations).some(
+      (row) => row.bead_id === bead_id && discardOperationActive(row)
+    )
+  ) {
+    return '이 작업의 폐기가 끝나지 않아 다시 실행할 수 없습니다.';
+  }
+  const operation_id = haltOperation(queue, bead_id, halt);
+  const waits = Object.values(queue.force_requests).some(
+    ({ request_id, state, action, target, ...request }) =>
+      state === 'queued' &&
+      request_id !== asked_by &&
+      (action === 'run' || action === 'resume') &&
+      (request.bead_id === bead_id ||
+        (operation_id !== null &&
+          !!target.operation_id &&
+          retryTipOf(queue.repo_operations, target.operation_id) ===
+            operation_id))
+  );
+  return waits ? '먼저 누른 재시도가 차례를 기다리고 있습니다.' : null;
+}
+
+/**
+ * What the card's own button sends for this halt (worker-force-api §3): the
+ * cleanup of a merged row, the landing of a direct push, or the held check.
+ *
+ * @param {Queue} queue
+ * @param {string} bead_id
+ * @param {Halt} halt
+ * @returns {{ target: import('./force/records.js').ForceTarget, action: 'run'|'resume' }}
+ */
+export function haltRetry(queue, bead_id, halt) {
+  const operation_id = haltOperation(queue, bead_id, halt);
+  if (halt.kind === 'landing') {
+    return {
+      target: {
+        kind: 'attempt',
+        attempt_id: latestAttempt(queue, bead_id)?.attempt_id
+      },
+      action: 'resume'
+    };
+  }
+  return halt.kind === 'cleanup' ||
+    operation_id === null ||
+    queue.repo_operations[operation_id]?.verify_stage === 'post_merge'
+    ? { target: { kind: 'cleanup', bead_id }, action: 'run' }
+    : { target: { kind: 'repo_operation', operation_id }, action: 'run' };
+}
+
+/**
  * The same for a window that looks into the halt.
  *
  * @param {Queue} queue
@@ -928,7 +1021,12 @@ function stoppedSession(queue, bead_id) {
   const open = Object.values(queue.interactive_sessions).some(
     (record) => record.bead_id === bead_id && record.settled_at === null
   );
-  return open || (attempt.continuity && attempt.hub_phase === 'live')
+  // A window the Worker itself keeps for the question is entered again from its
+  // card, never opened a second time.
+  return open ||
+    (attempt.continuity &&
+      (attempt.hub_phase === 'live' ||
+        attempt.continuity.phase === 'conversation'))
     ? { refused: NO_SESSION.already_running }
     : {
         does: '원래 대화를 작업 창에서 다시 엽니다. 질문은 이 스레드에 올라옵니다.'
@@ -1001,21 +1099,28 @@ export function haltActions(queue, bead_id, halt, facts) {
   if (ends) {
     return { actions: [], note: null, next: ends };
   }
-  const retry = retryOf(queue, bead_id, halt, facts);
+  const run = retryOf(queue, bead_id, halt, facts);
+  const waits =
+    run && 'does' in run ? retryHeld(queue, bead_id, halt, facts) : null;
+  const retry = waits === null ? run : { refused: waits };
   const session = sessionOf(queue, bead_id, halt, facts);
   /** @type {HaltAction[]} */
   const actions = [];
   /** @type {string[]} */
   const notes = [];
   if (retry && 'does' in retry) {
-    actions.push({ id: RETRY, label: '재시도', description: retry.does });
+    actions.push({
+      id: RETRY,
+      label: HALT_LABELS[RETRY],
+      description: retry.does
+    });
   } else if (retry) {
     notes.push(retry.refused);
   }
   if (session && 'does' in session) {
     actions.push({
       id: SESSION,
-      label: '세션에서 이어가기',
+      label: HALT_LABELS[SESSION],
       description: session.does
     });
   } else if (session) {
@@ -1082,7 +1187,8 @@ function titleOf({ kind, operation_kind, code }) {
   }
 }
 
-const AFTER_RETRY = Object.freeze({
+/** What a notice says first when the halt before it had ended by a retry. */
+export const AFTER_RETRY = Object.freeze({
   same: '재시도했지만 같은 이유로 다시 실패했습니다.',
   other: '재시도했지만 다른 이유로 멈췄습니다.'
 });
